@@ -70,11 +70,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_ds_m
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
-    fused_experts_impl,
-    inplace_fused_experts,
-    outplace_fused_experts,
-)
 from flaggems_vllm.runtime.backend._ascend.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
@@ -215,7 +210,6 @@ __all__ = [
     "dequantize_and_gather_k_cache",
     "draft_watermarking_mask",
     "fused_add_rms_norm",
-    "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -234,7 +228,6 @@ __all__ = [
     "indexer_epilogue",
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",
-    "inplace_fused_experts",
     "insert_context_kv",
     "kda_gate_cumsum_triton",
     "kpool_state_compress",
@@ -243,7 +236,6 @@ __all__ = [
     "matmul_persistent",
     "mhc_post",
     "npu_mhc_pre_clamp_sinkhorn",
-    "outplace_fused_experts",
     "pack_seq_triton",
     "pad_indexer_heads",
     "paged_kv_block_gather",
