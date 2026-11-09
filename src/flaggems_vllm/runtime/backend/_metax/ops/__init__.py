@@ -112,6 +112,7 @@ from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._metax.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._metax.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._metax.ops.megamoe import megamoe
 from flaggems_vllm.runtime.backend._metax.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._metax.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._metax.ops.mhc_shifted_post_pre import (
@@ -158,6 +159,7 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_block_matmul
 
 __all__ = [
+    "megamoe",
     "bf16_paged_mqa_logits",
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
