@@ -138,11 +138,13 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_kda_gate_chunk_cumsum import
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._metax.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._metax.ops.hc_silu import hc_silu
+from flaggems_vllm.runtime.backend._metax.ops.megamoe import megamoe
 from flaggems_vllm.runtime.backend._metax.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
 
 __all__ = [
+    "megamoe",
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
     "cooperative_topk",
