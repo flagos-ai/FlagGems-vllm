@@ -701,8 +701,6 @@ if flaggems_vllm.vendor_name == "hygon":
                 calls.clear()
                 torch.cuda.synchronize()
                 dist.barrier()
-                if native is not None:
-                    native.close()
                 impl.clear_megapreattention_cache()
                 if check_only and case_id.endswith("_t4096"):
                     _check_growth(x)
@@ -715,10 +713,6 @@ if flaggems_vllm.vendor_name == "hygon":
                         flush=True,
                     )
                 del x, sources, functions, expected, actual
-            if not check_only or check_baseline:
-                from benchmark.test_megapreattention import close_vendor_session
-
-                close_vendor_session()
             if rank == 0:
                 (Path(directory) / "report.json").write_text(
                     json.dumps(reports, indent=2)
@@ -846,11 +840,14 @@ if flaggems_vllm.vendor_name == "hygon":
 
     def test_megapreattention_exports():
         import flaggems_vllm
-        from flaggems_vllm.ops import clear_megapreattention_cache, megapreattention
+        from flaggems_vllm import ops
 
-        assert callable(flaggems_vllm.megapreattention)
-        assert callable(flaggems_vllm.clear_megapreattention_cache)
-        assert callable(megapreattention) and callable(clear_megapreattention_cache)
+        impl = implementation()
+        assert flaggems_vllm.megapreattention is impl.megapreattention
+        assert ops.megapreattention is impl.megapreattention
+        assert callable(impl.clear_megapreattention_cache)
+        assert not hasattr(flaggems_vllm, "clear_megapreattention_cache")
+        assert not hasattr(ops, "clear_megapreattention_cache")
 
     @pytest.mark.parametrize("edge", [False, True])
     def test_megapreattention(tp, edge, request):
@@ -1012,7 +1009,6 @@ else:
 
     pytestmark = pytest.mark.megapreattention
 
-
     @dataclass(frozen=True)
     class Config:
         num_q_heads: int
@@ -1036,7 +1032,6 @@ else:
         def packed_size(self):
             return 2 * (self.q_size + self.kv_size)
 
-
     @dataclass
     class Inputs:
         hidden: torch.Tensor
@@ -1051,7 +1046,6 @@ else:
         group: object
         config: Config
 
-
     @dataclass
     class Output:
         query: torch.Tensor
@@ -1062,7 +1056,6 @@ else:
 
         def tensors(self):
             return self.query, self.key, self.value, self.gate
-
 
     def make_synthetic_weights(model_dims, head_dim, dtype=torch.bfloat16):
         hidden_size, q_heads, kv_heads = model_dims
@@ -1083,10 +1076,11 @@ else:
                 kv_heads * head_dim, hidden_size, generator=generator, dtype=dtype
             )
             * 0.02,
-            "q_norm.weight": torch.randn(head_dim, generator=generator, dtype=dtype) * 0.1,
-            "k_norm.weight": torch.randn(head_dim, generator=generator, dtype=dtype) * 0.1,
+            "q_norm.weight": torch.randn(head_dim, generator=generator, dtype=dtype)
+            * 0.1,
+            "k_norm.weight": torch.randn(head_dim, generator=generator, dtype=dtype)
+            * 0.1,
         }
-
 
     def load_fixture_weights(path, model_dims, head_dim, dtype=torch.bfloat16):
         hidden_size, q_heads, kv_heads = model_dims
@@ -1111,7 +1105,6 @@ else:
                     )
             return fixture["weights"]
         return make_synthetic_weights(model_dims, head_dim, dtype)
-
 
     def run_candidate(inputs, **overrides):
         if flaggems_vllm.vendor_name in ("thead", "metax"):
@@ -1148,16 +1141,13 @@ else:
             )
         )
 
-
     def make_ascend_cache(cache):
         blocks, heads, block_size, width = cache.shape
         return cache.new_full((2, blocks, block_size, heads, width // 2), 0.375)
 
-
     def logical_ascend_cache(cache):
         # Convert to the reference layout outside the timing window.
         return torch.cat((cache[0], cache[1]), dim=-1).transpose(1, 2)
-
 
     class AscendCandidateWindow:
         """Same inputs and native cache layout as the frozen baseline."""
@@ -1172,7 +1162,9 @@ else:
                 inputs.hidden, inputs.group, capacity=capacity
             )
             self.workspace = MegaPreAttentionWorkspace(
-                self.runtime, inputs.weight.shape[0], rotary_dim=inputs.config.rotary_dim
+                self.runtime,
+                inputs.weight.shape[0],
+                rotary_dim=inputs.config.rotary_dim,
             )
             self.cache = make_ascend_cache(inputs.cache)
 
@@ -1200,7 +1192,6 @@ else:
 
         def logical_cache(self):
             return logical_ascend_cache(self.cache)
-
 
     def make_inputs(
         tokens,
@@ -1289,7 +1280,9 @@ else:
         ascend = hidden.device.type == "npu"
         metax = flaggems_vllm.vendor_name == "metax"
         if metax or ascend:
-            from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+            from vllm.model_executor.layers.rotary_embedding.mrope import (
+                MRotaryEmbedding,
+            )
 
             max_position = 262144 if metax else tokens + (29 if edge else 0)
             rope = MRotaryEmbedding(
@@ -1308,7 +1301,9 @@ else:
                 tokens + 29,
                 is_neox_style=True,
                 rope_parameters={
-                    "rope_type": "openpangu" if mrope_mode == "interleaved" else "default",
+                    "rope_type": (
+                        "openpangu" if mrope_mode == "interleaved" else "default"
+                    ),
                     "rope_theta": 1.0e7,
                     "partial_rotary_factor": rotary_dim / head_dim,
                     "mrope_section": list(mrope_section),
@@ -1319,7 +1314,9 @@ else:
             # Keep vLLM's native axis selection and match the kernels' FP32
             # intermediates rather than rounding both rotation products to BF16.
             rope.apply_rotary_emb.enable_fp32_compute = True
-        rope.cos_sin_cache = rope.cos_sin_cache.to(device, dtype=None if ascend else dtype)
+        rope.cos_sin_cache = rope.cos_sin_cache.to(
+            device, dtype=None if ascend else dtype
+        )
         inputs = Inputs(
             hidden,
             local,
@@ -1335,7 +1332,6 @@ else:
         )
         return inputs, rope
 
-
     def independent_reference(inputs, rope, reference_group=None):
         """Oracle starts at original shards; never reads candidate scratch/results."""
         t = inputs.positions.shape[1]
@@ -1348,7 +1344,6 @@ else:
             hidden = torch.cat(shards).to(inputs.hidden.device)
         qkv = hidden @ inputs.weight.t()
         return _reference_postprocess(inputs, rope, qkv)
-
 
     def _ascend_norm_rope(inputs, query, key):
         c, t = inputs.config, inputs.positions.shape[1]
@@ -1376,7 +1371,6 @@ else:
         query = norm_rope(query, inputs.q_norm).reshape(t, c.q_size)
         key = norm_rope(key.view(t, c.num_kv_heads, c.head_dim), inputs.k_norm)
         return query, key
-
 
     def _reference_postprocess(inputs, rope, qkv):
         c, t = inputs.config, inputs.positions.shape[1]
@@ -1418,7 +1412,9 @@ else:
             else:
                 # The OpenPangu subclass overrides forward, while Qwen supplies forward_native.
                 apply_rope = (
-                    rope.forward if c.mrope_mode == "interleaved" else rope.forward_native
+                    rope.forward
+                    if c.mrope_mode == "interleaved"
+                    else rope.forward_native
                 )
                 query, key = apply_rope(inputs.positions, query, key)
         valid = inputs.slots >= 0
@@ -1430,14 +1426,14 @@ else:
         )[valid]
         return Output(query, key.reshape(t, c.kv_size), value, gate, (qkv,))
 
-
     # Keep the repository BF16 relative tolerance and bound near-zero differences.
     BF16_ATOL = 1e-2
 
-
     def check_outputs(actual, expected, actual_cache, expected_cache):
         dtype = expected_cache.dtype
-        atol = {torch.bfloat16: BF16_ATOL, torch.float16: 2e-3, torch.float32: 1e-4}[dtype]
+        atol = {torch.bfloat16: BF16_ATOL, torch.float16: 2e-3, torch.float32: 1e-4}[
+            dtype
+        ]
         if actual.query.device.type == "npu":
             atol = 0.03
         for a, b in zip(actual.tensors(), expected.tensors()):
@@ -1445,9 +1441,7 @@ else:
             assert torch.isfinite(a).all()
         gems_assert_close(actual_cache, to_reference(expected_cache), dtype, atol=atol)
 
-
     METAX_OP_MODULE = "flaggems_vllm.runtime.backend._metax.ops.megapreattention"
-
 
     def _check_metax_panel_workspace(workspace, hidden, tp):
         rows, width = hidden.shape
@@ -1464,7 +1458,6 @@ else:
         # Allow 1 MiB for padding, signals and metadata in the growth cases.
         assert workspace.allocation.nbytes < ring_bytes + 1024**2
         assert payload <= allocated < payload + ring_bytes + 1024**2
-
 
     @torch.inference_mode()
     def _metax_worker(
@@ -1643,7 +1636,9 @@ else:
                             else summarize_samples(ranks, names, iterations)
                         ),
                         "ranks": ranks,
-                        "fixture": {"input_origin": "seeded synthetic weights and hidden"},
+                        "fixture": {
+                            "input_origin": "seeded synthetic weights and hidden"
+                        },
                     }
                     (Path(directory) / "report.json").write_text(
                         json.dumps(report, indent=2) + "\n"
@@ -1660,7 +1655,6 @@ else:
             finally:
                 dist.destroy_process_group()
 
-
     METAX_CASES = [
         pytest.param((2048, 16, 2), 2, 1024, False, id="35B-A3B-tp2-text"),
         pytest.param((2048, 16, 2), 2, 1024, True, id="35B-A3B-tp2-strided"),
@@ -1675,16 +1669,24 @@ else:
             pytest.param((5120, 24, 4), 2, 4096, False, id="27B-tp2-rope-rounding"),
             pytest.param((5120, 24, 4), 2, 8192, False, id="27B-tp2-panels-text"),
             # Seventeen local row tiles leave one tile in the last scheduling group.
-            pytest.param((5120, 24, 4), 2, 4352, True, id="27B-tp2-panels-partial-group"),
+            pytest.param(
+                (5120, 24, 4), 2, 4352, True, id="27B-tp2-panels-partial-group"
+            ),
             pytest.param((2048, 16, 2), 2, 16384, True, id="35B-A3B-tp2-long-panels"),
             # Exercise a partial final scheduling group in the padded receive layout.
-            pytest.param((5120, 24, 4), 2, 16640, True, id="27B-tp2-long-partial-group"),
+            pytest.param(
+                (5120, 24, 4), 2, 16640, True, id="27B-tp2-long-partial-group"
+            ),
             pytest.param((3072, 20, 4), 2, 4110, True, id="tp2-panels-partial-rows"),
-            pytest.param((3136, 12, 1), 2, 1026, True, id="tp2-panels-k64-replicated-kv"),
+            pytest.param(
+                (3136, 12, 1), 2, 1026, True, id="tp2-panels-k64-replicated-kv"
+            ),
             pytest.param((2048, 16, 2), 4, 1024, True, id="35B-A3B-tp4-strided"),
             pytest.param((5120, 24, 4), 4, 1024, False, id="27B-tp4-text"),
             pytest.param((5120, 24, 4), 4, 4096, False, id="27B-tp4-panels-text"),
-            pytest.param((3136, 12, 1), 4, 4132, True, id="tp4-panels-tail-replicated-kv"),
+            pytest.param(
+                (3136, 12, 1), 4, 4132, True, id="tp4-panels-tail-replicated-kv"
+            ),
             # The last receive tile contains one valid row beyond its midpoint.
             pytest.param((6144, 20, 4), 4, 4356, True, id="tp4-panels-midpoint-tail"),
             pytest.param((320, 8, 2), 4, 128, True, id="tp4-single-tile-peer-signals"),
@@ -1692,7 +1694,6 @@ else:
             pytest.param((2048, 16, 2), 8, 2048, True, id="35B-A3B-tp8-strided"),
             pytest.param((5120, 24, 4), 8, 32768, False, id="27B-tp8-long"),
         ]
-
 
     @pytest.mark.parametrize("model_dims,tp,tokens,edge", METAX_CASES)
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -1712,7 +1713,6 @@ else:
         )
         assert result["correctness_passed"]
         assert all(len(r["ranks"]) == tp for r in result["reports"])
-
 
     @pytest.mark.parametrize(
         "tp,tokens,larger_tokens",
@@ -1734,7 +1734,6 @@ else:
             check_only=True,
             larger_tokens=larger_tokens,
         )
-
 
     def check_unaligned_inputs(inputs, rope):
         """Exercise cached TMA inputs and Graph replay with only rank zero offset."""
@@ -1765,7 +1764,9 @@ else:
                     if field == "weight" and offset:
                         reference_weight = reference_weight.clone()
                     expected = independent_reference(
-                        replace(candidate, weight=reference_weight, cache=reference_cache),
+                        replace(
+                            candidate, weight=reference_weight, cache=reference_cache
+                        ),
                         rope,
                     )
                     graph.replay()
@@ -1773,7 +1774,6 @@ else:
                     check_outputs(actual, expected, candidate.cache, reference_cache)
             finally:
                 graph.reset()
-
 
     @contextmanager
     def worker_context(rank, tp, directory, tokens, mode, device):
@@ -1812,7 +1812,9 @@ else:
         torch.npu.set_device(rank)
         additional_config = {"enable_flashcomm1": True}
         if mode != "cudagraph":
-            additional_config["ascend_compilation_config"] = {"enable_npugraph_ex": False}
+            additional_config["ascend_compilation_config"] = {
+                "enable_npugraph_ex": False
+            }
         config = VllmConfig(
             parallel_config=ParallelConfig(tensor_parallel_size=tp),
             additional_config=additional_config,
@@ -1838,7 +1840,6 @@ else:
         finally:
             destroy_model_parallel()
             destroy_distributed_environment()
-
 
     def _worker(
         rank,
@@ -1871,7 +1872,6 @@ else:
                 kernel_config,
                 device,
             )
-
 
     def _run_worker(
         rank,
@@ -1918,13 +1918,17 @@ else:
             ascend_windows["megapreattention"] = candidate
             runtime = candidate.runtime
             if workspace_capacity is not None:
-                rows = min(workspace_capacity, 2 * runtime.cores * runtime.block_rows) * tp
+                rows = (
+                    min(workspace_capacity, 2 * runtime.cores * runtime.block_rows) * tp
+                )
                 assert runtime.gathered.numel() == rows * source.hidden.shape[1]
                 assert candidate.workspace.projected.shape[0] == rows
                 assert candidate.workspace.prepared.shape[0] == rows
 
         def logical_cache(name):
-            return ascend_windows[name].logical_cache() if ascend else inputs[name].cache
+            return (
+                ascend_windows[name].logical_cache() if ascend else inputs[name].cache
+            )
 
         def clear_cache(name):
             cache = ascend_windows[name].cache if ascend else inputs[name].cache
@@ -1935,7 +1939,9 @@ else:
             with device_api.device(other):
                 result = candidate(value)
                 assert device_api.current_device() == other
-            assert all(tensor.device == value.hidden.device for tensor in result.tensors())
+            assert all(
+                tensor.device == value.hidden.device for tensor in result.tensors()
+            )
             assert all(
                 w.communication.device == value.hidden.device
                 for w in impl._windows.values()
@@ -2048,7 +2054,9 @@ else:
                 ),
                 "wrong_heads": replace(
                     value,
-                    config=replace(value.config, num_q_heads=value.config.num_q_heads + 1),
+                    config=replace(
+                        value.config, num_q_heads=value.config.num_q_heads + 1
+                    ),
                 ),
                 "empty": replace(
                     value,
@@ -2067,7 +2075,9 @@ else:
                 except input_errors:
                     unsupported[name][label] = True
                 else:
-                    raise AssertionError(f"{name} silently accepted unsupported {label}")
+                    raise AssertionError(
+                        f"{name} silently accepted unsupported {label}"
+                    )
             del bad_cases
 
         if ascend and graphs:
@@ -2129,7 +2139,6 @@ else:
                 json.dumps(report, indent=2) + "\n"
             )
 
-
     def _check_split_rope_output(actual, expected, config):
         actual = actual.reshape(-1, config.head_dim)
         expected = expected.reshape(-1, config.head_dim)
@@ -2145,10 +2154,11 @@ else:
         # Near cancellation, a BF16 rounding step in the input can dominate
         # one rotated component. Bound that error by the scale of its pair.
         pair_scale = expected.abs().amax(dim=1, keepdim=True)
-        tolerance = torch.maximum(BF16_ATOL + 0.016 * expected.abs(), 2**-7 * pair_scale)
+        tolerance = torch.maximum(
+            BF16_ATOL + 0.016 * expected.abs(), 2**-7 * pair_scale
+        )
         error = (actual - expected).abs() / tolerance
         torch.testing.assert_close(error, error.clamp_max(1), rtol=0, atol=0)
-
 
     def _check_ppu_outputs(actual, expected, inputs, ref_cache, *, split_rope=None):
         if split_rope is not None:
@@ -2205,7 +2215,6 @@ else:
             )
         }
 
-
     def _ppu_worker(
         rank,
         tp,
@@ -2228,7 +2237,9 @@ else:
 
         larger_tokens = kernel_config.get("larger_tokens")
         input_options = {
-            name: value for name, value in kernel_config.items() if name != "larger_tokens"
+            name: value
+            for name, value in kernel_config.items()
+            if name != "larger_tokens"
         }
         device = torch.device("cuda", rank)
         torch.cuda.set_device(device)
@@ -2362,14 +2373,18 @@ else:
 
             rank_path = Path(directory) / f"rank{rank}.json"
             if check_only:
-                rank_path.write_text(json.dumps({"rank": rank, "max_abs_error": errors}))
+                rank_path.write_text(
+                    json.dumps({"rank": rank, "max_abs_error": errors})
+                )
             else:
                 names = list(calls)
                 timings = measure_window(
                     {name: graphs[name].replay for name in names}, names, iterations
                 )
                 rank_path.write_text(
-                    json.dumps({"rank": rank, "max_abs_error": errors, "samples": timings})
+                    json.dumps(
+                        {"rank": rank, "max_abs_error": errors, "samples": timings}
+                    )
                 )
             if reference_group is None:
                 dist.barrier(device_ids=[rank])
@@ -2392,7 +2407,6 @@ else:
             dist.destroy_process_group()
             native_context.__exit__(None, None, None)
 
-
     def _join_workers(context):
         deadline = time.monotonic() + 600
         try:
@@ -2408,7 +2422,6 @@ else:
                 if process.is_alive():
                     process.kill()
                     process.join(timeout=5)
-
 
     def run_distributed(
         tp,
@@ -2449,7 +2462,9 @@ else:
             kernel_config.update(workspace_capacity=workspace_capacity)
         if flaggems_vllm.vendor_name == "thead":
             if mode != "cudagraph":
-                raise ValueError("PPU MegaPreAttention measurement requires cudagraph mode")
+                raise ValueError(
+                    "PPU MegaPreAttention measurement requires cudagraph mode"
+                )
             worker = _ppu_worker
             kernel_config.update(
                 mrope_mode=mrope_mode,
@@ -2487,7 +2502,9 @@ else:
                     join=False,
                 )
                 _join_workers(context)
-                reports.append(json.loads((Path(directory) / "report.json").read_text()))
+                reports.append(
+                    json.loads((Path(directory) / "report.json").read_text())
+                )
         summary = {}
         if not check_only:
             from benchmark.test_megapreattention import summarize_rounds
@@ -2510,7 +2527,6 @@ else:
         }
         return result
 
-
     def require_ascend(tp):
         if (
             flaggems_vllm.vendor_name != "ascend"
@@ -2519,13 +2535,11 @@ else:
         ):
             pytest.skip(f"requires {tp} Ascend NPUs and TP2/4")
 
-
     def require_hopper(tp=1):
         if not torch.cuda.is_available() or torch.cuda.device_count() < tp:
             pytest.skip(f"requires {tp} CUDA GPUs")
         if any(torch.cuda.get_device_capability(i) != (9, 0) for i in range(tp)):
             pytest.skip("requires SM90 GPUs")
-
 
     # The shared worker checks changed-input Graph replay and poisoned transport.
     # Cover each scheduling path without a second private-input test suite.
@@ -2547,7 +2561,6 @@ else:
             ((1024, 32, 16), 4, 1024, "cudagraph", True),
         ]
 
-
     @pytest.mark.parametrize("model_dims,tp,tokens,mode,edge", CASES)
     def test_megapreattention(model_dims, tp, tokens, mode, edge):
         if flaggems_vllm.vendor_name != "ascend":
@@ -2564,7 +2577,6 @@ else:
         )
         assert result["correctness_passed"]
         assert all(len(r["ranks"]) == tp for r in result["reports"])
-
 
     def test_megapreattention_metadata_bounds():
         require_hopper()
@@ -2583,7 +2595,6 @@ else:
         assert flags.cpu().tolist() == [0] * words + [17] * 8
         assert counters.cpu().tolist() == [0] * programs + [17] * 8
 
-
     @triton.jit
     def _probe_packed_input_offsets(
         tiles, vectors, out, TILE_WORDS: tl.constexpr, offset_fn: tl.constexpr
@@ -2591,7 +2602,6 @@ else:
         i = tl.arange(0, 4)
         offsets = offset_fn(tl.load(tiles + i), tl.load(vectors + i), TILE_WORDS)
         tl.store(out + i, offsets)
-
 
     def test_megapreattention_packed_input_offset_bounds():
         require_hopper()
@@ -2620,12 +2630,10 @@ else:
             1048576 * 5120 // 2 - 4,
         ]
 
-
     ROPE_CASES = [
         (2, (16, 8, 8), 1e-5),
         (4, (8, 12, 12), 1e-4),
     ]
-
 
     @pytest.mark.parametrize("tp,sections,eps", ROPE_CASES)
     def test_megapreattention_rope_parameters(tp, sections, eps):
@@ -2644,11 +2652,9 @@ else:
         )
         assert result["correctness_passed"]
 
-
     def require_ppu(tp):
         if flaggems_vllm.vendor_name != "thead" or torch.cuda.device_count() < tp:
             pytest.skip(f"requires {tp} T-Head PPUs")
-
 
     @pytest.mark.megapreattention
     @pytest.mark.parametrize("mode", ["qwen", "interleaved"])
@@ -2667,7 +2673,6 @@ else:
             mrope_section=sections,
             multimodal=True,
         )
-
 
     @pytest.mark.parametrize(
         "tp,tokens,model_dims,edge,sections",
@@ -2705,14 +2710,18 @@ else:
             mrope_section=sections,
         )
 
-
     @pytest.mark.parametrize("tokens", [34, 256])
     def test_megapreattention_replay_after_larger_shape(tokens):
         require_ppu(2)
         run_distributed(
-            2, tokens, "cudagraph", rounds=1, warmup=2, check_only=True, larger_tokens=8192
+            2,
+            tokens,
+            "cudagraph",
+            rounds=1,
+            warmup=2,
+            check_only=True,
+            larger_tokens=8192,
         )
-
 
     def test_megapreattention_large_cache_offsets():
         require_ppu(1)
@@ -2728,8 +2737,9 @@ else:
 
         output = torch.empty(4, dtype=torch.int64, device="cuda")
         probe[(4,)](output, (1 << 21) + 7)
-        assert output.tolist() == [(1 << 32) + (head << 30) + 7 * 512 for head in range(4)]
-
+        assert output.tolist() == [
+            (1 << 32) + (head << 30) + 7 * 512 for head in range(4)
+        ]
 
     @pytest.mark.parametrize("tp,tokens", ((2, 518), (4, 10780), (2, 16390)))
     def test_megapreattention_ascend_tail(tp, tokens):
@@ -2738,7 +2748,6 @@ else:
             tp, tokens, "cudagraph", warmup=3, rounds=1, edge=True, check_only=True
         )
         assert result["correctness_passed"]
-
 
     def test_megapreattention_ascend_workspace_capacity():
         tp = 2
@@ -2759,7 +2768,6 @@ else:
             eps=0,
         )
         assert result["correctness_passed"]
-
 
     def _ascend_subgroup_worker(rank, directory):
         device = torch.device("npu", rank)
@@ -2797,11 +2805,12 @@ else:
             first.workspace.close()
             with pytest.raises(RuntimeError, match="closed"):
                 first(inputs)
-            check_outputs(second(inputs), expected, second.logical_cache(), inputs.cache)
+            check_outputs(
+                second(inputs), expected, second.logical_cache(), inputs.cache
+            )
             second.workspace.close()
             first.runtime.close()
             dist.destroy_process_group(group)
-
 
     def test_megapreattention_ascend_tp_subgroups():
         require_ascend(4)
