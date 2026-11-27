@@ -60,6 +60,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._ascend.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
@@ -172,6 +173,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
+    "fused_norm_rope",
     "fused_q",
     "fused_q_kv_rmsnorm",
     "gather_conv_state",
