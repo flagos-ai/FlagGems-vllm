@@ -90,6 +90,14 @@ _RUNNER_LIMIT = 256
 _TOKENS_PER_CTA = int(os.environ.get("FLAGGEMS_FNR_TOKENS_PER_CTA", "1"))
 _WARPS_OVERRIDE = int(os.environ.get("FLAGGEMS_FNR_WARPS", "0"))
 _TOPK_BLOCK_CAP = int(os.environ.get("FLAGGEMS_FNR_TOPK_BLOCK", "1024"))
+# Chunked two-pass Q RMSNorm: the single-pass tile keeps a whole q row in
+# registers (256 B/thread at q_dim=2048 with one warp), which caps occupancy.
+_Q_TWOPASS = os.environ.get("FLAGGEMS_FNR_Q_TWOPASS", "1") != "0"
+_Q_CHUNK = 512
+# Below this token count the per-token serial stage chain, not bandwidth, sets
+# the latency, so the launch splits the four stages over a (token, 4) grid and
+# runs them in parallel CTAs. Above it the extra CTAs only add scheduling cost.
+_SPLIT_MAX = int(os.environ.get("FLAGGEMS_FNR_SPLIT_MAX", "1024"))
 
 # Tiny reused dummy so an unused cache argument is never allocated per call.
 _DUMMY: dict = {}
@@ -123,6 +131,9 @@ def _fused_norm_rope_kernel(
     q_out_stride,
     Q_DIM: tl.constexpr,
     Q_BLOCK: tl.constexpr,
+    Q_TWOPASS: tl.constexpr,
+    Q_CHUNK: tl.constexpr,
+    Q_NCHUNK: tl.constexpr,
     # KV RMSNorm
     kv_ptr,
     kv_stride,
@@ -183,15 +194,17 @@ def _fused_norm_rope_kernel(
     INDEX_INTERLEAVE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     TOKENS_PER_CTA: tl.constexpr,
+    SPLIT: tl.constexpr,
     num_tokens,
 ):
     pid = tl.program_id(0)
+    part = tl.program_id(1)
     for step in range(0, TOKENS_PER_CTA):
         tok = (pid * TOKENS_PER_CTA + step).to(tl.int64)
         if tok < num_tokens:
             # Shared (no-indexer) layers reuse the previous indexer layer's
-            # top-k buffer.
-            if HAS_INDEXER:
+            # top-k buffer. In split mode this is its own program.
+            if HAS_INDEXER and ((not SPLIT) or part == 3):
                 for start in range(0, TOPK, TOPK_BLOCK):
                     offs = start + tl.arange(0, TOPK_BLOCK)
                     tl.store(
@@ -201,16 +214,43 @@ def _fused_norm_rope_kernel(
                     )
 
             # ---- Q RMSNorm: runs for every row, including padding rows. ----
-            q_off = tl.arange(0, Q_BLOCK)
-            q_mask = q_off < Q_DIM
-            q_val = tl.load(q_ptr + tok * q_stride + q_off, mask=q_mask, other=0.0)
-            q_w = tl.load(q_w_ptr + q_off, mask=q_mask, other=0.0)
-            q_norm = _rms_norm(q_val, q_w, q_eps, Q_DIM)
-            tl.store(
-                q_out_ptr + tok * q_out_stride + q_off,
-                q_norm.to(q_out_ptr.dtype.element_ty),
-                mask=q_mask,
-            )
+            if (not SPLIT) or part == 2:
+                if Q_TWOPASS:
+                    # Two exact chunk passes: one accumulator tile, no mask, and
+                    # a much smaller live register footprint than the whole row.
+                    q_var = 0.0
+                    for qc in tl.static_range(Q_NCHUNK):
+                        q_off = qc * Q_CHUNK + tl.arange(0, Q_CHUNK)
+                        q_val = tl.load(q_ptr + tok * q_stride + q_off).to(
+                            tl.float32
+                        )
+                        q_var += tl.sum(q_val * q_val, axis=0)
+                    q_rstd = tl.rsqrt(q_var / Q_DIM + q_eps)
+                    for qc in tl.static_range(Q_NCHUNK):
+                        q_off = qc * Q_CHUNK + tl.arange(0, Q_CHUNK)
+                        q_val = tl.load(q_ptr + tok * q_stride + q_off).to(
+                            tl.float32
+                        )
+                        q_w = tl.load(q_w_ptr + q_off).to(tl.float32)
+                        tl.store(
+                            q_out_ptr + tok * q_out_stride + q_off,
+                            (q_val * q_rstd * q_w).to(
+                                q_out_ptr.dtype.element_ty
+                            ),
+                        )
+                else:
+                    q_off = tl.arange(0, Q_BLOCK)
+                    q_mask = q_off < Q_DIM
+                    q_val = tl.load(
+                        q_ptr + tok * q_stride + q_off, mask=q_mask, other=0.0
+                    )
+                    q_w = tl.load(q_w_ptr + q_off, mask=q_mask, other=0.0)
+                    q_norm = _rms_norm(q_val, q_w, q_eps, Q_DIM)
+                    tl.store(
+                        q_out_ptr + tok * q_out_stride + q_off,
+                        q_norm.to(q_out_ptr.dtype.element_ty),
+                        mask=q_mask,
+                    )
 
             slot = 0
             slot_ok = True
@@ -226,7 +266,7 @@ def _fused_norm_rope_kernel(
                 kv_active = slot_ok or HAS_KV_OUT or HAS_KPE_OUT
             else:
                 kv_active = HAS_KV_OUT or HAS_KPE_OUT or HAS_IK_OUT
-            if kv_active:
+            if ((not SPLIT) or part == 1) and kv_active:
                 if HAS_KV_OUT or HAS_KPE_OUT or MLA_MODE != 0:
                     kv_off = tl.arange(0, KV_DIM)
                     kv_val = tl.load(kv_ptr + tok * kv_stride + kv_off)
@@ -293,7 +333,9 @@ def _fused_norm_rope_kernel(
             # ---- Indexer-K LayerNorm + RoPE + UE8M0 FP8 cache. ----
             # vLLM skips the indexer program when the MLA slot belongs to
             # another rank.
-            if HAS_INDEXER and ((not HAS_SLOT) or slot_ok):
+            if ((not SPLIT) or part == 0) and HAS_INDEXER and (
+                (not HAS_SLOT) or slot_ok
+            ):
                 idx_off = tl.arange(0, IDX_BLOCK)
                 idx_mask = idx_off < IDX_DIM
                 ik_val = tl.load(
@@ -426,7 +468,11 @@ def _launch(grid, args, launch_kwargs):
     try:
         if len(_RUNNERS) >= _RUNNER_LIMIT:
             _RUNNERS.clear()
-        _RUNNERS[key] = compiled[(grid[0], 1, 1)]
+        # The bound runner is indexed by the full 3-D launch geometry; a 1-D
+        # grid must keep its (token, 1, 1) shape, and the split kernel its
+        # (token, part, 1) shape, or the replay would launch the wrong parts.
+        grid3 = (grid[0], grid[1] if len(grid) > 1 else 1, 1)
+        _RUNNERS[key] = compiled[grid3]
     except Exception:  # pragma: no cover - defensive
         pass
 
@@ -575,8 +621,19 @@ def fused_norm_rope(
     idx_dim = args["index_k_dim"]
     topk = args["topk_len"]
     topk_block = min(_TOPK_BLOCK_CAP, triton.next_power_of_2(max(topk, 1)))
-    tokens_per_cta = 1 if num_tokens == 1 else _TOKENS_PER_CTA
-    grid = (triton.cdiv(num_tokens, tokens_per_cta),)
+    # Two-pass q pays an extra read, so it only wins while the kernel is
+    # latency-bound; at prefill the single-pass row is bandwidth-optimal.
+    q_twopass = (
+        bool(_Q_TWOPASS)
+        and num_tokens <= 1024
+        and q_dim >= _Q_CHUNK
+        and q_dim % _Q_CHUNK == 0
+    )
+    q_chunk = _Q_CHUNK if q_twopass else q_block
+    q_nchunk = q_dim // q_chunk if q_twopass else 1
+    split = num_tokens <= _SPLIT_MAX
+    tokens_per_cta = 1
+    grid = (num_tokens, 4) if split else (num_tokens,)
 
     kernel_args = (
         positions,
@@ -588,6 +645,9 @@ def fused_norm_rope(
         args["q_c_out_stride"],
         q_dim,
         q_block,
+        q_twopass,
+        q_chunk,
+        q_nchunk,
         args["kv_c"],
         args["kv_stride"],
         args["kv_rms_norm_w"],
@@ -646,6 +706,7 @@ def fused_norm_rope(
         args["index_interleave"],
         _FP8_MAX,
         tokens_per_cta,
+        split,
         num_tokens,
     )
 
