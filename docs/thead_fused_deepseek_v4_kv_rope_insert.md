@@ -1,5 +1,11 @@
 # 平头哥 DeepSeek V4 KV RoPE 插入实现
 
+2026-11-25，ZW810E 上使用 FlagTree `0.7.1+ppu3.6`（Triton 3.6.0）
+和 SDK 2.1 配套工具及用户态运行库验证了同一版 kernel。设备功能 110 项通过，
+四种格式共 40 组实测输入完整缓存对拍通过。相对固定 vllm-sail 原生计算基线，
+Kernel 和 Graph 平均加速比分别为 **2.629×** 和 **2.766×**，最低分别为
+**1.133×** 和 **1.349×**。下文记录 11 月 19 日使用厂商 Triton 3.5 的测试。
+
 2026-11-19，分支 `codex/thead-fused-deepseek-v4-kv-rope-insert`，基于679d18ad。
 ZW810E四格式实现、后端导出、autotune、功能验证及原生性能对比已完成。
 标准Kernel/CUDA Graph各40组全部超过0.9，逐用例加速比算术平均分别2.476×/2.638×。
@@ -149,16 +155,9 @@ BF16 M2048样例GPU均值约3.448us/2.312us，仅作为融合/调度证据，不
 
 ## 复现与审计
 
-```bash
-ppu-smi -i 0
-source /root/baohaohui/ppu-kv-rope/implementation/scripts/activate.sh
-cd /root/baohaohui/FlagGems-vllm
-bash "$KV_ROPE_PPU_IMPL/scripts/run-validation.sh"
-bash "$KV_ROPE_PPU_IMPL/scripts/run-benchmark.sh"
-```
-
-执行前确认所选卡空闲。验证runner的设备阶段串行，记录源码、配置、原生库及日志。
-标准pytest性能命令为：
+使用 PPU 上配套的 FlagTree、SDK 及已构建的原生基线，确认所选设备空闲。
+通过 `KV_ROPE_NATIVE_LIBRARY` 和 `KV_ROPE_NATIVE_NAMESPACE` 指定测试基线。
+在仓库根目录运行标准性能用例：
 
 ```bash
 python -B -m pytest -q -s benchmark/test_fused_deepseek_v4_kv_rope_insert.py \
@@ -167,7 +166,4 @@ python -B -m pytest -q -s benchmark/test_fused_deepseek_v4_kv_rope_insert.py \
 # 第二次将mode改为cudagraph，并使用独立输出文件。
 ```
 
-服务器记录位于 `/root/baohaohui/ppu-kv-rope/implementation`；工作区本地资料位于
-`fused_deepseek_v4_kv_rope_insert/ppu_implementation`，包括设计、原始JSON、逐例表、
-profiler trace、编译元信息、失败轮次和环境审计。未升级共享Torch/Triton/SDK/驱动，
-所有源码、缓存和产物均在本人目录；仅使用一条SSH，没有重置设备或停止他人进程。
+测试记录包括原始 JSON、逐例延迟、profiler trace、编译元信息和环境审计。

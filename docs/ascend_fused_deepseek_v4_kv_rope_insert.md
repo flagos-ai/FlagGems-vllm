@@ -5,6 +5,26 @@ vLLM v0.32.0 native operator. It matches each cache format and input shape,
 then normalizes the latency ratio using the measured hardware factor for
 the bottleneck identified by NCU.
 
+On 2026-11-27, all 40 cases matched between H800 with vLLM
+`0.32.0+flagos` and Ascend 910B4-1 with FlagTree `0.7.0+ascend3.5`.
+NCU identified HBM bandwidth as the highest utilization resource in each
+case, so all records use the measured bandwidth factor `0.389412`.
+Both sides used non-Graph timing.
+
+| Cache format | Cases | Mean vs Base | Minimum vs Base |
+|---|---:|---:|---:|
+| BF16 | 10 | 0.317x | 0.00230x |
+| Per-tensor FP8 | 10 | 0.315x | 0.00185x |
+| V4 packed | 10 | 0.243x | 0.00147x |
+| MXFP8 | 10 | 0.293x | 0.00190x |
+| Overall | 40 | 0.292x | 0.00147x |
+
+All 40 cases are below the 0.8x floor. For V4 packed at M=16384, measured
+latency is 23.744 us on H800 and 41,471.945 us on 910B4. The normalized
+H800 reference is 60.974 us. The device run used the merged benchmark and
+the previously validated Ascend runtime checkout with a byte-identical
+operator kernel.
+
 Initial implementation for Ascend 910B4/A2; 910C/A3 needs separate validation.
 The vLLM v0.32.0 contract and the NVIDIA implementation in PR #1083 are the
 semantic reference. PR #849 supplies the core-bound, strided-task launch pattern.

@@ -14,9 +14,10 @@
 
 import os
 
-import flaggems_vllm
 import pytest
 import torch
+
+import flaggems_vllm
 from baseline.fused_deepseek_v4_kv_rope_insert import (
     CACHE_FORMATS,
     OP_NAME,
