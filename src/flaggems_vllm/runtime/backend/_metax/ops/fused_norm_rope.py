@@ -1,0 +1,661 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""MetaX C550 ``fused_norm_rope`` for DeepSeek-V3.2 (DSA) layers.
+
+Same vLLM 0.32 interface and side effects as
+``flaggems_vllm.ops.fused_norm_rope``. One CTA owns a small group of tokens and
+runs the four fused stages back to back for each of them:
+
+* Q RMSNorm,
+* KV RMSNorm + interleaved RoPE + MLA cache insert (bf16 or per-tensor FP8),
+* indexer-K LayerNorm + RoPE + UE8M0 FP8 quant + packed-cache insert,
+* top-k buffer clear.
+
+What differs from the portable kernel, and why:
+
+1. One program owns one token and runs all four stages back to back, instead of
+   the portable ``(token, part)`` grid. Keeping the row in registers removes the
+   extra program slots, and ``num_warps=1`` gives the best memory-level
+   parallelism: on a C550 the single-warp per-token kernel measured 86/92 us at
+   4096 tokens (q=1536/2048) against 102 us for the portable 4-program grid.
+   Grouping several tokens into one CTA was also measured and is slower (the
+   per-CTA stages then serialize); the decode floor is the device launch cost
+   (~14.6 us for a trivial kernel), not the kernel body.
+2. FP8 conversion goes through ``_f32_to_fp8_e4m3fn`` (shared with
+   ``per_token_group_quant_fp8``). MACA has no native E4M3 cast and the
+   compiler's software sequence is a ~30-op ladder per element; the integer
+   helper is bit-exact and several times cheaper on this memory-bound pass.
+3. RoPE pairs use a 2-D pair offset with ``tl.split`` / ``tl.join``. A stride-2
+   gather of the pair partner stays a real gather on this backend; building the
+   rotated row from a ``[half, 2]`` tile is a plain vector load instead.
+4. The ``fp8_ds_mla`` / ``nvfp4_ds_mla`` byte-packed layouts are not on this
+   backend's model path, so they are delegated to the portable implementation
+   (also Triton; no torch compute).
+
+The operator is memory-bound (the baseline's bottleneck is ``mem``), so the
+launch keeps a token in one CTA and does not expose tunable tile sizes beyond
+the diagnostic overrides below.
+"""
+
+import os
+
+import torch
+import triton
+import triton.language as tl
+
+from flaggems_vllm.ops.fused_norm_rope import (
+    _prepare_fused_norm_rope,
+    fused_norm_rope as _portable_fused_norm_rope,
+)
+from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._metax.ops.per_token_group_quant_fp8 import (
+    _f32_to_fp8_e4m3fn,
+)
+
+_FP8_MAX = 448.0
+
+# MLA cache layouts handled here (see ``_prepare_fused_norm_rope``).
+_MLA_NONE = 0
+_MLA_BF16 = 1
+_MLA_FP8 = 2
+
+# Byte tile of the shuffled indexer-K layout (same constants as the portable
+# kernel): BLOCK_TILE tokens x HEAD_TILE bytes.
+_INDEXER_CACHE_BLOCK_TILE = 16
+_INDEXER_CACHE_HEAD_TILE_BYTES = 16
+
+# ``jit_fn[grid](...)`` rebuilds the specialization key and re-binds every
+# argument on each call. That host path costs more than the decode kernel
+# itself, so once a kernel exists its bound CompiledKernel is cached per
+# (grid, argument specialization) tuple; the launch then only pays the driver
+# call. Any capture failure falls back to the normal dispatch path.
+_LEAN_LAUNCH = os.environ.get("FLAGGEMS_FNR_LEAN_LAUNCH", "1") != "0"
+_RUNNERS: dict = {}
+_RUNNER_LIMIT = 256
+
+# Diagnostic overrides; the defaults are the best values from a C550 sweep
+# (one token per CTA, one warp, 1024-wide top-k stores).
+_TOKENS_PER_CTA = int(os.environ.get("FLAGGEMS_FNR_TOKENS_PER_CTA", "1"))
+_WARPS_OVERRIDE = int(os.environ.get("FLAGGEMS_FNR_WARPS", "0"))
+_TOPK_BLOCK_CAP = int(os.environ.get("FLAGGEMS_FNR_TOPK_BLOCK", "1024"))
+
+# Tiny reused dummy so an unused cache argument is never allocated per call.
+_DUMMY: dict = {}
+
+
+def _dummy(shape, dtype, device):
+    key = (shape, dtype, str(device))
+    tensor = _DUMMY.get(key)
+    if tensor is None:
+        tensor = torch.empty(shape, dtype=dtype, device=device)
+        _DUMMY[key] = tensor
+    return tensor
+
+
+@triton.jit
+def _rms_norm(x, w, eps, HIDDEN: tl.constexpr):
+    x = x.to(tl.float32)
+    mean_sq = tl.sum(x * x, axis=0) / HIDDEN
+    return (x * tl.rsqrt(mean_sq + eps)) * w.to(tl.float32)
+
+
+@triton.jit
+def _fused_norm_rope_kernel(
+    pos_ptr,
+    # Q RMSNorm
+    q_ptr,
+    q_stride,
+    q_w_ptr,
+    q_eps,
+    q_out_ptr,
+    q_out_stride,
+    Q_DIM: tl.constexpr,
+    Q_BLOCK: tl.constexpr,
+    # KV RMSNorm
+    kv_ptr,
+    kv_stride,
+    kv_w_ptr,
+    kv_eps,
+    kv_out_ptr,
+    kv_out_stride,
+    KV_DIM: tl.constexpr,
+    HAS_KV_OUT: tl.constexpr,
+    # KV RoPE
+    kpe_ptr,
+    kpe_stride,
+    cs_ptr,
+    cs_stride,
+    kpe_out_ptr,
+    kpe_out_stride,
+    KPE_HALF: tl.constexpr,
+    HAS_KPE_OUT: tl.constexpr,
+    # Indexer-K LayerNorm + RoPE
+    ik_ptr,
+    ik_stride,
+    ik_w_ptr,
+    ik_b_ptr,
+    ik_eps,
+    ik_cs_ptr,
+    ik_cs_stride,
+    ik_out_ptr,
+    ik_out_stride,
+    IDX_DIM: tl.constexpr,
+    IDX_BLOCK: tl.constexpr,
+    IDX_HALF: tl.constexpr,
+    HAS_IK_OUT: tl.constexpr,
+    # Slots and indexer cache
+    slot_ptr,
+    idx_slot_ptr,
+    HAS_SLOT: tl.constexpr,
+    idx_cache_ptr,
+    idx_scale_ptr,
+    idx_block_size,
+    idx_block_stride,
+    HAS_IDX_CACHE: tl.constexpr,
+    IDX_SHUFFLE: tl.constexpr,
+    IDX_BLOCK_TILE: tl.constexpr,
+    IDX_HEAD_TILE: tl.constexpr,
+    # MLA KV cache
+    mla_ptr,
+    mla_block_stride,
+    mla_entry_stride,
+    MLA_BLOCK_SIZE: tl.constexpr,
+    MLA_MODE: tl.constexpr,
+    mla_scale_ptr,
+    # Top-k buffer
+    topk_ptr,
+    topk_stride,
+    TOPK: tl.constexpr,
+    TOPK_BLOCK: tl.constexpr,
+    HAS_INDEXER: tl.constexpr,
+    INDEX_INTERLEAVE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    TOKENS_PER_CTA: tl.constexpr,
+    num_tokens,
+):
+    pid = tl.program_id(0)
+    for step in range(0, TOKENS_PER_CTA):
+        tok = (pid * TOKENS_PER_CTA + step).to(tl.int64)
+        if tok < num_tokens:
+            # Shared (no-indexer) layers reuse the previous indexer layer's
+            # top-k buffer.
+            if HAS_INDEXER:
+                for start in range(0, TOPK, TOPK_BLOCK):
+                    offs = start + tl.arange(0, TOPK_BLOCK)
+                    tl.store(
+                        topk_ptr + tok * topk_stride + offs,
+                        tl.full((TOPK_BLOCK,), -1, tl.int32),
+                        mask=offs < TOPK,
+                    )
+
+            # ---- Q RMSNorm: runs for every row, including padding rows. ----
+            q_off = tl.arange(0, Q_BLOCK)
+            q_mask = q_off < Q_DIM
+            q_val = tl.load(q_ptr + tok * q_stride + q_off, mask=q_mask, other=0.0)
+            q_w = tl.load(q_w_ptr + q_off, mask=q_mask, other=0.0)
+            q_norm = _rms_norm(q_val, q_w, q_eps, Q_DIM)
+            tl.store(
+                q_out_ptr + tok * q_out_stride + q_off,
+                q_norm.to(q_out_ptr.dtype.element_ty),
+                mask=q_mask,
+            )
+
+            slot = 0
+            slot_ok = True
+            if HAS_SLOT:
+                slot = tl.load(slot_ptr + tok)
+                slot_ok = slot >= 0
+
+            # ---- KV RMSNorm + interleaved RoPE + fused MLA insert. ----
+            # PCP: a non-owner rank (negative slot) still materializes local
+            # kv/k_pe rows when the caller asked for them; it just skips the
+            # cache write.
+            if HAS_SLOT:
+                kv_active = slot_ok or HAS_KV_OUT or HAS_KPE_OUT
+            else:
+                kv_active = HAS_KV_OUT or HAS_KPE_OUT or HAS_IK_OUT
+            if kv_active:
+                if HAS_KV_OUT or HAS_KPE_OUT or MLA_MODE != 0:
+                    kv_off = tl.arange(0, KV_DIM)
+                    kv_val = tl.load(kv_ptr + tok * kv_stride + kv_off)
+                    kv_w = tl.load(kv_w_ptr + kv_off)
+                    kv_norm = _rms_norm(kv_val, kv_w, kv_eps, KV_DIM)
+
+                    pos = tl.load(pos_ptr + tok)
+                    half = tl.arange(0, KPE_HALF)
+                    pair = half[:, None] * 2 + tl.arange(0, 2)[None, :]
+                    kpe = tl.load(kpe_ptr + tok * kpe_stride + pair).to(tl.float32)
+                    kpe_even, kpe_odd = tl.split(kpe)
+                    cs_base = cs_ptr + pos * cs_stride
+                    cos = tl.load(cs_base + half)
+                    sin = tl.load(cs_base + KPE_HALF + half)
+                    rope = tl.join(
+                        kpe_even * cos - kpe_odd * sin,
+                        kpe_odd * cos + kpe_even * sin,
+                    )
+
+                    if HAS_KV_OUT:
+                        tl.store(
+                            kv_out_ptr + tok * kv_out_stride + kv_off,
+                            kv_norm.to(kv_out_ptr.dtype.element_ty),
+                        )
+                    if HAS_KPE_OUT:
+                        tl.store(
+                            kpe_out_ptr + tok * kpe_out_stride + pair,
+                            rope.to(kpe_out_ptr.dtype.element_ty),
+                        )
+
+                    if MLA_MODE != 0 and slot_ok:
+                        block_idx = slot // MLA_BLOCK_SIZE
+                        block_off = slot % MLA_BLOCK_SIZE
+                        base = (
+                            block_idx * mla_block_stride
+                            + block_off * mla_entry_stride
+                        )
+                        if MLA_MODE == 1:
+                            tl.store(
+                                mla_ptr + base + kv_off,
+                                kv_norm.to(mla_ptr.dtype.element_ty),
+                            )
+                            tl.store(
+                                mla_ptr + base + KV_DIM + pair,
+                                rope.to(mla_ptr.dtype.element_ty),
+                            )
+                        else:
+                            scale = tl.load(mla_scale_ptr)
+                            inv = 1.0 / scale
+                            kv_q = tl.minimum(
+                                tl.maximum(kv_norm * inv, -FP8_MAX), FP8_MAX
+                            )
+                            rope_q = tl.minimum(
+                                tl.maximum(rope * inv, -FP8_MAX), FP8_MAX
+                            )
+                            tl.store(
+                                mla_ptr + base + kv_off, _f32_to_fp8_e4m3fn(kv_q)
+                            )
+                            tl.store(
+                                mla_ptr + base + KV_DIM + pair,
+                                _f32_to_fp8_e4m3fn(rope_q),
+                            )
+
+            # ---- Indexer-K LayerNorm + RoPE + UE8M0 FP8 cache. ----
+            # vLLM skips the indexer program when the MLA slot belongs to
+            # another rank.
+            if HAS_INDEXER and ((not HAS_SLOT) or slot_ok):
+                idx_off = tl.arange(0, IDX_BLOCK)
+                idx_mask = idx_off < IDX_DIM
+                ik_val = tl.load(
+                    ik_ptr + tok * ik_stride + idx_off, mask=idx_mask, other=0.0
+                )
+                ik_val = ik_val.to(tl.float32)
+                ik_w = tl.load(
+                    ik_w_ptr + idx_off, mask=idx_mask, other=0.0
+                ).to(tl.float32)
+                ik_b = tl.load(
+                    ik_b_ptr + idx_off, mask=idx_mask, other=0.0
+                ).to(tl.float32)
+
+                mean = tl.sum(ik_val, axis=0) / IDX_DIM
+                diff = tl.where(idx_mask, ik_val - mean, 0.0)
+                var = tl.sum(diff * diff, axis=0) / IDX_DIM
+                rstd = tl.rsqrt(var + ik_eps)
+                normed = diff * rstd * ik_w + ik_b
+
+                pos = tl.load(pos_ptr + tok)
+                in_rope = idx_off < 2 * IDX_HALF
+                if INDEX_INTERLEAVE:
+                    cos_idx = idx_off // 2
+                    partner = tl.where(in_rope, idx_off ^ 1, idx_off)
+                    sign = tl.where(idx_off % 2 == 0, -1.0, 1.0)
+                else:
+                    cos_idx = idx_off % IDX_HALF
+                    partner = tl.where(in_rope, idx_off ^ IDX_HALF, idx_off)
+                    sign = tl.where(idx_off < IDX_HALF, -1.0, 1.0)
+                cs_base = ik_cs_ptr + pos * ik_cs_stride
+                cos = tl.load(cs_base + cos_idx, mask=in_rope, other=1.0).to(
+                    tl.float32
+                )
+                sin = tl.load(
+                    cs_base + IDX_HALF + cos_idx, mask=in_rope, other=0.0
+                ).to(tl.float32)
+                # Re-normalize the rotation partner from the raw row and its
+                # affine: a gather of 4 values per lane over a 128-wide row is
+                # cheaper than slicing/rolling the register tile here.
+                raw_partner = tl.load(
+                    ik_ptr + tok * ik_stride + partner, mask=idx_mask, other=0.0
+                ).to(tl.float32)
+                w_partner = tl.load(
+                    ik_w_ptr + partner, mask=idx_mask, other=0.0
+                ).to(tl.float32)
+                b_partner = tl.load(
+                    ik_b_ptr + partner, mask=idx_mask, other=0.0
+                ).to(tl.float32)
+                normed_partner = (raw_partner - mean) * rstd * w_partner + b_partner
+                roped = normed * cos + sign * normed_partner * sin
+                result = tl.where(in_rope, roped, normed)
+
+                if HAS_IK_OUT:
+                    tl.store(
+                        ik_out_ptr + tok * ik_out_stride + idx_off,
+                        result.to(ik_out_ptr.dtype.element_ty),
+                        mask=idx_mask,
+                    )
+
+                if HAS_IDX_CACHE and slot_ok:
+                    amax = tl.max(tl.abs(result), axis=0)
+                    scale = tl.exp2(
+                        tl.ceil(tl.log2(tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)))
+                    )
+                    ik_q = tl.minimum(
+                        tl.maximum(result / scale, -FP8_MAX), FP8_MAX
+                    )
+                    ik_q = _f32_to_fp8_e4m3fn(ik_q)
+
+                    idx_slot = tl.load(idx_slot_ptr + tok)
+                    block_idx = idx_slot // idx_block_size
+                    block_off = idx_slot % idx_block_size
+                    block_start = block_idx * idx_block_stride
+                    if IDX_SHUFFLE:
+                        value_off = (
+                            block_off // IDX_BLOCK_TILE * IDX_BLOCK_TILE * IDX_DIM
+                            + block_off % IDX_BLOCK_TILE * IDX_HEAD_TILE
+                            + idx_off
+                            // IDX_HEAD_TILE
+                            * IDX_BLOCK_TILE
+                            * IDX_HEAD_TILE
+                            + idx_off % IDX_HEAD_TILE
+                        )
+                    else:
+                        value_off = block_off * IDX_DIM + idx_off
+                    tl.store(
+                        idx_cache_ptr + block_start + value_off, ik_q, mask=idx_mask
+                    )
+                    scale_byte = (
+                        block_start + idx_block_size * IDX_DIM + block_off * 4
+                    )
+                    tl.store(idx_scale_ptr + scale_byte // 4, scale)
+
+
+def _num_warps(q_block: int) -> int:
+    """One warp per CTA won every C550 shape (small tiles, more CTAs/SM)."""
+    if _WARPS_OVERRIDE:
+        return _WARPS_OVERRIDE
+    return 1
+
+
+def _arg_key(arg):
+    if isinstance(arg, torch.Tensor):
+        # Triton specializes on pointer alignment; keep the 16B class in the key
+        # so a cached runner is never reused for a differently aligned buffer.
+        return ("ptr", arg.dtype, arg.data_ptr() % 16)
+    return ("val", arg)
+
+
+def _launch(grid, args, launch_kwargs):
+    """Launch the kernel, reusing its bound CompiledKernel when possible."""
+    if not _LEAN_LAUNCH:
+        _fused_norm_rope_kernel[grid](*args, **launch_kwargs)
+        return
+    key = (
+        grid,
+        tuple(_arg_key(a) for a in args),
+        tuple(sorted(launch_kwargs.items())),
+    )
+    runner = _RUNNERS.get(key)
+    if runner is not None:
+        try:
+            runner(*args)
+            return
+        except Exception:  # pragma: no cover - defensive
+            _RUNNERS.pop(key, None)
+    compiled = _fused_norm_rope_kernel[grid](*args, **launch_kwargs)
+    if isinstance(compiled, tuple):
+        compiled = compiled[0]
+    try:
+        if len(_RUNNERS) >= _RUNNER_LIMIT:
+            _RUNNERS.clear()
+        _RUNNERS[key] = compiled[(grid[0], 1, 1)]
+    except Exception:  # pragma: no cover - defensive
+        pass
+
+
+def fused_norm_rope(
+    positions: torch.Tensor,
+    q_c: torch.Tensor,
+    q_rms_norm_w: torch.Tensor,
+    q_rms_eps: float,
+    kv_c: torch.Tensor,
+    kv_rms_norm_w: torch.Tensor,
+    kv_rms_eps: float,
+    k_pe: torch.Tensor,
+    k_rope_cos_sin_cache: torch.Tensor,
+    index_k: torch.Tensor | None,
+    index_k_layer_norm_w: torch.Tensor | None,
+    index_k_layer_norm_bias: torch.Tensor | None,
+    index_k_layer_norm_eps: float,
+    index_k_rope_cos_sin_cache: torch.Tensor | None,
+    topk_indices_buffer: torch.Tensor,
+    slot_mapping: torch.Tensor | None = None,
+    indexer_slot_mapping: torch.Tensor | None = None,
+    indexer_k_cache: torch.Tensor | None = None,
+    indexer_cache_shuffled: bool = False,
+    mla_kv_cache: torch.Tensor | None = None,
+    mla_kv_cache_dtype: str = "auto",
+    mla_k_scale: torch.Tensor | None = None,
+    has_indexer: bool = True,
+    index_rope_interleave: bool = False,
+    q_c_out: torch.Tensor | None = None,
+    kv_c_out: torch.Tensor | None = None,
+    k_pe_out: torch.Tensor | None = None,
+    index_k_out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """MetaX entry point; same contract as the portable implementation."""
+    if mla_kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla"):
+        # Byte-packed DS-MLA cache: keep the portable Triton path.
+        return _portable_fused_norm_rope(
+            positions,
+            q_c,
+            q_rms_norm_w,
+            q_rms_eps,
+            kv_c,
+            kv_rms_norm_w,
+            kv_rms_eps,
+            k_pe,
+            k_rope_cos_sin_cache,
+            index_k,
+            index_k_layer_norm_w,
+            index_k_layer_norm_bias,
+            index_k_layer_norm_eps,
+            index_k_rope_cos_sin_cache,
+            topk_indices_buffer,
+            slot_mapping=slot_mapping,
+            indexer_slot_mapping=indexer_slot_mapping,
+            indexer_k_cache=indexer_k_cache,
+            indexer_cache_shuffled=indexer_cache_shuffled,
+            mla_kv_cache=mla_kv_cache,
+            mla_kv_cache_dtype=mla_kv_cache_dtype,
+            mla_k_scale=mla_k_scale,
+            has_indexer=has_indexer,
+            index_rope_interleave=index_rope_interleave,
+            q_c_out=q_c_out,
+            kv_c_out=kv_c_out,
+            k_pe_out=k_pe_out,
+            index_k_out=index_k_out,
+        )
+
+    args = _prepare_fused_norm_rope(
+        positions,
+        q_c,
+        q_rms_norm_w,
+        q_rms_eps,
+        kv_c,
+        kv_rms_norm_w,
+        kv_rms_eps,
+        k_pe,
+        k_rope_cos_sin_cache,
+        index_k,
+        index_k_layer_norm_w,
+        index_k_layer_norm_bias,
+        index_k_layer_norm_eps,
+        index_k_rope_cos_sin_cache,
+        topk_indices_buffer,
+        slot_mapping,
+        indexer_slot_mapping,
+        indexer_k_cache,
+        indexer_cache_shuffled,
+        mla_kv_cache,
+        mla_kv_cache_dtype,
+        mla_k_scale,
+        has_indexer,
+        index_rope_interleave,
+        q_c_out,
+        kv_c_out,
+        k_pe_out,
+        index_k_out,
+    )
+    num_tokens = args["num_tokens"]
+    if num_tokens == 0:
+        return args["q_c_out"]
+
+    device = args["device"]
+
+    # Indexer cache: byte pointer for values, f32 view for the per-token scale.
+    if indexer_k_cache is not None:
+        idx_cache_u8 = indexer_k_cache.view(torch.uint8)
+        idx_scale_ptr = idx_cache_u8.view(torch.float32)
+        idx_block_size = indexer_k_cache.shape[1]
+        idx_block_stride = indexer_k_cache.stride(0)
+        idx_head_tile = (
+            _INDEXER_CACHE_HEAD_TILE_BYTES // indexer_k_cache.element_size()
+        )
+    else:
+        idx_cache_u8 = _dummy((1,), torch.uint8, device)
+        idx_scale_ptr = _dummy((1,), torch.float32, device)
+        idx_block_size = 1
+        idx_block_stride = 0
+        idx_head_tile = _INDEXER_CACHE_HEAD_TILE_BYTES
+
+    # MLA cache: bf16 pointer or byte pointer for the per-tensor FP8 layout.
+    mla_mode = _MLA_NONE
+    mla_block_stride = 0
+    mla_entry_stride = 0
+    mla_block_size = 1
+    mla_ptr = _dummy((1,), torch.bfloat16, device)
+    if mla_kv_cache is not None:
+        mla_block_size = mla_kv_cache.shape[1]
+        mla_block_stride = mla_kv_cache.stride(0)
+        mla_entry_stride = mla_kv_cache.stride(1)
+        if args["mla_fp8"]:
+            mla_mode = _MLA_FP8
+            mla_ptr = mla_kv_cache.view(torch.uint8)
+        else:
+            mla_mode = _MLA_BF16
+            mla_ptr = mla_kv_cache
+
+    mla_scale = args["mla_scale"]
+    if mla_scale is None:
+        mla_scale = _dummy((1,), torch.float32, device)
+
+    slot_mapping = args["slot_mapping"]
+    indexer_slot_mapping = args["indexer_slot_mapping"]
+    q_dim = args["q_dim"]
+    q_block = args["q_block"]
+    idx_dim = args["index_k_dim"]
+    topk = args["topk_len"]
+    topk_block = min(_TOPK_BLOCK_CAP, triton.next_power_of_2(max(topk, 1)))
+    tokens_per_cta = 1 if num_tokens == 1 else _TOKENS_PER_CTA
+    grid = (triton.cdiv(num_tokens, tokens_per_cta),)
+
+    kernel_args = (
+        positions,
+        args["q_c"],
+        args["q_c_stride"],
+        args["q_rms_norm_w"],
+        args["q_rms_eps"],
+        args["q_c_out"],
+        args["q_c_out_stride"],
+        q_dim,
+        q_block,
+        args["kv_c"],
+        args["kv_stride"],
+        args["kv_rms_norm_w"],
+        args["kv_rms_eps"],
+        args["kv_c_out"] if args["kv_c_out"] is not None else args["kv_c"],
+        args["kv_out_stride"],
+        args["kv_dim"],
+        args["kv_c_out"] is not None,
+        args["k_pe"],
+        args["kpe_stride"],
+        args["kpe_cos_sin"],
+        args["kpe_cos_sin_stride"],
+        args["k_pe_out"] if args["k_pe_out"] is not None else args["k_pe"],
+        args["kpe_out_stride"],
+        args["kpe_half_rot"],
+        args["k_pe_out"] is not None,
+        args["index_k"],
+        args["index_k_stride"],
+        args["index_k_w"],
+        args["index_k_b"],
+        args["index_k_eps"],
+        args["index_k_cos_sin"],
+        args["index_k_cos_sin_stride"],
+        args["index_k_out"] if args["index_k_out"] is not None else args["index_k"],
+        args["index_k_out_stride"],
+        idx_dim,
+        args["index_k_block"],
+        args["index_k_half_rot"],
+        args["index_k_out"] is not None,
+        slot_mapping if slot_mapping is not None else idx_cache_u8,
+        (
+            indexer_slot_mapping
+            if indexer_slot_mapping is not None
+            else (slot_mapping if slot_mapping is not None else idx_cache_u8)
+        ),
+        slot_mapping is not None,
+        idx_cache_u8,
+        idx_scale_ptr,
+        idx_block_size,
+        idx_block_stride,
+        indexer_k_cache is not None,
+        args["idx_cache_shuffle"],
+        _INDEXER_CACHE_BLOCK_TILE,
+        idx_head_tile,
+        mla_ptr,
+        mla_block_stride,
+        mla_entry_stride,
+        mla_block_size,
+        mla_mode,
+        mla_scale,
+        args["topk"],
+        args["topk_stride"],
+        topk,
+        topk_block,
+        args["has_indexer"],
+        args["index_interleave"],
+        _FP8_MAX,
+        tokens_per_cta,
+        num_tokens,
+    )
+
+    with torch_device_fn.device(device):
+        _launch(
+            grid,
+            kernel_args,
+            {"num_warps": _num_warps(q_block), "num_stages": 1},
+        )
+    return args["q_c_out"]
+
+
+__all__ = ["fused_norm_rope"]

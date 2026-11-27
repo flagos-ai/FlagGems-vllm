@@ -32,6 +32,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._metax.ops.fused_recurrent import (
     fused_recurrent_gated_delta_rule_packed_decode,
 )
@@ -69,6 +70,7 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_norm_rope",
     "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_gated_delta_rule_packed_decode",
     "gdn_w8a16",
