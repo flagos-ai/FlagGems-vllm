@@ -63,6 +63,7 @@ def main():
         _cache_views,
         _fused_deepseek_v4_kv_rope_insert_kernel,
         _get_vector_core_count,
+        _launch_shape,
     )
 
     if "._ascend.ops." not in (
@@ -70,7 +71,7 @@ def main():
     ):
         raise RuntimeError("public API did not resolve to the Ascend override")
     core_count = _get_vector_core_count(args.device)
-    counts = args.tokens or (1, core_count * 2 + 3)
+    counts = args.tokens or (1, core_count * 8 + 3)
     versions = {}
     for name in ("torch", "torch-npu", "triton", "triton-ascend", "flagtree"):
         try:
@@ -107,7 +108,7 @@ def main():
                     kind = _validate_inputs(*inputs)
                     kv, cache, slots, positions, table, _, scale, _ = inputs
                     byte_cache, bf16_cache = _cache_views(kv, cache, kind)
-                    programs = min(count, core_count)
+                    programs, tile_rows = _launch_shape(count, args.device, kind)
                     compiled = _fused_deepseek_v4_kv_rope_insert_kernel.warmup(
                         kv,
                         byte_cache,
@@ -122,7 +123,7 @@ def main():
                         CACHE_BLOCK_SIZE=block_size,
                         CACHE_KIND=kind,
                         NUM_PROGRAMS=programs,
-                        GROUP_SIZE=32 if kind == 3 else 64,
+                        TILE_ROWS=tile_rows,
                         grid=(programs,),
                     )
                     if compiled is None or not hasattr(compiled, "asm"):

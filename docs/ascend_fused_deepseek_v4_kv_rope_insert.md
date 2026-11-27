@@ -11,6 +11,34 @@ NCU identified HBM bandwidth as the highest utilization resource in each
 case, so all records use the measured bandwidth factor `0.389412`.
 Both sides used non-Graph timing.
 
+The optimized kernel was measured with the same 40 records and input
+generation rules. The mean is an equal-weight arithmetic mean across cases.
+
+| Cache format | Cases | Mean vs Base | Minimum vs Base | Below 0.8x |
+|---|---:|---:|---:|---:|
+| BF16 | 10 | 12.722x | 0.663x | 1 |
+| Per-tensor FP8 | 10 | 7.832x | 0.112x | 3 |
+| V4 packed | 10 | 6.533x | 0.138x | 2 |
+| MXFP8 | 10 | 5.911x | 0.0728x | 3 |
+| Overall | 40 | 8.250x | 0.0728x | 9 |
+
+The mean exceeds 0.95x. Nine cases at M=2048, 8192 or 16384 fall below the
+0.8x per-case floor. At M=16384, BF16 took 100.217 us and V4 packed took
+440.770 us. MXFP8 had the lowest ratio, with 772.491 us against a normalized
+reference of 56.208 us. Splitting V4 packed encoding and scatter into two
+kernels increased elapsed time in the large-shape trial.
+
+On the optimized source, 81 functional cases passed on 910B4 and 37 were
+skipped by the test suite. The compilation tool passed all 16 cases
+covering four formats, S=32/64 and one-row or larger launches. The 45
+standalone CPU reference tests also passed.
+
+The M=16384 stress case produced identical cache bytes before and after
+optimization in two repetitions per format. Against the CPU oracle, both
+versions had the same 10 BF16, 10 V4 packed and 2 MXFP8 RoPE-byte differences.
+
+### Initial kernel results
+
 | Cache format | Cases | Mean vs Base | Minimum vs Base |
 |---|---:|---:|---:|
 | BF16 | 10 | 0.317x | 0.00230x |
@@ -19,7 +47,7 @@ Both sides used non-Graph timing.
 | MXFP8 | 10 | 0.293x | 0.00190x |
 | Overall | 40 | 0.292x | 0.00147x |
 
-All 40 cases are below the 0.8x floor. For V4 packed at M=16384, measured
+All 40 initial cases were below the 0.8x floor. For V4 packed at M=16384, measured
 latency is 23.744 us on H800 and 41,471.945 us on 910B4. The normalized
 H800 reference is 60.974 us. The device run used the merged benchmark and
 the previously validated Ascend runtime checkout with a byte-identical
@@ -43,10 +71,17 @@ files were imported; unrelated upstream changes were excluded.
 - Dispatch on cache kind before compiling. BF16 and per-tensor FP8 use the
   actual block/token strides. Packed V4/MXFP8 use actual block strides and
   separate page data/scale regions, with exactly the NVIDIA byte layout.
-- One program iterates over tokens spaced by the launch grid, bounded by the
-  runtime vector-core count, cached per device. Dimension offsets stay INT32;
-  token/page bases stay INT64. The cache allocation must have fewer than 2^31
-  slots. Packed V4 requires a BF16-compatible, aligned no-copy cache view.
+- The grid is bounded by the runtime vector-core count. Each program owns a
+  contiguous range of tokens. Small calls use one row per tile. Large calls
+  use eight BF16 or four V4 packed rows per tile. The per-tensor FP8 and
+  MXFP8 paths use row-local encoding to limit UB usage.
+- KV tiles and RoPE table rows use contiguous loads. Even and odd RoPE lanes
+  are selected in UB. The scatter extracts a contiguous UB row for each
+  live slot. V4 packed combines its quantized prefix and BF16 tail into a
+  single 576-byte payload store, with scale bytes written to the page footer.
+- Dimension offsets stay INT32 and token/page bases stay INT64. The cache
+  allocation must have fewer than 2^31 slots. Packed V4 uses a BF16-aligned,
+  no-copy cache view.
 - RoPE and group maxima use FP32. Packed paths round RoPE to BF16 before
   quantizing; the per-tensor FP8 path retains the FP32 RoPE result.
 - E4M3 bytes use software round-to-nearest-even conversion with finite
@@ -54,9 +89,8 @@ files were imported; unrelated upstream changes were excluded.
   to a power of two; normalization multiplies by its inverse.
 - All production computation stays inside Triton. Torch calls in host dispatch
   are metadata access and no-copy dtype views. No Torch/Ascend C fallback.
-- This first Ascend version fixes semantic group sizes (64/32) and a core-bound
-  launch; there is no autotuner or claimed optimal tiling. The inherited NVIDIA
-  mapping keeps PR #1083's documented no-autotune exemption.
+- Ascend uses fixed per-format tile sizes selected on 910B4. Group sizes of
+  64 for V4 packed and 32 for MXFP8 are part of the cache layout.
 - Finite model activations are the primary packed-format workload. Non-finite
   grouped quantization and cross-device FMA behavior need device investigation;
   no stronger bitwise equivalence claim is made without native comparisons.
