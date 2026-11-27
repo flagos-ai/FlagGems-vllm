@@ -66,6 +66,7 @@ SHAPES = (
 def _make_inputs(
     num_tokens, num_tokens_insert, cache_block_size, cache_format, **input_kwargs
 ):
+    input_kwargs.setdefault("cache_fill", 0xA5)
     binding = {
         "num_tokens": num_tokens,
         "num_tokens_insert": num_tokens_insert,

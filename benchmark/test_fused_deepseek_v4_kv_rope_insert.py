@@ -14,10 +14,9 @@
 
 import os
 
+import flaggems_vllm
 import pytest
 import torch
-
-import flaggems_vllm
 from baseline.fused_deepseek_v4_kv_rope_insert import (
     CACHE_FORMATS,
     OP_NAME,
@@ -44,10 +43,7 @@ elif flaggems_vllm.vendor_name == "hygon":
     )
     BENCHMARK_FORMATS = ("packed_v4",)
 
-pytestmark = [
-    pytest.mark.fused_deepseek_v4_kv_rope_insert,
-    pytest.mark.skipif(VLLM_REF is None, reason="vLLM native op unavailable"),
-]
+pytestmark = pytest.mark.fused_deepseek_v4_kv_rope_insert
 
 
 class FusedDeepseekV4KVRopeInsertBenchmark(base.Benchmark):
@@ -71,8 +67,15 @@ class FusedDeepseekV4KVRopeInsertBenchmark(base.Benchmark):
 
 @pytest.mark.parametrize("cache_format", BENCHMARK_FORMATS)
 def test_fused_deepseek_v4_kv_rope_insert(cache_format):
+    if VLLM_REF is None and base.Config.base_data is None:
+        pytest.skip("Native baseline unavailable; supply NVIDIA data with --base-data")
     torch.manual_seed(0)
     bench = FusedDeepseekV4KVRopeInsertBenchmark(cache_format)
+    if VLLM_REF is None:
+        print("baseline: NVIDIA --base-data", "cache_format:", cache_format)
+        bench.run()
+        return
+
     label = f"vLLM native ({flaggems_vllm.vendor_name})"
     if flaggems_vllm.vendor_name == "mthreads":
         label = "official vllm-musa Triton (zero Q)"

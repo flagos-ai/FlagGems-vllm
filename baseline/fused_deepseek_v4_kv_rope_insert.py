@@ -24,6 +24,7 @@ import torch
 OP_NAME = "fused_deepseek_v4_kv_rope_insert"
 DTYPES = [torch.bfloat16]
 IS_INPLACE = True
+MUTATED_INPUTS = (1,)
 
 MTHREADS_SOURCE_SHA256 = (
     "3fcb87272adac3975d3c5dad292a3e815dd72ab1345d125e0533e79dd3d19f6c"
@@ -222,12 +223,16 @@ def torch_reference(
     _assume_all_valid=False,
     _rope_fma_on_cos=False,
     _rope_fma_on_even=False,
+    _rope_unfused=False,
 ):
     """Complete unfused reference, preserving input KV and physical cache gaps.
 
     _assume_all_valid is a benchmark-only contract: its input builder supplies
     exclusively live slots, avoiding data-dependent nonzero during graph capture.
     General correctness tests retain negative-slot coverage.
+
+    _rope_unfused is a CPU-oracle policy for Ascend's observed separate FP32
+    multiply/add lowering. It does not establish NVIDIA FMA equivalence.
     """
     count = slot_mapping.numel()
     if count == 0:
@@ -267,9 +272,12 @@ def torch_reference(
         )
     else:
         rotated[:, 448::2] = pairs[:, :, 0] * cosine - pairs[:, :, 1] * sine
-        rotated[:, 449::2] = torch.addcmul(
-            pairs[:, :, 1] * cosine, pairs[:, :, 0], sine
-        )
+        if _rope_unfused:
+            rotated[:, 449::2] = pairs[:, :, 1] * cosine + pairs[:, :, 0] * sine
+        else:
+            rotated[:, 449::2] = torch.addcmul(
+                pairs[:, :, 1] * cosine, pairs[:, :, 0], sine
+            )
     block = slots // cache_block_size
     offset = slots % cache_block_size
 
@@ -389,7 +397,7 @@ def build_inputs(
     slot_mapping=None,
     position_offset=0,
     scale_value=0.5,
-    cache_fill=0xA5,
+    cache_fill=0,
 ):
     num_tokens = binding["num_tokens"]
     num_insert = binding["num_tokens_insert"]

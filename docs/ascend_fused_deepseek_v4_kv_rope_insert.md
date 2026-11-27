@@ -1,5 +1,10 @@
 # Ascend: fused_deepseek_v4_kv_rope_insert
 
+The Ascend benchmark reports `vs Base` using `--base-data` from the NVIDIA
+vLLM v0.32.0 native operator. It matches each cache format and input shape,
+then normalizes the latency ratio using the measured hardware factor for
+the bottleneck identified by NCU.
+
 Initial implementation for Ascend 910B4/A2; 910C/A3 needs separate validation.
 The vLLM v0.32.0 contract and the NVIDIA implementation in PR #1083 are the
 semantic reference. PR #849 supplies the core-bound, strided-task launch pattern.
@@ -42,15 +47,14 @@ Initial development used macOS ARM without CANN/Triton Ascend or an NPU.
 Python compilation, CPU reference checks, packaging, and linting are local
 checks; subsequent Linux/NPU validation is reported separately below.
 
-An independent Torch reference belongs only to `baseline/`; production code
-never imports it. Device tests run against it when the CUDA native op is
-unavailable. FP8 conversion in that reference uses a software byte encoder so
-an NPU FP8 cast kernel is not required. Report a Torch baseline as Torch,
-not as a fused Ascend C baseline.
+The independent Torch reference in `baseline/` checks cache bytes on devices
+without a native reference. Its software byte encoder covers the three FP8
+formats on 910B4.
 
-The BF16 Ascend C combination (partial rotary mul + scatter) remains a separate
-candidate baseline; it is not the production implementation and is not assumed
-available in every server image.
+The BF16 Ascend C combination of partial rotary mul and ScatterNdUpdateSk
+matched cache bytes in ten component and composition cases on 910B4.
+Its verification bridge synchronizes each native call. The current timing
+uses the NVIDIA reference across all four formats.
 
 ## Local checks (2026-11-11)
 
@@ -131,11 +135,11 @@ python tools/compile_fused_deepseek_v4_kv_rope_insert_ascend.py \
 python -m pytest -q tests/test_fused_deepseek_v4_kv_rope_insert.py --quick
 python -m pytest -q tests/test_fused_deepseek_v4_kv_rope_insert.py
 
-# 3. Operator microbenchmarks; Ascend prints "Torch unfused reference" baseline.
+# 3. Measure the device kernels and report the normalized comparison.
 python -m pytest -q -s benchmark/test_fused_deepseek_v4_kv_rope_insert.py \
-  --level core --mode kernel
-python -m pytest -q -s benchmark/test_fused_deepseek_v4_kv_rope_insert.py \
-  --level core --mode operator
+  --level core --mode kernel --parallel 0 \
+  --base-data=/path/to/op_vllm_perf_baseline.json \
+  --record json --output=ascend_kv_rope_benchmark.json
 ```
 
 The compilation tool rejects `TRITON_INTERPRET` and calls the real Triton
@@ -147,14 +151,21 @@ was checked. Record actual CANN/driver versions alongside the report.
 Correctness tests use native vLLM on CUDA and the independent Torch reference
 on Ascend. They compare cache bytes, including untouched regions. Investigate
 any RoPE/FMA or quantization mismatch before accepting performance results.
-Benchmark inputs contain only valid unique slots so the unfused Torch path
-has fixed shapes; correctness tests separately retain invalid/omitted rows.
-Decode and prefill timing here measures this operator, not full model throughput.
+The benchmark uses unique live slots and masks the last row when M is
+greater than one.
 
 The initial active set is the ten `(N,M,S)` shapes in
 `baseline/fused_deepseek_v4_kv_rope_insert.py`, across all four cache formats;
 the core shape list is registered in `benchmark/core_shapes.yaml`. Report
-per-case milliseconds (lower is better) and baseline/implementation speedup
-(higher is better). No device performance acceptance or profiling has happened.
-Keep compile/correctness failures separate from benchmark results. The checkout
-contains `workflow.md`; its referenced `optimization.md`/`deep_opt.md` are absent.
+per-case milliseconds and `(NVIDIA native ms / Ascend Triton ms) / factor`.
+The factor is the Ascend-to-NVIDIA measured resource ratio from
+`tools/hardware_specs.json`, selected per case by its NCU bottleneck.
+
+Collect the matching NVIDIA file on a single H800 with Nsight Compute on PATH
+and the vLLM v0.32.0 native operator available:
+
+```sh
+BASELINE_TASK_EXIT=1 python tools/collect_baseline_nvidia.py \
+  --ops fused_deepseek_v4_kv_rope_insert --reference-chip H800 \
+  --output op_vllm_perf_baseline.json --report-dir ncu_reports
+```

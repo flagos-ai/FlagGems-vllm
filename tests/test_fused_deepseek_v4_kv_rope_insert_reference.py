@@ -18,7 +18,6 @@ import math
 
 import pytest
 import torch
-
 from baseline.fused_deepseek_v4_kv_rope_insert import (
     CACHE_FORMATS,
     build_inputs,
@@ -246,6 +245,42 @@ def test_mthreads_reference_fma_and_negative_zero(
     )
     expected = torch.tensor(value, dtype=torch.bfloat16).view(torch.int16)
     assert torch.equal(cache[0, 0, dimension].view(torch.int16), expected)
+
+
+@pytest.mark.parametrize(
+    "even,odd,cosine,sine,fma_value,unfused_value",
+    [
+        (
+            -0.75390625,
+            -1.015625,
+            -0.6124577522277832,
+            0.7905033230781555,
+            0.0260009765625,
+            0.026123046875,
+        ),
+        (
+            -0.8046875,
+            -0.28125,
+            0.9440011382102966,
+            -0.32994234561920166,
+            1.7415732145309448e-7,
+            1.7881393432617188e-7,
+        ),
+    ],
+)
+def test_ascend_unfused_cpu_oracle_keeps_fma_difference_explicit(
+    even, odd, cosine, sine, fma_value, unfused_value
+):
+    kv = torch.zeros(1, 512, dtype=torch.bfloat16)
+    kv[:, 448::2], kv[:, 449::2] = even, odd
+    table = torch.empty(1, 64)
+    table[:, :32], table[:, 32:] = cosine, sine
+    cache = torch.zeros(1, 32, 512, dtype=torch.bfloat16)
+    args = kv, cache, torch.tensor([0]), torch.tensor([0]), table, 32
+    torch_reference(*args)
+    assert cache[0, 0, 449].item() == fma_value
+    torch_reference(*args, _rope_unfused=True)
+    assert cache[0, 0, 449].item() == unfused_value
 
 
 def _native_fp8_bytes(values):
