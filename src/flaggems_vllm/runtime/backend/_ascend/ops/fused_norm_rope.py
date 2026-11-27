@@ -248,6 +248,10 @@ def _fused_norm_rope_kernel(
         kpe_rot = tl.join(
             kpe_even * cos - kpe_odd * sin, kpe_odd * cos + kpe_even * sin
         )
+        # A 2-D [HALF, 2] store is lowered to per-byte writes on AICore; the
+        # flattened view keeps the RoPE write a single contiguous vector.
+        kpe_flat = tl.arange(0, 2 * KPE_HALF)
+        kpe_rot_flat = tl.reshape(kpe_rot, (2 * KPE_HALF,))
 
         if HAS_KV_OUT:
             tl.store(
@@ -256,8 +260,8 @@ def _fused_norm_rope_kernel(
             )
         if HAS_KPE_OUT:
             tl.store(
-                kpe_out_ptr + tok * kpe_out_stride + pair,
-                kpe_rot.to(kpe_out_ptr.dtype.element_ty),
+                kpe_out_ptr + tok * kpe_out_stride + kpe_flat,
+                kpe_rot_flat.to(kpe_out_ptr.dtype.element_ty),
             )
 
         if MLA_MODE != 0:
@@ -272,8 +276,8 @@ def _fused_norm_rope_kernel(
                         kv_norm.to(mla_ptr.dtype.element_ty),
                     )
                     tl.store(
-                        mla_ptr + base + KV_DIM + pair,
-                        kpe_rot.to(mla_ptr.dtype.element_ty),
+                        mla_ptr + base + KV_DIM + kpe_flat,
+                        kpe_rot_flat.to(mla_ptr.dtype.element_ty),
                     )
                 elif MLA_MODE == 2:
                     mla_scale = tl.load(mla_scale_ptr)
@@ -287,10 +291,10 @@ def _fused_norm_rope_kernel(
                         ),
                     )
                     tl.store(
-                        mla_ptr + base + KV_DIM + pair,
+                        mla_ptr + base + KV_DIM + kpe_flat,
                         _f32_to_e4m3_bits(
                             tl.minimum(
-                                tl.maximum(kpe_rot / mla_scale, -FP8_MAX_C),
+                                tl.maximum(kpe_rot_flat / mla_scale, -FP8_MAX_C),
                                 FP8_MAX_C,
                             )
                         ),
@@ -335,8 +339,8 @@ def _fused_norm_rope_kernel(
                         )
                     rope_dst = base // 2 + (KV_DIM // 2 + 8)
                     tl.store(
-                        mla_bf16_ptr + rope_dst + pair,
-                        kpe_rot.to(mla_bf16_ptr.dtype.element_ty),
+                        mla_bf16_ptr + rope_dst + kpe_flat,
+                        kpe_rot_flat.to(mla_bf16_ptr.dtype.element_ty),
                     )
 
         # ---- Top-k clear: shared layers reuse the previous indexer's buffer. ----
