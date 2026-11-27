@@ -24,9 +24,10 @@ four fused stages back to back:
 
 What differs from the generic/Hopper kernels, and why:
 
-1. One program per token instead of a ``(token, part)`` 2D grid. Launches cost
-   far more than an extra register-resident stage here, and the per-token row
-   stays in the Unified Buffer between the four stages.
+1. One program handles up to ``_BLOCK_TOKENS`` tokens instead of a ``(token, part)``
+   2D grid. Program-level fixed cost dominates on AICore, so a block of rows
+   amortises one vector-core wave while the row tiles stay in the Unified
+   Buffer across the four stages.
 2. FP8 conversion goes through ``_f32_to_e4m3_bits``: BiShengIR has no
    ``float8_e4m3fn``. The UE8M0 scale uses ``exp2(ceil(log2(x)))`` on a
    ``[1, D]`` tile; AICore has no scalar float-to-integer conversion.
@@ -66,6 +67,9 @@ from flaggems_vllm.runtime.backend._ascend.fused.fused_deepseek_v4_qnorm_rope_kv
     _f32_to_e4m3_bits,
     _ue8m0_scale,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import (
+    _f32_to_fp8_e4m3fn,
+)
 
 # The runtime rejects a launch whose program count exceeds this, reporting it as
 # an invalid coreDim. It is a launch-API limit, not an occupancy one.
@@ -74,6 +78,7 @@ MAX_PROGRAMS_PER_LAUNCH = 65535
 FP8_MAX = 448.0
 INDEXER_CACHE_BLOCK_TILE = 16
 INDEXER_CACHE_HEAD_TILE_BYTES = 16
+_BLOCK_TOKENS = 4
 
 # MLA cache layouts.
 MLA_NONE = 0
@@ -200,311 +205,316 @@ def _fused_norm_rope_kernel(
     HAS_INDEXER: tl.constexpr,
     IDX_INTERLEAVE: tl.constexpr,
     FP8_MAX_C: tl.constexpr,
+    BT: tl.constexpr,
     pid_offset,
     num_tokens,
 ):
-    tok = tl.program_id(0).to(tl.int64) + pid_offset
-    if tok < num_tokens:
-        slot = 0
-        slot_ok = True
-        if HAS_SLOT:
-            slot = tl.load(slot_ptr + tok)
-            slot_ok = slot >= 0
+    # BT tokens per program: programs are the dominant fixed cost here,
+    # so a block of rows amortises one vector-core wave.
+    tok_base = (tl.program_id(0).to(tl.int64) + pid_offset) * BT
+    for tok_i in tl.static_range(BT):
+        tok = tok_base + tok_i
+        if tok < num_tokens:
+            slot = 0
+            slot_ok = True
+            if HAS_SLOT:
+                slot = tl.load(slot_ptr + tok)
+                slot_ok = slot >= 0
 
-        # ---- Q RMSNorm: two chunked passes over the row, no masks. ----
-        var = 0.0
-        for chunk in tl.static_range(Q_NCHUNK):
-            q_off = chunk * Q_CHUNK + tl.arange(0, Q_CHUNK)
-            q_val = tl.load(q_ptr + tok * q_stride + q_off).to(tl.float32)
-            var += tl.sum(q_val * q_val, axis=0)
-        q_rstd = 1.0 / tl.sqrt(var / Q_DIM + q_eps)
-        for chunk in tl.static_range(Q_NCHUNK):
-            q_off = chunk * Q_CHUNK + tl.arange(0, Q_CHUNK)
-            q_val = tl.load(q_ptr + tok * q_stride + q_off).to(tl.float32)
-            q_w = tl.load(q_w_ptr + q_off).to(tl.float32)
-            q_norm = q_val * q_rstd * q_w
-            tl.store(
-                q_out_ptr + tok * q_out_stride + q_off,
-                q_norm.to(q_out_ptr.dtype.element_ty),
-            )
-
-        # ---- KV RMSNorm + interleaved RoPE. ----
-        kv_off = tl.arange(0, KV_DIM)
-        kv_val = tl.load(kv_ptr + tok * kv_stride + kv_off).to(tl.float32)
-        kv_w = tl.load(kv_w_ptr + kv_off).to(tl.float32)
-        kv_var = tl.sum(kv_val * kv_val, axis=0) / KV_DIM
-        kv_rstd = 1.0 / tl.sqrt(kv_var + kv_eps)
-        kv_norm = kv_val * kv_rstd * kv_w
-
-        pos = tl.load(pos_ptr + tok)
-        half = tl.arange(0, KPE_HALF)
-        pair = half[:, None] * 2 + tl.arange(0, 2)[None, :]
-        kpe_val = tl.load(kpe_ptr + tok * kpe_stride + pair).to(tl.float32)
-        kpe_even, kpe_odd = tl.split(kpe_val)
-        cos = tl.load(cos_sin_ptr + pos * cos_sin_stride + half).to(tl.float32)
-        sin = tl.load(
-            cos_sin_ptr + pos * cos_sin_stride + KPE_HALF + half
-        ).to(tl.float32)
-        kpe_rot = tl.join(
-            kpe_even * cos - kpe_odd * sin, kpe_odd * cos + kpe_even * sin
-        )
-        # A 2-D [HALF, 2] store is lowered to per-byte writes on AICore; the
-        # flattened view keeps the RoPE write a single contiguous vector.
-        kpe_flat = tl.arange(0, 2 * KPE_HALF)
-        kpe_rot_flat = tl.reshape(kpe_rot, (2 * KPE_HALF,))
-
-        if HAS_KV_OUT:
-            tl.store(
-                kv_out_ptr + tok * kv_out_stride + kv_off,
-                kv_norm.to(kv_out_ptr.dtype.element_ty),
-            )
-        if HAS_KPE_OUT:
-            tl.store(
-                kpe_out_ptr + tok * kpe_out_stride + kpe_flat,
-                kpe_rot_flat.to(kpe_out_ptr.dtype.element_ty),
-            )
-
-        if MLA_MODE != 0:
-            if slot_ok:
-                block_idx = slot // MLA_BLOCK_SIZE
-                block_off = slot % MLA_BLOCK_SIZE
-                base = block_idx * mla_block_stride + block_off * mla_entry_stride
-
-                if MLA_MODE == 1:
-                    tl.store(
-                        mla_ptr + base + kv_off,
-                        kv_norm.to(mla_ptr.dtype.element_ty),
-                    )
-                    tl.store(
-                        mla_ptr + base + KV_DIM + kpe_flat,
-                        kpe_rot_flat.to(mla_ptr.dtype.element_ty),
-                    )
-                elif MLA_MODE == 2:
-                    mla_scale = tl.load(mla_scale_ptr)
-                    tl.store(
-                        mla_ptr + base + kv_off,
-                        _f32_to_e4m3_bits(
-                            tl.minimum(
-                                tl.maximum(kv_norm / mla_scale, -FP8_MAX_C),
-                                FP8_MAX_C,
-                            )
-                        ),
-                    )
-                    tl.store(
-                        mla_ptr + base + KV_DIM + kpe_flat,
-                        _f32_to_e4m3_bits(
-                            tl.minimum(
-                                tl.maximum(kpe_rot_flat / mla_scale, -FP8_MAX_C),
-                                FP8_MAX_C,
-                            )
-                        ),
-                    )
-                else:
-                    # fp8_ds_mla: per-MLA_TILE_DIM-tile FP8 NoPE with a
-                    # power-of-two float32 scale, then a bf16 RoPE tail.
-                    tile_off = tl.arange(0, MLA_TILE_DIM)
-                    for tile in tl.static_range(MLA_NUM_TILES):
-                        t_off = tile * MLA_TILE_DIM + tile_off
-                        t_val = tl.load(kv_ptr + tok * kv_stride + t_off).to(
-                            tl.float32
-                        )
-                        t_w = tl.load(kv_w_ptr + t_off).to(tl.float32)
-                        t_norm = t_val * kv_rstd * t_w
-                        t_2d = tl.reshape(t_norm, (1, MLA_TILE_DIM))
-                        t_amax = tl.max(tl.abs(t_2d), axis=1)
-                        t_scale, _t_code = _ue8m0_scale(
-                            tl.maximum(t_amax * (1.0 / FP8_MAX_C), 1e-4)
-                        )
-                        tl.store(
-                            mla_ptr + base + t_off,
-                            tl.reshape(
-                                _f32_to_e4m3_bits(
-                                    tl.minimum(
-                                        tl.maximum(
-                                            t_2d / t_scale[:, None], -FP8_MAX_C
-                                        ),
-                                        FP8_MAX_C,
-                                    )
-                                ),
-                                (MLA_TILE_DIM,),
-                            ),
-                        )
-                        tl.store(
-                            mla_f32_ptr
-                            + base // 4
-                            + KV_DIM // 4
-                            + tile
-                            + tl.arange(0, 1),
-                            t_scale,
-                        )
-                    rope_dst = base // 2 + (KV_DIM // 2 + 8)
-                    tl.store(
-                        mla_bf16_ptr + rope_dst + kpe_flat,
-                        kpe_rot_flat.to(mla_bf16_ptr.dtype.element_ty),
-                    )
-
-        # ---- Top-k clear: shared layers reuse the previous indexer's buffer. ----
-        if HAS_INDEXER:
-            for chunk in tl.static_range(TOPK_NCHUNK):
-                t_off = chunk * TOPK_CHUNK + tl.arange(0, TOPK_CHUNK)
+            # ---- Q RMSNorm: two chunked passes over the row, no masks. ----
+            var = 0.0
+            for chunk in tl.static_range(Q_NCHUNK):
+                q_off = chunk * Q_CHUNK + tl.arange(0, Q_CHUNK)
+                q_val = tl.load(q_ptr + tok * q_stride + q_off).to(tl.float32)
+                var += tl.sum(q_val * q_val, axis=0)
+            q_rstd = 1.0 / tl.sqrt(var / Q_DIM + q_eps)
+            for chunk in tl.static_range(Q_NCHUNK):
+                q_off = chunk * Q_CHUNK + tl.arange(0, Q_CHUNK)
+                q_val = tl.load(q_ptr + tok * q_stride + q_off).to(tl.float32)
+                q_w = tl.load(q_w_ptr + q_off).to(tl.float32)
+                q_norm = q_val * q_rstd * q_w
                 tl.store(
-                    topk_ptr + tok * topk_stride + t_off,
-                    tl.full((TOPK_CHUNK,), -1, tl.int32),
+                    q_out_ptr + tok * q_out_stride + q_off,
+                    q_norm.to(q_out_ptr.dtype.element_ty),
                 )
 
-        # ---- Indexer-K LayerNorm + RoPE + UE8M0 FP8 cache. ----
-        if HAS_INDEXER:
-            if slot_ok:
-                idx_off = tl.arange(0, IDX_DIM)
-                ik_val = tl.load(ik_ptr + tok * ik_stride + idx_off).to(tl.float32)
-                ik_w = tl.load(ik_w_ptr + idx_off).to(tl.float32)
-                ik_b = tl.load(ik_b_ptr + idx_off).to(tl.float32)
+            # ---- KV RMSNorm + interleaved RoPE. ----
+            kv_off = tl.arange(0, KV_DIM)
+            kv_val = tl.load(kv_ptr + tok * kv_stride + kv_off).to(tl.float32)
+            kv_w = tl.load(kv_w_ptr + kv_off).to(tl.float32)
+            kv_var = tl.sum(kv_val * kv_val, axis=0) / KV_DIM
+            kv_rstd = 1.0 / tl.sqrt(kv_var + kv_eps)
+            kv_norm = kv_val * kv_rstd * kv_w
 
-                ik_mean = tl.sum(ik_val, axis=0) / IDX_DIM
-                ik_diff = ik_val - ik_mean
-                ik_var = tl.sum(ik_diff * ik_diff, axis=0) / IDX_DIM
-                ik_rstd = 1.0 / tl.sqrt(ik_var + ik_eps)
-                ik_norm = ik_diff * ik_rstd * ik_w + ik_b
+            pos = tl.load(pos_ptr + tok)
+            half = tl.arange(0, KPE_HALF)
+            pair = half[:, None] * 2 + tl.arange(0, 2)[None, :]
+            kpe_val = tl.load(kpe_ptr + tok * kpe_stride + pair).to(tl.float32)
+            kpe_even, kpe_odd = tl.split(kpe_val)
+            cos = tl.load(cos_sin_ptr + pos * cos_sin_stride + half).to(tl.float32)
+            sin = tl.load(
+                cos_sin_ptr + pos * cos_sin_stride + KPE_HALF + half
+            ).to(tl.float32)
+            kpe_rot = tl.join(
+                kpe_even * cos - kpe_odd * sin, kpe_odd * cos + kpe_even * sin
+            )
+            # A 2-D [HALF, 2] store is lowered to per-byte writes on AICore; the
+            # flattened view keeps the RoPE write a single contiguous vector.
+            kpe_flat = tl.arange(0, 2 * KPE_HALF)
+            kpe_rot_flat = tl.reshape(kpe_rot, (2 * KPE_HALF,))
 
-                cos32 = tl.load(
-                    ik_cos_sin_ptr + pos * ik_cos_sin_stride + tl.arange(0, IDX_HALF)
-                ).to(tl.float32)
-                sin32 = tl.load(
-                    ik_cos_sin_ptr
-                    + pos * ik_cos_sin_stride
-                    + IDX_HALF
-                    + tl.arange(0, IDX_HALF)
-                ).to(tl.float32)
-                # Build the rotated row from affine loads and insert_slice.
-                # A per-lane partner index (j^1 / j^HALF) lowers to a scalar
-                # gather on AICore and is order-of-magnitude slower.
-                res2 = tl.reshape(ik_norm, (1, IDX_DIM))
-                if IDX_INTERLEAVE:
-                    pair_off = (
-                        tl.arange(0, IDX_HALF)[:, None] * 2
-                        + tl.arange(0, 2)[None, :]
-                    )
-                    p_val = tl.load(ik_ptr + tok * ik_stride + pair_off).to(
-                        tl.float32
-                    )
-                    p_w = tl.load(ik_w_ptr + pair_off).to(tl.float32)
-                    p_b = tl.load(ik_b_ptr + pair_off).to(tl.float32)
-                    p_norm = (p_val - ik_mean) * ik_rstd * p_w + p_b
-                    p_even, p_odd = tl.split(p_norm)
-                    rot_even = p_even * cos32 - p_odd * sin32
-                    rot_odd = p_odd * cos32 + p_even * sin32
-                    res2 = tle.dsa.insert_slice(
-                        res2,
-                        tl.reshape(tl.join(rot_even, rot_odd), (1, 2 * IDX_HALF)),
-                        offsets=(0, 0),
-                        sizes=(1, 2 * IDX_HALF),
-                        strides=(1, 1),
-                    )
-                else:
-                    h_off = tl.arange(0, IDX_HALF)
-                    v1 = tl.load(ik_ptr + tok * ik_stride + h_off).to(tl.float32)
-                    v2 = tl.load(
-                        ik_ptr + tok * ik_stride + IDX_HALF + h_off
-                    ).to(tl.float32)
-                    w1 = tl.load(ik_w_ptr + h_off).to(tl.float32)
-                    w2 = tl.load(ik_w_ptr + IDX_HALF + h_off).to(tl.float32)
-                    b1 = tl.load(ik_b_ptr + h_off).to(tl.float32)
-                    b2 = tl.load(ik_b_ptr + IDX_HALF + h_off).to(tl.float32)
-                    n1 = (v1 - ik_mean) * ik_rstd * w1 + b1
-                    n2 = (v2 - ik_mean) * ik_rstd * w2 + b2
-                    rot1 = n1 * cos32 - n2 * sin32
-                    rot_2 = n2 * cos32 + n1 * sin32
-                    res2 = tle.dsa.insert_slice(
-                        res2,
-                        tl.reshape(rot1, (1, IDX_HALF)),
-                        offsets=(0, 0),
-                        sizes=(1, IDX_HALF),
-                        strides=(1, 1),
-                    )
-                    res2 = tle.dsa.insert_slice(
-                        res2,
-                        tl.reshape(rot_2, (1, IDX_HALF)),
-                        offsets=(0, IDX_HALF),
-                        sizes=(1, IDX_HALF),
-                        strides=(1, 1),
-                    )
-                ik_rot = tl.reshape(res2, (IDX_DIM,))
+            if HAS_KV_OUT:
+                tl.store(
+                    kv_out_ptr + tok * kv_out_stride + kv_off,
+                    kv_norm.to(kv_out_ptr.dtype.element_ty),
+                )
+            if HAS_KPE_OUT:
+                tl.store(
+                    kpe_out_ptr + tok * kpe_out_stride + kpe_flat,
+                    kpe_rot_flat.to(kpe_out_ptr.dtype.element_ty),
+                )
 
-                if HAS_IK_OUT:
-                    tl.store(
-                        ik_out_ptr + tok * ik_out_stride + idx_off,
-                        ik_rot.to(ik_out_ptr.dtype.element_ty),
-                    )
+            if MLA_MODE != 0:
+                if slot_ok:
+                    block_idx = slot // MLA_BLOCK_SIZE
+                    block_off = slot % MLA_BLOCK_SIZE
+                    base = block_idx * mla_block_stride + block_off * mla_entry_stride
 
-                if HAS_IDX_CACHE:
-                    idx_pos = tl.load(idx_slot_ptr + tok)
-                    # 2-D [1, IDX_DIM] tile with axis=1: a 1-D axis=0 reduction
-                    # lowers to a pathological (per-lane) AICore loop here.
-                    rot2 = tl.reshape(ik_rot, (1, IDX_DIM))
-                    amax = tl.max(tl.abs(rot2), axis=1)
-                    scale, _scale_code = _ue8m0_scale(
-                        tl.maximum(amax, 1e-4) * (1.0 / FP8_MAX_C)
-                    )
-                    k_block_idx = idx_pos // idx_block_size
-                    k_block_off = idx_pos % idx_block_size
-                    k_base = k_block_idx * idx_block_stride
-                    if IDX_SHUFFLE:
-                        # The shuffled layout is a per-16-lane permutation. A
-                        # computed-offset scatter store is unreliable on this
-                        # backend, so each head tile becomes one contiguous
-                        # 16-byte row.
-                        seg_off = tl.arange(0, IDX_HEAD_TILE)
-                        row_base = (
-                            k_base
-                            + k_block_off
-                            // IDX_BLOCK_TILE
-                            * IDX_BLOCK_TILE
-                            * IDX_DIM
-                            + k_block_off % IDX_BLOCK_TILE * IDX_HEAD_TILE
+                    if MLA_MODE == 1:
+                        tl.store(
+                            mla_ptr + base + kv_off,
+                            kv_norm.to(mla_ptr.dtype.element_ty),
                         )
-                        for hb in tl.static_range(IDX_DIM // IDX_HEAD_TILE):
-                            seg = tle.dsa.extract_slice(
-                                rot2,
-                                (0, hb * IDX_HEAD_TILE),
-                                (1, IDX_HEAD_TILE),
-                                (1, 1),
-                            )
-                            seg8 = tl.reshape(
-                                _f32_to_e4m3_bits(
-                                    tl.minimum(
-                                        tl.maximum(
-                                            seg / scale[:, None], -FP8_MAX_C
-                                        ),
-                                        FP8_MAX_C,
-                                    )
-                                ),
-                                (IDX_HEAD_TILE,),
-                            )
-                            tl.store(
-                                idx_cache_ptr
-                                + row_base
-                                + hb * IDX_BLOCK_TILE * IDX_HEAD_TILE
-                                + seg_off,
-                                seg8,
-                            )
-                    else:
-                        ik_fp8 = tl.reshape(
-                            _f32_to_e4m3_bits(
+                        tl.store(
+                            mla_ptr + base + KV_DIM + kpe_flat,
+                            kpe_rot_flat.to(mla_ptr.dtype.element_ty),
+                        )
+                    elif MLA_MODE == 2:
+                        mla_scale = tl.load(mla_scale_ptr)
+                        tl.store(
+                            mla_ptr + base + kv_off,
+                            _f32_to_fp8_e4m3fn(
                                 tl.minimum(
-                                    tl.maximum(
-                                        rot2 / scale[:, None], -FP8_MAX_C
-                                    ),
+                                    tl.maximum(kv_norm / mla_scale, -FP8_MAX_C),
                                     FP8_MAX_C,
                                 )
                             ),
-                            (IDX_DIM,),
                         )
-                        val_off = k_block_off * IDX_DIM + idx_off
-                        tl.store(idx_cache_ptr + k_base + val_off, ik_fp8)
-                    scale_byte = k_base + idx_block_size * IDX_DIM + k_block_off * 4
+                        tl.store(
+                            mla_ptr + base + KV_DIM + kpe_flat,
+                            _f32_to_fp8_e4m3fn(
+                                tl.minimum(
+                                    tl.maximum(kpe_rot_flat / mla_scale, -FP8_MAX_C),
+                                    FP8_MAX_C,
+                                )
+                            ),
+                        )
+                    else:
+                        # fp8_ds_mla: per-MLA_TILE_DIM-tile FP8 NoPE with a
+                        # power-of-two float32 scale, then a bf16 RoPE tail.
+                        tile_off = tl.arange(0, MLA_TILE_DIM)
+                        for tile in tl.static_range(MLA_NUM_TILES):
+                            t_off = tile * MLA_TILE_DIM + tile_off
+                            t_val = tl.load(kv_ptr + tok * kv_stride + t_off).to(
+                                tl.float32
+                            )
+                            t_w = tl.load(kv_w_ptr + t_off).to(tl.float32)
+                            t_norm = t_val * kv_rstd * t_w
+                            t_2d = tl.reshape(t_norm, (1, MLA_TILE_DIM))
+                            t_amax = tl.max(tl.abs(t_2d), axis=1)
+                            t_scale, _t_code = _ue8m0_scale(
+                                tl.maximum(t_amax * (1.0 / FP8_MAX_C), 1e-4)
+                            )
+                            tl.store(
+                                mla_ptr + base + t_off,
+                                tl.reshape(
+                                    _f32_to_e4m3_bits(
+                                        tl.minimum(
+                                            tl.maximum(
+                                                t_2d / t_scale[:, None], -FP8_MAX_C
+                                            ),
+                                            FP8_MAX_C,
+                                        )
+                                    ),
+                                    (MLA_TILE_DIM,),
+                                ),
+                            )
+                            tl.store(
+                                mla_f32_ptr
+                                + base // 4
+                                + KV_DIM // 4
+                                + tile
+                                + tl.arange(0, 1),
+                                t_scale,
+                            )
+                        rope_dst = base // 2 + (KV_DIM // 2 + 8)
+                        tl.store(
+                            mla_bf16_ptr + rope_dst + kpe_flat,
+                            kpe_rot_flat.to(mla_bf16_ptr.dtype.element_ty),
+                        )
+
+            # ---- Top-k clear: shared layers reuse the previous indexer's buffer. ----
+            if HAS_INDEXER:
+                for chunk in tl.static_range(TOPK_NCHUNK):
+                    t_off = chunk * TOPK_CHUNK + tl.arange(0, TOPK_CHUNK)
                     tl.store(
-                        idx_scale_ptr + scale_byte // 4 + tl.arange(0, 1), scale
+                        topk_ptr + tok * topk_stride + t_off,
+                        tl.full((TOPK_CHUNK,), -1, tl.int32),
                     )
+
+            # ---- Indexer-K LayerNorm + RoPE + UE8M0 FP8 cache. ----
+            if HAS_INDEXER:
+                if slot_ok:
+                    idx_off = tl.arange(0, IDX_DIM)
+                    ik_val = tl.load(ik_ptr + tok * ik_stride + idx_off).to(tl.float32)
+                    ik_w = tl.load(ik_w_ptr + idx_off).to(tl.float32)
+                    ik_b = tl.load(ik_b_ptr + idx_off).to(tl.float32)
+
+                    ik_mean = tl.sum(ik_val, axis=0) / IDX_DIM
+                    ik_diff = ik_val - ik_mean
+                    ik_var = tl.sum(ik_diff * ik_diff, axis=0) / IDX_DIM
+                    ik_rstd = 1.0 / tl.sqrt(ik_var + ik_eps)
+                    ik_norm = ik_diff * ik_rstd * ik_w + ik_b
+
+                    cos32 = tl.load(
+                        ik_cos_sin_ptr + pos * ik_cos_sin_stride + tl.arange(0, IDX_HALF)
+                    ).to(tl.float32)
+                    sin32 = tl.load(
+                        ik_cos_sin_ptr
+                        + pos * ik_cos_sin_stride
+                        + IDX_HALF
+                        + tl.arange(0, IDX_HALF)
+                    ).to(tl.float32)
+                    # Build the rotated row from affine loads and insert_slice.
+                    # A per-lane partner index (j^1 / j^HALF) lowers to a scalar
+                    # gather on AICore and is order-of-magnitude slower.
+                    res2 = tl.reshape(ik_norm, (1, IDX_DIM))
+                    if IDX_INTERLEAVE:
+                        pair_off = (
+                            tl.arange(0, IDX_HALF)[:, None] * 2
+                            + tl.arange(0, 2)[None, :]
+                        )
+                        p_val = tl.load(ik_ptr + tok * ik_stride + pair_off).to(
+                            tl.float32
+                        )
+                        p_w = tl.load(ik_w_ptr + pair_off).to(tl.float32)
+                        p_b = tl.load(ik_b_ptr + pair_off).to(tl.float32)
+                        p_norm = (p_val - ik_mean) * ik_rstd * p_w + p_b
+                        p_even, p_odd = tl.split(p_norm)
+                        rot_even = p_even * cos32 - p_odd * sin32
+                        rot_odd = p_odd * cos32 + p_even * sin32
+                        res2 = tle.dsa.insert_slice(
+                            res2,
+                            tl.reshape(tl.join(rot_even, rot_odd), (1, 2 * IDX_HALF)),
+                            offsets=(0, 0),
+                            sizes=(1, 2 * IDX_HALF),
+                            strides=(1, 1),
+                        )
+                    else:
+                        h_off = tl.arange(0, IDX_HALF)
+                        v1 = tl.load(ik_ptr + tok * ik_stride + h_off).to(tl.float32)
+                        v2 = tl.load(
+                            ik_ptr + tok * ik_stride + IDX_HALF + h_off
+                        ).to(tl.float32)
+                        w1 = tl.load(ik_w_ptr + h_off).to(tl.float32)
+                        w2 = tl.load(ik_w_ptr + IDX_HALF + h_off).to(tl.float32)
+                        b1 = tl.load(ik_b_ptr + h_off).to(tl.float32)
+                        b2 = tl.load(ik_b_ptr + IDX_HALF + h_off).to(tl.float32)
+                        n1 = (v1 - ik_mean) * ik_rstd * w1 + b1
+                        n2 = (v2 - ik_mean) * ik_rstd * w2 + b2
+                        rot1 = n1 * cos32 - n2 * sin32
+                        rot_2 = n2 * cos32 + n1 * sin32
+                        res2 = tle.dsa.insert_slice(
+                            res2,
+                            tl.reshape(rot1, (1, IDX_HALF)),
+                            offsets=(0, 0),
+                            sizes=(1, IDX_HALF),
+                            strides=(1, 1),
+                        )
+                        res2 = tle.dsa.insert_slice(
+                            res2,
+                            tl.reshape(rot_2, (1, IDX_HALF)),
+                            offsets=(0, IDX_HALF),
+                            sizes=(1, IDX_HALF),
+                            strides=(1, 1),
+                        )
+                    ik_rot = tl.reshape(res2, (IDX_DIM,))
+
+                    if HAS_IK_OUT:
+                        tl.store(
+                            ik_out_ptr + tok * ik_out_stride + idx_off,
+                            ik_rot.to(ik_out_ptr.dtype.element_ty),
+                        )
+
+                    if HAS_IDX_CACHE:
+                        idx_pos = tl.load(idx_slot_ptr + tok)
+                        # 2-D [1, IDX_DIM] tile with axis=1: a 1-D axis=0 reduction
+                        # lowers to a pathological (per-lane) AICore loop here.
+                        rot2 = tl.reshape(ik_rot, (1, IDX_DIM))
+                        amax = tl.max(tl.abs(rot2), axis=1)
+                        scale, _scale_code = _ue8m0_scale(
+                            tl.maximum(amax, 1e-4) * (1.0 / FP8_MAX_C)
+                        )
+                        k_block_idx = idx_pos // idx_block_size
+                        k_block_off = idx_pos % idx_block_size
+                        k_base = k_block_idx * idx_block_stride
+                        if IDX_SHUFFLE:
+                            # The shuffled layout is a per-16-lane permutation. A
+                            # computed-offset scatter store is unreliable on this
+                            # backend, so each head tile becomes one contiguous
+                            # 16-byte row.
+                            seg_off = tl.arange(0, IDX_HEAD_TILE)
+                            row_base = (
+                                k_base
+                                + k_block_off
+                                // IDX_BLOCK_TILE
+                                * IDX_BLOCK_TILE
+                                * IDX_DIM
+                                + k_block_off % IDX_BLOCK_TILE * IDX_HEAD_TILE
+                            )
+                            for hb in tl.static_range(IDX_DIM // IDX_HEAD_TILE):
+                                seg = tle.dsa.extract_slice(
+                                    rot2,
+                                    (0, hb * IDX_HEAD_TILE),
+                                    (1, IDX_HEAD_TILE),
+                                    (1, 1),
+                                )
+                                seg8 = tl.reshape(
+                                    _f32_to_e4m3_bits(
+                                        tl.minimum(
+                                            tl.maximum(
+                                                seg / scale[:, None], -FP8_MAX_C
+                                            ),
+                                            FP8_MAX_C,
+                                        )
+                                    ),
+                                    (IDX_HEAD_TILE,),
+                                )
+                                tl.store(
+                                    idx_cache_ptr
+                                    + row_base
+                                    + hb * IDX_BLOCK_TILE * IDX_HEAD_TILE
+                                    + seg_off,
+                                    seg8,
+                                )
+                        else:
+                            ik_fp8 = tl.reshape(
+                                _f32_to_e4m3_bits(
+                                    tl.minimum(
+                                        tl.maximum(
+                                            rot2 / scale[:, None], -FP8_MAX_C
+                                        ),
+                                        FP8_MAX_C,
+                                    )
+                                ),
+                                (IDX_DIM,),
+                            )
+                            val_off = k_block_off * IDX_DIM + idx_off
+                            tl.store(idx_cache_ptr + k_base + val_off, ik_fp8)
+                        scale_byte = k_base + idx_block_size * IDX_DIM + k_block_off * 4
+                        tl.store(
+                            idx_scale_ptr + scale_byte // 4 + tl.arange(0, 1), scale
+                        )
 
 
 def _prepare(
@@ -874,13 +884,20 @@ def fused_norm_rope(
         FP8_MAX,
     )
 
-    for pid_offset in range(0, num_tokens, step):
-        grid = min(step, num_tokens - pid_offset)
+    # Only batch tokens when the block grid still fills every vector core, so
+    # small decode batches keep one program per token.
+    block_tokens = _BLOCK_TOKENS if num_tokens >= group * _BLOCK_TOKENS else 1
+    n_blocks = (num_tokens + block_tokens - 1) // block_tokens
+    step_blocks = max(1, step)
+    for blk_off in range(0, n_blocks, step_blocks):
+        chunk = min(step_blocks, n_blocks - blk_off)
+        grid = chunk
         if grid > group:
             grid = -(-grid // group) * group
         _fused_norm_rope_kernel[(grid,)](
             *kernel_args,
-            pid_offset,
+            block_tokens,
+            blk_off,
             num_tokens,
             num_warps=1,
             num_stages=1,
