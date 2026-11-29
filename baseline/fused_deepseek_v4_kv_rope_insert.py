@@ -53,6 +53,56 @@ def native(device=None):
     return op if callable(op) else None
 
 
+def mthreads_native():
+    """Return the installed vLLM-MUSA writer adapted to packed V4 KV-only calls."""
+    try:
+        from vllm_musa.kernels.deepseek_v4_rope_kv_insert import (
+            rope_kv_insert,
+            rope_kv_insert_supported,
+        )
+    except (ImportError, OSError):
+        return None
+
+    def packed_insert(
+        kv,
+        k_cache,
+        slot_mapping,
+        position_ids,
+        cos_sin_cache,
+        cache_block_size,
+        fp8_scale=None,
+        kv_mxfp8=False,
+    ):
+        count = slot_mapping.numel()
+        q = torch.empty((count, 0, 512), dtype=kv.dtype, device=kv.device)
+        rows, positions = kv[:count], position_ids[:count]
+        if not rope_kv_insert_supported(
+            q,
+            rows,
+            k_cache,
+            slot_mapping,
+            positions,
+            cos_sin_cache,
+            cache_block_size,
+            0,
+        ):
+            raise NotImplementedError("the vLLM-MUSA writer rejected this input")
+        rope_kv_insert(
+            q,
+            rows,
+            k_cache,
+            slot_mapping,
+            positions,
+            cos_sin_cache,
+            1e-6,
+            cache_block_size,
+            0,
+            False,
+        )
+
+    return packed_insert
+
+
 def _integer_power_of_two(exponent):
     """Exact normal FP32 powers for the finite FP8 quantization exponent range.
 
@@ -176,6 +226,32 @@ def torch_reference(
         scale_view = pages[:, data_end:].view(-1, cache_block_size, scale_bytes)
         data_view[block, offset] = payload
         scale_view[block, offset] = scales
+
+
+def mthreads_cpu_reference(
+    kv,
+    k_cache,
+    slot_mapping,
+    position_ids,
+    cos_sin_cache,
+    cache_block_size,
+    fp8_scale=None,
+    kv_mxfp8=False,
+):
+    """CPU-only numerical oracle, copied back solely for functional tests."""
+    cpu_cache = k_cache.cpu()
+    torch_reference(
+        kv.cpu(),
+        cpu_cache,
+        slot_mapping.cpu(),
+        position_ids.cpu(),
+        cos_sin_cache.cpu(),
+        cache_block_size,
+        fp8_scale.cpu() if fp8_scale is not None else None,
+        kv_mxfp8,
+        _rope_fma_on_even=True,
+    )
+    k_cache.copy_(cpu_cache)
 
 
 def grid():
