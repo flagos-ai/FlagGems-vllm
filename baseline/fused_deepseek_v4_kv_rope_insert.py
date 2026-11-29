@@ -180,13 +180,15 @@ def torch_reference(
             even.double() * sine.double() + (odd * cosine).double()
         ).float()
     elif _rope_fma_on_cos:
-        # The verified MACA, PPU and Hygon builds contract both cosine terms.
-        rotated[:, 448::2] = torch.addcmul(
-            -(pairs[:, :, 1] * sine), pairs[:, :, 0], cosine
-        )
-        rotated[:, 449::2] = torch.addcmul(
-            pairs[:, :, 0] * sine, pairs[:, :, 1], cosine
-        )
+        even, odd = pairs[:, :, 0], pairs[:, :, 1]
+        # Round the sine product to FP32 before the fused cosine multiply-add.
+        # Evaluate the fused expression in FP64 before its FP32 rounding.
+        rotated[:, 448::2] = (
+            even.double() * cosine.double() - (odd * sine).double()
+        ).float()
+        rotated[:, 449::2] = (
+            odd.double() * cosine.double() + (even * sine).double()
+        ).float()
     else:
         rotated[:, 448::2] = pairs[:, :, 0] * cosine - pairs[:, :, 1] * sine
         rotated[:, 449::2] = torch.addcmul(
@@ -250,6 +252,32 @@ def mthreads_cpu_reference(
         fp8_scale.cpu() if fp8_scale is not None else None,
         kv_mxfp8,
         _rope_fma_on_even=True,
+    )
+    k_cache.copy_(cpu_cache)
+
+
+def cpu_cos_fma_reference(
+    kv,
+    k_cache,
+    slot_mapping,
+    position_ids,
+    cos_sin_cache,
+    cache_block_size,
+    fp8_scale=None,
+    kv_mxfp8=False,
+):
+    """CPU reference for backends that fuse the cosine product in RoPE."""
+    cpu_cache = k_cache.cpu()
+    torch_reference(
+        kv.cpu(),
+        cpu_cache,
+        slot_mapping.cpu(),
+        position_ids.cpu(),
+        cos_sin_cache.cpu(),
+        cache_block_size,
+        fp8_scale.cpu() if fp8_scale is not None else None,
+        kv_mxfp8,
+        _rope_fma_on_cos=True,
     )
     k_cache.copy_(cpu_cache)
 

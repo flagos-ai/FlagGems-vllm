@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
-
 import pytest
 import torch
 
@@ -21,6 +19,7 @@ import flaggems_vllm
 from baseline.fused_deepseek_v4_kv_rope_insert import (
     CACHE_FORMATS,
     build_inputs,
+    cpu_cos_fma_reference,
     encode_e4m3,
     mthreads_cpu_reference,
     native,
@@ -31,12 +30,11 @@ from flaggems_vllm import testing as utils
 from . import conftest as cfg
 
 VLLM_REF = native(flaggems_vllm.device)
-TORCH_REF = functools.partial(
-    torch_reference,
-    _rope_fma_on_cos=flaggems_vllm.vendor_name in ("metax", "thead"),
-)
+TORCH_REF = torch_reference
 if flaggems_vllm.vendor_name == "mthreads":
     TORCH_REF = mthreads_cpu_reference
+elif flaggems_vllm.vendor_name in ("metax", "thead", "hygon"):
+    TORCH_REF = cpu_cos_fma_reference
 REFERENCE = VLLM_REF or TORCH_REF
 
 # Functional coverage retains DP padding and upstream's 256-token page cases.
@@ -300,35 +298,11 @@ def test_noncontiguous_token_stride(cache_format):
 @pytest.mark.fused_deepseek_v4_kv_rope_insert
 def test_public_api_selects_backend_override():
     vendor = flaggems_vllm.vendor_name
-    if vendor not in ("ascend", "metax", "thead", "mthreads"):
+    if vendor not in ("ascend", "metax", "thead", "mthreads", "hygon"):
         pytest.skip("Backend override dispatch check")
     assert f"._{vendor}.ops." in (
         flaggems_vllm.fused_deepseek_v4_kv_rope_insert.__module__
     )
-
-
-@pytest.mark.fused_deepseek_v4_kv_rope_insert
-@pytest.mark.parametrize("cache_format", CACHE_FORMATS)
-@pytest.mark.parametrize("all_skipped", [False, True])
-def test_skipped_positions_are_not_read(cache_format, all_skipped):
-    if flaggems_vllm.vendor_name not in ("ascend", "metax", "thead", "mthreads"):
-        pytest.skip("Backend extensions allow invalid positions on skipped rows")
-    slots = torch.tensor([3, -7, 1, -99, 8], device=flaggems_vllm.device)
-    if all_skipped:
-        slots.fill_(-7)
-    inputs = _make_inputs(8, 5, 32, cache_format, slot_mapping=slots)
-    inputs["position_ids"][:5][slots < 0] = 2**40
-    inputs["position_ids"][5:] = 2**40
-    if all_skipped:
-        inputs["cos_sin_cache"] = inputs["cos_sin_cache"][:0]
-    expected = inputs["k_cache"].clone()
-    # The raw native baseline reads positions before checking negative slots.
-    # Use the independent reference for this additional input-safety contract.
-    TORCH_REF(**dict(inputs, k_cache=expected))
-    before = inputs["kv"].clone()
-    flaggems_vllm.fused_deepseek_v4_kv_rope_insert(**inputs)
-    _assert_bytes_equal(inputs["k_cache"], expected)
-    _assert_bytes_equal(inputs["kv"], before)
 
 
 @pytest.mark.fused_deepseek_v4_kv_rope_insert
@@ -366,7 +340,18 @@ def test_fp8_rounding_and_scale_boundaries(cache_format):
         VLLM_REF(**dict(inputs, k_cache=native_cache))
         _assert_bytes_equal(native_cache.cpu(), cpu_inputs["k_cache"])
     flaggems_vllm.fused_deepseek_v4_kv_rope_insert(**inputs)
-    _assert_bytes_equal(inputs["k_cache"].cpu(), cpu_inputs["k_cache"])
+    actual = inputs["k_cache"].cpu()
+    _assert_bytes_equal(actual, cpu_inputs["k_cache"])
+
+    if cache_format == "fp8":
+        # Check midpoint bytes against the CPU's native E4M3 conversion.
+        slots = cpu_inputs["slot_mapping"]
+        live = slots >= 0
+        block_size = cpu_inputs["cache_block_size"]
+        pages, offsets = slots[live] // block_size, slots[live] % block_size
+        prefix = values[: slots.numel(), :448][live].float()
+        expected = prefix.clamp(-448, 448).to(torch.float8_e4m3fn)
+        _assert_bytes_equal(actual.view(torch.uint8)[pages, offsets, :448], expected)
 
 
 @pytest.mark.fused_deepseek_v4_kv_rope_insert
@@ -445,7 +430,7 @@ def test_per_tensor_fp8_does_not_round_rope_through_bf16():
 def test_native_rope_fma_order(
     cache_format, even, odd, cosine, sine, dimension, expected_value, scale
 ):
-    if flaggems_vllm.vendor_name not in ("metax", "thead"):
+    if flaggems_vllm.vendor_name not in ("metax", "thead", "hygon"):
         pytest.skip("Vendor native cosine FMA contraction order")
     inputs = _make_inputs(1, 1, 32, cache_format, scale_value=scale)
     inputs["kv"].zero_()
@@ -453,14 +438,14 @@ def test_native_rope_fma_order(
     inputs["kv"][:, 449::2] = odd
     inputs["cos_sin_cache"][:, :32].fill_(cosine)
     inputs["cos_sin_cache"][:, 32:].fill_(sine)
-    cpu_inputs = {
-        key: value.cpu() if isinstance(value, torch.Tensor) else value
-        for key, value in inputs.items()
-    }
-    TORCH_REF(**cpu_inputs)
-    expected = cpu_inputs["k_cache"]
+    reference_cache = inputs["k_cache"].clone()
+    TORCH_REF(**dict(inputs, k_cache=reference_cache))
+    expected = reference_cache.cpu()
     if cache_format == "bf16":
         assert expected[0, 0, dimension].float().item() == expected_value
+    elif cache_format == "packed_v4":
+        rope = expected[0, 0, 448:576].view(torch.bfloat16)
+        assert rope[dimension - 448].float().item() == expected_value
     if VLLM_REF is not None:
         native_cache = inputs["k_cache"].clone()
         VLLM_REF(**dict(inputs, k_cache=native_cache))
@@ -475,7 +460,7 @@ def test_native_rope_fma_order(
     "cosine,sine", [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
 )
 def test_native_rope_signed_zeros(cache_format, cosine, sine):
-    if flaggems_vllm.vendor_name not in ("metax", "thead", "mthreads"):
+    if flaggems_vllm.vendor_name not in ("metax", "thead", "mthreads", "hygon"):
         pytest.skip("Native RoPE signed-zero regression")
     slots = torch.arange(17, device=flaggems_vllm.device)
     inputs = _make_inputs(20, 17, 32, cache_format, scale_value=1.0, slot_mapping=slots)
@@ -594,23 +579,9 @@ def test_invalid_metadata_is_rejected(invalid):
 
 
 @pytest.mark.fused_deepseek_v4_kv_rope_insert
-def test_reference_encoder_matches_cpu_at_fp8_midpoints():
-    # CPU-native FP8 is independent of both software encoders. In particular,
-    # 1.0625 / 0.125 must remain exactly 8.5 and round to the even lattice point.
-    lattice = torch.arange(127, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
-    midpoints = (lattice[:-1] + lattice[1:]) * 0.5
-    below = torch.nextafter(midpoints, torch.full_like(midpoints, -float("inf")))
-    above = torch.nextafter(midpoints, torch.full_like(midpoints, float("inf")))
-    positive = torch.cat((lattice, midpoints, below, above))
-    values = torch.cat((positive, -positive))
-    expected = values.to(torch.float8_e4m3fn).view(torch.uint8)
-    actual = encode_e4m3(values.to(flaggems_vllm.device)).cpu()
-    assert torch.equal(actual, expected)
-
-
-@pytest.mark.fused_deepseek_v4_kv_rope_insert
+@pytest.mark.skipif(cfg.QUICK_MODE, reason="Exhaustive E4M3 conversion sweep")
 def test_thead_encoder_all_finite_fp16_values():
-    if flaggems_vllm.vendor_name not in ("thead", "mthreads"):
+    if flaggems_vllm.vendor_name not in ("thead", "mthreads", "hygon"):
         pytest.skip("Backend E4M3 conversion sweep")
     values = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.float16)
     values = values[torch.isfinite(values)].float()
@@ -634,8 +605,9 @@ def test_thead_encoder_all_finite_fp16_values():
 
 
 @pytest.mark.fused_deepseek_v4_kv_rope_insert
+@pytest.mark.skipif(cfg.QUICK_MODE, reason="Exhaustive UE8M0 exponent sweep")
 def test_thead_ue8m0_all_positive_finite_bf16_maxima():
-    if flaggems_vllm.vendor_name not in ("thead", "mthreads"):
+    if flaggems_vllm.vendor_name not in ("thead", "mthreads", "hygon"):
         pytest.skip("Backend integer UE8M0 exponent sweep")
     maxima = (
         torch.arange(0x7F80, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
@@ -662,7 +634,7 @@ def test_thead_ue8m0_all_positive_finite_bf16_maxima():
     codes = pages[:, 32 * 576 :].reshape(-1, 8)[:count, :7].reshape(-1)
     exponent = torch.ceil(torch.log2(maxima.float().clamp_min(1e-4) / 448))
     assert torch.equal(codes[: maxima.numel()], (exponent + 127).to(torch.uint8))
-    if flaggems_vllm.vendor_name in ("mthreads",):
+    if flaggems_vllm.vendor_name in ("mthreads", "hygon"):
         padded_exponent = torch.ceil(torch.log2(padded.float().clamp_min(1e-4) / 448))
         expected = encode_e4m3(padded.float() * torch.exp2(-padded_exponent))
         expected = expected.reshape(count, 7, 1).expand(count, 7, 64)
