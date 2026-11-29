@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Independent byte oracle, layout/alias contracts, and compiled-native checks."""
+"""Independent byte oracle and layout/alias contracts for head padding."""
 
 import math
 
@@ -251,12 +251,9 @@ def test_pad_indexer_heads_lazy_conjugate():
 @pytest.mark.parametrize("dtype", COPY_DTYPES)
 @pytest.mark.parametrize("binding", workload.grid())
 @pytest.mark.pad_indexer_heads
-def test_pad_indexer_heads_native(binding, dtype):
-    op = workload.native()
-    if op is None:
-        pytest.skip(f"native N/A: {workload.NATIVE_UNAVAILABLE_REASON}")
+def test_pad_indexer_heads_workload(binding, dtype):
     args, kwargs = workload.build_inputs(binding, dtype, gems.device)
-    assert_contract(op, *args, **kwargs)
+    assert_contract(gems.pad_indexer_heads, *args, **kwargs)
 
 
 @pytest.mark.parametrize("heads", [16, 32])
