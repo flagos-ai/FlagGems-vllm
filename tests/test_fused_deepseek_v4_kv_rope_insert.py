@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+
 import pytest
 import torch
 
@@ -28,7 +30,10 @@ from flaggems_vllm import testing as utils
 from . import conftest as cfg
 
 VLLM_REF = native(flaggems_vllm.device)
-TORCH_REF = torch_reference
+TORCH_REF = functools.partial(
+    torch_reference,
+    _rope_fma_on_cos=flaggems_vllm.vendor_name in ("metax",),
+)
 REFERENCE = VLLM_REF or TORCH_REF
 
 # Functional coverage retains DP padding and upstream's 256-token page cases.
@@ -289,7 +294,7 @@ def test_noncontiguous_token_stride(cache_format):
 @pytest.mark.fused_deepseek_v4_kv_rope_insert
 def test_public_api_selects_backend_override():
     vendor = flaggems_vllm.vendor_name
-    if vendor not in ("ascend",):
+    if vendor not in ("ascend", "metax"):
         pytest.skip("Backend override dispatch check")
     assert f"._{vendor}.ops." in (
         flaggems_vllm.fused_deepseek_v4_kv_rope_insert.__module__
@@ -300,7 +305,7 @@ def test_public_api_selects_backend_override():
 @pytest.mark.parametrize("cache_format", CACHE_FORMATS)
 @pytest.mark.parametrize("all_skipped", [False, True])
 def test_skipped_positions_are_not_read(cache_format, all_skipped):
-    if flaggems_vllm.vendor_name not in ("ascend",):
+    if flaggems_vllm.vendor_name not in ("ascend", "metax"):
         pytest.skip("Backend extensions allow invalid positions on skipped rows")
     slots = torch.tensor([3, -7, 1, -99, 8], device=flaggems_vllm.device)
     if all_skipped:
@@ -412,6 +417,106 @@ def test_per_tensor_fp8_does_not_round_rope_through_bf16():
         _assert_bytes_equal(native_cache.cpu(), expected)
     flaggems_vllm.fused_deepseek_v4_kv_rope_insert(**inputs)
     _assert_bytes_equal(inputs["k_cache"].cpu(), expected)
+
+
+@pytest.mark.fused_deepseek_v4_kv_rope_insert
+@pytest.mark.parametrize("cache_format", CACHE_FORMATS)
+@pytest.mark.parametrize(
+    "even,odd,cosine,sine,dimension,expected_value,scale",
+    [
+        (-0.5, 2.015625, 0.5443320274353027, 0.8388698697090149, 449, 0.67578125, 1.0),
+        (
+            0.671875,
+            -1.359375,
+            0.9095131158828735,
+            -0.4156752824783325,
+            448,
+            0.046142578125,
+            0.04331343248486519,
+        ),
+    ],
+)
+def test_native_rope_fma_order(
+    cache_format, even, odd, cosine, sine, dimension, expected_value, scale
+):
+    if flaggems_vllm.vendor_name not in ("metax",):
+        pytest.skip("Vendor native cosine FMA contraction order")
+    inputs = _make_inputs(1, 1, 32, cache_format, scale_value=scale)
+    inputs["kv"].zero_()
+    inputs["kv"][:, 448::2] = even
+    inputs["kv"][:, 449::2] = odd
+    inputs["cos_sin_cache"][:, :32].fill_(cosine)
+    inputs["cos_sin_cache"][:, 32:].fill_(sine)
+    cpu_inputs = {
+        key: value.cpu() if isinstance(value, torch.Tensor) else value
+        for key, value in inputs.items()
+    }
+    TORCH_REF(**cpu_inputs)
+    expected = cpu_inputs["k_cache"]
+    if cache_format == "bf16":
+        assert expected[0, 0, dimension].float().item() == expected_value
+    if VLLM_REF is not None:
+        native_cache = inputs["k_cache"].clone()
+        VLLM_REF(**dict(inputs, k_cache=native_cache))
+        _assert_bytes_equal(native_cache.cpu(), expected)
+    flaggems_vllm.fused_deepseek_v4_kv_rope_insert(**inputs)
+    _assert_bytes_equal(inputs["k_cache"].cpu(), expected)
+
+
+@pytest.mark.fused_deepseek_v4_kv_rope_insert
+@pytest.mark.parametrize("cache_format", CACHE_FORMATS)
+@pytest.mark.parametrize(
+    "cosine,sine", [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+)
+def test_native_rope_signed_zeros(cache_format, cosine, sine):
+    if flaggems_vllm.vendor_name not in ("metax",):
+        pytest.skip("Native RoPE signed-zero regression")
+    slots = torch.arange(17, device=flaggems_vllm.device)
+    inputs = _make_inputs(20, 17, 32, cache_format, scale_value=1.0, slot_mapping=slots)
+    values = (
+        torch.tensor([-0.0, 0.0], dtype=torch.bfloat16).repeat(20 * 256).view(20, 512)
+    )
+    values[:, 448:] = torch.tensor(
+        [-0.0, 1.0, 0.0, -1.0, -1.0, -0.0, 1.0, 0.0], dtype=torch.bfloat16
+    ).repeat(8)
+    inputs["kv"] = values.to(flaggems_vllm.device)
+    inputs["cos_sin_cache"][:, :32].fill_(cosine)
+    inputs["cos_sin_cache"][:, 32:].fill_(sine)
+    cpu_inputs = {
+        key: value.cpu() if isinstance(value, torch.Tensor) else value
+        for key, value in inputs.items()
+    }
+    TORCH_REF(**cpu_inputs)
+    expected = cpu_inputs["k_cache"]
+    if VLLM_REF is not None:
+        native_cache = inputs["k_cache"].clone()
+        VLLM_REF(**dict(inputs, k_cache=native_cache))
+        _assert_bytes_equal(native_cache.cpu(), expected)
+    flaggems_vllm.fused_deepseek_v4_kv_rope_insert(**inputs)
+    _assert_bytes_equal(inputs["k_cache"].cpu(), expected)
+
+
+@pytest.mark.fused_deepseek_v4_kv_rope_insert
+@pytest.mark.parametrize("invalid", ["token_stride", "page_stride", "alignment"])
+def test_backend_rejects_unsupported_packed_layout(invalid):
+    if flaggems_vllm.vendor_name not in ("metax",):
+        pytest.skip("Backend packed-layout validation")
+    inputs = _make_inputs(4, 4, 32, "packed_v4")
+    shape = inputs["k_cache"].shape
+    page = shape[1] * shape[2]
+    backing = torch.empty(
+        page * (shape[0] + 1) + 128, device=flaggems_vllm.device, dtype=torch.uint8
+    )
+    strides = (page, shape[2], 1)
+    if invalid == "token_stride":
+        strides = (page + 64, shape[2] + 1, 1)
+    elif invalid == "page_stride":
+        strides = (page - 2, shape[2], 1)
+    else:
+        strides = (page + 1, shape[2], 1)
+    inputs["k_cache"] = backing.as_strided(shape, strides)
+    with pytest.raises(NotImplementedError):
+        flaggems_vllm.fused_deepseek_v4_kv_rope_insert(**inputs)
 
 
 @pytest.mark.fused_deepseek_v4_kv_rope_insert
