@@ -334,6 +334,10 @@ def test_fused_norm_rope(num_tokens, index_interleave, mla_dtype, cfg):
     )
 
 
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "thead",
+    reason="PPU Triton cannot lower fp8e4nv; use the _thead specialization",
+)
 @pytest.mark.fused_norm_rope
 @pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
 @pytest.mark.parametrize("num_tokens", [1, 17] if QUICK_MODE else [1, 17, 512])
