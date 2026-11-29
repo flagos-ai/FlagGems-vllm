@@ -592,16 +592,20 @@ def _fused_norm_rope_block_kernel(
         rows = tok0 + tl.arange(0, BT)
         row_ok = rows < num_tokens
 
-        # ---- Q RMSNorm: single load per chunk kept in the [BT, CHUNK] tile. ----
+        # ---- Q RMSNorm ----
         q_cols = tl.arange(0, Q_CHUNK)
-        q_var = tl.zeros((BT,), tl.float32)
+        # Accumulate the squares across chunks in the [BT, CHUNK] tile, then do
+        # one 2-D reduction instead of one reduction per chunk: AICore
+        # reductions are the costly part here, the elementwise adds are cheap.
+        q_acc = tl.zeros((BT, Q_CHUNK), tl.float32)
         for chunk in tl.static_range(Q_NCHUNK):
             c_off = chunk * Q_CHUNK + q_cols
             q_off = rows[:, None] * q_stride + c_off[None, :]
             q_val = tl.load(
                 q_ptr + q_off, mask=row_ok[:, None], other=0.0
             ).to(tl.float32)
-            q_var += tl.sum(q_val * q_val, axis=1)
+            q_acc += q_val * q_val
+        q_var = tl.sum(q_acc, axis=1)
         q_rstd = 1.0 / tl.sqrt(q_var / Q_DIM + q_eps)
         for chunk in tl.static_range(Q_NCHUNK):
             c_off = chunk * Q_CHUNK + q_cols
