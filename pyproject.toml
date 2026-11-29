@@ -58,12 +58,12 @@ test-nvidia = [
 # OPTest installs the reference libraries for the detected vendor.
 # The vLLM distribution and accelerator runtime come from the test image.
 nvidia = [
-    "vllm==0.32.0+empty",
-    "deep-gemm==2.8.0",
+    "vllm==0.32.0",
+    "deep-gemm==2.8.2+5081f85",
     "flash-mla-fp8",
 ]
 ascend = [
-    "vllm==0.32.0+empty",
+    "vllm==0.32.0+flagos",
     "flash-linear-attention-npu-a2==26.9.1",
     "vllm-ascend==0.32.0rc1",
     "scikit-learn>=1.4,<2.0",
@@ -71,7 +71,7 @@ ascend = [
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
 metax = [
-    "vllm==0.32.0+empty",
+    "vllm==0.32.0+flagos",
     "vllm-metax==0.32.0",
     # The plugin pins these SDK distributions. Declare their MetaX index below.
     "apex",
@@ -107,7 +107,7 @@ iluvatar = [
 ]
 
 hygon = [
-    "vllm==0.32.0+empty",
+    "vllm==0.32.0+flagos",
     "flash-attn==2.8.3+das185.dtk2604.torch2100.2608132155.g9febea",
     "aiter-dtk",
     "flash-mla",
@@ -117,7 +117,7 @@ hygon = [
 ]
 
 mthreads = [
-    "vllm==0.32.0+empty",
+    "vllm==0.32.0+flagos",
     "mate==0.2.7",
     "mate-mubin==0.2.7",
     "apache-tvm-ffi==0.1.11.post1+musa.1",
@@ -137,7 +137,7 @@ mthreads = [
 ]
 
 thead = [
-    "vllm==0.32.0+empty",
+    "vllm==0.32.0+flagos",
     "deep-gemm",
     "flash-mla",
     "flash-attn-3",
@@ -200,7 +200,6 @@ apache-tvm-ffi = [
 tilelang-musa = { index = "mthreads", extra = "mthreads" }
 deep-gemm = [
     { index = "metax", extra = "metax" },
-    { git = "https://github.com/vllm-project/DeepGEMM.git", rev = "1e1842a833699298f7afc02eefb2ed168fff6938", extra = "nvidia" },
     { index = "mthreads", extra = "mthreads" },
     { url = "https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.0.0+v0.3.0.ppu2.1.1/deep_gemm-1.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl", extra = "thead" },
 ]
