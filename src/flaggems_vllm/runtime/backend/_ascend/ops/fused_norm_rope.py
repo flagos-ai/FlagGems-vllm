@@ -517,6 +517,279 @@ def _fused_norm_rope_kernel(
                         )
 
 
+
+
+@triton.jit
+def _fused_norm_rope_block_kernel(
+    pos_ptr,
+    # Q RMSNorm
+    q_ptr,
+    q_stride,
+    q_w_ptr,
+    q_eps,
+    q_out_ptr,
+    q_out_stride,
+    Q_DIM: tl.constexpr,
+    Q_CHUNK: tl.constexpr,
+    Q_NCHUNK: tl.constexpr,
+    # KV RMSNorm
+    kv_ptr,
+    kv_stride,
+    kv_w_ptr,
+    kv_eps,
+    KV_DIM: tl.constexpr,
+    # KV RoPE
+    kpe_ptr,
+    kpe_stride,
+    cos_sin_ptr,
+    cos_sin_stride,
+    KPE_HALF: tl.constexpr,
+    # Indexer K LayerNorm + RoPE (NeoX)
+    ik_ptr,
+    ik_stride,
+    ik_w_ptr,
+    ik_b_ptr,
+    ik_eps,
+    IDX_DIM: tl.constexpr,
+    IDX_HALF: tl.constexpr,
+    ik_cos_sin_ptr,
+    ik_cos_sin_stride,
+    # Slots and caches
+    slot_ptr,
+    idx_slot_ptr,
+    idx_cache_ptr,
+    idx_scale_ptr,
+    idx_block_size,
+    idx_block_stride,
+    mla_ptr,
+    mla_block_stride,
+    mla_entry_stride,
+    MLA_BLOCK_SIZE: tl.constexpr,
+    MLA_MODE: tl.constexpr,
+    mla_scale_ptr,
+    # Top-k
+    topk_ptr,
+    topk_stride,
+    TOPK: tl.constexpr,
+    TOPK_CHUNK: tl.constexpr,
+    TOPK_NCHUNK: tl.constexpr,
+    TOPK_CLEAR: tl.constexpr,
+    FP8_MAX_C: tl.constexpr,
+    BT: tl.constexpr,
+    pid_offset,
+    total_programs,
+    tok_offset,
+    num_tokens,
+):
+    """BT tokens per program, every stage as a [BT, D] tile.
+
+    Only the slot-addressed cache writes loop per token; loads, norms, RoPE and
+    the top-k clear are vectorised across the whole token block.
+    """
+    pid = tl.program_id(0).to(tl.int64) + pid_offset
+    if pid < total_programs:
+        tok0 = pid * BT + tok_offset
+        rows = tok0 + tl.arange(0, BT)
+        row_ok = rows < num_tokens
+
+        # ---- Q RMSNorm: single load per chunk kept in the [BT, CHUNK] tile. ----
+        q_cols = tl.arange(0, Q_CHUNK)
+        q_var = tl.zeros((BT,), tl.float32)
+        for chunk in tl.static_range(Q_NCHUNK):
+            c_off = chunk * Q_CHUNK + q_cols
+            q_off = rows[:, None] * q_stride + c_off[None, :]
+            q_val = tl.load(
+                q_ptr + q_off, mask=row_ok[:, None], other=0.0
+            ).to(tl.float32)
+            q_var += tl.sum(q_val * q_val, axis=1)
+        q_rstd = 1.0 / tl.sqrt(q_var / Q_DIM + q_eps)
+        for chunk in tl.static_range(Q_NCHUNK):
+            c_off = chunk * Q_CHUNK + q_cols
+            q_off = rows[:, None] * q_stride + c_off[None, :]
+            q_val = tl.load(
+                q_ptr + q_off, mask=row_ok[:, None], other=0.0
+            ).to(tl.float32)
+            q_w = tl.load(q_w_ptr + c_off).to(tl.float32)
+            q_norm = q_val * q_rstd[:, None] * q_w[None, :]
+            tl.store(
+                q_out_ptr + q_off,
+                q_norm.to(q_out_ptr.dtype.element_ty),
+                mask=row_ok[:, None],
+            )
+
+        # ---- KV RMSNorm ----
+        kv_cols = tl.arange(0, KV_DIM)
+        kv_off = rows[:, None] * kv_stride + kv_cols[None, :]
+        kv_val = tl.load(
+            kv_ptr + kv_off, mask=row_ok[:, None], other=0.0
+        ).to(tl.float32)
+        kv_w = tl.load(kv_w_ptr + kv_cols).to(tl.float32)
+        kv_var = tl.sum(kv_val * kv_val, axis=1) / KV_DIM
+        kv_rstd = 1.0 / tl.sqrt(kv_var + kv_eps)
+        kv_norm = kv_val * kv_rstd[:, None] * kv_w[None, :]
+
+        # ---- KV interleaved RoPE (even/odd 2-D tiles) ----
+        half = tl.arange(0, KPE_HALF)
+        kpe_even_off = rows[:, None] * kpe_stride + (2 * half)[None, :]
+        kpe_even = tl.load(
+            kpe_ptr + kpe_even_off, mask=row_ok[:, None], other=0.0
+        ).to(tl.float32)
+        kpe_odd = tl.load(
+            kpe_ptr + kpe_even_off + 1, mask=row_ok[:, None], other=0.0
+        ).to(tl.float32)
+        pos = tl.load(pos_ptr + rows, mask=row_ok, other=0)
+        cos_base = cos_sin_ptr + pos[:, None] * cos_sin_stride + half[None, :]
+        kv_cos = tl.load(
+            cos_base, mask=row_ok[:, None], other=0.0
+        ).to(tl.float32)
+        kv_sin = tl.load(
+            cos_base + KPE_HALF, mask=row_ok[:, None], other=0.0
+        ).to(tl.float32)
+        kpe_new_even = kpe_even * kv_cos - kpe_odd * kv_sin
+        kpe_new_odd = kpe_odd * kv_cos + kpe_even * kv_sin
+        kpe_even = kpe_new_even
+        kpe_odd = kpe_new_odd
+
+        # ---- Indexer-K LayerNorm + NeoX RoPE across the block ----
+        idx_cols = tl.arange(0, IDX_DIM)
+        idx_off = rows[:, None] * ik_stride + idx_cols[None, :]
+        ik_val = tl.load(
+            ik_ptr + idx_off, mask=row_ok[:, None], other=0.0
+        ).to(tl.float32)
+        ik_w = tl.load(ik_w_ptr + idx_cols).to(tl.float32)
+        ik_b = tl.load(ik_b_ptr + idx_cols).to(tl.float32)
+        ik_mean = tl.sum(ik_val, axis=1) / IDX_DIM
+        ik_diff = ik_val - ik_mean[:, None]
+        ik_var = tl.sum(ik_diff * ik_diff, axis=1) / IDX_DIM
+        ik_rstd = 1.0 / tl.sqrt(ik_var + ik_eps)
+        ik_norm = ik_diff * ik_rstd[:, None] * ik_w[None, :] + ik_b[None, :]
+
+        ih = tl.arange(0, IDX_HALF)
+        ik_cos_base = (
+            ik_cos_sin_ptr + pos[:, None] * ik_cos_sin_stride + ih[None, :]
+        )
+        ik_cos = tl.load(
+            ik_cos_base, mask=row_ok[:, None], other=0.0
+        ).to(tl.float32)
+        ik_sin = tl.load(
+            ik_cos_base + IDX_HALF, mask=row_ok[:, None], other=0.0
+        ).to(tl.float32)
+        ik_v1 = tle.dsa.extract_slice(
+            ik_norm, (0, 0), (BT, IDX_HALF), (1, 1)
+        )
+        ik_v2 = tle.dsa.extract_slice(
+            ik_norm, (0, IDX_HALF), (BT, IDX_HALF), (1, 1)
+        )
+        ik_rot1 = ik_v1 * ik_cos - ik_v2 * ik_sin
+        ik_rot2 = ik_v2 * ik_cos + ik_v1 * ik_sin
+        ik_rot = tle.dsa.insert_slice(
+            ik_norm, ik_rot1, (0, 0), (BT, IDX_HALF), (1, 1)
+        )
+        ik_rot = tle.dsa.insert_slice(
+            ik_rot, ik_rot2, (0, IDX_HALF), (BT, IDX_HALF), (1, 1)
+        )
+
+        ik_amax = tl.max(tl.abs(ik_rot), axis=1)
+        ik_scale, _ik_code = _ue8m0_scale(
+            tl.maximum(ik_amax, 1e-4) * (1.0 / FP8_MAX_C)
+        )
+        ik_fp8 = _f32_to_e4m3_bits(
+            tl.minimum(
+                tl.maximum(ik_rot / ik_scale[:, None], -FP8_MAX_C), FP8_MAX_C
+            )
+        )
+
+        # ---- Per-token cache writes (slot-addressed) ----
+        for t in tl.range(0, BT):
+            if tok0 + t < num_tokens:
+                slot = tl.load(slot_ptr + tok0 + t)
+                if slot >= 0:
+                    base = (
+                        (slot // MLA_BLOCK_SIZE) * mla_block_stride
+                        + (slot % MLA_BLOCK_SIZE) * mla_entry_stride
+                    )
+                    kv_row = tl.reshape(
+                        tle.dsa.extract_slice(
+                            kv_norm, (t, 0), (1, KV_DIM), (1, 1)
+                        ),
+                        (KV_DIM,),
+                    )
+                    ev_row = tl.reshape(
+                        tle.dsa.extract_slice(
+                            kpe_even, (t, 0), (1, KPE_HALF), (1, 1)
+                        ),
+                        (KPE_HALF,),
+                    )
+                    od_row = tl.reshape(
+                        tle.dsa.extract_slice(
+                            kpe_odd, (t, 0), (1, KPE_HALF), (1, 1)
+                        ),
+                        (KPE_HALF,),
+                    )
+                    rope_row = tl.reshape(
+                        tl.join(ev_row, od_row), (2 * KPE_HALF,)
+                    )
+                    if MLA_MODE == 1:
+                        tl.store(
+                            mla_ptr + base + kv_cols,
+                            kv_row.to(mla_ptr.dtype.element_ty),
+                        )
+                        tl.store(
+                            mla_ptr + base + KV_DIM + tl.arange(0, 2 * KPE_HALF),
+                            rope_row.to(mla_ptr.dtype.element_ty),
+                        )
+                    else:
+                        mla_scale = tl.load(mla_scale_ptr)
+                        tl.store(
+                            mla_ptr + base + kv_cols,
+                            _f32_to_fp8_e4m3fn(
+                                tl.minimum(
+                                    tl.maximum(kv_row / mla_scale, -FP8_MAX_C),
+                                    FP8_MAX_C,
+                                )
+                            ),
+                        )
+                        tl.store(
+                            mla_ptr + base + KV_DIM + tl.arange(0, 2 * KPE_HALF),
+                            _f32_to_fp8_e4m3fn(
+                                tl.minimum(
+                                    tl.maximum(rope_row / mla_scale, -FP8_MAX_C),
+                                    FP8_MAX_C,
+                                )
+                            ),
+                        )
+
+                idx_pos = tl.load(idx_slot_ptr + tok0 + t)
+                k_base = (idx_pos // idx_block_size) * idx_block_stride
+                k_block_off = idx_pos % idx_block_size
+                idx_row = tl.reshape(
+                    tle.dsa.extract_slice(ik_fp8, (t, 0), (1, IDX_DIM), (1, 1)),
+                    (IDX_DIM,),
+                )
+                tl.store(
+                    idx_cache_ptr
+                    + k_base
+                    + k_block_off * IDX_DIM
+                    + idx_cols,
+                    idx_row,
+                )
+                scale_byte = k_base + idx_block_size * IDX_DIM + k_block_off * 4
+                tl.store(
+                    idx_scale_ptr + scale_byte // 4,
+                    tle.dsa.extract_element(ik_scale, (t,)),
+                )
+
+        # ---- Top-k clear as a [BT, CHUNK] tile ----
+        if TOPK_CLEAR:
+            for chunk in tl.static_range(TOPK_NCHUNK):
+                t_off = chunk * TOPK_CHUNK + tl.arange(0, TOPK_CHUNK)
+                tl.store(
+                    topk_ptr
+                    + rows[:, None] * topk_stride
+                    + t_off[None, :],
+                    tl.full((BT, TOPK_CHUNK), -1, tl.int32),
+                    mask=row_ok[:, None],
+                )
 def _prepare(
     positions,
     q_c,
@@ -809,6 +1082,89 @@ def fused_norm_rope(
     if device_index is None:
         device_index = torch.npu.current_device()
     group, step = _launch_geometry(device_index)
+
+    # Large token counts take the block kernel: every stage runs as a
+    # [BT, D] tile so the vector unit is fed wide vectors instead of one
+    # token-row chain per program.
+    use_block = (
+        num_tokens >= 256
+        and args["has_indexer"]
+        and args["has_idx_cache"]
+        and args["mla_mode"] == 1
+        and not args["idx_shuffle"]
+        and not args["index_interleave"]
+        and not args["kv_out"]
+        and not args["kpe_out"]
+        and not args["index_k_out_flag"]
+        and args["has_slot"]
+    )
+    if use_block:
+        bt = 16 if num_tokens <= 1024 else 8
+        n_blk = (num_tokens + bt - 1) // bt
+        for blk_off in range(0, n_blk, step):
+            blk_chunk = min(step, n_blk - blk_off)
+            grid = blk_chunk
+            if grid > group:
+                grid = -(-grid // group) * group
+            _fused_norm_rope_block_kernel[(grid,)](
+                positions,
+                args["q_c"],
+                args["q_c_stride"],
+                args["q_rms_norm_w"],
+                args["q_rms_eps"],
+                args["q_c_out"],
+                args["q_out_stride"],
+                args["q_dim"],
+                args["q_chunk"],
+                args["q_nchunk"],
+                args["kv_c"],
+                args["kv_stride"],
+                args["kv_rms_norm_w"],
+                args["kv_rms_eps"],
+                args["kv_dim"],
+                args["k_pe"],
+                args["kpe_stride"],
+                args["kpe_cos_sin"],
+                args["kpe_cos_sin_stride"],
+                args["kpe_half"],
+                args["index_k"],
+                args["index_k_stride"],
+                args["index_k_w"],
+                args["index_k_b"],
+                args["index_k_eps"],
+                args["index_k_dim"],
+                args["index_k_half"],
+                args["index_k_cos_sin"],
+                args["index_k_cos_sin_stride"],
+                args["slot_mapping"],
+                args["indexer_slot_mapping"],
+                args["indexer_k_cache"],
+                args["idx_scale"],
+                args["idx_block_size"],
+                args["idx_block_stride"],
+                args["mla_cache"],
+                args["mla_block_stride"],
+                args["mla_entry_stride"],
+                args["mla_block_size"],
+                args["mla_mode"],
+                args["mla_scale"],
+                args["topk"],
+                args["topk_stride"],
+                args["topk_len"],
+                args["topk_chunk"],
+                args["topk_nchunk"],
+                True,
+                FP8_MAX,
+                bt,
+                blk_off,
+                blk_off + blk_chunk,
+                0,
+                num_tokens,
+                num_warps=1,
+                num_stages=1,
+            )
+        return args["q_c_out"]
+
 
     kernel_args = (
         positions,
