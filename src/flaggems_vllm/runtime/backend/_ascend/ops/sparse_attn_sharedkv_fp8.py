@@ -38,7 +38,10 @@ accumulator in L0C across a request's tiles.
 The three device functions are FlagTree custom ops --
 `dequant_e4m3_ue8m0_rows`, `mma_m64_tile` and `mma_m64_resident` -- so their
 Ascend C and bitcode ship with the toolchain and this file only names them and
-passes this cache's page geometry.
+passes this cache's page geometry. They are reached through the unified
+`tle_raw.call("ascend_<op>", ...)` entry, so the FlagTree this runs against has
+to be one that registers the three ops and whose `call` takes the op name
+variadically -- both are newer than the current FlagOS release image.
 
 They reach the cube through `hivm.hir.custom`, which CANN 9.0.0's bishengir-opt
 rejects; building this file needs the 9.1.0 toolchain (AscendNPU-IR 1.2.0) on
@@ -53,6 +56,7 @@ from typing import Optional
 import torch
 import triton
 import triton.experimental.tle as tle
+import triton.experimental.tle.language.raw as tle_raw
 import triton.language as tl
 
 HEADS = 64
@@ -117,12 +121,13 @@ PAGE_STRIDE = (
     (PAGE * (TOKEN_RECORD + 8) + TOKEN_RECORD - 1) // TOKEN_RECORD * TOKEN_RECORD
 )
 
-# `tle.dsa.ascend.raw` rather than `tle_raw.call`: the two emit the same IR,
-# and the older entry also works on toolchains whose `call` predates its
-# variadic signature.
-DEQUANT_OP = "dequant_e4m3_ue8m0_rows"
-MMA_TILE_OP = "mma_m64_tile"
-MMA_RESIDENT_OP = "mma_m64_resident"
+# The three ops go through the unified entry, which strips the backend prefix
+# and forwards to the Ascend custom-op entry. They are the ops this PR's
+# companion FlagTree change registers, so this file needs a FlagTree that has
+# both them and this form of `call`.
+DEQUANT_OP = "ascend_dequant_e4m3_ue8m0_rows"
+MMA_TILE_OP = "ascend_mma_m64_tile"
+MMA_RESIDENT_OP = "ascend_mma_m64_resident"
 
 # A kernel cannot read a plain module global, so the values it passes to those
 # ops are mirrored as constexpr; the plain ones above stay for the host.
@@ -193,7 +198,7 @@ def _window_dequant_tile(
             (SB, 512),
             (1, 0),
         )
-        tle.dsa.ascend.raw(
+        tle_raw.call(
             DEQUANT_OP,
             pool,
             pool,
@@ -327,7 +332,7 @@ def _sparse_attn_sharedkv_fp8_window_kernel(
         (64, 128),
         (1, 0),
     )
-    tle.dsa.ascend.raw(
+    tle_raw.call(
         _MMA_TILE_OP,
         q,
         kv,
@@ -373,7 +378,7 @@ def _sparse_attn_sharedkv_fp8_window_kernel(
                 (64, 128),
                 (1, 0),
             )
-            tle.dsa.ascend.raw(
+            tle_raw.call(
                 _MMA_TILE_OP,
                 q_next,
                 kv_next,
@@ -426,7 +431,7 @@ def _sparse_attn_sharedkv_fp8_window_kernel(
             (64, 512),
             (1, 0),
         )
-        tle.dsa.ascend.raw(
+        tle_raw.call(
             _MMA_TILE_OP,
             p,
             kv,
@@ -1003,7 +1008,7 @@ def _stage_kv_tile(
         first = tile * 128 + piece * 2 * DEQUANT_ROWS + sub * DEQUANT_ROWS
         target = slot * 128 + piece * 2 * DEQUANT_ROWS + sub * DEQUANT_ROWS
         dst = _full_block(staged + target * 512, DEQUANT_ROWS, 512)
-        tle.dsa.ascend.raw(
+        tle_raw.call(
             DEQUANT_OP,
             pool_w,
             pool_c,
@@ -1180,7 +1185,7 @@ def _prologue_shared_ring(
     q = _full_block(Q + first_request * 64 * 512, 64, 512)
     first_kv = _full_block(staged + _staged_slot_shared(pid, 0) * 128 * 512, 128, 512)
     scores = _full_block(Scores + pid * 2 * 64 * 128, 64, 128)
-    tle.dsa.ascend.raw(
+    tle_raw.call(
         MMA_OP,
         q,
         first_kv,
@@ -1301,7 +1306,7 @@ def _prologue_per_request(
         512,
     )
     scores = _full_block(Scores + first_request * 2 * 64 * 128, 64, 128)
-    tle.dsa.ascend.raw(
+    tle_raw.call(
         MMA_OP,
         q,
         first_kv,
@@ -1549,7 +1554,7 @@ def _sparse_attn_sharedkv_fp8_requests_dense_kernel(
             flags = (task + 2 == tasks).to(tl.int64) | tl.load(
                 TaskFlags + pid * TASK_STRIDE + task + 1
             ).to(tl.int64)
-            tle.dsa.ascend.raw(
+            tle_raw.call(
                 MMA_OP,
                 q_next,
                 future,
@@ -1586,7 +1591,7 @@ def _sparse_attn_sharedkv_fp8_requests_dense_kernel(
         flags = (task + 1 == tasks).to(tl.int64) | tl.load(
             TaskFlags + pid * TASK_STRIDE + task
         ).to(tl.int64)
-        tle.dsa.ascend.raw(
+        tle_raw.call(
             MMA_OP,
             p,
             kv,
@@ -1739,7 +1744,7 @@ def _sparse_attn_sharedkv_fp8_requests_pull_kernel(
             flags = (task + 2 == tasks).to(tl.int64) | tl.load(
                 TaskFlags + pid * TASK_STRIDE + task + 1
             ).to(tl.int64)
-            tle.dsa.ascend.raw(
+            tle_raw.call(
                 MMA_OP,
                 q_next,
                 future,
@@ -1780,7 +1785,7 @@ def _sparse_attn_sharedkv_fp8_requests_pull_kernel(
         flags = (task + 1 == tasks).to(tl.int64) | tl.load(
             TaskFlags + pid * TASK_STRIDE + task
         ).to(tl.int64)
-        tle.dsa.ascend.raw(
+        tle_raw.call(
             MMA_OP,
             p,
             kv,
@@ -1940,7 +1945,7 @@ def _sparse_attn_sharedkv_fp8_requests_variable_kernel(
                 | (task + 2 == tasks).to(tl.int64)
                 | tl.load(TaskFlags + pid * TASK_STRIDE + task + 1).to(tl.int64)
             )
-            tle.dsa.ascend.raw(
+            tle_raw.call(
                 MMA_OP,
                 q_next,
                 future,
@@ -1987,7 +1992,7 @@ def _sparse_attn_sharedkv_fp8_requests_variable_kernel(
             | (task + 1 == tasks).to(tl.int64)
             | tl.load(TaskFlags + pid * TASK_STRIDE + task).to(tl.int64)
         )
-        tle.dsa.ascend.raw(
+        tle_raw.call(
             MMA_OP,
             p,
             kv,
@@ -2192,7 +2197,7 @@ def _partition_dequant_tile(
             (DEQUANT_ROWS, 512),
             (1, 0),
         )
-        tle.dsa.ascend.raw(
+        tle_raw.call(
             DEQUANT_OP,
             pool_window,
             pool_compressed,
@@ -2363,7 +2368,7 @@ def _sparse_attn_sharedkv_fp8_partition_attention_kernel(
         (64, 128),
         (1, 0),
     )
-    tle.dsa.ascend.raw(
+    tle_raw.call(
         MMA_OP,
         q_block,
         first_kv,
@@ -2459,7 +2464,7 @@ def _sparse_attn_sharedkv_fp8_partition_attention_kernel(
             flags = (task + 2 == tasks).to(tl.int64) | tl.load(
                 task_flags + pid * TASK_STRIDE + task + 1
             ).to(tl.int64)
-            tle.dsa.ascend.raw(
+            tle_raw.call(
                 MMA_OP,
                 q_next,
                 future,
@@ -2513,7 +2518,7 @@ def _sparse_attn_sharedkv_fp8_partition_attention_kernel(
         flags = (task + 1 == tasks).to(tl.int64) | tl.load(
             task_flags + pid * TASK_STRIDE + task
         ).to(tl.int64)
-        tle.dsa.ascend.raw(
+        tle_raw.call(
             MMA_OP,
             p,
             kv,
