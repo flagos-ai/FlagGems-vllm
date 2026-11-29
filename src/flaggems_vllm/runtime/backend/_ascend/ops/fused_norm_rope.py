@@ -1156,7 +1156,11 @@ def fused_norm_rope(
         and args["has_slot"]
     )
     if use_block:
-        bt = 16 if num_tokens <= 1024 else 8
+        # BT=16 everywhere: with the affine cache-write fast path the wider
+        # [16, D] tiles amortise the per-program bookkeeping and feed wider
+        # vector stores, which is bandwidth-bound at large T (it previously
+        # used BT=8 past 1024 tokens, tuned for the slow per-token scatter).
+        bt = 16
         n_blk = (num_tokens + bt - 1) // bt
         blk_topk_chunk = _pow2_divisor(args["topk_len"], 512)
         blk_topk_nchunk = args["topk_len"] // blk_topk_chunk
