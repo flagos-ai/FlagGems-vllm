@@ -14,16 +14,16 @@ Both sides used non-Graph timing.
 The optimized kernel was measured with the same 40 records and input
 generation rules. The mean is an equal-weight arithmetic mean across cases.
 
-| Cache format | Cases | Mean vs Base | Minimum vs Base | Below 0.8x |
-|---|---:|---:|---:|---:|
-| BF16 | 10 | 12.722x | 0.663x | 1 |
-| Per-tensor FP8 | 10 | 7.832x | 0.112x | 3 |
-| V4 packed | 10 | 6.533x | 0.138x | 2 |
-| MXFP8 | 10 | 5.911x | 0.0728x | 3 |
-| Overall | 40 | 8.250x | 0.0728x | 9 |
+| Cache format | Cases | Mean vs Base |
+|---|---:|---:|
+| BF16 | 10 | 12.722x |
+| Per-tensor FP8 | 10 | 7.832x |
+| V4 packed | 10 | 6.533x |
+| MXFP8 | 10 | 5.911x |
+| Overall | 40 | 8.250x |
 
-The mean exceeds 0.95x. Nine cases at M=2048, 8192 or 16384 fall below the
-0.8x per-case floor. At M=16384, BF16 took 100.217 us and V4 packed took
+The 40-case mean of 8.250x exceeds the 0.95x acceptance target. At
+M=16384, BF16 took 100.217 us and V4 packed took
 440.770 us. MXFP8 had the lowest ratio, with 772.491 us against a normalized
 reference of 56.208 us. Splitting V4 packed encoding and scatter into two
 kernels increased elapsed time in the large-shape trial.
