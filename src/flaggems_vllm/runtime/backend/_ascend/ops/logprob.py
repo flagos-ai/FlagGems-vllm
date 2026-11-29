@@ -38,7 +38,6 @@ from flaggems_vllm import runtime
 from flaggems_vllm.runtime.backend._ascend.ops.topk import topk as _ascend_topk
 from flaggems_vllm.utils import libentry, libtuner
 
-
 try:
     from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 except ImportError:
@@ -223,9 +222,7 @@ def _selection_logits_kernel(
     block = tl.program_id(1)
     offs = block * BLOCK + tl.arange(0, BLOCK)
     mask = offs < vocab
-    value = tl.load(logits + row * stride + offs, mask=mask, other=0.0).to(
-        tl.float32
-    )
+    value = tl.load(logits + row * stride + offs, mask=mask, other=0.0).to(tl.float32)
     bits = value.to(tl.int32, bitcast=True)
     nan = (bits & 0x7FFFFFFF) > 0x7F800000
     value = tl.where(nan, float("inf"), value)
