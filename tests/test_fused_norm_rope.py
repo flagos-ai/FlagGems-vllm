@@ -21,10 +21,24 @@ from .conftest import QUICK_MODE
 FP8 = torch.float8_e4m3fn
 FP8_MAX = 448.0
 EPS = 1e-6
+DEVICE = flaggems_vllm.device
+
+
+def _device_available():
+    """True when the active backend's device namespace reports hardware.
+
+    ``flaggems_vllm.device`` is ``"musa"`` on MThreads (with ``torch.musa``) and
+    ``"cuda"`` on NVIDIA/MetaX/Hygon, so probe the matching namespace instead of
+    hardcoding ``torch.cuda``.
+    """
+    if DEVICE == "musa":
+        return hasattr(torch, "musa") and torch.musa.is_available()
+    return torch.cuda.is_available()
+
 
 pytestmark = [
     pytest.mark.fused_norm_rope,
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+    pytest.mark.skipif(not _device_available(), reason="device required"),
 ]
 
 try:
@@ -168,7 +182,7 @@ def _build_case(
 ):
     """Allocate the vLLM-shaped inputs and cache buffers for one case."""
     torch.manual_seed(seed)
-    dev = "cuda"
+    dev = DEVICE
     pos = torch.arange(num_tokens, device=dev, dtype=torch.int64) % MAX_POS
 
     q_c = torch.randn(num_tokens, cfg.q_lora, device=dev, dtype=torch.bfloat16)
@@ -412,9 +426,7 @@ def test_fused_norm_rope_hygon_matches_vllm(num_tokens, mla_dtype, cfg):
     gems_case = _build_case(
         cfg, num_tokens, mla_dtype=mla_dtype, index_interleave=False
     )
-    ref_case = _build_case(
-        cfg, num_tokens, mla_dtype=mla_dtype, index_interleave=False
-    )
+    ref_case = _build_case(cfg, num_tokens, mla_dtype=mla_dtype, index_interleave=False)
 
     gems_q = _call_case(gems_case, op=_hygon_op())
     vllm_q = _call_case(ref_case, op=vllm_fused_norm_rope)
@@ -441,6 +453,40 @@ def test_fused_norm_rope_hygon_matches_vllm(num_tokens, mla_dtype, cfg):
     torch.testing.assert_close(
         gems_scales[:num_tokens], ref_scales[:num_tokens], rtol=0, atol=0
     )
+
+
+@pytest.mark.fused_norm_rope
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "mthreads", reason="MUSA-specific path"
+)
+@pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
+@pytest.mark.parametrize("num_tokens", [1, 17] if QUICK_MODE else [1, 17, 512])
+@pytest.mark.parametrize("mla_dtype", ["bfloat16", "fp8"])
+def test_fused_norm_rope_mthreads(num_tokens, mla_dtype, cfg):
+    """The MUSA specialization is the registered op and matches the reference.
+
+    Covers both indexer-RoPE layouts and both MLA-cache write dtypes, which are
+    the branches the MUSA kernel selects on.
+    """
+    assert (
+        flaggems_vllm.fused_norm_rope.__module__
+        == "flaggems_vllm.runtime.backend._mthreads.ops.fused_norm_rope"
+    )
+    for index_interleave in (True, False):
+        case = _build_case(
+            cfg,
+            num_tokens,
+            mla_dtype=mla_dtype,
+            index_interleave=index_interleave,
+        )
+        _verify_main_case(
+            case,
+            cfg,
+            num_tokens,
+            mla_dtype,
+            index_interleave,
+            flaggems_vllm.fused_norm_rope,
+        )
 
 
 @pytest.mark.fused_norm_rope
@@ -552,7 +598,7 @@ def test_fused_norm_rope_materializes_without_caches(has_indexer, cfg):
 @pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
 def test_fused_norm_rope_packed_indexer_block_stride(cfg):
     """Indexer writes use their HMA block stride and independent slot map."""
-    dev = "cuda"
+    dev = DEVICE
     num_tokens = block_size = 2
     torch.manual_seed(7)
     pos = torch.arange(num_tokens, device=dev, dtype=torch.int64)
@@ -619,7 +665,7 @@ def test_fused_norm_rope_packed_indexer_block_stride(cfg):
 def test_fused_norm_rope_ds_mla(num_tokens, cfg):
     """fp8_ds_mla MLA cache layout: 512 fp8 NoPE | 4 f32 scales | 64 bf16 RoPE."""
     case = _build_case(cfg, num_tokens, has_indexer=False, seed=5)
-    mla_cache = torch.zeros(1, MAX_POS, 656, device="cuda", dtype=torch.uint8)
+    mla_cache = torch.zeros(1, MAX_POS, 656, device=DEVICE, dtype=torch.uint8)
 
     flaggems_vllm.fused_norm_rope(
         case["pos"],
@@ -668,7 +714,7 @@ def test_fused_norm_rope_ds_mla(num_tokens, cfg):
 @pytest.mark.fused_norm_rope
 def test_fused_norm_rope_shuffled_indexer_cache():
     """The shuffled indexer layout maps each row to its permuted byte offsets."""
-    dev = "cuda"
+    dev = DEVICE
     cfg = MODEL_CONFIGS[1]
     num_tokens = block_size = 16
     torch.manual_seed(11)

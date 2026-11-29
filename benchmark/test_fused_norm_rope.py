@@ -7,6 +7,12 @@ Baseline: ``vllm.models.deepseek_v32.common.kernels.fused_norm_rope`` (the vLLM
 implementation on SM90). Shapes follow the vLLM DeepSeek-V3.2 kernel tests:
 GLM-5.2 / DeepSeek-V3.2 dims over the token counts of its ``num_tokens``
 parametrization.
+
+MThreads has no vLLM build to time in-process, so ``test_perf_*_mthreads_vs_h100``
+compares the MUSA kernel against the vLLM 0.32 baseline collected by optest
+(``op_vllm_perf_baseline.json``): ``vs Base = (base_ms / latency) / factor``
+with the S5000-vs-H800 memory-bandwidth ratio, the same 等效口径 as the other
+MThreads operators.
 """
 
 import json
@@ -29,6 +35,7 @@ except Exception:  # pragma: no cover - vLLM without DeepSeek-V3.2 kernels
 
 EPS = 1e-6
 MAX_POS = 8192
+VLLM_AVAILABLE = vllm_fused_norm_rope is not None
 
 # Hygon equivalent-performance check (vs_base >= MIN_VS_BASE). The baseline is
 # the optest vLLM 0.32 recording; --base-data wins, else the env var, else the
@@ -49,9 +56,13 @@ HYGON_CORE_SHAPES = [
     (4096, 2048, 512, 64, 128),
 ]
 
-pytestmark = pytest.mark.skipif(
-    vllm_fused_norm_rope is None, reason="vLLM 0.32 fused_norm_rope unavailable"
-)
+
+pytestmark = pytest.mark.fused_norm_rope
+
+
+def _is_mthreads():
+    """MUSA has no in-process vLLM to time; compare against the optest record."""
+    return flaggems_vllm.vendor_name == "mthreads"
 
 
 def make_cos_sin(max_pos, rot_dim, device):
@@ -140,7 +151,34 @@ class FusedNormRopeBenchmark(base.Benchmark):
             yield make_inputs(shape, self.device, self.mla_dtype)
 
 
+def _run_mthreads_baseline(mla_dtype):
+    """Time the MUSA kernel against the vLLM 0.32 optest baseline.
+
+    There is no vLLM on MUSA, so the reference is the vLLM record collected
+    with the same inputs and timing method. ``base.Benchmark.run`` prints
+    ``vs Base = (base_ms / latency) / factor`` and divides by the S5000-vs-H800
+    ratio of the record's bottleneck resource (all records here are
+    memory-bound, so the bandwidth ratio).
+    """
+    data = _optest_base_data()
+    base.Config.base_data = data
+    bench = FusedNormRopeBenchmark(
+        op_name="fused_norm_rope",
+        torch_op=None,
+        dtypes=[torch.bfloat16],
+        mla_dtype=mla_dtype,
+    )
+    bench.set_gems(flaggems_vllm.fused_norm_rope)
+    # The baseline nests both cache write paths under variants.{bf16,fp8}.
+    bench.base_variant = "fp8" if mla_dtype == "fp8" else "bf16"
+    bench.run()
+
+
 @pytest.mark.fused_norm_rope
+@pytest.mark.skipif(
+    not VLLM_AVAILABLE or _is_mthreads(),
+    reason="in-process vLLM 0.32 fused_norm_rope required",
+)
 def test_perf_fused_norm_rope():
     """Default BF16 MLA-cache write path."""
     bench = FusedNormRopeBenchmark(
@@ -154,6 +192,10 @@ def test_perf_fused_norm_rope():
 
 
 @pytest.mark.fused_norm_rope
+@pytest.mark.skipif(
+    not VLLM_AVAILABLE or _is_mthreads(),
+    reason="in-process vLLM 0.32 fused_norm_rope required",
+)
 def test_perf_fused_norm_rope_fp8_cache():
     """Per-tensor FP8 MLA-cache write path of the same operator interface."""
     bench = FusedNormRopeBenchmark(
@@ -236,3 +278,17 @@ def test_perf_fused_norm_rope_hygon_equivalent(shape, mla_dtype):
         f"{vs_base:.3f} < {MIN_VS_BASE} (base={base_ms * 1e3:.2f}us, "
         f"gems={gems_ms * 1e3:.2f}us, factor={factor})"
     )
+
+
+@pytest.mark.fused_norm_rope
+@pytest.mark.skipif(not _is_mthreads(), reason="MThreads-only: H100-equivalent speedup")
+def test_perf_fused_norm_rope_mthreads_vs_h100():
+    """BF16 MLA-cache path vs the vLLM 0.32 optest baseline (等效口径)."""
+    _run_mthreads_baseline("bfloat16")
+
+
+@pytest.mark.fused_norm_rope
+@pytest.mark.skipif(not _is_mthreads(), reason="MThreads-only: H100-equivalent speedup")
+def test_perf_fused_norm_rope_fp8_cache_mthreads_vs_h100():
+    """FP8 MLA-cache path vs the vLLM 0.32 optest baseline (等效口径)."""
+    _run_mthreads_baseline("fp8")
