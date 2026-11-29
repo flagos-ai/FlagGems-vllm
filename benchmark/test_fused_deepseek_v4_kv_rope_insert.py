@@ -20,6 +20,7 @@ from baseline.fused_deepseek_v4_kv_rope_insert import (
     CACHE_FORMATS,
     OP_NAME,
     build_inputs,
+    mthreads_native,
     native,
 )
 
@@ -31,8 +32,8 @@ pytestmark = pytest.mark.fused_deepseek_v4_kv_rope_insert
 
 
 class FusedDeepseekV4KVRopeInsertBenchmark(base.Benchmark):
-    def __init__(self, cache_format):
-        super().__init__(OP_NAME, VLLM_REF, [torch.bfloat16], is_inplace=True)
+    def __init__(self, cache_format, torch_op):
+        super().__init__(OP_NAME, torch_op, [torch.bfloat16], is_inplace=True)
         self.cache_format = cache_format
         self.set_gems(flaggems_vllm.fused_deepseek_v4_kv_rope_insert)
 
@@ -50,6 +51,14 @@ class FusedDeepseekV4KVRopeInsertBenchmark(base.Benchmark):
 
 @pytest.mark.parametrize("cache_format", CACHE_FORMATS)
 def test_fused_deepseek_v4_kv_rope_insert(cache_format):
+    torch_op = VLLM_REF
+    if flaggems_vllm.vendor_name == "mthreads":
+        # Enable the torch.cuda aliases used by the common timing harness.
+        import torchada  # noqa: F401
+
+        if cache_format == "packed_v4" and torch_op is None:
+            torch_op = mthreads_native()
+
     torch.manual_seed(0)
-    bench = FusedDeepseekV4KVRopeInsertBenchmark(cache_format)
+    bench = FusedDeepseekV4KVRopeInsertBenchmark(cache_format, torch_op)
     bench.run()

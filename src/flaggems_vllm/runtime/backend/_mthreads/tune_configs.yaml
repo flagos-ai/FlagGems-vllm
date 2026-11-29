@@ -1351,3 +1351,29 @@ chunk_kda_ho:
     bv: [64]
     warps: [8]
     stages: [2, 3]
+
+fused_deepseek_v4_kv_rope_insert:
+- META: {BLOCK_TOKENS: 1}
+  num_warps: 1
+  num_stages: 1
+- META: {BLOCK_TOKENS: 1}
+  num_warps: 2
+  num_stages: 1
+- META: {BLOCK_TOKENS: 1}
+  num_warps: 4
+  num_stages: 1
+- META: {BLOCK_TOKENS: 2}
+  num_warps: 1
+  num_stages: 1
+- META: {BLOCK_TOKENS: 4}
+  num_warps: 1
+  num_stages: 1
+- META: {BLOCK_TOKENS: 4}
+  num_warps: 2
+  num_stages: 1
+- META: {BLOCK_TOKENS: 8}
+  num_warps: 4
+  num_stages: 1
+- META: {BLOCK_TOKENS: 16}
+  num_warps: 4
+  num_stages: 1
