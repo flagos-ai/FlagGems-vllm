@@ -8,6 +8,7 @@ reference math and its test shapes are reused here, and the last test compares
 the FlagGems kernels against the vLLM kernel itself when vLLM is importable.
 """
 
+import importlib
 from typing import NamedTuple
 
 import pytest
@@ -32,6 +33,13 @@ try:
     )
 except Exception:  # pragma: no cover - vLLM without DeepSeek-V3.2 kernels
     vllm_fused_norm_rope = None
+
+_HYGON_MODULE = "flaggems_vllm.runtime.backend._hygon.ops.fused_norm_rope"
+
+
+def _hygon_op():
+    """Resolve the Hygon DCU specialization module directly."""
+    return importlib.import_module(_HYGON_MODULE).fused_norm_rope
 
 
 class ModelConfig(NamedTuple):
@@ -336,6 +344,99 @@ def test_fused_norm_rope_generic_impl(num_tokens, mla_dtype, cfg):
 
     case = _build_case(cfg, num_tokens, mla_dtype=mla_dtype, index_interleave=False)
     _verify_main_case(case, cfg, num_tokens, mla_dtype, False, generic_op)
+
+
+@pytest.mark.fused_norm_rope
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Hygon DCU specialization only"
+)
+def test_fused_norm_rope_hygon_dispatch():
+    """The Hygon backend specialization must win the operator dispatch."""
+    op = _hygon_op()
+    assert flaggems_vllm.fused_norm_rope.__module__ == _HYGON_MODULE
+    assert flaggems_vllm.fused_norm_rope is op
+
+
+@pytest.mark.fused_norm_rope
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Hygon DCU specialization only"
+)
+@pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
+@pytest.mark.parametrize("num_tokens", [1, 17] if QUICK_MODE else [1, 4, 17, 512, 4096])
+@pytest.mark.parametrize("mla_dtype", ["bfloat16", "fp8"])
+def test_fused_norm_rope_hygon_impl(num_tokens, mla_dtype, cfg):
+    """The Hygon specialization must match the same reference math."""
+    case = _build_case(cfg, num_tokens, mla_dtype=mla_dtype, index_interleave=False)
+    _verify_main_case(case, cfg, num_tokens, mla_dtype, False, _hygon_op())
+
+
+@pytest.mark.fused_norm_rope
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Hygon DCU specialization only"
+)
+def test_fused_norm_rope_hygon_repeated_calls():
+    """The Hygon lean-launch cache must read live buffers, not a snapshot."""
+    cfg = MODEL_CONFIGS[1]
+    num_tokens = 17
+    op = _hygon_op()
+    case = _build_case(cfg, num_tokens, seed=13)
+    _call_case(case, op=op)
+
+    new_q = torch.randn_like(case["q_c"])
+    new_kv = torch.randn_like(case["kv_c"])
+    case["q_c"].copy_(new_q)
+    case["kv_c"].copy_(new_kv)
+    q_out = _call_case(case, op=op)
+    assert_bf16(q_out, rms_norm(new_q, case["qw"]), "cached q norm")
+    cache = case["mla_cache"][0, :num_tokens]
+    assert_bf16(cache[:, : cfg.kv_lora], rms_norm(new_kv, case["kvw"]), "cached MLA kv")
+
+
+@pytest.mark.fused_norm_rope
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Hygon DCU specialization only"
+)
+@pytest.mark.skipif(
+    vllm_fused_norm_rope is None,
+    reason="vLLM 0.32 fused_norm_rope unavailable",
+)
+@pytest.mark.parametrize("cfg", MODEL_CONFIGS, ids=MODEL_IDS)
+@pytest.mark.parametrize("num_tokens", [1, 17] if QUICK_MODE else [1, 17, 512])
+@pytest.mark.parametrize("mla_dtype", ["bfloat16", "fp8"])
+def test_fused_norm_rope_hygon_matches_vllm(num_tokens, mla_dtype, cfg):
+    """Direct parity between the Hygon kernel and vLLM 0.32."""
+    gems_case = _build_case(
+        cfg, num_tokens, mla_dtype=mla_dtype, index_interleave=False
+    )
+    ref_case = _build_case(
+        cfg, num_tokens, mla_dtype=mla_dtype, index_interleave=False
+    )
+
+    gems_q = _call_case(gems_case, op=_hygon_op())
+    vllm_q = _call_case(ref_case, op=vllm_fused_norm_rope)
+
+    assert _bf16_ulp(gems_q, vllm_q) <= 1, "q_c rmsnorm differs from vLLM"
+    if mla_dtype == "fp8":
+        gems = gems_case["mla_cache"].view(FP8)[0, :num_tokens]
+        ref = ref_case["mla_cache"].view(FP8)[0, :num_tokens]
+        assert_fp8(gems[:, : cfg.kv_lora], ref[:, : cfg.kv_lora], "MLA kv vs vLLM")
+        assert_fp8(gems[:, cfg.kv_lora :], ref[:, cfg.kv_lora :], "MLA k_pe vs vLLM")
+    else:
+        gems = gems_case["mla_cache"][0, :num_tokens]
+        ref = ref_case["mla_cache"][0, :num_tokens]
+        assert _bf16_ulp(gems, ref) <= 1, "MLA cache differs from vLLM"
+
+    head_dim = cfg.index_head_dim
+    gems_vals, gems_scales = _indexer_cache_views(
+        gems_case["idx_cache"][0], gems_case["block_size"], head_dim
+    )
+    ref_vals, ref_scales = _indexer_cache_views(
+        ref_case["idx_cache"][0], ref_case["block_size"], head_dim
+    )
+    assert_fp8(gems_vals[:num_tokens], ref_vals[:num_tokens], "indexer-K vs vLLM")
+    torch.testing.assert_close(
+        gems_scales[:num_tokens], ref_scales[:num_tokens], rtol=0, atol=0
+    )
 
 
 @pytest.mark.fused_norm_rope

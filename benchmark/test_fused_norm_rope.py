@@ -9,12 +9,16 @@ GLM-5.2 / DeepSeek-V3.2 dims over the token counts of its ``num_tokens``
 parametrization.
 """
 
+import json
+import os
+
 import pytest
 import torch
 
 import flaggems_vllm
 
 from . import base, consts
+from .conftest import Config
 
 try:
     from vllm.models.deepseek_v32.common.kernels import (
@@ -25,6 +29,25 @@ except Exception:  # pragma: no cover - vLLM without DeepSeek-V3.2 kernels
 
 EPS = 1e-6
 MAX_POS = 8192
+
+# Hygon equivalent-performance check (vs_base >= MIN_VS_BASE). The baseline is
+# the optest vLLM 0.32 recording; --base-data wins, else the env var, else the
+# container default path.
+DEFAULT_OPTEST_BASE_DATA = "/home/zhangbin/optest/data/op_vllm_perf_baseline.json"
+MIN_VS_BASE = 0.95
+# benchmark/core_shapes.yaml ``fused_norm_rope`` (GLM-5.2 / DeepSeek-V3.2).
+HYGON_CORE_SHAPES = [
+    (1, 1536, 512, 64, 128),
+    (4, 1536, 512, 64, 128),
+    (17, 1536, 512, 64, 128),
+    (512, 1536, 512, 64, 128),
+    (4096, 1536, 512, 64, 128),
+    (1, 2048, 512, 64, 128),
+    (4, 2048, 512, 64, 128),
+    (17, 2048, 512, 64, 128),
+    (512, 2048, 512, 64, 128),
+    (4096, 2048, 512, 64, 128),
+]
 
 pytestmark = pytest.mark.skipif(
     vllm_fused_norm_rope is None, reason="vLLM 0.32 fused_norm_rope unavailable"
@@ -142,3 +165,74 @@ def test_perf_fused_norm_rope_fp8_cache():
     )
     bench.base_variant = "fp8"
     bench.run()
+
+
+def _optest_base_data():
+    """Return the optest baseline dict, or skip when it is unavailable."""
+    if Config.base_data is not None:
+        return Config.base_data
+    path = os.environ.get("FLAGGEMS_OPTEST_BASE_DATA", DEFAULT_OPTEST_BASE_DATA)
+    if not os.path.isfile(path):
+        pytest.skip(f"optest baseline not found: {path}")
+    with open(path) as handle:
+        return json.load(handle)
+
+
+def _measure_gems(bench, args, kwargs, attempts=3):
+    """Best of a few 100 ms medians, rejecting transient shared-DCU contention."""
+    best = None
+    for _ in range(attempts):
+        latency = bench.get_latency(flaggems_vllm.fused_norm_rope, *args, **kwargs)
+        best = latency if best is None else min(best, latency)
+    return best
+
+
+@pytest.mark.fused_norm_rope
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Hygon DCU specialization only"
+)
+@pytest.mark.parametrize("shape", HYGON_CORE_SHAPES)
+@pytest.mark.parametrize("mla_dtype", ["bfloat16", "fp8"])
+def test_perf_fused_norm_rope_hygon_equivalent(shape, mla_dtype):
+    """Equivalent performance vs the optest vLLM 0.32 baseline.
+
+    ``vs_base = (base_ms / gems_ms) / factor`` where ``factor`` normalizes the
+    Hygon chip's bottleneck resource to the reference chip (bandwidth for these
+    memory-bound shapes). Every core shape must reach ``vs_base >= 0.95``.
+    """
+    data = _optest_base_data()
+    bench = FusedNormRopeBenchmark(
+        op_name="fused_norm_rope",
+        torch_op=vllm_fused_norm_rope,
+        gems_op=flaggems_vllm.fused_norm_rope,
+        dtypes=[torch.bfloat16],
+    )
+    bench.base_variant = "bf16" if mla_dtype == "bfloat16" else "fp8"
+
+    inputs = make_inputs(shape, bench.device, mla_dtype)
+    args, kwargs = inputs[:-1], inputs[-1]
+    gems_ms = _measure_gems(bench, args, kwargs)
+    shape_detail = bench.record_shapes(*args, **kwargs)
+
+    record, miss = consts.lookup_base_record_ex(
+        data, "fused_norm_rope", torch.bfloat16, shape_detail, bench.base_variant
+    )
+    assert record is not None, f"optest baseline miss: {miss}"
+    base_ms = record["latency_ms"]
+    factor = consts.lookup_scaling_factor(
+        data, flaggems_vllm.vendor_name, record.get("bottle_neck_unit"), torch.bfloat16
+    )
+    vs_base = base_ms / gems_ms
+    if factor:
+        vs_base /= factor
+
+    print(
+        f"[hygon eq-perf] shape={shape} cache={mla_dtype} "
+        f"base={base_ms * 1e3:.2f}us gems={gems_ms * 1e3:.2f}us "
+        f"factor={factor} vs_base={vs_base:.3f}"
+    )
+    assert vs_base >= MIN_VS_BASE, (
+        f"fused_norm_rope shape={shape} cache={mla_dtype}: equivalent speedup "
+        f"{vs_base:.3f} < {MIN_VS_BASE} (base={base_ms * 1e3:.2f}us, "
+        f"gems={gems_ms * 1e3:.2f}us, factor={factor})"
+    )
