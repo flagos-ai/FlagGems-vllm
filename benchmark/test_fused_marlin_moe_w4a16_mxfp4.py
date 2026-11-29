@@ -18,10 +18,6 @@ import torch
 # vLLM imports (baseline). Optional: when vllm is not installed (e.g. in CI),
 # the entire benchmark is skipped via the skipif marker below.
 try:
-    import vllm._custom_ops as vllm_ops
-    from vllm.model_executor.layers.fused_moe.fused_marlin_moe import (
-        fused_marlin_moe as vllm_fused_marlin_moe,
-    )
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
         marlin_permute_scales,
     )
@@ -29,6 +25,9 @@ try:
         mxfp4_marlin_process_scales,
     )
     from vllm.scalar_type import scalar_types
+
+    from .marlin_baseline import fused_marlin_moe as vllm_fused_marlin_moe
+    from .marlin_baseline import repack
 
     VLLM_QUANT_TYPE_FP4 = scalar_types.float4_e2m1f
     HAS_VLLM_FUSED_MARLIN_MOE = True
@@ -175,7 +174,9 @@ def _hygon_ensure_vllm_expert_offset_int64(weights):
     original = module.fused_moe_kernel.src
     before = "off_experts = tl.load(expert_ids_ptr + pid_m)"
     after = before + ".to(tl.int64)"
-    if original.count(before) != 1 or after in original:
+    if original.count(before) == 1 and after in original:
+        return dict(address_patch=False)
+    if original.count(before) != 1:
         raise RuntimeError(
             "Unexpected vLLM source; review the address fix before benchmarking"
         )
@@ -304,9 +305,7 @@ def _marlin_mxfp4_quantize_per_expert(w_fp, dtype):
         nib, sc = _quantize_mxfp4_2d(w_fp[e], MXFP4_GROUP_SIZE)
         packed = (nib[:, 1::2] * 16 + nib[:, ::2]).to(torch.uint8)
         perm = torch.empty(0, dtype=torch.int, device=w_fp.device)
-        qw = vllm_ops.gptq_marlin_repack(
-            packed.view(torch.int32).T.contiguous(), perm, in_dim, out_dim, 4, False
-        )
+        qw = repack(packed.view(torch.int32).T.contiguous(), perm, in_dim, out_dim, 4)
         ms = marlin_permute_scales(
             sc.T.to(dtype), in_dim, out_dim, MXFP4_GROUP_SIZE, False
         )

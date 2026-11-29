@@ -12,19 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from inspect import signature
+
 import pytest
 import torch
 
 # vLLM imports (baseline). Optional: when vllm is not installed (e.g. in CI),
 # the entire benchmark is skipped via the skipif marker below.
 try:
-    from vllm.model_executor.layers.fused_moe.fused_marlin_moe import (
-        fused_marlin_moe as vllm_fused_marlin_moe,
-    )
     from vllm.model_executor.layers.quantization.utils.marlin_utils_test import (
         marlin_quantize,
     )
     from vllm.scalar_type import scalar_types
+
+    from .marlin_baseline import fused_marlin_moe as vllm_fused_marlin_moe
 
     VLLM_QUANT_TYPE = scalar_types.uint4b8
     HAS_VLLM_FUSED_MARLIN_MOE = True
@@ -166,7 +167,9 @@ def _hygon_ensure_vllm_expert_offset_int64(weights):
     original = module.fused_moe_kernel.src
     before = "off_experts = tl.load(expert_ids_ptr + pid_m)"
     after = before + ".to(tl.int64)"
-    if original.count(before) != 1 or after in original:
+    if original.count(before) == 1 and after in original:
+        return dict(address_patch=False)
+    if original.count(before) != 1:
         raise RuntimeError(
             "Unexpected vLLM source; review the address fix before benchmarking"
         )
@@ -293,10 +296,15 @@ def _marlin_quantize_per_expert(w_fp):
     """
     qweight_l, scales_l = [], []
     E = w_fp.shape[0]
+    kwargs = (
+        {"act_order": False}
+        if "act_order" in signature(marlin_quantize).parameters
+        else {}
+    )
     for e in range(E):
-        # marlin_quantize expects (in_dim, out_dim)
-        _, qw, sc, _, _, _ = marlin_quantize(
-            w_fp[e].T.contiguous(), VLLM_QUANT_TYPE, GROUP_SIZE, act_order=False
+        # Both APIs return (reference, packed weights, scales) first.
+        _, qw, sc, *_ = marlin_quantize(
+            w_fp[e].T.contiguous(), VLLM_QUANT_TYPE, GROUP_SIZE, **kwargs
         )
         qweight_l.append(qw)
         scales_l.append(sc)

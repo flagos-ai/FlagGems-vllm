@@ -141,6 +141,68 @@ name = "mthreads"
 url = "https://dl.mthreads.com/repo/api/pypi/pypi/simple"
 explicit = true
 
+# Install one group into the corresponding prebuilt Linux SDK environment
+# with python -m pip install --group baseline-<backend>. The +empty wheel
+# comes from the acceptance image or its wheelhouse. The existing vendor
+# extras above are used for separate full-runtime comparisons.
+[dependency-groups]
+baseline-vllm = ["vllm==0.32.0+empty"]
+baseline-ascend-a2 = [
+    {include-group = "baseline-vllm"},
+    "vllm-ascend==0.32.0rc1",
+    "flash-linear-attention-npu-a2==26.9.1",
+]
+# DTK 26.10 / torch 2.13 FA2. The DAS 0.33 plugin targets a different vLLM.
+baseline-hygon = [
+    {include-group = "baseline-vllm"},
+    "flash-attn==2.8.4+dtk2610.torch2130.2610211904.g0f1a5a",
+]
+# Original v0.32 C550 stack, from the MetaX v0.32.0-dev requirements.
+baseline-metax-maca3916 = [
+    {include-group = "baseline-vllm"},
+    "vllm-metax @ git+https://github.com/MetaX-MACA/vLLM-metax.git@0962c8735ffe4795800030680311410848512b82",
+    "mctlassEx==0.1.1+metax3.9.0.8torch2.10",
+    "deep-gemm==0.2.0+maca0.4.11.1",
+    "flash-attn==2.6.3+metax3.9.0.8torch2.10",
+    "flash-attn-3==3.0.0+metax3.9.0.8torch2.10",
+    "flash-mla==1.0.1+metax3.9.0.8torch2.10",
+]
+# Standalone kernel packages for MACA 3.10.1.11 / torch 2.13.
+baseline-metax-maca310 = [
+    {include-group = "baseline-vllm"},
+    "mctlassEx==0.1.1+metax3.10.1.3torch2.13",
+    "flash-attn==2.6.3+metax3.10.1.3torch2.13",
+    "flash-attn-3==3.0.0+metax3.10.1.3torch2.13",
+    "flash-mla==1.0.1+metax3.10.1.3torch2.13",
+]
+# MUSA 5.3 / torch 2.13. Use the Moore Threads index for these packages.
+baseline-mthreads-musa53 = [
+    {include-group = "baseline-vllm"},
+    "mate==0.2.8.post2",
+    "mate-mubin==0.2.8.post2",
+    "tilelang-musa==0.1.12+musa.5",
+    "apache-tvm-ffi==0.1.11.post1+musa.1",
+    "deep-gemm==0.2.8.post2+musa",
+    "flash-attn-3==0.2.8.post2+musa",
+    "flash-mla==0.2.8.post2+musa",
+]
+# The dense per-token FP8 decode benchmark imports flash_mla_fp8. The vLLM
+# FlashMLA/Marlin/FA binary extensions must also be provided by the CUDA image.
+baseline-nvidia = [
+    {include-group = "baseline-vllm"},
+    "deep-gemm @ git+https://github.com/vllm-project/DeepGEMM.git@1e1842a833699298f7afc02eefb2ed168fff6938",
+    "flash-mla-fp8 @ git+https://github.com/meituan-longcat/FlashMLA.git@a29b228de7f4152f10afc9d3ad1b95dd3aa52ec3",
+]
+# PPU SDK 2.2.0 / torch 2.13. Resolve these from the matching SDK wheelhouse.
+baseline-thead = [
+    {include-group = "baseline-vllm"},
+    "vllm-sail @ git+https://github.com/vllm-project/vllm-sail.git@f9b569d6750b0df063c94ae9e9f4dea03286d2bd",
+    "deep-gemm==1.1.0+v1.0.0.ppu2.2.0",
+    "flash-mla==2.0.0",
+    "pla==1.0.0",
+    "flash-attn-3==3.0.0b1+sail2.2.0.torch2.13.g3461ed6",
+]
+
 [project.urls]
 Homepage = "https://github.com/flagos-ai/FlagGems-vllm"
 

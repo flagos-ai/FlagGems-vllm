@@ -12,16 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from inspect import signature
+
 import pytest
 import torch
 
 # vLLM imports (baseline). Optional: when vllm is not installed (e.g. in CI),
 # the entire benchmark is skipped via the skipif marker below.
 try:
-    import vllm._custom_ops as vllm_ops
-    from vllm.model_executor.layers.fused_moe.fused_marlin_moe import (
-        fused_marlin_moe as vllm_fused_marlin_moe,
-    )
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
         marlin_permute_scales,
     )
@@ -29,6 +27,9 @@ try:
         quantize_weights,
     )
     from vllm.scalar_type import scalar_types
+
+    from .marlin_baseline import fused_marlin_moe as vllm_fused_marlin_moe
+    from .marlin_baseline import repack
 
     VLLM_QUANT_TYPE_INT8 = scalar_types.uint8b128
     HAS_VLLM_FUSED_MARLIN_MOE = True
@@ -41,6 +42,12 @@ try:
     from vllm.model_executor.layers.fused_moe.fused_moe import (
         fused_experts as vllm_fused_experts,
     )
+
+    USE_EXPERT_QUANT_CONFIG = "quant_config" in signature(vllm_fused_experts).parameters
+    if USE_EXPERT_QUANT_CONFIG:
+        from vllm.model_executor.layers.fused_moe.config import (
+            int8_w8a16_moe_quant_config,
+        )
 
     HAS_VLLM_FUSED_EXPERTS = True
 except ImportError:
@@ -152,7 +159,9 @@ def _hygon_ensure_vllm_expert_offset_int64(weights):
     original = module.fused_moe_kernel.src
     before = "off_experts = tl.load(expert_ids_ptr + pid_m)"
     after = before + ".to(tl.int64)"
-    if original.count(before) != 1 or after in original:
+    if original.count(before) == 1 and after in original:
+        return dict(address_patch=False)
+    if original.count(before) != 1:
         raise RuntimeError(
             "Unexpected vLLM source; review the address fix before benchmarking"
         )
@@ -288,9 +297,7 @@ def _marlin_repack_per_expert_int8(w_q, scales):
     E, out_dim, in_dim = w_q.shape
     perm = torch.empty(0, dtype=torch.int, device=w_q.device)
     for e in range(E):
-        qw = vllm_ops.gptq_marlin_repack(
-            w_q[e].view(torch.int32).T.contiguous(), perm, in_dim, out_dim, 8
-        )
+        qw = repack(w_q[e].view(torch.int32).T.contiguous(), perm, in_dim, out_dim, 8)
         sc = marlin_permute_scales(
             scales[e].T.contiguous(), in_dim, out_dim, GROUP_SIZE
         )
@@ -486,15 +493,18 @@ def _vllm_baseline_int8(
     """Baseline: vLLM's CUDA Marlin fused_marlin_moe (NVIDIA) or native INT8
     W8A16 fused_experts (Hygon)."""
     if flaggems_vllm.vendor_name == "hygon":
+        if USE_EXPERT_QUANT_CONFIG:
+            kwargs = {
+                "quant_config": int8_w8a16_moe_quant_config(
+                    w1_scale_marlin, w2_scale_marlin
+                )
+            }
+        else:
+            kwargs = dict(
+                use_int8_w8a16=True, w1_scale=w1_scale_marlin, w2_scale=w2_scale_marlin
+            )
         return vllm_fused_experts(
-            hidden_states,
-            w1_q_marlin,
-            w2_q_marlin,
-            topk_weights,
-            topk_ids,
-            use_int8_w8a16=True,
-            w1_scale=w1_scale_marlin,
-            w2_scale=w2_scale_marlin,
+            hidden_states, w1_q_marlin, w2_q_marlin, topk_weights, topk_ids, **kwargs
         )
     return vllm_fused_marlin_moe(
         hidden_states=hidden_states,
