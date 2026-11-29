@@ -290,6 +290,40 @@ def test_noncontiguous_token_stride(cache_format):
 
 
 @pytest.mark.fused_deepseek_v4_kv_rope_insert
+def test_public_api_selects_backend_override():
+    vendor = flaggems_vllm.vendor_name
+    if vendor not in ("ascend",):
+        pytest.skip("Backend override dispatch check")
+    assert f"._{vendor}.ops." in (
+        flaggems_vllm.fused_deepseek_v4_kv_rope_insert.__module__
+    )
+
+
+@pytest.mark.fused_deepseek_v4_kv_rope_insert
+@pytest.mark.parametrize("cache_format", CACHE_FORMATS)
+@pytest.mark.parametrize("all_skipped", [False, True])
+def test_skipped_positions_are_not_read(cache_format, all_skipped):
+    if flaggems_vllm.vendor_name not in ("ascend",):
+        pytest.skip("Backend extensions allow invalid positions on skipped rows")
+    slots = torch.tensor([3, -7, 1, -99, 8], device=flaggems_vllm.device)
+    if all_skipped:
+        slots.fill_(-7)
+    inputs = _make_inputs(8, 5, 32, cache_format, slot_mapping=slots)
+    inputs["position_ids"][:5][slots < 0] = 2**40
+    inputs["position_ids"][5:] = 2**40
+    if all_skipped:
+        inputs["cos_sin_cache"] = inputs["cos_sin_cache"][:0]
+    expected = inputs["k_cache"].clone()
+    # The raw native baseline reads positions before checking negative slots.
+    # Use the independent reference for this additional input-safety contract.
+    TORCH_REF(**dict(inputs, k_cache=expected))
+    before = inputs["kv"].clone()
+    flaggems_vllm.fused_deepseek_v4_kv_rope_insert(**inputs)
+    _assert_bytes_equal(inputs["k_cache"], expected)
+    _assert_bytes_equal(inputs["kv"], before)
+
+
+@pytest.mark.fused_deepseek_v4_kv_rope_insert
 @pytest.mark.parametrize("cache_format", CACHE_FORMATS)
 def test_fp8_rounding_and_scale_boundaries(cache_format):
     # BF16 neighbors of every E4M3 midpoint, signed zero, saturation, tiny
