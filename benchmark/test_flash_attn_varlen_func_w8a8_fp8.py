@@ -146,7 +146,8 @@ def baseline_flash_attn_varlen_func_w8a8_fp8(
     block_table=None,
 ):
     if vendor_name == "mthreads":
-        from flash_attn_interface import flash_attn_varlen_func
+        # vLLM has no MUSA FA2 backend; compare with the repository BF16 FA2.
+        from flaggems_vllm import flash_attn_varlen_func
 
         return flash_attn_varlen_func(
             q,
@@ -161,6 +162,7 @@ def baseline_flash_attn_varlen_func_w8a8_fp8(
             softmax_scale=scale,
             causal=causal,
             out=baseline_out,
+            fa_version=2,
         )
 
     from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
