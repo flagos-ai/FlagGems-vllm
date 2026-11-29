@@ -37,9 +37,10 @@ What differs from the portable kernel, and why:
    ``per_token_group_quant_fp8``). MACA has no native E4M3 cast and the
    compiler's software sequence is a ~30-op ladder per element; the integer
    helper is bit-exact and several times cheaper on this memory-bound pass.
-3. RoPE pairs use a 2-D pair offset with ``tl.split`` / ``tl.join``. A stride-2
-   gather of the pair partner stays a real gather on this backend; building the
-   rotated row from a ``[half, 2]`` tile is a plain vector load instead.
+3. RoPE pairs use a 2-D pair offset with ``tl.split`` / ``tl.join``. On the
+   indexer-K row the rope region is recovered from the normalised register tile
+   (``reshape``/``permute``/``split``) so the rotation partner costs no extra
+   loads; the portable kernel re-reads three 128-wide rows per token for it.
 4. The ``fp8_ds_mla`` / ``nvfp4_ds_mla`` byte-packed layouts are not on this
    backend's model path, so they are delegated to the portable implementation
    (also Triton; no torch compute).
@@ -89,11 +90,18 @@ _RUNNER_LIMIT = 256
 # (one token per CTA, one warp, 1024-wide top-k stores).
 _TOKENS_PER_CTA = int(os.environ.get("FLAGGEMS_FNR_TOKENS_PER_CTA", "1"))
 _WARPS_OVERRIDE = int(os.environ.get("FLAGGEMS_FNR_WARPS", "0"))
+# 1024-wide top-k stores: with the register cap the 512/1024 choice is within
+# run-to-run noise (two official runs each); 1024 had the best prefill median.
 _TOPK_BLOCK_CAP = int(os.environ.get("FLAGGEMS_FNR_TOPK_BLOCK", "1024"))
 # Chunked two-pass Q RMSNorm: the single-pass tile keeps a whole q row in
 # registers (256 B/thread at q_dim=2048 with one warp), which caps occupancy.
 _Q_TWOPASS = os.environ.get("FLAGGEMS_FNR_Q_TWOPASS", "1") != "0"
+_Q_TWOPASS_MAX = int(os.environ.get("FLAGGEMS_FNR_Q_TWOPASS_MAX", "1024"))
 _Q_CHUNK = 512
+# Register cap: the q row tile otherwise takes 160 regs/thread (0 spills) and
+# limits resident warps; capping at 64 measured faster on every C550 shape
+# (decode 22.5 -> 21.8 us, prefill 4096 82.9 -> 82.2 us).
+_MAXNREG = int(os.environ.get("FLAGGEMS_FNR_MAXNREG", "64"))
 # Below this token count the per-token serial stage chain, not bandwidth, sets
 # the latency, so the launch splits the four stages over a (token, 4) grid and
 # runs them in parallel CTAs. Above it the extra CTAs only add scheduling cost.
@@ -117,6 +125,31 @@ def _rms_norm(x, w, eps, HIDDEN: tl.constexpr):
     x = x.to(tl.float32)
     mean_sq = tl.sum(x * x, axis=0) / HIDDEN
     return (x * tl.rsqrt(mean_sq + eps)) * w.to(tl.float32)
+
+
+@triton.jit
+def _store_indexer_part(
+    cache_ptr,
+    offs,
+    vals,
+    block_start,
+    block_off,
+    IDX_DIM: tl.constexpr,
+    IDX_SHUFFLE: tl.constexpr,
+    IDX_BLOCK_TILE: tl.constexpr,
+    IDX_HEAD_TILE: tl.constexpr,
+):
+    """Store one contiguous run of indexer-K bytes at its cache offsets."""
+    if IDX_SHUFFLE:
+        value_off = (
+            block_off // IDX_BLOCK_TILE * IDX_BLOCK_TILE * IDX_DIM
+            + block_off % IDX_BLOCK_TILE * IDX_HEAD_TILE
+            + offs // IDX_HEAD_TILE * IDX_BLOCK_TILE * IDX_HEAD_TILE
+            + offs % IDX_HEAD_TILE
+        )
+    else:
+        value_off = block_off * IDX_DIM + offs
+    tl.store(cache_ptr + block_start + value_off, vals)
 
 
 @triton.jit
@@ -165,6 +198,7 @@ def _fused_norm_rope_kernel(
     IDX_DIM: tl.constexpr,
     IDX_BLOCK: tl.constexpr,
     IDX_HALF: tl.constexpr,
+    REG_ROPE: tl.constexpr,
     HAS_IK_OUT: tl.constexpr,
     # Slots and indexer cache
     slot_ptr,
@@ -356,78 +390,182 @@ def _fused_norm_rope_kernel(
                 normed = diff * rstd * ik_w + ik_b
 
                 pos = tl.load(pos_ptr + tok)
-                in_rope = idx_off < 2 * IDX_HALF
-                if INDEX_INTERLEAVE:
-                    cos_idx = idx_off // 2
-                    partner = tl.where(in_rope, idx_off ^ 1, idx_off)
-                    sign = tl.where(idx_off % 2 == 0, -1.0, 1.0)
-                else:
-                    cos_idx = idx_off % IDX_HALF
-                    partner = tl.where(in_rope, idx_off ^ IDX_HALF, idx_off)
-                    sign = tl.where(idx_off < IDX_HALF, -1.0, 1.0)
                 cs_base = ik_cs_ptr + pos * ik_cs_stride
-                cos = tl.load(cs_base + cos_idx, mask=in_rope, other=1.0).to(
-                    tl.float32
-                )
-                sin = tl.load(
-                    cs_base + IDX_HALF + cos_idx, mask=in_rope, other=0.0
-                ).to(tl.float32)
-                # Re-normalize the rotation partner from the raw row and its
-                # affine: a gather of 4 values per lane over a 128-wide row is
-                # cheaper than slicing/rolling the register tile here.
-                raw_partner = tl.load(
-                    ik_ptr + tok * ik_stride + partner, mask=idx_mask, other=0.0
-                ).to(tl.float32)
-                w_partner = tl.load(
-                    ik_w_ptr + partner, mask=idx_mask, other=0.0
-                ).to(tl.float32)
-                b_partner = tl.load(
-                    ik_b_ptr + partner, mask=idx_mask, other=0.0
-                ).to(tl.float32)
-                normed_partner = (raw_partner - mean) * rstd * w_partner + b_partner
-                roped = normed * cos + sign * normed_partner * sin
-                result = tl.where(in_rope, roped, normed)
-
-                if HAS_IK_OUT:
-                    tl.store(
-                        ik_out_ptr + tok * ik_out_stride + idx_off,
-                        result.to(ik_out_ptr.dtype.element_ty),
-                        mask=idx_mask,
-                    )
-
-                if HAS_IDX_CACHE and slot_ok:
-                    amax = tl.max(tl.abs(result), axis=0)
-                    scale = tl.exp2(
-                        tl.ceil(tl.log2(tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)))
-                    )
-                    ik_q = tl.minimum(
-                        tl.maximum(result / scale, -FP8_MAX), FP8_MAX
-                    )
-                    ik_q = _f32_to_fp8_e4m3fn(ik_q)
-
-                    idx_slot = tl.load(idx_slot_ptr + tok)
-                    block_idx = idx_slot // idx_block_size
-                    block_off = idx_slot % idx_block_size
-                    block_start = block_idx * idx_block_stride
-                    if IDX_SHUFFLE:
-                        value_off = (
-                            block_off // IDX_BLOCK_TILE * IDX_BLOCK_TILE * IDX_DIM
-                            + block_off % IDX_BLOCK_TILE * IDX_HEAD_TILE
-                            + idx_off
-                            // IDX_HEAD_TILE
-                            * IDX_BLOCK_TILE
-                            * IDX_HEAD_TILE
-                            + idx_off % IDX_HEAD_TILE
-                        )
+                half = tl.arange(0, IDX_HALF)
+                if REG_ROPE:
+                    # IDX_DIM == 4*IDX_HALF: the rope region is the first half
+                    # and the pass-through tail the second. Recover both from
+                    # the normalised register tile instead of re-loading the
+                    # rotation partner (3 extra row loads per token).
+                    rows2 = tl.reshape(normed, (2, 2 * IDX_HALF))
+                    rot_flat, tail = tl.split(tl.permute(rows2, (1, 0)))
+                    cos = tl.load(cs_base + half)
+                    sin = tl.load(cs_base + IDX_HALF + half)
+                    if INDEX_INTERLEAVE:
+                        even, odd = tl.split(tl.reshape(rot_flat, (IDX_HALF, 2)))
+                        va = even * cos - odd * sin
+                        vb = odd * cos + even * sin
+                        off_a = half * 2
+                        off_b = half * 2 + 1
                     else:
-                        value_off = block_off * IDX_DIM + idx_off
-                    tl.store(
-                        idx_cache_ptr + block_start + value_off, ik_q, mask=idx_mask
+                        h1, h2 = tl.split(
+                            tl.permute(tl.reshape(rot_flat, (2, IDX_HALF)), (1, 0))
+                        )
+                        va = h1 * cos - h2 * sin
+                        vb = h2 * cos + h1 * sin
+                        off_a = half
+                        off_b = IDX_HALF + half
+                    off_t = 2 * IDX_HALF + tl.arange(0, 2 * IDX_HALF)
+
+                    if HAS_IK_OUT:
+                        ty = ik_out_ptr.dtype.element_ty
+                        tl.store(ik_out_ptr + tok * ik_out_stride + off_a, va.to(ty))
+                        tl.store(ik_out_ptr + tok * ik_out_stride + off_b, vb.to(ty))
+                        tl.store(
+                            ik_out_ptr + tok * ik_out_stride + off_t, tail.to(ty)
+                        )
+
+                    if HAS_IDX_CACHE and slot_ok:
+                        amax = tl.maximum(
+                            tl.maximum(tl.max(tl.abs(va)), tl.max(tl.abs(vb))),
+                            tl.max(tl.abs(tail)),
+                        )
+                        scale = tl.exp2(
+                            tl.ceil(
+                                tl.log2(tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX))
+                            )
+                        )
+                        qa = _f32_to_fp8_e4m3fn(
+                            tl.minimum(tl.maximum(va / scale, -FP8_MAX), FP8_MAX)
+                        )
+                        qb = _f32_to_fp8_e4m3fn(
+                            tl.minimum(tl.maximum(vb / scale, -FP8_MAX), FP8_MAX)
+                        )
+                        qt = _f32_to_fp8_e4m3fn(
+                            tl.minimum(tl.maximum(tail / scale, -FP8_MAX), FP8_MAX)
+                        )
+                        idx_slot = tl.load(idx_slot_ptr + tok)
+                        block_idx = idx_slot // idx_block_size
+                        block_off = idx_slot % idx_block_size
+                        block_start = block_idx * idx_block_stride
+                        _store_indexer_part(
+                            idx_cache_ptr,
+                            off_a,
+                            qa,
+                            block_start,
+                            block_off,
+                            IDX_DIM,
+                            IDX_SHUFFLE,
+                            IDX_BLOCK_TILE,
+                            IDX_HEAD_TILE,
+                        )
+                        _store_indexer_part(
+                            idx_cache_ptr,
+                            off_b,
+                            qb,
+                            block_start,
+                            block_off,
+                            IDX_DIM,
+                            IDX_SHUFFLE,
+                            IDX_BLOCK_TILE,
+                            IDX_HEAD_TILE,
+                        )
+                        _store_indexer_part(
+                            idx_cache_ptr,
+                            off_t,
+                            qt,
+                            block_start,
+                            block_off,
+                            IDX_DIM,
+                            IDX_SHUFFLE,
+                            IDX_BLOCK_TILE,
+                            IDX_HEAD_TILE,
+                        )
+                        scale_byte = (
+                            block_start + idx_block_size * IDX_DIM + block_off * 4
+                        )
+                        tl.store(idx_scale_ptr + scale_byte // 4, scale)
+                else:
+                    in_rope = idx_off < 2 * IDX_HALF
+                    if INDEX_INTERLEAVE:
+                        cos_idx = idx_off // 2
+                        partner = tl.where(in_rope, idx_off ^ 1, idx_off)
+                        sign = tl.where(idx_off % 2 == 0, -1.0, 1.0)
+                    else:
+                        cos_idx = idx_off % IDX_HALF
+                        partner = tl.where(in_rope, idx_off ^ IDX_HALF, idx_off)
+                        sign = tl.where(idx_off < IDX_HALF, -1.0, 1.0)
+                    cos = tl.load(cs_base + cos_idx, mask=in_rope, other=1.0).to(
+                        tl.float32
                     )
-                    scale_byte = (
-                        block_start + idx_block_size * IDX_DIM + block_off * 4
+                    sin = tl.load(
+                        cs_base + IDX_HALF + cos_idx, mask=in_rope, other=0.0
+                    ).to(tl.float32)
+                    # Re-normalize the rotation partner from the raw row and its
+                    # affine: a gather of 4 values per lane over a 128-wide row
+                    # is cheaper than slicing/rolling the register tile here.
+                    raw_partner = tl.load(
+                        ik_ptr + tok * ik_stride + partner, mask=idx_mask, other=0.0
+                    ).to(tl.float32)
+                    w_partner = tl.load(
+                        ik_w_ptr + partner, mask=idx_mask, other=0.0
+                    ).to(tl.float32)
+                    b_partner = tl.load(
+                        ik_b_ptr + partner, mask=idx_mask, other=0.0
+                    ).to(tl.float32)
+                    normed_partner = (
+                        (raw_partner - mean) * rstd * w_partner + b_partner
                     )
-                    tl.store(idx_scale_ptr + scale_byte // 4, scale)
+                    roped = normed * cos + sign * normed_partner * sin
+                    result = tl.where(in_rope, roped, normed)
+
+                    if HAS_IK_OUT:
+                        tl.store(
+                            ik_out_ptr + tok * ik_out_stride + idx_off,
+                            result.to(ik_out_ptr.dtype.element_ty),
+                            mask=idx_mask,
+                        )
+
+                    if HAS_IDX_CACHE and slot_ok:
+                        amax = tl.max(tl.abs(result), axis=0)
+                        scale = tl.exp2(
+                            tl.ceil(
+                                tl.log2(tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX))
+                            )
+                        )
+                        ik_q = tl.minimum(
+                            tl.maximum(result / scale, -FP8_MAX), FP8_MAX
+                        )
+                        ik_q = _f32_to_fp8_e4m3fn(ik_q)
+
+                        idx_slot = tl.load(idx_slot_ptr + tok)
+                        block_idx = idx_slot // idx_block_size
+                        block_off = idx_slot % idx_block_size
+                        block_start = block_idx * idx_block_stride
+                        if IDX_SHUFFLE:
+                            value_off = (
+                                block_off
+                                // IDX_BLOCK_TILE
+                                * IDX_BLOCK_TILE
+                                * IDX_DIM
+                                + block_off % IDX_BLOCK_TILE * IDX_HEAD_TILE
+                                + idx_off
+                                // IDX_HEAD_TILE
+                                * IDX_BLOCK_TILE
+                                * IDX_HEAD_TILE
+                                + idx_off % IDX_HEAD_TILE
+                            )
+                        else:
+                            value_off = block_off * IDX_DIM + idx_off
+                        tl.store(
+                            idx_cache_ptr + block_start + value_off,
+                            ik_q,
+                            mask=idx_mask,
+                        )
+                        scale_byte = (
+                            block_start + idx_block_size * IDX_DIM + block_off * 4
+                        )
+                        tl.store(idx_scale_ptr + scale_byte // 4, scale)
 
 
 def _num_warps(q_block: int) -> int:
@@ -625,12 +763,18 @@ def fused_norm_rope(
     # latency-bound; at prefill the single-pass row is bandwidth-optimal.
     q_twopass = (
         bool(_Q_TWOPASS)
-        and num_tokens <= 1024
+        and num_tokens <= _Q_TWOPASS_MAX
         and q_dim >= _Q_CHUNK
         and q_dim % _Q_CHUNK == 0
     )
     q_chunk = _Q_CHUNK if q_twopass else q_block
     q_nchunk = q_dim // q_chunk if q_twopass else 1
+    # The register-tile rope path needs the rope region to be exactly the first
+    # half of a power-of-two indexer head (128-wide heads with 64-wide RoPE).
+    reg_rope = (
+        idx_dim == args["index_k_block"]
+        and idx_dim == 4 * args["index_k_half_rot"]
+    )
     split = num_tokens <= _SPLIT_MAX
     tokens_per_cta = 1
     grid = (num_tokens, 4) if split else (num_tokens,)
@@ -676,6 +820,7 @@ def fused_norm_rope(
         idx_dim,
         args["index_k_block"],
         args["index_k_half_rot"],
+        reg_rope,
         args["index_k_out"] is not None,
         slot_mapping if slot_mapping is not None else idx_cache_u8,
         (
@@ -710,11 +855,15 @@ def fused_norm_rope(
         num_tokens,
     )
 
+    launch_kwargs = {"num_warps": _num_warps(q_block), "num_stages": 1}
+    if _MAXNREG:
+        launch_kwargs["maxnreg"] = _MAXNREG
+
     with torch_device_fn.device(device):
         _launch(
             grid,
             kernel_args,
-            {"num_warps": _num_warps(q_block), "num_stages": 1},
+            launch_kwargs,
         )
     return args["q_c_out"]
 
