@@ -74,6 +74,34 @@ source tools/setup.sh nvidia        # 一步完成创建和激活
 完整安装流程（包含不创建虚拟环境的手动安装、测试依赖安装以及与 FlagGems、
 vllm-plugin-fl 协同安装等），请参阅[安装指南](docs/content/zh-cn/getting-started/install.md)。
 
+### OPTest 镜像与基线依赖
+
+OPTest 从 `project.optional-dependencies` 选择 `test` 和 `flagos-gpu-check` 报告的同名厂商 extra。在已准备好的加速卡镜像内进入仓库目录，按厂商安装。例如摩尔线程使用以下命令。
+
+```sh
+uv pip install --python "$(command -v python3)" -e '.[test,mthreads]'
+```
+
+六个对比平台的 extra 均要求 `vllm==0.32.0+empty`，可由镜像预装或通过 `UV_FIND_LINKS` 提供 wheel。CUDA empty 环境还需对应版本的 Marlin、FA 和 FlashMLA 原生扩展。昇腾 0.32.0rc1 需要匹配的 CANN 9.2.1 及自定义 OPP。摩尔平台使用 MATE 0.2.7，SDK 5.3 的 `vllm-musa==0.1.32` 二进制包需要预装或放入 wheelhouse。沐曦和 PPU 的 0.32 插件需使用镜像中的 Torch、编译器和构建依赖。[昇腾兼容矩阵](https://github.com/vllm-project/vllm-ascend/blob/v0.32.0rc1/docs/source/community/versioning_policy.md) · [沐曦 SDK 依赖](https://github.com/MetaX-MACA/vLLM-metax/blob/0962c8735ffe4795800030680311410848512b82/requirements/maca_private.txt) · [SAIL 构建依赖](https://github.com/vllm-project/vllm-sail/blob/f9b569d6750b0df063c94ae9e9f4dea03286d2bd/requirements/build.txt)
+
+对比依赖对应 H800 CUDA、910B A2 / torch 2.10 + torch-npu post7、BW1000 / DTK 26.04、C550 / MACA 3.9.1.6 + torch 2.10、S5000 / MUSA SDK 5.3 + 厂商 torch 2.11.0.post2、ZW810E / PPU SDK 2.1 + torch 2.10。安装前选择匹配 SDK 和 Torch ABI 的镜像。PPU 的 SDK wheel 文件名与内部版本写法不同，OPTest 已设置 `UV_SKIP_WHEEL_FILENAME_CHECK=1`。CUDA 和海光的源码扩展需要镜像内的编译器和 Torch 头文件。
+
+下表列出 OPTest 调度配置中的镜像标签。标签仍为 0.24.0 或 SDK 不匹配的平台，需切换到兼容镜像后再执行 0.32.0+empty 验收。
+
+| 设备 | 厂商 | OPTest 镜像 |
+|---|---|---|
+| H800 | `nvidia` | `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-cuda-dev` |
+| 910B | `ascend` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-ascend-cann9.0.0:2.2.0-0.3.0` |
+| C550 | `metax` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-metax-maca3.8.1.3:2.2.0-0.3.0` |
+| BW1000 | `hygon` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-hygon-dtk26.04:2.3.0-0.3.0` |
+| MTT-S5000 | `mthreads` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-mthreads-musa5.2.0:2.2.0-0.3.0` |
+| BI-V150 | `iluvatar` | `harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117` |
+| PPU-ZW810E | `thead` | `harbor.baai.ac.cn/flagos-app/vllm0.32.0-thead-ppu2.1.0:2.3.0-0.5.0.dev0_g814b6d3.d20261117` |
+| P800 | `kunlunxin` | `harbor.baai.ac.cn/flaggems/flaggems-test-kunlunxin-p800:20261127` |
+| S60 | `enflame` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-enflame-tops1.10.6:2.2.0-0.3.0` |
+
+镜像名已按设备配置和仓库覆盖项核对。[OPTest 配置](https://github.com/flagos-ai/optest/tree/4f1407e1b39cca51c6f54356a335c85cb1a97619/.github/configs)
+
 ### 使用示例
 
 由于 FlagGems-vllm 依赖 FlagGems 且部分算子在底层调用 FlagGems 算子，推荐在使用 FlagGems-vllm 算子前先调用 `flag_gems.enable()`：
