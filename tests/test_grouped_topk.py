@@ -341,6 +341,7 @@ def get_tolerance(dtype, scoring_func, renormalize):
 
 
 @pytest.mark.grouped_topk
+@pytest.mark.op_timeout(60)
 @pytest.mark.parametrize("n_token", N_TOKEN_LIST_DEEPSEEK_V3_2)
 @pytest.mark.parametrize("renormalize", RENORMALIZE_LIST)
 @pytest.mark.parametrize("scoring_func", SCORING_FUNC_LIST)
