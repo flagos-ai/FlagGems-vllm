@@ -108,9 +108,10 @@ iluvatar = [
 
 hygon = [
     "vllm==0.32.0+flagos",
-    "flash-attn==2.8.3+das185.dtk2604.torch2100.2608132155.g9febea",
-    "aiter-dtk",
-    "flash-mla",
+    "flash-attn==2.8.4+dtk2610.torch2130.2610211904.g0f1a5a",
+    "lightop==0.6.0+dtk2610.torch2130.2611272129.g183d21",
+    "aiter==0.1.8+dtk2610.torch2130.2611282051.g2a1672",
+    "flash-mla==1.2.0+dtk2610.torch2130.2611261254.g07ceff",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -173,12 +174,9 @@ override-dependencies = [
 no-build-package = ["vllm-musa"]
 no-build-isolation-package = ["deep-gemm", "flash-mla", "flash-mla-fp8", "vllm-metax", "vllm-sail"]
 
-[tool.uv.extra-build-variables]
-# Hygon FlashMLA uses this SDK build label when generating its version file.
-flash-mla = { FLASH_MLA_OPT = "1" }
-
 [tool.uv.sources]
-aiter-dtk = { path = "tools/aiter_wrapper" }
+aiter = { index = "hygon", extra = "hygon" }
+lightop = { index = "hygon", extra = "hygon" }
 vllm-metax = { git = "https://github.com/MetaX-MACA/vLLM-metax.git", rev = "0962c8735ffe4795800030680311410848512b82", extra = "metax" }
 apex = { index = "metax", extra = "metax" }
 block-sparse-attn = { index = "metax", extra = "metax" }
@@ -210,7 +208,7 @@ deep-gemm = [
     { url = "https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.0.0+v0.3.0.ppu2.1.1/deep_gemm-1.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl", extra = "thead" },
 ]
 flash-mla = [
-    { git = "https://github.com/HYGON-AI/FlashMLA-das.git", rev = "1cea260008b3f71cd0ec0a1f1cb9265f9e26b317", extra = "hygon" },
+    { index = "hygon", extra = "hygon" },
     { index = "metax", extra = "metax" },
     { index = "mthreads", extra = "mthreads" },
     { url = "https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_mla/2.0.0+v0.1.0.ppu2.1.1/flash_mla-2.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl", extra = "thead" },
@@ -241,7 +239,7 @@ explicit = true
 
 [[tool.uv.index]]
 name = "hygon"
-url = "https://resource.flagos.net/repository/flagos-pypi-hygon/simple"
+url = "https://pypi.sourcefind.cn/nightly/dtk2610/+simple/"
 explicit = true
 
 [[tool.uv.index]]
