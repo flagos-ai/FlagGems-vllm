@@ -834,6 +834,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: flash_topk_prefill_select
+  description: Exact Top2048 of request-local FP32 vLLM prefill scores on SM90.
+  for:
+  - vllm._custom_ops.top_k_per_row_prefill
+  labels:
+  - NoCPU
+  - vLLM
+  - DSA
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: fp8_einsum
   description: 'Block-scaled bhr,hdr->bhd contraction. Precisions: FP8 (NVIDIA Hopper,
 

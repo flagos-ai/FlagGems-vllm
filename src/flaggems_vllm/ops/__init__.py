@@ -77,6 +77,7 @@ from flaggems_vllm.ops.flash_mla import flash_mla
 from flaggems_vllm.ops.flash_topk import (
     flash_topk_decode,
     flash_topk_prefill,
+    flash_topk_prefill_select,
 )
 from flaggems_vllm.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
@@ -355,6 +356,7 @@ __all__ = [
     "flash_mla_with_kvcache_w8a8",
     "flash_topk_decode",
     "flash_topk_prefill",
+    "flash_topk_prefill_select",
     "fp32_router_gemm",
     "fp8_einsum",
     "fp8_fp4_mqa_logits",

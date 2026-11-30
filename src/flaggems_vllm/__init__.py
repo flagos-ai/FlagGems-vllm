@@ -22,7 +22,10 @@ from importlib.metadata import version as _metadata_version
 from flaggems_vllm import testing  # noqa: F401
 from flaggems_vllm import runtime
 from flaggems_vllm.ops import *  # noqa: F401,F403
-from flaggems_vllm.ops.flash_topk import flash_topk_workspace_specs
+from flaggems_vllm.ops.flash_topk import (
+    flash_topk_prefill_selector_workspace_specs,
+    flash_topk_workspace_specs,
+)
 from flaggems_vllm.runtime.symm_mem import (
     disable_symm_mem,
     enable_symm_mem,
@@ -54,6 +57,8 @@ __all__ = [
     "enable_symm_mem",
     "flash_topk_decode",
     "flash_topk_prefill",
+    "flash_topk_prefill_select",
+    "flash_topk_prefill_selector_workspace_specs",
     "flash_topk_workspace_specs",
     "gumbel_sample",
     "SUPPORTED_FP8_DTYPE",

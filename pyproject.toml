@@ -153,6 +153,10 @@ where = ["src"]
 "flaggems_vllm" = ["backends.yaml"]
 "flaggems_vllm.runtime" = ["*/**/*.yaml"]
 "flaggems_vllm.runtime.backend._nvidia.hopper.mega.megamoe" = ["*.cu"]
+"flaggems_vllm.runtime.backend._nvidia.hopper.ops" = [
+    "flash_topk_compact_sm90.cpp",
+    "flash_topk_compact_sm90.cu",
+]
 "flaggems_vllm.testing" = ["*.hip"]
 "flaggems_vllm.utils" = ["configs/*.yaml"]
 

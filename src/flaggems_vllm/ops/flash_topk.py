@@ -78,3 +78,57 @@ def flash_topk_decode(
     remain the caller's responsibility.
     """
     raise NotImplementedError("flash_topk_decode requires NVIDIA SM90 and FlagTree TLE")
+
+
+def _prefill_selector_tile(rows, max_context):
+    """Bound the per-row reduction and the number of launched tiles."""
+    if max_context > 65536 or rows >= 32:
+        return 2048
+    return 1024
+
+
+def flash_topk_prefill_selector_workspace_specs(rows, max_context):
+    """Return the portable scratch spec for FP32 prefill selection.
+
+    The compact CUDA path needs no scratch. For capture with the tiled
+    Triton path, allocate these buffers before capture and keep them alive
+    for the graph's lifetime.
+    """
+    if not isinstance(rows, int) or not 0 <= rows <= MAX_ROWS:
+        raise ValueError("FlashTopK requires 0 <= rows <= 65535")
+    if not isinstance(max_context, int) or not 0 <= max_context <= MAX_CONTEXT:
+        raise ValueError("FlashTopK requires 0 <= max_context <= 163840")
+    if not rows or max_context <= 4096:
+        return ()
+    tiles = triton.cdiv(max_context, _prefill_selector_tile(rows, max_context))
+    return (
+        ((rows, tiles, 256), torch.uint16),
+        ((rows, 7), torch.int32),
+        ((rows, tiles, 4), torch.int32),
+        ((rows, 4096), torch.uint32),
+    )
+
+
+def flash_topk_prefill_select(scores, lengths, out, *, workspace=None):
+    """Write exact request-local Top2048 IDs from a fixed FP32 score matrix.
+
+    Ties at the cutoff prefer smaller local IDs, and the selected IDs are
+    written in increasing order. A short row returns all valid IDs followed
+    by -1. Valid NaNs rank above +inf and signed zeros compare equal.
+    Scores and lengths are read-only. Each concurrent call needs its own
+    output and workspace. Warm up outside CUDA Graph capture to prepare
+    the kernels. SM90 environments with CUDA build tools can use the
+    compact CUDA path; Triton is available without those tools.
+    """
+    if (
+        scores.device.type != "cuda"
+        or torch.version.hip is not None
+        or torch.cuda.get_device_capability(scores.device) != (9, 0)
+    ):
+        raise NotImplementedError("FlashTopK prefill selection requires NVIDIA SM90")
+
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_topk_prefill_select import (
+        flash_topk_prefill_select_sm90,
+    )
+
+    return flash_topk_prefill_select_sm90(scores, lengths, out, workspace)
