@@ -454,629 +454,827 @@ def _radix_topk(
 
     return barrier_phase
 
-    # Medium path: 8K < seq_len <= 32K. Uses 2048-bin FP16-11bit histogram for
 
-
-# Phase 1 (finer granularity → fewer elements in threshold bin), then 4-pass
-# FP32 radix-256 refinement on the buffered threshold-bin elements.
 @triton.jit
-def _histogram_256_topk(
-    row_input,
+def _rescan_route_histogram(
+    x,
+    idx,
+    mask,
+    zeros,
+    shift_bits,
+    digit_mask,
+    prefix_mask,
+    prefix,
+    final_round,
+    histogram_ptr,
+    candidate_count_ptr,
+    final_candidates_ptr,
+    output_counter_ptr,
     row_output,
-    seq_len,
-    shared_ordered_ptr,
-    TOPK: tl.constexpr,
-    VEC_SIZE: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    FINAL_CANDIDATE_CAPACITY: tl.constexpr,
 ):
-    RADIX: tl.constexpr = 256
-    DECODE_BINS: tl.constexpr = 2048
-    MAX_BUFFERED_ITEMS: tl.constexpr = 4096
-    BUF_TILES: tl.constexpr = (MAX_BUFFERED_ITEMS + BLOCK_SIZE - 1) // BLOCK_SIZE
-    CLEAR_ROUNDS: tl.constexpr = DECODE_BINS // BLOCK_SIZE
-
-    hist_ptr = shared_ordered_ptr
-    hist0_ptr = shared_ordered_ptr
-    hist1_ptr = shared_ordered_ptr + (RADIX + 128)
-    buffered_indices = shared_ordered_ptr + DECODE_BINS
-    medium_scalars = shared_ordered_ptr + DECODE_BINS + 2 * MAX_BUFFERED_ITEMS
-
-    lane = tl.arange(0, BLOCK_SIZE)
-    vec = tl.arange(0, VEC_SIZE)
-    zeros = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
-    zeros_2d = tl.zeros([BLOCK_SIZE, VEC_SIZE], dtype=tl.int32)
-
-    n_vec_full = seq_len // (BLOCK_SIZE * VEC_SIZE)
-    rem_tiles = (seq_len - n_vec_full * BLOCK_SIZE * VEC_SIZE) // BLOCK_SIZE
-    rem_elems = seq_len % BLOCK_SIZE
-
-    remaining_k = TOPK
-
-    # -- Phase 1: 2048-bin histogram (FP16 high 11 bits) --
-    for r in tl.static_range(0, CLEAR_ROUNDS):
-        tl.store(hist_ptr + r * BLOCK_SIZE + lane, 0)
-    tl.debug_barrier()
-    for t in tl.range(0, n_vec_full):
-        base = t * BLOCK_SIZE * VEC_SIZE + lane * VEC_SIZE
-        offs = base[:, None] + vec[None, :]
-        x = tl.load(row_input + offs)
-        bin_flat = _decode_bin(x).reshape(BLOCK_SIZE * VEC_SIZE)
-        tl.atomic_add(hist_ptr + bin_flat, 1, sem="relaxed", scope="cta")
-    for t in tl.range(0, rem_tiles):
-        offs = (n_vec_full * VEC_SIZE + t) * BLOCK_SIZE + lane
-        x = tl.load(row_input + offs)
-        bin = _decode_bin(x)
-        tl.atomic_add(hist_ptr + bin, 1, sem="relaxed", scope="cta")
-    if rem_elems > 0:
-        offs = (n_vec_full * VEC_SIZE + rem_tiles) * BLOCK_SIZE + lane
-        in_range = lane < rem_elems
-        x = tl.load(row_input + offs, mask=in_range, other=float("-inf"))
-        bin = _decode_bin(x)
-        tl.atomic_add(hist_ptr + bin, 1, mask=in_range, sem="relaxed", scope="cta")
-    tl.debug_barrier()
-
-    # -- Streaming threshold search via tle.cumsum --
-    THRESHOLD_ROUNDS: tl.constexpr = DECODE_BINS // BLOCK_SIZE
-    threshold_found = tl.full((), False, dtype=tl.int1)
-    last_value = tl.zeros((), dtype=tl.int32)
-    cutoff = seq_len - TOPK
-    for round_idx in tl.static_range(0, THRESHOLD_ROUNDS):
-        if not threshold_found:
-            round_bins = round_idx * BLOCK_SIZE + lane
-            round_counts = tl.load(hist_ptr + round_bins).to(tl.int32)
-            ps, round_total = tle.cumsum(round_counts, axis=0, reverse=False)
-            ps = ps + last_value
-            cum_total = last_value + round_total
-            nps = ps + round_counts
-            thr_mask = (ps <= cutoff) & (nps > cutoff)
-            tl.store(medium_scalars + 1 + zeros, round_bins, mask=thr_mask)
-            tl.store(
-                medium_scalars + 2 + zeros, (seq_len - nps).to(tl.int32), mask=thr_mask
-            )
-            tl.store(medium_scalars + 0 + zeros, 0, mask=thr_mask)
-            threshold_found = tl.reduce_or(thr_mask, axis=0)
-            last_value = cum_total
-    tl.debug_barrier()
-
-    threshold_bin = tl.load(medium_scalars + 1)
-    count_above = tl.load(medium_scalars + 2).to(tl.int32)
-    remaining_k = TOPK - count_above
-
-    # -- Early return: all top-K above threshold --
-    if remaining_k <= 0:
-        tl.store(medium_scalars + 0 + zeros, 0, mask=lane == 0)
-        tl.debug_barrier()
-        for t in tl.range(0, n_vec_full):
-            base = t * BLOCK_SIZE * VEC_SIZE + lane * VEC_SIZE
-            offs = base[:, None] + vec[None, :]
-            x = tl.load(row_input + offs)
-            bin = _decode_bin(x)
-            above = (bin > threshold_bin).reshape(BLOCK_SIZE, VEC_SIZE)
-            out_pos = tl.atomic_add(
-                medium_scalars + 0 + zeros_2d, 1, mask=above, sem="relaxed", scope="cta"
-            )
-            tl.store(row_output + out_pos, offs, mask=above)
-        for t in tl.range(0, rem_tiles):
-            offs = (n_vec_full * VEC_SIZE + t) * BLOCK_SIZE + lane
-            x = tl.load(row_input + offs)
-            above = _decode_bin(x) > threshold_bin
-            out_pos = tl.atomic_add(
-                medium_scalars + 0 + zeros, 1, mask=above, sem="relaxed", scope="cta"
-            )
-            tl.store(row_output + out_pos, offs.to(tl.int32), mask=above)
-        if rem_elems > 0:
-            offs = (n_vec_full * VEC_SIZE + rem_tiles) * BLOCK_SIZE + lane
-            in_range = lane < rem_elems
-            x = tl.load(row_input + offs, mask=in_range, other=float("-inf"))
-            above = in_range & (_decode_bin(x) > threshold_bin)
-            out_pos = tl.atomic_add(
-                medium_scalars + 0 + zeros, 1, mask=above, sem="relaxed", scope="cta"
-            )
-            tl.store(row_output + out_pos, offs.to(tl.int32), mask=above)
-        tl.debug_barrier()
-        return
-
-    # -- Filter: output > threshold, buffer == threshold + build next histogram --
-    tl.store(medium_scalars + 0 + zeros, 0, mask=lane == 0)
-    tl.store(medium_scalars + 2 + zeros, 0, mask=lane == 0)
-    tl.store(hist0_ptr + lane, 0, mask=lane < (RADIX + 1))
-    tl.debug_barrier()
-    for t in tl.range(0, n_vec_full):
-        base = t * BLOCK_SIZE * VEC_SIZE + lane * VEC_SIZE
-        offs = base[:, None] + vec[None, :]
-        x = tl.load(row_input + offs)
-        bin = _decode_bin(x)
-        above = (bin > threshold_bin).reshape(BLOCK_SIZE, VEC_SIZE)
-        equal = (bin == threshold_bin).reshape(BLOCK_SIZE, VEC_SIZE)
-        out_pos = tl.atomic_add(
-            medium_scalars + 0 + zeros_2d, 1, mask=above, sem="relaxed", scope="cta"
-        )
-        tl.store(row_output + out_pos, offs, mask=above)
-        buf_pos = tl.atomic_add(
-            medium_scalars + 2 + zeros_2d, 1, mask=equal, sem="relaxed", scope="cta"
-        )
-        in_buf = equal & (buf_pos < MAX_BUFFERED_ITEMS)
-        tl.store(buffered_indices + buf_pos, offs, mask=in_buf)
-        fp32_bits = _convert_to_uint32_v2(x)
-        next_bin_flat = ((fp32_bits >> 24) & 0xFF).reshape(BLOCK_SIZE * VEC_SIZE)
-        tl.atomic_add(
-            hist0_ptr + next_bin_flat,
+    ordered = _convert_to_uint32_v2(x)
+    ordered_prefix = ordered & prefix_mask
+    tl.atomic_add(
+        histogram_ptr + ((ordered >> shift_bits) & digit_mask).to(tl.int32),
+        1,
+        mask=mask & (ordered_prefix == prefix),
+        sem="relaxed",
+        scope="cta",
+    )
+    if (FINAL_CANDIDATE_CAPACITY > 0) & final_round:
+        eq_mask = mask & (ordered_prefix == prefix)
+        eq_pos = tl.atomic_add(
+            candidate_count_ptr + zeros,
             1,
-            mask=in_buf.reshape(BLOCK_SIZE * VEC_SIZE),
+            mask=eq_mask,
             sem="relaxed",
             scope="cta",
         )
-    for t in tl.range(0, rem_tiles):
-        offs = (n_vec_full * VEC_SIZE + t) * BLOCK_SIZE + lane
-        x = tl.load(row_input + offs)
-        bin = _decode_bin(x)
-        above = bin > threshold_bin
-        equal = bin == threshold_bin
-        out_pos = tl.atomic_add(
-            medium_scalars + 0 + zeros, 1, mask=above, sem="relaxed", scope="cta"
+        tl.store(
+            final_candidates_ptr + eq_pos,
+            idx,
+            mask=eq_mask & (eq_pos < FINAL_CANDIDATE_CAPACITY),
         )
-        tl.store(row_output + out_pos, offs.to(tl.int32), mask=above)
-        buf_pos = tl.atomic_add(
-            medium_scalars + 2 + zeros, 1, mask=equal, sem="relaxed", scope="cta"
+        gt_mask = mask & (ordered_prefix > prefix)
+        gt_pos = tl.atomic_add(
+            output_counter_ptr + zeros,
+            1,
+            mask=gt_mask,
+            sem="relaxed",
+            scope="cta",
         )
-        in_buf = equal & (buf_pos < MAX_BUFFERED_ITEMS)
-        tl.store(buffered_indices + buf_pos, offs.to(tl.int32), mask=in_buf)
-        fp32_bits = _convert_to_uint32_v2(x)
-        next_bin = (fp32_bits >> 24) & 0xFF
-        tl.atomic_add(hist0_ptr + next_bin, 1, mask=in_buf, sem="relaxed", scope="cta")
-    if rem_elems > 0:
-        offs = (n_vec_full * VEC_SIZE + rem_tiles) * BLOCK_SIZE + lane
-        in_range = lane < rem_elems
-        x = tl.load(row_input + offs, mask=in_range, other=float("-inf"))
-        bin = _decode_bin(x)
-        above = in_range & (bin > threshold_bin)
-        equal = in_range & (bin == threshold_bin)
-        out_pos = tl.atomic_add(
-            medium_scalars + 0 + zeros, 1, mask=above, sem="relaxed", scope="cta"
-        )
-        tl.store(row_output + out_pos, offs.to(tl.int32), mask=above)
-        buf_pos = tl.atomic_add(
-            medium_scalars + 2 + zeros, 1, mask=equal, sem="relaxed", scope="cta"
-        )
-        in_buf = equal & (buf_pos < MAX_BUFFERED_ITEMS)
-        tl.store(buffered_indices + buf_pos, offs.to(tl.int32), mask=in_buf)
-        fp32_bits = _convert_to_uint32_v2(x)
-        next_bin = (fp32_bits >> 24) & 0xFF
-        tl.atomic_add(hist0_ptr + next_bin, 1, mask=in_buf, sem="relaxed", scope="cta")
-    tl.debug_barrier()
-
-    # -- Short circuit: if all buffered elements fit, output directly --
-    raw_buf0 = tl.load(medium_scalars + 2)
-    num_buffered = tl.minimum(raw_buf0, MAX_BUFFERED_ITEMS)
-    if num_buffered <= remaining_k and remaining_k > 0:
-        out_base = tl.load(medium_scalars + 0)
-        for b in tl.range(0, BUF_TILES):
-            offs_b = b * BLOCK_SIZE + lane
-            valid = offs_b < num_buffered
-            idx = tl.load(buffered_indices + offs_b, mask=valid, other=0)
-            tl.store(row_output + out_base + offs_b, idx, mask=valid)
-        tl.debug_barrier()
-        return
-
-    # -- 4-pass radix refinement --
-    for pass_idx in tl.static_range(0, 4):
-        if remaining_k > 0:
-            src_buffer = pass_idx % 2
-            dst_buffer = src_buffer ^ 1
-            bit_offset: tl.constexpr = 24 - pass_idx * 8
-            raw_buffered = tl.load(medium_scalars + 2 + src_buffer)
-            num_buffered = tl.minimum(raw_buffered, MAX_BUFFERED_ITEMS)
-
-            for st in tl.static_range(0, 8):
-                stride = 1 << st
-                sb = hist0_ptr if (st & 1) == 0 else hist1_ptr
-                db = hist1_ptr if (st & 1) == 0 else hist0_ptr
-                val = tl.load(sb + lane, mask=lane < RADIX, other=0)
-                tmp = tl.load(sb + lane + stride, mask=(lane + stride) < RADIX, other=0)
-                tl.store(db + lane, val + tmp, mask=lane < RADIX)
-                tl.debug_barrier()
-
-            count_ge = tl.load(hist0_ptr + lane, mask=lane < RADIX, other=0).to(
-                tl.int32
-            )
-            count_gt = tl.load(
-                hist0_ptr + lane + 1, mask=(lane + 1) < RADIX, other=0
-            ).to(tl.int32)
-            thr_mask = (
-                (count_ge > remaining_k) & (count_gt <= remaining_k) & (lane < RADIX)
-            )
-            tl.store(medium_scalars + 1 + zeros, lane, mask=thr_mask)
-            tl.store(medium_scalars + 2 + dst_buffer + zeros, 0, mask=thr_mask)
-            tl.store(medium_scalars + 4 + zeros, remaining_k - count_gt, mask=thr_mask)
-            tl.debug_barrier()
-
-            threshold_bin = tl.load(medium_scalars + 1)
-            remaining_k = remaining_k - tl.load(
-                hist0_ptr + threshold_bin + 1, mask=(threshold_bin + 1) < RADIX, other=0
-            ).to(tl.int32)
-
-            if remaining_k == 0:
-                for b in tl.range(0, BUF_TILES):
-                    offs_b = b * BLOCK_SIZE + lane
-                    valid_b = offs_b < num_buffered
-                    buf_idx = tl.load(
-                        buffered_indices + src_buffer * MAX_BUFFERED_ITEMS + offs_b,
-                        mask=valid_b,
-                        other=0,
-                    )
-                    logit_val = tl.load(
-                        row_input + buf_idx, mask=valid_b, other=float("-inf")
-                    )
-                    bin = (_convert_to_uint32_v2(logit_val) >> bit_offset) & 0xFF
-                    above = valid_b & (bin > threshold_bin)
-                    out_pos = tl.atomic_add(
-                        medium_scalars + 0 + zeros,
-                        1,
-                        mask=above,
-                        sem="relaxed",
-                        scope="cta",
-                    )
-                    tl.store(row_output + out_pos, buf_idx, mask=above)
-                tl.debug_barrier()
-                remaining_k = tl.full((), -1, dtype=tl.int32)
-
-            if remaining_k > 0:
-                tl.store(hist0_ptr + lane, 0, mask=lane < (RADIX + 1))
-                tl.debug_barrier()
-                curent_buf = buffered_indices + src_buffer * MAX_BUFFERED_ITEMS
-                next_buf = buffered_indices + dst_buffer * MAX_BUFFERED_ITEMS
-                for b in tl.range(0, BUF_TILES):
-                    offs_b = b * BLOCK_SIZE + lane
-                    valid_b = offs_b < num_buffered
-                    buf_idx = tl.load(curent_buf + offs_b, mask=valid_b, other=0)
-                    logit_val = tl.load(
-                        row_input + buf_idx, mask=valid_b, other=float("-inf")
-                    )
-                    fp32_bits = _convert_to_uint32_v2(logit_val)
-                    bin = (fp32_bits >> bit_offset) & 0xFF
-                    above = valid_b & (bin > threshold_bin)
-                    equal = valid_b & (bin == threshold_bin)
-                    out_pos = tl.atomic_add(
-                        medium_scalars + 0 + zeros,
-                        1,
-                        mask=above,
-                        sem="relaxed",
-                        scope="cta",
-                    )
-                    tl.store(row_output + out_pos, buf_idx, mask=above)
-                    if pass_idx == 3:
-                        slot = tl.atomic_add(
-                            medium_scalars + 4 + zeros,
-                            -1,
-                            mask=equal,
-                            sem="relaxed",
-                            scope="cta",
-                        ).to(tl.int32)
-                        take = equal & (slot > 0)
-                        tl.store(row_output + (TOPK - slot), buf_idx, mask=take)
-                    else:
-                        buffer_pos = tl.atomic_add(
-                            medium_scalars + 2 + dst_buffer + zeros,
-                            1,
-                            mask=equal,
-                            sem="relaxed",
-                            scope="cta",
-                        )
-                        in_buf = equal & (buffer_pos < MAX_BUFFERED_ITEMS)
-                        tl.store(next_buf + buffer_pos, buf_idx, mask=in_buf)
-                        next_bin = (fp32_bits >> (bit_offset - 8)) & 0xFF
-                        tl.atomic_add(
-                            hist0_ptr + next_bin,
-                            1,
-                            mask=in_buf,
-                            sem="relaxed",
-                            scope="cta",
-                        )
-                tl.debug_barrier()
-
-
-# histogram_2048_topk — production xiao implementation
+        tl.store(row_output + gt_pos, idx, mask=gt_mask)
 
 
 @triton.jit
-def _histogram_2048_topk(
+def _rescan_route_collect(
+    ordered,
+    idx,
+    mask,
+    zeros,
+    pivot,
+    row_input,
+    row_output,
+    output_counter_ptr,
+    equal_base,
+    equal_count,
+    output_eq_counter_ptr,
+):
+    gt_mask = mask & (ordered > pivot)
+    gt_pos = tl.atomic_add(
+        output_counter_ptr + zeros,
+        1,
+        mask=gt_mask,
+        sem="relaxed",
+        scope="cta",
+    )
+    tl.store(row_output + gt_pos, idx, mask=gt_mask)
+    eq_mask = mask & (ordered == pivot)
+    eq_pos = tl.atomic_add(
+        output_eq_counter_ptr + zeros,
+        1,
+        mask=eq_mask,
+        sem="relaxed",
+        scope="cta",
+    )
+    tl.store(
+        row_output + equal_base + eq_pos, idx, mask=eq_mask & (eq_pos < equal_count)
+    )
+
+
+# ============================================================================
+# Samll path: exact three FP32 histogram (11bit, 11bit, 10bit)
+# For sequences seq_len < 8K.
+# ============================================================================
+# Adapted from:
+# https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/topk_histogram_4096_overflow.cuh#L74
+# When used for recover, vllm exact last two FP32 histogram (11bit, 10bit), but here
+# we add extra param START_SHIFT_BIT, START_DIGIT_BIT and START_PREFIX_MASK for two FP32
+# histogram (10bit, 10bit)
+@triton.jit
+def _exact_topk_rescan(
     row_input,
     row_output,
     seq_len,
-    shared_ordered_ptr,
+    smem_ptr,
+    SMEM_SIZE: tl.constexpr,  # count of uint32
+    initial_prefix,
+    initial_remaining,
+    START_ROUND: tl.constexpr,
+    FINAL_CANDIDATE_CAPACITY: tl.constexpr,
+    START_SHIFT_BIT: tl.constexpr,
+    START_DIGIT_BIT: tl.constexpr,
+    START_PREFIX_MASK: tl.constexpr,
     TOPK: tl.constexpr,
     VEC_SIZE: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,  # 1024
 ):
-    DECODE_BINS_C: tl.constexpr = 2048
-    RADIX_C: tl.constexpr = 256
-    RHIST_C: tl.constexpr = RADIX_C + 128  # 384
-    BOFF_C: tl.constexpr = 2 * RHIST_C  # 768
-    DECODE_SBASE_C: tl.constexpr = 8184
-    DBUF_C: tl.constexpr = (DECODE_SBASE_C - BOFF_C) // 2  # 3708
-    NUM_BUF_TILES: tl.constexpr = (DBUF_C + BLOCK_SIZE - 1) // BLOCK_SIZE  # 4
-
-    hist_ptr = shared_ordered_ptr
-    buf0_ptr = shared_ordered_ptr + BOFF_C
-    buf1_ptr = buf0_ptr + DBUF_C
-    scalars_ptr = shared_ordered_ptr + DECODE_SBASE_C  # 8 scalars at [8184, 8192)
-    # Bins stored at [8192, 8192+seq_len) for Phase 2 replay — no overlap with
-    # histogram/buffers/scalars, avoids re-loading logits in Phase 2.
-    BINS_OFF: tl.constexpr = 8192
-    bins_store_ptr = shared_ordered_ptr + BINS_OFF
-
-    lane = tl.arange(0, BLOCK_SIZE)
-    vec = tl.arange(0, VEC_SIZE)
+    HISTOGRAM_BINS: tl.constexpr = 2048
+    BINS_PER_THREAD: tl.constexpr = HISTOGRAM_BINS // BLOCK_SIZE  # 2
+    SMEM_SMALL_BYTES: tl.constexpr = ((2048 + 5) * 4 + 127) // 128 * 128  # 8320
+    ROUNDS: tl.constexpr = 3
+    WARP_SIZE: tl.constexpr = 32
+    NUM_WARPS: tl.constexpr = 32
+    EXACT_CANDIDATE_OFFSET: tl.constexpr = SMEM_SMALL_BYTES // 4  # 2080
+    LOAD_SIZE: tl.constexpr = BLOCK_SIZE * VEC_SIZE  # 4096
+    INT32_MAX: tl.constexpr = 2147483647
     zeros = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
-    zeros_2d = tl.zeros([BLOCK_SIZE, VEC_SIZE], dtype=tl.int32)
-    bins_2048 = tl.arange(0, DECODE_BINS_C)
+    zeros_vec = tl.zeros([LOAD_SIZE], dtype=tl.int32)
 
-    n_vec_full = seq_len // (BLOCK_SIZE * VEC_SIZE)
-    rem_tiles = (seq_len - n_vec_full * BLOCK_SIZE * VEC_SIZE) // BLOCK_SIZE
-    rem_elems = seq_len % BLOCK_SIZE
+    tl.static_assert(BLOCK_SIZE == 1024)
+    tl.static_assert(
+        EXACT_CANDIDATE_OFFSET + FINAL_CANDIDATE_CAPACITY <= SMEM_SIZE,
+        "FINAL_CANDIDATE_CAPACITY overflow",
+    )
+    histogram_ptr = smem_ptr  # [HISTOGRAM_BINS]
+    prefix_ptr = histogram_ptr + HISTOGRAM_BINS
+    remaining_ptr = prefix_ptr + 1
+    output_counter_ptr = remaining_ptr + 1
+    candidate_count_ptr = output_counter_ptr + 1
+    pivot_count_ptr = candidate_count_ptr + 1
+    final_candidates_ptr = smem_ptr + EXACT_CANDIDATE_OFFSET
 
-    # scalar slot enum: sTHR=0, sOUT=1, sREF=2, sFIN=3, sBUF0=4, sBUF1=5
-    tl.store(scalars_ptr + 0 + zeros, 0, mask=lane == 0)  # sTHR
-    tl.store(scalars_ptr + 1 + zeros, 0, mask=lane == 0)  # sOUT
-    tl.store(scalars_ptr + 2 + zeros, 0, mask=lane == 0)  # sREF
-    tl.store(scalars_ptr + 3 + zeros, 0, mask=lane == 0)  # sFIN
-    tl.store(scalars_ptr + 4 + zeros, 0, mask=lane == 0)  # sBUF0
-    tl.store(scalars_ptr + 5 + zeros, 0, mask=lane == 0)  # sBUF1
-
-    # -- Phase 1: build 2048-bin histogram + store bins for Phase 2 replay --
-    tl.store(hist_ptr + bins_2048, 0)
-    tl.debug_barrier()
-    # Vectorized tiles: 4 elements per thread per load (vLLM float4 pattern)
-    for t in tl.range(0, n_vec_full):
-        base = t * BLOCK_SIZE * VEC_SIZE + lane * VEC_SIZE
-        offs = base[:, None] + vec[None, :]
-        x = tl.load(row_input + offs)
-        bin = _decode_bin(x)
-        bin_flat = bin.reshape(BLOCK_SIZE * VEC_SIZE)
-        tl.atomic_add(hist_ptr + bin_flat, 1, sem="relaxed", scope="cta")
-        tl.store(bins_store_ptr + offs.reshape(BLOCK_SIZE * VEC_SIZE), bin_flat)
-    # Scalar tiles: tail elements that don't fill a full vec tile
-    for t in tl.range(0, rem_tiles):
-        offs = (n_vec_full * VEC_SIZE + t) * BLOCK_SIZE + lane
-        x = tl.load(row_input + offs)
-        bin = _decode_bin(x)
-        tl.atomic_add(hist_ptr + bin, 1, sem="relaxed", scope="cta")
-        tl.store(bins_store_ptr + offs, bin)
-    if rem_elems > 0:
-        offs = (n_vec_full * VEC_SIZE + rem_tiles) * BLOCK_SIZE + lane
-        in_range = lane < rem_elems
-        x = tl.load(row_input + offs, mask=in_range, other=float("-inf"))
-        bin = _decode_bin(x)
-        tl.atomic_add(hist_ptr + bin, 1, mask=in_range, sem="relaxed", scope="cta")
-        tl.store(bins_store_ptr + offs, bin, mask=in_range)
+    tl.store(prefix_ptr + zeros, initial_prefix, mask=tl.arange(0, BLOCK_SIZE) == 0)
+    tl.store(
+        remaining_ptr + zeros, initial_remaining, mask=tl.arange(0, BLOCK_SIZE) == 0
+    )
     tl.debug_barrier()
 
-    # -- Streaming suffix sum via tle.cumsum on [BLOCK_SIZE] --
-    THRESHOLD_ROUNDS: tl.constexpr = DECODE_BINS_C // BLOCK_SIZE
-    threshold_found = tl.full((), False, dtype=tl.int1)
-    last_value = tl.zeros((), dtype=tl.int32)
-    cutoff = seq_len - TOPK
-    for round_idx in tl.static_range(0, THRESHOLD_ROUNDS):
-        if not threshold_found:
-            round_bins = round_idx * BLOCK_SIZE + lane
-            round_counts = tl.load(hist_ptr + round_bins).to(tl.int32)
-            ps, round_total = tle.cumsum(round_counts, axis=0, reverse=False)
-            ps = ps + last_value
-            cum_total = last_value + round_total
-            nps = ps + round_counts
-            thr_mask = (ps <= cutoff) & (nps > cutoff)
-            tl.store(scalars_ptr + 0 + zeros, round_bins, mask=thr_mask)
-            tl.store(
-                scalars_ptr + 2 + zeros, (seq_len - nps).to(tl.int32), mask=thr_mask
-            )
-            threshold_found = tl.reduce_or(thr_mask, axis=0)
-            last_value = cum_total
-    tl.debug_barrier()
-    threshold_bin = tl.load(scalars_ptr + 0)
-    count_above = tl.load(scalars_ptr + 2).to(tl.int32)
-    remaining_k = TOPK - count_above
-
-    # -- Phase 2: replay bins from smem, output above/buffer equal --
-    # Vectorized tiles (same pattern as Phase 1)
-    for t in tl.range(0, n_vec_full):
-        base = t * BLOCK_SIZE * VEC_SIZE + lane * VEC_SIZE
-        offs = base[:, None] + vec[None, :]
-        offs_flat = offs.reshape(BLOCK_SIZE * VEC_SIZE)
-        bin_flat = tl.load(bins_store_ptr + offs_flat)
-        above = (bin_flat > threshold_bin).reshape(BLOCK_SIZE, VEC_SIZE)
-        equal = (bin_flat == threshold_bin).reshape(BLOCK_SIZE, VEC_SIZE)
-        out_pos = tl.atomic_add(
-            scalars_ptr + 1 + zeros_2d, 1, mask=above, sem="relaxed", scope="cta"
-        )
-        tl.store(row_output + out_pos, offs, mask=above)
-        buf_pos = tl.atomic_add(
-            scalars_ptr + 4 + zeros_2d, 1, mask=equal, sem="relaxed", scope="cta"
-        )
-        in_buf = equal & (buf_pos < DBUF_C)
-        tl.store(buf0_ptr + buf_pos, offs, mask=in_buf)
-    # Scalar tiles
-    for t in tl.range(0, rem_tiles):
-        offs = (n_vec_full * VEC_SIZE + t) * BLOCK_SIZE + lane
-        bin = tl.load(bins_store_ptr + offs)
-        above = bin > threshold_bin
-        equal = bin == threshold_bin
-        out_pos = tl.atomic_add(
-            scalars_ptr + 1 + zeros, 1, mask=above, sem="relaxed", scope="cta"
-        )
-        tl.store(row_output + out_pos, offs, mask=above)
-        buf_pos = tl.atomic_add(
-            scalars_ptr + 4 + zeros, 1, mask=equal, sem="relaxed", scope="cta"
-        )
-        in_buf = equal & (buf_pos < DBUF_C)
-        tl.store(buf0_ptr + buf_pos, offs, mask=in_buf)
-    if rem_elems > 0:
-        offs = (n_vec_full * VEC_SIZE + rem_tiles) * BLOCK_SIZE + lane
-        in_range = lane < rem_elems
-        bin = tl.load(bins_store_ptr + offs, mask=in_range, other=0)
-        above = (bin > threshold_bin) & in_range
-        equal = (bin == threshold_bin) & in_range
-        out_pos = tl.atomic_add(
-            scalars_ptr + 1 + zeros, 1, mask=above, sem="relaxed", scope="cta"
-        )
-        tl.store(row_output + out_pos, offs, mask=above)
-        buf_pos = tl.atomic_add(
-            scalars_ptr + 4 + zeros, 1, mask=equal, sem="relaxed", scope="cta"
-        )
-        in_buf = equal & (buf_pos < DBUF_C)
-        tl.store(buf0_ptr + buf_pos, offs, mask=in_buf)
-    tl.debug_barrier()
-
-    # -- If buffered <= remaining_k: output all buffered, return --
-    raw_buf0 = tl.load(scalars_ptr + 4)
-    num_buffered = tl.minimum(raw_buf0, DBUF_C)
-    if num_buffered <= remaining_k:
-        out_base = tl.load(scalars_ptr + 1)  # sOUT
-        for st in tl.static_range(0, NUM_BUF_TILES):
-            offs = st * BLOCK_SIZE + lane
-            valid = offs < num_buffered
-            idx = tl.load(buf0_ptr + offs, mask=valid, other=0)
-            tl.store(row_output + out_base + offs, idx, mask=valid)
+    vec_cnt = seq_len // LOAD_SIZE
+    tail_cnt = (seq_len - vec_cnt * LOAD_SIZE + (BLOCK_SIZE - 1)) // BLOCK_SIZE
+    for round_idx in tl.static_range(START_ROUND, ROUNDS):
+        tl.store(histogram_ptr + tl.arange(0, HISTOGRAM_BINS), 0)
         tl.debug_barrier()
-        return
 
-    # -- Phase 3: deferred 4-pass radix refinement on buffered elements --
-    refine0_ptr = hist_ptr  # refine[0] at [0, RHIST_C)
-    # Build initial refine histogram from FP32 MSB of buffered elements
-    tl.store(refine0_ptr + lane, 0, mask=lane < RHIST_C)
+        if (START_ROUND != 0) & (round_idx == START_ROUND):
+            shift_bits, digit_mask, prefix_mask = (
+                START_SHIFT_BIT,
+                START_DIGIT_BIT,
+                START_PREFIX_MASK,
+            )
+        elif round_idx == 0:
+            shift_bits, digit_mask, prefix_mask = 21, 0x7FF, 0
+        elif round_idx == 1:
+            shift_bits, digit_mask, prefix_mask = 10, 0x7FF, 0xFFE00000
+        else:
+            shift_bits, digit_mask, prefix_mask = 0, 0x3FF, 0xFFFFFC00
+        prefix = tl.load(prefix_ptr)
+        final_round = round_idx == ROUNDS - 1
+        if (FINAL_CANDIDATE_CAPACITY > 0) & final_round:
+            tl.store(output_counter_ptr + zeros, 0, mask=tl.arange(0, BLOCK_SIZE) == 0)
+            tl.store(candidate_count_ptr + zeros, 0, mask=tl.arange(0, BLOCK_SIZE) == 0)
+            tl.debug_barrier()
+        # scan_scores
+        for i in range(vec_cnt):
+            vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
+            x = tl.load(row_input + vec_offs)
+            _rescan_route_histogram(
+                x,
+                vec_offs,
+                tl.full([LOAD_SIZE], 1, tl.int1),
+                zeros_vec,
+                shift_bits,
+                digit_mask,
+                prefix_mask,
+                prefix,
+                final_round,
+                histogram_ptr,
+                candidate_count_ptr,
+                final_candidates_ptr,
+                output_counter_ptr,
+                row_output,
+                FINAL_CANDIDATE_CAPACITY,
+            )
+        for i in range(tail_cnt):
+            tail_offs = LOAD_SIZE * vec_cnt + BLOCK_SIZE * i + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(
+                row_input + tail_offs, mask=tail_offs < seq_len, other=float("-inf")
+            )
+            _rescan_route_histogram(
+                x,
+                tail_offs,
+                tail_offs < seq_len,
+                zeros,
+                shift_bits,
+                digit_mask,
+                prefix_mask,
+                prefix,
+                final_round,
+                histogram_ptr,
+                candidate_count_ptr,
+                final_candidates_ptr,
+                output_counter_ptr,
+                row_output,
+                FINAL_CANDIDATE_CAPACITY,
+            )
+        tl.debug_barrier()
+
+        count0 = tl.load(histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD)
+        count1 = tl.load(histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1)
+        local_sum = count0 + count1
+        remaining = tl.load(remaining_ptr)
+        tl.debug_barrier()
+        warp_inc = tl.cumsum(
+            local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1, reverse=False
+        )
+        warp_total = tl.sum(local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1)
+        warps = tl.arange(0, NUM_WARPS)
+        lanes = tl.arange(0, WARP_SIZE)
+        val = tl.where(lanes[None, :] > warps[:, None], warp_total[None, :], 0)
+        warps_before = tl.sum(val, axis=-1)
+        # exclusive suffix sum
+        count_above = (warps_before[:, None] + warp_total[:, None] - warp_inc).reshape(
+            BLOCK_SIZE
+        )
+        mask1 = (count_above < remaining) & (count_above + count1 >= remaining)
+        bins1 = tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1
+        tl.store(remaining_ptr + zeros, remaining - count_above, mask=mask1)
+        tl.store(prefix_ptr + zeros, prefix | (bins1 << shift_bits), mask=mask1)
+        if FINAL_CANDIDATE_CAPACITY > 0:
+            tl.store(pivot_count_ptr + zeros, count1, mask=mask1)
+        count_above += count1
+        mask0 = (count_above < remaining) & (count_above + count0 >= remaining)
+        bins0 = tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD
+        tl.store(remaining_ptr + zeros, remaining - count_above, mask=mask0)
+        tl.store(prefix_ptr + zeros, prefix | (bins0 << shift_bits), mask=mask0)
+
+        if FINAL_CANDIDATE_CAPACITY > 0:
+            tl.store(pivot_count_ptr + zeros, count0, mask=mask0)
+        tl.debug_barrier()
+
+    pivot = tl.load(prefix_ptr)
+    if FINAL_CANDIDATE_CAPACITY == 0:
+        tl.store(output_counter_ptr + zeros, 0, mask=tl.arange(0, BLOCK_SIZE) == 0)
+    tl.store(histogram_ptr + zeros, 0, mask=tl.arange(0, BLOCK_SIZE) == 0)
     tl.debug_barrier()
-    for st in tl.static_range(0, NUM_BUF_TILES):
-        offs = st * BLOCK_SIZE + lane
-        valid = offs < num_buffered
-        idx = tl.load(buf0_ptr + offs, mask=valid, other=0)
-        logit_val = tl.load(row_input + idx, mask=valid, other=float("-inf"))
-        fp32_bits = _convert_to_uint32_v2(logit_val)
-        next_bin = (fp32_bits >> 24) & 0xFF
-        tl.atomic_add(refine0_ptr + next_bin, 1, mask=valid, sem="relaxed", scope="cta")
-    tl.debug_barrier()
 
-    for pass_idx in tl.static_range(0, 4):
-        if remaining_k > 0:
-            src_buf_ptr = buf0_ptr if (pass_idx % 2) == 0 else buf1_ptr
-            dst_buf_ptr = buf1_ptr if (pass_idx % 2) == 0 else buf0_ptr
-            buf_count_src_idx: tl.constexpr = 4 + (pass_idx % 2)
-            buf_count_dst_idx: tl.constexpr = 4 + ((pass_idx % 2) ^ 1)
-            bit_offset: tl.constexpr = 24 - pass_idx * 8
+    equal_count = tl.load(remaining_ptr)
+    equal_base = TOPK - equal_count
 
-            # Suffix sum on refine histogram (8-step in-place)
-            for st in tl.static_range(0, 8):
-                val = tl.load(refine0_ptr + lane, mask=lane < RADIX_C, other=0)
-                other_offs = lane + (1 << st)
-                tmp = tl.load(
-                    refine0_ptr + other_offs, mask=other_offs < RADIX_C, other=0
+    if FINAL_CANDIDATE_CAPACITY > 0:
+        candidate_count = tl.load(candidate_count_ptr)
+        if candidate_count <= FINAL_CANDIDATE_CAPACITY:
+            iter_cnt = (candidate_count + BLOCK_SIZE - 1) // BLOCK_SIZE
+            for j in range(iter_cnt):
+                candiate_offs = BLOCK_SIZE * j + tl.arange(0, BLOCK_SIZE)
+                idx = tl.load(
+                    final_candidates_ptr + candiate_offs,
+                    mask=candiate_offs < candidate_count,
+                    other=INT32_MAX,
                 )
-                val = val + tmp
-                tl.debug_barrier()
-                tl.store(refine0_ptr + lane, val, mask=lane < RADIX_C)
-                tl.debug_barrier()
+                x = tl.load(
+                    row_input + idx,
+                    mask=candiate_offs < candidate_count,
+                    other=float("-inf"),
+                )
+                ordered = _convert_to_uint32_v2(x)
+                _rescan_route_collect(
+                    ordered,
+                    idx,
+                    candiate_offs < candidate_count,
+                    zeros,
+                    pivot,
+                    row_input,
+                    row_output,
+                    output_counter_ptr,
+                    equal_base,
+                    equal_count,
+                    histogram_ptr,
+                )
+        elif candidate_count == tl.load(pivot_count_ptr):
+            iter_cnt = (equal_count + BLOCK_SIZE - 1) // BLOCK_SIZE
+            for j in range(iter_cnt):
+                candiate_offs = BLOCK_SIZE * j + tl.arange(0, BLOCK_SIZE)
+                idx = tl.load(
+                    final_candidates_ptr + candiate_offs,
+                    mask=candiate_offs < equal_count,
+                    other=INT32_MAX,
+                )
+                tl.store(
+                    row_output + equal_base + candiate_offs,
+                    idx,
+                    mask=candiate_offs < equal_count,
+                )
+        else:
+            FINAL_PREFIX_MASK: tl.constexpr = 0xFFFFFC00
+            for i in range(vec_cnt):
+                vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
+                x = tl.load(row_input + vec_offs)
+                ordered = _convert_to_uint32_v2(x)
+                _rescan_route_collect(
+                    ordered,
+                    vec_offs,
+                    (ordered & FINAL_PREFIX_MASK) == (pivot & FINAL_PREFIX_MASK),
+                    zeros_vec,
+                    pivot,
+                    row_input,
+                    row_output,
+                    output_counter_ptr,
+                    equal_base,
+                    equal_count,
+                    histogram_ptr,
+                )
+            for i in range(tail_cnt):
+                tail_offs = (
+                    LOAD_SIZE * vec_cnt + BLOCK_SIZE * i + tl.arange(0, BLOCK_SIZE)
+                )
+                x = tl.load(
+                    row_input + tail_offs, mask=tail_offs < seq_len, other=float("-inf")
+                )
+                ordered = _convert_to_uint32_v2(x)
+                _rescan_route_collect(
+                    ordered,
+                    tail_offs,
+                    (tail_offs < seq_len)
+                    & ((ordered & FINAL_PREFIX_MASK) == (pivot & FINAL_PREFIX_MASK)),
+                    zeros,
+                    pivot,
+                    row_input,
+                    row_output,
+                    output_counter_ptr,
+                    equal_base,
+                    equal_count,
+                    histogram_ptr,
+                )
+    else:
+        for i in range(vec_cnt):
+            vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
+            x = tl.load(row_input + vec_offs)
+            ordered = _convert_to_uint32_v2(x)
+            _rescan_route_collect(
+                ordered,
+                vec_offs,
+                tl.full([LOAD_SIZE], 1, tl.int1),
+                zeros_vec,
+                pivot,
+                row_input,
+                row_output,
+                output_counter_ptr,
+                equal_base,
+                equal_count,
+                histogram_ptr,
+            )
+        for i in range(tail_cnt):
+            tail_offs = LOAD_SIZE * vec_cnt + BLOCK_SIZE * i + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(
+                row_input + tail_offs, mask=tail_offs < seq_len, other=float("-inf")
+            )
+            ordered = _convert_to_uint32_v2(x)
+            _rescan_route_collect(
+                ordered,
+                tail_offs,
+                tail_offs < seq_len,
+                zeros,
+                pivot,
+                row_input,
+                row_output,
+                output_counter_ptr,
+                equal_base,
+                equal_count,
+                histogram_ptr,
+            )
+    return
 
-            # Find threshold
-            count_ge = tl.load(refine0_ptr + lane, mask=lane < RADIX_C, other=0).to(
-                tl.int32
+
+# ============================================================================
+# Medium path: exact 12-bit FP32 histogram + 2-pass 10bit FP32 refinement
+# For sequences 8K < seq_len <= 32K.
+# ============================================================================
+# Adapted from:
+# https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/persistent_topk.cuh#L155
+# vllm exact 11-bit FP32 histogram + 3-pass 8it FP32 refinement
+@triton.jit
+def _histogram_medium_topk(
+    row_input,
+    row_output,
+    seq_len,
+    smem_ptr,
+    SMEM_SIZE: tl.constexpr,  # count of uint32
+    TOPK: tl.constexpr,
+    VEC_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,  # 1024
+):
+    MAX_BUFFERED_ITEMS: tl.constexpr = 4096
+    LOAD_SIZE: tl.constexpr = BLOCK_SIZE * VEC_SIZE  # 4096
+    HIST_BINS: tl.constexpr = 1024
+    MEDIUM_HIST_BYTES: tl.constexpr = (HIST_BINS + 1) * 4  # 4100
+    MEDIUM_SCALARS_BYTES: tl.constexpr = 5 * 4  # 20
+    MEDIUM_HEADER_BYTES: tl.constexpr = (
+        (MEDIUM_HIST_BYTES + MEDIUM_SCALARS_BYTES + 127) // 128 * 128
+    )  # 4224
+    SMEM_MEDIUM_BYTES: tl.constexpr = (
+        MEDIUM_HEADER_BYTES + 2 * MAX_BUFFERED_ITEMS * 4
+    )  # 36992
+    COARSE_BINS: tl.constexpr = 4096
+    BINS_PER_THREAD: tl.constexpr = COARSE_BINS // BLOCK_SIZE  # 4
+    NUM_WARPS: tl.constexpr = 32
+    WARP_SIZE: tl.constexpr = 32
+    zeros = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
+    zeros_vec = tl.zeros([LOAD_SIZE], dtype=tl.int32)
+
+    tl.static_assert(BLOCK_SIZE == 1024)
+    tl.static_assert(SMEM_MEDIUM_BYTES // 4 < SMEM_SIZE, "SMEM_MEDIUM_BYTES overflow")
+    shared_histogram_ptr = smem_ptr
+    shared_output_count_ptr = shared_histogram_ptr + MEDIUM_HIST_BYTES // 4
+    shared_threshold_bin_ptr = shared_output_count_ptr + 1
+    shared_threshold_bin_ptr = shared_output_count_ptr + 1
+    shared_buffered_count0_ptr = shared_threshold_bin_ptr + 1
+    shared_buffered_count1_ptr = shared_buffered_count0_ptr + 1
+    shared_final_k_ptr = shared_buffered_count1_ptr + 1
+    buffered_indices0_ptr = smem_ptr + MEDIUM_HEADER_BYTES // 4
+    buffered_indices1_ptr = buffered_indices0_ptr + MAX_BUFFERED_ITEMS
+    # reuse buffered_indices0_ptr as coarse_histogram
+    tl.static_assert(
+        MEDIUM_HEADER_BYTES // 4 + COARSE_BINS + BINS_PER_THREAD < SMEM_SIZE,
+        "COARSE_BINS overflow",
+    )
+    coarse_histogram_ptr = (
+        buffered_indices0_ptr  # [COARSE_BINS + COARSE_BINS_PER_THREAD]
+    )
+
+    remaining_k = tl.full((), TOPK, dtype=tl.uint32)
+    # clear coarse_histogram
+    tl.store(coarse_histogram_ptr + tl.arange(0, COARSE_BINS), 0)  # COARSE_BINS
+    tl.store(
+        coarse_histogram_ptr + COARSE_BINS + tl.arange(0, BLOCK_SIZE),
+        0,
+        mask=tl.arange(0, BLOCK_SIZE) < BINS_PER_THREAD,
+    )  # BINS_PER_THREAD
+    tl.debug_barrier()
+
+    vec_cnt = seq_len // LOAD_SIZE
+    tail_cnt = (seq_len - vec_cnt * LOAD_SIZE + (BLOCK_SIZE - 1)) // BLOCK_SIZE
+    for i in range(vec_cnt):
+        vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
+        x = tl.load(row_input + vec_offs)
+        bins = _convert_to_uint32_v2(x) >> 20
+        tl.atomic_add(
+            coarse_histogram_ptr + bins,
+            1,
+            mask=tl.full([LOAD_SIZE], 1, tl.int1),
+            sem="relaxed",
+            scope="cta",
+        )
+    for i in range(tail_cnt):
+        tail_offs = LOAD_SIZE * vec_cnt + BLOCK_SIZE * i + tl.arange(0, BLOCK_SIZE)
+        x = tl.load(
+            row_input + tail_offs, mask=tail_offs < seq_len, other=float("-inf")
+        )
+        bins = _convert_to_uint32_v2(x) >> 20
+        tl.atomic_add(
+            coarse_histogram_ptr + bins,
+            1,
+            mask=tail_offs < seq_len,
+            sem="relaxed",
+            scope="cta",
+        )
+    tl.debug_barrier()
+
+    # select_coarse_bin
+    count0 = tl.load(coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD)
+    count1 = tl.load(
+        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1
+    )
+    count2 = tl.load(
+        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2
+    )
+    count3 = tl.load(
+        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3
+    )
+    local_sum = count0 + count1 + count2 + count3
+    tl.debug_barrier()
+    warp_inc = tl.cumsum(
+        local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1, reverse=False
+    )
+    warp_total = tl.sum(local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1)
+    total = tl.sum(warp_total, axis=-1)
+    warps = tl.arange(0, NUM_WARPS)
+    lanes = tl.arange(0, WARP_SIZE)
+    val = tl.where(lanes[None, :] < warps[:, None], warp_total[None, :], 0)
+    warps_before = tl.sum(val, axis=-1)
+    suffix0 = (total - warps_before[:, None] - warp_inc).reshape(BLOCK_SIZE) + local_sum
+    tl.store(coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD, suffix0)
+    suffix1 = suffix0 - count0
+    tl.store(
+        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1, suffix1
+    )
+    suffix2 = suffix1 - count1
+    tl.store(
+        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2, suffix2
+    )
+    suffix3 = suffix2 - count2
+    tl.store(
+        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3, suffix3
+    )
+    tl.debug_barrier()
+    mask = (suffix0 > TOPK) & (suffix1 <= TOPK)
+    tl.store(
+        shared_threshold_bin_ptr + zeros,
+        tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD,
+        mask,
+    )
+    suffix2 = tl.load(
+        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2
+    )
+    mask = (suffix1 > TOPK) & (suffix2 <= TOPK)
+    tl.store(
+        shared_threshold_bin_ptr + zeros,
+        tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1,
+        mask,
+    )
+    suffix3 = tl.load(
+        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3
+    )
+    mask = (suffix2 > TOPK) & (suffix3 <= TOPK)
+    tl.store(
+        shared_threshold_bin_ptr + zeros,
+        tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2,
+        mask,
+    )
+    suffix4 = tl.load(
+        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 4
+    )
+    mask = (suffix3 > TOPK) & (suffix4 <= TOPK)
+    tl.store(
+        shared_threshold_bin_ptr + zeros,
+        tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3,
+        mask,
+    )
+    tl.debug_barrier()
+
+    threshold_bin = tl.load(shared_threshold_bin_ptr)
+    count_above = tl.load(coarse_histogram_ptr + threshold_bin + 1)
+    threshold_bin_count = tl.load(coarse_histogram_ptr + threshold_bin) - count_above
+    tl.store(shared_buffered_count0_ptr + zeros, 0, mask=tl.arange(0, BLOCK_SIZE) == 0)
+    tl.store(shared_output_count_ptr + zeros, 0, mask=tl.arange(0, BLOCK_SIZE) == 0)
+    tl.debug_barrier()
+
+    remaining_k -= count_above
+    if remaining_k == 0:
+        for i in range(vec_cnt):
+            vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
+            x = tl.load(row_input + vec_offs)
+            bins = _convert_to_uint32_v2(x) >> 20
+            output_pos = tl.atomic_add(
+                shared_output_count_ptr + zeros_vec,
+                1,
+                mask=bins > threshold_bin,
+                sem="relaxed",
+                scope="cta",
             )
-            count_gt = tl.load(
-                refine0_ptr + lane + 1, mask=(lane + 1) < RADIX_C, other=0
-            ).to(tl.int32)
-            threshold_mask = (
-                (count_ge > remaining_k) & (count_gt <= remaining_k) & (lane < RADIX_C)
+            tl.store(row_output + output_pos, vec_offs, mask=bins > threshold_bin)
+        for i in range(tail_cnt):
+            tail_offs = LOAD_SIZE * vec_cnt + BLOCK_SIZE * i + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(
+                row_input + tail_offs, mask=tail_offs < seq_len, other=float("-inf")
             )
-            tl.store(scalars_ptr + 2 + zeros, 0, mask=lane == 0)  # sREF (threshold)
-            tl.store(scalars_ptr + buf_count_dst_idx + zeros, 0, mask=lane == 0)
-            tl.debug_barrier()
-            tl.store(scalars_ptr + 2 + zeros, lane, mask=threshold_mask)
+            bins = _convert_to_uint32_v2(x) >> 20
+            output_pos = tl.atomic_add(
+                shared_output_count_ptr + zeros,
+                1,
+                mask=(tail_offs < seq_len) & (bins > threshold_bin),
+                sem="relaxed",
+                scope="cta",
+            )
             tl.store(
-                scalars_ptr + 3 + zeros, remaining_k - count_gt, mask=threshold_mask
-            )  # sFIN
+                row_output + output_pos,
+                tail_offs,
+                mask=(tail_offs < seq_len) & (bins > threshold_bin),
+            )
+        tl.debug_barrier()
+        return  # early exit
+
+    # recover
+    if threshold_bin_count > MAX_BUFFERED_ITEMS:
+        _exact_topk_rescan(
+            row_input,
+            row_output,
+            seq_len,
+            smem_ptr,
+            SMEM_SIZE,
+            threshold_bin << 20,  # initial_prefix
+            remaining_k,  # initial_remaining
+            1,  # START_ROUND
+            4096,  # FINAL_CANDIDATE_CAPACITY
+            10,  # START_SHIFT_BIT
+            0x3FF,  # START_DIGIT_BIT
+            0xFFF00000,  # START_PREFIX_MASK
+            TOPK,
+            VEC_SIZE,
+            BLOCK_SIZE,
+        )
+        return
+    tl.store(shared_histogram_ptr + tl.arange(0, HIST_BINS), 0)  # [HIST_BINS]
+    tl.store(
+        shared_histogram_ptr + HIST_BINS + tl.arange(0, BLOCK_SIZE),
+        0,
+        mask=tl.arange(0, BLOCK_SIZE) == 0,
+    )
+    tl.debug_barrier()
+    for i in range(vec_cnt):
+        vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
+        x = tl.load(row_input + vec_offs)
+        ordered = _convert_to_uint32_v2(x)
+        bins = ordered >> 20
+        gt_mask = bins > threshold_bin
+        output_pos = tl.atomic_add(
+            shared_output_count_ptr + zeros_vec,
+            1,
+            mask=gt_mask,
+            sem="relaxed",
+            scope="cta",
+        )
+        tl.store(row_output + output_pos, vec_offs, mask=gt_mask)
+        eq_mask = bins == threshold_bin
+        buffer_pos = tl.atomic_add(
+            shared_buffered_count0_ptr + zeros_vec,
+            1,
+            mask=eq_mask,
+            sem="relaxed",
+            scope="cta",
+        )
+        tl.store(
+            buffered_indices0_ptr + buffer_pos,
+            vec_offs,
+            mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
+        )
+        next_bin = (ordered >> 10) & 0x3FF
+        tl.atomic_add(
+            shared_histogram_ptr + next_bin,
+            1,
+            mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
+            sem="relaxed",
+            scope="cta",
+        )
+    for i in range(tail_cnt):
+        tail_offs = LOAD_SIZE * vec_cnt + BLOCK_SIZE * i + tl.arange(0, BLOCK_SIZE)
+        x = tl.load(
+            row_input + tail_offs, mask=tail_offs < seq_len, other=float("-inf")
+        )
+        ordered = _convert_to_uint32_v2(x)
+        bins = ordered >> 20
+        gt_mask = (tail_offs < seq_len) & (bins > threshold_bin)
+        output_pos = tl.atomic_add(
+            shared_output_count_ptr + zeros,
+            1,
+            mask=gt_mask,
+            sem="relaxed",
+            scope="cta",
+        )
+        tl.store(row_output + output_pos, tail_offs, mask=gt_mask)
+        eq_mask = (tail_offs < seq_len) & (bins == threshold_bin)
+        buffer_pos = tl.atomic_add(
+            shared_buffered_count0_ptr + zeros,
+            1,
+            mask=eq_mask,
+            sem="relaxed",
+            scope="cta",
+        )
+        tl.store(
+            buffered_indices0_ptr + buffer_pos,
+            tail_offs,
+            mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
+        )
+        next_bin = (ordered >> 10) & 0x3FF
+        tl.atomic_add(
+            shared_histogram_ptr + next_bin,
+            1,
+            mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
+            sem="relaxed",
+            scope="cta",
+        )
+    tl.debug_barrier()
+
+    src_buffered_indices_ptr = buffered_indices0_ptr
+    dst_buffered_indices_ptr = buffered_indices1_ptr
+    src_buffered_count_ptr = shared_buffered_count0_ptr
+    dst_buffered_count_ptr = shared_buffered_count1_ptr
+    for pass_idx in tl.static_range(2):
+        raw_buffered = tl.load(src_buffered_count_ptr)
+        num_buffered = tl.minimum(raw_buffered, MAX_BUFFERED_ITEMS)
+
+        local_sum = tl.load(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE))
+        tl.debug_barrier()
+        warp_inc = tl.cumsum(
+            local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1, reverse=False
+        )
+        warp_total = tl.sum(local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1)
+        total = tl.sum(warp_total, axis=-1)
+        warps = tl.arange(0, NUM_WARPS)
+        lanes = tl.arange(0, WARP_SIZE)
+        val = tl.where(lanes[None, :] < warps[:, None], warp_total[None, :], 0)
+        warps_before = tl.sum(val, axis=-1)
+        suffix0 = (total - warps_before[:, None] - warp_inc).reshape(
+            BLOCK_SIZE
+        ) + local_sum
+        tl.store(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE), suffix0)
+        tl.debug_barrier()
+        suffix1 = tl.load(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE) + 1)
+        mask = (suffix0 > remaining_k) & (suffix1 <= remaining_k)
+        tl.store(shared_threshold_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE), mask=mask)
+        tl.store(dst_buffered_count_ptr + zeros, 0, mask=mask)
+        tl.store(shared_final_k_ptr + zeros, remaining_k - suffix1, mask=mask)
+        tl.debug_barrier()
+
+        threshold_bin = tl.load(shared_threshold_bin_ptr)
+        remaining_k -= tl.load(shared_histogram_ptr + threshold_bin + 1)
+        bit_offset = 10 - pass_idx * 10
+        iter_cnt = (num_buffered + BLOCK_SIZE - 1) // BLOCK_SIZE
+
+        if remaining_k == 0:
+            for j in range(iter_cnt):
+                buffer_offs = j * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                buffer_mask = buffer_offs < num_buffered
+                idx = tl.load(
+                    src_buffered_indices_ptr + buffer_offs, mask=buffer_mask, other=0
+                )
+                x = tl.load(row_input + idx, mask=buffer_mask, other=float("-inf"))
+                fp32_bits = _convert_to_uint32_v2(x)
+                bins = (fp32_bits >> bit_offset) & 0x3FF
+                output_pos = tl.atomic_add(
+                    shared_output_count_ptr + zeros,
+                    1,
+                    mask=buffer_mask & (bins > threshold_bin),
+                    sem="relaxed",
+                    scope="cta",
+                )
+                tl.store(
+                    row_output + output_pos,
+                    idx,
+                    mask=buffer_mask & (bins > threshold_bin),
+                )
             tl.debug_barrier()
+            return  # early exit
 
-            ref_thr = tl.load(scalars_ptr + 2)
-            count_gt_val = tl.load(
-                refine0_ptr + ref_thr + 1, mask=(ref_thr + 1) < RADIX_C, other=0
-            ).to(tl.int32)
-            remaining_k = remaining_k - count_gt_val
-            raw_buffered = tl.load(scalars_ptr + buf_count_src_idx)
-            num_buf = tl.minimum(raw_buffered, DBUF_C)
-
-            if remaining_k == 0:
-                for st in tl.static_range(0, NUM_BUF_TILES):
-                    offs = st * BLOCK_SIZE + lane
-                    valid = offs < num_buf
-                    idx = tl.load(src_buf_ptr + offs, mask=valid, other=0)
-                    logit_val = tl.load(
-                        row_input + idx, mask=valid, other=float("-inf")
-                    )
-                    fp32_bits = _convert_to_uint32_v2(logit_val)
-                    bin = (fp32_bits >> bit_offset) & 0xFF
-                    above = valid & (bin > ref_thr)
-                    out_pos = tl.atomic_add(
-                        scalars_ptr + 1 + zeros,
-                        1,
-                        mask=above,
-                        sem="relaxed",
-                        scope="cta",
-                    )
-                    tl.store(row_output + out_pos, idx, mask=above)
-                tl.debug_barrier()
-                remaining_k = tl.full((), -1, dtype=tl.int32)
-            if remaining_k > 0:
-                tl.store(refine0_ptr + lane, 0, mask=lane < RHIST_C)
-                tl.debug_barrier()
-                for st in tl.static_range(0, NUM_BUF_TILES):
-                    offs = st * BLOCK_SIZE + lane
-                    valid = offs < num_buf
-                    idx = tl.load(src_buf_ptr + offs, mask=valid, other=0)
-                    logit_val = tl.load(
-                        row_input + idx, mask=valid, other=float("-inf")
-                    )
-                    fp32_bits = _convert_to_uint32_v2(logit_val)
-                    bin = (fp32_bits >> bit_offset) & 0xFF
-                    above = valid & (bin > ref_thr)
-                    equal = valid & (bin == ref_thr)
-                    out_pos = tl.atomic_add(
-                        scalars_ptr + 1 + zeros,
-                        1,
-                        mask=above,
-                        sem="relaxed",
-                        scope="cta",
-                    )
-                    tl.store(row_output + out_pos, idx, mask=above)
-                    if pass_idx == 3:
-                        slot = tl.atomic_add(
-                            scalars_ptr + 3 + zeros,
-                            -1,
-                            mask=equal,
-                            sem="relaxed",
-                            scope="cta",
-                        ).to(tl.int32)
-                        take = equal & (slot > 0)
-                        tl.store(row_output + (TOPK - slot), idx, mask=take)
-                    else:
-                        buf_pos = tl.atomic_add(
-                            scalars_ptr + buf_count_dst_idx + zeros,
-                            1,
-                            mask=equal,
-                            sem="relaxed",
-                            scope="cta",
-                        )
-                        in_buf = equal & (buf_pos < DBUF_C)
-                        tl.store(dst_buf_ptr + buf_pos, idx, mask=in_buf)
-                        next_bin = (fp32_bits >> (bit_offset - 8)) & 0xFF
-                        tl.atomic_add(
-                            refine0_ptr + next_bin,
-                            1,
-                            mask=in_buf,
-                            sem="relaxed",
-                            scope="cta",
-                        )
-                tl.debug_barrier()
+        tl.debug_barrier()
+        tl.store(shared_histogram_ptr + tl.arange(0, HIST_BINS), 0)  # [HIST_BINS]
+        tl.store(
+            shared_histogram_ptr + HIST_BINS + tl.arange(0, BLOCK_SIZE),
+            0,
+            mask=tl.arange(0, BLOCK_SIZE) == 0,
+        )
+        tl.debug_barrier()
+        for j in range(iter_cnt):
+            buffer_offs = j * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            buffer_mask = buffer_offs < num_buffered
+            idx = tl.load(
+                src_buffered_indices_ptr + buffer_offs, mask=buffer_mask, other=0
+            )
+            x = tl.load(row_input + idx, mask=buffer_mask, other=float("-inf"))
+            fp32_bits = _convert_to_uint32_v2(x)
+            bins = (fp32_bits >> bit_offset) & 0x3FF
+            gt_mask = buffer_mask & (bins > threshold_bin)
+            output_pos = tl.atomic_add(
+                shared_output_count_ptr + zeros,
+                1,
+                mask=gt_mask,
+                sem="relaxed",
+                scope="cta",
+            )
+            tl.store(row_output + output_pos, idx, mask=gt_mask)
+            eq_mask = buffer_mask & (bins == threshold_bin)
+            if pass_idx == 1:
+                # shared_final_k is uint32 here
+                slot = tl.atomic_add(
+                    shared_final_k_ptr + zeros,
+                    -1,
+                    mask=eq_mask,
+                    sem="relaxed",
+                    scope="cta",
+                ).to(tl.int32, bitcast=True)
+                tl.store(row_output + TOPK - slot, idx, mask=eq_mask & (slot > 0))
+            else:
+                buffer_pos = tl.atomic_add(
+                    dst_buffered_count_ptr + zeros,
+                    1,
+                    mask=eq_mask,
+                    sem="relaxed",
+                    scope="cta",
+                )
+                tl.store(dst_buffered_indices_ptr + buffer_pos, idx, mask=eq_mask)
+                next_bit_offset = bit_offset - 10
+                next_bin = (fp32_bits >> next_bit_offset) & 0x3FF
+                tl.atomic_add(
+                    shared_histogram_ptr + next_bin,
+                    1,
+                    mask=eq_mask,
+                    sem="relaxed",
+                    scope="cta",
+                )
+        tl.debug_barrier()
+        src_buffered_indices_ptr, dst_buffered_indices_ptr = (
+            dst_buffered_indices_ptr,
+            src_buffered_indices_ptr,
+        )
+        src_buffered_count_ptr, dst_buffered_count_ptr = (
+            dst_buffered_count_ptr,
+            src_buffered_count_ptr,
+        )
 
 
 @triton.jit
-def persistent_topk_kernel(
+def triton_persistent_topk_kernel(
     logits_ptr,
     output_ptr,
     lengths_ptr,
@@ -1169,21 +1367,30 @@ def persistent_topk_kernel(
                             take_pad = (pos >= seq_len) & (pos < TOPK)
                             tl.store(row_output + pos, -1, mask=take_pad)
                     elif seq_len <= HIST2048_THRESHOLD:
-                        _histogram_2048_topk(
+                        _exact_topk_rescan(
                             row_in,
                             row_output,
                             seq_len,
                             shared_ordered_ptr,
+                            ordered_size,
+                            0,  # initial_prefix
+                            TOPK,  # initial_remaining
+                            0,  # START_ROUND
+                            0,  # FINAL_CANDIDATE_CAPACITY
+                            0,  # START_SHIFT_BIT
+                            0,  # START_DIGIT_BIT
+                            0,  # START_PREFIX_MASK
                             TOPK,
                             VEC_SIZE,
                             BLOCK_SIZE,
                         )
                     else:
-                        _histogram_256_topk(
+                        _histogram_medium_topk(
                             row_in,
                             row_output,
                             seq_len,
                             shared_ordered_ptr,
+                            ordered_size,
                             TOPK,
                             VEC_SIZE,
                             BLOCK_SIZE,
@@ -2061,7 +2268,7 @@ def _per_row_cta_topk_selector(
 
 K_SAMPLE = 4096
 K_CAPACITY = 8192
-K_MIN_SAMPLED_LENGTH_K512 = 32768
+K_MIN_SAMPLED_LENGTH_K512 = 98304  # 32768
 K_MIN_SAMPLED_LENGTH_OTHER = 65536
 SAMPLED_SMEM_BYTES = 144 * 1024
 
@@ -2512,6 +2719,464 @@ def _per_row_cta_topk_wrapper(
     )
 
 
+@triton.jit
+def _extract_coarse_bin_N(x, BITS: tl.constexpr):
+    h = x.to(tl.float16)
+    bits = h.to(tl.uint16, bitcast=True)
+    key = tl.where((bits & 0x8000) != 0, ~bits, bits | 0x8000)
+    return (key >> (16 - BITS)).to(tl.uint32)
+
+
+@triton.jit
+def _histogram_4096_scatter(
+    vecs0,
+    row_offs,
+    mask,
+    zeros,
+    out_ptr,
+    s_counter_gt_ptr,
+    s_counter_eq_ptr,
+    s_tie_idx_ptr,
+    s_tie_score_ptr,
+    thr_bin,
+    num_above,
+    need_tie,
+    HIST_BITS: tl.constexpr,
+    TOPK: tl.constexpr,
+):
+    bins = _extract_coarse_bin_N(vecs0, HIST_BITS)
+    gt_mask = mask & (bins > thr_bin)
+    gt_pos = tl.atomic_add(
+        s_counter_gt_ptr + zeros,
+        1,
+        mask=gt_mask,
+        sem="relaxed",
+        scope="cta",
+    )
+    tl.store(
+        out_ptr + gt_pos,
+        row_offs,
+        mask=gt_mask,
+    )
+    eq_mask = mask & (bins == thr_bin)
+    eq_pos = tl.atomic_add(
+        s_counter_eq_ptr + zeros,
+        1,
+        mask=eq_mask,
+        sem="relaxed",
+        scope="cta",
+    )
+    if not need_tie:
+        tl.store(
+            out_ptr + num_above + eq_pos,
+            row_offs,
+            mask=eq_mask & ((num_above + eq_pos) < TOPK),
+        )
+    else:
+        tl.store(
+            s_tie_idx_ptr + eq_pos,
+            row_offs,
+            mask=eq_mask & (eq_pos < TOPK),
+        )
+        tl.store(
+            s_tie_score_ptr + eq_pos,
+            vecs0,
+            mask=eq_mask & (eq_pos < TOPK),
+        )
+
+
+# ============================================================================
+# Short path of filtered_topk_row: exact a 12bit FP32 histogram and some comparisons
+# For logits num_rows > 32 and sequences seq_len < 32K.
+# ============================================================================
+# Adapted from:
+# https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/topk_histogram_4096.cuh#L514
+# vllm keeps logits data in registers, while we use shared memory (smem).
+@triton.jit
+def _histogram_4096_topk(
+    row_input,
+    row_output,
+    length,
+    TOPK: tl.constexpr,
+    VEC_SIZE: tl.constexpr,  # 4
+    BLOCK_SIZE: tl.constexpr,
+):
+    HIST_BITS: tl.constexpr = 12
+    HIST_BINS: tl.constexpr = 1 << HIST_BITS  # 4096
+    LOAD_SIZE: tl.constexpr = BLOCK_SIZE * VEC_SIZE  # 4096
+    VECS_PER_THREAD: tl.constexpr = 8
+    ELEMS_PER_THREAD: tl.constexpr = VECS_PER_THREAD * VEC_SIZE  # 32
+    WARP_SIZE: tl.constexpr = 32
+    NUM_WARPS: tl.constexpr = BLOCK_SIZE // WARP_SIZE  # 32
+    MAX_TIES: tl.constexpr = 1024
+    TIE_CAPACITY: tl.constexpr = max(TOPK, MAX_TIES)
+    CACHE_SIZE: tl.constexpr = ELEMS_PER_THREAD * BLOCK_SIZE  # 32768
+    zeros = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
+    zeros_vec = tl.zeros([LOAD_SIZE], dtype=tl.int32)
+
+    tl.static_assert(BLOCK_SIZE == 1024)
+    # alloc smem
+    s_scalar = tle.gpu.alloc(
+        [8],
+        dtype=tl.uint32,
+        layout=None,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    # bin, above_count, equal_count in MatchBin
+    s_bin_ptr = tle.gpu.local_ptr(s_scalar, (0,))
+    s_above_count_ptr = tle.gpu.local_ptr(s_scalar, (1,))
+    s_equal_count_ptr = tle.gpu.local_ptr(s_scalar, (2,))
+    s_counter_gt_ptr = tle.gpu.local_ptr(s_scalar, (3,))
+    s_counter_eq_ptr = tle.gpu.local_ptr(s_scalar, (4,))
+    s_histogram = tle.gpu.alloc(
+        [HIST_BINS],
+        dtype=tl.uint32,
+        layout=None,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    s_histogram_ptr = tle.gpu.local_ptr(s_histogram, (0,))
+    # reuse histogram
+    tl.static_assert(TIE_CAPACITY <= HIST_BINS, "TIE_CAPACITY overflow")
+    s_tie_idx_ptr = s_histogram_ptr
+    s_tie_score = tle.gpu.alloc(
+        [TIE_CAPACITY],
+        dtype=tl.float32,
+        layout=None,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    s_tie_score_ptr = tle.gpu.local_ptr(s_tie_score, (0,))
+    s_cache = tle.gpu.alloc(
+        [CACHE_SIZE],
+        dtype=tl.uint32,
+        layout=None,
+        scope=tle.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    s_cache_ptr = tle.gpu.local_ptr(s_cache, (0,))
+
+    tl.store(s_histogram_ptr + tl.arange(0, HIST_BINS), 0)
+    tl.store(s_counter_gt_ptr + zeros, 0, mask=tl.arange(0, BLOCK_SIZE) == 0)
+    tl.store(s_counter_eq_ptr + zeros, 0, mask=tl.arange(0, BLOCK_SIZE) == 0)
+    tl.debug_barrier()
+
+    vec_cnt = length // LOAD_SIZE
+    tail_cnt = (length - vec_cnt * LOAD_SIZE + (BLOCK_SIZE - 1)) // BLOCK_SIZE
+    for i in range(vec_cnt):
+        vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
+        x = tl.load(row_input + vec_offs)
+        tl.store(s_cache_ptr + vec_offs, x.to(tl.uint32, bitcast=True))
+        bins = _extract_coarse_bin_N(x, HIST_BITS)
+        tl.atomic_add(
+            s_histogram_ptr + bins,
+            1,
+            mask=tl.full([LOAD_SIZE], 1, dtype=tl.int1),
+            sem="relaxed",
+            scope="cta",
+        )
+    for j in range(tail_cnt):
+        tail_offs = LOAD_SIZE * vec_cnt + tl.arange(0, BLOCK_SIZE) + BLOCK_SIZE * j
+        x = tl.load(row_input + tail_offs, mask=tail_offs < length, other=float("-inf"))
+        tl.store(
+            s_cache_ptr + tail_offs,
+            x.to(tl.uint32, bitcast=True),
+            mask=tail_offs < length,
+        )
+        bins = _extract_coarse_bin_N(x, HIST_BITS)
+        tl.atomic_add(
+            s_histogram_ptr + bins,
+            1,
+            mask=tail_offs < length,
+            sem="relaxed",
+            scope="cta",
+        )
+    tl.debug_barrier()
+
+    orig0 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * VEC_SIZE)
+    orig1 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 1)
+    orig2 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 2)
+    orig3 = tl.load(s_histogram_ptr + tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 3)
+    local_sum = orig0 + orig1 + orig2 + orig3
+    warp_sum = tl.sum(local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1)
+    warp_inc = tl.cumsum(
+        local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1, reverse=False
+    )
+    warps = tl.arange(0, NUM_WARPS)
+    lanes = tl.arange(0, WARP_SIZE)
+    val = tl.where(lanes[None, :] < warps[:, None], warp_sum[None, :], 0)
+    prefix = tl.sum(val, axis=-1)
+    prefix = (prefix[:, None] + warp_inc).reshape(BLOCK_SIZE) - local_sum
+    # find threshold - scan 4 bins, accumulate prefix
+    prefix += orig0
+    above = length - prefix
+    mask = (above < TOPK) & (above + orig0 >= TOPK)
+    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * VEC_SIZE, mask)
+    tl.store(s_above_count_ptr + zeros, above, mask)
+    tl.store(s_equal_count_ptr + zeros, orig0, mask)
+    prefix += orig1
+    above = length - prefix
+    mask = (above < TOPK) & (above + orig1 >= TOPK)
+    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 1, mask)
+    tl.store(s_above_count_ptr + zeros, above, mask)
+    tl.store(s_equal_count_ptr + zeros, orig1, mask)
+    prefix += orig2
+    above = length - prefix
+    mask = (above < TOPK) & (above + orig2 >= TOPK)
+    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 2, mask)
+    tl.store(s_above_count_ptr + zeros, above, mask)
+    tl.store(s_equal_count_ptr + zeros, orig2, mask)
+    prefix += orig3
+    above = length - prefix
+    mask = (above < TOPK) & (above + orig3 >= TOPK)
+    tl.store(s_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE) * VEC_SIZE + 3, mask)
+    tl.store(s_above_count_ptr + zeros, above, mask)
+    tl.store(s_equal_count_ptr + zeros, orig3, mask)
+    tl.debug_barrier()
+
+    thr_bin = tl.load(s_bin_ptr)
+    num_above = tl.load(s_above_count_ptr)
+    num_equal = tl.load(s_equal_count_ptr)
+    need_tie = num_equal + num_above > TOPK
+    if need_tie & (num_equal > TOPK):
+        # TODO: call exact_topk_refine_registers first as
+        # https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/topk_histogram_4096.cuh#L638
+        _exact_topk_rescan(
+            row_input,
+            row_output,
+            length,
+            s_histogram_ptr,
+            HIST_BINS,
+            0,  # initial_prefix
+            TOPK,  # initial_remaining
+            0,  # START_ROUND
+            0,  # FINAL_CANDIDATE_CAPACITY
+            0,  # START_SHIFT_BIT
+            0,  # START_DIGIT_BIT
+            0,  # START_PREFIX_MASK
+            TOPK,
+            VEC_SIZE,
+            BLOCK_SIZE,
+        )
+        return
+
+    for i in range(vec_cnt):
+        vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
+        x = tl.load(s_cache_ptr + vec_offs).to(tl.float32, bitcast=True)
+        _histogram_4096_scatter(
+            x,
+            vec_offs,
+            tl.full([LOAD_SIZE], 1, dtype=tl.int1),
+            zeros_vec,
+            row_output,
+            s_counter_gt_ptr,
+            s_counter_eq_ptr,
+            s_tie_idx_ptr,
+            s_tie_score_ptr,
+            thr_bin,
+            num_above,
+            need_tie,
+            HIST_BITS,
+            TOPK,
+        )
+    for i in range(tail_cnt):
+        tail_offs = LOAD_SIZE * vec_cnt + tl.arange(0, BLOCK_SIZE) + BLOCK_SIZE * i
+        x = tl.load(
+            s_cache_ptr + tail_offs, mask=tail_offs < length, other=float("-inf")
+        ).to(tl.float32, bitcast=True)
+        _histogram_4096_scatter(
+            x,
+            tail_offs,
+            tail_offs < length,
+            zeros,
+            row_output,
+            s_counter_gt_ptr,
+            s_counter_eq_ptr,
+            s_tie_idx_ptr,
+            s_tie_score_ptr,
+            thr_bin,
+            num_above,
+            need_tie,
+            HIST_BITS,
+            TOPK,
+        )
+
+    if not need_tie:
+        return
+    tl.debug_barrier()
+    num_ties = tl.minimum(num_equal, TOPK)
+    topk_remain = TOPK - num_above
+    if num_ties <= WARP_SIZE:
+        tie_id = tl.load(
+            s_tie_idx_ptr + tl.arange(0, WARP_SIZE),
+            mask=tl.arange(0, WARP_SIZE) < num_ties,
+            other=BLOCK_SIZE * ELEMS_PER_THREAD,
+        )
+        tie_score = tl.load(
+            s_tie_score_ptr + tl.arange(0, WARP_SIZE),
+            mask=tl.arange(0, WARP_SIZE) < num_ties,
+            other=float("-inf"),
+        )
+        target_id = tl.load(
+            s_tie_idx_ptr + tl.arange(0, WARP_SIZE),
+            mask=tl.arange(0, WARP_SIZE) < num_ties,
+            other=0,
+        )
+        target_score = tl.load(
+            s_tie_score_ptr + tl.arange(0, WARP_SIZE),
+            mask=tl.arange(0, WARP_SIZE) < num_ties,
+            other=float("inf"),
+        )
+        pred = (tie_score[None, :] > target_score[:, None]) | (
+            (tie_score[None, :] == target_score[:, None])
+            & (tie_id[None, :] < target_id[:, None])
+        )
+        gt_cnt = tl.sum(pred.to(tl.int32), axis=-1)
+        tl.store(
+            row_output + num_above + gt_cnt,
+            target_id,
+            mask=(gt_cnt < topk_remain) & (tl.arange(0, WARP_SIZE) < num_ties),
+        )
+    elif num_ties <= WARP_SIZE * 2:
+        tie_id0 = tl.load(
+            s_tie_idx_ptr + tl.arange(0, WARP_SIZE),
+            mask=tl.arange(0, WARP_SIZE) < num_ties,
+            other=BLOCK_SIZE * ELEMS_PER_THREAD,
+        )
+        tie_score0 = tl.load(
+            s_tie_score_ptr + tl.arange(0, WARP_SIZE),
+            mask=tl.arange(0, WARP_SIZE) < num_ties,
+            other=float("-inf"),
+        )
+        tie_id1 = tl.load(
+            s_tie_idx_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
+            mask=(WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+            other=BLOCK_SIZE * ELEMS_PER_THREAD,
+        )
+        tie_score1 = tl.load(
+            s_tie_score_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
+            mask=(WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+            other=float("-inf"),
+        )
+        target_id0 = tl.load(
+            s_tie_idx_ptr + tl.arange(0, WARP_SIZE),
+            mask=tl.arange(0, WARP_SIZE) < num_ties,
+            other=0,
+        )
+        target_score0 = tl.load(
+            s_tie_score_ptr + tl.arange(0, WARP_SIZE),
+            mask=tl.arange(0, WARP_SIZE) < num_ties,
+            other=float("inf"),
+        )
+        pred00 = (tie_score0[:, None] > target_score0[None, :]) | (
+            (tie_score0[:, None] == target_score0[None, :])
+            & (tie_id0[:, None] < target_id0[None, :])
+        )
+        r00 = tl.sum(pred00.to(tl.int32), axis=-1)
+        pred10 = (tie_score1[:, None] > target_score0[None, :]) | (
+            (tie_score1[:, None] == target_score0[None, :])
+            & (tie_id1[:, None] < target_id0[None, :])
+        )
+        r10 = tl.sum(pred10.to(tl.int32), axis=-1)
+        tl.store(
+            row_output + num_above + (r00 + r10),
+            target_id0,
+            mask=((r00 + r10) < topk_remain) & (tl.arange(0, WARP_SIZE) < num_ties),
+        )
+        target_id1 = tl.load(
+            s_tie_idx_ptr + WARP_SIZE + tl.arange(0, WARP_SIZE),
+            mask=(WARP_SIZE + tl.arange(0, WARP_SIZE)) < num_ties,
+            other=0,
+        )
+        target_score1 = tl.load(
+            s_tie_score_ptr + tl.arange(0, WARP_SIZE),
+            mask=(tl.arange(0, WARP_SIZE) + WARP_SIZE) < num_ties,
+            other=float("inf"),
+        )
+        pred01 = (tie_score0[:, None] > target_score1[None, :]) | (
+            (tie_score0[:, None] == target_score1[None, :])
+            & (tie_id0[:, None] < target_id1[None, :])
+        )
+        r01 = tl.sum(pred01.to(tl.int32), axis=-1)
+        pred11 = (tie_score1[:, None] > target_score1[None, :]) | (
+            (tie_score1[:, None] == target_score1[None, :])
+            & (tie_id1[:, None] < target_id1[None, :])
+        )
+        r11 = tl.sum(pred11.to(tl.int32), axis=-1)
+        tl.store(
+            row_output + num_above + (r01 + r11),
+            target_id0,
+            mask=((r01 + r11) < topk_remain) & (tl.arange(0, WARP_SIZE) < num_ties),
+        )
+    else:
+        # TODO: adapt tie_handle and tie_handle_large in
+        # https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/topk_histogram_4096.cuh
+        # now use _per_row_cta_final_radix_select for 4-pass 8bit radix select
+        mask = tl.arange(0, TIE_CAPACITY) < num_equal
+        tie_ids = tl.load(s_tie_idx_ptr + tl.arange(0, TIE_CAPACITY), mask=mask)
+        tl.store(s_cache_ptr + tl.arange(0, TIE_CAPACITY), tie_ids, mask=mask)
+        tie_scores = tl.load(s_tie_score_ptr + tl.arange(0, TIE_CAPACITY), mask=mask)
+        tl.store(
+            s_histogram_ptr + TIE_CAPACITY + tl.arange(0, TIE_CAPACITY),
+            tie_scores.to(tl.uint32, bitcast=True),
+            mask=mask,
+        )
+        _per_row_cta_final_radix_select(
+            s_cache_ptr,  # hist_base_ptr
+            row_output,  # s_out_indices_ptr
+            s_equal_count_ptr,  # s_final_cnt_ptr
+            s_counter_gt_ptr,  # s_found_topk_values_ptr,
+            s_histogram_ptr,  # s_radix_count_ptr
+            TOPK,
+            BLOCK_SIZE,
+            TIE_CAPACITY,  # FINAL_SORT_ITEMS,
+            True,  # HAS_TLE
+        )
+
+
+@triton.jit
+def _histogram_4096_topk_wrapper(
+    logits,
+    output,
+    seq_lens,
+    stride,
+    TOPK: tl.constexpr,
+    VEC_SIZE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row_id = tl.program_id(0).to(tl.int64)
+    length = tl.load(seq_lens + row_id)
+    if length <= 32768:
+        # Short path
+        row_input = tl.multiple_of(logits + row_id * stride, VEC_SIZE * 4)  # float-n
+        row_output = output + row_id * TOPK
+        _histogram_4096_topk(
+            row_input,
+            row_output,
+            length,
+            TOPK,
+            VEC_SIZE,
+            BLOCK_SIZE,
+        )
+    else:
+        # TODO: replace with non-short-path of filtered_topk_row in
+        # https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/persistent_topk.cuh#L804
+        _per_row_cta_topk_wrapper(
+            logits,
+            output,
+            seq_lens,
+            1,  # next_n
+            stride,  # stride_xm
+            1,  # stride_xn
+            stride,  # vocab_size
+            TOPK=TOPK,
+            TOPKP=TOPK,
+            BLOCK_SIZE=BLOCK_SIZE,
+            USE_RADIX_FINAL=True,
+        )
+
+
 def persistent_topk(
     logits: torch.Tensor,
     lengths: torch.Tensor,
@@ -2589,6 +3254,25 @@ def persistent_topk(
             HISTOGRAM_SIZE=4096,
             HAS_TLE=True,
             num_warps=32,
+        )
+        return
+
+    if num_rows > 32 and max_smem_per_block >= 167968:
+        vec_size = 1
+        if stride % 4 == 0:
+            vec_size = 4
+        elif stride % 2 == 0:
+            vec_size = 2
+
+        _histogram_4096_topk_wrapper[(num_rows,)](
+            logits,
+            output,
+            seq_lens,
+            stride,
+            k,
+            VEC_SIZE=vec_size,
+            BLOCK_SIZE=THREADS_PER_BLOCK,
+            num_warps=THREADS_PER_BLOCK // 32,
         )
         return
 
@@ -2691,7 +3375,7 @@ def persistent_topk(
         .view(num_groups, 4)
     )
 
-    persistent_topk_kernel[(total_ctas,)](
+    triton_persistent_topk_kernel[(total_ctas,)](
         logits,
         output,
         seq_lens,
