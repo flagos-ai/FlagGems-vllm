@@ -29,6 +29,7 @@ import torch  # noqa: F401
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
@@ -227,6 +228,17 @@ def _paged_attn_fwd(
     )
 
 
+def _is_ppu():
+    """On a T-Head PPU the pipelining of this kernel stays as it was before FlagTree.
+
+    Merging the duplicate page-id loads slows the latency-bound decode loop
+    down there instead of speeding it up, so the merge is switched off; the
+    deeper prefetch of _decode_num_stages() is tuned with that merge in place
+    and is not applied either. Measured on PPU-ZW810E.
+    """
+    return runtime.device.vendor_name == "thead"
+
+
 def _decode_num_stages(num_stages, num_ctas, max_seqlen_k, device):
     """Prefetch depth of the decode K/V loop (head_dim <= 128) with FlagTree.
 
@@ -285,7 +297,7 @@ def triton_unified_attention(
             TILE_KV = 64
             num_warps = 4
             num_stages = 3
-            if pipeline_options(pipeline_merge_loads="all"):
+            if pipeline_options(pipeline_merge_loads="all") and not _is_ppu():
                 num_stages = _decode_num_stages(
                     num_stages, num_kv_heads * num_seqs, max_seqlen_k, q.device
                 )
@@ -368,6 +380,7 @@ def triton_unified_attention(
         HEAD_SIZE_PADDED=HEAD_SIZE_PADDED,
         num_warps=num_warps,
         num_stages=num_stages,
+        **(pipeline_options(pipeline_merge_loads="off") if _is_ppu() else {}),
     )
 
     return out
