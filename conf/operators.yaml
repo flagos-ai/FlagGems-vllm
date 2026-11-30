@@ -819,7 +819,8 @@ ops:
   - alpha: '5.4'
 - id: flash_mla_with_kvcache
   description: Dense and sparse Multi-head Latent Attention decoding with a paged
-    KV cache.
+    KV cache. T-Head additionally supports BF16 sparse V32 decode with QK dimension
+    576, value dimension 512, 64 query heads, 64-token pages and TOPK 2048.
   for:
   - vllm.v1.attention.ops.flashmla.flash_mla_with_kvcache
   labels:

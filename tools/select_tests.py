@@ -99,6 +99,33 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 # a small explicit map here to avoid missing those tests.
 EXPLICIT_SOURCE_TO_TESTS = {
     **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}.py": [
+            "tests/test_flash_mla_with_kvcache.py",
+            "tests/test_flash_mla_with_kvcache_bf16_ppu.py",
+            "tests/test_flash_mla_with_kvcache_bf16_pool_route.py",
+            "tests/test_flash_mla_with_kvcache_bf16_precision.py",
+            "tests/test_flash_mla_with_kvcache_bf16_pr911.py",
+            "tests/test_flash_mla_with_kvcache_bf16_native.py",
+        ]
+        for name in (
+            "flash_mla_with_kvcache",
+            "flash_mla_with_kvcache_v32_bf16",
+            "pr1049_safe_pipeline",
+        )
+    },
+    "tests/flashmla_bf16_pr911_utils.py": [
+        "tests/test_flash_mla_with_kvcache_bf16_pr911.py",
+        "tests/test_flash_mla_with_kvcache_bf16_native.py",
+    ],
+    "tests/data/flashmla_bf16_captured_shapes.json": [
+        "tests/test_flash_mla_with_kvcache_bf16_pr911.py",
+        "tests/test_flash_mla_with_kvcache_bf16_native.py",
+    ],
+    "tests/test_flash_mla_with_kvcache_bf16_pr911.py": [
+        "tests/test_flash_mla_with_kvcache_bf16_pr911.py",
+        "tests/test_flash_mla_with_kvcache_bf16_native.py",
+    ],
+    **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "tests/test_megapreattention.py"
         ]
@@ -317,6 +344,17 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}.py": [
+            "benchmark/test_flash_mla_with_kvcache.py",
+            "benchmark/test_glm_flash_mla_with_kvcache.py",
+        ]
+        for name in (
+            "flash_mla_with_kvcache",
+            "flash_mla_with_kvcache_v32_bf16",
+            "pr1049_safe_pipeline",
+        )
+    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "benchmark/test_megapreattention.py"
