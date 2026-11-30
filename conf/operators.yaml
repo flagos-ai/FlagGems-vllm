@@ -822,6 +822,7 @@ ops:
     RoPE and a shared key/value cache.
   for:
   - flash_mla_sparse_fwd_w8a8
+  - flash_mla_sparse_fwd_w8a8_int8
   labels:
   - fused
   - Attention
