@@ -33,6 +33,11 @@ device = runtime.device.name
 vendor_name = runtime.device.vendor_name
 runtime.replace_customized_ops(globals())
 
+if vendor_name == "hygon":
+    from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
+        HygonFP8MegaMoEWorkspace,
+    )
+
 try:
     __version__ = _metadata_version("flaggems_vllm")
 except PackageNotFoundError:
@@ -59,3 +64,5 @@ __all__ = [
     "triton_reshape_and_cache_flash_per_token_head_quant",
     "use_symm_mem",
 ]
+if vendor_name == "hygon":
+    __all__ += ["HygonFP8MegaMoEWorkspace", "megamoe_fp8"]

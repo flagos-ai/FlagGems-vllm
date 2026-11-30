@@ -12,16 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Single-device input preparation benchmark for Hygon FP8 MegaMoE."""
+"""Input preparation and complete EP8 operator benchmarks for gfx938."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
 import torch
-
 from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8.preprocess import (
     prepare_hidden,
 )
+from tests.test_megamoe_fp8_hygon import launch_ep8
 
 from . import base
 
@@ -89,3 +90,19 @@ def test_megamoe_fp8_hygon_preprocess():
         native.mega_moe_preprocess(hidden, ids, weights, buffer, hidden.shape[0])
 
     HygonFP8InputPreparationBenchmark(native_preprocess).run()
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8(request, tmp_path):
+    pytest.importorskip("deepgemm.mega.mega_moe")
+    core = request.config.getoption("--level") == "core"
+    tokens = (8, 48, 304, 1024) if core else (8, 16, 24, 32, 48, 120, 304, 1024)
+    launch_ep8(tmp_path, tokens, benchmark=True)
+    for token in tokens:
+        reports = [
+            json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
+            for rank in range(8)
+        ]
+        assert all(report["sync_status"] == 0 for report in reports)
+        print(json.dumps(reports[0]), flush=True)

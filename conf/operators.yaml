@@ -1837,6 +1837,20 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: megamoe_fp8_hygon
+  description: >-
+    BW1101 FP8 W8A8 expert-parallel MegaMoE with persistent CTA dispatch,
+    fused expert projections and SwiGLU, HIP IPC, and ordered top-k combine.
+  for:
+  - megamoe_fp8
+  labels:
+  - fused
+  - vLLM
+  - MoE
+  kind:
+  - MoE
+  stages:
+  - alpha: '5.5'
 - id: megamoe_int8
   description: 'Fused multi-rank expert-parallel W8A8 MegaMoE for Hygon accelerators,
 

@@ -91,6 +91,7 @@ def prepare_hidden(
     placement=None,
     device_epoch=None,
     sync_status=None,
+    _compile_only=False,
 ):
     """Prepare one positive-size bucket on the current gfx938 stream.
 
@@ -107,7 +108,7 @@ def prepare_hidden(
     if (device_epoch is None) != (sync_status is None):
         raise ValueError("device_epoch and sync_status must be provided together")
 
-    _prepare_hidden[(rows,)](
+    args = (
         hidden,
         topk_ids,
         topk_weights,
@@ -119,7 +120,12 @@ def prepare_hidden(
         route_weights,
         device_epoch if device_epoch is not None else topk_ids,
         sync_status if sync_status is not None else topk_ids,
+    )
+    options = dict(
         HAS_PLACEMENT=placement is not None,
         ADVANCE_EPOCH=device_epoch is not None,
         num_warps=4,
     )
+    if _compile_only:
+        return _prepare_hidden.warmup(*args, grid=(rows,), **options)
+    _prepare_hidden[(rows,)](*args, **options)
