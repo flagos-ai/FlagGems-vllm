@@ -359,6 +359,19 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_fwd_h
+  description: Ascend prepared KDA H stage with resident FP32 VK state and BF16 snapshots.
+  for:
+  - chunk_kda_fwd_h
+  labels:
+  - fused
+  - vLLM
+  - FLA
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 
@@ -805,8 +818,8 @@ ops:
   stages:
   - alpha: '5.3'
 - id: flash_mla_sparse_fwd_w8a8
-  description: Sparse MLA decoding with per-token FP8 NoPE and BF16 RoPE query and
-    shared key/value.
+  description: Sparse MLA decoding with per-token FP8 or INT8 NoPE, floating-point
+    RoPE and a shared key/value cache.
   for:
   - flash_mla_sparse_fwd_w8a8
   labels:
@@ -1913,6 +1926,18 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: mhc_pre_norm_small
+  description: Ascend small-row GLM5Next FP32-projection mHC Pre with BF16-premix RMSNorm.
+  for:
+  - mhc_pre_norm_small
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 
@@ -2118,6 +2143,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: paged_kv_block_gather
+  description: Gather paged KV blocks into contiguous sequence-major storage.
+  for:
+  - vllm attention paged KV block tables
+  labels:
+  - fused
+  - attention
+  kind:
+  - Attention
+  stages:
+  - beta: '3.0'
 - id: paged_scatter_triton
   description: 'Scatters token rows into paged caches by slot index in a single kernel,
 
