@@ -22,6 +22,12 @@ Run on an idle 950DT, for example:
 import pytest
 import torch
 
+from flaggems_vllm.runtime import device
+from flaggems_vllm.runtime.backend import BackendArchEvent
+
+if device.vendor_name != "ascend" or BackendArchEvent().arch != "a5":
+    pytest.skip("swiglu_group_quant tests require Ascend A5", allow_module_level=True)
+
 torch_npu = pytest.importorskip("torch_npu")
 pytest.importorskip("cann_ops_nn")
 
