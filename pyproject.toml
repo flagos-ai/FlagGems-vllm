@@ -111,7 +111,8 @@ hygon = [
     "flash-attn==2.8.4+dtk2610.torch2130.2610211904.g0f1a5a",
     "lightop==0.6.0+dtk2610.torch2130.2611272129.g183d21",
     "aiter==0.1.8+dtk2610.torch2130.2611282051.g2a1672",
-    "flash-mla==1.2.0+dtk2610.torch2130.2611261254.g07ceff",
+    "pandas<3",  # AITER imports pandas with the QA image's NumPy 1.26.
+    "flash-mla",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -174,6 +175,10 @@ override-dependencies = [
 no-build-package = ["vllm-musa"]
 no-build-isolation-package = ["deep-gemm", "flash-mla", "flash-mla-fp8", "vllm-metax", "vllm-sail"]
 
+[tool.uv.extra-build-variables]
+# The BW1000 QA driver requires code object V5.
+flash-mla = { FLASH_MLA_OPT = "1", FLASH_MLA_CODE_OBJECT_VERSION = "5" }
+
 [tool.uv.sources]
 aiter = { index = "hygon", extra = "hygon" }
 lightop = { index = "hygon", extra = "hygon" }
@@ -208,7 +213,7 @@ deep-gemm = [
     { url = "https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.0.0+v0.3.0.ppu2.1.1/deep_gemm-1.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl", extra = "thead" },
 ]
 flash-mla = [
-    { index = "hygon", extra = "hygon" },
+    { git = "https://github.com/HYGON-AI/FlashMLA-das.git", rev = "1cea260008b3f71cd0ec0a1f1cb9265f9e26b317", extra = "hygon" },
     { index = "metax", extra = "metax" },
     { index = "mthreads", extra = "mthreads" },
     { url = "https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_mla/2.0.0+v0.1.0.ppu2.1.1/flash_mla-2.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl", extra = "thead" },
