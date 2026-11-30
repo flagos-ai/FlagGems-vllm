@@ -24,6 +24,9 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_save_compress_norm import (
+    fused_save_compress_norm,
+)
 from flaggems_vllm.runtime.backend._thead.ops.gdn_w8a16_int8 import (
     chunk_gated_delta_rule_w8a16_int8,
     gdn_w8a16_int8,
@@ -56,6 +59,7 @@ __all__ = [
     "cooperative_topk",
     "fused_experts_impl",
     "fused_q_kv_rmsnorm",
+    "fused_save_compress_norm",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "get_num_sampled_and_rejected",
