@@ -941,6 +941,16 @@ thead_attention_decode:
     num_warps: 4
     num_stages: 2
 
+lora_shrink_gemv:
+  - META: {BLOCK_R: 1, BLOCK_K: 1024}
+    num_warps: 4
+    num_stages: 1
+
+lora_shrink_grouped:
+  - META: {BLOCK_M: 16, BLOCK_R: 32, BLOCK_K: 256}
+    num_warps: 4
+    num_stages: 1
+
 # Default schedules; the larger expand space requires explicit FlagTune opt-in.
 silu_mul_per_token_group_quant_fp8_tile_thead_default:
   - META: {BR: 1, BG: 1}
