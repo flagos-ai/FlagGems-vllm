@@ -17,9 +17,11 @@ import torch
 
 import flaggems_vllm
 from baseline.fused_save_compress_norm import (
+    ASCEND_STATE_BLOCK,
     SHAPE_IDS,
     SHAPE_TRIPLES,
     build_inputs,
+    native,
     torch_reference,
 )
 from flaggems_vllm.runtime import torch_device_fn
@@ -55,13 +57,19 @@ def _make_case(
     invalid_slot_every=0,
 ):
     torch.manual_seed(42)
+    binding = {
+        "num_tokens": num_tokens,
+        "num_reqs": num_reqs,
+        "block_nums": block_nums,
+        "compress_ratio": compress_ratio,
+    }
+    if DEVICE == "npu" and compress_ratio == 2:
+        binding.update(
+            capacity=ASCEND_STATE_BLOCK,
+            reserve_block_zero=True,
+        )
     args, _ = build_inputs(
-        {
-            "num_tokens": num_tokens,
-            "num_reqs": num_reqs,
-            "block_nums": block_nums,
-            "compress_ratio": compress_ratio,
-        },
+        binding,
         torch.float32,
         DEVICE,
         invalid_slot_every=invalid_slot_every,
@@ -147,14 +155,34 @@ def test_matches_pytorch_reference(
 @pytest.mark.parametrize("compress_ratio", [1, 2])
 @torch.inference_mode()
 def test_invalid_slots_match_reference(compress_ratio):
+    use_ascend_reference = DEVICE == "npu" and compress_ratio == 2
     args = _make_case(
         compress_ratio,
         64,
         16,
         32,
-        invalid_slot_every=3,
+        invalid_slot_every=0 if use_ascend_reference else 3,
     )
-    _run_and_compare(args)
+    if use_ascend_reference:
+        # The Ascend compressor requires valid request-start slots. Exercise
+        # invalid intermediate slots while keeping the full Ascend reference
+        # path enabled.
+        slot_mapping = args[3]
+        query_start_loc = args[4]
+        starts = query_start_loc[:-1].to(torch.int64)
+        invalid = torch.arange(
+            slot_mapping.numel(),
+            device=slot_mapping.device,
+        ) % 3 == 0
+        invalid[starts] = False
+        slot_mapping[invalid] = -1
+        kv_before = args[0].clone()
+        expected_state, _ = torch_reference(*args, use_ascend=False)
+        _, expected_latent = torch_reference(*args)
+        flaggems_vllm.fused_save_compress_norm(*args)
+        _assert_results(args, expected_state, expected_latent, kv_before)
+    else:
+        _run_and_compare(args)
 
 
 @pytest.mark.parametrize(
@@ -168,7 +196,7 @@ def test_invalid_slots_match_reference(compress_ratio):
 def test_ratio2_fused_state_store_ring_edges(lengths, start_positions):
     """Exercise endpoint ownership and predecessor-slot collisions."""
     torch.manual_seed(23)
-    capacity = 8
+    capacity = 32 if DEVICE == "npu" else 8
     actual_tokens = sum(lengths)
     positions = torch.empty(actual_tokens, dtype=torch.int64, device=DEVICE)
     slots = torch.empty_like(positions)
@@ -181,7 +209,10 @@ def test_ratio2_fused_state_store_ring_edges(lengths, start_positions):
         torch.arange(len(lengths), dtype=torch.int32, device=DEVICE),
         torch.tensor(lengths, dtype=torch.int64, device=DEVICE),
     )
-    blocks = (2, 0, 1)
+    if DEVICE == "npu":
+        blocks = (2, 1, 3)
+    else:
+        blocks = (2, 0, 1)
     cursor = 0
     for req, (length, position) in enumerate(zip(lengths, start_positions)):
         rows = slice(cursor, cursor + length)
@@ -196,7 +227,7 @@ def test_ratio2_fused_state_store_ring_edges(lengths, start_positions):
         cursor += length
 
     state = torch.randn(
-        3,
+        max(blocks) + 1,
         capacity,
         1024,
         dtype=torch.float32,
@@ -309,3 +340,59 @@ def test_baseline_input_contract():
     assert torch.all(lengths > 0)
     assert int(lengths.sum()) == 16
     assert int(lengths.min()) < int(lengths.max())
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend",
+    reason="Ascend composite baseline required",
+)
+@torch.inference_mode()
+def test_matches_ascend_composite_baseline():
+    reference = native()
+    if reference is None:
+        pytest.skip("Ascend composite baseline is unavailable")
+
+    for compress_ratio in (1, 2):
+        binding = {
+            "num_tokens": 8,
+            "num_reqs": 2,
+            "block_nums": 4,
+            "compress_ratio": compress_ratio,
+            "capacity": ASCEND_STATE_BLOCK,
+            "reserve_block_zero": True,
+        }
+        args, _ = build_inputs(binding, torch.float32, DEVICE)
+        candidate_args = tuple(
+            value.clone() if isinstance(value, torch.Tensor) else value
+            for value in args
+        )
+        baseline_args = tuple(
+            value.clone() if isinstance(value, torch.Tensor) else value
+            for value in args
+        )
+        expected_state, expected_latent = torch_reference(*args)
+
+        flaggems_vllm.fused_save_compress_norm(*candidate_args)
+        reference(*baseline_args)
+        torch_device_fn.synchronize()
+
+        valid = ~expected_latent.isnan()
+        torch.testing.assert_close(
+            candidate_args[-1][valid].float(),
+            baseline_args[-1][valid].float(),
+            rtol=0.004,
+            atol=1e-6,
+        )
+        torch.testing.assert_close(
+            candidate_args[-1][valid].float(),
+            expected_latent[valid].float(),
+            rtol=0.004,
+            atol=1e-6,
+        )
+        if candidate_args[2] is not None:
+            torch.testing.assert_close(
+                candidate_args[2],
+                baseline_args[2],
+                rtol=0,
+                atol=0,
+            )

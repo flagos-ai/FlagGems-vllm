@@ -16,8 +16,10 @@ import pytest
 
 import flaggems_vllm
 from baseline.fused_save_compress_norm import (
+    ASCEND_STATE_BLOCK,
     DTYPES,
     IS_INPLACE,
+    NATIVE_UNAVAILABLE_REASON,
     OP_NAME,
     build_inputs,
     native,
@@ -29,7 +31,15 @@ VLLM_REF = native()
 
 pytestmark = [
     pytest.mark.fused_save_compress_norm,
-    pytest.mark.skipif(VLLM_REF is None, reason="vLLM native op unavailable"),
+    pytest.mark.skipif(
+        VLLM_REF is None,
+        reason=(
+            "native baseline unavailable"
+            f": {NATIVE_UNAVAILABLE_REASON}"
+            if NATIVE_UNAVAILABLE_REASON
+            else ""
+        ),
+    ),
 ]
 
 
@@ -49,6 +59,13 @@ class FusedSaveCompressNormBenchmark(base.Benchmark):
                 "block_nums": int(block_nums),
                 "compress_ratio": int(compress_ratio),
             }
+            if flaggems_vllm.vendor_name == "ascend" and compress_ratio == 2:
+                binding.update(
+                    {
+                        "capacity": ASCEND_STATE_BLOCK,
+                        "reserve_block_zero": True,
+                    }
+                )
             args, _ = build_inputs(binding, dtype, self.device)
             yield args
 

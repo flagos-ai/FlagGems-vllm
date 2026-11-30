@@ -57,6 +57,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
+    fused_save_compress_norm,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.gdn_w8a16_int8 import (
     chunk_gated_delta_rule_w8a16_int8,
     gdn_w8a16_int8,
@@ -159,6 +162,7 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
     "fused_q_kv_rmsnorm",
+    "fused_save_compress_norm",
     "gather_conv_state",
     "gather_kda_state",
     "gdn_w8a16_int8",
