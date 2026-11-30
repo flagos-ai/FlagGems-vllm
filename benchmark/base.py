@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import gc
+import importlib
 import math
 import os
 import time
@@ -56,6 +57,18 @@ else:
         pass
 
 
+def import_vllm_benchmark_baseline(module_name):
+    """Skip a benchmark when its vLLM baseline module is unavailable."""
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name and (
+            exc.name == module_name or module_name.startswith(f"{exc.name}.")
+        ):
+            pytest.skip(f"installed vLLM does not provide {module_name}")
+        raise
+
+
 def get_iter_count(fn):
     if Config.mode == consts.BenchMode.OPERATOR:
         torch_device_fn.synchronize()
@@ -90,7 +103,7 @@ def do_bench_cudagraph(
     warmup_replay_count=0,
     rank_barrier=None,
 ):
-    """Run the repository's common CUDA Graph benchmark path.
+    """Time CUDA Graphs, or ACL Graphs on Ascend with a fixed replay count.
 
     ``replay_count`` gives distributed collectives an identical replay count
     on every rank. The default keeps Triton's duration-based behavior.
@@ -107,17 +120,22 @@ def do_bench_cudagraph(
             "replay_count must be positive and warmup_replay_count nonnegative"
         )
     if grad_to_none is not None:
-        raise ValueError("fixed CUDA Graph replay does not support gradients")
+        raise ValueError("fixed Graph replay does not support gradients")
     if return_mode != "mean":
-        raise ValueError("fixed CUDA Graph replay reports mean latency")
+        raise ValueError("fixed Graph replay reports mean latency")
 
     fn()
     torch_device_fn.synchronize()
     if rank_barrier is not None:
         rank_barrier()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        fn()
+    backend = torch.npu if device == "npu" else torch.cuda
+    graph = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
+    stream = None
+    if device == "npu" and backend.current_stream() != backend.default_stream():
+        # Prepared NPU operators must capture on the stream that owns their workspace.
+        stream = backend.current_stream()
+    with backend.graph(graph, stream=stream):
+        outputs = fn()  # Keep captured outputs alive through replay.
     torch_device_fn.synchronize()
     if rank_barrier is not None:
         rank_barrier()
@@ -128,8 +146,8 @@ def do_bench_cudagraph(
     if rank_barrier is not None:
         rank_barrier()
 
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
+    start = backend.Event(enable_timing=True)
+    end = backend.Event(enable_timing=True)
     start.record()
     for _ in range(replay_count):
         graph.replay()
@@ -139,6 +157,7 @@ def do_bench_cudagraph(
     if rank_barrier is not None:
         rank_barrier()
     graph.reset()
+    del outputs
     return latency
 
 
@@ -172,6 +191,11 @@ class Benchmark:
         self._input_iter = None
         # Baseline sub-entry for kanban operators that merge several precisions.
         self.base_variant = None
+        # Precision used when picking the hardware scaling factor for the
+        # "vs Base" column. None means "same as the benchmarked io dtype";
+        # ops whose kernels compute in another precision (e.g. INT8 transport
+        # of FP8 weights) set this to that compute dtype.
+        self.scaling_dtype = None
 
         # Theoretical supported dtypes, metrics for the operation.
         # These are set by default.
@@ -400,10 +424,13 @@ class Benchmark:
             end = time.time()
             latency = (end - start) / n_rep * 1000
         elif Config.mode == consts.BenchMode.CUDAGRAPH:
+            acl_graph = device == "npu"
             latency = do_bench_cudagraph(
                 fn,
                 rep=Config.repetition,
-                return_mode="median",
+                replay_count=Config.repetition if acl_graph else None,
+                warmup_replay_count=Config.warm_up if acl_graph else 0,
+                return_mode="mean" if acl_graph else "median",
                 grad_to_none=xs if self.is_backward else None,
             )
         else:
@@ -542,14 +569,17 @@ class Benchmark:
                             # Both baseline (latency_ms) and metric.latency are in
                             # ms, so the raw ratio is dimensionless. Divide by this
                             # chip's scaling factor for the baseline's bottleneck
-                            # resource to normalize away the hardware peak gap;
-                            # missing factor -> keep the raw ratio.
+                            # resource (bandwidth for mem, compute peak for tensor
+                            # points, using the precision the kernels actually run
+                            # in when the op overrides scaling_dtype) to normalize
+                            # away the hardware peak gap; missing factor -> raw
+                            # ratio.
                             speedup = base_ms / metric.latency
                             factor = lookup_scaling_factor(
                                 Config.base_data,
                                 vendor_name,
                                 base_rec.get("bottle_neck_unit"),
-                                dtype,
+                                self.scaling_dtype or dtype,
                             )
                             if factor:
                                 speedup /= factor
