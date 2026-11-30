@@ -51,14 +51,14 @@ def fused_indexer_weight_scale(
     FP32 [T,H] tensor. Strided inputs are supported for inference forward.
     """
     if weights.ndim != 2:
-        raise ValueError("weights must have shape [tokens, heads]")
+        raise NotImplementedError("weights must have shape [tokens, heads]")
     tokens, heads = weights.shape
     if q_scale.shape != (tokens, heads, 1):
-        raise ValueError("q_scale must have shape [tokens, heads, 1]")
+        raise NotImplementedError("q_scale must have shape [tokens, heads, 1]")
     if weights.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise TypeError("weights must be FP16, BF16, or FP32")
+        raise NotImplementedError("weights must be FP16, BF16, or FP32")
     if q_scale.dtype != torch.float32:
-        raise TypeError("q_scale must be FP32")
+        raise NotImplementedError("q_scale must be FP32")
     if weights.device.type != device.name or q_scale.device != weights.device:
         raise ValueError("weights and q_scale must be on the same accelerator")
     if weights.requires_grad or q_scale.requires_grad:
