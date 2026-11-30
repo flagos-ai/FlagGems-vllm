@@ -110,7 +110,7 @@ hygon = [
     "vllm==0.32.0+flagos",
     "flash-attn==2.8.4+dtk2610.torch2130.2610211904.g0f1a5a",
     "lightop==0.6.0+dtk2610.torch2130.2611272129.g183d21",
-    "aiter==0.1.8+dtk2610.torch2130.2611282051.g2a1672",
+    "aiter==0.1.8",
     "pandas<3",  # AITER imports pandas with the QA image's NumPy 1.26.
     "flash-mla",
     "scikit-learn>=1.4,<2.0",
@@ -173,14 +173,15 @@ override-dependencies = [
 # The MUSA source install rebuilds and replaces the active vLLM checkout.
 # Use the SDK's 0.1.32 plugin wheel in the empty acceptance environment.
 no-build-package = ["vllm-musa"]
-no-build-isolation-package = ["deep-gemm", "flash-mla", "flash-mla-fp8", "vllm-metax", "vllm-sail"]
+no-build-isolation-package = ["aiter", "deep-gemm", "flash-mla", "flash-mla-fp8", "vllm-metax", "vllm-sail"]
 
 [tool.uv.extra-build-variables]
+aiter = { AITER_BUILD_MODE = "wheel" }
 # The BW1000 QA driver requires code object V5.
 flash-mla = { FLASH_MLA_OPT = "1", FLASH_MLA_CODE_OBJECT_VERSION = "5" }
 
 [tool.uv.sources]
-aiter = { index = "hygon", extra = "hygon" }
+aiter = { git = "https://github.com/HYGON-AI/aiter-das.git", rev = "2a167260f747fcbb17acc87471935c6e0cb93366", extra = "hygon" }
 lightop = { index = "hygon", extra = "hygon" }
 vllm-metax = { git = "https://github.com/MetaX-MACA/vLLM-metax.git", rev = "0962c8735ffe4795800030680311410848512b82", extra = "metax" }
 apex = { index = "metax", extra = "metax" }
