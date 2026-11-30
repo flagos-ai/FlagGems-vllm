@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import pytest
+import torch
 
 import flaggems_vllm
 from baseline.fused_save_compress_norm import (
@@ -50,6 +51,15 @@ class FusedSaveCompressNormBenchmark(base.Benchmark):
         super().__init__(OP_NAME, VLLM_REF, DTYPES, is_inplace=IS_INPLACE)
         self.set_gems(flaggems_vllm.fused_save_compress_norm)
         self.shape_desc = "num_tokens, num_reqs, block_nums, compress_ratio"
+
+    def get_latency(self, op, *args, **kwargs):
+        # The operator is in-place. Give each implementation an independent
+        # copy so baseline state updates cannot affect the FlagGems timing.
+        isolated_args = tuple(
+            value.clone() if isinstance(value, torch.Tensor) else value
+            for value in args
+        )
+        return super().get_latency(op, *isolated_args, **kwargs)
 
     def get_input_iter(self, dtype):
         for num_tokens, num_reqs, block_nums, compress_ratio in self.shapes:

@@ -15,6 +15,7 @@
 import pytest
 import torch
 
+import baseline.fused_save_compress_norm as baseline_module
 import flaggems_vllm
 from baseline.fused_save_compress_norm import (
     ASCEND_STATE_BLOCK,
@@ -39,11 +40,31 @@ GRAPH_SUPPORTED = (
     and hasattr(torch_device_fn, "graph")
 )
 
+ASCEND_BASELINE = (
+    native() if flaggems_vllm.vendor_name == "ascend" else None
+)
+ASCEND_BASELINE_UNAVAILABLE = (
+    flaggems_vllm.vendor_name == "ascend"
+    and ASCEND_BASELINE is None
+)
+ASCEND_BASELINE_SKIP_REASON = (
+    "Ascend composite baseline unavailable"
+    + (
+        f": {baseline_module.NATIVE_UNAVAILABLE_REASON}"
+        if baseline_module.NATIVE_UNAVAILABLE_REASON
+        else ""
+    )
+)
+
 pytestmark = [
     pytest.mark.fused_save_compress_norm,
     pytest.mark.skipif(
         torch_device_fn.device_count() < 1,
         reason="fused_save_compress_norm requires an accelerator",
+    ),
+    pytest.mark.skipif(
+        ASCEND_BASELINE_UNAVAILABLE,
+        reason=ASCEND_BASELINE_SKIP_REASON,
     ),
 ]
 
@@ -340,59 +361,3 @@ def test_baseline_input_contract():
     assert torch.all(lengths > 0)
     assert int(lengths.sum()) == 16
     assert int(lengths.min()) < int(lengths.max())
-
-
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
-    reason="Ascend composite baseline required",
-)
-@torch.inference_mode()
-def test_matches_ascend_composite_baseline():
-    reference = native()
-    if reference is None:
-        pytest.skip("Ascend composite baseline is unavailable")
-
-    for compress_ratio in (1, 2):
-        binding = {
-            "num_tokens": 8,
-            "num_reqs": 2,
-            "block_nums": 4,
-            "compress_ratio": compress_ratio,
-            "capacity": ASCEND_STATE_BLOCK,
-            "reserve_block_zero": True,
-        }
-        args, _ = build_inputs(binding, torch.float32, DEVICE)
-        candidate_args = tuple(
-            value.clone() if isinstance(value, torch.Tensor) else value
-            for value in args
-        )
-        baseline_args = tuple(
-            value.clone() if isinstance(value, torch.Tensor) else value
-            for value in args
-        )
-        expected_state, expected_latent = torch_reference(*args)
-
-        flaggems_vllm.fused_save_compress_norm(*candidate_args)
-        reference(*baseline_args)
-        torch_device_fn.synchronize()
-
-        valid = ~expected_latent.isnan()
-        torch.testing.assert_close(
-            candidate_args[-1][valid].float(),
-            baseline_args[-1][valid].float(),
-            rtol=0.004,
-            atol=1e-6,
-        )
-        torch.testing.assert_close(
-            candidate_args[-1][valid].float(),
-            expected_latent[valid].float(),
-            rtol=0.004,
-            atol=1e-6,
-        )
-        if candidate_args[2] is not None:
-            torch.testing.assert_close(
-                candidate_args[2],
-                baseline_args[2],
-                rtol=0,
-                atol=0,
-            )

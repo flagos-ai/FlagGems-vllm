@@ -362,8 +362,10 @@ def _can_use_ascend_reference(
     compress_ratio,
     latent_out,
 ):
-    if latent_out.device.type != "npu" or compress_ratio == 1:
-        return latent_out.device.type == "npu"
+    if not _is_ascend_backend() or latent_out.device.type != "npu":
+        return False
+    if compress_ratio == 1:
+        return True
     if state_cache is None or query_start_loc is None:
         return False
     if state_cache.shape[1:] != (ASCEND_STATE_BLOCK, 1024):
@@ -405,13 +407,17 @@ def torch_reference(
     used only for its shape, dtype and device; the supplied tensors are not
     modified.
     """
-    if use_ascend and _can_use_ascend_reference(
-        state_cache,
-        slot_mapping,
-        query_start_loc,
-        compress_ratio,
-        latent_out,
-    ):
+    if use_ascend and _is_ascend_backend():
+        if not _can_use_ascend_reference(
+            state_cache,
+            slot_mapping,
+            query_start_loc,
+            compress_ratio,
+            latent_out,
+        ):
+            raise RuntimeError(
+                "Ascend composite reference is not applicable to this input"
+            )
         return _ascend_reference(
             kv_score,
             positions,
