@@ -26,10 +26,14 @@ except ImportError:
     VLLM_AVAILABLE = False
     SM90_AVAILABLE = False
 
-from vllm.third_party.deep_gemm.utils.math import (
-    cast_back_from_fp4,
-    per_token_cast_to_fp4,
-)
+try:
+    from vllm.third_party.deep_gemm.utils.math import (
+        cast_back_from_fp4,
+        per_token_cast_to_fp4,
+    )
+except ImportError:
+    pass
+
 
 import flaggems_vllm
 from flaggems_vllm.ops.fp8_fp4_mqa_logits import fp8_fp4_mqa_logits
