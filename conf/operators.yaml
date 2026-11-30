@@ -359,6 +359,19 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_fwd_h
+  description: Ascend prepared KDA H stage with resident FP32 VK state and BF16 snapshots.
+  for:
+  - chunk_kda_fwd_h
+  labels:
+  - fused
+  - vLLM
+  - FLA
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 
@@ -1842,6 +1855,19 @@ ops:
   - MoE
   stages:
   - alpha: '5.5'
+- id: megapreattention
+  description: >-
+    BF16 tensor-parallel AllGather and gated QKV projection with Gemma
+    RMSNorm, interleaved MRoPE, and in-place paged KV insertion on PPU.
+  for:
+  - None
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: mhc_bwd
   description: 'The backward case for MHC (Manifold-Constrained Hyper-Connections).
 
@@ -1896,6 +1922,18 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: mhc_pre_norm_small
+  description: Ascend small-row GLM5Next FP32-projection mHC Pre with BF16-premix RMSNorm.
+  for:
+  - mhc_pre_norm_small
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 
