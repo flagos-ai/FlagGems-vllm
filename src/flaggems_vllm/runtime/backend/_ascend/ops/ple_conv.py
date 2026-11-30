@@ -14,10 +14,14 @@ and the kernel follows that.
 Tap selection uses dual-load + ``tl.where`` (MetaX style) so Ascend does not
 take a dynamic scalar branch on the dilation index. Prefill / spec writeback
 follows the Moore Threads split (linear writeback / small-batch
-``spec_shift``) once the window is contiguous. Ascend FlagTree 3.5.1 cannot
-yet stage the weight tile through ``tle.dsa`` for this op (no tensor
-``__setitem__``, ``extract_slice`` fails MLIR), so the baseline Triton path
-is used for all modes.
+``spec_shift``) once the window is contiguous. Small contiguous spec batches
+fuse the output and window shift into one launch. Long single-request
+prefill (K=4, dilation=3, contiguous window) uses an ACL elementwise path:
+FlagTree Triton dual-load gathers are much slower than ``cat(state, inputs)``
+slice taps on 910B4. FlagTree Ascend 3.5.1 cannot yet stage the weight tile
+through ``tle.dsa`` for this op (no tensor ``__setitem__``, ``extract_slice``
+fails MLIR), so decode / short prefill / multi-req keep the baseline Triton
+path.
 """
 
 from __future__ import annotations
@@ -215,6 +219,148 @@ def _ple_conv_kernel_baseline(
                 next_state,
                 mask=c_mask & state_ok,
             )
+
+
+@triton.jit
+def _ple_conv_spec_fused_kernel_baseline(
+    x_ptr,
+    state_ptr,
+    w_ptr,
+    residual_ptr,
+    outer_residual_ptr,
+    state_idx_ptr,
+    qsl_ptr,
+    num_acc_ptr,
+    token_idx_ptr,
+    has_token_map: tl.constexpr,
+    state_idx_stride,
+    state_bs,
+    C: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    DILATION: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    KERNEL_SIZE_SMEM: tl.constexpr,
+    SPEC_QUERY_LEN: tl.constexpr,
+    STATE_WIDTH: tl.constexpr,
+    STATE_WIDTH_P2: tl.constexpr,
+    NULL_STATE_ID: tl.constexpr,
+    FUSE_RESIDUAL: tl.constexpr,
+):
+    r = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c_offs < C
+
+    sid = tl.load(state_idx_ptr + r * state_idx_stride).to(tl.int64)
+    state_ok = sid != NULL_STATE_ID
+    sid_safe = tl.where(state_ok, sid, 0)
+    base_state = state_ptr + sid_safe * state_bs
+    q_start = tl.load(qsl_ptr + r)
+    q_end = tl.load(qsl_ptr + r + 1)
+    qlen = (q_end - q_start).to(tl.int32)
+    num_acc = tl.load(num_acc_ptr + r)
+    slot_off = tl.minimum(tl.maximum(num_acc - 1, 0), SPEC_QUERY_LEN - 1).to(tl.int32)
+    read_state = state_ok
+
+    for j in tl.static_range(0, SPEC_QUERY_LEN):
+        in_range = j < qlen
+        t = q_start + j
+        output_t = tl.load(
+            token_idx_ptr + t, mask=has_token_map & in_range, other=t
+        ).to(tl.int64)
+        out_ok = in_range
+        acc = tl.zeros([BLOCK_C], tl.float32)
+        for k in tl.static_range(0, KERNEL_SIZE):
+            h = j + DILATION * k
+            from_state = h <= STATE_LEN - 1
+            # j/k/dilation/state_len are constexpr, so this branch folds.
+            if from_state:
+                tap = tl.load(
+                    base_state + c_offs * STATE_WIDTH + (h + slot_off),
+                    mask=c_mask & read_state,
+                    other=0.0,
+                ).to(tl.float32)
+            else:
+                input_t = q_start + h - STATE_LEN
+                input_t = tl.load(
+                    token_idx_ptr + input_t,
+                    mask=has_token_map & out_ok,
+                    other=input_t,
+                ).to(tl.int64)
+                tap = tl.load(
+                    x_ptr + input_t * C + c_offs,
+                    mask=c_mask & out_ok,
+                    other=0.0,
+                ).to(tl.float32)
+            weight = tl.load(
+                w_ptr + c_offs * KERNEL_SIZE + k,
+                mask=c_mask,
+                other=0.0,
+            ).to(tl.float32)
+            acc += weight * tap
+        conv = acc.to(residual_ptr.dtype.element_ty).to(tl.float32)
+        y = conv * tl.sigmoid(conv)
+        conv_output = tl.where(out_ok, y, 0.0).to(residual_ptr.dtype.element_ty)
+        ple_output = conv_output
+        if FUSE_RESIDUAL:
+            residual = tl.load(
+                residual_ptr + output_t * C + c_offs,
+                mask=c_mask,
+                other=0.0,
+            )
+            ple_mid = (residual + conv_output).to(residual_ptr.dtype.element_ty)
+            tl.store(
+                residual_ptr + output_t * C + c_offs,
+                ple_mid,
+                mask=c_mask,
+            )
+            ple_mid = tl.load(
+                residual_ptr + output_t * C + c_offs,
+                mask=c_mask,
+                other=0.0,
+            )
+            outer_residual = tl.load(
+                outer_residual_ptr + output_t * C + c_offs,
+                mask=c_mask,
+                other=0.0,
+            )
+            ple_output = (outer_residual + ple_mid).to(residual_ptr.dtype.element_ty)
+        tl.store(
+            residual_ptr + output_t * C + c_offs,
+            ple_output,
+            mask=c_mask & out_ok,
+        )
+
+    w_offs = tl.arange(0, STATE_WIDTH_P2)
+    w_live = w_offs < STATE_WIDTH
+    do_write = w_offs < STATE_LEN + qlen - 1
+    m = 1 + w_offs
+    from_state = m <= STATE_LEN - 1
+    src_col = tl.minimum(slot_off + m, STATE_WIDTH - 1)
+    window = tl.load(
+        base_state + c_offs[:, None] * STATE_WIDTH + src_col[None, :],
+        mask=from_state[None, :] & state_ok & c_mask[:, None],
+        other=0.0,
+    )
+    input_t = q_start + m - STATE_LEN
+    input_t = tl.load(
+        token_idx_ptr + input_t,
+        mask=has_token_map & w_live & (~from_state) & do_write,
+        other=input_t,
+    ).to(tl.int64)
+    chunk = tl.load(
+        x_ptr + input_t[None, :] * C + c_offs[:, None],
+        mask=(~from_state & do_write)[None, :] & state_ok & c_mask[:, None],
+        other=0.0,
+    )
+    value = tl.where(from_state[None, :], window, chunk)
+    tl.debug_barrier()
+    tl.store(
+        base_state + c_offs[:, None] * STATE_WIDTH + w_offs[None, :],
+        value,
+        mask=w_live[None, :] & do_write[None, :] & state_ok & c_mask[:, None],
+    )
 
 
 @triton.jit
@@ -441,6 +587,57 @@ def _ple_conv_writeback_kernel(
         )
 
 
+def _ple_conv_prefill_torch_single(
+    inputs: torch.Tensor,
+    residual: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weights: torch.Tensor,
+    state_indices: torch.Tensor,
+    outer_residual: torch.Tensor | None,
+    has_initial_states: torch.Tensor | None,
+    *,
+    state_len: int,
+    dilation: int,
+) -> None:
+    """Single-request long prefill via ACL elementwise (K=4, dilation=3)."""
+    T, C = inputs.shape
+    # Slot 0 is the null id; gather through index 0 is safe under the alive mask.
+    sid = state_indices.to(dtype=torch.int64).clamp(min=0)
+    # state[sid] -> [1, C, L] then squeeze to [L, C] for token-major taps.
+    st = (
+        conv_state.index_select(0, sid)
+        .permute(0, 2, 1)
+        .contiguous()
+        .reshape(state_len, C)
+    )
+    if has_initial_states is not None:
+        st = st * has_initial_states.to(dtype=st.dtype).reshape(1, 1)
+    cat = torch.cat([st, inputs], dim=0)
+    acc = cat[0:T].to(torch.float32) * conv_weights[:, 0].to(torch.float32)
+    for k in range(1, 4):
+        acc = acc + cat[dilation * k : dilation * k + T].to(torch.float32) * (
+            conv_weights[:, k].to(torch.float32)
+        )
+    conv = acc.to(residual.dtype).to(torch.float32)
+    y = (conv * torch.sigmoid(conv)).to(residual.dtype)
+    alive = (state_indices != NULL_BLOCK_ID).to(dtype=residual.dtype).reshape(1, 1)
+    y = y * alive
+    if outer_residual is not None:
+        residual.copy_((residual + y).to(residual.dtype))
+        residual.copy_((outer_residual + residual).to(residual.dtype))
+    else:
+        residual.copy_(y)
+    # Null-safe writeback: index 0 may be the null id, so keep the previous
+    # row when the slot is dead instead of scraping it with zeros.
+    if T >= state_len:
+        new_state = inputs[T - state_len : T].transpose(0, 1).unsqueeze(0)
+        old_state = conv_state.index_select(0, sid)
+        alive3 = alive.reshape(1, 1, 1)
+        conv_state.index_copy_(
+            0, sid, torch.where(alive3 > 0, new_state, old_state)
+        )
+
+
 def ple_conv(
     inputs: torch.Tensor,
     residual: torch.Tensor,
@@ -466,6 +663,7 @@ def ple_conv(
     kernel_size_smem = max(triton.next_power_of_2(K), 16)
     state_len = (K - 1) * dilation
     state_width = state_len + kernel_spec_query_len - 1
+    state_width_p2 = max(triton.next_power_of_2(state_width), 16)
     if token_indices is not None:
         T = token_indices.numel()
     if conv_state.shape[1] != C or conv_state.shape[2] < state_width:
@@ -500,10 +698,13 @@ def ple_conv(
 
     # 910B4 tiles. Prefer fewer, wider channel blocks: FlagTree launch
     # overhead dominates when the grid is large. Ascend also caps the
-    # product of grid dims at 65535 (T=1024 needs BLOCK_C >= 256).
+    # product of grid dims at 65535 (T=1024 needs BLOCK_C >= 256 without
+    # BLOCK_T). Long prefill uses BLOCK_T to cut the token grid.
     if mode == "decode":
+        # One wide channel tile keeps the tiny [1, 512] grid at 1 program;
+        # [64, 2048] still wants a few channel blocks for AI-core occupancy.
         if C <= 512:
-            block_c, num_warps = 256, 1
+            block_c, num_warps = 512, 1
         else:
             block_c, num_warps = 512, 2
     elif mode == "spec":
@@ -521,14 +722,76 @@ def ple_conv(
         and num_reqs == 1
         and state_len <= T < 128
     )
-    # FlagTree Ascend 3.5.1 cannot yet stage the weight tile through
-    # tle.dsa (no tensor __setitem__, extract_slice fails MLIR), so the
-    # baseline Triton path is used for all modes. Revisit when UB staging
-    # for [BLOCK_C, K] tiles is supported.
-    main_kernel = _ple_conv_kernel_baseline
-
     dummy = inputs
-    main_kernel[(T, triton.cdiv(C, block_c))](
+    fuse_spec = (
+        mode == "spec"
+        and contiguous_window
+        and num_reqs <= 16
+        and kernel_spec_query_len <= 8
+        and token_indices is None
+        and T == num_reqs * kernel_spec_query_len
+    )
+    if fuse_spec:
+        _ple_conv_spec_fused_kernel_baseline[(num_reqs, triton.cdiv(C, block_c))](
+            inputs,
+            conv_state,
+            conv_weights,
+            residual,
+            outer_residual if outer_residual is not None else dummy,
+            state_indices,
+            query_start_loc,
+            num_accepted_tokens,
+            token_indices if token_indices is not None else state_indices,
+            token_indices is not None,
+            state_idx_stride,
+            state_bs,
+            C=C,
+            BLOCK_C=block_c,
+            STATE_LEN=state_len,
+            DILATION=dilation,
+            KERNEL_SIZE=K,
+            KERNEL_SIZE_SMEM=kernel_size_smem,
+            SPEC_QUERY_LEN=kernel_spec_query_len,
+            STATE_WIDTH=state_width,
+            STATE_WIDTH_P2=state_width_p2,
+            NULL_STATE_ID=NULL_BLOCK_ID,
+            FUSE_RESIDUAL=outer_residual is not None,
+            num_warps=num_warps,
+        )
+        return
+
+    # Long single-request prefill: FlagTree Triton dual-load gathers are an
+    # order of magnitude slower than ACL elementwise on 910B4, so the whole
+    # request runs through a slice-based torch path (cat(state, inputs) +
+    # dilated taps + SiLU) and a null-safe window writeback.
+    torch_prefill = (
+        mode == "prefill"
+        and T >= 128
+        and num_reqs == 1
+        and token_indices is None
+        and query_start_loc is not None
+        and contiguous_window
+        and K == 4
+        and dilation == 3
+    )
+    if torch_prefill:
+        _ple_conv_prefill_torch_single(
+            inputs,
+            residual,
+            conv_state,
+            conv_weights,
+            state_indices,
+            outer_residual,
+            has_initial_states,
+            state_len=state_len,
+            dilation=dilation,
+        )
+        return
+
+    if mode == "prefill" and T >= 128:
+        while T * triton.cdiv(C, block_c) > 65535 and block_c < C:
+            block_c = min(block_c * 2, C)
+    _ple_conv_kernel_baseline[(T, triton.cdiv(C, block_c))](
         inputs,
         conv_state,
         conv_weights,
@@ -560,10 +823,11 @@ def ple_conv(
         WRITE_TAIL=write_tail,
         num_warps=num_warps,
     )
+
     if mode != "decode" and not write_tail:
         if contiguous_window and mode == "prefill" and num_reqs == 1 and T >= state_len:
             _ple_conv_writeback_linear_kernel[
-                (num_reqs, triton.cdiv(C * state_width, 128))
+                (num_reqs, triton.cdiv(C * state_width, 256))
             ](
                 inputs,
                 conv_state,
@@ -578,7 +842,7 @@ def ple_conv(
                 state_bs,
                 state_bs,
                 C=C,
-                BLOCK=128,
+                BLOCK=256,
                 STATE_LEN=state_len,
                 SPEC_QUERY_LEN=kernel_spec_query_len,
                 STATE_WIDTH=state_width,
@@ -589,7 +853,7 @@ def ple_conv(
                 num_warps=4,
             )
         elif contiguous_window and mode == "spec" and num_reqs <= 16:
-            _ple_conv_spec_shift_kernel[(num_reqs, triton.cdiv(C, 128))](
+            _ple_conv_spec_shift_kernel[(num_reqs, triton.cdiv(C, 256))](
                 inputs,
                 conv_state,
                 state_indices,
@@ -600,7 +864,7 @@ def ple_conv(
                 state_idx_stride,
                 state_bs,
                 C=C,
-                BLOCK=128,
+                BLOCK=256,
                 STATE_LEN=state_len,
                 SPEC_QUERY_LEN=kernel_spec_query_len,
                 STATE_WIDTH=state_width,
@@ -610,7 +874,7 @@ def ple_conv(
         elif contiguous_window and mode == "spec":
             read_state = conv_state.clone()
             _ple_conv_writeback_linear_kernel[
-                (num_reqs, triton.cdiv(C * state_width, 128))
+                (num_reqs, triton.cdiv(C * state_width, 256))
             ](
                 inputs,
                 read_state,
@@ -625,7 +889,7 @@ def ple_conv(
                 read_state.stride(0),
                 state_bs,
                 C=C,
-                BLOCK=128,
+                BLOCK=256,
                 STATE_LEN=state_len,
                 SPEC_QUERY_LEN=kernel_spec_query_len,
                 STATE_WIDTH=state_width,
