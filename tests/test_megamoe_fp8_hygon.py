@@ -50,7 +50,7 @@ def _outputs(hidden, ids, weights):
         torch.empty_like(hidden, dtype=torch.float8_e4m3fn),
         torch.empty(hidden.shape[0], dtype=torch.float32, device=hidden.device),
         torch.empty_like(ids),
-        torch.empty_like(ids),
+        torch.empty_like(ids, dtype=torch.int32),
         torch.empty_like(weights),
     )
 
@@ -82,7 +82,7 @@ def _check(inputs, outputs, placement):
         expected_ids = torch.where(ids >= 0, placement[ids.clamp_min(0)], ids)
     torch.testing.assert_close(remapped_ids, expected_ids, rtol=0, atol=0)
     torch.testing.assert_close(
-        active_ids, torch.where(weights != 0, expected_ids, -1), rtol=0, atol=0
+        active_ids, torch.where(weights != 0, expected_ids, -1).int(), rtol=0, atol=0
     )
     torch.testing.assert_close(route_weights, weights, rtol=0, atol=0)
 

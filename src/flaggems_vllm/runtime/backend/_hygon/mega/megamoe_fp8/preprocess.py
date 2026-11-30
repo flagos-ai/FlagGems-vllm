@@ -95,8 +95,9 @@ def prepare_hidden(
     """Prepare one positive-size bucket on the current gfx938 stream.
 
     The caller owns contiguous buffers for BF16 [T,5120] input, E4M3FN
-    [T,5120] output, FP32 [T] scales, INT64 [T,6] IDs and FP32 [T,6]
-    weights. placement, when supplied, maps 384 logical expert IDs to physical
+    [T,5120] output, FP32 [T] scales, INT64 [T,6] input and remapped IDs,
+    INT32 [T,6] active IDs for the fused kernel, and FP32 [T,6] weights.
+    placement, when supplied, maps 384 logical expert IDs to physical
     experts; the caller arranges the weights in that order. A device epoch and
     sticky synchronization status are both INT32 single-element tensors.
     """

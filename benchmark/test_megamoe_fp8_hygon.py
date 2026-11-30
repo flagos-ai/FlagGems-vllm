@@ -63,7 +63,7 @@ class HygonFP8InputPreparationBenchmark(base.Benchmark):
                 torch.empty_like(hidden, dtype=torch.float8_e4m3fn),
                 torch.empty(rows, dtype=torch.float32, device=self.device),
                 torch.empty_like(ids),
-                torch.empty_like(ids),
+                torch.empty_like(ids, dtype=torch.int32),
                 torch.empty_like(weights),
             )
 
