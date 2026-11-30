@@ -1858,7 +1858,7 @@ ops:
 - id: megapreattention
   description: >-
     BF16 tensor-parallel AllGather and gated QKV projection with Gemma
-    RMSNorm, interleaved MRoPE, and in-place paged KV insertion on PPU.
+    RMSNorm, interleaved MRoPE, and in-place paged KV insertion on PPU and MUSA.
   for:
   - None
   labels:

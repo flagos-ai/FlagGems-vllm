@@ -53,6 +53,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
+from flaggems_vllm.runtime.backend._mthreads.ops.megapreattention import (
+    megapreattention,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
@@ -97,6 +100,7 @@ __all__ = [
     "grouped_topk",
     "hc_combine",
     "inplace_fused_experts",
+    "megapreattention",
     "mhc_pre_broadcast",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
