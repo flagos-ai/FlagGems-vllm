@@ -29,7 +29,7 @@ from flaggems_vllm.utils import libentry
 # The ring and raw rows a ratio-2 request program pools are not adjacent, so
 # reading them as one tile means joining two pointers. ROCm's Triton fails to
 # legalize `tt.join` on pointers, so there the two rows are loaded separately.
-_JOIN_ROW_PTRS = device.vendor_name != "amd"
+_JOIN_ROW_PTRS = device.vendor_name not in ("amd", "hygon")
 try:
     _LAUNCH_PDL_SUPPORTED = (
         "launch_pdl"
