@@ -2179,3 +2179,244 @@ lora_shrink_reduce:
   - META: {BLOCK_M: 16, BLOCK_R: 32}
     num_warps: 4
     num_stages: 1
+
+mamba2_bmm_chunk_fwd:
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 32
+    num_warps: 4
+    num_stages: 4
+  - META:
+      BLOCK_SIZE_M: 32
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 2
+    num_stages: 5
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 2
+    num_stages: 4
+
+mamba2_chunk_cumsum_fwd:
+  - META:
+      BLOCK_SIZE_H: 4
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_SIZE_H: 16
+    num_warps: 4
+    num_stages: 3
+
+mamba2_chunk_state_fwd:
+  - META:
+      BLOCK_SIZE_M: 32
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 64
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 2
+    num_stages: 4
+
+mamba2_state_passing_fwd:
+  - META:
+      BLOCK_SIZE: 128
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 4
+    num_stages: 3
+
+mamba2_chunk_scan_fwd:
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_SIZE_M: 32
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 2
+    num_stages: 4
+
+mamba2_conv:
+  - META:
+      BLOCK_T: 32
+      BLOCK_D: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 32
+      BLOCK_D: 64
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 64
+      BLOCK_D: 32
+    num_warps: 4
+    num_stages: 1
+
+mamba2_decode:
+  - META:
+      BLOCK_P: 16
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_P: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_P: 32
+    num_warps: 8
+    num_stages: 1
+
+mamba2_state_copy:
+  - META:
+      BLOCK: 256
+    num_warps: 4
+    num_stages: 1
+
+mamba2_conv_update:
+  - META:
+      BLOCK_D: 64
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_D: 128
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_D: 256
+    num_warps: 8
+    num_stages: 1
+
+mamba2_large_chunk_scan:
+  - META:
+      BLOCK_T: 16
+      BLOCK_P: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 32
+      BLOCK_P: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 16
+      BLOCK_P: 64
+    num_warps: 4
+    num_stages: 1
+
+# Bounded state/time reductions for large Mamba2 parameters.
+
+mamba2_tiled_chunk_scan:
+  - META:
+      BLOCK_T: 16
+      BLOCK_P: 32
+      BLOCK_N: 128
+      BLOCK_K: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 32
+      BLOCK_P: 32
+      BLOCK_N: 128
+      BLOCK_K: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 32
+      BLOCK_P: 64
+      BLOCK_N: 64
+      BLOCK_K: 64
+    num_warps: 4
+    num_stages: 1
+
+mamba2_decode_reduce:
+  - META:
+      BLOCK: 64
+      BLOCK_SPLITS: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK: 128
+      BLOCK_SPLITS: 32
+    num_warps: 4
+    num_stages: 1
+
+moe_permute_plan:
+  - META: {}
+    num_warps: 4
+  - META: {}
+    num_warps: 8
+
+moe_permute_maps:
+  - META: {B: 256}
+    num_warps: 4
+  - META: {B: 512}
+    num_warps: 4
+
+moe_permute_copy:
+  - META: {B: 512}
+    num_warps: 4
+  - META: {B: 1024}
+    num_warps: 4
+  - META: {B: 2048}
+    num_warps: 4
+
+moe_permute_fused:
+  - META: {}
+    num_warps: 4
+  - META: {}
+    num_warps: 8
+
+moe_permute_sparse_copy:
+  - META: {B: 1024, CTAS: 256}
+    num_warps: 4
+  - META: {B: 2048, CTAS: 256}
+    num_warps: 4
+  - META: {B: 4096, CTAS: 256}
+    num_warps: 4
+  - META: {B: 2048, CTAS: 512}
+    num_warps: 4
+
+moe_unpermute:
+  - META: {B: 256}
+    num_warps: 4
+  - META: {B: 512}
+    num_warps: 4
+  - META: {B: 1024}
+    num_warps: 4
+  - META: {B: 2048}
+    num_warps: 4
+
+quantize_and_insert_k_cache:
+  - META: {}
+    num_warps: 4
+  - META: {}
+    num_warps: 8
