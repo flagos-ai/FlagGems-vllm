@@ -289,6 +289,12 @@ class Benchmark:
                                 "shape_desc", self.DEFAULT_SHAPE_DESC
                             )
                             break
+                        if "DEFAULT_SHAPES" in cls.__dict__:
+                            # Preserve subclass-specific default shapes instead
+                            # of falling through to generic Benchmark entries.
+                            self.shapes = self.DEFAULT_SHAPES
+                            self.shape_desc = self.DEFAULT_SHAPE_DESC
+                            break
                     else:
                         self.shapes = self.DEFAULT_SHAPES
 
