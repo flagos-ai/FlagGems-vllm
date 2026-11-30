@@ -244,7 +244,6 @@ class GroupedTopKBenchmark(base.Benchmark):
 
 
 @pytest.mark.grouped_topk
-@pytest.mark.op_timeout(60)
 @pytest.mark.skipif(
     USE_AITER, reason="scoring_func == 0 is not supported by moe_fused_gate in aiter"
 )

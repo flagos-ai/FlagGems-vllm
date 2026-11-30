@@ -143,7 +143,7 @@ def pytest_configure(config):
     # Register op_timeout marker for per-operator timeout control
     config.addinivalue_line(
         "markers",
-        "op_timeout(seconds): specify timeout in seconds for this operator test"
+        "op_timeout(seconds): specify timeout in seconds for this operator test",
     )
 
     REGISTERED_MARKS = {
