@@ -130,13 +130,6 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
 )
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_block_matmul
-from flaggems_vllm.utils import triton_version_utils
-
-# A missing optional TLE extension must not disable the independent INT8 ops.
-if triton_version_utils.has_triton_tle():
-    from flaggems_vllm.runtime.backend._metax.ops.persistent_topk import persistent_topk
-else:
-    from flaggems_vllm.ops.persistent_topk import persistent_topk
 
 from flaggems_vllm.runtime.backend._metax.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
@@ -196,7 +189,6 @@ __all__ = [
     "moe_unpermute",
     "per_token_group_quant_fp8",
     "per_token_quant_int8",
-    "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
     "qsa_prepare",

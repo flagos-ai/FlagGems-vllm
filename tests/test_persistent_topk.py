@@ -20,6 +20,7 @@ import triton.language as tl
 
 import flaggems_vllm
 
+from . import accuracy_utils as utils
 from . import conftest as cfg
 
 # Bind the top-level entry: on vendor backends with a specialized
@@ -190,6 +191,7 @@ def _gems_decode(logits, seq_lens, top_k, max_seq_len=None):
 @torch.inference_mode()
 @_needs_histogram
 def test_persistent_topk_cross_agreement(num_rows, seq_len, max_seq_len, data_type):
+    utils.init_seed(42)
     if seq_len <= BASELINE_BROKEN_MAX_SEQ:
         pytest.skip("vllm-metax baseline decode path broken on MetaX (seq_len<=8192)")
     seq_lens = [seq_len] * num_rows
@@ -209,6 +211,7 @@ def test_persistent_topk_cross_agreement(num_rows, seq_len, max_seq_len, data_ty
 @torch.inference_mode()
 @_needs_histogram
 def test_persistent_topk_vs_torch(num_rows, seq_len, max_seq_len, data_type):
+    utils.init_seed(43)
     seq_lens = [seq_len] * num_rows
     logits = _padded_logits(num_rows, seq_len, data_type)
 
@@ -253,6 +256,7 @@ def _make_hetero_logits(lengths_list):
 @torch.inference_mode()
 @_needs_histogram
 def test_persistent_topk_heterogeneous(max_seq_len, lengths_list, case_id):
+    utils.init_seed(44)
     logits, lengths = _make_hetero_logits(lengths_list)
     num_rows = len(lengths_list)
 
@@ -279,6 +283,7 @@ def test_persistent_topk_heterogeneous(max_seq_len, lengths_list, case_id):
 @torch.inference_mode()
 @_needs_histogram
 def test_persistent_topk_k_values(k, lengths_list, max_seq_len):
+    utils.init_seed(45)
     logits, lengths = _make_hetero_logits(lengths_list)
     num_rows = len(lengths_list)
 
@@ -297,6 +302,7 @@ def test_persistent_topk_k_values(k, lengths_list, max_seq_len):
 @torch.inference_mode()
 @_needs_histogram
 def test_persistent_topk_mtp():
+    utils.init_seed(46)
     next_n = 2
     lengths_2d = torch.tensor([[32773, 32774]], dtype=torch.int32, device=device)
     seq_lens = lengths_2d.reshape(-1)
@@ -335,6 +341,7 @@ BOUNDARY_CASES = [
 @torch.inference_mode()
 @_needs_histogram
 def test_persistent_topk_boundary(lengths_list, max_seq_len, case_id):
+    utils.init_seed(47)
     logits, lengths = _make_hetero_logits(lengths_list)
     num_rows = len(lengths_list)
 
@@ -412,6 +419,7 @@ DATA_DIST_CASES = [
 @torch.inference_mode()
 @_needs_histogram
 def test_persistent_topk_data_distributions(lengths_list, dist):
+    utils.init_seed(48)
     logits, lengths = _make_hetero_logits_dist(lengths_list, dist)
     num_rows = len(lengths_list)
 
