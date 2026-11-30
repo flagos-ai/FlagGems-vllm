@@ -2139,6 +2139,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: paged_kv_block_gather
+  description: Gather paged KV blocks into contiguous sequence-major storage.
+  for:
+  - vllm attention paged KV block tables
+  labels:
+  - fused
+  - attention
+  kind:
+  - Attention
+  stages:
+  - beta: '3.0'
 - id: paged_scatter_triton
   description: 'Scatters token rows into paged caches by slot index in a single kernel,
 
