@@ -162,6 +162,12 @@ exclude-dependencies = [
     "transformers", "tokenizers", "starlette", "xgrammar",
     "torch_musa",
 ]
+# vllm_sail pins apache-tvm-ffi==0.1.9, while xgrammar 0.2.8+flagos
+# needs the extra_lib_paths argument added in apache-tvm-ffi 0.1.11.
+override-dependencies = [
+    "apache-tvm-ffi>=0.1.11,<0.2",
+]
+
 # The MUSA source install rebuilds and replaces the active vLLM checkout.
 # Use the SDK's 0.1.32 plugin wheel in the empty acceptance environment.
 no-build-package = ["vllm-musa"]
