@@ -8,18 +8,39 @@ input rows produce queries; only actual tokens with nonnegative slots
 write K/V or index K directly into their independent paged caches.
 """
 
+import logging
 from functools import lru_cache
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
-from triton.experimental.tle.language.dsa import tile_store
 
-try:
-    from triton.language.extra.cann.extension import extract_slice, insert_slice
-except ImportError:
-    from triton.language import extract_slice, insert_slice
+from flaggems_vllm.ops.minimax_qknorm_rope_cache import _validate_minimax_inputs
+from flaggems_vllm.utils import HAS_TLE, has_triton_tle_attrs
+
+logger = logging.getLogger(__name__)
+_HAS_MINIMAX_TLE = HAS_TLE and has_triton_tle_attrs(
+    (
+        "dsa.tile_store",
+        "dsa.tile_alloc",
+        "dsa.to_buffer",
+        "dsa.tile_to_tensor",
+        "dsa.ascend.UB",
+        "load",
+        "make_gather_scatter_view",
+    )
+)
+if _HAS_MINIMAX_TLE:
+    import triton.experimental.tle.language as tle
+    from triton.experimental.tle.language.dsa import tile_store
+
+    try:
+        from triton.language.extra.cann.extension import extract_slice, insert_slice
+    except ImportError:
+        try:
+            from triton.language import extract_slice, insert_slice
+        except ImportError:
+            _HAS_MINIMAX_TLE = False
 
 
 @lru_cache(None)
@@ -246,90 +267,31 @@ def minimax_qknorm_rope_cache(
     Head dimensions must match (the MiniMax-M3 128-wide main/index heads).
     The caller owns cache lifetime and orders cache readers after this call.
     """
-    if (
-        (num_q_heads not in (8, 16) or num_kv_heads != 1 or num_index_heads != 1)
-        or packed.dtype != torch.bfloat16
-        or any(
-            t.dtype != torch.bfloat16 or not t.is_contiguous()
-            for t in (key_cache, value_cache, index_cache)
-        )
-    ):
+    logger.debug("GEMS_ASCEND MINIMAX_QKNORM_ROPE_CACHE")
+    if not _HAS_MINIMAX_TLE:
         raise NotImplementedError(
-            "Ascend MiniMax requires BF16 input/cache and Q8 or Q16, KV1, index-Q1"
+            "Ascend MiniMax requires FlagTree TLE tile and slice operations"
         )
-    weights = (q_weight, k_weight, index_q_weight, index_k_weight)
-    slots = (slot_mapping, index_slot_mapping)
-    inputs = (
-        *weights,
-        *slots,
-        positions,
+    index_packed, index_offset = _validate_minimax_inputs(
+        packed,
         cos_sin_cache,
+        positions,
+        q_weight,
+        k_weight,
+        index_q_weight,
+        index_k_weight,
         key_cache,
         value_cache,
         index_cache,
+        slot_mapping,
+        index_slot_mapping,
+        num_actual_tokens,
+        num_q_heads,
+        num_kv_heads,
+        num_index_heads,
+        index_packed,
     )
-    if index_packed is not None:
-        inputs = (*inputs, index_packed)
-    if any(t.device != packed.device for t in inputs):
-        raise ValueError("all inputs and caches must be on the packed input device")
-    if packed.requires_grad or any(t.requires_grad for t in inputs):
-        raise NotImplementedError("Ascend MiniMax cache insertion is inference-only")
     head_dim, rotary_dim = 128, 64
-    if any(w.shape != (head_dim,) or not w.is_contiguous() for w in weights):
-        raise ValueError("expected four contiguous D128 weight vectors")
-    if any(w.dtype not in (torch.bfloat16, torch.float32) for w in weights):
-        raise NotImplementedError("weights must be BF16 or FP32")
-    if (
-        cos_sin_cache.ndim != 2
-        or cos_sin_cache.shape[1] != rotary_dim
-        or cos_sin_cache.stride(1) != 1
-        or cos_sin_cache.dtype != packed.dtype
-    ):
-        raise ValueError(
-            "expected a BF16 [P,64] cos/sin table with contiguous last dimension"
-        )
-    if packed.ndim != 2 or packed.stride(1) != 1:
-        raise ValueError("expected a packed matrix with contiguous last dimension")
-    main_width = (num_q_heads + 2 * num_kv_heads) * head_dim
-    index_width = (num_index_heads + 1) * head_dim
-    if index_packed is None:
-        if packed.shape[1] != main_width + index_width:
-            raise ValueError("packed width must include the main and index projections")
-        index_packed, index_offset = packed, main_width
-    else:
-        if (
-            packed.shape[1] != main_width
-            or index_packed.shape != (packed.shape[0], index_width)
-            or index_packed.stride(1) != 1
-            or index_packed.dtype != packed.dtype
-        ):
-            raise ValueError("invalid separate main/index projections")
-        index_offset = 0
-    if (
-        key_cache.ndim != 4
-        or key_cache.shape != value_cache.shape
-        or key_cache.shape[2:] != (num_kv_heads, head_dim)
-        or index_cache.ndim != 3
-        or index_cache.shape[-1] != head_dim
-        or min(key_cache.shape[:2] + index_cache.shape[:2]) < 1
-    ):
-        raise ValueError("expected positive-capacity paged K/V and index-K caches")
-    if not 0 <= num_actual_tokens <= packed.shape[0]:
-        raise ValueError(
-            "num_actual_tokens must be between zero and the packed row count"
-        )
-    if any(
-        s.ndim != 1
-        or s.dtype != torch.int64
-        or not s.is_contiguous()
-        or s.numel() < num_actual_tokens
-        for s in slots
-    ):
-        raise ValueError(
-            "slot mappings must be contiguous int64 vectors covering all actual tokens"
-        )
-    if positions.shape != (packed.shape[0],) or positions.dtype != torch.int64:
-        raise ValueError("positions must be an int64 vector covering all input rows")
     num_tokens = packed.shape[0]
     query = torch.empty(
         (num_tokens, num_q_heads * head_dim), device=packed.device, dtype=packed.dtype
