@@ -29,6 +29,7 @@ from flaggems_vllm.ops.bf16_paged_mqa_logits import bf16_paged_mqa_logits
 from flaggems_vllm.ops.bincount import bincount
 from flaggems_vllm.ops.cast_sigmoid import cast_sigmoid
 from flaggems_vllm.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
+from flaggems_vllm.ops.chunk_kda_fwd_h import chunk_kda_fwd_h
 from flaggems_vllm.ops.concat_and_cache_mla import concat_and_cache_mla
 from flaggems_vllm.ops.concat_mla_q import concat_mla_q
 from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
@@ -212,6 +213,7 @@ from flaggems_vllm.ops.mul import mul, mul_
 from flaggems_vllm.ops.mv import mv
 from flaggems_vllm.ops.outer import outer
 from flaggems_vllm.ops.pack_seq import pack_seq_triton
+from flaggems_vllm.ops.paged_kv_block_gather import paged_kv_block_gather
 from flaggems_vllm.ops.FLA import (
     parallel_nsa,
     parallel_nsa_compression,
@@ -304,6 +306,7 @@ from flaggems_vllm.ops.kpool import (
     kpool_seed_tail_cache,
 )
 from flaggems_vllm.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.ops.mhc_pre_norm_small import mhc_pre_norm_small
 from flaggems_vllm.ops.mhc_with_norm import (
     mhc_fused_post_pre_with_norm,
     mhc_pre_with_norm,
@@ -339,6 +342,7 @@ __all__ = [
     "chunk_gated_delta_rule",
     "chunk_gated_delta_rule_fwd",
     "chunk_kda",
+    "chunk_kda_fwd_h",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_scaled_dot_kkt_fwd",
     "chunk_kda_with_fused_gate",
@@ -444,6 +448,7 @@ __all__ = [
     "mhc_post",
     "mhc_pre",
     "mhc_pre_broadcast",
+    "mhc_pre_norm_small",
     "mhc_pre_with_norm",
     "mhc_rms_norm",
     "mhc_shifted_post_pre",
@@ -465,6 +470,7 @@ __all__ = [
     "pad_attention_heads",
     "pad_indexer_heads",
     "pad_trailing_draft_slots",
+    "paged_kv_block_gather",
     "paged_mqa_logits",
     "parallel_nsa",
     "parallel_nsa_compression",
