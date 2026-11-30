@@ -749,41 +749,10 @@ def test_export_and_vendor_dispatch():
     assert "cooperative_topk" in flaggems_vllm.ops.__all__
     assert callable(flaggems_vllm.ops.cooperative_topk)
     assert callable(flaggems_vllm.cooperative_topk)
-    if flaggems_vllm.vendor_name == "hygon":
-        from flaggems_vllm.runtime.backend._hygon.ops.cooperative_topk import (
-            cooperative_topk as hygon_cooperative_topk,
-        )
-
-        assert flaggems_vllm.cooperative_topk is hygon_cooperative_topk
-    elif flaggems_vllm.vendor_name == "thead":
-        from flaggems_vllm.runtime.backend._thead.ops.cooperative_topk import (
-            cooperative_topk as thead_cooperative_topk,
-        )
-
-        assert flaggems_vllm.cooperative_topk is thead_cooperative_topk
-    elif flaggems_vllm.vendor_name == "ascend":
-        from flaggems_vllm.runtime.backend._ascend.ops.cooperative_topk import (
-            cooperative_topk as ascend_cooperative_topk,
-        )
-
-        assert flaggems_vllm.cooperative_topk is ascend_cooperative_topk
-    elif flaggems_vllm.vendor_name == "iluvatar":
-        from flaggems_vllm.runtime.backend._iluvatar.ops.cooperative_topk import (
-            cooperative_topk as iluvatar_cooperative_topk,
-        )
-
-        assert flaggems_vllm.cooperative_topk is iluvatar_cooperative_topk
-    elif flaggems_vllm.vendor_name == "metax":
-        from flaggems_vllm.runtime.backend._metax.ops.cooperative_topk import (
-            cooperative_topk as metax_cooperative_topk,
-        )
-
-        assert flaggems_vllm.cooperative_topk is metax_cooperative_topk
-    elif flaggems_vllm.vendor_name == "mthreads":
-        from flaggems_vllm.runtime.backend._mthreads.ops.cooperative_topk import (
-            cooperative_topk as mthreads_cooperative_topk,
-        )
-
-        assert flaggems_vllm.cooperative_topk is mthreads_cooperative_topk
+    vendor = flaggems_vllm.vendor_name
+    if vendor in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "thead"}:
+        vendor_ops = dict(flaggems_vllm.runtime.backend.get_ops(vendor))
+        assert flaggems_vllm.cooperative_topk is vendor_ops["cooperative_topk"]
+        assert flaggems_vllm.cooperative_topk is not flaggems_vllm.ops.cooperative_topk
     else:
         assert flaggems_vllm.ops.cooperative_topk is flaggems_vllm.cooperative_topk
