@@ -124,6 +124,9 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-$OMP_NUM_THREADS}"
 # Do not let inherited pytest filters shorten the full correctness matrix.
 export PYTEST_ADDOPTS=
+# Keep kernels built for these explicit 910B grids separate from binaries
+# compiled with the vLLM plugin's automatic block mapping.
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${TRITON_HOME:-$HOME}/.triton/cache}/flaggems_vllm_910b_explicit_grid"
 
 run_dir="$repo_dir/logs/ascend_four_ops_$(TZ=Asia/Shanghai date +%Y%m%d_%H%M%S)_$$"
 mkdir -p -- "$run_dir" || exit 1
@@ -187,6 +190,21 @@ print(f"Device: {name} | PyTorch {torch.__version__} | "
 PY
 }
 
+run_ascend_pytest() {
+    "$python_bin" - "$@" <<'PY'
+import os
+import sys
+
+import pytest
+import flaggems_vllm  # Load the vLLM/FlagGems plugins before setting the launch mode.
+
+# Importing flag_gems can turn on automatic block mapping process-wide.
+# The four-op 910B reference run uses the kernels' own grid mapping.
+os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
+sys.exit(pytest.main(sys.argv[1:]))
+PY
+}
+
 run_all() {
     local result=0 op
     printf 'Repository: %s\nResults: %s\nPerformance level: %s\n' \
@@ -204,11 +222,11 @@ run_all() {
         if [[ "$op" != mamba_mixer2 ]]; then
             accuracy_args+=(--record json --output "$run_dir/correctness_$op.json")
         fi
-        if ! run_step "correctness_$op" "$python_bin" -m pytest "${accuracy_args[@]}"; then
+        if ! run_step "correctness_$op" run_ascend_pytest "${accuracy_args[@]}"; then
             result=1
         fi
 
-        if run_step "performance_$op" "$python_bin" -m pytest \
+        if run_step "performance_$op" run_ascend_pytest \
             -o addopts= -q "benchmark/test_$op.py" \
             --mode kernel --level "$level" --warmup 10 --iter 50 \
             --base-data "$base_data" --record json \

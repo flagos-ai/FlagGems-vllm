@@ -14,8 +14,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cann import extension as al
 
-from flaggems_vllm.ops.moe_unpermute import _unpermute
-from flaggems_vllm.ops.moe_unpermute import moe_unpermute as _general_unpermute
+from flaggems_vllm.ops.moe_unpermute import _moe_unpermute, _unpermute
 
 
 @triton.jit
@@ -1781,7 +1780,7 @@ def moe_unpermute(
         expert_first_token_offset,
     ):
         return
-    _general_unpermute(
+    _moe_unpermute(
         out,
         permuted_hidden_states,
         topk_weights,

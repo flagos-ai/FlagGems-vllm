@@ -1125,6 +1125,8 @@ def _moe_permute(
 
 
 if _IS_ASCEND:
-    from flaggems_vllm.runtime.backend._ascend.ops.moe_permute import moe_permute
+    from flaggems_vllm.runtime.backend._ascend.ops import moe_permute as _ascend_permute
+
+    moe_permute = _ascend_permute.moe_permute
 else:
     moe_permute = _moe_permute

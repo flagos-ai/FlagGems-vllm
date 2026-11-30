@@ -17,11 +17,11 @@ from flaggems_vllm.ops.moe_permute import (
     _dense,
     _fused,
     _maps,
+    _moe_permute,
     _reserve_native_fields,
     _route,
     _scan,
 )
-from flaggems_vllm.ops.moe_permute import moe_permute as _general_permute
 
 _fused_kernel = _fused.jit_function
 _maps_kernel = _maps.jit_function
@@ -1329,7 +1329,7 @@ def _python_permute(
             )
         )
     ):
-        return _general_permute(
+        return _moe_permute(
             x,
             scale,
             ids,
@@ -1837,7 +1837,7 @@ def moe_permute(
         )
         if result is not None:
             return result
-    return _general_permute(
+    return _moe_permute(
         hidden_states,
         a1q_scale,
         topk_ids,
