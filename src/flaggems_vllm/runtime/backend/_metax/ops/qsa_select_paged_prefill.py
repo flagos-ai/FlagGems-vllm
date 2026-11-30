@@ -125,6 +125,117 @@ def _fp8_bulk_tail_store(ptrs, values, valid_rows, columns, visible, logits_widt
     tl.store(ptrs, values, mask=valid_rows & (columns >= full) & (columns < limit))
 
 
+_METAX_FP8_SCORE_CONFIGS = [
+    triton.Config({"BLOCK_N": block_n}, num_warps=num_warps, num_stages=1)
+    for block_n in (64,)
+    for num_warps in (2, 4)
+]
+
+
+@libentry()
+@libtuner(
+    configs=_METAX_FP8_SCORE_CONFIGS,
+    key=[
+        "num_rows",
+        "logits_width",
+        "num_requests",
+        "PAGE_SIZE",
+        "NUM_HEADS",
+        "HEAD_DIM",
+        "stride_q_row",
+        "stride_q_head",
+        "stride_cache_block",
+        "stride_cache_token",
+        "stride_table_req",
+        "stride_table_page",
+    ],
+    warmup=5,
+    rep=20,
+)
+@triton.jit(do_not_specialize=["num_rows", "query_offset"])
+def _metax_prefill_fp8_score_kernel(
+    q_ptr,
+    cache_ptr,
+    table_ptr,
+    starts_ptr,
+    visible_ptr,
+    logits_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_cache_block,
+    stride_cache_token,
+    stride_table_req,
+    stride_table_page,
+    num_rows,
+    query_offset,
+    logits_width,
+    num_requests,
+    num_pages,
+    table_width,
+    PAGE_SIZE: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    row = query_offset + tl.program_id(0)
+    local_row = row - query_offset
+    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    visible = tl.load(visible_ptr + row)
+    if tl.program_id(1) * BLOCK_N >= visible:
+        tl.store(
+            logits_ptr + local_row * logits_width + columns,
+            tl.full((BLOCK_N,), -float("inf"), tl.float32),
+            mask=columns < logits_width,
+        )
+        return
+
+    query_base = tl.load(starts_ptr)
+    low, high = 0, num_requests
+    while low + 1 < high:
+        middle = (low + high) // 2
+        start = tl.load(starts_ptr + middle) - query_base
+        if start <= row:
+            low = middle
+        else:
+            high = middle
+    request = low
+
+    logical_page = columns // PAGE_SIZE
+    page_offset = columns % PAGE_SIZE
+    live = (columns < visible) & (columns < logits_width) & (logical_page < table_width)
+    physical_page = tl.load(
+        table_ptr + request * stride_table_req + logical_page * stride_table_page,
+        mask=live,
+        other=0,
+    )
+    live &= (physical_page >= 0) & (physical_page < num_pages)
+    dims = tl.arange(0, BLOCK_D)
+    keys = tl.load(
+        cache_ptr
+        + physical_page[:, None].to(tl.int64) * stride_cache_block
+        + page_offset[:, None] * stride_cache_token
+        + dims[None, :],
+        mask=live[:, None] & (dims[None, :] < HEAD_DIM),
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+
+    scores = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for head in tl.range(0, NUM_HEADS):
+        query = tl.load(
+            q_ptr + row * stride_q_row + head * stride_q_head + dims,
+            mask=dims < HEAD_DIM,
+            other=0.0,
+        ).to(tl.float32)
+        scores += tl.maximum(tl.sum(keys * query[None, :], axis=1), 0.0)
+    tl.store(
+        logits_ptr + local_row * logits_width + columns,
+        tl.where(live, scores, -float("inf")),
+        mask=columns < logits_width,
+    )
+
+
 @_QSAScoreEntry
 @libtuner(
     configs=_score_configs("qsa_select_paged_prefill_fp8_store_score"),
@@ -418,7 +529,6 @@ def _qsa_prefill_score_kernel(
     BLOCK_N: tl.constexpr,
     K_TILES: tl.constexpr,
     HEAD_GROUP: tl.constexpr = False,
-    ELEMENTWISE: tl.constexpr = False,
 ):
     request = tl.program_id(0)
     query_base = tl.load(starts_ptr)
@@ -459,20 +569,17 @@ def _qsa_prefill_score_kernel(
     # Pad the reduction dimension to the native dot instruction's minimum.
     BLOCK_D: tl.constexpr = max(32 if IS_FP8 else 16, triton.next_power_of_2(HEAD_DIM))
     dims = tl.arange(0, BLOCK_D)
-    if not ELEMENTWISE:
-        query = tl.load(
-            q_ptr
-            + query_rows[None, :] * stride_q_row
-            + heads[None, :] * stride_q_head
-            + dims[:, None],
-            mask=(query_row_lanes[None, :] < TILE_R)
-            & (query_rows[None, :] < request_end)
-            & (heads[None, :] < NUM_HEADS)
-            & (dims[:, None] < HEAD_DIM),
-            other=0.0,
-        )
-        if IS_FP8:
-            query = query.to(tl.bfloat16)
+    query = tl.load(
+        q_ptr
+        + query_rows[None, :] * stride_q_row
+        + heads[None, :] * stride_q_head
+        + dims[:, None],
+        mask=(query_row_lanes[None, :] < TILE_R)
+        & (query_rows[None, :] < request_end)
+        & (heads[None, :] < NUM_HEADS)
+        & (dims[:, None] < HEAD_DIM),
+        other=0.0,
+    )
     if GROUP_HEADS:
         query_high = tl.load(
             q_ptr
@@ -505,59 +612,31 @@ def _qsa_prefill_score_kernel(
             mask=live[:, None] & (dims[None, :] < HEAD_DIM),
             other=0.0,
         )
-        if IS_FP8:
-            keys = keys.to(tl.bfloat16)
-        if ELEMENTWISE:
-            keys_fp32 = keys.to(tl.float32)
-            for row_offset in tl.range(0, BLOCK_R):
-                row = row_start + row_offset
-                row_visible = tl.load(
-                    visible_ptr + row, mask=row < request_end, other=0
-                )
-                scores = tl.zeros((BLOCK_N,), dtype=tl.float32)
-                for head in tl.range(0, NUM_HEADS):
-                    query_head = tl.load(
-                        q_ptr + row * stride_q_row + head * stride_q_head + dims,
-                        mask=(row < request_end) & (dims < HEAD_DIM),
-                        other=0.0,
-                    ).to(tl.float32)
-                    head_scores = tl.sum(keys_fp32 * query_head[None, :], axis=1)
-                    scores += tl.maximum(head_scores, 0.0)
-                tl.store(
-                    logits_ptr + (row - query_offset) * logits_width + columns,
-                    tl.where(live, scores, -float("inf")),
-                    mask=(row < request_end)
-                    & (columns < row_visible)
-                    & (columns < logits_width),
-                )
-        else:
-            if GROUP_HEADS:
-                low = tl.dot(keys, query, out_dtype=tl.float32)
-                low = tl.sum(
-                    tl.maximum(tl.reshape(low, (BLOCK_N, BLOCK_R, 2)), 0.0), axis=2
-                )
-                high = tl.dot(keys, query_high, out_dtype=tl.float32)
-                high = tl.sum(
-                    tl.maximum(tl.reshape(high, (BLOCK_N, BLOCK_R, 2)), 0.0), axis=2
-                )
-                scores = low + high
-            else:
-                scores = tl.dot(keys, query, out_dtype=tl.float32)
-                scores = tl.reshape(scores, (BLOCK_N, BLOCK_R, HEADS_PADDED))
-                real_heads = tl.arange(0, HEADS_PADDED) < NUM_HEADS
-                scores = tl.where(
-                    real_heads[None, None, :], tl.maximum(scores, 0.0), 0.0
-                )
-                scores = tl.sum(scores, axis=2)
-            tl.store(
-                logits_ptr
-                + (rows - query_offset)[None, :] * logits_width
-                + columns[:, None],
-                tl.where(live[:, None], scores, -float("inf")),
-                mask=valid_rows[None, :]
-                & (columns[:, None] < visible[None, :])
-                & (columns[:, None] < logits_width),
+        if GROUP_HEADS:
+            low = tl.dot(keys, query, out_dtype=tl.float32)
+            low = tl.sum(
+                tl.maximum(tl.reshape(low, (BLOCK_N, BLOCK_R, 2)), 0.0), axis=2
             )
+            high = tl.dot(keys, query_high, out_dtype=tl.float32)
+            high = tl.sum(
+                tl.maximum(tl.reshape(high, (BLOCK_N, BLOCK_R, 2)), 0.0), axis=2
+            )
+            scores = low + high
+        else:
+            scores = tl.dot(keys, query, out_dtype=tl.float32)
+            scores = tl.reshape(scores, (BLOCK_N, BLOCK_R, HEADS_PADDED))
+            real_heads = tl.arange(0, HEADS_PADDED) < NUM_HEADS
+            scores = tl.where(real_heads[None, None, :], tl.maximum(scores, 0.0), 0.0)
+            scores = tl.sum(scores, axis=2)
+        tl.store(
+            logits_ptr
+            + (rows - query_offset)[None, :] * logits_width
+            + columns[:, None],
+            tl.where(live[:, None], scores, -float("inf")),
+            mask=valid_rows[None, :]
+            & (columns[:, None] < visible[None, :])
+            & (columns[:, None] < logits_width),
+        )
 
 
 @libentry()
@@ -914,11 +993,30 @@ def _prefill_logits(
     if launch_metadata is None:
         launch_metadata = _prefill_score_metadata(q, k_cache, page_table)
     strides, layout, constants = launch_metadata
+    if q.dtype == torch.float8_e4m3fn:
+        _metax_prefill_fp8_score_kernel[
+            lambda meta: (num_queries, triton.cdiv(logits_width, meta["BLOCK_N"]))
+        ](
+            q,
+            k_cache,
+            page_table,
+            query_start_loc,
+            visible_blocks,
+            logits,
+            *strides,
+            num_queries,
+            query_offset,
+            logits_width,
+            *layout,
+            PAGE_SIZE=constants["PAGE_SIZE"],
+            NUM_HEADS=constants["NUM_HEADS"],
+            HEAD_DIM=constants["HEAD_DIM"],
+            BLOCK_D=triton.next_power_of_2(constants["HEAD_DIM"]),
+        )
+        return logits
     # Request lookup adds a binary search, so use a compact grid only when
     # the rectangular grid leaves substantial capacity unused.
-    compact = _compact_eligible(
-        q.shape[0], layout[0], max_query_len, num_queries
-    ) and not (runtime.device.vendor_name == "metax" and q.dtype == torch.float8_e4m3fn)
+    compact = _compact_eligible(q.shape[0], layout[0], max_query_len, num_queries)
     if compact:
         kernel = _qsa_prefill_compact_score_kernel
         grid = lambda meta: (
@@ -927,11 +1025,7 @@ def _prefill_logits(
             triton.cdiv(logits_width, meta["BLOCK_N"] * meta["K_TILES"]),
         )
     else:
-        kernel = (
-            _qsa_prefill_fp8_store_score_kernel
-            if _fp8_store_eligible(q, logits, logits_width)
-            else _qsa_prefill_score_kernel
-        )
+        kernel = _qsa_prefill_score_kernel
         grid = lambda meta: (
             layout[0],
             triton.cdiv(min(num_queries, max_query_len), meta["TILE_R"]),
