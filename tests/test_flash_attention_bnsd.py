@@ -36,9 +36,20 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.runtime.backend._ascend.a5.ops import flash_attention_fwd
-from flaggems_vllm.runtime.backend._ascend.a5.ops.flash_attention_bnsd.fa_naive import (
-    SUPPORTED_DIMS,
+
+_IS_ASCEND = flaggems_vllm.vendor_name == "ascend"
+if _IS_ASCEND:
+    from flaggems_vllm.runtime.backend._ascend.a5.ops import flash_attention_fwd
+    from flaggems_vllm.runtime.backend._ascend.a5.ops.flash_attention_bnsd.fa_naive import (
+        SUPPORTED_DIMS,
+    )
+else:
+    flash_attention_fwd = None
+    SUPPORTED_DIMS = (64, 128)
+
+pytestmark = pytest.mark.skipif(
+    not _IS_ASCEND,
+    reason="Ascend A5 flash_attention_bnsd requires Ascend backend",
 )
 
 try:
