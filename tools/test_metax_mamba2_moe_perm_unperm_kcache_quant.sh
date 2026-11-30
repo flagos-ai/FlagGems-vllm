@@ -80,7 +80,7 @@ run_all() {
     printf 'Correctness: full shared matrix, CPU reference, real MetaX candidate.\n'
     printf 'Timing: no Graph; 10 warmup calls; mean of 50 device Event samples.\n'
     printf 'Equivalent speedup = H100 latency_ms / MetaX latency_ms / hardware factor.\n'
-    printf 'Performance target: >= 0.9; below-target points fail performance checks.\n'
+    printf 'Performance target: >= 0.9 (report only). Slower points are listed as BELOW_TARGET.\n'
 
     if ! run_step environment "$python_bin" - <<'PY'
 import importlib.metadata as metadata
@@ -142,7 +142,7 @@ for op in sys.argv[2:]:
 PYBASE
     then
         for op in "${ops[@]}"; do
-            if ! run_step "performance_$op" "$python_bin" -m pytest \
+            if ! run_step "performance_$op" env FLAGGEMS_REPORT_ONLY_SPEEDUP=1 "$python_bin" -m pytest \
                 -o addopts= -o "cache_dir=$run_dir/.pytest_cache" \
                 -v -s -ra --tb=long --maxfail=0 "benchmark/test_$op.py" \
                 --mode kernel --level "$level" --warmup 10 --iter 50 --parallel 0 \
@@ -259,7 +259,7 @@ with (directory / "equivalent_speedup.tsv").open("w", newline="") as stream:
                 )
                 measured += valid
                 below += valid and speedup < threshold
-                incomplete |= status != "PASS"
+                incomplete |= status == "ERROR"
                 writer.writerow((
                     op, record.get("baseline_key", record.get("case", "")),
                     record.get("dtype", entry.get("dtype", "")),

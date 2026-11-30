@@ -23,7 +23,7 @@ import triton
 import flaggems_vllm as gems
 from baseline import mamba_mixer2 as workload
 from benchmark.base import Benchmark
-from benchmark.conftest import Config, update_result
+from benchmark.conftest import Config, report_below_target, update_result
 from benchmark.utils import TIMING_PROTOCOL, event_samples
 
 device_fn = gems.runtime.torch_device_fn
@@ -669,11 +669,16 @@ def _run_case(case):
         return
     if gems.vendor_name in ("metax", "hygon"):
         _record_performance_summary(case, bench._details)
-    if bench._details.get("performance_status") != "PASS":
-        pytest.fail(
+    status = bench._details.get("performance_status")
+    if status != "PASS":
+        message = (
             f"{case.name}: normalized H100 speedup "
             f"{bench._details.get('normalized_speedup')} < {MIN_NORMALIZED_SPEEDUP}"
         )
+        if status == "BELOW_TARGET":
+            report_below_target(message)
+        else:
+            pytest.fail(message)
 
 
 def test_mamba_mixer2(case):

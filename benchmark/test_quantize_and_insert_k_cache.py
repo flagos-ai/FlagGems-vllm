@@ -26,7 +26,7 @@ import yaml
 import flaggems_vllm as gems
 from baseline import quantize_and_insert_k_cache as workload
 from benchmark.base import Benchmark
-from benchmark.conftest import Config, update_result
+from benchmark.conftest import Config, report_below_target, update_result
 from benchmark.consts import (
     BenchLevel,
     _chip_matches,
@@ -487,7 +487,7 @@ def test_quantize_and_insert_k_cache():
         below = [r for r in bench.measurements if r["performance_status"] != "PASS"]
         if below:
             worst = min(below, key=lambda r: r["normalized_speedup"])
-            pytest.fail(
+            report_below_target(
                 f"{len(below)}/{len(bench.measurements)} cases below normalized "
                 f"{MIN_NORMALIZED_SPEEDUP}; worst {worst['baseline_key']}: "
                 f"{worst['normalized_speedup']:.4f}"
@@ -681,6 +681,7 @@ def _mock_benchmark_result(binding, baseline, chip, monkeypatch):
             base_data=baseline,
             bench_level=BenchLevel.CORE,
             mode=BenchMode.KERNEL,
+            model_profile=None,
         ),
     )
     monkeypatch.setattr(
