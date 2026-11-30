@@ -249,6 +249,9 @@ from flaggems_vllm.ops.silu_and_mul_with_clamp import (
     silu_and_mul_with_clamp,
     silu_and_mul_with_clamp_out,
 )
+from flaggems_vllm.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    silu_mul_per_token_group_quant_fp8_colmajor,
+)
 from flaggems_vllm.ops.skip_layernorm import skip_layer_norm
 from flaggems_vllm.ops.sparse_attention import sparse_attn_triton
 from flaggems_vllm.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
@@ -518,6 +521,7 @@ __all__ = [
     "silu_and_mul_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "silu_mul_per_token_group_quant_fp8_colmajor",
     "skip_layer_norm",
     "sparse_attn_triton",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
