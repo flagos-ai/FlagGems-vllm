@@ -39,6 +39,8 @@ pytestmark = pytest.mark.skipif(
 EPS = 1e-6
 MAX_POS = 8192
 _DEFAULT_BASE_DATA = "/home/zhangbin/optest/data/op_vllm_perf_baseline.json"
+# 1 = one do_bench median (default); N > 1 = min of N medians (low-noise mode).
+_LOW_NOISE_REPEAT = max(1, int(os.environ.get("FLAGGEMS_FNR_LOW_NOISE", "1")))
 
 
 def _ensure_base_data():
@@ -130,6 +132,34 @@ def make_inputs(shape, device, mla_dtype="bfloat16"):
 class FusedNormRopeMetaxBenchmark(base.Benchmark):
     DEFAULT_METRICS = consts.DEFAULT_METRICS[:]
     mla_dtype = "bfloat16"
+
+    def get_latency(self, op, *args, **kwargs):
+        """Time the op, optionally with the low-noise estimator.
+
+        A single ``do_bench`` median drifts by ~±1.5 % run to run on C550,
+        which hides the 0.2-0.5 µs effects of small kernel changes. Setting
+        ``FLAGGEMS_FNR_LOW_NOISE=N`` (N > 1) repeats the whole measurement N
+        times and keeps the minimum, and prints the per-run values plus the
+        spread so the noise floor stays visible.
+        """
+        latency = super().get_latency(op, *args, **kwargs)
+        if _LOW_NOISE_REPEAT <= 1:
+            return latency
+        runs = [latency]
+        for _ in range(_LOW_NOISE_REPEAT - 1):
+            runs.append(super().get_latency(op, *args, **kwargs))
+        best = min(runs)
+        spread = (max(runs) - best) / best * 100.0 if best > 0 else 0.0
+        print(
+            "[low-noise] x%d min=%.2fus spread=%.1f%% runs=%s"
+            % (
+                _LOW_NOISE_REPEAT,
+                best * 1000.0,
+                spread,
+                ",".join("%.2f" % (r * 1000.0) for r in runs),
+            )
+        )
+        return best
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
