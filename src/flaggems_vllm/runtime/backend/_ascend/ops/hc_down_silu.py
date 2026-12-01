@@ -3,6 +3,7 @@
 """Ascend launch configurations for the Qwen4 HC down projection."""
 
 import logging
+from functools import lru_cache
 
 import torch
 import triton
@@ -21,9 +22,22 @@ logger = logging.getLogger(__name__)
 _gemm = libentry()(_hc_down_silu_gemm.jit_function)
 _gemv = libentry()(_hc_down_silu_gemv.jit_function)
 _wide_gemv = libentry()(_hc_down_silu_wide_gemv.jit_function)
+_launchers = {}
+# FlagTree 3.5 compiled launchers take constexprs along with the tensors.
+_cache_launchers = triton.__version__.startswith("3.5.")
 
 
-def _gemm_tile(m, k, width, sx, sw):
+@lru_cache(maxsize=None)
+def _is_910b1(index):
+    return torch.npu.get_device_name(index) == "Ascend910B1"
+
+
+def _gemm_tile(m, k, width, sx, sw, is_910b1):
+    if is_910b1 and k == 10240 and width == 324 and sx == sw == k and m <= 48:
+        # Short dense projections need more output blocks and fewer K iterations.
+        if m <= 16:
+            return 16, 16, 1024
+        return 16, 32, 512
     # A larger output tile reuses weights across more rows at prefill sizes.
     # On 910B1 this wins for both dense and row-padded model projections.
     if m >= 512 and k == 10240 and width == 324 and sx >= k and sw >= k:
@@ -32,6 +46,23 @@ def _gemm_tile(m, k, width, sx, sw):
 
 
 def _launch(x, weight, output, dimensions, wide):
+    key = None
+    index = x.device.index
+    is_910b1 = _is_910b1(index)
+    if (
+        is_910b1
+        and _cache_launchers
+        and not wide
+        and (x.data_ptr() | weight.data_ptr() | output.data_ptr()) % 16 == 0
+    ):
+        # BF16 and pointer alignment are fixed on this path. The compiled
+        # launcher uses the current stream and receives fresh tensors each call.
+        key = (index, dimensions)
+        entry = _launchers.get(key)
+        if entry is not None:
+            runner, constants = entry
+            runner(x, weight, output, *constants)
+            return
     m, k, n, rank, hc, sx, sw = dimensions
     width = rank + hc
     if wide or m <= 4 or k < 2048:
@@ -39,13 +70,19 @@ def _launch(x, weight, output, dimensions, wide):
         kernel = _wide_gemv if wide else _gemv
         shape = (0, k, n, rank, hc, sx, sw, 2 if wide else 1)
         grid = (m, triton.cdiv(width, 4))
-        kernel[grid](x, weight, output, shape, 4, 1024, num_warps=4, num_stages=1)
+        constants = (shape, 4, 1024)
+        stages = 1
     else:
-        bm, bn, bk = _gemm_tile(m, k, width, sx, sw)
+        bm, bn, bk = _gemm_tile(m, k, width, sx, sw, is_910b1)
         grid = (triton.cdiv(m, bm), triton.cdiv(width, bn))
-        _gemm[grid](
-            x, weight, output, (*dimensions, 0), bm, bn, bk, num_warps=4, num_stages=2
-        )
+        kernel = _gemm
+        constants = ((*dimensions, 0), bm, bn, bk)
+        stages = 2
+    compiled, _ = kernel[grid](
+        x, weight, output, *constants, num_warps=4, num_stages=stages
+    )
+    if key is not None and len(_launchers) < 256:
+        _launchers[key] = compiled[(*grid, 1)], constants
 
 
 def hc_down_silu(
