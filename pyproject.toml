@@ -76,7 +76,7 @@ metax = [
 ]
 
 iluvatar = [
-    "ixformer @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/ixformer/0.7.0+corex.4.5.0.20260804/ixformer-0.7.0+corex.4.5.0.20260804-cp312-cp312-linux_x86_64.whl#sha256=413fe629b4ee707df83fd99a19366dd35ae757a2f495acdc2cffa7a49be7a688",
+    "ixformer @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/ixformer/0.7.0+corex.5.0.1/ixformer-0.7.0+corex.5.0.1-cp312-cp312-linux_x86_64.whl#sha256=3b9462e1cfc22bb1a22da8b1d4ac7803ec11528e9e4bcd451589903440ace90b",
 ]
 
 hygon = [
