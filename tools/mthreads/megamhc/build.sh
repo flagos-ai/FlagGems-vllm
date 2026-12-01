@@ -45,13 +45,18 @@ common=(
     --offload-arch=mp_31 -Od3 -O2 -DNDEBUG -fno-strict-aliasing
     -std=c++17 -fPIC -shared -I"$source_dir"
     -I"$mate_data/include" -I"$mate_data/mutlass/include" -I"$mate_data/csrc"
-    -L/usr/lib/x86_64-linux-gnu -lmusa
-    -L"$musa_home/lib" -lmusart "-Wl,-rpath,$musa_home/lib" -x musa
+    -x musa
     -DMEGAMHC_COOPERATIVE_VECTOR_TAIL=1 -DMEGAMHC_COOPERATIVE_COMPACT_GRID=1
     -DMEGAMHC_COOPERATIVE_TRIPLET_TAIL=1
     -DMEGAMHC_POST_VECTOR_ELEMENTS=8 -DMEGAMHC_TAIL_VECTOR_ELEMENTS=8
     -DMEGAMHC_TRIPLET_RMS_ACCUMULATORS=2
     -DMEGAMHC_T512_PROJECTION_K=64 -DMEGAMHC_T512_SCALAR_SQSUM=1
+)
+# Keep the driver dependency even when mcc places libraries before its
+# generated host objects. The Tensor Descriptor API lives in libmusa.
+link_flags=(
+    -L/usr/lib/x86_64-linux-gnu -Wl,--no-as-needed -lmusa -Wl,--as-needed
+    -L"$musa_home/lib" -lmusart "-Wl,-rpath,$musa_home/lib" -Wl,-z,defs
 )
 range_tuning=(
     -DMEGAMHC_RANGE_TILE_M=32 -DMEGAMHC_RANGE_SPLIT_K=16
@@ -69,7 +74,7 @@ range_tuning=(
 fixed=libmp31_megamhc_fixed.so
 range=libmp31_megamhc_range.so
 "$musa_home/bin/mcc" "${common[@]}" "$source_dir/launch_cooperative.mu" \
-    -o "$scratch/$fixed"
+    "${link_flags[@]}" -o "$scratch/$fixed"
 "$musa_home/bin/mcc" "${common[@]}" "${range_tuning[@]}" \
-    "$source_dir/launch_cooperative.mu" -o "$scratch/$range"
+    "$source_dir/launch_cooperative.mu" "${link_flags[@]}" -o "$scratch/$range"
 mv -- "$scratch/$fixed" "$scratch/$range" "$output_dir/"

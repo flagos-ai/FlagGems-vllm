@@ -4,6 +4,9 @@
 """Validate MThreads MegaMHC against vLLM's MUSA provider."""
 
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -113,6 +116,23 @@ def capture_graph(call, stream, calls=1):
         for _ in range(calls):
             outputs = call()
     return graph, outputs
+
+
+@pytest.mark.megamhc
+@pytest.mark.parametrize("variable", (FIXED_LIBRARY, RANGE_LIBRARY))
+def test_megamhc_musa_library_loads_without_warmup(variable):
+    musa_device()
+    library = os.getenv(variable)
+    if not library:
+        pytest.skip(f"set {variable} to the compiled MegaMHC library")
+    loader = "import ctypes\nimport sys\nctypes.CDLL(sys.argv[1])"
+    result = subprocess.run(
+        [sys.executable, "-c", loader, str(Path(library).resolve())],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.megamhc
