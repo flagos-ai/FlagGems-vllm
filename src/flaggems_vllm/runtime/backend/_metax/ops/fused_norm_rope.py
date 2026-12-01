@@ -85,6 +85,10 @@ _INDEXER_CACHE_HEAD_TILE_BYTES = 16
 _LEAN_LAUNCH = os.environ.get("FLAGGEMS_FNR_LEAN_LAUNCH", "1") != "0"
 _RUNNERS: dict = {}
 _RUNNER_LIMIT = 256
+# Last-call signature for the decorator-level fast path: when a caller repeats
+# the exact same tensor objects (the steady state of a serving loop), the whole
+# prepare + key-building step can be skipped and the bound runner reused.
+_FAST_CALL = None
 
 # Diagnostic overrides; the defaults are the best values from a C550 sweep
 # (one token per CTA, one warp, 1024-wide top-k stores).
@@ -106,6 +110,8 @@ _MAXNREG = int(os.environ.get("FLAGGEMS_FNR_MAXNREG", "64"))
 # the latency, so the launch splits the four stages over a (token, 4) grid and
 # runs them in parallel CTAs. Above it the extra CTAs only add scheduling cost.
 _SPLIT_MAX = int(os.environ.get("FLAGGEMS_FNR_SPLIT_MAX", "1024"))
+_CM_TOPK = os.environ.get("FLAGGEMS_FNR_CM_TOPK", "")
+_CM_Q = os.environ.get("FLAGGEMS_FNR_CM_Q", "")
 
 # Tiny reused dummy so an unused cache argument is never allocated per call.
 _DUMMY: dict = {}
@@ -228,6 +234,8 @@ def _fused_norm_rope_kernel(
     INDEX_INTERLEAVE: tl.constexpr,
     FP8_MAX: tl.constexpr,
     TOKENS_PER_CTA: tl.constexpr,
+    CM_TOPK: tl.constexpr,
+    CM_Q: tl.constexpr,
     SPLIT: tl.constexpr,
     num_tokens,
 ):
@@ -245,6 +253,7 @@ def _fused_norm_rope_kernel(
                         topk_ptr + tok * topk_stride + offs,
                         tl.full((TOPK_BLOCK,), -1, tl.int32),
                         mask=offs < TOPK,
+                        cache_modifier=CM_TOPK,
                     )
 
             # ---- Q RMSNorm: runs for every row, including padding rows. ----
@@ -271,6 +280,7 @@ def _fused_norm_rope_kernel(
                             (q_val * q_rstd * q_w).to(
                                 q_out_ptr.dtype.element_ty
                             ),
+                            cache_modifier=CM_Q,
                         )
                 else:
                     q_off = tl.arange(0, Q_BLOCK)
@@ -284,6 +294,7 @@ def _fused_norm_rope_kernel(
                         q_out_ptr + tok * q_out_stride + q_off,
                         q_norm.to(q_out_ptr.dtype.element_ty),
                         mask=q_mask,
+                        cache_modifier=CM_Q,
                     )
 
             slot = 0
@@ -587,7 +598,7 @@ def _launch(grid, args, launch_kwargs):
     """Launch the kernel, reusing its bound CompiledKernel when possible."""
     if not _LEAN_LAUNCH:
         _fused_norm_rope_kernel[grid](*args, **launch_kwargs)
-        return
+        return None
     key = (
         grid,
         tuple(_arg_key(a) for a in args),
@@ -597,12 +608,13 @@ def _launch(grid, args, launch_kwargs):
     if runner is not None:
         try:
             runner(*args)
-            return
+            return runner
         except Exception:  # pragma: no cover - defensive
             _RUNNERS.pop(key, None)
     compiled = _fused_norm_rope_kernel[grid](*args, **launch_kwargs)
     if isinstance(compiled, tuple):
         compiled = compiled[0]
+    bound = None
     try:
         if len(_RUNNERS) >= _RUNNER_LIMIT:
             _RUNNERS.clear()
@@ -610,9 +622,30 @@ def _launch(grid, args, launch_kwargs):
         # grid must keep its (token, 1, 1) shape, and the split kernel its
         # (token, part, 1) shape, or the replay would launch the wrong parts.
         grid3 = (grid[0], grid[1] if len(grid) > 1 else 1, 1)
-        _RUNNERS[key] = compiled[grid3]
+        bound = compiled[grid3]
+        _RUNNERS[key] = bound
     except Exception:  # pragma: no cover - defensive
         pass
+    return bound
+
+
+def _same_call(cur, prev):
+    """True when every argument of `cur` matches the cached `prev` call.
+
+    Tensors must be the *same object*: reusing a prepared launch (which holds
+    pointer values and derived views) is only safe when the buffers did not
+    change. Scalars compare by value.
+    """
+    if len(cur) != len(prev):
+        return False
+    for a, b in zip(cur, prev):
+        if a is b:
+            continue
+        if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+            return False
+        if a != b:
+            return False
+    return True
 
 
 def fused_norm_rope(
@@ -646,6 +679,7 @@ def fused_norm_rope(
     index_k_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """MetaX entry point; same contract as the portable implementation."""
+    global _FAST_CALL
     if mla_kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla"):
         # Byte-packed DS-MLA cache: keep the portable Triton path.
         return _portable_fused_norm_rope(
@@ -678,6 +712,45 @@ def fused_norm_rope(
             k_pe_out=k_pe_out,
             index_k_out=index_k_out,
         )
+
+    sig = (
+        positions,
+        q_c,
+        q_rms_norm_w,
+        q_rms_eps,
+        kv_c,
+        kv_rms_norm_w,
+        kv_rms_eps,
+        k_pe,
+        k_rope_cos_sin_cache,
+        index_k,
+        index_k_layer_norm_w,
+        index_k_layer_norm_bias,
+        index_k_layer_norm_eps,
+        index_k_rope_cos_sin_cache,
+        topk_indices_buffer,
+        slot_mapping,
+        indexer_slot_mapping,
+        indexer_k_cache,
+        indexer_cache_shuffled,
+        mla_kv_cache,
+        mla_kv_cache_dtype,
+        mla_k_scale,
+        has_indexer,
+        index_rope_interleave,
+        q_c_out,
+        kv_c_out,
+        k_pe_out,
+        index_k_out,
+    )
+    fast = _FAST_CALL
+    if (
+        fast is not None
+        and positions.shape[0] == fast[1]
+        and _same_call(sig, fast[0])
+    ):
+        fast[2](*fast[3])
+        return fast[4]
 
     args = _prepare_fused_norm_rope(
         positions,
@@ -851,6 +924,8 @@ def fused_norm_rope(
         args["index_interleave"],
         _FP8_MAX,
         tokens_per_cta,
+        _CM_TOPK,
+        _CM_Q,
         split,
         num_tokens,
     )
@@ -860,12 +935,15 @@ def fused_norm_rope(
         launch_kwargs["maxnreg"] = _MAXNREG
 
     with torch_device_fn.device(device):
-        _launch(
+        runner = _launch(
             grid,
             kernel_args,
             launch_kwargs,
         )
-    return args["q_c_out"]
+    out = args["q_c_out"]
+    if runner is not None:
+        _FAST_CALL = (sig, num_tokens, runner, kernel_args, out)
+    return out
 
 
 __all__ = ["fused_norm_rope"]
