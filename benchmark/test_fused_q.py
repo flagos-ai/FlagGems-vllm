@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark the shared fused_q workload on NVIDIA and Ascend."""
+"""Benchmark the shared fused_q workload on NVIDIA, Ascend and MUSA."""
 
 import inspect
 import math
@@ -26,6 +26,11 @@ import flaggems_vllm as gems
 from baseline import fused_q as workload
 from tests.test_fused_q import assert_benchmark_case
 from tests.test_fused_q_ascend import assert_ascend_outputs, build_ascend_inputs
+from tests.test_fused_q_mthreads import (
+    assert_mthreads_outputs,
+    build_mthreads_inputs,
+    require_mthreads_operator,
+)
 
 from . import base, consts
 from .conftest import Config
@@ -224,6 +229,35 @@ class AscendFusedQBenchmark(FusedQBenchmark):
         return latency
 
 
+class MusaFusedQBenchmark(FusedQBenchmark):
+    """Benchmark the public MUSA entry with the shared CPU golden."""
+
+    DEFAULT_METRICS = ["latency"]
+
+    def _python_baseline(self):
+        return None
+
+    def record_shapes(self, *args, **kwargs):
+        detail = super().record_shapes(*args, **kwargs)
+        if Config.base_data is not None and not self._has_json_reference:
+            reason = detail.get("json_baseline_miss_reason", "unknown")
+            raise ValueError(f"No matching fused_q --base-data record: {reason}")
+        return detail
+
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            self.binding = workload.binding_from_shape(shape)
+            self._cpu_inputs, values = build_mthreads_inputs(self.binding, dtype)
+            yield (values,)
+
+    def get_latency(self, op, *args, **kwargs):
+        assert_mthreads_outputs(self._cpu_inputs, kwargs, op(*args, **kwargs))
+        latency = base.Benchmark.get_latency(self, op, *args, **kwargs)
+        if not math.isfinite(latency) or latency <= 0:
+            raise ValueError(f"Invalid MUSA latency: {latency!r}")
+        return latency
+
+
 @pytest.mark.fused_q
 def test_fused_q_benchmark():
     if gems.vendor_name == "ascend":
@@ -237,8 +271,17 @@ def test_fused_q_benchmark():
             is_inplace=workload.IS_INPLACE,
         ).run()
         return
+    if gems.vendor_name == "mthreads":
+        MusaFusedQBenchmark(
+            op_name="fused_q",
+            torch_op=None,
+            gems_op=require_mthreads_operator(),
+            dtypes=workload.DTYPES,
+            is_inplace=workload.IS_INPLACE,
+        ).run()
+        return
     if gems.vendor_name != "nvidia":
-        pytest.skip("requires NVIDIA or Ascend")
+        pytest.skip("requires NVIDIA, Ascend or Moore Threads MUSA")
     assert torch.cuda.is_available(), "NVIDIA CUDA is unavailable"
     bench = FusedQBenchmark(
         op_name="fused_q",
