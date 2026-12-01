@@ -1188,55 +1188,6 @@ def _ple_conv_writeback_kernel(
         )
 
 
-def _ple_conv_prefill_torch_single(
-    inputs: torch.Tensor,
-    residual: torch.Tensor,
-    conv_state: torch.Tensor,
-    conv_weights: torch.Tensor,
-    state_indices: torch.Tensor,
-    outer_residual: torch.Tensor | None,
-    has_initial_states: torch.Tensor | None,
-    *,
-    state_len: int,
-    dilation: int,
-) -> None:
-    """Single-request long prefill via ACL elementwise (K=4, dilation=3)."""
-    T, C = inputs.shape
-    # Slot 0 is the null id; gather through index 0 is safe under the alive mask.
-    sid = state_indices.to(dtype=torch.int64).clamp(min=0)
-    # state[sid] -> [1, C, L] then squeeze to [L, C] for token-major taps.
-    st = (
-        conv_state.index_select(0, sid)
-        .permute(0, 2, 1)
-        .contiguous()
-        .reshape(state_len, C)
-    )
-    if has_initial_states is not None:
-        st = st * has_initial_states.to(dtype=st.dtype).reshape(1, 1)
-    cat = torch.cat([st, inputs], dim=0)
-    acc = cat[0:T].to(torch.float32) * conv_weights[:, 0].to(torch.float32)
-    for k in range(1, 4):
-        acc = acc + cat[dilation * k : dilation * k + T].to(torch.float32) * (
-            conv_weights[:, k].to(torch.float32)
-        )
-    conv = acc.to(residual.dtype).to(torch.float32)
-    y = (conv * torch.sigmoid(conv)).to(residual.dtype)
-    alive = (state_indices != NULL_BLOCK_ID).to(dtype=residual.dtype).reshape(1, 1)
-    y = y * alive
-    if outer_residual is not None:
-        residual.copy_((residual + y).to(residual.dtype))
-        residual.copy_((outer_residual + residual).to(residual.dtype))
-    else:
-        residual.copy_(y)
-    # Null-safe writeback: index 0 may be the null id, so keep the previous
-    # row when the slot is dead instead of scraping it with zeros.
-    if T >= state_len:
-        new_state = inputs[T - state_len : T].transpose(0, 1).unsqueeze(0)
-        old_state = conv_state.index_select(0, sid)
-        alive3 = alive.reshape(1, 1, 1)
-        conv_state.index_copy_(0, sid, torch.where(alive3 > 0, new_state, old_state))
-
-
 def ple_conv(
     inputs: torch.Tensor,
     residual: torch.Tensor,
