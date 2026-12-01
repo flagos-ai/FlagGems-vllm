@@ -165,21 +165,16 @@ def apply_rotary_pos_emb_kernel(
                 sin,
             )
     else:
+        # Without the hint this is the original loop, so such builds compile what they did.
         for off_h in range(0, NUM_Q_HEADS):
-            _rope_head(
-                q_ptr,
-                oq_ptr,
-                off_h,
-                q_stride_h,
-                q_stride_d,
-                oq_stride_h,
-                oq_stride_d,
-                ordered_block,
-                rotated_block,
-                mask,
-                cos,
-                sin,
-            )
+            ordered_cols = off_h * q_stride_h + (ordered_block * q_stride_d)
+            rotated_cols = off_h * q_stride_h + (rotated_block * q_stride_d)
+            output_offs = off_h * oq_stride_h + (ordered_block * oq_stride_d)
+
+            q = tl.load(q_ptr + ordered_cols, mask=mask, other=0.0)
+            rotated_q = tl.load(q_ptr + rotated_cols, mask=mask, other=0.0)
+            y = q * cos + rotated_q * sin
+            tl.store(oq_ptr + output_offs, y, mask=mask)
 
     ok_ptr += s_id * ok_stride_s
     k_ptr += s_id * k_stride_s
@@ -202,20 +197,14 @@ def apply_rotary_pos_emb_kernel(
             )
     else:
         for off_h in range(0, NUM_K_HEADS):
-            _rope_head(
-                k_ptr,
-                ok_ptr,
-                off_h,
-                k_stride_h,
-                k_stride_d,
-                ok_stride_h,
-                ok_stride_d,
-                ordered_block,
-                rotated_block,
-                mask,
-                cos,
-                sin,
-            )
+            ordered_cols = off_h * k_stride_h + (ordered_block * k_stride_d)
+            rotated_cols = off_h * k_stride_h + (rotated_block * k_stride_d)
+            output_offs = off_h * ok_stride_h + (ordered_block * ok_stride_d)
+
+            k = tl.load(k_ptr + ordered_cols, mask=mask, other=0.0)
+            rotated_k = tl.load(k_ptr + rotated_cols, mask=mask, other=0.0)
+            y = k * cos + rotated_k * sin
+            tl.store(ok_ptr + output_offs, y, mask=mask)
 
 
 # In place, the two halves of a head are loaded by different threads than the

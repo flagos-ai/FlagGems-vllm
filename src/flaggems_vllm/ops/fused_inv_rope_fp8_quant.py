@@ -29,8 +29,8 @@ else:
 
 
 # FlagTree reorder-loop-loads: with several heads per program, `tle.range(..., reorder=k)`
-# issues the loads of the next k heads before the compute of the current one. It is only
-# an optimization: without it the same heads run as a plain unrolled loop, same output.
+# issues the loads of the next k heads before the compute of the current one. Without it
+# the one-head-per-program kernel is used.
 tle = tle_range_reorder_language(3, 6, 0)
 _HAS_REORDER_LOOP_LOADS = tle is not None
 
@@ -384,12 +384,12 @@ def _launch_config(num_tokens, num_heads):
     unrolled loop is faster than any prefetch. Measured on H20 with CUDA graphs over
     32/64/128 heads and 4..4096 tokens: no cell is slower than one head per program, the
     geomean is 1.19x (up to 1.42x), and the output is bit-identical. Without the reorder
-    hint the same split of heads runs as a plain unrolled loop (1.16x).
+    hint every launch keeps one head per program, as before.
 
     Heads of one program are consecutive global heads, so the count must divide num_heads.
     """
     n = num_tokens * num_heads
-    if n < 2048:
+    if not _HAS_REORDER_LOOP_LOADS or n < 2048:
         return 1, 0
     if n < 6144:
         want, dist = 4, 2
@@ -402,7 +402,7 @@ def _launch_config(num_tokens, num_heads):
     hpp = next(h for h in (want, 4, 2, 1) if h <= want and num_heads % h == 0)
     if hpp < want:
         dist = min(dist, hpp - 1)
-    return hpp, (dist if _HAS_REORDER_LOOP_LOADS else 0)
+    return hpp, dist
 
 
 def fused_inv_rope_fp8_quant(

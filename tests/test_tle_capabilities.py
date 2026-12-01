@@ -201,6 +201,7 @@ def _fake_tle(monkeypatch, **attrs):
     experimental = import_module("triton.experimental")
     package = ModuleType("triton.experimental.tle")
     package.language = SimpleNamespace(range=object())
+    package.is_tle_supported = lambda primitives: True
     for name, value in attrs.items():
         setattr(package, name, value)
     monkeypatch.setattr(experimental, "tle", package, raising=False)
@@ -224,6 +225,15 @@ def _uncached(name):
         ({"is_range_reorder_supported": lambda: False}, False),
         ({"is_range_reorder_supported": lambda: True}, True),
         ({"is_range_reorder_supported": None}, False),
+        # tle.range must be in the whitelist of the backend the kernel routes to.
+        (
+            {
+                "is_range_reorder_supported": lambda: True,
+                "is_tle_supported": lambda p: False,
+            },
+            False,
+        ),
+        ({"is_range_reorder_supported": lambda: True, "is_tle_supported": None}, False),
     ],
 )
 def test_range_reorder_follows_the_flagtree_query(monkeypatch, attrs, expected):

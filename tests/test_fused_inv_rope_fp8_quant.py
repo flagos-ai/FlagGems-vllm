@@ -899,6 +899,16 @@ def test_launch_config_divides_heads(num_tokens, num_heads):
 
 
 @pytest.mark.fused_inv_rope_fp8_quant
+@pytest.mark.parametrize("num_tokens", [1, 512, 65536])
+def test_launch_config_without_reorder_hint_keeps_one_head_per_program(
+    num_tokens, monkeypatch
+):
+    module = _generic_module()
+    monkeypatch.setattr(module, "_HAS_REORDER_LOOP_LOADS", False)
+    assert module._launch_config(num_tokens, 64) == (1, 0)
+
+
+@pytest.mark.fused_inv_rope_fp8_quant
 @pytest.mark.skipif(
     not HAS_FP8_QUANT, reason="requires float8_e4m3fn quantization support"
 )
@@ -918,6 +928,8 @@ def test_multi_head_programs_match_single_head(
     num_tokens, num_heads, n_groups, tma_aligned_scales, monkeypatch
 ):
     module = _generic_module()
+    if not module._HAS_REORDER_LOOP_LOADS:
+        pytest.skip("needs a FlagTree that honors tle.range(..., reorder=...)")
     heads_per_program, _ = module._launch_config(num_tokens, num_heads)
     assert heads_per_program > 1, "case must take the multi-head kernel"
 
