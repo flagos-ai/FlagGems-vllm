@@ -168,7 +168,13 @@ def _rope_inputs(n_tokens, q_heads, k_heads, head_dim, dtype, max_position=4096)
 @pytest.mark.apply_rotary_pos_emb
 @pytest.mark.parametrize(
     "n_tokens,q_heads,k_heads,head_dim",
-    [(4096, 8, 1, 128), (4096, 32, 8, 128), (4096, 8, 8, 256), (512, 8, 1, 64)],
+    [
+        (4096, 8, 1, 128),
+        (4096, 32, 8, 128),
+        (4096, 8, 8, 256),
+        (512, 8, 1, 64),
+        (64, 32, 8, 128),  # 2 warps: head_dim 128 with up to 128 tokens
+    ],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("reorder_head_loop", [False, True])
@@ -182,7 +188,6 @@ def test_apply_rotary_pos_emb_inplace_matches_out_of_place(
     if not reorder_head_loop:
         # The plain loop at the default launch configuration.
         monkeypatch.setattr(rotary_embedding, "_HAS_REORDER_LOOP_LOADS", False)
-        monkeypatch.setattr(rotary_embedding, "_HEAD_LOOP_WARPS", None)
 
     for _ in range(8):
         q, k, cos, sin, position_ids = _rope_inputs(

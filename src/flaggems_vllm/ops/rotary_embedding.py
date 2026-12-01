@@ -36,9 +36,19 @@ logger = logging.getLogger(__name__)
 tle = tle_range_reorder_language(3, 6, 0)
 _HAS_REORDER_LOOP_LOADS = tle is not None
 
-# num_warps=1 helps on its own, but only the hint is a FlagTree feature, so
-# upstream Triton keeps its current launch configuration.
-_HEAD_LOOP_WARPS = 1 if _HAS_REORDER_LOOP_LOADS else None
+
+def _head_loop_warps(n_tokens, padded_head_dim):
+    """num_warps of the head loop, or None to keep the default launch configuration.
+
+    num_warps=1 helps on its own, but only the hint is a FlagTree feature, so upstream
+    Triton keeps its current launch configuration. Measured on H20 with CUDA graphs, with
+    head_dim 128 and up to 128 tokens 2 warps are 7-9% faster than 1 (in and out of place);
+    from 256 tokens up 1 warp is as fast or faster, and at head_dim 64 the two are within
+    4%, so 1 warp stays there.
+    """
+    if not _HAS_REORDER_LOOP_LOADS:
+        return None
+    return 2 if padded_head_dim >= 128 and n_tokens <= 128 else 1
 
 
 @triton.jit
@@ -408,6 +418,9 @@ def apply_rotary_pos_emb(
     # The block size must be the next power of two, sometimes we need to pad it.
     padded_head_dim = max(triton.next_power_of_2(head_dim), 16)
 
+    warps = _head_loop_warps(n_tokens, padded_head_dim)
+    launch_options = {} if warps is None else {"num_warps": warps}
+
     if inplace:
         grid = (n_tokens,)
         with torch_device_fn.device(q.device):
@@ -434,7 +447,7 @@ def apply_rotary_pos_emb(
                 rotary_interleaved,
                 MAX_POSITION_EMBEDDINGS=cos.shape[0],
                 REORDER_HEAD_LOOP=_HAS_REORDER_LOOP_LOADS,
-                **({} if _HEAD_LOOP_WARPS is None else {"num_warps": _HEAD_LOOP_WARPS}),
+                **launch_options,
             )
         return q.view(q_shape), k.view(k_shape)
     # If not inplace, we need to create new tensors for q_embed and k_embed
@@ -475,7 +488,7 @@ def apply_rotary_pos_emb(
                 rotary_interleaved,
                 MAX_POSITION_EMBEDDINGS=cos.shape[0],
                 REORDER_HEAD_LOOP=_HAS_REORDER_LOOP_LOADS,
-                **({} if _HEAD_LOOP_WARPS is None else {"num_warps": _HEAD_LOOP_WARPS}),
+                **launch_options,
             )
         q_embed = q_embed.view(q_shape)
         k_embed = k_embed.view(k_shape)

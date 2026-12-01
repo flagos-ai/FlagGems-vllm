@@ -15,10 +15,10 @@ from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
 
 # FlagTree reorder-loop-loads: with few rows the grid is 128 experts x 1..2
-# programs and the K loop is latency bound. `tle.range(..., reorder=True)`
-# issues the next block's loads before the current fma; the (unroll, reorder)
-# pair per (M, dtype) bucket below is the one measured on H20 (see
-# _loop_schedule). Upstream Triton compiles the plain loop as before.
+# programs and the K loop is latency bound. The loop is unrolled and, for the
+# smallest bf16 batches, `tle.range(..., reorder=k)` also issues the loads of the
+# next k blocks before the current fma; the (unroll, k) pair per (M, dtype) bucket
+# is in _loop_schedule. Upstream Triton compiles the plain loop as before.
 tle = tle_range_reorder_language(3, 6, 0)
 _HAS_REORDER_LOOP_LOADS = tle is not None
 
@@ -98,13 +98,14 @@ def _router_kernel(
     LOOP_UNROLL: tl.constexpr,
     REORDER: tl.constexpr,
 ):
+    # REORDER = k > 0: prefetch k blocks ahead (tle.range); 0: no hint.
     expert = tl.program_id(0)
     rows = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
     offsets_k = tl.arange(0, BLOCK_K)
     accumulator = tl.full((BLOCK_M, BLOCK_K), 0.0, tl.float32)
-    if REORDER:
+    if REORDER > 0:
         for start in tle.range(
-            0, H, BLOCK_K, loop_unroll_factor=LOOP_UNROLL, reorder=True
+            0, H, BLOCK_K, loop_unroll_factor=LOOP_UNROLL, reorder=REORDER
         ):
             accumulator = _router_step(
                 input_ptr,
@@ -160,7 +161,7 @@ def _router_kernel(
 
 
 def _launch(
-    input, router_weight, *, block_m, block_k, num_warps, loop_unroll=1, reorder=False
+    input, router_weight, *, block_m, block_k, num_warps, loop_unroll=1, reorder=0
 ):
     output = torch.empty(
         (input.shape[0], router_weight.shape[0]),
@@ -190,23 +191,28 @@ def _launch(
 
 
 def _loop_schedule(m, dtype):
-    """(loop_unroll, reorder) for the K loop of the (m, dtype) launch bucket.
+    """(loop_unroll, prefetch distance) for the K loop of the (m, dtype) launch bucket.
 
-    The K loop has 6 iterations at block_k=1024, so unroll 6 is a full unroll.
-    Measured with CUDA graphs on H20 against the plain loop: bf16 M=2..4 gains
-    12-17% with the FlagTree reorder hint, M=5..8 gains 4-9% from unrolling alone
-    (the hint makes M=7..8 slower there). Every other bucket gained under 5% or
-    lost, and keeps the plain loop. Without the hint the plain loop is used
-    everywhere, as on upstream Triton.
+    The K loop has 6 iterations at block_k=1024 (12 at 512), so unroll 6 is a full
+    unroll. Measured with CUDA graphs on H20, M=1..32, bit-exact against the plain loop:
+    unrolling gains 4-30% over the plain loop for most M; for bf16 M=2..4 the prefetch
+    (reorder=1) adds up to 8 points on top. Buckets whose best gain is under 3%, or that
+    the unroll slows down (fp32 M=17..18), keep the plain loop. Without the FlagTree
+    hint the plain loop is used everywhere, as on upstream Triton.
     """
     if not _HAS_REORDER_LOOP_LOADS:
-        return 1, False
+        return 1, 0
     if dtype == torch.bfloat16:
         if 2 <= m <= 4:
-            return 6, True
-        if 5 <= m <= 8:
-            return 6, False
-    return 1, False
+            return 6, 1
+        if 5 <= m <= 12 or m >= 17:
+            return 6, 0
+        return 1, 0
+    if m == 1 or 17 <= m <= 18:
+        return 1, 0
+    if m <= 11 or 19 <= m <= 24:
+        return 6, 0
+    return 3, 0
 
 
 @torch.library.custom_op("flaggems_vllm::fp32_router_gemm", mutates_args=())
