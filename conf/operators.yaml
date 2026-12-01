@@ -1853,7 +1853,7 @@ ops:
   stages:
     - alpha: '5.4'
 - id: megagate
-  description: Projects BF16 gates with muDNN and selects routed experts with MUSA warp kernels on MP31.
+  description: Fuses BF16 gate projection and model-specific top-k routing in one MP31 kernel.
   for:
   - None
   labels:

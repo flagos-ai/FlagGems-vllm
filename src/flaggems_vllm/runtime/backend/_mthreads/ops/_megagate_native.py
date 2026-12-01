@@ -13,53 +13,26 @@
 # limitations under the License.
 
 
-"""Prepare the native MP31 MegaGate runtime and bind it to PyTorch streams."""
+"""Build and launch the single-kernel MP31 DeepSeek operators."""
 
 from __future__ import annotations
 
 import ctypes
+import importlib.util
 import os
 import shutil
 import subprocess
-from enum import IntEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
-from weakref import finalize
 
 import torch
 
 from flaggems_vllm.runtime import torch_device_fn
 
-
-class Route(IntEnum):
-    """Match the discriminants in _megagate_native.mu."""
-
-    QWEN_2048 = 0
-    QWEN_4096 = 1
-    DEEPSEEK_V32 = 2
-    DEEPSEEK_V4 = 3
-
-
-_library_lock = Lock()
-_library = None
-_build_dir = None
-
-
-def _configure_library(path):
-    lib = ctypes.CDLL(os.fspath(path))
-    pointer = ctypes.c_void_p
-    lib.megagate_create.argtypes = (ctypes.c_int,) * 4
-    lib.megagate_create.restype = pointer
-    lib.megagate_destroy.argtypes = (pointer,)
-    lib.megagate_destroy.restype = None
-    lib.megagate_workspace.argtypes = (pointer,) * 5 + (
-        ctypes.POINTER(ctypes.c_size_t),
-    )
-    lib.megagate_workspace.restype = ctypes.c_int
-    lib.megagate_launch.argtypes = (pointer,) * 9 + (ctypes.c_size_t,)
-    lib.megagate_launch.restype = ctypes.c_int
-    return lib
+_build_lock = Lock()
+_libraries = {}
+_build_dirs = []
 
 
 def _host_cxx_flags():
@@ -111,44 +84,68 @@ def _compile(command):
         subprocess.run([command[0], *flags, *command[1:]], **options)
 
 
-def _load_library():
-    global _library, _build_dir
-    with _library_lock:
-        if _library is not None:
-            return _library
+def _mutlass_root():
+    configured = os.getenv("MUTLASS_HOME")
+    if configured:
+        root = Path(configured)
+    else:
+        mate = importlib.util.find_spec("mate")
+        if mate is None or mate.origin is None:
+            raise NotImplementedError(
+                "Set MUTLASS_HOME to the MP31 MUTLASS source tree"
+            )
+        root = Path(mate.origin).parent / "data" / "mutlass"
+    if not (root / "include" / "mutlass" / "gemm").is_dir():
+        raise NotImplementedError(f"MP31 MUTLASS headers were not found at {root}")
+    return root
 
-        prebuilt = os.environ.get("FLAGGEMS_VLLM_MEGAGATE_MUSA_LIBRARY")
-        if prebuilt:
-            _library = _configure_library(Path(prebuilt).resolve(strict=True))
-            return _library
 
-        sdk = Path(os.environ.get("MUSA_HOME", "/usr/local/musa"))
+def _load_library(source_name, defines=()):
+    key = source_name, defines
+    with _build_lock:
+        if key in _libraries:
+            return _libraries[key]
+        sdk = Path(os.getenv("MUSA_HOME", "/usr/local/musa"))
         compiler = sdk / "bin" / "mcc"
         if not compiler.is_file():
-            raise NotImplementedError(
-                "Native MUSA MegaGate requires mcc or FLAGGEMS_VLLM_MEGAGATE_MUSA_LIBRARY"
+            raise NotImplementedError(f"MP31 MegaGate requires mcc at {compiler}")
+        mutlass = _mutlass_root()
+        source = Path(__file__).with_name(source_name)
+        build_dir = TemporaryDirectory(prefix="flaggems-megagate-")
+        target = Path(build_dir.name) / "megagate.so"
+        if source_name == "_megagate_dsv32.mu":
+            options = ("-O3",)
+        else:
+            options = (
+                "-Od3",
+                "-O2",
+                "-DNDEBUG",
+                "-fno-strict-aliasing",
+                "--prec-sqrt=false",
             )
-        source = Path(__file__).with_suffix(".mu")
-        build_dir = TemporaryDirectory(prefix="flaggems-vllm-megagate-")
-        library_path = Path(build_dir.name) / "megagate_musa.so"
         try:
             _compile(
                 [
-                    os.fspath(compiler),
+                    str(compiler),
                     "-std=c++17",
-                    "-O3",
                     "-shared",
                     "-fPIC",
                     "--offload-arch=mp_31",
-                    os.fspath(source),
-                    "-L",
-                    os.fspath(sdk / "lib"),
-                    "-lmudnncxx",
+                    *options,
+                    *(f"-D{define}" for define in defines),
+                    f"-I{mutlass / 'include'}",
+                    f"-I{mutlass / 'tools/util/include'}",
+                    "-x",
+                    "musa",
+                    str(source),
+                    f"-L{sdk / 'lib'}",
+                    "-lmusart",
+                    "-lmusa",
                     "-o",
-                    os.fspath(library_path),
+                    str(target),
                 ]
             )
-            _library = _configure_library(library_path)
+            library = ctypes.CDLL(str(target))
         except subprocess.CalledProcessError as error:
             build_dir.cleanup()
             raise RuntimeError(
@@ -157,110 +154,98 @@ def _load_library():
         except Exception:
             build_dir.cleanup()
             raise
-        _build_dir = build_dir
-        return _library
-
-
-def _check(status, operation):
-    if status != 0:
-        raise RuntimeError(f"MUSA MegaGate {operation} failed with status {status}")
-
-
-def _destroy(lib, state, device):
-    with torch_device_fn.device(device):
-        # A context may be dropped immediately after asynchronous launches.
-        torch_device_fn.synchronize(device)
-        lib.megagate_destroy(state)
+        _build_dirs.append(build_dir)
+        _libraries[key] = library
+        return library
 
 
 class Prepared:
-    """Own descriptor metadata for one shape, with call-local GPU buffers."""
-
-    def __init__(self, x, weight, topk, route):
-        self._lib = _load_library()
+    def __init__(self, x, weight, bias, topk):
+        tokens = x.shape[0]
+        self._shape = (tokens, topk)
         self._device = x.device
         self._lock = Lock()
-        tokens, hidden = x.shape
-        experts = weight.shape[0]
-        self._logits_shape = (tokens, experts)
-        self._output_shape = (tokens, topk)
-        self._logits_dtype = (
-            torch.float32 if route == Route.DEEPSEEK_V4 else torch.bfloat16
-        )
-        self._ids_dtype = torch.int64 if route == Route.DEEPSEEK_V4 else torch.int32
-
-        state = self._lib.megagate_create(tokens, hidden, experts, route)
-        if not state:
-            raise RuntimeError("MUSA MegaGate could not prepare muDNN descriptors")
-        self._state = state
-        self._destroy = finalize(self, _destroy, self._lib, state, self._device)
-        self._destroy.atexit = False
-        logits = torch.empty(
-            self._logits_shape, dtype=self._logits_dtype, device=self._device
-        )
-        stream = torch_device_fn.current_stream().musa_stream
-        x_ptr, weight_ptr = x.data_ptr(), weight.data_ptr()
-        self._alignment = self._buffer_alignment(x_ptr, weight_ptr)
-        self._capacity = self._workspace_size(stream, x_ptr, weight_ptr, logits)
-
-    @staticmethod
-    def _buffer_alignment(x_ptr, weight_ptr):
-        pointers = x_ptr | weight_ptr
-        return min(pointers & -pointers, 256)
-
-    def _workspace_size(self, stream, x_ptr, weight_ptr, logits):
-        capacity = ctypes.c_size_t()
-        _check(
-            self._lib.megagate_workspace(
-                self._state,
-                stream,
-                x_ptr,
-                weight_ptr,
-                logits.data_ptr(),
-                ctypes.byref(capacity),
-            ),
-            "workspace query",
-        )
-        return capacity.value
-
-    def clear_cached_descriptors(self) -> None:
-        """Native descriptors keep shape metadata and bind pointers on every call."""
-
-    def __call__(self, x, gate_weight, correction_bias):
-        device = self._device
-        logits = torch.empty(
-            self._logits_shape, dtype=self._logits_dtype, device=device
-        )
-        weights = torch.empty(self._output_shape, dtype=torch.float32, device=device)
-        ids = torch.empty(self._output_shape, dtype=self._ids_dtype, device=device)
-        stream = torch_device_fn.current_stream().musa_stream
-        x_ptr, weight_ptr = x.data_ptr(), gate_weight.data_ptr()
-        alignment = self._buffer_alignment(x_ptr, weight_ptr)
-        # The native API binds pointers synchronously. Give each call its own
-        # workspace so concurrent streams can execute without sharing scratch.
-        with self._lock:
-            if alignment < self._alignment:
-                self._capacity = max(
-                    self._capacity,
-                    self._workspace_size(stream, x_ptr, weight_ptr, logits),
+        self._plan = None
+        ptr = ctypes.c_void_p
+        if topk == 8:
+            self._ids_dtype = torch.int32
+            self._config = 0 if tokens < 2048 else 1 if tokens <= 3805 else 5
+            lib = _load_library("_megagate_dsv32.mu")
+            self._prepare = lib.dsv32_create
+            self._prepare.argtypes = (ctypes.c_int, ptr, ptr, ptr, ctypes.c_int)
+            self._launch = lib.dsv32_launch
+            self._launch.argtypes = (ptr,) * 4
+            self._close = lib.dsv32_destroy
+        else:
+            self._ids_dtype = torch.int64
+            if tokens <= 3805:
+                src, flags = "_megagate_dsv4_ws.mu", ("STAGES=3",)
+            elif tokens in (7884, 8221):
+                src, flags = "_megagate_dsv4_nonws.mu", ("STAGES=2",)
+            else:
+                src, flags = "_megagate_dsv4_ws.mu", (
+                    "STAGES=2",
+                    "MIN_BLOCKS=3",
+                    "ONE_ATOM",
                 )
-                self._alignment = alignment
-            scratch = (
-                torch.empty(self._capacity, dtype=torch.uint8, device=device)
-                if self._capacity
-                else None
+            lib = _load_library(src, ("TILE_M=32", "TILE_K=32", *flags))
+            self._prepare = lib.dsv4_prepare
+            self._prepare.argtypes = (ptr, ptr, ctypes.c_int)
+            self._launch = lib.dsv4_launch
+            self._launch.argtypes = (ptr,) * 5
+            self._close = lib.dsv4_close
+        self._prepare.restype = ptr
+        self._launch.restype = ctypes.c_int
+        self._close.argtypes = (ptr,)
+        self._close.restype = None
+        self._bind(x, weight, bias)
+
+    def _bind(self, x, weight, bias):
+        pointers = (
+            x.data_ptr(),
+            weight.data_ptr(),
+            bias.data_ptr() if self._ids_dtype == torch.int32 else None,
+        )
+        if self._plan and self._pointers == pointers:
+            return
+        if self._ids_dtype == torch.int32:
+            plan = self._prepare(self._config, *pointers, self._shape[0])
+        else:
+            plan = self._prepare(*pointers[:2], self._shape[0])
+        if not plan:
+            raise RuntimeError(
+                "MUSA MegaGate could not prepare the single-kernel descriptors"
             )
-            status = self._lib.megagate_launch(
-                self._state,
-                stream,
-                x_ptr,
-                weight_ptr,
-                correction_bias.data_ptr() if correction_bias is not None else None,
-                logits.data_ptr(),
-                weights.data_ptr(),
-                ids.data_ptr(),
-                scratch.data_ptr() if scratch is not None else None,
-                self._capacity,
+        self._drop_plan()
+        self._plan = plan
+        self._pointers = pointers
+
+    def _drop_plan(self):
+        # The launch copies descriptor arguments by value before it returns.
+        if self._plan:
+            self._close(self._plan)
+            self._plan = None
+
+    def clear_cached_descriptors(self):
+        with self._lock:
+            self._drop_plan()
+
+    def __del__(self):
+        if getattr(self, "_plan", None):
+            self._close(self._plan)
+
+    def __call__(self, x, weight, bias):
+        weights = torch.empty(self._shape, device=self._device, dtype=torch.float32)
+        ids = torch.empty(self._shape, device=self._device, dtype=self._ids_dtype)
+        stream = torch_device_fn.current_stream().musa_stream
+        with self._lock:
+            self._bind(x, weight, bias)
+            args = (weights.data_ptr(), ids.data_ptr())
+            if self._ids_dtype == torch.int64:
+                args = (bias.data_ptr(), *args)
+            status = self._launch(self._plan, stream, *args)
+        if status:
+            raise RuntimeError(
+                f"MUSA MegaGate single-kernel launch failed with status {status}"
             )
-        _check(status, "launch")
         return weights, ids

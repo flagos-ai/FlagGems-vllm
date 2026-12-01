@@ -100,16 +100,17 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 EXPLICIT_SOURCE_TO_TESTS = {
     **{
         f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
-            "tests/test_megagate_mthreads.py"
+            "tests/test_megagate_mthreads.py",
+            "tests/test_megagate_mthreads_launches.py",
         ]
         for name in (
             "megagate.py",
             "_megagate_native.py",
-            "_megagate_native.mu",
-            "_megagate_dsv32.h",
-            "_megagate_dsv4.h",
-            "_megagate_qwen2048.h",
-            "_megagate_qwen4096.h",
+            "_megagate_qwen.py",
+            "_megagate_dsv4_ws.mu",
+            "_megagate_dsv4_nonws.mu",
+            "_megagate_dsv32.mu",
+            "_megagate_dsv32_route.h",
         )
     },
     **{
@@ -338,11 +339,11 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         for name in (
             "megagate.py",
             "_megagate_native.py",
-            "_megagate_native.mu",
-            "_megagate_dsv32.h",
-            "_megagate_dsv4.h",
-            "_megagate_qwen2048.h",
-            "_megagate_qwen4096.h",
+            "_megagate_qwen.py",
+            "_megagate_dsv4_ws.mu",
+            "_megagate_dsv4_nonws.mu",
+            "_megagate_dsv32.mu",
+            "_megagate_dsv32_route.h",
         )
     },
     **{

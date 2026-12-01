@@ -24,7 +24,7 @@ import torch
 
 from flaggems_vllm.runtime import torch_device_fn
 
-from . import _megagate_native
+from . import _megagate_native, _megagate_qwen
 
 
 class UnpreparedShapeError(RuntimeError):
@@ -41,11 +41,10 @@ class MegaGateProfile:
     routing: str
     uses_correction_bias: bool
     supported_tokens: tuple[int, ...]
-    native_route: _megagate_native.Route
 
     @property
     def source_leaf_by_tokens(self) -> dict[int, str]:
-        return {tokens: "mudnn_warp_routing" for tokens in self.supported_tokens}
+        return {tokens: self.routing for tokens in self.supported_tokens}
 
 
 _DSV4 = MegaGateProfile(
@@ -57,7 +56,6 @@ _DSV4 = MegaGateProfile(
     routing="sqrt_softplus_bias",
     uses_correction_bias=True,
     supported_tokens=(1028, 2048, 3076, 3805, 4100, 4835, 7884, 8221, 13021, 16384),
-    native_route=_megagate_native.Route.DEEPSEEK_V4,
 )
 _DSV32 = MegaGateProfile(
     name="dsv32",
@@ -68,7 +66,6 @@ _DSV32 = MegaGateProfile(
     routing="grouped_sigmoid_bias",
     uses_correction_bias=True,
     supported_tokens=(1028, 1756, 2048, 3076, 3805, 8276, 12292, 12372, 14305, 16384),
-    native_route=_megagate_native.Route.DEEPSEEK_V32,
 )
 _QWEN_H2048 = MegaGateProfile(
     name="qwen_h2048_e256_k8",
@@ -98,7 +95,6 @@ _QWEN_H2048 = MegaGateProfile(
         13422,
         16384,
     ),
-    native_route=_megagate_native.Route.QWEN_2048,
 )
 _QWEN_H4096 = MegaGateProfile(
     name="qwen_h4096_e512_k10",
@@ -122,7 +118,6 @@ _QWEN_H4096 = MegaGateProfile(
         13422,
         16384,
     ),
-    native_route=_megagate_native.Route.QWEN_4096,
 )
 
 PROFILES = {
@@ -186,7 +181,7 @@ class MegaGateContext:
             raise NotImplementedError(f"MUSA MegaGate supports {tuple(PROFILES)}")
         self._profile_spec = PROFILES[profile]
         self._lock = Lock()
-        self._prepared: dict[tuple[torch.device, int], _megagate_native.Prepared] = {}
+        self._prepared = {}
 
     @property
     def profile(self) -> str:
@@ -201,9 +196,8 @@ class MegaGateContext:
         return self._profile_spec.supported_tokens
 
     @property
-    def kernel_count_per_call(self) -> None:
-        """The projection kernel count is internal to muDNN."""
-        return None
+    def kernel_count_per_call(self) -> int:
+        return 1
 
     @property
     def source_leaf_by_tokens(self) -> dict[int, str]:
@@ -212,7 +206,17 @@ class MegaGateContext:
     @property
     def prepared_tokens(self) -> tuple[int, ...]:
         with self._lock:
-            return tuple(sorted({tokens for _, tokens in self._prepared}))
+            return tuple(sorted({tokens for _, tokens, _ in self._prepared}))
+
+    def _key(self, device, tokens):
+        # H4096 uses last-arrival routing with scratch and counters. Reuse is
+        # safe in stream order; another stream must prepare its own buffers.
+        stream = (
+            torch_device_fn.current_stream(device).musa_stream
+            if self._profile_spec is _QWEN_H4096
+            else None
+        )
+        return device, tokens, stream
 
     def prepare(
         self,
@@ -225,19 +229,21 @@ class MegaGateContext:
         tokens, device = _validate(
             self._profile_spec, x, gate_weight, correction_bias, routed_scaling_factor
         )
-        key = (device, tokens)
+        key = self._key(device, tokens)
         with self._lock:
             if key in self._prepared:
                 return
             if torch_device_fn.get_device_capability(device) != (3, 1):
                 raise NotImplementedError("MUSA MegaGate requires MP31")
             with torch_device_fn.device(device):
-                runner = _megagate_native.Prepared(
-                    x,
-                    gate_weight,
-                    self._profile_spec.topk,
-                    self._profile_spec.native_route,
-                )
+                if self._profile_spec.uses_correction_bias:
+                    runner = _megagate_native.Prepared(
+                        x, gate_weight, correction_bias, self._profile_spec.topk
+                    )
+                else:
+                    runner = _megagate_qwen.Prepared(
+                        x, gate_weight, self._profile_spec.topk
+                    )
             self._prepared[key] = runner
 
     def clear_cached_descriptors(self) -> None:
@@ -270,9 +276,11 @@ def megagate(
     tokens, device = _validate(
         context.profile_spec, x, gate_weight, correction_bias, routed_scaling_factor
     )
-    runner = context._prepared.get((device, tokens))
+    runner = context._prepared.get(context._key(device, tokens))
     if runner is None:
-        raise UnpreparedShapeError(f"T={tokens} was not prepared on {device}")
+        raise UnpreparedShapeError(
+            f"T={tokens} was not prepared on {device} for this stream"
+        )
     if device.index == torch_device_fn.current_device():
         return runner(x, gate_weight, correction_bias)
     with torch_device_fn.device(device):

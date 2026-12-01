@@ -240,6 +240,7 @@ def _assert_dsv4_fp32_reference(inputs, weights, ids):
     torch.testing.assert_close(weights, expected_weights, atol=5e-5, rtol=5e-4)
 
 
+@pytest.mark.megagate
 @pytest.mark.parametrize(("name", "tokens"), _REFERENCE_CASES)
 def test_megagate_mthreads_reference_matrix(name, tokens):
     profile = PROFILES[name]
@@ -247,6 +248,7 @@ def test_megagate_mthreads_reference_matrix(name, tokens):
     context = flaggems_vllm.create_megagate_context(profile=name)
     context.prepare(*inputs)
     assert context.prepared_tokens == (tokens,)
+    assert context.kernel_count_per_call == 1
     actual_weights, actual_ids = flaggems_vllm.megagate(*inputs, context=context)
     if profile.routing == "sqrt_softplus_bias" and not _supports_bf16_mm_fp32_output(
         inputs[0].device
@@ -280,3 +282,24 @@ def test_megagate_mthreads_native_rebind_and_ties(name):
         torch.testing.assert_close(indices, expected_ids)
         torch.testing.assert_close(weights, expected_weights, atol=5e-5, rtol=5e-4)
     context.close()
+
+
+def test_megagate_mthreads_qwen_workspace_is_stream_local():
+    profile = PROFILES["qwen_h4096_e512_k10"]
+    x, weight, _ = _random_inputs(profile, profile.supported_tokens[0])
+    context = flaggems_vllm.create_megagate_context(profile=profile.name)
+    context.prepare(x, weight)
+    current = torch_device_fn.current_stream()
+    other = torch_device_fn.Stream()
+    other.wait_stream(current)
+    with torch_device_fn.stream(other):
+        with pytest.raises(UnpreparedShapeError, match="stream"):
+            flaggems_vllm.megagate(x, weight, context=context)
+        context.prepare(x, weight)
+        weights2, ids2 = flaggems_vllm.megagate(x, weight, context=context)
+    weights1, ids1 = flaggems_vllm.megagate(x, weight, context=context)
+    current.wait_stream(other)
+    expected_weights, expected_ids = _profile_reference(profile, x, weight, None)
+    for weights, ids in ((weights1, ids1), (weights2, ids2)):
+        torch.testing.assert_close(ids, expected_ids)
+        torch.testing.assert_close(weights, expected_weights, atol=5e-5, rtol=5e-4)
