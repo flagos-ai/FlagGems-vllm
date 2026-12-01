@@ -194,7 +194,8 @@ def _loop_schedule(m, dtype):
     """(loop_unroll, prefetch distance) for the K loop of the (m, dtype) launch bucket.
 
     The K loop has 6 iterations at block_k=1024 (12 at 512), so unroll 6 is a full
-    unroll. Measured with CUDA graphs on H20, M=1..32, bit-exact against the plain loop:
+    unroll, except bf16 M=16 where unroll 2 is 11% faster and 3 or 6 are slower.
+    Measured with CUDA graphs on H20, M=1..32, bit-exact against the plain loop:
     unrolling gains 4-30% over the plain loop for most M; for bf16 M=2..4 the prefetch
     (reorder=1) adds up to 8 points on top. Buckets whose best gain is under 3%, or that
     the unroll slows down (fp32 M=17..18), keep the plain loop. Without the FlagTree
@@ -207,6 +208,8 @@ def _loop_schedule(m, dtype):
             return 6, 1
         if 5 <= m <= 12 or m >= 17:
             return 6, 0
+        if m == 16:
+            return 2, 0
         return 1, 0
     if m == 1 or 17 <= m <= 18:
         return 1, 0
