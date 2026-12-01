@@ -564,3 +564,10 @@ lora_shrink_grouped:
   - META: {BLOCK_M: 16, BLOCK_R: 32, BLOCK_K: 256}
     num_warps: 4
     num_stages: 2
+
+cooperative_topk_c550_row:
+  - META:
+      BASE_BINS: 256
+      BASE_CAP: 32
+    num_warps: 8
+    num_stages: 1
