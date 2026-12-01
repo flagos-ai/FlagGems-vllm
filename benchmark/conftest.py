@@ -388,6 +388,12 @@ def pytest_configure(config):
     global REPORT_FILE
     global REGISTERED_MARKS
 
+    # Register op_timeout marker for per-operator timeout control
+    config.addinivalue_line(
+        "markers",
+        "op_timeout(seconds): specify timeout in seconds for this operator benchmark",
+    )
+
     Config = BenchConfig()
 
     REGISTERED_MARKS = {
