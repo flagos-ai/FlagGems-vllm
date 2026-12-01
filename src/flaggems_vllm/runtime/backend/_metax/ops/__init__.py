@@ -15,9 +15,13 @@
 from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
     fused_recurrent_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
+    build_flashinfer_mixed_sparse_indices,
+)
 from flaggems_vllm.runtime.backend._metax.ops.compress_norm_mrope import (
     qwen4_compress_norm_mrope_store_groups,
 )
+from flaggems_vllm.runtime.backend._metax.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._metax.ops.cp_gather_indexer_k_quant_cache import (
     cp_gather_indexer_k_quant_cache,
 )
@@ -41,6 +45,7 @@ from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._metax.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -65,6 +70,8 @@ else:
     from flaggems_vllm.ops.persistent_topk import persistent_topk
 
 __all__ = [
+    "build_flashinfer_mixed_sparse_indices",
+    "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
     "fused_experts_impl",
@@ -75,6 +82,7 @@ __all__ = [
     "hc_combine",
     "inplace_fused_experts",
     "int8_einsum",
+    "mamba_mixer",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",

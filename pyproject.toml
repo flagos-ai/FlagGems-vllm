@@ -127,7 +127,7 @@ mthreads = [
     "flash-attn-3==0.2.7+musa",
     "flash-mla==0.2.7+musa",
     "tilelang-musa==0.1.12+musa.2",
-    "torchada==0.1.95",
+    "torchada==0.1.113",
     # tvm_ffi imports ml_dtypes from its Cython init without declaring it, and
     # ml_dtypes 0.7 is built against the NumPy 2 C-API: 0.6 is the newest build
     # that loads on the NumPy 1.26 every MUSA image runs.

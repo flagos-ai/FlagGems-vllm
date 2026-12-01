@@ -14,6 +14,9 @@
 
 
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.build_flashinfer_mixed_sparse_indices import (
+    build_flashinfer_mixed_sparse_indices,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_fn import causal_conv1d_fn
 from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_update import (
     causal_conv1d_update,
@@ -30,6 +33,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.compressor import (
     compressor_prepared,
     prepare_compressor_workspace,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.concat_and_cache_mla import (
+    concat_and_cache_mla,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._ascend.ops.cp_gather_indexer_k_quant_cache import (
     cp_gather_indexer_k_quant_cache,
@@ -39,6 +45,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.deep_gemm_fp8_o_proj import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.deepseek_v4_attention_combine_topk_swa_indices import (
     combine_topk_swa_indices,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.deepseek_v4_attention_compute_global_topk_indices_and_lens import (
+    compute_global_topk_indices_and_lens,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.deepseek_v4_attention_fused_q_kv_rmsnorm import (
     fused_q_kv_rmsnorm,
@@ -113,6 +122,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.pack_seq import pack_seq_triton
 from flaggems_vllm.runtime.backend._ascend.ops.pad_indexer_heads import (
     pad_indexer_heads,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.paged_kv_block_gather import (
+    paged_kv_block_gather,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.paged_scatter import paged_scatter_triton
 from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
@@ -126,6 +138,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.rejection_sampler import rejection_sample
+from flaggems_vllm.runtime.backend._ascend.ops.reshape_and_cache_flash import (
+    reshape_and_cache_flash,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
+    apply_rotary_pos_emb,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
@@ -139,6 +157,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_with_clamp import (
     silu_and_mul_with_clamp,
     silu_and_mul_with_clamp_out,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.skip_layernorm import skip_layer_norm
 from flaggems_vllm.runtime.backend._ascend.ops.slot_mappings import (
     compute_slot_mappings,
 )
@@ -165,8 +184,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarki
 
 __all__ = [
     "add_rms_norm",
+    "apply_rotary_pos_emb",
     "apply_trace_tokens",
     "build_compressor_metadata",
+    "build_flashinfer_mixed_sparse_indices",
     "causal_conv1d_fn",
     "causal_conv1d_update",
     "chunk_gated_delta_rule_fwd",
@@ -174,8 +195,10 @@ __all__ = [
     "combine_topk_swa_indices",
     "compressor",
     "compressor_prepared",
+    "compute_global_topk_indices_and_lens",
     "compute_slot_mappings",
     "compute_topk_scores",
+    "concat_and_cache_mla",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
@@ -211,6 +234,7 @@ __all__ = [
     "outplace_fused_experts",
     "pack_seq_triton",
     "pad_indexer_heads",
+    "paged_kv_block_gather",
     "paged_scatter_triton",
     "per_token_group_quant_fp8",
     "persistent_topk",
@@ -223,11 +247,13 @@ __all__ = [
     "qwen4_qsa_mqa_paged_dot",
     "qwen4_store_qsa_kv_rows",
     "rejection_sample",
+    "reshape_and_cache_flash",
     "scaled_int8_quant",
     "scatter_conv_state",
     "scatter_kda_state",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
+    "skip_layer_norm",
     "sparse_attn_sharedkv",
     "sparse_flash_attention",
     "SUPPORTED_FP8_DTYPE",
