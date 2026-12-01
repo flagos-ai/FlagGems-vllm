@@ -96,3 +96,7 @@ elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.FLA import (  # noqa: F811
         fused_sigmoid_gating_delta_rule_update,
     )
+elif _runtime.device.vendor_name == "tsingmicro":
+    from flaggems_vllm.runtime.backend._tsingmicro.tx81.ops.FLA import (  # noqa: F811
+        chunk_gated_delta_rule_fwd,
+    )
