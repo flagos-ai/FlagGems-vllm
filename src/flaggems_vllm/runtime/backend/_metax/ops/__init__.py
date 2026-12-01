@@ -15,6 +15,9 @@
 from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
     fused_recurrent_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
+    fused_sigmoid_gating_delta_rule_update,
+)
 from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -78,6 +81,7 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_gated_delta_rule_packed_decode",
+    "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16",
     "hc_combine",
     "inplace_fused_experts",
