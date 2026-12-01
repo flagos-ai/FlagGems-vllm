@@ -156,7 +156,16 @@ TLE_FLASHMLA_PREFILL_WORKER_NUM_WARPS = 4
         triton.Config({"BK": 32, "BH": 64}, num_warps=4, num_stages=2),
         triton.Config({"BK": 32, "BH": 32}, num_warps=4, num_stages=2),
     ],
-    key=["SQ", "HQ", "DQK", "SKV", "TOPK", "HAVE_ATTN_SINK", "HAVE_TOPK_LENGTH"],
+    key=[
+        "SQ",
+        "HQ",
+        "DQK",
+        "SKV",
+        "TOPK",
+        "HAVE_ATTN_SINK",
+        "HAVE_TOPK_LENGTH",
+        "NUM_SPLITS",
+    ],
 )
 @triton.jit
 def triton_flash_mla_sparse_fwd(
@@ -186,11 +195,14 @@ def triton_flash_mla_sparse_fwd(
     TOPK: tl.constexpr,  # topk
     HAVE_ATTN_SINK: tl.constexpr,
     HAVE_TOPK_LENGTH: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
     BK: tl.constexpr,
     BH: tl.constexpr,
 ):
     num_head_blocks: tl.constexpr = (HQ + BH - 1) // BH
     pid = tl.program_id(0)
+    split = pid % NUM_SPLITS
+    pid = pid // NUM_SPLITS
     i_sq = pid // num_head_blocks
     i_sq = i_sq.to(tl.int64)  # prevent mul overflow
     i_gbh = pid % num_head_blocks
@@ -205,9 +217,10 @@ def triton_flash_mla_sparse_fwd(
     t_base = indices + i_sq * stride_tm
     attn_sink_ptr = attn_sink + gbh_base if HAVE_ATTN_SINK else 0
     topk_length_ptr = topk_length + i_sq if HAVE_TOPK_LENGTH else 0
-    o_base = output + i_sq * stride_om + gbh_base * stride_oh
-    max_log_base = max_logits + i_sq * stride_mm + gbh_base
-    l_base = lse + i_sq * stride_lm + gbh_base
+    output_row = split * SQ + i_sq
+    o_base = output + output_row * stride_om + gbh_base * stride_oh
+    max_log_base = max_logits + output_row * stride_mm + gbh_base
+    l_base = lse + output_row * stride_lm + gbh_base
 
     offs_h = tl.arange(0, BH)
     offs_d = tl.arange(0, BDP)
@@ -230,7 +243,14 @@ def triton_flash_mla_sparse_fwd(
 
     topk_len = tl.load(topk_length_ptr) if HAVE_TOPK_LENGTH else TOPK
     NK = tl.cdiv(topk_len, BK)
-    for ck in range(NK):
+    if NUM_SPLITS > 1:
+        tiles: tl.constexpr = tl.cdiv(TOPK, BK)
+        first_tile = tiles * split // NUM_SPLITS
+        end_tile = tl.minimum(NK, tiles * (split + 1) // NUM_SPLITS)
+    else:
+        first_tile = 0
+        end_tile = NK
+    for ck in range(first_tile, end_tile):
         # step1: load indices
         t_ptr = BK * ck + offs_t  # [BK]
         t_msk = t_ptr < topk_len
@@ -282,9 +302,14 @@ def triton_flash_mla_sparse_fwd(
         qk = tl.where(mask_ids[None, :], qk, float("-inf"))  # [BH, BK]
         # step5: lse=logsumexp(qk), loop part
         new_max = tl.maximum(max_log, tl.max(qk, axis=1))  # [BH]
-        exp_qk = tl.math.exp(qk - new_max[:, None])  # [BH, BK]
+        if NUM_SPLITS > 1:
+            # Each split can start with an entirely masked tile.
+            norm_max = tl.where(new_max == float("-inf"), 0.0, new_max)
+        else:
+            norm_max = new_max
+        exp_qk = tl.math.exp(qk - norm_max[:, None])  # [BH, BK]
         sum_qk = tl.sum(exp_qk, axis=1)  # [BH]
-        alpha = tl.math.exp(max_log - new_max)  # [BH]
+        alpha = tl.math.exp(max_log - norm_max)  # [BH]
         sum_exp = sum_exp * alpha + sum_qk  # [BH]
         # step6: exp(qk-lse) @ gathered_kv.trans(), loop part
         acc0 = tl.dot(
@@ -308,11 +333,13 @@ def triton_flash_mla_sparse_fwd(
 
     # step8: lse=logsumexp(qk) final part, store lse
     orig_lse = max_log + tl.math.log(sum_exp)
-    lse_out = tl.where(valid_mask, orig_lse, float("inf"))
+    lse_out = tl.where(
+        valid_mask, orig_lse, float("-inf") if NUM_SPLITS > 1 else float("inf")
+    )
     tl.store(l_base + offs_h, lse_out)  # [BH], float32
 
     # step9: exp(qk-lse) @ gathered_kv.trans(), final part
-    if HAVE_ATTN_SINK:
+    if HAVE_ATTN_SINK and NUM_SPLITS == 1:
         # step10: attn_sink
         sink = tl.load(attn_sink_ptr + offs_h)  # [BH]
         sum_exp_new_lse = tl.math.exp(orig_lse) + tl.math.exp(sink)
@@ -324,8 +351,53 @@ def triton_flash_mla_sparse_fwd(
     out_vals1 = tl.where(valid_mask[:, None], acc1 * factor[:, None], 0.0)
     # step11: store output
     o_ptr = o_base + offs_h[:, None] * stride_oh + offs_d[None, :]  # [BH, BDP]
-    tl.store(o_ptr, out_vals0.to(tl.bfloat16))
-    tl.store(o_ptr + BDP, out_vals1.to(tl.bfloat16))
+    tl.store(o_ptr, out_vals0.to(output.dtype.element_ty))
+    tl.store(o_ptr + BDP, out_vals1.to(output.dtype.element_ty))
+
+
+@triton.jit
+def _combine_sparse_prefill_splits(
+    partial_out,
+    partial_max,
+    partial_lse,
+    attn_sink,
+    output,
+    max_logits,
+    lse,
+    ROWS: tl.constexpr,
+    HEADS: tl.constexpr,
+    VALUE_DIM: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    SPLIT_TILE: tl.constexpr,
+    HAVE_ATTN_SINK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    splits = tl.arange(0, SPLIT_TILE)
+    cols = tl.arange(0, VALUE_DIM)
+    offsets = splits * ROWS + row
+    valid_split = splits < NUM_SPLITS
+    local_lse = tl.load(partial_lse + offsets, valid_split, float("-inf"))
+    local_max = tl.load(partial_max + offsets, valid_split, float("-inf"))
+    largest = tl.max(local_lse, 0)
+    has_keys = largest != float("-inf")
+    pivot = tl.where(has_keys, largest, 0.0)
+    weights = tl.math.exp(local_lse - pivot)
+    denom = tl.where(has_keys, tl.sum(weights, 0), 1.0)
+    combined_lse = pivot + tl.math.log(denom)
+    values = tl.load(
+        partial_out + offsets[:, None] * VALUE_DIM + cols[None, :],
+        valid_split[:, None],
+        other=0.0,
+    )
+    values = tl.sum(values * weights[:, None], 0) / denom
+    if HAVE_ATTN_SINK:
+        sink = tl.load(attn_sink + row % HEADS)
+        values = tl.where(
+            has_keys, values / (1.0 + tl.math.exp(sink - combined_lse)), 0.0
+        )
+    tl.store(output + row * VALUE_DIM + cols, values)
+    tl.store(max_logits + row, tl.max(local_max, 0))
+    tl.store(lse + row, tl.where(has_keys, combined_lse, float("inf")))
 
 
 if HAS_TLE_FLASHMLA_SPARSE:
@@ -1256,8 +1328,10 @@ def flash_mla_sparse_fwd(
     max_logits = torch.empty((SQ, HQ), device=q.device, dtype=torch.float32)
     lse = torch.empty((SQ, HQ), device=q.device, dtype=torch.float32)
 
+    num_splits = 1
+
     def triton_grid(META):
-        return (triton.cdiv(HQ, META["BH"]) * SQ,)
+        return (triton.cdiv(HQ, META["BH"]) * SQ * num_splits,)
 
     if _can_use_tle_flash_mla_sparse_fwd(q, kv, indices, d_v, topk_length):
         from triton.tools.tensor_descriptor import TensorDescriptor
@@ -1313,6 +1387,25 @@ def flash_mla_sparse_fwd(
     # The integer gather uses signed 32-bit offsets. Keep large pools on the
     # BF16 gather path with 64-bit addressing.
     kv_arg = kv.view(torch.uint16) if kv.nbytes <= (1 << 31) else kv
+    if SQ and kv_arg.dtype == torch.uint16 and q.device.type == "gcu":
+        # Amortize the merge by splitting long scans on an underfilled grid.
+        # Count groups with the smallest BH and tiles with the largest BK.
+        groups = SQ * triton.cdiv(HQ, 32)
+        kv_tiles = triton.cdiv(TOPK, 64)
+        if kv_tiles >= max(8, groups):
+            num_splits = max(1, min(48 // groups, kv_tiles))
+
+    if num_splits > 1:
+        partial_shape = (num_splits, SQ, HQ)
+        partial_out = torch.empty(
+            (*partial_shape, DV), device=q.device, dtype=torch.float32
+        )
+        partial_max = torch.empty(partial_shape, device=q.device, dtype=torch.float32)
+        partial_lse = torch.empty_like(partial_max)
+        target = (partial_out, partial_max, partial_lse)
+    else:
+        target = (output, max_logits, lse)
+
     triton_flash_mla_sparse_fwd[triton_grid](
         q,
         kv_arg,
@@ -1320,9 +1413,7 @@ def flash_mla_sparse_fwd(
         attn_sink,
         topk_length,
         sm_scale,
-        output,
-        max_logits,
-        lse,
+        *target,
         q.stride(1),
         q.stride(0),
         kv.stride(1),
@@ -1340,5 +1431,22 @@ def flash_mla_sparse_fwd(
         TOPK,
         attn_sink is not None,
         topk_length is not None,
+        num_splits,
     )
+    if num_splits > 1:
+        _combine_sparse_prefill_splits[(SQ * HQ,)](
+            *target,
+            attn_sink,
+            output,
+            max_logits,
+            lse,
+            SQ * HQ,
+            HQ,
+            DV,
+            num_splits,
+            triton.next_power_of_2(num_splits),
+            attn_sink is not None,
+            num_warps=4,
+            num_stages=1,
+        )
     return output, max_logits, lse
