@@ -638,6 +638,16 @@ mthreads_marlin_moe_gemv:
     num_warps: 4
     num_stages: 1
 
+lora_shrink_gemv:
+  - META: {BLOCK_R: 1, BLOCK_K: 1024}
+    num_warps: 4
+    num_stages: 1
+
+lora_shrink_grouped:
+  - META: {BLOCK_M: 32, BLOCK_R: 32, BLOCK_K: 256}
+    num_warps: 4
+    num_stages: 1
+
 triton_reshape_and_cache_flash:
   - META: {TILE: 256}
     num_warps: 4

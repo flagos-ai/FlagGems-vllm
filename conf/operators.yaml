@@ -1100,6 +1100,20 @@ ops:
   - DataMovement
   stages:
   - beta: '0.3'
+- id: fused_kimi_k3_mla_key_concat_ds_mla_insert
+  description: >-
+    Build Kimi-K3 prefill full keys, optionally apply RoPE to Q in place,
+    and insert latent keys into paged 656-byte E4M3FN MLA cache records.
+  for:
+  - _C.fused_kimi_k3_mla_key_concat_ds_mla_insert
+  labels:
+  - fused
+  - vLLM
+  - Attention
+  kind:
+  - Quantization
+  stages:
+  - beta: '0.3'
 - id: fused_kimi_k3_mla_key_concat_kv_cache_insert
   description: >-
     Assemble per-head Kimi-K3 prefill keys and insert shared latent keys into the
@@ -1712,6 +1726,18 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: insert_context_kv
+  description: Apply GPT-J RoPE to normalized DeepSeek DSpark KV and write the
+    requested rows into the paged sliding-window cache in place.
+  for:
+  - vllm.models.deepseek_v41.nvidia.dspark._insert_context_kv
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: instance_norm
   description: 'Apply Instance Normalization independently for each channel in every
     data sample within a batch.
