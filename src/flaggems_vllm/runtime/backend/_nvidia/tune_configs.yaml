@@ -2020,3 +2020,39 @@ flash_mla_sparse_fwd:
   - META: {BK: 64, BH: 64}
     num_warps: 8
     num_stages: 4
+
+marlin_gemm_w4a16:
+  - META: {}
+    num_warps: 4
+    num_stages: 3
+  - META: {}
+    num_warps: 8
+    num_stages: 3
+
+marlin_gemm_group128:
+  - META: {BLOCK_M: 16, BLOCK_N: 32}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 16, BLOCK_N: 64}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 16, BLOCK_N: 64}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 16, BLOCK_N: 64}
+    num_warps: 4
+    num_stages: 2
+  - META: {BLOCK_M: 32, BLOCK_N: 64}
+    num_warps: 4
+    num_stages: 1
+
+marlin_gemm_group128_gemv:
+  - META: {BLOCK_N_PAIRS: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_N_PAIRS: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_N_PAIRS: 8}
+    num_warps: 4
+    num_stages: 1
