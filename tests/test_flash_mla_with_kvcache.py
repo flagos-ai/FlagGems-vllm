@@ -26,10 +26,14 @@ from . import conftest as cfg
 
 # CUDA reference
 try:
-    from vllm.third_party.flashmla.flash_mla_interface import (
+    from vllm.plugins import load_general_plugins
+
+    # Bind the platform's native provider before importing the vLLM wrapper.
+    load_general_plugins()
+    from vllm.v1.attention.ops.flashmla import (
         flash_mla_with_kvcache as cuda_flash_mla,
     )
-    from vllm.third_party.flashmla.flash_mla_interface import (
+    from vllm.v1.attention.ops.flashmla import (
         get_mla_metadata as cuda_get_mla_metadata,
     )
 

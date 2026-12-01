@@ -25,10 +25,14 @@ import flaggems_vllm
 from . import base
 
 try:
-    from vllm.third_party.flashmla.flash_mla_interface import (
+    from vllm.plugins import load_general_plugins
+
+    # Bind the platform's native provider before importing the vLLM wrapper.
+    load_general_plugins()
+    from vllm.v1.attention.ops.flashmla import (
         flash_mla_with_kvcache as cuda_flash_mla,
     )
-    from vllm.third_party.flashmla.flash_mla_interface import (
+    from vllm.v1.attention.ops.flashmla import (
         get_mla_metadata as cuda_get_mla_metadata,
     )
 
@@ -37,11 +41,11 @@ except ImportError:
     HAS_CUDA_FLASHMLA = False
 
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
-    flash_mla_with_kvcache as triton_flash_mla,
-)
-from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
 )
+
+# Match the functional tests and the public backend dispatch.
+triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
 
 FP8_MAX = 448.0
 
