@@ -145,6 +145,7 @@ def test_marlin_gemm(shape, dtype, atol):
     a, b_q_weight, b_scales, _, ref = _make_inputs(
         size_m, size_n, size_k, dtype, device
     )
+    ref = utils.to_reference(ref)
 
     out = _run_marlin_gemm(a, b_q_weight, b_scales, size_m, size_n, size_k)
 
@@ -159,6 +160,7 @@ def test_marlin_gemm_with_bias():
     a, b_q_weight, b_scales, b_bias, ref = _make_inputs(
         32, 256, 256, torch.float16, device, with_bias=True
     )
+    ref = utils.to_reference(ref)
 
     out = _run_marlin_gemm(a, b_q_weight, b_scales, 32, 256, 256, b_bias=b_bias)
 
@@ -170,6 +172,7 @@ def test_marlin_gemm_with_bias():
 def test_marlin_gemm_out_buffer():
     device = flaggems_vllm.device
     a, b_q_weight, b_scales, _, ref = _make_inputs(16, 256, 256, torch.float16, device)
+    ref = utils.to_reference(ref)
     c = torch.empty((16, 256), dtype=torch.float16, device=device)
 
     out = _run_marlin_gemm(a, b_q_weight, b_scales, 16, 256, 256, c=c)
