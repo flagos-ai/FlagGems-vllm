@@ -2029,96 +2029,142 @@ flash_mla_sparse_fwd:
 # grid is N / BLOCK_N and the pipeline stages of the x and weight tiles share
 # the program's shared memory. The autotuner also drops a config whose stages
 # need more shared memory than a program may use.
-# SLIM = 1: a program reads BLOCK_N rows of the weight straight into registers,
-# with no shared memory, so the grid is N / BLOCK_N. Small programs with one
-# warp streamed fastest on H100. The autotuner also drops a config whose
-# product tile (M rounded up to a power of two, times BLOCK_N, times BLOCK_K)
-# is too large for the registers.
+# SLIM = 1: one program multiplies and adds BLOCK_N weight rows with the rows
+# of x on the CUDA cores, so the grid is N / BLOCK_N. A software pipeline of
+# STAGES steps brings every K step into shared memory, and the program keeps
+# one FP32 accumulator per K element in registers until the loop is done. The
+# autotuner also drops a config whose accumulators per thread, that is M
+# times BLOCK_N times BLOCK_K over the threads of a program, are more than
+# 128.
 # Every config carries the same fields, STAGES and num_stages with equal
 # values: the tuner keeps its results per operator in one table whose columns
 # come from the first config written. The SLIM = 1 loop has no tl.dot to
 # pipeline it, so it reads the depth from STAGES through tl.range. The
 # SLIM = 0 loop is pipelined by the launch option num_stages and does not read
 # STAGES.
+# The candidates were chosen on H100 with the score of _bench_config in the
+# operator, on the 28 shapes with the token counts 1, 2, 3, 4, 8 and 16. Every
+# SLIM = 1 config of BLOCK_N 1 to 8, BLOCK_K 128 to 1024, 1 or 2 warps and 2 to
+# 4 stages was measured, and so was BLOCK_N 4 with BLOCK_K 256 and 4 warps,
+# which is the fastest at 8 tokens on (768, 7168) and (1536, 7168). These keep
+# each group within 2% of its best measured config.
+# On 2026-11-30 thirteen more were added, timed with the L2 flushed as the
+# benchmark's kernel mode does: SLIM = 1 with 4 warps and 512-wide steps, the
+# fastest from 5 to 8 tokens on the shapes of K 7168 where the rows of x are
+# taken in groups, SLIM = 1 with 4 to 6 stages and with one warp for the
+# small token counts and the K of 1536, and SLIM = 0 with two warps,
+# since on a tile of 16 rows more warps repeat the same work, with 512-wide
+# steps and 4 or 5 stages, which is the fastest from 7 tokens up on every
+# shape of K 7168.
 try_low_latency_gemm:
-  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 128, STAGES: 4}
-    num_warps: 4
-    num_stages: 4
   - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 128, STAGES: 6}
     num_warps: 4
     num_stages: 6
-  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 256, STAGES: 3}
-    num_warps: 4
-    num_stages: 3
-  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 256, STAGES: 5}
-    num_warps: 4
-    num_stages: 5
-  - META: {SLIM: 0, BLOCK_N: 32, BLOCK_K: 64, STAGES: 4}
+  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 128, STAGES: 4}
     num_warps: 4
     num_stages: 4
-  - META: {SLIM: 0, BLOCK_N: 32, BLOCK_K: 128, STAGES: 3}
-    num_warps: 4
-    num_stages: 3
   - META: {SLIM: 0, BLOCK_N: 32, BLOCK_K: 128, STAGES: 5}
     num_warps: 4
     num_stages: 5
-  - META: {SLIM: 0, BLOCK_N: 32, BLOCK_K: 128, STAGES: 4}
-    num_warps: 8
-    num_stages: 4
-  - META: {SLIM: 0, BLOCK_N: 32, BLOCK_K: 256, STAGES: 4}
+  - META: {SLIM: 0, BLOCK_N: 32, BLOCK_K: 128, STAGES: 3}
     num_warps: 4
-    num_stages: 4
+    num_stages: 3
   - META: {SLIM: 0, BLOCK_N: 64, BLOCK_K: 128, STAGES: 3}
-    num_warps: 8
-    num_stages: 3
-  - META: {SLIM: 0, BLOCK_N: 64, BLOCK_K: 256, STAGES: 3}
-    num_warps: 8
-    num_stages: 3
-  - META: {SLIM: 0, BLOCK_N: 128, BLOCK_K: 64, STAGES: 3}
     num_warps: 8
     num_stages: 3
   - META: {SLIM: 0, BLOCK_N: 128, BLOCK_K: 128, STAGES: 2}
     num_warps: 8
     num_stages: 2
-  - META: {SLIM: 1, BLOCK_N: 1, BLOCK_K: 128, STAGES: 4}
-    num_warps: 1
+  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 256, STAGES: 5}
+    num_warps: 4
+    num_stages: 5
+  - META: {SLIM: 0, BLOCK_N: 32, BLOCK_K: 256, STAGES: 4}
+    num_warps: 4
     num_stages: 4
+  - META: {SLIM: 1, BLOCK_N: 2, BLOCK_K: 128, STAGES: 2}
+    num_warps: 1
+    num_stages: 2
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 128, STAGES: 3}
+    num_warps: 1
+    num_stages: 3
   - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 128, STAGES: 4}
     num_warps: 1
     num_stages: 4
-  - META: {SLIM: 1, BLOCK_N: 8, BLOCK_K: 128, STAGES: 2}
-    num_warps: 2
-    num_stages: 2
-  - META: {SLIM: 1, BLOCK_N: 2, BLOCK_K: 256, STAGES: 4}
+  - META: {SLIM: 1, BLOCK_N: 8, BLOCK_K: 128, STAGES: 4}
     num_warps: 1
+    num_stages: 4
+  - META: {SLIM: 1, BLOCK_N: 8, BLOCK_K: 128, STAGES: 4}
+    num_warps: 2
     num_stages: 4
   - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 256, STAGES: 4}
     num_warps: 1
     num_stages: 4
-  - META: {SLIM: 1, BLOCK_N: 8, BLOCK_K: 256, STAGES: 2}
-    num_warps: 1
-    num_stages: 2
-  - META: {SLIM: 1, BLOCK_N: 8, BLOCK_K: 256, STAGES: 4}
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 256, STAGES: 3}
+    num_warps: 2
+    num_stages: 3
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 256, STAGES: 4}
     num_warps: 2
     num_stages: 4
-  - META: {SLIM: 1, BLOCK_N: 1, BLOCK_K: 512, STAGES: 4}
-    num_warps: 1
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 256, STAGES: 4}
+    num_warps: 4
     num_stages: 4
-  - META: {SLIM: 1, BLOCK_N: 2, BLOCK_K: 512, STAGES: 4}
+  - META: {SLIM: 1, BLOCK_N: 2, BLOCK_K: 512, STAGES: 3}
+    num_warps: 2
+    num_stages: 3
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 512, STAGES: 3}
     num_warps: 1
-    num_stages: 4
+    num_stages: 3
   - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 512, STAGES: 4}
-    num_warps: 1
-    num_stages: 4
-  - META: {SLIM: 1, BLOCK_N: 8, BLOCK_K: 512, STAGES: 2}
-    num_warps: 1
-    num_stages: 2
-  - META: {SLIM: 1, BLOCK_N: 1, BLOCK_K: 1024, STAGES: 4}
-    num_warps: 1
-    num_stages: 4
-  - META: {SLIM: 1, BLOCK_N: 2, BLOCK_K: 1024, STAGES: 4}
     num_warps: 2
     num_stages: 4
-  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 1024, STAGES: 2}
+  - META: {SLIM: 1, BLOCK_N: 2, BLOCK_K: 1024, STAGES: 2}
     num_warps: 2
     num_stages: 2
+  - META: {SLIM: 1, BLOCK_N: 2, BLOCK_K: 1024, STAGES: 3}
+    num_warps: 2
+    num_stages: 3
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 1024, STAGES: 3}
+    num_warps: 2
+    num_stages: 3
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 1024, STAGES: 4}
+    num_warps: 2
+    num_stages: 4
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 256, STAGES: 6}
+    num_warps: 4
+    num_stages: 6
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 256, STAGES: 6}
+    num_warps: 2
+    num_stages: 6
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 512, STAGES: 5}
+    num_warps: 1
+    num_stages: 5
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 256, STAGES: 8}
+    num_warps: 1
+    num_stages: 8
+  - META: {SLIM: 1, BLOCK_N: 8, BLOCK_K: 256, STAGES: 8}
+    num_warps: 2
+    num_stages: 8
+  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 512, STAGES: 5}
+    num_warps: 2
+    num_stages: 5
+  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 512, STAGES: 4}
+    num_warps: 2
+    num_stages: 4
+  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 256, STAGES: 5}
+    num_warps: 2
+    num_stages: 5
+  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 128, STAGES: 8}
+    num_warps: 2
+    num_stages: 8
+  - META: {SLIM: 0, BLOCK_N: 16, BLOCK_K: 512, STAGES: 3}
+    num_warps: 2
+    num_stages: 3
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 512, STAGES: 3}
+    num_warps: 4
+    num_stages: 3
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 512, STAGES: 4}
+    num_warps: 4
+    num_stages: 4
+  - META: {SLIM: 1, BLOCK_N: 4, BLOCK_K: 512, STAGES: 5}
+    num_warps: 4
+    num_stages: 5

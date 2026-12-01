@@ -51,8 +51,16 @@ def _native_slot(*args, **kwargs):
 class TryLowLatencyGemmBenchmark(base.Benchmark):
     """Time FlagGems-vllm and vLLM on the same (N, K, M) bindings.
 
-    vLLM applies only where its table for the current GPU has a winner. Where it
-    returns None, the native latency stays empty and the result records why.
+    The operator applies where vLLM 0.32.0 applies on this GPU, and nowhere
+    else. A binding that neither takes is skipped and the result records why.
+    Where vLLM returns None and the operator applies, the native latency stays
+    empty and the result records why.
+
+    The baseline is the call vLLM's model code makes, a quant method that
+    holds the plan it was built with. vLLM's public ``try_low_latency_gemm``
+    looks the table up and rebuilds its plan on every call; its own docstring
+    says production does not use that path. It decides which bindings apply,
+    and it is the fallback for the timing where the model code has no call.
     """
 
     DEFAULT_SHAPE_DESC = "N, K, M"
@@ -76,7 +84,9 @@ class TryLowLatencyGemmBenchmark(base.Benchmark):
             self.native_reason = "resolved native aliases the candidate callable"
 
     def set_more_shapes(self):
-        # Every projection vLLM measures, with every token count it accepts.
+        # Every projection of the three vLLM tables, with every token count
+        # from 1 to 16. The operator answers only where the table of this GPU
+        # registers the binding.
         return [(n, k, m) for n, k in workloads.ALL_PROJECTIONS for m in range(1, 17)]
 
     def record_shapes(self, *args, **kwargs):
@@ -102,8 +112,32 @@ class TryLowLatencyGemmBenchmark(base.Benchmark):
                     self._native_reason = (
                         f"native qualification: {type(exc).__name__}: {exc}"
                     )
+            output = self.gems_op(x, weight)
+            if output is None:
+                # The operator applies where vLLM 0.32.0 applies and nowhere else.
+                if not self._native_reason:
+                    raise AssertionError(
+                        f"FlagGems-vllm returns None for (N, K, M) = ({n}, {k}, {m}) "
+                        "where vLLM applies"
+                    )
+                misses.append(
+                    {
+                        "shape": [n, k, m],
+                        "reason": (
+                            f"neither vLLM nor FlagGems-vllm applies to "
+                            f"(N, K, M) = ({n}, {k}, {m}) on this device"
+                        ),
+                    }
+                )
+                continue
             # Candidate failures remain hard failures.
-            _check_full_output(self.gems_op(x, weight), x, weight)
+            _check_full_output(output, x, weight)
+            # The time to beat is the call the model code of vLLM makes.
+            self._baseline = native
+            if native is not None and not self._native_reason:
+                model_path = workloads.model_path(n, k)
+                if model_path is not None and model_path(x, weight) is not None:
+                    self._baseline = model_path
             yield x, weight, {}
             if self._native_reason:
                 misses.append({"shape": [n, k, m], "reason": self._native_reason})
@@ -124,7 +158,7 @@ class TryLowLatencyGemmBenchmark(base.Benchmark):
         if not candidate:
             if self._native_reason:
                 return None
-            op = self.native_op
+            op = self._baseline
         try:
             latency = super().get_latency(op, *args, **kwargs)
             if not math.isfinite(latency) or latency <= 0:

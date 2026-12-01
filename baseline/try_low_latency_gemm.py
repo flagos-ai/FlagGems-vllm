@@ -60,7 +60,6 @@ OTHER_PROJECTIONS = (
     (10240, 7168),
 )
 ALL_PROJECTIONS = SM90_PROJECTIONS + OTHER_PROJECTIONS
-TOKENS = (1, 2, 4, 8, 16)
 
 
 def native():
@@ -83,16 +82,63 @@ def native():
     return op
 
 
+class _Layer:
+    """What the apply of a quant method reads from the layer it is given."""
+
+    weight = None
+
+
+def model_path(n, k):
+    """The call vLLM's model code makes for a weight of this (N, K), or None.
+
+    vLLM's public ``try_low_latency_gemm`` looks the table up and rebuilds its
+    plan on every call. Its docstring says production does not use that path:
+    the model code calls ``apply`` of a quant method that holds the plan it was
+    built with. That call is the one to time.
+    """
+    if native() is None:
+        return None
+    module = importlib.import_module(NATIVE_MODULE)
+    table = module._low_latency_table()
+    spec = table.get((n, k)) if table is not None else None
+    if spec is None:
+        return None
+    method = module.KimiK3LowLatencyLinearMethod(
+        module._build_plan(spec), module._build_residual_plan(spec)
+    )
+    layer = _Layer()
+
+    def apply(x, weight):
+        layer.weight = weight
+        return method.apply(layer, x)
+
+    return apply
+
+
 def grid():
-    """SM90 projections by five token counts: 90 bindings, all BF16."""
-    return [{"n": n, "k": k, "m": m} for n, k in SM90_PROJECTIONS for m in TOKENS]
+    """The bindings the vLLM table of the current GPU registers, all BF16.
+
+    Taken from vLLM itself: every (N, K) of its table for this device, with
+    the token counts it registers without a residual. The operator applies to
+    the same bindings.
+    """
+    module = importlib.import_module(NATIVE_MODULE)
+    table = module._low_latency_table()
+    if table is None:
+        raise RuntimeError("vLLM has no low-latency GEMM table for this device")
+    return [
+        {"n": n, "k": k, "m": m}
+        for (n, k), spec in sorted(table.items())
+        for m in sorted(set(spec.dsv3_tokens) | {t for t, _ in spec.cute_configs})
+    ]
 
 
 def unsupported_reason(binding, dtype):
     """Why vLLM's kernel does not serve this binding, or None when it does.
 
     vLLM answers this itself. Its try_low_latency_gemm returns None for a shape
-    and token count that the table of the current GPU has no winner for.
+    and token count that the table of the current GPU does not register, and
+    so does the operator.
     """
     op = native()
     if op is None:
