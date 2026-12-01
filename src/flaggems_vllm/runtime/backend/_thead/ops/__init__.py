@@ -15,6 +15,9 @@
 
 import flag_gems
 
+from flaggems_vllm.runtime.backend._thead.FLA.fused_sigmoid_gating_delta_rule_update import (
+    fused_sigmoid_gating_delta_rule_update,
+)
 from flaggems_vllm.runtime.backend._thead.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -72,6 +75,7 @@ __all__ = [
     "flash_mla_with_kvcache",
     "fused_experts_impl",
     "fused_q_kv_rmsnorm",
+    "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "get_num_sampled_and_rejected",
