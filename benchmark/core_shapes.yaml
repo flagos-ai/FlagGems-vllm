@@ -927,3 +927,67 @@ W8A8BlockMatmulBenchmark:
     - [16, 4096, 7168]
     - [64, 4096, 7168]
   shape_desc: "M, N, K"
+
+mamba_mixer2:
+  # IDs from the frozen vLLM 0.24.0 matrix in baseline/mamba_mixer2.py.
+  shapes:
+    - [ssu_b3_h32_p64_n16_g1_float32]
+    - [ssu_b3_h64_p64_n64_g4_float32]
+    - [ssu_b3_h32_p64_n16_g1_bfloat16]
+    - [ssu_b3_h64_p64_n64_g4_bfloat16]
+    - [ssd_single_h4_p5_t112_c16_float32]
+    - [ssd_single_h32_p128_t128_c32_float32]
+    - [ssd_single_h4_p5_t112_c16_bfloat16]
+    - [ssd_single_h32_p128_t128_c32_bfloat16]
+    - [ssd_cont_h8_p32_full768_t138x225_c128_init0_float32]
+    - [ssd_cont_h8_p32_full768_t138x225_c128_init1_float32]
+    - [ssd_chunked_h16_p64_t270x88x212x203_c8_float32]
+    - [ssd_chunked_h16_p64_t270x88x212x203_c256_float32]
+    - [spec_b4_h32_p64_n16_k4_float32]
+    - [spec_b4_h64_p64_n64_k4_float32]
+    - [spec_b4_h32_p64_n16_k4_bfloat16]
+    - [spec_b4_h64_p64_n64_k4_bfloat16]
+    # Supplemental large-parameter sweeps (outside upstream unit-test axes).
+    - [large_decode_p512_bfloat16]
+    - [large_decode_n512_bfloat16]
+    - [large_decode_p1024_n1024_bfloat16]
+    - [large_spec_n1024_bfloat16]
+    - [large_prefill_p512_bfloat16]
+    - [large_prefill_n512_float32]
+    - [large_prefill_c512_bfloat16]
+    - [large_prefill_c1024_bfloat16]
+    - [large_prefill_c2048_bfloat16]
+    - [large_prefill_n513_c512_float32]
+  shape_desc: "native vLLM test binding or supplemental large-parameter sweep ID"
+
+moe_permute:
+  shapes:
+    - [decode1]
+    - [decode33]
+    - [decode128_ep]
+    - [prefill1024]
+    - [prefill5000]
+    - [prefill1024_ep]
+
+# Fixed core shapes. The model sweeps are generated from
+# --moe-model-config by test_moe_unpermute_vllm032 (comprehensive; kernel for
+# no-Graph acceptance, cudagraph for the separate upstream comparison).
+
+moe_unpermute:
+  shapes:
+    - [33, 7168, 8, 1]
+    - [5000, 7168, 8, 1]
+    - [1024, 4096, 1, 1]
+  shape_desc: "tokens, hidden, topk, EP size"
+
+quantize_and_insert_k_cache:
+  shapes:
+    - [1, 64, false]
+    - [1, 64, true]
+    - [17, 64, false]
+    - [17, 64, true]
+    - [1024, 64, false]
+    - [1024, 64, true]
+    - [16384, 64, false]
+    - [16384, 64, true]
+  shape_desc: "num_tokens, block_size, random_slots; every seventh slot invalid"

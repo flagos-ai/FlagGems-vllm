@@ -690,6 +690,68 @@ build_flashinfer_mixed_sparse_indices_opt_default:
     num_warps: 2
     num_stages: 2
 
+metax_moe_unpermute:
+  - META: {B: 256}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_wide:
+  - META: {B: 2048}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_row:
+  - META: {B: 4096}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_parallel_row:
+  - META: {B: 4096}
+    num_warps: 8
+    num_stages: 1
+
+metax_moe_unpermute_large_half:
+  - META: {B: 8192}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_medium_row:
+  - META: {B: 2048}
+    num_warps: 2
+    num_stages: 1
+
+metax_moe_unpermute_fp8_k1:
+  - META: {B: 4096}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_permute_block_sort:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+metax_moe_permute_direct_plan:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+metax_moe_permute_scatter_copy:
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 4096}
+    num_warps: 4
+    num_stages: 1
+
 # Offline-selected launch policies for fused_sigmoid_gating_delta_rule_update (no online state replay).
 fused_sigmoid_gating_delta_rule_update_small:
   - META:

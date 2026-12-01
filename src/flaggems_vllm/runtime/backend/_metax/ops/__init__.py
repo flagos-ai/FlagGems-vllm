@@ -49,6 +49,8 @@ from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._metax.ops.moe_permute import moe_permute
+from flaggems_vllm.runtime.backend._metax.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._metax.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -87,6 +89,8 @@ __all__ = [
     "inplace_fused_experts",
     "int8_einsum",
     "mamba_mixer",
+    "moe_permute",
+    "moe_unpermute",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
