@@ -22,6 +22,7 @@ from flaggems_vllm.utils import libentry, libtuner
 # checkpoint slot is <= null_block_id have no state and produce zero outputs.
 DEFAULT_NULL_BLOCK_ID = 0
 
+
 @triton.jit
 def _kda_gate(
     raw_g,
@@ -160,9 +161,9 @@ def _kda_recoverssm_verify_kernel(
     state = tl.load(state_ptrs, mask=mask_state, other=0.0).to(tl.float32)
     A = tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
     if SPEC_QUERY_LEN == 8:
-        dt_bias = tl.load(
-            dt_bias_ptr + pid_h * K + offs_k, mask=mask_k, other=0.0
-        ).to(tl.float32)
+        dt_bias = tl.load(dt_bias_ptr + pid_h * K + offs_k, mask=mask_k, other=0.0).to(
+            tl.float32
+        )
 
     for token_offset in tl.static_range(SPEC_QUERY_LEN):
         if token_offset < query_len:

@@ -84,9 +84,7 @@ def _kda_prepared_step(state, normalized_k, q, v, decay, beta):
 
 
 @triton.jit
-def _kda_prepared_last_step(
-    state, normalized_k, q, v, decay, beta, normalized_k_q
-):
+def _kda_prepared_last_step(state, normalized_k, q, v, decay, beta, normalized_k_q):
     weighted_k = normalized_k * decay
     weighted_q = q * decay
     correction = v - tl.sum(state * weighted_k[None, :], axis=1)
@@ -278,10 +276,7 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
             if token_offset < query_len:
                 token = bos + token_offset
                 v = tl.load(
-                    v_ptr
-                    + token * stride_v_token
-                    + pid_h * V
-                    + current_offs_v
+                    v_ptr + token * stride_v_token + pid_h * V + current_offs_v
                 ).to(tl.float32)
                 if token_offset == 0:
                     q = q0
@@ -358,7 +353,6 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
                     + current_offs_v * stride_correction_dim,
                     correction,
                 )
-
 
 
 @triton.jit
@@ -494,8 +488,8 @@ def _ascend_kda_recoverssm_verify_tile_kernel(
             if SPEC_QUERY_LEN != 8 and not PAIR_V_TILES:
                 dt_bias = tl.load(
                     dt_bias_ptr + pid_h * K + offs_k,
-            mask=mask_k,
-            other=0.0 if mask_k is not None else None,
+                    mask=mask_k,
+                    other=0.0 if mask_k is not None else None,
                 ).to(tl.float32)
             updated_state, correction = _kda_recurrent_step(
                 state,
@@ -603,9 +597,7 @@ def _ascend_kda_recoverssm_verify_kernel(
 ):
     pid = tl.program_id(0)
     value_tiles = tl.cdiv(V, BV)
-    total_work = (
-        BATCH * NUM_HEADS if PAIR_V_TILES else BATCH * NUM_HEADS * value_tiles
-    )
+    total_work = BATCH * NUM_HEADS if PAIR_V_TILES else BATCH * NUM_HEADS * value_tiles
     if PAIR_V_TILES:
         num_programs = min(NUM_VECTOR_CORES, total_work)
         work_per_core = tl.cdiv(total_work, num_programs)
