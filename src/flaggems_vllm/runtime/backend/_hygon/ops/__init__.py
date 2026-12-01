@@ -77,9 +77,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_attention import (
     lightning_attention,
-)
-from flaggems_vllm.runtime.backend._hygon.ops.linear_decode import (
-    linear_decode_forward_triton,
+    lightning_attention_decode,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
@@ -143,7 +141,7 @@ __all__ = [
     "inplace_fused_experts",
     "int8_einsum",
     "lightning_attention",
-    "linear_decode_forward_triton",
+    "lightning_attention_decode",
     "lightning_indexer",
     "mamba_mixer",
     "megamoe_int8",

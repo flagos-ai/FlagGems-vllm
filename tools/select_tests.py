@@ -98,6 +98,9 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 # Some existing tests do not follow the source-stem naming convention, so keep
 # a small explicit map here to avoid missing those tests.
 EXPLICIT_SOURCE_TO_TESTS = {
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/lightning_attention.py": [
+        "tests/test_linear_attention.py"
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
@@ -106,12 +109,6 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_deep_gemm_fp8_o_proj.py",
         "tests/test_dsv41_o_proj.py",
     ],
-    **{
-        f"src/flaggems_vllm/runtime/backend/_hygon/ops/{name}.py": [
-            "tests/test_linear_attention.py"
-        ]
-        for name in ("lightning_attention", "linear_decode")
-    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "tests/test_megapreattention.py"
@@ -335,6 +332,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/lightning_attention.py": [
+        "benchmark/test_linear_attention.py"
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],
@@ -343,13 +343,6 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_deep_gemm_fp8_o_proj.py",
         "benchmark/test_dsv41_o_proj.py",
     ],
-    **{
-        f"src/flaggems_vllm/runtime/backend/_hygon/ops/{name}.py": [
-            "benchmark/test_linear_attention.py"
-        ]
-        for name in ("lightning_attention", "linear_decode")
-    },
-    "benchmark/hygon_lightning_attn.py": ["benchmark/test_linear_attention.py"],
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "benchmark/test_megapreattention.py"

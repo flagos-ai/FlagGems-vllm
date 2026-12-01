@@ -1883,17 +1883,6 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
-- id: lightning_attention
-  description: Compute MiniMax Lightning Attention prefill and KV history snapshots on Hygon.
-  for:
-  - vllm.model_executor.layers.lightning_attn.lightning_attention
-  labels:
-  - vLLM
-  - fused
-  kind:
-  - Attention
-  stages:
-  - alpha: '5.5'
 - id: lightning_indexer
   description: 'TLE implementation of the Ascend paged-attention Lightning Indexer:
 
@@ -1919,17 +1908,6 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
-- id: linear_decode_forward_triton
-  description: Decode a MiniMax Lightning Attention token and update its selected KV cache slot on Hygon.
-  for:
-  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
-  labels:
-  - vLLM
-  - fused
-  kind:
-  - Attention
-  stages:
-  - alpha: '5.5'
 - id: lora_expand
   description: Project grouped token rows through per-adapter LoRA B weights into output slices.
   for:
