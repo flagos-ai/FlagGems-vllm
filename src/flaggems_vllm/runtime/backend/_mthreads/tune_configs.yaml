@@ -638,6 +638,16 @@ mthreads_marlin_moe_gemv:
     num_warps: 4
     num_stages: 1
 
+lora_shrink_gemv:
+  - META: {BLOCK_R: 1, BLOCK_K: 1024}
+    num_warps: 4
+    num_stages: 1
+
+lora_shrink_grouped:
+  - META: {BLOCK_M: 32, BLOCK_R: 32, BLOCK_K: 256}
+    num_warps: 4
+    num_stages: 1
+
 triton_reshape_and_cache_flash:
   - META: {TILE: 256}
     num_warps: 4
@@ -1040,12 +1050,27 @@ build_flashinfer_mixed_sparse_indices_tiled_prefill_wide:
     num_warps: 4
     num_stages: 1
 
-lora_shrink_gemv:
-  - META: {BLOCK_R: 1, BLOCK_K: 1024}
+# Offline-selected launch policies for fused_sigmoid_gating_delta_rule_update (no online state replay).
+fused_sigmoid_gating_delta_rule_update_small:
+  - META:
+      BV: 16
     num_warps: 4
     num_stages: 1
 
-lora_shrink_grouped:
-  - META: {BLOCK_M: 32, BLOCK_R: 32, BLOCK_K: 256}
+fused_sigmoid_gating_delta_rule_update_medium:
+  - META:
+      BV: 32
     num_warps: 4
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_medium_fp32:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_wide:
+  - META:
+      BV: 64
+    num_warps: 8
     num_stages: 1
