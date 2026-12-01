@@ -261,6 +261,12 @@ def _fused_norm_rope_kernel(
     for step in range(0, TOKENS_PER_CTA):
         tok = (pid * TOKENS_PER_CTA + step).to(tl.int64)
         if tok < num_tokens:
+            if MLA_MODE == 2 and not SPLIT:
+                # Per-tensor FP8 scale: a scalar global load that gates every
+                # quantized MLA store. In the fused program it is issued at the
+                # top so its latency (~1 us) overlaps the whole Q/top-k/indexer
+                # work instead of being added to the KV chain.
+                mla_scale = tl.load(mla_scale_ptr)
             # Shared (no-indexer) layers reuse the previous indexer layer's
             # top-k buffer. In split mode this is its own program.
             if HAS_INDEXER and run3:
@@ -342,6 +348,11 @@ def _fused_norm_rope_kernel(
                     # Issue the position load before the row load so the
                     # pos -> cos/sin chain overlaps with the KV transfer.
                     pos = tl.load(pos_ptr + tok)
+                    if MLA_MODE == 2 and SPLIT:
+                        # Split grid: only this program needs the scale, so it
+                        # stays in the KV branch but is issued before the row
+                        # transfer to overlap its latency.
+                        mla_scale = tl.load(mla_scale_ptr)
                     kv_off = tl.arange(0, KV_DIM)
                     kv_val = tl.load(kv_ptr + tok * kv_stride + kv_off)
                     kv_w = tl.load(kv_w_ptr + kv_off)
@@ -387,8 +398,7 @@ def _fused_norm_rope_kernel(
                                 rope.to(mla_ptr.dtype.element_ty),
                             )
                         else:
-                            scale = tl.load(mla_scale_ptr)
-                            inv = 1.0 / scale
+                            inv = 1.0 / mla_scale
                             kv_q = tl.minimum(
                                 tl.maximum(kv_norm * inv, -FP8_MAX), FP8_MAX
                             )
