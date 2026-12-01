@@ -197,6 +197,7 @@ def triton_flash_mla_sparse_fwd(
     gbh_base = i_gbh * BH
     DP: tl.constexpr = 512
     BDP: tl.constexpr = 256
+    USE_U16: tl.constexpr = kv.dtype.element_ty == tl.uint16
 
     q_base = q + i_sq * stride_qm + gbh_base * stride_qh
     kv_base = kv
@@ -239,18 +240,41 @@ def triton_flash_mla_sparse_fwd(
         # filter invalid index that may cause overflow in mul
         kv_ids = tl.where(mask_ids, kv_ids, 0)
 
-        # step2: gather kv with indices
-        kv_ptr = kv_base + offs_d[:, None] + kv_ids[None, :] * stride_kvn
-        kv_blk0 = tl.load(kv_ptr, cache_modifier=".cg")  # [BDP, BK]
-        kv_blk1 = tl.load(kv_ptr + BDP, cache_modifier=".cg")  # [BDP, BK]
+        # Gather contiguous row segments through the GCU integer vector load.
+        # The bitcast restores BF16 before the dot products.
+        if USE_U16:
+            kv_offsets = kv_ids * stride_kvn
+            kv_ptr = kv_base + kv_offsets[:, None] + offs_d[None, :]
+            kv_blk0 = (
+                tl.load(kv_ptr, cache_modifier=".cg").to(tl.bfloat16, bitcast=True).trans()
+            )
+            kv_blk1 = (
+                tl.load(kv_ptr + BDP, cache_modifier=".cg")
+                .to(tl.bfloat16, bitcast=True)
+                .trans()
+            )
+        else:
+            kv_offsets = kv_ids.to(tl.int64) * stride_kvn
+            kv_ptr = kv_base + offs_d[:, None] + kv_offsets[None, :]
+            kv_blk0 = tl.load(kv_ptr, cache_modifier=".cg")
+            kv_blk1 = tl.load(kv_ptr + BDP, cache_modifier=".cg")
+
         # step3: (q @ kv) * sm_scale
         qk = tl.dot(
             q_blk0, kv_blk0, out_dtype=tl.float32
         )  # [BH, BDP]@[BDP, BK] -> [BH, BK]
         qk = tl.dot(q_blk1, kv_blk1, qk, out_dtype=tl.float32)
         if DQK == 576:
-            tkv_ptr = tkv_base + offs_td[:, None] + kv_ids[None, :] * stride_kvn
-            tkv_blk = tl.load(tkv_ptr, cache_modifier=".cg")  # [TDP, BK]
+            if USE_U16:
+                tkv_ptr = tkv_base + kv_offsets[:, None] + offs_td[None, :]
+                tkv_blk = (
+                    tl.load(tkv_ptr, cache_modifier=".cg")
+                    .to(tl.bfloat16, bitcast=True)
+                    .trans()
+                )
+            else:
+                tkv_ptr = tkv_base + offs_td[:, None] + kv_offsets[None, :]
+                tkv_blk = tl.load(tkv_ptr, cache_modifier=".cg")
             qk = tl.dot(tq_blk, tkv_blk, qk, out_dtype=tl.float32)
         qk *= sm_scale
 
@@ -1286,9 +1310,12 @@ def flash_mla_sparse_fwd(
         )
         return output, max_logits, lse
 
+    # The integer gather uses signed 32-bit offsets. Keep large pools on the
+    # BF16 gather path with 64-bit addressing.
+    kv_arg = kv.view(torch.uint16) if kv.nbytes <= (1 << 31) else kv
     triton_flash_mla_sparse_fwd[triton_grid](
         q,
-        kv,
+        kv_arg,
         indices,
         attn_sink,
         topk_length,
