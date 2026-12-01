@@ -93,10 +93,6 @@ def test_kda_recoverssm_verify():
     with pytest.MonkeyPatch.context() as patch:
         if gems.vendor_name == "ascend":
             patch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
-            print(
-                "[KDA timing] native and FlagGems: "
-                "TRITON_ALL_BLOCKS_PARALLEL=1 in the same process"
-            )
         KDARecoverSSMVerifyBenchmark(
             op_name=baseline.OP_NAME,
             torch_op=baseline.native(),
