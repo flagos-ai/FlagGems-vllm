@@ -23,9 +23,13 @@ import torch
 
 import flaggems_vllm
 
+IS_ASCEND = flaggems_vllm.vendor_name == "ascend"
+hopper_only = pytest.mark.skipif(IS_ASCEND, reason="requires Hopper")
+ascend_only = pytest.mark.skipif(not IS_ASCEND, reason="requires Ascend")
+
 pytestmark = pytest.mark.skipif(
     not hasattr(flaggems_vllm, "lightning_attention_decode"),
-    reason="requires Hopper with FlagTree TLE",
+    reason="requires Ascend or Hopper with FlagTree TLE",
 )
 
 
@@ -166,13 +170,16 @@ def make_initial(case, device):
     return make_state(case, case.b, device).normal_(std=0.125)
 
 
-def make_decode_inputs(case, device):
+def make_decode_inputs(case, device, *, active_only=False):
     # Exercise the far end of the model-sized cache allocation (above 2 GiB).
     slots = torch.arange(
         case.cache_rows - case.b, case.cache_rows, dtype=torch.int32, device=device
     )
     slope = make_slope(case, device)
-    initial = make_state(case, case.cache_rows, device).normal_(std=0.125)
+    if active_only:
+        initial = make_initial(case, "cpu").to(device)
+    else:
+        initial = make_state(case, case.cache_rows, device).normal_(std=0.125)
     return slope, slots, initial
 
 
@@ -243,14 +250,19 @@ def test_matrix_contains_distinct_cases():
         ) == len(cases)
 
 
+@pytest.mark.lightning_attention
 @pytest.mark.parametrize("case", PREFIX_CASES, ids=case_id)
 def test_lightning_prefix(case, record_property):
-    native = pytest.importorskip("vllm.model_executor.layers.lightning_attn")
-    torch.manual_seed(927)
+    torch.manual_seed(932 if IS_ASCEND else 927)
     device = flaggems_vllm.device
     q, k, v = make_qkv(case, device)
     slope = make_slope(case, device)
     initial = make_initial(case, device)
+    if IS_ASCEND:
+        _check_ascend_prefill((q, k, v), slope, initial)
+        return
+
+    native = pytest.importorskip("vllm.model_executor.layers.lightning_attn")
     old = initial.cpu()
     y, states = flaggems_vllm.lightning_attention(q, k, v, slope, kv_history=initial)
     ref, ref_s = prefix_reference(q.cpu(), k.cpu(), v.cpu(), slope.cpu(), old)
@@ -281,8 +293,13 @@ def test_lightning_prefix(case, record_property):
     record_property("relative_l2", json.dumps(metrics))
 
 
+@pytest.mark.lightning_attention_decode
 @pytest.mark.parametrize("case", DECODE_CASES, ids=case_id)
 def test_lightning_decode(case, record_property):
+    if IS_ASCEND:
+        _check_ascend_decode(case)
+        return
+
     native = pytest.importorskip("vllm.model_executor.layers.lightning_attn")
     gc.collect()
     torch.cuda.empty_cache()
@@ -351,6 +368,7 @@ def test_lightning_decode(case, record_property):
 @pytest.mark.parametrize(
     "t,d,e,dtype", [(0, 64, 64, torch.float32), (67, 128, 17, torch.bfloat16)]
 )
+@hopper_only
 def test_prefix_empty_and_strided_layouts(t, d, e, dtype):
     torch.manual_seed(926)
     device = flaggems_vllm.device
@@ -369,6 +387,7 @@ def test_prefix_empty_and_strided_layouts(t, d, e, dtype):
 
 
 @pytest.mark.parametrize("state_mode", ["transposed", "pitched"])
+@hopper_only
 def test_decode_strided_cache_and_padding_slots(state_mode):
     torch.manual_seed(925)
     device = flaggems_vllm.device
@@ -394,6 +413,7 @@ def test_decode_strided_cache_and_padding_slots(state_mode):
     )
 
 
+@hopper_only
 def test_unsupported_head_dim_raises():
     device = flaggems_vllm.device
     q = torch.zeros(1, 2, 1, 32, device=device)
@@ -406,6 +426,7 @@ def test_unsupported_head_dim_raises():
         flaggems_vllm.lightning_attention_decode(q, q, q, cache, slope, slots)
 
 
+@hopper_only
 def test_vllm_read_at_history_boundary():
     torch.manual_seed(929)
     device = flaggems_vllm.device
@@ -426,6 +447,7 @@ def test_vllm_read_at_history_boundary():
 
 
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@hopper_only
 def test_vllm_minimax_prefix_and_decode(monkeypatch, state_dtype):
     layer = pytest.importorskip(
         "vllm.model_executor.layers.mamba.linear.minimax_linear_attn"
@@ -455,6 +477,7 @@ def test_vllm_minimax_prefix_and_decode(monkeypatch, state_dtype):
     assert_relative(actual, expected, 0.0025)
 
 
+@hopper_only
 def test_block_boundary_and_chunked_continuation():
     device = flaggems_vllm.device
     q = torch.zeros(1, 1, 257, 64, device=device)
@@ -479,6 +502,7 @@ def test_block_boundary_and_chunked_continuation():
     torch.testing.assert_close(h2[:, :, -1], states[:, :, -1])
 
 
+@hopper_only
 def test_graph_reads_current_slots_and_state():
     torch.manual_seed(931)
     b, h, d = 3, 2, 64
@@ -512,6 +536,7 @@ def test_graph_reads_current_slots_and_state():
         (257, 64, False),
     ],
 )
+@hopper_only
 def test_prefix_graph_reads_current_operands(t, d, has_initial):
     device = flaggems_vllm.device
     shape = (1, 3, t, d)
@@ -546,6 +571,7 @@ def test_prefix_graph_reads_current_operands(t, d, has_initial):
 
 
 @pytest.mark.parametrize("decode", [False, True])
+@hopper_only
 def test_tensor_device_with_another_current_device(decode):
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two visible Hopper devices")
@@ -581,6 +607,7 @@ def test_tensor_device_with_another_current_device(decode):
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1])
+@hopper_only
 def test_decode_sm_boundary(offset):
     device = torch.device(flaggems_vllm.device)
     sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -600,6 +627,7 @@ def test_decode_sm_boundary(offset):
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1])
+@hopper_only
 def test_prefix_sm_boundary(offset):
     device = torch.device(flaggems_vllm.device)
     sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -617,3 +645,91 @@ def test_prefix_sm_boundary(offset):
     )
     assert_relative(actual, reference, 0.0025)
     assert_relative(history, expected, 0.0025)
+
+
+def _check_ascend_prefill(qkv, slope, initial):
+    before = initial.cpu().clone() if initial is not None else None
+    output, history = flaggems_vllm.lightning_attention(*qkv, slope, kv_history=initial)
+    want_output, want_history = prefix_reference(
+        *(x.cpu() for x in qkv), slope.cpu(), before
+    )
+    assert output.dtype == history.dtype == torch.float32
+    if initial is not None:
+        want_history[:, :, -1] = want_history[:, :, -1].to(initial.dtype)
+        torch.testing.assert_close(initial.cpu(), before, rtol=0, atol=0)
+    torch.testing.assert_close(output.cpu().double(), want_output, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(
+        history.cpu().double(), want_history, rtol=1e-3, atol=1e-3
+    )
+
+
+def _check_ascend_decode(case):
+    torch.manual_seed(932)
+    device = flaggems_vllm.device
+    qkv = make_qkv(case, device)
+    slope, slots, initial = make_decode_inputs(case, device, active_only=True)
+    cache = make_state(case, case.cache_rows, device)
+    active, sentinel = cache[-case.b :], cache[-case.b - 1]
+    assert (case.cache_rows - 1) * cache.stride(0) * cache.element_size() > 2**31
+    active.copy_(initial)
+    sentinel.fill_(0.25)
+    expected = initial.cpu()
+    cpu_qkv, cpu_slope = tuple(x.cpu() for x in qkv), slope.cpu()
+    cpu_slots = torch.arange(case.b)
+    for _ in range(3):
+        reference = decode_reference(
+            *cpu_qkv, expected, cpu_slope, cpu_slots, dtype=torch.float64
+        )
+        result = flaggems_vllm.lightning_attention_decode(
+            *qkv, cache, slope, slots, case.block
+        )
+        assert result.dtype == reference.dtype
+        assert_relative(result.cpu(), reference, 2e-4)
+        assert_relative(active.cpu(), expected, 2e-4)
+    assert torch.all(sentinel == 0.25).item()
+
+
+@ascend_only
+@pytest.mark.lightning_attention
+@pytest.mark.parametrize("tokens", [1, 256, 257, 8064, 8065])
+def test_ascend_prefill_dispatch_and_layout(tokens):
+    device = flaggems_vllm.device
+    case = PrefixCase("minimax-tp8", 1, 8, tokens, 128, 128)
+    qkv = tuple(
+        x.transpose(1, 2).contiguous().transpose(1, 2) for x in make_qkv(case, device)
+    )
+    _check_ascend_prefill(qkv, make_slope(case, device), None)
+
+
+@ascend_only
+@pytest.mark.lightning_attention
+def test_ascend_prefill_rejects_wrong_block():
+    device = flaggems_vllm.device
+    case = PrefixCase("minimax-tp8", 1, 8, 2, 128, 128)
+    with pytest.raises(NotImplementedError, match="block_size=256"):
+        flaggems_vllm.lightning_attention(
+            *make_qkv(case, device), make_slope(case, device), block_size=128
+        )
+
+
+@ascend_only
+@pytest.mark.lightning_attention_decode
+@pytest.mark.parametrize("batch", [0, 3])
+def test_ascend_decode_padding_strides_and_empty(batch):
+    device = flaggems_vllm.device
+    case = DecodeCase("minimax-tp8", batch, 8, 128)
+    qkv = tuple(
+        x.transpose(1, 3).contiguous().transpose(1, 3) for x in make_qkv(case, device)
+    )
+    slope = make_slope(case, device)
+    cache = make_state(case, 4, device).normal_(std=0.125).transpose(-1, -2)
+    slots = torch.tensor([2, -1, 0] if batch else [], device=device, dtype=torch.int64)
+    state = cache.cpu().clone()
+    expected = decode_reference(
+        *(x.cpu() for x in qkv), state, slope.cpu(), slots.cpu(), dtype=torch.float64
+    )
+    actual = flaggems_vllm.lightning_attention_decode(*qkv, cache, slope, slots)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(cache.cpu(), state, rtol=1e-3, atol=1e-3)
+    if batch:
+        assert torch.count_nonzero(actual[1]).item() == 0
