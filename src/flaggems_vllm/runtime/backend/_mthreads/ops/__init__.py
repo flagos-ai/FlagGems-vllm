@@ -56,6 +56,10 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
+from flaggems_vllm.runtime.backend._mthreads.ops.megagate import (
+    create_megagate_context,
+    megagate,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
@@ -87,6 +91,7 @@ __all__ = [
     "chunk_gated_delta_rule_w8a16_fp8",
     "compute_topk_scores",
     "cooperative_topk",
+    "create_megagate_context",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
     "draft_watermarking_mask",
@@ -101,6 +106,7 @@ __all__ = [
     "grouped_topk",
     "hc_combine",
     "inplace_fused_experts",
+    "megagate",
     "mhc_pre_broadcast",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",

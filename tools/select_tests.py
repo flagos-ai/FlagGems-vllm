@@ -99,6 +99,20 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 # a small explicit map here to avoid missing those tests.
 EXPLICIT_SOURCE_TO_TESTS = {
     **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
+            "tests/test_megagate_mthreads.py"
+        ]
+        for name in (
+            "megagate.py",
+            "_megagate_native.py",
+            "_megagate_native.mu",
+            "_megagate_dsv32.h",
+            "_megagate_dsv4.h",
+            "_megagate_qwen2048.h",
+            "_megagate_qwen4096.h",
+        )
+    },
+    **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "tests/test_megapreattention.py"
         ]
@@ -317,6 +331,20 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
+            "benchmark/test_megagate_mthreads.py"
+        ]
+        for name in (
+            "megagate.py",
+            "_megagate_native.py",
+            "_megagate_native.mu",
+            "_megagate_dsv32.h",
+            "_megagate_dsv4.h",
+            "_megagate_qwen2048.h",
+            "_megagate_qwen4096.h",
+        )
+    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "benchmark/test_megapreattention.py"

@@ -1852,6 +1852,19 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: megagate
+  description: Projects BF16 gates with muDNN and selects routed experts with MUSA warp kernels on MP31.
+  for:
+  - None
+  labels:
+  - DeepSeek
+  - MoE
+  - Qwen
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: megamoe_int8
   description: 'Fused multi-rank expert-parallel W8A8 MegaMoE for Hygon accelerators,
 
