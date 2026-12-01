@@ -297,11 +297,14 @@ def _fused_norm_rope_kernel(
                         cache_modifier=CM_Q,
                     )
 
-            slot = 0
+            slot = tl.zeros((), tl.int64)
             slot_ok = True
-            if HAS_SLOT:
-                slot = tl.load(slot_ptr + tok)
-                slot_ok = slot >= 0
+            # In split mode only the KV program and the indexer program consume
+            # the slot; the Q and top-k programs skip the dependent load.
+            if (not SPLIT) or part == 0 or part == 1:
+                if HAS_SLOT:
+                    slot = tl.load(slot_ptr + tok)
+                    slot_ok = slot >= 0
 
             # ---- KV RMSNorm + interleaved RoPE + fused MLA insert. ----
             # PCP: a non-owner rank (negative slot) still materializes local
@@ -313,12 +316,14 @@ def _fused_norm_rope_kernel(
                 kv_active = HAS_KV_OUT or HAS_KPE_OUT or HAS_IK_OUT
             if ((not SPLIT) or part == 1) and kv_active:
                 if HAS_KV_OUT or HAS_KPE_OUT or MLA_MODE != 0:
+                    # Issue the position load before the row load so the
+                    # pos -> cos/sin chain overlaps with the KV transfer.
+                    pos = tl.load(pos_ptr + tok)
                     kv_off = tl.arange(0, KV_DIM)
                     kv_val = tl.load(kv_ptr + tok * kv_stride + kv_off)
                     kv_w = tl.load(kv_w_ptr + kv_off)
                     kv_norm = _rms_norm(kv_val, kv_w, kv_eps, KV_DIM)
 
-                    pos = tl.load(pos_ptr + tok)
                     half = tl.arange(0, KPE_HALF)
                     pair = half[:, None] * 2 + tl.arange(0, 2)[None, :]
                     kpe = tl.load(kpe_ptr + tok * kpe_stride + pair).to(tl.float32)
@@ -381,6 +386,7 @@ def _fused_norm_rope_kernel(
             if ((not SPLIT) or part == 0) and HAS_INDEXER and (
                 (not HAS_SLOT) or slot_ok
             ):
+                pos = tl.load(pos_ptr + tok)
                 idx_off = tl.arange(0, IDX_BLOCK)
                 idx_mask = idx_off < IDX_DIM
                 ik_val = tl.load(
@@ -400,7 +406,6 @@ def _fused_norm_rope_kernel(
                 rstd = tl.rsqrt(var + ik_eps)
                 normed = diff * rstd * ik_w + ik_b
 
-                pos = tl.load(pos_ptr + tok)
                 cs_base = ik_cs_ptr + pos * ik_cs_stride
                 half = tl.arange(0, IDX_HALF)
                 if REG_ROPE:
