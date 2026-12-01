@@ -517,6 +517,40 @@ lora_expand_wide_gemv:
   - META: {BLOCK_M: 1, BLOCK_N: 512}
     num_warps: 4
     num_stages: 1
+build_flashinfer_mixed_sparse_indices_persistent_1m:
+  - META: {BLOCK_M: 4, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_swa:
+  - META: {BLOCK_M: 16, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_large_prefill:
+  - META: {BLOCK_M: 8, BLOCK_K: 512}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_mixed_prefill:
+  - META: {BLOCK_M: 16, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_default:
+  - META: {BLOCK_M: 8, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_fallback_1d:
+  - META: {TOPK_BLOCK_SIZE: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_fallback_2d:
+  - META: {BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
 
 mamba2_conv:
   - META: {BLOCK_T: 16, BLOCK_D: 128}

@@ -2179,6 +2179,91 @@ lora_shrink_reduce:
   - META: {BLOCK_M: 16, BLOCK_R: 32}
     num_warps: 4
     num_stages: 1
+# Offline-selected static launch policies for build_flashinfer_mixed_sparse_indices
+# (compile-time 1D/2D mode & width specialization; avoids first-request autotune jitter).
+build_flashinfer_mixed_sparse_indices_opt_decode_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_global:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_1:
+  - META:
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_batch:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_noncausal:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_wide:
+  - META:
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_mixed_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_c4:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_mixed_c4:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_c128:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_default:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_tiled_decode_wide:
+  - META:
+      BLOCK_K: 256
+    num_warps: 2
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_tiled_prefill_wide:
+  - META:
+      BLOCK_K: 512
+    num_warps: 4
+    num_stages: 2
 
 mamba2_bmm_chunk_fwd:
   - META:

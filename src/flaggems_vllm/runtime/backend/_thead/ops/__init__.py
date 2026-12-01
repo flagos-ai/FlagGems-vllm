@@ -15,6 +15,9 @@
 
 import flag_gems
 
+from flaggems_vllm.runtime.backend._thead.ops.build_flashinfer_mixed_sparse_indices import (
+    build_flashinfer_mixed_sparse_indices,
+)
 from flaggems_vllm.runtime.backend._thead.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._thead.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
@@ -66,6 +69,7 @@ from flaggems_vllm.runtime.backend._thead.ops.w8a8_block_int8_bmm import (
 from flaggems_vllm.runtime.backend._thead.ops.w8a8_block_matmul import w8a8_block_matmul
 
 __all__ = [
+    "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_int8",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",

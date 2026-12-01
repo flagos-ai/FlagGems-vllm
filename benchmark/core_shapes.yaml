@@ -32,6 +32,22 @@ cooperative_topk: &cooperative_topk_shapes
 cooperative_topk_vllm:
   <<: *cooperative_topk_shapes
 
+build_flashinfer_mixed_sparse_indices:
+  shapes:
+    - [swa_decode1]
+    - [swa_prefill128]
+    - [c4_decode1]
+    - [c4_decode64]
+    - [c4_prefill1024]
+    - [c4_mixed]
+    - [pro_c4_decode256]
+    - [pro_c4_prefill1024]
+    - [c128_decode1]
+    - [c128_prefill1024]
+    - [c128_1m_decode64]
+    - [c128_1m_prefill128]
+  shape_desc: "case"
+
 fused_recurrent_gated_delta_rule:
   # Resolve names through baseline.PERF_CASES to preserve the full workloads.
   shapes:
