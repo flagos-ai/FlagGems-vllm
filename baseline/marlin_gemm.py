@@ -57,6 +57,18 @@ def _uint4b8_scalar_type():
     return scalar_types.uint4b8
 
 
+def _marlin_params():
+    # vLLM >= 0.30 removed the act-order ``g_idx``/``perm`` arguments from
+    # ``marlin_gemm``; older releases require them. Adapt to whatever the
+    # installed vLLM exposes instead of assuming one signature.
+    import inspect
+
+    op = native()
+    if op is None:
+        return None
+    return inspect.signature(op).parameters
+
+
 def _make_workspace(device):
     # Same size/semantics as benchmark's make_workspace; torch-only fallback.
     try:
@@ -157,6 +169,9 @@ def build_inputs(binding, dtype, device):
         "size_n": n,
         "size_k": k,
     }
+    params = _marlin_params()
+    if params is not None:
+        kwargs = {k: v for k, v in kwargs.items() if k in params}
     return (), kwargs
 
 
