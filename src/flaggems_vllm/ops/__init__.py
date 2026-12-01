@@ -27,6 +27,9 @@ from flaggems_vllm.ops.bad_words import apply_bad_words
 from flaggems_vllm.ops.beam_search_score import beam_search_score, beam_search_score_
 from flaggems_vllm.ops.bf16_paged_mqa_logits import bf16_paged_mqa_logits
 from flaggems_vllm.ops.bincount import bincount
+from flaggems_vllm.ops.build_flashinfer_mixed_sparse_indices import (
+    build_flashinfer_mixed_sparse_indices,
+)
 from flaggems_vllm.ops.cast_sigmoid import cast_sigmoid
 from flaggems_vllm.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from flaggems_vllm.ops.chunk_kda_fwd_h import chunk_kda_fwd_h
@@ -213,6 +216,7 @@ from flaggems_vllm.ops.mul import mul, mul_
 from flaggems_vllm.ops.mv import mv
 from flaggems_vllm.ops.outer import outer
 from flaggems_vllm.ops.pack_seq import pack_seq_triton
+from flaggems_vllm.ops.paged_kv_block_gather import paged_kv_block_gather
 from flaggems_vllm.ops.FLA import (
     parallel_nsa,
     parallel_nsa_compression,
@@ -335,6 +339,7 @@ __all__ = [
     "bf16_paged_mqa_logits",
     "bincount",
     "bucket_sort_topk",
+    "build_flashinfer_mixed_sparse_indices",
     "cast_sigmoid",
     "causal_conv1d_fn",
     "causal_conv1d_update",
@@ -469,6 +474,7 @@ __all__ = [
     "pad_attention_heads",
     "pad_indexer_heads",
     "pad_trailing_draft_slots",
+    "paged_kv_block_gather",
     "paged_mqa_logits",
     "parallel_nsa",
     "parallel_nsa_compression",
