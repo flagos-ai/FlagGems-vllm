@@ -333,6 +333,7 @@ from flaggems_vllm.ops.kda_bounded import (
     safe_kda_gate,
     safe_kda_gate_chunk_cumsum,
 )
+from flaggems_vllm.ops.kda_recoverssm_verify import kda_recoverssm_verify
 from flaggems_vllm.ops.kpool import (
     fwht128_quant_fp8,
     hadamard128,
@@ -487,6 +488,7 @@ __all__ = [
     "instance_norm",
     "invoke_fused_moe_triton_kernel",
     "is_fused_q_cutedsl_supported",
+    "kda_recoverssm_verify",
     "kpool_compress_and_write_cache",
     "kpool_decode_update_and_maybe_write_cache_batched",
     "kpool_seed_tail_cache",
