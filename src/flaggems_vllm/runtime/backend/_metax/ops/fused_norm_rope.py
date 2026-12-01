@@ -101,7 +101,9 @@ _TOPK_BLOCK_CAP = int(os.environ.get("FLAGGEMS_FNR_TOPK_BLOCK", "1024"))
 # registers (256 B/thread at q_dim=2048 with one warp), which caps occupancy.
 _Q_TWOPASS = os.environ.get("FLAGGEMS_FNR_Q_TWOPASS", "1") != "0"
 # 1 = chunked two-pass, 0 = whole-row single pass.
-_Q_MODE_ENV = int(os.environ.get("FLAGGEMS_FNR_Q_MODE", "1")) if _Q_TWOPASS else 0
+_Q_MODE_ENV = (
+    int(os.environ.get("FLAGGEMS_FNR_Q_MODE", "1") != "0") if _Q_TWOPASS else 0
+)
 _Q_TWOPASS_MAX = int(os.environ.get("FLAGGEMS_FNR_Q_TWOPASS_MAX", "1024"))
 _Q_CHUNK = 512
 # Register cap: the q row tile otherwise takes 160 regs/thread (0 spills) and
