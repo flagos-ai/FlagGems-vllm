@@ -261,23 +261,27 @@ def _fused_norm_rope_kernel(
                 if Q_TWOPASS:
                     # Two exact chunk passes: one accumulator tile, no mask, and
                     # a much smaller live register footprint than the whole row.
+                    # The per-chunk weights are independent of the row, so load
+                    # them during the first pass: their latency hides behind the
+                    # reduction instead of stalling the second pass.
                     q_var = 0.0
+                    q_wg = ()
                     for qc in tl.static_range(Q_NCHUNK):
                         q_off = qc * Q_CHUNK + tl.arange(0, Q_CHUNK)
                         q_val = tl.load(q_ptr + tok * q_stride + q_off).to(
                             tl.float32
                         )
                         q_var += tl.sum(q_val * q_val, axis=0)
+                        q_wg = q_wg + (tl.load(q_w_ptr + q_off).to(tl.float32),)
                     q_rstd = tl.rsqrt(q_var / Q_DIM + q_eps)
                     for qc in tl.static_range(Q_NCHUNK):
                         q_off = qc * Q_CHUNK + tl.arange(0, Q_CHUNK)
                         q_val = tl.load(q_ptr + tok * q_stride + q_off).to(
                             tl.float32
                         )
-                        q_w = tl.load(q_w_ptr + q_off).to(tl.float32)
                         tl.store(
                             q_out_ptr + tok * q_out_stride + q_off,
-                            (q_val * q_rstd * q_w).to(
+                            (q_val * q_rstd * q_wg[qc]).to(
                                 q_out_ptr.dtype.element_ty
                             ),
                             cache_modifier=CM_Q,
