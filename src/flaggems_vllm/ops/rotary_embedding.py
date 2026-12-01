@@ -22,30 +22,22 @@ import triton.language as tl
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils import triton_lang_extension as ext
-from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
+from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
 
 logger = logging.getLogger(__name__)
 
 # FlagTree reorder-loop-loads: `tle.range(..., loop_unroll_factor=8, reorder=True)`
 # issues the loads of eight heads before the first head's compute. The head loop
-# is latency bound (two 64..128-element loads per head, one program per token),
-# and with num_warps=1 the whole op is 2.9-4.0x faster on H20 (bf16, 8..32 q heads;
-# apply_rotary_pos_emb goes from 219 us to 55 us at 4x16384 tokens, bit-exact).
-# num_warps=1 alone is worth 1.6-1.85x there; it is only applied together with
-# the hint so that upstream Triton keeps its current behaviour.
-if has_tle_range_reorder(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
+# is latency bound (two 64..128-element loads per head, one program per token).
+# On H20 (bf16, out of place) the plain loop at num_warps=1 is 1.5-1.7x faster
+# than the default launch, the hint at the default warps 1.7-1.8x, and both
+# together 2.2-3.0x. With few tokens (16, 256) the hint is the whole gain and
+# num_warps=1 changes nothing. Results are bit-identical.
+tle = tle_range_reorder_language(3, 6, 0)
+_HAS_REORDER_LOOP_LOADS = tle is not None
 
-        _HAS_REORDER_LOOP_LOADS = True
-    except ImportError:
-        tle = None
-        _HAS_REORDER_LOOP_LOADS = False
-else:
-    tle = None
-    _HAS_REORDER_LOOP_LOADS = False
-
-# num_warps=1 only pays off together with the hint.
+# num_warps=1 helps on its own, but only the hint is a FlagTree feature, so
+# upstream Triton keeps its current launch configuration.
 _HEAD_LOOP_WARPS = 1 if _HAS_REORDER_LOOP_LOADS else None
 
 

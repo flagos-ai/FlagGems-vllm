@@ -18,7 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
+from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
 
 logger = logging.getLogger(__name__)
 
@@ -26,20 +27,16 @@ logger = logging.getLogger(__name__)
 # counts (one program per token, 8..16 loads per block). The autotune space
 # below keeps the five original configs and adds, for each of them, the loop
 # unrolled by 2, and unrolled by 2 / 4 with `tle.range(..., reorder=1)`, which
-# issues the next block's loads before the current block's FMAs. Autotune
-# picks per (H, HC), so a shape that gains nothing keeps its original config.
-# Upstream Triton sees only the original configs.
-if has_tle_range_reorder(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
-
-        _HAS_REORDER_LOOP_LOADS = True
-    except ImportError:
-        tle = None
-        _HAS_REORDER_LOOP_LOADS = False
-else:
-    tle = None
-    _HAS_REORDER_LOOP_LOADS = False
+# issues the next block's loads before the current block's FMAs. Upstream
+# Triton sees only the original configs.
+#
+# The best config depends on the token count as much as on (H, HC): one program
+# per token means a small T leaves most SMs idle and wants the deep prefetch,
+# a large T is bandwidth bound and the plain loop wins. The tuner therefore
+# also keys on T, bucketed to powers of two; keyed on (H, HC) alone, whichever
+# T called first would decide the config for every T after it.
+tle = tle_range_reorder_language(3, 6, 0)
+_HAS_REORDER_LOOP_LOADS = tle is not None
 
 
 def _hc_configs():
@@ -171,9 +168,11 @@ def _hc_weighted_store(
     tl.store(out_ptr + out_base + h_off, acc.to(tl.bfloat16), mask=h_mask)
 
 
-@triton.autotune(
+@libentry()
+@libtuner(
     configs=_hc_configs(),
-    key=["H", "HC"],
+    key=["T", "H", "HC"],
+    strategy=["log", "default", "default"],
 )
 @triton.jit
 def _hc_head_fused_kernel(

@@ -12,24 +12,15 @@ import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
-from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
+from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
 
 # FlagTree reorder-loop-loads: with few rows the grid is 128 experts x 1..2
 # programs and the K loop is latency bound. `tle.range(..., reorder=True)`
 # issues the next block's loads before the current fma; the (unroll, reorder)
 # pair per (M, dtype) bucket below is the one measured on H20 (see
 # _loop_schedule). Upstream Triton compiles the plain loop as before.
-if has_tle_range_reorder(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
-
-        _HAS_REORDER_LOOP_LOADS = True
-    except ImportError:
-        tle = None
-        _HAS_REORDER_LOOP_LOADS = False
-else:
-    tle = None
-    _HAS_REORDER_LOOP_LOADS = False
+tle = tle_range_reorder_language(3, 6, 0)
+_HAS_REORDER_LOOP_LOADS = tle is not None
 
 
 def supports_fp32_router_gemm(hidden_size, num_experts, input_dtype, weight_dtype):
@@ -202,8 +193,8 @@ def _loop_schedule(m, dtype):
     """(loop_unroll, reorder) for the K loop of the (m, dtype) launch bucket.
 
     Only buckets where the FlagTree reorder hint measured faster than the plain
-    loop on H20 get one (bf16 M=2..4: +30%, M=5..8: +15..18%, fp32 M=1: +8%);
-    every other bucket measured slower with any unroll and keeps the plain
+    loop on H20 get one (bf16 M=2..4: +14..17%, M=5..8: +9..11%); every other
+    bucket measured no faster with any unroll or reorder and keeps the plain
     loop. Without the hint the plain loop is used everywhere.
     """
     if not _HAS_REORDER_LOOP_LOADS:
@@ -213,9 +204,6 @@ def _loop_schedule(m, dtype):
             return 4, True
         if 5 <= m <= 8:
             return 2, True
-        return 1, False
-    if m == 1:
-        return 4, True
     return 1, False
 
 

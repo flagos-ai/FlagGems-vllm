@@ -99,6 +99,22 @@ def has_tle_range_reorder(major: int = 0, minor: int = 0, patch: int = 0) -> boo
     return "reorder" in params
 
 
+def tle_range_reorder_language(major: int = 3, minor: int = 6, patch: int = 0):
+    """``triton.experimental.tle.language`` if ``tle.range`` honors ``reorder``, else None.
+
+    A kernel binds the result to a module-level ``tle`` and uses ``tle.range``
+    only on the branch that a ``tl.constexpr`` flag (set from ``tle is not None``)
+    selects, so upstream Triton compiles the plain loop.
+    """
+    if not has_tle_range_reorder(major, minor, patch):
+        return None
+    try:
+        import triton.experimental.tle.language as tle
+    except Exception:
+        return None
+    return tle
+
+
 HAS_TLE = has_triton_tle()
 
 

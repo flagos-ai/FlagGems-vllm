@@ -21,25 +21,17 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
+from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
 
 # FlagTree reorder-loop-loads: `tle.range(..., loop_unroll_factor=2, reorder=True)`
 # issues the block-table and cache loads of the next gathered token before the
-# current token's dequantize/store. The gather loop is latency bound (one
-# indirect load, then eight dependent loads per token); measured on H20 the op
-# is 4-12% faster across the benchmark shapes, bit-exact. Upstream Triton keeps
-# the plain loop.
-if has_tle_range_reorder(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
-
-        _HAS_REORDER_LOOP_LOADS = True
-    except ImportError:
-        tle = None
-        _HAS_REORDER_LOOP_LOADS = False
-else:
-    tle = None
-    _HAS_REORDER_LOOP_LOADS = False
+# current token's dequantize/store. With the default num_workers=128 a worker has
+# a next token only when gather_len exceeds 128. There (H20, bit-exact) the op is
+# 6-8% faster and unrolling alone gives under 4%, so the rest is the hint. At
+# gather_len == num_workers every worker runs one iteration and nothing is
+# prefetched; the 2% there is not the hint. Upstream Triton keeps the plain loop.
+tle = tle_range_reorder_language(3, 6, 0)
+_HAS_REORDER_LOOP_LOADS = tle is not None
 
 
 def _default_scale_slots(nope_dim: int) -> int:
