@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import inspect
 import re
 
 import triton
@@ -77,49 +78,24 @@ def has_triton_tle_attrs(
 
 @functools.lru_cache(maxsize=None)
 def has_tle_range_reorder(major: int = 0, minor: int = 0, patch: int = 0) -> bool:
-    """Whether ``tle.range(..., reorder=True | k)`` will be honored by the compiler.
+    """Whether ``tle.range`` takes the FlagTree ``reorder`` hint on this backend.
 
-    Asks FlagTree (``tle.is_range_reorder_supported``) rather than inferring it
-    from the version or the signature of ``tle.range``: the keyword exists in
-    builds that do not contain the reorder-loop-loads step, and a FlagTree that
-    predates ``reorder=k`` has the keyword but reads ``reorder=1`` as ``True``,
-    which drops the bound on the prefetched registers that callers rely on.
-    Both read as unsupported, and so does a ``FLAGTREE_REORDER_LOOP_LOADS=0``
-    run. ``tle.range`` must also be in the TLE whitelist of the backend the
-    kernel routes to (``tle.is_tle_supported``), otherwise compiling it raises.
-    Upstream Triton has neither function and reads as unsupported too.
+    FlagTree 3.6 adds ``tle.range(..., reorder=...)``, a prefetch hint for the
+    reorder-loop-loads step of LoopUnroll (flagos-ai/FlagTree#775). Plain
+    Triton 3.6 ships ``tle.range`` without it, so existence of the function is
+    not enough; the keyword is looked up in its signature. The backend must
+    also list ``range`` in its TLE whitelist, or compiling it raises.
     """
     if not _triton_version_at_least(major, minor, patch):
         return False
     try:
         import triton.experimental.tle as tle_api
-    except Exception:
-        return False
-
-    reorder_supported = getattr(tle_api, "is_range_reorder_supported", None)
-    tle_supported = getattr(tle_api, "is_tle_supported", None)
-    if not callable(reorder_supported) or not callable(tle_supported):
-        return False
-    try:
-        return bool(reorder_supported()) and bool(tle_supported("range"))
-    except Exception:
-        return False
-
-
-def tle_range_reorder_language(major: int = 3, minor: int = 6, patch: int = 0):
-    """``triton.experimental.tle.language`` if ``tle.range`` honors ``reorder``, else None.
-
-    A kernel binds the result to a module-level ``tle`` and uses ``tle.range``
-    only on the branch that a ``tl.constexpr`` flag (set from ``tle is not None``)
-    selects, so upstream Triton compiles the plain loop.
-    """
-    if not has_tle_range_reorder(major, minor, patch):
-        return None
-    try:
         import triton.experimental.tle.language as tle
+
+        params = inspect.signature(tle.range.__init__).parameters
+        return "reorder" in params and tle_api.is_tle_supported("range")
     except Exception:
-        return None
-    return tle
+        return False
 
 
 HAS_TLE = has_triton_tle()

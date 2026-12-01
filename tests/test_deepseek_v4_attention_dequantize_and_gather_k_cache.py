@@ -257,7 +257,6 @@ class _PinnedConfigKernel:
         return launch
 
 
-@pytest.mark.parametrize("schedule", ["tuned", "without_reorder_loop_loads"])
 @pytest.mark.parametrize(
     ("batch", "seq_len", "gather_len"),
     [
@@ -272,13 +271,10 @@ class _PinnedConfigKernel:
     reason="requires a backend able to run this operator",
 )
 def test_dequantize_and_gather_k_cache_every_tuner_candidate(
-    schedule, batch, seq_len, gather_len, monkeypatch
+    batch, seq_len, gather_len, monkeypatch
 ):
     """Each candidate the tuner may pick must write every gathered token."""
     module = _gather_module()
-    if schedule == "without_reorder_loop_loads":
-        # The candidate set a FlagTree without reorder-loop-loads would tune over.
-        monkeypatch.setattr(module, "_HAS_REORDER_LOOP_LOADS", False)
     configs = module._gather_configs()
     jit_fn = _kernel_tuner().fn.fn
     for config in configs:

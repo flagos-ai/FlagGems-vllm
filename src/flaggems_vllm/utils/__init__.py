@@ -28,7 +28,6 @@ from flaggems_vllm.utils.triton_version_utils import (
     has_tle_range_reorder,
     has_triton_tle,
     has_triton_tle_attrs,
-    tle_range_reorder_language,
 )
 
 __all__ = [
@@ -45,6 +44,5 @@ __all__ = [
     "has_triton_tle",
     "has_triton_tle_attrs",
     "has_tle_range_reorder",
-    "tle_range_reorder_language",
     "HAS_TLE",
 ]

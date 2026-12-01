@@ -196,18 +196,26 @@ def test_incomplete_tle_topk_matches_reference(load_topk_module):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def _fake_tle(monkeypatch, **attrs):
+def _fake_tle(monkeypatch, range_cls=None, supported=True):
     """Replace ``triton.experimental.tle`` and ``.language`` for one test."""
     experimental = import_module("triton.experimental")
     package = ModuleType("triton.experimental.tle")
-    package.language = SimpleNamespace(range=object())
-    package.is_tle_supported = lambda primitives: True
-    for name, value in attrs.items():
-        setattr(package, name, value)
+    package.language = SimpleNamespace(range=range_cls or _RangeWithReorder)
+    package.is_tle_supported = lambda primitives: supported
     monkeypatch.setattr(experimental, "tle", package, raising=False)
     monkeypatch.setitem(sys.modules, package.__name__, package)
     monkeypatch.setitem(sys.modules, f"{package.__name__}.language", package.language)
     return package
+
+
+class _RangeWithReorder:
+    def __init__(self, arg1, reorder=False):
+        pass
+
+
+class _RangeWithoutReorder:
+    def __init__(self, arg1):
+        pass
 
 
 def _uncached(name):
@@ -218,39 +226,24 @@ def _uncached(name):
 
 
 @pytest.mark.parametrize(
-    "attrs,expected",
+    "range_cls,supported,expected",
     [
-        # A FlagTree that predates reorder=k has the keyword but no query.
-        ({}, False),
-        ({"is_range_reorder_supported": lambda: False}, False),
-        ({"is_range_reorder_supported": lambda: True}, True),
-        ({"is_range_reorder_supported": None}, False),
-        # tle.range must be in the whitelist of the backend the kernel routes to.
-        (
-            {
-                "is_range_reorder_supported": lambda: True,
-                "is_tle_supported": lambda p: False,
-            },
-            False,
-        ),
-        ({"is_range_reorder_supported": lambda: True, "is_tle_supported": None}, False),
+        (_RangeWithReorder, True, True),
+        # Plain Triton 3.6 ships tle.range without the hint.
+        (_RangeWithoutReorder, True, False),
+        # tle.range must be in the TLE whitelist of the backend the kernel routes to.
+        (_RangeWithReorder, False, False),
     ],
 )
-def test_range_reorder_follows_the_flagtree_query(monkeypatch, attrs, expected):
-    _fake_tle(monkeypatch, **attrs)
+def test_range_reorder_needs_the_keyword_and_the_whitelist(
+    monkeypatch, range_cls, supported, expected
+):
+    _fake_tle(monkeypatch, range_cls, supported)
     assert _uncached("has_tle_range_reorder")(0, 0, 0) is expected
 
 
-def test_range_reorder_query_errors_read_as_unsupported(monkeypatch):
-    def broken():
-        raise RuntimeError("broken capability query")
-
-    _fake_tle(monkeypatch, is_range_reorder_supported=broken)
-    assert _uncached("has_tle_range_reorder")(0, 0, 0) is False
-
-
 def test_range_reorder_needs_the_minimum_version(monkeypatch):
-    _fake_tle(monkeypatch, is_range_reorder_supported=lambda: True)
+    _fake_tle(monkeypatch)
     version_utils = import_module("flaggems_vllm.utils.triton_version_utils")
     monkeypatch.setattr(version_utils.triton, "__version__", "3.5.0")
     assert _uncached("has_tle_range_reorder")(3, 6, 0) is False
@@ -261,14 +254,3 @@ def test_range_reorder_needs_the_minimum_version(monkeypatch):
 def test_range_reorder_without_the_tle_package_is_unsupported(monkeypatch):
     monkeypatch.setitem(sys.modules, "triton.experimental.tle", None)
     assert _uncached("has_tle_range_reorder")(0, 0, 0) is False
-
-
-@pytest.mark.parametrize("supported", [False, True])
-def test_range_reorder_language_is_only_handed_out_when_supported(
-    monkeypatch, supported
-):
-    package = _fake_tle(monkeypatch, is_range_reorder_supported=lambda: supported)
-    version_utils = import_module("flaggems_vllm.utils.triton_version_utils")
-    monkeypatch.setattr(version_utils, "has_tle_range_reorder", lambda *a: supported)
-    language = version_utils.tle_range_reorder_language(3, 6, 0)
-    assert language is (package.language if supported else None)

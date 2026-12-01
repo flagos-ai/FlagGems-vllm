@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 logger = logging.getLogger(__name__)
 
@@ -34,10 +34,14 @@ logger = logging.getLogger(__name__)
 # per token means a small T leaves most SMs idle and wants the deep prefetch,
 # a large T is bandwidth bound and the plain loop wins. The tuner therefore
 # also keys on T, bucketed to powers of two; keyed on (H, HC) alone, whichever
-# T called first would decide the config for every T after it. Without the hint
-# the space and the key are the original ones.
-tle = tle_range_reorder_language(3, 6, 0)
-_HAS_REORDER_LOOP_LOADS = tle is not None
+# T called first would decide the config for every T after it.
+if has_tle_range_reorder(3, 6, 0):
+    import triton.experimental.tle.language as tle
+
+    _HAS_REORDER_LOOP_LOADS = True
+else:
+    tle = None
+    _HAS_REORDER_LOOP_LOADS = False
 
 
 def _hc_configs():
@@ -172,10 +176,8 @@ def _hc_weighted_store(
 @libentry()
 @libtuner(
     configs=_hc_configs(),
-    key=["T", "H", "HC"] if _HAS_REORDER_LOOP_LOADS else ["H", "HC"],
-    strategy=(
-        ["log", "default", "default"] if _HAS_REORDER_LOOP_LOADS else ["default"] * 2
-    ),
+    key=["T", "H", "HC"],
+    strategy=["log", "default", "default"],
 )
 @triton.jit
 def _hc_head_fused_kernel(

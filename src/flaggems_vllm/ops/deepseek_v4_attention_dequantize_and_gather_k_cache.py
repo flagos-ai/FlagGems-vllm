@@ -21,7 +21,7 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 # FlagTree reorder-loop-loads: `tle.range(..., loop_unroll_factor=U, reorder=k)` issues the
 # block-table and cache loads of the next k gathered tokens before the dequantize/store of
@@ -31,38 +31,32 @@ from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
 # benchmark shapes), bit-exact. Most of that comes from the launch shape and the unroll;
 # the prefetch itself adds 1-2% when a worker handles at most one token, 6% at two and
 # 11-14% at four to eight. Without the hint the original single configuration is kept.
-tle = tle_range_reorder_language(3, 6, 0)
-_HAS_REORDER_LOOP_LOADS = tle is not None
+if has_tle_range_reorder(3, 6, 0):
+    import triton.experimental.tle.language as tle
+
+    _HAS_REORDER_LOOP_LOADS = True
+else:
+    tle = None
+    _HAS_REORDER_LOOP_LOADS = False
 
 
 def _default_scale_slots(nope_dim: int) -> int:
     return triton.cdiv(nope_dim, 64) + (1 if nope_dim % 64 == 0 else 0)
 
 
-def _stat_total(gather_lens, num_reqs: int) -> int:
-    """Total tokens to gather: the tuner key for the work size."""
-    return num_reqs if gather_lens is None else int(gather_lens.shape[-1]) * num_reqs
+def _stat_total(out: torch.Tensor, num_reqs: int) -> int:
+    """Upper bound of the tokens to gather: the tuner key for the work size.
 
-
-def _stat_max(gather_lens) -> int:
-    """Largest per-request gather length: the tuner key for the parallelism shape."""
-    return 0 if gather_lens is None else int(gather_lens.shape[-1])
-
-
-def _tuner_stats(out: torch.Tensor, gather_lens, num_reqs: int):
-    """(num_tokens, max_gather_len) the tuner keys on.
-
-    With the reorder hint the configs differ per gather length, so the keys bound it by
-    `out.shape[1]` (no device read-back), rounded up to a power of two like the tuner's
-    `log` bucket to keep the number of compiled variants small. Without it the original
-    keys are kept.
+    `out` bounds the length without reading `gather_lens` back from the device. Both stats
+    are constexpr kernel arguments, so they are rounded up to a power of two (the tuner's
+    `log` bucket) to keep the number of compiled variants small.
     """
-    if not _HAS_REORDER_LOOP_LOADS:
-        return _stat_total(gather_lens, num_reqs), _stat_max(gather_lens)
-    return (
-        triton.next_power_of_2(int(out.shape[1]) * num_reqs),
-        triton.next_power_of_2(int(out.shape[1])),
-    )
+    return triton.next_power_of_2(int(out.shape[1]) * num_reqs)
+
+
+def _stat_max(out: torch.Tensor) -> int:
+    """Upper bound of the per-request gather length: the tuner key for the parallelism shape."""
+    return triton.next_power_of_2(int(out.shape[1]))
 
 
 def _gather_configs():
@@ -294,7 +288,6 @@ def dequantize_and_gather_k_cache(
     num_reqs = seq_lens.shape[0]
     # num_workers is tuner-owned, so resolve the grid from its meta-parameters.
     grid = lambda meta: (num_reqs, meta["num_workers"])
-    num_tokens, max_gather_len = _tuner_stats(out, gather_lens, num_reqs)
     with torch_device_fn.device(out.device):
         _dequantize_and_gather_k_cache_kernel[grid](
             out,
@@ -316,8 +309,8 @@ def dequantize_and_gather_k_cache(
             output_dim=output_dim,
             n_quant_blocks=n_quant_blocks,
             HAVE_GATHER_LENS=gather_lens is not None,
-            num_tokens=num_tokens,
-            max_gather_len=max_gather_len,
+            num_tokens=_stat_total(out, num_reqs),
+            max_gather_len=_stat_max(out),
         )
 
 

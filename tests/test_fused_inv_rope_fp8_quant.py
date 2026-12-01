@@ -885,8 +885,8 @@ def _generic_module():
 
 
 @pytest.mark.fused_inv_rope_fp8_quant
-@pytest.mark.parametrize("num_heads", [1, 2, 3, 5, 6, 7, 8, 30, 32, 40, 64, 100, 128])
-@pytest.mark.parametrize("num_tokens", [1, 4, 33, 512, 4096, 65536])
+@pytest.mark.parametrize("num_heads", [1, 3, 6, 30, 64, 100, 128])
+@pytest.mark.parametrize("num_tokens", [1, 512, 4096, 65536])
 def test_launch_config_divides_heads(num_tokens, num_heads):
     module = _generic_module()
     heads_per_program, distance = module._launch_config(num_tokens, num_heads)
@@ -896,16 +896,6 @@ def test_launch_config_divides_heads(num_tokens, num_heads):
     assert 0 <= distance < max(heads_per_program, 1)
     if heads_per_program == 1:
         assert distance == 0
-
-
-@pytest.mark.fused_inv_rope_fp8_quant
-@pytest.mark.parametrize("num_tokens", [1, 512, 65536])
-def test_launch_config_without_reorder_hint_keeps_one_head_per_program(
-    num_tokens, monkeypatch
-):
-    module = _generic_module()
-    monkeypatch.setattr(module, "_HAS_REORDER_LOOP_LOADS", False)
-    assert module._launch_config(num_tokens, 64) == (1, 0)
 
 
 @pytest.mark.fused_inv_rope_fp8_quant

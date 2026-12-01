@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.utils.device_info import kernel_supports_fp8_e4m3
-from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 if kernel_supports_fp8_e4m3():
     SUPPORTED_FP8_DTYPE = torch.float8_e4m3fn
@@ -31,8 +31,13 @@ else:
 # FlagTree reorder-loop-loads: with several heads per program, `tle.range(..., reorder=k)`
 # issues the loads of the next k heads before the compute of the current one. Without it
 # the one-head-per-program kernel is used.
-tle = tle_range_reorder_language(3, 6, 0)
-_HAS_REORDER_LOOP_LOADS = tle is not None
+if has_tle_range_reorder(3, 6, 0):
+    import triton.experimental.tle.language as tle
+
+    _HAS_REORDER_LOOP_LOADS = True
+else:
+    tle = None
+    _HAS_REORDER_LOOP_LOADS = False
 
 logger = logging.getLogger(__name__)
 

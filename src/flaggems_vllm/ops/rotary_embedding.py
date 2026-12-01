@@ -22,7 +22,7 @@ import triton.language as tl
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils import triton_lang_extension as ext
-from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +33,13 @@ logger = logging.getLogger(__name__)
 # num_warps=1 is 1.5-3.2x faster than the default launch. num_warps=1 alone gives
 # 1.5-1.8x from 2048 tokens up and nothing below that; the hint alone gives
 # 1.1-1.9x there and 2.2-2.6x with 256 tokens or fewer.
-tle = tle_range_reorder_language(3, 6, 0)
-_HAS_REORDER_LOOP_LOADS = tle is not None
+if has_tle_range_reorder(3, 6, 0):
+    import triton.experimental.tle.language as tle
+
+    _HAS_REORDER_LOOP_LOADS = True
+else:
+    tle = None
+    _HAS_REORDER_LOOP_LOADS = False
 
 
 def _head_loop_warps(n_tokens, padded_head_dim):

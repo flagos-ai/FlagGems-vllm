@@ -12,15 +12,20 @@ import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
-from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 # FlagTree reorder-loop-loads: with few rows the grid is 128 experts x 1..2
 # programs and the K loop is latency bound. The loop is unrolled and, for the
 # smallest bf16 batches, `tle.range(..., reorder=k)` also issues the loads of the
 # next k blocks before the current fma; the (unroll, k) pair per (M, dtype) bucket
 # is in _loop_schedule. Upstream Triton compiles the plain loop as before.
-tle = tle_range_reorder_language(3, 6, 0)
-_HAS_REORDER_LOOP_LOADS = tle is not None
+if has_tle_range_reorder(3, 6, 0):
+    import triton.experimental.tle.language as tle
+
+    _HAS_REORDER_LOOP_LOADS = True
+else:
+    tle = None
+    _HAS_REORDER_LOOP_LOADS = False
 
 
 def supports_fp32_router_gemm(hidden_size, num_experts, input_dtype, weight_dtype):
