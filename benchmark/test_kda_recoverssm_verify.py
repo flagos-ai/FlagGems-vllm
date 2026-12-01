@@ -11,13 +11,14 @@ from benchmark import base
 from benchmark import conftest as bench_config
 from benchmark.base import Benchmark
 from flaggems_vllm.runtime import torch_device_fn
+from tests.test_kda_recoverssm_verify import kda_worker  # noqa: F401
 from tests.test_kda_recoverssm_verify import (
     OUT_TOL,
     assert_records_match,
-    kda_worker,  # noqa: F401
     records_by_request,
     reference,
 )
+
 
 class KDARecoverSSMVerifyBenchmark(Benchmark):
     DEFAULT_DTYPES = [torch.bfloat16]
