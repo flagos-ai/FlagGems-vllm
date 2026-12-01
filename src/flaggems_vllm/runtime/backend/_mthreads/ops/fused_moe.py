@@ -3429,7 +3429,7 @@ def _dense_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids):
             total,
             2 * n_inter,
             H,
-            STAGES=4 if wide else 3,
+            STAGES=3,
             BN=256 if wide else 128,
             NUM_WARPS=8 if wide else 4,
         )
