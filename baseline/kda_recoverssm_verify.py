@@ -9,10 +9,13 @@ checkpoint block. Upstream v0.33.0 and v0.34.0 write ``records`` by speculative
 batch row. Tests and benchmarks select the layout from the installed signature.
 """
 
+import importlib.util
 import inspect
 import math
+import sys
 from contextlib import nullcontext
 from functools import lru_cache
+from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple, Optional
 from unittest.mock import patch
@@ -27,13 +30,28 @@ NULL_BLOCK_ID = 0  # vLLM's reserved block for requests without a checkpoint.
 
 
 @lru_cache(maxsize=1)
-def native():
+def _native_module():
     from vllm.platforms import current_platform
 
     if current_platform.device_type == "npu":
-        from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+        return importlib.import_module("vllm_ascend.ops.triton.kda.recoverssm")
 
-        return kda_recoverssm_verify
+    if type(current_platform).__module__.split(".")[0] == "vllm_metax":
+        import vllm
+
+        # Importing kimi_k3 as a package pulls in the model and registers
+        # mcoplib schemas that can already exist in the pytest process.
+        path = Path(vllm.__path__[0]) / "models/kimi_k3/nvidia/ops/recoverssm.py"
+        name = "_fgv_metax_native_kda_recoverssm"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name]
+            raise
+        return module
 
     capability_probe = nullcontext()
     if hasattr(type(current_platform), "is_ppu") and current_platform.is_ppu():
@@ -50,15 +68,11 @@ def native():
         )
 
     with capability_probe:
-        from vllm.models.kimi_k3.nvidia.ops.recoverssm import kda_recoverssm_verify
-
-    return kda_recoverssm_verify
+        return importlib.import_module("vllm.models.kimi_k3.nvidia.ops.recoverssm")
 
 
-def init_metax_worker(device_index):
-    # spawn imports this module before the test module; register mcoplib first.
-    torch.cuda.set_device(device_index)
-    native()
+def native():
+    return _native_module().kda_recoverssm_verify
 
 
 def _uses_block_cache():
@@ -83,9 +97,7 @@ def _record_kwargs(inputs, *, for_native):
             kg_cache=k.new_empty((*shape, 2 * key_dim)),
         )
     if for_native:
-        from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
-
-        records = KDARecoverSSMRecords.allocate(
+        records = _native_module().KDARecoverSSMRecords.allocate(
             batch, heads, window, key_dim, k.dtype, k.device
         )
     else:

@@ -8,9 +8,7 @@ then checked against the native outputs on Kimi K3 production shapes and
 against the interface contract of the vLLM kernel.
 """
 
-import multiprocessing
 import types
-from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 
 import pytest
@@ -39,20 +37,6 @@ PRECISIONS = [
 # bf16/fp16 outputs are produced by fp32 math rounded once on store.
 OUT_TOL = {torch.float16: 1.5e-2, torch.bfloat16: 3e-2}
 CORRECTION_TOL = 1e-3  # records.correction is stored in fp32
-
-
-@pytest.fixture(scope="module")
-def kda_worker():
-    if gems.vendor_name != "metax":
-        yield None
-        return
-    with ProcessPoolExecutor(
-        max_workers=1,
-        mp_context=multiprocessing.get_context("spawn"),
-        initializer=baseline.init_metax_worker,
-        initargs=(gems.runtime.torch_device_fn.current_device(),),
-    ) as pool:
-        yield pool
 
 
 def reference(case, inputs):
@@ -142,15 +126,7 @@ def assert_records_match(case, inputs, records, ref_corr, written):
 
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
-def test_native_against_torch_oracle(case, dtype, state_dtype, kda_worker):
-    if kda_worker is not None:
-        return kda_worker.submit(
-            _native_against_torch_oracle, case, dtype, state_dtype
-        ).result()
-    _native_against_torch_oracle(case, dtype, state_dtype)
-
-
-def _native_against_torch_oracle(case, dtype, state_dtype):
+def test_native_against_torch_oracle(case, dtype, state_dtype):
     inputs = build(case, dtype, gems.device, state_dtype, for_native=True)
     checkpoint_before = inputs["checkpoint_state"].clone()
 
@@ -172,15 +148,7 @@ def _native_against_torch_oracle(case, dtype, state_dtype):
 
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
-def test_gems_matches_native(case, dtype, state_dtype, kda_worker):
-    if kda_worker is not None:
-        return kda_worker.submit(
-            _gems_matches_native, case, dtype, state_dtype
-        ).result()
-    _gems_matches_native(case, dtype, state_dtype)
-
-
-def _gems_matches_native(case, dtype, state_dtype):
+def test_gems_matches_native(case, dtype, state_dtype):
     gems_inputs = build(case, dtype, gems.device, state_dtype)
     native_inputs = baseline.native_inputs(gems_inputs)
     checkpoint_before = gems_inputs["checkpoint_state"].clone()
