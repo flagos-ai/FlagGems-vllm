@@ -29,10 +29,10 @@ logger = logging.getLogger(__name__)
 # FlagTree reorder-loop-loads: `tle.range(..., loop_unroll_factor=8, reorder=True)`
 # issues the loads of eight heads before the first head's compute. The head loop
 # is latency bound (two 64..128-element loads per head, one program per token).
-# On H20 (bf16, out of place) the plain loop at num_warps=1 is 1.5-1.7x faster
-# than the default launch, the hint at the default warps 1.7-1.8x, and both
-# together 2.2-3.0x. With few tokens (16, 256) the hint is the whole gain and
-# num_warps=1 changes nothing. Results are bit-identical.
+# With CUDA graphs on H20 (bf16, out of place, bit-identical) the hint with
+# num_warps=1 is 1.5-3.2x faster than the default launch. num_warps=1 alone gives
+# 1.5-1.8x from 2048 tokens up and nothing below that; the hint alone gives
+# 1.1-1.9x there and 2.2-2.6x with 256 tokens or fewer.
 tle = tle_range_reorder_language(3, 6, 0)
 _HAS_REORDER_LOOP_LOADS = tle is not None
 

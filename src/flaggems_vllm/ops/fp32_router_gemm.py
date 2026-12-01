@@ -192,18 +192,20 @@ def _launch(
 def _loop_schedule(m, dtype):
     """(loop_unroll, reorder) for the K loop of the (m, dtype) launch bucket.
 
-    Only buckets where the FlagTree reorder hint measured faster than the plain
-    loop on H20 get one (bf16 M=2..4: +14..17%, M=5..8: +9..11%); every other
-    bucket measured no faster with any unroll or reorder and keeps the plain
-    loop. Without the hint the plain loop is used everywhere.
+    The K loop has 6 iterations at block_k=1024, so unroll 6 is a full unroll.
+    Measured with CUDA graphs on H20 against the plain loop: bf16 M=2..4 gains
+    12-17% with the FlagTree reorder hint, M=5..8 gains 4-9% from unrolling alone
+    (the hint makes M=7..8 slower there). Every other bucket gained under 5% or
+    lost, and keeps the plain loop. Without the hint the plain loop is used
+    everywhere, as on upstream Triton.
     """
     if not _HAS_REORDER_LOOP_LOADS:
         return 1, False
     if dtype == torch.bfloat16:
         if 2 <= m <= 4:
-            return 4, True
+            return 6, True
         if 5 <= m <= 8:
-            return 2, True
+            return 6, False
     return 1, False
 
 

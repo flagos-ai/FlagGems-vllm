@@ -25,11 +25,11 @@ from flaggems_vllm.utils.triton_version_utils import tle_range_reorder_language
 
 # FlagTree reorder-loop-loads: `tle.range(..., loop_unroll_factor=2, reorder=True)`
 # issues the block-table and cache loads of the next gathered token before the
-# current token's dequantize/store. With the default num_workers=128 a worker has
-# a next token only when gather_len exceeds 128. There (H20, bit-exact) the op is
-# 6-8% faster and unrolling alone gives under 4%, so the rest is the hint. At
-# gather_len == num_workers every worker runs one iteration and nothing is
-# prefetched; the 2% there is not the hint. Upstream Triton keeps the plain loop.
+# current token's dequantize/store. With CUDA graphs on H20 the op is 4-12%
+# faster, bit-exact. Most of that comes from unrolling by 2: the same loop
+# without `reorder` is within 1 point of it, and the gain is there even when
+# every worker runs a single iteration (gather_len <= num_workers), where there
+# is no next token to prefetch. Upstream Triton keeps the plain loop.
 tle = tle_range_reorder_language(3, 6, 0)
 _HAS_REORDER_LOOP_LOADS = tle is not None
 

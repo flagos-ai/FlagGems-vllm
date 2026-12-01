@@ -703,7 +703,13 @@ def _hc_config_id(config):
     )
 
 
-_HC_CANDIDATES = _hc_head_fused_tuner(_hc_head_fused_module()).configs
+# The candidates belong to the generic Triton kernel. Other vendors dispatch to
+# their own kernel, so launching this one by path would not test what they run.
+_HC_CANDIDATES = (
+    _hc_head_fused_tuner(_hc_head_fused_module()).configs
+    if flaggems_vllm.vendor_name == "nvidia"
+    else []
+)
 
 
 @pytest.mark.hc_head_fused_kernel
