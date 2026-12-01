@@ -100,6 +100,8 @@ _TOPK_BLOCK_CAP = int(os.environ.get("FLAGGEMS_FNR_TOPK_BLOCK", "1024"))
 # Chunked two-pass Q RMSNorm: the single-pass tile keeps a whole q row in
 # registers (256 B/thread at q_dim=2048 with one warp), which caps occupancy.
 _Q_TWOPASS = os.environ.get("FLAGGEMS_FNR_Q_TWOPASS", "1") != "0"
+# 1 = chunked two-pass, 0 = whole-row single pass.
+_Q_MODE_ENV = int(os.environ.get("FLAGGEMS_FNR_Q_MODE", "1")) if _Q_TWOPASS else 0
 _Q_TWOPASS_MAX = int(os.environ.get("FLAGGEMS_FNR_Q_TWOPASS_MAX", "1024"))
 _Q_CHUNK = 512
 # Register cap: the q row tile otherwise takes 160 regs/thread (0 spills) and
@@ -166,44 +168,44 @@ def _fused_norm_rope_kernel(
     pos_ptr,
     # Q RMSNorm
     q_ptr,
-    q_stride,
+    q_stride: tl.constexpr,
     q_w_ptr,
-    q_eps,
+    q_eps: tl.constexpr,
     q_out_ptr,
-    q_out_stride,
+    q_out_stride: tl.constexpr,
     Q_DIM: tl.constexpr,
     Q_BLOCK: tl.constexpr,
-    Q_TWOPASS: tl.constexpr,
+    Q_MODE: tl.constexpr,
     Q_CHUNK: tl.constexpr,
     Q_NCHUNK: tl.constexpr,
     # KV RMSNorm
     kv_ptr,
-    kv_stride,
+    kv_stride: tl.constexpr,
     kv_w_ptr,
-    kv_eps,
+    kv_eps: tl.constexpr,
     kv_out_ptr,
-    kv_out_stride,
+    kv_out_stride: tl.constexpr,
     KV_DIM: tl.constexpr,
     HAS_KV_OUT: tl.constexpr,
     # KV RoPE
     kpe_ptr,
-    kpe_stride,
+    kpe_stride: tl.constexpr,
     cs_ptr,
-    cs_stride,
+    cs_stride: tl.constexpr,
     kpe_out_ptr,
-    kpe_out_stride,
+    kpe_out_stride: tl.constexpr,
     KPE_HALF: tl.constexpr,
     HAS_KPE_OUT: tl.constexpr,
     # Indexer-K LayerNorm + RoPE
     ik_ptr,
-    ik_stride,
+    ik_stride: tl.constexpr,
     ik_w_ptr,
     ik_b_ptr,
-    ik_eps,
+    ik_eps: tl.constexpr,
     ik_cs_ptr,
-    ik_cs_stride,
+    ik_cs_stride: tl.constexpr,
     ik_out_ptr,
-    ik_out_stride,
+    ik_out_stride: tl.constexpr,
     IDX_DIM: tl.constexpr,
     IDX_BLOCK: tl.constexpr,
     IDX_HALF: tl.constexpr,
@@ -215,22 +217,22 @@ def _fused_norm_rope_kernel(
     HAS_SLOT: tl.constexpr,
     idx_cache_ptr,
     idx_scale_ptr,
-    idx_block_size,
-    idx_block_stride,
+    idx_block_size: tl.constexpr,
+    idx_block_stride: tl.constexpr,
     HAS_IDX_CACHE: tl.constexpr,
     IDX_SHUFFLE: tl.constexpr,
     IDX_BLOCK_TILE: tl.constexpr,
     IDX_HEAD_TILE: tl.constexpr,
     # MLA KV cache
     mla_ptr,
-    mla_block_stride,
-    mla_entry_stride,
+    mla_block_stride: tl.constexpr,
+    mla_entry_stride: tl.constexpr,
     MLA_BLOCK_SIZE: tl.constexpr,
     MLA_MODE: tl.constexpr,
     mla_scale_ptr,
     # Top-k buffer
     topk_ptr,
-    topk_stride,
+    topk_stride: tl.constexpr,
     TOPK: tl.constexpr,
     TOPK_BLOCK: tl.constexpr,
     HAS_INDEXER: tl.constexpr,
@@ -271,7 +273,7 @@ def _fused_norm_rope_kernel(
 
             # ---- Q RMSNorm: runs for every row, including padding rows. ----
             if run2:
-                if Q_TWOPASS:
+                if Q_MODE == 1:
                     # Two exact chunk passes: one accumulator tile, no mask, and
                     # a much smaller live register footprint than the whole row.
                     # The per-chunk weights are independent of the row, so load
@@ -299,7 +301,7 @@ def _fused_norm_rope_kernel(
                             ),
                             cache_modifier=CM_Q,
                         )
-                else:
+                elif Q_MODE == 0:
                     q_off = tl.arange(0, Q_BLOCK)
                     q_mask = q_off < Q_DIM
                     q_val = tl.load(
@@ -406,6 +408,18 @@ def _fused_norm_rope_kernel(
                 (not HAS_SLOT) or slot_ok
             ):
                 pos = tl.load(pos_ptr + tok)
+                if REG_ROPE and SPLIT:
+                    # pos -> cos/sin is the longest dependent load chain in this
+                    # program, so it is issued before the row transfer: its
+                    # latency then overlaps the row/weight loads and the
+                    # LayerNorm, instead of being added on top of them. In the
+                    # fused (non-split) program the same values stay live across
+                    # the KV stage, which costs more than it hides, so the hoist
+                    # is limited to the split grid.
+                    cs_base0 = ik_cs_ptr + pos * ik_cs_stride
+                    half0 = tl.arange(0, IDX_HALF)
+                    cos = tl.load(cs_base0 + half0)
+                    sin = tl.load(cs_base0 + IDX_HALF + half0)
                 idx_off = tl.arange(0, IDX_BLOCK)
                 idx_mask = idx_off < IDX_DIM
                 ik_val = tl.load(
@@ -434,8 +448,9 @@ def _fused_norm_rope_kernel(
                     # rotation partner (3 extra row loads per token).
                     rows2 = tl.reshape(normed, (2, 2 * IDX_HALF))
                     rot_flat, tail = tl.split(tl.permute(rows2, (1, 0)))
-                    cos = tl.load(cs_base + half)
-                    sin = tl.load(cs_base + IDX_HALF + half)
+                    if not SPLIT:
+                        cos = tl.load(cs_base + half)
+                        sin = tl.load(cs_base + IDX_HALF + half)
                     if INDEX_INTERLEAVE:
                         even, odd = tl.split(tl.reshape(rot_flat, (IDX_HALF, 2)))
                         va = even * cos - odd * sin
@@ -858,14 +873,20 @@ def fused_norm_rope(
     topk_block = min(_TOPK_BLOCK_CAP, triton.next_power_of_2(max(topk, 1)))
     # Two-pass q pays an extra read, so it only wins while the kernel is
     # latency-bound; at prefill the single-pass row is bandwidth-optimal.
-    q_twopass = (
-        bool(_Q_TWOPASS)
+    q_mode = 0
+    if (
+        _Q_MODE_ENV
         and num_tokens <= _Q_TWOPASS_MAX
         and q_dim >= _Q_CHUNK
         and q_dim % _Q_CHUNK == 0
-    )
-    q_chunk = _Q_CHUNK if q_twopass else q_block
-    q_nchunk = q_dim // q_chunk if q_twopass else 1
+    ):
+        q_mode = _Q_MODE_ENV
+    if q_dim == q_block:
+        # The row is already a power of two, so the whole-row tile has no masked
+        # lanes and the single pass wins at every token count.
+        q_mode = 0
+    q_chunk = _Q_CHUNK if q_mode else q_block
+    q_nchunk = q_dim // q_chunk if q_mode else 1
     # The register-tile rope path needs the rope region to be exactly the first
     # half of a power-of-two indexer head (128-wide heads with 64-wide RoPE).
     reg_rope = (
@@ -890,7 +911,7 @@ def fused_norm_rope(
         args["q_c_out_stride"],
         q_dim,
         q_block,
-        q_twopass,
+        q_mode,
         q_chunk,
         q_nchunk,
         args["kv_c"],
