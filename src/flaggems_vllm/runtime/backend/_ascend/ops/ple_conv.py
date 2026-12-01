@@ -256,9 +256,7 @@ if HAS_TLE:
         )
         w_tile = tle.dsa.to_tensor(w_ub)
         for k0 in tl.static_range(0, KERNEL_SIZE):
-            w0 = tl.load(w_ptr + k0 * C + c_offs, mask=c_mask, other=0.0).to(
-                tl.float32
-            )
+            w0 = tl.load(w_ptr + k0 * C + c_offs, mask=c_mask, other=0.0).to(tl.float32)
             w_tile = tle.dsa.insert_slice(
                 w_tile,
                 tl.reshape(w0, [1, BLOCK_C]),
@@ -267,9 +265,7 @@ if HAS_TLE:
                 strides=[1, 1],
             )
 
-        output_t = tl.load(token_idx_ptr + t, mask=has_token_map, other=t).to(
-            tl.int64
-        )
+        output_t = tl.load(token_idx_ptr + t, mask=has_token_map, other=t).to(tl.int64)
         sid = tl.load(state_idx_ptr + t * state_idx_stride).to(tl.int64)
         state_ok = sid != NULL_STATE_ID
         sid_safe = tl.where(state_ok, sid, 0)
@@ -307,9 +303,7 @@ if HAS_TLE:
             if h < STATE_LEN:
                 if STAGE_STATE:
                     tap = tl.reshape(
-                        tle.dsa.extract_slice(
-                            s_tile, (h, 0), (1, BLOCK_C), (1, 1)
-                        ),
+                        tle.dsa.extract_slice(s_tile, (h, 0), (1, BLOCK_C), (1, 1)),
                         [BLOCK_C],
                     )
                 else:
@@ -372,9 +366,7 @@ if HAS_TLE:
             if i < STATE_LEN - 1:
                 if STAGE_STATE:
                     next_state = tl.reshape(
-                        tle.dsa.extract_slice(
-                            s_tile, (i + 1, 0), (1, BLOCK_C), (1, 1)
-                        ),
+                        tle.dsa.extract_slice(s_tile, (i + 1, 0), (1, BLOCK_C), (1, 1)),
                         [BLOCK_C],
                     ).to(state_ptr.dtype.element_ty)
                 else:
@@ -475,33 +467,25 @@ def _ple_conv_spec_sd_kernel(
             other=0.0,
         )
         tap = tl.where(from_state, state_tap, input_tap).to(tl.float32)
-        weight = tl.load(w_ptr + k * C + c_offs, mask=c_mask, other=0.0).to(
-            tl.float32
-        )
+        weight = tl.load(w_ptr + k * C + c_offs, mask=c_mask, other=0.0).to(tl.float32)
         acc += weight * tap
 
     conv = acc.to(residual_ptr.dtype.element_ty).to(tl.float32)
     y = conv * tl.sigmoid(conv)
     conv_output = tl.where(out_ok, y, 0.0).to(residual_ptr.dtype.element_ty)
     if FUSE_RESIDUAL:
-        residual = tl.load(
-            residual_ptr + output_t * C + c_offs, mask=c_mask, other=0.0
-        )
+        residual = tl.load(residual_ptr + output_t * C + c_offs, mask=c_mask, other=0.0)
         # GM round-trip keeps Ascend from CSE-ing the mid cast (2-ulp bar).
         mid = (residual + conv_output).to(residual_ptr.dtype.element_ty)
         tl.store(residual_ptr + output_t * C + c_offs, mid, mask=c_mask)
-        mid = tl.load(
-            residual_ptr + output_t * C + c_offs, mask=c_mask, other=0.0
-        )
+        mid = tl.load(residual_ptr + output_t * C + c_offs, mask=c_mask, other=0.0)
         outer = tl.load(
             outer_residual_ptr + output_t * C + c_offs, mask=c_mask, other=0.0
         )
         ple_output = (outer + mid).to(residual_ptr.dtype.element_ty)
     else:
         ple_output = conv_output
-    tl.store(
-        residual_ptr + output_t * C + c_offs, ple_output, mask=c_mask
-    )
+    tl.store(residual_ptr + output_t * C + c_offs, ple_output, mask=c_mask)
 
 
 @triton.jit(do_not_specialize=["has_token_map"])
@@ -612,25 +596,17 @@ def _ple_conv_prefill_sd2d_kernel(
         from_state = h < STATE_LEN
         state_tap = tl.load(
             base_state + h[:, None] * state_ws + c_offs[None, :] * state_cs,
-            mask=t_mask[:, None]
-            & c_mask[None, :]
-            & from_state[:, None]
-            & read_state,
+            mask=t_mask[:, None] & c_mask[None, :] & from_state[:, None] & read_state,
             other=0.0,
         ).to(tl.float32)
         src_t = h - STATE_LEN
         input_tap = tl.load(
             x_ptr + src_t[:, None] * C + c_offs[None, :],
-            mask=t_mask[:, None]
-            & c_mask[None, :]
-            & (~from_state[:, None])
-            & state_ok,
+            mask=t_mask[:, None] & c_mask[None, :] & (~from_state[:, None]) & state_ok,
             other=0.0,
         ).to(tl.float32)
         tap = tl.where(from_state[:, None], state_tap, input_tap)
-        weight = tl.load(w_ptr + k * C + c_offs, mask=c_mask, other=0.0).to(
-            tl.float32
-        )
+        weight = tl.load(w_ptr + k * C + c_offs, mask=c_mask, other=0.0).to(tl.float32)
         acc += tap * weight[None, :]
 
     conv = acc.to(residual_ptr.dtype.element_ty).to(tl.float32)
@@ -1258,9 +1234,7 @@ def _ple_conv_prefill_torch_single(
         new_state = inputs[T - state_len : T].transpose(0, 1).unsqueeze(0)
         old_state = conv_state.index_select(0, sid)
         alive3 = alive.reshape(1, 1, 1)
-        conv_state.index_copy_(
-            0, sid, torch.where(alive3 > 0, new_state, old_state)
-        )
+        conv_state.index_copy_(0, sid, torch.where(alive3 > 0, new_state, old_state))
 
 
 def ple_conv(
@@ -1565,10 +1539,16 @@ def ple_conv(
         elif T >= 128:
             block_t, block_c, num_warps = 8, 512, 4
         else:
-            block_t, block_c, num_warps = 4, min(1024, max(triton.next_power_of_2(C), 32)), 4
+            block_t, block_c, num_warps = (
+                4,
+                min(1024, max(triton.next_power_of_2(C), 32)),
+                4,
+            )
             if block_c > C:
                 block_c = max(triton.next_power_of_2(C), 32)
-        _ple_conv_prefill_sd2d_kernel[(triton.cdiv(T, block_t), triton.cdiv(C, block_c))](
+        _ple_conv_prefill_sd2d_kernel[
+            (triton.cdiv(T, block_t), triton.cdiv(C, block_c))
+        ](
             inputs,
             state_arg,
             w_kc,
