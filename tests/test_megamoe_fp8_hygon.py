@@ -267,6 +267,9 @@ def _run_worker(args):
                 if rank == 0:
                     print(f"Loading public FP8 MegaMoE on EP8, T={tokens}", flush=True)
                 inputs = _inputs(tokens, 10037 + rank, mask_edges=not args.benchmark)
+                if not args.benchmark and tokens in (33, 304):
+                    hidden, ids, route_weights = inputs
+                    inputs = hidden, ids.to(torch.int32), route_weights
                 workspace = workspaces.enter_context(
                     flaggems_vllm.HygonFP8MegaMoEWorkspace(tokens)
                 )
@@ -366,7 +369,7 @@ def _outputs(hidden, ids, weights):
     return (
         torch.empty_like(hidden, dtype=torch.float8_e4m3fn),
         torch.empty(hidden.shape[0], dtype=torch.float32, device=hidden.device),
-        torch.empty_like(ids),
+        torch.empty_like(ids, dtype=torch.int64),
         torch.empty_like(ids, dtype=torch.int32),
         torch.empty_like(weights),
     )
@@ -397,7 +400,7 @@ def _check(inputs, outputs, placement):
     expected_ids = ids
     if placement is not None:
         expected_ids = torch.where(ids >= 0, placement[ids.clamp_min(0)], ids)
-    torch.testing.assert_close(remapped_ids, expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(remapped_ids, expected_ids.long(), rtol=0, atol=0)
     torch.testing.assert_close(
         active_ids, torch.where(weights != 0, expected_ids, -1).int(), rtol=0, atol=0
     )
@@ -409,8 +412,10 @@ def _check(inputs, outputs, placement):
     [(1, False), (17, True), (1024, True)],
     ids=["zero", "tail", "long"],
 )
-def test_megamoe_fp8_hygon_prepare_hidden(rows, remap):
-    inputs = _inputs(rows, seed=21)
+@pytest.mark.parametrize("route_dtype", (torch.int32, torch.int64), ids=["i32", "i64"])
+def test_megamoe_fp8_hygon_prepare_hidden(rows, remap, route_dtype):
+    hidden, ids, weights = _inputs(rows, seed=21)
+    inputs = hidden, ids.to(route_dtype), weights
     outputs = _outputs(*inputs)
     placement = torch.arange(383, -1, -1, device="cuda") if remap else None
     prepare_hidden(*inputs, *outputs, placement=placement)

@@ -22,8 +22,8 @@ with HygonFP8MegaMoEWorkspace(hidden.shape[0], group=ep_group) as workspace:
         raise RuntimeError("MegaMoE synchronization failed")
 ```
 
-The launcher consumes contiguous BF16 hidden states, INT64 route IDs, and
-FP32 route weights. Supply logical row-major FP8 E4M3FN weights and FP32
+The launcher consumes contiguous BF16 hidden states, INT32 or INT64 route IDs,
+and FP32 route weights. Supply logical row-major FP8 E4M3FN weights and FP32
 per-output-channel scales for packing. W1 starts with the gate rows, followed
 by the up rows. The workspace reuses its output buffer. Copy it before the
 next invocation if it must outlive that invocation. Keep the workspace and
@@ -60,3 +60,88 @@ The benchmark requires the installed Hygon DeepGEMM build. It alternates two
 graphs over identical input and logical weights, includes input preparation,
 and reduces latency to the slowest rank for each pair. Allocation, weight
 packing, graph capture and compilation happen outside the timing window.
+
+## Real-input EP8 replay
+
+The FP8 operator was measured on one BW1101
+node with eight gfx938 devices and stock FlagTree `0.7.0+hcu3.6`. The baseline
+was installed Hygon DeepGEMM `2.1.0+das.dtk26041.3f535bf`. The suite
+uses captured layer-0 hidden states, routes and outputs with the same checkpoint
+expert weights and physical placement on both paths. Both paths consume the
+captured contiguous INT32 route IDs directly.
+
+Each HIP Graph contains four complete operator calls, including route remapping,
+input quantization, communication, both expert projections, combine and output
+scaling. After four warmup pairs, 16 timed pairs alternate call order. For each
+pair and implementation, timing takes the maximum event time across eight ranks
+and divides by four. The speedup is the median of the paired DeepGEMM-to-FlagTree
+ratios. Allocation, packing, compilation and capture are outside the timer.
+All token buckets are preloaded before the first capture.
+
+| Group | Cases | Numerically valid | FlagTree faster | At most 10% slower | Geomean speedup | Speedup range |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prefill | 38 | 38 | 0 | 20 | 0.895× | 0.638–0.955× |
+| Decode | 4 | 4 | 1 | 1 | 0.901× | 0.609–2.603× |
+| Decode route controls | 2 | 2 | 1 | 2 | 1.286× | 0.995–1.662× |
+| All | 44 | 44 | 2 | 23 | 0.910× | 0.609–2.603× |
+
+The numerical check compares every output rank with the captured output and the
+DeepGEMM output at NRMSE ≤ 2% and cosine similarity ≥ 0.99, or accepts exact
+agreement. FlagTree eager and Graph outputs agree bitwise on every rank and all
+FlagTree synchronization statuses are zero. DeepGEMM Graph outputs meet the
+capture tolerance with maximum NRMSE 0.014%. The largest FlagTree-to-capture
+NRMSE was
+1.548%. These measurements
+cover single-layer operator replay. SGLang service validation is pending.
+
+<details>
+<summary>Per-case results</summary>
+
+| Phase | Tokens/rank | FlagTree (ms) | DeepGEMM (ms) | Paired speedup | Numerical check |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Prefill | 16 | 1.165 | 0.779 | 0.668× | Pass |
+| Prefill | 32 | 1.701 | 1.086 | 0.638× | Pass |
+| Prefill | 120 | 1.306 | 1.238 | 0.944× | Pass |
+| Prefill | 128 | 1.311 | 1.251 | 0.955× | Pass |
+| Prefill | 232 | 1.626 | 1.548 | 0.952× | Pass |
+| Prefill | 240 | 1.585 | 1.475 | 0.932× | Pass |
+| Prefill | 248 | 1.584 | 1.514 | 0.955× | Pass |
+| Prefill | 256 | 1.656 | 1.549 | 0.936× | Pass |
+| Prefill | 296 | 2.023 | 1.694 | 0.837× | Pass |
+| Prefill | 304 | 2.012 | 1.734 | 0.862× | Pass |
+| Prefill | 312 | 2.051 | 1.786 | 0.869× | Pass |
+| Prefill | 344 | 2.217 | 1.929 | 0.870× | Pass |
+| Prefill | 352 | 2.265 | 2.015 | 0.889× | Pass |
+| Prefill | 376 | 2.356 | 2.145 | 0.910× | Pass |
+| Prefill | 384 | 2.385 | 2.151 | 0.901× | Pass |
+| Prefill | 432 | 2.535 | 2.173 | 0.857× | Pass |
+| Prefill | 488 | 2.657 | 2.517 | 0.946× | Pass |
+| Prefill | 496 | 2.768 | 2.523 | 0.911× | Pass |
+| Prefill | 504 | 2.771 | 2.479 | 0.893× | Pass |
+| Prefill | 512 | 2.644 | 2.423 | 0.916× | Pass |
+| Prefill | 560 | 2.760 | 2.439 | 0.883× | Pass |
+| Prefill | 632 | 2.807 | 2.465 | 0.879× | Pass |
+| Prefill | 640 | 2.804 | 2.542 | 0.906× | Pass |
+| Prefill | 664 | 2.825 | 2.513 | 0.891× | Pass |
+| Prefill | 672 | 2.741 | 2.605 | 0.952× | Pass |
+| Prefill | 680 | 2.813 | 2.592 | 0.921× | Pass |
+| Prefill | 688 | 2.754 | 2.615 | 0.948× | Pass |
+| Prefill | 696 | 2.823 | 2.633 | 0.932× | Pass |
+| Prefill | 744 | 2.983 | 2.843 | 0.953× | Pass |
+| Prefill | 752 | 2.978 | 2.804 | 0.939× | Pass |
+| Prefill | 760 | 2.996 | 2.742 | 0.915× | Pass |
+| Prefill | 768 | 3.397 | 2.960 | 0.872× | Pass |
+| Prefill | 888 | 3.711 | 3.251 | 0.876× | Pass |
+| Prefill | 896 | 3.767 | 3.323 | 0.882× | Pass |
+| Prefill | 1000 | 3.962 | 3.543 | 0.896× | Pass |
+| Prefill | 1008 | 3.767 | 3.545 | 0.944× | Pass |
+| Prefill | 1016 | 4.089 | 3.836 | 0.941× | Pass |
+| Prefill | 1024 | 3.654 | 3.451 | 0.944× | Pass |
+| Decode, effective batch 1 | 8 | 0.205 | 0.534 | 2.603× | Pass |
+| Decode | 16 | 0.670 | 0.413 | 0.618× | Pass |
+| Decode | 24 | 0.715 | 0.481 | 0.673× | Pass |
+| Decode | 32 | 0.928 | 0.565 | 0.609× | Pass |
+| Decode, effective batch 4 | 8 | 0.262 | 0.435 | 1.662× | Pass |
+| Decode, effective batch 8 | 8 | 0.345 | 0.344 | 0.995× | Pass |
+
+</details>

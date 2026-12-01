@@ -141,10 +141,11 @@ class _HipIpcSlab:
 
 
 def _require_tensor(tensor, name, shape, dtype, device):
+    dtypes = dtype if isinstance(dtype, tuple) else (dtype,)
     if (
         not isinstance(tensor, torch.Tensor)
         or tensor.shape != shape
-        or tensor.dtype != dtype
+        or tensor.dtype not in dtypes
         or tensor.device != device
         or not tensor.is_contiguous()
     ):
@@ -581,7 +582,9 @@ def _validate_call(
     if torch.cuda.current_device() != device.index:
         raise ValueError("FP8 MegaMoE requires the workspace device to be current")
     _require_tensor(hidden, "hidden", (rows, _HIDDEN), torch.bfloat16, device)
-    _require_tensor(topk_ids, "topk_ids", (rows, _TOP_K), torch.int64, device)
+    _require_tensor(
+        topk_ids, "topk_ids", (rows, _TOP_K), (torch.int32, torch.int64), device
+    )
     _require_tensor(topk_weights, "topk_weights", (rows, _TOP_K), torch.float32, device)
     if placement is not None:
         _require_tensor(placement, "placement", (_EXPERTS,), torch.int64, device)
@@ -610,7 +613,7 @@ def megamoe_fp8(
 ):
     """Run FP8 routed experts from BF16 hidden rows on one gfx938 EP8 group.
 
-    IDs index 384 experts, with -1 denoting a masked route. Ranks own 48
+    INT32 or INT64 IDs index 384 experts, with -1 denoting a masked route. Ranks own 48
     consecutive experts in physical placement order. Check the sticky
     workspace.sync_status after synchronizing the stream.
     """
@@ -706,8 +709,8 @@ def prepare_hidden(
     """Prepare one positive-size bucket on the current gfx938 stream.
 
     The caller owns contiguous buffers for BF16 [T,5120] input, E4M3FN
-    [T,5120] output, FP32 [T] scales, INT64 [T,6] input and remapped IDs,
-    INT32 [T,6] active IDs for the fused kernel, and FP32 [T,6] weights.
+    [T,5120] output, FP32 [T] scales, INT32 or INT64 [T,6] input IDs,
+    INT64 [T,6] remapped IDs, INT32 [T,6] active IDs, and FP32 [T,6] weights.
     placement, when supplied, maps 384 logical expert IDs to physical
     experts; the caller arranges the weights in that order. A device epoch and
     sticky synchronization status are both INT32 single-element tensors.
