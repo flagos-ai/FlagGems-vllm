@@ -203,6 +203,21 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: build_flashinfer_mixed_sparse_indices
+  description: |
+    Build decode-first mixed SWA and compressed sparse indices and per-token
+    lengths for DeepSeek V4 FlashInfer attention.
+  for:
+  - vllm.models.deepseek_v4.common.ops.cache_utils.build_flashinfer_mixed_sparse_indices
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: cast_sigmoid
   description: 'Element-wise sigmoid with explicit output and compute dtype, used
     for vLLM grouped-topk gating scores. Precisions: FP16, BF16 and FP32.'
@@ -359,6 +374,19 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_fwd_h
+  description: Ascend prepared KDA H stage with resident FP32 VK state and BF16 snapshots.
+  for:
+  - chunk_kda_fwd_h
+  labels:
+  - fused
+  - vLLM
+  - FLA
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 
@@ -1279,6 +1307,21 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: fused_sigmoid_gating_delta_rule_update
+  description: |
+    Fused sigmoid-gating recurrent delta-rule update (GDN and KDA) with
+    [pool, HV, V, K] state, varlen continuous batching, and speculative-decoding
+    state tables.
+  for:
+  - vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating.fused_sigmoid_gating_delta_rule_update
+  labels:
+  - fused
+  - FLA
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: gate_sigmoid_mul
   description: Applies the sigmoid output gate to Kimi-K3 MLA attention output.
   for:
@@ -1909,6 +1952,18 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: mhc_pre_norm_small
+  description: Ascend small-row GLM5Next FP32-projection mHC Pre with BF16-premix RMSNorm.
+  for:
+  - mhc_pre_norm_small
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 
@@ -2114,6 +2169,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: paged_kv_block_gather
+  description: Gather paged KV blocks into contiguous sequence-major storage.
+  for:
+  - vllm attention paged KV block tables
+  labels:
+  - fused
+  - attention
+  kind:
+  - Attention
+  stages:
+  - beta: '3.0'
 - id: paged_scatter_triton
   description: 'Scatters token rows into paged caches by slot index in a single kernel,
 

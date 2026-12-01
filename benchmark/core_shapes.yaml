@@ -32,6 +32,22 @@ cooperative_topk: &cooperative_topk_shapes
 cooperative_topk_vllm:
   <<: *cooperative_topk_shapes
 
+build_flashinfer_mixed_sparse_indices:
+  shapes:
+    - [swa_decode1]
+    - [swa_prefill128]
+    - [c4_decode1]
+    - [c4_decode64]
+    - [c4_prefill1024]
+    - [c4_mixed]
+    - [pro_c4_decode256]
+    - [pro_c4_prefill1024]
+    - [c128_decode1]
+    - [c128_prefill1024]
+    - [c128_1m_decode64]
+    - [c128_1m_prefill128]
+  shape_desc: "case"
+
 fused_recurrent_gated_delta_rule:
   # Resolve names through baseline.PERF_CASES to preserve the full workloads.
   shapes:
@@ -44,6 +60,22 @@ fused_recurrent_gated_delta_rule:
     - [ragged]
     - [tail]
   shape_desc: "case (baseline.PERF_CASES)"
+fused_sigmoid_gating_delta_rule_update:
+  shapes:
+    - [qwen35_35b_tp4_mtp2_bs16]
+    - [qwen35_27b_tp4_mtp4_bs16]
+    - [qwen35_397b_tp8_mtp2_bs32]
+    - [qwen35_35b_tp4_mixed_spec_decode32]
+    - [qwen35_35b_tp4_decode1]
+    - [qwen35_35b_tp4_decode16]
+    - [qwen35_35b_tp4_decode64]
+    - [qwen35_35b_tp4_decode256]
+    - [qwen35_9b_tp1_decode8]
+    - [qwen35_9b_tp1_decode64]
+    - [qwen35_27b_tp1_decode32]
+    - [qwen35_122b_tp4_decode32]
+  shape_desc: "case"
+
 fused_recurrent_gated_delta_rule_packed_decode:
   shapes:
     - [1, 8, 16, 128, 128]
