@@ -35,24 +35,19 @@ Call `warmup` collectively for each bucket before its first invocation.
 It compiles and loads the entry points before any rank begins waiting on
 peer flags. Use the inputs and options that will be used by the launch.
 When using multiple buckets in one process, create their workspaces and
-warm them all before running the first graph. The DTK build used for
-validation could stall when loading another specialization after replay.
+warm them all before running the first graph.
 
 ## Compiler and tests
 
-The low-latency wave-pull schedule covers T≤32. The physical M64 CTA
-schedule covers T=33–256, including the intermediate buckets. The M128
-schedule starts at T=257. The M64 and M128 paths quantize the W1
-intermediate using a shared scale per 384 channels.
+The implementation uses FlagTree Triton kernels for input quantization,
+route discovery, peer reads, W1, SwiGLU and requantization, W2, and combine.
+The W2 return path can use gfx938 inline assembly to store packed BF16
+results to peer memory. HIP IPC maps the workspaces across ranks through
+the installed `libamdhip64.so`, and device-side epochs advance on Graph replay.
 
-The kernel uses the FlagTree gfx938 TLE backend and
-`triton.knobs.PipelineTransform`. For a compiler build without the latter,
-the [FlagTree dependency patch](gfx938-pipeline-transform.patch) applies at
-`55d6dff3a`. Build or install that compiler in the target environment.
-The current lowering expects ordinary global loads, so set
-`AMDGCN_USE_BUFFER_OPS=0` before starting the workers. DTK's `hipcc` must be
-on `PATH` for the host IPC shim. The first workspace construction builds the
-shim into the Triton cache.
+Use stock FlagTree `0.7.0+hcu3.6` and set `AMDGCN_USE_BUFFER_OPS=0`
+before starting the workers. The validation used the DTK Hygon runtime
+and a single node with eight gfx938 devices.
 
 ```bash
 AMDGCN_USE_BUFFER_OPS=0 python -m pytest -s tests/test_megamoe_fp8_hygon.py
@@ -65,9 +60,3 @@ The benchmark requires the installed Hygon DeepGEMM build. It alternates two
 graphs over identical input and logical weights, includes input preparation,
 and reduces latency to the slowest rank for each pair. Allocation, weight
 packing, graph capture and compilation happen outside the timing window.
-
-The device implementation and linked IR are based on the frozen FlagTree
-`srcstride` benchmark candidate (release manifest SHA-256
-`1243396f44b783cd6f9072bbb4ffdec1b0b9414ae52dbcd6ab9195618926d74b`).
-The LLVM IR files are generated helper bodies and declarations. Numbered
-fragments concatenate in numeric order to form a single original body.

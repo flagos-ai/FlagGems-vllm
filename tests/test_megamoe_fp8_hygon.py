@@ -28,10 +28,9 @@ from statistics import median
 import pytest
 import torch
 import torch.distributed as dist
-from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8.preprocess import (
-    prepare_hidden,
-)
 from triton import knobs
+
+from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8 import prepare_hidden
 
 if "--ep8-worker" in sys.argv:
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -317,8 +316,8 @@ def launch_ep8(output, tokens, *, benchmark=False, pairs=8, repeats=4):
         for i in range(8)
     ):
         pytest.skip("requires eight gfx938 devices")
-    if not hasattr(knobs, "PipelineTransform") or knobs.hcu.use_buffer_ops:
-        pytest.skip("requires FlagTree pipeline transforms and AMDGCN_USE_BUFFER_OPS=0")
+    if knobs.hcu.use_buffer_ops:
+        pytest.skip("requires AMDGCN_USE_BUFFER_OPS=0")
     command = [
         sys.executable,
         "-m",

@@ -19,9 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8.preprocess import (
-    prepare_hidden,
-)
+
+from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8 import prepare_hidden
 from tests.test_megamoe_fp8_hygon import launch_ep8
 
 from . import base

@@ -21,7 +21,7 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (
     default_tile_config,
     megamoe_int8,
 )
-from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8.api import (
+from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8 import (
     HygonFP8MegaMoEWeights,
     HygonFP8MegaMoEWorkspace,
     megamoe_fp8,
