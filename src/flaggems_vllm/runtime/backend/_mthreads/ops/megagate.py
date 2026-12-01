@@ -206,17 +206,7 @@ class MegaGateContext:
     @property
     def prepared_tokens(self) -> tuple[int, ...]:
         with self._lock:
-            return tuple(sorted({tokens for _, tokens, _ in self._prepared}))
-
-    def _key(self, device, tokens):
-        # H4096 uses last-arrival routing with scratch and counters. Reuse is
-        # safe in stream order; another stream must prepare its own buffers.
-        stream = (
-            torch_device_fn.current_stream(device).musa_stream
-            if self._profile_spec is _QWEN_H4096
-            else None
-        )
-        return device, tokens, stream
+            return tuple(sorted({tokens for _, tokens in self._prepared}))
 
     def prepare(
         self,
@@ -229,20 +219,20 @@ class MegaGateContext:
         tokens, device = _validate(
             self._profile_spec, x, gate_weight, correction_bias, routed_scaling_factor
         )
-        key = self._key(device, tokens)
+        key = device, tokens
         with self._lock:
             if key in self._prepared:
                 return
             if torch_device_fn.get_device_capability(device) != (3, 1):
                 raise NotImplementedError("MUSA MegaGate requires MP31")
             with torch_device_fn.device(device):
-                if self._profile_spec.uses_correction_bias:
-                    runner = _megagate_native.Prepared(
-                        x, gate_weight, correction_bias, self._profile_spec.topk
-                    )
-                else:
+                if self._profile_spec is _QWEN_H2048 and tokens >= 2048:
                     runner = _megagate_qwen.Prepared(
                         x, gate_weight, self._profile_spec.topk
+                    )
+                else:
+                    runner = _megagate_native.Prepared(
+                        x, gate_weight, correction_bias, self._profile_spec.topk
                     )
             self._prepared[key] = runner
 
@@ -276,11 +266,9 @@ def megagate(
     tokens, device = _validate(
         context.profile_spec, x, gate_weight, correction_bias, routed_scaling_factor
     )
-    runner = context._prepared.get(context._key(device, tokens))
+    runner = context._prepared.get((device, tokens))
     if runner is None:
-        raise UnpreparedShapeError(
-            f"T={tokens} was not prepared on {device} for this stream"
-        )
+        raise UnpreparedShapeError(f"T={tokens} was not prepared on {device}")
     if device.index == torch_device_fn.current_device():
         return runner(x, gate_weight, correction_bias)
     with torch_device_fn.device(device):

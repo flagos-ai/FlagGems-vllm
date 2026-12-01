@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Build and launch the single-kernel MP31 DeepSeek operators."""
+"""Build and launch the native single-kernel MP31 MegaGate operators."""
 
 from __future__ import annotations
 
@@ -100,11 +100,10 @@ def _mutlass_root():
     return root
 
 
-def _load_library(source_name, defines=()):
-    key = source_name, defines
+def _load_library(source_name):
     with _build_lock:
-        if key in _libraries:
-            return _libraries[key]
+        if source_name in _libraries:
+            return _libraries[source_name]
         sdk = Path(os.getenv("MUSA_HOME", "/usr/local/musa"))
         compiler = sdk / "bin" / "mcc"
         if not compiler.is_file():
@@ -113,7 +112,7 @@ def _load_library(source_name, defines=()):
         source = Path(__file__).with_name(source_name)
         build_dir = TemporaryDirectory(prefix="flaggems-megagate-")
         target = Path(build_dir.name) / "megagate.so"
-        if source_name == "_megagate_dsv32.mu":
+        if source_name in ("_megagate_dsv32.mu", "_megagate_qwen2048.mu"):
             options = ("-O3",)
         else:
             options = (
@@ -132,7 +131,6 @@ def _load_library(source_name, defines=()):
                     "-fPIC",
                     "--offload-arch=mp_31",
                     *options,
-                    *(f"-D{define}" for define in defines),
                     f"-I{mutlass / 'include'}",
                     f"-I{mutlass / 'tools/util/include'}",
                     "-x",
@@ -155,7 +153,7 @@ def _load_library(source_name, defines=()):
             build_dir.cleanup()
             raise
         _build_dirs.append(build_dir)
-        _libraries[key] = library
+        _libraries[source_name] = library
         return library
 
 
@@ -166,8 +164,18 @@ class Prepared:
         self._device = x.device
         self._lock = Lock()
         self._plan = None
+        self._config = None
         ptr = ctypes.c_void_p
-        if topk == 8:
+        if bias is None:
+            self._ids_dtype = torch.int32
+            symbol = "qwen4096" if topk == 10 else "qwen2048"
+            lib = _load_library(f"_megagate_{symbol}.mu")
+            self._prepare = getattr(lib, f"{symbol}_create")
+            self._prepare.argtypes = (ptr, ptr, ctypes.c_int)
+            self._launch = getattr(lib, f"{symbol}_launch")
+            self._launch.argtypes = (ptr,) * 4
+            self._close = getattr(lib, f"{symbol}_destroy")
+        elif topk == 8:
             self._ids_dtype = torch.int32
             self._config = 0 if tokens < 2048 else 1 if tokens <= 3805 else 5
             lib = _load_library("_megagate_dsv32.mu")
@@ -178,17 +186,7 @@ class Prepared:
             self._close = lib.dsv32_destroy
         else:
             self._ids_dtype = torch.int64
-            if tokens <= 3805:
-                src, flags = "_megagate_dsv4_ws.mu", ("STAGES=3",)
-            elif tokens in (7884, 8221):
-                src, flags = "_megagate_dsv4_nonws.mu", ("STAGES=2",)
-            else:
-                src, flags = "_megagate_dsv4_ws.mu", (
-                    "STAGES=2",
-                    "MIN_BLOCKS=3",
-                    "ONE_ATOM",
-                )
-            lib = _load_library(src, ("TILE_M=32", "TILE_K=32", *flags))
+            lib = _load_library("_megagate_dsv4.mu")
             self._prepare = lib.dsv4_prepare
             self._prepare.argtypes = (ptr, ptr, ctypes.c_int)
             self._launch = lib.dsv4_launch
@@ -204,11 +202,11 @@ class Prepared:
         pointers = (
             x.data_ptr(),
             weight.data_ptr(),
-            bias.data_ptr() if self._ids_dtype == torch.int32 else None,
+            bias.data_ptr() if self._config is not None else None,
         )
         if self._plan and self._pointers == pointers:
             return
-        if self._ids_dtype == torch.int32:
+        if self._config is not None:
             plan = self._prepare(self._config, *pointers, self._shape[0])
         else:
             plan = self._prepare(*pointers[:2], self._shape[0])

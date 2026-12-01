@@ -21,135 +21,144 @@
 namespace {
 constexpr unsigned full_warp = 0xffffffffu;
 constexpr int warp_size = 32;
-constexpr int group_count = 8;
-constexpr int selected_groups = 4;
-constexpr int selected_experts = 8;
+constexpr int group_width = 4;
+constexpr int experts_per_group = 32;
+constexpr int groups = 8;
+constexpr int top_groups = 4;
+constexpr int experts_per_lane = experts_per_group / group_width;
+constexpr int topk = 8;
 
-template <typename T>
-__device__ T warp_max(T value) {
+// Interleave four experts per group so each warp reads consecutive logits.
+__device__ int shared_column(int expert) {
+    const int group = expert / experts_per_group;
+    const int local = expert % experts_per_group;
+    return (local / group_width) * warp_size + group * group_width + local % group_width;
+}
+
+__device__ uint32_t warp_max(uint32_t value) {
 #pragma unroll
     for (int stride = warp_size / 2; stride != 0; stride /= 2) {
-        T other = __shfl_xor_sync(full_warp, value, stride);
-        value = other > value ? other : value;
+        value = max(value, __shfl_xor_sync(full_warp, value, stride));
     }
     return value;
 }
 
-__device__ uint64_t stable_key(float value, int index) {
-    uint32_t raw = __float_as_uint(value == 0.0f ? 0.0f : value);
-    uint32_t order = raw ^ ((raw >> 31) != 0 ? 0xffffffffu : 0x80000000u);
-    // The maximum key prefers the lower index on equal scores.
-    return (static_cast<uint64_t>(order) << 8) | (255 - index);
+__device__ int warp_sum(int value) {
+#pragma unroll
+    for (int stride = warp_size / 2; stride != 0; stride /= 2) {
+        value += __shfl_xor_sync(full_warp, value, stride);
+    }
+    return value;
+}
+
+__device__ uint32_t ordered_float(float value) {
+    const uint32_t raw = __float_as_uint(value == 0.0f ? 0.0f : value);
+    return raw ^ ((raw >> 31) ? 0xffffffffu : 0x80000000u);
+}
+
+template <bool packed>
+__device__ int select_experts(uint32_t (&keys)[experts_per_lane], int first_expert, int lane) {
+    int own = 0;
+#pragma unroll
+    for (int slot = 0; slot < topk; ++slot) {
+        uint32_t lane_max = 0;
+#pragma unroll
+        for (int i = 0; i < experts_per_lane; ++i) {
+            lane_max = max(lane_max, keys[i]);
+        }
+        uint32_t winner = warp_max(lane_max);
+        if constexpr (!packed) {
+            uint32_t lane_id = 0;
+#pragma unroll
+            for (int i = 0; i < experts_per_lane; ++i) {
+                if (keys[i] == winner) {
+                    lane_id = max(lane_id, static_cast<uint32_t>(255 - first_expert - i * group_width));
+                }
+            }
+            winner = warp_max(lane_id);
+        }
+        const int expert = 255 - (winner & 0xff);
+#pragma unroll
+        for (int i = 0; i < experts_per_lane; ++i) {
+            keys[i] = expert == first_expert + i * group_width ? 0 : keys[i];
+        }
+        if (lane == slot) {
+            own = expert;
+        }
+    }
+    return own;
 }
 
 __device__ void route_one_row(const __mt_bfloat16* logits, const float* bias,
-                             float* weights, int32_t* indices, int output_row) {
+                              float* weights, int32_t* indices, int row) {
     const int lane = threadIdx.x % warp_size;
-    float scores[group_count];
-    uint64_t keys[group_count];
-    uint64_t group_key = 0;
+    const int group = lane / group_width;
+    const int first_expert = group * experts_per_group + lane % group_width;
+    uint32_t ranking[experts_per_lane];
+    float largest = -INFINITY;
+    float second = -INFINITY;
 #pragma unroll
-    for (int g = 0; g < group_count; ++g) {
-        const int expert = g * warp_size + lane;
-        const float logit = __bfloat162float(logits[expert]);
-        scores[g] = __fdividef(1.0f, 1.0f + __expf(-logit));
-        const float ranking = scores[g] + bias[expert];
-        keys[g] = stable_key(ranking, expert);
-
-        const float first = warp_max(ranking);
-        const int best_lane = __ffs(__ballot_sync(full_warp, ranking == first)) - 1;
-        const float second = warp_max(lane == best_lane ? -INFINITY : ranking);
-        if (lane == g) {
-            group_key = stable_key(first + second, g);
-        }
-    }
-
-    unsigned group_mask = 0;
-#pragma unroll
-    for (int selected = 0; selected < selected_groups; ++selected) {
-        const uint64_t winner = warp_max(group_key);
-        const int group = 255 - (winner & 0xff);
-        group_mask |= 1u << group;
-        if (lane == group) {
-            group_key = 0;
-        }
+    for (int i = 0; i < experts_per_lane; ++i) {
+        const int expert = first_expert + i * group_width;
+        const float logit = __bfloat162float(logits[shared_column(expert)]);
+        const float score = __fdividef(1.0f, 1.0f + __expf(-logit));
+        const float rank = score + bias[expert];
+        ranking[i] = ordered_float(rank);
+        second = fmaxf(second, fminf(largest, rank));
+        largest = fmaxf(largest, rank);
     }
 #pragma unroll
-    for (int g = 0; g < group_count; ++g) {
-        if (!(group_mask & (1u << g))) {
-            keys[g] = 0;
-        }
+    for (int offset = 1; offset < group_width; offset *= 2) {
+        const float other_largest = __shfl_xor_sync(full_warp, largest, offset);
+        const float other_second = __shfl_xor_sync(full_warp, second, offset);
+        second = fmaxf(fminf(largest, other_largest), fmaxf(second, other_second));
+        largest = fmaxf(largest, other_largest);
     }
 
-    // Retain the leading score window without losing any bits used for ranking.
-    // Use full keys if fewer than top-k experts fit in the 24-bit score field.
+    // Count the groups ahead of this one, resolving equal sums by group index.
+    const float group_score = largest + second;
+    int ahead = 0;
+#pragma unroll
+    for (int other = 1; other < groups; ++other) {
+        const float other_score = __shfl_xor_sync(full_warp, group_score, other * group_width);
+        ahead += other_score > group_score ||
+                 (other_score == group_score && (group ^ other) < group);
+    }
+    const bool admitted = ahead < top_groups;
+
     uint32_t lane_max = 0;
 #pragma unroll
-    for (int g = 0; g < group_count; ++g) {
-        lane_max = max(lane_max, static_cast<uint32_t>(keys[g] >> 8));
+    for (int i = 0; i < experts_per_lane; ++i) {
+        ranking[i] = admitted ? ranking[i] : 0;
+        lane_max = max(lane_max, ranking[i]);
     }
-    const uint32_t largest = warp_max(lane_max);
-    const uint32_t floor = largest - min(largest, 0xfffffeu);
-    uint32_t packed[group_count];
+    // Preserve exact order by retaining a 24-bit window of FP32 ordering bits.
+    const uint32_t peak = warp_max(lane_max);
+    const uint32_t floor = peak - min(peak, 0xfffffeu);
+    uint32_t packed[experts_per_lane];
     int available = 0;
 #pragma unroll
-    for (int g = 0; g < group_count; ++g) {
-        const uint32_t ranking_bits = keys[g] >> 8;
-        const bool fits = keys[g] != 0 && ranking_bits >= floor;
-        packed[g] = fits ? ((ranking_bits - floor + 1) << 8) | (keys[g] & 0xff) : 0;
+    for (int i = 0; i < experts_per_lane; ++i) {
+        const bool fits = ranking[i] != 0 && ranking[i] >= floor;
+        const int reverse_id = 255 - (first_expert + i * group_width);
+        packed[i] = fits ? ((ranking[i] - floor + 1) << 8) | reverse_id : 0;
         available += static_cast<int>(fits);
     }
+    const bool use_packed = warp_sum(available) >= topk;
+    // Select IDs before computing final weights to keep scores out of the top-k loop.
+    const int own = use_packed
+        ? select_experts<true>(packed, first_expert, lane)
+        : select_experts<false>(ranking, first_expert, lane);
+    const float logit = __bfloat162float(logits[shared_column(own)]);
+    const float own_score = __fdividef(1.0f, 1.0f + __expf(-logit));
+    float score_total = own_score;
 #pragma unroll
-    for (int stride = warp_size / 2; stride != 0; stride /= 2) {
-        available += __shfl_xor_sync(full_warp, available, stride);
+    for (int offset = 1; offset < topk; offset *= 2) {
+        score_total += __shfl_xor_sync(full_warp, score_total, offset);
     }
-    const bool use_packed = available >= selected_experts;
-
-    float score_total = 0;
-    float own_score = 0;
-    int own_expert = 0;
-#pragma unroll
-    for (int slot = 0; slot < selected_experts; ++slot) {
-        uint64_t winner;
-        if (use_packed) {
-            uint32_t lane_best = 0;
-#pragma unroll
-            for (int g = 0; g < group_count; ++g) {
-                lane_best = max(lane_best, packed[g]);
-            }
-            winner = warp_max(lane_best);
-        } else {
-            uint64_t lane_best = 0;
-#pragma unroll
-            for (int g = 0; g < group_count; ++g) {
-                lane_best = keys[g] > lane_best ? keys[g] : lane_best;
-            }
-            winner = warp_max(lane_best);
-        }
-        const int expert = 255 - (winner & 0xff);
-        const int group = expert / warp_size;
-        const int owner = expert % warp_size;
-        float score = 0;
-#pragma unroll
-        for (int g = 0; g < group_count; ++g) {
-            if (g == group) {
-                score = scores[g];
-                if (lane == owner) {
-                    keys[g] = 0;
-                    packed[g] = 0;
-                }
-            }
-        }
-        score = __shfl_sync(full_warp, score, owner);
-        if (lane == slot) {
-            own_score = score;
-            own_expert = expert;
-        }
-        score_total += score;
-    }
-    if (lane < selected_experts) {
-        indices[output_row * selected_experts + lane] = own_expert;
-        weights[output_row * selected_experts + lane] = 2.5f * own_score / score_total;
+    if (lane < topk) {
+        indices[row * topk + lane] = own;
+        weights[row * topk + lane] = 2.5f * own_score / score_total;
     }
 }
 }  // namespace

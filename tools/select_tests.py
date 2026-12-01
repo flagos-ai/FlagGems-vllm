@@ -107,8 +107,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
             "megagate.py",
             "_megagate_native.py",
             "_megagate_qwen.py",
-            "_megagate_dsv4_ws.mu",
-            "_megagate_dsv4_nonws.mu",
+            "_megagate_qwen2048.mu",
+            "_megagate_qwen4096.mu",
+            "_megagate_dsv4.mu",
             "_megagate_dsv32.mu",
             "_megagate_dsv32_route.h",
         )
@@ -340,8 +341,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
             "megagate.py",
             "_megagate_native.py",
             "_megagate_qwen.py",
-            "_megagate_dsv4_ws.mu",
-            "_megagate_dsv4_nonws.mu",
+            "_megagate_qwen2048.mu",
+            "_megagate_qwen4096.mu",
+            "_megagate_dsv4.mu",
             "_megagate_dsv32.mu",
             "_megagate_dsv32_route.h",
         )

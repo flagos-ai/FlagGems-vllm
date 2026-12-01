@@ -74,7 +74,7 @@ struct RouteEpilogue {
         MUTE_UNROLL
         for (int index = 0; index < size(acc); ++index) {
             auto mn = coords(index);
-            tile.logits[get<0>(mn) * 256 + get<1>(mn)] = __float2bfloat16_rn(acc(index));
+            tile.logits[get<0>(mn) * 256 + shared_column(get<1>(mn))] = __float2bfloat16_rn(acc(index));
         }
         __syncthreads();
 

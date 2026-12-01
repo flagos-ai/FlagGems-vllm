@@ -284,7 +284,7 @@ def test_megagate_mthreads_native_rebind_and_ties(name):
     context.close()
 
 
-def test_megagate_mthreads_qwen_workspace_is_stream_local():
+def test_megagate_mthreads_qwen_prepared_runner_uses_current_stream():
     profile = PROFILES["qwen_h4096_e512_k10"]
     x, weight, _ = _random_inputs(profile, profile.supported_tokens[0])
     context = flaggems_vllm.create_megagate_context(profile=profile.name)
@@ -293,9 +293,6 @@ def test_megagate_mthreads_qwen_workspace_is_stream_local():
     other = torch_device_fn.Stream()
     other.wait_stream(current)
     with torch_device_fn.stream(other):
-        with pytest.raises(UnpreparedShapeError, match="stream"):
-            flaggems_vllm.megagate(x, weight, context=context)
-        context.prepare(x, weight)
         weights2, ids2 = flaggems_vllm.megagate(x, weight, context=context)
     weights1, ids1 = flaggems_vllm.megagate(x, weight, context=context)
     current.wait_stream(other)

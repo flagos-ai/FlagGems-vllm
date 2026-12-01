@@ -54,95 +54,6 @@ def write_keys(
 
 
 @triton.jit
-def publish_shard(
-    acc,
-    Scratch,
-    rows,
-    experts,
-    shard,
-    T: tl.constexpr,
-    E: tl.constexpr,
-    K: tl.constexpr,
-    BN: tl.constexpr,
-):
-    P: tl.constexpr = E // BN
-    S: tl.constexpr = triton.next_power_of_2(K)
-    shards = bitonic_topk(
-        ordered_key(acc.to(tl.bfloat16).to(tl.float32), experts, E), S
-    )
-    slots = shard * S + tl.arange(0, S)
-    tl.store(
-        Scratch + rows[:, None] * (P * S) + slots[None, :],
-        shards,
-        rows[:, None] < T,
-    )
-
-
-@triton.jit
-def route_last(
-    Scratch,
-    Arrivals,
-    Weights,
-    IDs,
-    tile,
-    T: tl.constexpr,
-    E: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    R: tl.constexpr,
-):
-    P: tl.constexpr = E // BN
-    S: tl.constexpr = triton.next_power_of_2(K)
-    # The caller synchronizes its writers before publishing the arrival.
-    ticket = tl.atomic_add(Arrivals + tile, 1, sem="acq_rel", scope="gpu")
-    if (ticket & (P - 1)) == P - 1:
-        for chunk in range(BM // R):
-            route_rows = tile * BM + chunk * R + tl.arange(0, R)
-            slots = tl.arange(0, P * S)
-            all_keys = tl.load(
-                Scratch + route_rows[:, None] * (P * S) + slots[None, :],
-                route_rows[:, None] < T,
-                0,
-                cache_modifier=".cg",
-            )
-            selected = bitonic_topk(all_keys, S)
-            write_keys(selected, Weights, IDs, route_rows, T, E, K)
-
-
-@triton.jit
-def project_and_route_last(
-    X,
-    W,
-    Scratch,
-    Arrivals,
-    Weights,
-    IDs,
-    T: tl.constexpr,
-    H: tl.constexpr,
-    E: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    R: tl.constexpr,
-    STAGES: tl.constexpr,
-):
-    tile = tl.program_id(0)
-    shard = tl.program_id(1)
-    rows = tile * BM + tl.arange(0, BM)
-    experts = shard * BN + tl.arange(0, BN)
-    acc = tl.full((BM, BN), 0, tl.float32)
-    for step in tl.range(H // BK, num_stages=STAGES):
-        x = X.load([tile * BM, step * BK])
-        w = W.load([shard * BN, step * BK])
-        acc = tl.dot(x, tl.trans(w), acc)
-    publish_shard(acc, Scratch, rows, experts, shard, T, E, K, BN)
-    tl.debug_barrier()
-    route_last(Scratch, Arrivals, Weights, IDs, tile, T, E, K, BM, BN, R)
-
-
-@triton.jit
 def load_dual_tiles(
     X,
     W,
@@ -253,45 +164,25 @@ class Prepared:
         experts = weight.shape[0]
         self._shape = (tokens, topk)
         self._device = x.device
-        if hidden == 4096:
-            bm, bn, bk = 64, 128, 128
-            grid = (triton.cdiv(tokens, bm), experts // bn, 1)
-            # A stream owns the scratch and counters for this runner. Each CTA
-            # publishes its shard; only the last arrival runs the routing.
-            counters = torch.zeros((grid[0],), device=x.device, dtype=torch.int32)
-            width = grid[1] * triton.next_power_of_2(topk)
-            scratch = torch.empty((tokens, width), device=x.device, dtype=torch.uint32)
-            self._workspace = (scratch, counters)
-            self._constants = (tokens, hidden, experts, topk, bm, bn, bk, 8, 1)
-            warps = 4
-            kernel = project_and_route_last
-            options = {}
+        if tokens in (13421, 13422):
+            bm, bk, warps, stages = 128, 32, 16, 3
         else:
-            if tokens < 2048:
-                bm, bk, warps, stages = 32, 64, 4, 2
-            elif tokens in (13421, 13422):
-                bm, bk, warps, stages = 128, 32, 16, 3
-            else:
-                bm, bk, warps, stages = 64, 64, 8, 2
-            bn = experts // 2
-            grid = (triton.cdiv(tokens, bm), 1, 1)
-            self._workspace = ()
-            self._constants = (tokens, hidden, experts, topk, bm, bk, stages)
-            kernel = project_dual_ws
-            options = {"enable_backend_opt": True}
+            bm, bk, warps, stages = 64, 64, 8, 2
+        bn = experts // 2
+        grid = (triton.cdiv(tokens, bm), 1, 1)
+        self._constants = (tokens, hidden, experts, topk, bm, bk, stages)
 
         self._x_desc = TensorDescriptor.from_tensor(x, [bm, bk])
         self._weight_desc = TensorDescriptor.from_tensor(weight, [bn, bk])
-        self._kernel = kernel.warmup(
+        self._kernel = project_dual_ws.warmup(
             self._x_desc,
             self._weight_desc,
-            *self._workspace,
             *self._outputs(),
             *self._constants,
             grid=grid,
             num_warps=warps,
             num_stages=1,
-            **options,
+            enable_backend_opt=True,
         )[grid]
 
     def _outputs(self):
@@ -311,5 +202,5 @@ class Prepared:
         if weight is not w_desc.base:
             w_desc = ReboundDescriptor(weight, w_desc)
         weights, ids = self._outputs()
-        self._kernel(x_desc, w_desc, *self._workspace, weights, ids, *self._constants)
+        self._kernel(x_desc, w_desc, weights, ids, *self._constants)
         return weights, ids
