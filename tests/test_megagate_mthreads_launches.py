@@ -99,6 +99,16 @@ def test_megagate_mthreads_one_kernel_per_case(tmp_path):
 
 def _assert_one_kernel_per_case(trace, labels):
     events = json.loads(trace.read_text())["traceEvents"]
+    # Torch-MUSA 2.9 emits only the CPU record_function range. Synchronizing
+    # inside each range makes its time bounds cover the completed GPU work.
+    annotation_category = "gpu_user_annotation"
+    if not any(
+        event.get("ph") == "X"
+        and event.get("cat") == annotation_category
+        and event.get("name") in labels
+        for event in events
+    ):
+        annotation_category = "user_annotation"
     hardware_events = [
         event
         for event in events
@@ -111,7 +121,7 @@ def _assert_one_kernel_per_case(trace, labels):
             (event["ts"], event["ts"] + event["dur"])
             for event in events
             if event.get("ph") == "X"
-            and event.get("cat") == "gpu_user_annotation"
+            and event.get("cat") == annotation_category
             and event.get("name") == label
         ]
         active = [
