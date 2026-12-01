@@ -143,6 +143,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_page
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.quantize_and_insert_k_cache import (
+    quantize_and_insert_k_cache,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.rejection_sampler import rejection_sample
 from flaggems_vllm.runtime.backend._ascend.ops.reshape_and_cache_flash import (
     reshape_and_cache_flash,
@@ -249,6 +252,7 @@ __all__ = [
     "ple_state_scatter_",
     "prepare_compressor_workspace",
     "quant_lightning_indexer",
+    "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_compress_norm_mrope_store_groups",
     "qwen4_hc_inject_combine",
