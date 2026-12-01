@@ -67,31 +67,20 @@ ascend = [
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
 metax = [
-    # vLLM-MetaX 0.29.0 wheel; mcoplib is pinned to the matching maca3.9.0.31 build.
-    "mcoplib @ https://repos.metax-tech.com/r/maca-pypi/packages/mcoplib/0.4.14+gf3794c4.maca3.9.0.31.torch2.10/mcoplib-0.4.14+gf3794c4.maca3.9.0.31.torch2.10-cp312-cp312-linux_x86_64.whl#sha256=2733e4d1bb338ef3f6b2e152c41ebdeddff03bd5b28ae87f58177bdcca3adc23",
-    "vllm-metax @ https://repos.metax-tech.com/r/maca-pypi/packages/vllm-metax/0.29.0+gdc48c1.d20261030.maca3.9.0.9.torch2.10.0/vllm_metax-0.29.0+gdc48c1.d20261030.maca3.9.0.9.torch2.10.0-cp312-cp312-linux_x86_64.whl#sha256=873329f1dd3d6b01e45d41f9812a576fe792644fb07d80f56817a0a23849a5b8",
+    # MetaX 0.24 wheels matching the C550 maca3.8 test image.
+    "mcoplib @ https://repos.metax-tech.com/r/maca-pypi/packages/mcoplib/0.4.9+g8b5bd8b.maca3.8.0.25.torch2.10/mcoplib-0.4.9+g8b5bd8b.maca3.8.0.25.torch2.10-cp312-cp312-linux_x86_64.whl",
+    "vllm-metax @ https://repos.metax-tech.com/r/maca-pypi/packages/vllm-metax/0.24.0+g436274.d20260813.maca3.8.2.5.torch2.10.0/vllm_metax-0.24.0+g436274.d20260813.maca3.8.2.5.torch2.10.0-cp312-cp312-linux_x86_64.whl",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
 
 iluvatar = [
-    "vllm @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/vllm/0.32.0+flagos/vllm-0.32.0+flagos-py3-none-any.whl#sha256=ab55d53def642e67070b3645ca8f5928e9230f0ff013d35eba9fabc5d7628d12",
     "ixformer @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/ixformer/0.7.0+corex.4.5.0.20260804/ixformer-0.7.0+corex.4.5.0.20260804-cp312-cp312-linux_x86_64.whl#sha256=413fe629b4ee707df83fd99a19366dd35ae757a2f495acdc2cffa7a49be7a688",
-    # Flattened the deps of vllm into the direct deps since they should be
-    # resolved from specific repos, and there are no tools to resolve them.
-    "opencv-python-headless @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/opencv-python-headless/5.1.0.95+flagos/opencv_python_headless-5.1.0.95+flagos-cp37-abi3-manylinux_2_17_x86_64.whl#sha256=5a4424b67ccf9482198c6f881c10038029844df5ec16cf2066a4422089b4944d",
-    "compressed-tensors @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/compressed-tensors/0.17.0+flagos/compressed_tensors-0.17.0+flagos-py3-none-any.whl#sha256=42eb84cf77034f6bcb258681b93eebbb6037b6946198879f6a223dc5b2d15440",
-    "numpy<2",
 ]
 
 hygon = [
     "aiter-dtk",
-    "vllm @ https://resource.flagos.net/repository/flagos-pypi-hygon/packages/vllm/0.24.0+flagos/vllm-0.24.0+flagos-cp312-cp312-linux_x86_64.whl#sha256=00662bd456160fb9d610831cd7f04012e15a1feb57c3807b746f4e2c13ffd20d",
-    # Flattened the deps of vllm into the direct deps since they should be
-    # resolved from specific repos, and there are no tools to resolve them.
-    "opencv-python-headless @ https://resource.flagos.net/repository/flagos-pypi-hygon/packages/opencv-python-headless/5.0.0.93+flagos/opencv_python_headless-5.0.0.93+flagos-cp37-abi3-manylinux_2_28_x86_64.whl#sha256=33e9053e6a8d8e2fe98bc4f14ef0e5305d8dea47f328506e037051e6404a567b",
-    "compressed-tensors @ https://resource.flagos.net/repository/flagos-pypi-hygon/packages/compressed-tensors/0.17.0+flagos/compressed_tensors-0.17.0+flagos-py3-none-any.whl#sha256=42eb84cf77034f6bcb258681b93eebbb6037b6946198879f6a223dc5b2d15440",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -99,12 +88,11 @@ hygon = [
 
 mthreads = [
     "mate @ https://dl.mthreads.com/repo/api/pypi/pypi/mate/0.2.4/mate-0.2.4-py3-none-any.whl#sha256=3221a86f96dd73e6e0c468cccd5ea962dbeaef2c1f3a21957ba09214fd8e5cce",
-    "torchada>=0.1.76",
+    "torchada==0.1.113",
     # tvm_ffi imports ml_dtypes from its Cython init without declaring it, and
     # ml_dtypes 0.7 is built against the NumPy 2 C-API: 0.6 is the newest build
     # that loads on the NumPy 1.26 every MUSA image runs.
     "ml_dtypes<0.7",
-    "vllm-musa",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -140,6 +128,12 @@ exclude-dependencies = [
     "torch_musa", "deep_ep",
     "flash_attn_3", "flash_mla", "deep-gemm", "sageattention",
 ]
+# vllm_sail pins apache-tvm-ffi==0.1.9, while xgrammar 0.2.8+flagos
+# needs the extra_lib_paths argument added in apache-tvm-ffi 0.1.11.
+override-dependencies = [
+    "apache-tvm-ffi>=0.1.11,<0.2",
+]
+
 no-build-isolation-package = ["vllm-musa"]
 
 [tool.uv.sources]
@@ -173,6 +167,7 @@ where = ["src"]
 "flaggems_vllm" = ["backends.yaml"]
 "flaggems_vllm.runtime" = ["*/**/*.yaml"]
 "flaggems_vllm.runtime.backend._nvidia.hopper.mega.megamoe" = ["*.cu"]
+"flaggems_vllm.runtime.backend._thead.ops._sailshmem" = ["*.cpp", "*.cu"]
 "flaggems_vllm.testing" = ["*.hip"]
 "flaggems_vllm.utils" = ["configs/*.yaml"]
 
