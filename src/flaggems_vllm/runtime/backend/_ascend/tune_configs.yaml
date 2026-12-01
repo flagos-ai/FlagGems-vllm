@@ -400,23 +400,10 @@ fused_recurrent_kda:
     num_stages: 1
 
 chunk_kda_fwd_intra_token_parallel:
-  - gen: true
-    param_map:
-      META:
-        BH: head_tiles
-      num_warps: warps
-      num_stages: stages
-    head_tiles:
-      - 1
-      - 2
-      - 4
-    warps:
-      - 4
-      - 8
-    stages:
-      - 1
+  # Eight heads fit the packed core workload in a single physical launch.
   - META:
       BH: 8
+      enable_auto_blockify: false
     num_warps: 4
     num_stages: 1
 
