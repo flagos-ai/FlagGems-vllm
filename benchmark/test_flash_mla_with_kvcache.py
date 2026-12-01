@@ -29,12 +29,8 @@ try:
 
     # Bind the platform's native provider before importing the vLLM wrapper.
     load_general_plugins()
-    from vllm.v1.attention.ops.flashmla import (
-        flash_mla_with_kvcache as cuda_flash_mla,
-    )
-    from vllm.v1.attention.ops.flashmla import (
-        get_mla_metadata as cuda_get_mla_metadata,
-    )
+    from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
+    from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
 
     HAS_CUDA_FLASHMLA = True
 except ImportError:
