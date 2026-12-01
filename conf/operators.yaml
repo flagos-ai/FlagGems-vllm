@@ -203,6 +203,21 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: build_flashinfer_mixed_sparse_indices
+  description: |
+    Build decode-first mixed SWA and compressed sparse indices and per-token
+    lengths for DeepSeek V4 FlashInfer attention.
+  for:
+  - vllm.models.deepseek_v4.common.ops.cache_utils.build_flashinfer_mixed_sparse_indices
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: cast_sigmoid
   description: 'Element-wise sigmoid with explicit output and compute dtype, used
     for vLLM grouped-topk gating scores. Precisions: FP16, BF16 and FP32.'

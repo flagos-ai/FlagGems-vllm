@@ -14,6 +14,9 @@
 
 
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.build_flashinfer_mixed_sparse_indices import (
+    build_flashinfer_mixed_sparse_indices,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_fn import causal_conv1d_fn
 from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_update import (
     causal_conv1d_update,
@@ -184,6 +187,7 @@ __all__ = [
     "apply_rotary_pos_emb",
     "apply_trace_tokens",
     "build_compressor_metadata",
+    "build_flashinfer_mixed_sparse_indices",
     "causal_conv1d_fn",
     "causal_conv1d_update",
     "chunk_gated_delta_rule_fwd",
