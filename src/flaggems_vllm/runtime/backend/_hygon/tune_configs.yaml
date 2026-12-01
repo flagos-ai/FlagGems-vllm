@@ -1081,3 +1081,22 @@ build_flashinfer_mixed_sparse_indices_opt_default:
       TOPK_BLOCK_SIZE: 256
     num_warps: 2
     num_stages: 1
+
+# Offline-selected launch policies for fused_sigmoid_gating_delta_rule_update (no online state replay).
+fused_sigmoid_gating_delta_rule_update_small:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_medium:
+  - META:
+      BV: 32
+    num_warps: 4
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_wide:
+  - META:
+      BV: 64
+    num_warps: 4
+    num_stages: 1
