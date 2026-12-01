@@ -110,6 +110,9 @@ _MAXNREG = int(os.environ.get("FLAGGEMS_FNR_MAXNREG", "64"))
 # the latency, so the launch splits the four stages over a (token, 4) grid and
 # runs them in parallel CTAs. Above it the extra CTAs only add scheduling cost.
 _SPLIT_MAX = int(os.environ.get("FLAGGEMS_FNR_SPLIT_MAX", "1024"))
+# Diagnostic: run only one program of the split grid (-1 = all four). Used to
+# find which stage sits on the critical path of the small-token shapes.
+_ONLY_PART = int(os.environ.get("FLAGGEMS_FNR_ONLY_PART", "-1"))
 _CM_TOPK = os.environ.get("FLAGGEMS_FNR_CM_TOPK", "")
 _CM_Q = os.environ.get("FLAGGEMS_FNR_CM_Q", "")
 
@@ -237,16 +240,26 @@ def _fused_norm_rope_kernel(
     CM_TOPK: tl.constexpr,
     CM_Q: tl.constexpr,
     SPLIT: tl.constexpr,
+    ONLY: tl.constexpr,
     num_tokens,
 ):
     pid = tl.program_id(0)
     part = tl.program_id(1)
+    run0 = (not SPLIT) or (part == 0)
+    run1 = (not SPLIT) or (part == 1)
+    run2 = (not SPLIT) or (part == 2)
+    run3 = (not SPLIT) or (part == 3)
+    if ONLY >= 0:
+        run0 = ONLY == 0
+        run1 = ONLY == 1
+        run2 = ONLY == 2
+        run3 = ONLY == 3
     for step in range(0, TOKENS_PER_CTA):
         tok = (pid * TOKENS_PER_CTA + step).to(tl.int64)
         if tok < num_tokens:
             # Shared (no-indexer) layers reuse the previous indexer layer's
             # top-k buffer. In split mode this is its own program.
-            if HAS_INDEXER and ((not SPLIT) or part == 3):
+            if HAS_INDEXER and run3:
                 for start in range(0, TOPK, TOPK_BLOCK):
                     offs = start + tl.arange(0, TOPK_BLOCK)
                     tl.store(
@@ -257,7 +270,7 @@ def _fused_norm_rope_kernel(
                     )
 
             # ---- Q RMSNorm: runs for every row, including padding rows. ----
-            if (not SPLIT) or part == 2:
+            if run2:
                 if Q_TWOPASS:
                     # Two exact chunk passes: one accumulator tile, no mask, and
                     # a much smaller live register footprint than the whole row.
@@ -301,13 +314,15 @@ def _fused_norm_rope_kernel(
                         cache_modifier=CM_Q,
                     )
 
-            slot = tl.zeros((), tl.int64)
+            # int32: GPU int64 division is a long software sequence, and a
+            # block index always fits comfortably in 32 bits.
+            slot = tl.zeros((), tl.int32)
             slot_ok = True
             # In split mode only the KV program and the indexer program consume
             # the slot; the Q and top-k programs skip the dependent load.
-            if (not SPLIT) or part == 0 or part == 1:
+            if run0 or run1:
                 if HAS_SLOT:
-                    slot = tl.load(slot_ptr + tok)
+                    slot = tl.load(slot_ptr + tok).to(tl.int32)
                     slot_ok = slot >= 0
 
             # ---- KV RMSNorm + interleaved RoPE + fused MLA insert. ----
@@ -318,7 +333,7 @@ def _fused_norm_rope_kernel(
                 kv_active = slot_ok or HAS_KV_OUT or HAS_KPE_OUT
             else:
                 kv_active = HAS_KV_OUT or HAS_KPE_OUT or HAS_IK_OUT
-            if ((not SPLIT) or part == 1) and kv_active:
+            if run1 and kv_active:
                 if HAS_KV_OUT or HAS_KPE_OUT or MLA_MODE != 0:
                     # Issue the position load before the row load so the
                     # pos -> cos/sin chain overlaps with the KV transfer.
@@ -387,7 +402,7 @@ def _fused_norm_rope_kernel(
             # ---- Indexer-K LayerNorm + RoPE + UE8M0 FP8 cache. ----
             # vLLM skips the indexer program when the MLA slot belongs to
             # another rank.
-            if ((not SPLIT) or part == 0) and HAS_INDEXER and (
+            if run0 and HAS_INDEXER and (
                 (not HAS_SLOT) or slot_ok
             ):
                 pos = tl.load(pos_ptr + tok)
@@ -464,7 +479,7 @@ def _fused_norm_rope_kernel(
                         qt = _f32_to_fp8_e4m3fn(
                             tl.minimum(tl.maximum(tail / scale, -FP8_MAX), FP8_MAX)
                         )
-                        idx_slot = tl.load(idx_slot_ptr + tok)
+                        idx_slot = tl.load(idx_slot_ptr + tok).to(tl.int32)
                         block_idx = idx_slot // idx_block_size
                         block_off = idx_slot % idx_block_size
                         block_start = block_idx * idx_block_stride
@@ -558,7 +573,7 @@ def _fused_norm_rope_kernel(
                         )
                         ik_q = _f32_to_fp8_e4m3fn(ik_q)
 
-                        idx_slot = tl.load(idx_slot_ptr + tok)
+                        idx_slot = tl.load(idx_slot_ptr + tok).to(tl.int32)
                         block_idx = idx_slot // idx_block_size
                         block_off = idx_slot % idx_block_size
                         block_start = block_idx * idx_block_stride
@@ -857,9 +872,13 @@ def fused_norm_rope(
         idx_dim == args["index_k_block"]
         and idx_dim == 4 * args["index_k_half_rot"]
     )
-    split = num_tokens <= _SPLIT_MAX
+    split = (num_tokens <= _SPLIT_MAX) or _ONLY_PART >= 0
     tokens_per_cta = 1
-    grid = (num_tokens, 4) if split else (num_tokens,)
+    grid = (
+        (num_tokens, 1)
+        if _ONLY_PART >= 0
+        else ((num_tokens, 4) if split else (num_tokens,))
+    )
 
     kernel_args = (
         positions,
@@ -936,6 +955,7 @@ def fused_norm_rope(
         _CM_TOPK,
         _CM_Q,
         split,
+        _ONLY_PART,
         num_tokens,
     )
 
