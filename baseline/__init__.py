@@ -46,6 +46,18 @@ Each operator module must export:
 
 Optional exports:
 
+    dtypes_for(binding) -> list[torch.dtype]
+        Restrict collection to this binding's actual benchmark dtype profile.
+        When omitted, every binding is collected for all DTYPES as before.
+    IDEMPOTENT_MUTATION : bool
+        Opt in only when all grid bindings overwrite identical bytes on repeat
+        and cannot mutate their read inputs. Uses non-Graph do_bench timing
+        rather than per-sample restoration for this in-place workload.
+    NCU_BATCH_SINGLE_KERNEL : bool
+        Opt in to one NCU session per dtype. Requires one kernel per native
+        invocation, binding["n"] matching grid.x, and NCU_KERNEL_NAME. Each
+        binding has its own NVTX case tag; tag, grid and count are validated
+        before a row is assigned. Other operators keep the existing profiler.
     MUTATED_INPUTS : tuple[int | str, ...]
         Positional indices or keyword names of mutated tensors. Required for
         precise reset scope; omitted means snapshot all tensor arguments.
