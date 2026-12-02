@@ -70,9 +70,7 @@ def _metax_top_k_per_row_prefill(
 ):
     selection_logits = torch.empty_like(logits, memory_format=torch.contiguous_format)
     block_size = 256
-    _canonicalize_nan_sign_kernel[
-        (num_rows, triton.cdiv(logits.shape[1], block_size))
-    ](
+    _canonicalize_nan_sign_kernel[(num_rows, triton.cdiv(logits.shape[1], block_size))](
         logits,
         selection_logits,
         stride0,

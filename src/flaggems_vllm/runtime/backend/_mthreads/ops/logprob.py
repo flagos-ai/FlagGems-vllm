@@ -29,7 +29,6 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
 
-
 MAX_LOGPROB_TOKEN_IDS = 128
 
 
@@ -947,9 +946,7 @@ class LogprobTokenIdsState:
 
     def __init__(self, max_num_reqs: int, device: torch.device):
         self.max_num_reqs = max_num_reqs
-        self.num_token_ids = _DeviceBackedTensor(
-            (max_num_reqs,), torch.int32, device
-        )
+        self.num_token_ids = _DeviceBackedTensor((max_num_reqs,), torch.int32, device)
         self.token_ids = _DeviceBackedTensor(
             (max_num_reqs, MAX_LOGPROB_TOKEN_IDS), torch.int32, device
         )
