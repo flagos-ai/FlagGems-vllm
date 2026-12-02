@@ -855,6 +855,14 @@ def parse_perf_data(op, result_file):
             miss = res.get("base_miss_reason", None)
             if miss:
                 details[shape]["base_miss_reason"] = miss
+                if miss.startswith("baseline row is marked unsupported"):
+                    # No like-for-like native baseline for this row: mark it
+                    # unsupported and keep it out of the ratio aggregation
+                    # instead of falling back to the on-machine comparison.
+                    details[shape]["status"] = "unsupported"
+                    details[shape]["speedup"] = None
+                    details[shape]["speedup_source"] = None
+                    speedup = None
                 if miss not in seen_reasons:
                     seen_reasons.add(miss)
                     base_miss_reasons.append(miss)

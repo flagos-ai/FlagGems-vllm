@@ -285,7 +285,17 @@ def profile_with_ncu(op_name, profile_script, shape, dtype_str, report_dir=None)
 
     report_dir = Path(report_dir) if report_dir else Path(tempfile.gettempdir())
     report_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"{op_name}_{'x'.join(map(str, shape))}_{dtype_str.split('.')[-1]}"
+    # ``shape`` may be a composite dict key whose textual form easily exceeds the
+    # 255-byte filename limit, and it may carry characters that are illegal on
+    # some filesystems: keep the report tag readable but always short and safe.
+    if isinstance(shape, dict):
+        shape_slug = "_".join(f"{k}-{v}" for k, v in sorted(shape.items()))
+    else:
+        shape_slug = "_".join(map(str, shape))
+    shape_slug = "".join(c if (c.isalnum() or c in "._-") else "_" for c in shape_slug)[
+        :96
+    ]
+    tag = f"{op_name}_{shape_slug}_{dtype_str.split('.')[-1]}"
     report_base = report_dir / tag
 
     def _err_msg(cp):

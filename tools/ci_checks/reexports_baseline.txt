@@ -1,0 +1,7 @@
+# Re-export findings that predate this work.  Keep this file short and only
+# for defects in the upstream tree that are not ours to fix here; anything not
+# listed blocks the pack.  Paths are relative to src/.
+flaggems_vllm/ops/mhc/__init__.py:27: __all__ names 'mhc_post_ref', not importable here
+flaggems_vllm/ops/mhc/__init__.py:27: __all__ names 'mhc_pre_ref', not importable here
+flaggems_vllm/runtime/backend/_enflame/ops/mhc/__init__.py:31: __all__ names 'mhc_post_ref', not importable here
+flaggems_vllm/runtime/backend/_enflame/ops/mhc/__init__.py:31: __all__ names 'mhc_pre_ref', not importable here
