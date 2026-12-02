@@ -243,11 +243,11 @@ class PPUFusedQBenchmark(CPUReferenceFusedQBenchmark):
     build_device_inputs = staticmethod(build_ppu_inputs)
     assert_device_outputs = staticmethod(assert_ppu_outputs)
 
-  
+
 class MusaFusedQBenchmark(CPUReferenceFusedQBenchmark):
     build_device_inputs = staticmethod(build_mthreads_inputs)
     assert_device_outputs = staticmethod(assert_mthreads_outputs)
-  
+
 
 @pytest.mark.fused_q
 def test_fused_q_benchmark():
