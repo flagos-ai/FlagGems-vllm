@@ -606,3 +606,18 @@ fused_sigmoid_gating_delta_rule_update_wide:
   - META: {BV: 64}
     num_warps: 1
     num_stages: 1
+
+fused_recurrent_kda_fwd_tiny:
+  - META: {BV: 32}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_mid:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide:
+  - META: {BV: 128}
+    num_warps: 1
+    num_stages: 1

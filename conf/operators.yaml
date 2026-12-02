@@ -1244,6 +1244,7 @@ ops:
     UE8M0 quantization, and index-weight scaling. Includes H20 scheduling.
     Includes an Ascend specialization for the full BF16 workload, validated on 910B4-1.
     Includes a Moore Threads MUSA specialization for the BF16 workload.
+    Includes a T-Head PPU specialization with software E4M3FN encoding.
   for:
     - vllm.models.deepseek_v32.common.kernels.fused_q
   labels:
@@ -1322,6 +1323,21 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: fused_recurrent_kda_fwd
+  description: |
+    Kimi-K3 / KimiLinear recurrent KDA forward with optional in-kernel bounded or
+    softplus gate activation, beta sigmoid, QK L2 normalization, and speculative
+    state-slot tables in [pool, H, V, K] layout.
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.third_party.kda.fused_recurrent.fused_recurrent_kda_fwd
+  labels:
+  - fused
+  - FLA
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: fused_sigmoid_gating_delta_rule_update
   description: |
     Fused sigmoid-gating recurrent delta-rule update (GDN and KDA) with
@@ -1821,7 +1837,11 @@ ops:
 
     multi-token long-K varlen queries and merges them through a Stage2
 
-    merge tree, emitting the final topk indices.
+    merge tree, emitting the final topk indices. The generic Triton implementation
+
+    and Hygon Triton/TLE backend support TND queries with PA_BSND or TND keys,
+
+    sparse modes 0 and 3, and optional output scores for TND keys.
 
     '
   for:

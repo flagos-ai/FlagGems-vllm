@@ -49,11 +49,12 @@ except (ImportError, AttributeError) as exc:  # pragma: no cover
 try:
     from vllm import _custom_ops
 
-    # Some vendor images provide an older extension alongside a newer Python
-    # wrapper. The symbol can exist even though the wrapper cannot call it.
-    _HAS_VLLM_SELECTIVE_SCAN = len(
-        torch.ops._C.selective_scan_fwd.default._schema.arguments
-    ) == len(signature(_custom_ops.selective_scan_fwd).parameters)
+    # A compatible schema can exist without a CUDA/HIP kernel on vendor builds.
+    _HAS_VLLM_SELECTIVE_SCAN = torch._C._dispatch_has_kernel_for_dispatch_key(
+        "_C::selective_scan_fwd", "CUDA"
+    ) and len(torch.ops._C.selective_scan_fwd.default._schema.arguments) == len(
+        signature(_custom_ops.selective_scan_fwd).parameters
+    )
 except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
     _HAS_VLLM_SELECTIVE_SCAN = False
 

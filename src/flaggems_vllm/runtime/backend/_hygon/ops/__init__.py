@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_fwd import (
+    fused_recurrent_kda_fwd,
+)
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
@@ -63,6 +66,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
@@ -105,6 +109,7 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_q_kv_rmsnorm",
+    "fused_recurrent_kda_fwd",
     "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
     "gdn_w8a16",
@@ -113,6 +118,7 @@ __all__ = [
     "ihc_pre",
     "inplace_fused_experts",
     "int8_einsum",
+    "lightning_indexer",
     "mamba_mixer",
     "megamoe_int8",
     "mhc_pre_broadcast",

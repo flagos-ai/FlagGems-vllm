@@ -2142,6 +2142,41 @@ flash_mla_sparse_fwd:
     num_warps: 8
     num_stages: 4
 
+marlin_gemm_w4a16:
+  - META: {}
+    num_warps: 4
+    num_stages: 3
+  - META: {}
+    num_warps: 8
+    num_stages: 3
+
+marlin_gemm_group128:
+  - META: {BLOCK_M: 16, BLOCK_N: 32}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 16, BLOCK_N: 64}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 16, BLOCK_N: 64}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 16, BLOCK_N: 64}
+    num_warps: 4
+    num_stages: 2
+  - META: {BLOCK_M: 32, BLOCK_N: 64}
+    num_warps: 4
+    num_stages: 1
+
+marlin_gemm_group128_gemv:
+  - META: {BLOCK_N_PAIRS: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_N_PAIRS: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_N_PAIRS: 8}
+    num_warps: 4
+    num_stages: 1
 fused_kimi_k3_mla_decode_q_concat_kv_cache_insert:
   - META: {}
     num_warps: 4
@@ -2547,3 +2582,46 @@ fused_sigmoid_gating_delta_rule_update_wide:
       BV: 8
     num_warps: 1
     num_stages: 2
+
+# Offline-selected launch policies for fused_recurrent_kda_fwd (no online state replay).
+fused_recurrent_kda_fwd_tiny_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_preact_1tok_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_fwd_tiny_half:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_mid_half:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
