@@ -79,8 +79,8 @@ else:
     from flaggems_vllm.ops.persistent_topk import persistent_topk
 
 __all__ = [
-    "compute_topk_scores",
     "build_flashinfer_mixed_sparse_indices",
+    "compute_topk_scores",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
