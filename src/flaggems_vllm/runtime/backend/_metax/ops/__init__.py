@@ -90,6 +90,10 @@ if triton_version_utils.has_triton_tle():
 else:
     from flaggems_vllm.ops.persistent_topk import persistent_topk
 
+from flaggems_vllm.runtime.backend._metax.ops.fused_kda_gate_chunk_cumsum import (
+    fused_kda_gate_chunk_cumsum,
+)
+
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
@@ -98,6 +102,7 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate_chunk_cumsum",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_qk_norm_rope",

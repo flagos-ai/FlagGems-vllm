@@ -1104,6 +1104,17 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: fused_kda_gate_chunk_cumsum
+  description: KDA gate activation followed by chunk-local inclusive prefix sums in log2 space.
+  for:
+  - fused_kda_gate_chunk_cumsum
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: "5.5"
 - id: fused_kimi_k3_mla_decode_q_concat_ds_mla_insert
   description: Concatenate Kimi-K3 decode queries and store scaled E4M3FN latent
     groups, four FP32 scales and the positional key in a 656-byte paged cache row.
