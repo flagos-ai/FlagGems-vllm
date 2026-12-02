@@ -40,6 +40,11 @@ w8a8_block_int8_bmm:
     num_stages: 1
   - META:
       BLOCK_M: 16
+      BLOCK_N: 64
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_M: 16
       BLOCK_N: 128
     num_warps: 4
     num_stages: 2
@@ -124,6 +129,122 @@ dequantize_and_gather_k_cache:
   - META:
       num_workers: 4096
     num_warps: 2
+
+w8a8_block_int8_matmul_metax:
+  - META:
+      BLOCK_M: 32
+      BLOCK_N: 32
+      GROUP_M: 4
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_M: 16
+      BLOCK_N: 64
+      GROUP_M: 8
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_M: 32
+      BLOCK_N: 64
+      GROUP_M: 8
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_M: 32
+      BLOCK_N: 128
+      GROUP_M: 8
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_M: 64
+      BLOCK_N: 128
+      GROUP_M: 8
+    # MC550's INT8 MMA table uses the 4-warp 64x128xK layout.  The
+    # 8-warp variant falls outside that table and is slower for the
+    # medium-M fallback path.
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_M: 128
+      BLOCK_N: 128
+      GROUP_M: 8
+    # The 128x128x128 entry is one of MetaX's native 8-warp INT8 MMA
+    # layouts and improves the large-M fallback shapes.
+    num_warps: 8
+    num_stages: 2
+
+w8a8_block_int8_swap_metax:
+  - META:
+      BLOCK_M: 16
+      BLOCK_N: 32
+      GROUP_M: 4
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_M: 16
+      BLOCK_N: 32
+      GROUP_M: 8
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_M: 16
+      BLOCK_N: 64
+      GROUP_M: 8
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_M: 16
+      BLOCK_N: 128
+      GROUP_M: 8
+    num_warps: 4
+    num_stages: 2
+
+w8a8_block_int8_gemv_metax:
+  - META:
+      BLOCK_N: 64
+      BLOCK_K: 128
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_N: 128
+      BLOCK_K: 128
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_N: 256
+      BLOCK_K: 128
+    num_warps: 8
+    num_stages: 2
+
+# Compact split-K candidates, timed together with the FP32 reduction.
+w8a8_block_int8_splitk_metax:
+  - META: {BLOCK_M: 16, BLOCK_N: 32, GROUP_M: 4, SPLITS: 4, SWAP: true}
+    num_warps: 2
+    num_stages: 2
+  - META: {BLOCK_M: 32, BLOCK_N: 64, GROUP_M: 8, SPLITS: 4, SWAP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {BLOCK_M: 64, BLOCK_N: 128, GROUP_M: 8, SPLITS: 4, SWAP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {BLOCK_M: 16, BLOCK_N: 32, GROUP_M: 4, SPLITS: 8, SWAP: true}
+    num_warps: 2
+    num_stages: 2
+  - META: {BLOCK_M: 32, BLOCK_N: 64, GROUP_M: 8, SPLITS: 8, SWAP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {BLOCK_M: 64, BLOCK_N: 128, GROUP_M: 8, SPLITS: 8, SWAP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {BLOCK_M: 16, BLOCK_N: 32, GROUP_M: 4, SPLITS: 16, SWAP: true}
+    num_warps: 2
+    num_stages: 2
+  - META: {BLOCK_M: 32, BLOCK_N: 64, GROUP_M: 8, SPLITS: 16, SWAP: false}
+    num_warps: 4
+    num_stages: 2
+  - META: {BLOCK_M: 64, BLOCK_N: 128, GROUP_M: 8, SPLITS: 16, SWAP: false}
+    num_warps: 4
+    num_stages: 2
 
 ckfg_state:
   - META:
@@ -432,4 +553,251 @@ mhc_shifted_reduce_coeff_metax:
     num_stages: 1
   - META: {}
     num_warps: 8
+    num_stages: 1
+
+lora_shrink_gemv:
+  - META: {BLOCK_R: 4, BLOCK_K: 1024}
+    num_warps: 4
+    num_stages: 1
+
+lora_shrink_grouped:
+  - META: {BLOCK_M: 16, BLOCK_R: 32, BLOCK_K: 256}
+    num_warps: 4
+    num_stages: 2
+
+cooperative_topk_c550_row:
+  - META:
+      BASE_BINS: 256
+      BASE_CAP: 32
+    num_warps: 8
+    num_stages: 1
+# Offline-selected static launch policies for build_flashinfer_mixed_sparse_indices
+# (compile-time 1D/2D mode & width specialization; avoids first-request autotune jitter).
+build_flashinfer_mixed_sparse_indices_c4_sep_swa:
+  - META:
+      BLOCK_M: 8
+      BLOCK_K: 128
+      DEC_K_TILES: 4
+      SEPARATE_SWA_TILE: true
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_c4_fused_swa:
+  - META:
+      BLOCK_M: 16
+      BLOCK_K: 256
+      DEC_K_TILES: 2
+      SEPARATE_SWA_TILE: false
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_c4_vl_prefill:
+  - META:
+      BLOCK_M: 2
+      BLOCK_K: 512
+      DEC_K_TILES: 1
+      SEPARATE_SWA_TILE: false
+    num_warps: 2
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_tiled_decode_wide:
+  - META:
+      BLOCK_K: 1024
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_tiled_prefill_wide:
+  - META:
+      BLOCK_K: 512
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_tiled_mixed_128:
+  - META:
+      BLOCK_K: 128
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_tiled_prefill_128:
+  - META:
+      BLOCK_K: 128
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_global:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_small_b16:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_small:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_noncausal:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_wide:
+  - META:
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_mixed_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_wide:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_local:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_default:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 2
+
+metax_moe_unpermute:
+  - META: {B: 256}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_wide:
+  - META: {B: 2048}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_row:
+  - META: {B: 4096}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_parallel_row:
+  - META: {B: 4096}
+    num_warps: 8
+    num_stages: 1
+
+metax_moe_unpermute_large_half:
+  - META: {B: 8192}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_medium_row:
+  - META: {B: 2048}
+    num_warps: 2
+    num_stages: 1
+
+metax_moe_unpermute_fp8_k1:
+  - META: {B: 4096}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_permute_block_sort:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+metax_moe_permute_direct_plan:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+metax_moe_permute_scatter_copy:
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 4096}
+    num_warps: 4
+    num_stages: 1
+
+# Offline-selected launch policies for fused_sigmoid_gating_delta_rule_update (no online state replay).
+fused_sigmoid_gating_delta_rule_update_small:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_wide:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+# Offline-selected launch policies for Kimi-K3 / KimiLinear KDA (no online state replay).
+fused_recurrent_kda_fwd_tiny_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_tiny_half:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_half:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
     num_stages: 1

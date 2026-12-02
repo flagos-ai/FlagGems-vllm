@@ -182,6 +182,34 @@ def test_every_prefix_position_and_retired_pages(generated, reuse):
     check(args, logical, q_cpu, (273, 301), generated, onehot=True)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("base", [-128.0, 128.0])
+@torch.inference_mode()
+def test_lse_merge_with_unequal_partition_mass(dtype, base):
+    # Constant values differ between the protected prefix and sliding tail.
+    # Large common logits require stable normalization; unequal logits and
+    # partition lengths rule out averaging the two attention outputs.
+    args, logical, q_cpu, owner = make_case(dtype=dtype, holes=False)
+    q_cpu.zero_()
+    q_cpu[..., 0] = 1
+    args["q"].copy_(q_cpu)
+    logical.zero_()
+    for batch, prefix in enumerate((273, 301)):
+        logical[batch, :, :, 0] = (base + 2) * math.sqrt(128)
+        logical[batch, :, :, 128:] = 4
+        logical[batch, :prefix, :, 0] = base * math.sqrt(128)
+        logical[batch, :prefix, :, 128:] = -2
+    block = args["k_cache"].shape[1]
+    for batch in range(2):
+        for page, physical in enumerate(args["block_table"][batch].cpu().tolist()):
+            values = logical[batch, page * block : (page + 1) * block].cuda()
+            args["k_cache"][physical].copy_(values[..., :128])
+            args["v_cache"][physical].copy_(values[..., 128:])
+    before = owner.clone()
+    check(args, logical, q_cpu, (273, 301), 129)
+    torch.testing.assert_close(owner, before, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("prefix", [0, 1, 127, 128])
 @pytest.mark.parametrize("window", [16, 128, 257])
 @torch.inference_mode()
@@ -222,8 +250,11 @@ def test_graph_updated_queries_lengths_and_output_storage(dtype):
             )
         )
         storage.fill_(float("nan"))
+        cache_before = (args["k_cache"].clone(), args["v_cache"].clone())
         graph.replay()
         torch.cuda.synchronize()
+        for cache, before in zip((args["k_cache"], args["v_cache"]), cache_before):
+            torch.testing.assert_close(cache, before, atol=0, rtol=0)
         expected = reference(logical, q, (273, 301), lengths, 128)
         torch.testing.assert_close(
             args["out"].float().cpu(), expected, atol=0.002, rtol=0.01

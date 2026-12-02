@@ -144,8 +144,11 @@ def test_graph_new_queries_lengths_and_pages(dtype):
         args["block_table"][0, 0] = other
         args["block_table"][1, 0] = old
         args["out"].fill_(float("nan"))
+        cache_before = (args["k_cache"].clone(), args["v_cache"].clone())
         graph.replay()
         torch.cuda.synchronize()
+        for cache, before in zip((args["k_cache"], args["v_cache"]), cache_before):
+            torch.testing.assert_close(cache, before, atol=0, rtol=0)
         expected = reference(logical, qnew, queries, lengths)
         torch.testing.assert_close(args["out"].cpu(), expected, atol=0.003, rtol=0.02)
 
