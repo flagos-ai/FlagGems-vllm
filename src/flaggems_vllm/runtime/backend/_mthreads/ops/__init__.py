@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flaggems_vllm.runtime.backend._mthreads.ops._qsa_mthreads_dispatch import (
+    qsa_sparse_paged_attention,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -117,6 +120,7 @@ __all__ = [
     "ple_conv",
     "ple_state_scatter_",
     "qsa_prepare",
+    "qsa_sparse_paged_attention",
     "quantize_and_insert_k_cache",
     "qwen4_compress_norm_mrope_store_groups",
     "qwen4_hc_inject_combine",

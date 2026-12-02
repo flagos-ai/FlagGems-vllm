@@ -27,7 +27,7 @@ from flaggems_vllm.runtime.backend._thead.fused.fused_inv_rope_fp8_quant import 
 from flaggems_vllm.runtime.backend._thead.fused.fused_marlin_moe import fused_marlin_moe
 from flaggems_vllm.runtime.backend._thead.fused.moe_sum import moe_sum
 from flaggems_vllm.runtime.backend._thead.fused.qsa_attention import (
-    qsa_sparse_paged_attention,
+    qsa_sparse_paged_attention_dispatch as qsa_sparse_paged_attention,
 )
 
 __all__ = [

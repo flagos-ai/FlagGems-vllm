@@ -370,8 +370,8 @@ def test_qsa_vendor_export_and_abi():
     backend = importlib.import_module(
         "flaggems_vllm.runtime.backend._thead.fused.qsa_attention"
     )
-    assert ops.qsa_sparse_paged_attention is backend.qsa_sparse_paged_attention
-    assert inspect.signature(ops.qsa_sparse_paged_attention) == inspect.signature(
+    assert ops.qsa_sparse_paged_attention is backend.qsa_sparse_paged_attention_dispatch
+    assert inspect.signature(backend.qsa_sparse_paged_attention) == inspect.signature(
         generic_ops.qsa_sparse_paged_attention
     )
 
