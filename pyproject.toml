@@ -124,7 +124,6 @@ exclude-dependencies = [
     "quack-kernels", "tilelang", "tokenspeed-mla", "tokenspeed-triton",
     # Transitive pins of the plugin wheels: letting them resolve downgrades the
     # base image, including the "+flagos" rebuilds only the vendor images ship.
-    "transformers", "tokenizers", "starlette", "xgrammar",
     "torch_musa", "deep_ep",
     "flash_attn_3", "flash_mla", "deep-gemm", "sageattention",
 ]
