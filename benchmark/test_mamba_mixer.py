@@ -649,16 +649,13 @@ def _gems_forward(workload: _Workload) -> None:
 
 
 def _has_vllm_selective_scan() -> bool:
-    try:
-        import vllm._custom_ops  # noqa: F401 - loads torch.ops._C
+    from tests.test_mamba_mixer import _HAS_VLLM_SELECTIVE_SCAN
 
-        return hasattr(torch.ops._C, "selective_scan_fwd")
-    except (ImportError, AttributeError, RuntimeError):
-        return False
+    return _HAS_VLLM_SELECTIVE_SCAN
 
 
 def _torch_prefill_baseline_forward(workload: _Workload) -> None:
-    """Fallback prefill reference when vLLM._C.selective_scan_fwd is absent."""
+    """Validate prefill if the native vLLM scan is unavailable."""
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
     from tests.test_mamba_mixer import _vllm_prefill_reference
@@ -911,6 +908,7 @@ class MambaMixerBenchmark(base.Benchmark):
                 )
 
 
+@pytest.mark.mamba_mixer
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU is required")
 def test_mamba_mixer_perf():
     """One pytest item; benchmark.run() prints standard one-table-per-dtype results."""
