@@ -12,15 +12,14 @@ from baseline import fused_recurrent_kda as baseline_fused_recurrent_kda
 from baseline.fused_recurrent_kda import PERF_CASES, Case, build
 
 # Resolve the vendor implementation first, matching test_FLA/test_chunk_kda.py:
-# the generic public op needs vLLM's own FLA Triton core, which the Ascend tree
-# does not ship, while the Ascend backend keeps its kernels in
-# ``runtime.backend._<vendor>.FLA``.
+# fallback to the standalone Triton implementation under ``ops.FLA`` when the
+# backend does not ship a vendor override.
 try:
     fused_recurrent_kda = import_module(
         f"flaggems_vllm.runtime.backend._{gems.vendor_name}.FLA"
     ).fused_recurrent_kda
 except (ModuleNotFoundError, AttributeError):
-    fused_recurrent_kda = gems.fused_recurrent_kda
+    from flaggems_vllm.ops.FLA import fused_recurrent_kda
 
 CASES = PERF_CASES + [
     Case("min_dims", [1, 2], 1, 1, 1, "table"),

@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops import kda_bounded as bounded
+from flaggems_vllm.ops.kda64 import _fla_module
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -90,7 +91,7 @@ def metadata(lengths):
 
 
 def prefill_reference():
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _fla_module("kda")
 
     if not callable(getattr(kda, "_chunk_kda_fwd_with_cumulative_g", None)):
         pytest.skip(
