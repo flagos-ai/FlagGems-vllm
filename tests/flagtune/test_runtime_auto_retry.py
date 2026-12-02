@@ -12,6 +12,7 @@ import time
 import unittest
 from collections import defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from functools import cached_property
 from itertools import starmap
@@ -157,6 +158,7 @@ selected = {
     "LibTunerRunMode",
     "_infer_tensor_dtypes",
     "_supports_flagtune_cost_model",
+    "_flagtune_failure_state",
     "_flagtune_legacy_fallback",
     "flagtune_policy",
     "default_strategy",
@@ -197,6 +199,7 @@ ns = dict(
     minor_version=6,
     abstractmethod=lambda x: x,
     _HAS_FLAGTREE_FLAGTUNE=True,
+    _launch_failure_states=ContextVar("test_launch_failure_states", default=None),
     logger=logging.getLogger("test"),
     BENCHMARK_CACHE_SCHEMA_VERSION=2,
     DEFAULT_BENCHMARK_RETRIES=10,
@@ -460,6 +463,30 @@ class PortTests(unittest.TestCase):
             tuner.run(*args)
             self.assertEqual(len(calls), 1)
 
+    def test_empty_failure_set_skips_identity_lookup(self):
+        tuner = self.make()
+        with patch.object(ns["cost_model"], "failure_key") as lookup:
+            tuner.apply_flagtune()
+            lookup.assert_not_called()
+
+    def test_direct_tuner_checks_a_failed_identity_once_per_call(self):
+        tuner = self.make()
+        args = (Tensor("int8"), Tensor("int8"), Tensor("float16"), 33)
+        key = cmns["failure_key"](tuner, dict(zip(tuner.arg_names, args)))
+        cmns["_COST_MODEL_DISABLED_OPS"].add(key)
+        model = ns["cost_model"]
+        key_lookup = patch.object(model, "failure_key", wraps=model.failure_key)
+        fuse_lookup = patch.object(
+            model, "is_auto_disabled", wraps=model.is_auto_disabled
+        )
+        with key_lookup as lookup, fuse_lookup as check:
+            for _ in range(2):
+                tuner.run(*args)
+                lookup.assert_called_once()
+                check.assert_called_once_with(*key)
+                lookup.reset_mock()
+                check.reset_mock()
+
     def test_entry_failure_invalidates_compiled_and_CPU_cache_once(self):
         entry_class = next(
             n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LibEntry"
@@ -478,13 +505,8 @@ class PortTests(unittest.TestCase):
             ),
             scope,
         )
-        selected = []
-        tuner = SimpleNamespace(
-            _flagtune_op_id="test/op",
-            _flagtune_variant="general",
-            apply_flagtune=lambda arguments: selected.append(arguments) or False,
-            fn=JIT(),
-        )
+        tuner = self.make()
+        tuner._flagtune_configs_for_mode = lambda *a: (tuner.configs, "default")
         args = (Tensor("int8"), Tensor("int8"), Tensor("float16"), 33)
         tuner.arg_names = tuner.fn.arg_names
         entry = SimpleNamespace(
@@ -496,11 +518,19 @@ class PortTests(unittest.TestCase):
         key = cmns["failure_key"](tuner, dict(zip(entry.arg_names, args)))
         cmns["_COST_MODEL_DISABLED_OPS"].add(key)
         # A newly failed identity clears previously compiled model launches.
-        with patch.object(time, "monotonic", return_value=160):
-            scope["_apply_flagtune"](entry, args, {})
+        model = ns["cost_model"]
+        key_lookup = patch.object(model, "failure_key", wraps=model.failure_key)
+        fuse_lookup = patch.object(
+            model, "is_auto_disabled", wraps=model.is_auto_disabled
+        )
+        with key_lookup as lookup, fuse_lookup as check:
+            checked = scope["_apply_flagtune"](entry, args, {})
+            self.assertEqual(checked[tuner], (key, True))
+            lookup.assert_called_once()
+            check.assert_called_once_with(*key)
         self.assertFalse(entry.kernel_cache[0])
         self.assertFalse(entry._cpu_cache)
-        self.assertIs(selected[0]["A"], args[0])
+        self.assertIs(tuner._flagtune_mode, runtime.TuningMode.DEFAULT)
         # A stable failure state does not repeatedly discard compiled kernels.
         entry.kernel_cache[0]["cached"] = 1
         scope["_apply_flagtune"](entry, args, {})

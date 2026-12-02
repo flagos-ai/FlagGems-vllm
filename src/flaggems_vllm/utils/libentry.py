@@ -22,6 +22,7 @@ import multiprocessing
 import os
 import time
 from abc import abstractmethod
+from contextvars import ContextVar
 from functools import cached_property
 from itertools import starmap
 from pathlib import Path
@@ -76,6 +77,18 @@ def _supports_flagtune_cost_model(tuner: Any) -> bool:
         and getattr(tuner, "_flagtune_op_id", None) is not None
         and getattr(tuner, "_flagtune_variant", None) is not None
     )
+
+
+# Only a compiled-entry miss forwards its already checked tuners through Triton
+# wrappers. Direct tuner calls and subsequent launches get a fresh lookup.
+_launch_failure_states = ContextVar("flagtune_launch_failure_states", default=None)
+
+
+def _flagtune_failure_state(tuner, arguments):
+    if not cost_model._COST_MODEL_DISABLED_OPS:
+        return None, False
+    key = cost_model.failure_key(tuner, arguments)
+    return key, cost_model.is_auto_disabled(*key)
 
 
 def _infer_tensor_dtypes(values: Iterable[Any]) -> Tuple[Any, ...]:
@@ -467,7 +480,7 @@ class LibTuner(triton.runtime.Autotuner):
         ).hexdigest()[:12]
         return f"{base}_benchmark_{protocol_hash}"
 
-    def apply_flagtune(self, arguments=None):
+    def apply_flagtune(self, arguments=None, *, failure_state=None):
         supports_cost_model = _supports_flagtune_cost_model(self)
         if self._flagtune_op_name is None and not supports_cost_model:
             return False
@@ -478,17 +491,14 @@ class LibTuner(triton.runtime.Autotuner):
         intent = runtime.resolve_cost_model_intent(
             supports_cost_model=supports_cost_model
         )
-        key = (
-            cost_model.failure_key(self, arguments or {})
-            if cost_model._COST_MODEL_DISABLED_OPS
-            else None
-        )
-        self._flagtune_failure_key = key
-        auto_disabled = (
-            key is not None
-            and intent is runtime.CostModelIntent.AUTO
-            and cost_model.is_auto_disabled(*key)
-        )
+        if failure_state is None:
+            failure_state = (
+                _flagtune_failure_state(self, arguments or {})
+                if supports_cost_model
+                else (None, False)
+            )
+        self._flagtune_failure_key, disabled = failure_state
+        auto_disabled = disabled and intent is runtime.CostModelIntent.AUTO
         # A changed effective mode invalidates this entry's compiled dispatch
         # caches. REQUIRED deliberately ignores the AUTO fuse.
         mode = runtime.resolve_tuning_mode(
@@ -698,16 +708,19 @@ class LibTuner(triton.runtime.Autotuner):
     def run(self, *args, **kwargs):
         self.benchmark_success_count = 0
         self.benchmark_cache_hit_count = 0
-        # Bind this invocation before consulting its model's failure state.
         self.nargs = dict(zip(self.arg_names, args))
-        # Direct callers must reselect when switching model identities, and
-        # revisit a failed identity before a best-config cache hit bypasses it.
-        if _supports_flagtune_cost_model(self) and cost_model._COST_MODEL_DISABLED_OPS:
-            arguments = {**self.nargs, **kwargs}
-            key = cost_model.failure_key(self, arguments)
-            disabled = cost_model.is_auto_disabled(*key)
-            if key != getattr(self, "_flagtune_failure_key", None) or disabled:
-                self.apply_flagtune(arguments)
+        if cost_model._COST_MODEL_DISABLED_OPS and _supports_flagtune_cost_model(self):
+            # A LibEntry miss has already selected this launch's tuning mode.
+            # Consume its snapshot once, including when an intermediate wrapper
+            # calls the tuner. A standalone launch still resolves its identity.
+            pending = _launch_failure_states.get()
+            state = pending.pop(self, None) if pending is not None else None
+            if state is None:
+                arguments = {**self.nargs, **kwargs}
+                state = _flagtune_failure_state(self, arguments)
+                key, disabled = state
+                if key != getattr(self, "_flagtune_failure_key", None) or disabled:
+                    self.apply_flagtune(arguments, failure_state=state)
         run_mode = getattr(self, "_run_mode", "normal")
         self._flagtune_fallback_cache = None
         bypass_config_cache = run_mode != "normal"
@@ -716,9 +729,6 @@ class LibTuner(triton.runtime.Autotuner):
             self.seen_tuned_metas = {}  # flagtree aabs: deduplicate tuned meta
         self._last_benchmark_args = tuple(args)
         self._last_benchmark_meta = dict(kwargs)
-        # `arg_names` corresponds to the arguments of the `JITFunction`'s signature,
-        # so please make sure the orders of `arg_names` and `args` match.
-        self.nargs = dict(zip(self.arg_names, args))
         used_cached_result = True
         cost_model_mode = (
             getattr(self, "_flagtune_mode", runtime.TuningMode.DEFAULT)
@@ -1088,16 +1098,19 @@ class LibEntry(triton.KernelInterface):
         arguments = {**dict(zip(self.arg_names, args)), **(kwargs or {})}
         changed = False
         failure_states = []
+        checked = {} if cost_model._COST_MODEL_DISABLED_OPS else None
         fn = self.fn
         while not isinstance(fn, triton.runtime.JITFunction):
             apply_flagtune = getattr(fn, "apply_flagtune", None)
             if apply_flagtune is not None:
                 if _supports_flagtune_cost_model(fn):
-                    if cost_model._COST_MODEL_DISABLED_OPS:
-                        key = cost_model.failure_key(fn, arguments)
-                        if cost_model.is_auto_disabled(*key):
-                            failure_states.append(key)
-                    changed = apply_flagtune(arguments) or changed
+                    state = _flagtune_failure_state(fn, arguments)
+                    key, disabled = state
+                    if disabled:
+                        failure_states.append(key)
+                    if checked is not None:
+                        checked[fn] = state
+                    changed = apply_flagtune(arguments, failure_state=state) or changed
                 else:
                     changed = apply_flagtune() or changed
             fn = getattr(fn, "fn", None)
@@ -1112,6 +1125,7 @@ class LibEntry(triton.KernelInterface):
             for cache in self.kernel_cache:
                 cache.clear()
             self._cpu_cache.clear()
+        return checked
 
     @cached_property
     def _tensor_key(self):
@@ -1172,8 +1186,9 @@ class LibEntry(triton.KernelInterface):
 
     def run(self, *args, **kwargs):
         grid = kwargs["grid"]
-        if self._has_flagtune_tuner:
-            self._apply_flagtune(args, kwargs)
+        checked = (
+            self._apply_flagtune(args, kwargs) if self._has_flagtune_tuner else None
+        )
 
         # collect all the arguments
         spec_args = []  # specialize arguments
@@ -1251,7 +1266,14 @@ class LibEntry(triton.KernelInterface):
             with self.lock:
                 if entry_key in cache:
                     break
-                kernel = self.fn.run(*args, **kwargs)
+                if checked:
+                    token = _launch_failure_states.set(checked)
+                    try:
+                        kernel = self.fn.run(*args, **kwargs)
+                    finally:
+                        _launch_failure_states.reset(token)
+                else:
+                    kernel = self.fn.run(*args, **kwargs)
                 fn = self.fn
                 # collect constexpr arguments for grid computation
                 constexprs = {}
