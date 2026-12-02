@@ -68,7 +68,6 @@ try:
             size_n=size_n,
             size_k=size_k,
         )
-        
 
     def make_workspace(device):
         return marlin_make_workspace_new(torch.device(device), 4)

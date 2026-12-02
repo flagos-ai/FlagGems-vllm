@@ -211,6 +211,7 @@ def test_marlin_gemm_odd_group_count_with_bias_and_out(shape, dtype, atol):
     a, b_q_weight, b_scales, b_bias, ref = _make_inputs(
         size_m, size_n, size_k, dtype, device, with_bias=True
     )
+    ref = utils.to_reference(ref)
     c = torch.empty((size_m, size_n), dtype=dtype, device=device)
 
     out = _run_marlin_gemm(
