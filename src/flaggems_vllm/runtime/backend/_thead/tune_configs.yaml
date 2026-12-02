@@ -1073,3 +1073,158 @@ build_flashinfer_mixed_sparse_indices_opt_default:
       TOPK_BLOCK_SIZE: 256
     num_warps: 2
     num_stages: 1
+
+thead_moe_unpermute:
+  - META: {B: 256}
+    num_warps: 4
+    num_stages: 2
+  - META: {B: 512}
+    num_warps: 4
+    num_stages: 2
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 2
+  - META: {B: 2048}
+    num_warps: 4
+    num_stages: 2
+
+thead_moe_unpermute_fp8_lookup:
+  - META: {B: 512}
+    num_warps: 2
+    num_stages: 2
+  - META: {B: 512}
+    num_warps: 4
+    num_stages: 2
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 2
+  - META: {B: 2048}
+    num_warps: 4
+    num_stages: 2
+
+thead_moe_unpermute_tiled:
+  - META: {B: 512, T: 4}
+    num_warps: 4
+    num_stages: 2
+  - META: {B: 1024, T: 2}
+    num_warps: 4
+    num_stages: 2
+  - META: {B: 512, T: 8}
+    num_warps: 4
+    num_stages: 2
+
+# Offline-selected launch policies for fused_sigmoid_gating_delta_rule_update (no online state replay).
+fused_sigmoid_gating_delta_rule_update_tiny:
+  - META:
+      BV: 16
+    num_warps: 8
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_v256:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 2
+
+fused_sigmoid_gating_delta_rule_update_small:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_medium:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+fused_sigmoid_gating_delta_rule_update_wide:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_spec:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+fused_sigmoid_gating_delta_rule_update_prefill:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+fused_sigmoid_gating_delta_rule_update_fp32_state:
+  - META:
+      BV: 16
+    num_warps: 2
+    num_stages: 1
+
+# Offline-selected launch policies for fused_recurrent_kda_fwd (no online state replay).
+fused_recurrent_kda_fwd_tiny_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_fwd_mid_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_fwd_small_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_tiny_half:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_half:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_fp32_out_tiny:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_fwd_fp32_out:
+  - META:
+      BV: 16
+    num_warps: 2
+    num_stages: 1
+
+fused_recurrent_kda_fwd_unaligned_half:
+  - META:
+      BV: 16
+    num_warps: 2
+    num_stages: 1
+
+fused_recurrent_kda_fwd_unaligned_fp32:
+  - META:
+      BV: 16
+    num_warps: 8
+    num_stages: 1

@@ -55,10 +55,13 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.moe_permute import moe_permute
+from flaggems_vllm.runtime.backend._mthreads.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._mthreads.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -69,6 +72,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.ple_state import ple_state_scat
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._mthreads.ops.quantize_and_insert_k_cache import (
+    quantize_and_insert_k_cache,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
@@ -100,14 +106,18 @@ __all__ = [
     "gemma_rms_norm",
     "grouped_topk",
     "hc_combine",
+    "ihc_pre",
     "inplace_fused_experts",
     "mhc_pre_broadcast",
+    "moe_permute",
+    "moe_unpermute",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
     "qsa_prepare",
+    "quantize_and_insert_k_cache",
     "qwen4_compress_norm_mrope_store_groups",
     "qwen4_hc_inject_combine",
     "qwen4_qsa_mqa_paged_dot",
@@ -115,5 +125,6 @@ __all__ = [
     "scaled_int8_quant",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
+    "triton_ihc_pre",
     "w8a8_block_matmul",
 ]

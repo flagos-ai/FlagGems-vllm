@@ -15,6 +15,12 @@
 from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
     fused_recurrent_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_fwd import (
+    fused_recurrent_kda_fwd,
+)
+from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
+    fused_sigmoid_gating_delta_rule_update,
+)
 from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -46,6 +52,8 @@ from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._metax.ops.moe_permute import moe_permute
+from flaggems_vllm.runtime.backend._metax.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._metax.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -78,11 +86,15 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_gated_delta_rule_packed_decode",
+    "fused_recurrent_kda_fwd",
+    "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16",
     "hc_combine",
     "inplace_fused_experts",
     "int8_einsum",
     "mamba_mixer",
+    "moe_permute",
+    "moe_unpermute",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",

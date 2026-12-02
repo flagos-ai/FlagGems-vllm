@@ -908,6 +908,7 @@ class MambaMixerBenchmark(base.Benchmark):
                 )
 
 
+@pytest.mark.mamba_mixer
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU is required")
 def test_mamba_mixer_perf():
     """One pytest item; benchmark.run() prints standard one-table-per-dtype results."""
