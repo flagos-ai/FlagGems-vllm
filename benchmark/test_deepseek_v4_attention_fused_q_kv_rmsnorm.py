@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
+
 import pytest
 import torch
 
@@ -26,37 +28,47 @@ try:
         from vllm_musa import _custom_ops as vendor_ops
 
         reference_fused_q_kv_rmsnorm = vendor_ops.deepseek_v4_fused_q_kv_rmsnorm
-    elif vendor == "nvidia":
-        from vllm.v1.attention.ops.deepseek_v4_ops import (
-            fused_q_kv_rmsnorm as reference_fused_q_kv_rmsnorm,
-        )
+
     elif vendor == "ascend":
-        import torchair
-        from torchair.configs.compiler_config import CompilerConfig
+        import torch_npu
 
-        config = CompilerConfig()
-        npu_backend = torchair.get_npu_backend(compiler_config=config)
+        # same as https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/patch/worker/patch_triton.py#L112
+        def _npu_fused_q_kv_rmsnorm(qr, kv, q_weight, kv_weight, eps):
+            # Same math as the CUDA kernel: RMS in fp32, one cast at store.
+            q_out, _ = torch_npu.npu_rms_norm(qr, q_weight, eps)
+            kv_out, _ = torch_npu.npu_rms_norm(kv, kv_weight, eps)
+            return q_out, kv_out
 
-        @torch.compile(backend=npu_backend, dynamic=False)
-        def reference_fused_q_kv_rmsnorm(qr, kv, q_weight, kv_weight, eps=1e-6):
-            q_var = qr.pow(2).mean(-1, keepdim=True)
-            q_normed = qr * torch.rsqrt(q_var + eps) * q_weight
+        reference_fused_q_kv_rmsnorm = _npu_fused_q_kv_rmsnorm
 
-            kv_var = kv.pow(2).mean(-1, keepdim=True)
-            kv_normed = kv * torch.rsqrt(kv_var + eps) * kv_weight
-
-            return q_normed, kv_normed
-
-    elif vendor == "iluvatar":
+    elif (
+        vendor == "iluvatar"
+        or vendor == "thead"
+        or vendor == "nvidia"
+        or vendor == "hygon"
+    ):
         from vllm.models.deepseek_v4.common.ops import (
             fused_q_kv_rmsnorm as reference_fused_q_kv_rmsnorm,
         )
 
-    _HAS_REFERENCE_FUSED_Q_KV_RMSNORM = True
+    elif vendor == "enflame":
+        # GCU has no vendor-native aten op for this fusion; vLLM's upstream
+        # Triton kernel is the native baseline (it compiles on GCU through
+        # FlagTree) and is the reference the historical speedups were
+        # measured against.
+        from vllm.v1.attention.ops.deepseek_v4_ops import (
+            fused_q_kv_rmsnorm as reference_fused_q_kv_rmsnorm,
+        )
+
 except Exception as e:
     print(e)
     reference_fused_q_kv_rmsnorm = None
-    _HAS_REFERENCE_FUSED_Q_KV_RMSNORM = False
+
+if reference_fused_q_kv_rmsnorm is None:
+    warnings.warn(
+        f"Baseline op of current platform: {vendor} can't be loaded. "
+        "There will be `N/A` outputs in some columns."
+    )
 
 
 class FusedQKVRMSNormBenchmark(base.Benchmark):
@@ -78,7 +90,9 @@ class FusedQKVRMSNormBenchmark(base.Benchmark):
             (128, 1536, 512),
             (512, 1536, 512),
             (2048, 1536, 512),
-        ] + ([(32, 64 * 576, 576), (128, 64 * 576, 576)] if vendor != "ascend" else [])
+            (32, 64 * 576, 576),
+            (128, 64 * 576, 576),
+        ]
 
     def get_input_iter(self, dtype):
         device = flaggems_vllm.runtime.device.name
@@ -114,9 +128,5 @@ class FusedQKVRMSNormBenchmark(base.Benchmark):
 
 
 @pytest.mark.fused_q_kv_rmsnorm
-@pytest.mark.skipif(
-    not _HAS_REFERENCE_FUSED_Q_KV_RMSNORM,
-    reason="requires fused_q_kv_rmsnorm reference implementation",
-)
 def test_fused_q_kv_rmsnorm_benchmark():
     FusedQKVRMSNormBenchmark().run()

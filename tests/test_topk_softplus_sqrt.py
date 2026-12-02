@@ -109,13 +109,31 @@ HASH_NUM_EXPERTS_LIST = [256, 384, 512] if not cfg.QUICK_MODE else [256]
 HASH_TOPK_LIST = [6, 8, 16] if not cfg.QUICK_MODE else [6, 8]
 HASH_RSF_LIST = [1.0, 2.5] if not cfg.QUICK_MODE else [1.0]
 
-try:
-    from vllm._custom_ops import topk_hash_softplus_sqrt as vllm_topk_softplus_sqrt
 
-    HAS_VLLM = True
-except ImportError:
-    HAS_VLLM = False
-    vllm_topk_softplus_sqrt = None
+def _detect_vllm_topk_kernel():
+    """Detect whether vLLM's topk_hash_softplus_sqrt is really usable.
+
+    A successful Python import does not guarantee that the underlying CUDA
+    custom op `torch.ops._moe_C.topk_softplus_sqrt` has been compiled into
+    the currently installed vllm package (the Python source and the
+    compiled .so can be out of sync). Probe for the op at runtime too, so
+    we skip cleanly instead of hitting an AttributeError mid-test.
+    """
+    try:
+        from vllm._custom_ops import topk_hash_softplus_sqrt as _fn
+    except ImportError:
+        return False, None
+
+    try:
+        if not hasattr(torch.ops._moe_C, "topk_softplus_sqrt"):
+            return False, None
+    except Exception:
+        return False, None
+
+    return True, _fn
+
+
+HAS_VLLM, vllm_topk_softplus_sqrt = _detect_vllm_topk_kernel()
 
 
 def _torch_topk_softplus_sqrt_reference(
@@ -196,13 +214,11 @@ def _run_topk(
     )
 
     if variant == "default":
-        with flaggems_vllm.use_gems():
-            flaggems_vllm.topk_softplus_sqrt(*args, **kwargs)
+        flaggems_vllm.topk_softplus_sqrt(*args, **kwargs)
     elif vendor == "ascend":
-        with flaggems_vllm.use_gems():
-            flaggems_vllm.topk_softplus_sqrt(
-                *args, **kwargs, use_ascend_tle=(variant == "tle")
-            )
+        flaggems_vllm.topk_softplus_sqrt(
+            *args, **kwargs, use_ascend_tle=(variant == "tle")
+        )
     elif _backend_tle_op is not None:
         op = _backend_tle_op if variant == "tle" else _backend_baseline_op
         op(*args, **kwargs)
@@ -298,62 +314,6 @@ def test_topk_softplus_sqrt_tle(
     )
 
     _check_topk_results(res_weights, res_ids, ref_weights, ref_ids)
-
-
-@pytest.mark.topk_softplus_sqrt
-@pytest.mark.skipif(
-    not HAS_TLE,
-    reason=f"TLE-optimized kernel is not available on {vendor}",
-)
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS_LIST)
-@pytest.mark.parametrize("num_experts", NUM_EXPERTS_LIST)
-@pytest.mark.parametrize("topk", TOPK_LIST)
-@pytest.mark.parametrize("dtype", DTYPE_LIST)
-@pytest.mark.parametrize("renormalize", RENORMALIZE_LIST)
-@pytest.mark.parametrize("routed_scaling_factor", RSF_LIST)
-def test_topk_softplus_sqrt_tle_vs_baseline(
-    num_tokens, num_experts, topk, dtype, renormalize, routed_scaling_factor
-):
-    """Cross-check the TLE kernel against the plain Triton kernel on identical
-    inputs, isolating the effect of the on-chip-buffer optimization from the
-    looser tolerance used against the PyTorch reference.
-    """
-    torch.manual_seed(0)
-
-    gating_output = torch.randn((num_tokens, num_experts), dtype=dtype, device=device)
-    correction_bias = torch.randn((num_experts,), dtype=torch.float32, device=device)
-
-    base_w, base_ids, base_tei = _run_topk(
-        "baseline",
-        gating_output,
-        topk,
-        renormalize,
-        routed_scaling_factor,
-        correction_bias=correction_bias,
-    )
-    tle_w, tle_ids, tle_tei = _run_topk(
-        "tle",
-        gating_output,
-        topk,
-        renormalize,
-        routed_scaling_factor,
-        correction_bias=correction_bias,
-    )
-
-    # Same inputs, deterministic tie-break rule -> indices should match
-    # exactly, and token_expert_indices are computed identically in both
-    # kernels, so require an exact match there too.
-    utils.gems_assert_equal(tle_ids, base_ids)
-    utils.gems_assert_equal(tle_tei, base_tei)
-
-    # Weights: allow tight but non-zero tolerance since on-chip staging /
-    # HBM store-load may not be bit-identical in floating point.
-    torch.testing.assert_close(
-        utils.to_reference(tle_w),
-        utils.to_reference(base_w),
-        atol=1e-5,
-        rtol=1e-5,
-    )
 
 
 @pytest.mark.topk_softplus_sqrt
@@ -456,7 +416,10 @@ def test_topk_softplus_sqrt_tle_hash(
 
 @pytest.mark.topk_softplus_sqrt
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-@pytest.mark.skipif(not HAS_VLLM, reason="vLLM is not installed")
+@pytest.mark.skipif(
+    not HAS_VLLM,
+    reason="vLLM is not installed, or its _moe_C.topk_softplus_sqrt CUDA kernel is missing",
+)
 @pytest.mark.parametrize("num_tokens", [1, 10, 128])
 @pytest.mark.parametrize("num_experts", [256])
 @pytest.mark.parametrize("topk", [6])

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import gc
+import importlib
 import math
 import os
 import time
@@ -56,6 +57,18 @@ else:
         pass
 
 
+def import_vllm_benchmark_baseline(module_name):
+    """Skip a benchmark when its vLLM baseline module is unavailable."""
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name and (
+            exc.name == module_name or module_name.startswith(f"{exc.name}.")
+        ):
+            pytest.skip(f"installed vLLM does not provide {module_name}")
+        raise
+
+
 def get_iter_count(fn):
     if Config.mode == consts.BenchMode.OPERATOR:
         torch_device_fn.synchronize()
@@ -78,6 +91,74 @@ def get_iter_count(fn):
     return max(1, int(Config.warm_up / latency)), max(
         1, int(Config.repetition / latency)
     )
+
+
+def do_bench_cudagraph(
+    fn,
+    *,
+    rep=20,
+    return_mode="median",
+    grad_to_none=None,
+    replay_count=None,
+    warmup_replay_count=0,
+    rank_barrier=None,
+):
+    """Time CUDA Graphs, or ACL Graphs on Ascend with a fixed replay count.
+
+    ``replay_count`` gives distributed collectives an identical replay count
+    on every rank. The default keeps Triton's duration-based behavior.
+    """
+    if replay_count is None:
+        return triton.testing.do_bench_cudagraph(
+            fn,
+            rep=rep,
+            return_mode=return_mode,
+            grad_to_none=grad_to_none,
+        )
+    if replay_count < 1 or warmup_replay_count < 0:
+        raise ValueError(
+            "replay_count must be positive and warmup_replay_count nonnegative"
+        )
+    if grad_to_none is not None:
+        raise ValueError("fixed Graph replay does not support gradients")
+    if return_mode != "mean":
+        raise ValueError("fixed Graph replay reports mean latency")
+
+    fn()
+    torch_device_fn.synchronize()
+    if rank_barrier is not None:
+        rank_barrier()
+    backend = torch.npu if device == "npu" else torch.cuda
+    graph = backend.NPUGraph() if device == "npu" else backend.CUDAGraph()
+    stream = None
+    if device == "npu" and backend.current_stream() != backend.default_stream():
+        # Prepared NPU operators must capture on the stream that owns their workspace.
+        stream = backend.current_stream()
+    with backend.graph(graph, stream=stream):
+        outputs = fn()  # Keep captured outputs alive through replay.
+    torch_device_fn.synchronize()
+    if rank_barrier is not None:
+        rank_barrier()
+
+    for _ in range(warmup_replay_count):
+        graph.replay()
+    torch_device_fn.synchronize()
+    if rank_barrier is not None:
+        rank_barrier()
+
+    start = backend.Event(enable_timing=True)
+    end = backend.Event(enable_timing=True)
+    start.record()
+    for _ in range(replay_count):
+        graph.replay()
+    end.record()
+    end.synchronize()
+    latency = start.elapsed_time(end) / replay_count
+    if rank_barrier is not None:
+        rank_barrier()
+    graph.reset()
+    del outputs
+    return latency
 
 
 class Benchmark:
@@ -110,6 +191,11 @@ class Benchmark:
         self._input_iter = None
         # Baseline sub-entry for kanban operators that merge several precisions.
         self.base_variant = None
+        # Precision used when picking the hardware scaling factor for the
+        # "vs Base" column. None means "same as the benchmarked io dtype";
+        # ops whose kernels compute in another precision (e.g. INT8 transport
+        # of FP8 weights) set this to that compute dtype.
+        self.scaling_dtype = None
 
         # Theoretical supported dtypes, metrics for the operation.
         # These are set by default.
@@ -338,11 +424,13 @@ class Benchmark:
             end = time.time()
             latency = (end - start) / n_rep * 1000
         elif Config.mode == consts.BenchMode.CUDAGRAPH:
-            do_bench_cudagraph = triton.testing.do_bench_cudagraph
+            acl_graph = device == "npu"
             latency = do_bench_cudagraph(
                 fn,
                 rep=Config.repetition,
-                return_mode="median",
+                replay_count=Config.repetition if acl_graph else None,
+                warmup_replay_count=Config.warm_up if acl_graph else 0,
+                return_mode="mean" if acl_graph else "median",
                 grad_to_none=xs if self.is_backward else None,
             )
         else:
@@ -438,10 +526,18 @@ class Benchmark:
                     pytest.fail(str(e))
 
                 metric = BenchmarkMetrics()
+                # Attach profiling time-share metadata when --model-profile
+                # was supplied.  The same metadata applies to every shape
+                # inside this op because it comes from op-level profiling.
+                if Config.model_profile and self.op_name in Config.model_profile:
+                    metric.time_share = Config.model_profile[self.op_name]
                 try:
                     args, kwargs = self.unpack_to_args_kwargs(input)
                     metric.shape_detail = self.record_shapes(*args, **kwargs)
-                    if "latency_base" in self.to_bench_metrics:
+                    if (
+                        "latency_base" in self.to_bench_metrics
+                        and self.torch_op is not None
+                    ):
                         metric.latency_base = self.get_latency(
                             self.torch_op, *args, **kwargs
                         )
@@ -451,19 +547,14 @@ class Benchmark:
                                 self.gems_op, *args, **kwargs
                             )
                         else:
-                            if self.op_name == "zero_":
-                                with flaggems_vllm.use_gems():
-                                    metric.latency = self.get_latency(
-                                        self.torch_op, *args, **kwargs
-                                    )
-                            else:
-                                # exclude flaggems' zero_ to avoid the overhead of zero_
-                                # in do_bench's clear_cache
-                                with flaggems_vllm.use_gems(exclude=["zero_"]):
-                                    metric.latency = self.get_latency(
-                                        self.torch_op, *args, **kwargs
-                                    )
-                    if "speedup" in self.to_bench_metrics:
+                            metric.latency = self.get_latency(
+                                self.torch_op, *args, **kwargs
+                            )
+                    if (
+                        "speedup" in self.to_bench_metrics
+                        and metric.latency_base is not None
+                        and metric.latency
+                    ):
                         metric.speedup = metric.latency_base / metric.latency
                     if Config.base_data is not None and metric.latency:
                         base_rec, miss_reason = lookup_base_record_ex(
@@ -478,14 +569,17 @@ class Benchmark:
                             # Both baseline (latency_ms) and metric.latency are in
                             # ms, so the raw ratio is dimensionless. Divide by this
                             # chip's scaling factor for the baseline's bottleneck
-                            # resource to normalize away the hardware peak gap;
-                            # missing factor -> keep the raw ratio.
+                            # resource (bandwidth for mem, compute peak for tensor
+                            # points, using the precision the kernels actually run
+                            # in when the op overrides scaling_dtype) to normalize
+                            # away the hardware peak gap; missing factor -> raw
+                            # ratio.
                             speedup = base_ms / metric.latency
                             factor = lookup_scaling_factor(
                                 Config.base_data,
                                 vendor_name,
                                 base_rec.get("bottle_neck_unit"),
-                                dtype,
+                                self.scaling_dtype or dtype,
                             )
                             if factor:
                                 speedup /= factor
@@ -501,6 +595,18 @@ class Benchmark:
                             # aggregated later.
                             metric.base_miss_reason = miss_reason
                             print(f"[vs Base][未匹配] {miss_reason}")
+                            # Method A hard error: when there is no on-machine
+                            # reference (torch_op is None, i.e. the vendor has no
+                            # native implementation) AND the NV baseline has no
+                            # matching record, there is no usable baseline at all
+                            # -> fail this case instead of silently yielding a
+                            # speedup/compared_speedup that are both None.
+                            if self.torch_op is None:
+                                raise RuntimeError(
+                                    f"no baseline available for '{self.op_name}'"
+                                    f" (dtype={dtype}): vendor-native missing and"
+                                    f" NV baseline unmatched ({miss_reason})"
+                                )
 
                     if "gbps" in self.to_bench_metrics:
                         metric.gbps_base = self.get_gbps(
@@ -508,7 +614,7 @@ class Benchmark:
                         )
                         metric.gbps = self.get_gbps(args, latency=metric.latency)
 
-                    if "tflops" in self.to_bench_metrics:
+                    if "tflops" in self.to_bench_metrics and self.torch_op is not None:
                         metric.tflops = (
                             self.get_tflops(self.torch_op, *args, **kwargs)
                             / metric.latency
