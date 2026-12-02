@@ -283,6 +283,7 @@ from flaggems_vllm.ops.topk_softmax import topk_softmax
 from flaggems_vllm.ops.topk_softplus_sqrt import topk_softplus_sqrt
 from flaggems_vllm.ops.triton_scaled_mm import triton_scaled_mm
 from flaggems_vllm.ops.triton_unified_attention import triton_unified_attention
+from flaggems_vllm.ops.try_low_latency_gemm import try_low_latency_gemm
 from flaggems_vllm.ops.unpack_seq import unpack_seq_triton
 from flaggems_vllm.ops.weightnorm import (
     weight_norm_interface,
@@ -567,6 +568,7 @@ __all__ = [
     "triton_reshape_and_cache_flash_per_token_head_quant",
     "triton_scaled_mm",
     "triton_unified_attention",
+    "try_low_latency_gemm",
     "unpack_seq_triton",
     "vision_flash_attn_varlen",
     "vit_flash_attn_wrapper",

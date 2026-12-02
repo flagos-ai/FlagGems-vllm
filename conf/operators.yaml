@@ -3103,6 +3103,17 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: try_low_latency_gemm
+  description: Shape-selected low-latency GEMM for small token counts, following
+    vLLM's Kimi-K3 decode projection dispatch.
+  for:
+  - vllm.models.kimi_k3.nvidia.low_latency_gemm.try_low_latency_gemm
+  labels:
+  - vLLM
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
 - id: unpack_seq_triton
   description: Unpack a packed sequence tensor back to its original variable-length
     form.

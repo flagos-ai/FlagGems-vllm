@@ -991,3 +991,21 @@ quantize_and_insert_k_cache:
     - [16384, 64, false]
     - [16384, 64, true]
   shape_desc: "num_tokens, block_size, random_slots; every seventh slot invalid"
+
+# (N, K, M) bindings that vLLM's SM90 table serves; the full set of projections
+# and token counts comes from baseline/try_low_latency_gemm.py.
+try_low_latency_gemm:
+  shape_desc: "N, K, M"
+  shapes:
+    - [1536, 7168, 1]
+    - [1536, 7168, 4]
+    - [1536, 7168, 12]
+    - [7168, 1536, 1]
+    - [7168, 1536, 2]
+    - [2112, 7168, 16]
+    - [2304, 1536, 4]
+    - [4608, 1536, 3]
+    - [7168, 8448, 1]
+    - [20480, 7168, 1]
+    - [1536, 128, 4]
+    - [3072, 128, 8]

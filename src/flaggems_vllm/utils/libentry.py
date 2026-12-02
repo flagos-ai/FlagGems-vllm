@@ -22,7 +22,7 @@ import multiprocessing
 import os
 import time
 from abc import abstractmethod
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 from functools import cached_property
 from itertools import starmap
 from pathlib import Path
@@ -42,6 +42,11 @@ from typing import (
 )
 
 import triton
+
+try:
+    from torch._C import _cuda_getCurrentRawStream as _raw_stream
+except ImportError:  # a torch build without CUDA
+    _raw_stream = None
 
 from flaggems_vllm import runtime
 from flaggems_vllm.flagtune.inference import cost_model
@@ -1338,6 +1343,275 @@ class LibEntry(triton.KernelInterface):
         else:
             kernel[grid[0:3]](*k_args.values())
         return kernel, constexprs
+
+
+_CachedLaunch = namedtuple(
+    "_CachedLaunch",
+    "n_args kw_keys kw_values tail order grid_size launcher launch cooperative pdl "
+    "scratch function packed_metadata",
+)
+
+
+class CachedLauncher:
+    """Launch a LibEntry kernel again without the per-call work of ``LibEntry.run``.
+
+    ``LibEntry.run`` finds the compiled kernel for a call with a key that it
+    rebuilds from every argument, in Python, on every call. A caller that knows
+    what its kernel depends on supplies that key itself:
+
+        fast = CachedLauncher(kernel)
+        if not fast(key, grid, *args, **kwargs):
+            kernel[grid](*args, **kwargs)
+
+    The first call for a key takes the normal path, which tunes, compiles and
+    caches, and the launcher keeps what that path settled on. A later call with
+    the same key launches the compiled kernel directly. That is the last step
+    of ``LibEntry.run`` without the argument lists, the key and the stream
+    queries in front of it.
+
+    The key has to tell apart every pair of calls that differ in what the
+    compiled kernel depends on: the scalar arguments, the constexpr arguments,
+    the launch options, the device, the dtype of each tensor and whether the
+    address of each tensor is divisible by ``kernel.divisibility``, which
+    Triton specializes on. The addresses themselves need not be in it. The
+    calls of one key have to keep the form of their first call: the same
+    number of positional arguments and the same keyword arguments with the
+    same values. A call that does not is left to the normal path.
+
+    Only calls with their runtime arguments by position and a keyword for each
+    constexpr parameter are launched directly. The grid is evaluated once more
+    when a key is first seen. Launch options such as ``launch_pdl`` go in
+    ``options``: they shape the compiled kernel and so belong in the key. The
+    first call of a key hands them to the normal path, a later call launches
+    without them.
+
+    ``launch`` is the shorter form for a key that ``__call__`` has seen: the
+    runtime arguments by position, as tensors or as their addresses, and the
+    device. It costs a third of ``__call__``: it skips the keyword arguments,
+    whose values are part of the key, and calls the launch function of the
+    compiled kernel directly, which takes an address faster than a tensor.
+
+    The direct launch is the call that ``CompiledKernel.__getitem__`` makes on
+    Triton 3.3 to 3.9 with the CUDA driver. Other versions and backends are not
+    checked against it and leave the launcher disabled, as FlagTune does, since
+    the normal path may rewrite the arguments of a FlagTune kernel first. The
+    launcher also leaves the work to the normal path while a tool is registered
+    to see kernel launches, so that the tool keeps its launch metadata.
+    """
+
+    def __init__(self, kernel: LibEntry):
+        self.kernel = kernel
+        self.launches = 0
+        self.enabled = (
+            runtime.device.vendor_name == "nvidia"
+            and (3, 3) <= (major_version, minor_version) <= (3, 9)
+            and not kernel._has_flagtune_tuner
+            and _raw_stream is not None
+        )
+        # Where the installed Triton keeps its launch hooks: behind triton.knobs,
+        # or on CompiledKernel with Triton 3.3 to 3.5.
+        from triton.compiler.compiler import CompiledKernel
+
+        holders = []
+        try:
+            from triton import knobs
+
+            holders.append(knobs.runtime)
+        except (ImportError, AttributeError):
+            pass
+        on_class = (CompiledKernel.launch_enter_hook, CompiledKernel.launch_exit_hook)
+        elsewhere = any(
+            (
+                getattr(holder, "launch_enter_hook", None),
+                getattr(holder, "launch_exit_hook", None),
+            )
+            == on_class
+            for holder in holders
+        )
+        if not elsewhere:
+            holders.append(CompiledKernel)
+        # A hook chain keeps its hooks in a list, called `calls` or `hooks`
+        # depending on the Triton version.
+        names = ("launch_enter_hook", "launch_exit_hook")
+        chain = next(
+            (
+                getattr(holder, name)
+                for holder in holders
+                for name in names
+                if getattr(holder, name, None) is not None
+            ),
+            None,
+        )
+        listed = next(
+            (
+                attribute
+                for attribute in ("calls", "hooks")
+                if isinstance(getattr(chain, attribute, None), list)
+            ),
+            "calls",
+        )
+        self._hook_names = tuple((name, listed) for name in names)
+        self._hook_holders = holders
+        self._entries = {}
+
+    def _hooks_quiet(self):
+        """Whether no tool is registered to see kernel launches."""
+        for holder in self._hook_holders:
+            for name, listed in self._hook_names:
+                hook = getattr(holder, name, None)
+                # A hook chain keeps its hooks in a list; a plain hook is a callable.
+                if hook is not None and getattr(hook, listed, hook) != []:
+                    return False
+        return True
+
+    def __call__(self, key, grid, *args, options=None, **kwargs) -> bool:
+        """Launch the kernel. False when the caller has to launch it itself."""
+        if not self.enabled or not self._hooks_quiet():
+            return False
+        record = self._entries.get(key)
+        if record is None:
+            return self._remember(key, grid, args, kwargs, options)
+        if (
+            len(args) != record.n_args
+            or tuple(kwargs) != record.kw_keys
+            or tuple(kwargs.values()) != record.kw_values
+        ):
+            return False
+        if record.order is None:
+            all_args = (*args, *record.tail)
+        else:
+            # A constexpr parameter comes before the end of the positional arguments.
+            all_args = tuple(
+                args[index] if index >= 0 else record.tail[~index]
+                for index in record.order
+            )
+        try:
+            record.launcher(
+                *record.grid_size,
+                _raw_stream(torch_device_fn.current_device()),
+                record.function,
+                record.packed_metadata,
+                None,  # launch metadata, which only the hooks read
+                None,  # launch enter hook
+                None,  # launch exit hook
+                *all_args,
+            )
+        except Exception:
+            # The launcher of this Triton does not take the call as written. The
+            # caller's normal launch repeats it, or raises the real error.
+            self.enabled = False
+            self._entries.clear()
+            return False
+        self.launches += 1
+        return True
+
+    def launch(self, key, device, *args) -> bool:
+        """Launch the kernel of a known key. False when ``__call__`` has to.
+
+        ``device`` is the index of the device of the arguments, which has to
+        be the current one: the kernel was loaded and the stream is looked up
+        there. False also when the key is not known, when a tool is registered
+        to see kernel launches, and when the kernel needs scratch memory that
+        only its launcher allocates.
+        """
+        if not self.enabled:
+            return False
+        record = self._entries.get(key)
+        if (
+            record is None
+            or record.scratch
+            or record.order is not None
+            or torch_device_fn.current_device() != device
+            or not self._hooks_quiet()
+        ):
+            return False
+        try:
+            record.launch(
+                *record.grid_size,
+                _raw_stream(device),
+                record.function,
+                record.cooperative,
+                record.pdl,
+                None,  # global scratch, which only the launcher allocates
+                None,  # profile scratch
+                record.packed_metadata,
+                None,  # launch metadata, which only the hooks read
+                None,  # launch enter hook
+                None,  # launch exit hook
+                *args,
+                *record.tail,
+            )
+        except Exception:
+            # The launcher of this Triton does not take the call as written. The
+            # caller's normal launch repeats it, or raises the real error.
+            self.enabled = False
+            self._entries.clear()
+            return False
+        self.launches += 1
+        return True
+
+    def _remember(self, key, grid, args, kwargs, options) -> bool:
+        """Take the normal path for a key and keep what it settled on."""
+        params = self.kernel.jit_function.params
+        tail_names = tuple(p.name for p in params[len(args) :])
+        taken = all(p.is_constexpr for p in params[len(args) :]) and set(kwargs) <= set(
+            tail_names
+        )
+        result = self.kernel[grid](*args, **kwargs, **(options or {}))
+        if not taken or not (isinstance(result, tuple) and len(result) == 2):
+            return True
+        kernel, constexprs = result
+        if not all(name in kwargs or name in constexprs for name in tail_names):
+            return True
+        packed_metadata = getattr(kernel, "packed_metadata", None)
+        function = getattr(kernel, "function", None)
+        launcher = getattr(kernel, "run", None)
+        if packed_metadata is None or function is None or launcher is None:
+            return True
+        tail = [
+            kwargs[name] if name in kwargs else constexprs[name] for name in tail_names
+        ]
+        tail_index = {name: index for index, name in enumerate(tail_names)}
+        # For each parameter, where its value comes from: an index into args, or
+        # the complement of an index into the constexpr tail. None when the
+        # runtime parameters come first, because args followed by tail is then
+        # the parameter order.
+        order = tuple(
+            p.num if p.num < len(args) else ~tail_index[p.name] for p in params
+        )
+        if order == tuple(range(len(args))) + tuple(
+            ~index for index in range(len(tail))
+        ):
+            order = None
+        if callable(grid):
+            full = (
+                (*args, *tail)
+                if order is None
+                else tuple(
+                    args[index] if index >= 0 else tail[~index] for index in order
+                )
+            )
+            grid = grid(dict(zip(self.kernel.arg_names, full)))
+        grid_size = tuple(int(size) for size in grid) + (1, 1)
+        self._entries[key] = _CachedLaunch(
+            len(args),
+            tuple(kwargs),
+            tuple(kwargs.values()),
+            tuple(tail),
+            order,
+            grid_size[:3],
+            launcher,
+            getattr(launcher, "launch", None),
+            getattr(launcher, "launch_cooperative_grid", False),
+            getattr(launcher, "launch_pdl", False),
+            bool(
+                getattr(launcher, "global_scratch_size", 0)
+                or getattr(launcher, "profile_scratch_size", 0)
+            ),
+            function,
+            packed_metadata,
+        )
+        return True
 
 
 def libentry():
