@@ -50,10 +50,24 @@ try:
 
         from vllm_musa.jit_kernel.csrc import gemma_rmsnorm
 
-        def baseline_op(x, w, eps=1e-5):
+        def _musa_gemma_rmsnorm(x, w, eps=1e-5):
             out = torch.empty_like(x)
             gemma_rmsnorm(x, w, eps, out, True)
             return out
+
+        # Probe with a tiny call; on failure leave baseline_op as
+        # None so the harness measures only the FlagGems latency and still
+        # reports the normalized speedup from the recorded baseline
+        # (--base-data), the same fallback used when a vendor ships no
+        # native op at all.
+        try:
+            dev = flaggems_vllm.runtime.device.name
+            _x = torch.randn((1, 128), dtype=torch.float16, device=dev)
+            _w = torch.randn((128,), dtype=torch.float16, device=dev)
+            _musa_gemma_rmsnorm(_x, _w)
+            baseline_op = _musa_gemma_rmsnorm
+        except Exception:
+            baseline_op = None
 
     elif vendor == "iluvatar":
 
@@ -69,6 +83,14 @@ try:
             gemma_rms_norm(out, x, w, eps)
             return out
 
+    elif vendor == "enflame":
+
+        def baseline_op(x, w, eps=1e-5):
+            x = x.to(dtype=torch.float32)
+            w = w.to(dtype=torch.float32)
+            rrms = 1 / ((x**2).mean(dim=-1, keepdim=True) + eps).sqrt()
+            return (1 + w) * x * rrms
+
 except Exception as e:
     # Fall back to vllm.model_executor.layers.layernorm.GemmaRMSNorm when
     # the vendor-specific library (flashinfer, lightop, etc.) is absent.
@@ -78,8 +100,17 @@ except Exception as e:
         )
 
         def baseline_op(x, w, eps=1e-5):
+            # vLLM's CustomOp must be instantiated inside a vLLM config
+            # context; newer vLLM raises "Current vLLM config is not set"
+            # otherwise. A bare CompilationConfig() is not enough either:
+            # the "all"/"none" base mode in custom_ops is only filled in by
+            # VllmConfig.__post_init__, and CustomOp.default_on() asserts
+            # exactly one of them is present.
+            from vllm.config import VllmConfig, set_current_vllm_config
+
             N = x.shape[-1]
-            norm = _VllmGemmaRMSNorm(hidden_size=N, eps=eps)
+            with set_current_vllm_config(VllmConfig()):
+                norm = _VllmGemmaRMSNorm(hidden_size=N, eps=eps)
             norm.weight = torch.nn.Parameter(w.float())
             norm = norm.to(x.device)
             with torch.inference_mode():

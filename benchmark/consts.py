@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import itertools
+import os
 from dataclasses import asdict, dataclass, fields
 from enum import Enum
 from typing import List, Optional, Tuple
@@ -428,15 +429,32 @@ def lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant=None)
     Never raises: an unmatched entry just yields a reason. Baseline layout
     (see tools/collect_baseline_nvidia.py):
         base_data[op_name]["shapes"][str([d0, d1, ...])][str(dtype)]
-    The shape key is the string of the first tensor's dimensions, which matches
-    the collector's key_shape for ops like grouped_topk / fused_add_rms_norm.
-    Ops whose shape cannot be expressed this way simply won't match.
+    A shape_detail dictionary may provide baseline_key to match the collector's
+    semantic key_shape directly. Otherwise use the first tensor's dimensions,
+    then fall back to the complete tensor-shape signature in config.inputs.
     """
     try:
         op_entry = _resolve_op_entry(base_data, op_name, variant)
         if not op_entry:
             return None, f"operator '{op_name}' not found in baseline"
         shapes = op_entry.get("shapes", {})
+        # Complex workloads may expose an explicit semantic key shared with
+        # baseline.key_shape(), preserving cache/chunk/sequence distinctions.
+        if isinstance(shape_detail, dict) and "baseline_key" in shape_detail:
+            key = str(shape_detail["baseline_key"])
+            per_dtype = shapes.get(key)
+            if per_dtype is None:
+                return (
+                    None,
+                    f"operator '{op_name}' shape key {key!r} not found in baseline",
+                )
+            rec = per_dtype.get(str(dtype))
+            if rec is None:
+                return (
+                    None,
+                    f"operator '{op_name}' shape key {key!r} has no matching dtype {dtype}",
+                )
+            return rec, None
         first_shape = _first_tensor_shape(shape_detail)
         if first_shape is None:
             return None, (
@@ -486,18 +504,47 @@ def lookup_base_record(base_data, op_name, dtype, shape_detail, variant=None):
     return rec
 
 
+def _normalized_chip_name(name):
+    """Lowercase, separator-free chip/device name ("MTT-S5000" -> "mtts5000")."""
+    return "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+
+
 def _detect_self_chip():
     """Best-effort name of the chip this benchmark runs on, e.g. "NVIDIA H800".
 
     Used to pick the right scaling factor when one vendor has several chips
     (H800 vs H100) and to recognize when we're running on the baseline's own
-    reference chip. Returns "" when the device name can't be read; callers then
-    fall back to vendor-only matching.
+    reference chip. Every torch device namespace a vendor backend may own is
+    tried -- NVIDIA/MetaX/Hygon patch ``torch.cuda``, MUSA adds ``torch.musa``,
+    Ascend adds ``torch.npu``, Kunlunxin ``torch.xpu`` -- because
+    ``torch.cuda.get_device_name()`` raises on a backend that does not patch it
+    (``"Invalid device id"`` on MUSA). Returns "" when no namespace answers;
+    callers then fall back to vendor-only matching.
     """
-    try:
-        return torch.cuda.get_device_name()
-    except Exception:
-        return ""
+    for backend in ("cuda", "musa", "npu", "xpu"):
+        getter = getattr(getattr(torch, backend, None), "get_device_name", None)
+        if getter is None:
+            continue
+        try:
+            name = getter()
+        except TypeError:
+            try:
+                name = getter(0)
+            except Exception:
+                continue
+        except Exception:
+            continue
+        if name:
+            return name
+    return ""
+
+
+# Device-level achievable bandwidth ratio vs the baseline reference, measured
+# with the same 512 MiB copy kernel on both chips (do_bench, 2026-11-20):
+# C550 1396.4 GB/s, H800-class H100 3001.4 GB/s.  The peak-to-peak ratio
+# (0.4725) describes the memory system's theoretical gap; this one describes
+# what a streaming workload actually reaches, and wins for mem records.
+_ACHIEVABLE_BW_RATIO = {"metax C550": 0.46525}
 
 
 # Cache the device name once; it doesn't change within a run.
@@ -506,11 +553,39 @@ _SELF_CHIP = _detect_self_chip()
 
 def _chip_matches(chip_name, device_name):
     """True if a spec's chip name (e.g. "H800") identifies this device
-    (e.g. "NVIDIA H800 80GB"). Case-insensitive substring match, which tolerates
-    the vendor prefix / memory suffix that get_device_name() adds."""
+    (e.g. "NVIDIA H800 80GB").
+
+    Case- and separator-insensitive substring match: spec files spell SKUs like
+    "MTT-S5000" while the device reports "MTT S5000", and the match must survive
+    that difference as well as the vendor prefix / memory suffix that
+    get_device_name() adds.
+    """
     if not chip_name or not device_name:
         return False
-    return chip_name.lower() in device_name.lower()
+    if flaggems_vllm.vendor_name == "hygon" and device_name.strip().upper() == "BW":
+        # Some DTK versions expose only the family name, even on BW1000.
+        model = os.getenv("HYGON_CHIP_MODEL", "").strip()
+        return chip_name.casefold() == model.casefold()
+    chip = _normalized_chip_name(chip_name)
+    return bool(chip) and chip in _normalized_chip_name(device_name)
+
+
+def chip_scaling_factor(chip, bottle_neck_unit, dtype):
+    """Read the bottleneck-specific factor from an already selected chip record."""
+    resource = _BOTTLENECK_TO_SF.get(bottle_neck_unit)
+    if not resource:
+        return None
+    for prefer in ("achievable", "measured", "nominal"):
+        block = chip.get(prefer)
+        if not block:
+            continue
+        if resource == "bandwidth_gbps":
+            val = block.get("bandwidth_gbps")
+        else:
+            val = block.get(resource, {}).get(_DTYPE_TO_SF_KEY.get(str(dtype)))
+        if val:
+            return val
+    return None
 
 
 def lookup_scaling_factor(base_data, vendor, bottle_neck_unit, dtype, self_chip=None):
@@ -520,7 +595,9 @@ def lookup_scaling_factor(base_data, vendor, bottle_neck_unit, dtype, self_chip=
     Factor comes from base_data["_scaling_factors"] (written by the collector
     into the same file as the latencies). Matching is by vendor AND concrete
     chip model, so that e.g. nvidia H800 and H100 don't collide. Prefers
-    measured over nominal. Returns None when the vendor / chip / resource /
+    measured-achievable over nominal. A chip entry may also carry an
+    ``achievable`` block with device-level measurements (e.g. a copy
+    kernel's streaming bandwidth), which is consulted first. Returns None when the vendor / chip / resource /
     dtype isn't covered, so the caller falls back to the raw latency ratio.
 
     The reference chip (e.g. the H800 the baseline was collected on) is itself
@@ -529,8 +606,7 @@ def lookup_scaling_factor(base_data, vendor, bottle_neck_unit, dtype, self_chip=
     """
     try:
         sf = base_data.get("_scaling_factors")
-        resource = _BOTTLENECK_TO_SF.get(bottle_neck_unit)
-        if not sf or resource is None:
+        if not sf:
             return None
         if self_chip is None:
             self_chip = _SELF_CHIP
@@ -546,17 +622,13 @@ def lookup_scaling_factor(base_data, vendor, bottle_neck_unit, dtype, self_chip=
             chip = candidates[0] if len(candidates) == 1 else None
         if chip is None:
             return None
-        for prefer in ("measured", "nominal"):
-            block = chip.get(prefer)
-            if not block:
-                continue
-            if resource == "bandwidth_gbps":
-                val = block.get("bandwidth_gbps")
-            else:
-                val = block.get(resource, {}).get(_DTYPE_TO_SF_KEY.get(str(dtype)))
-            if val:
-                return val
-        return None
+        # This calibration was measured relative to the H800 reference. A
+        # collection normalized to H100 carries its own bandwidth ratios.
+        if bottle_neck_unit == "mem" and sf.get("reference_chip", "H800") == "H800":
+            key = f"{chip.get('vendor')} {chip.get('chip')}"
+            if key in _ACHIEVABLE_BW_RATIO:
+                return _ACHIEVABLE_BW_RATIO[key]
+        return chip_scaling_factor(chip, bottle_neck_unit, dtype)
     except (AttributeError, TypeError):
         return None
 
