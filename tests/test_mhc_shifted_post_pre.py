@@ -25,11 +25,16 @@ import pytest
 import torch
 
 import flaggems_vllm as gems
-from flaggems_vllm.ops.mhc.mhc_post import MixLayout, mhc_post, mhc_post_ref
-from flaggems_vllm.ops.mhc.mhc_pre import mhc_pre
-from flaggems_vllm.ops.mhc.mhc_shifted_post_pre import mhc_shifted_post_pre
+from flaggems_vllm.testing import RESOLUTION
 
 from .conftest import QUICK_MODE
+from .test_mhc_ops import mhc_post_ref
+
+# Package namespace, never module paths: see tests/test_mhc_ops.py.
+MixLayout = gems.MixLayout
+mhc_post = gems.mhc_post
+mhc_pre = gems.mhc_pre
+mhc_shifted_post_pre = gems.mhc_shifted_post_pre
 
 
 def _load_vllm_delayed_reference():
@@ -78,19 +83,38 @@ try:  # vLLM ships the torch reference for the same mHC math
 except ImportError:
     HAS_VLLM_REF = False
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+
+def _accelerator_available():
+    """Torch exposes the active backend as torch.<device> (torch.musa, ...)."""
+    for name in ("cuda", "musa", "npu", "xpu"):
+        mod = getattr(torch, name, None)
+        if mod is not None and getattr(mod, "is_available", lambda: False)():
+            return True
+    return False
+
+
+pytestmark = pytest.mark.skipif(not _accelerator_available(), reason="GPU required")
 
 MIX_EPS = 2e-3
-COLLAPSE_EPS = 1e-2
+# bf16 outputs (collapse, aux, post): use the repository-wide dtype resolution
+# instead of a hand-picked 1e-2.  The torch/vLLM references accumulate in a
+# different order than the Triton kernels, so the agreement is ulp-level rather
+# than bitwise, and the exact number of ulps varies with the torch/MACA build.
+COLLAPSE_EPS = RESOLUTION[torch.bfloat16]
 
 _SHAPE_CASES = (
-    [(1, 64, 4), (8, 1280, 4)]
+    [(1, 64, 4), (8, 1280, 4), (256, 1280, 4), (64, 4096, 4), (256, 7168, 4)]
     if QUICK_MODE
     else [
         (1, 64, 4),
         (1, 1280, 4),
         (8, 1280, 4),
+        (256, 1280, 4),
+        (256, 5120, 4),
         (64, 4096, 4),
+        (256, 7168, 4),
+        # Small-token wide row: the vendor tiled post + norm-in-reduce path.
+        (128, 5120, 4),
         (3, 127, 4),
         (5, 257, 2),
         (7, 5120, 4),
@@ -337,7 +361,10 @@ def test_pre_mix_none_selects_stream_zero():
     actual = _call(data)
     expected = _ref(data)
     torch.testing.assert_close(actual[0][:, 0], actual[3], rtol=0, atol=0)
-    torch.testing.assert_close(actual[3], expected[3], rtol=0, atol=0)
+    # Cross-implementation: the reference accumulates in a different order.
+    torch.testing.assert_close(
+        actual[3], expected[3], rtol=COLLAPSE_EPS, atol=COLLAPSE_EPS
+    )
     # Nothing collapses the stream mean here; aux is independent of pre_mix.
     torch.testing.assert_close(
         actual[5], expected[5], rtol=COLLAPSE_EPS, atol=COLLAPSE_EPS
@@ -462,7 +489,8 @@ def test_2d_post_mix_is_accepted():
 @pytest.mark.mhc_shifted_post_pre
 def test_stream_is_accepted_and_ignored():
     data = _inputs(num_tokens=8, hidden=1024)
-    side = torch.cuda.Stream()
+    device_mod = getattr(torch, gems.device, None) or torch.cuda
+    side = device_mod.Stream()
     a = _call(data)
     b = mhc_shifted_post_pre(
         data["x"],
@@ -483,7 +511,7 @@ def test_stream_is_accepted_and_ignored():
         capture_aux=True,
         stream=side,
     )
-    torch.cuda.synchronize()
+    device_mod.synchronize()
     torch.testing.assert_close(a[0], b[0], rtol=0, atol=0)
 
 
@@ -594,23 +622,31 @@ def test_shape_validation(field, shape):
 @pytest.mark.mhc_shifted_post_pre
 def test_production_path_has_no_torch_compute():
     """Static audit: host code may allocate, copy and read metadata, nothing else."""
-    path = Path(__file__).resolve().parents[1] / (
-        "src/flaggems_vllm/ops/mhc/mhc_shifted_post_pre.py"
-    )
-    source = path.read_text()
-    # The whole module is production; the torch reference lives in this test file.
-    production = source
+    root = Path(__file__).resolve().parents[1]
+    paths = [
+        root / "src/flaggems_vllm/ops/mhc/mhc_shifted_post_pre.py",
+        # Vendor paths: same production contract as the generic module.
+        root / "src/flaggems_vllm/runtime/backend/_thead/ops/mhc_shifted_post_pre.py",
+        root / "src/flaggems_vllm/runtime/backend/_metax/ops/mhc_shifted_post_pre.py",
+        root
+        / "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py",
+        root / "src/flaggems_vllm/runtime/backend/_hygon/ops/mhc_shifted_post_pre.py",
+        root / "src/flaggems_vllm/runtime/backend/_ascend/ops/mhc_shifted_post_pre.py",
+    ]
+    # The whole modules are production; the torch reference lives in this test.
     allowed = {
         "torch.empty",
         "torch.zeros",
         "torch.Tensor",
         "torch.bfloat16",
         "torch.float32",
+        "torch.int32",
         "torch.cuda",
     }
-    for match in re.finditer(r"torch\.[A-Za-z_][A-Za-z0-9_.]*", production):
-        call = match.group(0).rstrip(".")
-        assert any(call.startswith(prefix) for prefix in allowed), call
+    for path in paths:
+        for match in re.finditer(r"torch\.[A-Za-z_][A-Za-z0-9_.]*", path.read_text()):
+            call = match.group(0).rstrip(".")
+            assert any(call.startswith(prefix) for prefix in allowed), call
 
 
 # ---------------------------------------------------------------------------
@@ -618,7 +654,8 @@ def test_production_path_has_no_torch_compute():
 #
 # vLLM 0.24.0 has no *delayed* pre (that only exists in the DSV4.1 tree), so the
 # comparison is built from the two pieces it does ship:
-#   * mhc_post_torch  -> the post stage, must be bitwise identical;
+#   * mhc_post_torch  -> the post stage, must agree to bf16 resolution (the
+#                        torch reference has a different reduction order);
 #   * mhc_pre_torch   -> post/comb coefficients and the weighted-sum collapse,
 #                        when the carried pre-mix is the one this call computed
 #                        (which is exactly the delayed contract: next_pre is fed
@@ -628,7 +665,8 @@ def test_production_path_has_no_torch_compute():
 
 @pytest.mark.mhc_shifted_post_pre
 @pytest.mark.skipif(not HAS_VLLM_REF, reason="vLLM torch reference unavailable")
-def test_post_stage_matches_vllm_bitwise():
+def test_post_stage_matches_vllm():
+    """The post stage must match vLLM's torch reference to bf16 precision."""
     data = _inputs(num_tokens=16, hidden=1024)
     actual = _call(data)
     reference = _vllm_post_torch(
@@ -637,7 +675,9 @@ def test_post_stage_matches_vllm_bitwise():
         data["post_layer_mix"],
         data["comb_res_mix"],
     )
-    torch.testing.assert_close(actual[0], reference, rtol=0, atol=0)
+    torch.testing.assert_close(
+        actual[0], reference, rtol=COLLAPSE_EPS, atol=COLLAPSE_EPS
+    )
 
 
 @pytest.mark.mhc_shifted_post_pre
@@ -686,7 +726,9 @@ def test_next_pre_reproduces_vllm_layer_input():
         1.0,
         5,
     )
-    torch.testing.assert_close(second[3], vllm_layer_input, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(
+        second[3], vllm_layer_input, rtol=COLLAPSE_EPS, atol=COLLAPSE_EPS
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -720,7 +762,9 @@ def test_matches_vllm_delayed_reference(num_tokens, hidden):
     torch.testing.assert_close(actual[4], next_pre, rtol=5e-3, atol=5e-3)
 
     raw = _call(data, norm_weight=None)
-    torch.testing.assert_close(raw[3], layer_input, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(
+        raw[3], layer_input, rtol=COLLAPSE_EPS, atol=COLLAPSE_EPS
+    )
 
 
 @pytest.mark.mhc_shifted_post_pre
@@ -733,4 +777,6 @@ def test_post_stage_matches_vllm_delayed_post():
     reference = _VLLM_POST_DELAYED(
         data["x"], data["residual"], data["post_layer_mix"], data["comb_res_mix"]
     )
-    torch.testing.assert_close(actual[0], reference, rtol=0, atol=0)
+    torch.testing.assert_close(
+        actual[0], reference, rtol=COLLAPSE_EPS, atol=COLLAPSE_EPS
+    )
