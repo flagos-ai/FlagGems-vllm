@@ -14,6 +14,7 @@
 
 
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.runtime.backend._ascend.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -224,6 +225,7 @@ __all__ = [
     "fused_q_kv_rmsnorm",
     "gather_conv_state",
     "gather_kda_state",
+    "gather_sampler_output",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "group_list_cumsum",

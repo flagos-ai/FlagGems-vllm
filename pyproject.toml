@@ -164,7 +164,6 @@ exclude-dependencies = [
     "quack-kernels", "tokenspeed-mla", "tokenspeed-triton",
     # Transitive pins of the plugin wheels: letting them resolve downgrades the
     # base image, including the "+flagos" rebuilds only the vendor images ship.
-    "transformers", "tokenizers", "starlette", "xgrammar",
     "torch_musa",
 ]
 # xgrammar 0.2.8+flagos uses extra_lib_paths from apache-tvm-ffi 0.1.11+.
