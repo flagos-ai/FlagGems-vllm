@@ -12,10 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_fwd import (
+    fused_recurrent_kda_fwd,
+)
+from flaggems_vllm.runtime.backend._hygon.FLA.fused_sigmoid_gating_delta_rule_update import (
+    fused_sigmoid_gating_delta_rule_update,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.build_flashinfer_mixed_sparse_indices import (
+    build_flashinfer_mixed_sparse_indices,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.compress_norm_mrope import (  # noqa: F401
     qwen4_compress_norm_mrope_store_groups,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.cooperative_topk import cooperative_topk
+from flaggems_vllm.runtime.backend._hygon.ops.deep_gemm_fp8_o_proj import (
+    deep_gemm_fp8_o_proj,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.deepseek_v4_attention_fused_q_kv_rmsnorm import (
     fused_q_kv_rmsnorm,
 )
@@ -25,6 +37,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_key_concat_ds_mla_insert,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_moe import (  # noqa: F401
     fused_experts_impl,
@@ -49,8 +64,14 @@ from flaggems_vllm.runtime.backend._hygon.ops.gemma_rms_norm import (  # noqa: F
 from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
+from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
+from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
+from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
+from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._hygon.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -58,10 +79,14 @@ from flaggems_vllm.runtime.backend._hygon.ops.per_token_group_quant_fp8 import (
 from flaggems_vllm.runtime.backend._hygon.ops.persistent_topk import (  # noqa: F401
     persistent_topk,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._hygon.ops.ple_state import ple_state_scatter_
 from flaggems_vllm.runtime.backend._hygon.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._hygon.ops.quantize_and_insert_k_cache import (
+    quantize_and_insert_k_cache,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_int8_quant
 from flaggems_vllm.runtime.backend._hygon.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
@@ -70,28 +95,42 @@ from flaggems_vllm.runtime.backend._hygon.ops.triton_scaled_mm import triton_sca
 from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_block_matmul
 
 __all__ = [
+    "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
     "cooperative_topk",
+    "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "fused_add_rms_norm",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_q_kv_rmsnorm",
+    "fused_recurrent_kda_fwd",
+    "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
     "gdn_w8a16",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
+    "ihc_pre",
     "inplace_fused_experts",
     "int8_einsum",
+    "lightning_indexer",
+    "mamba_mixer",
     "megamoe_int8",
+    "mhc_pre_broadcast",
+    "moe_permute",
+    "moe_unpermute",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
+    "ple_conv",
     "ple_state_scatter_",
     "qsa_prepare",
+    "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_compress_norm_mrope_store_groups",
     "qwen4_hc_inject_combine",
@@ -100,6 +139,8 @@ __all__ = [
     "scaled_int8_quant",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
+    "triton_ihc_pre",
     "triton_scaled_mm",
     "w8a8_block_int8_bmm",
+    "w8a8_block_matmul",
 ]

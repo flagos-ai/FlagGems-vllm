@@ -74,3 +74,9 @@ triton_unified_attention
 vision_flash_attn_varlen
 vit_flash_attn_wrapper
 zero_state_rows
+
+# Explicit-tensor entry point for the registered mamba_mixer2 operator.
+mamba_mixer2_forward
+# Workspace type and allocator for moe_permute.
+MoEPermuteScratch
+get_moe_permute_scratch
