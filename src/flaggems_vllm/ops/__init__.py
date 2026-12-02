@@ -88,6 +88,7 @@ from flaggems_vllm.ops.FLA import (
     chunk_kda_with_fused_gate,
     fused_recurrent_gated_delta_rule_fwd,
     fused_recurrent_gated_delta_rule_packed_decode,
+    fused_recurrent_kda_fwd,
     fused_sigmoid_gating_delta_rule_update,
 )
 from flaggems_vllm.ops.dsv41_o_proj import dsv41_o_proj
@@ -427,6 +428,7 @@ __all__ = [
     "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda",
+    "fused_recurrent_kda_fwd",
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",
