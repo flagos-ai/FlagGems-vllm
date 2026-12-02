@@ -2614,6 +2614,21 @@ ops:
   kind: [NeuralNetwork]
   stages:
     - alpha: '5.4'
+- id: recompute_w_u_fwd
+  description: |
+    Recomputes chunked WY representation outputs (w, u) and chunk-end gated
+    keys (kg) for Kimi Delta Attention (KDA) linear attention forward pass.
+  for:
+    - vllm.model_executor.layers.fla.ops.kda.recompute_w_u_fwd
+    - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.recompute_w_u_fwd
+  labels:
+    - fused
+    - FLA
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - alpha: '5.5'
 - id: reglu
   description: 'Rectified Gated Linear Unit is a variant of GLU that uses ReLU instead
     of the sigmoid function for gating.
