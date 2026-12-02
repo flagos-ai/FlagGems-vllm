@@ -3,6 +3,8 @@
 
 """Qwen 3.8 QSA workload shapes with synthetic tensor contents."""
 
+from functools import lru_cache
+
 import torch
 
 VENDOR_FP8_DTYPES = {
@@ -181,6 +183,7 @@ RECORDS = (
 )
 
 REPRESENTATIVE_RECORDS = tuple(RECORDS[i] for i in (0, 14, 50, 105, 115, 163))
+ASCEND_RECORDS = tuple((i, *record) for i, record in enumerate(RECORDS, 1))
 
 
 def build_inputs(record, kv_dtype, device, *, prefill, byte_fp8=False, grouped=False):
@@ -236,3 +239,61 @@ def build_inputs(record, kv_dtype, device, *, prefill, byte_fp8=False, grouped=F
         "v_scale": v_scale,
         "output_gate": gate,
     }
+
+
+@lru_cache(maxsize=1)
+def _ascend_cache(blocks, device, seed):
+    torch.manual_seed(seed + blocks)
+    key = torch.randn((blocks, 128, 1, 256), dtype=torch.bfloat16, device=device)
+    return key, torch.randn_like(key)
+
+
+def build_ascend_case(path, case, device):
+    case_id, rows, old_blocks, requests, _calls = case
+    blocks = old_blocks * 784 // 128
+    base_seed = 7800 if path == "fia" else 2026
+    key, value = _ascend_cache(blocks, device, base_seed)
+    torch.manual_seed(base_seed + case_id)
+    q = torch.randn((rows, 6, 256), dtype=torch.bfloat16, device=device)
+    row = torch.arange(rows, dtype=torch.int32, device=device)
+    slots = torch.arange(539, dtype=torch.int32, device=device)
+    groups = torch.arange(512, dtype=torch.int32, device=device)
+    compact = torch.full((rows, 515), -1, dtype=torch.int32, device=device)
+
+    if path == "gbsa":
+        req = torch.arange(requests, dtype=torch.int32, device=device)
+        table = ((req[:, None] * 539 + slots[None, :]) % blocks).contiguous()
+        positions = torch.full((rows,), 65535, dtype=torch.int32, device=device)
+        lengths = torch.full((requests,), 65536, dtype=torch.int32, device=device)
+        compact[:, :512] = (groups[None, :] * 31 + row[:, None] * 37) % 16384
+        return (
+            q,
+            key,
+            value,
+            compact,
+            table,
+            (row % requests).contiguous(),
+            positions,
+            lengths,
+        )
+
+    base, remainder = divmod(rows, requests)
+    q_lengths = tuple(base + (req < remainder) for req in range(requests))
+    q_pages = sum((length + 127) // 128 for length in q_lengths)
+    prefix = min(4064, (blocks - q_pages) // requests * 128)
+    kv_lengths = tuple(length + prefix for length in q_lengths)
+    pos = [i for length in q_lengths for i in range(prefix + 1, prefix + length + 1)]
+    visible = torch.tensor(pos, device=device, dtype=torch.int32)
+    full = (visible // 4).clamp_min(1)[:, None]
+    count = full.clamp_max(512)
+    chosen = (groups[None, :] * full // count + row[:, None] * 37) % full
+    compact[:, :512] = torch.where(groups[None, :] < count, chosen, -1)
+    physical = torch.randperm(blocks, device=device).to(torch.int32)
+    counts = torch.tensor(
+        [(n + 127) // 128 for n in kv_lengths], dtype=torch.int32, device=device
+    )
+    logical = (counts.cumsum(0) - counts)[:, None] + slots
+    table = torch.where(
+        slots < counts[:, None], physical[logical.clamp_max(blocks - 1).long()], -1
+    )
+    return q, key, value, compact, table, visible, q_lengths, kv_lengths

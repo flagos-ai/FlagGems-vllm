@@ -20,6 +20,7 @@ from base64 import urlsafe_b64encode
 from functools import partial
 from hashlib import sha256
 from importlib import import_module, metadata
+from itertools import accumulate, groupby
 from pathlib import Path
 
 import pytest
@@ -67,7 +68,9 @@ def metax_uses_small_interface(op):
 def _metax_complete(
     op, *args, use_prefill_config, out=None, k_scale=None, v_scale=None, output_gate
 ):
-    from flaggems_vllm.runtime.backend._metax.ops._qsa_subpages import apply_output_gate
+    from flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention import (
+        apply_output_gate,
+    )
 
     if args[1].dtype != torch.bfloat16:
         raise ValueError("The installed MetaX QSA small interface requires BF16 KV")
@@ -391,9 +394,7 @@ def test_qsa_thead_small_benchmark(prefill):
         pytest.skip(
             "Install the SAIL-dispatched Triton QSA with ungated benchmark support"
         )
-    backend = import_module(
-        "flaggems_vllm.runtime.backend._thead.qsa_sparse_paged_attention"
-    )
+    backend = import_module("flaggems_vllm.runtime.backend._thead.fused.qsa_attention")
 
     def candidate(q, k, v, *args, **kwargs):
         if k.dtype == torch.uint8:
@@ -466,8 +467,102 @@ def test_qsa_hygon_native_benchmark(dtype, suffix):
     HygonNativeQSABenchmark(reference, candidate, dtype).run()
 
 
+def _vendor_fia(model, mask_ops, npu):
+    def apply(q, k, v, compact, table, visible, q_lengths, kv_lengths, out):
+        starts = tuple(accumulate(q_lengths, initial=0))
+        first = 0
+        for (q_len, kv_len), same_length in groupby(zip(q_lengths, kv_lengths)):
+            count = sum(1 for _ in same_length)
+            width = triton.cdiv(kv_len, 128) * 128
+            capacity = max(
+                1,
+                min(
+                    32,
+                    model.QSA_FIA_QUERY_TILE // q_len,
+                    model.QSA_FIA_MASK_BUDGET_BYTES // (q_len * width),
+                ),
+            )
+            for start in range(first, first + count, capacity):
+                stop = min(first + count, start + capacity)
+                batch = stop - start
+                sl = slice(starts[start], starts[stop])
+                key, value, pages, width = model.prepare_qsa_fia_paged_kv(
+                    k, v, table[start:stop], kv_len
+                )
+                if batch == 1 or q_len == 1:
+                    kwargs = (
+                        {"kv_lengths": list(kv_lengths[start:stop])}
+                        if batch != 1
+                        else {}
+                    )
+                    model.qsa_fia_attention(
+                        q[sl],
+                        key,
+                        value,
+                        compact[sl],
+                        visible[sl],
+                        kv_len,
+                        out[sl],
+                        block_table=pages,
+                        **kwargs,
+                    )
+                    continue
+                columns = compact.shape[1]
+                workspace = mask_ops.get_qsa_fia_mask_workspace(
+                    q.device,
+                    model.QSA_FIA_QUERY_TILE,
+                    model.QSA_FIA_MASK_BUDGET_BYTES,
+                    triton.cdiv(columns - 2, 8) * 8,
+                )
+                mask, selection = mask_ops.build_qsa_fia_mask(
+                    compact[sl], visible[sl], kv_len, width, workspace
+                )
+                result, _ = npu.npu_fused_infer_attention_score_v2(
+                    query=q[sl].reshape(batch, q_len, 6 * 256),
+                    key=key,
+                    value=value,
+                    atten_mask=mask.reshape(batch, 1, q_len, width),
+                    actual_seq_qlen=[q_len] * batch,
+                    actual_seq_kvlen=[kv_len] * batch,
+                    num_query_heads=6,
+                    num_key_value_heads=1,
+                    softmax_scale=0.0625,
+                    input_layout="BSH",
+                    sparse_mode=0,
+                    inner_precise=0,
+                    block_table=pages,
+                    block_size=128,
+                    return_softmax_lse=False,
+                )
+                mask_ops.copy_qsa_fia_output(
+                    result.reshape_as(q[sl]), selection, out[sl]
+                )
+            first += count
+        return out
+
+    return apply
+
+
+def _ascend_vendor_attention(path):
+    if path not in ("fia", "gbsa"):
+        raise ValueError(f"Unknown Ascend QSA path {path}")
+    try:
+        model = import_module(f"vllm_ascend.models.qwen4_exp.{path}")
+        if path == "gbsa":
+            from vllm_ascend.utils import enable_custom_op
+
+            if not enable_custom_op():
+                raise RuntimeError("Could not register the Ascend GBSA extension")
+            return model.qsa_gbsa_attention
+        mask_ops = import_module("vllm_ascend.ops.triton.qwen4_exp.fia")
+        npu = import_module("torch_npu")
+    except ImportError:
+        return None
+    return _vendor_fia(model, mask_ops, npu)
+
+
 def _run_fia_small(q, k, v, compact, table, visible, q_lengths, kv_lengths, out):
-    from flaggems_vllm.runtime.backend._ascend.ops.qsa_fia import (
+    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
         qsa_fia_paged_attention,
     )
 
@@ -498,15 +593,13 @@ class AscendQSASmallBenchmark(base.Benchmark):
         }
 
     def get_input_iter(self, dtype):
-        from baseline._qsa_ascend_workload import build_case, recorded_shapes
-
-        suite = recorded_shapes()
+        suite = workload.ASCEND_RECORDS
         core = {1, 38, 103, 104, 105, 160, 164}
         if base.Config.bench_level != base.consts.BenchLevel.COMPREHENSIVE:
             suite = tuple(case for case in suite if case[0] in core)
         for case in suite:
             self.current_case = case
-            inputs = build_case(self.path, case, flaggems_vllm.device)
+            inputs = workload.build_ascend_case(self.path, case, flaggems_vllm.device)
             q = inputs[0]
             reference = torch.empty_like(q)
             output = torch.empty_like(q)
@@ -549,11 +642,11 @@ class AscendQSASmallBenchmark(base.Benchmark):
 @pytest.mark.parametrize("path", ("fia", "gbsa"))
 @torch.inference_mode()
 def test_qsa_ascend_vendor_benchmark(path):
-    from flaggems_vllm.runtime.backend._ascend.ops.qsa_gbsa import qsa_gbsa_attention
+    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+        qsa_gbsa_attention,
+    )
 
-    from ._qsa_ascend import vendor_attention
-
-    reference = vendor_attention(path)
+    reference = _ascend_vendor_attention(path)
     if reference is None:
         pytest.skip(f"Installed vendor QSA {path} baseline is unavailable")
     candidate = _run_fia_small if path == "fia" else qsa_gbsa_attention

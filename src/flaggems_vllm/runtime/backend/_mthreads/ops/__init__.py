@@ -12,9 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from flaggems_vllm.runtime.backend._mthreads.ops._qsa_mthreads_dispatch import (
-    qsa_sparse_paged_attention,
-)
 from flaggems_vllm.runtime.backend._mthreads.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -75,6 +72,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.ple_state import ple_state_scat
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._mthreads.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )

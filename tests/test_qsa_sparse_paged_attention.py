@@ -799,11 +799,11 @@ def test_qsa_ascend_fia_entry(q_lengths):
 )
 @torch.inference_mode()
 def test_qsa_ascend_public_entry(path, use_prefill):
-    from flaggems_vllm.runtime.backend._ascend.ops.qsa_dispatch import (
+    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
         QSAFIAMetadata,
         QSAGBSAMetadata,
+        _run_packed_qsa,
     )
-    from flaggems_vllm.runtime.backend._ascend.ops.qsa_packed import _run_packed_qsa
 
     public = flaggems_vllm.qsa_sparse_paged_attention
     assert public.__module__.startswith("flaggems_vllm.runtime.backend._ascend.")

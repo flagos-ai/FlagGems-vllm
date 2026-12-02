@@ -141,13 +141,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import persistent
 from flaggems_vllm.runtime.backend._ascend.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatter_
 from flaggems_vllm.runtime.backend._ascend.ops.qsa import qwen4_store_qsa_kv_rows
-from flaggems_vllm.runtime.backend._ascend.ops.qsa_fia import (
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
     qsa_fia_attention,
     qsa_fia_paged_attention,
-)
-from flaggems_vllm.runtime.backend._ascend.ops.qsa_gbsa import qsa_gbsa_attention
-from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
-from flaggems_vllm.runtime.backend._ascend.ops.qsa_packed import (
+    qsa_gbsa_attention,
     qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
