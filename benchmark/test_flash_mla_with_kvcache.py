@@ -480,6 +480,7 @@ class GLMBF16Benchmark(FlashMLAWithKVCacheBenchmark):
                 is_fp8=False,
                 causal=False,
                 softmax_scale=0.0625,
+                use_out=True,
             )
             for b in batches
         ]
