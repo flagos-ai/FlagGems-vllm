@@ -12,9 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared shape contract; CUDA baseline resolves only the upstream callable."""
-import importlib
-import warnings
+"""NVIDIA vLLM reference and workload for hyperconnection collapse."""
 
 import torch
 
@@ -22,6 +20,7 @@ OP_NAME = "hc_collapse"
 DTYPES = [torch.bfloat16]
 IS_INPLACE = False
 MUTATED_INPUTS = ()
+NATIVE_UNAVAILABLE_REASON = None
 # vLLM tests/kernels/mhc/test_mhc_kernels.py
 # test_hc_collapse_preserves_weighted_residual_sum.
 SHAPES = [
@@ -37,55 +36,14 @@ SHAPES = [
 
 
 def native():
+    global NATIVE_UNAVAILABLE_REASON
     try:
-        return getattr(
-            importlib.import_module("vllm.model_executor.kernels.mhc.triton"),
-            "hc_collapse_triton",
-        )
+        from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
     except (ImportError, AttributeError) as exc:
-        warnings.warn(f"CUDA hc_collapse baseline unavailable: {exc}")
+        NATIVE_UNAVAILABLE_REASON = str(exc)
         return None
-
-
-VLLM_ASCEND_REPLAY_SOURCE = (
-    "https://github.com/vllm-project/vllm-ascend/blob/"
-    "70a336fd1697e710f476747e40465a1a48baf079/"
-    "vllm_ascend/models/deepseek_v41/model.py#L857-L859"
-)
-
-
-def vllm_ascend_replay(x, pre_mix):
-    return (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
-
-
-def vendor_native(vendor, *, required=False):
-    if vendor == "nvidia":
-        return native()
-    if vendor != "ascend":
-        return None
-    try:
-        mod = importlib.import_module("vllm_ascend.models.deepseek_v41.model")
-        methods = [
-            v.__dict__["hc_collapse"].__func__
-            for v in vars(mod).values()
-            if isinstance(v, type)
-            and v.__module__ == mod.__name__
-            and isinstance(vars(v).get("hc_collapse"), staticmethod)
-        ]
-        methods = list(dict.fromkeys(methods))
-        if len(methods) != 1:
-            raise RuntimeError(f"expected one vendor hc_collapse, found {len(methods)}")
-        return methods[0]
-    except Exception as exc:
-        message = (
-            f"vLLM-Ascend hc_collapse baseline unavailable: {exc}. "
-            "Use an environment where vllm_ascend.models.deepseek_v41.model "
-            "imports and exposes the hc_collapse static method."
-        )
-        if required:
-            raise RuntimeError(message) from exc
-        warnings.warn(message)
-        return None
+    NATIVE_UNAVAILABLE_REASON = None
+    return hc_collapse_triton
 
 
 def all_cases():

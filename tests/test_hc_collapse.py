@@ -18,20 +18,27 @@ import torch
 import flaggems_vllm
 from baseline.hc_collapse import all_cases, build_inputs
 
-pytestmark = [
-    pytest.mark.hc_collapse,
-    pytest.mark.skipif(
-        flaggems_vllm.vendor_name != "ascend", reason="Ascend implementation"
-    ),
-]
+from . import accuracy_utils, conftest
+
+pytestmark = pytest.mark.skipif(
+    flaggems_vllm.device not in ("cuda", "npu")
+    or flaggems_vllm.vendor_name not in ("nvidia", "ascend"),
+    reason="Requires NVIDIA CUDA or Ascend NPU",
+)
 
 
+@pytest.mark.hc_collapse
 @pytest.mark.parametrize("binding", all_cases())
-def test_hc_collapse(binding):
+def test_hc_collapse(binding, caplog):
+    if conftest.QUICK_MODE and binding["shape"][0] > 33:
+        pytest.skip("Outside the quick shape set")
     torch.manual_seed(0)
     (x, p), _ = build_inputs(binding, torch.bfloat16, flaggems_vllm.device)
     expected = (p.unsqueeze(-1) * x.float()).sum(1).to(x.dtype)
-    actual = flaggems_vllm.hc_collapse(x, p)
+    entry = flaggems_vllm.hc_collapse
+    with caplog.at_level("DEBUG", logger=accuracy_utils.gems_log_logger(entry)):
+        actual = entry(x, p)
+    assert f"{accuracy_utils.gems_log_prefix(entry)} HC_COLLAPSE" in caplog.messages
     assert actual.shape == expected.shape and actual.dtype == x.dtype
     assert actual.is_contiguous()
     torch.testing.assert_close(actual, expected, atol=0.016, rtol=0.01)
@@ -44,6 +51,7 @@ def test_hc_collapse(binding):
         )
 
 
+@pytest.mark.hc_collapse
 @pytest.mark.parametrize("shape", [(2, 0, 65), (2, 4, 0), (1, 1, 1), (3, 3, 17)])
 def test_hc_collapse_extra_edges(shape):
     x = torch.randn(shape, dtype=torch.bfloat16, device=flaggems_vllm.device)
@@ -54,6 +62,7 @@ def test_hc_collapse_extra_edges(shape):
     )
 
 
+@pytest.mark.hc_collapse
 def test_hc_collapse_invalid_inputs():
     x = torch.empty((2, 4, 65), dtype=torch.bfloat16, device=flaggems_vllm.device)
     with pytest.raises(ValueError):
@@ -64,6 +73,7 @@ def test_hc_collapse_invalid_inputs():
         )
 
 
+@pytest.mark.hc_collapse
 def test_hc_collapse_special_values():
     x = torch.zeros((1, 4, 65), dtype=torch.bfloat16, device=flaggems_vllm.device)
     p = torch.ones((1, 4), dtype=torch.float32, device=x.device)

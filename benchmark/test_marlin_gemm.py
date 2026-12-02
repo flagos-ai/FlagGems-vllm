@@ -29,14 +29,21 @@ from flaggems_vllm.ops.marlin_gemm import UINT4B8_ID  # noqa: E402
 GROUP_SIZE = 128
 
 try:
+    import inspect
+
     from vllm._custom_ops import marlin_gemm as _vllm_marlin_gemm
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
         marlin_make_workspace_new,
     )
     from vllm.scalar_type import scalar_types
 
+    # vLLM >= 0.30 removed the act-order ``g_idx``/``perm`` arguments from
+    # ``marlin_gemm``; older releases require them. Adapt to whatever the
+    # installed vLLM exposes instead of assuming one signature.
+    _MARLIN_PARAMS = inspect.signature(_vllm_marlin_gemm).parameters
+
     def baseline_op(a, b_q_weight, b_scales, workspace, size_m, size_n, size_k):
-        return _vllm_marlin_gemm(
+        kwargs = dict(
             a=a,
             c=None,
             b_q_weight=b_q_weight,
@@ -52,6 +59,9 @@ try:
             size_m=size_m,
             size_n=size_n,
             size_k=size_k,
+        )
+        return _vllm_marlin_gemm(
+            **{k: v for k, v in kwargs.items() if k in _MARLIN_PARAMS}
         )
 
     def make_workspace(device):

@@ -13,41 +13,44 @@
 # limitations under the License.
 
 import pytest
-import torch
 
 import flaggems_vllm
-from baseline.hc_collapse import SHAPES, build_inputs, vllm_ascend_replay
+from baseline import hc_collapse as workload
 
 from . import base
 from .conftest import Config
 from .consts import BenchMode
 
 
-class HCCollapseBenchmark(base.GenericBenchmark):
+class HCCollapseBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
-        # Measure the non-empty cases from the public vLLM shape matrix.
-        self.shapes = [tuple(s) for s in SHAPES if s[0] > 0]
+        self.shapes = [tuple(binding["shape"]) for binding in workload.grid()]
         self.shape_desc = "T, HC, H"
+
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            args, _ = workload.build_inputs({"shape": shape}, dtype, self.device)
+            yield args
 
 
 @pytest.mark.hc_collapse
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend", reason="Ascend implementation"
+    flaggems_vllm.device not in ("cuda", "npu")
+    or flaggems_vllm.vendor_name not in ("nvidia", "ascend"),
+    reason="Requires NVIDIA CUDA or Ascend NPU",
 )
 def test_hc_collapse():
-    # Match the CUDA baseline shape key. The standalone runner measures both layouts.
-    def inputs(shape, dtype, device):
-        args, _ = build_inputs({"shape": shape, "strided": False}, dtype, device)
-        yield args
-
-    if Config.mode == BenchMode.CUDAGRAPH:
-        raise ValueError("HC acceptance does not permit CUDA graph timing")
-    bench = HCCollapseBenchmark(
-        input_fn=inputs,
+    if not Config.query and Config.mode == BenchMode.CUDAGRAPH:
+        pytest.skip("hc_collapse benchmark uses non-graph timing")
+    native = None
+    if flaggems_vllm.vendor_name == "nvidia" and not Config.query:
+        native = workload.native()
+        if native is None:
+            pytest.skip(f"NVIDIA vLLM baseline: {workload.NATIVE_UNAVAILABLE_REASON}")
+    HCCollapseBenchmark(
         op_name="hc_collapse",
-        torch_op=vllm_ascend_replay,
+        torch_op=native,
         gems_op=flaggems_vllm.hc_collapse,
-        dtypes=[torch.bfloat16],
-        is_inplace=False,
-    )
-    bench.run()
+        dtypes=workload.DTYPES,
+        is_inplace=workload.IS_INPLACE,
+    ).run()

@@ -12,16 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
-try:
+from flaggems_vllm.ops.hc_collapse import validate_inputs
+from flaggems_vllm.utils import HAS_TLE, has_triton_tle_attrs
+
+logger = logging.getLogger(__name__)
+_HAS_HC_TLE = HAS_TLE and has_triton_tle_attrs(
+    ("make_strided_view", "dsa.tile_load", "dsa.ascend.UB")
+)
+if _HAS_HC_TLE:
     import triton.experimental.tle as tle
     from triton.experimental.tle.language.dsa import tile_load
-except ImportError:
-    tle = None
-    tile_load = None
 
 
 def widths(h, channels, cap=1024):
@@ -275,10 +281,9 @@ def dispatch_path(x):
 
 
 def hc_collapse(x, pre_mix):
-    from flaggems_vllm.ops.hc_collapse import validate_inputs
-
+    logger.debug("GEMS_ASCEND HC_COLLAPSE")
     validate_inputs(x, pre_mix)
-    if tle is None or tile_load is None:
+    if not _HAS_HC_TLE:
         raise ImportError("hc_collapse requires FlagTree TLE tensor-view tile_load")
     if x.device.type != "npu":
         raise NotImplementedError("HC tensor-view implementation requires Ascend NPU")
