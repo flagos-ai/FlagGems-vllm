@@ -30,6 +30,7 @@ from tests.test_fused_q_mthreads import (
     assert_mthreads_outputs,
     build_mthreads_inputs,
     require_mthreads_operator,
+)
 from tests.test_fused_q_ppu import (
     assert_ppu_outputs,
     build_ppu_inputs,
