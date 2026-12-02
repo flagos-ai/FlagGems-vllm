@@ -564,3 +564,240 @@ lora_shrink_grouped:
   - META: {BLOCK_M: 16, BLOCK_R: 32, BLOCK_K: 256}
     num_warps: 4
     num_stages: 2
+
+cooperative_topk_c550_row:
+  - META:
+      BASE_BINS: 256
+      BASE_CAP: 32
+    num_warps: 8
+    num_stages: 1
+# Offline-selected static launch policies for build_flashinfer_mixed_sparse_indices
+# (compile-time 1D/2D mode & width specialization; avoids first-request autotune jitter).
+build_flashinfer_mixed_sparse_indices_c4_sep_swa:
+  - META:
+      BLOCK_M: 8
+      BLOCK_K: 128
+      DEC_K_TILES: 4
+      SEPARATE_SWA_TILE: true
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_c4_fused_swa:
+  - META:
+      BLOCK_M: 16
+      BLOCK_K: 256
+      DEC_K_TILES: 2
+      SEPARATE_SWA_TILE: false
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_c4_vl_prefill:
+  - META:
+      BLOCK_M: 2
+      BLOCK_K: 512
+      DEC_K_TILES: 1
+      SEPARATE_SWA_TILE: false
+    num_warps: 2
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_tiled_decode_wide:
+  - META:
+      BLOCK_K: 1024
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_tiled_prefill_wide:
+  - META:
+      BLOCK_K: 512
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_tiled_mixed_128:
+  - META:
+      BLOCK_K: 128
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_tiled_prefill_128:
+  - META:
+      BLOCK_K: 128
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_global:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_small_b16:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_small:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_noncausal:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_wide:
+  - META:
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_mixed_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_wide:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_local:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_default:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 2
+
+metax_moe_unpermute:
+  - META: {B: 256}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_wide:
+  - META: {B: 2048}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_row:
+  - META: {B: 4096}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_parallel_row:
+  - META: {B: 4096}
+    num_warps: 8
+    num_stages: 1
+
+metax_moe_unpermute_large_half:
+  - META: {B: 8192}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_unpermute_medium_row:
+  - META: {B: 2048}
+    num_warps: 2
+    num_stages: 1
+
+metax_moe_unpermute_fp8_k1:
+  - META: {B: 4096}
+    num_warps: 4
+    num_stages: 1
+
+metax_moe_permute_block_sort:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+metax_moe_permute_direct_plan:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+metax_moe_permute_scatter_copy:
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 4096}
+    num_warps: 4
+    num_stages: 1
+
+# Offline-selected launch policies for fused_sigmoid_gating_delta_rule_update (no online state replay).
+fused_sigmoid_gating_delta_rule_update_small:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_wide:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+# Offline-selected launch policies for Kimi-K3 / KimiLinear KDA (no online state replay).
+fused_recurrent_kda_fwd_tiny_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_tiny_half:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_half:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
