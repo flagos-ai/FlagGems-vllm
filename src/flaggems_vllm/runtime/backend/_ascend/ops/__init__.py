@@ -71,6 +71,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_weight_scale import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_inv_rope_int8_quant import (
     fused_inv_rope_int8_quant,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kda_gate_chunk_cumsum import (
     fused_kda_gate_chunk_cumsum,
 )
@@ -311,6 +312,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
+    "fused_kda_gate",
     "fused_kda_gate_chunk_cumsum",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
