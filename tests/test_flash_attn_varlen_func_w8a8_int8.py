@@ -626,6 +626,26 @@ def test_paged_unused_cache_and_table_slots(strided):
 
 
 @pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend KV workspace")
+@pytest.mark.parametrize("return_lse,query_bound", [(False, 1), (True, 3)])
+def test_paged_kv_workspace_large_offset(return_lse, query_bound):
+    # Batch index 32 starts at 2**31 packed elements. Short, non-aligned
+    # requests exercise KV packing without allocating a full physical cache.
+    _run_case(
+        [1] * 33,
+        [129] * 33,
+        dim=128,
+        heads=32,
+        kvheads=8,
+        paged=True,
+        broadcast_scales=True,
+        max_query_bound=query_bound,
+        max_key_bound=65536,
+        return_lse=return_lse,
+    )
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
 def test_paged_shared_cache_workspace_fallback():
     qlens, klens = [129, 5, 1], [512, 512, 512]
     q, qs, qr, cuq = _inputs(qlens, 8, 128)
