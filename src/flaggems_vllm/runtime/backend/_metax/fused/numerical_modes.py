@@ -271,6 +271,13 @@ def sequential_moe_sum(input, output):
         input_stride[2],
         output_stride[0],
         output_stride[1],
+        None,  # unmasked sequential reduction
+        None,
+        0,
+        0,
+        0,
+        False,
+        False,
         ELEM_SIZE=elem_size,
         USE_INT64_INDEX=use_int64_index,
     )

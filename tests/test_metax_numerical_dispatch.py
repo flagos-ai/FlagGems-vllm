@@ -215,3 +215,15 @@ def test_sequential_sum_large_stride_uses_wide_index(strided):
         assert (
             kernel.__getitem__.return_value.call_args.kwargs["USE_INT64_INDEX"] is True
         )
+
+
+@pytest.mark.parametrize("reduction", ["native", "sequential"])
+def test_masked_sum_preserves_route_filtering(reduction):
+    ids = torch.tensor([[0, -1, 1, 2]], device="cuda", dtype=torch.int32)
+    expert_map = torch.tensor([0, -1, 1], device="cuda", dtype=torch.int32)
+    x = torch.tensor([1.25, float("nan"), float("nan"), -0.5], device="cuda").view(
+        1, 4, 1
+    )
+    out = torch.empty_like(x[:, 0, :])
+    fgv.moe_sum(x, out, ids, expert_map, reduction=reduction)
+    torch.testing.assert_close(out, torch.full_like(out, 0.75), rtol=0, atol=0)
