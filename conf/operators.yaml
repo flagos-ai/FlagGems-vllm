@@ -203,6 +203,21 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: build_flashinfer_mixed_sparse_indices
+  description: |
+    Build decode-first mixed SWA and compressed sparse indices and per-token
+    lengths for DeepSeek V4 FlashInfer attention.
+  for:
+  - vllm.models.deepseek_v4.common.ops.cache_utils.build_flashinfer_mixed_sparse_indices
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: cast_sigmoid
   description: 'Element-wise sigmoid with explicit output and compute dtype, used
     for vLLM grouped-topk gating scores. Precisions: FP16, BF16 and FP32.'
@@ -359,6 +374,19 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_fwd_h
+  description: Ascend prepared KDA H stage with resident FP32 VK state and BF16 snapshots.
+  for:
+  - chunk_kda_fwd_h
+  labels:
+  - fused
+  - vLLM
+  - FLA
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 
@@ -1072,6 +1100,20 @@ ops:
   - DataMovement
   stages:
   - beta: '0.3'
+- id: fused_kimi_k3_mla_key_concat_ds_mla_insert
+  description: >-
+    Build Kimi-K3 prefill full keys, optionally apply RoPE to Q in place,
+    and insert latent keys into paged 656-byte E4M3FN MLA cache records.
+  for:
+  - _C.fused_kimi_k3_mla_key_concat_ds_mla_insert
+  labels:
+  - fused
+  - vLLM
+  - Attention
+  kind:
+  - Quantization
+  stages:
+  - beta: '0.3'
 - id: fused_kimi_k3_mla_key_concat_kv_cache_insert
   description: >-
     Assemble per-head Kimi-K3 prefill keys and insert shared latent keys into the
@@ -1201,6 +1243,7 @@ ops:
     Fuse MQA query RoPE and FP8 packing with indexer query RoPE,
     UE8M0 quantization, and index-weight scaling. Includes H20 scheduling.
     Includes an Ascend specialization for the full BF16 workload, validated on 910B4-1.
+    Includes a T-Head PPU specialization with software E4M3FN encoding.
   for:
     - vllm.models.deepseek_v32.common.kernels.fused_q
   labels:
@@ -1279,6 +1322,36 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: fused_recurrent_kda_fwd
+  description: |
+    Kimi-K3 / KimiLinear recurrent KDA forward with optional in-kernel bounded or
+    softplus gate activation, beta sigmoid, QK L2 normalization, and speculative
+    state-slot tables in [pool, H, V, K] layout.
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.third_party.kda.fused_recurrent.fused_recurrent_kda_fwd
+  labels:
+  - fused
+  - FLA
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
+- id: fused_sigmoid_gating_delta_rule_update
+  description: |
+    Fused sigmoid-gating recurrent delta-rule update (GDN and KDA) with
+    [pool, HV, V, K] state, varlen continuous batching, and speculative-decoding
+    state tables.
+  for:
+  - vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating.fused_sigmoid_gating_delta_rule_update
+  labels:
+  - fused
+  - FLA
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: gate_sigmoid_mul
   description: Applies the sigmoid output gate to Kimi-K3 MLA attention output.
   for:
@@ -1669,6 +1742,18 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: insert_context_kv
+  description: Apply GPT-J RoPE to normalized DeepSeek DSpark KV and write the
+    requested rows into the paged sliding-window cache in place.
+  for:
+  - vllm.models.deepseek_v41.nvidia.dspark._insert_context_kv
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: instance_norm
   description: 'Apply Instance Normalization independently for each channel in every
     data sample within a batch.
@@ -1751,7 +1836,11 @@ ops:
 
     multi-token long-K varlen queries and merges them through a Stage2
 
-    merge tree, emitting the final topk indices.
+    merge tree, emitting the final topk indices. The generic Triton implementation
+
+    and Hygon Triton/TLE backend support TND queries with PA_BSND or TND keys,
+
+    sparse modes 0 and 3, and optional output scores for TND keys.
 
     '
   for:
@@ -1798,6 +1887,69 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: mamba_mixer2
+  description: |
+    NVIDIA, MThreads, T-Head, MetaX, Hygon and Ascend 910B Mamba2 convolution and SSM forward with
+    prefill, ordinary and speculative decode, and mixed batching. Legacy
+    APC/cache-all state caching is validated on NVIDIA only.
+    vLLM 0.32 align-mode prefill checkpoints and deterministic ReplaySSM
+    cache protocols are supported. ReplaySSM speculative decode uses the
+    FlashInfer ring protocol; Triton ReplaySSM supports single-token decode.
+    Stochastic FP16 SSU cache writes use Philox and hardware cvt.rs on
+    data-center Blackwell, with FlashInfer-compatible software conversion
+    on earlier NVIDIA GPUs, MThreads, T-Head, MetaX, Hygon and Ascend 910B.
+    The NVIDIA Triton stochastic rounding backend requires Blackwell.
+    Prefill writes retain nearest rounding; CUDA graph RNG advances on replay.
+    SSD chunk sizes must be positive powers of two; cache-all block sizes must
+    be divisible by eight. Large head/state dimensions
+    and chunks use tiled reductions; allocation remains bounded by device memory.
+    Cache tensors support shared padded pages and DS/SD convolution layouts.
+    Import from flaggems_vllm.ops.mamba_mixer2.
+    Accuracy tests share the original case matrix across all six platforms.
+    NVIDIA uses native vLLM. MThreads, T-Head, MetaX, Hygon and Ascend 910B use an independent PyTorch
+    reference for the vLLM 0.32 none/align protocol without requiring installed vLLM.
+    On MThreads, bash tools/test_mthreads_mamba2_moe_perm_unperm_kcache_quant.sh mamba_mixer2 runs PyTorch correctness,
+    vLLM-MUSA 0.32 correctness, H100-equivalent performance and vLLM-MUSA 0.32 performance.
+    Both correctness passes collect the same pytest cases. The native pass reports skipped
+    cases for FlagGems-only contracts and unsupported vLLM-MUSA features. Both performance
+    passes reuse existing benchmark case IDs. Set MAMBA_VLLM_MUSA_PYTHON
+    to a Python launcher for the vLLM-MUSA environment when using a separate runtime.
+    Run tools/test_ascend_mamba2_moe_perm_unperm_kcache_quant.sh on a 910B for the full CPU-reference suite.
+    T-Head equivalent performance uses PPU-backed torch.cuda.Event timing,
+    no Graph, 10 warmup calls and the mean of 50 samples with state resets
+    outside Events. H100 baselines must match case, dtype, input geometry and
+    timing protocol; speedup is normalized by the recorded chip resource factor.
+    T-Head speedups below 0.95 are listed in the final performance summary
+    without failing the test; runtime and baseline validation errors still fail.
+    MetaX equivalent performance uses MACA-backed torch.cuda.Event with the
+    same 174 NVIDIA/MUSA/PPU cases and no-Graph 10-warmup/50-sample mean protocol.
+    It reads benchmark/base_data/mamba_mixer2_h100.json and divides the H100/MetaX
+    latency ratio by the recorded chip resource factor. Normalized speedups
+    below 0.9 are listed in the final summary and fail, matching MUSA acceptance.
+    Hygon uses the same 174 cases, torch.cuda.Event on DTK, H100 baseline
+    and 0.9 threshold. BW1000 factors are selected per bottleneck and dtype.
+    If DTK reports only BW, set HYGON_CHIP_MODEL to the verified board model.
+    The same script runs the 174 performance cases on Ascend 910B4.
+    It uses torch.npu.Event with 10 warmups, then averages 50 samples without
+    Graph and restores state outside Events. The H100/910B4 latency ratio is
+    divided by the baseline factor for each case's bottleneck and dtype.
+    The Ascend script reports each measured case's normalized speedup
+    and the arithmetic mean across all cases.
+    The 910B backend fuses short-sequence convolution and cache writes.
+    Its blocked SSD prefill computes local states and readouts in bounded
+    time tiles while propagating state at the scheduler's chunk boundaries.
+    Actual vLLM BreakableCUDAGraph integration requires NVIDIA and vLLM.
+    Training and other accelerator platforms are unsupported.
+  for:
+    - vllm::mamba_mixer2
+  labels:
+    - fused
+    - vLLM
+    - NoCPU
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
 - id: marlin_gemm
   description: 'Marlin quantized GEMM supporting W4A16 chunked quantization for efficient
     inference with quantized weights and FP16/BF16 activations.
@@ -1909,6 +2061,18 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: mhc_pre_norm_small
+  description: Ascend small-row GLM5Next FP32-projection mHC Pre with BF16-premix RMSNorm.
+  for:
+  - mhc_pre_norm_small
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 
@@ -1985,6 +2149,62 @@ ops:
   stages:
   - beta: '4.0'
   - stable: '4.2'
+- id: moe_permute
+  description: |
+    Stable vLLM 0.32 grouped-MoE token permutation implemented with Triton.
+    NVIDIA CUDA, MUSA, PPU, MetaX and Hygon FP16/BF16/FP32/FP8 E4M3/E5M2 and packed uint8 activations.
+    No fixed 1024-expert limit; capacity follows native int32 indexing and
+    device memory. Native-compatible route casting, EP mapping, output
+    buffers and scalar/per-token/block scales, including signed integers, uint8,
+    bool, FP64, complex and FP8 scale storage. Scale strides are respected;
+    activation/output/map storage is accessed linearly like native CUDA.
+    Requires 16-byte aligned hidden rows. Forward inference only.
+    Public scratch fields, capacity, casting, workspace locks and ubatch/lane
+    resource keys follow vLLM 0.32; NVIDIA native and Triton calls can share scratch.
+    NVIDIA queries CUB only for opaque workspace capacity, never for computation.
+    MUSA/PPU/MetaX/Hygon use Triton metadata initialization and no CUB workspace. Standalone
+    calls on these backends do not require vLLM; installed workspace managers retain their
+    resource ownership and locking semantics.
+    MetaX specializes contiguous EP and large dense routing with block sorting,
+    bounded prefix scans, small-EP direct plans and fused dense scatter copies.
+    Other public layouts, route dtypes and scale formats use the shared Triton entry.
+    Accuracy tests share the complete NVIDIA/MUSA/PPU/MetaX/Hygon case matrix.
+    Ascend 910B runs this same correctness matrix against CPU PyTorch stable
+    routing and indexing, including FP8 payloads, scratch reuse and NPU Graph
+    replay. Run tools/test_ascend_mamba2_moe_perm_unperm_kcache_quant.sh on the 910B.
+    Hygon fuses small permutations and partitions large route tables before
+    copying packed activation rows. Wide EP inputs gather only local rows.
+    Hygon and MetaX compare against independent CPU PyTorch mapping, stable
+    sorting and indexing.
+    MetaX and Hygon share all 612 default NVIDIA/MUSA/PPU benchmark points.
+    Both use torch.cuda.Event without Graph capture, with 10 warmup calls and
+    the mean of 50 timed calls. Each point uses its H100 latency and target-chip
+    bottleneck factor from benchmark/base_data/moe_permute_h100.json. The normalized
+    speedup target for MetaX and Hygon is 0.9. The Hygon benchmark targets
+    BW1000 and uses the BW1000 factors when DTK reports the BW family name.
+    Ascend 910B uses the same 612 performance points. The same script runs them
+    to time FlagGems with torch.npu.Event, without Graph capture, using 10 warmup calls
+    and the mean of 50 timed calls per point. Each H100 CUDA Event latency is divided
+    by the NPU latency and the matched chip's measured bottleneck factor.
+    The Ascend script reports each measured case's normalized speedup
+    and the arithmetic mean across all cases.
+    Empty outputs and fresh-scratch errors match the native Python entry.
+    Unused EP activation rows are untouched; metadata aliases scratch.
+    Without expert_map route IDs must be valid global IDs or the native
+    disabled-expert sentinel. Maps contain -1 or valid local expert IDs.
+    Native out-of-storage/cross-device raw-pointer accesses are undefined
+    and are rejected. Training is unsupported.
+    Import as flaggems_vllm.moe_permute.
+  for:
+    - vllm::moe_permute
+  labels:
+    - fused
+    - vLLM
+    - NoCPU
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
 - id: moe_sum
   description: 'An implementation of Mixture of Experts (MoE) with sum-based aggregation
 
@@ -2001,6 +2221,91 @@ ops:
   - MoE
   stages:
   - stable: '4.2'
+- id: moe_unpermute
+  description: |
+    vLLM 0.32 NVIDIA CUDA/MUSA/PPU/MetaX/Hygon/Ascend MoE expert-output gather and FP32 fused weighted
+    top-k reduction. FP16/BF16/FP32, FP8 E4M3FN/E5M2 and UINT8 activations
+    and same-dtype out. FP8 uses native saturate-finite rounding; UINT8 uses
+    CUDA float-to-u32 conversion followed by narrowing.
+    NVIDIA retains PTX conversions; MUSA uses Triton conversions with explicit
+    finite saturation, UINT8 narrowing and signed FP8 NaN handling.
+    Hygon uses tiled Triton gathers, ordered FP32 accumulation and software
+    FP8 rounding. Large top-k reductions prefetch independent expert rows.
+    An optional libtorch host extension checks live storage bounds, aliases
+    and the current stream before submitting the compiled Triton kernel.
+    Building it requires the development headers used by the installed
+    PyTorch (gflags and glog on DTK). The shared Triton path handles other
+    layouts and installs without the host extension. Correctness is checked
+    against a CPU PyTorch reference.
+    BW1000 runs the shared core and vLLM model performance cases with
+    no-Graph device Events and the matching H100 Event mean and chip factor
+    from benchmark/base_data/moe_unpermute_h100.json.
+    Ascend 910B stages routing metadata for groups of tokens in the on-chip
+    buffer and reads contiguous stripes of each routed expert row. Wide
+    dense top-8 floating-point workloads gather eight rows before their
+    ordered reduction. FP8 uses software decoding for small tiles and an
+    on-chip lookup table for larger tiles. UINT8 uses compensated FP32
+    accumulation before integer conversion. The optional CANN launch
+    bridge checks each call's storage bounds and aliases, then submits
+    compiled Triton code on the current torch-npu stream.
+    Ascend 910B runs the same 6 core and 12 default model performance points using
+    torch.npu.Event. Run tools/test_ascend_mamba2_moe_perm_unperm_kcache_quant.sh for 10 warmups
+    and the mean of 50 calls without Graph, with output reset outside timing.
+    The report divides the H100 CUDA Event latency_ms by the NPU mean and
+    the matched chip's bottleneck factor. It lists every measured ratio and
+    reports their arithmetic mean.
+    MetaX uses an isolated Triton backend with Python storage/alias checks,
+    an optional CPU metadata bridge, cached MACA launchers, sequential FP32
+    FMA and software FP8 conversion. Aligned byte formats use packed uint32
+    gathers; per-CTA FP8 tables avoid repeated decoding, and K=1 tabulates
+    the exact weighted conversion within each invocation. Row schedules
+    cover small, medium and large workloads. Fresh
+    tensor storage, aliases and current streams are checked on every call.
+    Its equivalent benchmark shares the complete
+    core/model matrix and uses no-Graph MetaX Events, matching H100 Event-mean
+    records and hardware factors from benchmark/base_data/moe_unpermute_h100.json.
+    MUSA has dedicated flat/row-gather schedules, isolated K=1 FP16 tuning,
+    and a device/dtype/shape/alignment keyed cache of compiled launchers.
+    PPU uses an isolated backend implementation, cached PPU launchers and
+    an optional metadata-only C++ bridge embedded in its existing Python
+    module. The bridge checks fresh tensor metadata, storage bounds and
+    aliases; unavailable builds and special inputs use Python validation.
+    Thead tuning covers row gathers, large FP8 byte lookup tables and
+    multirow UINT8 gathers. EP routes can skip the complete FMA uniformly.
+    FP8 lookup tables are built inside each CTA without global scratch or
+    extra kernels. E4M3FN storage is passed as bytes, avoiding unsupported
+    fp8e4nv signatures. Both FP8 output formats use software nearest-even,
+    saturate-finite conversion, preserving signed NaNs and subnormal ties.
+    NVIDIA reuses the original autotuned kernel through a compiled-launcher
+    cache keyed by device, dtype, shape and pointer alignment. An optional
+    metadata-only C++ bridge embedded in the existing Python module checks
+    fresh tensor storage, devices and aliases on every call. Special inputs
+    and unavailable builds retain Python validation. No tensor pointer or
+    stream is retained across calls, and Triton launch hooks are respected.
+    Like native CUDA, pointers access physical storage linearly, ignoring
+    logical strides. Weights/indices/offsets are interpreted as FP32/int32/int64
+    bytes. N and H come from out.size(0/1), K from weights.size(1), and the
+    valid-row offset index from offsets.size(0)-1. Physical storage capacity
+    must cover all accesses; compact EP expert buffers are accepted.
+    Preserves the native Python 16-byte input-row alignment assertion.
+    Writes out and returns None. Remote EP rows are skipped without reads.
+    Lazy negative/conjugate inputs use native-dispatch preserve-format copies.
+    Shared storage is allowed; overlapping reads are snapshotted before writes
+    and autotuning. Tensor requires_grad flags do not restrict forward calls;
+    no backward formula is provided, matching the native inference API.
+    N=0 or H=0 is a no-op; K=0 writes zeros. Native undefined out-of-storage,
+    invalid routing, cross-device and racing overlap behavior is not promised.
+    No torch/native compute fallback. Import as flaggems_vllm.moe_unpermute.
+  for:
+    - vllm::moe_unpermute
+  labels:
+    - fused
+    - vLLM
+    - NoCPU
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
 - id: mrope
   description: 'Applies multi-modal rotary positional embeddings to query and key
     tensors,
@@ -2114,6 +2419,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: paged_kv_block_gather
+  description: Gather paged KV blocks into contiguous sequence-major storage.
+  for:
+  - vllm attention paged KV block tables
+  labels:
+  - fused
+  - attention
+  kind:
+  - Attention
+  stages:
+  - beta: '3.0'
 - id: paged_scatter_triton
   description: 'Scatters token rows into paged caches by slot index in a single kernel,
 
@@ -2245,6 +2561,59 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: quantize_and_insert_k_cache
+  description: |
+    vLLM 0.32 DeepSeek V4 paged K-cache insertion on NVIDIA/MUSA/PPU/MetaX/Hygon
+    and Ascend 910B. The Ascend Triton kernel encodes E4M3 in software, copies
+    the BF16 tail as bytes and preserves group order for overlapping storage.
+    For short disjoint batches of up to eight tokens, each Triton program
+    processes one token. On FlagTree 3.5.1 the current torch-npu stream can
+    queue this kernel through a cached CANN launcher. Larger disjoint batches
+    of at least 64 tokens reduce all seven quantization groups in parallel.
+    Its benchmark runs the 8 core or 133 comprehensive BF16 cases, with 10
+    warmups and 50 torch.npu.Event samples per case, averaged without Graph.
+    The H100 CUDA Event latency divided by the NPU latency and the per-case
+    hardware factor gives the equivalent speedup. The Ascend script lists each
+    measured case's speedup and reports their arithmetic mean.
+    BF16 [N,512] K and int64 [M] slots, M <= N; native linear physical
+    reads from storage offsets, ignoring logical strides.
+    Quantizes 448 dimensions to OCP E4M3 with seven UE8M0 scales;
+    retains 64 BF16 dimensions and writes a zero eighth scale.
+    Updates uint8 cache in place and returns None. -1 slots are skipped.
+    Block row stride and padding are preserved. Valid slots must be unique
+    and in bounds for defined behavior. Aliasing is accepted without
+    snapshots; potential storage aliasing uses a single native-style launch
+    with four warps, bypassing autotuning to avoid repeated input mutation.
+    Non-aliasing NVIDIA calls use a rewritten tiled quantization path:
+    the first four groups are reduced as two pairs, followed by three
+    individual groups. CUDA Graph capture uses the same tiled path with
+    four warps and bypasses autotuning for cold and warm calls.
+    Only UE8M0 and OCP encoding; forward inference, no torch fallback.
+    PPU uses a dedicated Triton kernel with software OCP E4M3 byte encoding
+    and native-style group/tail ordering for aliases and general shapes.
+    Disjoint 4096/16384-token batches with block size 16/64 use parallel
+    group reductions, four tokens per CTA and two warps. Other PPU shapes
+    retain the four-warp schedule. Both fixed single-launch schedules
+    bypass autotuning, support Graph capture and have no torch fallback.
+    MThreads uses parallel 64-value group reductions and measured fixed CTA
+    sizes for the affected contiguous cache geometries on the MTT S5000.
+    Aliasing, nonstandard layouts and Graph capture use the shared insertion
+    path. Raw-pointer out-of-bounds and cross-program alias races are undefined.
+    Hygon launches one wave per token and encodes OCP E4M3 bytes in Triton.
+    A bounded per-device compiled-kernel cache reuses the fixed schedule on
+    the current stream. The shared BF16 grid has 8 core or 133 comprehensive
+    cases. DTK torch.cuda.Event timing
+    uses 10 warmups and the mean of 50 samples without Graph. Each case
+    divides its H100 native Event latency by the Hygon latency and by the
+    chip factor for that case's bottleneck and dtype. The threshold is 0.9.
+    If DTK reports only BW, set HYGON_CHIP_MODEL to the board model.
+    Import as flaggems_vllm.quantize_and_insert_k_cache; library-only API.
+  for:
+    - vllm::quantize_and_insert_k_cache
+  labels: [fused, vLLM, NoCPU]
+  kind: [NeuralNetwork]
+  stages:
+    - alpha: '5.4'
 - id: reglu
   description: 'Rectified Gated Linear Unit is a variant of GLU that uses ReLU instead
     of the sigmoid function for gating.

@@ -32,13 +32,14 @@ MUTATED_INPUTS = ()
 NATIVE_UNAVAILABLE_REASON = None
 TIMING_PROTOCOL = "triton-do-bench-no-graph-25ms-warmup-100ms-median"
 SOURCE_SHA256 = "820184641a0e4ea48bd837d66724a85f1f6fc2edc3bc1354577e2d635c0a68f1"
+_DRAFT_LOGITS = "vllm/v1/worker/gpu/spec_decode/draft_logits.py"
 NATIVE_SOURCE = {
     "repository": "https://github.com/vllm-project/vllm",
     "commit": "0ef2a95cc861adfae9a92ba104bdfd40ede8cbaa",
     "callable": "vllm.v1.worker.gpu.sample.gumbel.gumbel_sample",
     "files": {
         "vllm/v1/worker/gpu/sample/gumbel.py": SOURCE_SHA256,
-        "vllm/v1/worker/gpu/spec_decode/draft_logits.py": (
+        _DRAFT_LOGITS: (
             "5a0edde7f879c4727901b20c2d482794efe968d6480918bba4492bfcafadd647"
         ),
         "vllm/triton_utils/__init__.py": (
@@ -263,10 +264,12 @@ def _sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _source_files(root):
+def _source_files(root, *, uses_draft_logits=True):
     """Record actual source bytes; reference hashes are not a version allowlist."""
     files = {}
     for relative in NATIVE_SOURCE["files"]:
+        if relative == _DRAFT_LOGITS and not uses_draft_logits:
+            continue
         path = (root / relative).resolve()
         files[relative] = {"path": str(path), "sha256": _sha(path)}
     return files
@@ -332,12 +335,10 @@ def _check_interface(module, files):
         ):
             raise ValueError(f"incompatible gumbel_sample default: {name}")
     gumbel_path = files["vllm/v1/worker/gpu/sample/gumbel.py"]["path"]
-    draft_path = files["vllm/v1/worker/gpu/spec_decode/draft_logits.py"]["path"]
-    for name, expected_path in (
-        ("gumbel_sample", gumbel_path),
-        ("murmur3_hash32", gumbel_path),
-        ("draft_logits_row", draft_path),
-    ):
+    helpers = {"gumbel_sample": gumbel_path, "murmur3_hash32": gumbel_path}
+    if _DRAFT_LOGITS in files:
+        helpers["draft_logits_row"] = files[_DRAFT_LOGITS]["path"]
+    for name, expected_path in helpers.items():
         helper = getattr(module, name, None)
         helper = getattr(helper, "fn", helper)
         if not callable(helper):
@@ -363,7 +364,7 @@ def _load_source(root, files):
     triton = importlib.import_module("triton")
     tl = importlib.import_module("triton.language")
     prefix = "_flaggems_native_gumbel_" + _source_digest(files)[:16]
-    draft_path = root / "vllm/v1/worker/gpu/spec_decode/draft_logits.py"
+    draft_path = root / _DRAFT_LOGITS
     tree = ast.parse(draft_path.read_bytes(), filename=str(draft_path))
     node = next(
         node
@@ -431,7 +432,12 @@ def native(device="cuda", vendor="nvidia"):
         else:
             module = importlib.import_module("vllm.v1.worker.gpu.sample.gumbel")
             root = Path(module.__file__).resolve().parents[5]
-            files = _source_files(root)
+            # vLLM 0.32 implements cache indexing inline and has no draft_logits.py.
+            files = _source_files(
+                root,
+                uses_draft_logits=vendor != "nvidia"
+                or hasattr(module, "draft_logits_row"),
+            )
             identity = {"kind": "installed_vllm", "files": files}
         if module.triton is not importlib.import_module(
             "triton"
@@ -456,6 +462,12 @@ def native(device="cuda", vendor="nvidia"):
             "triton_file": module.triton.__file__,
             "callable_module": function.__module__,
         }
+        if vendor == "nvidia":
+            print(
+                f"[gumbel_sample] {identity['kind']} source_digest={_NATIVE_IDENTITY['source_digest']} "
+                f"files={json.dumps(files, sort_keys=True)}",
+                flush=True,
+            )
         return function
     except Exception as exc:
         _NATIVE_OP = None

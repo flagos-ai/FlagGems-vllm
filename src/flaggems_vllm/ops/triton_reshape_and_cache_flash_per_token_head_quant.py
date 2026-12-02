@@ -184,6 +184,7 @@ if _IS_NVIDIA:
     )
 
 _CACHE_LAUNCH = runtime.device.vendor_name in {
+    "hygon",
     "nvidia",
     "ascend",
     "thead",

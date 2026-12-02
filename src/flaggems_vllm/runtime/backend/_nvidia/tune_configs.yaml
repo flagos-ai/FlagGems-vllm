@@ -1863,6 +1863,11 @@ fused_kimi_k3_mla_decode_q_concat_ds_mla_insert:
     num_warps: 4
     num_stages: 1
 
+fused_kimi_k3_mla_key_concat_ds_mla_insert:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+
 fused_kimi_k3_mla_kv_concat:
   - META: {BLOCK: 256, ROW_LAYOUT: false}
     num_warps: 4
@@ -2137,6 +2142,41 @@ flash_mla_sparse_fwd:
     num_warps: 8
     num_stages: 4
 
+marlin_gemm_w4a16:
+  - META: {}
+    num_warps: 4
+    num_stages: 3
+  - META: {}
+    num_warps: 8
+    num_stages: 3
+
+marlin_gemm_group128:
+  - META: {BLOCK_M: 16, BLOCK_N: 32}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 16, BLOCK_N: 64}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 16, BLOCK_N: 64}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 16, BLOCK_N: 64}
+    num_warps: 4
+    num_stages: 2
+  - META: {BLOCK_M: 32, BLOCK_N: 64}
+    num_warps: 4
+    num_stages: 1
+
+marlin_gemm_group128_gemv:
+  - META: {BLOCK_N_PAIRS: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_N_PAIRS: 4}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_N_PAIRS: 8}
+    num_warps: 4
+    num_stages: 1
 fused_kimi_k3_mla_decode_q_concat_kv_cache_insert:
   - META: {}
     num_warps: 4
@@ -2178,4 +2218,410 @@ lora_shrink_reduce:
     num_stages: 1
   - META: {BLOCK_M: 16, BLOCK_R: 32}
     num_warps: 4
+    num_stages: 1
+# Offline-selected static launch policies for build_flashinfer_mixed_sparse_indices
+# (compile-time 1D/2D mode & width specialization; avoids first-request autotune jitter).
+build_flashinfer_mixed_sparse_indices_opt_decode_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_global:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_1:
+  - META:
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_batch:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_noncausal:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_wide:
+  - META:
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_mixed_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_c4:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_mixed_c4:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_c128:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_default:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_tiled_decode_wide:
+  - META:
+      BLOCK_K: 256
+    num_warps: 2
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_tiled_prefill_wide:
+  - META:
+      BLOCK_K: 512
+    num_warps: 4
+    num_stages: 2
+
+mamba2_bmm_chunk_fwd:
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 32
+    num_warps: 4
+    num_stages: 4
+  - META:
+      BLOCK_SIZE_M: 32
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 2
+    num_stages: 5
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 2
+    num_stages: 4
+
+mamba2_chunk_cumsum_fwd:
+  - META:
+      BLOCK_SIZE_H: 4
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_SIZE_H: 16
+    num_warps: 4
+    num_stages: 3
+
+mamba2_chunk_state_fwd:
+  - META:
+      BLOCK_SIZE_M: 32
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 64
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 2
+    num_stages: 4
+
+mamba2_state_passing_fwd:
+  - META:
+      BLOCK_SIZE: 128
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 4
+    num_stages: 3
+
+mamba2_chunk_scan_fwd:
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_SIZE_M: 32
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 2
+    num_stages: 4
+
+mamba2_conv:
+  - META:
+      BLOCK_T: 32
+      BLOCK_D: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 32
+      BLOCK_D: 64
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 64
+      BLOCK_D: 32
+    num_warps: 4
+    num_stages: 1
+
+mamba2_decode:
+  - META:
+      BLOCK_P: 16
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_P: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_P: 32
+    num_warps: 8
+    num_stages: 1
+
+mamba2_state_copy:
+  - META:
+      BLOCK: 256
+    num_warps: 4
+    num_stages: 1
+
+mamba2_conv_update:
+  - META:
+      BLOCK_D: 64
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_D: 128
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_D: 256
+    num_warps: 8
+    num_stages: 1
+
+mamba2_large_chunk_scan:
+  - META:
+      BLOCK_T: 16
+      BLOCK_P: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 32
+      BLOCK_P: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 16
+      BLOCK_P: 64
+    num_warps: 4
+    num_stages: 1
+
+# Bounded state/time reductions for large Mamba2 parameters.
+
+mamba2_tiled_chunk_scan:
+  - META:
+      BLOCK_T: 16
+      BLOCK_P: 32
+      BLOCK_N: 128
+      BLOCK_K: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 32
+      BLOCK_P: 32
+      BLOCK_N: 128
+      BLOCK_K: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_T: 32
+      BLOCK_P: 64
+      BLOCK_N: 64
+      BLOCK_K: 64
+    num_warps: 4
+    num_stages: 1
+
+mamba2_decode_reduce:
+  - META:
+      BLOCK: 64
+      BLOCK_SPLITS: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK: 128
+      BLOCK_SPLITS: 32
+    num_warps: 4
+    num_stages: 1
+
+moe_permute_plan:
+  - META: {}
+    num_warps: 4
+  - META: {}
+    num_warps: 8
+
+moe_permute_maps:
+  - META: {B: 256}
+    num_warps: 4
+  - META: {B: 512}
+    num_warps: 4
+
+moe_permute_copy:
+  - META: {B: 512}
+    num_warps: 4
+  - META: {B: 1024}
+    num_warps: 4
+  - META: {B: 2048}
+    num_warps: 4
+
+moe_permute_fused:
+  - META: {}
+    num_warps: 4
+  - META: {}
+    num_warps: 8
+
+moe_permute_sparse_copy:
+  - META: {B: 1024, CTAS: 256}
+    num_warps: 4
+  - META: {B: 2048, CTAS: 256}
+    num_warps: 4
+  - META: {B: 4096, CTAS: 256}
+    num_warps: 4
+  - META: {B: 2048, CTAS: 512}
+    num_warps: 4
+
+moe_unpermute:
+  - META: {B: 256}
+    num_warps: 4
+  - META: {B: 512}
+    num_warps: 4
+  - META: {B: 1024}
+    num_warps: 4
+  - META: {B: 2048}
+    num_warps: 4
+
+quantize_and_insert_k_cache:
+  - META: {}
+    num_warps: 4
+  - META: {}
+    num_warps: 8
+
+# Offline-selected launch policies for fused_sigmoid_gating_delta_rule_update (no online state replay).
+fused_sigmoid_gating_delta_rule_update_tiny:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+fused_sigmoid_gating_delta_rule_update_small:
+  - META:
+      BV: 8
+    num_warps: 2
+    num_stages: 2
+
+fused_sigmoid_gating_delta_rule_update_medium:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+fused_sigmoid_gating_delta_rule_update_medium_fp32:
+  - META:
+      BV: 16
+    num_warps: 2
+    num_stages: 2
+
+fused_sigmoid_gating_delta_rule_update_wide_mid:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 2
+
+fused_sigmoid_gating_delta_rule_update_wide:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+# Offline-selected launch policies for fused_recurrent_kda_fwd (no online state replay).
+fused_recurrent_kda_fwd_tiny_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_preact_1tok_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_fwd_tiny_half:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_mid_half:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
     num_stages: 1
