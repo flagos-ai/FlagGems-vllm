@@ -67,3 +67,35 @@ def test_dense_callback_error_is_not_silently_retried():
     with pytest.raises(ValueError, match="invalid backend input"):
         mla._dense_decode_dispatch(*inputs(), dense_decode_backend=backend)
     backend.assert_called_once()
+
+
+def test_public_dense_entry_returns_the_written_output_and_lse():
+    q, cache, table, lengths, output, *_ = inputs(interleaved=True)
+    seen = []
+
+    def backend(
+        q_arg, cache_arg, table_arg, lengths_arg, out, lse, *, softmax_scale, causal
+    ):
+        assert cache_arg is cache and table_arg is table and lengths_arg is lengths
+        assert q_arg is q and out is output
+        assert lse.shape == (2, 12, 1) and lse.dtype == torch.float32
+        assert softmax_scale == 0.5 and not causal
+        out.fill_(7)
+        lse.fill_(-3)
+        seen.append(lse)
+        return True
+
+    out, lse = mla.flash_mla_with_kvcache(
+        q,
+        cache,
+        table,
+        lengths,
+        512,
+        mla.FlashMLASchedMeta(),
+        softmax_scale=0.5,
+        out=output,
+        scale_fmt=None,
+        dense_decode_backend=backend,
+    )
+    assert out is output and len(seen) == 1 and lse is seen[0]
+    assert torch.all(out == 7) and torch.all(lse == -3)
