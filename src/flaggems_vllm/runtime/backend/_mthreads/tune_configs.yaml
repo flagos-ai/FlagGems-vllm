@@ -638,6 +638,16 @@ mthreads_marlin_moe_gemv:
     num_warps: 4
     num_stages: 1
 
+lora_shrink_gemv:
+  - META: {BLOCK_R: 1, BLOCK_K: 1024}
+    num_warps: 4
+    num_stages: 1
+
+lora_shrink_grouped:
+  - META: {BLOCK_M: 32, BLOCK_R: 32, BLOCK_K: 256}
+    num_warps: 4
+    num_stages: 1
+
 triton_reshape_and_cache_flash:
   - META: {TILE: 256}
     num_warps: 4
@@ -932,5 +942,352 @@ fused_kimi_k3_mla_kv_concat:
     num_warps: 4
     num_stages: 1
   - META: {BLOCK: 4096, ROW_LAYOUT: true}
+    num_warps: 4
+    num_stages: 1
+# Offline-selected static launch policies for build_flashinfer_mixed_sparse_indices
+# (compile-time 1D/2D mode & width specialization; avoids first-request autotune jitter).
+build_flashinfer_mixed_sparse_indices_c4_sep_swa:
+  - META:
+      BLOCK_M: 8
+      BLOCK_K: 256
+      DEC_K_TILES: 2
+      SEPARATE_SWA_TILE: true
+      USE_GATHER: true
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_c4_vl_prefill:
+  - META:
+      BLOCK_M: 8
+      BLOCK_K: 256
+      DEC_K_TILES: 1
+      SEPARATE_SWA_TILE: false
+      USE_GATHER: true
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_global:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_small_b16:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 8
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_small:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_decode_noncausal:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_decode_local_wide:
+  - META:
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 8
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 4
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_opt_mixed_swa:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_1m:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_wide:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_prefill_local:
+  - META:
+      TOPK_BLOCK_SIZE: 512
+    num_warps: 4
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_opt_default:
+  - META:
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_tiled_decode_wide:
+  - META:
+      BLOCK_K: 256
+    num_warps: 2
+    num_stages: 2
+
+build_flashinfer_mixed_sparse_indices_tiled_prefill_wide:
+  - META:
+      BLOCK_K: 256
+    num_warps: 4
+    num_stages: 1
+
+mthreads_moe_permute_block_sort:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+
+moe_permute_plan:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+moe_permute_maps:
+  - META: {B: 256}
+    num_warps: 4
+    num_stages: 1
+
+moe_permute_copy:
+  - META: {B: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 1
+
+moe_permute_fused:
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+moe_permute_sparse_copy:
+  - META: {B: 1024, CTAS: 256}
+    num_warps: 4
+    num_stages: 1
+
+# MUSA: the 64x64x64 / 4-warps candidate needs a single pipeline stage.
+# Two stages cause illegal memory access for ragged FP32 prefill chunks.
+
+mamba2_chunk_state_fwd:
+  - META:
+      BLOCK_SIZE_M: 32
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 64
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 32
+    num_warps: 2
+    num_stages: 4
+
+# Shared paged K-cache kernel: initial candidates, pending MUSA validation.
+
+quantize_and_insert_k_cache:
+  - META: {}
+    num_warps: 4
+  - META: {}
+    num_warps: 8
+
+moe_unpermute:
+  - META: {B: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 1
+
+# Moore-only unpermute schedules. Cached compiled launchers bypass hot-path
+# tuner bookkeeping; candidate selection is performed before timed samples.
+
+mthreads_moe_unpermute_flat:
+  - META: {B: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 1024}
+    num_warps: 8
+    num_stages: 1
+
+mthreads_moe_unpermute_rows:
+  - META: {B: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 1024}
+    num_warps: 8
+    num_stages: 1
+
+# Other vector layouts can round FP16 K=1 differently in FlagTree 0.7.0.
+
+mthreads_moe_unpermute_k1:
+  - META: {B: 512}
+    num_warps: 4
+    num_stages: 1
+
+# Branch uniformly on EP routes instead of converting masked zero vectors.
+
+mthreads_moe_unpermute_ep_rows:
+  - META: {B: 2048}
+    num_warps: 8
+    num_stages: 1
+  - META: {B: 1024}
+    num_warps: 8
+    num_stages: 1
+
+# Rolled K loop with one or two independent output rows per CTA.
+
+mthreads_moe_unpermute_tiled_rows:
+  - META: {B: 1024, T: 1}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 512, T: 2}
+    num_warps: 4
+    num_stages: 1
+
+# Large BF16 bandwidth-bound cases need more work per CTA than B=256/512.
+
+mthreads_moe_unpermute_large_flat:
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 2048}
+    num_warps: 8
+    num_stages: 1
+
+# Exact shared lookup conversion for bandwidth-heavy FP8 gathers.
+
+mthreads_moe_unpermute_lookup_rows:
+  - META: {B: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 1024}
+    num_warps: 4
+    num_stages: 1
+
+# Several rows per CTA avoid the half-empty 2048-column tile for H=7168.
+# The TLE table is initialized once; Moore instruction combining is enabled
+# only for this large-FP8 path, with packed output conversion for E5M2.
+
+mthreads_moe_unpermute_fp8_tiled:
+  - META: {B: 1024, T: 2}
+    num_warps: 4
+    num_stages: 1
+  - META: {B: 512, T: 4}
+    num_warps: 4
+    num_stages: 1
+
+# Offline-selected launch policies for fused_sigmoid_gating_delta_rule_update (no online state replay).
+fused_sigmoid_gating_delta_rule_update_small:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_medium:
+  - META:
+      BV: 32
+    num_warps: 4
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_medium_fp32:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_wide:
+  - META:
+      BV: 64
+    num_warps: 8
+    num_stages: 1
+
+# Offline-selected launch policies for fused_recurrent_kda_fwd (no online state replay).
+fused_recurrent_kda_fwd_tiny_fp32:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_fp32:
+  - META:
+      BV: 64
+    num_warps: 8
+    num_stages: 1
+
+fused_recurrent_kda_fwd_tiny_half:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_half:
+  - META:
+      BV: 32
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_half:
+  - META:
+      BV: 32
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_fwd_stage2_fp32:
+  - META:
+      BV: 8
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_fwd_stage2_half:
+  - META:
+      BV: 16
     num_warps: 4
     num_stages: 1

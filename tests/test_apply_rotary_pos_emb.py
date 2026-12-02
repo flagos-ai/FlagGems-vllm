@@ -148,3 +148,90 @@ def test_apply_rotary_pos_emb(
 
     utils.gems_assert_close(q_embed_out, q_embed_ref, dtype)
     utils.gems_assert_close(k_embed_out, k_embed_ref, dtype)
+
+
+def _rope_inputs(n_tokens, q_heads, k_heads, head_dim, dtype, max_position=4096):
+    device = flaggems_vllm.device
+    q = torch.randn((n_tokens, q_heads, head_dim), dtype=dtype, device=device)
+    k = torch.randn((n_tokens, k_heads, head_dim), dtype=dtype, device=device)
+    cos, sin = _get_rope_cos_sin(max_position, head_dim, dtype, device=device)
+    position_ids = torch.randint(0, max_position, (n_tokens,), device=device)
+    return q, k, cos, sin, position_ids
+
+
+# Non-interleaved RoPE pairs element i with i + head_dim / 2, which another
+# thread loads. In place, that thread may not have loaded yet when this one
+# stores, so the result differs from run to run unless every load of a head is
+# done before any store. Shapes are those where the missing barrier corrupted the
+# output on H20 in 7 to 10 of 10 runs; the plain path is the one that exposes it,
+# a single warp executes in lock step and hides it.
+@pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize(
+    "n_tokens,q_heads,k_heads,head_dim",
+    [
+        (4096, 8, 1, 128),
+        (4096, 32, 8, 128),
+        (4096, 8, 8, 256),
+        (512, 8, 1, 64),
+        (64, 32, 8, 128),  # 2 warps: head_dim 128 with up to 128 tokens
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("reorder_head_loop", [False, True])
+def test_apply_rotary_pos_emb_inplace_matches_out_of_place(
+    monkeypatch, n_tokens, q_heads, k_heads, head_dim, dtype, reorder_head_loop
+):
+    from flaggems_vllm.ops import rotary_embedding
+
+    if reorder_head_loop and not rotary_embedding._HAS_REORDER_LOOP_LOADS:
+        pytest.skip("needs a FlagTree that honors tle.range(..., reorder=...)")
+    if not reorder_head_loop:
+        # The plain loop at the default launch configuration.
+        monkeypatch.setattr(rotary_embedding, "_HAS_REORDER_LOOP_LOADS", False)
+
+    for _ in range(8):
+        q, k, cos, sin, position_ids = _rope_inputs(
+            n_tokens, q_heads, k_heads, head_dim, dtype
+        )
+        q_ref, k_ref = flaggems_vllm.apply_rotary_pos_emb(
+            q.clone(), k.clone(), cos, sin, position_ids, rotary_interleaved=False
+        )
+        q_inplace, k_inplace = q.clone(), k.clone()
+        flaggems_vllm.apply_rotary_pos_emb(
+            q_inplace,
+            k_inplace,
+            cos,
+            sin,
+            position_ids,
+            rotary_interleaved=False,
+            inplace=True,
+        )
+        torch.testing.assert_close(q_inplace, q_ref, rtol=0, atol=0)
+        torch.testing.assert_close(k_inplace, k_ref, rtol=0, atol=0)
+
+
+@pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize("rotary_interleaved", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_apply_rotary_pos_emb_inplace_matches_reference(rotary_interleaved, dtype):
+    q, k, cos, sin, position_ids = _rope_inputs(257, 6, 2, 96, dtype)
+    q_ref, k_ref = _torch_apply_rotary_pos_emb(
+        q.unsqueeze(0),
+        k.unsqueeze(0),
+        cos,
+        sin,
+        position_ids=position_ids.unsqueeze(0),
+        rotary_interleaved=rotary_interleaved,
+    )
+    q_out, k_out = q.clone(), k.clone()
+    flaggems_vllm.apply_rotary_pos_emb(
+        q_out,
+        k_out,
+        cos,
+        sin,
+        position_ids,
+        rotary_interleaved=rotary_interleaved,
+        inplace=True,
+    )
+    utils.gems_assert_close(q_out, q_ref.squeeze(0).to(dtype), dtype)
+    utils.gems_assert_close(k_out, k_ref.squeeze(0).to(dtype), dtype)

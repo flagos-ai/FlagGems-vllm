@@ -14,6 +14,9 @@
 
 
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.build_flashinfer_mixed_sparse_indices import (
+    build_flashinfer_mixed_sparse_indices,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_fn import causal_conv1d_fn
 from flaggems_vllm.runtime.backend._ascend.ops.causal_conv1d_update import (
     causal_conv1d_update,
@@ -61,6 +64,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_weight_scale import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_inv_rope_int8_quant import (
     fused_inv_rope_int8_quant,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_key_concat_ds_mla_insert,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
@@ -97,6 +103,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score import (
 from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import (
     indexer_k_quant_and_cache,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.insert_context_kv import (
+    insert_context_kv,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.kda_gate_cumsum import (
     kda_gate_cumsum_triton,
 )
@@ -128,11 +137,15 @@ from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import 
     per_token_group_quant_fp8,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import persistent_topk
+from flaggems_vllm.runtime.backend._ascend.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatter_
 from flaggems_vllm.runtime.backend._ascend.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.quantize_and_insert_k_cache import (
+    quantize_and_insert_k_cache,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.rejection_sampler import rejection_sample
 from flaggems_vllm.runtime.backend._ascend.ops.reshape_and_cache_flash import (
@@ -184,6 +197,7 @@ __all__ = [
     "apply_rotary_pos_emb",
     "apply_trace_tokens",
     "build_compressor_metadata",
+    "build_flashinfer_mixed_sparse_indices",
     "causal_conv1d_fn",
     "causal_conv1d_update",
     "chunk_gated_delta_rule_fwd",
@@ -204,6 +218,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
+    "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_q",
     "fused_q_kv_rmsnorm",
@@ -220,6 +235,7 @@ __all__ = [
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",
     "inplace_fused_experts",
+    "insert_context_kv",
     "kda_gate_cumsum_triton",
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
@@ -234,9 +250,11 @@ __all__ = [
     "paged_scatter_triton",
     "per_token_group_quant_fp8",
     "persistent_topk",
+    "ple_conv",
     "ple_state_scatter_",
     "prepare_compressor_workspace",
     "quant_lightning_indexer",
+    "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_compress_norm_mrope_store_groups",
     "qwen4_hc_inject_combine",
