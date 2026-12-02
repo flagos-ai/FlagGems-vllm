@@ -285,7 +285,9 @@ def triton_flash_mla_sparse_fwd(
             kv_offsets = kv_ids * stride_kvn
             kv_ptr = kv_base + kv_offsets[:, None] + offs_d[None, :]
             kv_blk0 = (
-                tl.load(kv_ptr, cache_modifier=".cg").to(tl.bfloat16, bitcast=True).trans()
+                tl.load(kv_ptr, cache_modifier=".cg")
+                .to(tl.bfloat16, bitcast=True)
+                .trans()
             )
             kv_blk1 = (
                 tl.load(kv_ptr + BDP, cache_modifier=".cg")

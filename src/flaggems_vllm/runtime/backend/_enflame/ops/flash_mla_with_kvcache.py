@@ -767,9 +767,7 @@ def _gcu_model1_unpack(
     exponent = (bits >> 3) & 15
     mantissa = bits & 7
     normal = (((exponent + 120) << 23) | (mantissa << 20)).to(tl.float32, bitcast=True)
-    magnitude = tl.where(
-        exponent == 0, mantissa.to(tl.float32) * (1.0 / 512.0), normal
-    )
+    magnitude = tl.where(exponent == 0, mantissa.to(tl.float32) * (1.0 / 512.0), normal)
     nope = tl.where(bits >= 128, -magnitude, magnitude)
     nope = tl.where((bits & 127) == 127, float("nan"), nope)
     nope = (nope * scale).to(tl.bfloat16).to(tl.uint16, bitcast=True)
