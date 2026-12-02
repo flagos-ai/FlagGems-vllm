@@ -2547,3 +2547,46 @@ fused_sigmoid_gating_delta_rule_update_wide:
       BV: 8
     num_warps: 1
     num_stages: 2
+
+# Offline-selected launch policies for fused_recurrent_kda_fwd (no online state replay).
+fused_recurrent_kda_fwd_tiny_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_small_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_preact_1tok_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_fwd_tiny_half:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_mid_half:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1

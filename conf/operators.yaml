@@ -1321,6 +1321,21 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: fused_recurrent_kda_fwd
+  description: |
+    Kimi-K3 / KimiLinear recurrent KDA forward with optional in-kernel bounded or
+    softplus gate activation, beta sigmoid, QK L2 normalization, and speculative
+    state-slot tables in [pool, H, V, K] layout.
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.third_party.kda.fused_recurrent.fused_recurrent_kda_fwd
+  labels:
+  - fused
+  - FLA
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
 - id: fused_sigmoid_gating_delta_rule_update
   description: |
     Fused sigmoid-gating recurrent delta-rule update (GDN and KDA) with
