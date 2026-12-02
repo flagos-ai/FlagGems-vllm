@@ -38,6 +38,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
 from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     fused_kimi_k3_mla_key_concat_ds_mla_insert,
 )
@@ -126,6 +127,7 @@ __all__ = [
     "fused_add_rms_norm",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kda_gate",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_mla_kv_concat",
     "fused_norm_rope",

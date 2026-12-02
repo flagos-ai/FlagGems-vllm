@@ -1129,3 +1129,15 @@ fused_mla_kv_concat:
     - [42, 128, 64, 0, 0]
     - [42, 128, 64, 1, 0]
   shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"
+
+fused_kda_gate:
+  shape_desc: "tokens, heads, head_dim"
+  shapes:
+    - [1, 16, 128]
+    - [2, 16, 128]
+    - [128, 16, 128]
+    - [129, 16, 128]
+    - [257, 16, 128]
+    - [1024, 16, 128]
+    - [1025, 16, 128]
+    - [2048, 16, 128]
