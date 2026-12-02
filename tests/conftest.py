@@ -140,6 +140,12 @@ def pytest_configure(config):
     global QUICK_MODE
     global FIRST_PARAMETER_ONLY
 
+    # Register op_timeout marker for per-operator timeout control
+    config.addinivalue_line(
+        "markers",
+        "op_timeout(seconds): specify timeout in seconds for this operator test",
+    )
+
     REGISTERED_MARKS = {
         marker.split(":")[0].strip() for marker in config.getini("markers")
     }

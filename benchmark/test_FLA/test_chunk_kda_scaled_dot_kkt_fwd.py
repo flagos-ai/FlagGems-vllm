@@ -220,6 +220,9 @@ def test_chunk_kda_scaled_dot_kkt_fwd_perf():
             torch_op = None
         if torch_op is not None:
             torch_op = _adapt_native_op(torch_op)
+    elif gems.vendor_name == "thead":
+        # get_latency qualifies native per row and keeps Gems timing on a miss.
+        torch_op = _native_slot
     else:
         torch_op = workload.native()
     bench = ChunkKDAScaledDotKKTFwdBenchmark(
