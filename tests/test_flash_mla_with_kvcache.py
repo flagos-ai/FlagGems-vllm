@@ -186,11 +186,9 @@ def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
 
 pytestmark = [
     pytest.mark.flash_mla_with_kvcache,
-    pytest.mark.skipif(
-        not (VLLM_AVAILABLE and CUDA_AVAILABLE),
-        reason="vLLM FlashMLA and CUDA are required",
-    ),
+    pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA device required"),
 ]
+requires_vllm = pytest.mark.skipif(not VLLM_AVAILABLE, reason="vLLM FlashMLA required")
 
 
 # Twenty shapes per layout, taken from decode traces: GLM-5.2 runs V32 with 64
@@ -251,6 +249,7 @@ if cfg.QUICK_MODE:
 
 
 @pytest.mark.flash_mla_with_kvcache
+@requires_vllm
 @pytest.mark.parametrize("scale_fmt", [None, "ue8m0"])
 @pytest.mark.parametrize("batch,h_q,topk,page_block_size,num_pages", V32_SHAPES)
 def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, scale_fmt):
@@ -310,6 +309,7 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
 
 
 @pytest.mark.flash_mla_with_kvcache
+@requires_vllm
 @pytest.mark.parametrize(
     "batch,h_q,topk,extra_topk,extra_page_block_size", MODEL1_SHAPES
 )
@@ -388,6 +388,35 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
     check_close(triton_lse, cuda_lse, "lse", cos_threshold=0.98)
 
 
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head BF16 decode")
+@pytest.mark.parametrize(
+    "batch", (2, 8, 12) if cfg.QUICK_MODE else (1, 2, 4, 8, 12, 16, *range(24, 129, 8))
+)
+def test_sparse_decode_v32_bf16(batch):
+    """Compare the registered PPU op with native FlashMLA on GLM decode shapes."""
+    from flaggems_vllm.runtime.backend._thead.ops import flash_mla_with_kvcache
+
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
+    assert triton_flash_mla is flash_mla_with_kvcache
+    torch.manual_seed(42)
+    # Captured GLM KV pool: 5667 pages, 64 tokens/page, one shared KV head.
+    q = torch.randn(batch, 1, 64, 576, device=DEVICE, dtype=torch.bfloat16).mul_(0.1)
+    kv = torch.randn(5667, 64, 1, 576, device=DEVICE, dtype=torch.bfloat16).mul_(0.1)
+    indices = torch.randint(
+        5667 * 64, (batch, 1, 2048), device=DEVICE, dtype=torch.int32
+    )
+    kwargs = dict(
+        indices=indices, is_fp8_kvcache=False, causal=False, softmax_scale=0.0625
+    )
+    ref_out, ref_lse = native.flash_mla_with_kvcache(
+        q, kv, None, None, 512, native.get_mla_metadata()[0], **kwargs
+    )
+    out, lse = _run_triton(q, kv, None, None, 512, **kwargs)
+    torch.testing.assert_close(out, ref_out, atol=1e-4, rtol=0.016)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-6, rtol=8.01 / 65536)
+
+
+@requires_vllm
 def test_dense_decode_seq_q1():
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
     print("\n=== test_dense_decode_seq_q1 ===")
@@ -425,6 +454,7 @@ def test_dense_decode_seq_q1():
     check_close(triton_lse, cuda_lse, "lse")
 
 
+@requires_vllm
 def test_error_v32_rejects_topk_length():
     q = torch.randn(1, 1, 64, 576, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = generate_v32_fp8_kv_cache(4, 64)
@@ -446,6 +476,7 @@ def test_error_v32_rejects_topk_length():
         )
 
 
+@requires_vllm
 def test_error_model1_extra_cache_requires_extra_indices():
     q = torch.randn(1, 1, 64, 512, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = generate_model1_fp8_kv_cache(4, 64)
@@ -467,6 +498,7 @@ def test_error_model1_extra_cache_requires_extra_indices():
         )
 
 
+@requires_vllm
 def test_error_dense_rejects_sparse_only_args():
     q = torch.randn(1, 1, 64, 576, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = torch.randn(4, 64, 1, 576, dtype=torch.bfloat16, device=DEVICE)
@@ -517,6 +549,7 @@ def _sched_meta(**overrides):
         ({"topk": 128}, "sched_meta.config.topk"),
     ],
 )
+@requires_vllm
 def test_error_sched_meta_reuse_mismatch(overrides, message):
     q = torch.empty(1, 1, 64, 512, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = torch.empty(4, 64, 1, 584, dtype=torch.uint8, device=DEVICE)
