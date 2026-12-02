@@ -517,3 +517,107 @@ lora_expand_wide_gemv:
   - META: {BLOCK_M: 1, BLOCK_N: 512}
     num_warps: 4
     num_stages: 1
+build_flashinfer_mixed_sparse_indices_persistent_1m:
+  - META: {BLOCK_M: 4, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_swa:
+  - META: {BLOCK_M: 16, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_large_prefill:
+  - META: {BLOCK_M: 8, BLOCK_K: 512}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_mixed_prefill:
+  - META: {BLOCK_M: 16, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_default:
+  - META: {BLOCK_M: 8, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_fallback_1d:
+  - META: {TOPK_BLOCK_SIZE: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_fallback_2d:
+  - META: {BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+mamba2_conv:
+  - META: {BLOCK_T: 16, BLOCK_D: 128}
+    num_stages: 1
+
+mamba2_conv_cache_update:
+  - META: {BLOCK_D: 64}
+    num_stages: 1
+
+mamba2_conv_update:
+  - META: {BLOCK_D: 128}
+    num_stages: 1
+
+mamba2_decode:
+  - META: {BLOCK_P: 16}
+    num_stages: 1
+
+mamba2_decode_reduce:
+  - META: {BLOCK: 32, BLOCK_SPLITS: 32}
+    num_stages: 1
+
+mamba2_bmm_chunk_fwd:
+  - META: {BLOCK_SIZE_M: 64, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 32}
+    num_stages: 1
+
+mamba2_chunk_cumsum_fwd:
+  - META: {BLOCK_SIZE_H: 1}
+    num_stages: 1
+
+mamba2_chunk_state_fwd:
+  - META: {BLOCK_SIZE_M: 64, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 32}
+    num_stages: 1
+
+mamba2_state_passing_fwd:
+  - META: {BLOCK_SIZE: 512}
+    num_stages: 1
+
+mamba2_tiled_chunk_scan:
+  - META: {BLOCK_T: 32, BLOCK_P: 64, BLOCK_N: 32, BLOCK_K: 32}
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_tiny:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_mid:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_wide:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_tiny:
+  - META: {BV: 32}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_mid:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide:
+  - META: {BV: 128}
+    num_warps: 1
+    num_stages: 1

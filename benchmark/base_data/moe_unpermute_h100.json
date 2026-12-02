@@ -1,0 +1,2933 @@
+{
+ "_environment": {
+  "hardware": {
+   "gpu": {
+    "name": "NVIDIA H100 80GB HBM3",
+    "total_memory_bytes": 84942979072,
+    "total_memory_gib": 79.11,
+    "compute_capability": "9.0",
+    "multiprocessor_count": 132,
+    "driver_version": "535.161.08"
+   },
+   "cpu_model": "Intel(R) Xeon(R) Platinum 8468",
+   "cpu_architecture": "x86_64",
+   "cpu_socket_count": 2,
+   "physical_cpu_core_count": 96,
+   "logical_cpu_count": 192,
+   "cpu_threads_per_core": 2,
+   "numa_node_count": 2,
+   "process_cpu_affinity_count": 192,
+   "hypervisor_vendor": null
+  },
+  "software": {
+   "os": "Linux",
+   "os_release": "5.15.0-105-generic",
+   "machine": "x86_64",
+   "python": "3.12.13",
+   "packages": {
+    "torch": "2.13.0",
+    "triton": "3.7.1",
+    "vllm": "0.32.0",
+    "sglang": null
+   },
+   "torch_cuda_version": "13.0",
+   "nvcc_version": null,
+   "ncu_version": "NVIDIA (R) Nsight Compute Command Line Profiler\nCopyright (c) 2018-2026 NVIDIA Corporation\nVersion 2026.3.1.0 (build 38829034) (public-release)"
+  },
+  "environment_variables": {
+   "CUDA_DEVICE_ORDER": null
+  },
+  "reference_chip": "H100"
+ },
+ "_scaling_factors": {
+  "reference_chip": "H100",
+  "source_specs": "hardware_specs.json",
+  "chips": [
+   {
+    "vendor": "nvidia",
+    "chip": "H800",
+    "measured": {
+     "bandwidth_gbps": 1.0,
+     "tensor": {
+      "bf16": 1.0,
+      "fp16": 0.95861,
+      "fp32": 1.0,
+      "tf32": 1.037078,
+      "int8": 1.012001,
+      "fp64": 0.016979,
+      "fp8": 0.953978
+     },
+     "vector": {
+      "bf16": 1.00015,
+      "fp16": 1.00015,
+      "fp32": 1.007437,
+      "int8": 0.9997,
+      "fp64": 0.034124,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "nvidia",
+    "chip": "H100",
+    "measured": {
+     "bandwidth_gbps": 1.0,
+     "tensor": {
+      "bf16": 1.0,
+      "fp16": 1.0,
+      "fp32": 1.0,
+      "tf32": 1.0,
+      "int8": 1.0,
+      "fp64": 1.0,
+      "fp8": 1.0
+     },
+     "vector": {
+      "bf16": 1.0,
+      "fp16": 1.0,
+      "fp32": 1.0,
+      "int8": 1.0,
+      "fp64": 1.0,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "thead",
+    "chip": "PPU-ZW810E",
+    "measured": {
+     "bandwidth_gbps": 0.66226,
+     "tensor": {
+      "bf16": 0.133197,
+      "fp16": 0.136763,
+      "fp32": 0.561111,
+      "tf32": 0.124446,
+      "int8": 0.114325,
+      "fp64": 0.112063,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.818645,
+      "fp16": 0.829287,
+      "fp32": 0.420094,
+      "int8": 0.198592,
+      "fp64": 0.208645,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "enflame",
+    "chip": "S60",
+    "measured": {
+     "bandwidth_gbps": 0.150341,
+     "tensor": {
+      "bf16": 0.135387,
+      "fp16": 0.138772,
+      "fp32": 0.672634,
+      "tf32": null,
+      "int8": 0.136002,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.026229,
+      "fp16": 0.026229,
+      "fp32": 0.029747,
+      "int8": 0.013334,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "ascend",
+    "chip": "Ascend910B4",
+    "measured": {
+     "bandwidth_gbps": 0.389412,
+     "tensor": {
+      "bf16": 0.035172,
+      "fp16": 0.035917,
+      "fp32": 0.416872,
+      "tf32": null,
+      "int8": 0.035266,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.02488,
+      "fp16": 0.031175,
+      "fp32": 0.025194,
+      "int8": 0.004719,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "metax",
+    "chip": "C550",
+    "measured": {
+     "bandwidth_gbps": 0.472539,
+     "tensor": {
+      "bf16": 0.285784,
+      "fp16": 0.285786,
+      "fp32": 0.816461,
+      "tf32": 0.275671,
+      "int8": 0.294509,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.041667,
+      "fp16": 0.136091,
+      "fp32": 0.546062,
+      "int8": 0.06802,
+      "fp64": 0.073448,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "kunlunxin",
+    "chip": "P800",
+    "measured": {
+     "bandwidth_gbps": 0.206687,
+     "tensor": {
+      "bf16": 0.032282,
+      "fp16": 0.033095,
+      "fp32": null,
+      "tf32": 0.064397,
+      "int8": null,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.017536,
+      "fp16": 0.036571,
+      "fp32": 0.038549,
+      "int8": 0.000899,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "mthreads",
+    "chip": "MTT-S5000",
+    "measured": {
+     "bandwidth_gbps": 0.42387,
+     "tensor": {
+      "bf16": 0.46863,
+      "fp16": 0.479161,
+      "fp32": 0.585391,
+      "tf32": 0.46622,
+      "int8": 0.469014,
+      "fp64": 0.229787,
+      "fp8": 0.481298
+     },
+     "vector": {
+      "bf16": 0.285072,
+      "fp16": 0.284922,
+      "fp32": 0.257247,
+      "int8": 0.094988,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "hygon",
+    "chip": "BW1000",
+    "measured": {
+     "bandwidth_gbps": 0.473529,
+     "tensor": {
+      "bf16": 0.494279,
+      "fp16": 0.504655,
+      "fp32": 1.253704,
+      "tf32": 0.492998,
+      "int8": 0.496474,
+      "fp64": 0.492561,
+      "fp8": 0.256008
+     },
+     "vector": {
+      "bf16": 0.110012,
+      "fp16": 0.454736,
+      "fp32": 0.230536,
+      "int8": 0.114091,
+      "fp64": 0.492038,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "iluvatar",
+    "chip": "BI-V150",
+    "measured": {
+     "bandwidth_gbps": 0.356378,
+     "tensor": {
+      "bf16": 0.220302,
+      "fp16": 0.224962,
+      "fp32": 0.940123,
+      "tf32": null,
+      "int8": 0.395769,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.461331,
+      "fp16": 0.469424,
+      "fp32": 0.232509,
+      "int8": 0.119859,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   }
+  ]
+ },
+ "moe_unpermute": {
+  "label": {
+   "vllm": "0.32.0"
+  },
+  "native_api": "ops.moe_unpermute",
+  "collection_source_sha256": {
+   "baseline/moe_unpermute.py": "d758030ba15cfea7edbb26f700db93ad6e8b900482e5b166aa55fa022686ef3c",
+   "benchmark/test_moe_unpermute.py": "5cc6cd6d3b07c8f56bcee61e4d7ae7660ac22b02b97d463d15909f96c3ff7ba4",
+   "tests/test_moe_unpermute.py": "f8db58f40a01e4e20459c1f7dad7638bd78806fc7d53471ef06b54118c42e946",
+   "tools/collect_baseline_nvidia.py": "7001c4e1c35f81494307f5d254676eea0babdbc62c3ade136a1da44134584b9b",
+   "benchmark/core_shapes.yaml": "9d1378a114f9da79f65ce958784d4982dd5e9259df226cab43fde6c7afba2eb4",
+   "src/flaggems_vllm/ops/moe_unpermute.py": "c8a07081e21892e4dfafd6ff65b937e1d8e7d5242a6dd17c208e981f5a3f675b"
+  },
+  "collection_environment": {
+   "hardware": {
+    "gpu": {
+     "name": "NVIDIA H100 80GB HBM3",
+     "compute_capability": "9.0",
+     "driver_version": "535.161.08"
+    }
+   },
+   "software": {
+    "python": "3.12.13",
+    "packages": {
+     "torch": "2.13.0",
+     "triton": "3.7.1",
+     "vllm": "0.32.0",
+     "sglang": null
+    },
+    "torch_cuda_version": "13.0"
+   },
+   "run": {
+    "reference_chip": "H100"
+   }
+  },
+  "shapes": {
+   "n33_h7168_k8_ep1": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "n33_h7168_k8_ep1",
+      "suite": "core-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         33,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         264,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         33,
+         8
+        ],
+        "stride": [
+         8,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         264
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": null
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         33,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 33,
+       "H": 7168,
+       "K": 8,
+       "E": 16,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      }
+     },
+     "T_us": 15.851520169526339,
+     "latency_ms": 0.01585152016952634,
+     "F_cuda": 3843840.0,
+     "F_tensor": 0.0,
+     "B_mem": 3792896.0,
+     "U_cuda": 1.068876,
+     "U_tensor": 0.011886,
+     "U_mem": 6.100936,
+     "U_bottle_neck": 6.100936,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 0>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 3843840.0,
+       "F_tensor": 0.0,
+       "B_mem": 3792896.0,
+       "U_cuda": 1.068876,
+       "U_tensor": 0.011886,
+       "U_mem": 6.100936,
+       "T_us": 15.776000916957855,
+       "ncu_time_us": 18.592
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.018591999999999997
+    },
+    "torch.float32": {
+     "config": {
+      "baseline_key": "n33_h7168_k8_ep1",
+      "suite": "core-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         33,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         264,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "topk_weights": {
+        "shape": [
+         33,
+         8
+        ],
+        "stride": [
+         8,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         264
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": null
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         33,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float32"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 33,
+       "H": 7168,
+       "K": 8,
+       "E": 16,
+       "EP": 1
+      },
+      "dtype": "torch.float32",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      }
+     },
+     "T_us": 19.764480106532574,
+     "latency_ms": 0.019764480106532575,
+     "F_cuda": 3902976.0,
+     "F_tensor": 0.0,
+     "B_mem": 7578112.0,
+     "U_cuda": 0.694738,
+     "U_tensor": 0.015662,
+     "U_mem": 8.029359,
+     "U_bottle_neck": 8.029359,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<float, float, 0>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 3902976.0,
+       "F_tensor": 0.0,
+       "B_mem": 7578112.0,
+       "U_cuda": 0.694738,
+       "U_tensor": 0.015662,
+       "U_mem": 8.029359,
+       "T_us": 19.328000023961067,
+       "ncu_time_us": 28.192
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.028192000000000002
+    }
+   },
+   "n5000_h7168_k8_ep1": {
+    "torch.float16": {
+     "config": {
+      "baseline_key": "n5000_h7168_k8_ep1",
+      "suite": "core-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         40000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float16"
+       },
+       "topk_weights": {
+        "shape": [
+         5000,
+         8
+        ],
+        "stride": [
+         8,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         40000
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": null
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 5000,
+       "H": 7168,
+       "K": 8,
+       "E": 16,
+       "EP": 1
+      },
+      "dtype": "torch.float16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      }
+     },
+     "T_us": 228.21375966072083,
+     "latency_ms": 0.22821375966072083,
+     "F_cuda": 869120000.0,
+     "F_tensor": 0.0,
+     "B_mem": 642553600.0,
+     "U_cuda": 14.365052,
+     "U_tensor": 0.15848,
+     "U_mem": 88.845905,
+     "U_bottle_neck": 88.845905,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__half, __half, 0>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 869120000.0,
+       "F_tensor": 0.0,
+       "B_mem": 642553600.0,
+       "U_cuda": 14.365052,
+       "U_tensor": 0.15848,
+       "U_mem": 88.845905,
+       "T_us": 227.64800488948822,
+       "ncu_time_us": 215.808
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.215808
+    },
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "n5000_h7168_k8_ep1",
+      "suite": "core-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         40000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         5000,
+         8
+        ],
+        "stride": [
+         8,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         40000
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": null
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 5000,
+       "H": 7168,
+       "K": 8,
+       "E": 16,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      }
+     },
+     "T_us": 228.54848086833954,
+     "latency_ms": 0.22854848086833954,
+     "F_cuda": 582400000.0,
+     "F_tensor": 0.0,
+     "B_mem": 642372864.0,
+     "U_cuda": 14.229381,
+     "U_tensor": 0.15823,
+     "U_mem": 88.924158,
+     "U_bottle_neck": 88.924158,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 0>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 582400000.0,
+       "F_tensor": 0.0,
+       "B_mem": 642372864.0,
+       "U_cuda": 14.229381,
+       "U_tensor": 0.15823,
+       "U_mem": 88.924158,
+       "T_us": 227.9359996318817,
+       "ncu_time_us": 215.52
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.21552000000000002
+    },
+    "torch.float32": {
+     "config": {
+      "baseline_key": "n5000_h7168_k8_ep1",
+      "suite": "core-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         40000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "topk_weights": {
+        "shape": [
+         5000,
+         8
+        ],
+        "stride": [
+         8,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         40000
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": null
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float32"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 5000,
+       "H": 7168,
+       "K": 8,
+       "E": 16,
+       "EP": 1
+      },
+      "dtype": "torch.float32",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      }
+     },
+     "T_us": 436.75584077835083,
+     "latency_ms": 0.43675584077835083,
+     "F_cuda": 591360000.0,
+     "F_tensor": 0.0,
+     "B_mem": 1287532000.0,
+     "U_cuda": 7.040643,
+     "U_tensor": 0.158726,
+     "U_mem": 90.418219,
+     "U_bottle_neck": 90.418219,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<float, float, 0>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 591360000.0,
+       "F_tensor": 0.0,
+       "B_mem": 1287532000.0,
+       "U_cuda": 7.040643,
+       "U_tensor": 0.158726,
+       "U_mem": 90.418219,
+       "T_us": 436.7679953575134,
+       "ncu_time_us": 424.8
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.4248
+    },
+    "torch.float8_e4m3fn": {
+     "config": {
+      "baseline_key": "n5000_h7168_k8_ep1",
+      "suite": "core-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float8_e4m3fn"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         40000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float8_e4m3fn"
+       },
+       "topk_weights": {
+        "shape": [
+         5000,
+         8
+        ],
+        "stride": [
+         8,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         40000
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": null
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float8_e4m3fn"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 5000,
+       "H": 7168,
+       "K": 8,
+       "E": 16,
+       "EP": 1
+      },
+      "dtype": "torch.float8_e4m3fn",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      }
+     },
+     "T_us": 129.53087985515594,
+     "latency_ms": 0.12953087985515593,
+     "F_cuda": 860160000.0,
+     "F_tensor": 0.0,
+     "B_mem": 320058880.0,
+     "U_cuda": 26.156322,
+     "U_tensor": 0.0,
+     "U_mem": 76.76226,
+     "U_bottle_neck": 76.76226,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_fp8_e4m3, __nv_fp8_e4m3, 0>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 860160000.0,
+       "F_tensor": 0.0,
+       "B_mem": 320058880.0,
+       "U_cuda": 26.156322,
+       "U_tensor": 0.0,
+       "U_mem": 76.76226,
+       "T_us": 129.7920048236847,
+       "ncu_time_us": 124.384
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.124384
+    },
+    "torch.float8_e5m2": {
+     "config": {
+      "baseline_key": "n5000_h7168_k8_ep1",
+      "suite": "core-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float8_e5m2"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         40000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float8_e5m2"
+       },
+       "topk_weights": {
+        "shape": [
+         5000,
+         8
+        ],
+        "stride": [
+         8,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         40000
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": null
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         5000,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.float8_e5m2"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 5000,
+       "H": 7168,
+       "K": 8,
+       "E": 16,
+       "EP": 1
+      },
+      "dtype": "torch.float8_e5m2",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      }
+     },
+     "T_us": 129.42208051681519,
+     "latency_ms": 0.1294220805168152,
+     "F_cuda": 860160000.0,
+     "F_tensor": 0.0,
+     "B_mem": 319992320.0,
+     "U_cuda": 26.207297,
+     "U_tensor": 0.0,
+     "U_mem": 77.151784,
+     "U_bottle_neck": 77.151784,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_fp8_e5m2, __nv_fp8_e5m2, 0>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 860160000.0,
+       "F_tensor": 0.0,
+       "B_mem": 319992320.0,
+       "U_cuda": 26.207297,
+       "U_tensor": 0.0,
+       "U_mem": 77.151784,
+       "T_us": 129.7599971294403,
+       "ncu_time_us": 123.776
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.123776
+    }
+   },
+   "n1024_h4096_k1_ep1": {
+    "torch.float32": {
+     "config": {
+      "baseline_key": "n1024_h4096_k1_ep1",
+      "suite": "core-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         1024,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         1024,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "topk_weights": {
+        "shape": [
+         1024,
+         1
+        ],
+        "stride": [
+         1,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         1024
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": null
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         1024,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.float32"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 1024,
+       "H": 4096,
+       "K": 1,
+       "E": 16,
+       "EP": 1
+      },
+      "dtype": "torch.float32",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      }
+     },
+     "T_us": 18.476160019636154,
+     "latency_ms": 0.018476160019636156,
+     "F_cuda": 10485760.0,
+     "F_tensor": 0.0,
+     "B_mem": 18211072.0,
+     "U_cuda": 5.343644,
+     "U_tensor": 0.657679,
+     "U_mem": 45.183562,
+     "U_bottle_neck": 45.183562,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<float, float, 0>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 10485760.0,
+       "F_tensor": 0.0,
+       "B_mem": 18211072.0,
+       "U_cuda": 5.343644,
+       "U_tensor": 0.657679,
+       "U_mem": 45.183562,
+       "T_us": 18.0479995906353,
+       "ncu_time_us": 12.064
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.012064
+    }
+   },
+   "vllm032-auto-n1536-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-auto-n1536-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         1536,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         3072,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         1536,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         3072
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         1536,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 1536,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "auto",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": false,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 21.33119996637106,
+     "latency_ms": 0.021331199966371058,
+     "F_cuda": 26738688.0,
+     "F_tensor": 0.0,
+     "B_mem": 27397120.0,
+     "U_cuda": 11.680994,
+     "U_tensor": 0.413486,
+     "U_mem": 56.848122,
+     "U_bottle_neck": 56.848122,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 26738688.0,
+       "F_tensor": 0.0,
+       "B_mem": 27397120.0,
+       "U_cuda": 11.680994,
+       "U_tensor": 0.413486,
+       "U_mem": 56.848122,
+       "T_us": 20.959999412298203,
+       "ncu_time_us": 14.432
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.014432
+    }
+   },
+   "vllm032-auto-n2048-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-auto-n2048-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         2048,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         4096,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         2048,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         4096
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         2048,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 2048,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "auto",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": false,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 25.646080039441586,
+     "latency_ms": 0.025646080039441587,
+     "F_cuda": 35651584.0,
+     "F_tensor": 0.0,
+     "B_mem": 38211328.0,
+     "U_cuda": 12.639807,
+     "U_tensor": 0.447427,
+     "U_mem": 64.275441,
+     "U_bottle_neck": 64.275441,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 35651584.0,
+       "F_tensor": 0.0,
+       "B_mem": 38211328.0,
+       "U_cuda": 12.639807,
+       "U_tensor": 0.447427,
+       "U_mem": 64.275441,
+       "T_us": 25.312000885605812,
+       "ncu_time_us": 17.76
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.01776
+    }
+   },
+   "vllm032-auto-n3072-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-auto-n3072-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         3072,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         6144,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         3072,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         6144
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         3072,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 3072,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "auto",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": false,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 35.577599704265594,
+     "latency_ms": 0.03557759970426559,
+     "F_cuda": 53477376.0,
+     "F_tensor": 0.0,
+     "B_mem": 62365952.0,
+     "U_cuda": 13.240238,
+     "U_tensor": 0.468681,
+     "U_mem": 73.491951,
+     "U_bottle_neck": 73.491951,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 53477376.0,
+       "F_tensor": 0.0,
+       "B_mem": 62365952.0,
+       "U_cuda": 13.240238,
+       "U_tensor": 0.468681,
+       "U_mem": 73.491951,
+       "T_us": 35.10399907827377,
+       "ncu_time_us": 25.344
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.025344000000000002
+    }
+   },
+   "vllm032-auto-n4096-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-auto-n4096-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         4096,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         8192,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         4096,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         8192
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         4096,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 4096,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "auto",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": false,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 45.26975974440575,
+     "latency_ms": 0.045269759744405745,
+     "F_cuda": 71303168.0,
+     "F_tensor": 0.0,
+     "B_mem": 87407872.0,
+     "U_cuda": 13.349616,
+     "U_tensor": 0.472553,
+     "U_mem": 78.096295,
+     "U_bottle_neck": 78.096295,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 71303168.0,
+       "F_tensor": 0.0,
+       "B_mem": 87407872.0,
+       "U_cuda": 13.349616,
+       "U_tensor": 0.472553,
+       "U_mem": 78.096295,
+       "T_us": 44.60800066590309,
+       "ncu_time_us": 33.44
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.03344
+    }
+   },
+   "vllm032-fp8_w8a8-n1536-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-fp8_w8a8-n1536-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         1536,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         3072,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         1536,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         3072
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         1536,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 1536,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "fp8_w8a8",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": true,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 21.06175996363163,
+     "latency_ms": 0.02106175996363163,
+     "F_cuda": 26738688.0,
+     "F_tensor": 0.0,
+     "B_mem": 27396864.0,
+     "U_cuda": 11.674009,
+     "U_tensor": 0.413239,
+     "U_mem": 56.876594,
+     "U_bottle_neck": 56.876594,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 26738688.0,
+       "F_tensor": 0.0,
+       "B_mem": 27396864.0,
+       "U_cuda": 11.674009,
+       "U_tensor": 0.413239,
+       "U_mem": 56.876594,
+       "T_us": 20.67199908196926,
+       "ncu_time_us": 14.432
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.014432
+    }
+   },
+   "vllm032-fp8_w8a8-n2048-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-fp8_w8a8-n2048-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         2048,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         4096,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         2048,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         4096
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         2048,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 2048,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "fp8_w8a8",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": true,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 25.85664004087448,
+     "latency_ms": 0.02585664004087448,
+     "F_cuda": 35651584.0,
+     "F_tensor": 0.0,
+     "B_mem": 38353152.0,
+     "U_cuda": 12.727563,
+     "U_tensor": 0.450533,
+     "U_mem": 65.110649,
+     "U_bottle_neck": 65.110649,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 35651584.0,
+       "F_tensor": 0.0,
+       "B_mem": 38353152.0,
+       "U_cuda": 12.727563,
+       "U_tensor": 0.450533,
+       "U_mem": 65.110649,
+       "T_us": 25.21600015461445,
+       "ncu_time_us": 17.6
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.0176
+    }
+   },
+   "vllm032-fp8_w8a8-n3072-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-fp8_w8a8-n3072-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         3072,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         6144,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         3072,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         6144
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         3072,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 3072,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "fp8_w8a8",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": true,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 35.87903991341591,
+     "latency_ms": 0.03587903991341591,
+     "F_cuda": 53477376.0,
+     "F_tensor": 0.0,
+     "B_mem": 62393088.0,
+     "U_cuda": 13.206318,
+     "U_tensor": 0.46748,
+     "U_mem": 73.375181,
+     "U_bottle_neck": 73.375181,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 53477376.0,
+       "F_tensor": 0.0,
+       "B_mem": 62393088.0,
+       "U_cuda": 13.206318,
+       "U_tensor": 0.46748,
+       "U_mem": 73.375181,
+       "T_us": 35.19999980926514,
+       "ncu_time_us": 25.408
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.025408
+    }
+   },
+   "vllm032-fp8_w8a8-n4096-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-fp8_w8a8-n4096-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         4096,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         8192,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         4096,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         8192
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         4096,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 4096,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "fp8_w8a8",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": true,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 45.29088005423546,
+     "latency_ms": 0.045290880054235455,
+     "F_cuda": 71303168.0,
+     "F_tensor": 0.0,
+     "B_mem": 87160320.0,
+     "U_cuda": 13.286836,
+     "U_tensor": 0.47033,
+     "U_mem": 77.548743,
+     "U_bottle_neck": 77.548743,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 71303168.0,
+       "F_tensor": 0.0,
+       "B_mem": 87160320.0,
+       "U_cuda": 13.286836,
+       "U_tensor": 0.47033,
+       "U_mem": 77.548743,
+       "T_us": 44.704001396894455,
+       "ncu_time_us": 33.568
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.033568
+    }
+   },
+   "vllm032-int8_w8a16-n1536-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-int8_w8a16-n1536-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         1536,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         3072,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         1536,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         3072
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         1536,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 1536,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "int8_w8a16",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": false,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 21.237760074436665,
+     "latency_ms": 0.021237760074436663,
+     "F_cuda": 26738688.0,
+     "F_tensor": 0.0,
+     "B_mem": 27449344.0,
+     "U_cuda": 11.686405,
+     "U_tensor": 0.413678,
+     "U_mem": 56.927455,
+     "U_bottle_neck": 56.927455,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 26738688.0,
+       "F_tensor": 0.0,
+       "B_mem": 27449344.0,
+       "U_cuda": 11.686405,
+       "U_tensor": 0.413678,
+       "U_mem": 56.927455,
+       "T_us": 20.8320003002882,
+       "ncu_time_us": 14.432
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.014432
+    }
+   },
+   "vllm032-int8_w8a16-n2048-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-int8_w8a16-n2048-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         2048,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         4096,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         2048,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         4096
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         2048,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 2048,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "int8_w8a16",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": false,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 25.759360045194626,
+     "latency_ms": 0.025759360045194624,
+     "F_cuda": 35651584.0,
+     "F_tensor": 0.0,
+     "B_mem": 38235392.0,
+     "U_cuda": 12.581337,
+     "U_tensor": 0.445357,
+     "U_mem": 64.627614,
+     "U_bottle_neck": 64.627614,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 35651584.0,
+       "F_tensor": 0.0,
+       "B_mem": 38235392.0,
+       "U_cuda": 12.581337,
+       "U_tensor": 0.445357,
+       "U_mem": 64.627614,
+       "T_us": 25.407999753952026,
+       "ncu_time_us": 17.728
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.017728
+    }
+   },
+   "vllm032-int8_w8a16-n3072-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-int8_w8a16-n3072-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         3072,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         6144,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         3072,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         6144
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         3072,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 3072,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "int8_w8a16",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": false,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 36.38271979987621,
+     "latency_ms": 0.036382719799876215,
+     "F_cuda": 53477376.0,
+     "F_tensor": 0.0,
+     "B_mem": 62453504.0,
+     "U_cuda": 13.147572,
+     "U_tensor": 0.465401,
+     "U_mem": 73.038118,
+     "U_bottle_neck": 73.038118,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 53477376.0,
+       "F_tensor": 0.0,
+       "B_mem": 62453504.0,
+       "U_cuda": 13.147572,
+       "U_tensor": 0.465401,
+       "U_mem": 73.038118,
+       "T_us": 34.94400158524513,
+       "ncu_time_us": 25.536
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.025536
+    }
+   },
+   "vllm032-int8_w8a16-n4096-h4096-e8-k2-dtypebfloat16-no-graph": {
+    "torch.bfloat16": {
+     "config": {
+      "baseline_key": "vllm032-int8_w8a16-n4096-h4096-e8-k2-dtypebfloat16-no-graph",
+      "suite": "vllm032-unpermute",
+      "inputs": {
+       "out": {
+        "shape": [
+         4096,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "permuted_hidden_states": {
+        "shape": [
+         8192,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       },
+       "topk_weights": {
+        "shape": [
+         4096,
+         2
+        ],
+        "stride": [
+         2,
+         1
+        ],
+        "dtype": "torch.float32"
+       },
+       "inv_permuted_idx": {
+        "shape": [
+         8192
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int32"
+       },
+       "expert_first_token_offset": {
+        "shape": [
+         9
+        ],
+        "stride": [
+         1
+        ],
+        "dtype": "torch.int64"
+       }
+      },
+      "outputs": {
+       "out": {
+        "shape": [
+         4096,
+         4096
+        ],
+        "stride": [
+         4096,
+         1
+        ],
+        "dtype": "torch.bfloat16"
+       }
+      },
+      "mutated_inputs": [
+       "out"
+      ],
+      "dims": {
+       "N": 4096,
+       "H": 4096,
+       "K": 2,
+       "E": 8,
+       "EP": 1
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous",
+      "seed": 0,
+      "api": "vllm.model_executor.layers.fused_moe.moe_permute_unpermute.moe_unpermute",
+      "vllm_version": "0.32.0",
+      "timing": {
+       "protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+       "cuda_graph": false,
+       "warmup_calls": 10,
+       "timed_calls": 50,
+       "aggregation": "mean",
+       "unit": "ms",
+       "output_allocation": "outside timing",
+       "reset": "outside CUDA Events"
+      },
+      "model": "Mixtral-8x7B",
+      "profile": "int8_w8a16",
+      "preparation": "native fused_topk -> native moe_permute with scratch -> cast(model dtype)",
+      "fp8_input": false,
+      "int8_note": "upstream int8_w8a16 does not alter unpermute input preparation"
+     },
+     "T_us": 45.15583984553814,
+     "latency_ms": 0.04515583984553814,
+     "F_cuda": 71303168.0,
+     "F_tensor": 0.0,
+     "B_mem": 87341824.0,
+     "U_cuda": 13.215691,
+     "U_tensor": 0.467812,
+     "U_mem": 77.732894,
+     "U_bottle_neck": 77.732894,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "void finalizeMoeRoutingKernel<__nv_bfloat16, __nv_bfloat16, 1>(const T1 *, T2 *, const float *, const int *, long, long, const long *)",
+       "F_cuda": 71303168.0,
+       "F_tensor": 0.0,
+       "B_mem": 87341824.0,
+       "U_cuda": 13.215691,
+       "U_tensor": 0.467812,
+       "U_mem": 77.732894,
+       "T_us": 44.60800066590309,
+       "ncu_time_us": 33.568
+      }
+     ],
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "status": "success",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean",
+     "ncu_kernel_latency_ms": 0.033568
+    }
+   }
+  }
+ },
+ "_note": "Native vLLM 0.32.0 H100 baseline from h100_native_baseline.json. latency_ms and T_us report the mean of 50 device Event samples after 10 warmup calls, with CUDA Graphs disabled. Bottleneck and per-kernel profiling data are from the archived Nsight Compute collection. Hardware scaling factors are relative to H100."
+}
