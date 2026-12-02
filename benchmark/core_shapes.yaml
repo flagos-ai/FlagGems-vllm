@@ -1007,3 +1007,16 @@ quantize_and_insert_k_cache:
     - [16384, 64, false]
     - [16384, 64, true]
   shape_desc: "num_tokens, block_size, random_slots; every seventh slot invalid"
+
+ple_gate_norm:
+  shape_desc: tokens,branches,hidden
+  shapes:
+    - [64, 4, 2560]
+    - [128, 4, 2560]
+    - [512, 4, 2560]
+    - [1000, 4, 2560]
+    - [2048, 4, 2560]
+    - [4096, 4, 2560]
+    - [5000, 4, 2560]
+    - [8191, 4, 2560]
+    - [8192, 4, 2560]

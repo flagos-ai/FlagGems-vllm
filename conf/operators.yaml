@@ -2509,6 +2509,20 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: ple_gate_norm
+  description: Fuses grouped RMS normalization and PLE gating for Qwen4Exp inference.
+    Returns the gated value and its grouped RMS-normalized result.
+  for:
+  - vllm.models.qwen4_exp.common.ops.ple.ple_gate
+  labels:
+  - fused
+  - vLLM
+  - Qwen4Exp
+  - NoCPU
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.3'
 - id: qsa_prepare
   description: 'Horizontally-fused Qwen4Exp QSA prepare: Gemma RMSNorm and MRoPE for
     the
