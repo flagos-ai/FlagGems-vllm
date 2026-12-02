@@ -32,11 +32,14 @@ host launches one pipeline that serves all of them):
               proposal round-trip, no merge.  Beats the sampled pipeline
               2-7x on narrow rows (measured); the last two rows read from
               a -inf-padded scratch (masked lanes still issue addresses).
-  segsort     launch-level route for medium rows (k == 512,
-              6144 < vocab <= 32768) in small batches (rows <= 64):
-              fixed-width (2048/4096) segment sorts + a two-level 4-way
-              exhaustion merge.  2 launches beat the 7-launch sampled
-              pipeline while the batch is latency-bound (probe).
+  segsort     launch-level route for medium rows: fixed-width
+              (2048/4096) segment sorts + a two-level 4-way exhaustion
+              merge.  At k == 512 it serves small batches (rows <= 64)
+              where two launches beat the 7-launch sampled pipeline.  At
+              k == 2048 it also serves throughput batches through 8192
+              columns: the sampled pipeline pays a full 4096-candidate
+              sort per row, while four segment sorts avoid that wider
+              final sort.
   fixup       sampled rows whose survivor count at the threshold lands
               outside [TOPK, CAP] (degenerate distributions).  Exact
               tie-fill / bit-descent reselection in one kernel; rare.
@@ -132,7 +135,19 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 CAP = 4096  # candidate capacity; sort_1d_pack UB budget ~20B/elem -> 80KB/192KB
 SCAN_BLOCK = 1024  # dense load/store tile width for the counting passes
-PACK_BLOCK = 2048  # wide tile for the pack kernel (fewer vector instructions)
+PACK_BLOCK = 2048  # default wide tile for the pack kernel
+PACK_BLOCK_LARGE = 8192
+PACK_BLOCK_WIDE = 16384
+FUSED_CHUNK = 4096
+FUSED_CHUNK_CAP = 128
+FUSED_CHUNK_NUM_WARPS = 16
+FUSED_CHUNK_NUM_STAGES = 2
+FUSED_SORT_NUM_WARPS = 16
+FUSED_SORT_NUM_STAGES = 3
+SORT_FINAL_NUM_WARPS = 32
+SORT_FINAL_NUM_STAGES = 2
+THRESHOLD_NUM_WARPS = 32
+THRESHOLD_NUM_STAGES = 2
 SUB = 64  # bit-pack subtile: one mask word pair per SUB elements
 MASK_BLK = tl.constexpr(8)  # padded mask layout for vreducev2
 # (gather_mask_custom_pattern): the subtile's word pair heads a 32B block
@@ -140,9 +155,9 @@ MASK_BLK = tl.constexpr(8)  # padded mask layout for vreducev2
 # (probe: poisoned pads never affect the result), so the pad words stay
 # uninitialized.
 SUBTILES_PER_BLOCK = SCAN_BLOCK // SUB  # mask word pairs per scan block
-COMPACT_SEG = 4096  # mask segment width consumed by one compact program
+COMPACT_SEG = 8192  # mask segment width consumed by one compact program
 DENSIFY_BLOCK = 1024  # copy tile for the stride1 != 1 densify pre-route
-SAMPLE_TILES = 4  # sampler: DMA tiles of SCAN_BLOCK elements per row
+SAMPLE_TILES = 1  # sampler: DMA tiles of SCAN_BLOCK elements per row
 SAMPLE_SORT_OUT = 512  # sampler sort output length: >= the +6-sigma
 # bracket rank used by the fixup path (thr_lo's clamp ceiling)
 SORT_TMP_MUL = 4  # sort_1d_pack workspace: 4 floats per sorted element
@@ -155,19 +170,32 @@ NEG_INF_BITS = tl.constexpr(-8388608)  # 0xFF800000: float("-inf") as int32
 ROWSORT_MAX_VOCAB = 6144  # UB budget: pow2 load buf + 4x sort workspace
 # (measured: 6144 compiles at ~172KB UB; 7000/8192 overflow the 192KB UB)
 ROWSORT_K = 512  # DeepSeek V4 sparse-attention k this route serves
+ROWSORT_PAD_BLOCK = 1024
+ROWSORT_SPECIAL_4096 = 1
+ROWSORT_SPECIAL_IMPL = 1
 # Program cap for the row-sort kernel (rows grid-stride past it): keeps the
 # grid near the vector cores once per-block dispatch outweighs one sort.
-ROWSORT_MAX_PROG = 512
+ROWSORT_MAX_PROG = 160
 
 # Seg-sort route (medium rows, small batches): fixed-width segment sorts
-# (2048-wide up to 8 segments; 4096-wide beyond that) + a two-level 4-way
-# exhaustion merge.  Latency-bound batches beat the 7-launch threshold
+# (2048-wide up to 8 segments; 4096-wide beyond that) + up to three 4-way
+# exhaustion merge stages.  Latency-bound batches beat the 7-launch threshold
 # pipeline here (2 launches); large batches stay on the threshold
 # pipeline, which has better per-row throughput at scale.
 SEGSORT_SEG = 2048  # segment sort width (sort_1d_pack sweet spot)
-SEGSORT_MAX_VOCAB = 32768  # 8 segments of 4096; merge caps at 2 levels
+SEGSORT_MAX_VOCAB = 32768  # 8 segments of 4096; merge caps at 3 stages
 SEGSORT_MAX_ROWS = 64  # latency-bound batches only; throughput crossover
+SEGSORT_PAD_BLOCK = 4096
+SEGSORT_PAD_NUM_WARPS = 32
+SEGSORT_PAD_NUM_STAGES = 2
+SEGSORT_SORT_NUM_WARPS = 32
+SEGSORT_SORT_NUM_STAGES = 2
+SEGSORT_MERGE_NUM_WARPS = 64
+SEGSORT_MERGE_NUM_STAGES = 2
 # vs the threshold pipeline sits around 32-64 rows (probe)
+SEGSORT_K2048 = 2048  # exact selector whose 4096-candidate final sort loses
+SEGSORT_K2048_MAX_VOCAB = 8192
+SEGSORT_K2048_MIN_ROWS = 128
 
 # Chunked route (top_k > CHUNK_K): per-round extraction cap.  One round
 # reliably emits at most CHUNK_K indices: the sampler targets 2x TOPK
@@ -175,11 +203,13 @@ SEGSORT_MAX_ROWS = 64  # latency-bound batches only; throughput crossover
 # headroom on both sides.
 CHUNK_K = 2048
 
-# Batches at or above this many rows launch the fixup/repack tail of the
-# threshold pipeline unconditionally (all of those kernels self-gate per
-# row on the route field).  Below it the host reads fixup_flag once and
-# skips those launches when no row needs fixing.
-FIXUP_NOSYNC_ROWS = 128
+# Very large batches launch the fixup/repack tail of the threshold pipeline
+# unconditionally (all of those kernels self-gate per row on the route
+# field).  Below it the host reads fixup_flag once and skips seven launches
+# when no row needs fixing.  The 8192-row benchmark saves ~0.27 ms with the
+# host check; the unconditional path only wins once the launch queue stall is
+# amortized over a substantially larger batch.
+FIXUP_NOSYNC_ROWS = 16384
 
 
 # ---------------------------------------------------------------------------
@@ -633,6 +663,165 @@ def _ascend_topk_pack_tail_kernel(
     )
     cnt = tl.sum(tl.reshape(sel_i32, (NSUB, 64)), axis=1)
     tl.store(cnt_ptr + sub_id, cnt)
+
+
+@triton.jit
+def _ascend_topk_fused_chunk_kernel(
+    logits_ptr,
+    row_starts,
+    row_ends,
+    stride0,
+    chunk_vals_ptr,
+    chunk_idx_ptr,
+    chunk_count_ptr,
+    totals_ptr,
+    TOPK: tl.constexpr,
+    PB: tl.constexpr,
+    CHUNK_CAP: tl.constexpr,
+    SUB: tl.constexpr,
+    C: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row_id = pid // C
+    cid = pid % C
+    row_start = tl.load(row_starts + row_id)
+    row_len = tl.load(row_ends + row_id) - row_start
+    if (row_len <= TOPK) | (cid * PB >= row_len):
+        tl.store(chunk_count_ptr + row_id * C + cid, 0)
+        return
+    thr = tl.load(totals_ptr + row_id * 8 + 4).to(tl.float32, bitcast=True)
+    base_ptr = logits_ptr + row_id * stride0 + row_start
+    lane = tl.arange(0, PB)
+    offs = cid * PB + lane
+    valid = offs < row_len
+    x = tl.load(base_ptr + offs, mask=valid, other=float("-inf"))
+    selected = (~(x < thr)).to(tl.int32)
+    nsub: tl.constexpr = PB // SUB
+    packed = _tree_pack32(tl.reshape(selected, (nsub * 2, 32)))
+    mask = _pad_mask_blk(tl.reshape(packed, (nsub, 2)))
+    src_buf = tle.dsa.to_buffer(x, space=tle.dsa.ascend.UB)
+    idx_buf = tle.dsa.to_buffer(lane.to(tl.int32), space=tle.dsa.ascend.UB)
+    mask_buf = tle.dsa.to_buffer(
+        mask.to(tl.uint32, bitcast=True), space=tle.dsa.ascend.UB
+    )
+    vals = tl.zeros([PB], dtype=tl.float32)
+    idxs = tl.zeros([PB], dtype=tl.int32)
+    rc1 = tl.zeros([1], dtype=tl.int64)
+    rc2 = tl.zeros([1], dtype=tl.int64)
+    vals, rc1 = tle.dsa.ascend.raw(
+        "gather_mask_custom_pattern",
+        tle.dsa.to_tensor(src_buf),
+        tle.dsa.to_tensor(mask_buf),
+        True,
+        SUB,
+        1,
+        nsub,
+        8,
+        1,
+        out=[vals, rc1],
+    )
+    idxs, rc2 = tle.dsa.ascend.raw(
+        "gather_mask_custom_pattern",
+        tle.dsa.to_tensor(idx_buf),
+        tle.dsa.to_tensor(mask_buf),
+        True,
+        SUB,
+        1,
+        nsub,
+        8,
+        1,
+        out=[idxs, rc2],
+    )
+    count = tl.sum(rc1.to(tl.int32), axis=0)
+    vals_buf = tle.dsa.to_buffer(vals, space=tle.dsa.ascend.UB)
+    idxs_buf = tle.dsa.to_buffer(idxs, space=tle.dsa.ascend.UB)
+    vals = tle.dsa.to_tensor(tle.dsa.subview(vals_buf, [0], [CHUNK_CAP], [1]))
+    idxs = tle.dsa.to_tensor(tle.dsa.subview(idxs_buf, [0], [CHUNK_CAP], [1]))
+    pl = tl.arange(0, CHUNK_CAP)
+    dst = (row_id * C + cid) * CHUNK_CAP
+    m = pl < count
+    out_vals = _nan_as_inf(vals)
+    out_idx = idxs + cid * PB
+    tl.store(chunk_vals_ptr + dst + pl, tl.where(m, out_vals, float("-inf")))
+    tl.store(chunk_idx_ptr + dst + pl, tl.where(m, out_idx, 0))
+    tl.store(
+        chunk_count_ptr + row_id * C + cid,
+        tl.where(count > CHUNK_CAP, CHUNK_CAP + 1, count),
+    )
+
+
+@triton.jit
+def _ascend_topk_fused_chunk_sort_kernel(
+    chunk_vals_ptr,
+    chunk_idx_ptr,
+    chunk_count_ptr,
+    out_indices_ptr,
+    row_starts,
+    row_ends,
+    totals_ptr,
+    fixup_flag_ptr,
+    out_stride,
+    out_off,
+    TOPK: tl.constexpr,
+    CAP: tl.constexpr,
+    CHUNK_CAP: tl.constexpr,
+    C: tl.constexpr,
+    TMP: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    totals_ptr += row_id * 8
+    row_len = tl.load(row_ends + row_id) - tl.load(row_starts + row_id)
+    if row_len <= TOPK:
+        lane = tl.arange(0, TOPK)
+        tl.store(
+            out_indices_ptr + row_id * out_stride + out_off + lane,
+            tl.where(lane < row_len, lane, -1),
+        )
+        tl.store(totals_ptr + 0, -1)
+        tl.store(totals_ptr + 3, 0)
+        return
+    L = tl.zeros((), dtype=tl.int32)
+    bad = tl.zeros((), dtype=tl.int32)
+    for cid in tl.static_range(0, C):
+        count = tl.load(chunk_count_ptr + row_id * C + cid)
+        L += count
+        bad += (count > CHUNK_CAP).to(tl.int32)
+    if (bad != 0) | (L < TOPK) | (L > CAP):
+        tl.store(totals_ptr + 0, L)
+        tl.store(totals_ptr + 3, 2)
+        tl.atomic_max(fixup_flag_ptr, 1)
+        return
+    pl = tl.arange(0, CAP)
+    cid = pl // CHUNK_CAP
+    inner = pl % CHUNK_CAP
+    src = (row_id * C + cid) * CHUNK_CAP + inner
+    vals_t = tl.load(chunk_vals_ptr + src)
+    idx_t = tl.load(chunk_idx_ptr + src)
+    vals_buf = tle.dsa.to_buffer(vals_t, space=tle.dsa.ascend.UB)
+    tmp = tl.zeros([TMP], dtype=tl.float32)
+    props = tl.zeros([TOPK * 2], dtype=tl.float32)
+    props = tle.dsa.ascend.raw(
+        "sort_1d_pack",
+        tle.dsa.to_tensor(vals_buf),
+        tmp,
+        True,
+        TOPK,
+        0,
+        _SORT_IMPL_BASE,
+        out=props,
+    )
+    dval = tl.zeros([TOPK], dtype=tl.float32)
+    didx = tl.zeros([TOPK], dtype=tl.int32)
+    dval, didx = tle.dsa.ascend.raw(
+        "unpack_sort", props, TOPK, out=[dval, didx]
+    )
+    final = tl.gather(idx_t.to(tl.float32, bitcast=True), didx, axis=0)
+    tl.store(
+        out_indices_ptr + row_id * out_stride + out_off + tl.arange(0, TOPK),
+        final.to(tl.int32, bitcast=True),
+    )
+    tl.store(totals_ptr + 0, L)
+    tl.store(totals_ptr + 3, 0)
 
 
 @triton.jit
@@ -1557,6 +1746,43 @@ def _ascend_topk_row_sort_pad_kernel(
 
 
 @triton.jit
+def _ascend_topk_row_sort_pad_split_kernel(
+    logits_ptr,
+    row_starts,
+    row_ends,
+    pad_ptr,  # [pad_rows, BUFW] fp32 scratch
+    stride0,
+    num_rows,
+    pad_rows,  # min(2, num_rows): grid size and live scratch slots
+    BUFW: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Column-parallel tail copy.  The final column tile shifts its affine
+    # load left instead of clamping each lane: masked negative addresses
+    # still fault on this backend.  The host uses this path only when every
+    # shifted load remains inside the logits allocation, and row_sort still
+    # masks lanes past row_len when reading the scratch.
+    slot = tl.program_id(0)
+    cid = tl.program_id(1)
+    row_id = num_rows - pad_rows + slot
+    row_start = tl.load(row_starts + row_id)
+    row_len = tl.load(row_ends + row_id) - row_start
+    if cid * BLOCK >= row_len:
+        return
+    base = tl.minimum(cid * BLOCK, row_len - BLOCK)
+    lane = tl.arange(0, BLOCK)
+    off = base + lane
+    x = _nan_as_inf(
+        tl.load(logits_ptr + row_id * stride0 + row_start + off)
+    )
+    tl.store(
+        pad_ptr + slot * BUFW + off,
+        x,
+        mask=(off >= 0) & (off < BUFW),
+    )
+
+
+@triton.jit
 def _ascend_topk_row_sort_kernel(
     logits_ptr,
     row_starts,
@@ -1823,6 +2049,41 @@ def _merge4_exhaust(in_ub_t, dst_ptr, n_ways, l0, l1, l2, l3, TOPK: tl.constexpr
 
 
 @triton.jit
+def _merge4_once(in_ub_t, dst_ptr, n_ways, l0, l1, l2, l3, TOPK: tl.constexpr):
+    # One exhaustion merge is sufficient when the first active way already
+    # holds TOPK proposals (or the first four ways are all full).
+    out_t = tl.zeros([2 * TOPK], dtype=tl.float32)
+    cons = tl.zeros([4], dtype=tl.int32)
+    out_t, cons = tle.dsa.ascend.raw(
+        "merge_exhaust_sort4",
+        in_ub_t,
+        n_ways,
+        0,
+        TOPK,
+        2 * TOPK,
+        3 * TOPK,
+        l0,
+        l1,
+        l2,
+        l3,
+        out=[out_t, cons],
+    )
+    oo = tl.arange(0, 2 * TOPK)
+    take = tl.minimum(tl.sum(cons), TOPK)
+    tl.store(dst_ptr + oo, out_t, mask=oo < take * 2)
+    if (n_ways == 2) & (take < TOPK):
+        # A short second way can exhaust before TOPK is collected.  The first
+        # way already holds TOPK proposals, so its remaining sorted prefix is
+        # exactly the safe continuation.
+        cons0 = tl.sum(tl.where(tl.arange(0, 4) == 0, cons, 0))
+        fill = TOPK - take
+        rest = tl.gather(in_ub_t, cons0 * 2 + oo, axis=0)
+        tl.store(dst_ptr + take * 2 + oo, rest, mask=oo < fill * 2)
+        take = TOPK
+    return take
+
+
+@triton.jit
 def _ascend_topk_seg_merge_kernel(
     row_starts,
     row_ends,
@@ -1835,9 +2096,12 @@ def _ascend_topk_seg_merge_kernel(
 ):
     # One CTA per row: merge the SEGS proposal streams with a 4-way
     # exhaustion merge, emit TOPK indices.  SEGS <= 4 merges directly;
-    # 5..8 first merge ways 0-3 into scratch slot SA (props slot SEGS),
-    # then SA + ways 4..SEGS-1 into the front of slot 0, which is
-    # unpacked from there.  Per-way lengths are clamped to the row's real
+    # 5..8 first merge ways 0-3 into scratch slot SA (props slot SEGS).
+    # Then SA + ways 4..SEGS-1 are merged into slot 0.  SEGS == 8 needs a
+    # third stage: SA + ways 4..6 -> slot 0, then slot 0 + way 7 -> slot 0.
+    # The merge primitive takes at most four ways; treating five as one
+    # invocation silently dropped the eighth segment.  Per-way lengths are
+    # clamped to the row's real
     # extent: partial segments contribute only their real proposals (the
     # sort pads with -inf) and empty segments (seg_sort early-exits
     # without writing) contribute nothing — their stream memory is never
@@ -1872,7 +2136,17 @@ def _ascend_topk_seg_merge_kernel(
         l1 = tl.minimum(TOPK, tl.maximum(row_len - SEG_LEN, 0)) if SEGS > 1 else 0
         l2 = tl.minimum(TOPK, tl.maximum(row_len - 2 * SEG_LEN, 0)) if SEGS > 2 else 0
         l3 = tl.minimum(TOPK, tl.maximum(row_len - 3 * SEG_LEN, 0)) if SEGS > 3 else 0
-        _merge4_exhaust(in_t, base, SEGS, l0, l1, l2, l3, TOPK)
+        all_full = l0 >= TOPK
+        if SEGS > 1:
+            all_full &= l1 >= TOPK
+        if SEGS > 2:
+            all_full &= l2 >= TOPK
+        if SEGS > 3:
+            all_full &= l3 >= TOPK
+        if all_full:
+            _merge4_once(in_t, base, SEGS, l0, l1, l2, l3, TOPK)
+        else:
+            _merge4_exhaust(in_t, base, SEGS, l0, l1, l2, l3, TOPK)
     if SEGS > 4:
         # Stage A: ways 0..3 -> SA (props slot SEGS).
         for w in tl.static_range(0, 4):
@@ -1882,11 +2156,18 @@ def _ascend_topk_seg_merge_kernel(
         l1 = tl.minimum(TOPK, tl.maximum(row_len - SEG_LEN, 0))
         l2 = tl.minimum(TOPK, tl.maximum(row_len - 2 * SEG_LEN, 0))
         l3 = tl.minimum(TOPK, tl.maximum(row_len - 3 * SEG_LEN, 0))
-        got_a = _merge4_exhaust(in_t, base + SEGS * 2 * TOPK, 4, l0, l1, l2, l3, TOPK)
-        # Final: SA + ways 4..SEGS-1.
+        if (l0 >= TOPK) & (l1 >= TOPK) & (l2 >= TOPK) & (l3 >= TOPK):
+            got_a = _merge4_once(
+                in_t, base + SEGS * 2 * TOPK, 4, l0, l1, l2, l3, TOPK
+            )
+        else:
+            got_a = _merge4_exhaust(
+                in_t, base + SEGS * 2 * TOPK, 4, l0, l1, l2, l3, TOPK
+            )
+        # Stage B: SA + ways 4..min(SEGS, 7)-1.
         view = tle.dsa.subview(in_ub, [0], [2 * TOPK], [1])
         tle.dsa.copy(base + SEGS * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK])
-        for w in tl.static_range(4, 8):
+        for w in tl.static_range(4, 7):
             if w < SEGS:
                 view = tle.dsa.subview(in_ub, [(w - 3) * 2 * TOPK], [2 * TOPK], [1])
                 tle.dsa.copy(
@@ -1895,7 +2176,48 @@ def _ascend_topk_seg_merge_kernel(
         l1 = tl.minimum(TOPK, tl.maximum(row_len - 4 * SEG_LEN, 0)) if SEGS > 4 else 0
         l2 = tl.minimum(TOPK, tl.maximum(row_len - 5 * SEG_LEN, 0)) if SEGS > 5 else 0
         l3 = tl.minimum(TOPK, tl.maximum(row_len - 6 * SEG_LEN, 0)) if SEGS > 6 else 0
-        _merge4_exhaust(in_t, base, 1 + (SEGS - 4), got_a, l1, l2, l3, TOPK)
+        merge_ways = tl.minimum(4, 1 + (SEGS - 4))
+        later_full = l1 >= TOPK
+        if SEGS > 5:
+            later_full &= l2 >= TOPK
+        if SEGS > 6:
+            later_full &= l3 >= TOPK
+        if (got_a >= TOPK) & ((merge_ways == 2) | later_full):
+            got_b = _merge4_once(
+                in_t,
+                base,
+                merge_ways,
+                got_a,
+                l1,
+                l2,
+                l3,
+                TOPK,
+            )
+        else:
+            got_b = _merge4_exhaust(
+                in_t,
+                base,
+                merge_ways,
+                got_a,
+                l1,
+                l2,
+                l3,
+                TOPK,
+            )
+        if SEGS == 8:
+            # Stage C: the two remaining sorted prefixes -> slot 0.
+            view = tle.dsa.subview(in_ub, [0], [2 * TOPK], [1])
+            tle.dsa.copy(base + tl.arange(0, 2 * TOPK), view, [2 * TOPK])
+            view = tle.dsa.subview(in_ub, [2 * TOPK], [2 * TOPK], [1])
+            tle.dsa.copy(
+                base + 7 * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK]
+            )
+            l7 = tl.minimum(TOPK, tl.maximum(row_len - 7 * SEG_LEN, 0))
+            zero = tl.zeros((), dtype=tl.int32)
+            if got_b >= TOPK:
+                _merge4_once(in_t, base, 2, got_b, l7, zero, zero, TOPK)
+            else:
+                _merge4_exhaust(in_t, base, 2, got_b, l7, zero, zero, TOPK)
     s_ub = tle.dsa.alloc([2 * TOPK], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB)
     tle.dsa.copy(base + tl.arange(0, 2 * TOPK), s_ub, [2 * TOPK])
     dval = tl.zeros([TOPK], dtype=tl.float32)
@@ -1967,7 +2289,7 @@ def _compact_chunks_per_row(num_rows):
     if num_rows >= 128:
         return 1
     if num_rows >= 64:
-        return 2
+        return 16
     if num_rows >= 16:
         return 4
     if num_rows >= 8:
@@ -2056,6 +2378,22 @@ def _top_k_per_row_prefill(
                 vocab_size,
             )
             return
+    if (
+        top_k == SEGSORT_K2048
+        and vocab_size <= SEGSORT_K2048_MAX_VOCAB
+        and num_rows >= SEGSORT_K2048_MIN_ROWS
+    ):
+        _run_segsort_route(
+            logits,
+            row_starts,
+            row_ends,
+            indices,
+            num_rows,
+            stride0,
+            top_k,
+            vocab_size,
+        )
+        return
     if top_k > CHUNK_K:
         _run_chunked_pipeline(
             logits,
@@ -2077,19 +2415,39 @@ def _run_rowsort_route(
     logits, row_starts, row_ends, indices, num_rows, stride0, top_k, vocab_size
 ):
     bufw = max(2048, triton.next_power_of_2(vocab_size))
+    special_4096 = (
+        ROWSORT_SPECIAL_4096 and bufw == 4096 and 129 <= top_k <= 512
+    )
+    sort_width = bufw if special_4096 else vocab_size
+    sort_impl = ROWSORT_SPECIAL_IMPL if special_4096 else _SORT_IMPL_BASE
     pad_rows = min(2, num_rows)
     pad = torch.empty((pad_rows, bufw), device=logits.device, dtype=torch.float32)
-    _ascend_topk_row_sort_pad_kernel[(pad_rows,)](
-        logits,
-        row_starts,
-        row_ends,
-        pad,
-        stride0,
-        num_rows,
-        pad_rows,
-        TOPK=top_k,
-        BUFW=bufw,
-    )
+    if num_rows >= 3 and stride0 >= ROWSORT_PAD_BLOCK:
+        _ascend_topk_row_sort_pad_split_kernel[
+            (pad_rows, triton.cdiv(bufw, ROWSORT_PAD_BLOCK))
+        ](
+            logits,
+            row_starts,
+            row_ends,
+            pad,
+            stride0,
+            num_rows,
+            pad_rows,
+            BUFW=bufw,
+            BLOCK=ROWSORT_PAD_BLOCK,
+        )
+    else:
+        _ascend_topk_row_sort_pad_kernel[(pad_rows,)](
+            logits,
+            row_starts,
+            row_ends,
+            pad,
+            stride0,
+            num_rows,
+            pad_rows,
+            TOPK=top_k,
+            BUFW=bufw,
+        )
     _ascend_topk_row_sort_kernel[(min(num_rows, ROWSORT_MAX_PROG),)](
         logits,
         row_starts,
@@ -2100,31 +2458,43 @@ def _run_rowsort_route(
         num_rows,
         pad_rows,
         TOPK=top_k,
-        VOCAB=vocab_size,
+        VOCAB=sort_width,
         BUFW=bufw,
         TMP_SZ=triton.cdiv(vocab_size, 32) * 32 * SORT_TMP_MUL,
-        SORT_IMPL=_SORT_IMPL_BASE,
+        SORT_IMPL=sort_impl,
     )
 
 
 def _run_segsort_route(
     logits, row_starts, row_ends, indices, num_rows, stride0, top_k, vocab_size
 ):
-    # SEG_LEN keeps the segment count at <= 8 (two merge levels max) and
+    # SEG_LEN keeps the segment count at <= 8 (three merge stages max) and
     # pow2 (tl.arange): 2048-wide sorts are the sort_1d_pack sweet spot;
     # wider vocabularies switch to 4096-wide segments.
-    seg_len = SEGSORT_SEG if vocab_size <= 8 * SEGSORT_SEG else 2 * SEGSORT_SEG
+    if top_k == SEGSORT_K2048:
+        seg_len = (
+            2 * SEGSORT_SEG
+            if vocab_size <= 4 * SEGSORT_SEG
+            else SEGSORT_SEG
+        )
+    else:
+        seg_len = SEGSORT_SEG if vocab_size <= 8 * SEGSORT_SEG else 2 * SEGSORT_SEG
     segs = triton.cdiv(vocab_size, seg_len)
     # One scratch slot (SA) appended after the raw ways for the second
     # merge level when SEGS > 4.
     slots = segs + (1 if segs > 4 else 0)
     padw = segs * seg_len
     pad_rows = min(2, num_rows)
+    seg_sort_impl = (
+        1
+        if seg_len == 2 * SEGSORT_SEG and top_k <= 1024
+        else _SORT_IMPL_BASE
+    )
     pad = torch.empty((pad_rows, padw), device=logits.device, dtype=torch.float32)
     props = torch.empty(
         (num_rows, slots, 2 * top_k), device=logits.device, dtype=torch.float32
     )
-    _ascend_topk_seg_pad_kernel[(pad_rows, triton.cdiv(padw, 4096))](
+    _ascend_topk_seg_pad_kernel[(pad_rows, triton.cdiv(padw, SEGSORT_PAD_BLOCK))](
         logits,
         row_starts,
         row_ends,
@@ -2133,7 +2503,9 @@ def _run_segsort_route(
         num_rows,
         pad_rows,
         PADW=padw,
-        BLOCK=4096,
+        BLOCK=SEGSORT_PAD_BLOCK,
+        num_warps=SEGSORT_PAD_NUM_WARPS,
+        num_stages=SEGSORT_PAD_NUM_STAGES,
     )
     _ascend_topk_seg_sort_kernel[(num_rows * segs,)](
         logits,
@@ -2150,7 +2522,9 @@ def _run_segsort_route(
         SEG_LEN=seg_len,
         PADW=padw,
         TMP_SZ=seg_len * SORT_TMP_MUL,
-        SORT_IMPL=_SORT_IMPL_BASE,
+        SORT_IMPL=seg_sort_impl,
+        num_warps=SEGSORT_SORT_NUM_WARPS,
+        num_stages=SEGSORT_SORT_NUM_STAGES,
     )
     _ascend_topk_seg_merge_kernel[(num_rows,)](
         row_starts,
@@ -2161,6 +2535,8 @@ def _run_segsort_route(
         SEGS=segs,
         SLOTS=slots,
         SEG_LEN=seg_len,
+        num_warps=SEGSORT_MERGE_NUM_WARPS,
+        num_stages=SEGSORT_MERGE_NUM_STAGES,
     )
 
 
@@ -2177,6 +2553,7 @@ def _run_threshold_pipeline(
     out_stride=None,  # out_indices row stride (defaults to top_k)
     out_off=0,  # this round's column offset into out_indices
     hi_state=None,  # [num_rows, 4] int32 chunk state (None unless chunked)
+    allow_fused=True,
 ):
     device = logits.device
     if out_stride is None:
@@ -2184,6 +2561,12 @@ def _run_threshold_pipeline(
     hi = 1 if hi_state is not None else 0
     sb = _mask_geometry(vocab_size)
     pack_c = _pack_blocks_per_row(num_rows)
+    if top_k == SEGSORT_K2048 and vocab_size >= 16384:
+        pack_block = PACK_BLOCK_LARGE
+    elif vocab_size >= 100000 and num_rows <= 64:
+        pack_block = PACK_BLOCK_WIDE
+    else:
+        pack_block = PACK_BLOCK
     # Full CAP: the wide [TOPK, CAP] route window absorbs the sampler's
     # spread, so the fixup path stays off on random data (sort_final on
     # 4096 costs ~3us more per row, a fixup row costs ~3 read passes).
@@ -2204,15 +2587,19 @@ def _run_threshold_pipeline(
     hi_arg = hi_state if hi_state is not None else totals  # dummy when HI=0
     grid_rows = (num_rows,)
     grid_rc = (num_rows * pack_c,)
-    # Sampler: SAMP x SCAN_BLOCK elements into a SAMPLE_SORT_OUT-wide
-    # hardware sort.  Small batches use 2 tiles: the wider sample's
-    # quality margin only matters at scale (it keeps the per-row fixup
-    # rate ~1e-5; at 2 tiles it is ~1e-3 but a fixup row costs little
-    # when few rows are in flight), and the halved DMA + sort input is
-    # worth ~4us/row at rows=1.  Tiles beyond n_samp are filled with
-    # -inf (see kernel); rows within CAP never reach the sampler at all
-    # (degenerate select-all threshold).
-    samp = 2 if num_rows <= 8 else SAMPLE_TILES
+    # One sample tile is enough for the [TOPK, CAP] window and halves the
+    # sampler input versus two tiles.  The k=2048 x=16384 case improves by
+    # ~1.3 ms; rows that miss the window still take the exact fixup path.
+    # Tiles beyond n_samp are filled with -inf (see kernel); rows within
+    # CAP never reach the sampler at all.
+    if top_k == ROWSORT_K and vocab_size > 100000:
+        # Decode forwards its per-row ranges into this pipeline.  Its sampled
+        # threshold needs the original wider sample: one tile can miss the
+        # [TOPK, CAP] window on large decode batches and drop them into the
+        # much slower fixup route.
+        samp = 2 if num_rows <= 8 else 4
+    else:
+        samp = SAMPLE_TILES
     _ascend_topk_threshold_kernel[grid_rows](
         logits,
         indices,
@@ -2233,6 +2620,84 @@ def _run_threshold_pipeline(
         KSAMP=SAMPLE_SORT_OUT,
         TMP=samp * SCAN_BLOCK * SORT_TMP_MUL,
         HI=hi,
+        num_warps=THRESHOLD_NUM_WARPS,
+        num_stages=THRESHOLD_NUM_STAGES,
+    )
+    fused_chunk = FUSED_CHUNK
+    fused_chunk_cap = FUSED_CHUNK_CAP
+    chunks = triton.cdiv(vocab_size, fused_chunk)
+    chunk_cap = fused_chunk_cap
+    dense_chunk = chunks * chunk_cap == cap
+    if (
+        allow_fused
+        and hi == 0
+        and top_k < SEGSORT_K2048
+        and dense_chunk
+    ):
+        chunk_vals = torch.empty(
+            (num_rows * chunks, chunk_cap), device=device, dtype=torch.float32
+        )
+        chunk_idx = torch.empty(
+            (num_rows * chunks, chunk_cap), device=device, dtype=torch.int32
+        )
+        chunk_counts = torch.empty(
+            (num_rows, chunks), device=device, dtype=torch.int32
+        )
+        _ascend_topk_fused_chunk_kernel[(num_rows * chunks,)](
+            logits,
+            row_starts,
+            row_ends,
+            stride0,
+            chunk_vals,
+            chunk_idx,
+            chunk_counts,
+            totals,
+            TOPK=top_k,
+            PB=fused_chunk,
+            CHUNK_CAP=chunk_cap,
+            SUB=SUB,
+            C=chunks,
+            num_warps=FUSED_CHUNK_NUM_WARPS,
+            num_stages=FUSED_CHUNK_NUM_STAGES,
+        )
+        _ascend_topk_fused_chunk_sort_kernel[grid_rows](
+            chunk_vals,
+            chunk_idx,
+            chunk_counts,
+            indices,
+            row_starts,
+            row_ends,
+            totals,
+            fixup_flag,
+            out_stride,
+            out_off,
+            TOPK=top_k,
+            CAP=cap,
+            CHUNK_CAP=chunk_cap,
+            C=chunks,
+            TMP=cap * SORT_TMP_MUL,
+            num_warps=FUSED_SORT_NUM_WARPS,
+            num_stages=FUSED_SORT_NUM_STAGES,
+        )
+        if bool(fixup_flag.item()):
+            _run_threshold_pipeline(
+                logits,
+                row_starts,
+                row_ends,
+                indices,
+                num_rows,
+                stride0,
+                top_k,
+                vocab_size,
+                emit_off=emit_off,
+                out_stride=out_stride,
+                out_off=out_off,
+                hi_state=hi_state,
+                allow_fused=False,
+            )
+        return
+    seg_base = torch.empty(
+        (num_rows, sb // (COMPACT_SEG // SUB)), device=device, dtype=torch.int32
     )
     _ascend_topk_pack_kernel[grid_rc](
         logits,
@@ -2243,7 +2708,7 @@ def _run_threshold_pipeline(
         cnts,
         totals,
         TOPK=top_k,
-        PB=PACK_BLOCK,
+        PB=pack_block,
         SB=sb,
         SUB=SUB,
         C=pack_c,
@@ -2251,9 +2716,7 @@ def _run_threshold_pipeline(
         REPACK=0,
         HI=hi,
     )
-    if stride0 >= PACK_BLOCK:
-        # Dense-window tail (vectorized) + the final partial subtile; the
-        # window stays inside the row's stride for every row, last included.
+    if stride0 >= pack_block:
         _ascend_topk_pack_tail_dense_kernel[grid_rows](
             logits,
             row_starts,
@@ -2262,7 +2725,7 @@ def _run_threshold_pipeline(
             masks,
             cnts,
             totals,
-            PB=PACK_BLOCK,
+            PB=pack_block,
             SB=sb,
             SUB=SUB,
             hi_ptr=hi_arg,
@@ -2277,7 +2740,7 @@ def _run_threshold_pipeline(
             masks,
             cnts,
             totals,
-            PB=PACK_BLOCK,
+            PB=pack_block,
             SB=sb,
             SUB=SUB,
             hi_ptr=hi_arg,
@@ -2285,8 +2748,6 @@ def _run_threshold_pipeline(
             HI=hi,
         )
     else:
-        # Tiny vocabs: the dense window could leave the row's stride; use
-        # the whole-tail scalar form instead.
         _ascend_topk_pack_tail_kernel[grid_rows](
             logits,
             row_starts,
@@ -2295,16 +2756,13 @@ def _run_threshold_pipeline(
             masks,
             cnts,
             totals,
-            PB=PACK_BLOCK,
+            PB=pack_block,
             SB=sb,
             SUB=SUB,
             hi_ptr=hi_arg,
             REPACK=0,
             HI=hi,
         )
-    seg_base = torch.empty(
-        (num_rows, sb // (COMPACT_SEG // SUB)), device=device, dtype=torch.int32
-    )
     _ascend_topk_reduce_seg_kernel[grid_rows](
         row_starts,
         row_ends,
@@ -2320,6 +2778,7 @@ def _run_threshold_pipeline(
         LOGW_SB=sb.bit_length() - 1,
         REPACK=0,
     )
+    need_fixup = num_rows >= FIXUP_NOSYNC_ROWS or bool(fixup_flag.item())
     # The fixup kernel only runs for rows where BOTH threshold survivor
     # counts missed the [TOPK, CAP] window (degenerate distributions).
     # Small batches check fixup_flag on the host (one 4B D2H read; the
@@ -2328,7 +2787,6 @@ def _run_threshold_pipeline(
     # batches launch them unconditionally instead: the D2H read stalls
     # the launch queue for a full round trip, while the self-gating
     # kernels cost nothing for rows that need no fixing.
-    need_fixup = num_rows >= FIXUP_NOSYNC_ROWS or bool(fixup_flag.item())
     # Raw custom-op path: vgather-based compaction + hardware sort.
     nseg = triton.cdiv(vocab_size, COMPACT_SEG)
 
@@ -2373,6 +2831,8 @@ def _run_threshold_pipeline(
         CAP=cap,
         TMP=cap * SORT_TMP_MUL,
         REPACK=0,
+        num_warps=SORT_FINAL_NUM_WARPS,
+        num_stages=SORT_FINAL_NUM_STAGES,
     )
     if need_fixup:
         # Route-2 rows only (both thresholds missed the window): massive
@@ -2411,7 +2871,7 @@ def _run_threshold_pipeline(
             cnts,
             totals,
             TOPK=top_k,
-            PB=PACK_BLOCK,
+            PB=pack_block,
             SB=sb,
             SUB=SUB,
             C=pack_c,
@@ -2428,7 +2888,7 @@ def _run_threshold_pipeline(
                 masks,
                 cnts,
                 totals,
-                PB=PACK_BLOCK,
+                PB=pack_block,
                 SB=sb,
                 SUB=SUB,
                 hi_ptr=hi_arg,
@@ -2443,7 +2903,7 @@ def _run_threshold_pipeline(
                 masks,
                 cnts,
                 totals,
-                PB=PACK_BLOCK,
+                PB=pack_block,
                 SB=sb,
                 SUB=SUB,
                 hi_ptr=hi_arg,
@@ -2459,7 +2919,7 @@ def _run_threshold_pipeline(
                 masks,
                 cnts,
                 totals,
-                PB=PACK_BLOCK,
+                PB=pack_block,
                 SB=sb,
                 SUB=SUB,
                 hi_ptr=hi_arg,
@@ -2493,6 +2953,8 @@ def _run_threshold_pipeline(
             CAP=cap,
             TMP=cap * SORT_TMP_MUL,
             REPACK=1,
+            num_warps=SORT_FINAL_NUM_WARPS,
+            num_stages=SORT_FINAL_NUM_STAGES,
         )
         _ascend_topk_fixup_kernel[grid_rows](
             logits,

@@ -84,8 +84,9 @@ def _sampled_prefill(
     base = logits_ptr + row_id * stride0 + row_start * stride1
     out = out_indices_ptr + row_id * TOPK
 
+    CAND_BINS: tl.constexpr = NFINAL if NFINAL > NBINS else NBINS
     hist = tle.gpu.alloc(
-        [NBINS],
+        [CAND_BINS],
         dtype=tl.int32,
         layout=None,
         scope=tle.gpu.smem,
@@ -291,6 +292,7 @@ def _sampled_prefill(
         TOPK=TOPK,
         BLOCK_SIZE=BLOCK_SIZE,
         MULTIPLE_BLOCKS_PER_ROW=False,
+        NUM_FINAL_ITEMS=NFINAL,
     )
     tl.debug_barrier()
 
@@ -326,14 +328,23 @@ def _wide_max_rows():
 
 
 def _generic_at_block(
-    logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k, block
+    logits,
+    row_starts,
+    row_ends,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    block,
+    nw=None,
 ):
     """Generic TLE dispatch at a chosen BLOCK_SIZE."""
     vocab_size = logits.shape[1]
     topkp = triton.next_power_of_2(top_k)
     use_radix_final = _use_radix_final_for_prefill(vocab_size)
     n_insert = 0 if use_radix_final else min(num_rows, SORTING_ALGORITHM_THRESHOLD)
-    nw = _num_warps(block)
+    nw = _num_warps(block) if nw is None else nw
 
     if n_insert > 0:
         tle_top_k_per_row_prefill[(n_insert,)](
@@ -349,7 +360,9 @@ def _generic_at_block(
             BLOCK_SIZE=block,
             USE_RADIX_FINAL=False,
             ROW_OFFSET=0,
+            VEC=1,
             num_warps=nw,
+            llc_options="-mtgpu-opt-level=1",
         )
     if num_rows > n_insert:
         tle_top_k_per_row_prefill[(num_rows - n_insert,)](
@@ -365,18 +378,22 @@ def _generic_at_block(
             BLOCK_SIZE=block,
             USE_RADIX_FINAL=True,
             ROW_OFFSET=n_insert,
+            VEC=1,
             num_warps=nw,
+            llc_options="-mtgpu-opt-level=1",
         )
 
 
-def _can_sample(num_rows, vocab_size, stride1, top_k):
+def _can_sample(num_rows, vocab_size, stride1, top_k, n_final):
     """Route to the sampled kernel only where it was measured to pay."""
     if not HAS_TLE:
         return False
     if stride1 != 1:
         return False
     # The candidate buffer is the generic op's, so the margin has to fit in it.
-    if top_k <= 0 or NUM_FILNAL_ITEMS // top_k < 2:
+    if top_k <= 0 or n_final // top_k < 2:
+        return False
+    if top_k >= 2048 and vocab_size < 32768:
         return False
     return vocab_size >= MIN_SPAN
 
@@ -386,9 +403,17 @@ def top_k_per_row_prefill(
 ):
     """Top-K per row for DeepSeek V4 prefill with a sampled threshold."""
     vocab_size = logits.shape[1]
-    if not _can_sample(num_rows, vocab_size, stride1, top_k):
-        # Rows too short to sample can still use the wide block.
-        if HAS_TLE and 0 < num_rows <= _wide_max_rows():
+    n_final = max(NUM_FILNAL_ITEMS, triton.next_power_of_2(2 * top_k))
+    if not _can_sample(num_rows, vocab_size, stride1, top_k, n_final):
+        if HAS_TLE:
+            # Small batches benefit from a wider tile. Large batches need more
+            # resident CTAs; 256-wide / 8-warp tiles measured best on S5000.
+            if num_rows <= _wide_max_rows():
+                block, nw = _WIDE_BLOCK, None
+            elif vocab_size <= 2048:
+                block, nw = 1024, 8
+            else:
+                block, nw = 256, 8
             return _generic_at_block(
                 logits,
                 row_starts,
@@ -398,17 +423,23 @@ def top_k_per_row_prefill(
                 stride0,
                 stride1,
                 top_k,
-                _WIDE_BLOCK,
+                block,
+                nw,
             )
         return _generic_prefill(
             logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
         )
 
-    # Midpoint of [top_k, NUM_FILNAL_ITEMS] in log space: maximum room on both
+    # Midpoint of [top_k, n_final] in log space: maximum room on both
     # sides for the sample's error, instead of hugging one edge.
-    target_rank = int(math.sqrt(top_k * NUM_FILNAL_ITEMS))
+    target_rank = int(math.sqrt(top_k * n_final))
+    sample_stride = 32 if top_k >= 2048 else 16
     # Same wide-block gate as the non-sampled path; see _WIDE_BLOCK.
-    block = _WIDE_BLOCK if 0 < num_rows <= _wide_max_rows() else NUM_THREADS_PER_BLOCK
+    block = (
+        _WIDE_BLOCK
+        if 0 < num_rows <= max(_wide_max_rows(), 64)
+        else NUM_THREADS_PER_BLOCK
+    )
     _sampled_prefill[(num_rows,)](
         logits,
         indices,
@@ -420,9 +451,9 @@ def top_k_per_row_prefill(
         TOPKP=triton.next_power_of_2(top_k),
         BLOCK_SIZE=block,
         VEC=4,
-        SSTRIDE=SSTRIDE,
+        SSTRIDE=sample_stride,
         TARGET_RANK=target_rank,
         NBINS=NUM_BINS,
-        NFINAL=NUM_FILNAL_ITEMS,
+        NFINAL=n_final,
         num_warps=_num_warps(block),
     )

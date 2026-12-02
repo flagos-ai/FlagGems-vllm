@@ -67,9 +67,9 @@ def _final_select_rank(
     TOPK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     MULTIPLE_BLOCKS_PER_ROW: tl.constexpr,
+    NUM_FINAL_ITEMS: tl.constexpr,
 ):
     """The generic non-radix final select, behind _final_select_radix's signature."""
-    NUM_FINAL_ITEMS: tl.constexpr = 2048
     lane = tl.arange(0, BLOCK_SIZE)
     base_idx = tl.load(s_found_topk_values_ptr)
     final_cnt = tl.minimum(tl.load(s_final_cnt_ptr), NUM_FINAL_ITEMS)
@@ -165,9 +165,12 @@ def status():
 
 # END TLE GATE
 
-# A 1024-thread tile pays on long rows ((64, 129280) 0.88 -> 0.98 of vLLM on a
-# C550) and costs 12-20% on many short rows, so it is keyed on vocabulary size.
+# Logical tile sizing is keyed to the vocabulary width on C550.  Narrow rows
+# favor fewer lanes (less synchronization and lower latency), while wide rows
+# need the 1024-element tile to amortize the per-row scan.
+MEDIUM_TILE_VOCAB = 8192
 WIDE_TILE_VOCAB = 16384
+METAX_FINAL_ITEMS = 256
 
 
 def top_k_per_row_prefill(
@@ -175,9 +178,14 @@ def top_k_per_row_prefill(
 ):
     if ensure_tle():
         # Read by the generic host dispatch on this very call.
-        _generic.NUM_THREADS_PER_BLOCK = (
-            1024 if logits.shape[1] >= WIDE_TILE_VOCAB else 512
-        )
+        _generic.NUM_FILNAL_ITEMS = METAX_FINAL_ITEMS
+        vocab_size = logits.shape[1]
+        if vocab_size >= WIDE_TILE_VOCAB:
+            _generic.NUM_THREADS_PER_BLOCK = 1024
+        elif vocab_size >= MEDIUM_TILE_VOCAB:
+            _generic.NUM_THREADS_PER_BLOCK = 512
+        else:
+            _generic.NUM_THREADS_PER_BLOCK = 256
     return _generic.top_k_per_row_prefill(
         logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
     )
