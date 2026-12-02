@@ -10,11 +10,9 @@
   },
   "backends": {
     "ascend-cann900": {
-      "auto_select": true
+      "auto_select": false
     },
-    "hygon": {
-      "auto_select": true
-    },
+    "hygon": {},
     "iluvatar": {
       "tests_allow": [
         "tests/test_mul.py"
@@ -24,7 +22,13 @@
       "auto_select": true
     },
     "metax-maca3810": {
-      "auto_select": true
+      "tests_allow": [
+        "tests/test_cooperative_topk.py"
+      ],
+      "benchmarks_enabled": true,
+      "benchmarks_allow": [
+        "benchmark/test_cooperative_topk.py"
+      ]
     },
     "mthreads-musa520": {
       "tests_allow": [
@@ -50,6 +54,11 @@
       "allow_all_tests": true,
       "benchmarks_enabled": true,
       "allow_all_benchmarks": true
+    },
+    "thead": {
+      "tests_allow": [
+        "tests/test_megapreattention.py"
+      ]
     },
     "tsingmicro": {
       "auto_select": true
