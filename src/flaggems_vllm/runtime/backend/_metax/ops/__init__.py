@@ -15,6 +15,7 @@
 from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
     fused_recurrent_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
@@ -95,6 +96,7 @@ __all__ = [
     "inplace_fused_experts",
     "int8_einsum",
     "mamba_mixer",
+    "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
     "outplace_fused_experts",
