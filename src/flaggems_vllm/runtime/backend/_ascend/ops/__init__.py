@@ -93,6 +93,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._ascend.ops.hc_down_silu import hc_down_silu
+from flaggems_vllm.runtime.backend._ascend.ops.hc_split_sinkhorn import hc_split_sinkhorn
 from flaggems_vllm.runtime.backend._ascend.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -232,6 +233,7 @@ __all__ = [
     "grouped_topk",
     "hc_combine",
     "hc_down_silu",
+    "hc_split_sinkhorn",
     "ihc_pre",
     "indexer_epilogue",
     "indexer_gemm_score",
