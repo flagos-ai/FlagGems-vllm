@@ -273,6 +273,7 @@ def native_cube_main(
     D: tl.constexpr = CONFIG.dim
     q_rows = M >> group_shift
     kv_heads_phys = HK >> kv_head_repeat_shift
+    kv_capacity = key_capacity.to(tl.int64)
     key_row_stride = tl.where(key_head_major != 0, D, kv_heads_phys * D)
     q_row_stride = tl.where(query_stride > 0, query_stride, D)
     core = tl.program_id(0)
@@ -317,10 +318,10 @@ def native_cube_main(
                     Query + ((batch * HK + head) * query_capacity * G + tile * M) * D
                 )
             if key_head_major != 0:
-                key_base = Key + (batch * kv_heads_phys + phys_head) * key_capacity * D
+                key_base = Key + (batch * kv_heads_phys + phys_head) * kv_capacity * D
             else:
-                key_base = Key + (batch * key_capacity * kv_heads_phys + phys_head) * D
-            value_base = Value + (batch * kv_heads_phys + phys_head) * key_capacity * D
+                key_base = Key + (batch * kv_capacity * kv_heads_phys + phys_head) * D
+            value_base = Value + (batch * kv_heads_phys + phys_head) * kv_capacity * D
             end = nk
             if causal != 0:
                 end = tl.minimum(nk, (tile + 1) * q_rows + nk - nq)
@@ -1425,6 +1426,7 @@ def prefill_cube_main(
     D: tl.constexpr = CONFIG.dim
     q_rows = M >> group_shift
     kv_heads_phys = HK >> kv_head_repeat_shift
+    kv_capacity = key_capacity.to(tl.int64)
     key_row_stride = tl.where(key_head_major != 0, D, kv_heads_phys * D)
     q_row_stride = tl.where(query_stride > 0, query_stride, D)
     core = tl.program_id(0)
@@ -1476,10 +1478,10 @@ def prefill_cube_main(
                         + ((batch * HK + head) * query_capacity * G + tile * M) * D
                     )
                 if key_head_major != 0:
-                    key = Key + (batch * kv_heads_phys + phys_head) * key_capacity * D
+                    key = Key + (batch * kv_heads_phys + phys_head) * kv_capacity * D
                 else:
-                    key = Key + (batch * key_capacity * kv_heads_phys + phys_head) * D
-                value = Value + (batch * kv_heads_phys + phys_head) * key_capacity * D
+                    key = Key + (batch * kv_capacity * kv_heads_phys + phys_head) * D
+                value = Value + (batch * kv_heads_phys + phys_head) * kv_capacity * D
                 flag = Flags + task * 256
                 vs = tl.load(VS + batch * vs0 + phys_head * vs1)
                 if not vs.to(tl.int32, bitcast=True) & 2147483647 > RESIDUAL_SCALE_BITS:
@@ -2266,7 +2268,7 @@ def decode_pack_key_value(
                     K + source_page * pk, (page, W), (sk, 1), (0, 0), (page, W), (1, 0)
                 )
                 target_k = tl.make_block_ptr(
-                    PackedK + sequence * capacity * W,
+                    PackedK + sequence.to(tl.int64) * capacity * W,
                     (capacity, W),
                     (W, 1),
                     (logical * page, 0),
@@ -2278,7 +2280,7 @@ def decode_pack_key_value(
                     V + source_page * pv, (page, W), (sv, 1), (0, 0), (page, W), (1, 0)
                 )
                 target_v = tl.make_block_ptr(
-                    PackedV + sequence * capacity * W,
+                    PackedV + sequence.to(tl.int64) * capacity * W,
                     (capacity, W),
                     (W, 1),
                     (logical * page, 0),
@@ -2590,8 +2592,8 @@ def decode_cube_main(
             else:
                 cube_task(
                     query,
-                    Key + (batch * key_capacity * HK + head * PACK) * D,
-                    Value + (batch * key_capacity * HK + head * PACK) * D,
+                    Key + (batch.to(tl.int64) * key_capacity * HK + head * PACK) * D,
+                    Value + (batch.to(tl.int64) * key_capacity * HK + head * PACK) * D,
                     Score,
                     Probability,
                     Product,
@@ -3285,7 +3287,7 @@ def replay_cube_main(
             else:
                 replay_cube_task(
                     query,
-                    Key + (batch * key_capacity * HK + head * PACK) * D,
+                    Key + (batch.to(tl.int64) * key_capacity * HK + head * PACK) * D,
                     target,
                     nk,
                     CONFIG,
@@ -3610,7 +3612,7 @@ def replay_vector_main(
             else:
                 replay_rows(
                     Score + core * BLOCKS * M * N,
-                    Value + (batch * key_capacity * HK + head * PACK) * D,
+                    Value + (batch.to(tl.int64) * key_capacity * HK + head * PACK) * D,
                     Output,
                     QS,
                     KS,
@@ -4237,6 +4239,7 @@ def pack_key_value(
         else:
             logical_page = task % pages
             sequence = task // pages
+        packed_offset = sequence.to(tl.int64) * capacity * width
         length = tl.load(Used + sequence)
         physical_page = tl.load(
             Table + sequence * table_stride + logical_page,
@@ -4252,7 +4255,7 @@ def pack_key_value(
             (2, 1, 0),
         )
         value_target = tl.make_block_ptr(
-            PackedV + sequence * heads * capacity * D,
+            PackedV + packed_offset,
             (heads, capacity, D),
             (capacity * D, D, 1),
             (0, logical_page * page, 0),
@@ -4270,7 +4273,7 @@ def pack_key_value(
             )
             values3 = tl.load(key3)
             target3 = tl.make_block_ptr(
-                PackedK + sequence * heads * capacity * D,
+                PackedK + packed_offset,
                 (heads, capacity, D),
                 (capacity * D, D, 1),
                 (0, logical_page * page, 0),
@@ -4288,7 +4291,7 @@ def pack_key_value(
                 (1, 0),
             )
             key_target = tl.make_block_ptr(
-                PackedK + sequence * capacity * width,
+                PackedK + packed_offset,
                 (capacity, width),
                 (width, 1),
                 (logical_page * page, 0),
@@ -5071,8 +5074,6 @@ def flash_attn_varlen_func_w8a8(
         and (v_token_stride == kv_heads * dim)
         and (k_page_stride == page * kv_heads * dim)
         and (v_page_stride == page * kv_heads * dim)
-        and (k_descale.stride(2) == 0)
-        and (v_descale.stride(2) == 0)
         and (not return_softmax_lse)
         and (softcap == 0)
         and (alibi_slopes is None)

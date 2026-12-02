@@ -10,7 +10,10 @@
   },
   "backends": {
     "ascend-cann900": {
-      "auto_select": false
+      "auto_select": false,
+      "tests_allow": [
+        "tests/test_flash_attn_varlen_func_w8a8_int8.py"
+      ]
     },
     "hygon": {},
     "iluvatar": {
