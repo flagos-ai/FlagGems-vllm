@@ -20,6 +20,7 @@ from baseline import gumbel_sample as workload
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import base, conftest
+from .gumbel_baseline import normalize_case
 
 pytestmark = pytest.mark.gumbel_sample
 _DETAIL = None
@@ -144,6 +145,20 @@ class GumbelSampleBenchmark(base.Benchmark):
             "native_baseline_skip_reason": native_reason,
             "native_ratio": None,
         }
+        if conftest.Config.base_data is not None:
+            comparison = normalize_case(
+                conftest.Config.base_data,
+                metric["shape_detail"],
+                torch.float32,
+                cfg,
+                candidate["latency_ms"],
+                row["vendor"],
+                row["chip"],
+                base_data_source=request.config.getoption("--base-data"),
+                timing_protocol=candidate["timing_protocol"],
+            )
+            metric.update(comparison)
+            row.update(comparison)
         if native is not None or flaggems_vllm.vendor_name == "ascend":
             try:
                 if native is None:
