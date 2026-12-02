@@ -667,6 +667,8 @@ def _ws_block_fp8_bmm(x, xs, weight, weight_scale, out):
         xs.data_ptr() % 16,
         z.data_ptr() % 16,
         weight_scale.data_ptr() % 16,
+        tuple(xs.stride()),
+        tuple(z.stride()),
     )
     _launch_compiled(
         "ws_block_fp8_bmm",
