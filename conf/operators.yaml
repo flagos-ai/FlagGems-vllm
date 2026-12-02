@@ -1466,7 +1466,7 @@ ops:
   kind:
   - Attention
   stages:
-  - beta: '0.5'
+  - beta: '0.3'
 - id: gate_sigmoid_mul
   description: Applies the sigmoid output gate to Kimi-K3 MLA attention output.
   for:
