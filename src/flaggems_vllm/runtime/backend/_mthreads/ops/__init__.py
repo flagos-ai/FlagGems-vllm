@@ -33,6 +33,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.dequantize_and_gather_k_cache i
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8 import (
     flash_attn_varlen_func_w8a8_fp8,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_sparse_fwd_w8a8 import (
+    flash_mla_sparse_fwd_w8a8,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
@@ -44,6 +47,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._mthreads.ops.gdn_w8a16 import (
     chunk_gated_delta_rule_w8a16_fp8,
     gated_delta_rule_decode_w8a16_fp8,
@@ -97,9 +101,11 @@ __all__ = [
     "dequantize_and_gather_k_cache",
     "draft_watermarking_mask",
     "flash_attn_varlen_func_w8a8_fp8",
+    "flash_mla_sparse_fwd_w8a8",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
+    "fused_q",
     "fused_q_kv_rmsnorm",
     "gated_delta_rule_decode_w8a16_fp8",
     "gdn_w8a16",

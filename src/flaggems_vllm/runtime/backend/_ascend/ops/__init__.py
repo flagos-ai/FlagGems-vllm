@@ -191,6 +191,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.topk_softplus_sqrt import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.trace_replay import apply_trace_tokens
 from flaggems_vllm.runtime.backend._ascend.ops.unpack_seq import unpack_seq_triton
+from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
+    v2_apply_penalties,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_temperature import (
+    v2_apply_temperature,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
 
 __all__ = [
@@ -280,4 +286,6 @@ __all__ = [
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "unpack_seq_triton",
+    "v2_apply_penalties",
+    "v2_apply_temperature",
 ]
