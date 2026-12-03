@@ -743,7 +743,9 @@ _HC_CANDIDATES = (
 
 
 @pytest.mark.hc_head_fused_kernel
-@pytest.mark.parametrize("config", _HC_CANDIDATES, ids=_hc_config_id)
+@pytest.mark.parametrize(
+    "config", _HC_CANDIDATES, ids=_hc_config_id if _HC_CANDIDATES else None
+)
 @pytest.mark.parametrize(
     "n, hidden_size, hc_mult",
     # Several blocks, a ragged last block, and fewer elements than one block, for both HC.
