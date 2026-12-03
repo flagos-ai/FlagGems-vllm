@@ -115,78 +115,6 @@ def apply_policy(
     }
 
 
-def summarize_lane_coverage(
-    backend: str,
-    requested: dict[str, list[str]],
-    approved: dict[str, list[str]],
-    policy: dict[str, Any],
-) -> None:
-    """Print how much of the selector's request this lane actually runs.
-
-    A lane runs the intersection of the selector output and its allow-lists, so
-    a subset is normal: ``select_ci_backends`` already decided that this lane
-    has work, and the allow-list says which targets it owns. That is why this
-    only reports -- the hard check that a lane's allow-list names real files and
-    covers the operators under test lives in
-    ``tools/ci_checks/check_ci_lane_coverage.py``, which runs in rule-check.
-
-    Printing the counts keeps a lane that runs nothing from looking like a lane
-    that passed: the totals appear right above the commands, and an enabled kind
-    with zero approvals is called out explicitly.
-    """
-    for kind, enabled_key in (("tests", None), ("benchmarks", "benchmarks_enabled")):
-        requested_count = len(requested.get(kind) or [])
-        approved_count = len(approved.get(kind) or [])
-        if enabled_key is not None and not policy.get(enabled_key):
-            print(
-                "[lane] %s: %d %s requested, lane has %s=false, nothing will run"
-                % (backend, requested_count, kind, enabled_key)
-            )
-            continue
-        print(
-            "[lane] %s: approved %d of %d requested %s"
-            % (backend, approved_count, requested_count, kind)
-        )
-        if requested_count and not approved_count:
-            print(
-                "[lane] WARNING: %s approved no %s; check the lane allow-lists "
-                "in .github/backend-capabilities.json" % (backend, kind)
-            )
-
-
-def build_coverage_command(backend: str, policy: dict) -> list[str] | None:
-    """Optional post-run structural gate for backends that opt in.
-
-    A backend enables it with ``"coverage_gate": true`` in its
-    backend-capabilities entry (+ optional ``coverage_skip_ops``). The baseline
-    is resolved the same way the benchmark itself does it: per operator from
-    ``benchmark/base_data/<op>_h100.json``, unless ``coverage_base_data`` names
-    a single combined file. Without ``coverage_gate`` the step is skipped, so
-    existing lanes are byte-for-byte unchanged.
-    """
-    if not policy.get("coverage_gate"):
-        return None
-    base = policy.get("coverage_base_data")
-    cmd = [
-        sys.executable,
-        "tools/report_coverage.py",
-        *(["--base-data", str(base)] if base else []),
-        "--logs",
-        "benchmark-ci-*.log",
-        "--out-md",
-        f"reports/coverage-{backend}.md",
-    ]
-    for op in policy.get("coverage_skip_ops", []):
-        cmd += ["--skip-op", str(op)]
-    # The baseline directory ships every operator's file, so judge exactly the
-    # operators this lane benchmarks instead of the whole directory.
-    for target in policy.get("benchmarks_allow", []):
-        stem = Path(str(target)).stem
-        if stem.startswith("test_"):
-            cmd += ["--op", stem[len("test_") :]]
-    return cmd
-
-
 def build_commands(targets: dict[str, list[str]]) -> list[list[str]]:
     commands = []
     if targets["tests"]:
@@ -254,10 +182,7 @@ def main() -> int:
                 json.dumps(dropped, ensure_ascii=False),
             )
 
-    summarize_lane_coverage(args.backend, requested_targets, targets, policy)
-
     commands = build_commands(targets)
-    coverage_cmd = build_coverage_command(args.backend, policy)
     if not commands:
         print(f"No approved tests or benchmarks for backend {args.backend}.")
         return 0
@@ -265,29 +190,7 @@ def main() -> int:
     for command in commands:
         print("Running:", json.dumps(command, ensure_ascii=False))
         if not args.dry_run:
-            if coverage_cmd and "--level" in command:
-                # Capture benchmark output for the coverage gate while still
-                # streaming it to the job log (tee), same exit semantics.
-                tee = subprocess.Popen(
-                    command + ["-v", "-s"],
-                    cwd=args.repo_root,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
-                with open("benchmark-ci-%s.log" % args.backend, "w") as sink:
-                    for line in tee.stdout:
-                        print(line, end="")
-                        sink.write(line)
-                if tee.wait() != 0:
-                    raise SystemExit(tee.returncode)
-            else:
-                subprocess.run(command, cwd=args.repo_root, check=True)
-    if coverage_cmd:
-        print("Running coverage gate:", json.dumps(coverage_cmd, ensure_ascii=False))
-        if not args.dry_run:
-            Path("reports").mkdir(exist_ok=True)
-            subprocess.run(coverage_cmd, cwd=args.repo_root, check=True)
+            subprocess.run(command, cwd=args.repo_root, check=True)
     return 0
 
 

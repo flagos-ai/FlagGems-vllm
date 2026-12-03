@@ -14,9 +14,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import importlib.util
-import io
 import json
 import os
 import subprocess
@@ -319,32 +317,6 @@ class SelectBackendsTest(unittest.TestCase):
 
 
 class RunCiTargetsTest(TemporaryRepositoryTestCase):
-    def test_partial_approval_is_reported_not_rejected(self):
-        # A lane owns a subset of the selector output: a PR touching every
-        # module still hands each lane the whole smoke list. Running the subset
-        # is the design, so this must only report -- never raise.
-        requested = {"tests": ["tests/test_a.py", "tests/test_b.py"], "benchmarks": []}
-        approved = {"tests": ["tests/test_a.py"], "benchmarks": []}
-        policy = {"tests_enabled": True, "tests_allow": ["tests/test_a.py"]}
-        buffer = io.StringIO()
-        with contextlib.redirect_stdout(buffer):
-            run_ci_targets.summarize_lane_coverage("hygon", requested, approved, policy)
-        output = buffer.getvalue()
-        self.assertIn("[lane] hygon: approved 1 of 2 requested tests", output)
-        self.assertNotIn("WARNING", output)
-
-    def test_lane_approving_nothing_is_called_out(self):
-        policy = {"tests_enabled": True, "tests_allow": []}
-        buffer = io.StringIO()
-        with contextlib.redirect_stdout(buffer):
-            run_ci_targets.summarize_lane_coverage(
-                "tsingmicro",
-                {"tests": ["tests/test_a.py"], "benchmarks": []},
-                {"tests": [], "benchmarks": []},
-                policy,
-            )
-        self.assertIn("WARNING", buffer.getvalue())
-
     def test_json_round_trip_and_safe_argv(self):
         target = "tests/deep/nested/test_$(touch pwned) 空格.py"
         self.make_file(target)

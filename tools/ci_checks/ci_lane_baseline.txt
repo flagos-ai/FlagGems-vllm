@@ -1,3 +1,0 @@
-# Lane entries that are already wrong upstream and are not ours to fix here.
-# Format: <lane>: <path>. Anything not listed is a hard error.
-iluvatar: tests/test_mul.py
