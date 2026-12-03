@@ -157,9 +157,7 @@ from flaggems_vllm.ops.fused_marlin_moe import fused_marlin_moe
 from flaggems_vllm.ops.fused_moe import (
     dispatch_fused_moe_kernel,
     fused_experts_impl,
-    inplace_fused_experts,
     invoke_fused_moe_triton_kernel,
-    outplace_fused_experts,
 )
 from flaggems_vllm.ops.fused_moe_lora import fused_moe_lora
 from flaggems_vllm.ops.geglu import dgeglu, geglu
@@ -490,7 +488,6 @@ __all__ = [
     "ihc_post_ref",
     "ihc_pre",
     "indexer_k_quant_and_cache",
-    "inplace_fused_experts",
     "insert_context_kv",
     "instance_norm",
     "invoke_fused_moe_triton_kernel",
@@ -531,7 +528,6 @@ __all__ = [
     "mv",
     "NULL_BLOCK_ID",
     "outer",
-    "outplace_fused_experts",
     "pack_seq_triton",
     "pad_attention_heads",
     "pad_indexer_heads",
