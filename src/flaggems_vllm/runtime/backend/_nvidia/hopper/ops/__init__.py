@@ -43,3 +43,7 @@ if _triton_version_utils.has_triton_tle(3, 6, 0):
     )
 
     __all__.append("megamoe_fp8")
+
+from .qsa_sparse_paged_attention import qsa_sparse_paged_attention  # noqa: F401
+
+__all__.append("qsa_sparse_paged_attention")
