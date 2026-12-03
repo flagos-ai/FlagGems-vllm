@@ -287,7 +287,8 @@ class Dsv41OProjBenchmark(base.Benchmark):
         device = flaggems_vllm.device
         for t, g, h, r in self.shapes:
             inputs = _make_inputs(t, g, h, r, device, bf16_weight=self.bf16_weight)
-            # Compile, tune, and build any cached INT8 weights before timing.
+            # Compile / tune outside the timed region. On Hygon the gems call
+            # also builds the cached INT8 weight.
             if self.torch_op is not None:
                 self.torch_op(*inputs)
             self.gems_op(*inputs)

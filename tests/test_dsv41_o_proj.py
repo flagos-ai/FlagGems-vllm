@@ -410,7 +410,7 @@ def test_dsv41_o_proj_single_launch_cudagraph_replay():
     n_groups, hpg, rank = GROUP_CONFIGS[0]
     attn_out, pos, csc, w, ws = make_inputs(32, n_groups, hpg, rank)
     ref = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
-    out = torch.empty_like(ref, dtype=torch.bfloat16)
+    out = torch.empty_like(ref)
     call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank, out=out)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
@@ -783,7 +783,7 @@ def test_dsv41_o_proj_hygon_bf16_split_is_deterministic_and_replays():
             torch.cuda.current_stream(attn_out.device), attn_out.device
         )
         assert counters.sum().item() == 0
-        out = torch.empty_like(ref, dtype=torch.bfloat16)
+        out = torch.empty_like(ref)
         call_gems(attn_out, pos, csc, w16, None, n_groups, hpg, rank, out=out)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
@@ -841,7 +841,7 @@ def test_dsv41_o_proj_hygon_cudagraph_replay():
     for num_tokens in (32, 300):  # fused split-K, then two kernels
         attn_out, pos, csc, w, ws = make_inputs(num_tokens, n_groups, hpg, rank)
         ref = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
-        out = torch.empty_like(ref, dtype=torch.bfloat16)
+        out = torch.empty_like(ref)
         call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank, out=out)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
@@ -875,7 +875,7 @@ def test_dsv41_o_proj_hygon_int32_positions_and_layouts():
     assert torch.equal(res, ref)
     w3 = w.view(n_groups, rank, -1)
     ws3 = ws.view(n_groups, rank // QUANT_BLOCK, -1)
-    out = torch.empty_like(ref, dtype=torch.bfloat16)
+    out = torch.empty_like(ref)
     res = call_gems(attn_out, pos, csc, w3, ws3, n_groups, hpg, rank, out=out)
     assert res is out and torch.equal(out, ref)
     seen = []
@@ -999,6 +999,9 @@ def test_dsv41_o_proj_metax_accuracy(num_tokens, n_groups, hpg, rank, weight_dty
 
 
 def test_dsv41_o_proj_metax_cache_updates_and_empty():
+    from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
+
+    assert flaggems_vllm.dsv41_o_proj is dsv41_o_proj
     groups, hpg, rank = 1, 8, 128
     attn, pos, cache, weight, scale = make_inputs(2, groups, hpg, rank)
     weight = weight.view(groups, rank, -1)

@@ -46,7 +46,6 @@ cast); its FP8 payload is converted to INT8 the same way, skipping RoPE.
 import logging
 import weakref
 from collections import OrderedDict
-from threading import Lock
 from typing import Callable, Optional, Sequence, Tuple, Union
 
 import torch
@@ -209,7 +208,7 @@ def _inv_rope_quant_int8_kernel(
 def _compact_rope_supported(head_dim: int, rope_dim: int) -> bool:
     if head_dim & (head_dim - 1) != 0:
         return False
-    if rope_dim < 2 or rope_dim & (rope_dim - 1) != 0:
+    if rope_dim & (rope_dim - 1) != 0:
         return False
     return head_dim % rope_dim == 0
 
@@ -292,7 +291,6 @@ def _quant_buffers(
 
 _MODULE_CACHE = weakref.WeakKeyDictionary()
 _TENSOR_CACHE = OrderedDict()
-_TENSOR_CACHE_LOCK = Lock()
 _TENSOR_CACHE_BYTES = 0
 _TENSOR_CACHE_LIMIT = 512 << 20
 
@@ -329,36 +327,7 @@ def _quantize_weight_int8(
         BLOCK=_CAST_BLOCK,
         num_warps=4,
     )
-    scale_out = torch.empty(scale.shape, dtype=scale.dtype, device=scale.device)
-    _rescale_weight_kernel[(triton.cdiv(scale.numel(), _CAST_BLOCK),)](
-        scale,
-        scale_out,
-        *scale.shape,
-        *scale.stride(),
-        _FP8_TO_INT8,
-        BLOCK=_CAST_BLOCK,
-        num_warps=4,
-    )
-    return out, scale_out
-
-
-@triton.jit
-def _rescale_weight_kernel(
-    scale,
-    out,
-    G: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    SG: tl.constexpr,
-    SN: tl.constexpr,
-    SK: tl.constexpr,
-    FACTOR: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    offset = (idx // (N * K)) * SG + ((idx // K) % N) * SN + (idx % K) * SK
-    vals = tl.load(scale + offset, idx < G * N * K, other=0)
-    tl.store(out + idx, vals * FACTOR, idx < G * N * K)
+    return out, (scale * _FP8_TO_INT8).contiguous()
 
 
 def _cache_key(weight: torch.Tensor, scale: torch.Tensor):
@@ -372,12 +341,9 @@ def _cache_key(weight: torch.Tensor, scale: torch.Tensor):
     )
 
 
-def _cached_weight(owner, weight: torch.Tensor, scale: torch.Tensor, *, sources=None):
+def _cached_weight(owner, weight: torch.Tensor, scale: torch.Tensor):
     """Return the cached INT8 ``(weight, scale)``; weights are model parameters."""
     global _TENSOR_CACHE_BYTES
-    if weight.is_inference() or scale.is_inference():
-        # Inference tensors have no version counter to detect parameter updates.
-        return _quantize_weight_int8(weight, scale)
     key = _cache_key(weight, scale)
 
     if isinstance(owner, torch.nn.Module):
@@ -391,39 +357,18 @@ def _cached_weight(owner, weight: torch.Tensor, scale: torch.Tensor, *, sources=
             pass
         return quantized
 
-    if sources is not None:
-        key += (
-            weight.device,
-            torch_device_fn.current_stream(weight.device).cuda_stream,
-            *(id(t) for t in sources),
-        )
-    with _TENSOR_CACHE_LOCK:
-        entry = _TENSOR_CACHE.get(key)
-        if entry is not None:
-            refs, quantized = entry
-            if refs is None or all(ref() is t for ref, t in zip(refs, sources)):
-                _TENSOR_CACHE.move_to_end(key)
-                return quantized
+    entry = _TENSOR_CACHE.get(key)
+    if entry is not None:
+        _TENSOR_CACHE.move_to_end(key)
+        return entry
 
     quantized = _quantize_weight_int8(weight, scale)
     nbytes = quantized[0].numel() + quantized[1].numel() * 4
-    # A cache miss during capture has no materialized data before replay.
-    if nbytes > _TENSOR_CACHE_LIMIT or (
-        sources is not None and torch_device_fn.is_current_stream_capturing()
-    ):
-        return quantized
-
-    refs = None if sources is None else tuple(weakref.ref(t) for t in sources)
-    with _TENSOR_CACHE_LOCK:
-        previous = _TENSOR_CACHE.pop(key, None)
-        if previous is not None:
-            _, old = previous
-            _TENSOR_CACHE_BYTES -= old[0].numel() + old[1].numel() * 4
-        while _TENSOR_CACHE and _TENSOR_CACHE_BYTES + nbytes > _TENSOR_CACHE_LIMIT:
-            _, (_, evicted) = _TENSOR_CACHE.popitem(last=False)
-            _TENSOR_CACHE_BYTES -= evicted[0].numel() + evicted[1].numel() * 4
-        _TENSOR_CACHE[key] = refs, quantized
-        _TENSOR_CACHE_BYTES += nbytes
+    while _TENSOR_CACHE and _TENSOR_CACHE_BYTES + nbytes > _TENSOR_CACHE_LIMIT:
+        _, evicted = _TENSOR_CACHE.popitem(last=False)
+        _TENSOR_CACHE_BYTES -= evicted[0].numel() + evicted[1].numel() * 4
+    _TENSOR_CACHE[key] = quantized
+    _TENSOR_CACHE_BYTES += nbytes
     return quantized
 
 
@@ -542,60 +487,6 @@ def _weight_supported(
         o_lora_rank // _QUANT_BLOCK,
         reduction // _QUANT_BLOCK,
     )
-
-
-def _dsv41_fp8_o_proj(
-    o,
-    positions,
-    cos_sin_cache,
-    weight,
-    scale,
-    source_weight,
-    source_scale,
-    z,
-    heads_per_group,
-    nope_dim,
-    rope_dim,
-):
-    """Run the MetaX INT8 projection into the caller's grouped output view."""
-    groups, _, rank = z.shape
-    head_dim = nope_dim + rope_dim
-    if (
-        not _compact_rope_supported(head_dim, rope_dim)
-        or head_dim % _QUANT_BLOCK
-        or nope_dim % _QUANT_BLOCK != _QUANT_BLOCK - rope_dim
-        or not weight.is_contiguous()
-        or not _weight_supported(
-            weight, scale, groups, rank, heads_per_group * head_dim
-        )
-    ):
-        raise NotImplementedError("dsv41_o_proj: unsupported MetaX FP8 shape or layout")
-
-    with torch_device_fn.device(o.device):
-        act_i8, act_scale_i8 = _quant_buffers(o, groups, heads_per_group)
-        weight_i8, weight_scale_i8 = _cached_weight(
-            None, weight, scale, sources=(source_weight, source_scale)
-        )
-        _launch_quant_int8(
-            o,
-            positions,
-            cos_sin_cache,
-            act_i8,
-            act_scale_i8,
-            0,
-            groups,
-            heads_per_group,
-            rope_dim,
-        )
-        w8a8_block_int8_bmm(
-            act_i8,
-            weight_i8,
-            act_scale_i8,
-            weight_scale_i8,
-            block_size=(_QUANT_BLOCK, _QUANT_BLOCK),
-            z=z,
-            output_dtype=torch.bfloat16,
-        )
 
 
 def deep_gemm_fp8_o_proj(
