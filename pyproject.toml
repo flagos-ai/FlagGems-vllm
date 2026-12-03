@@ -59,6 +59,7 @@ test-nvidia = [
 # baselines. Each extra targets exactly one backend image.
 nvidia = [
     "vllm @ https://files.pythonhosted.org/packages/a5/0d/0b15fda9a56ac485ebb607e466f0e3386c8c115bafeced6514298bd325b5/vllm-0.32.0-cp38-abi3-manylinux_2_28_x86_64.whl",
+    "flash-mla-fp8",  # Native per-token FP8 decode reference on Hopper.
 ]
 ascend = [
     "vllm-ascend==0.32.0rc1",
@@ -130,9 +131,10 @@ exclude-dependencies = [
     "flash_attn_3", "flash_mla", "deep-gemm", "sageattention",
 ]
 
-no-build-isolation-package = ["vllm-musa"]
+no-build-isolation-package = ["vllm-musa", "flash-mla-fp8"]
 
 [tool.uv.sources]
+flash-mla-fp8 = { git = "https://github.com/meituan-longcat/FlashMLA.git", rev = "a29b228de7f4152f10afc9d3ad1b95dd3aa52ec3", extra = "nvidia" }
 aiter-dtk = { path = "tools/aiter_wrapper" }
 vllm-musa = { path = "tools/vllm_musa_wrapper" }
 tilelang-musa = { index = "mthreads" }
