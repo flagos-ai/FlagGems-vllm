@@ -14,6 +14,11 @@
 from __future__ import annotations
 
 import math
+from importlib import import_module
+from inspect import signature
+from itertools import accumulate
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -46,10 +51,15 @@ except (ImportError, AttributeError) as exc:  # pragma: no cover
     )
 
 try:
-    import vllm._custom_ops  # noqa: F401 - loads torch.ops._C
+    from vllm import _custom_ops
 
-    _HAS_VLLM_SELECTIVE_SCAN = hasattr(torch.ops._C, "selective_scan_fwd")
-except (ImportError, AttributeError, RuntimeError):
+    # A compatible schema can exist without a CUDA/HIP kernel on vendor builds.
+    _HAS_VLLM_SELECTIVE_SCAN = torch._C._dispatch_has_kernel_for_dispatch_key(
+        "_C::selective_scan_fwd", "CUDA"
+    ) and len(torch.ops._C.selective_scan_fwd.default._schema.arguments) == len(
+        signature(_custom_ops.selective_scan_fwd).parameters
+    )
+except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
     _HAS_VLLM_SELECTIVE_SCAN = False
 
 
@@ -282,7 +292,7 @@ def _torch_selective_scan_reference(
     has_initial_state: torch.Tensor | None,
     null_block_id: int,
 ) -> torch.Tensor:
-    """Exact FP32 sequential SSM reference when vLLM._C.selective_scan_fwd is absent."""
+    """FP32 sequential SSM reference when the native vLLM scan is unavailable."""
     intermediate_size, total_tokens = u.shape
     state_size = A.shape[1]
     out = torch.empty_like(u)
@@ -760,6 +770,12 @@ def test_mamba_mixer_export_and_vendor_dispatch():
         )
 
         assert flaggems_vllm.mamba_mixer is hygon_mamba_mixer
+    elif flaggems_vllm.vendor_name == "metax":
+        from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import (
+            mamba_mixer as metax_mamba_mixer,
+        )
+
+        assert flaggems_vllm.mamba_mixer is metax_mamba_mixer
     elif flaggems_vllm.vendor_name == "nvidia":
         assert flaggems_vllm.mamba_mixer is flaggems_vllm.ops.mamba_mixer
 
@@ -875,3 +891,186 @@ def test_mamba_mixer_prefill_multi_chunk_matches_reference(dtype, use_rms_norm):
         dtype,
         name="Multi-chunk prefill SSM State",
     )
+
+
+@pytest.mark.mamba_mixer
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "nvidia", reason="NVIDIA Hopper prefill"
+)
+@pytest.mark.parametrize(
+    "lengths,state_size,dtype,expected_paths",
+    [
+        pytest.param((24, 38), 16, torch.float16, (False, False), id="average-31"),
+        pytest.param((24, 40), 9, torch.bfloat16, (True, True), id="average-32"),
+        pytest.param((32,) * 16, 16, torch.float32, (True, True), id="16-sequences"),
+        pytest.param((32,) * 17, 16, torch.bfloat16, (False, True), id="17-sequences"),
+        pytest.param((41,), 17, torch.float16, (True, False), id="state-size-17"),
+        pytest.param(
+            (1, 0, 108, 21), 16, torch.bfloat16, (True, True), id="mixed-cache"
+        ),
+        pytest.param((71,), 16, torch.float32, (True, True), id="no-cache"),
+        pytest.param((0,), 16, torch.float32, (False, False), id="zero-tokens"),
+    ],
+)
+def test_mamba_mixer_hopper_prefill_boundaries(
+    monkeypatch, lengths, state_size, dtype, expected_paths
+):
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (9, 0):
+        pytest.skip("Hopper compute capability required")
+
+    mixer = import_module("flaggems_vllm.ops.mamba_mixer")
+    torch.manual_seed(2030)
+    hidden_size, intermediate_size, kernel_size = 64, 70, 7
+    total_tokens = sum(lengths)
+    weights = _make_weights(
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        state_size=state_size,
+        time_step_rank=8,
+        kernel_size=kernel_size,
+        dtype=dtype,
+        device=device,
+        use_rms_norm=True,
+    )
+    hidden = _randn(
+        (total_tokens + 3, hidden_size), device=device, dtype=dtype, scale=0.1
+    )
+    options = dict(
+        activation=None,
+        use_rms_norm=True,
+        num_actual_tokens=total_tokens,
+    )
+    conv_initial = ssm_initial = None
+    if len(lengths) > 1 or state_size > 16:
+        cache_slots = len(lengths) + 1
+        conv_initial = _randn(
+            (cache_slots, kernel_size - 1, intermediate_size),
+            device=device,
+            dtype=torch.float32,
+            scale=0.02,
+        ).transpose(1, 2)
+        ssm_initial = _randn(
+            (cache_slots, state_size, intermediate_size),
+            device=device,
+            dtype=dtype,
+            scale=0.02,
+        ).transpose(1, 2)
+        slots = list(range(1, cache_slots))
+        if 0 in lengths:
+            slots[-2:] = [NULL_BLOCK_ID, -1]
+        options.update(
+            query_start_loc=torch.tensor(
+                [0, *accumulate(lengths)], dtype=torch.int32, device=device
+            ),
+            cache_indices=torch.tensor(slots, dtype=torch.int32, device=device),
+            has_initial_state=torch.ones(len(lengths), dtype=torch.bool, device=device),
+        )
+
+    def run():
+        output = torch.full_like(hidden, 123)
+        conv = (
+            _clone_preserve_strides(conv_initial) if conv_initial is not None else None
+        )
+        ssm = _clone_preserve_strides(ssm_initial) if ssm_initial is not None else None
+        with torch.inference_mode():
+            result = triton_mamba_mixer(
+                hidden,
+                **weights,
+                **options,
+                output=output,
+                conv_state=conv,
+                ssm_state=ssm,
+            )
+        assert result is output
+        assert torch.equal(
+            output[total_tokens:], torch.full_like(output[total_tokens:], 123)
+        )
+        return output, conv, ssm
+
+    # The same input through the original kernels isolates the effect of tiling.
+    with monkeypatch.context() as reference:
+        reference.setattr(mixer, "device", SimpleNamespace(vendor_name="generic"))
+        expected = run()
+
+    conv_launch = MagicMock()
+    conv_launch.__getitem__.side_effect = (
+        mixer._mamba_conv1d_tiled_prefill_kernel.__getitem__
+    )
+    scan_launch = MagicMock()
+    scan_launch.__getitem__.side_effect = (
+        mixer._mamba_chunked_prefill_scan_kernel.__getitem__
+    )
+    monkeypatch.setattr(mixer, "_mamba_conv1d_tiled_prefill_kernel", conv_launch)
+    monkeypatch.setattr(mixer, "_mamba_chunked_prefill_scan_kernel", scan_launch)
+    actual = run()
+    assert (
+        conv_launch.__getitem__.called,
+        scan_launch.__getitem__.called,
+    ) == expected_paths
+
+    for name, result, baseline in zip(
+        ("output", "conv cache", "SSM cache"), actual, expected
+    ):
+        if baseline is not None:
+            _assert_close(result, baseline, result.dtype, name=name)
+
+
+@pytest.mark.mamba_mixer
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX prefill tiles")
+@pytest.mark.parametrize(
+    "with_cache,state_size,total_tokens",
+    [(False, 9, 197), (True, 9, 197), (True, 16, 2567)],
+    ids=["no-cache", "packed-cache", "long-prefill-tle-eligible"],
+)
+def test_mamba_mixer_metax_prefill_tiles(with_cache, state_size, total_tokens):
+    device = torch.device("cuda", torch.cuda.current_device())
+    dtype = torch.bfloat16
+    torch.manual_seed(2029)
+    weights = _make_weights(
+        hidden_size=32,
+        intermediate_size=70,
+        time_step_rank=16,
+        state_size=state_size,
+        kernel_size=7,
+        dtype=dtype,
+        device=device,
+        use_rms_norm=False,
+    )
+    hidden_states = _randn((total_tokens, 32), device=device, dtype=dtype, scale=0.15)
+    reference_cache_args = {}
+    metax_cache_args = {}
+    if with_cache:
+        reference, metax = _make_cache_pair(
+            cache_slots=5,
+            intermediate_size=70,
+            kernel_size=7,
+            state_size=state_size,
+            activation_dtype=dtype,
+            device=device,
+        )
+        metadata = {
+            "query_start_loc": torch.tensor(
+                [0, 0, 1, 97, 104, total_tokens], dtype=torch.int32, device=device
+            ),
+            "cache_indices": torch.tensor(
+                [4, 1, -1, 0, 2], dtype=torch.int32, device=device
+            ),
+            "has_initial_state": torch.ones(5, dtype=torch.bool, device=device),
+        }
+        reference_cache_args = dict(
+            conv_state=reference[0], ssm_state=reference[1], **metadata
+        )
+        metax_cache_args = dict(conv_state=metax[0], ssm_state=metax[1], **metadata)
+
+    with torch.inference_mode():
+        expected = flaggems_vllm.ops.mamba_mixer(
+            hidden_states, **weights, activation=None, **reference_cache_args
+        )
+        actual = triton_mamba_mixer(
+            hidden_states, **weights, activation=None, **metax_cache_args
+        )
+    _assert_close(actual, expected, dtype, name="MetaX prefill output")
+    if with_cache:
+        _assert_close(metax[0], reference[0], dtype, name="MetaX prefill Conv State")
+        _assert_close(metax[1], reference[1], dtype, name="MetaX prefill SSM State")
