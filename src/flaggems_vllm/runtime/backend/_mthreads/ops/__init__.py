@@ -47,6 +47,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._mthreads.ops.gdn_w8a16 import (
     chunk_gated_delta_rule_w8a16_fp8,
     gated_delta_rule_decode_w8a16_fp8,
@@ -104,6 +105,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
+    "fused_q",
     "fused_q_kv_rmsnorm",
     "gated_delta_rule_decode_w8a16_fp8",
     "gdn_w8a16",
