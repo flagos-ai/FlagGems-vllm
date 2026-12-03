@@ -17,8 +17,8 @@
 
 Preparation and native layer construction occur outside timed calls. Public
 operator dispatch, fresh output allocation and the single fused launch remain
-in the callable passed to GenericBenchmark. The default is Eager operator
-timing over the four core shapes. Pass --level comprehensive to run all 50.
+in the callable passed to GenericBenchmark. Run with the repository options
+--mode operator --level core, or --level comprehensive for all 50 shapes.
 """
 
 from contextlib import contextmanager
@@ -195,11 +195,7 @@ def _megagate_inputs(shape, dtype, device, *, build_baseline):
 @pytest.mark.megagate
 @pytest.mark.skipif(not METAX_MEGAGATE_AVAILABLE, reason="Requires MetaX GPU")
 @torch.inference_mode()
-def test_megagate(tmp_path, monkeypatch):
-    if not Config.mode_explicit:
-        monkeypatch.setattr(Config, "mode", consts.BenchMode.OPERATOR)
-    if not Config.level_explicit:
-        monkeypatch.setattr(Config, "bench_level", consts.BenchLevel.CORE)
+def test_megagate(tmp_path):
     if Config.mode != consts.BenchMode.OPERATOR:
         pytest.skip("MetaX MegaGate benchmark requires Eager --mode operator")
     with _native_baseline(tmp_path / "rendezvous") as build_baseline:
