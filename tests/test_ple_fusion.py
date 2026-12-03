@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from baseline.ple_gate_norm import native
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.qwen4.ple_fusion import (
     can_use_ple_gate_norm_triton,
@@ -132,7 +133,15 @@ def test_ple_gate_norm_backend(dtype, tokens, caplog):
     query = torch.randn_like(key)
     value = torch.randn((tokens, 2560), device=device, dtype=dtype)
     weights = [torch.randn(10240, device=device, dtype=dtype) for _ in range(3)]
-    expected = _gate_norm_reference(key, query, value, *weights, 1e-6)
+    # The PLE gate modulates the per-layer embedding before convolution.
+    original_gate = native() if tokens else None
+    if original_gate is not None:
+        expected = tuple(
+            output.view_as(key)
+            for output in original_gate(key, query, value, *weights, 4, 1e-6)
+        )
+    else:
+        expected = _gate_norm_reference(key, query, value, *weights, 1e-6)
     gated = torch.empty_like(key)
     normalized = torch.empty_like(key)
     module = f"flaggems_vllm.runtime.backend._{vendor}.ops.qwen4.ple_fusion"
