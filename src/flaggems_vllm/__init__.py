@@ -67,3 +67,6 @@ __all__ = [
     "triton_reshape_and_cache_flash_per_token_head_quant",
     "use_symm_mem",
 ]
+
+if "megagate" in globals():
+    __all__.append("megagate")
