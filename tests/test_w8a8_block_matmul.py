@@ -32,7 +32,7 @@ MNK_SHAPES = [
 ]
 
 # Retain INT8 absolute tolerances without scaling them by K. The common
-# assertion supplies the relative tolerance for BF16 output.
+# assertion supplies the relative tolerance for FP16 output.
 INT8_ATOL = 2e-2
 
 
@@ -96,6 +96,13 @@ def test_w8a8_block_matmul(M, N, K):
     output_dtype = torch.float16
     if not hasattr(flaggems_vllm, "w8a8_block_matmul"):
         pytest.skip("W8A8 block matmul is unavailable on this architecture")
+    try:
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            w8a8_triton_block_scaled_mm,
+        )
+    except ImportError:
+        w8a8_triton_block_scaled_mm = None
+
     if IS_INT8:
         dtype = torch.int8
     elif flaggems_vllm.vendor_name == "mthreads":
@@ -119,13 +126,19 @@ def test_w8a8_block_matmul(M, N, K):
     A, B, As, Bs = _make_inputs(
         M, N, K, dtype, block_size, scale_offset=0.0 if IS_INT8 else 0.005
     )
-    ref_out = _reference(A, B, As, Bs, block_n, block_k).to(output_dtype)
+    if w8a8_triton_block_scaled_mm is None:
+        ref_out = _reference(A, B, As, Bs, block_n, block_k).to(output_dtype)
+    else:
+        ref_out = w8a8_triton_block_scaled_mm(
+            A, B, As, Bs, block_size, output_dtype=output_dtype
+        )
+    ref_out = utils.to_reference(ref_out)
     res_out = flaggems_vllm.w8a8_block_matmul(
         A, B, As, Bs, block_size, output_dtype=output_dtype
     )
     assert res_out.dtype == output_dtype
     utils.gems_assert_close(
-        res_out.cpu() if IS_INT8 else res_out,
+        res_out.to(ref_out.device),
         ref_out,
         dtype=output_dtype,
         reduce_dim=1 if IS_INT8 else K,

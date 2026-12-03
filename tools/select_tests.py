@@ -86,6 +86,15 @@ FULL_BENCHMARK_TRIGGER_FILES = {
     "benchmark/performance_utils.py",
 }
 
+THEAD_MEGAPREATTENTION_SOURCES = (
+    "megapreattention.py",
+    "megapreattention_kernel.py",
+    "_sailshmem/__init__.py",
+    "_sailshmem/bootstrap.cpp",
+    "_sailshmem/p2p.cu",
+)
+
+
 # Some existing tests do not follow the source-stem naming convention, so keep
 # a small explicit map here to avoid missing those tests.
 THEAD_MARLIN_SOURCE = (
@@ -93,6 +102,16 @@ THEAD_MARLIN_SOURCE = (
 )
 
 EXPLICIT_SOURCE_TO_TESTS = {
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "tests/test_megapreattention.py"
+        ]
+        for name in THEAD_MEGAPREATTENTION_SOURCES
+    },
+    "src/flaggems_vllm/ops/rejection_sampler.py": [
+        "tests/test_gather_draft_sampled.py",
+        "tests/test_rejection_sampler.py",
+    ],
     "conftest.py": ["tests/test_fused_matmul_reduce_scatter.py"],
     "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [
         "tests/test_fused_matmul_reduce_scatter.py"
@@ -289,6 +308,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
+        "tests/test_fused_q_mthreads.py",
+        "tests/test_fused_q_contract.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/fused/moe_sum.py": [
         "tests/test_fused_experts_impl.py",
         "tests/test_moe_sum.py",
@@ -303,6 +326,16 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "benchmark/test_megapreattention.py"
+        ]
+        for name in THEAD_MEGAPREATTENTION_SOURCES
+    },
+    "src/flaggems_vllm/ops/rejection_sampler.py": [
+        "benchmark/test_gather_draft_sampled.py",
+        "benchmark/test_rejection_sampler.py",
+    ],
     "conftest.py": ["benchmark/test_fused_matmul_reduce_scatter.py"],
     "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [
         "benchmark/test_fused_matmul_reduce_scatter.py"
@@ -487,6 +520,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
+        "benchmark/test_fused_q.py",
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/fused/moe_sum.py": [
         "benchmark/test_fused_moe.py",

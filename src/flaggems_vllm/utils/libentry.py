@@ -22,7 +22,6 @@ import multiprocessing
 import os
 import time
 from abc import abstractmethod
-from collections import OrderedDict
 from functools import cached_property
 from itertools import starmap
 from pathlib import Path
@@ -77,6 +76,13 @@ def _supports_flagtune_cost_model(tuner: Any) -> bool:
         and getattr(tuner, "_flagtune_op_id", None) is not None
         and getattr(tuner, "_flagtune_variant", None) is not None
     )
+
+
+def _flagtune_failure_state(tuner, arguments):
+    if not cost_model._COST_MODEL_DISABLED_OPS:
+        return None, False
+    key = cost_model.failure_key(tuner, arguments)
+    return key, cost_model.is_auto_disabled(*key)
 
 
 def _infer_tensor_dtypes(values: Iterable[Any]) -> Tuple[Any, ...]:
@@ -468,7 +474,7 @@ class LibTuner(triton.runtime.Autotuner):
         ).hexdigest()[:12]
         return f"{base}_benchmark_{protocol_hash}"
 
-    def apply_flagtune(self, arguments=None):
+    def apply_flagtune(self, arguments=None, *, failure_state=None):
         supports_cost_model = _supports_flagtune_cost_model(self)
         if self._flagtune_op_name is None and not supports_cost_model:
             return False
@@ -479,11 +485,14 @@ class LibTuner(triton.runtime.Autotuner):
         intent = runtime.resolve_cost_model_intent(
             supports_cost_model=supports_cost_model
         )
-        key = cost_model.failure_key(self, arguments or {})
-        self._flagtune_failure_key = key
-        auto_disabled = (
-            intent is runtime.CostModelIntent.AUTO and cost_model.is_auto_disabled(*key)
-        )
+        if failure_state is None:
+            failure_state = (
+                _flagtune_failure_state(self, arguments or {})
+                if supports_cost_model
+                else (None, False)
+            )
+        self._flagtune_failure_key, disabled = failure_state
+        auto_disabled = disabled and intent is runtime.CostModelIntent.AUTO
         # A changed effective mode invalidates this entry's compiled dispatch
         # caches. REQUIRED deliberately ignores the AUTO fuse.
         mode = runtime.resolve_tuning_mode(
@@ -531,7 +540,13 @@ class LibTuner(triton.runtime.Autotuner):
         return configs, expand_config["strategy"]
 
     def get_benchmark_key(self, args):
-        key = tuple(args[k] for k in self.keys if k in args)
+        # SQL cache columns require scalar keys. Encode composite arguments
+        # without applying the strategy's shape bucketing to measurements.
+        values = (args[k] for k in self.keys if k in args)
+        key = tuple(
+            repr(value) if isinstance(value, (tuple, list)) else value
+            for value in values
+        )
         key += tuple(str(dtype) for dtype in _infer_tensor_dtypes(args.values()))
         return key + tuple(self._benchmark_protocol)
 
@@ -687,16 +702,14 @@ class LibTuner(triton.runtime.Autotuner):
     def run(self, *args, **kwargs):
         self.benchmark_success_count = 0
         self.benchmark_cache_hit_count = 0
-        # Bind this invocation before consulting its model's failure state.
         self.nargs = dict(zip(self.arg_names, args))
-        # Direct callers must reselect when switching model identities, and
-        # revisit a failed identity before a best-config cache hit bypasses it.
-        if _supports_flagtune_cost_model(self) and cost_model._COST_MODEL_DISABLED_OPS:
+        if cost_model._COST_MODEL_DISABLED_OPS and _supports_flagtune_cost_model(self):
+            # Another host thread may have changed the selection while LibEntry waited.
             arguments = {**self.nargs, **kwargs}
-            key = cost_model.failure_key(self, arguments)
-            disabled = cost_model.is_auto_disabled(*key)
+            state = _flagtune_failure_state(self, arguments)
+            key, disabled = state
             if key != getattr(self, "_flagtune_failure_key", None) or disabled:
-                self.apply_flagtune(arguments)
+                self.apply_flagtune(arguments, failure_state=state)
         run_mode = getattr(self, "_run_mode", "normal")
         self._flagtune_fallback_cache = None
         bypass_config_cache = run_mode != "normal"
@@ -705,9 +718,6 @@ class LibTuner(triton.runtime.Autotuner):
             self.seen_tuned_metas = {}  # flagtree aabs: deduplicate tuned meta
         self._last_benchmark_args = tuple(args)
         self._last_benchmark_meta = dict(kwargs)
-        # `arg_names` corresponds to the arguments of the `JITFunction`'s signature,
-        # so please make sure the orders of `arg_names` and `args` match.
-        self.nargs = dict(zip(self.arg_names, args))
         used_cached_result = True
         cost_model_mode = (
             getattr(self, "_flagtune_mode", runtime.TuningMode.DEFAULT)
@@ -1054,6 +1064,7 @@ class LibEntry(triton.KernelInterface):
         ]
         self.lock = multiprocessing.Lock()
         self.signature = fn.signature
+        self._param_names = tuple(self.signature.parameters)
         self._kernel_params = frozenset(p.name for p in self.jit_function.params)
 
     @staticmethod
@@ -1081,11 +1092,11 @@ class LibEntry(triton.KernelInterface):
             apply_flagtune = getattr(fn, "apply_flagtune", None)
             if apply_flagtune is not None:
                 if _supports_flagtune_cost_model(fn):
-                    if cost_model._COST_MODEL_DISABLED_OPS:
-                        key = cost_model.failure_key(fn, arguments)
-                        if cost_model.is_auto_disabled(*key):
-                            failure_states.append(key)
-                    changed = apply_flagtune(arguments) or changed
+                    state = _flagtune_failure_state(fn, arguments)
+                    key, disabled = state
+                    if disabled:
+                        failure_states.append(key)
+                    changed = apply_flagtune(arguments, failure_state=state) or changed
                 else:
                     changed = apply_flagtune() or changed
             fn = getattr(fn, "fn", None)
@@ -1101,21 +1112,23 @@ class LibEntry(triton.KernelInterface):
                 cache.clear()
             self._cpu_cache.clear()
 
+    @cached_property
+    def _tensor_key(self):
+        if runtime.device.vendor_name == "hygon" and hasattr(triton.backends, "hcu"):
+            from triton.backends.hcu.compiler import HIPBackend
+
+            if hasattr(HIPBackend, "get_tensor_specialization"):
+                return lambda arg: (
+                    arg.dtype,
+                    arg.data_ptr() % self.divisibility == 0,
+                    HIPBackend.get_tensor_specialization(arg),
+                )
+        return lambda arg: (arg.dtype, arg.data_ptr() % self.divisibility == 0)
+
     def key(self, spec_args, dns_args, const_args):
         def spec_arg(arg):
             if hasattr(arg, "data_ptr"):
-                if runtime.device.vendor_name == "hygon" and hasattr(
-                    triton.backends, "hcu"
-                ):
-                    from triton.backends.hcu.compiler import HIPBackend
-
-                    if hasattr(HIPBackend, "get_tensor_specialization"):
-                        return (
-                            arg.dtype,
-                            arg.data_ptr() % self.divisibility == 0,
-                            HIPBackend.get_tensor_specialization(arg),
-                        )
-                return (arg.dtype, arg.data_ptr() % self.divisibility == 0)
+                return self._tensor_key(arg)
             return (type(arg), arg)
 
         def dns_arg(arg):
@@ -1165,8 +1178,8 @@ class LibEntry(triton.KernelInterface):
         spec_args = []  # specialize arguments
         dns_args = []  # do not specialize arguments
         const_args = []  # constexpr arguments
-        k_args = OrderedDict()
-        param_names = list(self.signature.parameters.keys())
+        k_args = {}
+        param_names = self._param_names
         for i, arg in enumerate(args):
             hashable_arg = arg
             if (
@@ -1313,7 +1326,7 @@ class LibEntry(triton.KernelInterface):
         if (3, 3) <= (major_version, minor_version) <= (3, 9):
             all_args = []
             missing_keys = []
-            for key in list(self.signature.parameters.keys()):
+            for key in param_names:
                 if key in k_args:
                     all_args.append(k_args[key])
                 elif key in tune_constexprs:
