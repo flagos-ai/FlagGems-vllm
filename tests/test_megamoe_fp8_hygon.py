@@ -1,0 +1,472 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Check gfx938 FP8 MegaMoE preprocessing and its public EP8 entry point."""
+
+import argparse
+import faulthandler
+import json
+import os
+import subprocess
+import sys
+from contextlib import ExitStack
+from datetime import timedelta
+from pathlib import Path
+from statistics import median
+
+import pytest
+import torch
+import torch.distributed as dist
+from triton import knobs
+
+from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8 import prepare_hidden
+
+if "--ep8-worker" in sys.argv:
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+
+
+def _is_gfx938():
+    if not torch.cuda.is_available() or torch.version.hip is None:
+        return False
+    return torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] == "gfx938"
+
+
+pytestmark = pytest.mark.skipif(not _is_gfx938(), reason="requires one gfx938 device")
+
+
+def _inputs(rows, seed, expert_pool=None, *, mask_edges=True):
+    generator = torch.Generator().manual_seed(seed)
+    hidden = torch.randn((rows, 5120), dtype=torch.bfloat16, generator=generator)
+    num_experts = 384 if expert_pool is None else expert_pool.numel()
+    ids = torch.rand((rows, num_experts), generator=generator).topk(6).indices
+    if expert_pool is not None:
+        ids = expert_pool[ids]
+    weights = torch.randn((rows, 6), generator=generator).softmax(dim=1)
+    if mask_edges:
+        hidden[0].zero_()
+        ids[:, 0] = -1
+        weights[:, 0] = 0
+        weights[:, 1] = 0
+    return hidden.cuda(), ids.cuda(), weights.cuda()
+
+
+def _random_expert_weights(device, seed):
+    generator = torch.Generator(device=device).manual_seed(seed)
+    for n, k in ((4608, 5120), (5120, 2304)):
+        w = torch.empty((48, n, k), dtype=torch.float8_e4m3fn, device=device)
+        for expert in range(48):
+            values = torch.randn(
+                (n, k), device=device, generator=generator, dtype=torch.bfloat16
+            )
+            w[expert].copy_((values * 24).to(torch.float8_e4m3fn))
+        yield w
+        yield torch.rand((48, n), device=device, generator=generator) * 0.0004 + 0.0003
+
+
+def _reference(inputs, weights, sample, rank, rows):
+    hidden, experts, mixing = inputs
+    packet = tuple(t[sample].cpu() for t in inputs)
+    packets = [None] * 8
+    dist.all_gather_object(packets, packet)
+    w1, s1, w2, s2 = weights
+    activations = torch.cat([p[0] for p in packets]).to(hidden.device).float()
+    ids = torch.cat([p[1] for p in packets])
+    route_weights = torch.cat([p[2] for p in packets])
+    fp8 = torch.float8_e4m3fn
+    qscale = activations.abs().amax(1).clamp_min(1.0e-4) / 448.0
+    qa = (activations / qscale[:, None]).clamp(-448.0, 448.0).to(fp8).float()
+    partials = torch.zeros((8 * len(sample), 6, 5120), dtype=torch.float32)
+
+    # Compute only the expert-local routes, then exchange unweighted partials
+    # with a CPU collective independent of the kernel's HIP IPC transport.
+    mask = (ids >= rank * 48) & (ids < (rank + 1) * 48) & (route_weights != 0)
+    for source, slot in mask.nonzero().tolist():
+        expert = ids[source, slot].item() - rank * 48
+        projection = (
+            torch.mv(w1[expert].float(), qa[source]) * qscale[source] * s1[expert]
+        )
+        gate, up = projection.chunk(2)
+        z = torch.nn.functional.silu(gate.clamp_max(10.0)) * up.clamp(-10.0, 10.0)
+        # HT uses a 384-channel peak and quantizes the BF16 intermediate.
+        # LL uses independent 128-channel peaks and quantizes FP32.
+        block = 384 if rows > 32 else 128
+        z = z.view(-1, block)
+        peak = z.abs().amax(1).clamp_min(1.0e-4)
+        unscaled = z.bfloat16().float() if rows > 32 else z
+        qz = (unscaled * (448.0 / peak[:, None])).clamp(-448.0, 448.0).to(fp8)
+        dequantized = (qz.float() * (peak / 448.0)[:, None]).reshape(-1)
+        partials[source, slot] = (
+            (torch.mv(w2[expert].float(), dequantized) * s2[expert])
+            .bfloat16()
+            .cpu()
+            .float()
+        )
+    dist.all_reduce(partials)
+    combined = torch.zeros((len(sample), 5120), dtype=torch.float32)
+    own = partials[rank * len(sample) : (rank + 1) * len(sample)]
+    for slot in range(6):
+        combined += own[:, slot] * mixing[sample, slot : slot + 1].cpu()
+    return combined.bfloat16().float()
+
+
+def _accuracy(call, inputs, weights, workspace, rank, tokens):
+    sample = [0, tokens // 2, tokens - 1]
+
+    def compare(output):
+        expected = _reference(inputs, weights, sample, rank, tokens)
+        actual = output[sample].float().cpu()
+        delta = actual - expected
+        row_l2 = delta.norm(dim=1) / expected.norm(dim=1).clamp_min(1.0e-8)
+        return (
+            float(row_l2.max()),
+            float(delta.abs().max()),
+            bool(torch.isfinite(output).all()),
+        )
+
+    eager = call().clone()
+    first = compare(eager)
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    dist.barrier()
+    with torch.cuda.graph(graph):
+        result = call()
+    graph.replay()
+    graph_equal = torch.equal(result, eager)
+    expert_pool = None
+    if tokens == 48:
+        # Keep the inputs random while exercising skew and empty expert queues.
+        shuffle = torch.Generator().manual_seed(4201)
+        expert_pool = torch.randperm(384, generator=shuffle)[:12]
+    for target, value in zip(inputs, _inputs(tokens, 6129 + rank, expert_pool)):
+        target.copy_(value)
+    dist.barrier()
+    graph.replay()
+    changed = compare(result)
+    graph.reset()
+    return {
+        "sampled_rows": sample,
+        "worst_sampled_row_relative_l2": max(first[0], changed[0]),
+        "max_absolute_error": max(first[1], changed[1]),
+        "finite": first[2] and changed[2],
+        "graph_matches_eager": graph_equal,
+        "changed_graph_expert_pool": (
+            384 if expert_pool is None else expert_pool.numel()
+        ),
+        "sync_status": int(workspace.sync_status.item()),
+    }
+
+
+def _pair_graphs(candidate, incumbent, pairs, repeats):
+    graphs = []
+    for call in (candidate, incumbent):
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(repeats):
+                call()
+        graph.replay()
+        torch.cuda.synchronize()
+        graphs.append(graph)
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+    measurements = []
+    for pair in range(pairs):
+        elapsed = [0.0, 0.0]
+        for index in (0, 1) if pair % 2 == 0 else (1, 0):
+            dist.barrier()
+            events[0].record()
+            graphs[index].replay()
+            events[1].record()
+            events[1].synchronize()
+            elapsed[index] = events[0].elapsed_time(events[1]) / repeats
+        critical = torch.tensor(elapsed, dtype=torch.float64)
+        dist.all_reduce(critical, op=dist.ReduceOp.MAX)
+        measurements.append(critical.tolist())
+    for graph in graphs:
+        graph.reset()
+    return {
+        "pair_ms": measurements,
+        "candidate_ms": median(pair[0] for pair in measurements),
+        "deepgemm_ms": median(pair[1] for pair in measurements),
+        "speedup": median(reference / result for result, reference in measurements),
+    }
+
+
+def _prepare_incumbent(native, inputs, w1, w2, stack):
+    tokens = inputs[0].shape[0]
+    symm = native.get_symm_buffer_for_mega_moe(
+        dist.group.WORLD,
+        384,
+        1024,
+        6,
+        5120,
+        2304,
+        cuda_graph_max_tokens_per_rank=tokens,
+    )
+    output = torch.empty_like(inputs[0])
+
+    def close():
+        torch.cuda.synchronize()
+        dist.barrier()
+        symm.destroy()
+
+    stack.callback(close)
+
+    def call():
+        native.mega_moe_preprocess(*inputs, symm, tokens)
+        native.fp8_mega_moe(
+            output,
+            w1,
+            w2,
+            symm,
+            activation_clamp=10.0,
+            tokens_all_ranks=8 * tokens,
+        )
+
+    for _ in range(2):
+        call()
+        torch.cuda.synchronize()
+        dist.barrier()
+    return call
+
+
+def _run_worker(args):
+    rank = int(os.environ["LOCAL_RANK"])
+    if rank == 0 and os.environ.get("MEGAMOE_EP8_STACKS") == "1":
+        faulthandler.dump_traceback_later(40, repeat=True)
+    torch.cuda.set_device(rank)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    dist.init_process_group("gloo", timeout=timedelta(seconds=120))
+    try:
+        import flaggems_vllm
+
+        device = torch.device("cuda", rank)
+        weights = tuple(_random_expert_weights(device, 387223 + rank))
+        if args.benchmark:
+            from deepgemm.mega import mega_moe as native
+
+            w1, s1, w2, s2 = weights
+            native_w1, native_w2 = native.transform_weights_for_mega_moe(
+                (w1, s1), (w2, s2)
+            )
+        with ExitStack() as workspaces:
+            cases = []
+            prepared_weights = {}
+            for tokens in args.tokens:
+                if rank == 0:
+                    print(f"Loading public FP8 MegaMoE on EP8, T={tokens}", flush=True)
+                inputs = _inputs(tokens, 10037 + rank, mask_edges=not args.benchmark)
+                if not args.benchmark and tokens in (33, 304):
+                    hidden, ids, route_weights = inputs
+                    inputs = hidden, ids.to(torch.int32), route_weights
+                workspace = workspaces.enter_context(
+                    flaggems_vllm.HygonFP8MegaMoEWorkspace(tokens)
+                )
+                layout = tokens <= 32
+                if layout not in prepared_weights:
+                    prepared_weights[layout] = workspace.prepare_weights(*weights)
+                packed = prepared_weights[layout]
+                workspace.warmup(*inputs, packed)
+                incumbent = (
+                    _prepare_incumbent(native, inputs, native_w1, native_w2, workspaces)
+                    if args.benchmark
+                    else None
+                )
+                cases.append((tokens, inputs, workspace, packed, incumbent))
+
+            for tokens, inputs, workspace, packed, incumbent in cases:
+                if rank == 0:
+                    print(f"Running public FP8 MegaMoE on EP8, T={tokens}", flush=True)
+
+                def candidate():
+                    return flaggems_vllm.megamoe_fp8(*inputs, packed, workspace)
+
+                if incumbent is not None:
+                    for _ in range(2):
+                        candidate()
+                        torch.cuda.synchronize()
+                        dist.barrier()
+                    record = _pair_graphs(
+                        candidate, incumbent, args.pairs, args.repeats
+                    )
+                    record["sync_status"] = int(workspace.sync_status.item())
+                else:
+                    record = _accuracy(
+                        candidate, inputs, weights, workspace, rank, tokens
+                    )
+                record.update(tokens=tokens, rank=rank)
+                path = args.output / f"t{tokens}-rank{rank}.json"
+                path.write_text(json.dumps(record, indent=2) + "\n")
+    finally:
+        dist.destroy_process_group()
+
+
+def launch_ep8(output, tokens, *, benchmark=False, pairs=8, repeats=4):
+    if torch.cuda.device_count() < 8 or any(
+        getattr(torch.cuda.get_device_properties(i), "gcnArchName", "").split(":")[0]
+        != "gfx938"
+        for i in range(8)
+    ):
+        pytest.skip("requires eight gfx938 devices")
+    if knobs.hcu.use_buffer_ops:
+        pytest.skip("requires AMDGCN_USE_BUFFER_OPS=0")
+    command = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--standalone",
+        "--nproc-per-node=8",
+        str(Path(__file__).resolve()),
+        "--ep8-worker",
+        "--output",
+        str(output),
+        "--tokens",
+        *map(str, tokens),
+    ]
+    if benchmark:
+        command.extend(
+            ("--benchmark", "--pairs", str(pairs), "--repeats", str(repeats))
+        )
+    subprocess.run(command, check=True, timeout=580)
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8(tmp_path):
+    tokens = (8, 32, 33, 48, 103, 104, 304, 1024)
+    launch_ep8(tmp_path, tokens)
+    for token in tokens:
+        for rank in range(8):
+            result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
+            assert result["finite"] and result["graph_matches_eager"], result
+            assert result["sync_status"] == 0, result
+            assert result["worst_sampled_row_relative_l2"] <= 0.03, result
+
+
+def test_megamoe_fp8_hygon_workspace_limits():
+    from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
+        HygonFP8MegaMoEWorkspace,
+    )
+
+    with pytest.raises(ValueError, match="rows per rank"):
+        HygonFP8MegaMoEWorkspace(0)
+    with pytest.raises(ValueError, match="rows per rank"):
+        HygonFP8MegaMoEWorkspace(1025)
+
+
+def _outputs(hidden, ids, weights):
+    return (
+        torch.empty_like(hidden, dtype=torch.float8_e4m3fn),
+        torch.empty(hidden.shape[0], dtype=torch.float32, device=hidden.device),
+        torch.empty_like(ids, dtype=torch.int64),
+        torch.empty_like(ids, dtype=torch.int32),
+        torch.empty_like(weights),
+    )
+
+
+def _check(inputs, outputs, placement):
+    hidden, ids, weights = inputs
+    quantized, scales, remapped_ids, active_ids, route_weights = outputs
+    x = hidden.float()
+    expected_scales = x.abs().amax(dim=1).clamp_min(1.0e-4) / 448.0
+    torch.testing.assert_close(scales, expected_scales, rtol=2e-7, atol=0)
+    normalized = (x / expected_scales[:, None]).clamp(-448.0, 448.0)
+
+    # The hardware reciprocal can select either FP8 neighbor at a midpoint.
+    # Check distance to the independently rounded value in FP8 ULPs.
+    reference = normalized.to(torch.float8_e4m3fn).float()
+    actual = quantized.float()
+    _, exponent = torch.frexp(reference.abs())
+    ulp = torch.exp2((exponent - 4).float()).clamp_min(2.0**-9)
+    assert torch.isfinite(actual).all()
+    assert ((actual - reference).abs() <= ulp).all()
+    # Away from a midpoint the selected FP8 value must agree.
+    distance = (normalized - reference).abs()
+    stable = distance < 0.20 * ulp
+    assert torch.equal(actual[stable], reference[stable])
+    assert torch.count_nonzero(actual[0]) == 0
+
+    expected_ids = ids
+    if placement is not None:
+        expected_ids = torch.where(ids >= 0, placement[ids.clamp_min(0)], ids)
+    torch.testing.assert_close(remapped_ids, expected_ids.long(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        active_ids, torch.where(weights != 0, expected_ids, -1).int(), rtol=0, atol=0
+    )
+    torch.testing.assert_close(route_weights, weights, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("rows", "remap"),
+    [(1, False), (17, True), (1024, True)],
+    ids=["zero", "tail", "long"],
+)
+@pytest.mark.parametrize("route_dtype", (torch.int32, torch.int64), ids=["i32", "i64"])
+def test_megamoe_fp8_hygon_prepare_hidden(rows, remap, route_dtype):
+    hidden, ids, weights = _inputs(rows, seed=21)
+    inputs = hidden, ids.to(route_dtype), weights
+    outputs = _outputs(*inputs)
+    placement = torch.arange(383, -1, -1, device="cuda") if remap else None
+    prepare_hidden(*inputs, *outputs, placement=placement)
+    _check(inputs, outputs, placement)
+
+
+def test_megamoe_fp8_hygon_prepare_hidden_graph():
+    inputs = _inputs(17, seed=21)
+    changed = _inputs(17, seed=42)
+    outputs = _outputs(*inputs)
+    placement = torch.arange(383, -1, -1, device="cuda")
+    epoch = torch.zeros(1, dtype=torch.int32, device="cuda")
+    status = torch.zeros_like(epoch)
+
+    def prepare():
+        prepare_hidden(
+            *inputs,
+            *outputs,
+            placement=placement,
+            device_epoch=epoch,
+            sync_status=status,
+        )
+
+    prepare()
+    epoch.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        prepare()
+
+    graph.replay()
+    _check(inputs, outputs, placement)
+    assert epoch.item() == 1
+    for destination, source in zip(inputs, changed):
+        destination.copy_(source)
+    graph.replay()
+    _check(inputs, outputs, placement)
+    assert epoch.item() == 2
+    assert status.item() == 0
+
+    epoch.fill_(0x3FFFFFFE)
+    graph.replay()
+    assert epoch.item() == 0x3FFFFFFE
+    assert status.item() == 1
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--ep8-worker", action="store_true", required=True)
+    cli.add_argument("--output", type=Path, required=True)
+    cli.add_argument("--tokens", type=int, nargs="+", required=True)
+    cli.add_argument("--benchmark", action="store_true")
+    cli.add_argument("--pairs", type=int, default=8)
+    cli.add_argument("--repeats", type=int, default=4)
+    _run_worker(cli.parse_args())

@@ -69,7 +69,11 @@ from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
-from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
+from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
+    HygonFP8MegaMoEWorkspace,
+    megamoe_fp8,
+    megamoe_int8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
@@ -126,6 +130,7 @@ __all__ = [
     "int8_einsum",
     "lightning_indexer",
     "mamba_mixer",
+    "megamoe_fp8",
     "megamoe_int8",
     "mhc_pre_broadcast",
     "moe_permute",
@@ -149,4 +154,5 @@ __all__ = [
     "triton_scaled_mm",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
+    "HygonFP8MegaMoEWorkspace",
 ]
