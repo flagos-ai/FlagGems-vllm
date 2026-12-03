@@ -14,13 +14,13 @@
 
 
 import flag_gems
-
 from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
 from flaggems_vllm.runtime.backend._thead.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+
 from flaggems_vllm.runtime.backend._thead.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -34,14 +34,12 @@ from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_r
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
 )
-from flaggems_vllm.runtime.backend._thead.ops.fused_norm_rope import (
-    fused_norm_rope,
-)
 from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
     fused_experts_impl,
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._thead.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._thead.ops.gdn_w8a16_int8 import (
     chunk_gated_delta_rule_w8a16_int8,

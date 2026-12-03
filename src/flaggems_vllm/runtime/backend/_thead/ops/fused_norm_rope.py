@@ -182,9 +182,7 @@ def _fused_norm_rope_thead_kernel(
         q_c = tl.load(q_c_ptr + tok * q_c_stride + q_off, mask=q_mask, other=0.0).to(
             tl.float32
         )
-        q_w = tl.load(q_rms_norm_w_ptr + q_off, mask=q_mask, other=0.0).to(
-            tl.float32
-        )
+        q_w = tl.load(q_rms_norm_w_ptr + q_off, mask=q_mask, other=0.0).to(tl.float32)
         q_var = tl.sum(q_c * q_c, axis=0) / Q_DIM
         q_rstd = tl.rsqrt(q_var + q_rms_eps)
         tl.store(
@@ -226,9 +224,9 @@ def _fused_norm_rope_thead_kernel(
         pos = tl.load(pos_ptr + tok)
         half_rot: tl.constexpr = KPE_ROT_DIM // 2
         rot_off = tl.arange(0, half_rot)
-        cos = tl.load(
-            kpe_cos_sin_ptr + pos * kpe_cos_sin_stride + rot_off
-        ).to(tl.float32)
+        cos = tl.load(kpe_cos_sin_ptr + pos * kpe_cos_sin_stride + rot_off).to(
+            tl.float32
+        )
         sin = tl.load(
             kpe_cos_sin_ptr + pos * kpe_cos_sin_stride + half_rot + rot_off
         ).to(tl.float32)
@@ -254,10 +252,9 @@ def _fused_norm_rope_thead_kernel(
         if slot_ptr is not None and mla_entry_stride != 0:
             slot = tl.load(slot_ptr + tok)
             if slot >= 0:
-                base = (
-                    (slot // MLA_BLOCK_SIZE) * mla_block_stride
-                    + (slot % MLA_BLOCK_SIZE) * mla_entry_stride
-                )
+                base = (slot // MLA_BLOCK_SIZE) * mla_block_stride + (
+                    slot % MLA_BLOCK_SIZE
+                ) * mla_entry_stride
                 if MLA_MODE == 1:
                     tl.store(
                         mla_ptr + base + kv_off,

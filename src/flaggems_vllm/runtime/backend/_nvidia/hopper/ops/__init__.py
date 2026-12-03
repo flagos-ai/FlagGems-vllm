@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import triton
-
 from flaggems_vllm.utils import triton_version_utils as _triton_version_utils
 
 if triton.__version__ >= "3.4":

@@ -67,6 +67,7 @@ from flaggems_vllm.runtime.backend._ascend.fused.fused_deepseek_v4_qnorm_rope_kv
     _f32_to_e4m3_bits,
     _ue8m0_scale,
 )
+
 from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import (
     _f32_to_fp8_e4m3fn,
 )
@@ -252,9 +253,9 @@ def _fused_norm_rope_kernel(
             kpe_val = tl.load(kpe_ptr + tok * kpe_stride + pair).to(tl.float32)
             kpe_even, kpe_odd = tl.split(kpe_val)
             cos = tl.load(cos_sin_ptr + pos * cos_sin_stride + half).to(tl.float32)
-            sin = tl.load(
-                cos_sin_ptr + pos * cos_sin_stride + KPE_HALF + half
-            ).to(tl.float32)
+            sin = tl.load(cos_sin_ptr + pos * cos_sin_stride + KPE_HALF + half).to(
+                tl.float32
+            )
             kpe_rot = tl.join(
                 kpe_even * cos - kpe_odd * sin, kpe_odd * cos + kpe_even * sin
             )
@@ -377,7 +378,9 @@ def _fused_norm_rope_kernel(
                     ik_norm = ik_diff * ik_rstd * ik_w + ik_b
 
                     cos32 = tl.load(
-                        ik_cos_sin_ptr + pos * ik_cos_sin_stride + tl.arange(0, IDX_HALF)
+                        ik_cos_sin_ptr
+                        + pos * ik_cos_sin_stride
+                        + tl.arange(0, IDX_HALF)
                     ).to(tl.float32)
                     sin32 = tl.load(
                         ik_cos_sin_ptr
@@ -413,9 +416,9 @@ def _fused_norm_rope_kernel(
                     else:
                         h_off = tl.arange(0, IDX_HALF)
                         v1 = tl.load(ik_ptr + tok * ik_stride + h_off).to(tl.float32)
-                        v2 = tl.load(
-                            ik_ptr + tok * ik_stride + IDX_HALF + h_off
-                        ).to(tl.float32)
+                        v2 = tl.load(ik_ptr + tok * ik_stride + IDX_HALF + h_off).to(
+                            tl.float32
+                        )
                         w1 = tl.load(ik_w_ptr + h_off).to(tl.float32)
                         w2 = tl.load(ik_w_ptr + IDX_HALF + h_off).to(tl.float32)
                         b1 = tl.load(ik_b_ptr + h_off).to(tl.float32)
@@ -501,9 +504,7 @@ def _fused_norm_rope_kernel(
                             ik_fp8 = tl.reshape(
                                 _f32_to_e4m3_bits(
                                     tl.minimum(
-                                        tl.maximum(
-                                            rot2 / scale[:, None], -FP8_MAX_C
-                                        ),
+                                        tl.maximum(rot2 / scale[:, None], -FP8_MAX_C),
                                         FP8_MAX_C,
                                     )
                                 ),
@@ -515,8 +516,6 @@ def _fused_norm_rope_kernel(
                         tl.store(
                             idx_scale_ptr + scale_byte // 4 + tl.arange(0, 1), scale
                         )
-
-
 
 
 @triton.jit
@@ -601,18 +600,18 @@ def _fused_norm_rope_block_kernel(
         for chunk in tl.static_range(Q_NCHUNK):
             c_off = chunk * Q_CHUNK + q_cols
             q_off = rows[:, None] * q_stride + c_off[None, :]
-            q_val = tl.load(
-                q_ptr + q_off, mask=row_ok[:, None], other=0.0
-            ).to(tl.float32)
+            q_val = tl.load(q_ptr + q_off, mask=row_ok[:, None], other=0.0).to(
+                tl.float32
+            )
             q_acc += q_val * q_val
         q_var = tl.sum(q_acc, axis=1)
         q_rstd = 1.0 / tl.sqrt(q_var / Q_DIM + q_eps)
         for chunk in tl.static_range(Q_NCHUNK):
             c_off = chunk * Q_CHUNK + q_cols
             q_off = rows[:, None] * q_stride + c_off[None, :]
-            q_val = tl.load(
-                q_ptr + q_off, mask=row_ok[:, None], other=0.0
-            ).to(tl.float32)
+            q_val = tl.load(q_ptr + q_off, mask=row_ok[:, None], other=0.0).to(
+                tl.float32
+            )
             q_w = tl.load(q_w_ptr + c_off).to(tl.float32)
             q_norm = q_val * q_rstd[:, None] * q_w[None, :]
             tl.store(
@@ -624,9 +623,9 @@ def _fused_norm_rope_block_kernel(
         # ---- KV RMSNorm ----
         kv_cols = tl.arange(0, KV_DIM)
         kv_off = rows[:, None] * kv_stride + kv_cols[None, :]
-        kv_val = tl.load(
-            kv_ptr + kv_off, mask=row_ok[:, None], other=0.0
-        ).to(tl.float32)
+        kv_val = tl.load(kv_ptr + kv_off, mask=row_ok[:, None], other=0.0).to(
+            tl.float32
+        )
         kv_w = tl.load(kv_w_ptr + kv_cols).to(tl.float32)
         kv_var = tl.sum(kv_val * kv_val, axis=1) / KV_DIM
         kv_rstd = 1.0 / tl.sqrt(kv_var + kv_eps)
@@ -635,20 +634,18 @@ def _fused_norm_rope_block_kernel(
         # ---- KV interleaved RoPE (even/odd 2-D tiles) ----
         half = tl.arange(0, KPE_HALF)
         kpe_even_off = rows[:, None] * kpe_stride + (2 * half)[None, :]
-        kpe_even = tl.load(
-            kpe_ptr + kpe_even_off, mask=row_ok[:, None], other=0.0
-        ).to(tl.float32)
+        kpe_even = tl.load(kpe_ptr + kpe_even_off, mask=row_ok[:, None], other=0.0).to(
+            tl.float32
+        )
         kpe_odd = tl.load(
             kpe_ptr + kpe_even_off + 1, mask=row_ok[:, None], other=0.0
         ).to(tl.float32)
         pos = tl.load(pos_ptr + rows, mask=row_ok, other=0)
         cos_base = cos_sin_ptr + pos[:, None] * cos_sin_stride + half[None, :]
-        kv_cos = tl.load(
-            cos_base, mask=row_ok[:, None], other=0.0
-        ).to(tl.float32)
-        kv_sin = tl.load(
-            cos_base + KPE_HALF, mask=row_ok[:, None], other=0.0
-        ).to(tl.float32)
+        kv_cos = tl.load(cos_base, mask=row_ok[:, None], other=0.0).to(tl.float32)
+        kv_sin = tl.load(cos_base + KPE_HALF, mask=row_ok[:, None], other=0.0).to(
+            tl.float32
+        )
         kpe_new_even = kpe_even * kv_cos - kpe_odd * kv_sin
         kpe_new_odd = kpe_odd * kv_cos + kpe_even * kv_sin
         kpe_even = kpe_new_even
@@ -657,9 +654,9 @@ def _fused_norm_rope_block_kernel(
         # ---- Indexer-K LayerNorm + NeoX RoPE across the block ----
         idx_cols = tl.arange(0, IDX_DIM)
         idx_off = rows[:, None] * ik_stride + idx_cols[None, :]
-        ik_val = tl.load(
-            ik_ptr + idx_off, mask=row_ok[:, None], other=0.0
-        ).to(tl.float32)
+        ik_val = tl.load(ik_ptr + idx_off, mask=row_ok[:, None], other=0.0).to(
+            tl.float32
+        )
         ik_w = tl.load(ik_w_ptr + idx_cols).to(tl.float32)
         ik_b = tl.load(ik_b_ptr + idx_cols).to(tl.float32)
         ik_mean = tl.sum(ik_val, axis=1) / IDX_DIM
@@ -669,38 +666,24 @@ def _fused_norm_rope_block_kernel(
         ik_norm = ik_diff * ik_rstd[:, None] * ik_w[None, :] + ik_b[None, :]
 
         ih = tl.arange(0, IDX_HALF)
-        ik_cos_base = (
-            ik_cos_sin_ptr + pos[:, None] * ik_cos_sin_stride + ih[None, :]
+        ik_cos_base = ik_cos_sin_ptr + pos[:, None] * ik_cos_sin_stride + ih[None, :]
+        ik_cos = tl.load(ik_cos_base, mask=row_ok[:, None], other=0.0).to(tl.float32)
+        ik_sin = tl.load(ik_cos_base + IDX_HALF, mask=row_ok[:, None], other=0.0).to(
+            tl.float32
         )
-        ik_cos = tl.load(
-            ik_cos_base, mask=row_ok[:, None], other=0.0
-        ).to(tl.float32)
-        ik_sin = tl.load(
-            ik_cos_base + IDX_HALF, mask=row_ok[:, None], other=0.0
-        ).to(tl.float32)
-        ik_v1 = tle.dsa.extract_slice(
-            ik_norm, (0, 0), (BT, IDX_HALF), (1, 1)
-        )
-        ik_v2 = tle.dsa.extract_slice(
-            ik_norm, (0, IDX_HALF), (BT, IDX_HALF), (1, 1)
-        )
+        ik_v1 = tle.dsa.extract_slice(ik_norm, (0, 0), (BT, IDX_HALF), (1, 1))
+        ik_v2 = tle.dsa.extract_slice(ik_norm, (0, IDX_HALF), (BT, IDX_HALF), (1, 1))
         ik_rot1 = ik_v1 * ik_cos - ik_v2 * ik_sin
         ik_rot2 = ik_v2 * ik_cos + ik_v1 * ik_sin
-        ik_rot = tle.dsa.insert_slice(
-            ik_norm, ik_rot1, (0, 0), (BT, IDX_HALF), (1, 1)
-        )
+        ik_rot = tle.dsa.insert_slice(ik_norm, ik_rot1, (0, 0), (BT, IDX_HALF), (1, 1))
         ik_rot = tle.dsa.insert_slice(
             ik_rot, ik_rot2, (0, IDX_HALF), (BT, IDX_HALF), (1, 1)
         )
 
         ik_amax = tl.max(tl.abs(ik_rot), axis=1)
-        ik_scale, _ik_code = _ue8m0_scale(
-            tl.maximum(ik_amax, 1e-4) * (1.0 / FP8_MAX_C)
-        )
+        ik_scale, _ik_code = _ue8m0_scale(tl.maximum(ik_amax, 1e-4) * (1.0 / FP8_MAX_C))
         ik_fp8 = _f32_to_e4m3_bits(
-            tl.minimum(
-                tl.maximum(ik_rot / ik_scale[:, None], -FP8_MAX_C), FP8_MAX_C
-            )
+            tl.minimum(tl.maximum(ik_rot / ik_scale[:, None], -FP8_MAX_C), FP8_MAX_C)
         )
 
         # ---- Cache writes: contiguous fast path, else per-token scatter ----
@@ -740,10 +723,9 @@ def _fused_norm_rope_block_kernel(
             & (slot0c % MLA_BLOCK_SIZE + BT <= MLA_BLOCK_SIZE)
             & (idx0c % idx_block_size + BT <= idx_block_size)
         ):
-            mla_base0 = (
-                (slot0c // MLA_BLOCK_SIZE) * mla_block_stride
-                + (slot0c % MLA_BLOCK_SIZE) * mla_entry_stride
-            )
+            mla_base0 = (slot0c // MLA_BLOCK_SIZE) * mla_block_stride + (
+                slot0c % MLA_BLOCK_SIZE
+            ) * mla_entry_stride
             row_off = mla_base0 + seq[:, None] * mla_entry_stride
             tl.store(
                 mla_ptr + row_off + kv_cols[None, :],
@@ -752,10 +734,7 @@ def _fused_norm_rope_block_kernel(
             )
             rope2 = tl.reshape(tl.join(kpe_even, kpe_odd), (BT, 2 * KPE_HALF))
             tl.store(
-                mla_ptr
-                + row_off
-                + KV_DIM
-                + tl.arange(0, 2 * KPE_HALF)[None, :],
+                mla_ptr + row_off + KV_DIM + tl.arange(0, 2 * KPE_HALF)[None, :],
                 rope2.to(mla_ptr.dtype.element_ty),
                 mask=row_ok[:, None],
             )
@@ -782,14 +761,11 @@ def _fused_norm_rope_block_kernel(
                 if tok0 + t < num_tokens:
                     slot = tl.load(slot_ptr + tok0 + t)
                     if slot >= 0:
-                        base = (
-                            (slot // MLA_BLOCK_SIZE) * mla_block_stride
-                            + (slot % MLA_BLOCK_SIZE) * mla_entry_stride
-                        )
+                        base = (slot // MLA_BLOCK_SIZE) * mla_block_stride + (
+                            slot % MLA_BLOCK_SIZE
+                        ) * mla_entry_stride
                         kv_row = tl.reshape(
-                            tle.dsa.extract_slice(
-                                kv_norm, (t, 0), (1, KV_DIM), (1, 1)
-                            ),
+                            tle.dsa.extract_slice(kv_norm, (t, 0), (1, KV_DIM), (1, 1)),
                             (KV_DIM,),
                         )
                         ev_row = tl.reshape(
@@ -804,9 +780,7 @@ def _fused_norm_rope_block_kernel(
                             ),
                             (KPE_HALF,),
                         )
-                        rope_row = tl.reshape(
-                            tl.join(ev_row, od_row), (2 * KPE_HALF,)
-                        )
+                        rope_row = tl.reshape(tl.join(ev_row, od_row), (2 * KPE_HALF,))
                         tl.store(
                             mla_ptr + base + kv_cols,
                             kv_row.to(mla_ptr.dtype.element_ty),
@@ -820,21 +794,14 @@ def _fused_norm_rope_block_kernel(
                     k_base = (idx_pos // idx_block_size) * idx_block_stride
                     k_block_off = idx_pos % idx_block_size
                     idx_row = tl.reshape(
-                        tle.dsa.extract_slice(
-                            ik_fp8, (t, 0), (1, IDX_DIM), (1, 1)
-                        ),
+                        tle.dsa.extract_slice(ik_fp8, (t, 0), (1, IDX_DIM), (1, 1)),
                         (IDX_DIM,),
                     )
                     tl.store(
-                        idx_cache_ptr
-                        + k_base
-                        + k_block_off * IDX_DIM
-                        + idx_cols,
+                        idx_cache_ptr + k_base + k_block_off * IDX_DIM + idx_cols,
                         idx_row,
                     )
-                    scale_byte = (
-                        k_base + idx_block_size * IDX_DIM + k_block_off * 4
-                    )
+                    scale_byte = k_base + idx_block_size * IDX_DIM + k_block_off * 4
                     tl.store(
                         idx_scale_ptr + scale_byte // 4,
                         tle.dsa.extract_element(ik_scale, (t,)),
@@ -845,12 +812,12 @@ def _fused_norm_rope_block_kernel(
             for chunk in tl.static_range(TOPK_NCHUNK):
                 t_off = chunk * TOPK_CHUNK + tl.arange(0, TOPK_CHUNK)
                 tl.store(
-                    topk_ptr
-                    + rows[:, None] * topk_stride
-                    + t_off[None, :],
+                    topk_ptr + rows[:, None] * topk_stride + t_off[None, :],
                     tl.full((BT, TOPK_CHUNK), -1, tl.int32),
                     mask=row_ok[:, None],
                 )
+
+
 def _prepare(
     positions,
     q_c,
@@ -996,7 +963,9 @@ def _prepare(
     kpe_half = k_rope_cos_sin_cache.shape[-1] // 2
     idx_half = index_k_rope_cos_sin_cache.shape[-1] // 2
     if kpe_half & (kpe_half - 1) != 0 or idx_half & (idx_half - 1) != 0:
-        raise NotImplementedError("fused_norm_rope: RoPE half dims must be powers of two")
+        raise NotImplementedError(
+            "fused_norm_rope: RoPE half dims must be powers of two"
+        )
 
     topk_chunk = _pow2_divisor(topk, 1024)
     if topk_chunk < 8:
@@ -1231,7 +1200,6 @@ def fused_norm_rope(
                 num_stages=1,
             )
         return args["q_c_out"]
-
 
     kernel_args = (
         positions,

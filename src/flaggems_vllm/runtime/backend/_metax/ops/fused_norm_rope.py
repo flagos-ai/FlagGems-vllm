@@ -56,8 +56,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.fused_norm_rope import _prepare_fused_norm_rope
 from flaggems_vllm.ops.fused_norm_rope import (
-    _prepare_fused_norm_rope,
     fused_norm_rope as _portable_fused_norm_rope,
 )
 from flaggems_vllm.runtime import torch_device_fn
@@ -291,22 +291,16 @@ def _fused_norm_rope_kernel(
                     q_wg = ()
                     for qc in tl.static_range(Q_NCHUNK):
                         q_off = qc * Q_CHUNK + tl.arange(0, Q_CHUNK)
-                        q_val = tl.load(q_ptr + tok * q_stride + q_off).to(
-                            tl.float32
-                        )
+                        q_val = tl.load(q_ptr + tok * q_stride + q_off).to(tl.float32)
                         q_var += tl.sum(q_val * q_val, axis=0)
                         q_wg = q_wg + (tl.load(q_w_ptr + q_off).to(tl.float32),)
                     q_rstd = tl.rsqrt(q_var / Q_DIM + q_eps)
                     for qc in tl.static_range(Q_NCHUNK):
                         q_off = qc * Q_CHUNK + tl.arange(0, Q_CHUNK)
-                        q_val = tl.load(q_ptr + tok * q_stride + q_off).to(
-                            tl.float32
-                        )
+                        q_val = tl.load(q_ptr + tok * q_stride + q_off).to(tl.float32)
                         tl.store(
                             q_out_ptr + tok * q_out_stride + q_off,
-                            (q_val * q_rstd * q_wg[qc]).to(
-                                q_out_ptr.dtype.element_ty
-                            ),
+                            (q_val * q_rstd * q_wg[qc]).to(q_out_ptr.dtype.element_ty),
                             cache_modifier=CM_Q,
                         )
                 elif Q_MODE == 0:
@@ -385,8 +379,7 @@ def _fused_norm_rope_kernel(
                         block_idx = slot // MLA_BLOCK_SIZE
                         block_off = slot % MLA_BLOCK_SIZE
                         base = (
-                            block_idx * mla_block_stride
-                            + block_off * mla_entry_stride
+                            block_idx * mla_block_stride + block_off * mla_entry_stride
                         )
                         if MLA_MODE == 1:
                             tl.store(
@@ -405,9 +398,7 @@ def _fused_norm_rope_kernel(
                             rope_q = tl.minimum(
                                 tl.maximum(rope * inv, -FP8_MAX), FP8_MAX
                             )
-                            tl.store(
-                                mla_ptr + base + kv_off, _f32_to_fp8_e4m3fn(kv_q)
-                            )
+                            tl.store(mla_ptr + base + kv_off, _f32_to_fp8_e4m3fn(kv_q))
                             tl.store(
                                 mla_ptr + base + KV_DIM + pair,
                                 _f32_to_fp8_e4m3fn(rope_q),
@@ -416,9 +407,7 @@ def _fused_norm_rope_kernel(
             # ---- Indexer-K LayerNorm + RoPE + UE8M0 FP8 cache. ----
             # vLLM skips the indexer program when the MLA slot belongs to
             # another rank.
-            if run0 and HAS_INDEXER and (
-                (not HAS_SLOT) or slot_ok
-            ):
+            if run0 and HAS_INDEXER and ((not HAS_SLOT) or slot_ok):
                 pos = tl.load(pos_ptr + tok)
                 if REG_ROPE and SPLIT:
                     # pos -> cos/sin is the longest dependent load chain in this
@@ -438,12 +427,12 @@ def _fused_norm_rope_kernel(
                     ik_ptr + tok * ik_stride + idx_off, mask=idx_mask, other=0.0
                 )
                 ik_val = ik_val.to(tl.float32)
-                ik_w = tl.load(
-                    ik_w_ptr + idx_off, mask=idx_mask, other=0.0
-                ).to(tl.float32)
-                ik_b = tl.load(
-                    ik_b_ptr + idx_off, mask=idx_mask, other=0.0
-                ).to(tl.float32)
+                ik_w = tl.load(ik_w_ptr + idx_off, mask=idx_mask, other=0.0).to(
+                    tl.float32
+                )
+                ik_b = tl.load(ik_b_ptr + idx_off, mask=idx_mask, other=0.0).to(
+                    tl.float32
+                )
 
                 mean = tl.sum(ik_val, axis=0) / IDX_DIM
                 diff = tl.where(idx_mask, ik_val - mean, 0.0)
@@ -483,9 +472,7 @@ def _fused_norm_rope_kernel(
                         ty = ik_out_ptr.dtype.element_ty
                         tl.store(ik_out_ptr + tok * ik_out_stride + off_a, va.to(ty))
                         tl.store(ik_out_ptr + tok * ik_out_stride + off_b, vb.to(ty))
-                        tl.store(
-                            ik_out_ptr + tok * ik_out_stride + off_t, tail.to(ty)
-                        )
+                        tl.store(ik_out_ptr + tok * ik_out_stride + off_t, tail.to(ty))
 
                     if HAS_IDX_CACHE and slot_ok:
                         amax = tl.maximum(
@@ -493,9 +480,7 @@ def _fused_norm_rope_kernel(
                             tl.max(tl.abs(tail)),
                         )
                         scale = tl.exp2(
-                            tl.ceil(
-                                tl.log2(tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX))
-                            )
+                            tl.ceil(tl.log2(tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)))
                         )
                         qa = _f32_to_fp8_e4m3fn(
                             tl.minimum(tl.maximum(va / scale, -FP8_MAX), FP8_MAX)
@@ -575,9 +560,7 @@ def _fused_norm_rope_kernel(
                     b_partner = tl.load(
                         ik_b_ptr + partner, mask=idx_mask, other=0.0
                     ).to(tl.float32)
-                    normed_partner = (
-                        (raw_partner - mean) * rstd * w_partner + b_partner
-                    )
+                    normed_partner = (raw_partner - mean) * rstd * w_partner + b_partner
                     roped = normed * cos + sign * normed_partner * sin
                     result = tl.where(in_rope, roped, normed)
 
@@ -591,13 +574,9 @@ def _fused_norm_rope_kernel(
                     if HAS_IDX_CACHE and slot_ok:
                         amax = tl.max(tl.abs(result), axis=0)
                         scale = tl.exp2(
-                            tl.ceil(
-                                tl.log2(tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX))
-                            )
+                            tl.ceil(tl.log2(tl.div_rn(tl.maximum(amax, 1e-4), FP8_MAX)))
                         )
-                        ik_q = tl.minimum(
-                            tl.maximum(result / scale, -FP8_MAX), FP8_MAX
-                        )
+                        ik_q = tl.minimum(tl.maximum(result / scale, -FP8_MAX), FP8_MAX)
                         ik_q = _f32_to_fp8_e4m3fn(ik_q)
 
                         idx_slot = tl.load(idx_slot_ptr + tok).to(tl.int32)
@@ -606,10 +585,7 @@ def _fused_norm_rope_kernel(
                         block_start = block_idx * idx_block_stride
                         if IDX_SHUFFLE:
                             value_off = (
-                                block_off
-                                // IDX_BLOCK_TILE
-                                * IDX_BLOCK_TILE
-                                * IDX_DIM
+                                block_off // IDX_BLOCK_TILE * IDX_BLOCK_TILE * IDX_DIM
                                 + block_off % IDX_BLOCK_TILE * IDX_HEAD_TILE
                                 + idx_off
                                 // IDX_HEAD_TILE
@@ -795,11 +771,7 @@ def fused_norm_rope(
         index_k_out,
     )
     fast = _FAST_CALL
-    if (
-        fast is not None
-        and positions.shape[0] == fast[1]
-        and _same_call(sig, fast[0])
-    ):
+    if fast is not None and positions.shape[0] == fast[1] and _same_call(sig, fast[0]):
         fast[2](*fast[3])
         return fast[4]
 
@@ -845,9 +817,7 @@ def fused_norm_rope(
         idx_scale_ptr = idx_cache_u8.view(torch.float32)
         idx_block_size = indexer_k_cache.shape[1]
         idx_block_stride = indexer_k_cache.stride(0)
-        idx_head_tile = (
-            _INDEXER_CACHE_HEAD_TILE_BYTES // indexer_k_cache.element_size()
-        )
+        idx_head_tile = _INDEXER_CACHE_HEAD_TILE_BYTES // indexer_k_cache.element_size()
     else:
         idx_cache_u8 = _dummy((1,), torch.uint8, device)
         idx_scale_ptr = _dummy((1,), torch.float32, device)
@@ -902,8 +872,7 @@ def fused_norm_rope(
     # The register-tile rope path needs the rope region to be exactly the first
     # half of a power-of-two indexer head (128-wide heads with 64-wide RoPE).
     reg_rope = (
-        idx_dim == args["index_k_block"]
-        and idx_dim == 4 * args["index_k_half_rot"]
+        idx_dim == args["index_k_block"] and idx_dim == 4 * args["index_k_half_rot"]
     )
     split = (num_tokens <= _SPLIT_MAX) or _ONLY_PART >= 0
     tokens_per_cta = 1

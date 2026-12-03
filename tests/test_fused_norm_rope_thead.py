@@ -214,7 +214,9 @@ def _build_case(
             "q_c_out": torch.empty_like(q_c) if with_outputs else None,
             "kv_c_out": torch.empty_like(kv_c) if with_outputs else None,
             "k_pe_out": torch.empty_like(k_pe) if with_outputs else None,
-            "index_k_out": torch.empty_like(ik) if (with_outputs and ik is not None) else None,
+            "index_k_out": (
+                torch.empty_like(ik) if (with_outputs and ik is not None) else None
+            ),
         },
     }
 
@@ -237,7 +239,11 @@ def _call_case(case):
         EPS,
         case["idx_cos_sin"],
         case["topk"],
-        slot_mapping=case["slot"] if case["idx_cache"] is not None or case["mla_cache"] is not None else None,
+        slot_mapping=(
+            case["slot"]
+            if case["idx_cache"] is not None or case["mla_cache"] is not None
+            else None
+        ),
         indexer_k_cache=case["idx_cache"],
         mla_kv_cache=case["mla_cache"],
         mla_kv_cache_dtype=case["mla_dtype"],
@@ -274,7 +280,9 @@ def _verify_main_case(case, cfg, num_tokens, mla_dtype, index_interleave):
         assert_bf16(cache[:, cfg.kv_lora :], kpe_ref, "MLA k_pe bf16")
 
     ik_ref = layer_norm(case["ik"].cpu(), case["ikw"].cpu(), case["ikb"].cpu())
-    ik_ref = rope(ik_ref, case["pos"].cpu(), case["idx_cos_sin"].cpu(), index_interleave)
+    ik_ref = rope(
+        ik_ref, case["pos"].cpu(), case["idx_cos_sin"].cpu(), index_interleave
+    )
     q_ref, s_ref = ue8m0_quant(ik_ref)
     vals, scales = _indexer_cache_views(
         case["idx_cache"][0].cpu(), case["block_size"], cfg.index_head_dim
@@ -306,7 +314,11 @@ def test_fused_norm_rope_no_indexer(num_tokens, cfg):
 
     assert_bf16(q_out, rms_norm(case["q_c"].cpu(), case["qw"].cpu()), "q norm")
     cache = case["mla_cache"][0, :num_tokens]
-    assert_bf16(cache[:, : cfg.kv_lora], rms_norm(case["kv_c"].cpu(), case["kvw"].cpu()), "MLA kv")
+    assert_bf16(
+        cache[:, : cfg.kv_lora],
+        rms_norm(case["kv_c"].cpu(), case["kvw"].cpu()),
+        "MLA kv",
+    )
     assert_bf16(
         cache[:, cfg.kv_lora :],
         rope(case["k_pe"].cpu(), case["pos"].cpu(), case["mla_cos_sin"].cpu(), True),
@@ -335,7 +347,9 @@ def test_fused_norm_rope_materializes_outputs(has_indexer, cfg):
 
     assert q_out.data_ptr() == out["q_c_out"].data_ptr()
     assert_bf16(q_out, rms_norm(case["q_c"].cpu(), case["qw"].cpu()), "PCP q norm")
-    assert_bf16(out["kv_c_out"], rms_norm(case["kv_c"].cpu(), case["kvw"].cpu()), "PCP kv")
+    assert_bf16(
+        out["kv_c_out"], rms_norm(case["kv_c"].cpu(), case["kvw"].cpu()), "PCP kv"
+    )
     assert_bf16(
         out["k_pe_out"],
         rope(case["k_pe"].cpu(), case["pos"].cpu(), case["mla_cos_sin"].cpu(), True),
@@ -382,7 +396,9 @@ def test_fused_norm_rope_materializes_without_caches(has_indexer, cfg):
     )
     assert q_out.data_ptr() == out["q_c_out"].data_ptr()
     assert_bf16(q_out, rms_norm(case["q_c"].cpu(), case["qw"].cpu()), "PCP q norm")
-    assert_bf16(out["kv_c_out"], rms_norm(case["kv_c"].cpu(), case["kvw"].cpu()), "PCP kv")
+    assert_bf16(
+        out["kv_c_out"], rms_norm(case["kv_c"].cpu(), case["kvw"].cpu()), "PCP kv"
+    )
     assert_bf16(
         out["k_pe_out"],
         rope(case["k_pe"].cpu(), case["pos"].cpu(), case["mla_cos_sin"].cpu(), True),
@@ -403,7 +419,9 @@ def test_fused_norm_rope_materializes_without_caches(has_indexer, cfg):
 @pytest.mark.parametrize("num_tokens", [1, 17] if QUICK_MODE else [1, 17, 512])
 def test_fused_norm_rope_ds_mla(num_tokens, cfg):
     case = _build_case(cfg, num_tokens, has_indexer=False, seed=5)
-    mla_cache = torch.zeros(1, MAX_POS, 656, device=flaggems_vllm.device, dtype=torch.uint8)
+    mla_cache = torch.zeros(
+        1, MAX_POS, 656, device=flaggems_vllm.device, dtype=torch.uint8
+    )
 
     flaggems_vllm.fused_norm_rope(
         case["pos"],

@@ -21,7 +21,6 @@ from .conftest import QUICK_MODE
 from .test_fused_norm_rope import (
     MODEL_CONFIGS,
     MODEL_IDS,
-    EPS,
     _build_case,
     _call_case,
     _verify_main_case,
@@ -53,9 +52,7 @@ def test_metax_implementation_selected():
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize("mla_dtype", ["bfloat16", "fp8"])
 @pytest.mark.parametrize("index_interleave", [True, False])
-def test_accuracy_fused_norm_rope_metax(
-    cfg, num_tokens, mla_dtype, index_interleave
-):
+def test_accuracy_fused_norm_rope_metax(cfg, num_tokens, mla_dtype, index_interleave):
     """Q/KV/indexer norms + RoPE + both cache-insert paths on C550."""
     case = _build_case(
         cfg,

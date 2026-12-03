@@ -12,15 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
-    fused_recurrent_gated_delta_rule_fwd,
-)
 from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
 from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from flaggems_vllm.utils import triton_version_utils
+
+from flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule import (
+    fused_recurrent_gated_delta_rule_fwd,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -72,7 +75,6 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
 )
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_block_matmul
-from flaggems_vllm.utils import triton_version_utils
 
 # A missing optional TLE extension must not disable the independent INT8 ops.
 if triton_version_utils.has_triton_tle():
@@ -99,6 +101,7 @@ __all__ = [
     "inplace_fused_experts",
     "int8_einsum",
     "mamba_mixer",
+    "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
     "outplace_fused_experts",
