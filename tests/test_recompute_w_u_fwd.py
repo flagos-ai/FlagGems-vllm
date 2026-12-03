@@ -21,6 +21,13 @@ import pytest
 import torch
 
 import flaggems_vllm
+from baseline import recompute_w_u_fwd as workload
+
+# Upstream vLLM's Triton KDA kernel is only used as a reference on NVIDIA
+# (matching test_chunk_kda.py / test_mamba_mixer2.py): on Ascend it targets
+# CUDA rather than NPU, and on non-NVIDIA backends its autotuned dense path
+# can miscompile.
+_NATIVE_OP = workload.native() if flaggems_vllm.vendor_name == "nvidia" else None
 
 
 def build_inputs(
@@ -154,7 +161,18 @@ def test_recompute_w_u_fwd_accuracy(
     args, kwargs = build_inputs(
         lengths, H, K, V, BT, dtype, varlen=varlen, pass_chunk_indices=pass_idx
     )
-    ref_w, ref_u, _, ref_kg = reference_recompute_w_u_fwd(*args, **kwargs)
+    use_cpu_ref = request.config.getoption("--ref", default=None) == "cpu"
+    # Upstream vLLM produces non-finite outputs on zero-length varlen segments.
+    use_native_ref = (
+        _NATIVE_OP is not None
+        and not use_cpu_ref
+        and all(length > 0 for length in lengths)
+    )
+    if use_native_ref:
+        ref_w, ref_u, ref_qg, ref_kg = _NATIVE_OP(*args, **kwargs)
+        assert ref_qg is None
+    else:
+        ref_w, ref_u, _, ref_kg = reference_recompute_w_u_fwd(*args, **kwargs)
     out_w, out_u, out_qg, out_kg = flaggems_vllm.recompute_w_u_fwd(*args, **kwargs)
     assert out_qg is None
     _check_close(out_w, ref_w, dtype)

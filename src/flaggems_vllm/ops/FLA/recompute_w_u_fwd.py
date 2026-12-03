@@ -22,6 +22,7 @@ Backend overrides live under:
   - ``flaggems_vllm.runtime.backend._metax.FLA.recompute_w_u_fwd``
 """
 
+import logging
 from contextlib import nullcontext
 from typing import Optional, Tuple
 
@@ -31,6 +32,8 @@ import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["recompute_w_u_fwd"]
 
@@ -371,6 +374,7 @@ def recompute_w_u_fwd(
     chunk_indices: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, None, torch.Tensor]:
     """Compute ``(w, u, None, kg)`` for KDA chunked prefill."""
+    logger.debug("GEMS RECOMPUTE_W_U_FWD")
     B, T, H, K, V, BT, input_device, _ = _validate_inputs(k, v, beta, A, q, gk)
     w = torch.empty_like(k)
     u = torch.empty_like(v)

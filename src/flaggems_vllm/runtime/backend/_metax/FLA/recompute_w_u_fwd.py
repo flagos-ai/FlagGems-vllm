@@ -27,6 +27,7 @@ Three-path dispatch tailored to MetaX C550 (MACA):
   3. Generic fallback: shared portable Triton kernel.
 """
 
+import logging
 from typing import Optional, Tuple
 
 import torch
@@ -42,6 +43,8 @@ from flaggems_vllm.ops.FLA.recompute_w_u_fwd import (
     recompute_w_u_fwd_kernel,
 )
 from flaggems_vllm.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["recompute_w_u_fwd"]
 
@@ -272,6 +275,7 @@ def recompute_w_u_fwd(
     chunk_indices: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, None, torch.Tensor]:
     """MetaX C550 optimized ``recompute_w_u_fwd`` returning ``(w, u, None, kg)``."""
+    logger.debug("GEMS_METAX RECOMPUTE_W_U_FWD")
     B, T, H, K, V, BT, input_device, _ = _validate_inputs(k, v, beta, A, q, gk)
     w = torch.empty_like(k)
     u = torch.empty_like(v)

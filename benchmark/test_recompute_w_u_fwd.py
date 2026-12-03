@@ -66,9 +66,10 @@ class RecomputeWUFwdBenchmark(Benchmark):
 
 @pytest.mark.recompute_w_u_fwd
 def test_recompute_w_u_fwd_perf():
+    torch_op = None if gems.vendor_name == "ascend" else workload.native()
     bench = RecomputeWUFwdBenchmark(
         op_name=workload.OP_NAME,
-        torch_op=workload.native(),
+        torch_op=torch_op,
     )
     bench.set_gems(gems.recompute_w_u_fwd)
     bench.run()

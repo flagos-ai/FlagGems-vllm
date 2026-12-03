@@ -31,6 +31,7 @@ Fast path (``BT=64, K=V=128, H%4==0, B=1``):
 """
 
 import ctypes
+import logging
 import os
 from functools import lru_cache
 from typing import Optional, Set, Tuple
@@ -77,6 +78,8 @@ _HAS_ASCEND_TLE_CV = (
     and hasattr(_ascend, "sync_block_wait")
     and PIPE is not None
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["recompute_w_u_fwd"]
 
@@ -498,6 +501,7 @@ def recompute_w_u_fwd(
     chunk_indices: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, None, torch.Tensor]:
     """Ascend 910B/910C L2-bypass ``recompute_w_u_fwd``."""
+    logger.debug("GEMS_ASCEND RECOMPUTE_W_U_FWD")
     B, T, H, K, V, BT, input_device, dtype = _validate_inputs(k, v, beta, A, q, gk)
     w = torch.empty_like(k)
     u = torch.empty_like(v)
