@@ -44,10 +44,19 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import 
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     fused_kimi_k3_mla_key_concat_ds_mla_insert,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_mla_kv_concat import (
+    fused_mla_kv_concat,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_moe import (  # noqa: F401
     fused_experts_impl,
     inplace_fused_experts,
     outplace_fused_experts,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_norm_rope import (
+    fused_qk_norm_rope,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_rmsnorm_rope_gate import (
+    fused_qk_rmsnorm_rope_gate,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
@@ -118,7 +127,10 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
+    "fused_mla_kv_concat",
     "fused_q_kv_rmsnorm",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_kda_fwd",
     "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
