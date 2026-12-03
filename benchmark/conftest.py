@@ -234,7 +234,7 @@ def pytest_addoption(parser):
             "--mode" if vendor_name != "kunlunxin" else "--fg_mode"
         ),  # TODO: fix pytest-* common --mode args
         action="store",
-        default="kernel",
+        default=None,
         required=False,
         choices=[mode.value for mode in consts.BenchMode],
         help=(
@@ -247,7 +247,7 @@ def pytest_addoption(parser):
     parser.addoption(
         "--level",
         action="store",
-        default="comprehensive",
+        default=None,
         required=False,
         choices=[level.value for level in consts.BenchLevel],
         help="Specify the benchmark level: comprehensive, or core.",
@@ -400,15 +400,24 @@ def pytest_configure(config):
         marker.split(":")[0].strip() for marker in config.getini("markers")
     }
 
-    mode_value = config.getoption(
-        "--mode" if vendor_name != "kunlunxin" else "--fg_mode"
-    )
-    Config.mode = consts.BenchMode(mode_value)
+    # Some benchmarks supply their own defaults, while existing consumers
+    # of getoption still receive the repository-wide defaults.
+    mode_option = "mode" if vendor_name != "kunlunxin" else "fg_mode"
+    mode_value = config.getoption(mode_option)
+    Config.mode_explicit = mode_value is not None
+    if Config.mode_explicit:
+        Config.mode = consts.BenchMode(mode_value)
+    else:
+        setattr(config.option, mode_option, Config.mode.value)
 
     Config.query = config.getoption("--query")
 
     level_value = config.getoption("--level")
-    Config.bench_level = consts.BenchLevel(level_value)
+    Config.level_explicit = level_value is not None
+    if Config.level_explicit:
+        Config.bench_level = consts.BenchLevel(level_value)
+    else:
+        config.option.level = Config.bench_level.value
 
     warmup_value = config.getoption("--warmup")
     Config.warm_up = int(warmup_value)
