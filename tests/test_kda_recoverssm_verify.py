@@ -20,12 +20,9 @@ from baseline import kda_recoverssm_verify as baseline
 from baseline.kda_recoverssm_verify import PERF_CASES, Case
 from flaggems_vllm.runtime import torch_device_fn
 
-pytestmark = [
-    pytest.mark.skipif(
-        not torch_device_fn.is_available(), reason="Accelerator required"
-    ),
-    pytest.mark.kda_recoverssm_verify,
-]
+pytestmark = pytest.mark.skipif(
+    not torch_device_fn.is_available(), reason="Accelerator required"
+)
 
 build = partial(baseline.build, vendor=gems.vendor_name)
 DTYPES = [torch.float16, torch.bfloat16]
@@ -124,6 +121,7 @@ def assert_records_match(case, inputs, records, ref_corr, written):
             assert torch.equal(records.key_gate[b, :, off, d:], inputs["raw_g"][0, t])
 
 
+@pytest.mark.kda_recoverssm_verify
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
 def test_native_against_torch_oracle(case, dtype, state_dtype):
@@ -146,6 +144,7 @@ def test_native_against_torch_oracle(case, dtype, state_dtype):
     assert_records_match(case, inputs, records_by_request(inputs), ref_corr, written)
 
 
+@pytest.mark.kda_recoverssm_verify
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
 def test_gems_matches_native(case, dtype, state_dtype):
@@ -177,6 +176,7 @@ def test_gems_matches_native(case, dtype, state_dtype):
     assert torch.equal(gems_inputs["checkpoint_state"], checkpoint_before)
 
 
+@pytest.mark.kda_recoverssm_verify
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_out_argument_and_duck_typed_records(dtype):
     case = Case("k3_tp8_mtp1_bs32", [2] * 32, window=2, heads=12)
@@ -195,6 +195,7 @@ def test_out_argument_and_duck_typed_records(dtype):
     assert_records_match(case, inputs, inputs["records"], ref_corr, written)
 
 
+@pytest.mark.kda_recoverssm_verify
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_empty_tokens_early_return(dtype):
     case = Case("k3_tp8_mtp1_bs32", [2] * 32, window=2, heads=12)
@@ -254,6 +255,7 @@ CONTRACT_ERRORS = [
 ]
 
 
+@pytest.mark.kda_recoverssm_verify
 @pytest.mark.parametrize("mutate, message", CONTRACT_ERRORS)
 def test_contract_errors(mutate, message):
     case = Case("contract", [2] * 4, window=2, heads=4)
@@ -263,6 +265,7 @@ def test_contract_errors(mutate, message):
         gems.kda_recoverssm_verify(**inputs)
 
 
+@pytest.mark.kda_recoverssm_verify
 def test_device_mismatch_rejected():
     case = Case("contract", [2] * 4, window=2, heads=4)
     inputs = build(case, torch.bfloat16, gems.device)
