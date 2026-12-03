@@ -56,7 +56,7 @@ Triton and run on any NVIDIA GPU with BF16 tensor cores (compute capability 8.0 
 newer).
 
 Not covered (raise NotImplementedError, no torch fallback):
-  * Devices that are not NVIDIA CUDA GPUs; other backends bring their own op.
+  * Devices outside the supported NVIDIA, Hygon and MetaX backends.
   * NVIDIA GPUs older than compute capability 8.0 (BF16 wo_a) or 8.9 (FP8 wo_a).
   * vLLM's small-batch SM100/SM103 fused WO-A path (CuTe DSL, MXFP8 output).
   * Blackwell einsum recipes (1, 1, 32) / (1, 1, 128) with packed UE8M0 scales.
@@ -65,6 +65,7 @@ Not covered (raise NotImplementedError, no torch fallback):
 """
 
 import logging
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import Callable, Optional
 
@@ -74,6 +75,8 @@ import triton.language as tl
 
 from flaggems_vllm.ops.fp8_einsum import fp8_einsum
 from flaggems_vllm.ops.fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
+from flaggems_vllm.runtime import device as runtime_device
+from flaggems_vllm.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -202,7 +205,22 @@ def _bf16_gemm_config(T, G):
     return 64, 64, 64, 4, 3
 
 
-def _bf16_o_proj(o, positions, cos_sin_cache, w3, z, nope_dim, rope_dim):
+def _metax_bf16_gemm_config(T, G, N, K, device):
+    """C550 prefill configurations measured with eight 512-wide heads per group."""
+    if N != 1024 or K != 4096 or T > 8192:
+        return None
+    if G == 8 and T >= 512:
+        config = (128, 128, 64, 8, 2)
+    elif G == 16 and T >= 1024:
+        config = (64, 128, 64, 4, 2)
+    else:
+        return None
+    return config if "C550" in torch_device_fn.get_device_name(device) else None
+
+
+def _bf16_o_proj(
+    o, positions, cos_sin_cache, w3, z, nope_dim, rope_dim, *, gemm_config=None
+):
     """vLLM's non-quantizing branch: BF16 inverse RoPE, then a grouped BF16 GEMM."""
     G, T, N = z.shape
     n_heads, head_dim = o.shape[1], o.shape[2]
@@ -225,7 +243,7 @@ def _bf16_o_proj(o, positions, cos_sin_cache, w3, z, nope_dim, rope_dim):
         BT=BT,
         num_warps=1 if T == 1 else 2,
     )
-    BM, BN, BK, num_warps, num_stages = _bf16_gemm_config(T, G)
+    BM, BN, BK, num_warps, num_stages = gemm_config or _bf16_gemm_config(T, G)
     if N % BN:
         BN = 64
     _bf16_grouped_gemm_kernel[(triton.cdiv(T, BM) * (N // BN), G)](
@@ -451,8 +469,9 @@ def dsv41_o_proj(
     # Checked first so no kernel runs on an unsupported device. Which paths a GPU can
     # take is decided below: Hopper has tuned kernels, other GPUs a portable one.
     device = attn_out.device
-    capability = _capability(device)
-    if capability is None:
+    metax = runtime_device.vendor_name == "metax" and device.type == runtime_device.name
+    capability = None if metax else _capability(device)
+    if not metax and capability is None:
         raise NotImplementedError(
             "dsv41_o_proj runs on NVIDIA CUDA GPUs; other backends bring their own op"
         )
@@ -475,7 +494,7 @@ def dsv41_o_proj(
 
     use_fp8 = wo_a_weight.dtype == torch.float8_e4m3fn
     # BF16 tensor cores arrive with compute capability 8.0, FP8 ones with 8.9.
-    if capability < ((8, 9) if use_fp8 else (8, 0)):
+    if not metax and capability < ((8, 9) if use_fp8 else (8, 0)):
         raise NotImplementedError(
             f"dsv41_o_proj: a {'FP8' if use_fp8 else 'BF16'} wo_a needs an NVIDIA GPU "
             f"of compute capability {'8.9' if use_fp8 else '8.0'} or newer, "
@@ -497,6 +516,29 @@ def dsv41_o_proj(
         raise NotImplementedError(
             "dsv41_o_proj: only FP32 128x128 block scales (Hopper recipe) are supported"
         )
+
+    if metax:
+        if min(n_groups, heads_per_group, o_lora_rank) <= 0:
+            raise ValueError(
+                "dsv41_o_proj: groups, heads per group and rank must be positive"
+            )
+        if any(t.device != device for t in (positions, cos_sin_cache, wo_a_weight)) or (
+            wo_a_weight_scale is not None and wo_a_weight_scale.device != device
+        ):
+            raise ValueError("dsv41_o_proj: all inputs must be on the attention device")
+        if (
+            positions.shape != (num_tokens,)
+            or positions.dtype not in (torch.int32, torch.int64)
+            or not positions.is_contiguous()
+            or cos_sin_cache.ndim != 2
+            or cos_sin_cache.dtype != torch.float32
+            or cos_sin_cache.shape[1] != rope_dim
+            or cos_sin_cache.stride(-1) != 1
+            or attn_out.stride(-1) != 1
+        ):
+            raise ValueError(
+                "dsv41_o_proj: unsupported positions, RoPE cache or attention layout"
+            )
 
     group_dim = heads_per_group * head_dim
     w3, ws3 = _as_grouped_weight(
@@ -525,12 +567,43 @@ def dsv41_o_proj(
     if not use_fp8:
         if not w3.is_contiguous():
             raise ValueError("dsv41_o_proj: a BF16 wo_a must be contiguous")
-        _bf16_o_proj(
+        gemm_config = None
+        if metax:
+            if group_dim % _QUANT_BLOCK:
+                raise NotImplementedError(
+                    "dsv41_o_proj: MetaX BF16 group width must be a multiple of 128"
+                )
+            gemm_config = _metax_bf16_gemm_config(
+                num_tokens, n_groups, o_lora_rank, group_dim, device
+            )
+        with torch_device_fn.device(device) if metax else nullcontext():
+            _bf16_o_proj(
+                o,
+                positions,
+                cos_sin_cache,
+                w3,
+                out.view(num_tokens, n_groups, o_lora_rank).permute(1, 0, 2),
+                nope_dim,
+                rope_dim,
+                gemm_config=gemm_config,
+            )
+        return out if wo_b_proj is None else wo_b_proj(out)
+
+    if metax:
+        from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
+            _dsv41_fp8_o_proj,
+        )
+
+        _dsv41_fp8_o_proj(
             o,
             positions,
             cos_sin_cache,
             w3,
+            ws3,
+            wo_a_weight,
+            wo_a_weight_scale,
             out.view(num_tokens, n_groups, o_lora_rank).permute(1, 0, 2),
+            heads_per_group,
             nope_dim,
             rope_dim,
         )
