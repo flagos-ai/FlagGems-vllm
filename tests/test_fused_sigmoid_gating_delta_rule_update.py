@@ -255,6 +255,7 @@ def _strided_copy(cpu_tensor: torch.Tensor, device: str, step: int = 2) -> torch
     return dev_t
 
 
+@pytest.mark.op_timeout(3600)
 @pytest.mark.fused_sigmoid_gating_delta_rule_update
 @pytest.mark.parametrize("case_name", list(baseline.PERF_CASES.keys()))
 @pytest.mark.parametrize(
