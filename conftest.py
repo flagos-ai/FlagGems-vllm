@@ -53,7 +53,11 @@ def pytest_ignore_collect(collection_path, config):
         if collection_path.name not in ("__init__.py", "test_moe_permute.py"):
             return True
     else:
-        for operator in ("moe_unpermute", "mamba_mixer2"):
+        for operator in (
+            "moe_unpermute",
+            "mamba_mixer2",
+            "quantize_and_insert_k_cache",
+        ):
             if _requires_operator(marker, operator) or _requires_operator(
                 config.option.keyword, operator, keyword=True
             ):
@@ -148,6 +152,19 @@ def require_moe_unpermute_accelerator():
         pytest.fail(
             f"moe_unpermute requires an available {gems.vendor_name} accelerator",
             pytrace=False,
+        )
+
+
+@pytest.fixture(scope="module")
+def require_quantize_and_insert_k_cache_accelerator():
+    import flaggems_vllm as gems
+    from baseline.quantize_and_insert_k_cache import SUPPORTED_VENDORS
+
+    if gems.vendor_name not in SUPPORTED_VENDORS:
+        pytest.skip(f"quantize_and_insert_k_cache does not support {gems.vendor_name}")
+    if not gems.runtime.torch_device_fn.is_available() or gems.device == "cpu":
+        pytest.fail(
+            f"quantize_and_insert_k_cache requires an available {gems.vendor_name} accelerator"
         )
 
 

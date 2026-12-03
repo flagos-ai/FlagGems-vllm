@@ -189,11 +189,7 @@ def check_h100_baseline(vendor, override, op):
     path = baseline_path(op, override)
     data = read_baseline(path)
     factors = data["_scaling_factors"]
-    references = (
-        NVIDIA_REFERENCE_CHIPS
-        if op in ("mamba_mixer2", "moe_permute", "moe_unpermute")
-        else ("H100",)
-    )
+    references = NVIDIA_REFERENCE_CHIPS if op in H100_OPERATORS else ("H100",)
     if factors.get("reference_chip") not in references or not any(
         chip["vendor"] == vendor for chip in factors["chips"]
     ):
