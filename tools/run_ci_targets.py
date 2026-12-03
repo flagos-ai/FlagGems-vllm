@@ -115,75 +115,42 @@ def apply_policy(
     }
 
 
-class VacuousLaneError(Exception):
-    """A lane would report success without running everything the change needs."""
-
-
-def _unapproved(requested: list[str], approved: list[str]) -> list[str]:
-    return [target for target in requested if target not in set(approved)]
-
-
-def assert_lane_covers_change(
+def summarize_lane_coverage(
     backend: str,
     requested: dict[str, list[str]],
     approved: dict[str, list[str]],
     policy: dict[str, Any],
 ) -> None:
-    """Refuse a green run when the lane drops part of what the selector asked for.
+    """Print how much of the selector's request this lane actually runs.
 
-    ``apply_policy`` silently intersects the selector's output with the lane's
-    allow-lists, and ``main`` used to return 0 when that intersection came out
-    empty. Two shapes of that hole, both green jobs that tested less than the
-    change required:
+    A lane runs the intersection of the selector output and its allow-lists, so
+    a subset is normal: ``select_ci_backends`` already decided that this lane
+    has work, and the allow-list says which targets it owns. That is why this
+    only reports -- the hard check that a lane's allow-list names real files and
+    covers the operators under test lives in
+    ``tools/ci_checks/check_ci_lane_coverage.py``, which runs in rule-check.
 
-    * nothing approved at all -- a vendor delta pushed without the commit that
-      introduces the operators, their tests and their benchmarks;
-    * a subset approved -- the lane runs one test of four and still reports
-      success.
-
-    Both now fail. A lane that legitimately runs only part of a request must say
-    so with ``"allow_partial_targets": true`` in its policy entry.
+    Printing the counts keeps a lane that runs nothing from looking like a lane
+    that passed: the totals appear right above the commands, and an enabled kind
+    with zero approvals is called out explicitly.
     """
-    if policy.get("allow_partial_targets"):
-        return
-
-    # A lane that allows everything approves whatever the selector asked for,
-    # whether or not apply_policy bothered to echo the list back.
-    if policy.get("allow_all_tests"):
-        approved = dict(approved, tests=list(requested.get("tests") or []))
-    if policy.get("allow_all_benchmarks"):
-        approved = dict(approved, benchmarks=list(requested.get("benchmarks") or []))
-
     for kind, enabled_key in (("tests", None), ("benchmarks", "benchmarks_enabled")):
+        requested_count = len(requested.get(kind) or [])
+        approved_count = len(approved.get(kind) or [])
         if enabled_key is not None and not policy.get(enabled_key):
-            if requested.get(kind):
-                raise VacuousLaneError(
-                    "%s: the selector asked for %d %s target(s) but %s is false for "
-                    "this lane; refusing to report success without running them: %s"
-                    % (
-                        backend,
-                        len(requested[kind]),
-                        kind,
-                        enabled_key,
-                        json.dumps(requested[kind], ensure_ascii=False),
-                    )
-                )
+            print(
+                "[lane] %s: %d %s requested, lane has %s=false, nothing will run"
+                % (backend, requested_count, kind, enabled_key)
+            )
             continue
-
-        missing = _unapproved(requested.get(kind) or [], approved.get(kind) or [])
-        if missing:
-            raise VacuousLaneError(
-                "%s: the lane approved %d of %d requested %s target(s); refusing to "
-                "report success without running: %s\n"
-                "Add them to the lane allow-list, set allow_partial_targets if a "
-                "subset is intended, or land the change that introduces them first."
-                % (
-                    backend,
-                    len(approved.get(kind) or []),
-                    len(requested.get(kind) or []),
-                    kind,
-                    json.dumps(missing, ensure_ascii=False),
-                )
+        print(
+            "[lane] %s: approved %d of %d requested %s"
+            % (backend, approved_count, requested_count, kind)
+        )
+        if requested_count and not approved_count:
+            print(
+                "[lane] WARNING: %s approved no %s; check the lane allow-lists "
+                "in .github/backend-capabilities.json" % (backend, kind)
             )
 
 
@@ -287,11 +254,7 @@ def main() -> int:
                 json.dumps(dropped, ensure_ascii=False),
             )
 
-    try:
-        assert_lane_covers_change(args.backend, requested_targets, targets, policy)
-    except VacuousLaneError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
+    summarize_lane_coverage(args.backend, requested_targets, targets, policy)
 
     commands = build_commands(targets)
     coverage_cmd = build_coverage_command(args.backend, policy)

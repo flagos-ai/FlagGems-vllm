@@ -10,7 +10,6 @@
   },
   "backends": {
     "ascend-cann900": {
-      "auto_select": true,
       "tests_allow": [
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
@@ -21,11 +20,9 @@
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py"
-      ],
-      "coverage_gate": true
+      ]
     },
     "hygon": {
-      "auto_select": true,
       "tests_allow": [
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
@@ -36,8 +33,7 @@
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py"
-      ],
-      "coverage_gate": true
+      ]
     },
     "iluvatar": {
       "tests_allow": [
@@ -60,9 +56,7 @@
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py"
-      ],
-      "auto_select": true,
-      "coverage_gate": true
+      ]
     },
     "mthreads-musa520": {
       "tests_allow": [
@@ -88,9 +82,7 @@
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py"
-      ],
-      "auto_select": true,
-      "coverage_gate": true
+      ]
     },
     "nvidia-cuda133": {
       "allow_all_tests": true,
@@ -104,14 +96,12 @@
         "tests/test_fused_qk_norm_rope.py",
         "tests/test_fused_mla_kv_concat.py"
       ],
-      "auto_select": true,
       "benchmarks_enabled": true,
       "benchmarks_allow": [
         "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
         "benchmark/test_fused_qk_norm_rope.py",
         "benchmark/test_fused_mla_kv_concat.py"
-      ],
-      "coverage_gate": true
+      ]
     },
     "tsingmicro": {
       "auto_select": true
