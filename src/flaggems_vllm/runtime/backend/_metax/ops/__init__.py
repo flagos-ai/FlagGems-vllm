@@ -72,8 +72,13 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_block_matmul
 from flaggems_vllm.utils import triton_version_utils
 
-# A missing optional TLE extension must not disable the independent INT8 ops.
-if triton_version_utils.has_triton_tle():
+# A missing optional TLE extension must not disable independent MetaX ops.
+_HAS_TRITON_TLE = triton_version_utils.has_triton_tle()
+if _HAS_TRITON_TLE:
+    from flaggems_vllm.runtime.backend._metax.ops.megamhc import (
+        mega_mhc,
+        mega_mhc_prepare,
+    )
     from flaggems_vllm.runtime.backend._metax.ops.persistent_topk import persistent_topk
 else:
     from flaggems_vllm.ops.persistent_topk import persistent_topk
@@ -113,3 +118,6 @@ __all__ = [
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]
+
+if _HAS_TRITON_TLE:
+    __all__ += ["mega_mhc", "mega_mhc_prepare"]
