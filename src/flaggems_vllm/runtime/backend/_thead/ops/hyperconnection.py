@@ -25,7 +25,7 @@ def qwen4_hc_inject_combine(
 
 
 @triton.jit
-def _hc_combine_norm_810e_kernel(
+def _hc_combine_norm_single_tile_kernel(
     block_ptr,
     residual_ptr,
     injection_ptr,
@@ -120,7 +120,7 @@ def qwen4_hc_combine_norm(
 
     output = torch.empty_like(residual)
     normalized = torch.empty_like(residual)
-    _hc_combine_norm_810e_kernel[(rows, hc_count)](
+    _hc_combine_norm_single_tile_kernel[(rows, hc_count)](
         block_output,
         residual,
         injection_logits,
