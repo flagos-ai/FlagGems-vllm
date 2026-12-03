@@ -20,7 +20,6 @@ _ASCEND = runtime.device.vendor_name == "ascend"
 _CACHE_LAUNCH = _NVIDIA and triton.__version__.split(".")[:2] == ["3", "6"]
 _launchers = {}
 _plans = {}
-_plans_by_numel = {}
 _TensorGuards = None
 if _CACHE_LAUNCH:
     from triton import knobs
@@ -192,8 +191,6 @@ def _use_split(batch, heads):
 
 
 class _CudaPlan(NamedTuple):
-    page_size: int
-    rope: bool
     check: Callable[..., bool]
     device: int
     kernel: object  # Owns the loaded CUDA module for the lifetime of the plan.
@@ -202,25 +199,15 @@ class _CudaPlan(NamedTuple):
     scalars: tuple
 
 
-def _plan_key(query, page_size, rope):
-    return (query.shape, query.stride(), query.dtype, page_size, rope)
-
-
 def _try_launch(tensors, page_size, rope):
-    # Numel is a cheap first lookup when decode batches alternate. Different
-    # shapes, strides or dtypes can share it; only the full guard authorizes use.
-    size = tensors[0].numel()
-    plan = _plans_by_numel.get(size)
-    if (
-        plan is None
-        or plan.page_size != page_size
-        or plan.rope != rope
-        or not plan.check(*tensors)
-    ):
-        other = _plans.get(_plan_key(tensors[0], page_size, rope))
-        if other is None or other is plan or not other.check(*tensors):
-            return False
-        plan = _plans_by_numel[size] = other
+    # Equal query shapes can accompany different PE, cache and slot strides.
+    # TensorGuards checks all tensor metadata inside this small candidate set.
+    key = (tensors[0].numel(), page_size, rope)
+    for plan in _plans.get(key, ()):
+        if plan.check(*tensors):
+            break
+    else:
+        return False
     if _current_device() != plan.device:
         return False
     hooks = knobs.runtime
@@ -239,6 +226,33 @@ def _try_launch(tensors, page_size, rope):
     # handles any active Triton hooks and constructs their launch metadata.
     plan.run(_current_stream(plan.device), *plan.metadata, *addresses, *plan.scalars)
     return True
+
+
+def _bind_cuda_launcher(compiled, grid, device):
+    launcher = compiled.run
+    metadata = (compiled.packed_metadata, None, None, None)
+    # On SM90 the plain Triton 3.6 CUDA launcher can skip its Python wrapper.
+    # Scratch allocation, tensor descriptors and FlagTree debug launches need it.
+    if (
+        torch_device_fn.get_device_capability(device) == (9, 0)
+        and callable(getattr(launcher, "launch", None))
+        and not getattr(compiled.metadata, "debug_enabled", False)
+        and not getattr(compiled.metadata, "debug_launch_hidden_arg", False)
+        and not getattr(compiled.metadata, "tensordesc_meta", None)
+        and getattr(launcher, "global_scratch_size", None) == 0
+        and getattr(launcher, "profile_scratch_size", None) == 0
+        and getattr(launcher, "launch_cooperative_grid", None) is False
+        and getattr(launcher, "launch_pdl", None) is False
+    ):
+        return partial(launcher.launch, *grid), (
+            compiled.function,
+            False,
+            False,
+            None,
+            None,
+            *metadata,
+        )
+    return partial(launcher, *grid), (compiled.function, *metadata)
 
 
 def _launch(grid, pointers, scalars, kernel=_decode_kernel):
@@ -269,6 +283,11 @@ def _launch(grid, pointers, scalars, kernel=_decode_kernel):
     tensors = pointers if rope else pointers[:7]
     if any(type(t) is not torch.Tensor for t in tensors):
         return
+    plan_key = (first.numel(), page_size, rope)
+    plans = _plans.get(plan_key, ())
+    if any(plan.check(*tensors) for plan in plans):
+        # A live launch hook or a different current device may have bypassed it.
+        return
     try:
         check = _TensorGuards(
             *tensors, dynamic_dims_sizes=None, dynamic_dims_strides=None
@@ -279,21 +298,11 @@ def _launch(grid, pointers, scalars, kernel=_decode_kernel):
     if not check(*tensors):
         # TensorGuards rejects duplicate objects; the public ABI permits them.
         return
-    if len(_plans) >= 128:
+    run, metadata = _bind_cuda_launcher(compiled, grid, first.device)
+    plan = _CudaPlan(check, first.device.index, compiled, run, metadata, scalars)
+    if sum(map(len, _plans.values())) >= 128:
         _plans.clear()
-        _plans_by_numel.clear()
-    plan = _CudaPlan(
-        page_size,
-        rope,
-        check,
-        first.device.index,
-        compiled,
-        partial(compiled.run, *grid),
-        (compiled.function, compiled.packed_metadata, None, None, None),
-        scalars,
-    )
-    _plans[_plan_key(first, page_size, rope)] = plan
-    _plans_by_numel[first.numel()] = plan
+    _plans[plan_key] = (plan, *_plans.get(plan_key, ()))
 
 
 def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
@@ -315,11 +324,7 @@ def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
     from the inputs. Negative slots suppress only their cache write.
     """
     logger.debug("GEMS FUSED_KIMI_K3_MLA_DECODE_Q_CONCAT_KV_CACHE_INSERT")
-    if (
-        _plans_by_numel
-        and type(ql_nope) is torch.Tensor
-        and type(cache_block_size) is int
-    ):
+    if _plans and type(ql_nope) is torch.Tensor and type(cache_block_size) is int:
         if (position_ids is None) == (cos_sin_cache is None):
             tensors = (ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache, slot_mapping)
             rope = position_ids is not None
