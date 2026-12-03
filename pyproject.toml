@@ -133,6 +133,9 @@ exclude-dependencies = [
 
 no-build-isolation-package = ["vllm-musa", "flash-mla-fp8"]
 
+[tool.uv.extra-build-variables]
+flash-mla-fp8 = { CPATH = "/usr/local/cuda/include/cccl" }
+
 [tool.uv.sources]
 flash-mla-fp8 = { git = "https://github.com/meituan-longcat/FlashMLA.git", rev = "a29b228de7f4152f10afc9d3ad1b95dd3aa52ec3", extra = "nvidia" }
 aiter-dtk = { path = "tools/aiter_wrapper" }
