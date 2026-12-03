@@ -113,6 +113,11 @@ thead = [
 ]
 
 [tool.uv]
+override-dependencies = [
+    # vllm-metax 0.30 pins torchaudio==2.4.1+metax3.9.0.8, whose wheel was
+    # built against an older c10 ABI. Use the matching +torch2.10 build.
+    "torchaudio @ https://repos.metax-tech.com/r/maca-pypi/packages/torchaudio/2.4.1+metax3.9.0.8torch2.10/torchaudio-2.4.1+metax3.9.0.8torch2.10-cp312-cp312-linux_x86_64.whl#sha256=29ba10444d52633d4bdf02286292a86051ce0b0fa778af4d3b292eae5d1a8698",
+]
 exclude-dependencies = [
     # Image-provided runtimes that must not be replaced.
     "numpy", "triton", "triton-ascend", "flagtree", "torch-npu",
