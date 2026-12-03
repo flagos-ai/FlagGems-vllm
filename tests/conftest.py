@@ -302,19 +302,12 @@ def pytest_runtest_logreport(report):
     result = TEST_RESULTS.setdefault(
         report.nodeid, {"params": None, "result": None, "opname": None}
     )
-    if report.when == "setup":
-        if report.skipped or (
-            report.failed and "mamba_mixer2" in (result["opname"] or [])
-        ):
-            result["result"] = report.outcome
-            result["reason"] = get_reason(report)
-    elif report.when == "call":
+    if report.failed:
+        result["result"] = "failed"
+        result["reason"] = get_reason(report)
+    elif report.when == "call" or (report.when == "setup" and report.skipped):
         result["result"] = report.outcome
-        if report.outcome in ["skipped", "failed"]:
-            reason = get_reason(report)
-            result["reason"] = reason
-        else:
-            result["reason"] = None
+        result["reason"] = get_reason(report) if report.skipped else None
 
 
 def pytest_terminal_summary(terminalreporter):

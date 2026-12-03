@@ -581,13 +581,11 @@ def pytest_runtest_logreport(report):
     op = report.opid
     TEST_RESULTS.setdefault(op, {})
 
-    if report.when == "setup":
-        if report.skipped or (report.failed and op == "mamba_mixer2"):
-            _record_outcome(op, report.outcome, report.nodeid, get_reason(report))
-
+    if report.failed or (report.when == "setup" and report.skipped):
+        _record_outcome(op, report.outcome, report.nodeid, get_reason(report))
     elif report.when == "call":
         reason = None
-        if report.outcome in ["skipped", "failed"]:
+        if report.skipped:
             reason = get_reason(report)
         _record_outcome(op, report.outcome, report.nodeid, reason)
 

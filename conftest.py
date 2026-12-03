@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 _TLE_BOOTSTRAP = None
+_CALL_PASSED = pytest.StashKey[bool]()
 
 
 @lru_cache(maxsize=32)
@@ -53,6 +54,67 @@ def pytest_ignore_collect(collection_path, config):
             if collection_path.name not in ("__init__.py", "test_mamba_mixer2.py"):
                 return True
     return None
+
+
+def pytest_addoption(pluginmanager):
+    # External optest runners pass -vs. Use fd capture before child conftests
+    # import vendor libraries, including those that bypass Python's streams.
+    capture = pluginmanager.get_plugin("capturemanager")
+    if capture is None or capture._method == "fd":
+        return
+    if "--query" in pluginmanager.get_plugin("pytestconfig").invocation_params.args:
+        return  # Benchmark query mode prints the requested shapes directly.
+    capture.stop_global_capturing()
+    capture._method = "fd"
+    capture.start_global_capturing()
+
+
+def pytest_configure(config):
+    # Vendor libraries use print, native stderr and logging as well as warnings.
+    # Keep pytest's failure representation, including the exception and reason.
+    config.option.showcapture = "no"
+    config.option.disable_warnings = True
+    if config.option.tbstyle == "auto":
+        config.option.tbstyle = "short"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if report.when == "call":
+        item.stash[_CALL_PASSED] = report.passed and not hasattr(report, "wasxfail")
+    elif report.when == "teardown":
+        report.op_call_passed = item.stash.get(_CALL_PASSED, False)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_report_teststatus(report):
+    if report.failed and report.when in ("collect", "setup", "teardown"):
+        return "failed", "F", "FAILED"
+    # A successful call may still fail during fixture teardown.
+    if report.passed and not hasattr(report, "wasxfail"):
+        if report.when == "call":
+            return "", "", ""
+        if report.when == "teardown" and getattr(report, "op_call_passed", False):
+            return "passed", ".", "PASSED"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_finish(session):
+    # Collection failures bypass pytest_report_teststatus in the terminal
+    # reporter. Move them before it prints collection totals and tracebacks.
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        errors = reporter.stats.pop("error", [])
+        if errors:
+            reporter.stats.setdefault("failed", []).extend(errors)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_terminal_summary(terminalreporter):
+    # Tests can explicitly enable warnings again (e.g. simplefilter("always")).
+    terminalreporter.stats.pop("warnings", None)
 
 
 @pytest.fixture(scope="module")
