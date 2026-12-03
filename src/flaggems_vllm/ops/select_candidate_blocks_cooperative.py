@@ -164,6 +164,17 @@ def _block_scores_kernel(
     tl.store(scores + row * nblocks + blocks, reduced, blocks < limit)
 
 
+@triton.jit
+def _lengths_max_kernel(lengths_ptr, out_ptr, rows, BLOCK: tl.constexpr):
+    """Single-CTA reduce of per-row lengths into a scalar max (host-read for
+    the hygon max_seq_len dispatch; keeps the production path free of torch
+    compute)."""
+    lane = tl.arange(0, BLOCK)
+    x = tl.load(lengths_ptr + lane, mask=lane < rows, other=0)
+    m = tl.reduce(x, 0, _max_with_nan)
+    tl.store(out_ptr, m.to(tl.int32))
+
+
 @triton.jit(do_not_specialize=["nblocks"])
 def _finalize_candidates_kernel(
     out,
@@ -247,6 +258,7 @@ def select_candidate_blocks_cooperative(
     block_size: int,
     out: torch.Tensor,
     workspace: torch.Tensor | None = None,
+    max_seq_len: int | None = None,
 ) -> None:
     """vLLM-compatible ``select_candidate_blocks_cooperative`` for decode rows.
 
@@ -260,6 +272,13 @@ def select_candidate_blocks_cooperative(
         workspace: Optional uint8 top-k scratch buffer of at least
             ``RADIX_TOPK_WORKSPACE_SIZE`` bytes (vLLM passes the workspace
             manager's buffer). Allocated when omitted.
+        max_seq_len: Optional global max valid length in blocks, i.e.
+            ``ceil(max(row_ends) / block_size)``. When given it is passed
+            through to the top-k backend as its ``max_seq_len``, so backends
+            that dispatch on it (hygon's mbtopk) route correctly with no device
+            sync. When ``None``, the padded ``nblocks`` is used as the
+            conservative upper bound (hygon additionally resolves the actual
+            max via a tiny reduce kernel).
     """
     _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
@@ -324,7 +343,21 @@ def select_candidate_blocks_cooperative(
         block_topk_metax(scores, lengths, out, k, workspace)
     else:
         topk, needs_finalize = _resolve_block_topk()
-        topk(scores, lengths, out, workspace, k, nblocks)
+        if max_seq_len is None:
+            # Hygon's persistent_topk routes num_rows > 32 && max_seq_len > 8192
+            # to a multi-launch mbtopk path. Without an explicit max_seq_len we
+            # would pass nblocks (the padded score-row width), over-triggering
+            # mbtopk even when every row's real valid length is tiny. Only the
+            # num_rows > 32 branch is sensitive, so resolve the actual max there
+            # (and only on hygon, where mbtopk exists). Other backends and small
+            # batches keep nblocks, with no device sync.
+            if getattr(flaggems_vllm, "vendor_name", None) == "hygon" and rows > 32:
+                max_len_buf = torch.empty(1, dtype=torch.int32, device=logits.device)
+                _lengths_max_kernel[(1,)](lengths, max_len_buf, rows, BLOCK=64)
+                max_seq_len = int(max_len_buf.item())
+            else:
+                max_seq_len = nblocks
+        topk(scores, lengths, out, workspace, k, max_seq_len)
 
         if needs_finalize:
             _finalize_candidates_kernel[(rows, triton.cdiv(k, _FINALIZE_TILE))](
