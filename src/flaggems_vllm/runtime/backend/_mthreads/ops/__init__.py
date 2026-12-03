@@ -50,6 +50,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
 )
@@ -114,6 +115,7 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
     "fused_mla_kv_concat",
+    "fused_q",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
