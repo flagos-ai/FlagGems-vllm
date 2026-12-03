@@ -20,8 +20,6 @@ import argparse
 import ctypes
 import json
 import os
-
-import torch
 import re
 import sys
 import time
@@ -29,6 +27,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import torch
 
 
 class StandaloneNvshmem:
@@ -678,7 +678,6 @@ _MTHREADS_NATIVE_WARMUP = 20
 _MTHREADS_NATIVE_ITERS = 100
 
 # vLLM symbols resolved by :func:`_require_runtime`.
-torch: Any = None
 dist: Any = None
 parallel_state: Any = None
 AgRsAll2AllManager: Any = None
@@ -694,15 +693,13 @@ _RUNTIME: Optional[Dict[str, Any]] = None
 
 def _require_runtime() -> Dict[str, Any]:
     """Import the vLLM-MUSA runtime once, after applying the MCCL ABI shim."""
-    global _RUNTIME, torch, dist, parallel_state, AgRsAll2AllManager, VllmConfig
+    global _RUNTIME, dist, parallel_state, AgRsAll2AllManager, VllmConfig
     global set_current_vllm_config, get_forward_context, set_forward_context
     global current_platform, safe_open, MCCL_ABI_PATH
     if _RUNTIME is not None:
         return _RUNTIME
-    import torch as _torch
     import torch.distributed as _dist
 
-    torch = _torch
     dist = _dist
     MCCL_ABI_PATH = configure_musa_vllm_collective_abi()
     # The vLLM dtype registry references FP4 even on builds without it; this

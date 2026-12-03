@@ -72,6 +72,13 @@ HYGON_CANONICAL_DATA = Path(
 )
 
 
+def test_megamoe_hopper_weight_packing_on_cpu():
+    weight = torch.arange(32, device="cpu").reshape(1, 32, 1)
+    expected = weight[:, [*range(8), *range(16, 24), *range(8, 16), *range(24, 32)]]
+
+    torch.testing.assert_close(interleave_l1_gate_up_rows(weight), expected)
+
+
 def _is_hopper():
     return (
         flaggems_vllm.vendor_name == "nvidia"
