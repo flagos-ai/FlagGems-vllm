@@ -323,6 +323,7 @@ def _conv1d_input_fn(shape, dtype, device):
     yield _varlen_inputs(batch, seqlen, dim, dtype, device)
 
 
+@pytest.mark.causal_conv1d_fn
 def test_causal_conv1d_fn_perf():
     # Prefer the AscendC kernel, then vllm-ascend's own API, then the local
     # per-sequence F.conv1d loop.
