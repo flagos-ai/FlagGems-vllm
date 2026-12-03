@@ -742,7 +742,13 @@ def _make_workload(
         use_rms_norm=use_rms_norm,
         use_bias=use_bias,
     )
-    hidden_states = torch.randn(n_tokens, hidden_size, device=device, dtype=dtype) * 0.2
+    generator = torch.Generator(device=device).manual_seed(2027)
+    hidden_states = (
+        torch.randn(
+            n_tokens, hidden_size, device=device, dtype=dtype, generator=generator
+        )
+        * 0.2
+    )
     cache_indices = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
     metadata = make_vllm_metadata(
         mode=mode,
