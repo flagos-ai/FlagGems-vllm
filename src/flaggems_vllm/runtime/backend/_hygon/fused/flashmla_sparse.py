@@ -16,25 +16,22 @@
 
 Same ABI and semantics as ``flaggems_vllm.ops.flashmla_sparse``. gfx938 has no
 warp specialization (the backend's lowering is gated to gfx946), no TMA and no
-global-to-LDS direct loads, so this is a plain single-stage kernel whose shape
-is dictated by what BW1101 (gfx938: 64 CU, 64 KiB LDS, 256 VGPR/thread,
-wave64, ``mmac_f32_16x16x16bf16``) actually allows:
+global-to-LDS direct loads, so this is a plain single-stage kernel shaped by
+what BW1101 (64 CU, 64 KiB LDS, 256 VGPR/thread, wave64,
+``mmac_f32_16x16x16bf16``) allows:
 
 * One work item owns ``BH`` heads of one query token, so every gathered KV row
-  feeds ``BH`` heads of QK and PV. ``BH=64`` is the largest value the MFMA tile
-  splits evenly over 4 waves. Splitting the heads or the value dimension over
-  more work items duplicates the KV gather, which costs far more than the
-  register pressure it relieves.
-* ``Q`` costs BH*DQK*2 and the f32 accumulator BH*DV*4 bytes of register file:
-  together 192 of the 256 VGPRs per thread, which is all gfx938 can address.
-  Only the remaining quarter is left for the KV pipeline, which is why the KV
-  tile is gathered in ``DV // BD`` chunks of whole rows - wide loads for
+  feeds ``BH`` heads of both GEMMs. ``BH=64`` is the largest value the MFMA tile
+  splits evenly over 4 waves; splitting heads or the value dimension would
+  duplicate the gather.
+* ``Q`` and the f32 accumulator take 192 of the 256 VGPRs per thread. The rest
+  of the KV pipeline lives in ``DV // BD`` chunks of whole rows: wide loads for
   bandwidth, small live tiles for LDS and registers. The tile cannot be made to
-  fit: QK consumes it with a free layout while PV needs it transposed, so it
-  stays live across both and the compiler spills (see ``BLOCK_K_BY_DQK``).
-* The accumulator is rescaled only when the running max actually grows, which
-  removes a [BH, DV] multiply from almost every iteration. The result is still
-  the exact online softmax, not an approximation.
+  fit, since QK and PV consume it in different layouts (see
+  ``BLOCK_K_BY_DQK``).
+* The accumulator is rescaled only when the running max grows, which removes a
+  [BH, DV] multiply from almost every iteration. The result is the exact online
+  softmax, not an approximation.
 * Few query tokens are spread over the CUs by splitting TOPK; the partial
   results are recombined by a second kernel.
 """
@@ -52,86 +49,49 @@ from flaggems_vllm.utils import libentry
 
 LOG2E = 1.4426950408889634
 LN2 = tl.constexpr(0.6931471805599453)
-# Initial running max (log2 units): finite, so a fully masked block gives no NaN
-# in exp2(m_old - m_new) or exp2(s - m_new) without extra selects.
+# Finite, so a fully masked block yields no NaN from exp2 without extra selects.
 M_FLOOR = tl.constexpr(-1.0e30)
 
 BLOCK_H = 64
-# The key block trades register spilling against per-iteration overhead, and the
-# two DQK values land on opposite sides of it: at 512 the narrower block cuts
-# spilled values from 119 to 45 and is worth 3%, while at 576 the extra pe
-# columns make the per-iteration cost dominate, so halving the block costs 15%
-# even though it halves the spills too.
+# 512 prefers the narrow block (119 -> 45 spills, +3%); at 576 the extra pe
+# columns make per-iteration cost dominate (15% slower).
 BLOCK_K_BY_DQK = {512: 32, 576: 64}
-# When TOPK fits in one key block the loop is peeled into straight-line code and
-# the register allocator stops spilling (41 vs 134 spilled values), which is
-# worth ~1.4x. With more than one iteration the wider block spills far more, so
-# this only applies to the single-block case.
+# TOPK in one block peels the loop and stops spilling (41 vs 134), worth ~1.4x.
 BLOCK_K_SINGLE = 128
 BLOCK_D = 128
-# The KV tile is [BK, DV] of shared memory, so the single-block path above would
-# need 32 KiB of the 64 KiB and only two work groups would fit per CU. Gathering
-# that path in twice as many chunks halves the live tile, which buys a third and
-# fourth work group and 1.08-1.11x on the bandwidth-bound TOPK=128 rows. It only
-# helps where occupancy binds: the multi-block path pays for the extra chunks on
-# every iteration (up to 20%), and too few tokens to fill the CUs leaves the
-# extra work groups with nothing to do.
+# At 32 KiB the single-block tile leaves room for only two work groups per CU;
+# halving it buys a third and fourth (1.08-1.11x on TOPK=128). Multi-block pays
+# for the extra chunks on every iteration.
 BLOCK_D_SINGLE = 64
 _NUM_WARPS = 4
-# Stacked waves per SIMD. Above 4 the budget stops fitting the 256 VGPRs the
-# accumulator needs and the spills return (94 at 5, 506 at 8), so the useful
-# range is narrow. Three is worth 3.5% on the DQK=512 multi-block path and is
-# applied there only; see the launch site.
+# Above 4 the accumulator no longer fits 256 VGPRs and spills return (94 at 5,
+# 506 at 8). Three is worth 3.5% on the DQK=512 multi-block path only.
 _WAVES_PER_EU = 3
-# Same knob on the peeled single-block body. Under gfx938's own scheduling model
-# one wave per SIMD wins again: with the short LDS latency assumption below the
-# scheduler already hoists the ds_reads, and a second wave only costs register
-# pressure (0.956x at one wave against 0.945x at two). The launch site only
-# takes this when that model is on.
+# One wave wins for the peeled body under the short LDS latency assumption; see
+# the launch site.
 _WAVES_SINGLE = 1
 _NUM_STAGES = 1
-# Key blocks between rescales. A rescale is only needed when the running max
-# grows, but detecting that costs a cross-wave max over [BH] - a reduction plus
-# an s_barrier every iteration. A fixed cadence turns it into a uniform branch
-# on the loop counter.
-#
-# `max_logits` is unaffected: m_i still tracks the exact running max and only
-# the max the accumulator is scaled against (m_ref) lags, which the epilogue
-# divides back out.
+# Detecting a growing max costs a cross-wave reduction and an s_barrier per
+# iteration, so rescale on a fixed cadence. m_ref lags but m_i still tracks the
+# exact running max, and the epilogue divides the lag back out.
 RESCALE_PERIOD = 32
-# Read the KV tile twice - once already transposed for QK, once natural for PV -
-# rather than transposing it in registers.
-#
-# QK wants k^T [BD, BK] and PV wants k [BK, BD], so one of them has to be
-# turned. Doing it in registers costs an LDS round trip on the critical path
-# (120 ds_write + 120 ds_read per iteration against 128 mmac) and is what
-# presses the live tile into spilling. Reading the same bytes with the indices
-# swapped gives QK its operand straight from memory, and PV re-reads the tile
-# the first pass left in L1/L2.
-#
-# Only affordable where the gather is not the constraint, which is the case on
-# the DeepSeek-V4.1-Flash replay: the KV is 344 MiB there yet costs 107us of
-# wall time, so the kernel is compute-bound with bandwidth to spare.
+# Read the KV tile twice - transposed for QK, natural for PV - rather than
+# transposing it in registers, which costs an LDS round trip on the critical
+# path and forces the tile to spill. Affordable where the gather is not the
+# constraint, as on the DeepSeek-V4.1-Flash replay.
 QK_TRANSPOSED = True
-# Occupancy target for the split decision below. The kernel is register-limited
-# to 3 work groups per CU (256 of the 768 VGPRs per SIMD), but splitting pays off
-# only well short of that: every extra split writes and re-reads a [HQ, DV] f32
-# partial, and measurements turn over at 2.
+# Register-limited to 3 work groups per CU, but each split costs a [HQ, DV] f32
+# partial; measurements turn over at 2.
 _CTAS_PER_CU = 2
 # The combine kernel unrolls over the splits.
 _MAX_SPLIT = 16
-# Below this many key blocks per token, the combine launch costs more host time
+# Below this many key blocks per token the combine launch costs more host time
 # than the split saves on the device.
 _MIN_SPLIT_BLOCKS = 4
-# Splitting only fills the gap between the live work items and the occupancy
-# target, while its cost - a second launch plus a [HQ, DV] f32 partial per split
-# - does not shrink with that gap. Half-empty is where the two meet: at 64 of
-# the 128 work items splitting is still worth 1.13-1.59x, at 96 and 120 it
-# already costs 10-21%.
+# Splitting fills the gap between live work items and the occupancy target; half
+# full still wins (1.13-1.59x at 64 of 128 items), 96 and 120 already lose.
 _MIN_SPLIT_GAIN = 2
-# Same idea for the short rows, where splitting also has to give up the peeled
-# single-block body: there the turnover is an eighth of the target rather than
-# half of it. See _plan.
+# Short rows give up the peeled body too, so the turnover is an eighth of target.
 _SHORT_SPLIT_GAIN = 16
 
 
@@ -201,10 +161,9 @@ def _hcu_sparse_mla_fwd_kernel(
     lo = split * chunk
     hi = tl.minimum(lo + chunk, tl.cdiv(topk_len, BK))
 
-    # online softmax in log2 units
+    # online softmax in log2 units; m_ref is what the accumulator is carried
+    # against, and equals m_i when the rescale period is 0.
     m_i = tl.full([BH], M_FLOOR, dtype=tl.float32)
-    # The max the accumulator and l_i are carried against; see the rescale
-    # comment in the loop body. Identical to m_i when the period is 0.
     m_ref = tl.full([BH], M_FLOOR, dtype=tl.float32)
     l_i = tl.zeros([BH], dtype=tl.float32)
     accs = ()
@@ -222,11 +181,9 @@ def _hcu_sparse_mla_fwd_kernel(
         # whole KV rows, one chunk per load: all NBD loads are issued before the
         # first dot, which is what gives the gather its memory-level parallelism
         if QK_TRANSPOSED:
-            # Each `t` is one KV row and each `d` a contiguous run along it, so
-            # swapping the indices yields [BD, BK] directly - the same bytes,
-            # just a different order - and the QK operand needs no transpose.
-            # PV still wants the natural [BK, BD] and reads it back below, from
-            # the L1/L2 lines this pass leaves behind.
+            # Swapping the indices yields [BD, BK] straight from memory, so the
+            # QK operand needs no transpose. PV reads the same bytes back below
+            # in their natural order, from the lines this pass leaves in L1/L2.
             i64 = ids.to(tl.int64) * stride_kvn
             base_t = kv + i64[None, :]
             ks = ()
@@ -251,25 +208,22 @@ def _hcu_sparse_mla_fwd_kernel(
                 s = tl.dot(qt, tl.trans(kt), s)
         s = tl.where(valid[None, :], s * sm_scale_log2, float("-inf"))
 
-        # Rescale on a fixed cadence rather than on a data-dependent gate.
-        #
-        # m_i stays the exact running max (it is only ever raised), so it is
-        # what max_logits reports. The accumulator and l_i are carried against
-        # m_ref, which may trail it by up to RESCALE_PERIOD blocks: p is then a
-        # factor 2^(m_i - m_ref) larger than exact, which f32 absorbs and the
-        # epilogue divides back out.
+        # Rescale on a fixed cadence rather than on a data-dependent gate. m_i
+        # stays the exact running max and what max_logits reports; the
+        # accumulator and l_i ride on m_ref, which may trail it by up to
+        # RESCALE_PERIOD blocks, so p is up to 2^period larger than exact -
+        # well inside f32 range, and the epilogue divides it back out.
         blk_max = tl.max(s, axis=1)
         if RESCALE_PERIOD == 0:
-            # Peeled single-block path: the loop runs once, so accs and l_i are
-            # still zero on entry and there is nothing to renormalise.
+            # Peeled single-block path: one iteration, so accs and l_i are still
+            # zero on entry and there is nothing to renormalise.
             m_i = tl.maximum(m_i, blk_max)
             m_ref = m_i
         else:
             m_i = tl.maximum(m_i, blk_max)
-            # Counted from the work item's first block: a split starting off a
-            # period boundary would otherwise run with m_ref at M_FLOOR and
-            # overflow. The last block always rescales, so that p is cast to
-            # bf16 against the exact max.
+            # Counted from the work item's first block, so a split never starts
+            # with m_ref at M_FLOOR and overflows. The last block always
+            # rescales, so that p is cast to bf16 against the exact max.
             if ((ck - lo) % RESCALE_PERIOD == 0) | (ck == hi - 1):
                 alpha = tl.math.exp2(m_ref - m_i)
                 l_i = l_i * alpha
@@ -443,16 +397,13 @@ def _backend_launch_options(dqk: int, split: bool, single: bool) -> dict:
         # iglp_opt interleaves the MFMA stream with the KV gather and the LDS
         # reads of the transposed PV operand (4-11% on BW1101).
         options = {"schedule_hint": "attention"}
-        # Fold Q's load straight into the dot operand layout, dropping the LDS
-        # round trip it otherwise pays to change register layout. Only the rows
-        # whose QK operand spans the whole value dimension (d_qk == d_v) keep
-        # their kWidth-wide contiguous read that way; at 576 the rope tail block
-        # makes the operand layout unreadable and the fold costs ~20%.
+        # Fold Q's load into the dot operand layout, dropping the LDS round trip
+        # it otherwise pays. Only d_qk == d_v keeps the kWidth-wide contiguous
+        # read; at 576 the rope tail makes the fold cost ~20%.
         if "fold_load_to_dot_operand" in fields and dqk == 512:
             options["fold_load_to_dot_operand"] = True
-        # gfx938's own scheduling model orders the peeled single-block body 2.3%
-        # faster (300.7us -> 294.0us), but it costs the multi-block loop 27% and
-        # the 576-wide query 36%, so it is scoped to the single-block path.
+        # Worth 2.3% on the peeled single-block body, but 27% and 36% worse on
+        # the multi-block loop and the 576-wide query, so scoped to the former.
         v2 = bool("gfx938_sched_model_v2" in fields and single and dqk == 512)
         if v2:
             options["gfx938_sched_model_v2"] = True
@@ -463,18 +414,12 @@ def _backend_launch_options(dqk: int, split: bool, single: bool) -> dict:
         if dqk == 512 and "kpack" in fields:
             options["kpack"] = 2
         if not split and "sched_latency" in fields:
-            # The latency tier interacts with the waves-per-SIMD hint - both are
-            # handed to the same instruction scheduler - so they are tuned as a
-            # pair. DQK=512 multi-block runs at three waves and wants ds40
-            # (1.146x, against 1.095x at ds64); the single-block path keeps its
-            # peeled tuning, and DQK=576 stays at one wave, where ds80 remains
-            # the best tier (1.031x vs 0.983x at ds40).
+            # The latency tier and the waves-per-SIMD hint reach the same
+            # scheduler, so they are tuned as a pair.
             if single:
                 # Under the gfx938 model the peeled body wants a much shorter
-                # LDS latency assumption, and the gain is monotone down to ds8:
-                # 0.956x there, 0.945x at ds32, 0.870x at the generic model's
-                # ds64. Below ds8 it turns back over (ds4 0.926x, ds1 0.861x),
-                # and ds48 is a hole under the new model (0.86x).
+                # LDS latency and prefers ds8 (0.956x, against 0.945x at ds32
+                # and 0.870x at ds64); it turns back over below ds8.
                 tier = 8 if v2 else 64
             elif dqk == 512:
                 tier = 40
@@ -492,16 +437,11 @@ def _cu_count(device_index: int) -> int:
 
 # Compiled launchers and their argument templates, keyed the same way `_plan`
 # is. `LibEntry` re-derives a cache key from all 34 kernel parameters on every
-# call - specializing each tensor argument individually, which walks the
-# storage of every pointer operand - and that costs ~58us of host time against
-# a ~7us launch. The device work on the short rows is well under that, so the
-# Python entry overhead is the whole latency there: 72.2us of host time per
-# call becomes 17.5us, which is also where the vendor's own entry sits.
-#
-# A captured template is the launcher's own argument tuple. Only the operand
-# slots and the stream are rewritten on replay; everything else (grid, kernel
-# handle, metadata, hooks, strides, extents) is fixed for a given key, which is
-# why the key has to name every one of them.
+# call, specializing each tensor argument, which costs ~58us of host time
+# against a ~7us launch - and on the short rows that entry overhead is most of
+# the latency. A captured template is the launcher's own argument tuple: only
+# the operand slots and the stream are rewritten on replay, so the key has to
+# name everything the rest of the tuple fixes.
 _LAUNCH_CACHE = {}
 
 # Argument layout of the generated C entry point, which `HIPLauncher.__call__`
@@ -518,11 +458,9 @@ _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 # Triton specializes every pointer argument on 16-byte alignment, and this
 # backend additionally on whether the storage fits the 32-bit addressing that
-# buffer ops use (`HIPBackend.get_tensor_specialization`). Both are properties
-# of the tensor rather than of its shape - a view into a larger cache has the
-# same shape and a different specialization - so a captured launcher is only
-# valid for operands that agree on them, and they have to be part of the key.
-# The outputs are allocated here and always agree; only the caller's do not.
+# buffer ops use (`HIPBackend.get_tensor_specialization`). A view into a larger
+# cache has the same shape and a different specialization, so a captured
+# launcher is only valid for operands that agree on both.
 _PTR_RANGE_MAX = 2**31 - 1
 
 
@@ -539,18 +477,14 @@ def _spec_bits(tensors):
 
 
 # Partial-accumulator scratch for the split path. It never escapes the op, so it
-# is kept across calls: the two torch.empty calls cost ~5us of host time against
-# a ~7us kernel launch, and on the rows this path serves the host is most of the
-# latency. One base buffer per (device, stream) grows to the largest shape seen
-# and the per-shape views are cached, so a steady-state call is a dict lookup.
-# Keying on the stream keeps concurrent callers from sharing an accumulator;
-# within one stream the launches are ordered, so reuse is safe.
-#
-# The entry count is bounded because the stream is not stable in every caller:
-# a harness that captures each measurement on a fresh stream would otherwise
-# add a buffer per capture and never drop one, since the dict holds the only
-# reference. Past `_MAX_WORKSPACE_STREAMS` the least recently used stream is
-# dropped and reallocates if it comes back.
+# is kept across calls: allocating it costs ~5us of host time against a ~7us
+# kernel launch, and on the rows this path serves the host is most of the
+# latency. One base buffer per (device, stream) grows to the largest shape seen,
+# with the per-shape views cached. Keying on the stream keeps concurrent callers
+# apart; within one stream the launches are ordered, so reuse is safe. The entry
+# count is bounded because the stream is not stable in every caller, and the
+# dict holds the only reference, so past `_MAX_WORKSPACE_STREAMS` the least
+# recently used entry is dropped.
 _WORKSPACE = collections.OrderedDict()
 _MAX_WORKSPACE_STREAMS = 8
 
@@ -641,13 +575,11 @@ def _plan(
     items = sq * (hq // BLOCK_H)
     target = _CTAS_PER_CU * n_cu
     saturated = items * _MIN_SPLIT_GAIN > target
-    # The wide block that lets a short TOPK be peeled is straight-line code that
-    # does not spill, and that is worth more per unit of work than the CUs it
-    # leaves idle - until there are almost no work items at all. Measured on
-    # TOPK=128 against the vendor, trading the peeled block for a narrow one
-    # split four ways: 0.83x -> 0.98x at 4 items and 0.83x -> 0.88x at 8, then
-    # 0.83x -> 0.78x at 12 and 0.82x -> 0.54x at 32. Only the first eighth of
-    # the occupancy target is desperate enough.
+    # The peeled wide block is straight-line code that does not spill, worth
+    # more than the CUs it leaves idle - until there are almost no work items.
+    # Measured on TOPK=128 against the vendor, trading it for a narrow block
+    # split four ways: 0.83x -> 0.98x at 4 items and 0.88x at 8, but 0.78x at
+    # 12 and 0.54x at 32.
     if topk <= BLOCK_K_SINGLE and items * _SHORT_SPLIT_GAIN > target:
         block_k = BLOCK_K_SINGLE
     else:
@@ -726,9 +658,9 @@ def flash_mla_sparse_fwd(
     else:
         o_part = ml_part = output  # unused
 
-    # Everything the template holds fixed has to be part of the key: the plan,
-    # the shapes it was specialized against, the two optional operands that
-    # select a kernel variant, and the per-tensor specialization bits.
+    # The key names everything the captured template fixes: the plan, the shapes
+    # it was specialized against, the optional operands that select a kernel
+    # variant, and the per-tensor specialization bits.
     key = (
         SQ,
         HQ,
@@ -795,26 +727,17 @@ def flash_mla_sparse_fwd(
             BD=block_d,
             DV=DV,
             RESCALE_PERIOD=RESCALE_PERIOD if chunk > 1 else 0,
-            # Only where the loop actually iterates. With one key block the
-            # tile is read once and never re-read from cache, so the second
-            # read is a second miss: measured 0.831x -> 0.735x on the TOPK=128
-            # band. Across the replay's TOPK=640 rows the same switch is worth
-            # 1.022x -> 1.067x.
-            #
-            # Not at DQK=576. The tail there is a [64, BK] read and turning it
-            # transposed is not the problem - leaving just the tail natural and
-            # transposing everything else still measures 0.65-0.68x across the
-            # whole TOPK=2048 band, so the combination of the deeper K extent
-            # with a second read of the tile is what loses. DQK=512 only.
+            # Only where the loop actually iterates: with one key block the tile
+            # is never re-read from cache, so the second read is a second miss
+            # (0.831x -> 0.735x on the TOPK=128 band) while TOPK=640 gains
+            # 1.022x -> 1.067x. Not at DQK=576, where the deeper K extent makes
+            # the second read lose across the whole TOPK=2048 band.
             QK_TRANSPOSED=QK_TRANSPOSED and DQK == DV and chunk > 1,
             num_warps=_NUM_WARPS,
             num_stages=_NUM_STAGES,
-            # Three waves only pays on the DQK=512 multi-block path, which is the
-            # one the transposed read also serves: both are the same register
-            # budget landing in a better place. Measured there 1.057x -> 1.093x
-            # (1478 vs 1530us). It is flat on the peeled single-block path
-            # (0.832x either way) and costs 7% at DQK=576 (1.001x -> 0.934x), so
-            # it is scoped the same way QK_TRANSPOSED is.
+            # Three waves only pays on the same DQK=512 multi-block path
+            # (1.057x -> 1.093x); it is flat on the peeled body and costs 7% at
+            # DQK=576.
             waves_per_eu=(
                 _WAVES_PER_EU
                 if QK_TRANSPOSED and DQK == DV and chunk > 1
