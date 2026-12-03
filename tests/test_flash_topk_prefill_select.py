@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 
-from importlib import import_module
-
 import pytest
 import torch
 
@@ -108,16 +106,6 @@ def test_flash_topk_prefill_select_graph(width):
             out.fill_(-917)
             graph.replay()
             assert torch.equal(out, gold)
-
-
-def test_flash_topk_prefill_select_without_cuda_compiler(monkeypatch):
-    backend = import_module(
-        "flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_topk_prefill_select"
-    )
-    monkeypatch.setattr(backend, "load_compact_selector", lambda: None)
-    scores, lengths, out, _, scratch = _make_case(8, 4097)
-    gems.flash_topk_prefill_select(scores, lengths, out, workspace=scratch)
-    assert torch.equal(out, _reference(scores, lengths))
 
 
 def test_flash_topk_prefill_select_rejects_invalid_output():

@@ -8,21 +8,23 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle = None
+
 from flaggems_vllm.ops.cooperative_topk import (
     _masked_histogram,
     _memory_interval,
     _ordered_key,
     _radix_digit,
 )
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops._flash_topk_compact import (
-    load_compact_selector,
-)
 
 logger = logging.getLogger(__name__)
 
 K = tl.constexpr(2048)
 BINS = tl.constexpr(256)
-_COMPACT_MAX_CONTEXT = 20 * 1024
+_HAS_TLE_SCAN = tl.constexpr(tle is not None and hasattr(tle, "cumsum"))
 
 
 @triton.jit
@@ -151,8 +153,14 @@ def _choose(
         high = tl.sum(tl.where(digit[None, :] > bucket, h, 0), 1)
         band = tl.sum(tl.where(digit[None, :] == bucket, h, 0), 1)
         offs = P + (row.to(tl.int64) * TILES + part) * PART_FIELDS
-        tl.store(offs, tl.cumsum(high, 0) - high, live)
-        tl.store(offs + 1, tl.cumsum(band, 0) - band, live)
+        if _HAS_TLE_SCAN:
+            high_prefix, _ = tle.cumsum(high, axis=0)
+            band_prefix, _ = tle.cumsum(band, axis=0)
+        else:
+            high_prefix = tl.cumsum(high, 0) - high
+            band_prefix = tl.cumsum(band, 0) - band
+        tl.store(offs, high_prefix, live)
+        tl.store(offs + 1, band_prefix, live)
 
 
 @triton.jit
@@ -704,14 +712,6 @@ def flash_topk_prefill_select_sm90(scores, lengths, out, workspace):
         return out
 
     with torch.cuda.device(scores.device):
-        # Keep the direct fill and tiny-complement Triton paths. A compact
-        # CUDA CTA has no intermediate workspace and reads lengths on replay.
-        if TOP_K + 4 < width <= _COMPACT_MAX_CONTEXT:
-            compact = load_compact_selector()
-            if compact is not None:
-                compact.select(scores, lengths, out)
-                return out
-
         if not specs:
             _short[(rows,)](
                 scores,

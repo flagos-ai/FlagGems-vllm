@@ -90,9 +90,8 @@ def _prefill_selector_tile(rows, max_context):
 def flash_topk_prefill_selector_workspace_specs(rows, max_context):
     """Return the portable scratch spec for FP32 prefill selection.
 
-    The compact CUDA path needs no scratch. For capture with the tiled
-    Triton path, allocate these buffers before capture and keep them alive
-    for the graph's lifetime.
+    Allocate the scratch buffers before capture and keep them alive for
+    the graph's lifetime.
     """
     if not isinstance(rows, int) or not 0 <= rows <= MAX_ROWS:
         raise ValueError("FlashTopK requires 0 <= rows <= 65535")
@@ -116,9 +115,8 @@ def flash_topk_prefill_select(scores, lengths, out, *, workspace=None):
     written in increasing order. A short row returns all valid IDs followed
     by -1. Valid NaNs rank above +inf and signed zeros compare equal.
     Scores and lengths are read-only. Each concurrent call needs its own
-    output and workspace. Warm up outside CUDA Graph capture to prepare
-    the kernels. SM90 environments with CUDA build tools can use the
-    compact CUDA path; Triton is available without those tools.
+    output and workspace. Warm up the Triton kernels outside CUDA Graph
+    capture.
     """
     if (
         scores.device.type != "cuda"
