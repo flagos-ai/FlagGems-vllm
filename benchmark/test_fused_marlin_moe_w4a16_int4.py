@@ -18,13 +18,13 @@ import torch
 # vLLM imports (baseline). Optional: when vllm is not installed (e.g. in CI),
 # the entire benchmark is skipped via the skipif marker below.
 try:
-    from vllm.model_executor.layers.fused_moe.fused_marlin_moe import (
-        fused_marlin_moe as vllm_fused_marlin_moe,
-    )
     from vllm.model_executor.layers.quantization.utils.marlin_utils_test import (
         marlin_quantize,
     )
     from vllm.scalar_type import scalar_types
+
+    from .marlin_reference import fused_marlin_moe as vllm_fused_marlin_moe
+    from .marlin_reference import nvidia_marlin_inputs, repack_gptq_experts
 
     VLLM_QUANT_TYPE = scalar_types.uint4b8
     HAS_VLLM_FUSED_MARLIN_MOE = True
@@ -359,6 +359,15 @@ class FusedMarlinMoEW4A16INT4Benchmark(base.Benchmark):
         ]
 
     def get_input_iter(self, cur_dtype):
+        if flaggems_vllm.vendor_name == "nvidia":
+
+            def encode(w):
+                q, scales = _wna16_quantize_per_expert(w)
+                native_q, native_scales = repack_gptq_experts(q, scales, GROUP_SIZE, 4)
+                return q, scales, native_q, native_scales
+
+            yield from nvidia_marlin_inputs(self.shapes, cur_dtype, encode)
+            return
         if flaggems_vllm.vendor_name == "hygon":
             yield from self._get_hygon_input_iter(cur_dtype)
             return
