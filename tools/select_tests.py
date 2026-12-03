@@ -127,6 +127,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_ascend/ops/gdn_w8a16_int8.py": [
         "tests/test_gdn_w8a16.py"
     ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/gdn_w8a16_int8.py": [
+        "tests/test_gdn_w8a16.py"
+    ],
     "src/flaggems_vllm/ops/flash_mla.py": [
         "tests/test_flash_mla.py",
         "tests/test_flash_mla_with_kvcache_w8a8.py",
