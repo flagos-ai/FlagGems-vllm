@@ -1794,10 +1794,17 @@ def _legacy_sparse_decode_v32_bf16_thead(
     # PARTS gives whole requests to each partition; no partial merge is needed.
     whole_requests = uses_whole_requests(batch)
     fragment_slots = fragment_schedule_slots(batch, topk)
-    partial = torch.empty(
-        (batch + PARTS, 64, 512), dtype=torch.float32, device=q.device
-    )
-    partial_lse = torch.empty((batch + PARTS, 64), dtype=torch.float32, device=q.device)
+    if whole_requests:
+        # The constexpr whole-request path never accesses either FP32 pointer.
+        partial = partial_lse = lse
+    else:
+        rows = batch + PARTS
+        if batch == 1:
+            # Each partition takes this many key tiles from the sole request.
+            tiles_per_part = triton.cdiv(tiles + SCHEDULE_OVERHEAD, PARTS)
+            rows = triton.cdiv(tiles, tiles_per_part)
+        partial = torch.empty((rows, 64, 512), dtype=torch.float32, device=q.device)
+        partial_lse = torch.empty((rows, 64), dtype=torch.float32, device=q.device)
     sink = attn_sink if attn_sink is not None else lse
     grid = (
         3 * batch
@@ -1948,11 +1955,9 @@ def _combine_kernel(
     ml_part,
     attn_sink,
     output,
-    max_logits,
     lse,
     stride_om,
     stride_oh,
-    stride_mm,
     stride_lm,
     HQ: tl.constexpr,
     DV: tl.constexpr,
@@ -1992,10 +1997,6 @@ def _combine_kernel(
     if HAVE_ATTN_SINK:
         sink = tl.load(attn_sink + offs_h)
         factor = tl.where(row_valid, factor / (1.0 + tl.math.exp(sink - lse_i)), 0.0)
-    tl.store(
-        max_logits + tok * stride_mm + offs_h,
-        tl.where(row_valid, m_max * LN2, float("-inf")),
-    )
     tl.store(lse + tok * stride_lm + offs_h, tl.where(row_valid, lse_i, float("inf")))
     tl.store(
         output + tok * stride_om + offs_h[:, None] * stride_oh + offs_d[None, :],
@@ -2626,7 +2627,6 @@ if _pipeline_tle_api is not None:
         s,
         sm_scale_log2,
         m_i,
-        m_max,
         l_i,
         acc0,
         acc1,
@@ -2645,7 +2645,6 @@ if _pipeline_tle_api is not None:
         tl.static_assert(RESCALE_THR == 0.0)
         scale = tl.where(sm_scale_log2 > 0.0, sm_scale_log2, 1.0)
         m_blk = tl.max(s, axis=1)
-        m_max = tl.maximum(m_max, m_blk[:, None])
         m_new = tl.maximum(m_i, m_blk)
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
         alpha = tl.math.exp2((m_i - m_safe) * scale)
@@ -2669,7 +2668,7 @@ if _pipeline_tle_api is not None:
         )
         p = tl.math.exp2(delta)
         l_i = l_i + tl.sum(p, axis=1)
-        return p.to(tl.bfloat16), m_new, m_max, l_i, acc0, acc1, acc2, acc3
+        return p.to(tl.bfloat16), m_new, l_i, acc0, acc1, acc2, acc3
 
     @triton.jit
     def _store_item(
@@ -2678,14 +2677,12 @@ if _pipeline_tle_api is not None:
         split,
         offs_h,
         m_i,
-        m_max,
         l_i,
         acc0,
         acc1,
         acc2,
         acc3,
         output,
-        max_logits,
         lse,
         attn_sink,
         o_part,
@@ -2693,7 +2690,6 @@ if _pipeline_tle_api is not None:
         nsplit,
         stride_om,
         stride_oh,
-        stride_mm,
         stride_lm,
         HAVE_ATTN_SINK: tl.constexpr,
         PARTIAL: tl.constexpr,
@@ -2701,21 +2697,18 @@ if _pipeline_tle_api is not None:
         BD: tl.constexpr,
         NS: tl.constexpr,
     ):
-        """The item's O, max_logits and lse (a partial with PARTIAL) from its
+        """The item's O and lse (a partial with PARTIAL) from its
         softmax state (see _softmax_step)."""
         LN2: tl.constexpr = 0.6931471805599453
         HB: tl.constexpr = BD // 2
-        m_max = tl.max(m_max, axis=1)
         row_valid = l_i > 0
         inv_l = tl.where(row_valid, 1.0 / l_i, 0.0)
         if PARTIAL:
-            # No lazy rescaling: m_i and every m_max plane receive identical
-            # maximum updates. The denominator is already relative to m_max.
-            # Avoid a redundant exp2(m_i - m_max): contraction with the raw-max
-            # scaling can introduce a catastrophic residual for large logits.
-            # _softmax_step statically enforces RESCALE_THR == 0.0.
+            # With RESCALE_THR == 0, m_i is updated every block and l_i is
+            # already relative to it. The caller scales this maximum once;
+            # no duplicate maximum state or extra rescaling is needed.
             prow = (tok * nsplit + split) * HQ + h0 + offs_h
-            tl.store(ml_part + prow * 2, m_max)
+            tl.store(ml_part + prow * 2, m_i)
             tl.store(ml_part + prow * 2 + 1, l_i)
             op_ptr = o_part + prow[:, None] * (2 * BD)
             _store_partial(op_ptr, 0, acc0, inv_l, BD)
@@ -2730,10 +2723,6 @@ if _pipeline_tle_api is not None:
                 factor = tl.where(
                     row_valid, factor / (1.0 + tl.math.exp(sink - lse_i)), 0.0
                 )
-            tl.store(
-                max_logits + tok * stride_mm + h0 + offs_h,
-                tl.where(row_valid, m_max * LN2, float("-inf")),
-            )
             tl.store(
                 lse + tok * stride_lm + h0 + offs_h,
                 tl.where(row_valid, lse_i, float("inf")),
@@ -2755,7 +2744,6 @@ if _pipeline_tle_api is not None:
         sfree,
         topk_length,
         output,
-        max_logits,
         lse,
         attn_sink,
         o_part,
@@ -2769,7 +2757,6 @@ if _pipeline_tle_api is not None:
         sm_scale_log2,
         stride_om,
         stride_oh,
-        stride_mm,
         stride_lm,
         NHB: tl.constexpr,
         HAVE_TOPK_LENGTH: tl.constexpr,
@@ -2785,7 +2772,7 @@ if _pipeline_tle_api is not None:
         RESCALE_THR: tl.constexpr,
     ):
         """Per key block: wait READY, read S, online softmax with lazy rescaling,
-        O += P V from the block's KV slot, arrive FREE. Writes O, max_logits and lse
+        O += P V from the block's KV slot, arrive FREE. Writes O and lse
         (a partial with PARTIAL) per item."""
         HB: tl.constexpr = BD // 2
         offs_h = tl.arange(0, BH)
@@ -2808,8 +2795,6 @@ if _pipeline_tle_api is not None:
             )
             pos += 1  # the item's Q position
             m_i = tl.full([BH], M_FLOOR, dtype=tl.float32)  # reference max of P
-            # true max (max_logits) per row and key residue mod 4, reduced per item
-            m_max = tl.full([BH, 4], M_FLOOR, dtype=tl.float32)
             l_i = tl.zeros([BH], dtype=tl.float32)
             # O (BH x 512) as four BH x 128 accumulators: smaller dot tiles
             acc0 = tl.zeros([BH, HB], dtype=tl.float32)
@@ -2824,11 +2809,10 @@ if _pipeline_tle_api is not None:
                 if NS == 1:
                     if (k + 1 < n_my) | (j + 1 < nblk):
                         tle.gpu.barrier_arrive(sfree[0])
-                pb, m_i, m_max, l_i, acc0, acc1, acc2, acc3 = _softmax_step(
+                pb, m_i, l_i, acc0, acc1, acc2, acc3 = _softmax_step(
                     s,
                     sm_scale_log2,
                     m_i,
-                    m_max,
                     l_i,
                     acc0,
                     acc1,
@@ -2852,14 +2836,12 @@ if _pipeline_tle_api is not None:
                 split,
                 offs_h,
                 m_i * tl.where(sm_scale_log2 > 0.0, sm_scale_log2, 1.0),
-                m_max * tl.where(sm_scale_log2 > 0.0, sm_scale_log2, 1.0),
                 l_i,
                 acc0,
                 acc1,
                 acc2,
                 acc3,
                 output,
-                max_logits,
                 lse,
                 attn_sink,
                 o_part,
@@ -2867,7 +2849,6 @@ if _pipeline_tle_api is not None:
                 nsplit,
                 stride_om,
                 stride_oh,
-                stride_mm,
                 stride_lm,
                 HAVE_ATTN_SINK,
                 PARTIAL,
@@ -3135,7 +3116,6 @@ if _pipeline_tle_api is not None:
         sfree,
         topk_length,
         output,
-        max_logits,
         lse,
         attn_sink,
         o_part,
@@ -3149,7 +3129,6 @@ if _pipeline_tle_api is not None:
         sm_scale_log2,
         stride_om,
         stride_oh,
-        stride_mm,
         stride_lm,
         NHB: tl.constexpr,
         HAVE_TOPK_LENGTH: tl.constexpr,
@@ -3191,8 +3170,6 @@ if _pipeline_tle_api is not None:
             pv_reader.release(pos)
             pos += 1
             m_i = tl.full([BH], M_FLOOR, dtype=tl.float32)  # reference max of P
-            # true max (max_logits) per row and key residue mod 4, reduced per item
-            m_max = tl.full([BH, 4], M_FLOOR, dtype=tl.float32)
             l_i = tl.zeros([BH], dtype=tl.float32)
             # O (BH x 512) as four BH x 128 accumulators: smaller dot tiles
             acc0 = tl.zeros([BH, HB], dtype=tl.float32)
@@ -3210,11 +3187,10 @@ if _pipeline_tle_api is not None:
                     # the block two before the final one of the last item
                     if (k + 1 == n_my) & (j + 3 == nblk):
                         tle.gpu.barrier_arrive(sfree[0])
-                pb, m_i, m_max, l_i, acc0, acc1, acc2, acc3 = _softmax_step(
+                pb, m_i, l_i, acc0, acc1, acc2, acc3 = _softmax_step(
                     s,
                     sm_scale_log2,
                     m_i,
-                    m_max,
                     l_i,
                     acc0,
                     acc1,
@@ -3239,14 +3215,12 @@ if _pipeline_tle_api is not None:
                 split,
                 offs_h,
                 m_i * tl.where(sm_scale_log2 > 0.0, sm_scale_log2, 1.0),
-                m_max * tl.where(sm_scale_log2 > 0.0, sm_scale_log2, 1.0),
                 l_i,
                 acc0,
                 acc1,
                 acc2,
                 acc3,
                 output,
-                max_logits,
                 lse,
                 attn_sink,
                 o_part,
@@ -3254,7 +3228,6 @@ if _pipeline_tle_api is not None:
                 nsplit,
                 stride_om,
                 stride_oh,
-                stride_mm,
                 stride_lm,
                 HAVE_ATTN_SINK,
                 PARTIAL,
@@ -3272,7 +3245,6 @@ if _pipeline_tle_api is not None:
         topk_length,
         sm_scale_log2,
         output,
-        max_logits,
         lse,
         o_part,
         ml_part,
@@ -3282,7 +3254,6 @@ if _pipeline_tle_api is not None:
         stride_tm,
         stride_om,
         stride_oh,
-        stride_mm,
         stride_lm,
         SKV,
         TOPK,
@@ -3301,6 +3272,7 @@ if _pipeline_tle_api is not None:
         PV_WARPS: tl.constexpr,
         KV_I64: tl.constexpr,
         BH: tl.constexpr,
+        SINGLE_WAVE_TOPK: tl.constexpr,
     ):
         """_mla_kernel with the KV ring as a tle.pipe (see _pipe_qk_group)."""
         BD: tl.constexpr = 256
@@ -3309,6 +3281,10 @@ if _pipeline_tle_api is not None:
         NS: tl.constexpr = 1 if TD > 0 else 2
         TDA: tl.constexpr = TD if TD > 0 else 16  # placeholders without a tail
         NHB: tl.constexpr = HQ // BH
+        # A single wave of complete items has a fixed loop bound.
+        if SINGLE_WAVE_TOPK:
+            TOPK = SINGLE_WAVE_TOPK
+            chunk = tl.cdiv(SINGLE_WAVE_TOPK, BK)
         pid = tl.program_id(0)
         grid = tl.num_programs(0)
         n_my = tl.cdiv(n_items - pid, grid)
@@ -3404,7 +3380,6 @@ if _pipeline_tle_api is not None:
                         sfree,
                         topk_length,
                         output,
-                        max_logits,
                         lse,
                         attn_sink,
                         o_part,
@@ -3418,7 +3393,6 @@ if _pipeline_tle_api is not None:
                         sm_scale_log2,
                         stride_om,
                         stride_oh,
-                        stride_mm,
                         stride_lm,
                         NHB,
                         HAVE_TOPK_LENGTH,
@@ -3447,7 +3421,6 @@ if _pipeline_tle_api is not None:
         topk_length,
         sm_scale_log2,
         output,
-        max_logits,
         lse,
         o_part,
         ml_part,
@@ -3457,7 +3430,6 @@ if _pipeline_tle_api is not None:
         stride_tm,
         stride_om,
         stride_oh,
-        stride_mm,
         stride_lm,
         SKV,
         TOPK,
@@ -3476,6 +3448,7 @@ if _pipeline_tle_api is not None:
         PV_WARPS: tl.constexpr,
         KV_I64: tl.constexpr,
         BH: tl.constexpr,
+        SINGLE_WAVE_TOPK: tl.constexpr,
     ):
         """Persistent CTA: work items pid, pid + grid, ... (see the module docstring).
         Shared memory: KV ring sK0 / sK1 (dims 0 .. 255 / 256 .. 511), K-tail ring
@@ -3489,6 +3462,10 @@ if _pipeline_tle_api is not None:
         NS: tl.constexpr = 1 if TD > 0 else 2
         TDA: tl.constexpr = TD if TD > 0 else 16  # placeholders without a tail
         NHB: tl.constexpr = HQ // BH
+        # A single wave of complete items has a fixed loop bound.
+        if SINGLE_WAVE_TOPK:
+            TOPK = SINGLE_WAVE_TOPK
+            chunk = tl.cdiv(SINGLE_WAVE_TOPK, BK)
         pid = tl.program_id(0)
         grid = tl.num_programs(0)
         n_my = tl.cdiv(n_items - pid, grid)
@@ -3584,7 +3561,6 @@ if _pipeline_tle_api is not None:
                         sfree,
                         topk_length,
                         output,
-                        max_logits,
                         lse,
                         attn_sink,
                         o_part,
@@ -3598,7 +3574,6 @@ if _pipeline_tle_api is not None:
                         sm_scale_log2,
                         stride_om,
                         stride_oh,
-                        stride_mm,
                         stride_lm,
                         NHB,
                         HAVE_TOPK_LENGTH,
@@ -3735,7 +3710,6 @@ def _launch_decode_pipeline(
     *,
     output,
     lse,
-    max_logits,
     attn_sink=None,
 ):
     """Warp-group kernels writing caller-owned decode buffers.
@@ -3748,7 +3722,6 @@ def _launch_decode_pipeline(
     for tensor, shape, dtype in (
         (output, (sq, hq, 512), torch.bfloat16),
         (lse, (sq, hq), torch.float32),
-        (max_logits, (sq, hq), torch.float32),
     ):
         if (
             not isinstance(tensor, torch.Tensor)
@@ -3761,7 +3734,7 @@ def _launch_decode_pipeline(
     if any(t.device != q.device for t in (kv, indices)):
         raise ValueError("Sparse-pipeline inputs must share a device")
     read_only = (q, kv, indices) + ((attn_sink,) if attn_sink is not None else ())
-    outputs = (output, lse, max_logits)
+    outputs = (output, lse)
     for index, destination in enumerate(outputs):
         if any(torch._C._overlaps(destination, source) for source in read_only):
             raise ValueError("Sparse-pipeline output aliases an input")
@@ -3777,7 +3750,7 @@ def _launch_decode_pipeline(
             "The first decode-pipeline route requires aligned output"
         )
     if sq == 0:
-        return output, max_logits, lse
+        return
     device_index = q.device.index
     if device_index is None:
         device_index = torch_device_fn.current_device()
@@ -3792,7 +3765,8 @@ def _launch_decode_pipeline(
             (sq * nsplit * hq, 2), device=q.device, dtype=torch.float32
         )
     else:
-        o_part = ml_part = max_logits
+        # PARTIAL=False removes every access to these FP32 pointer arguments.
+        o_part = ml_part = lse
     n_items = sq * nsplit * (hq // bh)
     common = dict(
         HQ=hq,
@@ -3800,6 +3774,7 @@ def _launch_decode_pipeline(
         HAVE_ATTN_SINK=attn_sink is not None,
         HAVE_TOPK_LENGTH=False,
         PARTIAL=nsplit > 1,
+        SINGLE_WAVE_TOPK=topk if nsplit == 1 and n_items <= n_sm else 0,
         BH=bh,
         M_FLOOR=M_FLOOR,
     )
@@ -3807,11 +3782,10 @@ def _launch_decode_pipeline(
         q,
         kv,
         indices,
-        attn_sink if attn_sink is not None else max_logits,
+        attn_sink if attn_sink is not None else lse,
         indices,
         sm_scale * LOG2E,
         output,
-        max_logits,
         lse,
         o_part,
         ml_part,
@@ -3821,7 +3795,6 @@ def _launch_decode_pipeline(
         indices.stride(0),
         output.stride(0),
         output.stride(1),
-        max_logits.stride(0),
         lse.stride(0),
         kv.shape[0],
         topk,
@@ -3848,11 +3821,9 @@ def _launch_decode_pipeline(
                 ml_part,
                 attn_sink,
                 output,
-                max_logits,
                 lse,
                 output.stride(0),
                 output.stride(1),
-                max_logits.stride(0),
                 lse.stride(0),
                 HQ=hq,
                 DV=512,
@@ -3862,7 +3833,6 @@ def _launch_decode_pipeline(
                 num_warps=4,
                 num_stages=1,
             )
-    return output, max_logits, lse
 
 
 # Revision of the pipeline metadata ownership/plan contract.
@@ -4000,7 +3970,6 @@ def sparse_decode_v32_bf16_thead(
     kv3 = kv.view(-1, 1, 576)
     out3 = out.view(batch, 64, 512)
     lse2 = lse.view(batch, 64)
-    max_logits = torch.empty((batch, 64), dtype=torch.float32, device=q.device)
     _launch_decode_pipeline(
         q3,
         kv3,
@@ -4008,7 +3977,6 @@ def sparse_decode_v32_bf16_thead(
         sm_scale,
         output=out3,
         lse=lse2,
-        max_logits=max_logits,
         attn_sink=attn_sink,
     )
     if sched_meta is not None:
