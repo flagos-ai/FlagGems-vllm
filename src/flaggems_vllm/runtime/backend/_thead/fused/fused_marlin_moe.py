@@ -51,6 +51,243 @@ except ImportError:
     tle_api = tle_async = None
 
 
+# PPU tile transfers, matrix instructions and packed decoding
+
+
+@triton.jit
+def copy_tile_async(
+    dst, src, num_rows: tl.constexpr, KS, KT: tl.constexpr, start, copy_token
+):
+    # AIU copies are collective within the first warp.
+    return tl.inline_asm_elementwise(
+        (
+            "{ .reg .u32 tid;\n"
+            ".reg .pred p;\n"
+            "ppu.mov.u32 tid,%tid.x;\n"
+            "ppu.setp.lt.u32 p,tid,32;\n"
+            "@p ppu.cp.async.aiu.bulk.tensor.shared.global.padz.swzl.zfill.2d.b8 "
+            "[$1],[$2],{1,$3,$4,0,0,$5},{1,$3,$6,1};\n"
+            "ppu.mov.b32 $0,$7;\n"
+            "}"
+        ),
+        "=r,r,l,r,r,r,r,r,~{memory}",
+        [dst, src, num_rows, KS, start, KT, copy_token],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def issue_copy_group(copy_token, instruction: tl.constexpr):
+    return tl.inline_asm_elementwise(
+        instruction + " ppu.mov.b32 $0,$1;",
+        "=r,r,~{memory}",
+        [copy_token],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def commit_copy_group(copy_token):
+    return issue_copy_group(copy_token, "ppu.cp.async.commit_group;")
+
+
+@triton.jit
+def wait_w8_tile(copy_token, KEEP: tl.constexpr):
+    instruction: tl.constexpr = (
+        "ppu.cp.async.wait_group 1;" if KEEP else "ppu.cp.async.wait_group 0;"
+    )
+    token = issue_copy_group(copy_token, instruction)
+    tl.debug_barrier()
+    return token
+
+
+@triton.jit
+def load_matrix_x4(shared, row, CW: tl.constexpr, channel, copy_token):
+    # PPU x4 has row0-low, row0-high, row8-low, row8-high register order.
+    return tl.inline_asm_elementwise(
+        (
+            "ppu.ldmatrix.sync.aligned.m8n8.x4.swzl.shared.b16 "
+            "{$0,$1,$2,$3},[$4],{$5,$6,$7,$8,$9,$10};"
+        ),
+        "=r,=r,=r,=r,r,r,r,r,r,r,r,r,~{memory}",
+        [shared, 0, row, 1, CW, 1, channel, copy_token],
+        dtype=(tl.uint32,) * 4,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def mma_bf16_m16n8(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3):
+    return tl.inline_asm_elementwise(
+        (
+            "ppu.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{$0,$1,$2,$3},{$4,$5,$6,$7},{$8,$9},{$10,$11,$12,$13};"
+        ),
+        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
+        [a0, a1, a2, a3, b0, b1, c0, c1, c2, c3],
+        dtype=(tl.float32,) * 4,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def mma_bf16_square(a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, c4, c5, c6, c7):
+    return tl.inline_asm_elementwise(
+        (
+            "ppu.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 "
+            "{$0,$1,$2,$3,$4,$5,$6,$7},{$8,$9,$10,$11},"
+            "{$12,$13,$14,$15},{$16,$17,$18,$19,$20,$21,$22,$23};"
+        ),
+        "=f,=f,=f,=f,=f,=f,=f,=f,r,r,r,r,r,r,r,r,f,f,f,f,f,f,f,f",
+        [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, c4, c5, c6, c7],
+        dtype=(tl.float32,) * 8,
+        is_pure=False,
+        pack=1,
+    )
+
+
+# Packed conversion instructions are adapted from FlagTree's PPU backend.
+# Copyright (c) 2026 T-Head Semiconductor Co., Ltd. All rights reserved.
+#
+# Permission is hereby granted, free of charge, to any person obtaining
+# a copy of this software and associated documentation files (the "Software"),
+# to deal in the Software without restriction, including without limitation
+# the rights to use, copy, modify, merge, publish, distribute, sublicense,
+# and/or sell copies of the Software, and to permit persons to whom the
+# Software is furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included
+# in all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+# OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+# THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+# FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+# DEALINGS IN THE SOFTWARE.
+
+
+@triton.jit
+def decode_int8_scaled_bf16(q, scale):
+    value = tl.inline_asm_elementwise(
+        (
+            "{ .reg .b32 q, l<3>, h<3>, v<2>;\n"
+            "ppu.xor.b32 q,$2,0x80808080;\n"
+            "ppu.prmt.b32 l0,q,0x43,0x4140;\n"
+            "ppu.prmt.b32 h0,q,0x43,0x4342;\n"
+            "ppu.and.b32 l1,l0,0xff7fff7f;\n"
+            "ppu.and.b32 h1,h0,0xff7fff7f;\n"
+            "ppu.and.b32 l2,l0,0xff80ff80;\n"
+            "ppu.and.b32 h2,h0,0xff80ff80;\n"
+            "ppu.sub.bf16x2 v0,l1,l2;\n"
+            "ppu.sub.bf16x2 v1,h1,h2;\n"
+            "ppu.mov.b32 $0,v0;\n"
+            "ppu.mov.b32 $1,v1;\n"
+            "}\n"
+        ),
+        "=r,=r,r",
+        [q],
+        dtype=tl.bfloat16,
+        is_pure=True,
+        pack=4,
+    )
+    return (value * scale).to(tl.bfloat16)
+
+
+@triton.jit
+def decode_fp8_scaled_bf16_normalized(q, scale):
+    # Normalize the exact BF16 representation before applying the original scale.
+    return tl.inline_asm_elementwise(
+        (
+            "{ .reg .b32 mag,inc,mask,hi,lo,tmp,v0,v1,bias;\n"
+            "ppu.and.b32 mag,$2,0x7f7f7f7f;\n"
+            "ppu.add.u32 inc,mag,0x01010101;\n"
+            "ppu.prmt.b32 mask,inc,0,0xba98;\n"
+            "ppu.lop3.b32 hi,$2,mask,0x80808080,0xe4;\n"
+            "ppu.shr.b32 tmp,$2,4;\n"
+            "ppu.lop3.b32 hi,hi,tmp,0x07070707,0xf8;\n"
+            "ppu.shl.b32 lo,$2,4;\n"
+            "ppu.and.b32 lo,lo,0xf0f0f0f0;\n"
+            "ppu.prmt.b32 v0,lo,hi,0x5140;\n"
+            "ppu.prmt.b32 v1,lo,hi,0x7362;\n"
+            "ppu.mov.b32 bias,0x7b807b80;\n"
+            "ppu.mul.rn.bf16x2 v0,v0,bias;\n"
+            "ppu.mul.rn.bf16x2 v1,v1,bias;\n"
+            "ppu.mul.rn.bf16x2 v0,v0,$3;\n"
+            "ppu.mul.rn.bf16x2 v1,v1,$4;\n"
+            "ppu.mov.b32 $0,v0;\n"
+            "ppu.mov.b32 $1,v1;\n"
+            "}"
+        ),
+        "=r,=r,r,r,r",
+        [q, scale],
+        dtype=tl.bfloat16,
+        is_pure=True,
+        pack=4,
+    )
+
+
+@triton.jit
+def decode_raw_w4_bf16(b, scale, MX: tl.constexpr):
+    # Both formats expand the low and high nibbles into BF16 pairs.
+    fill: tl.constexpr = "0" if MX else "0x43"
+    bias: tl.constexpr = "0x7e807e80" if MX else "0x43084308"
+    unpack: tl.constexpr = (
+        "{ .reg .b32 lo,hi,l<2>,h<2>,bias;"
+        "ppu.mov.b32 bias," + bias + ";"
+        "ppu.and.b32 lo,$4,0x0f0f0f0f; ppu.shr.b32 hi,$4,4; ppu.and.b32 hi,hi,0x0f0f0f0f;"
+        "ppu.prmt.b32 l0,lo,"
+        + fill
+        + ",0x4140; ppu.prmt.b32 l1,lo,"
+        + fill
+        + ",0x4342;"
+        "ppu.prmt.b32 h0,hi,"
+        + fill
+        + ",0x4140; ppu.prmt.b32 h1,hi,"
+        + fill
+        + ",0x4342;"
+    )
+    if MX:
+        # E2M1 needs exponent correction before multiplication by the input scales.
+        convert: tl.constexpr = (
+            "ppu.mul.lo.u32 l0,l0,0x1040; ppu.and.b32 l0,l0,0x81c081c0; ppu.mul.rn.bf16x2 l0,l0,bias;"
+            "ppu.mul.lo.u32 l1,l1,0x1040; ppu.and.b32 l1,l1,0x81c081c0; ppu.mul.rn.bf16x2 l1,l1,bias;"
+            "ppu.mul.lo.u32 h0,h0,0x1040; ppu.and.b32 h0,h0,0x81c081c0; ppu.mul.rn.bf16x2 h0,h0,bias;"
+            "ppu.mul.lo.u32 h1,h1,0x1040; ppu.and.b32 h1,h1,0x81c081c0; ppu.mul.rn.bf16x2 h1,h1,bias;"
+        )
+        constraints: tl.constexpr = "=r,=r,=r,=r,r"
+        operands = (b,)
+    else:
+        convert: tl.constexpr = (
+            "ppu.sub.bf16x2 l0,l0,bias; ppu.sub.bf16x2 l1,l1,bias;"
+            "ppu.sub.bf16x2 h0,h0,bias; ppu.sub.bf16x2 h1,h1,bias;"
+            "ppu.mul.rn.bf16x2 l0,l0,$5; ppu.mul.rn.bf16x2 l1,l1,$6;"
+            "ppu.mul.rn.bf16x2 h0,h0,$5; ppu.mul.rn.bf16x2 h1,h1,$6;"
+        )
+        constraints: tl.constexpr = "=r,=r,=r,=r,r,r,r"
+        operands = (b, scale)
+    lo, hi = tl.inline_asm_elementwise(
+        unpack
+        + convert
+        + "ppu.mov.b32 $0,l0; ppu.mov.b32 $1,l1; ppu.mov.b32 $2,h0; ppu.mov.b32 $3,h1; }",
+        constraints,
+        operands,
+        dtype=(tl.bfloat16, tl.bfloat16),
+        is_pure=True,
+        pack=4,
+    )
+    if MX:
+        lo, hi = (lo * scale).to(tl.bfloat16), (hi * scale).to(tl.bfloat16)
+    return lo, hi
+
+
 # Packed BF16 arithmetic
 _TL_QUANT_TYPE_UINT4B8 = tl.constexpr(QUANT_TYPE_UINT4B8)
 _TL_QUANT_TYPE_UINT8B128 = tl.constexpr(QUANT_TYPE_UINT8B128)
@@ -217,40 +454,6 @@ def w8_scale_fragment(scale, k_tile, PACKED: tl.constexpr, FOLD: tl.constexpr):
 
 
 @triton.jit
-def mma_bf16_m16n8(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3):
-    return tl.inline_asm_elementwise(
-        (
-            "ppu.mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{$0,$1,$2,$3},{$4,$5,$6,$7},{$8,$9},{$10,$11,$12,$13};"
-        ),
-        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
-        [a0, a1, a2, a3, b0, b1, c0, c1, c2, c3],
-        dtype=(tl.float32, tl.float32, tl.float32, tl.float32),
-        is_pure=False,
-        pack=1,
-    )
-
-
-@triton.jit
-def copy_w8_tile_async(
-    dst, src, num_rows: tl.constexpr, KS, KT: tl.constexpr, start, copy_token
-):
-    # AIU copies are collective within the first warp.
-    return tl.inline_asm_elementwise(
-        (
-            "{ .reg .u32 tid; .reg .pred p; ppu.mov.u32 tid,%tid.x; ppu.setp.lt.u32 p,tid,32;"
-            " @p ppu.cp.async.aiu.bulk.tensor.shared.global.padz.swzl.zfill.2d.b8 "
-            "[$1],[$2],{1,$3,$4,0,0,$5},{1,$3,$6,1}; ppu.mov.b32 $0,$7; }"
-        ),
-        "=r,r,l,r,r,r,r,r,~{memory}",
-        [dst, src, num_rows, KS, start, KT, copy_token],
-        dtype=tl.int32,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@triton.jit
 def prefetch_activations(
     activation_smem,
     activations,
@@ -268,7 +471,7 @@ def prefetch_activations(
     if PAIRED_ROWS:
         # Two consecutive K16 fragments of eight routes form one 16-row AIU tile.
         tl.static_assert(ROWS == 8)
-        copy_token = copy_w8_tile_async(
+        copy_token = copy_tile_async(
             activation_smem,
             activation_base,
             16,
@@ -279,7 +482,7 @@ def prefetch_activations(
         )
     else:
         for half in tl.static_range(2):
-            copy_token = copy_w8_tile_async(
+            copy_token = copy_tile_async(
                 activation_smem + half * ROWS * 128,
                 activation_base,
                 ROWS,
@@ -292,7 +495,7 @@ def prefetch_activations(
 
 
 @triton.jit
-def prefetch_w8_tile(
+def prefetch_quantized_tile(
     weight_smem,
     activation_smem,
     weight_bytes,
@@ -305,6 +508,7 @@ def prefetch_w8_tile(
     ROWS: tl.constexpr,
     IS_SPLIT_Q: tl.constexpr = False,
     PAIRED_ROWS: tl.constexpr = False,
+    WEIGHT_K_BYTES: tl.constexpr = 128,
 ):
     copy_token = prefetch_activations(
         activation_smem,
@@ -318,10 +522,10 @@ def prefetch_w8_tile(
     )
     if IS_SPLIT_Q:
         # Split the two warp groups into independent 8 KiB swizzled blocks.
-        copy_token = copy_w8_tile_async(
+        copy_token = copy_tile_async(
             weight_smem, weight_bytes, 64, QN, 128, k_tile * 128, copy_token
         )
-        copy_token = copy_w8_tile_async(
+        copy_token = copy_tile_async(
             weight_smem + W8_HALF_TILE_BYTES,
             weight_bytes + 64 * QN,
             64,
@@ -331,64 +535,16 @@ def prefetch_w8_tile(
             copy_token,
         )
     else:
-        copy_token = copy_w8_tile_async(
-            weight_smem, weight_bytes, 128, QN, 128, k_tile * 128, copy_token
+        copy_token = copy_tile_async(
+            weight_smem,
+            weight_bytes,
+            128,
+            QN,
+            WEIGHT_K_BYTES,
+            k_tile * WEIGHT_K_BYTES,
+            copy_token,
         )
-    return issue_copy_group(copy_token, "ppu.cp.async.commit_group;")
-
-
-@triton.jit
-def issue_copy_group(copy_token, instruction: tl.constexpr):
-    return tl.inline_asm_elementwise(
-        instruction + " ppu.mov.b32 $0,$1;",
-        "=r,r,~{memory}",
-        [copy_token],
-        dtype=tl.int32,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@triton.jit
-def wait_w8_tile(copy_token, KEEP: tl.constexpr):
-    instruction: tl.constexpr = (
-        "ppu.cp.async.wait_group 1;" if KEEP else "ppu.cp.async.wait_group 0;"
-    )
-    token = issue_copy_group(copy_token, instruction)
-    tl.debug_barrier()
-    return token
-
-
-@triton.jit
-def mma_bf16_square(a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, c4, c5, c6, c7):
-    return tl.inline_asm_elementwise(
-        (
-            "ppu.mma.sync.aligned.m16n16k16.row.col.f32.bf16.bf16.f32 "
-            "{$0,$1,$2,$3,$4,$5,$6,$7},{$8,$9,$10,$11},{$12,$13,$14,$15},{$16,$17,$18,$19,$20"
-            ",$21,$22,$23};"
-        ),
-        "=f,=f,=f,=f,=f,=f,=f,=f,r,r,r,r,r,r,r,r,f,f,f,f,f,f,f,f",
-        [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, c4, c5, c6, c7],
-        dtype=(tl.float32,) * 8,
-        is_pure=False,
-        pack=1,
-    )
-
-
-@triton.jit
-def load_matrix_x4(shared, row, CW: tl.constexpr, channel, copy_token):
-    # PPU x4 has row0-low, row0-high, row8-low, row8-high register order.
-    return tl.inline_asm_elementwise(
-        (
-            "ppu.ldmatrix.sync.aligned.m8n8.x4.swzl.shared.b16 "
-            "{$0,$1,$2,$3},[$4],{$5,$6,$7,$8,$9,$10};"
-        ),
-        "=r,=r,=r,=r,r,r,r,r,r,r,r,r,~{memory}",
-        [shared, 0, row, 1, CW, 1, channel, copy_token],
-        dtype=(tl.uint32,) * 4,
-        is_pure=False,
-        pack=1,
-    )
+    return commit_copy_group(copy_token)
 
 
 @triton.jit
@@ -445,7 +601,7 @@ def prefetch_w4_square(
     copy_token,
     ROWS: tl.constexpr,
 ):
-    copy_token = copy_w8_tile_async(
+    copy_token = copy_tile_async(
         weight_smem, weight_bytes, 64, QN, 64, k_tile * 64, copy_token
     )
     copy_token = prefetch_activations(
@@ -457,7 +613,7 @@ def prefetch_w4_square(
         copy_token,
         ROWS,
     )
-    return issue_copy_group(copy_token, "ppu.cp.async.commit_group;")
+    return commit_copy_group(copy_token)
 
 
 @triton.jit
@@ -507,7 +663,7 @@ def square_accumulate(
 ):
     if initial_dep is None:
         copy_token = tl.full((256,), 0, tl.int32)
-        copy_token = prefetch_w8_tile(
+        copy_token = prefetch_quantized_tile(
             w8_slot_address(qmem, 0),
             w8_slot_address(amem, 0),
             weight_bytes,
@@ -548,7 +704,7 @@ def square_accumulate(
                 scale0 = tl.load(scales + expert * SE + k_tile * SG + n0 * SN)
                 scale1 = tl.load(scales + expert * SE + k_tile * SG + (n0 + 8) * SN)
             if k_tile + 1 < reduction_size // 128:
-                copy_token = prefetch_w8_tile(
+                copy_token = prefetch_quantized_tile(
                     w8_slot_address(qmem, (k_tile + 1) % 2),
                     w8_slot_address(amem, (k_tile + 1) % 2),
                     weight_bytes,
@@ -668,7 +824,7 @@ def marlin_moe_gemm_grouped_square_kernel(
     if short_tile:
         if PAIRED_DOWN:
             copy_token = tl.full((256,), 0, tl.int32)
-            copy_token = prefetch_w8_tile(
+            copy_token = prefetch_quantized_tile(
                 weight_smem,
                 activation_smem,
                 weight_base,
@@ -790,7 +946,7 @@ def marlin_moe_gemm_grouped_square_kernel(
         return
     if PAIRED_DOWN:
         copy_token = tl.full((256,), 0, tl.int32)
-        copy_token = prefetch_w8_tile(
+        copy_token = prefetch_quantized_tile(
             weight_smem,
             activation_smem,
             weight_base,
@@ -1127,7 +1283,7 @@ def w8_narrow_accumulate(
     lane = tl.arange(0, 256) % 32
     if initial_dep is None:
         copy_token = tl.full((256,), 0, tl.int32)
-        copy_token = prefetch_w8_tile(
+        copy_token = prefetch_quantized_tile(
             shared,
             ashared,
             qbase,
@@ -1165,7 +1321,7 @@ def w8_narrow_accumulate(
                 scale0 = tl.load(scales + expert * SE + k_tile * SG + n0 * SN)
                 scale1 = tl.load(scales + expert * SE + k_tile * SG + (n0 + 8) * SN)
             if k_tile + 1 < reduction_size // 128:
-                copy_token = prefetch_w8_tile(
+                copy_token = prefetch_quantized_tile(
                     shared + (k_tile + 1) % 2 * W8_TILE_BYTES,
                     ashared + (k_tile + 1) % 2 * 2048,
                     qbase,
@@ -1294,7 +1450,7 @@ def marlin_moe_gemm_grouped_narrow_kernel(
     if FP8:
         if PAIRED_DOWN:
             copy_token = tl.full((256,), 0, tl.int32)
-            copy_token = prefetch_w8_tile(
+            copy_token = prefetch_quantized_tile(
                 shared,
                 ashared,
                 qbase,
@@ -1375,34 +1531,6 @@ def marlin_moe_gemm_grouped_narrow_kernel(
 
 
 @triton.jit
-def prefetch_quantized_wide_tile(
-    weight_smem,
-    activation_smem,
-    weight_bytes,
-    activations,
-    QN,
-    reduction_size: tl.constexpr,
-    row_tile,
-    k_tile,
-    copy_token,
-    WEIGHT_K_BYTES: tl.constexpr,
-):
-    copy_token = prefetch_activations(
-        activation_smem, activations, reduction_size, row_tile, k_tile, copy_token, 64
-    )
-    copy_token = copy_w8_tile_async(
-        weight_smem,
-        weight_bytes,
-        128,
-        QN,
-        WEIGHT_K_BYTES,
-        k_tile * WEIGHT_K_BYTES,
-        copy_token,
-    )
-    return issue_copy_group(copy_token, "ppu.cp.async.commit_group;")
-
-
-@triton.jit
 def accumulate_quantized_wide_tile(
     weight_smem,
     activation_smem,
@@ -1427,7 +1555,7 @@ def accumulate_quantized_wide_tile(
     W4: tl.constexpr = MX or QTYPE == _TL_QUANT_TYPE_UINT4B8
     WEIGHT_K_BYTES: tl.constexpr = 64 if W4 else 128
     copy_token = tl.full((256,), 0, tl.int32)
-    copy_token = prefetch_quantized_wide_tile(
+    copy_token = prefetch_quantized_tile(
         weight_smem,
         activation_smem,
         weight_base,
@@ -1437,7 +1565,8 @@ def accumulate_quantized_wide_tile(
         row_tile,
         0,
         copy_token,
-        WEIGHT_K_BYTES,
+        ROWS=64,
+        WEIGHT_K_BYTES=WEIGHT_K_BYTES,
     )
     zero = tl.full((256,), 0.0, tl.float32)
     acc = ()
@@ -1453,7 +1582,7 @@ def accumulate_quantized_wide_tile(
             src1 = mx_scale_source(scale_ptr + 8 * SN, PACKED_SCALE)
         if k_tile + 1 < reduction_size // 128:
             next_offset = (k_tile + 1) % 2 * W8_TILE_BYTES
-            copy_token = prefetch_quantized_wide_tile(
+            copy_token = prefetch_quantized_tile(
                 weight_smem + (k_tile + 1) % 2 * 128 * WEIGHT_K_BYTES,
                 activation_smem + next_offset,
                 weight_base,
@@ -1463,7 +1592,8 @@ def accumulate_quantized_wide_tile(
                 row_tile,
                 k_tile + 1,
                 copy_token,
-                WEIGHT_K_BYTES,
+                ROWS=64,
+                WEIGHT_K_BYTES=WEIGHT_K_BYTES,
             )
             copy_token = wait_w8_tile(copy_token, True)
         else:
@@ -1786,77 +1916,6 @@ def quantized_wide_grouped_kernel(
 # Routing and quantized GEMMs
 LARGE_SCALE_WARP_THRESHOLD = 8 * 1024
 
-# Packed conversion instructions are adapted from FlagTree's PPU backend.
-# Copyright (c) 2026 T-Head Semiconductor Co., Ltd. All rights reserved.
-#
-# Permission is hereby granted, free of charge, to any person obtaining
-# a copy of this software and associated documentation files (the "Software"),
-# to deal in the Software without restriction, including without limitation
-# the rights to use, copy, modify, merge, publish, distribute, sublicense,
-# and/or sell copies of the Software, and to permit persons to whom the
-# Software is furnished to do so, subject to the following conditions:
-#
-# The above copyright notice and this permission notice shall be included
-# in all copies or substantial portions of the Software.
-#
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-# OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
-# THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-# FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-# DEALINGS IN THE SOFTWARE.
-
-
-@triton.jit
-def decode_int8_scaled_bf16(q, scale):
-    value = tl.inline_asm_elementwise(
-        (
-            "{ .reg .b32 q, l<3>, h<3>, v<2>;\n"
-            "ppu.xor.b32 q,$2,0x80808080;\n"
-            "ppu.prmt.b32 l0,q,0x43,0x4140;\n"
-            "ppu.prmt.b32 h0,q,0x43,0x4342;\n"
-            "ppu.and.b32 l1,l0,0xff7fff7f;\n"
-            "ppu.and.b32 h1,h0,0xff7fff7f;\n"
-            "ppu.and.b32 l2,l0,0xff80ff80;\n"
-            "ppu.and.b32 h2,h0,0xff80ff80;\n"
-            "ppu.sub.bf16x2 v0,l1,l2;\n"
-            "ppu.sub.bf16x2 v1,h1,h2;\n"
-            "ppu.mov.b32 $0,v0;\n"
-            "ppu.mov.b32 $1,v1;\n"
-            "}\n"
-        ),
-        "=r,=r,r",
-        [q],
-        dtype=tl.bfloat16,
-        is_pure=True,
-        pack=4,
-    )
-    return (value * scale).to(tl.bfloat16)
-
-
-@triton.jit
-def decode_fp8_scaled_bf16_normalized(q, scale):
-    # Normalize the exact BF16 representation before applying the original scale.
-    return tl.inline_asm_elementwise(
-        (
-            "{ .reg .b32 mag,inc,mask,hi,lo,tmp,v0,v1,bias;\nppu.and.b32 mag,$2,0x7f7f7f7f;"
-            "\nppu.add.u32 inc,mag,0x01010101;\nppu.prmt.b32 mask,inc,0,0xba98;"
-            "\nppu.lop3.b32 hi,$2,mask,0x80808080,0xe4;\nppu.shr.b32 tmp,$2,4;"
-            "\nppu.lop3.b32 hi,hi,tmp,0x07070707,0xf8;\nppu.shl.b32 lo,$2,4;"
-            "\nppu.and.b32 lo,lo,0xf0f0f0f0;\nppu.prmt.b32 v0,lo,hi,0x5140;"
-            "\nppu.prmt.b32 v1,lo,hi,0x7362;\nppu.mov.b32 bias,0x7b807b80;"
-            " ppu.mul.rn.bf16x2 v0,v0,bias; ppu.mul.rn.bf16x2 v1,v1,bias;"
-            "\nppu.mul.rn.bf16x2 v0,v0,$3; ppu.mul.rn.bf16x2 v1,v1,$4; ppu.mov.b32 $0,v0;"
-            " ppu.mov.b32 $1,v1; }"
-        ),
-        "=r,=r,r,r,r",
-        [q, scale],
-        dtype=tl.bfloat16,
-        is_pure=True,
-        pack=4,
-    )
-
 
 @triton.jit
 def decode_e4m3(q, scale, compute_type: tl.constexpr):
@@ -1887,60 +1946,6 @@ def decode_e2m1(q, scale, compute_type: tl.constexpr):
     bits = ((q & 8) << 12) | ((q & 7) << 9)
     tiny = bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
     return (tiny * (2.0**14) * scale).to(compute_type)
-
-
-@triton.jit
-def decode_raw_w4_bf16(b, scale, MX: tl.constexpr):
-    # Both formats expand the low and high nibbles into BF16 pairs.
-    fill: tl.constexpr = "0" if MX else "0x43"
-    bias: tl.constexpr = "0x7e807e80" if MX else "0x43084308"
-    unpack: tl.constexpr = (
-        "{ .reg .b32 lo,hi,l<2>,h<2>,bias;"
-        "ppu.mov.b32 bias," + bias + ";"
-        "ppu.and.b32 lo,$4,0x0f0f0f0f; ppu.shr.b32 hi,$4,4; ppu.and.b32 hi,hi,0x0f0f0f0f;"
-        "ppu.prmt.b32 l0,lo,"
-        + fill
-        + ",0x4140; ppu.prmt.b32 l1,lo,"
-        + fill
-        + ",0x4342;"
-        "ppu.prmt.b32 h0,hi,"
-        + fill
-        + ",0x4140; ppu.prmt.b32 h1,hi,"
-        + fill
-        + ",0x4342;"
-    )
-    if MX:
-        # E2M1 needs exponent correction before multiplication by the input scales.
-        convert: tl.constexpr = (
-            "ppu.mul.lo.u32 l0,l0,0x1040; ppu.and.b32 l0,l0,0x81c081c0; ppu.mul.rn.bf16x2 l0,l0,bias;"
-            "ppu.mul.lo.u32 l1,l1,0x1040; ppu.and.b32 l1,l1,0x81c081c0; ppu.mul.rn.bf16x2 l1,l1,bias;"
-            "ppu.mul.lo.u32 h0,h0,0x1040; ppu.and.b32 h0,h0,0x81c081c0; ppu.mul.rn.bf16x2 h0,h0,bias;"
-            "ppu.mul.lo.u32 h1,h1,0x1040; ppu.and.b32 h1,h1,0x81c081c0; ppu.mul.rn.bf16x2 h1,h1,bias;"
-        )
-        constraints: tl.constexpr = "=r,=r,=r,=r,r"
-        operands = (b,)
-    else:
-        convert: tl.constexpr = (
-            "ppu.sub.bf16x2 l0,l0,bias; ppu.sub.bf16x2 l1,l1,bias;"
-            "ppu.sub.bf16x2 h0,h0,bias; ppu.sub.bf16x2 h1,h1,bias;"
-            "ppu.mul.rn.bf16x2 l0,l0,$5; ppu.mul.rn.bf16x2 l1,l1,$6;"
-            "ppu.mul.rn.bf16x2 h0,h0,$5; ppu.mul.rn.bf16x2 h1,h1,$6;"
-        )
-        constraints: tl.constexpr = "=r,=r,=r,=r,r,r,r"
-        operands = (b, scale)
-    lo, hi = tl.inline_asm_elementwise(
-        unpack
-        + convert
-        + "ppu.mov.b32 $0,l0; ppu.mov.b32 $1,l1; ppu.mov.b32 $2,h0; ppu.mov.b32 $3,h1; }",
-        constraints,
-        operands,
-        dtype=(tl.bfloat16, tl.bfloat16),
-        is_pure=True,
-        pack=4,
-    )
-    if MX:
-        lo, hi = (lo * scale).to(tl.bfloat16), (hi * scale).to(tl.bfloat16)
-    return lo, hi
 
 
 @triton.jit
@@ -2752,10 +2757,9 @@ def marlin_moe_matvec_direct_kernel(
     SPLIT_STRIDE: tl.constexpr = 0,
 ):
     BLOCK_SIZE_K: tl.constexpr = 128
-    IS_8BIT: tl.constexpr = (
+    tl.static_assert(
         QUANT_TYPE == _TL_QUANT_TYPE_UINT8B128 or QUANT_TYPE == _TL_QUANT_TYPE_FP8_E4M3
     )
-    BLOCK_SIZE_K_WEIGHT: tl.constexpr = BLOCK_SIZE_K if IS_8BIT else BLOCK_SIZE_K // 2
 
     pid = tl.program_id(0)
     num_pid_n: tl.constexpr = tl.cdiv(num_columns, BLOCK_SIZE_N)
@@ -2766,7 +2770,7 @@ def marlin_moe_matvec_direct_kernel(
     b_block_ptr = tl.make_block_ptr(
         base=b_ptr + expert * stride_be,
         shape=(
-            (reduction_size if IS_8BIT else tl.cdiv(reduction_size, 2)),
+            reduction_size,
             num_columns,
         ),
         strides=(stride_bk, stride_bn),
@@ -2782,7 +2786,7 @@ def marlin_moe_matvec_direct_kernel(
             ),
             pid_n * BLOCK_SIZE_N,
         ),
-        block_shape=(BLOCK_SIZE_K_WEIGHT, BLOCK_SIZE_N),
+        block_shape=(BLOCK_SIZE_K, BLOCK_SIZE_N),
         order=(0, 1),
     )
     offs_k = tl.arange(0, BLOCK_SIZE_K)
@@ -2828,7 +2832,7 @@ def marlin_moe_matvec_direct_kernel(
             PAIR_INT8_K=True,
         )
         acc += tl.sum(a[:, None].to(tl.float32) * b.to(tl.float32), axis=0)
-        b_block_ptr = tl.advance(b_block_ptr, (BLOCK_SIZE_K_WEIGHT, 0))
+        b_block_ptr = tl.advance(b_block_ptr, (BLOCK_SIZE_K, 0))
 
     if MUL_ROUTED_WEIGHT and SPLIT_K == 1:
         acc *= tl.load(topk_weights_ptr + route).to(tl.float32)
@@ -2874,10 +2878,9 @@ def marlin_moe_gemm_reduce_direct_kernel(
     """Compute GEMM2 and reduce all routed experts into one token row."""
     BLOCK_SIZE_M: tl.constexpr = 16
     BLOCK_SIZE_K: tl.constexpr = 128
-    IS_8BIT: tl.constexpr = (
-        QUANT_TYPE == _TL_QUANT_TYPE_UINT8B128 or QUANT_TYPE == _TL_QUANT_TYPE_FP8_E4M3
+    tl.static_assert(
+        QUANT_TYPE == _TL_QUANT_TYPE_UINT4B8 or QUANT_TYPE == _TL_QUANT_TYPE_FP4_E2M1
     )
-    BLOCK_SIZE_K_WEIGHT: tl.constexpr = BLOCK_SIZE_K if IS_8BIT else BLOCK_SIZE_K // 2
 
     pid = tl.program_id(0)
     num_pid_n: tl.constexpr = tl.cdiv(num_columns, BLOCK_SIZE_N)
@@ -2899,12 +2902,12 @@ def marlin_moe_gemm_reduce_direct_kernel(
         b_block_ptr = tl.make_block_ptr(
             base=b_ptr + expert * stride_be,
             shape=(
-                (reduction_size if IS_8BIT else tl.cdiv(reduction_size, 2)),
+                reduction_size // 2,
                 num_columns,
             ),
             strides=(stride_bk, stride_bn),
             offsets=(0, pid_n * BLOCK_SIZE_N),
-            block_shape=(BLOCK_SIZE_K_WEIGHT, BLOCK_SIZE_N),
+            block_shape=(BLOCK_SIZE_K // 2, BLOCK_SIZE_N),
             order=(0, 1),
         )
 
@@ -2972,10 +2975,9 @@ def marlin_moe_gemm_silu_direct_kernel(
 ):
     BLOCK_SIZE_M: tl.constexpr = 16
     BLOCK_SIZE_K: tl.constexpr = 128
-    IS_8BIT: tl.constexpr = (
-        QUANT_TYPE == _TL_QUANT_TYPE_UINT8B128 or QUANT_TYPE == _TL_QUANT_TYPE_FP8_E4M3
+    tl.static_assert(
+        QUANT_TYPE == _TL_QUANT_TYPE_UINT4B8 or QUANT_TYPE == _TL_QUANT_TYPE_FP4_E2M1
     )
-    BLOCK_SIZE_K_WEIGHT: tl.constexpr = BLOCK_SIZE_K if IS_8BIT else BLOCK_SIZE_K // 2
 
     pid = tl.program_id(0)
     num_pid_n: tl.constexpr = tl.cdiv(num_columns, BLOCK_SIZE_N)
@@ -2994,23 +2996,23 @@ def marlin_moe_gemm_silu_direct_kernel(
     b_gate_block_ptr = tl.make_block_ptr(
         base=b_ptr + expert * stride_be,
         shape=(
-            (reduction_size if IS_8BIT else tl.cdiv(reduction_size, 2)),
+            reduction_size // 2,
             2 * num_columns,
         ),
         strides=(stride_bk, stride_bn),
         offsets=(0, pid_n * BLOCK_SIZE_N),
-        block_shape=(BLOCK_SIZE_K_WEIGHT, BLOCK_SIZE_N),
+        block_shape=(BLOCK_SIZE_K // 2, BLOCK_SIZE_N),
         order=(0, 1),
     )
     b_up_block_ptr = tl.make_block_ptr(
         base=b_ptr + expert * stride_be,
         shape=(
-            (reduction_size if IS_8BIT else tl.cdiv(reduction_size, 2)),
+            reduction_size // 2,
             2 * num_columns,
         ),
         strides=(stride_bk, stride_bn),
         offsets=(0, num_columns + pid_n * BLOCK_SIZE_N),
-        block_shape=(BLOCK_SIZE_K_WEIGHT, BLOCK_SIZE_N),
+        block_shape=(BLOCK_SIZE_K // 2, BLOCK_SIZE_N),
         order=(0, 1),
     )
     acc_gate = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
@@ -3074,8 +3076,8 @@ def marlin_moe_gemm_silu_direct_kernel(
         acc_up = tl.dot(tl.trans(up_b), a_trans, acc=acc_up)
 
         a_block_ptr = tl.advance(a_block_ptr, (0, BLOCK_SIZE_K))
-        b_gate_block_ptr = tl.advance(b_gate_block_ptr, (BLOCK_SIZE_K_WEIGHT, 0))
-        b_up_block_ptr = tl.advance(b_up_block_ptr, (BLOCK_SIZE_K_WEIGHT, 0))
+        b_gate_block_ptr = tl.advance(b_gate_block_ptr, (BLOCK_SIZE_K // 2, 0))
+        b_up_block_ptr = tl.advance(b_up_block_ptr, (BLOCK_SIZE_K // 2, 0))
 
     if MUL_ROUTED_WEIGHT:
         routed_weight = tl.load(topk_weights_ptr + route).to(tl.float32)
