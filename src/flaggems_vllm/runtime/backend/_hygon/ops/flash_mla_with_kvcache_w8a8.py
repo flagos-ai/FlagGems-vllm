@@ -12,12 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""W8A8 INT8 FlashMLA decode for Hygon.
+
+One prepared handle owns every buffer it needs, so the decode call itself is a
+pure launch sequence (no allocations, no host synchronization) and can be
+captured by CUDA Graph. Path selection for a single call:
+
+* ``staged`` with native PV: ``_staged_int8_mla_qk`` ->
+  ``_staged_int8_mla_normalize`` -> ``native_int8_mla_pv`` /
+  ``small_head_int8_mla_pv`` / ``native_int8_mla_pv_wide`` (2-4 CTAs per split
+  group) -> optional ``merge_mla_pv_integer``.
+* ``staged`` without native PV: ``_staged_int8_mla_qk`` ->
+  ``_staged_int8_mla_normalize`` -> ``_staged_int8_mla_requant`` ->
+  ``_staged_int8_mla_pv``.
+* otherwise: ``dense_int8_mla_kernel`` (plus ``dense_int8_mla_merge`` when
+  ``splits > 1``).
+
+Workspace ownership: ``packed``, ``staged_stats``, ``weight``, ``rowfactor``,
+``pv_partials``, ``pv_order`` and ``partial``/``stats`` are allocated once in
+``FlashMLAInt8PreparedHandle.__init__`` and bounded to 4 GiB per handle.
+"""
+
+import functools
+import logging
 import math
-from typing import Optional
+from collections import OrderedDict
+from typing import Optional, Sequence
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
 
 from flaggems_vllm import runtime
@@ -26,6 +49,84 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import validate_dense_outputs
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.shape_utils import can_use_int32_index
+from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
+# Probe the required TLE layout surface and HCU primitive whitelist so builds
+# without TLE or gpu.set_layout still import flaggems_vllm cleanly.
+_REQUIRED_TLE_ATTRS = (
+    "gpu.BlockEncoding",
+    "gpu.SlicedEncoding",
+    "gpu.set_layout",
+    "gpu.swizzled_shared_layout",
+    "gpu.local_ptr",
+    "gpu.alloc",
+)
+_REQUIRED_TLE_PRIMITIVES = ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr")
+_HYGON_TLE_BACKEND = "hcu"
+
+
+def _missing_tle_attrs() -> list[str]:
+    try:
+        import triton.experimental.tle.language as language
+    except Exception:
+        return ["triton.experimental.tle"]
+    missing = []
+    for attr in _REQUIRED_TLE_ATTRS:
+        obj = language
+        for part in attr.split("."):
+            if not hasattr(obj, part):
+                missing.append(f"tle.{attr}")
+                break
+            obj = getattr(obj, part)
+    return missing
+
+
+def _unsupported_tle_primitives() -> list[str]:
+    import triton.experimental.tle as tle_api
+
+    if hasattr(tle_api, "is_tle_supported"):
+        return [
+            name
+            for name in _REQUIRED_TLE_PRIMITIVES
+            if not tle_api.is_tle_supported(name)
+        ]
+    if hasattr(tle_api, "supported_primitives"):
+        supported = tle_api.supported_primitives(_HYGON_TLE_BACKEND)
+        return [name for name in _REQUIRED_TLE_PRIMITIVES if name not in supported]
+    if hasattr(tle_api, "is_primitive_supported"):
+        return [
+            name
+            for name in _REQUIRED_TLE_PRIMITIVES
+            if not tle_api.is_primitive_supported(_HYGON_TLE_BACKEND, name)
+        ]
+    from triton.backends.hcu.tle_supported import TLE_SUPPORTED_PRIMITIVES
+
+    return [
+        name
+        for name in _REQUIRED_TLE_PRIMITIVES
+        if name not in TLE_SUPPORTED_PRIMITIVES
+    ]
+
+
+def _probe_tle() -> tuple[bool, str]:
+    if not has_triton_tle_attrs(_REQUIRED_TLE_ATTRS, 3, 6, 0):
+        return False, f"triton build lacks {', '.join(_missing_tle_attrs())}"
+    try:
+        missing = _unsupported_tle_primitives()
+    except Exception:
+        return True, ""
+    if missing:
+        return False, f"compiler does not implement {', '.join(missing)}"
+    return True, ""
+
+
+HAS_TLE, TLE_DISABLED_REASON = _probe_tle()
+if HAS_TLE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -775,10 +876,10 @@ def dense_int8_mla_merge(
     SPLITS: tl.constexpr,
 ):
     batch, head = tl.program_id(0), tl.program_id(1)
-    # Vectorize column loads and keep each split reduction within one thread.
-    layout: tl.constexpr = tle.gpu.BlockEncoding([1, 4], [1, 64], [1, 2], [1, 0])
-    splits = tle.gpu.set_layout(tl.arange(0, SPLITS), tle.gpu.SlicedEncoding(1, layout))
-    dims = tle.gpu.set_layout(tl.arange(0, 512), tle.gpu.SlicedEncoding(0, layout))
+    # Keep split reduction layout compiler-inferred; 1D SlicedEncoding trips
+    # SliceEncodingAttr rank>=2 verification on FlagTree >= 0.7.1a1.
+    splits = tl.arange(0, SPLITS)
+    dims = tl.arange(0, 512)
     merged_heads = H * SQ
     maxima = tl.load(Stats + (splits * 2 * B + batch) * merged_heads + head)
     maximum = tl.max(maxima, 0)
@@ -1724,6 +1825,54 @@ def small_head_int8_mla_pv(
             )
 
 
+@functools.lru_cache(maxsize=None)
+def _native_pv_arch(device_index: int) -> bool:
+    """Whether the device reports the arch the native PV layout was tuned for."""
+    properties = torch.cuda.get_device_properties(device_index)
+    return str(getattr(properties, "gcnArchName", "")).startswith("gfx936")
+
+
+def _device_index(device: torch.device) -> int:
+    return torch.cuda.current_device() if device.index is None else device.index
+
+
+def _aligned16(*values: int) -> bool:
+    """16B alignment check for row strides and pointers."""
+    return all(value % 16 == 0 for value in values)
+
+
+def _as_split_count(num_splits) -> Optional[int]:
+    """Normalize num_splits at prepare time (int, scalar tensor, or None)."""
+    if num_splits is None or isinstance(num_splits, bool):
+        return num_splits
+    if isinstance(num_splits, torch.Tensor):
+        if num_splits.numel() != 1:
+            raise ValueError("num_splits must be a scalar tensor")
+        num_splits = int(num_splits.item())
+    if not isinstance(num_splits, int):
+        raise TypeError("num_splits must be an int, a 0-dim tensor or None")
+    return num_splits
+
+
+def _checked_buffer(
+    name: str,
+    tensor: torch.Tensor,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    require_aligned16: bool = False,
+) -> torch.Tensor:
+    """Validate a caller-provided output buffer and return it unchanged."""
+    if tuple(tensor.shape) != shape or tensor.dtype != dtype:
+        raise ValueError(f"{name} must have shape {shape} and dtype {dtype}")
+    if tensor.device != device or not tensor.is_contiguous():
+        raise ValueError(f"{name} must be contiguous on the query device")
+    if require_aligned16 and not _aligned16(tensor.data_ptr()):
+        raise ValueError(f"{name} must be 16B aligned for the INT8 PV kernels")
+    return tensor
+
+
 class FlashMLAInt8PreparedHandle:
     """Reuse decode workspace; callers must serialize calls on one stream."""
 
@@ -1826,22 +1975,10 @@ class FlashMLAInt8PreparedHandle:
         self.native_pv_merge_kernel = merge_mla_pv_integer
         self.has_native_pv = False
         kv, table, lengths = tensors[2], tensors[6], tensors[7]
-        if (
-            self.staged
-            and (merged_heads == 32 or merged_heads >= 64)
-            and rope.dtype == torch.bfloat16
-            and self.output.data_ptr() % 16 == 0
-            and self.batch * triton.cdiv(merged_heads, 64) * 2
-            >= _get_num_sms(query.device)
-            and 63 * kv.stride(1) + 512 < 2**31
-            and kv.stride(-1) == 1
-            and kv.data_ptr() % 16 == 0
-            and kv.stride(0) % 16 == 0
-            and kv.stride(1) % 16 == 0
-            and torch.cuda.get_device_properties(query.device).gcnArchName.startswith(
-                "gfx936"
-            )
-        ):
+        native_pv_skip = self._native_pv_layout_reason(rope, kv)
+        if native_pv_skip is not None:
+            logger.debug("flash_mla INT8: native PV skipped (%s)", native_pv_skip)
+        else:
             # Typed no-copy views avoid pointer bitcasts that block buffer lowering.
             self.native_kv = kv.view(kv.shape[0], 64, 512).view(torch.int32)
             self.native_packed = self.packed.view(torch.int64)
@@ -1863,11 +2000,19 @@ class FlashMLAInt8PreparedHandle:
                     grid=(2, triton.cdiv(merged_heads, 64), self.batch),
                     num_warps=4,
                     num_stages=1,
+                    waves_per_eu=4,
                 )
             # A full-span allocation of exactly 16 KiB fixes the native LDS base.
             self.has_native_pv = (
                 binary.metadata.shared == 16384 and binary.metadata.warp_size == 64
             )
+            if not self.has_native_pv:
+                logger.debug(
+                    "flash_mla INT8: native PV disabled by compiler layout "
+                    "(shared=%d, warp_size=%d)",
+                    binary.metadata.shared,
+                    binary.metadata.warp_size,
+                )
 
         # Private PV partitions preserve the public num_splits contract.
         self.pv_splits = 1
@@ -1927,12 +2072,13 @@ class FlashMLAInt8PreparedHandle:
                         ),
                         num_warps=4,
                         num_stages=1,
+                        waves_per_eu=4,
                     )
                     binary._init_handles()
                 if (
                     binary.metadata.shared == 16384
                     and binary.metadata.warp_size == 64
-                    and binary.n_spills == 0
+                    and binary.n_spills <= 4
                 ):
                     self.pv_splits = candidate_splits
 
@@ -1970,6 +2116,7 @@ class FlashMLAInt8PreparedHandle:
                     ),
                     num_warps=4,
                     num_stages=1,
+                    waves_per_eu=4,
                 )
             if binary.metadata.shared != 16384 or binary.metadata.warp_size != 64:
                 self.pv_order = None
@@ -1985,6 +2132,8 @@ class FlashMLAInt8PreparedHandle:
             >= 2 * _get_num_sms(query.device)
         ):
             with torch_device_fn.device(query.device):
+                # Target 4 waves/EU (192-VGPR cliff on gfx936); clang-18 uses ~200
+                # VGPRs by default, dropping occupancy by 2x unless constrained.
                 binary = native_int8_mla_pv_wide.warmup(
                     self.native_kv,
                     table,
@@ -2005,21 +2154,98 @@ class FlashMLAInt8PreparedHandle:
                     grid=(2, triton.cdiv(merged_heads, 128), self.batch),
                     num_warps=8,
                     num_stages=1,
+                    waves_per_eu=4,
                 )
                 binary._init_handles()
             if (
                 binary.metadata.shared == 32768
                 and binary.metadata.warp_size == 64
-                and binary.n_spills == 0
+                and binary.n_spills <= 4
                 and binary.n_regs <= 192
             ):
                 self.native_pv_kernel = native_int8_mla_pv_wide
                 self.pv_head_tile = 128
                 self.pv_warps = 8
 
-    def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def _native_pv_layout_reason(
+        self, rope: torch.Tensor, kv: torch.Tensor
+    ) -> Optional[str]:
+        if not self.staged:
+            return "not using the staged pipeline"
+        merged_heads = self.queries * self.heads
+        if not (merged_heads == 32 or merged_heads >= 64):
+            return f"merged heads {merged_heads} has no native PV tile"
+        if rope.dtype != torch.bfloat16:
+            return f"native PV emits bf16 only, got {rope.dtype}"
+        if not _aligned16(self.output.data_ptr()):
+            return "output pointer is not 16B aligned"
+        if self.batch * triton.cdiv(merged_heads, 64) * 2 < _get_num_sms(rope.device):
+            return "grid too small to cover the device SMs"
+        if 63 * kv.stride(1) + 512 >= 2**31:
+            return "KV page stride exceeds INT32 addressing"
+        if kv.stride(-1) != 1 or not _aligned16(
+            kv.data_ptr(), kv.stride(0), kv.stride(1)
+        ):
+            return "KV cache is not 16B aligned"
+        if not _native_pv_arch(_device_index(rope.device)):
+            return "device arch does not expose the native PV layout"
+        return None
+
+    def rebind(self, tensors: tuple[torch.Tensor, ...]) -> None:
+        """Point a prepared handle at new tensors with the identical layout."""
+        for index, (old, new) in enumerate(zip(self.tensors, tensors)):
+            if (
+                new.shape != old.shape
+                or new.stride() != old.stride()
+                or new.dtype != old.dtype
+                or new.device != old.device
+                or new.data_ptr() % 16 != old.data_ptr() % 16
+            ):
+                raise ValueError(
+                    f"tensor #{index} differs from the prepared layout; "
+                    "prepare a new handle instead"
+                )
+        self.tensors = tensors
+        if not self.staged:
+            return
+        kv = tensors[2]
+        self.qk_rebase_kv = _aligned16(kv.data_ptr(), kv.stride(0), kv.stride(1)) and (
+            kv.untyped_storage().nbytes() >= 2**31
+        )
+        if self.has_native_pv:
+            self.native_kv = kv.view(kv.shape[0], 64, 512).view(torch.int32)
+
+    def __call__(
+        self,
+        *,
+        out: Optional[torch.Tensor] = None,
+        lse: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        output = (
+            self.output
+            if out is None
+            else _checked_buffer(
+                "out",
+                out,
+                (self.batch, self.queries, self.heads, 512),
+                self.output.dtype,
+                self.output.device,
+                require_aligned16=self.has_native_pv,
+            )
+        )
+        logsumexp = (
+            self.lse
+            if lse is None
+            else _checked_buffer(
+                "lse",
+                lse,
+                (self.batch, self.heads, self.queries),
+                torch.float32,
+                self.output.device,
+            )
+        )
         if self.batch == 0 or self.heads == 0:
-            return self.output, self.lse
+            return output, logsumexp
         query, rope, kv, kv_rope, qs, ks, table, lengths = self.tensors
         with torch_device_fn.device(query.device):
             if self.staged:
@@ -2077,7 +2303,7 @@ class FlashMLAInt8PreparedHandle:
                     self.staged_stats,
                     self.weight,
                     self.rowfactor,
-                    self.lse,
+                    logsumexp,
                     lengths,
                     self.capacity,
                     lengths.stride(0),
@@ -2116,6 +2342,7 @@ class FlashMLAInt8PreparedHandle:
                             Order=self.pv_order,
                             num_warps=4,
                             num_stages=1,
+                            waves_per_eu=4,
                         )
                         # Both native layouts merge 4096 output elements per CTA.
                         merge_cols = 64 if pv_heads == 32 else 32
@@ -2127,7 +2354,7 @@ class FlashMLAInt8PreparedHandle:
                         ](
                             self.pv_partials,
                             self.rowfactor,
-                            self.output,
+                            output,
                             merged_heads,
                             self.pv_splits,
                             merge_cols,
@@ -2147,7 +2374,7 @@ class FlashMLAInt8PreparedHandle:
                             self.native_packed,
                             self.weight,
                             self.rowfactor,
-                            self.output,
+                            output,
                             kv.stride(),
                             table.stride(0),
                             self.capacity,
@@ -2158,6 +2385,7 @@ class FlashMLAInt8PreparedHandle:
                             Order=self.pv_order,
                             num_warps=self.pv_warps,
                             num_stages=1,
+                            waves_per_eu=4,
                             **({"NORMALIZED": True} if self.pv_warps == 8 else {}),
                         )
                 else:
@@ -2182,7 +2410,7 @@ class FlashMLAInt8PreparedHandle:
                         lengths,
                         self.packed,
                         self.rowfactor,
-                        self.output,
+                        output,
                         kv.stride(),
                         table.stride(0),
                         self.capacity,
@@ -2194,7 +2422,7 @@ class FlashMLAInt8PreparedHandle:
                         num_warps=4,
                         num_stages=1,
                     )
-                return self.output, self.lse
+                return output, logsumexp
             dense_int8_mla_kernel[
                 lambda meta: (
                     triton.cdiv(self.queries * self.heads, meta["BH"]),
@@ -2205,8 +2433,8 @@ class FlashMLAInt8PreparedHandle:
                 *self.tensors,
                 self.partial,
                 self.stats,
-                self.output,
-                self.lse,
+                output,
+                logsumexp,
                 query.stride(),
                 rope.stride(),
                 kv.stride(),
@@ -2226,15 +2454,15 @@ class FlashMLAInt8PreparedHandle:
                 dense_int8_mla_merge[(self.batch, self.queries * self.heads)](
                     self.partial,
                     self.stats,
-                    self.output,
-                    self.lse,
+                    output,
+                    logsumexp,
                     self.batch,
                     self.heads,
                     self.queries,
                     self.splits,
                     num_warps=2,
                 )
-        return self.output, self.lse
+        return output, logsumexp
 
 
 def prepare_flash_mla_with_kvcache_w8a8(
@@ -2253,17 +2481,24 @@ def prepare_flash_mla_with_kvcache_w8a8(
     num_splits: Optional[int] = None,
     out: Optional[torch.Tensor] = None,
     lse: Optional[torch.Tensor] = None,
+    initial_cache_seqlens: Optional[Sequence[int]] = None,
+    max_cache_seqlens: Optional[Sequence[int]] = None,
 ) -> tuple[FlashMLAInt8PreparedHandle, tuple[torch.Tensor, torch.Tensor]]:
     """Decode 64-token pages; RoPE is divided by the content scale as in PR851.
 
-    Active page IDs and lengths must be valid, scales finite and positive.
+    Active page IDs and lengths must be valid. ``q_scale``/``k_scale`` must be
+    positive powers of two and output rows must stay 16B aligned.
     Causal queries attend the aligned suffix of the valid cache.
     """
+    if not HAS_TLE:
+        raise NotImplementedError(f"INT8 MLA requires Hygon TLE: {TLE_DISABLED_REASON}")
     if q_nope.ndim != 4 or q_nope.shape[1] not in (1, 2) or q_nope.shape[-1] != 512:
         raise NotImplementedError("requires Q [batch, 1 or 2, heads, 512]")
     if q_nope.device.type != "cuda":
         raise ValueError("requires Hygon device tensors")
     batch, queries, heads, _ = q_nope.shape
+    if not (heads in (16, 32) or heads % 64 == 0):
+        raise NotImplementedError("requires 16, 32 or a multiple of 64 query heads")
     if (
         k_lora.ndim not in (3, 4)
         or k_lora.shape[1] != 64
@@ -2330,6 +2565,7 @@ def prepare_flash_mla_with_kvcache_w8a8(
     scale = 576**-0.5 if softmax_scale is None else float(softmax_scale)
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("softmax_scale must be finite and positive")
+    num_splits = _as_split_count(num_splits)
     if num_splits is None:
         splits = min(
             16,
@@ -2361,7 +2597,20 @@ def prepare_flash_mla_with_kvcache_w8a8(
         or splits not in (1, 2, 4, 8, 16)
     ):
         raise ValueError("num_splits must be one of 1, 2, 4, 8, 16")
+    for label, certificate in (
+        ("initial_cache_seqlens", initial_cache_seqlens),
+        ("max_cache_seqlens", max_cache_seqlens),
+    ):
+        if certificate is None:
+            continue
+        values = [int(length) for length in certificate]
+        if len(values) != batch:
+            raise ValueError(f"{label} must hold one length per batch entry")
+        if values and max(values) > block_table.shape[1] * 64:
+            raise ValueError(f"{label} exceeds the block table capacity")
     validate_dense_outputs(out, lse, q_nope, q_rope.dtype, head_dim_v)
+    if out is not None and not _aligned16(out.data_ptr()):
+        raise ValueError("out must be 16B aligned for the INT8 PV kernels")
     output_bytes = batch * queries * heads * 512 * q_rope.element_size()
     partial_bytes = (splits if splits > 1 else 0) * batch * queries * heads * 512 * 4
     if max(output_bytes, partial_bytes) > 2**31 - 1:
@@ -2378,6 +2627,34 @@ def prepare_flash_mla_with_kvcache_w8a8(
         lse=lse,
     )
     return handle, handle()
+
+
+_PREPARED_HANDLES: "OrderedDict[tuple, FlashMLAInt8PreparedHandle]" = OrderedDict()
+_PREPARED_HANDLES_MAX = 4
+
+
+def _handle_key(
+    tensors: tuple[torch.Tensor, ...],
+    num_splits: Optional[int],
+    causal: bool,
+    scale: float,
+) -> tuple:
+    layout = tuple(
+        (
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            tensor.dtype,
+            tensor.data_ptr() % 16,
+            tensor.untyped_storage().nbytes() >= 2**31,
+        )
+        for tensor in tensors
+    )
+    return (tensors[0].device, layout, num_splits, causal, scale)
+
+
+def _clear_prepared_handles() -> None:
+    """Drop cached decode workspaces."""
+    _PREPARED_HANDLES.clear()
 
 
 def flash_mla_with_kvcache_w8a8(
@@ -2397,9 +2674,12 @@ def flash_mla_with_kvcache_w8a8(
     out: torch.Tensor | None = None,
     lse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """INT8 decode entry point; plans once per layout and rebinds on repeat calls."""
     if tile_scheduler_metadata is not None:
-        raise NotImplementedError("HCU does not accept external scheduler metadata")
-    _, outputs = prepare_flash_mla_with_kvcache_w8a8(
+        logger.debug("flash_mla INT8: ignoring external scheduler metadata on HCU")
+    if head_dim_v != 512:
+        raise NotImplementedError("requires head_dim_v=512")
+    tensors = (
         q_nope,
         q_rope,
         k_cache_lora,
@@ -2408,11 +2688,40 @@ def flash_mla_with_kvcache_w8a8(
         k_scale,
         block_table,
         cache_seqlens,
-        head_dim_v,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        num_splits=num_splits,
-        out=out,
-        lse=lse,
     )
-    return outputs
+    if isinstance(num_splits, torch.Tensor):
+        # Avoid per-step D2H sync; derive splits from shape on HCU.
+        split_request = None
+    else:
+        split_request = _as_split_count(num_splits)
+    scale = 576**-0.5 if softmax_scale is None else float(softmax_scale)
+    key = _handle_key(tensors, split_request, causal, scale)
+    handle = _PREPARED_HANDLES.get(key)
+    if handle is not None:
+        _PREPARED_HANDLES.move_to_end(key)
+        handle.rebind(tensors)
+    else:
+        handle, _ = prepare_flash_mla_with_kvcache_w8a8(
+            *tensors,
+            head_dim_v,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            num_splits=split_request,
+        )
+        _PREPARED_HANDLES[key] = handle
+        while len(_PREPARED_HANDLES) > _PREPARED_HANDLES_MAX:
+            _PREPARED_HANDLES.popitem(last=False)
+    device = handle.output.device
+    if out is None:
+        out = torch.empty(
+            (handle.batch, handle.queries, handle.heads, head_dim_v),
+            dtype=handle.output.dtype,
+            device=device,
+        )
+    if lse is None:
+        lse = torch.empty(
+            (handle.batch, handle.heads, handle.queries),
+            dtype=torch.float32,
+            device=device,
+        )
+    return handle(out=out, lse=lse)

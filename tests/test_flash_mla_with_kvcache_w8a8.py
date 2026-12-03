@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import HAS_TLE
 
 from .accuracy_utils import gems_assert_close, to_reference
 
@@ -36,8 +35,20 @@ except ImportError:
 
 OUTPUT_ATOL = 2e-3
 IS_HCU = flaggems_vllm.vendor_name == "hygon"
-SUPPORTED = torch.cuda.is_available() and (
-    IS_HCU or (HAS_TLE and torch.cuda.get_device_capability()[0] == 9)
+if IS_HCU:
+    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+        HAS_TLE,
+        TLE_DISABLED_REASON,
+    )
+else:
+    from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import HAS_TLE
+
+    TLE_DISABLED_REASON = "Requires Hopper GPU with FlagTree TLE"
+
+SUPPORTED = (
+    torch.cuda.is_available()
+    and HAS_TLE
+    and (IS_HCU or torch.cuda.get_device_capability()[0] == 9)
 )
 
 
@@ -56,7 +67,7 @@ def quantize_dense_fp8(x, *, dequantize=True, power_of_two=False):
     return nope, rope, scale, native
 
 
-def quantize_dense_int8(x, *, dequantize=True):
+def _quantize_dense_int8_chunk(x, *, dequantize=True):
     scale = x[..., :512].float().abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127.0
     scale = torch.exp2(torch.ceil(torch.log2(scale)))
     nope = (x[..., :512].float() / scale).round().to(torch.int8)
@@ -68,6 +79,32 @@ def quantize_dense_int8(x, *, dequantize=True):
     else:
         native = None
     return nope, rope, scale, native
+
+
+def quantize_dense_int8(x, *, dequantize=True):
+    """Per-row INT8 quantization using power-of-two scales for exp2 requant."""
+    # Chunk >512 MiB caches to bound peak memory and avoid 32-bit gather limits.
+    if x.nbytes <= (512 << 20):
+        return _quantize_dense_int8_chunk(x, dequantize=dequantize)
+    chunks = x.split(1024)
+    first = _quantize_dense_int8_chunk(chunks[0], dequantize=dequantize)
+    result = tuple(
+        None if tensor is None else tensor.new_empty((len(x), *tensor.shape[1:]))
+        for tensor in first
+    )
+    for index, chunk in enumerate(chunks):
+        pieces = (
+            first
+            if index == 0
+            else _quantize_dense_int8_chunk(chunk, dequantize=dequantize)
+        )
+        for dest, data in zip(result, pieces):
+            if dest is not None:
+                dest.narrow(0, index * 1024, len(chunk)).copy_(data)
+    return result
+
+
+quantize_dense = quantize_dense_int8 if IS_HCU else quantize_dense_fp8
 
 
 def torch_reference(
@@ -105,30 +142,6 @@ def torch_reference(
     return output, torch.logsumexp(scores, -1).transpose(1, 2)
 
 
-def paged_torch_reference(query, cache, host_lengths):
-    # Evaluate one row at a time to bound reference score memory for large benchmarks.
-    batch, queries, heads, _ = query.shape
-    output = torch.empty(
-        (batch, queries, heads, 512), dtype=query.dtype, device=query.device
-    )
-    lse = torch.empty((batch, heads, queries), dtype=torch.float32, device=query.device)
-    pages_per_row = cache.shape[0] // batch
-    for row, length in enumerate(host_lengths):
-        table = torch.arange(
-            row * pages_per_row,
-            (row + 1) * pages_per_row,
-            dtype=torch.int32,
-            device=query.device,
-        ).unsqueeze(0)
-        lengths = torch.tensor([length], dtype=torch.int32, device=query.device)
-        row_output, row_lse = torch_reference(
-            query[row : row + 1], cache, table, lengths, 512, causal=True
-        )
-        output[row] = row_output[0]
-        lse[row] = row_lse[0]
-    return output, lse
-
-
 def vllm_reference(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
     metadata, _ = cuda_get_mla_metadata()
     return cuda_flash_mla(
@@ -146,6 +159,7 @@ def assert_dense_w8a8_close(actual, reference):
     gems_assert_close(actual[1], reference[1], torch.float32, atol=2e-4)
 
 
+# vLLM's baseline is the NVIDIA FP8 kernel; on Hygon use the torch reference.
 REFERENCES = (
     (torch_reference, vllm_reference)
     if VLLM_AVAILABLE and not IS_HCU
@@ -154,7 +168,9 @@ REFERENCES = (
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
-@pytest.mark.skipif(not SUPPORTED, reason="Requires a supported W8A8 MLA backend")
+@pytest.mark.skipif(
+    not SUPPORTED, reason=f"W8A8 MLA unsupported: {TLE_DISABLED_REASON}"
+)
 @pytest.mark.parametrize("reference", REFERENCES)
 @pytest.mark.parametrize(
     "batch,seqlen,varlen",

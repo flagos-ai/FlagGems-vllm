@@ -29,10 +29,8 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
 from tests.test_flash_mla_with_kvcache_w8a8 import (
     IS_HCU,
     SUPPORTED,
-    assert_dense_w8a8_close,
-    paged_torch_reference,
-    quantize_dense_fp8,
-    quantize_dense_int8,
+    TLE_DISABLED_REASON,
+    quantize_dense,
 )
 
 from . import base
@@ -40,11 +38,14 @@ from . import base
 if IS_HCU:
     from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
         FlashMLAInt8PreparedHandle,
-        prepare_flash_mla_with_kvcache_w8a8,
+    )
+    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+        prepare_flash_mla_with_kvcache_w8a8 as prepare_dense_decode,
     )
 
     PreparedHandle = FlashMLAInt8PreparedHandle
 else:
+    prepare_dense_decode = prepare_flash_mla_with_kvcache_fwd_w8a8_fp8
     PreparedHandle = FlashMLAFp8PreparedHandle | FlashMLAFp8PackedHandle
 
 try:
@@ -75,8 +76,6 @@ def run_prepared(
     output: torch.Tensor,
     lse: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if IS_HCU:
-        return handle()
     return handle(out=output, lse=lse)
 
 
@@ -93,7 +92,6 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
-            self.input_shape = shape
             for inputs, host_lengths, native in self.make_input(
                 TestParam(*shape), dtype
             ):
@@ -101,10 +99,13 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
                 metadata, splits = native_get_mla_metadata(
                     args[7], args[0].shape[1] * args[0].shape[2], 1
                 )
+                handle, (output, lse) = prepare_dense_decode(
+                    *args,
+                    **kwargs,
+                    initial_cache_seqlens=host_lengths,
+                    max_cache_seqlens=host_lengths,
+                )
                 if IS_HCU:
-                    handle, (output, lse) = prepare_flash_mla_with_kvcache_w8a8(
-                        *args, **kwargs
-                    )
                     native_args = (
                         native[0],
                         native[1],
@@ -114,14 +115,7 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
                         metadata,
                         splits,
                     )
-                    self.reference = paged_torch_reference(*native, host_lengths)
                 else:
-                    handle, (output, lse) = prepare_flash_mla_with_kvcache_fwd_w8a8_fp8(
-                        *args,
-                        **kwargs,
-                        initial_cache_seqlens=host_lengths,
-                        max_cache_seqlens=host_lengths,
-                    )
                     native_args = (*args, metadata, splits)
                 self.gems_input = (handle, output, lse)
                 self.torch_op(*native_args, **kwargs)
@@ -135,18 +129,13 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
 
     def get_latency(self, op, *args, **kwargs):
         if op is self.gems_op:
-            latency = super().get_latency(op, *self.gems_input)
-            if IS_HCU:
-                assert_dense_w8a8_close(self.gems_input[1:], self.reference)
-            return latency
+            return super().get_latency(op, *self.gems_input)
         if IS_HCU and op is self.torch_op:
             native_args, native_kwargs = self.native_input
             return super().get_latency(op, *native_args, **native_kwargs)
         return super().get_latency(op, *args, **kwargs)
 
     def record_shapes(self, *args, **kwargs):
-        if IS_HCU:
-            return self.input_shape
         return super().record_shapes(*args[:9], **kwargs)
 
     @staticmethod
@@ -186,13 +175,8 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
         cache = torch.randn(table.numel(), 64, 1, 576, dtype=dtype, device=device)
         for row, length in enumerate(lengths):
             cache.view(param.batch, padded_length, 1, 576)[row, length:] = float("nan")
-        quantize_dense = quantize_dense_int8 if IS_HCU else quantize_dense_fp8
-        q_nope, q_rope, q_scale, native_query = quantize_dense(
-            query, dequantize=IS_HCU
-        )
-        k_nope, k_rope, k_scale, native_cache = quantize_dense(
-            cache, dequantize=IS_HCU
-        )
+        q_nope, q_rope, q_scale, native_query = quantize_dense(query, dequantize=IS_HCU)
+        k_nope, k_rope, k_scale, native_cache = quantize_dense(cache, dequantize=IS_HCU)
         inputs = (
             q_nope,
             q_rope,
@@ -209,6 +193,8 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
-@pytest.mark.skipif(not SUPPORTED, reason="FP8 MLA requires NVIDIA Hopper and TLE")
+@pytest.mark.skipif(
+    not SUPPORTED, reason=f"W8A8 MLA unsupported: {TLE_DISABLED_REASON}"
+)
 def test_flash_mla_with_kvcache_w8a8():
     FlashMLAWithKVCacheW8A8Benchmark().run()
