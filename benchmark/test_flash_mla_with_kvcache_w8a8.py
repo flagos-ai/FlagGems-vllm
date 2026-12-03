@@ -31,7 +31,8 @@ from tests.test_flash_mla_with_kvcache_w8a8 import (
     SUPPORTED,
     assert_dense_w8a8_close,
     paged_torch_reference,
-    quantize_dense_w8a8,
+    quantize_dense_fp8,
+    quantize_dense_int8,
 )
 
 from . import base
@@ -185,10 +186,11 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
         cache = torch.randn(table.numel(), 64, 1, 576, dtype=dtype, device=device)
         for row, length in enumerate(lengths):
             cache.view(param.batch, padded_length, 1, 576)[row, length:] = float("nan")
-        q_nope, q_rope, q_scale, native_query = quantize_dense_w8a8(
+        quantize_dense = quantize_dense_int8 if IS_HCU else quantize_dense_fp8
+        q_nope, q_rope, q_scale, native_query = quantize_dense(
             query, dequantize=IS_HCU
         )
-        k_nope, k_rope, k_scale, native_cache = quantize_dense_w8a8(
+        k_nope, k_rope, k_scale, native_cache = quantize_dense(
             cache, dequantize=IS_HCU
         )
         inputs = (

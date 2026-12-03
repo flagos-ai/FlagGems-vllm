@@ -41,14 +41,25 @@ SUPPORTED = torch.cuda.is_available() and (
 )
 
 
-def quantize_dense_w8a8(x, *, dequantize=True):
-    bound = 127.0 if IS_HCU else 448.0
-    scale = x[..., :512].float().abs().amax(-1, keepdim=True).clamp_min(1e-12) / bound
-    if IS_HCU:
+def quantize_dense_fp8(x, *, dequantize=True, power_of_two=False):
+    scale = x[..., :512].float().abs().amax(-1, keepdim=True).clamp_min(1e-12) / 448.0
+    if power_of_two:
         scale = torch.exp2(torch.ceil(torch.log2(scale)))
-        nope = (x[..., :512].float() / scale).round().to(torch.int8)
+    nope = (x[..., :512].float() / scale).to(torch.float8_e4m3fn)
+    rope = (x[..., 512:].float() / scale).to(torch.bfloat16)
+    if dequantize:
+        native = (torch.cat((nope.float(), rope.float()), -1) * scale).to(
+            torch.bfloat16
+        )
     else:
-        nope = (x[..., :512].float() / scale).to(torch.float8_e4m3fn)
+        native = None
+    return nope, rope, scale, native
+
+
+def quantize_dense_int8(x, *, dequantize=True):
+    scale = x[..., :512].float().abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127.0
+    scale = torch.exp2(torch.ceil(torch.log2(scale)))
+    nope = (x[..., :512].float() / scale).round().to(torch.int8)
     rope = (x[..., 512:].float() / scale).to(torch.bfloat16)
     if dequantize:
         native = (torch.cat((nope.float(), rope.float()), -1) * scale).to(
@@ -186,8 +197,9 @@ def test_dense_decode(reference, seq_q, h_q, batch, seqlen, varlen):
     else:
         pass
     lengths = torch.tensor(host_lengths, dtype=torch.int32, device=flaggems_vllm.device)
-    q_nope, q_rope, q_scale, native_q = quantize_dense_w8a8(q)
-    k_nope, k_rope, k_scale, native_cache = quantize_dense_w8a8(cache)
+    quantize_dense = quantize_dense_int8 if IS_HCU else quantize_dense_fp8
+    q_nope, q_rope, q_scale, native_q = quantize_dense(q)
+    k_nope, k_rope, k_scale, native_cache = quantize_dense(cache)
     actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
         q_nope,
         q_rope,
