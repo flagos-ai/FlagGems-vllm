@@ -13,7 +13,19 @@
 # limitations under the License.
 
 from flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda import chunk_kda
+from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda import (
+    fused_recurrent_kda,
+)
+from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_fwd import (
+    fused_recurrent_kda_fwd,
+)
+from flaggems_vllm.runtime.backend._hygon.FLA.fused_sigmoid_gating_delta_rule_update import (
+    fused_sigmoid_gating_delta_rule_update,
+)
 
 __all__ = [
     "chunk_kda",
+    "fused_recurrent_kda",
+    "fused_recurrent_kda_fwd",
+    "fused_sigmoid_gating_delta_rule_update",
 ]
