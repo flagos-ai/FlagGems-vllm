@@ -9,8 +9,8 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.qwen4.hc_combine import _combine
+from flaggems_vllm.ops.qwen4.hyperconnection import can_use_hc_combine_norm_triton
 from flaggems_vllm.ops.qwen4.hyperconnection import (
-    can_use_hc_combine_norm_triton,
     qwen4_hc_combine_norm as _generic_hc_combine_norm,
 )
 
@@ -47,9 +47,9 @@ def _hc_combine_norm_single_tile_kernel(
     offsets = row * (hc_count * hidden_size) + branch_cols
 
     residual = tl.load(residual_ptr + offsets, mask=valid_cols, other=0).to(tl.float32)
-    block = tl.load(
-        block_ptr + row * hidden_size + cols, mask=valid_cols, other=0
-    ).to(tl.float32)
+    block = tl.load(block_ptr + row * hidden_size + cols, mask=valid_cols, other=0).to(
+        tl.float32
+    )
     injection = tl.load(injection_ptr + row * stride_injection_row + branch)
     gate = 2.0 * tl.sigmoid(injection.to(tl.float32) / hc_count)
 
@@ -59,7 +59,9 @@ def _hc_combine_norm_single_tile_kernel(
     rounded = combined.to(tl.float32)
     inv_rms = tl.rsqrt(tl.sum(rounded * rounded, axis=0) / hidden_size + eps)
     weight_offsets = cols if weight_shared else branch_cols
-    weight = tl.load(weight_ptr + weight_offsets, mask=valid_cols, other=0).to(tl.float32)
+    weight = tl.load(weight_ptr + weight_offsets, mask=valid_cols, other=0).to(
+        tl.float32
+    )
     normalized = rounded * inv_rms
     tl.store(normed_ptr + offsets, normalized + normalized * weight, mask=valid_cols)
 
