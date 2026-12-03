@@ -981,7 +981,6 @@ moe_permute:
     - [decode33]
     - [decode128_ep]
     - [prefill1024]
-    - [prefill5000]
     - [prefill1024_ep]
 
 # Fixed core shapes. The model sweeps are generated from

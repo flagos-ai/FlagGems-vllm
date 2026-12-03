@@ -45,14 +45,17 @@ def _requires_mamba_mixer2(expression, keyword=False):
 
 
 def pytest_ignore_collect(collection_path, config):
-    # All Mamba2 accuracy and performance cases live in these two modules.
     # Import-time skips in unrelated modules precede pytest's -m/-k filtering.
-    if _requires_mamba_mixer2(config.option.markexpr) or _requires_mamba_mixer2(
+    if not collection_path.is_file() or collection_path.suffix != ".py":
+        return None
+    if config.option.markexpr.strip() == "moe_permute":
+        if collection_path.name not in ("__init__.py", "test_moe_permute.py"):
+            return True
+    elif _requires_mamba_mixer2(config.option.markexpr) or _requires_mamba_mixer2(
         config.option.keyword, keyword=True
     ):
-        if collection_path.is_file() and collection_path.suffix == ".py":
-            if collection_path.name not in ("__init__.py", "test_mamba_mixer2.py"):
-                return True
+        if collection_path.name not in ("__init__.py", "test_mamba_mixer2.py"):
+            return True
     return None
 
 

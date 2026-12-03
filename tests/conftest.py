@@ -220,7 +220,10 @@ def pytest_runtest_setup(item):
     """
     global _DEVICE_CONTEXT_DEAD
     if _DEVICE_CONTEXT_DEAD:
-        if item.get_closest_marker("mamba_mixer2") is not None:
+        if any(
+            item.get_closest_marker(op) is not None
+            for op in ("mamba_mixer2", "moe_permute")
+        ):
             pytest.fail(
                 "device context poisoned by an earlier test failure", pytrace=False
             )

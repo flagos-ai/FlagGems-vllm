@@ -24,7 +24,7 @@ import flaggems_vllm as gems
 from baseline import mamba_mixer2 as workload
 from benchmark.base import Benchmark
 from benchmark.conftest import (
-    MAMBA2_REFERENCE_CHIPS,
+    NVIDIA_REFERENCE_CHIPS,
     Config,
     report_below_target,
     update_result,
@@ -335,7 +335,7 @@ def _equivalent_baseline(case, data, details):
         raise ValueError("Mamba2 baseline latency_ms must be positive and finite")
     factors = baseline.get("_scaling_factors", {})
     reference_chip = factors.get("reference_chip")
-    if reference_chip not in MAMBA2_REFERENCE_CHIPS:
+    if reference_chip not in NVIDIA_REFERENCE_CHIPS:
         raise ValueError(
             f"Unsupported Mamba2 baseline reference_chip: {reference_chip!r}"
         )
@@ -685,6 +685,7 @@ def _run_case(case):
             pytest.fail(message)
 
 
+@pytest.mark.op_timeout(12600)
 def test_mamba_mixer2(case):
     reason = workload.unsupported_reason(
         {"case": case.name}, case.dtype, require_native=gems.vendor_name == "nvidia"

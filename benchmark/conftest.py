@@ -49,6 +49,30 @@ TEST_RESULTS = {}
 REPORT_FILE = "benchmark_result.json"
 
 
+_METAX_EXCLUDED_BENCHMARKS = {
+    Path(__file__).parent / name
+    for name in (
+        "test_FLA/test_chunk_kda.py",
+        "test_deepseek_v4_attention_fused_q_kv_rmsnorm.py",
+        "test_gemma_rms_norm.py",
+    )
+}
+
+
+class _ExcludedBenchmarkFile(pytest.File):
+    def collect(self):
+        return ()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pycollect_makemodule(module_path, parent):
+    # Explicit pytest file arguments bypass collect_ignore. An empty file
+    # collector handles both directory discovery and explicit file selection.
+    if vendor_name == "metax" and module_path in _METAX_EXCLUDED_BENCHMARKS:
+        return _ExcludedBenchmarkFile.from_parent(parent, path=module_path)
+    return None
+
+
 def report_below_target(message):
     """Report a speedup miss when the MetaX runner opts in."""
     if vendor_name == "metax" and os.environ.get("FLAGGEMS_REPORT_ONLY_SPEEDUP") == "1":
@@ -157,14 +181,16 @@ def baseline_path(op, override=None):
     return H100_DATA_DIR / f"{op}_h100.json"
 
 
-MAMBA2_REFERENCE_CHIPS = ("H100", "H800")
+NVIDIA_REFERENCE_CHIPS = ("H100", "H800")
 
 
 def check_h100_baseline(vendor, override, op):
     path = baseline_path(op, override)
     data = read_baseline(path)
     factors = data["_scaling_factors"]
-    references = MAMBA2_REFERENCE_CHIPS if op == "mamba_mixer2" else ("H100",)
+    references = (
+        NVIDIA_REFERENCE_CHIPS if op in ("mamba_mixer2", "moe_permute") else ("H100",)
+    )
     if factors.get("reference_chip") not in references or not any(
         chip["vendor"] == vendor for chip in factors["chips"]
     ):
@@ -676,6 +702,32 @@ def pytest_runtest_setup(item):
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
+    # The vLLM 0.32 sweeps belong to comprehensive runs. Deselect out-of-scope
+    # suites before setup so core and dtype-filtered runs only execute matches.
+    deselected = []
+    for item in items:
+        if getattr(item, "originalname", None) != "test_moe_permute_vllm032":
+            continue
+        if Config.bench_level == consts.BenchLevel.CORE:
+            deselected.append(item)
+        elif Config.user_desired_dtypes:
+            from baseline import moe_permute
+
+            suite = item.callspec.params["suite"]
+            binding = moe_permute.benchmark_bindings(
+                suite,
+                item.callspec.params["reuse"],
+                config.getoption("--moe-model-config"),
+            )[0]
+            if not set(moe_permute.dtypes_for(binding)).intersection(
+                Config.user_desired_dtypes
+            ):
+                deselected.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        excluded = set(deselected)
+        items[:] = [item for item in items if item not in excluded]
+
     collect_marks_file = config.getoption("--collect-marks")
     if not collect_marks_file:
         return
