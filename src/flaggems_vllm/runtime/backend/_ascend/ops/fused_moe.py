@@ -18,11 +18,9 @@
 import functools
 import logging
 import os
-from enum import Enum
 from typing import Any, Optional
 
 import torch
-import torch.nn.functional as F
 import torch_npu
 import triton
 import triton.language as tl
@@ -30,6 +28,7 @@ import triton.language.extra.cann.extension as al
 import yaml
 
 # Using relative imports will cause the module to be not found.
+from flaggems_vllm.ops.fused_moe import MoEActivation, apply_moe_activation
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
 from flaggems_vllm.ops.mul import mul_
 from flaggems_vllm.runtime.backend._ascend.fused.moe_sum import moe_sum
@@ -447,98 +446,6 @@ def _get_config_dtype_str(
     elif dtype == torch.float:
         return "float32"
     return None
-
-
-# MoE activation enum
-
-
-class MoEActivation(Enum):
-    """Activation functions for MoE layers."""
-
-    # Gated: gate * activation(up), input [..., 2*d] -> output [..., d]
-    SILU = "silu"
-    GELU = "gelu"
-    RELU2 = "relu2"
-    SWIGLUOAI = "swigluoai"
-    SWIGLUSTEP = "swiglustep"
-
-    # Non-gated: input [..., d] -> output [..., d]
-    SILU_NO_MUL = "silu_no_mul"
-    GELU_NO_MUL = "gelu_no_mul"
-    RELU2_NO_MUL = "relu2_no_mul"
-
-    @property
-    def is_gated(self) -> bool:
-        return not self.value.endswith("_no_mul")
-
-    def without_mul(self) -> "MoEActivation":
-        """Return the non-gated variant."""
-        _without_mul: dict[MoEActivation, MoEActivation] = {
-            MoEActivation.SILU: MoEActivation.SILU_NO_MUL,
-            MoEActivation.GELU: MoEActivation.GELU_NO_MUL,
-            MoEActivation.RELU2: MoEActivation.RELU2_NO_MUL,
-        }
-        return _without_mul.get(self, self)
-
-    @classmethod
-    def from_str(cls, s: str) -> "MoEActivation":
-        for member in cls:
-            if member.value == s:
-                return member
-        valid = [m.value for m in cls]
-        raise ValueError(f"Unknown MoE activation: {s!r}. Valid activations: {valid}")
-
-    @staticmethod
-    def adjust_N_for_activation(N: int, activation: "MoEActivation") -> int:
-        """Return N for non-gated, N // 2 for gated activations."""
-        return N if not activation.is_gated else N // 2
-
-
-def apply_moe_activation(
-    activation: MoEActivation,
-    output: torch.Tensor,
-    input: torch.Tensor,
-) -> torch.Tensor:
-    """Apply MoE activation (pure PyTorch / FlagGems Triton)."""
-    assert input.dim() == 2, "Input must be 2D"
-    assert output.dim() == 2, "Output must be 2D"
-    if activation.is_gated:
-        assert output.size(-1) * 2 == input.size(
-            -1
-        ), f"{activation.value} expects 2x ratio: {output.size(-1) * 2} vs {input.size(-1)}"
-    else:
-        assert output.size(-1) == input.size(
-            -1
-        ), f"{activation.value} expects equal sizes: {output.size(-1)} vs {input.size(-1)}"
-
-    if activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI):
-        N = output.size(-1)
-        x, y = input[:, :N], input[:, N:]
-        _silu_and_mul_kernel(x, y, out0=output)
-    elif activation == MoEActivation.GELU:
-        N = output.size(-1)
-        gate, up = input[:, :N], input[:, N:]
-        output.copy_(F.gelu(gate) * up)
-    elif activation == MoEActivation.SWIGLUSTEP:
-        N = output.size(-1)
-        gate, up = input[:, :N], input[:, N:]
-        output.copy_(torch.sigmoid(gate) * up)
-    elif activation == MoEActivation.RELU2:
-        N = output.size(-1)
-        gate, up = input[:, :N], input[:, N:]
-        output.copy_(F.relu(gate).square() * up)
-
-    elif activation == MoEActivation.SILU_NO_MUL:
-        output.copy_(F.silu(input))
-    elif activation == MoEActivation.GELU_NO_MUL:
-        output.copy_(F.gelu(input))
-    elif activation == MoEActivation.RELU2_NO_MUL:
-        F.relu(input, inplace=True)
-        torch.square(input, out=output)
-    else:
-        raise ValueError(f"Unsupported FusedMoe activation: {activation}")
-
-    return output
 
 
 def _fp8_quantize(
