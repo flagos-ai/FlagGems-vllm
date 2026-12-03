@@ -23,10 +23,10 @@ backend replaces it with a narrower grid and vectorized interleaved-RoPE loads.
 import torch
 import triton
 import triton.language as tl
-from flaggems_vllm.utils import libentry, libtuner
 
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.utils import libentry, libtuner
 
 # NVIDIA FP8 (OCP e4m3). The FP8 cache paths assume the OCP range; FNUZ (AMD)
 # needs 224 and is not enabled by this generic path.

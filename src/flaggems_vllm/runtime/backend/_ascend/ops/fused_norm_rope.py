@@ -67,7 +67,6 @@ from flaggems_vllm.runtime.backend._ascend.fused.fused_deepseek_v4_qnorm_rope_kv
     _f32_to_e4m3_bits,
     _ue8m0_scale,
 )
-
 from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import (
     _f32_to_fp8_e4m3fn,
 )
