@@ -12,7 +12,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 from . import base
 from .conftest import Config
@@ -144,8 +143,6 @@ class MetaxMegaMHCBenchmark(base.Benchmark):
 def test_megamhc_metax():
     if flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available():
         pytest.skip("MegaMHC requires a MetaX C550")
-    if not has_triton_tle():
-        pytest.skip("MegaMHC requires a FlagTree build with TLE")
     if Config.mode not in SUPPORTED_MODES:
         pytest.skip("MegaMHC supports --mode kernel and --mode cudagraph")
     if torch.cuda.device_count() != 1:

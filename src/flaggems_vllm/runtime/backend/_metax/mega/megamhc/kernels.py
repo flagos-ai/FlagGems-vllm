@@ -4,13 +4,12 @@ Each launch fuses residual update, projection, Sinkhorn mixing,
 pre-aggregation, and weighted RMSNorm. ``_mhc_dot`` assigns the full projection
 to one program per token block. ``_mhc_coop`` and ``_mhc_split`` divide the
 projection across programs and use cooperative and last-arrival finishing,
-respectively. ``_pack_mhc_weights`` stages weights in TLE shared memory before
-the fused operator is called.
+respectively. ``_pack_mhc_weights`` transposes and pads the projection weights
+before the fused operator is called.
 """
 
 import triton
 import triton.language as tl
-from triton.experimental.tle.language import gpu as tle_gpu
 
 HIDDEN = 4096
 STREAMS = 4
@@ -19,28 +18,19 @@ PADDED_PROJ = 32
 
 
 @triton.jit
-def _pack_mhc_weights(Fn, W, K: tl.constexpr, BK: tl.constexpr):
-    """Transpose ``fn`` [24, K] fp32 into the MMA operand ``W`` [K, 32] bf16.
-
-    The 32 x BK source tile is staged in TLE shared memory with a coalesced
-    global read, transposed in registers and written back as 32 contiguous
-    bf16 lanes per k, which is the layout the projection's ``tl.dot`` consumes.
-    """
-    pid = tl.program_id(0)
-    k0 = pid * BK
-    kb = tl.arange(0, BK)
-    n32 = tl.arange(0, 32)
-    tile = tle_gpu.alloc((32, BK), tl.float32, nv_mma_shared_layout=False)
-    i2 = tl.broadcast_to(n32[:, None], (32, BK))
-    j2 = tl.broadcast_to(kb[None, :], (32, BK))
-    src = tl.load(Fn + tl.minimum(n32, 23)[:, None] * K + (k0 + kb)[None, :])
-    src = tl.where((n32 < 24)[:, None], src, 0.0)
-    tl.store(tle_gpu.local_ptr(tile, (i2, j2)), src)
-    tl.debug_barrier()
-    staged = tl.load(tle_gpu.local_ptr(tile, (i2, j2)))
-    tl.store(
-        W + (k0 + kb)[:, None] * 32 + n32[None, :], tl.trans(staged).to(tl.bfloat16)
+def _pack_mhc_weights(
+    Fn, W, K: tl.constexpr, BK: tl.constexpr, N: tl.constexpr, PADDED_N: tl.constexpr
+):
+    """Transpose FP32 weights to the BF16 MMA layout and zero padded lanes."""
+    columns = tl.program_id(0) * BK + tl.arange(0, BK)
+    rows = tl.arange(0, PADDED_N)
+    weights = tl.load(
+        Fn + rows[:, None] * K + columns[None, :],
+        mask=rows[:, None] < N,
+        other=0.0,
     )
+    packed = tl.trans(weights.to(tl.bfloat16))
+    tl.store(W + columns[:, None] * PADDED_N + rows[None, :], packed)
 
 
 @triton.jit

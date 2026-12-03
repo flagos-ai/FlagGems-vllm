@@ -8,7 +8,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 HIDDEN = 4096
 STREAMS = 4
@@ -99,8 +98,6 @@ def invoke(op, inputs, **kwargs):
 def megamhc_op():
     if flaggems_vllm.vendor_name != "metax" or not torch.cuda.is_available():
         pytest.skip("MegaMHC requires a MetaX C550")
-    if not has_triton_tle():
-        pytest.skip("MegaMHC requires a FlagTree build with TLE")
     return flaggems_vllm.mega_mhc
 
 
@@ -200,6 +197,11 @@ def test_megamhc_prepared_graph(megamhc_op, tokens):
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         prepared = prepare(fn, max_decode_tokens=128 if tokens <= 129 else None)
+        if tokens == 1:
+            torch.testing.assert_close(
+                prepared.packed[:, :PROJECTIONS], fn.T.bfloat16(), rtol=0, atol=0
+            )
+            assert torch.count_nonzero(prepared.packed[:, PROJECTIONS:]).item() == 0
         expected = reference(inputs)
         verify(invoke(megamhc_op, inputs, prepared=prepared), expected)
         stream.synchronize()

@@ -8,6 +8,7 @@ import torch
 from .kernels import (
     HIDDEN,
     PADDED_PROJ,
+    PROJ,
     STREAMS,
     _mhc_coop,
     _mhc_dot,
@@ -134,7 +135,7 @@ def mega_mhc_prepare(fn, max_decode_tokens=None, *, out=None):
     k = STREAMS * HIDDEN
     if (
         not isinstance(fn, torch.Tensor)
-        or fn.shape != (24, k)
+        or fn.shape != (PROJ, k)
         or fn.device.type != "cuda"
         or fn.dtype != torch.float32
         or not fn.is_contiguous()
@@ -152,7 +153,9 @@ def mega_mhc_prepare(fn, max_decode_tokens=None, *, out=None):
                 torch.empty((k, PADDED_PROJ), device=fn.device, dtype=torch.bfloat16),
                 max_decode_tokens,
             )
-        _pack_mhc_weights[(k // 256,)](fn, out.packed, k, 256, num_warps=8)
+        _pack_mhc_weights[(k // 256,)](
+            fn, out.packed, k, 256, PROJ, PADDED_PROJ, num_warps=8
+        )
     return out
 
 
