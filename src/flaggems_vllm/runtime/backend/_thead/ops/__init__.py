@@ -34,6 +34,9 @@ from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_r
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_indexer_weight_scale import (
+    fused_indexer_weight_scale,
+)
 from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
     fused_experts_impl,
     inplace_fused_experts,
@@ -82,6 +85,7 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "flash_mla_with_kvcache",
     "fused_experts_impl",
+    "fused_indexer_weight_scale",
     "fused_q",
     "fused_q_kv_rmsnorm",
     "fused_recurrent_kda_fwd",
