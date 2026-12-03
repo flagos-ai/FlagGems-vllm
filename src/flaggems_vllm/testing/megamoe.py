@@ -12,14 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Standalone multi-rank test support for the Hopper MegaMoE operator."""
+"""Standalone multi-rank MegaMoE test support for NVIDIA and MThreads."""
 
 from __future__ import annotations
 
+import argparse
 import ctypes
+import json
 import os
 
 import torch
+import re
+import sys
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 
 class StandaloneNvshmem:
@@ -255,4 +264,1407 @@ __all__ = [
     "interleave_l1_gate_up_rows",
     "make_context",
     "pool_tokens",
+    "MtshmemRuntime",
+    "MtsVllmBaseline",
 ]
+
+
+class MtshmemRuntime:
+    """Own symmetric allocations for a rank initialized by the MT-SHMEM shim."""
+
+    def __init__(self, lib: ctypes.CDLL, rank: int, world: int, device: int) -> None:
+        import torch
+
+        self.torch = torch
+        self.lib = lib
+        self.rank = rank
+        self.world = world
+        self.device = torch.device("musa", device)
+        self.allocations = []
+        self.views = []
+        self._configure_api()
+        self.opened = True
+
+    def close(self) -> None:
+        """Synchronize, free allocations collectively and finalize explicitly."""
+        if not self.opened:
+            return
+        self.torch.musa.synchronize()
+        self.barrier()
+        self.views.clear()
+        for address in reversed(self.allocations):
+            self.lib.probe_nvshmem_free(address)
+        self.allocations.clear()
+        self.lib.probe_nvshmem_finalize()
+        self.opened = False
+
+    def barrier(self) -> None:
+        """Perform a host all-rank rendezvous after caller stream synchronization."""
+        if not self.opened:
+            raise RuntimeError("MT-SHMEM runtime is not open")
+        self.lib.probe_nvshmem_barrier_all()
+
+    def allocate(self, shape: Tuple[int, ...], dtype: Any) -> Tuple[Any, Any]:
+        """Return a borrowed symmetric tensor and its rank-ordered peer table."""
+        if not self.opened:
+            raise RuntimeError("MT-SHMEM runtime is not open")
+        torch = self.torch
+        elements = 1
+        for dimension in shape:
+            elements *= dimension
+        nbytes = elements * torch.empty((), dtype=dtype).element_size()
+        address = int(self.lib.probe_nvshmem_malloc(nbytes) or 0)
+        if not address:
+            raise MemoryError(f"Symmetric allocation failed: {nbytes} bytes")
+        # Match the validated probe: complete collective allocation before peer lookup.
+        self.barrier()
+        self.allocations.append(address)
+        storage = torch._C._construct_storage_from_data_pointer(
+            address, self.device, nbytes
+        )
+        tensor = torch.empty(0, dtype=dtype, device=self.device)
+        tensor.set_(storage, 0, shape)
+        self.views.append(tensor)
+        addresses = [
+            int(
+                address
+                if rank == self.rank
+                else self.lib.probe_nvshmem_ptr(address, rank) or 0
+            )
+            for rank in range(self.world)
+        ]
+        if not all(addresses):
+            raise RuntimeError(f"Missing symmetric peer mapping: {addresses}")
+        table = torch.tensor(addresses, dtype=torch.int64, device=self.device)
+        return tensor, table
+
+    def _configure_api(self) -> None:
+        for name in ["barrier_all", "finalize"]:
+            fn = getattr(self.lib, "probe_nvshmem_" + name)
+            fn.argtypes = []
+            fn.restype = None
+        for name in ["my_pe", "n_pes"]:
+            fn = getattr(self.lib, "probe_nvshmem_" + name)
+            fn.argtypes = []
+            fn.restype = ctypes.c_int
+        self.lib.probe_nvshmem_malloc.argtypes = [ctypes.c_size_t]
+        self.lib.probe_nvshmem_malloc.restype = ctypes.c_void_p
+        self.lib.probe_nvshmem_free.argtypes = [ctypes.c_void_p]
+        self.lib.probe_nvshmem_free.restype = None
+        self.lib.probe_nvshmem_ptr.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.lib.probe_nvshmem_ptr.restype = ctypes.c_void_p
+
+
+def load_case(
+    shared_path: str, weights_path: str, rank: int, world: int, tokens: int
+) -> Dict[str, Any]:
+    """Load external Qwen layer-zero data and prepare the FP64 CPU oracle."""
+    import torch
+
+    shared = torch.load(shared_path, mmap=True, map_location="cpu", weights_only=True)
+    if shared["topk_idx"].shape[0] != world:
+        raise ValueError("Frozen input world size differs from requested ranks")
+    if not 0 < tokens <= shared["topk_idx"].shape[1]:
+        raise ValueError("Requested tokens exceed frozen input capacity")
+    x = shared["input_fp8_bits"][rank, :tokens].contiguous().view(torch.float8_e4m3fn)
+    scales = shared["input_scales"][rank, :tokens].contiguous()
+    ids = shared["topk_idx"][rank, :tokens].int().contiguous()
+    weights = shared["topk_weights"][rank, :tokens].contiguous()
+    all_ids = shared["topk_idx"][:, :tokens].contiguous()
+    active = sorted(set(ids.flatten().tolist()) - {-1})
+    oracle_weights = _read_experts(weights_path, active)
+    reference, parts = fp64_oracle(x, scales, ids, weights, active, oracle_weights)
+    local = _read_experts(
+        weights_path, range(rank * (256 // world), (rank + 1) * (256 // world))
+    )
+    return dict(
+        x=x,
+        scales=scales,
+        ids=ids,
+        weights=weights,
+        all_ids=all_ids,
+        local_weights=local,
+        reference=reference,
+        reference_parts=parts,
+    )
+
+
+def fp64_oracle(
+    x: Any, scales: Any, ids: Any, route_weights: Any, active: Any, expert_weights: Any
+) -> Tuple[Any, Any]:
+    """Match SRC FP64 gate/up, FP8 block64 activation and BF16 partial rounding."""
+    import torch
+
+    w1, s1, w2, s2 = expert_weights
+    tokens, hidden = x.shape
+    top = ids.shape[1]
+    intermediate = w2.shape[-1]
+    xref = x.double() * scales.double().repeat_interleave(128, -1)
+    parts = torch.zeros(tokens, top, hidden, dtype=torch.bfloat16)
+    for offset, expert in enumerate(active):
+        where = (ids == expert).nonzero()
+        tok, slot = where[:, 0], where[:, 1]
+        value = xref[tok] @ _dequantize(w1[offset], s1[offset]).T
+        gate, up = value.chunk(2, -1)
+        sw = torch.nn.functional.silu(gate) * up
+        magnitude = (
+            sw.reshape(-1, intermediate // 64, 64).abs().amax(-1)
+            * route_weights[tok, slot].double().abs()[:, None]
+            / 448
+        )
+        scale = torch.where(
+            magnitude > 0,
+            torch.exp2(torch.ceil(torch.log2(magnitude))),
+            torch.ones_like(magnitude),
+        )
+        quant = (
+            sw
+            * route_weights[tok, slot].double()[:, None]
+            / scale.repeat_interleave(64, -1)
+        ).to(torch.float8_e4m3fn)
+        activation = quant.double() * scale.repeat_interleave(64, -1)
+        parts[tok, slot] = (
+            activation @ _dequantize(w2[offset], s2[offset]).T
+        ).bfloat16()
+    reference = torch.zeros(tokens, hidden)
+    for slot in range(top):
+        reference += parts[:, slot].float()
+    return reference.bfloat16(), parts
+
+
+def make_mthreads_context(
+    runtime: MtshmemRuntime, case: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Construct the caller-owned context from the source driver's capacity plan.
+
+    SRC benchmark.py uses CAP=T*TOP*R, POOL=ceil(CAP/128)+E, EPW=16,
+    staged/quant rows=POOL*256, scales rounded into 64-element descriptor rows,
+    and gu256 gate/up interleave. No im2col transform is used: inputs are
+    contiguous token-by-hidden matrices, H=2048/I=512/E*R=256/TOP=8 and
+    descriptor tiles A32x128/B1 256x128/B2 256x128/Q64x64 are fixed.
+
+    The actual gathered frozen routes prove max_recv<=T*TOP, each destination
+    expert total<=CAP, padded expert sum<=128*POOL and 32-row metadata task
+    count<=8*POOL. EPW=16 and CTAS=60 preserve the source residency premise.
+    The API's explicit max scratch bounds also reserve NP2/4 remote caches.
+    Borrowed symmetric input tensors share storage with their pointer tables.
+    """
+    import torch
+
+    from flaggems_vllm.runtime.backend._mthreads.mega.megamoe import MegaMoEContext
+
+    t, h = case["x"].shape
+    world = runtime.world
+    top, intermediate, experts = 8, 512, 256 // world
+    cap = t * top * world
+    pool = (cap + 127) // 128 + experts
+    # NP2/4 remote cache starts at CAP; keep it beyond every padded work tile.
+    if world in (2, 4):
+        cap = max(cap, pool * 128)
+    all_ids = case["all_ids"]
+    max_recv = 0
+    for source in range(world):
+        counts = torch.bincount(all_ids[source].flatten().long(), minlength=256)
+        max_recv = max(max_recv, int(counts.max()))
+    for destination in range(world):
+        counts = torch.bincount(all_ids.flatten().long(), minlength=256)[
+            destination * experts : (destination + 1) * experts
+        ]
+        assert int(counts.max()) <= cap
+        assert int((((counts + 127) // 128) * 128).sum()) <= pool * 128
+        assert int(((counts + 31) // 32).sum()) <= pool * 8
+    tensors = {}
+    tables = {}
+    for name, shape, dtype in [
+        ("input", (t, h), torch.float8_e4m3fn),
+        ("input_scale", (t, h // 128), torch.float32),
+        ("route_weight", (t, top), torch.float32),
+        ("queue", (experts, cap), torch.int32),
+        ("count", (experts,), torch.int32),
+        ("partial", (t, top, h), torch.bfloat16),
+        ("signal", (3,), torch.int32),
+    ]:
+        tensors[name], tables[name] = runtime.allocate(shape, dtype)
+    tensors["input"].copy_(case["x"])
+    tensors["input_scale"].copy_(case["scales"])
+    tensors["route_weight"].copy_(case["weights"])
+    tensors["count"].zero_()
+    tensors["signal"].zero_()
+    tensors["partial"].fill_(float("nan"))
+    w1, s1, w2, s2 = [x.to(runtime.device) for x in case["local_weights"]]
+    packed = (
+        w1.reshape(experts, 2, intermediate // 128, 128, h)
+        .permute(0, 2, 1, 3, 4)
+        .contiguous()
+        .reshape(experts * 2 * intermediate, h)
+    )
+    p = pool * 128
+    rows = max(2 * p, cap + world * t)
+    quant_scale_size = max(
+        2 * p * (intermediate // 64),
+        p * (intermediate // 64) + 32 * pool + world * t * top,
+    )
+    quant_scale_size = ((quant_scale_size + 63) // 64) * 64
+    context = MegaMoEContext(
+        **{name + "_ptrs": table for name, table in tables.items()},
+        grid=torch.zeros(10, dtype=torch.int32, device=runtime.device),
+        input_workspace=torch.empty(
+            rows, h, dtype=torch.float8_e4m3fn, device=runtime.device
+        ),
+        input_scale_workspace=torch.empty(
+            rows * (h // 128), dtype=torch.float32, device=runtime.device
+        ),
+        route_weight_workspace=torch.empty(
+            p, dtype=torch.float32, device=runtime.device
+        ),
+        quant_workspace=torch.empty(
+            2 * p, intermediate, dtype=torch.float8_e4m3fn, device=runtime.device
+        ),
+        quant_scale_workspace=torch.empty(
+            quant_scale_size, dtype=torch.float32, device=runtime.device
+        ),
+        ready=torch.empty(pool, dtype=torch.int32, device=runtime.device),
+        quant_ready=torch.empty(pool, dtype=torch.int32, device=runtime.device),
+        barrier=runtime.barrier,
+        E=experts,
+        CAP=cap,
+        MY=runtime.rank,
+        R=world,
+        POOL=pool,
+        EPW=16,
+        max_recv=max_recv,
+    )
+    inputs = (
+        tensors["input"],
+        tensors["input_scale"],
+        case["ids"].to(runtime.device),
+        tensors["route_weight"],
+        packed,
+        s1,
+        w2.reshape(experts * h, intermediate),
+        s2,
+    )
+    output = torch.empty(t, h, dtype=torch.bfloat16, device=runtime.device)
+    torch.musa.synchronize()
+    runtime.barrier()
+    return dict(context=context, inputs=inputs, output=output, symmetric=tensors)
+
+
+def assert_accuracy(
+    case: Dict[str, Any], fixture: Dict[str, Any], rank: int, world: int
+) -> Dict[str, Any]:
+    """Enforce source route, partial, ordered-combine and finite assertions.
+
+    Every assertion runs for NP1 as well as NP>=2. For NP1, partial ownership
+    is local; NP>=2 additionally exercises remote partial writes. Combining
+    TOP route partials is meaningful even with one rank and is never skipped.
+    """
+    import torch
+
+    out = fixture["output"].cpu().double()
+    expected = case["reference"].double()
+    partials = fixture["symmetric"]["partial"].cpu()
+    partial_reference = case["reference_parts"].double()
+    relative = _relative_l2(out, expected)
+    partial_relative = _relative_l2(partials.double(), partial_reference)
+    assert torch.isfinite(out).all() and torch.isfinite(partials).all()
+    assert relative <= 0.003 and partial_relative <= 0.003, (
+        rank,
+        relative,
+        partial_relative,
+    )
+    combined = torch.zeros_like(case["reference"], dtype=torch.float32)
+    for slot in range(case["ids"].shape[1]):
+        combined += partials[:, slot].float()
+    exact = torch.equal(
+        out.bfloat16().view(torch.int16), combined.bfloat16().view(torch.int16)
+    )
+    assert exact
+    count = fixture["symmetric"]["count"].cpu().long()
+    queue = fixture["symmetric"]["queue"].cpu()
+    all_ids = case["all_ids"]
+    experts = 256 // world
+    expected_counts = torch.bincount(all_ids.flatten().long(), minlength=256)[
+        rank * experts : (rank + 1) * experts
+    ]
+    assert torch.equal(count, expected_counts)
+    t, top = case["ids"].shape
+    for local_expert in range(experts):
+        routes = queue[local_expert, : int(count[local_expert])].long()
+        assert routes.numel() == torch.unique(routes).numel()
+        source = routes // (t * top)
+        local = routes % (t * top)
+        assert bool(((source >= 0) & (source < world)).all())
+        assert bool(
+            (
+                all_ids.reshape(world, t * top)[source, local]
+                == rank * experts + local_expert
+            ).all()
+        )
+    valid = case["ids"] >= 0
+    written = torch.isfinite(partials).all(-1)
+    missing = int((valid & ~written).sum())
+    assert missing == 0
+    return dict(
+        status="PASS",
+        rank=rank,
+        world=world,
+        tokens=t,
+        relative_l2=relative,
+        partial_relative_l2=partial_relative,
+        token_order_exact=exact,
+        combine_bitwise_exact=exact,
+        route_counts_exact=True,
+        queue_unique_and_expert_exact=True,
+        cross_rank_partial_pass=True,
+        missing_route_slots=missing,
+        duplicate_queue_slots=0,
+        finite=True,
+        output_nan=int(torch.isnan(out).sum()),
+        output_inf=int(torch.isinf(out).sum()),
+        partial_nan=int(torch.isnan(partials).sum()),
+        partial_inf=int(torch.isinf(partials).sum()),
+    )
+
+
+def _read_experts(path: str, experts: Any) -> Tuple[Any, Any, Any, Any]:
+    import torch
+    from safetensors import safe_open
+
+    first, first_scale, second, second_scale = [], [], [], []
+    with safe_open(path, framework="pt", device="cpu") as source:
+        for expert in experts:
+            prefix = f"model.language_model.layers.0.mlp.experts.{expert}."
+            first.append(
+                torch.cat(
+                    [
+                        source.get_tensor(prefix + "gate_proj.weight"),
+                        source.get_tensor(prefix + "up_proj.weight"),
+                    ]
+                )
+            )
+            first_scale.append(
+                torch.cat(
+                    [
+                        source.get_tensor(prefix + "gate_proj.weight_scale_inv"),
+                        source.get_tensor(prefix + "up_proj.weight_scale_inv"),
+                    ]
+                ).float()
+            )
+            second.append(source.get_tensor(prefix + "down_proj.weight"))
+            second_scale.append(
+                source.get_tensor(prefix + "down_proj.weight_scale_inv").float()
+            )
+    return tuple(torch.stack(v) for v in [first, first_scale, second, second_scale])
+
+
+def _dequantize(weight: Any, scale: Any) -> Any:
+    return weight.double() * scale.double().repeat_interleave(
+        128, -2
+    ).repeat_interleave(128, -1)
+
+
+def _relative_l2(actual: Any, expected: Any) -> float:
+    import torch
+
+    denominator = torch.linalg.vector_norm(expected)
+    if not denominator:
+        return float(torch.linalg.vector_norm(actual - expected))
+    return float(torch.linalg.vector_norm(actual - expected) / denominator)
+
+
+# Native vLLM-MUSA baseline. Its runtime is loaded only in the baseline process.
+_MTHREADS_NATIVE_WARMUP = 20
+_MTHREADS_NATIVE_ITERS = 100
+
+# vLLM symbols resolved by :func:`_require_runtime`.
+torch: Any = None
+dist: Any = None
+parallel_state: Any = None
+AgRsAll2AllManager: Any = None
+VllmConfig: Any = None
+set_current_vllm_config: Any = None
+get_forward_context: Any = None
+set_forward_context: Any = None
+current_platform: Any = None
+safe_open: Any = None
+MCCL_ABI_PATH: Optional[str] = None
+_RUNTIME: Optional[Dict[str, Any]] = None
+
+
+def _require_runtime() -> Dict[str, Any]:
+    """Import the vLLM-MUSA runtime once, after applying the MCCL ABI shim."""
+    global _RUNTIME, torch, dist, parallel_state, AgRsAll2AllManager, VllmConfig
+    global set_current_vllm_config, get_forward_context, set_forward_context
+    global current_platform, safe_open, MCCL_ABI_PATH
+    if _RUNTIME is not None:
+        return _RUNTIME
+    import torch as _torch
+    import torch.distributed as _dist
+
+    torch = _torch
+    dist = _dist
+    MCCL_ABI_PATH = configure_musa_vllm_collective_abi()
+    # The vLLM dtype registry references FP4 even on builds without it; this
+    # FP8-only baseline never allocates an FP4 tensor.
+    if not hasattr(torch, "float4_e2m1fn_x2"):
+        torch.float4_e2m1fn_x2 = torch.float8_e4m3fn
+    import vllm_musa  # noqa: F401
+    from safetensors import safe_open as _safe_open
+    from vllm.config import VllmConfig as _VllmConfig
+    from vllm.config import set_current_vllm_config as _set_vllm_config
+    from vllm.distributed import parallel_state as _parallel_state
+    from vllm.distributed.device_communicators.all2all import (
+        AgRsAll2AllManager as _AgRsAll2AllManager,
+    )
+    from vllm.forward_context import get_forward_context as _get_forward_context
+    from vllm.forward_context import set_forward_context as _set_forward_context
+    from vllm.platforms import current_platform as _current_platform
+
+    safe_open = _safe_open
+    VllmConfig = _VllmConfig
+    set_current_vllm_config = _set_vllm_config
+    parallel_state = _parallel_state
+    AgRsAll2AllManager = _AgRsAll2AllManager
+    get_forward_context = _get_forward_context
+    set_forward_context = _set_forward_context
+    current_platform = _current_platform
+    _RUNTIME = {
+        "mccl": MCCL_ABI_PATH,
+        "vllm_musa": vllm_musa,
+        "torch": torch,
+    }
+    return _RUNTIME
+
+
+def configure_musa_vllm_collective_abi() -> str | None:
+    """Configure vLLM PyNccl wrapper to load Moore Threads' MCCL library.
+
+    vLLM's CudaCommunicator uses the PyNccl interface for all_gatherv/reduce_scatterv.
+    On MUSA there is no NVIDIA NCCL backend; vLLM-MUSA deployments expose MCCL through
+    the NCCL ABI by setting VLLM_NCCL_SO_PATH to libmccl.so.2. The official MUSA serving
+    environment uses this mechanism, so the benchmark must reproduce it before vLLM
+    imports vllm.envs. We do NOT implement a new communication layer here.
+    """
+    if os.environ.get("VLLM_NCCL_SO_PATH"):
+        return os.environ["VLLM_NCCL_SO_PATH"]
+
+    candidates: list[Path] = []
+    musa_home = os.environ.get("MUSA_HOME")
+    if musa_home:
+        candidates.append(Path(musa_home) / "lib" / "libmccl.so.2")
+        candidates.append(Path(musa_home) / "lib64" / "libmccl.so.2")
+
+    for raw in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep):
+        if raw:
+            candidates.append(Path(raw) / "libmccl.so.2")
+
+    candidates.extend(
+        [
+            Path("/usr/local/musa/lib/libmccl.so.2"),
+            Path("/usr/local/musa/lib64/libmccl.so.2"),
+        ]
+    )
+
+    for candidate in candidates:
+        if candidate.is_file():
+            path = str(candidate.resolve())
+            os.environ["VLLM_NCCL_SO_PATH"] = path
+            # Do not let a stale environment setting disable the communicator.
+            os.environ.setdefault("VLLM_DISABLE_PYNCCL", "0")
+            return path
+
+    raise RuntimeError(
+        "MUSA EP requires vLLM PyNcclCommunicator to load MCCL through the NCCL ABI, "
+        "but libmccl.so.2 was not found. Set VLLM_NCCL_SO_PATH explicitly, e.g. "
+        "VLLM_NCCL_SO_PATH=/usr/local/musa/lib/libmccl.so.2"
+    )
+
+
+@contextmanager
+def parallel_context(world_size, rank, local_rank):
+    cfg = VllmConfig()
+    parallel = cfg.parallel_config
+    parallel.data_parallel_size = world_size
+    parallel.enable_expert_parallel = True
+    parallel.distributed_executor_backend = "external_launcher"
+    with set_current_vllm_config(cfg):
+        parallel_state.init_distributed_environment(
+            world_size=world_size,
+            rank=rank,
+            local_rank=local_rank,
+            distributed_init_method="env://",
+            backend="mccl",
+        )
+        try:
+            parallel_state.initialize_model_parallel(
+                tensor_model_parallel_size=1,
+                pipeline_model_parallel_size=1,
+                prefill_context_model_parallel_size=1,
+                decode_context_model_parallel_size=1,
+                backend="mccl",
+            )
+            ep = parallel_state.get_ep_group()
+            if (
+                ep.world_size != world_size
+                or parallel_state.get_dp_group().world_size != world_size
+            ):
+                raise RuntimeError("vLLM did not initialize the requested DP/EP groups")
+            manager = None
+            if world_size > 1:
+                communicator = ep.device_communicator
+                manager = getattr(communicator, "all2all_manager", None)
+                pynccl = getattr(communicator, "pynccl_comm", None)
+                if not isinstance(manager, AgRsAll2AllManager) or getattr(
+                    pynccl, "disabled", True
+                ):
+                    raise RuntimeError(
+                        f"Expected the vLLM AgRs manager backed by MCCL ({MCCL_ABI_PATH})"
+                    )
+            yield cfg, manager
+        finally:
+            parallel_state.destroy_model_parallel()
+            parallel_state.destroy_distributed_environment()
+
+
+@contextmanager
+def forward_context(tokens, world_size, cfg):
+    sizes = torch.full((world_size,), tokens, dtype=torch.int64, device="cpu")
+    with set_forward_context(
+        attn_metadata=None,
+        vllm_config=cfg,
+        num_tokens=tokens,
+        num_tokens_across_dp=sizes,
+    ):
+        if world_size == 1:
+            yield
+        else:
+            dp = get_forward_context().dp_metadata
+            with dp.sp_local_sizes(sequence_parallel_size=1):
+                yield
+
+
+def load_inputs(
+    shared, rank, tokens, hidden_size, num_experts, top_k, world_size, device
+):
+    fields = (
+        ("input_fp8_bits", torch.uint8, hidden_size),
+        ("input_scales", torch.float32, hidden_size // 128),
+        ("topk_weights", torch.float32, top_k),
+        ("topk_idx", torch.int64, top_k),
+    )
+    tensors = []
+    for field, dtype, width in fields:
+        tensor = shared[field]
+        if (
+            tensor.dtype != dtype
+            or tensor.ndim != 3
+            or tensor.shape[0] != world_size
+            or tensor.shape[2] != width
+        ):
+            raise ValueError(
+                f"Unexpected frozen {field}: {tensor.shape}, {tensor.dtype}"
+            )
+        if tokens > tensor.shape[1]:
+            raise ValueError(f"{field} has only {tensor.shape[1]} tokens per rank")
+        tensors.append(tensor[rank, :tokens].clone().contiguous())
+    bits, scales, weights, ids = tensors
+    if int(ids.min()) < 0 or int(ids.max()) >= num_experts:
+        raise ValueError("Frozen top-k contains an invalid expert ID")
+    if not torch.isfinite(weights).all() or (weights.sum(dim=-1) <= 0).any():
+        raise ValueError("Frozen top-k contains invalid routing weights")
+    return (
+        bits.view(torch.float8_e4m3fn).to(device),
+        scales.to(device),
+        weights.to(device),
+        ids.to(device=device, dtype=torch.int32),
+    )
+
+
+def pad_inputs(inputs, target_tokens):
+    hidden, scales, weights, ids = inputs
+    pad = target_tokens - hidden.shape[0]
+    if pad <= 0:
+        return inputs
+    padded = tuple(
+        torch.cat((tensor, tensor.new_zeros((pad, tensor.shape[1]))))
+        for tensor in (hidden, scales, weights)
+    )
+    return (*padded, torch.cat((ids, ids[-1:].expand(pad, -1))))
+
+
+def load_qwen36_layer0_real_weights(
+    *,
+    model_dir: Path,
+    layer_idx: int,
+    rank: int,
+    world_size: int,
+    local_experts: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Load only this EP rank's real Qwen3.6 FP8 expert weights.
+
+    The checkpoint stores one gate/up/down tensor per expert. vLLM fused-MoE
+    expects packed local tensors:
+      W1       [E_local, 2*I, H]  = concat(gate_proj, up_proj)
+      W2       [E_local, H, I]    = down_proj
+      W1_scale [E_local, 2*I/128, H/128]
+      W2_scale [E_local, H/128, I/128]
+
+    Memory policy for v20:
+      * inspect checkpoint keys only (metadata),
+      * read/pack ONLY experts owned by this EP rank,
+      * never construct a 256-expert global tensor on every rank.
+    """
+    index_path = model_dir / "model.safetensors.index.json"
+    config_path = model_dir / "config.json"
+    if not index_path.exists():
+        raise FileNotFoundError(f"Missing {index_path}")
+    if not config_path.exists():
+        raise FileNotFoundError(f"Missing {config_path}")
+
+    config_json = json.loads(config_path.read_text(encoding="utf-8"))
+    text_cfg = config_json.get("text_config", config_json)
+    expected_global_experts = int(text_cfg["num_experts"])
+    if expected_global_experts % world_size != 0:
+        raise ValueError(
+            f"num_experts={expected_global_experts} must be divisible by EP={world_size}"
+        )
+    if local_experts != expected_global_experts // world_size:
+        raise ValueError(
+            f"local_experts={local_experts} inconsistent with E={expected_global_experts}, EP={world_size}"
+        )
+
+    local_start = rank * local_experts
+    local_end = local_start + local_experts
+    prefix = f"model.language_model.layers.{layer_idx}.mlp.experts."
+
+    direct_layer_file = model_dir / f"layers-{layer_idx}.safetensors"
+    candidate_files: list[Path] = []
+    if direct_layer_file.exists():
+        candidate_files.append(direct_layer_file)
+
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    weight_map = index.get("weight_map", {})
+    layer_markers = (f"layers.{layer_idx}.", f"layer.{layer_idx}.")
+    for key, fn in weight_map.items():
+        if any(marker in key for marker in layer_markers):
+            candidate = model_dir / fn
+            if candidate.exists() and candidate not in candidate_files:
+                candidate_files.append(candidate)
+
+    if not candidate_files:
+        raise FileNotFoundError(
+            f"No checkpoint shard found for layer {layer_idx}; expected {direct_layer_file}"
+        )
+
+    # Key discovery only: no tensor payload is materialized here.
+    key_to_shard: dict[str, Path] = {}
+    expert_pat = re.compile(
+        re.escape(prefix) + r"(\d+)\.(gate_proj|up_proj|down_proj)\.weight$"
+    )
+    local_keys: dict[tuple[int, str], str] = {}
+    discovered_ids: set[int] = set()
+    for shard in candidate_files:
+        with safe_open(str(shard), framework="pt", device="cpu") as f:
+            for key in f.keys():
+                m = expert_pat.match(key)
+                if m:
+                    e = int(m.group(1))
+                    kind = m.group(2)
+                    discovered_ids.add(e)
+                    key_to_shard[key] = shard
+                    if local_start <= e < local_end:
+                        local_keys[(e, kind)] = key
+
+    expected_ids = set(range(expected_global_experts))
+    if not expected_ids.issubset(discovered_ids):
+        missing = sorted(expected_ids - discovered_ids)
+        raise KeyError(
+            "Qwen3.6 checkpoint expert ids are incomplete. "
+            f"Expected {expected_global_experts} experts, found {len(discovered_ids)}; "
+            f"missing={missing[:32]}"
+        )
+
+    incomplete = [
+        (e, kind)
+        for e in range(local_start, local_end)
+        for kind in ("gate_proj", "up_proj", "down_proj")
+        if (e, kind) not in local_keys
+    ]
+    if incomplete:
+        raise KeyError(
+            "Missing local Qwen3.6 expert tensors: "
+            + ", ".join(f"expert {e} {kind}" for e, kind in incomplete[:32])
+        )
+
+    def read(key: str) -> torch.Tensor:
+        shard = key_to_shard[key]
+        with safe_open(str(shard), framework="pt", device="cpu") as f:
+            return f.get_tensor(key).contiguous()
+
+    def scale_key_for(weight_key: str) -> str:
+        base = weight_key[: -len(".weight")]
+        candidates = (
+            base + ".weight_scale_inv",
+            weight_key + "_scale_inv",
+            base + "_weight_scale_inv",
+            base + "_scale_inv",
+        )
+        for candidate in candidates:
+            if candidate in key_to_shard:
+                return candidate
+        # weight_scale_inv may not be matched by expert_pat, so search the
+        # local shard key set explicitly without loading the tensor.
+        shard = key_to_shard[weight_key]
+        with safe_open(str(shard), framework="pt", device="cpu") as f:
+            key_set = set(f.keys())
+        for candidate in candidates:
+            if candidate in key_set:
+                key_to_shard[candidate] = shard
+                return candidate
+        raise KeyError(f"Missing FP8 weight_scale_inv for {weight_key}")
+
+    gate_up_local: list[torch.Tensor] = []
+    down_local: list[torch.Tensor] = []
+    w1_scale_local: list[torch.Tensor] = []
+    w2_scale_local: list[torch.Tensor] = []
+
+    expected_gate_shape = None
+    expected_up_shape = None
+    expected_down_shape = None
+
+    for e in range(local_start, local_end):
+        gate_key = local_keys[(e, "gate_proj")]
+        up_key = local_keys[(e, "up_proj")]
+        down_key = local_keys[(e, "down_proj")]
+
+        gate = read(gate_key)
+        up = read(up_key)
+        down = read(down_key)
+
+        if expected_gate_shape is None:
+            expected_gate_shape = tuple(gate.shape)
+            expected_up_shape = tuple(up.shape)
+            expected_down_shape = tuple(down.shape)
+        if tuple(gate.shape) != expected_gate_shape:
+            raise ValueError(
+                f"Inconsistent gate_proj shape at expert {e}: {tuple(gate.shape)} vs {expected_gate_shape}"
+            )
+        if tuple(up.shape) != expected_up_shape:
+            raise ValueError(
+                f"Inconsistent up_proj shape at expert {e}: {tuple(up.shape)} vs {expected_up_shape}"
+            )
+        if tuple(down.shape) != expected_down_shape:
+            raise ValueError(
+                f"Inconsistent down_proj shape at expert {e}: {tuple(down.shape)} vs {expected_down_shape}"
+            )
+
+        if (
+            gate.dtype != torch.float8_e4m3fn
+            or up.dtype != torch.float8_e4m3fn
+            or down.dtype != torch.float8_e4m3fn
+        ):
+            raise TypeError(
+                f"Expected FP8 E4M3 weights at expert {e}, got "
+                f"gate={gate.dtype}, up={up.dtype}, down={down.dtype}"
+            )
+
+        gate_scale = read(scale_key_for(gate_key)).float().contiguous()
+        up_scale = read(scale_key_for(up_key)).float().contiguous()
+        down_scale = read(scale_key_for(down_key)).float().contiguous()
+
+        gate_up_local.append(torch.cat([gate, up], dim=0).contiguous())
+        down_local.append(down)
+        w1_scale_local.append(torch.cat([gate_scale, up_scale], dim=0).contiguous())
+        w2_scale_local.append(down_scale)
+
+    # Only E_local tensors are stacked.
+    gate_up = torch.stack(gate_up_local, dim=0).contiguous()
+    down = torch.stack(down_local, dim=0).contiguous()
+    w1_scale = torch.stack(w1_scale_local, dim=0).contiguous()
+    w2_scale = torch.stack(w2_scale_local, dim=0).contiguous()
+
+    block_shape = [128, 128]
+    expected_w1_scale = (
+        local_experts,
+        gate_up.shape[1] // 128,
+        gate_up.shape[2] // 128,
+    )
+    expected_w2_scale = (local_experts, down.shape[1] // 128, down.shape[2] // 128)
+    if tuple(w1_scale.shape) != expected_w1_scale:
+        raise ValueError(
+            f"W1 scale shape mismatch: {tuple(w1_scale.shape)} vs {expected_w1_scale}"
+        )
+    if tuple(w2_scale.shape) != expected_w2_scale:
+        raise ValueError(
+            f"W2 scale shape mismatch: {tuple(w2_scale.shape)} vs {expected_w2_scale}"
+        )
+
+    gate_up = gate_up.to(device=device, non_blocking=True).contiguous()
+    down = down.to(device=device, non_blocking=True).contiguous()
+    w1_scale = w1_scale.to(device=device, non_blocking=True).contiguous()
+    w2_scale = w2_scale.to(device=device, non_blocking=True).contiguous()
+    block_shape_tensor = torch.tensor(block_shape, device=device, dtype=torch.int32)
+
+    return gate_up, down, w1_scale, w2_scale, block_shape_tensor
+
+
+def expand_down_weight_scales_k64(scale, down_k):
+    """Losslessly expose K128 checkpoint scales to the K64 native GEMM."""
+    if scale.ndim != 3 or down_k % 128 or scale.shape[-1] != down_k // 128:
+        raise ValueError(f"Expected checkpoint N128/K128 down scales: {scale.shape}")
+    return scale.repeat_interleave(2, dim=-1).contiguous()
+
+
+def aggregate_rank_samples(rank_samples):
+    """Keep raw [rank][iteration][field]; field 3 is full infer GPU event."""
+    from math import isfinite
+
+    if not rank_samples or not rank_samples[0]:
+        raise ValueError("Missing rank samples")
+    count = len(rank_samples[0])
+    if any(len(rows) != count for rows in rank_samples):
+        raise ValueError("Different iteration counts across ranks")
+    if any(
+        len(row) != 5 or any(not isfinite(v) or v < 0 for v in row) or row[3] <= 0
+        for rows in rank_samples
+        for row in rows
+    ):
+        raise ValueError("Invalid event samples")
+    critical = [
+        [max(rows[i][field] for rows in rank_samples) for field in range(5)]
+        for i in range(count)
+    ]
+    totals = [row[3] for row in critical]
+    return {
+        "aggregation": "mean_iteration_max_rank_event",
+        "sample_fields": [
+            "dispatch_ms",
+            "expert_ms",
+            "combine_ms",
+            "total_ms",
+            "wall_ms",
+        ],
+        "rank_samples_ms": rank_samples,
+        "iteration_max_rank_event_ms": totals,
+        "total_mean_ms": sum(totals) / count,
+        "total_min_ms": min(totals),
+        "total_max_ms": max(totals),
+        "dispatch_mean_ms": sum(row[0] for row in critical) / count,
+        "expert_mean_ms": sum(row[1] for row in critical) / count,
+        "combine_mean_ms": sum(row[2] for row in critical) / count,
+        "wall_mean_ms": sum(row[4] for row in critical) / count,
+        "rank_event_means_ms": [
+            sum(row[3] for row in rows) / count for rows in rank_samples
+        ],
+        "stage_note": "stage maxima may come from different ranks; do not sum stage means",
+    }
+
+
+def expert_forward(
+    moe,
+    hidden,
+    scales,
+    weights,
+    ids,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    expert_map,
+    num_experts,
+):
+    """Adapt the vLLM expert APIs to accept the already quantized A1 tensor."""
+    block_shape = [128, 128]
+    down_block_shape = [128, 64]
+    tokens = hidden.shape[0]
+    width = w1.shape[1]
+    output_width = w2.shape[1]
+    top_k = ids.shape[1]
+    config_dtype = moe._get_config_dtype_str(
+        use_fp8_w8a8=True,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        dtype=torch.bfloat16,
+    )
+    config = moe.try_get_optimal_moe_config(
+        w1.size(),
+        w2.size(),
+        top_k,
+        config_dtype,
+        tokens,
+        block_shape=block_shape,
+    )
+    cache = torch.empty(
+        tokens * top_k * max(width, output_width),
+        device=hidden.device,
+        dtype=torch.bfloat16,
+    )
+    gate_up = cache[: tokens * top_k * width].view(tokens, top_k, width)
+    partials = cache[: tokens * top_k * output_width].view(tokens, top_k, output_width)
+    activation = moe.MoEActivation.from_str("silu")
+    activation_width = moe.mk.FusedMoEExpertsModular.adjust_N_for_activation(
+        width, activation
+    )
+    activated = torch.empty(
+        (tokens * top_k, activation_width), device=hidden.device, dtype=torch.bfloat16
+    )
+    output = torch.empty(
+        (tokens, output_width), device=hidden.device, dtype=torch.bfloat16
+    )
+    assignment = moe._prepare_expert_assignment(
+        ids,
+        config,
+        tokens,
+        top_k,
+        num_experts,
+        expert_map,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        block_shape=block_shape,
+        ignore_invalid_experts=True,
+    )
+    options = dict(
+        compute_type=moe.tl.bfloat16,
+        use_fp8_w8a8=True,
+        use_int8_w8a8=False,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        per_channel_quant=False,
+        block_shape=block_shape,
+        B_bias=None,
+    )
+    moe.dispatch_fused_moe_kernel(
+        hidden,
+        w1,
+        gate_up,
+        scales,
+        w1_scale,
+        None,
+        weights,
+        *assignment,
+        False,
+        top_k,
+        config,
+        **options,
+    )
+    moe.apply_moe_activation(activation, activated, gate_up.view(-1, width))
+    quantized, a2_scale = moe.moe_kernel_quantize_input(
+        A=activated,
+        A_scale=None,
+        quant_dtype=moe._get_config_quant_dtype(use_fp8_w8a8=True, use_int8_w8a8=False),
+        per_act_token_quant=False,
+        block_shape=down_block_shape,
+    )
+    if tuple(a2_scale.shape) != (tokens * top_k, w2.shape[-1] // 64):
+        raise RuntimeError(f"Expected independent K64 A2 scales, got {a2_scale.shape}")
+    down_options = dict(options, block_shape=down_block_shape)
+    down_config = dict(config, BLOCK_SIZE_K=64)
+    partials.zero_()
+    moe.dispatch_fused_moe_kernel(
+        quantized,
+        w2,
+        partials,
+        a2_scale,
+        w2_scale,
+        None,
+        weights,
+        *assignment,
+        True,
+        1,
+        down_config,
+        **down_options,
+    )
+    moe.ops.moe_sum(partials, output)
+    return output
+
+
+def infer(manager, moe, inputs, expert_args, tokens, events=None):
+    """Dispatch A1 and its scales, run vLLM experts, then return local BF16 output."""
+    hidden, scales, weights, ids = inputs
+    if manager is not None:
+        hidden, weights, ids, (scales,) = manager.dispatch(
+            hidden,
+            weights,
+            ids,
+            is_sequence_parallel=True,
+            extra_tensors=[scales],
+        )[:4]
+    if events is not None:
+        events[1].record()
+    output = expert_forward(moe, hidden, scales, weights, ids, *expert_args)
+    if events is not None:
+        events[2].record()
+    if manager is not None:
+        output = manager.combine(output, is_sequence_parallel=True)
+    return output[:tokens]
+
+
+def benchmark(manager, moe, inputs, expert_args, tokens, warmup, iters):
+    for _ in range(warmup):
+        infer(manager, moe, inputs, expert_args, tokens)
+        torch.musa.synchronize()
+
+    samples = []
+    for _ in range(iters):
+        events = [torch.musa.Event(enable_timing=True) for _ in range(4)]
+        wall_start = time.perf_counter_ns()
+        dist.barrier()
+        events[0].record()
+        output = infer(manager, moe, inputs, expert_args, tokens, events)
+        events[-1].record()
+        events[-1].synchronize()
+        wall_ms = (time.perf_counter_ns() - wall_start) / 1e6
+        stages = [a.elapsed_time(b) for a, b in zip(events, events[1:])]
+        samples.append([*stages, events[0].elapsed_time(events[-1]), wall_ms])
+    return output, samples
+
+
+@dataclass(frozen=True)
+class MtsBaselineContract:
+    """Shape and placement contract shared with the candidate measurement."""
+
+    hidden_size: int
+    intermediate_size: int
+    num_experts: int
+    top_k: int
+    world_size: int
+    ep_min_tokens: int = 32
+    layer_index: int = 0
+
+    def __post_init__(self) -> None:
+        if self.world_size not in (1, 2, 4, 8):
+            raise ValueError(f"unsupported world size {self.world_size}")
+        if self.num_experts % self.world_size:
+            raise ValueError("num_experts must be divisible by world size")
+        if self.top_k < 1 or self.top_k > self.num_experts:
+            raise ValueError(f"invalid top_k {self.top_k}")
+        if self.ep_min_tokens < 1:
+            raise ValueError("ep_min_tokens must be positive")
+
+    @property
+    def local_experts(self) -> int:
+        return self.num_experts // self.world_size
+
+
+def _dist_env() -> Dict[str, int]:
+    """Return the torchrun rank layout, failing loudly outside torchrun."""
+    try:
+        return {
+            key: int(os.environ[key]) for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE")
+        }
+    except KeyError as error:
+        raise RuntimeError(
+            f"{error.args[0]} is unset; start this baseline with torchrun"
+        ) from error
+
+
+class MtsVllmBaseline:
+    """Open vLLM-MUSA's native EP MoE path once and time it per token count."""
+
+    def __init__(
+        self, contract: MtsBaselineContract, model_dir: Path, input_dir: Path
+    ) -> None:
+        self.contract = contract
+        self.model_dir = Path(model_dir)
+        self.input_dir = Path(input_dir)
+        self._manager: Any = None
+        self._moe: Any = None
+        self._expert_args: Any = None
+        self._shared: Any = None
+        self._cfg: Any = None
+        self._parallel: Any = None
+        self._device: Any = None
+        self._manifest: Dict[str, Any] = {}
+
+    def __enter__(self) -> "MtsVllmBaseline":
+        _require_runtime()
+        dist_env = _dist_env()
+        rank = dist_env["RANK"]
+        local_rank = dist_env["LOCAL_RANK"]
+        world_size = dist_env["WORLD_SIZE"]
+        if world_size != self.contract.world_size:
+            raise ValueError(
+                f"torchrun world {world_size} != contract world {self.contract.world_size}"
+            )
+        torch.musa.set_device(local_rank)
+        self._device = torch.device("musa", local_rank)
+        if type(current_platform).__module__ != "vllm_musa.platform":
+            raise RuntimeError(
+                f"expected the vLLM-MUSA platform, got {current_platform}"
+            )
+        os.environ["VLLM_MUSA_FUSED_MOE_DISPATCH"] = "upstream"
+        import vllm.model_executor.layers.fused_moe.fused_moe as moe
+        import vllm_musa.model_executor.layers.fused_moe.fused_moe  # noqa: F401
+
+        if moe.fused_experts_impl.__name__ != "_musa_fused_experts_impl_dispatch":
+            raise RuntimeError("the vLLM-MUSA expert API patch is not active")
+        self._moe = moe
+
+        config = json.loads((self.model_dir / "config.json").read_text())
+        config = config.get("text_config", config)
+        expected = (
+            int(config["hidden_size"]),
+            int(config["moe_intermediate_size"]),
+            int(config["num_experts"]),
+            int(config["num_experts_per_tok"]),
+            world_size,
+        )
+        actual = (
+            self.contract.hidden_size,
+            self.contract.intermediate_size,
+            self.contract.num_experts,
+            self.contract.top_k,
+            self.contract.world_size,
+        )
+        if actual != expected:
+            raise ValueError(
+                f"contract {actual} does not match model config {expected}"
+            )
+
+        manifest_path = self.input_dir / "manifest.json"
+        self._manifest = (
+            json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+        )
+        self._shared_path = self.input_dir / "shared.pt"
+        self._shared = torch.load(
+            self._shared_path, mmap=True, map_location="cpu", weights_only=True
+        )
+
+        self._parallel = parallel_context(world_size, rank, local_rank)
+        self._cfg, self._manager = self._parallel.__enter__()
+        w1, w2, w1_scale, w2_scale, _ = load_qwen36_layer0_real_weights(
+            model_dir=self.model_dir,
+            layer_idx=self.contract.layer_index,
+            rank=rank,
+            world_size=world_size,
+            local_experts=self.contract.local_experts,
+            device=self._device,
+        )
+        expert_map = torch.full(
+            (self.contract.num_experts,), -1, device=self._device, dtype=torch.int32
+        )
+        begin = rank * self.contract.local_experts
+        end = begin + self.contract.local_experts
+        expert_map[begin:end] = torch.arange(
+            self.contract.local_experts, device=self._device, dtype=torch.int32
+        )
+        # Checkpoint down weights retain their original N128/K128 scales.
+        # Expose each K128 scale twice so native K64 down blocks use the
+        # identical original scale for both adjacent K64 weight slices.
+        w2_scale = expand_down_weight_scales_k64(w2_scale, w2.shape[-1])
+        self._expert_args = (
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            expert_map,
+            self.contract.num_experts,
+        )
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._parallel is not None:
+            self._parallel.__exit__(exc_type, exc, tb)
+            self._parallel = None
+
+    def _padded(self, tokens: int) -> int:
+        padded = max(tokens, self.contract.ep_min_tokens)
+        return padded if self._manager is not None else tokens
+
+    def _inputs(self, tokens: int) -> Any:
+        padded = self._padded(tokens)
+        inputs = load_inputs(
+            self._shared,
+            _dist_env()["RANK"],
+            tokens,
+            self.contract.hidden_size,
+            self.contract.num_experts,
+            self.contract.top_k,
+            self.contract.world_size,
+            self._device,
+        )
+        return pad_inputs(inputs, padded), padded
+
+    def forward(self, tokens: int) -> Any:
+        """Return the vLLM-MUSA MoE output for ``tokens`` tokens per rank."""
+        inputs, padded = self._inputs(tokens)
+        with forward_context(padded, self.contract.world_size, self._cfg):
+            output, _samples = benchmark(
+                self._manager, self._moe, inputs, self._expert_args, tokens, 0, 1
+            )
+        return output
+
+    def benchmark(
+        self,
+        tokens: int,
+        warmup: int = _MTHREADS_NATIVE_WARMUP,
+        iters: int = _MTHREADS_NATIVE_ITERS,
+    ) -> Dict[str, Any]:
+        """Time all ranks; take the slowest rank on EACH call, then mean."""
+        inputs, padded = self._inputs(tokens)
+        started = time.monotonic()
+        with forward_context(padded, self.contract.world_size, self._cfg):
+            output, samples = benchmark(
+                self._manager,
+                self._moe,
+                inputs,
+                self._expert_args,
+                tokens,
+                warmup,
+                iters,
+            )
+        if output.shape != (tokens, self.contract.hidden_size):
+            raise RuntimeError(f"Unexpected output shape {output.shape}")
+        finite = bool(output.isfinite().all().item())
+        timings = torch.tensor(samples, dtype=torch.float64, device=self._device)
+        all_timings = [
+            torch.empty_like(timings) for _ in range(self.contract.world_size)
+        ]
+        dist.all_gather(all_timings, timings)
+        local_finite = torch.tensor(int(finite), dtype=torch.int32, device=self._device)
+        dist.all_reduce(local_finite, op=dist.ReduceOp.MIN)
+        if not local_finite.item():
+            raise RuntimeError("Nonfinite output on at least one rank")
+        rank_samples = torch.stack(all_timings).cpu().tolist()
+        summary = aggregate_rank_samples(rank_samples)
+        return {
+            "rank": _dist_env()["RANK"],
+            "world": self.contract.world_size,
+            "tokens": tokens,
+            "padded_tokens": padded,
+            "samples": iters,
+            "warmup": warmup,
+            **summary,
+            "elapsed_s": time.monotonic() - started,
+            "finite": True,
+            "gate_up_activation_group_k": 128,
+            "intermediate_activation_group_k": 64,
+            "checkpoint_weight_group_n": 128,
+            "checkpoint_weight_group_k": 128,
+            "down_weight_scale_view_group_k": 64,
+            "routing_weight_stage": "native_down_gemm_after_accumulation",
+        }
+
+    def metadata(self) -> Dict[str, Any]:
+        """Return environment evidence for the recorded numbers."""
+        from importlib import metadata as importlib_metadata
+
+        versions = {}
+        for name in ("torch", "vllm", "vllm-musa", "flagtree", "triton"):
+            try:
+                versions[name] = importlib_metadata.version(name)
+            except importlib_metadata.PackageNotFoundError:
+                versions[name] = "unavailable"
+        return {
+            "baseline": "vllm-musa native EP eager; independent K64 qA2",
+            "aggregation": "mean_iteration_max_rank_event",
+            "gate_up_activation_group_k": 128,
+            "intermediate_activation_group_k": 64,
+            "checkpoint_weight_group_k": 128,
+            "down_weight_scale_view_group_k": 64,
+            "python": sys.version.split()[0],
+            "versions": versions,
+            "mccl_library": MCCL_ABI_PATH,
+            "contract": {
+                "hidden_size": self.contract.hidden_size,
+                "intermediate_size": self.contract.intermediate_size,
+                "num_experts": self.contract.num_experts,
+                "top_k": self.contract.top_k,
+                "world_size": self.contract.world_size,
+                "ep_min_tokens": self.contract.ep_min_tokens,
+                "layer_index": self.contract.layer_index,
+            },
+            "model_dir": str(self.model_dir),
+            "input_dir": str(self.input_dir),
+        }
+
+
+def compare(
+    candidate: Callable[[int], float],
+    baseline: Callable[[int], float],
+    tokens: Sequence[int],
+    repeats: int = 3,
+) -> List[Dict[str, Any]]:
+    """Alternate candidate and baseline per token count to cancel drift."""
+    if repeats < 1:
+        raise ValueError("repeats must be positive")
+    rows = []
+    for count in tokens:
+        candidate_samples = []
+        baseline_samples = []
+        for _ in range(repeats):
+            candidate_samples.append(float(candidate(count)))
+            baseline_samples.append(float(baseline(count)))
+        candidate_mean = sum(candidate_samples) / len(candidate_samples)
+        baseline_mean = sum(baseline_samples) / len(baseline_samples)
+        rows.append(
+            {
+                "tokens": count,
+                "candidate_ms": candidate_mean,
+                "baseline_ms": baseline_mean,
+                "ratio_baseline_over_candidate": (
+                    baseline_mean / candidate_mean if candidate_mean else float("inf")
+                ),
+                "candidate_samples": candidate_samples,
+                "baseline_samples": baseline_samples,
+            }
+        )
+    return rows
+
+
+def _token_list(value: str) -> List[int]:
+    return [int(part) for part in value.split(",") if part.strip()]
+
+
+def _mthreads_native_main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run the native vLLM-MUSA EP baseline."
+    )
+    parser.add_argument("--model-dir", type=Path, required=True)
+    parser.add_argument("--input-dir", type=Path, required=True)
+    parser.add_argument("--tokens", type=_token_list, default=[1])
+    parser.add_argument("--warmup", type=int, default=_MTHREADS_NATIVE_WARMUP)
+    parser.add_argument("--iters", type=int, default=_MTHREADS_NATIVE_ITERS)
+    parser.add_argument("--ep-min-tokens", type=int, default=32)
+    parser.add_argument("--layer-index", type=int, default=0)
+    parser.add_argument("--output", type=Path)
+    arguments = parser.parse_args(argv)
+
+    dist_env = _dist_env()
+    rank = dist_env["RANK"]
+    config = json.loads((arguments.model_dir / "config.json").read_text())
+    config = config.get("text_config", config)
+    contract = MtsBaselineContract(
+        hidden_size=int(config["hidden_size"]),
+        intermediate_size=int(config["moe_intermediate_size"]),
+        num_experts=int(config["num_experts"]),
+        top_k=int(config["num_experts_per_tok"]),
+        world_size=dist_env["WORLD_SIZE"],
+        ep_min_tokens=arguments.ep_min_tokens,
+        layer_index=arguments.layer_index,
+    )
+    results = []
+    with MtsVllmBaseline(
+        contract, arguments.model_dir, arguments.input_dir
+    ) as baseline:
+        for tokens in arguments.tokens:
+            summary = baseline.benchmark(tokens, arguments.warmup, arguments.iters)
+            results.append(summary)
+            if rank == 0:
+                print(
+                    "MEGAMOE_BASELINE " + json.dumps(summary, sort_keys=True),
+                    flush=True,
+                )
+        metadata = baseline.metadata()
+    if rank == 0 and arguments.output:
+        arguments.output.parent.mkdir(parents=True, exist_ok=True)
+        arguments.output.write_text(
+            json.dumps({"metadata": metadata, "results": results}, indent=2) + "\n"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_mthreads_native_main(sys.argv[1:]))
