@@ -170,6 +170,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_npu_mhc_pre_clamp_sinkhorn.py",
     ],
     "benchmark/test_bmm_w8a8.py": ["tests/test_bmm_w8a8.py"],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/lightning_attention.py": [
+        "tests/test_linear_attention.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "tests/test_bmm_w8a8.py",
     ],
@@ -381,6 +384,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         ]
         for name in ("__init__", "common", "attention", "pipeline")
     },
+    "src/flaggems_vllm/runtime/backend/_thead/ops/lightning_attention.py": [
+        "benchmark/test_linear_attention.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "benchmark/test_bmm_w8a8.py",
     ],
