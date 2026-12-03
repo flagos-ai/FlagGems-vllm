@@ -227,6 +227,7 @@ def check_projection(spec, x, w, bias, result, context=None):
         _check_routes(spec, actual, bias, result)
 
 
+@pytest.mark.megagate
 @pytest.mark.skipif(not METAX_MEGAGATE_AVAILABLE, reason="Requires MetaX GPU")
 @pytest.mark.parametrize(
     "profile,tokens", [pytest.param(p, t, id=f"{p.name}-T{t}") for p, t in METAX_CASES]

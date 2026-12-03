@@ -645,9 +645,11 @@ def _publish_ranks(
                         0,
                     )
                     if COMPACT and K == 10 and BN == 128 and PANELS == 4:
-                        pair_keys = ((published >> 16) << 9) | (published & 511)
-                        pair_top = _pair_select_ten(pair_keys, BR, PANELS * NK)
-                        selected = ((pair_top >> 9) << 16) | (65024 + (pair_top & 511))
+                        merge_keys = ((published >> 16) << 9) | (published & 511)
+                        merge_top = _pair_select_ten(merge_keys, BR, PANELS * NK)
+                        selected = ((merge_top >> 9) << 16) | (
+                            65024 + (merge_top & 511)
+                        )
                     else:
                         selected = tl.topk(published, NK)
                 ids = (65535 - (selected & 65535)).to(tl.int32)
@@ -3397,7 +3399,7 @@ class MegaGateContext:
 
 def _empty_for_kernel(shape, *, device, dtype):
     if (
-        torch.are_deterministic_algorithms_enabled()
+        torch.are_deterministic_algorithms_enabled()  # allow-torch-compute: reads global mode
         and torch.utils.deterministic.fill_uninitialized_memory
     ):
         # MegaGate initializes its outputs and writes scratch before reading it.

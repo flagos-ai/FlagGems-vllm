@@ -1976,6 +1976,21 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: megagate
+  description: |
+    MetaX Eager fusion of BF16 router projection, scoring, stable expert
+    top-k selection, normalization and scaling in one kernel launch.
+  for:
+    - None
+  labels:
+    - fused
+    - vLLM
+    - MoE
+    - MetaX
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
 - id: megamoe_int8
   description: 'Fused multi-rank expert-parallel W8A8 MegaMoE for Hygon accelerators,
 
@@ -2007,21 +2022,6 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
-- id: megagate
-  description: |
-    MetaX Eager fusion of BF16 router projection, scoring, stable expert
-    top-k selection, normalization and scaling in one kernel launch.
-  for:
-    - None
-  labels:
-    - fused
-    - vLLM
-    - MoE
-    - MetaX
-  kind:
-    - NeuralNetwork
-  stages:
-    - alpha: '5.4'
 - id: mhc_bwd
   description: 'The backward case for MHC (Manifold-Constrained Hyper-Connections).
 
