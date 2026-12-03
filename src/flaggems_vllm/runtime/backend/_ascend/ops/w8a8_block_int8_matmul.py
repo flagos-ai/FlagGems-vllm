@@ -814,9 +814,9 @@ def _w8a8_block_int8_stream(
                     + tl.arange(0, BN)[None, :],
                     dot,
                 )
-            sync_block_set("cube", "vector", 0, PIPE.PIPE_FIX, PIPE.PIPE_S)
-            sync_block_wait("cube", "vector", 0, PIPE.PIPE_FIX, PIPE.PIPE_S)
+                sync_block_set("cube", "vector", 0, PIPE.PIPE_FIX, PIPE.PIPE_S)
             with tle.scope(core_mode="vector"):
+                sync_block_wait("cube", "vector", 0, PIPE.PIPE_FIX, PIPE.PIPE_S)
                 sub = sub_vec_id().to(tl.int32)
                 if PRELOAD:
                     bview = tle.dsa.subview(bsbuf, [g], [1], [1])
@@ -842,8 +842,11 @@ def _w8a8_block_int8_stream(
                     accv = tle.dsa.subview(accum, [r0, 0], [VR, BN], [1, 1])
                     old = tle.dsa.to_tensor(accv, writable=False)
                     tle.dsa.to_buffer(old + part * sa[:, None] * bs, bind_buffer=accv)
-            sync_block_set("vector", "cube", 1, PIPE.PIPE_V, PIPE.PIPE_S)
-            sync_block_wait("vector", "cube", 1, PIPE.PIPE_V, PIPE.PIPE_S)
+                sync_block_set("vector", "cube", 1, PIPE.PIPE_V, PIPE.PIPE_S)
+            # Keep the acknowledgement in Cube scope so it survives pipelining.
+            # The last group must also wait before reusing scratch for the next task.
+            with tle.scope(core_mode="cube"):
+                sync_block_wait("vector", "cube", 1, PIPE.PIPE_V, PIPE.PIPE_S)
         with tle.scope(core_mode="vector"):
             sub = sub_vec_id().to(tl.int32)
             for r0 in range(0, BM // 2, VR):
