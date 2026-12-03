@@ -870,9 +870,7 @@ def grouped_topk(
         and 1 <= topk_group <= n_group
         and 1 <= topk <= min(32, num_experts_per_group * topk_group)
     ):
-        from flaggems_vllm.ops.grouped_topk import (
-            _grouped_topk_fused_select_kernel,
-        )
+        from flaggems_vllm.ops.grouped_topk import _grouped_topk_fused_select_kernel
 
         shape = (num_tokens, topk)
         values = torch.empty(shape, device=scores.device, dtype=torch.float32)

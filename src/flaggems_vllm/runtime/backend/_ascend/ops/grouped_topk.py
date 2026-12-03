@@ -191,9 +191,7 @@ def group_idx_and_topk_triton(
         scored.to(tl.float32),
         neg_inf,
     )
-    selection_scores = tl.where(
-        selection_scores == 0.0, 0.0, selection_scores
-    )
+    selection_scores = tl.where(selection_scores == 0.0, 0.0, selection_scores)
 
     topk_vals = tl.full([TOPK], 0.0, tl.float32)
     topk_idx = tl.full([TOPK], 0, tl.int32)
