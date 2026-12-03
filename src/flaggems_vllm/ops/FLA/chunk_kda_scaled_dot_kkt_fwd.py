@@ -67,6 +67,7 @@ def _kda_kkt_pairs(
     INDEXED: tl.constexpr,
     DIAGONAL: tl.constexpr,
     PAIRS: tl.constexpr,
+    PRUNE_UPPER: tl.constexpr = False,
 ):
     col = tl.program_id(0) * PAIRS + tl.arange(0, PAIRS)
     row = tl.program_id(1)
@@ -104,6 +105,16 @@ def _kda_kkt_pairs(
     valid_row = valid_row & (pos >= bos) & (pos < eos)
     if DIAGONAL:
         col += (local % BT // 16) * 16
+    if PRUNE_UPPER:
+        if not valid_row:
+            return
+        if tl.program_id(0) * PAIRS > local % BT:
+            # Indexed outputs are cleared before this launch for omitted chunks.
+            if not INDEXED:
+                out = (pos * H + head) * BT + col
+                tl.store(A + out, 0.0, col < BT)
+                tl.store(QK + out, 0.0, col < BT)
+            return
     peer = bos + (local // BT) * BT + col
     causal = valid_row & (col < BT) & (col <= local % BT) & (peer < eos)
     d = tl.arange(0, BK)
