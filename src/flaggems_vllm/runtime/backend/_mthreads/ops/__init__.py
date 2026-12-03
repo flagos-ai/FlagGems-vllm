@@ -30,6 +30,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.deepseek_v4_attention_fused_q_k
 from flaggems_vllm.runtime.backend._mthreads.ops.dequantize_and_gather_k_cache import (
     dequantize_and_gather_k_cache,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8 import (
     flash_attn_varlen_func_w8a8_fp8,
 )
@@ -96,6 +97,7 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
     "draft_watermarking_mask",
+    "dsv41_o_proj",
     "flash_attn_varlen_func_w8a8_fp8",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
