@@ -18,6 +18,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from baseline.w8a8_block_matmul import torch_w8a8_block_matmul
 
 from . import base, consts
 
@@ -51,6 +52,11 @@ W8A8_BLOCK_MNK_SHAPES = [
     (64, 4096, 7168),
 ]
 
+ASCEND_W8A8_BLOCK_MNK_SHAPES = W8A8_BLOCK_MNK_SHAPES + [
+    (83, 7748, 3884),
+    (84, 7168, 3884),
+]
+
 W8A8_BLOCK_SIZE = [128, 128]
 
 
@@ -69,7 +75,11 @@ def rand_quantized_tensor(shape, device, dtype):
 
 
 class W8A8BlockMatmulBenchmark(base.Benchmark):
-    DEFAULT_SHAPES = W8A8_BLOCK_MNK_SHAPES
+    DEFAULT_SHAPES = (
+        ASCEND_W8A8_BLOCK_MNK_SHAPES
+        if flaggems_vllm.vendor_name == "ascend"
+        else W8A8_BLOCK_MNK_SHAPES
+    )
     DEFAULT_METRICS = consts.DEFAULT_METRICS[:] + ["tflops"]
 
     def __init__(self, *args, block_size=None, **kwargs):
@@ -119,7 +129,12 @@ class W8A8BlockMatmulBenchmark(base.Benchmark):
                 + 0.005
             ).contiguous()
 
-            yield A, B, As, Bs, self.block_size[:], torch.float16
+            output_dtype = (
+                torch.bfloat16
+                if flaggems_vllm.vendor_name == "ascend"
+                else torch.float16
+            )
+            yield A, B, As, Bs, self.block_size[:], output_dtype
 
     def get_tflops(self, op, *args, **kwargs):
         A, B = args[0], args[1]
@@ -130,7 +145,8 @@ class W8A8BlockMatmulBenchmark(base.Benchmark):
 
 @pytest.mark.w8a8_block_matmul
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("thead", "metax", "hygon", "nvidia", "mthreads"),
+    flaggems_vllm.vendor_name
+    not in ("thead", "metax", "hygon", "nvidia", "mthreads", "ascend"),
     reason="No W8A8 block matmul backend",
 )
 def test_perf_w8a8_block_matmul():
@@ -139,7 +155,10 @@ def test_perf_w8a8_block_matmul():
     if flaggems_vllm.vendor_name == "mthreads":
         import torchada  # noqa: F401
 
-    if flaggems_vllm.vendor_name in ("thead", "metax", "hygon"):
+    if flaggems_vllm.vendor_name == "ascend":
+        torch_op = torch_w8a8_block_matmul
+        dtypes = [torch.int8]
+    elif flaggems_vllm.vendor_name in ("thead", "metax", "hygon"):
         if not VLLM_W8A8_BLOCK_INT8_AVAILABLE:
             pytest.skip("W8A8 block matmul benchmark requires the vLLM INT8 baseline")
         torch_op = vllm_w8a8_block_int8_matmul
