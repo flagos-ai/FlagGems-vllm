@@ -83,6 +83,12 @@ _NUM_WARPS = 4
 # range is narrow. Three is worth 3.5% on the DQK=512 multi-block path and is
 # applied there only; see the launch site.
 _WAVES_PER_EU = 3
+# Same knob on the peeled single-block body. Under gfx938's own scheduling model
+# one wave per SIMD wins again: with the short LDS latency assumption below the
+# scheduler already hoists the ds_reads, and a second wave only costs register
+# pressure (0.956x at one wave against 0.945x at two). The launch site only
+# takes this when that model is on.
+_WAVES_SINGLE = 1
 _NUM_STAGES = 1
 # Key blocks between rescales. A rescale is only needed when the running max
 # grows, but detecting that costs a cross-wave max over [BH] - a reduction plus
@@ -437,6 +443,19 @@ def _backend_launch_options(dqk: int, split: bool, single: bool) -> dict:
         # iglp_opt interleaves the MFMA stream with the KV gather and the LDS
         # reads of the transposed PV operand (4-11% on BW1101).
         options = {"schedule_hint": "attention"}
+        # Fold Q's load straight into the dot operand layout, dropping the LDS
+        # round trip it otherwise pays to change register layout. Only the rows
+        # whose QK operand spans the whole value dimension (d_qk == d_v) keep
+        # their kWidth-wide contiguous read that way; at 576 the rope tail block
+        # makes the operand layout unreadable and the fold costs ~20%.
+        if "fold_load_to_dot_operand" in fields and dqk == 512:
+            options["fold_load_to_dot_operand"] = True
+        # gfx938's own scheduling model orders the peeled single-block body 2.3%
+        # faster (300.7us -> 294.0us), but it costs the multi-block loop 27% and
+        # the 576-wide query 36%, so it is scoped to the single-block path.
+        v2 = bool("gfx938_sched_model_v2" in fields and single and dqk == 512)
+        if v2:
+            options["gfx938_sched_model_v2"] = True
         if "waves_per_eu_exact" in fields:
             options["waves_per_eu_exact"] = True
         if "in_thread_transpose" in fields:
@@ -451,7 +470,12 @@ def _backend_launch_options(dqk: int, split: bool, single: bool) -> dict:
             # peeled tuning, and DQK=576 stays at one wave, where ds80 remains
             # the best tier (1.031x vs 0.983x at ds40).
             if single:
-                tier = 64
+                # Under the gfx938 model the peeled body wants a much shorter
+                # LDS latency assumption, and the gain is monotone down to ds8:
+                # 0.956x there, 0.945x at ds32, 0.870x at the generic model's
+                # ds64. Below ds8 it turns back over (ds4 0.926x, ds1 0.861x),
+                # and ds48 is a hole under the new model (0.86x).
+                tier = 8 if v2 else 64
             elif dqk == 512:
                 tier = 40
             else:
@@ -633,7 +657,7 @@ def _plan(
         # The narrow value block only pays off where the loop runs once and the
         # CUs are saturated, which is what makes occupancy the binding
         # constraint; see BLOCK_D_SINGLE.
-        narrow = nblk == 1 and items >= target
+        narrow = nblk == 1 and items * 2 >= target
         return block_k, BLOCK_D_SINGLE if narrow else BLOCK_D, 1, nblk
     nsplit = min(nblk, _MAX_SPLIT, triton.cdiv(target, items))
     chunk = triton.cdiv(nblk, nsplit)
@@ -758,6 +782,7 @@ def flash_mla_sparse_fwd(
         )
 
     def _fwd_launch():
+        fwd_options = _backend_launch_options(DQK, nsplit > 1, chunk == 1)
         return _FWD_KERNEL[(SQ * nsplit * (HQ // BLOCK_H),)](
             *_fwd_args(),
             HQ=HQ,
@@ -791,9 +816,11 @@ def flash_mla_sparse_fwd(
             # (0.832x either way) and costs 7% at DQK=576 (1.001x -> 0.934x), so
             # it is scoped the same way QK_TRANSPOSED is.
             waves_per_eu=(
-                _WAVES_PER_EU if QK_TRANSPOSED and DQK == DV and chunk > 1 else 1
+                _WAVES_PER_EU
+                if QK_TRANSPOSED and DQK == DV and chunk > 1
+                else _WAVES_SINGLE if fwd_options.get("gfx938_sched_model_v2") else 1
             ),
-            **_backend_launch_options(DQK, nsplit > 1, chunk == 1),
+            **fwd_options,
         )
 
     def _combine_launch():
