@@ -43,6 +43,7 @@ from benchmark.consts import (
 )
 
 from . import consts
+from .test_flash_mla_sparse_fwd_w8a8 import HAS_FP8_MLA, FlashmlaSparseBenchmark
 from .test_w8a8_block_matmul import (
     VLLM_W8A8_BLOCK_FP8_AVAILABLE,
     VLLM_W8A8_BLOCK_INT8_AVAILABLE,
@@ -725,7 +726,13 @@ class ParallelBenchmarkMixin:
             pytest.fail(
                 f"--parallel is not supported on device type '{flaggems_vllm.device}'."
             )
-        env[visible_devices_env] = str(gpu_id)
+        # gpu_id is an ordinal within the parent's visible devices.
+        visible_devices = env.get(visible_devices_env)
+        env[visible_devices_env] = (
+            visible_devices.split(",")[gpu_id].strip()
+            if visible_devices is not None
+            else str(gpu_id)
+        )
         env[PARALLEL_WORKER_ENV] = "1"
         env[PARALLEL_RESULT_FILE_ENV] = tmp_result_path
 
@@ -863,6 +870,18 @@ class ParallelBenchmarkMixin:
                     pickle.dump(result, result_file)
 
 
+class ParallelFlashmlaSparseBenchmark(ParallelBenchmarkMixin, FlashmlaSparseBenchmark):
+    RECORD_PARALLEL_RESULTS = True
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not HAS_FP8_MLA, reason="Sparse FP8 MLA backend is unavailable")
+def test_perf_flash_mla_sparse_fwd_w8a8_parallel():
+    if not Config.parallel and not os.environ.get(PARALLEL_WORKER_ENV):
+        pytest.skip("Requires --parallel N")
+    ParallelFlashmlaSparseBenchmark().run()
+
+
 class ParallelBlasBenchmark(ParallelBenchmarkMixin, BlasBenchmark):
     def get_parallel_metric_group_size(self, shape):
         if Config.bench_level == BenchLevel.COMPREHENSIVE:
@@ -939,7 +958,7 @@ class ParallelW8A8BlockMatmulBenchmark(
         "w8a8_block_matmul",
         (
             "w8a8_block_int8_matmul"
-            if flaggems_vllm.vendor_name == "thead"
+            if flaggems_vllm.vendor_name in ("thead", "metax", "hygon")
             else "w8a8_block_fp8_matmul"
         ),
         "BlasBenchmark",
@@ -1267,13 +1286,16 @@ def test_blas_benchmark(op_name, torch_op, input_fn, bench_cls):
 
 @pytest.mark.w8a8_block_matmul
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("thead", "nvidia", "mthreads"),
+    flaggems_vllm.vendor_name not in ("thead", "metax", "hygon", "nvidia", "mthreads"),
     reason="No W8A8 block matmul backend",
 )
 def test_perf_w8a8_block_matmul():
     if not hasattr(flaggems_vllm, "w8a8_block_matmul"):
         pytest.skip("W8A8 block matmul is unavailable on this architecture")
-    if flaggems_vllm.vendor_name == "thead":
+    if flaggems_vllm.vendor_name == "mthreads":
+        import torchada  # noqa: F401
+
+    if flaggems_vllm.vendor_name in ("thead", "metax", "hygon"):
         if not VLLM_W8A8_BLOCK_INT8_AVAILABLE:
             pytest.skip("W8A8 block matmul benchmark requires the vLLM INT8 baseline")
         torch_op = vllm_w8a8_block_int8_matmul
@@ -1381,9 +1403,26 @@ def test_addmv_benchmark(op_name, torch_op, input_fn):
 
 @pytest.mark.vdot
 def test_vdot_benchmark():
+    complex_real_dtype = {
+        torch.complex32: torch.float16,
+        torch.complex64: torch.float32,
+        torch.complex128: torch.float64,
+    }
+
+    def randn_vendor_safe(m, cur_dtype, device):
+        # torch_gcu's native randn aborts on complex dtypes: the vendor
+        # normal_ kernel rejects complex output (TOPSATEN_STATUS_BAD_PARAM
+        # -> terminate). Generate in the underlying real dtype and view as
+        # complex instead, mirroring flag_gems.ops.randn.
+        if cur_dtype.is_complex and flaggems_vllm.vendor_name == "enflame":
+            real_dtype = complex_real_dtype[cur_dtype]
+            flat = torch.randn([2 * m], dtype=real_dtype, device=device)
+            return flat.view(cur_dtype)
+        return torch.randn([m], dtype=cur_dtype, device=device)
+
     def vdot_input_fn(m, cur_dtype, device):
-        inp1 = torch.randn([m], dtype=cur_dtype, device=device)
-        inp2 = torch.randn([m], dtype=cur_dtype, device=device)
+        inp1 = randn_vendor_safe(m, cur_dtype, device)
+        inp2 = randn_vendor_safe(m, cur_dtype, device)
         yield inp1, inp2
 
     bench = ParallelVdotBenchmark(
