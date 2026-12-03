@@ -20,6 +20,9 @@ from triton.experimental.gluon.language.nvidia.hopper import (
 
 from ._qsa_merge import qsa_splitk_merge
 
+# Gluon renamed the CTA-wide barrier between supported toolchain versions.
+_cta_barrier = gl.barrier if hasattr(gl, "barrier") else gl.thread_barrier
+
 
 @gluon.jit
 def _resolve(
@@ -160,7 +163,7 @@ def _group_p(
     acc = gl.full((256, HEAD_TILE), 0.0, gl.float32, layout=mma)
     for start in range(0, packed_end, 64):
         cp.wait_group(1)
-        gl.barrier()
+        _cta_barrier()
         qk = warpgroup_mma(
             ks,
             qs.permute((1, 0)),
@@ -172,7 +175,7 @@ def _group_p(
             INDICES, T, req, row, start + 64 + n, packed_end, SI, ST, PS, TW, NR, NP
         )
         score = warpgroup_mma_wait(0, [qk])
-        gl.barrier()
+        _cta_barrier()
         cp.async_copy_global_to_shared(
             ks,
             K + (npg * SKP + noff * SKT)[:, None] + d[None, :],
@@ -194,7 +197,7 @@ def _group_p(
         probs.store(gl.permute(p, (1, 0)))
         fence_async_shared()
         cp.wait_group(1)
-        gl.barrier()
+        _cta_barrier()
         a = gl.convert_layout(alpha, mh_layout)
         pv = warpgroup_mma(
             vs.slice(0, 32).permute((1, 0)), probs, acc * a[None, :], is_async=True
@@ -209,7 +212,7 @@ def _group_p(
                 vs.slice(32, 32).permute((1, 0)), probs, acc * a[None, :], is_async=True
             )
             acc = warpgroup_mma_wait(0, [pv])
-        gl.barrier()
+        _cta_barrier()
         cp.async_copy_global_to_shared(
             vs,
             V + (npg * SVP + noff * SVT)[:, None] + d[None, :],
@@ -301,8 +304,10 @@ def _group_d(
     pair = gl.program_id(2)
     parts: gl.constexpr = 64 // REDUCE_KEYS
     tile_stride: gl.constexpr = REDUCE_KEYS * SPLITS
+    # A 128-column policy tile belongs to one split and spans two WGMMA tiles.
+    start = pair * (128 if COUNT_TILE == 128 else 64)
     page, off, valid = _resolve(
-        INDICES, T, req, row, pair * 64 + n, packed_end, SI, ST, PS, TW, NR, NP
+        INDICES, T, req, row, start + n, packed_end, SI, ST, PS, TW, NR, NP
     )
     cp.async_copy_global_to_shared(
         ks,
@@ -324,9 +329,13 @@ def _group_d(
     l1 = l0
     acc0 = gl.full((256, 16), 0.0, gl.float32, layout=mma)
     acc1 = acc0
-    for start in range(pair * 64, packed_end, tile_stride):
+    while start < packed_end:
+        if COUNT_TILE == 128:
+            next_start = start + gl.where((start % 128) == 0, 64, 128 * SPLITS - 64)
+        else:
+            next_start = start + tile_stride
         cp.wait_group(1)
-        gl.barrier()
+        _cta_barrier()
         qk = warpgroup_mma(
             ks,
             qs.permute((1, 0)),
@@ -339,7 +348,7 @@ def _group_d(
             T,
             req,
             row,
-            start + tile_stride + n,
+            next_start + n,
             packed_end,
             SI,
             ST,
@@ -349,8 +358,8 @@ def _group_d(
             NP,
         )
         score = warpgroup_mma_wait(0, [qk])
-        gl.barrier()
-        next_valid = start + tile_stride < packed_end
+        _cta_barrier()
+        next_valid = next_start < packed_end
         if next_valid:
             cp.async_copy_global_to_shared(
                 ks,
@@ -378,7 +387,7 @@ def _group_d(
             cp.wait_group(1)
         else:
             cp.wait_group(0)
-        gl.barrier()
+        _cta_barrier()
         a0 = gl.convert_layout(alpha, hh)
         if REDUCE_KEYS == 32:
             v0_shared = vs.slice(0, 32).permute((1, 0))
@@ -399,7 +408,7 @@ def _group_d(
                     is_async=True,
                 )
                 acc1 = warpgroup_mma_wait(0, [pv])
-        gl.barrier()
+        _cta_barrier()
         if next_valid:
             cp.async_copy_global_to_shared(
                 vs,
@@ -409,6 +418,7 @@ def _group_d(
             )
             cp.commit_group()
         valid = ngood
+        start = next_start
     cp.wait_group(0)
     for part in gl.static_range(parts):
         split = pair * parts + part
@@ -480,7 +490,8 @@ def run(q, k, v, indices, table, requests, gate, out, splits, count_tile):
         (splits, rows, heads, dim), dtype=torch.float32, device=q.device
     )
     lse = torch.empty((splits, rows, heads), dtype=torch.float32, device=q.device)
-    pairs = triton.cdiv(splits, 64 // count_tile)
+    reduce_keys = min(count_tile, 64)
+    pairs = triton.cdiv(splits, 64 // reduce_keys)
     _group_d[(rows, kv_heads, pairs)](
         q,
         k,
@@ -499,7 +510,7 @@ def run(q, k, v, indices, table, requests, gate, out, splits, count_tile):
         heads,
         k.stride(2),
         v.stride(2),
-        count_tile,
+        reduce_keys,
         count_tile,
         num_warps=4,
     )

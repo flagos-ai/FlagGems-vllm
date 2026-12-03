@@ -106,7 +106,7 @@ def qsa_sparse_paged_attention(
                 if "LAUNCH_CONFIG" in policy
                 else 64
             )
-            if splits == 1 or tile in (32, 64):
+            if splits == 1 or tile in (32, 64, 128):
                 result = torch.empty_like(q) if out is None else out
                 return kernel(
                     q,
