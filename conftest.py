@@ -1,18 +1,66 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared GEMM reduce-scatter fixtures for tests/ and benchmark/."""
+"""Shared pytest collection and accelerator fixtures."""
 
+import ast
 import atexit
 import importlib
 import os
 import sys
 import traceback
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
 
 _TLE_BOOTSTRAP = None
+
+
+@lru_cache(maxsize=32)
+def _requires_mamba_mixer2(expression, keyword=False):
+    """Only narrow collection when every matching branch requires Mamba2."""
+    if "mamba_mixer2" not in expression.lower():
+        return False
+    try:
+        selector = ast.parse(expression.strip(), mode="eval").body
+    except SyntaxError:
+        return False  # Let pytest interpret its full selector syntax.
+
+    def requires(node, positive=True):
+        if isinstance(node, ast.Name):
+            if keyword:
+                return positive and "mamba_mixer2" in node.id.lower()
+            return positive and node.id == "mamba_mixer2"
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return requires(node.operand, not positive)
+        if isinstance(node, ast.BoolOp):
+            conjunction = isinstance(node.op, ast.And) == positive
+            combine = any if conjunction else all
+            return combine(requires(term, positive) for term in node.values)
+        return False
+
+    return requires(selector)
+
+
+def pytest_ignore_collect(collection_path, config):
+    # All Mamba2 accuracy and performance cases live in these two modules.
+    # Import-time skips in unrelated modules precede pytest's -m/-k filtering.
+    if _requires_mamba_mixer2(config.option.markexpr) or _requires_mamba_mixer2(
+        config.option.keyword, keyword=True
+    ):
+        if collection_path.is_file() and collection_path.suffix == ".py":
+            if collection_path.name not in ("__init__.py", "test_mamba_mixer2.py"):
+                return True
+    return None
+
+
+@pytest.fixture(scope="module")
+def require_mamba_mixer2_accelerator():
+    import flaggems_vllm as gems
+
+    if gems.device == "cpu" or not gems.runtime.torch_device_fn.is_available():
+        pytest.fail("mamba_mixer2 requires an available accelerator", pytrace=False)
 
 
 def _cleanup_tle():

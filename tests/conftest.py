@@ -56,6 +56,7 @@ except ImportError:
 
 BUILTIN_MARKS = {
     "filterwarnings",
+    "op_timeout",
     "parametrize",
     "skip",
     "skipif",
@@ -219,6 +220,10 @@ def pytest_runtest_setup(item):
     """
     global _DEVICE_CONTEXT_DEAD
     if _DEVICE_CONTEXT_DEAD:
+        if item.get_closest_marker("mamba_mixer2") is not None:
+            pytest.fail(
+                "device context poisoned by an earlier test failure", pytrace=False
+            )
         pytest.skip("device context poisoned by an earlier test failure")
 
 
@@ -232,7 +237,7 @@ def pytest_runtest_teardown(item, nextitem):
     if not _DEVICE_CONTEXT_DEAD and not _probe_device_context():
         _DEVICE_CONTEXT_DEAD = True
         logging.warning(
-            "device context poisoned after %s, remaining tests will be skipped",
+            "device context poisoned after %s, remaining tests cannot execute",
             item.nodeid,
         )
 
@@ -298,10 +303,11 @@ def pytest_runtest_logreport(report):
         report.nodeid, {"params": None, "result": None, "opname": None}
     )
     if report.when == "setup":
-        if report.outcome == "skipped":
-            reason = get_reason(report)
-            result["result"] = "skipped"
-            result["reason"] = reason
+        if report.skipped or (
+            report.failed and "mamba_mixer2" in (result["opname"] or [])
+        ):
+            result["result"] = report.outcome
+            result["reason"] = get_reason(report)
     elif report.when == "call":
         result["result"] = report.outcome
         if report.outcome in ["skipped", "failed"]:

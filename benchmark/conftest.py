@@ -157,17 +157,23 @@ def baseline_path(op, override=None):
     return H100_DATA_DIR / f"{op}_h100.json"
 
 
+MAMBA2_REFERENCE_CHIPS = ("H100", "H800")
+
+
 def check_h100_baseline(vendor, override, op):
     path = baseline_path(op, override)
     data = read_baseline(path)
     factors = data["_scaling_factors"]
-    if factors["reference_chip"] != "H100" or not any(
+    references = MAMBA2_REFERENCE_CHIPS if op == "mamba_mixer2" else ("H100",)
+    if factors.get("reference_chip") not in references or not any(
         chip["vendor"] == vendor for chip in factors["chips"]
     ):
-        raise ValueError(f"{path} has no H100 scaling factors for {vendor}")
+        raise ValueError(
+            f"{path} needs {'/'.join(references)} scaling factors for {vendor}"
+        )
     shapes = data[op]["shapes"]
     if not shapes:
-        raise ValueError(f"{path} has no H100 records for {op}")
+        raise ValueError(f"{path} has no baseline records for {op}")
     print(
         f"{op}: {len(shapes)} shape keys, {path}, SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}"
     )
@@ -576,8 +582,8 @@ def pytest_runtest_logreport(report):
     TEST_RESULTS.setdefault(op, {})
 
     if report.when == "setup":
-        if report.outcome == "skipped":
-            _record_outcome(op, "skipped", report.nodeid, get_reason(report))
+        if report.skipped or (report.failed and op == "mamba_mixer2"):
+            _record_outcome(op, report.outcome, report.nodeid, get_reason(report))
 
     elif report.when == "call":
         reason = None
@@ -613,9 +619,11 @@ def _write_performance_summaries(terminalreporter):
                 if "T" in dims
                 else " ".join(f"{key}={value}" for key, value in dims.items())
             )
+            reference = row.get("reference_chip", "H100")
+            base_ms = row.get("baseline_latency_ms", row.get("h100_latency_ms"))
             terminalreporter.write_line(
                 f"   {dimensions} | "
-                f"H100={row['h100_latency_ms']:.6f}ms "
+                f"{reference}={base_ms:.6f}ms "
                 f"{summary.get('backend_label', 'PPU')}={row['gems_latency_ms']:.6f}ms "
                 f"factor={row['hardware_factor']:.6f} "
                 f"等效加速比={row['normalized_speedup']:.6f}"
