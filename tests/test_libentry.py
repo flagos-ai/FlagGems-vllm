@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import hashlib
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 import torch
@@ -116,7 +116,7 @@ def test_hcu_tensor_specialization_is_evaluated_per_argument(monkeypatch):
     assert entry.key([x], [], []) != entry.key([y], [], [])
 
 
-def test_failed_model_identity_is_checked_once_on_entry_miss_and_hit(monkeypatch):
+def test_failed_model_identity_is_rechecked_only_on_entry_miss(monkeypatch):
     from flaggems_vllm.flagtune.inference import cost_model
 
     # This exercises the AUTO fuse without downloading a model.
@@ -140,11 +140,11 @@ def test_failed_model_identity_is_checked_once_on_entry_miss_and_hit(monkeypatch
         cost_model, "is_auto_disabled", wraps=cost_model.is_auto_disabled
     )
     with key_lookup as lookup, fuse_lookup as check:
-        for _ in range(2):
+        for expected_checks in (2, 1):
             y.fill_(float("nan"))
             entry[(1,)](x, y, 256)
-            lookup.assert_called_once()
-            check.assert_called_once_with(*key)
+            assert lookup.call_count == expected_checks
+            assert check.call_args_list == [call(*key)] * expected_checks
             lookup.reset_mock()
             check.reset_mock()
             torch.testing.assert_close(y, x * 2.0)

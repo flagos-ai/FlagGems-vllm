@@ -22,7 +22,6 @@ import multiprocessing
 import os
 import time
 from abc import abstractmethod
-from contextvars import ContextVar
 from functools import cached_property
 from itertools import starmap
 from pathlib import Path
@@ -77,11 +76,6 @@ def _supports_flagtune_cost_model(tuner: Any) -> bool:
         and getattr(tuner, "_flagtune_op_id", None) is not None
         and getattr(tuner, "_flagtune_variant", None) is not None
     )
-
-
-# Only a compiled-entry miss forwards its already checked tuners through Triton
-# wrappers. Direct tuner calls and subsequent launches get a fresh lookup.
-_launch_failure_states = ContextVar("flagtune_launch_failure_states", default=None)
 
 
 def _flagtune_failure_state(tuner, arguments):
@@ -710,17 +704,12 @@ class LibTuner(triton.runtime.Autotuner):
         self.benchmark_cache_hit_count = 0
         self.nargs = dict(zip(self.arg_names, args))
         if cost_model._COST_MODEL_DISABLED_OPS and _supports_flagtune_cost_model(self):
-            # A LibEntry miss has already selected this launch's tuning mode.
-            # Consume its snapshot once, including when an intermediate wrapper
-            # calls the tuner. A standalone launch still resolves its identity.
-            pending = _launch_failure_states.get()
-            state = pending.pop(self, None) if pending is not None else None
-            if state is None:
-                arguments = {**self.nargs, **kwargs}
-                state = _flagtune_failure_state(self, arguments)
-                key, disabled = state
-                if key != getattr(self, "_flagtune_failure_key", None) or disabled:
-                    self.apply_flagtune(arguments, failure_state=state)
+            # Another host thread may have changed the selection while LibEntry waited.
+            arguments = {**self.nargs, **kwargs}
+            state = _flagtune_failure_state(self, arguments)
+            key, disabled = state
+            if key != getattr(self, "_flagtune_failure_key", None) or disabled:
+                self.apply_flagtune(arguments, failure_state=state)
         run_mode = getattr(self, "_run_mode", "normal")
         self._flagtune_fallback_cache = None
         bypass_config_cache = run_mode != "normal"
@@ -1098,7 +1087,6 @@ class LibEntry(triton.KernelInterface):
         arguments = {**dict(zip(self.arg_names, args)), **(kwargs or {})}
         changed = False
         failure_states = []
-        checked = {} if cost_model._COST_MODEL_DISABLED_OPS else None
         fn = self.fn
         while not isinstance(fn, triton.runtime.JITFunction):
             apply_flagtune = getattr(fn, "apply_flagtune", None)
@@ -1108,8 +1096,6 @@ class LibEntry(triton.KernelInterface):
                     key, disabled = state
                     if disabled:
                         failure_states.append(key)
-                    if checked is not None:
-                        checked[fn] = state
                     changed = apply_flagtune(arguments, failure_state=state) or changed
                 else:
                     changed = apply_flagtune() or changed
@@ -1125,7 +1111,6 @@ class LibEntry(triton.KernelInterface):
             for cache in self.kernel_cache:
                 cache.clear()
             self._cpu_cache.clear()
-        return checked
 
     @cached_property
     def _tensor_key(self):
@@ -1186,9 +1171,8 @@ class LibEntry(triton.KernelInterface):
 
     def run(self, *args, **kwargs):
         grid = kwargs["grid"]
-        checked = (
-            self._apply_flagtune(args, kwargs) if self._has_flagtune_tuner else None
-        )
+        if self._has_flagtune_tuner:
+            self._apply_flagtune(args, kwargs)
 
         # collect all the arguments
         spec_args = []  # specialize arguments
@@ -1266,14 +1250,7 @@ class LibEntry(triton.KernelInterface):
             with self.lock:
                 if entry_key in cache:
                     break
-                if checked:
-                    token = _launch_failure_states.set(checked)
-                    try:
-                        kernel = self.fn.run(*args, **kwargs)
-                    finally:
-                        _launch_failure_states.reset(token)
-                else:
-                    kernel = self.fn.run(*args, **kwargs)
+                kernel = self.fn.run(*args, **kwargs)
                 fn = self.fn
                 # collect constexpr arguments for grid computation
                 constexprs = {}
