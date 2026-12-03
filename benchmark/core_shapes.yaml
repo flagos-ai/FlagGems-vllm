@@ -865,7 +865,6 @@ gate_sigmoid_mul:
     - [512, 12288, contiguous]
     - [4096, 12288, split_gate]
   shape_desc: "tokens, width, gate_layout"
-
 chunk_kda_with_fused_gate:
   shapes:
     - [1, 64, 8, 64, 64]
@@ -1020,3 +1019,41 @@ quantize_and_insert_k_cache:
     - [16384, 64, false]
     - [16384, 64, true]
   shape_desc: "num_tokens, block_size, random_slots; every seventh slot invalid"
+
+# --- 4 个 vLLM 融合算子（2026-11-07 落地；与 baseline/<op>.py 的 grid 一一对应）---
+fused_qk_rmsnorm_rope_gate:
+  # vLLM tests/kernels/test_fused_qk_norm_rope_gate.py: hd=256, rd=64, tokens 1/4/37,
+  # nq24/nkv4 plain rope and nq16/nkv2 with mrope_section (11,11,10).
+  # (tokens, num_q_heads, num_kv_heads, head_dim, rotary_dim, mrope)
+  shapes:
+    - [1, 24, 4, 256, 64]
+    - [4, 24, 4, 256, 64]
+    - [37, 24, 4, 256, 64]
+    - [1, 16, 2, 256, 64]
+    - [4, 16, 2, 256, 64]
+    - [37, 16, 2, 256, 64]
+  shape_desc: "tokens, num_q_heads, num_kv_heads, head_dim, rotary_dim"
+fused_qk_norm_rope:
+  # vLLM tests/kernels/core/test_fused_qk_norm_rope.py: tokens 4, nq16/nkv4/hd128,
+  # rotary_dim 128/64/32; packed_qkv_width = (nq + 2*nkv) * hd = 3072.
+  # (tokens, packed_qkv_width)
+  shapes:
+    - [4, 3072]
+    - [4, 3072]
+    - [4, 3072]
+  shape_desc: "tokens, packed_qkv_width = (num_heads_q + 2*num_heads_k) * head_dim"
+fused_mla_kv_concat:
+  # vLLM tests/kernels/core/test_rotary_embedding_mla_cache_fused.py: seq_len 11/42,
+  # rope_dim 64/128, block_size 16/64/256, cache auto/fp8, heads 128, num_blocks 64.
+  # (tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8)
+  shapes:
+    - [11, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [11, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 1]
+    - [42, 128, 64, 0, 0]
+    - [42, 128, 64, 1, 0]
+  shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"
