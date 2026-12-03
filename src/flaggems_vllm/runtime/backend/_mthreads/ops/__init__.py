@@ -55,6 +55,13 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
+from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
+from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
+    mhc_pre_broadcast,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.moe_permute import moe_permute
+from flaggems_vllm.runtime.backend._mthreads.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._mthreads.ops.megamoe import megamoe_fp8
 from flaggems_vllm.runtime.backend._mthreads.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
