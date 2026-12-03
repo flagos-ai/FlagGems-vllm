@@ -40,6 +40,7 @@ BUILTIN_MARKS = (
     "skipif",
     "usefixtures",
     "filterwarnings",
+    "op_timeout",
     "timeout",
     "tryfirst",
     "trylast",
@@ -189,7 +190,9 @@ def check_h100_baseline(vendor, override, op):
     data = read_baseline(path)
     factors = data["_scaling_factors"]
     references = (
-        NVIDIA_REFERENCE_CHIPS if op in ("mamba_mixer2", "moe_permute") else ("H100",)
+        NVIDIA_REFERENCE_CHIPS
+        if op in ("mamba_mixer2", "moe_permute", "moe_unpermute")
+        else ("H100",)
     )
     if factors.get("reference_chip") not in references or not any(
         chip["vendor"] == vendor for chip in factors["chips"]
@@ -706,22 +709,31 @@ def pytest_collection_modifyitems(session, config, items):
     # suites before setup so core and dtype-filtered runs only execute matches.
     deselected = []
     for item in items:
-        if getattr(item, "originalname", None) != "test_moe_permute_vllm032":
+        name = getattr(item, "originalname", None)
+        if name not in ("test_moe_permute_vllm032", "test_moe_unpermute_vllm032"):
             continue
         if Config.bench_level == consts.BenchLevel.CORE:
             deselected.append(item)
-        elif Config.user_desired_dtypes:
+            continue
+        if name == "test_moe_unpermute_vllm032" and Config.mode not in (
+            consts.BenchMode.KERNEL,
+            consts.BenchMode.CUDAGRAPH,
+        ):
+            deselected.append(item)
+            continue
+        if Config.user_desired_dtypes:
             from baseline import moe_permute
 
-            suite = item.callspec.params["suite"]
-            binding = moe_permute.benchmark_bindings(
-                suite,
-                item.callspec.params["reuse"],
-                config.getoption("--moe-model-config"),
-            )[0]
-            if not set(moe_permute.dtypes_for(binding)).intersection(
-                Config.user_desired_dtypes
-            ):
+            config_path = config.getoption("--moe-model-config")
+            if name == "test_moe_unpermute_vllm032":
+                dtypes = [moe_permute.model_config(config_path)["dtype"]]
+            else:
+                params = item.callspec.params
+                binding = moe_permute.benchmark_bindings(
+                    params["suite"], params["reuse"], config_path
+                )[0]
+                dtypes = moe_permute.dtypes_for(binding)
+            if not set(dtypes).intersection(Config.user_desired_dtypes):
                 deselected.append(item)
     if deselected:
         config.hook.pytest_deselected(items=deselected)

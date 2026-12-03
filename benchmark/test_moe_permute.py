@@ -33,7 +33,7 @@ from benchmark.conftest import (
 from benchmark.consts import (
     BenchLevel,
     _chip_matches,
-    chip_scaling_factor,
+    collector_relative_scaling_factor,
     lookup_base_record_ex,
 )
 from benchmark.utils import TIMED_CALLS, TIMING_PROTOCOL, WARMUP_CALLS, event_samples
@@ -259,28 +259,9 @@ def _equivalent_baseline(binding, dtype, data, details):
         raise ValueError(
             f"MoE baseline has no exact hardware factor for {target or details['gpu']}"
         )
-    factor = chip_scaling_factor(chip, record.get("bottle_neck_unit"), dtype)
-    if not _positive_finite(factor):
-        raise ValueError("MoE hardware factor must be present, positive and finite")
-    # optest can combine H100 latency records with a table normalized to H800.
-    # (target / table reference) / (collector / table reference) = target / collector.
-    if reference_chip != scaling_reference:
-        collector = next(
-            (
-                c
-                for c in factors["chips"]
-                if c.get("vendor") == "nvidia" and c.get("chip") == reference_chip
-            ),
-            {},
-        )
-        collector_factor = chip_scaling_factor(
-            collector, record["bottle_neck_unit"], dtype
-        )
-        if not _positive_finite(collector_factor):
-            raise ValueError(
-                f"Missing valid {reference_chip} hardware factor for {record['bottle_neck_unit']} and {dtype}"
-            )
-        factor /= collector_factor
+    factor = collector_relative_scaling_factor(
+        factors, chip, reference_chip, record.get("bottle_neck_unit"), dtype
+    )
     details.update(
         performance_reference=f"{reference_chip} baseline",
         comparison_source=f"{reference_chip} hardware-normalized",

@@ -19,9 +19,9 @@ _CALL_PASSED = pytest.StashKey[bool]()
 
 
 @lru_cache(maxsize=32)
-def _requires_mamba_mixer2(expression, keyword=False):
-    """Only narrow collection when every matching branch requires Mamba2."""
-    if "mamba_mixer2" not in expression.lower():
+def _requires_operator(expression, operator, keyword=False):
+    """Only narrow collection when every matching branch requires the selected operator."""
+    if operator not in expression.lower():
         return False
     try:
         selector = ast.parse(expression.strip(), mode="eval").body
@@ -31,8 +31,8 @@ def _requires_mamba_mixer2(expression, keyword=False):
     def requires(node, positive=True):
         if isinstance(node, ast.Name):
             if keyword:
-                return positive and "mamba_mixer2" in node.id.lower()
-            return positive and node.id == "mamba_mixer2"
+                return positive and operator in node.id.lower()
+            return positive and node.id == operator
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return requires(node.operand, not positive)
         if isinstance(node, ast.BoolOp):
@@ -48,14 +48,17 @@ def pytest_ignore_collect(collection_path, config):
     # Import-time skips in unrelated modules precede pytest's -m/-k filtering.
     if not collection_path.is_file() or collection_path.suffix != ".py":
         return None
-    if config.option.markexpr.strip() == "moe_permute":
+    marker = config.option.markexpr.strip()
+    if marker == "moe_permute":
         if collection_path.name not in ("__init__.py", "test_moe_permute.py"):
             return True
-    elif _requires_mamba_mixer2(config.option.markexpr) or _requires_mamba_mixer2(
-        config.option.keyword, keyword=True
-    ):
-        if collection_path.name not in ("__init__.py", "test_mamba_mixer2.py"):
-            return True
+    else:
+        for operator in ("moe_unpermute", "mamba_mixer2"):
+            if _requires_operator(marker, operator) or _requires_operator(
+                config.option.keyword, operator, keyword=True
+            ):
+                if collection_path.name not in ("__init__.py", f"test_{operator}.py"):
+                    return True
     return None
 
 
@@ -126,6 +129,26 @@ def require_mamba_mixer2_accelerator():
 
     if gems.device == "cpu" or not gems.runtime.torch_device_fn.is_available():
         pytest.fail("mamba_mixer2 requires an available accelerator", pytrace=False)
+
+
+@pytest.fixture(scope="module")
+def require_moe_unpermute_accelerator():
+    import flaggems_vllm as gems
+
+    if gems.vendor_name not in (
+        "nvidia",
+        "mthreads",
+        "hygon",
+        "thead",
+        "metax",
+        "ascend",
+    ):
+        pytest.skip(f"moe_unpermute does not support {gems.vendor_name}")
+    if gems.device == "cpu" or not gems.runtime.torch_device_fn.is_available():
+        pytest.fail(
+            f"moe_unpermute requires an available {gems.vendor_name} accelerator",
+            pytrace=False,
+        )
 
 
 def _cleanup_tle():
