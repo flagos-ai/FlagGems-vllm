@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 K = tl.constexpr(2048)
 BINS = tl.constexpr(256)
 _HAS_TLE_SCAN = tl.constexpr(tle is not None and hasattr(tle, "cumsum"))
+_HAS_TLE_LOCAL = tl.constexpr(tle is not None and hasattr(tle, "gpu"))
 
 
 @triton.jit
@@ -76,6 +77,38 @@ def _refine(keys, live, rank):
 
 
 @triton.jit
+def _refine_compact(keys, band, rank, size, CAP: tl.constexpr):
+    position = tl.where(band, tl.cumsum(band.to(tl.int32), 0) - 1, 0)
+    scratch = tle.gpu.alloc((CAP,), tl.uint32, nv_mma_shared_layout=False)
+    tl.store(tle.gpu.local_ptr(scratch, (position,)), keys, band)
+    slot = tl.arange(0, CAP)
+    compact = tl.load(tle.gpu.local_ptr(scratch, (slot,)), slot < size, other=0)
+    ordered = tl.sort(compact, descending=True)
+    cutoff = tl.max(tl.where(slot == rank - 1, ordered, 0), 0)
+    greater = tl.sum(((slot < size) & (compact > cutoff)).to(tl.int32), 0)
+    return cutoff, rank - greater
+
+
+@triton.jit
+def _private_coarse_hist(key, valid, lanes, COPIES: tl.constexpr):
+    # Padding separates a hot digit's private counters across shared banks.
+    slots: tl.constexpr = 512 * COPIES
+    scratch = tle.gpu.alloc(
+        (slots,),
+        tl.int32,
+        init_value=tl.full((slots,), 0, tl.int32),
+        nv_mma_shared_layout=False,
+    )
+    at = key + (lanes & (COPIES - 1)) * 257
+    ptr = tle.gpu.local_ptr(scratch, (at,))
+    tl.atomic_add(ptr, 1, valid, sem="relaxed", scope="cta")
+    lane = tl.arange(0, 256 * COPIES)
+    src = lane + lane // 256
+    counts = tl.load(tle.gpu.local_ptr(scratch, (src,)))
+    return tl.sum(tl.reshape(counts, (COPIES, 256)), 0)
+
+
+@triton.jit
 def _short(
     S,
     L,
@@ -106,15 +139,24 @@ def _short(
                 use &= ids != drop_id
         else:
             digit = _coarse(keys)
-            hist = _masked_histogram(digit, valid, BINS)
+            if _HAS_TLE_LOCAL:
+                hist = _private_coarse_hist(digit, valid, ids, 4)
+            else:
+                hist = _masked_histogram(digit, valid, BINS)
             bucket, rank, size = _next(hist, K)
             band = valid & (digit == bucket)
             above = valid & (digit > bucket)
             if rank != size:
-                key, rank = _refine(keys, band, rank)
+                if _HAS_TLE_LOCAL and size <= BINS:
+                    key, rank = _refine_compact(keys, band, rank, size, BINS)
+                else:
+                    key, rank = _refine(keys, band, rank)
                 eq = band & (keys == key)
-                eq_rank = tl.cumsum(eq.to(tl.int32), 0)
-                band &= (keys > key) | (eq & (eq_rank <= rank))
+                if _HAS_TLE_LOCAL and tl.sum(eq.to(tl.int32), 0) <= rank:
+                    band &= keys >= key
+                else:
+                    eq_rank = tl.cumsum(eq.to(tl.int32), 0)
+                    band &= (keys > key) | (eq & (eq_rank <= rank))
             use = above | band
         dest = tl.cumsum(use.to(tl.int32), 0) - 1
         tl.store(o + dest, ids, use)
@@ -277,6 +319,7 @@ def _tile_hist_projection(
     TILES: tl.constexpr,
     TILE: tl.constexpr,
     PROJECT: tl.constexpr,
+    INLINE_PROJECTION: tl.constexpr,
 ):
     tile = tl.program_id(0)
     row = tl.program_id(1)
@@ -284,13 +327,15 @@ def _tile_hist_projection(
     start = tile * TILE
     if (length > K) & (start < length):
         source = S + row.to(tl.int64) * STRIDE
-        if PROJECT:
+        if INLINE_PROJECTION:
+            shift, base = _project_sample(source, length)
+        elif PROJECT:
             shift = tl.load(M + row * 7 + 5)
             base = tl.load(M + row * 7 + 6).to(tl.uint32, bitcast=True)
         else:
             shift = tl.full((), -1, tl.int32)
             base = tl.full((), 0, tl.uint32)
-        if not PROJECT and tile == 0:
+        if (INLINE_PROJECTION or not PROJECT) and tile == 0:
             tl.store(M + row * 7 + 5, shift)
             tl.store(M + row * 7 + 6, base.to(tl.int32, bitcast=True))
         i = start + tl.arange(0, TILE)
@@ -581,7 +626,10 @@ def _launch_ordered(scores, lengths, out, *, tile, workspace, band=4096):
     stride = scores.stride(0)
     shape = (width, stride, out.stride(0))
     hist, meta, parts, candidates = workspace
-    _plan_projection[(rows,)](scores, lengths, meta, width, stride, num_warps=1)
+    # Replicating the short sample replaces a launch on small grids.
+    inline_projection = rows <= 32
+    if not inline_projection:
+        _plan_projection[(rows,)](scores, lengths, meta, width, stride, num_warps=1)
     _tile_hist_projection[grid](
         scores,
         lengths,
@@ -592,6 +640,7 @@ def _launch_ordered(scores, lengths, out, *, tile, workspace, band=4096):
         tiles,
         tile,
         True,
+        inline_projection,
         num_warps=4,
     )
     _choose[(rows,)](
