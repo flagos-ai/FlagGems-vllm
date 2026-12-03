@@ -200,7 +200,6 @@ def _thead_environment():
         torch=torch.__version__,
         torch_distribution=importlib.metadata.version("torch"),
         triton=triton.__version__,
-        flagtree=importlib.metadata.version("flagtree"),
         backend="thead",
         event_api=f"{device_fn.__name__}.Event",
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
