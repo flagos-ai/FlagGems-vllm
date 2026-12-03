@@ -649,17 +649,31 @@ def _reference_swiglu_moe(
     return out
 
 
+def _expert_routes(ids, num_experts):
+    if flaggems_vllm.vendor_name == "nvidia":
+        # One host read of the histogram serves all experts. torch.where per
+        # expert otherwise synchronizes hundreds of times per test case.
+        flat = ids.reshape(-1).long()
+        counts = torch.bincount(flat, minlength=num_experts).tolist()
+        order = flat.argsort(stable=True)
+        for expert, routes in enumerate(order.split(counts)):
+            if routes.numel():
+                yield expert, routes // ids.shape[1], routes % ids.shape[1]
+    else:
+        for expert in range(num_experts):
+            tokens, slots = torch.where(ids == expert)
+            if tokens.numel():
+                yield expert, tokens, slots
+
+
 def _reference_w8a16_grouped(
     hs, w1_ref, w2_ref, tw, ti, apply_router_weight_on_input=False
 ):
     """FP32 MoE reference with one weight conversion per active expert."""
     ref = torch.zeros_like(hs, dtype=torch.float32)
-    for expert in range(w1_ref.shape[0]):
-        tokens, slots = torch.where(ti == expert)
+    for expert, tokens, slots in _expert_routes(ti, w1_ref.shape[0]):
         if flaggems_vllm.vendor_name == "mthreads":
             tokens = tokens.contiguous()
-        if tokens.numel() == 0:
-            continue
         route_input = hs[tokens].float()
         route_weight = tw[tokens, slots, None].float()
         route_input = (
@@ -1998,6 +2012,12 @@ def _cases(
 _W4A16_CASES = _cases("int4", FULL_CONFIGS, with_router_weight_on_input=True) + _cases(
     "mxfp4", FULL_CONFIGS, marks=_MTHREADS_NO_MXFP4
 )
+if flaggems_vllm.vendor_name == "nvidia":
+    # Keep both router-weight modes next to the cases using the same bank.
+    _W4A16_CASES.sort(
+        key=lambda case: (case.values[0], str(case.values[2]), case.values[1][1:4])
+    )
+
 _W4A16_CASES += _cases(
     "int4",
     [(32, 8, 128, 256, 2), (2, 8, 128, 256, 2)],
@@ -2043,6 +2063,34 @@ _W8A16_CASES += [
 ]
 
 
+def _nvidia_w4_projection(experts, out_dim, in_dim, precision, dtype, device):
+    """Sample the stored W4 representation and independently decode its BF16/FP16 oracle."""
+    packed = torch.randint(
+        256, (experts, out_dim, in_dim // 2), device=device, dtype=torch.uint8
+    )
+    mxfp4 = precision == "mxfp4"
+    group_size = MXFP4_GROUP_SIZE if mxfp4 else GROUP_SIZE
+    exponents = torch.randint(
+        121,
+        124,
+        (experts, out_dim, in_dim // group_size),
+        device=device,
+        dtype=torch.uint8,
+    )
+    scale_values = torch.exp2(exponents.float() - 127).to(dtype)
+    scales = exponents.view(_MXFP4_SCALE_DTYPE) if mxfp4 else scale_values
+    levels = (_E2M1_POS + [-v for v in _E2M1_POS]) if mxfp4 else range(-8, 8)
+    levels = torch.tensor(list(levels), device=device, dtype=dtype)
+    byte = torch.arange(256, device=device)
+    pairs = torch.stack((levels[byte & 15], levels[byte >> 4]), dim=1)
+    ref = torch.empty((experts, out_dim, in_dim), device=device, dtype=dtype)
+    # An int64 lookup index for an entire production-sized bank exceeds H800 memory.
+    for e in range(experts):
+        decoded = pairs[packed[e].long()].view(out_dim, -1, group_size)
+        ref[e].copy_((decoded * scale_values[e, :, :, None]).view(out_dim, in_dim))
+    return packed, ref, scales
+
+
 @pytest.fixture(scope="module")
 def w4_test_weights():
     """Reuse immutable weight banks across token counts for the H800 shape sweep."""
@@ -2061,7 +2109,7 @@ def test_fused_marlin_moe_w4a16(
         _make_inputs_w4a16_int4 if precision == "int4" else _make_inputs_w4a16_mxfp4
     )
     device = flaggems_vllm.device
-    if flaggems_vllm.vendor_name == "nvidia":
+    if flaggems_vllm.vendor_name == "nvidia" and config[2] >= 4096:
         tokens, experts, hidden, intermediate, topk = config
         key = (
             precision,
@@ -2073,8 +2121,12 @@ def test_fused_marlin_moe_w4a16(
         )
         if key not in w4_test_weights:
             w4_test_weights.clear()
-            _, w1, w2, r1, r2, _, _, s1, s2 = make_inputs(
-                1, experts, hidden, intermediate, topk, dtype, device
+            torch.manual_seed(0)
+            w1, r1, s1 = _nvidia_w4_projection(
+                experts, intermediate * 2, hidden, precision, dtype, device
+            )
+            w2, r2, s2 = _nvidia_w4_projection(
+                experts, hidden, intermediate, precision, dtype, device
             )
             w4_test_weights[key] = w1, w2, r1, r2, s1, s2
         w1, w2, r1, r2, s1, s2 = w4_test_weights[key]
