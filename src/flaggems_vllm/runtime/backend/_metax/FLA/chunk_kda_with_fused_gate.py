@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MetaX KDA prefill with FP32 token recurrence for wide-key precision.
-
-K=256 without q/k normalization can amplify chunk intermediate FP16 error.
-This path retains FP32 state and residuals; it writes an independent output
-buffer so stage tuning never consumes an overwritten value input.
-"""
+"""MetaX KDA prefill with FP32 recurrence for wide keys and short sequences."""
 
 import logging
 
@@ -36,6 +31,47 @@ logger = logging.getLogger(__name__)
 
 
 @libentry()
+@triton.jit
+def _ckfg_prepare_packed_metax(
+    Q,
+    Kptr,
+    G,
+    A,
+    Bias,
+    QN,
+    KN,
+    Decay,
+    N,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+    ROWS: tl.constexpr,
+    NORM: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    col = tl.arange(0, BK)
+    offsets = row[:, None] * K + col[None, :]
+    mask = (row[:, None] < N) & (col[None, :] < K)
+    if NORM:
+        q = tl.load(Q + offsets, mask, other=0).to(tl.float32)
+        k = tl.load(Kptr + offsets, mask, other=0).to(tl.float32)
+        q = q * tl.rsqrt(tl.sum(q * q, 1) + 1e-6)[:, None]
+        k = k * tl.rsqrt(tl.sum(k * k, 1) + 1e-6)[:, None]
+        tl.store(QN + offsets, q, mask)
+        tl.store(KN + offsets, k, mask)
+    head = row % H
+    a = -tl.exp(tl.load(A + head).to(tl.float32))
+    raw = tl.load(G + offsets, mask, other=0).to(tl.float32)
+    if HAS_BIAS:
+        raw += tl.load(Bias + head[:, None] * K + col[None, :], mask, other=0).to(
+            tl.float32
+        )
+    soft = tl.where(raw > 20, raw, tl.log(1 + tl.exp(raw)))
+    tl.store(Decay + offsets, tl.exp(a[:, None] * soft), mask)
+
+
+@libentry()
 @triton.heuristics(
     {
         "VARLEN": lambda a: a["CU"] is not None,
@@ -46,7 +82,7 @@ logger = logging.getLogger(__name__)
 )
 @libtuner(
     configs=runtime.get_tuned_config("ckfg_recurrent_metax"),
-    key=["H", "K", "V"],
+    key=["H", "K", "V", "PREPARED_DECAY"],
     use_cuda_graph=False,
     do_bench=_stage_bench,
 )
@@ -74,6 +110,7 @@ def _ckfg_recurrent_metax(
     INITIAL: tl.constexpr,
     FINAL: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    PREPARED_DECAY: tl.constexpr = False,
 ):
     tile, nh = (tl.program_id(0), tl.program_id(1))
     seq, head = (nh // H, nh % H)
@@ -93,17 +130,21 @@ def _ckfg_recurrent_metax(
             (rv[:, None] < V) & (rk[None, :] < K),
             other=0,
         ).to(tl.float32)
-    a = -tl.exp(tl.load(A + head).to(tl.float32))
-    bias = tl.full((BK,), 0, tl.float32)
-    if HAS_BIAS:
-        bias = tl.load(Bias + head * K + rk, rk < K, other=0).to(tl.float32)
+    if not PREPARED_DECAY:
+        a = -tl.exp(tl.load(A + head).to(tl.float32))
+        bias = tl.full((BK,), 0, tl.float32)
+        if HAS_BIAS:
+            bias = tl.load(Bias + head * K + rk, rk < K, other=0).to(tl.float32)
     for pos in range(length):
         offset = (bos + pos) * H + head
         q = tl.load(Q + offset * K + rk, rk < K, other=0).to(tl.float32)
         k = tl.load(Kptr + offset * K + rk, rk < K, other=0).to(tl.float32)
-        raw = tl.load(G + offset * K + rk, rk < K, other=0).to(tl.float32) + bias
-        soft = tl.where(raw > 20, raw, tl.log(1 + tl.exp(raw)))
-        state = state * tl.exp(a * soft)[None, :]
+        gate = tl.load(G + offset * K + rk, rk < K, other=0).to(tl.float32)
+        if not PREPARED_DECAY:
+            raw = gate + bias
+            soft = tl.where(raw > 20, raw, tl.log(1 + tl.exp(raw)))
+            gate = tl.exp(a * soft)
+        state = state * gate[None, :]
         v = tl.load(Vptr + offset * V + rv, rv < V, other=0).to(tl.float32)
         beta = tl.load(Beta + offset).to(tl.float32)
         residual = (v - tl.sum(state * k[None, :], 1)) * beta
@@ -159,15 +200,48 @@ def chunk_kda_with_fused_gate(
             else:
                 copy_to(contiguous_copy(state, dtype=torch.float32), final)
         return (v, final)
-    if use_qk_l2norm_in_kernel:
-        qn, kn = (torch.empty_like(q), torch.empty_like(k))
+    # Each sequence runs independently. Bound both the mean length and the
+    # longest possible serial loop without copying offsets to the host.
+    small_state = max(dk, dv) <= 128
+    short_packed = (
+        cu_seqlens is not None and t <= 4 * _CHUNK * min(n, 4) and small_state
+    )
+    qn, kn = (
+        (torch.empty_like(q), torch.empty_like(k))
+        if use_qk_l2norm_in_kernel
+        else (q, k)
+    )
+    if short_packed:
+        decay = torch.empty_like(raw_g, dtype=torch.float32)
+        _ckfg_prepare_packed_metax[(triton.cdiv(b * t * h, 32),)](
+            q,
+            k,
+            raw_g,
+            a,
+            bias,
+            qn,
+            kn,
+            decay,
+            b * t * h,
+            h,
+            dk,
+            triton.next_power_of_2(dk),
+            32,
+            use_qk_l2norm_in_kernel,
+            bias is not None,
+            num_warps=4,
+            num_stages=1,
+        )
+        raw_g = decay
+    elif use_qk_l2norm_in_kernel:
         for x, y in ((q, qn), (k, kn)):
             _norm_kernel[lambda meta: (triton.cdiv(b * t * h, meta["ROWS"]),)](
                 x, y, b * t * h, dk, triton.next_power_of_2(dk)
             )
-        q, k = (qn, kn)
+    q, k = qn, kn
     cu = contiguous_copy(cu_seqlens) if cu_seqlens is not None else None
-    if dk == 256:
+    short_dense = cu is None and t <= _CHUNK and small_state
+    if dk == 256 or short_dense or short_packed:
         precise = torch.empty_like(v)
         _ckfg_recurrent_metax[lambda meta: (triton.cdiv(dv, meta["BV"]), n * h)](
             Q=q,
@@ -187,6 +261,7 @@ def chunk_kda_with_fused_gate(
             K=dk,
             V=dv,
             BK=triton.next_power_of_2(dk),
+            PREPARED_DECAY=short_packed,
         )
         copy_to(precise, v)
         return (v, final)

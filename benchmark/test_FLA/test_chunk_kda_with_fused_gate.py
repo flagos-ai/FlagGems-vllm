@@ -79,6 +79,15 @@ def _latency(fn, args, kwargs, original):
 
 
 def _resolve_native():
+    if flaggems_vllm.vendor_name == "metax":
+        # vLLM moved its fused-gate entry into third_party in newer releases.
+        from baseline import native_api
+
+        native, _ = native_api.chunk_kda()
+        if native is None:
+            raise ImportError("No installed vLLM FLA chunk_kda_with_fused_gate entry")
+        return native
+
     from vllm.model_executor.layers.fla.ops.kda import (
         chunk_kda_with_fused_gate as native,
     )
