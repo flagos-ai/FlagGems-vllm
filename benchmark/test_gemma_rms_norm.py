@@ -28,10 +28,20 @@ from benchmark.base import Benchmark  # noqa: E402
 
 vendor = flaggems_vllm.vendor_name
 try:
-    if vendor == "nvidia" or vendor == "thead":
+    if vendor == "nvidia":
 
         os.environ["FLASHINFER_DISABLE_VERSION_CHECK"] = "1"
         from flashinfer.norm import gemma_rmsnorm as baseline_op
+
+    elif vendor == "thead":
+
+        os.environ["FLASHINFER_DISABLE_VERSION_CHECK"] = "1"
+        from flashinfer.norm import get_norm_module
+
+        def baseline_op(x, w, eps=1e-5):
+            out = torch.empty_like(x)
+            get_norm_module().gemma_rmsnorm(out, x, w, eps, False)
+            return out
 
     elif vendor == "hygon":
 
