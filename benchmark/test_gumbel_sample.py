@@ -14,12 +14,11 @@ import torch
 import triton
 
 import flaggems_vllm
+from baseline import gumbel_sample as provider
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import base, conftest
-from . import gumbel_workload as workload
 from .gumbel_baseline import normalize_case
-from .gumbel_reference import load_reference
 
 pytestmark = pytest.mark.gumbel_sample
 _DETAIL = None
@@ -46,7 +45,7 @@ def reference():
     try:
         if os.environ.get("GUMBEL_BENCH_DISABLE_NATIVE"):
             raise RuntimeError(os.environ["GUMBEL_BENCH_DISABLE_NATIVE"])
-        op, version = load_reference()
+        op, version = provider.load_reference()
         parameters = inspect.signature(op).parameters
         if "is_drafting" in parameters and tuple(parameters)[6] != "is_drafting":
             raise ValueError("is_drafting must be the seventh input")
@@ -75,7 +74,7 @@ def reference():
 
 
 def versioned_grid():
-    cases = workload.grid()
+    cases = provider.grid()
     op, version, _ = reference()
     if op is None:
         return cases
@@ -95,6 +94,43 @@ def versioned_grid():
                 }
             )
     return cases
+
+
+@lru_cache(maxsize=None)
+def categorical_probe(op, device):
+    """Outside timing once per callable/device; reject constant/uniform outputs."""
+    n, temperature = 2048, 0.8
+    args = (
+        torch.tensor(
+            [[0.0, temperature * math.log(3)]], dtype=torch.float32, device=device
+        ).expand(n, 2),
+        torch.zeros(n, dtype=torch.int32, device=device),
+        torch.tensor([temperature], dtype=torch.float32, device=device),
+        torch.tensor([provider.SEED], dtype=torch.int64, device=device),
+        torch.arange(n, dtype=torch.int64, device=device),
+        True,
+    )
+    state = provider.InputState(args[:5])
+    output = op(*args)
+    if (
+        not isinstance(output, torch.Tensor)
+        or output.dtype != torch.int64
+        or output.shape != (n,)
+        or output.device != args[0].device
+    ):
+        raise AssertionError("categorical probe metadata differs")
+    tokens = output.cpu().tolist()
+    state.check()
+    fraction = tokens.count(1) / n
+    # >7 binomial standard deviations at p=.75; fixed before device execution.
+    if any(token not in (0, 1) for token in tokens) or not 0.68 <= fraction <= 0.82:
+        raise AssertionError(f"categorical probe failed: token1 fraction={fraction}")
+    return {
+        "samples": n,
+        "token1_fraction": fraction,
+        "expected_probability": 0.75,
+        "accepted_interval": [0.68, 0.82],
+    }
 
 
 def _chip_name():
@@ -133,11 +169,11 @@ class GumbelSampleBenchmark(base.Benchmark):
 
     def __init__(self, binding, request):
         super().__init__(
-            op_name=workload.OP_NAME,
+            op_name=provider.OP_NAME,
             torch_op=None,
             gems_op=flaggems_vllm.gumbel_sample,
-            dtypes=workload.DTYPES,
-            is_inplace=workload.IS_INPLACE,
+            dtypes=provider.DTYPES,
+            is_inplace=provider.IS_INPLACE,
         )
         self.binding, self.request = binding, request
 
@@ -146,14 +182,19 @@ class GumbelSampleBenchmark(base.Benchmark):
             lambda: op(*args, **kwargs), warmup=25, rep=100, return_mode="median"
         )
 
-    def _measure(self, op, args, kwargs):
-        latency_ms = self.get_latency(op, *args, **kwargs)
+    def _measure(self, op, fixture, args=None, qualifications=None, **policy):
+        args = fixture.args if args is None else args
+        qualifications = {} if qualifications is None else qualifications
+        qualifications["pre_timing"] = fixture.qualify(op, args, **policy)
+        latency_ms = self.get_latency(op, *args, **fixture.kwargs)
         if not math.isfinite(latency_ms) or latency_ms <= 0:
             raise ValueError(f"invalid gumbel latency: {latency_ms!r}")
+        fixture.check_state()  # Check timed writes before qualification resets.
+        qualifications["post_timing"] = fixture.qualify(op, args, **policy)
         return {
             "median_us": latency_ms * 1000,
             "latency_ms": latency_ms,
-            "timing_protocol": workload.TIMING_PROTOCOL,
+            "timing_protocol": provider.TIMING_PROTOCOL,
         }
 
     def run(self):
@@ -164,12 +205,9 @@ class GumbelSampleBenchmark(base.Benchmark):
         if requested and requested != [torch.float32]:
             raise ValueError("gumbel performance coverage is FP32 only")
         self.set_dtypes(requested)
-        fixture = workload.Case(binding, flaggems_vllm.device)
-        fixture.qualify(self.gems_op, fixture.args)
-        candidate = self._measure(self.gems_op, fixture.args, fixture.kwargs)
-        fixture.check_state()  # Check timed writes before qualification resets.
-        fixture.qualify(self.gems_op, fixture.args)
-        cfg = workload.config(binding, torch.float32)
+        fixture = provider.Case(binding, flaggems_vllm.device)
+        candidate = self._measure(self.gems_op, fixture)
+        cfg = provider.config(binding, torch.float32)
         native, version, native_reason = reference()
         self.torch_op = native
         identity = {
@@ -182,23 +220,27 @@ class GumbelSampleBenchmark(base.Benchmark):
                 else "installed_vllm"
             ),
         }
-        metric = {
-            "shape_detail": workload.key_shape(binding),
-            "latency": candidate["latency_ms"],
-            "latency_base": None,
-            "speedup": None,
-            "timing_protocol": workload.TIMING_PROTOCOL,
-            "workload_config": cfg,
+        common = {
+            "timing_protocol": provider.TIMING_PROTOCOL,
             "native_identity": identity,
             "baseline_kind": "unavailable",
             "native_baseline_skip_reason": native_reason,
         }
+        metric = {
+            **common,
+            "shape_detail": provider.key_shape(binding),
+            "latency": candidate["latency_ms"],
+            "latency_base": None,
+            "speedup": None,
+            "workload_config": cfg,
+        }
         row = {
+            **common,
             "vendor": flaggems_vllm.vendor_name,
             "device": str(flaggems_vllm.device),
             "chip": _chip_name(),
             "shape": binding["shape"],
-            "case_key": workload.key_shape(binding),
+            "case_key": provider.key_shape(binding),
             "dtype": "float32",
             "stride": fixture.args[0].stride(),
             "temperature": binding["temperature"],
@@ -206,11 +248,7 @@ class GumbelSampleBenchmark(base.Benchmark):
             "graph": False,
             "scope": cfg["timing"]["scope"],
             "rng": cfg["rng"],
-            "timing_protocol": workload.TIMING_PROTOCOL,
             "candidate": candidate,
-            "native_identity": identity,
-            "baseline_kind": "unavailable",
-            "native_baseline_skip_reason": native_reason,
             "native_ratio": None,
         }
         if conftest.Config.base_data is not None:
@@ -223,20 +261,21 @@ class GumbelSampleBenchmark(base.Benchmark):
                 row["vendor"],
                 row["chip"],
                 base_data_source=request.config.getoption("--base-data"),
-                timing_protocol=workload.TIMING_PROTOCOL,
+                timing_protocol=provider.TIMING_PROTOCOL,
             )
             metric.update(comparison)
             row.update(comparison)
         if native is not None:
+            qualifications = {}
             try:
                 # Separate allocations give both implementations identical initial
                 # cache contents; neither side can inherit the other's writes.
-                native_fixture = workload.Case(binding, flaggems_vllm.device)
+                native_fixture = provider.Case(binding, flaggems_vllm.device)
                 legacy = "is_drafting" not in inspect.signature(native).parameters
                 native_args = native_fixture.args[:6] if legacy else native_fixture.args
                 different_rng = legacy and binding["temperature"] != 0
                 probe = (
-                    workload.categorical_probe(native, native_fixture.device)
+                    categorical_probe(native, native_fixture.device)
                     if different_rng
                     else None
                 )
@@ -245,17 +284,8 @@ class GumbelSampleBenchmark(base.Benchmark):
                     "allow_accuracy_warning": flaggems_vllm.vendor_name == "ascend"
                     and not legacy,
                 }
-                qualifications = {}
-                qualifications["pre_timing"] = native_fixture.qualify(
-                    native, native_args, **policy
-                )
-                metric["native_qualification"] = row["native_qualification"] = (
-                    qualifications
-                )
-                native_time = self._measure(native, native_args, native_fixture.kwargs)
-                native_fixture.check_state()
-                qualifications["post_timing"] = native_fixture.qualify(
-                    native, native_args, **policy
+                native_time = self._measure(
+                    native, native_fixture, native_args, qualifications, **policy
                 )
                 warning = any(
                     item["status"] == "accuracy_warning"
@@ -291,6 +321,10 @@ class GumbelSampleBenchmark(base.Benchmark):
                     native_qualification=qualification,
                 )
             except Exception as exc:
+                if qualifications:
+                    metric["native_qualification"] = row["native_qualification"] = (
+                        qualifications
+                    )
                 native_reason = f"native qualification/execution failed: {type(exc).__name__}: {exc}"
                 metric.update(
                     error_msg=native_reason, native_baseline_skip_reason=native_reason
@@ -309,6 +343,6 @@ class GumbelSampleBenchmark(base.Benchmark):
             assert metric["speedup"] >= 0.9, row
 
 
-@pytest.mark.parametrize("binding", versioned_grid(), ids=workload.key_shape)
+@pytest.mark.parametrize("binding", versioned_grid(), ids=provider.key_shape)
 def test_gumbel_sample_benchmark(binding, request):
     GumbelSampleBenchmark(binding, request).run()
