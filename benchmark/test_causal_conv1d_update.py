@@ -243,6 +243,7 @@ def _update_input_fn(shape, dtype, device):
     yield _update_inputs(batch, seqlen, dim, dtype, device)
 
 
+@pytest.mark.causal_conv1d_update
 def test_causal_conv1d_update_perf():
     # Prefer the AscendC kernel, then vllm-ascend's own API, then the local
     # batched F.conv1d reference.
