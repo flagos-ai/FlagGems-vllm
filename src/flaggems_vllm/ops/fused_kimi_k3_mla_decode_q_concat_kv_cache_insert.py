@@ -121,7 +121,7 @@ def _decode_kernel(
             _write_pe(pe, dst + 512, POS, TABLE, token * POS_STRIDE, ROPE)
 
 
-if _CACHE_LAUNCH:
+if _CACHE_LAUNCH or runtime.device.vendor_name == "thead":
 
     @libentry()
     @libtuner(
@@ -332,6 +332,34 @@ def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
                 tensors = (*tensors, position_ids, cos_sin_cache)
             if _try_launch(tensors, cache_block_size, rope):
                 return
+    _decode_checked(
+        ql_nope,
+        q_pe,
+        kv_c_normed,
+        k_pe,
+        mqa_q,
+        k_cache,
+        slot_mapping,
+        cache_block_size,
+        position_ids,
+        cos_sin_cache,
+        _launch,
+    )
+
+
+def _decode_checked(
+    ql_nope,
+    q_pe,
+    kv_c_normed,
+    k_pe,
+    mqa_q,
+    k_cache,
+    slot_mapping,
+    cache_block_size,
+    position_ids,
+    cos_sin_cache,
+    launch,
+):
     payloads = (ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache)
     if any(not isinstance(x, torch.Tensor) for x in (*payloads, slot_mapping)):
         raise TypeError("expected tensor inputs and outputs")
@@ -425,7 +453,7 @@ def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
         if _ASCEND and total > 65535:
             for base in range(0, total, 65535):
                 count = min(total - base, 65535)
-                _launch((count, 1, 1), pointers, (*scalars, base, True))
+                launch((count, 1, 1), pointers, (*scalars, base, True))
         # Four-head tiles amortize position loads once enough heads are active.
         elif (
             _CACHE_LAUNCH
@@ -436,16 +464,16 @@ def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
             and heads // 4 + 1 <= 65535
             and torch_device_fn.get_device_capability(device) == (9, 0)
         ):
-            _launch(
+            launch(
                 (batch, heads // 4 + 1, 1),
                 pointers,
                 scalars[:-1],
                 _decode_four_heads_kernel,
             )
         elif work_per_token > 65535:
-            _launch((total, 1, 1), pointers, (*scalars, 0, True))
+            launch((total, 1, 1), pointers, (*scalars, 0, True))
         else:
-            _launch((batch, work_per_token, 1), pointers, (*scalars, 0, False))
+            launch((batch, work_per_token, 1), pointers, (*scalars, 0, False))
 
 
 __all__ = ["fused_kimi_k3_mla_decode_q_concat_kv_cache_insert"]
