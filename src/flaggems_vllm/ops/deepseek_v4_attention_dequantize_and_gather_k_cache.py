@@ -87,7 +87,11 @@ def _as_cache_2d(k_cache: torch.Tensor) -> torch.Tensor:
     if k_cache.ndim == 2:
         return k_cache
     if k_cache.ndim == 3:
-        if k_cache.is_contiguous():
+        # A cache page may have trailing allocator padding. Its two inner
+        # dimensions can still be flattened without copying: the kernel already
+        # uses stride(0) to find each physical page. Keep the original fallback
+        # for layouts whose inner dimensions cannot form a no-copy view.
+        if k_cache.stride(2) == 1 and k_cache.stride(1) == k_cache.shape[2]:
             return k_cache.view(k_cache.shape[0], -1)
         return k_cache.contiguous().view(k_cache.shape[0], -1)
     raise ValueError(f"k_cache must be 2D or 3D, got shape={tuple(k_cache.shape)}")
@@ -283,6 +287,8 @@ def dequantize_and_gather_k_cache(
 
     n_quant_blocks = triton.cdiv(nope_dim, 64)
     assert nope_dim + rope_dim <= output_dim
+    if seq_lens.numel() == 0:
+        return
     k_cache_2d = _as_cache_2d(k_cache)
     token_data_size = nope_dim + rope_dim * 2
     num_reqs = seq_lens.shape[0]
