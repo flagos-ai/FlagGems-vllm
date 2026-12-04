@@ -59,69 +59,50 @@ class QsaCompressGroupsScenario:
         return sum(self.query_lens)
 
 
-def _model_scenario(rows, state_blocks):
+def _model_scenario(rows, num_requests, state_blocks=2587):
+    base, extra = divmod(rows, num_requests)
+    query_lens = tuple(
+        base + (1 if index < extra else 0) for index in range(num_requests)
+    )
     return QsaCompressGroupsScenario(
-        name=f"model_r{rows}_p{state_blocks}",
-        query_lens=(rows,),
-        history_lens=(0 if rows > 512 else 7,),
+        name=f"model_t{rows}_r{num_requests}",
+        query_lens=query_lens,
+        history_lens=(0,) * num_requests,
         state_blocks=state_blocks,
     )
 
 
-# Representative Qwen3.8-Flash-Next-FP8-p32768d1024 qsa_prepare shapes.
-# Query/history lengths are not present in that trace; these are representative
-# boundary values rather than measured model metadata.
+# Qwen3.8-Flash-Next-FP8-p32768d1024 shapes as (rows, requests). Per-request
+# query/history lengths are not specified, so rows is split evenly across
+# requests and history is set to zero.
+_MODEL_SHAPES = (
+    (16384, 8),
+    (162, 64),
+    (16384, 6),
+    (16384, 7),
+    (208, 64),
+    (231, 64),
+    (16384, 1),
+    (16384, 2),
+    (16384, 3),
+    (16384, 4),
+    (16384, 62),
+    (16384, 69),
+    (16384, 101),
+    (16384, 131),
+    (16384, 159),
+    (16384, 187),
+    (16384, 216),
+    (16384, 250),
+    (3263, 256),
+    (85, 63),
+)
+
 MODEL_SCENARIOS = tuple(
-    _model_scenario(rows, state_blocks)
-    for state_blocks, rows_per_pool in (
-        (2712, (1, 32, 128, 512, 902, 2370, 6177, 16384)),
-        (512, (512,)),
-    )
-    for rows in rows_per_pool
+    _model_scenario(rows, num_requests) for rows, num_requests in _MODEL_SHAPES
 )
 
-# vLLM 0.31.0 streaming, MIXED_BATCH, fresh, and tiled test layouts.
-VLLM_SCENARIOS = tuple(
-    [
-        QsaCompressGroupsScenario(
-            name=f"vllm_streaming_rope{int(use_rope)}",
-            query_lens=(7, 6),
-            history_lens=(2, 5),
-            state_blocks=2,
-            use_rope=use_rope,
-            head_dim=8,
-        )
-        for use_rope in (True, False)
-    ]
-    + [
-        QsaCompressGroupsScenario(
-            name=f"vllm_mixed_s{state_size}_rope{int(use_rope)}",
-            query_lens=(1, 1, 37),
-            history_lens=(260, 259, 138),
-            state_size=state_size,
-            state_blocks=3,
-            use_rope=use_rope,
-        )
-        for state_size in (4, 8)
-        for use_rope in (True, False)
-    ]
-    + [
-        QsaCompressGroupsScenario(
-            name="vllm_fresh",
-            query_lens=(37,),
-            history_lens=(0,),
-            state_blocks=1,
-        ),
-        QsaCompressGroupsScenario(
-            name="vllm_tiled",
-            query_lens=(4097,),
-            history_lens=(0,),
-            state_blocks=1,
-        ),
-    ]
-)
-
-SCENARIOS = MODEL_SCENARIOS + VLLM_SCENARIOS
+SCENARIOS = MODEL_SCENARIOS
 
 
 def make_inputs(scenario, dtype, device, seed=20261119):

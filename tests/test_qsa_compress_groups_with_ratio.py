@@ -125,7 +125,51 @@ VLLM_SCENARIOS = tuple(
     ]
 )
 
-SCENARIOS = MODEL_SCENARIOS + VLLM_SCENARIOS
+
+def _prod_scenario(rows, num_requests, state_blocks=2587):
+    base, extra = divmod(rows, num_requests)
+    query_lens = tuple(
+        base + (1 if index < extra else 0) for index in range(num_requests)
+    )
+    return QsaCompressGroupsScenario(
+        name=f"prod_t{rows}_r{num_requests}",
+        query_lens=query_lens,
+        history_lens=(0,) * num_requests,
+        state_blocks=state_blocks,
+    )
+
+
+# Qwen3.8-Flash-Next-FP8-p32768d1024 production shapes as (rows, requests).
+# Per-request query/history lengths are not specified, so rows is split evenly
+# across requests and history is set to zero.
+_PROD_SHAPES = (
+    (16384, 8),
+    (162, 64),
+    (16384, 6),
+    (16384, 7),
+    (208, 64),
+    (231, 64),
+    (16384, 1),
+    (16384, 2),
+    (16384, 3),
+    (16384, 4),
+    (16384, 62),
+    (16384, 69),
+    (16384, 101),
+    (16384, 131),
+    (16384, 159),
+    (16384, 187),
+    (16384, 216),
+    (16384, 250),
+    (3263, 256),
+    (85, 63),
+)
+
+PROD_SCENARIOS = tuple(
+    _prod_scenario(rows, num_requests) for rows, num_requests in _PROD_SHAPES
+)
+
+SCENARIOS = MODEL_SCENARIOS + VLLM_SCENARIOS + PROD_SCENARIOS
 
 
 def make_scenario_inputs(scenario, dtype, seed=20261119):
