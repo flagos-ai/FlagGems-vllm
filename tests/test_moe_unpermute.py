@@ -1023,7 +1023,7 @@ def _upstream_routing_cases():
         if tokens == 5000 and shape != (5000, 2048, 64, 2, 4):
             continue
         # Scratch belongs to permute. Compare both paths on the cheapest batch.
-        for scratch in ((False, True) if tokens == 1 else (False,)):
+        for scratch in (False, True) if tokens == 1 else (False,):
             mode = "scratch" if scratch else "allocate"
             yield pytest.param(
                 shape,
