@@ -1166,3 +1166,14 @@ chunk_kda_ho:
     bv: [16]
     warps: [1, 2]
     stages: [2, 3]
+
+fused_norm_rope_hygon:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+  - META: {}
+    num_warps: 2
+    num_stages: 1
+  - META: {}
+    num_warps: 4
+    num_stages: 1
