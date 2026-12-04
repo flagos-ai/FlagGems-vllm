@@ -18,9 +18,13 @@ import math
 
 import torch
 import triton
-import triton.experimental.tle as tle
 import triton.language as tl
 from triton.runtime import driver
+
+try:
+    import triton.experimental.tle as tle
+except ImportError:
+    tle = None
 
 
 @triton.jit
@@ -152,7 +156,6 @@ def _mega_gate_kernel(
         route_worker = block
         route_workers = workers
     for task in range(route_worker, tl.cdiv(tokens, ROUTE_ROWS), route_workers):
-        rows = task * ROUTE_ROWS + tl.arange(0, ROUTE_ROWS)
         _route_rows(
             workspace_ptr,
             bias_ptr,
@@ -162,7 +165,7 @@ def _mega_gate_kernel(
             IMAGE_LO,
             indices_ptr,
             weights_ptr,
-            rows,
+            task * ROUTE_ROWS,
             tokens,
             scale,
             HAS_BIAS,
@@ -251,7 +254,6 @@ def _mega_gate_pipelined_kernel(
             tle.dsa.ascend.sync_block_set("cube", "vector", 2)
             tle.dsa.ascend.sync_block_wait("cube", "vector", 2)
         for stripe in range(sub, BLOCK_M // ROUTE_ROWS, 2):
-            rows = tile * BLOCK_M + stripe * ROUTE_ROWS + tl.arange(0, ROUTE_ROWS)
             _route_rows(
                 workspace_ptr,
                 bias_ptr,
@@ -261,7 +263,7 @@ def _mega_gate_pipelined_kernel(
                 IMAGE_LO,
                 indices_ptr,
                 weights_ptr,
-                rows,
+                tile * BLOCK_M + stripe * ROUTE_ROWS,
                 tokens,
                 scale,
                 HAS_BIAS,
@@ -354,7 +356,7 @@ def _route_rows(
     IMAGE_LO: tl.constexpr,
     indices_ptr,
     weights_ptr,
-    rows,
+    row_start,
     tokens,
     scale,
     HAS_BIAS: tl.constexpr,
@@ -375,29 +377,33 @@ def _route_rows(
     ROUND_SPLIT_LOGITS: tl.constexpr = False,
 ):
     columns = tl.arange(0, PAD_EXPERTS)
-    logit_rows = rows
+    rows = row_start + tl.arange(0, ROWS)
+    logit_start = row_start
+    workspace_rows = tokens
     if TAIL_WINDOW:
-        # The last Cube tile reads a full contiguous window ending at T.
-        # Only its suffix belongs to this tile's output rows.
-        slack = tl.cdiv(tokens, TAIL_WINDOW) * TAIL_WINDOW - tokens
-        logit_rows = tl.where(
-            rows >= tokens // TAIL_WINDOW * TAIL_WINDOW,
-            tl.minimum(rows, tokens - 1) + slack,
-            rows,
+        # The last projection is right-aligned in its workspace tile.
+        workspace_rows = tl.cdiv(tokens, TAIL_WINDOW) * TAIL_WINDOW
+        logit_start += tl.where(
+            row_start >= tokens // TAIL_WINDOW * TAIL_WINDOW, workspace_rows - tokens, 0
         )
-    logits_ptr = workspace_ptr + logit_rows[:, None] * LOGIT_STRIDE + columns[None, :]
-    if PAD_EXPERTS == EXPERTS:
-        logits = tl.load(logits_ptr)
-    else:
-        logits = tl.load(logits_ptr, columns[None, :] < EXPERTS, other=-float("inf"))
-
-    # Split projections store FP32 partials. Sum them before scoring or bias.
-    for plane in tl.static_range(1, PROJECTION_SPLITS):
-        ptr = logits_ptr + plane * plane_stride
-        if PAD_EXPERTS == EXPERTS:
-            logits += tl.load(ptr)
-        else:
-            logits += tl.load(ptr, columns[None, :] < EXPERTS, other=0)
+    # Describe contiguous row transfers explicitly. Scalar workspace reads in
+    # the 3.6 hardware-sort path can observe logits from the previous replay.
+    logit_start = tl.minimum(logit_start, workspace_rows)
+    logits = tl.full((ROWS, PAD_EXPERTS), 0.0, tl.float32)
+    for plane in tl.static_range(PROJECTION_SPLITS):
+        tile = tl.make_block_ptr(
+            workspace_ptr + logit_start * LOGIT_STRIDE + plane * plane_stride,
+            (workspace_rows - logit_start, EXPERTS),
+            (LOGIT_STRIDE, 1),
+            (0, 0),
+            (ROWS, PAD_EXPERTS),
+            (1, 0),
+        )
+        logits += tl.load(tile, boundary_check=(0, 1), padding_option="zero").to(
+            tl.float32
+        )
+    if PAD_EXPERTS != EXPERTS:
+        logits = tl.where(columns[None, :] < EXPERTS, logits, -float("inf"))
     if ROUND_SPLIT_LOGITS:
         # Match the model's BF16 linear result after summing both FP32 planes.
         logits = logits.to(tl.bfloat16)
@@ -530,10 +536,28 @@ def _route_rows(
     weights = tl.where(slots[None, :] < TOPK, weights, 0.0)
     total = tl.sum(weights, axis=1)
 
-    output = rows[:, None] * TOPK + slots[None, :]
-    mask = (rows[:, None] < tokens) & (slots[None, :] < TOPK)
-    tl.store(indices_ptr + output, indices, mask)
-    tl.store(weights_ptr + output, weights * (scale / (total[:, None] + 1e-20)), mask)
+    start = tl.minimum(row_start, tokens)
+    id_block = tl.make_block_ptr(
+        indices_ptr + start * TOPK,
+        (tokens - start, TOPK),
+        (TOPK, 1),
+        (0, 0),
+        (ROWS, BLOCK_TOPK),
+        (1, 0),
+    )
+    weight_block = tl.make_block_ptr(
+        weights_ptr + start * TOPK,
+        (tokens - start, TOPK),
+        (TOPK, 1),
+        (0, 0),
+        (ROWS, BLOCK_TOPK),
+        (1, 0),
+    )
+    tl.store(id_block, indices.to(indices_ptr.dtype.element_ty), boundary_check=(0, 1))
+    normalized = weights * (scale / (total[:, None] + 1e-20))
+    tl.store(
+        weight_block, normalized.to(weights_ptr.dtype.element_ty), boundary_check=(0, 1)
+    )
 
 
 def _validate_routing(topk, groups, top_groups, logits_dtype):
@@ -757,19 +781,31 @@ def _gate_launch_args(
             or (experts == 384 and groups == top_groups == 1)
         )
     )
-    custom_ops = getattr(tle.dsa.ascend, "custom_ops", None)
+    dsa = getattr(tle, "dsa", None)
+    ascend = getattr(dsa, "ascend", None)
+    custom_ops = getattr(ascend, "custom_ops", None)
+    can_sort = (
+        hasattr(custom_ops, "sort_1d_pack")
+        and (not grouped_route or hasattr(custom_ops, "sort32"))
+        and hasattr(ascend, "UB")
+        and hasattr(ascend, "raw")
+        and hasattr(dsa, "alloc")
+        and hasattr(dsa, "to_tensor")
+    )
+    # Ascend 3.6 registers the legacy ascend.raw operation as raw.call.
+    if can_sort and hasattr(tle, "is_tle_supported"):
+        can_sort = tle.is_tle_supported(("dsa.alloc", "dsa.to_tensor", "raw.call"))
     split_group = (
         wide_sigmoid
         and grouped_route
         and 16 < tokens < 2 * cube_cores * 64
-        and hasattr(custom_ops, "sort32")
-        and hasattr(custom_ops, "sort_1d_pack")
+        and can_sort
     )
     split_flat = (
         wide_sigmoid
         and not grouped_route
         and (64 < tokens <= 128 or 256 < tokens < 2 * cube_cores * 64)
-        and hasattr(custom_ops, "sort_1d_pack")
+        and can_sort
     )
     split_sigmoid = split_group or split_flat
     short_pipeline = (
@@ -802,11 +838,7 @@ def _gate_launch_args(
     fp32_score = fp32_router and table is None and vision_bias is None
     fp32_pipeline = fp32_router and tokens >= cube_cores * 64
     sorted_pipeline = (
-        local_pipeline
-        and wide_sigmoid
-        and tokens <= 4 * 64 * cube_cores
-        and hasattr(custom_ops, "sort_1d_pack")
-        and (not grouped_route or hasattr(custom_ops, "sort32"))
+        local_pipeline and wide_sigmoid and tokens <= 4 * 64 * cube_cores and can_sort
     )
     if fp32_pipeline:
         # Each Cube owns a full expert row. Its Vector subcores rank rows
@@ -836,6 +868,7 @@ def _gate_launch_args(
     if local_pipeline:
         row_tiles = triton.cdiv(tokens, block_m)
         workers = min(cube_cores, row_tiles)
+        required = ("sync_block_set", "sync_block_wait")
         use_both_subcores = True
     # A row sort is cheap for wide expert sets while each AIV owns a
     # small batch. The repeated reductions amortize better on longer runs.
@@ -851,15 +884,8 @@ def _gate_launch_args(
         and table is None
         and vision_bias is None
     )
-    group_sort = (
-        wide_sigmoid
-        and grouped_route
-        and tokens <= 320
-        and hasattr(custom_ops, "sort32")
-    )
-    hardware_topk = (flat_sort or group_sort or sorted_pipeline) and hasattr(
-        custom_ops, "sort_1d_pack"
-    )
+    group_sort = wide_sigmoid and grouped_route and tokens <= 320
+    hardware_topk = (flat_sort or group_sort or sorted_pipeline) and can_sort
     if hardware_topk and not sorted_pipeline:
         route_rows, use_both_subcores = 1, True
         if group_sort and 4 < tokens <= 16:
@@ -886,12 +912,7 @@ def _gate_launch_args(
     if wide_sigmoid and not split_group and 512 < tokens < cube_cores * 64:
         if grouped_route:
             block_m, block_n, block_k = 256, 64, 256
-            hardware_topk = hasattr(custom_ops, "sort32") and hasattr(
-                custom_ops, "sort_1d_pack"
-            )
-            route_rows = 2 if hardware_topk else 16
-        elif hardware_topk:
-            route_rows = 4
+            route_rows = 16
         use_both_subcores = True
     compile_options = {}
     if short_projection:
@@ -918,11 +939,7 @@ def _gate_launch_args(
         block_k = 512 if grouped_route and tokens == 1 else 1024
         use_both_subcores = hardware_topk
         compile_options["multibuffer"] = False
-    if (
-        (fp32_score or split_sigmoid)
-        and not local_pipeline
-        and hasattr(custom_ops, "sort_1d_pack")
-    ):
+    if (fp32_score or split_sigmoid) and not local_pipeline and can_sort:
         hardware_topk = True
         use_both_subcores = True
         route_rows = 1 if tokens == 1 or 16 < tokens <= 64 else 2
@@ -955,12 +972,7 @@ def _gate_launch_args(
         and logits_dtype == torch.bfloat16
         and (hidden, experts, topk) in ((2048, 256, 8), (4096, 512, 10))
     )
-    if (
-        qwen_router
-        and not local_pipeline
-        and tokens <= 2048
-        and hasattr(custom_ops, "sort_1d_pack")
-    ):
+    if qwen_router and not local_pipeline and tokens <= 2048 and can_sort:
         hardware_topk = use_both_subcores = True
         route_rows = min(2, block_m)
         if tokens > 16:
@@ -974,11 +986,20 @@ def _gate_launch_args(
     if not local_pipeline:
         row_tiles = triton.cdiv(tokens, block_m)
         workers = min(cube_cores, row_tiles * (experts // block_n) * projection_splits)
+        required = ("sync_block_all",)
         compile_options["ROUND_SPLIT_LOGITS"] = (
             projection_splits > 1 and logits_dtype == torch.bfloat16
         )
         compile_options["PROJECTION_SPLITS"] = projection_splits
         compile_options["TAIL_WINDOW"] = tail_window
+    if use_both_subcores:
+        required += ("sub_vec_id",)
+    # The Ascend-specific synchronization operations have no registry entries.
+    for name in required:
+        if not callable(getattr(ascend, name, None)):
+            raise RuntimeError(
+                f"Ascend MegaGate requires TLE primitive dsa.ascend.{name}"
+            )
     # BF16 logits round at this store. Split projections use FP32 planes,
     # which the Vector pass combines before scoring.
     logit_stride = experts if local_pipeline else padded_experts
@@ -1031,21 +1052,20 @@ class _PreparedMegaGate:
             output_dtypes,
         ) = config
         tokens = x.shape[0]
-        self.output_dtypes = _resolve_output_dtypes(weight, output_dtypes)
+        output_dtypes = _resolve_output_dtypes(weight, output_dtypes)
         # Expanded scalar templates describe the two fresh, contiguous outputs
         # without retaining full-sized output buffers in a prepared handle.
         self.output_templates = tuple(
             x.new_empty((1,), dtype=dtype).expand(tokens, topk)
-            for dtype in self.output_dtypes
+            for dtype in output_dtypes
         )
         self.config = config
         self.x_shape = x.shape
         self.weight_shape = weight.shape
         self.bias_shape = None if bias is None else bias.shape
         tensors = (x, weight, bias, *routing_inputs)
-        self.dtypes = tuple(t.dtype if t is not None else None for t in tensors)
-        self.input_dtypes = self.dtypes[:3]
-        self.routing_dtypes = self.dtypes[3:]
+        dtypes = tuple(t.dtype if t is not None else None for t in tensors)
+        self.input_dtypes, self.routing_dtypes = dtypes[:3], dtypes[3:]
         self.device = x.device
         # Resolve the same raw-stream accessor as the Ascend Triton driver once.
         self.get_stream = getattr(
@@ -1083,7 +1103,7 @@ class _PreparedMegaGate:
             bias,
             *routing_inputs,
             self.workspace,
-            *self.output_dtypes,
+            *output_dtypes,
             tokens,
             scale,
         )

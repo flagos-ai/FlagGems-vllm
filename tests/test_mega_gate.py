@@ -544,6 +544,59 @@ def test_mega_gate_v4_fp32_cutoff(tokens):
     torch.testing.assert_close(actual[1], expected[1], rtol=2e-4, atol=2e-5)
 
 
+@pytest.mark.parametrize("tail", [0, 1])
+def test_mega_gate_v4_non_power_of_two_rows(tail):
+    from triton.runtime import driver
+    from vllm_ascend.utils import enable_custom_op
+
+    assert enable_custom_op()
+
+    # Both geometries select a 96-row Cube tile; the second masks its final row.
+    tokens = 96 * driver.active.utils.get_aicore_num() - tail
+    case = GateCase("v4-flash", tokens, 4096, 256, 6, "sqrtsoftplus", scale=1.5)
+    cpu_inputs = gate_inputs(case, 2026)
+    graph, inputs, outputs = capture_graph(
+        partial(flaggems_vllm.mega_gate, **gate_kwargs(case)), cpu_inputs
+    )
+    graph.replay()
+    torch.npu.synchronize()
+    ids, weights = outputs
+    ref_ids, ref_weights = gate_baseline(case, *inputs)
+    ids, order = ids.sort(dim=-1)
+    ref_ids, ref_order = ref_ids.sort(dim=-1)
+    torch.testing.assert_close(ids, ref_ids)
+    torch.testing.assert_close(
+        weights.gather(-1, order),
+        ref_weights.gather(-1, ref_order),
+        rtol=2e-4,
+        atol=2e-5,
+    )
+    graph.reset()
+
+
+def test_mega_gate_tle_capability_dispatch(monkeypatch):
+    import triton.experimental.tle as tle
+
+    from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import _gate_launch_args
+
+    # This Qwen shape normally selects the hardware sort. Exercise the registry
+    # even on older wheels that only export the primitive symbols.
+    case = GateCase("qwen-35b", 128, 2048, 256, 8, "softmax")
+    x, weight, _ = gate_inputs(case, 2026)
+    args = (x.npu(), weight.npu(), None, 8, "softmax", 1, 1, (None,) * 3, x.dtype)
+    monkeypatch.setattr(
+        tle, "is_tle_supported", lambda names: "raw.call" not in names, raising=False
+    )
+    _, _, _, options = _gate_launch_args(*args)
+    assert not options["HARDWARE_TOPK"]
+    check_gate(
+        case, (x, weight, None), flaggems_vllm.mega_gate(*args[:3], **gate_kwargs(case))
+    )
+    monkeypatch.setattr(tle.dsa.ascend, "sync_block_all", None)
+    with pytest.raises(RuntimeError, match="dsa.ascend.sync_block_all"):
+        _gate_launch_args(*args)
+
+
 @pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
 def test_mega_gate_bf16_activation(weight_dtype):
     from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import prepare_mega_gate
