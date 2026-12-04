@@ -1096,10 +1096,18 @@ def test_fused_marlin_moe_w8a16_library_tuning():
 def test_fused_marlin_moe_w8a16_fp8_down_prune():
     """Few tokens and a short K loop drop the deeper pipelines; others keep all."""
     module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
-    down = module._fused_moe_kernel_w8a16_down_fp8.fn
     prune = module._prune_w8a16_fp8_down_configs
-    configs = list(down.configs)
-    assert any(config.num_stages > 1 for config in configs)
+    # Exercise every stage independently of the backend production table.
+    configs = [
+        triton.Config(
+            {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": block_k},
+            num_warps=4,
+            num_stages=stages,
+        )
+        for block_k in (64, 128)
+        for stages in (1, 2, 3)
+    ]
+    assert {config.num_stages for config in configs} == {1, 2, 3}
 
     def kept(num_tokens, intermediate):
         return prune(configs, {"T": num_tokens, "I": intermediate})
@@ -1107,9 +1115,25 @@ def test_fused_marlin_moe_w8a16_fp8_down_prune():
     # I=256 gives at most four K iterations: only one-stage candidates stay.
     assert kept(16, 256)
     assert {config.num_stages for config in kept(16, 256)} == {1}
+    assert kept(16, 256) == [config for config in configs if config.num_stages == 1]
     # More tokens, or a longer K loop, keep every candidate.
     assert kept(17, 256) == configs
     assert kept(16, 768) == configs
+
+
+def test_fused_marlin_moe_w8a16_fp8_down_stage_table():
+    from flaggems_vllm.runtime.backend import BackendArchEvent
+
+    module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
+    configs = list(module._fused_moe_kernel_w8a16_down_fp8.fn.configs)
+    assert configs
+    is_hopper = (
+        flaggems_vllm.vendor_name == "nvidia" and BackendArchEvent().arch == "hopper"
+    )
+    if is_hopper:
+        assert {config.num_stages for config in configs} == {1}
+    else:
+        assert any(config.num_stages > 1 for config in configs)
 
 
 def test_fused_marlin_moe_w8a16_fp8_down_cache_version():
