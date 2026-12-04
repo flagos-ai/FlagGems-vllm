@@ -386,7 +386,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 
@@ -705,6 +704,10 @@ ops:
     MetaX C550 uses grouped block-scaled INT8 GEMM for FP8 weights and grouped
     BF16 GEMM for BF16 weights, with Triton inverse RoPE in both paths.
     C550 BF16 prefill uses shape-specific grouped GEMM tiles.
+
+    MThreads S5000 uses native block-scaled FP8 grouped GEMM and also supports
+
+    unquantized BF16 weights.
 
     '
   for:
@@ -1218,6 +1221,22 @@ ops:
   - Distributed
   stages:
   - alpha: '5.4'
+- id: fused_mla_kv_concat
+  description: |
+    Fused MLA KV concat: rotate the q/k pe parts (NeoX or interleaved) and
+    append [kv_c | k_pe] to the paged MLA cache at slot_mapping, optionally
+    quantizing the cache entries to FP8 with a per-tensor scale.
+  for:
+    - vllm._custom_ops.concat_and_cache_mla_rope_fused
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - MLA
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
 - id: fused_moe
   description: The generic interface for fused MoE.
   for:
@@ -1275,6 +1294,40 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: fused_qk_norm_rope
+  description: |
+    Applies RMSNorm to Q and K followed by rotary position embedding in place
+    on the packed QKV buffer, for DeepSeek MLA attention; supports both NeoX
+    and interleaved RoPE layouts. ``position_ids`` may be int32 or int64.
+  for:
+    - vllm._custom_ops.fused_qk_norm_rope
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - MLA
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
+- id: fused_qk_rmsnorm_rope_gate
+  description: |
+    Fuses Q/K RMSNorm, NeoX partial rotary embedding and the Qwen-style
+    attention output gate in one kernel over packed Q and K tensors.
+    ``positions`` may be int32 or int64; a ``(3, n_tokens)`` tensor plus
+    ``mrope_section=(T, H, W)`` selects the 2-D MRoPE frequency partition,
+    and ``norm_beta`` is added to the RMSNorm weight (``1 + w``).
+  for:
+    - vllm.model_executor.layers.fused_qk_norm_rope.fused_qk_rmsnorm_rope_gate
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - Qwen
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
 - id: fused_recurrent_gated_delta_rule
   description: 'Recurrent gated delta rule with [pool, HV, V, K] state, strided QKV,
 
@@ -2077,7 +2130,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 

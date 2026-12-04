@@ -39,10 +39,19 @@ from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_mla_kv_concat import (
+    fused_mla_kv_concat,
+)
 from flaggems_vllm.runtime.backend._metax.ops.fused_moe import (
     fused_experts_impl,
     inplace_fused_experts,
     outplace_fused_experts,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_qk_norm_rope import (
+    fused_qk_norm_rope,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_qk_rmsnorm_rope_gate import (
+    fused_qk_rmsnorm_rope_gate,
 )
 from flaggems_vllm.runtime.backend._metax.ops.fused_recurrent import (
     fused_recurrent_gated_delta_rule_packed_decode,
@@ -90,6 +99,9 @@ __all__ = [
     "dsv41_o_proj",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_mla_kv_concat",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda_fwd",

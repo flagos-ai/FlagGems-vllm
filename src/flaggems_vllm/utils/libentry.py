@@ -49,6 +49,96 @@ from flaggems_vllm.runtime.backend import vendor_module
 from flaggems_vllm.utils.code_cache import config_cache_dir
 from flaggems_vllm.utils.models import PersistantModel, SQLPersistantModel
 
+# ---------------------------------------------------------------------------
+# Hygon tensor specialization fast path
+#
+# ``LibEntry.key`` must reproduce the specialization string that Triton's
+# backend derives for every specialized tensor.  On Hygon the HCU backend
+# extends the base string with "S" when ``AMDGCN_USE_BUFFER_OPS`` is on and the
+# tensor storage fits in 2 GiB.  The stock implementation re-evaluates that
+# (torch import + two size checks) on every launch, which dominates the
+# host-side cost of small kernels.  The result depends only on that knob and on
+# the storage size, so it is re-derived here from those two quantities.
+# ---------------------------------------------------------------------------
+
+_HYGON_SPEC_FN = False  # False: unresolved; None: not applicable; callable
+
+
+class _NoKnobs:
+    """Stand-in for the backend knob object when it cannot be imported.
+
+    ``key`` reads ``use_buffer_ops`` once per launch so a single call cannot see
+    the knob change; when the fallback below wraps the stock specialization it
+    ignores that value entirely, so 0 is a faithful placeholder.
+    """
+
+    use_buffer_ops = 0
+
+
+_NO_KNOBS = _NoKnobs()
+
+
+def _hygon_spec_fn():
+    """Return ``(spec_fn, knobs)`` for Hygon, or None on other backends.
+
+    Uses a cheap local reproduction of ``HIPBackend.get_tensor_specialization``
+    (``_fast_hygon_spec``); if that reproduction is unavailable it falls back
+    to the backend's own function, so the plan key is never weakened.  Returns
+    None on every other backend, where the key has no such component.
+    """
+    global _HYGON_SPEC_FN
+    if _HYGON_SPEC_FN is False:
+        _HYGON_SPEC_FN = None
+        try:
+            if runtime.device.vendor_name == "hygon" and hasattr(
+                triton.backends, "hcu"
+            ):
+                from triton.backends.hcu.compiler import HIPBackend
+
+                if hasattr(HIPBackend, "get_tensor_specialization"):
+                    stock = HIPBackend.get_tensor_specialization
+                    _HYGON_SPEC_FN = _fast_hygon_spec() or (
+                        lambda arg, _use: stock(arg),
+                        _NO_KNOBS,
+                    )
+        except Exception:
+            _HYGON_SPEC_FN = None
+    return _HYGON_SPEC_FN
+
+
+def _fast_hygon_spec():
+    """Cheap equivalent of ``HIPBackend.get_tensor_specialization(arg)``.
+
+    ``LibEntry`` calls the backend without ``align=True``, so the base backend
+    never contributes "D"; the HCU override contributes "S" iff
+    ``use_buffer_ops`` is on and the storage is at most ``2**31 - 1`` bytes
+    (``HIPBackend.is_within_2gb``).  The returned function takes the knob value
+    as an argument so a single ``key`` call reads it once (it cannot change
+    within one call, which keeps the key identical to the stock function).
+    Objects without ``untyped_storage`` (e.g. one exposing ``ptr_range``) are
+    delegated to the backend.  Returns None when the knob cannot be imported.
+    """
+    try:
+        from triton.knobs import hcu as hcu_knobs
+    except Exception:
+        try:
+            from triton.backends.hcu import knobs as hcu_knobs
+        except Exception:
+            return None
+    limit = 2**31 - 1
+
+    def _fast(arg, use_buffer_ops):
+        try:
+            size = arg.untyped_storage().size()
+        except Exception:
+            from triton.backends.hcu.compiler import HIPBackend
+
+            return HIPBackend.get_tensor_specialization(arg)
+        return "S" if (size <= limit and use_buffer_ops) else ""
+
+    return _fast, hcu_knobs
+
+
 logger = logging.getLogger(__name__)
 
 DEVICE_COUNT = runtime.device.device_count
@@ -1126,8 +1216,19 @@ class LibEntry(triton.KernelInterface):
         return lambda arg: (arg.dtype, arg.data_ptr() % self.divisibility == 0)
 
     def key(self, spec_args, dns_args, const_args):
+        hygon_spec = _hygon_spec_fn()
+        # One knob read per launch: the stock backend reads it per tensor, but
+        # it cannot change within a single key computation.
+        hygon_use = bool(hygon_spec[1].use_buffer_ops) if hygon_spec else False
+
         def spec_arg(arg):
             if hasattr(arg, "data_ptr"):
+                if hygon_spec is not None:
+                    return (
+                        arg.dtype,
+                        arg.data_ptr() % self.divisibility == 0,
+                        hygon_spec[0](arg, hygon_use),
+                    )
                 return self._tensor_key(arg)
             return (type(arg), arg)
 
