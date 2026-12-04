@@ -47,13 +47,13 @@ CASES = PERF_CASES + [
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _limit_ppu_accuracy_threads():
-    if gems.vendor_name != "thead":
+def _limit_accuracy_cpu_threads():
+    if gems.vendor_name not in ("thead", "metax"):
         yield
         return
 
-    # Concurrent PPU workers share the CPU quota. The FP64 recurrence issues
-    # many small Torch operations that become expensive with a large thread pool.
+    # The FP64 reference issues many small Torch operations. Limit the thread
+    # pool to avoid CPU contention between concurrent accuracy workers.
     previous = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
