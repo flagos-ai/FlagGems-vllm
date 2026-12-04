@@ -47,7 +47,7 @@ def _block_state(
         )
         weight = tl.exp(-slope * tl.maximum(count - 1 - pos, 0))
         state += tl.dot(key.to(tl.float32) * weight[None, :], value.to(tl.float32))
-    offset = dk[:, None] * E + dv[None, :]
+    offset = dk[:, None].to(tl.int64) * E + dv[None, :]
     if NB == 1:
         if HAS_INITIAL:
             prev = tl.load(INITIAL + bh * D * E + offset, dv[None, :] < E, 0).to(
@@ -83,7 +83,7 @@ def _prefix_state(
     STATE_TYPE: tl.constexpr,
 ):
     bh = tl.program_id(1).to(tl.int64)
-    col = tl.program_id(0) * B + tl.arange(0, B)
+    col = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     if HAS_INITIAL:
         state = tl.load(INITIAL + bh * DE + col, col < DE, 0).to(tl.float32)
     else:
@@ -92,12 +92,16 @@ def _prefix_state(
     updates = UPDATES + bh * tl.cdiv(T, CHUNK) * DE + col
     out = HISTORY + bh * (NB + 1) * DE + col
     for block in range(NB):
-        tl.store(out + block * DE, state, col < DE)
-        add = tl.load(updates + block * (256 // CHUNK) * DE, col < DE, 0)
+        # Promote before multiplying: a snapshot buffer can exceed 2**31 elements.
+        block_offset = block.to(tl.int64) * DE
+        tl.store(out + block_offset, state, col < DE)
+        add = tl.load(updates + block_offset * (256 // CHUNK), col < DE, 0)
         for j in tl.static_range(1, 256 // CHUNK):
             left = T - block * 256 - j * CHUNK
             term = tl.load(
-                updates + (block * (256 // CHUNK) + j) * DE, (col < DE) & (left > 0), 0
+                updates + block_offset * (256 // CHUNK) + j * DE,
+                (col < DE) & (left > 0),
+                0,
             )
             add = tl.exp(-slope * tl.maximum(0, tl.minimum(left, CHUNK))) * add + term
         state = tl.exp(-slope * tl.minimum(256, T - block * 256)) * state + add
@@ -136,8 +140,9 @@ def _prefill_output(
         block * 256 + segment * CHUNK + pos[:, None] < T,
         0,
     ).to(tl.float32)
+    kv_offset = dk[:, None].to(tl.int64) * E + dv[None, :]
     prev = tl.load(
-        HISTORY + (bh * (NB + 1) + block) * D * E + dk[:, None] * E + dv[None, :],
+        HISTORY + (bh * (NB + 1) + block) * D * E + kv_offset,
         dv[None, :] < E,
         0,
     )
@@ -148,9 +153,7 @@ def _prefill_output(
         prev *= tl.exp(-slope * (segment * CHUNK))
         for j in range(segment):
             base = (bh * tl.cdiv(T, CHUNK) + block * (256 // CHUNK) + j) * D * E
-            add = tl.load(
-                UPDATES + base + dk[:, None] * E + dv[None, :], dv[None, :] < E, 0
-            )
+            add = tl.load(UPDATES + base + kv_offset, dv[None, :] < E, 0)
             prev += tl.exp(-slope * ((segment - 1 - j) * CHUNK + 1)) * add
     total = tl.dot(q, prev) * tl.exp(-slope * pos)[:, None]
     for j in range(sub + 1):
@@ -204,14 +207,13 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
         raise ValueError("all inputs must be on the same Hygon device")
     nb = triton.cdiv(t, 256)
     output = torch.empty((b, h, t, e), dtype=q.dtype, device=q.device)
-    if not t and kv_history is None:
-        history = torch.zeros((b, h, 1, d, e), dtype=torch.float32, device=q.device)
-        return output, history
     history = torch.empty((b, h, nb + 1, d, e), dtype=torch.float32, device=q.device)
-    if not b or not h:
-        return output, history
     if not t:
-        history[:, :, 0].copy_(kv_history)
+        if kv_history is None:
+            history.zero_()
+        else:
+            history[:, :, 0].copy_(kv_history)
+    if not (b and h and t):
         return output, history
     q, k, v, ed = (x.contiguous() for x in (q, k, v, ed))
     initial = kv_history.contiguous() if kv_history is not None else history
@@ -222,10 +224,8 @@ def lightning_attention(q, k, v, ed, block_size=256, kv_history=None):
     }[initial.dtype]
     # Separate the long-sequence KV updates into half blocks so each query
     # attends directly to at most 128 tokens, in full FP32 precision.
-    chunk = 128 if t >= 2048 else 256
+    chunk, state_tile, output_tile = (128, 64, 128) if t >= 2048 else (256, 32, 64)
     segments = triton.cdiv(t, chunk)
-    state_tile = 64 if t >= 2048 else 32
-    output_tile = 128 if t >= 2048 else 64
     updates = (
         torch.empty((b, h, segments, d, e), dtype=torch.float32, device=q.device)
         if nb > 1
@@ -307,6 +307,7 @@ def _decode(
     CS: tl.constexpr,
     SS: tl.constexpr,
     IS: tl.constexpr,
+    CACHE_ROWS: tl.constexpr,
 ):
     # A program owns complete reduction rows for a disjoint set of output columns.
     tile = tl.program_id(0)
@@ -315,7 +316,8 @@ def _decode(
     cols = tile * COLS + tl.arange(0, COLS)
     output = Out + (batch * H + head) * D + cols
     slot = tl.load(Slots + batch * IS).to(tl.int64)
-    if slot < 0:
+    tl.device_assert(slot < CACHE_ROWS, "slot exceeds KV cache capacity")
+    if (slot < 0) | (slot >= CACHE_ROWS):
         tl.store(output, 0, cols < D)
         return
 
@@ -342,11 +344,15 @@ def _decode(
 
 
 def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_SIZE=32):
-    """Update selected cache slots in-place and return [batch, heads * dim]."""
+    """Update distinct live cache slots in-place and return [batch, heads * dim].
+
+    Negative slot indices denote padding. Live indices must be below the cache
+    capacity. BLOCK_SIZE is accepted for vLLM compatibility.
+    """
     batch, heads, tokens, dim = q.shape
     if tokens != 1 or k.shape != q.shape or v.shape != q.shape:
         raise ValueError("decode expects matching [batch, heads, 1, dim] q, k and v")
-    if kv_caches.ndim != 4 or kv_caches.shape[1:] != (heads, dim, dim):
+    if kv_caches.shape[1:] != (heads, dim, dim):
         raise ValueError("cache must have shape [slots, heads, dim, dim]")
     if slot_idx.ndim != 1 or slot_idx.numel() != batch or slope_rate.numel() != heads:
         raise ValueError("decode requires one slot per sequence and one slope per head")
@@ -367,7 +373,7 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
     if batch == 0 or heads == 0 or dim == 0:
         return output
     # Singleton dimensions in vLLM's slope tensor do not affect addressing.
-    slope = slope_rate.view(-1)
+    slope = slope_rate.reshape(-1)
     # Narrow column tiles expose more concurrent work for small decode batches.
     # Larger tiles improve cache-line utilization once enough heads are active.
     if batch * heads <= 8:
@@ -401,6 +407,7 @@ def lightning_attention_decode(q, k, v, kv_caches, slope_rate, slot_idx, BLOCK_S
             kv_caches.stride(),
             slope.stride(0),
             slot_idx.stride(0),
+            kv_caches.size(0),
             num_warps=warps,
         )
     return output

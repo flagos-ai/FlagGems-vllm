@@ -34,6 +34,7 @@ from tests.test_linear_attention import (
     make_slope,
     make_state,
     native_prefix,
+    needs_hygon_kv_barrier,
     prefix_reference,
 )
 
@@ -105,12 +106,7 @@ def benchmark_case(case, native, candidates, include_torch=True):
                 return y.to(q.dtype), states
 
             fns["torch"] = torch_prefix
-        if (
-            flaggems_vllm.vendor_name == "hygon"
-            and 0 < case.t <= 256
-            and initial is not None
-            and initial.dtype == torch.bfloat16
-        ):
+        if needs_hygon_kv_barrier(case.t, initial):
             baseline = "vllm_bf16_barrier"
         fns[baseline] = lambda: native_prefix(native, q, k, v, slope, initial)
         for name, (prefix, _) in candidates.items():
@@ -153,12 +149,9 @@ def benchmark_case(case, native, candidates, include_torch=True):
                 q, k, v, cache, slope, slots, case.block
             )
         calls = 32
-    repeats = {
-        key: (1 if key == "torch" and getattr(case, "t", 1) >= 512 else calls)
-        for key in fns
-    }
-    if "hygon" in candidates:
-        repeats = dict.fromkeys(fns, calls)
+    repeats = dict.fromkeys(fns, calls)
+    if "hygon" not in candidates and include_torch and getattr(case, "t", 1) >= 512:
+        repeats["torch"] = 1
     samples = _measure(fns, reset, repeats)
     times = {name: statistics.median(values) for name, values in samples.items()}
     provider = "hygon" if "hygon" in candidates else "tle"

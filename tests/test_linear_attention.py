@@ -684,13 +684,17 @@ def _fwd_kv_reduce(
     tl.store(KV_HISTORY_block_ptr, kv_pre)
 
 
-def native_prefix(native, q, k, v, slope, kv_history):
-    if (
+def needs_hygon_kv_barrier(tokens, kv_history):
+    return (
         flaggems_vllm.vendor_name == "hygon"
-        and 0 < q.shape[2] <= 256
+        and 0 < tokens <= 256
         and kv_history is not None
         and kv_history.dtype == torch.bfloat16
-    ):
+    )
+
+
+def native_prefix(native, q, k, v, slope, kv_history):
+    if needs_hygon_kv_barrier(q.shape[2], kv_history):
         with patch.object(native, "_fwd_kv_reduce", _fwd_kv_reduce):
             return native.lightning_attention(q, k, v, slope, kv_history=kv_history)
     return native.lightning_attention(q, k, v, slope, kv_history=kv_history)
