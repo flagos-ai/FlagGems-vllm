@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from functools import wraps
 from typing import Optional, Tuple, Union
 
@@ -21,6 +21,7 @@ import torch
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
+from triton.backends.ascend.compiler import NPUOptions
 
 try:
     import triton.experimental.tle as tle
@@ -48,7 +49,6 @@ from flaggems_vllm.ops.attention import (
 )
 from flaggems_vllm.ops.flash_kernel import (
     apply_alibi,
-    apply_mask,
     apply_softcap,
     virtual_to_cache_offset,
 )
@@ -62,6 +62,9 @@ DESCALE_BLOCK = tl.constexpr(128)
 BLOCK_M = tl.constexpr(64)
 BLOCK_N = tl.constexpr(128)
 LAUNCH_CHUNK = 2048
+HAS_REDUCE_SUM_STRENGTH = any(
+    field.name == "enable_reduce_sum_strength" for field in fields(NPUOptions)
+)
 
 
 # Native attention kernels
@@ -77,41 +80,56 @@ def ub_zero():
 @dataclass(frozen=True)
 class AttentionConfig:
     __triton_compile_time_value__ = True
-    batch: int
-    kv_heads: int
-    group: int
     dim: int
-    query_capacity: int
-    key_capacity: int
-    query_tiles: int
-    total_query: int
-    output_stride: int
-    q_scale_strides: Tuple[int, int, int]
-    k_scale_strides: Tuple[int, int, int]
-    v_scale_strides: Tuple[int, int, int]
-    causal: bool
-    write_lse: bool
-    scale: float
     block_m: int
     block_n: int
-    cores: int
-    left: int
-    right: int
-    softcap: float
-    has_alibi: bool
-    alibi_batch_stride: int
-    alibi_head_stride: int
-    has_worklist: bool = False
+    has_modifiers: bool = False
     direct_output: bool = False
-    filter_flags: bool = False
-    kv_head_repeat: int = 1
-    uniform_q_length: int = 0
+    group_is_one: bool = False
     vector_elements: int = 8192
-    aggregate_flags: bool = False
-    query_stride: int = 0
-    task_offset: int = 0
-    tile_shift: int = 0
-    key_head_major: bool = False
+
+
+_NATIVE_DO_NOT_SPECIALIZE = [
+    "batch",
+    "kv_heads",
+    "group",
+    "group_shift",
+    "kv_head_repeat_shift",
+    "query_capacity",
+    "key_capacity",
+    "query_tiles",
+    "total_query",
+    "output_stride",
+    "qs0",
+    "qs1",
+    "qs2",
+    "ks0",
+    "ks1",
+    "ks2",
+    "vs0",
+    "vs1",
+    "vs2",
+    "scale",
+    "cores",
+    "causal",
+    "left",
+    "right",
+    "softcap",
+    "has_softcap",
+    "has_alibi",
+    "alibi_batch_stride",
+    "alibi_head_stride",
+    "uniform_q_length",
+    "query_stride",
+    "task_offset",
+    "tile_shift",
+    "write_lse",
+    "has_worklist",
+    "filter_flags",
+    "aggregate_flags",
+    "key_head_major",
+    "uniform_q_exact",
+]
 
 
 @triton.jit
@@ -140,7 +158,16 @@ def stage_sync(slot, kind: tl.constexpr, WAIT: tl.constexpr):
 
 
 @triton.jit
-def native_cube_score(Query, Key, Score, column_tile, CONFIG: tl.constexpr):
+def native_cube_score(
+    Query,
+    Key,
+    Score,
+    column_tile,
+    CONFIG: tl.constexpr,
+    key_capacity,
+    key_row_stride,
+    q_row_stride,
+):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
@@ -149,15 +176,8 @@ def native_cube_score(Query, Key, Score, column_tile, CONFIG: tl.constexpr):
     for column in range(0, N, CN):
         kp = tl.make_block_ptr(
             Key,
-            (CONFIG.key_capacity, D),
-            (
-                (
-                    D
-                    if CONFIG.key_head_major
-                    else CONFIG.kv_heads // CONFIG.kv_head_repeat * D
-                ),
-                1,
-            ),
+            (key_capacity, D),
+            (key_row_stride, 1),
             (column_tile * N + column, 0),
             (CN, D),
             (1, 0),
@@ -167,7 +187,7 @@ def native_cube_score(Query, Key, Score, column_tile, CONFIG: tl.constexpr):
             qp = tl.make_block_ptr(
                 Query,
                 (M, D),
-                (CONFIG.query_stride if CONFIG.query_stride > 0 else D, 1),
+                (q_row_stride, 1),
                 (row, 0),
                 (CM, D),
                 (1, 0),
@@ -187,13 +207,14 @@ def native_cube_product(
     column_tile,
     CONFIG: tl.constexpr,
     RESIDUAL: tl.constexpr,
+    key_capacity,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
     CM: tl.constexpr = 128 if M >= 128 else M
     vp = tl.make_block_ptr(
-        Value, (CONFIG.key_capacity, D), (D, 1), (column_tile * N, 0), (N, D), (1, 0)
+        Value, (key_capacity, D), (D, 1), (column_tile * N, 0), (N, D), (1, 0)
     )
     value = tl.load(vp)
     for row in range(0, M, CM):
@@ -227,91 +248,97 @@ def native_cube_main(
     CONFIG: tl.constexpr,
     Flags,
     UnsafeCount,
+    B,
+    HK,
+    G,
+    group_shift,
+    kv_head_repeat_shift,
+    query_capacity,
+    key_capacity,
+    query_tiles,
+    cores,
+    vs0,
+    vs1,
+    vs2,
+    causal,
+    uniform_q_length,
+    query_stride,
+    has_worklist,
+    filter_flags,
+    aggregate_flags,
+    key_head_major,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
-    G: tl.constexpr = CONFIG.group
-    HK: tl.constexpr = CONFIG.kv_heads
-    B: tl.constexpr = CONFIG.batch
-    Q_ROWS: tl.constexpr = M // G
+    q_rows = M >> group_shift
+    kv_heads_phys = HK >> kv_head_repeat_shift
+    kv_capacity = key_capacity.to(tl.int64)
+    key_row_stride = tl.where(key_head_major != 0, D, kv_heads_phys * D)
+    q_row_stride = tl.where(query_stride > 0, query_stride, D)
     core = tl.program_id(0)
-    if CONFIG.has_worklist:
+    if has_worklist != 0:
         work_count = tl.load(Counts)
     else:
-        work_count = CONFIG.query_tiles * B
-    if CONFIG.aggregate_flags:
+        work_count = query_tiles * B
+    if aggregate_flags != 0:
         if tl.load(UnsafeCount) == 0:
             work_count = 0
         else:
             pass
     else:
         pass
-    for task in tl.range(core, work_count * HK, CONFIG.cores, disable_licm=True):
-        if CONFIG.has_worklist:
+    for task in tl.range(core, work_count * HK, cores, disable_licm=True):
+        if has_worklist != 0:
             tile = tl.load(QueryTile + task // HK)
             batch = tl.load(QueryBatch + task // HK)
         else:
             tile = task // (B * HK)
             batch = task // HK % B
         head = task % HK
-        if CONFIG.uniform_q_length > 0:
-            nq = CONFIG.uniform_q_length
+        phys_head = head >> kv_head_repeat_shift
+        if uniform_q_length > 0:
+            nq = uniform_q_length
         else:
             nq = tl.load(Cuq + batch + 1) - tl.load(Cuq + batch)
         nk = tl.load(Used + batch)
-        if CONFIG.filter_flags:
+        if filter_flags != 0:
             required = tl.load(Flags + task * 256) | tl.load(Flags + task * 256 + 128)
         else:
             required = 1
-        if (tile * Q_ROWS < nq) & (required != 0):
-            if CONFIG.query_stride > 0:
+        if (tile * q_rows < nq) & (required != 0):
+            if query_stride > 0:
                 query = (
                     Query
-                    + (batch * CONFIG.uniform_q_length + tile * M) * CONFIG.query_stride
+                    + (batch * uniform_q_length + tile * M) * query_stride
                     + head * D
                 )
             else:
                 query = (
-                    Query
-                    + ((batch * HK + head) * CONFIG.query_capacity * G + tile * M) * D
+                    Query + ((batch * HK + head) * query_capacity * G + tile * M) * D
                 )
-            if CONFIG.key_head_major:
-                key_base = (
-                    Key
-                    + (
-                        batch * (HK // CONFIG.kv_head_repeat)
-                        + head // CONFIG.kv_head_repeat
-                    )
-                    * CONFIG.key_capacity
-                    * D
-                )
+            if key_head_major != 0:
+                key_base = Key + (batch * kv_heads_phys + phys_head) * kv_capacity * D
             else:
-                key_base = (
-                    Key
-                    + (
-                        batch * CONFIG.key_capacity * (HK // CONFIG.kv_head_repeat)
-                        + head // CONFIG.kv_head_repeat
-                    )
-                    * D
-                )
-            value_base = (
-                Value
-                + (
-                    batch * (HK // CONFIG.kv_head_repeat)
-                    + head // CONFIG.kv_head_repeat
-                )
-                * CONFIG.key_capacity
-                * D
-            )
+                key_base = Key + (batch * kv_capacity * kv_heads_phys + phys_head) * D
+            value_base = Value + (batch * kv_heads_phys + phys_head) * kv_capacity * D
             end = nk
-            if CONFIG.causal:
-                end = tl.minimum(nk, (tile + 1) * Q_ROWS + nk - nq)
+            if causal != 0:
+                end = tl.minimum(nk, (tile + 1) * q_rows + nk - nq)
             else:
                 pass
             count = tl.cdiv(tl.maximum(end, 0), N)
             if count > 0:
-                native_cube_score(query, key_base, Score + core * 2 * M * N, 0, CONFIG)
+                native_cube_score(
+                    query,
+                    key_base,
+                    Score + core * 2 * M * N,
+                    0,
+                    CONFIG,
+                    key_capacity,
+                    key_row_stride,
+                    q_row_stride,
+                )
                 stage_sync(0, 0, False)
                 for column_tile in tl.range(0, count, disable_licm=True):
                     slot = column_tile % 2
@@ -323,6 +350,9 @@ def native_cube_main(
                             Score + (core * 2 + next_slot) * M * N,
                             column_tile + 1,
                             CONFIG,
+                            key_capacity,
+                            key_row_stride,
+                            q_row_stride,
                         )
                         stage_sync(next_slot, 0, False)
                     else:
@@ -330,10 +360,7 @@ def native_cube_main(
                     stage_sync(slot, 1, True)
                     descale_block = column_tile * (N // 128)
                     value_scale = tl.load(
-                        ValueScale
-                        + batch * CONFIG.v_scale_strides[0]
-                        + head // CONFIG.kv_head_repeat * CONFIG.v_scale_strides[1]
-                        + descale_block * CONFIG.v_scale_strides[2]
+                        ValueScale + batch * vs0 + phys_head * vs1 + descale_block * vs2
                     )
                     scale_bits = value_scale.to(tl.int32, bitcast=True) & 2147483647
                     probability_base = Probability + (core * 2 + slot) * 2 * M * N
@@ -346,6 +373,7 @@ def native_cube_main(
                             column_tile,
                             CONFIG,
                             True,
+                            key_capacity,
                         )
                     else:
                         native_cube_product(
@@ -355,6 +383,7 @@ def native_cube_main(
                             column_tile,
                             CONFIG,
                             False,
+                            key_capacity,
                         )
                     stage_sync(slot, 2, False)
             else:
@@ -375,44 +404,62 @@ def apply_score_modifiers(
     nq,
     nk,
     CONFIG: tl.constexpr,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
 ):
-    if CONFIG.softcap > 0:
-        scores = CONFIG.softcap * apply_softcap(
-            scores, 1.0 / CONFIG.softcap, is_softcap=True
-        )
-    else:
-        pass
-    if CONFIG.has_alibi:
-        slopes = tl.load(
-            Alibi
-            + batch * CONFIG.alibi_batch_stride
-            + query_heads * CONFIG.alibi_head_stride
-        )
-        scores = apply_alibi(
+    if CONFIG.has_modifiers:
+        if has_softcap != 0:
+            scores = softcap * apply_softcap(scores, 1.0 / softcap, is_softcap=True)
+        else:
+            pass
+        if has_alibi != 0:
+            slopes = tl.load(
+                Alibi + batch * alibi_batch_stride + query_heads * alibi_head_stride
+            )
+            scores = apply_alibi(
+                scores,
+                columns,
+                query_rows,
+                nq,
+                nk,
+                is_causal=False,
+                is_alibi=True,
+                alibi_slope=slopes[:, None],
+            )
+        else:
+            pass
+        anchor = query_rows + nk - nq
+        zeros = anchor * 0
+        col_lb = zeros
+        if left >= 0:
+            col_lb = tl.maximum(zeros, anchor - left)
+        else:
+            pass
+        col_rb = zeros + (nk - 1)
+        if causal != 0:
+            col_rb = tl.minimum(col_rb, anchor)
+        else:
+            pass
+        if right >= 0:
+            col_rb = tl.minimum(col_rb, anchor + right)
+        else:
+            pass
+        scores = tl.where(
+            (columns[None, :] < col_lb[:, None]) | (columns[None, :] > col_rb[:, None]),
+            float("-inf"),
             scores,
-            columns,
-            query_rows,
-            nq,
-            nk,
-            is_causal=False,
-            is_alibi=True,
-            alibi_slope=slopes[:, None],
         )
     else:
-        pass
-    # apply_mask expects finite window bounds; normalize each unbounded side.
-    scores = apply_mask(
-        scores,
-        columns,
-        query_rows,
-        nq,
-        nk,
-        nk if CONFIG.left < 0 else CONFIG.left,
-        0 if CONFIG.causal else nq if CONFIG.right < 0 else CONFIG.right,
-        is_even_mn=False,
-        is_causal=CONFIG.causal,
-        is_local=(CONFIG.left >= 0 or CONFIG.right >= 0),
-    )
+        anchor = query_rows + nk - nq
+        max_col = anchor * 0 + (nk - 1)
+        col_rb = tl.where(causal != 0, tl.minimum(max_col, anchor), max_col)
+        scores = tl.where(columns[None, :] > col_rb[:, None], float("-inf"), scores)
     return tl.where(query_rows[:, None] < nq, scores * LOG2E, float("-inf"))
 
 
@@ -436,6 +483,24 @@ def native_softmax_block(
     sub,
     CONFIG: tl.constexpr,
     RESIDUAL: tl.constexpr,
+    G,
+    group_shift,
+    kv_head_repeat_shift,
+    qs0,
+    qs1,
+    qs2,
+    ks0,
+    ks1,
+    ks2,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
@@ -443,26 +508,24 @@ def native_softmax_block(
     CHUNK: tl.constexpr = (
         16 if VR >= 16 and M <= 256 and (N <= 256) else 8 if VR >= 8 else VR
     )
-    G: tl.constexpr = CONFIG.group
     columns = column_tile * N + tl.arange(0, N)
     descale_block = column_tile * (N // 128)
     key_scale = tl.load(
         KeyScale
-        + batch * CONFIG.k_scale_strides[0]
-        + head // CONFIG.kv_head_repeat * CONFIG.k_scale_strides[1]
-        + descale_block * CONFIG.k_scale_strides[2]
+        + batch * ks0
+        + (head >> kv_head_repeat_shift) * ks1
+        + descale_block * ks2
     )
     slot = column_tile % 2
+    q_rows_per_tile = M >> group_shift
+    group_mask = G - 1
     for piece in tl.range(0, VR, CHUNK, loop_unroll_factor=1, disable_licm=True):
         rows = sub * VR + piece + tl.arange(0, CHUNK)
-        query_rows = tile * (M // G) + rows // G
-        query_heads = head * G + rows % G
+        query_rows = tile * q_rows_per_tile + (rows >> group_shift)
+        query_heads = head * G + (rows & group_mask)
         valid_rows = query_rows < nq
         query_scale = tl.load(
-            QueryScale
-            + batch * CONFIG.q_scale_strides[0]
-            + query_heads * CONFIG.q_scale_strides[1]
-            + query_rows // 128 * CONFIG.q_scale_strides[2],
+            QueryScale + batch * qs0 + query_heads * qs1 + query_rows // 128 * qs2,
             valid_rows,
             0,
         )
@@ -470,9 +533,25 @@ def native_softmax_block(
             Score, (M, N), (N, 1), (sub * VR + piece, 0), (CHUNK, N), (1, 0)
         )
         scores = tl.load(sp).to(tl.float32)
-        scores *= (query_scale * key_scale * CONFIG.scale)[:, None]
+        scores *= (query_scale * key_scale * scale)[:, None]
         scores = apply_score_modifiers(
-            scores, Alibi, batch, query_heads, query_rows, columns, nq, nk, CONFIG
+            scores,
+            Alibi,
+            batch,
+            query_heads,
+            query_rows,
+            columns,
+            nq,
+            nk,
+            CONFIG,
+            causal,
+            left,
+            right,
+            softcap,
+            has_softcap,
+            has_alibi,
+            alibi_batch_stride,
+            alibi_head_stride,
         )
         max_slot = tle.dsa.subview(MaxState, [piece], [CHUNK], [1])
         sum_slot = tle.dsa.subview(SumState, [piece], [CHUNK], [1])
@@ -526,13 +605,34 @@ def native_prepare_probability(
     column_tile,
     sub,
     CONFIG: tl.constexpr,
+    G,
+    group_shift,
+    kv_head_repeat_shift,
+    qs0,
+    qs1,
+    qs2,
+    ks0,
+    ks1,
+    ks2,
+    vs0,
+    vs1,
+    vs2,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
 ):
     N: tl.constexpr = CONFIG.block_n
     value_scale = tl.load(
         ValueScale
-        + batch * CONFIG.v_scale_strides[0]
-        + head // CONFIG.kv_head_repeat * CONFIG.v_scale_strides[1]
-        + column_tile * (N // 128) * CONFIG.v_scale_strides[2]
+        + batch * vs0
+        + (head >> kv_head_repeat_shift) * vs1
+        + column_tile * (N // 128) * vs2
     )
     scale_bits = value_scale.to(tl.int32, bitcast=True) & 2147483647
     if scale_bits > RESIDUAL_SCALE_BITS:
@@ -555,6 +655,24 @@ def native_prepare_probability(
             sub,
             CONFIG,
             True,
+            G,
+            group_shift,
+            kv_head_repeat_shift,
+            qs0,
+            qs1,
+            qs2,
+            ks0,
+            ks1,
+            ks2,
+            scale,
+            causal,
+            left,
+            right,
+            softcap,
+            has_softcap,
+            has_alibi,
+            alibi_batch_stride,
+            alibi_head_stride,
         )
     else:
         native_softmax_block(
@@ -576,6 +694,24 @@ def native_prepare_probability(
             sub,
             CONFIG,
             False,
+            G,
+            group_shift,
+            kv_head_repeat_shift,
+            qs0,
+            qs1,
+            qs2,
+            ks0,
+            ks1,
+            ks2,
+            scale,
+            causal,
+            left,
+            right,
+            softcap,
+            has_softcap,
+            has_alibi,
+            alibi_batch_stride,
+            alibi_head_stride,
         )
 
 
@@ -590,6 +726,10 @@ def native_accumulate_product(
     column_tile,
     sub,
     CONFIG: tl.constexpr,
+    kv_head_repeat_shift,
+    vs0,
+    vs1,
+    vs2,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
@@ -600,9 +740,9 @@ def native_accumulate_product(
     )
     value_scale = tl.load(
         ValueScale
-        + batch * CONFIG.v_scale_strides[0]
-        + head // CONFIG.kv_head_repeat * CONFIG.v_scale_strides[1]
-        + column_tile * (N // 128) * CONFIG.v_scale_strides[2]
+        + batch * vs0
+        + (head >> kv_head_repeat_shift) * vs1
+        + column_tile * (N // 128) * vs2
     )
     slot = column_tile % 2
     for piece in tl.range(0, VR, CHUNK, loop_unroll_factor=1, disable_licm=True):
@@ -632,16 +772,23 @@ def write_output(
     nq,
     sub,
     CONFIG: tl.constexpr,
+    kv_heads,
+    G,
+    query_capacity,
+    total_query,
+    output_stride,
+    uniform_q_length,
+    uniform_q_exact,
+    write_lse,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
-    G: tl.constexpr = CONFIG.group
     VR: tl.constexpr = M // 2
     CHUNK: tl.constexpr = (
         16 if VR >= 16 and M <= 256 and (N <= 256) else 8 if VR >= 8 else VR
     )
-    output_base = (batch * CONFIG.kv_heads + head) * CONFIG.query_capacity * G
+    output_base = (batch * kv_heads + head) * query_capacity * G
     for piece in tl.range(0, VR, CHUNK, loop_unroll_factor=1, disable_licm=True):
         acc_slot = tle.dsa.subview(AccState, [piece, 0], [CHUNK, D], [1, 1])
         sum_slot = tle.dsa.subview(SumState, [piece], [CHUNK], [1])
@@ -650,49 +797,37 @@ def write_output(
         output = accumulator / tl.where(denominator > 0, denominator, 1)[:, None]
         row = tile * M + sub * VR + piece
         if CONFIG.direct_output:
-            if CONFIG.uniform_q_length > 0:
-                begin = batch * CONFIG.uniform_q_length
+            if uniform_q_length > 0:
+                begin = batch * uniform_q_length
             else:
                 begin = tl.load(Cuq + batch)
-            row = tile * M + sub * VR + piece
             target = tl.make_block_ptr(
-                Output + begin * CONFIG.output_stride + head * G * D,
-                (nq, G * D),
-                (CONFIG.output_stride, 1),
-                (row // G, 0),
-                (CHUNK // G, G * D),
+                Output + begin * output_stride + head * D,
+                (nq, D),
+                (output_stride, 1),
+                (row, 0),
+                (CHUNK, D),
                 (1, 0),
             )
-            if (
-                CONFIG.uniform_q_length > 0
-                and CONFIG.uniform_q_length == CONFIG.query_capacity
-            ):
-                tl.store(
-                    target,
-                    output.to(Output.dtype.element_ty).reshape((CHUNK // G, G * D)),
-                )
-            elif row // G + CHUNK // G <= nq:
-                tl.store(
-                    target,
-                    output.to(Output.dtype.element_ty).reshape((CHUNK // G, G * D)),
-                )
+            if (uniform_q_exact != 0) | (row + CHUNK <= nq):
+                tl.store(target, output.to(Output.dtype.element_ty))
             else:
                 tl.store(
                     target,
-                    output.to(Output.dtype.element_ty).reshape((CHUNK // G, G * D)),
+                    output.to(Output.dtype.element_ty),
                     boundary_check=(0,),
                 )
         else:
             target = tl.make_block_ptr(
                 Output + output_base * D,
-                (CONFIG.query_capacity * G, D),
+                (query_capacity * G, D),
                 (D, 1),
                 (row, 0),
                 (CHUNK, D),
                 (1, 0),
             )
             tl.store(target, output.to(Output.dtype.element_ty))
-        if CONFIG.write_lse:
+        if write_lse != 0:
             max_slot = tle.dsa.subview(MaxState, [piece], [CHUNK], [1])
             maximum = tle.dsa.to_tensor(max_slot, writable=False)
             lse = tl.where(
@@ -702,25 +837,16 @@ def write_output(
             )
             if CONFIG.direct_output:
                 lane = tl.arange(0, CHUNK)
-                query_row = (row + lane) // G
-                query_head = head * G + (row + lane) % G
-                if (
-                    CONFIG.uniform_q_length > 0
-                    and CONFIG.uniform_q_length == CONFIG.query_capacity
-                ):
-                    tl.store(
-                        LSE + query_head * CONFIG.total_query + begin + query_row, lse
-                    )
-                else:
-                    tl.store(
-                        LSE + query_head * CONFIG.total_query + begin + query_row,
-                        lse,
-                        query_row < nq,
-                    )
+                query_row = row + lane
+                tl.store(
+                    LSE + head * total_query + begin + query_row,
+                    lse,
+                    query_row < nq,
+                )
             else:
                 lse_ptr = tl.make_block_ptr(
                     LSE + output_base,
-                    (CONFIG.query_capacity * G,),
+                    (query_capacity * G,),
                     (1,),
                     (row,),
                     (CHUNK,),
@@ -750,49 +876,81 @@ def native_vector_main(
     CONFIG: tl.constexpr,
     Flags,
     UnsafeCount,
+    B,
+    HK,
+    G,
+    group_shift,
+    kv_head_repeat_shift,
+    query_capacity,
+    query_tiles,
+    total_query,
+    output_stride,
+    cores,
+    qs0,
+    qs1,
+    qs2,
+    ks0,
+    ks1,
+    ks2,
+    vs0,
+    vs1,
+    vs2,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
+    uniform_q_length,
+    write_lse,
+    has_worklist,
+    filter_flags,
+    aggregate_flags,
+    uniform_q_exact,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
     VR: tl.constexpr = M // 2
-    G: tl.constexpr = CONFIG.group
-    B: tl.constexpr = CONFIG.batch
-    HK: tl.constexpr = CONFIG.kv_heads
+    q_rows = M >> group_shift
     core = tl.program_id(0)
     sub = al.sub_vec_id().to(tl.int32)
     max_state = tle.dsa.alloc([VR], tl.float32, tle.dsa.ascend.UB)
     sum_state = tle.dsa.alloc([VR], tl.float32, tle.dsa.ascend.UB)
     alpha_state = tle.dsa.alloc([2 * VR], tl.float32, tle.dsa.ascend.UB)
     acc_state = tle.dsa.alloc([VR, D], tl.float32, tle.dsa.ascend.UB)
-    if CONFIG.has_worklist:
+    if has_worklist != 0:
         work_count = tl.load(Counts)
     else:
-        work_count = CONFIG.query_tiles * B
-    if CONFIG.aggregate_flags:
+        work_count = query_tiles * B
+    if aggregate_flags != 0:
         if tl.load(UnsafeCount) == 0:
             work_count = 0
         else:
             pass
     else:
         pass
-    for task in tl.range(core, work_count * HK, CONFIG.cores, disable_licm=True):
-        if CONFIG.has_worklist:
+    for task in tl.range(core, work_count * HK, cores, disable_licm=True):
+        if has_worklist != 0:
             tile = tl.load(QueryTile + task // HK)
             batch = tl.load(QueryBatch + task // HK)
         else:
             tile = task // (B * HK)
             batch = task // HK % B
         head = task % HK
-        if CONFIG.uniform_q_length > 0:
-            nq = CONFIG.uniform_q_length
+        if uniform_q_length > 0:
+            nq = uniform_q_length
         else:
             nq = tl.load(Cuq + batch + 1) - tl.load(Cuq + batch)
         nk = tl.load(Used + batch)
-        if CONFIG.filter_flags:
+        if filter_flags != 0:
             required = tl.load(Flags + task * 256) | tl.load(Flags + task * 256 + 128)
         else:
             required = 1
-        if (tile * (M // G) < nq) & (required != 0):
+        if (tile * q_rows < nq) & (required != 0):
             zero = ub_zero()
             negative_infinity = (zero.to(tl.uint32, bitcast=True) | 0xFF800000).to(
                 tl.float32, bitcast=True
@@ -803,8 +961,8 @@ def native_vector_main(
             tle.dsa.to_buffer(tl.full((VR,), zero, tl.float32), bind_buffer=sum_state)
             tle.dsa.to_buffer(tl.full((VR, D), zero, tl.float32), bind_buffer=acc_state)
             end = nk
-            if CONFIG.causal:
-                end = tl.minimum(nk, (tile + 1) * (M // G) + nk - nq)
+            if causal != 0:
+                end = tl.minimum(nk, (tile + 1) * q_rows + nk - nq)
             else:
                 pass
             count = tl.cdiv(tl.maximum(end, 0), N)
@@ -828,6 +986,27 @@ def native_vector_main(
                     0,
                     sub,
                     CONFIG,
+                    G,
+                    group_shift,
+                    kv_head_repeat_shift,
+                    qs0,
+                    qs1,
+                    qs2,
+                    ks0,
+                    ks1,
+                    ks2,
+                    vs0,
+                    vs1,
+                    vs2,
+                    scale,
+                    causal,
+                    left,
+                    right,
+                    softcap,
+                    has_softcap,
+                    has_alibi,
+                    alibi_batch_stride,
+                    alibi_head_stride,
                 )
                 stage_sync(0, 1, False)
                 for column_tile in tl.range(0, count, disable_licm=True):
@@ -853,6 +1032,27 @@ def native_vector_main(
                             column_tile + 1,
                             sub,
                             CONFIG,
+                            G,
+                            group_shift,
+                            kv_head_repeat_shift,
+                            qs0,
+                            qs1,
+                            qs2,
+                            ks0,
+                            ks1,
+                            ks2,
+                            vs0,
+                            vs1,
+                            vs2,
+                            scale,
+                            causal,
+                            left,
+                            right,
+                            softcap,
+                            has_softcap,
+                            has_alibi,
+                            alibi_batch_stride,
+                            alibi_head_stride,
                         )
                         stage_sync(next_slot, 1, False)
                     else:
@@ -868,6 +1068,10 @@ def native_vector_main(
                         column_tile,
                         sub,
                         CONFIG,
+                        kv_head_repeat_shift,
+                        vs0,
+                        vs1,
+                        vs2,
                     )
             else:
                 pass
@@ -884,13 +1088,21 @@ def native_vector_main(
                 nq,
                 sub,
                 CONFIG,
+                HK,
+                G,
+                query_capacity,
+                total_query,
+                output_stride,
+                uniform_q_length,
+                uniform_q_exact,
+                write_lse,
             )
         else:
             pass
     al.sync_block_set("vector", "cube", 6, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_NATIVE_DO_NOT_SPECIALIZE)
 def native_tle_attention(
     Query,
     Key,
@@ -910,8 +1122,47 @@ def native_tle_attention(
     Probability,
     Product,
     CONFIG: tl.constexpr,
-    Flags=None,
-    UnsafeCount=None,
+    batch,
+    kv_heads,
+    group,
+    group_shift,
+    kv_head_repeat_shift,
+    query_capacity,
+    key_capacity,
+    query_tiles,
+    total_query,
+    output_stride,
+    qs0,
+    qs1,
+    qs2,
+    ks0,
+    ks1,
+    ks2,
+    vs0,
+    vs1,
+    vs2,
+    scale,
+    cores,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
+    uniform_q_length,
+    query_stride,
+    task_offset,
+    tile_shift,
+    write_lse,
+    has_worklist,
+    filter_flags,
+    aggregate_flags,
+    key_head_major,
+    uniform_q_exact,
+    Flags,
+    UnsafeCount,
 ):
     with al.scope(core_mode="cube"):
         native_cube_main(
@@ -930,6 +1181,25 @@ def native_tle_attention(
             CONFIG,
             Flags,
             UnsafeCount,
+            batch,
+            kv_heads,
+            group,
+            group_shift,
+            kv_head_repeat_shift,
+            query_capacity,
+            key_capacity,
+            query_tiles,
+            cores,
+            vs0,
+            vs1,
+            vs2,
+            causal,
+            uniform_q_length,
+            query_stride,
+            has_worklist,
+            filter_flags,
+            aggregate_flags,
+            key_head_major,
         )
     with al.scope(core_mode="vector"):
         native_vector_main(
@@ -950,6 +1220,40 @@ def native_tle_attention(
             CONFIG,
             Flags,
             UnsafeCount,
+            batch,
+            kv_heads,
+            group,
+            group_shift,
+            kv_head_repeat_shift,
+            query_capacity,
+            query_tiles,
+            total_query,
+            output_stride,
+            cores,
+            qs0,
+            qs1,
+            qs2,
+            ks0,
+            ks1,
+            ks2,
+            vs0,
+            vs1,
+            vs2,
+            scale,
+            causal,
+            left,
+            right,
+            softcap,
+            has_softcap,
+            has_alibi,
+            alibi_batch_stride,
+            alibi_head_stride,
+            uniform_q_length,
+            write_lse,
+            has_worklist,
+            filter_flags,
+            aggregate_flags,
+            uniform_q_exact,
         )
 
 
@@ -957,7 +1261,9 @@ def native_tle_attention(
 
 
 @triton.jit
-def prefill_cube_score(query, Key, Score, column, CONFIG: tl.constexpr):
+def prefill_cube_score(
+    query, Key, Score, column, CONFIG: tl.constexpr, key_capacity, key_row_stride
+):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
@@ -965,15 +1271,8 @@ def prefill_cube_score(query, Key, Score, column, CONFIG: tl.constexpr):
     for piece in range(0, N, CN):
         kp = tl.make_block_ptr(
             Key,
-            (CONFIG.key_capacity, D),
-            (
-                (
-                    D
-                    if CONFIG.key_head_major
-                    else CONFIG.kv_heads // CONFIG.kv_head_repeat * D
-                ),
-                1,
-            ),
+            (key_capacity, D),
+            (key_row_stride, 1),
             (column * N + piece, 0),
             (CN, D),
             (1, 0),
@@ -996,6 +1295,9 @@ def cube_loop(
     count,
     CONFIG: tl.constexpr,
     RESIDUAL: tl.constexpr,
+    key_capacity,
+    key_row_stride,
+    q_row_stride,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
@@ -1003,14 +1305,22 @@ def cube_loop(
     qp = tl.make_block_ptr(
         Query,
         (M, D),
-        (CONFIG.query_stride if CONFIG.query_stride > 0 else D, 1),
+        (q_row_stride, 1),
         (0, 0),
         (M, D),
         (1, 0),
     )
     query = tl.load(qp)
     accumulator = tl.zeros((M, D), tl.float32)
-    prefill_cube_score(query, Key, Score + core * (2 * M * N) + 0 * M * N, 0, CONFIG)
+    prefill_cube_score(
+        query,
+        Key,
+        Score + core * (2 * M * N) + 0 * M * N,
+        0,
+        CONFIG,
+        key_capacity,
+        key_row_stride,
+    )
     stage_sync(0, 0, False)
     for column in tl.range(0, count, disable_licm=True):
         slot = column & 1
@@ -1021,13 +1331,15 @@ def cube_loop(
                 Score + core * (2 * M * N) + (column + 1 & 1) * M * N,
                 column + 1,
                 CONFIG,
+                key_capacity,
+                key_row_stride,
             )
             stage_sync(column + 1 & 1, 0, False)
         else:
             pass
         if N <= 256:
             value_ptr = tl.make_block_ptr(
-                Value, (CONFIG.key_capacity, D), (D, 1), (column * N, 0), (N, D), (1, 0)
+                Value, (key_capacity, D), (D, 1), (column * N, 0), (N, D), (1, 0)
             )
             prefetched_value = tl.load(value_ptr)
         else:
@@ -1045,7 +1357,7 @@ def cube_loop(
             )
             vp = tl.make_block_ptr(
                 Value,
-                (CONFIG.key_capacity, D),
+                (key_capacity, D),
                 (D, 1),
                 (column * N + piece, 0),
                 (KN, D),
@@ -1090,96 +1402,88 @@ def prefill_cube_main(
     Product,
     Flags,
     CONFIG: tl.constexpr,
+    B,
+    HK,
+    G,
+    group_shift,
+    kv_head_repeat_shift,
+    query_capacity,
+    key_capacity,
+    query_tiles,
+    cores,
+    vs0,
+    vs1,
+    causal,
+    uniform_q_length,
+    query_stride,
+    task_offset,
+    tile_shift,
+    has_worklist,
+    key_head_major,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
-    HK: tl.constexpr = CONFIG.kv_heads
-    B: tl.constexpr = CONFIG.batch
-    G: tl.constexpr = CONFIG.group
+    q_rows = M >> group_shift
+    kv_heads_phys = HK >> kv_head_repeat_shift
+    kv_capacity = key_capacity.to(tl.int64)
+    key_row_stride = tl.where(key_head_major != 0, D, kv_heads_phys * D)
+    q_row_stride = tl.where(query_stride > 0, query_stride, D)
     core = tl.program_id(0)
-    if CONFIG.has_worklist:
+    if has_worklist != 0:
         work_count = tl.load(Counts)
     else:
-        work_count = CONFIG.query_tiles * B
-    for linear_task in tl.range(core, work_count * HK, CONFIG.cores, disable_licm=True):
-        if CONFIG.task_offset > 0:
-            shifted = (linear_task + CONFIG.task_offset) % (CONFIG.query_tiles * B * HK)
+        work_count = query_tiles * B
+    for linear_task in tl.range(core, work_count * HK, cores, disable_licm=True):
+        if task_offset > 0:
+            shifted = (linear_task + task_offset) % (query_tiles * B * HK)
             shifted_head = shifted % HK
             shifted_tile = (
                 shifted // (B * HK)
-                + shifted_head // CONFIG.kv_head_repeat * CONFIG.tile_shift
-            ) % CONFIG.query_tiles
+                + (shifted_head >> kv_head_repeat_shift) * tile_shift
+            ) % query_tiles
             task = (shifted_tile * B + shifted // HK % B) * HK + shifted_head
         else:
             task = linear_task
-        if CONFIG.has_worklist:
+        if has_worklist != 0:
             batch = tl.load(QBatch + task // HK)
             tile = tl.load(QTile + task // HK)
         else:
             batch = task // HK % B
             tile = task // (B * HK)
         head = task % HK
-        if CONFIG.uniform_q_length > 0:
-            nq = CONFIG.uniform_q_length
+        phys_head = head >> kv_head_repeat_shift
+        if uniform_q_length > 0:
+            nq = uniform_q_length
         else:
             nq = tl.load(Cuq + batch + 1) - tl.load(Cuq + batch)
         nk = tl.load(Used + batch)
-        if tile * (M // G) < nq:
+        if tile * q_rows < nq:
             end = nk
-            if CONFIG.causal:
-                end = tl.minimum(nk, (tile + 1) * (M // G) + nk - nq)
+            if causal != 0:
+                end = tl.minimum(nk, (tile + 1) * q_rows + nk - nq)
             else:
                 pass
             count = tl.cdiv(tl.maximum(end, 0), N)
             if count > 0:
-                if CONFIG.query_stride > 0:
+                if query_stride > 0:
                     query = (
                         Query
-                        + (batch * CONFIG.uniform_q_length + tile * M)
-                        * CONFIG.query_stride
+                        + (batch * uniform_q_length + tile * M) * query_stride
                         + head * D
                     )
                 else:
                     query = (
                         Query
-                        + ((batch * HK + head) * CONFIG.query_capacity * G + tile * M)
-                        * D
+                        + ((batch * HK + head) * query_capacity * G + tile * M) * D
                     )
-                if CONFIG.key_head_major:
-                    key = (
-                        Key
-                        + (
-                            batch * (HK // CONFIG.kv_head_repeat)
-                            + head // CONFIG.kv_head_repeat
-                        )
-                        * CONFIG.key_capacity
-                        * D
-                    )
+                if key_head_major != 0:
+                    key = Key + (batch * kv_heads_phys + phys_head) * kv_capacity * D
                 else:
-                    key = (
-                        Key
-                        + (
-                            batch * CONFIG.key_capacity * (HK // CONFIG.kv_head_repeat)
-                            + head // CONFIG.kv_head_repeat
-                        )
-                        * D
-                    )
-                value = (
-                    Value
-                    + (
-                        batch * (HK // CONFIG.kv_head_repeat)
-                        + head // CONFIG.kv_head_repeat
-                    )
-                    * CONFIG.key_capacity
-                    * D
-                )
+                    key = Key + (batch * kv_capacity * kv_heads_phys + phys_head) * D
+                value = Value + (batch * kv_heads_phys + phys_head) * kv_capacity * D
                 flag = Flags + task * 256
-                vs = tl.load(
-                    VS
-                    + batch * CONFIG.v_scale_strides[0]
-                    + head // CONFIG.kv_head_repeat * CONFIG.v_scale_strides[1]
-                )
+                vs = tl.load(VS + batch * vs0 + phys_head * vs1)
                 if not vs.to(tl.int32, bitcast=True) & 2147483647 > RESIDUAL_SCALE_BITS:
                     cube_loop(
                         query,
@@ -1193,6 +1497,9 @@ def prefill_cube_main(
                         count,
                         CONFIG,
                         False,
+                        key_capacity,
+                        key_row_stride,
+                        q_row_stride,
                     )
                 else:
                     pass
@@ -1221,6 +1528,8 @@ def prepare_block(
     RESIDUAL: tl.constexpr,
     MASKED: tl.constexpr,
     FIRST: tl.constexpr,
+    group_shift,
+    causal,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
@@ -1228,6 +1537,7 @@ def prepare_block(
     C: tl.constexpr = (
         CONFIG.vector_elements // N if VR >= CONFIG.vector_elements // N else VR
     )
+    q_rows_per_tile = M >> group_shift
     any_update = tl.full((), 0, tl.int32)
     for piece in tl.range(0, VR, C, disable_licm=True, loop_unroll_factor=1):
         rows = sub * VR + piece + tl.arange(0, C)
@@ -1236,16 +1546,18 @@ def prepare_block(
             Score, (M, N), (N, 1), (sub * VR + piece, 0), (C, N), (1, 0)
         )
         if MASKED:
-            qr = tile * (M // CONFIG.group) + rows // CONFIG.group
-            kc = column * N + tl.arange(0, N)
-            valid = (qr[:, None] < nq) & (kc[None, :] < nk)
-            if CONFIG.causal:
-                valid &= kc[None, :] <= qr[:, None] + nk - nq
+            if CONFIG.group_is_one:
+                qr = tile * M + rows
             else:
-                pass
+                qr = tile * q_rows_per_tile + (rows >> group_shift)
+            kc = column * N + tl.arange(0, N)
+            anchor = qr + nk - nq
+            max_col = anchor * 0 + (nk - 1)
+            col_limit = tl.where(causal != 0, tl.minimum(max_col, anchor), max_col)
+            valid = (qr[:, None] < nq) & (kc[None, :] <= col_limit[:, None])
         else:
             pass
-        if CONFIG.group == 1:
+        if CONFIG.group_is_one:
             scores = tl.load(sp).to(tl.float32) * qp
         else:
             scores = tl.load(sp).to(tl.float32) * qp[:, None]
@@ -1298,12 +1610,14 @@ def prepare_selected(
     bits,
     CONFIG: tl.constexpr,
     FIRST: tl.constexpr,
+    group_shift,
+    causal,
 ):
-    query_rows: tl.constexpr = CONFIG.block_m // CONFIG.group
-    half_rows: tl.constexpr = query_rows // 2
+    query_rows = CONFIG.block_m >> group_shift
+    half_rows = query_rows >> 1
     rows_full = tile * query_rows + (sub + 1) * half_rows <= nq
     columns_full = (column + 1) * CONFIG.block_n <= nk
-    if CONFIG.causal:
+    if causal != 0:
         columns_full &= (
             column + 1
         ) * CONFIG.block_n <= tile * query_rows + sub * half_rows + nk - nq + 1
@@ -1328,6 +1642,8 @@ def prepare_selected(
             False,
             False,
             FIRST,
+            group_shift,
+            causal,
         )
     else:
         required = prepare_block(
@@ -1347,6 +1663,8 @@ def prepare_selected(
             False,
             True,
             FIRST,
+            group_shift,
+            causal,
         )
     return required
 
@@ -1369,81 +1687,89 @@ def prefill_vector_main(
     Flags,
     CONFIG: tl.constexpr,
     UnsafeCount,
+    B,
+    HK,
+    G,
+    group_shift,
+    kv_head_repeat_shift,
+    query_capacity,
+    query_tiles,
+    total_query,
+    output_stride,
+    cores,
+    qs0,
+    qs1,
+    ks0,
+    ks1,
+    vs0,
+    vs1,
+    scale,
+    causal,
+    uniform_q_length,
+    task_offset,
+    tile_shift,
+    write_lse,
+    has_worklist,
+    uniform_q_exact,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
-    G: tl.constexpr = CONFIG.group
-    HK: tl.constexpr = CONFIG.kv_heads
-    B: tl.constexpr = CONFIG.batch
     VR: tl.constexpr = M // 2
     C: tl.constexpr = (
         CONFIG.vector_elements // N if VR >= CONFIG.vector_elements // N else VR
     )
+    q_rows = M >> group_shift
+    group_mask = G - 1
     core = tl.program_id(0)
     sub = al.sub_vec_id().to(tl.int32)
     denominator = tle.dsa.alloc([VR], tl.float32, tle.dsa.ascend.UB)
-    if CONFIG.has_worklist:
+    if has_worklist != 0:
         work_count = tl.load(Counts)
     else:
-        work_count = CONFIG.query_tiles * B
-    for linear_task in tl.range(core, work_count * HK, CONFIG.cores, disable_licm=True):
-        if CONFIG.task_offset > 0:
-            shifted = (linear_task + CONFIG.task_offset) % (CONFIG.query_tiles * B * HK)
+        work_count = query_tiles * B
+    for linear_task in tl.range(core, work_count * HK, cores, disable_licm=True):
+        if task_offset > 0:
+            shifted = (linear_task + task_offset) % (query_tiles * B * HK)
             shifted_head = shifted % HK
             shifted_tile = (
                 shifted // (B * HK)
-                + shifted_head // CONFIG.kv_head_repeat * CONFIG.tile_shift
-            ) % CONFIG.query_tiles
+                + (shifted_head >> kv_head_repeat_shift) * tile_shift
+            ) % query_tiles
             task = (shifted_tile * B + shifted // HK % B) * HK + shifted_head
         else:
             task = linear_task
-        if CONFIG.has_worklist:
+        if has_worklist != 0:
             batch = tl.load(QBatch + task // HK)
             tile = tl.load(QTile + task // HK)
         else:
             batch = task // HK % B
             tile = task // (B * HK)
         head = task % HK
-        if CONFIG.uniform_q_length > 0:
-            nq = CONFIG.uniform_q_length
+        phys_head = head >> kv_head_repeat_shift
+        if uniform_q_length > 0:
+            nq = uniform_q_length
         else:
             nq = tl.load(Cuq + batch + 1) - tl.load(Cuq + batch)
         nk = tl.load(Used + batch)
-        if tile * (M // G) < nq:
-            vs = tl.load(
-                VS
-                + batch * CONFIG.v_scale_strides[0]
-                + head // CONFIG.kv_head_repeat * CONFIG.v_scale_strides[1]
-            )
+        if tile * q_rows < nq:
+            vs = tl.load(VS + batch * vs0 + phys_head * vs1)
             bits = vs.to(tl.int32, bitcast=True) & 2147483647
             if bits <= RESIDUAL_SCALE_BITS:
                 zero = ub_zero()
                 tle.dsa.to_buffer(
                     tl.full((VR,), zero, tl.float32), bind_buffer=denominator
                 )
-                if G == 1:
-                    qs = tl.load(
-                        QS
-                        + batch * CONFIG.q_scale_strides[0]
-                        + head * CONFIG.q_scale_strides[1]
-                    )
+                if CONFIG.group_is_one:
+                    qs = tl.load(QS + batch * qs0 + head * qs1)
                 else:
-                    qheads = head * G + (sub * VR + tl.arange(0, C) & G - 1)
-                    qs = tl.load(
-                        QS
-                        + batch * CONFIG.q_scale_strides[0]
-                        + qheads * CONFIG.q_scale_strides[1]
-                    )
-                ks = tl.load(
-                    KS
-                    + batch * CONFIG.k_scale_strides[0]
-                    + head // CONFIG.kv_head_repeat * CONFIG.k_scale_strides[1]
-                )
-                coefficients = qs * ks * CONFIG.scale
+                    qheads = head * G + ((sub * VR + tl.arange(0, C)) & group_mask)
+                    qs = tl.load(QS + batch * qs0 + qheads * qs1)
+                ks = tl.load(KS + batch * ks0 + phys_head * ks1)
+                coefficients = qs * ks * scale
                 end = nk
-                if CONFIG.causal:
-                    end = tl.minimum(nk, (tile + 1) * (M // G) + nk - nq)
+                if causal != 0:
+                    end = tl.minimum(nk, (tile + 1) * q_rows + nk - nq)
                 else:
                     pass
                 count = tl.cdiv(tl.maximum(end, 0), N)
@@ -1468,6 +1794,8 @@ def prefill_vector_main(
                         bits,
                         CONFIG,
                         True,
+                        group_shift,
+                        causal,
                     )
                     stage_sync(0, 1, False)
                     for column in tl.range(1, count, disable_licm=True):
@@ -1493,6 +1821,8 @@ def prefill_vector_main(
                             bits,
                             CONFIG,
                             False,
+                            group_shift,
+                            causal,
                         )
                         stage_sync(slot, 1, False)
                     al.sync_block_wait(
@@ -1522,11 +1852,11 @@ def prefill_vector_main(
                         + core * (M * D)
                         + (sub * VR + piece + tl.arange(0, 16)) * D
                     )
-                    query_row = (
-                        tile * (M // G) + (sub * VR + piece + tl.arange(0, 16)) // G
+                    query_row = tile * q_rows + (
+                        (sub * VR + piece + tl.arange(0, 16)) >> group_shift
                     )
                     has_keys = (query_row < nq) & (nk > 0)
-                    if CONFIG.causal:
+                    if causal != 0:
                         has_keys &= query_row + nk - nq >= 0
                     else:
                         pass
@@ -1534,89 +1864,54 @@ def prefill_vector_main(
                         has_keys & ((sums < 1.0) | ~(tl.abs(sample) < float("inf")))
                     ).to(tl.int32)
                     output = numerator / tl.where(sums > 0, sums, 1)[:, None] * vs
-                    base = (batch * HK + head) * CONFIG.query_capacity * G
+                    base = (batch * HK + head) * query_capacity * G
+                    row = tile * M + sub * VR + piece
                     if CONFIG.direct_output:
-                        if CONFIG.uniform_q_length > 0:
-                            begin = batch * CONFIG.uniform_q_length
+                        if uniform_q_length > 0:
+                            begin = batch * uniform_q_length
                         else:
                             begin = tl.load(Cuq + batch)
-                        row = tile * M + sub * VR + piece
                         target = tl.make_block_ptr(
-                            Output + begin * CONFIG.output_stride + head * G * D,
-                            (nq, G * D),
-                            (CONFIG.output_stride, 1),
-                            (row // G, 0),
-                            (16 // G, G * D),
+                            Output + begin * output_stride + head * D,
+                            (nq, D),
+                            (output_stride, 1),
+                            (row, 0),
+                            (16, D),
                             (1, 0),
                         )
-                        if (
-                            CONFIG.uniform_q_length > 0
-                            and CONFIG.uniform_q_length == CONFIG.query_capacity
-                        ):
-                            tl.store(
-                                target,
-                                output.to(Output.dtype.element_ty).reshape(
-                                    (16 // G, G * D)
-                                ),
-                            )
-                        elif row // G + 16 // G <= nq:
-                            tl.store(
-                                target,
-                                output.to(Output.dtype.element_ty).reshape(
-                                    (16 // G, G * D)
-                                ),
-                            )
+                        if (uniform_q_exact != 0) | (row + 16 <= nq):
+                            tl.store(target, output.to(Output.dtype.element_ty))
                         else:
                             tl.store(
                                 target,
-                                output.to(Output.dtype.element_ty).reshape(
-                                    (16 // G, G * D)
-                                ),
+                                output.to(Output.dtype.element_ty),
                                 boundary_check=(0,),
                             )
                     else:
-                        row = tile * M + sub * VR + piece
-                        base = (batch * HK + head) * CONFIG.query_capacity * G
                         target = tl.make_block_ptr(
                             Output + base * D,
-                            (CONFIG.query_capacity * G, D),
+                            (query_capacity * G, D),
                             (D, 1),
                             (row, 0),
                             (16, D),
                             (1, 0),
                         )
                         tl.store(target, output.to(Output.dtype.element_ty))
-                    if CONFIG.write_lse:
+                    if write_lse != 0:
                         maxima = tl.full((16,), -2.772588722239781, tl.float32)
                         lse = tl.where(sums > 0, maxima + tl.log(sums), float("inf"))
                         if CONFIG.direct_output:
                             lane = tl.arange(0, 16)
-                            query_row = (row + lane) // G
-                            query_head = head * G + (row + lane) % G
-                            if (
-                                CONFIG.uniform_q_length > 0
-                                and CONFIG.uniform_q_length == CONFIG.query_capacity
-                            ):
-                                tl.store(
-                                    LSE
-                                    + query_head * CONFIG.total_query
-                                    + begin
-                                    + query_row,
-                                    lse,
-                                )
-                            else:
-                                tl.store(
-                                    LSE
-                                    + query_head * CONFIG.total_query
-                                    + begin
-                                    + query_row,
-                                    lse,
-                                    query_row < nq,
-                                )
+                            query_row = row + lane
+                            tl.store(
+                                LSE + head * total_query + begin + query_row,
+                                lse,
+                                query_row < nq,
+                            )
                         else:
                             lp = tl.make_block_ptr(
                                 LSE + base,
-                                (CONFIG.query_capacity * G,),
+                                (query_capacity * G,),
                                 (1,),
                                 (row,),
                                 (16,),
@@ -1650,7 +1945,7 @@ def prefill_vector_main(
     al.sync_block_set("vector", "cube", 6, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_NATIVE_DO_NOT_SPECIALIZE)
 def prefill_attention(
     Query,
     Key,
@@ -1671,6 +1966,45 @@ def prefill_attention(
     Product,
     Flags,
     CONFIG: tl.constexpr,
+    batch,
+    kv_heads,
+    group,
+    group_shift,
+    kv_head_repeat_shift,
+    query_capacity,
+    key_capacity,
+    query_tiles,
+    total_query,
+    output_stride,
+    qs0,
+    qs1,
+    qs2,
+    ks0,
+    ks1,
+    ks2,
+    vs0,
+    vs1,
+    vs2,
+    scale,
+    cores,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
+    uniform_q_length,
+    query_stride,
+    task_offset,
+    tile_shift,
+    write_lse,
+    has_worklist,
+    filter_flags,
+    aggregate_flags,
+    key_head_major,
+    uniform_q_exact,
     UnsafeCount,
 ):
     with al.scope(core_mode="cube"):
@@ -1689,6 +2023,24 @@ def prefill_attention(
             Product,
             Flags,
             CONFIG,
+            batch,
+            kv_heads,
+            group,
+            group_shift,
+            kv_head_repeat_shift,
+            query_capacity,
+            key_capacity,
+            query_tiles,
+            cores,
+            vs0,
+            vs1,
+            causal,
+            uniform_q_length,
+            query_stride,
+            task_offset,
+            tile_shift,
+            has_worklist,
+            key_head_major,
         )
     with al.scope(core_mode="vector"):
         prefill_vector_main(
@@ -1708,6 +2060,30 @@ def prefill_attention(
             Flags,
             CONFIG,
             UnsafeCount,
+            batch,
+            kv_heads,
+            group,
+            group_shift,
+            kv_head_repeat_shift,
+            query_capacity,
+            query_tiles,
+            total_query,
+            output_stride,
+            cores,
+            qs0,
+            qs1,
+            ks0,
+            ks1,
+            vs0,
+            vs1,
+            scale,
+            causal,
+            uniform_q_length,
+            task_offset,
+            tile_shift,
+            write_lse,
+            has_worklist,
+            uniform_q_exact,
         )
 
 
@@ -1719,14 +2095,51 @@ class DecodeConfig(AttentionConfig):
     head_pack: int = 4
     query_cap: int = 1
     probability_digits: int = 3
-    query_stride: int = 0
-    key_stride: int = 0
-    key_page_stride: int = 0
-    value_stride: int = 0
-    value_page_stride: int = 0
-    table_stride: int = 0
-    scale_blocks: int = 0
-    table_blocks: int = 0
+    kv_heads_const: int = 0
+    write_lse: bool = False
+
+
+_PREPARE_DECODE_DO_NOT_SPECIALIZE = [
+    "batch",
+    "key_capacity",
+    "query_stride",
+    "vs0",
+    "vs1",
+    "vs2",
+    "table_stride",
+    "key_stride",
+    "key_page_stride",
+    "value_stride",
+    "value_page_stride",
+    "attention_n",
+    "digits",
+]
+
+
+_DECODE_DO_NOT_SPECIALIZE = [
+    "batch",
+    "kv_heads",
+    "key_capacity",
+    "total_query",
+    "output_stride",
+    "qs0",
+    "qs1",
+    "ks0",
+    "ks1",
+    "ks2",
+    "vs0",
+    "vs1",
+    "vs2",
+    "scale",
+    "causal",
+    "left",
+    "right",
+    "softcap",
+    "has_softcap",
+    "has_alibi",
+    "alibi_batch_stride",
+    "alibi_head_stride",
+]
 
 
 @triton.jit
@@ -1734,10 +2147,10 @@ def pack_queries_diagonal(
     Query,
     Packed,
     Cuq,
-    B: tl.constexpr,
-    HKG: tl.constexpr,
+    B,
+    HKG,
     D: tl.constexpr,
-    SQ: tl.constexpr,
+    SQ,
     QC: tl.constexpr,
     PACK: tl.constexpr,
 ):
@@ -1810,41 +2223,42 @@ def decode_pack_key_value(
     PackedV,
     Table,
     Used,
-    batch: tl.constexpr,
+    batch,
     heads: tl.constexpr,
-    capacity: tl.constexpr,
+    capacity,
     page: tl.constexpr,
-    table_stride: tl.constexpr,
-    sk: tl.constexpr,
-    pk: tl.constexpr,
-    sv: tl.constexpr,
-    pv: tl.constexpr,
+    table_stride,
+    sk,
+    pk,
+    sv,
+    pv,
     D: tl.constexpr,
     Meta,
-    PAGES: tl.constexpr,
-    ATTENTION_N: tl.constexpr,
+    attention_n,
 ):
     W: tl.constexpr = heads * D
-    pages = tl.arange(0, PAGES)
     for sequence in range(tl.program_id(0), batch, 40):
         length = tl.load(Used + sequence)
         first = tl.load(Table + sequence * table_stride, length > 0, 0).to(tl.int64)
-        physical = tl.load(
-            Table + sequence * table_stride + pages, pages * page < length, 0
-        ).to(tl.int64)
-        contiguous = (
-            tl.sum(
-                tl.where(
-                    pages * page < length, (physical == first + pages).to(tl.int32), 1
-                ),
-                0,
+        num_pages = tl.cdiv(length, page)
+        contiguous = length % attention_n == 0
+        for pg_start in range(0, num_pages, 64):
+            pg = pg_start + tl.arange(0, 64)
+            valid_pg = pg < num_pages
+            physical = tl.load(Table + sequence * table_stride + pg, valid_pg, 0).to(
+                tl.int64
             )
-            == PAGES
-        )
-        contiguous &= length % ATTENTION_N == 0
+            chunk_ok = (
+                tl.sum(
+                    tl.where(valid_pg, (physical == first + pg).to(tl.int32), 1),
+                    0,
+                )
+                == 64
+            )
+            contiguous = contiguous & chunk_ok
         tl.store(Meta + sequence, tl.where(contiguous, first, -1).to(tl.int32))
         if not contiguous:
-            for logical in range(tl.cdiv(length, ATTENTION_N) * (ATTENTION_N // page)):
+            for logical in range(tl.cdiv(length, attention_n) * (attention_n // page)):
                 source_page = tl.load(
                     Table + sequence * table_stride + logical,
                     logical * page < length,
@@ -1854,7 +2268,7 @@ def decode_pack_key_value(
                     K + source_page * pk, (page, W), (sk, 1), (0, 0), (page, W), (1, 0)
                 )
                 target_k = tl.make_block_ptr(
-                    PackedK + sequence * capacity * W,
+                    PackedK + sequence.to(tl.int64) * capacity * W,
                     (capacity, W),
                     (W, 1),
                     (logical * page, 0),
@@ -1866,7 +2280,7 @@ def decode_pack_key_value(
                     V + source_page * pv, (page, W), (sv, 1), (0, 0), (page, W), (1, 0)
                 )
                 target_v = tl.make_block_ptr(
-                    PackedV + sequence * capacity * W,
+                    PackedV + sequence.to(tl.int64) * capacity * W,
                     (capacity, W),
                     (W, 1),
                     (logical * page, 0),
@@ -1878,48 +2292,69 @@ def decode_pack_key_value(
             pass
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_PREPARE_DECODE_DO_NOT_SPECIALIZE)
 def prepare_decode_inputs(
-    Q, Packed, K, V, Key, Value, Cuq, Used, Table, VS, Flags, Meta, CONFIG: tl.constexpr
+    Q,
+    Packed,
+    K,
+    V,
+    Key,
+    Value,
+    Cuq,
+    Used,
+    Table,
+    VS,
+    Flags,
+    Meta,
+    CONFIG: tl.constexpr,
+    batch,
+    key_capacity,
+    query_stride,
+    vs0,
+    vs1,
+    vs2,
+    table_stride,
+    key_stride,
+    key_page_stride,
+    value_stride,
+    value_page_stride,
+    attention_n,
+    digits,
 ):
-    DIGITS: tl.constexpr = CONFIG.probability_digits
-    B: tl.constexpr = CONFIG.batch
-    HKG: tl.constexpr = CONFIG.kv_heads // CONFIG.head_pack
+    HK: tl.constexpr = CONFIG.kv_heads_const
+    PACK: tl.constexpr = CONFIG.head_pack
+    HKG: tl.constexpr = HK // PACK
     D: tl.constexpr = CONFIG.dim
     QC: tl.constexpr = CONFIG.query_cap
-    PACK: tl.constexpr = CONFIG.head_pack
-    SQ: tl.constexpr = CONFIG.query_stride
-    SVB: tl.constexpr = CONFIG.v_scale_strides[0]
-    SVH: tl.constexpr = CONFIG.v_scale_strides[1]
-    SVK: tl.constexpr = CONFIG.v_scale_strides[2]
-    SCALE_PAD: tl.constexpr = CONFIG.scale_blocks
-    N: tl.constexpr = CONFIG.block_n
-    pack_queries_diagonal(Q, Packed, Cuq, B, HKG, D, SQ, QC, PACK)
-    scale_blocks = tl.arange(0, SCALE_PAD)
-    for task in range(tl.program_id(0), B * HKG, 40):
-        batch = task // HKG
+    pack_queries_diagonal(Q, Packed, Cuq, batch, HKG, D, query_stride, QC, PACK)
+    for task in range(tl.program_id(0), batch * HKG, 40):
+        seq = task // HKG
         head_group = task % HKG
-        nq = tl.load(Cuq + batch + 1) - tl.load(Cuq + batch)
+        nq = tl.load(Cuq + seq + 1) - tl.load(Cuq + seq)
         if nq > 0:
-            nk = tl.load(Used + batch)
+            nk = tl.load(Used + seq)
             heads = head_group * PACK + tl.arange(0, PACK)
-            if SVK == 0:
-                values = tl.load(VS + batch * SVB + heads * SVH)
+            if vs2 == 0:
+                values = tl.load(VS + seq * vs0 + heads * vs1)
                 maximum = tl.max(tl.abs(values), 0)
             else:
-                values = tl.load(
-                    VS
-                    + batch * SVB
-                    + heads[:, None] * SVH
-                    + scale_blocks[None, :] * SVK,
-                    scale_blocks[None, :] < tl.cdiv(nk, 128),
-                    0,
-                )
-                maximum = tl.max(tl.max(tl.abs(values), 1), 0)
+                num_scale_blocks = tl.cdiv(nk, 128)
+                maximum = tl.full((), 0.0, tl.float32)
+                for sb_start in range(0, num_scale_blocks, 64):
+                    sb = sb_start + tl.arange(0, 64)
+                    values = tl.load(
+                        VS + seq * vs0 + heads[:, None] * vs1 + sb[None, :] * vs2,
+                        sb[None, :] < num_scale_blocks,
+                        0.0,
+                    )
+                    maximum = tl.maximum(maximum, tl.max(tl.max(tl.abs(values), 1), 0))
             rounding = (
-                8.0 * (tl.cdiv(nk, N) + 4) * 5.960464477539063e-08 * (1.0 + 0.008 * nk)
+                8.0
+                * (tl.cdiv(nk, attention_n) + 4)
+                * 5.960464477539063e-08
+                * (1.0 + 0.008 * nk)
             )
-            if DIGITS == 2:
+            if digits == 2:
                 bound = 128.0 * maximum * rounding
                 index = tl.arange(0, 256)
                 payload = tl.where(
@@ -1935,7 +2370,7 @@ def prepare_decode_inputs(
                 quantization = nk * (1.0 / (2.0 * 2048383.0) + 1e-09)
                 bound = 128.0 * maximum * (quantization + rounding)
                 tl.store(Flags + task, (~(bound <= 0.01)).to(tl.int32))
-        elif DIGITS == 2:
+        elif digits == 2:
             target = tl.make_block_ptr(
                 Flags + task * 256, (256,), (1,), (0,), (256,), (0,)
             )
@@ -1949,36 +2384,39 @@ def prepare_decode_inputs(
         Value,
         Table,
         Used,
-        B,
-        CONFIG.kv_heads,
-        CONFIG.key_capacity,
+        batch,
+        HK,
+        key_capacity,
         16,
-        CONFIG.table_stride,
-        CONFIG.key_stride,
-        CONFIG.key_page_stride,
-        CONFIG.value_stride,
-        CONFIG.value_page_stride,
+        table_stride,
+        key_stride,
+        key_page_stride,
+        value_stride,
+        value_page_stride,
         D,
         Meta,
-        CONFIG.table_blocks,
-        N,
+        attention_n,
     )
 
 
 @triton.jit
-def decode_cube_score(Query, Key, Score, column_tile, nk, CONFIG: tl.constexpr):
+def decode_cube_score(
+    Query, Key, Score, column_tile, nk, CONFIG: tl.constexpr, key_capacity
+):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     DP: tl.constexpr = CONFIG.dim * CONFIG.head_pack
+    KEY_STRIDE: tl.constexpr = CONFIG.kv_heads_const * CONFIG.dim
     CN0: tl.constexpr = N if N <= 32768 // M else 32768 // M
     CN: tl.constexpr = CN0 if CN0 <= 131072 // DP else 131072 // DP
+    cap = tl.multiple_of(key_capacity, N)
     query_ptr = tl.make_block_ptr(Query, (M, DP), (DP, 1), (0, 0), (M, DP), (1, 0))
     query = tl.load(query_ptr)
     for column in range(0, N, CN):
         key_ptr = tl.make_block_ptr(
             Key,
-            (CONFIG.key_capacity, DP),
-            (CONFIG.kv_heads * CONFIG.dim, 1),
+            (cap, DP),
+            (KEY_STRIDE, 1),
             (column_tile * N + column, 0),
             (CN, DP),
             (1, 0),
@@ -1997,23 +2435,26 @@ def decode_cube_product(
     CONFIG: tl.constexpr,
     RESIDUAL: tl.constexpr,
     nk,
+    key_capacity,
 ):
     DIGITS: tl.constexpr = CONFIG.probability_digits
     PLANES: tl.constexpr = 2 if DIGITS == 2 else 4
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     DP: tl.constexpr = CONFIG.dim * CONFIG.head_pack
+    VAL_STRIDE: tl.constexpr = CONFIG.kv_heads_const * CONFIG.dim
     KN: tl.constexpr = (
         256
         if DIGITS == 2 and CONFIG.query_cap == 1 and (N >= 256)
         else 512 if N >= 512 else N
     )
+    cap = tl.multiple_of(key_capacity, N)
     accumulator = tl.zeros((PLANES * M, DP), tl.int32)
     for column in range(0, N, KN):
         vp = tl.make_block_ptr(
             Value,
-            (CONFIG.key_capacity, DP),
-            (CONFIG.kv_heads * CONFIG.dim, 1),
+            (cap, DP),
+            (VAL_STRIDE, 1),
             (column_tile * N + column, 0),
             (KN, DP),
             (1, 0),
@@ -2045,21 +2486,25 @@ def cube_task(
     nk,
     tile,
     CONFIG: tl.constexpr,
+    key_capacity,
+    causal,
 ):
     DIGITS: tl.constexpr = CONFIG.probability_digits
     PLANES: tl.constexpr = 2 if CONFIG.probability_digits == 2 else 4
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim * CONFIG.head_pack
-    Q_ROWS: tl.constexpr = M // CONFIG.group
+    Q_ROWS: tl.constexpr = M // 4
     end = nk
-    if CONFIG.causal:
+    if causal != 0:
         end = tl.minimum(nk, (tile + 1) * Q_ROWS + nk - nq)
     else:
         pass
     count = tl.cdiv(tl.maximum(end, 0), N)
     if count > 0:
-        decode_cube_score(query, key_base, Score + core * 2 * M * N, 0, nk, CONFIG)
+        decode_cube_score(
+            query, key_base, Score + core * 2 * M * N, 0, nk, CONFIG, key_capacity
+        )
         stage_sync(0, 0, False)
         for column_tile in tl.range(0, count, disable_licm=True):
             slot = column_tile % 2
@@ -2072,6 +2517,7 @@ def cube_task(
                     column_tile + 1,
                     nk,
                     CONFIG,
+                    key_capacity,
                 )
                 stage_sync(next_slot, 0, False)
             else:
@@ -2087,6 +2533,7 @@ def cube_task(
                 CONFIG,
                 False,
                 nk,
+                key_capacity,
             )
             stage_sync(slot, 2, False)
     else:
@@ -2108,14 +2555,17 @@ def decode_cube_main(
     Probability,
     Product,
     CONFIG: tl.constexpr,
+    B,
+    key_capacity,
+    causal,
 ):
     M: tl.constexpr = CONFIG.block_m
     D: tl.constexpr = CONFIG.dim
     PACK: tl.constexpr = CONFIG.head_pack
-    HK: tl.constexpr = CONFIG.kv_heads
+    HK: tl.constexpr = CONFIG.kv_heads_const
     HKG: tl.constexpr = HK // PACK
     core = tl.program_id(0)
-    for task in tl.range(core, CONFIG.batch * HKG, CONFIG.cores, disable_licm=True):
+    for task in tl.range(core, B * HKG, 20, disable_licm=True):
         batch = task // HKG
         head = task % HKG
         nq = tl.load(Cuq + batch + 1) - tl.load(Cuq + batch)
@@ -2136,12 +2586,14 @@ def decode_cube_main(
                     nk,
                     0,
                     CONFIG,
+                    key_capacity,
+                    causal,
                 )
             else:
                 cube_task(
                     query,
-                    Key + (batch * CONFIG.key_capacity * HK + head * PACK) * D,
-                    Value + (batch * CONFIG.key_capacity * HK + head * PACK) * D,
+                    Key + (batch.to(tl.int64) * key_capacity * HK + head * PACK) * D,
+                    Value + (batch.to(tl.int64) * key_capacity * HK + head * PACK) * D,
                     Score,
                     Probability,
                     Product,
@@ -2150,6 +2602,8 @@ def decode_cube_main(
                     nk,
                     0,
                     CONFIG,
+                    key_capacity,
+                    causal,
                 )
         else:
             pass
@@ -2175,14 +2629,31 @@ def decode_softmax_block(
     column_tile,
     sub,
     CONFIG: tl.constexpr,
+    qs0,
+    qs1,
+    ks0,
+    ks1,
+    ks2,
+    vs0,
+    vs1,
+    vs2,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
 ):
     DIGITS: tl.constexpr = CONFIG.probability_digits
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     VR: tl.constexpr = M // 2
-    CHUNK: tl.constexpr = CONFIG.block_m // 2 if CONFIG.query_cap > 1 else CONFIG.group
+    G: tl.constexpr = 4
+    CHUNK: tl.constexpr = CONFIG.block_m // 2 if CONFIG.query_cap > 1 else G
     PAD: tl.constexpr = 1 if CONFIG.query_cap > 1 else 2
-    G: tl.constexpr = CONFIG.group
     QSHIFT: tl.constexpr = (
         0
         if CONFIG.query_cap == 1
@@ -2197,9 +2668,7 @@ def decode_softmax_block(
         query_heads = kv_head * G + (sub * VR + piece + tl.arange(0, CHUNK) & 3)
         valid_rows = query_rows < nq
         query_scale = tl.load(
-            QueryScale
-            + batch * CONFIG.q_scale_strides[0]
-            + query_heads * CONFIG.q_scale_strides[1],
+            QueryScale + batch * qs0 + query_heads * qs1,
             valid_rows,
             0,
         )
@@ -2208,14 +2677,27 @@ def decode_softmax_block(
         )
         scores = tl.load(sp).to(tl.float32)
         key_scale = tl.load(
-            KeyScale
-            + batch * CONFIG.k_scale_strides[0]
-            + kv_head * CONFIG.k_scale_strides[1]
-            + descale_block * CONFIG.k_scale_strides[2]
+            KeyScale + batch * ks0 + kv_head * ks1 + descale_block * ks2
         )
-        scores *= (query_scale * key_scale * CONFIG.scale)[:, None]
+        scores *= (query_scale * key_scale * scale)[:, None]
         scores = apply_score_modifiers(
-            scores, Alibi, batch, query_heads, query_rows, columns, nq, nk, CONFIG
+            scores,
+            Alibi,
+            batch,
+            query_heads,
+            query_rows,
+            columns,
+            nq,
+            nk,
+            CONFIG,
+            causal,
+            left,
+            right,
+            softcap,
+            has_softcap,
+            has_alibi,
+            alibi_batch_stride,
+            alibi_head_stride,
         )
         max_slot = tle.dsa.subview(MaxState, [piece * PAD], [CHUNK], [1])
         sum_slot = tle.dsa.subview(SumState, [piece * PAD], [CHUNK], [1])
@@ -2268,10 +2750,7 @@ def decode_softmax_block(
             )
             previous_error = tle.dsa.to_tensor(error_slot, writable=False)
             value_scale = tl.load(
-                ValueScale
-                + batch * CONFIG.v_scale_strides[0]
-                + kv_head * CONFIG.v_scale_strides[1]
-                + descale_block * CONFIG.v_scale_strides[2]
+                ValueScale + batch * vs0 + kv_head * vs1 + descale_block * vs2
             )
             block_error = (
                 128.0 * tl.abs(value_scale) * tl.sum(tl.abs(remainder) + 2e-08, 1)
@@ -2294,6 +2773,9 @@ def decode_accumulate_product(
     column_tile,
     sub,
     CONFIG: tl.constexpr,
+    vs0,
+    vs1,
+    vs2,
 ):
     DIGITS: tl.constexpr = CONFIG.probability_digits
     M: tl.constexpr = CONFIG.block_m
@@ -2301,7 +2783,7 @@ def decode_accumulate_product(
     D: tl.constexpr = CONFIG.dim
     DP: tl.constexpr = D * CONFIG.head_pack
     VR: tl.constexpr = M // 2
-    G: tl.constexpr = CONFIG.group
+    G: tl.constexpr = 4
     QSHIFT: tl.constexpr = (
         0
         if CONFIG.query_cap == 1
@@ -2314,10 +2796,7 @@ def decode_accumulate_product(
         local_head = sub * VR + piece >> QSHIFT + 2
         kv_head = head * CONFIG.head_pack + local_head
         value_scale = tl.load(
-            ValueScale
-            + batch * CONFIG.v_scale_strides[0]
-            + kv_head * CONFIG.v_scale_strides[1]
-            + column_tile * (N // 128) * CONFIG.v_scale_strides[2]
+            ValueScale + batch * vs0 + kv_head * vs1 + column_tile * (N // 128) * vs2
         )
         acc_slot = tle.dsa.subview(AccState, [piece, 0], [C, D], [1, 1])
         alpha_slot = tle.dsa.subview(
@@ -2371,9 +2850,11 @@ def write_single_output(
     nk,
     task,
     ErrorState,
+    output_stride,
+    total_query,
 ):
     DIGITS: tl.constexpr = CONFIG.probability_digits
-    G: tl.constexpr = CONFIG.group
+    G: tl.constexpr = 4
     D: tl.constexpr = CONFIG.dim
     VR: tl.constexpr = CONFIG.block_m // 2
     QSHIFT: tl.constexpr = (
@@ -2390,57 +2871,130 @@ def write_single_output(
         unsafe = tl.full((), 0, tl.int32)
     else:
         pass
-    for piece in range(0, VR, G):
-        query_index = sub * VR + piece >> 2 & CONFIG.query_cap - 1
-        local_head = sub * VR + piece >> QSHIFT + 2
+    if CONFIG.query_cap > 1:
+        # When query_cap > 1, PAD == 1 so 4-element float32 subviews at odd
+        # piece offsets violate Ascend's 32-byte UB alignment. Read the full
+        # 32B-aligned VR state once, write normalized rows back into AccState,
+        # and store each (G, D) query slice directly without tl.reshape (which
+        # triggers a BiShengHIR memref.expand_shape UB address-space bug).
+        Q_CHUNK: tl.constexpr = VR // G
+        base_query = (sub * VR >> 2) & (CONFIG.query_cap - 1)
+        local_head = sub * VR >> (QSHIFT + 2)
         query_head = (head * CONFIG.head_pack + local_head) * G
-        if query_index < nq:
-            acc_slot = tle.dsa.subview(AccState, [piece, 0], [G, D], [1, 1])
-            sum_slot = tle.dsa.subview(SumState, [piece * PAD], [G], [1])
+        if base_query < nq:
+            acc_slot = tle.dsa.subview(AccState, [0, 0], [VR, D], [1, 1])
+            sum_slot = tle.dsa.subview(SumState, [0], [VR], [1])
             accumulator = tle.dsa.to_tensor(acc_slot, writable=False)
             denominator = tle.dsa.to_tensor(sum_slot, writable=False)
             if DIGITS == 2:
-                error_slot = tle.dsa.subview(
-                    ErrorState, [2 * VR * PAD + piece * PAD], [G], [1]
-                )
+                error_slot = tle.dsa.subview(ErrorState, [2 * VR], [VR], [1])
                 quantization_bound = tle.dsa.to_tensor(
                     error_slot, writable=False
                 ) / tl.where(denominator > 0, denominator, 1)
+                valid_rows = (base_query + (tl.arange(0, VR) >> 2)) < nq
                 bound = tl.where(
-                    denominator > 0, quantization_bound + rounding_bound, 0.0
+                    valid_rows & (denominator > 0),
+                    quantization_bound + rounding_bound,
+                    0.0,
                 )
                 unsafe = tl.maximum(unsafe, tl.max((~(bound <= 0.01)).to(tl.int32), 0))
             else:
                 pass
             output = accumulator / tl.where(denominator > 0, denominator, 1)[:, None]
-            target = tl.make_block_ptr(
-                Output + (begin + query_index) * CONFIG.output_stride + query_head * D,
-                (G, D),
-                (D, 1),
-                (0, 0),
-                (G, D),
-                (1, 0),
-            )
-            tl.store(target, output.to(Output.dtype.element_ty))
+            tle.dsa.to_buffer(output, bind_buffer=acc_slot)
+            for q_idx in tl.static_range(Q_CHUNK):
+                if base_query + q_idx < nq:
+                    row_slot = tle.dsa.subview(AccState, [q_idx * G, 0], [G, D], [1, 1])
+                    row_out = tle.dsa.to_tensor(row_slot, writable=False)
+                    target = tl.make_block_ptr(
+                        Output
+                        + (begin + base_query + q_idx) * output_stride
+                        + query_head * D,
+                        (G, D),
+                        (D, 1),
+                        (0, 0),
+                        (G, D),
+                        (1, 0),
+                    )
+                    tl.store(target, row_out.to(Output.dtype.element_ty))
+                else:
+                    pass
             if CONFIG.write_lse:
-                max_slot = tle.dsa.subview(MaxState, [piece * PAD], [G], [1])
+                max_slot = tle.dsa.subview(MaxState, [0], [VR], [1])
                 maximum = tle.dsa.to_tensor(max_slot, writable=False)
                 lse = tl.where(
                     denominator > 0,
                     maximum * 0.6931471805599453 + tl.log(denominator),
                     float("inf"),
                 )
+                rows = tl.arange(0, VR)
+                q_rows = base_query + (rows >> 2)
+                q_heads = query_head + (rows & 3)
                 tl.store(
-                    LSE
-                    + (query_head + tl.arange(0, G)) * CONFIG.total_query
-                    + begin
-                    + query_index,
+                    LSE + q_heads * total_query + begin + q_rows,
                     lse,
+                    mask=q_rows < nq,
                 )
             else:
                 pass
         else:
             pass
+    else:
+        for piece in range(0, VR, G):
+            query_index = sub * VR + piece >> 2 & CONFIG.query_cap - 1
+            local_head = sub * VR + piece >> QSHIFT + 2
+            query_head = (head * CONFIG.head_pack + local_head) * G
+            if query_index < nq:
+                acc_slot = tle.dsa.subview(AccState, [piece, 0], [G, D], [1, 1])
+                sum_slot = tle.dsa.subview(SumState, [piece * PAD], [G], [1])
+                accumulator = tle.dsa.to_tensor(acc_slot, writable=False)
+                denominator = tle.dsa.to_tensor(sum_slot, writable=False)
+                if DIGITS == 2:
+                    error_slot = tle.dsa.subview(
+                        ErrorState, [2 * VR * PAD + piece * PAD], [G], [1]
+                    )
+                    quantization_bound = tle.dsa.to_tensor(
+                        error_slot, writable=False
+                    ) / tl.where(denominator > 0, denominator, 1)
+                    bound = tl.where(
+                        denominator > 0, quantization_bound + rounding_bound, 0.0
+                    )
+                    unsafe = tl.maximum(
+                        unsafe, tl.max((~(bound <= 0.01)).to(tl.int32), 0)
+                    )
+                else:
+                    pass
+                output = (
+                    accumulator / tl.where(denominator > 0, denominator, 1)[:, None]
+                )
+                target = tl.make_block_ptr(
+                    Output + (begin + query_index) * output_stride + query_head * D,
+                    (G, D),
+                    (D, 1),
+                    (0, 0),
+                    (G, D),
+                    (1, 0),
+                )
+                tl.store(target, output.to(Output.dtype.element_ty))
+                if CONFIG.write_lse:
+                    max_slot = tle.dsa.subview(MaxState, [piece * PAD], [G], [1])
+                    maximum = tle.dsa.to_tensor(max_slot, writable=False)
+                    lse = tl.where(
+                        denominator > 0,
+                        maximum * 0.6931471805599453 + tl.log(denominator),
+                        float("inf"),
+                    )
+                    tl.store(
+                        LSE
+                        + (query_head + tl.arange(0, G)) * total_query
+                        + begin
+                        + query_index,
+                        lse,
+                    )
+                else:
+                    pass
+            else:
+                pass
     if DIGITS == 2:
         flag_target = tl.make_block_ptr(metadata, (128,), (1,), (0,), (128,), (0,))
         tl.store(flag_target, tl.full((128,), unsafe, tl.int32))
@@ -2463,6 +3017,26 @@ def decode_vector_main(
     Product,
     Flags,
     CONFIG: tl.constexpr,
+    B,
+    total_query,
+    output_stride,
+    qs0,
+    qs1,
+    ks0,
+    ks1,
+    ks2,
+    vs0,
+    vs1,
+    vs2,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
 ):
     DIGITS: tl.constexpr = CONFIG.probability_digits
     PLANES: tl.constexpr = 2 if CONFIG.probability_digits == 2 else 4
@@ -2472,19 +3046,16 @@ def decode_vector_main(
     D: tl.constexpr = CONFIG.dim
     VR: tl.constexpr = M // 2
     PAD: tl.constexpr = 1 if CONFIG.query_cap > 1 else 2
-    G: tl.constexpr = CONFIG.group
-    B: tl.constexpr = CONFIG.batch
-    HK: tl.constexpr = CONFIG.kv_heads // CONFIG.head_pack
+    G: tl.constexpr = 4
+    HK: tl.constexpr = CONFIG.kv_heads_const // CONFIG.head_pack
     core = tl.program_id(0)
     sub = al.sub_vec_id().to(tl.int32)
     max_state = tle.dsa.alloc([VR * PAD], tl.float32, tle.dsa.ascend.UB)
     sum_state = tle.dsa.alloc([VR * PAD], tl.float32, tle.dsa.ascend.UB)
     alpha_state = tle.dsa.alloc([SLOTS * VR * PAD], tl.float32, tle.dsa.ascend.UB)
     acc_state = tle.dsa.alloc([VR, D], tl.float32, tle.dsa.ascend.UB)
-    for task in tl.range(
-        core, CONFIG.query_tiles * B * HK, CONFIG.cores, disable_licm=True
-    ):
-        tile = task // (B * HK)
+    for task in tl.range(core, B * HK, 20, disable_licm=True):
+        tile = 0
         batch = task // HK % B
         head = task % HK
         nq = tl.load(Cuq + batch + 1) - tl.load(Cuq + batch)
@@ -2512,7 +3083,7 @@ def decode_vector_main(
             else:
                 pass
             end = nk
-            if CONFIG.causal:
+            if causal != 0:
                 end = tl.minimum(nk, (tile + 1) * (M // G) + nk - nq)
             else:
                 pass
@@ -2537,6 +3108,23 @@ def decode_vector_main(
                     0,
                     sub,
                     CONFIG,
+                    qs0,
+                    qs1,
+                    ks0,
+                    ks1,
+                    ks2,
+                    vs0,
+                    vs1,
+                    vs2,
+                    scale,
+                    causal,
+                    left,
+                    right,
+                    softcap,
+                    has_softcap,
+                    has_alibi,
+                    alibi_batch_stride,
+                    alibi_head_stride,
                 )
                 stage_sync(0, 1, False)
                 for column_tile in tl.range(0, count, disable_licm=True):
@@ -2562,6 +3150,23 @@ def decode_vector_main(
                             column_tile + 1,
                             sub,
                             CONFIG,
+                            qs0,
+                            qs1,
+                            ks0,
+                            ks1,
+                            ks2,
+                            vs0,
+                            vs1,
+                            vs2,
+                            scale,
+                            causal,
+                            left,
+                            right,
+                            softcap,
+                            has_softcap,
+                            has_alibi,
+                            alibi_batch_stride,
+                            alibi_head_stride,
                         )
                         stage_sync(next_slot, 1, False)
                     else:
@@ -2577,6 +3182,9 @@ def decode_vector_main(
                         column_tile,
                         sub,
                         CONFIG,
+                        vs0,
+                        vs1,
+                        vs2,
                     )
             else:
                 pass
@@ -2595,6 +3203,8 @@ def decode_vector_main(
                 nk,
                 task,
                 alpha_state,
+                output_stride,
+                total_query,
             )
         else:
             pass
@@ -2618,28 +3228,40 @@ def replay_consumed(WAIT: tl.constexpr):
 
 
 @triton.jit
-def replay_cube_task(Query, Key, Score, nk, CONFIG: tl.constexpr):
+def replay_cube_task(Query, Key, Score, nk, CONFIG: tl.constexpr, key_capacity):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     for column in range(tl.cdiv(nk, N)):
-        decode_cube_score(Query, Key, Score + column * M * N, column, nk, CONFIG)
+        decode_cube_score(
+            Query, Key, Score + column * M * N, column, nk, CONFIG, key_capacity
+        )
     replay_ready(False)
     replay_consumed(True)
 
 
 @triton.jit
 def replay_cube_main(
-    Query, Key, RawK, Meta, Cuq, Used, Flags, Score, CONFIG: tl.constexpr
+    Query,
+    Key,
+    RawK,
+    Meta,
+    Cuq,
+    Used,
+    Flags,
+    Score,
+    CONFIG: tl.constexpr,
+    B,
+    key_capacity,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
     PACK: tl.constexpr = CONFIG.head_pack
-    HK: tl.constexpr = CONFIG.kv_heads
+    HK: tl.constexpr = CONFIG.kv_heads_const
     HKG: tl.constexpr = HK // PACK
-    BLOCKS: tl.constexpr = tl.cdiv(CONFIG.key_capacity, N)
+    BLOCKS = tl.cdiv(key_capacity, N)
     core = tl.program_id(0)
-    for task in tl.range(core, CONFIG.batch * HKG, CONFIG.cores, disable_licm=True):
+    for task in tl.range(core, B * HKG, 20, disable_licm=True):
         batch = task // HKG
         head = task % HKG
         if CONFIG.probability_digits == 2:
@@ -2660,14 +3282,16 @@ def replay_cube_main(
                     target,
                     nk,
                     CONFIG,
+                    key_capacity,
                 )
             else:
                 replay_cube_task(
                     query,
-                    Key + (batch * CONFIG.key_capacity * HK + head * PACK) * D,
+                    Key + (batch.to(tl.int64) * key_capacity * HK + head * PACK) * D,
                     target,
                     nk,
                     CONFIG,
+                    key_capacity,
                 )
         else:
             pass
@@ -2690,6 +3314,20 @@ def replay_score_values(
     offset,
     logical_row,
     CONFIG: tl.constexpr,
+    qs0,
+    qs1,
+    ks0,
+    ks1,
+    ks2,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
@@ -2697,16 +3335,9 @@ def replay_score_values(
     values = tl.load(
         Score + column * M * N + logical_row * N + offset + tl.arange(0, 64)
     ).to(tl.float32)
-    qs = tl.load(
-        QS + batch * CONFIG.q_scale_strides[0] + query_head * CONFIG.q_scale_strides[1]
-    )
-    ks = tl.load(
-        KS
-        + batch * CONFIG.k_scale_strides[0]
-        + kv_head * CONFIG.k_scale_strides[1]
-        + column * (N // 128) * CONFIG.k_scale_strides[2]
-    )
-    values *= qs * ks * CONFIG.scale
+    qs = tl.load(QS + batch * qs0 + query_head * qs1)
+    ks = tl.load(KS + batch * ks0 + kv_head * ks1 + column * (N // 128) * ks2)
+    values *= qs * ks * scale
     scores = apply_score_modifiers(
         values[None, :],
         Alibi,
@@ -2717,6 +3348,14 @@ def replay_score_values(
         nq,
         nk,
         CONFIG,
+        causal,
+        left,
+        right,
+        softcap,
+        has_softcap,
+        has_alibi,
+        alibi_batch_stride,
+        alibi_head_stride,
     )
     return tl.reshape(scores, (64,))
 
@@ -2737,11 +3376,31 @@ def replay_rows(
     nq,
     nk,
     CONFIG: tl.constexpr,
+    kv_heads,
+    key_capacity,
+    output_stride,
+    qs0,
+    qs1,
+    ks0,
+    ks1,
+    ks2,
+    vs0,
+    vs1,
+    vs2,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
-    G: tl.constexpr = CONFIG.group
+    G: tl.constexpr = 4
     VR: tl.constexpr = M // 2
     QSHIFT: tl.constexpr = (
         0
@@ -2773,17 +3432,28 @@ def replay_rows(
                         offset,
                         logical_row,
                         CONFIG,
+                        qs0,
+                        qs1,
+                        ks0,
+                        ks1,
+                        ks2,
+                        scale,
+                        causal,
+                        left,
+                        right,
+                        softcap,
+                        has_softcap,
+                        has_alibi,
+                        alibi_batch_stride,
+                        alibi_head_stride,
                     )
                     maximum = tl.maximum(maximum, tl.max(score, 0))
             safe_maximum = tl.where(maximum == float("-inf"), 0, maximum)
             numerator = tl.zeros((D,), tl.float32)
             denominator = tl.full((), 0.0, tl.float32)
             for column in range(tl.cdiv(nk, N)):
-                scale = tl.load(
-                    VS
-                    + batch * CONFIG.v_scale_strides[0]
-                    + kv_head * CONFIG.v_scale_strides[1]
-                    + column * (N // 128) * CONFIG.v_scale_strides[2]
+                v_scale = tl.load(
+                    VS + batch * vs0 + kv_head * vs1 + column * (N // 128) * vs2
                 )
                 for offset in range(0, N, 64):
                     score = replay_score_values(
@@ -2801,23 +3471,37 @@ def replay_rows(
                         offset,
                         logical_row,
                         CONFIG,
+                        qs0,
+                        qs1,
+                        ks0,
+                        ks1,
+                        ks2,
+                        scale,
+                        causal,
+                        left,
+                        right,
+                        softcap,
+                        has_softcap,
+                        has_alibi,
+                        alibi_batch_stride,
+                        alibi_head_stride,
                     )
                     probability = tl.exp2(score - safe_maximum)
                     denominator += tl.sum(probability, 0)
                     vp = tl.make_block_ptr(
                         Value,
-                        (CONFIG.key_capacity, CONFIG.head_pack * D),
-                        (CONFIG.kv_heads * D, 1),
+                        (key_capacity, CONFIG.head_pack * D),
+                        (kv_heads * D, 1),
                         (column * N + offset, local_head * D),
                         (64, D),
                         (1, 0),
                     )
                     values = tl.load(vp).to(tl.float32)
-                    numerator += tl.sum(probability[:, None] * values, 0) * scale
+                    numerator += tl.sum(probability[:, None] * values, 0) * v_scale
             output = numerator / tl.where(denominator > 0, denominator, 1)
             tl.store(
                 Output
-                + (begin + query) * CONFIG.output_stride
+                + (begin + query) * output_stride
                 + query_head * D
                 + tl.arange(0, D),
                 output.to(Output.dtype.element_ty),
@@ -2841,17 +3525,38 @@ def replay_vector_main(
     Flags,
     Score,
     CONFIG: tl.constexpr,
+    B,
+    kv_heads,
+    key_capacity,
+    output_stride,
+    qs0,
+    qs1,
+    ks0,
+    ks1,
+    ks2,
+    vs0,
+    vs1,
+    vs2,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
 ):
     M: tl.constexpr = CONFIG.block_m
     N: tl.constexpr = CONFIG.block_n
     D: tl.constexpr = CONFIG.dim
     PACK: tl.constexpr = CONFIG.head_pack
-    HK: tl.constexpr = CONFIG.kv_heads
+    HK: tl.constexpr = CONFIG.kv_heads_const
     HKG: tl.constexpr = HK // PACK
-    BLOCKS: tl.constexpr = tl.cdiv(CONFIG.key_capacity, N)
+    BLOCKS = tl.cdiv(key_capacity, N)
     core = tl.program_id(0)
     sub = al.sub_vec_id().to(tl.int32)
-    for task in tl.range(core, CONFIG.batch * HKG, CONFIG.cores, disable_licm=True):
+    for task in tl.range(core, B * HKG, 20, disable_licm=True):
         if CONFIG.probability_digits == 2:
             flag_pointer = tl.make_block_ptr(
                 Flags + task * 256, (256,), (1,), (0,), (256,), (0,)
@@ -2883,11 +3588,31 @@ def replay_vector_main(
                     nq,
                     nk,
                     CONFIG,
+                    kv_heads,
+                    key_capacity,
+                    output_stride,
+                    qs0,
+                    qs1,
+                    ks0,
+                    ks1,
+                    ks2,
+                    vs0,
+                    vs1,
+                    vs2,
+                    scale,
+                    causal,
+                    left,
+                    right,
+                    softcap,
+                    has_softcap,
+                    has_alibi,
+                    alibi_batch_stride,
+                    alibi_head_stride,
                 )
             else:
                 replay_rows(
                     Score + core * BLOCKS * M * N,
-                    Value + (batch * CONFIG.key_capacity * HK + head * PACK) * D,
+                    Value + (batch.to(tl.int64) * key_capacity * HK + head * PACK) * D,
                     Output,
                     QS,
                     KS,
@@ -2900,6 +3625,26 @@ def replay_vector_main(
                     nq,
                     nk,
                     CONFIG,
+                    kv_heads,
+                    key_capacity,
+                    output_stride,
+                    qs0,
+                    qs1,
+                    ks0,
+                    ks1,
+                    ks2,
+                    vs0,
+                    vs1,
+                    vs2,
+                    scale,
+                    causal,
+                    left,
+                    right,
+                    softcap,
+                    has_softcap,
+                    has_alibi,
+                    alibi_batch_stride,
+                    alibi_head_stride,
                 )
             replay_consumed(False)
         else:
@@ -2907,7 +3652,7 @@ def replay_vector_main(
     al.sync_block_set("vector", "cube", 6, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_DECODE_DO_NOT_SPECIALIZE)
 def decode_attention_kernel(
     Query,
     Key,
@@ -2929,6 +3674,28 @@ def decode_attention_kernel(
     Flags,
     ReplayScore,
     CONFIG: tl.constexpr,
+    batch,
+    kv_heads,
+    key_capacity,
+    total_query,
+    output_stride,
+    qs0,
+    qs1,
+    ks0,
+    ks1,
+    ks2,
+    vs0,
+    vs1,
+    vs2,
+    scale,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    alibi_batch_stride,
+    alibi_head_stride,
 ):
     with al.scope(core_mode="cube"):
         decode_cube_main(
@@ -2945,12 +3712,27 @@ def decode_attention_kernel(
             Probability,
             Product,
             CONFIG,
+            batch,
+            key_capacity,
+            causal,
         )
         if CONFIG.probability_digits == 2:
             al.sync_block_set("cube", "vector", 7, PIPE.PIPE_S, PIPE.PIPE_MTE2)
         else:
             pass
-        replay_cube_main(Query, Key, RawK, Meta, Cuq, Used, Flags, ReplayScore, CONFIG)
+        replay_cube_main(
+            Query,
+            Key,
+            RawK,
+            Meta,
+            Cuq,
+            Used,
+            Flags,
+            ReplayScore,
+            CONFIG,
+            batch,
+            key_capacity,
+        )
     with al.scope(core_mode="vector"):
         decode_vector_main(
             Output,
@@ -2966,6 +3748,26 @@ def decode_attention_kernel(
             Product,
             Flags,
             CONFIG,
+            batch,
+            total_query,
+            output_stride,
+            qs0,
+            qs1,
+            ks0,
+            ks1,
+            ks2,
+            vs0,
+            vs1,
+            vs2,
+            scale,
+            causal,
+            left,
+            right,
+            softcap,
+            has_softcap,
+            has_alibi,
+            alibi_batch_stride,
+            alibi_head_stride,
         )
         if CONFIG.probability_digits == 2:
             al.sync_block_wait("cube", "vector", 7, PIPE.PIPE_S, PIPE.PIPE_MTE2)
@@ -2985,6 +3787,27 @@ def decode_attention_kernel(
             Flags,
             ReplayScore,
             CONFIG,
+            batch,
+            kv_heads,
+            key_capacity,
+            output_stride,
+            qs0,
+            qs1,
+            ks0,
+            ks1,
+            ks2,
+            vs0,
+            vs1,
+            vs2,
+            scale,
+            causal,
+            left,
+            right,
+            softcap,
+            has_softcap,
+            has_alibi,
+            alibi_batch_stride,
+            alibi_head_stride,
         )
 
 
@@ -3058,45 +3881,54 @@ def decode_attention(
             pass
     else:
         pass
-    configuration = DecodeConfig(
-        batch=batch,
-        kv_heads=heads,
-        group=4,
+    has_modifiers = (left >= 0 or right >= 0) or (softcap > 0) or (alibi is not None)
+    prepare_configuration = DecodeConfig(
         dim=dim,
-        query_capacity=16,
-        key_capacity=capacity,
-        query_tiles=1,
-        total_query=q.shape[0],
-        output_stride=output.stride(0),
-        q_scale_strides=qs.stride(),
-        k_scale_strides=ks.stride(),
-        v_scale_strides=vs.stride(),
-        causal=causal,
-        write_lse=write_lse,
-        scale=scale,
+        block_m=rows,
+        block_n=0,
+        head_pack=pack,
+        query_cap=query_cap,
+        probability_digits=0,
+        kv_heads_const=heads,
+    )
+    kernel_configuration = DecodeConfig(
+        dim=dim,
         block_m=rows,
         block_n=columns,
-        cores=cores,
-        left=left,
-        right=right,
-        softcap=softcap,
-        has_alibi=alibi is not None,
-        alibi_batch_stride=alibi_batch_stride,
-        alibi_head_stride=alibi_head_stride,
+        has_modifiers=has_modifiers,
         head_pack=pack,
         query_cap=query_cap,
         probability_digits=digits,
-        query_stride=q.stride(0),
-        key_stride=k.stride(-3),
-        key_page_stride=k.stride(0),
-        value_stride=v.stride(-3),
-        value_page_stride=v.stride(0),
-        table_stride=table.stride(0),
-        scale_blocks=triton.next_power_of_2(vs.shape[2]),
-        table_blocks=triton.next_power_of_2(table.shape[1]),
+        kv_heads_const=heads,
+        write_lse=write_lse,
     )
     prepare_decode_inputs[40,](
-        q, query, k, v, key, value, cuq, used, table, vs, flags, metadata, configuration
+        q,
+        query,
+        k,
+        v,
+        key,
+        value,
+        cuq,
+        used,
+        table,
+        vs,
+        flags,
+        metadata,
+        prepare_configuration,
+        batch,
+        capacity,
+        q.stride(0),
+        vs.stride(0),
+        vs.stride(1),
+        vs.stride(2),
+        table.stride(0),
+        k.stride(-3),
+        k.stride(0),
+        v.stride(-3),
+        v.stride(0),
+        columns,
+        digits,
     )
     decode_attention_kernel[cores,](
         query,
@@ -3118,7 +3950,29 @@ def decode_attention(
         product,
         flags,
         replay_score,
-        configuration,
+        kernel_configuration,
+        batch,
+        heads,
+        capacity,
+        q.shape[0],
+        output.stride(0),
+        qs.stride(0),
+        qs.stride(1),
+        ks.stride(0),
+        ks.stride(1),
+        ks.stride(2),
+        vs.stride(0),
+        vs.stride(1),
+        vs.stride(2),
+        float(scale),
+        1 if causal else 0,
+        left,
+        right,
+        float(softcap) if softcap > 0 else 1.0,
+        1 if softcap > 0 else 0,
+        1 if alibi is not None else 0,
+        alibi_batch_stride,
+        alibi_head_stride,
         multibuffer=digits == 2 and query_cap == 1,
         enable_auto_bind_sub_block=False,
         disable_auto_inject_block_sync=True,
@@ -3128,7 +3982,7 @@ def decode_attention(
 # Input packing and public dispatch
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["B", "Q_ROWS", "N", "PAGE"])
 def build_worklist(
     Cuq,
     Used,
@@ -3137,10 +3991,10 @@ def build_worklist(
     KeyBatch,
     KeyPage,
     Counts,
-    B: tl.constexpr,
-    Q_ROWS: tl.constexpr,
-    N: tl.constexpr,
-    PAGE: tl.constexpr,
+    B,
+    Q_ROWS,
+    N,
+    PAGE,
     BB: tl.constexpr,
 ):
     sequences = tl.arange(0, BB)
@@ -3179,24 +4033,26 @@ def pack_queries(
     QueryBatch,
     QueryTile,
     Counts,
-    Q_ROWS: tl.constexpr,
-    batch: tl.constexpr,
-    heads: tl.constexpr,
-    capacity: tl.constexpr,
+    Q_ROWS,
+    BLOCK: tl.constexpr,
+    batch,
+    heads,
+    capacity,
     group: tl.constexpr,
-    sq: tl.constexpr,
+    sq,
     D: tl.constexpr,
-    HAS_WORKLIST: tl.constexpr,
-    UNIFORM_Q_LENGTH: tl.constexpr = 0,
+    HAS_WORKLIST,
+    uniform_q_length,
+    IS_UNIFORM_Q,
+    UNIFORM_Q_EXACT,
 ):
-    BLOCK: tl.constexpr = 16 if Q_ROWS >= 16 else Q_ROWS
-    tiles: tl.constexpr = capacity // 16
-    if HAS_WORKLIST:
+    tiles = capacity // 16
+    if HAS_WORKLIST != 0:
         count = tl.load(Counts) * heads
     else:
         count = batch * heads * tiles
     for task in range(tl.program_id(0), count, 40):
-        if HAS_WORKLIST:
+        if HAS_WORKLIST != 0:
             head = task % heads
             sequence = tl.load(QueryBatch + task // heads)
             tile = tl.load(QueryTile + task // heads)
@@ -3204,16 +4060,15 @@ def pack_queries(
             head = task // tiles % heads
             sequence = task // (tiles * heads)
             tile = task % tiles
-        for piece in tl.static_range(0, Q_ROWS, BLOCK):
+        for piece in range(0, Q_ROWS, BLOCK):
             row = tile * Q_ROWS + piece
-            if UNIFORM_Q_LENGTH > 0:
-                begin = (sequence * UNIFORM_Q_LENGTH).to(tl.int64)
+            if IS_UNIFORM_Q != 0:
+                begin = (sequence * uniform_q_length).to(tl.int64)
+                length = uniform_q_length
             else:
-                begin = tl.load(Cuq + sequence).to(tl.int64)
-            if UNIFORM_Q_LENGTH > 0:
-                length = UNIFORM_Q_LENGTH
-            else:
-                length = tl.load(Cuq + sequence + 1) - begin
+                begin_i32 = tl.load(Cuq + sequence)
+                begin = begin_i32.to(tl.int64)
+                length = tl.load(Cuq + sequence + 1) - begin_i32
             source = tl.make_block_ptr(
                 Q + begin * sq + head * group * D,
                 (length, group * D),
@@ -3230,18 +4085,32 @@ def pack_queries(
                 (BLOCK, group * D),
                 (1, 0),
             )
-            tl.store(
-                target,
-                (
-                    tl.load(source)
-                    if UNIFORM_Q_LENGTH > 0 and UNIFORM_Q_LENGTH == capacity
-                    else tl.load(source, boundary_check=(0,), padding_option="zero")
-                ),
-                boundary_check=(0,),
-            )
+            if UNIFORM_Q_EXACT != 0:
+                tl.store(target, tl.load(source), boundary_check=(0,))
+            else:
+                tl.store(
+                    target,
+                    tl.load(source, boundary_check=(0,), padding_option="zero"),
+                    boundary_check=(0,),
+                )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "Q_ROWS",
+        "B",
+        "HK",
+        "CAP",
+        "G",
+        "STRIDE",
+        "TOTAL",
+        "WRITE_LSE",
+        "HAS_WORKLIST",
+        "UNIFORM_Q_LENGTH",
+        "IS_UNIFORM_Q",
+        "UNIFORM_Q_EXACT",
+    ]
+)
 def unpack_output(
     Packed,
     PackedLSE,
@@ -3251,26 +4120,29 @@ def unpack_output(
     QueryBatch,
     QueryTile,
     Counts,
-    Q_ROWS: tl.constexpr,
-    B: tl.constexpr,
-    HK: tl.constexpr,
-    CAP: tl.constexpr,
-    G: tl.constexpr,
+    Q_ROWS,
+    BLOCK: tl.constexpr,
+    B,
+    HK,
+    CAP,
+    G,
     D: tl.constexpr,
-    STRIDE: tl.constexpr,
-    TOTAL: tl.constexpr,
-    WRITE_LSE: tl.constexpr,
-    HAS_WORKLIST: tl.constexpr,
-    UNIFORM_Q_LENGTH: tl.constexpr = 0,
+    STRIDE,
+    TOTAL,
+    WRITE_LSE,
+    HAS_WORKLIST,
+    UNIFORM_Q_LENGTH,
+    IS_UNIFORM_Q,
+    UNIFORM_Q_EXACT,
 ):
-    BLOCK: tl.constexpr = 16 if Q_ROWS >= 16 else Q_ROWS
-    tiles: tl.constexpr = CAP // 16
-    if HAS_WORKLIST:
+    tiles = CAP // 16
+    if HAS_WORKLIST != 0:
         count = tl.load(Counts) * HK
     else:
         count = B * HK * tiles
+    row_offsets = tl.arange(0, BLOCK)
     for task in range(tl.program_id(0), count, 40):
-        if HAS_WORKLIST:
+        if HAS_WORKLIST != 0:
             head = task % HK
             batch = tl.load(QueryBatch + task // HK)
             tile = tl.load(QueryTile + task // HK)
@@ -3278,58 +4150,54 @@ def unpack_output(
             head = task // tiles % HK
             batch = task // (tiles * HK)
             tile = task % tiles
-        for piece in tl.static_range(0, Q_ROWS, BLOCK):
+        for piece in range(0, Q_ROWS, BLOCK):
             row = tile * Q_ROWS + piece
-            if UNIFORM_Q_LENGTH > 0:
+            if IS_UNIFORM_Q != 0:
                 begin = batch * UNIFORM_Q_LENGTH
-            else:
-                begin = tl.load(Cuq + batch)
-            if UNIFORM_Q_LENGTH > 0:
                 length = UNIFORM_Q_LENGTH
             else:
+                begin = tl.load(Cuq + batch)
                 length = tl.load(Cuq + batch + 1) - begin
-            source = tl.make_block_ptr(
-                Packed + (batch * HK + head) * CAP * G * D,
-                (CAP, G * D),
-                (G * D, 1),
-                (row, 0),
-                (BLOCK, G * D),
-                (1, 0),
-            )
-            target = tl.make_block_ptr(
-                Output + begin.to(tl.int64) * STRIDE + head * G * D,
-                (length, G * D),
-                (STRIDE, 1),
-                (row, 0),
-                (BLOCK, G * D),
-                (1, 0),
-            )
-            if (
-                UNIFORM_Q_LENGTH > 0
-                and UNIFORM_Q_LENGTH == CAP
-                or row + BLOCK <= length
-            ):
-                tl.store(target, tl.load(source))
-            else:
-                tl.store(target, tl.load(source), boundary_check=(0,))
-            if WRITE_LSE:
-                source_lse = tl.make_block_ptr(
-                    PackedLSE + (batch * HK + head) * CAP * G,
-                    (CAP, G),
-                    (G, 1),
+            begin64 = begin.to(tl.int64)
+            batch_head = (batch * HK + head).to(tl.int64)
+            packed_base = Packed + batch_head * CAP * G * D
+            out_base = Output + begin64 * STRIDE + (head * G).to(tl.int64) * D
+            for g in range(0, G):
+                source = tl.make_block_ptr(
+                    packed_base + g * D,
+                    (CAP, D),
+                    (G * D, 1),
                     (row, 0),
-                    (BLOCK, G),
+                    (BLOCK, D),
                     (1, 0),
                 )
-                target_lse = tl.make_block_ptr(
-                    LSE + head * G * TOTAL + begin.to(tl.int64),
-                    (G, length),
-                    (TOTAL, 1),
-                    (0, row),
-                    (G, BLOCK),
+                target = tl.make_block_ptr(
+                    out_base + g * D,
+                    (length, D),
+                    (STRIDE, 1),
+                    (row, 0),
+                    (BLOCK, D),
                     (1, 0),
                 )
-                tl.store(target_lse, tl.trans(tl.load(source_lse)), boundary_check=(1,))
+                if (UNIFORM_Q_EXACT != 0) | (row + BLOCK <= length):
+                    tl.store(target, tl.load(source))
+                else:
+                    tl.store(target, tl.load(source), boundary_check=(0,))
+            if WRITE_LSE != 0:
+                lse_rows = row + row_offsets
+                lse_valid = (lse_rows < length) & (lse_rows < CAP)
+                packed_lse_base = PackedLSE + batch_head * CAP * G
+                for g in range(0, G):
+                    lse_vals = tl.load(
+                        packed_lse_base + lse_rows * G + g,
+                        mask=lse_valid,
+                        other=0.0,
+                    )
+                    tl.store(
+                        LSE + (head * G + g).to(tl.int64) * TOTAL + begin64 + lse_rows,
+                        lse_vals,
+                        mask=lse_valid,
+                    )
             else:
                 pass
 
@@ -3345,46 +4213,39 @@ def pack_key_value(
     KeyBatch,
     KeyPage,
     Counts,
-    batch: tl.constexpr,
+    batch,
     heads: tl.constexpr,
-    capacity: tl.constexpr,
+    capacity,
     page: tl.constexpr,
-    table_stride: tl.constexpr,
-    sk: tl.constexpr,
-    pk: tl.constexpr,
-    sv: tl.constexpr,
-    pv: tl.constexpr,
+    table_stride,
+    sk,
+    pk,
+    sv,
+    pv,
     D: tl.constexpr,
-    HAS_WORKLIST: tl.constexpr,
-    KEY_MAJOR: tl.constexpr = False,
+    HAS_WORKLIST,
+    KEY_MAJOR,
 ):
-    pages: tl.constexpr = capacity // page
+    pages = capacity // page
     width: tl.constexpr = heads * D
-    if HAS_WORKLIST:
+    if HAS_WORKLIST != 0:
         count = tl.load(Counts + 1)
     else:
         count = batch * pages
     for task in range(tl.program_id(0), count, 40):
-        if HAS_WORKLIST:
+        if HAS_WORKLIST != 0:
             logical_page = tl.load(KeyPage + task)
             sequence = tl.load(KeyBatch + task)
         else:
             logical_page = task % pages
             sequence = task // pages
+        packed_offset = sequence.to(tl.int64) * capacity * width
         length = tl.load(Used + sequence)
         physical_page = tl.load(
             Table + sequence * table_stride + logical_page,
             logical_page * page < length,
             0,
         ).to(tl.int64)
-        key = tl.make_block_ptr(
-            K + physical_page * pk,
-            (page, width),
-            (sk, 1),
-            (0, 0),
-            (page, width),
-            (1, 0),
-        )
         value = tl.make_block_ptr(
             V + physical_page * pv,
             (page, heads, D),
@@ -3393,23 +4254,15 @@ def pack_key_value(
             (page, heads, D),
             (2, 1, 0),
         )
-        key_target = tl.make_block_ptr(
-            PackedK + sequence * capacity * width,
-            (capacity, width),
-            (width, 1),
-            (logical_page * page, 0),
-            (page, width),
-            (1, 0),
-        )
         value_target = tl.make_block_ptr(
-            PackedV + sequence * heads * capacity * D,
+            PackedV + packed_offset,
             (heads, capacity, D),
             (capacity * D, D, 1),
             (0, logical_page * page, 0),
             (heads, page, D),
             (2, 1, 0),
         )
-        if KEY_MAJOR:
+        if KEY_MAJOR != 0:
             key3 = tl.make_block_ptr(
                 K + physical_page * pk,
                 (page, heads, D),
@@ -3420,7 +4273,7 @@ def pack_key_value(
             )
             values3 = tl.load(key3)
             target3 = tl.make_block_ptr(
-                PackedK + sequence * heads * capacity * D,
+                PackedK + packed_offset,
                 (heads, capacity, D),
                 (capacity * D, D, 1),
                 (0, logical_page * page, 0),
@@ -3429,11 +4282,47 @@ def pack_key_value(
             )
             tl.store(target3, tl.permute(values3, (1, 0, 2)))
         else:
+            key = tl.make_block_ptr(
+                K + physical_page * pk,
+                (page, width),
+                (sk, 1),
+                (0, 0),
+                (page, width),
+                (1, 0),
+            )
+            key_target = tl.make_block_ptr(
+                PackedK + packed_offset,
+                (capacity, width),
+                (width, 1),
+                (logical_page * page, 0),
+                (page, width),
+                (1, 0),
+            )
             tl.store(key_target, tl.load(key))
         tl.store(value_target, tl.permute(tl.load(value).to(tl.float16), (1, 0, 2)))
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "Q_ROWS",
+        "B",
+        "H",
+        "QCAP",
+        "KCAP",
+        "TABLE_STRIDE",
+        "SQ",
+        "SK",
+        "PK",
+        "SV",
+        "PV",
+        "HAS_WORKLIST",
+        "UNIFORM_Q_LENGTH",
+        "INIT_UNSAFE",
+        "KEY_MAJOR",
+        "IS_UNIFORM_Q",
+        "UNIFORM_Q_EXACT",
+    ]
+)
 def pack_inputs(
     Q,
     K,
@@ -3449,29 +4338,32 @@ def pack_inputs(
     Counts,
     KBatch,
     KPage,
-    Q_ROWS: tl.constexpr,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    QCAP: tl.constexpr,
+    Q_ROWS,
+    BLOCK: tl.constexpr,
+    B,
+    H,
+    H_KV: tl.constexpr,
+    QCAP,
     G: tl.constexpr,
-    KCAP: tl.constexpr,
+    KCAP,
     PAGE: tl.constexpr,
-    TABLE_STRIDE: tl.constexpr,
-    SQ: tl.constexpr,
-    SK: tl.constexpr,
-    PK: tl.constexpr,
-    SV: tl.constexpr,
-    PV: tl.constexpr,
+    TABLE_STRIDE,
+    SQ,
+    SK,
+    PK,
+    SV,
+    PV,
     D: tl.constexpr,
-    HAS_WORKLIST: tl.constexpr,
-    CACHE_REPEAT: tl.constexpr = 1,
-    UNIFORM_Q_LENGTH: tl.constexpr = 0,
-    UnsafeCount=None,
-    INIT_UNSAFE: tl.constexpr = False,
-    DIRECT_QUERY: tl.constexpr = False,
-    KEY_MAJOR: tl.constexpr = False,
+    HAS_WORKLIST,
+    UNIFORM_Q_LENGTH,
+    UnsafeCount,
+    INIT_UNSAFE,
+    DIRECT_QUERY: tl.constexpr,
+    KEY_MAJOR,
+    IS_UNIFORM_Q,
+    UNIFORM_Q_EXACT,
 ):
-    if INIT_UNSAFE:
+    if INIT_UNSAFE != 0:
         if tl.program_id(0) == 0:
             tl.store(UnsafeCount, 0)
         else:
@@ -3487,6 +4379,7 @@ def pack_inputs(
             QTile,
             Counts,
             Q_ROWS,
+            BLOCK,
             B,
             H,
             QCAP,
@@ -3495,6 +4388,8 @@ def pack_inputs(
             D,
             HAS_WORKLIST,
             UNIFORM_Q_LENGTH,
+            IS_UNIFORM_Q,
+            UNIFORM_Q_EXACT,
         )
     else:
         pass
@@ -3509,7 +4404,7 @@ def pack_inputs(
         KPage,
         Counts,
         B,
-        H // CACHE_REPEAT,
+        H_KV,
         KCAP,
         PAGE,
         TABLE_STRIDE,
@@ -3523,7 +4418,47 @@ def pack_inputs(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "task_begin",
+        "batch_size",
+        "heads",
+        "group",
+        "max_blocks",
+        "sq",
+        "hq",
+        "sk",
+        "hk",
+        "pk",
+        "sv",
+        "hv",
+        "pv",
+        "so",
+        "ho",
+        "qs0",
+        "qs1",
+        "qs2",
+        "ks0",
+        "ks1",
+        "ks2",
+        "vs0",
+        "vs1",
+        "vs2",
+        "table_stride",
+        "alibi_batch_stride",
+        "alibi_head_stride",
+        "total_q",
+        "scale",
+        "causal",
+        "left",
+        "right",
+        "softcap",
+        "has_softcap",
+        "has_alibi",
+        "write_lse",
+        "paged",
+    ]
+)
 def flash_int8_fwd(
     Q,
     K,
@@ -3544,7 +4479,7 @@ def flash_int8_fwd(
     task_begin,
     batch_size,
     heads,
-    group: tl.constexpr,
+    group,
     max_blocks,
     sq,
     hq,
@@ -3570,22 +4505,20 @@ def flash_int8_fwd(
     alibi_head_stride,
     total_q,
     scale,
-    causal: tl.constexpr,
-    left: tl.constexpr,
-    right: tl.constexpr,
-    softcap: tl.constexpr,
-    has_alibi: tl.constexpr,
-    write_lse: tl.constexpr,
+    causal,
+    left,
+    right,
+    softcap,
+    has_softcap,
+    has_alibi,
+    write_lse,
+    paged,
     D: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     PAGE: tl.constexpr,
-    PAGED: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
     SPLITS: tl.constexpr,
-    PACKED_NATIVE: tl.constexpr,
-    CAPACITY: tl.constexpr,
-    CAPACITY_Q: tl.constexpr,
 ):
     task = task_begin + tl.program_id(0)
     tile_part = task // (batch_size * heads)
@@ -3602,7 +4535,7 @@ def flash_int8_fwd(
     q_end_i32 = tl.load(CUQ + batch + 1)
     q_start = q_start_i32.to(tl.int64)
     nq = q_end_i32 - q_start_i32
-    if PAGED or PACKED_NATIVE:
+    if paged != 0:
         k_start = tl.full((), 0, tl.int64)
         nk = tl.load(USED + batch)
     else:
@@ -3614,25 +4547,11 @@ def flash_int8_fwd(
     rows_safe = tl.where(row_ok, q_row, 0).to(tl.int64)
     d = tl.arange(0, D)
     if tile * rows_per_tile < nq:
-        if PACKED_NATIVE:
-            query_ptr = tl.make_block_ptr(
-                Q + (batch * heads + kv_head) * CAPACITY_Q * group * D,
-                (CAPACITY_Q * group, D),
-                (D, 1),
-                (tile * BLOCK_M, 0),
-                (BLOCK_M, D),
-                (1, 0),
-            )
-            q = tl.load(query_ptr)
-        else:
-            q = tl.load(
-                Q
-                + (q_start + rows_safe[:, None]) * sq
-                + q_head[:, None] * hq
-                + d[None, :],
-                row_ok[:, None],
-                0,
-            )
+        q = tl.load(
+            Q + (q_start + rows_safe[:, None]) * sq + q_head[:, None] * hq + d[None, :],
+            row_ok[:, None],
+            0,
+        )
         q_scale = tl.load(
             QS + batch * qs0 + q_head * qs1 + q_row // DESCALE_BLOCK * qs2, row_ok, 0
         )
@@ -3640,7 +4559,7 @@ def flash_int8_fwd(
         denom = tl.zeros((BLOCK_M,), dtype=tl.float32)
         acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
         slope = tl.zeros((BLOCK_M,), dtype=tl.float32)
-        if has_alibi:
+        if has_alibi != 0:
             slope = tl.load(
                 ALIBI + batch * alibi_batch_stride + q_head * alibi_head_stride
             )
@@ -3652,12 +4571,28 @@ def flash_int8_fwd(
             first = tl.maximum(0, tile * rows_per_tile + nk - nq - left) // BLOCK_N
         else:
             pass
-        if causal:
+        if causal != 0:
             end = tl.minimum(end, (tile + 1) * rows_per_tile + nk - nq)
         else:
             pass
         if right >= 0:
             end = tl.minimum(end, (tile + 1) * rows_per_tile + nk - nq + right)
+        else:
+            pass
+        anchor = q_row + nk - nq
+        zeros = anchor * 0
+        col_lb = zeros
+        if left >= 0:
+            col_lb = tl.maximum(zeros, anchor - left)
+        else:
+            pass
+        col_rb = zeros + (nk - 1)
+        if causal != 0:
+            col_rb = tl.minimum(col_rb, anchor)
+        else:
+            pass
+        if right >= 0:
+            col_rb = tl.minimum(col_rb, anchor + right)
         else:
             pass
         part_blocks = (max_blocks + SPLITS - 1) // SPLITS
@@ -3666,7 +4601,7 @@ def flash_int8_fwd(
                 n = start * BLOCK_N + tl.arange(0, BLOCK_N)
                 n_ok = n < nk
                 n_safe = tl.where(n_ok, n, 0).to(tl.int64)
-                if PAGED:
+                if paged != 0:
                     k_row = virtual_to_cache_offset(
                         n_safe,
                         nk,
@@ -3675,7 +4610,7 @@ def flash_int8_fwd(
                         sk,
                         pk,
                         boundary_check=True,
-                    )
+                    ).to(tl.int64)
                     v_row = virtual_to_cache_offset(
                         n_safe,
                         nk,
@@ -3684,61 +4619,57 @@ def flash_int8_fwd(
                         sv,
                         pv,
                         boundary_check=True,
-                    )
-                else:
-                    k_row = (k_start + n_safe) * sk
-                    v_row = (k_start + n_safe) * sv
-                if PACKED_NATIVE:
-                    packed_base = (batch * CAPACITY * heads + kv_head) * D
-                    key_ptr = tl.make_block_ptr(
-                        K + packed_base,
-                        (CAPACITY, D),
-                        (heads * D, 1),
-                        (start * BLOCK_N, 0),
-                        (BLOCK_N, D),
-                        (1, 0),
-                    )
-                    k = tl.trans(tl.load(key_ptr))
-                elif PAGED and PAGE == BLOCK_N:
-                    page_id = tl.load(
-                        TABLE + batch * table_stride + start, start * PAGE < nk, 0
                     ).to(tl.int64)
-                    k_page = tl.make_block_ptr(
-                        base=K + page_id * pk + kv_head * hk,
-                        shape=(PAGE, D),
-                        strides=(sk, 1),
-                        offsets=(0, 0),
-                        block_shape=(BLOCK_N, D),
-                        order=(1, 0),
-                    )
-                    k = tl.trans(tl.load(k_page))
-                elif PAGED and PAGE == 16:
-                    k_rows = tl.full((BLOCK_N, D), 0, tl.int8)
-                    first_page = start * (BLOCK_N // PAGE)
-                    for page_in_tile in tl.static_range(0, BLOCK_N // PAGE):
-                        page_number = first_page + page_in_tile
-                        physical_page = tl.load(
-                            TABLE + batch * table_stride + page_number,
-                            page_number < (nk + PAGE - 1) // PAGE,
-                            0,
+                else:
+                    k_row = ((k_start + n_safe) * sk).to(tl.int64)
+                    v_row = ((k_start + n_safe) * sv).to(tl.int64)
+                if paged != 0:
+                    if PAGE == BLOCK_N:
+                        page_id = tl.load(
+                            TABLE + batch * table_stride + start, start * PAGE < nk, 0
                         ).to(tl.int64)
                         k_page = tl.make_block_ptr(
-                            base=K + physical_page * pk + kv_head * hk,
+                            base=K + page_id * pk + kv_head * hk,
                             shape=(PAGE, D),
                             strides=(sk, 1),
                             offsets=(0, 0),
-                            block_shape=(PAGE, D),
+                            block_shape=(BLOCK_N, D),
                             order=(1, 0),
                         )
-                        k_rows = tle.dsa.insert_slice(
-                            k_rows,
-                            tl.load(k_page),
-                            offsets=[page_in_tile * PAGE, 0],
-                            sizes=[PAGE, D],
-                            strides=[1, 1],
+                        k = tl.trans(tl.load(k_page))
+                    elif PAGE == 16:
+                        k_rows = tl.full((BLOCK_N, D), 0, tl.int8)
+                        first_page = start * (BLOCK_N // PAGE)
+                        for page_in_tile in tl.static_range(0, BLOCK_N // PAGE):
+                            page_number = first_page + page_in_tile
+                            physical_page = tl.load(
+                                TABLE + batch * table_stride + page_number,
+                                page_number < (nk + PAGE - 1) // PAGE,
+                                0,
+                            ).to(tl.int64)
+                            k_page = tl.make_block_ptr(
+                                base=K + physical_page * pk + kv_head * hk,
+                                shape=(PAGE, D),
+                                strides=(sk, 1),
+                                offsets=(0, 0),
+                                block_shape=(PAGE, D),
+                                order=(1, 0),
+                            )
+                            k_rows = tle.dsa.insert_slice(
+                                k_rows,
+                                tl.load(k_page),
+                                offsets=[page_in_tile * PAGE, 0],
+                                sizes=[PAGE, D],
+                                strides=[1, 1],
+                            )
+                        k = tl.trans(k_rows)
+                    else:
+                        k = tl.load(
+                            K + k_row[None, :] + kv_head * hk + d[:, None],
+                            n_ok[None, :],
+                            0,
                         )
-                    k = tl.trans(k_rows)
-                elif not PAGED and (start + 1) * BLOCK_N <= nk:
+                elif (start + 1) * BLOCK_N <= nk:
                     k_block_ptr = tl.make_block_ptr(
                         base=K + k_start * sk + kv_head * hk,
                         shape=(nk, D),
@@ -3757,37 +4688,29 @@ def flash_int8_fwd(
                 vs = tl.load(VS + batch * vs0 + kv_head * vs1 + descale_block * vs2)
                 scores = tl.dot(q, k, out_dtype=tl.int32).to(tl.float32)
                 scores = scores * (q_scale * ks * scale)[:, None]
-                if softcap > 0:
+                if has_softcap != 0:
                     scores = softcap * apply_softcap(
                         scores, 1.0 / softcap, is_softcap=True
                     )
                 else:
-                    scores = apply_softcap(scores, 1.0, is_softcap=False)
-                scores = apply_alibi(
+                    pass
+                if has_alibi != 0:
+                    scores = apply_alibi(
+                        scores,
+                        n,
+                        q_row,
+                        nq,
+                        nk,
+                        is_causal=False,
+                        is_alibi=True,
+                        alibi_slope=slope[:, None],
+                    )
+                else:
+                    pass
+                scores = tl.where(
+                    (n[None, :] < col_lb[:, None]) | (n[None, :] > col_rb[:, None]),
+                    float("-inf"),
                     scores,
-                    n,
-                    q_row,
-                    nq,
-                    nk,
-                    is_causal=False,
-                    is_alibi=has_alibi,
-                    alibi_slope=slope[:, None],
-                )
-                scores = apply_mask(
-                    scores,
-                    n,
-                    q_row,
-                    nq,
-                    nk,
-                    nk if left < 0 else left,
-                    (
-                        (0 if causal else nq)
-                        if right < 0
-                        else tl.minimum(right, 0) if causal else right
-                    ),
-                    is_even_mn=False,
-                    is_causal=causal,
-                    is_local=left >= 0 or right >= 0,
                 )
                 scores = tl.where(row_ok[:, None], scores * LOG2E, float("-inf"))
                 tile_maximum = tl.max(scores, 1)
@@ -3805,20 +4728,9 @@ def flash_int8_fwd(
                 )
                 p = tl.exp2(scores - safe_tile_maximum[:, None])
                 denom = denom * alpha + tl.sum(p, 1) * beta
-                if PACKED_NATIVE:
-                    value_ptr = tl.make_block_ptr(
-                        V + (batch * heads + kv_head) * CAPACITY * D,
-                        (CAPACITY, D),
-                        (D, 1),
-                        (start * BLOCK_N, 0),
-                        (BLOCK_N, D),
-                        (1, 0),
-                    )
-                    v = tl.load(value_ptr)
-                else:
-                    v = tl.load(
-                        V + v_row[:, None] + kv_head * hv + d[None, :], n_ok[:, None], 0
-                    ).to(tl.float16)
+                v = tl.load(
+                    V + v_row[:, None] + kv_head * hv + d[None, :], n_ok[:, None], 0
+                ).to(tl.float16)
                 probability = p.to(tl.float16)
                 partial = tl.dot(probability, v, out_dtype=tl.float32)
                 if vs > 0.25:
@@ -3837,30 +4749,15 @@ def flash_int8_fwd(
             tl.store(PART_DENOM + part_row, denom)
         else:
             result = acc / tl.where(denom > 0, denom, 1)[:, None]
-            if PACKED_NATIVE:
-                output_ptr = tl.make_block_ptr(
-                    Output + q_start * so + kv_head * group * D,
-                    (nq, group * D),
-                    (so, 1),
-                    (tile * rows_per_tile, 0),
-                    (BLOCK_M // group, group * D),
-                    (1, 0),
-                )
-                tl.store(
-                    output_ptr,
-                    result.reshape((BLOCK_M // group, group * D)).to(OUT_DTYPE),
-                    boundary_check=(0,),
-                )
-            else:
-                tl.store(
-                    Output
-                    + (q_start + rows_safe[:, None]) * so
-                    + q_head[:, None] * ho
-                    + d[None, :],
-                    result.to(OUT_DTYPE),
-                    row_ok[:, None],
-                )
-            if write_lse:
+            tl.store(
+                Output
+                + (q_start + rows_safe[:, None]) * so
+                + q_head[:, None] * ho
+                + d[None, :],
+                result.to(OUT_DTYPE),
+                row_ok[:, None],
+            )
+            if write_lse != 0:
                 lse = tl.where(denom > 0, maximum * LN2 + tl.log(denom), float("inf"))
                 tl.store(LSE + q_head * total_q + q_start + rows_safe, lse, row_ok)
             else:
@@ -3869,7 +4766,9 @@ def flash_int8_fwd(
         pass
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["batch_size", "heads", "total_q", "so", "ho", "WRITE_LSE"]
+)
 def flash_int8_merge(
     Output,
     LSE,
@@ -3887,7 +4786,7 @@ def flash_int8_merge(
     BLOCK_M: tl.constexpr,
     SPLITS: tl.constexpr,
     OUT_DTYPE: tl.constexpr,
-    WRITE_LSE: tl.constexpr,
+    WRITE_LSE,
 ):
     task = tl.program_id(0)
     tile = task // (batch_size * heads)
@@ -3929,7 +4828,7 @@ def flash_int8_merge(
             result.to(OUT_DTYPE),
             row_ok[:, None],
         )
-        if WRITE_LSE:
+        if WRITE_LSE != 0:
             lse = tl.where(denom > 0, maximum * LN2 + tl.log(denom), float("inf"))
             tl.store(LSE + q_head * total_q + q_start + rows_safe, lse, row_ok)
         else:
@@ -4071,10 +4970,12 @@ def flash_attn_varlen_func_w8a8(
     )
     is_prefill_fast = (
         packed_native
+        and (dim == 128)
+        and (not return_softmax_lse)
         and max_seqlen_q > 8
         and (q_descale.stride(2) == 0 or max_seqlen_q <= 128)
-        and (k_descale.stride(2) == 0 or max_seqlen_k <= 128)
-        and (v_descale.stride(2) == 0 or max_seqlen_k <= 128)
+        and (k_descale.stride(2) == 0)
+        and (v_descale.stride(2) == 0)
         and (softcap == 0)
         and (alibi_slopes is None)
         and ((left, right) == (-1, -1))
@@ -4107,30 +5008,23 @@ def flash_attn_varlen_func_w8a8(
         pass
     tile_n = (
         256
-        if packed_native and k_descale.stride(2) == 0 and (v_descale.stride(2) == 0)
+        if is_prefill_fast and k_descale.stride(2) == 0 and (v_descale.stride(2) == 0)
         else 128
     )
     capacity = triton.cdiv(max_seqlen_k, tile_n) * tile_n
     use_tle = packed_native and max_seqlen_q > 0
-    tle_rows = (
-        128
-        if is_prefill_fast
-        else (
-            256
-            if max_seqlen_q > 8
-            else max(16, 2 * group, triton.next_power_of_2(group * max_seqlen_q))
-        )
-    )
+    tle_rows = 128
     query_alignment = max(16, tle_rows // group) if use_tle else 16
     query_capacity = triton.cdiv(max_seqlen_q, query_alignment) * query_alignment
     if group > BLOCK_M.value:
         raise NotImplementedError("KV group larger than the M tile is unsupported")
-    block_m = min(BLOCK_M.value, triton.next_power_of_2(max(16, group * max_seqlen_q)))
-    block_m = min(block_m, 32) if group <= 32 else block_m
+    block_m = 32 if group <= 32 else BLOCK_M.value
     query_tile = block_m // group
     num_q_tiles = triton.cdiv(max_seqlen_q, query_tile)
     num_tasks = num_q_tiles * batch * kv_heads
-    splits = 4 if not use_tle and max_seqlen_q == 1 and (max_seqlen_k >= 512) else 1
+    # Keep splits=1 in the non-TLE fallback: SPLITS=4 with BLOCK_M=32 overflows
+    # Ascend 910B's 192 KB UB under CANN 9.0.0.
+    splits = 1
     block_n = 128 if packed_native else BLOCK_N.value if block_m <= 32 else 32
     max_blocks = triton.cdiv(max_seqlen_k, block_n)
     alibi_batch_stride = 0
@@ -4145,9 +5039,7 @@ def flash_attn_varlen_func_w8a8(
             alibi_head_stride = alibi_slopes.stride(1)
     else:
         pass
-    lse_ptr = (
-        lse if lse is not None else torch.empty(1, dtype=torch.float32, device=q.device)
-    )
+    lse_ptr = lse if lse is not None else q_descale
     out_dtype = tl.bfloat16 if out.dtype == torch.bfloat16 else tl.float16
     scale = dim ** (-0.5) if softmax_scale is None else softmax_scale
     k_token_stride = k.stride(-3)
@@ -4159,17 +5051,17 @@ def flash_attn_varlen_func_w8a8(
             (num_tasks * splits * block_m, dim), dtype=torch.float32, device=q.device
         )
         if splits > 1
-        else out
+        else q_descale
     )
     part_max = (
         torch.empty(num_tasks * splits * block_m, dtype=torch.float32, device=q.device)
         if splits > 1
-        else out
+        else q_descale
     )
     part_denom = (
         torch.empty(num_tasks * splits * block_m, dtype=torch.float32, device=q.device)
         if splits > 1
-        else out
+        else q_descale
     )
     decode_cap = triton.next_power_of_2(max(1, max_seqlen_q))
     decode_pack = 4 if decode_cap == 1 else 2 if decode_cap <= 4 else 1
@@ -4182,6 +5074,10 @@ def flash_attn_varlen_func_w8a8(
         and (v_token_stride == kv_heads * dim)
         and (k_page_stride == page * kv_heads * dim)
         and (v_page_stride == page * kv_heads * dim)
+        and (not return_softmax_lse)
+        and (softcap == 0)
+        and (alibi_slopes is None)
+        and ((left, right) == (-1, -1))
     )
     with torch_device_fn.device(q.device):
         if is_decode_fast:
@@ -4273,7 +5169,7 @@ def flash_attn_varlen_func_w8a8(
                     tle_rows // group,
                     tile_n,
                     page,
-                    triton.next_power_of_2(batch),
+                    128,
                 )
             else:
                 pass
@@ -4281,6 +5177,14 @@ def flash_attn_varlen_func_w8a8(
                 torch.empty(1, dtype=torch.int32, device=q.device)
                 if is_prefill_fast
                 else cu_seqlens_q
+            )
+            q_rows_pack = tle_rows // group if has_worklist else 16
+            block_pack = min(16, q_rows_pack)
+            is_uniform_q_int = 1 if uniform_q_length > 0 else 0
+            uniform_q_exact_int = (
+                1
+                if (uniform_q_length > 0 and uniform_q_length == query_capacity)
+                else 0
             )
             pack_inputs[40,](
                 q,
@@ -4297,9 +5201,11 @@ def flash_attn_varlen_func_w8a8(
                 work_counts,
                 key_batch,
                 key_page,
-                tle_rows // group if has_worklist else 16,
+                q_rows_pack,
+                block_pack,
                 batch,
                 kv_heads,
+                kv_heads // kv_head_repeat,
                 query_capacity,
                 group,
                 capacity,
@@ -4311,13 +5217,14 @@ def flash_attn_varlen_func_w8a8(
                 v_token_stride,
                 v_page_stride,
                 dim,
-                has_worklist,
-                kv_head_repeat,
+                1 if has_worklist else 0,
                 uniform_q_length,
-                UnsafeCount=unsafe_count,
-                INIT_UNSAFE=is_prefill_fast,
-                DIRECT_QUERY=is_query_head_layout,
-                KEY_MAJOR=key_major_enabled,
+                unsafe_count,
+                1 if is_prefill_fast else 0,
+                is_query_head_layout,
+                1 if key_major_enabled else 0,
+                is_uniform_q_int,
+                uniform_q_exact_int,
             )
         else:
             query, key, value = (q, k, v)
@@ -4352,40 +5259,70 @@ def flash_attn_varlen_func_w8a8(
                 if is_query_head_layout and batch == 1 and (kv_heads == 32)
                 else (0, 0)
             )
+            has_modifiers = (
+                (left >= 0 or right >= 0) or (softcap > 0) or (alibi_slopes is not None)
+            )
             configuration = AttentionConfig(
-                batch=batch,
-                kv_heads=kv_heads,
-                group=group,
                 dim=dim,
-                query_capacity=query_capacity,
-                key_capacity=capacity,
-                query_tiles=query_tiles,
-                total_query=total,
-                output_stride=out.stride(0),
-                q_scale_strides=q_descale.stride(),
-                k_scale_strides=k_descale.stride(),
-                v_scale_strides=v_descale.stride(),
-                causal=causal,
-                write_lse=return_softmax_lse,
-                scale=scale,
                 block_m=tle_rows,
                 block_n=tile_n,
-                cores=core_count,
-                left=left,
-                right=right,
-                softcap=softcap,
-                has_alibi=alibi_slopes is not None,
-                alibi_batch_stride=alibi_batch_stride,
-                alibi_head_stride=alibi_head_stride,
-                has_worklist=has_worklist,
+                has_modifiers=has_modifiers,
                 direct_output=use_direct_output,
-                kv_head_repeat=kv_head_repeat,
-                uniform_q_length=uniform_q_length,
+                group_is_one=group == 1,
                 vector_elements=16384 if use_direct_output else 8192,
-                query_stride=q.stride(0) if is_query_head_layout else 0,
-                task_offset=task_offset,
-                tile_shift=tile_shift,
-                key_head_major=key_major_enabled,
+            )
+            group_shift = group.bit_length() - 1
+            kv_head_repeat_shift = kv_head_repeat.bit_length() - 1
+            native_base_args = (
+                batch,
+                kv_heads,
+                group,
+                group_shift,
+                kv_head_repeat_shift,
+                query_capacity,
+                capacity,
+                query_tiles,
+                total,
+                out.stride(0),
+                q_descale.stride(0),
+                q_descale.stride(1),
+                q_descale.stride(2),
+                k_descale.stride(0),
+                k_descale.stride(1),
+                k_descale.stride(2),
+                v_descale.stride(0),
+                v_descale.stride(1),
+                v_descale.stride(2),
+                float(scale),
+                core_count,
+                1 if causal else 0,
+                left,
+                right,
+                float(softcap) if softcap > 0 else 1.0,
+                1 if softcap > 0 else 0,
+                1 if alibi_slopes is not None else 0,
+                alibi_batch_stride,
+                alibi_head_stride,
+                uniform_q_length,
+                q.stride(0) if is_query_head_layout else 0,
+                task_offset,
+                tile_shift,
+                1 if return_softmax_lse else 0,
+                1 if has_worklist else 0,
+            )
+            native_runtime_args = (
+                *native_base_args,
+                0,
+                0,
+                1 if key_major_enabled else 0,
+                uniform_q_exact_int,
+            )
+            fallback_runtime_args = (
+                *native_base_args,
+                1,
+                1,
+                1 if key_major_enabled else 0,
+                uniform_q_exact_int,
             )
             native_output = (
                 out
@@ -4429,14 +5366,20 @@ def flash_attn_varlen_func_w8a8(
                 product,
             )
             launch_options = dict(
-                enable_reduce_sum_strength=True,
                 multibuffer=False,
                 enable_auto_bind_sub_block=False,
                 disable_auto_inject_block_sync=True,
             )
-            if key_major_enabled:
-                launch_options["disable_auto_cv_work_space_manage"] = True
+            if HAS_REDUCE_SUM_STRENGTH:
+                launch_options["enable_reduce_sum_strength"] = True
+            else:
+                pass
             if is_prefill_fast:
+                prefill_options = dict(launch_options)
+                if key_major_enabled:
+                    prefill_options["disable_auto_cv_work_space_manage"] = True
+                else:
+                    pass
                 flags = torch.empty(
                     (query_tiles * batch * kv_heads, 256),
                     dtype=torch.int32,
@@ -4446,11 +5389,16 @@ def flash_attn_varlen_func_w8a8(
                     *native_arguments,
                     flags,
                     configuration,
-                    **launch_options,
-                    UnsafeCount=unsafe_count,
+                    *native_runtime_args,
+                    unsafe_count,
+                    **prefill_options,
                 )
                 fallback_configuration = replace(
-                    configuration, block_n=128, filter_flags=True, aggregate_flags=True
+                    configuration,
+                    block_n=128,
+                    has_modifiers=True,
+                    group_is_one=False,
+                    vector_elements=8192,
                 )
                 fallback_product = torch.empty(
                     (core_count, 2, tle_rows, dim), dtype=torch.float32, device=q.device
@@ -4459,13 +5407,25 @@ def flash_attn_varlen_func_w8a8(
                 native_tle_attention[core_count,](
                     *fallback_arguments,
                     fallback_configuration,
-                    Flags=flags,
+                    *fallback_runtime_args,
+                    flags,
+                    unsafe_count,
                     **launch_options,
-                    UnsafeCount=unsafe_count,
                 )
             else:
+                native_configuration = replace(
+                    configuration,
+                    has_modifiers=True,
+                    group_is_one=False,
+                    vector_elements=8192,
+                )
                 native_tle_attention[core_count,](
-                    *native_arguments, configuration, **launch_options
+                    *native_arguments,
+                    native_configuration,
+                    *native_runtime_args,
+                    cu_seqlens_q,
+                    unsafe_count,
+                    **launch_options,
                 )
             if not use_direct_output:
                 unpack_output[40,](
@@ -4477,7 +5437,8 @@ def flash_attn_varlen_func_w8a8(
                     query_batch,
                     query_tile,
                     work_counts,
-                    tle_rows // group if has_worklist else 16,
+                    q_rows_pack,
+                    8,
                     batch,
                     kv_heads,
                     query_capacity,
@@ -4485,9 +5446,11 @@ def flash_attn_varlen_func_w8a8(
                     dim,
                     out.stride(0),
                     total,
-                    return_softmax_lse,
-                    HAS_WORKLIST=has_worklist,
-                    UNIFORM_Q_LENGTH=uniform_q_length,
+                    1 if return_softmax_lse else 0,
+                    1 if has_worklist else 0,
+                    uniform_q_length,
+                    is_uniform_q_int,
+                    uniform_q_exact_int,
                 )
             else:
                 pass
@@ -4541,22 +5504,20 @@ def flash_attn_varlen_func_w8a8(
                 alibi_head_stride,
                 total,
                 scale,
-                causal,
+                1 if causal else 0,
                 left,
                 right,
-                softcap,
-                alibi_slopes is not None,
-                return_softmax_lse,
+                float(softcap) if softcap > 0 else 1.0,
+                1 if softcap > 0 else 0,
+                1 if alibi_slopes is not None else 0,
+                1 if return_softmax_lse else 0,
+                1 if paged else 0,
                 D=dim,
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
-                PAGE=page,
-                PAGED=paged,
+                PAGE=page if paged else 16,
                 OUT_DTYPE=out_dtype,
                 SPLITS=splits,
-                PACKED_NATIVE=packed_native,
-                CAPACITY=capacity,
-                CAPACITY_Q=query_capacity,
             )
             task_begin += count
         if splits > 1:
@@ -4577,7 +5538,7 @@ def flash_attn_varlen_func_w8a8(
                 BLOCK_M=block_m,
                 SPLITS=splits,
                 OUT_DTYPE=out_dtype,
-                WRITE_LSE=return_softmax_lse,
+                WRITE_LSE=1 if return_softmax_lse else 0,
             )
         else:
             pass
