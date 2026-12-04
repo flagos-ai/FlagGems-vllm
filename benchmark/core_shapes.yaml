@@ -92,6 +92,23 @@ fused_recurrent_kda_fwd:
     - [kimik3_tp4_mtp2_bs16_actstate]
   shape_desc: "case"
 
+fused_recurrent_kda_packed_decode:
+  shapes:
+    - [kimik3_tp8_decode1_fp32state]
+    - [kimik3_tp8_decode8_fp32state]
+    - [kimik3_tp8_decode32_fp32state]
+    - [kimik3_tp8_decode128_fp32state]
+    - [kimik3_tp4_decode1_fp32state]
+    - [kimik3_tp4_decode16_fp32state]
+    - [kimik3_tp4_decode64_fp32state]
+    - [kimik3_tp2_decode32_fp32state]
+    - [kimik3_tp1_decode16_fp32state]
+    - [kimilinear_48b_tp4_decode32_fp32state]
+    - [kimilinear_48b_tp1_decode32_fp32state]
+    - [kimik3_tp4_postconv_strided_beta_decode32_fp32state]
+    - [kimik3_tp4_decode64_actstate]
+  shape_desc: "case"
+
 fused_recurrent_gated_delta_rule_packed_decode:
   shapes:
     - [1, 8, 16, 128, 128]
