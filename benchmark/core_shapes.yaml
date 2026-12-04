@@ -1129,3 +1129,11 @@ fused_mla_kv_concat:
     - [42, 128, 64, 0, 0]
     - [42, 128, 64, 1, 0]
   shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"
+
+moe_weighted_sum_out:
+  shapes:
+    - [1, 16, 3584, 0, 3584]
+    - [64, 16, 3584, 0, 3584]
+    - [2048, 16, 1024, 1024, 3584]
+    - [4096, 16, 512, 3072, 3584]
+  shape_desc: "tokens, topk, route_width, column_start, output_width"
