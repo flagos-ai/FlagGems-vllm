@@ -865,6 +865,24 @@ gate_sigmoid_mul:
     - [512, 12288, contiguous]
     - [4096, 12288, split_gate]
   shape_desc: "tokens, width, gate_layout"
+
+chunk_kda:
+  # Production KDA tiles: the per-rank prefill block of the serving profile
+  # (GLM-5.3-Flash, TP16-sharded H=8, K=V=64) plus the K=V=128 tile, two
+  # shorter sequences and the 32-head EP-sharded variant.  The same rows cover
+  # the forward, cumulative-gated, fused-gate and gate+beta benchmark entries.
+  shapes:
+    - [1, 8192, 8, 64, 64]
+    - [1, 8192, 8, 128, 128]
+    - [1, 4096, 8, 64, 64]
+    - [1, 2048, 8, 64, 64]
+    - [1, 8192, 32, 64, 64]
+    # The rows the repository already declares for its KDA entries, so the new
+    # entry points are also measured on the flaggems-native shapes.
+    - [1, 64, 8, 64, 64]
+    - [1, 512, 8, 128, 128]
+  shape_desc: "B, T, H, K, V"
+
 chunk_kda_with_fused_gate:
   shapes:
     - [1, 64, 8, 64, 64]
