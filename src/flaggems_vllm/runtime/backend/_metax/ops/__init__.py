@@ -46,6 +46,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._metax.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
 )
@@ -98,6 +99,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_mla_kv_concat",
+    "fused_norm_rope",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_gated_delta_rule_fwd",
