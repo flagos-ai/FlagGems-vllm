@@ -168,7 +168,7 @@ class GumbelSampleBenchmark(base.Benchmark):
                 policy = (
                     {"allow_accuracy_warning": True}
                     if flaggems_vllm.vendor_name == "ascend"
-                    and not identity["semantic_profile"]["greedy_only"]
+                    and not identity["semantic_profile"]["legacy_rng"]
                     else {}
                 )
                 qualifications = {}
@@ -209,17 +209,26 @@ class GumbelSampleBenchmark(base.Benchmark):
                         )
                     if stage == "pre_timing":
                         native_time = self._measure(native, native_args, native_kwargs)
+                different_rng = (
+                    identity["semantic_profile"]["legacy_rng"]
+                    and binding["temperature"] != 0.0
+                )
                 baseline_kind = (
-                    "native_vllm_accuracy_warning"
-                    if qualification["status"] == "accuracy_warning"
-                    else "native_vllm"
+                    "native_vllm_different_rng_operator_task"
+                    if different_rng
+                    else (
+                        "native_vllm_accuracy_warning"
+                        if qualification["status"] == "accuracy_warning"
+                        else "native_vllm"
+                    )
                 )
                 metric["baseline_kind"] = baseline_kind
                 metric["latency_base"] = native_time["latency_ms"]
                 metric["speedup"] = native_time["latency_ms"] / candidate["latency_ms"]
                 row.update(
                     native=native_time,
-                    native_ratio=metric["speedup"],
+                    speedup=metric["speedup"],
+                    native_ratio=None if different_rng else metric["speedup"],
                     baseline_kind=baseline_kind,
                     native_qualification=qualification,
                 )

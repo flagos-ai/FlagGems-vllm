@@ -8,7 +8,8 @@ Candidate benchmarks pass qualify=False and explicitly qualify any native.
 Set GUMBEL_NATIVE_SOURCE_ROOT to a task-private vLLM source tree containing the
 three source files named in NATIVE_SOURCE to avoid changing an installed vLLM package.
 The returned callable is the unmodified selected vLLM function, not a wrapper.
-Case-aware benchmarks can also use the audited vLLM 0.24 greedy subset;
+Case-aware benchmarks also compare the audited vLLM 0.24 operator task;
+positive-temperature comparisons allow its different Philox random stream.
 native_for_case() and native_arguments() guard that per-case adaptation.
 """
 
@@ -19,6 +20,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import math
 import os
 import sys
 import types
@@ -65,6 +67,7 @@ _NATIVE_MODULE = None
 _NATIVE_DEVICE = None
 _NATIVE_IDENTITY = {"status": "not_resolved"}
 _NATIVE_HASHES_CHECKED = {}
+_CATEGORICAL_PROBES = {}
 _QUALIFICATIONS = {}
 _LEGACY_SOURCE_SHA256 = (
     "12d439c9ce71d2b6720accc2666531fb5df7f6466085284814ae40b18db684d2"
@@ -299,16 +302,16 @@ def _semantic_profile(files):
     source_hash = files["vllm/v1/worker/gpu/sample/gumbel.py"]["sha256"]
     if source_hash == _LEGACY_SOURCE_SHA256:
         return {
-            "id": "vllm-0.24-greedy-only",
+            "id": "vllm-0.24-philox-no-cache",
             "source_version": "0.24.0",
             "rng_family": "triton-philox",
-            "greedy_only": True,
+            "legacy_rng": True,
         }
     return {
         "id": "vllm-murmur3-no-cache",
         "source_version": "0.32.0" if source_hash == _V032_SOURCE_SHA256 else None,
         "rng_family": "murmur3",
-        "greedy_only": False,
+        "legacy_rng": False,
     }
 
 
@@ -336,7 +339,7 @@ def _check_interface(module, files, *, allow_legacy=False):
         raise ValueError("native callable was replaced or wrapped")
     signature = inspect.signature(function)
     parameters = tuple(signature.parameters)
-    legacy = _semantic_profile(files)["greedy_only"] and allow_legacy
+    legacy = _semantic_profile(files)["legacy_rng"] and allow_legacy
     expected = (
         "logits",
         "expanded_idx_mapping",
@@ -477,7 +480,7 @@ def _resolve_native(device, vendor, *, allow_legacy=False):
         ) or module.tl is not importlib.import_module("triton.language"):
             raise ValueError("native triton/tl aliases are not the recorded runtime")
         # Collectors retain their original all-16 Murmur3 contract. Only the
-        # case-aware benchmark opts into the installed, audited legacy subset.
+        # case-aware benchmark opts into the installed, audited legacy sampler.
         # Explicit source trees retain the existing strict loading contract.
         signature = _check_interface(
             module, files, allow_legacy=allow_legacy and not source_root
@@ -494,8 +497,8 @@ def _resolve_native(device, vendor, *, allow_legacy=False):
             "status": "resolved_unqualified",
             "semantic_reference": copy.deepcopy(NATIVE_SOURCE),
             "source_policy": (
-                "audited-vllm024-greedy-only"
-                if profile["greedy_only"]
+                "audited-vllm024-operator-task"
+                if profile["legacy_rng"]
                 else "compatible-vllm-murmur3"
             ),
             "source_digest": _source_digest(files),
@@ -535,22 +538,9 @@ def native(device="cuda", vendor="nvidia"):
 
 
 def native_for_case(binding, device="cuda", vendor="nvidia"):
-    """Benchmark entry: permit only the audited legacy greedy intersection."""
-    global _NATIVE_OP, NATIVE_UNAVAILABLE_REASON
-    _, _, temperature = _case(binding)
-    function = _resolve_native(device, vendor, allow_legacy=True)
-    if (
-        function is not None
-        and _NATIVE_IDENTITY["semantic_profile"]["greedy_only"]
-        and temperature != 0.0
-    ):
-        NATIVE_UNAVAILABLE_REASON = (
-            "UNSUPPORTED_EXACT_RNG: vLLM 0.24 Philox differs from Murmur3; "
-            "positive-temperature native comparison is unavailable"
-        )
-        _NATIVE_OP = None
-        return None
-    return function
+    """Benchmark entry: also permit the audited legacy operator-task baseline."""
+    _case(binding)
+    return _resolve_native(device, vendor, allow_legacy=True)
 
 
 def native_identity():
@@ -559,14 +549,12 @@ def native_identity():
 
 def native_arguments(binding, args, kwargs):
     """Route only frozen no-cache arguments; never emulate missing computation."""
-    _, _, temperature = _case(binding)
+    _case(binding)
     if _NATIVE_OP is None:
         raise ValueError(NATIVE_UNAVAILABLE_REASON or "native case is unavailable")
     if len(args) != 7 or kwargs or args[5:] != (True, False):
         raise ValueError("native adaptation requires the frozen seven-argument call")
-    if _NATIVE_IDENTITY["semantic_profile"]["greedy_only"]:
-        if temperature != 0.0:
-            raise ValueError("legacy native adaptation supports only greedy sampling")
+    if _NATIVE_IDENTITY["semantic_profile"]["legacy_rng"]:
         # vLLM 0.24's seventh positional argument is output_processed_logits.
         return args[:6], {}
     return args, kwargs
@@ -758,6 +746,63 @@ def _check_inputs(binding, args, kwargs):
     return snapshots
 
 
+def _check_categorical_probe(op, device):
+    """A small task-level check, not a tokenwise Philox or Murmur3 oracle.
+
+    With logits [0, T*log(3)], categorical sampling chooses token 1 with
+    probability 3/4. The fixed [0.68, 0.82] interval is over seven binomial
+    standard deviations wide at N=2048, but rejects constant or uniform output.
+    Run outside timing once per recorded source/runtime/device identity.
+    """
+    key = json.dumps(_NATIVE_IDENTITY, sort_keys=True)
+    if key in _CATEGORICAL_PROBES:
+        return copy.deepcopy(_CATEGORICAL_PROBES[key])
+    n, temperature = 2048, 0.8
+    probe_args = (
+        torch.tensor(
+            [[0.0, temperature * math.log(3)]], dtype=torch.float32, device=device
+        ).expand(n, 2),
+        torch.zeros(n, dtype=torch.int32, device=device),
+        torch.tensor([temperature], dtype=torch.float32, device=device),
+        torch.tensor([SEED], dtype=torch.int64, device=device),
+        torch.arange(n, dtype=torch.int64, device=device),
+        True,
+    )
+    saved = [_tensor_snapshot(tensor) for tensor in probe_args[:5]]
+    output = op(*probe_args)
+    if (
+        not isinstance(output, torch.Tensor)
+        or output.dtype != torch.int64
+        or output.shape != (n,)
+        or output.device != device
+    ):
+        raise AssertionError("native categorical probe output metadata differs")
+    tokens = output.cpu().tolist()
+    if any(token not in (0, 1) for token in tokens):
+        raise AssertionError("native categorical probe token is outside range")
+    for tensor, (metadata, contents) in zip(probe_args[:5], saved):
+        current, current_contents = _tensor_snapshot(tensor)
+        if current != metadata or not torch.equal(current_contents, contents):
+            raise AssertionError("native categorical probe mutated a read-only input")
+    count = tokens.count(1)
+    fraction = count / n
+    report = {
+        "samples": n,
+        "token1_count": count,
+        "token1_fraction": fraction,
+        "expected_probability": 0.75,
+        "accepted_interval": [0.68, 0.82],
+        "logits": [0.0, temperature * math.log(3)],
+        "temperature": temperature,
+        "seed": SEED,
+        "positions": "arange(2048)",
+    }
+    if not 0.68 <= fraction <= 0.82:
+        raise AssertionError("native categorical probe failed: " + json.dumps(report))
+    _CATEGORICAL_PROBES[key] = report
+    return copy.deepcopy(report)
+
+
 def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
     """Qualify independently of candidate, with strict checks by default.
 
@@ -771,9 +816,9 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
     if _NATIVE_DEVICE is None:
         raise ValueError("native device identity was not resolved")
     native_args, native_kwargs = native_arguments(binding, args, kwargs)
-    legacy = _NATIVE_IDENTITY["semantic_profile"]["greedy_only"]
+    legacy = _NATIVE_IDENTITY["semantic_profile"]["legacy_rng"]
     if legacy and allow_accuracy_warning:
-        raise ValueError("legacy greedy comparisons require strict accuracy")
+        raise ValueError("legacy comparisons require strict accuracy")
     if allow_accuracy_warning and _NATIVE_DEVICE["vendor"] != "ascend":
         raise ValueError("native accuracy warnings are permitted only for Ascend")
     device, device_api, observed = _device_context(
@@ -783,12 +828,23 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
         raise ValueError("qualification device differs from the resolved native device")
     _check_source_unchanged(_NATIVE_IDENTITY["files"])
     saved = _check_inputs(binding, args, kwargs)
-    expected, margins = _reference_winners(*(entry[1].numpy() for entry in saved))
+    n, v, temperature = _case(binding)
+    different_rng = legacy and temperature != 0.0
+    if different_rng:
+        expected, margins = None, []
+    else:
+        expected, margins = _reference_winners(*(entry[1].numpy() for entry in saved))
     cpu_rng = torch.get_rng_state().clone()
     device_rng = device_api.get_rng_state(device).clone()
-    n, v, temperature = _case(binding)
     hash_key = (id(op), str(device))
-    if temperature == 0 and (legacy or observed["vendor"] == "ascend"):
+    categorical_probe = None
+    if different_rng:
+        categorical_probe = _check_categorical_probe(op, device)
+        hash_kat = {
+            "status": "not_applicable",
+            "reason": "legacy Philox task comparison does not require Murmur3 alignment",
+        }
+    elif temperature == 0 and (legacy or observed["vendor"] == "ascend"):
         hash_kat = {
             "status": "not_applicable",
             "reason": "zero temperature uses no RNG",
@@ -833,7 +889,7 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
     accuracy_failures = []
     if hash_kat["status"] == "failed":
         accuracy_failures.append("native Murmur3 known-answer check failed")
-    if actual_winners[0] != expected:
+    if expected is not None and actual_winners[0] != expected:
         accuracy_failures.append(
             "native result differs from independent Murmur3/CPU oracle"
         )
@@ -852,9 +908,13 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
         "device": str(device),
         "device_identity": observed,
         "oracle": (
-            "independent CPU argmax; zero temperature uses no RNG"
-            if legacy
-            else "independent NumPy integer Murmur3 and FP64 log1p, FP32 score"
+            "categorical distribution probe and fixed-input replay; no tokenwise alignment"
+            if different_rng
+            else (
+                "independent CPU argmax; zero temperature uses no RNG"
+                if legacy
+                else "independent NumPy integer Murmur3 and FP64 log1p, FP32 score"
+            )
         ),
         "minimum_sampling_winner_margin": (
             min(finite_margins) if finite_margins else None
@@ -872,11 +932,13 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
         ).hexdigest(),
         "native_identity": native_identity(),
         "argument_adaptation": (
-            "omit no-op is_drafting=False for audited legacy greedy call"
+            "omit no-op is_drafting=False for audited legacy no-cache call"
             if legacy
             else "none"
         ),
     }
+    if categorical_probe is not None:
+        report["categorical_probe"] = categorical_probe
     _QUALIFICATIONS[(key_shape(binding), str(args[0].dtype), str(device))] = (
         copy.deepcopy(report)
     )
