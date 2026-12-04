@@ -120,7 +120,7 @@ def _reference(inputs, weights, sample, rank, rows):
     return combined.bfloat16().float()
 
 
-def _accuracy(call, inputs, weights, workspace, rank, tokens):
+def _accuracy(call, inputs, weights, workspace, rank, tokens, *, eager_only=False):
     sample = [0, tokens // 2, tokens - 1]
 
     def compare(output):
@@ -136,24 +136,30 @@ def _accuracy(call, inputs, weights, workspace, rank, tokens):
 
     eager = call().clone()
     first = compare(eager)
-    graph = torch.cuda.CUDAGraph()
+    graph = None
+    graph_equal = None
     torch.cuda.synchronize()
     dist.barrier()
-    with torch.cuda.graph(graph):
-        result = call()
-    graph.replay()
-    graph_equal = torch.equal(result, eager)
+    if not eager_only:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = call()
+        graph.replay()
+        graph_equal = torch.equal(result, eager)
     expert_pool = None
-    if tokens == 48:
+    if tokens == 48 or eager_only:
         # Keep the inputs random while exercising skew and empty expert queues.
         shuffle = torch.Generator().manual_seed(4201)
         expert_pool = torch.randperm(384, generator=shuffle)[:12]
     for target, value in zip(inputs, _inputs(tokens, 6129 + rank, expert_pool)):
         target.copy_(value)
     dist.barrier()
-    graph.replay()
-    changed = compare(result)
-    graph.reset()
+    if graph is None:
+        changed = compare(call())
+    else:
+        graph.replay()
+        changed = compare(result)
+        graph.reset()
     return {
         "sampled_rows": sample,
         "worst_sampled_row_relative_l2": max(first[0], changed[0]),
@@ -270,9 +276,17 @@ def _run_worker(args):
                 if not args.benchmark and tokens in (33, 304):
                     hidden, ids, route_weights = inputs
                     inputs = hidden, ids.to(torch.int32), route_weights
-                workspace = workspaces.enter_context(
-                    flaggems_vllm.HygonFP8MegaMoEWorkspace(tokens)
+                workspace_cls = (
+                    flaggems_vllm.HygonFP8MegaMoEPersistentWorkspace
+                    if args.tile_gather
+                    else flaggems_vllm.HygonFP8MegaMoEWorkspace
                 )
+                workspace = workspaces.enter_context(workspace_cls(tokens))
+                if args.tile_gather:
+                    assert (
+                        workspace._tile_gather
+                        and workspace._persistent_sync.ncta == 256
+                    )
                 layout = tokens <= 32
                 if layout not in prepared_weights:
                     prepared_weights[layout] = workspace.prepare_weights(*weights)
@@ -303,7 +317,13 @@ def _run_worker(args):
                     record["sync_status"] = int(workspace.sync_status.item())
                 else:
                     record = _accuracy(
-                        candidate, inputs, weights, workspace, rank, tokens
+                        candidate,
+                        inputs,
+                        weights,
+                        workspace,
+                        rank,
+                        tokens,
+                        eager_only=args.tile_gather,
                     )
                 record.update(tokens=tokens, rank=rank)
                 path = args.output / f"t{tokens}-rank{rank}.json"
@@ -312,7 +332,9 @@ def _run_worker(args):
         dist.destroy_process_group()
 
 
-def launch_ep8(output, tokens, *, benchmark=False, pairs=8, repeats=4):
+def launch_ep8(
+    output, tokens, *, benchmark=False, pairs=8, repeats=4, tile_gather=False
+):
     if torch.cuda.device_count() < 8 or any(
         getattr(torch.cuda.get_device_properties(i), "gcnArchName", "").split(":")[0]
         != "gfx938"
@@ -338,6 +360,8 @@ def launch_ep8(output, tokens, *, benchmark=False, pairs=8, repeats=4):
         command.extend(
             ("--benchmark", "--pairs", str(pairs), "--repeats", str(repeats))
         )
+    if tile_gather:
+        command.append("--tile-gather")
     subprocess.run(command, check=True, timeout=580)
 
 
@@ -352,6 +376,16 @@ def test_megamoe_fp8_hygon_ep8(tmp_path):
             assert result["finite"] and result["graph_matches_eager"], result
             assert result["sync_status"] == 0, result
             assert result["worst_sampled_row_relative_l2"] <= 0.03, result
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_tile_gather(tmp_path):
+    launch_ep8(tmp_path, (1024,), tile_gather=True)
+    for rank in range(8):
+        result = json.loads((tmp_path / f"t1024-rank{rank}.json").read_text())
+        assert result["finite"] and result["sync_status"] == 0, result
+        assert result["worst_sampled_row_relative_l2"] <= 0.03, result
 
 
 def test_megamoe_fp8_hygon_workspace_limits():
@@ -467,6 +501,7 @@ if __name__ == "__main__":
     cli.add_argument("--output", type=Path, required=True)
     cli.add_argument("--tokens", type=int, nargs="+", required=True)
     cli.add_argument("--benchmark", action="store_true")
+    cli.add_argument("--tile-gather", action="store_true")
     cli.add_argument("--pairs", type=int, default=8)
     cli.add_argument("--repeats", type=int, default=4)
     _run_worker(cli.parse_args())

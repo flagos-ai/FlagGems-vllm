@@ -37,6 +37,14 @@ peer flags. Use the inputs and options that will be used by the launch.
 When using multiple buckets in one process, create their workspaces and
 warm them all before running the first graph.
 
+## Cooperative Eager prefill
+
+`HygonFP8MegaMoEPersistentWorkspace` selects the 256-CTA tile-gather schedule
+at 1,024 tokens per rank. Use that workspace to prepare W1 weights in the
+matching layout and warm up collectively before the first call. This path
+requires an Eager HIP stream and a device that can co-reside the entire
+cooperative grid. Use `HygonFP8MegaMoEWorkspace` for HIP Graph capture.
+
 ## Compiler and tests
 
 The implementation uses FlagTree Triton kernels for input quantization,

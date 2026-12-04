@@ -319,7 +319,22 @@ class HygonFP8MegaMoEWorkspace:
             w2_scale, "w2_scale", (_LOCAL_EXPERTS, _HIDDEN), torch.float32, self.device
         )
         # Retain only packed weights and channel scales across token buckets.
-        packed_w1 = pack_w1_panels(w1, self._prepared_w1_k, 1)
+        if getattr(self, "_tile_gather", False):
+            e, output_channels, hidden = w1.shape
+            k, n = self._prepared_w1_k, 128
+            assert k == n == 128
+            # For the interleaved 16x16x32 dot and kWidth=16, pair the
+            # fourth low register bit with the first hardware lane group.
+            fragments = w1.view(torch.uint8).reshape(
+                e, 2, output_channels // (2 * n), 2, 4, 16, hidden // k, 2, 2, 2, 2, 8
+            )
+            packed_w1 = (
+                fragments.permute(0, 2, 6, 1, 3, 7, 4, 8, 9, 5, 10, 11)
+                .contiguous()
+                .view(w1.dtype)
+            )
+        else:
+            packed_w1 = pack_w1_panels(w1, self._prepared_w1_k, 1)
         packed_w2 = pack_w2_panels(w2, 128, 128, 1)
         return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
 
@@ -1626,6 +1641,75 @@ def _role_gather_row(
 # The builder inserts the measured stage implementation's original W1 and qA2
 # panel math here. Each helper is now called for a particular block and panel.
 @triton.jit
+def _role_gather_source_tile(
+    slot,
+    local_begin,
+    expert,
+    valid_rows,
+    received,
+    inbox,
+    routes,
+    peer_a,
+    peer_s,
+    a1,
+    a1_scale,
+    WORLD: tl.constexpr,
+    SLOTS: tl.constexpr,
+    M: tl.constexpr,
+    H: tl.constexpr,
+    TOP: tl.constexpr,
+):
+    ROWS: tl.constexpr = 8
+    WORDS: tl.constexpr = 128
+    tl.static_assert(H % (8 * WORDS) == 0 and M % ROWS == 0)
+    sources = tl.arange(0, WORLD)
+    counts = tl.load(received + expert * WORLD + sources)
+    ends = tl.cumsum(counts, axis=0)
+    columns = tl.arange(0, WORDS)
+    row_index = tl.arange(0, ROWS)
+    storage = a1.to(tl.pointer_type(tl.uint64))
+    for start in range(0, M, ROWS):
+        rows = start + row_index
+        position = local_begin + rows
+        live = rows < valid_rows
+        before = position[:, None] >= ends[None, :]
+        source = tl.sum(before.to(tl.int32), 1)
+        prefix = tl.sum(tl.where(before, counts[None, :], 0), 1)
+        ix = tl.load(
+            inbox + (expert * WORLD + source) * SLOTS + position - prefix, live, 0
+        )
+        token = ix // TOP
+        data_ptr = tl.load(peer_a + source, live, 0).to(tl.pointer_type(tl.uint64))
+        scale_ptr = tl.load(peer_s + source, live, 0).to(tl.pointer_type(tl.float32))
+        dst = slot * M + rows
+        tl.store(a1_scale + dst, tl.load(scale_ptr + token, live, 0.0))
+        tl.store(routes + expert * WORLD * SLOTS + position, source * SLOTS + ix, live)
+        for panel in tl.static_range(H // (8 * WORDS)):
+            cols = panel * WORDS + columns
+            values = tl.load(
+                data_ptr[:, None] + token[:, None] * (H // 8) + cols[None, :],
+                live[:, None],
+                0,
+            )
+            packed = (
+                slot * M * (H // 8)
+                + (cols[None, :] // 16) * (M * 16)
+                + rows[:, None] * 16
+                + cols[None, :] % 16
+            )
+            tl.store(storage + packed, values)
+
+
+@triton.jit
+def _load_mm16_weights(base, K: tl.constexpr, N: tl.constexpr):
+    physical = tl.load(base + tl.arange(0, K * N))
+    tl.static_assert(K == 128 and N == 128)
+    fragments = tl.reshape(physical, (2, 2, 4, 2, 2, 16, 2, 8))
+    logical = tl.permute(fragments, (1, 3, 4, 6, 7, 0, 2, 5))
+    return tl.reshape(logical, (K, N))
+
+
+@triton.jit
 def _role_w1_panel(
     block,
     slot,
@@ -1643,6 +1727,8 @@ def _role_w1_panel(
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
+    PREFETCH: tl.constexpr = False,
+    MM16: tl.constexpr = False,
 ):
     tiles: tl.constexpr = I // N
     row_offsets = tl.arange(0, M)
@@ -1656,11 +1742,42 @@ def _role_w1_panel(
     b = panel + col[None, :] * K + kk[:, None]
     gate = tl.full((M, N), 0.0, tl.float32)
     up = tl.full((M, N), 0.0, tl.float32)
-    for k in range(H // K):
-        x = tl.load(a + k * K)
-        wk = b + k * (2 * N * K)
-        gate = tl.dot(x, tl.load(wk), gate)
-        up = tl.dot(x, tl.load(wk + N * K), up)
+    SLAB: tl.constexpr = 128
+    tile = a1 + slot * M * H
+    if MM16:
+        for k in tl.range(H // K, loop_unroll_factor=2):
+            column = k * K + kk
+            x = tl.load(
+                tile
+                + (column[None, :] // SLAB) * (M * SLAB)
+                + row_offsets[:, None] * SLAB
+                + column[None, :] % SLAB
+            )
+            base = panel + k * (2 * N * K)
+            gate_weight = _load_mm16_weights(base, K, N)
+            up_weight = _load_mm16_weights(base + N * K, K, N)
+            gate = tl.dot(x, gate_weight, gate)
+            up = tl.dot(x, up_weight, up)
+    elif PREFETCH:
+        for k in tl.range(H // K, loop_unroll_factor=2):
+            column = k * K + kk
+            x = tl.load(
+                tile
+                + (column[None, :] // SLAB) * (M * SLAB)
+                + row_offsets[:, None] * SLAB
+                + column[None, :] % SLAB
+            )
+            wk = b + k * (2 * N * K)
+            gate_weight = tl.load(wk)
+            up_weight = tl.load(wk + N * K)
+            gate = tl.dot(x, gate_weight, gate)
+            up = tl.dot(x, up_weight, up)
+    else:
+        for k in range(H // K):
+            x = tl.load(a + k * K)
+            wk = b + k * (2 * N * K)
+            gate = tl.dot(x, tl.load(wk), gate)
+            up = tl.dot(x, tl.load(wk + N * K), up)
     xs = tl.load(a1_scale + input_rows)
     ws_gate = tl.load(scale + expert * (2 * I) + cols)
     ws_up = tl.load(scale + expert * (2 * I) + I + cols)
@@ -1783,10 +1900,14 @@ def _p1020_fp8_megamoe(
     RING_SLOTS: tl.constexpr,
     MAX_BLOCKS: tl.constexpr,
     W2_RETURN_WIDTH: tl.constexpr = 1,
+    TILE_GATHER: tl.constexpr = False,
+    W1_MM16: tl.constexpr = False,
 ):
-    DISPATCH: tl.constexpr = 4
+    DISPATCH: tl.constexpr = 32 if TILE_GATHER else 4
     tl.static_assert(RING_SLOTS >= DISPATCH and RING_SLOTS % DISPATCH == 0)
-    tl.static_assert(NCTA == 64 and WORLD == 8 and M == M2 and SHORT)
+    tl.static_assert(
+        NCTA == (256 if TILE_GATHER else 64) and WORLD == 8 and M == M2 and SHORT
+    )
     tl.static_assert(W2_RETURN_WIDTH == 1)
     GROUPS: tl.constexpr = I // GROUP
     PARTS: tl.constexpr = GROUP // 128
@@ -1801,6 +1922,10 @@ def _p1020_fp8_megamoe(
         return
     if pid == 0:
         ex = tl.arange(0, triton.next_power_of_2(EXPERTS))
+        if TILE_GATHER and TOKENS == 1024:
+            # ends2 is unused by the persistent entry. Reset its W2 ticket before the entry barrier.
+            tl.store(ends2, 0)
+            tl.store(ends2 + 1, COMPUTE)
         tl.store(send_counts + ex, 0, ex < EXPERTS)
         slots = tl.arange(0, RING_SLOTS)
         tl.store(ring_ready + slots, 0)
@@ -1831,10 +1956,8 @@ def _p1020_fp8_megamoe(
     if not ok:
         _p1020_poison_output(output, TOKENS, H, 512)
         return
-    if pid < DISPATCH:
-        _role_push(
-            active_ids, send_counts, inbox_peers, PE, E, WORLD, RANK_SLOTS, DISPATCH
-        )
+    if pid < 4:
+        _role_push(active_ids, send_counts, inbox_peers, PE, E, WORLD, RANK_SLOTS, 4)
     ok = _p1020_rank_epoch_barrier(
         peer_flags,
         done,
@@ -1855,8 +1978,8 @@ def _p1020_fp8_megamoe(
     if not ok:
         _p1020_poison_output(output, TOKENS, H, 512)
         return
-    if pid < DISPATCH:
-        _role_pull_counts(count_peers, received, PE, E, EPAD, WORLD, DISPATCH)
+    if pid < 4:
+        _role_pull_counts(count_peers, received, PE, E, EPAD, WORLD, 4)
     ok = _p1020_local_epoch_barrier(
         done, released, status, epoch, 2, NCTA, NCTA_POW2, LIMIT
     )
@@ -1886,7 +2009,51 @@ def _p1020_fp8_megamoe(
 
     blocks = tl.load(ends + E - 1)
     running = tl.full((), True, tl.int1)
-    if pid < DISPATCH:
+    if TILE_GATHER and pid < DISPATCH:
+        # A producer owns the same physical slots across generations.
+        # The preceding generation of each slot has the same producer
+        # because RING_SLOTS is a multiple of DISPATCH.
+        block = pid
+        while (block < blocks) & running:
+            slot = block % RING_SLOTS
+            generation = block // RING_SLOTS + 1
+            running = _role_wait(ring_retired + slot, generation - 1, status, LIMIT)
+            if running:
+                expert, _, _ = _expert_tile(block, counts, ends, E, EPAD, M)
+                first = tl.load(ends + expert - 1, expert > 0, 0)
+                local_begin = (block - first) * M
+                valid_rows = tl.minimum(M, tl.load(counts + expert) - local_begin)
+                _role_gather_source_tile(
+                    slot,
+                    local_begin,
+                    expert,
+                    valid_rows,
+                    received,
+                    inbox,
+                    routes,
+                    peer_a,
+                    peer_s,
+                    a1,
+                    a1_scale,
+                    WORLD,
+                    RANK_SLOTS,
+                    M,
+                    H,
+                    TOP,
+                )
+                rows = tl.arange(0, M)
+                stamp = ((epoch.to(tl.uint32) << 5) | pid.to(tl.uint32)).to(tl.int32)
+                tl.store(gather_owners + block * M + rows, stamp, rows < valid_rows)
+                tl.store(gather_order + block * M + rows, rows, rows < valid_rows)
+                tl.store(gather_arrivals + block, valid_rows)
+                tl.store(gather_publisher + block, stamp)
+                tl.debug_barrier()
+                tl.atomic_xchg(input_ready + block, epoch, sem="release", scope="gpu")
+                tl.atomic_xchg(
+                    ring_ready + slot, generation, sem="release", scope="gpu"
+                )
+            block += DISPATCH
+    elif pid < DISPATCH:
         block = 0
         while (block < blocks) & running:
             slot = block % RING_SLOTS
@@ -1948,22 +2115,48 @@ def _p1020_fp8_megamoe(
                                 scope="gpu",
                             )
             block += 1
-    else:
-        # Block-major tasks striped over the compute CTAs. Each CTA's next
+    if TILE_GATHER or pid >= DISPATCH:
+        # Producers join the W1 queue after publishing their last input block. Each CTA's next
         # input dependency is on its own block or an earlier ring generation.
+        if TILE_GATHER:
+            w1_experts = tl.arange(0, EPAD)
+            w1_ends = tl.load(ends + w1_experts, w1_experts < E, 0)
         task = pid - DISPATCH
+        if TILE_GATHER and pid < DISPATCH:
+            task = tl.atomic_add(ends2 + 1, 1, sem="relaxed", scope="gpu")
         while (task < blocks * GROUPS) & running:
             block, group = task // GROUPS, task % GROUPS
+            if TILE_GATHER:
+                # Pair only adjacent blocks of one expert in the same ring generation.
+                # The two CTAs reading a group's weights consume different M tiles.
+                tl.static_assert(RING_SLOTS % 2 == 0)
+                expert = tl.sum(((block >= w1_ends) & (w1_experts < E)).to(tl.int32), 0)
+                first = tl.load(ends + expert - 1, expert > 0, 0)
+                end = tl.load(ends + expert)
+                pair = block // 2 * 2
+                if (first <= pair) & (pair + 1 < end):
+                    offset = task % (2 * GROUPS)
+                    block = pair + offset % 2
+                    group = offset // 2
             slot = block % RING_SLOTS
             generation = block // RING_SLOTS + 1
             running = _role_wait(ring_ready + slot, generation, status, LIMIT)
             if running:
                 prior_owner = tl.atomic_cas(
-                    w1_owner + task, 0, pid + 1, sem="relaxed", scope="gpu"
+                    w1_owner + block * GROUPS + group,
+                    0,
+                    pid + 1,
+                    sem="relaxed",
+                    scope="gpu",
                 )
                 if prior_owner != 0:
                     tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
-                expert, _, valid = _expert_tile(block, counts, ends, E, EPAD, M)
+                if TILE_GATHER:
+                    valid = (block - first) * M + tl.arange(0, M) < tl.load(
+                        counts + expert
+                    )
+                else:
+                    expert, _, valid = _expert_tile(block, counts, ends, E, EPAD, M)
                 for part in range(PARTS):
                     panel = group * PARTS + part
                     _role_w1_panel(
@@ -1983,6 +2176,8 @@ def _p1020_fp8_megamoe(
                         M,
                         128,
                         W1K,
+                        PREFETCH=TILE_GATHER,
+                        MM16=W1_MM16,
                     )
                 tl.debug_barrier()
                 bit = 1 << group
@@ -2018,41 +2213,91 @@ def _p1020_fp8_megamoe(
                 )
                 if (published | bit) == FULL:
                     tl.atomic_xchg(q2_ready + block, epoch, sem="release", scope="gpu")
-            task += COMPUTE
+            if TILE_GATHER:
+                # First-wave assignments stay fixed. The next ready compute CTA
+                # takes the next block/group after finishing the prior group.
+                task = tl.atomic_add(ends2 + 1, 1, sem="relaxed", scope="gpu")
+            else:
+                task += COMPUTE
 
     panels: tl.constexpr = H // W2N
-    job = pid
+    if TILE_GATHER:
+        expert_lanes = tl.arange(0, EPAD)
+        expert_ends = tl.load(ends + expert_lanes, expert_lanes < E, 0)
+    if TILE_GATHER and TOKENS == 1024:
+        ticket = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
+        job = ticket
+    else:
+        job = pid
     while (job < blocks * panels) & running:
         block, panel = job // panels, job % panels
+        if TILE_GATHER:
+            # Adjacent tickets reuse the same weight panel on consecutive M blocks.
+            expert = tl.sum(
+                ((block >= expert_ends) & (expert_lanes < E)).to(tl.int32), 0
+            )
+            first = tl.load(ends + expert - 1, expert > 0, 0)
+            block_count = tl.load(ends + expert) - first
+            ticket_in_expert = job - first * panels
+            block = first + ticket_in_expert % block_count
+            panel = ticket_in_expert // block_count
         running = _role_wait(q2_ready + block, epoch, status, LIMIT)
         if running:
-            expert, _, _ = _expert_tile(block, counts, ends, E, EPAD, M)
-            first = tl.load(ends + expert - 1, expert > 0, 0)
+            if not TILE_GATHER:
+                expert, _, _ = _expert_tile(block, counts, ends, E, EPAD, M)
+                first = tl.load(ends + expert - 1, expert > 0, 0)
             local_begin = (block - first) * M
             live_rows = tl.load(counts + expert) - local_begin
-            _p1020_w2_tail_tile(
-                expert,
-                panel,
-                local_begin,
-                block * M,
-                live_rows,
-                routes,
-                a2,
-                a2_scale,
-                w2,
-                s2,
-                peer_partial,
-                RANK_SLOTS,
-                H,
-                I,
-                GROUP,
-                M,
-                W2N,
-                W2K,
-                1,
-                1,
-            )
-        job += NCTA
+            if TILE_GATHER and live_rows <= 32:
+                _p1020_w2_tail_tile(
+                    expert,
+                    panel,
+                    local_begin,
+                    block * M,
+                    live_rows,
+                    routes,
+                    a2,
+                    a2_scale,
+                    w2,
+                    s2,
+                    peer_partial,
+                    RANK_SLOTS,
+                    H,
+                    I,
+                    GROUP,
+                    32,
+                    W2N,
+                    W2K,
+                    4 if TILE_GATHER else 1,
+                    1,
+                )
+            else:
+                _p1020_w2_tail_tile(
+                    expert,
+                    panel,
+                    local_begin,
+                    block * M,
+                    live_rows,
+                    routes,
+                    a2,
+                    a2_scale,
+                    w2,
+                    s2,
+                    peer_partial,
+                    RANK_SLOTS,
+                    H,
+                    I,
+                    GROUP,
+                    M,
+                    W2N,
+                    W2K,
+                    4 if TILE_GATHER else 1,
+                    1,
+                )
+        if TILE_GATHER and TOKENS == 1024:
+            job = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
+        else:
+            job += NCTA
     ok = _p1020_rank_epoch_barrier(
         peer_flags,
         done,
@@ -2290,13 +2535,18 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
     _prepared_weights_class = HygonFP8MegaMoEPersistentWeights
     _prepared_w1_k = 128
 
-    def __init__(self, tokens, *, group=None, device=None, ncta=64):
+    def __init__(self, tokens, *, group=None, device=None, ncta=None):
         super().__init__(tokens, group=group, device=device)
         self._persistent_sync = None
         self._route_slab = None
         self._persistent_launchers = {}
         self._persistent_stream = None
         self._persistent_m = min(self._block_m, 64)
+        self._tile_gather = tokens == 1024
+        self._ring_slots = 128 if self._tile_gather else _INPUT_RING_SLOTS
+        expected_ctas = 256 if self._tile_gather else 64
+        if ncta is None:
+            ncta = expected_ctas
         # Initialize padded rows before replacing A1 with a bounded input ring.
         error = None
         try:
@@ -2311,7 +2561,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             for tensor in scratch:
                 tensor.zero_()
             max_blocks = self._a2.shape[0] // self._persistent_m
-            ring_rows = _INPUT_RING_SLOTS * self._persistent_m
+            ring_rows = self._ring_slots * self._persistent_m
             self._a1 = torch.empty(
                 (ring_rows, _HIDDEN), dtype=self._a1.dtype, device=self.device
             )
@@ -2319,7 +2569,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 ring_rows, dtype=torch.float32, device=self.device
             )
             self._ring_ready = torch.zeros(
-                _INPUT_RING_SLOTS, dtype=torch.int32, device=self.device
+                self._ring_slots, dtype=torch.int32, device=self.device
             )
             self._ring_retired = torch.zeros_like(self._ring_ready)
             self._block_input_ready = torch.zeros(
@@ -2353,8 +2603,10 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             self._persistent_sync = _PersistentSyncState(
                 ncta, group=group, device=self.device
             )
-            if self._persistent_sync.ncta != 64:
-                raise ValueError("Persistent FP8 MegaMoE requires a 64 CTA grid")
+            if self._persistent_sync.ncta != expected_ctas:
+                raise ValueError(
+                    f"Persistent FP8 MegaMoE requires a {expected_ctas} CTA grid in this mode"
+                )
             inbox_shape = (_LOCAL_EXPERTS, _WORLD, tokens * _TOP_K)
             inbox_offset = triton.cdiv(_EXPERTS * torch.int32.itemsize, 256) * 256
             self._route_slab = _HipIpcSlab(
@@ -2467,6 +2719,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             self._gather_publisher,
         )
         key = (topk_ids.dtype, placement is not None, float(output_scale))
+        mm16_weights = w1.ndim == 12
         if compile_only:
             self._warmup_persistent(key, args_prep, args_main)
             return
@@ -2474,6 +2727,8 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             raise ValueError(
                 "persistent MegaMoE requires 16-byte-aligned input and weight bases"
             )
+        if mm16_weights != self._tile_gather:
+            raise ValueError("prepare W1 weights with the workspace's gather mode")
         if key not in self._persistent_launchers:
             raise RuntimeError(
                 "collectively warm up this persistent signature before first use"
@@ -2500,6 +2755,8 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
         try:
             if any(tensor.data_ptr() % 16 for tensor in (*args_prep, *args_main)):
                 raise ValueError("persistent MegaMoE requires 16-byte-aligned bases")
+            if (args_main[15].ndim == 12) != self._tile_gather:
+                raise ValueError("prepare W1 weights with the workspace's gather mode")
             prep_constants = dict(HAS_PLACEMENT=key[1], ADVANCE_EPOCH=True)
             main_constants = dict(
                 PE=self.rank,
@@ -2526,8 +2783,10 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 WIDE=False,
                 W2_RETURN_WIDTH=1,
                 OUTPUT_SCALE=key[2],
-                RING_SLOTS=_INPUT_RING_SLOTS,
+                RING_SLOTS=self._ring_slots,
                 MAX_BLOCKS=self._block_input_ready.numel(),
+                TILE_GATHER=self._tile_gather,
+                W1_MM16=args_main[15].ndim == 12,
             )
             prep = _prepare_hidden.warmup(
                 *args_prep, grid=prep_grid, num_warps=4, **prep_constants
@@ -2586,7 +2845,11 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"
         errors = [None] * _WORLD
-        dist.all_gather_object(errors, local_error, group=group)
-        if any(error is not None for error in errors):
+        dist.all_gather_object(errors, (local_error, self._tile_gather), group=group)
+        if any(error is not None for error, _ in errors):
             raise RuntimeError(f"persistent warmup failed: {errors}")
+        if any(enabled != self._tile_gather for _, enabled in errors):
+            raise RuntimeError(
+                "persistent warmup requires the same tile gather mode on every rank"
+            )
         self._persistent_launchers[key] = (launchers, (prep, main), capacity)
