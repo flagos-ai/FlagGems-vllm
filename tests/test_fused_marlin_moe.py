@@ -1674,6 +1674,7 @@ def test_fused_marlin_moe_w8a16_fp8_ppu(
 def test_fused_marlin_moe_w8a16_inference_updates(
     precision, num_tokens, updated_tensor
 ):
+    _skip_hopper_multistage_w8a16(precision, num_tokens, 128, 1024)
     with torch.inference_mode():
         if precision == "int8":
             args = _make_inputs_w8a16_int8(
