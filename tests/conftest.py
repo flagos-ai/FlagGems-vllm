@@ -177,12 +177,12 @@ def pytest_configure(config):
 
     # Print info when first-parameter-only is enabled
     if FIRST_PARAMETER_ONLY:
-        print(f"\n{'='*70}")
+        print(f"\n{'=' * 70}")
         print("FIRST-PARAMETER-ONLY MODE ENABLED")
         print(
             "   Each test function will run with only its first parameter combination"
         )
-        print(f"{'='*70}\n")
+        print(f"{'=' * 70}\n")
 
 
 def _probe_device_context() -> bool:
@@ -248,6 +248,8 @@ def pytest_runtest_teardown(item, nextitem):
             "device context poisoned after %s, remaining tests cannot execute",
             item.nodeid,
         )
+        # An asynchronous fault may surface only after the test call passed.
+        pytest.fail(f"device context poisoned after {item.nodeid}")
 
     if not RECORD_LOG:
         return
@@ -311,8 +313,11 @@ def pytest_runtest_logreport(report):
         report.nodeid, {"params": None, "result": None, "opname": None}
     )
     if report.failed:
-        result["result"] = "failed"
-        result["reason"] = get_reason(report)
+        # Keep the first failure: a teardown fault after a failed call must not
+        # replace the original kernel error in the recorded reason.
+        if result["result"] != "failed":
+            result["result"] = "failed"
+            result["reason"] = get_reason(report)
     elif report.when == "call" or (report.when == "setup" and report.skipped):
         result["result"] = report.outcome
         result["reason"] = get_reason(report) if report.skipped else None
@@ -404,13 +409,13 @@ def pytest_collection_modifyitems(session, config, items):
         original_count = len(items)
         items[:] = kept_items
 
-        print(f"\n{'='*70}")
+        print(f"\n{'=' * 70}")
         print("FIRST-PARAMETER-ONLY MODE ENABLED (bfloat16 preferred)")
         print(f"   Original tests: {original_count}")
         print(f"   Running tests:  {len(kept_items)} (one per test function)")
         print(f"      bfloat16 preferred: {bfloat16_count}")
         print(f"      fallback (no bfloat16): {fallback_count}")
-        print(f"{'='*70}\n")
+        print(f"{'=' * 70}\n")
 
     if collect_marks_file:
         report = []
