@@ -91,6 +91,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.gather_kda_state import gather_kda_state
+from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
+    fused_save_compress_norm,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.gdn_w8a16_int8 import (
     chunk_gated_delta_rule_w8a16_int8,
     gdn_w8a16_int8,
@@ -244,6 +247,7 @@ __all__ = [
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
+    "fused_save_compress_norm",
     "gather_conv_state",
     "gather_kda_state",
     "gather_sampler_output",
