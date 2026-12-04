@@ -629,6 +629,11 @@ elif _runtime.device.vendor_name == "thead":
         "w8a8_block_int8_bmm",
     ]
 
+elif _runtime.device.vendor_name == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads.ops import megapreattention
+
+    __all__.append("megapreattention")
+
 if _runtime.device.vendor_name == "metax":
 
     def flash_attn_varlen_func_w8a8_int8(*args, **kwargs):  # noqa: F811
