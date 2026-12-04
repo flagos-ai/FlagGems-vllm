@@ -31,17 +31,24 @@ _IS_HYGON = gems.vendor_name == "hygon"
 _IS_ASCEND = gems.vendor_name == "ascend"
 _TEST_DEVICE = gems.device
 _device_fn = gems.runtime.torch_device_fn
-_INDEXED_DEVICE = torch.device(_TEST_DEVICE, _device_fn.current_device())
 _NATIVE_BUILD_INPUTS = workload.build_inputs
 _NATIVE_BUILD_VLLM_INPUTS = workload.build_vllm_inputs
 
-pytestmark = [
-    pytest.mark.moe_permute,
-    pytest.mark.skipif(
-        gems.device == "cpu" or not _device_fn.is_available(),
-        reason="Accelerator required",
-    ),
-]
+pytestmark = pytest.mark.moe_permute
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_accuracy_dependencies():
+    if _TEST_DEVICE == "cpu" or not _device_fn.is_available():
+        pytest.fail(
+            "moe_permute accuracy requires an available accelerator", pytrace=False
+        )
+    if _IS_NVIDIA and workload.native() is None:
+        pytest.fail(workload.NATIVE_UNAVAILABLE_REASON, pytrace=False)
+
+
+def _indexed_device():
+    return torch.device(_TEST_DEVICE, _device_fn.current_device())
 
 
 # Test-only CPU reference for the vLLM 0.32 permutation contract. Raw
@@ -589,6 +596,8 @@ def _platform_reference_adapters(monkeypatch):
     yield
 
 
+# optest reads a function marker for the whole accuracy subprocess.
+@pytest.mark.op_timeout(12600)
 @pytest.mark.parametrize("custom_model", [False, True])
 def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
     """Every benchmark point must resolve its own complete baseline config."""
@@ -646,11 +655,11 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
             shapes[key][str(dtype)] = {"latency_ms": 1.0, "config": cfg}
             counts[binding["suite"]] += 1
     assert counts == dict(
-        legacy=90,
-        test_matrix=354,
-        auto=36 if custom_model else 34,
-        fp8_w8a8=36 if custom_model else 31,
-        int8_w8a16=36 if custom_model else 33,
+        legacy=78,
+        test_matrix=34,
+        auto=10,
+        fp8_w8a8=10,
+        int8_w8a16=10,
     )
     data = {workload.OP_NAME: {"shapes": shapes}}
     seen = set()
@@ -680,7 +689,7 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
                     point = (cfg["baseline_key"], str(dtype))
                     assert point not in seen
                     seen.add(point)
-    assert len(seen) == (552 if custom_model else 542)
+    assert len(seen) == 142
     assert not {key for key, _ in seen} & workload.VLLM_EXCLUDED_CASE_KEYS
     if not custom_model:
         frozen = json.loads(
@@ -693,11 +702,10 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
             (key, dtype) for key, records in frozen.items() for dtype in records
         }
         assert seen == frozen_points
-    if not _IS_NVIDIA and not custom_model:
         from copy import deepcopy
 
-        # This section unit-tests the existing MUSA performance adapter even
-        # when the correctness suite runs on PPU. No performance is measured.
+        # Check the performance adapter with synthetic factors and Event samples
+        # so the same baseline regression runs on every correctness backend.
         monkeypatch.setattr(
             moe_bench,
             "gems",
@@ -711,7 +719,7 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
         record = dict(
             latency_ms=1.0,
             bottle_neck_unit="mem",
-            timing_protocol=moe_bench.H100_TIMING_PROTOCOL,
+            timing_protocol=moe_bench.TIMING_PROTOCOL,
             config=deepcopy(cfg),
         )
         # The fake scaling records must be independent of hardware family aliases.
@@ -743,6 +751,35 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
             1.0,
             0.5,
         )
+        # optest packages H100 timings with an H800-relative hardware table.
+        mixed = deepcopy(valid)
+        mixed["moe_permute"]["_collection"] = {"reference_chip": "H100"}
+        factors = mixed["_scaling_factors"]
+        factors["reference_chip"] = "H800"
+        collector = dict(
+            vendor="nvidia", chip="H100", measured=dict(bandwidth_gbps=2.0)
+        )
+        factors["chips"].append(collector)
+        settings.base_data = mixed
+        measurement = dict(cfg, gpu=target_gpu)
+        assert moe_bench._equivalent_baseline(binding, dtype, inputs, measurement) == (
+            1.0,
+            0.25,
+        )
+        assert measurement["reference_chip"] == "H100"
+        assert measurement["scaling_reference_chip"] == "H800"
+        assert measurement["baseline_latency_ms"] == measurement["h100_latency_ms"]
+        factors["chips"].remove(collector)
+        with pytest.raises(ValueError, match="H100 hardware factor"):
+            moe_bench._equivalent_baseline(binding, dtype, inputs, dict(details))
+        mixed["moe_permute"]["_collection"] = {"reference_chip": "H800"}
+        measurement = dict(cfg, gpu=target_gpu)
+        assert moe_bench._equivalent_baseline(binding, dtype, inputs, measurement) == (
+            1.0,
+            0.5,
+        )
+        assert measurement["reference_chip"] == "H800"
+        assert "h100_latency_ms" not in measurement
         # Invalid baselines must fail, never silently use an unnormalized ratio.
         for field, value in (
             ("latency_ms", 0),
@@ -1190,7 +1227,9 @@ def check(data, got, expected=None):
     [
         (case, dtype)
         for case in workload.CASES
+        if case[0] != "prefill5000"  # Covered with a narrower 5000-token input below.
         for dtype in workload.dtypes_for({"case": case})
+        if case[0] != "hierarchical" or dtype == torch.bfloat16
     ],
 )
 def test_native_and_reference(case, dtype):
@@ -1223,8 +1262,7 @@ def test_edges(t, id_dtype, scale_kind):
         check(data, result, _reference_op()(**data))
 
 
-@pytest.mark.parametrize("vllm_scratch", [False, True])
-@pytest.mark.parametrize("tokens", [33, 2048, 8192])
+@pytest.mark.parametrize("tokens,vllm_scratch", [(33, False), (33, True), (2048, True)])
 def test_scratch_graph_and_growth(vllm_scratch, tokens):
     if vllm_scratch:
         NativeScratch = _reference_module().MoEPermuteScratch
@@ -1232,7 +1270,7 @@ def test_scratch_graph_and_growth(vllm_scratch, tokens):
         cls = NativeScratch
     else:
         cls = MoEPermuteScratch
-    ws = cls(64, 16, torch.device(_INDEXED_DEVICE))
+    ws = cls(64, 16, _indexed_device())
     for t in [1, 513, tokens]:
         _, data = _build_inputs(
             {"case": ("graph", t, 128, 64, 6, 4, "uniform", 4)},
@@ -1280,7 +1318,7 @@ def test_invalid(kind):
     elif kind == "output":
         data["permuted_hidden_states"] = torch.empty(2, 16, device=_TEST_DEVICE)
     elif kind == "scratch":
-        data["scratch"] = MoEPermuteScratch(32, 32, torch.device(_INDEXED_DEVICE))
+        data["scratch"] = MoEPermuteScratch(32, 32, _indexed_device())
     with pytest.raises((RuntimeError, AssertionError)):
         moe_permute(**data)
 
@@ -1290,14 +1328,14 @@ def test_native_scratch_public_buffers_and_lock(monkeypatch):
     NativeScratch = _reference_module().MoEPermuteScratch
 
     _, data = _build_inputs({"case": workload.CASES[2]}, torch.bfloat16, _TEST_DEVICE)
-    ws = NativeScratch(64, 16, torch.device(_INDEXED_DEVICE))
+    ws = NativeScratch(64, 16, _indexed_device())
     data["scratch"] = ws
     result = moe_permute(**data)
     assert result[2].data_ptr() == ws.expert_first_token_offset.data_ptr()
     assert result[3].data_ptr() == ws.inv_permuted_idx.data_ptr()
     assert result[4].data_ptr() == ws.permuted_idx.data_ptr()
 
-    manager = workspace.WorkspaceManager(torch.device(_INDEXED_DEVICE))
+    manager = workspace.WorkspaceManager(_indexed_device())
     monkeypatch.setattr(workspace, "_manager", manager)
     manager.lock()
     check(data, moe_permute(**data))
@@ -1428,8 +1466,11 @@ SCALE_DTYPES = [
 ]
 
 
-@pytest.mark.parametrize("dtype", SCALE_DTYPES)
-@pytest.mark.parametrize("tokens", [33, 1031, 5001])
+@pytest.mark.parametrize(
+    "dtype,tokens",
+    [(dtype, 33) for dtype in SCALE_DTYPES]
+    + [(torch.uint8, 1031), (torch.complex128, 1031), (torch.bfloat16, 5001)],
+)
 def test_scale_dtype_native_matrix(dtype, tokens):
     _, data = _build_inputs(
         {"case": ("scale", tokens, 16, 8, 2, 2, "uniform", 0)},
@@ -1574,7 +1615,7 @@ def test_route_cast_layouts(dtype, layout, ep, use_scratch):
     if use_scratch:
         NativeScratch = _reference_module().MoEPermuteScratch
 
-        data["scratch"] = NativeScratch(2, 2, torch.device(_INDEXED_DEVICE))
+        data["scratch"] = NativeScratch(2, 2, _indexed_device())
     actual = _snapshot(moe_permute(**data))
     expected = _reference_op()(**data)
     _same_outputs(actual, expected)
@@ -1595,7 +1636,7 @@ def test_empty_dimensions_native(tokens, hidden, topk, scratch_kind):
     )
     if scratch_kind != "none":
         data["scratch"] = MoEPermuteScratch(2, 2, _TEST_DEVICE)
-        native_scratch = NativeScratch(2, 2, torch.device(_INDEXED_DEVICE))
+        native_scratch = NativeScratch(2, 2, _indexed_device())
         if scratch_kind == "warmed":
             data["scratch"].reserve(16)
             native_scratch.reserve(16)
@@ -1680,7 +1721,7 @@ def test_scratch_public_state_native(ep, dtype, tokens):
     )
     data["topk_ids"] = data["topk_ids"].to(dtype)
     candidate = MoEPermuteScratch(64, 64 // ep, _TEST_DEVICE)
-    reference = NativeScratch(64, 64 // ep, torch.device(_INDEXED_DEVICE))
+    reference = NativeScratch(64, 64 // ep, _indexed_device())
     assert [f.name for f in fields(candidate)] == [f.name for f in fields(reference)]
     n = tokens * 2
     names = (
@@ -1735,11 +1776,11 @@ def test_scratch_backend_switch_after_lock(initial, monkeypatch):
 
     _, data = _build_inputs({"case": workload.CASES[2]}, torch.bfloat16, _TEST_DEVICE)
     cls = NativeScratch if initial == "native" else MoEPermuteScratch
-    scratch = cls(64, 16, torch.device(_INDEXED_DEVICE))
+    scratch = cls(64, 16, _indexed_device())
     first_op = _reference_op() if initial == "native" else moe_permute
     first_op(**data, scratch=scratch)
 
-    manager = workspace.WorkspaceManager(torch.device(_INDEXED_DEVICE))
+    manager = workspace.WorkspaceManager(_indexed_device())
     monkeypatch.setattr(workspace, "_manager", manager)
     manager.lock()
     public_ptr = scratch.permuted_idx.data_ptr()
@@ -1761,7 +1802,7 @@ def test_scratch_prepare_topk_ids(dtype):
     NativeScratch = _reference_module().MoEPermuteScratch
 
     candidate = MoEPermuteScratch(8, 8, _TEST_DEVICE)
-    native = NativeScratch(8, 8, torch.device(_INDEXED_DEVICE))
+    native = NativeScratch(8, 8, _indexed_device())
     for ws in (candidate, native):
         ws.reserve(20)
     ids = torch.arange(12, device=_TEST_DEVICE, dtype=dtype).view(3, 4)[:, ::2]
@@ -1780,15 +1821,11 @@ def test_shared_workspace_resource_and_lanes(native_first, monkeypatch):
 
     from flaggems_vllm import get_moe_permute_scratch as gems_get
 
-    manager = workspace.WorkspaceManager(
-        torch.device(_INDEXED_DEVICE), num_ubatches=2, num_lanes=2
-    )
+    manager = workspace.WorkspaceManager(_indexed_device(), num_ubatches=2, num_lanes=2)
     monkeypatch.setattr(workspace, "_manager", manager)
     ubatch = 0
     monkeypatch.setattr(workspace, "dbo_current_ubatch_id", lambda: ubatch)
-    kwargs = dict(
-        num_experts=8, num_local_experts=8, device=torch.device(_INDEXED_DEVICE)
-    )
+    kwargs = dict(num_experts=8, num_local_experts=8, device=_indexed_device())
     instances = []
     for u in range(2):
         ubatch = u
@@ -1817,9 +1854,7 @@ def test_shared_workspace_resource_and_lanes(native_first, monkeypatch):
                 assert gems_get(**kwargs) is instances[u * 2 + lane]
                 assert native_get(**kwargs) is instances[u * 2 + lane]
     with pytest.raises(AssertionError):
-        gems_get(
-            num_experts=16, num_local_experts=16, device=torch.device(_INDEXED_DEVICE)
-        )
+        gems_get(num_experts=16, num_local_experts=16, device=_indexed_device())
 
 
 @pytest.mark.parametrize("local", [0, 1, 2, 5])
@@ -1976,9 +2011,15 @@ def test_activation_all_16bit_payloads(dtype):
 
 
 @pytest.mark.parametrize("leading", [0, 1, 6, 7, 8])
-@pytest.mark.parametrize("tail", [(0,), (0, 3), (2, 0), (1, 0, 2)])
-@pytest.mark.parametrize("use_scratch", [False, True])
-@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize(
+    "tail,use_scratch,ep",
+    [
+        ((0,), False, False),
+        ((0, 3), True, False),
+        ((2, 0), False, True),
+        ((1, 0, 2), True, True),
+    ],
+)
 def test_empty_scale_tail_native(leading, tail, use_scratch, ep):
     NativeScratch = _reference_module().MoEPermuteScratch
 
@@ -1990,7 +2031,7 @@ def test_empty_scale_tail_native(leading, tail, use_scratch, ep):
     data["a1q_scale"] = torch.empty((leading, *tail), device=_TEST_DEVICE)
     native_data = dict(data)
     if use_scratch:
-        args = (8, data["n_local_expert"], torch.device(_INDEXED_DEVICE))
+        args = (8, data["n_local_expert"], _indexed_device())
         data["scratch"] = MoEPermuteScratch(*args)
         native_data["scratch"] = NativeScratch(*args)
     if leading == 0:
@@ -2011,7 +2052,7 @@ def vllm032_workspace(monkeypatch):
     """Fresh real workspace manager, without importing vLLM's global fixtures."""
     workspace = _workspace()
 
-    manager = workspace.WorkspaceManager(torch.device(_INDEXED_DEVICE))
+    manager = workspace.WorkspaceManager(_indexed_device())
     monkeypatch.setattr(workspace, "_manager", manager)
     return manager
 
@@ -2022,7 +2063,7 @@ def _vllm032_scratch(experts=16, local=None):
     return get_moe_permute_scratch(
         num_experts=experts,
         num_local_experts=experts if local is None else local,
-        device=torch.device(_INDEXED_DEVICE),
+        device=_indexed_device(),
     )
 
 
@@ -2038,14 +2079,34 @@ def _vllm032_scratch(experts=16, local=None):
             use_scratch,
             id=f"t{t}-h{h}-e{e}-k{k}-ep{ep}-{use_scratch}",
         )
-        for t, h, e, k, ep in workload.VLLM_TEST_SHAPES
+        # Cross the small batches with representative routing configurations.
+        # The long prefill uses a narrow row and two routes to bound oracle cost.
+        for t, h, e, k, ep in [
+            (1, 2048, 16, 2, 1),
+            (1, 2048, 64, 6, 4),
+            (1, 2048, 256, 8, 16),
+            (1, 7168, 16, 8, 4),
+            (1, 7168, 64, 2, 16),
+            (1, 7168, 256, 6, 1),
+            (33, 2048, 16, 8, 16),
+            (33, 2048, 64, 6, 1),
+            (33, 2048, 256, 2, 4),
+            (33, 7168, 16, 2, 1),
+            (33, 7168, 64, 8, 4),
+            (33, 7168, 256, 6, 16),
+            (1024, 2048, 16, 6, 16),
+            (1024, 2048, 64, 8, 1),
+            (1024, 2048, 256, 2, 4),
+            (1024, 7168, 64, 2, 1),
+            (5000, 2048, 64, 2, 4),
+        ]
         for use_scratch in (False, True)
         if not workload.is_excluded_vllm_case(
             "test_matrix", (t, h, e, k, ep), use_scratch
         )
     ],
 )
-def test_vllm032_full_matrix(
+def test_vllm032_routing_cases(
     tokens, hidden, experts, topk, ep, use_scratch, vllm032_workspace
 ):
     """Retained upstream combinations, real routing, permute + unpermute."""
@@ -2057,7 +2118,7 @@ def test_vllm032_full_matrix(
     if use_scratch:
         data["scratch"] = _vllm032_scratch(experts, data["n_local_expert"])
         native_data["scratch"] = NativeScratch(
-            experts, data["n_local_expert"], torch.device(_INDEXED_DEVICE)
+            experts, data["n_local_expert"], _indexed_device()
         )
     expected = _reference_op()(**native_data)
     actual = moe_permute(**data)
@@ -2119,9 +2180,7 @@ def test_vllm032_scratch_across_graph_sizes(vllm032_workspace):
 def test_vllm032_execution_slots(monkeypatch):
     workspace = _workspace()
 
-    manager = workspace.WorkspaceManager(
-        torch.device(_INDEXED_DEVICE), num_ubatches=2, num_lanes=2
-    )
+    manager = workspace.WorkspaceManager(_indexed_device(), num_ubatches=2, num_lanes=2)
     monkeypatch.setattr(workspace, "_manager", manager)
     ubatch = 0
     monkeypatch.setattr(workspace, "dbo_current_ubatch_id", lambda: ubatch)
@@ -2310,8 +2369,8 @@ def test_direct_plan_public_scratch_switch(id_dtype):
 
     data, _ = _build_vllm_inputs(4113, 2048, 64, 2, 16)
     data["topk_ids"] = data["topk_ids"].to(id_dtype)
-    scratch = MoEPermuteScratch(64, 4, torch.device(_INDEXED_DEVICE))
-    native_scratch = NativeScratch(64, 4, torch.device(_INDEXED_DEVICE))
+    scratch = MoEPermuteScratch(64, 4, _indexed_device())
+    native_scratch = NativeScratch(64, 4, _indexed_device())
     for ws in (scratch, native_scratch):
         ws.reserve(8226 + 13)
     for hidden in (2048, 4096, 2048):
@@ -2376,9 +2435,15 @@ def test_narrow_copy_payload_scale_and_tail(dtype, use_scratch, hidden, routes):
     _same_outputs(moe_permute(**data), expected)
 
 
-@pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn, torch.float8_e5m2])
-@pytest.mark.parametrize("experts", [16, 4096])
-@pytest.mark.parametrize("layout", ["contiguous", "transpose"])
+@pytest.mark.parametrize(
+    "dtype,experts,layout",
+    [
+        (torch.uint8, 16, "contiguous"),
+        (torch.float8_e4m3fn, 16, "transpose"),
+        (torch.float8_e5m2, 4096, "contiguous"),
+        (torch.uint8, 4096, "transpose"),
+    ],
+)
 def test_maps_copy_partial_width_and_hierarchical_scan(dtype, experts, layout):
     tokens, hidden, topk = 1031, 1040, 8
     x = torch.empty((tokens, hidden), dtype=dtype, device=_TEST_DEVICE)

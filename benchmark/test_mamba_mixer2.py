@@ -23,7 +23,12 @@ import triton
 import flaggems_vllm as gems
 from baseline import mamba_mixer2 as workload
 from benchmark.base import Benchmark
-from benchmark.conftest import Config, report_below_target, update_result
+from benchmark.conftest import (
+    NVIDIA_REFERENCE_CHIPS,
+    Config,
+    report_below_target,
+    update_result,
+)
 from benchmark.utils import TIMING_PROTOCOL, event_samples
 
 device_fn = gems.runtime.torch_device_fn
@@ -36,10 +41,7 @@ _THEAD_PERFORMANCE_RESULTS = {}
 
 pytestmark = [
     pytest.mark.mamba_mixer2,
-    pytest.mark.skipif(
-        gems.device == "cpu" or not device_fn.is_available(),
-        reason="Accelerator required",
-    ),
+    pytest.mark.usefixtures("require_mamba_mixer2_accelerator"),
 ]
 
 
@@ -67,12 +69,12 @@ class _TheadPerformanceSummary:
             terminalreporter.write_line(f"No cases below {THEAD_REPORT_THRESHOLD}.")
             return
         terminalreporter.write_line(
-            "Case | dtype | PPU ms | H100 ms | factor | normalized speedup"
+            f"Case | dtype | PPU ms | {below[0]['reference_chip']} ms | factor | normalized speedup"
         )
         for row in below:
             terminalreporter.write_line(
                 f"{row['case']} | {row['dtype']} | "
-                f"{row['gems_latency_ms']:.6f} | {row['h100_latency_ms']:.6f} | "
+                f"{row['gems_latency_ms']:.6f} | {row['baseline_latency_ms']:.6f} | "
                 f"{row['hardware_factor']:.6f} | {row['normalized_speedup']:.6f}"
             )
 
@@ -91,14 +93,7 @@ def pytest_generate_tests(metafunc):
             metafunc.config.getoption("--level"),
             metafunc.config.getoption("--shape_file"),
         )
-    except FileNotFoundError as exc:
-        metafunc.parametrize(
-            "case",
-            [pytest.param(None, marks=pytest.mark.skip(reason=str(exc)))],
-            ids=["native-source-unavailable"],
-        )
-        return
-    except ValueError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         raise pytest.UsageError(str(exc)) from exc
     dtypes = metafunc.config.getoption("--dtypes")
     if dtypes:
@@ -205,7 +200,6 @@ def _thead_environment():
         torch=torch.__version__,
         torch_distribution=importlib.metadata.version("torch"),
         triton=triton.__version__,
-        flagtree=importlib.metadata.version("flagtree"),
         backend="thead",
         event_api=f"{device_fn.__name__}.Event",
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
@@ -325,8 +319,8 @@ def _equivalent_chip(factors, device_name):
 
 
 def _equivalent_baseline(case, data, details):
-    """Reject incomplete or incompatible H100 comparisons before timing."""
-    from benchmark.consts import lookup_base_record_ex, lookup_scaling_factor
+    """Match the selected baseline and its hardware factors before timing."""
+    from benchmark.consts import chip_scaling_factor, lookup_base_record_ex
 
     baseline = Config.base_data
     record, reason = lookup_base_record_ex(
@@ -334,35 +328,32 @@ def _equivalent_baseline(case, data, details):
     )
     if record is None or record.get("status") != "success":
         raise RuntimeError(
-            "Mamba2 vendor-native unavailable; provide a successful H100 record "
+            "Mamba2 vendor-native unavailable; provide a successful baseline record "
             f"through --base-data ({reason or 'invalid record'})"
         )
     if not _positive_finite(record.get("latency_ms")):
-        raise ValueError("Mamba2 H100 latency_ms must be positive and finite")
+        raise ValueError("Mamba2 baseline latency_ms must be positive and finite")
     factors = baseline.get("_scaling_factors", {})
-    if factors.get("reference_chip") != "H100":
-        raise ValueError("Mamba2 scaling factors must use H100 as reference_chip")
+    reference_chip = factors.get("reference_chip")
+    if reference_chip not in NVIDIA_REFERENCE_CHIPS:
+        raise ValueError(
+            f"Unsupported Mamba2 baseline reference_chip: {reference_chip!r}"
+        )
     if (
         record.get("graph") is not False
         or record.get("timing_protocol") != TIMING_PROTOCOL
     ):
         raise ValueError(
-            "Mamba2 H100 baseline must use matching no-Graph state-restored event timing"
+            "Mamba2 baseline must use matching no-Graph state-restored event timing"
         )
     chip = _equivalent_chip(factors, details["gpu"])
-    factor = lookup_scaling_factor(
-        baseline,
-        gems.vendor_name,
-        record.get("bottle_neck_unit"),
-        case.dtype,
-        self_chip=details["gpu"],
-    )
+    factor = chip_scaling_factor(chip, record.get("bottle_neck_unit"), case.dtype)
     if not _positive_finite(factor):
         raise ValueError("Mamba2 hardware factor must be present, positive and finite")
     expected = _flatten_metadata(record.get("config", {}).get("inputs", {}))
     actual = _flatten_metadata(_describe(data))
     if not expected:
-        raise ValueError("Mamba2 H100 record is missing config.inputs")
+        raise ValueError("Mamba2 baseline record is missing config.inputs")
     for path, value in expected.items():
         got = actual.get(path)
         if isinstance(value, dict) and {"shape", "stride", "dtype"} <= value.keys():
@@ -373,30 +364,35 @@ def _equivalent_baseline(case, data, details):
             matches = got == value and path in actual
         if not matches:
             raise ValueError(
-                f"Mamba2 H100 input mismatch at {path}: expected {value}, got {got}"
+                f"Mamba2 baseline input mismatch at {path}: expected {value}, got {got}"
             )
     details.update(
-        performance_reference="H100 baseline",
-        comparison_source="H100 hardware-normalized",
-        reference_chip="H100",
+        performance_reference=f"{reference_chip} baseline",
+        comparison_source=f"{reference_chip} hardware-normalized",
+        reference_chip=reference_chip,
         target_chip=chip["chip"],
         hardware_factor=factor,
         factor_source=factors.get("source_specs"),
-        h100_latency_ms=record["latency_ms"],
+        baseline_latency_ms=record["latency_ms"],
         baseline_bottleneck=record["bottle_neck_unit"],
         baseline_geometry="MATCHED",
         baseline_content_sha256=hashlib.sha256(
             json.dumps(baseline, sort_keys=True).encode()
         ).hexdigest(),
-        h100_run=baseline.get("_run"),
+        baseline_run=baseline.get("_run"),
     )
+    if reference_chip == "H100":
+        # Preserve existing H100 report fields for downstream consumers.
+        details.update(
+            h100_latency_ms=record["latency_ms"], h100_run=baseline.get("_run")
+        )
     return record["latency_ms"], factor
 
 
 class MambaMixer2Benchmark(Benchmark):
     def __init__(self, case):
         self.case = case
-        # Other backends can use the collected H100 baseline without importing
+        # Other backends can use the collected NVIDIA baseline without importing
         # NVIDIA vLLM kernels. Their production entry comes from vendor dispatch.
         self.native_op = workload.native() if gems.vendor_name == "nvidia" else None
         super().__init__(
@@ -492,6 +488,12 @@ class MambaMixer2Benchmark(Benchmark):
     def _gems(self, data):
         gems.mamba_mixer2_forward(**data)
 
+    def get_baseline_scaling_factor(self, record, dtype):
+        if gems.vendor_name in EQUIVALENT_VENDORS:
+            # Use the same file-supplied factor in the vs Base column and case report.
+            return self._details["hardware_factor"]
+        return super().get_baseline_scaling_factor(record, dtype)
+
     def get_latency(self, op, data):
         if Config.mode.value != "kernel":
             raise ValueError("Mamba2 uses --mode kernel, without CUDA Graph")
@@ -535,7 +537,7 @@ class MambaMixer2Benchmark(Benchmark):
             if gems.vendor_name in ("thead", "metax", "hygon"):
                 print(
                     f"[equivalent] {self.case.name} {self.case.dtype}: "
-                    f"{_event_name()}={latency:.6f}ms H100={base_ms:.6f}ms "
+                    f"{_event_name()}={latency:.6f}ms {self._details['reference_chip']}={base_ms:.6f}ms "
                     f"bottleneck={self._details['baseline_bottleneck']} "
                     f"factor={factor:.6f} raw={base_ms / latency:.6f} "
                     f"normalized={normalized:.6f} "
@@ -559,13 +561,13 @@ class MambaMixer2Benchmark(Benchmark):
                 if record is None or record.get("status") != "success":
                     raise RuntimeError(
                         "Mamba2 vendor-native unavailable; provide a successful "
-                        f"H100 record through --base-data ({reason or 'invalid record'})"
+                        f"baseline record through --base-data ({reason or 'invalid record'})"
                     )
                 samples = _measure(candidate, data, saved)
                 self._details.update(
                     accuracy="NOT_RUN (no vendor-native reference)",
                     accuracy_reference=None,
-                    performance_reference="H100 baseline",
+                    performance_reference="NVIDIA baseline",
                     gems_samples_ms=samples,
                 )
                 self._pair = (None, statistics.mean(samples))
@@ -626,7 +628,8 @@ def _record_performance_summary(case, details, threshold=MIN_NORMALIZED_SPEEDUP)
                     key: details[key]
                     for key in (
                         "gems_latency_ms",
-                        "h100_latency_ms",
+                        "baseline_latency_ms",
+                        "reference_chip",
                         "hardware_factor",
                         "normalized_speedup",
                     )
@@ -658,7 +661,8 @@ def _run_case(case):
                 "case",
                 "dtype",
                 "gems_latency_ms",
-                "h100_latency_ms",
+                "baseline_latency_ms",
+                "reference_chip",
                 "hardware_factor",
                 "normalized_speedup",
             )
@@ -672,7 +676,7 @@ def _run_case(case):
     status = bench._details.get("performance_status")
     if status != "PASS":
         message = (
-            f"{case.name}: normalized H100 speedup "
+            f"{case.name}: normalized {bench._details['reference_chip']} speedup "
             f"{bench._details.get('normalized_speedup')} < {MIN_NORMALIZED_SPEEDUP}"
         )
         if status == "BELOW_TARGET":
@@ -681,24 +685,13 @@ def _run_case(case):
             pytest.fail(message)
 
 
+@pytest.mark.op_timeout(12600)
 def test_mamba_mixer2(case):
     reason = workload.unsupported_reason(
         {"case": case.name}, case.dtype, require_native=gems.vendor_name == "nvidia"
     )
     if reason:
-        update_result(
-            "mamba_mixer2",
-            dict(
-                case=case.name,
-                dtype=str(case.dtype),
-                shape_source=case.source,
-                source_parameters=case.parameters,
-                sequence_lengths=case.lengths,
-                status="UNSUPPORTED",
-                reason=reason,
-            ),
-        )
-        pytest.skip(reason)
+        pytest.fail(f"{case.name}: {reason}", pytrace=False)
     _run_case(case)
 
 
@@ -711,5 +704,5 @@ def test_mamba_mixer2_032(modern_case):
     import importlib.metadata
 
     if gems.vendor_name == "nvidia" and importlib.metadata.version("vllm") != "0.32.0":
-        pytest.skip("vLLM 0.32 state protocols required")
+        pytest.fail("vLLM 0.32 state protocols required", pytrace=False)
     _run_case(modern_case)
