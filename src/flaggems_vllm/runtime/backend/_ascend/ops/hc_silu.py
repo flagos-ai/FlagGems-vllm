@@ -14,7 +14,7 @@ from ._hc_utils import _load_f32, _store_f32
 
 def _prune_hc_silu_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
-    block_size = 256 if args["DTYPE"] is not None else 4096
+    block_size = 256 if args["DTYPES"][0] is not None else 4096
     return [config for config in configs if config.kwargs["BLOCK_SIZE"] == block_size]
 
 
@@ -22,7 +22,7 @@ def _prune_hc_silu_configs(configs, named_args, **kwargs):
 @libtuner(
     configs=runtime.get_tuned_config("hc_silu_ascend"),
     prune_configs_by={"early_config_prune": _prune_hc_silu_configs},
-    key=["SPEC", "DTYPE"],
+    key=["SPEC", "DTYPES"],
     strategy=[repr, repr],
     rep=20,
     use_cuda_graph=False,
@@ -33,10 +33,11 @@ def _hc_silu_ascend_kernel(
     Y,
     SPEC: tl.constexpr,
     HC: tl.constexpr,
-    DTYPE: tl.constexpr,
+    DTYPES: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
 ):
+    DTYPE: tl.constexpr = DTYPES[0]
     N: tl.constexpr = SPEC[0]
     H: tl.constexpr = SPEC[1]
     SX: tl.constexpr = SPEC[2]
@@ -100,7 +101,7 @@ def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
             output.view(torch.int32) if dtype is not None else output,
             spec,
             hc_count,
-            DTYPE=dtype,
+            DTYPES=(dtype,),
         )
     return output
 

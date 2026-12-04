@@ -14,7 +14,7 @@ from ._hc_utils import _load_f32, _store_f32
 
 def _prune_hc_gate_mix_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
-    narrow = args["X_DTYPE"] is not None or args["G_DTYPE"] is not None
+    narrow = any(dtype is not None for dtype in args["DTYPES"])
     block_m = 1 if narrow else 8
     return [config for config in configs if config.kwargs["BLOCK_M"] == block_m]
 
@@ -23,8 +23,8 @@ def _prune_hc_gate_mix_configs(configs, named_args, **kwargs):
 @libtuner(
     configs=runtime.get_tuned_config("hc_gate_mix_ascend"),
     prune_configs_by={"early_config_prune": _prune_hc_gate_mix_configs},
-    key=["SPEC", "X_DTYPE", "G_DTYPE"],
-    strategy=[repr, repr, repr],
+    key=["SPEC", "DTYPES"],
+    strategy=[repr, repr],
     rep=20,
     use_cuda_graph=False,
 )
@@ -34,8 +34,7 @@ def _hc_gate_mix_ascend_kernel(
     G,
     Y,
     SPEC: tl.constexpr,
-    X_DTYPE: tl.constexpr,
-    G_DTYPE: tl.constexpr,
+    DTYPES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -54,10 +53,10 @@ def _hc_gate_mix_ascend_kernel(
         acc = tl.full((BLOCK_M, BLOCK_H), 0.0, tl.float32)
         for branch in tl.static_range(HC):
             offsets = branch * H + columns[None, :]
-            gate = _load_f32(G, rows[:, None] * SG + offsets, mask, G_DTYPE)
-            values = _load_f32(X, rows[:, None] * SX + offsets, mask, X_DTYPE)
+            gate = _load_f32(G, rows[:, None] * SG + offsets, mask, DTYPES[1])
+            values = _load_f32(X, rows[:, None] * SX + offsets, mask, DTYPES[0])
             acc = tl.fma(tl.sigmoid(gate), values, acc)
-        _store_f32(Y, rows[:, None] * H + columns[None, :], acc / HC, mask, X_DTYPE)
+        _store_f32(Y, rows[:, None] * H + columns[None, :], acc / HC, mask, DTYPES[0])
 
 
 def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
@@ -89,8 +88,7 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
             gate.view(torch.int32) if gate_dtype is not None else gate,
             output.view(torch.int32) if x_dtype is not None else output,
             spec,
-            X_DTYPE=x_dtype,
-            G_DTYPE=gate_dtype,
+            DTYPES=(x_dtype, gate_dtype),
         )
     return output
 
