@@ -1521,7 +1521,7 @@ ops:
     MThreads exposes native decode/MTP and prefill with FP8 VK state, independent
     indexed state pools, initialization flags and quantized rollback buffers.
 
-    INT8 supports packed decode and chunked prefill on PPU, Hygon and Ascend.
+    INT8 supports packed/separate-QKV decode and chunked prefill on PPU, Hygon and Ascend.
 
     '
   for:

@@ -608,14 +608,6 @@ def native_int8_state_gdn_baseline(reference, args):
 def run_int8_state_gdn(reference, args):
     if reference[0] == "prefill":
         return flaggems_vllm.chunk_gated_delta_rule_w8a16_int8(*args)
-    elif reference[0] == "update" and not (HYGON_INT8_STATE or ASCEND_INT8_STATE):
-        import flag_gems
-
-        tokens = args[0][0].shape[1]
-        mixed = flag_gems.cat(
-            tuple(tensor.view(tokens, -1) for tensor in args[0]), dim=1
-        )
-        return flaggems_vllm.gdn_w8a16_int8(mixed, *args[1:])
     else:
         return flaggems_vllm.gdn_w8a16_int8(*args)
 
