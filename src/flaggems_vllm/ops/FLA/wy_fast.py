@@ -263,6 +263,11 @@ def recompute_w_u_fwd(
     pipe_stages: int = 2,
     chunk_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use caller indices prepared for this cu_seqlens and A.shape[-1].
+
+    The MetaX GDN entry validates the supplied packed chunk mapping before
+    any of the forward kernels consume it.
+    """
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]
