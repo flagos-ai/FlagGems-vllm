@@ -33,9 +33,14 @@ _NATIVE_MHC_PRE_BROADCAST = {
 
 
 def _wrap_vllm_native(op):
-    """vLLM's mhc_pre_broadcast_tilelang has n_splits before norm_weight,
-    so the 10th positional arg would be taken as n_splits. Pass
-    norm_weight by keyword instead."""
+    """vLLM's mhc_pre_broadcast_tilelang needs BOTH the full `fn` (shape
+    (hc_mult3, hc_mult*hidden_size) -- used to derive hc_mult and for shape
+    assertions) and the broadcast-derived `fn_broadcast` (shape
+    (hc_mult3, hidden_size) -- the actual broadcast fast-path tensor); see
+    vllm/model_executor/kernels/mhc/tilelang.py. n_splits also sits before
+    norm_weight positionally, so norm_weight/fn_broadcast must be passed by
+    keyword. `fn` arrives as an extra {"fn": fn} kwarg from get_input_iter
+    (see unpack_to_args_kwargs's dict -> kwargs handling in base.py)."""
 
     def _adapter(
         residual,
@@ -48,10 +53,16 @@ def _wrap_vllm_native(op):
         hc_post_mult_value,
         sinkhorn_repeat,
         norm_weight,
+        fn=None,
     ):
+        if fn is None:
+            raise ValueError(
+                "mhc_pre_broadcast_tilelang baseline requires the full 'fn' "
+                "tensor (see get_input_iter's extra {'fn': fn} kwarg)."
+            )
         return op(
             residual,
-            fn_broadcast,
+            fn,
             hc_scale,
             hc_base,
             rms_eps,
@@ -60,7 +71,21 @@ def _wrap_vllm_native(op):
             hc_post_mult_value,
             sinkhorn_repeat,
             norm_weight=norm_weight,
+            fn_broadcast=fn_broadcast,
         )
+
+    return _adapter
+
+
+def _drop_fn_kwarg(op):
+    """torch_op and gems_op are always invoked with the exact same
+    args/kwargs (see base.Benchmark.run()). get_input_iter always yields an
+    extra {'fn': fn} kwarg for the vLLM-native baseline's benefit; ops that
+    don't need it (the PyTorch reference, flaggems_vllm's own broadcast
+    kernel) must accept and silently discard it."""
+
+    def _adapter(*args, fn=None, **kwargs):
+        return op(*args, **kwargs)
 
     return _adapter
 
@@ -85,7 +110,7 @@ def _get_baseline_mhc_pre_broadcast_op():
                 RuntimeWarning,
                 stacklevel=2,
             )
-    return mhc_pre_broadcast_ref
+    return _drop_fn_kwarg(mhc_pre_broadcast_ref)
 
 
 class MHCPreBroadcastBenchmark(base.Benchmark):
@@ -148,6 +173,7 @@ class MHCPreBroadcastBenchmark(base.Benchmark):
                 1.0,  # hc_post_mult_value
                 self.sinkhorn_repeat,
                 norm_weight,
+                {"fn": fn},  # consumed only by the vLLM-native adapter
             )
 
 
@@ -156,7 +182,7 @@ def test_mhc_pre_broadcast():
     bench = MHCPreBroadcastBenchmark(
         op_name="mhc_pre_broadcast",
         torch_op=_get_baseline_mhc_pre_broadcast_op(),
-        gems_op=mhc_pre_broadcast,
+        gems_op=_drop_fn_kwarg(mhc_pre_broadcast),
         dtypes=[torch.bfloat16],
     )
     bench.run()
