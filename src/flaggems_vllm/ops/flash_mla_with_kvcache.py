@@ -20,7 +20,7 @@ Only supports sm90 (Hopper) architecture.
 
 import dataclasses
 import os
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 import triton
@@ -1103,6 +1103,8 @@ def flash_mla_with_kvcache(
     extra_topk_length: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
     scale_fmt: Optional[str] = None,
+    *,
+    dense_decode_backend: Optional[Callable[..., bool]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Triton implementation of flash_mla_with_kvcache.
@@ -1113,6 +1115,10 @@ def flash_mla_with_kvcache(
     of two, and None means unknown. This implementation reads the scales as
     they are and ignores it; a backend may use it to select a cheaper
     dequantization.
+
+    dense_decode_backend may handle dense decode in the supplied out and
+    LSE buffers. Return True after writing both, or False to use the native
+    dispatcher. Exceptions propagate to the caller.
 
     Returns:
         out: (batch_size, seq_len_q, num_heads_q, head_dim_v)
@@ -1209,6 +1215,7 @@ def flash_mla_with_kvcache(
             k_cache.shape[1],
             softmax_scale,
             causal,
+            dense_decode_backend=dense_decode_backend,
         )
 
     return out, lse
@@ -1417,8 +1424,20 @@ def _dense_decode_dispatch(
     page_block_size,
     softmax_scale,
     causal,
+    dense_decode_backend=None,
 ):
     """Launch dense decode kernel."""
+    if dense_decode_backend is not None and dense_decode_backend(
+        q,
+        kv_cache,
+        block_table,
+        cache_seqlens,
+        out,
+        lse,
+        softmax_scale=softmax_scale,
+        causal=causal,
+    ):
+        return
     BLOCK_H = 64
     num_head_blocks = (num_heads_q + BLOCK_H - 1) // BLOCK_H
 
