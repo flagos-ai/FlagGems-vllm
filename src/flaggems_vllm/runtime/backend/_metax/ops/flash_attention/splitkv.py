@@ -40,6 +40,25 @@ from flaggems_vllm.utils import libentry
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _single_token_kv_result(
+    Q, K, V, TABLE, length, row_stride, page_stride, scale: tl.constexpr
+):
+    dims = tl.arange(0, 256)
+    rows = tl.arange(0, 8)
+    if length == 1:
+        page = tl.load(TABLE).to(tl.int64)
+        offset = page * page_stride + dims
+        value = tl.load(V + offset)
+        key = tl.load(K + offset).to(tl.float32)
+        query = tl.load(Q + rows[:, None] * row_stride + dims[None, :]).to(tl.float32)
+        lse = tl.sum(query * key[None, :], 1) * scale
+    else:
+        value = tl.full((256,), 0, V.dtype.element_ty)
+        lse = tl.full((8,), float("-inf"), tl.float32)
+    return value, lse
+
+
 @libentry()
 @triton.jit(
     do_not_specialize=[
@@ -130,6 +149,8 @@ def flash_varlen_splitkv_kernel(
     num_stages: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     Q_TILES: tl.constexpr,
+    PACKED_SHORT_DECODE: tl.constexpr = False,
+    SKIP_SINGLE_KV: tl.constexpr = False,
 ):
     split_id = tl.program_id(0)
     batch_q_pid = tl.program_id(1)
@@ -167,6 +188,29 @@ def flash_varlen_splitkv_kernel(
         k_len = tl.load(seqused_k_ptr + bid).to(tl.int32)
     else:
         k_len = k_len_cache
+
+    if SKIP_SINGLE_KV and k_len <= 1:
+        return
+    if PACKED_SHORT_DECODE:
+        if k_len <= 1:
+            rows = tl.arange(0, 8)
+            dims = tl.arange(0, 256)
+            value, lse = _single_token_kv_result(
+                q_ptr + q_offset + head_pid * q_head_stride,
+                k_ptr + head_pid * k_head_stride,
+                v_ptr + head_pid * k_head_stride,
+                page_table_ptr + bid * page_table_batch_stride,
+                k_len,
+                q_row_stride,
+                k_page_stride,
+                scale_softmax,
+            )
+            o_base = o_ptr + o_offset + head_pid * o_head_stride
+            tl.store(
+                o_base + rows[:, None] * o_row_stride + dims[None, :], value[None, :]
+            )
+            tl.store(softmax_lse_ptr + head_pid * total_q + lse_offset + rows, lse)
+            return
 
     packed_row = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
     row_idx = packed_row
@@ -501,12 +545,17 @@ def flash_varlen_splitkv_merge_kernel(
     BLOCK_K: tl.constexpr,
     SELECTION_PTR=None,
     SKIP_SELECTED: tl.constexpr = False,
+    SEQUSED_K=None,
+    SHORT_DECODE: tl.constexpr = False,
 ):
     if SKIP_SELECTED:
         if tl.load(SELECTION_PTR) >= 0:
             return
     q_idx = tl.program_id(0)
     head_idx = tl.program_id(1)
+    if SHORT_DECODE:
+        if tl.load(SEQUSED_K + q_idx // 8) <= 1:
+            return
     split_idx = tl.arange(0, MAX_N_SPLITS)
     split_mask = split_idx < NUM_SPLITS
 
@@ -545,6 +594,50 @@ def flash_varlen_splitkv_merge_kernel(
     tl.store(lse_ptr + head_idx * total_q + q_idx, merged_lse)
 
 
+@triton.jit
+def _packed_single_kv_decode(
+    Q,
+    K,
+    V,
+    O,
+    L,
+    USED,
+    TABLE,
+    QB: tl.constexpr,
+    QR: tl.constexpr,
+    QH: tl.constexpr,
+    OB: tl.constexpr,
+    OR: tl.constexpr,
+    OH: tl.constexpr,
+    KP: tl.constexpr,
+    KH: tl.constexpr,
+    TS: tl.constexpr,
+    TOTAL,
+    SCALE: tl.constexpr,
+):
+    bid = tl.program_id(0)
+    head = tl.program_id(1)
+    length = tl.load(USED + bid)
+    if length > 1:
+        return
+    dim = tl.arange(0, 256)
+    rows = tl.arange(0, 8)
+    value, lse = _single_token_kv_result(
+        Q + bid * QB + head * QH,
+        K + head * KH,
+        V + head * KH,
+        TABLE + bid * TS,
+        length,
+        QR,
+        KP,
+        SCALE,
+    )
+    tl.store(
+        O + bid * OB + head * OH + rows[:, None] * OR + dim[None, :], value[None, :]
+    )
+    tl.store(L + head * TOTAL + bid * 8 + rows, lse)
+
+
 def launch_splitkv(
     params,
     *,
@@ -557,6 +650,7 @@ def launch_splitkv(
     block_m,
     block_n,
     q_tiles,
+    packed_short_decode=False,
 ):
     """Launch split partial attention followed by an FP32 softmax merge."""
 
@@ -606,6 +700,29 @@ def launch_splitkv(
         "NUM_SPLITS": num_splits,
         "Q_TILES": q_tiles,
     }
+    if packed_short_decode:
+        cfg_params["SKIP_SINGLE_KV"] = True
+        _packed_single_kv_decode[(batch_size, num_heads)](
+            params.q_ptr,
+            params.k_ptr,
+            params.v_ptr,
+            original_out,
+            original_lse,
+            params.seqused_k_ptr,
+            params.page_table_ptr,
+            params.q_batch_stride,
+            params.q_row_stride,
+            params.q_head_stride,
+            params.o_batch_stride,
+            params.o_row_stride,
+            params.o_head_stride,
+            params.k_page_stride,
+            params.k_head_stride,
+            params.page_table_batch_stride,
+            total_q,
+            params.scale_softmax,
+            num_warps=1,
+        )
     logger.debug("Running split-KV partial kernel with config: %s", cfg_params)
     partial = flash_varlen_splitkv_kernel[(num_splits, batch_size * q_tiles, num_heads)]
     partial(*args, **cfg_params)
@@ -625,6 +742,8 @@ def launch_splitkv(
         num_splits,
         triton.next_power_of_2(num_splits),
         block_k,
+        SEQUSED_K=params.seqused_k_ptr if packed_short_decode else None,
+        SHORT_DECODE=packed_short_decode,
         num_warps=1,
         num_stages=1,
     )
@@ -644,6 +763,21 @@ def launch_page16_decode(params, *, batch_size):
         "Q_TILES": 1,
     }
     return flash_varlen_splitkv_kernel[(1, batch_size, 1)](*args, **cfg)
+
+
+def launch_page32_gqa8_decode(params):
+    args = tuple(getattr(params, key) for key in params.__slots__)
+    return flash_varlen_splitkv_kernel[(1, params.b, params.h)](
+        *args,
+        BLOCK_M=MMA_MIN_BLOCK_M,
+        BLOCK_N=16,
+        BLOCK_K=256,
+        num_warps=1,
+        num_stages=1,
+        NUM_SPLITS=1,
+        Q_TILES=1,
+        PACKED_SHORT_DECODE=True,
+    )
 
 
 def launch_d256_tn_splitkv(
