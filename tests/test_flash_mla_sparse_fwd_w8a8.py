@@ -26,12 +26,15 @@ import pytest
 import torch
 
 import flaggems_vllm
-from tests.test_flash_mla_with_kvcache_w8a8 import SUPPORTED as HAS_CUDA_FP8_MLA
-from tests.test_flash_mla_with_kvcache_w8a8 import quantize_dense_fp8
+from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import HAS_TLE
+from tests.flash_mla_with_kvcache_w8a8_utils import quantize_dense_fp8
 
 from . import conftest as cfg
 from .accuracy_utils import gems_assert_close, gems_assert_equal, to_cpu, to_reference
 
+HAS_CUDA_FP8_MLA = (
+    HAS_TLE and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+)
 MTHREADS_FP8_MLA = flaggems_vllm.vendor_name == "mthreads" and (
     "flash_mla_sparse_fwd_w8a8"
     in dict(flaggems_vllm.runtime.backend.get_customized_ops())
