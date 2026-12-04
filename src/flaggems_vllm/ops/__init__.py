@@ -92,6 +92,7 @@ from flaggems_vllm.ops.FLA import (
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_kda_fwd,
     fused_sigmoid_gating_delta_rule_update,
+    recompute_w_u_fwd,
 )
 from flaggems_vllm.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.ops.gate_sigmoid_mul import gate_sigmoid_mul
@@ -547,6 +548,7 @@ __all__ = [
     "qwen4_vendor_compress_qsa_groups",
     "qwen4_vendor_qsa_mqa_paged",
     "qwen4_vendor_store_qsa_rows",
+    "recompute_w_u_fwd",
     "recurrent_kda",
     "reglu",
     "rejection_sample",

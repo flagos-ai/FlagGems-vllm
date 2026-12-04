@@ -35,6 +35,7 @@ from flaggems_vllm.ops.FLA.index import (
 )
 from flaggems_vllm.ops.FLA.parallel_nsa import parallel_nsa
 from flaggems_vllm.ops.FLA.parallel_nsa_compression import parallel_nsa_compression
+from flaggems_vllm.ops.FLA.recompute_w_u_fwd import recompute_w_u_fwd
 from flaggems_vllm.ops.FLA.triton_ops_helper import autotune_cache_kwargs, exp, log
 
 __all__ = [
@@ -60,6 +61,7 @@ __all__ = [
     "prepare_chunk_indices",
     "prepare_chunk_offsets",
     "prepare_token_indices",
+    "recompute_w_u_fwd",
 ]
 
 # Select backend implementations before ops and the top-level package import
@@ -74,6 +76,7 @@ if _runtime.device.vendor_name == "ascend":
         fused_recurrent_gated_delta_rule_packed_decode,
         fused_recurrent_kda_fwd,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
 
     if BackendArchEvent().arch == "a5":
@@ -110,6 +113,7 @@ elif _runtime.device.vendor_name == "metax":
         chunk_kda_with_fused_gate,
         fused_recurrent_kda_fwd,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
     from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda import (  # noqa: F811
         fused_kda_gate,
