@@ -29,6 +29,7 @@ from tests.test_flash_mla_sparse_fwd_w8a8 import (
     make_mthreads_sparse_inputs,
     make_sparse_inputs,
     mthreads_sparse_reference,
+    native_v4_inputs,
     prepare_flash_mla_sparse_fwd_w8a8,
     quantize_sparse_fp8_fixture,
 )
@@ -186,18 +187,28 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             yield from self._get_mthreads_inputs(dtype)
             return
         for shape in self.shapes:
-            if len(shape) not in (7, 10):
+            native_v4 = shape[-1] == "v4"
+            parameters = shape[:-1] if native_v4 else shape
+            if len(parameters) not in (7, 10):
                 raise ValueError(
                     "Sparse MLA shapes need SQ,HQ,DQK,SKV,HKV,TOPK,DV, "
                     "optionally followed by sink,topk_length,seed"
                 )
-            inputs = make_sparse_inputs(shape, dtype=dtype)
-            packed = quantize_sparse_fp8_fixture(*inputs)
+            inputs = make_sparse_inputs(parameters, dtype=dtype)
+            if native_v4:
+                inputs, packed = native_v4_inputs(inputs)
+            else:
+                packed = quantize_sparse_fp8_fixture(*inputs)
             reference, _, reference_lse = self.torch_op(*inputs)
             output, lse = self.gems_op(*packed)
-            assert_sparse_fixture_close(
-                output[:, 0], lse[:, :, 0], reference, reference_lse
-            )
+            channels = (slice(None), slice(448, None)) if native_v4 else (slice(None),)
+            for columns in channels:
+                assert_sparse_fixture_close(
+                    output[:, 0, :, columns],
+                    lse[:, :, 0],
+                    reference[..., columns],
+                    reference_lse,
+                )
             yield inputs, packed, shape
 
     def set_shapes(self, shape_file_path):
@@ -209,6 +220,13 @@ class FlashmlaSparseBenchmark(base.Benchmark):
                 / "src/flaggems_vllm/runtime/backend/_mthreads/core_shapes.yaml"
             )
         super().set_shapes(shape_file_path)
+        if flaggems_vllm.vendor_name == "nvidia" and Path(
+            shape_file_path
+        ).resolve() == Path(self.DEFAULT_SHAPE_FILES):
+            self.shapes = [
+                (*shape, "v4") if shape[2] == 512 and shape[-1] != "v4" else shape
+                for shape in self.shapes
+            ]
 
     def _get_mthreads_inputs(self, dtype):
         for shape in self.shapes:
