@@ -1,30 +1,100 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
-"""Standard JSON and private JSONL timing for the immutable Gumbel workload.
+"""Cumulative vLLM feature benchmarks; raw calls use the same no-Graph timer."""
 
-All backends use no-Graph do_bench with runtime device events through Triton.
-Native device failures terminate the process even when the runner omits -x.
-Ascend numerical reference failures are retained as warnings and may be timed.
-"""
-
+import inspect
 import json
 import math
 import os
+import re
+from functools import lru_cache
 
 import pytest
 import torch
 import triton
 
 import flaggems_vllm
-from baseline import gumbel_sample as workload
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import base, conftest
+from . import gumbel_workload as workload
 from .gumbel_baseline import normalize_case
+from .gumbel_reference import load_reference
 
 pytestmark = pytest.mark.gumbel_sample
 _DETAIL = None
 _NATIVE_SKIP_REASONS = []
+
+# Cumulative coverage is explicit here: 0.24 -> 16, 0.31 -> 17,
+# 0.32 -> 18, latest with bias -> 19. Version AND signature must allow a
+# feature. Explicit source trees have no release version; use their signature.
+VERSION_CASES = (
+    ("0.24", (0, 24), None, ()),
+    ("0.31", (0, 31), "draft", ("is_drafting",)),
+    (
+        "0.32",
+        (0, 32),
+        "cache_source_col0",
+        ("is_drafting", "logits_cache", "logits_cache_col", "logits_cache_source"),
+    ),
+    ("latest", (0, 32), "bias", ("is_drafting", "bias")),
+)
+
+
+@lru_cache(maxsize=1)
+def reference():
+    try:
+        if os.environ.get("GUMBEL_BENCH_DISABLE_NATIVE"):
+            raise RuntimeError(os.environ["GUMBEL_BENCH_DISABLE_NATIVE"])
+        op, version = load_reference()
+        parameters = inspect.signature(op).parameters
+        if "is_drafting" in parameters and tuple(parameters)[6] != "is_drafting":
+            raise ValueError("is_drafting must be the seventh input")
+        if version is not None:
+            match = re.match(r"^(\d+)\.(\d+)", version)
+            if match is None or tuple(map(int, match.groups())) < (0, 24):
+                raise ValueError(
+                    f"vLLM {version!r} is outside the 0.24+ benchmark scope"
+                )
+        prefix = (
+            "logits",
+            "expanded_idx_mapping",
+            "temperature",
+            "seed",
+            "pos",
+            "apply_temperature",
+        )
+        if tuple(parameters)[:6] != prefix:
+            raise ValueError("incompatible gumbel_sample input signature")
+        inspect.signature(op).bind(
+            *((None,) * 5 + (True,) + ((False,) if "is_drafting" in parameters else ()))
+        )
+        return op, version, None
+    except Exception as exc:
+        return None, None, f"{type(exc).__name__}: {exc}"
+
+
+def versioned_grid():
+    cases = workload.grid()
+    op, version, _ = reference()
+    if op is None:
+        return cases
+    match = re.match(r"^(\d+)\.(\d+)", version or "")
+    release = tuple(map(int, match.groups())) if match else None
+    parameters = inspect.signature(op).parameters
+    for group, minimum, feature, required in VERSION_CASES[1:]:
+        if (version is None or (release is not None and release >= minimum)) and all(
+            name in parameters for name in required
+        ):
+            cases.append(
+                {
+                    "shape": [4, 4097],
+                    "temperature": 0.8,
+                    "feature": feature,
+                    "version_group": group,
+                }
+            )
+    return cases
 
 
 def _chip_name():
@@ -35,7 +105,7 @@ def _chip_name():
 
 
 def _record(row, metric, native_reason):
-    """One dtype group and unique case keys preserve all 16 measurements."""
+    """Keep base and feature rows under one dtype with unique case keys."""
     global _DETAIL
     if _DETAIL is None:
         _DETAIL = {
@@ -59,11 +129,7 @@ def _record(row, metric, native_reason):
 
 
 class GumbelSampleBenchmark(base.Benchmark):
-    """Per-case adapter for the frozen sampler measurement protocol.
-
-    Keep the dedicated run loop: the generic loop uses a different Ascend timer
-    and native-failure policy. Pytest owns the 16-case grid.
-    """
+    """Keep the frozen timer and failure policy separate from the generic loop."""
 
     def __init__(self, binding, request):
         super().__init__(
@@ -73,15 +139,11 @@ class GumbelSampleBenchmark(base.Benchmark):
             dtypes=workload.DTYPES,
             is_inplace=workload.IS_INPLACE,
         )
-        self.binding = binding
-        self.request = request
+        self.binding, self.request = binding, request
 
     def get_latency(self, op, *args, **kwargs):
         return triton.testing.do_bench(
-            lambda: op(*args, **kwargs),
-            warmup=25,
-            rep=100,
-            return_mode="median",
+            lambda: op(*args, **kwargs), warmup=25, rep=100, return_mode="median"
         )
 
     def _measure(self, op, args, kwargs):
@@ -102,25 +164,30 @@ class GumbelSampleBenchmark(base.Benchmark):
         if requested and requested != [torch.float32]:
             raise ValueError("gumbel performance coverage is FP32 only")
         self.set_dtypes(requested)
-        args, kwargs = workload.build_inputs(
-            binding, torch.float32, flaggems_vllm.device, qualify=False
-        )
-        workload.assert_output(binding, self.gems_op(*args, **kwargs))
-        workload.assert_output(binding, self.gems_op(*args, **kwargs))
-        candidate = self._measure(self.gems_op, args, kwargs)
-        workload.assert_output(binding, self.gems_op(*args, **kwargs))
+        fixture = workload.Case(binding, flaggems_vllm.device)
+        fixture.qualify(self.gems_op, fixture.args)
+        candidate = self._measure(self.gems_op, fixture.args, fixture.kwargs)
+        fixture.check_state()  # Check timed writes before qualification resets.
+        fixture.qualify(self.gems_op, fixture.args)
         cfg = workload.config(binding, torch.float32)
-        native = self.torch_op = workload.native_for_case(
-            binding, device=args[0].device, vendor=flaggems_vllm.vendor_name
-        )
-        identity = workload.native_identity()
-        native_reason = workload.NATIVE_UNAVAILABLE_REASON
+        native, version, native_reason = reference()
+        self.torch_op = native
+        identity = {
+            "version": version,
+            "source": inspect.getsourcefile(native) if native is not None else None,
+            "signature": str(inspect.signature(native)) if native is not None else None,
+            "kind": (
+                "source_tree"
+                if native is not None and version is None
+                else "installed_vllm"
+            ),
+        }
         metric = {
             "shape_detail": workload.key_shape(binding),
             "latency": candidate["latency_ms"],
             "latency_base": None,
             "speedup": None,
-            "timing_protocol": candidate["timing_protocol"],
+            "timing_protocol": workload.TIMING_PROTOCOL,
             "workload_config": cfg,
             "native_identity": identity,
             "baseline_kind": "unavailable",
@@ -133,12 +200,13 @@ class GumbelSampleBenchmark(base.Benchmark):
             "shape": binding["shape"],
             "case_key": workload.key_shape(binding),
             "dtype": "float32",
-            "stride": args[0].stride(),
+            "stride": fixture.args[0].stride(),
             "temperature": binding["temperature"],
+            "version_group": binding.get("version_group", "0.24"),
             "graph": False,
             "scope": cfg["timing"]["scope"],
             "rng": cfg["rng"],
-            "timing_protocol": candidate["timing_protocol"],
+            "timing_protocol": workload.TIMING_PROTOCOL,
             "candidate": candidate,
             "native_identity": identity,
             "baseline_kind": "unavailable",
@@ -155,76 +223,66 @@ class GumbelSampleBenchmark(base.Benchmark):
                 row["vendor"],
                 row["chip"],
                 base_data_source=request.config.getoption("--base-data"),
-                timing_protocol=candidate["timing_protocol"],
+                timing_protocol=workload.TIMING_PROTOCOL,
             )
             metric.update(comparison)
             row.update(comparison)
-        # A reference unavailable at load time still permits candidate timing.
         if native is not None:
             try:
-                native_args, native_kwargs = workload.native_arguments(
-                    binding, args, kwargs
+                # Separate allocations give both implementations identical initial
+                # cache contents; neither side can inherit the other's writes.
+                native_fixture = workload.Case(binding, flaggems_vllm.device)
+                legacy = "is_drafting" not in inspect.signature(native).parameters
+                native_args = native_fixture.args[:6] if legacy else native_fixture.args
+                different_rng = legacy and binding["temperature"] != 0
+                probe = (
+                    workload.categorical_probe(native, native_fixture.device)
+                    if different_rng
+                    else None
                 )
-                policy = (
-                    {"allow_accuracy_warning": True}
-                    if flaggems_vllm.vendor_name == "ascend"
-                    and not identity["semantic_profile"]["legacy_rng"]
-                    else {}
-                )
+                policy = {
+                    "different_rng": different_rng,
+                    "allow_accuracy_warning": flaggems_vllm.vendor_name == "ascend"
+                    and not legacy,
+                }
                 qualifications = {}
-                for stage in ("pre_timing", "post_timing"):
-                    receipt = workload.qualify_native(
-                        binding, args, kwargs, native, **policy
-                    )
-                    qualifications[stage] = receipt
-                    # Persist the pre-timing evidence even if timing or the
-                    # post-timing hard checks subsequently terminate this case.
-                    qualification = {
-                        **receipt,
-                        **qualifications,
-                        "status": (
-                            "accuracy_warning"
-                            if any(
-                                item["status"] == "accuracy_warning"
-                                for item in qualifications.values()
-                            )
-                            else "passed"
-                        ),
-                    }
-                    if qualification["status"] == "accuracy_warning":
-                        qualification["accuracy_status"] = "failed"
-                        qualification["accuracy_failures"] = list(
-                            dict.fromkeys(
-                                reason
-                                for item in qualifications.values()
-                                for reason in item.get("accuracy_failures", [])
-                            )
-                        )
-                    metric["native_qualification"] = qualification
-                    row["native_qualification"] = qualification
-                    if receipt["status"] == "accuracy_warning":
-                        print(
-                            f"WARNING gumbel native accuracy case={workload.key_shape(binding)} "
-                            f"stage={stage}: " + json.dumps(receipt, sort_keys=True)
-                        )
-                    if stage == "pre_timing":
-                        native_time = self._measure(native, native_args, native_kwargs)
-                different_rng = (
-                    identity["semantic_profile"]["legacy_rng"]
-                    and binding["temperature"] != 0.0
+                qualifications["pre_timing"] = native_fixture.qualify(
+                    native, native_args, **policy
                 )
+                metric["native_qualification"] = row["native_qualification"] = (
+                    qualifications
+                )
+                native_time = self._measure(native, native_args, native_fixture.kwargs)
+                native_fixture.check_state()
+                qualifications["post_timing"] = native_fixture.qualify(
+                    native, native_args, **policy
+                )
+                warning = any(
+                    item["status"] == "accuracy_warning"
+                    for item in qualifications.values()
+                )
+                qualification = {
+                    "status": "accuracy_warning" if warning else "passed",
+                    **qualifications,
+                }
+                if probe is not None:
+                    qualification["categorical_probe"] = probe
+                if warning:
+                    print(
+                        "WARNING gumbel native accuracy: "
+                        + json.dumps(qualification, sort_keys=True)
+                    )
                 baseline_kind = (
                     "native_vllm_different_rng_operator_task"
                     if different_rng
-                    else (
-                        "native_vllm_accuracy_warning"
-                        if qualification["status"] == "accuracy_warning"
-                        else "native_vllm"
-                    )
+                    else "native_vllm_accuracy_warning" if warning else "native_vllm"
                 )
-                metric["baseline_kind"] = baseline_kind
-                metric["latency_base"] = native_time["latency_ms"]
-                metric["speedup"] = native_time["latency_ms"] / candidate["latency_ms"]
+                metric.update(
+                    baseline_kind=baseline_kind,
+                    latency_base=native_time["latency_ms"],
+                    speedup=native_time["latency_ms"] / candidate["latency_ms"],
+                    native_qualification=qualification,
+                )
                 row.update(
                     native=native_time,
                     speedup=metric["speedup"],
@@ -234,14 +292,14 @@ class GumbelSampleBenchmark(base.Benchmark):
                 )
             except Exception as exc:
                 native_reason = f"native qualification/execution failed: {type(exc).__name__}: {exc}"
-                metric["error_msg"] = native_reason
-                metric["native_baseline_skip_reason"] = native_reason
-                row["native_baseline_skip_reason"] = native_reason
-                row["native_error"] = native_reason
+                metric.update(
+                    error_msg=native_reason, native_baseline_skip_reason=native_reason
+                )
+                row.update(
+                    native_error=native_reason,
+                    native_baseline_skip_reason=native_reason,
+                )
                 _record(row, metric, native_reason)
-                # Central runners do not all pass -x. A failed native call may
-                # poison the device context, so stop before another case can run.
-                # pytest.exit need not emit a failed call report: persist it first.
                 conftest.TEST_RESULTS.setdefault("gumbel_sample", {}).update(
                     result="failed", reason=native_reason, test_case=request.node.nodeid
                 )
@@ -251,6 +309,6 @@ class GumbelSampleBenchmark(base.Benchmark):
             assert metric["speedup"] >= 0.9, row
 
 
-@pytest.mark.parametrize("binding", workload.grid(), ids=workload.key_shape)
+@pytest.mark.parametrize("binding", versioned_grid(), ids=workload.key_shape)
 def test_gumbel_sample_benchmark(binding, request):
     GumbelSampleBenchmark(binding, request).run()

@@ -28,6 +28,33 @@ def canonical_chip(name):
     return re.sub(r"[\s_-]+", "", name)
 
 
+def _matches_workload(recorded, current):
+    if not isinstance(recorded, dict) or not isinstance(current, dict):
+        return False
+    if recorded == current:
+        return True
+    if recorded.get("schema_version") != 2 or current.get("schema_version") != 3:
+        return False
+
+    # Version 2 also stored source-file digests and validation procedure names.
+    # Version 3 identifies the same upstream code by repository, commit and callable.
+    previous = dict(recorded)
+    reference = previous.get("semantic_reference")
+    if not isinstance(reference, dict):
+        return False
+    previous["semantic_reference"] = {
+        k: v for k, v in reference.items() if k != "files"
+    }
+    if previous.pop("runtime_source_policy", None) != "compatible-vllm-murmur3":
+        return False
+    if previous.pop("qualification_protocol", None) != (
+        "independent-murmur-kat-cpu-winner-replay-input-and-rng-immutable-v1"
+    ):
+        return False
+    previous["schema_version"] = 3
+    return previous == current
+
+
 def normalize_case(
     base_data,
     case_key,
@@ -72,7 +99,7 @@ def normalize_case(
         return missing("exact case key/dtype absent from NVIDIA baseline")
     if record.get("status") not in (None, "ok", "passed"):
         return missing("NVIDIA baseline case is not a successful measurement")
-    if not isinstance(config, dict) or record.get("config") != config:
+    if not _matches_workload(record.get("config"), config):
         return missing("NVIDIA workload config differs (layout/scalars/RNG/source)")
     expected_protocol = config.get("timing_protocol")
     actual_protocol = timing_protocol or expected_protocol
