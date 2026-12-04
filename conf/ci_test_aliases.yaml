@@ -13,6 +13,8 @@
 chunk_gated_delta_rule_fwd: test_FLA/test_chunk_gated_delta_rule_fwd
 chunk_kda: test_FLA/test_chunk_kda
 chunk_kda_fwd_intra_token_parallel: test_FLA/test_chunk_kda_intra_token_parallel
+fused_kda_gate: test_FLA/test_chunk_kda
+fused_kda_gate_beta: test_FLA/test_chunk_kda
 fused_recurrent_gated_delta_rule: test_FLA/test_fused_recurrent_gated_delta_rule
 fused_recurrent_gated_delta_rule_fwd: test_FLA/test_fused_recurrent_gated_delta_rule
 
