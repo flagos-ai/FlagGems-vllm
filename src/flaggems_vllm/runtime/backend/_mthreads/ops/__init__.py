@@ -43,6 +43,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_indexer_weight_scale impo
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_inv_rope_fp8_quant import (
     fused_inv_rope_fp8_quant,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
@@ -117,6 +118,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
+    "fused_kda_gate",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",

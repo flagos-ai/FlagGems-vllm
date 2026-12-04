@@ -1,0 +1,154 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Numerical and shape-boundary tests shared by all accelerator backends."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import flaggems_vllm
+from flaggems_vllm import fused_kda_gate
+
+from .conftest import QUICK_MODE
+
+DTYPES = [torch.float16, torch.float32]
+if flaggems_vllm.runtime.device.support_bf16:
+    DTYPES.append(torch.bfloat16)
+if flaggems_vllm.runtime.device.support_fp64:
+    DTYPES.append(torch.float64)
+SHAPES = [(1, 8, 64), (37, 3, 80), (129, 16, 128)]
+if not QUICK_MODE:
+    SHAPES += [
+        (2, 16, 128),
+        (128, 16, 128),
+        (257, 16, 128),
+        (1025, 16, 128),
+        (2049, 16, 128),
+    ]
+
+
+def reference(
+    g, A, D, bias=None, beta=1.0, threshold=20.0, safe_gate=False, lower_bound=-5.0
+):
+    x = g.cpu().float().reshape(-1, A.numel(), D)
+    if bias is not None:
+        x = x + bias.cpu().float().reshape(A.numel(), D)
+    scale = A.cpu().float().reshape(-1, 1).exp()
+    if safe_gate:
+        lower = -5.0 if lower_bound is None else lower_bound
+        y = lower * torch.sigmoid(scale * x)
+    else:
+        y = -scale * F.softplus(x, beta=beta, threshold=threshold)
+    return y.reshape(*g.shape[:-1], A.numel(), D)
+
+
+def check(g, A, D, bias=None, **kwargs):
+    expected = reference(g, A, D, bias, **kwargs)
+    actual = fused_kda_gate(g, A, D, bias, **kwargs)
+    assert actual.shape == expected.shape
+    assert actual.dtype == torch.float32 and actual.device == g.device
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=1e-4, atol=1e-5, equal_nan=True
+    )
+
+
+@pytest.mark.fused_kda_gate
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "safe_gate,has_bias", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_fused_kda_gate(shape, dtype, safe_gate, has_bias):
+    T, H, D = shape
+    torch.manual_seed(42)
+    g = torch.randn(T, H * D).to(device=flaggems_vllm.device, dtype=dtype)
+    A = torch.randn(H).to(flaggems_vllm.device) * 0.5
+    bias = torch.randn(H * D).to(flaggems_vllm.device) * 0.1 if has_bias else None
+    check(g, A, D, bias, safe_gate=safe_gate)
+
+
+@pytest.mark.fused_kda_gate
+@pytest.mark.parametrize("shape", [(16,), (1, 16), (2, 3, 16), (1, 2, 3, 16)])
+@pytest.mark.parametrize("safe_gate", [False, True])
+def test_leading_dimensions(shape, safe_gate):
+    torch.manual_seed(7)
+    g = torch.randn(shape, device=flaggems_vllm.device)
+    A = torch.randn(1, 1, 2, 1, device=g.device)
+    bias = torch.randn(16, device=g.device)
+    check(g, A, 8, bias, safe_gate=safe_gate)
+
+
+@pytest.mark.fused_kda_gate
+@pytest.mark.parametrize(
+    "safe_gate,beta,threshold,lower_bound",
+    [
+        (False, 0.5, 5.0, -5.0),
+        (False, 2.0, 10.0, -5.0),
+        (True, 1.0, 20.0, None),
+        (True, 1.0, 20.0, -2.0),
+        (True, 1.0, 20.0, 0.0),
+    ],
+)
+def test_scalar_parameters(beta, threshold, safe_gate, lower_bound):
+    g = torch.linspace(-20, 20, 64, device=flaggems_vllm.device).view(4, 16)
+    A = torch.tensor([-1.0, 0.5], device=g.device)
+    check(
+        g,
+        A,
+        8,
+        beta=beta,
+        threshold=threshold,
+        safe_gate=safe_gate,
+        lower_bound=lower_bound,
+    )
+
+
+@pytest.mark.fused_kda_gate
+@pytest.mark.parametrize("safe_gate", [False, True])
+@pytest.mark.parametrize("parameter", ["g", "A", "bias"])
+def test_nonfinite_and_softplus_threshold(safe_gate, parameter):
+    values = [
+        -float("inf"),
+        -1000,
+        -0.0,
+        0.0,
+        19.999,
+        20.0,
+        20.001,
+        1000,
+        float("inf"),
+        float("nan"),
+    ]
+    values = torch.tensor(values, device=flaggems_vllm.device)
+    g = torch.zeros(1, values.numel(), device=values.device)
+    A = torch.tensor([0.0], device=g.device)
+    bias = None
+    D = values.numel()
+    if parameter == "g":
+        g.copy_(values.view(1, -1))
+    elif parameter == "A":
+        A = values
+        D = 1
+        g.fill_(1.0)
+    else:
+        bias = values
+    check(g, A, D, bias, safe_gate=safe_gate)
+
+
+@pytest.mark.fused_kda_gate
+@pytest.mark.parametrize("shape", [(0, 16), (2, 0, 16)])
+def test_empty(shape):
+    g = torch.empty(shape, device=flaggems_vllm.device)
+    A = torch.zeros(2, device=g.device)
+    check(g, A, 8)
