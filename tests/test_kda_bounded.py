@@ -1,15 +1,95 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM bounded KDA regressions against the unchanged vLLM FLA core."""
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops import kda64
 from flaggems_vllm.ops import kda_bounded as bounded
 from flaggems_vllm.ops.kda64 import _fla_module
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"
+)
+
+
+def test_public_recurrent_kda_binding():
+    import flaggems_vllm
+    import flaggems_vllm.ops.FLA
+    from flaggems_vllm.ops.kda_bounded import fused_recurrent_kda
+
+    assert (
+        flaggems_vllm.fused_recurrent_kda is flaggems_vllm.ops.FLA.fused_recurrent_kda
+    )
+    assert fused_recurrent_kda is bounded.fused_recurrent_kda
+    assert callable(fused_recurrent_kda)
+
+
+def test_fla_namespace_prefers_current(monkeypatch):
+    result = object()
+    importer = Mock(return_value=result)
+    monkeypatch.setattr(kda64, "import_module", importer)
+    assert _fla_module("kda") is result
+    importer.assert_called_once_with("vllm.third_party.flash_linear_attention.ops.kda")
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "vllm.third_party.flash_linear_attention.ops.kda",
+        "vllm.third_party.flash_linear_attention.ops",
+        "vllm.third_party.flash_linear_attention",
+    ],
+)
+def test_fla_namespace_falls_back_only_when_current_missing(monkeypatch, missing):
+    result = object()
+    importer = Mock(
+        side_effect=[ModuleNotFoundError("missing namespace", name=missing), result]
+    )
+    monkeypatch.setattr(kda64, "import_module", importer)
+    assert _fla_module("kda") is result
+    assert [call.args[0] for call in importer.call_args_list] == [
+        "vllm.third_party.flash_linear_attention.ops.kda",
+        "vllm.model_executor.layers.fla.ops.kda",
+    ]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModuleNotFoundError("missing internal dependency", name="native_dependency"),
+        ImportError("broken import"),
+        RuntimeError("broken native initialization"),
+        OSError("broken shared object"),
+    ],
+)
+def test_fla_namespace_preserves_internal_import_errors(monkeypatch, error):
+    importer = Mock(side_effect=error)
+    monkeypatch.setattr(kda64, "import_module", importer)
+    with pytest.raises(type(error)) as caught:
+        _fla_module("kda")
+    assert caught.value is error
+    importer.assert_called_once_with("vllm.third_party.flash_linear_attention.ops.kda")
+
+
+def test_fla_namespace_preserves_legacy_error(monkeypatch):
+    current = "vllm.third_party.flash_linear_attention.ops.kda"
+    legacy = "vllm.model_executor.layers.fla.ops.kda"
+    error = ModuleNotFoundError("missing legacy namespace", name=legacy)
+    importer = Mock(
+        side_effect=[
+            ModuleNotFoundError("missing current namespace", name=current),
+            error,
+        ]
+    )
+    monkeypatch.setattr(kda64, "import_module", importer)
+    with pytest.raises(ModuleNotFoundError) as caught:
+        _fla_module("kda")
+    assert caught.value is error
 
 
 @triton.jit
@@ -79,8 +159,8 @@ def reference_cumsum(raw, a, bias, cu=None, indices=None):
 
 
 def metadata(lengths):
-    from vllm.model_executor.layers.fla.ops.chunk_delta_h import prepare_chunk_offsets
-    from vllm.model_executor.layers.fla.ops.kda import prepare_chunk_indices
+    prepare_chunk_offsets = _fla_module("chunk_delta_h").prepare_chunk_offsets
+    prepare_chunk_indices = _fla_module("kda").prepare_chunk_indices
 
     cu = torch.tensor(
         [0] + list(torch.tensor(lengths).cumsum(0).tolist()),
@@ -102,6 +182,7 @@ def prefill_reference():
     return kda
 
 
+@requires_cuda
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("varlen", [False, True])
 def test_gate_cumsum_preserves_original_dot_order(dtype, varlen):
@@ -117,6 +198,7 @@ def test_gate_cumsum_preserves_original_dot_order(dtype, varlen):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@requires_cuda
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("tokens", [1, 63, 64, 65, 129])
 def test_prefill_matches_original_64_core(dtype, tokens, key_dim=64, value_dim=32):
@@ -163,6 +245,7 @@ def test_prefill_matches_original_64_core(dtype, tokens, key_dim=64, value_dim=3
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
 
 
+@requires_cuda
 @pytest.mark.parametrize("beta_value", [0.0, 1.0])
 def test_prefill_varlen_keeps_activated_beta_and_vk_state(beta_value):
     kda = prefill_reference()
@@ -208,10 +291,11 @@ def test_prefill_varlen_keeps_activated_beta_and_vk_state(beta_value):
     torch.testing.assert_close(state, expected_state, rtol=0, atol=0)
 
 
+@requires_cuda
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("inplace", [False, True])
 def test_decode_matches_vllm_vk_state_slots(dtype, inplace, dim=32):
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _fla_module("kda")
 
     torch.manual_seed(136)
     q = torch.randn((1, 3, 2, dim), dtype=dtype, device="cuda")
@@ -251,6 +335,7 @@ def test_decode_matches_vllm_vk_state_slots(dtype, inplace, dim=32):
     torch.testing.assert_close(actual_state, reference_state, rtol=0, atol=0)
 
 
+@requires_cuda
 def test_prefill_requires_metadata_before_core(monkeypatch):
     q = torch.empty((1, 1, 2, 32), device="cuda", dtype=torch.bfloat16)
     beta = torch.empty((1, 1, 2), device="cuda")
@@ -265,6 +350,7 @@ def test_prefill_requires_metadata_before_core(monkeypatch):
         bounded.chunk_kda_with_safe_gate(q, q, q, q, beta, a, None, cu_seqlens=cu)
 
 
+@requires_cuda
 def test_decode_validates_vk_state_before_core(monkeypatch):
     q = torch.empty((1, 1, 2, 32), device="cuda", dtype=torch.bfloat16)
     v = torch.empty((1, 1, 2, 16), device="cuda", dtype=torch.bfloat16)
@@ -279,6 +365,7 @@ def test_decode_validates_vk_state_before_core(monkeypatch):
         bounded.fused_recurrent_kda(q, q, v, q, beta, initial_state=wrong)
 
 
+@requires_cuda
 def test_prefill_execution_error_propagates(monkeypatch):
     q = torch.zeros((1, 1, 2, 32), device="cuda", dtype=torch.bfloat16)
     beta = torch.zeros((1, 1, 2), device="cuda")
@@ -296,14 +383,17 @@ def test_prefill_execution_error_propagates(monkeypatch):
     assert calls == [1]
 
 
+@requires_cuda
 def test_prefill_model_head_dimension_128():
     test_prefill_matches_original_64_core(torch.bfloat16, 65, 128, 128)
 
 
+@requires_cuda
 def test_decode_model_head_dimension_128():
     test_decode_matches_vllm_vk_state_slots(torch.bfloat16, True, 128)
 
 
+@requires_cuda
 def test_safe_gate_chunk_cumsum_resets_at_sequence_and_tiny_chunk():
     import math
 
@@ -320,6 +410,7 @@ def test_safe_gate_chunk_cumsum_resets_at_sequence_and_tiny_chunk():
     torch.testing.assert_close(actual, expected)
 
 
+@requires_cuda
 def test_safe_gate_matches_fp32_definition():
     import math
 
@@ -333,6 +424,7 @@ def test_safe_gate_matches_fp32_definition():
     torch.testing.assert_close(actual, expected)
 
 
+@requires_cuda
 def test_empty_prefill_returns_vk_state_without_native_core(monkeypatch):
     q = torch.empty((1, 0, 2, 32), device="cuda", dtype=torch.bfloat16)
     v = torch.empty((1, 0, 2, 16), device="cuda", dtype=torch.bfloat16)
@@ -349,6 +441,7 @@ def test_empty_prefill_returns_vk_state_without_native_core(monkeypatch):
     assert torch.count_nonzero(state) == 0
 
 
+@requires_cuda
 def test_empty_decode_preserves_live_state_without_core(monkeypatch):
     q = torch.empty((1, 0, 2, 32), device="cuda", dtype=torch.bfloat16)
     beta = torch.empty((1, 0, 2), device="cuda")
@@ -360,6 +453,7 @@ def test_empty_decode_preserves_live_state_without_core(monkeypatch):
     assert out.shape == q.shape and state is initial
 
 
+@requires_cuda
 def test_multi_token_decode_rejects_1d_slots_before_core(monkeypatch):
     q = torch.empty((1, 3, 2, 32), device="cuda", dtype=torch.bfloat16)
     beta = torch.empty((1, 3, 2), device="cuda")
@@ -382,8 +476,9 @@ def test_multi_token_decode_rejects_1d_slots_before_core(monkeypatch):
         )
 
 
+@requires_cuda
 def test_model_decode_one_token_requests_preserve_1d_slots():
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _fla_module("kda")
 
     q = torch.randn((1, 2, 2, 128), device="cuda", dtype=torch.bfloat16)
     k, v = torch.randn_like(q), torch.randn_like(q)
@@ -418,8 +513,9 @@ def test_model_decode_one_token_requests_preserve_1d_slots():
     torch.testing.assert_close(actual_final, expected_final, rtol=0, atol=0)
 
 
+@requires_cuda
 def test_decode_preserves_padded_mamba_cache_slot_stride():
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _fla_module("kda")
 
     torch.manual_seed(341)
     h, dim, slots, padding = 2, 128, 5, 256
@@ -467,6 +563,7 @@ def test_decode_preserves_padded_mamba_cache_slot_stride():
     assert torch.all(untouched_padding == 1234.0)
 
 
+@requires_cuda
 def test_prefill_materializes_padded_initial_state_like_original():
     kda = prefill_reference()
 
@@ -538,6 +635,7 @@ def test_public_capability_hook_checks_core_before_execution(
         hook.cache_clear()
 
 
+@requires_cuda
 def test_public_core_capabilities_match_validation_environment():
     for operator, resolver in (
         (bounded.chunk_kda_with_safe_gate, bounded._prefill_core),
