@@ -25,9 +25,14 @@ from flaggems_vllm.utils import libentry, libtuner
 def _hc_silu_hygon_kernel(
     X, Y, SPEC: tl.constexpr, HC: tl.constexpr, BLOCK_SIZE: tl.constexpr
 ):
-    indices = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    INDEX_DTYPE: tl.constexpr = (
+        tl.int64
+        if max(SPEC[0] * SPEC[1], (SPEC[0] - 1) * SPEC[2] + SPEC[1]) >= 2**31
+        else tl.int32
+    )
+    indices = tl.program_id(0).to(INDEX_DTYPE) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = indices < SPEC[0] * SPEC[1]
-    if SPEC[2] == SPEC[1]:
+    if SPEC[0] == 1 or SPEC[2] == SPEC[1]:
         offsets = indices
     else:
         offsets = indices // SPEC[1] * SPEC[2] + indices % SPEC[1]

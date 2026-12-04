@@ -13,9 +13,22 @@ from flaggems_vllm.ops.hc_gate_mix import hc_gate_mix as _generic_hc_gate_mix
 from flaggems_vllm.utils import libentry, libtuner
 
 
+def _prune_hc_gate_mix_configs(configs, named_args, **kwargs):
+    spec = {**named_args, **kwargs}["SPEC"]
+    if spec[0] > 64:
+        return configs
+    return [
+        config
+        for config in configs
+        if config.kwargs["BLOCK_M"] == 1 and config.kwargs["BLOCK_H"] <= 512
+    ]
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("hc_gate_mix_hygon"),
+    prune_configs_by={"early_config_prune": _prune_hc_gate_mix_configs},
+    cache_version=1,
     key=["SPEC"],
     strategy=repr,
     rep=20,
