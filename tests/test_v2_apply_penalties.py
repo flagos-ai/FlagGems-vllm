@@ -127,9 +127,14 @@ def _verify_penalty_oracle(case, expected):
 def _sampling_device():
     import flaggems_vllm
 
-    if flaggems_vllm.vendor_name != "kunlunxin":
-        pytest.skip("Kunlunxin required")
-    return flaggems_vllm, torch.device("cuda", torch.cuda.current_device())
+    if flaggems_vllm.vendor_name == "ascend":
+        pytest.importorskip("torch_npu")
+        if not torch.npu.is_available():
+            pytest.skip("Ascend NPU is unavailable")
+        return flaggems_vllm, torch.device("npu", torch.npu.current_device())
+    if flaggems_vllm.vendor_name == "kunlunxin":
+        return flaggems_vllm, torch.device("cuda", torch.cuda.current_device())
+    pytest.skip("Ascend or Kunlunxin required")
 
 
 @pytest.mark.v2_apply_penalties

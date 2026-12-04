@@ -285,8 +285,10 @@ from flaggems_vllm.ops.topk_softplus_sqrt import topk_softplus_sqrt
 from flaggems_vllm.ops.triton_scaled_mm import triton_scaled_mm
 from flaggems_vllm.ops.triton_unified_attention import triton_unified_attention
 from flaggems_vllm.ops.unpack_seq import unpack_seq_triton
+from flaggems_vllm.ops import v2_gumbel_rng
 from flaggems_vllm.ops.v2_apply_grammar_bitmask import v2_apply_grammar_bitmask
 from flaggems_vllm.ops.v2_apply_penalties import v2_apply_penalties
+from flaggems_vllm.ops.v2_apply_temperature import v2_apply_temperature
 from flaggems_vllm.ops.v2_penalty_bincount import v2_penalty_bincount
 from flaggems_vllm.ops.weightnorm import (
     weight_norm_interface,
@@ -312,6 +314,9 @@ from flaggems_vllm.ops.fp32_router_gemm import fp32_router_gemm
 from flaggems_vllm.ops.fused_minimax_m3_qknorm_rope_kv_insert import (
     fused_minimax_m3_qknorm_rope_kv_insert,
 )
+from flaggems_vllm.ops.fused_mla_kv_concat import fused_mla_kv_concat
+from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
+from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
 from flaggems_vllm.ops.kda_bounded import (
     chunk_kda_with_safe_gate,
     fused_recurrent_kda,
@@ -425,9 +430,12 @@ __all__ = [
     "fused_marlin_moe",
     "fused_matmul_reduce_scatter",
     "fused_minimax_m3_qknorm_rope_kv_insert",
+    "fused_mla_kv_concat",
     "fused_moe_lora",
     "fused_q",
     "fused_q_kv_rmsnorm",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda",
@@ -575,6 +583,8 @@ __all__ = [
     "unpack_seq_triton",
     "v2_apply_grammar_bitmask",
     "v2_apply_penalties",
+    "v2_apply_temperature",
+    "v2_gumbel_rng",
     "v2_penalty_bincount",
     "vision_flash_attn_varlen",
     "vit_flash_attn_wrapper",
