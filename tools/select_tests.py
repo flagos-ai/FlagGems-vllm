@@ -261,6 +261,14 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/w8a8_block_fp8_bmm.py": [
         "tests/test_fp8_einsum.py",
     ],
+    "src/flaggems_vllm/ops/fp32_router_gemm.py": [
+        "tests/test_fp32_router_gemm.py",
+        "tests/test_fp32_router_gemm_metax_prefill.py",
+    ],
+    "src/flaggems_vllm/ops/router_gemm.py": [
+        "tests/test_router_gemm.py",
+        "tests/test_fp32_router_gemm_metax_prefill.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/w8a8_block_int8_bmm.py": [
         "tests/test_int8_einsum.py",
     ],
