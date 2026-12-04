@@ -657,10 +657,18 @@ elif _runtime.device.vendor_name == "ascend":
     from flaggems_vllm.runtime.backend._ascend.fused import (
         attention as ascend_attention,
     )
+    from flaggems_vllm.runtime.backend._ascend.ops.lightning_attention import (
+        lightning_attention,
+        lightning_attention_decode,
+    )
 
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl = (  # noqa: F811
         ascend_ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl
     )
     flash_attn_varlen_func = ascend_attention.flash_attn_varlen_func  # noqa: F811
     flash_attn_varlen_func_w8a8 = ascend_attention.flash_attn_varlen_func_w8a8
-    __all__.append("flash_attn_varlen_func_w8a8")
+    __all__ += [
+        "flash_attn_varlen_func_w8a8",
+        "lightning_attention",
+        "lightning_attention_decode",
+    ]
