@@ -67,9 +67,9 @@ ascend = [
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
 metax = [
-    # MetaX 0.24 wheels matching the C550 maca3.8 test image.
-    "mcoplib @ https://repos.metax-tech.com/r/maca-pypi/packages/mcoplib/0.4.9+g8b5bd8b.maca3.8.0.25.torch2.10/mcoplib-0.4.9+g8b5bd8b.maca3.8.0.25.torch2.10-cp312-cp312-linux_x86_64.whl",
-    "vllm-metax @ https://repos.metax-tech.com/r/maca-pypi/packages/vllm-metax/0.24.0+g436274.d20260813.maca3.8.2.5.torch2.10.0/vllm_metax-0.24.0+g436274.d20260813.maca3.8.2.5.torch2.10.0-cp312-cp312-linux_x86_64.whl",
+    # MetaX 0.30 wheels matching the C550 maca3.9 test image.
+    "mcoplib @ https://repos.metax-tech.com/r/maca-pypi/packages/mcoplib/0.4.15+g71cf364.maca3.9.0.31.torch2.10/mcoplib-0.4.15+g71cf364.maca3.9.0.31.torch2.10-cp312-cp312-linux_x86_64.whl#sha256=829e620903e1ffaacc54b21d544cad96e075d32e2ec37c06b4a06c338557612d",
+    "vllm-metax @ https://repos.metax-tech.com/r/maca-pypi/packages/vllm-metax/0.30.0+gfa7ea7.d20261121.maca3.9.0.1010.torch2.10.0/vllm_metax-0.30.0+gfa7ea7.d20261121.maca3.9.0.1010.torch2.10.0-cp312-cp312-linux_x86_64.whl#sha256=c216535f8f4fe660839e7af19ca666df9f1e779c0946c9fd72746407c53d1329",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -113,6 +113,11 @@ thead = [
 ]
 
 [tool.uv]
+override-dependencies = [
+    # vllm-metax 0.30 pins torchaudio==2.4.1+metax3.9.0.8, whose wheel was
+    # built against an older c10 ABI. Use the matching +torch2.10 build.
+    "torchaudio @ https://repos.metax-tech.com/r/maca-pypi/packages/torchaudio/2.4.1+metax3.9.0.8torch2.10/torchaudio-2.4.1+metax3.9.0.8torch2.10-cp312-cp312-linux_x86_64.whl#sha256=29ba10444d52633d4bdf02286292a86051ce0b0fa778af4d3b292eae5d1a8698",
+]
 exclude-dependencies = [
     # Image-provided runtimes that must not be replaced.
     "numpy", "triton", "triton-ascend", "flagtree", "torch-npu",
