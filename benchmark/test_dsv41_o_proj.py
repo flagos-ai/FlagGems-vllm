@@ -24,7 +24,9 @@ large ones two; see ``dsv41_o_proj``.
 
 Hygon: no matching native path. vllm_hcu (HYGON-AI/vllm-plugin-das) runs this
 projection in BF16 without quantization, and its FP8 branch is unreachable on
-the ROCm-type HCU platform.
+the ROCm-type HCU platform. MThreads compares the timed
+per-128 FP8 weight workload to the H800 record supplied with ``--base-data``.
+Use ``--mode kernel --warmup 25 --iter 100`` for its no-graph median protocol.
 
 vLLM's op JIT-compiles its DeepGEMM kernels on first use, so importability is
 not enough: ``_get_baseline_op`` probes it with a tiny call, and reports no
@@ -82,7 +84,8 @@ def is_fp8_nvidia():
 HOPPER = is_hopper()
 FP8_GPU = is_fp8_nvidia()
 HYGON = VENDOR == "hygon" and torch.cuda.is_available()
-SUPPORTED = FP8_GPU or HYGON
+MTHREADS = VENDOR == "mthreads" and torch.musa.is_available()
+SUPPORTED = FP8_GPU or HYGON or MTHREADS
 
 
 def _deep_gemm_jit_available():
@@ -94,13 +97,15 @@ def _deep_gemm_jit_available():
     return os.path.isfile(nvcc) and os.access(nvcc, os.X_OK)
 
 
-try:
-    from vllm.models.deepseek_v4.nvidia.ops.o_proj import deep_gemm_fp8_o_proj
-    from vllm.utils.deep_gemm import is_deep_gemm_supported
+HAS_VLLM = False
+if HOPPER:
+    try:
+        from vllm.models.deepseek_v4.nvidia.ops.o_proj import deep_gemm_fp8_o_proj
+        from vllm.utils.deep_gemm import is_deep_gemm_supported
 
-    HAS_VLLM = HOPPER and is_deep_gemm_supported() and _deep_gemm_jit_available()
-except ImportError:
-    HAS_VLLM = False
+        HAS_VLLM = is_deep_gemm_supported() and _deep_gemm_jit_available()
+    except ImportError:
+        pass
 
 
 def _make_cos_sin_cache(device):
@@ -262,6 +267,8 @@ class Dsv41OProjBenchmark(base.Benchmark):
         # Hygon's BW1000 has no FP8 compute: an FP8 wo_a runs in INT8 there, so
         # tensor-bound vs-base points are normalized by the INT8 peak, not BF16.
         self.scaling_dtype = torch.int8 if HYGON else None
+        if MTHREADS:
+            self.scaling_dtype = torch.float8_e4m3fn
         self.set_gems(_gems_wrapper)
 
     def set_more_shapes(self):
@@ -279,7 +286,7 @@ class Dsv41OProjBenchmark(base.Benchmark):
             if self.torch_op is not None:
                 self.torch_op(*inputs)
             self.gems_op(*inputs)
-            torch.cuda.synchronize()
+            flaggems_vllm.runtime.torch_device_fn.synchronize()
             yield inputs
 
     def get_tflops(self, op, *args, **kwargs):
@@ -292,7 +299,7 @@ class Dsv41OProjBenchmark(base.Benchmark):
 @pytest.mark.skipif(
     not SUPPORTED,
     reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
-    "8.9+) or a Hygon DCU",
+    "8.9+), Hygon DCU or MThreads GPU",
 )
 def test_perf_dsv41_o_proj(monkeypatch):
     if HAS_VLLM:

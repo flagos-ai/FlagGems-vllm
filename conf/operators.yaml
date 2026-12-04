@@ -386,7 +386,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 
@@ -701,6 +700,10 @@ ops:
     compute, an FP8 wo_a runs in INT8 with the same per-128 activation scales,
 
     and a BF16 wo_a is read in place without a full copy.
+
+    MThreads S5000 uses native block-scaled FP8 grouped GEMM and also supports
+
+    unquantized BF16 weights.
 
     '
   for:
@@ -1214,6 +1217,22 @@ ops:
   - Distributed
   stages:
   - alpha: '5.4'
+- id: fused_mla_kv_concat
+  description: |
+    Fused MLA KV concat: rotate the q/k pe parts (NeoX or interleaved) and
+    append [kv_c | k_pe] to the paged MLA cache at slot_mapping, optionally
+    quantizing the cache entries to FP8 with a per-tensor scale.
+  for:
+    - vllm._custom_ops.concat_and_cache_mla_rope_fused
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - MLA
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
 - id: fused_moe
   description: The generic interface for fused MoE.
   for:
@@ -1243,6 +1262,7 @@ ops:
     Fuse MQA query RoPE and FP8 packing with indexer query RoPE,
     UE8M0 quantization, and index-weight scaling. Includes H20 scheduling.
     Includes an Ascend specialization for the full BF16 workload, validated on 910B4-1.
+    Includes a Moore Threads MUSA specialization for the BF16 workload.
     Includes a T-Head PPU specialization with software E4M3FN encoding.
   for:
     - vllm.models.deepseek_v32.common.kernels.fused_q
@@ -1270,6 +1290,40 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: fused_qk_norm_rope
+  description: |
+    Applies RMSNorm to Q and K followed by rotary position embedding in place
+    on the packed QKV buffer, for DeepSeek MLA attention; supports both NeoX
+    and interleaved RoPE layouts. ``position_ids`` may be int32 or int64.
+  for:
+    - vllm._custom_ops.fused_qk_norm_rope
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - MLA
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
+- id: fused_qk_rmsnorm_rope_gate
+  description: |
+    Fuses Q/K RMSNorm, NeoX partial rotary embedding and the Qwen-style
+    attention output gate in one kernel over packed Q and K tensors.
+    ``positions`` may be int32 or int64; a ``(3, n_tokens)`` tensor plus
+    ``mrope_section=(T, H, W)`` selects the 2-D MRoPE frequency partition,
+    and ``norm_beta`` is added to the RMSNorm weight (``1 + w``).
+  for:
+    - vllm.model_executor.layers.fused_qk_norm_rope.fused_qk_rmsnorm_rope_gate
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - Qwen
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
 - id: fused_recurrent_gated_delta_rule
   description: 'Recurrent gated delta rule with [pool, HV, V, K] state, strided QKV,
 
@@ -2072,7 +2126,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 
@@ -3145,6 +3198,40 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: v2_apply_penalties
+  description: Apply vLLM V2 repetition, frequency and presence penalties to Ascend logits in place.
+  for:
+  - vllm.v1.worker.gpu.sample.penalties.apply_penalties
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: v2_apply_temperature
+  description: Scale vLLM V2 Ascend logits by per-request temperature in place.
+  for:
+  - vllm.v1.worker.gpu.sample.gumbel.apply_temperature
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: v2_gumbel_rng
+  description: Triton Murmur3 hash and uniform draws for vLLM V2 Gumbel sampling on Ascend.
+  for:
+  - vllm.v1.worker.gpu.sample.gumbel.murmur3_hash32
+  - vllm.v1.worker.gpu.sample.gumbel.murmur3_uniform32
+  - vllm.v1.worker.gpu.sample.gumbel.murmur3_uniform64
+  labels:
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: w8a8_block_matmul
   description: Matrix multiplication with block-wise scaled INT8 or FP8 activations
     and weights.
