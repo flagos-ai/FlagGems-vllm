@@ -21,8 +21,6 @@ import flaggems_vllm
 
 from . import conftest as cfg
 
-pytestmark = pytest.mark.qsa_compress_groups_with_ratio
-
 try:
     if flaggems_vllm.vendor_name == "hygon":
         from vllm.models.qwen4_exp.amd.ops.qsa import (
@@ -340,12 +338,7 @@ def torch_reference(args):
 
 def assert_outputs(actual, expected):
     torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
-    tolerance = (
-        {"rtol": 2e-2, "atol": 1e-2}
-        if actual[0].dtype == torch.bfloat16
-        else {"rtol": 0.1, "atol": 0.05}
-    )
-    torch.testing.assert_close(actual[0].float(), expected[0].float(), **tolerance)
+    torch.testing.assert_close(actual[0], expected[0])
 
 
 def check_accuracy(num_requests, rows_per_request, ratio, head_dim, use_rope, dtype):
@@ -395,6 +388,7 @@ _SCENARIO_CASES = [
 ]
 
 
+@pytest.mark.qsa_compress_groups_with_ratio
 @pytest.mark.parametrize(
     "num_requests,rows_per_request,ratio,head_dim,use_rope,dtype",
     _GENERAL_CASES,
@@ -406,6 +400,7 @@ def test_qsa_compress_groups_with_ratio_accuracy(
     check_accuracy(num_requests, rows_per_request, ratio, head_dim, use_rope, dtype)
 
 
+@pytest.mark.qsa_compress_groups_with_ratio
 @pytest.mark.parametrize(
     "scenario,dtype",
     _SCENARIO_CASES,
@@ -418,6 +413,7 @@ def test_qsa_compress_groups_with_ratio_benchmark_scenarios(scenario, dtype):
     check_scenario_accuracy(scenario, dtype)
 
 
+@pytest.mark.qsa_compress_groups_with_ratio
 @pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
 def test_qsa_compress_groups_with_ratio_empty():
     args = make_inputs(0, 0, 4, 16, torch.bfloat16, False, 0)
@@ -425,6 +421,7 @@ def test_qsa_compress_groups_with_ratio_empty():
         flaggems_vllm.qsa_compress_groups_with_ratio(*args)
 
 
+@pytest.mark.qsa_compress_groups_with_ratio
 @pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
 def test_qsa_compress_groups_with_ratio_unsupported_dtype():
     args = list(make_inputs(2, 2, 4, 16, torch.bfloat16, False, 0))
@@ -434,6 +431,7 @@ def test_qsa_compress_groups_with_ratio_unsupported_dtype():
         flaggems_vllm.qsa_compress_groups_with_ratio(*args)
 
 
+@pytest.mark.qsa_compress_groups_with_ratio
 @pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
 def test_qsa_compress_groups_with_ratio_invalid_ratio():
     args = list(make_inputs(2, 2, 4, 16, torch.bfloat16, False, 0))
@@ -442,6 +440,7 @@ def test_qsa_compress_groups_with_ratio_invalid_ratio():
         flaggems_vllm.qsa_compress_groups_with_ratio(*args)
 
 
+@pytest.mark.qsa_compress_groups_with_ratio
 @pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
 def test_qsa_compress_groups_with_ratio_invalid_positions_dtype():
     args = list(make_inputs(2, 2, 4, 16, torch.bfloat16, False, 0))
@@ -450,6 +449,7 @@ def test_qsa_compress_groups_with_ratio_invalid_positions_dtype():
         flaggems_vllm.qsa_compress_groups_with_ratio(*args)
 
 
+@pytest.mark.qsa_compress_groups_with_ratio
 @pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
 def test_qsa_compress_groups_with_ratio_invalid_query_starts():
     args = list(make_inputs(2, 2, 4, 16, torch.bfloat16, False, 0))
@@ -458,6 +458,7 @@ def test_qsa_compress_groups_with_ratio_invalid_query_starts():
         flaggems_vllm.qsa_compress_groups_with_ratio(*args)
 
 
+@pytest.mark.qsa_compress_groups_with_ratio
 @pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
 def test_qsa_compress_groups_with_ratio_invalid_state_cache():
     args = list(make_inputs(2, 2, 4, 16, torch.bfloat16, False, 0))

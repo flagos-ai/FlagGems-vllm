@@ -46,7 +46,6 @@ ple_prefill_short_conv_
 ple_short_conv_
 ple_state_gather
 ple_state_scatter_
-qsa_compress_groups_with_ratio
 qsa_compress_norm_mrope_store_groups
 qsa_mqa_paged
 qsa_store_cache_rows

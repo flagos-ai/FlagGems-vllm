@@ -60,6 +60,7 @@ class QsaCompressGroupsScenario:
 
 
 def _model_scenario(rows, num_requests, state_blocks=2587):
+    """Split ``rows`` evenly across ``num_requests`` with zero history."""
     base, extra = divmod(rows, num_requests)
     query_lens = tuple(
         base + (1 if index < extra else 0) for index in range(num_requests)
@@ -70,39 +71,6 @@ def _model_scenario(rows, num_requests, state_blocks=2587):
         history_lens=(0,) * num_requests,
         state_blocks=state_blocks,
     )
-
-
-# Qwen3.8-Flash-Next-FP8-p32768d1024 shapes as (rows, requests). Per-request
-# query/history lengths are not specified, so rows is split evenly across
-# requests and history is set to zero.
-_MODEL_SHAPES = (
-    (16384, 8),
-    (162, 64),
-    (16384, 6),
-    (16384, 7),
-    (208, 64),
-    (231, 64),
-    (16384, 1),
-    (16384, 2),
-    (16384, 3),
-    (16384, 4),
-    (16384, 62),
-    (16384, 69),
-    (16384, 101),
-    (16384, 131),
-    (16384, 159),
-    (16384, 187),
-    (16384, 216),
-    (16384, 250),
-    (3263, 256),
-    (85, 63),
-)
-
-MODEL_SCENARIOS = tuple(
-    _model_scenario(rows, num_requests) for rows, num_requests in _MODEL_SHAPES
-)
-
-SCENARIOS = MODEL_SCENARIOS
 
 
 def make_inputs(scenario, dtype, device, seed=20261119):
@@ -186,16 +154,13 @@ def make_inputs(scenario, dtype, device, seed=20261119):
 
 
 class QsaCompressGroupsWithRatioBenchmark(base.Benchmark):
-    def set_shapes(self, shape_file_path=None):
-        _ = shape_file_path
-        self.shapes = list(SCENARIOS)
-        self.shape_desc = (
-            "Qwen3.8 model shape trace plus vLLM baseline scenarios "
-            "(query_lens, history_lens, state_size, state_blocks, rope)"
-        )
+    # Fallback when a custom --shape_file omits this operator.
+    DEFAULT_SHAPES = [(16384, 8)]
+    DEFAULT_SHAPE_DESC = "rows, requests"
 
     def get_input_iter(self, dtype):
-        for scenario in self.shapes:
+        for rows, num_requests in self.shapes:
+            scenario = _model_scenario(rows, num_requests)
             yield make_inputs(scenario, dtype, self.device)
 
 

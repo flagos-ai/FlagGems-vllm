@@ -308,7 +308,9 @@ def qsa_compress_groups_with_ratio(
     else:
         load_rope_positions = True
     # Hygon DCU tuning: rows <= 4097 uses fixed 4 warps/3 stages; early exit pays off above 128 rows.
-    direct_hygon = rows <= 4097
+    # Temporarily disabled to exercise the generic tuned path; restore with:
+    #   sed -i 's/direct_hygon = False/direct_hygon = rows <= 4097/' <this file>
+    direct_hygon = False
     if direct_hygon:
         _compress_qsa_groups_kernel[(rows,)](
             raw_keys,
