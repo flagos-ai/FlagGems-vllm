@@ -40,7 +40,6 @@ paged_mqa_logits
 parallel_nsa
 parallel_nsa_compression
 permute_copy
-ple_gate_norm
 ple_gate_norm_
 ple_prefill_short_conv_
 ple_short_conv_

@@ -1044,3 +1044,16 @@ fused_mla_kv_concat:
     - [42, 128, 64, 0, 0]
     - [42, 128, 64, 1, 0]
   shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"
+
+ple_gate_norm:
+  shape_desc: tokens,branches,hidden
+  shapes:
+    - [64, 4, 2560]
+    - [128, 4, 2560]
+    - [512, 4, 2560]
+    - [1000, 4, 2560]
+    - [2048, 4, 2560]
+    - [4096, 4, 2560]
+    - [5000, 4, 2560]
+    - [8191, 4, 2560]
+    - [8192, 4, 2560]
