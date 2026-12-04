@@ -8,7 +8,7 @@ usage() {
     printf 'Usage: %s [all|mamba_mixer2|moe_permute|moe_unpermute|quantize_and_insert_k_cache] [log_file]\n' "$0"
     printf '%s\n' \
         'Defaults: all, LEVEL=comprehensive, MUSA_VISIBLE_DEVICES=0.' \
-        'Set PYTHON and BASE_DATA to override the interpreter and H100 baseline.' \
+        'Set PYTHON and BASE_DATA to override the interpreter and NVIDIA baseline.' \
         'Set MAMBA_VLLM_MUSA_PYTHON or VLLM_MUSA_PYTHON for the vLLM-MUSA 0.32 launchers.'
 }
 
@@ -195,7 +195,7 @@ run_operator() {
 
 run_all() {
     local result=0 op
-    printf 'Repository: %s\nLog: %s\nBenchmark level: %s\nH100 baseline: %s\n' \
+    printf 'Repository: %s\nLog: %s\nBenchmark level: %s\nNVIDIA baseline: %s\n' \
         "$repo_dir" "$log_file" "$level" "${base_data:-$repo_dir/benchmark/base_data/}"
     if [[ "$level" != core && "$level" != comprehensive ]]; then
         printf 'Invalid LEVEL: %s (expected core or comprehensive)\n' "$level"
