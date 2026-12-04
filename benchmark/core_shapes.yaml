@@ -1062,3 +1062,17 @@ fused_mla_kv_concat:
     - [42, 128, 64, 0, 0]
     - [42, 128, 64, 1, 0]
   shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"
+
+fused_deepseek_v4_kv_rope_insert:
+  shapes:
+    - [1, 1, 32]
+    - [2, 2, 32]
+    - [4, 4, 32]
+    - [8, 8, 32]
+    - [64, 64, 32]
+    - [100, 100, 32]
+    - [1027, 1024, 32]
+    - [2048, 2048, 32]
+    - [8192, 8192, 32]
+    - [16384, 16384, 32]
+  shape_desc: "num_tokens, num_tokens_insert, cache_block_size"

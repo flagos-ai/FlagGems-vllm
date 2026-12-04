@@ -943,6 +943,26 @@ ops:
   stages:
   - stable: '2.0'
   cpp: '4.0'
+- id: fused_deepseek_v4_kv_rope_insert
+  description: |
+    DeepSeekV4 KV-only GPT-J RoPE and paged cache insertion.
+    Triton implementation matching the native vLLM CUDA semantics.
+    Supports BF16, per-tensor FP8, packed V4 and MXFP8 cache interfaces.
+    Ascend backend uses software E4M3 encoding and a core-bound launch.
+    MetaX backend tunes multi-token tiles and uses Triton E4M3 conversion.
+    THead backend tunes multi-token tiles and encodes E4M3 bytes in Triton.
+    MThreads backend tunes multi-token tiles with native MUSA E4M3 conversion.
+    Hygon backend tunes wave64 token tiles and matches LightOp cosine-FMA RoPE.
+  for:
+    - torch.ops._C.fused_deepseek_v4_kv_rope_insert
+  labels:
+    - fused
+    - vLLM
+    - DeepSeekV4
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.5'
 - id: fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert
   description: Apply optional per-head RMSNorm and GPT-J RoPE to DeepSeek V4 queries
     and insert rotated KV rows into a paged BF16 full cache.
