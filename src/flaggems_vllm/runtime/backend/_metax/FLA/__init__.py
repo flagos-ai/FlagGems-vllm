@@ -3,6 +3,7 @@
 
 from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda import (
     chunk_kda,
+    chunk_kda_fwd,
     fused_kda_gate,
     fused_kda_gate_beta,
 )
@@ -18,6 +19,7 @@ from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_up
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd",
     "chunk_kda_with_fused_gate",
     "fused_kda_gate",
     "fused_kda_gate_beta",

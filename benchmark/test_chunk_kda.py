@@ -177,6 +177,47 @@ GEMS_ONLY = os.environ.get("FG_KDA_GEMS_ONLY", "").strip().lower() in (
 )
 
 
+def _baseline_guard(fn):
+    """Turn an unusable vLLM baseline into a skip instead of a failure.
+
+    A reference kernel that cannot even be compiled or launched on a device says
+    nothing about the FlagGems implementation: MetaX C550, for example, rejects
+    the ``maca.shfl.sync`` op emitted by vLLM's own
+    ``chunk_kda_fwd_kernel_intra_sub_chunk`` with
+    ``Internal Triton mlir opt error: custom op 'maca.shfl.sync' is unknown``.
+
+    ``FG_KDA_GEMS_ONLY=1`` drops the reference entirely so the FlagGems latency
+    is still recorded on devices whose vLLM baseline cannot run at all.
+    """
+
+    if GEMS_ONLY:
+        return None
+
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (RuntimeError, torch.AcceleratorError) as exc:
+            pytest.skip(
+                f"vLLM baseline unusable on this device: {type(exc).__name__}: {exc}"
+            )
+
+    return wrapper
+
+
+def _chunk_inputs(shape, dtype, device):
+    b, t, h, k, v = shape
+    q = torch.randn(b, t, h, k, device=device, dtype=dtype) * 0.04
+    kk = torch.randn(b, t, h, k, device=device, dtype=dtype) * 0.04
+    vv = torch.randn(b, t, h, v, device=device, dtype=dtype) * 0.3
+    g = -torch.rand(b, t, h, k, device=device, dtype=torch.float32) * 0.2
+    beta = torch.rand(b, t, h, device=device, dtype=dtype)
+    return q, kk, vv, g, beta
+
+
+def _scale(shape):
+    return shape[3] ** -0.5
+
+
 # Rows whose vLLM baseline faults (rather than raising) on a given vendor.  A
 # fault takes the whole device context with it, so these cannot be skipped per
 # row at run time; declare them here instead.  Measured on MetaX C550: the two
@@ -239,6 +280,17 @@ class _KdaBenchmark(base.Benchmark):
         return kept
 
 
+class _ForwardBenchmark(_KdaBenchmark):
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            q, k, v, g, beta = _chunk_inputs(shape, dtype, self.device)
+            b, _, h = q.shape[0], q.shape[1], q.shape[2]
+            kk, vv = shape[3], shape[4]
+            h0 = torch.zeros(b, h, kk, vv, device=self.device, dtype=torch.float32)
+            scale = _scale(shape)
+            yield q, k, v, g, beta, scale, h0
+
+
 class _GateBenchmark(_KdaBenchmark):
     def set_shapes(self, shape_file_path=None):
         # The gate kernel is elementwise over B*T*H*K; use the token count that
@@ -253,6 +305,25 @@ class _GateBenchmark(_KdaBenchmark):
             raw_beta = torch.randn(b, t, h, device=self.device).to(dtype)
             a_log = torch.log(torch.rand(h, device=self.device) * 15.0 + 1.0)
             yield g4, raw_beta, a_log
+
+
+@pytest.mark.chunk_kda
+def test_chunk_kda_fwd():
+    kda = _vllm_kda()
+
+    def _official(q, k, v, g, beta, scale, h0):
+        return kda.chunk_kda_fwd(q, k, v, g, beta, scale, h0, False)
+
+    def _gems(q, k, v, g, beta, scale, h0):
+        return gems.chunk_kda_fwd(q, k, v, g, beta, scale, h0, False)
+
+    bench = _ForwardBenchmark(
+        op_name="chunk_kda_fwd",
+        torch_op=_baseline_guard(_official),
+        gems_op=_gems,
+        dtypes=[torch.float16, torch.bfloat16],
+    )
+    bench.run()
 
 
 @pytest.mark.chunk_kda
