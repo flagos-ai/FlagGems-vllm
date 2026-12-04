@@ -66,7 +66,13 @@ def pytest_ignore_collect(collection_path, config):
     return None
 
 
-def pytest_addoption(pluginmanager):
+def pytest_addoption(parser, pluginmanager):
+    parser.addoption(
+        "--repro-ascend-report",
+        default=None,
+        help="JSON report for same-process Ascend TensorView/fallback reproduction",
+    )
+
     # External optest runners pass -vs. Use fd capture before child conftests
     # import vendor libraries, including those that bypass Python's streams.
     capture = pluginmanager.get_plugin("capturemanager")
@@ -226,14 +232,6 @@ if (
 
 def pytest_unconfigure(config):
     _cleanup_tle()
-
-
-def pytest_addoption(parser):
-    parser.addoption(
-        "--repro-ascend-report",
-        default=None,
-        help="JSON report for same-process Ascend TensorView/fallback reproduction",
-    )
 
 
 def pytest_sessionfinish(session, exitstatus):
