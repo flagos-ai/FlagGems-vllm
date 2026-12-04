@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import random
 import time
 from typing import Optional
@@ -235,3 +236,161 @@ def test_apply_rotary_pos_emb_inplace_matches_reference(rotary_interleaved, dtyp
     )
     utils.gems_assert_close(q_out, q_ref.squeeze(0).to(dtype), dtype)
     utils.gems_assert_close(k_out, k_ref.squeeze(0).to(dtype), dtype)
+
+
+# --- Ascend TensorView: 507035 regression -----------------------------------
+# A tl.device_assert inside the Ascend TensorView RoPE kernel makes the device
+# raise 507035 "vector core execution is abnormal" on CANN 9.1.0 + triton 3.5.1
+# (FlagTree ascend), aborting the process with SIGABRT. The asserted condition
+# is not violated -- keeping only the tautological `min(pos) >= 0` still aborts
+# -- so the asserts were removed; `safe_pos` in the kernel already makes
+# out-of-range ids harmless. Details and a self-contained reproducer:
+# /data/jianheng/new/log/20261201_applyRotaryPosEmb_deviceAssert507035.log
+
+
+def _ascend_tv_rope_source():
+    """Source of the Ascend TensorView RoPE module, read without importing it."""
+    import pathlib
+
+    path = (
+        pathlib.Path(flaggems_vllm.__file__).parent
+        / "runtime"
+        / "backend"
+        / "_ascend"
+        / "ops"
+        / "rotary_embedding.py"
+    )
+    if not path.is_file():
+        pytest.skip(f"{path} is not present")
+    return path, path.read_text()
+
+
+@pytest.mark.apply_rotary_pos_emb
+def test_apply_rotary_pos_emb__ascend_tv_kernel_carries_no_device_assert():
+    """Guard the 507035 workaround. Pure AST check, so it runs on any platform."""
+    import ast
+
+    path, text = _ascend_tv_rope_source()
+    tree = ast.parse(text)
+
+    kernels = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_rotary_tv_kernel"
+    ]
+    assert kernels, f"_rotary_tv_kernel not found in {path}"
+    asserts = [
+        node
+        for kernel in kernels
+        for node in ast.walk(kernel)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "device_assert"
+    ]
+    assert not asserts, (
+        "_rotary_tv_kernel must not carry tl.device_assert: on CANN 9.1.0 it "
+        "triggers device error 507035 even for a tautological condition. "
+        "See the log referenced above before reinstating it."
+    )
+
+    # The launch must not re-enable asserts via debug=True either.
+    launches = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Subscript)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "_rotary_tv_kernel"
+    ]
+    assert launches, f"no _rotary_tv_kernel launch found in {path}"
+    for launch in launches:
+        debug = [kw for kw in launch.keywords if kw.arg == "debug"]
+        assert not debug, (
+            "_rotary_tv_kernel must not be launched with debug=True: it "
+            "re-enables the device asserts that trigger 507035."
+        )
+
+
+@pytest.mark.apply_rotary_pos_emb
+def test_apply_rotary_pos_emb__ascend_tv_mixed_dtype_sequence():
+    """Exercise the launch sequence that used to abort with 507035.
+
+    The fault needed three things together: device asserts in the kernel, a
+    run of fp16 cases followed by fp32, and sizeable device allocations in
+    between (the reference computation). A single case, or one config repeated,
+    never reproduced it. This walks a reduced version of that sequence and
+    checks the TensorView path is really taken and numerically correct.
+    """
+    if flaggems_vllm.runtime.device.vendor_name != "ascend":
+        pytest.skip("requires the Ascend backend")
+    try:
+        backend = importlib.import_module(
+            "flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding"
+        )
+        tv = importlib.import_module("flaggems_vllm.runtime.backend._ascend.tensorview")
+    except ImportError:
+        pytest.skip("Ascend TensorView modules are unavailable")
+    if not tv.HAS_TENSORVIEW:
+        pytest.skip("requires Ascend TensorView")
+    if not getattr(torch, "npu", None) or not torch.npu.is_available():
+        pytest.skip("requires an available NPU")
+    if not tv.tensorview_available():
+        pytest.skip("TensorView was disabled by an earlier compilation failure")
+
+    device = flaggems_vllm.device
+    taken = []
+    original = backend._tensorview
+
+    def record(*args, **kwargs):
+        taken.append(True)
+        return original(*args, **kwargs)
+
+    backend._tensorview = record
+    try:
+        # fp16 first, then fp32: the abort always landed on the first fp32
+        # launch after the fp16 ones.
+        for dtype in (torch.float16, torch.float32):
+            for head_dim, q_heads, k_heads in ((64, 8, 1), (128, 8, 8)):
+                max_seq_len, batch_size, seq_len = 512, 4, 111
+                q = torch.randn(
+                    (batch_size, seq_len, q_heads, head_dim),
+                    dtype=dtype,
+                    device=device,
+                )
+                k = torch.randn(
+                    (batch_size, seq_len, k_heads, head_dim),
+                    dtype=dtype,
+                    device=device,
+                )
+                position_ids = torch.randint(
+                    0, max_seq_len, (batch_size, seq_len), device=device
+                )
+                cos, sin = _get_rope_cos_sin(
+                    max_seq_len, head_dim, dtype, device=device
+                )
+
+                # Reference on device, as the parametrized test does: this is
+                # the allocation churn the fault needed.
+                q_ref, k_ref = _torch_apply_rotary_pos_emb(
+                    q=utils.to_reference(q, True),
+                    k=utils.to_reference(k, True),
+                    cos=utils.to_reference(cos, True),
+                    sin=utils.to_reference(sin, True),
+                    position_ids=utils.to_reference(position_ids),
+                    rotary_interleaved=False,
+                )
+                q_out, k_out = flaggems_vllm.apply_rotary_pos_emb(
+                    q=q,
+                    k=k,
+                    cos=cos,
+                    sin=sin,
+                    position_ids=position_ids,
+                    rotary_interleaved=False,
+                )
+                torch.npu.synchronize()
+                utils.gems_assert_close(q_out, q_ref, dtype)
+                utils.gems_assert_close(k_out, k_ref, dtype)
+    finally:
+        backend._tensorview = original
+
+    assert taken, "the TensorView path was never taken; the sequence proves nothing"

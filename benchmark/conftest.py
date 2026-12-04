@@ -112,6 +112,9 @@ class BenchConfig:
 
 H100_DATA_DIR = Path(__file__).resolve().parent / "base_data"
 H100_OPERATORS = (
+    "fused_mla_kv_concat",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
     "mamba_mixer2",
     "moe_permute",
     "moe_unpermute",
@@ -368,7 +371,7 @@ def pytest_addoption(parser):
         default=0,
         help=(
             "Enable multi-GPU parallel benchmark execution across shapes. "
-            "Example: --parallel 8 means using GPU 0~7 in parallel. "
+            "Example: --parallel 8 uses the first eight visible GPUs. "
             "Default 0 means serial execution."
         ),
     )
