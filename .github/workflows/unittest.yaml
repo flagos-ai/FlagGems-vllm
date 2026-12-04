@@ -104,6 +104,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve pull request check range
+        id: pr-range
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash tools/resolve-ci-pr-range.sh
+
       - name: create selector python environment
         shell: bash
         run: |
@@ -120,11 +128,13 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
+          set -euo pipefail
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            git diff --name-only -z "${PR_BASE_SHA}" "${GITHUB_SHA}" > changed_files.bin
+            git diff --name-only -z "${PR_TARGET_BASE}...${PR_HEAD_SHA}" > changed_files.bin
           elif [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
             git diff --name-only -z "${BEFORE_SHA}" "${GITHUB_SHA}" > changed_files.bin
           else
@@ -381,13 +391,14 @@ jobs:
         continue-on-error: true
         env:
           INSTALL_WITH_SETUP_SH: ${{ matrix.install_with_setup_sh }}
+          COMPILER: triton
         run: |
           set -euo pipefail
           python3 --version
           if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
             # The image has no flag-gems. --no-venv keeps its torch, Triton
             # and vLLM and only adds flag-gems, this repository and the test
-            # dependencies.
+            # dependencies. COMPILER=triton prevents flagtree upgrade.
             bash tools/setup.sh --no-venv "${BACKEND}"
           else
             # The image already ships a vendor-patched torch/triton/vLLM stack

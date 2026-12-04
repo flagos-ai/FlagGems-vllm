@@ -10,9 +10,31 @@
   },
   "backends": {
     "ascend-cann900": {
-      "auto_select": false
+      "tests_allow": [
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py"
+      ],
+      "benchmarks_enabled": true,
+      "benchmarks_allow": [
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py"
+      ]
     },
-    "hygon": {},
+    "hygon": {
+      "tests_allow": [
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py"
+      ],
+      "benchmarks_enabled": true,
+      "benchmarks_allow": [
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py"
+      ]
+    },
     "iluvatar": {
       "tests_allow": [
         "tests/test_mul.py"
@@ -21,7 +43,21 @@
     "metax-maca3720": {
       "auto_select": true
     },
-    "metax-maca3810": {},
+    "metax-maca3810": {
+      "tests_allow": [
+        "tests/test_cooperative_topk.py",
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py"
+      ],
+      "benchmarks_enabled": true,
+      "benchmarks_allow": [
+        "benchmark/test_cooperative_topk.py",
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py"
+      ]
+    },
     "mthreads-musa520": {
       "tests_allow": [
         "tests/test_fused_inv_rope_fp8_quant.py",
@@ -30,7 +66,10 @@
         "tests/test_silu_and_mul.py",
         "tests/test_silu_and_mul_with_clamp.py",
         "tests/test_swiglu.py",
-        "tests/test_reglu.py"
+        "tests/test_reglu.py",
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py"
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
@@ -39,13 +78,30 @@
         "benchmark/test_silu_and_mul.py",
         "benchmark/test_silu_and_mul_with_clamp.py",
         "benchmark/test_swiglu.py",
-        "benchmark/test_reglu.py"
+        "benchmark/test_reglu.py",
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py"
       ]
     },
     "nvidia-cuda133": {
       "allow_all_tests": true,
       "benchmarks_enabled": true,
       "allow_all_benchmarks": true
+    },
+    "thead": {
+      "tests_allow": [
+        "tests/test_megapreattention.py",
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py"
+      ],
+      "benchmarks_enabled": true,
+      "benchmarks_allow": [
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py"
+      ]
     },
     "tsingmicro": {
       "auto_select": true

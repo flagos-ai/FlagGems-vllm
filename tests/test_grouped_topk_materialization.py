@@ -19,6 +19,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize(
     "pattern", ["random", "ties", "boundary", "nan", "infinity", "few_finite"]
 )
+@pytest.mark.grouped_topk
 def test_materialized_sigmoid_exact(m, dtype, pattern):
     torch.manual_seed(7341 + m)
     scores = torch.randn(m, 896, device="cuda", dtype=dtype)
@@ -41,6 +42,7 @@ def test_materialized_sigmoid_exact(m, dtype, pattern):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("m", [7, 64])
+@pytest.mark.grouped_topk
 def test_materialized_sigmoid_mixed_stride_graph(m, dtype):
     scores = torch.randn(m, 912, device="cuda", dtype=dtype)[:, :896]
     bias = torch.randn(896, device="cuda", dtype=torch.float32)
@@ -58,6 +60,7 @@ def test_materialized_sigmoid_mixed_stride_graph(m, dtype):
 
 
 @pytest.mark.parametrize("m,e", [(0, 896), (4097, 896), (8, 256)])
+@pytest.mark.grouped_topk
 def test_materialized_sigmoid_rejects_unqualified_shape(m, e):
     scores = torch.zeros(m, e, device="cuda")
     bias = torch.zeros(e, device="cuda")
@@ -65,6 +68,7 @@ def test_materialized_sigmoid_rejects_unqualified_shape(m, e):
         candidate(scores, bias)
 
 
+@pytest.mark.grouped_topk
 def test_materialized_sigmoid_rejects_unknown_mode():
     with pytest.raises(ValueError, match="Unknown sigmoid"):
         grouped_topk(
@@ -78,3 +82,41 @@ def test_materialized_sigmoid_rejects_unknown_mode():
             1,
             sigmoid_mode="unknown",
         )
+
+
+@pytest.mark.grouped_topk
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_materialized_padding_graph(dtype):
+    scores = torch.randn(7, 912, device="cuda", dtype=dtype)[:, :896]
+    bias = torch.randn(896, device="cuda", dtype=torch.float32)
+    mask = torch.zeros(7, device="cuda", dtype=torch.bool)
+    candidate(scores, bias, mask)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = candidate(scores, bias, mask)
+    for flags in (
+        [False] * 7,
+        [True, False, True, False, False, True, True],
+        [True] * 7,
+    ):
+        mask.copy_(torch.tensor(flags, device=mask.device))
+        scores.normal_()
+        vals, ids = reference(scores, bias)
+        scores.masked_fill_(mask[:, None], float("nan"))
+        graph.replay()
+        assert_exact(
+            out,
+            (vals.masked_fill(mask[:, None], 0), ids.masked_fill(mask[:, None], -1)),
+        )
+
+
+@pytest.mark.grouped_topk
+def test_materialized_padding_validation():
+    scores = torch.zeros(3, 896, device="cuda")
+    bias = torch.zeros(896, device="cuda")
+    for mask in (
+        torch.zeros(3, device="cuda"),
+        torch.zeros(6, dtype=torch.bool, device="cuda")[::2],
+    ):
+        with pytest.raises(ValueError, match="contiguous bool"):
+            candidate(scores, bias, mask)

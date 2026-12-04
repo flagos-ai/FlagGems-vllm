@@ -386,9 +386,6 @@ pad_indexer_heads:
   - META: {BLOCK: 256}
     num_warps: 4
     num_stages: 1
-  - META: {BLOCK: 1024}
-    num_warps: 4
-    num_stages: 1
 
 kda_kkt_diag:
   - META: {}
@@ -403,23 +400,10 @@ fused_recurrent_kda:
     num_stages: 1
 
 chunk_kda_fwd_intra_token_parallel:
-  - gen: true
-    param_map:
-      META:
-        BH: head_tiles
-      num_warps: warps
-      num_stages: stages
-    head_tiles:
-      - 1
-      - 2
-      - 4
-    warps:
-      - 4
-      - 8
-    stages:
-      - 1
+  # Eight heads fit the packed core workload in a single physical launch.
   - META:
       BH: 8
+      enable_auto_blockify: false
     num_warps: 4
     num_stages: 1
 
@@ -505,7 +489,7 @@ cooperative_topk_ascend_finish_sorted:
 gumbel_sample:
   # Offline no-cache/no-bias FP32 tile; other paths retain the shared 1024 tile.
   - META:
-      BLOCK_SIZE: 4096
+      BLOCK_SIZE: 2048
     num_warps: 4
     num_stages: 1
 
@@ -515,3 +499,144 @@ gumbel_sample_streaming_row:
       TILE_SIZE: 4096
     num_warps: 4
     num_stages: 1
+
+lora_expand_wide_gemv:
+  - META: {BLOCK_M: 1, BLOCK_N: 512}
+    num_warps: 4
+    num_stages: 1
+build_flashinfer_mixed_sparse_indices_persistent_1m:
+  - META: {BLOCK_M: 4, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_swa:
+  - META: {BLOCK_M: 16, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_large_prefill:
+  - META: {BLOCK_M: 8, BLOCK_K: 512}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_mixed_prefill:
+  - META: {BLOCK_M: 16, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_persistent_default:
+  - META: {BLOCK_M: 8, BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_fallback_1d:
+  - META: {TOPK_BLOCK_SIZE: 256}
+    num_warps: 1
+    num_stages: 1
+
+build_flashinfer_mixed_sparse_indices_fallback_2d:
+  - META: {BLOCK_K: 256}
+    num_warps: 1
+    num_stages: 1
+
+mamba2_conv:
+  - META: {BLOCK_T: 16, BLOCK_D: 128}
+    num_stages: 1
+
+mamba2_conv_cache_update:
+  - META: {BLOCK_D: 64}
+    num_stages: 1
+
+mamba2_conv_update:
+  - META: {BLOCK_D: 128}
+    num_stages: 1
+
+mamba2_decode:
+  - META: {BLOCK_P: 16}
+    num_stages: 1
+
+mamba2_decode_reduce:
+  - META: {BLOCK: 32, BLOCK_SPLITS: 32}
+    num_stages: 1
+
+mamba2_bmm_chunk_fwd:
+  - META: {BLOCK_SIZE_M: 64, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 32}
+    num_stages: 1
+
+mamba2_chunk_cumsum_fwd:
+  - META: {BLOCK_SIZE_H: 1}
+    num_stages: 1
+
+mamba2_chunk_state_fwd:
+  - META: {BLOCK_SIZE_M: 64, BLOCK_SIZE_N: 64, BLOCK_SIZE_K: 32}
+    num_stages: 1
+
+mamba2_state_passing_fwd:
+  - META: {BLOCK_SIZE: 512}
+    num_stages: 1
+
+mamba2_tiled_chunk_scan:
+  - META: {BLOCK_T: 32, BLOCK_P: 64, BLOCK_N: 32, BLOCK_K: 32}
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_tiny:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_mid:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_sigmoid_gating_delta_rule_update_wide:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_tiny:
+  - META: {BV: 32}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_mid:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_fwd_wide:
+  - META: {BV: 128}
+    num_warps: 1
+    num_stages: 1
+
+# FlagGems-vllm KDA (merged from the fg_kda implementation).  These backends
+# keep the portable Triton path, so the space only needs to cover the cells the
+# plain kernels can actually use: a 32-wide value tile and a pipelining depth
+# the 64 KB shared-memory budget fits.  Anything wider is dropped by the
+# backend's own safety filter before it reaches the autotuner.
+chunk_kda_intra:
+  - gen: true
+    param_map:
+      META:
+        BK: bk
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bk: [32, 64]
+    bv: [32]
+    warps: [2, 4]
+    stages: [2]
+
+chunk_kda_ho:
+  - gen: true
+    param_map:
+      META:
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    # BV=16 splits a 64-wide V into four tiles of two warps per pass and costs
+    # 3.8x on the state/output stage at K=V=64 (16.24 ms against 4.27 ms for
+    # BV=64).  Keep the wide tiles available and let the autotuner pick.
+    bv: [16, 32, 64]
+    warps: [2, 4]
+    stages: [2, 3]
