@@ -1903,7 +1903,7 @@ def _p1020_fp8_megamoe(
     TILE_GATHER: tl.constexpr = False,
     W1_MM16: tl.constexpr = False,
 ):
-    DISPATCH: tl.constexpr = 32 if TILE_GATHER else 4
+    DISPATCH: tl.constexpr = 16 if TILE_GATHER else 4
     tl.static_assert(RING_SLOTS >= DISPATCH and RING_SLOTS % DISPATCH == 0)
     tl.static_assert(
         NCTA == (256 if TILE_GATHER else 64) and WORLD == 8 and M == M2 and SHORT
