@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import HAS_TLE
 
 from .accuracy_utils import gems_assert_close, to_reference
 
@@ -35,8 +34,21 @@ except ImportError:
     VLLM_AVAILABLE = False
 
 OUTPUT_ATOL = 2e-3
+IS_HCU = flaggems_vllm.vendor_name == "hygon"
+if IS_HCU:
+    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+        HAS_TLE,
+        TLE_DISABLED_REASON,
+    )
+else:
+    from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import HAS_TLE
+
+    TLE_DISABLED_REASON = "Requires Hopper GPU with FlagTree TLE"
+
 SUPPORTED = (
-    HAS_TLE and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+    torch.cuda.is_available()
+    and HAS_TLE
+    and (IS_HCU or torch.cuda.get_device_capability()[0] == 9)
 )
 
 
@@ -53,6 +65,46 @@ def quantize_dense_fp8(x, *, dequantize=True, power_of_two=False):
     else:
         native = None
     return nope, rope, scale, native
+
+
+def _quantize_dense_int8_chunk(x, *, dequantize=True):
+    scale = x[..., :512].float().abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127.0
+    scale = torch.exp2(torch.ceil(torch.log2(scale)))
+    nope = (x[..., :512].float() / scale).round().to(torch.int8)
+    rope = (x[..., 512:].float() / scale).to(torch.bfloat16)
+    if dequantize:
+        native = (torch.cat((nope.float(), rope.float()), -1) * scale).to(
+            torch.bfloat16
+        )
+    else:
+        native = None
+    return nope, rope, scale, native
+
+
+def quantize_dense_int8(x, *, dequantize=True):
+    """Per-row INT8 quantization using power-of-two scales for exp2 requant."""
+    # Chunk >512 MiB caches to bound peak memory and avoid 32-bit gather limits.
+    if x.nbytes <= (512 << 20):
+        return _quantize_dense_int8_chunk(x, dequantize=dequantize)
+    chunks = x.split(1024)
+    first = _quantize_dense_int8_chunk(chunks[0], dequantize=dequantize)
+    result = tuple(
+        None if tensor is None else tensor.new_empty((len(x), *tensor.shape[1:]))
+        for tensor in first
+    )
+    for index, chunk in enumerate(chunks):
+        pieces = (
+            first
+            if index == 0
+            else _quantize_dense_int8_chunk(chunk, dequantize=dequantize)
+        )
+        for dest, data in zip(result, pieces):
+            if dest is not None:
+                dest.narrow(0, index * 1024, len(chunk)).copy_(data)
+    return result
+
+
+quantize_dense = quantize_dense_int8 if IS_HCU else quantize_dense_fp8
 
 
 def torch_reference(
@@ -97,7 +149,7 @@ def vllm_reference(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs)
     )
 
 
-def assert_dense_fp8_close(actual, reference):
+def assert_dense_w8a8_close(actual, reference):
     reference = tuple(to_reference(tensor) for tensor in reference)
     if reference[0].device.type == "cpu":
         actual = tuple(tensor.cpu() for tensor in actual)
@@ -107,11 +159,18 @@ def assert_dense_fp8_close(actual, reference):
     gems_assert_close(actual[1], reference[1], torch.float32, atol=2e-4)
 
 
-REFERENCES = (torch_reference, vllm_reference) if VLLM_AVAILABLE else (torch_reference,)
+# vLLM's baseline is the NVIDIA FP8 kernel; on Hygon use the torch reference.
+REFERENCES = (
+    (torch_reference, vllm_reference)
+    if VLLM_AVAILABLE and not IS_HCU
+    else (torch_reference,)
+)
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
-@pytest.mark.skipif(not SUPPORTED, reason="FP8 MLA requires NVIDIA Hopper and TLE")
+@pytest.mark.skipif(
+    not SUPPORTED, reason=f"W8A8 MLA unsupported: {TLE_DISABLED_REASON}"
+)
 @pytest.mark.parametrize("reference", REFERENCES)
 @pytest.mark.parametrize(
     "batch,seqlen,varlen",
@@ -154,8 +213,9 @@ def test_dense_decode(reference, seq_q, h_q, batch, seqlen, varlen):
     else:
         pass
     lengths = torch.tensor(host_lengths, dtype=torch.int32, device=flaggems_vllm.device)
-    q_nope, q_rope, q_scale, native_q = quantize_dense_fp8(q)
-    k_nope, k_rope, k_scale, native_cache = quantize_dense_fp8(cache)
+    quantize_dense = quantize_dense_int8 if IS_HCU else quantize_dense_fp8
+    q_nope, q_rope, q_scale, native_q = quantize_dense(q)
+    k_nope, k_rope, k_scale, native_cache = quantize_dense(cache)
     actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
         q_nope,
         q_rope,
@@ -171,4 +231,4 @@ def test_dense_decode(reference, seq_q, h_q, batch, seqlen, varlen):
     expected = reference(
         native_q, native_cache, table, lengths, head_dim_v, causal=True
     )
-    assert_dense_fp8_close(actual, expected)
+    assert_dense_w8a8_close(actual, expected)
