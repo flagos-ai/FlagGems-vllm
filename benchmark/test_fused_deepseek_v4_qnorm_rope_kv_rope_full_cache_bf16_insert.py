@@ -3,6 +3,7 @@
 """In-place BF16 Q and cache benchmark with untimed per-call state restoration."""
 
 import math
+import re
 import statistics
 import time
 from pathlib import Path
@@ -16,7 +17,6 @@ from baseline import fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert
 from benchmark import conftest as report
 from benchmark.base import Benchmark
 from benchmark.consts import BenchLevel, BenchMode, lookup_scaling_factor
-from benchmark.gumbel_baseline import canonical_chip
 from flaggems_vllm.runtime import torch_device_fn
 from tests.test_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (
     assert_cache,
@@ -26,6 +26,15 @@ from tests.test_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert impo
 # Benchmark.run requests this slot for each row, including rows with no native.
 _NATIVE_SLOT = object()
 _NATIVE_API = f"torch.ops._C.{work.OP_NAME}"
+
+
+def canonical_chip(name):
+    """Normalize spelling, preserving capacity, interface and model suffixes."""
+    if not isinstance(name, str):
+        return ""
+    name = name.lower().strip()
+    name = re.sub(r"^(?:nvidia|huawei|metax|iluvatar|moore\s+threads|ppu)\s+", "", name)
+    return re.sub(r"[\s_-]+", "", name)
 
 
 def _positive(value):

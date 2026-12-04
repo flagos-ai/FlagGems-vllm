@@ -2,23 +2,29 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """Cumulative vLLM feature benchmarks; raw calls use the same no-Graph timer."""
 
+import ast
+import builtins
 import inspect
 import json
 import math
 import os
 import re
+import sys
 from functools import lru_cache
+from importlib import import_module
+from importlib.metadata import version as installed_version
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from uuid import uuid4
 
 import pytest
 import torch
 import triton
 
 import flaggems_vllm
-from baseline import gumbel_sample as provider
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import base, conftest
-from .gumbel_baseline import normalize_case
 
 pytestmark = pytest.mark.gumbel_sample
 _DETAIL = None
@@ -40,12 +46,315 @@ VERSION_CASES = (
 )
 
 
+TIMING_PROTOCOL = "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+SHAPES = (
+    (1, 127),
+    (1, 1024),
+    (4, 4097),
+    (16, 32000),
+    (64, 32768),
+    (1, 128256),
+    (16, 128256),
+    (128, 151936),
+)
+
+
+SEED = 0x123456789ABCDEF
+
+
+def load_reference():
+    reason = os.environ.get("GUMBEL_BENCH_DISABLE_NATIVE")
+    if reason:
+        raise RuntimeError(f"vLLM reference disabled: {reason}")
+    checkout = os.environ.get("GUMBEL_NATIVE_SOURCE_ROOT")
+    if checkout:
+        # The installed wheel's version does not describe a separate checkout.
+        return _from_checkout(Path(checkout).resolve()), None
+
+    module = import_module("vllm.v1.worker.gpu.sample.gumbel")
+    return _sampler(module), installed_version("vllm")
+
+
+def _sampler(module):
+    op = module.gumbel_sample
+    if getattr(op, "__globals__", None) is not vars(module):
+        raise ValueError(
+            "vLLM sampler was replaced; cannot time it as an independent reference"
+        )
+    return op
+
+
+def _module(path):
+    module = ModuleType(f"_gumbel_benchmark_{path.stem}_{uuid4().hex}")
+    module.__file__ = str(path)
+    # Triton looks up the defining module and the original source when compiling.
+    sys.modules[module.__name__] = module
+    return module
+
+
+@lru_cache(maxsize=None)
+def _from_checkout(root):
+    """Allow the existing source-only override without replacing installed vLLM."""
+    import triton
+    import triton.language as tl
+
+    gpu = root / "vllm/v1/worker/gpu"
+    path = gpu / "sample/gumbel.py"
+    source = path.read_bytes()
+
+    def source_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "vllm.triton_utils" and set(fromlist) == {"tl", "triton"}:
+            return SimpleNamespace(tl=tl, triton=triton)
+        if name == "vllm.v1.worker.gpu.spec_decode.draft_logits":
+            # This file also imports the distributed model runner. The sampler
+            # only needs this one JIT helper, including its original decorator.
+            helper_path = gpu / "spec_decode/draft_logits.py"
+            tree = ast.parse(helper_path.read_bytes(), filename=str(helper_path))
+            nodes = [
+                n
+                for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == "draft_logits_row"
+            ]
+            if len(nodes) != 1 or tuple(fromlist) != ("draft_logits_row",):
+                raise ImportError(f"Unsupported sampler dependency in {helper_path}")
+            helper = _module(helper_path)
+            helper.__dict__.update(triton=triton, tl=tl)
+            exec(
+                compile(
+                    ast.Module(body=nodes, type_ignores=[]), str(helper_path), "exec"
+                ),
+                helper.__dict__,
+            )
+            return helper
+        return builtins.__import__(name, globals, locals, fromlist, level)
+
+    sampler = _module(path)
+    sampler.__dict__["__builtins__"] = {**vars(builtins), "__import__": source_import}
+    exec(compile(source, str(path), "exec"), sampler.__dict__)
+    return _sampler(sampler)
+
+
+def grid():
+    return [
+        {"shape": [n, v], "temperature": temperature}
+        for n, v in SHAPES
+        for temperature in (0.0, 0.8)
+    ]
+
+
+def _case(binding, dtype=torch.float32):
+    shape = tuple(binding["shape"])
+    temperature = binding["temperature"]
+    if shape not in SHAPES or temperature not in (0.0, 0.8):
+        raise ValueError(f"outside frozen gumbel performance grid: {binding}")
+    if dtype != torch.float32:
+        raise ValueError("gumbel native performance coverage is FP32 only")
+    return shape[0], shape[1], temperature
+
+
+def key_shape(binding):
+    n, v, temperature = _case(binding)
+    key = f"n{n}_v{v}_t{'0' if temperature == 0 else '08'}"
+    return key + ("_" + binding["feature"] if binding.get("feature") else "")
+
+
+def _build_inputs(binding, dtype, device):
+    """Build seven candidate arguments; never execute a reference implicitly."""
+    n, v, temperature = _case(binding, dtype)
+    feature = binding.get("feature")
+    cpu_logits = ((torch.arange(v, device="cpu") * 37) % 101).float() / 10
+    logits = cpu_logits.to(device).expand(n, v)
+    requests = n if feature == "cache_source_col0" else 1
+    mapping = (
+        torch.arange(n, dtype=torch.int32, device=device)
+        if requests == n
+        else torch.zeros(n, dtype=torch.int32, device=device)
+    )
+    args = (
+        logits,
+        mapping,
+        torch.full((requests,), temperature, dtype=torch.float32, device=device),
+        torch.full((requests,), SEED, dtype=torch.int64, device=device),
+        torch.arange(n, dtype=torch.int64, device=device),
+        True,
+        feature == "draft",
+    )
+    kwargs = {}
+    if feature == "cache_source_col0":
+        source = ((torch.arange(n * v) * 17) % 31 - 15).float().reshape(n, v)
+        kwargs = {
+            "logits_cache": torch.full((n, 2, v + 3), -77, dtype=dtype, device=device),
+            "logits_cache_col": torch.tensor(0, dtype=torch.int32, device=device),
+            "logits_cache_source": source.to(device),
+        }
+    elif feature == "bias":
+        bias = ((torch.arange(n * v) * 7) % 13).float().reshape(n, v) / 10
+        kwargs["bias"] = bias.to(device)
+    elif feature not in (None, "draft"):
+        raise ValueError(f"unknown gumbel feature: {feature}")
+    return args, kwargs
+
+
+def _reference_murmur3(seed, position, offsets, domain=0):
+    """Vectorized unsigned integer oracle, independent of any Triton helper."""
+    import numpy as np
+
+    mask = np.uint64(0xFFFFFFFF)
+    h = np.full(np.shape(offsets), domain, dtype=np.uint64)
+    seed = int(seed) & ((1 << 64) - 1)
+    for word in (seed & 0xFFFFFFFF, seed >> 32, int(position) & 0xFFFFFFFF, offsets):
+        k = np.asarray(word, dtype=np.uint64)
+        k = (k * np.uint64(0xCC9E2D51)) & mask
+        k = ((k << np.uint64(15)) | (k >> np.uint64(17))) & mask
+        h ^= (k * np.uint64(0x1B873593)) & mask
+        h = ((h << np.uint64(13)) | (h >> np.uint64(19))) & mask
+        h = (h * np.uint64(5) + np.uint64(0xE6546B64)) & mask
+    h ^= np.uint64(16)
+    h ^= h >> np.uint64(16)
+    h = (h * np.uint64(0x85EBCA6B)) & mask
+    h ^= h >> np.uint64(13)
+    h = (h * np.uint64(0xC2B2AE35)) & mask
+    return (h ^ (h >> np.uint64(16))).astype(np.uint32)
+
+
+@lru_cache(maxsize=32)
+def _expected_ids(n, v, temperature, feature):
+    """Independent CPU winners for these fixed inputs. Untimed and cached."""
+    import numpy as np
+
+    indices = np.arange(v, dtype=np.int64)
+    logits = ((indices * 37) % 101).astype(np.float32) / np.float32(10)
+    if not temperature:
+        return [int(np.argmax(logits))] * n
+    winners = []
+    for row in range(n):
+        values = logits
+        if feature == "bias":
+            bias = (((row * v + indices) * 7) % 13).astype(np.float32) / np.float32(10)
+            values = logits + bias
+        position = row + (1 << 30) if feature == "draft" else row
+        hashed = _reference_murmur3(SEED, position, indices)
+        uniform = (hashed >> 16).astype(np.float32) * np.float32(2.0**-16)
+        uniform += (
+            (hashed & 0xFFFF).astype(np.float32) + np.float32(0.5)
+        ) * np.float32(2.0**-32)
+        with np.errstate(divide="ignore"):
+            noise = -np.log(-np.log1p(-uniform.astype(np.float64)))
+        scores = (values / np.float32(temperature) + noise).astype(np.float32)
+        top = np.partition(scores, -2)[-2:]
+        if np.max(top) - np.min(top) <= 2e-3:
+            raise ValueError(f"independent oracle has ambiguous row {row}")
+        winners.append(int(np.argmax(scores)))
+    return winners
+
+
+def expected_ids(binding):
+    return list(_expected_ids(*_case(binding), binding.get("feature")))
+
+
+def _metadata(tensor):
+    return tensor.shape, tensor.stride(), tensor.dtype, tensor.device, tensor.data_ptr()
+
+
+class InputState:
+    """Check that a timed sampler leaves read-only tensors and default RNGs intact."""
+
+    def __init__(self, tensors):
+        self.tensors = [(t, _metadata(t), t.detach().cpu().clone()) for t in tensors]
+        self.device = tensors[0].device
+        self.api = getattr(torch, self.device.type)
+        self.cpu_rng = torch.get_rng_state().clone()
+        self.device_rng = self.api.get_rng_state(self.device).clone()
+
+    def check(self):
+        for tensor, metadata, contents in self.tensors:
+            if _metadata(tensor) != metadata or not torch.equal(
+                tensor.detach().cpu(), contents
+            ):
+                raise AssertionError("gumbel mutated a read-only input")
+        if not torch.equal(self.cpu_rng, torch.get_rng_state()) or not torch.equal(
+            self.device_rng, self.api.get_rng_state(self.device)
+        ):
+            raise AssertionError("gumbel advanced a default RNG state")
+
+
+class Case:
+    """Inputs plus independent expectations; one instance per measured side."""
+
+    def __init__(self, binding, device):
+        self.binding = binding
+        self.args, self.kwargs = _build_inputs(binding, torch.float32, device)
+        self.device = self.args[0].device
+        self.expected = expected_ids(binding)
+        readonly = list(self.args[:5]) + [
+            value for name, value in self.kwargs.items() if name != "logits_cache"
+        ]
+        self.input_state = InputState(readonly)
+        self.cache = self.kwargs.get("logits_cache")
+        self.expected_cache = None
+        if self.cache is not None:
+            n, v, _ = _case(binding)
+            self.expected_cache = torch.full((n, 2, v + 3), -77, dtype=torch.float32)
+            # Independently construct the source, including untouched padding/col1.
+            source = ((torch.arange(n * v) * 17) % 31 - 15).float().reshape(n, v)
+            self.expected_cache[:, 0, :v] = source
+
+    def check_state(self):
+        self.input_state.check()
+        if self.cache is not None and not torch.equal(
+            self.cache.cpu(), self.expected_cache
+        ):
+            raise AssertionError(
+                "gumbel full cache differs from independent CPU expectation"
+            )
+
+    def qualify(self, op, args, *, different_rng=False, allow_accuracy_warning=False):
+        outputs = []
+        for _ in range(2):
+            if self.cache is not None:
+                # No cache reads and no aliases: resetting is qualification-only.
+                self.cache.fill_(-77)
+            result = op(*args, **self.kwargs)
+            self.input_state.api.synchronize(self.device)
+            n, v, _ = _case(self.binding)
+            if (
+                not isinstance(result, torch.Tensor)
+                or result.dtype != torch.int64
+                or result.shape != (n,)
+                or result.device != self.device
+            ):
+                raise AssertionError("gumbel output metadata differs")
+            tokens = result.cpu().tolist()
+            if any(token < 0 or token >= v for token in tokens):
+                raise AssertionError("gumbel token is outside vocabulary range")
+            outputs.append(tokens)
+            self.check_state()
+        if outputs[0] != outputs[1]:
+            raise AssertionError("gumbel fixed-input replay changed")
+        wrong = not different_rng and outputs[0] != self.expected
+        if wrong and not allow_accuracy_warning:
+            raise AssertionError(
+                f"gumbel differs from CPU oracle: {outputs[0]} != {self.expected}"
+            )
+        return {
+            "status": "accuracy_warning" if wrong else "passed",
+            "oracle": (
+                "fixed-input replay; different RNG"
+                if different_rng
+                else "independent CPU Murmur3/argmax"
+            ),
+            "oracle_winners": None if different_rng else self.expected,
+            "native_winners": outputs[0],
+            "replay": "passed: two identical calls",
+            "inputs_and_default_rng_immutable": True,
+            "full_cache_checked": self.cache is not None,
+        }
+
+
 @lru_cache(maxsize=1)
 def reference():
     try:
-        if os.environ.get("GUMBEL_BENCH_DISABLE_NATIVE"):
-            raise RuntimeError(os.environ["GUMBEL_BENCH_DISABLE_NATIVE"])
-        op, version = provider.load_reference()
+        op, version = load_reference()
         parameters = inspect.signature(op).parameters
         if "is_drafting" in parameters and tuple(parameters)[6] != "is_drafting":
             raise ValueError("is_drafting must be the seventh input")
@@ -74,7 +383,7 @@ def reference():
 
 
 def versioned_grid():
-    cases = provider.grid()
+    cases = grid()
     op, version, _ = reference()
     if op is None:
         return cases
@@ -106,11 +415,11 @@ def categorical_probe(op, device):
         ).expand(n, 2),
         torch.zeros(n, dtype=torch.int32, device=device),
         torch.tensor([temperature], dtype=torch.float32, device=device),
-        torch.tensor([provider.SEED], dtype=torch.int64, device=device),
+        torch.tensor([SEED], dtype=torch.int64, device=device),
         torch.arange(n, dtype=torch.int64, device=device),
         True,
     )
-    state = provider.InputState(args[:5])
+    state = InputState(args[:5])
     output = op(*args)
     if (
         not isinstance(output, torch.Tensor)
@@ -169,11 +478,11 @@ class GumbelSampleBenchmark(base.Benchmark):
 
     def __init__(self, binding, request):
         super().__init__(
-            op_name=provider.OP_NAME,
+            op_name="gumbel_sample",
             torch_op=None,
             gems_op=flaggems_vllm.gumbel_sample,
-            dtypes=provider.DTYPES,
-            is_inplace=provider.IS_INPLACE,
+            dtypes=[torch.float32],
+            is_inplace=False,
         )
         self.binding, self.request = binding, request
 
@@ -194,7 +503,7 @@ class GumbelSampleBenchmark(base.Benchmark):
         return {
             "median_us": latency_ms * 1000,
             "latency_ms": latency_ms,
-            "timing_protocol": provider.TIMING_PROTOCOL,
+            "timing_protocol": TIMING_PROTOCOL,
         }
 
     def run(self):
@@ -205,9 +514,8 @@ class GumbelSampleBenchmark(base.Benchmark):
         if requested and requested != [torch.float32]:
             raise ValueError("gumbel performance coverage is FP32 only")
         self.set_dtypes(requested)
-        fixture = provider.Case(binding, flaggems_vllm.device)
+        fixture = Case(binding, flaggems_vllm.device)
         candidate = self._measure(self.gems_op, fixture)
-        cfg = provider.config(binding, torch.float32)
         native, version, native_reason = reference()
         self.torch_op = native
         identity = {
@@ -221,18 +529,17 @@ class GumbelSampleBenchmark(base.Benchmark):
             ),
         }
         common = {
-            "timing_protocol": provider.TIMING_PROTOCOL,
+            "timing_protocol": TIMING_PROTOCOL,
             "native_identity": identity,
             "baseline_kind": "unavailable",
             "native_baseline_skip_reason": native_reason,
         }
         metric = {
             **common,
-            "shape_detail": provider.key_shape(binding),
+            "shape_detail": key_shape(binding),
             "latency": candidate["latency_ms"],
             "latency_base": None,
             "speedup": None,
-            "workload_config": cfg,
         }
         row = {
             **common,
@@ -240,37 +547,23 @@ class GumbelSampleBenchmark(base.Benchmark):
             "device": str(flaggems_vllm.device),
             "chip": _chip_name(),
             "shape": binding["shape"],
-            "case_key": provider.key_shape(binding),
+            "case_key": key_shape(binding),
             "dtype": "float32",
             "stride": fixture.args[0].stride(),
             "temperature": binding["temperature"],
             "version_group": binding.get("version_group", "0.24"),
             "graph": False,
-            "scope": cfg["timing"]["scope"],
-            "rng": cfg["rng"],
+            "scope": "operator allocation + launches + combine; events may include host gaps",
+            "rng": "Murmur3 fixed explicit seed/pos; identical stream replay; no generator advance",
             "candidate": candidate,
             "native_ratio": None,
         }
-        if conftest.Config.base_data is not None:
-            comparison = normalize_case(
-                conftest.Config.base_data,
-                metric["shape_detail"],
-                torch.float32,
-                cfg,
-                candidate["latency_ms"],
-                row["vendor"],
-                row["chip"],
-                base_data_source=request.config.getoption("--base-data"),
-                timing_protocol=provider.TIMING_PROTOCOL,
-            )
-            metric.update(comparison)
-            row.update(comparison)
         if native is not None:
             qualifications = {}
             try:
                 # Separate allocations give both implementations identical initial
                 # cache contents; neither side can inherit the other's writes.
-                native_fixture = provider.Case(binding, flaggems_vllm.device)
+                native_fixture = Case(binding, flaggems_vllm.device)
                 legacy = "is_drafting" not in inspect.signature(native).parameters
                 native_args = native_fixture.args[:6] if legacy else native_fixture.args
                 different_rng = legacy and binding["temperature"] != 0
@@ -343,6 +636,6 @@ class GumbelSampleBenchmark(base.Benchmark):
             assert metric["speedup"] >= 0.9, row
 
 
-@pytest.mark.parametrize("binding", versioned_grid(), ids=provider.key_shape)
+@pytest.mark.parametrize("binding", versioned_grid(), ids=key_shape)
 def test_gumbel_sample_benchmark(binding, request):
     GumbelSampleBenchmark(binding, request).run()
