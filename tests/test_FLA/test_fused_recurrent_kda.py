@@ -46,6 +46,22 @@ CASES = PERF_CASES + [
 ]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _limit_ppu_accuracy_threads():
+    if gems.vendor_name != "thead":
+        yield
+        return
+
+    # Concurrent PPU workers share the CPU quota. The FP64 recurrence issues
+    # many small Torch operations that become expensive with a large thread pool.
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
 def reference(data):
     q, k, v, gate, beta = (
         data[key].detach().cpu().double() for key in ("q", "k", "v", "g", "beta")
