@@ -36,13 +36,7 @@ def _hc_silu_hygon_kernel(
         sigmoid = libdevice.fast_dividef(1.0, 1.0 + tl.exp(-scaled))
     else:
         sigmoid = tl.sigmoid(scaled)
-    value32 = scaled * sigmoid
-    value = value32.to(Y.dtype.element_ty)
-    if Y.dtype.element_ty == tl.float16:
-        # HCU mixed-FMA conversion can lose the sign of an FP16 zero.
-        bits = value.to(tl.uint16, bitcast=True)
-        sign = ((value32.to(tl.uint32, bitcast=True) >> 16) & 0x8000).to(tl.uint16)
-        value = tl.where((bits & 0x7FFF) == 0, sign, bits).to(tl.float16, bitcast=True)
+    value = scaled * sigmoid
     tl.store(Y + indices, value, mask)
 
 

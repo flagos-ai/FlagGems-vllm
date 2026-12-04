@@ -66,14 +66,19 @@ def _prepare_hc_silu(x, hc_count):
 )
 @triton.jit
 def _hc_silu_kernel(
-    X, Y, SPEC: tl.constexpr, HC: tl.constexpr, BLOCK_SIZE: tl.constexpr
+    X,
+    Y,
+    SPEC: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    PRESERVE_ZERO_SIGN: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     x = tl.load(X + row * SPEC[2] + col, col < SPEC[1], other=0.0)
     scaled = x.to(tl.float32) / HC
     y = scaled * tl.sigmoid(scaled)
-    if Y.dtype.element_ty == tl.float16:
+    if PRESERVE_ZERO_SIGN and Y.dtype.element_ty == tl.float16:
         # Some backends fuse FP16 conversion with +0 and lose a negative zero.
         rounded = y.to(tl.float16)
         bits = rounded.to(tl.uint16, bitcast=True)
@@ -89,7 +94,13 @@ def hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
         return output
     grid = lambda meta: (spec[0], triton.cdiv(spec[1], meta["BLOCK_SIZE"]))
     with runtime.torch_device_fn.device(x.device):
-        _hc_silu_kernel[grid](x, output, spec, hc_count)
+        _hc_silu_kernel[grid](
+            x,
+            output,
+            spec,
+            hc_count,
+            PRESERVE_ZERO_SIGN=runtime.device.vendor_name != "hygon",
+        )
     return output
 
 

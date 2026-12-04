@@ -105,8 +105,10 @@ def _prepare_hc_combine_norm(
 
 
 def _prune_hc_combine_norm_configs(configs, named_args, **kwargs):
-    """Keep native reduction order before integer/bool output conversion."""
-    if named_args["O"].dtype.is_floating_point:
+    """Keep native order for integer outputs and HCU negative epsilon."""
+    args = {**named_args, **kwargs}
+    native_hcu_reduction = runtime.device.vendor_name == "hygon" and args["EPS"] < 0
+    if named_args["O"].dtype.is_floating_point and not native_hcu_reduction:
         return configs
     return [
         config
@@ -238,11 +240,15 @@ def _hc_combine_norm_kernel(
 
     # The materialized residual dtype is a mandatory rounding boundary.
     rounded = combined.to(tl.float32)
-    if EPS < 0:
+    if EPS < 0 and NATIVE_VEC:
         sum_sq = _native_square_sum(rounded, H, NATIVE_VEC)
     else:
         sum_sq = tl.sum(tl.sum(rounded * rounded, axis=1), axis=0)
-    inverse_rms = tl.rsqrt(tl.fma(sum_sq, 1.0 / H, EPS))
+    if EPS < 0 and not NATIVE_VEC:
+        # Preserve native division lowering instead of a rounded reciprocal.
+        inverse_rms = tl.rsqrt(sum_sq / H + EPS)
+    else:
+        inverse_rms = tl.rsqrt(tl.fma(sum_sq, 1.0 / H, EPS))
     if HAS_LOGITS:
         weight = tl.load(W + weight_offsets, mask, other=0.0).to(tl.float32)
     normalized = rounded * inverse_rms
@@ -274,7 +280,7 @@ def hc_combine_norm(
         return output, normalized
     native_vector = (
         _native_reduction_vector(residual, block_output, norm_weight, spec[1])
-        if eps < 0
+        if eps < 0 and runtime.device.vendor_name != "hygon"
         else 0
     )
     with runtime.torch_device_fn.device(residual.device):

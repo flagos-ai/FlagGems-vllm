@@ -395,7 +395,7 @@ def test_negative_epsilon_boundary_layout(
     _check(tuple(values), implementation, reference)
 
 
-def test_negative_epsilon_fused_denominator(implementation, reference):
+def test_negative_epsilon_fused_denominator(implementation, reference, native):
     case = baseline.binding(1, 2560, "float32", hc=3, shared=True, has_logits=False)
     case.update(eps=-1.0)
     args, _ = baseline.build_inputs(case, device=gems.device)
@@ -403,8 +403,8 @@ def test_negative_epsilon_fused_denominator(implementation, reference):
     args[1].zero_()
     args[3].zero_()
     actual, _ = _check(args, implementation, reference)
-    if gems.vendor_name != "metax":
-        # The fixed value follows NVIDIA lowering; MetaX uses its native oracle.
+    if native is None or gems.vendor_name == "nvidia":
+        # This fixed value follows NVIDIA lowering; vendor oracles may differ.
         torch.testing.assert_close(
             actual[1], torch.full_like(actual[1], 8192.0), rtol=0, atol=0
         )
