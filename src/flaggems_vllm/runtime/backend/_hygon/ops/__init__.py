@@ -35,6 +35,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.deepseek_v4_attention_fused_q_kv_r
     fused_q_kv_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_model1 import (
+    can_use_model1_hygon,
+    sparse_decode_model1_hygon,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -73,7 +77,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import gdn_w8a16
 from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
     gdn_w8a16 as gdn_w8a16_int8,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import quantize_gdn_state_int8
+from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
+    quantize_gdn_state_int8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.gemma_rms_norm import (  # noqa: F401
     gemma_rms_norm,
 )
@@ -124,6 +130,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_bloc
 __all__ = [
     "apply_thinking_budget",
     "build_flashinfer_mixed_sparse_indices",
+    "can_use_model1_hygon",
     "chunk_gated_delta_rule_w8a16",
     "chunk_gated_delta_rule_w8a16_int8",
     "compute_topk_scores",
@@ -171,6 +178,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "sparse_decode_model1_hygon",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
