@@ -280,6 +280,21 @@ def test_flash_mla_sparse_flashmla(shape):
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(not HAS_FP8_MLA, reason="FP8 MLA requires NVIDIA Hopper and TLE")
+@pytest.mark.parametrize("unaligned", [(0, 1), (2, 3)], ids=["query", "cache"])
+def test_v32_unaligned_rows(unaligned):
+    inputs = make_sparse_inputs((32, 64, 576, 2048, 1, 128, 512, False, False, 13))
+    packed = list(quantize_sparse_fp8_fixture(*inputs))
+    for index in unaligned:
+        tensor = packed[index]
+        storage = tensor.new_empty((*tensor.shape[:-1], tensor.shape[-1] + 1))
+        packed[index] = storage[..., 1:].copy_(tensor)
+    ref, _, ref_lse = flashmla_reference().flash_mla_sparse_fwd(*inputs)
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+    assert_sparse_fixture_close(out[:, 0], lse[:, :, 0], ref, ref_lse)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not HAS_FP8_MLA, reason="FP8 MLA requires NVIDIA Hopper and TLE")
 @pytest.mark.parametrize(
     "shape",
     [

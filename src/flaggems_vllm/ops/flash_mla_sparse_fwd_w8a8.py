@@ -49,6 +49,14 @@ else:
     from flaggems_vllm.utils import libentry, libtuner
     from flaggems_vllm.utils.libentry import LibEntry
 
+    try:
+        V32_ACC_LAYOUT = tl.constexpr(
+            tle.gpu.MmaEncoding([3, 0], [4, 1], [16, 128, 32])
+        )
+    except (AttributeError, ValueError):
+        # Older TLE does not support explicitly selecting a Hopper accumulator layout.
+        V32_ACC_LAYOUT = tl.constexpr(None)
+
     ACCUMULATOR_SCALE_FLOOR = tl.constexpr(2.0**-32)
 
     QK_RECOMPUTE_THRESHOLD = tl.constexpr(2.0**-14)
@@ -237,6 +245,43 @@ else:
         )
 
     @triton.jit
+    def sparse_v32_copy_half(
+        indices,
+        KV,
+        KR,
+        sk,
+        skr,
+        start,
+        split_end,
+        ik: tl.constexpr,
+        kp: tl.constexpr,
+        kt: tl.constexpr,
+        krp: tl.constexpr,
+        krt: tl.constexpr,
+        N: tl.constexpr,
+        HALF: tl.constexpr,
+        PRODUCER_WARPS: tl.constexpr,
+    ):
+        # Eight adjacent lanes copy one 128-byte FP8 stripe or a 64-element BF16 row.
+        lane = tl.arange(0, PRODUCER_WARPS * 32)
+        segment = lane % 8
+        for stripe in tl.static_range(64 // (PRODUCER_WARPS * 4)):
+            row = HALF * 64 + stripe * (PRODUCER_WARPS * 4) + lane // 8
+            pos = start + row
+            key = tl.load(indices + pos * ik, pos < split_end, -1)
+            good = (pos < split_end) & (key >= 0) & (key < N)
+            key = tl.where(good, key, 0).to(tl.uint64)
+            k_addr = KV + (key // 64) * kp + (key % 64) * kt + segment * 16
+            size = tl.where(good, 16, 0).to(tl.uint32)
+            for group in tl.static_range(4):
+                tile = tle_subslice(sk, [0, group * 128], [128, 128])
+                dest = tle.gpu.local_ptr(tile, (row, segment * 16))
+                cp_async_cg_16(dest, k_addr + group * 128, size)
+            dest_r = tle.gpu.local_ptr(skr, (row, segment * 8))
+            addr_r = KR + (key // 64) * krp + (key % 64) * krt + segment * 8
+            cp_async_cg_16(dest_r, addr_r, size)
+
+    @triton.jit
     def sparse_fp8_producer(
         Q,
         QR,
@@ -276,6 +321,7 @@ else:
         PRODUCER_WARPS: tl.constexpr = 4,
         CAN_ASYNC_NOPE: tl.constexpr = False,
         CAN_ASYNC_ROPE: tl.constexpr = False,
+        ALIGNED_Q: tl.constexpr = False,
     ):
         batch = tl.program_id(0) // (H // 64)
         heads = (tl.program_id(0) % (H // 64)) * 64 + tl.arange(0, 64)
@@ -303,15 +349,24 @@ else:
             tl.store(tle.gpu.local_ptr(cached_indices), index_data)
         else:
             pass
+        q_ptr = Q + batch * qb + heads[:, None] * qh + dims[None, :]
+        if HAS_ROPE and V32_ACC_LAYOUT is not None:
+            q_ptr = tle.gpu.set_layout(
+                q_ptr,
+                tle.gpu.BlockEncoding([1, 16], [1, 32], [PRODUCER_WARPS, 1], [1, 0]),
+            )
+        # Unaligned tensors still have a contiguous last dimension, but a row
+        # can start between cp.async segments. Keep these loads synchronous.
+        sync_q: tl.constexpr = HAS_ROPE and not ALIGNED_Q
         query = tl.load(
-            Q + batch * qb + heads[:, None] * qh + dims[None, :],
-            eviction_policy="evict_first",
+            q_ptr, eviction_policy="" if sync_q else "evict_first", volatile=sync_q
         )
         tl.store(tle.gpu.local_ptr(sq), query)
         if HAS_ROPE:
             query_rope = tl.load(
                 QR + batch * qrb + heads[:, None] * qrh + ropes[None, :],
-                eviction_policy="evict_first",
+                eviction_policy="" if sync_q else "evict_first",
+                volatile=sync_q,
             )
             tl.store(tle.gpu.local_ptr(sr), query_rope)
         else:
@@ -355,46 +410,67 @@ else:
                         tle.gpu.barrier_wait(kfree[key_half])
                     else:
                         pass
-                    for group in tl.static_range(4):
-                        dst = tle.gpu.local_ptr(
-                            tle_subslice(sk.slot(buf), [0, group * 128], [128, 128]),
-                            (copy_rows, copy_columns),
-                        )
-                        src = (
-                            KV
-                            + pages[:, None] * kp
-                            + slots[:, None] * kt
-                            + group * 128
-                            + copy_columns
-                        )
-                        # Keep the first K64 copies pending across the second free wait.
-                        cp_async_cg_16_pred(
-                            dst,
-                            src,
-                            tl.where(valid[:, None], 16, 0),
-                            ((copy_rows // 64) == key_half).to(tl.uint32),
-                        )
-                    # Consumer 0 releases all RoPE rows with kfree[0].
-                    if key_half == 0 and ASYNC_KR:
-                        rope_columns = tl.broadcast_to(
-                            (tl.arange(0, 8) * 8)[None, :], (128, 8)
-                        )
-                        dst_r = tle.gpu.local_ptr(
-                            skr.slot(buf), (copy_rows, rope_columns)
-                        )
-                        src_r = (
-                            KR
-                            + pages[:, None] * krp
-                            + slots[:, None] * krt
-                            + rope_columns
-                        )
-                        cp_async_cg_16(
-                            dst_r,
-                            src_r,
-                            tl.where(valid[:, None], 16, 0).to(tl.uint32),
+                    if ASYNC_KR and V32_ACC_LAYOUT is not None:
+                        sparse_v32_copy_half(
+                            Indices + batch * ib,
+                            KV,
+                            KR,
+                            sk.slot(buf),
+                            skr.slot(buf),
+                            first_block * 64 + step * 128,
+                            split_end,
+                            ik,
+                            kp,
+                            kt,
+                            krp,
+                            krt,
+                            N,
+                            key_half,
+                            PRODUCER_WARPS,
                         )
                     else:
-                        pass
+                        for group in tl.static_range(4):
+                            dst = tle.gpu.local_ptr(
+                                tle_subslice(
+                                    sk.slot(buf), [0, group * 128], [128, 128]
+                                ),
+                                (copy_rows, copy_columns),
+                            )
+                            src = (
+                                KV
+                                + pages[:, None] * kp
+                                + slots[:, None] * kt
+                                + group * 128
+                                + copy_columns
+                            )
+                            # Keep the first K64 copies pending across the second free wait.
+                            cp_async_cg_16_pred(
+                                dst,
+                                src,
+                                tl.where(valid[:, None], 16, 0),
+                                ((copy_rows // 64) == key_half).to(tl.uint32),
+                            )
+                        # Consumer 0 releases all RoPE rows with kfree[0].
+                        if key_half == 0 and ASYNC_KR:
+                            rope_columns = tl.broadcast_to(
+                                (tl.arange(0, 8) * 8)[None, :], (128, 8)
+                            )
+                            dst_r = tle.gpu.local_ptr(
+                                skr.slot(buf), (copy_rows, rope_columns)
+                            )
+                            src_r = (
+                                KR
+                                + pages[:, None] * krp
+                                + slots[:, None] * krt
+                                + rope_columns
+                            )
+                            cp_async_cg_16(
+                                dst_r,
+                                src_r,
+                                tl.where(valid[:, None], 16, 0).to(tl.uint32),
+                            )
+                        else:
+                            pass
             else:
                 if step >= 1:
                     tle.gpu.barrier_wait(kfree[0])
@@ -411,6 +487,7 @@ else:
                         + columns[None, :],
                         valid[:, None],
                         0.0,
+                        volatile=HAS_ROPE,
                     )
                     tl.store(
                         tle.gpu.local_ptr(
@@ -419,10 +496,21 @@ else:
                         content,
                     )
             if HAS_ROPE and not ASYNC_KR:
+                rope_ptr = (
+                    KR + pages[:, None] * krp + slots[:, None] * krt + ropes[None, :]
+                )
+                if V32_ACC_LAYOUT is not None:
+                    rope_ptr = tle.gpu.set_layout(
+                        rope_ptr,
+                        tle.gpu.BlockEncoding(
+                            [1, 8], [4, 8], [PRODUCER_WARPS, 1], [1, 0]
+                        ),
+                    )
                 rope = tl.load(
-                    KR + pages[:, None] * krp + slots[:, None] * krt + ropes[None, :],
+                    rope_ptr,
                     valid[:, None],
                     0.0,
+                    volatile=not (CAN_ASYNC_ROPE and CAN_ASYNC_NOPE),
                 )
                 tl.store(tle.gpu.local_ptr(skr.slot(buf)), rope)
             else:
@@ -445,6 +533,107 @@ else:
             fence_proxy_async_shared(tl.arange(0, 128))
             tle.gpu.barrier_arrive(kfull[0])
             tle.gpu.barrier_arrive(kfull[1])
+
+    @triton.constexpr_function
+    def sparse_v32_qk_asm():
+        # Hopper WGMMA descriptors use 16-byte units. The 128-byte swizzle
+        # spans four FP8 K32 instructions; the next Q/K slab has 64/128 rows.
+        acc = "{" + ",".join(f"${i}" for i in range(64)) + "}"
+        lines = ["{", ".reg .b64 q,k,rq,rk,a,b;", ".reg .b32 tmp;"]
+        for name, operand in (("q", 128), ("k", 192), ("rq", 256), ("rk", 320)):
+            lines += [f"bfe.u32 tmp, ${operand}, 4, 14;", f"cvt.u64.u32 {name}, tmp;"]
+        lines.append("wgmma.fence.sync.aligned;")
+        for rope in (False, True):
+            op = "m64n128k16.f32.bf16.bf16" if rope else "m64n128k32.f32.e4m3.e4m3"
+            for tile in range(4 if rope else 16):
+                base = (1 << 62) | (64 << 32)
+                q_off = base + (tile // 4) * 512 + (tile % 4) * 2
+                k_off = base + (tile // 4) * 1024 + (tile % 4) * 2
+                lines += [
+                    f"add.u64 a, {'rq' if rope else 'q'}, {q_off};",
+                    f"add.u64 b, {'rk' if rope else 'k'}, {k_off};",
+                    f"wgmma.mma_async.sync.aligned.{op} {acc}, a, b, {int(rope or tile != 0)}, 1, 1"
+                    + (", 0, 0;" if rope else ";"),
+                ]
+        lines += [
+            "wgmma.commit_group.sync.aligned;",
+            "wgmma.wait_group.sync.aligned 0;",
+            "}",
+        ]
+        return "\n".join(lines)
+
+    V32_QK_CONSTRAINTS = tl.constexpr(",".join(["=f"] * 64 + ["r"] * 320))
+
+    @triton.jit
+    def sparse_v32_qk(sq, sk, sr, skr):
+        carrier = tle.gpu.set_layout(tl.full((64, 128), 0, tl.uint32), V32_ACC_LAYOUT)
+        return tl.inline_asm_elementwise(
+            sparse_v32_qk_asm(),
+            V32_QK_CONSTRAINTS,
+            [
+                carrier,
+                tle.gpu.local_ptr(sq, (0, 0)),
+                tle.gpu.local_ptr(sk, (0, 0)),
+                tle.gpu.local_ptr(sr, (0, 0)),
+                tle.gpu.local_ptr(skr, (0, 0)),
+            ],
+            dtype=tl.float32,
+            is_pure=False,
+            pack=64,
+        )
+
+    @triton.constexpr_function
+    def sparse_v32_pv_asm():
+        # Each 64-key probability/value panel uses a 64-byte shared-memory
+        # swizzle and two K32 instructions. Keep descriptor lifetimes local
+        # to this operation and wait before the register outputs become visible.
+        regs = "{" + ",".join(f"${i}" for i in range(64)) + "}"
+        lines = ["{", ".reg .b64 a,b,p,v;", ".reg .b32 t;"]
+        lines.append("wgmma.fence.sync.aligned;")
+        for half in range(2):
+            for name, operand in (("p", 128 + 128 * half), ("v", 192 + 128 * half)):
+                lines += [f"bfe.u32 t, ${operand}, 4, 14;", f"cvt.u64.u32 {name}, t;"]
+            for offset in [0, 2]:
+                imm = (2 << 62) | (32 << 32) | offset
+                lines += [
+                    f"add.u64 a, p, {imm};",
+                    f"add.u64 b, v, {imm};",
+                    f"wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {regs}, a, b, 1, 1, 1;",
+                ]
+        lines += [
+            "wgmma.commit_group.sync.aligned;",
+            "wgmma.wait_group.sync.aligned 0;",
+            "}",
+        ]
+        return "\n".join(lines)
+
+    @triton.jit
+    def v32_shared_address(ptr):
+        return tl.inline_asm_elementwise(
+            "mov.b32 $0, $1;", "=r,r", [ptr], tl.uint32, True, 1
+        )
+
+    V32_PV_CONSTRAINTS = tl.constexpr(
+        ",".join(["=f"] * 64 + [str(i) for i in range(64)] + ["r"] * 256)
+    )
+
+    @triton.jit
+    def sparse_v32_pv(sp, sv, acc, ROW: tl.constexpr):
+        acc = tle.gpu.set_layout(acc, V32_ACC_LAYOUT)
+        return tl.inline_asm_elementwise(
+            sparse_v32_pv_asm(),
+            V32_PV_CONSTRAINTS,
+            [
+                acc,
+                v32_shared_address(tle.gpu.local_ptr(sp.slot(0), (0, 0))),
+                v32_shared_address(tle.gpu.local_ptr(sv.slot(0), (ROW, 0))),
+                v32_shared_address(tle.gpu.local_ptr(sp.slot(1), (0, 0))),
+                v32_shared_address(tle.gpu.local_ptr(sv.slot(1), (ROW, 0))),
+            ],
+            dtype=tl.float32,
+            is_pure=False,
+            pack=64,
+        )
 
     @triton.jit
     def sparse_fp8_consumer0(
@@ -507,14 +696,19 @@ else:
         for step in range(split_blocks):
             meta_buf = step % 2
             tle.gpu.barrier_wait(kfull[0])
-            content_logits = tle.gpu.wgmma(
-                sq, sk.slot(0), out_dtype=tl.float32, trans_b=True
-            )
-            if HAS_ROPE:
-                logits = tle.gpu.wgmma(sr, skr.slot(0), content_logits, trans_b=True)
+            if HAS_ROPE and V32_ACC_LAYOUT is not None:
+                logits = sparse_v32_qk(sq, sk.slot(0), sr, skr.slot(0))
             else:
-                logits = content_logits
-            logits = tle.gpu.wgmma_wait(0, logits)
+                content_logits = tle.gpu.wgmma(
+                    sq, sk.slot(0), out_dtype=tl.float32, trans_b=True
+                )
+                if HAS_ROPE:
+                    logits = tle.gpu.wgmma(
+                        sr, skr.slot(0), content_logits, trans_b=True
+                    )
+                else:
+                    logits = content_logits
+                logits = tle.gpu.wgmma_wait(0, logits)
             tle.gpu.barrier_arrive(kfree[0])
             tle.gpu.barrier_arrive(kfree[1])
             kv_scale = tl.load(tle.gpu.local_ptr(scales.slot(meta_buf)))
@@ -559,14 +753,17 @@ else:
             tle.gpu.barrier_arrive(pfull[0])
             tle.gpu.barrier_arrive(pfull[1])
             acc0 *= beta[:, None]
-            for half in tl.static_range(2):
-                acc0 = tle.gpu.wgmma(
-                    sp.slot(half),
-                    tle_subslice(sv0.slot(half), [0, 0], [128, 64]),
-                    acc0,
-                    trans_b=True,
-                )
-            acc0 = tle.gpu.wgmma_wait(0, acc0)
+            if HAS_ROPE and V32_ACC_LAYOUT is not None:
+                acc0 = sparse_v32_pv(sp, sv0, acc0, 0)
+            else:
+                for half in tl.static_range(2):
+                    acc0 = tle.gpu.wgmma(
+                        sp.slot(half),
+                        tle_subslice(sv0.slot(half), [0, 0], [128, 64]),
+                        acc0,
+                        trans_b=True,
+                    )
+                acc0 = tle.gpu.wgmma_wait(0, acc0)
             maximum = next_maximum
             maximum_weight_scale = next_weight_scale
             previous_scale = probability_scale
@@ -637,6 +834,7 @@ else:
         TOPK: tl.constexpr,
         HAS_LENGTH: tl.constexpr,
         SPLITS: tl.constexpr,
+        HAS_ROPE: tl.constexpr,
     ):
         batch = tl.program_id(0) // (H // 64)
         length = (
@@ -695,39 +893,47 @@ else:
                         tle.gpu.barrier_arrive(vfull[outer])
                     else:
                         tle.gpu.barrier_arrive(kfree[outer])
-            for half in tl.static_range(2):
-                tle.gpu.barrier_wait(pfull[half])
-                if half == 0:
-                    correction = tl.load(tle.gpu.local_ptr(alpha.slot(half)))
-                    acc0 *= correction[:, None]
-                    acc1 *= correction[:, None]
-                    acc2 *= correction[:, None]
-                else:
-                    pass
-                acc0 = tle.gpu.wgmma(
-                    sp.slot(half),
-                    tle_subslice(sv1.slot(half), [0, 0], [128, 64]),
-                    acc0,
-                    trans_b=True,
-                )
-                acc1 = tle.gpu.wgmma(
-                    sp.slot(half),
-                    tle_subslice(sv1.slot(half), [128, 0], [128, 64]),
-                    acc1,
-                    trans_b=True,
-                )
-                acc2 = tle.gpu.wgmma(
-                    sp.slot(half),
-                    sv_tail.slot(half),
-                    acc2,
-                    trans_b=True,
-                )
-                if half == 1:
-                    acc0 = tle.gpu.wgmma_wait(0, acc0)
-                    acc1 = tle.gpu.wgmma_wait(0, acc1)
-                    acc2 = tle.gpu.wgmma_wait(0, acc2)
-                else:
-                    pass
+            if HAS_ROPE and V32_ACC_LAYOUT is not None:
+                tle.gpu.barrier_wait(pfull[0])
+                correction = tl.load(tle.gpu.local_ptr(alpha.slot(0)))
+                tle.gpu.barrier_wait(pfull[1])
+                acc0 = sparse_v32_pv(sp, sv1, acc0 * correction[:, None], 0)
+                acc1 = sparse_v32_pv(sp, sv1, acc1 * correction[:, None], 128)
+                acc2 = sparse_v32_pv(sp, sv_tail, acc2 * correction[:, None], 0)
+            else:
+                for half in tl.static_range(2):
+                    tle.gpu.barrier_wait(pfull[half])
+                    if half == 0:
+                        correction = tl.load(tle.gpu.local_ptr(alpha.slot(half)))
+                        acc0 *= correction[:, None]
+                        acc1 *= correction[:, None]
+                        acc2 *= correction[:, None]
+                    else:
+                        pass
+                    acc0 = tle.gpu.wgmma(
+                        sp.slot(half),
+                        tle_subslice(sv1.slot(half), [0, 0], [128, 64]),
+                        acc0,
+                        trans_b=True,
+                    )
+                    acc1 = tle.gpu.wgmma(
+                        sp.slot(half),
+                        tle_subslice(sv1.slot(half), [128, 0], [128, 64]),
+                        acc1,
+                        trans_b=True,
+                    )
+                    acc2 = tle.gpu.wgmma(
+                        sp.slot(half),
+                        sv_tail.slot(half),
+                        acc2,
+                        trans_b=True,
+                    )
+                    if half == 1:
+                        acc0 = tle.gpu.wgmma_wait(0, acc0)
+                        acc1 = tle.gpu.wgmma_wait(0, acc1)
+                        acc2 = tle.gpu.wgmma_wait(0, acc2)
+                    else:
+                        pass
             tle.gpu.barrier_wait(vfree[0])
         tle.gpu.barrier_wait(ofull[0], phaseIdx=0)
         inverse = tl.load(tle.gpu.local_ptr(factor))
@@ -776,6 +982,7 @@ else:
             "N",
             "CAN_ASYNC_NOPE",
             "CAN_ASYNC_ROPE",
+            "ALIGNED_Q",
         ],
     )
     @triton.jit
@@ -821,9 +1028,13 @@ else:
         HAS_ROPE: tl.constexpr = True,
         CAN_ASYNC_NOPE: tl.constexpr = False,
         CAN_ASYNC_ROPE: tl.constexpr = False,
+        ALIGNED_Q: tl.constexpr = False,
     ):
-        PRODUCER_WARPS: tl.constexpr = SMALL_WARPS if B_BUCKET == 0 else LARGE_WARPS
-        PRODUCER_REGS: tl.constexpr = SMALL_REGS if B_BUCKET == 0 else LARGE_REGS
+        small_producer: tl.constexpr = B_BUCKET == 0 and not (
+            HAS_ROPE and V32_ACC_LAYOUT is not None
+        )
+        PRODUCER_WARPS: tl.constexpr = SMALL_WARPS if small_producer else LARGE_WARPS
+        PRODUCER_REGS: tl.constexpr = SMALL_REGS if small_producer else LARGE_REGS
         # H800 has 50 MiB L2; large RoPE KV sets benefit from prepacking P.
         PREQUANTIZE_P: tl.constexpr = (
             HAS_ROPE and N * (512 + 64 * 2 + 4) > 50 * 1024 * 1024
@@ -959,6 +1170,7 @@ else:
                         PRODUCER_WARPS,
                         CAN_ASYNC_NOPE,
                         CAN_ASYNC_ROPE,
+                        ALIGNED_Q,
                     ),
                 ),
                 (
@@ -983,6 +1195,7 @@ else:
                         TOPK,
                         HAS_LENGTH,
                         SPLITS,
+                        HAS_ROPE,
                     ),
                 ),
             ],
@@ -3888,6 +4101,15 @@ else:
             attn_sink is not None,
             repair_flags,
             HAS_ROPE=has_rope,
+            ALIGNED_Q=(
+                has_rope
+                and q_nope.data_ptr() % 16 == 0
+                and q_nope.stride(0) % 16 == 0
+                and q_nope.stride(2) % 16 == 0
+                and q_rope.data_ptr() % 16 == 0
+                and q_rope.stride(0) % 8 == 0
+                and q_rope.stride(2) % 8 == 0
+            ),
             CAN_ASYNC_ROPE=(
                 has_rope
                 and k_cache_rope.data_ptr() % 16 == 0
