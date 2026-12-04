@@ -765,6 +765,17 @@ def read_changed_files(path: str | None) -> list[str]:
     return data.decode("utf-8", errors="surrogateescape").splitlines()
 
 
+def shard_targets(targets: list[str], shard_index: int, total_shards: int) -> list[str]:
+    """Slice sorted targets round-robin so every shard stays balanced."""
+    if total_shards < 1:
+        raise ValueError(f"total_shards must be >= 1, got {total_shards}")
+    if not 0 <= shard_index < total_shards:
+        raise ValueError(
+            f"shard_index must be in [0, {total_shards}), got {shard_index}"
+        )
+    return targets[shard_index::total_shards]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=".", help="repository root")
@@ -781,6 +792,23 @@ def parse_args() -> argparse.Namespace:
         help="select every functional test",
     )
     parser.add_argument(
+        "--all-benchmarks",
+        action="store_true",
+        help="select every benchmark",
+    )
+    parser.add_argument(
+        "--shard-index",
+        type=int,
+        default=None,
+        help="zero-based shard index when splitting selected targets",
+    )
+    parser.add_argument(
+        "--total-shards",
+        type=int,
+        default=None,
+        help="total number of shards when splitting selected targets",
+    )
+    parser.add_argument(
         "--force-smoke",
         action="store_true",
         help="run the environment smoke lane even when no target was selected",
@@ -790,16 +818,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="discard benchmark targets selected from the changed files",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if (args.shard_index is None) != (args.total_shards is None):
+        parser.error("--shard-index and --total-shards must be provided together")
+    if args.total_shards is not None:
+        if args.total_shards < 1:
+            parser.error("--total-shards must be >= 1")
+        if not 0 <= args.shard_index < args.total_shards:
+            parser.error(f"--shard-index must be in [0, {args.total_shards})")
+    return args
 
 
 def main() -> int:
     args = parse_args()
     repo_root = Path(args.repo_root)
-    if args.all_tests:
+    if args.all_tests or args.all_benchmarks:
         mode = "all"
-        tests = existing_tests(repo_root)
-        benchmarks: list[str] = []
+        tests = existing_tests(repo_root) if args.all_tests else []
+        benchmarks = existing_benchmarks(repo_root) if args.all_benchmarks else []
     else:
         mode, tests, benchmarks = select_targets(
             repo_root,
@@ -809,6 +845,12 @@ def main() -> int:
     if args.no_benchmarks:
         benchmarks = []
         if mode == "selected" and not tests:
+            mode = "skip"
+
+    if args.total_shards is not None:
+        tests = shard_targets(tests, args.shard_index, args.total_shards)
+        benchmarks = shard_targets(benchmarks, args.shard_index, args.total_shards)
+        if mode in ("all", "selected") and not tests and not benchmarks:
             mode = "skip"
 
     if args.force_smoke and mode == "skip":

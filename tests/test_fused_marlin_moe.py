@@ -760,7 +760,19 @@ def _check_w4a16_int4(config, dtype, apply_router_weight_on_input):
         ),
     ],
 )
+def _skip_hopper_packed_int8_gateup_silu(precision, num_tokens):
+    # TODO(Linz, ggbondbest): restore once Hopper packed INT8 gateup_silu
+    # autotune stops raising cudaErrorIllegalInstruction under
+    # flagtree==0.7.0 / triton==3.6.0 (daily #21/#22/#24).
+    if precision == "int8" and 1 < num_tokens < 16 and _is_hopper():
+        pytest.skip(
+            "Hopper packed INT8 gateup_silu autotune raises "
+            "cudaErrorIllegalInstruction on flagtree==0.7.0 / triton==3.6.0"
+        )
+
+
 def test_fused_marlin_moe_w8a16_output(precision, dtype, output_mode, shape):
+    _skip_hopper_packed_int8_gateup_silu(precision, shape[0])
     make_inputs = (
         _make_inputs_fp8_weight if precision == "fp8" else _make_inputs_w8a16_int8
     )
@@ -2074,6 +2086,7 @@ def test_fused_marlin_moe_w4a16(precision, config, dtype, apply_router_weight_on
 @pytest.mark.parametrize("precision, config, dtype, _unused", _W8A16_CASES)
 def test_fused_marlin_moe_w8a16(precision, config, dtype, _unused):
     """fused_marlin_moe W8A16: FP8 and INT8 weights."""
+    _skip_hopper_packed_int8_gateup_silu(precision, config[0])
     if precision == "fp8":
         _check_w8a16_fp8(config, dtype)
     else:

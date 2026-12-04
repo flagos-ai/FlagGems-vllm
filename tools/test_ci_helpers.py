@@ -120,6 +120,83 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
         with self.assertRaises(FileNotFoundError):
             select_tests.read_changed_files(str(self.repo_root / "missing"))
 
+    def test_shard_targets_round_robin_covers_all_without_overlap(self):
+        items = [f"tests/test_{i}.py" for i in range(10)]
+        shards = [select_tests.shard_targets(items, i, 4) for i in range(4)]
+
+        self.assertEqual([len(s) for s in shards], [3, 3, 2, 2])
+        flattened = sorted(item for shard in shards for item in shard)
+        self.assertEqual(flattened, sorted(items))
+
+    def test_shard_targets_rejects_invalid_bounds(self):
+        with self.assertRaises(ValueError):
+            select_tests.shard_targets(["a"], 0, 0)
+        with self.assertRaises(ValueError):
+            select_tests.shard_targets(["a"], 2, 2)
+        with self.assertRaises(ValueError):
+            select_tests.shard_targets(["a"], -1, 2)
+
+    def test_cli_all_benchmarks_and_sharding(self):
+        for i in range(5):
+            self.make_file(f"benchmark/test_op_{i}.py")
+        self.make_file("benchmark/test_FLA/test_nested.py")
+
+        collected = []
+        for idx in range(3):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "select_tests.py"),
+                    "--repo-root",
+                    str(self.repo_root),
+                    "--all-benchmarks",
+                    "--shard-index",
+                    str(idx),
+                    "--total-shards",
+                    "3",
+                    "--format",
+                    "json",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["mode"], "all")
+            self.assertEqual(payload["tests"], [])
+            collected.extend(payload["benchmarks"])
+
+        self.assertEqual(
+            sorted(collected),
+            [
+                "benchmark/test_FLA/test_nested.py",
+                *(f"benchmark/test_op_{i}.py" for i in range(5)),
+            ],
+        )
+
+    def test_cli_empty_shard_sets_skip_mode(self):
+        self.make_file("benchmark/test_only_one.py")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "select_tests.py"),
+                "--repo-root",
+                str(self.repo_root),
+                "--all-benchmarks",
+                "--shard-index",
+                "1",
+                "--total-shards",
+                "2",
+                "--format",
+                "github",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("mode=skip", proc.stdout)
+        self.assertIn("should_run=false", proc.stdout)
+
 
 class SelectBackendsTest(unittest.TestCase):
     registry = [
