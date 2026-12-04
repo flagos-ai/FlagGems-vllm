@@ -1029,6 +1029,18 @@ fused_qk_norm_rope:
     - [4, 3072]
     - [4, 3072]
   shape_desc: "tokens, packed_qkv_width = (num_heads_q + 2*num_heads_k) * head_dim"
+fused_q_cutedsl:
+  # tokens, num_q_heads, num_idx_heads, idx_rope_dim, has_indexer, quantize_mqa, index_rope_interleave
+  shapes:
+    - [1, 16, 16, 128, 1, 1, 1]
+    - [64, 16, 16, 128, 1, 1, 1]
+    - [512, 16, 16, 128, 1, 1, 1]
+    - [1024, 16, 16, 128, 1, 1, 1]
+    - [512, 32, 32, 128, 1, 1, 0]
+    - [512, 16, 16, 64, 1, 1, 1]
+    - [512, 16, 0, 128, 0, 1, 1]
+    - [512, 16, 16, 128, 1, 0, 1]
+  shape_desc: "tokens, num_q_heads, num_idx_heads, idx_rope_dim, has_indexer, quantize_mqa, index_rope_interleave"
 fused_mla_kv_concat:
   # vLLM tests/kernels/core/test_rotary_embedding_mla_cache_fused.py: seq_len 11/42,
   # rope_dim 64/128, block_size 16/64/256, cache auto/fp8, heads 128, num_blocks 64.

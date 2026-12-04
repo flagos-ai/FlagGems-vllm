@@ -1270,6 +1270,25 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: fused_q_cutedsl
+  description: |
+    DeepSeek-V3.2 fused query path: quantizes the MQA NoPE part, applies RoPE
+    to the PE part and packs both into an FP8 MQA query; optionally ropes and
+    quantizes the indexer query and rescales its per-token weights.
+    A portable Triton implementation serves every backend; Ascend ships
+    a dedicated specialization selected only on that vendor.
+  for:
+    - vllm.models.deepseek_v32.nvidia.ops.fused_q_cutedsl.fused_q_cutedsl
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - DSA
+    - Quantization
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
 - id: fused_q_kv_rmsnorm
   description: 'Applies RMSNorm to Q and KV tensors in a single fused kernel for DeepSeekV4
     attention.
