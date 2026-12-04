@@ -41,10 +41,22 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import 
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     fused_kimi_k3_mla_key_concat_ds_mla_insert,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_mla_kv_concat import (
+    fused_mla_kv_concat,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_moe import (  # noqa: F401
     fused_experts_impl,
     inplace_fused_experts,
     outplace_fused_experts,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_norm_rope import (  # noqa: F401
+    fused_norm_rope,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_norm_rope import (
+    fused_qk_norm_rope,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_rmsnorm_rope_gate import (
+    fused_qk_rmsnorm_rope_gate,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import (
@@ -69,6 +81,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
@@ -114,7 +127,11 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
+    "fused_mla_kv_concat",
+    "fused_norm_rope",
     "fused_q_kv_rmsnorm",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_kda_fwd",
     "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
@@ -126,6 +143,7 @@ __all__ = [
     "int8_einsum",
     "lightning_indexer",
     "mamba_mixer",
+    "marlin_gemm",
     "megamoe_int8",
     "mhc_pre_broadcast",
     "moe_permute",

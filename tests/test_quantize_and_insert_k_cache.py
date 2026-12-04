@@ -35,12 +35,7 @@ def _new_graph():
 
 pytestmark = [
     pytest.mark.quantize_and_insert_k_cache,
-    pytest.mark.skipif(
-        gems.vendor_name
-        not in ("nvidia", "mthreads", "thead", "metax", "hygon", "ascend")
-        or not _device_fn.is_available(),
-        reason="NVIDIA, MUSA, PPU, MetaX, Hygon or Ascend accelerator required",
-    ),
+    pytest.mark.usefixtures("require_quantize_and_insert_k_cache_accelerator"),
 ]
 
 
@@ -248,6 +243,7 @@ def native():
     yield reference
 
 
+@pytest.mark.op_timeout(12600)
 @pytest.mark.parametrize("binding", workload.synthetic_grid(), ids=workload.key_shape)
 def test_native_bytes(binding, native):
     _, data = workload.build_inputs(binding, torch.bfloat16, _TEST_DEVICE)
@@ -641,7 +637,7 @@ def test_large_cache_offset(native):
     width = 64 * 584
     allocations = 2 if _VLLM_MUSA_REFERENCE else 1
     if _device_fn.mem_get_info()[0] < allocations * (stride + width) + 512 * 1024**2:
-        pytest.skip("Insufficient GPU memory for int64 cache-offset validation")
+        pytest.fail("Insufficient GPU memory for int64 cache-offset validation")
     backing = torch.empty(stride + width, dtype=torch.uint8, device=_TEST_DEVICE)
     cache = backing.as_strided((2, width), (stride, 1))
     cache[0].fill_(165)
