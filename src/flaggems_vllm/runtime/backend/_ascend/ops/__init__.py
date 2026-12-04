@@ -71,6 +71,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_ds_m
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_marlin_moe import fused_marlin_moe
 from flaggems_vllm.runtime.backend._ascend.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
@@ -238,6 +239,7 @@ __all__ = [
     "fused_inv_rope_int8_quant",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
+    "fused_marlin_moe",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
