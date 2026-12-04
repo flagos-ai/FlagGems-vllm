@@ -716,6 +716,30 @@ def _check_w4a16_int4(config, dtype, apply_router_weight_on_input):
     assert max_diff < 0.04, f"max_diff={max_diff:.4f}"
 
 
+def _skip_hopper_multistage_w8a16(
+    precision, num_tokens, hidden_size=0, intermediate_size=0
+):
+    # TODO(Linz, ggbondbest): restore once Hopper multi-stage W8A16 MoE kernels
+    # stop raising cudaErrorIllegalInstruction under flagtree==0.7.0 /
+    # triton==3.6.0 (daily #21/#22/#24, PR #1628).
+    if not _is_hopper():
+        return
+    if precision == "fp8":
+        pytest.skip(
+            "Hopper multi-stage FP8 W8A16 MoE raises "
+            "cudaErrorIllegalInstruction on flagtree==0.7.0 / triton==3.6.0"
+        )
+    if (
+        precision == "int8"
+        and num_tokens < 16
+        and not (num_tokens == 1 and hidden_size >= 1024 and intermediate_size >= 1024)
+    ):
+        pytest.skip(
+            "Hopper multi-stage INT8 W8A16 MoE raises "
+            "cudaErrorIllegalInstruction on flagtree==0.7.0 / triton==3.6.0"
+        )
+
+
 @pytest.mark.parametrize(
     "precision",
     [
@@ -760,19 +784,8 @@ def _check_w4a16_int4(config, dtype, apply_router_weight_on_input):
         ),
     ],
 )
-def _skip_hopper_packed_int8_gateup_silu(precision, num_tokens):
-    # TODO(Linz, ggbondbest): restore once Hopper packed INT8 gateup_silu
-    # autotune stops raising cudaErrorIllegalInstruction under
-    # flagtree==0.7.0 / triton==3.6.0 (daily #21/#22/#24).
-    if precision == "int8" and 1 < num_tokens < 16 and _is_hopper():
-        pytest.skip(
-            "Hopper packed INT8 gateup_silu autotune raises "
-            "cudaErrorIllegalInstruction on flagtree==0.7.0 / triton==3.6.0"
-        )
-
-
 def test_fused_marlin_moe_w8a16_output(precision, dtype, output_mode, shape):
-    _skip_hopper_packed_int8_gateup_silu(precision, shape[0])
+    _skip_hopper_multistage_w8a16(precision, shape[0], shape[1], shape[2])
     make_inputs = (
         _make_inputs_fp8_weight if precision == "fp8" else _make_inputs_w8a16_int8
     )
@@ -804,6 +817,7 @@ def test_fused_marlin_moe_w8a16_output(precision, dtype, output_mode, shape):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_tokens", [1, 16])
 def test_fused_marlin_moe_w8a16_precision_entry(precision, dtype, num_tokens):
+    _skip_hopper_multistage_w8a16(precision, num_tokens, 1024, 1024)
     module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
     make_inputs = (
         _make_inputs_fp8_weight if precision == "fp8" else _make_inputs_w8a16_int8
@@ -847,6 +861,7 @@ def test_fused_marlin_moe_w8a16_int8_packed_dequant(dtype):
 @pytest.mark.parametrize("precision", ["int8", "fp8"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_marlin_moe_w8a16_shared_silu(monkeypatch, precision, dtype):
+    _skip_hopper_multistage_w8a16(precision, 16, 256, 512)
     module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
     make_inputs = (
         _make_inputs_fp8_weight if precision == "fp8" else _make_inputs_w8a16_int8
@@ -1167,6 +1182,7 @@ def test_fused_marlin_moe_w8a16_tuning_cache(tmp_path, blocks):
 @pytest.mark.parametrize("num_tokens", [512, 513, 1024])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_marlin_moe_w8a16_fp8_gateup_pipeline(num_tokens, dtype):
+    _skip_hopper_multistage_w8a16("fp8", num_tokens, 1024, 1024)
     module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
     configs = module._fused_moe_kernel_w8a16_gateup_fp8.fn.configs
     assert any(config.num_stages > 1 for config in configs)
@@ -1330,6 +1346,7 @@ def test_fused_marlin_moe_w8a16_group_alignment(
     dtype, precision, t, group_size, zero_points, fp32_scales
 ):
     """Exercise aligned K tiles, non-power-of-two groups, and optional zero points."""
+    _skip_hopper_multistage_w8a16(precision, t, 2 * group_size, 2 * group_size)
     torch.manual_seed(91)
     device = flaggems_vllm.device
     e, h, i, topk = 2, 2 * group_size, 2 * group_size, 1
@@ -1385,6 +1402,7 @@ def test_fused_marlin_moe_w8a16_group_alignment(
 @pytest.mark.parametrize("num_tokens", [1025, 4096, 32768])
 def test_fused_marlin_moe_w8a16_large_batch(precision, dtype, num_tokens):
     """Cover the fused large-M path and accumulation from multiple expert routes."""
+    _skip_hopper_multistage_w8a16(precision, num_tokens, 1024, 1024)
     make_inputs = (
         _make_inputs_fp8_weight if precision == "fp8" else _make_inputs_w8a16_int8
     )
@@ -2086,7 +2104,7 @@ def test_fused_marlin_moe_w4a16(precision, config, dtype, apply_router_weight_on
 @pytest.mark.parametrize("precision, config, dtype, _unused", _W8A16_CASES)
 def test_fused_marlin_moe_w8a16(precision, config, dtype, _unused):
     """fused_marlin_moe W8A16: FP8 and INT8 weights."""
-    _skip_hopper_packed_int8_gateup_silu(precision, config[0])
+    _skip_hopper_multistage_w8a16(precision, config[0], config[2], config[3])
     if precision == "fp8":
         _check_w8a16_fp8(config, dtype)
     else:
