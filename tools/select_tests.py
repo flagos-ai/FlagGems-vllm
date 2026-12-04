@@ -765,6 +765,21 @@ def read_changed_files(path: str | None) -> list[str]:
     return data.decode("utf-8", errors="surrogateescape").splitlines()
 
 
+def read_blacklist(path: str | None) -> set[str]:
+    """Load target paths to exclude, supporting '#'-prefixed and inline comments."""
+    if not path:
+        return set()
+    blacklist_path = Path(path)
+    if not blacklist_path.exists():
+        raise FileNotFoundError(f"blacklist input does not exist: {path}")
+    excluded: set[str] = set()
+    for raw_line in blacklist_path.read_text(encoding="utf-8").splitlines():
+        entry = raw_line.split("#", 1)[0].strip()
+        if entry:
+            excluded.add(normalize_path(entry))
+    return excluded
+
+
 def shard_targets(targets: list[str], shard_index: int, total_shards: int) -> list[str]:
     """Slice sorted targets round-robin so every shard stays balanced."""
     if total_shards < 1:
@@ -809,6 +824,10 @@ def parse_args() -> argparse.Namespace:
         help="total number of shards when splitting selected targets",
     )
     parser.add_argument(
+        "--blacklist",
+        help="file listing test/benchmark paths to exclude",
+    )
+    parser.add_argument(
         "--force-smoke",
         action="store_true",
         help="run the environment smoke lane even when no target was selected",
@@ -845,6 +864,13 @@ def main() -> int:
     if args.no_benchmarks:
         benchmarks = []
         if mode == "selected" and not tests:
+            mode = "skip"
+
+    blacklist = read_blacklist(args.blacklist)
+    if blacklist:
+        tests = [target for target in tests if target not in blacklist]
+        benchmarks = [target for target in benchmarks if target not in blacklist]
+        if mode in ("all", "selected") and not tests and not benchmarks:
             mode = "skip"
 
     if args.total_shards is not None:

@@ -112,6 +112,7 @@ jobs:
           source "${VENV_DIR}/bin/activate"
           python tools/select_tests.py \
             --all-tests \
+            --blacklist tools/daily-python-op-blacklist.txt \
             --shard-index "${{ matrix.shard_index }}" \
             --total-shards 4 \
             --format github >> "$GITHUB_OUTPUT"

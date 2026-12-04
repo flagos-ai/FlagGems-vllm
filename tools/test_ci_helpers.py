@@ -197,6 +197,45 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
         self.assertIn("mode=skip", proc.stdout)
         self.assertIn("should_run=false", proc.stdout)
 
+    def test_cli_blacklist_excludes_targets_before_sharding(self):
+        for i in range(4):
+            self.make_file(f"tests/test_op_{i}.py")
+        blacklist = self.repo_root / "blacklist.txt"
+        blacklist.write_text(
+            "# comment line\n\ntests/test_op_1.py # inline reason\n",
+            encoding="utf-8",
+        )
+
+        collected = []
+        for idx in range(2):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "select_tests.py"),
+                    "--repo-root",
+                    str(self.repo_root),
+                    "--all-tests",
+                    "--blacklist",
+                    str(blacklist),
+                    "--shard-index",
+                    str(idx),
+                    "--total-shards",
+                    "2",
+                    "--format",
+                    "json",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            payload = json.loads(proc.stdout)
+            collected.extend(payload["tests"])
+
+        self.assertEqual(
+            sorted(collected),
+            ["tests/test_op_0.py", "tests/test_op_2.py", "tests/test_op_3.py"],
+        )
+
 
 class SelectBackendsTest(unittest.TestCase):
     registry = [
