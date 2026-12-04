@@ -20,7 +20,6 @@ import triton.language as tl
 
 from flaggems_vllm.utils import libentry, libtuner
 
-
 _QSA_COMPRESS_ASCEND_CONFIGS = [
     triton.Config(
         {"EARLY_EXIT": early_exit, "T_PER_PROG": rows_per_program},
@@ -178,7 +177,9 @@ def _compress_qsa_groups_ascend_kernel(
                 first_position = end_position - COMPRESS_RATIO + 1
                 if LOAD_ROPE_POSITIONS:
                     first_from_raw = first_position >= chunk_start_position
-                    raw_first_row = query_row_start + first_position - chunk_start_position
+                    raw_first_row = (
+                        query_row_start + first_position - chunk_start_position
+                    )
                     raw_position_values = tl.load(
                         raw_positions_ptr
                         + raw_first_row * stride_raw_positions_row
