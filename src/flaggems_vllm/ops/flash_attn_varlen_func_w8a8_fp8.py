@@ -199,7 +199,7 @@ def softmax_rescale(
     S,
     row_max,
     row_sum,
-    softmax_scale_log2e: tl.constexpr,
+    softmax_scale_log2e,
     is_border: tl.constexpr,
     fp8_p_max: tl.constexpr,
     # is_init: tl.constexpr
@@ -1517,6 +1517,7 @@ def load_from_kvcache(
     k_page_stride,
     BLOCK_K: tl.constexpr,
     boundary_check: tl.constexpr = False,
+    masked_width=None,
 ):
     cache_offset = virtual_to_cache_offset(
         virtual_index,
@@ -1535,10 +1536,11 @@ def load_from_kvcache(
         bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
         bV = tl.load(v_ptr_base + v_offset, mask=bV_mask, other=0.0)
     else:
-        bK_mask = (tl.arange(0, BLOCK_K)[:, None] < d) & (
+        width = d if masked_width is None else masked_width
+        bK_mask = (tl.arange(0, BLOCK_K)[:, None] < width) & (
             virtual_index[None, :] < max_virtual_index[None, :]
         )
-        bV_mask = (tl.arange(0, BLOCK_K)[None, :] < d) & (
+        bV_mask = (tl.arange(0, BLOCK_K)[None, :] < width) & (
             virtual_index[:, None] < max_virtual_index[:, None]
         )
         bK = tl.load(k_ptr_base + k_offset, mask=bK_mask, other=0.0)
@@ -1652,7 +1654,15 @@ def flash_varlen_fwd_kernel(
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
     PV_DOT: tl.constexpr = _fp8_pv_dot,
+    masked_width=None,
+    runtime_scale=None,
+    runtime_scale_log2=None,
 ):
+    width = d if masked_width is None else masked_width
+    score_scale = scale_softmax if runtime_scale is None else runtime_scale
+    score_scale_log2 = (
+        scale_softmax_log2 if runtime_scale_log2 is None else runtime_scale_log2
+    )
     m_block = tl.program_id(0)
     bid = tl.program_id(1)
     # The varlen grid has only three dimensions, so encode both the head
@@ -1737,7 +1747,7 @@ def flash_varlen_fwd_kernel(
 
     gQ = tl.make_block_ptr(
         base=q_ptr + q_offset + q_row_offset,
-        shape=(q_len, d),
+        shape=(q_len, width),
         strides=(q_row_stride, 1),
         offsets=(0, 0),
         block_shape=(BLOCK_M, BLOCK_K),
@@ -1757,7 +1767,7 @@ def flash_varlen_fwd_kernel(
     if is_alibi:
         alibi_offset = bid * alibi_slopes_batch_stride + hid
         alibi_slope = tl.load(alibi_slopes_ptr + alibi_offset)
-        alibi_slope /= scale_softmax
+        alibi_slope /= score_scale
     else:
         alibi_slope = 0.0
 
@@ -1786,6 +1796,7 @@ def flash_varlen_fwd_kernel(
                 k_row_stride,
                 k_page_stride,
                 BLOCK_K=BLOCK_K,
+                masked_width=masked_width,
                 boundary_check=True,
             )
         else:
@@ -1794,7 +1805,7 @@ def flash_varlen_fwd_kernel(
             v_ptr_seq = v_ptr_base + k_bos * k_row_stride
             gK = tl.make_block_ptr(
                 base=k_ptr_seq,
-                shape=(k_len, d),
+                shape=(k_len, width),
                 strides=(k_row_stride, 1),
                 offsets=(start_n, 0),
                 block_shape=(BLOCK_N, BLOCK_K),
@@ -1802,7 +1813,7 @@ def flash_varlen_fwd_kernel(
             )
             gV = tl.make_block_ptr(
                 base=v_ptr_seq,
-                shape=(k_len, d),
+                shape=(k_len, width),
                 strides=(k_row_stride, 1),
                 # For non-paged varlen attention, load only the V slice for
                 # the current D split.
@@ -1864,7 +1875,7 @@ def flash_varlen_fwd_kernel(
             S,
             rowmax_,
             rowsum_,
-            softmax_scale_log2e=scale_softmax_log2,
+            softmax_scale_log2e=score_scale_log2,
             is_border=True,
             fp8_p_max=fp8_p_max,
         )
@@ -1917,6 +1928,7 @@ def flash_varlen_fwd_kernel(
                 k_row_stride,
                 k_page_stride,
                 BLOCK_K=BLOCK_K,
+                masked_width=masked_width,
             )
         else:
             start_n = n_block * BLOCK_N
@@ -1924,7 +1936,7 @@ def flash_varlen_fwd_kernel(
             v_ptr_seq = v_ptr_base + k_bos * k_row_stride
             gK = tl.make_block_ptr(
                 base=k_ptr_seq,
-                shape=(k_len, d),
+                shape=(k_len, width),
                 strides=(k_row_stride, 1),
                 offsets=(start_n, 0),
                 block_shape=(BLOCK_N, BLOCK_K),
@@ -1932,7 +1944,7 @@ def flash_varlen_fwd_kernel(
             )
             gV = tl.make_block_ptr(
                 base=v_ptr_seq,
-                shape=(k_len, d),
+                shape=(k_len, width),
                 strides=(k_row_stride, 1),
                 # For non-paged varlen attention, load only the V slice for
                 # the current D split.
@@ -1995,7 +2007,7 @@ def flash_varlen_fwd_kernel(
             S,
             rowmax_,
             rowsum_,
-            softmax_scale_log2e=scale_softmax_log2,
+            softmax_scale_log2e=score_scale_log2,
             is_border=is_local,
             fp8_p_max=fp8_p_max,
         )
@@ -2031,7 +2043,7 @@ def flash_varlen_fwd_kernel(
     lse = tl.where(
         rowsum_ == 0 | (rowsum_ != rowsum_),
         float("inf"),
-        rowmax_ * scale_softmax
+        rowmax_ * score_scale
         + tl.log(rowsum_ * (1.0 / 256.0 if fp8_p_max == 448.0 else 1.0)),
     )
     inv_sum = tl.where(rowsum_ == 0 | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_)
@@ -2045,7 +2057,7 @@ def flash_varlen_fwd_kernel(
 
     gO = tl.make_block_ptr(
         base=o_ptr + o_offset + o_row_offset,
-        shape=(q_len, d),
+        shape=(q_len, width),
         strides=(o_row_stride, 1),
         # Each varlen split-D CTA writes only its current D64 output slice.
         offsets=(0, d_start),
@@ -2855,7 +2867,28 @@ def mha_varlan_fwd(
             batch_size,
             num_heads * num_d_splits,
         )
-        kernel = cfg_params.pop("kernel", flash_varlen_fwd_kernel)[grid]
+        entry = cfg_params.pop("kernel", flash_varlen_fwd_kernel)
+        if (
+            runtime.device.vendor_name == "nvidia"
+            and get_config is _get_varlen_fwd_config
+            and entry is flash_varlen_fwd_kernel
+            and head_size & (head_size - 1)
+            and max_seqlen_q <= 256
+            and not is_softcap
+            and not is_alibi
+        ):
+            # Short queries with non-power-of-two heads already mask the last
+            # tile. Share the binary across widths with the same tile layout;
+            # longer prefills keep their specialized dimensions and scales.
+            cfg_params.update(
+                masked_width=head_size,
+                runtime_scale=params.scale_softmax,
+                runtime_scale_log2=params.scale_softmax_log2,
+            )
+            params.d = params.d_rounded = 0
+            params.scale_softmax = params.scale_softmax_log2 = 1.0
+            args = params.args()
+        kernel = entry[grid]
 
         logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
         if not cfg_params.pop("split_short_k", True):
