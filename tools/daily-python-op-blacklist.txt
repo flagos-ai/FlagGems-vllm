@@ -1,0 +1,5 @@
+# NVIDIA daily python-op only; PR and other backend tests remain enabled.
+# Daily #21/#22/#24 & PR #1628: Hopper multi-stage W8A16 MoE kernels raise
+# cudaErrorIllegalInstruction under flagtree==0.7.0 / triton==3.6.0 and poison
+# the process CUDA context for remaining tests. Remove once fixed.
+tests/test_fused_marlin_moe.py # Hopper multi-stage W8A16 MoE cudaErrorIllegalInstruction (TODO: Linz/ggbondbest).
