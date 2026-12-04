@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import logging
 import os
+from functools import lru_cache
+from pathlib import Path
 
 import pytest
 import torch
@@ -44,6 +47,14 @@ BUILTIN_MARKS = (
 REGISTERED_MARKS = []
 TEST_RESULTS = {}
 REPORT_FILE = "benchmark_result.json"
+
+
+def report_below_target(message):
+    """Report a speedup miss when the MetaX runner opts in."""
+    if vendor_name == "metax" and os.environ.get("FLAGGEMS_REPORT_ONLY_SPEEDUP") == "1":
+        print(f"[BELOW_TARGET] {message}")
+    else:
+        pytest.fail(message)
 
 
 def update_result(op, data):
@@ -90,11 +101,80 @@ class BenchConfig:
         self.shape_file = os.path.join(os.path.dirname(__file__), "core_shapes.yaml")
         self.query = False
         self.parallel = 0
-        # NVIDIA baseline data loaded from --base-data; None means "not enabled",
-        # in which case behavior is identical to before this option existed.
+        # Selected per test so mixed benchmark sessions use the correct reference.
         self.base_data = None
+        # Model profiling YAML loaded from --model-profile; None means disabled.
+        # When set, each op's profiling.prefill/decode metadata is attached to
+        # BenchmarkMetrics.time_share so it appears as an extra column.
+        self.model_profile = None
+        self.performance_summaries = {}
 
 
+H100_DATA_DIR = Path(__file__).resolve().parent / "base_data"
+H100_OPERATORS = (
+    "fused_mla_kv_concat",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
+    "mamba_mixer2",
+    "moe_permute",
+    "moe_unpermute",
+    "quantize_and_insert_k_cache",
+)
+
+
+@lru_cache(maxsize=None)
+def read_baseline(path):
+    with open(path, encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a baseline JSON object in {path}")
+
+    # Large collections store identical timing and workload fields once per op.
+    # Expand them into the same record format as the NVIDIA collector.
+    for op in H100_OPERATORS:
+        entry = data.get(op, {})
+        if not isinstance(entry, dict):
+            continue
+        defaults = entry.pop("record_defaults", {})
+        config_defaults = entry.pop("config_defaults", {})
+        if not (defaults or config_defaults):
+            continue
+        for variants in entry["shapes"].values():
+            for record in variants.values():
+                for key, value in defaults.items():
+                    record.setdefault(key, value)
+                for key, value in config_defaults.items():
+                    record["config"].setdefault(key, value)
+    return data
+
+
+def baseline_path(op, override=None):
+    """Keep the selected file's own chip factors and collection metadata."""
+    if override:
+        path = Path(override)
+        if op in read_baseline(path):
+            return path
+    return H100_DATA_DIR / f"{op}_h100.json"
+
+
+def check_h100_baseline(vendor, override, op):
+    path = baseline_path(op, override)
+    data = read_baseline(path)
+    factors = data["_scaling_factors"]
+    if factors["reference_chip"] != "H100" or not any(
+        chip["vendor"] == vendor for chip in factors["chips"]
+    ):
+        raise ValueError(f"{path} has no H100 scaling factors for {vendor}")
+    shapes = data[op]["shapes"]
+    if not shapes:
+        raise ValueError(f"{path} has no H100 records for {op}")
+    print(
+        f"{op}: {len(shapes)} shape keys, {path}, SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}"
+    )
+    return data
+
+
+@lru_cache(maxsize=None)
 def _load_base_data(path):
     """Load the NVIDIA baseline JSON for the optional 'vs Base' column.
 
@@ -106,8 +186,7 @@ def _load_base_data(path):
         print("[base-data] 未指定 --base-data，'vs Base' 列关闭。")
         return None
     try:
-        with open(path, "r") as f:
-            data = json.load(f)
+        data = read_baseline(path)
         n_ops = sum(1 for k in data if not k.startswith("_"))
         has_sf = "_scaling_factors" in data
         print(
@@ -120,7 +199,39 @@ def _load_base_data(path):
         return None
 
 
+def _load_model_profile(path):
+    """Load a model-profiling shapes YAML for the optional 'Time Share' column.
+
+    Returns a dict  {op_name: {"prefill": {...}, "decode": {...}}}  extracted
+    from each op's ``profiling:`` sub-block, or None on error.  Never raises.
+    """
+    if not path:
+        return None
+    try:
+        with open(path, "r") as f:
+            data = yaml.safe_load(f)
+        if not isinstance(data, dict):
+            print(f"[model-profile] {path} 不是有效的 mapping，'Time Share' 列关闭。")
+            return None
+        result = {}
+        for op_name, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            profiling = entry.get("profiling")
+            if isinstance(profiling, dict):
+                result[op_name] = profiling
+        return result or None
+    except (OSError, ValueError, Exception) as e:
+        print(f"[model-profile] 加载失败 {path}: {e}；'Time Share' 列关闭。")
+        return None
+
+
 def pytest_addoption(parser):
+    parser.addoption(
+        "--moe-model-config",
+        default=None,
+        help="Local model config.json for MoE permute/unpermute vLLM batch sweeps; default: Mixtral-8x7B.",
+    )
     parser.addoption(
         (
             "--mode" if vendor_name != "kunlunxin" else "--fg_mode"
@@ -148,13 +259,19 @@ def pytest_addoption(parser):
     parser.addoption(
         "--warmup",
         default=consts.DEFAULT_WARMUP_TIME,
-        help="Time(ms) of warmup runs before benchmark run.",
+        help=(
+            "Warmup budget in ms for generic benchmarks. Mamba2, MoE permute/"
+            "unpermute and quantize_and_insert_k_cache use fixed 10 warmup calls."
+        ),
     )
 
     parser.addoption(
         "--iter",
         default=consts.DEFAULT_ITER_TIME,
-        help="Time(ms) of reps for each benchmark run.",
+        help=(
+            "Sampling budget in ms for generic benchmarks. Mamba2, MoE permute/"
+            "unpermute and quantize_and_insert_k_cache use fixed 50 timed calls."
+        ),
     )
 
     parser.addoption(
@@ -206,9 +323,25 @@ def pytest_addoption(parser):
         required=False,
         help=(
             "Path to an NVIDIA baseline JSON (e.g. op_perf_baseline.json). "
-            "When provided, an extra 'vs Base' column comparing each result "
-            "against the baseline latency is shown. If omitted or unreadable, "
-            "the column is silently N/A and behavior is unchanged."
+            "Cross-platform H100 comparisons use the supplied file when it covers "
+            "the operator, otherwise they use benchmark/base_data/<operator>_h100.json. "
+            "Other benchmarks use this option for the optional 'vs Base' column."
+        ),
+    )
+
+    parser.addoption(
+        "--model-profile",
+        action="store",
+        default=None,
+        required=False,
+        help=(
+            "Path to a model-profiling shapes YAML "
+            "(e.g. benchmark/model_shapes/285B.yaml). "
+            "When provided: (1) --shape_file is overridden with this path, "
+            "so only shapes defined in the YAML are benchmarked; "
+            "(2) each op's profiling.prefill/decode metadata (kernel_pct, "
+            "kernel_calls) is loaded and shown as a 'Time Share' column. "
+            "Ops not present in the YAML are silently skipped."
         ),
     )
 
@@ -238,7 +371,7 @@ def pytest_addoption(parser):
         default=0,
         help=(
             "Enable multi-GPU parallel benchmark execution across shapes. "
-            "Example: --parallel 8 means using GPU 0~7 in parallel. "
+            "Example: --parallel 8 uses the first eight visible GPUs. "
             "Default 0 means serial execution."
         ),
     )
@@ -257,6 +390,12 @@ def pytest_configure(config):
     global Config  # noqa: F824
     global REPORT_FILE
     global REGISTERED_MARKS
+
+    # Register op_timeout marker for per-operator timeout control
+    config.addinivalue_line(
+        "markers",
+        "op_timeout(seconds): specify timeout in seconds for this operator benchmark",
+    )
 
     Config = BenchConfig()
 
@@ -290,7 +429,21 @@ def pytest_configure(config):
     shape_file_str = config.getoption("--shape_file")
     Config.shape_file = shape_file_str
 
-    Config.base_data = _load_base_data(config.getoption("--base-data"))
+    # Load after collection: some benchmarks compare only live native kernels.
+    # They must never open a historical baseline, even if --base-data is passed.
+
+    # --model-profile: load profiling YAML and force --shape_file to it so
+    # only the ops/shapes defined there are benchmarked.
+    model_profile_path = config.getoption("--model-profile")
+    if model_profile_path:
+        loaded = _load_model_profile(model_profile_path)
+        if loaded is not None:
+            Config.model_profile = loaded
+            Config.shape_file = model_profile_path
+            print(
+                f"[model-profile] 已加载 {model_profile_path}："
+                f"{len(loaded)} 个算子；--shape_file 已覆盖为该文件。"
+            )
 
     Config.record_log = config.getoption("--record") == "log"
     Config.record_json = config.getoption("--record") == "json"
@@ -433,12 +586,52 @@ def pytest_runtest_logreport(report):
         _record_outcome(op, report.outcome, report.nodeid, reason)
 
 
+def _write_performance_summaries(terminalreporter):
+    for op, summary in Config.performance_summaries.items():
+        threshold = summary["threshold"]
+        rows = sorted(
+            summary["below_threshold"], key=lambda row: row["normalized_speedup"]
+        )
+        terminalreporter.section(f"{op} 等效性能汇总（提示阈值 {threshold:g}）")
+        terminalreporter.write_line(
+            f"测量点数：{summary['measured_points']}；"
+            f"等效加速比低于 {threshold:g} 的 case：{len(rows)}"
+        )
+        for index, row in enumerate(rows, 1):
+            dims = row["dims"]
+            mode = (
+                f" | {'scratch' if row['scratch'] else 'allocate'}"
+                if "scratch" in row
+                else ""
+            )
+            terminalreporter.write_line(
+                f"{index}. {row['baseline_key']} | {row['dtype']}{mode}"
+            )
+            dimensions = (
+                f"T={dims['T']} H={dims['H']} E={dims['E']} "
+                f"Top-K={dims['K']} EP={dims['EP']}"
+                if "T" in dims
+                else " ".join(f"{key}={value}" for key, value in dims.items())
+            )
+            terminalreporter.write_line(
+                f"   {dimensions} | "
+                f"H100={row['h100_latency_ms']:.6f}ms "
+                f"{summary.get('backend_label', 'PPU')}={row['gems_latency_ms']:.6f}ms "
+                f"factor={row['hardware_factor']:.6f} "
+                f"等效加速比={row['normalized_speedup']:.6f}"
+            )
+
+
+@pytest.hookimpl(trylast=True)
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
     """Combine and dump the result into JSON."""
+    _write_performance_summaries(terminalreporter)
     if not Config.record_json:
         return
 
     data = TEST_RESULTS
+    for op, summary in Config.performance_summaries.items():
+        data.setdefault(op, {})["performance_summary"] = summary
     if os.path.exists(REPORT_FILE):
         with open(REPORT_FILE, "r") as f:
             existing_data = json.load(f)
@@ -449,6 +642,33 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         json.dump(data, f, indent=2, default=str)
 
 
+def _configure_baseline(config, item_path):
+    path = Path(item_path)
+    op = path.stem[5:] if path.name.startswith("test_") else None
+    is_benchmark = path.parent == Path(__file__).resolve().parent
+    if is_benchmark and vendor_name == "nvidia" and op == "moe_unpermute":
+        Config.base_data = None
+        return
+
+    selected = config.getoption("--base-data")
+    if (
+        is_benchmark
+        and op in H100_OPERATORS
+        and vendor_name in ("ascend", "hygon", "metax", "mthreads", "thead")
+    ):
+        # Fail visibly when a required baseline is unreadable. Only an absent
+        # operator in a valid override falls back to the bundled records.
+        Config.base_data = read_baseline(baseline_path(op, selected))
+    else:
+        Config.base_data = _load_base_data(selected)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    _configure_baseline(item.config, item.path)
+
+
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
     collect_marks_file = config.getoption("--collect-marks")
     if not collect_marks_file:

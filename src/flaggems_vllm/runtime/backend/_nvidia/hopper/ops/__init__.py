@@ -14,19 +14,37 @@
 
 import triton
 
+from flaggems_vllm.utils import triton_version_utils as _triton_version_utils
+
+if triton.__version__ >= "3.4":
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.deep_gemm_fp8_o_proj import (  # noqa: F401
+        deep_gemm_fp8_o_proj,
+    )
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.w8a8_block_matmul import (  # noqa: F401
+        w8a8_block_matmul,
+    )
+
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_combine_norm import (
     hc_combine_norm,
 )
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_silu import hc_silu
-from flaggems_vllm.utils import triton_version_utils as _triton_version_utils
 
-if triton.__version__ >= "3.4":
-    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.w8a8_block_fp8_matmul import (  # noqa: F401
-        w8a8_block_fp8_matmul,
+__all__ = [
+    "deep_gemm_fp8_o_proj",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
+    "w8a8_block_matmul",
+]
+
+# The compiled launcher uses the Triton 3.6 calling convention.
+if triton.__version__.startswith("3.6."):
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (  # noqa: E501
+        fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert,
     )
 
-__all__ = ["hc_combine_norm", "hc_gate_mix", "hc_silu", "w8a8_block_fp8_matmul"]
+    __all__.append(fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert.__name__)
 
 if _triton_version_utils.has_triton_tle(3, 6, 0):
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops.megamoe import (  # noqa: F401

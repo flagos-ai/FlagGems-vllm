@@ -219,6 +219,7 @@ def _check(args, implementation, reference):
 
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 @pytest.mark.parametrize("has_logits", [True, False])
+@pytest.mark.hc_combine_norm
 def test_all_native_dtypes(has_logits, dtype, implementation, reference):
     case = baseline.binding(
         3, 17, dtype, hc=3, layout="packed", shared=True, has_logits=has_logits

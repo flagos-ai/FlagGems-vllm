@@ -119,6 +119,7 @@ def _check(args, implementation, reference):
 
 
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.hc_silu
 def test_native_dtypes(dtype, implementation, reference):
     if not hasattr(torch, dtype):
         pytest.skip(f"installed Torch does not expose {dtype}")
