@@ -110,8 +110,8 @@ class GumbelSampleBenchmark(base.Benchmark):
         candidate = self._measure(self.gems_op, args, kwargs)
         workload.assert_output(binding, self.gems_op(*args, **kwargs))
         cfg = workload.config(binding, torch.float32)
-        native = self.torch_op = workload.native(
-            device=args[0].device, vendor=flaggems_vllm.vendor_name
+        native = self.torch_op = workload.native_for_case(
+            binding, device=args[0].device, vendor=flaggems_vllm.vendor_name
         )
         identity = workload.native_identity()
         native_reason = workload.NATIVE_UNAVAILABLE_REASON
@@ -159,15 +159,16 @@ class GumbelSampleBenchmark(base.Benchmark):
             )
             metric.update(comparison)
             row.update(comparison)
-        if native is not None or flaggems_vllm.vendor_name == "ascend":
+        # A reference unavailable at load time still permits candidate timing.
+        if native is not None:
             try:
-                if native is None:
-                    raise RuntimeError(
-                        f"Ascend native resolution failed: {native_reason}"
-                    )
+                native_args, native_kwargs = workload.native_arguments(
+                    binding, args, kwargs
+                )
                 policy = (
                     {"allow_accuracy_warning": True}
                     if flaggems_vllm.vendor_name == "ascend"
+                    and not identity["semantic_profile"]["greedy_only"]
                     else {}
                 )
                 qualifications = {}
@@ -207,7 +208,7 @@ class GumbelSampleBenchmark(base.Benchmark):
                             f"stage={stage}: " + json.dumps(receipt, sort_keys=True)
                         )
                     if stage == "pre_timing":
-                        native_time = self._measure(native, args, kwargs)
+                        native_time = self._measure(native, native_args, native_kwargs)
                 baseline_kind = (
                     "native_vllm_accuracy_warning"
                     if qualification["status"] == "accuracy_warning"

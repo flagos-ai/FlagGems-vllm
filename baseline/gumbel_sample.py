@@ -8,6 +8,8 @@ Candidate benchmarks pass qualify=False and explicitly qualify any native.
 Set GUMBEL_NATIVE_SOURCE_ROOT to a task-private vLLM source tree containing the
 three source files named in NATIVE_SOURCE to avoid changing an installed vLLM package.
 The returned callable is the unmodified selected vLLM function, not a wrapper.
+Case-aware benchmarks can also use the audited vLLM 0.24 greedy subset;
+native_for_case() and native_arguments() guard that per-case adaptation.
 """
 
 import ast
@@ -64,6 +66,10 @@ _NATIVE_DEVICE = None
 _NATIVE_IDENTITY = {"status": "not_resolved"}
 _NATIVE_HASHES_CHECKED = {}
 _QUALIFICATIONS = {}
+_LEGACY_SOURCE_SHA256 = (
+    "12d439c9ce71d2b6720accc2666531fb5df7f6466085284814ae40b18db684d2"
+)
+_V032_SOURCE_SHA256 = "c14a5fa1899a9ff320c62f29bd161be4a4f0fa124ecf26a28681f0f3d143868e"
 
 # Independent integer known answers frozen before the candidate implementation.
 _KAT_INPUTS = (
@@ -230,7 +236,11 @@ def _device_context(device, vendor):
     elif device.type == "npu" and "ascend" in lowered:
         detected = "ascend"
     elif device.type == "cuda":
-        if hip and (lowered == "bw" or "hygon" in lowered or "dcu" in lowered):
+        if hip and (
+            lowered in ("bw", "bw1000", "bw1000 64g")
+            or "hygon" in lowered
+            or "dcu" in lowered
+        ):
             detected = "hygon"
         elif not hip:
             if "ppu" in lowered:
@@ -285,7 +295,24 @@ def _check_source_unchanged(files):
             raise ValueError(f"native source changed after loading: {relative}")
 
 
-def _check_interface(module, files):
+def _semantic_profile(files):
+    source_hash = files["vllm/v1/worker/gpu/sample/gumbel.py"]["sha256"]
+    if source_hash == _LEGACY_SOURCE_SHA256:
+        return {
+            "id": "vllm-0.24-greedy-only",
+            "source_version": "0.24.0",
+            "rng_family": "triton-philox",
+            "greedy_only": True,
+        }
+    return {
+        "id": "vllm-murmur3-no-cache",
+        "source_version": "0.32.0" if source_hash == _V032_SOURCE_SHA256 else None,
+        "rng_family": "murmur3",
+        "greedy_only": False,
+    }
+
+
+def _check_interface(module, files, *, allow_legacy=False):
     for entry in files.values():
         tree = ast.parse(Path(entry["path"]).read_bytes(), filename=entry["path"])
         for node in ast.walk(tree):
@@ -309,6 +336,7 @@ def _check_interface(module, files):
         raise ValueError("native callable was replaced or wrapped")
     signature = inspect.signature(function)
     parameters = tuple(signature.parameters)
+    legacy = _semantic_profile(files)["greedy_only"] and allow_legacy
     expected = (
         "logits",
         "expanded_idx_mapping",
@@ -318,9 +346,11 @@ def _check_interface(module, files):
         "apply_temperature",
         "is_drafting",
     )
-    if parameters[:7] != expected:
+    if legacy:
+        expected = expected[:6]
+    if parameters[: len(expected)] != expected:
         raise ValueError(f"incompatible gumbel_sample input signature: {signature}")
-    signature.bind(None, None, None, None, None, True, False)
+    signature.bind(*((None,) * 5 + (True,) + (() if legacy else (False,))))
     for name, default in (
         ("use_fp64", False),
         ("logits_cache", None),
@@ -328,6 +358,8 @@ def _check_interface(module, files):
         ("logits_cache_source", None),
         ("logits_cache_row_mapping", None),
         ("bias", None),
+        ("output_processed_logits", None),
+        ("output_processed_logits_col", None),
     ):
         if (
             name in signature.parameters
@@ -335,7 +367,9 @@ def _check_interface(module, files):
         ):
             raise ValueError(f"incompatible gumbel_sample default: {name}")
     gumbel_path = files["vllm/v1/worker/gpu/sample/gumbel.py"]["path"]
-    helpers = {"gumbel_sample": gumbel_path, "murmur3_hash32": gumbel_path}
+    helpers = {"gumbel_sample": gumbel_path}
+    if not legacy:
+        helpers["murmur3_hash32"] = gumbel_path
     if _DRAFT_LOGITS in files:
         helpers["draft_logits_row"] = files[_DRAFT_LOGITS]["path"]
     for name, expected_path in helpers.items():
@@ -408,7 +442,7 @@ def _load_source(root, files):
     }
 
 
-def native(device="cuda", vendor="nvidia"):
+def _resolve_native(device, vendor, *, allow_legacy=False):
     """Resolve source identity only; device qualification is a separate gate."""
     global _NATIVE_OP, _NATIVE_MODULE, _NATIVE_DEVICE, _NATIVE_IDENTITY, NATIVE_UNAVAILABLE_REASON
     _NATIVE_OP = None
@@ -432,35 +466,45 @@ def native(device="cuda", vendor="nvidia"):
         else:
             module = importlib.import_module("vllm.v1.worker.gpu.sample.gumbel")
             root = Path(module.__file__).resolve().parents[5]
-            # vLLM 0.32 implements cache indexing inline and has no draft_logits.py.
+            # Installed samplers may implement cache indexing inline.
             files = _source_files(
                 root,
-                uses_draft_logits=vendor != "nvidia"
-                or hasattr(module, "draft_logits_row"),
+                uses_draft_logits=hasattr(module, "draft_logits_row"),
             )
             identity = {"kind": "installed_vllm", "files": files}
         if module.triton is not importlib.import_module(
             "triton"
         ) or module.tl is not importlib.import_module("triton.language"):
             raise ValueError("native triton/tl aliases are not the recorded runtime")
-        signature = _check_interface(module, files)
+        # Collectors retain their original all-16 Murmur3 contract. Only the
+        # case-aware benchmark opts into the installed, audited legacy subset.
+        # Explicit source trees retain the existing strict loading contract.
+        signature = _check_interface(
+            module, files, allow_legacy=allow_legacy and not source_root
+        )
         _check_source_unchanged(files)
         function = module.gumbel_sample
         _NATIVE_MODULE, _NATIVE_OP = module, function
         _NATIVE_DEVICE = observed
         NATIVE_UNAVAILABLE_REASON = None
+        profile = _semantic_profile(files)
         _NATIVE_IDENTITY = {
             **identity,
             "device_identity": observed,
             "status": "resolved_unqualified",
             "semantic_reference": copy.deepcopy(NATIVE_SOURCE),
-            "source_policy": "compatible-vllm-murmur3",
+            "source_policy": (
+                "audited-vllm024-greedy-only"
+                if profile["greedy_only"]
+                else "compatible-vllm-murmur3"
+            ),
             "source_digest": _source_digest(files),
             "signature": signature,
             "torch_version": torch.__version__,
             "triton_version": module.triton.__version__,
             "triton_file": module.triton.__file__,
             "callable_module": function.__module__,
+            "semantic_profile": profile,
         }
         if vendor == "nvidia":
             print(
@@ -485,8 +529,47 @@ def native(device="cuda", vendor="nvidia"):
         return None
 
 
+def native(device="cuda", vendor="nvidia"):
+    """Collector entry: require the original all-16-case Murmur3 interface."""
+    return _resolve_native(device, vendor)
+
+
+def native_for_case(binding, device="cuda", vendor="nvidia"):
+    """Benchmark entry: permit only the audited legacy greedy intersection."""
+    global _NATIVE_OP, NATIVE_UNAVAILABLE_REASON
+    _, _, temperature = _case(binding)
+    function = _resolve_native(device, vendor, allow_legacy=True)
+    if (
+        function is not None
+        and _NATIVE_IDENTITY["semantic_profile"]["greedy_only"]
+        and temperature != 0.0
+    ):
+        NATIVE_UNAVAILABLE_REASON = (
+            "UNSUPPORTED_EXACT_RNG: vLLM 0.24 Philox differs from Murmur3; "
+            "positive-temperature native comparison is unavailable"
+        )
+        _NATIVE_OP = None
+        return None
+    return function
+
+
 def native_identity():
     return copy.deepcopy(_NATIVE_IDENTITY)
+
+
+def native_arguments(binding, args, kwargs):
+    """Route only frozen no-cache arguments; never emulate missing computation."""
+    _, _, temperature = _case(binding)
+    if _NATIVE_OP is None:
+        raise ValueError(NATIVE_UNAVAILABLE_REASON or "native case is unavailable")
+    if len(args) != 7 or kwargs or args[5:] != (True, False):
+        raise ValueError("native adaptation requires the frozen seven-argument call")
+    if _NATIVE_IDENTITY["semantic_profile"]["greedy_only"]:
+        if temperature != 0.0:
+            raise ValueError("legacy native adaptation supports only greedy sampling")
+        # vLLM 0.24's seventh positional argument is output_processed_logits.
+        return args[:6], {}
+    return args, kwargs
 
 
 def _reference_murmur3(seed, position, offsets, domain=0):
@@ -687,6 +770,10 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
         raise ValueError("qualify_native requires this provider's resolved callable")
     if _NATIVE_DEVICE is None:
         raise ValueError("native device identity was not resolved")
+    native_args, native_kwargs = native_arguments(binding, args, kwargs)
+    legacy = _NATIVE_IDENTITY["semantic_profile"]["greedy_only"]
+    if legacy and allow_accuracy_warning:
+        raise ValueError("legacy greedy comparisons require strict accuracy")
     if allow_accuracy_warning and _NATIVE_DEVICE["vendor"] != "ascend":
         raise ValueError("native accuracy warnings are permitted only for Ascend")
     device, device_api, observed = _device_context(
@@ -701,7 +788,7 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
     device_rng = device_api.get_rng_state(device).clone()
     n, v, temperature = _case(binding)
     hash_key = (id(op), str(device))
-    if observed["vendor"] == "ascend" and temperature == 0:
+    if temperature == 0 and (legacy or observed["vendor"] == "ascend"):
         hash_kat = {
             "status": "not_applicable",
             "reason": "zero temperature uses no RNG",
@@ -716,8 +803,8 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
         raise AssertionError(
             "native Murmur3 known-answer check failed: " + json.dumps(hash_kat)
         )
-    first = op(*args, **kwargs)
-    replay = op(*args, **kwargs)
+    first = op(*native_args, **native_kwargs)
+    replay = op(*native_args, **native_kwargs)
     device_api.synchronize(device)
     actual_winners = []
     for output in (first, replay):
@@ -764,7 +851,11 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
         "dtype": str(args[0].dtype),
         "device": str(device),
         "device_identity": observed,
-        "oracle": "independent NumPy integer Murmur3 and FP64 log1p, FP32 score",
+        "oracle": (
+            "independent CPU argmax; zero temperature uses no RNG"
+            if legacy
+            else "independent NumPy integer Murmur3 and FP64 log1p, FP32 score"
+        ),
         "minimum_sampling_winner_margin": (
             min(finite_margins) if finite_margins else None
         ),
@@ -780,6 +871,11 @@ def qualify_native(binding, args, kwargs, op, *, allow_accuracy_warning=False):
             json.dumps(config(binding, args[0].dtype), sort_keys=True).encode()
         ).hexdigest(),
         "native_identity": native_identity(),
+        "argument_adaptation": (
+            "omit no-op is_drafting=False for audited legacy greedy call"
+            if legacy
+            else "none"
+        ),
     }
     _QUALIFICATIONS[(key_shape(binding), str(args[0].dtype), str(device))] = (
         copy.deepcopy(report)
