@@ -32,14 +32,22 @@ try:
     load_general_plugins()
     from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
     from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
+    from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
 
-    VLLM_AVAILABLE = True
+    VLLM_AVAILABLE, FLASHMLA_UNAVAILABLE_REASON = is_flashmla_sparse_supported()
 except ImportError:
     VLLM_AVAILABLE = False
+    FLASHMLA_UNAVAILABLE_REASON = "vLLM FlashMLA reference interface is not installed"
 
 # Triton implementation under test
 import flaggems_vllm
-from flaggems_vllm.ops.flash_mla_with_kvcache import FlashMLASchedMeta
+from benchmark.test_flash_mla_with_kvcache import (
+    bw1101_model1_params,
+    make_bw1101_model1_input,
+)
+from flaggems_vllm.ops.flash_mla_with_kvcache import (
+    FlashMLASchedMeta,
+)
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
 )
@@ -186,11 +194,11 @@ def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
 
 pytestmark = [
     pytest.mark.flash_mla_with_kvcache,
-    pytest.mark.skipif(
-        not (VLLM_AVAILABLE and CUDA_AVAILABLE),
-        reason="vLLM FlashMLA and CUDA are required",
-    ),
+    pytest.mark.skipif(not CUDA_AVAILABLE, reason="a CUDA or ROCm device is required"),
 ]
+requires_vllm = pytest.mark.skipif(
+    not VLLM_AVAILABLE, reason=FLASHMLA_UNAVAILABLE_REASON
+)
 
 
 # Twenty shapes per layout, taken from decode traces: GLM-5.2 runs V32 with 64
@@ -251,6 +259,7 @@ if cfg.QUICK_MODE:
 
 
 @pytest.mark.flash_mla_with_kvcache
+@requires_vllm
 @pytest.mark.parametrize("scale_fmt", [None, "ue8m0"])
 @pytest.mark.parametrize("batch,h_q,topk,page_block_size,num_pages", V32_SHAPES)
 def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, scale_fmt):
@@ -310,6 +319,7 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
 
 
 @pytest.mark.flash_mla_with_kvcache
+@requires_vllm
 @pytest.mark.parametrize(
     "batch,h_q,topk,extra_topk,extra_page_block_size", MODEL1_SHAPES
 )
@@ -388,6 +398,7 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
     check_close(triton_lse, cuda_lse, "lse", cos_threshold=0.98)
 
 
+@requires_vllm
 def test_dense_decode_seq_q1():
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
     print("\n=== test_dense_decode_seq_q1 ===")
@@ -533,6 +544,106 @@ def test_error_sched_meta_reuse_mismatch(overrides, message):
             is_fp8_kvcache=True,
             indices=indices,
         )
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon",
+    reason="Requires a Hygon BW1101 device",
+)
+@pytest.mark.parametrize(
+    "param",
+    bw1101_model1_params(core=cfg.QUICK_MODE),
+    ids=lambda p: f"batch{p.batch}-extra-page{p.extra_page_block_size}",
+)
+def test_sparse_decode_model1_bw1101(param):
+    """Full captured capacities, out buffers and live lengths during Graph replay."""
+    import triton
+
+    if triton.runtime.driver.active.get_current_target().arch != "gfx938":
+        pytest.skip("Requires Hygon BW1101/gfx938")
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
+    q, cache, block_table, cache_seqlens, d_v, kwargs = make_bw1101_model1_input(param)
+    assert cache.shape == (param.num_pages, param.page_block_size, 1, 584)
+    assert cache.stride() == (param.page_stride, 584, 584, 1)
+    if param.extra_topk:
+        extra = kwargs["extra_k_cache"]
+        assert extra.shape == (
+            param.extra_num_pages,
+            param.extra_page_block_size,
+            1,
+            584,
+        )
+        assert extra.stride() == (param.extra_page_stride, 584, 584, 1)
+    args = (q, cache, block_table, cache_seqlens, d_v)
+    native_meta = native.get_mla_metadata()[0]
+    meta = triton_get_mla_metadata()[0]
+    expected, expected_lse = native.flash_mla_with_kvcache(*args, native_meta, **kwargs)
+    out_buffer = torch.empty_like(q)
+    actual, lse = triton_flash_mla(*args, meta, out=out_buffer, **kwargs)
+    assert actual.data_ptr() == out_buffer.data_ptr()
+    assert actual.shape == (param.batch, 1, 64, 512)
+    assert actual.dtype == torch.bfloat16
+    assert lse.shape == (param.batch, 64, 1)
+    assert lse.dtype == torch.float32
+    assert meta._bw1101_pipeline == "native_flow"
+    if param.batch == 32 and param.extra_topk:
+        assert meta._bw1101_cta_order == "head_then_longest_segment"
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
+    torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
+    assert torch.count_nonzero(actual[:, :, 1]).item() == 0
+
+    # Repeat both normal entry points with the same metadata and output storage.
+    expected, expected_lse = native.flash_mla_with_kvcache(*args, native_meta, **kwargs)
+    actual, lse = triton_flash_mla(*args, meta, out=out_buffer, **kwargs)
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
+    torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
+
+    query = q.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        results = [triton_flash_mla(*args, meta, **kwargs) for _ in range(16)]
+    for scale, kind in ((1.0, "full"), (10.0, "mixed"), (0.5, "empty"), (1.25, "full")):
+        q.copy_(query * scale)
+        lengths = kwargs["topk_length"]
+        if kind == "mixed":
+            lengths.copy_(
+                torch.tensor(
+                    [0, 1, 63, 64, 65, 127, 128, 1] * (param.batch // 8),
+                    dtype=torch.int32,
+                    device=q.device,
+                )
+            )
+            kwargs["indices"][..., 4] = -1
+        else:
+            lengths.fill_(0 if kind == "empty" else 128)
+        if param.extra_topk:
+            extra_lengths = kwargs["extra_topk_length"]
+            if kind == "mixed":
+                extra_lengths.copy_(
+                    torch.tensor(
+                        [0, 0, 1, 64, 128, 129, 511, 512] * (param.batch // 8),
+                        dtype=torch.int32,
+                        device=q.device,
+                    )
+                )
+                kwargs["extra_indices_in_kvcache"][..., 4] = -1
+            else:
+                extra_lengths.fill_(0 if kind == "empty" else 512)
+        # Native metadata is rebuilt for each changed length set, as in inference.
+        expected, expected_lse = native.flash_mla_with_kvcache(
+            *args, native.get_mla_metadata()[0], **kwargs
+        )
+        for _ in range(2):
+            for output, output_lse in results:
+                output.fill_(float("nan"))
+                output_lse.fill_(float("nan"))
+            graph.replay()
+            for output, output_lse in results:
+                torch.testing.assert_close(output, expected, rtol=0.02, atol=0.002)
+                torch.testing.assert_close(
+                    output_lse, expected_lse, rtol=5e-4, atol=5e-4
+                )
+    graph.reset()
 
 
 if __name__ == "__main__":

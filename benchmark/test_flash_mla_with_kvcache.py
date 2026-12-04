@@ -23,6 +23,7 @@ import torch
 import flaggems_vllm
 
 from . import base
+from .consts import BenchLevel
 
 try:
     from vllm.plugins import load_general_plugins
@@ -31,10 +32,12 @@ try:
     load_general_plugins()
     from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
     from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
+    from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
 
-    HAS_CUDA_FLASHMLA = True
+    HAS_CUDA_FLASHMLA, FLASHMLA_UNAVAILABLE_REASON = is_flashmla_sparse_supported()
 except ImportError:
     HAS_CUDA_FLASHMLA = False
+    FLASHMLA_UNAVAILABLE_REASON = "vLLM FlashMLA reference interface is not installed"
 
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
@@ -59,12 +62,14 @@ class TestParam:
     d_v: int = 512
     page_block_size: int = 64
     num_pages: Optional[int] = None
+    page_stride: Optional[int] = None
     is_fp8: bool = True
     have_attn_sink: bool = False
     have_topk_length: bool = False
     extra_topk: int = 0
     extra_page_block_size: int = 64
     extra_num_pages: Optional[int] = None
+    extra_page_stride: Optional[int] = None
     use_out: bool = False
     causal: bool = True
     dtype: torch.dtype = torch.bfloat16
@@ -448,7 +453,143 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
 
 
 @pytest.mark.flash_mla_with_kvcache
-@pytest.mark.skipif(not HAS_CUDA_FLASHMLA, reason="vLLM FlashMLA not installed")
+@pytest.mark.skipif(not HAS_CUDA_FLASHMLA, reason=FLASHMLA_UNAVAILABLE_REASON)
 def test_flash_mla_with_kvcache():
     bench = FlashMLAWithKVCacheBenchmark()
     bench.run()
+
+
+def bw1101_model1_params(core=False):
+    """Captured B8/16/24/32 layouts with all cache capacities and strides."""
+    cases = [(b, p) for b in (8, 16, 24, 32) for p in (0, 128, 256)]
+    if core:
+        cases = [(8, 0), (16, 128), (32, 256)]
+    return [
+        TestParam(
+            batch=batch,
+            h_q=64,
+            d_qk=512,
+            topk=128,
+            page_block_size=256,
+            num_pages=354,
+            page_stride=149760,
+            have_attn_sink=True,
+            have_topk_length=True,
+            extra_topk=512 if page else 0,
+            extra_page_block_size=page,
+            extra_num_pages=(22529 if page == 128 else 22528) if page else 0,
+            extra_page_stride=(74880 if page == 128 else 149760) if page else 0,
+            causal=False,
+        )
+        for batch, page in cases
+    ]
+
+
+def _bw1101_padded_cache(num_pages, page_size, page_stride, device):
+    storage = torch.empty(num_pages, page_stride, dtype=torch.uint8, device=device)
+    storage.fill_(0xA5)
+    # Packed MODEL1 pages place all token data before all token scales.
+    for start in range(0, num_pages, 1024):
+        count = min(1024, num_pages - start)
+        packed = generate_model1_fp8_kv_cache(count, page_size, device=device)
+        storage[start : start + count, : page_size * 584].copy_(
+            packed.reshape(count, -1)
+        )
+    return storage.as_strided(
+        (num_pages, page_size, 1, 584), (page_stride, 584, 584, 1)
+    )
+
+
+def _bw1101_indices(batch, topk, num_pages, page_size, device):
+    capacity = num_pages * page_size
+    indices = torch.randint(
+        capacity, (batch, 1, topk), dtype=torch.int32, device=device
+    )
+    indices[..., :4] = torch.tensor(
+        [0, page_size - 1, page_size, capacity - 1],
+        dtype=torch.int32,
+        device=device,
+    )
+    return indices
+
+
+def make_bw1101_model1_input(param):
+    """Build the full replay layout shared by the unit test and benchmark."""
+    _init_seed(17)
+    batch, device = param.batch, param.device
+    q = torch.randn(batch, 1, 64, 512, dtype=torch.bfloat16, device=device) * 0.1
+    cache = _bw1101_padded_cache(
+        param.num_pages, param.page_block_size, param.page_stride, device
+    )
+    indices = _bw1101_indices(
+        batch, param.topk, param.num_pages, param.page_block_size, device
+    )
+    sink = torch.randn(64, dtype=torch.float32, device=device)
+    sink[0], sink[1] = float("-inf"), float("inf")
+    kwargs = dict(
+        indices=indices,
+        topk_length=torch.full((batch,), param.topk, dtype=torch.int32, device=device),
+        attn_sink=sink,
+        is_fp8_kvcache=True,
+    )
+    if param.extra_topk:
+        kwargs.update(
+            extra_k_cache=_bw1101_padded_cache(
+                param.extra_num_pages,
+                param.extra_page_block_size,
+                param.extra_page_stride,
+                device,
+            ),
+            extra_indices_in_kvcache=_bw1101_indices(
+                batch,
+                param.extra_topk,
+                param.extra_num_pages,
+                param.extra_page_block_size,
+                device,
+            ),
+            extra_topk_length=torch.full(
+                (batch,), param.extra_topk, dtype=torch.int32, device=device
+            ),
+        )
+    return q, cache, None, None, 512, kwargs
+
+
+class BW1101Model1Benchmark(FlashMLAWithKVCacheBenchmark):
+    def __init__(self, native):
+        super().__init__()
+        self.native = native
+        self.torch_op = self._native_call
+        self.set_gems(self._gems_call)
+
+    @staticmethod
+    def get_performance_test_params():
+        return bw1101_model1_params(core=base.Config.bench_level == BenchLevel.CORE)
+
+    def get_input_iter(self, dtype):
+        for param in self.get_performance_test_params():
+            # The captured inference reuses metadata across calls at one layout.
+            self._native_metadata = self.native.get_mla_metadata()[0]
+            self._candidate_metadata = triton_get_mla_metadata()[0]
+            yield make_bw1101_model1_input(param)
+
+    def _native_call(self, *args, **kwargs):
+        return self.native.flash_mla_with_kvcache(
+            *args, self._native_metadata, **kwargs
+        )
+
+    def _gems_call(self, *args, **kwargs):
+        return triton_flash_mla(*args, self._candidate_metadata, **kwargs)
+
+
+@pytest.mark.flash_mla_with_kvcache
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon" or not torch.cuda.is_available(),
+    reason="Requires a Hygon BW1101 device",
+)
+def test_flash_mla_with_kvcache_bw1101():
+    import triton
+
+    if triton.runtime.driver.active.get_current_target().arch != "gfx938":
+        pytest.skip("Requires Hygon BW1101/gfx938")
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
+    BW1101Model1Benchmark(native).run()
