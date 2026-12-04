@@ -45,24 +45,7 @@ logger = logging.getLogger(__name__)
 __all__ = ["chunk_kda_fwd_intra_token_parallel"]
 
 
-def _prune_ascend_head_tiles(configs, named_args, **kwargs):
-    heads = kwargs["HV"]
-    if heads <= 2:
-        head_tiles = (1,)
-    elif heads <= 8:
-        head_tiles = (2,)
-    else:
-        # The narrow tile wins on short dense inputs. Packed and wider-head
-        # inputs also need the wider tile. Four and eight warps time similarly.
-        head_tiles = (2, 8)
-    return [
-        config
-        for config in configs
-        if config.kwargs["BH"] in head_tiles and config.num_warps == 4
-    ] or configs
-
-
-@triton.jit(do_not_specialize=["T", "N"])
+@triton.jit(do_not_specialize=["T", "N", "tile_base"])
 def _chunk_kda_intra_token_parallel_kernel(
     Q,
     K_ptr,
@@ -82,9 +65,17 @@ def _chunk_kda_intra_token_parallel_kernel(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     BH: tl.constexpr,
+    tile_base=None,
 ):
     token = tl.program_id(0).to(tl.int64)
-    heads = tl.program_id(1).to(tl.int64) * BH + tl.arange(0, BH)
+    head_tile = tl.program_id(1).to(tl.int64)
+    if tile_base is not None:
+        # Ascend paginates oversized grids in flattened token/head-tile order.
+        tile = tile_base + token
+        head_tiles = tl.cdiv(HV, BH)
+        token = tile // head_tiles
+        head_tile = tile % head_tiles
+    heads = head_tile * BH + tl.arange(0, BH)
     if IS_VARLEN:
         # Upper-bound search also handles empty sequences between real tokens.
         if token >= tl.load(Cu + N).to(tl.int64):
@@ -128,11 +119,10 @@ def _chunk_kda_intra_token_parallel_kernel(
         tl.store(Akk + (token * HV + heads) * BC + j - sub_begin, kk, heads < HV)
 
 
-def _tune_intra_kernel(configs, key, prune_configs_by=None):
+def _tune_intra_kernel(configs, key):
     tuner = libtuner(
         configs=configs,
         key=key,
-        prune_configs_by=prune_configs_by,
         use_cuda_graph=False,
     )
     return libentry()(tuner(_chunk_kda_intra_token_parallel_kernel))
@@ -151,11 +141,7 @@ if _vendor == "metax":
     _metax_short_dense_kernel = _tune_intra_kernel(
         _configs + _short_dense_configs, [*_tune_keys, "T"]
     )
-_intra_kernel = _tune_intra_kernel(
-    _configs,
-    _tune_keys,
-    {"early_config_prune": _prune_ascend_head_tiles} if _vendor == "ascend" else None,
-)
+_intra_kernel = _tune_intra_kernel(_configs, _tune_keys)
 
 
 def chunk_kda_fwd_intra_token_parallel(
@@ -290,7 +276,17 @@ def chunk_kda_fwd_intra_token_parallel(
     ):
         kernel = _metax_short_dense_kernel
     with torch_device_fn.device(q.device):
-        kernel[grid](
+        if _vendor == "ascend":
+            from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_intra_token_parallel import (
+                get_intra_launch,
+            )
+
+            launch = get_intra_launch(
+                kernel, B * T, triton.cdiv(HV, _configs[0].kwargs["BH"])
+            )
+        else:
+            launch = kernel[grid]
+        launch(
             q,
             k,
             gk,

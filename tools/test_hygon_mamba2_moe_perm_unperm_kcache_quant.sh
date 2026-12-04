@@ -76,11 +76,11 @@ run_step() {
 
 run_all() {
     local result=0 op
-    printf 'Repository: %s\nResults: %s\nPerformance level: %s\nH100 baseline: %s\n' \
+    printf 'Repository: %s\nResults: %s\nPerformance level: %s\nNVIDIA baseline: %s\n' \
         "$repo_dir" "$run_dir" "$level" "${base_data:-$repo_dir/benchmark/base_data/}"
     printf 'Correctness: full shared matrix, CPU reference, real Hygon candidate.\n'
     printf 'Timing: no Graph; 10 warmup calls; mean of 50 device Event samples.\n'
-    printf 'Equivalent speedup = H100 latency_ms / Hygon latency_ms / hardware factor.\n'
+    printf 'Equivalent speedup = baseline latency_ms / Hygon latency_ms / hardware factor.\n'
     printf 'Performance target: >= 0.9; below-target points fail performance checks.\n'
 
     if ! run_step environment "$python_bin" - "${ops[@]}" <<'PY'
@@ -156,7 +156,7 @@ PYBASE
         done
     else
         result=1
-        printf 'Performance tests NOT RUN: H100 baseline check failed.\n'
+        printf 'Performance tests NOT RUN: NVIDIA baseline check failed.\n'
         for op in "${ops[@]}"; do
             printf 'performance_%s\tNOT_RUN\t0\t%s\n' "$op" "$run_dir/baseline.log" >> "$summary"
         done
@@ -225,7 +225,7 @@ with (directory / "equivalent_speedup.tsv").open("w", newline="") as stream:
     writer.writerow((
         "op", "case", "dtype", "scratch", "h100_latency_ms", "hygon_latency_ms",
         "hardware_factor", "raw_speedup", "normalized_speedup", "threshold",
-        "status", "error",
+        "status", "error", "reference_chip", "baseline_latency_ms",
     ))
     for op in ops:
         measured = below = 0
@@ -262,14 +262,16 @@ with (directory / "equivalent_speedup.tsv").open("w", newline="") as stream:
                 measured += valid
                 below += valid and speedup < threshold
                 incomplete |= status != "PASS"
+                reference = record.get("reference_chip", "H100")
+                base_ms = record.get("baseline_latency_ms", record.get("h100_latency_ms", ""))
                 writer.writerow((
                     op, record.get("baseline_key", record.get("case", "")),
                     record.get("dtype", entry.get("dtype", "")),
                     record.get("scratch", ""),
-                    record.get("h100_latency_ms", record.get("baseline_latency_ms", "")),
+                    base_ms if reference == "H100" else "",
                     record.get("gems_latency_ms", ""),
                     record.get("hardware_factor", record.get("baseline_factor", "")),
-                    record.get("raw_speedup", ""), speedup, threshold, status, error,
+                    record.get("raw_speedup", ""), speedup, threshold, status, error, reference, base_ms,
                 ))
         print(f"{op}: {measured} measured points, {below} below target")
         incomplete |= not measured

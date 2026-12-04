@@ -81,6 +81,75 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
             ["tests/deep/nested/test_second.py", "tests/test_first.py"],
         )
 
+    def test_nvidia_tuning_changes_select_all_functional_tests(self):
+        self.make_file("tests/test_first.py")
+        self.make_file("tests/deep/nested/test_second.py")
+        self.make_file("benchmark/test_first.py")
+
+        for directory in ("_nvidia", "_nvidia/hopper"):
+            with self.subTest(directory=directory):
+                mode, tests, benchmarks = select_tests.select_targets(
+                    self.repo_root,
+                    [
+                        f"src/flaggems_vllm/runtime/backend/{directory}/tune_configs.yaml"
+                    ],
+                )
+                self.assertEqual(mode, "smoke")
+                self.assertEqual(
+                    tests,
+                    ["tests/deep/nested/test_second.py", "tests/test_first.py"],
+                )
+                self.assertEqual(benchmarks, [])
+
+    def test_benchmark_changes_keep_functional_tests_without_benchmarks(self):
+        cases = (
+            ("deep/nested/test_mul.py", "tests/deep/nested/test_mul.py"),
+            ("test_fused_marlin_moe_w8a16_fp8.py", "tests/test_fused_marlin_moe.py"),
+            ("test_fused_marlin_moe_w8a16_int8.py", "tests/test_fused_marlin_moe.py"),
+        )
+        changed_files = self.repo_root / "changed.txt"
+        for benchmark, target in cases:
+            with self.subTest(benchmark=benchmark):
+                self.make_file(f"benchmark/{benchmark}")
+                self.make_file(target)
+                changed_files.write_text(f"benchmark/{benchmark}\n", encoding="utf-8")
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(select_tests.__file__).resolve()),
+                        "--repo-root",
+                        str(self.repo_root),
+                        "--changed-files",
+                        str(changed_files),
+                        "--no-benchmarks",
+                        "--format",
+                        "json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["mode"], "selected")
+                self.assertEqual(payload["tests"], [target])
+                self.assertEqual(payload["benchmarks"], [])
+
+    def test_docs_and_environment_changes_keep_zero_operator_targets(self):
+        self.make_file("tests/test_mul.py")
+        self.make_file("benchmark/test_mul.py")
+        cases = (
+            ("docs/guide.md", "skip"),
+            ("pyproject.toml", "smoke"),
+            ("src/flaggems_vllm/runtime/backend/_nvidia/__init__.py", "smoke"),
+            ("src/flaggems_vllm/runtime/backend/_metax/tune_configs.yaml", "smoke"),
+        )
+        for path, mode in cases:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]),
+                    (mode, [], []),
+                )
+
     def test_backend_operator_change_selects_matching_test(self):
         self.make_file("tests/test_mul.py")
 
@@ -119,6 +188,122 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
     def test_missing_changed_files_input_fails(self):
         with self.assertRaises(FileNotFoundError):
             select_tests.read_changed_files(str(self.repo_root / "missing"))
+
+    def test_shard_targets_round_robin_covers_all_without_overlap(self):
+        items = [f"tests/test_{i}.py" for i in range(10)]
+        shards = [select_tests.shard_targets(items, i, 4) for i in range(4)]
+
+        self.assertEqual([len(s) for s in shards], [3, 3, 2, 2])
+        flattened = sorted(item for shard in shards for item in shard)
+        self.assertEqual(flattened, sorted(items))
+
+    def test_shard_targets_rejects_invalid_bounds(self):
+        with self.assertRaises(ValueError):
+            select_tests.shard_targets(["a"], 0, 0)
+        with self.assertRaises(ValueError):
+            select_tests.shard_targets(["a"], 2, 2)
+        with self.assertRaises(ValueError):
+            select_tests.shard_targets(["a"], -1, 2)
+
+    def test_cli_all_benchmarks_and_sharding(self):
+        for i in range(5):
+            self.make_file(f"benchmark/test_op_{i}.py")
+        self.make_file("benchmark/test_FLA/test_nested.py")
+
+        collected = []
+        for idx in range(3):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "select_tests.py"),
+                    "--repo-root",
+                    str(self.repo_root),
+                    "--all-benchmarks",
+                    "--shard-index",
+                    str(idx),
+                    "--total-shards",
+                    "3",
+                    "--format",
+                    "json",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["mode"], "all")
+            self.assertEqual(payload["tests"], [])
+            collected.extend(payload["benchmarks"])
+
+        self.assertEqual(
+            sorted(collected),
+            [
+                "benchmark/test_FLA/test_nested.py",
+                *(f"benchmark/test_op_{i}.py" for i in range(5)),
+            ],
+        )
+
+    def test_cli_empty_shard_sets_skip_mode(self):
+        self.make_file("benchmark/test_only_one.py")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "select_tests.py"),
+                "--repo-root",
+                str(self.repo_root),
+                "--all-benchmarks",
+                "--shard-index",
+                "1",
+                "--total-shards",
+                "2",
+                "--format",
+                "github",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("mode=skip", proc.stdout)
+        self.assertIn("should_run=false", proc.stdout)
+
+    def test_cli_blacklist_excludes_targets_before_sharding(self):
+        for i in range(4):
+            self.make_file(f"tests/test_op_{i}.py")
+        blacklist = self.repo_root / "blacklist.txt"
+        blacklist.write_text(
+            "# comment line\n\ntests/test_op_1.py # inline reason\n",
+            encoding="utf-8",
+        )
+
+        collected = []
+        for idx in range(2):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "select_tests.py"),
+                    "--repo-root",
+                    str(self.repo_root),
+                    "--all-tests",
+                    "--blacklist",
+                    str(blacklist),
+                    "--shard-index",
+                    str(idx),
+                    "--total-shards",
+                    "2",
+                    "--format",
+                    "json",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            payload = json.loads(proc.stdout)
+            collected.extend(payload["tests"])
+
+        self.assertEqual(
+            sorted(collected),
+            ["tests/test_op_0.py", "tests/test_op_2.py", "tests/test_op_3.py"],
+        )
 
 
 class SelectBackendsTest(unittest.TestCase):
@@ -1061,7 +1246,10 @@ class ConftestDeviceProbeTest(unittest.TestCase):
             raise RuntimeError("cudaErrorIllegalInstruction")
 
         conftest, _, stub_pytest = self._load_conftest_with_stubs(failing_sync)
-        item = types.SimpleNamespace(nodeid="tests/test_fault.py::test_kernel")
+        item = types.SimpleNamespace(
+            nodeid="tests/test_fault.py::test_kernel",
+            get_closest_marker=lambda name: None,
+        )
         gen = conftest.pytest_runtest_teardown(item, None)
         next(gen)
         with self.assertRaises(StopIteration):
