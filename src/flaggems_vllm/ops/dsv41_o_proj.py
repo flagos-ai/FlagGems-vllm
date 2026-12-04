@@ -131,7 +131,7 @@ def _inv_rope_bf16_kernel(
     cs = tl.maximum(rope_col >> 1, 0)
     even = (rope_col & 1) == 0
     rope_mask = m_mask[:, None] & is_rope[None, :]
-    pos = tl.load(pos_ptr + rm, mask=m_mask, other=0)
+    pos = tl.load(pos_ptr + rm, mask=m_mask, other=0).to(tl.int64)
     cache_row = cache_ptr + pos[:, None] * cache_sP
     cos = tl.load(cache_row + cs[None, :], mask=rope_mask, other=1.0)
     sin = tl.load(cache_row + HALF_ROPE + cs[None, :], mask=rope_mask, other=0.0)
@@ -178,6 +178,8 @@ def _bf16_grouped_gemm_kernel(
     rm = pm * BM + tl.arange(0, BM)
     m_mask = rm < T
     rn = pn * BN + tl.arange(0, BN)
+    if N * K >= 2**31:
+        rn = rn.to(tl.int64)
     rk = tl.arange(0, BK)
     a_ptrs = x_ptr + rm.to(tl.int64)[:, None] * (G * K) + g * K + rk[None, :]
     b_ptrs = w_ptr + g * N * K + rn[None, :] * K + rk[:, None]
@@ -185,7 +187,7 @@ def _bf16_grouped_gemm_kernel(
     for kk in range(K // BK):
         a = tl.load(a_ptrs + kk * BK, mask=m_mask[:, None], other=0.0)
         acc = tl.dot(a, tl.load(b_ptrs + kk * BK), acc)
-    z_ptrs = z_ptr + g * z_sB + rm[:, None] * z_sM + rn[None, :]
+    z_ptrs = z_ptr + g * z_sB + rm.to(tl.int64)[:, None] * z_sM + rn[None, :]
     tl.store(z_ptrs, acc.to(tl.bfloat16), mask=m_mask[:, None])
 
 
@@ -287,6 +289,8 @@ def _fp8_grouped_gemm_kernel(
     rm = pm * BM + tl.arange(0, BM)
     m_mask = rm < T
     rn = pn * BN + tl.arange(0, BN)
+    if N * K >= 2**31:
+        rn = rn.to(tl.int64)
     rk = tl.arange(0, 128)
     a_ptrs = x_ptr + g * x_sG + rm.to(tl.int64)[:, None] * x_sT + rk[None, :]
     b_ptrs = w_ptr + g * N * K + rn[None, :] * K + rk[:, None]
@@ -298,7 +302,7 @@ def _fp8_grouped_gemm_kernel(
         xs = tl.load(xs_ptrs + kb * xs_sK, mask=m_mask, other=0.0)
         part = tl.dot(a, tl.load(b_ptrs + kb * 128))
         acc += part * (xs * tl.load(ws_blk + kb))[:, None]
-    z_ptrs = z_ptr + g * z_sB + rm[:, None] * z_sM + rn[None, :]
+    z_ptrs = z_ptr + g * z_sB + rm.to(tl.int64)[:, None] * z_sM + rn[None, :]
     tl.store(z_ptrs, acc.to(tl.bfloat16), mask=m_mask[:, None])
 
 
