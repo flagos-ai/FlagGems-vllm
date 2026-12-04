@@ -18,7 +18,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
 
 
@@ -308,7 +307,8 @@ def qsa_compress_groups_with_ratio(
         load_rope_positions = False
     else:
         load_rope_positions = True
-    direct_hygon = runtime.device.vendor_name == "hygon" and rows <= 4097
+    # Hygon DCU tuning: rows <= 4097 uses fixed 4 warps/3 stages; early exit pays off above 128 rows.
+    direct_hygon = rows <= 4097
     if direct_hygon:
         _compress_qsa_groups_kernel[(rows,)](
             raw_keys,
