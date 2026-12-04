@@ -56,6 +56,7 @@ except ImportError:
 
 BUILTIN_MARKS = {
     "filterwarnings",
+    "op_timeout",
     "parametrize",
     "skip",
     "skipif",
@@ -219,6 +220,18 @@ def pytest_runtest_setup(item):
     """
     global _DEVICE_CONTEXT_DEAD
     if _DEVICE_CONTEXT_DEAD:
+        if any(
+            item.get_closest_marker(op) is not None
+            for op in (
+                "mamba_mixer2",
+                "moe_permute",
+                "moe_unpermute",
+                "quantize_and_insert_k_cache",
+            )
+        ):
+            pytest.fail(
+                "device context poisoned by an earlier test failure", pytrace=False
+            )
         pytest.skip("device context poisoned by an earlier test failure")
 
 
@@ -232,7 +245,7 @@ def pytest_runtest_teardown(item, nextitem):
     if not _DEVICE_CONTEXT_DEAD and not _probe_device_context():
         _DEVICE_CONTEXT_DEAD = True
         logging.warning(
-            "device context poisoned after %s, remaining tests will be skipped",
+            "device context poisoned after %s, remaining tests cannot execute",
             item.nodeid,
         )
         # An asynchronous fault may surface only after the test call passed.
@@ -299,22 +312,15 @@ def pytest_runtest_logreport(report):
     result = TEST_RESULTS.setdefault(
         report.nodeid, {"params": None, "result": None, "opname": None}
     )
-    if report.when == "setup":
-        if report.outcome == "skipped":
-            reason = get_reason(report)
-            result["result"] = "skipped"
-            result["reason"] = reason
-    elif report.when == "call":
-        result["result"] = report.outcome
-        if report.outcome in ["skipped", "failed"]:
-            reason = get_reason(report)
-            result["reason"] = reason
-        else:
-            result["reason"] = None
-    elif report.when == "teardown" and report.outcome == "failed":
+    if report.failed:
+        # Keep the first failure: a teardown fault after a failed call must not
+        # replace the original kernel error in the recorded reason.
         if result["result"] != "failed":
             result["result"] = "failed"
             result["reason"] = get_reason(report)
+    elif report.when == "call" or (report.when == "setup" and report.skipped):
+        result["result"] = report.outcome
+        result["reason"] = get_reason(report) if report.skipped else None
 
 
 def pytest_terminal_summary(terminalreporter):

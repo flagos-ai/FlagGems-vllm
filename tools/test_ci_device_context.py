@@ -60,7 +60,20 @@ class DeviceContextGuardTest(unittest.TestCase):
         }
         module = ast.Module(body=hooks, type_ignores=[])
         exec(compile(module, str(source), "exec"), self.namespace)
-        self.item = SimpleNamespace(nodeid="test_launch.py::test_async_launch")
+        self.item = SimpleNamespace(
+            nodeid="test_launch.py::test_async_launch",
+            get_closest_marker=lambda name: None,
+        )
+
+    def _report(self, when, outcome, longrepr):
+        return SimpleNamespace(
+            nodeid=self.item.nodeid,
+            when=when,
+            outcome=outcome,
+            failed=outcome == "failed",
+            skipped=outcome == "skipped",
+            longrepr=longrepr,
+        )
 
     def _finish_teardown(self):
         hook = self.namespace["pytest_runtest_teardown"](self.item, None)
@@ -94,19 +107,8 @@ class DeviceContextGuardTest(unittest.TestCase):
 
     def test_teardown_fault_updates_a_successful_call_report(self):
         report = self.namespace["pytest_runtest_logreport"]
-        report(
-            SimpleNamespace(
-                nodeid=self.item.nodeid, when="call", outcome="passed", longrepr=None
-            )
-        )
-        report(
-            SimpleNamespace(
-                nodeid=self.item.nodeid,
-                when="teardown",
-                outcome="failed",
-                longrepr="asynchronous device fault",
-            )
-        )
+        report(self._report("call", "passed", None))
+        report(self._report("teardown", "failed", "asynchronous device fault"))
         result = self.namespace["TEST_RESULTS"][self.item.nodeid]
         self.assertEqual(result["result"], "failed")
         self.assertEqual(result["reason"], "asynchronous device fault")
@@ -117,14 +119,7 @@ class DeviceContextGuardTest(unittest.TestCase):
             ("call", "original kernel fault"),
             ("teardown", "device context lost"),
         ]:
-            report(
-                SimpleNamespace(
-                    nodeid=self.item.nodeid,
-                    when=when,
-                    outcome="failed",
-                    longrepr=reason,
-                )
-            )
+            report(self._report(when, "failed", reason))
         result = self.namespace["TEST_RESULTS"][self.item.nodeid]
         self.assertEqual(result["result"], "failed")
         self.assertEqual(result["reason"], "original kernel fault")
@@ -133,23 +128,9 @@ class DeviceContextGuardTest(unittest.TestCase):
         report = self.namespace["pytest_runtest_logreport"]
         for outcome in ["passed", "failed", "skipped"]:
             with self.subTest(outcome=outcome):
-                report(
-                    SimpleNamespace(
-                        nodeid=self.item.nodeid,
-                        when="call",
-                        outcome=outcome,
-                        longrepr="original outcome",
-                    )
-                )
+                report(self._report("call", outcome, "original outcome"))
                 expected = dict(self.namespace["TEST_RESULTS"][self.item.nodeid])
-                report(
-                    SimpleNamespace(
-                        nodeid=self.item.nodeid,
-                        when="teardown",
-                        outcome="passed",
-                        longrepr=None,
-                    )
-                )
+                report(self._report("teardown", "passed", None))
                 self.assertEqual(
                     self.namespace["TEST_RESULTS"][self.item.nodeid], expected
                 )
