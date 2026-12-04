@@ -46,7 +46,7 @@ from flaggems_vllm.ops.fused_marlin_moe import (
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import conftest as cfg
-from .accuracy_utils import gems_assert_close, gems_assert_equal
+from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
 
 
 def _is_hopper():
@@ -1658,7 +1658,7 @@ def test_fused_marlin_moe_w8a16_inference_updates(
         else:
             kwargs[updated_tensor].zero_()
         actual = flaggems_vllm.fused_marlin_moe(**kwargs)
-        gems_assert_equal(actual, torch.zeros_like(hs))
+        gems_assert_equal(actual, to_reference(torch.zeros_like(hs)))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1704,7 +1704,7 @@ def test_fused_marlin_moe_w8a16_workspace_chunks_ppu(
     assert (
         torch.cuda.max_memory_allocated() - initial_bytes <= (13 << 20) + output_bytes
     )
-    gems_assert_equal(actual, reference)
+    gems_assert_equal(actual, to_reference(reference))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1742,7 +1742,7 @@ def test_fused_marlin_moe_w8a16_projection_tiles_ppu(
         full_projection.setattr(backend, "_PPU_DENSE_DOWN_TILE", w2.shape[1])
         reference = flaggems_vllm.fused_marlin_moe(**kwargs)
     actual = flaggems_vllm.fused_marlin_moe(**kwargs, inplace=inplace)
-    gems_assert_equal(actual, reference)
+    gems_assert_equal(actual, to_reference(reference))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1812,7 +1812,7 @@ def test_fused_marlin_moe_w8a16_fp8_graph_scale_updates_ppu(
         s1.zero_()
         graph.replay()
         torch.cuda.synchronize()
-        gems_assert_equal(actual, torch.zeros_like(hs))
+        gems_assert_equal(actual, to_reference(torch.zeros_like(hs)))
 
 
 @pytest.mark.fused_marlin_moe_w4a16
@@ -1865,7 +1865,9 @@ def test_fused_marlin_moe_mxfp4_scale_updates_ppu(
         else:
             actual = flaggems_vllm.fused_marlin_moe(**kwargs)
         reference = _reference_swiglu_moe(hs, ref1, ref2, tw, ti)
-        gems_assert_close(actual, reference.to(dtype), dtype, reduce_dim=128)
+        gems_assert_close(
+            actual, to_reference(reference.to(dtype)), dtype, reduce_dim=128
+        )
 
 
 @pytest.mark.fused_marlin_moe_w4a16
@@ -1918,7 +1920,7 @@ def test_fused_marlin_moe_w8a16_fp8_finite_codes_ppu(dtype, num_tokens, num_expe
         hs, w1, w2, None, None, s1, s2, tw, ti, QUANT_TYPE_FP8_E4M3
     )
     reference = _reference_swiglu_moe(hs, w1_ref, w2_ref, tw, ti)
-    gems_assert_close(actual, reference.to(dtype), dtype, reduce_dim=128)
+    gems_assert_close(actual, to_reference(reference.to(dtype)), dtype, reduce_dim=128)
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1966,7 +1968,11 @@ def test_fused_marlin_moe_w8a16_fp8_special_values_ppu(
     )
     reference = _reference_swiglu_moe(hs, w1_ref, w2_ref, tw, ti)
     gems_assert_close(
-        actual, reference.to(hs.dtype), hs.dtype, equal_nan=True, reduce_dim=128
+        actual,
+        to_reference(reference.to(hs.dtype)),
+        hs.dtype,
+        equal_nan=True,
+        reduce_dim=128,
     )
 
 
