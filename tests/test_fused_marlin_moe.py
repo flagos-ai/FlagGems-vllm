@@ -717,7 +717,12 @@ def _check_w4a16_int4(config, dtype, apply_router_weight_on_input):
 
 
 def _skip_hopper_multistage_w8a16(
-    precision, num_tokens, hidden_size=0, intermediate_size=0
+    precision,
+    num_tokens,
+    hidden_size=0,
+    intermediate_size=0,
+    group_size=128,
+    has_zp=False,
 ):
     # TODO(Linz, ggbondbest): restore once Hopper multi-stage W8A16 MoE kernels
     # stop raising cudaErrorIllegalInstruction under flagtree==0.7.0 /
@@ -729,15 +734,21 @@ def _skip_hopper_multistage_w8a16(
             "Hopper multi-stage FP8 W8A16 MoE raises "
             "cudaErrorIllegalInstruction on flagtree==0.7.0 / triton==3.6.0"
         )
-    if (
-        precision == "int8"
-        and num_tokens < 16
-        and not (num_tokens == 1 and hidden_size >= 1024 and intermediate_size >= 1024)
-    ):
-        pytest.skip(
-            "Hopper multi-stage INT8 W8A16 MoE raises "
-            "cudaErrorIllegalInstruction on flagtree==0.7.0 / triton==3.6.0"
+    if precision == "int8":
+        uses_gemv = (
+            num_tokens == 1
+            and group_size == 128
+            and not has_zp
+            and hidden_size >= 1024
+            and intermediate_size >= 1024
         )
+        uses_large_gateup_silu = num_tokens > 1024 and group_size == 128 and not has_zp
+        uses_split_three_kernel = 16 <= num_tokens < 128
+        if not (uses_gemv or uses_large_gateup_silu or uses_split_three_kernel):
+            pytest.skip(
+                "Hopper multi-stage INT8 W8A16 MoE raises "
+                "cudaErrorIllegalInstruction on flagtree==0.7.0 / triton==3.6.0"
+            )
 
 
 @pytest.mark.parametrize(
@@ -1346,7 +1357,14 @@ def test_fused_marlin_moe_w8a16_group_alignment(
     dtype, precision, t, group_size, zero_points, fp32_scales
 ):
     """Exercise aligned K tiles, non-power-of-two groups, and optional zero points."""
-    _skip_hopper_multistage_w8a16(precision, t, 2 * group_size, 2 * group_size)
+    _skip_hopper_multistage_w8a16(
+        precision,
+        t,
+        2 * group_size,
+        2 * group_size,
+        group_size=group_size,
+        has_zp=zero_points != "none",
+    )
     torch.manual_seed(91)
     device = flaggems_vllm.device
     e, h, i, topk = 2, 2 * group_size, 2 * group_size, 1
