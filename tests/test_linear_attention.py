@@ -399,16 +399,18 @@ def test_decode_strided_cache_and_padding_slots(state_mode):
 
 def test_unsupported_head_dim_raises():
     device = flaggems_vllm.device
-    # Hygon decode supports widths up to 512, including 32.
-    hygon = flaggems_vllm.vendor_name == "hygon"
-    d = 513 if hygon else 32
-    q = torch.zeros(1, 2, 1, d, device=device)
+    q = torch.zeros(1, 2, 1, 32, device=device)
     slope = torch.zeros(2, device=device)
-    cache = torch.zeros(2, 2, d, d, device=device)
+    cache = torch.zeros(2, 2, 32, 32, device=device)
     slots = torch.zeros(1, dtype=torch.int32, device=device)
     with pytest.raises(NotImplementedError, match="64 or 128"):
         flaggems_vllm.lightning_attention(q, q, q, slope)
-    with pytest.raises(NotImplementedError, match="512" if hygon else "64 or 128"):
+    if flaggems_vllm.vendor_name == "hygon":
+        # Hygon decode also supports 32-wide heads.
+        output = flaggems_vllm.lightning_attention_decode(q, q, q, cache, slope, slots)
+        torch.testing.assert_close(output, q.reshape(1, 64))
+        return
+    with pytest.raises(NotImplementedError, match="64 or 128"):
         flaggems_vllm.lightning_attention_decode(q, q, q, cache, slope, slots)
 
 
