@@ -255,7 +255,7 @@ class _GateBenchmark(_KdaBenchmark):
             yield g4, raw_beta, a_log
 
 
-@pytest.mark.chunk_kda
+@pytest.mark.fused_kda_gate_beta
 def test_fused_kda_gate_beta():
     kda = _vllm_kda()
     beta_fn = getattr(kda, "_fused_kda_gate_beta", None)
