@@ -228,7 +228,7 @@ def _paged_attn_fwd(
     )
 
 
-def _is_ppu():
+def _is_ppu() -> bool:
     """On a T-Head PPU the pipelining of this kernel stays as it was before FlagTree.
 
     Merging the duplicate page-id loads slows the latency-bound decode loop

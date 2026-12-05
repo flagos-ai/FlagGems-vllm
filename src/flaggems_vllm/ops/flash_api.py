@@ -103,8 +103,14 @@ def _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms):
     return {"num_stages": 2}
 
 
-def paged_kv_pipeline_config(num_stages, block_m, block_k, num_ctas, num_sms):
-    """Pipelining of the paged K/V loop as launch keywords, per backend."""
+def paged_kv_pipeline_config(
+    num_stages, block_m, block_k, num_ctas, num_sms, kv_iters
+):
+    """Pipelining of the paged K/V loop as launch keywords, per backend.
+
+    The T-Head rule does not take ``kv_iters``: its stage count is capped by the
+    shared-memory budget of the small tiles rather than by the loop length.
+    """
     if flaggems_vllm.vendor_name == "thead":
         return _paged_kv_pipeline_thead(num_stages, block_m, block_k, num_ctas, num_sms)
     return {
