@@ -621,10 +621,6 @@ hc_combine_norm_ascend:
 
 hc_combine_norm_bf16_ascend:
   - META:
-      BLOCK_M: 8
-    num_warps: 4
-    num_stages: 1
-  - META:
       BLOCK_M: 4
     num_warps: 4
     num_stages: 1

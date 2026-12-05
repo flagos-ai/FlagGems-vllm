@@ -89,16 +89,9 @@ def _hc_combine_norm_ascend_kernel(
         _store_f32(Y, offsets, normalized, mask, DTYPES[5])
 
 
-def _prune_hc_combine_norm_bf16_configs(configs, named_args, **kwargs):
-    args = {**named_args, **kwargs}
-    block_m = 8 if args["SPEC"][1] == 2048 else 4
-    return [config for config in configs if config.kwargs["BLOCK_M"] == block_m]
-
-
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("hc_combine_norm_bf16_ascend"),
-    prune_configs_by={"early_config_prune": _prune_hc_combine_norm_bf16_configs},
     key=["SPEC"],
     strategy=[repr],
     rep=20,
@@ -124,59 +117,40 @@ def _hc_combine_norm_bf16_kernel(
     SI: tl.constexpr = SPEC[5]
     SHARED: tl.constexpr = SPEC[6]
     HAS_LOGITS: tl.constexpr = SPEC[7]
-    ROWS: tl.constexpr = BLOCK_M // HC
-    rows = tl.arange(0, ROWS)
-    branches = tl.arange(0, HC)
+    GROUPS: tl.constexpr = HC // BLOCK_M
+    pid = tl.program_id(0).to(tl.int64)
+    branches = pid % GROUPS * BLOCK_M + tl.arange(0, BLOCK_M)
     columns = tl.arange(0, H)
     if SHARED:
-        weight = tl.load(W + columns, columns < H, other=0).to(tl.float32)
-    for tile in range(
-        tl.program_id(0).to(tl.int64), triton.cdiv(N, ROWS), tl.num_programs(0)
-    ):
-        row = tile * ROWS + rows
-        valid_rows = row < N
-        mask = valid_rows[:, None, None] & (columns[None, None, :] < H)
-        residual = tl.load(
-            R
-            + row[:, None, None] * SR
-            + branches[None, :, None] * H
-            + columns[None, None, :],
-            mask,
-            other=0,
-        ).to(tl.float32)
-        block = tl.load(
-            B + row[:, None] * SB + columns[None, :],
-            valid_rows[:, None] & (columns[None, :] < H),
-            other=0,
-        ).to(tl.float32)
+        weight = tl.load(W + columns).to(tl.float32)
+    else:
+        weight = tl.load(W + branches[:, None] * H + columns[None, :]).to(tl.float32)
+    for row in range(pid // GROUPS, N, tl.num_programs(0) // GROUPS):
         if HAS_LOGITS:
-            logits = tl.load(
-                LOGITS + row[:, None] * SI + branches[None, :],
-                valid_rows[:, None],
-                other=0,
-            ).to(tl.float32)
+            logits = tl.load(LOGITS + row * SI + branches).to(tl.float32)
             gate = 2.0 * tl.sigmoid(logits / HC)
-            injected = block[:, None, :] * gate[:, :, None]
+        residual = tl.load(R + row * SR + branches[:, None] * H + columns[None, :]).to(
+            tl.float32
+        )
+        block = tl.load(B + row * SB + columns).to(tl.float32)
+        if HAS_LOGITS:
+            injected = block[None, :] * gate[:, None]
         else:
-            injected = block[:, None, :]
+            injected = block[None, :]
         combined = (residual + injected).to(tl.bfloat16).to(tl.float32)
-        offsets = (row[:, None, None] * HC + branches[None, :, None]) * H + columns[
-            None, None, :
-        ]
-        tl.store(OUT + offsets, combined, mask)
-        sum_sq = tl.sum(combined * combined, axis=2)
+        offsets = (row * HC + branches[:, None]) * H + columns[None, :]
+        if not HAS_LOGITS:
+            tl.store(OUT + offsets, combined)
+        sum_sq = tl.sum(combined * combined, axis=1)
         inverse_rms = tl.rsqrt(tl.fma(sum_sq, 1.0 / H, EPS))
-        normalized = combined * inverse_rms[:, :, None]
+        normalized = combined * inverse_rms[:, None]
         if SHARED:
-            normalized = tl.fma(normalized, weight[None, None, :], normalized)
+            normalized = tl.fma(normalized, weight[None, :], normalized)
         else:
-            weight = tl.load(
-                W + branches[:, None] * H + columns[None, :],
-                columns[None, :] < H,
-                other=0,
-            ).to(tl.float32)
-            normalized = tl.fma(normalized, weight[None, :, :], normalized)
-        tl.store(Y + offsets, normalized, mask)
+            normalized = tl.fma(normalized, weight, normalized)
+        if HAS_LOGITS:
+            tl.store(OUT + offsets, combined)
+        tl.store(Y + offsets, normalized)
 
 
 @triton.jit
