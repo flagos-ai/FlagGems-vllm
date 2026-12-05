@@ -39,11 +39,16 @@ warm them all before running the first graph.
 
 ## Cooperative Eager prefill
 
-`HygonFP8MegaMoEPersistentWorkspace` selects the 256-CTA tile-gather schedule
-at 1,024 tokens per rank. Use that workspace to prepare W1 weights in the
-matching layout and warm up collectively before the first call. This path
-requires an Eager HIP stream and a device that can co-reside the entire
-cooperative grid. Use `HygonFP8MegaMoEWorkspace` for HIP Graph capture.
+`HygonFP8MegaMoEPersistentWorkspace` uses a cooperative 192-CTA tile-gather
+grid. At high routing density (at least 13 expected routes per expert), W1
+loads the gate and up weight panels as one N256 projection so they share
+the activation load. W2 panels reuse the adjacent activation scale ratios
+computed when a block is ready.
+
+Use the persistent workspace to pack weights and warm up collectively
+before the first call. It requires an Eager HIP stream and enough device
+resources to co-reside the entire grid. Use `HygonFP8MegaMoEWorkspace` for
+HIP Graph capture.
 
 ## Compiler and tests
 

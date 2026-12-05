@@ -98,12 +98,13 @@ def _reference(inputs, weights, sample, rank, rows):
         )
         gate, up = projection.chunk(2)
         z = torch.nn.functional.silu(gate.clamp_max(10.0)) * up.clamp(-10.0, 10.0)
-        # HT uses a 384-channel peak and quantizes the BF16 intermediate.
-        # LL uses independent 128-channel peaks and quantizes FP32.
-        block = 384 if rows > 32 else 128
+        # Dense dispatch quantizes a BF16 intermediate over 384 channels.
+        # Sparse dispatch keeps the intermediate in FP32 and uses 128 channels.
+        dense = rows * 8 * 6 >= 13 * 384
+        block = 384 if dense else 128
         z = z.view(-1, block)
         peak = z.abs().amax(1).clamp_min(1.0e-4)
-        unscaled = z.bfloat16().float() if rows > 32 else z
+        unscaled = z.bfloat16().float() if dense else z
         qz = (unscaled * (448.0 / peak[:, None])).clamp(-448.0, 448.0).to(fp8)
         dequantized = (qz.float() * (peak / 448.0)[:, None]).reshape(-1)
         partials[source, slot] = (
@@ -285,7 +286,7 @@ def _run_worker(args):
                 if args.tile_gather:
                     assert (
                         workspace._tile_gather
-                        and workspace._persistent_sync.ncta == 256
+                        and workspace._persistent_sync.ncta == 192
                     )
                 layout = tokens <= 32
                 if layout not in prepared_weights:
@@ -381,11 +382,14 @@ def test_megamoe_fp8_hygon_ep8(tmp_path):
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
 def test_megamoe_fp8_hygon_ep8_tile_gather(tmp_path):
-    launch_ep8(tmp_path, (1024,), tile_gather=True)
-    for rank in range(8):
-        result = json.loads((tmp_path / f"t1024-rank{rank}.json").read_text())
-        assert result["finite"] and result["sync_status"] == 0, result
-        assert result["worst_sampled_row_relative_l2"] <= 0.03, result
+    # Cover small inputs, both density boundaries, and the long-prefill anchor.
+    tokens = (8, 33, 96, 97, 103, 104, 1024)
+    launch_ep8(tmp_path, tokens, tile_gather=True)
+    for token in tokens:
+        for rank in range(8):
+            result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
+            assert result["finite"] and result["sync_status"] == 0, result
+            assert result["worst_sampled_row_relative_l2"] <= 0.03, result
 
 
 def test_megamoe_fp8_hygon_workspace_limits():

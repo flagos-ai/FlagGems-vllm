@@ -207,7 +207,7 @@ class HygonFP8MegaMoEWorkspace:
             raise ValueError("Unsupported long-prefill M tile")
         if tokens > 64:
             self._block_m = long_m
-        self._quant_group = 128 if tokens <= 32 else 384
+        self._quant_group = 128 if tokens * _WORLD * _TOP_K < 13 * _EXPERTS else 384
         self._w1_warps = 4
         self._w1_k = 64
         self._w1_pack = 1
@@ -1038,11 +1038,14 @@ def _quantize_a2(
             )
         v = tl.load(activation + rows[:, None] * I + cols[None, :], valid[:, None], 0.0)
         q = tl.minimum(
-            448.0, tl.maximum(-448.0, v.to(tl.float32) * (448.0 / peak[:, None]))
+            448.0,
+            tl.maximum(
+                -448.0, (v.to(tl.float32) * 448.0) * _public_reciprocal(peak[:, None])
+            ),
         )
         tl.store(a2 + rows[:, None] * I + cols[None, :], q.to(tl.float8e4nv))
         if tile % parts == 0:
-            tl.store(scales + rows * groups + group, peak / 448.0)
+            tl.store(scales + rows * groups + group, peak * (1.0 / 448.0))
 
 
 @triton.jit
@@ -1512,7 +1515,10 @@ def _p1020_combine_1d(
             live = (expert >= 0) & (expert < E) & (cols < H)
             values = tl.load(partials + slot * H + cols, live, 0.0)
             acc += values.to(tl.float32) * tl.where(live, weight, 0.0)
-        tl.store(output + row * H + cols, acc * OUTPUT_SCALE, cols < H)
+        if OUTPUT_SCALE != 1.0:
+            # The public operator returns BF16 before the caller scales its output.
+            acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+        tl.store(output + row * H + cols, acc, cols < H)
 
 
 @triton.jit
@@ -1658,8 +1664,8 @@ def _role_gather_source_tile(
     M: tl.constexpr,
     H: tl.constexpr,
     TOP: tl.constexpr,
+    ROWS: tl.constexpr = 8,
 ):
-    ROWS: tl.constexpr = 8
     WORDS: tl.constexpr = 128
     tl.static_assert(H % (8 * WORDS) == 0 and M % ROWS == 0)
     sources = tl.arange(0, WORLD)
@@ -1710,6 +1716,36 @@ def _load_mm16_weights(base, K: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
+def _gate_up_dot(
+    panel,
+    tile,
+    row_offsets,
+    M: tl.constexpr,
+    H: tl.constexpr,
+    W: tl.constexpr,
+    PART: tl.constexpr,
+):
+    # Each K slab holds all 128 gate columns followed by all 128 up columns.
+    # Keeping gate/up as the high output bit preserves contiguous MM16 column fragments.
+    kk = tl.arange(0, 128)
+    linear = tl.arange(0, 2 * W * 128)
+    if W == 128:
+        physical = linear
+    else:
+        physical = (
+            (linear // (W * 128)) * (128 * 128) + PART * W * 128 + linear % (W * 128)
+        )
+    result = tl.full((M, 2 * W), 0.0, tl.float32)
+    for slab in tl.range(H // 128, loop_unroll_factor=2):
+        x = tl.load(tile + slab * M * 128 + row_offsets[:, None] * 128 + kk[None, :])
+        raw = tl.load(panel + slab * (2 * 128 * 128) + physical)
+        packed = tl.reshape(raw, (2 * W // 64, 2, 4, 2, 2, 16, 2, 8))
+        weights = tl.reshape(tl.permute(packed, (1, 3, 4, 6, 7, 0, 2, 5)), (128, 2 * W))
+        result = tl.dot(x, weights, result)
+    return tl.split(tl.permute(tl.reshape(result, (M, 2, W)), (0, 2, 1)))
+
+
+@triton.jit
 def _role_w1_panel(
     block,
     slot,
@@ -1729,6 +1765,7 @@ def _role_w1_panel(
     K: tl.constexpr,
     PREFETCH: tl.constexpr = False,
     MM16: tl.constexpr = False,
+    RETURN_TILE: tl.constexpr = False,
 ):
     tiles: tl.constexpr = I // N
     row_offsets = tl.arange(0, M)
@@ -1745,19 +1782,22 @@ def _role_w1_panel(
     SLAB: tl.constexpr = 128
     tile = a1 + slot * M * H
     if MM16:
-        for k in tl.range(H // K, loop_unroll_factor=2):
-            column = k * K + kk
-            x = tl.load(
-                tile
-                + (column[None, :] // SLAB) * (M * SLAB)
-                + row_offsets[:, None] * SLAB
-                + column[None, :] % SLAB
-            )
-            base = panel + k * (2 * N * K)
-            gate_weight = _load_mm16_weights(base, K, N)
-            up_weight = _load_mm16_weights(base + N * K, K, N)
-            gate = tl.dot(x, gate_weight, gate)
-            up = tl.dot(x, up_weight, up)
+        if M >= 64:
+            gate, up = _gate_up_dot(panel, tile, row_offsets, M, H, 128, 0)
+        else:
+            for k in tl.range(H // K, loop_unroll_factor=2):
+                column = k * K + kk
+                x = tl.load(
+                    tile
+                    + (column[None, :] // SLAB) * (M * SLAB)
+                    + row_offsets[:, None] * SLAB
+                    + column[None, :] % SLAB
+                )
+                base = panel + k * (2 * N * K)
+                gate_weight = _load_mm16_weights(base, K, N)
+                up_weight = _load_mm16_weights(base + N * K, K, N)
+                gate = tl.dot(x, gate_weight, gate)
+                up = tl.dot(x, up_weight, up)
     elif PREFETCH:
         for k in tl.range(H // K, loop_unroll_factor=2):
             column = k * K + kk
@@ -1783,10 +1823,35 @@ def _role_w1_panel(
     ws_up = tl.load(scale + expert * (2 * I) + I + cols)
     gate = tl.minimum(gate * xs[:, None] * ws_gate[None, :], 10.0)
     up = tl.minimum(10.0, tl.maximum(-10.0, up * xs[:, None] * ws_up[None, :]))
-    z = (gate / (1.0 + tl.exp(-gate))) * up
-    tl.store(activation + rows[:, None] * I + cols[None, :], z, valid[:, None])
-    peak = tl.max(tl.abs(z), 1)
-    tl.store(peaks + rows * tiles + panel_id, peak, valid)
+    # The public fast-math epilogue forms the numerator before its reciprocal multiply.
+    denominator = 1.0 + tl.exp(-gate)
+    reciprocal = tl.inline_asm_elementwise(
+        "v_rcp_f32 $0, $1",
+        constraints="=v,v",
+        args=[denominator],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    z = (gate * up) * reciprocal
+    if RETURN_TILE:
+        return z, tl.max(tl.abs(z), 1)
+    else:
+        tl.store(activation + rows[:, None] * I + cols[None, :], z, valid[:, None])
+        peak = tl.max(tl.abs(z), 1)
+        tl.store(peaks + rows * tiles + panel_id, peak, valid)
+
+
+@triton.jit
+def _public_reciprocal(x):
+    return tl.inline_asm_elementwise(
+        "v_rcp_f32 $0, $1",
+        constraints="=v,v",
+        args=[x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
 
 @triton.jit
@@ -1820,11 +1885,14 @@ def _role_q2_panel(
     if GROUP == 384:
         v = v.to(tl.bfloat16).to(tl.float32)
     q = tl.minimum(
-        448.0, tl.maximum(-448.0, v.to(tl.float32) * (448.0 / peak[:, None]))
+        448.0,
+        tl.maximum(
+            -448.0, (v.to(tl.float32) * 448.0) * _public_reciprocal(peak[:, None])
+        ),
     )
     tl.store(a2 + rows[:, None] * I + cols[None, :], q.to(tl.float8e4nv))
     if tile % parts == 0:
-        tl.store(scales + rows * groups + group, peak / 448.0)
+        tl.store(scales + rows * groups + group, peak * (1.0 / 448.0))
 
 
 @triton.jit
@@ -1903,14 +1971,15 @@ def _p1020_fp8_megamoe(
     TILE_GATHER: tl.constexpr = False,
     W1_MM16: tl.constexpr = False,
 ):
-    DISPATCH: tl.constexpr = 16 if TILE_GATHER else 4
+    GATHER_ROWS: tl.constexpr = 8 if GROUP == 128 else 16
+    DISPATCH: tl.constexpr = 16 if GROUP == 128 else 16
     tl.static_assert(RING_SLOTS >= DISPATCH and RING_SLOTS % DISPATCH == 0)
     tl.static_assert(
-        NCTA == (256 if TILE_GATHER else 64) and WORLD == 8 and M == M2 and SHORT
+        NCTA > DISPATCH and NCTA >= WORLD and WORLD == 8 and M == M2 and SHORT
     )
-    tl.static_assert(W2_RETURN_WIDTH == 1)
     GROUPS: tl.constexpr = I // GROUP
     PARTS: tl.constexpr = GROUP // 128
+    W1_REGISTER_GROUP: tl.constexpr = True and TILE_GATHER
     COMPUTE: tl.constexpr = NCTA - DISPATCH
     FULL: tl.constexpr = (1 << GROUPS) - 1
     tl.static_assert(GROUP % 128 == 0 and I % GROUP == 0 and GROUPS < 32)
@@ -1922,9 +1991,9 @@ def _p1020_fp8_megamoe(
         return
     if pid == 0:
         ex = tl.arange(0, triton.next_power_of_2(EXPERTS))
-        if TILE_GATHER and TOKENS == 1024:
+        if TILE_GATHER:
             # ends2 is unused by the persistent entry. Reset its W2 ticket before the entry barrier.
-            tl.store(ends2, 0)
+            tl.store(ends2, NCTA * 1)
             tl.store(ends2 + 1, COMPUTE)
         tl.store(send_counts + ex, 0, ex < EXPERTS)
         slots = tl.arange(0, RING_SLOTS)
@@ -1978,25 +2047,19 @@ def _p1020_fp8_megamoe(
     if not ok:
         _p1020_poison_output(output, TOKENS, H, 512)
         return
-    if pid < 4:
-        _role_pull_counts(count_peers, received, PE, E, EPAD, WORLD, 4)
-    ok = _p1020_local_epoch_barrier(
-        done, released, status, epoch, 2, NCTA, NCTA_POW2, LIMIT
-    )
-    if not ok:
-        _p1020_poison_output(output, TOKENS, H, 512)
-        return
     if pid == 0:
         experts = tl.arange(0, EPAD)
         sources = tl.arange(0, WORLD)
-        count = tl.sum(
-            tl.load(
-                received + experts[:, None] * WORLD + sources[None, :],
-                experts[:, None] < E,
-                0,
-            ),
-            1,
+        source_base = tl.load(count_peers + sources).to(tl.pointer_type(tl.int32))
+        remote_count = tl.load(
+            source_base[None, :] + PE * E + experts[:, None], experts[:, None] < E, 0
         )
+        tl.store(
+            received + experts[:, None] * WORLD + sources[None, :],
+            remote_count,
+            experts[:, None] < E,
+        )
+        count = tl.sum(remote_count, 1)
         tl.store(counts + experts, count, experts < E)
         prefix = tl.cumsum(tl.cdiv(count, M), 0)
         tl.store(ends + experts, prefix, experts < E)
@@ -2040,6 +2103,7 @@ def _p1020_fp8_megamoe(
                     M,
                     H,
                     TOP,
+                    ROWS=GATHER_ROWS,
                 )
                 rows = tl.arange(0, M)
                 stamp = ((epoch.to(tl.uint32) << 5) | pid.to(tl.uint32)).to(tl.int32)
@@ -2123,7 +2187,10 @@ def _p1020_fp8_megamoe(
             w1_ends = tl.load(ends + w1_experts, w1_experts < E, 0)
         task = pid - DISPATCH
         if TILE_GATHER and pid < DISPATCH:
-            task = tl.atomic_add(ends2 + 1, 1, sem="relaxed", scope="gpu")
+            if blocks * GROUPS <= COMPUTE:
+                task = blocks * GROUPS
+            else:
+                task = tl.atomic_add(ends2 + 1, 1, sem="relaxed", scope="gpu")
         while (task < blocks * GROUPS) & running:
             block, group = task // GROUPS, task % GROUPS
             if TILE_GATHER:
@@ -2133,11 +2200,17 @@ def _p1020_fp8_megamoe(
                 expert = tl.sum(((block >= w1_ends) & (w1_experts < E)).to(tl.int32), 0)
                 first = tl.load(ends + expert - 1, expert > 0, 0)
                 end = tl.load(ends + expert)
-                pair = block // 2 * 2
-                if (first <= pair) & (pair + 1 < end):
-                    offset = task % (2 * GROUPS)
-                    block = pair + offset % 2
-                    group = offset // 2
+                window = block // RING_SLOTS * RING_SLOTS
+                start = tl.maximum(first, window)
+                stop = tl.minimum(end, window + RING_SLOTS)
+                offset = task - start * GROUPS
+                extent = stop - start
+                if extent == 2:
+                    block = start + (offset & 1)
+                    group = offset >> 1
+                elif extent > 2:
+                    block = start + offset % extent
+                    group = offset // extent
             slot = block % RING_SLOTS
             generation = block // RING_SLOTS + 1
             running = _role_wait(ring_ready + slot, generation, status, LIMIT)
@@ -2157,12 +2230,11 @@ def _p1020_fp8_megamoe(
                     )
                 else:
                     expert, _, valid = _expert_tile(block, counts, ends, E, EPAD, M)
-                for part in range(PARTS):
-                    panel = group * PARTS + part
-                    _role_w1_panel(
+                if PARTS == 1:
+                    value, peak = _role_w1_panel(
                         block,
                         slot,
-                        panel,
+                        group,
                         expert,
                         valid,
                         a1,
@@ -2178,7 +2250,129 @@ def _p1020_fp8_megamoe(
                         W1K,
                         PREFETCH=TILE_GATHER,
                         MM16=W1_MM16,
+                        RETURN_TILE=True,
                     )
+                    peak = tl.where(valid, tl.maximum(peak, 1.0e-4), 1.0e-4)
+                    rows = block * M + tl.arange(0, M)
+                    cols = group * 128 + tl.arange(0, 128)
+                    value = tl.where(valid[:, None], value, 0.0)
+                    quantized = (value * 448.0) * _public_reciprocal(peak[:, None])
+                    tl.store(
+                        a2 + rows[:, None] * I + cols[None, :],
+                        tl.minimum(448.0, tl.maximum(-448.0, quantized)).to(
+                            tl.float8e4nv
+                        ),
+                    )
+                    tl.store(a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0))
+                elif W1_REGISTER_GROUP and PARTS >= 2:
+                    v0, p0 = _role_w1_panel(
+                        block,
+                        slot,
+                        group * PARTS + 0,
+                        expert,
+                        valid,
+                        a1,
+                        a1_scale,
+                        w1,
+                        s1,
+                        activation,
+                        peaks,
+                        H,
+                        I,
+                        M,
+                        128,
+                        W1K,
+                        PREFETCH=TILE_GATHER,
+                        MM16=W1_MM16,
+                        RETURN_TILE=True,
+                    )
+                    v1, p1 = _role_w1_panel(
+                        block,
+                        slot,
+                        group * PARTS + 1,
+                        expert,
+                        valid,
+                        a1,
+                        a1_scale,
+                        w1,
+                        s1,
+                        activation,
+                        peaks,
+                        H,
+                        I,
+                        M,
+                        128,
+                        W1K,
+                        PREFETCH=TILE_GATHER,
+                        MM16=W1_MM16,
+                        RETURN_TILE=True,
+                    )
+                    if PARTS == 3:
+                        v2, p2 = _role_w1_panel(
+                            block,
+                            slot,
+                            group * PARTS + 2,
+                            expert,
+                            valid,
+                            a1,
+                            a1_scale,
+                            w1,
+                            s1,
+                            activation,
+                            peaks,
+                            H,
+                            I,
+                            M,
+                            128,
+                            W1K,
+                            PREFETCH=TILE_GATHER,
+                            MM16=W1_MM16,
+                            RETURN_TILE=True,
+                        )
+                    peak = tl.maximum(1.0e-4, tl.maximum(p0, p1))
+                    if PARTS == 3:
+                        peak = tl.maximum(peak, p2)
+                    peak = tl.where(valid, peak, 1.0e-4)
+                    rows = block * M + tl.arange(0, M)
+                    cols = group * GROUP + tl.arange(0, 128)
+                    out = a2 + rows[:, None] * I + cols[None, :]
+                    inv = _public_reciprocal(peak[:, None])
+                    for j in tl.static_range(PARTS):
+                        if j == 0:
+                            v = v0.to(tl.bfloat16)
+                        elif j == 1:
+                            v = v1.to(tl.bfloat16)
+                        else:
+                            v = v2.to(tl.bfloat16)
+                        x = (
+                            tl.where(valid[:, None], v.to(tl.float32), 0.0) * 448.0
+                        ) * inv
+                        q = tl.minimum(448.0, tl.maximum(-448.0, x))
+                        tl.store(out + j * 128, q.to(tl.float8e4nv))
+                    tl.store(a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0))
+                else:
+                    for part in range(PARTS):
+                        panel = group * PARTS + part
+                        _role_w1_panel(
+                            block,
+                            slot,
+                            panel,
+                            expert,
+                            valid,
+                            a1,
+                            a1_scale,
+                            w1,
+                            s1,
+                            activation,
+                            peaks,
+                            H,
+                            I,
+                            M,
+                            128,
+                            W1K,
+                            PREFETCH=TILE_GATHER,
+                            MM16=W1_MM16,
+                        )
                 tl.debug_barrier()
                 bit = 1 << group
                 consumed = tl.atomic_or(
@@ -2191,32 +2385,32 @@ def _p1020_fp8_megamoe(
                     tl.atomic_xchg(
                         ring_retired + slot, generation, sem="release", scope="gpu"
                     )
-                # Quantization reads block-local scratch after the ring may be reused.
-                for part in range(PARTS):
-                    panel = group * PARTS + part
-                    _role_q2_panel(
-                        block,
-                        panel,
-                        valid,
-                        activation,
-                        peaks,
-                        a2,
-                        a2_scale,
-                        I,
-                        M,
-                        GROUP,
-                        128,
+                    # The last W1 group has acquired every producer's qA2 stores.
+                    # Register-fused W1 leaves its FP32 peak scratch free here.
+                    rr = block * M + tl.arange(0, M)
+                    gg = tl.arange(0, triton.next_power_of_2(GROUPS))
+                    ss = a2_scale + rr[:, None] * GROUPS
+                    current_sf = tl.load(ss + gg[None, :], gg[None, :] < GROUPS, 1.0)
+                    previous_sf = tl.load(
+                        ss + tl.maximum(gg - 1, 0)[None, :], gg[None, :] < GROUPS, 1.0
                     )
-                tl.debug_barrier()
-                published = tl.atomic_or(
-                    q2_mask + block, bit, sem="acq_rel", scope="gpu"
-                )
-                if (published | bit) == FULL:
+                    ratio = previous_sf * _public_reciprocal(current_sf)
+                    tl.store(
+                        peaks + rr[:, None] * GROUPS + gg[None, :],
+                        ratio,
+                        (gg[None, :] > 0) & (gg[None, :] < GROUPS),
+                    )
+                    tl.debug_barrier()
+                    # All qA2 tiles precede the release sequence on w1_mask.
+                    tl.store(q2_mask + block, FULL)
                     tl.atomic_xchg(q2_ready + block, epoch, sem="release", scope="gpu")
             if TILE_GATHER:
                 # First-wave assignments stay fixed. The next ready compute CTA
                 # takes the next block/group after finishing the prior group.
-                task = tl.atomic_add(ends2 + 1, 1, sem="relaxed", scope="gpu")
+                if blocks * GROUPS <= COMPUTE:
+                    task = blocks * GROUPS
+                else:
+                    task = tl.atomic_add(ends2 + 1, 1, sem="relaxed", scope="gpu")
             else:
                 task += COMPUTE
 
@@ -2224,8 +2418,8 @@ def _p1020_fp8_megamoe(
     if TILE_GATHER:
         expert_lanes = tl.arange(0, EPAD)
         expert_ends = tl.load(ends + expert_lanes, expert_lanes < E, 0)
-    if TILE_GATHER and TOKENS == 1024:
-        ticket = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
+    if TILE_GATHER:
+        ticket = pid * 1
         job = ticket
     else:
         job = pid
@@ -2239,8 +2433,14 @@ def _p1020_fp8_megamoe(
             first = tl.load(ends + expert - 1, expert > 0, 0)
             block_count = tl.load(ends + expert) - first
             ticket_in_expert = job - first * panels
-            block = first + ticket_in_expert % block_count
-            panel = ticket_in_expert // block_count
+            if block_count == 1:
+                block, panel = first, ticket_in_expert
+            elif block_count == 2:
+                block = first + (ticket_in_expert & 1)
+                panel = ticket_in_expert >> 1
+            else:
+                block = first + ticket_in_expert % block_count
+                panel = ticket_in_expert // block_count
         running = _role_wait(q2_ready + block, epoch, status, LIMIT)
         if running:
             if not TILE_GATHER:
@@ -2258,6 +2458,7 @@ def _p1020_fp8_megamoe(
                     routes,
                     a2,
                     a2_scale,
+                    peaks,
                     w2,
                     s2,
                     peer_partial,
@@ -2265,7 +2466,7 @@ def _p1020_fp8_megamoe(
                     H,
                     I,
                     GROUP,
-                    32,
+                    min(M, 32),
                     W2N,
                     W2K,
                     4 if TILE_GATHER else 1,
@@ -2281,6 +2482,7 @@ def _p1020_fp8_megamoe(
                     routes,
                     a2,
                     a2_scale,
+                    peaks,
                     w2,
                     s2,
                     peer_partial,
@@ -2294,8 +2496,11 @@ def _p1020_fp8_megamoe(
                     4 if TILE_GATHER else 1,
                     1,
                 )
-        if TILE_GATHER and TOKENS == 1024:
-            job = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
+        if TILE_GATHER:
+            if blocks * panels <= NCTA:
+                job = blocks * panels
+            else:
+                job = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
         else:
             job += NCTA
     ok = _p1020_rank_epoch_barrier(
@@ -2333,6 +2538,7 @@ def _p1020_w2_tail_tile(
     routes,
     a2,
     scales,
+    ratios,
     w,
     w_scale,
     peers,
@@ -2365,9 +2571,12 @@ def _p1020_w2_tail_tile(
         packed_k: tl.constexpr = 128
         b = panel + ncols[None, :] * packed_k + kk[:, None]
         stride: tl.constexpr = N * packed_k
-    total_acc = tl.full((COMPUTE_M, N), 0.0, tl.float32)
+    acc = tl.full((COMPUTE_M, N), 0.0, tl.float32)
+    row_scales = scales + rows * groups
     for group in range(groups):
-        acc = tl.full((COMPUTE_M, N), 0.0, tl.float32)
+        if group > 0:
+            ratio = tl.load(ratios + rows * groups + group)
+            acc = acc * ratio[:, None]
         for block_k in tl.static_range(GROUP // K):
             k = group * GROUP + block_k * K
             if WEIGHT_LAYOUT and K == 64:
@@ -2375,8 +2584,8 @@ def _p1020_w2_tail_tile(
                 acc = tl.dot(tl.load(a + k), tl.load(b + offset), acc)
             else:
                 acc = tl.dot(tl.load(a + k), tl.load(b + k // K * stride), acc)
-        scale = tl.load(scales + rows * groups + group)
-        total_acc += acc * scale[:, None]
+    final_scale = tl.load(row_scales + groups - 1)
+    total_acc = acc * final_scale[:, None]
     ws = tl.load(w_scale + expert * H + cols)
     route = tl.load(routes + expert * capacity + local_row, valid, 0)
     mapped = tl.load(peers + route // RANK_SLOTS)
@@ -2541,10 +2750,15 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
         self._route_slab = None
         self._persistent_launchers = {}
         self._persistent_stream = None
-        self._persistent_m = min(self._block_m, 64)
-        self._tile_gather = tokens == 1024
+        expected_routes = tokens * _WORLD * _TOP_K
+        self._persistent_m = (
+            16
+            if expected_routes <= 12 * _EXPERTS
+            else 32 if expected_routes < 13 * _EXPERTS else min(self._block_m, 64)
+        )
+        self._tile_gather = True
         self._ring_slots = 128 if self._tile_gather else _INPUT_RING_SLOTS
-        expected_ctas = 256 if self._tile_gather else 64
+        expected_ctas = 192 if self._quant_group == 128 else 192
         if ncta is None:
             ncta = expected_ctas
         # Initialize padded rows before replacing A1 with a bounded input ring.
@@ -2794,10 +3008,10 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             main = _p1020_fp8_megamoe.warmup(
                 *args_main,
                 grid=main_grid,
-                num_warps=4,
+                num_warps=8 if self._persistent_m <= 16 else 4,
                 num_stages=1,
                 launch_cooperative_grid=True,
-                kpack=2 if self._quant_group == 384 else 1,
+                kpack=2 if self._quant_group in (256, 384) else 1,
                 **main_constants,
             )
             if hasattr(prep, "result"):
