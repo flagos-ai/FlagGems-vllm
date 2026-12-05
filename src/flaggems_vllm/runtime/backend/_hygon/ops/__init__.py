@@ -78,6 +78,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._hygon.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._hygon.ops.lightning_attention import (
+    lightning_attention,
+    lightning_attention_decode,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning_indexer
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
@@ -141,6 +145,8 @@ __all__ = [
     "ihc_pre",
     "inplace_fused_experts",
     "int8_einsum",
+    "lightning_attention",
+    "lightning_attention_decode",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",
