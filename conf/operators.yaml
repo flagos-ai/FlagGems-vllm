@@ -420,6 +420,23 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: chunk_kda_fwd_with_cumulative_g
+  description: 'KDA prefill forward for an already gated, chunk-local cumulative
+    log2 gate and a pre-sigmoided beta, matching the vLLM inference entry of the
+    same name. The intra-chunk kernel skips the gate activation and the in-chunk
+    cumsum, so the caller owns the safe-gate bookkeeping. Returns attention output
+    and optionally an FP32 final state.
+
+    '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.chunk_kda_fwd_with_cumulative_g
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - beta: '0.3'
 - id: chunk_kda_scaled_dot_kkt_fwd
   description: Causal KDA KKT and QKT matrices from cumulative log2 gates.
   for:

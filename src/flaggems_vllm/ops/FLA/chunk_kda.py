@@ -638,6 +638,7 @@ else:
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd_with_cumulative_g",
     "fused_kda_gate",
     "fused_kda_gate_beta",
     "fused_kda_gate_chunk_cumsum",
@@ -4253,6 +4254,84 @@ def _kda_fwd_h_o_triton(
         )
     else:
         _kda_fwd_h_o_triton_kernel[grid](**ho_kwargs)
+    return o, final_state
+
+
+def chunk_kda_fwd_with_cumulative_g(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_size: int = 16,
+    safe_gate: bool = False,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    state_v_first: bool = False,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Cumulative-gate KDA forward (vLLM ``_chunk_kda_fwd_with_cumulative_g`` shape).
+
+    ``g`` must already be the chunk-local cumulative gate in log2 space and
+    ``beta`` already activated.  ``safe_gate`` is accepted for signature parity:
+    with a cumulative ``g`` the activation already happened, so it does not
+    change the result.  ``out`` receives the output in place; unlike vLLM we
+    never alias ``v`` when ``out`` is omitted.  Per-segment checkpoints are not
+    materialised, so ``checkpoint_state``/``checkpoint_offsets`` must be None.
+    """
+    # The kernels build no autograd graph, so a caller that wants gradients would
+    # silently get a detached result.  Gate on the inputs rather than on
+    # `torch.is_grad_enabled()`: vLLM calls this under the ambient grad mode of
+    # the surrounding inference step, which is enabled but never differentiated.
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size not in (16, 32):
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g requires chunk_size=16 or 32, got "
+            f"{chunk_size}"
+        )
+    o, final_state = chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=chunk_size,
+        cumulative_g=True,
+        safe_gate=safe_gate,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
     return o, final_state
 
 

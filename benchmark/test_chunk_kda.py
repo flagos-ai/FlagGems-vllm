@@ -48,41 +48,6 @@ KDA_SHAPES = (
     (1, 512, 8, 128, 128),
 )
 
-# The tiles the per-op ``fg_kda`` benchmark swept before this merge.  They are
-# the only rows that can be compared with that sweep one for one, so they are
-# kept as a second batch instead of being folded into the production set:
-# ``KDA_SHAPE_SET=fg`` selects them, the default stays on ``KDA_SHAPES``.
-KDA_FG_SHAPES = (
-    (1, 64, 32, 128, 128),
-    (1, 512, 32, 128, 128),
-    (1, 1024, 32, 128, 128),
-    (1, 1216, 32, 128, 128),
-    (1, 2048, 32, 128, 128),
-    (1, 4096, 32, 128, 128),
-    (1, 8192, 32, 128, 128),
-    (1, 1024, 64, 128, 128),
-    (1, 2048, 64, 128, 128),
-    (1, 64, 8, 64, 64),
-    (1, 384, 8, 64, 64),
-    (1, 1024, 32, 64, 64),
-    (1, 2048, 32, 64, 64),
-    (1, 8192, 32, 64, 64),
-    (1, 1024, 64, 64, 64),
-    (1, 8192, 8, 128, 128),
-)
-
-KDA_SHAPE_SETS = {"core": KDA_SHAPES, "fg": KDA_FG_SHAPES}
-
-
-def _kda_shapes():
-    """Shape batch selected by ``KDA_SHAPE_SET`` (``core`` when unset)."""
-    name = os.environ.get("KDA_SHAPE_SET", "core").strip().lower()
-    if name not in KDA_SHAPE_SETS:
-        raise ValueError(
-            f"KDA_SHAPE_SET must be one of {sorted(KDA_SHAPE_SETS)}, got {name!r}"
-        )
-    return KDA_SHAPE_SETS[name]
-
 
 # KDA entry points live in a different module on every vLLM release; resolve
 # whichever one this environment ships.
@@ -106,6 +71,24 @@ _VLLM_KDA_MODULES = (
 # A package entry may lag behind the concrete modules across vLLM releases, so
 # follow the package with the submodules that actually hold the entry points.
 _VLLM_KDA_SUBMODULES = ("chunk", "fused_recurrent", "chunk_intra")
+
+FG_CHUNK = 16
+OFFICIAL_CHUNK = 64
+RCP_LN2 = 1.4426950408889634
+
+# The merged MUSA entries take 32-token chunks when the token axis divides
+# evenly; the generic cumulative-g implementation keeps the reference 16-token
+# layout, so only follow the wide-chunk rule when this build resolves to MUSA.
+_MUSA_CUMULATIVE_G = "mthreads" in getattr(
+    gems.chunk_kda_fwd_with_cumulative_g, "__module__", ""
+)
+
+
+def _fg_chunk(t_len: int) -> int:
+    """Chunk width the FlagGems cumulative-g entry expects for this device."""
+    if _MUSA_CUMULATIVE_G:
+        return 32 if t_len % 32 == 0 else FG_CHUNK
+    return FG_CHUNK
 
 
 class _VllmKdaNamespace:
@@ -177,6 +160,26 @@ GEMS_ONLY = os.environ.get("FG_KDA_GEMS_ONLY", "").strip().lower() in (
 )
 
 
+def _kda_entry(kda, *names):
+    """Resolve the first KDA entry point that the installed vLLM exposes.
+
+    ``kda`` is either a plain module or the ``_VllmKdaNamespace`` aggregate, and
+    older vLLM builds name the same op differently (``chunk_kda_fwd`` vs
+    ``_chunk_kda_fwd_with_cumulative_g``) or omit it entirely, so touching it
+    with ``kda.get`` raises ``AttributeError`` on plain modules.
+    """
+
+    for name in names:
+        getter = getattr(kda, "get", None)
+        entry = getter(name) if callable(getter) else None
+        if entry is not None:
+            return entry
+        entry = getattr(kda, name, None)
+        if entry is not None:
+            return entry
+    pytest.skip(f"installed vLLM exposes none of {names}")
+
+
 def _reference(fn):
     """Return the vLLM baseline, or ``None`` when only FlagGems is wanted.
 
@@ -194,6 +197,19 @@ def _reference(fn):
     """
 
     return None if GEMS_ONLY else fn
+
+
+def _chunk_cumsum(x, chunk):
+    """Chunk-local cumulative sum in float32, ``x`` is [B, T, H*D]."""
+    b, t = x.shape[0], x.shape[1]
+    d = x[0, 0].numel()
+    x = x.reshape(b, t, d)
+    xf = x.float()
+    out = torch.empty_like(xf)
+    for start in range(0, t, chunk):
+        end = min(start + chunk, t)
+        out[:, start:end] = xf[:, start:end].cumsum(dim=1)
+    return out.reshape(b, t, d)
 
 
 def _chunk_inputs(shape, dtype, device):
@@ -244,7 +260,7 @@ class _KdaBenchmark(base.Benchmark):
         # rows, which mean nothing for this operator; fall back to the
         # production tiles instead of benchmarking (1024**3,) here.
         if not self.shapes or list(self.shapes) == list(base.Benchmark.DEFAULT_SHAPES):
-            self.shapes = _kda_shapes()
+            self.shapes = KDA_SHAPES
             self.shape_desc = "B,T,H,K,V"
         self.shapes = self._vendor_shapes(self.shapes)
 
@@ -298,6 +314,21 @@ class _ForwardBenchmark(_KdaBenchmark):
             yield q, k, v, g, beta, scale, h0
 
 
+class _CumulativeBenchmark(_KdaBenchmark):
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            q, k, v, gate, beta = _chunk_inputs(shape, dtype, self.device)
+            b, _, h = gate.shape[0], gate.shape[1], gate.shape[2]
+            t = gate.shape[1]
+            kk, vv = shape[3], shape[4]
+            gate = gate.reshape(b, t, h * kk)
+            g64 = _chunk_cumsum(gate, OFFICIAL_CHUNK) * RCP_LN2
+            g16 = _chunk_cumsum(gate, _fg_chunk(t)) * RCP_LN2
+            h0 = torch.zeros(b, h, kk, vv, device=self.device, dtype=torch.float32)
+            scale = _scale(shape)
+            yield q, k, v, g64, g16, beta, scale, h0
+
+
 class _GateBenchmark(_KdaBenchmark):
     def set_shapes(self, shape_file_path=None):
         # The gate kernel is elementwise over B*T*H*K; use the token count that
@@ -326,6 +357,39 @@ def test_chunk_kda_fwd():
 
     bench = _ForwardBenchmark(
         op_name="chunk_kda_fwd",
+        torch_op=_reference(_official),
+        gems_op=_gems,
+        dtypes=[torch.float16, torch.bfloat16],
+    )
+    bench.run()
+
+
+@pytest.mark.chunk_kda_fwd_with_cumulative_g
+def test_chunk_kda_fwd_with_cumulative_g():
+    kda = _vllm_kda()
+    cum = _kda_entry(
+        kda, "_chunk_kda_fwd_with_cumulative_g", "chunk_kda_fwd_with_cumulative_g"
+    )
+
+    def _official(q, k, v, g64, g16, beta, scale, h0):
+        # The private entry wants the cumulative gate head-major, ``[B, T, H,
+        # K]``.  Feeding it the flattened ``[B, T, H*K]`` view that vLLM's own
+        # ``chunk_local_cumsum`` produces walks its 64-token kernel past the
+        # buffer and faults with an illegal address.
+        g64 = g64.reshape(q.shape[0], q.shape[1], q.shape[2], q.shape[3])
+        return cum(q, k, v, g64, beta, scale, h0, False, chunk_size=OFFICIAL_CHUNK)
+
+    def _gems(q, k, v, g64, g16, beta, scale, h0):
+        # ``_chunk_inputs`` keeps the gate flattened as [B, T, H*K] (vLLM's
+        # layout), while the FlagGems entry point takes the head axis back out.
+        # The kernel chunk must match the chunk-local cumsum width.
+        g16 = g16.reshape(q.shape[0], q.shape[1], q.shape[2], q.shape[3])
+        return gems.chunk_kda_fwd_with_cumulative_g(
+            q, k, v, g16, beta, scale, h0, False, chunk_size=_fg_chunk(q.shape[1])
+        )
+
+    bench = _CumulativeBenchmark(
+        op_name="chunk_kda_fwd_with_cumulative_g",
         torch_op=_reference(_official),
         gems_op=_gems,
         dtypes=[torch.float16, torch.bfloat16],
