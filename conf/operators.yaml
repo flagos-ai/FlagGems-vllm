@@ -462,6 +462,23 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_with_fused_gate_fwd
+  description: 'KDA prefill with the softplus gate, the beta sigmoid and the chunk
+    cumsum fused into the intra-chunk kernels. Takes raw gate logits
+    and raw beta logits, applies the activation in-kernel with the
+    shared A_log/dt_bias table, and returns attention output plus an
+    optional FP32 final state.
+    '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.chunk_kda_with_fused_gate_fwd
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
+
 - id: combine_topk_swa_indices
   description: 'Combines compressed top-k sparse attention indices with sliding-window
     attention indices
