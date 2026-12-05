@@ -93,9 +93,6 @@ from flaggems_vllm.runtime.backend._hygon.ops.persistent_topk import (  # noqa: 
 from flaggems_vllm.runtime.backend._hygon.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._hygon.ops.ple_state import ple_state_scatter_
 from flaggems_vllm.runtime.backend._hygon.ops.qsa import qwen4_store_qsa_kv_rows
-from flaggems_vllm.runtime.backend._hygon.ops.qsa_compress_groups_with_ratio import (
-    qsa_compress_groups_with_ratio,
-)
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._hygon.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._hygon.ops.quantize_and_insert_k_cache import (
@@ -152,7 +149,6 @@ __all__ = [
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
-    "qsa_compress_groups_with_ratio",
     "qsa_prepare",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
