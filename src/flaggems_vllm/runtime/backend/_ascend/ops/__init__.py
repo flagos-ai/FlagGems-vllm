@@ -136,6 +136,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
 from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import mhc_post
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_sinkhorn
+from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
+    minimax_qknorm_rope_cache,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.pack_seq import pack_seq_triton
 from flaggems_vllm.runtime.backend._ascend.ops.pad_indexer_heads import (
     pad_indexer_heads,
@@ -266,6 +269,7 @@ __all__ = [
     "matmul_persistent",
     "mega_gate",
     "mhc_post",
+    "minimax_qknorm_rope_cache",
     "npu_mhc_pre_clamp_sinkhorn",
     "outplace_fused_experts",
     "pack_seq_triton",
