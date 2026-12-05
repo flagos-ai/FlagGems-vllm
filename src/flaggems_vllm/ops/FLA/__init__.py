@@ -7,6 +7,8 @@ from flaggems_vllm.ops.FLA.chunk import chunk_gated_delta_rule_fwd
 from flaggems_vllm.ops.FLA.chunk_gdn2 import chunk_gdn2
 from flaggems_vllm.ops.FLA.chunk_kda import (
     chunk_kda,
+    chunk_kda_fwd,
+    chunk_kda_fwd_with_cumulative_g,
     fused_kda_gate,
     fused_kda_gate_beta,
 )
@@ -42,6 +44,8 @@ __all__ = [
     "chunk_gated_delta_rule_fwd",
     "chunk_gdn2",
     "chunk_kda",
+    "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_scaled_dot_kkt_fwd",
     "chunk_kda_with_fused_gate",
@@ -91,6 +95,8 @@ if _runtime.device.vendor_name == "ascend":
         # ``chunk_kda`` above, so they are only rebound for the arch whose
         # ``chunk_kda`` is this module's; A5 keeps the portable implementation.
         from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda import (  # noqa: F811
+            chunk_kda_fwd,
+            chunk_kda_fwd_with_cumulative_g,
             fused_kda_gate,
             fused_kda_gate_beta,
         )
@@ -101,6 +107,8 @@ elif _runtime.device.vendor_name == "hygon":
         fused_sigmoid_gating_delta_rule_update,
     )
     from flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda import (  # noqa: F811
+        chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
@@ -112,6 +120,8 @@ elif _runtime.device.vendor_name == "metax":
         fused_sigmoid_gating_delta_rule_update,
     )
     from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda import (  # noqa: F811
+        chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
@@ -122,6 +132,8 @@ elif _runtime.device.vendor_name == "mthreads":
         fused_sigmoid_gating_delta_rule_update,
     )
     from flaggems_vllm.runtime.backend._mthreads.FLA.chunk_kda import (  # noqa: F811
+        chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
@@ -132,12 +144,16 @@ elif _runtime.device.vendor_name == "thead":
         fused_sigmoid_gating_delta_rule_update,
     )
     from flaggems_vllm.runtime.backend._thead.FLA.chunk_kda import (  # noqa: F811
+        chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
 
 elif _runtime.device.vendor_name == "nvidia":
     from flaggems_vllm.runtime.backend._nvidia.FLA.chunk_kda import (  # noqa: F811
+        chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
