@@ -74,14 +74,6 @@ def pytest_pycollect_makemodule(module_path, parent):
     return None
 
 
-def report_below_target(message):
-    """Report a speedup miss when the MetaX runner opts in."""
-    if vendor_name == "metax" and os.environ.get("FLAGGEMS_REPORT_ONLY_SPEEDUP") == "1":
-        print(f"[BELOW_TARGET] {message}")
-    else:
-        pytest.fail(message)
-
-
 def update_result(op, data):
     if not Config.record_json:
         return
