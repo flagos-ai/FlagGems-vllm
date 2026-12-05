@@ -22,7 +22,6 @@ from flaggems_vllm.ops.top_k_per_row_prefill import (
     NUM_BINS,
     NUM_FILNAL_ITEMS,
     NUM_THREADS_PER_BLOCK,
-    SORTING_ALGORITHM_THRESHOLD,
     _convert_to_uint32,
     _extract_bin_idx,
     _final_select_radix,
@@ -343,7 +342,7 @@ def _generic_at_block(
     vocab_size = logits.shape[1]
     topkp = triton.next_power_of_2(top_k)
     use_radix_final = _use_radix_final_for_prefill(vocab_size)
-    n_insert = 0 if use_radix_final else min(num_rows, SORTING_ALGORITHM_THRESHOLD)
+    n_insert = 0 if use_radix_final else num_rows
     nw = _num_warps(block) if nw is None else nw
 
     if n_insert > 0:
@@ -362,7 +361,6 @@ def _generic_at_block(
             ROW_OFFSET=0,
             VEC=1,
             num_warps=nw,
-            llc_options="-mtgpu-opt-level=1",
         )
     if num_rows > n_insert:
         tle_top_k_per_row_prefill[(num_rows - n_insert,)](
@@ -380,7 +378,6 @@ def _generic_at_block(
             ROW_OFFSET=n_insert,
             VEC=1,
             num_warps=nw,
-            llc_options="-mtgpu-opt-level=1",
         )
 
 
