@@ -20,6 +20,9 @@ from flaggems_vllm.runtime.backend._kunlunxin.ops.bf16_paged_mqa_logits import (
 from flaggems_vllm.runtime.backend._kunlunxin.ops.cp_gather_indexer_k_quant_cache import (  # noqa: E501
     cp_gather_indexer_k_quant_cache,
 )
+from flaggems_vllm.runtime.backend._kunlunxin.ops.dequantize_and_gather_k_cache import (
+    dequantize_and_gather_k_cache,
+)
 from flaggems_vllm.runtime.backend._kunlunxin.ops.flashmla_sparse import (
     flash_mla_sparse_fwd,
 )
@@ -40,6 +43,7 @@ __all__ = [
     "bf16_paged_mqa_logits",
     "concat_and_cache_mla",
     "cp_gather_indexer_k_quant_cache",
+    "dequantize_and_gather_k_cache",
     "flash_mla_sparse_fwd",
     "mhc_pre",
     "mla_prefill",
