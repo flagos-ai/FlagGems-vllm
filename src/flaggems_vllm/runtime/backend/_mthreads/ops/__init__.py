@@ -46,11 +46,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_inv_rope_fp8_quant import
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
-from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
-    fused_experts_impl,
-    inplace_fused_experts,
-    outplace_fused_experts,
-)
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import fused_experts_impl
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_qk_norm_rope import (
@@ -129,11 +125,9 @@ __all__ = [
     "grouped_topk",
     "hc_combine",
     "ihc_pre",
-    "inplace_fused_experts",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
-    "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
