@@ -812,9 +812,7 @@ def _ascend_topk_fused_chunk_sort_kernel(
     )
     dval = tl.zeros([TOPK], dtype=tl.float32)
     didx = tl.zeros([TOPK], dtype=tl.int32)
-    dval, didx = tle.dsa.ascend.raw(
-        "unpack_sort", props, TOPK, out=[dval, didx]
-    )
+    dval, didx = tle.dsa.ascend.raw("unpack_sort", props, TOPK, out=[dval, didx])
     final = tl.gather(idx_t.to(tl.float32, bitcast=True), didx, axis=0)
     tl.store(
         out_indices_ptr + row_id * out_stride + out_off + tl.arange(0, TOPK),
@@ -1772,9 +1770,7 @@ def _ascend_topk_row_sort_pad_split_kernel(
     base = tl.minimum(cid * BLOCK, row_len - BLOCK)
     lane = tl.arange(0, BLOCK)
     off = base + lane
-    x = _nan_as_inf(
-        tl.load(logits_ptr + row_id * stride0 + row_start + off)
-    )
+    x = _nan_as_inf(tl.load(logits_ptr + row_id * stride0 + row_start + off))
     tl.store(
         pad_ptr + slot * BUFW + off,
         x,
@@ -2157,9 +2153,7 @@ def _ascend_topk_seg_merge_kernel(
         l2 = tl.minimum(TOPK, tl.maximum(row_len - 2 * SEG_LEN, 0))
         l3 = tl.minimum(TOPK, tl.maximum(row_len - 3 * SEG_LEN, 0))
         if (l0 >= TOPK) & (l1 >= TOPK) & (l2 >= TOPK) & (l3 >= TOPK):
-            got_a = _merge4_once(
-                in_t, base + SEGS * 2 * TOPK, 4, l0, l1, l2, l3, TOPK
-            )
+            got_a = _merge4_once(in_t, base + SEGS * 2 * TOPK, 4, l0, l1, l2, l3, TOPK)
         else:
             got_a = _merge4_exhaust(
                 in_t, base + SEGS * 2 * TOPK, 4, l0, l1, l2, l3, TOPK
@@ -2209,9 +2203,7 @@ def _ascend_topk_seg_merge_kernel(
             view = tle.dsa.subview(in_ub, [0], [2 * TOPK], [1])
             tle.dsa.copy(base + tl.arange(0, 2 * TOPK), view, [2 * TOPK])
             view = tle.dsa.subview(in_ub, [2 * TOPK], [2 * TOPK], [1])
-            tle.dsa.copy(
-                base + 7 * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK]
-            )
+            tle.dsa.copy(base + 7 * 2 * TOPK + tl.arange(0, 2 * TOPK), view, [2 * TOPK])
             l7 = tl.minimum(TOPK, tl.maximum(row_len - 7 * SEG_LEN, 0))
             zero = tl.zeros((), dtype=tl.int32)
             if got_b >= TOPK:
@@ -2415,9 +2407,7 @@ def _run_rowsort_route(
     logits, row_starts, row_ends, indices, num_rows, stride0, top_k, vocab_size
 ):
     bufw = max(2048, triton.next_power_of_2(vocab_size))
-    special_4096 = (
-        ROWSORT_SPECIAL_4096 and bufw == 4096 and 129 <= top_k <= 512
-    )
+    special_4096 = ROWSORT_SPECIAL_4096 and bufw == 4096 and 129 <= top_k <= 512
     sort_width = bufw if special_4096 else vocab_size
     sort_impl = ROWSORT_SPECIAL_IMPL if special_4096 else _SORT_IMPL_BASE
     pad_rows = min(2, num_rows)
@@ -2472,11 +2462,7 @@ def _run_segsort_route(
     # pow2 (tl.arange): 2048-wide sorts are the sort_1d_pack sweet spot;
     # wider vocabularies switch to 4096-wide segments.
     if top_k == SEGSORT_K2048:
-        seg_len = (
-            2 * SEGSORT_SEG
-            if vocab_size <= 4 * SEGSORT_SEG
-            else SEGSORT_SEG
-        )
+        seg_len = 2 * SEGSORT_SEG if vocab_size <= 4 * SEGSORT_SEG else SEGSORT_SEG
     else:
         seg_len = SEGSORT_SEG if vocab_size <= 8 * SEGSORT_SEG else 2 * SEGSORT_SEG
     segs = triton.cdiv(vocab_size, seg_len)
@@ -2486,9 +2472,7 @@ def _run_segsort_route(
     padw = segs * seg_len
     pad_rows = min(2, num_rows)
     seg_sort_impl = (
-        1
-        if seg_len == 2 * SEGSORT_SEG and top_k <= 1024
-        else _SORT_IMPL_BASE
+        1 if seg_len == 2 * SEGSORT_SEG and top_k <= 1024 else _SORT_IMPL_BASE
     )
     pad = torch.empty((pad_rows, padw), device=logits.device, dtype=torch.float32)
     props = torch.empty(
@@ -2628,21 +2612,14 @@ def _run_threshold_pipeline(
     chunks = triton.cdiv(vocab_size, fused_chunk)
     chunk_cap = fused_chunk_cap
     dense_chunk = chunks * chunk_cap == cap
-    if (
-        allow_fused
-        and hi == 0
-        and top_k < SEGSORT_K2048
-        and dense_chunk
-    ):
+    if allow_fused and hi == 0 and top_k < SEGSORT_K2048 and dense_chunk:
         chunk_vals = torch.empty(
             (num_rows * chunks, chunk_cap), device=device, dtype=torch.float32
         )
         chunk_idx = torch.empty(
             (num_rows * chunks, chunk_cap), device=device, dtype=torch.int32
         )
-        chunk_counts = torch.empty(
-            (num_rows, chunks), device=device, dtype=torch.int32
-        )
+        chunk_counts = torch.empty((num_rows, chunks), device=device, dtype=torch.int32)
         _ascend_topk_fused_chunk_kernel[(num_rows * chunks,)](
             logits,
             row_starts,

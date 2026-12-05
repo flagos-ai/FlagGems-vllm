@@ -203,13 +203,11 @@ def _sample_radix_topk(
             hit = (prefix < k_to_find) & (prefix + counts >= k_to_find)
             threshold = tl.min(tl.where(hit, bins, 256), axis=0).to(tl.int32)
             threshold = tl.where(threshold == 256, 255, threshold)
-            counts_lt = tl.max(
-                tl.where(bins == threshold, prefix, 0), axis=0
-            ).to(tl.int32)
-            desired = desired | (threshold.to(tl.uint32) << digit_pos)
-            desired_mask = desired_mask | (
-                tl.full((), 255, tl.uint32) << digit_pos
+            counts_lt = tl.max(tl.where(bins == threshold, prefix, 0), axis=0).to(
+                tl.int32
             )
+            desired = desired | (threshold.to(tl.uint32) << digit_pos)
+            desired_mask = desired_mask | (tl.full((), 255, tl.uint32) << digit_pos)
             k_to_find = k_to_find - counts_lt
 
     threshold_key = desired
@@ -337,9 +335,7 @@ def _sample_topk_decode(
     tl.debug_barrier()
 
     sample_count = SAMPLE_TILES * BLOCK * VEC
-    target = (
-        tl.maximum(tl.cdiv(TOPK * sample_count, row_len), 1) * 3 // 2
-    )
+    target = tl.maximum(tl.cdiv(TOPK * sample_count, row_len), 1) * 3 // 2
     sample_threshold = _sample_find_bin(
         hist_ptr,
         target,

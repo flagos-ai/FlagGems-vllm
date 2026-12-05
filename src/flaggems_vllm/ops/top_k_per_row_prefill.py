@@ -1052,9 +1052,7 @@ def _top_k_per_row_job(
                 out_rank = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
                 for j in tl.range(0, final_cnt):
                     logit_j = tl.load(s_final_logits_ptr + j)
-                    better = (logit_i < logit_j) | (
-                        (logit_i == logit_j) & (pos < j)
-                    )
+                    better = (logit_i < logit_j) | ((logit_i == logit_j) & (pos < j))
                     out_rank = out_rank + (valid & better).to(tl.int32)
                 dst_pos = base_idx + out_rank
                 take = valid & (dst_pos < TOPK)
