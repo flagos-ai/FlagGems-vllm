@@ -123,21 +123,22 @@ def test_kda_gate_cumsum_perf():
         # production shape (31.1x); the E2E aggregate vs AscendC is ~96x
         # (84.6s -> 0.87s over the 16-rank serving run).
         torch_op = _ascendc
-        op_name = "kda_gate_cumsum_vs_ascendc"
     else:
         # extension-free environments: torch-chain reference instead
         def torch_op(g, A_log, dt_bias, cu_dev, chunk_indices, lower_bound, chunk):
             return _official(g, A_log, dt_bias, cu_dev.tolist(), lower_bound, chunk)
-
-        op_name = "kda_gate_cumsum"
 
     def gems_op(g, A_log, dt_bias, cu_dev, chunk_indices, lower_bound, chunk):
         return flaggems_vllm.kda_gate_cumsum_triton(
             g, A_log, dt_bias, cu_dev, chunk_indices, lower_bound, chunk
         )
 
+    # op_name must equal the ledger id in conf/operators.yaml: optest reads the
+    # recorded details back by that key, so a descriptive name here leaves the
+    # dashboard entry empty.  The baseline actually used (the replaced AscendC
+    # op vs the torch-chain reference) is the torch_op choice above.
     benchmark = KdaGateCumsumBenchmark(
-        op_name=op_name,
+        op_name="kda_gate_cumsum_triton",
         torch_op=torch_op,
         gems_op=gems_op,
         dtypes=[torch.bfloat16],

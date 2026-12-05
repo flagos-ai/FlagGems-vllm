@@ -53,6 +53,13 @@ ALLOWED_TORCH_CALLS = {
     "ones_like",
     "arange",
     "from_numpy",
+    # sparse tensor constructors (FlagGems PR #10692)
+    "sparse_bsc_tensor",
+    "sparse_bsr_tensor",
+    "sparse_compressed_tensor",
+    "sparse_coo_tensor",
+    "sparse_csc_tensor",
+    "sparse_csr_tensor",
     "result_type",
     "promote_types",
     "is_grad_enabled",

@@ -236,6 +236,56 @@ def test_dequantize_and_gather_k_cache_wide_num_workers():
             cache.update(saved)
 
 
+def _gather_module():
+    return importlib.import_module(
+        "flaggems_vllm.ops.deepseek_v4_attention_dequantize_and_gather_k_cache"
+    )
+
+
+class _PinnedConfigKernel:
+    """Stands in for the tuned kernel and launches the JIT function with one config."""
+
+    def __init__(self, jit_fn, config):
+        self.jit_fn = jit_fn
+        self.config = config
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            resolved = grid(dict(self.config.kwargs)) if callable(grid) else grid
+            return self.jit_fn[resolved](*args, **kwargs, **self.config.all_kwargs())
+
+        return launch
+
+
+@pytest.mark.parametrize(
+    ("batch", "seq_len", "gather_len"),
+    [
+        (1, 2048, 2048),  # many iterations per worker
+        (2, 700, 300),  # ragged tail on every worker
+        (3, 640, 5),  # fewer tokens than workers
+        (4, 64, 1),
+    ],
+)
+@pytest.mark.skipif(
+    not _OP_RUNS,
+    reason="requires a backend able to run this operator",
+)
+def test_dequantize_and_gather_k_cache_every_tuner_candidate(
+    batch, seq_len, gather_len, monkeypatch
+):
+    """Each candidate the tuner may pick must write every gathered token."""
+    module = _gather_module()
+    configs = module._gather_configs()
+    jit_fn = _kernel_tuner().fn.fn
+    for config in configs:
+        monkeypatch.setattr(
+            module,
+            "_dequantize_and_gather_k_cache_kernel",
+            _PinnedConfigKernel(jit_fn, config),
+        )
+        _check_gather(batch, seq_len, gather_len, 64, 448, 64, init_nan=True)
+
+
 @pytest.mark.skipif(
     not _OP_RUNS or not _HAS_VLLM_DEQUANTIZE_AND_GATHER_K_CACHE,
     reason="requires a vllm dequantize_and_gather_k_cache reference to compare against",
