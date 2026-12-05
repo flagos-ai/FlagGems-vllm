@@ -186,6 +186,7 @@ from flaggems_vllm.ops.mhc import (
     mhc_shifted_post_pre,
 )
 from flaggems_vllm.ops.min_p import apply_min_p
+from flaggems_vllm.ops.hc_collapse import hc_collapse
 from flaggems_vllm.ops.qwen4 import (
     NULL_BLOCK_ID,
     grouped_gemma_rmsnorm,
@@ -462,6 +463,7 @@ __all__ = [
     "grouped_topk",
     "gumbel_sample",
     "hadamard128",
+    "hc_collapse",
     "hc_combine",
     "hc_down_silu",
     "hc_head_fused_kernel",

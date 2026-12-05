@@ -55,6 +55,7 @@ __all__ = [
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "get_moe_permute_scratch",
     "gumbel_sample",
+    "hc_collapse",
     "insert_context_kv",
     "lora_expand",
     "mamba_mixer2",

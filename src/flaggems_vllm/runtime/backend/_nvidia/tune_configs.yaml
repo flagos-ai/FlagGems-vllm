@@ -1788,6 +1788,17 @@ hc_down_silu_gemm:
     num_warps: 4
     num_stages: 2
 
+hc_collapse:
+  - META: {BLOCK_H: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+
 hc_combine:
   - META: {BLOCK_D: 128, LOOP: false}
     num_warps: 4
