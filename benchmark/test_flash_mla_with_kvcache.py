@@ -23,6 +23,7 @@ import torch
 import flaggems_vllm
 
 from . import base
+from .consts import BenchLevel
 
 try:
     from vllm.plugins import load_general_plugins
@@ -67,6 +68,7 @@ class TestParam:
     extra_num_pages: Optional[int] = None
     use_out: bool = False
     causal: bool = True
+    softmax_scale: Optional[float] = None
     dtype: torch.dtype = torch.bfloat16
     device: torch.device = flaggems_vllm.device
 
@@ -352,11 +354,20 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
 
         q = torch.randn(batch, 1, h_q, d_qk, dtype=dtype, device=device) / 10
         kwargs = {}
+        if param.softmax_scale is not None:
+            kwargs["softmax_scale"] = param.softmax_scale
 
         if param.topk > 0:
             topk = param.topk
             num_pages = param.num_pages or (math.ceil(topk / page_block_size) + 4)
-            if d_qk == 576:
+            if not param.is_fp8:
+                # GLM-5.2 TP16 supplies four active heads padded to 64.
+                q[:, :, 4:, :].zero_()
+                k_cache = torch.randn(
+                    num_pages, page_block_size, h_kv, d_qk, dtype=dtype, device=device
+                ).mul_(0.1)
+                kwargs["causal"] = param.causal
+            elif d_qk == 576:
                 k_cache = generate_v32_fp8_kv_cache(
                     num_pages, page_block_size, h_kv, device=device
                 )
@@ -372,7 +383,7 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
                 0, total_tokens, (batch, 1, topk), dtype=torch.int32, device=device
             )
 
-            kwargs["is_fp8_kvcache"] = True
+            kwargs["is_fp8_kvcache"] = param.is_fp8
             kwargs["indices"] = indices
 
             if param.have_attn_sink:
@@ -451,4 +462,52 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
 @pytest.mark.skipif(not HAS_CUDA_FLASHMLA, reason="vLLM FlashMLA not installed")
 def test_flash_mla_with_kvcache():
     bench = FlashMLAWithKVCacheBenchmark()
+    bench.run()
+
+
+class GLMBF16Benchmark(FlashMLAWithKVCacheBenchmark):
+    @staticmethod
+    def get_performance_test_params():
+        batches = (1, 2, 4, 8, 12, 16, *range(24, 129, 8))
+        if base.Config.bench_level == BenchLevel.CORE:
+            batches = (2, 8, 12)
+        return [
+            TestParam(
+                batch=b,
+                topk=2048,
+                h_q=64,
+                num_pages=5667,
+                is_fp8=False,
+                causal=False,
+                softmax_scale=0.0625,
+                use_out=True,
+            )
+            for b in batches
+        ]
+
+
+@pytest.mark.flash_mla_with_kvcache
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "thead" or not torch.cuda.is_available(),
+    reason="Requires a T-Head PPU",
+)
+def test_flash_mla_with_kvcache_bf16_glm():
+    from flaggems_vllm.runtime.backend._thead.ops import flash_mla_with_kvcache
+
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
+    assert flaggems_vllm.flash_mla_with_kvcache is flash_mla_with_kvcache
+
+    def native_wrapper(*args, **kwargs):
+        return native.flash_mla_with_kvcache(
+            *args, native.get_mla_metadata()[0], **kwargs
+        )
+
+    def gems_wrapper(*args, **kwargs):
+        return flaggems_vllm.flash_mla_with_kvcache(
+            *args, triton_get_mla_metadata()[0], **kwargs
+        )
+
+    bench = GLMBF16Benchmark()
+    bench.torch_op = native_wrapper
+    bench.set_gems(gems_wrapper)
     bench.run()
