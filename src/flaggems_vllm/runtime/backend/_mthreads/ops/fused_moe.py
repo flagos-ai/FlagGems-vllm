@@ -747,16 +747,20 @@ _MTHREADS_TUNED_CONFIGS_FP8_BLOCKWISE = {
             },
         ),
     ),
+    # S5000 blockwise-fp8 (2026-12-03): the old 16x128x128 single-stage tile
+    # was tuned for tiny M and collapses at Qwen/DeepSeek prefill sizes
+    # (M=4435 I=512: 18.3 ms). 64x64x64 with 8 warps / 2 stages is 2-4x
+    # faster from M=64 up and neutral at M<=16.
     (256, 8): (
         (
             float("inf"),
             {
-                "BLOCK_SIZE_M": 16,
-                "BLOCK_SIZE_N": 128,
-                "BLOCK_SIZE_K": 128,
-                "GROUP_SIZE_M": 1,
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": 64,
+                "BLOCK_SIZE_K": 64,
+                "GROUP_SIZE_M": 8,
                 "num_warps": 8,
-                "num_stages": 1,
+                "num_stages": 2,
             },
         ),
     ),
@@ -2128,34 +2132,36 @@ def _fused_experts_impl(
     ):
         return _dense_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids)
 
-    if _can_use_nopad_fp8_moe(
-        hidden_states,
-        w1,
-        w2,
-        topk_weights,
-        topk_ids,
-        activation,
-        apply_router_weight_on_input,
-        use_fp8_w8a8,
-        use_int8_w8a8,
-        use_int8_w8a16,
-        use_int4_w4a16,
-        w1_bias,
-        w2_bias,
-        expert_map,
-        block_shape,
+    if (
+        use_fp8_w8a8
+        and block_shape is not None
+        and list(block_shape) == [128, 128]
+        and hidden_states.dtype == torch.bfloat16
+        and activation == "silu"
+        and not apply_router_weight_on_input
+        and w1_bias is None
+        and w2_bias is None
+        and expert_map is None
+        and w1_scale is not None
+        and w2_scale is not None
+        and _HAS_TLE
+        and w1.dtype == torch.float8_e4m3fn
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and hidden_states.size(0) >= _FP8_M_MIN
+        and w1.size(1) % 128 == 0
+        and w1.size(2) % 128 == 0
+        and w2.size(1) % 128 == 0
+        and w2.size(2) % 128 == 0
     ):
-        return nopad_fused_moe(
-            hidden_states,
-            w1,
-            w2,
-            topk_weights,
-            topk_ids,
-            use_fp8_w8a8=True,
-            w1_scale=w1_scale,
-            w2_scale=w2_scale,
-            block_shape=block_shape,
+        return _dense_fused_moe_fp8(
+            hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
         )
+
+    # Blockwise-fp8 large-M intentionally stays on the padded kernel: after
+    # the 2026-12-03 blockwise tile retune it is faster than the nopad kernel
+    # on Qwen/DeepSeek prefill shapes (M=16384 I=512: 12.5 vs 20.4 ms,
+    # I=128: 5.3 vs 7.7 ms).
     if _can_use_nopad_moe(
         hidden_states,
         w1,
@@ -2597,6 +2603,18 @@ _NOPAD_SPLIT_CFG = {
     "num_warps": 4,
     "num_stages": 3,
     "SPLIT_ACT": True,
+}
+
+# Blockwise-FP8 split path keeps the fused-SiLU GEMM1 (SPLIT_ACT is ignored
+# when fp8_quant is set), and the shared 128x128 tile above is pathological
+# for that kernel at Qwen I=512 large-M: 64x64 with 8 warps is ~5x faster.
+_NOPAD_SPLIT_CFG_FP8 = {
+    "BLOCK_M": 64,
+    "BLOCK_N": 64,
+    "BLOCK_K": 32,
+    "GROUP_M": 8,
+    "num_warps": 8,
+    "num_stages": 2,
 }
 
 
@@ -3287,6 +3305,1219 @@ def _tle_gemm(a_buf, w, out, m_indices, E, total, N, K, STAGES, BN=128, NUM_WARP
     )
 
 
+# ---------------------------------------------------------------------------
+# Blockwise-FP8 dense-grouped path: per-token quant + gather, TLE wgmma GEMMs.
+# ---------------------------------------------------------------------------
+
+_FP8_BM = int(os.environ.get("GEMS_FP8_DENSE_BM", "128"))
+_FP8_BN = int(os.environ.get("GEMS_FP8_DENSE_BN", "128"))
+_FP8_NW = int(os.environ.get("GEMS_FP8_DENSE_NW", "8"))
+_FP8_ST1 = int(os.environ.get("GEMS_FP8_DENSE_ST1", "2"))
+_FP8_ST2 = int(os.environ.get("GEMS_FP8_DENSE_ST2", "2"))
+_FP8_PERSIST_TILES = int(os.environ.get("GEMS_FP8_DENSE_PERSIST", "576"))
+_FP8_PERSIST_MIN = int(os.environ.get("GEMS_FP8_DENSE_PERSIST_MIN", "8192"))
+# llc's -mtgpu-opt-level=1 is a large win on small/medium grids but trips an
+# out-of-bounds codegen bug once the row count passes this threshold, so those
+# launches fall back to opt-level=0 per kernel (0 disables the split).
+_FP8_LLC_OPT0_MIN = int(os.environ.get("GEMS_FP8_DENSE_LLC_OPT0_MIN", "100000"))
+_FP8_M_MIN = int(os.environ.get("GEMS_FP8_DENSE_M", "1024"))
+_FP8_TWON = int(os.environ.get("GEMS_FP8_DENSE_TWON", "1"))
+_FP8_TWON_PERSIST = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST", "1"))
+_FP8_TWON_MAXN = int(os.environ.get("GEMS_FP8_DENSE_TWON_MAXN", "2048"))
+_FP8_TWON_NW = int(os.environ.get("GEMS_FP8_DENSE_TWON_NW", "8"))
+_FP8_LLC = int(os.environ.get("GEMS_FP8_DENSE_LLC", "1"))
+_FP8_TK = int(os.environ.get("GEMS_FP8_DENSE_TK", "128"))
+_FP8_TWON_PERSIST_NW = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST_NW", "8"))
+_FP8_TWON_PERSIST_TILES = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST_TILES", "288"))
+_FP8_TWON_PERSIST_ST = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST_ST", "3"))
+
+
+@triton.jit
+def _fp8_dense_quant_gather(
+    src_ptr,
+    dst_ptr,
+    dsc_ptr,
+    inv_ptr,
+    H,
+    TOPK: tl.constexpr,
+    NG: tl.constexpr,
+    BH: tl.constexpr,
+    G: tl.constexpr,
+):
+    token = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    cols = pid_h * BH + tl.arange(0, BH)
+    x = tl.load(src_ptr + token * H + cols, mask=cols < H, other=0.0).to(tl.float32)
+    xg = tl.reshape(x, (G, 128))
+    amax = tl.max(tl.abs(xg), axis=1)
+    sc = tl.maximum(amax / 448.0, 1e-10)
+    q = tl.reshape((xg / sc[:, None]).to(tl.float8e4nv), (BH,))
+    for j in tl.static_range(TOPK):
+        pos = tl.load(inv_ptr + token * TOPK + j)
+        tl.store(dst_ptr + pos * H + cols, q, mask=cols < H)
+        g = pid_h * G + tl.arange(0, G)
+        tl.store(dsc_ptr + pos * NG + g, sc, mask=g < NG)
+
+
+@triton.jit
+def _fp8_dense_silu_quant(
+    src_ptr,
+    dst_ptr,
+    dsc_ptr,
+    I: tl.constexpr,
+    NG: tl.constexpr,
+    BH: tl.constexpr,
+    G: tl.constexpr,
+):
+    row = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    cols = pid_c * BH + tl.arange(0, BH)
+    mask = cols < I
+    gate = tl.load(src_ptr + row * (2 * I) + cols, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(src_ptr + row * (2 * I) + I + cols, mask=mask, other=0.0).to(tl.float32)
+    y = gate * tl.sigmoid(gate) * up
+    yg = tl.reshape(y, (G, 128))
+    amax = tl.max(tl.abs(yg), axis=1)
+    sc = tl.maximum(amax / 448.0, 1e-10)
+    q = tl.reshape((yg / sc[:, None]).to(tl.float8e4nv), (BH,))
+    tl.store(dst_ptr + row * I + cols, q, mask=mask)
+    g = pid_c * G + tl.arange(0, G)
+    tl.store(dsc_ptr + row * NG + g, sc, mask=g < NG)
+
+
+@triton.jit
+def _fp8_assign_kernel(
+    ids_ptr,
+    offsets_ptr,
+    counters_ptr,
+    inv_perm_ptr,
+    numel,
+    topk: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < numel
+    e = tl.load(ids_ptr + offs, mask=mask, other=0)
+    base = tl.load(offsets_ptr + e, mask=mask, other=0)
+    local = tl.atomic_add(counters_ptr + e, 1, mask=mask)
+    token = offs // topk
+    j = offs % topk
+    tl.store(inv_perm_ptr + token * topk + j, base + local, mask=mask)
+
+
+@triton.jit
+def _fp8_gemm_prod_desc_persist(
+    writer,
+    A,
+    B,
+    MI,
+    N,
+    K,
+    NUM_TILES,
+    NUM_SMS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, BN)
+    g_it = 0
+    for tile in tl.range(pid, NUM_TILES, NUM_SMS):
+        pm = tile // nn
+        pn = tile % nn
+        expert = tl.load(MI + pm * BM)
+        brow = expert * N + pn * BN
+        for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+            slot = writer.acquire(g_it)
+            tle.gpu.copy(A, slot.a, (BM, TK), (pm * BM, it * TK))
+            tle.gpu.copy(B, slot.b, (BN, TK), (brow, it * TK))
+            writer.commit(g_it)
+            g_it += 1
+
+
+@triton.jit
+def _fp8_gemm_prod_ptr(
+    writer,
+    A,
+    B,
+    MI,
+    M,
+    BR,
+    N,
+    K,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, BN)
+    pm = pid // nn
+    pn = pid % nn
+    expert = tl.load(MI + pm * BM)
+    rm = tl.arange(0, BM)
+    rn = tl.arange(0, BN)
+    rr = tl.arange(0, TK)
+    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+        slot = writer.acquire(it)
+        rk = it * TK + rr
+        tle.gpu.copy(
+            A + (pm * BM + rm)[:, None] * K + rk[None, :],
+            slot.a,
+            (BM, TK),
+        )
+        tle.gpu.copy(
+            B + (expert.to(tl.int64) * N + pn * BN + rn)[:, None] * K + rk[None, :],
+            slot.b,
+            (BN, TK),
+        )
+        writer.commit(it)
+
+
+@triton.jit
+def _fp8_gemm_cons_persist(
+    reader,
+    As,
+    Bs,
+    C,
+    MI,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    NUM_TILES,
+    NUM_SMS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, BN)
+    g_it = 0
+    for tile in tl.range(pid, NUM_TILES, NUM_SMS):
+        pm = tile // nn
+        pn = tile % nn
+        expert = tl.load(MI + pm * BM)
+        acc = tl.zeros((BM, BN), tl.float32)
+        for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+            wait = reader.wait(g_it)
+            partial = tle.gpu.wgmma(wait.slot.a, wait.slot.b, trans_b=True)
+            partial = tle.gpu.wgmma_wait(0, partial)
+            reader.release(g_it)
+            rm = pm * BM + tl.arange(0, BM)
+            rn = pn * BN + tl.arange(0, BN)
+            scale_it = it * TK // 128
+            sa = tl.load(As + rm * SAK + scale_it)
+            if BN == 128:
+                # One 128-column tile shares a single B scale, so the tile
+                # update folds into one explicit fma. The compiler does not
+                # contract `acc += p * s` into fma on this backend (LLIR has no
+                # contract flags), so ask for it directly.
+                sb = tl.load(Bs + expert * BSE + scale_it * BSK + pn * BSN)
+                acc = tl.extra.libdevice.fma(partial, (sa * sb)[:, None], acc)
+            else:
+                sb = tl.load(Bs + expert * BSE + scale_it * BSK + (rn // 128) * BSN)
+                acc = tl.extra.libdevice.fma(partial, (sa[:, None] * sb[None, :]), acc)
+            g_it += 1
+        rm = pm * BM + tl.arange(0, BM)
+        rn = pn * BN + tl.arange(0, BN)
+        tl.store(
+            C + rm[:, None] * N + rn[None, :],
+            acc.to(tl.bfloat16),
+            mask=(rm[:, None] < M) & (rn[None, :] < N),
+        )
+
+
+@triton.jit
+def _fp8_gemm_desc_persist_kernel(
+    A,
+    B,
+    MI,
+    As,
+    Bs,
+    C,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    NUM_TILES,
+    NUM_SMS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    a = tle.gpu.alloc(
+        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    pipe = tle.pipe(capacity=STAGES, scope="cta", name="fp8moed", a=a, b=b)
+    tle.gpu.warp_specialize(
+        [
+            (
+                _fp8_gemm_cons_persist,
+                (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
+                 NUM_TILES, NUM_SMS, BM, BN, TK),
+            ),
+            (_fp8_gemm_prod_desc_persist, (pipe.writer(), A, B, MI, N, K, NUM_TILES,
+                                           NUM_SMS, BM, BN, TK)),
+        ],
+        worker_num_warps=[4],
+        worker_num_regs=[24],
+    )
+
+
+@triton.jit
+def _fp8_gemm_prod_desc(
+    writer,
+    A,
+    B,
+    MI,
+    N,
+    K,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, BN)
+    pm = pid // nn
+    pn = pid % nn
+    expert = tl.load(MI + pm * BM)
+    brow = expert * N + pn * BN
+    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+        slot = writer.acquire(it)
+        tle.gpu.copy(A, slot.a, (BM, TK), (pm * BM, it * TK))
+        tle.gpu.copy(B, slot.b, (BN, TK), (brow, it * TK))
+        writer.commit(it)
+
+
+@triton.jit
+def _fp8_gemm_cons(
+    reader,
+    As,
+    Bs,
+    C,
+    MI,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, BN)
+    pm = pid // nn
+    pn = pid % nn
+    expert = tl.load(MI + pm * BM)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+        wait = reader.wait(it)
+        partial = tle.gpu.wgmma(wait.slot.a, wait.slot.b, trans_b=True)
+        partial = tle.gpu.wgmma_wait(0, partial)
+        reader.release(it)
+        rm = pm * BM + tl.arange(0, BM)
+        rn = pn * BN + tl.arange(0, BN)
+        scale_it = it * TK // 128
+        sa = tl.load(As + rm * SAK + scale_it)
+        if BN == 128:
+            # One 128-column tile shares a single B scale, so the tile update
+            # folds into one fused multiply-add instead of a broadcast product.
+            sb = tl.load(Bs + expert * BSE + scale_it * BSK + pn * BSN)
+            acc += partial * (sa * sb)[:, None]
+        else:
+            sb = tl.load(Bs + expert * BSE + scale_it * BSK + (rn // 128) * BSN)
+            acc += partial * (sa[:, None] * sb[None, :])
+    rm = pm * BM + tl.arange(0, BM)
+    rn = pn * BN + tl.arange(0, BN)
+    tl.store(
+        C + rm[:, None] * N + rn[None, :],
+        acc.to(tl.bfloat16),
+        mask=(rm[:, None] < M) & (rn[None, :] < N),
+    )
+
+
+@triton.jit
+def _fp8_gemm_desc_kernel(
+    A,
+    B,
+    MI,
+    As,
+    Bs,
+    C,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    a = tle.gpu.alloc(
+        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    pipe = tle.pipe(capacity=STAGES, scope="cta", name="fp8moed", a=a, b=b)
+    tle.gpu.warp_specialize(
+        [
+            (
+                _fp8_gemm_cons,
+                (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, BM, BN, TK),
+            ),
+            (_fp8_gemm_prod_desc, (pipe.writer(), A, B, MI, N, K, BM, BN, TK)),
+        ],
+        worker_num_warps=[4],
+        worker_num_regs=[24],
+    )
+
+
+@triton.jit
+def _fp8_gemm_prod_desc_twon(
+    writer,
+    A,
+    B,
+    MI,
+    N,
+    K,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, 2 * BN)
+    pm = pid // nn
+    pn = pid % nn
+    expert = tl.load(MI + pm * BM)
+    brow = expert * N + pn * 2 * BN
+    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+        slot = writer.acquire(it)
+        tle.gpu.copy(A, slot.a, (BM, TK), (pm * BM, it * TK))
+        tle.gpu.copy(B, slot.b0, (BN, TK), (brow, it * TK))
+        tle.gpu.copy(B, slot.b1, (BN, TK), (brow + BN, it * TK))
+        writer.commit(it)
+
+
+@triton.jit
+def _fp8_gemm_cons_twon(
+    reader,
+    As,
+    Bs,
+    C,
+    MI,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    # One stage feeds two 128-column halves that share the same A tile.  Each
+    # SQMMA result is consumed by its own fused multiply-add before the next dot
+    # is issued: keeping both 64-register dot results live together with the two
+    # row-scale broadcasts overflows the per-thread register budget and the core
+    # raises a hardware MP exception (surfacing as "out of bound").
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, 2 * BN)
+    pm = pid // nn
+    pn = pid % nn
+    expert = tl.load(MI + pm * BM)
+    acc0 = tl.zeros((BM, BN), tl.float32)
+    acc1 = tl.zeros((BM, BN), tl.float32)
+    rm = pm * BM + tl.arange(0, BM)
+    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+        wait = reader.wait(it)
+        scale_it = it * TK // 128
+        sa = tl.load(As + rm * SAK + scale_it)
+        sb0 = tl.load(Bs + expert * BSE + scale_it * BSK + (pn * 2) * BSN)
+        sb1 = tl.load(Bs + expert * BSE + scale_it * BSK + (pn * 2 + 1) * BSN)
+        p0 = tle.gpu.wgmma(wait.slot.a, wait.slot.b0, trans_b=True)
+        p0 = tle.gpu.wgmma_wait(0, p0)
+        acc0 = tl.extra.libdevice.fma(p0, (sa * sb0)[:, None], acc0)
+        p1 = tle.gpu.wgmma(wait.slot.a, wait.slot.b1, trans_b=True)
+        p1 = tle.gpu.wgmma_wait(0, p1)
+        acc1 = tl.extra.libdevice.fma(p1, (sa * sb1)[:, None], acc1)
+        reader.release(it)
+    rn0 = (pn * 2) * BN + tl.arange(0, BN)
+    rn1 = (pn * 2 + 1) * BN + tl.arange(0, BN)
+    tl.store(
+        C + rm[:, None] * N + rn0[None, :],
+        acc0.to(tl.bfloat16),
+        mask=(rm[:, None] < M) & (rn0[None, :] < N),
+    )
+    tl.store(
+        C + rm[:, None] * N + rn1[None, :],
+        acc1.to(tl.bfloat16),
+        mask=(rm[:, None] < M) & (rn1[None, :] < N),
+    )
+
+
+@triton.jit
+def _fp8_gemm_twon_desc_kernel(
+    A,
+    B,
+    MI,
+    As,
+    Bs,
+    C,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    a = tle.gpu.alloc(
+        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b0 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b1 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    pipe = tle.pipe(
+        capacity=STAGES, scope="cta", name="fp8moet", a=a, b0=b0, b1=b1
+    )
+    tle.gpu.warp_specialize(
+        [
+            (
+                _fp8_gemm_cons_twon,
+                (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, BM, BN, TK),
+            ),
+            (_fp8_gemm_prod_desc_twon, (pipe.writer(), A, B, MI, N, K, BM, BN, TK)),
+        ],
+        worker_num_warps=[4],
+        worker_num_regs=[24],
+    )
+
+
+@triton.jit
+def _fp8_gemm_cons_twon_a(
+    reader, As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
+    BM: tl.constexpr, BN: tl.constexpr, TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, 2 * BN)
+    pm = pid // nn
+    pn = pid % nn
+    expert = tl.load(MI + pm * BM)
+    acc = tl.zeros((BM, BN), tl.float32)
+    rm = pm * BM + tl.arange(0, BM)
+    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+        wait = reader.wait(it)
+        si = it * TK // 128
+        sa = tl.load(As + rm * SAK + si)
+        sb = tl.load(Bs + expert * BSE + si * BSK + (pn * 2) * BSN)
+        p = tle.gpu.wgmma(wait.slot.a, wait.slot.b0, trans_b=True)
+        p = tle.gpu.wgmma_wait(0, p)
+        acc = tl.extra.libdevice.fma(p, (sa * sb)[:, None], acc)
+        reader.release(it)
+    rn = (pn * 2) * BN + tl.arange(0, BN)
+    tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16),
+             mask=(rm[:, None] < M) & (rn[None, :] < N))
+
+
+@triton.jit
+def _fp8_gemm_cons_twon_b(
+    reader, As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
+    BM: tl.constexpr, BN: tl.constexpr, TK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, 2 * BN)
+    pm = pid // nn
+    pn = pid % nn
+    expert = tl.load(MI + pm * BM)
+    acc = tl.zeros((BM, BN), tl.float32)
+    rm = pm * BM + tl.arange(0, BM)
+    for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+        wait = reader.wait(it)
+        si = it * TK // 128
+        sa = tl.load(As + rm * SAK + si)
+        sb = tl.load(Bs + expert * BSE + si * BSK + (pn * 2 + 1) * BSN)
+        p = tle.gpu.wgmma(wait.slot.a, wait.slot.b1, trans_b=True)
+        p = tle.gpu.wgmma_wait(0, p)
+        acc = tl.extra.libdevice.fma(p, (sa * sb)[:, None], acc)
+        reader.release(it)
+    rn = (pn * 2 + 1) * BN + tl.arange(0, BN)
+    tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16),
+             mask=(rm[:, None] < M) & (rn[None, :] < N))
+
+
+@triton.jit
+def _fp8_gemm_twon_desc_kernel_spmc(
+    A, B, MI, As, Bs, C, M, N, K, SAK, BSN, BSK, BSE,
+    BM: tl.constexpr, BN: tl.constexpr, TK: tl.constexpr, STAGES: tl.constexpr,
+):
+    a = tle.gpu.alloc(
+        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b0 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b1 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    pipe = tle.pipe(
+        capacity=STAGES, scope="cta", name="fp8moes", readers=("ca", "cb"),
+        a=a, b0=b0, b1=b1,
+    )
+    tle.gpu.warp_specialize(
+        [
+            (_fp8_gemm_cons_twon_a, (pipe.reader("ca"), As, Bs, C, MI, M, N, K,
+                                     SAK, BSN, BSK, BSE, BM, BN, TK)),
+            (_fp8_gemm_cons_twon_b, (pipe.reader("cb"), As, Bs, C, MI, M, N, K,
+                                     SAK, BSN, BSK, BSE, BM, BN, TK)),
+            (_fp8_gemm_prod_desc_twon, (pipe.writer(), A, B, MI, N, K, BM, BN, TK)),
+        ],
+        worker_num_warps=[8, 4],
+        worker_num_regs=[24, 24],
+    )
+
+
+@triton.jit
+def _fp8_gemm_cons_twon_persist(
+    reader,
+    As,
+    Bs,
+    C,
+    MI,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    NUM_TILES,
+    NUM_SMS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    # Persistent 128x256 CTA tile: each resident CTA walks a strided sequence
+    # of two-column tiles so the TMA pipeline and the shared A stage stay warm
+    # across tiles.  The two SQMMA results are consumed one at a time for the
+    # same register-pressure reason as the flat two-N kernel.
+    pid = tl.program_id(0)
+    nn = tl.cdiv(N, 2 * BN)
+    g_it = 0
+    for tile in tl.range(pid, NUM_TILES, NUM_SMS):
+        pm = tile // nn
+        pn = tile % nn
+        expert = tl.load(MI + pm * BM)
+        acc0 = tl.zeros((BM, BN), tl.float32)
+        acc1 = tl.zeros((BM, BN), tl.float32)
+        rm = pm * BM + tl.arange(0, BM)
+        for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+            wait = reader.wait(g_it)
+            scale_it = it * TK // 128
+            sa = tl.load(As + rm * SAK + scale_it)
+            sb0 = tl.load(Bs + expert * BSE + scale_it * BSK + (pn * 2) * BSN)
+            sb1 = tl.load(Bs + expert * BSE + scale_it * BSK + (pn * 2 + 1) * BSN)
+            p0 = tle.gpu.wgmma(wait.slot.a, wait.slot.b0, trans_b=True)
+            p0 = tle.gpu.wgmma_wait(0, p0)
+            acc0 = tl.extra.libdevice.fma(p0, (sa * sb0)[:, None], acc0)
+            p1 = tle.gpu.wgmma(wait.slot.a, wait.slot.b1, trans_b=True)
+            p1 = tle.gpu.wgmma_wait(0, p1)
+            acc1 = tl.extra.libdevice.fma(p1, (sa * sb1)[:, None], acc1)
+            reader.release(g_it)
+            g_it += 1
+        rn0 = (pn * 2) * BN + tl.arange(0, BN)
+        rn1 = (pn * 2 + 1) * BN + tl.arange(0, BN)
+        tl.store(
+            C + rm[:, None] * N + rn0[None, :],
+            acc0.to(tl.bfloat16),
+            mask=(rm[:, None] < M) & (rn0[None, :] < N),
+        )
+        tl.store(
+            C + rm[:, None] * N + rn1[None, :],
+            acc1.to(tl.bfloat16),
+            mask=(rm[:, None] < M) & (rn1[None, :] < N),
+        )
+
+
+@triton.jit
+def _fp8_gemm_prod_desc_twon_persist(
+    writer,
+    A,
+    B,
+    MI,
+    N,
+    K,
+    NUM_TILES,
+    PID,
+    NUM_SMS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    nn = tl.cdiv(N, 2 * BN)
+    g_it = 0
+    for tile in tl.range(PID, NUM_TILES, NUM_SMS):
+        pm = tile // nn
+        pn = tile % nn
+        expert = tl.load(MI + pm * BM)
+        brow = expert * N + pn * 2 * BN
+        for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+            slot = writer.acquire(g_it)
+            tle.gpu.copy(A, slot.a, (BM, TK), (pm * BM, it * TK))
+            tle.gpu.copy(B, slot.b0, (BN, TK), (brow, it * TK))
+            tle.gpu.copy(B, slot.b1, (BN, TK), (brow + BN, it * TK))
+            writer.commit(g_it)
+            g_it += 1
+
+
+@triton.jit
+def _fp8_gemm_twon_desc_persist_kernel(
+    A,
+    B,
+    MI,
+    As,
+    Bs,
+    C,
+    M,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    NUM_TILES,
+    NUM_SMS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    a = tle.gpu.alloc(
+        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b0 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b1 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    pipe = tle.pipe(
+        capacity=STAGES, scope="cta", name="fp8moetp", a=a, b0=b0, b1=b1
+    )
+    tle.gpu.warp_specialize(
+        [
+            (
+                _fp8_gemm_cons_twon_persist,
+                (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
+                 NUM_TILES, NUM_SMS, BM, BN, TK),
+            ),
+            (_fp8_gemm_prod_desc_twon_persist, (pipe.writer(), A, B, MI, N, K,
+                                                NUM_TILES, pid, NUM_SMS, BM, BN, TK)),
+        ],
+        worker_num_warps=[4],
+        worker_num_regs=[24],
+    )
+
+
+
+@triton.jit
+def _fp8_gemm_cons_twon_persist_a(
+    reader, As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, NUM_TILES, PID,
+    NUM_SMS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    # PID is captured once in the kernel body: the persistent named-reader
+    # rendezvous requires every consumer's epoch-loop bound to be the same
+    # captured value, so it must not be recomputed per partition.
+    nn = tl.cdiv(N, 2 * BN)
+    g_it = 0
+    for tile in tl.range(PID, NUM_TILES, NUM_SMS):
+        pm = tile // nn
+        pn = tile % nn
+        expert = tl.load(MI + pm * BM)
+        acc = tl.zeros((BM, BN), tl.float32)
+        rm = pm * BM + tl.arange(0, BM)
+        for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+            wait = reader.wait(g_it)
+            si = it * TK // 128
+            sa = tl.load(As + rm * SAK + si)
+            sb = tl.load(Bs + expert * BSE + si * BSK + (pn * 2) * BSN)
+            p = tle.gpu.wgmma(wait.slot.a, wait.slot.b0, trans_b=True)
+            p = tle.gpu.wgmma_wait(0, p)
+            acc = tl.extra.libdevice.fma(p, (sa * sb)[:, None], acc)
+            reader.release(g_it)
+            g_it += 1
+        rn = (pn * 2) * BN + tl.arange(0, BN)
+        tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16),
+                 mask=(rm[:, None] < M) & (rn[None, :] < N))
+
+
+@triton.jit
+def _fp8_gemm_cons_twon_persist_b(
+    reader, As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, NUM_TILES, PID,
+    NUM_SMS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    # PID is captured once in the kernel body: the persistent named-reader
+    # rendezvous requires every consumer's epoch-loop bound to be the same
+    # captured value, so it must not be recomputed per partition.
+    nn = tl.cdiv(N, 2 * BN)
+    g_it = 0
+    for tile in tl.range(PID, NUM_TILES, NUM_SMS):
+        pm = tile // nn
+        pn = tile % nn
+        expert = tl.load(MI + pm * BM)
+        acc = tl.zeros((BM, BN), tl.float32)
+        rm = pm * BM + tl.arange(0, BM)
+        for it in tl.range(0, tl.cdiv(K, TK), num_stages=1):
+            wait = reader.wait(g_it)
+            si = it * TK // 128
+            sa = tl.load(As + rm * SAK + si)
+            sb = tl.load(Bs + expert * BSE + si * BSK + (pn * 2 + 1) * BSN)
+            p = tle.gpu.wgmma(wait.slot.a, wait.slot.b1, trans_b=True)
+            p = tle.gpu.wgmma_wait(0, p)
+            acc = tl.extra.libdevice.fma(p, (sa * sb)[:, None], acc)
+            reader.release(g_it)
+            g_it += 1
+        rn = (pn * 2 + 1) * BN + tl.arange(0, BN)
+        tl.store(C + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16),
+                 mask=(rm[:, None] < M) & (rn[None, :] < N))
+
+
+@triton.jit
+def _fp8_gemm_twon_desc_persist_kernel_spmc(
+    A, B, MI, As, Bs, C, M, N, K, SAK, BSN, BSK, BSE, NUM_TILES,
+    NUM_SMS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+    TK: tl.constexpr, STAGES: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    a = tle.gpu.alloc(
+        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b0 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b1 = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    pipe = tle.pipe(
+        capacity=STAGES, scope="cta", name="fp8moesp", readers=("ca", "cb"),
+        a=a, b0=b0, b1=b1,
+    )
+    tle.gpu.warp_specialize(
+        [
+            (_fp8_gemm_cons_twon_persist_a,
+             (pipe.reader("ca"), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
+              NUM_TILES, pid, NUM_SMS, BM, BN, TK)),
+            (_fp8_gemm_cons_twon_persist_b,
+             (pipe.reader("cb"), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE,
+              NUM_TILES, pid, NUM_SMS, BM, BN, TK)),
+            (_fp8_gemm_prod_desc_twon_persist,
+             (pipe.writer(), A, B, MI, N, K, NUM_TILES, pid, NUM_SMS, BM, BN, TK)),
+        ],
+        worker_num_warps=[8, 4],
+        worker_num_regs=[24, 24],
+    )
+
+
+@triton.jit
+def _fp8_gemm_ptr_kernel(
+    A,
+    B,
+    MI,
+    As,
+    Bs,
+    C,
+    M,
+    BR,
+    N,
+    K,
+    SAK,
+    BSN,
+    BSK,
+    BSE,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    TK: tl.constexpr,
+    STAGES: tl.constexpr,
+):
+    a = tle.gpu.alloc(
+        (STAGES, BM, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    b = tle.gpu.alloc(
+        (STAGES, BN, TK), tl.float8e4nv, scope=tle.gpu.smem, nv_mma_shared_layout=True
+    )
+    pipe = tle.pipe(capacity=STAGES, scope="cta", name="fp8moep", a=a, b=b)
+    tle.gpu.warp_specialize(
+        [
+            (
+                _fp8_gemm_cons,
+                (pipe.reader(), As, Bs, C, MI, M, N, K, SAK, BSN, BSK, BSE, BM, BN, TK),
+            ),
+            (_fp8_gemm_prod_ptr, (pipe.writer(), A, B, MI, M, BR, N, K, BM, BN, TK)),
+        ],
+        worker_num_warps=[4],
+        worker_num_regs=[24],
+    )
+
+
+def _fp8_gemm(a_buf, w, out, m_indices, a_scale, b_scale, total, N, K, BSE, BSN, STAGES, BM=None,
+              llc_opt0=False):
+    """Launch one grouped blockwise-FP8 GEMM over the padded rows."""
+    if BM is None:
+        BM = _FP8_BM
+    rows = w.size(0) * N
+    b2 = w.view(rows, K)
+    bn = _FP8_BN if N % _FP8_BN == 0 else 128
+    # Eight consumer warps split the row tile across two warpgroups, halving
+    # per-thread accumulator registers and lifting the MMA issue rate ~40-60%
+    # on large-K shapes. The multi-warpgroup lowering is only stable for
+    # BM=128 with N>=512 and a large enough grid; every other combination we
+    # tried (BM=64, N=256) passed isolated benchmarks but hit smem-address
+    # bugs or read/write conflicts with the real 256-expert routing.
+    nw = _FP8_NW if (BM == 128 and N >= 512 and total >= (1 << 16)) else 4
+    num_tiles = (total // BM) * triton.cdiv(N, bn)
+    # 128x256 CTA tile: two column halves share one A stage, halving A traffic.
+    twon = (
+        _FP8_TWON
+        and BM == 128
+        and nw == 8
+        and rows <= (1 << 20)
+        and N % (2 * bn) == 0
+        and (_FP8_TWON_MAXN <= 0 or N <= _FP8_TWON_MAXN)
+        and (_FP8_TWON_PERSIST or num_tiles < _FP8_PERSIST_MIN)
+    )
+    # Ask for llc's sqmma optimizations per kernel instead of through a
+    # process-wide env var: a global switch also rewrites vLLM's own Triton
+    # kernels (they hang under opt-level=1). The (True, True) branch is the one
+    # we validated; the (True, False) default path trips an out-of-bounds bug
+    # on the large-N shapes in this build, so large GEMMs pin opt-level=0
+    # explicitly while small ones keep opt-level=1.
+    llc_kw = {"enable_llc_opt": True} if _FP8_LLC else {}
+    if llc_opt0:
+        llc_kw["llc_options"] = "-mtgpu-opt-level=0"
+    sak = a_scale.stride(0)
+    if rows <= (1 << 20):
+        A = _tle_desc(a_buf, (BM, 128))
+        B = _tle_desc(b2, (bn, 128))
+        # Persistent launch for very large tile counts: each resident CTA
+        # walks a strided tile sequence, so the TMA pipeline stays warm
+        # instead of paying a cold start per CTA. Isolated microbenches show
+        # small-K GEMMs gaining the most (+19%/+29%), but under the real
+        # 256-expert routing a medium grid (a few thousand tiles) loses to the
+        # strided order and the uneven per-CTA tile counts, so only grids well
+        # past 8k tiles switch.
+        if twon:
+            if num_tiles >= _FP8_PERSIST_MIN:
+                _fp8_gemm_twon_desc_persist_kernel_spmc[(_FP8_TWON_PERSIST_TILES,)](
+                    A,
+                    B,
+                    m_indices,
+                    a_scale,
+                    b_scale,
+                    out,
+                    total,
+                    N,
+                    K,
+                    sak,
+                    BSN,
+                    1,
+                    BSE,
+                    num_tiles // 2,
+                    NUM_SMS=_FP8_TWON_PERSIST_TILES,
+                    BM=BM,
+                    BN=bn,
+                    TK=_FP8_TK,
+                    STAGES=_FP8_TWON_PERSIST_ST,
+                    num_warps=_FP8_TWON_PERSIST_NW,
+                    **llc_kw,
+                )
+                return
+            _fp8_gemm_twon_desc_kernel_spmc[(num_tiles // 2,)](
+                A,
+                B,
+                m_indices,
+                a_scale,
+                b_scale,
+                out,
+                total,
+                N,
+                K,
+                sak,
+                BSN,
+                1,
+                BSE,
+                BM=BM,
+                BN=bn,
+                TK=_FP8_TK,
+                STAGES=STAGES,
+                num_warps=(
+                    _FP8_TWON_NW if num_tiles < _FP8_PERSIST_MIN else 8
+                ),
+                **llc_kw,
+            )
+            return
+        if num_tiles >= _FP8_PERSIST_MIN:
+            # llc's opt-level=1 trips an out-of-bounds launch on the persistent
+            # variant, so that path keeps the default schedule.
+            _fp8_gemm_desc_persist_kernel[(_FP8_PERSIST_TILES,)](
+                A,
+                B,
+                m_indices,
+                a_scale,
+                b_scale,
+                out,
+                total,
+                N,
+                K,
+                sak,
+                BSN,
+                1,
+                BSE,
+                num_tiles,
+                NUM_SMS=_FP8_PERSIST_TILES,
+                BM=BM,
+                BN=bn,
+                TK=_FP8_TK,
+                STAGES=STAGES,
+                num_warps=nw,
+                enable_llc_opt=False,
+            )
+        else:
+            _fp8_gemm_desc_kernel[(num_tiles,)](
+                A,
+                B,
+                m_indices,
+                a_scale,
+                b_scale,
+                out,
+                total,
+                N,
+                K,
+                sak,
+                BSN,
+                1,
+                BSE,
+                BM=BM,
+                BN=bn,
+                TK=_FP8_TK,
+                STAGES=STAGES,
+                num_warps=nw,
+                **llc_kw,
+            )
+    else:
+        # The pointer producer lowers to a single-warpgroup pipeline; the
+        # eight-warp consumer fails make_ttgir there, so keep four warps. Its
+        # 285B-scale weights also trip the combine-instr/fop llc passes, which
+        # llc_options cannot remove, so this path opts out of llc entirely.
+        ptr_kw = {"enable_llc_opt": False}
+        _fp8_gemm_ptr_kernel[(num_tiles,)](
+            a_buf,
+            b2,
+            m_indices,
+            a_scale,
+            b_scale,
+            out,
+            total,
+            rows,
+            N,
+            K,
+            sak,
+            BSN,
+            1,
+            BSE,
+            BM=BM,
+            BN=bn,
+            TK=_FP8_TK,
+            STAGES=STAGES,
+            num_warps=4,
+            **ptr_kw,
+        )
+
+
+_DENSE_FP8_CACHE = {}
+
+
+def _dense_fp8_get_buffers(M, E, H, n_inter, topk, device, max_tokens):
+    key = (M, E, H, n_inter, topk, str(device))
+    entry = _DENSE_FP8_CACHE.get(key)
+    if entry is not None:
+        return entry
+    if _DENSE_FP8_CACHE:
+        _DENSE_FP8_CACHE.clear()
+    meta = torch.zeros(3 * E + 1, dtype=torch.int32, device=device)
+    inv_perm = torch.empty(M * topk, dtype=torch.int32, device=device)
+    m_indices = torch.empty(max_tokens, dtype=torch.int32, device=device)
+    hidden_perm = torch.zeros(max_tokens, H, dtype=torch.float8_e4m3fn, device=device)
+    a_scale = torch.zeros(max_tokens, H // 128, dtype=torch.float32, device=device)
+    gate_up = torch.empty(max_tokens, 2 * n_inter, dtype=torch.bfloat16, device=device)
+    act = torch.zeros(max_tokens, n_inter, dtype=torch.float8_e4m3fn, device=device)
+    act_scale = torch.zeros(max_tokens, n_inter // 128, dtype=torch.float32, device=device)
+    mm2 = torch.empty(max_tokens, H, dtype=torch.bfloat16, device=device)
+    entry = (
+        meta,
+        inv_perm,
+        m_indices,
+        hidden_perm,
+        a_scale,
+        gate_up,
+        act,
+        act_scale,
+        mm2,
+    )
+    _DENSE_FP8_CACHE[key] = entry
+    return entry
+
+
+def _dense_fused_moe_fp8(
+    hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
+):
+    """Run the dense grouped (padded-contiguous) blockwise-FP8 path."""
+    M, H = hidden_states.shape
+    E, N, K = w1.shape
+    n_inter = N // 2
+    topk = topk_ids.size(1)
+    numel = M * topk
+    device = hidden_states.device
+    # A 128-row block wastes up to 3x the rows when an expert owns only a few
+    # dozen tokens (Qwen decode-sized M=1036: numel/E ~= 32). Halve the block
+    # there so the padding shrinks with it. A 32-row block would halve it
+    # again, but multi-warpgroup tiles with BM<64 hit smem-address bugs under
+    # the real 256-expert routing (isolated benchmarks pass), so 64 is the
+    # floor.
+    BM = 64 if numel < E * 64 else _FP8_BM
+    max_tokens = ((numel + E * (BM - 1) + BM - 1) // BM) * BM
+    (
+        meta,
+        inv_perm,
+        m_indices,
+        hidden_perm,
+        a_scale,
+        gate_up,
+        act,
+        act_scale,
+        mm2,
+    ) = _dense_fp8_get_buffers(M, E, H, n_inter, topk, device, max_tokens)
+    counts = meta[:E]
+    offsets = meta[E : 2 * E + 1]
+    counters = meta[2 * E + 1 :]
+    meta.zero_()
+
+    _histogram_kernel[(triton.cdiv(numel, 2048),)](
+        topk_ids.reshape(-1),
+        counts,
+        numel,
+        NEXP=E,
+        NBINS=triton.next_power_of_2(E),
+        BLOCK=2048,
+    )
+    _padded_offsets_kernel[(1,)](counts, offsets, E=E, BM=BM, BLOCK=triton.next_power_of_2(E))
+    total = int(offsets[E].item())
+    _fill_m_indices_kernel[(E,)](offsets, counts, m_indices, E=E, BM=BM, BLOCK=256)
+    _fp8_assign_kernel[(triton.cdiv(numel, 1024),)](
+        topk_ids.reshape(-1),
+        offsets,
+        counters,
+        inv_perm,
+        numel,
+        topk=topk,
+        BLOCK=1024,
+    )
+
+    BH = 512 if H % 512 == 0 else 128
+    _fp8_dense_quant_gather[(M, H // BH)](
+        hidden_states,
+        hidden_perm,
+        a_scale,
+        inv_perm,
+        H,
+        TOPK=topk,
+        NG=H // 128,
+        BH=BH,
+        G=BH // 128,
+    )
+    _fp8_gemm(
+        hidden_perm,
+        w1,
+        gate_up,
+        m_indices,
+        a_scale,
+        w1_scale,
+        total,
+        N,
+        H,
+        BSE=(N // 128) * (H // 128),
+        BSN=H // 128,
+        STAGES=_FP8_ST1,
+        BM=BM,
+        llc_opt0=(n_inter >= 1024 or (n_inter >= 512 and total >= _FP8_LLC_OPT0_MIN)),
+    )
+    SBH = 512 if n_inter % 512 == 0 else 128
+    _fp8_dense_silu_quant[(total, n_inter // SBH)](
+        gate_up,
+        act,
+        act_scale,
+        n_inter,
+        NG=n_inter // 128,
+        BH=SBH,
+        G=SBH // 128,
+    )
+    _fp8_gemm(
+        act,
+        w2,
+        mm2,
+        m_indices,
+        act_scale,
+        w2_scale,
+        total,
+        H,
+        n_inter,
+        BSE=(H // 128) * (n_inter // 128),
+        BSN=n_inter // 128,
+        STAGES=_FP8_ST2,
+        BM=BM,
+        llc_opt0=(n_inter >= 1024 or (n_inter >= 512 and total >= _FP8_LLC_OPT0_MIN)),
+    )
+    out = torch.empty((M, H), dtype=torch.bfloat16, device=device)
+    _unpermute_kernel[(M, triton.cdiv(H, 512))](
+        mm2,
+        out,
+        inv_perm,
+        topk_weights,
+        M,
+        H,
+        topk=topk,
+        BLOCK=512,
+    )
+    return out
+
+
 _DENSE_TW_DENSE_CACHE = {}
 
 
@@ -3572,10 +4803,17 @@ def nopad_fused_moe(
     device = hidden_states.device
 
     split_shape = n_inter >= 256
+    fp8_quant = use_fp8_w8a8 and block_shape is not None
     if cfg_g1 is None:
-        cfg_g1 = dict(_NOPAD_SPLIT_CFG if split_shape else _NOPAD_CFG)
+        if fp8_quant:
+            cfg_g1 = dict(_NOPAD_SPLIT_CFG_FP8 if split_shape else _NOPAD_CFG)
+        else:
+            cfg_g1 = dict(_NOPAD_SPLIT_CFG if split_shape else _NOPAD_CFG)
     if cfg_g2 is None:
-        cfg_g2 = dict(_NOPAD_SPLIT_CFG if split_shape else _NOPAD_CFG)
+        if fp8_quant:
+            cfg_g2 = dict(_NOPAD_SPLIT_CFG_FP8 if split_shape else _NOPAD_CFG)
+        else:
+            cfg_g2 = dict(_NOPAD_SPLIT_CFG if split_shape else _NOPAD_CFG)
 
     (
         counts,
@@ -3611,7 +4849,6 @@ def nopad_fused_moe(
     )
     cnt_max = int(counts.max().item())
 
-    fp8_quant = use_fp8_w8a8 and block_shape is not None
     if fp8_quant:
         from flaggems_vllm.ops.per_token_group_quant_fp8 import (
             per_token_group_quant_fp8,
