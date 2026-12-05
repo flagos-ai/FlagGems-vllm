@@ -177,8 +177,8 @@ GEMS_ONLY = os.environ.get("FG_KDA_GEMS_ONLY", "").strip().lower() in (
 )
 
 
-def _baseline_guard(fn):
-    """Turn an unusable vLLM baseline into a skip instead of a failure.
+def _reference(fn):
+    """Return the vLLM baseline, or ``None`` when only FlagGems is wanted.
 
     A reference kernel that cannot even be compiled or launched on a device says
     nothing about the FlagGems implementation: MetaX C550, for example, rejects
@@ -186,22 +186,14 @@ def _baseline_guard(fn):
     ``chunk_kda_fwd_kernel_intra_sub_chunk`` with
     ``Internal Triton mlir opt error: custom op 'maca.shfl.sync' is unknown``.
 
-    ``FG_KDA_GEMS_ONLY=1`` drops the reference entirely so the FlagGems latency
-    is still recorded on devices whose vLLM baseline cannot run at all.
+    Such a failure must not skip the entry point: ``benchmark/base.py`` classifies
+    it per case (``_vendor_native_unavailable`` / ``_vendor_signature_mismatch``)
+    and drops the baseline while still timing and printing the FlagGems latency of
+    that row.  ``FG_KDA_GEMS_ONLY=1`` drops the reference up front for devices
+    whose vLLM baseline cannot run at all.
     """
 
-    if GEMS_ONLY:
-        return None
-
-    def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except (RuntimeError, torch.AcceleratorError) as exc:
-            pytest.skip(
-                f"vLLM baseline unusable on this device: {type(exc).__name__}: {exc}"
-            )
-
-    return wrapper
+    return None if GEMS_ONLY else fn
 
 
 def _chunk_inputs(shape, dtype, device):
@@ -218,22 +210,27 @@ def _scale(shape):
     return shape[3] ** -0.5
 
 
-# Rows whose vLLM baseline faults (rather than raising) on a given vendor.  A
-# fault takes the whole device context with it, so these cannot be skipped per
-# row at run time; declare them here instead.  Measured on MetaX C550: the two
-# K=V=128 tiles make vLLM 0.32's ``chunk_kda_fwd`` fault with an Xnack/ATU
-# error (its intra kernel asks for more than the 64 KB of shared memory), while
-# the K=V=64 tiles run.
-_BROKEN_BASELINE_SHAPES = {
+# Rows whose vLLM baseline cannot run, or cannot produce a meaningful latency,
+# on a given vendor.  Both cases are undetectable per row at run time: MetaX C550
+# first raises ``OutOfResources`` (its intra kernel asks for more than the 64 KB
+# of shared memory) and then faults the device context with an Xnack/ATU error,
+# and Ascend 910B's vLLM 0.24 baseline returns non-finite values for the 64-token
+# row.  Such a row is therefore replaced by the closest tile that vendor's
+# baseline can run -- measured by probing the baseline directly on each vendor --
+# and the substitution is printed above the table.
+_BASELINE_SHAPE_SUBSTITUTES = {
+    # K=128 needs 72 KB of shared memory in vLLM 0.32's intra kernel, above the
+    # 64 KB the C550 exposes, so the K=V=128 rows move to the neighbouring
+    # K=V=64 tiles instead (one longer and one shorter prefill).
     "metax": {
-        (1, 8192, 8, 128, 128),
-        (1, 512, 8, 128, 128),
+        (1, 8192, 8, 128, 128): (1, 16384, 8, 64, 64),
+        (1, 512, 8, 128, 128): (1, 1024, 8, 64, 64),
     },
-    # Ascend 910B: the vLLM 0.24 baseline emits non-finite values for the
-    # 64-token row (measured on 910B4-1, bf16 and fp16, both with a zeroed
-    # initial state), so its latency is meaningless as a speedup denominator.
+    # Ascend 910B: the 64-token row is non-finite in the vLLM 0.24 baseline
+    # (measured on 910B4-1 for fp16 and bf16 with a zeroed initial state); the
+    # 256-token row runs.
     "ascend": {
-        (1, 64, 8, 64, 64),
+        (1, 64, 8, 64, 64): (1, 256, 8, 64, 64),
     },
 }
 
@@ -249,35 +246,45 @@ class _KdaBenchmark(base.Benchmark):
         if not self.shapes or list(self.shapes) == list(base.Benchmark.DEFAULT_SHAPES):
             self.shapes = _kda_shapes()
             self.shape_desc = "B,T,H,K,V"
-        self.shapes = self._drop_broken_baselines(self.shapes, shape_file_path)
+        self.shapes = self._vendor_shapes(self.shapes)
 
-    def _drop_broken_baselines(self, shapes, shape_file_path):
-        """Drop rows the platform's vLLM baseline cannot run.
+    def _vendor_shapes(self, shapes):
+        """Replace rows the platform's vLLM baseline cannot run.
 
-        The baseline is the reference side of every row, and some of the small
-        rows make it fault rather than raise (MetaX C550: an Xnack/ATU fault in
-        ``chunk_kda_fwd_kernel_intra_token_parallel`` leaves the context
-        unusable, so the fault cannot be caught and skipped per row).  The rows
-        are therefore declared per vendor, and ``FG_KDA_BENCH_SKIP_SHAPES``
-        (``B,T,H,K,V`` items, comma separated) adds to the list for a rerun.
+        The baseline is the reference side of every row, so a row whose baseline
+        faults (MetaX C550) or returns non-finite values (Ascend 910B) has to be
+        substituted before the table is built; see ``_BASELINE_SHAPE_SUBSTITUTES``.
+        ``FG_KDA_BENCH_SKIP_SHAPES`` (``B,T,H,K,V`` items, comma separated) still
+        drops rows outright for a one-off rerun.
         """
-        skip = set(_BROKEN_BASELINE_SHAPES.get(base.vendor_name, ()))
+        substitutes = _BASELINE_SHAPE_SUBSTITUTES.get(base.vendor_name, {})
+        resolved = []
+        swapped = []
+        for shape in shapes:
+            shape = tuple(shape)
+            target = substitutes.get(shape)
+            if target is not None:
+                swapped.append((shape, target))
+                shape = target
+            resolved.append(shape)
+        dropped = []
         for item in os.environ.get("FG_KDA_BENCH_SKIP_SHAPES", "").split(","):
             fields = [f for f in item.replace("/", ",").split(",") if f.strip()]
             if len(fields) == 5:
-                skip.add(tuple(int(f) for f in fields))
-        if not skip:
-            return shapes
-        kept = [shape for shape in shapes if tuple(shape) not in skip]
-        dropped = [shape for shape in shapes if tuple(shape) in skip]
+                dropped.append(tuple(int(f) for f in fields))
         if dropped:
+            resolved = [shape for shape in resolved if shape not in dropped]
+        if swapped:
             print(
-                f"chunk_kda benchmark: skipping {dropped} on {base.vendor_name} "
-                "(the vLLM KDA baseline in this environment cannot run them)"
+                f"chunk_kda benchmark: the {base.vendor_name} vLLM baseline cannot"
+                f" run {[source for source, _ in swapped]}; benchmarking"
+                f" {[target for _, target in swapped]} instead"
             )
-        if not kept:
+        if dropped:
+            print(f"chunk_kda benchmark: skipping {dropped} (FG_KDA_BENCH_SKIP_SHAPES)")
+        if not resolved:
             pytest.skip("no KDA row has a runnable vLLM baseline on this device")
-        return kept
+        return resolved
 
 
 class _ForwardBenchmark(_KdaBenchmark):
@@ -307,7 +314,7 @@ class _GateBenchmark(_KdaBenchmark):
             yield g4, raw_beta, a_log
 
 
-@pytest.mark.chunk_kda
+@pytest.mark.chunk_kda_fwd
 def test_chunk_kda_fwd():
     kda = _vllm_kda()
 
@@ -319,7 +326,7 @@ def test_chunk_kda_fwd():
 
     bench = _ForwardBenchmark(
         op_name="chunk_kda_fwd",
-        torch_op=_baseline_guard(_official),
+        torch_op=_reference(_official),
         gems_op=_gems,
         dtypes=[torch.float16, torch.bfloat16],
     )
