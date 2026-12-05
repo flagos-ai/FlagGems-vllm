@@ -101,6 +101,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._hygon.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.run_kda_projection_overlap import (
+    run_kda_projection_overlap,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_int8_quant
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
@@ -160,6 +163,7 @@ __all__ = [
     "qwen4_hc_inject_combine",
     "qwen4_qsa_mqa_paged_dot",
     "qwen4_store_qsa_kv_rows",
+    "run_kda_projection_overlap",
     "scaled_int8_quant",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
