@@ -2074,6 +2074,19 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: megagate
+  description: Fuses BF16 gate projection and model-specific top-k routing in one MP31 kernel.
+  for:
+  - None
+  labels:
+  - DeepSeek
+  - MoE
+  - Qwen
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: megamoe_int8
   description: 'Fused multi-rank expert-parallel W8A8 MegaMoE for Hygon accelerators,
 
