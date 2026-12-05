@@ -701,6 +701,10 @@ ops:
 
     and a BF16 wo_a is read in place without a full copy.
 
+    MetaX C550 uses grouped block-scaled INT8 GEMM for FP8 weights and grouped
+    BF16 GEMM for BF16 weights, with Triton inverse RoPE in both paths.
+    C550 BF16 prefill uses shape-specific grouped GEMM tiles.
+
     MThreads S5000 uses native block-scaled FP8 grouped GEMM and also supports
 
     unquantized BF16 weights.
