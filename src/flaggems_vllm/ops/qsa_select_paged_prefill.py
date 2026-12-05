@@ -32,53 +32,10 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.persistent_topk import HAS_TLE, persistent_topk
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.libentry import LibEntry
-
-_MTHREADS_TILE_CONFIGS = (
-    (4, 64, 1, 4),
-    (8, 64, 4, 4),
-    (16, 64, 4, 4),
-    (32, 64, 4, 4),
-    (32, 128, 4, 8),
-    (64, 64, 16, 4),
-)
-
-
-def _mthreads_score_configs(name):
-    configs = []
-    for tile_r, block_n, k_tiles, num_warps in _MTHREADS_TILE_CONFIGS:
-        meta = {"TILE_R": tile_r, "BLOCK_N": block_n, "K_TILES": k_tiles}
-        if name == "qsa_select_paged_prefill_head_group_score":
-            meta["HEAD_GROUP"] = False
-        if name == "qsa_select_paged_prefill_fp8_store_score":
-            meta["QUERY_PARTS"] = 1
-        configs.append(triton.Config(meta, num_warps=num_warps, num_stages=2))
-    return configs
 
 
 def _score_configs(name):
-    if runtime.device.vendor_name == "mthreads":
-        return _mthreads_score_configs(name)
     return runtime.get_tuned_config(name)
-
-
-class _QSAScoreEntry(LibEntry):
-    """Include score-tuner parameters in the outer runtime cache key."""
-
-    def key(self, spec_args, dns_args, const_args):
-        named = {
-            self.arg_names[index]: value
-            for index, value in zip(self.specialize_indices, spec_args)
-        }
-        named.update(
-            (self.arg_names[index], value)
-            for index, value in zip(self.do_not_specialize_indices, dns_args)
-        )
-        constexpr_names = (
-            param.name for param in self.jit_function.params if param.is_constexpr
-        )
-        named.update(zip(constexpr_names, const_args))
-        return super().key(spec_args, dns_args, const_args) + (self.fn.get_key(named),)
 
 
 def _prune_head_group_configs(configs, named_args, **kwargs):
@@ -130,7 +87,7 @@ def _fp8_bulk_tail_store(ptrs, values, valid_rows, columns, visible, logits_widt
     tl.store(ptrs, values, mask=valid_rows & (columns >= full) & (columns < limit))
 
 
-@_QSAScoreEntry
+@libentry()
 @libtuner(
     configs=_score_configs("qsa_select_paged_prefill_fp8_store_score"),
     key=[
@@ -372,7 +329,7 @@ def _select_all_kernel(visible_ptr, output_ptr, K: tl.constexpr, BLOCK: tl.const
     )
 
 
-@_QSAScoreEntry
+@libentry()
 @libtuner(
     configs=_score_configs("qsa_select_paged_prefill_head_group_score"),
     key=[
