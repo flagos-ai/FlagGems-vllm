@@ -474,51 +474,17 @@ def _record(row, metric, native_reason):
 
 
 class GumbelSampleBenchmark(base.Benchmark):
-    """Keep the frozen timer and failure policy separate from the generic loop."""
-
     def __init__(self, binding, request):
+        native, version, reason = reference()
         super().__init__(
             op_name="gumbel_sample",
-            torch_op=None,
+            torch_op=native,
             gems_op=flaggems_vllm.gumbel_sample,
             dtypes=[torch.float32],
-            is_inplace=False,
         )
         self.binding, self.request = binding, request
-
-    def get_latency(self, op, *args, **kwargs):
-        return triton.testing.do_bench(
-            lambda: op(*args, **kwargs), warmup=25, rep=100, return_mode="median"
-        )
-
-    def _measure(self, op, fixture, args=None, qualifications=None, **policy):
-        args = fixture.args if args is None else args
-        qualifications = {} if qualifications is None else qualifications
-        qualifications["pre_timing"] = fixture.qualify(op, args, **policy)
-        latency_ms = self.get_latency(op, *args, **fixture.kwargs)
-        if not math.isfinite(latency_ms) or latency_ms <= 0:
-            raise ValueError(f"invalid gumbel latency: {latency_ms!r}")
-        fixture.check_state()  # Check timed writes before qualification resets.
-        qualifications["post_timing"] = fixture.qualify(op, args, **policy)
-        return {
-            "median_us": latency_ms * 1000,
-            "latency_ms": latency_ms,
-            "timing_protocol": TIMING_PROTOCOL,
-        }
-
-    def run(self):
-        binding, request = self.binding, self.request
-        if conftest.Config.mode.value != "kernel":
-            raise ValueError("gumbel supports only the frozen no-Graph kernel mode")
-        requested = conftest.Config.user_desired_dtypes
-        if requested and requested != [torch.float32]:
-            raise ValueError("gumbel performance coverage is FP32 only")
-        self.set_dtypes(requested)
-        fixture = Case(binding, flaggems_vllm.device)
-        candidate = self._measure(self.gems_op, fixture)
-        native, version, native_reason = reference()
-        self.torch_op = native
-        identity = {
+        self.native_reason = reason
+        self.native_identity = {
             "version": version,
             "source": inspect.getsourcefile(native) if native is not None else None,
             "signature": str(inspect.signature(native)) if native is not None else None,
@@ -528,18 +494,114 @@ class GumbelSampleBenchmark(base.Benchmark):
                 else "installed_vllm"
             ),
         }
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [key_shape(self.binding)]
+        self.shape_desc = (
+            "case key (n=batch, v=vocabulary, t=temperature, optional feature)"
+        )
+
+    def init_user_config(self):
+        if conftest.Config.mode.value != "kernel":
+            raise ValueError("gumbel supports only the frozen no-Graph kernel mode")
+        requested = conftest.Config.user_desired_dtypes
+        if requested and requested != [torch.float32]:
+            raise ValueError("gumbel performance coverage is FP32 only")
+        super().init_user_config()
+
+    def get_input_iter(self, dtype):
+        yield ({"fixture": Case(self.binding, flaggems_vllm.device)},)
+
+    def record_shapes(self, *, fixture):
+        return key_shape(fixture.binding)
+
+    def _measure(self, op, fixture, args, qualifications, **policy):
+        qualifications["pre_timing"] = fixture.qualify(op, args, **policy)
+        latency = triton.testing.do_bench(
+            lambda: op(*args, **fixture.kwargs),
+            warmup=25,
+            rep=100,
+            return_mode="median",
+        )
+        if not math.isfinite(latency) or latency <= 0:
+            raise ValueError(f"invalid gumbel latency: {latency!r}")
+        fixture.check_state()
+        qualifications["post_timing"] = fixture.qualify(op, args, **policy)
+        return latency
+
+    def measure_latencies(self, metric, dtype, args, kwargs):
+        fixture = kwargs["fixture"]
+        self.stride = fixture.args[0].stride()
+        self.baseline_kind = "unavailable"
+        self.qualification = {}
+        if "latency" in self.to_bench_metrics:
+            metric.latency = self._measure(self.gems_op, fixture, fixture.args, {})
+        if "latency_base" not in self.to_bench_metrics:
+            self.native_reason = "native timing disabled by --metrics"
+            return
+        native = self.torch_op
+        if native is None:
+            return
+
+        try:
+            # The candidate may have written the cache; start native from a fresh copy.
+            fixture = Case(self.binding, flaggems_vllm.device)
+            legacy = "is_drafting" not in inspect.signature(native).parameters
+            different_rng = legacy and self.binding["temperature"] != 0
+            if different_rng:
+                self.qualification["categorical_probe"] = categorical_probe(
+                    native, fixture.device
+                )
+            latency = self._measure(
+                native,
+                fixture,
+                fixture.args[:6] if legacy else fixture.args,
+                self.qualification,
+                different_rng=different_rng,
+                allow_accuracy_warning=flaggems_vllm.vendor_name == "ascend"
+                and not legacy,
+            )
+            warning = any(
+                self.qualification[stage]["status"] == "accuracy_warning"
+                for stage in ("pre_timing", "post_timing")
+            )
+            self.qualification["status"] = "accuracy_warning" if warning else "passed"
+            if warning:
+                print(
+                    "WARNING gumbel native accuracy: "
+                    + json.dumps(self.qualification, sort_keys=True)
+                )
+            self.baseline_kind = (
+                "native_vllm_different_rng_operator_task"
+                if different_rng
+                else "native_vllm_accuracy_warning" if warning else "native_vllm"
+            )
+            metric.latency_base = latency
+        except Exception as exc:
+            # Preserve the measured candidate and the failing stage in both reports.
+            self.native_reason = (
+                f"native qualification/execution failed: {type(exc).__name__}: {exc}"
+            )
+            metric.error_msg = self.native_reason
+
+    def record_result(self, result):
+        # pytest selects individual cases; optest reads one group per operator/dtype.
+        (metric,) = result.result
+        binding = self.binding
         common = {
             "timing_protocol": TIMING_PROTOCOL,
-            "native_identity": identity,
-            "baseline_kind": "unavailable",
-            "native_baseline_skip_reason": native_reason,
+            "native_identity": self.native_identity,
+            "baseline_kind": self.baseline_kind,
+            "native_baseline_skip_reason": self.native_reason,
         }
-        metric = {
+        if self.qualification:
+            common["native_qualification"] = self.qualification
+        standard = {
             **common,
-            "shape_detail": key_shape(binding),
-            "latency": candidate["latency_ms"],
-            "latency_base": None,
-            "speedup": None,
+            "shape_detail": metric.shape_detail,
+            "latency": metric.latency,
+            "latency_base": metric.latency_base,
+            "speedup": metric.speedup,
         }
         row = {
             **common,
@@ -547,93 +609,76 @@ class GumbelSampleBenchmark(base.Benchmark):
             "device": str(flaggems_vllm.device),
             "chip": _chip_name(),
             "shape": binding["shape"],
-            "case_key": key_shape(binding),
+            "case_key": metric.shape_detail,
             "dtype": "float32",
-            "stride": fixture.args[0].stride(),
+            "stride": self.stride,
             "temperature": binding["temperature"],
             "version_group": binding.get("version_group", "0.24"),
             "graph": False,
             "scope": "operator allocation + launches + combine; events may include host gaps",
             "rng": "Murmur3 fixed explicit seed/pos; identical stream replay; no generator advance",
-            "candidate": candidate,
-            "native_ratio": None,
+            "speedup": metric.speedup,
+            "native_ratio": (
+                None
+                if self.baseline_kind == "native_vllm_different_rng_operator_task"
+                else metric.speedup
+            ),
         }
-        if native is not None:
-            qualifications = {}
-            try:
-                # Separate allocations give both implementations identical initial
-                # cache contents; neither side can inherit the other's writes.
-                native_fixture = Case(binding, flaggems_vllm.device)
-                legacy = "is_drafting" not in inspect.signature(native).parameters
-                native_args = native_fixture.args[:6] if legacy else native_fixture.args
-                different_rng = legacy and binding["temperature"] != 0
-                probe = (
-                    categorical_probe(native, native_fixture.device)
-                    if different_rng
-                    else None
-                )
-                policy = {
-                    "different_rng": different_rng,
-                    "allow_accuracy_warning": flaggems_vllm.vendor_name == "ascend"
-                    and not legacy,
+        for role, ms in (
+            ("candidate", metric.latency),
+            ("native", metric.latency_base),
+        ):
+            if ms is not None:
+                row[role] = {
+                    "median_us": ms * 1000,
+                    "latency_ms": ms,
+                    "timing_protocol": TIMING_PROTOCOL,
                 }
-                native_time = self._measure(
-                    native, native_fixture, native_args, qualifications, **policy
+        if metric.error_msg:
+            standard["error_msg"] = row["native_error"] = metric.error_msg
+        group_reason = self.native_reason
+        if not group_reason and "speedup" not in self.to_bench_metrics:
+            group_reason = "speedup disabled by --metrics"
+        _record(row, standard, group_reason)
+        conftest.emit_record_logger(result.to_json())
+        if metric.error_msg:
+            conftest.TEST_RESULTS.setdefault(self.op_name, {}).update(
+                result="failed",
+                reason=metric.error_msg,
+                test_case=self.request.node.nodeid,
+            )
+            pytest.exit(metric.error_msg, returncode=1)
+        if metric.speedup is not None:
+            assert metric.speedup >= 0.9, row
+
+    def run(self):
+        # Reuse the read-only query path; timing and native-only reporting stay local.
+        if conftest.Config.query:
+            return super().run()
+
+        self.init_user_config()
+        for dtype in self.to_bench_dtypes:
+            for inputs in self.get_input_iter(dtype):
+                args, kwargs = self.unpack_to_args_kwargs(inputs)
+                metric = base.BenchmarkMetrics(
+                    shape_detail=self.record_shapes(*args, **kwargs)
                 )
-                warning = any(
-                    item["status"] == "accuracy_warning"
-                    for item in qualifications.values()
-                )
-                qualification = {
-                    "status": "accuracy_warning" if warning else "passed",
-                    **qualifications,
-                }
-                if probe is not None:
-                    qualification["categorical_probe"] = probe
-                if warning:
-                    print(
-                        "WARNING gumbel native accuracy: "
-                        + json.dumps(qualification, sort_keys=True)
+                self.measure_latencies(metric, dtype, args, kwargs)
+                if (
+                    "speedup" in self.to_bench_metrics
+                    and metric.latency_base is not None
+                    and metric.latency is not None
+                ):
+                    metric.speedup = metric.latency_base / metric.latency
+                self.record_result(
+                    base.BenchmarkResult(
+                        level=conftest.Config.bench_level.value,
+                        op_name=self.op_name,
+                        dtype=str(dtype),
+                        mode=conftest.Config.mode.value,
+                        result=[metric],
                     )
-                baseline_kind = (
-                    "native_vllm_different_rng_operator_task"
-                    if different_rng
-                    else "native_vllm_accuracy_warning" if warning else "native_vllm"
                 )
-                metric.update(
-                    baseline_kind=baseline_kind,
-                    latency_base=native_time["latency_ms"],
-                    speedup=native_time["latency_ms"] / candidate["latency_ms"],
-                    native_qualification=qualification,
-                )
-                row.update(
-                    native=native_time,
-                    speedup=metric["speedup"],
-                    native_ratio=None if different_rng else metric["speedup"],
-                    baseline_kind=baseline_kind,
-                    native_qualification=qualification,
-                )
-            except Exception as exc:
-                if qualifications:
-                    metric["native_qualification"] = row["native_qualification"] = (
-                        qualifications
-                    )
-                native_reason = f"native qualification/execution failed: {type(exc).__name__}: {exc}"
-                metric.update(
-                    error_msg=native_reason, native_baseline_skip_reason=native_reason
-                )
-                row.update(
-                    native_error=native_reason,
-                    native_baseline_skip_reason=native_reason,
-                )
-                _record(row, metric, native_reason)
-                conftest.TEST_RESULTS.setdefault("gumbel_sample", {}).update(
-                    result="failed", reason=native_reason, test_case=request.node.nodeid
-                )
-                pytest.exit(native_reason, returncode=1)
-        _record(row, metric, native_reason)
-        if metric["speedup"] is not None:
-            assert metric["speedup"] >= 0.9, row
 
 
 @pytest.mark.parametrize("binding", versioned_grid(), ids=key_shape)
