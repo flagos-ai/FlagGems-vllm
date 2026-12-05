@@ -466,14 +466,6 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 
 @pytest.mark.hc_split_sinkhorn
 @pytest.mark.hc_split_sinkhorn_forward
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "ascend",
-    reason=(
-        "hc_split_sinkhorn is not validated on Ascend: the hc_mult=4 kernel "
-        "with num_tokens > 16384 (BLOCK_N=256, num_warps=8) fails to compile "
-        "in BiShengIR (UB overflow), so the large-shape case cannot run there"
-    ),
-)
 @pytest.mark.parametrize(
     "batch, seqlen, hc_mult",
     MHC_SPLIT_SINKHORN_CONFIGS,
@@ -481,6 +473,12 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 )
 def test_mhc_split_sinkhorn(batch, seqlen, hc_mult):
     """Test FlagGems split+sinkhorn implementation against DV."""
+    if flaggems_vllm.vendor_name == "ascend" and hc_mult != 4:
+        # The _ascend override implements only hc_mult == 4 (the generic
+        # kernel's same-address comb store->load round-trip corrupts a few
+        # tokens on Ascend), so those configs are covered by
+        # test_mhc_split_sinkhorn_ascend_paths instead of running here.
+        pytest.skip("hc_mult != 4 is unsupported on Ascend")
     data = generate_mhc_split_sinkhorn_data(batch, seqlen, hc_mult)
     pre_triton, post_triton, comb_triton = hc_split_sinkhorn(**data)
     pre_dv, post_dv, comb_dv = mhc_split_sinkhorn_torch_ref(**data)
@@ -488,6 +486,38 @@ def test_mhc_split_sinkhorn(batch, seqlen, hc_mult):
     torch.testing.assert_close(pre_triton, pre_dv, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(post_triton, post_dv, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(comb_triton, comb_dv, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.hc_split_sinkhorn
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend",
+    reason="Ascend-specific dispatch behavior",
+)
+def test_mhc_split_sinkhorn_ascend_paths(caplog):
+    """On Ascend the public API must be the _ascend override.
+
+    The hc_mult == 4 fast path must announce its dispatch (no silent
+    fallback to the generic implementation), and every unsupported path
+    must raise instead of silently returning wrong data.
+    """
+    data = generate_mhc_split_sinkhorn_data(8, 16, 4)
+    with caplog.at_level(
+        "DEBUG",
+        logger="flaggems_vllm.runtime.backend._ascend.ops.hc_split_sinkhorn",
+    ):
+        hc_split_sinkhorn(**data)
+    assert "GEMS_ASCEND HC_SPLIT_SINKHORN FORWARD" in caplog.text
+
+    # hc_mult != 4: the generic kernel's same-address comb store->load
+    # round-trip corrupts a few tokens on Ascend (observed far beyond the
+    # 1e-4 test tolerance on 910B, varying between runs on identical seeded
+    # input), so the override refuses the call.
+    with pytest.raises(NotImplementedError):
+        hc_split_sinkhorn(**generate_mhc_split_sinkhorn_data(8, 16, 2))
+
+    # eps contract is inherited from the generic implementation.
+    with pytest.raises(NotImplementedError):
+        hc_split_sinkhorn(**data, eps=1e-5)
 
 
 MHC_PRE_CONFIGS = list(
@@ -713,7 +743,9 @@ _HC_CANDIDATES = (
 
 
 @pytest.mark.hc_head_fused_kernel
-@pytest.mark.parametrize("config", _HC_CANDIDATES, ids=_hc_config_id)
+@pytest.mark.parametrize(
+    "config", _HC_CANDIDATES, ids=_hc_config_id if _HC_CANDIDATES else None
+)
 @pytest.mark.parametrize(
     "n, hidden_size, hc_mult",
     # Several blocks, a ragged last block, and fewer elements than one block, for both HC.
