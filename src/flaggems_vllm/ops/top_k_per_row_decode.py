@@ -58,6 +58,11 @@ def _num_warps(block_size):
     return max(1, min(block_size // warp, maxt // warp))
 
 
+def _stage_launch_kwargs(num_stages):
+    """Preserve backend-default stages unless a vendor opts into a value."""
+    return {} if num_stages is None else {"num_stages": num_stages}
+
+
 def _vendor_tle_enabled() -> bool:
     """Whether the backend declares TLE support in its VendorDescriptor.
 
@@ -89,22 +94,6 @@ else:
     HAS_TLE = False
 
 
-# A disabled constexpr branch still participates in Triton's dependency walk.
-# Keep the scan helper defined without referencing a missing optional symbol.
-if HAS_TLE:
-
-    @triton.jit
-    def _exclusive_cumsum(counts):
-        return tle.cumsum(counts, axis=0, reverse=False)
-
-else:
-
-    @triton.jit
-    def _exclusive_cumsum(counts):
-        total = tl.sum(counts)
-        return total - tl.cumsum(counts, axis=0, reverse=True), total
-
-
 logger = logging.getLogger(__name__)
 
 # Start of shared implementation code for top_k_per_row_decode and top_k_per_row_prefill
@@ -114,6 +103,8 @@ SPLIT_WORK_THRESHOLD = 200 * 1000
 NUM_THREADS_PER_BLOCK = 512
 MULTIPLE_BLOCKS_PER_ROW_CONFIG = 10
 NUM_THREADS_PER_BLOCK_MERGE = 1024
+NUM_STAGES = None
+NUM_STAGES_MERGE = None
 NUM_FILNAL_ITEMS = 2048
 NUM_BINS = 2048
 RADIX_BITS_FINAL = 8
@@ -497,7 +488,11 @@ def _process_histogram_step(
             bins = round_idx * BLOCK_SIZE + lane
             counts = tl.load(s_histogram_ptr + bins)
             if HAS_TLE:
-                prefix_sum, counts_total = _exclusive_cumsum(counts)
+                prefix_sum, counts_total = tle.cumsum(
+                    counts,
+                    axis=0,
+                    reverse=False,
+                )
             else:
                 counts_total = tl.sum(counts)
                 prefix_sum = counts_total - tl.cumsum(counts, axis=0, reverse=True)
@@ -800,7 +795,7 @@ def _final_select_radix(
 
                 tl.debug_barrier()
                 counts = tl.load(radix_count_vec_ptr)
-                prefix_sum, _ = _exclusive_cumsum(counts)
+                prefix_sum, _ = tle.cumsum(counts, axis=0, reverse=False)
                 next_prefix_sum = prefix_sum + counts
                 threshold_mask = (prefix_sum < k_to_find) & (
                     next_prefix_sum >= k_to_find
@@ -1324,6 +1319,7 @@ def top_k_per_row_decode(
                 MULTIPLE_BLOCKS_NUM=1,
                 MERGE_BLOCKS=False,
                 num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+                **_stage_launch_kwargs(NUM_STAGES),
             )
         else:
             device = logits.device
@@ -1360,6 +1356,7 @@ def top_k_per_row_decode(
                 MULTIPLE_BLOCKS_NUM=MULTIPLE_BLOCKS_PER_ROW_CONFIG,
                 MERGE_BLOCKS=False,
                 num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+                **_stage_launch_kwargs(NUM_STAGES),
             )
             tle_top_k_per_row_decode[(num_rows,)](
                 out_logits_aux,
@@ -1379,6 +1376,7 @@ def top_k_per_row_decode(
                 MULTIPLE_BLOCKS_NUM=MULTIPLE_BLOCKS_PER_ROW_CONFIG,
                 MERGE_BLOCKS=True,
                 num_warps=_num_warps(NUM_THREADS_PER_BLOCK_MERGE),
+                **_stage_launch_kwargs(NUM_STAGES_MERGE),
             )
     else:
         # based on tle version
@@ -1416,4 +1414,5 @@ def top_k_per_row_decode(
             TOPK=top_k,
             BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
             num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+            **_stage_launch_kwargs(NUM_STAGES),
         )
