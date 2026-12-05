@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+lora_shrink:
+  shape_desc: "tokens, hidden, rank, slices, adapter slots"
+
 cooperative_topk: &cooperative_topk_shapes
   shapes:
     - [1, 127, 512]
@@ -29,6 +32,22 @@ cooperative_topk: &cooperative_topk_shapes
 cooperative_topk_vllm:
   <<: *cooperative_topk_shapes
 
+build_flashinfer_mixed_sparse_indices:
+  shapes:
+    - [swa_decode1]
+    - [swa_prefill128]
+    - [c4_decode1]
+    - [c4_decode64]
+    - [c4_prefill1024]
+    - [c4_mixed]
+    - [pro_c4_decode256]
+    - [pro_c4_prefill1024]
+    - [c128_decode1]
+    - [c128_prefill1024]
+    - [c128_1m_decode64]
+    - [c128_1m_prefill128]
+  shape_desc: "case"
+
 fused_recurrent_gated_delta_rule:
   # Resolve names through baseline.PERF_CASES to preserve the full workloads.
   shapes:
@@ -41,6 +60,38 @@ fused_recurrent_gated_delta_rule:
     - [ragged]
     - [tail]
   shape_desc: "case (baseline.PERF_CASES)"
+fused_sigmoid_gating_delta_rule_update:
+  shapes:
+    - [qwen35_35b_tp4_mtp2_bs16]
+    - [qwen35_27b_tp4_mtp4_bs16]
+    - [qwen35_397b_tp8_mtp2_bs32]
+    - [qwen35_35b_tp4_mixed_spec_decode32]
+    - [qwen35_35b_tp4_decode1]
+    - [qwen35_35b_tp4_decode16]
+    - [qwen35_35b_tp4_decode64]
+    - [qwen35_35b_tp4_decode256]
+    - [qwen35_9b_tp1_decode8]
+    - [qwen35_9b_tp1_decode64]
+    - [qwen35_27b_tp1_decode32]
+    - [qwen35_122b_tp4_decode32]
+  shape_desc: "case"
+
+fused_recurrent_kda_fwd:
+  shapes:
+    - [kimik3_tp8_mtp1_bs1_fp32state]
+    - [kimik3_tp8_mtp1_bs8_fp32state]
+    - [kimik3_tp8_mtp3_bs16_fp32state]
+    - [kimik3_tp4_mtp1_bs1_fp32state]
+    - [kimik3_tp4_mtp2_bs16_fp32state]
+    - [kimik3_tp4_mtp1_bs32_fp32state]
+    - [kimik3_tp2_mtp1_bs16_fp32state]
+    - [kimik3_tp1_mtp3_bs8_fp32state]
+    - [kimilinear_48b_tp1_mtp2_bs16_fp32state]
+    - [kimik3_tp4_preact_decode32_fp32state]
+    - [kimik3_tp8_preact_mtp3_bs16_fp32state]
+    - [kimik3_tp4_mtp2_bs16_actstate]
+  shape_desc: "case"
+
 fused_recurrent_gated_delta_rule_packed_decode:
   shapes:
     - [1, 8, 16, 128, 128]
@@ -457,6 +508,24 @@ UnaryPointwiseBenchmark:
     - [1024, 1024, 1024]
   shape_desc: "(B), M, N"
 
+QuantLightningIndexerBenchmark:
+  shapes:
+    - [1, 64, 128, 8, 32, 4, 32]
+    - [4, 64, 128, 40, 32, 32, 512]
+    - [4, 3, 33, 6, 8, 3, 7]
+    - [32, 64, 128, 40, 32, 8, 128]
+  shape_desc: "tokens, heads, dimension, pages, block, columns, topk"
+
+QuantLightningIndexerVllmAscendBenchmark:
+  shapes:
+    - [1]
+    - [16]
+  shape_desc: "(tokens), heads=64, head_dim=128, TopK=32"
+
+# Shapes come from baseline.lora_expand.grid().
+lora_expand:
+  shape_desc: "LoRA expand workload key from baseline.lora_expand"
+
 # the default shapes info
 Benchmark:
   shapes:
@@ -797,8 +866,199 @@ gate_sigmoid_mul:
     - [4096, 12288, split_gate]
   shape_desc: "tokens, width, gate_layout"
 
+chunk_kda:
+  # Production KDA tiles: the per-rank prefill block of the serving profile
+  # (GLM-5.3-Flash, TP16-sharded H=8, K=V=64) plus the K=V=128 tile, two
+  # shorter sequences and the 32-head EP-sharded variant.  The same rows cover
+  # the forward, cumulative-gated, fused-gate and gate+beta benchmark entries.
+  shapes:
+    - [1, 8192, 8, 64, 64]
+    - [1, 8192, 8, 128, 128]
+    - [1, 4096, 8, 64, 64]
+    - [1, 2048, 8, 64, 64]
+    - [1, 8192, 32, 64, 64]
+    # The rows the repository already declares for its KDA entries, so the new
+    # entry points are also measured on the flaggems-native shapes.
+    - [1, 64, 8, 64, 64]
+    - [1, 512, 8, 128, 128]
+  shape_desc: "B, T, H, K, V"
+
 chunk_kda_with_fused_gate:
   shapes:
     - [1, 64, 8, 64, 64]
     - [1, 512, 8, 128, 128, 129, 127, 256]
   shape_desc: "B, T, H, K, V, optional packed sequence lengths"
+
+cast_sigmoid:
+  # Small / medium / large coverage; the native dtype set is FP16/BF16/FP32.
+  shapes:
+    - [1]             # smallest: single element
+    - [1, 256]        # single-token gating row (vLLM grouped topk)
+    - [128, 256]      # decode micro-batch
+    - [4096, 256]     # prefill batch
+    - [1048576]       # large flat (1M)
+    - [4096, 4096]    # large 2D (16M)
+  shape_desc: "small: [1], [1,256]; medium: [128,256], [4096,256]; large: [1048576], [4096,4096]"
+
+deep_gemm_fp8_o_proj:
+  shapes:
+    - [1, 8, 4096, 1024]
+    - [16, 8, 4096, 1024]
+    - [128, 8, 4096, 1024]
+    - [4096, 8, 4096, 1024]
+    - [1, 16, 4096, 1024]
+    - [16, 16, 4096, 1024]
+    - [128, 16, 4096, 1024]
+    - [4096, 16, 4096, 1024]
+  shape_desc: "tokens, n_groups, group_dim, o_lora_rank"
+
+fused_q:
+  shape_desc: "N, H, NoPE, RoPE, index_heads, index_head_dim"
+  shapes:
+    - [1, 16, 512, 64, 32, 128]
+    - [6, 16, 512, 64, 32, 128]
+    - [24, 16, 512, 64, 32, 128]
+    - [96, 16, 512, 64, 32, 128]
+    - [384, 16, 512, 64, 32, 128]
+    - [1536, 16, 512, 64, 32, 128]
+    - [4096, 16, 512, 64, 32, 128]
+    - [1, 32, 512, 64, 32, 128]
+    - [6, 32, 512, 64, 32, 128]
+    - [24, 32, 512, 64, 32, 128]
+    - [96, 32, 512, 64, 32, 128]
+    - [384, 32, 512, 64, 32, 128]
+    - [1536, 32, 512, 64, 32, 128]
+    - [4096, 32, 512, 64, 32, 128]
+    - [1, 64, 512, 64, 32, 128]
+    - [6, 64, 512, 64, 32, 128]
+    - [24, 64, 512, 64, 32, 128]
+    - [96, 64, 512, 64, 32, 128]
+    - [384, 64, 512, 64, 32, 128]
+    - [1536, 64, 512, 64, 32, 128]
+    - [4096, 64, 512, 64, 32, 128]
+matmul_persistent:
+  shape_desc: "a.ndim, *a.shape, b.ndim, *b.shape"
+  shapes:
+    - [2, 32, 64, 2, 64, 16]
+    - [2, 64, 16, 3, 4, 16, 32]
+    - [3, 4, 32, 64, 2, 64, 16]
+    - [4, 1, 4, 32, 64, 2, 64, 16]
+    - [3, 4, 32, 64, 3, 4, 64, 16]
+    - [3, 2, 32, 64, 4, 1, 2, 64, 16]
+    - [4, 1, 2, 32, 64, 3, 2, 64, 16]
+    - [4, 1, 2, 32, 64, 4, 4, 2, 64, 16]
+    - [2, 32, 64, 4, 1, 2, 64, 16]
+    - [2, 32, 64, 5, 1, 2, 2, 64, 16]
+    - [5, 1, 2, 2, 32, 64, 2, 64, 16]
+    - [5, 1, 2, 4, 32, 64, 5, 1, 2, 4, 64, 16]
+
+W8A8BlockMatmulBenchmark:
+  shapes:
+    - [64, 128, 128]
+    - [128, 256, 512]
+    - [1, 4096, 7168]
+    - [16, 4096, 7168]
+    - [64, 4096, 7168]
+  shape_desc: "M, N, K"
+
+mamba_mixer2:
+  # IDs from the frozen vLLM 0.24.0 matrix in baseline/mamba_mixer2.py.
+  shapes:
+    - [ssu_b3_h32_p64_n16_g1_float32]
+    - [ssu_b3_h64_p64_n64_g4_float32]
+    - [ssu_b3_h32_p64_n16_g1_bfloat16]
+    - [ssu_b3_h64_p64_n64_g4_bfloat16]
+    - [ssd_single_h4_p5_t112_c16_float32]
+    - [ssd_single_h32_p128_t128_c32_float32]
+    - [ssd_single_h4_p5_t112_c16_bfloat16]
+    - [ssd_single_h32_p128_t128_c32_bfloat16]
+    - [ssd_cont_h8_p32_full768_t138x225_c128_init0_float32]
+    - [ssd_cont_h8_p32_full768_t138x225_c128_init1_float32]
+    - [ssd_chunked_h16_p64_t270x88x212x203_c8_float32]
+    - [ssd_chunked_h16_p64_t270x88x212x203_c256_float32]
+    - [spec_b4_h32_p64_n16_k4_float32]
+    - [spec_b4_h64_p64_n64_k4_float32]
+    - [spec_b4_h32_p64_n16_k4_bfloat16]
+    - [spec_b4_h64_p64_n64_k4_bfloat16]
+    # Supplemental large-parameter sweeps (outside upstream unit-test axes).
+    - [large_decode_p512_bfloat16]
+    - [large_decode_n512_bfloat16]
+    - [large_decode_p1024_n1024_bfloat16]
+    - [large_spec_n1024_bfloat16]
+    - [large_prefill_p512_bfloat16]
+    - [large_prefill_n512_float32]
+    - [large_prefill_c512_bfloat16]
+    - [large_prefill_c1024_bfloat16]
+    - [large_prefill_c2048_bfloat16]
+    - [large_prefill_n513_c512_float32]
+  shape_desc: "native vLLM test binding or supplemental large-parameter sweep ID"
+
+moe_permute:
+  shapes:
+    - [decode1]
+    - [decode33]
+    - [decode128_ep]
+    - [prefill1024]
+    - [prefill5000]
+    - [prefill1024_ep]
+
+# Fixed core shapes. The model sweeps are generated from
+# --moe-model-config by test_moe_unpermute_vllm032 (comprehensive; kernel for
+# no-Graph acceptance, cudagraph for the separate upstream comparison).
+
+moe_unpermute:
+  shapes:
+    - [33, 7168, 8, 1]
+    - [5000, 7168, 8, 1]
+    - [1024, 4096, 1, 1]
+  shape_desc: "tokens, hidden, topk, EP size"
+
+quantize_and_insert_k_cache:
+  shapes:
+    - [1, 64, false]
+    - [1, 64, true]
+    - [17, 64, false]
+    - [17, 64, true]
+    - [1024, 64, false]
+    - [1024, 64, true]
+    - [16384, 64, false]
+    - [16384, 64, true]
+  shape_desc: "num_tokens, block_size, random_slots; every seventh slot invalid"
+
+# --- 4 个 vLLM 融合算子（2026-11-07 落地；与 baseline/<op>.py 的 grid 一一对应）---
+fused_qk_rmsnorm_rope_gate:
+  # vLLM tests/kernels/test_fused_qk_norm_rope_gate.py: hd=256, rd=64, tokens 1/4/37,
+  # nq24/nkv4 plain rope and nq16/nkv2 with mrope_section (11,11,10).
+  # (tokens, num_q_heads, num_kv_heads, head_dim, rotary_dim, mrope)
+  shapes:
+    - [1, 24, 4, 256, 64]
+    - [4, 24, 4, 256, 64]
+    - [37, 24, 4, 256, 64]
+    - [1, 16, 2, 256, 64]
+    - [4, 16, 2, 256, 64]
+    - [37, 16, 2, 256, 64]
+  shape_desc: "tokens, num_q_heads, num_kv_heads, head_dim, rotary_dim"
+fused_qk_norm_rope:
+  # vLLM tests/kernels/core/test_fused_qk_norm_rope.py: tokens 4, nq16/nkv4/hd128,
+  # rotary_dim 128/64/32; packed_qkv_width = (nq + 2*nkv) * hd = 3072.
+  # (tokens, packed_qkv_width)
+  shapes:
+    - [4, 3072]
+    - [4, 3072]
+    - [4, 3072]
+  shape_desc: "tokens, packed_qkv_width = (num_heads_q + 2*num_heads_k) * head_dim"
+fused_mla_kv_concat:
+  # vLLM tests/kernels/core/test_rotary_embedding_mla_cache_fused.py: seq_len 11/42,
+  # rope_dim 64/128, block_size 16/64/256, cache auto/fp8, heads 128, num_blocks 64.
+  # (tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8)
+  shapes:
+    - [11, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [11, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 1]
+    - [42, 128, 64, 0, 0]
+    - [42, 128, 64, 1, 0]
+  shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"

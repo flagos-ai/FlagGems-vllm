@@ -22,7 +22,6 @@ import multiprocessing
 import os
 import time
 from abc import abstractmethod
-from collections import OrderedDict
 from functools import cached_property
 from itertools import starmap
 from pathlib import Path
@@ -31,6 +30,7 @@ from typing import (
     Callable,
     Dict,
     Final,
+    Iterable,
     Iterator,
     List,
     Optional,
@@ -43,10 +43,101 @@ from typing import (
 import triton
 
 from flaggems_vllm import runtime
+from flaggems_vllm.flagtune.inference import cost_model
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend import vendor_module
 from flaggems_vllm.utils.code_cache import config_cache_dir
 from flaggems_vllm.utils.models import PersistantModel, SQLPersistantModel
+
+# ---------------------------------------------------------------------------
+# Hygon tensor specialization fast path
+#
+# ``LibEntry.key`` must reproduce the specialization string that Triton's
+# backend derives for every specialized tensor.  On Hygon the HCU backend
+# extends the base string with "S" when ``AMDGCN_USE_BUFFER_OPS`` is on and the
+# tensor storage fits in 2 GiB.  The stock implementation re-evaluates that
+# (torch import + two size checks) on every launch, which dominates the
+# host-side cost of small kernels.  The result depends only on that knob and on
+# the storage size, so it is re-derived here from those two quantities.
+# ---------------------------------------------------------------------------
+
+_HYGON_SPEC_FN = False  # False: unresolved; None: not applicable; callable
+
+
+class _NoKnobs:
+    """Stand-in for the backend knob object when it cannot be imported.
+
+    ``key`` reads ``use_buffer_ops`` once per launch so a single call cannot see
+    the knob change; when the fallback below wraps the stock specialization it
+    ignores that value entirely, so 0 is a faithful placeholder.
+    """
+
+    use_buffer_ops = 0
+
+
+_NO_KNOBS = _NoKnobs()
+
+
+def _hygon_spec_fn():
+    """Return ``(spec_fn, knobs)`` for Hygon, or None on other backends.
+
+    Uses a cheap local reproduction of ``HIPBackend.get_tensor_specialization``
+    (``_fast_hygon_spec``); if that reproduction is unavailable it falls back
+    to the backend's own function, so the plan key is never weakened.  Returns
+    None on every other backend, where the key has no such component.
+    """
+    global _HYGON_SPEC_FN
+    if _HYGON_SPEC_FN is False:
+        _HYGON_SPEC_FN = None
+        try:
+            if runtime.device.vendor_name == "hygon" and hasattr(
+                triton.backends, "hcu"
+            ):
+                from triton.backends.hcu.compiler import HIPBackend
+
+                if hasattr(HIPBackend, "get_tensor_specialization"):
+                    stock = HIPBackend.get_tensor_specialization
+                    _HYGON_SPEC_FN = _fast_hygon_spec() or (
+                        lambda arg, _use: stock(arg),
+                        _NO_KNOBS,
+                    )
+        except Exception:
+            _HYGON_SPEC_FN = None
+    return _HYGON_SPEC_FN
+
+
+def _fast_hygon_spec():
+    """Cheap equivalent of ``HIPBackend.get_tensor_specialization(arg)``.
+
+    ``LibEntry`` calls the backend without ``align=True``, so the base backend
+    never contributes "D"; the HCU override contributes "S" iff
+    ``use_buffer_ops`` is on and the storage is at most ``2**31 - 1`` bytes
+    (``HIPBackend.is_within_2gb``).  The returned function takes the knob value
+    as an argument so a single ``key`` call reads it once (it cannot change
+    within one call, which keeps the key identical to the stock function).
+    Objects without ``untyped_storage`` (e.g. one exposing ``ptr_range``) are
+    delegated to the backend.  Returns None when the knob cannot be imported.
+    """
+    try:
+        from triton.knobs import hcu as hcu_knobs
+    except Exception:
+        try:
+            from triton.backends.hcu import knobs as hcu_knobs
+        except Exception:
+            return None
+    limit = 2**31 - 1
+
+    def _fast(arg, use_buffer_ops):
+        try:
+            size = arg.untyped_storage().size()
+        except Exception:
+            from triton.backends.hcu.compiler import HIPBackend
+
+            return HIPBackend.get_tensor_specialization(arg)
+        return "S" if (size <= limit and use_buffer_ops) else ""
+
+    return _fast, hcu_knobs
+
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +145,65 @@ DEVICE_COUNT = runtime.device.device_count
 
 version = triton.__version__.split(".")
 major_version, minor_version = eval(version[0]), eval(version[1])
+
+
+try:
+    import triton.flagtune  # noqa: F401
+except ModuleNotFoundError as exc:
+    if exc.name != "triton.flagtune":
+        raise
+    _HAS_FLAGTREE_FLAGTUNE = False
+else:
+    _HAS_FLAGTREE_FLAGTUNE = True
+
+BENCHMARK_CACHE_SCHEMA_VERSION = 2
+
+
+def _supports_flagtune_cost_model(tuner: Any) -> bool:
+    """Return whether one tuner can use the installed FlagTree Cost Model."""
+    return (
+        _HAS_FLAGTREE_FLAGTUNE
+        and getattr(tuner, "_flagtune_op_id", None) is not None
+        and getattr(tuner, "_flagtune_variant", None) is not None
+    )
+
+
+def _flagtune_failure_state(tuner, arguments):
+    if not cost_model._COST_MODEL_DISABLED_OPS:
+        return None, False
+    key = cost_model.failure_key(tuner, arguments)
+    return key, cost_model.is_auto_disabled(*key)
+
+
+def _infer_tensor_dtypes(values: Iterable[Any]) -> Tuple[Any, ...]:
+    """Return dtypes of tensor kernel arguments in their argument order.
+
+    Only actual ``torch.Tensor`` instances and Triton ``TensorDescriptor``
+    instances backed by a tensor contribute a dtype.  This deliberately avoids
+    treating an arbitrary object with a ``dtype`` attribute as a tensor.  TMA
+    descriptors expose their dtype through ``descriptor.base.dtype``.  The
+    result is shared by FlagTune identity, LibEntry dispatch keys, and
+    LibTuner's persistent cache keys.
+    """
+    try:
+        import torch
+    except ImportError:
+        return ()
+
+    try:
+        from triton.tools.tensor_descriptor import TensorDescriptor
+    except ImportError:
+        TensorDescriptor = ()
+
+    dtypes = []
+    for value in values:
+        if isinstance(value, torch.Tensor):
+            dtypes.append(value.dtype)
+        elif isinstance(value, TensorDescriptor) and isinstance(
+            value.base, torch.Tensor
+        ):
+            dtypes.append(value.base.dtype)
+    return tuple(dtypes)
 
 
 if major_version == 2:
@@ -254,7 +404,12 @@ class LibTuner(triton.runtime.Autotuner):
         flagtune_expand_op_name=None,
         flagtune_yaml_path=None,
         flagtune_pre_hook=None,
+        flagtune_op_id=None,
+        flagtune_variant=None,
+        flagtune_dtype_resolver=None,
+        cache_version=None,
     ):
+        custom_do_bench = do_bench is not None
         # NOTE(zhengyang): See discussion in https://github.com/triton-lang/triton/pull/4496
         if major_version == 2 or (major_version == 3 and minor_version <= 1):
             if warmup is None:
@@ -299,6 +454,15 @@ class LibTuner(triton.runtime.Autotuner):
                     from triton.testing import do_bench_cudagraph
 
                     def do_bench(kernel_call, quantiles):
+                        if runtime.device.vendor_name == "mthreads":
+                            # Delay aliases until benchmarking: installing them while
+                            # importing decorators can change unrelated JIT cache keys.
+                            import torchada
+
+                            if torchada.get_backend() is not torch_device_fn:
+                                raise RuntimeError(
+                                    "Graph timing requires the MUSA Torch backend"
+                                )
                         return do_bench_cudagraph(
                             kernel_call,
                             rep=rep if rep is not None else 100,
@@ -330,17 +494,151 @@ class LibTuner(triton.runtime.Autotuner):
         self.__name__ = self.base_fn.__name__
         self.keys = key
         self.strategy: List[Callable[[Any], Any]] = self._normalize_strategy(strategy)
-        self.config_table_name: str = f"{self.__name__}_{self.kernel_hash}"
-        self.benchmark_table_name: str = f"{self.__name__}_{self.cache_key}_benchmark"
-        self.cache: BenchmarkCache = libcache[self.config_table_name]
+        if (flagtune_op_id is None) != (flagtune_variant is None):
+            raise ValueError(
+                "flagtune_op_id and flagtune_variant must be supplied together"
+            )
+        if flagtune_dtype_resolver is not None and not callable(
+            flagtune_dtype_resolver
+        ):
+            raise TypeError("flagtune_dtype_resolver must be a trusted callable")
+        # Must be set before `kernel_hash` is first read.
+        self.cache_version = cache_version
         self._flagtune_default_configs = self.configs
         self._flagtune_default_strategy = strategy
-        self._flagtune_active = False
         self._flagtune_warned = False
         self._flagtune_op_name = flagtune_op_name
         self._flagtune_expand_op_name = flagtune_expand_op_name or flagtune_op_name
+        self._flagtune_op_id = flagtune_op_id
+        self._flagtune_variant = flagtune_variant
+        self._flagtune_mode = runtime.TuningMode.DEFAULT
         self._flagtune_yaml_path = flagtune_yaml_path
         self._flagtune_pre_hook = flagtune_pre_hook
+        self._flagtune_dtype_resolver = flagtune_dtype_resolver
+        self._benchmark_protocol = (
+            (
+                "custom_do_bench"
+                if custom_do_bench
+                else (
+                    "triton_do_bench_cudagraph" if use_cuda_graph else "triton_do_bench"
+                )
+            ),
+            warmup if warmup is not None else 25,
+            rep if rep is not None else 100,
+        )
+        self._flagtune_cache = libcache
+        self.config_table_name: str = self._make_config_table_name()
+        self.benchmark_table_name: str = self._make_benchmark_table_name()
+        self.cache: ConfigCache = libcache[self.config_table_name]
+
+    def _flagtune_cache_namespace(self) -> str:
+        if self._flagtune_op_id is None or self._flagtune_variant is None:
+            return ""
+        identity = (self._flagtune_op_id, self._flagtune_variant)
+        return "_identity_" + hashlib.sha256(repr(identity).encode()).hexdigest()[:12]
+
+    def _make_benchmark_table_name(self) -> str:
+        return (
+            f"{self.__name__}_{self.cache_key}{self._flagtune_cache_namespace()}"
+            f"_benchmark_v{BENCHMARK_CACHE_SCHEMA_VERSION}"
+        )
+
+    def _make_config_table_name(self) -> str:
+        base = f"{self.__name__}_{self.kernel_hash}"
+        if (
+            getattr(self, "_flagtune_op_id", None) is not None
+            and getattr(self, "_flagtune_variant", None) is not None
+        ):
+            mode = getattr(self, "_flagtune_mode", runtime.TuningMode.DEFAULT)
+            base = (
+                f"{base}{self._flagtune_cache_namespace()}"
+                f"_flagtune_{runtime.TuningMode(mode).value}"
+            )
+            if mode is runtime.TuningMode.COST_MODEL:
+                intent = runtime.resolve_cost_model_intent(supports_cost_model=True)
+                base = f"{base}_{intent.value}_fallback_v2"
+        elif self._benchmark_protocol[0] == "triton_do_bench":
+            return base
+        protocol_hash = hashlib.sha256(
+            repr(tuple(self._benchmark_protocol)).encode("utf-8")
+        ).hexdigest()[:12]
+        return f"{base}_benchmark_{protocol_hash}"
+
+    def apply_flagtune(self, arguments=None, *, failure_state=None):
+        supports_cost_model = _supports_flagtune_cost_model(self)
+        if self._flagtune_op_name is None and not supports_cost_model:
+            return False
+
+        op_name = (
+            self._flagtune_op_name or self._flagtune_expand_op_name or self.__name__
+        )
+        intent = runtime.resolve_cost_model_intent(
+            supports_cost_model=supports_cost_model
+        )
+        if failure_state is None:
+            failure_state = (
+                _flagtune_failure_state(self, arguments or {})
+                if supports_cost_model
+                else (None, False)
+            )
+        self._flagtune_failure_key, disabled = failure_state
+        auto_disabled = disabled and intent is runtime.CostModelIntent.AUTO
+        # A changed effective mode invalidates this entry's compiled dispatch
+        # caches. REQUIRED deliberately ignores the AUTO fuse.
+        mode = runtime.resolve_tuning_mode(
+            op_name,
+            supports_cost_model=supports_cost_model and not auto_disabled,
+        )
+        fallback_mode = runtime.resolve_tuning_mode(op_name, supports_cost_model=False)
+        selection_token = (mode, intent, fallback_mode)
+        if selection_token == getattr(self, "_flagtune_selection_token", None):
+            return False
+
+        configs, strategy = self._flagtune_configs_for_mode(op_name, mode)
+        self._set_configs_and_strategy(configs, strategy, mode=mode)
+        self._flagtune_selection_token = selection_token
+        return True
+
+    def _flagtune_configs_for_mode(
+        self, op_name: str, mode: runtime.TuningMode
+    ) -> Tuple[List[triton.Config], Any]:
+        if mode is not runtime.TuningMode.EXPANDED:
+            return self._flagtune_default_configs, self._flagtune_default_strategy
+
+        if self._flagtune_expand_op_name is None:
+            expand_config = -1
+            configs = []
+        else:
+            expand_config = runtime.get_expand_config(
+                self._flagtune_expand_op_name,
+                yaml_path=self._flagtune_yaml_path,
+            )
+            configs = runtime.ops_get_configs(
+                self._flagtune_expand_op_name,
+                yaml_path=self._flagtune_yaml_path,
+                pre_hook=self._flagtune_pre_hook,
+            )
+        if expand_config == -1 or not configs:
+            if not self._flagtune_warned:
+                logger.warning(
+                    "FlagTune expand config is unavailable for %s; using default configs.",
+                    self._flagtune_expand_op_name or op_name,
+                )
+                self._flagtune_warned = True
+            return self._flagtune_default_configs, self._flagtune_default_strategy
+
+        return configs, expand_config["strategy"]
+
+    def get_benchmark_key(self, args):
+        # SQL cache columns require scalar keys. Encode composite arguments
+        # without applying the strategy's shape bucketing to measurements.
+        values = (args[k] for k in self.keys if k in args)
+        key = tuple(
+            repr(value) if isinstance(value, (tuple, list)) else value
+            for value in values
+        )
+        key += tuple(str(dtype) for dtype in _infer_tensor_dtypes(args.values()))
+        return key + tuple(self._benchmark_protocol)
 
     def _normalize_strategy(self, strategy):
         if isinstance(strategy, str):
@@ -352,52 +650,16 @@ class LibTuner(triton.runtime.Autotuner):
         ), f"the length of strategy {len(strategy)} must match the length of keys {len(self.keys)}"
         return [LibTuner.get_strategy(s) if isinstance(s, str) else s for s in strategy]
 
-    def _set_configs_and_strategy(self, configs, strategy):
+    def _set_configs_and_strategy(self, configs, strategy, *, mode=None):
         self.configs = configs
         self.strategy = self._normalize_strategy(strategy)
+        if mode is not None:
+            self._flagtune_mode = runtime.TuningMode(mode)
         self.__dict__.pop("configs_hash", None)
         self.__dict__.pop("kernel_hash", None)
-        self.config_table_name = f"{self.__name__}_{self.kernel_hash}"
-        self.benchmark_table_name = f"{self.__name__}_{self.cache_key}_benchmark"
+        self.config_table_name = self._make_config_table_name()
+        self.benchmark_table_name = self._make_benchmark_table_name()
         self.cache = libcache[self.config_table_name]
-
-    def apply_flagtune(self):
-        if self._flagtune_op_name is None:
-            return False
-
-        enabled = runtime.flagtune_enabled(self._flagtune_op_name)
-        if enabled == self._flagtune_active:
-            return False
-
-        if not enabled:
-            self._set_configs_and_strategy(
-                self._flagtune_default_configs,
-                self._flagtune_default_strategy,
-            )
-            self._flagtune_active = False
-            return True
-
-        expand_config = runtime.get_expand_config(
-            self._flagtune_expand_op_name,
-            yaml_path=self._flagtune_yaml_path,
-        )
-        configs = runtime.ops_get_configs(
-            self._flagtune_expand_op_name,
-            yaml_path=self._flagtune_yaml_path,
-            pre_hook=self._flagtune_pre_hook,
-        )
-        if expand_config == -1 or not configs:
-            if not self._flagtune_warned:
-                logger.warning(
-                    "FlagTune expand config is unavailable for %s; using default configs.",
-                    self._flagtune_expand_op_name,
-                )
-                self._flagtune_warned = True
-            return False
-
-        self._set_configs_and_strategy(configs, expand_config["strategy"])
-        self._flagtune_active = True
-        return True
 
     @cached_property
     def cache_key(self) -> str:
@@ -408,8 +670,13 @@ class LibTuner(triton.runtime.Autotuner):
 
     @cached_property
     def kernel_hash(self) -> str:
+        # The hash covers the kernel source and the candidate list, not the
+        # rules that prune the list per shape. `cache_version` lets a kernel
+        # whose pruning rule changes start a new table. Left unset, the hash is
+        # the same as before, so existing tuning results are kept.
+        version = "" if self.cache_version is None else f"@{self.cache_version}"
         return hashlib.md5(
-            f"{self.cache_key}{self.configs_hash}".encode("utf-8")
+            f"{self.cache_key}{self.configs_hash}{version}".encode("utf-8")
         ).hexdigest()[:32]
 
     @cached_property
@@ -419,6 +686,7 @@ class LibTuner(triton.runtime.Autotuner):
         ).hexdigest()[:32]
 
     def get_key(self, args):
+        """Return the strategy-normalized key used only by ConfigCache."""
         if self.strategy is None:
             key = tuple(args[k] for k in self.keys if k in args)
         else:
@@ -428,10 +696,9 @@ class LibTuner(triton.runtime.Autotuner):
                     enumerate(self.keys),
                 )
             )
-        key += tuple(str(arg.dtype) for arg in args.values() if hasattr(arg, "dtype"))
+        key += tuple(str(dtype) for dtype in _infer_tensor_dtypes(args.values()))
         return key
 
-    @staticmethod
     @abstractmethod
     def policy(
         self,
@@ -490,6 +757,8 @@ class LibTuner(triton.runtime.Autotuner):
                 Tuple[triton.Config, Dict[str, float]],
             ],
         ):
+            takes_tuner = len(inspect.signature(policy_impl).parameters) == 5
+
             @LibTuner.register(name)
             class AnonymousLibTunerImpl(LibTuner):
                 def __init__(self, *args, **kwargs):
@@ -502,6 +771,8 @@ class LibTuner(triton.runtime.Autotuner):
                     args: Tuple[Any],
                     kwargs: Dict[str, Any],
                 ) -> Tuple[triton.Config, Dict[str, float]]:
+                    if takes_tuner:
+                        return policy_impl(self, fn, configs, args, kwargs)
                     return policy_impl(fn, configs, args, kwargs)
 
             return AnonymousLibTunerImpl
@@ -519,47 +790,101 @@ class LibTuner(triton.runtime.Autotuner):
         return decorator
 
     def run(self, *args, **kwargs):
+        self.benchmark_success_count = 0
+        self.benchmark_cache_hit_count = 0
+        self.nargs = dict(zip(self.arg_names, args))
+        if cost_model._COST_MODEL_DISABLED_OPS and _supports_flagtune_cost_model(self):
+            # Another host thread may have changed the selection while LibEntry waited.
+            arguments = {**self.nargs, **kwargs}
+            state = _flagtune_failure_state(self, arguments)
+            key, disabled = state
+            if key != getattr(self, "_flagtune_failure_key", None) or disabled:
+                self.apply_flagtune(arguments, failure_state=state)
+        run_mode = getattr(self, "_run_mode", "normal")
+        self._flagtune_fallback_cache = None
+        bypass_config_cache = run_mode != "normal"
+        exhaustive_collection = run_mode == "exhaustive_collection"
         if hasattr(self, "seen_tuned_metas"):
             self.seen_tuned_metas = {}  # flagtree aabs: deduplicate tuned meta
-        # `arg_names` corresponds to the arguments of the `JITFunction`'s signature,
-        # so please make sure the orders of `arg_names` and `args` match.
-        self.nargs = dict(zip(self.arg_names, args))
+        self._last_benchmark_args = tuple(args)
+        self._last_benchmark_meta = dict(kwargs)
         used_cached_result = True
-        if len(self.configs) > 1:
+        cost_model_mode = (
+            getattr(self, "_flagtune_mode", runtime.TuningMode.DEFAULT)
+            is runtime.TuningMode.COST_MODEL
+        )
+        # In CM mode the policy first resolves the actual runtime domain. A
+        # singleton Default list says nothing about Expanded's candidate count.
+        if len(self.configs) > 1 or bypass_config_cache or cost_model_mode:
             all_args = {**self.nargs, **kwargs}
             _args = {k: v for k, v in all_args.items() if k in self.arg_names}
-            key = self.get_key(_args)
-            if key not in self.cache:
-                cache: BenchmarkCache = libcache[self.benchmark_table_name, key]
+            config_key = self.get_key(_args)
+            benchmark_key = self.get_benchmark_key(_args)
+            if bypass_config_cache or config_key not in self.cache:
+                cache: BenchmarkCache = libcache[
+                    self.benchmark_table_name, benchmark_key
+                ]
                 # prune configs
                 used_cached_result = False
-                pruned_configs = self.prune_configs(kwargs)
+                pruned_configs = (
+                    self.configs
+                    if cost_model_mode and not exhaustive_collection
+                    else self.prune_configs(kwargs)
+                )
                 bench_start = time.time()
 
                 def bench(config: triton.Config) -> List[float]:
                     ret = cache.get(config)
                     if ret is None:
                         ret = self._bench(*args, config=config, **kwargs)
+                        # Some Triton backends (e.g. tsingmicro with
+                        # use_cuda_graph=True) return a scalar float from
+                        # _bench instead of the standard (p50, p20, p80) tuple.
+                        # Normalize to a 3-element tuple for compatibility with
+                        # SQLPersistantModel.put_benchmark and other consumers.
+                        if isinstance(ret, (int, float)):
+                            ret = (ret, ret, ret)
+                        if ret and all(math.isfinite(float(value)) for value in ret):
+                            self.benchmark_success_count += 1
                         cache[config] = tuple(ret)
+                    else:
+                        self.benchmark_cache_hit_count += 1
                     return list(ret)
 
-                best_config, timings = self.policy(
-                    bench,
-                    pruned_configs,
-                    args,
-                    kwargs,
-                )
+                if exhaustive_collection:
+                    best_config, timings = LibTuner.get("default").policy(
+                        self,
+                        bench,
+                        pruned_configs,
+                        args,
+                        kwargs,
+                    )
+                else:
+                    best_config, timings = self.policy(
+                        bench,
+                        pruned_configs,
+                        args,
+                        kwargs,
+                    )
                 bench_end = time.time()
                 self.bench_time = bench_end - bench_start
-                self.cache[key] = best_config
+                config = best_config
+                if not bypass_config_cache:
+                    if self._flagtune_fallback_cache is None:
+                        self.cache[config_key] = best_config
+                        config = self.cache[config_key]
+                    else:
+                        fallback_cache, fallback_key = self._flagtune_fallback_cache
+                        fallback_cache[fallback_key] = best_config
                 full_nargs = {
                     **self.nargs,
                     **kwargs,
-                    **self.cache[key].all_kwargs(),
+                    **config.all_kwargs(),
                 }
                 self.pre_hook(full_nargs, reset_only=True)
                 self.configs_timings = timings
-            config = self.cache[key]
+            else:
+                config = self.cache[config_key]
             if config.pre_hook is None:
                 cached_kwargs = config.all_kwargs()
                 for original_config in self.configs:
@@ -567,13 +892,19 @@ class LibTuner(triton.runtime.Autotuner):
                         # Use the original config which has the pre_hook
                         config = original_config
                         break
+                if config.pre_hook is None and self._flagtune_pre_hook is not None:
+                    # SQL config caches serialize parameters, not Python hooks.
+                    # Model proposals may come from Expanded rather than self.configs.
+                    config.pre_hook = self._flagtune_pre_hook
         else:
             config = self.configs[0]
         self.best_config = config
         if os.getenv("TRITON_PRINT_AUTOTUNING", None) == "1" and not used_cached_result:
             print(
                 f"Triton autotuning for function {self.base_fn.__name__} finished after "
-                f"{self.bench_time:.2f}s; key info: {key}, best config selected: {self.best_config};"
+                f"{self.bench_time:.2f}s; config key: {config_key}, "
+                f"benchmark key: {benchmark_key}, "
+                f"best config selected: {self.best_config};"
             )
         full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
         if (
@@ -590,6 +921,60 @@ class LibTuner(triton.runtime.Autotuner):
         )
         self.nargs = None
         return ret
+
+
+def _flagtune_legacy_fallback(self, bench_fn, args, kwargs, op_name):
+    """Run the existing Default/Expanded route without re-entering FlagTune."""
+    self._flagtune_fallback_cache = None
+    fallback_mode = runtime.resolve_tuning_mode(op_name, supports_cost_model=False)
+    fallback_configs, strategy = self._flagtune_configs_for_mode(op_name, fallback_mode)
+    previous = (self.configs, self.strategy, self._flagtune_mode)
+    try:
+        self._set_configs_and_strategy(fallback_configs, strategy, mode=fallback_mode)
+        pruned = list(self.prune_configs(kwargs))
+        if not pruned:
+            raise RuntimeError(f"legacy fallback has no legal configs for {op_name}")
+        run_mode = getattr(self, "_run_mode", "normal")
+        if run_mode == "normal":
+            arguments = {**(self.nargs or {}), **kwargs}
+            key = self.get_key(
+                {k: v for k, v in arguments.items() if k in self.arg_names}
+            )
+            self._flagtune_fallback_cache = (self.cache, key)
+            if key in self.cache:
+                cached = self.cache[key]
+                # Restore the live Config's hook and do not resurrect a cached
+                # candidate that the current shape's legality filter rejected.
+                for candidate in pruned:
+                    if candidate.all_kwargs() == cached.all_kwargs():
+                        pruned = [candidate]
+                        break
+        return self.get("default").policy(self, bench_fn, pruned, args, kwargs)
+    finally:
+        configs, strategy, mode = previous
+        self._set_configs_and_strategy(configs, strategy, mode=mode)
+
+
+@LibTuner.register_policy("flagtune")
+def flagtune_policy(
+    self,
+    bench_fn: Callable[[triton.Config], List[float]],
+    configs: Iterator[triton.Config],
+    args: Tuple[Any],
+    kwargs: Dict[str, Any],
+) -> Tuple[triton.Config, Dict[str, float]]:
+    """Delegate Cost Model selection while keeping legacy tuner state local."""
+    return cost_model.run_policy(
+        self,
+        bench_fn,
+        configs,
+        args,
+        kwargs,
+        supports_cost_model=_supports_flagtune_cost_model(self),
+        infer_tensor_dtypes=_infer_tensor_dtypes,
+        default_policy=self.get("default").policy,
+        legacy_fallback=_flagtune_legacy_fallback,
+    )
 
 
 @LibTuner.register_strategy(None)
@@ -687,8 +1072,17 @@ def libtuner(
     flagtune_expand_op_name=None,
     flagtune_yaml_path=None,
     flagtune_pre_hook=None,
+    flagtune_op_id=None,
+    flagtune_variant=None,
+    flagtune_dtype_resolver=None,
+    cache_version=None,
 ):
     """Decorator for triton library autotuner.
+
+    `cache_version` is mixed into the name of the persisted tuning table. Pass
+    it when `prune_configs_by` changes which candidates a shape may use: the
+    pruning only runs on a cache miss, so shapes tuned under the old rule would
+    otherwise keep their old result. Change the value whenever the rule changes.
 
     `strategy` is a function that takes a key and returns a value.
     It accepts a string, which is the name of a registered strategy, or a callable function.
@@ -724,6 +1118,10 @@ def libtuner(
             flagtune_expand_op_name=flagtune_expand_op_name,
             flagtune_yaml_path=flagtune_yaml_path,
             flagtune_pre_hook=flagtune_pre_hook,
+            flagtune_op_id=flagtune_op_id,
+            flagtune_variant=flagtune_variant,
+            flagtune_dtype_resolver=flagtune_dtype_resolver,
+            cache_version=cache_version,
         )
 
     return decorator
@@ -756,13 +1154,18 @@ class LibEntry(triton.KernelInterface):
         ]
         self.lock = multiprocessing.Lock()
         self.signature = fn.signature
+        self._param_names = tuple(self.signature.parameters)
+        self._kernel_params = frozenset(p.name for p in self.jit_function.params)
 
     @staticmethod
     def _contains_flagtune_tuner(fn):
         while not isinstance(fn, triton.runtime.JITFunction):
-            if (
-                getattr(fn, "apply_flagtune", None) is not None
-                and getattr(fn, "_flagtune_op_name", None) is not None
+            if getattr(fn, "apply_flagtune", None) is not None and (
+                getattr(fn, "_flagtune_op_name", None) is not None
+                or (
+                    getattr(fn, "_flagtune_op_id", None) is not None
+                    and getattr(fn, "_flagtune_variant", None) is not None
+                )
             ):
                 return True
             fn = getattr(fn, "fn", None)
@@ -770,35 +1173,63 @@ class LibEntry(triton.KernelInterface):
                 break
         return False
 
-    def _apply_flagtune(self):
+    def _apply_flagtune(self, args=(), kwargs=None):
+        arguments = {**dict(zip(self.arg_names, args)), **(kwargs or {})}
         changed = False
+        failure_states = []
         fn = self.fn
         while not isinstance(fn, triton.runtime.JITFunction):
             apply_flagtune = getattr(fn, "apply_flagtune", None)
             if apply_flagtune is not None:
-                changed = apply_flagtune() or changed
+                if _supports_flagtune_cost_model(fn):
+                    state = _flagtune_failure_state(fn, arguments)
+                    key, disabled = state
+                    if disabled:
+                        failure_states.append(key)
+                    changed = apply_flagtune(arguments, failure_state=state) or changed
+                else:
+                    changed = apply_flagtune() or changed
             fn = getattr(fn, "fn", None)
             if fn is None:
                 break
+        # A newly failed identity must invalidate compiled model launches.
+        # Other identities can continue to select their own tuning mode.
+        state = tuple(failure_states)
+        changed = state != getattr(self, "_flagtune_failure_states", ()) or changed
+        self._flagtune_failure_states = state
         if changed:
             for cache in self.kernel_cache:
                 cache.clear()
+            self._cpu_cache.clear()
+
+    @cached_property
+    def _tensor_key(self):
+        if runtime.device.vendor_name == "hygon" and hasattr(triton.backends, "hcu"):
+            from triton.backends.hcu.compiler import HIPBackend
+
+            if hasattr(HIPBackend, "get_tensor_specialization"):
+                return lambda arg: (
+                    arg.dtype,
+                    arg.data_ptr() % self.divisibility == 0,
+                    HIPBackend.get_tensor_specialization(arg),
+                )
+        return lambda arg: (arg.dtype, arg.data_ptr() % self.divisibility == 0)
 
     def key(self, spec_args, dns_args, const_args):
+        hygon_spec = _hygon_spec_fn()
+        # One knob read per launch: the stock backend reads it per tensor, but
+        # it cannot change within a single key computation.
+        hygon_use = bool(hygon_spec[1].use_buffer_ops) if hygon_spec else False
+
         def spec_arg(arg):
             if hasattr(arg, "data_ptr"):
-                if runtime.device.vendor_name == "hygon" and hasattr(
-                    triton.backends, "hcu"
-                ):
-                    from triton.backends.hcu.compiler import HIPBackend
-
-                    if hasattr(HIPBackend, "get_tensor_specialization"):
-                        return (
-                            arg.dtype,
-                            arg.data_ptr() % self.divisibility == 0,
-                            HIPBackend.get_tensor_specialization(arg),
-                        )
-                return (arg.dtype, arg.data_ptr() % self.divisibility == 0)
+                if hygon_spec is not None:
+                    return (
+                        arg.dtype,
+                        arg.data_ptr() % self.divisibility == 0,
+                        hygon_spec[0](arg, hygon_use),
+                    )
+                return self._tensor_key(arg)
             return (type(arg), arg)
 
         def dns_arg(arg):
@@ -817,17 +1248,39 @@ class LibEntry(triton.KernelInterface):
         # const args passed by position
         return tuple(spec_key + dns_key + const_args)
 
+    def _launch_options_key(self, kwargs):
+        """Key the launch keywords that are compile options.
+
+        A hit below returns the cached kernel without reaching `JITFunction`,
+        whose own cache keys on these options. Leaving them out of the entry key
+        hands a launch asking for one `num_stages` a kernel built with another.
+        Results stay correct, but the requested option silently stops applying.
+
+        Anything that is not a kernel parameter is an option. `grid` and
+        `warmup` steer the launch rather than the build, as in `JITFunction.run`.
+        Values are keyed by `repr`, the way `JITFunction` stringifies its
+        options, which also keeps list-valued options hashable.
+        """
+        kernel_params = self._kernel_params
+        options = [
+            (name, repr(value))
+            for name, value in kwargs.items()
+            if name not in kernel_params and name != "grid" and name != "warmup"
+        ]
+        options.sort()
+        return tuple(options)
+
     def run(self, *args, **kwargs):
         grid = kwargs["grid"]
         if self._has_flagtune_tuner:
-            self._apply_flagtune()
+            self._apply_flagtune(args, kwargs)
 
         # collect all the arguments
         spec_args = []  # specialize arguments
         dns_args = []  # do not specialize arguments
         const_args = []  # constexpr arguments
-        k_args = OrderedDict()
-        param_names = list(self.signature.parameters.keys())
+        k_args = {}
+        param_names = self._param_names
         for i, arg in enumerate(args):
             hashable_arg = arg
             if (
@@ -850,7 +1303,7 @@ class LibEntry(triton.KernelInterface):
                 k_args[param_names[i]] = arg
                 dns_args.append(hashable_arg)
             else:
-                if major_version == 3 and 3 <= minor_version <= 6:
+                if (3, 3) <= (major_version, minor_version) <= (3, 9):
                     k_args[param_names[i]] = arg
                 const_args.append(hashable_arg)
         for p in self.jit_function.params[len(args) :]:
@@ -863,7 +1316,7 @@ class LibEntry(triton.KernelInterface):
 
             if p.is_constexpr:
                 const_args.append(val)
-                if major_version == 3 and 3 <= minor_version <= 6:
+                if (3, 3) <= (major_version, minor_version) <= (3, 9):
                     k_args[p.name] = val
             elif p.do_not_specialize:
                 dns_args.append(val)
@@ -872,7 +1325,17 @@ class LibEntry(triton.KernelInterface):
                 spec_args.append(val)
                 k_args[p.name] = val
 
-        entry_key = self.key(spec_args, dns_args, const_args)
+        if self._has_flagtune_tuner:
+            flagtune_dtypes = _infer_tensor_dtypes(k_args.values())
+            const_args.append(
+                ("flagtune_dtypes",) + tuple(str(value) for value in flagtune_dtypes)
+            )
+
+        # The options are appended here, not inside `key`, which other modules
+        # call to rebuild the option-free part of an entry key.
+        entry_key = self.key(
+            spec_args, dns_args, const_args
+        ) + self._launch_options_key(kwargs)
         device = torch_device_fn.current_device()
         # CPU has one device per process and `current_device()` returns the
         # string "cpu" (can't index into the int-keyed `kernel_cache` tuple).
@@ -903,10 +1366,12 @@ class LibEntry(triton.KernelInterface):
                         constexprs["num_ctas"] = config.num_ctas
                         constexprs = {**constexprs, **config.kwargs}
                         tune_constexprs = {**tune_constexprs, **config.kwargs}
-                        if config.pre_hook is not None:
-                            launch_pre_hooks.append(
-                                (config.pre_hook, config.all_kwargs())
-                            )
+                        launch_hook = (
+                            getattr(fn, "shared_config_pre_hook", None)
+                            or config.pre_hook
+                        )
+                        if launch_hook is not None:
+                            launch_pre_hooks.append((launch_hook, config.all_kwargs()))
                     elif isinstance(fn, triton.runtime.Heuristics):
                         for v, heur in fn.values.items():
                             heur_constexprs[v] = heur(
@@ -959,10 +1424,10 @@ class LibEntry(triton.KernelInterface):
             for pre_hook, hook_kwargs in launch_pre_hooks:
                 pre_hook({**hook_nargs, **hook_kwargs})
 
-        if major_version == 3 and 3 <= minor_version <= 6:
+        if (3, 3) <= (major_version, minor_version) <= (3, 9):
             all_args = []
             missing_keys = []
-            for key in list(self.signature.parameters.keys()):
+            for key in param_names:
                 if key in k_args:
                     all_args.append(k_args[key])
                 elif key in tune_constexprs:

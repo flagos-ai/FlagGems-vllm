@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import inspect
 import re
 
 import triton
@@ -44,7 +45,12 @@ def has_triton_tle(major: int = 0, minor: int = 0, patch: int = 0) -> bool:
         import triton.experimental.tle.language as _tle  # noqa: F401
 
         return True
-    except ImportError:
+    # A present TLE module can still fail to load for reasons other than a
+    # missing import: on a CUDA 13 host FlagTree's flagcx wrapper dlopens a
+    # CUDA 12 libcudart and raises OSError. This probe decides whether the TLE
+    # fast paths are reachable, so any failure must degrade to "unavailable"
+    # rather than propagate and break `import flaggems_vllm` outright.
+    except Exception:
         return False
 
 
@@ -58,7 +64,7 @@ def has_triton_tle_attrs(
         return False
     try:
         import triton.experimental.tle.language as tle
-    except ImportError:
+    except Exception:
         return False
 
     for attr in attrs:
@@ -68,6 +74,28 @@ def has_triton_tle_attrs(
                 return False
             obj = getattr(obj, part)
     return True
+
+
+@functools.lru_cache(maxsize=None)
+def has_tle_range_reorder(major: int = 0, minor: int = 0, patch: int = 0) -> bool:
+    """Whether ``tle.range`` takes the FlagTree ``reorder`` hint on this backend.
+
+    FlagTree 3.6 adds ``tle.range(..., reorder=...)``, a prefetch hint for the
+    reorder-loop-loads step of LoopUnroll (flagos-ai/FlagTree#775). Plain
+    Triton 3.6 ships ``tle.range`` without it, so existence of the function is
+    not enough; the keyword is looked up in its signature. The backend must
+    also list ``range`` in its TLE whitelist, or compiling it raises.
+    """
+    if not _triton_version_at_least(major, minor, patch):
+        return False
+    try:
+        import triton.experimental.tle as tle_api
+        import triton.experimental.tle.language as tle
+
+        params = inspect.signature(tle.range.__init__).parameters
+        return "reorder" in params and tle_api.is_tle_supported("range")
+    except Exception:
+        return False
 
 
 HAS_TLE = has_triton_tle()
@@ -80,7 +108,7 @@ def has_tle_device_mesh() -> bool:
         import triton.experimental.tle.language as tle_exp
 
         return hasattr(tle_exp, "device_mesh")
-    except ImportError:
+    except Exception:
         return False
 
 
