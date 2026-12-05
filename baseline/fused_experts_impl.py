@@ -102,9 +102,7 @@ def _build_layer(shape, dtype, device):
 
     _, num_experts, hidden_size, intermediate_size, topk = shape
     try:
-        from vllm.model_executor.layers.fused_moe.layer import (
-            FusedMoE as _moectl,
-        )
+        from vllm.model_executor.layers.fused_moe.layer import FusedMoE as _moectl
     except ImportError:
         from vllm.model_executor.layers.fused_moe.layer import (
             FusedMoEFactory as _moectl,
