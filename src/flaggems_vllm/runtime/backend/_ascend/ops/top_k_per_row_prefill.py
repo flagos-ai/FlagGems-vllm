@@ -2450,7 +2450,7 @@ def _run_rowsort_route(
         TOPK=top_k,
         VOCAB=sort_width,
         BUFW=bufw,
-        TMP_SZ=triton.cdiv(vocab_size, 32) * 32 * SORT_TMP_MUL,
+        TMP_SZ=triton.cdiv(sort_width, 32) * 32 * SORT_TMP_MUL,
         SORT_IMPL=sort_impl,
     )
 
