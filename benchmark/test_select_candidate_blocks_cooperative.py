@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark select_candidate_blocks_cooperative against vLLM's version."""
+"""Benchmark select_candidate_blocks_cooperative against the native op."""
 
 import functools
 
@@ -25,12 +25,20 @@ from . import base
 
 RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024
 
-try:
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.attention import (
-        candidate_topk as _vllm_candidate_topk,
-    )
-except Exception:
-    _vllm_candidate_topk = None
+_VENDOR = flaggems_vllm.vendor_name
+
+# Only import the vLLM native implementation on NVIDIA. On vendor builds that
+# ship vLLM, importing it would otherwise treat vLLM's CUDA op as the in-machine
+# native baseline and compare against the wrong target.
+if _VENDOR == "nvidia":
+    try:
+        from vllm.models.deepseek_v41.nvidia.specialized_decode.attention.candidate_topk import (  # noqa: E501
+            select_candidate_blocks_cooperative as _vllm_native_op,
+        )
+    except Exception:
+        _vllm_native_op = None
+else:
+    _vllm_native_op = None
 
 
 # (rows, seq_len, width, block_size, k). width is the CUDA-graph-static padded
@@ -75,9 +83,7 @@ def _vllm_workspace_ready():
 
 
 def _vllm_op(logits, row_ends, block_size, out):
-    _vllm_candidate_topk.select_candidate_blocks_cooperative(
-        logits, row_ends, block_size, out
-    )
+    _vllm_native_op(logits, row_ends, block_size, out)
     return out
 
 
@@ -97,49 +103,16 @@ def _gems_op(logits, row_ends, block_size, out):
     return out
 
 
-def _torch_baseline(logits, row_ends, block_size, out):
-    """Vectorized torch reference for the full candidate-block selection, used
-    as the baseline when vLLM's native op is unavailable (benchmark-only; torch
-    compute is allowed here, never in the production op). Mirrors vLLM's
-    select_candidate_blocks: block max, newest block pinned, top-k, -inf -> -1.
-    """
-    rows, width = logits.shape
-    k = out.shape[1]
-    nblocks = (width + block_size - 1) // block_size
-    padded = nblocks * block_size
-    cols = torch.arange(padded, device=logits.device)
-    valid = cols[None, :] < row_ends[:, None]
-    if padded != width:
-        lg = torch.full(
-            (rows, padded), float("-inf"), dtype=logits.dtype, device=logits.device
-        )
-        lg[:, :width] = logits
-    else:
-        lg = logits
-    lg = torch.where(valid, lg, torch.full_like(lg, float("-inf")))
-    scores = lg.view(rows, nblocks, block_size).amax(dim=2)
-    newest = (row_ends - 1).clamp(min=0) // block_size
-    ar = torch.arange(nblocks, device=logits.device)
-    pin = (ar[None, :] == newest[:, None]) & (row_ends[:, None] > 0)
-    scores = torch.where(pin, torch.full_like(scores, float("inf")), scores)
-    take = min(k, nblocks)
-    vals, idx = scores.topk(take, dim=-1)
-    idx = torch.where(
-        vals != float("-inf"),
-        idx.to(torch.int32),
-        torch.full_like(idx, -1, dtype=torch.int32),
-    )
-    out[:, :take] = idx
-    if take < k:
-        out[:, take:] = -1
-    return out
-
-
 def _get_baseline_op():
-    if _vllm_candidate_topk is not None and _vllm_workspace_ready():
+    if (
+        _VENDOR == "nvidia"
+        and callable(_vllm_native_op)
+        and _vllm_workspace_ready()
+    ):
         return _vllm_op
-    # No native op on this build: compare against a vectorized torch reference.
-    return _torch_baseline
+    # No vendor-native implementation on this build: return None so the
+    # benchmark falls back to the H800-scaled baseline (base_data), never torch.
+    return None
 
 
 class SelectCandidateBlocksBenchmark(base.GenericBenchmarkExcluse1D):

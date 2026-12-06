@@ -117,6 +117,31 @@ def _max_with_nan(a, b):
     return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
 
 
+@triton.jit
+def _score_blocks(
+    row_logits,
+    blocks,
+    end,
+    width,
+    stride_col,
+    BLOCK_SIZE: tl.constexpr,
+    BLOCK_POW2: tl.constexpr,
+):
+    offsets = tl.arange(0, BLOCK_POW2)
+    cols = blocks[:, None] * BLOCK_SIZE + offsets[None, :]
+    values = tl.load(
+        row_logits + cols * stride_col,
+        (offsets[None, :] < BLOCK_SIZE) & (cols < end) & (cols < width),
+        other=-float("inf"),
+    )
+    reduced = tl.reduce(values, 1, _max_with_nan)
+    # Pin the block holding the newest token.
+    reduced = tl.where(
+        (end > 0) & (blocks == (end - 1) // BLOCK_SIZE), float("inf"), reduced
+    )
+    return reduced
+
+
 @triton.jit(do_not_specialize=["width", "nblocks"])
 def _block_scores_kernel(
     logits,
@@ -146,33 +171,16 @@ def _block_scores_kernel(
         for tile in range(0, K, TILE):
             slots = tile + tl.arange(0, TILE)
             tl.store(out + row * K + slots, -1, slots < K)
-    offsets = tl.arange(0, BLOCK_POW2)
-    cols = blocks[:, None] * BLOCK_SIZE + offsets[None, :]
-    values = tl.load(
-        logits + row * stride_row + cols * stride_col,
-        (blocks[:, None] < nblocks)
-        & (offsets[None, :] < BLOCK_SIZE)
-        & (cols < end)
-        & (cols < width),
-        other=-float("inf"),
-    )
-    reduced = tl.reduce(values, 1, _max_with_nan)
-    # Pin the block holding the newest token.
-    reduced = tl.where(
-        (end > 0) & (blocks == (end - 1) // BLOCK_SIZE), float("inf"), reduced
+    reduced = _score_blocks(
+        logits + row * stride_row,
+        blocks,
+        end,
+        width,
+        stride_col,
+        BLOCK_SIZE,
+        BLOCK_POW2,
     )
     tl.store(scores + row * nblocks + blocks, reduced, blocks < limit)
-
-
-@triton.jit
-def _lengths_max_kernel(lengths_ptr, out_ptr, rows, BLOCK: tl.constexpr):
-    """Single-CTA reduce of per-row lengths into a scalar max (host-read for
-    the hygon max_seq_len dispatch; keeps the production path free of torch
-    compute)."""
-    lane = tl.arange(0, BLOCK)
-    x = tl.load(lengths_ptr + lane, mask=lane < rows, other=0)
-    m = tl.reduce(x, 0, _max_with_nan)
-    tl.store(out_ptr, m.to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["nblocks"])
@@ -272,13 +280,8 @@ def select_candidate_blocks_cooperative(
         workspace: Optional uint8 top-k scratch buffer of at least
             ``RADIX_TOPK_WORKSPACE_SIZE`` bytes (vLLM passes the workspace
             manager's buffer). Allocated when omitted.
-        max_seq_len: Optional global max valid length in blocks, i.e.
-            ``ceil(max(row_ends) / block_size)``. When given it is passed
-            through to the top-k backend as its ``max_seq_len``, so backends
-            that dispatch on it (hygon's mbtopk) route correctly with no device
-            sync. When ``None``, the padded ``nblocks`` is used as the
-            conservative upper bound (hygon additionally resolves the actual
-            max via a tiny reduce kernel).
+        max_seq_len: Optional host-known upper bound on valid blocks per row
+            (ceil of the maximum valid token length divided by block_size).
     """
     _check_inputs(logits, row_ends, block_size, out)
     rows, width = logits.shape
@@ -299,6 +302,21 @@ def select_candidate_blocks_cooperative(
             "select_candidate_blocks_cooperative: workspace must be a uint8 buffer of "
             f">= {RADIX_TOPK_WORKSPACE_SIZE} bytes on the logits device"
         )
+
+    import flaggems_vllm
+
+    if flaggems_vllm.vendor_name == "hygon":
+        from flaggems_vllm.runtime.backend._hygon.ops.select_candidate_block_topk import (
+            select_candidate_blocks_hygon,
+        )
+
+        if max_seq_len is not None and max_seq_len < 0:
+            raise ValueError("max_seq_len must be a non-negative upper bound in blocks")
+        bound = nblocks if max_seq_len is None else min(nblocks, max_seq_len)
+        select_candidate_blocks_hygon(
+            logits, row_ends, block_size, out, workspace, bound
+        )
+        return
 
     scores, lengths = _get_scratch(rows, nblocks, logits.device)
 
@@ -328,10 +346,6 @@ def select_candidate_blocks_cooperative(
         workspace = torch.empty(
             RADIX_TOPK_WORKSPACE_SIZE, dtype=torch.uint8, device=logits.device
         )
-    # Rows of at most k blocks take all of them and pad with -1. nblocks bounds
-    # every row's length (lengths <= nblocks by construction).
-    import flaggems_vllm
-
     if getattr(flaggems_vllm, "vendor_name", None) == "metax":
         # MetaX: persistent_topk cooperative path needs TLE shared-memory atomics
         # the metax FlagTree build cannot compile, so use the local pure-Triton
@@ -344,19 +358,7 @@ def select_candidate_blocks_cooperative(
     else:
         topk, needs_finalize = _resolve_block_topk()
         if max_seq_len is None:
-            # Hygon's persistent_topk routes num_rows > 32 && max_seq_len > 8192
-            # to a multi-launch mbtopk path. Without an explicit max_seq_len we
-            # would pass nblocks (the padded score-row width), over-triggering
-            # mbtopk even when every row's real valid length is tiny. Only the
-            # num_rows > 32 branch is sensitive, so resolve the actual max there
-            # (and only on hygon, where mbtopk exists). Other backends and small
-            # batches keep nblocks, with no device sync.
-            if getattr(flaggems_vllm, "vendor_name", None) == "hygon" and rows > 32:
-                max_len_buf = torch.empty(1, dtype=torch.int32, device=logits.device)
-                _lengths_max_kernel[(1,)](lengths, max_len_buf, rows, BLOCK=64)
-                max_seq_len = int(max_len_buf.item())
-            else:
-                max_seq_len = nblocks
+            max_seq_len = nblocks
         topk(scores, lengths, out, workspace, k, max_seq_len)
 
         if needs_finalize:

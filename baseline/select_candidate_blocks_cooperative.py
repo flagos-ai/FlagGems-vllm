@@ -38,6 +38,7 @@ _WIDTH = 131072 * BLOCK_SIZE
 # (num_rows, seq_len, k); width/block_size are fixed above.
 _SHAPES = [
     (1, 4096, 2048),
+    (1, 131072, 2048),
     (1, 1048576, 2048),
     (4, 32768, 2048),
     (4, 1048576, 2048),

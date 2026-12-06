@@ -303,6 +303,51 @@ def test_select_candidate_blocks_cooperative_short_rows_padding():
 
 
 @pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+@pytest.mark.parametrize("bound", [None, 4, 1024])
+def test_hygon_candidate_negative_infinity(bound):
+    # Only the newest block survives, even though four blocks are in range.
+    logits = torch.full((2, 8192), -float("inf"), device=device)
+    ends = torch.tensor([32, 0], device=device, dtype=torch.int32)
+    out = torch.empty((2, 512), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 8, out, max_seq_len=bound)
+    ref, scores = _torch_ref(logits, ends, 8, 512)
+    _check_against_ref(out, ref, scores, ends, 8, 512)
+    assert (out == -1).sum().item() == out.numel() - 1
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+@pytest.mark.parametrize("rows, nblocks", [(1, 4096), (1, 131072), (64, 16384)])
+def test_hygon_candidate_oversized_threshold_bin(rows, nblocks):
+    # Distinct FP32 scores in a single coarse bin. The winning ids are at the
+    # end, so truncating a large bin before exact selection loses winners.
+    scores = 1.0 + torch.arange(nblocks, device=device, dtype=torch.float32) * 2**-23
+    logits = scores.expand(rows, -1)
+    ends = torch.full((rows,), nblocks, device=device, dtype=torch.int32)
+    ends[-1] -= 3
+    out = torch.empty((rows, 512), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 1, out)
+    expected = ends[:, None] - 512 + torch.arange(512, device=device)
+    assert torch.equal(out.sort(dim=1).values, expected)
+
+
+@pytest.mark.select_candidate_blocks_cooperative
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon dispatch")
+def test_hygon_candidate_biased_sample():
+    # The first tile overestimates the cutoff on row 0 and underestimates it
+    # on row 1. Both rows must agree with exact selection after refinement.
+    bound, k = 16381, 512
+    ramp = torch.arange(16384, device=device, dtype=torch.float32)
+    logits = torch.stack((-ramp, ramp))
+    ends = torch.tensor([bound, bound - 31], device=device, dtype=torch.int32)
+    out = torch.empty((2, k), device=device, dtype=torch.int32)
+    select_candidate_blocks_cooperative(logits, ends, 1, out, max_seq_len=bound)
+    ref, scores = _torch_ref(logits, ends, 1, k)
+    _check_against_ref(out, ref, scores, ends, 1, k)
+
+
+@pytest.mark.select_candidate_blocks_cooperative
 def test_select_candidate_blocks_cooperative_supports():
     assert supports_cooperative_candidates(1, 2048, 512)
     assert supports_cooperative_candidates(64, 16384, 2048)
