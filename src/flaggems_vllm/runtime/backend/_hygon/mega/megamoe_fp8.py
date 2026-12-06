@@ -1807,6 +1807,95 @@ def _role_gather_row(
 # The builder inserts the measured stage implementation's original W1 and qA2
 # panel math here. Each helper is now called for a particular block and panel.
 @triton.jit
+def _read_peer_vector1(addr, active):
+    w0, w1, w2, w3 = tl.inline_asm_elementwise(
+        asm=(
+            "v_mov_b32 v40, $4\n"
+            "v_mov_b32 v41, $5\n"
+            "v_cmp_ne_u32_e64 s[42:43], 0, $6\n"
+            "v_mov_b32 $0, 0\n"
+            "v_mov_b32 $1, 0\n"
+            "v_mov_b32 $2, 0\n"
+            "v_mov_b32 $3, 0\n"
+            "s_and_saveexec_b64 s[44:45], s[42:43]\n"
+            "global_load_dwordx4 v[32:35], v[40:41], off\n"
+            "s_waitcnt vmcnt(0)\n"
+            "v_mov_b32 $0, v32\n"
+            "v_mov_b32 $1, v33\n"
+            "v_mov_b32 $2, v34\n"
+            "v_mov_b32 $3, v35\n"
+            "s_mov_b64 exec, s[44:45]"
+        ),
+        constraints=(
+            "=&v,=&v,=&v,=&v,v,v,v,~{v32},~{v33},"
+            "~{v34},~{v35},~{v40},~{v41},~{s42},~{s43},~{s44},~{s45},~{exec},~{scc},~{memory}"
+        ),
+        args=[addr.to(tl.uint32), (addr >> 32).to(tl.uint32), active.to(tl.uint32)],
+        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+        is_pure=False,
+        pack=1,
+    )
+    z0 = w0.to(tl.uint64) | (w1.to(tl.uint64) << 32)
+    z1 = w2.to(tl.uint64) | (w3.to(tl.uint64) << 32)
+    return z0, z1
+
+
+@triton.jit
+def _read_peer_vector2(addr, active):
+    w0, w1, w2, w3, w4, w5, w6, w7 = tl.inline_asm_elementwise(
+        asm=(
+            "v_mov_b32 v40, $8\n"
+            "v_mov_b32 v41, $9\n"
+            "v_cmp_ne_u32_e64 s[42:43], 0, $10\n"
+            "v_mov_b32 $0, 0\n"
+            "v_mov_b32 $1, 0\n"
+            "v_mov_b32 $2, 0\n"
+            "v_mov_b32 $3, 0\n"
+            "v_mov_b32 $4, 0\n"
+            "v_mov_b32 $5, 0\n"
+            "v_mov_b32 $6, 0\n"
+            "v_mov_b32 $7, 0\n"
+            "s_and_saveexec_b64 s[44:45], s[42:43]\n"
+            "global_load_dwordx4 v[32:35], v[40:41], off\n"
+            "global_load_dwordx4 v[36:39], v[40:41], off offset:1024\n"
+            "s_waitcnt vmcnt(0)\n"
+            "v_mov_b32 $0, v32\n"
+            "v_mov_b32 $1, v33\n"
+            "v_mov_b32 $2, v34\n"
+            "v_mov_b32 $3, v35\n"
+            "v_mov_b32 $4, v36\n"
+            "v_mov_b32 $5, v37\n"
+            "v_mov_b32 $6, v38\n"
+            "v_mov_b32 $7, v39\n"
+            "s_mov_b64 exec, s[44:45]"
+        ),
+        constraints=(
+            "=&v,=&v,=&v,=&v,=&v,=&v,=&v,=&v,v,"
+            "v,v,~{v32},~{v33},~{v34},~{v35},~{v36},~{v37},~{v38},~{v39},~{v40},~{v41},"
+            "~{s42},~{s43},~{s44},~{s45},~{exec},~{scc},~{memory}"
+        ),
+        args=[addr.to(tl.uint32), (addr >> 32).to(tl.uint32), active.to(tl.uint32)],
+        dtype=(
+            tl.uint32,
+            tl.uint32,
+            tl.uint32,
+            tl.uint32,
+            tl.uint32,
+            tl.uint32,
+            tl.uint32,
+            tl.uint32,
+        ),
+        is_pure=False,
+        pack=1,
+    )
+    z0 = w0.to(tl.uint64) | (w1.to(tl.uint64) << 32)
+    z1 = w2.to(tl.uint64) | (w3.to(tl.uint64) << 32)
+    z2 = w4.to(tl.uint64) | (w5.to(tl.uint64) << 32)
+    z3 = w6.to(tl.uint64) | (w7.to(tl.uint64) << 32)
+    return z0, z1, z2, z3
+
+
+@triton.jit
 def _role_gather_source_tile(
     slot,
     local_begin,
@@ -1859,20 +1948,47 @@ def _role_gather_source_tile(
             tl.store(
                 routes + expert * WORLD * SLOTS + position, source * SLOTS + ix, live
             )
-        for panel in tl.static_range(H // (8 * WORDS)):
-            cols = panel * WORDS + columns
-            values = tl.load(
-                data_ptr[:, None] + token[:, None] * (H // 8) + cols[None, :],
-                live[:, None],
-                0,
-            )
-            packed = (
-                slot * M * (H // 8)
-                + (cols[None, :] // 16) * (M * 16)
-                + rows[:, None] * 16
-                + cols[None, :] % 16
-            )
-            tl.store(storage + packed, values)
+        if COMPACT_ROUTES:
+            pair_lane = tl.arange(0, WORDS // 2)
+            predicate = tl.broadcast_to(live[:, None], (ROWS, WORDS // 2))
+            for panel in tl.static_range(0, H // (8 * WORDS), 2):
+                addr = (
+                    data_ptr.to(tl.uint64)[:, None]
+                    + token.to(tl.uint64)[:, None] * H
+                    + (panel * WORDS * 8 + pair_lane[None, :] * 16)
+                )
+                if panel + 1 < H // (8 * WORDS):
+                    lo0, hi0, lo1, hi1 = _read_peer_vector2(addr, predicate)
+                else:
+                    lo0, hi0 = _read_peer_vector1(addr, predicate)
+                col = panel * WORDS + columns
+                packed = (
+                    slot * M * (H // 8)
+                    + (col[None, :] // 16) * (M * 16)
+                    + rows[:, None] * 16
+                    + col[None, :] % 16
+                )
+                tl.store(storage + packed, tl.reshape(tl.join(lo0, hi0), (ROWS, WORDS)))
+                if panel + 1 < H // (8 * WORDS):
+                    tl.store(
+                        storage + packed + WORDS * M,
+                        tl.reshape(tl.join(lo1, hi1), (ROWS, WORDS)),
+                    )
+        else:
+            for panel in tl.static_range(H // (8 * WORDS)):
+                cols = panel * WORDS + columns
+                values = tl.load(
+                    data_ptr[:, None] + token[:, None] * (H // 8) + cols[None, :],
+                    live[:, None],
+                    0,
+                )
+                packed = (
+                    slot * M * (H // 8)
+                    + (cols[None, :] // 16) * (M * 16)
+                    + rows[:, None] * 16
+                    + cols[None, :] % 16
+                )
+                tl.store(storage + packed, values)
 
 
 @triton.jit
@@ -2136,6 +2252,7 @@ def _p1020_fp8_megamoe(
     OUTPUT_SCALE: tl.constexpr,
     RING_SLOTS: tl.constexpr,
     MAX_BLOCKS: tl.constexpr,
+    COMBINE_WIDTH: tl.constexpr = 512,
     W2_RETURN_WIDTH: tl.constexpr = 1,
     TILE_GATHER: tl.constexpr = False,
     W1_MM16: tl.constexpr = False,
@@ -2818,7 +2935,7 @@ def _p1020_fp8_megamoe(
             H,
             TOP,
             EXPERTS,
-            512,
+            COMBINE_WIDTH,
             OUTPUT_SCALE,
         )
     ok = _p1020_rank_epoch_barrier(
@@ -2852,7 +2969,7 @@ def _p1020_fp8_megamoe(
             H,
             TOP,
             EXPERTS,
-            512,
+            COMBINE_WIDTH,
             OUTPUT_SCALE,
         )
 
@@ -2902,22 +3019,48 @@ def _p1020_w2_tail_tile(
         stride: tl.constexpr = N * packed_k
     acc = tl.full((COMPUTE_M, N), 0.0, tl.float32)
     row_scales = scales + rows * groups
-    for group in range(groups):
-        if group > 0:
+    if WEIGHT_LAYOUT and K == 128 and N == 128 and groups % 2 == 0:
+        tl.static_assert(K == 128 and N == 128)
+        rcol = tl.arange(0, 2)
+        for batch in range(groups // 2):
+            gcol = batch * 2 + rcol
             if GROUP == 128:
-                ratio = tl.load(
-                    ratios + storage_begin * groups + group * COMPUTE_M + lane
+                rp = (
+                    ratios
+                    + storage_begin * groups
+                    + gcol[None, :] * COMPUTE_M
+                    + lane[:, None]
                 )
             else:
-                ratio = tl.load(ratios + rows * groups + group)
-            acc = acc * ratio[:, None]
-        for block_k in tl.static_range(GROUP // K):
-            k = group * GROUP + block_k * K
-            if WEIGHT_LAYOUT and K == 64:
-                offset = k // packed_k * stride + k % packed_k
-                acc = tl.dot(tl.load(a + k), tl.load(b + offset), acc)
-            else:
-                acc = tl.dot(tl.load(a + k), tl.load(b + k // K * stride), acc)
+                rp = ratios + rows[:, None] * groups + gcol[None, :]
+            packed_ratios = tl.load(rp, (rcol[None, :] < 2) & (gcol[None, :] > 0), 1.0)
+            r0, r1 = tl.split(packed_ratios)
+            for sub in tl.static_range(2):
+                group = batch * 2 + sub
+                ratio = r0 if sub == 0 else r1
+                if group > 0:
+                    acc = acc * ratio[:, None]
+                for piece in tl.static_range(GROUP // K):
+                    k = group * GROUP + piece * K
+                    weight = tl.load(b + (k // K) * stride)
+                    acc = tl.dot(tl.load(a + k), weight, acc)
+    else:
+        for group in range(groups):
+            if group > 0:
+                if GROUP == 128:
+                    ratio = tl.load(
+                        ratios + storage_begin * groups + group * COMPUTE_M + lane
+                    )
+                else:
+                    ratio = tl.load(ratios + rows * groups + group)
+                acc = acc * ratio[:, None]
+            for block_k in tl.static_range(GROUP // K):
+                k = group * GROUP + block_k * K
+                if WEIGHT_LAYOUT and K == 64:
+                    offset = k // packed_k * stride + k % packed_k
+                    acc = tl.dot(tl.load(a + k), tl.load(b + offset), acc)
+                else:
+                    acc = tl.dot(tl.load(a + k), tl.load(b + k // K * stride), acc)
     if GROUP == 128:
         final_scale = tl.load(ratios + storage_begin * groups + lane)
     else:
@@ -3379,6 +3522,9 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 SHORT=True,
                 WIDE=False,
                 W2_RETURN_WIDTH=1,
+                COMBINE_WIDTH=(
+                    1024 if self.tokens * ((_HIDDEN + 1023) // 1024) >= ncta else 512
+                ),
                 OUTPUT_SCALE=key[2],
                 RING_SLOTS=self._ring_slots,
                 MAX_BLOCKS=self._block_input_ready.numel(),
