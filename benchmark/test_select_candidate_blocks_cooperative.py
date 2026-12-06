@@ -104,11 +104,7 @@ def _gems_op(logits, row_ends, block_size, out):
 
 
 def _get_baseline_op():
-    if (
-        _VENDOR == "nvidia"
-        and callable(_vllm_native_op)
-        and _vllm_workspace_ready()
-    ):
+    if _VENDOR == "nvidia" and callable(_vllm_native_op) and _vllm_workspace_ready():
         return _vllm_op
     # No vendor-native implementation on this build: return None so the
     # benchmark falls back to the H800-scaled baseline (base_data), never torch.
