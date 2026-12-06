@@ -13,6 +13,8 @@
 chunk_gated_delta_rule_fwd: test_FLA/test_chunk_gated_delta_rule_fwd
 chunk_kda: test_FLA/test_chunk_kda
 chunk_kda_fwd_intra_token_parallel: test_FLA/test_chunk_kda_intra_token_parallel
+fused_kda_gate: test_FLA/test_chunk_kda
+fused_kda_gate_beta: test_FLA/test_chunk_kda
 fused_recurrent_gated_delta_rule: test_FLA/test_fused_recurrent_gated_delta_rule
 fused_recurrent_gated_delta_rule_fwd: test_FLA/test_fused_recurrent_gated_delta_rule
 
@@ -37,6 +39,7 @@ silu_and_mul_with_clamp_out: test_silu_and_mul_with_clamp
 weight_norm_interface_backward: test_weight_norm_interface
 
 # --- Alternative naming ---
+compute_topk_scores: test_logprob
 gather_sampler_output: test_batch_shard
 draft_watermarking_mask: test_watermark
 act_quant_triton: test_quant

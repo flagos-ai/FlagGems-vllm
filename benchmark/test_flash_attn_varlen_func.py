@@ -246,6 +246,10 @@ class FlashAttnVarlenBenchmark(base.Benchmark):
             soft_cap,
         ) = config
 
+        if vendor_name == "hygon":
+            num_blocks = triton.cdiv(num_blocks * block_size, 64)
+            block_size = 64
+
         if alibi is True and soft_cap is not None:
             return
 
@@ -475,6 +479,165 @@ def _ascend_fia_causal_mask(device):
     )
 
 
+def flash_attn_varlen_thead(*args, **kwargs):
+    (
+        query,
+        key_cache,
+        value_cache,
+        max_query_len,
+        cu_query_lens,
+        max_kv_len,
+        cu_seqlens_k,
+        seqused_k,
+        _,
+        dropout_p,
+        scale,
+        causal,
+        window_size,
+        soft_cap,
+        alibi_slopes,
+        _,
+        return_attn_probs,
+        block_tables,
+        return_softmax_lse,
+        _,
+        *_,
+    ) = args
+
+    if block_tables is None or seqused_k is None or cu_seqlens_k is not None:
+        raise NotImplementedError("PPU native benchmark requires paged KV")
+    if dropout_p or return_attn_probs or alibi_slopes is not None:
+        raise NotImplementedError(
+            "PPU native benchmark requires inference without ALiBi"
+        )
+
+    from flash_attn_interface import flash_attn_with_kvcache
+
+    return flash_attn_with_kvcache(
+        query,
+        key_cache,
+        value_cache,
+        cache_seqlens=seqused_k,
+        page_table=block_tables,
+        cu_seqlens_q=cu_query_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=causal,
+        window_size=tuple(window_size),
+        softcap=soft_cap,
+        num_splits=0,
+        return_softmax_lse=return_softmax_lse,
+    )
+
+
+def flash_attn_varlen_hygon(*args, **kwargs):
+    (
+        query,
+        key_cache,
+        value_cache,
+        max_query_len,
+        cu_query_lens,
+        max_kv_len,
+        cu_seqlens_k,
+        seqused_k,
+        _,
+        dropout_p,
+        scale,
+        causal,
+        window_size,
+        soft_cap,
+        alibi_slopes,
+        deterministic,
+        return_attn_probs,
+        block_tables,
+        return_softmax_lse,
+        out,
+        *_,
+    ) = args
+
+    from flash_attn.flash_attn_interface import hg_flash_attn_varlen_func
+
+    if return_softmax_lse and max_query_len > 16:
+        max_query_len = query.shape[0]
+    return hg_flash_attn_varlen_func(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        cu_seqlens_q=cu_query_lens,
+        cu_seqlens_k=cu_seqlens_k,
+        seqused_k=seqused_k,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        block_table=block_tables,
+        layout="bshd",
+        out=out,
+        dropout_p=dropout_p,
+        softmax_scale=scale,
+        causal=causal,
+        window_size=tuple(window_size),
+        softcap=soft_cap,
+        alibi_slopes=alibi_slopes,
+        deterministic=deterministic,
+        return_attn_probs=return_attn_probs,
+        return_softmax_lse=return_softmax_lse,
+        num_splits=1,
+        fa_version=2,
+        is_bf16_output=query.dtype == torch.bfloat16,
+    )
+
+
+def flash_attn_varlen_mthreads(*args, **kwargs):
+    (
+        query,
+        key_cache,
+        value_cache,
+        max_query_len,
+        cu_query_lens,
+        max_kv_len,
+        cu_seqlens_k,
+        seqused_k,
+        q_v,
+        _,
+        scale,
+        causal,
+        window_size,
+        soft_cap,
+        _,
+        deterministic,
+        return_attn_probs,
+        block_tables,
+        return_softmax_lse,
+        out,
+        *_,
+    ) = args
+
+    from flash_attn_interface import flash_attn_varlen_func
+
+    kwargs.pop("fa_version", None)
+    return flash_attn_varlen_func(
+        query,
+        key_cache,
+        value_cache,
+        cu_seqlens_q=cu_query_lens,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        seqused_k=seqused_k,
+        qv=q_v,
+        softmax_scale=scale,
+        causal=causal,
+        window_size=window_size,
+        softcap=soft_cap,
+        deterministic=deterministic,
+        return_attn_probs=return_attn_probs,
+        block_table=block_tables,
+        return_softmax_lse=return_softmax_lse,
+        out=out,
+        **kwargs,
+    )
+
+
 def flash_attn_varlen_ascend(*args, **kwargs):
     """Call paged CANN FIA with sequence lengths prepared on the host."""
     (
@@ -531,14 +694,20 @@ def flash_attn_varlen_ascend(*args, **kwargs):
     utils.SkipVersion("torch", "<2.7"),
     reason="Torch version prior to 2.7 is not compatible with VLLM.",
 )
-@pytest.mark.skipif(vendor_name == "hygon", reason="#2816: RuntimeError")
 @pytest.mark.skipif(vendor_name == "cambricon", reason="#2886: TypeError")
+@pytest.mark.op_timeout(9000)
 @pytest.mark.flash_attn_varlen_func
 def test_flash_attn_varlen_func(monkeypatch):
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "0")
 
     if vendor_name == "metax":
         flash_attn_varlen_func = flash_attn_varlen_metax
+    elif vendor_name == "thead":
+        flash_attn_varlen_func = flash_attn_varlen_thead
+    elif vendor_name == "hygon":
+        flash_attn_varlen_func = flash_attn_varlen_hygon
+    elif vendor_name == "mthreads":
+        flash_attn_varlen_func = flash_attn_varlen_mthreads
     elif vendor_name == "iluvatar":
         # iluvatar does not have updated vllm_flash_attn, use conversion wrapper
         flash_attn_varlen_func = flash_attn_varlen_legacy
