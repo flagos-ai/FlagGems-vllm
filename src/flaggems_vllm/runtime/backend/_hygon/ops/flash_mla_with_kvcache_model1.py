@@ -574,9 +574,10 @@ def sparse_decode_model1_hygon(
     in sched_meta.tile_scheduler_metadata / num_splits and reused while set."""
     batch = q.shape[0]
     has_extra = extra_kv is not None
+    # Prefill flattens query tokens, so its batch can exceed the request count.
+    # Keep BW1101's native tile/partition rules for those rows as well.
     if (
         triton.runtime.driver.active.get_current_target().arch == "gfx938"
-        and batch <= 32
         and indices.shape[-1] == 128
         and (not has_extra or extra_indices.shape[-1] == 512)
     ):

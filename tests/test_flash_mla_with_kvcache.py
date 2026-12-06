@@ -646,6 +646,91 @@ def test_sparse_decode_model1_bw1101(param):
     graph.reset()
 
 
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon",
+    reason="Requires a Hygon BW1101 device",
+)
+@pytest.mark.parametrize("batch", [41, 64] if cfg.QUICK_MODE else [41, 64, 81, 127])
+@pytest.mark.parametrize("extra_page", [0, 256] if cfg.QUICK_MODE else [0, 128, 256])
+def test_sparse_decode_model1_bw1101_prefill_rows(batch, extra_page):
+    """Short chat prefill has more query rows than concurrent requests.
+
+    The two 16-token groups have different score maxima and opposite values.
+    Casting their probabilities to BF16 before PV makes 16-token and native
+    64-token tiles observably different, despite nearly identical LSE.
+    """
+    import triton
+
+    if triton.runtime.driver.active.get_current_target().arch != "gfx938":
+        pytest.skip("Requires Hygon BW1101/gfx938")
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
+
+    def packed_cache(page):
+        stride = math.ceil(page * 584 / 576) * 576
+        owner = torch.zeros((1, stride), dtype=torch.uint8, device=DEVICE)
+        return owner, owner.as_strided((1, page, 1, 584), (stride, 584, 584, 1))
+
+    owner, cache = packed_cache(256)
+    payload = owner[:, : 256 * 576].reshape(256, 576)
+    scales = owner[:, 256 * 576 : 256 * 584].reshape(256, 8)
+    scales[:, :7] = 127
+    scales[:32, 0] = 120  # A 2**-7 scale keeps both FP8 operands normal.
+    nope = torch.zeros((256, 448), device=DEVICE)
+    nope[:16, 1] = 384
+    nope[16:32, 0] = 1.25
+    nope[16:32, 1] = -384
+    payload[:, :448].copy_(nope.to(torch.float8_e4m3fn).view(torch.uint8))
+    q = torch.zeros((batch, 1, 64, 512), dtype=torch.bfloat16, device=DEVICE)
+    q[..., 0] = 1
+    indices = (
+        torch.arange(128, dtype=torch.int32, device=DEVICE)[None, None]
+        .expand(batch, 1, 128)
+        .contiguous()
+    )
+    lengths = torch.full((batch,), 32, dtype=torch.int32, device=DEVICE)
+    kwargs = dict(
+        is_fp8_kvcache=True,
+        softmax_scale=1.0,
+        indices=indices,
+        topk_length=lengths,
+        attn_sink=torch.full((64,), -float("inf"), device=DEVICE),
+    )
+    if extra_page:
+        _, extra = packed_cache(extra_page)
+        kwargs.update(
+            extra_k_cache=extra,
+            extra_indices_in_kvcache=torch.full(
+                (batch, 1, 512), -1, dtype=torch.int32, device=DEVICE
+            ),
+            extra_topk_length=torch.zeros((batch,), dtype=torch.int32, device=DEVICE),
+        )
+    args = (q, cache, None, None, 512)
+    meta = triton_get_mla_metadata()[0]
+    expected, expected_lse = native.flash_mla_with_kvcache(
+        *args, native.get_mla_metadata()[0], **kwargs
+    )
+    out = torch.empty_like(q)
+    actual, lse = triton_flash_mla(*args, meta, out=out, **kwargs)
+    assert actual.data_ptr() == out.data_ptr()
+    torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
+    torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
+    assert meta._bw1101_pipeline == "native_flow"
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = [triton_flash_mla(*args, meta, **kwargs) for _ in range(4)]
+    for length in (16, 64, 0, 32):
+        lengths.fill_(length)
+        expected, expected_lse = native.flash_mla_with_kvcache(
+            *args, native.get_mla_metadata()[0], **kwargs
+        )
+        graph.replay()
+        for actual, lse in outputs:
+            torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
+            torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
+    graph.reset()
+
+
 if __name__ == "__main__":
     for shape in V32_SHAPES:
         test_sparse_decode_v32_fp8(*shape)
