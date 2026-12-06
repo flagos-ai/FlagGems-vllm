@@ -288,6 +288,9 @@ def _run_worker(args):
                         workspace._tile_gather
                         and workspace._persistent_sync.ncta == 192
                     )
+                    if tokens in (42, 43):
+                        # At top-6, these buckets straddle the 256 route-slot limit.
+                        assert workspace._mask_words == (8 if tokens == 42 else 0)
                 layout = tokens <= 32
                 if layout not in prepared_weights:
                     prepared_weights[layout] = workspace.prepare_weights(*weights)
@@ -382,8 +385,8 @@ def test_megamoe_fp8_hygon_ep8(tmp_path):
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
 def test_megamoe_fp8_hygon_ep8_tile_gather(tmp_path):
-    # Cover small inputs, both density boundaries, and the long-prefill anchor.
-    tokens = (8, 33, 96, 97, 103, 104, 1024)
+    # Cover compact routing capacity, both density boundaries, and long prefill.
+    tokens = (8, 33, 42, 43, 96, 97, 103, 104, 1024)
     launch_ep8(tmp_path, tokens, tile_gather=True)
     for token in tokens:
         for rank in range(8):

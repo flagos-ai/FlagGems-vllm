@@ -45,6 +45,12 @@ loads the gate and up weight panels as one N256 projection so they share
 the activation load. W2 panels reuse the adjacent activation scale ratios
 computed when a block is ready.
 
+With 128-channel activation groups and up to 256 route slots per rank, input
+preparation publishes route bitmaps and W2 signals completion for the valid
+return slots of each expert block. Combine waits for the slots used by each
+token, then preserves the final cross-rank epoch check. W2 reads the
+128-channel scale ratios across contiguous rows.
+
 Use the persistent workspace to pack weights and warm up collectively
 before the first call. It requires an Eager HIP stream and enough device
 resources to co-reside the entire grid. Use `HygonFP8MegaMoEWorkspace` for

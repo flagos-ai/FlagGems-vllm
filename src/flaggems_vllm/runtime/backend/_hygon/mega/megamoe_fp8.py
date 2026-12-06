@@ -710,6 +710,111 @@ def _prepare_hidden(
                 tl.store(epoch, generation + 1)
 
 
+@triton.jit
+def _bw_prepare_bitmaps(
+    hidden,
+    topk_ids,
+    topk_weights,
+    placement,
+    quantized,
+    scales,
+    remapped_ids,
+    active_ids,
+    route_weights,
+    epoch,
+    status,
+    masks,
+    completion,
+    flag_table,
+    PE: tl.constexpr,
+    HAS_PLACEMENT: tl.constexpr,
+    ADVANCE_EPOCH: tl.constexpr,
+    ROWS: tl.constexpr,
+    TILE_E: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid < ROWS:
+        _prepare_hidden(
+            hidden,
+            topk_ids,
+            topk_weights,
+            placement,
+            quantized,
+            scales,
+            remapped_ids,
+            active_ids,
+            route_weights,
+            epoch,
+            status,
+            HAS_PLACEMENT,
+            ADVANCE_EPOCH,
+        )
+    else:
+        words: tl.constexpr = triton.cdiv(ROWS * 6, 32)
+        job = pid - ROWS
+        experts = (job // words) * TILE_E + tl.arange(0, TILE_E)
+        word = job % words
+        bit = tl.arange(0, 32)
+        ordinal = word * 32 + bit
+        expert = tl.load(topk_ids + ordinal, ordinal < ROWS * 6, -1)
+        live = (ordinal < ROWS * 6) & (expert >= 0) & (expert < 384)
+        if HAS_PLACEMENT:
+            expert = tl.load(placement + tl.where(live, expert, 0), live, -1)
+        mix = tl.load(topk_weights + ordinal, ordinal < ROWS * 6, 0.0)
+        hit = (
+            (expert[None, :] == experts[:, None])
+            & live[None, :]
+            & (mix[None, :] != 0.0)
+        )
+        packed = tl.sum(hit.to(tl.uint32) << bit[None, :], 1)
+        tl.store(
+            masks + experts * words + word,
+            packed.to(tl.int32, bitcast=True),
+            experts < 384,
+        )
+    # Each contributing CTA publishes after every wave has completed its stores.
+    # The last arrival acquires all producers and releases the inputs to all peers.
+    tl.debug_barrier()
+    grid = tl.num_programs(0)
+    if True:
+        chunk = pid // 16
+        size = tl.minimum(16, grid - chunk * 16)
+        arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="gpu")
+        final_in_chunk = arrived == size - 1
+        if final_in_chunk:
+            tl.atomic_xchg(completion + 1 + chunk, 0, sem="relaxed", scope="gpu")
+        groups = tl.cdiv(grid, 16)
+    else:
+        final_in_chunk = True
+        groups = grid
+    if final_in_chunk:
+        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="gpu")
+        if last == groups - 1:
+            tl.atomic_xchg(completion, 0, sem="relaxed", scope="gpu")
+            era = tl.load(epoch)
+            status_word = tl.atomic_add(status, 0, sem="acquire", scope="gpu")
+            peers = tl.arange(0, 8)
+            flags = tl.load(flag_table + peers).to(tl.pointer_type(tl.int32))
+            tl.atomic_xchg(
+                flags + PE,
+                tl.where(status_word == 0, era, -era),
+                sem="release",
+                scope="sys",
+            )
+
+
+@triton.jit
+def _bw_popc(x):
+    return tl.inline_asm_elementwise(
+        "v_bcnt_u32_b32 $0,$1,0",
+        "=v,v",
+        [x.to(tl.uint32)],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
+    )
+
+
 def prepare_hidden(
     hidden,
     topk_ids,
@@ -1364,10 +1469,12 @@ def _p1020_rank_epoch_barrier(
     NCTA_POW2: tl.constexpr,
     MAX_SPINS: tl.constexpr,
     CHECK_STATUS: tl.constexpr = False,
+    LEADER_INIT_ONLY: tl.constexpr = False,
+    OUTPUT_PREPUBLISHED: tl.constexpr = False,
 ):
     """Publish all preceding peer traffic and wait for every rank."""
 
-    if NCTA == 1:
+    if NCTA == 1 or LEADER_INIT_ONLY or OUTPUT_PREPUBLISHED:
         # There is no grid rendezvous for a single CTA, but every warp must
         # still finish its preceding stores before CTA 0 publishes rank-ready.
         tl.debug_barrier()
@@ -1391,18 +1498,19 @@ def _p1020_rank_epoch_barrier(
         if CHECK_STATUS:
             local_status = tl.atomic_add(sync_status, 0, sem="acquire", scope="sys")
             publish = tl.where(local_status == 0, epoch, -epoch)
-        for peer in tl.static_range(0, NPES):
-            # The HCU/DUSHMEM probe for this environment established the
-            # release/acquire protocol with 32-bit system-scope atomics.  Keep
-            # the production barrier on that proven representation instead of
-            # relying on unverified gfx936 i64 atomic lowering.
-            remote_flags = _p1020_peer_i32(flag_table, peer)
-            tl.atomic_xchg(
-                remote_flags + RANK_PHASE * NPES + MY_PE,
-                publish,
-                sem="release",
-                scope="sys",
-            )
+        if not OUTPUT_PREPUBLISHED and (not LEADER_INIT_ONLY or RANK_PHASE != 0):
+            for peer in tl.static_range(0, NPES):
+                # The HCU/DUSHMEM probe for this environment established the
+                # release/acquire protocol with 32-bit system-scope atomics.  Keep
+                # the production barrier on that proven representation instead of
+                # relying on unverified gfx936 i64 atomic lowering.
+                remote_flags = _p1020_peer_i32(flag_table, peer)
+                tl.atomic_xchg(
+                    remote_flags + RANK_PHASE * NPES + MY_PE,
+                    publish,
+                    sem="release",
+                    scope="sys",
+                )
         local_flags = _p1020_peer_i32(flag_table, MY_PE)
         peers = tl.arange(0, NPES_POW2)
         live = peers < NPES
@@ -1518,6 +1626,58 @@ def _p1020_combine_1d(
         if OUTPUT_SCALE != 1.0:
             # The public operator returns BF16 before the caller scales its output.
             acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+        tl.store(output + row * H + cols, acc, cols < H)
+
+
+@triton.jit
+def _bw_combine_when_sources_done(
+    local_flags,
+    epoch,
+    status,
+    LIMIT: tl.constexpr,
+    partials,
+    ids,
+    weights,
+    output,
+    TOKENS: tl.constexpr,
+    H: tl.constexpr,
+    TOP: tl.constexpr,
+    E: tl.constexpr,
+    N: tl.constexpr,
+    OUTPUT_SCALE: tl.constexpr,
+):
+    tiles: tl.constexpr = (H + N - 1) // N
+    for job in range(tl.program_id(0), TOKENS * tiles, tl.num_programs(0)):
+        row, tile = job // tiles, job % tiles
+        k6 = tl.arange(0, 8)
+        physical = tl.load(ids + row * TOP + k6, k6 < TOP, -1)
+        used = (physical >= 0) & (physical < E)
+        addr = local_flags + 24 + row * TOP + k6
+        observed = tl.atomic_add(addr, 0, mask=used, sem="acquire", scope="sys")
+        pending = tl.max((used & (tl.abs(observed) < epoch)).to(tl.int32), 0)
+        tries = 0
+        while (pending != 0) & (tries < LIMIT):
+            observed = tl.atomic_add(addr, 0, mask=used, sem="acquire", scope="sys")
+            pending = tl.max((used & (tl.abs(observed) < epoch)).to(tl.int32), 0)
+            tries += 1
+        invalid = tl.max((used & (observed != epoch)).to(tl.int32), 0)
+        if invalid:
+            tl.atomic_or(status, 2, sem="release", scope="sys")
+        tl.debug_barrier()
+        cols = tile * N + tl.arange(0, N)
+        acc = tl.full((N,), float("nan"), tl.float32)
+        if invalid == 0:
+            acc = tl.full((N,), 0.0, tl.float32)
+            for k in tl.static_range(TOP):
+                slot = row * TOP + k
+                expert = tl.load(ids + slot)
+                weight = tl.load(weights + slot)
+                live = (expert >= 0) & (expert < E) & (cols < H)
+                values = tl.load(partials + slot * H + cols, live, 0.0)
+                acc += values.to(tl.float32) * tl.where(live, weight, 0.0)
+            if OUTPUT_SCALE != 1.0:
+                # The public operator returns BF16 before the caller scales its output.
+                acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
         tl.store(output + row * H + cols, acc, cols < H)
 
 
@@ -1665,6 +1825,7 @@ def _role_gather_source_tile(
     H: tl.constexpr,
     TOP: tl.constexpr,
     ROWS: tl.constexpr = 8,
+    COMPACT_ROUTES: tl.constexpr = False,
 ):
     WORDS: tl.constexpr = 128
     tl.static_assert(H % (8 * WORDS) == 0 and M % ROWS == 0)
@@ -1678,18 +1839,26 @@ def _role_gather_source_tile(
         rows = start + row_index
         position = local_begin + rows
         live = rows < valid_rows
-        before = position[:, None] >= ends[None, :]
-        source = tl.sum(before.to(tl.int32), 1)
-        prefix = tl.sum(tl.where(before, counts[None, :], 0), 1)
-        ix = tl.load(
-            inbox + (expert * WORLD + source) * SLOTS + position - prefix, live, 0
-        )
+        if COMPACT_ROUTES:
+            mapped = tl.load(routes + expert * WORLD * SLOTS + position, live, 0)
+            source = mapped // SLOTS
+            ix = mapped % SLOTS
+        else:
+            before = position[:, None] >= ends[None, :]
+            source = tl.sum(before.to(tl.int32), 1)
+            prefix = tl.sum(tl.where(before, counts[None, :], 0), 1)
+            ix = tl.load(
+                inbox + (expert * WORLD + source) * SLOTS + position - prefix, live, 0
+            )
         token = ix // TOP
         data_ptr = tl.load(peer_a + source, live, 0).to(tl.pointer_type(tl.uint64))
         scale_ptr = tl.load(peer_s + source, live, 0).to(tl.pointer_type(tl.float32))
         dst = slot * M + rows
         tl.store(a1_scale + dst, tl.load(scale_ptr + token, live, 0.0))
-        tl.store(routes + expert * WORLD * SLOTS + position, source * SLOTS + ix, live)
+        if not COMPACT_ROUTES:
+            tl.store(
+                routes + expert * WORLD * SLOTS + position, source * SLOTS + ix, live
+            )
         for panel in tl.static_range(H // (8 * WORDS)):
             cols = panel * WORDS + columns
             values = tl.load(
@@ -1995,6 +2164,9 @@ def _p1020_fp8_megamoe(
             # ends2 is unused by the persistent entry. Reset its W2 ticket before the entry barrier.
             tl.store(ends2, NCTA * 1)
             tl.store(ends2 + 1, COMPUTE)
+            if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
+                tl.store(ends2 + 2, 0)
+                tl.store(ends2 + 3, 0)
         tl.store(send_counts + ex, 0, ex < EXPERTS)
         slots = tl.arange(0, RING_SLOTS)
         tl.store(ring_ready + slots, 0)
@@ -2004,6 +2176,8 @@ def _p1020_fp8_megamoe(
         tl.store(w1_mask + block_offsets, 0, active)
         tl.store(q2_mask + block_offsets, 0, active)
         tl.store(gather_arrivals + block_offsets, 0, active)
+        if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
+            tl.store(ends2 + E + block_offsets, 0, active)
         for group in range(GROUPS):
             tl.store(w1_owner + block_offsets * GROUPS + group, 0, active)
     ok = _p1020_rank_epoch_barrier(
@@ -2021,51 +2195,117 @@ def _p1020_fp8_megamoe(
         NCTA,
         NCTA_POW2,
         LIMIT,
+        LEADER_INIT_ONLY=TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256,
     )
     if not ok:
         _p1020_poison_output(output, TOKENS, H, 512)
         return
-    if pid < 4:
-        _role_push(active_ids, send_counts, inbox_peers, PE, E, WORLD, RANK_SLOTS, 4)
-    ok = _p1020_rank_epoch_barrier(
-        peer_flags,
-        done,
-        released,
-        rank_released,
-        status,
-        epoch,
-        1,
-        1,
-        PE,
-        WORLD,
-        WORLD_POW2,
-        NCTA,
-        NCTA_POW2,
-        LIMIT,
-        True,
-    )
+    if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
+        # Each expert has exactly one writer. The incoming order is rank then
+        # original top-k slot. A masked slot has no effect on the prefix sum.
+        if pid < E:
+            words: tl.constexpr = triton.cdiv(RANK_SLOTS, 32)
+            stride: tl.constexpr = triton.next_power_of_2(words)
+            indices = tl.arange(0, WORLD * stride)
+            src = indices // stride
+            windex = indices % stride
+            peer = tl.load(count_peers + src).to(tl.pointer_type(tl.uint32))
+            mask = tl.load(
+                peer + EXPERTS + (PE * E + pid) * words + windex, windex < words, 0
+            )
+            counts_word = _bw_popc(mask)
+            prefix = tl.cumsum(counts_word, 0) - counts_word
+            bit = tl.arange(0, 32)
+            flag = tl.full((32,), 1, tl.uint32) << bit
+            hit = (mask[:, None] & flag[None, :]) != 0
+            prior = _bw_popc(mask[:, None] & (flag[None, :] - 1))
+            position = src[:, None] * RANK_SLOTS + windex[:, None] * 32 + bit[None, :]
+            tl.store(
+                routes + pid * (WORLD * RANK_SLOTS) + prefix[:, None] + prior,
+                position,
+                hit,
+            )
+            per_src = tl.sum(tl.reshape(counts_word, (WORLD, stride)), 1)
+            tl.store(received + pid * WORLD + tl.arange(0, WORLD), per_src)
+            tl.store(counts + pid, tl.sum(counts_word, 0))
+        if pid < E:
+            tl.debug_barrier()
+            prior = tl.atomic_add(ends2 + 2, 1, sem="acq_rel", scope="gpu")
+            if prior == E - 1:
+                ex = tl.arange(0, EPAD)
+                load = tl.load(counts + ex, ex < E, 0)
+                prefix = tl.cumsum(tl.cdiv(load, M), 0)
+                tl.store(ends + ex, prefix, ex < E)
+                tl.debug_barrier()
+                _p1020_publish_epoch(released + 3, epoch, epoch)
+        ok = True
+    else:
+        if pid < 4:
+            _role_push(
+                active_ids, send_counts, inbox_peers, PE, E, WORLD, RANK_SLOTS, 4
+            )
+        ok = _p1020_rank_epoch_barrier(
+            peer_flags,
+            done,
+            released,
+            rank_released,
+            status,
+            epoch,
+            1,
+            1,
+            PE,
+            WORLD,
+            WORLD_POW2,
+            NCTA,
+            NCTA_POW2,
+            LIMIT,
+            True,
+        )
     if not ok:
         _p1020_poison_output(output, TOKENS, H, 512)
         return
-    if pid == 0:
+    if pid == 0 and not (TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256):
         experts = tl.arange(0, EPAD)
         sources = tl.arange(0, WORLD)
-        source_base = tl.load(count_peers + sources).to(tl.pointer_type(tl.int32))
-        remote_count = tl.load(
-            source_base[None, :] + PE * E + experts[:, None], experts[:, None] < E, 0
-        )
-        tl.store(
-            received + experts[:, None] * WORLD + sources[None, :],
-            remote_count,
-            experts[:, None] < E,
-        )
-        count = tl.sum(remote_count, 1)
-        tl.store(counts + experts, count, experts < E)
+        if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
+            count = tl.load(counts + experts, experts < E, 0)
+        else:
+            source_base = tl.load(count_peers + sources).to(tl.pointer_type(tl.int32))
+            remote_count = tl.load(
+                source_base[None, :] + PE * E + experts[:, None],
+                experts[:, None] < E,
+                0,
+            )
+            tl.store(
+                received + experts[:, None] * WORLD + sources[None, :],
+                remote_count,
+                experts[:, None] < E,
+            )
+            count = tl.sum(remote_count, 1)
+            tl.store(counts + experts, count, experts < E)
         prefix = tl.cumsum(tl.cdiv(count, M), 0)
         tl.store(ends + experts, prefix, experts < E)
-    ok = _p1020_local_epoch_barrier(
-        done, released, status, epoch, 3, NCTA, NCTA_POW2, LIMIT
-    )
+    if GROUP == 128:
+        tl.debug_barrier()
+        if pid == 0 and not (TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256):
+            decision = _p1020_publish_epoch(released + 3, epoch, epoch)
+            ok = decision == epoch
+        else:
+            decision = tl.atomic_add(released + 3, 0, sem="acquire", scope="sys")
+            spins = 0
+            while (tl.abs(decision) < epoch) & (spins < LIMIT):
+                decision = tl.atomic_add(released + 3, 0, sem="acquire", scope="sys")
+                spins += 1
+            if tl.abs(decision) < epoch:
+                decision = _p1020_publish_epoch(released + 3, epoch, -epoch)
+            ok = decision == epoch
+        if not ok:
+            tl.atomic_xchg(status, 1, sem="release", scope="sys")
+        tl.debug_barrier()
+    else:
+        ok = _p1020_local_epoch_barrier(
+            done, released, status, epoch, 3, NCTA, NCTA_POW2, LIMIT
+        )
     if not ok:
         _p1020_poison_output(output, TOKENS, H, 512)
         return
@@ -2104,6 +2344,7 @@ def _p1020_fp8_megamoe(
                     H,
                     TOP,
                     ROWS=GATHER_ROWS,
+                    COMPACT_ROUTES=GROUP == 128 and RANK_SLOTS <= 256,
                 )
                 rows = tl.arange(0, M)
                 stamp = ((epoch.to(tl.uint32) << 5) | pid.to(tl.uint32)).to(tl.int32)
@@ -2395,11 +2636,27 @@ def _p1020_fp8_megamoe(
                         ss + tl.maximum(gg - 1, 0)[None, :], gg[None, :] < GROUPS, 1.0
                     )
                     ratio = previous_sf * _public_reciprocal(current_sf)
-                    tl.store(
-                        peaks + rr[:, None] * GROUPS + gg[None, :],
-                        ratio,
-                        (gg[None, :] > 0) & (gg[None, :] < GROUPS),
-                    )
+                    if GROUP == 128:
+                        # Each W2 consumer reads a single group's ratios across contiguous rows.
+                        # Group zero stores the final multiplier; the first dot needs no ratio.
+                        last_sf = tl.load(ss + GROUPS - 1)
+                        address = (
+                            peaks
+                            + block * M * GROUPS
+                            + tl.arange(0, M)[:, None]
+                            + gg[None, :] * M
+                        )
+                        tl.store(
+                            address,
+                            tl.where(gg[None, :] == 0, last_sf, ratio),
+                            gg[None, :] < GROUPS,
+                        )
+                    else:
+                        tl.store(
+                            peaks + rr[:, None] * GROUPS + gg[None, :],
+                            ratio,
+                            (gg[None, :] > 0) & (gg[None, :] < GROUPS),
+                        )
                     tl.debug_barrier()
                     # All qA2 tiles precede the release sequence on w1_mask.
                     tl.store(q2_mask + block, FULL)
@@ -2423,6 +2680,7 @@ def _p1020_fp8_megamoe(
         job = ticket
     else:
         job = pid
+    finished_panels = tl.full((), 0, tl.int32)
     while (job < blocks * panels) & running:
         block, panel = job // panels, job % panels
         if TILE_GATHER:
@@ -2496,6 +2754,27 @@ def _p1020_fp8_megamoe(
                     4 if TILE_GATHER else 1,
                     1,
                 )
+            if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
+                finished_panels += 1
+                # Every W2 writer releases its peer stores to the next writer.
+                # The last panel publishes each active return slot of this block.
+                tl.debug_barrier()
+                count = tl.atomic_add(ends2 + E + block, 1, sem="acq_rel", scope="sys")
+                if count == panels - 1:
+                    rr = tl.arange(0, M)
+                    active = rr < live_rows
+                    j = expert * WORLD * RANK_SLOTS + local_begin + rr
+                    address = tl.load(routes + j, active, 0)
+                    dst = address // RANK_SLOTS
+                    word = address % RANK_SLOTS
+                    peer = tl.load(peer_flags + dst).to(tl.pointer_type(tl.int32))
+                    tl.atomic_xchg(
+                        peer + 3 * WORLD + word,
+                        epoch,
+                        mask=active,
+                        sem="release",
+                        scope="sys",
+                    )
         if TILE_GATHER:
             if blocks * panels <= NCTA:
                 job = blocks * panels
@@ -2503,6 +2782,45 @@ def _p1020_fp8_megamoe(
                 job = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
         else:
             job += NCTA
+    if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
+        # Count all actual panel writes (including the eight peers' partials),
+        # once per writing CTA. Acquire/release at system scope forms a chain
+        # through the counter. For a rank with no work CTA 0 publishes directly.
+        tl.debug_barrier()
+        tl.atomic_xchg(done + 6 * NCTA + pid, epoch, sem="release", scope="sys")
+        total = blocks * panels
+        last_writer = (total == 0) & (pid == 0)
+        if finished_panels > 0:
+            before = tl.atomic_add(
+                ends2 + 3, finished_panels, sem="acq_rel", scope="sys"
+            )
+            last_writer = last_writer | (before + finished_panels == total)
+        bad = not running
+        if last_writer or bad:
+            state = tl.atomic_add(status, 0, sem="acquire", scope="sys")
+            era = tl.where((state == 0) & (not bad), epoch, -epoch)
+            peers = tl.arange(0, WORLD)
+            words = tl.load(peer_flags + peers).to(tl.pointer_type(tl.int32))
+            tl.atomic_xchg(words + 2 * WORLD + PE, era, sem="release", scope="sys")
+            _p1020_publish_epoch(released + 6, epoch, era)
+    if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
+        local_flags = _p1020_peer_i32(peer_flags, PE)
+        _bw_combine_when_sources_done(
+            local_flags,
+            epoch,
+            status,
+            LIMIT,
+            partials,
+            active_ids,
+            mixing,
+            output,
+            TOKENS,
+            H,
+            TOP,
+            EXPERTS,
+            512,
+            OUTPUT_SCALE,
+        )
     ok = _p1020_rank_epoch_barrier(
         peer_flags,
         done,
@@ -2519,13 +2837,24 @@ def _p1020_fp8_megamoe(
         NCTA_POW2,
         LIMIT,
         True,
+        OUTPUT_PREPUBLISHED=TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256,
     )
     if not ok:
         _p1020_poison_output(output, TOKENS, H, 512)
         return
-    _p1020_combine_1d(
-        partials, active_ids, mixing, output, TOKENS, H, TOP, EXPERTS, 512, OUTPUT_SCALE
-    )
+    if not (TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256):
+        _p1020_combine_1d(
+            partials,
+            active_ids,
+            mixing,
+            output,
+            TOKENS,
+            H,
+            TOP,
+            EXPERTS,
+            512,
+            OUTPUT_SCALE,
+        )
 
 
 @triton.jit
@@ -2575,7 +2904,12 @@ def _p1020_w2_tail_tile(
     row_scales = scales + rows * groups
     for group in range(groups):
         if group > 0:
-            ratio = tl.load(ratios + rows * groups + group)
+            if GROUP == 128:
+                ratio = tl.load(
+                    ratios + storage_begin * groups + group * COMPUTE_M + lane
+                )
+            else:
+                ratio = tl.load(ratios + rows * groups + group)
             acc = acc * ratio[:, None]
         for block_k in tl.static_range(GROUP // K):
             k = group * GROUP + block_k * K
@@ -2584,7 +2918,10 @@ def _p1020_w2_tail_tile(
                 acc = tl.dot(tl.load(a + k), tl.load(b + offset), acc)
             else:
                 acc = tl.dot(tl.load(a + k), tl.load(b + k // K * stride), acc)
-    final_scale = tl.load(row_scales + groups - 1)
+    if GROUP == 128:
+        final_scale = tl.load(ratios + storage_begin * groups + lane)
+    else:
+        final_scale = tl.load(row_scales + groups - 1)
     total_acc = acc * final_scale[:, None]
     ws = tl.load(w_scale + expert * H + cols)
     route = tl.load(routes + expert * capacity + local_row, valid, 0)
@@ -2701,7 +3038,9 @@ class _PersistentSyncState:
         self.world = world
         self.ncta = ncta
         self.device = device
-        self._slab = _HipIpcSlab(3 * world * torch.int32.itemsize, device, group)
+        self._slab = _HipIpcSlab(
+            (3 * world + 256) * torch.int32.itemsize, device, group
+        )
         allocation_error = None
         try:
             self.flags = self._slab.view(0, (3 * world,), torch.int32)
@@ -2790,6 +3129,10 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 max_blocks, dtype=torch.int32, device=self.device
             )
             self._block_q2_ready = torch.zeros_like(self._block_input_ready)
+            if self._quant_group == 128 and tokens * _TOP_K <= 256:
+                self._w2_ends = torch.empty(
+                    _LOCAL_EXPERTS + max_blocks, dtype=torch.int32, device=self.device
+                )
             groups = _INTERMEDIATE // self._quant_group
             self._w1_owner = torch.empty(
                 (max_blocks, groups), dtype=torch.int32, device=self.device
@@ -2822,7 +3165,18 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                     f"Persistent FP8 MegaMoE requires a {expected_ctas} CTA grid in this mode"
                 )
             inbox_shape = (_LOCAL_EXPERTS, _WORLD, tokens * _TOP_K)
-            inbox_offset = triton.cdiv(_EXPERTS * torch.int32.itemsize, 256) * 256
+            mask_words = (
+                triton.cdiv(tokens * _TOP_K, 32)
+                if self._tile_gather
+                and self._quant_group == 128
+                and tokens * _TOP_K <= 256
+                else 0
+            )
+            inbox_offset = (
+                triton.cdiv(_EXPERTS * (1 + mask_words) * torch.int32.itemsize, 256)
+                * 256
+            )
+            self._mask_words = mask_words
             self._route_slab = _HipIpcSlab(
                 inbox_offset + prod(inbox_shape) * torch.int32.itemsize,
                 self.device,
@@ -2832,6 +3186,19 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             try:
                 self._send_counts = self._route_slab.view(0, (_EXPERTS,), torch.int32)
                 self._count_peers = self._route_slab.pointers(0)
+                self._route_bits = (
+                    self._route_slab.view(
+                        _EXPERTS * 4, (_EXPERTS, mask_words), torch.int32
+                    )
+                    if mask_words
+                    else None
+                )
+                if self._mask_words:
+                    prep_grid = tokens + triton.cdiv(_EXPERTS, 16) * self._mask_words
+                    count = 1 + triton.cdiv(prep_grid, 16)
+                    self._prep_completion = torch.zeros(
+                        count, dtype=torch.int32, device=self.device
+                    )
                 self._route_inbox = self._route_slab.view(
                     inbox_offset, inbox_shape, torch.int32
                 )
@@ -2881,6 +3248,12 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             self._epoch,
             self.sync_status,
         )
+        if self._mask_words:
+            args_prep += (
+                self._route_bits,
+                self._prep_completion,
+                self._persistent_sync.flag_peers,
+            )
         _, _, _, ids, mixing = self._staging
         peer_a, peer_s, peer_ids, peer_partial, _ = self._peers
         w1, s1, w2, s2 = packed
@@ -2972,6 +3345,16 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             if (args_main[15].ndim == 12) != self._tile_gather:
                 raise ValueError("prepare W1 weights with the workspace's gather mode")
             prep_constants = dict(HAS_PLACEMENT=key[1], ADVANCE_EPOCH=True)
+            prep_kernel = _prepare_hidden
+            if self._mask_words:
+                prep_kernel = _bw_prepare_bitmaps
+                prep_constants.update(PE=self.rank)
+                prep_constants.update(ROWS=self.tokens, TILE_E=16)
+                prep_grid = (
+                    self.tokens + triton.cdiv(_EXPERTS, 16) * self._mask_words,
+                    1,
+                    1,
+                )
             main_constants = dict(
                 PE=self.rank,
                 WORLD=_WORLD,
@@ -3002,7 +3385,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 TILE_GATHER=self._tile_gather,
                 W1_MM16=args_main[15].ndim == 12,
             )
-            prep = _prepare_hidden.warmup(
+            prep = prep_kernel.warmup(
                 *args_prep, grid=prep_grid, num_warps=4, **prep_constants
             )
             main = _p1020_fp8_megamoe.warmup(
@@ -3025,7 +3408,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 main[main_grid],
                 tuple(
                     prep_constants[name]
-                    for name in _prepare_hidden.arg_names[len(args_prep) :]
+                    for name in prep_kernel.arg_names[len(args_prep) :]
                 ),
                 tuple(
                     main_constants[name]
