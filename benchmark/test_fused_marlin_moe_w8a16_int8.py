@@ -531,6 +531,13 @@ def _gems_call_int8(
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "nvidia",
+    reason=(
+        "NVIDIA reports FP8 only for fused_marlin_moe_w8a16 so INT8 does not "
+        "overwrite the shared BF16 summary record"
+    ),
+)
+@pytest.mark.skipif(
     not HAS_REQUIRED_VLLM, reason="required vLLM baseline is unavailable"
 )
 @pytest.mark.skipif(
