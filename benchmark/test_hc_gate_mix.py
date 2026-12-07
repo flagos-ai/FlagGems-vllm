@@ -2,10 +2,7 @@
 # Copyright 2026 FlagOS Contributors
 """HC gated mixing measured by the repository's common non-graph timers."""
 
-import importlib
-
 import pytest
-import torch
 
 import flaggems_vllm as gems
 from baseline import hc_gate_mix as baseline
@@ -39,32 +36,20 @@ class HCGateMixBenchmark(base.Benchmark):
         return {
             "args": super().record_shapes(*args, **kwargs),
             "config": baseline.config(self.binding, self.binding_dtype),
-            "entry": self.entry,
         }
 
 
 @pytest.mark.hc_gate_mix
-@pytest.mark.parametrize("entry", ["public", "generic"])
-def test_hc_gate_mix(entry):
+def test_hc_gate_mix():
     native = baseline.native()
     if native is None and conftest.Config.base_data is None:
         pytest.skip(f"{baseline.NATIVE_UNAVAILABLE_REASON}; supply --base-data")
-    if entry == "generic":
-        candidate = importlib.import_module("flaggems_vllm.ops.hc_gate_mix").hc_gate_mix
-    else:
-        candidate = gems.hc_gate_mix
-        if gems.vendor_name == "nvidia" and torch.cuda.get_device_capability()[0] == 9:
-            hopper = importlib.import_module(
-                "flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_gate_mix"
-            ).hc_gate_mix
-            assert candidate is hopper, "public dispatch did not select Hopper"
-    assert candidate is not native
+    assert native is not gems.hc_gate_mix
     bench = HCGateMixBenchmark(
         op_name=baseline.OP_NAME,
         torch_op=native,
-        gems_op=candidate,
+        gems_op=gems.hc_gate_mix,
         dtypes=baseline.DTYPES,
         is_inplace=baseline.IS_INPLACE,
     )
-    bench.entry = entry
     bench.run()

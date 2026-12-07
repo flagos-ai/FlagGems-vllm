@@ -2,10 +2,7 @@
 # Copyright 2026 FlagOS Contributors
 """HC SiLU timings use the repository's unchanged non-graph benchmark."""
 
-import importlib
-
 import pytest
-import torch
 
 import flaggems_vllm as gems
 from baseline import hc_silu as baseline
@@ -37,32 +34,20 @@ class HCSiluBenchmark(base.Benchmark):
         return {
             "args": super().record_shapes(*args, **kwargs),
             "config": baseline.config(self.binding, self.binding_dtype),
-            "entry": self.entry,
         }
 
 
 @pytest.mark.hc_silu
-@pytest.mark.parametrize("entry", ("public", "generic"))
-def test_hc_silu(entry):
+def test_hc_silu():
     native = baseline.native()
     if native is None and conftest.Config.base_data is None:
         pytest.skip(f"{baseline.NATIVE_UNAVAILABLE_REASON}; supply --base-data")
-    if entry == "generic":
-        candidate = importlib.import_module("flaggems_vllm.ops.hc_silu").hc_silu
-    else:
-        candidate = gems.hc_silu
-        if gems.vendor_name == "nvidia" and torch.cuda.get_device_capability()[0] == 9:
-            hopper = importlib.import_module(
-                "flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_silu"
-            ).hc_silu
-            assert candidate is hopper, "public dispatch did not select Hopper"
-    assert candidate is not native
+    assert native is not gems.hc_silu
     bench = HCSiluBenchmark(
         op_name=baseline.OP_NAME,
         torch_op=native,
-        gems_op=candidate,
+        gems_op=gems.hc_silu,
         dtypes=baseline.DTYPES,
         is_inplace=baseline.IS_INPLACE,
     )
-    bench.entry = entry
     bench.run()

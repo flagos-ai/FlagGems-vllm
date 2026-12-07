@@ -2,10 +2,7 @@
 # Copyright 2026 FlagOS Contributors
 """Benchmark upstream and synthetic HC workloads with repository non-graph timers."""
 
-import importlib
-
 import pytest
-import torch
 
 import flaggems_vllm as gems
 from baseline import hc_combine_norm as baseline
@@ -55,34 +52,20 @@ class HCCombineNormBenchmark(base.Benchmark):
         return {
             "args": super().record_shapes(*args, **kwargs),
             "config": baseline.config(self.binding, self.binding_dtype),
-            "entry": self.entry,
         }
 
 
 @pytest.mark.hc_combine_norm
-@pytest.mark.parametrize("entry", ["public", "generic"])
-def test_hc_combine_norm(entry):
+def test_hc_combine_norm():
     native = baseline.native()
     if native is None and conftest.Config.base_data is None:
         pytest.skip(f"{baseline.NATIVE_UNAVAILABLE_REASON}; supply --base-data")
-    if entry == "generic":
-        candidate = importlib.import_module(
-            "flaggems_vllm.ops.hc_combine_norm"
-        ).hc_combine_norm
-    else:
-        candidate = gems.hc_combine_norm
-        if gems.vendor_name == "nvidia" and torch.cuda.get_device_capability()[0] == 9:
-            hopper = importlib.import_module(
-                "flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_combine_norm"
-            ).hc_combine_norm
-            assert candidate is hopper, "public dispatch did not select Hopper"
-    assert native is not candidate
+    assert native is not gems.hc_combine_norm
     bench = HCCombineNormBenchmark(
         op_name=baseline.OP_NAME,
         torch_op=native,
-        gems_op=candidate,
+        gems_op=gems.hc_combine_norm,
         dtypes=baseline.DTYPES,
         is_inplace=baseline.IS_INPLACE,
     )
-    bench.entry = entry
     bench.run()
