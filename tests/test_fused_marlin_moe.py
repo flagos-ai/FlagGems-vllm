@@ -46,7 +46,7 @@ from flaggems_vllm.ops.fused_marlin_moe import (
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import conftest as cfg
-from .accuracy_utils import gems_assert_close, gems_assert_equal
+from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
 
 
 def _is_hopper():
@@ -1581,7 +1581,7 @@ def _check_w8a16_fp8(
 )
 def test_fused_marlin_moe_uses_thead_specialization():
     assert flaggems_vllm.fused_marlin_moe.__module__ == (
-        "flaggems_vllm.runtime.backend._thead.fused.fused_marlin_moe"
+        "flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe"
     )
 
 
@@ -1670,7 +1670,7 @@ def test_fused_marlin_moe_w8a16_inference_updates(
         else:
             kwargs[updated_tensor].zero_()
         actual = flaggems_vllm.fused_marlin_moe(**kwargs)
-        gems_assert_equal(actual, torch.zeros_like(hs))
+        gems_assert_equal(actual, to_reference(torch.zeros_like(hs)))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1710,7 +1710,7 @@ def test_fused_marlin_moe_w8a16_projection_cancellation(tokens, n):
         .to(x.dtype)
         .expand_as(actual)
     )
-    gems_assert_equal(actual, expected)
+    gems_assert_equal(actual, to_reference(expected))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1730,7 +1730,9 @@ def test_fused_marlin_moe_w8a16_streaming_weight_updates(tokens):
     actual = flaggems_vllm.fused_marlin_moe(*args)
     expected = _reference_w8a16_grouped(hs, ref1, ref2, probs, ids)
     error = compute_max_diff(actual.float(), expected)
-    gems_assert_close(error, torch.zeros_like(error), torch.float32, atol=0.04)
+    gems_assert_close(
+        error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.04
+    )
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1754,7 +1756,9 @@ def test_fused_marlin_moe_w8a16_rectangular_panels():
     )
     expected = _reference_w8a16_grouped(hs, ref1, ref2, probs, ids)
     error = compute_max_diff(actual.float(), expected)
-    gems_assert_close(error, torch.zeros_like(error), torch.float32, atol=0.04)
+    gems_assert_close(
+        error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.04
+    )
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1779,7 +1783,9 @@ def test_fused_marlin_moe_w8a16_segmented_experts(
     )
     expected = _reference_w8a16_grouped(hs, ref1, ref2, probs, ids)
     error = compute_max_diff(actual.float(), expected)
-    gems_assert_close(error, torch.zeros_like(error), torch.float32, atol=0.04)
+    gems_assert_close(
+        error, to_reference(torch.zeros_like(error)), torch.float32, atol=0.04
+    )
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1966,7 +1972,7 @@ def test_fused_marlin_moe_mxfp4_scale_updates_ppu(
         flaggems_vllm.fused_marlin_moe(**kwargs)
         if capture:
             backend = importlib.import_module(
-                "flaggems_vllm.runtime.backend._thead.fused.fused_marlin_moe"
+                "flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe"
             )
             version = scale._version
             cached = backend._SCALE_CACHE.get(scale)

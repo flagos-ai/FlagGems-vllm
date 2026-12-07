@@ -57,11 +57,24 @@ def disable_all_blocks_parallel():
             os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = saved
 
 
+@lru_cache(maxsize=1)
+def supports_cann91_pipeline():
+    """The expert-panel and split narrow projection schedules are validated on CANN 9.1."""
+    try:
+        from torch_npu.npu.utils import get_cann_version
+
+        version = get_cann_version()
+    except (ImportError, RuntimeError):
+        return False
+    return bool(version) and version.split(".")[:2] == ["9", "1"]
+
+
 def use_expert_panel(bits, dtype, k, n, bm, r, e, cores) -> bool:
     return (
         bits == 8
         and dtype == torch.float16
         and bm == 128
+        and supports_cann91_pipeline()
         and (
             (k == 4096 and n == 256 and r >= e * 256 and e >= cores)
             or (
@@ -89,7 +102,7 @@ def prepare_packed_kernel(
     PACK: tl.constexpr = 8 // BITS
     BYTES: tl.constexpr = 128 // PACK
     GROUPS: tl.constexpr = K // 128
-    TILES_N: tl.constexpr = tl.cdiv(N, BN)
+    TILES_N: tl.constexpr = (N + BN - 1) // BN
     for pid in range(tl.program_id(0), TASKS, tl.num_programs(0)):
         pn = pid % TILES_N
         g = (pid // TILES_N) % GROUPS
@@ -1055,14 +1068,7 @@ def pack_kernel(
                 (local < count)[:, None] & (kk < K)[None, :],
                 other=0,
             )
-            if PK == K:
-                # The loaded tensor already zeroes invalid routes.
-                # All destinations fit a complete padded M tile.
-                buf = tle.dsa.to_buffer(x, space=tle.dsa.ascend.UB)
-                with tle.dsa.hint(inter_no_alias=True):
-                    tle.dsa.copy(buf, O + row[:, None] * K + kk[None, :], [BR, K])
-            else:
-                tl.store(O + row[:, None] * K + kk[None, :], x, (kk < K)[None, :])
+            tl.store(O + row[:, None] * K + kk[None, :], x, (kk < K)[None, :])
 
 
 def pack_hidden_states(x, r, c, off, e, out, bm, t, br=4):
@@ -1154,11 +1160,10 @@ def scatter_token_rows(
     kk = tl.arange(0, K)
     for token in range(tl.program_id(0), M, tl.num_programs(0)):
         x = tl.load(X + token * K + kk)
-        buf = tle.dsa.to_buffer(x, space=tle.dsa.ascend.UB)
         for rank in range(T):
             row = tl.load(Inv + token * T + rank)
             with tle.dsa.hint(inter_no_alias=True):
-                tle.dsa.copy(buf, PackedX + row * K + kk, [K])
+                tl.store(PackedX + row * K + kk, x)
 
 
 @triton.jit
@@ -1166,9 +1171,7 @@ def zero_expert_padding(
     Counts, Offsets, PackedX, E: tl.constexpr, BM: tl.constexpr, K: tl.constexpr
 ):
     kk = tl.arange(0, K)
-    zeros = tle.dsa.to_buffer(
-        tl.full((K,), 0, PackedX.dtype.element_ty), space=tle.dsa.ascend.UB
-    )
+    zeros = tl.full((K,), 0, PackedX.dtype.element_ty)
     PAD_ROWS: tl.constexpr = 16
     if BM >= 32:
         zero_rows = tl.full((PAD_ROWS, K), 0, PackedX.dtype.element_ty)
@@ -1193,7 +1196,7 @@ def zero_expert_padding(
             tail_begin = first_pad
         for row in range(tail_begin, end):
             with tle.dsa.hint(inter_no_alias=True):
-                tle.dsa.copy(zeros, PackedX + row * K + kk, [K])
+                tl.store(PackedX + row * K + kk, zeros)
 
 
 @triton.jit
@@ -1370,6 +1373,8 @@ def segmented_expert_moe(x, w1, w2, s1, s2, probabilities, ids, out, cores):
 
 def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
     """Return routed SwiGLU MoE with symmetric group128 weights."""
+    from flaggems_vllm.ops.fused_marlin_moe import marlin_scale_shapes
+
     if x.dtype not in (torch.bfloat16, torch.float16) or x.device.type != "npu":
         raise NotImplementedError(
             "The Ascend implementation supports BF16 and FP16 activations"
@@ -1405,8 +1410,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
     if w1.dtype != torch.uint8 or w2.dtype != torch.uint8:
         raise NotImplementedError("Weights must contain uint8 quantization codes")
     if (
-        s1.shape != (e, 2 * n, k // GROUP_SIZE)
-        or s2.shape != (e, k, n // GROUP_SIZE)
+        (s1.shape, s2.shape) != marlin_scale_shapes(e, k, n, GROUP_SIZE)
         or s1.dtype != x.dtype
         or (s2.dtype != x.dtype)
     ):
@@ -1434,7 +1438,13 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
     w1, s1 = prepare_weights(w1, s1, bits)
     w2, s2 = prepare_weights(w2, s2, bits)
 
+    portable_int8 = (
+        bits == 8 and x.dtype == torch.float16 and not supports_cann91_pipeline()
+    )
     small_routes = 16 if n >= 2048 else 64
+    if portable_int8:
+        # Use standard Triton for FP16 INT8 on compilers without the CANN 9.1 pipeline.
+        small_routes = 0
     if n > 4096:
         small_routes = min(small_routes, max(e - 1, 1))
     cores, vector_cores = get_device_core_counts(x.device)
@@ -1445,7 +1455,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
         r = batch * t
         if r > small_routes:
             bm, use_small_m, padded = grouped_route_geometry(
-                batch, t, e, k, n, bits, x.dtype
+                batch, t, e, k, n, bits, x.dtype, portable_int8
             )
             # Use a single chunk for small batches to avoid the prefix-sum kernel;
             # spread larger batches across vector cores.
@@ -1509,11 +1519,11 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                     and e >= cores
                     and k % 1024 == 0
                     and n % 1024 == 0
-                ):
-                    if segmented_expert_moe(
+                    and segmented_expert_moe(
                         x, w1, w2, s1, s2, topk_weights, topk_ids, out, cores
-                    ):
-                        return out
+                    )
+                ):
+                    return out
                 if batch == 1:
                     raise NotImplementedError(
                         "One token exceeds the Ascend MoE workspace or indexing limit"
@@ -1552,13 +1562,14 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                 need_routes,
                 panel,
                 fuse_up,
+                portable_int8,
             )
         del ids
         start = end
     return out
 
 
-def grouped_route_geometry(m, t, e, k, n, bits, dtype):
+def grouped_route_geometry(m, t, e, k, n, bits, dtype, portable_int8=False):
     r = m * t
     bm = (
         128
@@ -1613,6 +1624,8 @@ def grouped_route_geometry(m, t, e, k, n, bits, dtype):
         # This also avoids scattering a padded activation matrix to GM.
         use_small_m = True
         bm = 4 if r <= e else 8
+    if portable_int8:
+        bm, use_small_m = 32, False
     padded = triton.cdiv(r + min(e, r) * (bm - 1), bm) * bm
     return bm, use_small_m, padded
 
@@ -1634,6 +1647,7 @@ def grouped_route_moe(
     need_routes,
     panel,
     fuse_up,
+    portable_int8=False,
 ):
     m, k = x.shape
     e, _, n2, _ = w1.shape
@@ -1680,7 +1694,18 @@ def grouped_route_moe(
             topk=t,
         )
     elif not panel and bits == 8 and k == 4096 and bm in (32, 64):
-        grouped_quantized_gemm(packed_x, w1, s1, experts, h, bm, bits, counts, offsets)
+        grouped_quantized_gemm(
+            packed_x,
+            w1,
+            s1,
+            experts,
+            h,
+            bm,
+            bits,
+            counts,
+            offsets,
+            portable_int8=portable_int8,
+        )
     elif panel or (bits == 8 and k == 4096 and n == 256 and bm == 128):
         grouped_quantized_gemm(
             packed_x,
@@ -1705,7 +1730,17 @@ def grouped_route_moe(
             ),
         )
     else:
-        grouped_quantized_gemm(packed_x, w1, s1, experts, h, bm, bits, offsets=offsets)
+        grouped_quantized_gemm(
+            packed_x,
+            w1,
+            s1,
+            experts,
+            h,
+            bm,
+            bits,
+            offsets=offsets,
+            portable_int8=portable_int8,
+        )
     del routes
     if fuse_up:
         a = h
@@ -1736,6 +1771,7 @@ def grouped_route_moe(
         counts=counts if panel else None,
         offsets=offsets,
         expert_panel=panel,
+        portable_int8=portable_int8,
     )
     del a
     combine_expert_outputs(z, topk_weights, out, inv)

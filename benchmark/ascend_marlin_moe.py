@@ -24,7 +24,12 @@ from vllm_ascend.quantization.quant_type import QuantType
 
 import flaggems_vllm
 
-if hasattr(moe_mlp, "apply_moe_mlp"):
+try:
+    from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
+except ImportError:
+    apply_moe_mlp = None
+
+if apply_moe_mlp is not None:
     from vllm_ascend.ops.fused_moe.dataclass.fused_experts import (
         build_fused_experts_input,
     )
@@ -84,7 +89,7 @@ def native_moe(x, w1, w2, probabilities, ids, s1=None, s2=None, z1=None, z2=None
     kwargs = {}
     if s1 is not None:
         kwargs.update(w1_scale=s1, w2_scale=s2, w1_offset=z1, w2_offset=z2)
-    if hasattr(moe_mlp, "apply_moe_mlp"):
+    if apply_moe_mlp is not None:
         kwargs["layer"] = SimpleNamespace(
             w13_weight=w1,
             w2_weight=w2,
@@ -112,8 +117,8 @@ def native_moe(x, w1, w2, probabilities, ids, s1=None, s2=None, z1=None, z2=None
     mlp = build_mlp_compute_input(
         fused_experts_input=inputs, token_dispatch_output=routed, use_fusion_ops=False
     )
-    if hasattr(moe_mlp, "apply_moe_mlp"):
-        projected, _ = moe_mlp.apply_moe_mlp(mlp, quant_method(quant_type))
+    if apply_moe_mlp is not None:
+        projected, _ = apply_moe_mlp(mlp, quant_method(quant_type))
     else:
         projected = moe_mlp.unified_apply_mlp(mlp_compute_input=mlp)
     return routing.token_combine(projected, routed.combine_metadata)

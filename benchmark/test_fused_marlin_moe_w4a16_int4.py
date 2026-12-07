@@ -58,7 +58,13 @@ from . import base
 
 
 def is_supported_device():
-    if flaggems_vllm.vendor_name in ("hygon", "mthreads", "ascend"):
+    if flaggems_vllm.vendor_name == "ascend":
+        from flaggems_vllm.ops.fused_marlin_moe import (
+            fused_marlin_moe as generic_marlin,
+        )
+
+        return flaggems_vllm.fused_marlin_moe is not generic_marlin
+    if flaggems_vllm.vendor_name in ("hygon", "mthreads"):
         return True
     if flaggems_vllm.device != "cuda":
         return False
@@ -244,7 +250,7 @@ def _make_hygon_weights(num_experts, hidden_size, intermediate_size, dtype):
 
 def _hygon_verify(op_name, config, inputs):
     """Check both implementations against the fp32 reference before timing."""
-    (hidden_states, _, _, _, _, w1_bf16, w2_bf16, _, _, topk_weights, topk_ids) = inputs
+    hidden_states, _, _, _, _, w1_bf16, w2_bf16, _, _, topk_weights, topk_ids = inputs
     expected = _hygon_reference(hidden_states, w1_bf16, w2_bf16, topk_weights, topk_ids)
     checks = (
         ("flaggems", _gems_call(*inputs)),

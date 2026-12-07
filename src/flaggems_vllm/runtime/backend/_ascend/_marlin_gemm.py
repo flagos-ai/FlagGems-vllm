@@ -25,9 +25,19 @@ try:
 except (AttributeError, ImportError):
     tle_raw = None
 
+try:
+    from triton.experimental.tle import is_tle_supported
+except (ImportError, AttributeError, RuntimeError):
+    is_tle_supported = None
+
+try:
+    from triton.experimental.tle.language.raw import call as raw_call
+except (ImportError, AttributeError, RuntimeError):
+    raw_call = None
+
 tle = tle_api
 USE_TLE_RAW_CALL = tl.constexpr(
-    hasattr(tle_raw, "call") and "out" in inspect.signature(tle_raw.call).parameters
+    raw_call is not None and "out" in inspect.signature(raw_call).parameters
 )
 
 # Stagger wide FP16 workspaces by one 4 KiB page per Cube/Vector pair.
@@ -44,7 +54,6 @@ TLE_COMMON_FEATURES = (
     "dsa.extract_slice",
     "dsa.hint",
     "dsa.subview",
-    "dsa.to_buffer",
     "dsa.to_tensor",
 )
 
@@ -56,7 +65,7 @@ def check_tle_support(bits: int) -> None:
     features = TLE_COMMON_FEATURES
     if bits == 4:
         features += ("raw.call" if USE_TLE_RAW_CALL.value else "dsa.ascend.raw",)
-    if hasattr(tle_api, "is_tle_supported") and not tle_api.is_tle_supported(features):
+    if is_tle_supported is not None and not is_tle_supported(features):
         raise NotImplementedError(
             f"Ascend Marlin MoE requires TLE primitives {features}"
         )
@@ -1454,11 +1463,10 @@ def expert_panel_kernel(
                 cube_count = tl.load(Counts + cube_expert)
                 if cube_count > 0:
                     cube_begin = tl.load(Offsets + cube_expert)
-                    if FULL_PANEL:
-                        if cube_iteration % 2 == 0:
-                            sync_ring_wait("vector", "cube", 2)
-                        else:
-                            sync_ring_wait("vector", "cube", 4)
+                    if FULL_PANEL and cube_iteration % 2 == 0:
+                        sync_ring_wait("vector", "cube", 2)
+                    elif FULL_PANEL:
+                        sync_ring_wait("vector", "cube", 4)
                     cube_stage = (pid * STAGES + cube_iteration % STAGES) * BN * K
                     project_panel_rows(
                         A,
@@ -1667,6 +1675,43 @@ def project_expert_matrix(
                 )
 
 
+@triton.jit
+def int8_grouped_projection(
+    A,
+    Q,
+    S,
+    Experts,
+    Out,
+    tiles,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    for job in range(tl.program_id(0), tiles, tl.num_programs(0)):
+        tile = job // (N // BN)
+        expert = tl.load(Experts + tile)
+        if expert >= 0:
+            rows = tile * BM + tl.arange(0, BM)
+            cols = (job % (N // BN)) * BN + tl.arange(0, BN)
+            ks = tl.arange(0, 128)
+            acc = tl.full((BM, BN), 0, tl.float32)
+            for group in range(K // 128):
+                a = tl.load(
+                    A + rows[:, None].to(tl.int64) * K + group * 128 + ks[None, :]
+                )
+                weight_rows = (expert.to(tl.int64) * (K // 128) + group) * N + cols
+                codes = tl.load(Q + weight_rows[:, None] * 128 + ks[None, :]).to(
+                    tl.int8, bitcast=True
+                )
+                scale = tl.load(S + weight_rows)
+                weight = codes.to(tl.float16) * scale[:, None]
+                acc = tl.dot(a, tl.trans(weight), acc=acc)
+            tl.store(
+                Out + rows[:, None].to(tl.int64) * N + cols[None, :], acc.to(tl.float16)
+            )
+
+
 def grouped_quantized_gemm(
     a,
     w,
@@ -1683,9 +1728,18 @@ def grouped_quantized_gemm(
     topk=1,
     fuse_swiglu=False,
     wide_input=False,
+    portable_int8=False,
 ):
     n, k = out.shape[1], a.shape[1]
     cores = get_device_core_counts(a.device)[0]
+    if portable_int8:
+        # CANN allocates scratch per program. Iterate tiles on the physical cores
+        # so large prefills cannot request scratch for the whole logical grid.
+        tiles = (out.shape[0] // bm) * (n // 64)
+        int8_grouped_projection[(min(tiles, cores),)](
+            a, w, s, experts, out, tiles, n, k, bm, 64, num_warps=1
+        )
+        return
     # Each group128 weight tile is read once per projected row block.
     weight_offset = (
         weight_cache_offset(a.device.index)
