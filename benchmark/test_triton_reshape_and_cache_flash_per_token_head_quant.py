@@ -10,7 +10,6 @@ import pytest
 
 import flaggems_vllm
 from baseline import triton_reshape_and_cache_flash_per_token_head_quant as workload
-from benchmark._reset_baseline import matches_chip, valid_measurement
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import base, conftest, consts
@@ -66,48 +65,61 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
                     dict.fromkeys(miss["reason"] for miss in misses)
                 )
 
-    def _offline_row(self):
-        case = workload.key_shape(self._binding)
-        entry = self.offline.get(self.op_name, {})
-        source = entry.get("shapes", {}).get(case, {}).get(str(self._dtype))
-        if not source or not valid_measurement(
-            entry, self.op_name, source, required=()
+    def _select_offline(self, key, dtype, config, info):
+        data = self.offline
+        if not data or "speedup" not in self.to_bench_metrics:
+            return None
+        row, reason = consts.lookup_base_record_ex(
+            data, self.op_name, dtype, {"baseline_key": key}
+        )
+        if not row:
+            return reason
+        # The NVIDIA wrapper binds KVQuantMode from the cache dtype.
+        abi = row.get("config", {}).get("native_abi")
+        if abi not in ("7-argument", "8-argument (KVQuantMode)"):
+            return "incompatible offline cache ABI"
+        config = {**config, "native_abi": abi}
+        if row.get("config") != config:
+            return "offline workload configuration mismatch"
+        if (
+            row.get("timing_protocol")
+            != "no-graph-device-event-reset-outside-5warmup-25sample-median"
         ):
-            return "no valid offline measurement for this cache layout and dtype"
-        config = workload.config(self._binding, self._dtype)
-        # The NVIDIA wrapper binds KVQuantMode from the cache dtype. The local
-        # vLLM signature can differ or be absent while the tensor contract matches.
-        abi = source["config"]["native_abi"]
-        if abi not in ("7-argument", "8-argument (KVQuantMode)") or source[
-            "config"
-        ] != {**config, "native_abi": abi}:
-            return "incompatible offline cache ABI or configuration"
-        factors = self.offline["_scaling_factors"]
-        gpu = self.offline["_environment"]["hardware"]["gpu"]["name"]
-        if not matches_chip(factors["reference_chip"], gpu):
-            return "offline measurement and scaling reference differ"
-        targets = [
-            chip
-            for chip in factors["chips"]
-            if chip["vendor"] == flaggems_vllm.vendor_name
-            and matches_chip(chip["chip"], consts._SELF_CHIP)
-        ]
-        if len(targets) != 1:
-            return "no unique scaling entry for this device"
+            return "offline timing protocol mismatch"
+        # Public collector rows may omit the local native qualification fields.
+        for field in (
+            "status",
+            "native_status",
+            "accuracy",
+            "native_accuracy",
+            "native_timing",
+        ):
+            if field in row and str(row[field]).lower() not in ("pass", "passed", "ok"):
+                return row.get("reason") or f"invalid offline {field}"
+        ms = row.get("latency_ms")
+        if (
+            row.get("error_msg")
+            or row.get("unsupported_reason")
+            or type(ms) not in (float, int)
+            or not math.isfinite(ms)
+            or ms <= 0
+        ):
+            return "invalid offline measurement"
+        # Benchmark.run otherwise reports an unscaled ratio for a missing factor.
         factor = consts.lookup_scaling_factor(
-            self.offline,
+            data,
             flaggems_vllm.vendor_name,
-            source["bottle_neck_unit"],
-            self._dtype,
+            row.get("bottle_neck_unit"),
+            self.scaling_dtype or dtype,
         )
         if not factor or not math.isfinite(factor) or factor <= 0:
-            return "no positive scaling factor for this device"
-        self._row.update(
+            return "missing device scaling factor"
+        info.update(
+            base_latency_ms=ms,
             base_scaling_factor=factor,
-            base_latency_ms=source["latency_ms"],
-            base_reference_chip=gpu,
+            base_bottleneck=row.get("bottle_neck_unit"),
         )
-        conftest.Config.base_data = self.offline
+        conftest.Config.base_data = data
         return None
 
     def record_shapes(self, *args, **kwargs):
@@ -188,7 +200,12 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
                 and "speedup" in self.to_bench_metrics
             ):
                 try:
-                    self._row["offline_reason"] = self._offline_row()
+                    self._row["offline_reason"] = self._select_offline(
+                        workload.key_shape(self._binding),
+                        self._dtype,
+                        workload.config(self._binding, self._dtype),
+                        self._row,
+                    )
                 except (AttributeError, KeyError, TypeError, ValueError) as exc:
                     self._row["offline_reason"] = f"invalid offline metadata: {exc}"
             return self._measure(op, args, kwargs)
