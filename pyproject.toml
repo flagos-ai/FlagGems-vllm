@@ -86,7 +86,6 @@ hygon = [
 ]
 
 mthreads = [
-    "mate @ https://dl.mthreads.com/repo/repository/pypi/mate/0.2.8.post2/mate-0.2.8.post2-py3-none-any.whl",
     "torchada==0.1.115",
     # tvm_ffi imports ml_dtypes from its Cython init without declaring it, and
     # ml_dtypes 0.7 is built against the NumPy 2 C-API: 0.6 is the newest build
