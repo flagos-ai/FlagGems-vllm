@@ -686,11 +686,9 @@ def test_metax_align_allocating(tokens, block_size, dtype, clustered):
         dtype=dtype,
         device=flaggems_vllm.device,
     )
-    result = flaggems_vllm.moe_align_block_size_no_tle(ids, block_size, 256)
+    result = flaggems_vllm.moe_align_block_size(ids, block_size, 256)
     _check_metax_alignment(ids, block_size, result)
     capacity = tokens * 6 + 256 * (block_size - 1)
-    if tokens * 6 < 256:
-        capacity = min(capacity, tokens * 6 * block_size)
     assert result[0].numel() == capacity
 
 
@@ -708,9 +706,7 @@ def test_metax_align_generic_contract(experts, pad, use_map):
         if use_map
         else None
     )
-    result = flaggems_vllm.moe_align_block_size_no_tle(
-        ids, 16, experts, expert_map, pad
-    )
+    result = flaggems_vllm.moe_align_block_size(ids, 16, experts, expert_map, pad)
     _check_metax_alignment(
         ids, 16, result, experts, None if expert_map is None else expert_map.cpu()
     )
@@ -723,7 +719,7 @@ def test_metax_align_graph_replay(tokens):
     ids = torch.randint(
         0, 256, (tokens, 6), dtype=torch.int32, device=flaggems_vllm.device
     )
-    fn = flaggems_vllm.moe_align_block_size_no_tle
+    fn = flaggems_vllm.moe_align_block_size
     assert fn.__module__.endswith("_metax.ops.moe_align_block_size")
     fn(ids, 64, 256)
     torch.cuda.synchronize()
@@ -748,5 +744,22 @@ def test_metax_align_route_threshold(num_routes):
     ids = torch.randint(
         0, 256, (num_routes, 1), dtype=torch.int32, device=flaggems_vllm.device
     )
-    result = flaggems_vllm.moe_align_block_size_no_tle(ids, 16, 256)
+    result = flaggems_vllm.moe_align_block_size(ids, 16, 256)
     _check_metax_alignment(ids, 16, result)
+
+
+@pytest.mark.moe_align_block_size
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX fast path")
+@pytest.mark.parametrize("experts", [24, 256])
+def test_metax_fused_moe_compact_alignment(experts):
+    from flaggems_vllm.runtime.backend._metax.ops.fused_moe import moe_align_block_size
+
+    assert moe_align_block_size is flaggems_vllm.moe_align_block_size
+    ids = torch.tensor([[2, 0, 2, 1]], device=flaggems_vllm.device)
+    result = moe_align_block_size(ids, 16, experts, compact=True)
+    assert result[0].numel() == ids.numel() * 16
+    _check_metax_alignment(ids, 16, result, experts)
+    regular = moe_align_block_size(ids, 16, experts, pad_sorted_ids=True)
+    capacity = ids.numel() + experts * 15
+    assert regular[0].numel() == ((capacity + 15) // 16) * 16
+    _check_metax_alignment(ids, 16, regular, experts)

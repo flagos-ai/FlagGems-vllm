@@ -65,7 +65,7 @@ from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._metax.ops.moe_align_block_size import (
-    moe_align_block_size_no_tle,
+    moe_align_block_size,
 )
 from flaggems_vllm.runtime.backend._metax.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._metax.ops.moe_unpermute import moe_unpermute
@@ -114,7 +114,7 @@ __all__ = [
     "int8_einsum",
     "mamba_mixer",
     "mhc_pre_broadcast",
-    "moe_align_block_size_no_tle",
+    "moe_align_block_size",
     "moe_permute",
     "moe_unpermute",
     "outplace_fused_experts",

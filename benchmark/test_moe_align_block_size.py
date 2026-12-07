@@ -14,6 +14,8 @@
 
 """Full allocating API: MetaX fast path versus the generic FGV non-TLE path."""
 
+from functools import partial
+
 import pytest
 import torch
 
@@ -29,7 +31,7 @@ class MoeAlignAllocatingBenchmark(base.Benchmark):
             "moe_align_block_size",
             moe_align_block_size_no_tle,
             [torch.int32],
-            gems_op=flaggems_vllm.moe_align_block_size_no_tle,
+            gems_op=partial(flaggems_vllm.moe_align_block_size, compact=True),
         )
 
     def set_shapes(self, shape_file_path=None):

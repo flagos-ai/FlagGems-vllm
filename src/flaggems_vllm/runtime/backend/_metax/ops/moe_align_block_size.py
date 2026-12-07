@@ -19,9 +19,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.moe_align_block_size import (
-    moe_align_block_size_no_tle as _generic_align,
-)
-from flaggems_vllm.ops.moe_align_block_size import (
+    _moe_align_block_size_triton_4stage,
     moe_align_block_size_stage2_vec,
     moe_align_block_size_stage3,
     moe_align_block_size_stage4,
@@ -117,40 +115,34 @@ def _stage1_with_init(
     tl.atomic_add(Counts + (pid + 1) * E + ids, 1, mask=offsets < N)
 
 
-def moe_align_block_size_no_tle(
+def moe_align_block_size(
     topk_ids,
     block_size,
     num_experts,
     expert_map=None,
     pad_sorted_ids=False,
-    workspace=None,
+    *,
+    compact=False,
 ):
-    """Align valid contiguous routes; retain the generic path outside E=256.
-
-    Fixed four-warp launches are MetaX-only and bounded by the C550 shared-memory
-    budget. No process-wide compiler hooks or compiled-kernel cache are needed.
-    Caller-owned workspaces and expert maps keep the generic contract/path.
-    """
-    if (
-        num_experts != 256
-        or expert_map is not None
-        or workspace is not None
-        or not topk_ids.is_contiguous()
-    ):
-        return _generic_align(
-            topk_ids, block_size, num_experts, expert_map, pad_sorted_ids, workspace
-        )
+    """Align routes without TLE. The fused MoE caller uses compact small-batch buffers."""
     n = topk_ids.numel()
     capacity = n + num_experts * (block_size - 1)
     if pad_sorted_ids:
         capacity = triton.cdiv(capacity, block_size) * block_size
-    if n < num_experts:
+    if compact and n < num_experts:
         capacity = min(capacity, n * block_size)
     sorted_ids = torch.empty(capacity, dtype=torch.int32, device=topk_ids.device)
     expert_ids = torch.empty(
         triton.cdiv(capacity, block_size), dtype=torch.int32, device=topk_ids.device
     )
     total = torch.empty(1, dtype=torch.int32, device=topk_ids.device)
+    if num_experts != 256 or expert_map is not None or not topk_ids.is_contiguous():
+        _moe_align_block_size_triton_4stage(
+            topk_ids, num_experts, block_size, sorted_ids, expert_ids, total
+        )
+        if expert_map is not None:
+            expert_ids = expert_map[expert_ids]
+        return sorted_ids, expert_ids, total
     if n <= 512:
         counts = torch.empty(num_experts, dtype=torch.int32, device=topk_ids.device)
         r = triton.next_power_of_2(max(n, 1))
