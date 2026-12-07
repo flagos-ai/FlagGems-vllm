@@ -84,6 +84,7 @@ from flaggems_vllm.ops.DSA.bin_topk import bucket_sort_topk
 from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
     chunk_kda,
+    chunk_kda_fwd,
     chunk_kda_scaled_dot_kkt_fwd,
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
@@ -92,6 +93,7 @@ from flaggems_vllm.ops.FLA import (
     fused_recurrent_gated_delta_rule_fwd,
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_kda_fwd,
+    fused_recurrent_kda_packed_decode,
     fused_sigmoid_gating_delta_rule_update,
 )
 from flaggems_vllm.ops.dsv41_o_proj import dsv41_o_proj
@@ -371,6 +373,7 @@ __all__ = [
     "chunk_gated_delta_rule",
     "chunk_gated_delta_rule_fwd",
     "chunk_kda",
+    "chunk_kda_fwd",
     "chunk_kda_fwd_h",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_scaled_dot_kkt_fwd",
@@ -445,6 +448,7 @@ __all__ = [
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",

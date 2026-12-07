@@ -18,6 +18,9 @@ import flag_gems
 from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
+from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_packed_decode import (
+    fused_recurrent_kda_packed_decode,
+)
 from flaggems_vllm.runtime.backend._thead.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
@@ -102,6 +105,7 @@ __all__ = [
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16_int8",
     "gemma_rms_norm",

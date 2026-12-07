@@ -2693,6 +2693,43 @@ fused_norm_rope:
     num_warps: 8
     num_stages: 1
 
+# Offline-selected launch policies for fused_recurrent_kda_packed_decode (no online state replay).
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_mid_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
 # Fixed tile for the sparse compatibility path. Autotuning atomic updates would
 # require reinitializing the output between candidates.
 kda_sparse_projection:
