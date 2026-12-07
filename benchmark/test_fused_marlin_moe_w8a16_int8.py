@@ -23,8 +23,11 @@ try:
     )
     from vllm.scalar_type import scalar_types
 
-    from .marlin_reference import fused_marlin_moe as vllm_fused_marlin_moe
-    from .marlin_reference import nvidia_marlin_inputs, repack_gptq_experts
+    from .test_fused_marlin_moe_w4a16_int4 import (
+        nvidia_marlin_inputs,
+        repack_gptq_experts,
+        vllm_fused_marlin_moe,
+    )
 
     VLLM_QUANT_TYPE_INT8 = scalar_types.uint8b128
     HAS_VLLM_FUSED_MARLIN_MOE = True

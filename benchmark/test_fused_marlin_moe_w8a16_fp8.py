@@ -25,8 +25,11 @@ try:
     )
     from vllm.scalar_type import scalar_types
 
-    from .marlin_reference import fused_marlin_moe as vllm_fused_marlin_moe
-    from .marlin_reference import nvidia_marlin_inputs, repack
+    from .test_fused_marlin_moe_w4a16_int4 import (
+        nvidia_marlin_inputs,
+        repack,
+        vllm_fused_marlin_moe,
+    )
 
     VLLM_QUANT_TYPE_FP8 = scalar_types.float8_e4m3fn
     HAS_VLLM_FUSED_MARLIN_MOE = True
