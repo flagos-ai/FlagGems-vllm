@@ -26,6 +26,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime import backend
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 if has_triton_tle(3, 6, 0):
@@ -1249,6 +1250,42 @@ def _sparse_decode_dispatch(
     skv = kv.shape[0] * page_block_size
 
     if head_dim_k == 512:
+        try:
+            model1 = backend.ops_module.model1_decode_backend
+        except AttributeError:
+            model1 = None
+        if (
+            model1 is not None
+            and batch_size > 0
+            and (attn_sink is None or attn_sink.is_contiguous())
+            and model1.can_use(
+                q,
+                kv,
+                indices,
+                out,
+                lse,
+                extra_kv,
+                extra_indices,
+                topk_length,
+                extra_topk_length,
+            )
+        ):
+            model1.sparse_decode(
+                q,
+                kv,
+                indices,
+                attn_sink=attn_sink,
+                topk_length=topk_length,
+                extra_kv=extra_kv,
+                extra_indices=extra_indices,
+                extra_topk_length=extra_topk_length,
+                out=out,
+                lse=lse,
+                sm_scale=softmax_scale,
+                sched_meta=sched_meta,
+            )
+            return
+
         # Warp-specialized MODEL1 fast path (FlagTree TLE, sm90). Falls back
         # to the portable kernel below when the layout is unsupported.
         if HAS_TLE_MODEL1 and can_use_model1_tle(

@@ -57,7 +57,7 @@ _CORE = Path(__file__).with_suffix(".cu")
 _CORE_SIGNATURE = (tl.int64, tl.int64, tl.int64, tl.int32, tl.int64, tl.int64, tl.int32,
                    tl.int64, tl.int32, tl.int64, tl.int32, tl.int64, tl.int64, tl.int32,
                    tl.int64, tl.int64, tl.int64, tl.int64, tl.int64, tl.int64, tl.float32,
-                   tl.int32, tl.int32)  # fmt: skip
+                   tl.int32, tl.int64, tl.int64, tl.int32)  # fmt: skip
 
 
 @functools.cache
@@ -209,6 +209,8 @@ def _attention(
     sink,
     scale_log2,
     batch,
+    main_capacity,
+    extra_capacity,
 ):
     """One partition per program of 512 threads. Arguments are cast because
     Triton specializes 0 and 1 into constants, while the core has one fixed
@@ -236,6 +238,8 @@ def _attention(
         tl.cast(sink, tl.int64),
         tl.cast(scale_log2, tl.float32),
         tl.cast(batch, tl.int32),
+        tl.cast(main_capacity, tl.int64),
+        tl.cast(extra_capacity, tl.int64),
         tl.program_id(0),
     )
 
@@ -376,6 +380,11 @@ def _cache_supported(cache):
     page = cache.shape[1]
     return (
         cache.ndim == 4
+        and cache.shape[0] > 0
+        and page > 0
+        and cache.stride(-1) == 1
+        and cache.data_ptr() % 8 == 0
+        and cache.stride(0) % 8 == 0
         and cache.shape[2] == 1
         and cache.shape[3] == 584
         and page & (page - 1) == 0
@@ -394,7 +403,7 @@ def _indices_supported(indices):
     )
 
 
-def can_use_model1_metax(
+def can_use(
     q,
     kv,
     indices,
@@ -415,6 +424,8 @@ def can_use_model1_metax(
         or not q.is_contiguous()
     ):
         return False
+    if q.data_ptr() % 16 or (out is not None and out.data_ptr() % 16):
+        return False
     if not _indices_supported(indices) or topk_length is None:
         return False
     if not _cache_supported(kv):
@@ -427,6 +438,7 @@ def can_use_model1_metax(
         return False
     if extra_kv is not None and (
         not _indices_supported(extra_indices)
+        or extra_indices.shape[-1] == 0
         or extra_topk_length is None
         or not _cache_supported(extra_kv)
     ):
@@ -434,7 +446,7 @@ def can_use_model1_metax(
     return True
 
 
-def sparse_decode_model1_metax(
+def sparse_decode(
     q,
     kv,
     indices,
@@ -508,6 +520,8 @@ def sparse_decode_model1_metax(
         attn_sink.data_ptr() if attn_sink is not None else 0,
         sm_scale * LOG2E,
         batch,
+        kv.shape[0] * kv.shape[1],
+        extra_cache.shape[0] * extra_cache.shape[1],
         num_warps=8,
         num_stages=1,
         extern_libs={"mla_model1": _core_library()},

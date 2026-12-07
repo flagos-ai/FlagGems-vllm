@@ -25,6 +25,9 @@ from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_packed_decode 
 from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from flaggems_vllm.runtime.backend._metax.ops import (
+    flash_mla_with_kvcache_model1 as model1_decode_backend,
+)
 from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -117,6 +120,7 @@ __all__ = [
     "int8_einsum",
     "mamba_mixer",
     "mhc_pre_broadcast",
+    "model1_decode_backend",
     "moe_permute",
     "moe_unpermute",
     "outplace_fused_experts",

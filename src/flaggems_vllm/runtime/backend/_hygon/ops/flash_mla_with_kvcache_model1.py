@@ -31,6 +31,7 @@ accumulator therefore stay in registers, nothing is carried across the tile
 loop, and register pressure is what sets the tile width and the partition
 count (see _tile_width and _partition_count).
 """
+
 import torch
 import triton
 import triton.language as tl
@@ -268,6 +269,8 @@ def _attention(
     sink,
     scale_log2,
     batch,
+    main_capacity,
+    extra_capacity,
     TOPK: tl.constexpr,
     PAGE_SHIFT: tl.constexpr,
     HAS_EXTRA: tl.constexpr,
@@ -317,6 +320,7 @@ def _attention(
                 EXTRA_TOPK,
                 BLOCK_N,
             )
+            valid &= token < tl.where(t < main_tiles, main_capacity, extra_capacity)
             raw, rope, scales = _tile_bytes(
                 t,
                 token,
@@ -466,19 +470,14 @@ def _partition_count(batch, tiles, has_extra):
     return queue
 
 
-def _is_hygon_device():
-    try:
-        from flaggems_vllm import runtime
-
-        return runtime.device.vendor_name == "hygon"
-    except Exception:
-        return False
-
-
 def _cache_supported(cache):
     page = cache.shape[1]
     return (
         cache.ndim == 4
+        and page > 0
+        and cache.stride(-1) == 1
+        and cache.data_ptr() % 8 == 0
+        and cache.stride(0) % 8 == 0
         and cache.shape[2] == 1
         and cache.shape[3] == 584
         and page & (page - 1) == 0
@@ -487,7 +486,7 @@ def _cache_supported(cache):
     )
 
 
-def can_use_model1_hygon(
+def can_use(
     q,
     kv,
     indices,
@@ -499,8 +498,6 @@ def can_use_model1_hygon(
     extra_topk_length=None,
 ):
     """Whether this path can serve the call; callers fall back if not."""
-    if not _is_hygon_device():
-        return False
     if (
         q.dtype != torch.bfloat16
         or q.ndim != 4
@@ -529,7 +526,7 @@ def can_use_model1_hygon(
     return True
 
 
-def sparse_decode_model1_hygon(
+def sparse_decode(
     q,
     kv,
     indices,
@@ -610,6 +607,8 @@ def sparse_decode_model1_hygon(
         sink,
         sm_scale * LOG2E,
         batch,
+        kv.shape[0] * kv.shape[1],
+        extra_cache.shape[0] * extra_cache.shape[1],
         topk,
         kv.shape[1].bit_length() - 1,
         has_extra,

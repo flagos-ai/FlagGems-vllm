@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from . import conftest as cfg
+from .accuracy_utils import gems_assert_close, gems_assert_equal
 
 # CUDA reference
 try:
@@ -184,13 +185,11 @@ def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
     )
 
 
-pytestmark = [
-    pytest.mark.flash_mla_with_kvcache,
-    pytest.mark.skipif(
-        not (VLLM_AVAILABLE and CUDA_AVAILABLE),
-        reason="vLLM FlashMLA and CUDA are required",
-    ),
-]
+pytestmark = pytest.mark.flash_mla_with_kvcache
+requires_cuda_reference = pytest.mark.skipif(
+    not (VLLM_AVAILABLE and CUDA_AVAILABLE),
+    reason="vLLM FlashMLA and CUDA are required",
+)
 
 
 # Twenty shapes per layout, taken from decode traces: GLM-5.2 runs V32 with 64
@@ -253,6 +252,7 @@ if cfg.QUICK_MODE:
 @pytest.mark.flash_mla_with_kvcache
 @pytest.mark.parametrize("scale_fmt", [None, "ue8m0"])
 @pytest.mark.parametrize("batch,h_q,topk,page_block_size,num_pages", V32_SHAPES)
+@requires_cuda_reference
 def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, scale_fmt):
     """V32 sparse decode uses 656-byte FP8 cache and no dynamic topk.
 
@@ -313,6 +313,7 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
 @pytest.mark.parametrize(
     "batch,h_q,topk,extra_topk,extra_page_block_size", MODEL1_SHAPES
 )
+@requires_cuda_reference
 def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_size):
     """MODEL1: 584-byte cache, dynamic topk_length, attn_sink, out, extra cache."""
     print("\n=== test_sparse_decode_model1 ===")
@@ -388,6 +389,41 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
     check_close(triton_lse, cuda_lse, "lse", cos_threshold=0.98)
 
 
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("mthreads", "hygon", "metax"),
+    reason="covers the MODEL1 vendor decoders",
+)
+def test_model1_main_and_extra_cache_capacity():
+    device = flaggems_vllm.device
+    q = torch.zeros((1, 1, 64, 512), dtype=torch.bfloat16, device=device)
+    # Reserve a spare page behind each view. Only the view's pages participate.
+    main = torch.zeros((2, 64, 1, 584), dtype=torch.uint8, device=device)[:1]
+    extra = torch.zeros((3, 64, 1, 584), dtype=torch.uint8, device=device)[:2]
+    indices = torch.full((1, 1, 64), -1, dtype=torch.int32, device=device)
+    extra_indices = torch.full_like(indices, -1)
+    indices[..., 0], indices[..., 1] = 0, 64
+    extra_indices[..., 0], extra_indices[..., 1] = 64, 128
+    length = torch.full((1,), 2, dtype=torch.int32, device=device)
+    out, lse = _run_triton(
+        q,
+        main,
+        None,
+        None,
+        512,
+        is_fp8_kvcache=True,
+        indices=indices,
+        topk_length=length,
+        extra_k_cache=extra,
+        extra_indices_in_kvcache=extra_indices,
+        extra_topk_length=length,
+    )
+    gems_assert_equal(out, torch.zeros_like(out))
+    gems_assert_close(
+        lse, torch.full_like(lse, math.log(2)), torch.float32, rtol=0, atol=2e-4
+    )
+
+
+@requires_cuda_reference
 def test_dense_decode_seq_q1():
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
     print("\n=== test_dense_decode_seq_q1 ===")
@@ -425,6 +461,7 @@ def test_dense_decode_seq_q1():
     check_close(triton_lse, cuda_lse, "lse")
 
 
+@requires_cuda_reference
 def test_error_v32_rejects_topk_length():
     q = torch.randn(1, 1, 64, 576, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = generate_v32_fp8_kv_cache(4, 64)
@@ -446,6 +483,7 @@ def test_error_v32_rejects_topk_length():
         )
 
 
+@requires_cuda_reference
 def test_error_model1_extra_cache_requires_extra_indices():
     q = torch.randn(1, 1, 64, 512, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = generate_model1_fp8_kv_cache(4, 64)
@@ -467,6 +505,7 @@ def test_error_model1_extra_cache_requires_extra_indices():
         )
 
 
+@requires_cuda_reference
 def test_error_dense_rejects_sparse_only_args():
     q = torch.randn(1, 1, 64, 576, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = torch.randn(4, 64, 1, 576, dtype=torch.bfloat16, device=DEVICE)
@@ -517,6 +556,7 @@ def _sched_meta(**overrides):
         ({"topk": 128}, "sched_meta.config.topk"),
     ],
 )
+@requires_cuda_reference
 def test_error_sched_meta_reuse_mismatch(overrides, message):
     q = torch.empty(1, 1, 64, 512, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = torch.empty(4, 64, 1, 584, dtype=torch.uint8, device=DEVICE)

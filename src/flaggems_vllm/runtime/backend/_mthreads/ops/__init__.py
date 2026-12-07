@@ -102,6 +102,26 @@ from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_matmul import (
 from flaggems_vllm.runtime.backend._mthreads.ops.watermark import (
     draft_watermarking_mask,
 )
+from flaggems_vllm.utils import triton_version_utils
+
+if triton_version_utils.has_triton_tle_attrs(
+    (
+        "gpu.BlockEncoding",
+        "gpu.SlicedEncoding",
+        "gpu.alloc_barrier",
+        "gpu.warp_specialize",
+        "gpu.wgmma",
+        "gpu.wgmma_wait",
+        "extract_tile",
+    ),
+    3,
+    6,
+):
+    from flaggems_vllm.runtime.backend._mthreads.ops import (
+        flash_mla_with_kvcache_model1 as model1_decode_backend,
+    )
+else:
+    model1_decode_backend = None
 
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
@@ -131,6 +151,7 @@ __all__ = [
     "ihc_pre",
     "inplace_fused_experts",
     "mhc_pre_broadcast",
+    "model1_decode_backend",
     "moe_permute",
     "moe_unpermute",
     "outplace_fused_experts",

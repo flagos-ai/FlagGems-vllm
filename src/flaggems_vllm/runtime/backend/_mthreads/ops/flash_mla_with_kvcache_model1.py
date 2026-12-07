@@ -1446,7 +1446,7 @@ def flash_mla_model1(
     ):
         raise ValueError("lse must be contiguous FP32 with batch * heads elements")
     # softmax_scale is the value before the change of base, matching the
-    # vLLM and FlagGems-vllm convention (`qk * (sm_scale * LOG2E)`); the log2(e)
+    # vLLM and FlagGems-vllm convention (qk * (sm_scale * LOG2E)); the log2(e)
     # factor is applied here so the kernel's exp2 takes it directly. The default
     # comes from the query's own head dimension, as it does upstream.
     scale = dimension**-0.5 if softmax_scale is None else float(softmax_scale)
@@ -1548,9 +1548,12 @@ MTHREADS_CAPABILITY = (3, 1)
 
 def _cache_is_supported(cache):
     """Packed MODEL1 pages, 16B-aligned as the gathers require."""
-    if cache.dtype not in (torch.uint8, torch.float8_e4m3fn):
+    if cache.dtype not in (torch.uint8, torch.int8, torch.float8_e4m3fn):
         return False
     if cache.shape[-1] != PAGE_TOKEN_BYTES or cache.ndim != 4 or cache.shape[2] != 1:
+        return False
+    page = cache.shape[1]
+    if page <= 0 or page & (page - 1):
         return False
     u8 = cache.view(torch.uint8)
     return (
@@ -1558,8 +1561,16 @@ def _cache_is_supported(cache):
     )
 
 
-def can_use_model1_mthreads(
-    q, kv, indices, out, lse, extra_kv=None, extra_indices=None
+def can_use(
+    q,
+    kv,
+    indices,
+    out,
+    lse,
+    extra_kv=None,
+    extra_indices=None,
+    topk_length=None,
+    extra_topk_length=None,
 ):
     """Whether this pipeline can serve the call; callers fall back if not."""
     try:
@@ -1574,7 +1585,9 @@ def can_use_model1_mthreads(
     # the shared-memory budget assume the full 64-head block.
     if q.shape[1] != 1 or q.shape[2] != VALIDATED_HEADS or q.shape[3] != HEAD_DIM.value:
         return False
-    if indices is None or indices.shape[-1] % TOKEN_TILE.value != 0:
+    if topk_length is None or not q.is_contiguous() or not indices.is_contiguous():
+        return False
+    if indices.shape[-1] % TOKEN_TILE.value != 0:
         return False
     if out is not None and (
         out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous()
@@ -1585,14 +1598,18 @@ def can_use_model1_mthreads(
     if not _cache_is_supported(kv):
         return False
     if extra_kv is not None:
-        if not _cache_is_supported(extra_kv):
+        if extra_topk_length is None or not _cache_is_supported(extra_kv):
             return False
-        if extra_indices is None or extra_indices.shape[-1] % TOKEN_TILE.value != 0:
+        if (
+            extra_indices is None
+            or not extra_indices.is_contiguous()
+            or extra_indices.shape[-1] % TOKEN_TILE.value != 0
+        ):
             return False
     return True
 
 
-def sparse_decode_model1_mthreads(
+def sparse_decode(
     q,
     kv,
     indices,
@@ -1604,6 +1621,7 @@ def sparse_decode_model1_mthreads(
     out=None,
     lse=None,
     sm_scale=None,
+    sched_meta=None,
 ):
     """Run the PH1 pipeline; the schedule is rebuilt on the GPU every call.
 
@@ -1616,11 +1634,11 @@ def sparse_decode_model1_mthreads(
         raise ValueError("An extra cache requires extra_indices and extra_topk_length")
     return flash_mla_model1(
         q,
-        kv,
+        kv.view(torch.uint8),
         indices=indices,
         topk_length=topk_length,
         attn_sink=attn_sink,
-        extra_k_cache=extra_kv,
+        extra_k_cache=extra_kv.view(torch.uint8) if extra_kv is not None else None,
         extra_indices_in_kvcache=extra_indices,
         extra_topk_length=extra_topk_length,
         out=out,

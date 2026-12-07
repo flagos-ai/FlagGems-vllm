@@ -201,7 +201,8 @@ extern "C" __device__ __attribute__((used, always_inline)) float mla_partition(
     long long indices_ptr, int topk, long long extra_indices_ptr, int extra_topk,
     long long lengths_ptr, long long extra_lengths_ptr, int has_extra,
     long long metadata_ptr, long long partial_ptr, long long partial_lse_ptr,
-    long long out_ptr, long long lse_ptr, long long sink_ptr, float scale_log2, int batch, int part) {
+    long long out_ptr, long long lse_ptr, long long sink_ptr, float scale_log2, int batch,
+    long long main_capacity, long long extra_capacity, int part) {
     q_ptr = uniform(q_ptr);
     cache_ptr = uniform(cache_ptr);
     page_stride = uniform(page_stride);
@@ -307,10 +308,15 @@ extern "C" __device__ __attribute__((used, always_inline)) float mla_partition(
             limit = min(extra_length, extra_topk) - tile_base;
             ids = extra_ids + (long long)request * extra_topk + tile_base;
         }
+        const long long capacity = is_main ? main_capacity : extra_capacity;
         in_range = n < limit;
         lane_in = (unsigned)(limit - 4 * group);
-        token = *global<int>(ids + (in_range ? n : 0));
-        lane_ids = *global<int4_>(ids + (4 * group < limit ? 4 * group : 0));
+        token = in_range ? *global<int>(ids + n) : -1;
+        lane_ids = 4 * group < limit ? *global<int4_>(ids + 4 * group) : (int4_){-1, -1, -1, -1};
+        if (token >= capacity) token = -1;
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            if (lane_ids[i] >= capacity) lane_ids[i] = -1;
         const int info = request << 3 | (is_main ? INFO_MAIN : 0) | (whole ? INFO_WHOLE : 0) |
                          (tile == end - 1 ? INFO_LAST : 0);
         if (++tile == end) {
