@@ -1227,6 +1227,7 @@ def non_tle_top_k_per_row_decode(
     s_found_topk_values_ptr,
     TOPK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    MASK_NEGATIVE_INFINITY: tl.constexpr = False,
 ):
     VEC: tl.constexpr = 4
     NUM_BINS: tl.constexpr = 2048
@@ -1279,31 +1280,60 @@ def non_tle_top_k_per_row_decode(
         MERGE_BLOCKS=False,
     )
 
+    if MASK_NEGATIVE_INFINITY:
+        # The selector writes one row per CTA, including its short-row path.
+        tl.debug_barrier()
+        lanes = tl.arange(0, BLOCK_SIZE)
+        for begin in tl.range(0, TOPK, BLOCK_SIZE):
+            positions = begin + lanes
+            index = tl.load(
+                out_indices_ptr + positions, mask=positions < TOPK, other=-1
+            )
+            valid = (index >= 0) & (index < row_len)
+            score = tl.load(
+                logits_ptr + index.to(tl.int64) * stride1, mask=valid, other=0.0
+            )
+            tl.store(
+                out_indices_ptr + positions,
+                -1,
+                mask=valid & (score == -float("inf")),
+            )
+
 
 def top_k_per_row_decode(
-    logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+    logits,
+    next_n,
+    seq_lens,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    mask_negative_infinity=False,
 ):
     """Top-K per row for decode phase of DeepSeek V4.
 
-    Selects top_k indices from a single row of logits using radix-based
-    selection. Only valid elements within [0, seq_lens[0]) are considered.
+    Selects top_k indices from each row's causal prefix using radix selection.
 
     Args:
         logits: [num_rows, vocab_size] float32 tensor.
-        next_n: number of next tokens (unused, kept for API compatibility).
-        seq_lens: [B,] int32 — valid range [0, seq_lens[0]).
+        next_n: number of consecutive query rows per sequence.
+        seq_lens: [B,] int32 — valid prefix length for each sequence's last query.
         indices: [num_rows, top_k] int32 — output buffer, filled with selected indices.
-        num_rows: must be 1 (decode processes one row at a time).
+        num_rows: number of query rows.
         stride0: logits.stride(0).
         stride1: logits.stride(1).
         top_k: number of top elements to select.
+        mask_negative_infinity: On the generic and MetaX paths, use the non-TLE
+            selector and replace selected -inf indices with -1 for sparse attention.
     """
     logger.debug("GEMS TOP_K_PER_ROW_DECODE")
 
     assert num_rows == logits.shape[0]
     vocab_size = logits.shape[1]
     use_radix_final = vocab_size >= SORTING_ALGORITHM_THRESHOLD
-    if HAS_TLE:
+    if HAS_TLE and not mask_negative_infinity:
         topkp = triton.next_power_of_2(top_k)
         if vocab_size < SPLIT_WORK_THRESHOLD:
             tle_top_k_per_row_decode[(num_rows,)](
@@ -1415,5 +1445,6 @@ def top_k_per_row_decode(
             s_found_topk_values_ptr,
             TOPK=top_k,
             BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
+            MASK_NEGATIVE_INFINITY=mask_negative_infinity,
             num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
         )
