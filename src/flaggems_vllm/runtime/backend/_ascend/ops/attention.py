@@ -37,7 +37,7 @@ except ModuleNotFoundError:
             raise ModuleNotFoundError(
                 "triton.experimental.tle is required to run the native "
                 "attention kernels in "
-                "flaggems_vllm.runtime.backend._ascend.fused.attention, but "
+                "flaggems_vllm.runtime.backend._ascend.ops.attention, but "
                 "is not installed (requires FlagTree; see tools/setup.sh)."
             )
 

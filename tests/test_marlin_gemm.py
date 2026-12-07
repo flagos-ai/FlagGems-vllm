@@ -420,8 +420,8 @@ def test_marlin_gemm_vllm_positional_api(vllm_marlin_helpers):
     w = torch.randn((k, n), dtype=a.dtype, device=a.device)
     quant_type = scalar_types.uint4b8
     w_ref, weights, scales, *_ = _marlin_quantize_compat(fixtures, w, quant_type, -1)
-    make_empty = getattr(
-        marlin_utils, "marlin_make_empty", marlin_utils.marlin_make_empty_g_idx
+    make_empty = getattr(marlin_utils, "marlin_make_empty", None) or getattr(
+        marlin_utils, "marlin_make_empty_g_idx"
     )
     zeros = make_empty(a.device)
     workspace = marlin_utils.marlin_make_workspace_new(a.device)
