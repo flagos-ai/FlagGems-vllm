@@ -816,6 +816,16 @@ swiglu:
     - [15000, 2048]
   shape_desc: "M, 2H (last dim is split in half)"
 
+silu_and_mul_dynamic_int8_quant:
+  shapes:
+    - [69, 256]
+    - [69, 2304]
+    - [451, 256]
+    - [451, 2304]
+    - [2048, 256]
+    - [2048, 2304]
+  shape_desc: "tokens, width of one SwiGLU projection"
+
 flash_mla_with_kvcache_w8a8:
   shape_desc: "batch, queries, length, heads, varlen"
   shapes:
