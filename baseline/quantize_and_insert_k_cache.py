@@ -16,6 +16,8 @@ from statistics import fmean
 import torch
 
 OP_NAME = "quantize_and_insert_k_cache"
+EQUIVALENT_VENDORS = ("mthreads", "thead", "metax", "hygon", "ascend")
+SUPPORTED_VENDORS = ("nvidia", *EQUIVALENT_VENDORS)
 DTYPES = [torch.bfloat16]
 MUSA_SPEEDUP_REPORT_THRESHOLD = 0.9
 IS_INPLACE = True

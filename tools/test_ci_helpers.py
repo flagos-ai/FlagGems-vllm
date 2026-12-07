@@ -1246,7 +1246,10 @@ class ConftestDeviceProbeTest(unittest.TestCase):
             raise RuntimeError("cudaErrorIllegalInstruction")
 
         conftest, _, stub_pytest = self._load_conftest_with_stubs(failing_sync)
-        item = types.SimpleNamespace(nodeid="tests/test_fault.py::test_kernel")
+        item = types.SimpleNamespace(
+            nodeid="tests/test_fault.py::test_kernel",
+            get_closest_marker=lambda name: None,
+        )
         gen = conftest.pytest_runtest_teardown(item, None)
         next(gen)
         with self.assertRaises(StopIteration):
