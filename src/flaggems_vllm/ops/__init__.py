@@ -318,6 +318,10 @@ from flaggems_vllm.ops.fused_minimax_m3_qknorm_rope_kv_insert import (
 )
 from flaggems_vllm.ops.fused_mla_kv_concat import fused_mla_kv_concat
 from flaggems_vllm.ops.fused_norm_rope import fused_norm_rope
+from flaggems_vllm.ops.fused_q_cutedsl import (
+    fused_q_cutedsl,
+    is_fused_q_cutedsl_supported,
+)
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
 from flaggems_vllm.ops.kda_bounded import (
@@ -440,6 +444,7 @@ __all__ = [
     "fused_moe_lora",
     "fused_norm_rope",
     "fused_q",
+    "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
@@ -478,6 +483,7 @@ __all__ = [
     "insert_context_kv",
     "instance_norm",
     "invoke_fused_moe_triton_kernel",
+    "is_fused_q_cutedsl_supported",
     "kpool_compress_and_write_cache",
     "kpool_decode_update_and_maybe_write_cache_batched",
     "kpool_seed_tail_cache",
