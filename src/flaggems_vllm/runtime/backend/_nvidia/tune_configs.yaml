@@ -2625,3 +2625,107 @@ fused_recurrent_kda_fwd_wide_half:
       BV: 16
     num_warps: 1
     num_stages: 1
+
+
+# The intra-chunk pass: BK/BV tile the K/V reduction, warps and stages the
+# pipeline.  The listed cells are the space the kernels were measured with on
+# this backend; the loader falls back to the built-in space when the operator
+# is absent from this file.
+#
+# The H100 sweep (2026-12-02, `pytest benchmark/test_chunk_kda.py` on the
+# 16-token shapes, TRITON_PRINT_AUTOTUNING=1) selected
+#   (1,8192,32,64,64)  BK=64 BV=64 warps=2 stages=4
+#   (1,64,8,64,64)     BK=32 BV=64 warps=4 stages=1
+#   (1,512,8,128,128)  BK=32 BV=64 warps=4 stages=4
+# out of the 81-cell space, i.e. BV=64 everywhere and only the two BK, two
+# warp counts and two stage counts below.  The eight cells are the union of
+# those three picks: a BV=16/32 tile or warps=1 never won a row, and the
+# wider grid only cost compile time (every cell is compiled and timed on the
+# first call, which is what made the first run on a cold Triton cache take
+# ~32 min for the 81-cell space against ~N min for this one).
+chunk_kda_intra:
+  - gen: true
+    param_map:
+      META:
+        BK: bk
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bk: [32, 64]
+    bv: [64]
+    warps: [2, 4]
+    stages: [1, 4]
+
+
+# The output/state pass is tuned per backend because its working set is
+# state-tile bound: BV 16 halves the state registers but re-reads the
+# w/qg/kg tiles one extra time, and stage 1 avoids a pipeliner that some
+# backends lose more on than they gain.
+#
+# On the H100 (2026-12-02, same sweep) the 12-cell space always lost to a
+# regular grid: BV=16 warps=2 stages=2 for the three 64-wide shapes with
+# B*HV <= 8 plus T=64, BV=16 warps=4 stages=3 at T=2048 and at the 128-wide
+# T=512 row, and BV=32 warps=4 stages=3 for the wide H=32 row.  BV=64 and
+# warps=1..2 with stages=1 never won, so the six cells below are the union of
+# the selected ones.
+chunk_kda_ho:
+  - gen: true
+    param_map:
+      META:
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bv: [16, 32]
+    warps: [2, 4]
+    stages: [2, 3]
+
+# Q RMSNorm / KV RMSNorm+RoPE / indexer-K LayerNorm+RoPE in one launch. The
+# programs are small (1-2 K elements per token) so only the launch resources
+# are worth tuning; per-token work is memory bound.
+fused_norm_rope:
+  - META: {}
+    num_warps: 2
+    num_stages: 1
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+# Offline-selected launch policies for fused_recurrent_kda_packed_decode (no online state replay).
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_mid_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3

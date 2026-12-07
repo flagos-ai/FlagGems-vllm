@@ -1006,31 +1006,31 @@ build_flashinfer_mixed_sparse_indices_tiled_decode_wide:
 
 build_flashinfer_mixed_sparse_indices_tiled_prefill_wide:
   - META:
-      BLOCK_K: 512
+      BLOCK_K: 1024
     num_warps: 4
     num_stages: 1
 
 build_flashinfer_mixed_sparse_indices_opt_decode_swa:
   - META:
-      TOPK_BLOCK_SIZE: 256
-    num_warps: 2
+      TOPK_BLOCK_SIZE: 128
+    num_warps: 1
     num_stages: 1
 
 build_flashinfer_mixed_sparse_indices_opt_decode_global:
   - META:
-      TOPK_BLOCK_SIZE: 512
-    num_warps: 4
+      TOPK_BLOCK_SIZE: 256
+    num_warps: 2
     num_stages: 1
 
 build_flashinfer_mixed_sparse_indices_opt_decode_local_small_b16:
   - META:
-      TOPK_BLOCK_SIZE: 256
+      TOPK_BLOCK_SIZE: 512
     num_warps: 2
     num_stages: 1
 
 build_flashinfer_mixed_sparse_indices_opt_decode_local_small:
   - META:
-      TOPK_BLOCK_SIZE: 256
+      TOPK_BLOCK_SIZE: 512
     num_warps: 2
     num_stages: 1
 
@@ -1042,14 +1042,14 @@ build_flashinfer_mixed_sparse_indices_opt_decode_noncausal:
 
 build_flashinfer_mixed_sparse_indices_opt_decode_local_wide:
   - META:
-      TOPK_BLOCK_SIZE: 256
+      TOPK_BLOCK_SIZE: 1024
     num_warps: 4
     num_stages: 1
 
 build_flashinfer_mixed_sparse_indices_opt_prefill_swa:
   - META:
-      TOPK_BLOCK_SIZE: 256
-    num_warps: 2
+      TOPK_BLOCK_SIZE: 128
+    num_warps: 1
     num_stages: 1
 
 build_flashinfer_mixed_sparse_indices_opt_mixed_swa:
@@ -1060,19 +1060,19 @@ build_flashinfer_mixed_sparse_indices_opt_mixed_swa:
 
 build_flashinfer_mixed_sparse_indices_opt_prefill_1m:
   - META:
-      TOPK_BLOCK_SIZE: 512
+      TOPK_BLOCK_SIZE: 1024
     num_warps: 4
     num_stages: 1
 
 build_flashinfer_mixed_sparse_indices_opt_prefill_wide:
   - META:
-      TOPK_BLOCK_SIZE: 256
-    num_warps: 2
+      TOPK_BLOCK_SIZE: 1024
+    num_warps: 4
     num_stages: 1
 
 build_flashinfer_mixed_sparse_indices_opt_prefill_local:
   - META:
-      TOPK_BLOCK_SIZE: 256
+      TOPK_BLOCK_SIZE: 512
     num_warps: 2
     num_stages: 1
 
@@ -1137,3 +1137,93 @@ fused_recurrent_kda_fwd_wide_half:
       BV: 32
     num_warps: 1
     num_stages: 1
+
+# FlagGems-vllm KDA (merged from the fg_kda implementation).  These backends
+# keep the portable Triton path, so the space only needs to cover the cells the
+# plain kernels can actually use: a 32-wide value tile and a pipelining depth
+# the 64 KB shared-memory budget fits.  Anything wider is dropped by the
+# backend's own safety filter before it reaches the autotuner.
+chunk_kda_intra:
+  - gen: true
+    param_map:
+      META:
+        BK: bk
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bk: [32, 64]
+    bv: [32]
+    warps: [2, 4]
+    stages: [2]
+
+chunk_kda_ho:
+  - gen: true
+    param_map:
+      META:
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bv: [16]
+    warps: [1, 2]
+    stages: [2, 3]
+
+fused_norm_rope_hygon:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+  - META: {}
+    num_warps: 2
+    num_stages: 1
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+
+# Offline-selected Wave64 launch policies for fused_recurrent_kda_packed_decode (no online state replay).
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 32
+      UNROLL_V: 1
+    num_warps: 2
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_mid_fp32:
+  - META:
+      BV: 16
+      UNROLL_V: 1
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_med_fp32:
+  - META:
+      BV: 16
+      UNROLL_V: 1
+    num_warps: 2
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 8
+      UNROLL_V: 1
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 32
+      UNROLL_V: 1
+    num_warps: 2
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_mid_half:
+  - META:
+      BV: 16
+      UNROLL_V: 1
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_wide_half:
+  - META:
+      BV: 32
+      UNROLL_V: 1
+    num_warps: 1
+    num_stages: 2
