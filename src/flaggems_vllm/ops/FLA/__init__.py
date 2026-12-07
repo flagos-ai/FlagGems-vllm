@@ -158,3 +158,7 @@ elif _runtime.device.vendor_name == "nvidia":
         fused_kda_gate,
         fused_kda_gate_beta,
     )
+elif _runtime.device.vendor_name == "tsingmicro":
+    from flaggems_vllm.runtime.backend._tsingmicro.tx81.ops.FLA import (  # noqa: F811
+        chunk_gated_delta_rule_fwd,
+    )
