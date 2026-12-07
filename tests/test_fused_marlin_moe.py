@@ -2097,13 +2097,63 @@ def w4_test_weights():
     return {}
 
 
+@pytest.fixture(scope="module")
+def w4_mxfp4_test_config():
+    """Pin NVIDIA MXFP4 accuracy tests to one existing candidate without tuning-DB writes."""
+    if flaggems_vllm.vendor_name != "nvidia":
+        yield
+        return
+    from flaggems_vllm import runtime
+
+    moe_mod = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
+    saved = []
+    for kernel in (
+        moe_mod._w4a16_mxfp4_moe_gemm_kernel,
+        moe_mod._w4a16_mxfp4_moe_gemm_silu_kernel,
+    ):
+        tuner = kernel
+        while not hasattr(tuner, "configs"):
+            tuner = tuner.fn
+        if hasattr(tuner, "apply_flagtune"):
+            tuner.apply_flagtune()
+        if getattr(tuner, "_flagtune_mode", runtime.TuningMode.DEFAULT) is not (
+            runtime.TuningMode.DEFAULT
+        ):
+            continue
+        preferred = next(
+            (
+                cand
+                for cand in tuner.configs
+                if cand.kwargs.get("BLOCK_SIZE_N") == 64 and cand.num_warps == 4
+            ),
+            tuner.configs[0],
+        )
+        saved.append((kernel, tuner, tuner.configs))
+        # Length-1 configs skip SQLite cache reads/writes inside LibTuner.run.
+        tuner.configs = [preferred]
+        for cache in kernel.kernel_cache:
+            cache.clear()
+    try:
+        yield
+    finally:
+        for kernel, tuner, orig_configs in saved:
+            tuner.configs = orig_configs
+            for cache in kernel.kernel_cache:
+                cache.clear()
+
+
 @pytest.mark.fused_marlin_moe_w4a16
 @pytest.mark.skipif(not _runs_quantized_moe(), reason=_GATE_REASON)
 @pytest.mark.parametrize(
     "precision, config, dtype, apply_router_weight_on_input", _W4A16_CASES
 )
 def test_fused_marlin_moe_w4a16(
-    precision, config, dtype, apply_router_weight_on_input, w4_test_weights
+    precision,
+    config,
+    dtype,
+    apply_router_weight_on_input,
+    w4_test_weights,
+    w4_mxfp4_test_config,
 ):
     make_inputs = (
         _make_inputs_w4a16_int4 if precision == "int4" else _make_inputs_w4a16_mxfp4

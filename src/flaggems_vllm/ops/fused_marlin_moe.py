@@ -1530,7 +1530,7 @@ def fused_marlin_moe_w4a16_int4(
     flagtune_op_name="fused_marlin_moe_w4a16_mxfp4",
     flagtune_expand_op_name="fused_marlin_moe_w4a16_mxfp4",
 )
-@triton.jit
+@triton.jit(do_not_specialize=["num_valid_tokens"])
 def _w4a16_mxfp4_moe_gemm_kernel(
     a_ptr,
     b_ptr,
@@ -1563,7 +1563,9 @@ def _w4a16_mxfp4_moe_gemm_kernel(
     top_k: tl.constexpr,
     compute_type: tl.constexpr,
     SWAP_AB: tl.constexpr,
-    EM_BUCKET: tl.constexpr,
+    # Used only as a @libtuner bucket key; keep non-constexpr so Triton reuses
+    # compiled cubins across token counts while LibEntry still keys on its value.
+    EM_BUCKET,
     FOLD_SCALE: tl.constexpr = False,
 ):
     BLOCK_SIZE_K_PACK: tl.constexpr = BLOCK_SIZE_K // 8
