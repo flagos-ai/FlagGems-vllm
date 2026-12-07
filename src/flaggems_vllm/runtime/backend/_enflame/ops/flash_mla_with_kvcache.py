@@ -722,6 +722,135 @@ def _sparse_decode_model1_kernel(
     tl.store(o_ptr + BDP, out_vals1.to(tl.bfloat16))
 
 
+@triton.jit
+def _gcu_model1_unpack(
+    cache,
+    indices,
+    lengths,
+    selected,
+    valid_rows,
+    stride_page,
+    stride_ib,
+    stride_iq,
+    NUM_PAGES,
+    SQ: tl.constexpr,
+    PAGE: tl.constexpr,
+    TOPK: tl.constexpr,
+    TOTAL_TOPK: tl.constexpr,
+    POOL_OFFSET: tl.constexpr,
+    HAVE_LENGTH: tl.constexpr,
+):
+    # A 1D byte load avoids packed-pointer casts in the GCU compiler.
+    pid = tl.program_id(0)
+    row = pid // TOPK
+    slot = pid % TOPK
+    batch = row // SQ
+    query = row % SQ
+    index = tl.load(indices + batch * stride_ib + query * stride_iq + slot)
+    valid = (index >= 0) & (index < NUM_PAGES * PAGE)
+    if HAVE_LENGTH:
+        valid &= slot < tl.load(lengths + batch)
+    index = tl.where(valid, index, 0)
+    pos = index % PAGE
+    page = cache + (index // PAGE).to(tl.int64) * stride_page
+    token = page + pos * 576
+    scales = page + PAGE * 576 + pos * 8
+    dest = row.to(tl.int64) * TOTAL_TOPK + POOL_OFFSET + slot
+
+    cols = tl.arange(0, 512)
+    nope_mask = cols < 448
+    bits = tl.load(token + cols, valid & nope_mask, other=0).to(tl.int32)
+    scale_bits = tl.load(scales + cols // 64, valid & nope_mask, other=127)
+    scale = (scale_bits.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+
+    # Expand E4M3FN into FP32, including subnormals and the NaN encoding.
+    exponent = (bits >> 3) & 15
+    mantissa = bits & 7
+    normal = (((exponent + 120) << 23) | (mantissa << 20)).to(tl.float32, bitcast=True)
+    magnitude = tl.where(exponent == 0, mantissa.to(tl.float32) * (1.0 / 512.0), normal)
+    nope = tl.where(bits >= 128, -magnitude, magnitude)
+    nope = tl.where((bits & 127) == 127, float("nan"), nope)
+    nope = (nope * scale).to(tl.bfloat16).to(tl.uint16, bitcast=True)
+    tl.store(selected + dest * 512 + cols, nope, nope_mask)
+
+    rope = tl.arange(0, 64)
+    lo = tl.load(token + 448 + 2 * rope, valid, other=0).to(tl.uint16)
+    hi = tl.load(token + 449 + 2 * rope, valid, other=0).to(tl.uint16)
+    tl.store(selected + dest * 512 + 448 + rope, lo | (hi << 8))
+    tl.store(valid_rows + dest, valid)
+
+
+@triton.jit
+def _gcu_model1_attention(
+    q,
+    selected,
+    valid_rows,
+    attn_sink,
+    out,
+    lse,
+    stride_qb,
+    stride_qs,
+    stride_qh,
+    stride_qd,
+    stride_sink,
+    stride_ob,
+    stride_os,
+    stride_oh,
+    SQ: tl.constexpr,
+    HQ: tl.constexpr,
+    TOPK: tl.constexpr,
+    SCALE_LOG2: tl.constexpr,
+    HAVE_ATTN_SINK: tl.constexpr,
+    BK: tl.constexpr,
+):
+    BH: tl.constexpr = 64
+    HEAD_BLOCKS: tl.constexpr = HQ // BH
+    pid = tl.program_id(0)
+    row = pid // HEAD_BLOCKS
+    batch = row // SQ
+    query = row % SQ
+    heads = pid % HEAD_BLOCKS * BH + tl.arange(0, BH)
+    cols = tl.arange(0, 512)
+    q_row = batch * stride_qb + query * stride_qs + heads * stride_qh
+    q_values = tl.load(q + q_row[:, None] + cols[None, :] * stride_qd)
+    row_start = row.to(tl.int64) * TOPK
+    slots = tl.arange(0, BK)
+    max_log = tl.full((BH,), float("-inf"), tl.float32)
+    mass = tl.zeros((BH,), tl.float32)
+    acc = tl.zeros((BH, 512), tl.float32)
+
+    for tile in range(TOPK // BK):
+        kv_rows = row_start + tile * BK + slots
+        valid = tl.load(valid_rows + kv_rows) != 0
+        values = tl.load(selected + kv_rows[:, None] * 512 + cols[None, :])
+        values = values.to(tl.bfloat16, bitcast=True)
+        logits = tl.dot(q_values, values.trans()) * SCALE_LOG2
+        logits = tl.where(valid[None, :], logits, float("-inf"))
+        next_max = tl.maximum(max_log, tl.max(logits, 1))
+        pivot = tl.where(next_max == float("-inf"), 0.0, next_max)
+        probabilities = tl.exp2(logits - pivot[:, None])
+        alpha = tl.exp2(max_log - pivot)
+        mass = mass * alpha + tl.sum(probabilities, 1)
+        acc = acc * alpha[:, None] + tl.dot(probabilities.to(tl.bfloat16), values)
+        max_log = next_max
+
+    has_keys = max_log != float("-inf")
+    mass = tl.where(has_keys, mass, 1.0)
+    logits_lse = (max_log + tl.log2(mass)) * 0.6931471805599453
+    result = acc / mass[:, None]
+    if HAVE_ATTN_SINK:
+        sink = tl.load(attn_sink + heads * stride_sink)
+        sink_factor = 1.0 / (1.0 + tl.exp(sink - logits_lse))
+        result *= sink_factor[:, None]
+    result = tl.where(has_keys[:, None], result, 0.0)
+    out_row = batch * stride_ob + query * stride_os + heads * stride_oh
+    tl.store(out + out_row[:, None] + cols[None, :], result)
+    tl.store(
+        lse + (batch * HQ + heads) * SQ + query,
+        tl.where(has_keys, logits_lse, float("inf")),
+    )
+
+
 # ============================================================================
 # Dense decode kernel (paged attention with block_table)
 # ============================================================================
@@ -1162,6 +1291,76 @@ def flash_mla_with_kvcache(
 # ============================================================================
 
 
+def _launch_gcu_model1_decode(
+    q,
+    kv,
+    indices,
+    out,
+    lse,
+    attn_sink,
+    topk_length,
+    extra_kv,
+    extra_indices,
+    extra_topk_length,
+    softmax_scale,
+):
+    batch, seq_q, heads, _ = q.shape
+    rows = batch * seq_q
+    if rows == 0:
+        return
+
+    topk = indices.shape[-1]
+    extra_topk = extra_indices.shape[-1] if extra_indices is not None else 0
+    total_topk = topk + extra_topk
+    selected = torch.empty((rows, total_topk, 512), dtype=torch.uint16, device=q.device)
+    valid_rows = torch.empty((rows, total_topk), dtype=torch.uint8, device=q.device)
+
+    # Decode packed cache rows before lowering the BF16 attention kernel.
+    pools = [(kv, indices, topk_length, 0)]
+    if extra_topk:
+        pools.append((extra_kv, extra_indices, extra_topk_length, topk))
+    for cache, ids, lengths, offset in pools:
+        pool_topk = ids.shape[-1]
+        _gcu_model1_unpack[(rows * pool_topk,)](
+            cache.view(torch.uint8),
+            ids,
+            lengths,
+            selected,
+            valid_rows,
+            cache.stride(0),
+            ids.stride(0),
+            ids.stride(1),
+            cache.shape[0],
+            seq_q,
+            cache.shape[1],
+            pool_topk,
+            total_topk,
+            offset,
+            lengths is not None,
+            num_warps=4,
+            num_stages=1,
+        )
+    _gcu_model1_attention[(rows * (heads // 64),)](
+        q,
+        selected,
+        valid_rows,
+        attn_sink,
+        out,
+        lse,
+        *q.stride(),
+        attn_sink.stride(0) if attn_sink is not None else 0,
+        *out.stride()[:3],
+        seq_q,
+        heads,
+        total_topk,
+        softmax_scale * 1.4426950408889634,
+        attn_sink is not None,
+        BK=32,
+        num_warps=4,
+        num_stages=2,
+    )
+
+
 def _sparse_decode_dispatch(
     q,
     kv,
@@ -1189,6 +1388,21 @@ def _sparse_decode_dispatch(
     grid = (batch_size * seq_q * num_head_blocks,)
 
     if head_dim_k == 512:
+        if q.device.type == "gcu":
+            _launch_gcu_model1_decode(
+                q,
+                kv,
+                indices,
+                out,
+                lse,
+                attn_sink,
+                topk_length,
+                extra_kv,
+                extra_indices,
+                extra_topk_length,
+                softmax_scale,
+            )
+            return
         # Warp-specialized MODEL1 fast path (FlagTree TLE, sm90). Falls back
         # to the portable kernel below when the layout is unsupported.
         if HAS_TLE_MODEL1 and can_use_model1_tle(

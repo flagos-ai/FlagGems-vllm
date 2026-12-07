@@ -15,6 +15,18 @@
 
 import flag_gems
 
+from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_fwd import (
+    fused_recurrent_kda_fwd,
+)
+from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_packed_decode import (
+    fused_recurrent_kda_packed_decode,
+)
+from flaggems_vllm.runtime.backend._thead.FLA.fused_sigmoid_gating_delta_rule_update import (
+    fused_sigmoid_gating_delta_rule_update,
+)
+from flaggems_vllm.runtime.backend._thead.ops.build_flashinfer_mixed_sparse_indices import (
+    build_flashinfer_mixed_sparse_indices,
+)
 from flaggems_vllm.runtime.backend._thead.ops.cooperative_topk import cooperative_topk
 from flaggems_vllm.runtime.backend._thead.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
@@ -22,19 +34,31 @@ from flaggems_vllm.runtime.backend._thead.ops.deep_gemm_fp8_o_proj import (
 from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_rmsnorm import (
     fused_q_kv_rmsnorm,
 )
-from flaggems_vllm.runtime.backend._thead.ops.flash_mla_sparse_fwd_w8a8 import (
-    flash_mla_sparse_fwd_w8a8,
-)
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
 )
-from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_w8a8 import (
-    flash_mla_with_kvcache_w8a8,
+from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
+)
+from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_key_concat_ds_mla_insert,
+)
+from flaggems_vllm.runtime.backend._thead.ops.fused_mla_kv_concat import (
+    fused_mla_kv_concat,
 )
 from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
     fused_experts_impl,
     inplace_fused_experts,
     outplace_fused_experts,
+)
+from flaggems_vllm.runtime.backend._thead.ops.fused_norm_rope import fused_norm_rope
+from flaggems_vllm.runtime.backend._thead.ops.fused_q import fused_q
+from flaggems_vllm.runtime.backend._thead.ops.fused_q_cutedsl import fused_q_cutedsl
+from flaggems_vllm.runtime.backend._thead.ops.fused_qk_norm_rope import (
+    fused_qk_norm_rope,
+)
+from flaggems_vllm.runtime.backend._thead.ops.fused_qk_rmsnorm_rope_gate import (
+    fused_qk_rmsnorm_rope_gate,
 )
 from flaggems_vllm.runtime.backend._thead.ops.gdn_w8a16_int8 import (
     chunk_gated_delta_rule_w8a16_int8,
@@ -53,12 +77,19 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
+from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
 )
 from flaggems_vllm.runtime.backend._thead.ops.persistent_topk import persistent_topk
 from flaggems_vllm.runtime.backend._thead.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._thead.ops.quantize_and_insert_k_cache import (
+    quantize_and_insert_k_cache,
+)
+from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import (
+    run_kda_projection_overlap,
+)
 from flaggems_vllm.runtime.backend._thead.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
@@ -68,14 +99,24 @@ from flaggems_vllm.runtime.backend._thead.ops.w8a8_block_int8_bmm import (
 from flaggems_vllm.runtime.backend._thead.ops.w8a8_block_matmul import w8a8_block_matmul
 
 __all__ = [
+    "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_int8",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
-    "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
-    "flash_mla_with_kvcache_w8a8",
     "fused_experts_impl",
+    "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
+    "fused_kimi_k3_mla_key_concat_ds_mla_insert",
+    "fused_mla_kv_concat",
+    "fused_norm_rope",
+    "fused_q",
+    "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
+    "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
+    "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "get_num_sampled_and_rejected",
@@ -85,12 +126,15 @@ __all__ = [
     "inplace_fused_experts",
     "int8_einsum",
     "megapreattention",
+    "moe_unpermute",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "qsa_prepare",
+    "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_hc_inject_combine",
+    "run_kda_projection_overlap",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "w8a8_block_int8_bmm",
@@ -103,7 +147,37 @@ if "mm_w8a8_int8" in vars(flag_gems):
 
     __all__ += ["bmm_w8a8_int8"]
 
+# Former `fused` package exports, now living directly under the vendor package.
+from flaggems_vllm.runtime.backend._thead.ops.attention import (  # noqa: E402
+    flash_attn_varlen_func_w8a8_int8,
+)
+from flaggems_vllm.runtime.backend._thead.ops.flashmla_sparse import (  # noqa: E402
+    flash_mla_sparse_fwd,
+)
+from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert,
+)
+from flaggems_vllm.runtime.backend._thead.ops.fused_inv_rope_fp8_quant import (  # noqa: E402
+    fused_inv_rope_fp8_quant,
+)
+from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe import (  # noqa: E402
+    fused_marlin_moe,
+)
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._thead.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
+from flaggems_vllm.runtime.backend._thead.ops.moe_sum import moe_sum  # noqa: E402
+from flaggems_vllm.runtime.backend._thead.ops.qsa_attention import (  # noqa: E402
+    qsa_sparse_paged_attention,
+)
+
+__all__ += [
+    "flash_attn_varlen_func_w8a8_int8",
+    "flash_mla_sparse_fwd",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
+    "fused_inv_rope_fp8_quant",
+    "fused_marlin_moe",
+    "moe_sum",
+    "qsa_sparse_paged_attention",
+]

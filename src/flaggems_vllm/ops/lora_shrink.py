@@ -282,13 +282,12 @@ def _project(inputs, weights, output, grouped, scale, geometry, invariant):
     if not rank:
         return
     vendor = runtime.device.vendor_name
+    pack_slices = vendor in ("nvidia", "metax", "thead", "hygon") or (
+        vendor == "mthreads" and not invariant
+    )
     # Bound both kernel argument count and CUDA-like grid-y extents. Larger
     # lists use the same computation, with one typed tensor argument per launch.
-    packed = (
-        vendor in ("nvidia", "metax", "thead", "hygon")
-        and slices <= 8
-        and active * slices <= 65535
-    )
+    packed = pack_slices and slices <= 8 and active * slices <= 65535
     if packed:
         output.zero_()
     else:
@@ -299,7 +298,7 @@ def _project(inputs, weights, output, grouped, scale, geometry, invariant):
 
     long_gemv = tokens <= 32 and (
         (vendor == "nvidia" and hidden >= 8192)
-        or (vendor in ("metax", "thead", "hygon") and hidden >= 4096)
+        or (vendor in ("metax", "thead", "hygon", "mthreads") and hidden >= 4096)
     )
     gemv = not invariant and (tokens <= 8 or long_gemv)
     splits = 8 if invariant and hidden >= 1024 else 1

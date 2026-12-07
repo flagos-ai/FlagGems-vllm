@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from copy import copy
 from functools import lru_cache
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 import numpy as np
 import torch
@@ -28,57 +28,20 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.device_info import get_device_capability
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
-_TLE_CLUSTER_SUPPORTED = (
-    runtime.device.vendor_name == "nvidia"
-    and bool(getattr(runtime.device.info, "tle_enabled", False))
-    and get_device_capability() >= (9, 0)
-    and has_triton_tle_attrs(
-        (
-            "device_mesh",
-            "shard_id",
-            "distributed_barrier",
-            "remote",
-            "gpu.alloc",
-            "gpu.local_ptr",
-            "gpu.smem",
-        ),
-        3,
-        6,
-        0,
-    )
-)
-if _TLE_CLUSTER_SUPPORTED:
-    import triton.experimental.tle.language as tle
-else:
-    tle = None
-
-try:
-    from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
-except ImportError:
-    MAX_LOGPROB_TOKEN_IDS = 128
-    SamplingParams = object
-
-try:
-    from vllm.v1.outputs import LogprobsTensors
-except ImportError:
-
-    class LogprobsTensors(NamedTuple):
-        logprob_token_ids: torch.Tensor
-        logprobs: torch.Tensor
-        selected_token_ranks: torch.Tensor
-        cu_num_generated_tokens: list[int] | None
-        cu_num_generated_tokens_tensor: torch.Tensor | None
+MAX_LOGPROB_TOKEN_IDS = 128
 
 
-try:
-    from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
+class LogprobsTensors(NamedTuple):
+    logprob_token_ids: torch.Tensor
+    logprobs: torch.Tensor
+    selected_token_ranks: torch.Tensor
+    cu_num_generated_tokens: list[int] | None = None
+    cu_num_generated_tokens_tensor: torch.Tensor | None = None
 
-    HAS_VLLM_BUFFERS = True
-except ImportError:
-    HAS_VLLM_BUFFERS = False
+
+class _SamplingParamsLike(Protocol):
+    logprob_token_ids: list[int] | None
 
 
 class _DeviceBackedTensor:
@@ -96,24 +59,10 @@ class _DeviceBackedTensor:
         self.apply_write()
 
 
-HAS_TLE = _TLE_CLUSTER_SUPPORTED
-
 # Upper bound on the topk kernel's per-iteration gather width.
 _MAX_TOPK_BLOCK = 1024
 ORIGINAL_RANK_BLOCK_SIZE = tl.constexpr(8192)
-_BATCH_CLUSTER_THRESHOLD = 59
-_SMALL_BATCH_CLUSTER_SIZE = 16
-_LARGE_BATCH_CLUSTER_SIZE = 8
-_SMALL_BATCH_MESH = (
-    tle.device_mesh({"block_cluster": [("cluster_x", _SMALL_BATCH_CLUSTER_SIZE)]})
-    if HAS_TLE
-    else None
-)
-_LARGE_BATCH_MESH = (
-    tle.device_mesh({"block_cluster": [("cluster_x", _LARGE_BATCH_CLUSTER_SIZE)]})
-    if HAS_TLE
-    else None
-)
+_BATCH_SORT_CHUNK_THRESHOLD = 59
 
 
 def _tuning_configs(name: str):
@@ -122,181 +71,6 @@ def _tuning_configs(name: str):
         return configs
     meta = {} if name == "logprob_fill_ids" else {"BLOCK_SIZE": 1024}
     return [triton.Config(meta, num_warps=4, num_stages=3)]
-
-
-@triton.jit
-def _topk_log_softmax_kernel(
-    output_ptr,
-    ranks_ptr,
-    logits_ptr,
-    logits_stride,
-    topk_ids_ptr,
-    topk_ids_stride,
-    sampled_token_ids_ptr,
-    valid_mask_ptr,
-    valid_mask_stride,
-    topk,
-    vocab_size,
-    BLOCK_SIZE: tl.constexpr,
-    TOPK_BLOCK_SIZE: tl.constexpr,
-    COMPUTE_RANK: tl.constexpr,
-    HAS_MASK: tl.constexpr,
-    mesh: tl.constexpr,
-    CLUSTER_SIZE: tl.constexpr,
-):
-    req_idx = (tl.program_id(0) // CLUSTER_SIZE).to(tl.int64)
-    cluster_rank = tle.shard_id(mesh, "cluster_x")
-    row_ptr = logits_ptr + req_idx * logits_stride
-
-    if COMPUTE_RANK:
-        sampled_token_id = tl.load(sampled_token_ids_ptr + req_idx)
-        sampled_logit = tl.load(row_ptr + sampled_token_id)
-        rank = 0
-
-    max_val = float("-inf")
-    se = 0.0
-    for i in range(cluster_rank * BLOCK_SIZE, vocab_size, CLUSTER_SIZE * BLOCK_SIZE):
-        block = i + tl.arange(0, BLOCK_SIZE)
-        valid = block < vocab_size
-        logits = tl.load(row_ptr + block, mask=valid, other=float("-inf"))
-        if COMPUTE_RANK:
-            rank += tl.sum((valid & (logits >= sampled_logit)).to(tl.int32))
-        logits = logits.to(tl.float32)
-        next_max = tl.maximum(max_val, tl.max(logits))
-        safe_max = tl.where(next_max == float("-inf"), 0.0, next_max)
-        se = se * tl.exp(max_val - safe_max) + tl.sum(
-            tl.where(valid, tl.exp(logits - safe_max), 0.0)
-        )
-        max_val = next_max
-
-    partial_lse = tle.gpu.alloc([2], dtype=tl.float32, layout=None, scope=tle.gpu.smem)
-    tl.store(tle.gpu.local_ptr(partial_lse, (0,)), max_val)
-    tl.store(tle.gpu.local_ptr(partial_lse, (1,)), se)
-    if COMPUTE_RANK:
-        partial_rank = tle.gpu.alloc(
-            [1], dtype=tl.int32, layout=None, scope=tle.gpu.smem
-        )
-        tl.store(tle.gpu.local_ptr(partial_rank, (0,)), rank)
-    tle.distributed_barrier(mesh)
-
-    if cluster_rank == 0:
-        merged_max = float("-inf")
-        for peer in tl.static_range(CLUSTER_SIZE):
-            remote_lse = tle.remote(partial_lse, peer, scope=mesh)
-            peer_max = tl.load(tle.gpu.local_ptr(remote_lse, (0,)))
-            merged_max = tl.maximum(merged_max, peer_max)
-
-        safe_max = tl.where(merged_max == float("-inf"), 0.0, merged_max)
-        merged_se = 0.0
-        merged_rank = 0
-        for peer in tl.static_range(CLUSTER_SIZE):
-            remote_lse = tle.remote(partial_lse, peer, scope=mesh)
-            peer_max = tl.load(tle.gpu.local_ptr(remote_lse, (0,)))
-            peer_se = tl.load(tle.gpu.local_ptr(remote_lse, (1,)))
-            merged_se += peer_se * tl.exp(peer_max - safe_max)
-            if COMPUTE_RANK:
-                remote_rank = tle.remote(partial_rank, peer, scope=mesh)
-                merged_rank += tl.load(tle.gpu.local_ptr(remote_rank, (0,)))
-        lse = tl.log(merged_se)
-
-        for j in range(0, topk, TOPK_BLOCK_SIZE):
-            k_offset = j + tl.arange(0, TOPK_BLOCK_SIZE)
-            k_mask = k_offset < topk
-            topk_ids = tl.load(
-                topk_ids_ptr + req_idx * topk_ids_stride + k_offset,
-                mask=k_mask,
-                other=0,
-            )
-            logits = tl.load(row_ptr + topk_ids, mask=k_mask).to(tl.float32)
-            o = logits - merged_max - lse
-            if HAS_MASK:
-                valid = tl.load(
-                    valid_mask_ptr + req_idx * valid_mask_stride + k_offset,
-                    mask=k_mask,
-                    other=False,
-                )
-                o = tl.where(valid, o, float("-inf"))
-            tl.store(output_ptr + req_idx * topk + k_offset, o, mask=k_mask)
-
-        if COMPUTE_RANK:
-            # Match the original rank kernel's padded -inf comparisons.
-            padded_tail = (
-                vocab_size + ORIGINAL_RANK_BLOCK_SIZE - 1
-            ) // ORIGINAL_RANK_BLOCK_SIZE * ORIGINAL_RANK_BLOCK_SIZE - vocab_size
-            merged_rank += tl.where(sampled_logit == float("-inf"), padded_tail, 0)
-            tl.store(ranks_ptr + req_idx, merged_rank)
-    tle.distributed_barrier(mesh)
-
-
-@triton.jit
-def _logits_scores_and_ranks_kernel(
-    output_ptr,
-    ranks_ptr,
-    logits_ptr,
-    logits_stride,
-    token_ids_ptr,
-    token_ids_stride,
-    sampled_token_ids_ptr,
-    valid_mask_ptr,
-    valid_mask_stride,
-    num_scores,
-    vocab_size,
-    BLOCK_SIZE: tl.constexpr,
-    SCORES_BLOCK_SIZE: tl.constexpr,
-    HAS_MASK: tl.constexpr,
-    mesh: tl.constexpr,
-    CLUSTER_SIZE: tl.constexpr,
-):
-    req_idx = (tl.program_id(0) // CLUSTER_SIZE).to(tl.int64)
-    cluster_rank = tle.shard_id(mesh, "cluster_x")
-    row_ptr = logits_ptr + req_idx * logits_stride
-    sampled_token_id = tl.load(sampled_token_ids_ptr + req_idx)
-    sampled_logit = tl.load(row_ptr + sampled_token_id)
-
-    for j in range(
-        cluster_rank * SCORES_BLOCK_SIZE,
-        num_scores,
-        CLUSTER_SIZE * SCORES_BLOCK_SIZE,
-    ):
-        col = j + tl.arange(0, SCORES_BLOCK_SIZE)
-        col_mask = col < num_scores
-        token_ids = tl.load(
-            token_ids_ptr + req_idx * token_ids_stride + col,
-            mask=col_mask,
-            other=0,
-        )
-        scores = tl.load(row_ptr + token_ids, mask=col_mask).to(tl.float32)
-        if HAS_MASK:
-            valid = tl.load(
-                valid_mask_ptr + req_idx * valid_mask_stride + col,
-                mask=col_mask,
-                other=False,
-            )
-            scores = tl.where(valid, scores, float("-inf"))
-        tl.store(output_ptr + req_idx * num_scores + col, scores, mask=col_mask)
-
-    rank = 0
-    for i in range(cluster_rank * BLOCK_SIZE, vocab_size, CLUSTER_SIZE * BLOCK_SIZE):
-        block = i + tl.arange(0, BLOCK_SIZE)
-        valid = block < vocab_size
-        logits = tl.load(row_ptr + block, mask=valid, other=float("-inf"))
-        rank += tl.sum((valid & (logits >= sampled_logit)).to(tl.int32))
-
-    partial_rank = tle.gpu.alloc([1], dtype=tl.int32, layout=None, scope=tle.gpu.smem)
-    tl.store(tle.gpu.local_ptr(partial_rank, (0,)), rank)
-    tle.distributed_barrier(mesh)
-    if cluster_rank == 0:
-        merged_rank = 0
-        for peer in tl.static_range(CLUSTER_SIZE):
-            remote_rank = tle.remote(partial_rank, peer, scope=mesh)
-            merged_rank += tl.load(tle.gpu.local_ptr(remote_rank, (0,)))
-        # Match the original rank kernel's padded -inf comparisons.
-        padded_tail = (
-            vocab_size + ORIGINAL_RANK_BLOCK_SIZE - 1
-        ) // ORIGINAL_RANK_BLOCK_SIZE * ORIGINAL_RANK_BLOCK_SIZE - vocab_size
-        merged_rank += tl.where(sampled_logit == float("-inf"), padded_tail, 0)
-        tl.store(ranks_ptr + req_idx, merged_rank)
-    tle.distributed_barrier(mesh)
 
 
 @triton.jit
@@ -393,51 +167,24 @@ def compute_token_logprobs(
     # Cap the kernel's per-iteration width so very large num_logprobs requests
     # stream the gather in bounded-size chunks, avoiding excessive mem use.
     topk_block_size = min(triton.next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK)
-    if HAS_TLE:
-        if batch_size < _BATCH_CLUSTER_THRESHOLD:
-            cluster_size = _SMALL_BATCH_CLUSTER_SIZE
-            mesh = _SMALL_BATCH_MESH
-        else:
-            cluster_size = _LARGE_BATCH_CLUSTER_SIZE
-            mesh = _LARGE_BATCH_MESH
-        _tuned_logprob_kernel("logprob_tle_log_softmax", topk_block_size)[
-            (batch_size,)
-        ](
-            logprobs,
-            token_ranks if token_ranks is not None else logprobs,
-            logits,
-            logits.stride(0),
-            token_ids,
-            token_ids.stride(0),
-            sampled_token_ids if sampled_token_ids is not None else token_ids,
-            valid_mask if valid_mask is not None else token_ids,
-            valid_mask.stride(0) if valid_mask is not None else 0,
-            num_logprobs,
-            vocab_size,
-            COMPUTE_RANK=token_ranks is not None,
-            HAS_MASK=valid_mask is not None,
-            mesh=mesh,
-            CLUSTER_SIZE=cluster_size,
-        )
-    else:
-        _tuned_logprob_kernel("logprob_triton_scores_ranks", topk_block_size)[
-            (batch_size,)
-        ](
-            logprobs,
-            token_ranks if token_ranks is not None else logprobs,
-            logits,
-            logits.stride(0),
-            token_ids,
-            token_ids.stride(0),
-            sampled_token_ids if sampled_token_ids is not None else token_ids,
-            valid_mask if valid_mask is not None else token_ids,
-            valid_mask.stride(0) if valid_mask is not None else 0,
-            num_logprobs,
-            vocab_size,
-            COMPUTE_RANK=token_ranks is not None,
-            COMPUTE_LOGPROBS=True,
-            HAS_MASK=valid_mask is not None,
-        )
+    _tuned_logprob_kernel("logprob_triton_scores_ranks", topk_block_size)[
+        (batch_size,)
+    ](
+        logprobs,
+        token_ranks if token_ranks is not None else logprobs,
+        logits,
+        logits.stride(0),
+        token_ids,
+        token_ids.stride(0),
+        sampled_token_ids if sampled_token_ids is not None else token_ids,
+        valid_mask if valid_mask is not None else token_ids,
+        valid_mask.stride(0) if valid_mask is not None else 0,
+        num_logprobs,
+        vocab_size,
+        COMPUTE_RANK=token_ranks is not None,
+        COMPUTE_LOGPROBS=True,
+        HAS_MASK=valid_mask is not None,
+    )
     return logprobs
 
 
@@ -917,11 +664,11 @@ def _sorted_topk_indices(
     fused_ranks: torch.Tensor | None = None,
     fused_logprobs: bool = False,
 ) -> torch.Tensor:
-    """Portable chunk-sort and merge path, without TLE selection."""
+    """Chunk-sort and merge path for the MThreads backend."""
     vocab_size = logits.shape[-1]
     pack_sampled = sampled_token_ids is not None
     batch_size = logits.shape[0]
-    sort_chunk = 1024 if batch_size < _BATCH_CLUSTER_THRESHOLD else 512
+    sort_chunk = 1024 if batch_size < _BATCH_SORT_CHUNK_THRESHOLD else 512
     num_chunks = triton.cdiv(vocab_size, sort_chunk)
     padded_chunks = triton.next_power_of_2(num_chunks)
     sorted_stride = padded_chunks * sort_chunk
@@ -1020,7 +767,7 @@ def compute_topk_scores(
     fused_full = (
         max_per_req_token_ids == 0
         and num_logprobs == vocab_size
-        and vocab_size > (1024 if batch_size < _BATCH_CLUSTER_THRESHOLD else 512)
+        and vocab_size > (1024 if batch_size < _BATCH_SORT_CHUNK_THRESHOLD else 512)
     )
     if fused_full:
         scores = logits.new_empty((batch_size, vocab_size + 1), dtype=torch.float32)
@@ -1087,50 +834,24 @@ def compute_topk_scores(
         num_scores = logprob_token_ids.shape[1]
         scores = logits.new_empty((batch_size, num_scores), dtype=torch.float32)
         scores_block_size = min(triton.next_power_of_2(num_scores), _MAX_TOPK_BLOCK)
-        if HAS_TLE:
-            if batch_size < _BATCH_CLUSTER_THRESHOLD:
-                cluster_size = _SMALL_BATCH_CLUSTER_SIZE
-                mesh = _SMALL_BATCH_MESH
-            else:
-                cluster_size = _LARGE_BATCH_CLUSTER_SIZE
-                mesh = _LARGE_BATCH_MESH
-            _tuned_logprob_kernel("logprob_tle_logits_ranks", scores_block_size)[
-                (batch_size,)
-            ](
-                scores,
-                token_ranks,
-                logits,
-                logits.stride(0),
-                logprob_token_ids,
-                logprob_token_ids.stride(0),
-                sampled_token_ids,
-                valid_mask if max_per_req_token_ids else logprob_token_ids,
-                valid_mask.stride(0) if max_per_req_token_ids else 0,
-                num_scores,
-                vocab_size,
-                HAS_MASK=max_per_req_token_ids > 0,
-                mesh=mesh,
-                CLUSTER_SIZE=cluster_size,
-            )
-        else:
-            _tuned_logprob_kernel("logprob_triton_scores_ranks", scores_block_size)[
-                (batch_size,)
-            ](
-                scores,
-                token_ranks,
-                logits,
-                logits.stride(0),
-                logprob_token_ids,
-                logprob_token_ids.stride(0),
-                sampled_token_ids,
-                valid_mask if max_per_req_token_ids else logprob_token_ids,
-                valid_mask.stride(0) if max_per_req_token_ids else 0,
-                num_scores,
-                vocab_size,
-                COMPUTE_RANK=True,
-                COMPUTE_LOGPROBS=False,
-                HAS_MASK=max_per_req_token_ids > 0,
-            )
+        _tuned_logprob_kernel("logprob_triton_scores_ranks", scores_block_size)[
+            (batch_size,)
+        ](
+            scores,
+            token_ranks,
+            logits,
+            logits.stride(0),
+            logprob_token_ids,
+            logprob_token_ids.stride(0),
+            sampled_token_ids,
+            valid_mask if max_per_req_token_ids else logprob_token_ids,
+            valid_mask.stride(0) if max_per_req_token_ids else 0,
+            num_scores,
+            vocab_size,
+            COMPUTE_RANK=True,
+            COMPUTE_LOGPROBS=False,
+            HAS_MASK=max_per_req_token_ids > 0,
+        )
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
     return LogprobsTensors(
         logprob_token_ids=logprob_token_ids,
@@ -1198,16 +919,6 @@ def _fill_logprob_token_ids_kernel(
 @lru_cache(maxsize=64)
 def _tuned_logprob_kernel(name: str, tile_size: int):
     kernel, tile_name, key = {
-        "logprob_tle_log_softmax": (
-            _topk_log_softmax_kernel,
-            "TOPK_BLOCK_SIZE",
-            ["vocab_size", "topk", "CLUSTER_SIZE"],
-        ),
-        "logprob_tle_logits_ranks": (
-            _logits_scores_and_ranks_kernel,
-            "SCORES_BLOCK_SIZE",
-            ["vocab_size", "num_scores", "CLUSTER_SIZE"],
-        ),
         "logprob_triton_scores_ranks": (
             _triton_scores_and_ranks_kernel,
             "SCORES_BLOCK_SIZE",
@@ -1230,27 +941,17 @@ def _tuned_logprob_kernel(name: str, tile_size: int):
 class LogprobTokenIdsState:
     """Per-request override of which token ids' logprobs to return.
 
-    See `SamplingParams.logprob_token_ids`.
+    The input object must expose `logprob_token_ids`.
     """
 
     def __init__(self, max_num_reqs: int, device: torch.device):
         self.max_num_reqs = max_num_reqs
-        if HAS_VLLM_BUFFERS and runtime.device.vendor_name == "nvidia":
-            self.num_token_ids = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
-            self.token_ids = StagedWriteTensor(
-                (max_num_reqs, MAX_LOGPROB_TOKEN_IDS),
-                dtype=torch.int32,
-                device=device,
-            )
-        else:
-            self.num_token_ids = _DeviceBackedTensor(
-                (max_num_reqs,), torch.int32, device
-            )
-            self.token_ids = _DeviceBackedTensor(
-                (max_num_reqs, MAX_LOGPROB_TOKEN_IDS), torch.int32, device
-            )
+        self.num_token_ids = _DeviceBackedTensor((max_num_reqs,), torch.int32, device)
+        self.token_ids = _DeviceBackedTensor(
+            (max_num_reqs, MAX_LOGPROB_TOKEN_IDS), torch.int32, device
+        )
 
-    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
+    def add_request(self, req_idx: int, sampling_params: _SamplingParamsLike) -> None:
         token_ids = sampling_params.logprob_token_ids
         if not token_ids:
             self.num_token_ids.np[req_idx] = 0
