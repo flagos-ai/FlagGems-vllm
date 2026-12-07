@@ -73,6 +73,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
+from flaggems_vllm.runtime.backend._mthreads.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
@@ -135,6 +136,7 @@ __all__ = [
     "hc_combine",
     "ihc_pre",
     "inplace_fused_experts",
+    "mamba_mixer",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
