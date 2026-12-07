@@ -14,13 +14,16 @@
 
 """Distributed accuracy, Graph replay and shared synthetic benchmark inputs."""
 
+import ctypes
 import hashlib
 import json
+import os
 import tempfile
 import time
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -143,7 +146,9 @@ def load_fixture_weights(path, model_dims, head_dim):
 
 
 def run_candidate(inputs, **overrides):
-    if flaggems_vllm.vendor_name == "thead":
+    if inputs.hidden.device.type == "musa":
+        megapreattention = flaggems_vllm.megapreattention
+    elif flaggems_vllm.vendor_name == "thead":
         megapreattention = flaggems_vllm.megapreattention
         overrides.setdefault("mrope_mode", inputs.config.mrope_mode)
     else:
@@ -191,9 +196,9 @@ def make_inputs(
     mrope_mode="qwen",
     fixture_path=None,
     multimodal=False,
+    device="cuda",
 ):
-    from vllm.model_executor.layers.rotary_embedding import get_rope
-
+    is_musa = torch.device(device).type == "musa"
     hidden_size, q_heads, kv_heads = model_dims
     config = Config(
         q_heads // tp,
@@ -215,18 +220,19 @@ def make_inputs(
             weights["k_proj.weight"][kv_start : kv_start + config.kv_size],
             weights["v_proj.weight"][kv_start : kv_start + config.kv_size],
         )
-    ).to("cuda")
-    generator = torch.Generator(device="cuda").manual_seed(20261010 + rank + tokens)
+    ).to(device)
+    rng_device = "cpu" if is_musa else device
+    generator = torch.Generator(device=rng_device).manual_seed(20261010 + rank + tokens)
     hidden = (
         torch.randn(
             (tokens // tp, hidden_size),
             dtype=torch.bfloat16,
-            device="cuda",
+            device=rng_device,
             generator=generator,
         )
         * 0.05
-    )
-    position_base = torch.arange(tokens, device="cuda", dtype=torch.int64)
+    ).to(device)
+    position_base = torch.arange(tokens, device=device, dtype=torch.int64)
     positions = position_base.repeat(3, 1)
     slots = position_base.clone()
     if edge and flaggems_vllm.vendor_name == "thead" and rank == 0:
@@ -238,14 +244,14 @@ def make_inputs(
         positions[1].add_(13)
         positions[2].add_(29)
     if edge:
-        storage = torch.empty((3, tokens + 7), device="cuda", dtype=torch.int64)
+        storage = torch.empty((3, tokens + 7), device=device, dtype=torch.int64)
         positions = storage[:, :tokens]
         positions[0], positions[1], positions[2] = (
             position_base,
             position_base + 13,
             position_base + 29,
         )
-        slot_storage = torch.empty(tokens * 2, device="cuda", dtype=torch.int64)
+        slot_storage = torch.empty(tokens * 2, device=device, dtype=torch.int64)
         slots = slot_storage[::2]
         slots.copy_(position_base * 2 + 15)
         slots[-1] = -1
@@ -254,43 +260,55 @@ def make_inputs(
     cache = torch.full(
         (blocks, config.num_kv_heads, 128, 2 * head_dim),
         0.375,
-        device="cuda",
+        device=device,
         dtype=torch.bfloat16,
     )
     if edge:
         cache = torch.full(
             (128, config.num_kv_heads, blocks, 2 * head_dim),
             0.375,
-            device="cuda",
+            device=device,
             dtype=torch.bfloat16,
         ).permute(2, 1, 0, 3)
-    rope = get_rope(
-        head_dim,
-        tokens + 29,
-        is_neox_style=True,
-        rope_parameters={
-            "rope_type": "openpangu" if mrope_mode == "interleaved" else "default",
-            "rope_theta": 1.0e7,
-            "partial_rotary_factor": rotary_dim / head_dim,
-            "mrope_section": list(mrope_section),
-            "mrope_interleaved": True,
-        },
-        dtype=torch.bfloat16,
-    )
-    # Keep vLLM's native axis selection and match the kernels' FP32
-    # intermediates rather than rounding both rotation products to BF16.
-    rope.apply_rotary_emb.enable_fp32_compute = True
-    rope.cos_sin_cache = rope.cos_sin_cache.to("cuda", dtype=torch.bfloat16)
+    if is_musa:
+        # Build the same NeoX cache without requiring a vendor-specific vLLM wheel.
+        frequency = 1.0e7 ** (-torch.arange(0, rotary_dim, 2) / rotary_dim)
+        angles = torch.arange(tokens + 32)[:, None] * frequency
+        rope = None
+        cos_sin_cache = torch.cat((angles.cos(), angles.sin()), dim=-1).to(
+            device=device, dtype=torch.bfloat16
+        )
+    else:
+        from vllm.model_executor.layers.rotary_embedding import get_rope
+
+        rope = get_rope(
+            head_dim,
+            tokens + 29,
+            is_neox_style=True,
+            rope_parameters={
+                "rope_type": "openpangu" if mrope_mode == "interleaved" else "default",
+                "rope_theta": 1.0e7,
+                "partial_rotary_factor": rotary_dim / head_dim,
+                "mrope_section": list(mrope_section),
+                "mrope_interleaved": True,
+            },
+            dtype=torch.bfloat16,
+        )
+        # Match the kernels' FP32 intermediates in vLLM's native axis selection.
+        rope.apply_rotary_emb.enable_fp32_compute = True
+        cos_sin_cache = rope.cos_sin_cache = rope.cos_sin_cache.to(
+            device, dtype=torch.bfloat16
+        )
     inputs = Inputs(
         hidden,
         local,
         positions,
-        weights["q_norm.weight"].to("cuda"),
-        weights["k_norm.weight"].to("cuda"),
-        rope.cos_sin_cache,
+        weights["q_norm.weight"].to(device),
+        weights["k_norm.weight"].to(device),
+        cos_sin_cache,
         cache,
         slots,
-        torch.ones(1, device="cuda"),
+        torch.ones(1, device=device),
         dist.group.WORLD,
         config,
     )
@@ -323,9 +341,34 @@ def _reference_postprocess(inputs, rope, qkv):
 
     query = normalize(query, inputs.q_norm).reshape(t, c.q_size)
     key = normalize(key.view(t, c.num_kv_heads, c.head_dim), inputs.k_norm)
-    # The OpenPangu subclass overrides forward, while Qwen supplies forward_native.
-    apply_rope = rope.forward if c.mrope_mode == "interleaved" else rope.forward_native
-    query, key = apply_rope(inputs.positions, query, key)
+    if rope is None:
+        frequency = torch.arange(c.rotary_dim // 2, device=inputs.hidden.device)
+        axis = torch.zeros_like(frequency)
+        axis[1 : 3 * c.mrope_section[1] : 3] = 1
+        axis[2 : 3 * c.mrope_section[2] : 3] = 2
+        position = inputs.positions[axis].transpose(0, 1)
+        cos = inputs.rope[position, frequency].float().unsqueeze(1)
+        sin = inputs.rope[position, frequency + c.rotary_dim // 2].float().unsqueeze(1)
+
+        def rotate(x):
+            first, second = x[..., : c.rotary_dim].float().chunk(2, dim=-1)
+            return torch.cat(
+                (
+                    first * cos - second * sin,
+                    second * cos + first * sin,
+                    x[..., c.rotary_dim :],
+                ),
+                dim=-1,
+            ).to(torch.bfloat16)
+
+        query = rotate(query.view(t, c.num_q_heads, c.head_dim)).reshape(t, c.q_size)
+        key = rotate(key)
+    else:
+        # OpenPangu overrides forward, while Qwen supplies forward_native.
+        apply_rope = (
+            rope.forward if c.mrope_mode == "interleaved" else rope.forward_native
+        )
+        query, key = apply_rope(inputs.positions, query, key)
     valid = inputs.slots >= 0
     slots = inputs.slots[valid]
     block, offset = slots // inputs.cache.shape[2], slots % inputs.cache.shape[2]
@@ -1165,3 +1208,165 @@ def test_megapreattention_large_cache_offsets():
     output = torch.empty(4, dtype=torch.int64, device="cuda")
     probe[(4,)](output, (1 << 21) + 7)
     assert output.tolist() == [(1 << 32) + (head << 30) + 7 * 512 for head in range(4)]
+
+
+def musa_capture_node_types(device):
+    """Read the graph being captured on this stream using the MUSA runtime."""
+    rt = ctypes.CDLL("libmusart.so")
+    get_capture = rt.musaStreamGetCaptureInfo_v2
+    get_capture.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    get_nodes = rt.musaGraphGetNodes
+    get_nodes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    get_type = rt.musaGraphNodeGetType
+    get_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+
+    def check(code, operation):
+        assert code == 0, f"{operation} failed with MUSA error {code}"
+
+    stream = torch.musa.current_stream(device).musa_stream
+    active, graph = ctypes.c_int(), ctypes.c_void_p()
+    check(
+        get_capture(
+            stream, ctypes.byref(active), None, ctypes.byref(graph), None, None
+        ),
+        "get active capture graph",
+    )
+    assert active.value == 1 and graph.value
+    count = ctypes.c_size_t()
+    check(get_nodes(graph, None, ctypes.byref(count)), "count graph nodes")
+    if not count.value:
+        return []
+    nodes = (ctypes.c_void_p * count.value)()
+    check(get_nodes(graph, nodes, ctypes.byref(count)), "get graph nodes")
+    types = []
+    for node in nodes:
+        kind = ctypes.c_int()
+        check(get_type(node, ctypes.byref(kind)), "get graph node type")
+        types.append(kind.value)
+    return types
+
+
+def capture_musa_candidate(inputs):
+    from flaggems_vllm.runtime.backend._mthreads.ops import _mp31_megapreattention
+
+    graph = torch.musa.MUSAGraph()
+    with patch.object(
+        _mp31_megapreattention,
+        "launch_native",
+        wraps=_mp31_megapreattention.launch_native,
+    ) as native_launch:
+        with torch.musa.graph(graph):
+            before = musa_capture_node_types(inputs.hidden.device)
+            output = run_candidate(inputs)
+            after = musa_capture_node_types(inputs.hidden.device)
+    native_launch.assert_called_once()
+    assert before == [] and after == [0], (before, after)  # musaGraphNodeTypeKernel
+    return graph, output
+
+
+def _musa_graph_worker(rank, tp, tokens, model_dims, backend, edge, rendezvous):
+    import torch_musa  # noqa: F401
+
+    torch.musa.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=tp,
+        timeout=timedelta(seconds=120),
+    )
+    graph = None
+    try:
+        inputs, rope = make_inputs(
+            tokens,
+            tp,
+            rank,
+            device=f"musa:{rank}",
+            edge=edge,
+            model_dims=model_dims,
+            mrope_section=(14, 8, 10) if edge else (11, 11, 10),
+            eps=3e-6 if edge else 1e-6,
+        )
+        if backend == "mccl":
+            inputs.group = dist.new_group(backend="mccl")
+        # Keep some ranks aligned while offsetting hidden and weight pointers.
+        if edge:
+            offsets = {"hidden": 0, "weight": 0 if tp == 2 else 1}
+            for field, rank_to_offset in offsets.items():
+                value = getattr(inputs, field)
+                if rank == rank_to_offset:
+                    storage = value.new_empty(value.numel() + 1)
+                    shifted = storage[1:].view_as(value)
+                    shifted.copy_(value)
+                    assert shifted.is_contiguous() and shifted.data_ptr() % 16 == 2
+                    setattr(inputs, field, shifted)
+                else:
+                    assert value.data_ptr() % 16 == 0
+        for _ in range(3):
+            run_candidate(inputs)
+        torch.musa.synchronize()
+        dist.barrier()
+        graph, actual = capture_musa_candidate(inputs)
+        for index, scale in enumerate((1.0, -0.75, -1.25)):
+            if index:
+                inputs.hidden.mul_(scale)
+                inputs.weight.mul_(scale)
+                inputs.positions.add_(1)
+                inputs.slots[1::7].fill_(-1)
+            inputs.cache.fill_(0.375)
+            reference_cache = torch.full_like(inputs.cache, 0.375)
+            expected = independent_reference(
+                replace(inputs, weight=inputs.weight.clone(), cache=reference_cache),
+                rope,
+                reference_group=dist.group.WORLD,
+            )
+            dist.barrier()
+            graph.replay()
+            torch.musa.synchronize()
+            check_outputs(actual, expected, inputs.cache, reference_cache)
+    finally:
+        if graph is not None:
+            graph.reset()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "tp,tokens,model_dims,backend,edge",
+    [
+        (2, 4096, (2048, 16, 2), "mccl", False),
+        (2, 16384, (2048, 16, 2), "gloo", True),
+        (4, 8192, (2048, 16, 2), "mccl", False),
+        (4, 16384, (5120, 24, 4), "gloo", True),
+    ],
+)
+def test_megapreattention_musa_single_kernel(tp, tokens, model_dims, backend, edge):
+    if flaggems_vllm.vendor_name != "mthreads":
+        pytest.skip("requires Moore Threads accelerators")
+    pytest.importorskip("torch_musa")
+    if not os.environ.get("FLAGGEMS_MUSA_MEGA_NATIVE_DIR"):
+        pytest.skip("FLAGGEMS_MUSA_MEGA_NATIVE_DIR must point to built MP31 libraries")
+    if torch.musa.device_count() < tp or any(
+        torch.musa.get_device_capability(rank) != (3, 1)
+        or torch.musa.get_device_properties(rank).multi_processor_count != 60
+        for rank in range(tp)
+    ):
+        pytest.skip(f"requires {tp} MP31 devices with 60 multiprocessors")
+    from torch import multiprocessing as mp
+
+    with tempfile.TemporaryDirectory() as directory:
+        mp.spawn(
+            _musa_graph_worker,
+            nprocs=tp,
+            args=(tp, tokens, model_dims, backend, edge, f"file://{directory}/store"),
+        )
