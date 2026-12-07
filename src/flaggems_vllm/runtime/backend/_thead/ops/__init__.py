@@ -50,6 +50,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._thead.ops.fused_q import fused_q
+from flaggems_vllm.runtime.backend._thead.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._thead.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
 )
@@ -102,6 +103,7 @@ __all__ = [
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
+    "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
