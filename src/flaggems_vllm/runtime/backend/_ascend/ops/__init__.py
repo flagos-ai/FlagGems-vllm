@@ -14,6 +14,7 @@
 
 
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.runtime.backend._ascend.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -70,12 +71,22 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_ds_m
 from flaggems_vllm.runtime.backend._ascend.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_mla_kv_concat import (
+    fused_mla_kv_concat,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
     fused_experts_impl,
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._ascend.ops.fused_q import fused_q
+from flaggems_vllm.runtime.backend._ascend.ops.fused_qk_norm_rope import (
+    fused_qk_norm_rope,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_qk_rmsnorm_rope_gate import (
+    fused_qk_rmsnorm_rope_gate,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
 )
@@ -119,9 +130,11 @@ from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
     lightning_indexer,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
+from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import mhc_post
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_sinkhorn
 from flaggems_vllm.runtime.backend._ascend.ops.pack_seq import pack_seq_triton
@@ -137,6 +150,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import 
     per_token_group_quant_fp8,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import persistent_topk
+from flaggems_vllm.runtime.backend._ascend.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatter_
 from flaggems_vllm.runtime.backend._ascend.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
@@ -189,6 +203,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.topk_softplus_sqrt import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.trace_replay import apply_trace_tokens
 from flaggems_vllm.runtime.backend._ascend.ops.unpack_seq import unpack_seq_triton
+from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
+    v2_apply_penalties,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_temperature import (
+    v2_apply_temperature,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
 
 __all__ = [
@@ -219,10 +239,15 @@ __all__ = [
     "fused_inv_rope_int8_quant",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
+    "fused_mla_kv_concat",
+    "fused_norm_rope",
     "fused_q",
     "fused_q_kv_rmsnorm",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
     "gather_conv_state",
     "gather_kda_state",
+    "gather_sampler_output",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "group_list_cumsum",
@@ -239,7 +264,9 @@ __all__ = [
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
     "lightning_indexer",
+    "mamba_mixer",
     "matmul_persistent",
+    "mega_gate",
     "mhc_post",
     "npu_mhc_pre_clamp_sinkhorn",
     "outplace_fused_experts",
@@ -249,6 +276,7 @@ __all__ = [
     "paged_scatter_triton",
     "per_token_group_quant_fp8",
     "persistent_topk",
+    "ple_conv",
     "ple_state_scatter_",
     "prepare_compressor_workspace",
     "quant_lightning_indexer",
@@ -276,4 +304,6 @@ __all__ = [
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "unpack_seq_triton",
+    "v2_apply_penalties",
+    "v2_apply_temperature",
 ]

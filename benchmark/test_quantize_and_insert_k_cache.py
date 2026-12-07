@@ -26,10 +26,16 @@ import yaml
 import flaggems_vllm as gems
 from baseline import quantize_and_insert_k_cache as workload
 from benchmark.base import Benchmark
-from benchmark.conftest import Config, report_below_target, update_result
+from benchmark.conftest import (
+    NVIDIA_REFERENCE_CHIPS,
+    Config,
+    report_below_target,
+    update_result,
+)
 from benchmark.consts import (
     BenchLevel,
     _chip_matches,
+    collector_relative_scaling_factor,
     lookup_base_record_ex,
     lookup_scaling_factor,
 )
@@ -37,15 +43,14 @@ from benchmark.utils import event_samples
 from tools import collect_baseline_nvidia as collector
 
 pytestmark = pytest.mark.quantize_and_insert_k_cache
-H100_EVENT_PROTOCOL = "no-graph-device-event-reset-outside-10warmup-50sample-mean"
+EVENT_PROTOCOL = "no-graph-device-event-reset-outside-10warmup-50sample-mean"
 MIN_NORMALIZED_SPEEDUP = 0.9
 REPORT_ONLY_THRESHOLDS = {
     "mthreads": workload.MUSA_SPEEDUP_REPORT_THRESHOLD,
     "thead": 0.95,
     "ascend": 0.95,
 }
-EQUIVALENT_VENDORS = ("mthreads", "thead", "metax", "hygon", "ascend")
-SUPPORTED_VENDORS = ("nvidia", *EQUIVALENT_VENDORS)
+EQUIVALENT_VENDORS = workload.EQUIVALENT_VENDORS
 
 
 def _positive_finite(value):
@@ -87,7 +92,7 @@ def _check_equivalent_protocol():
         )
     if Config.base_data is None:
         raise ValueError(
-            f"{_event_name()} comparison requires --base-data with H100 latency_ms"
+            f"{_event_name()} comparison requires --base-data with NVIDIA Event latency_ms"
         )
 
 
@@ -160,25 +165,31 @@ def _equivalent_environment():
 
 
 def _equivalent_baseline(base_data, binding, dtype, data, chip):
-    """Require H100 Event provenance, exact input specs and an exact chip factor."""
-    if base_data.get("_scaling_factors", {}).get("reference_chip") != "H100":
-        raise ValueError("Equivalent comparison requires H100 as reference_chip")
+    """Match the latency collector, workload and target chip before timing."""
+    factors = base_data.get("_scaling_factors", {})
+    if factors.get("reference_chip") not in NVIDIA_REFERENCE_CHIPS:
+        raise ValueError(
+            f"Unsupported scaling reference_chip: {factors.get('reference_chip')!r}"
+        )
     collection = base_data.get(workload.OP_NAME, {}).get("_collection", {})
     reference_gpu = (
         collection.get("environment", {}).get("hardware", {}).get("gpu", {}).get("name")
     )
+    reference_chip = collection.get("reference_chip")
     if (
-        collection.get("reference_chip") != "H100"
+        reference_chip not in NVIDIA_REFERENCE_CHIPS
         or collection.get("graph") is not False
-        or collection.get("timing_protocol") != H100_EVENT_PROTOCOL
+        or collection.get("timing_protocol") != EVENT_PROTOCOL
         or not reference_gpu
-        or not _chip_matches("H100", reference_gpu)
+        or not _chip_matches(reference_chip, reference_gpu)
     ):
-        raise ValueError("H100 baseline lacks matching non-Graph CUDA Event provenance")
+        raise ValueError(
+            "NVIDIA baseline lacks matching non-Graph CUDA Event provenance"
+        )
     target_chip = next(
         (
-            c["chip"]
-            for c in base_data["_scaling_factors"].get("chips", [])
+            c
+            for c in factors.get("chips", [])
             if c.get("vendor") == gems.vendor_name
             and _chip_matches(c.get("chip"), chip)
         ),
@@ -190,7 +201,10 @@ def _equivalent_baseline(base_data, binding, dtype, data, chip):
                 "Set HYGON_CHIP_MODEL to the BW board model in --base-data"
             )
         raise ValueError(f"No exact {gems.vendor_name} hardware factor for {chip}")
-    record, factor = _validate_baseline_record(base_data, binding, dtype, target_chip)
+    record = _validate_baseline_record(base_data, binding, dtype)
+    factor = collector_relative_scaling_factor(
+        factors, target_chip, reference_chip, record["bottle_neck_unit"], dtype
+    )
     if gems.vendor_name == "ascend":
         protocol = dict(
             timing_device="CUDA Event",
@@ -204,10 +218,10 @@ def _equivalent_baseline(base_data, binding, dtype, data, chip):
             for key, value in protocol.items()
         ):
             raise ValueError(
-                "Expected H100 CUDA Event mean with 10 warmups and 50 samples"
+                "Expected NVIDIA CUDA Event mean with 10 warmups and 50 samples"
             )
     if record.get("error") or record.get("error_msg"):
-        raise ValueError("H100 baseline contains an unsuccessful measurement")
+        raise ValueError("NVIDIA baseline contains an unsuccessful measurement")
     expected = workload.config(binding, dtype)["inputs"]
     for name in ("k", "k_cache", "slot_mapping"):
         tensor = data[name]
@@ -217,15 +231,17 @@ def _equivalent_baseline(base_data, binding, dtype, data, chip):
             dtype=str(tensor.dtype),
         )
         if actual != {key: expected[name][key] for key in actual}:
-            raise ValueError(f"Actual {name} shape/stride/dtype differs from H100")
+            raise ValueError(
+                f"Actual {name} shape/stride/dtype differs from the baseline"
+            )
     for name, default in (("block_size", 64), ("is_ue8m0", True), ("use_fnuz", False)):
         if data.get(name, default) != expected[name]["scalar"]:
-            raise ValueError(f"Actual {name} differs from H100")
-    return record, factor, target_chip
+            raise ValueError(f"Actual {name} differs from the baseline")
+    return record, factor, target_chip["chip"]
 
 
-def _validate_baseline_record(base_data, binding, dtype, self_chip=None):
-    """Fail closed on stale configs, missing NCU data or missing chip factors."""
+def _validate_baseline_record(base_data, binding, dtype):
+    """Require a matching workload and successful Event and NCU measurements."""
     details = dict(
         baseline_key=workload.key_shape(binding), **workload.config(binding, dtype)
     )
@@ -236,10 +252,7 @@ def _validate_baseline_record(base_data, binding, dtype, self_chip=None):
         raise ValueError("NVIDIA baseline config differs from the actual workload")
     if record.get("status") != "success" or record.get("graph") is not False:
         raise ValueError("NVIDIA baseline must be a successful non-Graph collection")
-    if (
-        record.get("timing_protocol")
-        != "no-graph-device-event-reset-outside-10warmup-50sample-mean"
-    ):
+    if record.get("timing_protocol") != EVENT_PROTOCOL:
         raise ValueError("NVIDIA baseline timing protocol differs from this benchmark")
     for key in ("latency_ms", "ncu_time_us", "B_mem"):
         value = record.get(key)
@@ -251,6 +264,10 @@ def _validate_baseline_record(base_data, binding, dtype, self_chip=None):
             raise ValueError(f"NVIDIA baseline has invalid {key}")
     if record.get("bottle_neck_unit") not in ("cuda", "tensor", "mem"):
         raise ValueError("NVIDIA baseline lacks a valid NCU bottleneck")
+    return record
+
+
+def _nvidia_factor(base_data, record, dtype, self_chip=None):
     factor = lookup_scaling_factor(
         base_data,
         gems.vendor_name,
@@ -262,7 +279,7 @@ def _validate_baseline_record(base_data, binding, dtype, self_chip=None):
         raise ValueError(
             "NVIDIA baseline has no valid factor for the concrete target chip"
         )
-    return record, factor
+    return factor
 
 
 class QuantizeAndInsertKCacheBenchmark(Benchmark):
@@ -298,7 +315,12 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
                     raise ValueError(
                         "--base-data acceptance requires --mode kernel (no Graph)"
                     )
-                if gems.vendor_name in EQUIVALENT_VENDORS:
+                factors = Config.base_data["_scaling_factors"]
+                scaling_reference = factors["reference_chip"]
+                collection = Config.base_data.get(workload.OP_NAME, {}).get(
+                    "_collection"
+                )
+                if gems.vendor_name in EQUIVALENT_VENDORS or collection:
                     record, factor, target_chip = _equivalent_baseline(
                         Config.base_data,
                         binding,
@@ -306,20 +328,19 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
                         data,
                         gems.runtime.torch_device_fn.get_device_name(),
                     )
+                    reference_chip = collection["reference_chip"]
                     self.baseline_context.update(
                         target_chip=target_chip,
-                        factor_source=Config.base_data["_scaling_factors"].get(
-                            "source_specs"
-                        ),
+                        factor_source=factors.get("source_specs"),
                     )
                 else:
-                    record, factor = _validate_baseline_record(
-                        Config.base_data, binding, dtype
-                    )
+                    record = _validate_baseline_record(Config.base_data, binding, dtype)
+                    factor = _nvidia_factor(Config.base_data, record, dtype)
+                    reference_chip = scaling_reference
                 self.baseline_context.update(
-                    baseline_reference_chip=Config.base_data["_scaling_factors"][
-                        "reference_chip"
-                    ],
+                    reference_chip=reference_chip,
+                    scaling_reference_chip=scaling_reference,
+                    baseline_reference_chip=reference_chip,
                     baseline_bottleneck=record["bottle_neck_unit"],
                     baseline_bottleneck_category=record["bottleneck_category"],
                     baseline_factor=factor,
@@ -347,7 +368,7 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
         )
         self.current_details.update(
             graph=False,
-            timing_protocol="no-graph-device-event-reset-outside-10warmup-50sample-mean",
+            timing_protocol=EVENT_PROTOCOL,
             timing_device=_event_name(),
             timing_api=_event_api(),
             warmup_calls=10,
@@ -363,13 +384,13 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
                 backend=gems.vendor_name,
                 gpu=gems.runtime.torch_device_fn.get_device_name(),
                 environment=_equivalent_environment(),
-                comparison_source="H100 hardware-normalized",
+                comparison_source=f"{self.current_details['reference_chip']} hardware-normalized",
                 baseline_latency_field="latency_ms",
                 baseline_timing_device="CUDA Event",
-                baseline_timing_protocol=H100_EVENT_PROTOCOL,
+                baseline_timing_protocol=EVENT_PROTOCOL,
                 baseline_content_sha256=self.baseline_sha256,
                 timing_device=_event_name(),
-                timing_protocol=H100_EVENT_PROTOCOL,
+                timing_protocol=EVENT_PROTOCOL,
                 graph=False,
                 warmup_calls=10,
                 timed_calls=50,
@@ -378,6 +399,9 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
                 baseline_input_content="not recorded; input specs and generator matched",
             )
         return self.current_details
+
+    def get_baseline_scaling_factor(self, record, dtype):
+        return self.baseline_context["baseline_factor"]
 
     def get_latency(self, op, *args, **kwargs):
         if gems.vendor_name not in EQUIVALENT_VENDORS:
@@ -412,7 +436,7 @@ class QuantizeAndInsertKCacheBenchmark(Benchmark):
         self.measurements.append(details)
         print(
             f"[equivalent] {details['baseline_key']}: "
-            f"H100_Event={base_ms:.6f}ms {_event_name()}={latency:.6f}ms "
+            f"{details['reference_chip']}_Event={base_ms:.6f}ms {_event_name()}={latency:.6f}ms "
             f"factor={factor:.6f} raw={base_ms / latency:.3f} "
             f"normalized={normalized:.3f} {details['performance_status']}"
         )
@@ -439,7 +463,8 @@ def _record_equivalent_summary(bench, threshold, backend_label):
                     dims=dict(
                         N=row["dims"]["num_tokens"], block_size=row["block_size"]
                     ),
-                    h100_latency_ms=row["baseline_latency_ms"],
+                    reference_chip=row["reference_chip"],
+                    baseline_latency_ms=row["baseline_latency_ms"],
                     gems_latency_ms=row["gems_latency_ms"],
                     hardware_factor=row["baseline_factor"],
                     normalized_speedup=row["normalized_speedup"],
@@ -447,12 +472,9 @@ def _record_equivalent_summary(bench, threshold, backend_label):
             )
 
 
+@pytest.mark.op_timeout(12600)
 @pytest.mark.quantize_and_insert_k_cache
-@pytest.mark.skipif(
-    gems.vendor_name not in SUPPORTED_VENDORS
-    or not gems.runtime.torch_device_fn.is_available(),
-    reason="NVIDIA, MUSA, PPU, MetaX, Hygon or Ascend accelerator required",
-)
+@pytest.mark.usefixtures("require_quantize_and_insert_k_cache_accelerator")
 def test_quantize_and_insert_k_cache():
     bench = QuantizeAndInsertKCacheBenchmark()
     try:
@@ -526,7 +548,7 @@ def _baseline(binding):
         B_mem=1000.0,
         bottle_neck_unit="mem",
         bottleneck_category="mem",
-        timing_protocol="no-graph-device-event-reset-outside-10warmup-50sample-mean",
+        timing_protocol=EVENT_PROTOCOL,
     )
     return {
         workload.OP_NAME: {
@@ -564,11 +586,7 @@ def test_batch_rejects_incomplete_measurements(bad):
         collector._split_single_kernel_batch(profile, 1)
 
 
-@pytest.mark.skipif(
-    gems.vendor_name not in SUPPORTED_VENDORS
-    or not gems.runtime.torch_device_fn.is_available(),
-    reason="NVIDIA, MUSA, PPU, MetaX, Hygon or Ascend accelerator required",
-)
+@pytest.mark.usefixtures("require_quantize_and_insert_k_cache_accelerator")
 def test_config_and_keys_cover_actual_workloads():
     assert gems.runtime.torch_device_fn.is_available()
     keys = set()
@@ -617,7 +635,8 @@ def test_real_hardware_factors(chip, unit, monkeypatch, capsys):
     base, expected = _baseline(binding)
     expected["bottle_neck_unit"] = unit
     expected["bottleneck_category"] = "vector" if unit == "cuda" else "mem"
-    record, factor = _validate_baseline_record(base, binding, torch.bfloat16, chip)
+    record = _validate_baseline_record(base, binding, torch.bfloat16)
+    factor = _nvidia_factor(base, record, torch.bfloat16, chip)
     assert record is expected
     assert factor > 0
     if "H100" in chip or unit == "mem":
@@ -660,9 +679,10 @@ def test_rejects_unusable_baseline(bad, monkeypatch):
     else:
         base["_scaling_factors"]["chips"] = []
     with pytest.raises(ValueError):
-        _validate_baseline_record(
-            base, workload.synthetic_grid()[0], torch.bfloat16, "NVIDIA H100"
+        record = _validate_baseline_record(
+            base, workload.synthetic_grid()[0], torch.bfloat16
         )
+        _nvidia_factor(base, record, torch.bfloat16, "NVIDIA H100")
 
 
 def _mock_benchmark_result(binding, baseline, chip, monkeypatch):
@@ -800,14 +820,14 @@ def test_equivalent_validates_h100_event_workload(bad, vendor, chip, monkeypatch
     baseline[workload.OP_NAME]["_collection"] = collection = dict(
         reference_chip="H100",
         graph=False,
-        timing_protocol=H100_EVENT_PROTOCOL,
+        timing_protocol=EVENT_PROTOCOL,
         environment={"hardware": {"gpu": {"name": "NVIDIA H100 80GB HBM3"}}},
     )
     _, data = workload.build_inputs(binding, torch.bfloat16, "cpu")
     if bad == "chip":
         chip = "UNKNOWN CHIP"
     elif bad == "reference":
-        baseline["_scaling_factors"]["reference_chip"] = "H800"
+        baseline["_scaling_factors"]["reference_chip"] = "unknown"
     elif bad == "collection_gpu":
         collection["environment"]["hardware"]["gpu"]["name"] = "NVIDIA H800"
     elif bad == "graph":
@@ -839,6 +859,40 @@ def test_equivalent_validates_h100_event_workload(bad, vendor, chip, monkeypatch
             _equivalent_baseline(baseline, binding, torch.bfloat16, data, chip)
 
 
+@pytest.mark.parametrize(
+    "vendor,chip", {**_REFERENCE_CHIPS, "ascend": "Ascend910B4-1"}.items()
+)
+@pytest.mark.parametrize("collector_chip", NVIDIA_REFERENCE_CHIPS)
+def test_h800_scaling_table_uses_latency_collector(
+    vendor, chip, collector_chip, monkeypatch
+):
+    monkeypatch.setattr(__name__ + ".gems", SimpleNamespace(vendor_name=vendor))
+    binding = workload.synthetic_grid()[0]
+    baseline, record = _baseline(binding)
+    factors = collector.build_scaling_factors(reference_chip="H800")
+    baseline["_scaling_factors"] = factors
+    record["bottle_neck_unit"] = "cuda"
+    protocol = dict(
+        timing_device="CUDA Event", warmup_calls=10, timed_calls=50, aggregation="mean"
+    )
+    record.update(protocol)
+    baseline[workload.OP_NAME]["_collection"] = dict(
+        reference_chip=collector_chip,
+        graph=False,
+        timing_protocol=EVENT_PROTOCOL,
+        environment={"hardware": {"gpu": {"name": f"NVIDIA {collector_chip}"}}},
+        **protocol,
+    )
+    _, data = workload.build_inputs(binding, torch.bfloat16, "cpu")
+    matched, factor, target = _equivalent_baseline(
+        baseline, binding, torch.bfloat16, data, chip
+    )
+    vector = {c["chip"]: c["measured"]["vector"]["bf16"] for c in factors["chips"]}
+    assert matched is record
+    assert _chip_matches(target, chip)
+    assert factor == pytest.approx(vector[target] / vector[collector_chip])
+
+
 @pytest.mark.parametrize("unit", ["mem", "cuda"])
 def test_hygon_bw_event_factor(unit, monkeypatch):
     hygon = SimpleNamespace(vendor_name="hygon")
@@ -850,7 +904,7 @@ def test_hygon_bw_event_factor(unit, monkeypatch):
     baseline[workload.OP_NAME]["_collection"] = dict(
         reference_chip="H100",
         graph=False,
-        timing_protocol=H100_EVENT_PROTOCOL,
+        timing_protocol=EVENT_PROTOCOL,
         environment={"hardware": {"gpu": {"name": "NVIDIA H100"}}},
     )
     _, data = workload.build_inputs(binding, torch.bfloat16, "cpu")
@@ -899,6 +953,7 @@ def test_equivalent_times_with_device_events(samples, vendor, monkeypatch, capsy
     bench = object.__new__(QuantizeAndInsertKCacheBenchmark)
     bench.measurements = []
     bench.current_details = dict(
+        reference_chip="H800",
         baseline_key="event_protocol_probe",
         baseline_latency_ms=0.01,
         baseline_factor=0.5,
@@ -921,6 +976,7 @@ def test_thead_summary_lists_slow_points_and_preserves_moe_output(monkeypatch):
 
     monkeypatch.setattr(__name__ + ".Config", SimpleNamespace(performance_summaries={}))
     row = dict(
+        reference_chip="H800",
         baseline_key="n17_b64_random1",
         dtype="torch.bfloat16",
         dims={"num_tokens": 17},

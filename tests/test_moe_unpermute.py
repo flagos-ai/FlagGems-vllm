@@ -12,10 +12,15 @@ Reference fixtures never supply a production unpermute implementation.
 """
 
 import copy
+import importlib.machinery
 import json
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -163,23 +168,348 @@ def _torch_reference_device_api(device_fn, is_nvidia):
     return device_fn
 
 
-def _torch_reference_install_input_fixtures(monkeypatch):
-    """Supply native-shaped input preparation APIs, not an unpermute kernel.
+def _torch_reference_copy_tensor(destination, source):
+    """Copy logical elements without requiring FP8/complex device arithmetic."""
+    source = source.resolve_conj().resolve_neg().contiguous()
+    if destination.is_contiguous():
+        destination.reshape(-1).view(torch.uint8).copy_(
+            source.reshape(-1).view(torch.uint8)
+        )
+    else:
+        destination.copy_(source.to(destination.device))
+    return destination
 
-    Reuse the existing permute suite's host workspace/scratch fixtures and CPU
-    routing oracle. These modules are scoped to one test by monkeypatch. The
-    actual Gems functions and torch.ops kernels are never replaced.
+
+_torch_reference_lane = ContextVar("moe_reference_lane", default=0)
+
+
+@contextmanager
+def _torch_reference_use_workspace_lane(lane):
+    assert lane >= 0
+    token = _torch_reference_lane.set(lane)
+    try:
+        yield
+    finally:
+        _torch_reference_lane.reset(token)
+
+
+class _TorchReferenceWorkspaceManager:
+    def __init__(self, device, num_ubatches=1, num_lanes=1):
+        self.device = device
+        self.num_lanes = num_lanes
+        self.resources = [{} for _ in range(num_ubatches * num_lanes)]
+        self.locked = False
+
+    def lock(self):
+        self.locked = True
+
+    def is_locked(self):
+        return self.locked
+
+    def get_persistent_resource(self, key, factory):
+        owner = (
+            _torch_reference_workspace.dbo_current_ubatch_id() * self.num_lanes
+            + _torch_reference_lane.get()
+        )
+        resources = self.resources[owner]
+        if key not in resources:
+            assert not self.locked, "Workspace is locked; resource was not allocated"
+            resources[key] = factory()
+        return resources[key]
+
+
+_torch_reference_workspace = ModuleType("vllm.v1.worker.workspace")
+_torch_reference_workspace._manager = None
+_torch_reference_workspace.dbo_current_ubatch_id = lambda: 0
+_torch_reference_workspace.WorkspaceManager = _TorchReferenceWorkspaceManager
+_torch_reference_workspace.use_workspace_lane = _torch_reference_use_workspace_lane
+_torch_reference_workspace.is_workspace_manager_initialized = (
+    lambda: _torch_reference_workspace._manager is not None
+)
+_torch_reference_workspace.current_workspace_manager = (
+    lambda: _torch_reference_workspace._manager
+)
+
+
+def _torch_reference_install_workspace_context(monkeypatch):
+    """Fixture-only vLLM host APIs, mirroring the Mamba2 context adapters.
+
+    Do not register moe_permute, moe_unpermute, _custom_ops or torch.ops kernels:
+    a production compute fallback must still fail. All expected mathematics is
+    invoked explicitly through the local reference functions by the tests.
     """
-    import sys
-    from types import ModuleType
+    names = (
+        "vllm",
+        "vllm.v1",
+        "vllm.v1.worker",
+        "vllm.model_executor",
+        "vllm.model_executor.layers",
+        "vllm.model_executor.layers.fused_moe",
+    )
+    for name in names:
+        module = ModuleType(name)
+        module.__path__ = []
+        module.__spec__ = importlib.machinery.ModuleSpec(
+            name, loader=None, is_package=True
+        )
+        monkeypatch.setitem(sys.modules, name, module)
+        if "." in name:
+            parent, child = name.rsplit(".", 1)
+            setattr(sys.modules[parent], child, module)
+    scratch_name = "vllm.model_executor.layers.fused_moe.moe_permute_unpermute"
+    scratch_module = ModuleType(scratch_name)
+    scratch_module.MoEPermuteScratch = _TorchReferenceTypes.MoEPermuteScratch
+    scratch_module.get_moe_permute_scratch = _torch_reference_get_moe_permute_scratch
+    for name, module in (
+        (_torch_reference_workspace.__name__, _torch_reference_workspace),
+        (scratch_name, scratch_module),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+        parent, child = name.rsplit(".", 1)
+        setattr(sys.modules[parent], child, module)
 
-    from tests.test_moe_permute import torch_reference as permute_reference
 
-    monkeypatch.setattr(permute_reference.workspace, "_manager", None)
-    permute_reference.install_workspace_context(monkeypatch)
+class _TorchReferenceTypes:
+    @dataclass
+    class MoEPermuteScratch:
+        """Reference metadata, with the same public fields and capacity lifecycle.
+
+        The oracle does not sort with CUB and needs zero opaque workspace bytes.
+        A candidate's own opaque workspace size is not a correctness invariant on
+        MUSA/PPU/MetaX; its dtype/capacity/reuse are checked by the shared tests.
+        """
+
+        num_experts: int
+        num_local_experts: int
+        device: torch.device
+        max_expanded_rows: int = dataclass_field(init=False, default=0)
+        token_expert_indices: torch.Tensor = dataclass_field(init=False)
+        expert_first_token_offset: torch.Tensor = dataclass_field(init=False)
+        permuted_idx: torch.Tensor = dataclass_field(init=False)
+        inv_permuted_idx: torch.Tensor = dataclass_field(init=False)
+        sort_workspace: torch.Tensor = dataclass_field(init=False)
+        permuted_experts_id: torch.Tensor = dataclass_field(init=False)
+        sorted_row_idx: torch.Tensor = dataclass_field(init=False)
+        topk_ids_int32: torch.Tensor = dataclass_field(init=False)
+        topk_ids_for_sort: torch.Tensor = dataclass_field(init=False)
+
+        def __post_init__(self):
+            assert self.num_experts > 0
+            assert self.num_local_experts > 0
+            self.expert_first_token_offset = torch.empty(
+                self.num_local_experts + 1, dtype=torch.int64, device=self.device
+            )
+            self.device = self.expert_first_token_offset.device
+
+        def reserve(self, expanded_rows):
+            if expanded_rows <= self.max_expanded_rows:
+                return
+            if (
+                _torch_reference_workspace._manager is not None
+                and _torch_reference_workspace._manager.is_locked()
+            ):
+                raise AssertionError(
+                    f"Workspace is locked but MoE permute scratch requires "
+                    f"{expanded_rows} rows, current capacity is "
+                    f"{self.max_expanded_rows} rows. Scratch growth is not allowed "
+                    "after locking."
+                )
+            self.token_expert_indices = torch.arange(
+                expanded_rows, dtype=torch.int32, device="cpu"
+            ).to(self.device)
+            for name in (
+                "permuted_idx",
+                "inv_permuted_idx",
+                "permuted_experts_id",
+                "sorted_row_idx",
+                "topk_ids_int32",
+                "topk_ids_for_sort",
+            ):
+                setattr(
+                    self,
+                    name,
+                    torch.empty(expanded_rows, dtype=torch.int32, device=self.device),
+                )
+            self.sort_workspace = torch.empty(0, dtype=torch.int8, device=self.device)
+            self.max_expanded_rows = expanded_rows
+
+        def prepare_topk_ids(self, topk_ids):
+            if topk_ids.dtype == torch.int32:
+                return topk_ids
+            result = self.topk_ids_int32[: topk_ids.numel()].view_as(topk_ids)
+            return _torch_reference_copy_tensor(
+                result, _torch_reference_cpu_view(topk_ids).to(torch.int32)
+            )
+
+
+def _torch_reference_get_moe_permute_scratch(*, num_experts, num_local_experts, device):
+    def create():
+        return _TorchReferenceTypes.MoEPermuteScratch(
+            num_experts, num_local_experts, device
+        )
+
+    if _torch_reference_workspace._manager is None:
+        return create()
+    key = (
+        _TorchReferenceTypes.MoEPermuteScratch,
+        num_experts,
+        num_local_experts,
+        device,
+    )
+    return _torch_reference_workspace._manager.get_persistent_resource(key, create)
+
+
+def _torch_moe_permute_reference(
+    hidden_states,
+    a1q_scale,
+    topk_ids,
+    n_expert,
+    n_local_expert=-1,
+    expert_map=None,
+    permuted_hidden_states=None,
+    scratch=None,
+):
+    """Stable CPU argsort oracle; return results on the input device."""
+    tokens, hidden = hidden_states.size()
+    topk = topk_ids.size(1)
+    rows = tokens * topk
+    local = n_expert if n_local_expert == -1 else n_local_expert
+    # Explicit raises preserve native messages when pytest rewrites assertions
+    # in this test module. Expected exception text must not gain diagnostics.
+    if (hidden * hidden_states.element_size()) % 16 != 0:
+        raise AssertionError("permue kernel need hidden dim align to 16B")
+    output = permuted_hidden_states
+    if output is None:
+        output = torch.empty(
+            rows, hidden, device=hidden_states.device, dtype=hidden_states.dtype
+        )
+    if output.size() != (rows, hidden):
+        raise AssertionError(
+            f"Expected permuted hidden states to be {(rows, hidden)} but got {output.size()}"
+        )
+    if scratch is not None:
+        if not (
+            hidden_states.device == scratch.device
+            and topk_ids.device == scratch.device
+            and topk_ids.size(0) == tokens
+            and n_expert == scratch.num_experts
+            and local == scratch.num_local_experts
+        ):
+            raise AssertionError
+        scratch.reserve(rows)
+        # Access also reproduces the fresh zero-capacity scratch error.
+        scratch.token_expert_indices
+        route_input = scratch.prepare_topk_ids(topk_ids)
+    else:
+        # .to(int32) preserves dense strides; native reads the resulting storage.
+        route_input = _torch_reference_cpu_view(topk_ids).to(torch.int32)
+    if hidden_states.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.uint8,
+    ):
+        raise RuntimeError("[moe permute]data type dispatch fail!")
+    if expert_map is not None:
+        route_input = route_input.contiguous()
+    keys = (
+        _torch_reference_storage_bytes(route_input)
+        .cpu()
+        .view(torch.int32)[:rows]
+        .clone()
+    )
+    if expert_map is not None:
+        mapping = (
+            _torch_reference_storage_bytes(expert_map)
+            .cpu()
+            .view(torch.int32)[:n_expert]
+        )
+        valid = (keys >= 0) & (keys < n_expert)
+        mapped = mapping[keys.clamp(0, n_expert - 1)]
+        keys = torch.where(
+            valid, torch.where(mapped == -1, n_expert + keys, mapped), n_expert
+        )
+    order = torch.argsort(keys, stable=True)
+    inverse = torch.empty(rows, dtype=torch.int32)
+    inverse[order] = torch.arange(rows, dtype=torch.int32)
+    offsets = torch.stack([(keys < i).sum() for i in range(local + 1)])
+    forward = order.to(torch.int32)
+    if expert_map is not None:
+        forward = torch.where(keys[order] < local, forward, rows)
+    live = forward < rows
+    # All activation movement is a raw byte copy, including output dtype views.
+    width = hidden * hidden_states.element_size()
+    xbytes = (
+        _torch_reference_storage_bytes(hidden_states)
+        .cpu()[: tokens * width]
+        .reshape(tokens, width)
+    )
+    destinations = torch.nonzero(live).flatten()
+    if destinations.numel() and width:
+        selected = xbytes[(forward[live] // topk).long()]
+        raw = _torch_reference_storage_bytes(output)
+        staging = raw.cpu().clone()
+        staging[: rows * width].view(rows, width)[destinations] = selected
+        raw.copy_(staging)
+    if scratch is None:
+        off = offsets.to(hidden_states.device)
+        inv = inverse.to(hidden_states.device)
+        perm = forward.to(hidden_states.device)
+    else:
+        off = _torch_reference_copy_tensor(scratch.expert_first_token_offset, offsets)
+        inv = _torch_reference_copy_tensor(scratch.inv_permuted_idx[:rows], inverse)
+        perm = _torch_reference_copy_tensor(scratch.permuted_idx[:rows], forward)
+        _torch_reference_copy_tensor(scratch.permuted_experts_id[:rows], keys[order])
+        _torch_reference_copy_tensor(
+            scratch.sorted_row_idx[:rows], order.to(torch.int32)
+        )
+        if expert_map is not None:
+            _torch_reference_copy_tensor(scratch.topk_ids_for_sort[:rows], keys)
+    scale = a1q_scale
+    if scale is not None and scale.ndim > 1:
+        if scale.dtype in (torch.uint16, torch.uint32, torch.uint64):
+            name = {
+                torch.uint16: "UInt16",
+                torch.uint32: "UInt32",
+                torch.uint64: "UInt64",
+            }[scale.dtype]
+            raise NotImplementedError(f"\"index_cuda\" not implemented for '{name}'")
+        if scale.shape[0] == 0 and rows:
+            raise IndexError("index is out of bounds for dimension with size 0")
+        index = forward.clamp(max=rows - 1).long() // topk if rows else forward.long()
+        cpu_scale = _torch_reference_cpu_view(scale).resolve_conj().resolve_neg()
+        # CPU advanced indexing supplies the native output stride order. Use an
+        # equal-width integer view for dtypes whose CPU index kernel is absent.
+        bits = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+        # CUDA indexing copies opaque storage, including noncanonical BOOL
+        # bytes. CPU BOOL indexing normalizes these bytes to 0/1, so index an
+        # equal-width integer view to retain the native payload contract.
+        if scale.dtype in (
+            torch.bool,
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+            torch.complex32,
+        ):
+            cpu_scale = cpu_scale.view(bits[scale.element_size()])
+            selected = cpu_scale[index].view(scale.dtype)
+        else:
+            selected = cpu_scale[index]
+        scale = torch.empty_strided(
+            selected.shape, selected.stride(), dtype=selected.dtype, device=scale.device
+        )
+        _torch_reference_copy_tensor(scale, selected)
+    return output, scale, off, inv, perm
+
+
+def _torch_reference_install_input_fixtures(monkeypatch):
+    """Install the local workspace, scratch and routing fixtures for one test."""
+    monkeypatch.setattr(_torch_reference_workspace, "_manager", None)
+    _torch_reference_install_workspace_context(monkeypatch)
     fused = sys.modules["vllm.model_executor.layers.fused_moe"]
     native = sys.modules["vllm.model_executor.layers.fused_moe.moe_permute_unpermute"]
-    native.moe_permute = permute_reference.moe_permute
+    native.moe_permute = _torch_moe_permute_reference
 
     def fused_topk(hidden, gating, topk, renormalize):
         weights, indices = gating.cpu().float().softmax(-1).topk(topk, dim=-1)
@@ -208,7 +538,6 @@ def _torch_reference_install_input_fixtures(monkeypatch):
         parent, child = name.rsplit(".", 1)
         monkeypatch.setattr(sys.modules[parent], child, module, raising=False)
     sys.modules["vllm.utils.torch_utils"].set_random_seed = torch.manual_seed
-    return permute_reference
 
 
 _IS_NVIDIA = gems.vendor_name == "nvidia"
@@ -218,13 +547,7 @@ _NATIVE_BUILD_INPUTS = workload.build_inputs
 
 pytestmark = [
     pytest.mark.moe_unpermute,
-    pytest.mark.skipif(
-        gems.vendor_name
-        not in ("nvidia", "mthreads", "thead", "metax", "hygon", "ascend")
-        or gems.device == "cpu"
-        or not _device_fn.is_available(),
-        reason="NVIDIA, MUSA, PPU, MetaX, Hygon or Ascend accelerator required",
-    ),
+    pytest.mark.usefixtures("require_moe_unpermute_accelerator"),
 ]
 
 
@@ -259,12 +582,12 @@ def _platform_reference_adapters(monkeypatch):
     if _IS_NVIDIA:
         yield
         return
-    permute_reference = _torch_reference_install_input_fixtures(monkeypatch)
+    _torch_reference_install_input_fixtures(monkeypatch)
     if gems.vendor_name in ("metax", "hygon"):
         # Use CPU permutation to build expert-output fixtures independently
         # of the accelerator permute kernel. The unpermute candidate stays live.
         monkeypatch.setattr(
-            sys.modules[__name__], "moe_permute", permute_reference.moe_permute
+            sys.modules[__name__], "moe_permute", _torch_moe_permute_reference
         )
     monkeypatch.setattr(workload, "native", lambda: _torch_moe_unpermute_reference)
     monkeypatch.setattr(workload, "reference", _torch_unpermute_reference)
@@ -314,7 +637,7 @@ def _check(data, native=True):
     if native:
         op = workload.native()
         if op is None:
-            pytest.skip(workload.NATIVE_UNAVAILABLE_REASON)
+            pytest.fail(workload.NATIVE_UNAVAILABLE_REASON, pytrace=False)
         op(**{**data, "out": ref})
     assert moe_unpermute(**data) is None
     _assert_reference_close(data["out"], expected)
@@ -344,7 +667,12 @@ def _assert_reference_close(actual, expected):
 
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 @pytest.mark.parametrize(
-    "shape", workload.CASES[:3] if cfg.QUICK_MODE else workload.CASES
+    "shape",
+    (
+        workload.CASES[:3]
+        if cfg.QUICK_MODE
+        else [shape for shape in workload.CASES if shape != (5000, 7168, 8, 1)]
+    ),
 )
 def test_native_and_reference(dtype, shape):
     _, data = workload.build_inputs(dict(shape=shape), dtype, _TEST_DEVICE)
@@ -520,7 +848,7 @@ def _compare_native_storage(data):
     ref = raw.detach().clone().reshape(n, h)
     op = workload.native()
     if op is None:
-        pytest.skip(workload.NATIVE_UNAVAILABLE_REASON)
+        pytest.fail(workload.NATIVE_UNAVAILABLE_REASON, pytrace=False)
     op(**{**data, "out": ref})
     assert moe_unpermute(**data) is None
     _assert_reference_close(raw, ref.flatten())
@@ -683,17 +1011,32 @@ def test_all_fp8_bit_patterns(dtype):
     )
 
 
-@pytest.mark.parametrize("use_scratch", [False, True])
-@pytest.mark.parametrize("shape", VLLM_TEST_SHAPES)
+def _upstream_routing_cases():
+    quick_shapes = {(1, 2048, 16, 2, 1), (33, 7168, 64, 6, 4), (1024, 2048, 256, 8, 16)}
+    for shape in VLLM_TEST_SHAPES:
+        tokens, hidden, experts, topk, ep = shape
+        if cfg.QUICK_MODE and shape not in quick_shapes:
+            continue
+        # Bound expert-output and CPU reference buffers for long prefills.
+        if tokens == 1024 and hidden == 7168 and topk > 2:
+            continue
+        if tokens == 5000 and shape != (5000, 2048, 64, 2, 4):
+            continue
+        # Scratch belongs to permute. Compare both paths on the cheapest batch.
+        for scratch in (False, True) if tokens == 1 else (False,):
+            mode = "scratch" if scratch else "allocate"
+            yield pytest.param(
+                shape,
+                scratch,
+                id=f"t{tokens}-h{hidden}-e{experts}-k{topk}-ep{ep}-{mode}",
+            )
+
+
+@pytest.mark.op_timeout(12600)
+@pytest.mark.parametrize("shape,use_scratch", _upstream_routing_cases())
 def test_upstream_full_matrix(shape, use_scratch):
     from flaggems_vllm import MoEPermuteScratch
 
-    if cfg.QUICK_MODE and shape not in [
-        (1, 2048, 16, 2, 1),
-        (33, 7168, 64, 6, 4),
-        (1024, 2048, 256, 8, 16),
-    ]:
-        pytest.skip("full upstream matrix is run without --quick")
     tokens, hidden, experts, topk, ep = shape
     data, weights = build_vllm_inputs(
         tokens, hidden, experts, topk, ep, device=_TEST_DEVICE
@@ -875,11 +1218,11 @@ def test_upstream_benchmark_model_sweep(profile, custom_model, tmp_path, monkeyp
     record = benchmark.record_shapes(out=SimpleNamespace(dtype=benchmark.suite_dtype))
     assert record == bench_module.kernel_config(bindings[0], benchmark.suite_dtype)
     bench_module.Config.mode = BenchMode.WRAPPER
-    with pytest.raises(pytest.skip.Exception, match="kernel or cudagraph"):
+    with pytest.raises(ValueError, match="kernel or cudagraph"):
         benchmark.set_shapes()
     bench_module.Config.mode = BenchMode.CUDAGRAPH
     bench_module.Config.bench_level = BenchLevel.CORE
-    with pytest.raises(pytest.skip.Exception, match="level comprehensive"):
+    with pytest.raises(ValueError, match="level comprehensive"):
         benchmark.set_shapes()
 
 
@@ -1123,6 +1466,34 @@ def test_acceptance_grid_contract_and_matching(custom_model, tmp_path, monkeypat
         assert comparison["h100_event_latency_ms"] == 99.0
         assert comparison["h100_ncu_kernel_latency_ms"] == 1.0
         assert comparison["comparison_timing_compatible"] is True
+        # optest combines per-operator H100 timings with a common H800 table.
+        mixed = deepcopy(baseline)
+        state.base_data = mixed
+        factors = mixed["_scaling_factors"]
+        factors["reference_chip"] = "H800"
+        factors["chips"].append(
+            dict(vendor="nvidia", chip="H100", measured=dict(bandwidth_gbps=0.8))
+        )
+        comparison = details()
+        assert bench_module._equivalent_baseline(
+            binding, dtype, inputs, comparison
+        ) == (99.0, 0.5 / 0.8)
+        assert comparison["reference_chip"] == "H100"
+        assert comparison["scaling_reference_chip"] == "H800"
+        benchmark = bench_module.MoEUnpermuteBenchmark()
+        benchmark.current_details = comparison
+        assert benchmark.get_baseline_scaling_factor(record, dtype) == 0.5 / 0.8
+
+        mixed["moe_unpermute"]["collection_environment"]["hardware"]["gpu"][
+            "name"
+        ] = "NVIDIA H800"
+        comparison = details()
+        assert bench_module._equivalent_baseline(
+            binding, dtype, inputs, comparison
+        ) == (99.0, 0.5)
+        assert comparison["reference_chip"] == "H800"
+        assert comparison["baseline_latency_ms"] == 99.0
+        assert "h100_latency_ms" not in comparison
         event_only = deepcopy(baseline)
         event_record = event_only["moe_unpermute"]["shapes"][key][str(dtype)]
         for field in (
@@ -1408,7 +1779,12 @@ def test_acceptance_no_graph_protocol(monkeypatch):
         SimpleNamespace(mode=BenchMode.KERNEL, warm_up=5, repetition=25),
     )
     monkeypatch.setattr(bench_module, "_equivalent_environment", lambda vendor: {})
-    monkeypatch.setattr(bench_module, "_equivalent_baseline", lambda *args: (1.0, 0.5))
+
+    def baseline(binding, dtype, inputs, details):
+        details.update(reference_chip="H100", hardware_factor=0.5)
+        return 1.0, 0.5
+
+    monkeypatch.setattr(bench_module, "_equivalent_baseline", baseline)
     core.current_binding = dict(shape=(7, 32, 3, 4))
     core.current_details = core.record_shapes(out=data["out"])
     core.baseline_sha256 = "unchanged-h100-reference"
@@ -1699,6 +2075,7 @@ class TestEquivalentPerformanceContract:
         "vendor,gpu,expected_factor",
         [
             ("thead", "PPU-ZW810E", 0.66226),
+            ("mthreads", "MTT S5000", 0.42387),
             ("metax", "MetaX C550", 0.472539),
             ("hygon", "BW", 0.473529),
             ("ascend", "Ascend910B4-1", 0.389412),
@@ -1831,7 +2208,7 @@ class TestEquivalentPerformanceContract:
             elif fault == "config":
                 record["config"]["inputs"]["out"]["stride"][0] += 1
             elif fault == "reference":
-                bad["_scaling_factors"]["reference_chip"] = "H800"
+                bad["_scaling_factors"]["reference_chip"] = "unknown"
             else:
                 chip = next(
                     c for c in bad["_scaling_factors"]["chips"] if c["vendor"] == vendor

@@ -17,7 +17,7 @@ import importlib
 import torch
 
 OP_NAME = "marlin_gemm"
-DTYPES = [torch.float16]
+DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = False
 NATIVE_UNAVAILABLE_REASON = None
 
@@ -44,6 +44,9 @@ def native():
     op = getattr(mod, "marlin_gemm", None)
     if not callable(op):
         NATIVE_UNAVAILABLE_REASON = "vllm._custom_ops has no marlin_gemm"
+        return None
+    if not callable(getattr(mod, "gptq_marlin_repack", None)):
+        NATIVE_UNAVAILABLE_REASON = "vllm._custom_ops has no gptq_marlin_repack"
         return None
     return op
 
@@ -79,12 +82,8 @@ def _make_workspace(device):
         return torch.zeros(sms * 4, dtype=torch.int32, device=device)
 
 
-def _quantize_and_pack(n, k, dtype, device):
-    """Symmetric uint4b8 W4A16 quantization + Marlin repack (torch, baseline-only).
-
-    Returns (b_q_weight, b_scales): int32 (K//16, N*2) Marlin 16x64-unit weights
-    and marlin-permuted (K//gs, N) scales; mirrors the benchmark input logic.
-    """
+def quantize_uint4b8(n, k, dtype, device):
+    """Generate logical INT4 codes and permute the scales for both implementations."""
     scale_perm = torch.tensor(
         [i + 8 * j for i in range(8) for j in range(8)], device=device
     )
@@ -105,6 +104,13 @@ def _quantize_and_pack(n, k, dtype, device):
         .contiguous()
     )
 
+    return q, scales
+
+
+def pack_flaggems_weights(q):
+    """Pack the logical codes using the FlagGems-vllm nibble order."""
+    n, k = q.shape
+    device = q.device
     words = torch.zeros((k // 16) * (n // 64) * 128, dtype=torch.int32, device=device)
     kk = torch.arange(16, device=device)
     n_loc = torch.arange(64, device=device)
@@ -124,7 +130,18 @@ def _quantize_and_pack(n, k, dtype, device):
             base = (kb * (n // 64) + pid_n) * 128
             tile = q[pid_n * 64 : (pid_n + 1) * 64, kb * 16 : (kb + 1) * 16].T
             words.index_put_((base + waddr,), (tile << j4).reshape(-1), accumulate=True)
-    return words.view(k // 16, n * 2), scales
+    return words.view(k // 16, n * 2)
+
+
+def pack_vllm_weights(q):
+    """Pack logical codes along K, then apply the native GPTQ Marlin repack."""
+    from vllm._custom_ops import gptq_marlin_repack
+
+    n, k = q.shape
+    shifts = torch.arange(8, device=q.device, dtype=torch.int32) * 4
+    values = q.T.contiguous().reshape(k // 8, 8, n)
+    gptq = (values.to(torch.int64) << shifts[None, :, None]).sum(1).to(torch.int32)
+    return gptq_marlin_repack(gptq, size_k=k, size_n=n, num_bits=4)
 
 
 def grid():
@@ -133,7 +150,8 @@ def grid():
 
 def build_inputs(binding, dtype, device):
     m, n, k = binding["shape"]
-    b_q_weight, b_scales = _quantize_and_pack(n, k, dtype, device)
+    q, b_scales = quantize_uint4b8(n, k, dtype, device)
+    b_q_weight = pack_vllm_weights(q)
     a = torch.randn((m, k), dtype=dtype, device=device)
     workspace = _make_workspace(device)
     kwargs = {
@@ -145,8 +163,6 @@ def build_inputs(binding, dtype, device):
         "a_scales": None,
         "global_scale": None,
         "b_zeros": None,
-        "g_idx": None,
-        "perm": None,
         "workspace": workspace,
         "b_q_type": _uint4b8_scalar_type(),
         "size_m": m,

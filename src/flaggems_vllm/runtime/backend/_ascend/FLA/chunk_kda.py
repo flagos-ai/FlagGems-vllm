@@ -22,9 +22,11 @@ Two forward paths with identical semantics share one public entry, ``chunk_kda``
   serial 3-dot chunk recurrence) and Finalize (the fully chunk-parallel
   ``o = scale*qg@h + Aqk@v_new``).  All intermediates are chunk-major, so each
   chunk-head is one contiguous 8-48 KiB burst instead of BT strided rows.
-* Triton fallback (``chunk_kda_fwd_infer_triton``): portable plain-Triton
-  kernels shared verbatim with ``flaggems_vllm.ops.FLA.chunk_kda``.  Used when
-  TLE is unavailable or the chunk-major h buffer would exceed its budget.
+* Triton fallback (the generic ``chunk_kda``/``chunk_kda_fwd`` entries):
+  portable plain-Triton kernels shared verbatim with
+  ``flaggems_vllm.ops.FLA.chunk_kda``.  Used when TLE is unavailable or the
+  chunk-major h buffer would exceed its budget.  Only the public generic
+  entries are called, never the ``*_infer_*`` wrappers.
 
 ``chunk_kda`` validates inputs first, then dispatches: TLE when
 available, and Triton otherwise. Set ``FLAGGEMS_CHUNK_KDA_BACKEND`` to
@@ -49,9 +51,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.FLA.chunk_kda import _validate_chunk_kda_inputs
+from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda as _generic_chunk_kda
+from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
+from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
-    _validate_chunk_kda_inputs,
-    chunk_kda_fwd_infer_triton,
+    fused_kda_gate_beta as _generic_fused_kda_gate_beta,
 )
 from flaggems_vllm.ops.FLA.utils import tensor_cache
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
@@ -91,7 +96,12 @@ if _extract_slice is None:
 
 HAS_TLE_KDA = _extract_slice is not None
 
-__all__ = ["chunk_kda"]
+__all__ = [
+    "chunk_kda",
+    "chunk_kda_fwd",
+    "fused_kda_gate",
+    "fused_kda_gate_beta",
+]
 
 
 @tensor_cache
@@ -222,7 +232,7 @@ def _ascend_neumann_stages() -> int:
 # switch.  Measured on Ascend950DT with T=32768 H=24 (tools/_kda_shape_bench.py)
 # num_stages 0/1/2/3 all gave the same 3.14 ms state-kernel time, i.e. the
 # triton-ascend backend does not software-pipeline this loop (matching the
-# category note "program 间不重叠、num_stages 无效").  It was removed rather
+# category note "program 闂傚倸鍊搁崐鑽ゆ崲濠靛牏绠斿鑸靛姈閻撳倻鈧箍鍎遍幊搴ｇ礊瀹€鍕厪闁糕剝娲濈€氭獪m_stages 闂備礁鎼崯鐗堟叏閻㈢鐤?).  It was removed rather
 # than kept as a dead knob.
 #
 # The state kernel is split into two kernels, mirroring fla-npu's AscendC
@@ -277,7 +287,19 @@ _BACKEND_ALIASES = {
 
 
 def _chunk_kda_backend() -> str:
-    value = os.environ.get(_BACKEND_ENV, "auto").strip().lower()
+    """``tle`` unless the caller asked for the portable Triton pipeline.
+
+    ``FLAGGEMS_CHUNK_KDA_BACKEND`` is the backend-specific switch; the
+    cross-platform ``FG_KDA_BACKEND`` vLLM users already know is accepted as
+    an alias so an A/B does not have to learn a second name.  The specific
+    variable wins when both are set.
+    """
+    value = ""
+    for name in (_BACKEND_ENV, "FG_KDA_BACKEND"):
+        value = os.environ.get(name, "").strip().lower()
+        if value:
+            break
+    value = value or "auto"
     try:
         return _BACKEND_ALIASES[value]
     except KeyError as exc:
@@ -389,6 +411,8 @@ if HAS_TLE_KDA:
         BT: tl.constexpr,
         CPT: tl.constexpr,
         IS_VARLEN: tl.constexpr,
+        GATE_MODE: tl.constexpr,
+        PRE_SIGMOID_BETA: tl.constexpr,
     ):
         i_tc, i_bh = tl.program_id(0), tl.program_id(1)
         i_hv = i_bh % HV
@@ -434,11 +458,36 @@ if HAS_TLE_KDA:
                     b_q_rstd = 1.0 / tl.sqrt(tl.sum(b_qf * b_qf, 1) + l2norm_eps)
                     b_k_rstd = 1.0 / tl.sqrt(tl.sum(b_kf * b_kf, 1) + l2norm_eps)
 
-                    b_A = exp2(tl.load(A_log + i_hv).to(tl.float32) * g_scale)
-                    b_bias = tl.load(dt_bias + i_hv * K + o_k).to(tl.float32)
-                    b_g = b_g + b_bias[None, :]
-                    b_g = (lower_bound * g_scale) * tl.sigmoid(b_A * b_g)
-                    b_gc = tl.cumsum(b_g, axis=0)
+                    if GATE_MODE == 0:
+                        # Raw vLLM gate: activation happens here, from A_log,
+                        # dt_bias and lower_bound supplied by the caller.
+                        b_A = exp2(tl.load(A_log + i_hv).to(tl.float32) * g_scale)
+                        b_bias = tl.load(dt_bias + i_hv * K + o_k).to(tl.float32)
+                        b_g = b_g + b_bias[None, :]
+                        b_g = (lower_bound * g_scale) * tl.sigmoid(b_A * b_g)
+                        b_gc = tl.cumsum(b_g, axis=0)
+                    elif GATE_MODE == 1:
+                        # ``chunk_kda_fwd`` hands over the already-activated
+                        # per-token log gate: only the log2 rescale and the
+                        # chunk-local cumsum are left to do.
+                        b_gc = tl.cumsum(b_g * g_scale, axis=0)
+                    else:
+                        # ``chunk_kda_fwd_with_cumulative_g`` hands over a
+                        # 16-token local cumsum, already in log2 units.  Re-base
+                        # it onto BT by adding every earlier 16-row block's
+                        # total: BT is a multiple of 16, so this is exactly the
+                        # coarser cumsum with no extra rounding of its own.
+                        b_gc = b_g
+                        b_rebase = tl.zeros((K,), dtype=tl.float32)
+                        for _e in tl.static_range(BT // 16):
+                            b_lo = _e * 16
+                            b_in = (o_i >= b_lo) & (o_i < b_lo + 16)
+                            b_gc = tl.where(
+                                b_in[:, None], b_gc + b_rebase[None, :], b_gc
+                            )
+                            b_rebase += tl.sum(
+                                tl.where(o_i[:, None] == b_lo + 15, b_g, 0.0), 0
+                            )
 
                     if IS_VARLEN:
                         tl.store(
@@ -452,9 +501,17 @@ if HAS_TLE_KDA:
                             b_gc,
                         )
 
-                    b_beta = tl.sigmoid(
-                        tl.load(p_beta + o_c * HV, mask=m_c, other=0.0).to(tl.float32)
-                    )
+                    if PRE_SIGMOID_BETA:
+                        # vLLM's forward entries hand over ``sigmoid(beta)``.
+                        b_beta = tl.load(p_beta + o_c * HV, mask=m_c, other=0.0).to(
+                            tl.float32
+                        )
+                    else:
+                        b_beta = tl.sigmoid(
+                            tl.load(p_beta + o_c * HV, mask=m_c, other=0.0).to(
+                                tl.float32
+                            )
+                        )
                     ptrs_ws = o_i[:, None] * (3 * K) + o_k[None, :]
                     b_k3 = b_kf * b_k_rstd[:, None]
                     b_q3 = b_qf * b_q_rstd[:, None]
@@ -494,6 +551,7 @@ if HAS_TLE_KDA:
         CPT: tl.constexpr,
         IS_VARLEN: tl.constexpr,
         NEUMANN_STAGES: tl.constexpr,
+        PRE_SIGMOID_BETA: tl.constexpr,
     ):
         i_tc, i_bh = tl.program_id(0), tl.program_id(1)
         i_hv = i_bh % HV
@@ -535,9 +593,16 @@ if HAS_TLE_KDA:
                     b_gc = tl.load(p_g_out + ptrs_g, mask=m_c[:, None], other=0.0)
                     b_q_rstd = 1.0 / tl.sqrt(tl.sum(b_qf * b_qf, 1) + l2norm_eps)
                     b_k_rstd = 1.0 / tl.sqrt(tl.sum(b_kf * b_kf, 1) + l2norm_eps)
-                    b_beta = tl.sigmoid(
-                        tl.load(p_beta + o_c * HV, mask=m_c, other=0.0).to(tl.float32)
-                    )
+                    if PRE_SIGMOID_BETA:
+                        b_beta = tl.load(p_beta + o_c * HV, mask=m_c, other=0.0).to(
+                            tl.float32
+                        )
+                    else:
+                        b_beta = tl.sigmoid(
+                            tl.load(p_beta + o_c * HV, mask=m_c, other=0.0).to(
+                                tl.float32
+                            )
+                        )
 
                     HALF: tl.constexpr = BT // 2
                     # Midpoint of each band's valid part (AscendC gRef).
@@ -664,6 +729,7 @@ if HAS_TLE_KDA:
         BT: tl.constexpr,
         CPT: tl.constexpr,
         IS_VARLEN: tl.constexpr,
+        PRE_SIGMOID_BETA: tl.constexpr,
     ):
         i_tc, i_bh = tl.program_id(0), tl.program_id(1)
         i_hv = i_bh % HV
@@ -712,12 +778,20 @@ if HAS_TLE_KDA:
                 b_qr1 = 1.0 / tl.sqrt(tl.sum(b_q1 * b_q1, 1) + l2norm_eps)
                 b_kr0 = 1.0 / tl.sqrt(tl.sum(b_k0 * b_k0, 1) + l2norm_eps)
                 b_kr1 = 1.0 / tl.sqrt(tl.sum(b_k1 * b_k1, 1) + l2norm_eps)
-                b_beta0 = tl.sigmoid(
-                    tl.load(p_beta + c0 * HV, mask=m0, other=0.0).to(tl.float32)
-                )
-                b_beta1 = tl.sigmoid(
-                    tl.load(p_beta + c1 * HV, mask=m1, other=0.0).to(tl.float32)
-                )
+                if PRE_SIGMOID_BETA:
+                    b_beta0 = tl.load(p_beta + c0 * HV, mask=m0, other=0.0).to(
+                        tl.float32
+                    )
+                    b_beta1 = tl.load(p_beta + c1 * HV, mask=m1, other=0.0).to(
+                        tl.float32
+                    )
+                else:
+                    b_beta0 = tl.sigmoid(
+                        tl.load(p_beta + c0 * HV, mask=m0, other=0.0).to(tl.float32)
+                    )
+                    b_beta1 = tl.sigmoid(
+                        tl.load(p_beta + c1 * HV, mask=m1, other=0.0).to(tl.float32)
+                    )
 
                 # Per-band anchors at the midpoint of the *valid* part, like
                 # AscendC's gRef (end = min(validRows, bandEnd); ref = (begin
@@ -821,6 +895,8 @@ if HAS_TLE_KDA:
         lower_bound=None,
         A_log=None,
         dt_bias=None,
+        gate_mode=0,
+        pre_sigmoid_beta=False,
     ):
         B, T_len, H, K = q.shape
         HV = g.shape[2]
@@ -879,6 +955,8 @@ if HAS_TLE_KDA:
             K=K,
             BT=BT,
             CPT=CPT,
+            GATE_MODE=gate_mode,
+            PRE_SIGMOID_BETA=pre_sigmoid_beta,
             multibuffer=False,
         )
         neumann_stages = _ascend_neumann_stages()
@@ -901,6 +979,7 @@ if HAS_TLE_KDA:
                 K=K,
                 BT=BT,
                 CPT=CPT,
+                PRE_SIGMOID_BETA=pre_sigmoid_beta,
             )
         else:
             _ascend_kda_fwd_gram_kernel[grid](
@@ -922,6 +1001,7 @@ if HAS_TLE_KDA:
                 BT=BT,
                 CPT=CPT,
                 NEUMANN_STAGES=neumann_stages,
+                PRE_SIGMOID_BETA=pre_sigmoid_beta,
             )
 
         return ws, Aqk, Akk, g_out, chunk_offsets, NC, NC_global, N
@@ -961,6 +1041,7 @@ if HAS_TLE_KDA:
         USE_INITIAL_STATE: tl.constexpr,
         STORE_FINAL_STATE: tl.constexpr,
         IS_VARLEN: tl.constexpr,
+        PRE_SIGMOID_BETA: tl.constexpr,
     ):
         i_v, i_nh = tl.program_id(0), tl.program_id(1)
 
@@ -1029,11 +1110,16 @@ if HAS_TLE_KDA:
                 mask=m_c[:, None] & m_v[None, :],
                 other=0.0,
             )
-            b_beta = tl.sigmoid(
-                tl.load(beta + (bos + o_c) * HV + i_h, mask=m_c, other=0.0).to(
+            if PRE_SIGMOID_BETA:
+                b_beta = tl.load(beta + (bos + o_c) * HV + i_h, mask=m_c, other=0.0).to(
                     tl.float32
                 )
-            )
+            else:
+                b_beta = tl.sigmoid(
+                    tl.load(beta + (bos + o_c) * HV + i_h, mask=m_c, other=0.0).to(
+                        tl.float32
+                    )
+                )
             b_vb = b_v.to(tl.float32) * b_beta[:, None]
 
             b_h_cast = b_h.to(tl.bfloat16)
@@ -1099,6 +1185,7 @@ if HAS_TLE_KDA:
         output_final_state=False,
         state_v_first=True,
         cu_seqlens=None,
+        pre_sigmoid_beta=False,
     ):
         B = v.shape[0]
         HV = ws.shape[1]
@@ -1129,7 +1216,33 @@ if HAS_TLE_KDA:
             else v.new_empty(1, dtype=torch.float32)
         )
 
+        # The serial recurrence keeps the K x BV fp32 ``h`` tile live for the
+        # whole chunk loop.  At K = BV = 128 that tile plus the chunk operands
+        # ask for 1573888..2097152 bits of UB against the 1572864 available
+        # (measured on 910B4-1: the zeroed-tensor path fits because the
+        # compiler stages ``h0`` through its own buffer, the
+        # zero-initialised one only fits with the auto multi-buffer pass off,
+        # and BV=64 costs 5.4% on (1, 8192, 8, 128, 128)).  So the wide
+        # tiles run the state kernel single-buffered; everything smaller
+        # keeps the pipelining.
         bv = _pick_bv(K, V)
+        wide = K * bv >= 128 * 128
+        multibuffer = True
+        if wide:
+            # No ``h0`` means the fp32 accumulator is born inside the kernel
+            # instead of being staged from memory, so it stays live across the
+            # whole serial chunk loop: up to 2097152 bits against the 1572864
+            # the 910B4-1 core has.  Measured for this K = V = 128 tile:
+            #   h0 + BV=128, buffered        4.979 ms  (fits)
+            #   no h0, V-first, BV=128, single-buffered
+            #                                4.934 ms  (fits; BV=64 costs 5.4%)
+            #   no h0, K-first, BV=128/64    will not compile (1573888 bits)
+            #   no h0, K-first, BV=32, buffered
+            #                                0.785 ms at T=32 (fits)
+            if pre_sigmoid_beta:
+                multibuffer = False
+            else:
+                bv = min(bv, 32)
         grid = (triton.cdiv(V, bv), N * HV)
         _ascend_kda_fwd_state_kernel[grid](
             v=v,
@@ -1150,6 +1263,8 @@ if HAS_TLE_KDA:
             BT=BT,
             BV=bv,
             STATE_V_FIRST=state_v_first,
+            PRE_SIGMOID_BETA=pre_sigmoid_beta,
+            multibuffer=multibuffer,
         )
         return final_state
 
@@ -1297,6 +1412,8 @@ if HAS_TLE_KDA:
         lower_bound: float | None = None,
         A_log: torch.Tensor | None = None,
         dt_bias: torch.Tensor | None = None,
+        gate_mode: int = 0,
+        pre_sigmoid_beta: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if scale is None:
@@ -1327,7 +1444,28 @@ if HAS_TLE_KDA:
             nc_global = len(chunk_indices)
         h_bytes = nc_global * g.shape[2] * q.shape[-1] * v.shape[-1] * 2
         if _ascend_fused_state() or h_bytes > _ascend_h_budget_bytes():
-            return chunk_kda_fwd_infer_triton(
+            # The generic pipeline keeps the caller's gate/beta convention: it
+            # activates the gate for the raw-gate entry only. The pre-activated
+            # entries already hold the activated gate (already scaled to log2
+            # and chunk-cumulated for the cumulative entry), but the generic
+            # kernels are handed the caller's own pipeline, so pass through the
+            # matching public entry instead of re-deriving the activation here.
+            # q/k are always L2-normalised on this path: the TLE pipeline
+            # normalises them in its prep kernel and ignores the caller flag.
+            if gate_mode == 1:
+                return _generic_chunk_kda_fwd(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    scale=scale,
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    cu_seqlens=cu_seqlens,
+                    use_qk_l2norm_in_kernel=True,
+                )
+            return _generic_chunk_kda(
                 q=q,
                 k=k,
                 v=v,
@@ -1339,12 +1477,11 @@ if HAS_TLE_KDA:
                 use_qk_l2norm_in_kernel=True,
                 use_gate_in_kernel=True,
                 use_beta_sigmoid_in_kernel=True,
-                state_v_first=state_v_first,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-                chunk_size=bt,
                 safe_gate=safe_gate,
                 lower_bound=lower_bound,
+                state_v_first=state_v_first,
+                cu_seqlens=cu_seqlens,
+                chunk_size=bt,
                 A_log=A_log,
                 dt_bias=dt_bias,
             )
@@ -1361,6 +1498,8 @@ if HAS_TLE_KDA:
             lower_bound=lower_bound,
             A_log=A_log,
             dt_bias=dt_bias,
+            gate_mode=gate_mode,
+            pre_sigmoid_beta=pre_sigmoid_beta,
         )
 
         K = q.shape[-1]
@@ -1383,6 +1522,7 @@ if HAS_TLE_KDA:
             output_final_state=output_final_state,
             state_v_first=state_v_first,
             cu_seqlens=cu_seqlens,
+            pre_sigmoid_beta=pre_sigmoid_beta,
         )
         o = _ascend_kda_fwd_output(
             ws=ws,
@@ -1482,9 +1622,7 @@ def chunk_kda(
             dt_bias=dt_bias,
         )
 
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = _prepare_chunk_indices(cu_seqlens, chunk_size)
-    return chunk_kda_fwd_infer_triton(
+    return _generic_chunk_kda(
         q=q,
         k=k,
         v=v,
@@ -1496,12 +1634,150 @@ def chunk_kda(
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         use_gate_in_kernel=use_gate_in_kernel,
         use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
-        state_v_first=state_v_first,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        chunk_size=chunk_size,
+        allow_neg_eigval=allow_neg_eigval,
         safe_gate=safe_gate,
         lower_bound=lower_bound,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
         A_log=A_log,
         dt_bias=dt_bias,
     )
+
+
+# =============================================================================
+# vLLM-side KDA entries: activated gate, sigmoid-ed beta
+# =============================================================================
+#
+# ``chunk_kda`` above is the FLA raw-gate entry: it takes the gate before
+# activation together with ``A_log``/``dt_bias``/``lower_bound`` and runs the
+# activation inside the prep kernel. The vLLM KDA surfaces are the other way
+# round -- ``chunk_kda_fwd`` is handed an already-activated per-token gate and
+# ``chunk_kda_fwd_with_cumulative_g`` a gate that is already a 16-token local
+# log2 cumsum -- and both receive beta after the sigmoid. Forwarding either of
+# them to ``chunk_kda`` would activate the gate twice, so they route the same
+# TLE pipeline with ``GATE_MODE``/``PRE_SIGMOID_BETA`` selecting the gate and
+# beta convention instead. ``FLAGGEMS_CHUNK_KDA_BACKEND``/``FG_KDA_BACKEND``
+# still fall back to the portable Triton pipeline for A/B and above the h
+# budget.
+
+
+def _dispatch_activated_gate(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    *,
+    state_v_first: bool,
+    cu_seqlens: torch.LongTensor | None,
+    gate_mode: int,
+    use_qk_l2norm_in_kernel: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Shared dispatch for the two activated-gate entries."""
+    backend = _chunk_kda_backend()
+    if backend == "tle" and not HAS_TLE_KDA:
+        raise RuntimeError(
+            f"{_BACKEND_ENV}=tle requires Triton TLE >= 3.5.0 "
+            "(FlagTree triton on Ascend)"
+        )
+
+    if backend in {"auto", "tle"} and HAS_TLE_KDA:
+        return ascend_tle_chunk_kda_fwd_infer(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=16,
+            gate_mode=gate_mode,
+            pre_sigmoid_beta=True,
+        )
+
+    return _generic_chunk_kda_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+
+
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Inference KDA over a per-token activated gate (vLLM ``chunk_kda_fwd``).
+
+    ``g`` holds the *activated* gate in natural-log units -- ``g[b, t, h, k]``
+    is the log decay of token ``t``, i.e. the caller already applied
+    ``lower_bound * sigmoid(A_log * (x + dt_bias))`` -- and ``beta`` is already
+    sigmoid-ed. The chunk-local cumulative sum is formed here at the Ascend
+    tiling width, so no ``A_log``/``dt_bias``/``lower_bound`` is taken. q/k L2
+    norm stays inside the kernels, and ``initial_state`` plus the returned final
+    state use the V-first ``[N, HV, V, K]`` layout of the generic entry.
+    """
+    _validate_chunk_kda_inputs(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        cu_seqlens=cu_seqlens,
+        A_log=None,
+        dt_bias=None,
+        chunk_size=16,
+        state_v_first=True,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        allow_neg_eigval=False,
+        safe_gate=False,
+        lower_bound=None,
+        pre_activated=True,
+    )
+    return _dispatch_activated_gate(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        state_v_first=True,
+        cu_seqlens=cu_seqlens,
+        gate_mode=1,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+
+
+# ``fused_kda_gate``/``fused_kda_gate_beta`` are single-pass elementwise kernels
+# over ``[B, T, H, D]``: one read and one write of the gate, with no chunking,
+# tiling or matrix work that Ascend could specialise. The portable Triton
+# launch is already a pure stream, so the entries re-export it instead of
+# duplicating the kernel.
+fused_kda_gate = _generic_fused_kda_gate
+fused_kda_gate_beta = _generic_fused_kda_gate_beta
