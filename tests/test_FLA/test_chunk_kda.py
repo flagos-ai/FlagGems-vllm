@@ -47,6 +47,13 @@ try:
 except (ModuleNotFoundError, AttributeError):
     from flaggems_vllm.ops.FLA import fused_kda_gate_beta
 
+try:
+    chunk_kda_fwd = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).chunk_kda_fwd
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import chunk_kda_fwd
+
 LOWER_BOUND = -5.0
 ASSERT_RATIO = 0.005
 # Two independent bf16 implementations differ by more than the fp32 ground
@@ -684,6 +691,68 @@ def test_chunk_kda_batch_items_are_independent(monkeypatch):
             **kwargs,
         )
         _assert_close(f"o[b={b}]", o_full[b : b + 1], o_slice)
+
+
+@pytest.mark.chunk_kda_fwd
+@torch.inference_mode()
+def test_chunk_kda_fwd_matches_torch_reference():
+    """The pre-activated entry must agree with the naive torch reference.
+
+    ``chunk_kda_fwd`` receives the per-token gate already in log space (the
+    kernel only cumsums it), while the reference rebuilds that gate from the raw
+    logits; both then run the same intra/inter arithmetic.
+    """
+    dtype = torch.float16
+    seq_len, H, HV, D = 512, 4, 4, 64
+    (q, k, v, g, beta), kwargs = _make_inputs(
+        seq_lens=[seq_len],
+        H=H,
+        HV=HV,
+        D=D,
+        scale=D**-0.5,
+        dtype=dtype,
+        state_v_first=False,
+        normal_inputs=True,
+        use_initial_state=False,
+        output_final_state=False,
+    )
+
+    g_new = _naive_kda_lowerbound_gate(
+        g, kwargs["A_log"], kwargs["dt_bias"], LOWER_BOUND
+    ).to(dtype)
+    beta_sig = torch.sigmoid(beta.float()).to(dtype)
+
+    o_ref = _reference_chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=kwargs["scale"],
+        initial_state=None,
+        output_final_state=False,
+        A_log=kwargs["A_log"],
+        dt_bias=kwargs["dt_bias"],
+        state_v_first=False,
+        cu_seqlens=kwargs["cu_seqlens"],
+    )
+    o_new = chunk_kda_fwd(
+        q,
+        k,
+        v,
+        g_new,
+        beta_sig,
+        scale=kwargs["scale"],
+        initial_state=None,
+        output_final_state=False,
+        cu_seqlens=kwargs["cu_seqlens"],
+    )
+    if isinstance(o_ref, tuple):
+        o_ref = o_ref[0]
+    if isinstance(o_new, tuple):
+        o_new = o_new[0]
+
+    _assert_close("o", o_new, o_ref, ref_source="torch")
 
 
 FUSED_GATE_KDA_CASES = [

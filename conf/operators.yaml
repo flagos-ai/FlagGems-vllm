@@ -374,6 +374,25 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_fwd
+  description: 'KDA prefill forward for vLLM inference. Chunked delta-rule attention
+    over sequence-first Q/K/V with a log2 gate and a pre-sigmoided beta:
+    the intra-chunk step picks a 32 or 64 token kernel per shape, the
+    state propagation runs a segmented parallel scan, and the CUDA
+    path overlaps contiguous stages through programmatic dependent
+    launch. Returns attention output and optionally an FP32 final
+    state.
+    '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.chunk_kda_fwd
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
+
 - id: chunk_kda_fwd_h
   description: Ascend prepared KDA H stage with resident FP32 VK state and BF16 snapshots.
   for:

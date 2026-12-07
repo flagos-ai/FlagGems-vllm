@@ -4481,6 +4481,44 @@ def _validate_chunk_kda_inputs(
             )
 
 
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+):
+    """FLA-compatible forward (same signature as ``chunk_kda_fwd``).
+
+    q/k: L2-normalised inside the kernel (normalising twice is equivalent).
+    g: a **per-token** natural-log gate (the kernel cumsums it, then applies RCP_LN2).
+    beta: already sigmoid-activated.
+    initial_state / ht: V-first, i.e. ``[N, H, V, K]``.
+    """
+    return chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,  # False when pre-normed
+        use_gate_in_kernel=False,  # g is already activated: skip the gate pass
+        use_beta_sigmoid_in_kernel=False,  # beta is already sigmoid'ed
+        state_v_first=True,  # FLA keeps its state V-first
+        cu_seqlens=cu_seqlens,
+        chunk_size=16,
+        cumulative_g=False,  # g is per token, so the kernel cumsums it
+    )
+
+
 # =============================================================================
 # Public entry: validate, then dispatch (TLE if available, else Triton)
 # =============================================================================
