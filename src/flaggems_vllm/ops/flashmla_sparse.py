@@ -24,7 +24,7 @@ from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.tle_capabilities import supports_sparse_mla_tle
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
-if runtime.device.vendor_name != "metax" and has_triton_tle(3, 6, 0):
+if has_triton_tle(3, 6, 0):
     try:
         import triton.experimental.tle.language as tle
 

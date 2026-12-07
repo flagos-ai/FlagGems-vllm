@@ -230,6 +230,7 @@ def test_fp8_fp4_mqa_logits(M, N, clean_logits, use_fp4):
         res_out, ref_out, res_out.dtype, equal_nan=True, atol=atol, reduce_dim=1
     )
 
+
 @pytest.mark.fp8_fp4_mqa_logits
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX")
 @pytest.mark.parametrize("num_queries,num_keys", [(5, 7), (65, 131)])

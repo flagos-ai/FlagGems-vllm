@@ -21,7 +21,7 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.device_info import get_device_capability
+from flaggems_vllm.utils.device_info import get_device_capability, requires_bf16_fp8_dot
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 logger = logging.getLogger(__name__)
@@ -648,7 +648,7 @@ def fp8_fp4_mqa_logits(
     else:
         M, H, D = q_values.shape
         N = k_values.shape[0]
-        use_bf16_dot = runtime.device.vendor_name == "metax"
+        use_bf16_dot = requires_bf16_fp8_dot()
         use_tle = not use_bf16_dot and _can_use_tle(M, N, H, D)
         if use_tle:
             _launch_tle_kernel(
