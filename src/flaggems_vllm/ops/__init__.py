@@ -83,12 +83,16 @@ from flaggems_vllm.ops.DSA.bin_topk import bucket_sort_topk
 from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
     chunk_kda,
+    chunk_kda_fwd,
     chunk_kda_scaled_dot_kkt_fwd,
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
+    fused_kda_gate,
+    fused_kda_gate_beta,
     fused_recurrent_gated_delta_rule_fwd,
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_kda_fwd,
+    fused_recurrent_kda_packed_decode,
     fused_sigmoid_gating_delta_rule_update,
 )
 from flaggems_vllm.ops.dsv41_o_proj import dsv41_o_proj
@@ -313,6 +317,7 @@ from flaggems_vllm.ops.fused_minimax_m3_qknorm_rope_kv_insert import (
     fused_minimax_m3_qknorm_rope_kv_insert,
 )
 from flaggems_vllm.ops.fused_mla_kv_concat import fused_mla_kv_concat
+from flaggems_vllm.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
 from flaggems_vllm.ops.hc_combine_norm import hc_combine_norm
@@ -370,6 +375,7 @@ __all__ = [
     "chunk_gated_delta_rule",
     "chunk_gated_delta_rule_fwd",
     "chunk_kda",
+    "chunk_kda_fwd",
     "chunk_kda_fwd_h",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_scaled_dot_kkt_fwd",
@@ -422,6 +428,8 @@ __all__ = [
     "fused_indexer_q_rope_quant",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
+    "fused_kda_gate",
+    "fused_kda_gate_beta",
     "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -433,6 +441,7 @@ __all__ = [
     "fused_minimax_m3_qknorm_rope_kv_insert",
     "fused_mla_kv_concat",
     "fused_moe_lora",
+    "fused_norm_rope",
     "fused_q",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
@@ -441,6 +450,7 @@ __all__ = [
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",

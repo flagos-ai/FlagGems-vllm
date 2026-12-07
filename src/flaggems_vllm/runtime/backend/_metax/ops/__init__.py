@@ -19,6 +19,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_b
 from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
+from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_packed_decode import (
+    fused_recurrent_kda_packed_decode,
+)
 from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
@@ -46,6 +49,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._metax.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
 )
@@ -102,11 +106,13 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_mla_kv_concat",
+    "fused_norm_rope",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16",
     "hc_combine",
