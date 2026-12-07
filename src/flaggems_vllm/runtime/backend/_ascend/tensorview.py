@@ -209,6 +209,20 @@ UB_BYTES = 192 * 1024
 MIN_TILE_ROWS = 2
 
 
+def next_pow2(n):
+    """Host-side next_power_of_2.
+
+    `triton.next_power_of_2` and `triton.cdiv` are ConstexprFunction objects, so
+    a host-side call goes through Triton's constexpr machinery: measured at 3.0
+    and 3.4 us each on FlagTree 3.5.1, against 0.2 us here. A host dispatch that
+    makes a few of these calls pays more for them than for the launch, which is
+    what put the TensorView unpack path 0.017 ms per call behind the generic one
+    before this. Use this and `-(-a // b)` in host code; inside a kernel the
+    Triton versions are the right ones.
+    """
+    return 1 if n <= 1 else 1 << (n - 1).bit_length()
+
+
 def tile_rows_for_ub(row_bytes, live_tiles, max_rows):
     budget = (UB_BYTES // 2) // (max(row_bytes, 1) * max(live_tiles, 1))
     if budget < 1:

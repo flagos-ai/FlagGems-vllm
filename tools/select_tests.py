@@ -135,6 +135,23 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_ascend/ops/gdn_w8a16_int8.py": [
         "tests/test_gdn_w8a16.py"
     ],
+    # The Ascend pack/unpack overrides have both a shared test and an
+    # Ascend-only one. matching_targets_for_stem returns on the exact match
+    # (tests/test_pack_seq.py), so the _ascend file needs naming here or it
+    # would never be selected.
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/pack_seq.py": [
+        "tests/test_pack_seq.py",
+        "tests/test_pack_seq_ascend.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/unpack_seq.py": [
+        "tests/test_unpack_seq.py",
+        "tests/test_unpack_seq_ascend.py",
+    ],
+    # Both TV fast paths are gated and budgeted by this module.
+    "src/flaggems_vllm/runtime/backend/_ascend/tensorview.py": [
+        "tests/test_pack_seq_ascend.py",
+        "tests/test_unpack_seq_ascend.py",
+    ],
     "src/flaggems_vllm/ops/flash_mla.py": [
         "tests/test_flash_mla.py",
         "tests/test_flash_mla_with_kvcache_w8a8.py",
