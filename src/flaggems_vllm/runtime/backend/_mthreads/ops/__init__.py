@@ -53,6 +53,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_q import fused_q
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
 )
@@ -120,6 +121,7 @@ __all__ = [
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
+    "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
@@ -149,4 +151,39 @@ __all__ = [
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "w8a8_block_matmul",
+]
+
+# Former `fused` package exports, now living directly under the vendor package.
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_add_rms_norm import (  # noqa: E402
+    fused_add_rms_norm,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_marlin_moe import (  # noqa: E402
+    fused_marlin_moe,
+    fused_marlin_moe_w4a16_int4,
+    fused_marlin_moe_w8a16_fp8,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum  # noqa: E402
+from flaggems_vllm.runtime.backend._mthreads.ops.top_k_per_row_prefill import (  # noqa: E402
+    top_k_per_row_prefill,
+)
+
+__all__ += [
+    "fused_marlin_moe",
+    "fused_marlin_moe_w4a16_int4",
+    "fused_marlin_moe_w8a16_fp8",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "moe_sum",
+    "top_k_per_row_prefill",
+    "fused_add_rms_norm",
 ]

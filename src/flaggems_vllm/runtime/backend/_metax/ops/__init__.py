@@ -19,6 +19,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_b
 from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
+from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_packed_decode import (
+    fused_recurrent_kda_packed_decode,
+)
 from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
@@ -47,6 +50,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_moe import (
     outplace_fused_experts,
 )
 from flaggems_vllm.runtime.backend._metax.ops.fused_norm_rope import fused_norm_rope
+from flaggems_vllm.runtime.backend._metax.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._metax.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
 )
@@ -100,11 +104,13 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_mla_kv_concat",
     "fused_norm_rope",
+    "fused_q_cutedsl",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_gated_delta_rule_fwd",
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16",
     "hc_combine",
@@ -130,4 +136,37 @@ __all__ = [
     "top_k_top_p",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
+]
+
+# Former `fused` package exports, now living directly under the vendor package.
+from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_inv_rope_fp8_quant import (  # noqa: E402
+    fused_inv_rope_fp8_quant,
+)
+from flaggems_vllm.runtime.backend._metax.ops.gdn_chunk import (  # noqa: E402
+    chunk_gated_delta_rule_fwd,
+)
+from flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_decode import (  # noqa: E402
+    top_k_per_row_decode,
+)
+from flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_prefill import (  # noqa: E402
+    top_k_per_row_prefill,
+)
+
+__all__ += [
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "fused_inv_rope_fp8_quant",
+    "chunk_gated_delta_rule_fwd",
+    "top_k_per_row_decode",
+    "top_k_per_row_prefill",
 ]

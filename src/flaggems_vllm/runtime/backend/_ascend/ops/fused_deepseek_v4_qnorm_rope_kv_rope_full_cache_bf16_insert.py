@@ -22,7 +22,7 @@ from flaggems_vllm.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_inse
     _check_args,
 )
 from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.runtime.backend._ascend.fused.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
+from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
     launch_group_size,
 )
 from flaggems_vllm.utils import libentry
