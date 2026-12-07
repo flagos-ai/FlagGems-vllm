@@ -20,12 +20,141 @@ import torch
 
 import flaggems_vllm
 from flaggems_vllm.ops.moe_align_block_size import (
+    moe_align_block_size,
     moe_align_block_size_no_tle,
     moe_align_block_size_singleton,
     moe_align_block_size_small_grouped,
 )
 
 from . import accuracy_utils as utils
+
+
+def _local_routes(rows, dtype, device):
+    routes = torch.arange(rows * 8, dtype=dtype, device=device).reshape(rows, 8)
+    routes = (routes * 13) % 256
+    expert_map = torch.full((256,), -1, dtype=torch.int32, device=device)
+    expert_map[::8] = torch.arange(31, -1, -1, dtype=torch.int32, device=device)
+    if rows:
+        routes[0, 0] = -1
+        routes[0, 1] = 256
+        expert_map[8] = 256
+    return routes, expert_map
+
+
+def _assert_local_alignment(result, routes, expert_map, block_size, padded):
+    flat_ids = routes.cpu().flatten().tolist()
+    local_ids = expert_map.cpu().tolist()
+    sorted_ids, expert_ids, total = [tensor.cpu().tolist() for tensor in result]
+    expected = [[] for _ in local_ids]
+    for route, expert in enumerate(flat_ids):
+        if 0 <= expert < len(local_ids) and 0 <= local_ids[expert] < len(local_ids):
+            expected[expert].append(route)
+
+    first = 0
+    for expert, routes_for_expert in enumerate(expected):
+        blocks = (len(routes_for_expert) + block_size - 1) // block_size
+        if not blocks:
+            continue
+        last = first + blocks * block_size
+        assert (
+            expert_ids[first // block_size : last // block_size]
+            == [local_ids[expert]] * blocks
+        )
+        assert (
+            sorted(route for route in sorted_ids[first:last] if route != len(flat_ids))
+            == routes_for_expert
+        )
+        first = last
+
+    assert total == [first]
+    assert all(expert == -1 for expert in expert_ids[first // block_size :])
+    assert all(route == len(flat_ids) for route in sorted_ids[first:])
+    capacity = min(
+        len(flat_ids) * block_size, len(flat_ids) + len(local_ids) * (block_size - 1)
+    )
+    assert len(expert_ids) == (capacity + block_size - 1) // block_size
+    assert len(sorted_ids) == (len(expert_ids) * block_size if padded else capacity)
+    assert all(tensor.dtype == torch.int32 for tensor in result)
+
+
+@pytest.mark.moe_align_block_size_triton
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX")
+@pytest.mark.parametrize(
+    "rows,block_size,dtype,padded",
+    [
+        (0, 16, torch.int32, False),
+        (1, 16, torch.int64, True),
+        (128, 32, torch.int32, False),
+        (129, 32, torch.int64, True),
+        (2048, 64, torch.int32, False),
+        (4096, 64, torch.int64, False),
+    ],
+)
+def test_moe_align_local_experts(rows, block_size, dtype, padded):
+    ids, expert_map = _local_routes(rows, dtype, flaggems_vllm.device)
+    result = moe_align_block_size(
+        ids, block_size, 256, expert_map, padded, ignore_invalid_experts=True
+    )
+    _assert_local_alignment(result, ids, expert_map, block_size, padded)
+
+
+@pytest.mark.moe_align_block_size_triton
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX")
+def test_moe_align_local_experts_graph_changes_ownership():
+    ids, expert_map = _local_routes(129, torch.int32, flaggems_vllm.device)
+
+    def align():
+        return moe_align_block_size(
+            ids, 32, 256, expert_map, ignore_invalid_experts=True
+        )
+
+    align()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = align()
+    for new_map in (
+        torch.full_like(expert_map, -1),
+        torch.arange(255, -1, -1, dtype=torch.int32, device=expert_map.device),
+    ):
+        expert_map.copy_(new_map)
+        graph.replay()
+        _assert_local_alignment(result, ids, expert_map, 32, False)
+
+
+@pytest.mark.moe_align_block_size_triton
+def test_moe_align_default_keeps_nonlocal_blocks(monkeypatch):
+    module = importlib.import_module("flaggems_vllm.ops.moe_align_block_size")
+
+    def align_global(ids, experts, block_size, sorted_ids, expert_ids, total):
+        assert experts == 2 and block_size == 2
+        sorted_ids.copy_(torch.tensor([0, 2, 1, 2]))
+        expert_ids.copy_(torch.tensor([0, 1]))
+        total.fill_(4)
+
+    monkeypatch.setattr(module, "moe_align_block_size_triton", align_global)
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    expert_map = torch.tensor([-1, 0], dtype=torch.int32)
+    for kwargs in ({}, {"ignore_invalid_experts": False}):
+        _, expert_ids, total = moe_align_block_size(ids, 2, 2, expert_map, **kwargs)
+        assert expert_ids.tolist() == [-1, 0]
+        assert total.tolist() == [4]
+
+
+@pytest.mark.moe_align_block_size_triton
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX")
+def test_moe_align_local_experts_rejects_unsupported_layout():
+    ids, expert_map = _local_routes(129, torch.int32, flaggems_vllm.device)
+    noncontiguous_ids = ids.repeat_interleave(2, dim=1)[:, ::2]
+    with pytest.raises(NotImplementedError, match="contiguous"):
+        moe_align_block_size(
+            noncontiguous_ids, 32, 256, expert_map, ignore_invalid_experts=True
+        )
+    for invalid_block in (True, 1.5, 0, 129):
+        with pytest.raises(NotImplementedError, match="block size"):
+            moe_align_block_size(
+                ids, invalid_block, 256, expert_map, ignore_invalid_experts=True
+            )
 
 
 @pytest.mark.moe_align_block_size_triton

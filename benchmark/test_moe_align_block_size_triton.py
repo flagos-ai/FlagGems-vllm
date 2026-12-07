@@ -16,6 +16,10 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.ops.moe_align_block_size import (
+    moe_align_block_size,
+    moe_align_block_size_no_tle,
+)
 
 from . import base
 
@@ -100,4 +104,36 @@ def test_moe_align_block_size_triton():
     )
 
     bench.set_gems(gems_op)
+    bench.run()
+
+
+class MetaXLocalAlignmentBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1, 16), (19, 16), (64, 32), (128, 32), (2048, 64), (4096, 64)]
+        self.shape_desc = "tokens, block size"
+
+    def set_more_shapes(self):
+        return []
+
+
+@pytest.mark.moe_align_block_size_triton
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="requires MetaX")
+def test_moe_align_local_experts_perf():
+    def inputs(shape, dtype, device):
+        rows, block_size = shape
+        ids = torch.randint(0, 256, (rows, 8), dtype=dtype, device=device)
+        expert_map = torch.full((256,), -1, dtype=torch.int32, device=device)
+        expert_map[::8] = torch.arange(32, dtype=torch.int32, device=device)
+        yield ids, block_size, 256, expert_map
+
+    def local_align(*args):
+        return moe_align_block_size(*args, ignore_invalid_experts=True)
+
+    bench = MetaXLocalAlignmentBenchmark(
+        op_name="moe_align_block_size_local_experts",
+        input_fn=inputs,
+        torch_op=moe_align_block_size_no_tle,
+        gems_op=local_align,
+        dtypes=[torch.int32],
+    )
     bench.run()
