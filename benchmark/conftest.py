@@ -138,6 +138,7 @@ class BenchConfig:
 H100_DATA_DIR = Path(__file__).resolve().parent / "base_data"
 H100_OPERATORS = (
     "fused_mla_kv_concat",
+    "fused_q_cutedsl",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "hc_combine_norm",

@@ -318,6 +318,10 @@ from flaggems_vllm.ops.fused_minimax_m3_qknorm_rope_kv_insert import (
 )
 from flaggems_vllm.ops.fused_mla_kv_concat import fused_mla_kv_concat
 from flaggems_vllm.ops.fused_norm_rope import fused_norm_rope
+from flaggems_vllm.ops.fused_q_cutedsl import (
+    fused_q_cutedsl,
+    is_fused_q_cutedsl_supported,
+)
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
 from flaggems_vllm.ops.hc_combine_norm import hc_combine_norm
@@ -443,6 +447,7 @@ __all__ = [
     "fused_moe_lora",
     "fused_norm_rope",
     "fused_q",
+    "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
@@ -484,6 +489,7 @@ __all__ = [
     "insert_context_kv",
     "instance_norm",
     "invoke_fused_moe_triton_kernel",
+    "is_fused_q_cutedsl_supported",
     "kpool_compress_and_write_cache",
     "kpool_decode_update_and_maybe_write_cache_batched",
     "kpool_seed_tail_cache",
@@ -610,7 +616,7 @@ __all__ = [
 from flaggems_vllm import runtime as _runtime
 
 if _runtime.device.vendor_name == "hygon":
-    from flaggems_vllm.runtime.backend._hygon.fused import attention as hygon_attention
+    from flaggems_vllm.runtime.backend._hygon.ops import attention as hygon_attention
     from flaggems_vllm.runtime.backend._hygon.ops import (
         int8_einsum,
         w8a8_block_int8_bmm,
@@ -624,7 +630,7 @@ if _runtime.device.vendor_name == "hygon":
     ]
 
 elif _runtime.device.vendor_name == "thead":
-    from flaggems_vllm.runtime.backend._thead.fused import attention as thead_attention
+    from flaggems_vllm.runtime.backend._thead.ops import attention as thead_attention
     from flaggems_vllm.runtime.backend._thead.ops import (
         int8_einsum,
         megapreattention,
@@ -664,9 +670,7 @@ if _runtime.device.vendor_name == "nvidia":
     )
 elif _runtime.device.vendor_name == "ascend":
     from flaggems_vllm.runtime.backend._ascend import ops as ascend_ops
-    from flaggems_vllm.runtime.backend._ascend.fused import (
-        attention as ascend_attention,
-    )
+    from flaggems_vllm.runtime.backend._ascend.ops import attention as ascend_attention
 
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl = (  # noqa: F811
         ascend_ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl
