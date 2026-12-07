@@ -20,17 +20,16 @@ https://github.com/flagos-ai/FlagTree.git, align with vLLM implementation.
 """
 
 import logging
-import os
 
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.utils.tle_capabilities import supports_topk_tle
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 _LAUNCH_GEOMETRY = None
+TLE_TOP_K_PRIMITIVES = ("cumsum", "gpu.alloc", "gpu.local_ptr")
 
 
 def _launch_geometry():
@@ -63,33 +62,21 @@ def _stage_launch_kwargs(num_stages):
     return {} if num_stages is None else {"num_stages": num_stages}
 
 
-def _vendor_tle_enabled() -> bool:
-    """Whether the backend declares TLE support in its VendorDescriptor.
-
-    `has_triton_tle()` only proves the module imports, not that the backend can
-    lower `tle.gpu.alloc`. FLAGGEMS_FORCE_TLE overrides.
-    """
-    override = os.environ.get("FLAGGEMS_FORCE_TLE")
-    if override is not None:
-        return override.lower() not in {"0", "false", "off", "no"}
+if has_triton_tle(3, 6, 0):
     try:
-        return bool(getattr(runtime.device.info, "tle_enabled", False))
-    except Exception:  # noqa: BLE001 - never let detection break the import
-        return False
+        import triton.experimental.tle as tle_api
 
-
-if has_triton_tle(3, 6, 0) and _vendor_tle_enabled():
-    try:
-        import triton.experimental.tle.language as tle
-
-        HAS_TLE = supports_topk_tle(tle)
-        if not HAS_TLE:
-            # Triton's dependency walk also visits disabled TLE branches.
+        HAS_TLE = bool(tle_api.is_tle_supported(TLE_TOP_K_PRIMITIVES))
+        if HAS_TLE:
+            import triton.experimental.tle.language as tle
+        else:
             tle = None
-    except ImportError:
+    except (ImportError, AttributeError):
+        tle_api = None
         tle = None
         HAS_TLE = False
 else:
+    tle_api = None
     tle = None
     HAS_TLE = False
 
