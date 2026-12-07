@@ -15,7 +15,6 @@
 """Benchmark the complete compute_topk_scores call."""
 
 import importlib
-import importlib.util
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -27,12 +26,20 @@ from flaggems_vllm import runtime
 
 from . import base
 
-try:
-    from vllm.v1.worker.gpu.sample import logprob as baseline_logprob
-except ImportError:
-    if importlib.util.find_spec("vllm") is not None:
-        raise
-    baseline_logprob = None
+
+def _load_vllm_baseline():
+    try:
+        module = importlib.import_module("vllm.v1.worker.gpu.sample.logprob")
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+    op = getattr(module, "compute_topk_scores", None)
+    if not callable(op):
+        return None, "installed vLLM does not provide compute_topk_scores"
+    return op, None
+
+
+baseline_compute_topk_scores, baseline_unavailable_reason = _load_vllm_baseline()
 
 
 @dataclass(frozen=True)
@@ -74,8 +81,12 @@ CASES = (
 
 @pytest.fixture(scope="module", autouse=True)
 def report_baseline_unavailable():
-    if baseline_logprob is None:
-        print("vLLM baseline unavailable; baseline latency and speedup are N/A.")
+    if baseline_unavailable_reason is not None:
+        print(
+            "vLLM baseline unavailable "
+            f"({baseline_unavailable_reason}); "
+            "baseline latency and speedup are N/A."
+        )
 
 
 @pytest.fixture(scope="module")
@@ -160,7 +171,7 @@ def test_compute_topk_scores_perf(candidate_logprob, device, case):
     benchmark = LogprobBenchmark(
         case,
         candidate_logprob,
-        baseline_logprob.compute_topk_scores if baseline_logprob is not None else None,
+        baseline_compute_topk_scores,
         device,
     )
     benchmark.run()

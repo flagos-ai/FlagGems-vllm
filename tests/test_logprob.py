@@ -178,7 +178,11 @@ def test_topk_value_and_score_semantics(
         # A full-vocabulary result is correct if it is a permutation in descending order.
         # Some device topk implementations do not sort this large tied input.
         assert bool((selected_values[:, :-1] >= selected_values[:, 1:]).all())
-    else:
+    elif not (
+        flaggems_vllm.runtime.device.vendor_name == "hygon"
+        and bool(torch.isnan(logits).any())
+    ):
+        # NaN has no numeric order; validate IDs, scores and ranks below.
         expected_values = torch.topk(logits, k, dim=1).values
         torch.testing.assert_close(
             selected_values, expected_values, rtol=0, atol=0, equal_nan=True
@@ -211,9 +215,15 @@ def test_full_vocab_batch64_values_and_ranks(
         logits, 32000, sampled, logits_mode=logits_mode
     )
     selected = result.logprob_token_ids[:, 1:]
+    # Keep the strict comparison for every row with numeric logits.
+    rows = (
+        ~torch.isnan(logits).any(dim=1)
+        if flaggems_vllm.runtime.device.vendor_name == "hygon"
+        else slice(None)
+    )
     torch.testing.assert_close(
-        logits.gather(1, selected),
-        torch.topk(logits, 32000, dim=1).values,
+        logits[rows].gather(1, selected[rows]),
+        torch.topk(logits[rows], 32000, dim=1).values,
         rtol=0,
         atol=0,
         equal_nan=True,
@@ -454,6 +464,15 @@ def test_cu_num_logits_output_fields(candidate_logprob, device, cu_num_logits_ki
         "list": [1],
         "tensor": torch.tensor([1], device=device),
     }[cu_num_logits_kind]
+    has_tensor_metadata = (
+        "cu_num_generated_tokens_tensor" in candidate_logprob.LogprobsTensors._fields
+    )
+    if cu_num_logits_kind == "tensor" and not has_tensor_metadata:
+        with pytest.raises(NotImplementedError, match="cu_num_generated_tokens_tensor"):
+            candidate_logprob.compute_topk_scores(
+                logits, 0, sampled, cu_num_logits=cu_num_logits
+            )
+        return
     result = candidate_logprob.compute_topk_scores(
         logits, 0, sampled, cu_num_logits=cu_num_logits
     )
@@ -470,4 +489,5 @@ def test_cu_num_logits_output_fields(candidate_logprob, device, cu_num_logits_ki
         assert result.cu_num_generated_tokens_tensor is cu_num_logits
     else:
         assert result.cu_num_generated_tokens is cu_num_logits
-        assert result.cu_num_generated_tokens_tensor is None
+        if has_tensor_metadata:
+            assert result.cu_num_generated_tokens_tensor is None

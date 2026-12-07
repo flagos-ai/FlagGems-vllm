@@ -13,11 +13,45 @@
 # limitations under the License.
 
 import importlib.util
+import math
 from importlib import metadata
 
 import torch
 
-from . import consts
+WARMUP_CALLS = 10
+TIMED_CALLS = 50
+TIMING_PROTOCOL = "no-graph-device-event-reset-outside-10warmup-50sample-mean"
+
+
+def event_samples(fn, device_fn, reset=None):
+    """Return 50 Event samples in ms after 10 warmups, excluding state resets.
+
+    Accepts torch.cuda (NVIDIA/PPU/MetaX/Hygon), torch.musa, and torch.npu.
+    Uses no Graph or CLI duration budgets.
+    """
+    reset = reset or (lambda: None)
+    start = device_fn.Event(enable_timing=True)
+    end = device_fn.Event(enable_timing=True)
+    samples = []
+    try:
+        for _ in range(WARMUP_CALLS):
+            reset()
+            fn()
+        device_fn.synchronize()
+        for _ in range(TIMED_CALLS):
+            reset()
+            device_fn.synchronize()
+            start.record()
+            fn()
+            end.record()
+            end.synchronize()
+            samples.append(start.elapsed_time(end))
+    finally:
+        reset()
+        device_fn.synchronize()
+    if not all(math.isfinite(t) and t > 0 for t in samples):
+        raise ValueError("Device Event samples must be positive and finite")
+    return samples
 
 
 def SkipVersion(module_name, pattern):
@@ -48,6 +82,8 @@ def SkipVersion(module_name, pattern):
 
 
 def generate_tensor_input(shape, dtype, device):
+    from . import consts
+
     if dtype in consts.FLOAT_DTYPES:
         return torch.randn(shape, dtype=dtype, device=device)
 
