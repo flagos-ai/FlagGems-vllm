@@ -71,6 +71,14 @@ HAS_REQUIRED_VLLM = (
 
 GROUP_SIZE = 128
 
+if flaggems_vllm.vendor_name == "ascend":
+    from importlib.util import find_spec
+
+    from .marlin_moe import supports_marlin
+
+    HAS_REQUIRED_VLLM = find_spec("vllm_ascend") is not None
+    SUPPORTED_DEVICE = supports_marlin("ascend") and HAS_REQUIRED_VLLM
+
 # -----------------------------------------------------------------------------
 # Hygon path helpers. The Hygon backend consumes plain output-major uint4b8
 # weights; the baseline is vLLM's native BF16 Triton fused_experts running the
@@ -585,6 +593,11 @@ def test_fused_marlin_moe_w4a16_int4():
     (CUDA Marlin) on Hopper, or vs vLLM native BF16 fused_experts on Hygon.
     Both run GPTQ uint4b8 + per-group-128 W4A16 GEMM.
     """
+    if flaggems_vllm.vendor_name == "ascend":
+        from .ascend_marlin_moe import AscendMarlinBenchmark
+
+        AscendMarlinBenchmark(4).run()
+        return
     bench = FusedMarlinMoEW4A16INT4Benchmark(
         op_name="fused_marlin_moe_w4a16",
         torch_op=_vllm_baseline,
@@ -593,18 +606,3 @@ def test_fused_marlin_moe_w4a16_int4():
     bench.base_variant = "int4"
     bench.set_gems(_gems_call)
     bench.run()
-
-
-@pytest.mark.fused_marlin_moe_w4a16
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend", reason="Ascend INT4 benchmark"
-)
-def test_fused_marlin_moe_w4a16_int4_ascend():
-    from .marlin_moe import supports_marlin
-
-    if not supports_marlin("ascend"):
-        pytest.skip("Ascend Marlin backend is unavailable")
-    pytest.importorskip("vllm_ascend")
-    from .ascend_marlin_moe import AscendMarlinBenchmark
-
-    AscendMarlinBenchmark(4).run()

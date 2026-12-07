@@ -68,6 +68,12 @@ else:
 
 GROUP_SIZE = 128
 
+if flaggems_vllm.vendor_name == "ascend":
+    from importlib.util import find_spec
+
+    HAS_REQUIRED_VLLM = find_spec("vllm_ascend") is not None
+    SUPPORTED_DEVICE = supports_marlin("ascend") and HAS_REQUIRED_VLLM
+
 # -----------------------------------------------------------------------------
 # Hygon path helpers. The Hygon backend consumes plain output-major uint8b128
 # weights; the baseline is vLLM's native INT8 W8A16 Triton fused_experts on
@@ -437,6 +443,11 @@ def test_fused_marlin_moe_w8a16_int8():
     W8A16 fused_experts on Hygon. Both use the same UINT8 codes and
     per-group-128 scales, in native and Marlin-repacked layouts respectively.
     """
+    if flaggems_vllm.vendor_name == "ascend":
+        from .ascend_marlin_moe import AscendMarlinBenchmark
+
+        AscendMarlinBenchmark(8).run()
+        return
     bench = FusedMarlinMoEW8A16INT8Benchmark(
         op_name="fused_marlin_moe_w8a16",
         torch_op=_vllm_baseline_int8,
@@ -445,16 +456,3 @@ def test_fused_marlin_moe_w8a16_int8():
     bench.base_variant = "int8"
     bench.set_gems(_gems_call_int8)
     bench.run()
-
-
-@pytest.mark.fused_marlin_moe_w8a16
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend", reason="Ascend INT8 benchmark"
-)
-def test_fused_marlin_moe_w8a16_int8_ascend():
-    if not supports_marlin("ascend"):
-        pytest.skip("Ascend Marlin backend is unavailable")
-    pytest.importorskip("vllm_ascend")
-    from .ascend_marlin_moe import AscendMarlinBenchmark
-
-    AscendMarlinBenchmark(8).run()
