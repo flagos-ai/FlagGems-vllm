@@ -604,7 +604,7 @@ __all__ = [
 from flaggems_vllm import runtime as _runtime
 
 if _runtime.device.vendor_name == "hygon":
-    from flaggems_vllm.runtime.backend._hygon.fused import attention as hygon_attention
+    from flaggems_vllm.runtime.backend._hygon.ops import attention as hygon_attention
     from flaggems_vllm.runtime.backend._hygon.ops import (
         int8_einsum,
         w8a8_block_int8_bmm,
@@ -618,7 +618,7 @@ if _runtime.device.vendor_name == "hygon":
     ]
 
 elif _runtime.device.vendor_name == "thead":
-    from flaggems_vllm.runtime.backend._thead.fused import attention as thead_attention
+    from flaggems_vllm.runtime.backend._thead.ops import attention as thead_attention
     from flaggems_vllm.runtime.backend._thead.ops import (
         int8_einsum,
         megapreattention,
@@ -658,9 +658,7 @@ if _runtime.device.vendor_name == "nvidia":
     )
 elif _runtime.device.vendor_name == "ascend":
     from flaggems_vllm.runtime.backend._ascend import ops as ascend_ops
-    from flaggems_vllm.runtime.backend._ascend.fused import (
-        attention as ascend_attention,
-    )
+    from flaggems_vllm.runtime.backend._ascend.ops import attention as ascend_attention
 
     fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl = (  # noqa: F811
         ascend_ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl
