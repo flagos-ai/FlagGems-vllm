@@ -496,6 +496,10 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_fused_marlin_moe_w8a16_fp8.py",
         "benchmark/test_fused_marlin_moe_w8a16_int8.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/fused/fused_marlin_moe.py": [
+        "benchmark/test_fused_marlin_moe_w4a16_mxfp4.py",
+        "benchmark/test_fused_marlin_moe_w8a16_fp8.py",
+    ],
     "src/flaggems_vllm/ops/sparse_attention.py": [
         "benchmark/test_sparse_attention.py",
     ],
