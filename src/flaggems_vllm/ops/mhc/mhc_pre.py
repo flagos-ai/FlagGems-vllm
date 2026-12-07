@@ -54,7 +54,7 @@ def _mhc_fn_cache(fn: torch.Tensor) -> dict:
     _version and data_ptr so that an in-place edit invalidates them.
     """
     if fn.is_inference():
-        # These weights can change without updating a version counter.
+        # Inference tensors do not track _version counters.
         return {}
     key = id(fn)
     version = fn._version

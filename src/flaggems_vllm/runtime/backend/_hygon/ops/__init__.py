@@ -15,6 +15,9 @@
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
+from flaggems_vllm.runtime.backend._hygon.FLA.fused_recurrent_kda_packed_decode import (
+    fused_recurrent_kda_packed_decode,
+)
 from flaggems_vllm.runtime.backend._hygon.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
@@ -48,6 +51,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_moe import (  # noqa: F401
     fused_experts_impl,
     inplace_fused_experts,
     outplace_fused_experts,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_norm_rope import (  # noqa: F401
+    fused_norm_rope,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
@@ -125,10 +131,12 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_mla_kv_concat",
+    "fused_norm_rope",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gate_sigmoid_mul",
     "gdn_w8a16",

@@ -14,6 +14,7 @@
 
 from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda import (
     chunk_kda,
+    chunk_kda_fwd,
     fused_kda_gate,
     fused_kda_gate_beta,
 )
@@ -32,12 +33,16 @@ from flaggems_vllm.runtime.backend._ascend.FLA.fused_recurrent_kda import (
 from flaggems_vllm.runtime.backend._ascend.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
+from flaggems_vllm.runtime.backend._ascend.FLA.fused_recurrent_kda_packed_decode import (
+    fused_recurrent_kda_packed_decode,
+)
 from flaggems_vllm.runtime.backend._ascend.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd",
     "chunk_kda_with_fused_gate",
     "fused_kda_gate",
     "fused_kda_gate_beta",
@@ -45,5 +50,6 @@ __all__ = [
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
 ]

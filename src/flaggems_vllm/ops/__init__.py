@@ -83,6 +83,7 @@ from flaggems_vllm.ops.DSA.bin_topk import bucket_sort_topk
 from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
     chunk_kda,
+    chunk_kda_fwd,
     chunk_kda_scaled_dot_kkt_fwd,
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
@@ -91,6 +92,7 @@ from flaggems_vllm.ops.FLA import (
     fused_recurrent_gated_delta_rule_fwd,
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_recurrent_kda_fwd,
+    fused_recurrent_kda_packed_decode,
     fused_sigmoid_gating_delta_rule_update,
 )
 from flaggems_vllm.ops.dsv41_o_proj import dsv41_o_proj
@@ -315,6 +317,7 @@ from flaggems_vllm.ops.fused_minimax_m3_qknorm_rope_kv_insert import (
     fused_minimax_m3_qknorm_rope_kv_insert,
 )
 from flaggems_vllm.ops.fused_mla_kv_concat import fused_mla_kv_concat
+from flaggems_vllm.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
 from flaggems_vllm.ops.kda_bounded import (
@@ -369,6 +372,7 @@ __all__ = [
     "chunk_gated_delta_rule",
     "chunk_gated_delta_rule_fwd",
     "chunk_kda",
+    "chunk_kda_fwd",
     "chunk_kda_fwd_h",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_scaled_dot_kkt_fwd",
@@ -434,6 +438,7 @@ __all__ = [
     "fused_minimax_m3_qknorm_rope_kv_insert",
     "fused_mla_kv_concat",
     "fused_moe_lora",
+    "fused_norm_rope",
     "fused_q",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
@@ -442,6 +447,7 @@ __all__ = [
     "fused_recurrent_gated_delta_rule_packed_decode",
     "fused_recurrent_kda",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",

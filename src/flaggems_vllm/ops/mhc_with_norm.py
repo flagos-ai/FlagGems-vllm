@@ -14,6 +14,8 @@ from flaggems_vllm.utils import libentry, libtuner
 @libtuner(configs=runtime.get_tuned_config("mhc_rms_norm"), key=["D"])
 @triton.jit
 def _norm_kernel(X, W, Y, D: tl.constexpr, EPS: tl.constexpr):
+    # BLOCK is the semantic reduction extent, fixed by D. Derive it inside the
+    # kernel so FlagTree AABS cannot copy a tuner-visible BLOCK into config.
     BLOCK: tl.constexpr = triton.next_power_of_2(D)
     row = tl.program_id(0)
     d = tl.arange(0, BLOCK)
