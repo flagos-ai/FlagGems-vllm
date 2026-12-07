@@ -127,14 +127,6 @@ _SUPPORTED_QUANT_TYPES = (
 _FULL_HOPPER_MIN_SM_COUNT = 100
 
 
-def marlin_scale_shapes(experts, hidden, intermediate, group_size):
-    """Output-major gate/up and down scale banks; -1 means one scale per channel."""
-    return (
-        (experts, 2 * intermediate, 1 if group_size == -1 else hidden // group_size),
-        (experts, hidden, 1 if group_size == -1 else intermediate // group_size),
-    )
-
-
 @functools.lru_cache(maxsize=1)
 def _is_hopper() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
@@ -4031,7 +4023,11 @@ def _fused_marlin_moe_w8a16(
         raise ValueError(
             "Hidden and intermediate dimensions must be divisible by group_size"
         )
-    if (w1_scale.shape, w2_scale.shape) != marlin_scale_shapes(e, h, i, group_size):
+    if w1_scale.shape != (e, two_i, h // group_size) or w2_scale.shape != (
+        e,
+        h,
+        i // group_size,
+    ):
         raise ValueError("Scales must have shape [E, N, K / group_size]")
     if (
         topk_ids.ndim != 2

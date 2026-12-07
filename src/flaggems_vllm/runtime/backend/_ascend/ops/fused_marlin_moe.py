@@ -36,6 +36,7 @@ from flaggems_vllm.runtime.backend._ascend._marlin_gemm import (
 )
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import silu_mul
+from flaggems_vllm.utils.shape_utils import marlin_scale_shapes
 
 GROUP_SIZE = 128
 MAX_EXPERTS = 512
@@ -1373,8 +1374,6 @@ def segmented_expert_moe(x, w1, w2, s1, s2, probabilities, ids, out, cores):
 
 def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
     """Return routed SwiGLU MoE with symmetric group128 weights."""
-    from flaggems_vllm.ops.fused_marlin_moe import marlin_scale_shapes
-
     if x.dtype not in (torch.bfloat16, torch.float16) or x.device.type != "npu":
         raise NotImplementedError(
             "The Ascend implementation supports BF16 and FP16 activations"
