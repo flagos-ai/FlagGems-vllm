@@ -24,12 +24,17 @@ import triton
 import flaggems_vllm as gems
 from baseline import moe_unpermute as workload
 from benchmark.base import Benchmark
-from benchmark.conftest import Config, report_below_target, update_result
+from benchmark.conftest import (
+    NVIDIA_REFERENCE_CHIPS,
+    Config,
+    report_below_target,
+    update_result,
+)
 from benchmark.consts import (
     BenchLevel,
     BenchMode,
     _chip_matches,
-    chip_scaling_factor,
+    collector_relative_scaling_factor,
     lookup_base_record_ex,
 )
 from benchmark.utils import event_samples
@@ -49,12 +54,7 @@ EQUIVALENT_VENDORS = tuple(PLATFORM_NAMES)
 
 pytestmark = [
     pytest.mark.moe_unpermute,
-    pytest.mark.skipif(
-        vendor_name not in ("nvidia", *EQUIVALENT_VENDORS)
-        or gems.device == "cpu"
-        or not device_fn.is_available(),
-        reason="NVIDIA, MUSA, PPU, MetaX, Hygon or Ascend accelerator required",
-    ),
+    pytest.mark.usefixtures("require_moe_unpermute_accelerator"),
 ]
 
 
@@ -172,12 +172,12 @@ def _equivalent_environment(vendor):
 
 
 def _equivalent_baseline(binding, dtype, data, details):
-    """Require matching H100 Event timing and this concrete chip's factor."""
+    """Require matching NVIDIA Event timing and this concrete chip's factor."""
     baseline = Config.base_data
     record, reason = lookup_base_record_ex(baseline, "moe_unpermute", dtype, details)
     if record is None:
         raise RuntimeError(
-            "moe_unpermute vendor-native unavailable; provide a matching H100 "
+            "moe_unpermute vendor-native unavailable; provide a matching NVIDIA "
             f"record through --base-data ({reason})"
         )
     if (
@@ -185,10 +185,12 @@ def _equivalent_baseline(binding, dtype, data, details):
         or record.get("error")
         or record.get("error_msg")
     ):
-        raise ValueError("Unpermute H100 record has invalid status")
+        raise ValueError("Unpermute NVIDIA record has invalid status")
     event_ms = record.get("latency_ms")
     if not _positive_finite(event_ms):
-        raise ValueError("Unpermute H100 Event latency_ms must be positive and finite")
+        raise ValueError(
+            "Unpermute NVIDIA Event latency_ms must be positive and finite"
+        )
     expected = workload.config(binding, dtype)
     timing = expected["timing"]
     if vendor_name == "ascend" and not {
@@ -199,7 +201,7 @@ def _equivalent_baseline(binding, dtype, data, details):
         "aggregation",
     }.issubset(record):
         raise ValueError(
-            "Ascend comparison requires an explicit H100 CUDA Event protocol"
+            "Ascend comparison requires an explicit NVIDIA CUDA Event protocol"
         )
     if (
         record.get("graph", False) is not False
@@ -211,25 +213,30 @@ def _equivalent_baseline(binding, dtype, data, details):
         )
     ):
         raise ValueError(
-            "Unpermute H100 baseline requires the matching no-Graph source workload"
+            "Unpermute NVIDIA baseline requires the matching no-Graph source workload"
         )
     recorded = record.get("config", {})
     for name, value in expected.items():
         if name not in recorded or recorded[name] != value:
-            raise ValueError(f"Unpermute H100 config mismatch at {name}")
+            raise ValueError(f"Unpermute NVIDIA config mismatch at {name}")
     if _input_specs(data) != expected["inputs"]:
         raise ValueError(
-            "Unpermute actual input shape/stride/dtype differs from H100 config"
+            "Unpermute actual input shape/stride/dtype differs from baseline config"
         )
     factors = baseline.get("_scaling_factors", {})
     collection = baseline["moe_unpermute"].get("collection_environment", {})
     reference_gpu = collection.get("hardware", {}).get("gpu", {}).get("name")
-    if factors.get("reference_chip") != "H100" or not _chip_matches(
-        "H100", reference_gpu
-    ):
+    scaling_reference = factors.get("reference_chip")
+    if scaling_reference not in NVIDIA_REFERENCE_CHIPS:
         raise ValueError(
-            "Unpermute latency collection and scaling must both reference H100"
+            f"Unsupported unpermute scaling reference_chip: {scaling_reference!r}"
         )
+    reference_chip = next(
+        (name for name in NVIDIA_REFERENCE_CHIPS if _chip_matches(name, reference_gpu)),
+        None,
+    )
+    if reference_chip is None:
+        raise ValueError(f"Unknown unpermute latency collection GPU: {reference_gpu!r}")
     chip = next(
         (
             c
@@ -243,27 +250,25 @@ def _equivalent_baseline(binding, dtype, data, details):
         if vendor_name == "hygon" and details["gpu"].strip().upper() == "BW":
             raise ValueError("Set HYGON_CHIP_MODEL to the board model in --base-data")
         raise ValueError(f"Unpermute has no exact hardware factor for {details['gpu']}")
-    factor = chip_scaling_factor(chip, record.get("bottle_neck_unit"), dtype)
-    if not _positive_finite(factor):
-        raise ValueError(
-            "Unpermute hardware factor must be present, positive and finite"
-        )
+    factor = collector_relative_scaling_factor(
+        factors, chip, reference_chip, record.get("bottle_neck_unit"), dtype
+    )
     target_platform = PLATFORM_NAMES[vendor_name]
     details.update(
-        performance_reference="H100 baseline",
-        comparison_source="H100 hardware-normalized",
-        reference_chip="H100",
+        performance_reference=f"{reference_chip} baseline",
+        comparison_source=f"{reference_chip} hardware-normalized",
+        reference_chip=reference_chip,
+        scaling_reference_chip=scaling_reference,
         target_chip=chip["chip"],
         hardware_factor=factor,
         factor_source=factors.get("source_specs"),
-        h100_latency_ms=event_ms,
-        h100_latency_field="latency_ms",
-        h100_event_latency_ms=event_ms,
-        h100_ncu_kernel_latency_ms=record.get("ncu_kernel_latency_ms"),
+        baseline_latency_ms=event_ms,
+        baseline_latency_field="latency_ms",
+        baseline_ncu_kernel_latency_ms=record.get("ncu_kernel_latency_ms"),
         baseline_kernel_count=record.get("num_kernels"),
         baseline_timing_device="CUDA Event",
         comparison_sampling=(
-            f"H100 and {target_platform}: mean of 50 Event "
+            f"{reference_chip} and {target_platform}: mean of 50 Event "
             "intervals, 10 warmups, reset outside timing"
         ),
         comparison_timing_compatible=True,
@@ -271,8 +276,16 @@ def _equivalent_baseline(binding, dtype, data, details):
         baseline_geometry="MATCHED",
         baseline_timing_protocol=record["timing_protocol"],
         baseline_source_timing_protocol=record["timing_protocol"],
-        h100_collection=collection,
+        baseline_collection=collection,
     )
+    if reference_chip == "H100":
+        details.update(
+            h100_latency_ms=event_ms,
+            h100_latency_field="latency_ms",
+            h100_event_latency_ms=event_ms,
+            h100_ncu_kernel_latency_ms=record.get("ncu_kernel_latency_ms"),
+            h100_collection=collection,
+        )
     return event_ms, factor
 
 
@@ -319,7 +332,7 @@ class MoEUnpermuteBenchmark(Benchmark):
                 raise RuntimeError("This benchmark requires native vLLM 0.32.0")
             native = workload.native()
             if native is None:
-                pytest.skip(workload.NATIVE_UNAVAILABLE_REASON)
+                pytest.fail(workload.NATIVE_UNAVAILABLE_REASON, pytrace=False)
         super().__init__(
             op_name="moe_unpermute",
             torch_op=native,
@@ -355,7 +368,7 @@ class MoEUnpermuteBenchmark(Benchmark):
                 )
             if Config.base_data is None:
                 raise RuntimeError(
-                    "Unpermute equivalent performance requires --base-data with H100 records"
+                    "Unpermute equivalent performance requires --base-data with NVIDIA records"
                 )
             self.baseline_sha256 = hashlib.sha256(
                 json.dumps(original_base, sort_keys=True).encode()
@@ -428,7 +441,7 @@ class MoEUnpermuteBenchmark(Benchmark):
             dtype for dtype in self.to_bench_dtypes if dtype in active_dtypes
         ]
         if not self.to_bench_dtypes:
-            pytest.skip(
+            raise ValueError(
                 "No active core performance cases for the selected dtypes and shapes"
             )
 
@@ -436,6 +449,11 @@ class MoEUnpermuteBenchmark(Benchmark):
         if vendor_name in EQUIVALENT_VENDORS:
             return self._equivalent_latency(op, args, kwargs)
         return event_latency(op, args, kwargs)[0]
+
+    def get_baseline_scaling_factor(self, record, dtype):
+        if vendor_name in EQUIVALENT_VENDORS:
+            return self.current_details["hardware_factor"]
+        return super().get_baseline_scaling_factor(record, dtype)
 
     def _equivalent_latency(self, op, args, kwargs):
         if Config.mode != BenchMode.KERNEL:
@@ -473,7 +491,8 @@ class MoEUnpermuteBenchmark(Benchmark):
         self.measurements.append(details)
         print(
             f"[equivalent] {details['baseline_key']} {dtype}: "
-            f"H100-event={base_ms:.6f}ms {vendor_name}-event={latency:.6f}ms factor={factor:.6f} "
+            f"{details['reference_chip']}-event={base_ms:.6f}ms "
+            f"{vendor_name}-event={latency:.6f}ms factor={factor:.6f} "
             f"speedup={normalized:.3f} {details['performance_status']}"
         )
         return latency
@@ -531,22 +550,25 @@ def _record_summary(bench):
     summary["measured_points"] += len(bench.measurements)
     for row in bench.measurements:
         if row["normalized_speedup"] < threshold:
-            summary["below_threshold"].append(
-                {
-                    name: row[name]
-                    for name in (
-                        "baseline_key",
-                        "dims",
-                        "dtype",
-                        "h100_latency_ms",
-                        "gems_latency_ms",
-                        "hardware_factor",
-                        "normalized_speedup",
-                    )
-                }
-            )
+            entry = {
+                name: row[name]
+                for name in (
+                    "baseline_key",
+                    "dims",
+                    "dtype",
+                    "baseline_latency_ms",
+                    "reference_chip",
+                    "gems_latency_ms",
+                    "hardware_factor",
+                    "normalized_speedup",
+                )
+            }
+            if row["reference_chip"] == "H100":
+                entry["h100_latency_ms"] = row["baseline_latency_ms"]
+            summary["below_threshold"].append(entry)
 
 
+@pytest.mark.op_timeout(12600)
 @pytest.mark.moe_unpermute
 def test_moe_unpermute():
     MoEUnpermuteBenchmark().run()
@@ -568,14 +590,16 @@ class VLLM032MoEUnpermuteBenchmark(MoEUnpermuteBenchmark):
 
     def set_dtypes(self, user_desired_dtypes):
         if user_desired_dtypes and self.suite_dtype not in user_desired_dtypes:
-            pytest.skip(f"model output dtype {self.suite_dtype} excluded by --dtypes")
+            raise ValueError(
+                f"model output dtype {self.suite_dtype} excluded by --dtypes"
+            )
         self.to_bench_dtypes = [self.suite_dtype]
 
     def set_shapes(self, shape_file_path=None):
         if Config.bench_level == BenchLevel.CORE:
-            pytest.skip("vLLM 0.32 sweeps require --level comprehensive")
+            raise ValueError("vLLM 0.32 sweeps require --level comprehensive")
         if Config.mode not in (BenchMode.KERNEL, BenchMode.CUDAGRAPH):
-            pytest.skip("vLLM 0.32 sweeps require --mode kernel or cudagraph")
+            raise ValueError("vLLM 0.32 sweeps require --mode kernel or cudagraph")
         self.shapes = self.bindings
 
     def get_input_iter(self, dtype):

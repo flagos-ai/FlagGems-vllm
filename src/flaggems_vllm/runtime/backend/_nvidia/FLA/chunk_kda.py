@@ -33,17 +33,177 @@ routes every entry back to the generic implementation so the two can be compared
 in place.
 """
 
+import os
+
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    _kda_fwd_h_o_triton,
+    _kda_fwd_intra_triton,
+    _prefer_v_first_state,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda as _generic_chunk_kda
+from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
 )
+from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
+
+# 16-token chunks: the granularity the h/o pass folds its serial loop at on this
+# part, and the one `_kda_pick_chunk_size` keeps for the full-grid shapes.
+_NVIDIA_BT = 16
+
+# The reference KDA gate activation is ``lower_bound * sigmoid(...)`` with
+# ``lower_bound = -5`` (chunk_kda's default), so one step of the per-token log
+# gate never leaves ``[-5, 0]``.  That is the whole bound the intra form needs,
+# and it is available without reading the tensor.
+_GATE_STEP_BOUND = 5.0
+_BACKEND_ENV = "FG_KDA_BACKEND"
+_LEGACY_BACKEND_ENV = "FLAGGEMS_CHUNK_KDA_BACKEND"
+_GENERIC_ALIASES = frozenset({"triton", "triton_fuse", "generic"})
+
+
+def _forced_generic() -> bool:
+    """Whether the caller asked for the generic Triton pipeline.
+
+    ``FG_KDA_BACKEND`` is the A/B and regression switch for these entries; the
+    older ``FLAGGEMS_CHUNK_KDA_BACKEND`` is honoured as well so one variable can
+    drive the raw-gate entry and these ones together.  Anything else (including
+    unset) means "use the NVIDIA pipeline".
+    """
+    for name in (_BACKEND_ENV, _LEGACY_BACKEND_ENV):
+        raw = os.environ.get(name, "").strip().lower()
+        if raw:
+            return raw in _GENERIC_ALIASES
+    return False
+
+
+def _nvidia_fwd(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    scale,
+    initial_state,
+    output_final_state,
+    cu_seqlens,
+    chunk_indices,
+    use_qk_l2norm_in_kernel,
+    cumulative_g,
+    state_v_first,
+    gate_bound,
+):
+    """The intra + h/o passes on 16-token chunks, with the analytic gate bound."""
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, _NVIDIA_BT)
+    w, u, qg, kg, Aqk, Akk, g_cumsum = _kda_fwd_intra_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=_NVIDIA_BT,
+        lower_bound=None,
+        A_log=None,
+        dt_bias=None,
+        use_qk_l2norm=use_qk_l2norm_in_kernel,
+        apply_beta_sigmoid=False,
+        cumulative_g=cumulative_g,
+        rebase_g=False,
+        span_pt=gate_bound,
+    )
+
+    # The fused h/o kernel is materially faster when the running state is kept
+    # V-first: the K-first layout forces a transposed 64 x BV tile inside the
+    # serial loop.  Convert on the way in and out so a caller that asked for the
+    # K-first layout keeps it.
+    v_first = _prefer_v_first_state()
+    if v_first and initial_state is not None and not state_v_first:
+        initial_state = initial_state.transpose(-1, -2).contiguous()
+
+    o, final_state = _kda_fwd_h_o_triton(
+        kg=kg,
+        w=w,
+        u=u,
+        gk=g_cumsum,
+        qg=qg,
+        Aqk=Aqk,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        state_v_first=True if v_first else bool(state_v_first),
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=_NVIDIA_BT,
+    )
+
+    if v_first and final_state is not None and not state_v_first:
+        final_state = final_state.transpose(-1, -2).contiguous()
+    return o, final_state
+
+
+def chunk_kda_fwd(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    scale,
+    initial_state,
+    output_final_state,
+    cu_seqlens=None,
+    use_qk_l2norm_in_kernel=True,
+):
+    """NVIDIA ``chunk_kda_fwd``: activated per-token gate, activated beta.
+
+    ``q``/``k`` are L2-normalised inside the kernel unless
+    ``use_qk_l2norm_in_kernel`` is false, ``g`` is the already activated per-token
+    gate in natural-log space that the kernel cumsums before the RCP_LN2 rescale,
+    ``beta`` is already sigmoid-ed, and ``initial_state``/``ht`` are V-first
+    (``[N, H, V, K]``), the layout this tree's FLA entry has always used.
+    """
+    if _forced_generic():
+        return _generic_chunk_kda_fwd(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+    return _nvidia_fwd(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        None,
+        use_qk_l2norm_in_kernel,
+        False,
+        True,
+        _GATE_STEP_BOUND,
+    )
+
 
 # The old raw-gate entry is unchanged on NVIDIA: it takes the raw gate plus
 # ``A_log``/``dt_bias``, activates the gate itself and already picks its chunk
