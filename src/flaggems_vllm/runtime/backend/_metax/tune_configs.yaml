@@ -843,3 +843,33 @@ chunk_kda_ho:
     bv: [32]
     warps: [2, 4]
     stages: [2, 3]
+
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 32
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
