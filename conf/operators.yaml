@@ -876,6 +876,19 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: flash_mla_paged_causal_prefill
+  description: All-visible BF16 causal MLA prefill with eight query heads and a
+    shared 64-token paged KV cache on MetaX.
+  for:
+  - flash_mla_paged_causal_prefill
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: flash_mla_sparse_fwd
   description: Part of the FlashMLA.
   for:
