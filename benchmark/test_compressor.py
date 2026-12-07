@@ -16,7 +16,11 @@ import pytest
 import torch
 
 import flaggems_vllm
-from tests.compressor_cases import PRODUCTION_CASES, make_inputs
+from tests.compressor_cases import (
+    PRODUCTION_CASES,
+    ascendc_norm_rope_dtype,
+    make_inputs,
+)
 
 from . import base
 
@@ -30,7 +34,12 @@ except ImportError:
 
 
 def _input_fn(case_name, dtype, device):
-    inputs = make_inputs(case_name, device=device, seed=42)
+    inputs = make_inputs(
+        case_name,
+        device=device,
+        seed=42,
+        norm_rope_dtype=ascendc_norm_rope_dtype(),
+    )
     yield (inputs,)
 
 
