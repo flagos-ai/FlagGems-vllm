@@ -130,9 +130,11 @@ from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
     lightning_indexer,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
+from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import mhc_post
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_sinkhorn
 from flaggems_vllm.runtime.backend._ascend.ops.pack_seq import pack_seq_triton
@@ -262,7 +264,9 @@ __all__ = [
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
     "lightning_indexer",
+    "mamba_mixer",
     "matmul_persistent",
+    "mega_gate",
     "mhc_post",
     "npu_mhc_pre_clamp_sinkhorn",
     "outplace_fused_experts",

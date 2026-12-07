@@ -24,48 +24,48 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-pytest.importorskip("vllm")
-try:
-    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
-        causal_conv1d_fn,
-        causal_conv1d_update,
-    )
-    from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
-        selective_scan_fn,
-        selective_state_update,
-    )
-    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-except ImportError as exc:  # pragma: no cover - depends on installed vLLM build
-    pytest.skip(
-        f"Installed vLLM does not expose the Mamba-1 reference ops: {exc}",
-        allow_module_level=True,
-    )
-try:
-    import flaggems_vllm
+import flaggems_vllm
+from flaggems_vllm.runtime import torch_device_fn
 
-    triton_mamba_mixer = flaggems_vllm.mamba_mixer
-except (ImportError, AttributeError) as exc:  # pragma: no cover
-    pytest.skip(
-        f"Could not import flaggems_vllm.mamba_mixer: {exc}",
-        allow_module_level=True,
-    )
+triton_mamba_mixer = flaggems_vllm.mamba_mixer
+_IS_ASCEND = flaggems_vllm.vendor_name == "ascend"
+_HAS_VLLM_SELECTIVE_SCAN = False
 
-try:
-    from vllm import _custom_ops
+if _IS_ASCEND:
+    NULL_BLOCK_ID = 0
+else:
+    pytest.importorskip("vllm")
+    try:
+        from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+            causal_conv1d_fn,
+            causal_conv1d_update,
+        )
+        from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
+            selective_scan_fn,
+            selective_state_update,
+        )
+        from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+    except ImportError as exc:
+        pytest.skip(
+            f"Installed vLLM does not expose the Mamba-1 reference ops: {exc}",
+            allow_module_level=True,
+        )
+    try:
+        from vllm import _custom_ops
 
-    # A compatible schema can exist without a CUDA/HIP kernel on vendor builds.
-    _HAS_VLLM_SELECTIVE_SCAN = torch._C._dispatch_has_kernel_for_dispatch_key(
-        "_C::selective_scan_fwd", "CUDA"
-    ) and len(torch.ops._C.selective_scan_fwd.default._schema.arguments) == len(
-        signature(_custom_ops.selective_scan_fwd).parameters
-    )
-except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
-    _HAS_VLLM_SELECTIVE_SCAN = False
+        # A compatible schema can exist without a CUDA/HIP kernel on vendor builds.
+        _HAS_VLLM_SELECTIVE_SCAN = torch._C._dispatch_has_kernel_for_dispatch_key(
+            "_C::selective_scan_fwd", "CUDA"
+        ) and len(torch.ops._C.selective_scan_fwd.default._schema.arguments) == len(
+            signature(_custom_ops.selective_scan_fwd).parameters
+        )
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+        _HAS_VLLM_SELECTIVE_SCAN = False
 
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(),
-    reason="MambaMixer Triton correctness tests require a CUDA/HIP device",
+    flaggems_vllm.device == "cpu" or not torch_device_fn.is_available(),
+    reason="MambaMixer Triton correctness tests require an accelerator",
 )
 
 
@@ -75,6 +75,9 @@ def _disable_reference_tf32():
 
     Restore the previous setting so this module does not affect other tests.
     """
+    if _IS_ASCEND:
+        yield
+        return
     previous = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
@@ -345,6 +348,39 @@ def _torch_selective_scan_reference(
     return out
 
 
+def _torch_causal_conv_reference(
+    x,
+    weight,
+    bias,
+    conv_state,
+    query_start_loc,
+    cache_indices,
+    has_initial_state,
+    activation,
+):
+    channels, _ = x.shape
+    history_width = weight.shape[-1] - 1
+    result = torch.empty_like(x)
+    offsets = query_start_loc.tolist()
+    for i, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        if start == end:
+            continue
+        slot = cache_indices[i]
+        valid = slot >= 0 and slot != NULL_BLOCK_ID
+        history = x.new_zeros((channels, history_width), dtype=torch.float32)
+        if valid and has_initial_state[i]:
+            history = conv_state[slot].float()
+        samples = torch.cat((history, x[:, start:end].float()), dim=-1)
+        window = samples.unfold(-1, history_width + 1, 1)
+        y = (window * weight.float()[:, None, :]).sum(-1)
+        if bias is not None:
+            y = y + bias.float()[:, None]
+        result[:, start:end] = F.silu(y) if activation else y
+        if valid:
+            conv_state[slot].copy_(samples[:, -history_width:])
+    return result
+
+
 def _vllm_prefill_reference(
     hidden_states: torch.Tensor,
     weights: dict[str, torch.Tensor | None],
@@ -359,6 +395,23 @@ def _vllm_prefill_reference(
     activation: str,
 ) -> torch.Tensor:
     """Reference for the pure-prefill branch of MambaMixer.forward_impl."""
+    if hidden_states.device.type == "npu":
+        cpu_conv_state, cpu_ssm_state = conv_state.cpu(), ssm_state.cpu()
+        result = _vllm_prefill_reference(
+            hidden_states.cpu(),
+            {name: w.cpu() if w is not None else None for name, w in weights.items()},
+            cpu_conv_state,
+            cpu_ssm_state,
+            query_start_loc.cpu(),
+            cache_indices.cpu(),
+            has_initial_state.cpu(),
+            use_rms_norm=use_rms_norm,
+            rms_norm_eps=rms_norm_eps,
+            activation=activation,
+        )
+        conv_state.copy_(cpu_conv_state)
+        ssm_state.copy_(cpu_ssm_state)
+        return result.to(hidden_states.device)
     intermediate_size = weights["conv1d_weight"].shape[0]
     state_size = (
         weights["x_proj_weight"].shape[0] - weights["dt_proj_weight"].shape[1]
@@ -370,18 +423,30 @@ def _vllm_prefill_reference(
         weights["in_proj_bias"],
     )
     x, gate = projected.split(intermediate_size, dim=-1)
-    # vLLM causal_conv1d_fn expects [I, T], and mutates Conv State in-place.
-    conv_out = causal_conv1d_fn(
-        x.transpose(0, 1),
-        weights["conv1d_weight"],
-        weights["conv1d_bias"],
-        conv_state,
-        query_start_loc,
-        cache_indices=cache_indices,
-        has_initial_state=has_initial_state,
-        activation=activation,
-        null_block_id=NULL_BLOCK_ID,
-    )
+    if _IS_ASCEND:
+        conv_out = _torch_causal_conv_reference(
+            x.transpose(0, 1),
+            weights["conv1d_weight"],
+            weights["conv1d_bias"],
+            conv_state,
+            query_start_loc,
+            cache_indices.tolist(),
+            has_initial_state.tolist(),
+            activation,
+        )
+    else:
+        # vLLM causal_conv1d_fn expects [I, T] and mutates Conv State in-place.
+        conv_out = causal_conv1d_fn(
+            x.transpose(0, 1),
+            weights["conv1d_weight"],
+            weights["conv1d_bias"],
+            conv_state,
+            query_start_loc,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation=activation,
+            null_block_id=NULL_BLOCK_ID,
+        )
     dt, b, c = _ssm_transform_reference(
         conv_out.transpose(0, 1).contiguous(),
         weights,
@@ -444,6 +509,23 @@ def _vllm_decode_reference(
     activation: str,
 ) -> torch.Tensor:
     """Reference for the one-token-per-sequence decode branch of MambaMixer."""
+    if _IS_ASCEND:
+        return _vllm_prefill_reference(
+            hidden_states,
+            weights,
+            conv_state,
+            ssm_state,
+            torch.arange(
+                hidden_states.shape[0] + 1,
+                device=hidden_states.device,
+                dtype=torch.int32,
+            ),
+            cache_indices,
+            torch.ones_like(cache_indices, dtype=torch.bool),
+            use_rms_norm=use_rms_norm,
+            rms_norm_eps=rms_norm_eps,
+            activation=activation,
+        )
     intermediate_size = weights["conv1d_weight"].shape[0]
     state_size = (
         weights["x_proj_weight"].shape[0] - weights["dt_proj_weight"].shape[1]
@@ -520,7 +602,7 @@ def _assert_close(
         expected,
         atol=atol,
         rtol=rtol,
-        msg=f"{name} mismatch",
+        msg=lambda msg: f"{name} mismatch: {msg}",
     )
 
 
@@ -533,7 +615,7 @@ def _assert_close(
 @pytest.mark.parametrize("use_rms_norm", [False, True], ids=["no-rmsnorm", "rmsnorm"])
 def test_mamba_mixer_prefill_matches_vllm(dtype, use_rms_norm):
     """Packed variable-length Prefill, including short sequences and cache reuse."""
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(flaggems_vllm.device, torch_device_fn.current_device())
     torch.manual_seed(2026)
     hidden_size = 64
     intermediate_size = 128
@@ -596,12 +678,13 @@ def test_mamba_mixer_prefill_matches_vllm(dtype, use_rms_norm):
             activation=activation,
         )
         sentinel = 123.0
-        output = torch.full(
-            (padded_tokens, hidden_size),
+        output_storage = torch.full(
+            (padded_tokens, 2 * hidden_size),
             sentinel,
             dtype=dtype,
             device=device,
         )
+        output = output_storage[:, ::2]
         actual = triton_mamba_mixer(
             hidden_states,
             weights["in_proj_weight"],
@@ -630,7 +713,7 @@ def test_mamba_mixer_prefill_matches_vllm(dtype, use_rms_norm):
             num_actual_tokens=num_actual_tokens,
             null_block_id=NULL_BLOCK_ID,
         )
-        torch.cuda.synchronize()
+        torch_device_fn.synchronize()
     _assert_close(
         actual[:num_actual_tokens],
         expected,
@@ -638,6 +721,8 @@ def test_mamba_mixer_prefill_matches_vllm(dtype, use_rms_norm):
         name="Prefill output",
     )
 
+    assert actual is output
+    assert torch.all(output_storage[:, 1::2] == sentinel).item()
     # Padding rows must not be touched by the candidate.
     assert torch.equal(
         actual[num_actual_tokens:],
@@ -666,7 +751,7 @@ def test_mamba_mixer_prefill_matches_vllm(dtype, use_rms_norm):
 @pytest.mark.parametrize("use_rms_norm", [False, True], ids=["no-rmsnorm", "rmsnorm"])
 def test_mamba_mixer_decode_matches_vllm(dtype, use_rms_norm):
     """One-token-per-sequence Decode with non-contiguous vLLM Conv State."""
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(flaggems_vllm.device, torch_device_fn.current_device())
     torch.manual_seed(2027)
     hidden_size = 64
     intermediate_size = 128
@@ -743,7 +828,7 @@ def test_mamba_mixer_decode_matches_vllm(dtype, use_rms_norm):
             activation=activation,
             null_block_id=NULL_BLOCK_ID,
         )
-        torch.cuda.synchronize()
+        torch_device_fn.synchronize()
     _assert_close(actual, expected, dtype, name="Decode output")
     _assert_close(
         conv_state_tri,
@@ -764,7 +849,13 @@ def test_mamba_mixer_export_and_vendor_dispatch():
     assert "mamba_mixer" in flaggems_vllm.ops.__all__
     assert callable(flaggems_vllm.ops.mamba_mixer)
     assert callable(flaggems_vllm.mamba_mixer)
-    if flaggems_vllm.vendor_name == "hygon":
+    if _IS_ASCEND:
+        from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import (
+            mamba_mixer as ascend_mamba_mixer,
+        )
+
+        assert flaggems_vllm.mamba_mixer is ascend_mamba_mixer
+    elif flaggems_vllm.vendor_name == "hygon":
         from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import (
             mamba_mixer as hygon_mamba_mixer,
         )
@@ -782,18 +873,24 @@ def test_mamba_mixer_export_and_vendor_dispatch():
 
 @pytest.mark.mamba_mixer
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.float16, torch.bfloat16, torch.float32],
-    ids=["fp16", "bf16", "fp32"],
+    "dtype,state_size",
+    [
+        (torch.float16, 16),
+        (torch.bfloat16, 16),
+        (torch.float32, 16),
+        (torch.float32, 64),
+    ],
+    ids=["fp16", "bf16", "fp32", "fp32-wide-state"],
 )
 @pytest.mark.parametrize("use_rms_norm", [False, True], ids=["no-rmsnorm", "rmsnorm"])
-def test_mamba_mixer_prefill_multi_chunk_matches_reference(dtype, use_rms_norm):
-    """Multi-chunk variable-length prefill (>64 tokens) across chunk boundaries."""
-    device = torch.device("cuda", torch.cuda.current_device())
+def test_mamba_mixer_prefill_multi_chunk_matches_reference(
+    dtype, state_size, use_rms_norm
+):
+    """Multi-chunk variable-length prefill across scan tile boundaries."""
+    device = torch.device(flaggems_vllm.device, torch_device_fn.current_device())
     torch.manual_seed(2028)
     hidden_size = 64
     intermediate_size = 128
-    state_size = 16
     time_step_rank = 8
     kernel_size = 4
     seq_lens = (3, 131, 64)
@@ -877,7 +974,7 @@ def test_mamba_mixer_prefill_multi_chunk_matches_reference(dtype, use_rms_norm):
             activation=activation,
             null_block_id=NULL_BLOCK_ID,
         )
-        torch.cuda.synchronize()
+        torch_device_fn.synchronize()
     _assert_close(actual, expected, dtype, name="Multi-chunk prefill output")
     _assert_close(
         conv_state_tri,
