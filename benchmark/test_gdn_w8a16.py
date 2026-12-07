@@ -52,9 +52,7 @@ def _vllm_bf16(q, k, v, g, beta, state_bf16, state_fp8, state_scale, cu, indices
             fused_recurrent_gated_delta_rule,
         )
     except ImportError:
-        from vllm.model_executor.layers.fla.ops import (
-            fused_recurrent_gated_delta_rule,
-        )
+        from vllm.model_executor.layers.fla.ops import fused_recurrent_gated_delta_rule
 
     return fused_recurrent_gated_delta_rule(
         q=q,
