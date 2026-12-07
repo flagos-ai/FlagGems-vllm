@@ -1230,3 +1230,39 @@ def test_metax_d256_large_batch_packing(batch):
         broadcast_scales=False,
         strided=True,
     )
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Hygon INT8 PV boundary"
+)
+@pytest.mark.parametrize("dim", [128, 256])
+@pytest.mark.parametrize("qlen", [1023, 1024, 1536, 2047, 2048])
+def test_hygon_int8_pv_query_boundary(dim, qlen):
+    _run_case(
+        [qlen],
+        [4096],
+        dim=dim,
+        heads=8,
+        kvheads=1,
+        causal=True,
+        paged=True,
+        page_size=64,
+    )
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Hygon mixed INT8 PV boundary"
+)
+@pytest.mark.parametrize("total", [2048, 4095, 4096])
+def test_hygon_int8_pv_compact_boundary(total):
+    qlens = [128, 128, 128, total - 384]
+    _run_case(
+        qlens,
+        [4096] * 4,
+        dim=256,
+        heads=8,
+        kvheads=1,
+        causal=True,
+        paged=True,
+        page_size=64,
+    )

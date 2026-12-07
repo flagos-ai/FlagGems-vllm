@@ -480,7 +480,7 @@ def flash_attn_varlen_func_w8a8_int8(
     mixed_half_pv = (
         wide_prefill
         and compact
-        and total >= 2048
+        and total >= 4096
         and (
             inline_half_pv
             or batch * triton.cdiv(max_seqlen_k, k.shape[1]) <= k.shape[0]
@@ -489,7 +489,7 @@ def flash_attn_varlen_func_w8a8_int8(
     half_pv = (
         fold
         and dim in (128, 256)
-        and ((not compact and max_seqlen_q >= 1024) or mixed_half_pv)
+        and ((not compact and max_seqlen_q >= 2048) or mixed_half_pv)
         and max_seqlen_k > 0
         and k.shape[0] > 0
         and block_table.shape[1] > 0
