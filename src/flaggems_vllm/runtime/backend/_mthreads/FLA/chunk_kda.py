@@ -112,6 +112,7 @@ else:
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -2991,6 +2992,49 @@ def chunk_kda(
 # =============================================================================
 # Public entry adapters for the shared (merged) KDA forward names
 # =============================================================================
+
+
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """FLA-compatible forward with an already-activated gate and beta.
+
+    Same contract as ``flaggems_vllm.ops.FLA.chunk_kda.chunk_kda_fwd``: ``g``
+    is a per-token natural-log gate (the kernel cumsums it and applies
+    ``RCP_LN2``) and ``beta`` is already sigmoid-activated, so the intra kernel
+    skips both activation passes. ``initial_state``/``ht`` stay V-first
+    (``[N, H, V, K]``).
+
+    The TLE paths cannot serve this entry: they activate the gate internally,
+    which would square an already-activated gate. The MUSA plain-Triton
+    kernels keep the MUSA autotune configs, so this remains faster than
+    falling through to the generic backend implementation.
+    """
+    return musa_chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        state_v_first=True,
+        cu_seqlens=cu_seqlens,
+        chunk_size=_musa_chunk_for(q.shape[1], cu_seqlens=cu_seqlens),
+    )
 
 
 # Both gate entries are single elementwise launches with no chunking, layout or

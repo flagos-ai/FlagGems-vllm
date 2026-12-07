@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import itertools
+import math
 import os
 from dataclasses import asdict, dataclass, fields
 from enum import Enum
@@ -604,6 +605,35 @@ def chip_scaling_factor(chip, bottle_neck_unit, dtype):
         if val:
             return val
     return None
+
+
+def collector_relative_scaling_factor(factors, target, collector, bottleneck, dtype):
+    """Return target / latency collector when the table uses a different reference."""
+
+    def valid(value):
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+    factor = chip_scaling_factor(target, bottleneck, dtype)
+    if not valid(factor):
+        raise ValueError("Target hardware factor must be present, positive and finite")
+    if collector != factors["reference_chip"]:
+        source = next(
+            (
+                chip
+                for chip in factors["chips"]
+                if chip.get("vendor") == "nvidia" and chip.get("chip") == collector
+            ),
+            {},
+        )
+        divisor = chip_scaling_factor(source, bottleneck, dtype)
+        if not valid(divisor):
+            raise ValueError(
+                f"Missing valid {collector} hardware factor for {bottleneck} and {dtype}"
+            )
+        factor /= divisor
+        if not valid(factor):
+            raise ValueError("Relative hardware factor must be positive and finite")
+    return factor
 
 
 def lookup_scaling_factor(base_data, vendor, bottle_neck_unit, dtype, self_chip=None):
