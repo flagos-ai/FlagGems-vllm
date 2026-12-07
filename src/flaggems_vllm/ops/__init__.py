@@ -20,6 +20,7 @@ from flaggems_vllm.ops.moe_permute import (
     get_moe_permute_scratch,
     moe_permute,
 )
+from flaggems_vllm.ops.run_kda_projection_overlap import run_kda_projection_overlap
 from flaggems_vllm.ops.quantize_and_insert_k_cache import quantize_and_insert_k_cache
 from flaggems_vllm.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.ops.speculator import pad_trailing_draft_slots
@@ -566,6 +567,7 @@ __all__ = [
     "reshape_and_cache_flash",
     "reshape_and_cache_flash_strided",
     "router_gemm",
+    "run_kda_projection_overlap",
     "rwkv_ka_fusion",
     "rwkv_mm_sparsity",
     "safe_kda_gate",

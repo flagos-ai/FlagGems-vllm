@@ -2729,3 +2729,25 @@ fused_recurrent_kda_packed_decode_wide_half:
       BV: 16
     num_warps: 1
     num_stages: 3
+
+# Fixed tile for the sparse compatibility path. Autotuning atomic updates would
+# require reinitializing the output between candidates.
+kda_sparse_projection:
+  - META: {TILE: 64}
+    num_warps: 4
+
+# The recursive COO scan and its uniform-add pass must use the same partition.
+kda_coo_scan:
+  - META: {TILE: 256}
+    num_warps: 4
+
+# CUDA indexed accumulation uses a bounded grid and strides over the source.
+kda_bsr_accumulate:
+  - META: {TILE: 128}
+    num_warps: 4
+
+kda_tangent_add:
+  - META: {BLOCK: 256}
+    num_warps: 4
+  - META: {BLOCK: 512}
+    num_warps: 4

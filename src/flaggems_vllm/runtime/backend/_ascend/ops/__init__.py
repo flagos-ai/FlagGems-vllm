@@ -168,6 +168,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.reshape_and_cache_flash import (
 from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
     apply_rotary_pos_emb,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.run_kda_projection_overlap import (
+    run_kda_projection_overlap,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
@@ -290,6 +293,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "rejection_sample",
     "reshape_and_cache_flash",
+    "run_kda_projection_overlap",
     "scaled_int8_quant",
     "scatter_conv_state",
     "scatter_kda_state",
