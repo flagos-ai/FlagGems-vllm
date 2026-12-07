@@ -24,11 +24,16 @@ import yaml
 import flaggems_vllm as gems
 from baseline import moe_permute as workload
 from benchmark.base import Benchmark
-from benchmark.conftest import Config, report_below_target, update_result
+from benchmark.conftest import (
+    NVIDIA_REFERENCE_CHIPS,
+    Config,
+    report_below_target,
+    update_result,
+)
 from benchmark.consts import (
     BenchLevel,
     _chip_matches,
-    chip_scaling_factor,
+    collector_relative_scaling_factor,
     lookup_base_record_ex,
 )
 from benchmark.utils import TIMED_CALLS, TIMING_PROTOCOL, WARMUP_CALLS, event_samples
@@ -41,17 +46,18 @@ REPORT_ONLY_THRESHOLDS = {
     "thead": 0.95,
     "ascend": 0.95,
 }
-H100_TIMING_PROTOCOL = TIMING_PROTOCOL
 EQUIVALENT_VENDORS = ("mthreads", "thead", "metax", "hygon", "ascend")
 HYGON_TARGET = "BW1000"
 
-pytestmark = [
-    pytest.mark.moe_permute,
-    pytest.mark.skipif(
-        gems.device == "cpu" or not device_fn.is_available(),
-        reason="Accelerator required",
-    ),
-]
+pytestmark = pytest.mark.moe_permute
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_accelerator():
+    if gems.device == "cpu" or not device_fn.is_available():
+        pytest.fail(
+            "moe_permute benchmark requires an available accelerator", pytrace=False
+        )
 
 
 def _positive_finite(value):
@@ -175,7 +181,7 @@ def _equivalent_baseline(binding, dtype, data, details):
     record, reason = lookup_base_record_ex(baseline, "moe_permute", dtype, details)
     if record is None:
         raise RuntimeError(
-            "MoE vendor-native unavailable; provide a matching H100 record "
+            "MoE vendor-native unavailable; provide a matching NVIDIA baseline record "
             f"through --base-data ({reason})"
         )
     if (
@@ -184,42 +190,57 @@ def _equivalent_baseline(binding, dtype, data, details):
         or record.get("error_msg")
         or not _positive_finite(record.get("latency_ms"))
     ):
-        raise ValueError("MoE H100 record is unsuccessful or has invalid latency_ms")
+        raise ValueError(
+            "MoE baseline record is unsuccessful or has invalid latency_ms"
+        )
     if (
-        record.get("timing_protocol") != H100_TIMING_PROTOCOL
+        record.get("timing_protocol") != TIMING_PROTOCOL
         or record.get("graph", False) is not False
     ):
-        raise ValueError(
-            "MoE H100 baseline must use matching no-Graph Event mean timing"
-        )
+        raise ValueError("MoE baseline must use matching no-Graph Event mean timing")
     if gems.vendor_name == "ascend" and record.get("timing_device") != "CUDA Event":
-        raise ValueError("Ascend MoE comparison requires a CUDA Event H100 latency")
+        raise ValueError("Ascend MoE comparison requires a CUDA Event baseline latency")
     expected = workload.reference_config(binding, dtype)
     recorded = record.get("config", {})
     for name, value in expected.items():
         if name not in recorded or recorded[name] != value:
-            raise ValueError(f"MoE H100 config mismatch at {name}")
+            raise ValueError(f"MoE baseline config mismatch at {name}")
     if _input_specs(data) != expected["inputs"]:
         raise ValueError(
-            "MoE actual input shape/stride/dtype differs from H100 config.inputs"
+            "MoE actual input shape/stride/dtype differs from baseline config.inputs"
         )
     for name, value in (
         ("n_expert", expected["dims"]["E"]),
         ("n_local_expert", expected["dims"]["E"] // expected["dims"]["EP"]),
     ):
         if data[name] != value:
-            raise ValueError(f"MoE actual {name} differs from the H100 workload")
+            raise ValueError(f"MoE actual {name} differs from the baseline workload")
     factors = baseline.get("_scaling_factors", {})
-    if factors.get("reference_chip") != "H100":
-        raise ValueError("MoE scaling factors must use H100 as reference_chip")
+    scaling_reference = factors.get("reference_chip")
+    if scaling_reference not in NVIDIA_REFERENCE_CHIPS:
+        raise ValueError(
+            f"Unsupported MoE scaling reference_chip: {scaling_reference!r}"
+        )
     collection = baseline["moe_permute"].get("_collection", {})
-    if collection.get("reference_chip", "H100") != "H100":
-        raise ValueError("MoE latency collection must use H100 as reference_chip")
     reference_gpu = (
         collection.get("environment", {}).get("hardware", {}).get("gpu", {}).get("name")
     )
-    if reference_gpu and not _chip_matches("H100", reference_gpu):
-        raise ValueError("MoE latency collection GPU is not H100")
+    reference_chip = collection.get("reference_chip")
+    if reference_chip is None:
+        reference_chip = next(
+            (
+                name
+                for name in NVIDIA_REFERENCE_CHIPS
+                if _chip_matches(name, reference_gpu)
+            ),
+            scaling_reference,
+        )
+    if reference_chip not in NVIDIA_REFERENCE_CHIPS:
+        raise ValueError(f"Unsupported MoE latency reference_chip: {reference_chip!r}")
+    if reference_gpu and not _chip_matches(reference_chip, reference_gpu):
+        raise ValueError(
+            f"MoE latency collection GPU {reference_gpu!r} does not match {reference_chip}"
+        )
     target = _hygon_target(details["gpu"]) if gems.vendor_name == "hygon" else None
     chip = next(
         (
@@ -238,22 +259,25 @@ def _equivalent_baseline(binding, dtype, data, details):
         raise ValueError(
             f"MoE baseline has no exact hardware factor for {target or details['gpu']}"
         )
-    factor = chip_scaling_factor(chip, record.get("bottle_neck_unit"), dtype)
-    if not _positive_finite(factor):
-        raise ValueError("MoE hardware factor must be present, positive and finite")
+    factor = collector_relative_scaling_factor(
+        factors, chip, reference_chip, record.get("bottle_neck_unit"), dtype
+    )
     details.update(
-        performance_reference="H100 baseline",
-        comparison_source="H100 hardware-normalized",
-        reference_chip="H100",
+        performance_reference=f"{reference_chip} baseline",
+        comparison_source=f"{reference_chip} hardware-normalized",
+        reference_chip=reference_chip,
+        scaling_reference_chip=scaling_reference,
         target_chip=chip["chip"],
         hardware_factor=factor,
         factor_source=factors.get("source_specs"),
-        h100_latency_ms=record["latency_ms"],
+        baseline_latency_ms=record["latency_ms"],
         baseline_bottleneck=record["bottle_neck_unit"],
         baseline_geometry="MATCHED",
         baseline_timing_protocol=record["timing_protocol"],
-        h100_collection=collection,
+        baseline_collection=collection,
     )
+    if reference_chip == "H100":
+        details.update(h100_latency_ms=record["latency_ms"], h100_collection=collection)
     return record["latency_ms"], factor
 
 
@@ -264,7 +288,7 @@ class MoEPermuteBenchmark(Benchmark):
         self.baseline_sha256 = None
         native = None if gems.vendor_name in EQUIVALENT_VENDORS else workload.native()
         if native is None and gems.vendor_name not in EQUIVALENT_VENDORS:
-            pytest.skip(workload.NATIVE_UNAVAILABLE_REASON)
+            raise RuntimeError(workload.NATIVE_UNAVAILABLE_REASON)
         super().__init__(
             op_name="moe_permute",
             torch_op=native,
@@ -287,7 +311,7 @@ class MoEPermuteBenchmark(Benchmark):
             if any(dtype in workload.dtypes_for(binding) for binding in self.shapes)
         ]
         if not self.to_bench_dtypes:
-            pytest.skip("No selected dtype is covered by the requested MoE shapes")
+            raise ValueError("No selected dtype is covered by the requested MoE shapes")
 
     def candidate(self, **data):
         if self.reuse:
@@ -341,7 +365,7 @@ class MoEPermuteBenchmark(Benchmark):
         )
         self.current_details.update(
             graph=False,
-            timing_protocol=H100_TIMING_PROTOCOL,
+            timing_protocol=TIMING_PROTOCOL,
             timing_device=_event_name(),
             timing_api=_event_api(),
             warmup_calls=WARMUP_CALLS,
@@ -349,6 +373,11 @@ class MoEPermuteBenchmark(Benchmark):
             aggregation="mean",
         )
         return self.current_details
+
+    def get_baseline_scaling_factor(self, record, dtype):
+        if gems.vendor_name in EQUIVALENT_VENDORS:
+            return self.current_details["hardware_factor"]
+        return super().get_baseline_scaling_factor(record, dtype)
 
     def get_latency(self, op, **data):
         if gems.vendor_name not in EQUIVALENT_VENDORS:
@@ -428,7 +457,7 @@ class MoEPermuteBenchmark(Benchmark):
             )
             print(
                 f"[equivalent] {details['baseline_key']} {dtype}: "
-                f"H100={base_ms:.6f}ms {gems.vendor_name}={latency:.6f}ms "
+                f"{details['reference_chip']}={base_ms:.6f}ms {gems.vendor_name}={latency:.6f}ms "
                 f"bottleneck={details['baseline_bottleneck']} factor={factor:.6f} "
                 f"speedup={normalized:.3f}{status}"
             )
@@ -465,7 +494,8 @@ def _record_performance_summary(bench):
                         "dims",
                         "dtype",
                         "scratch",
-                        "h100_latency_ms",
+                        "reference_chip",
+                        "baseline_latency_ms",
                         "gems_latency_ms",
                         "hardware_factor",
                         "normalized_speedup",
@@ -502,6 +532,7 @@ def _run_benchmark(bench):
         )
 
 
+@pytest.mark.op_timeout(12600)
 @pytest.mark.parametrize("reuse", [False, True], ids=["allocate", "scratch"])
 def test_moe_permute(reuse):
     _run_benchmark(MoEPermuteBenchmark(reuse))
@@ -524,14 +555,12 @@ class VLLM032MoEPermuteBenchmark(MoEPermuteBenchmark):
 
     def set_dtypes(self, user_desired_dtypes):
         if user_desired_dtypes and self.suite_dtype not in user_desired_dtypes:
-            pytest.skip(f"{self.suite}: dtype {self.suite_dtype} excluded by --dtypes")
+            raise ValueError(
+                f"{self.suite}: dtype {self.suite_dtype} excluded by --dtypes"
+            )
         self.to_bench_dtypes = [self.suite_dtype]
 
     def set_shapes(self, shape_file_path=None):
-        if Config.bench_level == BenchLevel.CORE:
-            # Keep the existing small core workload; upstream parity is a
-            # comprehensive suite with the shared curated matrix.
-            pytest.skip("vLLM 0.32 parity sweeps require --level comprehensive")
         self.shapes = workload.benchmark_bindings(
             self.suite, self.reuse, self.config_path
         )

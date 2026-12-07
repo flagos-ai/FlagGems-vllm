@@ -1,18 +1,177 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared GEMM reduce-scatter fixtures for tests/ and benchmark/."""
+"""Shared pytest collection and accelerator fixtures."""
 
+import ast
 import atexit
 import importlib
 import os
 import sys
 import traceback
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
 
 _TLE_BOOTSTRAP = None
+_CALL_PASSED = pytest.StashKey[bool]()
+
+
+@lru_cache(maxsize=32)
+def _requires_operator(expression, operator, keyword=False):
+    """Only narrow collection when every matching branch requires the selected operator."""
+    if operator not in expression.lower():
+        return False
+    try:
+        selector = ast.parse(expression.strip(), mode="eval").body
+    except SyntaxError:
+        return False  # Let pytest interpret its full selector syntax.
+
+    def requires(node, positive=True):
+        if isinstance(node, ast.Name):
+            if keyword:
+                return positive and operator in node.id.lower()
+            return positive and node.id == operator
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return requires(node.operand, not positive)
+        if isinstance(node, ast.BoolOp):
+            conjunction = isinstance(node.op, ast.And) == positive
+            combine = any if conjunction else all
+            return combine(requires(term, positive) for term in node.values)
+        return False
+
+    return requires(selector)
+
+
+def pytest_ignore_collect(collection_path, config):
+    # Import-time skips in unrelated modules precede pytest's -m/-k filtering.
+    if not collection_path.is_file() or collection_path.suffix != ".py":
+        return None
+    marker = config.option.markexpr.strip()
+    if marker == "moe_permute":
+        if collection_path.name not in ("__init__.py", "test_moe_permute.py"):
+            return True
+    else:
+        for operator in (
+            "moe_unpermute",
+            "mamba_mixer2",
+            "quantize_and_insert_k_cache",
+        ):
+            if _requires_operator(marker, operator) or _requires_operator(
+                config.option.keyword, operator, keyword=True
+            ):
+                if collection_path.name not in ("__init__.py", f"test_{operator}.py"):
+                    return True
+    return None
+
+
+def pytest_addoption(parser, pluginmanager):
+    parser.addoption(
+        "--repro-ascend-report",
+        default=None,
+        help="JSON report for same-process Ascend TensorView/fallback reproduction",
+    )
+
+    # External optest runners pass -vs. Use fd capture before child conftests
+    # import vendor libraries, including those that bypass Python's streams.
+    capture = pluginmanager.get_plugin("capturemanager")
+    if capture is None or capture._method == "fd":
+        return
+    if "--query" in pluginmanager.get_plugin("pytestconfig").invocation_params.args:
+        return  # Benchmark query mode prints the requested shapes directly.
+    capture.stop_global_capturing()
+    capture._method = "fd"
+    capture.start_global_capturing()
+
+
+def pytest_configure(config):
+    # Vendor libraries use print, native stderr and logging as well as warnings.
+    # Keep pytest's failure representation, including the exception and reason.
+    config.option.showcapture = "no"
+    config.option.disable_warnings = True
+    if config.option.tbstyle == "auto":
+        config.option.tbstyle = "short"
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if report.when == "call":
+        item.stash[_CALL_PASSED] = report.passed and not hasattr(report, "wasxfail")
+    elif report.when == "teardown":
+        report.op_call_passed = item.stash.get(_CALL_PASSED, False)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_report_teststatus(report):
+    if report.failed and report.when in ("collect", "setup", "teardown"):
+        return "failed", "F", "FAILED"
+    # A successful call may still fail during fixture teardown.
+    if report.passed and not hasattr(report, "wasxfail"):
+        if report.when == "call":
+            return "", "", ""
+        if report.when == "teardown" and getattr(report, "op_call_passed", False):
+            return "passed", ".", "PASSED"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_finish(session):
+    # Collection failures bypass pytest_report_teststatus in the terminal
+    # reporter. Move them before it prints collection totals and tracebacks.
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        errors = reporter.stats.pop("error", [])
+        if errors:
+            reporter.stats.setdefault("failed", []).extend(errors)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_terminal_summary(terminalreporter):
+    # Tests can explicitly enable warnings again (e.g. simplefilter("always")).
+    terminalreporter.stats.pop("warnings", None)
+
+
+@pytest.fixture(scope="module")
+def require_mamba_mixer2_accelerator():
+    import flaggems_vllm as gems
+
+    if gems.device == "cpu" or not gems.runtime.torch_device_fn.is_available():
+        pytest.fail("mamba_mixer2 requires an available accelerator", pytrace=False)
+
+
+@pytest.fixture(scope="module")
+def require_moe_unpermute_accelerator():
+    import flaggems_vllm as gems
+
+    if gems.vendor_name not in (
+        "nvidia",
+        "mthreads",
+        "hygon",
+        "thead",
+        "metax",
+        "ascend",
+    ):
+        pytest.skip(f"moe_unpermute does not support {gems.vendor_name}")
+    if gems.device == "cpu" or not gems.runtime.torch_device_fn.is_available():
+        pytest.fail(
+            f"moe_unpermute requires an available {gems.vendor_name} accelerator",
+            pytrace=False,
+        )
+
+
+@pytest.fixture(scope="module")
+def require_quantize_and_insert_k_cache_accelerator():
+    import flaggems_vllm as gems
+    from baseline.quantize_and_insert_k_cache import SUPPORTED_VENDORS
+
+    if gems.vendor_name not in SUPPORTED_VENDORS:
+        pytest.skip(f"quantize_and_insert_k_cache does not support {gems.vendor_name}")
+    if not gems.runtime.torch_device_fn.is_available() or gems.device == "cpu":
+        pytest.fail(
+            f"quantize_and_insert_k_cache requires an available {gems.vendor_name} accelerator"
+        )
 
 
 def _cleanup_tle():
@@ -73,14 +232,6 @@ if (
 
 def pytest_unconfigure(config):
     _cleanup_tle()
-
-
-def pytest_addoption(parser):
-    parser.addoption(
-        "--repro-ascend-report",
-        default=None,
-        help="JSON report for same-process Ascend TensorView/fallback reproduction",
-    )
 
 
 def pytest_sessionfinish(session, exitstatus):

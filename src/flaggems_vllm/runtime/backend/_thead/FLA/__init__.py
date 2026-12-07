@@ -12,9 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from flaggems_vllm.runtime.backend._thead.FLA.chunk_kda import chunk_kda
+from flaggems_vllm.runtime.backend._thead.FLA.chunk_kda import (
+    chunk_kda,
+    chunk_kda_fwd,
+    fused_kda_gate,
+    fused_kda_gate_beta,
+)
 from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
+)
+from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_packed_decode import (
+    fused_recurrent_kda_packed_decode,
 )
 from flaggems_vllm.runtime.backend._thead.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
@@ -22,6 +30,10 @@ from flaggems_vllm.runtime.backend._thead.FLA.fused_sigmoid_gating_delta_rule_up
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd",
+    "fused_kda_gate",
+    "fused_kda_gate_beta",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
 ]

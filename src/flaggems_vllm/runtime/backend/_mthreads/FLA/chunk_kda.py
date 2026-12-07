@@ -14,7 +14,8 @@
 
 """BT=32 inference kernels for KDA prefill.
 
-Three forward paths with identical semantics share one public entry, ``chunk_kda``:
+Three forward paths with identical semantics back the public entries
+``chunk_kda``, ``chunk_kda_fwd`` and ``chunk_kda_with_fused_gate_fwd``:
 
 * Strict TLE path (``chunk_kda_fwd_infer_strict_tle``): optimized for the
   production KDA shape and its narrower input constraints.
@@ -27,6 +28,12 @@ Three forward paths with identical semantics share one public entry, ``chunk_kda
 constraints are satisfied, generic TLE otherwise, and finally Triton. Set
 ``FLAGGEMS_CHUNK_KDA_BACKEND`` to ``strict_tle``, ``tle``, or ``triton`` to
 force a backend; the default is ``auto``.
+
+The vLLM-side adapters at the end of the file (``chunk_kda_fwd``,
+``chunk_kda_fwd_with_cumulative_g``, ``fused_kda_gate``,
+``fused_kda_gate_beta``) take an already-activated gate and beta instead, so
+they cannot use the paths above (those activate the gate themselves) and drive
+the kernel-level passes directly.
 """
 
 from __future__ import annotations
@@ -37,8 +44,59 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime as _runtime
+from flaggems_vllm.ops.FLA.chunk_kda import _HO_TUNED_CONFIGS as _FILTERED_HO_CONFIGS
+from flaggems_vllm.ops.FLA.chunk_kda import _INTRA_TUNED_CONFIGS
+from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    fused_kda_gate_beta as _generic_fused_kda_gate_beta,
+)
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+
+
+def _config_key(config):
+    return (
+        tuple(sorted(config.kwargs.items())),
+        config.num_warps,
+        config.num_stages,
+        config.num_ctas,
+        config.maxnreg,
+    )
+
+
+def _musa_wide_ho_configs():
+    """Re-admit the ``chunk_kda_ho`` cells the generic narrowing drops.
+
+    ``ops/FLA/chunk_kda.py`` slices the yaml h/o candidates through
+    ``_HO_WARPS`` (``[2, 4]``) before they reach this backend, which hides the
+    ``num_warps=8`` cells that win on MUSA once ``V`` reaches 128.  The yaml
+    stays the single source of truth: only cells it declares are added back,
+    and the environment pins keep working because a pinned run bypasses the
+    yaml entirely.
+    """
+
+    configs = list(_FILTERED_HO_CONFIGS)
+    seen = {_config_key(config) for config in configs}
+    try:
+        declared = _runtime.get_tuned_config("chunk_kda_ho")
+    except Exception:
+        return configs
+    for config in declared:
+        key = _config_key(config)
+        if key in seen:
+            continue
+        num_warps = config.num_warps if config.num_warps is not None else 4
+        num_stages = config.num_stages if config.num_stages is not None else 2
+        block_v = int(config.kwargs.get("BV", 0))
+        if num_warps > 8 or num_stages < 1 or block_v not in (16, 32, 64):
+            continue
+        seen.add(key)
+        configs.append(config)
+    return configs
+
+
+_HO_TUNED_CONFIGS = _musa_wide_ho_configs()
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -52,7 +110,12 @@ else:
     tle = None
     HAS_TLE_KDA = False
 
-__all__ = ["chunk_kda"]
+__all__ = [
+    "chunk_kda",
+    "chunk_kda_fwd",
+    "fused_kda_gate",
+    "fused_kda_gate_beta",
+]
 
 # =============================================================================
 # Shared helpers
@@ -69,6 +132,47 @@ _BACKEND_ALIASES = {
     "triton": "triton",
     "triton_fuse": "triton",
 }
+
+# ``chunk_kda_fwd_with_cumulative_g`` hands over the chunk-local cumsum already
+# scaled by RCP_LN2, so its intra span is one chunk of the reference
+# ``lower_bound = -5`` activation (chunk_size * RCP_LN2 * 5 log2, just under the
+# 120 that keeps the factorised intra form exact in f32).
+
+
+def _musa_chunk_for(
+    t_len: int,
+    chunk_size: int | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+) -> int:
+    """Chunk width for the merged KDA entries.
+
+    The MUSA plain-Triton kernels are cheaper per token at 32 tokens than at
+    16 (fewer sequential h/o steps, same autotuned intra tiles); TLE is *not*
+    involved in this choice and is slower than plain Triton at the same chunk
+    width.  Only use 32 when the token axis divides evenly, otherwise fall back
+    to the 16-token layout the kernels were originally written for.
+    Variable-length batches keep 16 because the padded token axis does not
+    describe the real sequence lengths.
+    """
+    if chunk_size is not None:
+        return chunk_size
+    if cu_seqlens is None and t_len % 32 == 0:
+        return 32
+    return 16
+
+
+# The vLLM-side adapters keep their own A/B switch, as the other backends have:
+# ``FG_KDA_BACKEND=triton`` sends them to the tree implementation.  It is
+# deliberately not ``FLAGGEMS_CHUNK_KDA_BACKEND``, which on MUSA selects between
+# the strict-TLE, generic-TLE and plain-Triton MUSA kernels instead.
+_GENERIC_ENV = "FG_KDA_BACKEND"
+_GENERIC_ALIASES = frozenset({"triton", "triton_fuse", "generic"})
+
+
+def _forced_generic() -> bool:
+    """Whether the caller asked for the tree KDA implementation."""
+    raw = os.environ.get(_GENERIC_ENV, "").strip().lower()
+    return raw in _GENERIC_ALIASES
 
 
 def _chunk_kda_backend() -> str:
@@ -87,7 +191,14 @@ def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
 
 
-_FP16_DOT_PRECISION = tl.constexpr("ieee")
+# ``ieee`` forces an exact fp16 multiply-accumulate, which the MUSA backend
+# emulates: it costs 4.83 ms instead of 2.23 ms for ``1/8192/8/128/128`` fp16
+# (same shape in bf16: 2.05 ms), i.e. a 2.2x penalty for a dot whose inputs are
+# already fp16.  ``tf32`` maps to the native MMA path and leaves the result
+# unchanged to the last printed digit (absmax 0.0360 vs 0.0361), so the
+# accuracy of the fp16 path is carried by the fp32 accumulators that the
+# kernels already keep, not by the input precision hint.
+_FP16_DOT_PRECISION = tl.constexpr("tf32")
 
 
 _KDA_INTRA_CONFIGS = [
@@ -1707,14 +1818,13 @@ def _softplus(x):
         "HAS_DT_BIAS": lambda args: args["dt_bias"] is not None,
     }
 )
+# The search space comes from `runtime.get_tuned_config("chunk_kda_intra")`
+# (re-exported as _INTRA_TUNED_CONFIGS, which also honours the
+# FG_KDA_INTRA_* env pins).  This stays on plain Triton autotune: libtuner
+# issues two SQLite ConfigCache lookups on every launch (~1.8 ms on MUSA),
+# which would dominate these sub-millisecond kernels.
 @triton.autotune(
-    configs=[
-        triton.Config({"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [16, 32, 64]
-        for BV in [16, 32, 64]
-        for num_warps in [1, 2, 4]
-        for num_stages in [1, 2, 4]
-    ],
+    configs=_INTRA_TUNED_CONFIGS,
     key=["H", "HV", "K", "V", "BT"],
 )
 @triton.jit(do_not_specialize=["T"])
@@ -2003,12 +2113,12 @@ def _musa_kda_fwd_intra_triton(
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
+# The search space comes from `runtime.get_tuned_config("chunk_kda_ho")`
+# (re-exported as _HO_TUNED_CONFIGS, which also honours the FG_KDA_HO_* env
+# pins).  Plain Triton autotune for the same SQLite-cost reason as the
+# intra kernel above.
 @triton.autotune(
-    configs=[
-        triton.Config({"BV": BV}, num_warps=num_warps)
-        for BV in [32, 64]
-        for num_warps in [2, 4, 8]
-    ],
+    configs=_HO_TUNED_CONFIGS,
     key=["HV", "K", "V", "BT"],
 )
 @triton.jit(do_not_specialize=["T"])
@@ -2324,6 +2434,128 @@ def _musa_kda_fwd_h_o_triton_kernel(
                 )
 
 
+# ---------------------------------------------------------------------------
+# Single-accumulator variant of the state/output kernel
+# ---------------------------------------------------------------------------
+# The kernel above keeps the state as one [64, BV] tile per 64 columns of K and
+# therefore issues two chained dots per operand (`v_new`, `o`, `h += kg^T v_new`)
+# inside the serial loop, i.e. five dots per 32-token step.  Because every one
+# of them accumulates into the same result, holding K in a single [K, BV] tile
+# is free in registers (K*BV floats either way, K in {64, 128}) but turns each
+# pair into a single dot: three dots per step, and one accumulator chain instead
+# of two.  The recurrence at (1, 8192, 8, 128, 128) is latency bound (256 serial
+# steps over 16 programs), so shortening the step matters more than bytes.
+#
+# Only used for the non state-v-first layout without varlen, which is what the
+# cumulative-g entry drives; everything else keeps the kernel above.
+
+
+@triton.heuristics(
+    {
+        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
+        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
+    }
+)
+@triton.autotune(
+    configs=_HO_TUNED_CONFIGS,
+    key=["HV", "K", "V", "BT"],
+)
+@triton.jit(do_not_specialize=["T"])
+def _musa_kda_fwd_h_o_unified_kernel(
+    kg,
+    w,
+    u,
+    gk,
+    qg,
+    Aqk,
+    o,
+    h0,
+    ht,
+    scale,
+    T,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+    USE_INITIAL_STATE: tl.constexpr,
+    STORE_FINAL_STATE: tl.constexpr,
+):
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_n = i_nh // HV
+    i_h = i_nh % HV
+    bos = i_n * T
+    NT = tl.cdiv(T, BT)
+
+    kg += (bos * HV + i_h).to(tl.int64) * K
+    w += (bos * HV + i_h).to(tl.int64) * K
+    u += (bos * HV + i_h).to(tl.int64) * V
+    gk += (bos * HV + i_h).to(tl.int64) * K
+    qg += (bos * HV + i_h).to(tl.int64) * K
+    Aqk += (bos * HV + i_h).to(tl.int64) * BT
+    o += (bos * HV + i_h).to(tl.int64) * V
+
+    o_i = tl.arange(0, BT)
+    o_k = tl.arange(0, K)
+    o_bv = i_v * BV + tl.arange(0, BV)
+    m_v = o_bv < V
+
+    hk_off = o_k[:, None].to(tl.int64) * V + o_bv[None, :]
+    b_h = tl.zeros([K, BV], dtype=tl.float32)
+    if USE_INITIAL_STATE:
+        b_h += tl.load(h0 + i_nh * K * V + hk_off, mask=m_v[None, :], other=0.0).to(
+            tl.float32
+        )
+
+    for i_t in range(NT):
+        token_start = i_t * BT
+        o_c = token_start + o_i
+        m_t = o_c < T
+        m_tv = m_t[:, None] & m_v[None, :]
+
+        # v_new = u - w @ h
+        w_off = o_c[:, None].to(tl.int64) * (HV * K) + o_k[None, :]
+        b_w = tl.load(w + w_off, mask=m_t[:, None], other=0.0)
+        b_v = tl.dot(b_w, b_h.to(b_w.dtype))
+        u_off = o_c[:, None].to(tl.int64) * (HV * V) + o_bv[None, :]
+        b_v = tl.load(u + u_off, mask=m_tv, other=0.0) - b_v
+
+        # output = scale * qg @ h + Aqk @ v_new
+        b_qg = tl.load(qg + w_off, mask=m_t[:, None], other=0.0)
+        b_o = tl.dot(b_qg, b_h.to(b_qg.dtype)) * scale
+        aqk_off = o_c[:, None].to(tl.int64) * (HV * BT) + o_i[None, :]
+        b_Aqk = tl.load(Aqk + aqk_off, mask=m_t[:, None], other=0.0)
+        b_o += tl.dot(b_Aqk.to(b_v.dtype), b_v)
+        tl.store(o + u_off, b_o.to(o.dtype.element_ty), mask=m_tv)
+
+        # decay: h *= exp2(gk_last)
+        last_idx = tl.minimum(token_start + BT, T) - 1
+        b_gk_last = tl.load(gk + last_idx * (HV * K) + o_k).to(tl.float32)
+        b_h *= exp2(b_gk_last)[:, None]
+
+        # state update: h += kg^T @ v_new
+        b_v = b_v.to(kg.dtype.element_ty)
+        kg_off = o_k[:, None] + o_c[None, :].to(tl.int64) * (HV * K)
+        b_kg = tl.load(kg + kg_off, mask=m_t[None, :], other=0.0)
+        b_h += tl.dot(b_kg, b_v)
+
+    if STORE_FINAL_STATE:
+        tl.store(
+            ht + i_nh * K * V + hk_off,
+            b_h.to(ht.dtype.element_ty),
+            mask=m_v[None, :],
+        )
+
+
+def _ho_unified_enabled(state_v_first, cu_seqlens, chunk_indices, K):
+    if state_v_first or cu_seqlens is not None or chunk_indices is not None:
+        return False
+    if K > 128:
+        return False
+    raw = os.environ.get("FG_KDA_HO_UNIFIED", "1").strip().lower()
+    return raw not in ("0", "off", "false")
+
+
 def _musa_kda_fwd_h_o_triton(
     kg,
     w,
@@ -2360,10 +2592,33 @@ def _musa_kda_fwd_h_o_triton(
         else:
             final_state = kg.new_zeros(N, HV, K, V, dtype=torch.float32)
 
-    o = torch.zeros(B, T, HV, V, device=kg.device, dtype=u.dtype)
+    # Every element of `o` is written by the kernel below: the store is masked to
+    # the live tokens and V columns, so no zero fill is needed (the memset cost
+    # ~10 us of the 2.3 ms call at (1, 8192, 8, 128, 128)).
+    o = torch.empty(B, T, HV, V, device=kg.device, dtype=u.dtype)
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * HV)
+
+    if _ho_unified_enabled(state_v_first, cu_seqlens, chunk_indices, K):
+        _musa_kda_fwd_h_o_unified_kernel[grid](
+            kg=kg,
+            w=w,
+            u=u,
+            gk=gk,
+            qg=qg,
+            Aqk=Aqk,
+            o=o,
+            h0=initial_state,
+            ht=final_state,
+            scale=scale,
+            T=T,
+            HV=HV,
+            K=K,
+            V=V,
+            BT=BT,
+        )
+        return o, final_state
 
     _musa_kda_fwd_h_o_triton_kernel[grid](
         kg=kg,
@@ -2601,6 +2856,32 @@ def chunk_kda(
     A_log = kwargs.get("A_log")
     dt_bias = kwargs.get("dt_bias")
 
+    if chunk_size != 32:
+        # The TLE kernels are specialised for a 32-token chunk, but a 16-token
+        # chunk is the default of the shared entry points (and of the model).
+        # Keep those calls working through the portable plain-Triton forward
+        # instead of rejecting them outright.
+        return musa_chunk_kda_fwd_infer_triton(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=use_gate_in_kernel,
+            use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            A_log=A_log,
+            dt_bias=dt_bias,
+        )
+
     _musa_validate_chunk_kda_inputs(
         q=q,
         k=k,
@@ -2706,3 +2987,60 @@ def chunk_kda(
         A_log=A_log,
         dt_bias=dt_bias,
     )
+
+
+# =============================================================================
+# Public entry adapters for the shared (merged) KDA forward names
+# =============================================================================
+
+
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """FLA-compatible forward with an already-activated gate and beta.
+
+    Same contract as ``flaggems_vllm.ops.FLA.chunk_kda.chunk_kda_fwd``: ``g``
+    is a per-token natural-log gate (the kernel cumsums it and applies
+    ``RCP_LN2``) and ``beta`` is already sigmoid-activated, so the intra kernel
+    skips both activation passes. ``initial_state``/``ht`` stay V-first
+    (``[N, H, V, K]``).
+
+    The TLE paths cannot serve this entry: they activate the gate internally,
+    which would square an already-activated gate. The MUSA plain-Triton
+    kernels keep the MUSA autotune configs, so this remains faster than
+    falling through to the generic backend implementation.
+    """
+    return musa_chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        state_v_first=True,
+        cu_seqlens=cu_seqlens,
+        chunk_size=_musa_chunk_for(q.shape[1], cu_seqlens=cu_seqlens),
+    )
+
+
+# Both gate entries are single elementwise launches with no chunking, layout or
+# measurement decision to make, and MUSA has no specialised variant of those
+# kernels, so there is nothing for this backend to own: keep the tree
+# implementations behind the MUSA names so callers see the same entry points on
+# every backend.
+fused_kda_gate = _generic_fused_kda_gate
+fused_kda_gate_beta = _generic_fused_kda_gate_beta

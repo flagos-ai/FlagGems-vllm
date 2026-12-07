@@ -30,6 +30,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.deepseek_v4_attention_fused_q_k
 from flaggems_vllm.runtime.backend._mthreads.ops.dequantize_and_gather_k_cache import (
     dequantize_and_gather_k_cache,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8 import (
     flash_attn_varlen_func_w8a8_fp8,
 )
@@ -50,6 +51,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_qk_norm_rope import (
@@ -110,12 +112,14 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
     "draft_watermarking_mask",
+    "dsv41_o_proj",
     "flash_attn_varlen_func_w8a8_fp8",
     "flash_mla_sparse_fwd_w8a8",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
     "fused_mla_kv_concat",
+    "fused_norm_rope",
     "fused_q",
     "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
