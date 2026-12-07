@@ -52,12 +52,13 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_moe import (  # noqa: F401
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_norm_rope import (  # noqa: F401
+    fused_norm_rope,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_q import (
     allocate_fused_q_slot,
     fused_q,
     prepare_fused_q_out,
-from flaggems_vllm.runtime.backend._hygon.ops.fused_norm_rope import (  # noqa: F401
-    fused_norm_rope,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
