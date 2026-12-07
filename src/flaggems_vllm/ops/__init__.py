@@ -625,7 +625,8 @@ if _runtime.device.vendor_name == "hygon":
 
 elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops import attention as thead_attention
-    from flaggems_vllm.runtime.backend._thead.ops import (
+    from flaggems_vllm.runtime.backend._thead.ops import (  # noqa: F811
+        fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
         int8_einsum,
         megapreattention,
         w8a8_block_int8_bmm,
