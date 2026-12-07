@@ -77,6 +77,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_unpermute import moe_unpermute
+from flaggems_vllm.runtime.backend._mthreads.ops.megamoe import megamoe_fp8
 from flaggems_vllm.runtime.backend._mthreads.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
     per_token_group_quant_fp8,
@@ -130,6 +131,7 @@ __all__ = [
     "hc_combine",
     "ihc_pre",
     "inplace_fused_experts",
+    "megamoe_fp8",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",

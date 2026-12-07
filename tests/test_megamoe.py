@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared tests for the public NVIDIA and Hygon MegaMoE entry points."""
+"""Shared tests for the public NVIDIA, Hygon and MThreads MegaMoE entry points."""
 
 from __future__ import annotations
 
@@ -70,6 +70,13 @@ HYGON_CANONICAL_DATA = Path(
         "/workspace/data/qwen36_int8/canonical",
     )
 )
+
+
+def test_megamoe_hopper_weight_packing_on_cpu():
+    weight = torch.arange(32, device="cpu").reshape(1, 32, 1)
+    expected = weight[:, [*range(8), *range(16, 24), *range(8, 16), *range(24, 32)]]
+
+    torch.testing.assert_close(interleave_l1_gate_up_rows(weight), expected)
 
 
 def _is_hopper():
@@ -757,3 +764,130 @@ def test_hygon_public_export_smoke():
 
 if __name__ == "__main__" and _IS_ACCURACY_WORKER:
     _run_accuracy_worker()
+
+# ---- MUSA (MThreads) MegaMoE -------------------------------------------------
+_MTHREADS_DEVICES = [
+    value
+    for value in os.environ.get("MEGAMOE_TEST_DEVICES", "").split(",")
+    if value.strip()
+]
+_MTHREADS_ENABLED = os.environ.get("MEGAMOE_MTHREADS_TEST") == "1"
+
+
+def _is_mthreads():
+    return getattr(flaggems_vllm, "vendor_name", "") == "mthreads"
+
+
+@pytest.mark.skipif(
+    not (_MTHREADS_ENABLED and _is_mthreads() and _MTHREADS_DEVICES),
+    reason=(
+        "Opt in with MEGAMOE_MTHREADS_TEST=1 and an explicit MEGAMOE_TEST_DEVICES "
+        "list on an MTS host"
+    ),
+)
+@pytest.mark.megamoe_fp8
+def test_megamoe_fp8_mthreads_accuracy(tmp_path):
+    """Validate the MUSA MegaMoE public API against the FP64 oracle."""
+    from benchmark import test_megamoe as bench
+
+    tokens = int(os.environ.get("MEGAMOE_TEST_TOKENS", "1"))
+    iterations = int(os.environ.get("MEGAMOE_TEST_ITERATIONS", "25"))
+    assert iterations >= 1
+    output_dir = tmp_path / "accuracy"
+    args = bench._parse_mthreads_args(
+        [
+            "--devices",
+            ",".join(_MTHREADS_DEVICES),
+            "--tokens",
+            str(tokens),
+            "--mode",
+            "correctness",
+            "--output-dir",
+            str(output_dir),
+        ]
+    )
+    args.mtshmem_shim = Path(
+        os.environ.get("MEGAMOE_TEST_SHIM", args.mtshmem_shim)
+    ).resolve()
+    args.shared_path = Path(
+        os.environ.get("MEGAMOE_TEST_SHARED", args.shared_path)
+    ).resolve()
+    args.weights_path = Path(
+        os.environ.get("MEGAMOE_TEST_WEIGHTS", args.weights_path)
+    ).resolve()
+    args.runtime_library = os.environ.get("MEGAMOE_TEST_MUSART", args.runtime_library)
+    records = bench._run_mthreads_candidate(
+        args, output_dir, tokens, checks=iterations
+    )["correctness"]
+    assert len(records) == len(_MTHREADS_DEVICES)
+    for record in records:
+        assert record["status"] == "PASS"
+        assert record["relative_l2"] <= 0.003
+
+
+@pytest.mark.skipif(not _is_mthreads(), reason="requires the MThreads backend")
+def test_megamoe_fp8_is_exported_on_mthreads():
+    from flaggems_vllm.runtime.backend._mthreads.ops import megamoe_fp8
+
+    assert flaggems_vllm.megamoe_fp8 is megamoe_fp8
+
+
+def test_mthreads_native_event_mean():
+    from flaggems_vllm.testing.megamoe import aggregate_rank_samples
+
+    rank0 = [[0, 0, 0, 1, 1], [0, 0, 0, 4, 4]]
+    rank1 = [[0, 0, 0, 3, 3], [0, 0, 0, 2, 2]]
+    result = aggregate_rank_samples([rank0, rank1])
+    assert result["iteration_max_rank_event_ms"] == [3, 4]
+    assert result["total_mean_ms"] == 3.5
+
+
+def test_mthreads_benchmark_compare(tmp_path, monkeypatch):
+    from benchmark import test_megamoe as bench
+
+    summarize = bench._summarize_mthreads_events
+    candidate = summarize([[1.0, 1.0, 10.0], [2.0, 2.0, 11.0]], 2, 3)
+    baseline = summarize([[3.0, 3.0, 27.0], [4.0, 4.0, 31.0]], 2, 3)
+    baseline["effective_tokens_per_rank"] = 32
+    monkeypatch.setattr(bench, "_run_mthreads_candidate", lambda *_: candidate)
+    monkeypatch.setattr(bench, "_run_mthreads_baseline", lambda *_: baseline)
+    args = bench._parse_mthreads_args(
+        [
+            "--devices",
+            "0,1",
+            "--tokens",
+            "16",
+            "--iterations",
+            "3",
+            "--repeats",
+            "2",
+            "--output-dir",
+            str(tmp_path / "compare"),
+        ]
+    )
+
+    (point,) = bench._benchmark_mthreads(args)["rows"]
+    assert point["megamoe_us"] == 5.0
+    assert point["vllm_us"] == 13.0
+    assert point["speedup"] == pytest.approx(2.6)
+    assert [trial["order"] for trial in point["trials"]] == [
+        ("megamoe", "vllm"),
+        ("vllm", "megamoe"),
+    ]
+
+
+@pytest.mark.parametrize("world", (2, 4, 8))
+def test_mthreads_benchmark_cli_contract(tmp_path, world):
+    from benchmark import test_megamoe as bench
+
+    args = bench._parse_mthreads_args(
+        [
+            "--devices",
+            ",".join(str(device) for device in range(world)),
+            "--full53",
+            "--output-dir",
+            str(tmp_path),
+        ]
+    )
+    assert (args.mode, args.candidate) == ("compare", "abivalidwide")
+    assert (args.world, len(args.tokens)) == (world, 53)
