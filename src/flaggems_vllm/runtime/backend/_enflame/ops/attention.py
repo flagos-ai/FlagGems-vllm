@@ -1509,7 +1509,7 @@ def flash_attn_varlen_func(
         "metax",
     ):
         if runtime.device.vendor_name == "hygon":
-            from flaggems_vllm.runtime.backend._hygon.fused import (
+            from flaggems_vllm.runtime.backend._hygon.ops import (
                 attention as hygon_attention,
             )
 
@@ -1521,7 +1521,7 @@ def flash_attn_varlen_func(
 
             specialized_attention = flash_attn_varlen_func_w8a8_int8
         else:
-            from flaggems_vllm.runtime.backend._thead.fused import (
+            from flaggems_vllm.runtime.backend._thead.ops import (
                 attention as thead_attention,
             )
 
