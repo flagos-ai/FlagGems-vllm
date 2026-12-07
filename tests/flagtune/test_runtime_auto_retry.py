@@ -209,6 +209,7 @@ ns = dict(
     logger=logging.getLogger("test"),
     BENCHMARK_CACHE_SCHEMA_VERSION=2,
     DEFAULT_BENCHMARK_RETRIES=10,
+    _hygon_spec_fn=lambda: None,
 )
 runtime.device = SimpleNamespace(vendor_name="testvendor")
 cmns = dict(
