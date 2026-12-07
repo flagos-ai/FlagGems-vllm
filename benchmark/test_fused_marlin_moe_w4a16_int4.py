@@ -235,7 +235,7 @@ def _make_hygon_weights(num_experts, hidden_size, intermediate_size, dtype):
 
 def _hygon_verify(op_name, config, inputs):
     """Check both implementations against the fp32 reference before timing."""
-    hidden_states, _, _, _, _, w1_bf16, w2_bf16, _, _, topk_weights, topk_ids = inputs
+    (hidden_states, _, _, _, _, w1_bf16, w2_bf16, _, _, topk_weights, topk_ids) = inputs
     expected = _hygon_reference(hidden_states, w1_bf16, w2_bf16, topk_weights, topk_ids)
     checks = (
         ("flaggems", _gems_call(*inputs)),

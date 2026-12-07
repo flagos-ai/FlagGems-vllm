@@ -2035,9 +2035,7 @@ _W4A16_CASES += _cases(
 )
 
 _W8A16_CASES = _cases("fp8", W8A16_CONFIGS) + _cases(
-    "int8",
-    W8A16_CONFIGS,
-    marks=_MTHREADS_NO_INT8,
+    "int8", W8A16_CONFIGS, marks=_MTHREADS_NO_INT8
 )
 
 _W8A16_CASES += [
