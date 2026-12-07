@@ -26,17 +26,22 @@ SUPPORT_TLE_CUMSUM = tl.constexpr(True)
 NEED_REDUNDANT_MASK = tl.constexpr(False)
 SMEM_MASK_LOAD_ISSUE = tl.constexpr(False)
 NO_SMEM_CACHE_OPT = tl.constexpr(False)
-MAX_WARPS = 32
+CROSS_CTA_SYNC_ISSUE = tl.constexpr(False)
+BARRIER_SPIN_LIMIT = tl.constexpr(1 << 30)
 
 if runtime.device.vendor_name == "metax":
     SUPPORT_TLE_CUMSUM = tl.constexpr(False)
-    # The MetaX backend requires a mask on smem tensor loads, otherwise
-    # the vec-inference assertion fires
+    # The metax backend requires a mask on smem tensor loads, otherwise the vec-inference assertion fires.
+    # refer to Problem 1 at https://github.com/flagos-ai/FlagTree/issues/1152
     NEED_REDUNDANT_MASK = tl.constexpr(True)
-    # refer to https://github.com/flagos-ai/FlagTree/issues/1865
+    # Masked smem load ignores the `other` param on the metax backend.
+    # refer to Problem 5 at https://github.com/flagos-ai/FlagTree/issues/1152
     SMEM_MASK_LOAD_ISSUE = tl.constexpr(True)
+    # On the metax backend, the sequence (Load GM + store SMEM + load SMEM)
+    # exhibits worse performance than loading GM twice.
     NO_SMEM_CACHE_OPT = tl.constexpr(True)
-    MAX_WARPS = 8
+    # ref to https://github.com/flagos-ai/FlagTree/issues/1051
+    CROSS_CTA_SYNC_ISSUE = tl.constexpr(True)
 
 if has_triton_tle(3, 6, 0):
     try:
@@ -122,13 +127,24 @@ def _barrier_with_atomic_add(
         sem="acquire",
         scope="gpu",
     )
-    while arrival_counter < thresold:
-        arrival_counter = tl.atomic_add(
-            arrival_counter_ptr,
-            0,
-            sem="acquire",
-            scope="gpu",
-        )
+    if not CROSS_CTA_SYNC_ISSUE:
+        while arrival_counter < thresold:
+            arrival_counter = tl.atomic_add(
+                arrival_counter_ptr,
+                0,
+                sem="acquire",
+                scope="gpu",
+            )
+    else:
+        it = tl.zeros((), dtype=tl.int32)
+        while (arrival_counter < thresold) & (it < BARRIER_SPIN_LIMIT):
+            arrival_counter = tl.atomic_add(
+                arrival_counter_ptr,
+                0,
+                sem="acquire",
+                scope="gpu",
+            )
+            it += 1
 
 
 # Extracted from persistent_topk.cuh in https://github.com/vllm-project/vllm
@@ -233,7 +249,10 @@ def _radix_topk(
         for t in tl.range(0, n_vec_full):
             base = t * BLOCK_SIZE * VEC_SIZE + lane * VEC_SIZE
             offs = base[:, None] + vec[None, :]
-            ordered = tl.load(shared_ordered_ptr + offs)
+            if not NEED_REDUNDANT_MASK:
+                ordered = tl.load(shared_ordered_ptr + offs)
+            else:
+                ordered = tl.load(shared_ordered_ptr + offs, mask=(lane[:, None] < BLOCK_SIZE) & (vec[None, :] < VEC_SIZE), other=0)
             mask = 0 if round_idx == 0 else ((~0) << (32 - round_idx * 8))
             match = (ordered & mask) == prefix
             bucket = (ordered >> shift_bits) & 0xFF
@@ -246,7 +265,10 @@ def _radix_topk(
             )
         for t in tl.range(0, rem_tiles):
             offs = (n_vec_full * VEC_SIZE + t) * BLOCK_SIZE + lane
-            ordered = tl.load(shared_ordered_ptr + offs)
+            if not NEED_REDUNDANT_MASK:
+                ordered = tl.load(shared_ordered_ptr + offs)
+            else:
+                ordered = tl.load(shared_ordered_ptr + offs, mask=lane < BLOCK_SIZE, other=0)
             mask = 0 if round_idx == 0 else ((~0) << (32 - round_idx * 8))
             match = (ordered & mask) == prefix
             bucket = (ordered >> shift_bits) & 0xFF
@@ -341,12 +363,18 @@ def _radix_topk(
     for t in tl.range(0, n_vec_full):
         base = t * BLOCK_SIZE * VEC_SIZE + lane * VEC_SIZE
         offs = base[:, None] + vec[None, :]
-        ordered = tl.load(shared_ordered_ptr + offs)
+        if not NEED_REDUNDANT_MASK:
+            ordered = tl.load(shared_ordered_ptr + offs)
+        else:
+            ordered = tl.load(shared_ordered_ptr + offs, mask=(lane[:, None] < BLOCK_SIZE) & (vec[None, :] < VEC_SIZE), other=0)
         gt_mask = ordered > ordered_pivot
         my_gt_count += tl.sum(gt_mask.to(tl.uint32), axis=-1)
     for t in tl.range(0, rem_tiles):
         offs = (n_vec_full * VEC_SIZE + t) * BLOCK_SIZE + lane
-        ordered = tl.load(shared_ordered_ptr + offs)
+        if not NEED_REDUNDANT_MASK:
+            ordered = tl.load(shared_ordered_ptr + offs)
+        else:
+            ordered = tl.load(shared_ordered_ptr + offs, mask=lane < BLOCK_SIZE, other=0)
         gt_mask = ordered > ordered_pivot
         my_gt_count += gt_mask.to(tl.uint32)
     if rem_elems > 0:
@@ -375,7 +403,10 @@ def _radix_topk(
     for t in tl.range(0, n_vec_full):
         base = t * BLOCK_SIZE * VEC_SIZE + lane * VEC_SIZE
         offs = base[:, None] + vec[None, :]
-        ordered = tl.load(shared_ordered_ptr + offs)
+        if not NEED_REDUNDANT_MASK:
+            ordered = tl.load(shared_ordered_ptr + offs)
+        else:
+            ordered = tl.load(shared_ordered_ptr + offs, mask=(lane[:, None] < BLOCK_SIZE) & (vec[None, :] < VEC_SIZE), other=0)
         gt_mask = ordered > ordered_pivot
         local_pos = tl.atomic_add(
             local_histogram_ptr + zeros_2d,
@@ -391,7 +422,10 @@ def _radix_topk(
         )
     for t in tl.range(0, rem_tiles):
         offs = (n_vec_full * VEC_SIZE + t) * BLOCK_SIZE + lane
-        ordered = tl.load(shared_ordered_ptr + offs)
+        if not NEED_REDUNDANT_MASK:
+            ordered = tl.load(shared_ordered_ptr + offs)
+        else:
+            ordered = tl.load(shared_ordered_ptr + offs, mask=lane < BLOCK_SIZE, other=0)
         gt_mask = ordered > ordered_pivot
         local_pos = tl.atomic_add(
             local_histogram_ptr + zeros,
@@ -428,7 +462,10 @@ def _radix_topk(
     for t in tl.range(0, n_vec_full):
         base = t * BLOCK_SIZE * VEC_SIZE + lane * VEC_SIZE
         offs = base[:, None] + vec[None, :]
-        ordered = tl.load(shared_ordered_ptr + offs)
+        if not NEED_REDUNDANT_MASK:
+            ordered = tl.load(shared_ordered_ptr + offs)
+        else:
+            ordered = tl.load(shared_ordered_ptr + offs, mask=(lane[:, None] < BLOCK_SIZE) & (vec[None, :] < VEC_SIZE), other=0)
         eq_mask = ordered == ordered_pivot
         eq_pos = tl.atomic_add(
             g_state_ptr + 3 + zeros_2d,
@@ -442,7 +479,10 @@ def _radix_topk(
         )
     for t in tl.range(0, rem_tiles):
         offs = (n_vec_full * VEC_SIZE + t) * BLOCK_SIZE + lane
-        ordered = tl.load(shared_ordered_ptr + offs)
+        if not NEED_REDUNDANT_MASK:
+            ordered = tl.load(shared_ordered_ptr + offs)
+        else:
+            ordered = tl.load(shared_ordered_ptr + offs, mask=lane < BLOCK_SIZE, other=0)
         eq_mask = ordered == ordered_pivot
         eq_pos = tl.atomic_add(
             g_state_ptr + 3 + zeros,
@@ -963,16 +1003,28 @@ def _histogram_medium_topk(
     tl.debug_barrier()
 
     # select_coarse_bin
-    count0 = tl.load(coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD)
-    count1 = tl.load(
-        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1
-    )
-    count2 = tl.load(
-        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2
-    )
-    count3 = tl.load(
-        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3
-    )
+    if not NEED_REDUNDANT_MASK:
+        count0 = tl.load(coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD,)
+        count1 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1
+        )
+        count2 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2
+        )
+        count3 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3
+        )
+    else:
+        count0 = tl.load(coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD, mask=tl.arange(0, BLOCK_SIZE) < BLOCK_SIZE, other=0)
+        count1 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1, mask=tl.arange(0, BLOCK_SIZE) < BLOCK_SIZE, other=0
+        )
+        count2 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2, mask=tl.arange(0, BLOCK_SIZE) < BLOCK_SIZE, other=0
+        )
+        count3 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3, mask=tl.arange(0, BLOCK_SIZE) < BLOCK_SIZE, other=0
+        )
     local_sum = count0 + count1 + count2 + count3
     tl.debug_barrier()
     warp_inc = tl.cumsum(
@@ -1005,27 +1057,42 @@ def _histogram_medium_topk(
         tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD,
         mask,
     )
-    suffix2 = tl.load(
-        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2
-    )
+    if not NEED_REDUNDANT_MASK:
+        suffix2 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2
+        )
+    else:
+        suffix2 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2, mask=tl.arange(0, BLOCK_SIZE) < BLOCK_SIZE, other=0
+        )
     mask = (suffix1 > TOPK) & (suffix2 <= TOPK)
     tl.store(
         shared_threshold_bin_ptr + zeros,
         tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 1,
         mask,
     )
-    suffix3 = tl.load(
-        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3
-    )
+    if not NEED_REDUNDANT_MASK:
+        suffix3 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3
+        )
+    else:
+        suffix3 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 3, mask=tl.arange(0, BLOCK_SIZE) < BLOCK_SIZE, other=0
+        )
     mask = (suffix2 > TOPK) & (suffix3 <= TOPK)
     tl.store(
         shared_threshold_bin_ptr + zeros,
         tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 2,
         mask,
     )
-    suffix4 = tl.load(
-        coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 4
-    )
+    if not NEED_REDUNDANT_MASK:
+        suffix4 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 4
+        )
+    else:
+        suffix4 = tl.load(
+            coarse_histogram_ptr + tl.arange(0, BLOCK_SIZE) * BINS_PER_THREAD + 4, mask=tl.arange(0, BLOCK_SIZE) < BLOCK_SIZE, other=0
+        )
     mask = (suffix3 > TOPK) & (suffix4 <= TOPK)
     tl.store(
         shared_threshold_bin_ptr + zeros,
@@ -1041,8 +1108,222 @@ def _histogram_medium_topk(
     tl.store(shared_output_count_ptr + zeros, 0, mask=tl.arange(0, BLOCK_SIZE) == 0)
     tl.debug_barrier()
 
+    # REMARK: On Metax backend, prefer nested if-else over if + return; it disables inlining and may corrupt SMEM loads.
     remaining_k -= count_above
-    if remaining_k == 0:
+    if (remaining_k > 0) & (threshold_bin_count <= MAX_BUFFERED_ITEMS):
+        tl.store(shared_histogram_ptr + tl.arange(0, HIST_BINS), 0)  # [HIST_BINS]
+        tl.store(
+            shared_histogram_ptr + HIST_BINS + tl.arange(0, BLOCK_SIZE),
+            0,
+            mask=tl.arange(0, BLOCK_SIZE) == 0,
+        )
+        tl.debug_barrier()
+        for i in range(vec_cnt):
+            vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
+            x = tl.load(row_input + vec_offs)
+            ordered = _convert_to_uint32_v2(x)
+            bins = ordered >> 20
+            gt_mask = bins > threshold_bin
+            output_pos = tl.atomic_add(
+                shared_output_count_ptr + zeros_vec,
+                1,
+                mask=gt_mask,
+                sem="relaxed",
+                scope="cta",
+            )
+            tl.store(row_output + output_pos, vec_offs, mask=gt_mask)
+            eq_mask = bins == threshold_bin
+            buffer_pos = tl.atomic_add(
+                shared_buffered_count0_ptr + zeros_vec,
+                1,
+                mask=eq_mask,
+                sem="relaxed",
+                scope="cta",
+            )
+            tl.store(
+                buffered_indices0_ptr + buffer_pos,
+                vec_offs,
+                mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
+            )
+            next_bin = (ordered >> 10) & 0x3FF
+            tl.atomic_add(
+                shared_histogram_ptr + next_bin,
+                1,
+                mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
+                sem="relaxed",
+                scope="cta",
+            )
+        for i in range(tail_cnt):
+            tail_offs = LOAD_SIZE * vec_cnt + BLOCK_SIZE * i + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(
+                row_input + tail_offs, mask=tail_offs < seq_len, other=float("-inf")
+            )
+            ordered = _convert_to_uint32_v2(x)
+            bins = ordered >> 20
+            gt_mask = (tail_offs < seq_len) & (bins > threshold_bin)
+            output_pos = tl.atomic_add(
+                shared_output_count_ptr + zeros,
+                1,
+                mask=gt_mask,
+                sem="relaxed",
+                scope="cta",
+            )
+            tl.store(row_output + output_pos, tail_offs, mask=gt_mask)
+            eq_mask = (tail_offs < seq_len) & (bins == threshold_bin)
+            buffer_pos = tl.atomic_add(
+                shared_buffered_count0_ptr + zeros,
+                1,
+                mask=eq_mask,
+                sem="relaxed",
+                scope="cta",
+            )
+            tl.store(
+                buffered_indices0_ptr + buffer_pos,
+                tail_offs,
+                mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
+            )
+            next_bin = (ordered >> 10) & 0x3FF
+            tl.atomic_add(
+                shared_histogram_ptr + next_bin,
+                1,
+                mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
+                sem="relaxed",
+                scope="cta",
+            )
+        tl.debug_barrier()
+
+        src_buffered_indices_ptr = buffered_indices0_ptr
+        dst_buffered_indices_ptr = buffered_indices1_ptr
+        src_buffered_count_ptr = shared_buffered_count0_ptr
+        dst_buffered_count_ptr = shared_buffered_count1_ptr
+        for pass_idx in tl.static_range(2):
+            if remaining_k > 0:
+                raw_buffered = tl.load(src_buffered_count_ptr)
+                num_buffered = tl.minimum(raw_buffered, MAX_BUFFERED_ITEMS)
+
+                if not NEED_REDUNDANT_MASK:
+                    local_sum = tl.load(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE))
+                else:
+                    local_sum = tl.load(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE), mask=tl.arange(0, BLOCK_SIZE) < BLOCK_SIZE, other=0)
+                tl.debug_barrier()
+                warp_inc = tl.cumsum(
+                    local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1, reverse=False
+                )
+                warp_total = tl.sum(local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1)
+                total = tl.sum(warp_total, axis=-1)
+                warps = tl.arange(0, NUM_WARPS)
+                lanes = tl.arange(0, WARP_SIZE)
+                val = tl.where(lanes[None, :] < warps[:, None], warp_total[None, :], 0)
+                warps_before = tl.sum(val, axis=-1)
+                suffix0 = (total - warps_before[:, None] - warp_inc).reshape(
+                    BLOCK_SIZE
+                ) + local_sum
+                tl.store(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE), suffix0)
+                tl.debug_barrier()
+                if not NEED_REDUNDANT_MASK:
+                    suffix1 = tl.load(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE) + 1)
+                else:
+                    suffix1 = tl.load(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE) + 1, mask=tl.arange(0, BLOCK_SIZE) < BLOCK_SIZE, other=0)
+                mask = (suffix0 > remaining_k) & (suffix1 <= remaining_k)
+                tl.store(shared_threshold_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE), mask=mask)
+                tl.store(dst_buffered_count_ptr + zeros, 0, mask=mask)
+                tl.store(shared_final_k_ptr + zeros, remaining_k - suffix1, mask=mask)
+                tl.debug_barrier()
+
+                threshold_bin = tl.load(shared_threshold_bin_ptr)
+                remaining_k -= tl.load(shared_histogram_ptr + threshold_bin + 1)
+                bit_offset = 10 - pass_idx * 10
+                iter_cnt = (num_buffered + BLOCK_SIZE - 1) // BLOCK_SIZE
+
+                if remaining_k == 0:
+                    for j in range(iter_cnt):
+                        buffer_offs = j * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                        buffer_mask = buffer_offs < num_buffered
+                        idx = tl.load(
+                            src_buffered_indices_ptr + buffer_offs, mask=buffer_mask, other=0
+                        )
+                        x = tl.load(row_input + idx, mask=buffer_mask, other=float("-inf"))
+                        fp32_bits = _convert_to_uint32_v2(x)
+                        bins = (fp32_bits >> bit_offset) & 0x3FF
+                        output_pos = tl.atomic_add(
+                            shared_output_count_ptr + zeros,
+                            1,
+                            mask=buffer_mask & (bins > threshold_bin),
+                            sem="relaxed",
+                            scope="cta",
+                        )
+                        tl.store(
+                            row_output + output_pos,
+                            idx,
+                            mask=buffer_mask & (bins > threshold_bin),
+                        )
+                    tl.debug_barrier()
+                else:
+                    tl.debug_barrier()
+                    tl.store(shared_histogram_ptr + tl.arange(0, HIST_BINS), 0)  # [HIST_BINS]
+                    tl.store(
+                        shared_histogram_ptr + HIST_BINS + tl.arange(0, BLOCK_SIZE),
+                        0,
+                        mask=tl.arange(0, BLOCK_SIZE) == 0,
+                    )
+                    tl.debug_barrier()
+                    for j in range(iter_cnt):
+                        buffer_offs = j * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                        buffer_mask = buffer_offs < num_buffered
+                        idx = tl.load(
+                            src_buffered_indices_ptr + buffer_offs, mask=buffer_mask, other=0
+                        )
+                        x = tl.load(row_input + idx, mask=buffer_mask, other=float("-inf"))
+                        fp32_bits = _convert_to_uint32_v2(x)
+                        bins = (fp32_bits >> bit_offset) & 0x3FF
+                        gt_mask = buffer_mask & (bins > threshold_bin)
+                        output_pos = tl.atomic_add(
+                            shared_output_count_ptr + zeros,
+                            1,
+                            mask=gt_mask,
+                            sem="relaxed",
+                            scope="cta",
+                        )
+                        tl.store(row_output + output_pos, idx, mask=gt_mask)
+                        eq_mask = buffer_mask & (bins == threshold_bin)
+                        if pass_idx == 1:
+                            # shared_final_k is uint32 here
+                            slot = tl.atomic_add(
+                                shared_final_k_ptr + zeros,
+                                -1,
+                                mask=eq_mask,
+                                sem="relaxed",
+                                scope="cta",
+                            ).to(tl.int32, bitcast=True)
+                            tl.store(row_output + TOPK - slot, idx, mask=eq_mask & (slot > 0))
+                        else:
+                            buffer_pos = tl.atomic_add(
+                                dst_buffered_count_ptr + zeros,
+                                1,
+                                mask=eq_mask,
+                                sem="relaxed",
+                                scope="cta",
+                            )
+                            tl.store(dst_buffered_indices_ptr + buffer_pos, idx, mask=eq_mask)
+                            next_bit_offset = bit_offset - 10
+                            next_bin = (fp32_bits >> next_bit_offset) & 0x3FF
+                            tl.atomic_add(
+                                shared_histogram_ptr + next_bin,
+                                1,
+                                mask=eq_mask,
+                                sem="relaxed",
+                                scope="cta",
+                            )
+                    tl.debug_barrier()
+                    src_buffered_indices_ptr, dst_buffered_indices_ptr = (
+                        dst_buffered_indices_ptr,
+                        src_buffered_indices_ptr,
+                    )
+                    src_buffered_count_ptr, dst_buffered_count_ptr = (
+                        dst_buffered_count_ptr,
+                        src_buffered_count_ptr,
+                    )
+    elif remaining_k == 0:
         for i in range(vec_cnt):
             vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
             x = tl.load(row_input + vec_offs)
@@ -1074,10 +1355,9 @@ def _histogram_medium_topk(
                 mask=(tail_offs < seq_len) & (bins > threshold_bin),
             )
         tl.debug_barrier()
-        return  # early exit
-
-    # recover
-    if threshold_bin_count > MAX_BUFFERED_ITEMS:
+    else:
+        # (remaining_k > 0) & (threshold_bin_count > MAX_BUFFERED_ITEMS)
+        # recover
         _exact_topk_rescan(
             row_input,
             row_output,
@@ -1095,213 +1375,7 @@ def _histogram_medium_topk(
             VEC_SIZE,
             BLOCK_SIZE,
         )
-        return
-    tl.store(shared_histogram_ptr + tl.arange(0, HIST_BINS), 0)  # [HIST_BINS]
-    tl.store(
-        shared_histogram_ptr + HIST_BINS + tl.arange(0, BLOCK_SIZE),
-        0,
-        mask=tl.arange(0, BLOCK_SIZE) == 0,
-    )
-    tl.debug_barrier()
-    for i in range(vec_cnt):
-        vec_offs = LOAD_SIZE * i + tl.arange(0, LOAD_SIZE)
-        x = tl.load(row_input + vec_offs)
-        ordered = _convert_to_uint32_v2(x)
-        bins = ordered >> 20
-        gt_mask = bins > threshold_bin
-        output_pos = tl.atomic_add(
-            shared_output_count_ptr + zeros_vec,
-            1,
-            mask=gt_mask,
-            sem="relaxed",
-            scope="cta",
-        )
-        tl.store(row_output + output_pos, vec_offs, mask=gt_mask)
-        eq_mask = bins == threshold_bin
-        buffer_pos = tl.atomic_add(
-            shared_buffered_count0_ptr + zeros_vec,
-            1,
-            mask=eq_mask,
-            sem="relaxed",
-            scope="cta",
-        )
-        tl.store(
-            buffered_indices0_ptr + buffer_pos,
-            vec_offs,
-            mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
-        )
-        next_bin = (ordered >> 10) & 0x3FF
-        tl.atomic_add(
-            shared_histogram_ptr + next_bin,
-            1,
-            mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
-            sem="relaxed",
-            scope="cta",
-        )
-    for i in range(tail_cnt):
-        tail_offs = LOAD_SIZE * vec_cnt + BLOCK_SIZE * i + tl.arange(0, BLOCK_SIZE)
-        x = tl.load(
-            row_input + tail_offs, mask=tail_offs < seq_len, other=float("-inf")
-        )
-        ordered = _convert_to_uint32_v2(x)
-        bins = ordered >> 20
-        gt_mask = (tail_offs < seq_len) & (bins > threshold_bin)
-        output_pos = tl.atomic_add(
-            shared_output_count_ptr + zeros,
-            1,
-            mask=gt_mask,
-            sem="relaxed",
-            scope="cta",
-        )
-        tl.store(row_output + output_pos, tail_offs, mask=gt_mask)
-        eq_mask = (tail_offs < seq_len) & (bins == threshold_bin)
-        buffer_pos = tl.atomic_add(
-            shared_buffered_count0_ptr + zeros,
-            1,
-            mask=eq_mask,
-            sem="relaxed",
-            scope="cta",
-        )
-        tl.store(
-            buffered_indices0_ptr + buffer_pos,
-            tail_offs,
-            mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
-        )
-        next_bin = (ordered >> 10) & 0x3FF
-        tl.atomic_add(
-            shared_histogram_ptr + next_bin,
-            1,
-            mask=eq_mask & (buffer_pos < MAX_BUFFERED_ITEMS),
-            sem="relaxed",
-            scope="cta",
-        )
-    tl.debug_barrier()
 
-    src_buffered_indices_ptr = buffered_indices0_ptr
-    dst_buffered_indices_ptr = buffered_indices1_ptr
-    src_buffered_count_ptr = shared_buffered_count0_ptr
-    dst_buffered_count_ptr = shared_buffered_count1_ptr
-    for pass_idx in tl.static_range(2):
-        raw_buffered = tl.load(src_buffered_count_ptr)
-        num_buffered = tl.minimum(raw_buffered, MAX_BUFFERED_ITEMS)
-
-        local_sum = tl.load(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE))
-        tl.debug_barrier()
-        warp_inc = tl.cumsum(
-            local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1, reverse=False
-        )
-        warp_total = tl.sum(local_sum.reshape(NUM_WARPS, WARP_SIZE), axis=-1)
-        total = tl.sum(warp_total, axis=-1)
-        warps = tl.arange(0, NUM_WARPS)
-        lanes = tl.arange(0, WARP_SIZE)
-        val = tl.where(lanes[None, :] < warps[:, None], warp_total[None, :], 0)
-        warps_before = tl.sum(val, axis=-1)
-        suffix0 = (total - warps_before[:, None] - warp_inc).reshape(
-            BLOCK_SIZE
-        ) + local_sum
-        tl.store(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE), suffix0)
-        tl.debug_barrier()
-        suffix1 = tl.load(shared_histogram_ptr + tl.arange(0, BLOCK_SIZE) + 1)
-        mask = (suffix0 > remaining_k) & (suffix1 <= remaining_k)
-        tl.store(shared_threshold_bin_ptr + zeros, tl.arange(0, BLOCK_SIZE), mask=mask)
-        tl.store(dst_buffered_count_ptr + zeros, 0, mask=mask)
-        tl.store(shared_final_k_ptr + zeros, remaining_k - suffix1, mask=mask)
-        tl.debug_barrier()
-
-        threshold_bin = tl.load(shared_threshold_bin_ptr)
-        remaining_k -= tl.load(shared_histogram_ptr + threshold_bin + 1)
-        bit_offset = 10 - pass_idx * 10
-        iter_cnt = (num_buffered + BLOCK_SIZE - 1) // BLOCK_SIZE
-
-        if remaining_k == 0:
-            for j in range(iter_cnt):
-                buffer_offs = j * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                buffer_mask = buffer_offs < num_buffered
-                idx = tl.load(
-                    src_buffered_indices_ptr + buffer_offs, mask=buffer_mask, other=0
-                )
-                x = tl.load(row_input + idx, mask=buffer_mask, other=float("-inf"))
-                fp32_bits = _convert_to_uint32_v2(x)
-                bins = (fp32_bits >> bit_offset) & 0x3FF
-                output_pos = tl.atomic_add(
-                    shared_output_count_ptr + zeros,
-                    1,
-                    mask=buffer_mask & (bins > threshold_bin),
-                    sem="relaxed",
-                    scope="cta",
-                )
-                tl.store(
-                    row_output + output_pos,
-                    idx,
-                    mask=buffer_mask & (bins > threshold_bin),
-                )
-            tl.debug_barrier()
-            return  # early exit
-
-        tl.debug_barrier()
-        tl.store(shared_histogram_ptr + tl.arange(0, HIST_BINS), 0)  # [HIST_BINS]
-        tl.store(
-            shared_histogram_ptr + HIST_BINS + tl.arange(0, BLOCK_SIZE),
-            0,
-            mask=tl.arange(0, BLOCK_SIZE) == 0,
-        )
-        tl.debug_barrier()
-        for j in range(iter_cnt):
-            buffer_offs = j * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-            buffer_mask = buffer_offs < num_buffered
-            idx = tl.load(
-                src_buffered_indices_ptr + buffer_offs, mask=buffer_mask, other=0
-            )
-            x = tl.load(row_input + idx, mask=buffer_mask, other=float("-inf"))
-            fp32_bits = _convert_to_uint32_v2(x)
-            bins = (fp32_bits >> bit_offset) & 0x3FF
-            gt_mask = buffer_mask & (bins > threshold_bin)
-            output_pos = tl.atomic_add(
-                shared_output_count_ptr + zeros,
-                1,
-                mask=gt_mask,
-                sem="relaxed",
-                scope="cta",
-            )
-            tl.store(row_output + output_pos, idx, mask=gt_mask)
-            eq_mask = buffer_mask & (bins == threshold_bin)
-            if pass_idx == 1:
-                # shared_final_k is uint32 here
-                slot = tl.atomic_add(
-                    shared_final_k_ptr + zeros,
-                    -1,
-                    mask=eq_mask,
-                    sem="relaxed",
-                    scope="cta",
-                ).to(tl.int32, bitcast=True)
-                tl.store(row_output + TOPK - slot, idx, mask=eq_mask & (slot > 0))
-            else:
-                buffer_pos = tl.atomic_add(
-                    dst_buffered_count_ptr + zeros,
-                    1,
-                    mask=eq_mask,
-                    sem="relaxed",
-                    scope="cta",
-                )
-                tl.store(dst_buffered_indices_ptr + buffer_pos, idx, mask=eq_mask)
-                next_bit_offset = bit_offset - 10
-                next_bin = (fp32_bits >> next_bit_offset) & 0x3FF
-                tl.atomic_add(
-                    shared_histogram_ptr + next_bin,
-                    1,
-                    mask=eq_mask,
-                    sem="relaxed",
-                    scope="cta",
-                )
-        tl.debug_barrier()
-        src_buffered_indices_ptr, dst_buffered_indices_ptr = (
-            dst_buffered_indices_ptr,
-            src_buffered_indices_ptr,
-        )
-        src_buffered_count_ptr, dst_buffered_count_ptr = (
-            dst_buffered_count_ptr,
-            src_buffered_count_ptr,
-        )
 
 
 @triton.jit
@@ -3323,7 +3397,7 @@ def launch_histogram_4096_topk(
         VEC_SIZE=vec_size,
         VECS_PER_THREAD=VECS_PER_THREAD,
         BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=min(MAX_WARPS, NUM_WARPS),
+        num_warps=NUM_WARPS,
     )
 
 
@@ -3349,7 +3423,7 @@ def launch_per_row_cta_topk(
         TOPKP=max(k, 2048),
         BLOCK_SIZE=BLOCK_SIZE,
         USE_RADIX_FINAL=True,
-        num_warps=min(MAX_WARPS, NUM_WARPS),
+        num_warps=NUM_WARPS,
     )
 
 
@@ -3476,7 +3550,7 @@ def launch_persistent_topk(
         BLOCK_SIZE=BLOCK_SIZE,
         MAX_BUFFERED_ITEMS=MAX_BUFFERED_ITEMS,
         SMEM_MEDIUM_QUAD_C=SMEM_MEDIUM_QUAD_C,
-        num_warps=min(MAX_WARPS, NUM_WARPS),
+        num_warps=NUM_WARPS,
     )
 
 
@@ -3556,7 +3630,7 @@ def persistent_topk(
             K_MIN_SAMPLED_LENGTH=sampled_min_len,
             HISTOGRAM_SIZE=4096,
             HAS_TLE=True,
-            num_warps=min(MAX_WARPS, 1024 // device_props.warp_size),
+            num_warps=1024 // device_props.warp_size,
         )
         return
 
