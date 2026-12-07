@@ -10,6 +10,7 @@ import pytest
 
 import flaggems_vllm
 from baseline import triton_reshape_and_cache_flash_per_token_head_quant as workload
+from benchmark._reset_baseline import matches_chip, valid_measurement
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import base, conftest, consts
@@ -42,6 +43,7 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
         # The shared offline lookup keys on the first tensor shape. This op
         # needs matching K/V widths, four layouts, cache format and ABI.
         config = conftest.Config
+        self.offline = config.base_data
         details = conftest.TEST_RESULTS.get(self.op_name, {}).get("details", [])
         start = len(details)
         with pytest.MonkeyPatch.context() as patch:
@@ -54,6 +56,8 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
             for row in detail["result"]:
                 shape = row["shape_detail"]
                 row.update(shape["native"])
+                if row.get("offline_reason") and row.get("compared_speedup") is None:
+                    row["base_miss_reason"] = row["offline_reason"]
                 if row["native_reason"] is not None:
                     misses.append({"shape": shape, "reason": row["native_reason"]})
             if misses:
@@ -62,9 +66,54 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
                     dict.fromkeys(miss["reason"] for miss in misses)
                 )
 
+    def _offline_row(self):
+        case = workload.key_shape(self._binding)
+        entry = self.offline.get(self.op_name, {})
+        source = entry.get("shapes", {}).get(case, {}).get(str(self._dtype))
+        if not source or not valid_measurement(
+            entry, self.op_name, source, required=()
+        ):
+            return "no valid offline measurement for this cache layout and dtype"
+        config = workload.config(self._binding, self._dtype)
+        # The NVIDIA wrapper binds KVQuantMode from the cache dtype. The local
+        # vLLM signature can differ or be absent while the tensor contract matches.
+        abi = source["config"]["native_abi"]
+        if abi not in ("7-argument", "8-argument (KVQuantMode)") or source[
+            "config"
+        ] != {**config, "native_abi": abi}:
+            return "incompatible offline cache ABI or configuration"
+        factors = self.offline["_scaling_factors"]
+        gpu = self.offline["_environment"]["hardware"]["gpu"]["name"]
+        if not matches_chip(factors["reference_chip"], gpu):
+            return "offline measurement and scaling reference differ"
+        targets = [
+            chip
+            for chip in factors["chips"]
+            if chip["vendor"] == flaggems_vllm.vendor_name
+            and matches_chip(chip["chip"], consts._SELF_CHIP)
+        ]
+        if len(targets) != 1:
+            return "no unique scaling entry for this device"
+        factor = consts.lookup_scaling_factor(
+            self.offline,
+            flaggems_vllm.vendor_name,
+            source["bottle_neck_unit"],
+            self._dtype,
+        )
+        if not factor or not math.isfinite(factor) or factor <= 0:
+            return "no positive scaling factor for this device"
+        self._row.update(
+            base_scaling_factor=factor,
+            base_latency_ms=source["latency_ms"],
+            base_reference_chip=gpu,
+        )
+        conftest.Config.base_data = self.offline
+        return None
+
     def record_shapes(self, *args, **kwargs):
         return {
             "case": workload.key_shape(self._binding),
+            "baseline_key": workload.key_shape(self._binding),
             "inputs": super().record_shapes(*args, **kwargs),
             "config": workload.config(self._binding, self._dtype),
             "native": self._row,
@@ -77,6 +126,7 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
                     f"expected benchmark shape fields {self.DEFAULT_SHAPE_DESC}"
                 )
             self._binding = dict(zip(workload.SHAPE_FIELDS, shape))
+            conftest.Config.base_data = None
             self._dtype = dtype
             args, _ = workload.build_inputs(self._binding, dtype, self.device)
             self._initial = [out.clone() for out in workload.snapshot_outputs(args)]
@@ -132,6 +182,15 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
 
     def get_latency(self, op, *args, **kwargs):
         if op is self.gems_op:
+            if (
+                self._row["native_status"] != "PASS"
+                and self.offline
+                and "speedup" in self.to_bench_metrics
+            ):
+                try:
+                    self._row["offline_reason"] = self._offline_row()
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    self._row["offline_reason"] = f"invalid offline metadata: {exc}"
             return self._measure(op, args, kwargs)
 
         native_args, _ = workload.build_inputs(self._binding, self._dtype, self.device)

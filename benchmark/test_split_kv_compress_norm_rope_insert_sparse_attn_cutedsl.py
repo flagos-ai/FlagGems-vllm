@@ -15,6 +15,11 @@ import flaggems_vllm as gems
 from baseline import split_kv_compress_norm_rope_insert_sparse_attn_cutedsl as workload
 from benchmark import conftest as report
 from benchmark import consts
+from benchmark._reset_baseline import (
+    COLLECTOR_PROTOCOL,
+    matches_chip,
+    valid_measurement,
+)
 from benchmark.base import Benchmark
 from flaggems_vllm.runtime import torch_device_fn
 from tests.test_split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
@@ -159,15 +164,20 @@ class SplitBenchmark(Benchmark):
         )
         if not isinstance(source, dict) or source.get("config") != cfg:
             return "no offline record for the complete configuration and weight dtype"
-        if (
-            source.get("native_status") != "PASS"
-            or source.get("native_accuracy") != "PASS"
+        if not valid_measurement(
+            self.offline_entry,
+            self.op_name,
+            source,
+            required=("native_status", "native_accuracy"),
         ):
-            return "offline native lacks successful numerical qualification"
+            return "invalid offline native measurement"
         ms = source.get("latency_ms")
         if not isinstance(ms, (float, int)) or not math.isfinite(ms) or ms <= 0:
             return "offline native latency is missing or invalid"
-        if source.get("timing_protocol") != self.protocol:
+        protocol = source.get("timing_protocol")
+        if protocol != self.protocol and not (
+            self.mode == consts.BenchMode.KERNEL and protocol == COLLECTOR_PROTOCOL
+        ):
             return "offline timing mode, reset protocol, or sampling budget differs"
 
         data = report.Config.base_data
@@ -176,14 +186,14 @@ class SplitBenchmark(Benchmark):
         self.row.update(base_reference_chip=chip, base_latency_ms=ms)
         sf = data.get("_scaling_factors", {})
         reference_chip = sf.get("reference_chip")
-        if not consts._chip_matches(reference_chip, chip):
+        if not matches_chip(reference_chip, chip):
             return "offline source chip differs from or lacks a scaling reference"
         unit = source.get("bottle_neck_unit")
         chips = [
             c
             for c in sf.get("chips", [])
             if c.get("vendor") == gems.vendor_name
-            and consts._chip_matches(c.get("chip"), consts._SELF_CHIP)
+            and matches_chip(c.get("chip"), consts._SELF_CHIP)
         ]
         if len(chips) != 1:
             return "no unique scaling factor for the measured target chip"
@@ -240,10 +250,7 @@ class SplitBenchmark(Benchmark):
                 native_reason=self.native_reason,
                 timing_protocol=self.protocol,
             )
-            try:
-                self.row["offline_reason"] = self._offline(dtype)
-            except (AttributeError, KeyError, TypeError, ValueError) as exc:
-                self.row["offline_reason"] = f"invalid offline metadata: {exc}"
+            self.row["offline_reason"] = None
             self.rows[self.base_variant] = self.row
             yield (*args, kwargs)
 
@@ -254,6 +261,11 @@ class SplitBenchmark(Benchmark):
 
     def get_latency(self, op, *args, **kwargs):
         if op is not _NATIVE_SLOT:
+            if self.row["native_status"] != "PASS":
+                try:
+                    self.row["offline_reason"] = self._offline(self.base_variant[1])
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    self.row["offline_reason"] = f"invalid offline metadata: {exc}"
             ms, samples, warmups = _measure(op, args, kwargs, self.buffers, self.mode)
             self.row.update(candidate_samples_ms=samples, candidate_warmups=warmups)
             if "base_latency_ms" in self.row:

@@ -3,7 +3,6 @@
 """No-Graph decode timing with a full output/cache reset before each call."""
 
 import math
-import re
 import statistics
 import time
 from pathlib import Path
@@ -15,6 +14,11 @@ import flaggems_vllm as gems
 from baseline import fused_kimi_k3_mla_decode_q_concat_kv_cache_insert as workload
 from benchmark import conftest as report
 from benchmark import consts
+from benchmark._reset_baseline import (
+    COLLECTOR_PROTOCOL,
+    matches_chip,
+    valid_measurement,
+)
 from benchmark.base import Benchmark
 from benchmark.consts import BenchMode
 from flaggems_vllm.runtime import torch_device_fn
@@ -131,20 +135,6 @@ def _positive(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _matches_chip(model, observed):
-    if not isinstance(model, str) or not isinstance(observed, str):
-        return False
-    model = model.strip().lower().removeprefix("nvidia ")
-    observed = observed.strip().lower().removeprefix("nvidia ")
-    # The common match accepts vendor prefixes and capacity suffixes. Require
-    # model boundaries as well, e.g. H20 must not match H200.
-    return (
-        consts._chip_matches(model, observed)
-        and re.search(rf"(?<![a-z0-9]){re.escape(model)}(?![a-z0-9])", observed)
-        is not None
-    )
-
-
 class DecodeBenchmark(Benchmark):
     DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
     DEFAULT_DTYPES = workload.DTYPES
@@ -234,20 +224,15 @@ class DecodeBenchmark(Benchmark):
         if record.get("status") == "unsupported":
             return f"offline native: {record.get('reason', 'unsupported')}"
         protocol = record.get("timing_protocol")
-        if record.get("native_status") != "PASS":
-            return "offline native lacks per-row numerical qualification"
+        if not valid_measurement(entry, self.op_name, record):
+            return "invalid offline native measurement"
         if isinstance(protocol, dict):
             comparable = all(
                 protocol.get(k) == self.protocol[k]
                 for k in ("graph", "timer", "reset", "unit", "reduction")
             )
         else:
-            # An ordinary collector's 5/25 measurements can be paired with
-            # a qualification from the corresponding native build and row.
-            comparable = (
-                protocol
-                == "no-graph-device-event-reset-outside-5warmup-25sample-median"
-            )
+            comparable = protocol == COLLECTOR_PROTOCOL
         if not comparable:
             return "offline timing protocol mismatch"
         latency = record.get("latency_ms")
@@ -268,8 +253,8 @@ class DecodeBenchmark(Benchmark):
 
         scaling = self.offline.get("_scaling_factors") or {}
         reference = scaling.get("reference_chip")
-        if not _matches_chip(reference, source) or (
-            qualified and not _matches_chip(reference, qualified)
+        if not matches_chip(reference, source) or (
+            qualified and not matches_chip(reference, qualified)
         ):
             return "scaling reference does not match the measured source chip"
         unit = record.get("bottle_neck_unit")
@@ -284,7 +269,7 @@ class DecodeBenchmark(Benchmark):
             for chip in scaling.get("chips", [])
             if isinstance(chip, dict)
             and chip.get("vendor") == gems.vendor_name
-            and _matches_chip(chip.get("chip"), target_name)
+            and matches_chip(chip.get("chip"), target_name)
         ]
         if len(targets) != 1:
             return "no unique scaling entry for the measured target chip"
@@ -298,7 +283,7 @@ class DecodeBenchmark(Benchmark):
             unit == "mem"
             and gems.vendor_name == "metax"
             and target["chip"] == "C550"
-            and not _matches_chip("H800", source)
+            and not matches_chip("H800", source)
         ):
             # The shared lookup overrides C550 bandwidth with a calibration
             # against H800-class H100. Use only the supplied same-reference data.
@@ -396,11 +381,12 @@ class DecodeBenchmark(Benchmark):
             )
             return latency
         latency, samples, warmups = _measure(op, args, self.initial)
-        try:
-            self.record["offline_reason"] = self._compare_offline(latency)
-        except (AttributeError, TypeError, ValueError) as exc:
-            # Malformed optional JSON metadata is a per-row offline miss.
-            self.record["offline_reason"] = f"invalid offline metadata: {exc}"
+        if self.record["native_status"] != "PASS":
+            try:
+                self.record["offline_reason"] = self._compare_offline(latency)
+            except (AttributeError, TypeError, ValueError) as exc:
+                # Malformed optional JSON metadata is a per-row offline miss.
+                self.record["offline_reason"] = f"invalid offline metadata: {exc}"
 
         self.record.update(candidate_samples_ms=samples, candidate_warmups=warmups)
         return latency

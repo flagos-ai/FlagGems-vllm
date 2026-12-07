@@ -3,7 +3,6 @@
 """No-Graph timing of one public fp8_ds_mla call with two restored outputs."""
 
 import math
-import re
 import statistics
 import time
 from pathlib import Path
@@ -15,6 +14,11 @@ import flaggems_vllm as gems
 from baseline import fused_kimi_k3_mla_decode_q_concat_ds_mla_insert as workload
 from benchmark import conftest as report
 from benchmark import consts
+from benchmark._reset_baseline import (
+    COLLECTOR_PROTOCOL,
+    matches_chip,
+    valid_measurement,
+)
 from benchmark.base import Benchmark
 from flaggems_vllm.runtime import torch_device_fn
 from tests.test_fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
@@ -117,17 +121,6 @@ def _native_slot(*args):
 
 def _positive(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
-
-
-def _matches_chip(model, observed):
-    if not isinstance(model, str) or not isinstance(observed, str):
-        return False
-    model = model.lower().removeprefix("nvidia ").strip()
-    return (
-        bool(model)
-        and re.search(rf"(?<![a-z0-9]){re.escape(model)}(?![a-z0-9])", observed.lower())
-        is not None
-    )
 
 
 class DecodeBenchmark(Benchmark):
@@ -240,12 +233,7 @@ class DecodeBenchmark(Benchmark):
                 "offline_reason": None,
                 "timing_protocol": self.protocol,
             }
-            try:
-                offline, reason = self._qualified_offline(args)
-            except (AttributeError, TypeError, ValueError) as exc:
-                offline, reason = None, f"invalid offline metadata: {exc}"
-            report.Config.base_data = offline
-            self.record["offline_reason"] = reason
+            report.Config.base_data = None
             self.records[config["case"]] = self.record
             yield (*args, kwargs)
 
@@ -284,6 +272,13 @@ class DecodeBenchmark(Benchmark):
                 native_status="PASS", native_samples_ms=samples, native_warmups=warmups
             )
             return latency
+        if self.record["native_status"] != "PASS":
+            try:
+                report.Config.base_data, self.record["offline_reason"] = (
+                    self._qualified_offline(args)
+                )
+            except (AttributeError, TypeError, ValueError) as exc:
+                self.record["offline_reason"] = f"invalid offline metadata: {exc}"
         latency, samples, warmups = _measure(op, args, self.saved)
         self.record.update(candidate_samples_ms=samples, candidate_warmups=warmups)
         return latency
@@ -300,11 +295,10 @@ class DecodeBenchmark(Benchmark):
             .get(config["case"], {})
             .get(str(self.dtype), {})
         )
-        if row.get("config") != config or row.get("native_status") != "PASS":
-            return (
-                None,
-                "no numerically qualified offline record for this exact configuration",
-            )
+        if row.get("config") != config or not valid_measurement(
+            self.offline.get(self.op_name, {}), self.op_name, row
+        ):
+            return None, "no matching offline measurement for this configuration"
         protocol = row.get("timing_protocol")
         if isinstance(protocol, dict):
             valid_timer = all(
@@ -312,10 +306,7 @@ class DecodeBenchmark(Benchmark):
                 for k in ("graph", "timer", "reset", "unit", "reduction")
             )
         else:
-            valid_timer = (
-                protocol
-                == "no-graph-device-event-reset-outside-5warmup-25sample-median"
-            )
+            valid_timer = protocol == COLLECTOR_PROTOCOL
         if not valid_timer or not _positive(row.get("latency_ms")):
             return None, "invalid offline latency or timing protocol"
         qualified = self.offline.get("_qualification", {}).get("chip")
@@ -333,8 +324,8 @@ class DecodeBenchmark(Benchmark):
         )
         scaling = self.offline.get("_scaling_factors", {})
         reference = scaling.get("reference_chip")
-        if not _matches_chip(reference, source) or (
-            qualified and not _matches_chip(reference, qualified)
+        if not matches_chip(reference, source) or (
+            qualified and not matches_chip(reference, qualified)
         ):
             return None, "scaling reference does not match the measured source chip"
         try:
@@ -345,7 +336,7 @@ class DecodeBenchmark(Benchmark):
             c
             for c in scaling.get("chips", [])
             if c.get("vendor") == gems.vendor_name
-            and _matches_chip(c.get("chip"), target)
+            and matches_chip(c.get("chip"), target)
         ]
         if len(chips) != 1:
             return None, "no unique scaling entry for the measured target chip"
@@ -356,7 +347,7 @@ class DecodeBenchmark(Benchmark):
             unit == "mem"
             and gems.vendor_name == "metax"
             and chips[0]["chip"] == "C550"
-            and not _matches_chip("H800", source)
+            and not matches_chip("H800", source)
         ):
             # The common lookup calibrates C550 bandwidth against H800.
             return None, "C550 bandwidth calibration requires an H800 source"

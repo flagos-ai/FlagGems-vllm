@@ -14,6 +14,11 @@ import flaggems_vllm as gems
 from baseline import fused_kimi_k3_mla_key_concat_kv_cache_insert as workload
 from benchmark import conftest as report
 from benchmark import consts
+from benchmark._reset_baseline import (
+    COLLECTOR_PROTOCOL,
+    matches_chip,
+    valid_measurement,
+)
 from benchmark.base import Benchmark
 from benchmark.consts import BenchMode
 from flaggems_vllm.runtime import torch_device_fn
@@ -165,14 +170,8 @@ class PrefillBenchmark(Benchmark):
         row = self.offline_entry.get("shapes", {}).get(case, {}).get(str(dtype))
         if not isinstance(row, dict) or row.get("config") != config:
             return "no offline record for this exact configuration and dtype"
-        if (
-            row.get("native_status") != "PASS"
-            or row.get("native_accuracy", "PASS") != "PASS"
-            or row.get("status") in ("unsupported", "FAIL")
-        ):
-            return (
-                row.get("reason") or "offline row lacks successful native qualification"
-            )
+        if not valid_measurement(self.offline_entry, self.op_name, row):
+            return row.get("reason") or "invalid offline native measurement"
         protocol = row.get("timing_protocol")
         if isinstance(protocol, dict):
             # The command-line budgets may differ across runs. The timer,
@@ -183,10 +182,7 @@ class PrefillBenchmark(Benchmark):
                 if k not in ("warmup_budget_ms", "sample_budget_ms")
             )
         else:
-            compatible = (
-                protocol
-                == "no-graph-device-event-reset-outside-5warmup-25sample-median"
-            )
+            compatible = protocol == COLLECTOR_PROTOCOL
         if not compatible:
             return "offline timing protocol is missing or incompatible"
         latency = row.get("latency_ms")
@@ -202,14 +198,14 @@ class PrefillBenchmark(Benchmark):
         sf = data.get("_scaling_factors") or {}
         reference = sf.get("reference_chip")
         unit = row.get("bottle_neck_unit")
-        if qualified and not consts._chip_matches(qualified + " ", source + " "):
+        if qualified and not matches_chip(qualified, source):
             return "offline device and qualification identify different chips"
         self.row.update(
             base_latency_ms=latency, base_reference_chip=source, base_bottleneck=unit
         )
         # The shared lookup may fall back to a raw ratio or to a vendor's sole
         # chip. Only expose scored rows with a compatible source and resource.
-        if not reference or not consts._chip_matches(reference + " ", source + " "):
+        if not reference or not matches_chip(reference, source):
             return "scaling reference does not match the measured source chip"
         if unit != "mem" and not (unit == "cuda" and self.binding["rope"]):
             return "no compatible memory or FP32 vector bottleneck"
@@ -222,7 +218,7 @@ class PrefillBenchmark(Benchmark):
             for c in sf.get("chips", [])
             if c.get("vendor") == gems.vendor_name
             and c.get("chip")
-            and consts._chip_matches(c["chip"] + " ", device + " ")
+            and matches_chip(c["chip"], device)
         ]
         if len(targets) != 1:
             return "no unique scaling entry for measured target chip"
@@ -235,7 +231,7 @@ class PrefillBenchmark(Benchmark):
             return "shared bandwidth calibration references H800"
         resource = (gems.vendor_name, unit, self.scaling_dtype)
         factor = consts.lookup_scaling_factor(data, *resource)
-        selected = {"_scaling_factors": {"chips": targets}}
+        selected = {"_scaling_factors": {**sf, "chips": targets}}
         if not _positive(factor) or factor != consts.lookup_scaling_factor(
             selected, *resource
         ):
@@ -269,10 +265,7 @@ class PrefillBenchmark(Benchmark):
                 ),
                 timing_protocol=self.protocol,
             )
-            try:
-                self.row["offline_reason"] = self._select_offline(config, dtype)
-            except (AttributeError, TypeError, ValueError) as exc:
-                self.row["offline_reason"] = f"invalid offline metadata: {exc}"
+            self.row["offline_reason"] = None
             self.rows[self.base_variant] = self.row
             yield (*args, kwargs)
 
@@ -284,6 +277,13 @@ class PrefillBenchmark(Benchmark):
 
     def get_latency(self, op, *args, **kwargs):
         if op is not self.torch_op:
+            if self.row["native_status"] != "PASS":
+                try:
+                    self.row["offline_reason"] = self._select_offline(
+                        self.row["config"], self.base_variant[1]
+                    )
+                except (AttributeError, TypeError, ValueError) as exc:
+                    self.row["offline_reason"] = f"invalid offline metadata: {exc}"
             latency, samples, warmups = _measure(op, args, self.snapshots)
             self.row.update(candidate_samples_ms=samples, candidate_warmups=warmups)
             if "base_latency_ms" in self.row:

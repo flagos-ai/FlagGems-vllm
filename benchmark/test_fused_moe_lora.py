@@ -16,13 +16,17 @@ import torch.distributed as dist
 import flaggems_vllm as gems
 from baseline import fused_moe_lora as workload
 from benchmark import conftest as report
+from benchmark._reset_baseline import (
+    COLLECTOR_PROTOCOL,
+    matches_chip,
+    valid_measurement,
+)
 from benchmark.base import Benchmark
 from benchmark.consts import BenchLevel, BenchMode, lookup_scaling_factor
 from flaggems_vllm.runtime import torch_device_fn
 from tests import test_fused_moe_lora as accuracy
 
 _NATIVE_SLOT = object()
-_COLLECTOR_PROTOCOL = "no-graph-device-event-reset-outside-5warmup-25sample-median"
 
 
 def _rank_error(error, world):
@@ -125,7 +129,7 @@ class FusedMoELoRABenchmark(Benchmark):
             "--warmup",
             "--iter",
         }
-        self.protocol = _COLLECTOR_PROTOCOL
+        self.protocol = COLLECTOR_PROTOCOL
         if self.budget:
             warm = f"{report.Config.warm_up}ms" if "--warmup" in self.budget else "5"
             rep = f"{report.Config.repetition}ms" if "--iter" in self.budget else "25"
@@ -157,7 +161,7 @@ class FusedMoELoRABenchmark(Benchmark):
             raise ValueError(
                 "fused_moe_lora requires --mode kernel for no-Graph events"
             )
-        self.offline = (cfg.base_data or {}).get(self.op_name, {}).get("shapes", {})
+        self.offline = (cfg.base_data or {}).get(self.op_name, {})
         self.lookup_entry = {"shapes": {}}
         data = cfg.base_data
         if cfg.user_desired_metrics == ["latency"]:
@@ -198,7 +202,7 @@ class FusedMoELoRABenchmark(Benchmark):
                 "graph": False,
                 "unit": "ms",
             }
-            self._select_offline(args[0])
+            self.lookup_entry["shapes"] = {}
             if "latency_base" not in self.to_bench_metrics:
                 self.detail["native"]["reason"] = "native timing disabled by --metrics"
             self.candidate_output = None
@@ -219,13 +223,12 @@ class FusedMoELoRABenchmark(Benchmark):
         report.update_result(self.op_name, note)
 
     def _select_offline(self, output):
-        self.lookup_entry["shapes"] = {}
         if report.Config.base_data is None:
             self.detail["offline_reason"] = "no offline NVIDIA comparison requested"
             return
         key = str(self.detail["shape_key"])
         dtype = str(output.dtype)
-        row = self.offline.get(key, {}).get(dtype)
+        row = self.offline.get("shapes", {}).get(key, {}).get(dtype)
         if not row:
             self.detail["offline_reason"] = "no exact workload key and dtype"
             return
@@ -240,27 +243,30 @@ class FusedMoELoRABenchmark(Benchmark):
         ):
             self.detail["offline_reason"] = "invalid offline timing or configuration"
             return
-        # The shared collector can time a native call without qualifying its
-        # output. A timed offset/high-rank row alone cannot establish parity.
-        if row.get("accuracy", row.get("status")) not in ("PASS", "pass"):
-            self.detail["offline_reason"] = "offline native accuracy unverified"
+        if not valid_measurement(
+            self.offline,
+            self.op_name,
+            row,
+            required=("accuracy",) if "accuracy" in row else ("status",),
+        ):
+            self.detail["offline_reason"] = "invalid offline native measurement"
             return
         data = report.Config.base_data
         factors = data.get("_scaling_factors", {})
         source = data.get("_environment", {}).get("hardware", {}).get("gpu", {})
         reference = factors.get("reference_chip")
         actual = torch_device_fn.get_device_name(output.device)
-        if not reference or reference.lower() not in (source.get("name") or "").lower():
+        if not reference or not matches_chip(reference, source.get("name")):
             self.detail["offline_reason"] = (
                 "reference chip identity is missing or mismatched"
             )
             return
         self.scaling_dtype = None
-        if reference.lower() not in actual.lower():
+        if not matches_chip(reference, actual):
             if not any(
                 chip.get("vendor") == gems.vendor_name
                 and chip.get("chip")
-                and chip["chip"].lower() in actual.lower()
+                and matches_chip(chip["chip"], actual)
                 for chip in factors.get("chips", ())
             ):
                 self.detail["offline_reason"] = (
@@ -268,7 +274,7 @@ class FusedMoELoRABenchmark(Benchmark):
                 )
                 return
             resource = row.get("bottle_neck_unit")
-            compute = row.get("compute_dtype") if resource != "mem" else None
+            compute = row.get("compute_dtype", dtype) if resource != "mem" else None
             if resource != "mem" and compute not in (
                 "torch.float16",
                 "torch.bfloat16",
@@ -312,6 +318,12 @@ class FusedMoELoRABenchmark(Benchmark):
     def get_latency(self, op, *args, **kwargs):
         native = op is _NATIVE_SLOT
         status = self.detail["native" if native else "candidate"]
+        if (
+            not native
+            and self.detail["native"]["timing"] != "PASS"
+            and "speedup" in self.to_bench_metrics
+        ):
+            self._select_offline(args[0])
         if native:
             reason = None
             try:
