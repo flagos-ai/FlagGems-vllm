@@ -18,6 +18,9 @@ import flag_gems
 from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
 )
+from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_packed_decode import (
+    fused_recurrent_kda_packed_decode,
+)
 from flaggems_vllm.runtime.backend._thead.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
@@ -34,12 +37,22 @@ from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_r
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_mla_kv_concat import (
+    fused_mla_kv_concat,
+)
 from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
     fused_experts_impl,
     inplace_fused_experts,
     outplace_fused_experts,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._thead.ops.fused_q import fused_q
+from flaggems_vllm.runtime.backend._thead.ops.fused_qk_norm_rope import (
+    fused_qk_norm_rope,
+)
+from flaggems_vllm.runtime.backend._thead.ops.fused_qk_rmsnorm_rope_gate import (
+    fused_qk_rmsnorm_rope_gate,
+)
 from flaggems_vllm.runtime.backend._thead.ops.gdn_w8a16_int8 import (
     chunk_gated_delta_rule_w8a16_int8,
     gdn_w8a16_int8,
@@ -82,9 +95,14 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "flash_mla_with_kvcache",
     "fused_experts_impl",
+    "fused_mla_kv_concat",
+    "fused_norm_rope",
     "fused_q",
     "fused_q_kv_rmsnorm",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_kda_fwd",
+    "fused_recurrent_kda_packed_decode",
     "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16_int8",
     "gemma_rms_norm",

@@ -29,7 +29,9 @@ try:
     chunk_kda = import_module(
         f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
     ).chunk_kda
-except ModuleNotFoundError:
+except (ModuleNotFoundError, AttributeError):
+    # A vendor package may implement only part of the FLA surface (MetaX ships
+    # the fused-gate entry alone), so fall back to the portable ops binding.
     from flaggems_vllm.ops.FLA import chunk_kda
 
 VENDOR = flaggems_vllm.vendor_name

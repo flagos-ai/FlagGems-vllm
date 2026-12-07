@@ -122,15 +122,12 @@ exclude-dependencies = [
     "nvidia-cuda-runtime", "nvidia-cuda-tileiras", "nvidia-cudnn-frontend",
     "nvidia-cutlass-dsl", "nvidia-cutlass-dsl-libs-base", "nvidia-cutlass-dsl-libs-cu13",
     "quack-kernels", "tilelang", "tokenspeed-mla", "tokenspeed-triton",
+    # Keep each vendor image's own apache-tvm-ffi build.
+    "apache-tvm-ffi",
     # Transitive pins of the plugin wheels: letting them resolve downgrades the
     # base image, including the "+flagos" rebuilds only the vendor images ship.
     "torch_musa", "deep_ep",
     "flash_attn_3", "flash_mla", "deep-gemm", "sageattention",
-]
-# vllm_sail pins apache-tvm-ffi==0.1.9, while xgrammar 0.2.8+flagos
-# needs the extra_lib_paths argument added in apache-tvm-ffi 0.1.11.
-override-dependencies = [
-    "apache-tvm-ffi>=0.1.11,<0.2",
 ]
 
 no-build-isolation-package = ["vllm-musa"]
