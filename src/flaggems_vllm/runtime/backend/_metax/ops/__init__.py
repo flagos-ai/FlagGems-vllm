@@ -135,3 +135,36 @@ __all__ = [
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]
+
+# Former `fused` package exports, now living directly under the vendor package.
+from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_inv_rope_fp8_quant import (  # noqa: E402
+    fused_inv_rope_fp8_quant,
+)
+from flaggems_vllm.runtime.backend._metax.ops.gdn_chunk import (  # noqa: E402
+    chunk_gated_delta_rule_fwd,
+)
+from flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_decode import (  # noqa: E402
+    top_k_per_row_decode,
+)
+from flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_prefill import (  # noqa: E402
+    top_k_per_row_prefill,
+)
+
+__all__ += [
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "fused_inv_rope_fp8_quant",
+    "chunk_gated_delta_rule_fwd",
+    "top_k_per_row_decode",
+    "top_k_per_row_prefill",
+]
