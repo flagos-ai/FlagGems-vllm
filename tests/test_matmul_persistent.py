@@ -114,9 +114,9 @@ def assert_case(a, b, out=None):
     if torch.isfinite(reference).all():
         ratio = rms_ratio(reference, actual)
         limit = TORCH_REF_RATIO[actual.dtype]
-        assert ratio < limit, (
-            f"torch reference mismatch: rms ratio {ratio:.3e} (limit {limit})"
-        )
+        assert (
+            ratio < limit
+        ), f"torch reference mismatch: rms ratio {ratio:.3e} (limit {limit})"
     return actual
 
 
@@ -139,8 +139,7 @@ def test_public_contract(gpu):
     allowed = {
         (src_root / "ops/matmul_persistent.py").resolve(),
         (
-            src_root
-            / f"runtime/backend/_{gems.vendor_name}/ops/matmul_persistent.py"
+            src_root / f"runtime/backend/_{gems.vendor_name}/ops/matmul_persistent.py"
         ).resolve(),
     }
     resolved = Path(inspect.getfile(gems.matmul_persistent)).resolve()

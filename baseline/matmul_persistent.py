@@ -1653,9 +1653,7 @@ def matmul_persistent(
             # The wide tile does not fit in 64 KiB of shared memory, so
             # small-shared-memory devices take the narrow N block for every N.
             "BLOCK_SIZE_N": (
-                _fp32_block_size_n
-                if (N == 1 or _SMALL_SHARED_MEMORY)
-                else 128
+                _fp32_block_size_n if (N == 1 or _SMALL_SHARED_MEMORY) else 128
             ),
             "BLOCK_SIZE_K": 32,
             "GROUP_SIZE_M": 8,
