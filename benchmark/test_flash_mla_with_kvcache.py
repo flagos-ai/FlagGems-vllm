@@ -21,17 +21,18 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.testing.flash_mla import (
+    generate_model1_fp8_kv_cache,
+    generate_v32_fp8_kv_cache,
+    native_api,
+    prepare_native,
+)
 
-from . import base
+from . import base, consts
+from .conftest import Config
 
 try:
-    from vllm.plugins import load_general_plugins
-
-    # Bind the platform's native provider before importing the vLLM wrapper.
-    load_general_plugins()
-    from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
-    from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
-
+    native_api()
     HAS_CUDA_FLASHMLA = True
 except ImportError:
     HAS_CUDA_FLASHMLA = False
@@ -42,8 +43,6 @@ from flaggems_vllm.ops.flash_mla_with_kvcache import (
 
 # Match the functional tests and the public backend dispatch.
 triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
-
-FP8_MAX = 448.0
 
 
 @dataclasses.dataclass
@@ -79,102 +78,10 @@ def _init_seed(seed):
     torch.manual_seed(seed)
 
 
-def generate_v32_fp8_kv_cache(
-    num_pages, page_block_size, h_kv=1, d_nope=512, d_rope=64, device="cuda"
-):
-    """Generate V32 FP8 KV cache data (656 bytes per token)."""
-    total_tokens = num_pages * page_block_size
-
-    nope_data = (
-        torch.randn(total_tokens, h_kv, d_nope, dtype=torch.bfloat16, device=device)
-        * 0.1
-    )
-    nope_flat = nope_data.reshape(-1, d_nope)
-    groups = nope_flat.reshape(-1, 4, 128)
-    scales = groups.float().abs().amax(dim=-1) / FP8_MAX
-    scales = scales.clamp(min=1e-12)
-    quantized = (groups.float() / scales[:, :, None]).clamp(-FP8_MAX, FP8_MAX)
-    fp8_data = quantized.reshape(-1, d_nope).to(torch.float8_e4m3fn)
-
-    rope_data = (
-        torch.randn(total_tokens, h_kv, d_rope, dtype=torch.bfloat16, device=device)
-        * 0.1
-    )
-
-    kv_cache = torch.zeros(
-        num_pages, page_block_size, h_kv, 656, dtype=torch.uint8, device=device
-    )
-    kv_cache[:, :, :, :512] = fp8_data.view(torch.uint8).reshape(
-        num_pages, page_block_size, h_kv, 512
-    )
-    kv_cache[:, :, :, 512:528] = (
-        scales.reshape(num_pages, page_block_size, h_kv, 4)
-        .to(torch.float32)
-        .view(torch.uint8)
-        .reshape(num_pages, page_block_size, h_kv, 16)
-    )
-    kv_cache[:, :, :, 528:656] = (
-        rope_data.reshape(num_pages, page_block_size, h_kv, d_rope)
-        .view(torch.uint8)
-        .reshape(num_pages, page_block_size, h_kv, 128)
-    )
-    return kv_cache
-
-
-def generate_model1_fp8_kv_cache(
-    num_pages, page_block_size, h_kv=1, d_nope=448, d_rope=64, device="cuda"
-):
-    """Generate MODEL1 page-oriented KV cache data (584 bytes per token)."""
-    assert h_kv == 1, "FlashMLA sparse decode currently supports h_kv == 1"
-    total_tokens = num_pages * page_block_size
-    token_data_bytes = d_nope + d_rope * 2
-    scale_bytes = 8
-
-    nope_data = (
-        torch.randn(total_tokens, d_nope, dtype=torch.bfloat16, device=device) * 0.1
-    )
-    groups = nope_data.reshape(total_tokens, 7, 64).float()
-    block_max = torch.clamp(groups.abs().amax(dim=-1), min=1e-4)
-    exponent = torch.ceil(torch.log2(block_max / FP8_MAX))
-    scales = torch.exp2(exponent)
-    fp8_data = (
-        torch.clamp(groups / scales[:, :, None], -FP8_MAX, FP8_MAX)
-        .reshape(total_tokens, d_nope)
-        .to(torch.float8_e4m3fn)
-    )
-    rope_data = (
-        torch.randn(total_tokens, d_rope, dtype=torch.bfloat16, device=device) * 0.1
-    )
-
-    data_bytes = torch.empty(
-        total_tokens, token_data_bytes, dtype=torch.uint8, device=device
-    )
-    data_bytes[:, :d_nope] = fp8_data.view(torch.uint8).reshape(total_tokens, d_nope)
-    data_bytes[:, d_nope:] = rope_data.view(torch.uint8).reshape(total_tokens, 128)
-
-    encoded_scales = torch.zeros(
-        total_tokens, scale_bytes, dtype=torch.uint8, device=device
-    )
-    encoded_scales[:, :7] = torch.clamp(exponent + 127.0, 0, 255).to(torch.uint8)
-
-    kv_cache = torch.zeros(
-        num_pages, page_block_size, h_kv, 584, dtype=torch.uint8, device=device
-    )
-    page_flat = kv_cache.view(num_pages, -1)
-    page_flat[:, : page_block_size * token_data_bytes] = data_bytes.reshape(
-        num_pages, page_block_size * token_data_bytes
-    )
-    page_flat[:, page_block_size * token_data_bytes :] = encoded_scales.reshape(
-        num_pages, page_block_size * scale_bytes
-    )
-    return kv_cache
-
-
 def _cuda_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    meta, _ = cuda_get_mla_metadata()
-    return cuda_flash_mla(
-        q, k_cache, block_table, cache_seqlens, head_dim_v, meta, **kwargs
-    )
+    return prepare_native(
+        q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
+    )()
 
 
 def _triton_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
@@ -193,6 +100,16 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
         )
         self.set_gems(_triton_wrapper)
 
+    def get_latency(self, op, *args, **kwargs):
+        if op is _cuda_wrapper:
+            prepared = prepare_native(*args, **kwargs)
+        elif op is _triton_wrapper:
+            meta, _ = triton_get_mla_metadata()
+            prepared = lambda: triton_flash_mla(*args, meta, **kwargs)
+        else:
+            return super().get_latency(op, *args, **kwargs)
+        return super().get_latency(lambda *a, **kw: prepared(), *args, **kwargs)
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = []
 
@@ -203,6 +120,23 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
 
     @staticmethod
     def get_performance_test_params():
+        if (
+            flaggems_vllm.vendor_name in ("mthreads", "metax", "hygon")
+            and Config.bench_level == consts.BenchLevel.CORE
+        ):
+            # FlagOSTune f24bc0f3: 20 V32 shapes tie at 11,232 calls each;
+            # select the first ten by batch size. Comprehensive retains both layouts.
+            return [
+                TestParam(
+                    batch=batch,
+                    topk=2048,
+                    h_q=64,
+                    num_pages=512,
+                    have_attn_sink=True,
+                    use_out=True,
+                )
+                for batch in (1, 2, 4, 8, 12, 16, 24, 32, 40, 48)
+            ]
         cases = (
             # V32 sparse FP8 decode (d_qk=576, 656-byte cache): GLM-5.2 decodes
             # with 64 heads, topk 2048 and 64-token pages, over a batch sweep

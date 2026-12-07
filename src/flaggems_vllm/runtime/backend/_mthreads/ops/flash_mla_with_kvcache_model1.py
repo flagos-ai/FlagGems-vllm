@@ -26,6 +26,8 @@ import triton.experimental.tle.language as tle
 import triton.language as tl
 from triton.language import core as tl_core
 
+from flaggems_vllm.ops.flash_mla_with_kvcache_common import model1_inputs_supported
+
 # ============================================================================
 # Format constants and execution parameters
 # MODEL1 format constants and measured MUSA execution parameters.
@@ -1542,23 +1544,7 @@ def flash_mla_model1(
 # Gate on PH1 and the shapes this pipeline is built for, then dispatch.
 # ============================================================================
 
-PAGE_TOKEN_BYTES = 584
 MTHREADS_CAPABILITY = (3, 1)
-
-
-def _cache_is_supported(cache):
-    """Packed MODEL1 pages, 16B-aligned as the gathers require."""
-    if cache.dtype not in (torch.uint8, torch.int8, torch.float8_e4m3fn):
-        return False
-    if cache.shape[-1] != PAGE_TOKEN_BYTES or cache.ndim != 4 or cache.shape[2] != 1:
-        return False
-    page = cache.shape[1]
-    if page <= 0 or page & (page - 1):
-        return False
-    u8 = cache.view(torch.uint8)
-    return (
-        u8.stride(-1) == 1 and u8.stride(0) % 16 == 0 and u8.storage_offset() % 16 == 0
-    )
 
 
 def can_use(
@@ -1572,41 +1558,24 @@ def can_use(
     topk_length=None,
     extra_topk_length=None,
 ):
-    """Whether this pipeline can serve the call; callers fall back if not."""
     try:
         capability = torch.musa.get_device_capability(q.device.index or 0)
     except Exception:
         return False
     if tuple(capability) != MTHREADS_CAPABILITY:
         return False
-    if q.dtype != torch.bfloat16 or q.ndim != 4:
-        return False
-    # Addressing assumes one query token per request, and the SQMMA tile plus
-    # the shared-memory budget assume the full 64-head block.
-    if q.shape[1] != 1 or q.shape[2] != VALIDATED_HEADS or q.shape[3] != HEAD_DIM.value:
-        return False
-    if topk_length is None or not q.is_contiguous() or not indices.is_contiguous():
-        return False
-    if indices.shape[-1] % TOKEN_TILE.value != 0:
-        return False
-    if out is not None and (
-        out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous()
-    ):
-        return False
-    if lse is not None and (lse.dtype != torch.float32 or not lse.is_contiguous()):
-        return False
-    if not _cache_is_supported(kv):
-        return False
-    if extra_kv is not None:
-        if extra_topk_length is None or not _cache_is_supported(extra_kv):
-            return False
-        if (
-            extra_indices is None
-            or not extra_indices.is_contiguous()
-            or extra_indices.shape[-1] % TOKEN_TILE.value != 0
-        ):
-            return False
-    return True
+    return model1_inputs_supported(
+        q,
+        kv,
+        indices,
+        out,
+        lse,
+        extra_kv,
+        extra_indices,
+        topk_length,
+        extra_topk_length,
+        alignment=16,
+    )
 
 
 def sparse_decode(

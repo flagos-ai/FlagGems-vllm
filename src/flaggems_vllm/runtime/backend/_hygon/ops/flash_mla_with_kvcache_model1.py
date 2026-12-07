@@ -36,6 +36,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
+    combine,
+    model1_inputs_supported,
+    schedule_model1,
+    sink_factor,
+)
+
 HEADS = tl.constexpr(64)
 HEAD_DIM = tl.constexpr(512)
 NOPE_DIM = tl.constexpr(448)
@@ -63,87 +70,6 @@ ATTENTION_STAGES = 1
 # once; a sweep over 1..64 puts the best at 4.
 COMBINE_HEADS = 4
 COMBINE_WARPS = 4
-
-
-@triton.jit
-def _request_tiles(
-    lengths, extra_lengths, b, HAS_EXTRA: tl.constexpr, BLOCK_N: tl.constexpr
-):
-    """Tiles of request b: its main tiles (at least one), then its extra tiles."""
-    tiles = (tl.maximum(tl.load(lengths + b), 1) + BLOCK_N - 1) // BLOCK_N
-    if HAS_EXTRA:
-        tiles += (tl.maximum(tl.load(extra_lengths + b), 0) + BLOCK_N - 1) // BLOCK_N
-    return tiles
-
-
-@triton.jit
-def _schedule(
-    lengths,
-    extra_lengths,
-    metadata,
-    split_prefix,
-    batch,
-    PARTS: tl.constexpr,
-    HAS_EXTRA: tl.constexpr,
-    OVERHEAD: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """One program fills the partitions greedily: each request costs its tiles
-    plus OVERHEAD, and each partition takes up to an even share of the total.
-    Per partition it records the first request, its first tile, the last
-    request, its end tile (exclusive), and which split of the first request
-    the partition holds; split_prefix numbers every request's splits."""
-    total = 0
-    for b in range(batch):
-        total += (
-            _request_tiles(lengths, extra_lengths, b, HAS_EXTRA, BLOCK_N) + OVERHEAD
-        )
-    payload = (total + PARTS - 1) // PARTS + OVERHEAD
-    tl.store(split_prefix, 0)
-    now_idx = 0
-    now_block = 0
-    now_split = 0
-    splits = 0
-    for part in range(PARTS):
-        base = metadata + part * 8
-        tl.store(base, now_idx)
-        tl.store(base + 1, now_block)
-        tl.store(base + 4, now_split)
-        remain = payload
-        going = now_idx < batch
-        while going:
-            rest = (
-                _request_tiles(lengths, extra_lengths, now_idx, HAS_EXTRA, BLOCK_N)
-                - now_block
-            )
-            if remain >= rest + OVERHEAD:
-                splits += now_split + 1
-                tl.store(split_prefix + now_idx + 1, splits)
-                remain -= rest + OVERHEAD
-                now_idx += 1
-                now_block = 0
-                now_split = 0
-                going = now_idx < batch
-            else:
-                if remain > OVERHEAD:
-                    now_block += remain - OVERHEAD
-                    now_split += 1
-                going = False
-        if now_block > 0:
-            tl.store(base + 2, now_idx)
-            tl.store(base + 3, now_block)
-        else:
-            tl.store(base + 2, now_idx - 1)
-            tl.store(
-                base + 3,
-                _request_tiles(
-                    lengths,
-                    extra_lengths,
-                    tl.maximum(now_idx - 1, 0),
-                    HAS_EXTRA,
-                    BLOCK_N,
-                ),
-            )
 
 
 @triton.jit
@@ -238,15 +164,6 @@ def _dequant(raw, rope, scales, BLOCK_N: tl.constexpr):
         tl.broadcast_to(rope[:, None, :], (BLOCK_N, 8, 64)), (BLOCK_N, HEAD_DIM)
     )
     return tl.where(d[None, :] < NOPE_DIM, value, rope)
-
-
-@triton.jit
-def _sink_factor(sink, h, lse):
-    """exp(lse) / (exp(lse) + exp(sink)), including sink = +-inf and lse = +inf."""
-    sink_value = tl.load(sink + h)
-    return tl.where(
-        sink_value == float("inf"), 0.0, 1.0 / (1.0 + tl.exp(sink_value - lse))
-    )
 
 
 @triton.jit
@@ -367,7 +284,7 @@ def _attention(
             # [HEAD_DIM, HEADS] tile. It only applies when this partition owns
             # the whole request; otherwise _combine applies it after merging.
             factor = tl.where(
-                whole_request, factor * _sink_factor(sink, h, natural), factor
+                whole_request, factor * sink_factor(sink, h, natural), factor
             )
         # Transposed indices write acc_t out without transposing it back.
         result_t = acc_t * factor[None, :]
@@ -379,51 +296,6 @@ def _attention(
             split = tl.load(split_prefix + b) + tl.where(b == first, first_split, 0)
             tl.store(partial + split * HEADS * HEAD_DIM + columns, result_t)
             tl.store(partial_lse + split * HEADS + h, log2_sum)
-
-
-@triton.jit
-def _combine(
-    partial,
-    partial_lse,
-    split_prefix,
-    sink,
-    out,
-    lse,
-    HAS_SINK: tl.constexpr,
-    GROUP: tl.constexpr,
-):
-    """Merge a request's splits (GROUP heads per program), then apply the sink."""
-    b = tl.program_id(0)
-    first = tl.load(split_prefix + b)
-    end = tl.load(split_prefix + b + 1)
-    if end - first > 1:
-        h = tl.program_id(1) * GROUP + tl.arange(0, GROUP)
-        rows = h[:, None] * HEAD_DIM + tl.arange(0, HEAD_DIM)[None, :]
-        maximum = tl.full((GROUP,), float("-inf"), tl.float32)
-        denominator = tl.zeros((GROUP,), tl.float32)
-        result = tl.zeros((GROUP, HEAD_DIM), tl.float32)
-        for split in range(first, end):
-            value = tl.load(partial_lse + split * HEADS + h)
-            new_maximum = tl.maximum(maximum, value)
-            safe = tl.where(new_maximum == float("-inf"), 0.0, new_maximum)
-            alpha = tl.exp2(maximum - safe)
-            weight = tl.exp2(value - safe)
-            result = (
-                result * alpha[:, None]
-                + tl.load(partial + split * HEADS * HEAD_DIM + rows) * weight[:, None]
-            )
-            denominator = denominator * alpha + weight
-            maximum = new_maximum
-        valid = denominator > 0
-        natural = tl.where(valid, (tl.log2(denominator) + maximum) * LN2, float("inf"))
-        factor = tl.where(valid, 1.0 / denominator, 0.0)
-        if HAS_SINK:
-            factor *= _sink_factor(sink, h, natural)
-        tl.store(
-            out + b * HEADS * HEAD_DIM + rows,
-            (result * factor[:, None]).to(tl.bfloat16),
-        )
-        tl.store(lse + b * HEADS + h, natural)
 
 
 def _tiles_per_request(topk, extra_topk, has_extra, block_n):
@@ -470,22 +342,6 @@ def _partition_count(batch, tiles, has_extra):
     return queue
 
 
-def _cache_supported(cache):
-    page = cache.shape[1]
-    return (
-        cache.ndim == 4
-        and page > 0
-        and cache.stride(-1) == 1
-        and cache.data_ptr() % 8 == 0
-        and cache.stride(0) % 8 == 0
-        and cache.shape[2] == 1
-        and cache.shape[3] == 584
-        and page & (page - 1) == 0
-        and cache.element_size() == 1
-        and cache.stride(1) == 584
-    )
-
-
 def can_use(
     q,
     kv,
@@ -497,33 +353,18 @@ def can_use(
     topk_length=None,
     extra_topk_length=None,
 ):
-    """Whether this path can serve the call; callers fall back if not."""
-    if (
-        q.dtype != torch.bfloat16
-        or q.ndim != 4
-        or tuple(q.shape[1:]) != (1, 64, 512)
-        or not q.is_contiguous()
-    ):
-        return False
-    if indices is None or not indices.is_contiguous():
-        return False
-    if topk_length is None or not _cache_supported(kv):
-        return False
-    if out is not None and (
-        out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous()
-    ):
-        return False
-    if lse is not None and (lse.dtype != torch.float32 or not lse.is_contiguous()):
-        return False
-    if extra_kv is not None:
-        if (
-            extra_indices is None
-            or not extra_indices.is_contiguous()
-            or extra_topk_length is None
-            or not _cache_supported(extra_kv)
-        ):
-            return False
-    return True
+    return model1_inputs_supported(
+        q,
+        kv,
+        indices,
+        out,
+        lse,
+        extra_kv,
+        extra_indices,
+        topk_length,
+        extra_topk_length,
+        alignment=8,
+    )
 
 
 def sparse_decode(
@@ -565,7 +406,7 @@ def sparse_decode(
         metadata = torch.empty((parts, 8), dtype=torch.int32, device=q.device)
         split_prefix = torch.empty((batch + 1,), dtype=torch.int32, device=q.device)
         # The schedule counts tiles, so it has to use the same width.
-        _schedule[(1,)](
+        schedule_model1[(1,)](
             topk_length,
             extra_lengths,
             metadata,
@@ -619,7 +460,7 @@ def sparse_decode(
         num_warps=ATTENTION_WARPS,
         num_stages=ATTENTION_STAGES,
     )
-    _combine[(batch, 64 // COMBINE_HEADS)](
+    combine[(batch, 64 // COMBINE_HEADS)](
         partial,
         partial_lse,
         split_prefix,

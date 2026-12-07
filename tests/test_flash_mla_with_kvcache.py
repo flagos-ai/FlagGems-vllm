@@ -22,18 +22,19 @@ import math
 import pytest
 import torch
 
-from . import conftest as cfg
-from .accuracy_utils import gems_assert_close, gems_assert_equal
-
 # CUDA reference
+from flaggems_vllm.testing.flash_mla import (
+    generate_model1_fp8_kv_cache,
+    generate_v32_fp8_kv_cache,
+    native_api,
+    prepare_native,
+)
+
+from . import conftest as cfg
+from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
+
 try:
-    from vllm.plugins import load_general_plugins
-
-    # Bind the platform's native provider before importing the vLLM wrapper.
-    load_general_plugins()
-    from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
-    from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
-
+    native_api()
     VLLM_AVAILABLE = True
 except ImportError:
     VLLM_AVAILABLE = False
@@ -48,113 +49,8 @@ from flaggems_vllm.ops.flash_mla_with_kvcache import (
 # The operator as registered, so a backend that replaces it is what is tested.
 triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
 
-DEVICE = "cuda"
-CUDA_AVAILABLE = torch.cuda.is_available()
-FP8_MAX = 448.0
-
-
-def generate_v32_fp8_kv_cache(
-    num_pages,
-    page_block_size,
-    h_k=1,
-    d_nope=512,
-    d_rope=64,
-    device=DEVICE,
-    scale_fmt=None,
-):
-    """Generate V32 FP8 KV cache: 512 FP8 + 4 FP32 scales + 64 BF16.
-
-    scale_fmt "ue8m0" rounds every scale up to a power of two, the way
-    indexer_k_quant_and_cache does, so that the format the caller promises
-    matches the cache.
-    """
-    total_tokens = num_pages * page_block_size
-
-    nope_data = (
-        torch.randn(total_tokens, h_k, d_nope, dtype=torch.bfloat16, device=device)
-        * 0.1
-    )
-    nope_flat = nope_data.reshape(-1, d_nope)
-    groups = nope_flat.reshape(-1, 4, 128)
-    scales = groups.float().abs().amax(dim=-1) / FP8_MAX
-    scales = scales.clamp(min=1e-12)
-    if scale_fmt == "ue8m0":
-        scales = torch.exp2(torch.ceil(torch.log2(scales)))
-    quantized = (groups.float() / scales[:, :, None]).clamp(-FP8_MAX, FP8_MAX)
-    fp8_data = quantized.reshape(-1, d_nope).to(torch.float8_e4m3fn)
-
-    rope_data = (
-        torch.randn(total_tokens, h_k, d_rope, dtype=torch.bfloat16, device=device)
-        * 0.1
-    )
-
-    kv_cache = torch.zeros(
-        num_pages, page_block_size, h_k, 656, dtype=torch.uint8, device=device
-    )
-    kv_cache[:, :, :, :512] = fp8_data.view(torch.uint8).reshape(
-        num_pages, page_block_size, h_k, 512
-    )
-    kv_cache[:, :, :, 512:528] = (
-        scales.reshape(num_pages, page_block_size, h_k, 4)
-        .to(torch.float32)
-        .view(torch.uint8)
-        .reshape(num_pages, page_block_size, h_k, 16)
-    )
-    kv_cache[:, :, :, 528:656] = (
-        rope_data.reshape(num_pages, page_block_size, h_k, d_rope)
-        .view(torch.uint8)
-        .reshape(num_pages, page_block_size, h_k, 128)
-    )
-    return kv_cache
-
-
-def generate_model1_fp8_kv_cache(
-    num_pages, page_block_size, h_k=1, d_nope=448, d_rope=64, device=DEVICE
-):
-    """Generate MODEL1 page-oriented cache: page data first, then E8M0 scales."""
-    assert h_k == 1, "FlashMLA sparse decode currently supports h_k == 1"
-    total_tokens = num_pages * page_block_size
-    token_data_bytes = d_nope + d_rope * 2
-    scale_bytes = 8
-
-    nope_data = (
-        torch.randn(total_tokens, d_nope, dtype=torch.bfloat16, device=device) * 0.1
-    )
-    groups = nope_data.reshape(total_tokens, 7, 64).float()
-    block_max = torch.clamp(groups.abs().amax(dim=-1), min=1e-4)
-    exponent = torch.ceil(torch.log2(block_max / FP8_MAX))
-    scales = torch.exp2(exponent)
-    fp8_data = (
-        torch.clamp(groups / scales[:, :, None], -FP8_MAX, FP8_MAX)
-        .reshape(total_tokens, d_nope)
-        .to(torch.float8_e4m3fn)
-    )
-
-    rope_data = (
-        torch.randn(total_tokens, d_rope, dtype=torch.bfloat16, device=device) * 0.1
-    )
-    data_bytes = torch.empty(
-        total_tokens, token_data_bytes, dtype=torch.uint8, device=device
-    )
-    data_bytes[:, :d_nope] = fp8_data.view(torch.uint8).reshape(total_tokens, d_nope)
-    data_bytes[:, d_nope:] = rope_data.view(torch.uint8).reshape(total_tokens, 128)
-
-    encoded_scales = torch.zeros(
-        total_tokens, scale_bytes, dtype=torch.uint8, device=device
-    )
-    encoded_scales[:, :7] = torch.clamp(exponent + 127.0, 0, 255).to(torch.uint8)
-
-    kv_cache = torch.zeros(
-        num_pages, page_block_size, h_k, 584, dtype=torch.uint8, device=device
-    )
-    page_flat = kv_cache.view(num_pages, -1)
-    page_flat[:, : page_block_size * token_data_bytes] = data_bytes.reshape(
-        num_pages, page_block_size * token_data_bytes
-    )
-    page_flat[:, page_block_size * token_data_bytes :] = encoded_scales.reshape(
-        num_pages, page_block_size * scale_bytes
-    )
-    return kv_cache
+DEVICE = flaggems_vllm.device
+CUDA_AVAILABLE = flaggems_vllm.runtime.torch_device_fn.is_available()
 
 
 def check_close(triton_out, cuda_out, name, cos_threshold=0.99):
@@ -172,10 +68,9 @@ def check_close(triton_out, cuda_out, name, cos_threshold=0.99):
 
 
 def _run_cuda(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    cuda_meta, _ = cuda_get_mla_metadata()
-    return cuda_flash_mla(
-        q, k_cache, block_table, cache_seqlens, head_dim_v, cuda_meta, **kwargs
-    )
+    return prepare_native(
+        q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
+    )()
 
 
 def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
@@ -303,7 +198,8 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
         scale_fmt=scale_fmt,
     )
 
-    assert cuda_out.data_ptr() == cuda_out_buf.data_ptr()
+    if flaggems_vllm.vendor_name not in ("hygon", "mthreads"):
+        assert cuda_out.data_ptr() == cuda_out_buf.data_ptr()
     assert triton_out.data_ptr() == triton_out_buf.data_ptr()
     check_close(triton_out, cuda_out, "out")
     check_close(triton_lse, cuda_lse, "lse")
@@ -383,7 +279,8 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
         **extra,
     )
 
-    assert cuda_out.data_ptr() == cuda_out_buf.data_ptr()
+    if flaggems_vllm.vendor_name not in ("hygon", "mthreads"):
+        assert cuda_out.data_ptr() == cuda_out_buf.data_ptr()
     assert triton_out.data_ptr() == triton_out_buf.data_ptr()
     check_close(triton_out, cuda_out, "out", cos_threshold=0.98)
     check_close(triton_lse, cuda_lse, "lse", cos_threshold=0.98)
@@ -417,10 +314,39 @@ def test_model1_main_and_extra_cache_capacity():
         extra_indices_in_kvcache=extra_indices,
         extra_topk_length=length,
     )
-    gems_assert_equal(out, torch.zeros_like(out))
+    gems_assert_equal(out, torch.zeros_like(to_reference(out)))
     gems_assert_close(
-        lse, torch.full_like(lse, math.log(2)), torch.float32, rtol=0, atol=2e-4
+        lse,
+        torch.full_like(to_reference(lse), math.log(2)),
+        torch.float32,
+        rtol=0,
+        atol=2e-4,
     )
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("mthreads", "hygon", "metax"),
+    reason="exercises packed V32 decode on the supported backends",
+)
+def test_v32_padded_pages_and_empty_tiles():
+    device = flaggems_vllm.device
+    q = torch.zeros((2, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    # Sixteen bytes of padding between pages distinguish page and token strides.
+    cache = torch.zeros((2, 64 * 656 + 16), device=device, dtype=torch.uint8)[
+        :, : 64 * 656
+    ].view(2, 64, 1, 656)
+    cache[1, 0, 0, :512] = 0x38  # E4M3 encodes 1.0.
+    scales = torch.tensor([0.25, 0.5, 1.0, 2.0], device=device, dtype=torch.float32)
+    cache[1, 0, 0, 512:528] = scales.view(torch.uint8)
+    ids = torch.full((2, 1, 128), -1, dtype=torch.int32, device=device)
+    ids[0, 0, -1] = 64
+    out, lse = _run_triton(q, cache, None, None, 512, is_fp8_kvcache=True, indices=ids)
+    ref = torch.zeros_like(to_reference(out))
+    ref[0] = scales.to(ref.device).repeat_interleave(128).to(ref.dtype)
+    ref_lse = torch.zeros_like(to_reference(lse))
+    ref_lse[1] = float("inf")
+    gems_assert_equal(out, ref)
+    gems_assert_equal(lse, ref_lse)
 
 
 @requires_cuda_reference

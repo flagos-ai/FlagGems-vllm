@@ -25,11 +25,17 @@ KV cache layout (MODEL1 FP8): per page, ``page_size`` tokens of 576 bytes
 (448 e4m3 NoPE values, then 64 BF16 RoPE values), followed by 8 bytes per
 token (7 ue8m0 scales for the seven 64-wide NoPE groups, 1 pad byte).
 """
+
 import torch
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
 
+from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
+    combine,
+    schedule_model1,
+    sink_factor,
+)
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common import (
     BLOCK_N,
     COMBINE_HEADS,
@@ -39,8 +45,6 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common impo
     LN2,
     LOG2E,
     PARTS,
-    combine,
-    sink_factor,
 )
 
 NOPE_DIM = tl.constexpr(448)
@@ -49,77 +53,6 @@ SCALE_BYTES = tl.constexpr(8)
 # Cost of starting a request, in tiles, when balancing partitions: a partition
 # that also starts a request (Q load, first tile, final write) gets fewer tiles.
 SCHEDULE_OVERHEAD = 5
-
-
-@triton.jit
-def _request_tiles(lengths, extra_lengths, b, HAS_EXTRA: tl.constexpr):
-    """64-token tiles of request b: its main tiles (at least one), then its extra tiles."""
-    tiles = (tl.maximum(tl.load(lengths + b), 1) + BLOCK_N - 1) // BLOCK_N
-    if HAS_EXTRA:
-        tiles += (tl.maximum(tl.load(extra_lengths + b), 0) + BLOCK_N - 1) // BLOCK_N
-    return tiles
-
-
-@triton.jit
-def _schedule(
-    lengths,
-    extra_lengths,
-    metadata,
-    split_prefix,
-    batch,
-    PARTS: tl.constexpr,
-    HAS_EXTRA: tl.constexpr,
-    OVERHEAD: tl.constexpr,
-):
-    """One program fills the partitions greedily: each request costs its tiles
-    plus OVERHEAD, and each partition takes up to an even share of the total.
-    Per partition it records the first request, its first tile, the last
-    request, its end tile (exclusive), and which split of the first request
-    the partition holds; split_prefix numbers every request's splits."""
-    total = 0
-    for b in range(batch):
-        total += _request_tiles(lengths, extra_lengths, b, HAS_EXTRA) + OVERHEAD
-    payload = (total + PARTS - 1) // PARTS + OVERHEAD
-    tl.store(split_prefix, 0)
-    now_idx = 0
-    now_block = 0
-    now_split = 0
-    splits = 0
-    for part in range(PARTS):
-        base = metadata + part * 8
-        tl.store(base, now_idx)
-        tl.store(base + 1, now_block)
-        tl.store(base + 4, now_split)
-        remain = payload
-        going = now_idx < batch
-        while going:
-            rest = (
-                _request_tiles(lengths, extra_lengths, now_idx, HAS_EXTRA) - now_block
-            )
-            if remain >= rest + OVERHEAD:
-                splits += now_split + 1
-                tl.store(split_prefix + now_idx + 1, splits)
-                remain -= rest + OVERHEAD
-                now_idx += 1
-                now_block = 0
-                now_split = 0
-                going = now_idx < batch
-            else:
-                if remain > OVERHEAD:
-                    now_block += remain - OVERHEAD
-                    now_split += 1
-                going = False
-        if now_block > 0:
-            tl.store(base + 2, now_idx)
-            tl.store(base + 3, now_block)
-        else:
-            tl.store(base + 2, now_idx - 1)
-            tl.store(
-                base + 3,
-                _request_tiles(
-                    lengths, extra_lengths, tl.maximum(now_idx - 1, 0), HAS_EXTRA
-                ),
-            )
 
 
 @triton.jit
@@ -533,7 +466,7 @@ def sparse_decode_model1_thead(
     else:
         metadata = torch.empty((PARTS, 8), dtype=torch.int32, device=q.device)
         split_prefix = torch.empty((batch + 1,), dtype=torch.int32, device=q.device)
-        _schedule[(1,)](
+        schedule_model1[(1,)](
             topk_length,
             extra_lengths,
             metadata,
@@ -542,6 +475,7 @@ def sparse_decode_model1_thead(
             PARTS,
             has_extra,
             SCHEDULE_OVERHEAD,
+            BLOCK_N,
             num_warps=1,
         )
         if sched_meta is not None:

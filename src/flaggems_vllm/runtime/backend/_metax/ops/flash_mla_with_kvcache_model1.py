@@ -39,6 +39,11 @@ import triton
 import triton.language as tl
 from triton.language.core import extern
 
+from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
+    model1_inputs_supported,
+    request_tiles,
+)
+
 HEADS = tl.constexpr(64)
 HEAD_DIM = tl.constexpr(512)
 LN2 = tl.constexpr(0.6931471805599453)
@@ -93,17 +98,6 @@ def _partition(*args, _semantic=None):
 
 
 @triton.jit
-def _request_tiles(
-    lengths, extra_lengths, b, HAS_EXTRA: tl.constexpr, BLOCK: tl.constexpr
-):
-    """Tiles of request b: its main tiles (at least one), then its extra tiles."""
-    tiles = (tl.maximum(tl.load(lengths + b), 1) + BLOCK - 1) // BLOCK
-    if HAS_EXTRA:
-        tiles += (tl.maximum(tl.load(extra_lengths + b), 0) + BLOCK - 1) // BLOCK
-    return tiles
-
-
-@triton.jit
 def _schedule(
     lengths,
     extra_lengths,
@@ -126,7 +120,7 @@ def _schedule(
     count."""
     total = 0
     for b in range(batch):
-        total += _request_tiles(lengths, extra_lengths, b, HAS_EXTRA, BLOCK) + OVERHEAD
+        total += request_tiles(lengths, extra_lengths, b, HAS_EXTRA, BLOCK) + OVERHEAD
     payload = (total + PARTS - 1) // PARTS + OVERHEAD
     # Cursor: the request being placed, its first unplaced tile and how many
     # of its pieces are placed; splits used by the placed requests; the
@@ -154,7 +148,7 @@ def _schedule(
         going = request < batch
         while going:
             rest = (
-                _request_tiles(lengths, extra_lengths, request, HAS_EXTRA, BLOCK) - tile
+                request_tiles(lengths, extra_lengths, request, HAS_EXTRA, BLOCK) - tile
             )
             if remain >= rest + OVERHEAD:
                 splits += pieces + 1
@@ -179,7 +173,7 @@ def _schedule(
             tl.store(row + 2, request - 1)
             tl.store(
                 row + 3,
-                _request_tiles(lengths, extra_lengths, last, HAS_EXTRA, BLOCK),
+                request_tiles(lengths, extra_lengths, last, HAS_EXTRA, BLOCK),
             )
             tl.store(row + 7, 0)
     tl.store(split_requests + PARTS * 4, split_count)
@@ -376,33 +370,6 @@ def _is_c550(device):
         return False
 
 
-def _cache_supported(cache):
-    page = cache.shape[1]
-    return (
-        cache.ndim == 4
-        and cache.shape[0] > 0
-        and page > 0
-        and cache.stride(-1) == 1
-        and cache.data_ptr() % 8 == 0
-        and cache.stride(0) % 8 == 0
-        and cache.shape[2] == 1
-        and cache.shape[3] == 584
-        and page & (page - 1) == 0
-        and cache.element_size() == 1
-        and cache.stride(1) == 584
-    )
-
-
-def _indices_supported(indices):
-    # The core reads four ids at a time.
-    return (
-        indices is not None
-        and indices.is_contiguous()
-        and indices.shape[-1] % 4 == 0
-        and indices.data_ptr() % 16 == 0
-    )
-
-
 def can_use(
     q,
     kv,
@@ -414,36 +381,21 @@ def can_use(
     topk_length=None,
     extra_topk_length=None,
 ):
-    """Whether this path can serve the call; callers fall back if not."""
     if not _is_c550(q.device):
         return False
-    if (
-        q.dtype != torch.bfloat16
-        or q.ndim != 4
-        or tuple(q.shape[1:]) != (1, 64, 512)
-        or not q.is_contiguous()
-    ):
-        return False
-    if q.data_ptr() % 16 or (out is not None and out.data_ptr() % 16):
-        return False
-    if not _indices_supported(indices) or topk_length is None:
-        return False
-    if not _cache_supported(kv):
-        return False
-    if out is not None and (
-        out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous()
-    ):
-        return False
-    if lse is not None and (lse.dtype != torch.float32 or not lse.is_contiguous()):
-        return False
-    if extra_kv is not None and (
-        not _indices_supported(extra_indices)
-        or extra_indices.shape[-1] == 0
-        or extra_topk_length is None
-        or not _cache_supported(extra_kv)
-    ):
-        return False
-    return True
+    return model1_inputs_supported(
+        q,
+        kv,
+        indices,
+        out,
+        lse,
+        extra_kv,
+        extra_indices,
+        topk_length,
+        extra_topk_length,
+        alignment=8,
+        vector_indices=True,
+    )
 
 
 def sparse_decode(
