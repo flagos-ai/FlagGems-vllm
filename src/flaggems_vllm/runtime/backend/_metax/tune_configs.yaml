@@ -1,3 +1,15 @@
+chunk_kda_intra:
+  - gen: true
+    param_map:
+      META:
+        BK: bk
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bk: [32, 64]
+    bv: [32]
+    warps: [2, 4]
+    stages: [2]
 # Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -257,6 +269,10 @@ ckfg_state:
     num_stages: 1
 
 ckfg_recurrent_metax:
+  - META:
+      BV: 8
+    num_warps: 4
+    num_stages: 1
   - META:
       BV: 16
     num_warps: 2
@@ -797,6 +813,62 @@ fused_recurrent_kda_fwd_small_half:
     num_stages: 1
 
 fused_recurrent_kda_fwd_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+# The state pass is one serial walk over the chunks and this card has 64 KB of
+# shared memory, so what matters is the number of live state slices and the
+# issue slots a single program can fill.  At 1/8192/8/64/64, sweeping the four
+# upstream cells and the ones below on the same box gave, in ms for the whole
+# forward (fp16 / bf16, median of three 30-launch runs):
+#
+#   BV16 w2 s2  1.735 / 1.777      BV32 w4 s2  1.758 / -
+#   BV16 w4 s2  1.746 / -          BV16 w1 s2  1.675 / 1.763
+#   BV32 w2 s2  1.802 / -          BV16 w1 s3  1.652 / 1.727
+#                                  BV16 w1 s4  2.300 / 2.369
+#
+# w1 wins because the walk has a single dependency chain, and s3 is the deepest
+# pipeline that still passes the dense cases three times in a row; s4 falls off
+# a cliff and the mixed {s1,s2} space intermittently misses dense_gqa's 5e-3
+# tolerance (measured 6.1e-3), which is why this lists one cell.
+chunk_kda_ho:
+  - gen: true
+    param_map:
+      META:
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bv: [32]
+    warps: [2, 4]
+    stages: [2, 3]
+
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 32
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_half:
   - META:
       BV: 16
     num_warps: 1

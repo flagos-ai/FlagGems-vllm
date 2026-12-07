@@ -10,9 +10,35 @@
   },
   "backends": {
     "ascend-cann900": {
-      "auto_select": false
+      "tests_allow": [
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py",
+        "tests/test_fused_q_cutedsl.py"
+      ],
+      "benchmarks_enabled": true,
+      "benchmarks_allow": [
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py",
+        "benchmark/test_fused_q_cutedsl.py"
+      ]
     },
-    "hygon": {},
+    "hygon": {
+      "tests_allow": [
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py",
+        "tests/test_fused_q_cutedsl.py"
+      ],
+      "benchmarks_enabled": true,
+      "benchmarks_allow": [
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py",
+        "benchmark/test_fused_q_cutedsl.py"
+      ]
+    },
     "iluvatar": {
       "tests_allow": [
         "tests/test_mul.py"
@@ -23,11 +49,19 @@
     },
     "metax-maca3810": {
       "tests_allow": [
-        "tests/test_cooperative_topk.py"
+        "tests/test_cooperative_topk.py",
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py",
+        "tests/test_fused_q_cutedsl.py"
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
-        "benchmark/test_cooperative_topk.py"
+        "benchmark/test_cooperative_topk.py",
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py",
+        "benchmark/test_fused_q_cutedsl.py"
       ]
     },
     "mthreads-musa520": {
@@ -38,7 +72,11 @@
         "tests/test_silu_and_mul.py",
         "tests/test_silu_and_mul_with_clamp.py",
         "tests/test_swiglu.py",
-        "tests/test_reglu.py"
+        "tests/test_reglu.py",
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py",
+        "tests/test_fused_q_cutedsl.py"
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [
@@ -47,7 +85,11 @@
         "benchmark/test_silu_and_mul.py",
         "benchmark/test_silu_and_mul_with_clamp.py",
         "benchmark/test_swiglu.py",
-        "benchmark/test_reglu.py"
+        "benchmark/test_reglu.py",
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py",
+        "benchmark/test_fused_q_cutedsl.py"
       ]
     },
     "nvidia-cuda133": {
@@ -57,7 +99,18 @@
     },
     "thead": {
       "tests_allow": [
-        "tests/test_megapreattention.py"
+        "tests/test_megapreattention.py",
+        "tests/test_fused_qk_rmsnorm_rope_gate.py",
+        "tests/test_fused_qk_norm_rope.py",
+        "tests/test_fused_mla_kv_concat.py",
+        "tests/test_fused_q_cutedsl.py"
+      ],
+      "benchmarks_enabled": true,
+      "benchmarks_allow": [
+        "benchmark/test_fused_qk_rmsnorm_rope_gate.py",
+        "benchmark/test_fused_qk_norm_rope.py",
+        "benchmark/test_fused_mla_kv_concat.py",
+        "benchmark/test_fused_q_cutedsl.py"
       ]
     },
     "tsingmicro": {

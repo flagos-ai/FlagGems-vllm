@@ -860,6 +860,37 @@ hc_combine:
     num_warps: 4
     num_stages: 1
 
+mthreads_sparse_fp8_mla:
+- META:
+    BH: 32
+    BN: 64
+  num_warps: 4
+  num_stages: 1
+- META:
+    BH: 32
+    BN: 64
+  num_warps: 8
+  num_stages: 1
+- META:
+    BH: 64
+    BN: 128
+  num_warps: 8
+  num_stages: 1
+- META:
+    BH: 64
+    BN: 128
+  num_warps: 16
+  num_stages: 1
+mthreads_sparse_fp8_combine:
+- META:
+    BV: 128
+  num_warps: 4
+  num_stages: 1
+- META:
+    BV: 256
+  num_warps: 4
+  num_stages: 1
+
 # mhc_shifted_post_pre (MUSA): the projection is a memory-bound skinny GEMM
 # over a packed (hc*H, 32) bf16 weight.  Split-K fills the 60 S5000 SMs; the
 # K loop pipelines, so num_stages 2/3 are safe (no fused reduction here).
@@ -1287,6 +1318,72 @@ fused_recurrent_kda_fwd_stage2_fp32:
     num_stages: 1
 
 fused_recurrent_kda_fwd_stage2_half:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+# FlagGems-vllm KDA (merged from the fg_kda implementation).  These backends
+# keep the portable Triton path, so the space only needs to cover the cells the
+# plain kernels can actually use: a 32-wide value tile and a pipelining depth
+# the 64 KB shared-memory budget fits.  Anything wider is dropped by the
+# backend's own safety filter before it reaches the autotuner.
+chunk_kda_intra:
+  - gen: true
+    param_map:
+      META:
+        BK: bk
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bk: [16, 32]
+    bv: [32, 64]
+    warps: [4]
+    stages: [1]
+
+chunk_kda_ho:
+  - gen: true
+    param_map:
+      META:
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bv: [64]
+    warps: [8]
+    stages: [2, 3]
+
+# Offline-selected launch policies for fused_recurrent_kda_packed_decode (no online state replay).
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 64
+    num_warps: 8
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 16
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_small_half:
+  - META:
+      BV: 32
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_half:
   - META:
       BV: 16
     num_warps: 4

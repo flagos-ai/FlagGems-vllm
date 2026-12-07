@@ -374,6 +374,25 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_fwd
+  description: 'KDA prefill forward for vLLM inference. Chunked delta-rule attention
+    over sequence-first Q/K/V with a log2 gate and a pre-sigmoided beta:
+    the intra-chunk step picks a 32 or 64 token kernel per shape, the
+    state propagation runs a segmented parallel scan, and the CUDA
+    path overlaps contiguous stages through programmatic dependent
+    launch. Returns attention output and optionally an FP32 final
+    state.
+    '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.chunk_kda_fwd
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
+
 - id: chunk_kda_fwd_h
   description: Ascend prepared KDA H stage with resident FP32 VK state and BF16 snapshots.
   for:
@@ -386,7 +405,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-
 - id: chunk_kda_fwd_intra_token_parallel
   description: 'Forward-only token-parallel diagonal sub-blocks for Kimi Delta Attention.
 
@@ -701,6 +719,10 @@ ops:
     compute, an FP8 wo_a runs in INT8 with the same per-128 activation scales,
 
     and a BF16 wo_a is read in place without a full copy.
+
+    MThreads S5000 uses native block-scaled FP8 grouped GEMM and also supports
+
+    unquantized BF16 weights.
 
     '
   for:
@@ -1075,6 +1097,32 @@ ops:
   - Quantization
   stages:
   - beta: '5.4'
+- id: fused_kda_gate
+  description: 'KDA gate activation: softplus with the configured beta and threshold,
+    optional lower bound, scaled by the per-head A_log table and accumulated into
+    the supplied g_bias buffer. '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.fused_kda_gate
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
+- id: fused_kda_gate_beta
+  description: 'KDA gate and beta activation in one pass: softplus gate scaled by
+    A_log plus the sigmoid of the raw beta logits, both written as FP32 tensors for
+    the chunked kernels. '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda._fused_kda_gate_beta
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: fused_kimi_k3_mla_decode_q_concat_ds_mla_insert
   description: Concatenate Kimi-K3 decode queries and store scaled E4M3FN latent
     groups, four FP32 scales and the positional key in a 656-byte paged cache row.
@@ -1214,6 +1262,22 @@ ops:
   - Distributed
   stages:
   - alpha: '5.4'
+- id: fused_mla_kv_concat
+  description: |
+    Fused MLA KV concat: rotate the q/k pe parts (NeoX or interleaved) and
+    append [kv_c | k_pe] to the paged MLA cache at slot_mapping, optionally
+    quantizing the cache entries to FP8 with a per-tensor scale.
+  for:
+    - vllm._custom_ops.concat_and_cache_mla_rope_fused
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - MLA
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
 - id: fused_moe
   description: The generic interface for fused MoE.
   for:
@@ -1238,11 +1302,30 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: fused_norm_rope
+  description: |
+    DeepSeek-V3.2 (DSA) preprocessing in one launch: Q RMSNorm, KV RMSNorm plus
+    interleaved RoPE with a fused concat-and-cache MLA insert (bf16, per-tensor
+    FP8 or fp8_ds_mla), indexer-K LayerNorm plus RoPE (interleaved or NeoX) plus
+    UE8M0 FP8 quantization and packed indexer-cache insert, and the top-k buffer
+    clear. The generic kernel keeps the vLLM 2D (token, part) grid; the Hopper
+    backend narrows it to (token, 3) and vectorizes the interleaved RoPE.
+  for:
+    - vllm.models.deepseek_v32.common.kernels.fused_norm_rope
+  labels:
+    - fused
+    - vLLM
+    - DeepSeekV3.2
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
 - id: fused_q
   description: |
     Fuse MQA query RoPE and FP8 packing with indexer query RoPE,
     UE8M0 quantization, and index-weight scaling. Includes H20 scheduling.
     Includes an Ascend specialization for the full BF16 workload, validated on 910B4-1.
+    Includes a Moore Threads MUSA specialization for the BF16 workload.
     Includes a T-Head PPU specialization with software E4M3FN encoding.
   for:
     - vllm.models.deepseek_v32.common.kernels.fused_q
@@ -1254,6 +1337,25 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: fused_q_cutedsl
+  description: |
+    DeepSeek-V3.2 fused query path: quantizes the MQA NoPE part, applies RoPE
+    to the PE part and packs both into an FP8 MQA query; optionally ropes and
+    quantizes the indexer query and rescales its per-token weights.
+    A portable Triton implementation serves every backend; Ascend ships
+    a dedicated specialization selected only on that vendor.
+  for:
+    - vllm.models.deepseek_v32.nvidia.ops.fused_q_cutedsl.fused_q_cutedsl
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - DSA
+    - Quantization
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
 - id: fused_q_kv_rmsnorm
   description: 'Applies RMSNorm to Q and KV tensors in a single fused kernel for DeepSeekV4
     attention.
@@ -1270,6 +1372,40 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: fused_qk_norm_rope
+  description: |
+    Applies RMSNorm to Q and K followed by rotary position embedding in place
+    on the packed QKV buffer, for DeepSeek MLA attention; supports both NeoX
+    and interleaved RoPE layouts. ``position_ids`` may be int32 or int64.
+  for:
+    - vllm._custom_ops.fused_qk_norm_rope
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - MLA
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
+- id: fused_qk_rmsnorm_rope_gate
+  description: |
+    Fuses Q/K RMSNorm, NeoX partial rotary embedding and the Qwen-style
+    attention output gate in one kernel over packed Q and K tensors.
+    ``positions`` may be int32 or int64; a ``(3, n_tokens)`` tensor plus
+    ``mrope_section=(T, H, W)`` selects the 2-D MRoPE frequency partition,
+    and ``norm_beta`` is added to the RMSNorm weight (``1 + w``).
+  for:
+    - vllm.model_executor.layers.fused_qk_norm_rope.fused_qk_rmsnorm_rope_gate
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - Qwen
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
 - id: fused_recurrent_gated_delta_rule
   description: 'Recurrent gated delta rule with [pool, HV, V, K] state, strided QKV,
 
@@ -1329,6 +1465,21 @@ ops:
     state-slot tables in [pool, H, V, K] layout.
   for:
   - vllm.models.kimi_k3.nvidia.ops.third_party.kda.fused_recurrent.fused_recurrent_kda_fwd
+  labels:
+  - fused
+  - FLA
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
+- id: fused_recurrent_kda_packed_decode
+  description: |
+    Kimi-K3 / KimiLinear single-token packed post-conv KDA decode with fused QK
+    L2 normalization, bounded or softplus gate activation, beta sigmoid, and
+    in-place [pool, H, V, K] state updates.
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.third_party.kda.fused_recurrent.fused_recurrent_kda_packed_decode
   labels:
   - fused
   - FLA
@@ -2072,7 +2223,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-
 - id: mhc_shifted_post_pre
   description: 'DSV4.1 shifted mHC boundary: applies the previous sublayer''s post/comb
 
@@ -3132,6 +3282,40 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: v2_apply_penalties
+  description: Apply vLLM V2 repetition, frequency and presence penalties to Ascend logits in place.
+  for:
+  - vllm.v1.worker.gpu.sample.penalties.apply_penalties
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: v2_apply_temperature
+  description: Scale vLLM V2 Ascend logits by per-request temperature in place.
+  for:
+  - vllm.v1.worker.gpu.sample.gumbel.apply_temperature
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
+- id: v2_gumbel_rng
+  description: Triton Murmur3 hash and uniform draws for vLLM V2 Gumbel sampling on Ascend.
+  for:
+  - vllm.v1.worker.gpu.sample.gumbel.murmur3_hash32
+  - vllm.v1.worker.gpu.sample.gumbel.murmur3_uniform32
+  - vllm.v1.worker.gpu.sample.gumbel.murmur3_uniform64
+  labels:
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: w8a8_block_matmul
   description: Matrix multiplication with block-wise scaled INT8 or FP8 activations
     and weights.

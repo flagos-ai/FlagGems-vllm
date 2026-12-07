@@ -92,6 +92,23 @@ fused_recurrent_kda_fwd:
     - [kimik3_tp4_mtp2_bs16_actstate]
   shape_desc: "case"
 
+fused_recurrent_kda_packed_decode:
+  shapes:
+    - [kimik3_tp8_decode1_fp32state]
+    - [kimik3_tp8_decode8_fp32state]
+    - [kimik3_tp8_decode32_fp32state]
+    - [kimik3_tp8_decode128_fp32state]
+    - [kimik3_tp4_decode1_fp32state]
+    - [kimik3_tp4_decode16_fp32state]
+    - [kimik3_tp4_decode64_fp32state]
+    - [kimik3_tp2_decode32_fp32state]
+    - [kimik3_tp1_decode16_fp32state]
+    - [kimilinear_48b_tp4_decode32_fp32state]
+    - [kimilinear_48b_tp1_decode32_fp32state]
+    - [kimik3_tp4_postconv_strided_beta_decode32_fp32state]
+    - [kimik3_tp4_decode64_actstate]
+  shape_desc: "case"
+
 fused_recurrent_gated_delta_rule_packed_decode:
   shapes:
     - [1, 8, 16, 128, 128]
@@ -160,6 +177,61 @@ concat_mla_q:
     - [128, 64, 512, 64]
     - [8192, 64, 512, 64]
   shape_desc: "tokens, heads, nope_width, rope_width"
+
+# Logical token counts from the 1026-MegaKernel progress report.
+mega_gate:
+  shape_desc: "profile, tokens, hidden, experts, topk, scoring, groups, top_groups, scale"
+  shapes:
+    - ["v4-flash", 1, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v4-flash", 2, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v4-flash", 4, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v4-flash", 5, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v4-flash", 64, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v4-flash", 100, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v4-flash", 512, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v4-flash", 1028, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v4-flash", 13021, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v4-flash", 16384, 4096, 256, 6, "sqrtsoftplus", 1, 1, 1.5]
+    - ["v32", 1, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["v32", 2, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["v32", 4, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["v32", 8, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["v32", 480, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["v32", 496, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["v32", 512, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["v32", 1028, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["v32", 14305, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["v32", 16384, 7168, 256, 8, "sigmoid", 8, 4, 2.5]
+    - ["qwen-35b", 1, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-35b", 2, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-35b", 4, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-35b", 8, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-35b", 480, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-35b", 496, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-35b", 512, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-35b", 1034, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-35b", 13422, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-35b", 16384, 2048, 256, 8, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 1, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 4, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 144, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 168, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 384, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 416, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 512, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 1035, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 13422, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["qwen-397b", 16384, 4096, 512, 10, "softmax", 1, 1, 1.0]
+    - ["kimi-k25", 24, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+    - ["kimi-k25", 32, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+    - ["kimi-k25", 96, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+    - ["kimi-k25", 224, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+    - ["kimi-k25", 288, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+    - ["kimi-k25", 304, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+    - ["kimi-k25", 512, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+    - ["kimi-k25", 1032, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+    - ["kimi-k25", 14429, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
+    - ["kimi-k25", 16384, 7168, 384, 8, "sigmoid", 1, 1, 2.827]
 
 megapreattention:
   shape_desc: "global tokens, TP, hidden, Q heads, KV heads, head_dim, rotary_dim"
@@ -866,6 +938,23 @@ gate_sigmoid_mul:
     - [4096, 12288, split_gate]
   shape_desc: "tokens, width, gate_layout"
 
+chunk_kda:
+  # Production KDA tiles: the per-rank prefill block of the serving profile
+  # (GLM-5.3-Flash, TP16-sharded H=8, K=V=64) plus the K=V=128 tile, two
+  # shorter sequences and the 32-head EP-sharded variant.  The same rows cover
+  # the forward, cumulative-gated, fused-gate and gate+beta benchmark entries.
+  shapes:
+    - [1, 8192, 8, 64, 64]
+    - [1, 8192, 8, 128, 128]
+    - [1, 4096, 8, 64, 64]
+    - [1, 2048, 8, 64, 64]
+    - [1, 8192, 32, 64, 64]
+    # The rows the repository already declares for its KDA entries, so the new
+    # entry points are also measured on the flaggems-native shapes.
+    - [1, 64, 8, 64, 64]
+    - [1, 512, 8, 128, 128]
+  shape_desc: "B, T, H, K, V"
+
 chunk_kda_with_fused_gate:
   shapes:
     - [1, 64, 8, 64, 64]
@@ -919,6 +1008,19 @@ fused_q:
     - [384, 64, 512, 64, 32, 128]
     - [1536, 64, 512, 64, 32, 128]
     - [4096, 64, 512, 64, 32, 128]
+fused_norm_rope:
+  shape_desc: "num_tokens, q_lora, kv_lora, rope_dim, index_head_dim"
+  shapes:
+    - [1, 1536, 512, 64, 128]
+    - [4, 1536, 512, 64, 128]
+    - [17, 1536, 512, 64, 128]
+    - [512, 1536, 512, 64, 128]
+    - [4096, 1536, 512, 64, 128]
+    - [1, 2048, 512, 64, 128]
+    - [4, 2048, 512, 64, 128]
+    - [17, 2048, 512, 64, 128]
+    - [512, 2048, 512, 64, 128]
+    - [4096, 2048, 512, 64, 128]
 matmul_persistent:
   shape_desc: "a.ndim, *a.shape, b.ndim, *b.shape"
   shapes:
@@ -982,7 +1084,6 @@ moe_permute:
     - [decode33]
     - [decode128_ep]
     - [prefill1024]
-    - [prefill5000]
     - [prefill1024_ep]
 
 # Fixed core shapes. The model sweeps are generated from
@@ -1007,3 +1108,53 @@ quantize_and_insert_k_cache:
     - [16384, 64, false]
     - [16384, 64, true]
   shape_desc: "num_tokens, block_size, random_slots; every seventh slot invalid"
+
+# --- 4 个 vLLM 融合算子（2026-11-07 落地；与 baseline/<op>.py 的 grid 一一对应）---
+fused_qk_rmsnorm_rope_gate:
+  # vLLM tests/kernels/test_fused_qk_norm_rope_gate.py: hd=256, rd=64, tokens 1/4/37,
+  # nq24/nkv4 plain rope and nq16/nkv2 with mrope_section (11,11,10).
+  # (tokens, num_q_heads, num_kv_heads, head_dim, rotary_dim, mrope)
+  shapes:
+    - [1, 24, 4, 256, 64]
+    - [4, 24, 4, 256, 64]
+    - [37, 24, 4, 256, 64]
+    - [1, 16, 2, 256, 64]
+    - [4, 16, 2, 256, 64]
+    - [37, 16, 2, 256, 64]
+  shape_desc: "tokens, num_q_heads, num_kv_heads, head_dim, rotary_dim"
+fused_qk_norm_rope:
+  # vLLM tests/kernels/core/test_fused_qk_norm_rope.py: tokens 4, nq16/nkv4/hd128,
+  # rotary_dim 128/64/32; packed_qkv_width = (nq + 2*nkv) * hd = 3072.
+  # (tokens, packed_qkv_width)
+  shapes:
+    - [4, 3072]
+    - [4, 3072]
+    - [4, 3072]
+  shape_desc: "tokens, packed_qkv_width = (num_heads_q + 2*num_heads_k) * head_dim"
+fused_q_cutedsl:
+  # tokens, num_q_heads, num_idx_heads, idx_rope_dim, has_indexer, quantize_mqa, index_rope_interleave
+  shapes:
+    - [1, 16, 16, 128, 1, 1, 1]
+    - [64, 16, 16, 128, 1, 1, 1]
+    - [512, 16, 16, 128, 1, 1, 1]
+    - [1024, 16, 16, 128, 1, 1, 1]
+    - [512, 32, 32, 128, 1, 1, 0]
+    - [512, 16, 16, 64, 1, 1, 1]
+    - [512, 16, 0, 128, 0, 1, 1]
+    - [512, 16, 16, 128, 1, 0, 1]
+  shape_desc: "tokens, num_q_heads, num_idx_heads, idx_rope_dim, has_indexer, quantize_mqa, index_rope_interleave"
+fused_mla_kv_concat:
+  # vLLM tests/kernels/core/test_rotary_embedding_mla_cache_fused.py: seq_len 11/42,
+  # rope_dim 64/128, block_size 16/64/256, cache auto/fp8, heads 128, num_blocks 64.
+  # (tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8)
+  shapes:
+    - [11, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [11, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 0]
+    - [42, 128, 64, 1, 1]
+    - [42, 128, 64, 0, 0]
+    - [42, 128, 64, 1, 0]
+  shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"

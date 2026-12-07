@@ -400,23 +400,10 @@ fused_recurrent_kda:
     num_stages: 1
 
 chunk_kda_fwd_intra_token_parallel:
-  - gen: true
-    param_map:
-      META:
-        BH: head_tiles
-      num_warps: warps
-      num_stages: stages
-    head_tiles:
-      - 1
-      - 2
-      - 4
-    warps:
-      - 4
-      - 8
-    stages:
-      - 1
+  # Eight heads fit the packed core workload in a single physical launch.
   - META:
       BH: 8
+      enable_auto_blockify: false
     num_warps: 4
     num_stages: 1
 
@@ -618,6 +605,53 @@ fused_recurrent_kda_fwd_mid:
     num_stages: 1
 
 fused_recurrent_kda_fwd_wide:
+  - META: {BV: 128}
+    num_warps: 1
+    num_stages: 1
+
+# FlagGems-vllm KDA (merged from the fg_kda implementation).  These backends
+# keep the portable Triton path, so the space only needs to cover the cells the
+# plain kernels can actually use: a 32-wide value tile and a pipelining depth
+# the 64 KB shared-memory budget fits.  Anything wider is dropped by the
+# backend's own safety filter before it reaches the autotuner.
+chunk_kda_intra:
+  - gen: true
+    param_map:
+      META:
+        BK: bk
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    bk: [32, 64]
+    bv: [32]
+    warps: [2, 4]
+    stages: [2]
+
+chunk_kda_ho:
+  - gen: true
+    param_map:
+      META:
+        BV: bv
+      num_warps: warps
+      num_stages: stages
+    # BV=16 splits a 64-wide V into four tiles of two warps per pass and costs
+    # 3.8x on the state/output stage at K=V=64 (16.24 ms against 4.27 ms for
+    # BV=64).  Keep the wide tiles available and let the autotuner pick.
+    bv: [16, 32, 64]
+    warps: [2, 4]
+    stages: [2, 3]
+
+fused_recurrent_kda_packed_decode_tiny:
+  - META: {BV: 32}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_mid:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide:
   - META: {BV: 128}
     num_warps: 1
     num_stages: 1

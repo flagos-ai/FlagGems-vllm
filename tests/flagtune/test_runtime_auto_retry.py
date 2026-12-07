@@ -6,11 +6,14 @@ import importlib.util
 import inspect
 import logging
 import math
+import multiprocessing
 import os
 import sys
+import threading
 import time
 import unittest
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import Enum
 from functools import cached_property
@@ -137,6 +140,7 @@ _boundary_names = (
 _saved_modules = {name: sys.modules.get(name) for name in _boundary_names}
 
 triton = ModuleType("triton")
+triton.KernelInterface = object
 triton.Config = Config
 triton.runtime = SimpleNamespace(Autotuner=Autotuner, JITFunction=JIT)
 triton.testing = SimpleNamespace(do_bench=lambda *a, **kw: None)
@@ -150,6 +154,7 @@ sys.modules["triton.tools.tensor_descriptor"] = SimpleNamespace(
 )
 
 selected = {
+    "LibEntry",
     "LibTuner",
     "use_run_mode",
     "use_benchmark_protocol",
@@ -157,6 +162,7 @@ selected = {
     "LibTunerRunMode",
     "_infer_tensor_dtypes",
     "_supports_flagtune_cost_model",
+    "_flagtune_failure_state",
     "_flagtune_legacy_fallback",
     "flagtune_policy",
     "default_strategy",
@@ -189,17 +195,21 @@ ns = dict(
     hashlib=hashlib,
     inspect=inspect,
     math=math,
+    multiprocessing=multiprocessing,
     contextmanager=contextmanager,
     cached_property=cached_property,
     starmap=starmap,
     libcache=defaultdict(dict),
     major_version=3,
     minor_version=6,
+    DEVICE_COUNT=1,
+    torch_device_fn=SimpleNamespace(current_device=lambda: 0),
     abstractmethod=lambda x: x,
     _HAS_FLAGTREE_FLAGTUNE=True,
     logger=logging.getLogger("test"),
     BENCHMARK_CACHE_SCHEMA_VERSION=2,
     DEFAULT_BENCHMARK_RETRIES=10,
+    _hygon_spec_fn=lambda: None,
 )
 runtime.device = SimpleNamespace(vendor_name="testvendor")
 cmns = dict(
@@ -460,31 +470,85 @@ class PortTests(unittest.TestCase):
             tuner.run(*args)
             self.assertEqual(len(calls), 1)
 
+    def test_empty_failure_set_skips_identity_lookup(self):
+        tuner = self.make()
+        with patch.object(ns["cost_model"], "failure_key") as lookup:
+            tuner.apply_flagtune()
+            lookup.assert_not_called()
+
+    def test_direct_tuner_checks_a_failed_identity_once_per_call(self):
+        tuner = self.make()
+        args = (Tensor("int8"), Tensor("int8"), Tensor("float16"), 33)
+        key = cmns["failure_key"](tuner, dict(zip(tuner.arg_names, args)))
+        cmns["_COST_MODEL_DISABLED_OPS"].add(key)
+        model = ns["cost_model"]
+        key_lookup = patch.object(model, "failure_key", wraps=model.failure_key)
+        fuse_lookup = patch.object(
+            model, "is_auto_disabled", wraps=model.is_auto_disabled
+        )
+        with key_lookup as lookup, fuse_lookup as check:
+            for _ in range(2):
+                tuner.run(*args)
+                lookup.assert_called_once()
+                check.assert_called_once_with(*key)
+                lookup.reset_mock()
+                check.reset_mock()
+
+    def test_entry_selects_current_config_after_lock_wait(self):
+        for fuse_current in (True, False):
+            with self.subTest(fuse_current=fuse_current):
+                tuner = self.make()
+                jit = tuner.fn
+                jit.signature = inspect.signature(lambda A, B, C, M: None)
+                jit.params = [
+                    SimpleNamespace(
+                        name=name, num=i, is_constexpr=False, do_not_specialize=False
+                    )
+                    for i, name in enumerate(jit.arg_names)
+                ]
+                entry = ns["LibEntry"](tuner)
+                args = (Tensor("int8"), Tensor("int8"), Tensor("float16"), 33)
+                other = (Tensor("fp8"), *args[1:])
+                arguments = dict(zip(jit.arg_names, args))
+                disabled = cmns["_COST_MODEL_DISABLED_OPS"]
+                disabled.clear()
+                key = cmns["failure_key"](tuner, arguments)
+                disabled.add(key)
+                tuner.apply_flagtune(arguments)
+                tuner.cache[tuner.get_key(arguments)] = Config({"BLOCK": 16})
+                disabled.remove(key)
+                other_arguments = dict(zip(jit.arg_names, other))
+                disabled.add(cmns["failure_key"](tuner, other_arguments))
+                entry._apply_flagtune(args, {})
+                tuner.cache[tuner.get_key(arguments)] = Config({"BLOCK": 32})
+
+                lock = entry.lock
+                waiting = threading.Event()
+
+                @contextmanager
+                def observed_lock():
+                    waiting.set()
+                    with lock:
+                        yield
+
+                entry.lock = observed_lock()
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    with lock:
+                        launch = pool.submit(entry.run, *args, grid=(1,))
+                        self.assertTrue(waiting.wait(timeout=5))
+                        if fuse_current:
+                            disabled.add(key)
+                        else:
+                            entry._apply_flagtune(other, {})
+                    launch.result(timeout=5)
+
+                expected_block = 16 if fuse_current else 32
+                self.assertEqual(jit.launches[-1][1]["BLOCK"], expected_block)
+
     def test_entry_failure_invalidates_compiled_and_CPU_cache_once(self):
-        entry_class = next(
-            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LibEntry"
-        )
-        method = next(
-            n
-            for n in entry_class.body
-            if isinstance(n, ast.FunctionDef) and n.name == "_apply_flagtune"
-        )
-        scope = dict(ns)
-        exec(
-            compile(
-                ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])),
-                "<actual LibEntry selection>",
-                "exec",
-            ),
-            scope,
-        )
-        selected = []
-        tuner = SimpleNamespace(
-            _flagtune_op_id="test/op",
-            _flagtune_variant="general",
-            apply_flagtune=lambda arguments: selected.append(arguments) or False,
-            fn=JIT(),
-        )
+        apply_flagtune = ns["LibEntry"]._apply_flagtune
+        tuner = self.make()
+        tuner._flagtune_configs_for_mode = lambda *a: (tuner.configs, "default")
         args = (Tensor("int8"), Tensor("int8"), Tensor("float16"), 33)
         tuner.arg_names = tuner.fn.arg_names
         entry = SimpleNamespace(
@@ -496,21 +560,28 @@ class PortTests(unittest.TestCase):
         key = cmns["failure_key"](tuner, dict(zip(entry.arg_names, args)))
         cmns["_COST_MODEL_DISABLED_OPS"].add(key)
         # A newly failed identity clears previously compiled model launches.
-        with patch.object(time, "monotonic", return_value=160):
-            scope["_apply_flagtune"](entry, args, {})
+        model = ns["cost_model"]
+        key_lookup = patch.object(model, "failure_key", wraps=model.failure_key)
+        fuse_lookup = patch.object(
+            model, "is_auto_disabled", wraps=model.is_auto_disabled
+        )
+        with key_lookup as lookup, fuse_lookup as check:
+            apply_flagtune(entry, args, {})
+            lookup.assert_called_once()
+            check.assert_called_once_with(*key)
         self.assertFalse(entry.kernel_cache[0])
         self.assertFalse(entry._cpu_cache)
-        self.assertIs(selected[0]["A"], args[0])
+        self.assertIs(tuner._flagtune_mode, runtime.TuningMode.DEFAULT)
         # A stable failure state does not repeatedly discard compiled kernels.
         entry.kernel_cache[0]["cached"] = 1
-        scope["_apply_flagtune"](entry, args, {})
+        apply_flagtune(entry, args, {})
         self.assertTrue(entry.kernel_cache[0])
         # A failure in an unrelated identity must not flush healthy dtype caches.
         args[0].dtype = "float8_e4m3fn"
-        scope["_apply_flagtune"](entry, args, {})
+        apply_flagtune(entry, args, {})
         entry.kernel_cache[0]["healthy"] = 1
         args[0].dtype = "float8_e5m2"
-        scope["_apply_flagtune"](entry, args, {})
+        apply_flagtune(entry, args, {})
         self.assertIn("healthy", entry.kernel_cache[0])
 
 
