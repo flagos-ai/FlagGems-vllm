@@ -50,6 +50,7 @@ CAPABILITY = nvidia_capability()
 HOPPER = CAPABILITY is not None and CAPABILITY[0] == 9
 FP8_GPU = CAPABILITY is not None and CAPABILITY >= (8, 9)
 HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
+MTHREADS = flaggems_vllm.vendor_name == "mthreads" and torch.musa.is_available()
 # Hopper runs the tuned kernels, any other NVIDIA GPU with FP8 tensor cores the
 # portable path; both are tested here, and tests of the Hopper-only kernels say so.
 # Hygon DCU runs its own backend operator; those tests are named *_hygon_*.
@@ -57,22 +58,21 @@ requires_hopper = pytest.mark.skipif(not HOPPER, reason="requires NVIDIA Hopper 
 pytestmark = [
     pytest.mark.dsv41_o_proj,
     pytest.mark.skipif(
-        not (FP8_GPU or HYGON),
+        not (FP8_GPU or HYGON or MTHREADS),
         reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
-        "8.9+) or a Hygon DCU",
+        "8.9+), Hygon DCU or MThreads GPU",
     ),
 ]
 
 
 @pytest.fixture(autouse=True)
 def _backend_gate(request):
-    # Tests named *_hygon_* cover the Hygon backend operator; the rest need an
-    # NVIDIA GPU with FP8 tensor cores.
+    # Hygon tests exercise its INT8 transport; other backends share the public API tests.
     if "_hygon_" in request.node.name:
         if not HYGON:
             pytest.skip("requires Hygon DCU")
-    elif not FP8_GPU:
-        pytest.skip("requires an NVIDIA GPU with FP8 tensor cores")
+    elif HYGON:
+        pytest.skip("covered by Hygon-specific tests")
 
 
 # --------------------------------------------------------------------------
@@ -132,6 +132,11 @@ def ref_dsv41_o_proj(
     quantize_activation=True,
 ):
     """Step-by-step reference. Returns z [T, G * o_lora_rank] in fp32."""
+    if MTHREADS:
+        attn_out, positions, cos_sin_cache = (
+            t.cpu() for t in (attn_out, positions, cos_sin_cache)
+        )
+        w3, ws3 = w3.view(torch.uint8).cpu().view(torch.float8_e4m3fn), ws3.cpu()
     T = attn_out.shape[0]
     n_heads = n_groups * heads_per_group
     o = attn_out[:, :n_heads]  # drop padded heads
@@ -242,7 +247,10 @@ def test_dsv41_o_proj_accuracy(num_tokens, n_groups, hpg, rank):
         rank,
     )
     gems_assert_close(
-        res, ref.to(torch.bfloat16), torch.bfloat16, reduce_dim=hpg * HEAD_DIM
+        res.to(ref.device),
+        ref.to(torch.bfloat16),
+        torch.bfloat16,
+        reduce_dim=hpg * HEAD_DIM,
     )
     assert_relative_close(res, ref, n_groups, rank)
 
@@ -264,7 +272,7 @@ def test_dsv41_o_proj_quant_error_sanity(num_tokens):
         rank,
         quantize_activation=False,
     )
-    rel = (res - ref).norm() / ref.norm()
+    rel = (res.to(ref.device) - ref).norm() / ref.norm()
     assert rel < 5e-2, f"relative L2 error too large: {rel:.4f}"
 
 
@@ -316,6 +324,10 @@ def _bf16_weight(w, ws, n_groups, rank):
 
 def ref_dsv41_o_proj_bf16(attn_out, positions, cos_sin_cache, w16, n_groups, hpg, rank):
     """vLLM's non-quantizing branch: rotate into BF16, then a BF16 x BF16 GEMM."""
+    if MTHREADS:
+        attn_out, positions, cos_sin_cache, w16 = (
+            t.cpu() for t in (attn_out, positions, cos_sin_cache, w16)
+        )
     T = attn_out.shape[0]
     x = ref_inverse_rope(
         attn_out[:, : n_groups * hpg], positions, cos_sin_cache, NOPE_DIM, ROPE_DIM
@@ -342,6 +354,110 @@ def test_dsv41_o_proj_bf16_weight(num_tokens, n_groups, hpg, rank):
     w3 = w16.view(n_groups, rank, -1)
     res3 = call_gems(attn_out, pos, csc, w3, None, n_groups, hpg, rank)
     assert torch.equal(res3, res)
+
+
+@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.parametrize(
+    "weight_dtype,groups,tokens",
+    [("fp8", 1, 1), ("fp8", 8, 1), ("fp8", 1, 7), ("bf16", 2, 7), ("fp8", 8, 512)],
+)
+def test_dsv41_o_proj_strided_heads(weight_dtype, groups, tokens):
+    """Exercise decode and prefill on views with noncontiguous heads and padded tokens."""
+    hpg, rank = 8, 1024
+    wide, pos, csc, w, ws = make_inputs(
+        tokens, groups, hpg, rank, pad_heads=groups * hpg + 4
+    )
+    o = wide[:, ::2, :]
+    if weight_dtype == "bf16":
+        w = _bf16_weight(w, ws, groups, rank)
+        ws = None
+        ref = ref_dsv41_o_proj_bf16(o, pos, csc, w, groups, hpg, rank)
+        tol = 5e-3
+    else:
+        ref = ref_dsv41_o_proj(
+            o,
+            pos,
+            csc,
+            w.view(groups, rank, -1),
+            ws.view(groups, rank // QUANT_BLOCK, -1),
+            groups,
+            hpg,
+            rank,
+        )
+        tol = MAX_REL_ERR
+    res = call_gems(o, pos.to(torch.int32), csc, w, ws, groups, hpg, rank)
+    assert_relative_close(res, ref, groups, rank, max_rel=tol)
+
+
+@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_dsv41_o_proj_weight_updates_and_out_validation(tokens):
+    groups, hpg, rank = 1, 8, 128
+    o, pos, csc, w, ws = make_inputs(tokens, groups, hpg, rank)
+    args = (o, pos, csc, w, ws, groups, hpg, rank)
+    original = call_gems(*args)
+    ws.mul_(2)
+    torch.testing.assert_close(call_gems(*args), original * 2, rtol=0, atol=0)
+    # Model loaders can replace storage without incrementing the mutation counter.
+    ws.data = ws * 0.5
+    torch.testing.assert_close(call_gems(*args), original, rtol=0, atol=0)
+    saved_weight = w.view(torch.uint8).clone().view(w.dtype)
+    w.view(torch.uint8).zero_()
+    torch.testing.assert_close(
+        call_gems(*args), torch.zeros_like(original), rtol=0, atol=0
+    )
+    w.data = saved_weight
+    torch.testing.assert_close(call_gems(*args), original, rtol=0, atol=0)
+    with pytest.raises(ValueError):
+        call_gems(*args, out=original[:, :-1])
+    # This output is contiguous and has the correct shape, but aliases the input.
+    with pytest.raises(ValueError):
+        call_gems(*args, out=o.flatten()[: tokens * rank].view(tokens, rank))
+
+
+@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.parametrize("tokens,groups,hpg", [(1, 1, 8), (257, 2, 1)])
+def test_dsv41_o_proj_fp8_block_scales_and_nan(tokens, groups, hpg):
+    rank = 256
+    o, pos, cache, w, ws = make_inputs(tokens, groups, hpg, rank, seed=123)
+    w3 = w.view(groups, rank, hpg * HEAD_DIM)
+    ws3 = ws.view(groups, rank // QUANT_BLOCK, -1)
+    ws3[:, 0, 0] = -0.0
+    ws3[:, 1, 1].neg_()
+    args = (o, pos, cache, w3, ws3, groups, hpg, rank)
+    before = call_gems(*args)
+    reference = ref_dsv41_o_proj(*args)
+    assert_relative_close(before, reference, groups, rank)
+
+    # A live NaN enters every output channel of its group, including channels
+    # with a zero weight scale. Other groups and tokens stay independent.
+    o[-1, 0, 7] = float("nan")
+    after = call_gems(*args).view(tokens, groups, rank)
+    before = before.view_as(after)
+    assert torch.isnan(after[-1, 0]).all()
+    assert torch.equal(after[:-1], before[:-1])
+    assert torch.equal(after[-1, 1:], before[-1, 1:])
+
+
+@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.parametrize("groups,rank", [(16, 512), (17, 256)])
+def test_dsv41_o_proj_mthreads_partial_column_tile(groups, rank):
+    # The short-batch kernel projects five 32-column slices per CTA. Exercise
+    # partial rows and columns, both with and without four-group scheduling.
+    tokens, hpg = 97, 1
+    o, pos, cache, w, ws = make_inputs(tokens, groups, hpg, rank, pad_heads=2)
+    w = w.view(groups, rank, -1)
+    ws = ws.view(groups, rank // QUANT_BLOCK, -1)
+    ws[:, -1, 0].neg_()
+    ws[:, 0, 1].zero_()
+    storage = torch.full(
+        (tokens * groups * rank + 128,), 73, device=o.device, dtype=o.dtype
+    )
+    out = storage[:-128].view(tokens, groups * rank)
+    args = (o, pos, cache, w, ws, groups, hpg, rank)
+    assert call_gems(*args, out=out) is out
+    assert_relative_close(out, ref_dsv41_o_proj(*args), groups, rank)
+    assert (storage[-128:] == 73).all()
 
 
 def test_dsv41_o_proj_unsupported():
@@ -461,6 +577,8 @@ def fake_capability(monkeypatch):
     """Make the op believe the GPU has another compute capability (None: not an NVIDIA
     CUDA device). The kernels still run on the real GPU, so this tests which path the
     op picks, not how another GPU lowers it."""
+    if not FP8_GPU:
+        pytest.skip("requires an NVIDIA GPU with FP8 tensor cores")
     module = importlib.import_module("flaggems_vllm.ops.dsv41_o_proj")
 
     def set_capability(capability):

@@ -75,10 +75,10 @@ run_step() {
 
 run_all() {
     local result=0 op
-    printf 'Repository: %s\nResults: %s\nPerformance level: %s\nH100 baseline: %s\n' \
+    printf 'Repository: %s\nResults: %s\nPerformance level: %s\nNVIDIA baseline: %s\n' \
         "$repo_dir" "$run_dir" "$level" "${base_data:-$repo_dir/benchmark/base_data/}"
     printf 'Timing: no Graph; 10 warmup calls; mean of 50 device Event samples.\n'
-    printf 'Performance JSON/logs include hardware-normalized H100 comparisons.\n'
+    printf 'Performance JSON/logs include hardware-normalized NVIDIA baseline comparisons.\n'
     printf 'Below-target points are reported by the benchmarks; exit codes describe test execution.\n'
 
     if ! run_step environment "$python_bin" - <<'PY'
@@ -151,7 +151,7 @@ PYBASE
         done
     else
         result=1
-        printf 'Performance tests NOT RUN: H100 baseline check failed.\n'
+        printf 'Performance tests NOT RUN: NVIDIA baseline check failed.\n'
         for op in "${ops[@]}"; do
             printf 'performance_%s\tNOT_RUN\t0\tbaseline.log\n' "$op" >> "$summary"
         done

@@ -732,6 +732,14 @@ class Benchmark:
             ]
         return args, kwargs
 
+    def get_baseline_scaling_factor(self, record, dtype):
+        return lookup_scaling_factor(
+            Config.base_data,
+            vendor_name,
+            record.get("bottle_neck_unit"),
+            self.scaling_dtype or dtype,
+        )
+
     def run(self):
         if Config.query:
             self.init_default_config()
@@ -881,12 +889,7 @@ class Benchmark:
                             # away the hardware peak gap; missing factor -> raw
                             # ratio.
                             speedup = base_ms / metric.latency
-                            factor = lookup_scaling_factor(
-                                Config.base_data,
-                                vendor_name,
-                                base_rec.get("bottle_neck_unit"),
-                                self.scaling_dtype or dtype,
-                            )
+                            factor = self.get_baseline_scaling_factor(base_rec, dtype)
                             if factor:
                                 speedup /= factor
                             metric.compared_speedup = speedup

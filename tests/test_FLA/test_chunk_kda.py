@@ -21,13 +21,38 @@ import torch.nn.functional as F
 
 import flaggems_vllm
 from baseline import native_api
+from tests import conftest as cfg
 
 try:
     chunk_kda = import_module(
         f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
     ).chunk_kda
-except ModuleNotFoundError:
+except (ModuleNotFoundError, AttributeError):
+    # A vendor package may implement only part of the FLA surface (MetaX, for
+    # one, ships the fused-gate entry alone), so fall back to the portable ops
+    # binding instead of failing collection.
     from flaggems_vllm.ops.FLA import chunk_kda
+
+try:
+    fused_kda_gate = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).fused_kda_gate
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import fused_kda_gate
+
+try:
+    fused_kda_gate_beta = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).fused_kda_gate_beta
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import fused_kda_gate_beta
+
+try:
+    chunk_kda_fwd = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).chunk_kda_fwd
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import chunk_kda_fwd
 
 LOWER_BOUND = -5.0
 ASSERT_RATIO = 0.005
@@ -576,6 +601,7 @@ def _assert_close(
     ],
 )
 @pytest.mark.parametrize("ref_source", REF_SOURCES)
+@pytest.mark.chunk_kda
 @torch.inference_mode()
 def test_chunk_kda_matches_torch_reference(case, ref_source):
     torch.manual_seed(42)
@@ -615,3 +641,241 @@ def test_chunk_kda_matches_torch_reference(case, ref_source):
     else:
         assert actual_final is None
         assert expected_final is None
+
+
+@torch.inference_mode()
+def test_chunk_kda_batch_items_are_independent(monkeypatch):
+    """Batch item ``b`` must read its own rows, not item 0's.
+
+    Every per-head pointer in the Triton path advances by ``bos * HV``; a missed
+    batch offset leaves the later items reading uninitialised memory, which shows
+    up as a difference against the same rows run at ``B == 1``.  Comparing the two
+    needs no reference implementation and covers the whole forward.
+    """
+    monkeypatch.setenv("FLAGGEMS_CHUNK_KDA_BACKEND", "triton")
+    torch.manual_seed(11)
+    device = flaggems_vllm.device
+    B, T, H, D = 2, 512, 4, 64
+    dtype = torch.bfloat16
+    q = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    k = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    v = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    g = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    beta = torch.randn(B, T, H, device=device, dtype=dtype)
+    A_log = torch.log(
+        torch.empty(H, device=device, dtype=torch.float32).uniform_(1, 16)
+    )
+    dt_bias = torch.randn(H, D, device=device, dtype=torch.float32)
+    kwargs = {
+        "scale": D**-0.5,
+        "use_qk_l2norm_in_kernel": True,
+        "use_gate_in_kernel": True,
+        "use_beta_sigmoid_in_kernel": True,
+        "safe_gate": True,
+        "lower_bound": LOWER_BOUND,
+        "A_log": A_log,
+        "dt_bias": dt_bias,
+        "state_v_first": True,
+        "chunk_size": 16,
+        "output_final_state": True,
+    }
+
+    o_full, _ = chunk_kda(q, k, v, g, beta, **kwargs)
+    for b in range(B):
+        o_slice, _ = chunk_kda(
+            q[b : b + 1],
+            k[b : b + 1],
+            v[b : b + 1],
+            g[b : b + 1],
+            beta[b : b + 1],
+            **kwargs,
+        )
+        _assert_close(f"o[b={b}]", o_full[b : b + 1], o_slice)
+
+
+@pytest.mark.chunk_kda_fwd
+@torch.inference_mode()
+def test_chunk_kda_fwd_matches_torch_reference():
+    """The pre-activated entry must agree with the naive torch reference.
+
+    ``chunk_kda_fwd`` receives the per-token gate already in log space (the
+    kernel only cumsums it), while the reference rebuilds that gate from the raw
+    logits; both then run the same intra/inter arithmetic.
+    """
+    dtype = torch.float16
+    seq_len, H, HV, D = 512, 4, 4, 64
+    (q, k, v, g, beta), kwargs = _make_inputs(
+        seq_lens=[seq_len],
+        H=H,
+        HV=HV,
+        D=D,
+        scale=D**-0.5,
+        dtype=dtype,
+        state_v_first=False,
+        normal_inputs=True,
+        use_initial_state=False,
+        output_final_state=False,
+    )
+
+    g_new = _naive_kda_lowerbound_gate(
+        g, kwargs["A_log"], kwargs["dt_bias"], LOWER_BOUND
+    ).to(dtype)
+    beta_sig = torch.sigmoid(beta.float()).to(dtype)
+
+    o_ref = _reference_chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=kwargs["scale"],
+        initial_state=None,
+        output_final_state=False,
+        A_log=kwargs["A_log"],
+        dt_bias=kwargs["dt_bias"],
+        state_v_first=False,
+        cu_seqlens=kwargs["cu_seqlens"],
+    )
+    o_new = chunk_kda_fwd(
+        q,
+        k,
+        v,
+        g_new,
+        beta_sig,
+        scale=kwargs["scale"],
+        initial_state=None,
+        output_final_state=False,
+        cu_seqlens=kwargs["cu_seqlens"],
+    )
+    if isinstance(o_ref, tuple):
+        o_ref = o_ref[0]
+    if isinstance(o_new, tuple):
+        o_new = o_new[0]
+
+    _assert_close("o", o_new, o_ref, ref_source="torch")
+
+
+FUSED_GATE_KDA_CASES = [
+    (64, 8, 64, 64),
+    (1024, 8, 64, 64),
+]
+if cfg.QUICK_MODE:
+    FUSED_GATE_KDA_CASES = FUSED_GATE_KDA_CASES[:1]
+
+# The two gate entries are elementwise, so one shape is enough; 128 tokens span
+# several 16/64-token blocks on every backend.
+FUSED_GATE_SHAPE = (128, 8, 64)  # (T, H, K)
+GATE_ATOL = 1e-2
+GATE_RTOL = 1e-2
+
+
+def _reference_fused_gate(raw_g, A_log, dt_bias, *, lower_bound):
+    """Host-side fp32 form of the gate activation the gate kernels share.
+
+    Both ``fused_kda_gate`` and the gate output of ``fused_kda_gate_beta``
+    compute ``gate = lower_bound * sigmoid(exp(A_log) * (raw_g + dt_bias))``
+    when a ``lower_bound`` is given (vLLM's ``safe_gate``), and
+    ``gate = -exp(A_log) * softplus(raw_g + dt_bias)`` otherwise.  ``A_log`` is
+    ``[H]`` and ``dt_bias`` is ``[H, K]``; both broadcast over batch and tokens.
+    """
+    g = raw_g.float()
+    if dt_bias is not None:
+        g = g + dt_bias.float()
+    a = A_log.float().view(1, 1, -1, 1).exp()
+    if lower_bound is not None:
+        return lower_bound * torch.sigmoid(a * g)
+    return -a * F.softplus(g, beta=1.0, threshold=20.0)
+
+
+def _make_fused_gate_inputs(dtype):
+    """Raw gate/beta and the per-head gate parameters for the gate entries."""
+    seq_len, heads, key_dim = FUSED_GATE_SHAPE
+    device = flaggems_vllm.device
+    torch.manual_seed(2026)
+    raw_g = torch.randn(1, seq_len, heads, key_dim, device=device, dtype=dtype)
+    raw_beta = torch.randn(1, seq_len, heads, device=device, dtype=dtype)
+    A_log = torch.log(
+        torch.empty(heads, device=device, dtype=torch.float32).uniform_(1, 16)
+    )
+    dt_bias = torch.randn(heads, key_dim, device=device, dtype=torch.float32)
+    # 0.25 keeps most rows out of the sigmoid's saturated tails, where a wrong
+    # ``A_log`` broadcast or a dropped ``dt_bias`` would still look right.
+    return raw_g * 0.25, raw_beta, A_log, dt_bias
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "lower_bound", [LOWER_BOUND, None], ids=["safe_gate", "softplus"]
+)
+@pytest.mark.fused_kda_gate
+@torch.inference_mode()
+def test_fused_kda_gate_matches_torch_reference(dtype, lower_bound):
+    """``fused_kda_gate`` against the fp32 elementwise reference.
+
+    Covers both activation branches: the ``lower_bound`` safe gate that the KDA
+    forward uses and the softplus form vLLM uses when ``lower_bound`` is None.
+    """
+    raw_g, _, A_log, g_bias = _make_fused_gate_inputs(dtype)
+
+    actual = fused_kda_gate(
+        raw_g, A_log, raw_g.shape[-1], g_bias, lower_bound=lower_bound
+    )
+
+    assert actual.shape == raw_g.shape
+    assert actual.dtype == torch.float32
+    assert torch.isfinite(actual).all()
+
+    expected = _reference_fused_gate(raw_g, A_log, g_bias, lower_bound=lower_bound)
+    torch.testing.assert_close(
+        actual, expected, atol=GATE_ATOL, rtol=GATE_RTOL, msg="gate vs torch"
+    )
+    # The activation is negative on both branches; a sign flip is a real
+    # failure that the 1e-2 budget would otherwise hide.
+    assert torch.equal(actual < 0, expected < 0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "lower_bound", [LOWER_BOUND, None], ids=["safe_gate", "softplus"]
+)
+@pytest.mark.fused_kda_gate_beta
+@torch.inference_mode()
+def test_fused_kda_gate_beta_matches_torch_reference(dtype, lower_bound):
+    """``fused_kda_gate_beta`` = ``fused_kda_gate`` plus ``sigmoid(raw_beta)``.
+
+    vLLM's fused prefill materialises the gate and the beta in one launch.  The
+    gate half is the same elementwise kernel ``fused_kda_gate`` runs, and the
+    beta half is exactly ``sigmoid(raw_beta)``; both equivalences are asserted
+    next to the fp32 reference so a drift in either half is caught.
+    """
+    raw_g, raw_beta, A_log, dt_bias = _make_fused_gate_inputs(dtype)
+
+    gate, beta = fused_kda_gate_beta(raw_g, raw_beta, A_log, dt_bias, lower_bound)
+
+    assert gate.shape == raw_g.shape
+    assert gate.dtype == torch.float32
+    assert beta.shape == raw_beta.shape
+    assert beta.dtype == torch.float32
+    assert torch.isfinite(gate).all()
+    assert torch.isfinite(beta).all()
+
+    expected_gate = _reference_fused_gate(
+        raw_g, A_log, dt_bias, lower_bound=lower_bound
+    )
+    torch.testing.assert_close(
+        gate, expected_gate, atol=GATE_ATOL, rtol=GATE_RTOL, msg="gate vs torch"
+    )
+    torch.testing.assert_close(
+        beta,
+        torch.sigmoid(raw_beta.float()),
+        atol=GATE_ATOL,
+        rtol=GATE_RTOL,
+        msg="sigmoid(beta) vs torch",
+    )
+    torch.testing.assert_close(
+        gate,
+        fused_kda_gate(raw_g, A_log, raw_g.shape[-1], dt_bias, lower_bound=lower_bound),
+        atol=GATE_ATOL,
+        rtol=GATE_RTOL,
+        msg="gate vs fused_kda_gate",
+    )

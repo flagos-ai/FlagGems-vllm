@@ -374,6 +374,25 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_fwd
+  description: 'KDA prefill forward for vLLM inference. Chunked delta-rule attention
+    over sequence-first Q/K/V with a log2 gate and a pre-sigmoided beta:
+    the intra-chunk step picks a 32 or 64 token kernel per shape, the
+    state propagation runs a segmented parallel scan, and the CUDA
+    path overlaps contiguous stages through programmatic dependent
+    launch. Returns attention output and optionally an FP32 final
+    state.
+    '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.chunk_kda_fwd
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
+
 - id: chunk_kda_fwd_h
   description: Ascend prepared KDA H stage with resident FP32 VK state and BF16 snapshots.
   for:
@@ -700,6 +719,10 @@ ops:
     compute, an FP8 wo_a runs in INT8 with the same per-128 activation scales,
 
     and a BF16 wo_a is read in place without a full copy.
+
+    MThreads S5000 uses native block-scaled FP8 grouped GEMM and also supports
+
+    unquantized BF16 weights.
 
     '
   for:
@@ -1074,6 +1097,32 @@ ops:
   - Quantization
   stages:
   - beta: '5.4'
+- id: fused_kda_gate
+  description: 'KDA gate activation: softplus with the configured beta and threshold,
+    optional lower bound, scaled by the per-head A_log table and accumulated into
+    the supplied g_bias buffer. '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.fused_kda_gate
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
+- id: fused_kda_gate_beta
+  description: 'KDA gate and beta activation in one pass: softplus gate scaled by
+    A_log plus the sigmoid of the raw beta logits, both written as FP32 tensors for
+    the chunked kernels. '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda._fused_kda_gate_beta
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: fused_kimi_k3_mla_decode_q_concat_ds_mla_insert
   description: Concatenate Kimi-K3 decode queries and store scaled E4M3FN latent
     groups, four FP32 scales and the positional key in a 656-byte paged cache row.
@@ -1253,6 +1302,24 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: fused_norm_rope
+  description: |
+    DeepSeek-V3.2 (DSA) preprocessing in one launch: Q RMSNorm, KV RMSNorm plus
+    interleaved RoPE with a fused concat-and-cache MLA insert (bf16, per-tensor
+    FP8 or fp8_ds_mla), indexer-K LayerNorm plus RoPE (interleaved or NeoX) plus
+    UE8M0 FP8 quantization and packed indexer-cache insert, and the top-k buffer
+    clear. The generic kernel keeps the vLLM 2D (token, part) grid; the Hopper
+    backend narrows it to (token, 3) and vectorizes the interleaved RoPE.
+  for:
+    - vllm.models.deepseek_v32.common.kernels.fused_norm_rope
+  labels:
+    - fused
+    - vLLM
+    - DeepSeekV3.2
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
 - id: fused_q
   description: |
     Fuse MQA query RoPE and FP8 packing with indexer query RoPE,
@@ -1379,6 +1446,21 @@ ops:
     state-slot tables in [pool, H, V, K] layout.
   for:
   - vllm.models.kimi_k3.nvidia.ops.third_party.kda.fused_recurrent.fused_recurrent_kda_fwd
+  labels:
+  - fused
+  - FLA
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
+- id: fused_recurrent_kda_packed_decode
+  description: |
+    Kimi-K3 / KimiLinear single-token packed post-conv KDA decode with fused QK
+    L2 normalization, bounded or softplus gate activation, beta sigmoid, and
+    in-place [pool, H, V, K] state updates.
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.third_party.kda.fused_recurrent.fused_recurrent_kda_packed_decode
   labels:
   - fused
   - FLA
