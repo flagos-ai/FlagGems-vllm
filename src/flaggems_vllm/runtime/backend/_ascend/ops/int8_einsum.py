@@ -25,18 +25,12 @@ from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 
 _REQUIRED_NATIVE_CUBE_OPS = (
-    "HARD_EVENT_M_MTE1",
-    "HARD_EVENT_MTE1_M",
-    "HARD_EVENT_MTE1_MTE2",
-    "HARD_EVENT_MTE2_MTE1",
     "QUANT_MODE_NO_QUANT",
     "data_copy_gm2l1_nd2nz",
     "fixpipe_l0c2gm",
     "load_data_l12l0a",
     "load_data_l12l0b",
     "mmad_s8",
-    "set_flag",
-    "wait_flag",
 )
 
 
@@ -56,6 +50,9 @@ def _native_cube_ops_available() -> bool:
     ascend_ops = importlib.import_module(
         "triton.experimental.tle.language.dsa.ascend.custom_ops"
     )
+    dsa = importlib.import_module("triton.experimental.tle.language.dsa")
+    if not (hasattr(dsa, "tile_set_flag") and hasattr(dsa, "tile_wait_flag")):
+        return False
     exported = vars(ascend_ops)
     return all(name in exported for name in _REQUIRED_NATIVE_CUBE_OPS)
 

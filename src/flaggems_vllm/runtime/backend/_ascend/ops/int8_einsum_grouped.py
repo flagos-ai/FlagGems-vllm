@@ -19,14 +19,15 @@ import triton.experimental.tle.language.raw as tle_raw
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 from triton.experimental.tle.language.dsa.ascend.custom_ops import (
-    HARD_EVENT_M_MTE1,
-    HARD_EVENT_MTE1_M,
-    HARD_EVENT_MTE1_MTE2,
-    HARD_EVENT_MTE2_MTE1,
     QUANT_MODE_NO_QUANT,
 )
 
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
+
+# CommonIR tile.Pipe IDs for the Cube and its two memory-transfer engines.
+TILE_PIPE_M = tl.constexpr(0)
+TILE_PIPE_MTE1 = tl.constexpr(2)
+TILE_PIPE_MTE2 = tl.constexpr(3)
 
 _K_DIM = tl.constexpr(4096)
 _N_DIM = tl.constexpr(1024)
@@ -146,10 +147,10 @@ def _cube_mmad_chunk4(
         # Wait for the prior M-pipe matmul on this L0 bank; across 512-wide L1
         # chunks we keep both banks hot instead of draining at chunk boundaries.
         if ks >= 2:
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, l0_bank)
+            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
         else:
             if not is_first_chunk:
-                tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, l0_bank)
+                tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
         for m_blk in tl.static_range(0, m_fracts):
             tle_raw.call(
                 "ascend_load_data_l12l0a",
@@ -176,8 +177,8 @@ def _cube_mmad_chunk4(
                 0,
                 0,
             )
-        tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_M, l0_bank)
-        tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_M, l0_bank)
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
         if DB_L0C:
             if l0_bank == 0:
                 c_out = tle.dsa.to_tensor(c_l0_0, writable=True)
@@ -229,7 +230,7 @@ def _cube_mmad_chunk4(
             )
             tle.dsa.to_buffer(c_out, bind_buffer=c_l0_0)
             c_fix = tle.dsa.to_tensor(c_l0_0, writable=False)
-        tle_raw.call("ascend_set_flag", HARD_EVENT_M_MTE1, l0_bank)
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
             (p_ptr + ks * tile_elems).to(tl.uint64),
@@ -278,15 +279,15 @@ def _split_cube_kernel(
             _copy_chunk_to_l1(
                 X, Y, a_l1_0, b_l1_0, row, col, actual_rows, 0, BM, BN, True
             )
-            tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, 0)
+            tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
             for pair in range(_L1_CHUNKS // 2):
                 for bank in tl.static_range(2):
                     ch = pair * 2 + bank
                     next_bank = 1 - bank
                     if ch + 1 < _L1_CHUNKS:
                         if ch >= 1:
-                            tle_raw.call(
-                                "ascend_wait_flag", HARD_EVENT_MTE1_MTE2, next_bank
+                            tle.dsa.tile_wait_flag(
+                                TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1 - bank
                             )
                         if next_bank == 0:
                             _copy_chunk_to_l1(
@@ -316,8 +317,8 @@ def _split_cube_kernel(
                                 BN,
                                 True,
                             )
-                        tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, next_bank)
-                    tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE2_MTE1, bank)
+                        tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 1 - bank)
+                    tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, bank)
                     p_chunk = p_tile + ch * _GROUPS_PER_CHUNK * tile_elems
                     if bank == 0:
                         _cube_mmad_chunk4(
@@ -343,11 +344,11 @@ def _split_cube_kernel(
                             True,
                             ch == 0,
                         )
-                    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_MTE2, bank)
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, 0)
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, 1)
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_MTE2, 0)
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_MTE2, 1)
+                    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, bank)
+            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
+            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
+            tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
+            tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1)
 
 
 @triton.jit
@@ -436,16 +437,14 @@ def _mix_cube_stage(
         _copy_chunk_to_l1(
             X, Y, a_l1_0, b_l1_0, row, col, actual_rows, 0, BM, BN, TRANSPOSED
         )
-        tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, 0)
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
         for pair in range(_L1_CHUNKS // 2):
             for bank in tl.static_range(2):
                 ch = pair * 2 + bank
                 next_bank = 1 - bank
                 if ch + 1 < _L1_CHUNKS:
                     if ch >= 1:
-                        tle_raw.call(
-                            "ascend_wait_flag", HARD_EVENT_MTE1_MTE2, next_bank
-                        )
+                        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1 - bank)
                     if next_bank == 0:
                         _copy_chunk_to_l1(
                             X,
@@ -474,8 +473,8 @@ def _mix_cube_stage(
                             BN,
                             TRANSPOSED,
                         )
-                    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, next_bank)
-                tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE2_MTE1, bank)
+                    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 1 - bank)
+                tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, bank)
                 al.sync_block_wait(
                     "vector", "cube", 2 + bank, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX
                 )
@@ -504,14 +503,14 @@ def _mix_cube_stage(
                         DB_L0C,
                         ch == 0,
                     )
-                tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_MTE2, bank)
+                tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, bank)
                 al.sync_block_set(
                     "cube", "vector", bank, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2
                 )
-        tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, 0)
-        tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, 1)
-        tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_MTE2, 0)
-        tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_MTE2, 1)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1)
     for bank in tl.static_range(2):
         al.sync_block_wait(
             "vector", "cube", 2 + bank, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX
