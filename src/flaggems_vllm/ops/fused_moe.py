@@ -18,6 +18,7 @@ import os
 from enum import Enum
 from typing import Any, Optional
 
+import flag_gems
 import torch
 import triton
 import triton.language as tl
@@ -26,7 +27,7 @@ import yaml
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
 from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.runtime import device, torch_device_fn
-from flaggems_vllm.utils import pointwise_dynamic, tl_extra_shim
+from flaggems_vllm.utils import pointwise_dynamic
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
 logger = logging.getLogger(__name__)
@@ -680,7 +681,7 @@ def apply_moe_activation(
     output: torch.Tensor,
     input: torch.Tensor,
 ) -> torch.Tensor:
-    """Apply MoE activation with the local Triton kernels."""
+    """Apply MoE activation (pure PyTorch / FlagGems Triton)."""
     assert input.dim() == 2, "Input must be 2D"
     assert output.dim() == 2, "Output must be 2D"
     if activation.is_gated:
@@ -701,22 +702,22 @@ def apply_moe_activation(
     elif activation == MoEActivation.GELU:
         N = output.size(-1)
         gate, up = input[:, :N], input[:, N:]
-        _moe_gelu_and_mul_kernel(gate, up, out0=output)
+        output.copy_(flag_gems.gelu(gate, approximate="none") * up)
     elif activation == MoEActivation.SWIGLUSTEP:
         N = output.size(-1)
         gate, up = input[:, :N], input[:, N:]
-        _moe_sigmoid_and_mul_kernel(gate, up, out0=output)
+        output.copy_(flag_gems.sigmoid(gate) * up)
     elif activation == MoEActivation.RELU2:
         N = output.size(-1)
         gate, up = input[:, :N], input[:, N:]
-        _moe_relu2_and_mul_kernel(gate, up, out0=output)
+        output.copy_(flag_gems.relu(gate).square() * up)
 
     elif activation == MoEActivation.SILU_NO_MUL:
-        _moe_silu_kernel(input, out0=output)
+        output.copy_(flag_gems.silu(input))
     elif activation == MoEActivation.GELU_NO_MUL:
-        _moe_gelu_kernel(input, out0=output)
+        output.copy_(flag_gems.gelu(input, approximate="none"))
     elif activation == MoEActivation.RELU2_NO_MUL:
-        _moe_relu2_kernel(input, out0=output)
+        output.copy_(flag_gems.square(flag_gems.relu(input)))
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 
@@ -1034,67 +1035,6 @@ def _silu_and_mul_kernel(x, y):
     x_fp32 = x.to(tl.float32)
     x_silu = tl.fdiv(x_fp32, (1.0 + tl.exp(-x_fp32)))
     return x_silu * y
-
-
-@triton.jit
-def _moe_gelu_value(x):
-    x_fp32 = x.to(tl.float32)
-    return 0.5 * x_fp32 * (1.0 + tl_extra_shim.erf(x_fp32 * 0.7071067811865476))
-
-
-@triton.jit
-def _moe_sigmoid_value(x):
-    x_fp32 = x.to(tl.float32)
-    return tl.fdiv(1.0, 1.0 + tl.exp(-x_fp32))
-
-
-@triton.jit
-def _moe_silu_value(x):
-    x_fp32 = x.to(tl.float32)
-    return tl.fdiv(x_fp32, 1.0 + tl.exp(-x_fp32))
-
-
-@triton.jit
-def _moe_relu2_value(x):
-    x_fp32 = x.to(tl.float32)
-    relu = tl.where(x_fp32 > 0.0, x_fp32, 0.0)
-    return relu * relu
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def _moe_gelu_and_mul_kernel(x, y):
-    return _moe_gelu_value(x) * y
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def _moe_sigmoid_and_mul_kernel(x, y):
-    return _moe_sigmoid_value(x) * y
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def _moe_relu2_and_mul_kernel(x, y):
-    return _moe_relu2_value(x) * y
-
-
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
-@triton.jit
-def _moe_silu_kernel(x):
-    return _moe_silu_value(x)
-
-
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
-@triton.jit
-def _moe_gelu_kernel(x):
-    return _moe_gelu_value(x)
-
-
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
-@triton.jit
-def _moe_relu2_kernel(x):
-    return _moe_relu2_value(x)
 
 
 @triton.jit
