@@ -238,6 +238,53 @@ def test_apply_rotary_pos_emb_inplace_matches_reference(rotary_interleaved, dtyp
     utils.gems_assert_close(k_out, k_ref.squeeze(0).to(dtype), dtype)
 
 
+@pytest.mark.apply_rotary_pos_emb
+@pytest.mark.parametrize("head_dim", [128] if cfg.QUICK_MODE else [128, 160, 192, 256])
+@pytest.mark.parametrize("rotary_interleaved", [False, True])
+def test_apply_rotary_pos_emb_inplace_head_tiles_fp64(
+    monkeypatch, head_dim, rotary_interleaved
+):
+    from flaggems_vllm.ops import rotary_embedding
+
+    monkeypatch.setattr(rotary_embedding, "_HAS_REORDER_LOOP_LOADS", False)
+    dtype = torch.bfloat16 if utils.bf16_is_supported else torch.float16
+    device = flaggems_vllm.device
+    n_tokens, q_heads, k_heads, max_position = 2048, 10, 3, 4096
+    generator = torch.Generator().manual_seed(9344)
+    q_cpu = torch.randn(n_tokens, q_heads, head_dim, generator=generator).to(dtype)
+    k_cpu = torch.randn(n_tokens, k_heads, head_dim, generator=generator).to(dtype)
+    positions_cpu = torch.randint(max_position, (n_tokens,), generator=generator)
+    cos_cpu, sin_cpu = _get_rope_cos_sin(
+        max_position, head_dim, torch.float32, base=1e6, device="cpu"
+    )
+    cos, sin = torch.cat((cos_cpu, sin_cpu), dim=-1).to(device).chunk(2, dim=-1)
+    positions = torch.empty(n_tokens * 2, device=device, dtype=torch.int64)[::2]
+    positions.copy_(positions_cpu)
+
+    q_ref, k_ref = _torch_apply_rotary_pos_emb(
+        q_cpu.unsqueeze(0),
+        k_cpu.unsqueeze(0),
+        cos_cpu.double(),
+        sin_cpu.double(),
+        positions_cpu.unsqueeze(0),
+        rotary_interleaved,
+    )
+    for _ in range(3):
+        q = q_cpu.to(device, copy=True)
+        k = k_cpu.to(device, copy=True)
+        q_out, k_out = flaggems_vllm.apply_rotary_pos_emb(
+            q, k, cos, sin, positions, rotary_interleaved, inplace=True
+        )
+        assert q_out.data_ptr() == q.data_ptr()
+        assert k_out.data_ptr() == k.data_ptr()
+        torch.testing.assert_close(
+            q_out.cpu().double(), q_ref.squeeze(0), atol=0.032, rtol=0
+        )
+        torch.testing.assert_close(
+            k_out.cpu().double(), k_ref.squeeze(0), atol=0.032, rtol=0
+        )
+
+
 # --- Ascend TensorView: 507035 regression -----------------------------------
 # A tl.device_assert inside the Ascend TensorView RoPE kernel makes the device
 # raise 507035 "vector core execution is abnormal" on CANN 9.1.0 + triton 3.5.1

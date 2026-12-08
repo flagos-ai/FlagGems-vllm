@@ -20,6 +20,7 @@ import torch
 import flaggems_vllm
 
 from . import base, consts
+from .conftest import Config
 
 
 class RopeBenchmark(base.GenericBenchmark):
@@ -27,6 +28,35 @@ class RopeBenchmark(base.GenericBenchmark):
         # self.shapes is a list of tuples, each containing three elements:
         # (batch, num_heads, seq_len, head_size).
         return []
+
+
+class InplaceRopeBenchmark(base.GenericBenchmark):
+    DEFAULT_SHAPE_DESC = "tokens, q_heads, k_heads, head_dim, interleaved"
+    DEFAULT_SHAPES = [
+        (tokens, q_heads, k_heads, head_dim, interleaved)
+        for tokens, q_heads, k_heads, head_dim in [
+            (1, 1, 1, 64),
+            (128, 8, 1, 128),
+            (2048, 16, 4, 128),
+            (8192, 16, 4, 256),
+        ]
+        for interleaved in [False, True]
+    ]
+
+    def set_shapes(self, shape_file_path=None):
+        if Config.query or Config.bench_level == consts.BenchLevel.CORE:
+            self.shapes = self.DEFAULT_SHAPES
+        else:
+            self.shapes = self.set_more_shapes()
+
+    def set_more_shapes(self):
+        return [
+            (tokens, q_heads, k_heads, head_dim, interleaved)
+            for tokens in [1, 128, 2048, 8192]
+            for q_heads, k_heads in [(1, 1), (8, 1), (16, 4)]
+            for head_dim in [64, 128, 256]
+            for interleaved in [False, True]
+        ]
 
 
 def get_rope_cos_sin(max_seq_len, dim, dtype, base=10000, device=flaggems_vllm.device):
@@ -93,5 +123,53 @@ def test_apply_rotary_pos_emb():
         torch_op=torch_apply_rotary_pos_emb,
         gems_op=flaggems_vllm.apply_rotary_pos_emb,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+def inplace_rope_input_fn(shape, dtype, device):
+    tokens, q_heads, k_heads, head_dim, interleaved = shape
+    q = torch.randn(tokens, q_heads, head_dim, device=device, dtype=dtype)
+    k = torch.randn(tokens, k_heads, head_dim, device=device, dtype=dtype)
+    # Exact quarter turns keep values bounded across repeated in-place launches.
+    cos = torch.zeros(4096, head_dim // 2, device=device)
+    sin = torch.ones_like(cos)
+    positions = torch.randint(0, 4096, (tokens,), device=device)
+    yield q, k, cos, sin, positions, {
+        "rotary_interleaved": interleaved,
+        "inplace": True,
+    }
+
+
+def torch_inplace_rope(q, k, cos, sin, positions, rotary_interleaved, inplace):
+    cos = cos[positions].unsqueeze(1)
+    sin = sin[positions].unsqueeze(1)
+
+    def rotate(x):
+        x = x.float()
+        if rotary_interleaved:
+            first, second = x[..., ::2], x[..., 1::2]
+            return torch.stack(
+                (first * cos - second * sin, second * cos + first * sin), dim=-1
+            ).flatten(-2)
+        first, second = x.chunk(2, dim=-1)
+        return torch.cat(
+            (first * cos - second * sin, second * cos + first * sin), dim=-1
+        )
+
+    q.copy_(rotate(q))
+    k.copy_(rotate(k))
+    return q, k
+
+
+@pytest.mark.apply_rotary_pos_emb
+def test_apply_rotary_pos_emb_inplace():
+    bench = InplaceRopeBenchmark(
+        input_fn=inplace_rope_input_fn,
+        op_name="apply_rotary_pos_emb_inplace",
+        torch_op=torch_inplace_rope,
+        gems_op=flaggems_vllm.apply_rotary_pos_emb,
+        dtypes=consts.FLOAT_DTYPES,
+        is_inplace=True,
     )
     bench.run()
