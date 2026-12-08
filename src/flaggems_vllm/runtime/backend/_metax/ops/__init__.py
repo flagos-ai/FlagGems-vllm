@@ -82,6 +82,7 @@ from flaggems_vllm.runtime.backend._metax.ops.qsa_mqa import qwen4_qsa_mqa_paged
 from flaggems_vllm.runtime.backend._metax.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._metax.ops.qsa_select_paged_prefill import (
     qsa_select_paged_prefill,
+)
 from flaggems_vllm.runtime.backend._metax.ops.run_kda_projection_overlap import (
     run_kda_projection_overlap,
 )
