@@ -351,6 +351,35 @@ def test_native_host_signatures(by_block, call_style, dim):
         assert (buf.transpose(1, 2)[untouched] == -37).all()
 
 
+@pytest.mark.kda_recoverssm_verify
+def test_ragged_window_with_partial_key_and_value_tiles():
+    case = Case(
+        "partial_tiles",
+        [1, 3, 2, 8],
+        window=8,
+        heads=2,
+        head_dim=70,
+        null_requests=(2,),
+    )
+    inputs = build(case, torch.float16, gems.device)
+    value_dim = 37
+    inputs["v"] = inputs["v"][..., :value_dim].contiguous()
+    inputs["checkpoint_state"] = inputs["checkpoint_state"][:, :, :value_dim, :]
+    records = inputs["records"]
+    records.correction = records.correction[..., :value_dim]
+    records.correction.fill_(-37)
+    records.key_gate.fill_(-37)
+
+    expected, corr, written = reference(case, inputs)
+    actual = gems.kda_recoverssm_verify(**inputs)
+    torch.testing.assert_close(
+        actual.to(expected), expected, rtol=0, atol=OUT_TOL[actual.dtype]
+    )
+    assert_records_match(case, inputs, records, corr, written)
+    for buf in (records.correction, records.key_gate):
+        assert (buf.transpose(1, 2)[~written.to(buf.device)] == -37).all()
+
+
 def _run_overlong_window(by_block):
     case = Case("overlong", [6, 2], window=4, heads=1, head_dim=32)
     inputs = build(case, torch.float16, gems.device)
