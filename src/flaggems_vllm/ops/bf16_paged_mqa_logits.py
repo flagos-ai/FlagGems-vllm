@@ -24,11 +24,13 @@ hardcoded shape constants as source-level literals for zero-constexpr dispatch.
 """
 
 import logging
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -47,21 +49,43 @@ def _kernel_H32_D128(
     next_n,
     max_ctx,
     stride_bt,
+    context_starts_ptr=None,
+    physical_pages=0,
+    HAS_RANGE: tl.constexpr = False,
 ):
-    pid_row = tl.program_id(0)
+    pid_row = tl.program_id(0).to(tl.int64) if HAS_RANGE else tl.program_id(0)
     pid_blk = tl.program_id(1)
 
     ctx_len = tl.load(context_lens_ptr + pid_row)
-    # block_size=64 hardcoded for H=32 specialization
     kv_pos = pid_blk * 64
-    if kv_pos >= ctx_len:
-        return
+    pos_range = tl.arange(0, 64)
+    out_base = pid_row * max_ctx + kv_pos
+    if HAS_RANGE:
+        ctx_start = tl.maximum(0, tl.load(context_starts_ptr + pid_row))
+        ctx_len = tl.minimum(ctx_len, max_ctx)
+        in_window = (
+            (ctx_start < ctx_len) & (kv_pos < ctx_len) & (kv_pos + 64 > ctx_start)
+        )
+        phys_blk = tl.load(
+            block_table_ptr + (pid_row // next_n) * stride_bt + pid_blk,
+            mask=in_window,
+            other=-1,
+        ).to(tl.int64)
+        if (phys_blk < 0) | (phys_blk >= physical_pages):
+            # Store the masked page without reading Q/K or running the dot.
+            tl.store(
+                logits_ptr + out_base + pos_range,
+                -float("inf"),
+                kv_pos + pos_range < max_ctx,
+            )
+            return
+    else:
+        if kv_pos >= ctx_len:
+            return
 
     # H=32, D=128 hardcoded for this specialization
     h_range = tl.arange(0, 32)
     d_range = tl.arange(0, 128)
-    # block_size=64 hardcoded
-    pos_range = tl.arange(0, 64)
 
     # Load Q [32, 128] bf16 → transpose to [128, 32]
     q_base = pid_row * (32 * 128)
@@ -73,8 +97,9 @@ def _kernel_H32_D128(
     w = tl.load(weights_ptr + pid_row * 32 + h_range, eviction_policy="evict_last")
 
     # Load K [64, 128] bf16 from paged cache
-    b_idx = pid_row // next_n
-    phys_blk = tl.load(block_table_ptr + b_idx * stride_bt + pid_blk)
+    if not HAS_RANGE:
+        b_idx = pid_row // next_n
+        phys_blk = tl.load(block_table_ptr + b_idx * stride_bt + pid_blk)
     # block_size=64, D=128 hardcoded
     k_offs = phys_blk * (64 * 128) + pos_range[:, None] * 128 + d_range[None, :]
     k_block = tl.load(kv_cache_ptr + k_offs, eviction_policy="evict_first")
@@ -87,10 +112,18 @@ def _kernel_H32_D128(
     scores = tl.maximum(scores, scores * 0.0)
     logits_val = tl.sum(scores * w[None, :], axis=1)
 
-    # Store (mask only the last partial block)
-    out_base = pid_row * max_ctx + kv_pos
-    # block_size=64 hardcoded
-    if kv_pos + 64 <= ctx_len:
+    if HAS_RANGE:
+        positions = kv_pos + pos_range
+        masked = tl.where(
+            (positions >= ctx_start) & (positions < ctx_len), logits_val, -float("inf")
+        )
+        tl.store(
+            logits_ptr + out_base + pos_range,
+            masked,
+            positions < max_ctx,
+            eviction_policy="evict_first",
+        )
+    elif kv_pos + 64 <= ctx_len:
         tl.store(
             logits_ptr + out_base + pos_range,
             logits_val,
@@ -286,4 +319,86 @@ def bf16_paged_mqa_logits(
             num_warps=4,
         )
 
+    return logits
+
+
+@lru_cache(maxsize=None)
+def _is_c550(device):
+    return "c550" in torch.cuda.get_device_name(device).lower()
+
+
+def bf16_paged_mqa_prefill_logits(
+    q,
+    kv_cache,
+    weights,
+    context_starts,
+    context_lens,
+    block_table,
+    max_context_len,
+):
+    """Compute C550 BF16 paged MQA scores for paired prefill bounds.
+
+    Q has shape [batch, queries, 32, 128], weights [batch * queries, 32],
+    KV [pages, 64, 1, 128] and both INT32 bounds [batch, queries].
+    context_starts and context_lens are the inclusive start and exclusive
+    end. Bounds are clipped to [0, max_context_len]. The INT32 block table
+    maps each batch row's logical pages and may share rows with zero stride.
+
+    Return contiguous FP32 [batch * queries, max_context_len] logits.
+    Empty ranges, positions outside each range and invalid physical pages
+    contain negative infinity. All inputs are on the same C550 device.
+    Except for the block table, the input tensors must be contiguous.
+    """
+    if runtime.device.vendor_name != "metax" or not q.is_cuda or not _is_c550(q.device):
+        raise NotImplementedError("MetaX C550 is required")
+
+    if q.ndim != 4 or q.shape[2:] != (32, 128):
+        raise ValueError("Expected BF16 prefill queries [batch, queries, 32, 128]")
+    batch, queries = q.shape[:2]
+    rows = batch * queries
+    if not (
+        kv_cache.ndim == 4
+        and kv_cache.shape[1:] == (64, 1, 128)
+        and weights.shape == (rows, 32)
+        and context_starts.shape == context_lens.shape == (batch, queries)
+        and block_table.ndim == 2
+        and block_table.shape[0] == batch
+        and type(max_context_len) is int
+        and 0 <= max_context_len <= block_table.shape[1] * 64
+    ):
+        raise ValueError("Invalid BF16 paged prefill MQA shapes or context bound")
+
+    contiguous = q, kv_cache, weights, context_starts, context_lens
+    if not (
+        q.dtype == kv_cache.dtype == torch.bfloat16
+        and weights.dtype == torch.float32
+        and context_starts.dtype
+        == context_lens.dtype
+        == block_table.dtype
+        == torch.int32
+        and all(t.is_contiguous() and t.device == q.device for t in contiguous)
+        and block_table.device == q.device
+        and block_table.stride(1) == 1
+    ):
+        raise ValueError("Invalid BF16 paged prefill MQA dtype, device or layout")
+
+    logits = torch.empty((rows, max_context_len), dtype=torch.float32, device=q.device)
+    if rows and max_context_len:
+        with torch.cuda.device(q.device):
+            _kernel_H32_D128[(rows, triton.cdiv(max_context_len, 64))](
+                q,
+                kv_cache,
+                weights,
+                context_lens,
+                block_table,
+                logits,
+                queries,
+                max_context_len,
+                block_table.stride(0),
+                context_starts,
+                kv_cache.shape[0],
+                HAS_RANGE=True,
+                num_warps=4,
+                num_stages=1,
+            )
     return logits
