@@ -317,3 +317,52 @@ def test_dense_decode(dtype, reference, seq_q, h_q, batch, seqlen, varlen):
         native_q, native_cache, table, lengths, head_dim_v, causal=True
     )
     assert_dense_w8a8_close(actual, expected)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not (IS_HCU and SUPPORTED), reason="Requires HCU dense INT8 MLA")
+def test_hcu_staged_decode_partial_pages():
+    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+        prepare_flash_mla_with_kvcache_w8a8,
+    )
+
+    torch.manual_seed(1707)
+    device = flaggems_vllm.device
+    q = torch.randn((4, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((256, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.randperm(256, device=device, dtype=torch.int32).view(4, 64)
+    lengths = torch.tensor([1, 63, 65, 127], device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    # Force the staged fallback with a small CTA grid; pad the last page with NaNs.
+    for row, length in enumerate(lengths.tolist()):
+        page = table[row, (length - 1) // 64]
+        kr[page, length % 64 :].fill_(float("nan"))
+        ks[page, length % 64 :].fill_(float("nan"))
+    handle, actual = prepare_flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, num_splits=1
+    )
+    assert handle.staged and not handle.has_native_pv
+    assert_dense_w8a8_close(actual, torch_reference(query, kv, table, lengths, 512))
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not (IS_HCU and SUPPORTED), reason="Requires HCU dense INT8 MLA")
+def test_hcu_small_head_replay_updates_lengths():
+    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+        prepare_flash_mla_with_kvcache_w8a8,
+    )
+
+    torch.manual_seed(1707)
+    device = flaggems_vllm.device
+    q = torch.randn((128, 1, 16, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((8, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(8, device=device, dtype=torch.int32).repeat(128, 1)
+    lengths = torch.full((128,), 65, device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    handle, _ = prepare_flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, initial_cache_seqlens=[65] * 128
+    )
+    lengths[::2] = 511
+    assert_dense_w8a8_close(handle(), torch_reference(query, kv, table, lengths, 512))

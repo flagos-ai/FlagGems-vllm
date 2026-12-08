@@ -326,6 +326,21 @@ def load_mla_buffer_u32x4(Base, ByteOffset, Mask):
 
 
 @triton.jit
+def mla_probability_offset(head, element, MH: tl.constexpr, UNIT: tl.constexpr):
+    # Adjacent lanes read neighboring heads. Wide PV consumes two such loads per group.
+    width: tl.constexpr = 16 if MH >= 128 else 8
+    head_group: tl.constexpr = 64 if MH >= 128 and MH % 64 == 0 else 8
+    GROUP: tl.constexpr = width // UNIT
+    HG: tl.constexpr = head_group if MH % head_group == 0 else MH
+    return (
+        (head // HG) * HG * (64 // UNIT)
+        + (element // GROUP) * HG * GROUP
+        + (head % HG) * GROUP
+        + element % GROUP
+    )
+
+
+@triton.jit
 def load_mla_probability_pair(Base, Offset, Mask):
     a, b, c, d = load_mla_buffer_u32x4(Base, Offset.to(tl.uint32) * 8, Mask)
     return a.to(tl.uint64) | (b.to(tl.uint64) << 32), c.to(tl.uint64) | (
@@ -396,6 +411,7 @@ def native_int8_mla_pv_wide(
     heads = ht * 128 + local_heads
     groups = tle.gpu.set_layout(tl.arange(0, 4), tle.gpu.SlicedEncoding(0, C))
     ph = heads
+    valid_heads = (mh % 128 == 0) | (ph < mh)
     pg = groups
     length = tl.load(Lengths + batch * LENGTH_STRIDE)
     pages = tl.cdiv(length, 64)
@@ -461,8 +477,8 @@ def native_int8_mla_pv_wide(
                 first_token[:, None] * (KV_STRIDES[1] // 4) + features[None, :] * 4,
                 (first_token[:, None] + 1) * (KV_STRIDES[1] // 4)
                 + features[None, :] * 4,
-                page_idx * 64 + first_token[:, None] < length,
-                page_idx * 64 + first_token[:, None] + 1 < length,
+                page_idx < pages,
+                page_idx < pages,
             )
             low_pair = interleave_mla_pv_bytes(first, second, 0x05010400)
             high_pair = interleave_mla_pv_bytes(first, second, 0x07030602)
@@ -491,14 +507,18 @@ def native_int8_mla_pv_wide(
             page_idx = group * PAGE_GROUP + page_offset
             scale = tl.load(
                 Weight + (batch * CAPACITY + page_idx) * mh + (ph),
-                (ph < mh) & (page_idx < pages),
+                valid_heads & ((PAGE_GROUP == 1) | (page_idx < pages)),
                 0.0,
             )
             for half in tl.static_range(2):
-                poffset = ph[:, None] * 16 + half * 8 + pg[None, :] * 2
+                poffset = mla_probability_offset(
+                    ph[:, None], half * 8 + pg[None, :] * 2, mh, 4
+                )
                 probability_base = Packed + (batch * CAPACITY + page_idx) * mh * 16
                 p0, p1 = load_mla_probability_pair(
-                    probability_base, poffset, (ph[:, None] < mh) & (page_idx < pages)
+                    probability_base,
+                    poffset,
+                    valid_heads[:, None] & ((PAGE_GROUP == 1) | (page_idx < pages)),
                 )
                 high0, low0 = quantize_mla_p16_word(p0, scale[:, None], NORMALIZED)
                 high1, low1 = quantize_mla_p16_word(p1, scale[:, None], NORMALIZED)
@@ -593,7 +613,6 @@ def mla_probability_scale(max_scaled, QUANT_MAX: tl.constexpr):
 @triton.jit
 def accumulate_int8_pv(
     KVBase,
-    Valid,
     PHigh,
     PLow,
     Rescale,
@@ -602,10 +621,11 @@ def accumulate_int8_pv(
     OFFSET: tl.constexpr,
     BASE: tl.constexpr,
 ):
+    # K/V pages have 64 allocated rows; masked tokens contribute zero probability.
     # Two INT8 products preserve the softmax probabilities to about 14 bits.
     # Reload V in small tiles to bound live registers and shared-memory usage.
     dims = OFFSET + tl.arange(0, 128)
-    value = tl.load(KVBase + dims[None, :], Valid[:, None], 0)
+    value = tl.load(KVBase + dims[None, :])
     high = tl.dot(tl.trans(value), tl.trans(PHigh), out_dtype=tl.int32)
     # At 64 tokens the combined INT32 magnitude is bounded by 133169152.
     combined = tl.dot(tl.trans(value), tl.trans(PLow), high * BASE, out_dtype=tl.int32)
@@ -722,7 +742,7 @@ def dense_int8_mla_kernel(
         if PRELOAD_Q:
             for chunk in tl.static_range(512 // QK_BLOCK):
                 dims = chunk * QK_BLOCK + content_dims
-                key = tl.load(kv_base + dims[None, :], valid[:, None], 0)
+                key = tl.load(kv_base + dims[None, :])
                 content_raw = tl.dot(
                     key, tl.trans(query_tiles[chunk]), content_raw, out_dtype=tl.int32
                 )
@@ -731,7 +751,7 @@ def dense_int8_mla_kernel(
             for chunk in range(4):
                 dims = chunk * 128 + content_dims
                 q = tl.load(q_base + dims[None, :], heads[:, None] < merged_heads, 0)
-                key = tl.load(kv_base + dims[None, :], valid[:, None], 0)
+                key = tl.load(kv_base + dims[None, :])
                 content_raw = tl.dot(key, tl.trans(q), content_raw, out_dtype=tl.int32)
         kr = tl.load(
             KR
@@ -774,16 +794,16 @@ def dense_int8_mla_kernel(
             high = high_raw.to(tl.int8)
             low = (quant - (high_raw << 7)).to(tl.int8)
         acc0 = accumulate_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc0, 0, PV_BASE
+            kv_base, high, low, rescale, probability_scale, acc0, 0, PV_BASE
         )
         acc1 = accumulate_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc1, 128, PV_BASE
+            kv_base, high, low, rescale, probability_scale, acc1, 128, PV_BASE
         )
         acc2 = accumulate_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc2, 256, PV_BASE
+            kv_base, high, low, rescale, probability_scale, acc2, 256, PV_BASE
         )
         acc3 = accumulate_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc3, 384, PV_BASE
+            kv_base, high, low, rescale, probability_scale, acc3, 384, PV_BASE
         )
         maximum = next_maximum
     out_dims = tl.arange(0, 128)
@@ -841,19 +861,29 @@ def dense_int8_mla_merge(
     batch, head = tl.program_id(0), tl.program_id(1)
     # Keep split reduction layout compiler-inferred; 1D SlicedEncoding trips
     # SliceEncodingAttr rank>=2 verification on FlagTree >= 0.7.1a1.
-    splits = tl.arange(0, SPLITS)
+    splits = tl.arange(0, triton.next_power_of_2(SPLITS))
     dims = tl.arange(0, 512)
     merged_heads = H * SQ
-    maxima = tl.load(Stats + (splits * 2 * B + batch) * merged_heads + head)
+    maxima = tl.load(
+        Stats + (splits * 2 * B + batch) * merged_heads + head,
+        splits < SPLITS,
+        -float("inf"),
+    )
     maximum = tl.max(maxima, 0)
     safe_maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
     weights = tl.exp2(maxima - safe_maximum)
-    sums = tl.load(Stats + ((splits * 2 + 1) * B + batch) * merged_heads + head)
+    sums = tl.load(
+        Stats + ((splits * 2 + 1) * B + batch) * merged_heads + head,
+        splits < SPLITS,
+        0.0,
+    )
     denominator = tl.sum(sums * weights, 0)
     values = tl.load(
         Partial
         + ((splits[:, None] * B + batch) * merged_heads + head) * 512
-        + dims[None, :]
+        + dims[None, :],
+        (splits < SPLITS)[:, None],
+        0.0,
     )
     output = tl.sum(values * weights[:, None], 0) / tl.where(
         denominator > 0, denominator, 1.0
@@ -980,7 +1010,7 @@ def _staged_int8_mla_qk(
                         + chunk * QK_BLOCK
                         + dims[:, None]
                     )
-                key_t = tl.load(key_pointer, valid[None, :], 0)
+                key_t = tl.load(key_pointer)
                 content = tl.dot(query_tiles[chunk], key_t, content, out_dtype=tl.int32)
         else:
             if NOPE_TOKEN_FIRST:
@@ -999,7 +1029,7 @@ def _staged_int8_mla_qk(
                         key_pointer = page_base + (kv_offsets + chunk * QK_BLOCK)
                     else:
                         key_pointer = kb + chunk * QK_BLOCK + dims[None, :]
-                    k = tl.load(key_pointer, valid[:, None], 0)
+                    k = tl.load(key_pointer)
                     content = tl.dot(k, qt, content, out_dtype=tl.int32)
             else:
                 for chunk in range(512 // QK_BLOCK):
@@ -1018,7 +1048,7 @@ def _staged_int8_mla_qk(
                             + chunk * QK_BLOCK
                             + dims[:, None]
                         )
-                    kt = tl.load(key_pointer, valid[None, :], 0)
+                    kt = tl.load(key_pointer)
                     content = tl.dot(q, kt, content, out_dtype=tl.int32)
         if NOPE_TOKEN_FIRST:
             content = tl.trans(content)
@@ -1034,8 +1064,6 @@ def _staged_int8_mla_qk(
             )
         kr_t = tl.load(
             KR + page * KR_STRIDES[0] + rd[:, None] + tokens[None, :] * KR_STRIDES[1],
-            valid[None, :],
-            0,
         )
         if PAGES == 1:
             qs = tl.load(
@@ -1067,11 +1095,13 @@ def _staged_int8_mla_qk(
             query_length = tl.maximum(length - SQ + queries + 1, 0)
         else:
             query_length = tl.full((BH,), length, tl.int32)
-        score = tl.where(
-            page_idx * 64 + tokens[None, :] < query_length[:, None],
-            score,
-            -float("inf"),
-        )
+        # A full earlier page is visible to every query in the 32-head tile.
+        if BH != 32 or (page_idx + 1) * 64 > length - SQ + 1:
+            score = tl.where(
+                page_idx * 64 + tokens[None, :] < query_length[:, None],
+                score,
+                -float("inf"),
+            )
         maximum = tl.max(score, 1)
         safe = tl.where(maximum == -float("inf"), 0.0, maximum)
         prob = tl.exp2(score - safe[:, None])
@@ -1083,18 +1113,16 @@ def _staged_int8_mla_qk(
         code = (normalized + 0.5).to(tl.int32)
         if REBASE_PACKED:
             packed_base = mla_buffer_base(
-                Packed
-                + ((batch.to(tl.int64) * CAPACITY + page_idx) * mh + ht * BH) * 64,
+                Packed + (batch.to(tl.int64) * CAPACITY + page_idx) * mh * 64,
                 PACKED_ALIGNMENT,
             )
-            local_heads = tl.arange(0, BH)
-            offset = local_heads[:, None] * 64 + tokens[None, :]
+            offset = mla_probability_offset(heads[:, None], tokens[None, :], mh, 1)
             # Convert through INT32 before truncation: 65535 exceeds signed INT16.
             tl.store(packed_base + offset, code.to(tl.int16), heads[:, None] < mh)
         else:
-            offset = (
-                (batch * CAPACITY + page_idx) * mh + heads[:, None]
-            ) * 64 + tokens[None, :]
+            offset = (batch * CAPACITY + page_idx) * mh * 64 + mla_probability_offset(
+                heads[:, None], tokens[None, :], mh, 1
+            )
             # Convert through INT32 before truncation: 65535 exceeds signed INT16.
             tl.store(Packed + offset, code.to(tl.int16), heads[:, None] < mh)
         stat_base = (batch * (3 * CAPACITY) + page_idx) * mh + heads
@@ -1185,7 +1213,9 @@ def _staged_int8_mla_requant(
     heads = ht * BH + tl.arange(0, BH)
     tokens = tl.arange(0, 64)
     base = (batch * CAPACITY + page) * mh + heads
-    offset = base[:, None] * 64 + tokens[None, :]
+    offset = (batch * CAPACITY + page) * mh * 64 + mla_probability_offset(
+        heads[:, None], tokens[None, :], mh, 1
+    )
     raw = tl.load(Packed + offset, heads[:, None] < mh, 0).to(tl.int32) & 65535
     scale = tl.load(Weight + base, heads < mh, 0.0)
     normalized = tl.minimum(raw.to(tl.float32) * scale[:, None], 127.0)
@@ -1234,9 +1264,9 @@ def _staged_int8_mla_pv(
             valid[None, :],
             0,
         )
-        offset = ((batch * CAPACITY + page_idx) * mh + heads[None, :]) * 64 + tokens[
-            :, None
-        ]
+        offset = (batch * CAPACITY + page_idx) * mh * 64 + mla_probability_offset(
+            heads[None, :], tokens[:, None], mh, 1
+        )
         code = tl.load(Packed + offset, heads[None, :] < mh, 0)
         high = code.to(tl.int8)
         low = (code >> 8).to(tl.int8)
@@ -1284,6 +1314,7 @@ def native_int8_mla_pv(
     heads = ht * 64 + local_heads
     groups = tle.gpu.set_layout(tl.arange(0, 4), tle.gpu.SlicedEncoding(0, C))
     ph = heads
+    valid_heads = (mh % 64 == 0) | (ph < mh)
     pg = groups
     length = tl.load(Lengths + batch * LENGTH_STRIDE)
     pages = tl.cdiv(length, 64)
@@ -1362,7 +1393,7 @@ def native_int8_mla_pv(
                 KV
                 + page * (KV_STRIDES[0] // 4)
                 + (first_token[:, None] * (KV_STRIDES[1] // 4) + features[None, :]),
-                page_idx * 64 + first_token[:, None] < length,
+                page_idx < pages,
                 0,
             )
             second = tl.load(
@@ -1372,7 +1403,7 @@ def native_int8_mla_pv(
                     (first_token[:, None] + 1) * (KV_STRIDES[1] // 4)
                     + features[None, :]
                 ),
-                page_idx * 64 + first_token[:, None] + 1 < length,
+                page_idx < pages,
                 0,
             )
             low_pair = interleave_mla_pv_bytes(first, second, 0x05010400)
@@ -1402,14 +1433,18 @@ def native_int8_mla_pv(
             page_idx = group * PAGE_GROUP + page_offset
             scale = tl.load(
                 Weight + (batch * CAPACITY + page_idx) * mh + (ph),
-                (ph < mh) & (page_idx < pages),
+                valid_heads & ((PAGE_GROUP == 1) | (page_idx < pages)),
                 0.0,
             )
             for half in tl.static_range(2):
-                poffset = ph[:, None] * 16 + half * 8 + pg[None, :] * 2
+                poffset = mla_probability_offset(
+                    ph[:, None], half * 8 + pg[None, :] * 2, mh, 4
+                )
                 probability_base = Packed + (batch * CAPACITY + page_idx) * mh * 16
                 p0, p1 = load_mla_probability_pair(
-                    probability_base, poffset, (ph[:, None] < mh) & (page_idx < pages)
+                    probability_base,
+                    poffset,
+                    valid_heads[:, None] & ((PAGE_GROUP == 1) | (page_idx < pages)),
                 )
                 high0, low0 = quantize_mla_p16_word(p0, scale[:, None])
                 high1, low1 = quantize_mla_p16_word(p1, scale[:, None])
@@ -1613,6 +1648,7 @@ def small_head_int8_mla_pv(
         tl.arange(0, 2), tle.gpu.SlicedEncoding(0, tle.gpu.SlicedEncoding(2, C))
     )
     ph = heads
+    valid_heads = (mh % 32 == 0) | (ph < mh)
     pg = groups
     length = tl.load(Lengths + batch * LENGTH_STRIDE)
     pages = tl.cdiv(length, 64)
@@ -1673,14 +1709,14 @@ def small_head_int8_mla_pv(
                 KV
                 + page * (KV_STRIDES[0] // 4)
                 + (token[:, None] * (KV_STRIDES[1] // 4) + features[None, :]),
-                page_idx * 64 + token[:, None] < length,
+                page_idx < pages,
                 0,
             )
             second = tl.load(
                 KV
                 + page * (KV_STRIDES[0] // 4)
                 + ((token[:, None] + 1) * (KV_STRIDES[1] // 4) + features[None, :]),
-                page_idx * 64 + token[:, None] + 1 < length,
+                page_idx < pages,
                 0,
             )
             low_pair = interleave_mla_pv_bytes(first, second, 0x05010400)
@@ -1713,21 +1749,19 @@ def small_head_int8_mla_pv(
             page_idx = group * PAGE_GROUP + page_offset
             scale = tl.load(
                 Weight + (batch * CAPACITY + page_idx) * mh + (ph),
-                (ph < mh) & (page_idx < pages),
+                valid_heads & ((PAGE_GROUP == 1) | (page_idx < pages)),
                 0.0,
             )
             for half in tl.static_range(2):
-                offset = (
-                    ph[:, None, None] * 16
-                    + half * 8
-                    + pg[None, None, :] * 2
-                    + tle.gpu.set_layout(tl.full((32, 2, 4), 0, tl.int32), C)
-                )
+                offset = mla_probability_offset(
+                    ph[:, None, None], half * 8 + pg[None, None, :] * 2, mh, 4
+                ) + tle.gpu.set_layout(tl.full((32, 2, 4), 0, tl.int32), C)
                 probability_base = Packed + (batch * CAPACITY + page_idx) * mh * 16
                 p0, p1 = load_mla_probability_pair(
                     probability_base,
                     offset,
-                    (ph[:, None, None] < mh) & (page_idx < pages),
+                    valid_heads[:, None, None]
+                    & ((PAGE_GROUP == 1) | (page_idx < pages)),
                 )
                 h0, l0 = quantize_mla_p16_word(p0, scale[:, None, None])
                 h1, l1 = quantize_mla_p16_word(p1, scale[:, None, None])

@@ -493,7 +493,9 @@ class FlashMLAInt8PreparedHandle:
         with torch_device_fn.device(query.device):
             if self.staged:
                 merged_heads = self.queries * self.heads
-                page_group = 4 if merged_heads > 128 else 1
+                page_group = (
+                    4 if merged_heads >= 128 else 2 if merged_heads == 64 else 1
+                )
                 qk_heads = min(128, triton.next_power_of_2(merged_heads))
                 qk_block = 256 if merged_heads in (32, 64) else 128
                 pv_heads = self.pv_head_tile
@@ -809,37 +811,8 @@ def prepare_flash_mla_with_kvcache_w8a8(
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("softmax_scale must be finite and positive")
     num_splits = _as_split_count(num_splits)
-    if num_splits is None:
-        splits = min(
-            16,
-            triton.next_power_of_2(
-                max(
-                    1,
-                    triton.cdiv(
-                        (8 if queries * heads == 16 else 4)
-                        * _get_num_sms(q_nope.device),
-                        max(1, batch * triton.cdiv(queries * heads, 16)),
-                    ),
-                )
-            ),
-        )
-        if queries * heads == 16:
-            # Limit page work per partition for long requests with small heads.
-            length_splits = min(
-                16, triton.next_power_of_2(triton.cdiv(block_table.shape[1], 16))
-            )
-            # Preserve the supported range of the original workspace check.
-            if length_splits * batch * queries * heads * 512 * 4 < 2**31:
-                splits = max(splits, length_splits)
-        splits = min(splits, max(1, triton.next_power_of_2(block_table.shape[1])))
-    else:
-        splits = num_splits
-    if (
-        isinstance(splits, bool)
-        or not isinstance(splits, int)
-        or splits not in (1, 2, 4, 8, 16)
-    ):
-        raise ValueError("num_splits must be one of 1, 2, 4, 8, 16")
+    estimated_pages = block_table.shape[1]
+    uniform_hint = False
     for label, certificate in (
         ("initial_cache_seqlens", initial_cache_seqlens),
         ("max_cache_seqlens", max_cache_seqlens),
@@ -851,6 +824,45 @@ def prepare_flash_mla_with_kvcache_w8a8(
             raise ValueError(f"{label} must hold one length per batch entry")
         if values and max(values) > block_table.shape[1] * 64:
             raise ValueError(f"{label} exceeds the block table capacity")
+        if label == "initial_cache_seqlens" and values:
+            # This hint sizes the grid only. Kernels read live lengths on every replay.
+            estimated_pages = max(1, (sum(values) + batch * 32) // (batch * 64))
+            uniform_hint = min(values) == max(values)
+    if num_splits is not None and (
+        isinstance(num_splits, bool)
+        or not isinstance(num_splits, int)
+        or num_splits not in (1, 2, 4, 8, 16)
+    ):
+        raise ValueError("num_splits must be one of 1, 2, 4, 8, 16")
+    if num_splits is None:
+        sm_count = _get_num_sms(q_nope.device)
+        splits = min(
+            16,
+            triton.next_power_of_2(
+                max(
+                    1,
+                    triton.cdiv(
+                        (8 if queries * heads == 16 else 4) * sm_count,
+                        max(1, batch * triton.cdiv(queries * heads, 16)),
+                    ),
+                )
+            ),
+        )
+        if queries * heads == 16:
+            # Limit page work per partition for long requests with small heads.
+            length_splits = min(
+                16, triton.next_power_of_2(triton.cdiv(estimated_pages, 16))
+            )
+            # Preserve the supported range of the original workspace check.
+            if length_splits * batch * queries * heads * 512 * 4 < 2**31:
+                splits = max(splits, length_splits)
+            if uniform_hint and batch >= sm_count and estimated_pages <= 256:
+                # Equal-length partitions need enough CTAs to occupy the CUs.
+                # Rounding up to a power of two adds partials and another partial wave.
+                splits = min(splits, triton.cdiv(8 * sm_count, batch))
+        splits = min(splits, max(1, triton.next_power_of_2(block_table.shape[1])))
+    else:
+        splits = num_splits
     validate_dense_outputs(out, lse, q_nope, q_rope.dtype, head_dim_v)
     if out is not None and not _aligned16(out.data_ptr()):
         raise ValueError("out must be 16B aligned for the INT8 PV kernels")
