@@ -43,8 +43,7 @@ CUSTOM_OPS_SPEC = importlib.util.find_spec(
 )
 if (
     CUSTOM_OPS_SPEC is not None
-    and hasattr(tle.dsa, "tile_set_flag")
-    and hasattr(tle.dsa, "tile_wait_flag")
+    and {"tile_set_flag", "tile_wait_flag"}.issubset(vars(tle.dsa))
 ):
     from triton.experimental.tle.language.dsa.ascend import (
         custom_ops as ascend_custom_ops,
