@@ -94,8 +94,7 @@ def _load_kda_token(
 
 
 @triton.jit
-def _kda_step(state, prepared, v, last):
-    q, k, kq, decay, beta = prepared
+def _kda_step(state, q, k, kq, decay, beta, v, last):
     # Project the rank-one update onto q directly. Only a subsequent token
     # needs the full updated [BV, K] state.
     state_k = tl.sum(state * (k * decay)[None, :], axis=1)
@@ -256,9 +255,14 @@ def _kda_verify_tile(
                 K,
                 USE_LOWER_BOUND,
             )
+            q, normalized_k, kq, decay, beta = prepared
             state, correction, out = _kda_step(
                 state,
-                prepared,
+                q,
+                normalized_k,
+                kq,
+                decay,
+                beta,
                 v,
                 token_offset == SPEC_QUERY_LEN - 1 or token_offset + 1 == query_len,
             )

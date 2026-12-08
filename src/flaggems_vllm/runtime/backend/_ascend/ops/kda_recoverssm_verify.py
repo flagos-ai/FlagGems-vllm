@@ -137,9 +137,16 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
                 v = tl.load(
                     v_ptr + token * stride_v_token + pid_h * V + current_offs_v
                 ).to(tl.float32)
+                # Ascend JIT treats tuple arguments as constexpr. Keep the token
+                # table local and pass each runtime tensor to the shared step.
+                q, k, kq, decay, beta = prepared_tokens[token_offset]
                 state, correction, out = _kda_step(
                     state,
-                    prepared_tokens[token_offset],
+                    q,
+                    k,
+                    kq,
+                    decay,
+                    beta,
                     v,
                     token_offset == SPEC_QUERY_LEN - 1 or token_offset + 1 == query_len,
                 )
