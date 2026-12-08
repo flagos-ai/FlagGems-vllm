@@ -138,6 +138,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_ascend/ops/gdn_w8a16_int8.py": [
         "tests/test_gdn_w8a16.py"
     ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/gdn_w8a16_int8.py": [
+        "tests/test_gdn_w8a16.py"
+    ],
     # The Ascend pack/unpack overrides have both a shared test and an
     # Ascend-only one. matching_targets_for_stem returns on the exact match
     # (tests/test_pack_seq.py), so the _ascend file needs naming here or it

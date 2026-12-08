@@ -77,6 +77,7 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
+from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
@@ -129,6 +130,7 @@ __all__ = [
     "inplace_fused_experts",
     "int8_einsum",
     "megapreattention",
+    "mhc_pre_broadcast",
     "moe_unpermute",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
