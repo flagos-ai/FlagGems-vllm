@@ -24,7 +24,7 @@ def _dense_reference(
     pack_requests,
     pack_queries,
     end,
-    scale,
+    sm_scale,
     *,
     max_context_len,
     out,
@@ -33,7 +33,7 @@ def _dense_reference(
     position = torch.arange(max_context_len, device=q.device)
     blocks = table[0, position // 64].long()
     keys = kv[blocks, position % 64, 0].float()
-    scores = (q.float() @ keys.T) * scale
+    scores = (q.float() @ keys.T) * sm_scale
     scores = scores.masked_fill(position >= end[:, None, None], float("-inf"))
     out[0].copy_(torch.softmax(scores, dim=-1) @ keys[:, :512])
     out[1].copy_(scores.amax(dim=-1))
