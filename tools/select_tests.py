@@ -107,6 +107,22 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_dsv41_o_proj.py",
     ],
     **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
+            "tests/test_megagate_mthreads.py",
+            "tests/test_megagate_mthreads_launches.py",
+        ]
+        for name in (
+            "megagate.py",
+            "_megagate_native.py",
+            "_megagate_qwen.py",
+            "_megagate_qwen2048.mu",
+            "_megagate_qwen4096.mu",
+            "_megagate_dsv4.mu",
+            "_megagate_dsv32.mu",
+            "_megagate_dsv32_route.h",
+        )
+    },
+    **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "tests/test_megapreattention.py"
         ]
@@ -354,6 +370,21 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_deep_gemm_fp8_o_proj.py",
         "benchmark/test_dsv41_o_proj.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_mthreads/ops/{name}": [
+            "benchmark/test_megagate_mthreads.py"
+        ]
+        for name in (
+            "megagate.py",
+            "_megagate_native.py",
+            "_megagate_qwen.py",
+            "_megagate_qwen2048.mu",
+            "_megagate_qwen4096.mu",
+            "_megagate_dsv4.mu",
+            "_megagate_dsv32.mu",
+            "_megagate_dsv32_route.h",
+        )
+    },
     **{
         f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
             "benchmark/test_megapreattention.py"
