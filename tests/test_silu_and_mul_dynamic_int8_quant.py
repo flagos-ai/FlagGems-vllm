@@ -23,6 +23,16 @@ def _reference(gate_up):
     return codes[:, : activated.shape[1]], scales
 
 
+def _assert_native_scales(actual, expected):
+    # A rounded reciprocal can shift a nonnegative FP32 scale by one ULP.
+    torch.testing.assert_close(
+        actual.view(torch.int32).to(torch.int64),
+        expected.view(torch.int32).to(torch.int64),
+        rtol=0,
+        atol=1,
+    )
+
+
 def _input(rows, width, seed):
     generator = torch.Generator().manual_seed(seed)
     inputs = torch.randn((rows, 2 * width), generator=generator)
@@ -44,7 +54,7 @@ def test_silu_and_mul_dynamic_int8_quant(rows, width):
     codes, scales = flaggems_vllm.silu_and_mul_dynamic_int8_quant(gate_up)
     expected_codes, expected_scales = _reference(gate_up)
     torch.testing.assert_close(codes, expected_codes, rtol=0, atol=0)
-    torch.testing.assert_close(scales, expected_scales, rtol=0, atol=0)
+    _assert_native_scales(scales, expected_scales)
     assert codes.dtype == torch.int8 and codes.shape == (rows, width)
     assert scales.dtype == torch.float32 and scales.shape == (rows, 1)
 
@@ -78,7 +88,7 @@ def test_silu_and_mul_dynamic_int8_quant_graph():
     graph.replay()
     expected_codes, expected_scales = _reference(gate_up)
     torch.testing.assert_close(codes, expected_codes, rtol=0, atol=0)
-    torch.testing.assert_close(scales, expected_scales, rtol=0, atol=0)
+    _assert_native_scales(scales, expected_scales)
 
 
 @pytest.mark.silu_and_mul_dynamic_int8_quant
