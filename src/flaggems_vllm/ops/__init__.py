@@ -167,6 +167,7 @@ from flaggems_vllm.ops.gelu_and_mul import gelu_and_mul
 from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
+from flaggems_vllm.ops.hc_expand import hc_expand
 from flaggems_vllm.ops.indexer_k_quant_and_cache import indexer_k_quant_and_cache
 from flaggems_vllm.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.ops.instance_norm import instance_norm
@@ -482,6 +483,7 @@ __all__ = [
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",
+    "hc_expand",
     "hc_gate_mix",
     "hc_head_fused_kernel",
     "hc_silu",
