@@ -1157,6 +1157,10 @@ class LibEntry(triton.KernelInterface):
         self._param_names = tuple(self.signature.parameters)
         self._kernel_params = frozenset(p.name for p in self.jit_function.params)
 
+    @cached_property
+    def cache_key(self) -> str:
+        return self.jit_function.cache_key
+
     @staticmethod
     def _contains_flagtune_tuner(fn):
         while not isinstance(fn, triton.runtime.JITFunction):

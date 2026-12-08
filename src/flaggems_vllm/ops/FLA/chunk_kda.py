@@ -28,8 +28,12 @@ constraints are satisfied, generic TLE otherwise, and finally Triton. Set
 ``FLAGGEMS_CHUNK_KDA_BACKEND`` to ``strict_tle``, ``tle``, or ``triton`` to
 force a backend; the default is ``auto``.
 
-``fused_kda_gate_beta`` is the standalone gate (+beta) activation pass used
-when a caller cannot fuse the activation into a consumer kernel.
+``chunk_kda_with_fused_gate_fwd`` and ``chunk_kda_fwd_with_cumulative_g`` are
+FLA-compatible thin wrappers over ``chunk_kda_fwd_infer_triton``: they only
+forward the matching ``use_*`` flags (plus ``cumulative_g`` for the latter) and
+the state layout. ``fused_kda_gate_beta`` is the standalone gate (+beta)
+activation pass used when a caller cannot fuse the activation into a consumer
+kernel.
 """
 
 from __future__ import annotations
@@ -638,6 +642,8 @@ else:
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
     "fused_kda_gate_chunk_cumsum",
@@ -4256,6 +4262,226 @@ def _kda_fwd_h_o_triton(
     return o, final_state
 
 
+def chunk_kda_fwd_with_cumulative_g(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_size: int = 16,
+    safe_gate: bool = False,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    state_v_first: bool = False,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Cumulative-gate KDA forward (vLLM ``_chunk_kda_fwd_with_cumulative_g`` shape).
+
+    ``g`` must already be the chunk-local cumulative gate in log2 space and
+    ``beta`` already activated.  ``safe_gate`` is accepted for signature parity:
+    with a cumulative ``g`` the activation already happened, so it does not
+    change the result.  ``out`` receives the output in place; unlike vLLM we
+    never alias ``v`` when ``out`` is omitted.  Per-segment checkpoints are not
+    materialised, so ``checkpoint_state``/``checkpoint_offsets`` must be None.
+    """
+    # The kernels build no autograd graph, so a caller that wants gradients would
+    # silently get a detached result.  Gate on the inputs rather than on
+    # `torch.is_grad_enabled()`: vLLM calls this under the ambient grad mode of
+    # the surrounding inference step, which is enabled but never differentiated.
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size not in (16, 32):
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g requires chunk_size=16 or 32, got "
+            f"{chunk_size}"
+        )
+    o, final_state = chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=chunk_size,
+        cumulative_g=True,
+        safe_gate=safe_gate,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
+def _is_npu_device() -> bool:
+    """True on Ascend NPU devices (``torch.npu``), where only TLE is exercised."""
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return False
+    try:
+        return bool(npu.is_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _inline_gate_preferred() -> bool:
+    """Whether to fuse the gate activation into the intra kernel by default.
+
+    ``FG_KDA_FUSED_INLINE`` overrides this either way.  Fusing drops a launch
+    and a full read/write of the ``[B, T, H, K]`` gate tensor, but the intra
+    kernel then carries the gate's live registers through every matmul - which
+    is why the hoisted gate used to be the default (a PPU probe measured the
+    standalone kernel at 0.14 ms against 0.69 ms for the in-kernel version at
+    ``T=8192 H=32 D=128``).
+
+    Measured end-to-end on 2026-11-28 with the benchmark's own data (deep gate
+    logits), on the ``fused_gate`` rows, the fused path wins on every CUDA-like
+    part that was tried: Hygon HCU ``1/8192/8/128`` 0.727x -> 0.808x (fp16),
+    0.723x -> 0.805x (bf16) and ``1/8192/32/64`` 0.908x -> 1.009x; MUSA
+    ``1/8192/8/128`` 0.667x -> 0.788x, ``1/1024/32/128`` 1.041x -> 1.439x,
+    ``1/2048/32/64`` 0.864x -> 1.210x; NVIDIA H100 ``1/8192/8/128`` 0.890x ->
+    1.123x; PPU ``1/8192/8/128`` 1.010x -> 1.093x and ``1/2048/32/128`` 1.137x
+    -> 1.261x; MetaX C550 ``1/8192/8/64`` 0.748x -> 0.838x (fp16), 0.734x ->
+    0.780x (bf16).  Ascend is left on the hoisted gate: its fused-gate rows
+    already clear the bar on the composed reference and the in-kernel path has
+    not been measured there.
+    """
+    raw = os.environ.get("FG_KDA_FUSED_INLINE", "").strip()
+    if raw:
+        return raw.lower() not in ("0", "false", "no")
+    return not _is_npu_device()
+
+
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int = 16,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused-gate KDA forward (vLLM ``chunk_kda_with_fused_gate_fwd`` shape).
+
+    ``raw_beta`` is raw logits: the kernel applies ``sigmoid`` (as vLLM does).
+    The gate is bounded when ``lower_bound`` is not None and uses the softplus
+    form otherwise, mirroring vLLM's ``safe_gate = lower_bound is not None``; the
+    gate activation, the in-chunk cumsum and the ``RCP_LN2`` rescale all run
+    inside the kernels.
+    """
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd does not materialise per-chunk states"
+        )
+    if chunk_size != 16:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd requires chunk_size=16, got " f"{chunk_size}"
+        )
+    safe_gate = lower_bound is not None
+    if state_v_first and not _inline_gate_preferred():
+        # The gate activation is a pure elementwise pass, and doing it inside the
+        # intra kernel costs ~5x what the dedicated kernel costs (measured on
+        # PPU: 0.69 ms inline vs 0.14 ms standalone at T=8192, H=32, D=128),
+        # because the intra kernel then carries the extra live registers through
+        # every matmul.  Materialise the gate once and reuse the plain forward,
+        # which is the path the chunk_kda_fwd benchmark already exercises.  On
+        # the HCU and MUSA parts the trade goes the other way; see
+        # _inline_gate_preferred.
+        gate, beta = _fused_kda_gate_beta(
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            lower_bound if safe_gate else None,
+            out_dtype=q.dtype,
+        )
+        # beta is a tiny tensor but a f32 beta changes the intra autotune key
+        # and the winning config: keep it in the input dtype, as the plain
+        # chunk_kda_fwd path sees it.
+        beta = beta.to(q.dtype)
+        o, final_state = chunk_kda_fwd(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+    else:
+        o, final_state = chunk_kda_fwd_infer_triton(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_g,
+            beta=raw_beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound if safe_gate else None,
+            A_log=A_log,
+            dt_bias=g_bias,
+        )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
 def chunk_kda_fwd_infer_triton(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -4479,6 +4705,44 @@ def _validate_chunk_kda_inputs(
                 f"initial_state must have shape {expected_shape}, "
                 f"got {tuple(initial_state.shape)}"
             )
+
+
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+):
+    """FLA-compatible forward (same signature as ``chunk_kda_fwd``).
+
+    q/k: L2-normalised inside the kernel (normalising twice is equivalent).
+    g: a **per-token** natural-log gate (the kernel cumsums it, then applies RCP_LN2).
+    beta: already sigmoid-activated.
+    initial_state / ht: V-first, i.e. ``[N, H, V, K]``.
+    """
+    return chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,  # False when pre-normed
+        use_gate_in_kernel=False,  # g is already activated: skip the gate pass
+        use_beta_sigmoid_in_kernel=False,  # beta is already sigmoid'ed
+        state_v_first=True,  # FLA keeps its state V-first
+        cu_seqlens=cu_seqlens,
+        chunk_size=16,
+        cumulative_g=False,  # g is per token, so the kernel cumsums it
+    )
 
 
 # =============================================================================
@@ -4706,6 +4970,61 @@ def _kda_gate_beta_fwd_kernel(
         tl.sigmoid(b_beta),
         mask=m_t,
     )
+
+
+def _fused_kda_gate_beta(
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor | None,
+    lower_bound: float | None,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, T, H, D = raw_g.shape
+    assert raw_beta.shape == (B, T, H)
+    assert raw_g.stride()[2:] == (D, 1)
+    assert raw_beta.stride(2) == 1
+    # The intra kernel only ever casts the gate to f32 for its arithmetic, so a
+    # caller that feeds it straight back can keep the input dtype and halve the
+    # traffic on the largest tensor (134 MB -> 67 MB at T=8192, H=32, D=128).
+    gate = torch.empty(
+        (B, T, H, D), dtype=out_dtype or torch.float32, device=raw_g.device
+    )
+    beta = torch.empty((B, T, H), dtype=torch.float32, device=raw_beta.device)
+
+    BT = 16
+    # dt_bias may be None, and Triton cannot bind None as a pointer: pass the
+    # A_log base pointer instead and let HAS_DT_BIAS switch the load off.
+    dt_bias_ptr = dt_bias if dt_bias is not None else A_log
+    _kda_gate_beta_fwd_kernel[(triton.cdiv(T, BT), H, B)](
+        raw_g=raw_g,
+        raw_beta=raw_beta,
+        A_log=A_log,
+        dt_bias=dt_bias_ptr,
+        gate=gate,
+        beta_out=beta,
+        # lower_bound=None cannot be bound; 0.0 is never read when USE_LOWER_BOUND is False
+        lower_bound=float(lower_bound) if lower_bound is not None else 0.0,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        T=T,
+        stride_g_batch=raw_g.stride(0),
+        stride_g_token=raw_g.stride(1),
+        stride_beta_batch=raw_beta.stride(0),
+        stride_beta_token=raw_beta.stride(1),
+        stride_gate_batch=gate.stride(0),
+        stride_beta_out_batch=beta.stride(0),
+        H=H,
+        D=D,
+        BT=BT,
+        BD=triton.next_power_of_2(D),
+        HAS_DT_BIAS=dt_bias is not None,
+        USE_LOWER_BOUND=lower_bound is not None,
+        num_warps=4,
+        # PDL is only a hint here; this module never imports vllm.platforms.
+        launch_pdl=False,
+    )
+    return gate, beta
 
 
 # =============================================================================
