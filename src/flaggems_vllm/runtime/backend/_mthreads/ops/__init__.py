@@ -171,6 +171,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_qnorm_rope_kv
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402,E501
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_marlin_moe import (  # noqa: E402
     fused_marlin_moe,
@@ -189,6 +190,7 @@ __all__ += [
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "moe_sum",
     "top_k_per_row_prefill",
     "fused_add_rms_norm",
