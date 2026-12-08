@@ -3076,7 +3076,9 @@ if HAS_TLE:
             scope=tle.gpu.smem,
             nv_mma_shared_layout=False,
         )
-        sM_wg1_smem = tle.gpu.alloc(
+        # The two one-slot pipes have independent producer/consumer lifetimes.
+        # Do not overwrite a peer maximum that the other warp group still reads.
+        sM_peer_smem = tle.gpu.alloc(
             [1, BH],
             dtype=tl.float32,
             layout=None,
@@ -3108,7 +3110,7 @@ if HAS_TLE:
             capacity=1, scope="cta", name="dense_wg0_max", sM=sM_smem
         )
         sM_wg1_pipe = tle.pipe(
-            capacity=1, scope="cta", name="dense_wg1_max", sM=sM_wg1_smem
+            capacity=1, scope="cta", name="dense_wg1_max", sM=sM_peer_smem
         )
         sS0_pipe = tle.pipe(capacity=1, scope="cta", name="dense_sS0", sS0=sS0_smem)
         sS1_pipe = tle.pipe(capacity=1, scope="cta", name="dense_sS1", sS1=sS1_smem)

@@ -18,17 +18,16 @@ import torch
 # vLLM imports (baseline). Optional: when vllm is not installed (e.g. in CI),
 # the entire benchmark is skipped via the skipif marker below.
 try:
-    import vllm._custom_ops as vllm_ops
-    from vllm.model_executor.layers.fused_moe.fused_marlin_moe import (
-        fused_marlin_moe as vllm_fused_marlin_moe,
-    )
-    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-        marlin_permute_scales,
-    )
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
         quantize_weights,
     )
     from vllm.scalar_type import scalar_types
+
+    from .test_fused_marlin_moe_w4a16_int4 import (
+        nvidia_marlin_inputs,
+        repack_gptq_experts,
+        vllm_fused_marlin_moe,
+    )
 
     VLLM_QUANT_TYPE_INT8 = scalar_types.uint8b128
     HAS_VLLM_FUSED_MARLIN_MOE = True
@@ -282,25 +281,6 @@ def _wna16_quantize_per_expert_int8(w_fp):
     return w_q, scales
 
 
-def _marlin_repack_per_expert_int8(w_q, scales):
-    """Repack the same UINT8 codes and scales for vLLM's CUDA Marlin kernel."""
-    qweight_l, scales_l = [], []
-    E, out_dim, in_dim = w_q.shape
-    perm = torch.empty(0, dtype=torch.int, device=w_q.device)
-    for e in range(E):
-        qw = vllm_ops.gptq_marlin_repack(
-            w_q[e].view(torch.int32).T.contiguous(), perm, in_dim, out_dim, 8
-        )
-        sc = marlin_permute_scales(
-            scales[e].T.contiguous(), in_dim, out_dim, GROUP_SIZE
-        )
-        qweight_l.append(qw)
-        scales_l.append(sc)
-    qweight = torch.stack(qweight_l, dim=0).contiguous()
-    scales = torch.stack(scales_l, dim=0).contiguous()
-    return qweight, scales
-
-
 class FusedMarlinMoEW8A16INT8Benchmark(base.Benchmark):
     """
     Benchmark for fused_marlin_moe W8A16 INT8 (fused-dequant MoE GEMM).
@@ -323,6 +303,15 @@ class FusedMarlinMoEW8A16INT8Benchmark(base.Benchmark):
         ]
 
     def get_input_iter(self, cur_dtype):
+        if flaggems_vllm.vendor_name == "nvidia":
+
+            def encode(w):
+                q, scales = _wna16_quantize_per_expert_int8(w)
+                native_q, native_scales = repack_gptq_experts(q, scales, GROUP_SIZE, 8)
+                return q, scales, native_q, native_scales
+
+            yield from nvidia_marlin_inputs(self.shapes, cur_dtype, encode)
+            return
         if flaggems_vllm.vendor_name == "hygon":
             yield from self._get_hygon_input_iter(cur_dtype)
             return
@@ -438,11 +427,11 @@ class FusedMarlinMoEW8A16INT8Benchmark(base.Benchmark):
         w2_q_wna16, w2_scale_wna16 = _wna16_quantize_per_expert_int8(w2_fp)
 
         # Repacking preserves quantized values; it is outside benchmark timing.
-        w1_q_marlin, w1_scale_marlin = _marlin_repack_per_expert_int8(
-            w1_q_wna16, w1_scale_wna16
+        w1_q_marlin, w1_scale_marlin = repack_gptq_experts(
+            w1_q_wna16, w1_scale_wna16, GROUP_SIZE, 8
         )
-        w2_q_marlin, w2_scale_marlin = _marlin_repack_per_expert_int8(
-            w2_q_wna16, w2_scale_wna16
+        w2_q_marlin, w2_scale_marlin = repack_gptq_experts(
+            w2_q_wna16, w2_scale_wna16, GROUP_SIZE, 8
         )
 
         del w1_fp, w2_fp
@@ -544,6 +533,13 @@ def _gems_call_int8(
 
 
 @pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "nvidia",
+    reason=(
+        "NVIDIA reports FP8 only for fused_marlin_moe_w8a16 so INT8 does not "
+        "overwrite the shared BF16 summary record"
+    ),
+)
 @pytest.mark.skipif(
     not HAS_REQUIRED_VLLM, reason="required vLLM baseline is unavailable"
 )
