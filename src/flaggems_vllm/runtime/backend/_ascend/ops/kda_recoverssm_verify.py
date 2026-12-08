@@ -44,33 +44,6 @@ def _kda_gate(
 
 
 @triton.jit
-def _kda_recurrent_step(
-    state,
-    k,
-    v,
-    raw_g,
-    raw_beta,
-    dt_bias,
-    A,
-    lower_bound,
-    USE_LOWER_BOUND: tl.constexpr,
-):
-    normalized_k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
-    gate = _kda_gate(
-        raw_g,
-        dt_bias,
-        A,
-        lower_bound,
-        USE_LOWER_BOUND,
-    )
-
-    state *= tl.exp(gate)[None, :]
-    correction = v - tl.sum(state * normalized_k[None, :], axis=1)
-    correction *= tl.sigmoid(raw_beta)
-    return state + correction[:, None] * normalized_k[None, :], correction
-
-
-@triton.jit
 def _kda_prepared_step(state, normalized_k, q, v, decay, beta):
     state *= decay[None, :]
     state_q = tl.sum(state * q[None, :], axis=1)
@@ -103,10 +76,12 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
     correction_cache_ptr,
     kg_cache_ptr,
     out_ptr,
-    query_start_loc_ptr,
-    state_indices_ptr,
     lower_bound,
-    null_block_id,
+    bos,
+    query_len,
+    state_idx,
+    record_row,
+    pid_h,
     stride_q_token,
     stride_k_token,
     stride_v_token,
@@ -125,43 +100,14 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
     stride_kg_pos,
     stride_kg_dim,
     stride_out_token,
-    stride_query_start_loc,
-    stride_state_indices,
-    work_id,
-    NUM_HEADS: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     BV: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
-    RECORDS_BY_BLOCK: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
 ):
-    pid_b = work_id // NUM_HEADS
-    pid_h = work_id % NUM_HEADS
-    bos = tl.load(query_start_loc_ptr + pid_b * stride_query_start_loc).to(tl.int64)
-    eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(
-        tl.int64
-    )
-    query_len = eos - bos
-    state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
-    record_row = state_idx if RECORDS_BY_BLOCK else pid_b
     offs_k = tl.arange(0, K)
     offs_v = tl.arange(0, BV)
-    if state_idx <= null_block_id:
-        for token_offset in tl.static_range(SPEC_QUERY_LEN):
-            token_valid = token_offset < query_len
-            for pid_v in tl.static_range(V // BV):
-                tl.store(
-                    out_ptr
-                    + (bos + token_offset) * stride_out_token
-                    + pid_h * V
-                    + pid_v * BV
-                    + offs_v,
-                    tl.zeros([BV], dtype=tl.float32),
-                    mask=token_valid,
-                )
-        query_len = tl.zeros((), dtype=tl.int64)
-    state_idx = tl.maximum(state_idx, 0)
     A = tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
     dt_bias = tl.load(dt_bias_ptr + pid_h * K + offs_k).to(tl.float32)
 
@@ -324,7 +270,7 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
                     normalized_k_q = normalized_k_q7
                     decay = decay7
                     beta = beta7
-                if token_offset == SPEC_QUERY_LEN - 1:
+                if token_offset == SPEC_QUERY_LEN - 1 or token_offset + 1 == query_len:
                     correction, out = _kda_prepared_last_step(
                         state,
                         normalized_k,
@@ -366,10 +312,13 @@ def _ascend_kda_recoverssm_verify_tile_kernel(
     correction_cache_ptr,
     kg_cache_ptr,
     out_ptr,
-    query_start_loc_ptr,
-    state_indices_ptr,
     lower_bound,
-    null_block_id,
+    bos,
+    query_len,
+    state_idx,
+    record_row,
+    pid_h,
+    pid_v,
     stride_q_token,
     stride_k_token,
     stride_v_token,
@@ -388,36 +337,16 @@ def _ascend_kda_recoverssm_verify_tile_kernel(
     stride_kg_pos,
     stride_kg_dim,
     stride_out_token,
-    stride_query_start_loc,
-    stride_state_indices,
-    work_id,
-    NUM_HEADS: tl.constexpr,
-    PAIR_V_TILES: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
     SPEC_QUERY_LEN: tl.constexpr,
-    RECORDS_BY_BLOCK: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
-    WORKLOAD_BUCKET: tl.constexpr,
 ):
-    value_tiles = tl.cdiv(V, BV)
-    pid_v = work_id % value_tiles
-    pid_b = work_id // (value_tiles * NUM_HEADS)
-    pid_h = (work_id // value_tiles) % NUM_HEADS
-
-    bos = tl.load(query_start_loc_ptr + pid_b * stride_query_start_loc).to(tl.int64)
-    eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(
-        tl.int64
-    )
-    query_len = eos - bos
-    state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
-    record_row = state_idx if RECORDS_BY_BLOCK else pid_b
-
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
-    if K == BK and V % BV == 0 and (SPEC_QUERY_LEN != 2 or PAIR_V_TILES):
+    if K == BK and V % BV == 0 and SPEC_QUERY_LEN != 2:
         mask_k = None
         mask_v = None
         mask_state = None
@@ -426,17 +355,6 @@ def _ascend_kda_recoverssm_verify_tile_kernel(
         mask_v = offs_v < V
         mask_state = mask_v[:, None] & mask_k[None, :]
 
-    if state_idx <= null_block_id:
-        for token_offset in tl.static_range(SPEC_QUERY_LEN):
-            token_valid = token_offset < query_len
-            tl.store(
-                out_ptr + (bos + token_offset) * stride_out_token + pid_h * V + offs_v,
-                tl.zeros([BV], dtype=tl.float32),
-                mask=token_valid if mask_v is None else token_valid & mask_v,
-            )
-        query_len = tl.zeros((), dtype=tl.int64)
-
-    state_idx = tl.maximum(state_idx, 0)
     state_ptrs = (
         state_ptr
         + state_idx * stride_state_block
@@ -450,7 +368,7 @@ def _ascend_kda_recoverssm_verify_tile_kernel(
         other=0.0 if mask_state is not None else None,
     ).to(tl.float32)
     A = tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
-    if SPEC_QUERY_LEN == 8 or PAIR_V_TILES:
+    if SPEC_QUERY_LEN == 8:
         dt_bias = tl.load(
             dt_bias_ptr + pid_h * K + offs_k,
             mask=mask_k,
@@ -485,26 +403,24 @@ def _ascend_kda_recoverssm_verify_tile_kernel(
             ).to(tl.float32)
 
             q *= tl.rsqrt(tl.sum(q * q) + 1e-6) * (K**-0.5)
-            if SPEC_QUERY_LEN != 8 and not PAIR_V_TILES:
+            if SPEC_QUERY_LEN != 8:
                 dt_bias = tl.load(
                     dt_bias_ptr + pid_h * K + offs_k,
                     mask=mask_k,
                     other=0.0 if mask_k is not None else None,
                 ).to(tl.float32)
-            updated_state, correction = _kda_recurrent_step(
-                state,
-                k,
-                v,
-                raw_g,
-                raw_beta,
-                dt_bias,
-                A,
-                lower_bound,
-                USE_LOWER_BOUND,
-            )
-            state = updated_state
-
-            out = tl.sum(state * q[None, :], axis=1)
+            normalized_k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
+            decay = tl.exp(_kda_gate(raw_g, dt_bias, A, lower_bound, USE_LOWER_BOUND))
+            beta = tl.sigmoid(raw_beta)
+            if token_offset == SPEC_QUERY_LEN - 1 or token_offset + 1 == query_len:
+                correction, out = _kda_prepared_last_step(
+                    state, normalized_k, q, v, decay, beta, tl.sum(normalized_k * q)
+                )
+            else:
+                state *= decay[None, :]
+                correction = (v - tl.sum(state * normalized_k[None, :], axis=1)) * beta
+                state += correction[:, None] * normalized_k[None, :]
+                out = tl.sum(state * q[None, :], axis=1)
             tl.store(
                 out_ptr + token * stride_out_token + pid_h * V + offs_v,
                 out,
@@ -598,6 +514,7 @@ def _ascend_kda_recoverssm_verify_kernel(
 ):
     pid = tl.program_id(0)
     value_tiles = tl.cdiv(V, BV)
+    tiles_per_work: tl.constexpr = V // BV if PAIR_V_TILES else 1
     total_work = BATCH * NUM_HEADS if PAIR_V_TILES else BATCH * NUM_HEADS * value_tiles
     if PAIR_V_TILES:
         num_programs = min(NUM_VECTOR_CORES, total_work)
@@ -611,6 +528,32 @@ def _ascend_kda_recoverssm_verify_kernel(
         step = tl.num_programs(0)
     for work_id in tl.parallel(first_work, last_work, step, bind_sub_block=True):
         if PAIR_V_TILES:
+            head_work = work_id
+            first_v_tile = 0
+        else:
+            head_work = work_id // value_tiles
+            first_v_tile = work_id % value_tiles
+        pid_b = head_work // NUM_HEADS
+        pid_h = head_work % NUM_HEADS
+        bos = tl.load(query_start_loc_ptr + pid_b * stride_query_start_loc).to(tl.int64)
+        eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(
+            tl.int64
+        )
+        query_len = eos - bos
+        state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(
+            tl.int64
+        )
+        record_row = state_idx if RECORDS_BY_BLOCK else pid_b
+        if state_idx <= null_block_id:
+            for tile in tl.static_range(tiles_per_work):
+                offs_v = (first_v_tile + tile) * BV + tl.arange(0, BV)
+                for t in tl.static_range(SPEC_QUERY_LEN):
+                    tl.store(
+                        out_ptr + (bos + t) * stride_out_token + pid_h * V + offs_v,
+                        tl.zeros([BV], dtype=tl.float32),
+                        mask=(t < query_len) & (offs_v < V),
+                    )
+        elif PAIR_V_TILES:
             _ascend_kda_recoverssm_verify_pair_kernel(
                 q_ptr,
                 k_ptr,
@@ -623,10 +566,12 @@ def _ascend_kda_recoverssm_verify_kernel(
                 correction_cache_ptr,
                 kg_cache_ptr,
                 out_ptr,
-                query_start_loc_ptr,
-                state_indices_ptr,
                 lower_bound,
-                null_block_id,
+                bos,
+                query_len,
+                state_idx,
+                record_row,
+                pid_h,
                 stride_q_token,
                 stride_k_token,
                 stride_v_token,
@@ -645,15 +590,10 @@ def _ascend_kda_recoverssm_verify_kernel(
                 stride_kg_pos,
                 stride_kg_dim,
                 stride_out_token,
-                stride_query_start_loc,
-                stride_state_indices,
-                work_id,
-                NUM_HEADS,
                 K,
                 V,
                 BV,
                 SPEC_QUERY_LEN,
-                RECORDS_BY_BLOCK,
                 USE_LOWER_BOUND,
             )
         else:
@@ -669,10 +609,13 @@ def _ascend_kda_recoverssm_verify_kernel(
                 correction_cache_ptr,
                 kg_cache_ptr,
                 out_ptr,
-                query_start_loc_ptr,
-                state_indices_ptr,
                 lower_bound,
-                null_block_id,
+                bos,
+                query_len,
+                state_idx,
+                record_row,
+                pid_h,
+                first_v_tile,
                 stride_q_token,
                 stride_k_token,
                 stride_v_token,
@@ -691,19 +634,12 @@ def _ascend_kda_recoverssm_verify_kernel(
                 stride_kg_pos,
                 stride_kg_dim,
                 stride_out_token,
-                stride_query_start_loc,
-                stride_state_indices,
-                work_id,
-                NUM_HEADS,
-                PAIR_V_TILES,
                 K,
                 V,
                 BK,
                 BV,
                 SPEC_QUERY_LEN,
-                RECORDS_BY_BLOCK,
                 USE_LOWER_BOUND,
-                WORKLOAD_BUCKET,
             )
 
 
