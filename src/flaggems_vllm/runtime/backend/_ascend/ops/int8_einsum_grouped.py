@@ -18,9 +18,7 @@ import triton.experimental.tle as tle
 import triton.experimental.tle.language.raw as tle_raw
 import triton.language as tl
 import triton.language.extra.cann.extension as al
-from triton.experimental.tle.language.dsa.ascend.custom_ops import (
-    QUANT_MODE_NO_QUANT,
-)
+from triton.experimental.tle.language.dsa.ascend.custom_ops import QUANT_MODE_NO_QUANT
 
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 
