@@ -20,6 +20,7 @@ from flaggems_vllm.ops.moe_permute import (
     get_moe_permute_scratch,
     moe_permute,
 )
+from flaggems_vllm.ops.run_kda_projection_overlap import run_kda_projection_overlap
 from flaggems_vllm.ops.quantize_and_insert_k_cache import quantize_and_insert_k_cache
 from flaggems_vllm.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.ops.speculator import pad_trailing_draft_slots
@@ -84,6 +85,7 @@ from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
     chunk_kda,
     chunk_kda_fwd,
+    chunk_kda_fwd_with_cumulative_g,
     chunk_kda_scaled_dot_kkt_fwd,
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
@@ -319,6 +321,10 @@ from flaggems_vllm.ops.fused_minimax_m3_qknorm_rope_kv_insert import (
 )
 from flaggems_vllm.ops.fused_mla_kv_concat import fused_mla_kv_concat
 from flaggems_vllm.ops.fused_norm_rope import fused_norm_rope
+from flaggems_vllm.ops.fused_q_cutedsl import (
+    fused_q_cutedsl,
+    is_fused_q_cutedsl_supported,
+)
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
 from flaggems_vllm.ops.kda_bounded import (
@@ -376,6 +382,7 @@ __all__ = [
     "chunk_kda_fwd",
     "chunk_kda_fwd_h",
     "chunk_kda_fwd_intra_token_parallel",
+    "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_scaled_dot_kkt_fwd",
     "chunk_kda_with_fused_gate",
     "chunk_kda_with_safe_gate",
@@ -441,6 +448,7 @@ __all__ = [
     "fused_moe_lora",
     "fused_norm_rope",
     "fused_q",
+    "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
@@ -479,6 +487,7 @@ __all__ = [
     "insert_context_kv",
     "instance_norm",
     "invoke_fused_moe_triton_kernel",
+    "is_fused_q_cutedsl_supported",
     "kpool_compress_and_write_cache",
     "kpool_decode_update_and_maybe_write_cache_batched",
     "kpool_seed_tail_cache",
@@ -560,6 +569,7 @@ __all__ = [
     "reshape_and_cache_flash",
     "reshape_and_cache_flash_strided",
     "router_gemm",
+    "run_kda_projection_overlap",
     "rwkv_ka_fusion",
     "rwkv_mm_sparsity",
     "safe_kda_gate",
@@ -621,7 +631,8 @@ if _runtime.device.vendor_name == "hygon":
 
 elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops import attention as thead_attention
-    from flaggems_vllm.runtime.backend._thead.ops import (
+    from flaggems_vllm.runtime.backend._thead.ops import (  # noqa: F811
+        fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
         int8_einsum,
         megapreattention,
         w8a8_block_int8_bmm,

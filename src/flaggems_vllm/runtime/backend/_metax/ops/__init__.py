@@ -50,6 +50,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_moe import (
     outplace_fused_experts,
 )
 from flaggems_vllm.runtime.backend._metax.ops.fused_norm_rope import fused_norm_rope
+from flaggems_vllm.runtime.backend._metax.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._metax.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
 )
@@ -81,6 +82,8 @@ from flaggems_vllm.runtime.backend._metax.ops.qsa_mqa import qwen4_qsa_mqa_paged
 from flaggems_vllm.runtime.backend._metax.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._metax.ops.qsa_select_paged_prefill import (
     qsa_select_paged_prefill,
+from flaggems_vllm.runtime.backend._metax.ops.run_kda_projection_overlap import (
+    run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._metax.ops.scaled_int8_quant import scaled_int8_quant
 from flaggems_vllm.runtime.backend._metax.ops.top_k_top_p import top_k_top_p
@@ -106,6 +109,7 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_mla_kv_concat",
     "fused_norm_rope",
+    "fused_q_cutedsl",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_gated_delta_rule_fwd",
@@ -133,6 +137,7 @@ __all__ = [
     "qwen4_hc_inject_combine",
     "qwen4_qsa_mqa_paged_dot",
     "qwen4_store_qsa_kv_rows",
+    "run_kda_projection_overlap",
     "scaled_int8_quant",
     "SUPPORTED_FP8_DTYPE",
     "top_k_top_p",

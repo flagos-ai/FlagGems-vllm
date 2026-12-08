@@ -53,6 +53,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_q import fused_q
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
 )
@@ -90,6 +91,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._mthreads.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap import (
+    run_kda_projection_overlap,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
@@ -120,6 +124,7 @@ __all__ = [
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
+    "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
@@ -144,6 +149,7 @@ __all__ = [
     "qwen4_hc_inject_combine",
     "qwen4_qsa_mqa_paged_dot",
     "qwen4_store_qsa_kv_rows",
+    "run_kda_projection_overlap",
     "scaled_int8_quant",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
