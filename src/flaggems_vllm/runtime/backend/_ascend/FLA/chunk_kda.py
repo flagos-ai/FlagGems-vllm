@@ -54,6 +54,9 @@ import triton.language as tl
 from flaggems_vllm.ops.FLA.chunk_kda import _validate_chunk_kda_inputs
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda as _generic_chunk_kda
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_fwd_with_cumulative_g as _generic_chunk_kda_fwd_with_cumulative_g,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
@@ -99,6 +102,7 @@ HAS_TLE_KDA = _extract_slice is not None
 __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -1452,6 +1456,20 @@ if HAS_TLE_KDA:
             # matching public entry instead of re-deriving the activation here.
             # q/k are always L2-normalised on this path: the TLE pipeline
             # normalises them in its prep kernel and ignores the caller flag.
+            if gate_mode == 2:
+                return _generic_chunk_kda_fwd_with_cumulative_g(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    scale=scale,
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    cu_seqlens=cu_seqlens,
+                    state_v_first=state_v_first,
+                    use_qk_l2norm_in_kernel=True,
+                )
             if gate_mode == 1:
                 return _generic_chunk_kda_fwd(
                     q=q,
@@ -1702,6 +1720,20 @@ def _dispatch_activated_gate(
             pre_sigmoid_beta=True,
         )
 
+    if gate_mode == 2:
+        return _generic_chunk_kda_fwd_with_cumulative_g(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            state_v_first=state_v_first,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
     return _generic_chunk_kda_fwd(
         q=q,
         k=k,
@@ -1772,6 +1804,98 @@ def chunk_kda_fwd(
         gate_mode=1,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
     )
+
+
+def chunk_kda_fwd_with_cumulative_g(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_size: int = 16,
+    safe_gate: bool = False,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    state_v_first: bool = False,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Inference KDA over a cumulative gate (vLLM ``chunk_kda_fwd_with_cumulative_g``).
+
+    ``g`` must already be cumulated inside each 16-token chunk and scaled so
+    that ``exp2(g)`` reproduces the decay -- the FlagGems/FLA convention
+    ``chunk_local_cumsum(x, 16) * RCP_LN2``. The Ascend kernels tile the
+    sequence at a wider internal width, so the prep kernel re-bases the
+    16-token blocks into the internal tiles (``GATE_MODE=2``) instead of
+    re-cumulating them, which keeps the caller's 16-token grain. Training-mode
+    inputs, per-chunk state materialisation and ``checkpoint_*`` are rejected
+    exactly like the portable entry; ``chunk_indices`` is accepted for signature
+    compatibility and rebuilt at the internal tiling width.
+    """
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: "
+            "chunk_kda_fwd_with_cumulative_g is an inference-only entry"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size != 16:
+        raise ValueError(
+            f"chunk_kda_fwd_with_cumulative_g requires chunk_size=16, "
+            f"got {chunk_size}"
+        )
+    _validate_chunk_kda_inputs(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        cu_seqlens=cu_seqlens,
+        A_log=None,
+        dt_bias=None,
+        chunk_size=chunk_size,
+        state_v_first=state_v_first,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        allow_neg_eigval=False,
+        safe_gate=safe_gate,
+        lower_bound=None,
+        pre_activated=True,
+    )
+    o, final_state = _dispatch_activated_gate(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        gate_mode=2,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
 
 
 # ``fused_kda_gate``/``fused_kda_gate_beta`` are single-pass elementwise kernels
