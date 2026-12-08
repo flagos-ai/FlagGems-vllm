@@ -8,6 +8,7 @@ while operator/wrapper mode times eager submission. Report median microseconds
 and baseline/candidate SpeedUp per shape; aggregate shapes geometrically.
 """
 
+import importlib
 import json
 import statistics
 import time
@@ -167,11 +168,23 @@ def _latency_us(call, reset):
     return statistics.median(samples) * 1000
 
 
+def _import_vllm_kda():
+    for module_name in (
+        "vllm.third_party.flash_linear_attention.ops.kda",
+        "vllm.model_executor.layers.fla.ops.kda",
+    ):
+        try:
+            return importlib.import_module(module_name)
+        except ImportError:
+            continue
+    raise ImportError("No vLLM KDA module found")
+
+
 @pytest.mark.parametrize("family", ACTIVE_SET)
 @pytest.mark.parametrize("shape_index", range(3))
 @torch.no_grad()
 def test_kda_bounded_perf(family, shape_index, record_property):
-    from vllm.model_executor.layers.fla.ops import kda
+    kda = _import_vllm_kda()
 
     tokens, heads, dim = ACTIVE_SET[family][shape_index]
     torch.manual_seed(454 + shape_index)

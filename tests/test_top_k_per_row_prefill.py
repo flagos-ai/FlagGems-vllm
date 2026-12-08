@@ -70,7 +70,11 @@ try:
             logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
         )
 
-    HAS_VLLM = True
+    # Vendor builds can register the schema without an accelerator kernel.
+    HAS_VLLM = torch._C._dispatch_has_computed_kernel_for_dispatch_key(
+        "_C::top_k_per_row_prefill",
+        torch._C._dispatch_key_for_device(torch.device(device).type),
+    )
 except (ImportError, AttributeError, RuntimeError):
     # RuntimeError: vLLM raises it at import when two platform plugins are active.
     HAS_VLLM = False
@@ -321,7 +325,7 @@ def test_top_k_per_row_prefill_nonzero_starts(num_rows):
 
 
 @pytest.mark.top_k_per_row_prefill
-@pytest.mark.skipif(not HAS_VLLM, reason="vLLM is not installed")
+@pytest.mark.skipif(not HAS_VLLM, reason="vLLM kernel unavailable on this device")
 @pytest.mark.parametrize("num_rows", [1, 32, 64])
 def test_top_k_per_row_prefill_vs_vllm(num_rows):
     """Test against vLLM's own top_k_per_row_prefill."""

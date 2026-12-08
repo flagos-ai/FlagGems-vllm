@@ -62,7 +62,11 @@ try:
             logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
         )
 
-    HAS_VLLM = True
+    # Vendor builds can register the schema without an accelerator kernel.
+    HAS_VLLM = torch._C._dispatch_has_computed_kernel_for_dispatch_key(
+        "_C::top_k_per_row_decode",
+        torch._C._dispatch_key_for_device(torch.device(device).type),
+    )
 except (ImportError, AttributeError, RuntimeError):
     # RuntimeError: vLLM raises it at import when two platform plugins are active.
     HAS_VLLM = False
@@ -276,7 +280,7 @@ def test_logits_in_a_narrow_band():
 
 
 @pytest.mark.top_k_per_row_decode
-@pytest.mark.skipif(not HAS_VLLM, reason="vLLM is not installed")
+@pytest.mark.skipif(not HAS_VLLM, reason="vLLM kernel unavailable on this device")
 @pytest.mark.parametrize(
     "vocab_size, top_k", [(129280, 1024), (32768, 512), (4096, 64)]
 )
