@@ -151,9 +151,12 @@ jobs:
         id: check-operators-yaml
         if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
         continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
         run: |
           python3 tools/ci_checks/check_operators_yaml.py \
-            --operators '${{ steps.derive.outputs.changed_operators }}'
+            --operators '${{ steps.derive.outputs.changed_operators }}' \
+            --base "${PR_TARGET_BASE}"
 
       - name: Check __init__.py exports
         id: check-init-exports

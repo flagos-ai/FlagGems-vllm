@@ -81,6 +81,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._ascend.ops.fused_q import fused_q
+from flaggems_vllm.runtime.backend._ascend.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._ascend.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
 )
@@ -102,7 +103,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.group_list_cumsum import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
+from flaggems_vllm.runtime.backend._ascend.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._ascend.ops.hc_down_silu import hc_down_silu
+from flaggems_vllm.runtime.backend._ascend.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._ascend.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._ascend.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -154,6 +158,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatter_
 from flaggems_vllm.runtime.backend._ascend.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
 )
@@ -166,6 +171,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.reshape_and_cache_flash import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
     apply_rotary_pos_emb,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.run_kda_projection_overlap import (
+    run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.scaled_int8_quant import (
     scaled_int8_quant,
@@ -242,6 +250,7 @@ __all__ = [
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
+    "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
@@ -253,7 +262,10 @@ __all__ = [
     "group_list_cumsum",
     "grouped_topk",
     "hc_combine",
+    "hc_combine_norm",
     "hc_down_silu",
+    "hc_gate_mix",
+    "hc_silu",
     "ihc_pre",
     "indexer_epilogue",
     "indexer_gemm_score",
@@ -279,6 +291,7 @@ __all__ = [
     "ple_conv",
     "ple_state_scatter_",
     "prepare_compressor_workspace",
+    "qsa_prepare",
     "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
@@ -288,6 +301,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "rejection_sample",
     "reshape_and_cache_flash",
+    "run_kda_projection_overlap",
     "scaled_int8_quant",
     "scatter_conv_state",
     "scatter_kda_state",
@@ -306,4 +320,29 @@ __all__ = [
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",
+]
+
+# Former `fused` package exports, now living directly under the vendor package.
+from flaggems_vllm.runtime.backend._ascend.ops.attention import (  # noqa: E402
+    flash_attn_varlen_func,
+    flash_attn_varlen_func_w8a8,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.moe_sum import moe_sum  # noqa: E402
+
+__all__ += [
+    "flash_attn_varlen_func",
+    "flash_attn_varlen_func_w8a8",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "moe_sum",
 ]
