@@ -77,10 +77,7 @@ def _select_persistent_tile(
     # Keep at least half a worker wave without making tiles too fragmented.
     min_tasks = max(1, _vector_core_num() // 2)
     hidden_tiles = triton.cdiv(hidden_size, block_h)
-    while (
-        block_r > 1
-        and triton.cdiv(num_tokens, block_r) * hidden_tiles < min_tasks
-    ):
+    while block_r > 1 and triton.cdiv(num_tokens, block_r) * hidden_tiles < min_tasks:
         block_r //= 2
     return block_r, block_h
 
@@ -145,10 +142,7 @@ def hc_expand(x: torch.Tensor, hc_mult: int) -> torch.Tensor:
     # A strided hidden dimension requires repeated gather operations on Ascend.
     # Compacting once is substantially faster than expanding from the original
     # strided storage directly.
-    if (
-        x.stride(1) != 1
-        and x.numel() > _SMALL_STRIDED_ELEMS
-    ):
+    if x.stride(1) != 1 and x.numel() > _SMALL_STRIDED_ELEMS:
         x = x.contiguous()
 
     num_tokens, hidden_size = x.shape
@@ -164,10 +158,7 @@ def hc_expand(x: torch.Tensor, hc_mult: int) -> torch.Tensor:
         element_size,
     )
 
-    total_tiles = (
-        triton.cdiv(num_tokens, block_r)
-        * triton.cdiv(hidden_size, block_h)
-    )
+    total_tiles = triton.cdiv(num_tokens, block_r) * triton.cdiv(hidden_size, block_h)
     grid = (min(total_tiles, _vector_core_num()),)
     _hc_expand_persistent_kernel[grid](
         x,

@@ -15,13 +15,7 @@
 import pytest
 
 import flaggems_vllm
-from baseline.hc_expand import (
-    DTYPES,
-    OP_NAME,
-    build_inputs,
-    native,
-    torch_reference,
-)
+from baseline.hc_expand import DTYPES, OP_NAME, build_inputs, native, torch_reference
 
 from . import base
 
