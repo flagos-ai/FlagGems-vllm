@@ -2678,3 +2678,136 @@ chunk_kda_ho:
     bv: [16, 32]
     warps: [2, 4]
     stages: [2, 3]
+
+# Q RMSNorm / KV RMSNorm+RoPE / indexer-K LayerNorm+RoPE in one launch. The
+# programs are small (1-2 K elements per token) so only the launch resources
+# are worth tuning; per-token work is memory bound.
+fused_norm_rope:
+  - META: {}
+    num_warps: 2
+    num_stages: 1
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+# Offline-selected launch policies for fused_recurrent_kda_packed_decode (no online state replay).
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_mid_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 3
+
+fused_recurrent_kda_packed_decode_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 3
+
+# Fixed tile for the sparse compatibility path. Autotuning atomic updates would
+# require reinitializing the output between candidates.
+kda_sparse_projection:
+  - META: {TILE: 64}
+    num_warps: 4
+
+# The recursive COO scan and its uniform-add pass must use the same partition.
+kda_coo_scan:
+  - META: {TILE: 256}
+    num_warps: 4
+
+# CUDA indexed accumulation uses a bounded grid and strides over the source.
+kda_bsr_accumulate:
+  - META: {TILE: 128}
+    num_warps: 4
+
+kda_tangent_add:
+  - META: {BLOCK: 256}
+    num_warps: 4
+  - META: {BLOCK: 512}
+    num_warps: 4
+
+hc_combine_norm:
+  - META: {BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 8
+    num_stages: 1
+
+hc_gate_mix:
+  - META: {BLOCK_H: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 8
+    num_stages: 1
+
+hc_silu:
+  - META: {BLOCK_SIZE: 128}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 8
+    num_stages: 1

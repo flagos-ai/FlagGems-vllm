@@ -276,7 +276,7 @@ def _min_vec_elems(dtype: torch.dtype, vec_bytes: int = 16) -> int:
 @functools.lru_cache(maxsize=1)
 def _sequential_moe_sum_impl():
     # Only a callable is cached; no tensor or per-request state is retained.
-    from flaggems_vllm.runtime.backend._metax.fused.numerical_modes import (
+    from flaggems_vllm.runtime.backend._metax.ops.numerical_modes import (
         sequential_moe_sum,
     )
 

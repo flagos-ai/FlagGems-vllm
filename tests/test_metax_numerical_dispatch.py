@@ -50,7 +50,7 @@ def qkv_args(m=3):
 
 def test_public_modes_reach_metax_implementation():
     backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.fused.numerical_modes"
+        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
     )
     x = torch.randn(3, 384, device="cuda", dtype=torch.bfloat16)
     out = torch.empty(3, 192, device="cuda", dtype=x.dtype)
@@ -82,7 +82,7 @@ def test_public_modes_reach_metax_implementation():
 
 def test_default_paths_do_not_call_metax_modes():
     backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.fused.numerical_modes"
+        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
     )
     x = torch.randn(3, 384, device="cuda", dtype=torch.bfloat16)
     out = torch.empty(3, 192, device="cuda", dtype=x.dtype)
@@ -139,7 +139,7 @@ def test_other_vendor_rejects_before_writes(monkeypatch):
 
 def test_launch_failure_is_not_retried():
     backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.fused.numerical_modes"
+        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
     )
     x = torch.randn(3, 384, device="cuda", dtype=torch.bfloat16)
     out = torch.zeros(3, 192, device="cuda", dtype=x.dtype)
@@ -172,7 +172,7 @@ def test_launch_failure_is_not_retried():
 
 def test_empty_staged_qkv_does_not_launch():
     backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.fused.numerical_modes"
+        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
     )
     with patch.object(backend, "launch_staged_qkv") as launch:
         fgv.fused_minimax_m3_qknorm_rope_kv_insert(*qkv_args(0), numerics="bf16_staged")
@@ -182,7 +182,7 @@ def test_empty_staged_qkv_does_not_launch():
 @pytest.mark.parametrize("tokens,wide", [(43690, False), (43691, True)])
 def test_sequential_sum_index_range_boundary(tokens, wide):
     backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.fused.numerical_modes"
+        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
     )
     x = torch.empty(tokens, 8, 6144, device="meta", dtype=torch.bfloat16)
     out = torch.empty(tokens, 6144, device="meta", dtype=x.dtype)
@@ -196,7 +196,7 @@ def test_sequential_sum_index_range_boundary(tokens, wide):
 @pytest.mark.parametrize("strided", ["input", "output"])
 def test_sequential_sum_large_stride_uses_wide_index(strided):
     backend = importlib.import_module(
-        "flaggems_vllm.runtime.backend._metax.fused.numerical_modes"
+        "flaggems_vllm.runtime.backend._metax.ops.numerical_modes"
     )
     x = torch.empty_strided(
         (2, 8, 4),

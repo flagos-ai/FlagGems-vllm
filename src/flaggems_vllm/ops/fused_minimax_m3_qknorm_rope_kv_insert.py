@@ -373,7 +373,7 @@ def _fused_minimax_m3_op(
         return
     with torch_device_fn.device(qkv.device):
         if staged:
-            from flaggems_vllm.runtime.backend._metax.fused.numerical_modes import (
+            from flaggems_vllm.runtime.backend._metax.ops.numerical_modes import (
                 launch_staged_qkv,
             )
 

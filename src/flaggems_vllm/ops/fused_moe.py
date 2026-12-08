@@ -776,9 +776,7 @@ def _swigluoai_uninterleave_kernel(
 @functools.lru_cache(maxsize=1)
 def _division_swiglu_impl():
     # Only a callable is cached; no tensor or per-request state is retained.
-    from flaggems_vllm.runtime.backend._metax.fused.numerical_modes import (
-        division_swiglu,
-    )
+    from flaggems_vllm.runtime.backend._metax.ops.numerical_modes import division_swiglu
 
     return division_swiglu
 
