@@ -52,15 +52,11 @@ if _HAS_V32_TLE:
         _is_hopper,
         _is_pow2,
         _launch_cached,
-        _splitkv_combine_kernel,
     )
 
 V32_QK_DIM = tl.constexpr(576)
 V32_TOKEN_BYTES = tl.constexpr(656)
-V32_SCALE_I64_OFF = tl.constexpr(64)  # 512 bytes / 8
-V32_ROPE_BF16_OFF = tl.constexpr(264)  # 528 bytes / 2
-V32_HALF_TOKENS = tl.constexpr(32)
-V32_DEQUANT_GROUP = tl.constexpr(128)
+ROPE_DIM = tl.constexpr(64) if not _HAS_V32_TLE else ROPE_DIM
 
 
 @triton.jit
@@ -342,35 +338,226 @@ if _HAS_V32_TLE:
         blk_in_bh = blk - bh_idx * NUM_BLOCKS
         return blk, blk_end, bh_idx, blk_in_bh
 
-    @triton.jit
-    def _unpack_f32_pair(u64):
-        lo = (u64 & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
-        hi = ((u64 >> 32) & 0xFFFFFFFF).to(tl.uint32).to(tl.float32, bitcast=True)
-        return lo, hi
+    def _build_v32_cvt4_store(
+        v0: str, v1: str, v2: str, v3: str, sc_reg: str, s1: str, dst_off: int
+    ) -> str:
+        # Branchless bit-exact E4M3 -> BF16*2^-120 via prmt+shr+and+lop3 followed
+        # by mul.rn.bf16x2 and 0-way bank-conflict 128B-swizzled st.shared.v4.
+        return f"""    selp.b32 f0, {v2}, {v0}, p_hi4; selp.b32 f2, {v3}, {v1}, p_hi4;
+    prmt.b32 f1, f0, 0, 0x3424; prmt.b32 f0, f0, 0, 0x1404;
+    prmt.b32 f3, f2, 0, 0x3424; prmt.b32 f2, f2, 0, 0x1404;
+    shr.b32 t0, f0, 4; shr.b32 t1, f1, 4;
+    and.b32 t0, t0, 0x07F007F0; and.b32 t1, t1, 0x07F007F0;
+    lop3.b32 f0, f0, t0, 0x80008000, 0xEC; lop3.b32 f1, f1, t1, 0x80008000, 0xEC;
+    shr.b32 t0, f2, 4; shr.b32 t1, f3, 4;
+    and.b32 t0, t0, 0x07F007F0; and.b32 t1, t1, 0x07F007F0;
+    lop3.b32 f2, f2, t0, 0x80008000, 0xEC; lop3.b32 f3, f3, t1, 0x80008000, 0xEC;
+    mul.rn.bf16x2 f0, f0, {sc_reg}; mul.rn.bf16x2 f1, f1, {sc_reg};
+    mul.rn.bf16x2 f2, f2, {sc_reg}; mul.rn.bf16x2 f3, f3, {sc_reg};
+    st.shared.v4.b32 [{s1} + {dst_off}], {{f0, f1, f2, f3}};
+    selp.b32 f0, {v0}, {v2}, p_hi4; selp.b32 f2, {v1}, {v3}, p_hi4;
+    prmt.b32 f1, f0, 0, 0x3424; prmt.b32 f0, f0, 0, 0x1404;
+    prmt.b32 f3, f2, 0, 0x3424; prmt.b32 f2, f2, 0, 0x1404;
+    shr.b32 t0, f0, 4; shr.b32 t1, f1, 4;
+    and.b32 t0, t0, 0x07F007F0; and.b32 t1, t1, 0x07F007F0;
+    lop3.b32 f0, f0, t0, 0x80008000, 0xEC; lop3.b32 f1, f1, t1, 0x80008000, 0xEC;
+    shr.b32 t0, f2, 4; shr.b32 t1, f3, 4;
+    and.b32 t0, t0, 0x07F007F0; and.b32 t1, t1, 0x07F007F0;
+    lop3.b32 f2, f2, t0, 0x80008000, 0xEC; lop3.b32 f3, f3, t1, 0x80008000, 0xEC;
+    mul.rn.bf16x2 f0, f0, {sc_reg}; mul.rn.bf16x2 f1, f1, {sc_reg};
+    mul.rn.bf16x2 f2, f2, {sc_reg}; mul.rn.bf16x2 f3, f3, {sc_reg};
+    xor.b32 t0, {s1}, 16;
+    st.shared.v4.b32 [t0 + {dst_off}], {{f0, f1, f2, f3}};"""
 
-    @triton.jit
-    def _v32_half_addrs(
-        token_base,
-        pool_offs,
-        topk,
-        stride_page,
-        page_arg,
-        num_tokens,
-        IS_POW2_PAGE: tl.constexpr,
-    ):
-        ids = tl.load(token_base + pool_offs)
-        valid = (pool_offs < topk) & (ids >= 0) & (ids < num_tokens)
-        ids = tl.where(valid, ids, 0)
-        if IS_POW2_PAGE:
-            page = ids >> page_arg
-            tok_in_page = ids & ((1 << page_arg) - 1)
-        else:
-            page = ids // page_arg
-            tok_in_page = ids - page * page_arg
-        token_byte = tl.multiple_of(
-            page.to(tl.int64) * stride_page + tok_in_page * V32_TOKEN_BYTES, 16
+    def _prep_f32_scale(freg: str, bit_pos: int) -> str:
+        return (
+            f"    abs.f32 sf_abs, {freg};\n"
+            "    setp.gt.f32 p_big, sf_abs, 0f43000000;\n"
+            f"    mul.rn.f32 sf_sc, {freg}, 0f7B800000;\n"
+            f"    selp.f32 {freg}, {freg}, sf_sc, p_big;\n"
+            f"    selp.u32 utmp, {1 << bit_pos}, 0, p_big;\n"
+            "    or.b32 big_mask, big_mask, utmp;"
         )
-        return token_byte, valid
+
+    def _v32_cold_big_fix() -> str:
+        parts = ["    mov.b32 t1, 0x7B807B80;"]
+        for k in range(2):
+            for p in range(4):
+                bit_pos = k * 4 + p
+                dst_off = p * 16384 + k * 4096
+                lbl = f"L_VBF_{k}_{p}"
+                parts.append(f"""    and.b32 t0, big_mask, {1 << bit_pos};
+    setp.eq.u32 p_big, t0, 0;
+    @p_big bra {lbl};
+    ld.shared.v4.b32 {{f0, f1, f2, f3}}, [s1 + {dst_off}];
+    mul.rn.bf16x2 f0, f0, t1; mul.rn.bf16x2 f1, f1, t1;
+    mul.rn.bf16x2 f2, f2, t1; mul.rn.bf16x2 f3, f3, t1;
+    st.shared.v4.b32 [s1 + {dst_off}], {{f0, f1, f2, f3}};
+    xor.b32 t0, s1, 16;
+    ld.shared.v4.b32 {{f0, f1, f2, f3}}, [t0 + {dst_off}];
+    mul.rn.bf16x2 f0, f0, t1; mul.rn.bf16x2 f1, f1, t1;
+    mul.rn.bf16x2 f2, f2, t1; mul.rn.bf16x2 f3, f3, t1;
+    st.shared.v4.b32 [t0 + {dst_off}], {{f0, f1, f2, f3}};
+{lbl}:""")
+        return "\n".join(parts)
+
+    def _build_v32_dequant_asm_8w(is_pow2: bool) -> str:
+        ld_qual = "ld.global.nc.L1::evict_first.L2::128B.v4.b32"
+        if is_pow2:
+            page_init = (
+                "    mov.u32 utmp, 1;\n"
+                "    shl.b32 utmp, utmp, $7;\n"
+                "    sub.u32 pmask, utmp, 1;"
+            )
+            div_ptx = "    shr.u32 page, tid, $7;\n    and.b32 tip, tid, pmask;"
+        else:
+            page_init = ""
+            div_ptx = (
+                "    div.u32 page, tid, $7;\n"
+                "    mul.lo.u32 utmp, page, $7;\n"
+                "    sub.u32 tip, tid, utmp;"
+            )
+
+        setup = []
+        for k in range(2):
+            b0 = k * 4
+            setup.append(
+                f"""    add.u32 po, pool_base, {k * 32};
+    mul.wide.u32 tb, po, 4;
+    add.u64 tb, tb, $3;
+    ld.global.nc.s32 tid, [tb];
+    {{
+        .reg .pred p1, p2, p3;
+        setp.lt.s32 p1, po, $5;
+        setp.ge.s32 p2, tid, 0;
+        setp.lt.s32 p3, tid, $8;
+        and.pred pv{k}, p1, p2;
+        and.pred pv{k}, pv{k}, p3;
+    }}
+    selp.u32 mval, 0, 0xFF800000, pv{k};
+    @pc0 st.shared.u32 [maddr + {k * 128}], mval;
+    selp.u32 tid, tid, 0, pv{k};
+    selp.u32 cpy, 16, 0, pv{k};
+"""
+                + div_ptx
+                + f"""
+    mul.wide.u32 tb, page, $6;
+    mul.wide.u32 tmp64, tip, 656;
+    add.u64 tb, tb, tmp64;
+    add.u64 tb, tb, $1;
+    add.u64 gsrc{k}, tb, lane_off64;
+    cp.async.cg.shared.global.L2::128B [sRope + {k * 4096}], [gsrc{k} + 528], 16, cpy;
+    mov.f32 sf0, 0f00000000; mov.f32 sf1, 0f00000000;
+    mov.f32 sf2, 0f00000000; mov.f32 sf3, 0f00000000;
+    @pv{k} ld.global.nc.v4.f32 {{sf0, sf1, sf2, sf3}}, [tb + 512];
+"""
+                + _prep_f32_scale("sf0", b0 + 0)
+                + "\n"
+                + _prep_f32_scale("sf1", b0 + 1)
+                + "\n"
+                + _prep_f32_scale("sf2", b0 + 2)
+                + "\n"
+                + _prep_f32_scale("sf3", b0 + 3)
+                + f"""
+    cvt.rn.bf16x2.f32 sc01_{k}, sf1, sf0;
+    cvt.rn.bf16x2.f32 sc23_{k}, sf3, sf2;"""
+            )
+
+        body = "\n".join(
+            [
+                f"    @pv0 {ld_qual} {{a0, a1, a2, a3}}, [gsrc0 + 0];",
+                f"    @pv1 {ld_qual} {{b0, b1, b2, b3}}, [gsrc1 + 0];",
+                f"    @pv0 {ld_qual} {{c0, c1, c2, c3}}, [gsrc0 + 128];",
+                f"    @pv1 {ld_qual} {{d0, d1, d2, d3}}, [gsrc1 + 128];",
+                "    prmt.b32 sc_bf16, sc01_0, 0, 0x1010;",
+                _build_v32_cvt4_store("a0", "a1", "a2", "a3", "sc_bf16", "s1", 0),
+                f"    @pv0 {ld_qual} {{a0, a1, a2, a3}}, [gsrc0 + 256];",
+                "    prmt.b32 sc_bf16, sc01_1, 0, 0x1010;",
+                _build_v32_cvt4_store("b0", "b1", "b2", "b3", "sc_bf16", "s1", 4096),
+                f"    @pv1 {ld_qual} {{b0, b1, b2, b3}}, [gsrc1 + 256];",
+                "    prmt.b32 sc_bf16, sc01_0, 0, 0x3232;",
+                _build_v32_cvt4_store("c0", "c1", "c2", "c3", "sc_bf16", "s1", 16384),
+                f"    @pv0 {ld_qual} {{c0, c1, c2, c3}}, [gsrc0 + 384];",
+                "    prmt.b32 sc_bf16, sc01_1, 0, 0x3232;",
+                _build_v32_cvt4_store("d0", "d1", "d2", "d3", "sc_bf16", "s1", 20480),
+                f"    @pv1 {ld_qual} {{d0, d1, d2, d3}}, [gsrc1 + 384];",
+                "    prmt.b32 sc_bf16, sc23_0, 0, 0x1010;",
+                _build_v32_cvt4_store("a0", "a1", "a2", "a3", "sc_bf16", "s1", 32768),
+                "    prmt.b32 sc_bf16, sc23_1, 0, 0x1010;",
+                _build_v32_cvt4_store("b0", "b1", "b2", "b3", "sc_bf16", "s1", 36864),
+                "    prmt.b32 sc_bf16, sc23_0, 0, 0x3232;",
+                _build_v32_cvt4_store("c0", "c1", "c2", "c3", "sc_bf16", "s1", 49152),
+                "    prmt.b32 sc_bf16, sc23_1, 0, 0x3232;",
+                _build_v32_cvt4_store("d0", "d1", "d2", "d3", "sc_bf16", "s1", 53248),
+            ]
+        )
+
+        return (
+            """{
+    .reg .pred pv0, pv1, pc0, p_hi4, p_big;
+    .reg .u32 t, tok_grp, lane8, c4, rc0, r7, s1, sRope, row_off, strip_hi;
+    .reg .u32 pool_base, po, tid, page, tip, pmask, utmp, mval, maddr, cpy, big_mask;
+    .reg .f32 sf0, sf1, sf2, sf3, sf_abs, sf_sc;
+    .reg .b32 sc01_0, sc23_0, sc01_1, sc23_1, sc_bf16, f0, f1, f2, f3, t0, t1;
+    .reg .b32 a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3;
+    .reg .u64 tb, gsrc0, gsrc1, tmp64, lane_off64;
+    mov.u32 t, %tid.x;
+    shr.u32 tok_grp, t, 3;
+    and.b32 lane8, t, 7;
+    setp.eq.u32 pc0, lane8, 0;
+    setp.ge.u32 p_hi4, lane8, 4;
+    selp.u32 strip_hi, 8192, 0, p_hi4;
+    shl.b32 utmp, lane8, 4;
+    cvt.u64.u32 lane_off64, utmp;
+    mov.u32 big_mask, 0;
+"""
+            + page_init
+            + """
+    and.b32 r7, tok_grp, 7;
+    and.b32 c4, lane8, 3;
+    shl.b32 rc0, c4, 1;
+    xor.b32 s1, rc0, r7;
+    shl.b32 s1, s1, 4;
+    shl.b32 row_off, tok_grp, 7;
+    add.u32 s1, s1, row_off;
+    add.u32 s1, s1, $2;
+    add.u32 s1, s1, strip_hi;
+    selp.u32 utmp, 16, 0, p_hi4;
+    xor.b32 s1, s1, utmp;
+    xor.b32 sRope, lane8, r7;
+    shl.b32 sRope, sRope, 4;
+    add.u32 sRope, sRope, row_off;
+    add.u32 sRope, sRope, $11;
+    shl.b32 pool_base, $4, 6;
+    add.u32 pool_base, pool_base, tok_grp;
+    shl.b32 maddr, tok_grp, 2;
+    add.u32 maddr, maddr, $10;
+"""
+            + "\n".join(setup)
+            + "\n    cp.async.commit_group;\n"
+            + body
+            + """
+    setp.eq.u32 p_big, big_mask, 0;
+    @p_big bra L_V32_DONE;
+"""
+            + _v32_cold_big_fix()
+            + """
+L_V32_DONE:
+    cp.async.wait_group 0;
+    fence.proxy.async.shared::cta;
+    bar.sync 15, 256;
+    mov.u32 $0, 0;
+}"""
+        )
+
+    DEQUANT_V32_ASM_POW2 = tl.constexpr(_build_v32_dequant_asm_8w(True))
+    DEQUANT_V32_ASM_GEN = tl.constexpr(_build_v32_dequant_asm_8w(False))
+    GDC_LAUNCH_DEPENDENTS_ASM = tl.constexpr(
+        "{\n    griddepcontrol.launch_dependents;\n    mov.u32 $0, 0;\n}"
+    )
+    GDC_WAIT_ASM = tl.constexpr("{\n    griddepcontrol.wait;\n    mov.u32 $0, 0;\n}")
+    _V32_COMBINE_COMPILED: dict = {}
+    _V32_COMBINE_RUNNERS: dict = {}
 
     @triton.jit
     def _dequant_store_v32(
@@ -384,163 +571,44 @@ if _HAS_V32_TLE:
         stride_page,
         page_arg,
         num_tokens,
+        dummy,
         IS_POW2_PAGE: tl.constexpr,
     ):
-        """Gather + dequantize one 64-token V32 block via a 4-slot 128B pure-TLE ring."""
-        kv_fp8 = kv_u8_base.to(tl.pointer_type(tl.float8e4nv))
-        kv_i64 = kv_u8_base.to(tl.pointer_type(tl.int64))
-        kv_bf16 = kv_u8_base.to(tl.pointer_type(tl.bfloat16))
-
-        half_offs = tl.arange(0, V32_HALF_TOKENS)
-        pool0 = blk_in_bh * BLOCK_TOKENS + half_offs
-        pool1 = pool0 + V32_HALF_TOKENS
-        tb0, valid0 = _v32_half_addrs(
-            token_base, pool0, topk, stride_page, page_arg, num_tokens, IS_POW2_PAGE
-        )
-        tb1, valid1 = _v32_half_addrs(
-            token_base, pool1, topk, stride_page, page_arg, num_tokens, IS_POW2_PAGE
-        )
-        mask_slot.subslice(0, V32_HALF_TOKENS, dim=0).store(
-            tl.where(valid0, 0.0, float("-inf"))
-        )
-        mask_slot.subslice(V32_HALF_TOKENS, V32_HALF_TOKENS, dim=0).store(
-            tl.where(valid1, 0.0, float("-inf"))
-        )
-
-        valid0_col = valid0[:, None]
-        valid1_col = valid1[:, None]
-        rope_cols = tl.arange(0, ROPE_DIM)[None, :]
-        tle.gpu.copy(
-            kv_bf16 + (tb0 >> 1)[:, None] + (V32_ROPE_BF16_OFF + rope_cols),
-            kvr_slot.subslice(0, V32_HALF_TOKENS, dim=0),
-            [V32_HALF_TOKENS, ROPE_DIM],
-            mask=valid0_col,
-            other=0.0,
-            is_async=True,
-        )
-        tle.gpu.copy(
-            kv_bf16 + (tb1 >> 1)[:, None] + (V32_ROPE_BF16_OFF + rope_cols),
-            kvr_slot.subslice(V32_HALF_TOKENS, V32_HALF_TOKENS, dim=0),
-            [V32_HALF_TOKENS, ROPE_DIM],
-            mask=valid1_col,
-            other=0.0,
-            is_async=True,
-        )
-        tle.gpu.async_commit_group()
-
-        # Issue packed scale loads + 4 full 128B cache-line FP8 loads upfront.
-        cols = tl.arange(0, V32_DEQUANT_GROUP)[None, :]
-        sc0_base = kv_i64 + (tb0 >> 3) + V32_SCALE_I64_OFF
-        sc1_base = kv_i64 + (tb1 >> 3) + V32_SCALE_I64_OFF
-        u0_01 = tl.load(sc0_base + 0, mask=valid0, other=0)
-        u0_23 = tl.load(sc0_base + 1, mask=valid0, other=0)
-        u1_01 = tl.load(sc1_base + 0, mask=valid1, other=0)
-        u1_23 = tl.load(sc1_base + 1, mask=valid1, other=0)
-
-        a = tl.load(kv_fp8 + tb0[:, None] + cols, mask=valid0_col, other=0.0)
-        b = tl.load(kv_fp8 + tb1[:, None] + cols, mask=valid1_col, other=0.0)
-        c = tl.load(
-            kv_fp8 + tb0[:, None] + (V32_DEQUANT_GROUP + cols),
-            mask=valid0_col,
-            other=0.0,
-        )
-        d = tl.load(
-            kv_fp8 + tb1[:, None] + (V32_DEQUANT_GROUP + cols),
-            mask=valid1_col,
-            other=0.0,
-        )
-
-        s00, s01 = _unpack_f32_pair(u0_01)
-        s02, s03 = _unpack_f32_pair(u0_23)
-        s10, s11 = _unpack_f32_pair(u1_01)
-        s12, s13 = _unpack_f32_pair(u1_23)
-
-        kvn_slot.subslice(0, V32_HALF_TOKENS, dim=0).subslice(
-            0, V32_DEQUANT_GROUP, dim=1
-        ).store(
-            tle.gpu.set_layout(
-                (a.to(tl.float32) * s00[:, None]).to(tl.bfloat16),
-                tle.gpu.BlockEncoding([1, 16], [4, 8], [8, 1], [1, 0]),
+        """Gather + dequantize one 64-token V32 block (L2::128B + prmt/bf16x2 PTX)."""
+        kvn_base = tle.gpu.local_ptr(kvn_slot, (0, 0)).to(tl.uint64).to(tl.uint32)
+        kvr_base = tle.gpu.local_ptr(kvr_slot, (0, 0)).to(tl.uint64).to(tl.uint32)
+        mask_base = tle.gpu.local_ptr(mask_slot, (0,)).to(tl.uint64).to(tl.uint32)
+        args = [
+            kv_u8_base.to(tl.uint64),
+            kvn_base,
+            token_base.to(tl.uint64),
+            blk_in_bh,
+            topk,
+            stride_page,
+            page_arg,
+            num_tokens,
+            dummy,
+            mask_base,
+            kvr_base,
+        ]
+        if IS_POW2_PAGE:
+            tl.inline_asm_elementwise(
+                DEQUANT_V32_ASM_POW2,
+                "=r,l,r,l,r,r,r,r,r,r,r,r",
+                args,
+                dtype=tl.uint32,
+                is_pure=False,
+                pack=1,
             )
-        )
-        a = tl.load(
-            kv_fp8 + tb0[:, None] + (2 * V32_DEQUANT_GROUP + cols),
-            mask=valid0_col,
-            other=0.0,
-        )
-        kvn_slot.subslice(V32_HALF_TOKENS, V32_HALF_TOKENS, dim=0).subslice(
-            0, V32_DEQUANT_GROUP, dim=1
-        ).store(
-            tle.gpu.set_layout(
-                (b.to(tl.float32) * s10[:, None]).to(tl.bfloat16),
-                tle.gpu.BlockEncoding([1, 16], [4, 8], [8, 1], [1, 0]),
+        else:
+            tl.inline_asm_elementwise(
+                DEQUANT_V32_ASM_GEN,
+                "=r,l,r,l,r,r,r,r,r,r,r,r",
+                args,
+                dtype=tl.uint32,
+                is_pure=False,
+                pack=1,
             )
-        )
-        b = tl.load(
-            kv_fp8 + tb1[:, None] + (2 * V32_DEQUANT_GROUP + cols),
-            mask=valid1_col,
-            other=0.0,
-        )
-        kvn_slot.subslice(0, V32_HALF_TOKENS, dim=0).subslice(
-            V32_DEQUANT_GROUP, V32_DEQUANT_GROUP, dim=1
-        ).store(
-            tle.gpu.set_layout(
-                (c.to(tl.float32) * s01[:, None]).to(tl.bfloat16),
-                tle.gpu.BlockEncoding([1, 16], [4, 8], [8, 1], [1, 0]),
-            )
-        )
-        c = tl.load(
-            kv_fp8 + tb0[:, None] + (3 * V32_DEQUANT_GROUP + cols),
-            mask=valid0_col,
-            other=0.0,
-        )
-        kvn_slot.subslice(V32_HALF_TOKENS, V32_HALF_TOKENS, dim=0).subslice(
-            V32_DEQUANT_GROUP, V32_DEQUANT_GROUP, dim=1
-        ).store(
-            tle.gpu.set_layout(
-                (d.to(tl.float32) * s11[:, None]).to(tl.bfloat16),
-                tle.gpu.BlockEncoding([1, 16], [4, 8], [8, 1], [1, 0]),
-            )
-        )
-        d = tl.load(
-            kv_fp8 + tb1[:, None] + (3 * V32_DEQUANT_GROUP + cols),
-            mask=valid1_col,
-            other=0.0,
-        )
-        kvn_slot.subslice(0, V32_HALF_TOKENS, dim=0).subslice(
-            2 * V32_DEQUANT_GROUP, V32_DEQUANT_GROUP, dim=1
-        ).store(
-            tle.gpu.set_layout(
-                (a.to(tl.float32) * s02[:, None]).to(tl.bfloat16),
-                tle.gpu.BlockEncoding([1, 16], [4, 8], [8, 1], [1, 0]),
-            )
-        )
-        kvn_slot.subslice(V32_HALF_TOKENS, V32_HALF_TOKENS, dim=0).subslice(
-            2 * V32_DEQUANT_GROUP, V32_DEQUANT_GROUP, dim=1
-        ).store(
-            tle.gpu.set_layout(
-                (b.to(tl.float32) * s12[:, None]).to(tl.bfloat16),
-                tle.gpu.BlockEncoding([1, 16], [4, 8], [8, 1], [1, 0]),
-            )
-        )
-        kvn_slot.subslice(0, V32_HALF_TOKENS, dim=0).subslice(
-            3 * V32_DEQUANT_GROUP, V32_DEQUANT_GROUP, dim=1
-        ).store(
-            tle.gpu.set_layout(
-                (c.to(tl.float32) * s03[:, None]).to(tl.bfloat16),
-                tle.gpu.BlockEncoding([1, 16], [4, 8], [8, 1], [1, 0]),
-            )
-        )
-        kvn_slot.subslice(V32_HALF_TOKENS, V32_HALF_TOKENS, dim=0).subslice(
-            3 * V32_DEQUANT_GROUP, V32_DEQUANT_GROUP, dim=1
-        ).store(
-            tle.gpu.set_layout(
-                (d.to(tl.float32) * s13[:, None]).to(tl.bfloat16),
-                tle.gpu.BlockEncoding([1, 16], [4, 8], [8, 1], [1, 0]),
-            )
-        )
-
-        tle.gpu.async_wait_group(0)
 
     @triton.jit
     def _v32_producer(
@@ -581,6 +649,7 @@ if _HAS_V32_TLE:
         )
         seg_idx = 0
         kv_cnt = 0
+        dummy = tl.arange(0, 256)
         while blk < blk_end:
             batch_idx = bh_idx // (SEQ_Q * NUM_HEAD_BLOCKS)
             rest = bh_idx % (SEQ_Q * NUM_HEAD_BLOCKS)
@@ -632,6 +701,7 @@ if _HAS_V32_TLE:
                     stride_page,
                     page_arg,
                     num_tokens,
+                    dummy,
                     IS_POW2_PAGE,
                 )
                 tle.gpu.barrier_arrive(kv_full[buf], phaseIdx=cycle)
@@ -690,6 +760,15 @@ if _HAS_V32_TLE:
         blk, blk_end, bh_idx, blk_in_bh = _v32_walk_init(
             NUM_BLOCKS, BLOCKS_PER_CTA, NUM_LONG_CTAS, SCHED_MODE
         )
+        if SCHED_MODE != 0:
+            tl.inline_asm_elementwise(
+                GDC_LAUNCH_DEPENDENTS_ASM,
+                "=r",
+                [],
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
         seg_idx = 0
         kv_cnt = 0
         p_cnt = 0
@@ -1164,6 +1243,307 @@ if _HAS_V32_TLE:
             [C0_REGS, C1_REGS],
         )
 
+    @triton.jit
+    def _v32_cta_of_block(block_idx, blocks_per_cta, num_long_ctas):
+        threshold = num_long_ctas * (blocks_per_cta + 1)
+        return tl.where(
+            block_idx < threshold,
+            block_idx // (blocks_per_cta + 1),
+            num_long_ctas + (block_idx - threshold) // blocks_per_cta,
+        )
+
+    @triton.jit
+    def _v32_part_row(
+        cta, prefix0, blocks_per_cta, num_long_ctas, h_offs, UNIFORM_SPLIT: tl.constexpr
+    ):
+        if UNIFORM_SPLIT:
+            return (cta * 2) * BLOCK_HEADS + h_offs
+        s = cta * blocks_per_cta + min(cta, num_long_ctas)
+        return (cta * 2 + tl.where(s >= prefix0, 0, 1)) * BLOCK_HEADS + h_offs
+
+    @triton.jit(
+        do_not_specialize=[
+            "NUM_Q_HEADS",
+            "SEQ_Q",
+            "NUM_HEAD_BLOCKS",
+            "NUM_BLOCKS",
+            "BLOCKS_PER_CTA",
+            "NUM_LONG_CTAS",
+        ]
+    )
+    def _v32_combine_kernel(
+        o_part_ptr,
+        lse_part_ptr,
+        attn_sink_ptr,
+        o_ptr,
+        lse_ptr,
+        NUM_Q_HEADS,
+        SEQ_Q,
+        NUM_HEAD_BLOCKS,
+        NUM_BLOCKS,
+        BLOCKS_PER_CTA,
+        NUM_LONG_CTAS,
+        HEADS_PER_CTA: tl.constexpr,
+        BLOCK_SPLITS: tl.constexpr,
+        HAVE_SINK: tl.constexpr,
+        UNIFORM_SPLIT: tl.constexpr,
+        USE_PDL: tl.constexpr,
+    ):
+        """Merge V32 split-KV partial outputs with Hopper PDL overlap."""
+        GROUPS_PER_BH: tl.constexpr = BLOCK_HEADS // HEADS_PER_CTA
+        pid = tl.program_id(0)
+        bh_idx = pid // GROUPS_PER_BH
+        grp_in_bh = pid % GROUPS_PER_BH
+
+        if UNIFORM_SPLIT:
+            cta_first = bh_idx * BLOCKS_PER_CTA
+            num_splits = BLOCKS_PER_CTA
+            prefix0 = 0
+        else:
+            prefix0 = bh_idx * NUM_BLOCKS
+            prefix1 = prefix0 + NUM_BLOCKS
+            cta_first = _v32_cta_of_block(prefix0, BLOCKS_PER_CTA, NUM_LONG_CTAS)
+            cta_last = _v32_cta_of_block(prefix1 - 1, BLOCKS_PER_CTA, NUM_LONG_CTAS)
+            num_splits = cta_last - cta_first + 1
+            if num_splits <= 1:
+                return
+
+        batch_idx = bh_idx // (SEQ_Q * NUM_HEAD_BLOCKS)
+        rest = bh_idx % (SEQ_Q * NUM_HEAD_BLOCKS)
+        seq_q_idx = rest // NUM_HEAD_BLOCKS
+        head_block_idx = rest % NUM_HEAD_BLOCKS
+
+        h_offs = grp_in_bh * HEADS_PER_CTA + tl.arange(0, HEADS_PER_CTA)
+        head_ids = head_block_idx * BLOCK_HEADS + h_offs
+        dim_offs = tl.arange(0, FULL_HEAD_DIM)
+        if HAVE_SINK:
+            sink = tl.load(attn_sink_ptr + head_ids)
+
+        if USE_PDL:
+            tl.inline_asm_elementwise(
+                GDC_WAIT_ASM,
+                "=r",
+                [],
+                dtype=tl.int32,
+                is_pure=False,
+                pack=1,
+            )
+
+        if num_splits == 2:
+            r0 = _v32_part_row(
+                cta_first, prefix0, BLOCKS_PER_CTA, NUM_LONG_CTAS, h_offs, UNIFORM_SPLIT
+            )
+            r1 = _v32_part_row(
+                cta_first + 1,
+                prefix0,
+                BLOCKS_PER_CTA,
+                NUM_LONG_CTAS,
+                h_offs,
+                UNIFORM_SPLIT,
+            )
+            l0, l1 = tl.load(lse_part_ptr + r0), tl.load(lse_part_ptr + r1)
+            max_lse = tl.maximum(l0, l1)
+            max_safe = tl.where(max_lse == float("-inf"), 0.0, max_lse)
+            e0, e1 = tl.exp(l0 - max_safe), tl.exp(l1 - max_safe)
+            sum_w = e0 + e1
+            empty = sum_w == 0.0
+            lse_global = max_safe + tl.log(tl.where(empty, 1.0, sum_w))
+            lse_safe = tl.where(empty, 0.0, lse_global)
+            inv_w = tl.where(empty, 0.0, 1.0 / tl.where(empty, 1.0, sum_w))
+            o0 = tl.load(
+                o_part_ptr
+                + r0[:, None].to(tl.int64) * FULL_HEAD_DIM
+                + dim_offs[None, :]
+            )
+            o1 = tl.load(
+                o_part_ptr
+                + r1[:, None].to(tl.int64) * FULL_HEAD_DIM
+                + dim_offs[None, :]
+            )
+            acc = (e0 * inv_w)[:, None] * o0 + (e1 * inv_w)[:, None] * o1
+        elif num_splits == 3:
+            r0 = _v32_part_row(
+                cta_first, prefix0, BLOCKS_PER_CTA, NUM_LONG_CTAS, h_offs, UNIFORM_SPLIT
+            )
+            r1 = _v32_part_row(
+                cta_first + 1,
+                prefix0,
+                BLOCKS_PER_CTA,
+                NUM_LONG_CTAS,
+                h_offs,
+                UNIFORM_SPLIT,
+            )
+            r2 = _v32_part_row(
+                cta_first + 2,
+                prefix0,
+                BLOCKS_PER_CTA,
+                NUM_LONG_CTAS,
+                h_offs,
+                UNIFORM_SPLIT,
+            )
+            l0 = tl.load(lse_part_ptr + r0)
+            l1 = tl.load(lse_part_ptr + r1)
+            l2 = tl.load(lse_part_ptr + r2)
+            max_lse = tl.maximum(tl.maximum(l0, l1), l2)
+            max_safe = tl.where(max_lse == float("-inf"), 0.0, max_lse)
+            e0, e1, e2 = (
+                tl.exp(l0 - max_safe),
+                tl.exp(l1 - max_safe),
+                tl.exp(l2 - max_safe),
+            )
+            sum_w = e0 + e1 + e2
+            empty = sum_w == 0.0
+            lse_global = max_safe + tl.log(tl.where(empty, 1.0, sum_w))
+            lse_safe = tl.where(empty, 0.0, lse_global)
+            inv_w = tl.where(empty, 0.0, 1.0 / tl.where(empty, 1.0, sum_w))
+            o0 = tl.load(
+                o_part_ptr
+                + r0[:, None].to(tl.int64) * FULL_HEAD_DIM
+                + dim_offs[None, :]
+            )
+            o1 = tl.load(
+                o_part_ptr
+                + r1[:, None].to(tl.int64) * FULL_HEAD_DIM
+                + dim_offs[None, :]
+            )
+            o2 = tl.load(
+                o_part_ptr
+                + r2[:, None].to(tl.int64) * FULL_HEAD_DIM
+                + dim_offs[None, :]
+            )
+            acc = (
+                (e0 * inv_w)[:, None] * o0
+                + (e1 * inv_w)[:, None] * o1
+                + (e2 * inv_w)[:, None] * o2
+            )
+        elif num_splits == 4:
+            r0 = _v32_part_row(
+                cta_first, prefix0, BLOCKS_PER_CTA, NUM_LONG_CTAS, h_offs, UNIFORM_SPLIT
+            )
+            r1 = _v32_part_row(
+                cta_first + 1,
+                prefix0,
+                BLOCKS_PER_CTA,
+                NUM_LONG_CTAS,
+                h_offs,
+                UNIFORM_SPLIT,
+            )
+            r2 = _v32_part_row(
+                cta_first + 2,
+                prefix0,
+                BLOCKS_PER_CTA,
+                NUM_LONG_CTAS,
+                h_offs,
+                UNIFORM_SPLIT,
+            )
+            r3 = _v32_part_row(
+                cta_first + 3,
+                prefix0,
+                BLOCKS_PER_CTA,
+                NUM_LONG_CTAS,
+                h_offs,
+                UNIFORM_SPLIT,
+            )
+            l0 = tl.load(lse_part_ptr + r0)
+            l1 = tl.load(lse_part_ptr + r1)
+            l2 = tl.load(lse_part_ptr + r2)
+            l3 = tl.load(lse_part_ptr + r3)
+            max_lse = tl.maximum(tl.maximum(l0, l1), tl.maximum(l2, l3))
+            max_safe = tl.where(max_lse == float("-inf"), 0.0, max_lse)
+            e0, e1 = tl.exp(l0 - max_safe), tl.exp(l1 - max_safe)
+            e2, e3 = tl.exp(l2 - max_safe), tl.exp(l3 - max_safe)
+            sum_w = e0 + e1 + e2 + e3
+            empty = sum_w == 0.0
+            lse_global = max_safe + tl.log(tl.where(empty, 1.0, sum_w))
+            lse_safe = tl.where(empty, 0.0, lse_global)
+            inv_w = tl.where(empty, 0.0, 1.0 / tl.where(empty, 1.0, sum_w))
+            o0 = tl.load(
+                o_part_ptr
+                + r0[:, None].to(tl.int64) * FULL_HEAD_DIM
+                + dim_offs[None, :]
+            )
+            o1 = tl.load(
+                o_part_ptr
+                + r1[:, None].to(tl.int64) * FULL_HEAD_DIM
+                + dim_offs[None, :]
+            )
+            o2 = tl.load(
+                o_part_ptr
+                + r2[:, None].to(tl.int64) * FULL_HEAD_DIM
+                + dim_offs[None, :]
+            )
+            o3 = tl.load(
+                o_part_ptr
+                + r3[:, None].to(tl.int64) * FULL_HEAD_DIM
+                + dim_offs[None, :]
+            )
+            acc = (
+                (e0 * inv_w)[:, None] * o0
+                + (e1 * inv_w)[:, None] * o1
+                + (e2 * inv_w)[:, None] * o2
+                + (e3 * inv_w)[:, None] * o3
+            )
+        else:
+            s_offs = tl.arange(0, BLOCK_SPLITS)
+            s_mask = s_offs < num_splits
+            ctas = cta_first + s_offs
+            if UNIFORM_SPLIT:
+                part_slots = tl.zeros([BLOCK_SPLITS], dtype=tl.int32)
+            else:
+                cta_starts = ctas * BLOCKS_PER_CTA + tl.minimum(ctas, NUM_LONG_CTAS)
+                part_slots = tl.where(cta_starts >= prefix0, 0, 1)
+            rows = (ctas * 2 + part_slots)[:, None] * BLOCK_HEADS + h_offs[None, :]
+            lse_vals = tl.load(
+                lse_part_ptr + rows, mask=s_mask[:, None], other=float("-inf")
+            )
+            max_lse = tl.max(lse_vals, axis=0)
+            max_safe = tl.where(max_lse == float("-inf"), 0.0, max_lse)
+            weights = tl.where(
+                s_mask[:, None], tl.exp(lse_vals - max_safe[None, :]), 0.0
+            )
+            sum_w = tl.sum(weights, axis=0)
+            empty = sum_w == 0.0
+            lse_global = max_safe + tl.log(tl.where(empty, 1.0, sum_w))
+            lse_safe = tl.where(empty, 0.0, lse_global)
+            inv_w = tl.where(empty, 0.0, 1.0 / tl.where(empty, 1.0, sum_w))
+            acc = tl.zeros([HEADS_PER_CTA, FULL_HEAD_DIM], dtype=tl.float32)
+            for s in range(num_splits):
+                row = _v32_part_row(
+                    cta_first + s,
+                    prefix0,
+                    BLOCKS_PER_CTA,
+                    NUM_LONG_CTAS,
+                    h_offs,
+                    UNIFORM_SPLIT,
+                )
+                lse_s = tl.load(lse_part_ptr + row)
+                w_s = tl.where(
+                    lse_s == float("-inf"), 0.0, tl.exp(lse_s - max_safe) * inv_w
+                )
+                o_s = tl.load(
+                    o_part_ptr
+                    + row[:, None].to(tl.int64) * FULL_HEAD_DIM
+                    + dim_offs[None, :]
+                )
+                acc += w_s[:, None] * o_s
+
+        if HAVE_SINK:
+            sink_scale = tl.where(
+                sink == float("inf"), 0.0, 1.0 / (1.0 + tl.exp(sink - lse_safe))
+            )
+            acc = acc * tl.where(empty, 0.0, sink_scale)[:, None]
+
+        q_row = (batch_idx * SEQ_Q + seq_q_idx) * NUM_Q_HEADS + head_ids
+        tl.store(
+            o_ptr + q_row[:, None].to(tl.int64) * FULL_HEAD_DIM + dim_offs[None, :],
+            acc.to(tl.bfloat16),
+            cache_modifier=".cs",
+        )
+        tl.store(
+            lse_ptr + (batch_idx * NUM_Q_HEADS + head_ids) * SEQ_Q + seq_q_idx,
+            tl.where(empty, float("inf"), lse_global),
+        )
+
 
 def can_use_v32_tle(
     q: torch.Tensor,
@@ -1191,6 +1571,7 @@ def can_use_v32_tle(
         kv.stride(-1) == 1
         and kv.stride(1) == V32_TOKEN_BYTES.value
         and kv.stride(0) % 16 == 0
+        and kv.stride(0) < (1 << 31)
         and kv.data_ptr() % 16 == 0
     )
 
@@ -1313,54 +1694,71 @@ def sparse_decode_v32_tle(q, kv, indices, out, lse, attn_sink, softmax_scale):
     )
 
     if not all_direct:
-        total_heads = batch * seq_q * num_q_heads
-        if total_heads >= num_sms * 4:
-            heads_per_cta = 4
-        elif total_heads >= num_sms * 2:
+        if num_bh <= 4:
+            heads_per_cta = 1
+        elif num_bh <= 64:
             heads_per_cta = 2
         else:
-            heads_per_cta = 1
-        combine_grid = total_heads // heads_per_cta
-        max_splits = blocks_per_cta if sched_mode == 1 else min(grid_ctas, num_blocks)
+            heads_per_cta = 4
+        combine_grid = num_bh * (BLOCK_HEADS.value // heads_per_cta)
+        if sched_mode == 1:
+            max_splits = blocks_per_cta
+        else:
+            max_splits = min(
+                grid_ctas,
+                num_blocks,
+                (max(num_blocks - 2, 0) // max(blocks_per_cta, 1)) + 2,
+            )
         block_splits = triton.next_power_of_2(max(max_splits, 2))
+        use_pdl = max_splits <= 8 or num_bh <= 2
         combine_args = (
             o_part,
             lse_part,
             sink_t,
             out,
             lse,
-            indices,
-            indices,
-            indices,
             num_q_heads,
             seq_q,
             num_head_blocks,
             num_blocks,
-            num_blocks,
             blocks_per_cta,
             num_long_ctas,
-            num_bh,
         )
         combine_constexprs = {
             "HEADS_PER_CTA": heads_per_cta,
             "BLOCK_SPLITS": block_splits,
             "HAVE_SINK": has_sink,
-            "HAVE_TOPK_LEN": False,
-            "HAVE_EXTRA": False,
-            "HAVE_EXTRA_TOPK_LEN": False,
             "UNIFORM_SPLIT": sched_mode == 1,
-            "DYNAMIC_SCHED": False,
+            "USE_PDL": use_pdl,
         }
-        _launch_cached(
-            "v32_combine",
-            _splitkv_combine_kernel,
-            combine_grid,
-            dev_idx,
-            ptrs_aligned,
-            combine_args,
-            combine_constexprs,
-            tuple(combine_constexprs.values()),
+        cvals = tuple(combine_constexprs.values())
+        if ptrs_aligned:
+            ckey = (dev_idx, cvals)
+            rkey = (ckey, combine_grid)
+            runner = _V32_COMBINE_RUNNERS.get(rkey)
+            if runner is not None:
+                runner(*combine_args, *cvals)
+                return
+            compiled = _V32_COMBINE_COMPILED.get(ckey)
+            if compiled is None:
+                compiled = _v32_combine_kernel[(combine_grid,)](
+                    *combine_args,
+                    **combine_constexprs,
+                    num_warps=4,
+                    launch_pdl=use_pdl,
+                )
+                _V32_COMBINE_COMPILED[ckey] = compiled
+                _V32_COMBINE_RUNNERS[rkey] = compiled[(combine_grid, 1, 1)]
+                return
+            runner = compiled[(combine_grid, 1, 1)]
+            _V32_COMBINE_RUNNERS[rkey] = runner
+            runner(*combine_args, *cvals)
+            return
+        _v32_combine_kernel[(combine_grid,)](
+            *combine_args,
+            **combine_constexprs,
             num_warps=4,
+            launch_pdl=use_pdl,
         )
 
 
