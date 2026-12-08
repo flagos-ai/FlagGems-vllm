@@ -36,12 +36,19 @@ in place.
 import os
 
 from flaggems_vllm.ops.FLA.chunk_kda import (
+    RCP_LN2,
     _kda_fwd_h_o_triton,
     _kda_fwd_intra_triton,
     _prefer_v_first_state,
 )
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda as _generic_chunk_kda
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_fwd_with_cumulative_g as _generic_cumulative_g_fwd,
+)
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_with_fused_gate_fwd as _generic_chunk_kda_with_fused_gate_fwd,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
@@ -51,6 +58,8 @@ from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
 __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -64,6 +73,12 @@ _NVIDIA_BT = 16
 # gate never leaves ``[-5, 0]``.  That is the whole bound the intra form needs,
 # and it is available without reading the tensor.
 _GATE_STEP_BOUND = 5.0
+# ``chunk_kda_fwd_with_cumulative_g`` hands over the chunk-local cumsum already
+# scaled by RCP_LN2, so its bound is one chunk's worth of those steps -- the same
+# 115.4 log2 the 16-token factorised intra path already lives with, just under
+# the 120 the f32 factors stay exact in.
+_CHUNK_GATE_BOUND = _NVIDIA_BT * RCP_LN2 * _GATE_STEP_BOUND
+
 _BACKEND_ENV = "FG_KDA_BACKEND"
 _LEGACY_BACKEND_ENV = "FLAGGEMS_CHUNK_KDA_BACKEND"
 _GENERIC_ALIASES = frozenset({"triton", "triton_fuse", "generic"})
@@ -205,6 +220,102 @@ def chunk_kda_fwd(
     )
 
 
+def chunk_kda_fwd_with_cumulative_g(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    scale=None,
+    initial_state=None,
+    output_final_state=False,
+    cu_seqlens=None,
+    chunk_indices=None,
+    chunk_size=16,
+    safe_gate=False,
+    out=None,
+    checkpoint_state=None,
+    checkpoint_offsets=None,
+    state_v_first=False,
+    return_h=False,
+    use_qk_l2norm_in_kernel=True,
+):
+    """NVIDIA cumulative-gate forward: chunk-local log2 ``g``, activated beta.
+
+    ``g`` is the chunk-local cumulative gate already scaled by ``RCP_LN2``, so
+    ``state_v_first=False`` keeps the K-first state layout vLLM's
+    ``_chunk_kda_fwd_with_cumulative_g`` uses for its zero-copy ``h0``.
+
+    ``safe_gate`` is accepted for signature parity: with a cumulative ``g`` the
+    activation already happened, so it cannot change the result.
+    """
+    # The kernels build no autograd graph, so a caller that wants gradients would
+    # silently get a detached result.  Gate on the inputs rather than on
+    # `torch.is_grad_enabled()`: vLLM calls this under the ambient grad mode of
+    # the surrounding inference step, which is enabled but never differentiated.
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size != _NVIDIA_BT:
+        raise ValueError(
+            "chunk_kda_fwd_with_cumulative_g requires chunk_size=16, "
+            f"got {chunk_size}"
+        )
+    if _forced_generic():
+        return _generic_cumulative_g_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            out=out,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=checkpoint_offsets,
+            state_v_first=state_v_first,
+            return_h=return_h,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+    o, final_state = _nvidia_fwd(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        chunk_indices,
+        use_qk_l2norm_in_kernel,
+        True,
+        state_v_first,
+        _CHUNK_GATE_BOUND,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
 # The old raw-gate entry is unchanged on NVIDIA: it takes the raw gate plus
 # ``A_log``/``dt_bias``, activates the gate itself and already picks its chunk
 # size and intra form from the tree policy, so the new entries have nothing to
@@ -212,6 +323,13 @@ def chunk_kda_fwd(
 # re-exported here only so ``from ..._nvidia.FLA import chunk_kda`` keeps
 # resolving to a callable on this backend.
 chunk_kda = _generic_chunk_kda
+
+# ``chunk_kda_with_fused_gate_fwd`` is the one-shot fused-gate entry: gate
+# activation, in-chunk cumsum and forward are folded into one call.  This
+# backend has no fused-gate kernel of its own, so the entry reuses the tree
+# implementation instead of copying it; the real per-backend gains stay on the
+# ``chunk_kda_fwd``/``chunk_kda_fwd_with_cumulative_g`` entries above.
+chunk_kda_with_fused_gate_fwd = _generic_chunk_kda_with_fused_gate_fwd
 
 # Both gate entries are a single elementwise launch with no chunking, layout or
 # measurement decision to make, and the tree kernel is already the NVIDIA one:
