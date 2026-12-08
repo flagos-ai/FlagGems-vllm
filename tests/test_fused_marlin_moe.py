@@ -1571,7 +1571,7 @@ def _check_w8a16_fp8(
 )
 def test_fused_marlin_moe_uses_thead_specialization():
     assert flaggems_vllm.fused_marlin_moe.__module__ == (
-        "flaggems_vllm.runtime.backend._thead.fused.fused_marlin_moe"
+        "flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe"
     )
 
 
@@ -1845,7 +1845,7 @@ def test_fused_marlin_moe_mxfp4_scale_updates_ppu(
         flaggems_vllm.fused_marlin_moe(**kwargs)
         if capture:
             backend = importlib.import_module(
-                "flaggems_vllm.runtime.backend._thead.fused.fused_marlin_moe"
+                "flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe"
             )
             version = scale._version
             cached = backend._SCALE_CACHE.get(scale)

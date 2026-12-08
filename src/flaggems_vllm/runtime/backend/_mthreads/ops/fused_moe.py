@@ -26,7 +26,7 @@ import yaml
 
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
 from flaggems_vllm.runtime import device, torch_device_fn
-from flaggems_vllm.runtime.backend._mthreads.fused.moe_sum import moe_sum
+from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum
 from flaggems_vllm.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)

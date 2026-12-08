@@ -120,7 +120,9 @@ def _upstream(num, maxtok, qsl, nreq, pos, btab, bs):
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
 def test_slot_mapping_perf():
     torch_op = _upstream if HAS_UPSTREAM else _torch_ref
-    op_name = "slot_mapping_vs_upstream" if HAS_UPSTREAM else "slot_mapping"
     SlotMappingBenchmark(
-        op_name=op_name, torch_op=torch_op, gems_op=_gems, dtypes=[torch.int32]
+        op_name="compute_slot_mappings",
+        torch_op=torch_op,
+        gems_op=_gems,
+        dtypes=[torch.int32],
     ).run()
