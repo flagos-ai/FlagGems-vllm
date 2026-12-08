@@ -19,6 +19,16 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
 
+# Some vendor backends do not implement Triton device assertions reliably.
+_NVIDIA_WINDOW_CHECK = runtime.device.vendor_name == "nvidia"
+
+
+@triton.jit
+def _window_fits(begin, end, total_tokens, window):
+    return (
+        (begin >= 0) & (end <= total_tokens) & (end >= begin) & (end - begin <= window)
+    )
+
 
 @triton.jit
 def _kda_gate(
@@ -108,6 +118,8 @@ def _kda_recoverssm_verify_kernel(
     stride_out_token,
     stride_query_start_loc,
     stride_state_indices,
+    total_tokens,
+    CHECK_WINDOWS: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
     BK: tl.constexpr,
@@ -125,6 +137,13 @@ def _kda_recoverssm_verify_kernel(
     eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(
         tl.int64
     )
+    if CHECK_WINDOWS:
+        valid = _window_fits(bos, eos, total_tokens, SPEC_QUERY_LEN)
+        if not valid:
+            tl.device_assert(
+                valid, "KDA RecoverSSM request exceeds spec_query_len or token bounds"
+            )
+            return
     query_len = eos - bos
     state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
     record_row = state_idx if RECORDS_BY_BLOCK else pid_b
@@ -254,7 +273,13 @@ def _launch(kernel_args, batch, num_heads, device, **meta):
         batch,
         num_heads,
     )  # noqa: E731
-    _kda_recoverssm_verify_kernel[grid](*kernel_args, **meta)
+    if _NVIDIA_WINDOW_CHECK:
+        # Emit the window assertion even with TRITON_DEBUG unset. Enabling
+        # unrelated overflow instrumentation here would tax every pointer offset.
+        meta.update(debug=True, sanitize_overflow=False)
+    _kda_recoverssm_verify_kernel[grid](
+        *kernel_args, kernel_args[0].size(1), CHECK_WINDOWS=_NVIDIA_WINDOW_CHECK, **meta
+    )
 
 
 @triton.jit
@@ -267,7 +292,7 @@ def _check_query_windows(
         row = chunk * BLOCK + tl.arange(0, BLOCK)
         begin = tl.load(starts + row * stride, row < batch, other=0).to(tl.int64)
         end = tl.load(starts + (row + 1) * stride, row < batch, other=0).to(tl.int64)
-        fits = (begin >= 0) & (end <= total) & (end >= begin) & (end - begin <= window)
+        fits = _window_fits(begin, end, total, window)
         valid &= tl.min(fits.to(tl.int32), 0)
     tl.store(valid_ptr, valid)
 
@@ -463,7 +488,10 @@ def _verify(
         )
     ):
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
-    if batch:
+    # An empty compute grid has no program to validate the offsets.
+    if batch and (
+        not _NVIDIA_WINDOW_CHECK or not (total_tokens and num_heads and value_dim)
+    ):
         valid = torch.empty((), device=device, dtype=torch.int32)
         _check_query_windows[(1,)](
             query_start_loc,

@@ -8,6 +8,7 @@ then checked against the native outputs on Kimi K3 production shapes and
 against the interface contract of the vLLM kernel.
 """
 
+import multiprocessing
 import types
 from functools import partial
 
@@ -350,11 +351,7 @@ def test_native_host_signatures(by_block, call_style, dim):
         assert (buf.transpose(1, 2)[untouched] == -37).all()
 
 
-@pytest.mark.kda_recoverssm_verify
-@pytest.mark.parametrize(
-    "by_block", [False, True], ids=["request_rows", "physical_blocks"]
-)
-def test_request_exceeds_window(monkeypatch, by_block):
+def _run_overlong_window(by_block):
     case = Case("overlong", [6, 2], window=4, heads=1, head_dim=32)
     inputs = build(case, torch.float16, gems.device)
     if by_block:
@@ -366,6 +363,37 @@ def test_request_exceeds_window(monkeypatch, by_block):
         inputs["kg_cache"] = records.key_gate.new_empty(
             (rows, *records.key_gate.shape[1:])
         )
+    if gems.vendor_name == "nvidia":
+        # Warm the same specialization with valid offsets before triggering the
+        # assertion. The second launch must read the changed device metadata.
+        inputs["query_start_loc"][1] = 4
+        gems.kda_recoverssm_verify(**inputs)
+        torch_device_fn.synchronize()
+        inputs["query_start_loc"][1] = 6
+    gems.kda_recoverssm_verify(**inputs)
+    torch_device_fn.synchronize()
+
+
+def _check_cuda_window_assert(by_block):
+    with pytest.raises(RuntimeError, match="device-side assert"):
+        _run_overlong_window(by_block)
+
+
+@pytest.mark.kda_recoverssm_verify
+@pytest.mark.parametrize(
+    "by_block", [False, True], ids=["request_rows", "physical_blocks"]
+)
+def test_request_exceeds_window(monkeypatch, by_block):
+    if gems.vendor_name == "nvidia":
+        # A failed in-kernel CUDA assertion invalidates the context.
+        child = multiprocessing.get_context("spawn").Process(
+            target=_check_cuda_window_assert, args=(by_block,)
+        )
+        child.start()
+        child.join()
+        assert child.exitcode == 0
+        return
+
     # A failing device assert can invalidate the pytest process's accelerator
     # context. Use the same assertion on CPU after evaluating the real device check.
     assert_async = torch._assert_async
@@ -373,4 +401,4 @@ def test_request_exceeds_window(monkeypatch, by_block):
         torch, "_assert_async", lambda valid, msg: assert_async(valid.cpu(), msg)
     )
     with pytest.raises(RuntimeError, match="spec_query_len"):
-        gems.kda_recoverssm_verify(**inputs)
+        _run_overlong_window(by_block)
