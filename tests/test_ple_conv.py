@@ -5,9 +5,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flaggems_vllm import ple_short_conv_
 from flaggems_vllm import device as DEVICE
-from flaggems_vllm import runtime
+from flaggems_vllm import ple_short_conv_, runtime
 
 _HAS_ACCEL = DEVICE != "cpu" and runtime.torch_device_fn.is_available()
 _DEVICE_MOD = getattr(torch, DEVICE, None)

@@ -11,9 +11,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flaggems_vllm import NULL_BLOCK_ID, ple_conv
+from flaggems_vllm import NULL_BLOCK_ID
 from flaggems_vllm import device as DEVICE
-from flaggems_vllm import runtime
+from flaggems_vllm import ple_conv, runtime
 
 pytestmark = [
     pytest.mark.ple_conv,
