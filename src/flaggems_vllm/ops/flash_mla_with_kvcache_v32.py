@@ -386,7 +386,8 @@ if _HAS_V32_TLE:
                 bit_pos = k * 4 + p
                 dst_off = p * 16384 + k * 4096
                 lbl = f"L_VBF_{k}_{p}"
-                parts.append(f"""    and.b32 t0, big_mask, {1 << bit_pos};
+                parts.append(
+                    f"""    and.b32 t0, big_mask, {1 << bit_pos};
     setp.eq.u32 p_big, t0, 0;
     @p_big bra {lbl};
     ld.shared.v4.b32 {{f0, f1, f2, f3}}, [s1 + {dst_off}];
@@ -398,7 +399,8 @@ if _HAS_V32_TLE:
     mul.rn.bf16x2 f0, f0, t1; mul.rn.bf16x2 f1, f1, t1;
     mul.rn.bf16x2 f2, f2, t1; mul.rn.bf16x2 f3, f3, t1;
     st.shared.v4.b32 [t0 + {dst_off}], {{f0, f1, f2, f3}};
-{lbl}:""")
+{lbl}:"""
+                )
         return "\n".join(parts)
 
     def _build_v32_dequant_asm_8w(is_pow2: bool) -> str:
