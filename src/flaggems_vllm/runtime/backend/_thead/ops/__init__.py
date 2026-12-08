@@ -154,6 +154,9 @@ from flaggems_vllm.runtime.backend._thead.ops.attention import (  # noqa: E402
 from flaggems_vllm.runtime.backend._thead.ops.flashmla_sparse import (  # noqa: E402
     flash_mla_sparse_fwd,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert,
+)
 from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert import (  # noqa: E402,E501
     fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert,
 )
@@ -175,6 +178,7 @@ from flaggems_vllm.runtime.backend._thead.ops.qsa_attention import (  # noqa: E4
 __all__ += [
     "flash_attn_varlen_func_w8a8_int8",
     "flash_mla_sparse_fwd",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "fused_inv_rope_fp8_quant",
     "fused_marlin_moe",
