@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 def fused_save_compress_norm_launch_config_heur(args):
     """PPU launch policy for state saving, pooling, and RMSNorm.
 
@@ -56,7 +57,6 @@ def fused_save_compress_norm_use_group_state_heur(args):
         return False
 
     num_tokens = args["num_tokens"]
-    num_reqs = args["num_reqs"]
     if num_tokens <= 8:
         return False
     if num_tokens <= 1024:
@@ -66,9 +66,15 @@ def fused_save_compress_norm_use_group_state_heur(args):
     return True
 
 
+def fused_save_compress_norm_single_exp_heur(args):
+    """Use the PPU-native one-exponential two-row softmax."""
+    return True
+
+
 HEURISTICS_CONFIGS = {
     "fused_save_compress_norm": {
         "LAUNCH_CONFIG": fused_save_compress_norm_launch_config_heur,
         "USE_GROUP_STATE": fused_save_compress_norm_use_group_state_heur,
+        "SINGLE_EXP": fused_save_compress_norm_single_exp_heur,
     },
 }

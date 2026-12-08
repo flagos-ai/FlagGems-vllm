@@ -14,47 +14,50 @@
 
 """DeepSeek V4.1 state saving, KV compression, and RMSNorm on Ascend."""
 
-from contextlib import nullcontext
+from functools import lru_cache
 
 import torch
 import triton
 import triton.language as tl
-import triton.experimental.tle as tle
 
-from flaggems_vllm import runtime
-from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.ops.fused_save_compress_norm import (
+    _copy_recent_state_rows,
+    _device_context,
+    _heuristic_args,
+    _launch_config,
+    _prepare_host_args,
+    _previous_state_row_ptr,
+)
 from flaggems_vllm.utils import libentry
 
+try:
+    import triton.experimental.tle as tle_api
+except Exception:
+    # A present TLE package can still fail while loading backend libraries.
+    tle_api = None
 
-_HEURISTICS = runtime.get_heuristic_config("fused_save_compress_norm")
+
+_TLE_OPS = ("alloc", "to_buffer", "subview", "to_tensor")
+_TLE_FEATURES = tuple(f"dsa.{op}" for op in _TLE_OPS)
+
+
+@lru_cache(maxsize=1)
+def _tle_available():
+    if tle_api is None:
+        return False
+    dsa = getattr(tle_api, "dsa", None)
+    ascend = getattr(dsa, "ascend", None)
+    if not all(callable(getattr(dsa, op, None)) for op in _TLE_OPS):
+        return False
+    if not hasattr(ascend, "UB"):
+        return False
+    is_tle_supported = getattr(tle_api, "is_tle_supported", None)
+    return callable(is_tle_supported) and bool(is_tle_supported(_TLE_FEATURES))
 
 
 @triton.jit
 def _ascend_rstd(value):
     return tl.fdiv(1.0, tl.sqrt_rn(value), True)
-
-
-def _heuristic_args(num_tokens, num_reqs, compress_ratio, state_block):
-    return {
-        "num_tokens": num_tokens,
-        "num_reqs": num_reqs,
-        "COMPRESS_RATIO": compress_ratio,
-        "STATE_BLOCK": state_block,
-    }
-
-
-def _launch_config(args):
-    if not _HEURISTICS or "LAUNCH_CONFIG" not in _HEURISTICS:
-        raise NotImplementedError(
-            "No fused_save_compress_norm heuristic config for this backend"
-        )
-    config = _HEURISTICS["LAUNCH_CONFIG"](args)
-    if len(config) != 3:
-        raise ValueError(
-            "fused_save_compress_norm heuristic must return "
-            "(ITEMS_PER_PROGRAM, num_warps, num_stages)"
-        )
-    return config
 
 
 def fused_save_compress_norm(
@@ -76,36 +79,33 @@ def fused_save_compress_norm(
     wholly inside the chunk. CR1 has no ring state and processes packed valid
     rows in blocks.
     """
-    assert compress_ratio in (1, 2)
-    assert kv_score.dtype == torch.float32
-    assert kv_score.shape[1] == 512 * compress_ratio and kv_score.stride(1) == 1
-    assert latent_out.shape == (kv_score.shape[0], 512)
-    assert latent_out.is_contiguous() and latent_out.dtype == torch.bfloat16
-    assert positions.is_contiguous() and slot_mapping.is_contiguous()
-    assert kv_score.stride(0) % 16 == 0
-
-    if compress_ratio == 2:
-        assert state_cache is not None and query_start_loc is not None
-        assert token_to_req_indices is not None
-        assert query_start_loc.is_contiguous()
-        assert token_to_req_indices.is_contiguous()
-        assert state_cache.dtype == torch.float32
-        assert state_cache.shape[2] == 1024 and state_cache.stride(2) == 1
-        assert state_cache.stride(1) % 16 == 0
-        state_stride = state_cache.stride(0)
-        state_row_stride = state_cache.stride(1)
-        state_block = state_cache.shape[1]
-        num_reqs = query_start_loc.numel() - 1
-    else:
-        state_cache = query_start_loc = token_to_req_indices = None
-        state_stride = state_row_stride = state_block = 1
-        num_reqs = 0
-
-    num_tokens = slot_mapping.numel()
-    assert num_tokens <= min(kv_score.shape[0], positions.numel())
-    if num_tokens == 0:
+    prepared = _prepare_host_args(
+        kv_score,
+        positions,
+        state_cache,
+        slot_mapping,
+        query_start_loc,
+        token_to_req_indices,
+        latent_out,
+        compress_ratio,
+    )
+    if prepared is None:
         return
-
+    (
+        state_cache,
+        query_start_loc,
+        token_to_req_indices,
+        num_tokens,
+        num_reqs,
+        state_stride,
+        state_row_stride,
+        state_block,
+    ) = prepared
+    if compress_ratio == 2 and not _tle_available():
+        raise NotImplementedError(
+            "fused_save_compress_norm CR2 requires Triton TLE support for: "
+            + ", ".join(_TLE_FEATURES)
+        )
     heuristic_args = _heuristic_args(
         num_tokens,
         num_reqs,
@@ -117,12 +117,8 @@ def fused_save_compress_norm(
         num_tokens,
         compress_ratio * items_per_program,
     )
-    device_context = (
-        nullcontext()
-        if torch_device_fn.current_device() == kv_score.device.index
-        else torch_device_fn.device(kv_score.device)
-    )
-    with device_context:
+
+    with _device_context(kv_score):
         _fused_save_compress_norm_kernel[(grid,)](
             kv_score,
             positions,
@@ -178,10 +174,10 @@ def _fused_save_compress_norm_kernel(
         valid = row_mask & (slots >= 0)
 
         raw_block = tl.make_block_ptr(
-            base=raw + first_row * RAW_STRIDE,
+            base=raw,
             shape=(num_tokens, 512),
             strides=(RAW_STRIDE, 1),
-            offsets=(0, 0),
+            offsets=(first_row.to(tl.int32), 0),
             block_shape=(ITEMS_PER_PROGRAM, 512),
             order=(1, 0),
         )
@@ -215,12 +211,13 @@ def _fused_save_compress_norm_kernel(
 
             position = tl.load(positions + start)
             if (position + 1) % 2 == 0:
-                ring = (
-                    state
-                    + (state_slot // STATE_BLOCK).to(tl.int64) * STATE_STRIDE
-                )
-                previous = (
-                    ring + ((position - 1) % STATE_BLOCK) * STATE_ROW_STRIDE
+                previous = _previous_state_row_ptr(
+                    state,
+                    state_slot,
+                    position,
+                    STATE_STRIDE,
+                    STATE_ROW_STRIDE,
+                    STATE_BLOCK,
                 )
                 current = raw + start.to(tl.int64) * RAW_STRIDE
                 pooled = _pool_with_previous(previous, current, d)
@@ -249,29 +246,29 @@ def _fused_save_compress_norm_kernel(
             return
 
         first_group = (pid - num_reqs) * 2 * ITEMS_PER_PROGRAM
-        token_ub = tle.dsa.alloc(
+        token_ub = tle_api.dsa.alloc(
             [ITEMS_PER_PROGRAM],
             tl.int32,
-            tle.dsa.ascend.UB,
+            tle_api.dsa.ascend.UB,
         )
-        argument_ub = tle.dsa.alloc(
+        argument_ub = tle_api.dsa.alloc(
             [ITEMS_PER_PROGRAM],
             tl.float32,
-            tle.dsa.ascend.UB,
+            tle_api.dsa.ascend.UB,
         )
-        pooled_ub = tle.dsa.alloc(
+        pooled_ub = tle_api.dsa.alloc(
             [ITEMS_PER_PROGRAM, 512],
             tl.bfloat16,
-            tle.dsa.ascend.UB,
+            tle_api.dsa.ascend.UB,
         )
-        tle.dsa.to_buffer(
+        tle_api.dsa.to_buffer(
             tl.full([ITEMS_PER_PROGRAM], -1, tl.int32),
-            space=tle.dsa.ascend.UB,
+            space=tle_api.dsa.ascend.UB,
             bind_buffer=token_ub,
         )
-        tle.dsa.to_buffer(
+        tle_api.dsa.to_buffer(
             tl.full([ITEMS_PER_PROGRAM], 1.0, tl.float32),
-            space=tle.dsa.ascend.UB,
+            space=tle_api.dsa.ascend.UB,
             bind_buffer=argument_ub,
         )
         for item in tl.static_range(0, ITEMS_PER_PROGRAM):
@@ -285,11 +282,7 @@ def _fused_save_compress_norm_kernel(
                     state_slot = tl.load(state_slots + token)
                     if (token != start) & (state_slot >= 0):
                         pair_tokens = token - 1 + tl.arange(0, 2)
-                        rows = (
-                            raw
-                            + pair_tokens[:, None] * RAW_STRIDE
-                            + d[None, :]
-                        )
+                        rows = raw + pair_tokens[:, None] * RAW_STRIDE + d[None, :]
                         kv = tl.load(rows)
                         score = tl.load(rows + 512)
                         score_max = tl.max(score, axis=0)
@@ -299,71 +292,67 @@ def _fused_save_compress_norm_kernel(
                         pooled = tl.sum(kv * probability, axis=0)
                         pooled_bf16 = pooled.to(tl.bfloat16)
                         pooled_fp32 = pooled_bf16.to(tl.float32)
-                        argument = (
-                            tl.sum(pooled_fp32 * pooled_fp32, axis=0) / 512
-                            + EPS
-                        )
-                        token_slot = tle.dsa.subview(
+                        argument = tl.sum(pooled_fp32 * pooled_fp32, axis=0) / 512 + EPS
+                        token_slot = tle_api.dsa.subview(
                             token_ub,
                             [item],
                             [1],
                             [1],
                         )
-                        tle.dsa.to_buffer(
-                            token.to(tl.int32)
-                            + tl.zeros((1,), tl.int32),
-                            space=tle.dsa.ascend.UB,
+                        tle_api.dsa.to_buffer(
+                            token.to(tl.int32) + tl.zeros((1,), tl.int32),
+                            space=tle_api.dsa.ascend.UB,
                             bind_buffer=token_slot,
                         )
-                        argument_slot = tle.dsa.subview(
+                        argument_slot = tle_api.dsa.subview(
                             argument_ub,
                             [item],
                             [1],
                             [1],
                         )
-                        tle.dsa.to_buffer(
+                        tle_api.dsa.to_buffer(
                             argument + tl.zeros((1,), tl.float32),
-                            space=tle.dsa.ascend.UB,
+                            space=tle_api.dsa.ascend.UB,
                             bind_buffer=argument_slot,
                         )
-                        pooled_slot = tle.dsa.subview(
+                        pooled_slot = tle_api.dsa.subview(
                             pooled_ub,
                             [item, 0],
                             [1, 512],
                             [1, 1],
                         )
-                        tle.dsa.to_buffer(
+                        tle_api.dsa.to_buffer(
                             tl.reshape(pooled_bf16, (1, 512)),
-                            space=tle.dsa.ascend.UB,
+                            space=tle_api.dsa.ascend.UB,
                             bind_buffer=pooled_slot,
                         )
 
-        arguments = tle.dsa.to_tensor(argument_ub)
+        arguments = tle_api.dsa.to_tensor(argument_ub)
         scales = _ascend_rstd(arguments)
-        tle.dsa.to_buffer(
+        tle_api.dsa.to_buffer(
             scales,
-            space=tle.dsa.ascend.UB,
+            space=tle_api.dsa.ascend.UB,
             bind_buffer=argument_ub,
         )
         for item in tl.static_range(0, ITEMS_PER_PROGRAM):
-            token_slot = tle.dsa.subview(
+            token_slot = tle_api.dsa.subview(
                 token_ub,
                 [item],
                 [1],
                 [1],
             )
             token = tl.max(
-                tle.dsa.to_tensor(token_slot, writable=False),
+                tle_api.dsa.to_tensor(token_slot, writable=False),
                 axis=0,
             )
             if token >= 0:
-                pooled_slot = tle.dsa.subview(
+                pooled_slot = tle_api.dsa.subview(
                     pooled_ub,
                     [item, 0],
                     [1, 512],
                     [1, 1],
                 )
-                pooled_bf16 = tle.dsa.to_tensor(
+                pooled_bf16 = tle_api.dsa.to_tensor(
                     pooled_slot,
                     writable=False,
                 )
@@ -371,14 +360,14 @@ def _fused_save_compress_norm_kernel(
                     pooled_bf16,
                     (512,),
                 ).to(tl.float32)
-                argument_slot = tle.dsa.subview(
+                argument_slot = tle_api.dsa.subview(
                     argument_ub,
                     [item],
                     [1],
                     [1],
                 )
                 scale = tl.max(
-                    tle.dsa.to_tensor(
+                    tle_api.dsa.to_tensor(
                         argument_slot,
                         writable=False,
                     ),
@@ -387,9 +376,7 @@ def _fused_save_compress_norm_kernel(
                 normalized = pooled_fp32 * scale
                 weight = tl.load(norm_weight + d)
                 normalized_bf16 = normalized.to(tl.bfloat16)
-                weighted = (
-                    normalized_bf16 * weight
-                ).to(tl.bfloat16)
+                weighted = (normalized_bf16 * weight).to(tl.bfloat16)
                 tl.store(
                     latent + token.to(tl.int64) * 512 + d,
                     weighted,
@@ -406,54 +393,9 @@ def _pool_with_previous(prev, current, d):
     weight_previous = tl.exp(score_previous - peak)
     weight_current = tl.exp(score_current - peak)
     weight_sum = weight_previous + weight_current
-    return (
-        kv_previous * (weight_previous / weight_sum)
-        + kv_current * (weight_current / weight_sum)
+    return kv_previous * (weight_previous / weight_sum) + kv_current * (
+        weight_current / weight_sum
     )
-
-
-@triton.jit
-def _state_row_ptr(
-    state,
-    slot,
-    STATE_STRIDE: tl.constexpr,
-    STATE_ROW_STRIDE: tl.constexpr,
-    STATE_BLOCK: tl.constexpr,
-):
-    return (
-        state
-        + (slot // STATE_BLOCK).to(tl.int64) * STATE_STRIDE
-        + (slot % STATE_BLOCK) * STATE_ROW_STRIDE
-    )
-
-
-@triton.jit
-def _copy_recent_state_rows(
-    raw,
-    state,
-    state_slots,
-    start,
-    end,
-    RAW_STRIDE: tl.constexpr,
-    STATE_STRIDE: tl.constexpr,
-    STATE_ROW_STRIDE: tl.constexpr,
-    STATE_BLOCK: tl.constexpr,
-):
-    state_d = tl.arange(0, 1024)
-    num_rows = tl.minimum(end - start, STATE_BLOCK)
-    for index in tl.range(0, num_rows):
-        token = end - num_rows + index
-        slot = tl.load(state_slots + token)
-        if slot >= 0:
-            destination = _state_row_ptr(
-                state,
-                slot,
-                STATE_STRIDE,
-                STATE_ROW_STRIDE,
-                STATE_BLOCK,
-            )
-            source = raw + token.to(tl.int64) * RAW_STRIDE
-            tl.store(destination + state_d, tl.load(source + state_d))
 
 
 @triton.jit

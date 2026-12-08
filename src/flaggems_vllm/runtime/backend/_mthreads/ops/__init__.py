@@ -59,9 +59,6 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_qk_norm_rope import (
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_qk_rmsnorm_rope_gate import (
     fused_qk_rmsnorm_rope_gate,
 )
-from flaggems_vllm.runtime.backend._mthreads.ops.fused_save_compress_norm import (
-    fused_save_compress_norm,
-)
 from flaggems_vllm.runtime.backend._mthreads.ops.gdn_w8a16 import (
     chunk_gated_delta_rule_w8a16_fp8,
     gated_delta_rule_decode_w8a16_fp8,

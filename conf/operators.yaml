@@ -1435,21 +1435,6 @@ ops:
   - Attention
   stages:
   - alpha: '5.5'
-- id: fused_sigmoid_gating_delta_rule_update
-  description: |
-    Fused sigmoid-gating recurrent delta-rule update (GDN and KDA) with
-    [pool, HV, V, K] state, varlen continuous batching, and speculative-decoding
-    state tables.
-  for:
-  - vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating.fused_sigmoid_gating_delta_rule_update
-  labels:
-  - fused
-  - FLA
-  - vLLM
-  kind:
-  - Attention
-  stages:
-  - alpha: '5.5'
 - id: fused_save_compress_norm
   description: |
     DeepSeek V4.1 compressed-KV state saving, learned softmax pooling and
@@ -1463,6 +1448,21 @@ ops:
   - DeepSeekV4
   kind:
   - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: fused_sigmoid_gating_delta_rule_update
+  description: |
+    Fused sigmoid-gating recurrent delta-rule update (GDN and KDA) with
+    [pool, HV, V, K] state, varlen continuous batching, and speculative-decoding
+    state tables.
+  for:
+  - vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating.fused_sigmoid_gating_delta_rule_update
+  labels:
+  - fused
+  - FLA
+  - vLLM
+  kind:
+  - Attention
   stages:
   - alpha: '5.5'
 - id: gate_sigmoid_mul

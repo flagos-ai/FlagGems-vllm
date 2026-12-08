@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 def fused_save_compress_norm_launch_config_heur(args):
     """(ITEMS_PER_PROGRAM, num_warps, num_stages) for state save/pooling.
 
@@ -81,10 +82,22 @@ def fused_save_compress_norm_requests_last_heur(args):
     return state_rows * 2 <= num_tokens
 
 
+def fused_save_compress_norm_single_exp_heur(args):
+    """Use the one-exponential two-row softmax on MUSA."""
+    return True
+
+
+def fused_save_compress_norm_evict_first_heur(args):
+    """Stream CR1 rows through the cache without retaining them."""
+    return args["COMPRESS_RATIO"] == 1
+
+
 HEURISTICS_CONFIGS = {
     "fused_save_compress_norm": {
         "LAUNCH_CONFIG": fused_save_compress_norm_launch_config_heur,
         "USE_GROUP_STATE": fused_save_compress_norm_group_state_heur,
         "REQUESTS_LAST": fused_save_compress_norm_requests_last_heur,
+        "SINGLE_EXP": fused_save_compress_norm_single_exp_heur,
+        "EVICT_FIRST": fused_save_compress_norm_evict_first_heur,
     },
 }

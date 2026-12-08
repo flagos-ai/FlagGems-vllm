@@ -50,9 +50,6 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_qk_norm_rope import (
 from flaggems_vllm.runtime.backend._thead.ops.fused_qk_rmsnorm_rope_gate import (
     fused_qk_rmsnorm_rope_gate,
 )
-from flaggems_vllm.runtime.backend._thead.ops.fused_save_compress_norm import (
-    fused_save_compress_norm,
-)
 from flaggems_vllm.runtime.backend._thead.ops.gdn_w8a16_int8 import (
     chunk_gated_delta_rule_w8a16_int8,
     gdn_w8a16_int8,
@@ -103,7 +100,6 @@ __all__ = [
     "fused_qk_rmsnorm_rope_gate",
     "fused_recurrent_kda_fwd",
     "fused_sigmoid_gating_delta_rule_update",
-    "fused_save_compress_norm",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
     "get_num_sampled_and_rejected",

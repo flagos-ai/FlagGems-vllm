@@ -40,20 +40,14 @@ GRAPH_SUPPORTED = (
     and hasattr(torch_device_fn, "graph")
 )
 
-ASCEND_BASELINE = (
-    native() if flaggems_vllm.vendor_name == "ascend" else None
-)
+ASCEND_BASELINE = native() if flaggems_vllm.vendor_name == "ascend" else None
 ASCEND_BASELINE_UNAVAILABLE = (
-    flaggems_vllm.vendor_name == "ascend"
-    and ASCEND_BASELINE is None
+    flaggems_vllm.vendor_name == "ascend" and ASCEND_BASELINE is None
 )
-ASCEND_BASELINE_SKIP_REASON = (
-    "Ascend composite baseline unavailable"
-    + (
-        f": {baseline_module.NATIVE_UNAVAILABLE_REASON}"
-        if baseline_module.NATIVE_UNAVAILABLE_REASON
-        else ""
-    )
+ASCEND_BASELINE_SKIP_REASON = "Ascend composite baseline unavailable" + (
+    f": {baseline_module.NATIVE_UNAVAILABLE_REASON}"
+    if baseline_module.NATIVE_UNAVAILABLE_REASON
+    else ""
 )
 
 pytestmark = [
@@ -173,6 +167,19 @@ def test_matches_pytorch_reference(
         _assert_results(args, expected_state, expected_latent, kv_before)
 
 
+@pytest.mark.fused_save_compress_norm
+@torch.inference_mode()
+def test_ratio1_non_multiple_of_launch_tile():
+    """Exercise a CR1 tail block for every current backend launch policy."""
+    args = _make_case(
+        compress_ratio=1,
+        num_tokens=16385,
+        num_reqs=512,
+        block_nums=1024,
+    )
+    _run_and_compare(args)
+
+
 @pytest.mark.parametrize("compress_ratio", [1, 2])
 @torch.inference_mode()
 def test_invalid_slots_match_reference(compress_ratio):
@@ -191,10 +198,14 @@ def test_invalid_slots_match_reference(compress_ratio):
         slot_mapping = args[3]
         query_start_loc = args[4]
         starts = query_start_loc[:-1].to(torch.int64)
-        invalid = torch.arange(
-            slot_mapping.numel(),
-            device=slot_mapping.device,
-        ) % 3 == 0
+        invalid = (
+            torch.arange(
+                slot_mapping.numel(),
+                device=slot_mapping.device,
+            )
+            % 3
+            == 0
+        )
         invalid[starts] = False
         slot_mapping[invalid] = -1
         kv_before = args[0].clone()
@@ -204,6 +215,20 @@ def test_invalid_slots_match_reference(compress_ratio):
         _assert_results(args, expected_state, expected_latent, kv_before)
     else:
         _run_and_compare(args)
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend",
+    reason="TLE capability dispatch is Ascend-specific",
+)
+@torch.inference_mode()
+def test_ascend_ratio2_rejects_missing_tle(monkeypatch):
+    import flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm as op
+
+    args = _make_case(2, 64, 16, 32)
+    monkeypatch.setattr(op, "_tle_available", lambda: False)
+    with pytest.raises(NotImplementedError, match="requires Triton TLE"):
+        flaggems_vllm.fused_save_compress_norm(*args)
 
 
 @pytest.mark.parametrize(

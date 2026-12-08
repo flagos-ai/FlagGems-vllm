@@ -25,15 +25,14 @@ from flaggems_vllm import runtime
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import libentry
 
-
 # The ring and raw rows a ratio-2 request program pools are not adjacent, so
 # reading them as one tile means joining two pointers. ROCm's Triton fails to
-# legalize `tt.join` on pointers, so there the two rows are loaded separately.
-_JOIN_ROW_PTRS = device.vendor_name not in ("amd", "hygon")
+# legalize `tt.join` on pointers, and MUSA uses the same separate-load path as
+# its native vLLM implementation.
+_JOIN_ROW_PTRS = device.vendor_name not in ("amd", "hygon", "mthreads")
 try:
     _LAUNCH_PDL_SUPPORTED = (
-        "launch_pdl"
-        in inspect.signature(triton.runtime.jit.JITFunction.run).parameters
+        "launch_pdl" in inspect.signature(triton.runtime.jit.JITFunction.run).parameters
     )
 except Exception:
     _LAUNCH_PDL_SUPPORTED = False
@@ -71,8 +70,7 @@ def _launch_config(args):
 def _use_group_state(args):
     if not _HEURISTICS or "USE_GROUP_STATE" not in _HEURISTICS:
         raise NotImplementedError(
-            "No fused_save_compress_norm USE_GROUP_STATE heuristic for "
-            "this backend"
+            "No fused_save_compress_norm USE_GROUP_STATE heuristic for " "this backend"
         )
     use_group_state = _HEURISTICS["USE_GROUP_STATE"](args)
     if not isinstance(use_group_state, bool):
@@ -84,6 +82,76 @@ def _use_group_state(args):
             "fused_save_compress_norm USE_GROUP_STATE requires compress_ratio=2"
         )
     return use_group_state
+
+
+def _bool_heuristic(args, name):
+    if not _HEURISTICS or name not in _HEURISTICS:
+        return False
+    value = _HEURISTICS[name](args)
+    if not isinstance(value, bool):
+        raise ValueError(f"fused_save_compress_norm {name} heuristic must return bool")
+    return value
+
+
+def _prepare_host_args(
+    kv_score,
+    positions,
+    state_cache,
+    slot_mapping,
+    query_start_loc,
+    token_to_req_indices,
+    latent_out,
+    compress_ratio,
+):
+    """Validate inputs and normalize host-side metadata."""
+    assert compress_ratio in (1, 2)
+    assert kv_score.dtype == torch.float32
+    assert kv_score.shape[1] == 512 * compress_ratio and kv_score.stride(1) == 1
+    assert latent_out.shape == (kv_score.shape[0], 512)
+    assert latent_out.is_contiguous() and latent_out.dtype == torch.bfloat16
+    assert positions.is_contiguous() and slot_mapping.is_contiguous()
+    # Rows stay 64-byte aligned, as the kernel's tl.multiple_of hint promises.
+    assert kv_score.stride(0) % 16 == 0
+    if compress_ratio == 2:
+        assert state_cache is not None and query_start_loc is not None
+        assert token_to_req_indices is not None
+        assert query_start_loc.is_contiguous()
+        assert token_to_req_indices.is_contiguous()
+        assert state_cache.dtype == torch.float32
+        assert state_cache.shape[2] == 1024 and state_cache.stride(2) == 1
+        assert state_cache.stride(1) % 16 == 0
+        state_stride = state_cache.stride(0)
+        state_row_stride = state_cache.stride(1)
+        state_block = state_cache.shape[1]
+        num_reqs = query_start_loc.numel() - 1
+    else:
+        state_cache = query_start_loc = token_to_req_indices = None
+        state_stride = state_row_stride = state_block = 1
+        num_reqs = 0
+
+    num_tokens = slot_mapping.numel()
+    assert num_tokens <= min(kv_score.shape[0], positions.numel())
+    if num_tokens == 0:
+        return None
+
+    return (
+        state_cache,
+        query_start_loc,
+        token_to_req_indices,
+        num_tokens,
+        num_reqs,
+        state_stride,
+        state_row_stride,
+        state_block,
+    )
+
+
+def _device_context(tensor):
+    return (
+        nullcontext()
+        if torch_device_fn.current_device() == tensor.device.index
+        else torch_device_fn.device(tensor.device)
+    )
 
 
 def fused_save_compress_norm(
@@ -128,36 +196,28 @@ def fused_save_compress_norm(
         compress_ratio: Group size, either 1 or 2.
         latent_out: BF16 [tokens, 512], written only at valid group boundaries.
     """
-    assert compress_ratio in (1, 2)
-    assert kv_score.dtype == torch.float32
-    assert kv_score.shape[1] == 512 * compress_ratio and kv_score.stride(1) == 1
-    assert latent_out.shape == (kv_score.shape[0], 512)
-    assert latent_out.is_contiguous() and latent_out.dtype == torch.bfloat16
-    assert positions.is_contiguous() and slot_mapping.is_contiguous()
-    # Rows stay 64-byte aligned, as the kernel's tl.multiple_of hint promises.
-    assert kv_score.stride(0) % 16 == 0
-    if compress_ratio == 2:
-        assert state_cache is not None and query_start_loc is not None
-        assert token_to_req_indices is not None
-        assert query_start_loc.is_contiguous()
-        assert token_to_req_indices.is_contiguous()
-        assert state_cache.dtype == torch.float32
-        assert state_cache.shape[2] == 1024 and state_cache.stride(2) == 1
-        assert state_cache.stride(1) % 16 == 0
-        state_stride, state_row_stride, state_block = (
-            state_cache.stride(0),
-            state_cache.stride(1),
-            state_cache.shape[1],
-        )
-        num_reqs = query_start_loc.numel() - 1
-    else:
-        state_cache = query_start_loc = token_to_req_indices = None
-        state_stride = state_row_stride = state_block = 1
-        num_reqs = 0
-    num_tokens = slot_mapping.numel()
-    assert num_tokens <= min(kv_score.shape[0], positions.numel())
-    if num_tokens == 0:
+    prepared = _prepare_host_args(
+        kv_score,
+        positions,
+        state_cache,
+        slot_mapping,
+        query_start_loc,
+        token_to_req_indices,
+        latent_out,
+        compress_ratio,
+    )
+    if prepared is None:
         return
+    (
+        state_cache,
+        query_start_loc,
+        token_to_req_indices,
+        num_tokens,
+        num_reqs,
+        state_stride,
+        state_row_stride,
+        state_block,
+    ) = prepared
     heuristic_args = _heuristic_args(
         num_tokens,
         num_reqs,
@@ -166,18 +226,20 @@ def fused_save_compress_norm(
     )
     items_per_program, num_warps, num_stages = _launch_config(heuristic_args)
     use_group_state = _use_group_state(heuristic_args)
-
-    grid = num_reqs + triton.cdiv(
+    requests_last = (
+        _bool_heuristic(heuristic_args, "REQUESTS_LAST") and not use_group_state
+    )
+    single_exp = _bool_heuristic(heuristic_args, "SINGLE_EXP")
+    evict_first = _bool_heuristic(heuristic_args, "EVICT_FIRST")
+    single_request = compress_ratio == 2 and num_reqs == 1
+    exact_tiles = num_tokens % (compress_ratio * items_per_program) == 0
+    group_programs = triton.cdiv(
         num_tokens,
         compress_ratio * items_per_program,
     )
+    grid = num_reqs + group_programs
 
-    device_context = (
-        nullcontext()
-        if torch_device_fn.current_device() == kv_score.device.index
-        else torch_device_fn.device(kv_score.device)
-    )
-    with device_context:
+    with _device_context(kv_score):
         _fused_save_compress_norm_grouped_kernel[(grid,)](
             kv_score,
             positions,
@@ -189,6 +251,7 @@ def fused_save_compress_norm(
             latent_out,
             num_tokens,
             num_reqs,
+            group_programs,
             RAW_STRIDE=kv_score.stride(0),
             STATE_STRIDE=state_stride,
             STATE_ROW_STRIDE=state_row_stride,
@@ -197,6 +260,11 @@ def fused_save_compress_norm(
             EPS=rms_norm_eps,
             JOIN_ROW_PTRS=_JOIN_ROW_PTRS,
             USE_GROUP_STATE=use_group_state,
+            SINGLE_REQUEST=single_request,
+            REQUESTS_LAST=requests_last,
+            EXACT_TILES=exact_tiles,
+            SINGLE_EXP=single_exp,
+            EVICT_FIRST=evict_first,
             ITEMS_PER_PROGRAM=items_per_program,
             num_warps=num_warps,
             num_stages=num_stages,
@@ -217,6 +285,7 @@ def _fused_save_compress_norm_grouped_kernel(
     latent,
     num_tokens,
     num_reqs,
+    group_programs,
     RAW_STRIDE: tl.constexpr,
     STATE_STRIDE: tl.constexpr,
     STATE_ROW_STRIDE: tl.constexpr,
@@ -225,17 +294,34 @@ def _fused_save_compress_norm_grouped_kernel(
     EPS: tl.constexpr,
     JOIN_ROW_PTRS: tl.constexpr,
     USE_GROUP_STATE: tl.constexpr,
+    SINGLE_REQUEST: tl.constexpr,
+    REQUESTS_LAST: tl.constexpr,
+    EXACT_TILES: tl.constexpr,
+    SINGLE_EXP: tl.constexpr,
+    EVICT_FIRST: tl.constexpr,
     ITEMS_PER_PROGRAM: tl.constexpr,
 ):
     pid = tl.program_id(0)
     d = tl.arange(0, 512)
 
     if COMPRESS_RATIO == 2:  # noqa: SIM102 (constexpr branch, then runtime)
-        if pid < num_reqs:
+        if REQUESTS_LAST:
+            # Run the dominant pooling programs before request-tail copies.
+            is_request = pid >= group_programs
+            request_pid = pid - group_programs
+            group_pid = pid
+        else:
+            is_request = pid < num_reqs
+            request_pid = pid
+            group_pid = pid - num_reqs
+        if is_request:
             # Request program: the group closed by the chunk's first token,
             # then the ring tail store.
-            start = tl.load(query_start_loc + pid)
-            end = tl.load(query_start_loc + pid + 1)
+            if SINGLE_REQUEST:
+                start = 0
+            else:
+                start = tl.load(query_start_loc + request_pid)
+            end = tl.load(query_start_loc + request_pid + 1)
             if start >= end:
                 return
             state_slot = tl.load(state_slots + start)
@@ -243,14 +329,21 @@ def _fused_save_compress_norm_grouped_kernel(
                 return
             position = tl.load(positions + start)
             if (position + 1) % 2 == 0:
-                ring = state + (state_slot // STATE_BLOCK).to(tl.int64) * STATE_STRIDE
-                prev = ring + ((position - 1) % STATE_BLOCK) * STATE_ROW_STRIDE
+                prev = _previous_state_row_ptr(
+                    state,
+                    state_slot,
+                    position,
+                    STATE_STRIDE,
+                    STATE_ROW_STRIDE,
+                    STATE_BLOCK,
+                )
                 current = raw + start.to(tl.int64) * RAW_STRIDE
                 pooled = _pool_with_previous(
                     prev,
                     current,
                     d,
                     JOIN_ROW_PTRS,
+                    SINGLE_EXP,
                 )
                 _store_latent(pooled, start, norm_weight, latent, d, EPS)
 
@@ -268,46 +361,62 @@ def _fused_save_compress_norm_grouped_kernel(
                     STATE_BLOCK,
                 )
             else:
-                num_rows = tl.minimum(end - start, STATE_BLOCK)
-                state_d = tl.arange(0, 1024)
-                for k in tl.range(0, num_rows):
-                    token = end - num_rows + k
-                    slot = tl.load(state_slots + token)
-                    if slot >= 0:
-                        row = _state_row_ptr(
-                            state,
-                            slot,
-                            STATE_STRIDE,
-                            STATE_ROW_STRIDE,
-                            STATE_BLOCK,
-                        )
-                        src = raw + token.to(tl.int64) * RAW_STRIDE
-                        tl.store(row + state_d, tl.load(src + state_d))
+                _copy_recent_state_rows(
+                    raw,
+                    state,
+                    state_slots,
+                    start,
+                    end,
+                    RAW_STRIDE,
+                    STATE_STRIDE,
+                    STATE_ROW_STRIDE,
+                    STATE_BLOCK,
+                )
             return
 
     if COMPRESS_RATIO == 1:
         first_row = (pid * ITEMS_PER_PROGRAM).to(tl.int64)
         rows_idx = first_row + tl.arange(0, ITEMS_PER_PROGRAM)
-        row_mask = rows_idx < num_tokens
-        state_slots_vec = tl.load(
-            state_slots + rows_idx,
-            mask=row_mask,
-            other=-1,
-        )
-        valid = row_mask & (state_slots_vec >= 0)
+        if EXACT_TILES:
+            state_slots_vec = tl.load(state_slots + rows_idx)
+            valid = state_slots_vec >= 0
+        else:
+            row_mask = rows_idx < num_tokens
+            state_slots_vec = tl.load(
+                state_slots + rows_idx,
+                mask=row_mask,
+                other=-1,
+            )
+            valid = row_mask & (state_slots_vec >= 0)
         raw_block = tl.make_block_ptr(
-            base=raw + first_row * RAW_STRIDE,
+            base=raw,
             shape=(num_tokens, 512),
             strides=(RAW_STRIDE, 1),
-            offsets=(0, 0),
+            offsets=(first_row.to(tl.int32), 0),
             block_shape=(ITEMS_PER_PROGRAM, 512),
             order=(1, 0),
         )
-        values = tl.load(
-            raw_block,
-            boundary_check=(0,),
-            padding_option="zero",
-        )
+        if EVICT_FIRST:
+            if EXACT_TILES:
+                values = tl.load(
+                    raw_block,
+                    eviction_policy="evict_first",
+                )
+            else:
+                values = tl.load(
+                    raw_block,
+                    boundary_check=(0,),
+                    padding_option="zero",
+                    eviction_policy="evict_first",
+                )
+        elif EXACT_TILES:
+            values = tl.load(raw_block)
+        else:
+            values = tl.load(
+                raw_block,
+                boundary_check=(0,),
+                padding_option="zero",
+            )
         values = tl.where(valid[:, None], values, 0.0)
         weight = tl.load(norm_weight + d).to(tl.float32)
         variance = tl.sum(values * values, axis=1) * (1.0 / 512.0)
@@ -322,29 +431,34 @@ def _fused_save_compress_norm_grouped_kernel(
         # first token, last token, and predecessor-ring collision token. This
         # program stores the remaining tail rows from the pair it already
         # loaded for pooling.
-        first_group = (
-            (pid - num_reqs) * COMPRESS_RATIO * ITEMS_PER_PROGRAM
-        ).to(tl.int64)
+        first_group = (group_pid * COMPRESS_RATIO * ITEMS_PER_PROGRAM).to(tl.int64)
         for group in tl.static_range(0, ITEMS_PER_PROGRAM):
             base_t = first_group + group * COMPRESS_RATIO
-            if base_t < num_tokens:
+            if EXACT_TILES or base_t < num_tokens:
                 t = base_t + (tl.load(positions + base_t) + 1).to(tl.int64) % 2
-                if t < num_tokens:
-                    req = tl.load(req_ids + t)
-                    start = tl.load(query_start_loc + req).to(tl.int64)
+                if EXACT_TILES or t < num_tokens:
+                    if SINGLE_REQUEST:
+                        req = 0
+                        start = 0
+                    else:
+                        req = tl.load(req_ids + t)
+                        start = tl.load(query_start_loc + req).to(tl.int64)
                     state_slot = tl.load(state_slots + t)
                     if t != start:
-                        rows = (
-                            raw
-                            + (t - 1 + tl.arange(0, 2)[:, None]) * RAW_STRIDE
-                        )
+                        rows = raw + (t - 1 + tl.arange(0, 2)[:, None]) * RAW_STRIDE
                         kv = tl.load(rows + d[None, :])
                         score = tl.load(rows + 512 + d[None, :])
                         if state_slot >= 0:
-                            pooled = tl.sum(kv * tl.softmax(score, 0), 0)
+                            if SINGLE_EXP:
+                                pooled = _pool_pair_rows(kv, score)
+                            else:
+                                pooled = tl.sum(kv * tl.softmax(score, 0), 0)
                             _store_latent(pooled, t, norm_weight, latent, d, EPS)
                         if USE_GROUP_STATE:
-                            end = tl.load(query_start_loc + req + 1).to(tl.int64)
+                            if SINGLE_REQUEST:
+                                end = num_tokens.to(tl.int64)
+                            else:
+                                end = tl.load(query_start_loc + req + 1).to(tl.int64)
                             _store_group_state(
                                 kv,
                                 score,
@@ -358,8 +472,39 @@ def _fused_save_compress_norm_grouped_kernel(
                                 STATE_ROW_STRIDE,
                                 STATE_BLOCK,
                             )
+
+
 @triton.jit
-def _pool_with_previous(prev, current, d, JOIN_ROW_PTRS: tl.constexpr):
+def _pool_pair_single_exp(kv_prev, score_prev, kv_current, score_current):
+    prev_is_high = score_prev >= score_current
+    score_high = tl.where(prev_is_high, score_prev, score_current)
+    score_low = tl.where(prev_is_high, score_current, score_prev)
+    kv_high = tl.where(prev_is_high, kv_prev, kv_current)
+    kv_low = tl.where(prev_is_high, kv_current, kv_prev)
+    weight_low = tl.exp(score_low - score_high)
+    return (kv_high + weight_low * kv_low) / (1.0 + weight_low)
+
+
+@triton.jit
+def _pool_pair_rows(kv, score):
+    kv_prev, kv_current = tl.split(tl.trans(kv))
+    score_prev, score_current = tl.split(tl.trans(score))
+    return _pool_pair_single_exp(
+        kv_prev,
+        score_prev,
+        kv_current,
+        score_current,
+    )
+
+
+@triton.jit
+def _pool_with_previous(
+    prev,
+    current,
+    d,
+    JOIN_ROW_PTRS: tl.constexpr,
+    SINGLE_EXP: tl.constexpr,
+):
     if JOIN_ROW_PTRS:
         # Joining pointers hides row alignment from Triton; restate it.
         rows = tl.multiple_of(tl.join(prev, current)[:, None], (16, 16))
@@ -367,6 +512,8 @@ def _pool_with_previous(prev, current, d, JOIN_ROW_PTRS: tl.constexpr):
         score = tl.load(rows + 512 + d[None, :])
         # Every lane has read the ring before the tail store below writes it.
         tl.debug_barrier()
+        if SINGLE_EXP:
+            return _pool_pair_rows(kv, score)
         return tl.sum(kv * tl.softmax(score, 0), 0)
 
     kv_prev = tl.load(prev + d)
@@ -375,6 +522,13 @@ def _pool_with_previous(prev, current, d, JOIN_ROW_PTRS: tl.constexpr):
     score_current = tl.load(current + 512 + d)
     # Every lane has read the ring before the tail store below writes it.
     tl.debug_barrier()
+    if SINGLE_EXP:
+        return _pool_pair_single_exp(
+            kv_prev,
+            score_prev,
+            kv_current,
+            score_current,
+        )
     peak = tl.maximum(score_prev, score_current)
     weight_prev = tl.exp(score_prev - peak)
     weight_current = tl.exp(score_current - peak)
@@ -396,6 +550,52 @@ def _state_row_ptr(
         + (slot // STATE_BLOCK).to(tl.int64) * STATE_STRIDE
         + (slot % STATE_BLOCK) * STATE_ROW_STRIDE
     )
+
+
+@triton.jit
+def _previous_state_row_ptr(
+    state,
+    slot,
+    position,
+    STATE_STRIDE: tl.constexpr,
+    STATE_ROW_STRIDE: tl.constexpr,
+    STATE_BLOCK: tl.constexpr,
+):
+    block = slot // STATE_BLOCK
+    return (
+        state
+        + block.to(tl.int64) * STATE_STRIDE
+        + ((position - 1) % STATE_BLOCK) * STATE_ROW_STRIDE
+    )
+
+
+@triton.jit
+def _copy_recent_state_rows(
+    raw,
+    state,
+    state_slots,
+    start,
+    end,
+    RAW_STRIDE: tl.constexpr,
+    STATE_STRIDE: tl.constexpr,
+    STATE_ROW_STRIDE: tl.constexpr,
+    STATE_BLOCK: tl.constexpr,
+):
+    state_d = tl.arange(0, 1024)
+    num_rows = tl.minimum(end - start, STATE_BLOCK)
+    for index in tl.range(0, num_rows):
+        token = end - num_rows + index
+        slot = tl.load(state_slots + token)
+        if slot >= 0:
+            destination = _state_row_ptr(
+                state,
+                slot,
+                STATE_STRIDE,
+                STATE_ROW_STRIDE,
+                STATE_BLOCK,
+            )
+            source = raw + token.to(tl.int64) * RAW_STRIDE
+            tl.store(destination + state_d, tl.load(source + state_d))
 
 
 @triton.jit
