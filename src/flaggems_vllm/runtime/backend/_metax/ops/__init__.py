@@ -97,6 +97,10 @@ if triton_version_utils.has_triton_tle():
 else:
     from flaggems_vllm.ops.persistent_topk import persistent_topk
 
+from flaggems_vllm.runtime.backend._metax.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._metax.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._metax.ops.hc_silu import hc_silu
+
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
@@ -117,7 +121,10 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16",
     "hc_combine",
+    "hc_combine_norm",
     "hc_down_silu",
+    "hc_gate_mix",
+    "hc_silu",
     "inplace_fused_experts",
     "int8_einsum",
     "mamba_mixer",

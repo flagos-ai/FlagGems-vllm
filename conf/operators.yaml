@@ -1801,6 +1801,23 @@ ops:
   - Pointwise
   stages:
   - beta: '0.3'
+- id: hc_combine_norm
+  description: 'Fuse optional HC sigmoid-gated residual combination with per-branch
+    Gemma RMSNorm,
+
+    preserving the residual-dtype materialization before FP32 normalization.
+
+    '
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm
+  labels:
+  - fused
+  - vLLM
+  - Normalization
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.3'
 - id: hc_down_silu
   description: BF16 HC down projection with FP32 accumulation and SiLU after BF16 rounding.
   for:
@@ -1812,6 +1829,20 @@ ops:
     - NeuralNetwork
   stages:
     - beta: '0.3'
+- id: hc_gate_mix
+  description: 'Average sigmoid-gated HC branches in FP32 and return the input dtype.
+
+    '
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.hc.hc_gate_mix
+  labels:
+  - fused
+  - vLLM
+  - Reduction
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.3'
 - id: hc_head_fused_kernel
   description: 'The head fusion kernel for MHC (Manifold-Constrained Hyper-Connections).
 
@@ -1831,6 +1862,20 @@ ops:
   stages:
   - beta: '5.2'
   - stable: '5.3'
+- id: hc_silu
+  description: 'Apply SiLU to the FP32 input divided by HC and return the input dtype.
+
+    '
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.hc.hc_silu
+  labels:
+  - fused
+  - vLLM
+  - Pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.3'
 - id: hc_split_sinkhorn
   description: 'Splits the mHC mix coefficients into the pre/post gates and the comb
     matrix, then runs the Sinkhorn normalisation on the comb matrix.
