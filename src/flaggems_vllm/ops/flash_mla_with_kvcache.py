@@ -2101,6 +2101,9 @@ if HAS_TLE:
         sM_smem = tle.gpu.alloc(
             [1, BH], dtype=tl.float32, layout=None, scope=tle.gpu.smem
         )
+        sM_wg1_smem = tle.gpu.alloc(
+            [1, BH], dtype=tl.float32, layout=None, scope=tle.gpu.smem
+        )
         sL_smem = tle.gpu.alloc(
             [2, BH], dtype=tl.float32, layout=None, scope=tle.gpu.smem
         )
@@ -2165,7 +2168,7 @@ if HAS_TLE:
             capacity=1, scope="cta", name="decode_wg0_max", sM=sM_smem
         )
         sM_wg1_pipe = tle.pipe(
-            capacity=1, scope="cta", name="decode_wg1_max", sM=sM_smem
+            capacity=1, scope="cta", name="decode_wg1_max", sM=sM_wg1_smem
         )
         sS0_pipe = tle.pipe(capacity=1, scope="cta", name="decode_sS0", sS0=sS0_smem)
         sS1_pipe = tle.pipe(capacity=1, scope="cta", name="decode_sS1", sS1=sS1_smem)
@@ -2223,7 +2226,7 @@ if HAS_TLE:
                         q_pipe.reader("wg1"),
                         k1_r_pipe.reader(),
                         k1_l_pipe.reader("qk"),
-                        k0_r_pipe.reader("remote", fields=("sK",)),
+                        k0_r_pipe.reader("remote"),
                         is_kv_valid_pipe.reader("wg1"),
                         sM_wg1_pipe.writer(),
                         sM_wg0_pipe.reader(),
@@ -3073,6 +3076,13 @@ if HAS_TLE:
             scope=tle.gpu.smem,
             nv_mma_shared_layout=False,
         )
+        sM_wg1_smem = tle.gpu.alloc(
+            [1, BH],
+            dtype=tl.float32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
         sS1_smem = tle.gpu.alloc(
             [1, BH, BK],
             dtype=kv_cache.dtype.element_ty,
@@ -3098,7 +3108,7 @@ if HAS_TLE:
             capacity=1, scope="cta", name="dense_wg0_max", sM=sM_smem
         )
         sM_wg1_pipe = tle.pipe(
-            capacity=1, scope="cta", name="dense_wg1_max", sM=sM_smem
+            capacity=1, scope="cta", name="dense_wg1_max", sM=sM_wg1_smem
         )
         sS0_pipe = tle.pipe(capacity=1, scope="cta", name="dense_sS0", sS0=sS0_smem)
         sS1_pipe = tle.pipe(capacity=1, scope="cta", name="dense_sS1", sS1=sS1_smem)
@@ -3149,7 +3159,7 @@ if HAS_TLE:
                         q_pipe.reader("wg1"),
                         k1_r_pipe.reader(),
                         k1_l_pipe.reader("qk"),
-                        k0_r_pipe.reader("remote", fields=("sK",)),
+                        k0_r_pipe.reader("remote"),
                         is_kv_valid_pipe.reader("wg1"),
                         sM_wg1_pipe.writer(),
                         sM_wg0_pipe.reader(),
