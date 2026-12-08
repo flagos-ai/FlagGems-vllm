@@ -14,7 +14,7 @@ import triton.language as tl
 from torch.sparse import SparseSemiStructuredTensor
 
 from flaggems_vllm import runtime
-from flaggems_vllm.runtime.backend._ascend.fused.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (
+from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (
     _two_sum,
 )
 
