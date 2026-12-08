@@ -44,11 +44,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_weight_scale import 
 from flaggems_vllm.runtime.backend._metax.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
-from flaggems_vllm.runtime.backend._metax.ops.fused_moe import (
-    fused_experts_impl,
-    inplace_fused_experts,
-    outplace_fused_experts,
-)
+from flaggems_vllm.runtime.backend._metax.ops.fused_moe import fused_experts_impl
 from flaggems_vllm.runtime.backend._metax.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._metax.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._metax.ops.fused_qk_norm_rope import (
@@ -128,14 +124,12 @@ __all__ = [
     "hc_down_silu",
     "hc_gate_mix",
     "hc_silu",
-    "inplace_fused_experts",
     "int8_einsum",
     "mamba_mixer",
     "marlin_gemm",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
-    "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
