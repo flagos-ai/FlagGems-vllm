@@ -1728,18 +1728,46 @@ def _p1020_combine_1d(
     N: tl.constexpr,
     OUTPUT_SCALE: tl.constexpr,
 ):
-    tiles: tl.constexpr = (H + N - 1) // N
+    tl.static_assert(TOP == 6 and H % N == 0)
+    tiles: tl.constexpr = H // N
+    # Issue all 6 route loads in two independent 3-way groups with preloaded metadata
+    # to maximize fine-grained memory-level parallelism on gfx938.
     for job in range(tl.program_id(0), TOKENS * tiles, tl.num_programs(0)):
         row, tile = job // tiles, job % tiles
         cols = tile * N + tl.arange(0, N)
-        acc = tl.full((N,), 0.0, tl.float32)
-        for k in tl.static_range(TOP):
-            slot = row * TOP + k
-            expert = tl.load(ids + slot)
-            weight = tl.load(weights + slot)
-            live = (expert >= 0) & (expert < E) & (cols < H)
-            values = tl.load(partials + slot * H + cols, live, 0.0)
-            acc += values.to(tl.float32) * tl.where(live, weight, 0.0)
+        base_slot = row * TOP
+        e0 = tl.load(ids + base_slot + 0)
+        e1 = tl.load(ids + base_slot + 1)
+        e2 = tl.load(ids + base_slot + 2)
+        e3 = tl.load(ids + base_slot + 3)
+        e4 = tl.load(ids + base_slot + 4)
+        e5 = tl.load(ids + base_slot + 5)
+        w0 = tl.load(weights + base_slot + 0)
+        w1 = tl.load(weights + base_slot + 1)
+        w2 = tl.load(weights + base_slot + 2)
+        w3 = tl.load(weights + base_slot + 3)
+        w4 = tl.load(weights + base_slot + 4)
+        w5 = tl.load(weights + base_slot + 5)
+        l0 = (e0 >= 0) & (e0 < E)
+        l1 = (e1 >= 0) & (e1 < E)
+        l2 = (e2 >= 0) & (e2 < E)
+        l3 = (e3 >= 0) & (e3 < E)
+        l4 = (e4 >= 0) & (e4 < E)
+        l5 = (e5 >= 0) & (e5 < E)
+        v0 = tl.load(partials + (base_slot + 0) * H + cols, l0, 0.0)
+        v1 = tl.load(partials + (base_slot + 1) * H + cols, l1, 0.0)
+        v2 = tl.load(partials + (base_slot + 2) * H + cols, l2, 0.0)
+        v3 = tl.load(partials + (base_slot + 3) * H + cols, l3, 0.0)
+        v4 = tl.load(partials + (base_slot + 4) * H + cols, l4, 0.0)
+        v5 = tl.load(partials + (base_slot + 5) * H + cols, l5, 0.0)
+        acc = (
+            v0.to(tl.float32) * tl.where(l0, w0, 0.0)
+            + v1.to(tl.float32) * tl.where(l1, w1, 0.0)
+            + v2.to(tl.float32) * tl.where(l2, w2, 0.0)
+            + v3.to(tl.float32) * tl.where(l3, w3, 0.0)
+            + v4.to(tl.float32) * tl.where(l4, w4, 0.0)
+            + v5.to(tl.float32) * tl.where(l5, w5, 0.0)
+        )
         if OUTPUT_SCALE != 1.0:
             # The public operator returns BF16 before the caller scales its output.
             acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
@@ -2186,7 +2214,7 @@ def _role_w1_panel(
     SLAB: tl.constexpr = 128
     tile = a1 + slot * M * H
     if MM16:
-        if M >= 64:
+        if M >= 32:
             gate, up = _gate_up_dot(panel, tile, row_offsets, M, H, 128, 0)
         else:
             for k in tl.range(H // K, loop_unroll_factor=2):
@@ -2393,7 +2421,8 @@ def _p1020_fp8_megamoe(
     PIECES: tl.constexpr = triton.cdiv(PARTS, BUNDLE) if SHARE_PROJECTION else 1
     JOBS: tl.constexpr = GROUPS * PIECES
     W1_REGISTER_GROUP: tl.constexpr = True and TILE_GATHER
-    COMPUTE: tl.constexpr = NCTA - DISPATCH
+    EARLY_W2: tl.constexpr = 64 if (TILE_GATHER and GROUP == 384) else 0
+    COMPUTE: tl.constexpr = NCTA - DISPATCH - EARLY_W2
     FULL: tl.constexpr = (1 << GROUPS) - 1
     tl.static_assert(GROUP % 128 == 0 and I % GROUP == 0 and GROUPS < 32)
     pid = tl.program_id(0)
@@ -2412,8 +2441,8 @@ def _p1020_fp8_megamoe(
     if pid == 0 and not (TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256):
         ex = tl.arange(0, triton.next_power_of_2(EXPERTS))
         if TILE_GATHER:
-            # ends2 is unused by the persistent entry. Reset its W2 ticket before the entry barrier.
-            tl.store(ends2, NCTA * 1)
+            # ends2[0] = dynamic W2 ticket starting at 0 so EARLY_W2 CTAs claim block 0 immediately.
+            tl.store(ends2, 0)
             tl.store(ends2 + 1, COMPUTE)
             if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
                 tl.store(ends2 + 2, 0)
@@ -2426,8 +2455,11 @@ def _p1020_fp8_megamoe(
         block_offsets = tl.arange(0, triton.next_power_of_2(MAX_BLOCKS))
         active = block_offsets < MAX_BLOCKS
         tl.store(w1_mask + block_offsets, 0, active)
-        tl.store(q2_mask + block_offsets, 0, active)
-        tl.store(gather_arrivals + block_offsets, 0, active)
+        if not TILE_GATHER:
+            tl.store(q2_mask + block_offsets, 0, active)
+            tl.store(gather_arrivals + block_offsets, 0, active)
+            for group in range(GROUPS):
+                tl.store(w1_owner + block_offsets * GROUPS + group, 0, active)
         if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
             tl.store(ends2 + E + block_offsets, 0, active)
         for group in range(GROUPS):
@@ -2612,17 +2644,14 @@ def _p1020_fp8_megamoe(
                     ROWS=GATHER_ROWS,
                     COMPACT_ROUTES=GROUP == 128 and RANK_SLOTS <= 256,
                 )
-                rows = tl.arange(0, M)
-                stamp = ((epoch.to(tl.uint32) << 5) | pid.to(tl.uint32)).to(tl.int32)
-                tl.store(gather_owners + block * M + rows, stamp, rows < valid_rows)
-                tl.store(gather_order + block * M + rows, rows, rows < valid_rows)
-                tl.store(gather_arrivals + block, valid_rows)
                 if SHARE_PROJECTION:
                     g = tl.arange(0, triton.next_power_of_2(GROUPS))
                     tl.store(w1_piece_mask + block * GROUPS + g, 0, g < GROUPS)
-                tl.store(gather_publisher + block, stamp)
                 tl.debug_barrier()
-                tl.atomic_xchg(input_ready + block, epoch, sem="release", scope="gpu")
+                if M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
+                    tl.atomic_xchg(
+                        input_ready + block, epoch, sem="release", scope="gpu"
+                    )
                 tl.atomic_xchg(
                     ring_ready + slot, generation, sem="release", scope="gpu"
                 )
@@ -2689,7 +2718,9 @@ def _p1020_fp8_megamoe(
                                 scope="gpu",
                             )
             block += 1
-    if TILE_GATHER or pid >= DISPATCH:
+    if (TILE_GATHER and pid < NCTA - EARLY_W2) or (
+        (not TILE_GATHER) and pid >= DISPATCH
+    ):
         # Producers join the W1 queue after publishing their last input block. Each CTA's next
         # input dependency is on its own block or an earlier ring generation.
         if TILE_GATHER:
@@ -2730,7 +2761,7 @@ def _p1020_fp8_megamoe(
             else:
                 running = _role_wait(ring_ready + slot, generation, status, LIMIT)
             if running:
-                if not SHARE_PROJECTION:
+                if (not SHARE_PROJECTION) and (not TILE_GATHER):
                     tl.store(w1_owner + block * GROUPS + group, pid + 1)
                 if TILE_GATHER:
                     valid = (block - first) * M + tl.arange(0, M) < tl.load(
@@ -2740,71 +2771,119 @@ def _p1020_fp8_megamoe(
                     expert, _, valid = _expert_tile(block, counts, ends, E, EPAD, M)
                 group_ready = tl.full((), True, tl.int1)
                 if SHARE_PROJECTION:
-                    for inner in tl.static_range(BUNDLE):
-                        slice_id = piece * BUNDLE + inner
-                        if slice_id < PARTS:
-                            panel = group * PARTS + slice_id
-                            _role_w1_panel(
-                                block,
-                                slot,
-                                panel,
-                                expert,
-                                valid,
-                                a1,
-                                a1_scale,
-                                w1,
-                                s1,
-                                activation,
-                                w1_piece_peaks,
-                                H,
-                                I,
-                                M,
-                                128,
-                                W1K,
-                                PREFETCH=True,
-                                MM16=W1_MM16,
-                                PANEL_PITCH=W1_PANEL_PITCH,
-                            )
-                    tl.debug_barrier()
-                    old = tl.atomic_or(
+                    tl.static_assert(BUNDLE == 1 and PIECES == PARTS)
+                    self_panel = group * PARTS + piece
+                    z_self, p_self = _role_w1_panel(
+                        block,
+                        slot,
+                        self_panel,
+                        expert,
+                        valid,
+                        a1,
+                        a1_scale,
+                        w1,
+                        s1,
+                        activation,
+                        w1_piece_peaks,
+                        H,
+                        I,
+                        M,
+                        128,
+                        W1K,
+                        PREFETCH=True,
+                        MM16=W1_MM16,
+                        RETURN_TILE=True,
+                        PANEL_PITCH=W1_PANEL_PITCH,
+                    )
+                    rows = block * M + tl.arange(0, M)
+                    # Check if the other two pieces have already published before spilling z_self to HBM.
+                    # Non-last pieces MUST store z_self/p_self BEFORE releasing their bit in w1_piece_mask!
+                    # Safe race-free protocol: peek with relaxed load; only if all other bits are ALREADY set
+                    # do we claim the final bit via atomic_or(acq_rel) without storing to HBM!
+                    other_mask = ((1 << PIECES) - 1) ^ (1 << piece)
+                    seen = tl.atomic_add(
                         w1_piece_mask + block * GROUPS + group,
-                        1 << piece,
-                        sem="acq_rel",
+                        0,
+                        sem="relaxed",
                         scope="gpu",
                     )
-                    if old & (1 << piece):
-                        tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
-                    group_ready = (old | (1 << piece)) == (1 << PIECES) - 1
+                    if (seen & other_mask) == other_mask:
+                        old = tl.atomic_or(
+                            w1_piece_mask + block * GROUPS + group,
+                            1 << piece,
+                            sem="acq_rel",
+                            scope="gpu",
+                        )
+                        if old & (1 << piece):
+                            tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
+                        group_ready = (old | (1 << piece)) == (1 << PIECES) - 1
+                    else:
+                        self_cols = self_panel * 128 + tl.arange(0, 128)
+                        tl.store(
+                            activation + rows[:, None] * I + self_cols[None, :],
+                            z_self,
+                            valid[:, None],
+                        )
+                        tl.store(
+                            w1_piece_peaks + rows * (I // 128) + self_panel,
+                            p_self,
+                            valid,
+                        )
+                        tl.debug_barrier()
+                        old = tl.atomic_or(
+                            w1_piece_mask + block * GROUPS + group,
+                            1 << piece,
+                            sem="acq_rel",
+                            scope="gpu",
+                        )
+                        if old & (1 << piece):
+                            tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
+                        group_ready = (old | (1 << piece)) == (1 << PIECES) - 1
                     if group_ready:
-                        tl.store(w1_owner + block * GROUPS + group, pid + 1)
-                        rows = block * M + tl.arange(0, M)
-                        peak = tl.full((M,), 1.0e-4, tl.float32)
+                        peak = tl.where(valid, tl.maximum(p_self, 1.0e-4), 1.0e-4)
                         for sub in tl.static_range(PARTS):
-                            p = tl.load(
-                                w1_piece_peaks
-                                + rows * (I // 128)
-                                + group * PARTS
-                                + sub,
-                                valid,
-                                0.0,
-                            )
-                            peak = tl.maximum(peak, p)
+                            if sub != piece:
+                                p = tl.load(
+                                    w1_piece_peaks
+                                    + rows * (I // 128)
+                                    + group * PARTS
+                                    + sub,
+                                    valid,
+                                    0.0,
+                                )
+                                peak = tl.maximum(peak, p)
                         inv = _public_reciprocal(peak[:, None])
+                        # Quantize self piece directly from registers (matching BF16 rounding of activation)
+                        self_cols = self_panel * 128 + tl.arange(0, 128)
+                        v_self = tl.where(
+                            valid[:, None], z_self.to(tl.bfloat16).to(tl.float32), 0.0
+                        )
+                        q_self = tl.minimum(
+                            448.0,
+                            tl.maximum(-448.0, (v_self * 448.0) * inv),
+                        )
+                        tl.store(
+                            a2 + rows[:, None] * I + self_cols[None, :],
+                            q_self.to(tl.float8e4nv),
+                        )
                         for sub in tl.static_range(PARTS):
-                            cols = group * GROUP + sub * 128 + tl.arange(0, 128)
-                            v = tl.load(
-                                activation + rows[:, None] * I + cols[None, :],
-                                valid[:, None],
-                                0.0,
-                            )
-                            q = tl.minimum(
-                                448.0,
-                                tl.maximum(-448.0, (v.to(tl.float32) * 448.0) * inv),
-                            )
-                            tl.store(
-                                a2 + rows[:, None] * I + cols[None, :],
-                                q.to(tl.float8e4nv),
-                            )
+                            if sub != piece:
+                                cols = group * GROUP + sub * 128 + tl.arange(0, 128)
+                                v = tl.load(
+                                    activation + rows[:, None] * I + cols[None, :],
+                                    valid[:, None],
+                                    0.0,
+                                )
+                                q = tl.minimum(
+                                    448.0,
+                                    tl.maximum(
+                                        -448.0, (v.to(tl.float32) * 448.0) * inv
+                                    ),
+                                )
+                                tl.store(
+                                    a2 + rows[:, None] * I + cols[None, :],
+                                    q.to(tl.float8e4nv),
+                                )
                         tl.store(a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0))
                 elif PARTS == 1:
                     value, peak = _role_w1_panel(
@@ -2970,9 +3049,12 @@ def _p1020_fp8_megamoe(
                     if consumed & bit:
                         tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
                     if ((consumed | bit) == FULL) & ((consumed & bit) == 0):
-                        tl.atomic_xchg(
-                            block_retired + block, epoch, sem="release", scope="gpu"
-                        )
+                        if (not TILE_GATHER) or (
+                            M == 16 and GROUP == 128 and RANK_SLOTS <= 256
+                        ):
+                            tl.atomic_xchg(
+                                block_retired + block, epoch, sem="release", scope="gpu"
+                            )
                         tl.atomic_xchg(
                             ring_retired + slot, generation, sem="release", scope="gpu"
                         )
@@ -3013,7 +3095,8 @@ def _p1020_fp8_megamoe(
                             )
                         tl.debug_barrier()
                         # All qA2 tiles precede the release sequence on w1_mask.
-                        tl.store(q2_mask + block, FULL)
+                        if not TILE_GATHER:
+                            tl.store(q2_mask + block, FULL)
                         tl.atomic_xchg(
                             q2_ready + block, epoch, sem="release", scope="gpu"
                         )
@@ -3027,13 +3110,16 @@ def _p1020_fp8_megamoe(
             else:
                 task += COMPUTE
 
-    panels: tl.constexpr = H // W2N
+    DUAL_W2: tl.constexpr = TILE_GATHER and GROUP == 384 and W2_MM16 and M >= 64
+    panels: tl.constexpr = (H // (2 * W2N)) if DUAL_W2 else (H // W2N)
     if TILE_GATHER:
         expert_lanes = tl.arange(0, EPAD)
         expert_ends = tl.load(ends + expert_lanes, expert_lanes < E, 0)
     if TILE_GATHER:
-        ticket = pid * 1
-        job = ticket
+        if GROUP == 128 and RANK_SLOTS <= 256:
+            job = pid
+        else:
+            job = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
     else:
         job = pid
     finished_panels = tl.full((), 0, tl.int32)
@@ -3071,7 +3157,54 @@ def _p1020_fp8_megamoe(
                 first = tl.load(ends + expert - 1, expert > 0, 0)
             local_begin = (block - first) * M
             live_rows = tl.load(counts + expert) - local_begin
-            if TILE_GATHER and live_rows <= 32:
+            if DUAL_W2:
+                if live_rows <= 32:
+                    _p1020_w2_dual_panel_ret8(
+                        expert,
+                        panel,
+                        local_begin,
+                        block * M,
+                        live_rows,
+                        routes,
+                        a2,
+                        a2_scale,
+                        peaks,
+                        w2,
+                        s2,
+                        peer_partial,
+                        RANK_SLOTS,
+                        H,
+                        I,
+                        GROUP,
+                        min(M, 32),
+                        W2N,
+                        W2K,
+                        MM16=True,
+                    )
+                else:
+                    _p1020_w2_dual_panel_ret8(
+                        expert,
+                        panel,
+                        local_begin,
+                        block * M,
+                        live_rows,
+                        routes,
+                        a2,
+                        a2_scale,
+                        peaks,
+                        w2,
+                        s2,
+                        peer_partial,
+                        RANK_SLOTS,
+                        H,
+                        I,
+                        GROUP,
+                        M,
+                        W2N,
+                        W2K,
+                        MM16=True,
+                    )
+            elif TILE_GATHER and live_rows <= 32:
                 _p1020_w2_tail_tile(
                     expert,
                     panel,
@@ -3092,7 +3225,11 @@ def _p1020_fp8_megamoe(
                     min(M, 32),
                     W2N,
                     W2K,
-                    4 if TILE_GATHER else 1,
+                    (
+                        8
+                        if (TILE_GATHER and GROUP == 384)
+                        else (4 if TILE_GATHER else 1)
+                    ),
                     1,
                     MM16=W2_MM16,
                 )
@@ -3117,14 +3254,18 @@ def _p1020_fp8_megamoe(
                     M,
                     W2N,
                     W2K,
-                    4 if TILE_GATHER else 1,
+                    (
+                        8
+                        if (TILE_GATHER and GROUP == 384)
+                        else (4 if TILE_GATHER else 1)
+                    ),
                     1,
                     MM16=W2_MM16,
                 )
             if TILE_GATHER:
                 finished_panels += 1
         if TILE_GATHER:
-            if blocks * panels <= NCTA:
+            if GROUP == 128 and RANK_SLOTS <= 256 and blocks * panels <= NCTA:
                 job = blocks * panels
             else:
                 job = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
@@ -3390,6 +3531,126 @@ def _p1020_w2_tail_tile(
         )
 
 
+@triton.jit
+def _p1020_w2_dual_panel_ret8(
+    expert,
+    pair_id,
+    local_begin,
+    storage_begin,
+    live_rows,
+    routes,
+    a2,
+    scales,
+    ratios,
+    w,
+    w_scale,
+    peers,
+    RANK_SLOTS: tl.constexpr,
+    H: tl.constexpr,
+    I: tl.constexpr,
+    GROUP: tl.constexpr,
+    COMPUTE_M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    MM16: tl.constexpr = True,
+):
+    groups: tl.constexpr = I // GROUP
+    tiles: tl.constexpr = H // N
+    capacity: tl.constexpr = RANK_SLOTS * 8
+    lane = tl.arange(0, COMPUTE_M)
+    rows = storage_begin + lane
+    local_row = local_begin + lane
+    valid = lane < live_rows
+    tile0 = pair_id * 2
+    tile1 = tile0 + 1
+    cols0 = tile0 * N + tl.arange(0, N)
+    cols1 = tile1 * N + tl.arange(0, N)
+    kk = tl.arange(0, K)
+    a = a2 + rows[:, None] * I + kk[None, :]
+    acc0 = tl.full((COMPUTE_M, N), 0.0, tl.float32)
+    acc1 = tl.full((COMPUTE_M, N), 0.0, tl.float32)
+    row_scales = scales + rows * groups
+    rcol = tl.arange(0, 2)
+    wbase0 = w + (expert.to(tl.int64) * tiles + tile0) * I * N
+    wbase1 = w + (expert.to(tl.int64) * tiles + tile1) * I * N
+    tl.static_assert(MM16 and K == 128 and N == 128 and groups % 2 == 0)
+    for batch in range(groups // 2):
+        gcol = batch * 2 + rcol
+        rp = ratios + rows[:, None] * groups + gcol[None, :]
+        packed_ratios = tl.load(rp, (rcol[None, :] < 2) & (gcol[None, :] > 0), 1.0)
+        r0, r1 = tl.split(packed_ratios)
+        for sub in tl.static_range(2):
+            group = batch * 2 + sub
+            ratio = r0 if sub == 0 else r1
+            if group > 0:
+                acc0 = acc0 * ratio[:, None]
+                acc1 = acc1 * ratio[:, None]
+            for piece in tl.static_range(GROUP // K):
+                k = group * GROUP + piece * K
+                a_tile = tl.load(a + k)
+                w0 = _load_mm16_weights(wbase0 + k * N, K, N)
+                acc0 = tl.dot(a_tile, w0, acc0)
+                w1 = _load_mm16_weights(wbase1 + k * N, K, N)
+                acc1 = tl.dot(a_tile, w1, acc1)
+    final_scale = tl.load(row_scales + groups - 1)
+    route = tl.load(routes + expert * capacity + local_row, valid, 0)
+    mapped = tl.load(peers + route // RANK_SLOTS)
+    slot = route % RANK_SLOTS
+    active = tl.broadcast_to(valid[:, None], (COMPUTE_M, N // 8))
+    for p_idx in tl.static_range(2):
+        tile = tile0 if p_idx == 0 else tile1
+        cols = cols0 if p_idx == 0 else cols1
+        tot = (acc0 if p_idx == 0 else acc1) * final_scale[:, None]
+        ws = tl.load(w_scale + expert * H + cols)
+        launched = tot * ws[None, :]
+        bits = launched.to(tl.bfloat16).to(tl.uint16, bitcast=True)
+        even, odd = tl.split(tl.reshape(bits, (COMPUTE_M, N // 8, 2, 2, 2)))
+        p04, p26 = tl.split(even)
+        p15, p37 = tl.split(odd)
+        bf0, bf4 = tl.split(p04)
+        bf2, bf6 = tl.split(p26)
+        bf1, bf5 = tl.split(p15)
+        bf3, bf7 = tl.split(p37)
+        w0 = bf0.to(tl.uint32) | (bf1.to(tl.uint32) << 16)
+        w1 = bf2.to(tl.uint32) | (bf3.to(tl.uint32) << 16)
+        w2_u = bf4.to(tl.uint32) | (bf5.to(tl.uint32) << 16)
+        w3 = bf6.to(tl.uint32) | (bf7.to(tl.uint32) << 16)
+        subtiles = tile * (N // 8) + tl.arange(0, N // 8)
+        dest = (
+            mapped[:, None].to(tl.uint64)
+            + (slot[:, None] * H + subtiles[None, :] * 8).to(tl.uint64) * 2
+        )
+        tl.inline_asm_elementwise(
+            """
+            v_cmp_ne_u32_e64 s[42:43], 0, $7
+            s_and_saveexec_b64 s[44:45], s[42:43]
+            v_mov_b32 v36, $1
+            v_mov_b32 v37, $2
+            v_mov_b32 v32, $3
+            v_mov_b32 v33, $4
+            v_mov_b32 v34, $5
+            v_mov_b32 v35, $6
+            global_store_dwordx4 v[36:37], v[32:35], off
+            s_mov_b64 exec, s[44:45]
+            v_mov_b32 $0, 0
+            """,
+            "=&v,v,v,v,v,v,v,v,~{s42},~{s43},~{s44},~{s45},~{exec},~{scc},"
+            "~{v32},~{v33},~{v34},~{v35},~{v36},~{v37},~{memory}",
+            [
+                dest.to(tl.uint32),
+                (dest >> 32).to(tl.uint32),
+                w0,
+                w1,
+                w2_u,
+                w3,
+                active.to(tl.uint32),
+            ],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+
 class _PersistentSyncState:
     """Cross-rank and local barriers for the cooperative eager workspace.
 
@@ -3476,11 +3737,11 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
         self._persistent_m = (
             16
             if expected_routes <= 12 * _EXPERTS
-            else 32 if expected_routes < 13 * _EXPERTS else min(self._block_m, 64)
+            else 32 if expected_routes <= 20 * _EXPERTS else min(self._block_m, 64)
         )
         self._tile_gather = True
         self._ring_slots = 128 if self._tile_gather else _INPUT_RING_SLOTS
-        expected_ctas = 192 if self._quant_group == 128 else 192
+        expected_ctas = 192 if self._quant_group == 128 else 256
         if ncta is None:
             ncta = expected_ctas
         # Initialize padded rows before replacing A1 with a bounded input ring.

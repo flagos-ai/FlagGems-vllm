@@ -121,22 +121,40 @@ def _reference(inputs, weights, sample, rank, rows):
     return combined.bfloat16().float()
 
 
-def _accuracy(call, inputs, weights, workspace, rank, tokens, *, eager_only=False):
+def _accuracy(
+    call,
+    inputs,
+    weights,
+    workspace,
+    rank,
+    tokens,
+    *,
+    eager_only=False,
+    expected_outputs=None,
+    changed_inputs=None,
+):
     sample = [0, tokens // 2, tokens - 1]
 
-    def compare(output):
-        expected = _reference(inputs, weights, sample, rank, tokens)
-        actual = output[sample].float().cpu()
+    def compare(output, expected=None):
+        if expected is None:
+            expected = _reference(inputs, weights, sample, rank, tokens)
+        if eager_only:
+            output_cpu = output.detach().cpu()
+            actual = output_cpu[sample].float()
+            finite = bool(torch.isfinite(output_cpu).all())
+        else:
+            actual = output[sample].float().cpu()
+            finite = bool(torch.isfinite(output).all())
         delta = actual - expected
         row_l2 = delta.norm(dim=1) / expected.norm(dim=1).clamp_min(1.0e-8)
         return (
             float(row_l2.max()),
             float(delta.abs().max()),
-            bool(torch.isfinite(output).all()),
+            finite,
         )
 
     eager = call().clone()
-    first = compare(eager)
+    first = compare(eager, None if expected_outputs is None else expected_outputs[0])
     graph = None
     graph_equal = None
     torch.cuda.synchronize()
@@ -152,14 +170,17 @@ def _accuracy(call, inputs, weights, workspace, rank, tokens, *, eager_only=Fals
         # Keep the inputs random while exercising skew and empty expert queues.
         shuffle = torch.Generator().manual_seed(4201)
         expert_pool = torch.randperm(384, generator=shuffle)[:12]
-    for target, value in zip(inputs, _inputs(tokens, 6129 + rank, expert_pool)):
+    if changed_inputs is None:
+        changed_inputs = _inputs(tokens, 6129 + rank, expert_pool)
+    for target, value in zip(inputs, changed_inputs):
         target.copy_(value)
     dist.barrier()
+    expected_changed = None if expected_outputs is None else expected_outputs[1]
     if graph is None:
-        changed = compare(call())
+        changed = compare(call(), expected_changed)
     else:
         graph.replay()
-        changed = compare(result)
+        changed = compare(result, expected_changed)
         graph.reset()
     return {
         "sampled_rows": sample,
@@ -267,16 +288,46 @@ def _run_worker(args):
             native_w1, native_w2 = native.transform_weights_for_mega_moe(
                 (w1, s1), (w2, s2)
             )
+        frozen = {}
+        if args.tile_gather and not args.benchmark:
+            # Compute the same independent references before allocating all nine
+            # IPC workspaces. On HCU this avoids blocking a sampled device-to-host
+            # copy after the workspaces coexist; retain both inputs for exact reuse.
+            pool = torch.randperm(384, generator=torch.Generator().manual_seed(4201))[
+                :12
+            ]
+            for tokens in args.tokens:
+                original = _inputs(tokens, 10037 + rank, mask_edges=True)
+                if tokens in (33, 304):
+                    original = (original[0], original[1].to(torch.int32), original[2])
+                alternate = _inputs(tokens, 6129 + rank, pool)
+                alternate = (
+                    alternate[0],
+                    alternate[1].to(original[1].dtype),
+                    alternate[2],
+                )
+                sample = [0, tokens // 2, tokens - 1]
+                references = (
+                    _reference(original, weights, sample, rank, tokens),
+                    _reference(alternate, weights, sample, rank, tokens),
+                )
+                frozen[tokens] = (original, alternate, references)
+
         with ExitStack() as workspaces:
             cases = []
             prepared_weights = {}
             for tokens in args.tokens:
                 if rank == 0:
                     print(f"Loading public FP8 MegaMoE on EP8, T={tokens}", flush=True)
-                inputs = _inputs(tokens, 10037 + rank, mask_edges=not args.benchmark)
-                if not args.benchmark and tokens in (33, 304):
-                    hidden, ids, route_weights = inputs
-                    inputs = hidden, ids.to(torch.int32), route_weights
+                if tokens in frozen:
+                    inputs = frozen[tokens][0]
+                else:
+                    inputs = _inputs(
+                        tokens, 10037 + rank, mask_edges=not args.benchmark
+                    )
+                    if not args.benchmark and tokens in (33, 304):
+                        hidden, ids, route_weights = inputs
+                        inputs = hidden, ids.to(torch.int32), route_weights
                 workspace_cls = (
                     flaggems_vllm.HygonFP8MegaMoEPersistentWorkspace
                     if args.tile_gather
@@ -284,10 +335,9 @@ def _run_worker(args):
                 )
                 workspace = workspaces.enter_context(workspace_cls(tokens))
                 if args.tile_gather:
-                    assert (
-                        workspace._tile_gather
-                        and workspace._persistent_sync.ncta == 192
-                    )
+                    expected_ctas = 192 if tokens <= 103 else 256
+                    assert workspace._tile_gather
+                    assert workspace._persistent_sync.ncta == expected_ctas
                     if tokens in (42, 43):
                         # At top-6, these buckets straddle the 256 route-slot limit.
                         assert workspace._mask_words == (8 if tokens == 42 else 0)
@@ -328,6 +378,10 @@ def _run_worker(args):
                         rank,
                         tokens,
                         eager_only=args.tile_gather,
+                        expected_outputs=(
+                            frozen[tokens][2] if tokens in frozen else None
+                        ),
+                        changed_inputs=frozen[tokens][1] if tokens in frozen else None,
                     )
                 record.update(tokens=tokens, rank=rank)
                 path = args.output / f"t{tokens}-rank{rank}.json"
