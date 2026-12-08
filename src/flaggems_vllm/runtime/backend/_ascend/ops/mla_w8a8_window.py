@@ -23,6 +23,11 @@ import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE, stage_sync
 
+# CommonIR tile.Pipe IDs for the Cube and its two memory-transfer engines.
+TILE_PIPE_M = tl.constexpr(0)
+TILE_PIPE_MTE1 = tl.constexpr(2)
+TILE_PIPE_MTE2 = tl.constexpr(3)
+
 REQUIRED_WINDOW_CUSTOM_OPS = (
     "data_copy_gm2l1_nd2nz",
     "load_data_l12l0a",
@@ -31,15 +36,16 @@ REQUIRED_WINDOW_CUSTOM_OPS = (
     "mmad_s8",
     "mmad_bf16",
     "fixpipe_l0c2gm",
-    "set_flag",
-    "wait_flag",
-    "pipe_barrier",
 )
 
 CUSTOM_OPS_SPEC = importlib.util.find_spec(
     "triton.experimental.tle.language.dsa.ascend.custom_ops"
 )
-if CUSTOM_OPS_SPEC is not None:
+if (
+    CUSTOM_OPS_SPEC is not None
+    and hasattr(tle.dsa, "tile_set_flag")
+    and hasattr(tle.dsa, "tile_wait_flag")
+):
     from triton.experimental.tle.language.dsa.ascend import (
         custom_ops as ascend_custom_ops,
     )
@@ -49,10 +55,6 @@ if CUSTOM_OPS_SPEC is not None:
     )
     if HAS_PAGED_INT8_OPS:
         from triton.experimental.tle.language.dsa.ascend.custom_ops import (
-            HARD_EVENT_M_MTE1,
-            HARD_EVENT_MTE1_M,
-            HARD_EVENT_MTE1_MTE2,
-            HARD_EVENT_MTE2_MTE1,
             QUANT_MODE_DEQF16,
             QUANT_MODE_NO_QUANT,
         )
@@ -279,7 +281,7 @@ def _cube_qk_rope_window(
     if not K_PRELOADED:
         _cube_copy_k_chunk(K, Table, k_l1, tab_base, group, pages, 0)
     _cube_copy_kr_chunk(KR, Table, kr_l1, tab_base, group, pages, 0)
-    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, 0)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
 
     q_l1_r = tle.dsa.to_tensor(q_l1, writable=False)
     qr_l1_r = tle.dsa.to_tensor(qr_l1, writable=False)
@@ -289,13 +291,13 @@ def _cube_qk_rope_window(
             if not K_PRELOADED:
                 _cube_copy_k_chunk(K, Table, k_l1, tab_base, group, pages, ch + 1)
             _cube_copy_kr_chunk(KR, Table, kr_l1, tab_base, group, pages, ch + 1)
-            tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, (ch + 1) & 1)
+            tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, (ch + 1) & 1)
 
         if K_PRELOADED:
             # Wait only for preloaded K[ch] (events 3..5); KR[ch] overlaps INT8 QK.
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE2_MTE1, 3 + ch)
+            tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 3 + ch)
         else:
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE2_MTE1, ch & 1)
+            tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, ch & 1)
 
         k_l1_r = tle.dsa.to_tensor(k_l1, writable=False)
 
@@ -305,7 +307,7 @@ def _cube_qk_rope_window(
             l0_bank = step & 1
             l0_off = l0_bank * 32768
             if step >= 2:
-                tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, l0_bank)
+                tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, (ch * 3 + part) & 1)
 
             for m_blk in tl.static_range(0, M_FRACTS):
                 tle_raw.call(
@@ -334,8 +336,8 @@ def _cube_qk_rope_window(
                 0,
             )
 
-            tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_M, l0_bank)
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_M, l0_bank)
+            tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (ch * 3 + part) & 1)
+            tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (ch * 3 + part) & 1)
 
             if DB_L0C:
                 if (ch & 1) == 0:
@@ -369,7 +371,7 @@ def _cube_qk_rope_window(
                     tle.dsa.to_buffer(c_t, bind_buffer=c_l0_1)
             else:
                 tle.dsa.to_buffer(c_t, bind_buffer=c_l0)
-            tle_raw.call("ascend_set_flag", HARD_EVENT_M_MTE1, l0_bank)
+            tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, (ch * 3 + part) & 1)
 
         if DB_L0C:
             c_fix = (
@@ -419,13 +421,13 @@ def _cube_qk_rope_window(
 
         # BF16 RoPE: [M, 64] @ [128, 64]^T -> [M, 128] fp32 (single K=64 step).
         if K_PRELOADED:
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE2_MTE1, ch & 1)
+            tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, ch & 1)
         kr_l1_r = tle.dsa.to_tensor(kr_l1, writable=False)
 
         r_step = ch * 3 + 2
         r_bank = r_step & 1
         r_off = r_bank * 32768
-        tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, r_bank)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, (ch * 3 + 2) & 1)
 
         for m_blk in tl.static_range(0, M_FRACTS):
             tle_raw.call(
@@ -456,10 +458,10 @@ def _cube_qk_rope_window(
         if not K_PRELOADED:
             if REFILL_NEXT_K:
                 _cube_copy_k_chunk(K, Table, next_k_l1, tab_base, group + 1, pages, ch)
-                tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, 3 + ch)
+                tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 3 + ch)
 
-        tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_M, r_bank)
-        tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_M, r_bank)
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (ch * 3 + 2) & 1)
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (ch * 3 + 2) & 1)
 
         if DB_L0C:
             if (ch & 1) == 0:
@@ -493,7 +495,7 @@ def _cube_qk_rope_window(
                 tle.dsa.to_buffer(r_t, bind_buffer=r_l0_1)
         else:
             tle.dsa.to_buffer(r_t, bind_buffer=r_l0)
-        tle_raw.call("ascend_set_flag", HARD_EVENT_M_MTE1, r_bank)
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, (ch * 3 + 2) & 1)
 
         if DB_L0C:
             r_fix = (
@@ -540,10 +542,10 @@ def _cube_qk_rope_window(
                 False,
             )
 
-    tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, 0)
-    tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, 1)
-    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_MTE2, 0)
-    tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_MTE2, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
 
 
 @triton.jit
@@ -601,8 +603,8 @@ def _cube_pv_single(
             out=tle.dsa.to_tensor(p_l1, writable=True),
         )
         tle.dsa.to_buffer(p_t, bind_buffer=p_l1)
-    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, 0)
-    tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE2_MTE1, 0)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
 
     p_l1_r = tle.dsa.to_tensor(p_l1, writable=False)
     v_l1_r = tle.dsa.to_tensor(v_l1, writable=False)
@@ -615,7 +617,7 @@ def _cube_pv_single(
             l0_bank = step_idx & 1
             l0_off = l0_bank * 32768
             if step_idx >= 2:
-                tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, l0_bank)
+                tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, (nt * 3 + kt) & 1)
 
             for m_blk in tl.static_range(0, M_FRACTS):
                 tle_raw.call(
@@ -645,15 +647,15 @@ def _cube_pv_single(
 
             if nt == PV_NT - 1:
                 if DO_REFILL_K:
-                    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_MTE2, 3 + kt)
-                    tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_MTE2, 3 + kt)
+                    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3 + kt)
+                    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3 + kt)
                     _cube_copy_k_chunk(
                         K, Table, v_l1, tab_base, refill_group, pages, kt
                     )
-                    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE2_MTE1, 3 + kt)
+                    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 3 + kt)
 
-            tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_M, l0_bank)
-            tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_M, l0_bank)
+            tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (nt * 3 + kt) & 1)
+            tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (nt * 3 + kt) & 1)
 
             if c_bank == 0:
                 c_t = tle.dsa.to_tensor(c_l0_0, writable=True)
@@ -681,7 +683,7 @@ def _cube_pv_single(
                 tle.dsa.to_buffer(c_t, bind_buffer=c_l0_0)
             else:
                 tle.dsa.to_buffer(c_t, bind_buffer=c_l0_1)
-            tle_raw.call("ascend_set_flag", HARD_EVENT_M_MTE1, l0_bank)
+            tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, (nt * 3 + kt) & 1)
 
         if c_bank == 0:
             c_fix_t = tle.dsa.to_tensor(c_l0_0, writable=False)
@@ -705,10 +707,10 @@ def _cube_pv_single(
             False,
         )
 
-    tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, 0)
-    tle_raw.call("ascend_wait_flag", HARD_EVENT_M_MTE1, 1)
-    tle_raw.call("ascend_set_flag", HARD_EVENT_MTE1_MTE2, 0)
-    tle_raw.call("ascend_wait_flag", HARD_EVENT_MTE1_MTE2, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
+    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
 
 
 @triton.jit
