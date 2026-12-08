@@ -28,9 +28,9 @@ from triton.runtime.driver import driver
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
 from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8 import LAUNCH_OPTIONS
 from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_window import (
+    CUSTOM_OPS_SPEC,
     DEQ_BITS_FP16,
     DEQ_INV_SCALE_FP16,
-    CUSTOM_OPS_SPEC,
     TILE_PIPE_MTE1,
     TILE_PIPE_MTE2,
     _quantize_s8_rint,

@@ -41,9 +41,8 @@ REQUIRED_WINDOW_CUSTOM_OPS = (
 CUSTOM_OPS_SPEC = importlib.util.find_spec(
     "triton.experimental.tle.language.dsa.ascend.custom_ops"
 )
-if (
-    CUSTOM_OPS_SPEC is not None
-    and {"tile_set_flag", "tile_wait_flag"}.issubset(vars(tle.dsa))
+if CUSTOM_OPS_SPEC is not None and {"tile_set_flag", "tile_wait_flag"}.issubset(
+    vars(tle.dsa)
 ):
     from triton.experimental.tle.language.dsa.ascend import (
         custom_ops as ascend_custom_ops,
