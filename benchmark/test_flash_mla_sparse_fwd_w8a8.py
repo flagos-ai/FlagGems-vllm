@@ -253,15 +253,6 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             yield inputs, packed, shape
 
     def set_shapes(self, shape_file_path):
-        if METAX_INT8_MLA and (
-            shape_file_path is None
-            or Path(shape_file_path).resolve()
-            == Path(self.DEFAULT_SHAPE_FILES).resolve()
-        ):
-            shape_file_path = (
-                Path(__file__).resolve().parents[1]
-                / "src/flaggems_vllm/runtime/backend/_metax/core_shapes.yaml"
-            )
         if MTHREADS_FP8_MLA and Path(shape_file_path).resolve() == Path(
             self.DEFAULT_SHAPE_FILES
         ):

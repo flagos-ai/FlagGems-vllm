@@ -66,8 +66,8 @@ class SparseMLATensors:
 
 
 @functools.lru_cache(maxsize=None)
-def is_metax_c550(device_index: int) -> bool:
-    return "C550" in torch.cuda.get_device_name(device_index)
+def is_supported_metax_device(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index) == (8, 0)
 
 
 def device_index_of(tensor: torch.Tensor) -> int:
@@ -141,11 +141,15 @@ class FlashMLAInt8PreparedHandle:
         scale: float,
         *,
         uses_raw_indices: bool = False,
+        cache_tokens: Optional[int] = None,
         fp32_output: bool = False,
         allocate_split_workspace: bool = True,
     ):
         self.tensors = tensors
         self.uses_raw_indices = uses_raw_indices
+        self.cache_tokens = (
+            tensors.kv_nope.shape[0] * 64 if cache_tokens is None else cache_tokens
+        )
         query = tensors.query_nope
         rope = tensors.query_rope
         self.batch, self.queries, self.heads, _ = query.shape
@@ -290,15 +294,26 @@ def merge_int8_probabilities(
     tl.store(PS + rows, output_scale, rows < ROWS)
     if tl.program_id(0) == 0:
         if ADAPTIVE or SORT_BATCHES:
-            batches = tl.arange(0, LENGTH_BLOCK)
-            lengths = tl.load(Lengths + batches * LS, batches < B, 0)
-            maximum_length = tl.max(lengths, 0)
-            minimum_length = tl.min(tl.where(batches < B, lengths, 2147483647), 0)
+            maximum_length = tl.full((), -2147483648, tl.int32)
+            minimum_length = tl.full((), 2147483647, tl.int32)
+            for base in range(0, B, LENGTH_BLOCK):
+                batches = base + tl.arange(0, LENGTH_BLOCK)
+                valid = batches < B
+                lengths = tl.load(Lengths + batches * LS, valid, 0)
+                maximum_length = tl.maximum(
+                    maximum_length, tl.max(tl.where(valid, lengths, -2147483648), 0)
+                )
+                minimum_length = tl.minimum(
+                    minimum_length, tl.min(tl.where(valid, lengths, 2147483647), 0)
+                )
         if ADAPTIVE:
             tl.store(SplitFlag, maximum_length != minimum_length)
         else:
             tl.store(SplitFlag, 0)
         if SORT_BATCHES:
+            tl.static_assert(B <= LENGTH_BLOCK)
+            batches = tl.arange(0, LENGTH_BLOCK)
+            lengths = tl.load(Lengths + batches * LS, batches < B, 0)
             if maximum_length != minimum_length:
                 keys = tl.where(batches < B, lengths * LENGTH_BLOCK + batches, -1)
                 ordered = tl.sort(keys, descending=True) % LENGTH_BLOCK
@@ -419,7 +434,7 @@ def build_scale_spec(handle):
     if handle.uses_raw_indices:
         index_spec += (
             ("SPARSE_RAW", 1),
-            ("CACHE_TOKENS", handle.tensors.kv_nope.shape[0] * 64),
+            ("CACHE_TOKENS", handle.cache_tokens),
         )
     return index_spec + (
         ("NO_ROPE", int(handle.tensors.query_rope.shape[-1] == 0)),
@@ -704,7 +719,7 @@ class SmallKernel:
                 handle.tensors.query_rope.shape[-1] == 0
                 or "SelectedScales" in handle.kernel_arguments
             )
-            and is_metax_c550(device_index_of(handle.tensors.query_nope))
+            and is_supported_metax_device(device_index_of(handle.tensors.query_nope))
             else small_native
         )
         if (
@@ -766,7 +781,7 @@ class ValuesKernel:
         if handle.uses_raw_indices:
             spec += (
                 ("SPARSE_RAW", 1),
-                ("CACHE_TOKENS", handle.tensors.kv_nope.shape[0] * 64),
+                ("CACHE_TOKENS", handle.cache_tokens),
             )
         self.bitcode = compile_stage_bitcode("values", dims, spec)
 
@@ -792,6 +807,7 @@ class NativeSmallHandle(FlashMLAInt8PreparedHandle):
         scale: float,
         *,
         uses_raw_indices: bool = False,
+        cache_tokens: Optional[int] = None,
         fp32_output: bool = False,
     ):
         capacity = tensors.page_table.shape[1] * 64
@@ -809,6 +825,7 @@ class NativeSmallHandle(FlashMLAInt8PreparedHandle):
             splits,
             scale,
             uses_raw_indices=uses_raw_indices,
+            cache_tokens=cache_tokens,
             fp32_output=fp32_output,
         )
         self.head_tile = self.queries * self.heads
@@ -830,6 +847,7 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
         scale: float,
         *,
         uses_raw_indices: bool = False,
+        cache_tokens: Optional[int] = None,
         fp32_output: bool = False,
     ):
         super().__init__(
@@ -837,6 +855,7 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
             1,
             scale,
             uses_raw_indices=uses_raw_indices,
+            cache_tokens=cache_tokens,
             fp32_output=fp32_output,
             allocate_split_workspace=False,
         )
@@ -919,7 +938,7 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
                 self.split_flag,
                 tensors.lengths.stride(0),
                 self.batch,
-                triton.next_power_of_2(self.batch),
+                min(256, triton.next_power_of_2(self.batch)),
                 self.heads,
                 self.queries,
                 rows,
@@ -969,7 +988,7 @@ def c550_small_route(rows, heads, capacity, rope, raw_indices):
         route = "even_splits"
     else:
         return None
-    return route if is_metax_c550(device_index_of(rope)) else None
+    return route if is_supported_metax_device(device_index_of(rope)) else None
 
 
 @libentry()
@@ -1062,14 +1081,21 @@ class SparseMLAInt8PreparedHandle:
     """Reuse workspace; calls must be serialized on one stream. Indices may change."""
 
     def __init__(
-        self, tensors: tuple[torch.Tensor, ...], lengths, sink, out, scale, single_split
+        self,
+        tensors: tuple[torch.Tensor, ...],
+        lengths,
+        sink,
+        out,
+        scale,
+        single_split,
+        tokens,
     ):
         q, qr, kv, kr, qs, ks, indices = tensors
         self.batch, self.queries, self.heads, _ = q.shape
         self.indices, self.lengths, self.sink = indices, lengths, sink
         self.capacity = max(64, triton.cdiv(indices.shape[-1], 64) * 64)
         rows = self.batch * self.queries
-        self.tokens = kv.shape[0] * 64
+        self.tokens = tokens
         self.uses_raw_indices = (
             indices.shape[-1] > 0
             and indices.shape[-1] % 64 == 0
@@ -1111,6 +1137,7 @@ class SparseMLAInt8PreparedHandle:
                     native_tensors,
                     scale,
                     uses_raw_indices=self.uses_raw_indices,
+                    cache_tokens=self.tokens,
                     fp32_output=sink is not None,
                 )
             elif rows <= 32 or single_split:
@@ -1172,6 +1199,7 @@ class SparseMLAInt8PreparedHandle:
                     splits,
                     scale,
                     uses_raw_indices=self.uses_raw_indices,
+                    cache_tokens=self.tokens,
                     fp32_output=sink is not None,
                 )
                 self.native.head_tile = tile
@@ -1201,6 +1229,7 @@ class SparseMLAInt8PreparedHandle:
                     native_tensors,
                     scale,
                     uses_raw_indices=self.uses_raw_indices,
+                    cache_tokens=self.tokens,
                     fp32_output=sink is not None,
                 )
             if out is not None:
@@ -1281,15 +1310,16 @@ def prepare_flash_mla_sparse_fwd_w8a8(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
     k_nope: torch.Tensor,
-    k_rope: torch.Tensor,
+    k_rope: Optional[torch.Tensor],
     q_scale: torch.Tensor,
-    k_scale: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
     indices: torch.Tensor,
     *,
     softmax_scale: Optional[float] = None,
     topk_length: Optional[torch.Tensor] = None,
     attn_sink: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    cache_tokens: Optional[int] = None,
 ) -> tuple[SparseMLAInt8PreparedHandle, tuple[torch.Tensor, torch.Tensor]]:
     """Sparse INT8 MLA over physical page64 cache indices.
 
@@ -1297,6 +1327,10 @@ def prepare_flash_mla_sparse_fwd_w8a8(
     Negative/out-of-range indices are ignored; duplicates remain independent.
     Scales must be finite and positive. LSE excludes the optional attention sink.
     """
+    if k_rope is None or k_scale is None:
+        raise ValueError(
+            "INT8 sparse FlashMLA requires explicit k_cache_rope and k_scale"
+        )
     if q_nope.ndim != 4 or q_nope.shape[1] not in (1, 2) or q_nope.shape[-1] != 512:
         raise NotImplementedError("requires Q [batch, 1 or 2, heads, 512]")
     batch, queries, heads, _ = q_nope.shape
@@ -1381,15 +1415,31 @@ def prepare_flash_mla_sparse_fwd_w8a8(
     )
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("softmax_scale must be finite and positive")
-    if not is_metax_c550(device_index_of(q_nope)):
-        raise NotImplementedError("native sparse INT8 MLA requires MetaX C550")
+    if not is_supported_metax_device(device_index_of(q_nope)):
+        raise NotImplementedError(
+            "native sparse INT8 MLA requires MetaX compute capability 8.0"
+        )
+    max_tokens = k_nope.shape[0] * 64
+    if cache_tokens is None:
+        tokens = max_tokens
+    else:
+        if (
+            isinstance(cache_tokens, bool)
+            or not isinstance(cache_tokens, int)
+            or cache_tokens < 0
+            or cache_tokens > max_tokens
+        ):
+            raise ValueError(
+                f"cache_tokens must be an integer in [0, {max_tokens}], got {cache_tokens!r}"
+            )
+        tokens = cache_tokens
     rows = batch * queries
     capacity = max(64, triton.cdiv(indices.shape[-1], 64) * 64)
     uses_raw_indices = (
         indices.shape[-1] > 0
         and indices.shape[-1] % 64 == 0
         and topk_length is None
-        and k_nope.shape[0] > 0
+        and tokens > 0
     )
     output_bytes = (
         (6 if out is None else 4)
@@ -1445,7 +1495,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
             "native sparse workspace exceeds its indexing or 8 GiB budget"
         )
     handle = SparseMLAInt8PreparedHandle(
-        tensors, topk_length, attn_sink, out, scale, single_split
+        tensors, topk_length, attn_sink, out, scale, single_split, tokens
     )
     return handle, handle()
 
@@ -1454,15 +1504,17 @@ def flash_mla_sparse_fwd_w8a8(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
     k_cache_lora: torch.Tensor,
-    k_cache_rope: torch.Tensor,
+    k_cache_rope: Optional[torch.Tensor],
     q_scale: torch.Tensor,
-    k_scale: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
     indices: torch.Tensor,
     softmax_scale: Optional[float] = None,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    *,
+    cache_tokens: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sparse MLA on MetaX C550 with signed INT8 NoPE and FP16/BF16 RoPE."""
+    """Sparse MLA on MetaX with signed INT8 NoPE and FP16/BF16 RoPE."""
     _, output = prepare_flash_mla_sparse_fwd_w8a8(
         q_nope,
         q_rope,
@@ -1474,5 +1526,6 @@ def flash_mla_sparse_fwd_w8a8(
         softmax_scale=softmax_scale,
         topk_length=topk_length,
         attn_sink=attn_sink,
+        cache_tokens=cache_tokens,
     )
     return output

@@ -599,6 +599,12 @@ def test_v32_unaligned_rows(unaligned, qk_dim):
         (16, 64, 512, 1024, 1, 640, 512, False, False, 12),
         (64, 64, 512, 1024, 1, 640, 512, False, False, 13),
         (4, 64, 512, 9216, 1, 8320, 512, False, False, 14),
+        # Exercises model1_pack_rows + packed V32 + model1_repair(PACKED=True).
+        (128, 64, 512, 1024, 1, 640, 512, False, False, 15),
+        # Exercises model1_fp8 with splits > 8 and 128 heads.
+        (4, 128, 512, 9216, 1, 8320, 512, False, False, 16),
+        # Exercises model1_fp8 single-split path (batch > 64, batch*topk < 8*tokens).
+        (72, 64, 512, 16384, 1, 640, 512, False, False, 17),
     ],
 )
 def test_flash_mla_sparse_native_v4(shape):
@@ -607,6 +613,47 @@ def test_flash_mla_sparse_native_v4(shape):
     baseline, packed = native_v4_inputs(inputs)
     reference, _, reference_lse = flashmla_reference().flash_mla_sparse_fwd(*baseline)
     output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+    for columns in (slice(None), slice(NOPE, None)):
+        assert_sparse_fixture_close(
+            output[:, 0, :, columns],
+            lse[:, :, 0],
+            reference[..., columns],
+            reference_lse,
+        )
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(
+    not HAS_CUDA_FP8_MLA, reason="FP8 MLA requires NVIDIA Hopper and TLE"
+)
+@pytest.mark.parametrize(
+    "batch,skv,topk",
+    [
+        # Exercises model1_fp8 repair with partial last page and large logits.
+        (72, 16350, 640),
+        # Exercises model1_pack_rows repair with skewed RoPE and wide scales.
+        (128, 1024, 640),
+    ],
+    ids=["model1_fp8_repair", "model1_pack_repair"],
+)
+def test_flash_mla_sparse_native_v4_repair_and_sentinel(batch, skv, topk):
+    inputs = make_sparse_inputs((batch, 64, 512, skv, 1, topk, 512, False, False, 23))
+    q, kv, indices, _, dv, sink, length = inputs
+    # Amplify query scale on selected rows to trigger QK_RECOMPUTE_THRESHOLD repair.
+    q[1].mul_(16.0)
+    # Force unselected sentinel token 0 out of all index rows and poison its E8M0 bytes with 0xFF.
+    indices.clamp_(min=1)
+    indices[0].fill_(-1)
+    indices[1, :, ::4] = -1
+    baseline, packed = native_v4_inputs((q, kv, indices, 1.0, dv, sink, length))
+    packed_cache = packed[2].clone()
+    page_bytes = packed_cache.view(packed_cache.shape[0], -1)
+    page_bytes[0, 36864 : 36864 + 8].fill_(0xFF)
+    packed_poisoned = (*packed[:2], packed_cache, *packed[3:])
+    reference, _, reference_lse = flashmla_reference().flash_mla_sparse_fwd(*baseline)
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        *packed_poisoned, cache_tokens=skv
+    )
     for columns in (slice(None), slice(NOPE, None)):
         assert_sparse_fixture_close(
             output[:, 0, :, columns],
@@ -820,6 +867,65 @@ def test_sparse_int8_v32_vslice256():
     assert lse.shape == (rows, 64, 1)
     sample_rows = [0, 1, 2, 511, 512, rows - 2, rows - 1]
     assert_sparse_int8_reference(packed, skv, output, lse, row_indices=sample_rows)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not HYGON_INT8_MLA, reason="Sparse INT8 MLA is not registered")
+def test_sparse_int8_hygon_cache_tokens_and_inf_sink():
+    skv = 100
+    inputs = make_sparse_inputs(
+        (4, 64, 576, skv, 1, 128, 512, True, False, 19), dtype=torch.bfloat16
+    )
+    packed = pack_hygon_fixture(*inputs)
+    q_nope, q_rope, k_lora, k_rope, q_scale, k_scale, idx, sm, sink, length = packed
+    # Place out-of-range physical IDs inside the padded tail of page 1 (100..127).
+    idx_tail = idx.clone()
+    idx_tail[1, 0, ::4] = 105
+    sink_inf = sink.clone()
+    sink_inf[0] = float("inf")
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        q_nope,
+        q_rope,
+        k_lora,
+        k_rope,
+        q_scale,
+        k_scale,
+        idx_tail,
+        sm,
+        sink_inf,
+        length,
+        cache_tokens=skv,
+    )
+    assert torch.isfinite(output).all()
+    assert torch.all(output[:, :, 0, :] == 0)
+    # Compare non-infinite sink heads against reference with valid masked indices.
+    idx_valid = torch.where(idx_tail < skv, idx_tail, -1)
+    ref_packed = (
+        q_nope,
+        q_rope,
+        k_lora,
+        k_rope,
+        q_scale,
+        k_scale,
+        idx_valid,
+        sm,
+        sink,
+        length,
+    )
+    out_finite, lse_finite = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        q_nope,
+        q_rope,
+        k_lora,
+        k_rope,
+        q_scale,
+        k_scale,
+        idx_tail,
+        sm,
+        sink,
+        length,
+        cache_tokens=skv,
+    )
+    assert_sparse_int8_reference(ref_packed, skv, out_finite, lse_finite)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
@@ -1224,3 +1330,43 @@ def test_sparse_compact_large_topk():
     assert_accuracy(
         actual, reference(inputs, softmax_scale=576**-0.5, topk_length=lengths)
     )
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+@pytest.mark.parametrize(
+    "batch,heads,topk,rope_dim",
+    [
+        # Exercises HEADS=16 + RoPE (FMLA_SEPARATE_ROPE_STATS) and mla_int8_small.
+        (4, 16, 128, 64),
+        # Exercises mla_int8_scores with raw indices and poisoned unselected k_scale[0].
+        (33, 64, 128, 64),
+    ],
+)
+def test_sparse_int8_metax_sentinel_nan_and_cache_tokens(batch, heads, topk, rope_dim):
+    skv = 100
+    inputs = make_int8_inputs(batch, 1, heads, topk, pages=2, rope_dim=rope_dim)
+    q, qr, kv, kr, qs, ks, indices = inputs
+    # Keep token 0 unselected everywhere, inject invalid & >= cache_tokens IDs,
+    # and poison k_scale[0] = NaN to catch any unmasked 0.0f * NaN product.
+    indices.remainder_(skv - 1).add_(1)
+    indices[0].fill_(-1)
+    indices[1, :, ::4] = -1
+    indices[2, :, ::4] = skv + 5
+    ks_poisoned = ks.clone()
+    ks_poisoned.flatten()[0] = float("nan")
+    actual = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        q,
+        qr,
+        kv,
+        kr,
+        qs,
+        ks_poisoned,
+        indices,
+        softmax_scale=576**-0.5,
+        cache_tokens=skv,
+    )
+    assert torch.isfinite(actual[0]).all()
+    clean_indices = torch.where((indices >= 0) & (indices < skv), indices, -1)
+    ref_inputs = (q, qr, kv, kr, qs, ks, clean_indices)
+    assert_accuracy(actual, reference(ref_inputs, softmax_scale=576**-0.5))

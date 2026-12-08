@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime import torch_device_fn
+
 V32_ORDER_MIN_TOKENS = 65536
 V32_ROW_CHUNK = 512
 CTAS_PER_CU_TARGET = 4
@@ -225,7 +227,11 @@ def sparse_int8_attention(
         inv = 1.0 / tl.where(denominator > 0, denominator, 1.0)
         if HasSink:
             sink = tl.load(Sink + heads)
-            inv *= tl.where(denominator > 0, 1.0 / (1.0 + tl.exp(sink - logsum)), 0.0)
+            inv *= tl.where(
+                (denominator > 0) & (sink != float("inf")),
+                1.0 / (1.0 + tl.exp(sink - logsum)),
+                0.0,
+            )
         if HeadMajor:
             ptr = Output + query_row[:, None] * 512 + vd[None, :]
             inv = inv[:, None]
@@ -282,7 +288,11 @@ def merge_sparse_int8_attention(
     inv = 1.0 / tl.where(denominator > 0, denominator, 1.0)
     if HasSink:
         sink = tl.load(Sink + head)
-        inv *= tl.where(denominator > 0, 1.0 / (1.0 + tl.exp(sink - logsum)), 0.0)
+        inv *= tl.where(
+            (denominator > 0) & (sink != float("inf")),
+            1.0 / (1.0 + tl.exp(sink - logsum)),
+            0.0,
+        )
     partial = tl.load(
         Partial + partial_row[:, None] * 512 + channels[None, :],
         splits[:, None] < Splits,
@@ -446,7 +456,11 @@ def v32_normalize_tile_stats(
     inverse = 1.0 / tl.where(denominator > 0.0, denominator, 1.0)
     if HasSink:
         sink = tl.load(Sink + heads)
-        inverse *= tl.where(denominator > 0.0, 1.0 / (1.0 + tl.exp(sink - lse)), 0.0)
+        inverse *= tl.where(
+            (denominator > 0.0) & (sink != float("inf")),
+            1.0 / (1.0 + tl.exp(sink - lse)),
+            0.0,
+        )
     # Reuse the quantum slots for factors shared by all value blocks.
     tl.store(TileStats + stats_offsets + 2 * H, quantum * retain * inverse[None, :])
     tl.store(LSE + (row_i64 // SQ * H + heads) * SQ + row_i64 % SQ, lse)
@@ -516,100 +530,98 @@ def prepare_v32_prefill(
     output,
     lse,
     scale,
+    tokens,
 ):
     batch, sq, heads, _ = q_nope.shape
     rows = batch * sq
     topk = indices.shape[-1]
-    tokens = k_cache_lora.shape[0] * 64
+    device = q_nope.device
     # Wider value tiles reduce repeated weight reads for larger KV caches.
     bv = 256 if tokens > 16384 else 128
     pv_warps = 8 if bv == 256 else 4
     # Process row chunks so the P14 workspace does not grow with the batch.
     chunk = min(rows, V32_ROW_CHUNK)
     tiles = topk // 128
-    weights = torch.empty((chunk, heads, topk), device=q_nope.device, dtype=torch.int16)
-    stats = torch.empty(
-        (chunk, tiles, 3, heads), device=q_nope.device, dtype=torch.float32
-    )
+    weights = torch.empty((chunk, heads, topk), device=device, dtype=torch.int16)
+    stats = torch.empty((chunk, tiles, 3, heads), device=device, dtype=torch.float32)
     order = None
     if heads == 64 and tokens >= V32_ORDER_MIN_TOKENS:
         chunks = triton.cdiv(rows, chunk)
         order_block = triton.next_power_of_2(chunk * tiles)
         # Reserve bits for the task ID and leave the largest key for padding.
         key_shift = max(0, (tokens - 1).bit_length() + order_block.bit_length() - 32)
-        order = torch.empty(
-            (chunks, order_block), device=indices.device, dtype=torch.int32
-        )
+        order = torch.empty((chunks, order_block), device=device, dtype=torch.int32)
 
     def run():
-        if order is not None:
-            v32_order_qk_tiles[(chunks,)](
-                indices,
-                order,
-                rows,
-                tokens,
-                chunk,
-                tiles,
-                order_block,
-                key_shift,
-                num_warps=8,
-            )
-        for i, base in enumerate(range(0, rows, chunk)):
-            count = min(chunk, rows - base)
-            qk_grid = (
-                (count * tiles, 1, 1)
-                if order is not None
-                else (tiles, heads // 64, count)
-            )
-            v32_prefill_weights[qk_grid](
-                q_nope,
-                q_rope,
-                k_cache_lora,
-                k_cache_rope,
-                q_scale,
-                k_scale,
-                indices,
-                topk_length,
-                weights,
-                stats,
-                order[i] if order is not None else None,
-                base,
-                heads,
-                topk,
-                tokens,
-                scale,
-                topk_length is not None,
-                num_warps=4,
-                num_stages=1,
-                kpack=2,
-            )
-            v32_normalize_tile_stats[(heads // 32, count)](
-                stats,
-                attn_sink,
-                lse,
-                base,
-                heads,
-                topk,
-                sq,
-                attn_sink is not None,
-                num_warps=4,
-            )
-            v32_prefill_values[(512 // bv, heads // 64, count)](
-                k_cache_lora,
-                indices,
-                topk_length,
-                weights,
-                stats,
-                output,
-                base,
-                heads,
-                topk,
-                tokens,
-                topk_length is not None,
-                bv,
-                num_warps=pv_warps,
-                num_stages=1,
-            )
+        with torch_device_fn.device(device):
+            if order is not None:
+                v32_order_qk_tiles[(chunks,)](
+                    indices,
+                    order,
+                    rows,
+                    tokens,
+                    chunk,
+                    tiles,
+                    order_block,
+                    key_shift,
+                    num_warps=8,
+                )
+            for i, base in enumerate(range(0, rows, chunk)):
+                count = min(chunk, rows - base)
+                qk_grid = (
+                    (count * tiles, 1, 1)
+                    if order is not None
+                    else (tiles, heads // 64, count)
+                )
+                v32_prefill_weights[qk_grid](
+                    q_nope,
+                    q_rope,
+                    k_cache_lora,
+                    k_cache_rope,
+                    q_scale,
+                    k_scale,
+                    indices,
+                    topk_length,
+                    weights,
+                    stats,
+                    order[i] if order is not None else None,
+                    base,
+                    heads,
+                    topk,
+                    tokens,
+                    scale,
+                    topk_length is not None,
+                    num_warps=4,
+                    num_stages=1,
+                    kpack=2,
+                )
+                v32_normalize_tile_stats[(heads // 32, count)](
+                    stats,
+                    attn_sink,
+                    lse,
+                    base,
+                    heads,
+                    topk,
+                    sq,
+                    attn_sink is not None,
+                    num_warps=4,
+                )
+                v32_prefill_values[(512 // bv, heads // 64, count)](
+                    k_cache_lora,
+                    indices,
+                    topk_length,
+                    weights,
+                    stats,
+                    output,
+                    base,
+                    heads,
+                    topk,
+                    tokens,
+                    topk_length is not None,
+                    bv,
+                    num_warps=pv_warps,
+                    num_stages=1,
+                )
         return output, lse
 
     return run
@@ -619,14 +631,19 @@ def validate_sparse_int8_inputs(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
     k_cache_lora: torch.Tensor,
-    k_cache_rope: torch.Tensor,
+    k_cache_rope: Optional[torch.Tensor],
     q_scale: torch.Tensor,
-    k_scale: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
     indices: torch.Tensor,
     softmax_scale: Optional[float],
     attn_sink: Optional[torch.Tensor],
     topk_length: Optional[torch.Tensor],
-) -> tuple[int, int, int, int, int, int, float]:
+    cache_tokens: Optional[int] = None,
+) -> tuple[int, int, int, int, int, int, float, int]:
+    if k_cache_rope is None or k_scale is None:
+        raise ValueError(
+            "INT8 sparse FlashMLA requires explicit k_cache_rope and k_scale"
+        )
     if q_nope.ndim != 4 or k_cache_lora.ndim != 3 or indices.ndim != 3:
         raise ValueError("Expected rank-four Q, rank-three KV and rank-three indices")
     batch, sq, heads, content_dim = q_nope.shape
@@ -667,6 +684,8 @@ def validate_sparse_int8_inputs(
     ):
         raise ValueError("Expected FP32 attn_sink [H]")
     device = q_nope.device
+    if device.type != "cuda":
+        raise ValueError("All inputs must be on a CUDA/HCU device")
     for tensor in (
         q_nope,
         q_rope,
@@ -687,22 +706,38 @@ def validate_sparse_int8_inputs(
     scale = (512 + rope) ** -0.5 if softmax_scale is None else float(softmax_scale)
     if not math.isfinite(scale) or scale <= 0.0:
         raise ValueError("softmax_scale must be positive and finite")
-    return batch, sq, heads, pages, topk, rope, scale
+    max_tokens = pages * 64
+    if cache_tokens is None:
+        tokens = max_tokens
+    else:
+        if (
+            isinstance(cache_tokens, bool)
+            or not isinstance(cache_tokens, int)
+            or cache_tokens < 0
+            or cache_tokens > max_tokens
+        ):
+            raise ValueError(
+                f"cache_tokens must be an integer in [0, {max_tokens}], got {cache_tokens!r}"
+            )
+        tokens = cache_tokens
+    return batch, sq, heads, pages, topk, rope, scale, tokens
 
 
 def prepare_flash_mla_sparse_fwd_w8a8_int8(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
     k_cache_lora: torch.Tensor,
-    k_cache_rope: torch.Tensor,
+    k_cache_rope: Optional[torch.Tensor],
     q_scale: torch.Tensor,
-    k_scale: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
     indices: torch.Tensor,
     softmax_scale: Optional[float] = None,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    *,
+    cache_tokens: Optional[int] = None,
 ) -> Callable[[], tuple[torch.Tensor, torch.Tensor]]:
-    batch, sq, heads, pages, topk, rope, scale = validate_sparse_int8_inputs(
+    batch, sq, heads, pages, topk, rope, scale, tokens = validate_sparse_int8_inputs(
         q_nope,
         q_rope,
         k_cache_lora,
@@ -713,6 +748,7 @@ def prepare_flash_mla_sparse_fwd_w8a8_int8(
         softmax_scale,
         attn_sink,
         topk_length,
+        cache_tokens=cache_tokens,
     )
     rows = batch * sq
     device = q_nope.device
@@ -722,7 +758,7 @@ def prepare_flash_mla_sparse_fwd_w8a8_int8(
         return lambda: (output, lse)
     # With a large H64 cache, ordering the parallel QK tiles by KV location
     # also pays off for shorter batches.
-    h64_min_rows = 64 if pages * 64 >= V32_ORDER_MIN_TOKENS else 4096
+    h64_min_rows = 64 if tokens >= V32_ORDER_MIN_TOKENS else 4096
     use_staged_v32 = (heads == 128 and rows >= 32) or (
         heads == 64 and rows >= h64_min_rows
     )
@@ -740,6 +776,7 @@ def prepare_flash_mla_sparse_fwd_w8a8_int8(
             output,
             lse,
             scale,
+            tokens,
         )
 
     bh = min(heads, 32)
@@ -763,14 +800,22 @@ def prepare_flash_mla_sparse_fwd_w8a8_int8(
     else:
         bn, bk, warps = 64, 256 if head_major else 128, 4
     tiles = triton.cdiv(topk, bn)
-    device_index = torch.cuda.current_device() if device.index is None else device.index
-    occupancy = triton.cdiv(get_target_cta_count(device_index), rows * (heads // bh))
-    num_splits = min(32, triton.next_power_of_2(occupancy))
-    if small_decode and topk <= 1024:
-        # Keep at least two KV tiles in most splits to amortize scratch and merge.
-        num_splits = min(num_splits, triton.cdiv(tiles, 2))
-    split_tiles = max(1, triton.cdiv(tiles, num_splits))
-    splits = max(1, triton.cdiv(tiles, split_tiles))
+    if v_slice == 256:
+        splits = 1
+        split_tiles = max(1, tiles)
+    else:
+        device_index = (
+            torch.cuda.current_device() if device.index is None else device.index
+        )
+        occupancy = triton.cdiv(
+            get_target_cta_count(device_index), rows * (heads // bh)
+        )
+        num_splits = min(32, triton.next_power_of_2(occupancy))
+        if small_decode and topk <= 1024:
+            # Keep at least two KV tiles in most splits to amortize scratch and merge.
+            num_splits = min(num_splits, triton.cdiv(tiles, 2))
+        split_tiles = max(1, triton.cdiv(tiles, num_splits))
+        splits = max(1, triton.cdiv(tiles, split_tiles))
     partial_output = output
     stats = lse
     if splits > 1:
@@ -800,7 +845,7 @@ def prepare_flash_mla_sparse_fwd_w8a8_int8(
         sq,
         heads,
         topk,
-        pages * 64,
+        tokens,
         scale,
         rope,
         topk_length is not None,
@@ -817,22 +862,23 @@ def prepare_flash_mla_sparse_fwd_w8a8_int8(
     )
 
     def run() -> tuple[torch.Tensor, torch.Tensor]:
-        run_attention()
-        if splits > 1:
-            merge_sparse_int8_attention[(rows, heads, 2)](
-                partial_output,
-                stats,
-                attn_sink,
-                output,
-                lse,
-                sq,
-                heads,
-                splits,
-                attn_sink is not None,
-                triton.next_power_of_2(splits),
-                256,
-                num_warps=2 if small_decode else 4,
-            )
+        with torch_device_fn.device(device):
+            run_attention()
+            if splits > 1:
+                merge_sparse_int8_attention[(rows, heads, 2)](
+                    partial_output,
+                    stats,
+                    attn_sink,
+                    output,
+                    lse,
+                    sq,
+                    heads,
+                    splits,
+                    attn_sink is not None,
+                    triton.next_power_of_2(splits),
+                    256,
+                    num_warps=2 if small_decode else 4,
+                )
         return output, lse
 
     return run
@@ -842,13 +888,15 @@ def flash_mla_sparse_fwd_w8a8_int8(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
     k_cache_lora: torch.Tensor,
-    k_cache_rope: torch.Tensor,
+    k_cache_rope: Optional[torch.Tensor],
     q_scale: torch.Tensor,
-    k_scale: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
     indices: torch.Tensor,
     softmax_scale: Optional[float] = None,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    *,
+    cache_tokens: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the attention output and natural-log LSE of sparse INT8 decode.
 
@@ -873,4 +921,5 @@ def flash_mla_sparse_fwd_w8a8_int8(
         softmax_scale,
         attn_sink,
         topk_length,
+        cache_tokens=cache_tokens,
     )()

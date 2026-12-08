@@ -33,9 +33,9 @@ Workspace ownership: ``packed``, ``staged_stats``, ``weight``, ``rowfactor``,
 ``FlashMLAInt8PreparedHandle.__init__`` and bounded to 4 GiB per handle.
 """
 
-import functools
 import logging
 import math
+import threading
 from collections import OrderedDict
 from typing import Optional, Sequence
 
@@ -45,7 +45,7 @@ import triton
 from flaggems_vllm.ops.flash_mla import _get_num_sms
 from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import validate_dense_outputs
 from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.runtime.backend._hygon.flash_mla_dense_int8_kernels import (
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_dense_int8_kernels import (
     HAS_TLE,
     TLE_DISABLED_REASON,
     _staged_int8_mla_normalize,
@@ -62,21 +62,6 @@ from flaggems_vllm.runtime.backend._hygon.flash_mla_dense_int8_kernels import (
 from flaggems_vllm.utils.shape_utils import can_use_int32_index
 
 logger = logging.getLogger(__name__)
-
-
-@functools.lru_cache(maxsize=None)
-def _native_pv_arch(device_index: int) -> bool:
-    """Whether the device reports the arch the native PV layout was tuned for."""
-    properties = torch.cuda.get_device_properties(device_index)
-    try:
-        arch = properties.gcnArchName
-    except AttributeError:
-        return False
-    return str(arch).startswith("gfx936")
-
-
-def _device_index(device: torch.device) -> int:
-    return torch.cuda.current_device() if device.index is None else device.index
 
 
 def _aligned16(*values: int) -> bool:
@@ -129,8 +114,21 @@ class FlashMLAInt8PreparedHandle:
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
     ):
-        self.tensors = tensors
+        self._lock = threading.Lock()
+        self.tensors: Optional[tuple[torch.Tensor, ...]] = tensors
+        self.tensor_specs = tuple(
+            (
+                tuple(tensor.shape),
+                tuple(tensor.stride()),
+                tensor.dtype,
+                tensor.device,
+                tensor.data_ptr() % 16,
+            )
+            for tensor in tensors
+        )
         query, rope = tensors[:2]
+        self.device = query.device
+        self.output_dtype = rope.dtype
         self.batch, self.queries, self.heads, _ = query.shape
         self.scale, self.causal = scale, causal
         self.output = (
@@ -195,8 +193,7 @@ class FlashMLAInt8PreparedHandle:
                 has_aligned_kv_rows and kv.untyped_storage().nbytes() >= 2**31
             )
             self.qk_rebase_packed = (
-                has_aligned_kv_rows
-                and self.packed.data_ptr() % 16 == 0
+                self.packed.data_ptr() % 16 == 0
                 and self.packed.untyped_storage().nbytes() >= 2**31
             )
         else:
@@ -259,6 +256,7 @@ class FlashMLAInt8PreparedHandle:
 
         # Private PV partitions preserve the public num_splits contract.
         self.pv_splits = 1
+        self.pv_partials = None
         partial_workspace_bytes = 0
         pv_heads = 32 if merged_heads == 32 else 64
         minimum_pages = 64 if merged_heads == 32 else 256
@@ -324,6 +322,9 @@ class FlashMLAInt8PreparedHandle:
                     and binary.n_spills <= 4
                 ):
                     self.pv_splits = candidate_splits
+                else:
+                    self.pv_partials = None
+                    partial_workspace_bytes = 0
 
         self.pv_order = None
         if (
@@ -430,19 +431,23 @@ class FlashMLAInt8PreparedHandle:
             kv.data_ptr(), kv.stride(0), kv.stride(1)
         ):
             return "KV cache is not 16B aligned"
-        if not _native_pv_arch(_device_index(rope.device)):
-            return "device arch does not expose the native PV layout"
         return None
+
+    def unbind(self) -> None:
+        """Release caller input references while keeping reusable workspace."""
+        self.tensors = None
+        self.native_kv = None
 
     def rebind(self, tensors: tuple[torch.Tensor, ...]) -> None:
         """Point a prepared handle at new tensors with the identical layout."""
-        for index, (old, new) in enumerate(zip(self.tensors, tensors)):
+        for index, (spec, new) in enumerate(zip(self.tensor_specs, tensors)):
+            shape, stride, dtype, device, align = spec
             if (
-                new.shape != old.shape
-                or new.stride() != old.stride()
-                or new.dtype != old.dtype
-                or new.device != old.device
-                or new.data_ptr() % 16 != old.data_ptr() % 16
+                tuple(new.shape) != shape
+                or tuple(new.stride()) != stride
+                or new.dtype != dtype
+                or new.device != device
+                or new.data_ptr() % 16 != align
             ):
                 raise ValueError(
                     f"tensor #{index} differs from the prepared layout; "
@@ -471,8 +476,8 @@ class FlashMLAInt8PreparedHandle:
                 "out",
                 out,
                 (self.batch, self.queries, self.heads, 512),
-                self.output.dtype,
-                self.output.device,
+                self.output_dtype,
+                self.device,
                 require_aligned16=self.has_native_pv,
             )
         )
@@ -484,11 +489,13 @@ class FlashMLAInt8PreparedHandle:
                 lse,
                 (self.batch, self.heads, self.queries),
                 torch.float32,
-                self.output.device,
+                self.device,
             )
         )
         if self.batch == 0 or self.heads == 0:
             return output, logsumexp
+        if self.tensors is None:
+            raise RuntimeError("prepared handle is unbound; call rebind() first")
         query, rope, kv, kv_rope, qs, ks, table, lengths = self.tensors
         with torch_device_fn.device(query.device):
             if self.staged:
@@ -645,6 +652,8 @@ class FlashMLAInt8PreparedHandle:
                         self.heads,
                         self.queries,
                         32,
+                        REBASE_PACKED=self.qk_rebase_packed,
+                        PACKED_ALIGNMENT=16,
                         num_warps=4,
                     )
                     _staged_int8_mla_pv[
@@ -664,6 +673,8 @@ class FlashMLAInt8PreparedHandle:
                         self.queries,
                         pv_heads,
                         256,
+                        REBASE_PACKED=self.qk_rebase_packed,
+                        PACKED_ALIGNMENT=16,
                         num_warps=4,
                         num_stages=1,
                     )
@@ -728,6 +739,7 @@ def prepare_flash_mla_with_kvcache_w8a8(
     lse: Optional[torch.Tensor] = None,
     initial_cache_seqlens: Optional[Sequence[int]] = None,
     max_cache_seqlens: Optional[Sequence[int]] = None,
+    run_initial: bool = True,
 ) -> tuple[FlashMLAInt8PreparedHandle, tuple[torch.Tensor, torch.Tensor]]:
     """Decode 64-token pages; RoPE is divided by the content scale as in PR851.
 
@@ -805,7 +817,9 @@ def prepare_flash_mla_with_kvcache_w8a8(
         raise NotImplementedError("query and metadata offsets must fit signed INT32")
     if not isinstance(causal, bool):
         raise TypeError("causal must be a bool")
-    if softmax_scale is not None and not isinstance(softmax_scale, (int, float)):
+    if softmax_scale is not None and (
+        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
+    ):
         raise TypeError("softmax_scale must be a Python number")
     scale = 576**-0.5 if softmax_scale is None else float(softmax_scale)
     if not math.isfinite(scale) or scale <= 0:
@@ -881,10 +895,13 @@ def prepare_flash_mla_with_kvcache_w8a8(
         out=out,
         lse=lse,
     )
+    if not run_initial:
+        return handle, (handle.output, handle.lse)
     return handle, handle()
 
 
 _PREPARED_HANDLES: "OrderedDict[tuple, FlashMLAInt8PreparedHandle]" = OrderedDict()
+_PREPARED_HANDLES_LOCK = threading.Lock()
 _PREPARED_HANDLES_MAX = 4
 
 
@@ -893,6 +910,7 @@ def _handle_key(
     num_splits: Optional[int],
     causal: bool,
     scale: float,
+    stream_id: int,
 ) -> tuple:
     layout = tuple(
         (
@@ -904,12 +922,21 @@ def _handle_key(
         )
         for tensor in tensors
     )
-    return (tensors[0].device, layout, num_splits, causal, scale)
+    return (
+        tensors[0].device,
+        stream_id,
+        layout,
+        type(num_splits),
+        num_splits,
+        bool(causal),
+        scale,
+    )
 
 
 def _clear_prepared_handles() -> None:
     """Drop cached decode workspaces."""
-    _PREPARED_HANDLES.clear()
+    with _PREPARED_HANDLES_LOCK:
+        _PREPARED_HANDLES.clear()
 
 
 def flash_mla_with_kvcache_w8a8(
@@ -934,6 +961,16 @@ def flash_mla_with_kvcache_w8a8(
         logger.debug("flash_mla INT8: ignoring external scheduler metadata on HCU")
     if head_dim_v != 512:
         raise NotImplementedError("requires head_dim_v=512")
+    if q_nope.device.type != "cuda":
+        raise ValueError("requires Hygon device tensors")
+    if not isinstance(causal, bool):
+        raise TypeError("causal must be a bool")
+    if softmax_scale is not None and (
+        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
+    ):
+        raise TypeError("softmax_scale must be a Python number")
+    if isinstance(num_splits, bool):
+        raise ValueError("num_splits must be one of 1, 2, 4, 8, 16")
     tensors = (
         q_nope,
         q_rope,
@@ -950,27 +987,35 @@ def flash_mla_with_kvcache_w8a8(
     else:
         split_request = _as_split_count(num_splits)
     scale = 576**-0.5 if softmax_scale is None else float(softmax_scale)
-    key = _handle_key(tensors, split_request, causal, scale)
-    handle = _PREPARED_HANDLES.get(key)
-    if handle is not None:
-        _PREPARED_HANDLES.move_to_end(key)
-        handle.rebind(tensors)
-    else:
+    stream_id = int(torch.cuda.current_stream(q_nope.device).cuda_stream)
+    key = _handle_key(tensors, split_request, causal, scale, stream_id)
+    with _PREPARED_HANDLES_LOCK:
+        handle = _PREPARED_HANDLES.get(key)
+        if handle is not None:
+            _PREPARED_HANDLES.move_to_end(key)
+    if handle is None:
         handle, _ = prepare_flash_mla_with_kvcache_w8a8(
             *tensors,
             head_dim_v,
             softmax_scale=softmax_scale,
             causal=causal,
             num_splits=split_request,
+            run_initial=False,
         )
-        _PREPARED_HANDLES[key] = handle
-        while len(_PREPARED_HANDLES) > _PREPARED_HANDLES_MAX:
-            _PREPARED_HANDLES.popitem(last=False)
-    device = handle.output.device
+        with _PREPARED_HANDLES_LOCK:
+            existing = _PREPARED_HANDLES.get(key)
+            if existing is not None:
+                _PREPARED_HANDLES.move_to_end(key)
+                handle = existing
+            else:
+                _PREPARED_HANDLES[key] = handle
+                while len(_PREPARED_HANDLES) > _PREPARED_HANDLES_MAX:
+                    _PREPARED_HANDLES.popitem(last=False)
+    device = handle.device
     if out is None:
         out = torch.empty(
             (handle.batch, handle.queries, handle.heads, head_dim_v),
-            dtype=handle.output.dtype,
+            dtype=handle.output_dtype,
             device=device,
         )
     if lse is None:
@@ -979,4 +1024,9 @@ def flash_mla_with_kvcache_w8a8(
             dtype=torch.float32,
             device=device,
         )
-    return handle(out=out, lse=lse)
+    with handle._lock:
+        try:
+            handle.rebind(tensors)
+            return handle(out=out, lse=lse)
+        finally:
+            handle.unbind()

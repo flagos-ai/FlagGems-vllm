@@ -910,6 +910,10 @@ mla_int8_pv(long long kv_ptr, long long table_ptr, long long lengths_ptr,
 #if FMLA_FOLDED_SCORE_SPLITS
     // Each subgroup of eight lanes reduces the compact QK stats for one head.
     constexpr int Q_SPLITS = FMLA_FOLDED_SCORE_SPLITS;
+    static_assert(Q_SPLITS >= 8 && Q_SPLITS % 8 == 0,
+                  "folded score splits must be a positive multiple of 8");
+    static_assert(FMLA_SPLITS >= 2 && FMLA_HEADS == 64,
+                  "folded score reduction requires split 64-head PV");
     const int lane_part = probability_chunk(worker);
     const long long offset = ((long long)batch * Q_SPLITS + lane_part) * 3 * heads + head;
     float split_max[Q_SPLITS / 8];

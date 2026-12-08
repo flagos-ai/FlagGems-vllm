@@ -43,9 +43,7 @@ from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd_w8a8 import (
 )
 from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache_w8a8 import (
     flash_mla_with_kvcache_fwd_w8a8_int8,
-)
-from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache_w8a8 import (
-    flash_mla_with_kvcache_fwd_w8a8_int8 as flash_mla_with_kvcache_w8a8,
+    flash_mla_with_kvcache_w8a8,
 )
 from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,

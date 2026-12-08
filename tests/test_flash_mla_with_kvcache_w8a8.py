@@ -366,3 +366,127 @@ def test_hcu_small_head_replay_updates_lengths():
     )
     lengths[::2] = 511
     assert_dense_w8a8_close(handle(), torch_reference(query, kv, table, lengths, 512))
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not (IS_HCU and SUPPORTED), reason="Requires HCU dense INT8 MLA")
+def test_hcu_cached_handle_unbinds_inputs():
+    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+        _PREPARED_HANDLES,
+        _clear_prepared_handles,
+    )
+
+    _clear_prepared_handles()
+    device = flaggems_vllm.device
+    for seed in (1708, 1709):
+        torch.manual_seed(seed)
+        q = torch.randn((4, 1, 64, 576), device=device, dtype=torch.bfloat16)
+        cache = torch.randn((256, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+        table = torch.arange(256, device=device, dtype=torch.int32).view(4, 64)
+        lengths = torch.tensor([64, 127, 256, 512], device=device, dtype=torch.int32)
+        q8, qr, qs, query = quantize_dense_int8(q)
+        k8, kr, ks, kv = quantize_dense_int8(cache)
+        out = torch.empty((4, 1, 64, 512), device=device, dtype=q.dtype)
+        lse = torch.empty((4, 64, 1), device=device, dtype=torch.float32)
+        actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+            q8,
+            qr,
+            k_cache_lora=k8,
+            k_cache_rope=kr,
+            q_scale=qs,
+            k_scale=ks,
+            block_table=table,
+            cache_seqlens=lengths,
+            head_dim_v=512,
+            causal=True,
+            out=out,
+            lse=lse,
+        )
+        assert actual[0] is out and actual[1] is lse
+        assert_dense_w8a8_close(
+            actual, torch_reference(query, kv, table, lengths, 512, causal=True)
+        )
+        assert len(_PREPARED_HANDLES) == 1
+        cached = next(iter(_PREPARED_HANDLES.values()))
+        assert cached.tensors is None and cached.native_kv is None
+    _clear_prepared_handles()
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_METAX and SUPPORTED), reason="Requires MetaX dense INT8 MLA"
+)
+@pytest.mark.parametrize("batch", [4, 8, 16])
+def test_metax_compact_schedule_and_public_api(batch):
+    torch.manual_seed(1710 + batch)
+    device = flaggems_vllm.device
+    pages_per_seq = 64  # capacity = 4096 hits C550_COMPACT_SCHEDULE + folded PV
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    lengths = torch.full((batch,), 4096, device=device, dtype=torch.int32)
+    lengths[0] = 2049
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    out = torch.empty((batch, 1, 64, 512), device=device, dtype=q.dtype)
+    lse = torch.empty((batch, 64, 1), device=device, dtype=torch.float32)
+    actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q_nope=q8,
+        q_rope=qr,
+        k_cache_lora=k8,
+        k_cache_rope=kr,
+        q_scale=qs,
+        k_scale=ks,
+        block_table=table,
+        cache_seqlens=lengths,
+        head_dim_v=512,
+        tile_scheduler_metadata=None,
+        num_splits=torch.tensor([1], device=device, dtype=torch.int32),
+        causal=True,
+        out=out,
+        lse=lse,
+    )
+    assert actual[0] is out and actual[1] is lse
+    assert_dense_w8a8_close(
+        actual, torch_reference(query, kv, table, lengths, 512, causal=True)
+    )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_METAX and SUPPORTED), reason="Requires MetaX dense INT8 MLA"
+)
+def test_metax_dense_cuda_graph():
+    torch.manual_seed(1715)
+    device = flaggems_vllm.device
+    batch, pages_per_seq = 8, 64
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    lengths = torch.full((batch,), 4096, device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    out = torch.empty((batch, 1, 64, 512), device=device, dtype=q.dtype)
+    lse = torch.empty((batch, 64, 1), device=device, dtype=torch.float32)
+    # Warm up native bitcode cache before capture.
+    flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flaggems_vllm.flash_mla_with_kvcache_w8a8(
+            q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
+        )
+    lengths[0] = 1025
+    graph.replay()
+    torch.cuda.synchronize()
+    assert_dense_w8a8_close(
+        (out, lse), torch_reference(query, kv, table, lengths, 512, causal=True)
+    )

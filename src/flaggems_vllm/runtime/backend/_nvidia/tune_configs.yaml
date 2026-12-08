@@ -1354,8 +1354,6 @@ sparse_fp8_tile:
     num_warps: 4
     num_stages: 1
 
-# Pure output kernels; mutation/state kernels keep a single original launch.
-
 sparse_fp8_warp_specialized:
   - META: {SMALL_REGS: 56, SMALL_WARPS: 4, LARGE_REGS: 32, LARGE_WARPS: 8}
     num_warps: 4

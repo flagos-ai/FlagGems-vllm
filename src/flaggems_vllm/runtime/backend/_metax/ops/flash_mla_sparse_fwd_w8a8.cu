@@ -394,8 +394,9 @@ compute_sparse_tile(long long qp, long long qrp, long long kp, long long krp,
                     retained[HEADS == 16 ? chunk : 0][k]);
       }
       if (HEADS == 16) {
-        // Plane 1 is not reused until the following stats/copy barrier.
-        if (chunk < 3 || FMLA_NO_ROPE)
+        // Plane 1 is not reused until the following stats/copy barrier unless
+        // FMLA_SEPARATE_ROPE_STATS places stats directly in plane 1.
+        if (chunk < 3 || FMLA_NO_ROPE || FMLA_SEPARATE_ROPE_STATS)
           sync();
         if (chunk < 2)
           load_plane(page, chunk + 2, fixed_h16 ? page_offsets : nullptr);
@@ -467,14 +468,16 @@ compute_sparse_tile(long long qp, long long qrp, long long kp, long long krp,
                               wn * (64 / NW) + group * (NR * 4) + j * NR + n)];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const int token_index =
-            page_index * 64 + wn * (64 / NW) + group * (NR * 4) + j * NR + n;
-        if (token_index >= length)
+        const int local_token = wn * (64 / NW) + group * (NR * 4) + j * NR + n;
+        const int token_index = page_index * 64 + local_token;
+        const bool valid =
+            token_index < bound && cache_valid(tp, batch, page, local_token);
+        if (!valid)
           scales[n][j] = 0.f;
-        probability[n][j] = token_index < bound && cache_valid(tp, batch, page, token_index - page_index * 64)
-                                ? ((float)content[n][j] + rope[n][j]) * qs *
-                                      scales[n][j] * scale_log2
-                                : -INFINITY;
+        probability[n][j] =
+            valid ? ((float)content[n][j] + rope[n][j]) * qs * scales[n][j] *
+                        scale_log2
+                  : -INFINITY;
         local_max = fmaxf(local_max, probability[n][j]);
       }
 #endif
@@ -975,12 +978,16 @@ mla_int8_scores(long long qp, long long qrp, long long kp, long long krp,
       }
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const int token = page_index * 64 + group * 16 + j * 4 + n;
-        if (token >= length)
+        const int local_token = group * 16 + j * 4 + n;
+        const int token = page_index * 64 + local_token;
+        const bool valid =
+            token < bound && cache_valid(tp, batch, page, local_token);
+        if (!valid)
           scales[j][n] = 0.f;
-        scores[n][j] = token < bound && cache_valid(tp, batch, page, token - page_index * 64) ? ((float)content[n][j] + r[j]) * qs *
-                                           scales[j][n] * scale_log2
-                                     : -INFINITY;
+        scores[n][j] =
+            valid ? ((float)content[n][j] + r[j]) * qs * scales[j][n] *
+                        scale_log2
+                  : -INFINITY;
       }
     }
     const float local_max = fmaxf(fmaxf(max4(scores[0]), max4(scores[1])),

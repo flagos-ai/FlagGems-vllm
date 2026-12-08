@@ -14,6 +14,7 @@
 
 import functools
 import hashlib
+import logging
 import math
 import os
 import struct
@@ -29,9 +30,12 @@ from triton.language.core import extern
 from triton.runtime.cache import get_cache_manager
 
 from flaggems_vllm.ops.flash_mla import _get_num_sms
+from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import validate_dense_outputs
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.shape_utils import can_use_int32_index
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -265,7 +269,13 @@ class FlashMLAInt8PreparedHandle:
     """Reuse workspace for decode; calls must be serialized on one stream."""
 
     def __init__(
-        self, tensors: tuple[torch.Tensor, ...], splits: int, scale: float, causal: bool
+        self,
+        tensors: tuple[torch.Tensor, ...],
+        splits: int,
+        scale: float,
+        causal: bool,
+        out: Optional[torch.Tensor] = None,
+        lse: Optional[torch.Tensor] = None,
     ):
         self.tensors = tensors
         query, rope, _, _, _, _, _, _ = tensors
@@ -285,15 +295,23 @@ class FlashMLAInt8PreparedHandle:
             self.splits,
         )
         self.normalized_partials = False
-        self.output = torch.empty(
-            (self.batch, self.queries, self.heads, 512),
-            dtype=rope.dtype,
-            device=query.device,
+        self.output = (
+            torch.empty(
+                (self.batch, self.queries, self.heads, 512),
+                dtype=rope.dtype,
+                device=query.device,
+            )
+            if out is None
+            else out
         )
-        self.lse = torch.empty(
-            (self.batch, self.heads, self.queries),
-            dtype=torch.float32,
-            device=query.device,
+        self.lse = (
+            torch.empty(
+                (self.batch, self.heads, self.queries),
+                dtype=torch.float32,
+                device=query.device,
+            )
+            if lse is None
+            else lse
         )
         workspace_splits = splits if splits > 1 else 0
         self.partial = torch.empty(
@@ -440,24 +458,33 @@ def dense_int8_probability_merge(
     tl.store(Metadata + rows * 2 + 1, 1.0 / scale, rows < ROWS)
     tl.store(PS + rows, output_scale, rows < ROWS)
     if tl.program_id(0) == 0:
-        if ADAPTIVE or SORT_BATCHES:
-            batches = tl.arange(0, LENGTH_BLOCK)
         if ADAPTIVE:
-            lengths = tl.load(Lengths + batches * LS, batches < B, 0)
-            maximum_length = tl.max(lengths, 0)
-            minimum_length = tl.min(tl.where(batches < B, lengths, 2147483647), 0)
+            maximum_length = tl.full((), -2147483648, tl.int32)
+            minimum_length = tl.full((), 2147483647, tl.int32)
+            for base in range(0, B, LENGTH_BLOCK):
+                batches = base + tl.arange(0, LENGTH_BLOCK)
+                valid = batches < B
+                lengths = tl.load(Lengths + batches * LS, valid, 0)
+                maximum_length = tl.maximum(
+                    maximum_length, tl.max(tl.where(valid, lengths, -2147483648), 0)
+                )
+                minimum_length = tl.minimum(
+                    minimum_length, tl.min(tl.where(valid, lengths, 2147483647), 0)
+                )
             tl.store(SplitFlag, maximum_length != minimum_length)
         else:
             tl.store(SplitFlag, 0)
         if SORT_BATCHES:
             tl.static_assert(B == 1 or BatchOrder is not None)
             # Reuse the ordering already computed before QK.
-            ordered = (
-                tl.load(BatchOrder + batches, batches < B, 0)
-                if BatchOrder is not None
-                else batches
-            )
-            tl.store(SplitFlag + 1 + batches, ordered, batches < B)
+            for base in range(0, B, LENGTH_BLOCK):
+                batches = base + tl.arange(0, LENGTH_BLOCK)
+                ordered = (
+                    tl.load(BatchOrder + batches, batches < B, 0)
+                    if BatchOrder is not None
+                    else batches
+                )
+                tl.store(SplitFlag + 1 + batches, ordered, batches < B)
 
 
 @libentry()
@@ -586,6 +613,10 @@ def _library(stage, tile, spec):
     cached = cache.get_file(filename)
     if cached is not None:
         return cached
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "warm up flash_mla_with_kvcache_w8a8 before CUDA graph capture"
+        )
     # A unique temporary directory also permits concurrent handle preparation.
     with tempfile.TemporaryDirectory(prefix="flaggems-mla-int8-") as temporary:
         output = Path(temporary) / filename
@@ -925,8 +956,17 @@ class ValuesKernel:
 
 
 class NativeSmallHandle(FlashMLAInt8PreparedHandle):
-    def __init__(self, tensors, scale, causal, splits, head_tile):
-        super().__init__(tensors, splits, scale, causal)
+    def __init__(
+        self,
+        tensors,
+        scale,
+        causal,
+        splits,
+        head_tile,
+        out: Optional[torch.Tensor] = None,
+        lse: Optional[torch.Tensor] = None,
+    ):
+        super().__init__(tensors, splits, scale, causal, out=out, lse=lse)
         self.head_tile = head_tile
         self.normalized_partials = True
         if self.queries * self.heads <= 32 and 1 < self.batch <= 256:
@@ -996,8 +1036,10 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
         value_tile,
         value_wave_dims,
         fold_probability,
+        out: Optional[torch.Tensor] = None,
+        lse: Optional[torch.Tensor] = None,
     ):
-        super().__init__(tensors, 1, scale, causal)
+        super().__init__(tensors, 1, scale, causal, out=out, lse=lse)
         merged = self.queries * self.heads
         rows = self.batch * merged
         device = tensors[0].device
@@ -1091,7 +1133,7 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
                     self.split_flag,
                     lengths.stride(0),
                     self.batch,
-                    triton.next_power_of_2(self.batch),
+                    min(256, triton.next_power_of_2(self.batch)),
                     self.heads,
                     self.queries,
                     rows,
@@ -1175,7 +1217,9 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
     *,
     softmax_scale: Optional[float] = None,
     causal: bool = False,
-    num_splits: Optional[int] = None,
+    num_splits: Optional[int | torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
 ) -> tuple[FlashMLAInt8PreparedHandle, tuple[torch.Tensor, torch.Tensor]]:
     """Decode 64-token pages; RoPE is divided by the content scale as in PR851.
 
@@ -1248,11 +1292,16 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
         raise NotImplementedError("query and metadata offsets must fit signed INT32")
     if not isinstance(causal, bool):
         raise TypeError("causal must be a bool")
-    if softmax_scale is not None and not isinstance(softmax_scale, (int, float)):
+    if softmax_scale is not None and (
+        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
+    ):
         raise TypeError("softmax_scale must be a Python number")
     scale = 576**-0.5 if softmax_scale is None else float(softmax_scale)
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("softmax_scale must be finite and positive")
+    if isinstance(num_splits, torch.Tensor):
+        # Avoid per-step D2H sync; derive splits from shape on MetaX.
+        num_splits = None
     if num_splits is None:
         splits = min(
             16,
@@ -1275,6 +1324,7 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
         or splits not in (1, 2, 4, 8, 16)
     ):
         raise ValueError("num_splits must be one of 1, 2, 4, 8, 16")
+    validate_dense_outputs(out, lse, q_nope, q_rope.dtype, head_dim_v)
     output_bytes = batch * queries * heads * 512 * q_rope.element_size()
     partial_bytes = (splits if splits > 1 else 0) * batch * queries * heads * 512 * 4
     if max(output_bytes, partial_bytes) > 2**31 - 1:
@@ -1301,7 +1351,6 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
     # The native ABI uses contiguous rows, 64-token pages and aligned 128-bit copies.
     fast_path = (
         torch.cuda.get_device_capability(q_nope.device) == (8, 0)
-        and "C550" in torch.cuda.get_device_name(q_nope.device)
         and num_splits is None
         and 0 < batch < 2**14
         and (
@@ -1312,7 +1361,8 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
         and batch * capacity < 2**31
         and all(tensor.is_contiguous() for tensor in tensors)
         and all(tensor.data_ptr() % 16 == 0 for tensor in tensors[:6])
-        and not torch.cuda.is_current_stream_capturing()
+        and (out is None or (out.is_contiguous() and out.data_ptr() % 16 == 0))
+        and (lse is None or lse.is_contiguous())
     )
     if fast_path and use_native_small:
         if fuse_m64:
@@ -1328,18 +1378,14 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
                 4 if merged_heads == 32 and capacity <= 12288 else 8,
                 triton.next_power_of_2(block_table.shape[1]),
             )
-        workspace_bytes = (
-            output_bytes + rows * 4 + native_splits * rows * (512 + 2) * 4
-        )
+        workspace_bytes = output_bytes + rows * 4 + native_splits * rows * (512 + 2) * 4
         if merged_heads <= 32 and 1 < batch <= 256:
             workspace_bytes += 4 * batch
     elif fast_path:
         split_counts = cached_split_counts(batch, merged_heads, capacity)
         score_splits, value_splits, _ = split_counts
         schedule = (
-            C550_COMPACT_SCHEDULE.get((batch, capacity))
-            if fold_probability
-            else None
+            C550_COMPACT_SCHEDULE.get((batch, capacity)) if fold_probability else None
         )
         if schedule is not None:
             score_splits, value_splits, value_tile, value_wave_dims = schedule
@@ -1347,15 +1393,11 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
         elif narrow_pv_wave:
             # More waves per CTA shorten each PV wave's accumulator.
             value_splits = 8 if batch == 4 else 4
-            if batch in (8, 9) and capacity == 4096:
-                score_splits = 16
             split_counts = (score_splits, value_splits, value_splits)
             value_tile, value_wave_dims = 256, 32
         else:
             use_wide_values = (
-                12 <= batch <= 16
-                and 4096 <= capacity <= 16384
-                and value_splits == 4
+                12 <= batch <= 16 and 4096 <= capacity <= 16384 and value_splits == 4
             ) or (batch == 8 and 8192 <= capacity <= 16384)
             value_tile = 512 if merged_heads > 64 or use_wide_values else 256
             value_wave_dims = 64
@@ -1371,14 +1413,19 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
         if value_splits > 1:
             workspace_bytes += rows * value_splits * 512 * 4
     if fast_path:
-        free_bytes, _ = torch.cuda.mem_get_info(q_nope.device)
-        free_bytes += torch.cuda.memory_reserved(
-            q_nope.device
-        ) - torch.cuda.memory_allocated(q_nope.device)
-        fast_path = workspace_bytes <= min(8 * 1024**3, free_bytes // 2)
+        if torch.cuda.is_current_stream_capturing():
+            fast_path = workspace_bytes <= 8 * 1024**3
+        else:
+            free_bytes, _ = torch.cuda.mem_get_info(q_nope.device)
+            free_bytes += torch.cuda.memory_reserved(
+                q_nope.device
+            ) - torch.cuda.memory_allocated(q_nope.device)
+            fast_path = workspace_bytes <= min(8 * 1024**3, free_bytes // 2)
     if fast_path:
         if use_native_small:
-            handle = NativeSmallHandle(tensors, scale, causal, native_splits, head_tile)
+            handle = NativeSmallHandle(
+                tensors, scale, causal, native_splits, head_tile, out=out, lse=lse
+            )
         else:
             handle = NativeCachedHandle(
                 tensors,
@@ -1388,10 +1435,52 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
                 value_tile,
                 value_wave_dims,
                 fold_probability,
+                out=out,
+                lse=lse,
             )
     else:
-        handle = FlashMLAInt8PreparedHandle(tensors, splits, scale, causal)
+        handle = FlashMLAInt8PreparedHandle(
+            tensors, splits, scale, causal, out=out, lse=lse
+        )
     return handle, handle()
+
+
+def flash_mla_with_kvcache_w8a8(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_cache_lora: torch.Tensor,
+    k_cache_rope: torch.Tensor,
+    q_scale: torch.Tensor,
+    k_scale: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    head_dim_v: int = 512,
+    tile_scheduler_metadata: object | None = None,
+    num_splits: Optional[int | torch.Tensor] = None,
+    softmax_scale: Optional[float] = None,
+    causal: bool = False,
+    out: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if tile_scheduler_metadata is not None:
+        logger.debug("flash_mla INT8: ignoring external scheduler metadata on MetaX")
+    _, outputs = prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
+        q_nope,
+        q_rope,
+        k_cache_lora,
+        k_cache_rope,
+        q_scale,
+        k_scale,
+        block_table,
+        cache_seqlens,
+        head_dim_v,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        num_splits=num_splits,
+        out=out,
+        lse=lse,
+    )
+    return outputs
 
 
 def flash_mla_with_kvcache_fwd_w8a8_int8(
@@ -1404,12 +1493,14 @@ def flash_mla_with_kvcache_fwd_w8a8_int8(
     block_table: torch.Tensor,
     cache_seqlens: torch.Tensor,
     head_dim_v: int = 512,
-    *,
+    tile_scheduler_metadata: object | None = None,
+    num_splits: Optional[int | torch.Tensor] = None,
     softmax_scale: Optional[float] = None,
     causal: bool = False,
-    num_splits: Optional[int] = None,
+    out: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    _, outputs = prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
+    return flash_mla_with_kvcache_w8a8(
         q_nope,
         q_rope,
         k_lora,
@@ -1419,8 +1510,10 @@ def flash_mla_with_kvcache_fwd_w8a8_int8(
         block_table,
         cache_seqlens,
         head_dim_v,
+        tile_scheduler_metadata=tile_scheduler_metadata,
+        num_splits=num_splits,
         softmax_scale=softmax_scale,
         causal=causal,
-        num_splits=num_splits,
+        out=out,
+        lse=lse,
     )
-    return outputs

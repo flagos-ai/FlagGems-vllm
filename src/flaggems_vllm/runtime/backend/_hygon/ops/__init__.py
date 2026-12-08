@@ -38,6 +38,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd_w8a8_int8 import (
     flash_mla_sparse_fwd_w8a8_int8,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd_w8a8_int8 import (
+    flash_mla_sparse_fwd_w8a8_int8 as flash_mla_sparse_fwd_w8a8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
     flash_mla_with_kvcache_w8a8,
 )
@@ -131,8 +134,6 @@ from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_int8_bmm import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_block_matmul
 
-flash_mla_sparse_fwd_w8a8 = flash_mla_sparse_fwd_w8a8_int8
-
 __all__ = [
     "apply_thinking_budget",
     "build_flashinfer_mixed_sparse_indices",
@@ -214,10 +215,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_qnorm_rope_kv_ro
 from flaggems_vllm.runtime.backend._hygon.ops.fused_inv_rope_fp8_quant import (  # noqa: E402
     fused_inv_rope_fp8_quant,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.fused_marlin_moe import (  # noqa: F401
+from flaggems_vllm.runtime.backend._hygon.ops.fused_marlin_moe import (  # noqa: E402
     fused_marlin_moe,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.moe_sum import moe_sum  # noqa: F401
+from flaggems_vllm.runtime.backend._hygon.ops.moe_sum import moe_sum  # noqa: E402
 from flaggems_vllm.runtime.backend._hygon.ops.top_k_per_row_decode import (  # noqa: E402
     top_k_per_row_decode,
 )

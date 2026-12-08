@@ -14,12 +14,16 @@
 
 """Triton kernels and HCU TLE capability checks for dense INT8 FlashMLA."""
 
+import logging
+
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
+logger = logging.getLogger(__name__)
 
 # Probe the required TLE layout surface and HCU primitive whitelist so builds
 # without TLE or gpu.set_layout still import flaggems_vllm cleanly.
@@ -49,8 +53,12 @@ def _unsupported_tle_primitives() -> list[str]:
     except AttributeError:
         pass
     else:
-        names = supported(_HYGON_TLE_BACKEND)
-        return [name for name in _REQUIRED_TLE_PRIMITIVES if name not in names]
+        try:
+            names = supported(_HYGON_TLE_BACKEND)
+        except TypeError:
+            pass
+        else:
+            return [name for name in _REQUIRED_TLE_PRIMITIVES if name not in names]
     try:
         supports_primitive = tle_api.is_primitive_supported
     except AttributeError:
@@ -78,8 +86,15 @@ def _probe_tle() -> tuple[bool, str]:
         return False, f"triton build lacks {', '.join(missing)}"
     try:
         missing = _unsupported_tle_primitives()
-    except Exception:
+    except (ImportError, AttributeError) as exc:
+        logger.debug(
+            "flash_mla INT8: TLE primitive whitelist unavailable (%s); "
+            "proceeding with verified TLE language attrs",
+            exc,
+        )
         return True, ""
+    except Exception as exc:
+        return False, f"TLE primitive probe failed: {exc}"
     if missing:
         return False, f"compiler does not implement {', '.join(missing)}"
     return True, ""
@@ -514,7 +529,9 @@ def native_int8_mla_pv_wide(
                 poffset = mla_probability_offset(
                     ph[:, None], half * 8 + pg[None, :] * 2, mh, 4
                 )
-                probability_base = Packed + (batch * CAPACITY + page_idx) * mh * 16
+                probability_base = (
+                    Packed + (batch.to(tl.int64) * CAPACITY + page_idx) * mh * 16
+                )
                 p0, p1 = load_mla_probability_pair(
                     probability_base,
                     poffset,
@@ -748,6 +765,7 @@ def dense_int8_mla_kernel(
                 )
         else:
             # Keeping wide queries across PV spills the output accumulators.
+            tl.static_assert(QK_BLOCK == 128)
             for chunk in range(4):
                 dims = chunk * 128 + content_dims
                 q = tl.load(q_base + dims[None, :], heads[:, None] < merged_heads, 0)
@@ -1204,6 +1222,8 @@ def _staged_int8_mla_requant(
     H: tl.constexpr,
     SQ: tl.constexpr,
     BH: tl.constexpr,
+    REBASE_PACKED: tl.constexpr = False,
+    PACKED_ALIGNMENT: tl.constexpr = 16,
 ):
     ht, page, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     length = tl.load(Lengths + batch * LENGTH_STRIDE)
@@ -1213,17 +1233,28 @@ def _staged_int8_mla_requant(
     heads = ht * BH + tl.arange(0, BH)
     tokens = tl.arange(0, 64)
     base = (batch * CAPACITY + page) * mh + heads
-    offset = (batch * CAPACITY + page) * mh * 64 + mla_probability_offset(
-        heads[:, None], tokens[None, :], mh, 1
-    )
-    raw = tl.load(Packed + offset, heads[:, None] < mh, 0).to(tl.int32) & 65535
+    if REBASE_PACKED:
+        packed_base = mla_buffer_base(
+            Packed + (batch.to(tl.int64) * CAPACITY + page) * mh * 64,
+            PACKED_ALIGNMENT,
+        )
+        offset = mla_probability_offset(heads[:, None], tokens[None, :], mh, 1)
+        raw = tl.load(packed_base + offset, heads[:, None] < mh, 0).to(tl.int32) & 65535
+    else:
+        offset = (batch * CAPACITY + page) * mh * 64 + mla_probability_offset(
+            heads[:, None], tokens[None, :], mh, 1
+        )
+        raw = tl.load(Packed + offset, heads[:, None] < mh, 0).to(tl.int32) & 65535
     scale = tl.load(Weight + base, heads < mh, 0.0)
     normalized = tl.minimum(raw.to(tl.float32) * scale[:, None], 127.0)
     quant = (normalized + 65536.0).to(tl.int32, bitcast=True) - 0x47800000
     high = (quant + 64) >> 7
     low = quant - (high << 7)
     code = high | ((low & 255) << 8)
-    tl.store(Packed + offset, code.to(tl.int16), heads[:, None] < mh)
+    if REBASE_PACKED:
+        tl.store(packed_base + offset, code.to(tl.int16), heads[:, None] < mh)
+    else:
+        tl.store(Packed + offset, code.to(tl.int16), heads[:, None] < mh)
 
 
 @libentry()
@@ -1243,6 +1274,8 @@ def _staged_int8_mla_pv(
     SQ: tl.constexpr,
     BH: tl.constexpr,
     BD: tl.constexpr,
+    REBASE_PACKED: tl.constexpr = False,
+    PACKED_ALIGNMENT: tl.constexpr = 16,
 ):
     dt, ht, batch = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     mh: tl.constexpr = H * SQ
@@ -1264,10 +1297,18 @@ def _staged_int8_mla_pv(
             valid[None, :],
             0,
         )
-        offset = (batch * CAPACITY + page_idx) * mh * 64 + mla_probability_offset(
-            heads[None, :], tokens[:, None], mh, 1
-        )
-        code = tl.load(Packed + offset, heads[None, :] < mh, 0)
+        if REBASE_PACKED:
+            packed_base = mla_buffer_base(
+                Packed + (batch.to(tl.int64) * CAPACITY + page_idx) * mh * 64,
+                PACKED_ALIGNMENT,
+            )
+            offset = mla_probability_offset(heads[None, :], tokens[:, None], mh, 1)
+            code = tl.load(packed_base + offset, heads[None, :] < mh, 0)
+        else:
+            offset = (batch * CAPACITY + page_idx) * mh * 64 + mla_probability_offset(
+                heads[None, :], tokens[:, None], mh, 1
+            )
+            code = tl.load(Packed + offset, heads[None, :] < mh, 0)
         high = code.to(tl.int8)
         low = (code >> 8).to(tl.int8)
         hi = tl.dot(value, high, hi, out_dtype=tl.int32)
@@ -1440,7 +1481,9 @@ def native_int8_mla_pv(
                 poffset = mla_probability_offset(
                     ph[:, None], half * 8 + pg[None, :] * 2, mh, 4
                 )
-                probability_base = Packed + (batch * CAPACITY + page_idx) * mh * 16
+                probability_base = (
+                    Packed + (batch.to(tl.int64) * CAPACITY + page_idx) * mh * 16
+                )
                 p0, p1 = load_mla_probability_pair(
                     probability_base,
                     poffset,
@@ -1756,7 +1799,9 @@ def small_head_int8_mla_pv(
                 offset = mla_probability_offset(
                     ph[:, None, None], half * 8 + pg[None, None, :] * 2, mh, 4
                 ) + tle.gpu.set_layout(tl.full((32, 2, 4), 0, tl.int32), C)
-                probability_base = Packed + (batch * CAPACITY + page_idx) * mh * 16
+                probability_base = (
+                    Packed + (batch.to(tl.int64) * CAPACITY + page_idx) * mh * 16
+                )
                 p0, p1 = load_mla_probability_pair(
                     probability_base,
                     offset,
