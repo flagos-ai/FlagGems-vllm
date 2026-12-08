@@ -2961,6 +2961,18 @@ ops:
   stages:
   - stable: '4.1'
   cpp: '4.0'
+- id: scaled_int8_quant_dynamic_bf16
+  description: Per-token symmetric INT8 quantization of BF16 activations using
+    the MetaX approximate reciprocal and native-style rounding.
+  for:
+  - vllm._custom_ops.scaled_int8_quant
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Quantization
+  stages:
+  - alpha: '5.4'
 - id: scatter_conv_state
   description: |
     Restores the staged rows back into the block-strided KDA

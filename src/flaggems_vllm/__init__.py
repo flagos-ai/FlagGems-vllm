@@ -64,6 +64,7 @@ __all__ = [
     "MoEPermuteScratch",
     "quantize_and_insert_k_cache",
     "run_kda_projection_overlap",
+    "scaled_int8_quant_dynamic_bf16",
     "SUPPORTED_FP8_DTYPE",
     "triton_reshape_and_cache_flash_per_token_head_quant",
     "use_symm_mem",

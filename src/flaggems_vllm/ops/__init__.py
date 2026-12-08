@@ -267,6 +267,9 @@ from flaggems_vllm.ops.router_gemm import router_gemm
 from flaggems_vllm.ops.rwkv_ka_fusion import rwkv_ka_fusion
 from flaggems_vllm.ops.rwkv_mm_sparsity import rwkv_mm_sparsity
 from flaggems_vllm.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.ops.scaled_int8_quant_dynamic_bf16 import (
+    scaled_int8_quant_dynamic_bf16,
+)
 from flaggems_vllm.ops.select_candidate_blocks_cooperative import (
     select_candidate_blocks_cooperative,
 )
@@ -575,6 +578,7 @@ __all__ = [
     "safe_kda_gate",
     "safe_kda_gate_chunk_cumsum",
     "scaled_int8_quant",
+    "scaled_int8_quant_dynamic_bf16",
     "scatter_decode_tokens",
     "scatter_state_rows",
     "select_candidate_blocks_cooperative",
