@@ -77,6 +77,7 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
+from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
@@ -122,10 +123,14 @@ __all__ = [
     "get_num_sampled_and_rejected",
     "grouped_gemma_rmsnorm",
     "hc_combine",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
     "indexer_k_quant_and_cache",
     "inplace_fused_experts",
     "int8_einsum",
     "megapreattention",
+    "mhc_pre_broadcast",
     "moe_unpermute",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
@@ -154,6 +159,9 @@ from flaggems_vllm.runtime.backend._thead.ops.attention import (  # noqa: E402
 from flaggems_vllm.runtime.backend._thead.ops.flashmla_sparse import (  # noqa: E402
     flash_mla_sparse_fwd,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (  # noqa: E402,E501
+    fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert,
+)
 from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert import (  # noqa: E402,E501
     fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert,
 )
@@ -164,6 +172,9 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe import (  # noqa:
     fused_marlin_moe,
 )
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine import hc_combine
+from flaggems_vllm.runtime.backend._thead.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._thead.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._thead.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._thead.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -175,6 +186,7 @@ from flaggems_vllm.runtime.backend._thead.ops.qsa_attention import (  # noqa: E4
 __all__ += [
     "flash_attn_varlen_func_w8a8_int8",
     "flash_mla_sparse_fwd",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "fused_inv_rope_fp8_quant",
     "fused_marlin_moe",
