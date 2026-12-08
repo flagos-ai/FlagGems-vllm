@@ -13,6 +13,9 @@ from torch.sparse import SparseSemiStructuredTensor
 
 from flaggems_vllm.utils import libentry
 
+_MUDNN_3_4_0 = 3400
+_MUDNN_3_5_0 = 3500
+
 
 @lru_cache(maxsize=1)
 def projection_host():
@@ -33,11 +36,16 @@ def projection_host():
 #include <torch_musa/csrc/aten/utils/Context.h>
 #include <torch_musa/csrc/aten/musa/MUSAContext.h>
 #include <mublas_v2.h>
+#include <mudnn_graph.h>
 
 static at::Tensor project(const at::Tensor& x, const at::Tensor& weight) {
     const c10::DeviceGuard guard(x.device());
-    const auto m = x.size(0), n = weight.size(0), k = x.size(1);
-    auto out = at::empty({m, n}, x.options());
+    const auto m = x.size(-2), n = weight.size(-2), k = x.size(-1);
+    auto shape = x.sizes().vec();
+    shape.back() = n;
+    if (!k) return at::zeros(shape, x.options());
+    auto out = at::empty(shape, x.options());
+    if (!out.numel()) return out;
     if (x.scalar_type() == at::kDouble) {
         auto a = weight.contiguous(), b = x.contiguous();
         // The FP64 BLAS path uses internal work outside the caller stream.
@@ -52,15 +60,16 @@ static at::Tensor project(const at::Tensor& x, const at::Tensor& weight) {
         return out;
     }
     // Pass contiguous descriptor storage in its original orientation, as muDNN expects.
-    auto right = weight.transpose(0, 1);
+    auto right = weight.transpose(-2, -1);
     bool ta = at::musa::IsTranspose(x), tb = at::musa::IsTranspose(right);
-    auto a = (ta ? x.transpose(0, 1) : x).contiguous();
+    auto a = (ta ? x.transpose(-2, -1) : x).contiguous();
     auto b = (tb ? weight : right).contiguous();
     auto ma = at::musa::CreateMUTensor(a), mb = at::musa::CreateMUTensor(b);
     auto mc = at::musa::CreateMUTensor(out);
-    at::musa::MatMul mm;
-    at::musa::SetMatMul(mm, at::musa::GetMatmulComputeModeFromCtx(x.scalar_type()),
-                       ta, tb, 1., 0., 0.);
+    // The batch dimension participates in muDNN's kernel selection.
+    at::musa::BatchMatMul mm;
+    at::musa::SetBatchMatMul(mm, at::musa::GetMatmulComputeModeFromCtx(x.scalar_type()),
+                            ta, tb, 1., 0., 1.);
     auto rc = mm.Run(at::GetMudnnHandle(), mc, ma, mb, at::musa::InternalMemAlloc);
     TORCH_CHECK(rc == MUDNN_STATUS_SUCCESS, "KDA muDNN MatMul failed: ", rc);
     return out;
@@ -68,6 +77,7 @@ static at::Tensor project(const at::Tensor& x, const at::Tensor& weight) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("project", &project);
+    m.attr("mudnn_version") = mudnnGetVersion();
     m.def("cache_token", [](const at::Tensor& t) {
         auto device = at::kPrivateUse1;
         TORCH_CHECK(t.numel() == 0 && t.device().type() == device);
@@ -135,11 +145,26 @@ def _skinny_kernel(
     )
 
 
+def _mudnn_fp32_projection(x, weight):
+    # muDNN selects the reduction from the FP32 input descriptors. BF16
+    # GEMM with an FP32 accumulator can select a different reduction.
+    operands = []
+    for t in (x, weight):
+        t = t.detach()
+        if t.is_neg():
+            t = torch._neg_view(t)
+        operands.append(torch.empty_like(t, dtype=torch.float32).copy_(t))
+    result = projection_host().project(*operands)
+    return x.new_empty(result.shape).copy_(result)
+
+
 def _fp32_projection(x, weight, *, physical=True):
     # Small-M native kernels read storage directly. Only the one-token F_B
     # projection observes the logical negative flag on its weight.
     if not physical and weight.is_neg():
         weight = weight.clone()
+    if projection_host().mudnn_version != _MUDNN_3_4_0:
+        return _mudnn_fp32_projection(x, weight)
     m, k = x.shape
     n = weight.size(0)
     out = x.new_empty((m, n))
@@ -197,6 +222,85 @@ def _decode_gate(FA, FB, G, M: tl.constexpr):
     tl.store(G + rows[:, None] * 1536 + cols[None, :], acc, rows[:, None] < M)
 
 
+@triton.jit
+def _fold_lanes(acc, BN: tl.constexpr, LANES: tl.constexpr):
+    if LANES == 1:
+        return tl.reshape(acc, (BN,))
+    else:
+        halves = tl.permute(tl.reshape(acc, (BN, 2, LANES // 2)), (0, 2, 1))
+        left, right = tl.split(halves)
+        return _fold_lanes(left + right, BN, LANES // 2)
+
+
+@triton.jit
+def _load_four(ptr, offsets, BN: tl.constexpr, LANES: tl.constexpr):
+    v = tl.load(ptr + offsets).to(tl.float32)
+    even, odd = tl.split(tl.reshape(v, (BN, LANES, 2, 2)))
+    v0, v2 = tl.split(even)
+    v1, v3 = tl.split(odd)
+    return v0, v1, v2, v3
+
+
+@triton.jit
+def _small_m_dot(
+    X,
+    W,
+    cols,
+    K: tl.constexpr,
+    BN: tl.constexpr,
+    LANES: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # muDNN 3.5 small-M FP32 GEMV/GEMM accumulates four consecutive
+    # products per lane, then combines lane sums from the widest pair down.
+    kk = tl.arange(0, LANES * 4)
+    rows = tl.arange(0, ROWS)
+    acc = tl.full((ROWS, BN, LANES), 0, tl.float32)
+    for block in tl.range(K // (LANES * 4), loop_unroll_factor=8):
+        k = block * (LANES * 4) + kk
+        a = _load_four(X, rows[:, None] * K + k[None, :], ROWS, LANES)
+        b = _load_four(W, cols[:, None] * K + k[None, :], BN, LANES)
+        for i in tl.static_range(4):
+            acc = tl.fma(a[i][:, None, :], b[i][None, :, :], acc)
+    sums = _fold_lanes(tl.reshape(acc, (ROWS * BN, LANES)), ROWS * BN, LANES)
+    return tl.reshape(sums, (ROWS, BN))
+
+
+@triton.jit
+def _decode_skinny_fp32(X, W, Q, FA, M: tl.constexpr):
+    BN: tl.constexpr = 8
+    # Both decode tokens share one load of each packed weight tile.
+    ROWS: tl.constexpr = 2 if M == 2 else 1
+    rows = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
+    cols = tl.program_id(0) * BN + tl.arange(0, BN)
+    if M > 2:
+        cols += 6144
+    x = X + tl.program_id(1) * ROWS * 7168
+    if M == 1 and tl.program_id(0) >= 6144 // BN:
+        values = _small_m_dot(x, W, cols, 7168, BN, 32, ROWS)
+    else:
+        values = _small_m_dot(x, W, cols, 7168, BN, 16, ROWS)
+    if M <= 2:
+        tl.store(Q + rows[:, None] * 6144 + cols[None, :], values, cols[None, :] < 6144)
+    fs: tl.constexpr = 140 if M == 1 else 144
+    gate_cols = cols - 6144
+    tl.store(
+        FA + rows[:, None] * fs + gate_cols[None, :],
+        values,
+        (gate_cols[None, :] >= 0) & (gate_cols[None, :] < fs),
+    )
+
+
+@triton.jit
+def _decode_gate_fp32(FA, FB, G, M: tl.constexpr):
+    BN: tl.constexpr = 32
+    fs: tl.constexpr = 140 if M == 1 else 144
+    row = tl.program_id(1)
+    cols = tl.program_id(0) * BN + tl.arange(0, BN)
+    values = _small_m_dot(FA + row * fs, FB, cols, 128, BN, 16 if M == 1 else 8, 1)
+    tl.store(G + row * 1536 + cols, tl.reshape(values, (BN,)))
+
+
 @lru_cache(maxsize=None)
 def _supports_decode_tiles(device_index):
     # The 64x512 BF16 tile uses MP31 shared memory and warp geometry.
@@ -209,13 +313,20 @@ def _decode_launchers(device_index, m):
     # guarantees aligned BF16 pointers. Bind fresh addresses on every call.
     dtype = torch.bfloat16
     skinny = None
+    ordered = m <= 14 and projection_host().mudnn_version == _MUDNN_3_5_0
     if m <= 14:
-        grid = (triton.cdiv(6288 if m <= 2 else 144, 64), 1, 1)
-        skinny = _decode_skinny.warmup(
+        skinny_kernel = _decode_skinny_fp32 if ordered else _decode_skinny
+        tile = 8 if ordered else 64
+        row_tiles = m if ordered and m > 2 else 1
+        grid = (triton.cdiv(6288 if m <= 2 else 144, tile), row_tiles, 1)
+        skinny = skinny_kernel.warmup(
             dtype, dtype, dtype, dtype, m, grid=grid, num_warps=4, num_stages=1
         )[grid]
-    grid = (triton.cdiv(m, 16), 24, 1)
-    gate = _decode_gate.warmup(dtype, dtype, dtype, m, grid=grid, num_warps=4)[grid]
+    if ordered:
+        gate_kernel, grid = _decode_gate_fp32, (1536 // 32, m, 1)
+    else:
+        gate_kernel, grid = _decode_gate, (triton.cdiv(m, 16), 24, 1)
+    gate = gate_kernel.warmup(dtype, dtype, dtype, m, grid=grid, num_warps=4)[grid]
     return skinny, gate
 
 
@@ -606,6 +717,12 @@ def general_projection(x, weight):
             "KDA projection requires matching inner dimensions and dtypes"
         )
     if x.ndim == 3:
+        if x.layout == weight.layout == torch.strided and x.dtype in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+        ):
+            return _real_projection(x, weight)
         out = torch.empty(
             (*x.shape[:-1], weight.size(-2)), device=x.device, dtype=x.dtype
         )
@@ -772,6 +889,10 @@ def run_kda_projection_overlap(
                 for t in (x, weight, fb)
             )
             and _supports_decode_tiles(x.device.index)
+            and (
+                m > 14
+                or projection_host().mudnn_version in (_MUDNN_3_4_0, _MUDNN_3_5_0)
+            )
         ):
             return _decode(x, weight, fb, aux_stream, start, done)
         if aux_stream is not None:

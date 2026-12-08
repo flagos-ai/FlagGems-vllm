@@ -107,7 +107,7 @@ def _float_copy(
     tl.store(OUT + i, value.to(tl.float32), i < ROWS * COLS)
 
 
-def _fp32_projection(x, weight, *, physical=True):
+def _fp32_projection(x, weight, *, physical=True, wait_for=None):
     operands = []
     for tensor in (x, weight):
         if not physical and (tensor.is_neg() or tensor.is_conj()):
@@ -121,6 +121,8 @@ def _fp32_projection(x, weight, *, physical=True):
             256,
         )
         operands.append(value)
+    if wait_for is not None:
+        wait_for.wait()
     result = _real_projection(*operands)
     return torch.empty(result.shape, device=x.device, dtype=x.dtype).copy_(result)
 
@@ -936,7 +938,7 @@ def general_projection(x, weight):
     return _real_projection(x, weight)
 
 
-def _skinny(x, weight):
+def _skinny(x, weight, *, wait_for=None):
     if (
         x.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
@@ -951,7 +953,7 @@ def _skinny(x, weight):
         or weight.data_ptr() % 16
     ):
         raise ValueError("Small-M KDA kernels require aligned dense BF16 storage")
-    return _fp32_projection(x, weight)
+    return _fp32_projection(x, weight, wait_for=wait_for)
 
 
 def run_kda_projection_overlap(
@@ -1030,16 +1032,21 @@ def run_kda_projection_overlap(
         if aux_stream is not None:
             start.record()
         q = _skinny(x, weight[:6144]) if m <= 2 else project(x, weight[:6144])
+        # On DTK the caller and gate streams share the host thread's hipBLAS
+        # handle. Order their skinny SGEMMs while the gate input copies overlap Q.
+        q_ready = None
+        if m <= 2 and aux_stream is not None:
+            q_ready = torch.cuda.current_stream(x.device).record_event()
         with _gate_stream(aux_stream, start, done):
             if m == 1:
-                fab = _skinny(x, weight[6144:6284])
+                fab = _skinny(x, weight[6144:6284], wait_for=q_ready)
                 if fab.size(1) != 140 or fb.shape != (1536, 128):
                     raise ValueError("Invalid single-token KDA gate geometry")
                 g = _fp32_projection(fab[:, :128], fb, physical=False)
             elif m <= 14:
                 if weight.size(0) != 6288 or fb.shape != (1536, 128):
                     raise ValueError("Invalid small-M KDA gate geometry")
-                fab = _skinny(x, weight[6144:])
+                fab = _skinny(x, weight[6144:], wait_for=q_ready)
                 g = _fp32_projection(fab[:, :128], fb)
             else:
                 fab = project(x, weight[6144:])
