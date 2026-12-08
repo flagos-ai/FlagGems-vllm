@@ -943,7 +943,9 @@ class MambaMixerBenchmark(base.Benchmark):
 
     def record_shapes(self, *args, **kwargs):
         # Put the actual operator shape in the standard Size Detail column.
-        return tuple(kwargs["workload"].shape)
+        # benchmark/consts.py::_first_tensor_shape requires torch.Size to match
+        # [B, S, H, I] baseline keys in op_vllm_perf_baseline.json.
+        return torch.Size(kwargs["workload"].shape)
 
     def get_latency(self, op, *args, **kwargs):
         # Override the default timer because both implementations mutate caches.
