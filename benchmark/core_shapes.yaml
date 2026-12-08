@@ -1159,6 +1159,10 @@ fused_mla_kv_concat:
     - [42, 128, 64, 1, 0]
   shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"
 
+run_kda_projection_overlap:
+  shapes: [[1], [2], [3], [8], [14], [15], [32], [128]]
+  shape_desc: "TP8 local decode token count (BF16, hidden size 7168)"
+
 hc_combine_norm:
   shapes:
     - [2, 4, 2560, 1]
