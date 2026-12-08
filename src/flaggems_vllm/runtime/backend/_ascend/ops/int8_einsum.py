@@ -51,7 +51,7 @@ def _native_cube_ops_available() -> bool:
         "triton.experimental.tle.language.dsa.ascend.custom_ops"
     )
     dsa = importlib.import_module("triton.experimental.tle.language.dsa")
-    if not (hasattr(dsa, "tile_set_flag") and hasattr(dsa, "tile_wait_flag")):
+    if not {"tile_set_flag", "tile_wait_flag"}.issubset(vars(dsa)):
         return False
     exported = vars(ascend_ops)
     return all(name in exported for name in _REQUIRED_NATIVE_CUBE_OPS)
