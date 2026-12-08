@@ -126,6 +126,8 @@ def native_moe(x, w1, w2, probabilities, ids, s1=None, s2=None, z1=None, z2=None
         projected, _ = apply_moe_mlp(mlp, quant_method(quant_type))
     else:
         projected = moe_mlp.unified_apply_mlp(mlp_compute_input=mlp)
+        if isinstance(projected, tuple):
+            projected, _ = projected
     return routing.token_combine(projected, routed.combine_metadata)
 
 

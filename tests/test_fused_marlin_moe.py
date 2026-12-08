@@ -2113,8 +2113,9 @@ def test_fused_marlin_moe_w8a16(precision, config, dtype, _unused):
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend", reason="Ascend split-K projection"
 )
-def test_fused_marlin_moe_bf16_split_range():
-    k, n = 4096, 256
+@pytest.mark.parametrize("n", [256, 1024], ids=["split_k", "wide_interval"])
+def test_fused_marlin_moe_bf16_split_range(n):
+    k = 4096
     device = flaggems_vllm.device
     x = torch.ones((1, k), dtype=torch.bfloat16, device=device)
     w1 = torch.full((1, 2 * n, k), 129, dtype=torch.uint8, device=device)

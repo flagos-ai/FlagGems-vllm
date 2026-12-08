@@ -73,13 +73,19 @@ def supports_cann91_pipeline():
 def use_expert_panel(bits, dtype, k, n, bm, r, e, cores) -> bool:
     return (
         bits == 8
-        and dtype == torch.float16
         and bm == 128
         and supports_cann91_pipeline()
         and (
-            (k == 4096 and n == 256 and r >= e * 256 and e >= cores)
+            (
+                dtype in (torch.float16, torch.bfloat16)
+                and k == 4096
+                and n == 256
+                and r >= e * 256
+                and e >= cores
+            )
             or (
-                n > 256
+                dtype == torch.float16
+                and n > 256
                 and k % 256 == 0
                 and n % 256 == 0
                 and r >= e * (128 if e < cores else 64)
@@ -705,12 +711,18 @@ def project_route_intervals(
                 iteration += 2
             tl.store(Partial + (tile + pid) * 512 + tl.arange(0, 512)[None, :], acc)
     if VECTOR:
-        drain_weight_ring(iteration, 4)
+        drain_weight_ring(iteration, 4 if Work.dtype.element_ty == tl.float16 else 2)
 
 
 @triton.jit
 def read_route_projection(
-    Partial, tile, lanes, K: tl.constexpr, TILES: tl.constexpr, GRID: tl.constexpr
+    Partial,
+    tile,
+    lanes,
+    K: tl.constexpr,
+    TILES: tl.constexpr,
+    GRID: tl.constexpr,
+    DTYPE: tl.constexpr,
 ):
     # Invert the integer interval partition. Fragments for a tile are adjacent
     # at tile + core_id and are added in their original K order.
@@ -722,7 +734,7 @@ def read_route_projection(
     value = tl.load(offset)
     for fragment in range(1, last - first + 1):
         value += tl.load(offset + fragment * 512)
-    return value.to(tl.float16).to(tl.float32)
+    return value.to(DTYPE).to(tl.float32)
 
 
 @triton.jit
@@ -773,7 +785,13 @@ def small_route_interval_kernel(
             col = block % (N // 256) * 256
             tile = route * (2 * N // 512) + col // 512
             gate = read_route_projection(
-                GateUp, tile, col % 512 + lanes, K, routes * (2 * N // 512), GRID
+                GateUp,
+                tile,
+                col % 512 + lanes,
+                K,
+                routes * (2 * N // 512),
+                GRID,
+                X.dtype.element_ty,
             )
             up = read_route_projection(
                 GateUp,
@@ -782,6 +800,7 @@ def small_route_interval_kernel(
                 K,
                 routes * (2 * N // 512),
                 GRID,
+                X.dtype.element_ty,
             )
             tl.store(Activated + route * N + col + lanes, silu_mul(gate, up))
         tle.dsa.ascend.sync_block_all("all", 10)
@@ -797,7 +816,13 @@ def small_route_interval_kernel(
                 route = row * T + slot
                 tile = route * (K // 512) + col // 512
                 value = read_route_projection(
-                    Projected, tile, col % 512 + lanes, N, routes * (K // 512), GRID
+                    Projected,
+                    tile,
+                    col % 512 + lanes,
+                    N,
+                    routes * (K // 512),
+                    GRID,
+                    X.dtype.element_ty,
                 )
                 acc += value * tl.load(Probabilities + route).to(tl.float32)
             tl.store(Output + row * K + col + lanes, acc)
@@ -827,7 +852,12 @@ def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
     g = get_device_core_counts(x.device)[0]
     fp16_int8 = bits == 8 and x.dtype == torch.float16
     split_projection = bits == 8 and k == 4096 and n == 256
-    wide_projection = fp16_int8 and k % 1024 == 0 and n % 1024 == 0
+    wide_projection = (
+        bits == 8
+        and k % 1024 == 0
+        and n % 1024 == 0
+        and (fp16_int8 or supports_cann91_pipeline())
+    )
     if wide_projection:
         routes = m * t
         g = min(
@@ -841,7 +871,10 @@ def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
             routes * k + (g - 1) * 512, device=x.device, dtype=torch.float32
         )
         activated = torch.empty((routes, n), device=x.device, dtype=x.dtype)
-        decode_buffer = torch.empty(g * 4 * 512 * 128, device=x.device, dtype=x.dtype)
+        stages = 4 if fp16_int8 else 2
+        decode_buffer = torch.empty(
+            g * stages * 512 * 128, device=x.device, dtype=x.dtype
+        )
         small_route_interval_kernel[(g,)](
             x,
             w1,
@@ -1603,11 +1636,14 @@ def grouped_route_geometry(m, t, e, k, n, bits, dtype, portable_int8=False):
             bm = 64
     use_small_m = (
         bits == 8
-        and dtype == torch.float16
         and k == 4096
         and n == 256
         and bm in (16, 32)
         and r <= e * 16
+        and (
+            dtype == torch.float16
+            or (dtype == torch.bfloat16 and supports_cann91_pipeline())
+        )
     )
     if use_small_m:
         bm = 8 if r <= 4 * e else 16
