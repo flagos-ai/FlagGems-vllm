@@ -699,8 +699,9 @@ def dequantize_k_stages(
     )
     tl.static_assert((STAGES & (STAGES - 1)) == 0)
     VBN: tl.constexpr = BN // 2
+    # BF16 decode widens to FP32 before scaling, so it needs more UB per row.
     MAX_ROWS: tl.constexpr = (
-        256 if BITS == 8 and Work.dtype.element_ty == tl.float16 else 64
+        (256 if Work.dtype.element_ty == tl.float16 else 128) if BITS == 8 else 64
     )
     CB: tl.constexpr = VBN if VBN <= MAX_ROWS else MAX_ROWS
     ns = tl.arange(0, CB)
@@ -913,13 +914,22 @@ def load_weight_tile(
     group_bytes: tl.constexpr = 128 // (8 // BITS)
     groups: tl.constexpr = K // 128
     base = (expert.to(tl.int64) * groups + kb) * N + col
-    if BITS == 8 and S.dtype.element_ty == tl.float16 and RB == 256:
-        # Keep the expert-bank base separate from the 2-D DMA tile on CANN 9.1.
+    if BITS == 8 and (
+        (S.dtype.element_ty == tl.float16 and RB == 256)
+        or (S.dtype.element_ty == tl.bfloat16 and (RB & (RB - 1)) == 0)
+    ):
+        # Keep the expert-bank base separate from the 2-D DMA tile.
         rows = tl.arange(0, RB)
         columns = tl.arange(0, 128)
         packed = tl.load(Q + base * 128 + rows[:, None] * 128 + columns[None, :])
         scale = tl.load(S + base + rows)
-        return packed.to(tl.int8, bitcast=True).to(tl.float16) * scale[:, None]
+        signed = packed.to(tl.int8, bitcast=True)
+        if S.dtype.element_ty == tl.bfloat16:
+            return (signed.to(tl.float32) * scale[:, None].to(tl.float32)).to(
+                tl.bfloat16
+            )
+        else:
+            return signed.to(tl.float16) * scale[:, None]
     elif RB & (RB - 1):
         tl.static_assert(BITS == 8)
         p = tl.make_block_ptr(

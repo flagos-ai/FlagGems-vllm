@@ -485,7 +485,7 @@ def decode_route_projection(
             512,
             8,
         )
-    drain_weight_ring(iteration, 4)
+    drain_weight_ring(iteration, 4 if Work.dtype.element_ty == tl.float16 else 2)
 
 
 @triton.jit
@@ -590,15 +590,15 @@ def small_fused_kernel(
             act_col = act_block % tl.cdiv(N, 256) * 256 + tl.arange(0, 256)
             if SPLITS > 1:
                 # Accumulate partial products in FP32, then apply the original
-                # FP16 projection boundary before evaluating SwiGLU in FP32.
+                # activation dtype boundary before evaluating SwiGLU in FP32.
                 av = tl.full((256,), 0, tl.float32)
                 bv = tl.full((256,), 0, tl.float32)
                 for part in tl.static_range(SPLITS):
                     base = (act_row * SPLITS + part) * 512 + act_col
                     av += tl.load(h + base)
                     bv += tl.load(h + base + 256)
-                av = av.to(tl.float16).to(tl.float32)
-                bv = bv.to(tl.float16).to(tl.float32)
+                av = av.to(X.dtype.element_ty).to(tl.float32)
+                bv = bv.to(X.dtype.element_ty).to(tl.float32)
             else:
                 av = tl.load(h + act_row * N * 2 + act_col, act_col < N, other=0).to(
                     tl.float32
@@ -826,7 +826,7 @@ def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
     t = ids.shape[1]
     g = get_device_core_counts(x.device)[0]
     fp16_int8 = bits == 8 and x.dtype == torch.float16
-    split_projection = fp16_int8 and k == 4096 and n == 256
+    split_projection = bits == 8 and k == 4096 and n == 256
     wide_projection = fp16_int8 and k % 1024 == 0 and n % 1024 == 0
     if wide_projection:
         routes = m * t

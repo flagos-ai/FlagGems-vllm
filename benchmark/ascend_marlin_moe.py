@@ -175,13 +175,11 @@ class AscendMarlinBenchmark(MarlinBenchmark):
     def __init__(self, bits):
         self.bits = bits
         if bits == 4:
-            dtype = torch.bfloat16
             tokens = (1, 4, 8, 16, 32, 64, 128, 256)
         else:
-            dtype = torch.float16
             tokens = (1, 16, 64, 256, 1024, 4096, 16384)
         super().__init__(
-            f"fused_marlin_moe_w{bits}a16", self.native_apply, dtypes=[dtype]
+            f"fused_marlin_moe_w{bits}a16", self.native_apply, dtypes=[torch.bfloat16]
         )
         self.base_variant = "int4" if bits == 4 else "bf16"
         self.DEFAULT_SHAPES = core_shapes(tokens)

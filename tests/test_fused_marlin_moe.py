@@ -2111,6 +2111,28 @@ def test_fused_marlin_moe_w8a16(precision, config, dtype, _unused):
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend split-K projection"
+)
+def test_fused_marlin_moe_bf16_split_range():
+    k, n = 4096, 256
+    device = flaggems_vllm.device
+    x = torch.ones((1, k), dtype=torch.bfloat16, device=device)
+    w1 = torch.full((1, 2 * n, k), 129, dtype=torch.uint8, device=device)
+    w2 = torch.full((1, k, n), 129, dtype=torch.uint8, device=device)
+    s1 = torch.full((1, 2 * n, k // 128), 2**-17, dtype=x.dtype, device=device)
+    s1[:, :n] = 32
+    s2 = torch.full((1, k, n // 128), 1 / n, dtype=x.dtype, device=device)
+    ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    probs = torch.ones((1, 1), dtype=torch.float32, device=device)
+    actual = flaggems_vllm.fused_marlin_moe(
+        x, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
+    )
+    # The gate sums to 131072. Rounding it to FP16 would overflow before SwiGLU.
+    gems_assert_equal(actual, to_reference(torch.full_like(x, 4096)))
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend", reason="Ascend FP16 INT8 projections"
 )
 @pytest.mark.parametrize(("tokens", "n"), [(1, 1024), (513, 1024), (1025, 8192)])
