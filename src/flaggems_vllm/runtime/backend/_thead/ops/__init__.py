@@ -76,7 +76,12 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
     get_num_sampled_and_rejected,
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
+    mamba_mixer2,
+    mamba_mixer2_forward,
+)
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
+from flaggems_vllm.runtime.backend._thead.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
@@ -128,7 +133,10 @@ __all__ = [
     "indexer_k_quant_and_cache",
     "inplace_fused_experts",
     "int8_einsum",
+    "mamba_mixer2",
+    "mamba_mixer2_forward",
     "megapreattention",
+    "moe_permute",
     "moe_unpermute",
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
