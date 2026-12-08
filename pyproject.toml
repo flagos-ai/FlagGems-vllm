@@ -86,11 +86,10 @@ hygon = [
 ]
 
 mthreads = [
-    "torchada==0.1.115",
+    # optest prepares the image-provided torchada before installing this extra.
     # tvm_ffi imports ml_dtypes from its Cython init without declaring it, and
-    # ml_dtypes 0.7 is built against the NumPy 2 C-API: 0.6 is the newest build
-    # that loads on the NumPy 1.26 every MUSA image runs.
-    "ml_dtypes<0.7",
+    # ml_dtypes 0.6 requires NumPy 2; the MUSA image provides NumPy 1.26.
+    "ml_dtypes<0.6",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",

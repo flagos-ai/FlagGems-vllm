@@ -393,7 +393,7 @@ def triton_grouped_topk_fused_small_expert_count_kernel(
             score_sigmoid,
             mask=(rows[:, None, None] < row_len)
             & (groups[None, :, None] < num_groups)
-            & (group_experts[None, :, None] < num_experts_per_group),
+            & (group_experts[None, None, :] < num_experts_per_group),
         )
         bias_val = tl.load(
             routing_bias_ptr + bias_offs,
@@ -813,6 +813,8 @@ def grouped_topk(
             f"bias length ({len(bias)}) must match num_experts ({num_experts})"
         )
 
+    scores = scores.contiguous()
+    bias = bias.contiguous()
     num_experts_per_group = num_experts // n_group
 
     if scores.dtype == torch.float32:
