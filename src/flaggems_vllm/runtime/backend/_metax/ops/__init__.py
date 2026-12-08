@@ -70,6 +70,7 @@ from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._metax.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._metax.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._metax.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._metax.ops.per_token_group_quant_fp8 import (
@@ -130,6 +131,7 @@ __all__ = [
     "inplace_fused_experts",
     "int8_einsum",
     "mamba_mixer",
+    "marlin_gemm",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
