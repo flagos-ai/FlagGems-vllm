@@ -77,6 +77,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import quantize_gdn_stat
 from flaggems_vllm.runtime.backend._hygon.ops.gemma_rms_norm import (  # noqa: F401
     gemma_rms_norm,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._hygon.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._hygon.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -86,6 +89,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.lightning_indexer import lightning
 from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
+from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
@@ -147,12 +151,16 @@ __all__ = [
     "gdn_w8a16",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
     "ihc_pre",
     "inplace_fused_experts",
     "int8_einsum",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",
+    "matmul_persistent",
     "megamoe_int8",
     "mhc_pre_broadcast",
     "moe_permute",

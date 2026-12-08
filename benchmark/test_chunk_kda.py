@@ -329,6 +329,20 @@ class _CumulativeBenchmark(_KdaBenchmark):
             yield q, k, v, g64, g16, beta, scale, h0
 
 
+class _FusedGateBenchmark(_KdaBenchmark):
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            q, k, v, _, _ = _chunk_inputs(shape, dtype, self.device)
+            b, t, h, kk, _ = shape
+            raw_g = (2.0 * torch.randn(b, t, h, kk, device=self.device)).to(dtype)
+            raw_beta = torch.randn(b, t, h, device=self.device).to(dtype)
+            a_log = torch.log(torch.rand(h, device=self.device) * 15.0 + 1.0)
+            g_bias = (torch.randn(h, kk, device=self.device) * 0.1).to(torch.float32)
+            vv = shape[4]
+            h0 = torch.zeros(b, h, kk, vv, device=self.device, dtype=torch.float32)
+            yield q, k, v, raw_g, raw_beta, a_log, g_bias, _scale(shape), h0
+
+
 class _GateBenchmark(_KdaBenchmark):
     def set_shapes(self, shape_file_path=None):
         # The gate kernel is elementwise over B*T*H*K; use the token count that
@@ -397,7 +411,48 @@ def test_chunk_kda_fwd_with_cumulative_g():
     bench.run()
 
 
-@pytest.mark.chunk_kda
+@pytest.mark.chunk_kda_with_fused_gate_fwd
+def test_chunk_kda_with_fused_gate_fwd():
+    def _official(q, k, v, raw_g, raw_beta, a_log, g_bias, scale, h0):
+        return _vllm_kda().chunk_kda_with_fused_gate_fwd(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            a_log,
+            g_bias,
+            scale,
+            h0,
+            False,
+            lower_bound=-5.0,
+        )
+
+    def _gems(q, k, v, raw_g, raw_beta, a_log, g_bias, scale, h0):
+        return gems.chunk_kda_with_fused_gate_fwd(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            a_log,
+            g_bias,
+            scale,
+            h0,
+            False,
+            -5.0,
+        )
+
+    bench = _FusedGateBenchmark(
+        op_name="chunk_kda_with_fused_gate_fwd",
+        torch_op=_reference(_official),
+        gems_op=_gems,
+        dtypes=[torch.float16, torch.bfloat16],
+    )
+    bench.run()
+
+
+@pytest.mark.fused_kda_gate_beta
 def test_fused_kda_gate_beta():
     kda = _vllm_kda()
     beta_fn = getattr(kda, "_fused_kda_gate_beta", None)

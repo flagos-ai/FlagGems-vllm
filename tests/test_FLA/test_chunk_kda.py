@@ -41,6 +41,15 @@ except (ModuleNotFoundError, AttributeError):
     from flaggems_vllm.ops.FLA import chunk_kda_fwd_with_cumulative_g
 
 try:
+    chunk_kda_with_fused_gate_fwd = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).chunk_kda_with_fused_gate_fwd
+except (ModuleNotFoundError, AttributeError):
+    # The T-Head package exports the gates but keeps this name in its private
+    # ``chunk_kda`` module; the ops binding re-exports it either way.
+    from flaggems_vllm.ops.FLA import chunk_kda_with_fused_gate_fwd
+
+try:
     fused_kda_gate = import_module(
         f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
     ).fused_kda_gate
@@ -1009,3 +1018,81 @@ def test_fused_kda_gate_beta_matches_torch_reference(dtype, lower_bound):
         rtol=GATE_RTOL,
         msg="gate vs fused_kda_gate",
     )
+
+
+def _make_fused_gate_kda_inputs(*, seq_len, heads, key_dim, value_dim, dtype):
+    """Raw q/k/v/g/beta plus the gate parameters of the fused-gate forward."""
+    device = flaggems_vllm.device
+    torch.manual_seed(2026)
+    qk_shape = (1, seq_len, heads, key_dim)
+    q = torch.randn(qk_shape, device=device, dtype=dtype)
+    k = torch.randn(qk_shape, device=device, dtype=dtype)
+    v = torch.randn(1, seq_len, heads, value_dim, device=device, dtype=dtype)
+    raw_g = torch.randn(qk_shape, device=device, dtype=dtype) * 0.25
+    raw_beta = torch.randn(1, seq_len, heads, device=device, dtype=dtype)
+    A_log = torch.log(
+        torch.empty(heads, device=device, dtype=torch.float32).uniform_(1, 16)
+    )
+    g_bias = torch.randn(heads, key_dim, device=device, dtype=torch.float32)
+    initial_state = torch.randn(
+        1, heads, key_dim, value_dim, device=device, dtype=torch.float32
+    )
+    return q, k, v, raw_g, raw_beta, A_log, g_bias, initial_state
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("T, H, K, V", FUSED_GATE_KDA_CASES)
+@torch.inference_mode()
+@pytest.mark.chunk_kda_with_fused_gate_fwd
+def test_chunk_kda_with_fused_gate_fwd_matches_torch_reference(T, H, K, V, dtype):
+    """One-shot fused-gate forward vs the fp32 recurrent reference.
+
+    The entry takes the raw gate plus ``A_log``/``g_bias`` and applies the
+    activation, the beta sigmoid and the in-chunk cumulative gate itself, so
+    ``_reference_chunk_kda`` sees the same raw inputs and the comparison also
+    checks the gate/beta plumbing against the gate-then-forward path.  Backends
+    that hoist the gate (Ascend) quantise it to the input dtype first, hence the
+    wider 2% budget.
+    """
+    q, k, v, raw_g, raw_beta, A_log, g_bias, h0 = _make_fused_gate_kda_inputs(
+        seq_len=T, heads=H, key_dim=K, value_dim=V, dtype=dtype
+    )
+    scale = K**-0.5
+
+    o, ht = chunk_kda_with_fused_gate_fwd(
+        q,
+        k,
+        v,
+        raw_g,
+        raw_beta,
+        A_log,
+        g_bias,
+        scale=scale,
+        initial_state=h0,
+        output_final_state=True,
+        lower_bound=LOWER_BOUND,
+        chunk_size=16,
+    )
+
+    assert o.shape == v.shape
+    assert o.dtype == dtype
+    assert ht is not None
+    assert torch.isfinite(o).all()
+    assert torch.isfinite(ht).all()
+
+    expected, expected_final = _reference_chunk_kda(
+        q,
+        k,
+        v,
+        raw_g,
+        raw_beta,
+        scale=scale,
+        initial_state=h0,
+        output_final_state=True,
+        A_log=A_log,
+        dt_bias=g_bias,
+        state_v_first=True,
+        cu_seqlens=None,
+    )
+    _assert_close("o", o, expected, ref_source="torch")
+    _assert_close("ht", ht, expected_final, ref_source="torch")
