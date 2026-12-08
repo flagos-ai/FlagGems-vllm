@@ -83,6 +83,7 @@ from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
     per_token_group_quant_fp8,
 )
 from flaggems_vllm.runtime.backend._thead.ops.persistent_topk import persistent_topk
+from flaggems_vllm.runtime.backend._thead.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._thead.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._thead.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
@@ -133,6 +134,7 @@ __all__ = [
     "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
+    "ple_conv",
     "qsa_prepare",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
