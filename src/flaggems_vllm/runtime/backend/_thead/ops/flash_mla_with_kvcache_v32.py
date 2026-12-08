@@ -30,13 +30,11 @@ Q carries NoPE and RoPE concatenated (head_dim_k = 576), so
 S = Q_nope K_nope^T + Q_rope K_rope^T is two dots, and O += P V reads the NoPE
 tile again as V.
 """
-
 import torch
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
 
-from flaggems_vllm.ops.flash_mla_with_kvcache_common import combine, sink_factor
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common import (
     BLOCK_N,
     COMBINE_HEADS,
@@ -45,6 +43,8 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_common impo
     LN2,
     LOG2E,
     PARTS,
+    combine,
+    sink_factor,
 )
 
 NOPE_DIM = tl.constexpr(512)  # d_v as well: V is the NoPE block

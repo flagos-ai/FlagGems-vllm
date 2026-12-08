@@ -1044,6 +1044,7 @@ def _sparse_decode_dispatch(
                 out=out,
                 lse=lse,
                 sm_scale=softmax_scale,
+                sched_meta=sched_meta,
             )
             return
 
