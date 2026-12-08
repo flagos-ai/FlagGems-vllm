@@ -544,3 +544,30 @@ def test_public_capability_hook_checks_core_before_execution(
 def test_public_core_capabilities_are_available_in_validation_environment():
     assert bounded.chunk_kda_with_safe_gate._is_available()
     assert bounded.fused_recurrent_kda._is_available()
+
+
+def test_kda64_import_vllm_fla_falls_back_across_vllm_layouts(monkeypatch):
+    from flaggems_vllm.ops import kda64
+
+    attempted = []
+    legacy_mod = object()
+
+    def fake_import(name):
+        attempted.append(name)
+        if name == "vllm.model_executor.layers.fla.ops.kda":
+            return legacy_mod
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(kda64, "import_module", fake_import)
+    assert kda64._import_vllm_fla("kda") is legacy_mod
+    assert attempted == [
+        "vllm.third_party.flash_linear_attention.ops.kda",
+        "vllm.model_executor.layers.fla.ops.kda",
+    ]
+
+    def always_missing(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(kda64, "import_module", always_missing)
+    with pytest.raises(ImportError, match="missing_submod"):
+        kda64._import_vllm_fla("missing_submod")
