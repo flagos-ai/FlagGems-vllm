@@ -139,6 +139,7 @@ def _counted_spatial_pv(
     table,
     requests,
     query_rows,
+    words,
     counts,
     scores,
     sink,
@@ -187,8 +188,9 @@ def _counted_spatial_pv(
             correction = tl.exp(maximum - anchor)
             denominator = denominator * correction + tl.sum(weight, 1)
             addr = block.to(tl.int64) * 64 + lane
-            # Avoid reading values that were never selected by this pack.
-            need = tl.sum(hits, 0) > 0
+            # The pack bitmap already records which value slots are needed.
+            bits = tl.load(words + local_pack * (CONTEXT // 32) + token // 32)
+            need = ((bits.to(tl.uint32) >> (token % 32)) & 1) != 0
             v = tl.load(kv + addr[:, None] * 576 + d[None, :], need[:, None], other=0)
             acc = tl.dot(
                 weight.to(tl.bfloat16),
@@ -420,6 +422,7 @@ def flash_mla_sparse_spatial_prefill(
                 block_table,
                 pack_request_ids,
                 pack_query_rows,
+                words,
                 counts,
                 scores,
                 attn_sink,
