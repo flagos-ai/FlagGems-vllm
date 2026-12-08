@@ -310,7 +310,6 @@ def dispatch_vendor_sparse(
                     out=out,
                     lse=lse,
                     sm_scale=(0.041666666666666664 if softmax_scale is None else softmax_scale),
-                    sched_meta=sched_meta,
                     scale_fmt=scale_fmt,
                 )
                 return out, lse
@@ -421,7 +420,6 @@ def dispatch_vendor_sparse(
             out=out,
             lse=lse,
             sm_scale=softmax_scale,
-            sched_meta=sched_meta,
             scale_fmt=scale_fmt,
         )
         return out, lse

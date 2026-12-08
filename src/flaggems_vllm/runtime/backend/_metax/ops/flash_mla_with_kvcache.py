@@ -600,10 +600,8 @@ def sparse_decode_v32(
     out,
     lse,
     sm_scale,
-    sched_meta=None,
     scale_fmt=None,
 ):
-    del sched_meta
     batch = q.shape[0]
     topk = indices.shape[-1]
     page_size = kv.shape[1]

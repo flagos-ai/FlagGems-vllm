@@ -50,7 +50,6 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
     combine_uniform_many,
     dispatch_vendor_sparse,
     model1_inputs_supported,
-    optimal_uniform_parts,
     sink_factor,
     uniform_part_range,
     v32_inputs_supported,
@@ -1767,6 +1766,32 @@ def sparse_decode_model1(
     )
 
 
+def _choose_v32_parts(batch: int, tiles: int, max_parts: int) -> int:
+    """Pick PH1 V32 partition count balancing occupancy against straddle/combine cost."""
+    total_tiles = batch * tiles
+    if total_tiles <= max_parts:
+        return total_tiles
+    opt_tiles = (total_tiles + max_parts - 1) // max_parts
+    # Prefer whole-request partitions (zero combine, zero request straddling) when
+    # the extra tiles/MP stays within the ~6-tile combine + straddle cost.
+    reqs_per_part = (batch + max_parts - 1) // max_parts
+    if batch % reqs_per_part == 0:
+        whole_parts = batch // reqs_per_part
+        if reqs_per_part * tiles <= opt_tiles + 6:
+            return whole_parts
+    # For small batches, prefer the largest exact divisor of tiles fitting in
+    # max_parts so every CTA owns one request without straddling.
+    if batch < max_parts:
+        max_splits = min(tiles, max_parts // batch)
+        margin = 3 if batch <= 8 else 1
+        for splits in range(max_splits, 0, -1):
+            if tiles % splits == 0:
+                if tiles // splits <= opt_tiles + margin:
+                    return batch * splits
+                break
+    return max_parts
+
+
 def sparse_decode_v32(
     q,
     kv,
@@ -1776,10 +1801,8 @@ def sparse_decode_v32(
     out,
     lse,
     sm_scale,
-    sched_meta=None,
     scale_fmt=None,
 ):
-    del sched_meta, scale_fmt
     batch = q.shape[0]
     topk = indices.shape[-1]
     kv_u8 = kv.view(torch.uint8)
@@ -1787,7 +1810,7 @@ def sparse_decode_v32(
     page_stride = kv_u8.stride(0)
     is_contig = page_stride == page_size * KV_TOKEN_BYTES_V32.value
     tiles = triton.cdiv(topk, TOKEN_TILE.value)
-    parts = optimal_uniform_parts(batch, tiles, _mp_count(q.device.index or 0))
+    parts = _choose_v32_parts(batch, tiles, _mp_count(q.device.index or 0))
     whole_only = batch % parts == 0
     if whole_only:
         partial = partial_lse = lse
@@ -1825,16 +1848,14 @@ def sparse_decode_v32(
         extern_libs=_extern_libs(),
     )
     if not whole_only:
-        if batch <= 8 and parts >= (32 if batch > 4 else 16):
+        if batch <= 4 and parts >= 16:
             max_splits = triton.next_power_of_2(
                 min(parts, (parts + batch - 1) // batch + 1)
             )
             if batch <= 2:
                 block_d, chunk, warps = 64, min(16, max_splits), 2 if batch == 1 else 1
-            elif batch <= 4:
-                block_d, chunk, warps = 128, min(8, max_splits), 1
             else:
-                block_d, chunk, warps = 512, min(4, max_splits), 2
+                block_d, chunk, warps = 128, min(8, max_splits), 1
             combine_uniform_many[(batch * 64 * (512 // block_d),)](
                 partial,
                 partial_lse,

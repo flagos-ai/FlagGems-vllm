@@ -539,10 +539,8 @@ def sparse_decode_v32(
     out,
     lse,
     sm_scale,
-    sched_meta=None,
     scale_fmt=None,
 ):
-    del sched_meta, scale_fmt
     batch = q.shape[0]
     topk = indices.shape[-1]
     if kv.dtype is not torch.uint8:
