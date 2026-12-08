@@ -524,7 +524,7 @@ def _ascend_kda_recoverssm_verify_kernel(
                 )
 
 
-def _launch(kernel_args, batch, num_heads, device, window_valid=None, **meta):
+def _launch(kernel_args, batch, num_heads, device, **meta):
     pair = meta["SPEC_QUERY_LEN"] in (2, 4, 8) and meta["K"] == meta["V"] == 128
     cores = _vector_core_count(device)
     grid = lambda cfg: (  # noqa: E731
@@ -533,6 +533,7 @@ def _launch(kernel_args, batch, num_heads, device, window_valid=None, **meta):
             batch * num_heads * (1 if pair else triton.cdiv(meta["V"], cfg["BV"])),
         ),
     )
+    window_valid = torch.ones((), device=device, dtype=torch.int32)
     _ascend_kda_recoverssm_verify_kernel[grid](
         *kernel_args[:15],
         kernel_args[0].size(1),
@@ -546,6 +547,9 @@ def _launch(kernel_args, batch, num_heads, device, window_valid=None, **meta):
         enable_auto_blockify=False,
         **meta,
     )
+    torch._assert_async(
+        window_valid, "KDA RecoverSSM request exceeds spec_query_len or token bounds"
+    )
 
 
-kda_recoverssm_verify = _make_kda_verify(_launch)
+kda_recoverssm_verify = _make_kda_verify(_launch, checks_windows=True)

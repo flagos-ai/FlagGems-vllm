@@ -20,9 +20,7 @@ from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
 
 # Some vendor backends do not implement Triton device assertions reliably.
-_NVIDIA_WINDOW_CHECK = runtime.device.vendor_name == "nvidia"
-_ASCEND_WINDOW_CHECK = runtime.device.vendor_name == "ascend"
-_IN_KERNEL_WINDOW_CHECK = _NVIDIA_WINDOW_CHECK or _ASCEND_WINDOW_CHECK
+_DEVICE_WINDOW_ASSERT = runtime.device.vendor_name in ("nvidia", "mthreads")
 
 
 @triton.jit
@@ -419,18 +417,21 @@ def _kda_recoverssm_verify_kernel(
     )
 
 
-def _launch(kernel_args, batch, num_heads, device, window_valid=None, **meta):
+def _launch(kernel_args, batch, num_heads, device, **meta):
     grid = lambda cfg: (
         triton.cdiv(meta["V"], cfg["BV"]),
         batch,
         num_heads,
     )  # noqa: E731
-    if _NVIDIA_WINDOW_CHECK:
+    if _DEVICE_WINDOW_ASSERT:
         # Emit the window assertion even with TRITON_DEBUG unset. Enabling
         # unrelated overflow instrumentation here would tax every pointer offset.
         meta.update(debug=True, sanitize_overflow=False)
     _kda_recoverssm_verify_kernel[grid](
-        *kernel_args, kernel_args[0].size(1), CHECK_WINDOWS=_NVIDIA_WINDOW_CHECK, **meta
+        *kernel_args,
+        kernel_args[0].size(1),
+        CHECK_WINDOWS=_DEVICE_WINDOW_ASSERT,
+        **meta,
     )
 
 
@@ -449,7 +450,7 @@ def _check_query_windows(
     tl.store(valid_ptr, valid)
 
 
-def _make_kda_verify(launch):
+def _make_kda_verify(launch, *, checks_windows):
     """Expose the two vLLM host signatures with the same backend launch."""
 
     def kda_recoverssm_verify(
@@ -492,6 +493,7 @@ def _make_kda_verify(launch):
             spec_query_len,
             out,
             by_block=False,
+            checks_windows=checks_windows,
         )
 
     def verify_block_cache(
@@ -529,6 +531,7 @@ def _make_kda_verify(launch):
             spec_query_len,
             out,
             by_block=True,
+            checks_windows=checks_windows,
         )
 
     @wraps(kda_recoverssm_verify)
@@ -566,6 +569,7 @@ def _verify(
     out,
     *,
     by_block,
+    checks_windows,
 ) -> torch.Tensor:
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
@@ -642,10 +646,7 @@ def _verify(
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
     # An empty compute grid has no program to validate the offsets.
     has_compute_grid = total_tokens and num_heads and value_dim
-    window_valid = None
-    if batch and _ASCEND_WINDOW_CHECK and has_compute_grid:
-        window_valid = torch.ones((), device=device, dtype=torch.int32)
-    elif batch and (not _IN_KERNEL_WINDOW_CHECK or not has_compute_grid):
+    if batch and (not checks_windows or not has_compute_grid):
         valid = torch.empty((), device=device, dtype=torch.int32)
         _check_query_windows[(1,)](
             query_start_loc,
@@ -659,7 +660,7 @@ def _verify(
         torch._assert_async(
             valid, "KDA RecoverSSM request exceeds spec_query_len or token bounds"
         )
-    if total_tokens == 0:
+    if not has_compute_grid:
         return out
 
     block_k = triton.next_power_of_2(key_dim)
@@ -702,7 +703,6 @@ def _verify(
         batch,
         num_heads,
         device,
-        window_valid=window_valid,
         K=key_dim,
         V=value_dim,
         BK=block_k,
@@ -711,12 +711,7 @@ def _verify(
         USE_LOWER_BOUND=use_lower_bound,
         WORKLOAD_BUCKET=workload_bucket,
     )
-    if window_valid is not None:
-        torch._assert_async(
-            window_valid,
-            "KDA RecoverSSM request exceeds spec_query_len or token bounds",
-        )
     return out
 
 
-kda_recoverssm_verify = _make_kda_verify(_launch)
+kda_recoverssm_verify = _make_kda_verify(_launch, checks_windows=_DEVICE_WINDOW_ASSERT)

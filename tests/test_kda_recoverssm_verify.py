@@ -380,7 +380,7 @@ def test_ragged_window_with_partial_key_and_value_tiles():
         assert (buf.transpose(1, 2)[~written.to(buf.device)] == -37).all()
 
 
-def _run_overlong_window(by_block):
+def _overlong_window_inputs(by_block):
     case = Case("overlong", [6, 2], window=4, heads=1, head_dim=32)
     inputs = build(case, torch.float16, gems.device)
     if by_block:
@@ -392,20 +392,25 @@ def _run_overlong_window(by_block):
         inputs["kg_cache"] = records.key_gate.new_empty(
             (rows, *records.key_gate.shape[1:])
         )
-    if gems.vendor_name == "nvidia":
-        # Warm the same specialization with valid offsets before triggering the
-        # assertion. The second launch must read the changed device metadata.
+    return inputs
+
+
+def _check_device_window_assert(by_block):
+    inputs = _overlong_window_inputs(by_block)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            torch,
+            "_assert_async",
+            lambda *args: pytest.fail("unexpected host assertion"),
+        )
+        # Warm a valid window, then change the offsets in the same device buffer.
         inputs["query_start_loc"][1] = 4
         gems.kda_recoverssm_verify(**inputs)
         torch_device_fn.synchronize()
         inputs["query_start_loc"][1] = 6
-    gems.kda_recoverssm_verify(**inputs)
-    torch_device_fn.synchronize()
-
-
-def _check_cuda_window_assert(by_block):
-    with pytest.raises(RuntimeError, match="device-side assert"):
-        _run_overlong_window(by_block)
+        with pytest.raises(RuntimeError, match="device-side assert"):
+            gems.kda_recoverssm_verify(**inputs)
+            torch_device_fn.synchronize()
 
 
 @pytest.mark.kda_recoverssm_verify
@@ -413,10 +418,10 @@ def _check_cuda_window_assert(by_block):
     "by_block", [False, True], ids=["request_rows", "physical_blocks"]
 )
 def test_request_exceeds_window(monkeypatch, by_block):
-    if gems.vendor_name == "nvidia":
-        # A failed in-kernel CUDA assertion invalidates the context.
+    if gems.vendor_name in ("nvidia", "mthreads"):
+        # A failed device assertion can invalidate the accelerator context.
         child = multiprocessing.get_context("spawn").Process(
-            target=_check_cuda_window_assert, args=(by_block,)
+            target=_check_device_window_assert, args=(by_block,)
         )
         child.start()
         child.join()
@@ -429,5 +434,12 @@ def test_request_exceeds_window(monkeypatch, by_block):
     monkeypatch.setattr(
         torch, "_assert_async", lambda valid, msg: assert_async(valid.cpu(), msg)
     )
+    inputs = _overlong_window_inputs(by_block)
     with pytest.raises(RuntimeError, match="spec_query_len"):
-        _run_overlong_window(by_block)
+        gems.kda_recoverssm_verify(**inputs)
+        torch_device_fn.synchronize()
+    if gems.vendor_name == "ascend":
+        # The ops export uses the generic launcher even on Ascend.
+        with pytest.raises(RuntimeError, match="spec_query_len"):
+            gems.ops.kda_recoverssm_verify(**inputs)
+            torch_device_fn.synchronize()
