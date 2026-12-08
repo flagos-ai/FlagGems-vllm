@@ -28,7 +28,6 @@ import argparse
 import ast
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 DYNAMIC_IMPORT_FUNCS = frozenset(
