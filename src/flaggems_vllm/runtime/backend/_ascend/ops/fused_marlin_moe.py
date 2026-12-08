@@ -73,19 +73,13 @@ def supports_cann91_pipeline():
 def use_expert_panel(bits, dtype, k, n, bm, r, e, cores) -> bool:
     return (
         bits == 8
+        and dtype in (torch.float16, torch.bfloat16)
         and bm == 128
         and supports_cann91_pipeline()
         and (
-            (
-                dtype in (torch.float16, torch.bfloat16)
-                and k == 4096
-                and n == 256
-                and r >= e * 256
-                and e >= cores
-            )
+            (k == 4096 and n == 256 and r >= e * 256 and e >= cores)
             or (
-                dtype == torch.float16
-                and n > 256
+                n > 256
                 and k % 256 == 0
                 and n % 256 == 0
                 and r >= e * (128 if e < cores else 64)
@@ -1525,7 +1519,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
                 decode_bytes += cores * 2 * 128 * 256 * 2
             if (
                 bits == 8
-                and x.dtype == torch.float16
+                and (x.dtype == torch.float16 or panel)
                 and k % 1024 == 0
                 and (2 * n) % 1024 == 0
             ):
@@ -1615,7 +1609,10 @@ def grouped_route_geometry(m, t, e, k, n, bits, dtype, portable_int8=False):
         )
         or (
             bits == 8
-            and dtype == torch.float16
+            and (
+                dtype == torch.float16
+                or (dtype == torch.bfloat16 and supports_cann91_pipeline())
+            )
             and n > 256
             and k % 256 == 0
             and n % 256 == 0

@@ -2113,23 +2113,36 @@ def test_fused_marlin_moe_w8a16(precision, config, dtype, _unused):
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend", reason="Ascend split-K projection"
 )
-@pytest.mark.parametrize("n", [256, 1024], ids=["split_k", "wide_interval"])
-def test_fused_marlin_moe_bf16_split_range(n):
-    k = 4096
+@pytest.mark.parametrize(
+    ("tokens", "experts", "k", "n", "topk", "expected"),
+    [
+        (1, 1, 4096, 256, 1, 4096),
+        (1, 1, 4096, 1024, 1, 4096),
+        (4608, 32, 1024, 1024, 2, 131072),
+    ],
+    ids=["split_k", "wide_interval", "dense_experts"],
+)
+def test_fused_marlin_moe_bf16_split_range(tokens, experts, k, n, topk, expected):
     device = flaggems_vllm.device
-    x = torch.ones((1, k), dtype=torch.bfloat16, device=device)
-    w1 = torch.full((1, 2 * n, k), 129, dtype=torch.uint8, device=device)
-    w2 = torch.full((1, k, n), 129, dtype=torch.uint8, device=device)
-    s1 = torch.full((1, 2 * n, k // 128), 2**-17, dtype=x.dtype, device=device)
-    s1[:, :n] = 32
-    s2 = torch.full((1, k, n // 128), 1 / n, dtype=x.dtype, device=device)
-    ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
-    probs = torch.ones((1, 1), dtype=torch.float32, device=device)
+    x = torch.ones((tokens, k), dtype=torch.bfloat16, device=device)
+    w1 = torch.full((experts, 2 * n, k), 129, dtype=torch.uint8, device=device)
+    w2 = torch.full((experts, k, n), 129, dtype=torch.uint8, device=device)
+    s1 = torch.full(
+        (experts, 2 * n, k // 128), 1 / (32 * k), dtype=x.dtype, device=device
+    )
+    s1[:, :n] = 131072 / k
+    s2 = torch.full(
+        (experts, k, n // 128), expected / (4096 * n), dtype=x.dtype, device=device
+    )
+    rows = torch.arange(tokens, dtype=torch.int32, device=device)
+    ids = torch.stack([(rows + slot) % min(experts, 7) for slot in range(topk)], dim=1)
+    probs = torch.full((tokens, topk), 1 / topk, dtype=torch.float32, device=device)
     actual = flaggems_vllm.fused_marlin_moe(
         x, w1, w2, None, None, s1, s2, probs, ids, QUANT_TYPE_UINT8B128
     )
-    # The gate sums to 131072. Rounding it to FP16 would overflow before SwiGLU.
-    gems_assert_equal(actual, to_reference(torch.full_like(x, 4096)))
+    # The gate is 131072 and the up projection is 1/32. The dense case also
+    # exceeds the FP16 range in the down projection and leaves most experts empty.
+    gems_assert_equal(actual, to_reference(torch.full_like(x, expected)))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -2198,9 +2211,10 @@ def test_fused_marlin_moe_w8a16_streaming_weight_updates(tokens):
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "ascend", reason="Ascend rectangular expert panels"
 )
-def test_fused_marlin_moe_w8a16_rectangular_panels():
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_marlin_moe_w8a16_rectangular_panels(dtype):
     hs, w1, w2, ref1, ref2, probs, ids, s1, s2 = _make_inputs_w8a16_int8(
-        256, 8, 3072, 1024, 4, torch.float16, flaggems_vllm.device
+        256, 8, 3072, 1024, 4, dtype, flaggems_vllm.device
     )
     # Exercise short and multi-panel experts plus the final 32 columns of the
     # 2048-column gate/up matrix. One expert has no routes.

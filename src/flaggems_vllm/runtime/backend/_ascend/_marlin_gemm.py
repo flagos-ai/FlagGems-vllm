@@ -279,7 +279,7 @@ def dot_weight_pairs(
                 ),
             )
         for half in tl.static_range(2):
-            if PANEL_N and BM >= 96 and left[half].dtype == tl.float16:
+            if PANEL_N and BM >= 96:
                 al.compile_hint(left[half], "dot_pad_only_k")
                 al.compile_hint(right[half], "dot_pad_only_k")
             acc = tl.dot(left[half], right[half], acc)
@@ -289,7 +289,7 @@ def dot_weight_pairs(
         b0 = load_cube_weight_stage(
             Work, pid, iteration, BN, PANEL_N, STREAM_FIRST, STAGE_N
         )
-        if PANEL_N and BM >= 96 and a0.dtype == tl.float16:
+        if PANEL_N and BM >= 96:
             al.compile_hint(a0, "dot_pad_only_k")
             al.compile_hint(b0, "dot_pad_only_k")
         acc = tl.dot(a0, b0, acc)
@@ -936,7 +936,12 @@ def load_weight_tile(
             Q + base * 128, (RB, 128), (128, 1), (0, 0), (RB, 128), (1, 0)
         )
         sp = tl.make_block_ptr(S + base, (RB, 1), (1, 1), (0, 0), (RB, 1), (1, 0))
-        return tl.load(p).to(tl.int8, bitcast=True).to(tl.float16) * tl.load(sp)
+        codes = tl.load(p).to(tl.int8, bitcast=True)
+        scale = tl.load(sp)
+        if S.dtype.element_ty == tl.bfloat16:
+            return (codes.to(tl.float32) * scale.to(tl.float32)).to(tl.bfloat16)
+        else:
+            return codes.to(tl.float16) * scale
     q = tl.load(Q + base * group_bytes + tl.arange(0, RB * group_bytes))
     scales = tl.load(S + base + tl.arange(0, RB))
     if BITS == 4:
@@ -1584,7 +1589,7 @@ def expert_panel_kernel(
                                 + (begin + start + rows[:, None]) * (N // 2)
                                 + col
                                 + ns[None, :],
-                                activated.to(tl.float16),
+                                activated.to(Output.dtype.element_ty),
                                 start + rows[:, None] < vector_count,
                             )
                             projection_tile += 1
@@ -1754,7 +1759,7 @@ def grouped_quantized_gemm(
     weight_offset = (
         weight_cache_offset(a.device.index)
         if bits == 8
-        and a.dtype == torch.float16
+        and (a.dtype == torch.float16 or expert_panel)
         and k % 1024 == 0
         and s.stride(1) % 1024 == 0
         else 0
