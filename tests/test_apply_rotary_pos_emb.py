@@ -241,22 +241,22 @@ def test_apply_rotary_pos_emb_inplace_matches_reference(rotary_interleaved, dtyp
 @pytest.mark.apply_rotary_pos_emb
 @pytest.mark.parametrize("head_dim", [128] if cfg.QUICK_MODE else [128, 160, 192, 256])
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
-def test_apply_rotary_pos_emb_inplace_head_tiles_fp64(
-    monkeypatch, head_dim, rotary_interleaved
-):
+def test_apply_rotary_pos_emb_inplace_race(monkeypatch, head_dim, rotary_interleaved):
     from flaggems_vllm.ops import rotary_embedding
 
     monkeypatch.setattr(rotary_embedding, "_HAS_REORDER_LOOP_LOADS", False)
     dtype = torch.bfloat16 if utils.bf16_is_supported else torch.float16
     device = flaggems_vllm.device
-    n_tokens, q_heads, k_heads, max_position = 2048, 10, 3, 4096
+    n_tokens, q_heads, k_heads, max_position = 2048, 16, 4, 4096
     generator = torch.Generator().manual_seed(9344)
     q_cpu = torch.randn(n_tokens, q_heads, head_dim, generator=generator).to(dtype)
     k_cpu = torch.randn(n_tokens, k_heads, head_dim, generator=generator).to(dtype)
     positions_cpu = torch.randint(max_position, (n_tokens,), generator=generator)
-    cos_cpu, sin_cpu = _get_rope_cos_sin(
-        max_position, head_dim, torch.float32, base=1e6, device="cpu"
+    inv_freq = 1.0 / (
+        1e6 ** (torch.arange(0, head_dim, 2, dtype=torch.float64) / head_dim)
     )
+    freqs = torch.outer(torch.arange(max_position, dtype=torch.float64), inv_freq)
+    cos_cpu, sin_cpu = freqs.cos().float(), freqs.sin().float()
     cos, sin = torch.cat((cos_cpu, sin_cpu), dim=-1).to(device).chunk(2, dim=-1)
     positions = torch.empty(n_tokens * 2, device=device, dtype=torch.int64)[::2]
     positions.copy_(positions_cpu)
