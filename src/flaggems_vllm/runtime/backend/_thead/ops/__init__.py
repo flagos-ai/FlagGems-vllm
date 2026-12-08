@@ -13,10 +13,7 @@
 # limitations under the License.
 
 
-try:
-    import flag_gems
-except ImportError:
-    flag_gems = None
+import flag_gems
 
 from flaggems_vllm.runtime.backend._thead.FLA.fused_recurrent_kda_fwd import (
     fused_recurrent_kda_fwd,
@@ -84,9 +81,6 @@ from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.persistent_topk import persistent_topk
 from flaggems_vllm.runtime.backend._thead.ops.qsa_prepare import qsa_prepare
-from flaggems_vllm.runtime.backend._thead.ops.qsa_select_paged_decode import (
-    qsa_select_paged_decode,
-)
 from flaggems_vllm.runtime.backend._thead.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
@@ -136,7 +130,6 @@ __all__ = [
     "per_token_group_quant_fp8",
     "persistent_topk",
     "qsa_prepare",
-    "qsa_select_paged_decode",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_hc_inject_combine",
@@ -148,7 +141,7 @@ __all__ = [
 ]
 
 # Older FlagGems CI pins do not export the shared PPU INT8 MM implementation.
-if flag_gems is not None and "mm_w8a8_int8" in vars(flag_gems):
+if "mm_w8a8_int8" in vars(flag_gems):
     from flaggems_vllm.runtime.backend._thead.ops.bmm_w8a8_int8 import bmm_w8a8_int8
 
     __all__ += ["bmm_w8a8_int8"]

@@ -18,6 +18,12 @@ import pytest
 import torch
 
 import flaggems_vllm
+from benchmark.test_qsa_select_paged_decode import (
+    QSA_DECODE_SCENARIOS,
+    _hygon_qsa_select_paged_decode,
+    _ppu_device_capability,
+    _to_dtype,
+)
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -25,56 +31,6 @@ from . import conftest as cfg
 qsa_select_paged_decode = flaggems_vllm.qsa_select_paged_decode
 
 pytestmark = pytest.mark.qsa_select_paged_decode
-
-
-def _hygon_qsa_select_paged_decode(
-    q,
-    k_cache,
-    page_table,
-    visible_blocks,
-    token_topk,
-    compress_ratio,
-    decode_query_len,
-    block_indices,
-):
-    from vllm.models.qwen4_exp.amd.ops.qsa import qsa_mqa_paged
-
-    rows = q.shape[0]
-    requests = rows // decode_query_len
-    token_to_req = torch.arange(requests, device=q.device).repeat_interleave(
-        decode_query_len
-    )
-    sequence_lengths = (
-        visible_blocks.view(requests, decode_query_len).max(dim=1).values
-        * compress_ratio
-    ).to(torch.int32)
-    query_positions = visible_blocks * compress_ratio - 1
-    logits, actual_visible = qsa_mqa_paged(
-        q,
-        k_cache,
-        page_table,
-        token_to_req,
-        query_positions,
-        sequence_lengths,
-        compress_ratio,
-    )
-    torch.ops._C.top_k_per_row_decode(
-        logits,
-        1,
-        actual_visible,
-        block_indices,
-        rows,
-        logits.stride(0),
-        logits.stride(1),
-        token_topk // compress_ratio,
-    )
-
-
-def _ppu_device_capability(cls, device_id=0):
-    from vllm.platforms.interface import DeviceCapability
-
-    major, minor = torch.cuda.get_device_capability(device_id)
-    return DeviceCapability(major=major, minor=minor)
 
 
 try:
@@ -147,25 +103,8 @@ VLLM_DECODE_SHAPES = (
 )
 VLLM_BASELINE_SHAPES = {(4, 1, 4, 128), (16, 2, 4, 128), (80, 1, 4, 128)}
 
-# The same active set as benchmark/test_qsa_select_paged_decode.py:
-# (requests, physical blocks). Each request maps 88 logical pages of 196
-# compressed tokens onto the physical block pool.
-PRODUCTION_SCENARIOS = [
-    (1, 2712),
-    (8, 2712),
-    (32, 2712),
-    (53, 2712),
-    (56, 2712),
-    (64, 2712),
-    (128, 2712),
-    (256, 2712),
-    (320, 2712),
-    (512, 2712),
-    (32, 512),
-    (128, 512),
-    (256, 512),
-    (512, 512),
-]
+# The benchmark owns the production active set; quick mode only filters tests.
+PRODUCTION_SCENARIOS = QSA_DECODE_SCENARIOS
 if cfg.QUICK_MODE:
     PRODUCTION_SCENARIOS = PRODUCTION_SCENARIOS[:1]
 
@@ -181,14 +120,6 @@ if not cfg.QUICK_MODE:
 PRODUCTION_CASES = [
     (scenario, dtype) for scenario in PRODUCTION_SCENARIOS for dtype in DTYPES
 ]
-
-
-def _to_dtype(value, dtype):
-    if dtype == torch.float8_e4m3fn and flaggems_vllm.vendor_name == "metax":
-        result = torch.empty(value.shape, dtype=dtype, device=value.device)
-        result.copy_(value.cpu().to(dtype))
-        return result
-    return value.to(dtype)
 
 
 def make_inputs(
@@ -506,10 +437,7 @@ def test_qsa_select_paged_decode_non_contiguous_output():
         qsa_select_paged_decode(*args)
 
 
-@pytest.mark.skipif(
-    (not _HAS_DEVICE) or flaggems_vllm.vendor_name != "thead",
-    reason="requires an accelerator and the PPU-specific dense-output guard",
-)
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires an available accelerator")
 def test_qsa_select_paged_decode_non_dense_output():
     args = list(make_inputs(4, 1, 4, 128, 2048, 4, torch.bfloat16, seed=0))
     output = torch.empty((4, 1024), dtype=torch.int32, device=device)

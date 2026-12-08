@@ -220,6 +220,7 @@ from flaggems_vllm.ops.qwen4 import (
     qwen4_vendor_qsa_mqa_paged,
     qwen4_vendor_store_qsa_rows,
     qsa_prepare,
+    qsa_select_paged_decode,
 )
 from flaggems_vllm.ops.lora_shrink import lora_shrink
 from flaggems_vllm.ops.minimax_m3_sparse_attn import (
@@ -249,7 +250,6 @@ from flaggems_vllm.ops.per_token_group_quant_fp8 import (
 )
 from flaggems_vllm.ops.permute_copy import permute_copy
 from flaggems_vllm.ops.persistent_topk import persistent_topk
-from flaggems_vllm.ops.qsa_select_paged_decode import qsa_select_paged_decode
 from flaggems_vllm.ops.reglu import dreglu, reglu
 from flaggems_vllm.ops.rejection_sampler import gather_draft_sampled, rejection_sample
 from flaggems_vllm.ops.reshape_and_cache import reshape_and_cache
