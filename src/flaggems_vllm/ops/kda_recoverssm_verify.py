@@ -21,6 +21,8 @@ from flaggems_vllm.utils import libentry, libtuner
 
 # Some vendor backends do not implement Triton device assertions reliably.
 _NVIDIA_WINDOW_CHECK = runtime.device.vendor_name == "nvidia"
+_ASCEND_WINDOW_CHECK = runtime.device.vendor_name == "ascend"
+_IN_KERNEL_WINDOW_CHECK = _NVIDIA_WINDOW_CHECK or _ASCEND_WINDOW_CHECK
 
 
 @triton.jit
@@ -417,7 +419,7 @@ def _kda_recoverssm_verify_kernel(
     )
 
 
-def _launch(kernel_args, batch, num_heads, device, **meta):
+def _launch(kernel_args, batch, num_heads, device, window_valid=None, **meta):
     grid = lambda cfg: (
         triton.cdiv(meta["V"], cfg["BV"]),
         batch,
@@ -639,9 +641,11 @@ def _verify(
     ):
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
     # An empty compute grid has no program to validate the offsets.
-    if batch and (
-        not _NVIDIA_WINDOW_CHECK or not (total_tokens and num_heads and value_dim)
-    ):
+    has_compute_grid = total_tokens and num_heads and value_dim
+    window_valid = None
+    if batch and _ASCEND_WINDOW_CHECK and has_compute_grid:
+        window_valid = torch.ones((), device=device, dtype=torch.int32)
+    elif batch and (not _IN_KERNEL_WINDOW_CHECK or not has_compute_grid):
         valid = torch.empty((), device=device, dtype=torch.int32)
         _check_query_windows[(1,)](
             query_start_loc,
@@ -698,6 +702,7 @@ def _verify(
         batch,
         num_heads,
         device,
+        window_valid=window_valid,
         K=key_dim,
         V=value_dim,
         BK=block_k,
@@ -706,6 +711,11 @@ def _verify(
         USE_LOWER_BOUND=use_lower_bound,
         WORKLOAD_BUCKET=workload_bucket,
     )
+    if window_valid is not None:
+        torch._assert_async(
+            window_valid,
+            "KDA RecoverSSM request exceeds spec_query_len or token bounds",
+        )
     return out
 
 
