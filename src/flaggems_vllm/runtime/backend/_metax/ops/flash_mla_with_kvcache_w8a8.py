@@ -473,13 +473,15 @@ def dense_int8_value_merge(
     SPLITS: tl.constexpr,
     UNIFORM_SPLITS: tl.constexpr,
 ):
-    is_variable = tl.load(SplitFlag) != 0
-    if UNIFORM_SPLITS > 1 or is_variable:
+    if SplitFlag is None:
+        split_count = SPLITS
+    else:
+        split_count = tl.where(tl.load(SplitFlag) != 0, SPLITS, UNIFORM_SPLITS)
+    if split_count > 1:
         batch = tl.program_id(0)
         heads = tl.program_id(1) * 4 + tl.arange(0, 4)
         dims = tl.arange(0, 512)
         offsets = (batch.to(tl.int64) * H * SQ + heads[:, None]) * 512 + dims[None, :]
-        split_count = tl.where(is_variable, SPLITS, UNIFORM_SPLITS)
         accumulator = tl.zeros((4, 512), tl.float32)
         # Native PV leaves inactive partition buffers unwritten.
         for split in tl.static_range(SPLITS):
@@ -493,6 +495,41 @@ def dense_int8_value_merge(
         tl.store(
             Output + offsets, accumulator * scale[:, None], heads[:, None] < H * SQ
         )
+
+
+@libentry()
+@triton.jit
+def merge_value_fragments(
+    Partial,
+    Scale,
+    Output,
+    B: tl.constexpr,
+    H: tl.constexpr,
+    SPLITS: tl.constexpr,
+    WAVE_DIMS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    batch = tl.program_id(0)
+    offsets = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    values_per_lane: tl.constexpr = WAVE_DIMS // 16
+    fragment = offsets // values_per_lane
+    lane = fragment % 64
+    head_group = (fragment // 256) % 4
+    value_wave = fragment // 1024
+    value_group = (fragment // 64) % 4
+    head = head_group * 16 + lane % 16
+    value = (
+        value_wave * WAVE_DIMS
+        + (lane // 16 * 4 + value_group) * values_per_lane
+        + offsets % values_per_lane
+    )
+    partial_offset = batch * H * 512 + offsets
+    accumulator = tl.zeros((BLOCK,), tl.float32)
+    for split in tl.static_range(SPLITS):
+        accumulator += tl.load(Partial + split * B * H * 512 + partial_offset)
+    row = batch * H + head
+    scale = tl.load(Scale + row)
+    tl.store(Output + row * 512 + value, accumulator * scale)
 
 
 @libentry()
@@ -728,7 +765,7 @@ def scores_native(
     )
 
 
-VALUES_SIGNATURE = (tl.int64,) * 14 + (tl.int32,) * 11
+VALUES_SIGNATURE = (tl.int64,) * 15 + (tl.int32,) * 11
 
 
 @extern
@@ -753,6 +790,7 @@ def values_native_fragments(
     Metadata,
     PS,
     Output,
+    LSE,
     Partial,
     SplitFlag,
     KV_STRIDES: tl.constexpr,
@@ -779,8 +817,13 @@ def values_native_fragments(
         tl.cast(Metadata, tl.int64),
         tl.cast(PS, tl.int64),
         tl.cast(Output, tl.int64),
+        tl.cast(LSE, tl.int64),
         tl.cast(Partial, tl.int64),
-        tl.cast(SplitFlag, tl.int64),
+        (
+            tl.full((), 0, tl.int64)
+            if SplitFlag is None
+            else tl.cast(SplitFlag, tl.int64)
+        ),
         tl.cast(KV_STRIDES[0], tl.int64),
         tl.cast(KV_STRIDES[1], tl.int64),
         tl.cast(TS, tl.int64),
@@ -819,7 +862,15 @@ class SmallKernel:
 
 class ScoresKernel:
     def __init__(self, handle):
-        spec = _scale_spec(handle) + (("SPLITS", handle.score_splits),)
+        prefetch_next = handle.fold_probability and (
+            handle.capacity == 16384
+            or (handle.capacity == 8192 and handle.batch in (9, 12, 16))
+        )
+        spec = _scale_spec(handle) + (
+            ("SPLITS", handle.score_splits),
+            ("COMPACT_STATS", int(handle.fold_probability)),
+            ("PREFETCH_NEXT", int(prefetch_next)),
+        )
         self.bitcode = _library("scores", 64, spec)
 
     def __getitem__(self, grid):
@@ -836,10 +887,12 @@ class ScoresKernel:
 
 
 class ValuesKernel:
-    def __init__(self, dims, handle):
+    def __init__(self, dims, handle, wave_dims):
         self.dims = dims
+        self.num_warps = dims // wave_dims
         spec = (
             ("B", handle.batch),
+            ("WAVE_DIMS", wave_dims),
             ("HEADS", handle.heads * handle.queries),
             ("CAP", handle.capacity),
             ("SPLITS", handle.value_splits),
@@ -848,12 +901,18 @@ class ValuesKernel:
             ("UNIFORM", handle.uniform_value_splits),
             ("BF16", int(handle.output.dtype == torch.bfloat16)),
         )
+        if handle.fold_probability:
+            spec += (
+                ("FOLDED_SCORE_SPLITS", handle.score_splits),
+                ("HQ", handle.heads),
+                ("SQ", handle.queries),
+            )
         self.bitcode = _library("values", dims, spec)
 
     def __getitem__(self, grid):
         def launch(*args, **kwargs):
             kwargs.update(
-                num_warps=self.dims // 64,
+                num_warps=self.num_warps,
                 num_stages=1,
                 scenario="mla",
                 extern_libs={"mla_int8_pv": self.bitcode},
@@ -866,41 +925,89 @@ class ValuesKernel:
 
 
 class NativeSmallHandle(FlashMLAInt8PreparedHandle):
-    def __init__(self, tensors, scale, causal, splits):
+    def __init__(self, tensors, scale, causal, splits, head_tile):
         super().__init__(tensors, splits, scale, causal)
-        self.head_tile = self.queries * self.heads
+        self.head_tile = head_tile
         self.normalized_partials = True
-        if self.head_tile in (16, 32) and 1 < self.batch <= 256:
+        if self.queries * self.heads <= 32 and 1 < self.batch <= 256:
             self.batch_order = torch.empty(
                 (self.batch,), dtype=torch.int32, device=tensors[0].device
             )
             self.batch_order_kernel = dense_int8_batch_order
         self.kernel_arguments = {"BatchOrder": self.batch_order}
-        self.grid = (1, self.batch, self.splits)
+        self.grid = (
+            triton.cdiv(self.queries * self.heads, head_tile),
+            self.batch,
+            splits,
+        )
         self.kernel = SmallKernel(self.head_tile, self)
 
 
+# Measured QK splits, PV splits, PV tile width, and values per PV wave
+# for the compact C550 path with lane-ordered partial output.
+C550_COMPACT_SCHEDULE = {
+    (4, 4096): (32, 11, 256, 32),
+    (4, 8192): (48, 20, 512, 64),
+    (4, 16384): (48, 26, 512, 64),
+    (8, 4096): (24, 10, 512, 64),
+    (8, 8192): (48, 11, 512, 64),
+    (8, 16384): (24, 13, 512, 64),
+    (9, 4096): (32, 8, 512, 64),
+    (9, 8192): (32, 10, 512, 64),
+    (9, 16384): (64, 11, 512, 64),
+    (12, 8192): (16, 8, 512, 64),
+    (12, 16384): (16, 8, 512, 64),
+    (16, 4096): (32, 6, 512, 64),
+    (16, 8192): (32, 6, 512, 64),
+    (16, 16384): (32, 6, 512, 64),
+}
+
+
+def cached_split_counts(
+    batch: int, merged_heads: int, capacity: int
+) -> tuple[int, int, int]:
+    if merged_heads == 64 and batch <= 16 and 2048 <= capacity <= 16384:
+        # More page partitions keep the C550 occupied when few requests are ready.
+        if batch <= 4 and capacity == 16384:
+            return 64, 16, 16
+        score_splits = 16 if 10 <= batch <= 12 else 32
+        use_eight_splits = (
+            batch <= 4
+            or (batch <= 9 and capacity >= 8192)
+            or (batch <= 12 and capacity == 16384)
+        )
+        value_splits = 8 if use_eight_splits else 4
+        return score_splits, value_splits, value_splits
+    if merged_heads == 64:
+        value_splits = 2 if capacity <= 32768 else 4
+        uniform_splits = 2 if capacity == 8192 or 16384 <= capacity <= 32768 else 1
+        return 8, value_splits, uniform_splits
+    score_splits = 8 if merged_heads <= 128 and capacity >= 16384 else 4
+    return score_splits, 1, 1
+
+
 class NativeCachedHandle(FlashMLAInt8PreparedHandle):
-    def __init__(self, tensors, scale, causal, score_splits):
+    def __init__(
+        self,
+        tensors,
+        scale,
+        causal,
+        split_counts,
+        value_tile,
+        value_wave_dims,
+        fold_probability,
+    ):
         super().__init__(tensors, 1, scale, causal)
         merged = self.queries * self.heads
         rows = self.batch * merged
         device = tensors[0].device
         self.capacity = tensors[6].shape[1] * 64
         self.head_tile = 64
-        self.adaptive = merged <= 64
-        self.sort_batches = self.batch <= 256
-        self.value_splits = (
-            2 if self.adaptive and self.capacity <= 32768 else 4 if self.adaptive else 1
-        )
-        self.uniform_value_splits = (
-            2
-            if self.adaptive
-            and (self.capacity == 8192 or 16384 <= self.capacity <= 32768)
-            else 1
-        )
-        self.score_splits = score_splits
-        if 1 < self.batch <= 256:
+        self.score_splits, self.value_splits, self.uniform_value_splits = split_counts
+        self.adaptive = self.value_splits > 1
+        self.fold_probability = fold_probability
+        self.sort_batches = self.batch <= 256 and (merged != 64 or self.batch > 16)
+        if self.sort_batches and self.batch > 1:
             self.batch_order = torch.empty(
                 (self.batch,), dtype=torch.int32, device=device
             )
@@ -911,32 +1018,38 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
             device=device,
         )
         self.cache_metadata = torch.empty(
-            (self.batch, self.capacity // 64, merged, 4, 2),
+            (self.batch, self.capacity // 64, merged, 1 if fold_probability else 4, 2),
             dtype=torch.float32,
             device=device,
         )
         self.stats = torch.empty(
-            (self.batch, self.score_splits, 3, 4, merged),
+            (self.batch, self.score_splits, 3, 1 if fold_probability else 4, merged),
             dtype=torch.float32,
             device=device,
         )
-        self.probability_metadata = torch.empty(
-            (rows, 2), dtype=torch.float32, device=device
+        self.value_metadata = (
+            self.stats
+            if fold_probability
+            else torch.empty((rows, 2), dtype=torch.float32, device=device)
         )
         self.probability_scale = torch.empty(
             (rows,), dtype=torch.float32, device=device
         )
-        self.split_flag = torch.empty(
-            (self.batch + 1,) if self.sort_batches else (),
-            dtype=torch.int32,
-            device=device,
+        self.split_flag = (
+            None
+            if fold_probability
+            else torch.empty(
+                (self.batch + 1,) if self.sort_batches else (),
+                dtype=torch.int32,
+                device=device,
+            )
         )
         workspace_splits = self.value_splits if self.adaptive else 0
         self.partial = torch.empty(
             (workspace_splits, rows, 512), dtype=torch.float32, device=device
         )
         self.score_kernel = ScoresKernel(self)
-        self.value_kernel = ValuesKernel(256 if merged <= 64 else 512, self)
+        self.value_kernel = ValuesKernel(value_tile, self, value_wave_dims)
 
     def __call__(self):
         q, qr, kv, kr, qs, ks, table, lengths = self.tensors
@@ -968,27 +1081,28 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
                 NATIVE_SYNC=True,
                 BatchOrder=self.batch_order,
             )
-            dense_int8_probability_merge[(triton.cdiv(rows, 32),)](
-                self.stats,
-                self.probability_metadata,
-                self.probability_scale,
-                self.lse,
-                lengths,
-                self.split_flag,
-                lengths.stride(0),
-                self.batch,
-                triton.next_power_of_2(self.batch),
-                self.heads,
-                self.queries,
-                rows,
-                self.score_splits,
-                self.adaptive,
-                QUANTIZED_CACHE=True,
-                SORT_BATCHES=self.sort_batches,
-                BatchOrder=self.batch_order,
-                num_warps=4,
-                num_stages=1,
-            )
+            if not self.fold_probability:
+                dense_int8_probability_merge[(triton.cdiv(rows, 32),)](
+                    self.stats,
+                    self.value_metadata,
+                    self.probability_scale,
+                    self.lse,
+                    lengths,
+                    self.split_flag,
+                    lengths.stride(0),
+                    self.batch,
+                    triton.next_power_of_2(self.batch),
+                    self.heads,
+                    self.queries,
+                    rows,
+                    self.score_splits,
+                    self.uniform_value_splits != self.value_splits,
+                    QUANTIZED_CACHE=True,
+                    SORT_BATCHES=self.sort_batches,
+                    BatchOrder=self.batch_order,
+                    num_warps=4,
+                    num_stages=1,
+                )
             self.value_kernel[
                 (2, triton.cdiv(merged, 64), self.batch * self.value_splits)
             ](
@@ -997,9 +1111,10 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
                 lengths,
                 self.scores,
                 self.cache_metadata,
-                self.probability_metadata,
+                self.value_metadata,
                 self.probability_scale,
                 self.output,
+                self.lse,
                 self.partial,
                 self.split_flag,
                 kv.stride(),
@@ -1016,7 +1131,21 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
                 QUANTIZED_CACHE=True,
                 SORT_BATCHES=self.sort_batches,
             )
-            if self.adaptive:
+            if self.fold_probability and self.adaptive:
+                merge_block = 256
+                merge_value_fragments[(self.batch, merged * 512 // merge_block)](
+                    self.partial,
+                    self.probability_scale,
+                    self.output,
+                    self.batch,
+                    merged,
+                    self.value_splits,
+                    self.value_kernel.dims // self.value_kernel.num_warps,
+                    merge_block,
+                    num_warps=1,
+                    num_stages=1,
+                )
+            elif self.adaptive:
                 dense_int8_value_merge[(self.batch, triton.cdiv(merged, 4))](
                     self.partial,
                     self.probability_scale,
@@ -1154,6 +1283,20 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
         )
     capacity = block_table.shape[1] * 64
     merged_heads = queries * heads
+    fused_capacity_limit = 16384 if batch <= 2 else 4096
+    fuse_m64 = merged_heads == 64 and (
+        (batch <= 4 and 2048 <= capacity <= fused_capacity_limit)
+        or (batch <= 16 and capacity == 2048)
+    )
+    fold_probability = (
+        merged_heads == 64 and 4 <= batch <= 16 and 4096 <= capacity <= 16384
+    )
+    narrow_pv_wave = fold_probability and (
+        (batch <= 12 and capacity <= 8192)
+        or batch == 4
+        or (batch == 12 and queries == 1)
+    )
+    use_native_small = merged_heads <= 32 or (fuse_m64 and not narrow_pv_wave)
     rows = batch * merged_heads
     # The native ABI uses contiguous rows, 64-token pages and aligned 128-bit copies.
     fast_path = (
@@ -1171,44 +1314,81 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
         and all(tensor.data_ptr() % 16 == 0 for tensor in tensors[:6])
         and not torch.cuda.is_current_stream_capturing()
     )
-    if fast_path:
-        native_splits = min(
-            4 if merged_heads == 32 and capacity <= 12288 else 8,
-            triton.next_power_of_2(block_table.shape[1]),
-        )
-        if merged_heads <= 32:
-            workspace_bytes = (
-                output_bytes + rows * 4 + native_splits * rows * (512 + 2) * 4
-            )
-            if merged_heads in (16, 32) and 1 < batch <= 256:
-                workspace_bytes += 4 * batch
+    if fast_path and use_native_small:
+        if fuse_m64:
+            # Independent head tiles add parallelism without materializing scores.
+            head_tile = 16
+            if batch <= 2:
+                native_splits = 32 if capacity > 8192 else 16
+            else:
+                native_splits = 8 if batch <= 8 else 4
         else:
-            score_splits = (
-                8
-                if merged_heads == 64 or (merged_heads <= 128 and capacity >= 16384)
-                else 4
+            head_tile = merged_heads
+            native_splits = min(
+                4 if merged_heads == 32 and capacity <= 12288 else 8,
+                triton.next_power_of_2(block_table.shape[1]),
             )
-            workspace_bytes = (
-                output_bytes
-                + rows * capacity * 2
-                + rows * (capacity // 64) * 8 * 4
-                + rows * score_splits * 12 * 4
-                + rows * 3 * 4
-                + 4 * (batch + 1)
-                + 4 * batch
-            )
-            if merged_heads <= 64:
-                workspace_bytes += rows * 4 * 512 * 4
+        workspace_bytes = (
+            output_bytes + rows * 4 + native_splits * rows * (512 + 2) * 4
+        )
+        if merged_heads <= 32 and 1 < batch <= 256:
+            workspace_bytes += 4 * batch
+    elif fast_path:
+        split_counts = cached_split_counts(batch, merged_heads, capacity)
+        score_splits, value_splits, _ = split_counts
+        schedule = (
+            C550_COMPACT_SCHEDULE.get((batch, capacity))
+            if fold_probability
+            else None
+        )
+        if schedule is not None:
+            score_splits, value_splits, value_tile, value_wave_dims = schedule
+            split_counts = (score_splits, value_splits, value_splits)
+        elif narrow_pv_wave:
+            # More waves per CTA shorten each PV wave's accumulator.
+            value_splits = 8 if batch == 4 else 4
+            if batch in (8, 9) and capacity == 4096:
+                score_splits = 16
+            split_counts = (score_splits, value_splits, value_splits)
+            value_tile, value_wave_dims = 256, 32
+        else:
+            use_wide_values = (
+                12 <= batch <= 16
+                and 4096 <= capacity <= 16384
+                and value_splits == 4
+            ) or (batch == 8 and 8192 <= capacity <= 16384)
+            value_tile = 512 if merged_heads > 64 or use_wide_values else 256
+            value_wave_dims = 64
+        workspace_bytes = (
+            output_bytes
+            + rows * capacity * 2
+            + rows * (capacity // 64) * (2 if fold_probability else 8) * 4
+            + rows * score_splits * (3 if fold_probability else 12) * 4
+            + rows * (1 if fold_probability else 3) * 4
+            + 4 * (batch + 1)
+            + 4 * batch
+        )
+        if value_splits > 1:
+            workspace_bytes += rows * value_splits * 512 * 4
+    if fast_path:
         free_bytes, _ = torch.cuda.mem_get_info(q_nope.device)
         free_bytes += torch.cuda.memory_reserved(
             q_nope.device
         ) - torch.cuda.memory_allocated(q_nope.device)
         fast_path = workspace_bytes <= min(8 * 1024**3, free_bytes // 2)
     if fast_path:
-        if merged_heads <= 32:
-            handle = NativeSmallHandle(tensors, scale, causal, native_splits)
+        if use_native_small:
+            handle = NativeSmallHandle(tensors, scale, causal, native_splits, head_tile)
         else:
-            handle = NativeCachedHandle(tensors, scale, causal, score_splits)
+            handle = NativeCachedHandle(
+                tensors,
+                scale,
+                causal,
+                split_counts,
+                value_tile,
+                value_wave_dims,
+                fold_probability,
+            )
     else:
         handle = FlashMLAInt8PreparedHandle(tensors, splits, scale, causal)
     return handle, handle()

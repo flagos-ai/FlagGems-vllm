@@ -51,7 +51,11 @@ if has_triton_tle(3, 6, 0):
         import triton.experimental.tle as _tle_pkg
         import triton.experimental.tle.language as tle
 
-        _tle_prims = _tle_pkg.get_supported_primitives("metax")
+        try:
+            _supported_primitives = _tle_pkg.supported_primitives
+        except AttributeError:
+            _supported_primitives = _tle_pkg.get_supported_primitives
+        _tle_prims = _supported_primitives("metax")
         _HAS_TLE_SMEM = (
             hasattr(tle, "gpu")
             and "gpu.alloc" in _tle_prims
