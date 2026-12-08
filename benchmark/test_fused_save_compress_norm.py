@@ -35,8 +35,7 @@ pytestmark = [
     pytest.mark.skipif(
         VLLM_REF is None,
         reason=(
-            "native baseline unavailable"
-            f": {NATIVE_UNAVAILABLE_REASON}"
+            "native baseline unavailable" f": {NATIVE_UNAVAILABLE_REASON}"
             if NATIVE_UNAVAILABLE_REASON
             else ""
         ),

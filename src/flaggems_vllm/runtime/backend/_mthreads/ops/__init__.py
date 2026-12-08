@@ -130,6 +130,8 @@ __all__ = [
     "fused_q",
     "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
     "gated_delta_rule_decode_w8a16_fp8",
     "gdn_w8a16",
     "gemma_rms_norm",

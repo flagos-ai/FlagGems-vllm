@@ -137,11 +137,7 @@ def fused_save_compress_norm_launch_config_heur(args):
         return (1, 2, 1) if num_reqs == 1 else (1, 4, 1)
     if num_tokens <= 4096:
         return 2, 4, 3
-    if (
-        num_tokens > 4096
-        and num_reqs >= 512
-        and num_tokens <= 16 * num_reqs
-    ):
+    if num_tokens > 4096 and num_reqs >= 512 and num_tokens <= 16 * num_reqs:
         return 1, 2, 1
     if num_tokens <= 8192:
         return 2, 2, 1
@@ -162,10 +158,7 @@ def fused_save_compress_norm_use_group_state_heur(args):
 
     num_tokens = args["num_tokens"]
     num_reqs = args["num_reqs"]
-    return not (
-        num_tokens <= 8
-        or (2048 < num_tokens <= 4096 and num_reqs <= 8)
-    )
+    return not (num_tokens <= 8 or (2048 < num_tokens <= 4096 and num_reqs <= 8))
 
 
 def simple_elementwise_blocksize_heur(args):

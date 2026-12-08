@@ -275,14 +275,12 @@ def native():
 
     if _is_ascend_backend():
         try:
-            from vllm_ascend.ops.triton.compressor.compressor_triton import (
-                _cube_core_num,
-            )
-            from vllm_ascend.ops.triton.compressor.compressor_triton import (
-                compressor_from_projected,
-            )
             from vllm.config import VllmConfig, set_current_vllm_config
             from vllm.model_executor.layers.layernorm import RMSNorm
+            from vllm_ascend.ops.triton.compressor.compressor_triton import (
+                _cube_core_num,
+                compressor_from_projected,
+            )
         except Exception as exc:
             NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
             return None
@@ -331,9 +329,7 @@ def _ascend_reference(
     if _ASCEND_REFERENCE is None:
         _ASCEND_REFERENCE = native()
     if _ASCEND_REFERENCE is None:
-        raise RuntimeError(
-            f"Ascend reference unavailable: {NATIVE_UNAVAILABLE_REASON}"
-        )
+        raise RuntimeError(f"Ascend reference unavailable: {NATIVE_UNAVAILABLE_REASON}")
 
     reference_args = list(
         value.clone() if isinstance(value, torch.Tensor) else value
@@ -524,18 +520,13 @@ def _packed_requests(num_tokens, num_reqs):
         generator = torch.Generator(device="cpu").manual_seed(
             num_tokens * 1009 + num_reqs * 9176
         )
-        cuts = torch.randperm(num_tokens - 1, generator=generator)[
-            : num_reqs - 1
-        ]
+        cuts = torch.randperm(num_tokens - 1, generator=generator)[: num_reqs - 1]
         boundaries = [
             0,
             *(int(cut) + 1 for cut in cuts.sort().values),
             num_tokens,
         ]
-    lengths = [
-        boundaries[index + 1] - boundaries[index]
-        for index in range(num_reqs)
-    ]
+    lengths = [boundaries[index + 1] - boundaries[index] for index in range(num_reqs)]
 
     query_start_loc = torch.tensor(boundaries, dtype=torch.int32, device="cpu")
     token_to_req = torch.repeat_interleave(
@@ -571,9 +562,7 @@ def build_inputs(binding, dtype, device, *, invalid_slot_every=0):
     positions = torch.empty(num_tokens, dtype=torch.int64, device=device)
     slot_mapping = torch.empty(num_tokens, dtype=torch.int64, device=device)
     if reserve_block_zero:
-        request_blocks = (
-            torch.randperm(block_nums - 1, device=device)[:num_reqs] + 1
-        )
+        request_blocks = torch.randperm(block_nums - 1, device=device)[:num_reqs] + 1
     else:
         request_blocks = torch.randperm(block_nums, device=device)[:num_reqs]
 
