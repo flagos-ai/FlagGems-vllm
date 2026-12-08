@@ -331,8 +331,8 @@ def apply_rotary_pos_emb_inplace_kernel(
                 k_ptr, off_h, k_stride_h, k_stride_d, first, second, mask, cos, sin
             )
     else:
-        packed_interleaved: tl.constexpr = (
-            ROTARY_INTERLEAVED and (NUM_Q_HEADS > 1 or NUM_K_HEADS > 1)
+        packed_interleaved: tl.constexpr = ROTARY_INTERLEAVED and (
+            NUM_Q_HEADS > 1 or NUM_K_HEADS > 1
         )
         _rope_head_tiles_inplace(
             q_ptr,
