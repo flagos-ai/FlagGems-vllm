@@ -48,7 +48,7 @@ from tests.test_gdn_w8a16 import make_inputs as make_fp8_gdn_inputs  # noqa: E40
 
 def _vllm_bf16(q, k, v, g, beta, state_bf16, state_fp8, state_scale, cu, indices, t):
     try:
-        from vllm.third_party.flash_linear_attention.ops import (
+        from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
             fused_recurrent_gated_delta_rule,
         )
     except ModuleNotFoundError as exc:
@@ -56,6 +56,7 @@ def _vllm_bf16(q, k, v, g, beta, state_bf16, state_fp8, state_scale, cu, indices
             "vllm.third_party",
             "vllm.third_party.flash_linear_attention",
             "vllm.third_party.flash_linear_attention.ops",
+            "vllm.third_party.flash_linear_attention.ops.fused_recurrent",
         }:
             raise
         from vllm.model_executor.layers.fla.ops import fused_recurrent_gated_delta_rule

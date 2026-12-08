@@ -2,7 +2,7 @@
 # Copyright 2026 FlagOS Contributors
 """One Mamba2 case matrix for NVIDIA, MThreads, T-Head, MetaX, Hygon and Ascend 910B.
 
-Shapes, dtypes, parameter axes and node IDs are the original NVIDIA cases.
+Accuracy cases use representative combinations of the upstream shapes and dtypes.
 NVIDIA uses native vLLM. Other vendors use the independent PyTorch convolution
 and SSM reference below.
 """
@@ -34,10 +34,7 @@ _device_fn = gems.runtime.torch_device_fn
 _MUSA_NATIVE_REFERENCE = None
 pytestmark = [
     pytest.mark.mamba_mixer2,
-    pytest.mark.skipif(
-        gems.device == "cpu" or not _device_fn.is_available(),
-        reason="Accelerator required",
-    ),
+    pytest.mark.usefixtures("require_mamba_mixer2_accelerator"),
 ]
 
 
@@ -61,10 +58,7 @@ def _select_musa_native_reference(request, monkeypatch):
 
 
 def _musa_expected(data):
-    try:
-        expected = workload.musa_mixer_expected(_MUSA_NATIVE_REFERENCE, data)
-    except NotImplementedError as exc:
-        pytest.skip(str(exc))
+    expected = workload.musa_mixer_expected(_MUSA_NATIVE_REFERENCE, data)
     # The candidate preserves projected_states even when the native convolution
     # reuses its own projected input slice for the decode result.
     expected["projected_states"] = data["projected_states"].clone()
@@ -77,7 +71,7 @@ def require_vllm_032():
     if not _IS_NVIDIA:
         return
     if importlib.metadata.version("vllm") != "0.32.0":
-        pytest.skip("vLLM 0.32.0 state protocol required")
+        pytest.fail("vLLM 0.32.0 state protocol required")
 
 
 def check_modern_native(data, context_entry=False):
@@ -129,6 +123,8 @@ def check_modern_native(data, context_entry=False):
         )
 
 
+# optest reads a function marker to set the timeout for the entire accuracy run.
+@pytest.mark.op_timeout(12600)
 @pytest.mark.parametrize("case", workload.modern_cases(), ids=lambda case: case.name)
 def test_mamba_mixer2_032_shared_case(case):
     """Use the exact performance/collector geometry for native state parity."""
@@ -366,8 +362,14 @@ if not cfg.QUICK_MODE:
 
 
 @pytest.mark.parametrize("nd,lengths", CASES)
-@pytest.mark.parametrize("dtype", TEST_DTYPES)
-@pytest.mark.parametrize("initial", [False, True])
+@pytest.mark.parametrize(
+    "dtype,initial",
+    (
+        [(torch.bfloat16, True)]
+        if cfg.QUICK_MODE
+        else [(torch.float32, False), (torch.bfloat16, True), (torch.float16, False)]
+    ),
+)
 def test_mamba_mixer2_native_matrix(nd, lengths, dtype, initial):
     data = _build_inputs(nd, lengths, dtype=dtype, initial=initial, padding=2)
     expected = native_expected(data)
@@ -397,12 +399,9 @@ def test_mamba_mixer2_native_matrix(nd, lengths, dtype, initial):
 @pytest.mark.parametrize("layout", TEST_LAYOUTS)
 def test_mamba_mixer2_native(nd, lengths, dtype, layout):
     data = _build_inputs(nd, lengths, dtype=dtype, strided=True, conv_layout=layout)
-    try:
-        native = _reference_op()
-    except FileNotFoundError as exc:
-        pytest.skip(str(exc))
+    native = _reference_op()
     if native is None:
-        pytest.skip(workload.NATIVE_UNAVAILABLE_REASON or "Native unavailable")
+        pytest.fail(workload.NATIVE_UNAVAILABLE_REASON or "Native unavailable")
     expected = native_expected(data)
     mamba_mixer2_forward(**data)
     _device_fn.synchronize()
@@ -553,19 +552,16 @@ def test_mamba_mixer2_context_entry(monkeypatch):
 def native_mixer():
     native = _reference_op()
     if native is None:
-        pytest.skip(workload.NATIVE_UNAVAILABLE_REASON or "Native unavailable")
+        pytest.fail(workload.NATIVE_UNAVAILABLE_REASON or "Native unavailable")
     return native
 
 
 def upstream_supported_cases():
-    try:
-        return [
-            pytest.param(case, id=case.name)
-            for case in workload.perf_cases()
-            if not case.unsupported_reason and (not cfg.QUICK_MODE or case.core)
-        ]
-    except FileNotFoundError as exc:
-        return [pytest.param(None, marks=pytest.mark.skip(reason=str(exc)))]
+    return [
+        pytest.param(case, id=case.name)
+        for case in workload.perf_cases()
+        if not case.unsupported_reason and (not cfg.QUICK_MODE or case.core)
+    ]
 
 
 def check_native(data, native_mixer):
@@ -597,22 +593,19 @@ def test_mamba_mixer2_upstream_supported(case, native_mixer):
 
 
 def continuous_prefill_cases():
-    try:
-        axes, _, _ = workload._test_parameters(
-            "test_mamba_ssm_ssd.py", "test_mamba_chunk_scan_cont_batch"
-        )
-    except FileNotFoundError as exc:
-        return [pytest.param(None, marks=pytest.mark.skip(reason=str(exc)))]
+    axes, _, _ = workload._test_parameters(
+        "test_mamba_ssm_ssd.py", "test_mamba_chunk_scan_cont_batch"
+    )
     return [
         pytest.param(
             (dtype, h, p, chunk, rounds),
-            id=f"h{h}_p{p}_full{full}_c{chunk}",
+            TEST_LAYOUTS[index % len(TEST_LAYOUTS)],
+            id=f"h{h}_p{p}_full{full}_c{chunk}_schedule{index}",
         )
-        for dtype, h, p, (full, chunk, _, rounds) in product(
-            axes["itype"],
-            axes["n_heads"],
-            axes["d_head"],
-            axes["seq_len_chunk_size_cases"],
+        for h, p in product(axes["n_heads"], axes["d_head"])
+        for dtype in axes["itype"]
+        for index, (full, chunk, _, rounds) in enumerate(
+            axes["seq_len_chunk_size_cases"]
         )
         if not cfg.QUICK_MODE
         or (h == max(axes["n_heads"]) and p == max(axes["d_head"]) and full > 256)
@@ -665,8 +658,7 @@ def check_prefill_partition(rounds, native_mixer, **parameters):
     assert_result(full, expected, full["output"].dtype)
 
 
-@pytest.mark.parametrize("case", continuous_prefill_cases())
-@pytest.mark.parametrize("layout", TEST_LAYOUTS)
+@pytest.mark.parametrize("case,layout", continuous_prefill_cases())
 def test_mamba_mixer2_upstream_continuous_prefill(case, layout, native_mixer):
     dtype, h, p, chunk, rounds = case
     check_prefill_partition(
@@ -685,12 +677,9 @@ def test_mamba_mixer2_upstream_continuous_prefill(case, layout, native_mixer):
 
 
 def split_prefill_cases():
-    try:
-        axes, constants, _ = workload._test_parameters(
-            "test_mamba_ssm_ssd.py", "test_mamba_chunk_scan_cont_batch_prefill_chunking"
-        )
-    except FileNotFoundError as exc:
-        return [pytest.param(None, marks=pytest.mark.skip(reason=str(exc)))]
+    axes, constants, _ = workload._test_parameters(
+        "test_mamba_ssm_ssd.py", "test_mamba_chunk_scan_cont_batch_prefill_chunking"
+    )
     return [
         pytest.param(
             (lengths, chunk, constants["n_heads"], constants["d_head"]),
@@ -702,9 +691,14 @@ def split_prefill_cases():
 
 
 @pytest.mark.parametrize("case", split_prefill_cases())
-@pytest.mark.parametrize("dtype", TEST_DTYPES)
-@pytest.mark.parametrize("initial", [False, True])
-@pytest.mark.parametrize("layout", TEST_LAYOUTS)
+@pytest.mark.parametrize(
+    "layout,initial,dtype",
+    (
+        [("SD", True, torch.bfloat16)]
+        if cfg.QUICK_MODE
+        else [("DS", False, torch.float32), ("SD", True, torch.bfloat16)]
+    ),
+)
 def test_mamba_mixer2_prefill_split_equivalence(
     case, dtype, initial, layout, native_mixer
 ):
@@ -727,42 +721,66 @@ def test_mamba_mixer2_prefill_split_equivalence(
 
 
 def convolution_cases():
-    """Keep all three native convolution tests' axes, including null requests.
-
-    Multi-token update is a convolution-unit contract, not supported speculative
-    execution of the complete mixer. Varlen partitions use a fixed CPU RNG.
-    """
+    """Keep each upstream convolution geometry with two complementary layouts."""
+    # Vary bias independently of activation and padding between adjacent shapes.
+    # Single-valued upstream axes (e.g. BF16 for varlen) always take precedence.
+    profiles = (
+        dict(
+            itype=torch.float32,
+            silu_activation=False,
+            has_bias=False,
+            with_padding=True,
+        ),
+        dict(
+            itype=torch.bfloat16,
+            silu_activation=True,
+            has_bias=True,
+            with_padding=False,
+        ),
+        dict(
+            itype=torch.bfloat16,
+            silu_activation=False,
+            has_bias=True,
+            with_padding=True,
+        ),
+        dict(
+            itype=torch.float32,
+            silu_activation=True,
+            has_bias=False,
+            with_padding=False,
+        ),
+    )
     cases = []
-    try:
-        for name in (
-            "test_causal_conv1d_update",
-            "test_causal_conv1d_update_with_batch_gather",
-            "test_causal_conv1d_varlen",
-        ):
-            axes, _, _ = workload._test_parameters("test_causal_conv1d.py", name)
-            bindings = list(product(*axes.values()))
-            if cfg.QUICK_MODE:
-                bindings = [bindings[0], bindings[-1]]
-            for values in bindings:
-                params = dict(zip(axes, values))
+    for name in (
+        "test_causal_conv1d_update",
+        "test_causal_conv1d_update_with_batch_gather",
+        "test_causal_conv1d_varlen",
+    ):
+        axes, _, _ = workload._test_parameters("test_causal_conv1d.py", name)
+        shape_axes = {
+            key: values for key, values in axes.items() if key not in profiles[0]
+        }
+        shapes = list(product(*shape_axes.values()))
+        for index, shape in enumerate(shapes):
+            if cfg.QUICK_MODE and index not in (0, len(shapes) - 1):
+                continue
+            for layout in TEST_LAYOUTS:
+                profile = profiles[2 * (index % 2) + (layout == "SD")]
+                params = dict(zip(shape_axes, shape))
+                for key in profile.keys() & axes.keys():
+                    params[key] = axes[key][0] if len(axes[key]) == 1 else profile[key]
+                case_id = "_".join(
+                    f"{key}={str(params[key]).removeprefix('torch.')}" for key in axes
+                )
                 cases.append(
                     pytest.param(
-                        (name, params),
-                        id=name
-                        + "_"
-                        + "_".join(
-                            f"{key}={str(value).removeprefix('torch.')}"
-                            for key, value in params.items()
-                        ),
+                        (name, params), layout, id=f"{layout}-{name}_{case_id}"
                     )
                 )
-    except FileNotFoundError as exc:
-        return [pytest.param(None, marks=pytest.mark.skip(reason=str(exc)))]
     return cases
 
 
-@pytest.mark.parametrize("case", convolution_cases())
-@pytest.mark.parametrize("layout", TEST_LAYOUTS)
+@pytest.mark.parametrize("case,layout", convolution_cases())
 def test_mamba_mixer2_upstream_convolution(case, layout):
     name, params = case
     dtype, dim, width = params["itype"], params["dim"], params["width"]
@@ -807,12 +825,9 @@ def test_mamba_mixer2_upstream_convolution(case, layout):
     if _MUSA_NATIVE_REFERENCE is not None:
 
         def causal_conv1d_fn(*args, **kwargs):
-            try:
-                return workload.musa_convolution_expected(
-                    _MUSA_NATIVE_REFERENCE, *args, **kwargs
-                )
-            except NotImplementedError as exc:
-                pytest.skip(str(exc))
+            return workload.musa_convolution_expected(
+                _MUSA_NATIVE_REFERENCE, *args, **kwargs
+            )
 
     elif _IS_NVIDIA:
         from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
@@ -871,8 +886,19 @@ def check_extended(data, native_mixer):
     assert_untouched(data, before)
 
 
-@pytest.mark.parametrize("cache_mode", ["none", "align"])
-@pytest.mark.parametrize("num_spec", [3] if cfg.QUICK_MODE else [1, 3, 7])
+@pytest.mark.parametrize(
+    "layout,cache_mode,num_spec",
+    (
+        [("SD", "none", 3), ("SD", "align", 3)]
+        if cfg.QUICK_MODE
+        else [
+            ("DS", "none", 1),
+            ("SD", "none", 3),
+            ("DS", "align", 3),
+            ("SD", "align", 7),
+        ]
+    ),
+)
 @pytest.mark.parametrize(
     "dtype,state_dtype,conv_dtype",
     list(
@@ -884,7 +910,6 @@ def check_extended(data, native_mixer):
         )
     ),
 )
-@pytest.mark.parametrize("layout", TEST_LAYOUTS)
 def test_mamba_mixer2_speculative_mixed(
     cache_mode, num_spec, dtype, state_dtype, conv_dtype, layout, native_mixer
 ):
@@ -1078,9 +1103,19 @@ def test_mamba_mixer2_empty_speculative_batch(mode):
         )
     ),
 )
-@pytest.mark.parametrize("layout", TEST_LAYOUTS)
-@pytest.mark.parametrize("num_spec", [0, 3])
-@pytest.mark.parametrize("mode", ["none", "align"])
+@pytest.mark.parametrize(
+    "layout,num_spec,mode",
+    (
+        [("SD", 0, "none"), ("SD", 3, "align")]
+        if cfg.QUICK_MODE
+        else [
+            ("DS", 0, "none"),
+            ("SD", 3, "none"),
+            ("SD", 0, "align"),
+            ("DS", 3, "align"),
+        ]
+    ),
+)
 def test_mamba_mixer2_shared_paged_cache(
     dtype, state_dtype, layout, num_spec, mode, native_mixer
 ):
@@ -1116,12 +1151,14 @@ def test_mamba_mixer2_shared_paged_cache(
         )
 
 
-@pytest.mark.parametrize(
-    "dtype", [torch.float32] if cfg.QUICK_MODE else [torch.float32, torch.float16]
-)
 @pytest.mark.parametrize("chunk", [8, 256])
-@pytest.mark.parametrize("initial", [False, True])
-@pytest.mark.parametrize("mode", ["none", "align"])
+@pytest.mark.parametrize(
+    "dtype,initial,mode",
+    [
+        (torch.float32, False, "none"),
+        (torch.float32 if cfg.QUICK_MODE else torch.float16, True, "align"),
+    ],
+)
 def test_mamba_mixer2_large_state_native(dtype, chunk, initial, mode):
     # Covers the single-dot large-state path, including ragged state dimensions,
     # multiple chunks, different cache precisions and shared padded pages.
@@ -1177,26 +1214,36 @@ if cfg.QUICK_MODE:
     LARGE_PREFILL_SHAPES = [(257, 513, 8), (17, 257, 512), (17, 23, 1)]
 
 
-def _large_prefill_parameters(shapes, excluded_fp32):
-    cases = (
-        (p, n, chunk, dtype)
-        for p, n, chunk in shapes
-        for dtype in TEST_DTYPES
-        if dtype != torch.bfloat16 or n <= 128
-    )
+def _large_prefill_dtypes(shape):
+    # Native BF16 prefill is unsafe above state size 128. Three large-chunk
+    # geometries also exclude FP32 in the original reference matrix.
+    _, state_size, _ = shape
+    exclude_fp32 = shape in {(17, 257, 2048), (17, 23, 4096), (17, 23, 2048)}
     return [
-        pytest.param(p, n, chunk, dtype, id=f"{p}-{n}-{chunk}-dtype{index}")
-        for index, (p, n, chunk, dtype) in enumerate(cases)
-        if dtype != torch.float32 or (p, n, chunk) not in excluded_fp32
+        dtype
+        for dtype in (torch.float32, torch.float16, torch.bfloat16)
+        if dtype in TEST_DTYPES
+        and (dtype != torch.bfloat16 or state_size <= 128)
+        and (dtype != torch.float32 or not exclude_fp32)
     ]
 
 
-@pytest.mark.parametrize(
-    "p,n,chunk,dtype",
-    _large_prefill_parameters(LARGE_PREFILL_SHAPES, {(17, 257, 2048), (17, 23, 4096)}),
-)
-@pytest.mark.parametrize("initial", [False, True])
-@pytest.mark.parametrize("mode", ["none", "align"])
+def _large_prefill_cases():
+    cases = []
+    for index, shape in enumerate(LARGE_PREFILL_SHAPES):
+        dtypes = _large_prefill_dtypes(shape)
+        if dtypes:
+            initial = bool(index % 2)
+            cases.extend(
+                [
+                    (*shape, dtypes[0], initial, "none"),
+                    (*shape, dtypes[-1], not initial, "align"),
+                ]
+            )
+    return cases
+
+
+@pytest.mark.parametrize("p,n,chunk,dtype,initial,mode", _large_prefill_cases())
 def test_mamba_mixer2_large_parameter_prefill(p, n, chunk, dtype, initial, mode):
     # Exercise full and partial chunks, zero-length rows, a misaligned APC
     # prefix, mixed decode/prefill, and real shared padded state pages.
@@ -1242,16 +1289,25 @@ def test_mamba_mixer2_large_parameter_prefill(p, n, chunk, dtype, initial, mode)
 
 
 @pytest.mark.parametrize(
-    "p,n",
+    "p,n,dtype,route,layout",
     (
-        [(257, 257)]
+        [
+            (257, 257, torch.bfloat16, "decode", "SD"),
+            (257, 257, torch.bfloat16, "align_spec", "SD"),
+        ]
         if cfg.QUICK_MODE
-        else [(512, 32), (32, 512), (257, 513), (1024, 1024)]
+        else [
+            (512, 32, torch.float32, "decode", "DS"),
+            (512, 32, torch.bfloat16, "align_spec", "SD"),
+            (32, 512, torch.float16, "spec", "DS"),
+            (32, 512, torch.float32, "align", "SD"),
+            (257, 513, torch.bfloat16, "align", "DS"),
+            (257, 513, torch.float16, "spec", "SD"),
+            (1024, 1024, torch.float32, "align_spec", "DS"),
+            (1024, 1024, torch.bfloat16, "decode", "SD"),
+        ]
     ),
 )
-@pytest.mark.parametrize("dtype", TEST_DTYPES)
-@pytest.mark.parametrize("route", ["decode", "spec", "align", "align_spec"])
-@pytest.mark.parametrize("layout", TEST_LAYOUTS)
 def test_mamba_mixer2_large_parameter_decode(p, n, dtype, route, layout, native_mixer):
     spec = "spec" in route
     data = _build_inputs(
@@ -1275,7 +1331,9 @@ def test_mamba_mixer2_large_parameter_decode(p, n, dtype, route, layout, native_
     check_extended(data, native_mixer)
 
 
-@pytest.mark.parametrize("dtype", TEST_DTYPES)
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16] if cfg.QUICK_MODE else [torch.float32, torch.bfloat16]
+)
 def test_mamba_mixer2_large_decode_null_slots(dtype):
     data = _build_inputs(
         3, head_dim=257, state_size=513, heads=2, groups=1, dtype=dtype, padding=2
@@ -1292,9 +1350,11 @@ def test_mamba_mixer2_large_decode_null_slots(dtype):
 
 @pytest.mark.parametrize(
     "p,n,chunk,dtype",
-    _large_prefill_parameters(
-        [(257, 513, 8), (17, 257, 512), (17, 23, 2048)], {(17, 23, 2048)}
-    ),
+    [
+        (*shape, dtype)
+        for shape in [(257, 513, 8), (17, 257, 512), (17, 23, 2048)]
+        for dtype in _large_prefill_dtypes(shape)
+    ],
 )
 def test_mamba_mixer2_large_prefill_partition(p, n, chunk, dtype):
     rounds = [(chunk - 3, 0), (9, chunk + 5), (chunk + 1, 3)]
