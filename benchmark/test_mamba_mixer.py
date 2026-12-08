@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib
 import math
 import os
@@ -24,12 +25,21 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Callable
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import base, consts
+try:
+    import torch_musa  # noqa: F401  # registers torch.musa before vendor detection
+except ImportError:
+    pass
+
+import flaggems_vllm
+from flaggems_vllm.runtime import torch_device_fn
+
+from . import base, conftest, consts
 
 
 @dataclass
@@ -107,13 +117,12 @@ def _randn(
     device: torch.device,
     dtype: torch.dtype,
     scale: float,
-    generator: torch.Generator,
+    generator: np.random.RandomState,
 ) -> torch.Tensor:
-    return (
-        torch.randn(shape, device=device, dtype=torch.float32, generator=generator)
-        .mul_(scale)
-        .to(dtype)
-    )
+    # Use one CPU RNG stream for CUDA and Ascend, including on different CPUs.
+    samples = generator.standard_normal(shape).astype(np.float32)
+    samples *= np.float32(scale)
+    return torch.from_numpy(samples).to(dtype).to(device)
 
 
 def build_vllm_mamba_layer(
@@ -137,18 +146,7 @@ def build_vllm_mamba_layer(
     Only the four projection modules are lightweight F.linear adapters;
     vLLM's native Mamba convolution and SSM kernels are used.
     """
-    mixer_module = importlib.import_module(
-        "vllm.model_executor.layers.mamba.mamba_mixer"
-    )
-    mamba_ssm_module = importlib.import_module(
-        "vllm.model_executor.layers.mamba.ops.mamba_ssm"
-    )
-    norm_module = importlib.import_module("vllm.model_executor.layers.layernorm")
-    MambaMixer = mixer_module.MambaMixer
-    RMSNorm = norm_module.RMSNorm
-
-    generator = torch.Generator(device=device)
-    generator.manual_seed(seed)
+    generator = np.random.RandomState(seed)
 
     in_proj_weight = _randn(
         (2 * intermediate_size, hidden_size),
@@ -207,14 +205,12 @@ def build_vllm_mamba_layer(
         scale=0.05,
         generator=generator,
     )
-    A = -torch.exp(
-        _randn(
-            (intermediate_size, state_size),
-            device=device,
-            dtype=torch.float32,
-            scale=0.1,
-            generator=generator,
-        )
+    decay = generator.standard_normal((intermediate_size, state_size)).astype(
+        np.float32
+    )
+    decay *= np.float32(0.1)
+    A = torch.from_numpy(-np.exp(decay.astype(np.float64)).astype(np.float32)).to(
+        device
     )
     D = torch.ones((intermediate_size,), device=device, dtype=torch.float32)
     out_proj_weight = _randn(
@@ -236,12 +232,72 @@ def build_vllm_mamba_layer(
         else None
     )
 
+    prefix = "benchmark.mamba_mixer"
+    if _use_standalone_torch_reference(device):
+        layer = SimpleNamespace(
+            kv_cache=(torch.empty(0, device=device), torch.empty(0, device=device))
+        )
+        weights: dict[str, torch.Tensor | None] = {
+            "in_proj_weight": in_proj_weight.detach().clone(),
+            "in_proj_bias": (
+                in_proj_bias.detach().clone() if in_proj_bias is not None else None
+            ),
+            "conv1d_weight": conv1d_weight.detach().clone(),
+            "conv1d_bias": (
+                conv1d_bias.detach().clone() if conv1d_bias is not None else None
+            ),
+            "x_proj_weight": x_proj_weight.detach().clone(),
+            "dt_proj_weight": dt_proj_weight.detach().clone(),
+            "dt_proj_bias": (
+                dt_proj_bias.detach().clone() if dt_proj_bias is not None else None
+            ),
+            "A": A.detach().clone(),
+            "D": D.detach().clone(),
+            "out_proj_weight": out_proj_weight.detach().clone(),
+            "out_proj_bias": (
+                out_proj_bias.detach().clone() if out_proj_bias is not None else None
+            ),
+            "dt_norm_weight": (
+                torch.ones((time_step_rank,), device=device, dtype=dtype)
+                if use_rms_norm
+                else None
+            ),
+            "b_norm_weight": (
+                torch.ones((state_size,), device=device, dtype=dtype)
+                if use_rms_norm
+                else None
+            ),
+            "c_norm_weight": (
+                torch.ones((state_size,), device=device, dtype=dtype)
+                if use_rms_norm
+                else None
+            ),
+        }
+        return BenchmarkLayer(
+            layer=layer,
+            mixer_module=None,
+            mamba_ssm_module=None,
+            weights=weights,
+            prefix=prefix,
+            use_rms_norm=use_rms_norm,
+            rms_norm_eps=rms_norm_eps,
+        )
+
+    mixer_module = importlib.import_module(
+        "vllm.model_executor.layers.mamba.mamba_mixer"
+    )
+    mamba_ssm_module = importlib.import_module(
+        "vllm.model_executor.layers.mamba.ops.mamba_ssm"
+    )
+    norm_module = importlib.import_module("vllm.model_executor.layers.layernorm")
+    MambaMixer = mixer_module.MambaMixer
+    RMSNorm = norm_module.RMSNorm
+
     # Construct the vLLM layer object without invoking its distributed/model
     # constructor. Its actual forward_impl and _ssm_transform methods are used.
     layer = MambaMixer.__new__(MambaMixer)
     nn.Module.__init__(layer)
 
-    prefix = "benchmark.mamba_mixer"
     layer.time_step_rank = time_step_rank
     layer.ssm_state_size = state_size
     layer.use_rms_norm = use_rms_norm
@@ -326,8 +382,7 @@ def make_cache_pair(
     seed: int,
 ) -> CachePair:
     """Allocate vLLM-layout Conv State and FP32 SSM State plus reset images."""
-    generator = torch.Generator(device=device)
-    generator.manual_seed(seed)
+    generator = np.random.RandomState(seed)
     slots = batch_size + 1  # slot 0 is vLLM NULL_BLOCK_ID
     if conv_state_dim_first:
         conv_shape = (slots, intermediate_size, kernel_size - 1)
@@ -367,9 +422,11 @@ def make_vllm_metadata(
     device: torch.device,
     context_len: int = 512,
 ):
-    """Construct vLLM 0.24.0 Mamba1AttentionMetadata for pure prefill/decode."""
+    """Construct vLLM Mamba1AttentionMetadata for pure prefill/decode."""
     from vllm.v1.attention.backends.mamba1_attn import Mamba1AttentionMetadata
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+
+    valid_fields = {f.name for f in dataclasses.fields(Mamba1AttentionMetadata)}
 
     if mode == "prefill":
         query_start_loc_cpu = torch.arange(batch_size + 1, dtype=torch.int32) * seq_len
@@ -378,7 +435,7 @@ def make_vllm_metadata(
         nums_dict, batch_ptr, token_chunk_offset_ptr = compute_causal_conv1d_metadata(
             query_start_loc_cpu, device=device
         )
-        return Mamba1AttentionMetadata(
+        kwargs = dict(
             num_prefills=batch_size,
             num_prefill_tokens=batch_size * seq_len,
             num_decodes=0,
@@ -395,6 +452,8 @@ def make_vllm_metadata(
             block_idx_first_scheduled_token_p=None,
             block_idx_last_computed_token=None,
             block_idx_last_scheduled_token_prev_step=None,
+            cu_chunk_seqlen_p=None,
+            last_chunk_indices_p=None,
             seq_lens=torch.full(
                 (batch_size,), seq_len, dtype=torch.int32, device=device
             ),
@@ -402,12 +461,15 @@ def make_vllm_metadata(
             batch_ptr=batch_ptr,
             token_chunk_offset_ptr=token_chunk_offset_ptr,
         )
+        return Mamba1AttentionMetadata(
+            **{k: v for k, v in kwargs.items() if k in valid_fields}
+        )
 
     if mode == "decode":
-        # vLLM 0.24.0 stores decode state indices as [batch, 1] when
+        # vLLM stores decode state indices as [batch, 1] when
         # speculative decoding and cache-all are disabled.
         state_indices_d = cache_indices[:, None].contiguous()
-        return Mamba1AttentionMetadata(
+        kwargs = dict(
             num_prefills=0,
             num_prefill_tokens=0,
             num_decodes=batch_size,
@@ -424,9 +486,14 @@ def make_vllm_metadata(
             block_idx_first_scheduled_token_p=None,
             block_idx_last_computed_token=None,
             block_idx_last_scheduled_token_prev_step=None,
+            cu_chunk_seqlen_p=None,
+            last_chunk_indices_p=None,
             seq_lens=torch.full(
                 (batch_size,), context_len, dtype=torch.int32, device=device
             ),
+        )
+        return Mamba1AttentionMetadata(
+            **{k: v for k, v in kwargs.items() if k in valid_fields}
         )
 
     raise ValueError(f"unknown mode: {mode}")
@@ -635,15 +702,62 @@ def _gems_forward(workload: _Workload) -> None:
     )
 
 
+def _has_vllm_selective_scan() -> bool:
+    from tests.test_mamba_mixer import _HAS_VLLM_SELECTIVE_SCAN
+
+    return _HAS_VLLM_SELECTIVE_SCAN
+
+
+def _use_standalone_torch_reference(device: torch.device) -> bool:
+    return device.type == "npu" or flaggems_vllm.vendor_name != "nvidia"
+
+
+def _torch_reference_forward(workload: _Workload) -> None:
+    """Validate standalone backends and cover vLLM builds without prefill scan."""
+    from tests.test_mamba_mixer import _vllm_decode_reference, _vllm_prefill_reference
+
+    w = dict(workload.layer.weights)
+    w["conv1d_weight"] = w["conv1d_weight"].squeeze(1)
+    if w["dt_proj_bias"] is not None:
+        w["dt_proj_bias"] = w["dt_proj_bias"].float()
+    args = (
+        workload.hidden_states,
+        w,
+        workload.baseline_cache.conv_state,
+        workload.baseline_cache.ssm_state,
+    )
+    kwargs = dict(
+        use_rms_norm=workload.layer.use_rms_norm,
+        rms_norm_eps=workload.layer.rms_norm_eps,
+        activation="silu",
+    )
+    if workload.mode == "decode":
+        out = _vllm_decode_reference(*args, workload.cache_indices, **kwargs)
+    else:
+        out = _vllm_prefill_reference(
+            *args,
+            workload.query_start_loc,
+            workload.cache_indices,
+            workload.has_initial_state,
+            **kwargs,
+        )
+    workload.baseline_output.copy_(out)
+
+
 def _validate_once(workload: _Workload) -> None:
     """Check outputs AND updated states before measuring a shape."""
     workload.baseline_cache.reset()
     workload.gems_cache.reset()
     with torch.inference_mode():
-        with vllm_forward_context_for_benchmark(workload.layer, workload.metadata):
-            _baseline_forward(workload)
-            _gems_forward(workload)
-    torch.cuda.synchronize(workload.device)
+        if _use_standalone_torch_reference(workload.device) or (
+            workload.mode == "prefill" and not _has_vllm_selective_scan()
+        ):
+            _torch_reference_forward(workload)
+        else:
+            with vllm_forward_context_for_benchmark(workload.layer, workload.metadata):
+                _baseline_forward(workload)
+        _gems_forward(workload)
+    torch_device_fn.synchronize(workload.device)
     diffs = assert_correctness(
         vllm_output=workload.baseline_output,
         flaggems_output=workload.gems_output,
@@ -662,10 +776,14 @@ def _validate_once(workload: _Workload) -> None:
 def _make_workload(
     shape: tuple[int, int, int, int], dtype: torch.dtype, device: torch.device
 ) -> _Workload:
-    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+    if _use_standalone_torch_reference(device):
+        conv_layout = os.getenv("VLLM_SSM_CONV_STATE_LAYOUT", "SD").upper() == "DS"
+        null_block_id = 0
+    else:
+        from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+        from vllm.v1.attention.backends.utils import NULL_BLOCK_ID as null_block_id
 
-    from flaggems_vllm.ops.mamba_mixer import mamba_mixer
+        conv_layout = is_conv_state_dim_first()
 
     batch, seq_len, hidden_size, intermediate_size = shape
     # Match Mamba-1 defaults unless an environment override was given.
@@ -674,7 +792,6 @@ def _make_workload(
     kernel_size = int(os.getenv("MAMBA_BENCH_KERNEL_SIZE", "4"))
     use_rms_norm = os.getenv("MAMBA_BENCH_RMS_NORM", "0") == "1"
     use_bias = os.getenv("MAMBA_BENCH_BIAS", "0") == "1"
-    conv_layout = is_conv_state_dim_first()
     mode = "decode" if seq_len == 1 else "prefill"
     n_tokens = batch * seq_len
 
@@ -689,15 +806,23 @@ def _make_workload(
         use_rms_norm=use_rms_norm,
         use_bias=use_bias,
     )
-    hidden_states = torch.randn(n_tokens, hidden_size, device=device, dtype=dtype) * 0.2
-    cache_indices = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
-    metadata = make_vllm_metadata(
-        mode=mode,
-        batch_size=batch,
-        seq_len=seq_len,
-        cache_indices=cache_indices,
+    hidden_states = _randn(
+        (n_tokens, hidden_size),
         device=device,
+        dtype=dtype,
+        scale=0.2,
+        generator=np.random.RandomState(2026),
     )
+    cache_indices = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
+    metadata = None
+    if not _use_standalone_torch_reference(device):
+        metadata = make_vllm_metadata(
+            mode=mode,
+            batch_size=batch,
+            seq_len=seq_len,
+            cache_indices=cache_indices,
+            device=device,
+        )
     query_start_loc = (
         torch.arange(batch + 1, device=device, dtype=torch.int32) * seq_len
         if mode == "prefill"
@@ -741,8 +866,8 @@ def _make_workload(
         query_start_loc=query_start_loc,
         cache_indices=cache_indices,
         has_initial_state=has_initial_state,
-        null_block_id=NULL_BLOCK_ID,
-        gems_op=mamba_mixer,
+        null_block_id=null_block_id,
+        gems_op=flaggems_vllm.mamba_mixer,
     )
 
 
@@ -756,7 +881,7 @@ def _time_stateful_forward(
 ) -> float:
     """Median ms for *forward only*, excluding cache reset and sync setup.
 
-    BenchMode.KERNEL uses CUDA Events for the full forward; OPERATOR uses a
+    BenchMode.KERNEL uses device events for the full forward; OPERATOR uses a
     synchronized CPU wall timer, consistent with the repository's two modes.
     The per-run state restore happens outside both timing intervals.
     """
@@ -766,16 +891,16 @@ def _time_stateful_forward(
     is_kernel = mode == consts.BenchMode.KERNEL
     # The first execution ensures compilation is complete before timed samples.
     reset()
-    torch.cuda.synchronize(device)
+    torch_device_fn.synchronize(device)
     fn()
-    torch.cuda.synchronize(device)
+    torch_device_fn.synchronize(device)
 
     def call_once() -> float:
         reset()
-        torch.cuda.synchronize(device)
+        torch_device_fn.synchronize(device)
         if is_kernel:
-            start_evt = torch.cuda.Event(enable_timing=True)
-            end_evt = torch.cuda.Event(enable_timing=True)
+            start_evt = torch_device_fn.Event(enable_timing=True)
+            end_evt = torch_device_fn.Event(enable_timing=True)
             start_evt.record()
             fn()
             end_evt.record()
@@ -783,7 +908,7 @@ def _time_stateful_forward(
             return start_evt.elapsed_time(end_evt)
         start = time.perf_counter()
         fn()
-        torch.cuda.synchronize(device)
+        torch_device_fn.synchronize(device)
         return (time.perf_counter() - start) * 1000.0
 
     warm_start = time.perf_counter()
@@ -818,7 +943,7 @@ class MambaMixerBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         gpu = int(os.getenv("MAMBA_BENCH_GPU", "0"))
-        device = torch.device("cuda", gpu)
+        device = torch.device(flaggems_vllm.device, gpu)
         for shape in self.shapes:
             workload = _make_workload(shape, dtype, device)
             _validate_once(workload)
@@ -827,18 +952,30 @@ class MambaMixerBenchmark(base.Benchmark):
 
     def record_shapes(self, *args, **kwargs):
         # Put the actual operator shape in the standard Size Detail column.
-        return tuple(kwargs["workload"].shape)
+        # benchmark/consts.py::_first_tensor_shape requires torch.Size to match
+        # [B, S, H, I] baseline keys in op_vllm_perf_baseline.json.
+        return torch.Size(kwargs["workload"].shape)
 
     def get_latency(self, op, *args, **kwargs):
         # Override the default timer because both implementations mutate caches.
         workload = kwargs["workload"]
+        if op is _baseline_forward and (
+            _use_standalone_torch_reference(workload.device)
+            or (workload.mode == "prefill" and not _has_vllm_selective_scan())
+        ):
+            return None
         reset = (
             workload.baseline_cache.reset
             if op is _baseline_forward
             else workload.gems_cache.reset
         )
         with torch.inference_mode():
-            with vllm_forward_context_for_benchmark(workload.layer, workload.metadata):
+            context = (
+                vllm_forward_context_for_benchmark(workload.layer, workload.metadata)
+                if op is _baseline_forward
+                else contextlib.nullcontext()
+            )
+            with context:
                 return _time_stateful_forward(
                     fn=lambda: op(workload),
                     reset=reset,
@@ -848,15 +985,45 @@ class MambaMixerBenchmark(base.Benchmark):
                     repetition_ms=float(base.Config.repetition),
                 )
 
+    def run(self):
+        first = len(conftest.TEST_RESULTS.get(self.op_name, {}).get("details", []))
+        super().run()
+        details = conftest.TEST_RESULTS.get(self.op_name, {}).get("details", [])
+        for detail in details[first:]:
+            rows = detail.get("result") or []
+            if any(row.get("latency_base") is None for row in rows):
+                if flaggems_vllm.device == "npu":
+                    reason = (
+                        "vLLM native MambaMixer baseline is unavailable on Ascend NPU"
+                    )
+                elif flaggems_vllm.vendor_name == "mthreads":
+                    reason = "vLLM native MambaMixer baseline is unavailable on MThreads MUSA"
+                elif flaggems_vllm.vendor_name != "nvidia":
+                    reason = (
+                        "vLLM native MambaMixer baseline is unavailable on "
+                        f"{flaggems_vllm.vendor_name}"
+                    )
+                else:
+                    reason = "vLLM native selective_scan_fwd CUDA kernel is unavailable"
+                detail["native_baseline_skip_reason"] = reason
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU is required")
+
+@pytest.mark.mamba_mixer
+@pytest.mark.skipif(
+    flaggems_vllm.device == "cpu" or not torch_device_fn.is_available(),
+    reason="An accelerator is required",
+)
 def test_mamba_mixer_perf():
     """One pytest item; benchmark.run() prints standard one-table-per-dtype results."""
     if base.Config.mode not in (consts.BenchMode.KERNEL, consts.BenchMode.OPERATOR):
         pytest.skip("Stateful MambaMixer benchmark supports kernel/operator only")
-    torch.cuda.set_device(int(os.getenv("MAMBA_BENCH_GPU", "0")))
+    torch_device_fn.set_device(int(os.getenv("MAMBA_BENCH_GPU", "0")))
     # The vLLM/PyTorch FP32 F.linear baseline uses IEEE FP32, not TF32.
     # This avoids comparing reduced-precision Torch vs tf32x3 Triton GEMM.
-    torch.backends.cuda.matmul.allow_tf32 = False
+    for name in ("cuda", "musa"):
+        backend = getattr(torch.backends, name, None)
+        matmul = getattr(backend, "matmul", None)
+        if matmul is not None and hasattr(matmul, "allow_tf32"):
+            matmul.allow_tf32 = False
     bench = MambaMixerBenchmark()
     bench.run()

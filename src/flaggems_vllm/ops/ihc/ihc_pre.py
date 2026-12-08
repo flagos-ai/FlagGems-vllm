@@ -57,8 +57,9 @@ _BLOCK_D = 1024
 _BLOCK_M = 8
 _NUM_WARPS = 1
 _NUM_STAGES = 3
-# Fill the H20 (~132 SMs): only K-split stage1 when token-blocks are too few.
-_MIN_PROGRAMS = 512
+# On MetaX, more independent K tiles keep medium prefills from spending
+# most of stage1 in a long serial reduction.
+_MIN_PROGRAMS = 2048 if runtime.device.vendor_name == "metax" else 512
 
 # Token count below which the decode-shaped path is used. The M-blocked stage1
 # amortizes the weight rows across BLOCK_M tokens, which only pays off once
@@ -446,7 +447,16 @@ def ihc_pre(
 
 
 def _ihc_pre(
-    x, weight, scale, base, magnitude, hc_eps, norm_eps, *, _pipeline_stages=None
+    x,
+    weight,
+    scale,
+    base,
+    magnitude,
+    hc_eps,
+    norm_eps,
+    *,
+    _pipeline_stages=None,
+    _launcher=None,
 ):
     if not (
         isinstance(x, torch.Tensor)
@@ -492,12 +502,13 @@ def _ihc_pre(
         # Direct family imports also preserve the legacy entry on Ascend.
         _pipeline_stages = 1 if runtime.device.vendor_name == "ascend" else _NUM_STAGES
 
+    launch = _launch_ihc_pre if _launcher is None else _launcher
     if runtime.torch_device_fn.current_device() == device.index:
-        return _launch_ihc_pre(
+        return launch(
             x, weight, scale, base, magnitude, hc_eps, norm_eps, _pipeline_stages
         )
     with runtime.torch_device_fn.device(device.index):
-        return _launch_ihc_pre(
+        return launch(
             x, weight, scale, base, magnitude, hc_eps, norm_eps, _pipeline_stages
         )
 
