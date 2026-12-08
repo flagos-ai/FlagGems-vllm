@@ -119,7 +119,6 @@ def test_gdn_w8a16_accuracy(h, hv, n, t):
     q, k, v, g, beta, cu, indices = make_inputs(n, t, h, hv, torch.bfloat16)
     initial = torch.zeros(n, hv, 128, 128, device=q.device, dtype=q.dtype)
     fp8, scales = quantize_gdn_state_fp8(initial)
-    expected, expected_state = reference(q, k, v, g, beta, initial, n, t)
     actual, returned_fp8, returned_scale = flaggems_vllm.gdn_w8a16(
         q,
         k,
@@ -135,9 +134,26 @@ def test_gdn_w8a16_accuracy(h, hv, n, t):
         max_sequence_length=t,
     )
     assert returned_fp8 is fp8 and returned_scale is scales
-    restored = dequantize_gdn_state_fp8(fp8, scales)
-    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-3, rtol=5e-2)
-    torch.testing.assert_close(restored, expected_state, atol=2e-2, rtol=0.25)
+    # Validate independent sequences in batches. Materializing several full
+    # FP32 states for a 16K-sequence decode leaves little room for later JITs.
+    for start in range(0, n, 128):
+        stop = min(n, start + 128)
+        seq = slice(start * t, stop * t)
+        expected, expected_state = reference(
+            q[:, seq],
+            k[:, seq],
+            v[:, seq],
+            g[:, seq],
+            beta[:, seq],
+            initial[start:stop],
+            stop - start,
+            t,
+        )
+        restored = dequantize_gdn_state_fp8(fp8[start:stop], scales[start:stop])
+        torch.testing.assert_close(
+            actual[:, seq].float(), expected.float(), atol=2e-3, rtol=5e-2
+        )
+        torch.testing.assert_close(restored, expected_state, atol=2e-2, rtol=0.25)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
