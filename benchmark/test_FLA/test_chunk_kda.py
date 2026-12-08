@@ -29,12 +29,22 @@ try:
     chunk_kda = import_module(
         f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
     ).chunk_kda
-except ModuleNotFoundError:
+except (ModuleNotFoundError, AttributeError):
+    # A vendor package may implement only part of the FLA surface (MetaX ships
+    # the fused-gate entry alone), so fall back to the portable ops binding.
     from flaggems_vllm.ops.FLA import chunk_kda
+
+try:
+    chunk_kda_fwd_with_cumulative_g = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).chunk_kda_fwd_with_cumulative_g
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import chunk_kda_fwd_with_cumulative_g
 
 VENDOR = flaggems_vllm.vendor_name
 
 chunk_kda_vllm_fused_gate = None
+chunk_kda_vllm_cumulative_g = None
 supports_lower_bound = False
 l2norm_fwd = None
 
@@ -60,6 +70,9 @@ if VENDOR == "nvidia":
     # latter expects an already-activated gate and an already-sigmoided beta,
     # and silently drops A_log / dt_bias / lower_bound through **kwargs.
     chunk_kda_vllm_fused_gate = getattr(_kda_module, "chunk_kda_with_fused_gate", None)
+    chunk_kda_vllm_cumulative_g = getattr(
+        _kda_module, "chunk_kda_fwd_with_cumulative_g", None
+    )
     if callable(chunk_kda_vllm_fused_gate):
         supports_lower_bound = (
             "lower_bound" in inspect.signature(chunk_kda_vllm_fused_gate).parameters
@@ -512,4 +525,71 @@ def test_chunk_kda():
         torch_op=baseline_op,
     )
     bench.set_gems(_chunk_kda_inference_op)
+    bench.run()
+
+
+def _cumulative_log2_gate(g, A_log, dt_bias, *, chunk_size, lower_bound):
+    """The gate the fused build would derive in-kernel, as the entry expects it."""
+    g_scale = 1.4426950216
+    a = torch.exp2(A_log.float() * g_scale)
+    log_gate = (lower_bound * g_scale) * torch.sigmoid(
+        a[None, None, :, None] * (g.float() + dt_bias.float()[None, None])
+    )
+    b, t, hv, k = log_gate.shape
+    chunks = t // chunk_size
+    return log_gate.view(b, chunks, chunk_size, hv, k).cumsum(2).reshape(b, t, hv, k)
+
+
+def _chunk_kda_cumulative_g_inference_op(*args, **kwargs):
+    with torch.inference_mode():
+        return chunk_kda_fwd_with_cumulative_g(*args, **kwargs)[0]
+
+
+class ChunkKDACumulativeGBenchmark(ChunkKDABenchmark):
+    """Benchmark the cumulative-g entry vLLM's model path actually calls.
+
+    The only difference from :class:`ChunkKDABenchmark` is where the gate is
+    prepared: here the caller hands over the activated, chunk-local cumulative
+    log2 gate and an already sigmoided beta, so the intra kernel does no gate
+    work at all.
+    """
+
+    def _build_inputs(self, seq_lens, H, D, dtype):
+        q, k, v, g, beta, kwargs = super()._build_inputs(seq_lens, H, D, dtype)
+        chunk_size = kwargs["chunk_size"]
+        g_cum = _cumulative_log2_gate(
+            g,
+            kwargs["A_log"],
+            kwargs["dt_bias"],
+            chunk_size=chunk_size,
+            lower_bound=kwargs["lower_bound"],
+        ).to(dtype)
+        beta_sig = torch.sigmoid(beta.float()).to(dtype)
+        return (
+            q,
+            k,
+            v,
+            g_cum,
+            beta_sig,
+            {
+                "scale": kwargs["scale"],
+                "initial_state": kwargs["initial_state"],
+                "output_final_state": kwargs["output_final_state"],
+                "cu_seqlens": kwargs["cu_seqlens"],
+                "chunk_size": chunk_size,
+                "state_v_first": kwargs["state_v_first"],
+            },
+        )
+
+
+@pytest.mark.chunk_kda_fwd_with_cumulative_g
+def test_chunk_kda_cumulative_g():
+    baseline_op = None
+    if VENDOR == "nvidia" and callable(chunk_kda_vllm_cumulative_g):
+        baseline_op = chunk_kda_vllm_cumulative_g
+    bench = ChunkKDACumulativeGBenchmark(
+        op_name="chunk_kda_fwd_with_cumulative_g",
+        torch_op=baseline_op,
+    )
+    bench.set_gems(_chunk_kda_cumulative_g_inference_op)
     bench.run()

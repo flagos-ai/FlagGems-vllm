@@ -123,12 +123,12 @@ if runtime.device.vendor_name == "nvidia":
     )
 
 
-# The Hopper launcher below uses the Torch/FlagTree ABI verified on H20.
+# The guarded launcher below uses the Torch/FlagTree ABI verified on H20 and ZW810E.
 # Other builds and devices retain the normal checked LibEntry launch.
 _cuda_plans = {}
 _tensor_guards = None
 if (
-    runtime.device.vendor_name == "nvidia"
+    runtime.device.vendor_name in ("nvidia", "thead")
     and torch.__version__.split(".")[:2] == ["2", "13"]
     and triton.__version__.split(".")[:2] == ["3", "6"]
 ):
@@ -158,8 +158,14 @@ def _launch_hooks_active():
     ) or getattr(getattr(_cuda_hooks, "launch_exit_hook", None), "calls", True)
 
 
+def _supports_cuda_plan(device):
+    if runtime.device.vendor_name == "thead":
+        return "ZW810E" in torch.cuda.get_device_name(device)
+    return torch.cuda.get_device_capability(device)[0] == 9
+
+
 def _remember_cuda_launch(entry, result, pointers, constants, config, grid, page, rope):
-    # LibEntry specializes NVIDIA pointers on dtype and alignment. TensorGuards
+    # LibEntry specializes NVIDIA and THead pointers on dtype and alignment. TensorGuards
     # checks shape, strides, dtype, device and dispatch keys on every rebind.
     tensors = pointers if rope else pointers[:7]
     if (
@@ -167,7 +173,7 @@ def _remember_cuda_launch(entry, result, pointers, constants, config, grid, page
         or _launch_hooks_active()
         or any(type(t) is not torch.Tensor for t in tensors)
         or any(t.data_ptr() % entry.divisibility for t in tensors)
-        or torch.cuda.get_device_capability(tensors[0].device)[0] != 9
+        or not _supports_cuda_plan(tensors[0].device)
         or getattr(entry.fn, "shared_config_pre_hook", None)
         or getattr(getattr(entry.fn, "best_config", None), "pre_hook", None)
     ):
@@ -199,6 +205,14 @@ def _remember_cuda_launch(entry, result, pointers, constants, config, grid, page
     run = launcher
     if (
         callable(getattr(launcher, "launch", None))
+        and (
+            runtime.device.vendor_name != "thead"
+            or (
+                getattr(metadata, "backend_name", None) == "ppu"
+                and getattr(metadata, "debug", None) is False
+                and getattr(metadata, "instrumentation_mode", None) == ""
+            )
+        )
         and getattr(launcher, "global_scratch_size", None) == 0
         and getattr(launcher, "profile_scratch_size", None) == 0
         and getattr(launcher, "launch_cooperative_grid", None) is False
