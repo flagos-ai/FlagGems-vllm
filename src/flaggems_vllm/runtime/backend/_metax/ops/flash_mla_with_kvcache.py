@@ -117,8 +117,12 @@ def _v32_extern(symbol: str):
     @extern
     def _fn(*args, _semantic=None):
         return tl.core.extern_elementwise(
-            "", "", list(args), {_V32_SIG: (symbol, tl.float32)},
-            is_pure=False, _semantic=_semantic,
+            "",
+            "",
+            list(args),
+            {_V32_SIG: (symbol, tl.float32)},
+            is_pure=False,
+            _semantic=_semantic,
         )
 
     return _fn
@@ -304,18 +308,60 @@ def _attention_v32(
     if IS_CONTIG:
         if UE8M0:
             _partition_v32_contig_ue8m0(
-                q_i, c_i, ps_i, sh_i, id_i, tk_i, p_i, pl_i,
-                o_i, l_i, s_i, sc_f, b_i, pt_i, cp_i, pid,
+                q_i,
+                c_i,
+                ps_i,
+                sh_i,
+                id_i,
+                tk_i,
+                p_i,
+                pl_i,
+                o_i,
+                l_i,
+                s_i,
+                sc_f,
+                b_i,
+                pt_i,
+                cp_i,
+                pid,
             )
         else:
             _partition_v32_contig(
-                q_i, c_i, ps_i, sh_i, id_i, tk_i, p_i, pl_i,
-                o_i, l_i, s_i, sc_f, b_i, pt_i, cp_i, pid,
+                q_i,
+                c_i,
+                ps_i,
+                sh_i,
+                id_i,
+                tk_i,
+                p_i,
+                pl_i,
+                o_i,
+                l_i,
+                s_i,
+                sc_f,
+                b_i,
+                pt_i,
+                cp_i,
+                pid,
             )
     else:
         _partition_v32(
-            q_i, c_i, ps_i, sh_i, id_i, tk_i, p_i, pl_i,
-            o_i, l_i, s_i, sc_f, b_i, pt_i, cp_i, pid,
+            q_i,
+            c_i,
+            ps_i,
+            sh_i,
+            id_i,
+            tk_i,
+            p_i,
+            pl_i,
+            o_i,
+            l_i,
+            s_i,
+            sc_f,
+            b_i,
+            pt_i,
+            cp_i,
+            pid,
         )
 
 
@@ -461,7 +507,9 @@ def can_use_v32(q, kv, indices, out, lse, topk_length=None):
 def _clamp_indices(ids, capacity):
     out_ids = torch.empty_like(ids)
     n = ids.numel()
-    _sanitize_indices[(triton.cdiv(n, 1024),)](ids, out_ids, n, capacity, BLOCK=1024, num_warps=4)
+    _sanitize_indices[(triton.cdiv(n, 1024),)](
+        ids, out_ids, n, capacity, BLOCK=1024, num_warps=4
+    )
     return out_ids
 
 

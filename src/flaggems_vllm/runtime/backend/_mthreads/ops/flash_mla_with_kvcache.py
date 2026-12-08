@@ -502,9 +502,7 @@ def _load_v32_raw(k, scales, HALF: tl.constexpr):
         ),
         volatile=False,
     )
-    r1 = tle.gpu.set_layout(
-        tl.arange(320, 384) - 320, tle.gpu.SlicedEncoding(1, _CV4)
-    )
+    r1 = tle.gpu.set_layout(tl.arange(320, 384) - 320, tle.gpu.SlicedEncoding(1, _CV4))
     s0 = tl.load(tle.gpu.local_ptr(scales, (r1 * 4 + HALF * 2,)), volatile=False)
     s1 = tl.load(tle.gpu.local_ptr(scales, (r1 * 4 + HALF * 2 + 1,)), volatile=False)
     return raw, s0, s1
@@ -519,9 +517,7 @@ def _expand_v32_raw(raw, s0, s1):
         ),
         _CV4,
     )
-    vc = tle.gpu.set_layout(
-        tl.arange(544, 608) - 544, tle.gpu.SlicedEncoding(0, _CV4)
-    )
+    vc = tle.gpu.set_layout(tl.arange(544, 608) - 544, tle.gpu.SlicedEncoding(0, _CV4))
     scale = tl.where(vc[None, :] < 32, s0[:, None], s1[:, None])
     return _inline(_unpack_bf16_quads, (decode_four(words, scale),))
 
@@ -625,7 +621,9 @@ def _online_softmax(
 
 
 @triton.jit
-def _pv_accum(packed_kv, o0, o1, alpha, ps, v0, v1, v_free, pempty, sp, HALF: tl.constexpr):
+def _pv_accum(
+    packed_kv, o0, o1, alpha, ps, v0, v1, v_free, pempty, sp, HALF: tl.constexpr
+):
     tl.store(
         tle.gpu.set_layout(tle.gpu.local_ptr(v0), _C2),
         _inline(_unpack_piece, (packed_kv, 0)),
@@ -757,7 +755,9 @@ def _produce_m1(
     row = tle.gpu.set_layout(tl.arange(0, TOKEN_TILE), tle.gpu.SlicedEncoding(1, _PC))
     source_row = row % 8 * 8 + row // 8
     rr = tle.gpu.set_layout(
-        tl.broadcast_to((tl.arange(64, 128) - 64)[:, None], (TOKEN_TILE, PACKED_LANES_16)),
+        tl.broadcast_to(
+            (tl.arange(64, 128) - 64)[:, None], (TOKEN_TILE, PACKED_LANES_16)
+        ),
         _PC,
     )
     cc = tle.gpu.set_layout(
@@ -789,7 +789,9 @@ def _produce_m1(
         for block in tl.range(begin, end, num_stages=1):
             if EXTRA:
                 is_extra = block >= main_blocks
-                block_offset = tl.where(is_extra, block - main_blocks, block) * TOKEN_TILE
+                block_offset = (
+                    tl.where(is_extra, block - main_blocks, block) * TOKEN_TILE
+                )
                 ids = tl.where(
                     is_extra,
                     extra_indices + request * EXTRA_TOPK,
@@ -830,11 +832,10 @@ def _produce_m1(
                 + page * KV_DATA_BYTES_M1
                 + (token & (page - 1)) * KV_SCALE_BYTES_M1
             )
-            bound = (
-                tl.maximum(npages - 1, 0).to(tl.uint64) * stride.to(tl.uint64)
-                + tl.full((), 1, tl.uint64)
-                * page
-                * (KV_DATA_BYTES_M1 + KV_SCALE_BYTES_M1)
+            bound = tl.maximum(npages - 1, 0).to(tl.uint64) * stride.to(
+                tl.uint64
+            ) + tl.full((), 1, tl.uint64) * page * (
+                KV_DATA_BYTES_M1 + KV_SCALE_BYTES_M1
             )
             for half in tl.static_range(2):
                 if half == 0:
@@ -986,7 +987,9 @@ def _consume_m1(
             if HALF == 0:
                 tle.gpu.barrier_wait(full0, phaseIdx=sp)
                 kv = _inline(_decode_m1, (kstage, scales, 0))
-                valid = tl.load(tle.gpu.local_ptr(mask_shared, (h,)), volatile=True) != 0
+                valid = (
+                    tl.load(tle.gpu.local_ptr(mask_shared, (h,)), volatile=True) != 0
+                )
                 tl.store(tle.gpu.set_layout(tle.gpu.local_ptr(ka), _C2), kv)
                 packed_kv = _inline(_pack_kv, (kv,))
                 init_s = tl.broadcast_to(
@@ -1629,7 +1632,9 @@ def _mp_count(device_index: int) -> int:
 @functools.cache
 def _is_ph1(device_index: int) -> bool:
     try:
-        return tuple(torch.musa.get_device_capability(device_index)) == MTHREADS_CAPABILITY
+        return (
+            tuple(torch.musa.get_device_capability(device_index)) == MTHREADS_CAPABILITY
+        )
     except Exception:
         return False
 

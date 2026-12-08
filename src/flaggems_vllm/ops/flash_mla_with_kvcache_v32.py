@@ -151,12 +151,12 @@ def sparse_decode_v32_kernel(
         s3 = load_scale(sb + 12 * stride_kv_byte, valid_ids, stride_kv_byte, ALIGNED)
         s_lo = tl.where(offs_d[None, :] < 128, s0[:, None], s1[:, None])
         s_hi = tl.where(offs_d[None, :] < 128, s2[:, None], s3[:, None])
-        v_blk0 = (
-            kv_fp8_0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * s_lo
-        ).to(tl.bfloat16)
-        v_blk1 = (
-            kv_fp8_1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * s_hi
-        ).to(tl.bfloat16)
+        v_blk0 = (kv_fp8_0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * s_lo).to(
+            tl.bfloat16
+        )
+        v_blk1 = (kv_fp8_1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32) * s_hi).to(
+            tl.bfloat16
+        )
 
         rope_bytes = token_base + ROPE_OFF * stride_kv_byte
         if ALIGNED:
@@ -194,9 +194,7 @@ def sparse_decode_v32_kernel(
     orig_lse = max_log + tl.math.log(sum_exp)
     factor = 1.0 / tl.where(valid_mask, sum_exp, 1.0)
     if SPLITS > 1:
-        row = (
-            ((i_b.to(tl.int64) * SQ + i_sq) * SPLITS + split) * HQ + gbh_base + offs_h
-        )
+        row = ((i_b.to(tl.int64) * SQ + i_sq) * SPLITS + split) * HQ + gbh_base + offs_h
         tl.store(partial_lse + row, tl.where(valid_mask, orig_lse, -float("inf")))
         tile = partial + row[:, None] * 512 + offs_d[None, :]
         tl.store(tile, acc0 * factor[:, None])

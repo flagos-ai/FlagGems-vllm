@@ -61,11 +61,13 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import (
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops._flash_mla_hopper_common import (
     GDC_LAUNCH_DEPENDENTS_ASM,
     GDC_WAIT_ASM,
-    STORE_O_C0_ASM_4W,
-    STORE_O_C1_ASM_4W,
 )
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops._flash_mla_hopper_common import (
     LOAD_Q_576_ASM_8W as LOAD_Q_V32_ASM_8W,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.ops._flash_mla_hopper_common import (
+    STORE_O_C0_ASM_4W,
+    STORE_O_C1_ASM_4W,
 )
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops._flash_mla_hopper_common import (
     build_cvt4_prmt_store as _cvt4_v32_store,

@@ -287,7 +287,8 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
 
 
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE or flaggems_vllm.vendor_name not in ("mthreads", "hygon", "metax"),
+    not CUDA_AVAILABLE
+    or flaggems_vllm.vendor_name not in ("mthreads", "hygon", "metax"),
     reason="covers the MODEL1 vendor decoders on available accelerator devices",
 )
 def test_model1_main_and_extra_cache_capacity():
@@ -325,7 +326,8 @@ def test_model1_main_and_extra_cache_capacity():
 
 
 @pytest.mark.skipif(
-    not CUDA_AVAILABLE or flaggems_vllm.vendor_name not in ("mthreads", "hygon", "metax"),
+    not CUDA_AVAILABLE
+    or flaggems_vllm.vendor_name not in ("mthreads", "hygon", "metax"),
     reason="exercises packed V32 decode on available accelerator devices",
 )
 def test_v32_padded_pages_and_empty_tiles():

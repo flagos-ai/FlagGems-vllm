@@ -166,9 +166,11 @@ _GENERIC_FNS = None
 def _get_generic_fns():
     global _GENERIC_FNS
     if _GENERIC_FNS is None:
+        from flaggems_vllm.ops.flash_mla_with_kvcache import _sparse_decode_dispatch
         from flaggems_vllm.ops.flash_mla_with_kvcache import (
-            _sparse_decode_dispatch,
             flash_mla_with_kvcache as flash_mla_with_kvcache_generic,
+        )
+        from flaggems_vllm.ops.flash_mla_with_kvcache import (
             prepare_call,
             validate_sparse_args,
         )
@@ -309,7 +311,9 @@ def dispatch_vendor_sparse(
                     attn_sink=attn_sink,
                     out=out,
                     lse=lse,
-                    sm_scale=(0.041666666666666664 if softmax_scale is None else softmax_scale),
+                    sm_scale=(
+                        0.041666666666666664 if softmax_scale is None else softmax_scale
+                    ),
                     scale_fmt=scale_fmt,
                 )
                 return out, lse

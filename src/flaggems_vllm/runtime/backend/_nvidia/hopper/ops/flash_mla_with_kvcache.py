@@ -23,12 +23,11 @@ from flaggems_vllm.ops.flash_mla_with_kvcache import (
     FlashMLASchedMeta,
     _dense_decode_dispatch,
     _sparse_decode_dispatch,
-    prepare_call,
-    validate_sparse_args,
 )
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache as flash_mla_with_kvcache_generic,
 )
+from flaggems_vllm.ops.flash_mla_with_kvcache import prepare_call, validate_sparse_args
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_mla_with_kvcache_dense import (
     can_use_dense_hopper,
     dense_decode_hopper,

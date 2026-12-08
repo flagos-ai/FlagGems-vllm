@@ -139,7 +139,11 @@ def _store_request_result(
     natural = tl.where(nonempty, log2_sum * LN2, float("inf"))
     if HAS_SINK:
         s_fac = sink_factor(sink, h, natural)
-        factor = factor * s_fac if WHOLE_ONLY else tl.where(whole_request, factor * s_fac, factor)
+        factor = (
+            factor * s_fac
+            if WHOLE_ONLY
+            else tl.where(whole_request, factor * s_fac, factor)
+        )
     result_t = acc_t * factor[None, :]
     columns = h[None, :] * HEAD_DIM + d[:, None]
     if WHOLE_ONLY:
