@@ -30,19 +30,32 @@ from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8 import LAUNCH_OPTIONS
 from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_window import (
     DEQ_BITS_FP16,
     DEQ_INV_SCALE_FP16,
-    HAS_PAGED_INT8_OPS,
-    TILE_PIPE_M,
+    CUSTOM_OPS_SPEC,
     TILE_PIPE_MTE1,
     TILE_PIPE_MTE2,
     _quantize_s8_rint,
     _quantize_s8_rint_f16,
 )
 
-if HAS_PAGED_INT8_OPS:
-    from triton.experimental.tle.language.dsa.ascend.custom_ops import (
-        QUANT_MODE_DEQF16,
-        QUANT_MODE_NO_QUANT,
+HAS_PAGED_INT8_OPS = False
+if CUSTOM_OPS_SPEC is not None:
+    from triton.experimental.tle.language.dsa.ascend import custom_ops
+
+    HAS_PAGED_INT8_OPS = (
+        {"mmad_l1", "rint"}.issubset(vars(tle.dsa.ascend))
+        and {"tile_set_flag", "tile_wait_flag"}.issubset(vars(tle.dsa))
+        and {
+            "data_copy_gm2l1_nd2nz",
+            "fixpipe_l0c2gm",
+            "QUANT_MODE_DEQF16",
+            "QUANT_MODE_NO_QUANT",
+        }.issubset(vars(custom_ops))
     )
+    if HAS_PAGED_INT8_OPS:
+        from triton.experimental.tle.language.dsa.ascend.custom_ops import (
+            QUANT_MODE_DEQF16,
+            QUANT_MODE_NO_QUANT,
+        )
 
 ALIGN_I32 = 32  # 128-byte alignment for interior scratch pointers.
 FLAG_SLOT_WORDS = 16  # Two disjoint 32-byte PIPE_MTE3 lines per window step.
@@ -379,7 +392,7 @@ def _cube_load_q(Q, QR, q_l1, qr_l1, q_row, M: tl.constexpr, HAS_ROPE: tl.conste
 
 @triton.jit
 def _cube_copy_k_ws_chunk(K_ws, k_l1, k_ws_base, ch: tl.constexpr):
-    k_sub = tle.dsa.subview(k_l1, [ch, 0, 0, 0], [1, 16, 128, 32], [1, 1, 1, 1])
+    k_sub = tle.dsa.subview(k_l1, [ch * 16, 0, 0, 0], [16, 8, 16, 32], [1, 1, 1, 1])
     kt = tle_raw.call(
         "ascend_data_copy_gm2l1_nd2nz",
         (K_ws + k_ws_base + ch * (128 * 512)).to(tl.uint64),
@@ -398,7 +411,7 @@ def _cube_copy_k_ws_chunk(K_ws, k_l1, k_ws_base, ch: tl.constexpr):
 
 @triton.jit
 def _cube_copy_kr_ws_chunk(KR_ws, kr_l1, kr_ws_base, ch: tl.constexpr):
-    kr_sub = tle.dsa.subview(kr_l1, [ch, 0, 0, 0], [1, 4, 128, 16], [1, 1, 1, 1])
+    kr_sub = tle.dsa.subview(kr_l1, [ch * 4, 0, 0, 0], [4, 8, 16, 16], [1, 1, 1, 1])
     krt = tle_raw.call(
         "ascend_data_copy_gm2l1_nd2nz",
         (KR_ws + kr_ws_base + ch * (128 * 64)).to(tl.uint64),
@@ -413,6 +426,21 @@ def _cube_copy_kr_ws_chunk(KR_ws, kr_l1, kr_ws_base, ch: tl.constexpr):
         out=tle.dsa.to_tensor(kr_sub, writable=True),
     )
     tle.dsa.to_buffer(krt, bind_buffer=kr_sub)
+
+
+@triton.jit
+def _window_mmad_l1(
+    a_l1, b_l1, accumulator, TRANSPOSE_B: tl.constexpr, INIT: tl.constexpr
+):
+    value = tle.dsa.ascend.mmad_l1(
+        tle.dsa.to_tensor(a_l1, writable=False),
+        tle.dsa.to_tensor(b_l1, writable=False),
+        tle.dsa.to_tensor(accumulator, writable=True),
+        init=INIT,
+        transpose_b=TRANSPOSE_B,
+        keep_l0c=True,
+    )
+    tle.dsa.to_buffer(value, bind_buffer=accumulator)
 
 
 @triton.jit
@@ -431,32 +459,26 @@ def _cube_qk_window_n(
     HAS_ROPE: tl.constexpr,
     ACTIVE: tl.constexpr,
 ):
-    M_FRACTS: tl.constexpr = M // 16
     DB_L0C: tl.constexpr = (M <= 64) or (not HAS_ROPE)
-    STEPS_PER_CH: tl.constexpr = 3 if HAS_ROPE else 2
 
     if HAS_ROPE:
-        kr_l1 = tle.dsa.alloc([ACTIVE, 4, 128, 16], tl.bfloat16, tle.dsa.ascend.L1)
+        kr_l1 = tle.dsa.alloc([ACTIVE * 4, 8, 16, 16], tl.bfloat16, tle.dsa.ascend.L1)
 
     if DB_L0C:
-        c_l0_0 = tle.dsa.alloc([M, 128], tl.int32, tle.dsa.ascend.L0C)
-        c_l0_1 = tle.dsa.alloc([M, 128], tl.int32, tle.dsa.ascend.L0C)
+        c_l0_0 = tle.dsa.alloc([8, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
+        c_l0_1 = tle.dsa.alloc([8, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
         if HAS_ROPE:
-            r_l0_0 = tle.dsa.alloc([M, 128], tl.float32, tle.dsa.ascend.L0C)
-            r_l0_1 = tle.dsa.alloc([M, 128], tl.float32, tle.dsa.ascend.L0C)
+            r_l0_0 = tle.dsa.alloc([8, M // 16, 16, 16], tl.float32, tle.dsa.ascend.L0C)
+            r_l0_1 = tle.dsa.alloc([8, M // 16, 16, 16], tl.float32, tle.dsa.ascend.L0C)
     else:
-        c_l0 = tle.dsa.alloc([M, 128], tl.int32, tle.dsa.ascend.L0C)
+        c_l0 = tle.dsa.alloc([8, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
         if HAS_ROPE:
-            r_l0 = tle.dsa.alloc([M, 128], tl.float32, tle.dsa.ascend.L0C)
+            r_l0 = tle.dsa.alloc([8, M // 16, 16, 16], tl.float32, tle.dsa.ascend.L0C)
 
     _cube_copy_k_ws_chunk(K_ws, k_l1, k_ws_base, 0)
     if HAS_ROPE:
         _cube_copy_kr_ws_chunk(KR_ws, kr_l1, kr_ws_base, 0)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
-
-    q_l1_r = tle.dsa.to_tensor(q_l1, writable=False)
-    if HAS_ROPE:
-        qr_l1_r = tle.dsa.to_tensor(qr_l1, writable=False)
 
     for ch in tl.static_range(0, ACTIVE):
         if ch + 1 < ACTIVE:
@@ -466,85 +488,14 @@ def _cube_qk_window_n(
             tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, (ch + 1) & 1)
 
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, ch & 1)
-        k_l1_r = tle.dsa.to_tensor(k_l1, writable=False)
-
-        for part in tl.static_range(0, 2):
-            step = ch * STEPS_PER_CH + part
-            l0_bank = step & 1
-            l0_off = l0_bank * 32768
-            if step >= 2:
-                tle.dsa.tile_wait_flag(
-                    TILE_PIPE_M, TILE_PIPE_MTE1, (ch * STEPS_PER_CH + part) & 1
-                )
-
-            for m_blk in tl.static_range(0, M_FRACTS):
-                tle_raw.call(
-                    "ascend_load_data_l12l0a",
-                    l0_off + m_blk * 8 * 512,
-                    q_l1_r,
-                    (part * 8) * M_FRACTS + m_blk,
-                    0,
-                    M_FRACTS,
-                    False,
-                    8,
-                    0,
-                    0,
-                )
-            tle_raw.call(
-                "ascend_load_data_l12l0b",
-                l0_off,
-                k_l1_r,
-                ch * 128 + part * 64,
-                0,
-                1,
-                False,
-                64,
-                0,
-                0,
-            )
-            tle.dsa.tile_set_flag(
-                TILE_PIPE_MTE1, TILE_PIPE_M, (ch * STEPS_PER_CH + part) & 1
-            )
-            tle.dsa.tile_wait_flag(
-                TILE_PIPE_MTE1, TILE_PIPE_M, (ch * STEPS_PER_CH + part) & 1
-            )
-
-            if DB_L0C:
-                if (ch & 1) == 0:
-                    c_t = tle.dsa.to_tensor(c_l0_0, writable=True)
-                else:
-                    c_t = tle.dsa.to_tensor(c_l0_1, writable=True)
-            else:
-                c_t = tle.dsa.to_tensor(c_l0, writable=True)
-            c_t = tle_raw.call(
-                "ascend_mmad_s8",
-                l0_off,
-                l0_off,
-                M,
-                128,
-                256,
-                False,
-                0,
-                False,
-                False,
-                False,
-                0,
-                False,
-                False,
-                part == 0,
-                out=c_t,
-            )
-            if DB_L0C:
-                if (ch & 1) == 0:
-                    tle.dsa.to_buffer(c_t, bind_buffer=c_l0_0)
-                else:
-                    tle.dsa.to_buffer(c_t, bind_buffer=c_l0_1)
-            else:
-                tle.dsa.to_buffer(c_t, bind_buffer=c_l0)
-            tle.dsa.tile_set_flag(
-                TILE_PIPE_M, TILE_PIPE_MTE1, (ch * STEPS_PER_CH + part) & 1
-            )
-
+        k_tile = tle.dsa.subview(
+            k_l1, [ch * 16, 0, 0, 0], [16, 8, 16, 32], [1, 1, 1, 1]
+        )
+        if DB_L0C:
+            c_acc = c_l0_0 if ch % 2 == 0 else c_l0_1
+        else:
+            c_acc = c_l0
+        _window_mmad_l1(q_l1, k_tile, c_acc, True, True)
         if DB_L0C:
             if (ch & 1) == 0:
                 c_fix = tle.dsa.to_tensor(c_l0_0, writable=False)
@@ -556,7 +507,7 @@ def _cube_qk_window_n(
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
             (C + c_base + ch * (M * 128)).to(tl.uint64),
-            c_fix,
+            tl.reshape(c_fix, (8, M, 16)),
             128,
             M,
             M,
@@ -572,74 +523,14 @@ def _cube_qk_window_n(
         )
 
         if HAS_ROPE:
-            kr_l1_r = tle.dsa.to_tensor(kr_l1, writable=False)
-            r_step = ch * 3 + 2
-            r_bank = r_step & 1
-            r_off = r_bank * 32768
-            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, (ch * 3 + 2) & 1)
-
-            for m_blk in tl.static_range(0, M_FRACTS):
-                tle_raw.call(
-                    "ascend_load_data_l12l0a",
-                    r_off + m_blk * 4 * 512,
-                    qr_l1_r,
-                    m_blk,
-                    0,
-                    M_FRACTS,
-                    False,
-                    4,
-                    0,
-                    0,
-                )
-            tle_raw.call(
-                "ascend_load_data_l12l0b",
-                r_off,
-                kr_l1_r,
-                ch * 32,
-                0,
-                1,
-                False,
-                32,
-                0,
-                0,
-            )
-            tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (ch * 3 + 2) & 1)
-            tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (ch * 3 + 2) & 1)
-
-            if DB_L0C:
-                if (ch & 1) == 0:
-                    r_t = tle.dsa.to_tensor(r_l0_0, writable=True)
-                else:
-                    r_t = tle.dsa.to_tensor(r_l0_1, writable=True)
-            else:
-                r_t = tle.dsa.to_tensor(r_l0, writable=True)
-            r_t = tle_raw.call(
-                "ascend_mmad_bf16",
-                r_off,
-                r_off,
-                M,
-                128,
-                64,
-                False,
-                0,
-                False,
-                False,
-                False,
-                0,
-                False,
-                False,
-                True,
-                out=r_t,
+            kr_tile = tle.dsa.subview(
+                kr_l1, [ch * 4, 0, 0, 0], [4, 8, 16, 16], [1, 1, 1, 1]
             )
             if DB_L0C:
-                if (ch & 1) == 0:
-                    tle.dsa.to_buffer(r_t, bind_buffer=r_l0_0)
-                else:
-                    tle.dsa.to_buffer(r_t, bind_buffer=r_l0_1)
+                r_acc = r_l0_0 if ch % 2 == 0 else r_l0_1
             else:
-                tle.dsa.to_buffer(r_t, bind_buffer=r_l0)
-            tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, (ch * 3 + 2) & 1)
-
+                r_acc = r_l0
+            _window_mmad_l1(qr_l1, kr_tile, r_acc, True, True)
             if DB_L0C:
                 if (ch & 1) == 0:
                     r_fix = tle.dsa.to_tensor(r_l0_0, writable=False)
@@ -650,7 +541,7 @@ def _cube_qk_window_n(
             tle_raw.call(
                 "ascend_fixpipe_l0c2gm",
                 (R + c_base + ch * (M * 128)).to(tl.uint64),
-                r_fix,
+                tl.reshape(r_fix, (8, M, 16)),
                 128,
                 M,
                 M,
@@ -665,8 +556,6 @@ def _cube_qk_window_n(
                 False,
             )
 
-    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
 
@@ -796,18 +685,17 @@ def _cube_pv_single_n(
     M: tl.constexpr,
     ACTIVE: tl.constexpr,
 ):
-    M_FRACTS: tl.constexpr = M // 16
     PV_N: tl.constexpr = 256 if M <= 64 else 128
     PV_NT: tl.constexpr = 512 // PV_N
-    PV_B_REP: tl.constexpr = PV_N // 32
-    PV_B_FRACTS: tl.constexpr = PV_N // 16
 
-    p_l1 = tle.dsa.alloc([ACTIVE * 4, M, 32], tl.int8, tle.dsa.ascend.L1)
-    c_l0_0 = tle.dsa.alloc([M, PV_N], tl.int32, tle.dsa.ascend.L0C)
-    c_l0_1 = tle.dsa.alloc([M, PV_N], tl.int32, tle.dsa.ascend.L0C)
+    p_l1 = tle.dsa.alloc([ACTIVE * 4, M // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
+    c_l0_0 = tle.dsa.alloc([PV_N // 16, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
+    c_l0_1 = tle.dsa.alloc([PV_N // 16, M // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
 
     for ch in tl.static_range(0, ACTIVE):
-        p_sub = tle.dsa.subview(p_l1, [ch * 4, 0, 0], [4, M, 32], [1, 1, 1])
+        p_sub = tle.dsa.subview(
+            p_l1, [ch * 4, 0, 0, 0], [4, M // 16, 16, 32], [1, 1, 1, 1]
+        )
         p_t = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
             (p_gm_ptr + ch * (M * 128)).to(tl.uint64),
@@ -825,85 +713,32 @@ def _cube_pv_single_n(
     tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
 
-    p_l1_r = tle.dsa.to_tensor(p_l1, writable=False)
-    v_l1_r = tle.dsa.to_tensor(v_l1, writable=False)
-
     for nt in tl.static_range(0, PV_NT):
-        c_bank = nt & 1
+        acc_buf = c_l0_0 if nt % 2 == 0 else c_l0_1
+        acc = tle.dsa.to_tensor(acc_buf, writable=True)
         for kt in tl.static_range(0, ACTIVE):
-            step_idx = nt * ACTIVE + kt
-            l0_bank = step_idx & 1
-            l0_off = l0_bank * 32768
-            if step_idx >= 2:
-                tle.dsa.tile_wait_flag(
-                    TILE_PIPE_M, TILE_PIPE_MTE1, (nt * ACTIVE + kt) & 1
-                )
-
-            for m_blk in tl.static_range(0, M_FRACTS):
-                tle_raw.call(
-                    "ascend_load_data_l12l0a",
-                    l0_off + m_blk * 4 * 512,
-                    p_l1_r,
-                    (kt * 4) * M_FRACTS + m_blk,
-                    0,
-                    M_FRACTS,
-                    False,
-                    4,
-                    0,
-                    0,
-                )
-            for kb in tl.static_range(0, 4):
-                tle_raw.call(
-                    "ascend_load_data_l12l0b_transpose",
-                    l0_off + kb * PV_B_FRACTS * 512,
-                    v_l1_r,
-                    kt * 64 + (nt * PV_B_REP) * 4 + kb,
-                    PV_B_REP,
-                    4,
-                    1,
-                    0,
-                    0,
-                )
-
-            tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (nt * ACTIVE + kt) & 1)
-            tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (nt * ACTIVE + kt) & 1)
-
-            if c_bank == 0:
-                c_t = tle.dsa.to_tensor(c_l0_0, writable=True)
-            else:
-                c_t = tle.dsa.to_tensor(c_l0_1, writable=True)
-            c_t = tle_raw.call(
-                "ascend_mmad_s8",
-                l0_off,
-                l0_off,
-                M,
-                PV_N,
-                128,
-                False,
-                0,
-                False,
-                False,
-                False,
-                0,
-                False,
-                False,
-                kt == 0,
-                out=c_t,
+            p_tile = tle.dsa.subview(
+                p_l1, [kt * 4, 0, 0, 0], [4, M // 16, 16, 32], [1, 1, 1, 1]
             )
-            if c_bank == 0:
-                tle.dsa.to_buffer(c_t, bind_buffer=c_l0_0)
-            else:
-                tle.dsa.to_buffer(c_t, bind_buffer=c_l0_1)
-            tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, (nt * ACTIVE + kt) & 1)
-
-        if c_bank == 0:
-            c_fix = tle.dsa.to_tensor(c_l0_0, writable=False)
-        else:
-            c_fix = tle.dsa.to_tensor(c_l0_1, writable=False)
+            v_tile = tle.dsa.subview(
+                v_l1,
+                [kt * 16 + nt * (PV_N // 32), 0, 0, 0],
+                [PV_N // 32, 8, 16, 32],
+                [1, 1, 1, 1],
+            )
+            acc = tle.dsa.ascend.mmad_l1(
+                tle.dsa.to_tensor(p_tile, writable=False),
+                tle.dsa.to_tensor(v_tile, writable=False),
+                acc,
+                init=kt == 0,
+                keep_l0c=True,
+            )
+        tle.dsa.to_buffer(acc, bind_buffer=acc_buf)
+        c_fix_t = tle.dsa.to_tensor(acc_buf, writable=False)
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
             (pv_gm_ptr + nt * PV_N).to(tl.uint64),
-            c_fix,
+            tl.reshape(c_fix_t, (PV_N // 16, M, 16)),
             PV_N,
             M,
             M,
@@ -918,8 +753,6 @@ def _cube_pv_single_n(
             False,
         )
 
-    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
     tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
 
@@ -1603,11 +1436,11 @@ def sparse_single_chunk_pipeline(
     flag_core_base = core.to(tl.int64) * MAX_STEPS_PER_CORE.to(tl.int64)
 
     with al.scope(core_mode="cube"):
-        k0_l1 = tle.dsa.alloc([1, 16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-        k1_l1 = tle.dsa.alloc([1, 16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-        q_l1 = tle.dsa.alloc([16, M, 32], tl.int8, tle.dsa.ascend.L1)
+        k0_l1 = tle.dsa.alloc([16, 8, 16, 32], tl.int8, tle.dsa.ascend.L1)
+        k1_l1 = tle.dsa.alloc([16, 8, 16, 32], tl.int8, tle.dsa.ascend.L1)
+        q_l1 = tle.dsa.alloc([16, M // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
         if HAS_ROPE:
-            qr_l1 = tle.dsa.alloc([4, M, 16], tl.bfloat16, tle.dsa.ascend.L1)
+            qr_l1 = tle.dsa.alloc([4, M // 16, 16, 16], tl.bfloat16, tle.dsa.ascend.L1)
         else:
             qr_l1 = q_l1
 
@@ -2570,11 +2403,11 @@ def sparse_window_pipeline(
     flag_core_base = core.to(tl.int64) * MAX_STEPS_PER_CORE.to(tl.int64)
 
     with al.scope(core_mode="cube"):
-        k0_l1 = tle.dsa.alloc([NCHUNKS, 16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-        k1_l1 = tle.dsa.alloc([NCHUNKS, 16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-        q_l1 = tle.dsa.alloc([16, M, 32], tl.int8, tle.dsa.ascend.L1)
+        k0_l1 = tle.dsa.alloc([NCHUNKS * 16, 8, 16, 32], tl.int8, tle.dsa.ascend.L1)
+        k1_l1 = tle.dsa.alloc([NCHUNKS * 16, 8, 16, 32], tl.int8, tle.dsa.ascend.L1)
+        q_l1 = tle.dsa.alloc([16, M // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
         if HAS_ROPE:
-            qr_l1 = tle.dsa.alloc([4, M, 16], tl.bfloat16, tle.dsa.ascend.L1)
+            qr_l1 = tle.dsa.alloc([4, M // 16, 16, 16], tl.bfloat16, tle.dsa.ascend.L1)
         else:
             qr_l1 = q_l1
 
