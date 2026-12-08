@@ -48,7 +48,6 @@ logger = logging.getLogger(__name__)
 def group_idx_and_topk_triton(
     scores_ptr,
     ranked_scores_ptr,
-    group_scores_ptr,
     topk_values_ptr,
     topk_indices_ptr,
     num_tokens,
@@ -57,7 +56,6 @@ def group_idx_and_topk_triton(
     routed_scaling_factor,
     stride_scores_token,
     stride_ranked_scores_token,
-    stride_group_scores_token,
     stride_out_token,
     N_GROUP: tl.constexpr,
     TOPK_GROUP: tl.constexpr,
@@ -67,6 +65,7 @@ def group_idx_and_topk_triton(
     BLOCK_EXPERT: tl.constexpr,
     NUM_EXPERTS_PER_GROUP: tl.constexpr,
     INPUT_DTYPE: tl.constexpr,
+    INPUT_DTYPE_CODE: tl.constexpr,
     renormalize: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -98,10 +97,18 @@ def group_idx_and_topk_triton(
             tl.where(is_max1 & (count_max1 == 1), neg_inf, group_scores),
             axis=0,
         )
-        group_score_ptr = group_scores_ptr + pid * stride_group_scores_token + group_id
-        tl.store(group_score_ptr, max1 + max2)
-        tl.debug_barrier()
-        group_score = tl.load(group_score_ptr).to(tl.float32)
+        group_score = max1 + max2
+        if INPUT_DTYPE_CODE == 1:
+            group_score = group_score.to(INPUT_DTYPE).to(tl.float32)
+        elif INPUT_DTYPE_CODE == 2:
+            # Ascend folds an explicit f32 -> bf16 -> f32 cast in this loop.
+            # Use RNE bit rounding to preserve the original store/load behavior.
+            bits = group_score.to(tl.uint32, bitcast=True)
+            rounded_bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+            rounded = rounded_bits.to(tl.float32, bitcast=True)
+            group_score = tl.where(
+                (bits & 0x7FFFFFFF) >= 0x7F800000, group_score, rounded
+            )
         group_scores_f32 = tl.where(
             group_offsets == group_id, group_score, group_scores_f32
         )
@@ -114,70 +121,27 @@ def group_idx_and_topk_triton(
     max_group_score = tl.max(group_scores_f32, axis=0)
     if_proceed = max_group_score != neg_inf
 
-    remaining_group_scores = group_scores_f32
-
-    max_group_0 = tl.max(remaining_group_scores, axis=0)
-    group_0 = tl.min(
-        tl.where(
-            valid_group & (remaining_group_scores == max_group_0),
+    group_selected = tl.zeros([BLOCK_GROUP], tl.int1)
+    for _ in tl.static_range(TOPK_GROUP):
+        candidate_scores = tl.where(
+            valid_group & ~group_selected, group_scores_f32, neg_inf
+        )
+        max_group_score = tl.max(candidate_scores, axis=0)
+        candidate_group = tl.where(
+            candidate_scores == max_group_score,
             group_offsets,
             BLOCK_GROUP,
-        ),
-        axis=0,
-    )
-    group_selected = group_offsets == group_0
-    remaining_group_scores = tl.where(
-        group_offsets == group_0, neg_inf, remaining_group_scores
-    )
-
-    if TOPK_GROUP > 1:
-        max_group_1 = tl.max(remaining_group_scores, axis=0)
-        group_1 = tl.min(
-            tl.where(
-                valid_group & (remaining_group_scores == max_group_1),
-                group_offsets,
-                BLOCK_GROUP,
-            ),
-            axis=0,
         )
-        group_selected |= group_offsets == group_1
-        remaining_group_scores = tl.where(
-            group_offsets == group_1, neg_inf, remaining_group_scores
-        )
-
-    if TOPK_GROUP > 2:
-        max_group_2 = tl.max(remaining_group_scores, axis=0)
-        group_2 = tl.min(
-            tl.where(
-                valid_group & (remaining_group_scores == max_group_2),
-                group_offsets,
-                BLOCK_GROUP,
-            ),
-            axis=0,
-        )
-        group_selected |= group_offsets == group_2
-        remaining_group_scores = tl.where(
-            group_offsets == group_2, neg_inf, remaining_group_scores
-        )
-
-    if TOPK_GROUP > 3:
-        max_group_3 = tl.max(remaining_group_scores, axis=0)
-        group_3 = tl.min(
-            tl.where(
-                valid_group & (remaining_group_scores == max_group_3),
-                group_offsets,
-                BLOCK_GROUP,
-            ),
-            axis=0,
-        )
-        group_selected |= group_offsets == group_3
+        selected_group = tl.min(candidate_group, axis=0)
+        group_selected |= valid_group & (group_offsets == selected_group)
 
     expert_offsets = tl.arange(0, BLOCK_EXPERT)
     valid_expert = expert_offsets < num_experts
     expert_group = expert_offsets // NUM_EXPERTS_PER_GROUP
+    gather_group = tl.where(valid_expert, expert_group, 0)
 
     expert_selected = (
-        tl.gather(group_selected.to(tl.int8), expert_group, axis=0) != 0
+        tl.gather(group_selected.to(tl.int8), gather_group, axis=0) != 0
     ) & valid_expert
 
     scored = tl.load(
@@ -1041,17 +1005,11 @@ def grouped_topk(
     BLOCK_GROUP = triton.next_power_of_2(n_group)
     BLOCK_PER_GROUP = triton.next_power_of_2(num_experts_per_group)
     BLOCK_EXPERT = triton.next_power_of_2(num_experts)
-    group_scores = torch.empty(
-        (num_tokens, n_group),
-        device=scores.device,
-        dtype=scores.dtype,
-    )
     grid2 = (num_tokens,)
 
     group_idx_and_topk_triton[grid2](
         scores_processed,
         ranked_scores,
-        group_scores,
         topk_values,
         topk_indices,
         num_tokens,
@@ -1060,7 +1018,6 @@ def grouped_topk(
         routed_scaling_factor,
         scores_processed.stride(0),
         ranked_scores.stride(0),
-        group_scores.stride(0),
         topk_values.stride(0),
         N_GROUP=n_group,
         TOPK_GROUP=topk_group,
@@ -1070,6 +1027,7 @@ def grouped_topk(
         BLOCK_EXPERT=BLOCK_EXPERT,
         NUM_EXPERTS_PER_GROUP=num_experts_per_group,
         INPUT_DTYPE=INPUT_DTYPE,
+        INPUT_DTYPE_CODE=INPUT_DTYPE_CODE,
         renormalize=int(renormalize),
     )
 
