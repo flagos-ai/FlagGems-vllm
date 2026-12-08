@@ -20,6 +20,7 @@ from flaggems_vllm.ops.moe_permute import (
     get_moe_permute_scratch,
     moe_permute,
 )
+from flaggems_vllm.ops.run_kda_projection_overlap import run_kda_projection_overlap
 from flaggems_vllm.ops.quantize_and_insert_k_cache import quantize_and_insert_k_cache
 from flaggems_vllm.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.ops.speculator import pad_trailing_draft_slots
@@ -84,9 +85,11 @@ from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
     chunk_kda,
     chunk_kda_fwd,
+    chunk_kda_fwd_with_cumulative_g,
     chunk_kda_scaled_dot_kkt_fwd,
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
+    chunk_kda_with_fused_gate_fwd,
     fused_kda_gate,
     fused_kda_gate_beta,
     fused_recurrent_gated_delta_rule_fwd,
@@ -324,6 +327,9 @@ from flaggems_vllm.ops.fused_q_cutedsl import (
 )
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
+from flaggems_vllm.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.ops.hc_silu import hc_silu
 from flaggems_vllm.ops.kda_bounded import (
     chunk_kda_with_safe_gate,
     fused_recurrent_kda,
@@ -379,8 +385,10 @@ __all__ = [
     "chunk_kda_fwd",
     "chunk_kda_fwd_h",
     "chunk_kda_fwd_intra_token_parallel",
+    "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_scaled_dot_kkt_fwd",
     "chunk_kda_with_fused_gate",
+    "chunk_kda_with_fused_gate_fwd",
     "chunk_kda_with_safe_gate",
     "clear_fused_matmul_reduce_scatter_cache",
     "combine_topk_swa_indices",
@@ -472,8 +480,11 @@ __all__ = [
     "gumbel_sample",
     "hadamard128",
     "hc_combine",
+    "hc_combine_norm",
     "hc_down_silu",
+    "hc_gate_mix",
     "hc_head_fused_kernel",
+    "hc_silu",
     "hc_split_sinkhorn",
     "ihc_post",
     "ihc_post_ref",
@@ -564,6 +575,7 @@ __all__ = [
     "reshape_and_cache_flash",
     "reshape_and_cache_flash_strided",
     "router_gemm",
+    "run_kda_projection_overlap",
     "rwkv_ka_fusion",
     "rwkv_mm_sparsity",
     "safe_kda_gate",

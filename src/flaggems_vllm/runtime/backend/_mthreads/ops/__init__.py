@@ -68,11 +68,15 @@ from flaggems_vllm.runtime.backend._mthreads.ops.gdn_w8a16 import (
 from flaggems_vllm.runtime.backend._mthreads.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.runtime.backend._mthreads.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
+from flaggems_vllm.runtime.backend._mthreads.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
@@ -90,6 +94,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.qsa_mqa import qwen4_qsa_mqa_pa
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._mthreads.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap import (
+    run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.scaled_int8_quant import (
     scaled_int8_quant,
@@ -130,8 +137,12 @@ __all__ = [
     "gemma_rms_norm",
     "grouped_topk",
     "hc_combine",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
     "ihc_pre",
     "inplace_fused_experts",
+    "mamba_mixer",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
@@ -146,6 +157,7 @@ __all__ = [
     "qwen4_hc_inject_combine",
     "qwen4_qsa_mqa_paged_dot",
     "qwen4_store_qsa_kv_rows",
+    "run_kda_projection_overlap",
     "scaled_int8_quant",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",

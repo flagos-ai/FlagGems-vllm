@@ -37,6 +37,7 @@ from flaggems_vllm.runtime.backend._metax.ops.cp_gather_indexer_k_quant_cache im
 from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
 )
+from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
@@ -68,6 +69,7 @@ from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._metax.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._metax.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._metax.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._metax.ops.moe_unpermute import moe_unpermute
@@ -80,6 +82,9 @@ from flaggems_vllm.runtime.backend._metax.ops.ple_state import ple_state_scatter
 from flaggems_vllm.runtime.backend._metax.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._metax.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._metax.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._metax.ops.run_kda_projection_overlap import (
+    run_kda_projection_overlap,
+)
 from flaggems_vllm.runtime.backend._metax.ops.scaled_int8_quant import scaled_int8_quant
 from flaggems_vllm.runtime.backend._metax.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
@@ -94,12 +99,17 @@ if triton_version_utils.has_triton_tle():
 else:
     from flaggems_vllm.ops.persistent_topk import persistent_topk
 
+from flaggems_vllm.runtime.backend._metax.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._metax.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._metax.ops.hc_silu import hc_silu
+
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
+    "dsv41_o_proj",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_mla_kv_concat",
@@ -114,10 +124,14 @@ __all__ = [
     "fused_sigmoid_gating_delta_rule_update",
     "gdn_w8a16",
     "hc_combine",
+    "hc_combine_norm",
     "hc_down_silu",
+    "hc_gate_mix",
+    "hc_silu",
     "inplace_fused_experts",
     "int8_einsum",
     "mamba_mixer",
+    "marlin_gemm",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
@@ -131,6 +145,7 @@ __all__ = [
     "qwen4_hc_inject_combine",
     "qwen4_qsa_mqa_paged_dot",
     "qwen4_store_qsa_kv_rows",
+    "run_kda_projection_overlap",
     "scaled_int8_quant",
     "SUPPORTED_FP8_DTYPE",
     "top_k_top_p",

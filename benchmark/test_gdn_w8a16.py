@@ -51,7 +51,14 @@ def _vllm_bf16(q, k, v, g, beta, state_bf16, state_fp8, state_scale, cu, indices
         from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
             fused_recurrent_gated_delta_rule,
         )
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name not in {
+            "vllm.third_party",
+            "vllm.third_party.flash_linear_attention",
+            "vllm.third_party.flash_linear_attention.ops",
+            "vllm.third_party.flash_linear_attention.ops.fused_recurrent",
+        }:
+            raise
         from vllm.model_executor.layers.fla.ops import fused_recurrent_gated_delta_rule
 
     return fused_recurrent_gated_delta_rule(

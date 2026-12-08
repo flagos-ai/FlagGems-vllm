@@ -1158,3 +1158,46 @@ fused_mla_kv_concat:
     - [42, 128, 64, 0, 0]
     - [42, 128, 64, 1, 0]
   shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"
+
+run_kda_projection_overlap:
+  shapes: [[1], [2], [3], [8], [14], [15], [32], [128]]
+  shape_desc: "TP8 local decode token count (BF16, hidden size 7168)"
+
+hc_combine_norm:
+  shapes:
+    - [2, 4, 2560, 1]
+    - [1, 4, 2048, 1]
+    - [32, 4, 2048, 1]
+    - [512, 4, 2048, 1]
+    - [1, 4, 2560, 1]
+    - [32, 4, 2560, 1]
+    - [512, 4, 2560, 1]
+    - [1, 4, 2560, 0]
+    - [17, 4, 2560, 0]
+    - [2048, 4, 2560, 0]
+  shape_desc: "N, HC, H, has_logits; vLLM 0.32 upstream + synthetic coverage (BF16)"
+
+hc_gate_mix:
+  shapes:
+    - [2, 4, 2560]
+    - [1, 4, 2048]
+    - [32, 4, 2048]
+    - [512, 4, 2048]
+    - [1, 4, 2560]
+    - [32, 4, 2560]
+    - [512, 4, 2560]
+  shape_desc: "N, HC, H; upstream + synthetic decode/prefill (BF16)"
+
+hc_silu:
+  shapes:
+    - [1, 4, 320]
+    - [17, 4, 320]
+    - [32, 4, 320]
+    - [512, 4, 320]
+    - [1, 4, 2048]
+    - [32, 4, 2048]
+    - [512, 4, 2048]
+    - [1, 4, 2560]
+    - [32, 4, 2560]
+    - [512, 4, 2560]
+  shape_desc: "N, HC, DIM; vLLM 0.32 fused-reference + synthetic coverage (BF16)"
