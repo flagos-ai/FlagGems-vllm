@@ -31,8 +31,8 @@ import yaml
 from flaggems_vllm.ops.fused_moe import MoEActivation, apply_moe_activation
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
 from flaggems_vllm.ops.mul import mul_
-from flaggems_vllm.runtime.backend._ascend.fused.moe_sum import moe_sum
 from flaggems_vllm.runtime.backend._ascend.ops.grouped_matmul import grouped_matmul
+from flaggems_vllm.runtime.backend._ascend.ops.moe_sum import moe_sum
 from flaggems_vllm.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -1320,9 +1320,7 @@ def _moe_align_chunkcount_kernel(
     c = tl.program_id(0)
     offs = c * BLOCK_C + tl.arange(0, BLOCK_C)
     e_offs = tl.arange(0, NUM_EXPERTS_PAD)
-    ids = tl.load(topk_ids_ptr + offs, mask=offs < numel, other=NUM_EXPERTS_PAD).to(
-        tl.int32
-    )
+    ids = tl.load(topk_ids_ptr + offs, mask=offs < numel, other=0).to(tl.int32)
     # histogram with `mask=offs < numel` is not supported yet on ascend
     hist = tl.histogram(ids, NUM_EXPERTS_PAD)
     hist = tl.where(
@@ -1535,6 +1533,7 @@ def _moe_silu_mul_kernel(
     D_PAD: tl.constexpr,
     PER_CORE_ROWS: tl.constexpr,
     LAST_CORE_ROWS: tl.constexpr,
+    APPLY_WEIGHT: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = tl.arange(0, D_PAD)
@@ -1545,8 +1544,10 @@ def _moe_silu_mul_kernel(
         base = x_ptr + row.to(tl.int64) * (2 * D)
         gate = tl.load(base + offs, mask=mask, other=0.0).to(tl.float32)
         up = tl.load(base + D + offs, mask=mask, other=0.0).to(tl.float32)
-        scale = tl.load(topk_scales_ptr + row)
-        res = gate * tl.sigmoid(gate) * up * scale
+        res = gate * tl.sigmoid(gate) * up
+        if APPLY_WEIGHT:
+            scale = tl.load(topk_scales_ptr + row)
+            res *= scale
         tl.store(
             out_ptr + row.to(tl.int64) * D + offs,
             res.to(out_ptr.dtype.element_ty),
@@ -1677,10 +1678,12 @@ def _fused_experts_fast(
                 D_PAD=triton.next_power_of_2(act_dim),
                 PER_CORE_ROWS=per_core_rows,
                 LAST_CORE_ROWS=last_core_rows,
+                APPLY_WEIGHT=not apply_router_weight_on_input,
             )
         else:
             apply_moe_activation(activation_enum, cache2, cache1)
-            mul_(cache2, w_sorted.unsqueeze(-1).to(dtype))
+            if not apply_router_weight_on_input:
+                mul_(cache2, w_sorted.unsqueeze(-1).to(dtype))
         # GEMM2: (EM, act_dim) x w2 -> (EM, K2)
         cache3 = grouped_matmul(
             cache2, w2, group_list=expert_ids, group_list_type=1, trans_weight=True
@@ -1783,7 +1786,14 @@ def fused_experts_impl(
         or ocp_mx_scheme is not None
         or block_shape is not None
     )
-    if no_quant and expert_map is None and w1_bias is None and w2_bias is None:
+    if (
+        no_quant
+        and expert_map is None
+        and w1_bias is None
+        and w2_bias is None
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and w1.is_contiguous()
+    ):
         return _fused_experts_fast(
             hidden_states,
             w1,

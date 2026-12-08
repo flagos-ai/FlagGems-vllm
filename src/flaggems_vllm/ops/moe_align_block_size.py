@@ -524,12 +524,13 @@ def moe_align_block_size_stage4(
 
     offset = tl.arange(0, tokens_per_thread) + start_idx
     mask = offset < numel
-    expert_id = tl.load(topk_ids_ptr + offset, mask=mask)
     if not SUPPORT_ATOMIC_MASK:
+        expert_id = tl.load(topk_ids_ptr + offset, mask=mask, other=0)
         token_idx_in_expert = tl.atomic_add(
             tokens_cnts_ptr + off_t + expert_id, mask.to(tl.int32)
         )
     else:
+        expert_id = tl.load(topk_ids_ptr + offset, mask=mask)
         token_idx_in_expert = tl.atomic_add(
             tokens_cnts_ptr + off_t + expert_id, 1, mask=mask
         )
