@@ -12,21 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MODEL1 sparse decode with an FP8 KV cache for MetaX C550.
-
-``_schedule`` lays every request's 16-token tiles (main topk tiles, then extra
-tiles) end to end and splits them over one partition per multiprocessor;
-``_attention`` runs one partition per 512-thread program, its work done by the
-MACA core in flash_mla_with_kvcache_model1.cu (compiled to LLVM bitcode by
-mxcc and linked through ``extern_libs``); ``_combine`` or ``_combine_groups``
-merges the requests that span several partitions and applies the attention
-sink. The schedule is computed on the first call with a given
-FlashMLASchedMeta and reused by later calls with the same object.
-
-KV cache layout (MODEL1 FP8): per page, ``page_size`` tokens of 576 bytes
-(448 e4m3 NoPE values, then 64 BF16 RoPE values), followed by 8 bytes per
-token (7 ue8m0 scales for the seven 64-wide NoPE groups, 1 pad byte).
-"""
+"""MODEL1 and V32 sparse FP8 decode for MetaX (xcore1000 MACA bitcode via extern_libs)."""
 
 import functools
 import hashlib
@@ -40,63 +26,121 @@ import triton.language as tl
 from triton.language.core import extern
 
 from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
+    HEAD_DIM,
+    HEADS,
+    LN2,
+    LOG2E,
+    combine_many_item,
+    combine_uniform,
+    dispatch_vendor_sparse,
     model1_inputs_supported,
+    optimal_uniform_parts,
     request_tiles,
+    sink_factor,
+    v32_inputs_supported,
 )
+from flaggems_vllm.utils import libentry
 
-HEADS = tl.constexpr(64)
-HEAD_DIM = tl.constexpr(512)
-LN2 = tl.constexpr(0.6931471805599453)
-LOG2E = 1.4426950408889634
-BLOCK_N = 16  # tokens per tile (fixed by the core)
-# Cost of starting a request, in tiles, when balancing partitions.
+BLOCK_N = 16
 SCHEDULE_OVERHEAD = 5
-# _combine when a request is expected to split into at least this many pieces
-# (min(its tiles, partitions / batch)), else _combine_groups.
 COMBINE_MANY_PIECES = 8
 COMBINE_PROGRAMS = 832
 COMBINE_CHUNK = 4
 COMBINE_GROUP = 8
 
 _CORE = Path(__file__).with_suffix(".cu")
-_CORE_SIGNATURE = (tl.int64, tl.int64, tl.int64, tl.int32, tl.int64, tl.int64, tl.int32,
-                   tl.int64, tl.int32, tl.int64, tl.int32, tl.int64, tl.int64, tl.int32,
-                   tl.int64, tl.int64, tl.int64, tl.int64, tl.int64, tl.int64, tl.float32,
-                   tl.int32, tl.int64, tl.int64, tl.int32)  # fmt: skip
+_M1_SIG = (
+    tl.int64, tl.int64, tl.int64, tl.int32, tl.int64, tl.int64, tl.int32,
+    tl.int64, tl.int32, tl.int64, tl.int32, tl.int64, tl.int64, tl.int32,
+    tl.int64, tl.int64, tl.int64, tl.int64, tl.int64, tl.int64, tl.float32,
+    tl.int32, tl.int32,
+)  # fmt: skip
+_V32_SIG = (
+    tl.int64, tl.int64, tl.int64, tl.int32, tl.int64, tl.int32,
+    tl.int64, tl.int64, tl.int64, tl.int64, tl.int64, tl.float32,
+    tl.int32, tl.int32, tl.int32, tl.int32,
+)  # fmt: skip
+
+
+@functools.cache
+def _mxcc_path():
+    maca = os.environ.get("MACA_PATH")
+    if not maca:
+        return None
+    path = Path(maca) / "mxgpu_llvm" / "bin" / "mxcc"
+    return path if path.is_file() else None
 
 
 @functools.cache
 def _core_library():
-    """The core as LLVM bitcode, built once per source in the Triton cache."""
+    """Compile the shared MODEL1/V32 MACA core once per source into Triton's cache."""
     source = _CORE.read_bytes()
     cache = Path(os.environ.get("TRITON_CACHE_DIR", Path.home() / ".triton" / "cache"))
-    path = cache / f"mla-model1-{hashlib.sha256(source).hexdigest()[:16]}.bc"
+    path = cache / f"mla-fp8-{hashlib.sha256(source).hexdigest()[:16]}.bc"
     if not path.exists():
         cache.mkdir(parents=True, exist_ok=True)
         partial = path.with_suffix(f".{os.getpid()}.tmp")
-        mxcc = Path(os.environ["MACA_PATH"]) / "mxgpu_llvm" / "bin" / "mxcc"
         subprocess.run(
-            [str(mxcc), "-x", "maca", "--offload-arch=xcore1000", "-maca-device-only",
-             "-fgpu-rdc", "-emit-llvm", "-c", "-O3", str(_CORE), "-o", str(partial)],
+            [
+                str(_mxcc_path()),
+                "-x",
+                "maca",
+                "--offload-arch=xcore1000",
+                "-maca-device-only",
+                "-fgpu-rdc",
+                "-emit-llvm",
+                "-c",
+                "-O3",
+                str(_CORE),
+                "-o",
+                str(partial),
+            ],
             check=True,
-        )  # fmt: skip
+        )
         partial.replace(path)
     return str(path)
 
 
 @extern
-def _partition(*args, _semantic=None):
-    """mla_partition of the core: one call per thread of a 512-thread program."""
+def _partition_m1(*args, _semantic=None):
     return tl.core.extern_elementwise(
         "",
         "",
         list(args),
-        {_CORE_SIGNATURE: ("mla_partition", tl.float32)},
+        {_M1_SIG: ("mla_partition", tl.float32)},
         is_pure=False,
         _semantic=_semantic,
     )
 
 
+def _v32_extern(symbol: str):
+    @extern
+    def _fn(*args, _semantic=None):
+        return tl.core.extern_elementwise(
+            "", "", list(args), {_V32_SIG: (symbol, tl.float32)},
+            is_pure=False, _semantic=_semantic,
+        )
+
+    return _fn
+
+
+_partition_v32 = _v32_extern("mla_partition_v32")
+_partition_v32_contig = _v32_extern("mla_partition_v32_contig")
+_partition_v32_contig_ue8m0 = _v32_extern("mla_partition_v32_contig_ue8m0")
+
+
+@libentry()
+@triton.jit
+def _sanitize_indices(ids, out_ids, n_elems, capacity, BLOCK: tl.constexpr):
+    """Map out-of-range positive cache indices to -1 without touching in-range ones."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elems
+    val = tl.load(ids + offs, mask=mask, other=-1)
+    clean = tl.where((val >= 0) & (val.to(tl.int64) < capacity), val, -1)
+    tl.store(out_ids + offs, clean, mask=mask)
+
+
+@libentry()
 @triton.jit
 def _schedule(
     lengths,
@@ -109,22 +153,10 @@ def _schedule(
     OVERHEAD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """One program fills the partitions greedily: each request costs its tiles
-    plus OVERHEAD, and each partition takes up to an even share of the total.
-    Metadata row of a partition: first request, its first tile, last request,
-    its end tile (exclusive), split index of the first request's piece, the
-    first request's lengths (main, extra), split index of the last request's
-    piece if that request continues in the next partition. Splits are numbered
-    request by request. split_requests lists the requests that span several
-    partitions (request, first split, end split); its row PARTS holds their
-    count."""
     total = 0
     for b in range(batch):
         total += request_tiles(lengths, extra_lengths, b, HAS_EXTRA, BLOCK) + OVERHEAD
     payload = (total + PARTS - 1) // PARTS + OVERHEAD
-    # Cursor: the request being placed, its first unplaced tile and how many
-    # of its pieces are placed; splits used by the placed requests; the
-    # split_requests row of the request being split.
     request = 0
     tile = 0
     pieces = 0
@@ -179,8 +211,9 @@ def _schedule(
     tl.store(split_requests + PARTS * 4, split_count)
 
 
+@libentry()
 @triton.jit
-def _attention(
+def _attention_m1(
     q,
     cache,
     page_stride,
@@ -203,13 +236,8 @@ def _attention(
     sink,
     scale_log2,
     batch,
-    main_capacity,
-    extra_capacity,
 ):
-    """One partition per program of 512 threads. Arguments are cast because
-    Triton specializes 0 and 1 into constants, while the core has one fixed
-    signature."""
-    _partition(
+    _partition_m1(
         tl.cast(q, tl.int64),
         tl.cast(cache, tl.int64),
         tl.cast(page_stride, tl.int64),
@@ -232,28 +260,76 @@ def _attention(
         tl.cast(sink, tl.int64),
         tl.cast(scale_log2, tl.float32),
         tl.cast(batch, tl.int32),
-        tl.cast(main_capacity, tl.int64),
-        tl.cast(extra_capacity, tl.int64),
         tl.program_id(0),
     )
 
 
+@libentry()
+@triton.jit
+def _attention_v32(
+    q,
+    cache,
+    page_stride,
+    page_shift,
+    indices,
+    topk,
+    partial,
+    partial_lse,
+    out,
+    lse,
+    sink,
+    scale_log2,
+    batch,
+    parts,
+    cap_u32,
+    IS_CONTIG: tl.constexpr,
+    UE8M0: tl.constexpr,
+):
+    q_i = tl.cast(q, tl.int64)
+    c_i = tl.cast(cache, tl.int64)
+    ps_i = tl.cast(page_stride, tl.int64)
+    sh_i = tl.cast(page_shift, tl.int32)
+    id_i = tl.cast(indices, tl.int64)
+    tk_i = tl.cast(topk, tl.int32)
+    p_i = tl.cast(partial, tl.int64)
+    pl_i = tl.cast(partial_lse, tl.int64)
+    o_i = tl.cast(out, tl.int64)
+    l_i = tl.cast(lse, tl.int64)
+    s_i = tl.cast(sink, tl.int64)
+    sc_f = tl.cast(scale_log2, tl.float32)
+    b_i = tl.cast(batch, tl.int32)
+    pt_i = tl.cast(parts, tl.int32)
+    cp_i = tl.cast(cap_u32, tl.int32)
+    pid = tl.program_id(0)
+    if IS_CONTIG:
+        if UE8M0:
+            _partition_v32_contig_ue8m0(
+                q_i, c_i, ps_i, sh_i, id_i, tk_i, p_i, pl_i,
+                o_i, l_i, s_i, sc_f, b_i, pt_i, cp_i, pid,
+            )
+        else:
+            _partition_v32_contig(
+                q_i, c_i, ps_i, sh_i, id_i, tk_i, p_i, pl_i,
+                o_i, l_i, s_i, sc_f, b_i, pt_i, cp_i, pid,
+            )
+    else:
+        _partition_v32(
+            q_i, c_i, ps_i, sh_i, id_i, tk_i, p_i, pl_i,
+            o_i, l_i, s_i, sc_f, b_i, pt_i, cp_i, pid,
+        )
+
+
 @triton.jit
 def _finish(maximum, denominator, sink, h, HAS_SINK: tl.constexpr):
-    """Natural-log lse and output factor of merged pieces (maximum and
-    denominator in the log2 domain), with the sink exp(lse) / (exp(lse) +
-    exp(sink)), including sink = +-inf and lse = +inf."""
     valid = denominator > 0
     natural = tl.where(valid, (tl.log2(denominator) + maximum) * LN2, float("inf"))
     factor = tl.where(valid, 1.0 / denominator, 0.0)
     if HAS_SINK:
-        sink_value = tl.load(sink + h)
-        factor *= tl.where(
-            sink_value == float("inf"), 0.0, 1.0 / (1.0 + tl.exp(sink_value - natural))
-        )
+        factor *= sink_factor(sink, h, natural)
     return natural, factor
 
 
+@libentry()
 @triton.jit
 def _combine(
     partial,
@@ -267,48 +343,32 @@ def _combine(
     MAX_SPLITS: tl.constexpr,
     CHUNK: tl.constexpr,
 ):
-    """Merge the requests that split into many pieces: the programs loop over
-    (request, head) items; per item, all log2 sums are read at once and the
-    pieces CHUNK at a time."""
     count = tl.load(split_requests + parts * 4)
-    every = tl.arange(0, MAX_SPLITS)
-    c = tl.arange(0, CHUNK)
-    d = tl.arange(0, HEAD_DIM)
     for item in range(tl.program_id(0), count * HEADS, tl.num_programs(0)):
         r = item // HEADS
         h = item % HEADS
         b = tl.load(split_requests + r * 4)
         first = tl.load(split_requests + r * 4 + 1)
         end = tl.load(split_requests + r * 4 + 2)
-        values = tl.load(
-            partial_lse + (first + every) * HEADS + h,
-            mask=first + every < end,
-            other=float("-inf"),
+        combine_many_item(
+            b,
+            h,
+            0,
+            first,
+            end,
+            partial,
+            partial_lse,
+            sink,
+            out,
+            lse,
+            HAS_SINK,
+            MAX_SPLITS,
+            CHUNK,
+            HEAD_DIM,
         )
-        maximum = tl.max(values, 0)
-        safe = tl.where(maximum == float("-inf"), 0.0, maximum)
-        denominator = tl.sum(tl.exp2(values - safe), 0)
-        result = tl.zeros((HEAD_DIM,), tl.float32)
-        for start in range(first, end, CHUNK):
-            split = start + c
-            ok = split < end
-            weight = tl.exp2(
-                tl.load(partial_lse + split * HEADS + h, mask=ok, other=float("-inf"))
-                - safe
-            )
-            piece = tl.load(
-                partial + (split[:, None] * HEADS + h) * HEAD_DIM + d[None, :],
-                mask=ok[:, None],
-                other=0.0,
-            )
-            result += tl.sum(piece.to(tl.float32) * weight[:, None], 0)
-        natural, factor = _finish(maximum, denominator, sink, h, HAS_SINK)
-        tl.store(
-            out + (b * HEADS + h) * HEAD_DIM + d, (result * factor).to(tl.bfloat16)
-        )
-        tl.store(lse + b * HEADS + h, natural)
 
 
+@libentry()
 @triton.jit
 def _combine_groups(
     partial,
@@ -321,8 +381,6 @@ def _combine_groups(
     HAS_SINK: tl.constexpr,
     GROUP: tl.constexpr,
 ):
-    """Merge the requests that split into a few pieces: one program per
-    request and GROUP heads, one piece at a time."""
     r = tl.program_id(0)
     if r < tl.load(split_requests + parts * 4):
         b = tl.load(split_requests + r * 4)
@@ -353,24 +411,22 @@ def _combine_groups(
 
 @functools.cache
 def _parts(device):
-    """One partition per multiprocessor."""
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 @functools.cache
-def _is_c550(device):
+def _usable():
+    """Verify the active Triton backend is MACA sm80 (xcore1000) with mxcc present."""
+    if _mxcc_path() is None:
+        return False
     try:
-        from flaggems_vllm import runtime
-
-        return (
-            runtime.device.vendor_name == "metax"
-            and torch.cuda.get_device_name(device) == "MetaX C550"
-        )
+        target = triton.runtime.driver.active.get_current_target()
+        return target.backend == "maca" and target.arch == 80 and target.warp_size == 64
     except Exception:
         return False
 
 
-def can_use(
+def can_use_model1(
     q,
     kv,
     indices,
@@ -381,8 +437,6 @@ def can_use(
     topk_length=None,
     extra_topk_length=None,
 ):
-    if not _is_c550(q.device):
-        return False
     return model1_inputs_supported(
         q,
         kv,
@@ -398,7 +452,20 @@ def can_use(
     )
 
 
-def sparse_decode(
+def can_use_v32(q, kv, indices, out, lse, topk_length=None):
+    return v32_inputs_supported(
+        q, kv, indices, out, lse, topk_length, alignment=16, vector_indices=True
+    )
+
+
+def _clamp_indices(ids, capacity):
+    out_ids = torch.empty_like(ids)
+    n = ids.numel()
+    _sanitize_indices[(triton.cdiv(n, 1024),)](ids, out_ids, n, capacity, BLOCK=1024, num_warps=4)
+    return out_ids
+
+
+def sparse_decode_model1(
     q,
     kv,
     indices,
@@ -413,14 +480,18 @@ def sparse_decode(
     sm_scale,
     sched_meta=None,
 ):
-    """Writes out [B, 1, 64, 512] and lse [B, 64, 1]. The tile schedule is kept
-    in sched_meta.tile_scheduler_metadata / num_splits and reused while set."""
     batch = q.shape[0]
     parts = _parts(q.device)
     has_extra = extra_kv is not None
     extra_cache = extra_kv if has_extra else kv
     extra_indices = extra_indices if has_extra else indices
     extra_lengths = extra_topk_length if has_extra else topk_length
+    main_cap = kv.shape[0] * kv.shape[1]
+    extra_cap = extra_cache.shape[0] * extra_cache.shape[1]
+    clean_ids = _clamp_indices(indices, main_cap)
+    clean_extra_ids = (
+        _clamp_indices(extra_indices, extra_cap) if has_extra else clean_ids
+    )
     if sched_meta is not None and sched_meta.tile_scheduler_metadata is not None:
         metadata = sched_meta.tile_scheduler_metadata
         split_requests = sched_meta.num_splits
@@ -442,14 +513,12 @@ def sparse_decode(
         if sched_meta is not None:
             sched_meta.tile_scheduler_metadata = metadata
             sched_meta.num_splits = split_requests
-    # Pieces of split requests (normalized, BF16) and their log2 sums; every
-    # partition adds at most one piece beyond one per request.
     partial = torch.empty(
         (batch + parts, 64, 512), dtype=torch.bfloat16, device=q.device
     )
     partial_lse = torch.empty((batch + parts, 64), dtype=torch.float32, device=q.device)
     sink = attn_sink if attn_sink is not None else lse
-    _attention[(parts,)](
+    _attention_m1[(parts,)](
         q.data_ptr(),
         kv.data_ptr(),
         kv.stride(0),
@@ -457,10 +526,10 @@ def sparse_decode(
         extra_cache.data_ptr(),
         extra_cache.stride(0),
         extra_cache.shape[1].bit_length() - 1,
-        indices.data_ptr(),
-        indices.shape[-1],
-        extra_indices.data_ptr(),
-        extra_indices.shape[-1],
+        clean_ids.data_ptr(),
+        clean_ids.shape[-1],
+        clean_extra_ids.data_ptr(),
+        clean_extra_ids.shape[-1],
         topk_length.data_ptr(),
         extra_lengths.data_ptr(),
         int(has_extra),
@@ -472,17 +541,14 @@ def sparse_decode(
         attn_sink.data_ptr() if attn_sink is not None else 0,
         sm_scale * LOG2E,
         batch,
-        kv.shape[0] * kv.shape[1],
-        extra_cache.shape[0] * extra_cache.shape[1],
         num_warps=8,
         num_stages=1,
-        extern_libs={"mla_model1": _core_library()},
+        extern_libs={"mla_fp8": _core_library()},
     )
     max_tiles = triton.cdiv(indices.shape[-1], BLOCK_N)
     if has_extra:
         max_tiles += triton.cdiv(extra_indices.shape[-1], BLOCK_N)
     if min(max_tiles, parts / batch) >= COMBINE_MANY_PIECES:
-        # At most one split request per batch entry, 64 items each.
         _combine[(min(COMBINE_PROGRAMS, 64 * batch),)](
             partial,
             partial_lse,
@@ -509,3 +575,137 @@ def sparse_decode(
             COMBINE_GROUP,
             num_warps=2,
         )
+
+
+def _v32_parts(batch: int, tiles: int, max_parts: int) -> int:
+    """Cap tiny-batch split fan-out and prefer even per-request splits near full occupancy."""
+    max_splits = 32 if batch * 32 <= max_parts else 16
+    cap = min(max_parts, batch * max_splits)
+    if batch < cap:
+        limit = min(max_splits, tiles, cap // batch)
+        for splits in range(limit, 0, -1):
+            if tiles % splits == 0:
+                if batch * splits * 100 >= cap * 85:
+                    return batch * splits
+                break
+    return optimal_uniform_parts(batch, tiles, cap)
+
+
+def sparse_decode_v32(
+    q,
+    kv,
+    indices,
+    *,
+    attn_sink,
+    out,
+    lse,
+    sm_scale,
+    sched_meta=None,
+    scale_fmt=None,
+):
+    del sched_meta
+    batch = q.shape[0]
+    topk = indices.shape[-1]
+    page_size = kv.shape[1]
+    page_stride = kv.stride(0)
+    is_contig = page_stride == page_size * 656
+    tiles = topk // BLOCK_N
+    parts = _v32_parts(batch, tiles, _parts(q.device))
+    whole_only = batch % parts == 0
+    if whole_only:
+        partial = partial_lse = lse
+    else:
+        partial = torch.empty(
+            (batch + parts, 64, 512), dtype=torch.bfloat16, device=q.device
+        )
+        partial_lse = torch.empty(
+            (batch + parts, 64), dtype=torch.float32, device=q.device
+        )
+    sink = attn_sink if attn_sink is not None else lse
+    cap_i32 = min(kv.shape[0] * page_size, 0x7FFFFFFF)
+    _attention_v32[(parts,)](
+        q.data_ptr(),
+        kv.data_ptr(),
+        page_stride,
+        page_size.bit_length() - 1,
+        indices.data_ptr(),
+        topk,
+        partial.data_ptr(),
+        partial_lse.data_ptr(),
+        out.data_ptr(),
+        lse.data_ptr(),
+        attn_sink.data_ptr() if attn_sink is not None else 0,
+        sm_scale * LOG2E,
+        batch,
+        parts,
+        cap_i32,
+        is_contig,
+        scale_fmt == "ue8m0",
+        num_warps=8,
+        num_stages=1,
+        extern_libs={"mla_fp8": _core_library()},
+    )
+    if not whole_only:
+        group = 1 if batch <= 16 else (2 if batch <= 40 else 4)
+        warps = 2 if parts >= batch * 32 else 1
+        combine_uniform[(batch, 64 // group)](
+            partial,
+            partial_lse,
+            sink,
+            out,
+            lse,
+            batch,
+            parts,
+            tiles,
+            attn_sink is not None,
+            group,
+            num_warps=warps,
+        )
+
+
+def flash_mla_with_kvcache(
+    q,
+    k_cache,
+    block_table,
+    cache_seqlens,
+    head_dim_v,
+    tile_scheduler_metadata,
+    num_splits=None,
+    softmax_scale=None,
+    causal=False,
+    is_fp8_kvcache=False,
+    indices=None,
+    attn_sink=None,
+    extra_k_cache=None,
+    extra_indices_in_kvcache=None,
+    topk_length=None,
+    extra_topk_length=None,
+    out=None,
+    scale_fmt=None,
+):
+    """Sparse FP8 MLA decode on MetaX C550; falls back to generic otherwise."""
+    return dispatch_vendor_sparse(
+        q,
+        k_cache,
+        block_table,
+        cache_seqlens,
+        head_dim_v,
+        tile_scheduler_metadata,
+        num_splits,
+        softmax_scale,
+        causal,
+        is_fp8_kvcache,
+        indices,
+        attn_sink,
+        extra_k_cache,
+        extra_indices_in_kvcache,
+        topk_length,
+        extra_topk_length,
+        out,
+        scale_fmt,
+        usable=_usable(),
+        can_use_model1=can_use_model1,
+        run_model1=sparse_decode_model1,
+        can_use_v32=can_use_v32,
+        run_v32=sparse_decode_v32,
+    )

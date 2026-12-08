@@ -117,11 +117,11 @@ if triton_version_utils.has_triton_tle_attrs(
     3,
     6,
 ):
-    from flaggems_vllm.runtime.backend._mthreads.ops import (
-        flash_mla_with_kvcache_model1 as model1_decode_backend,
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache import (
+        flash_mla_with_kvcache,
     )
 else:
-    model1_decode_backend = None
+    from flaggems_vllm.ops.flash_mla_with_kvcache import flash_mla_with_kvcache
 
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
@@ -134,6 +134,7 @@ __all__ = [
     "dsv41_o_proj",
     "flash_attn_varlen_func_w8a8_fp8",
     "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
@@ -151,7 +152,6 @@ __all__ = [
     "ihc_pre",
     "inplace_fused_experts",
     "mhc_pre_broadcast",
-    "model1_decode_backend",
     "moe_permute",
     "moe_unpermute",
     "outplace_fused_experts",
