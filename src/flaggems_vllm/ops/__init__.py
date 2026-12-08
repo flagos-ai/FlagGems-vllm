@@ -20,6 +20,7 @@ from flaggems_vllm.ops.moe_permute import (
     get_moe_permute_scratch,
     moe_permute,
 )
+from flaggems_vllm.ops.run_kda_projection_overlap import run_kda_projection_overlap
 from flaggems_vllm.ops.quantize_and_insert_k_cache import quantize_and_insert_k_cache
 from flaggems_vllm.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.ops.speculator import pad_trailing_draft_slots
@@ -84,6 +85,7 @@ from flaggems_vllm.ops.FLA import (
     chunk_gated_delta_rule_fwd,
     chunk_kda,
     chunk_kda_fwd,
+    chunk_kda_fwd_with_cumulative_g,
     chunk_kda_scaled_dot_kkt_fwd,
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
@@ -379,6 +381,7 @@ __all__ = [
     "chunk_kda_fwd",
     "chunk_kda_fwd_h",
     "chunk_kda_fwd_intra_token_parallel",
+    "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_scaled_dot_kkt_fwd",
     "chunk_kda_with_fused_gate",
     "chunk_kda_with_safe_gate",
@@ -564,6 +567,7 @@ __all__ = [
     "reshape_and_cache_flash",
     "reshape_and_cache_flash_strided",
     "router_gemm",
+    "run_kda_projection_overlap",
     "rwkv_ka_fusion",
     "rwkv_mm_sparsity",
     "safe_kda_gate",
@@ -625,7 +629,8 @@ if _runtime.device.vendor_name == "hygon":
 
 elif _runtime.device.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops import attention as thead_attention
-    from flaggems_vllm.runtime.backend._thead.ops import (
+    from flaggems_vllm.runtime.backend._thead.ops import (  # noqa: F811
+        fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
         int8_einsum,
         megapreattention,
         w8a8_block_int8_bmm,
