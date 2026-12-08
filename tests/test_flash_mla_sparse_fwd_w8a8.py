@@ -18,6 +18,7 @@ import math
 import os
 import random
 import sys
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
@@ -26,17 +27,27 @@ import pytest
 import torch
 
 import flaggems_vllm
-from tests.test_flash_mla_with_kvcache_w8a8 import SUPPORTED as HAS_CUDA_FP8_MLA
+from tests.test_flash_mla_with_kvcache_w8a8 import SUPPORTED as DENSE_SUPPORTED
 from tests.test_flash_mla_with_kvcache_w8a8 import quantize_dense_fp8
 
 from . import conftest as cfg
 from .accuracy_utils import gems_assert_close, gems_assert_equal, to_cpu, to_reference
 
+HAS_CUDA_FP8_MLA = flaggems_vllm.vendor_name == "nvidia" and DENSE_SUPPORTED
 MTHREADS_FP8_MLA = flaggems_vllm.vendor_name == "mthreads" and (
     "flash_mla_sparse_fwd_w8a8"
     in dict(flaggems_vllm.runtime.backend.get_customized_ops())
 )
 HAS_FP8_MLA = HAS_CUDA_FP8_MLA or MTHREADS_FP8_MLA
+
+sparse_int8_registered = flaggems_vllm.vendor_name in (
+    "hygon",
+    "metax",
+) and "flash_mla_sparse_fwd_w8a8" in dict(
+    flaggems_vllm.runtime.backend.get_customized_ops()
+)
+HYGON_INT8_MLA = flaggems_vllm.vendor_name == "hygon" and sparse_int8_registered
+METAX_INT8_MLA = flaggems_vllm.vendor_name == "metax" and sparse_int8_registered
 
 if MTHREADS_FP8_MLA:
     from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_sparse_fwd_w8a8 import (
@@ -44,6 +55,88 @@ if MTHREADS_FP8_MLA:
     )
 else:
     prepare_flash_mla_sparse_fwd_w8a8 = None
+
+
+PAGE_TOKENS = 64
+NOPE = 448
+ROPE = 64
+GROUP = 64
+SCALE_BYTES = 8
+DATA_BYTES = NOPE + ROPE * 2
+TOKEN_BYTES = DATA_BYTES + SCALE_BYTES
+PAGE_PAYLOAD = PAGE_TOKENS * TOKEN_BYTES
+PAGE_STRIDE = ((PAGE_PAYLOAD + DATA_BYTES - 1) // DATA_BYTES) * DATA_BYTES
+
+
+def pack_v4_cache(kv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return native packed pages and the corresponding BF16 reference KV."""
+    tokens = kv.shape[0]
+    assert tokens > 0 and kv.shape == (tokens, 1, NOPE + ROPE)
+    assert kv.dtype == torch.bfloat16
+
+    pages = (tokens + PAGE_TOKENS - 1) // PAGE_TOKENS
+    padded = torch.zeros(
+        (pages * PAGE_TOKENS, NOPE + ROPE), dtype=kv.dtype, device=kv.device
+    )
+    padded[:tokens].copy_(kv[:, 0])
+    padded = padded.view(pages, PAGE_TOKENS, NOPE + ROPE)
+    groups = (
+        padded[..., :NOPE].float().reshape(pages, PAGE_TOKENS, NOPE // GROUP, GROUP)
+    )
+    exponent = (groups.abs().amax(-1) / 448.0).clamp_min(1.0e-4).log2().ceil()
+    scales = torch.exp2(exponent)
+    fp8 = (groups / scales[..., None]).to(torch.float8_e4m3fn)
+
+    page_bytes = torch.zeros((pages, PAGE_STRIDE), dtype=torch.uint8, device=kv.device)
+    data_end = PAGE_TOKENS * DATA_BYTES
+    payload = page_bytes[:, :data_end].view(pages, PAGE_TOKENS, DATA_BYTES)
+    payload[..., :NOPE] = fp8.view(torch.uint8).reshape(pages, PAGE_TOKENS, NOPE)
+    payload[..., NOPE:] = padded[..., NOPE:].contiguous().view(torch.uint8)
+    scale = page_bytes[:, data_end:PAGE_PAYLOAD].view(pages, PAGE_TOKENS, SCALE_BYTES)
+    scale[..., : NOPE // GROUP] = (exponent + 127).to(torch.uint8)
+
+    reference = padded.clone()
+    reference[..., :NOPE] = (fp8.float() * scales[..., None]).reshape(
+        pages, PAGE_TOKENS, NOPE
+    )
+    packed = page_bytes[:, :PAGE_PAYLOAD].view(pages, PAGE_TOKENS, 1, TOKEN_BYTES)
+    return packed, reference.view(-1, 1, NOPE + ROPE)[:tokens]
+
+
+def quantize_v4_query(q: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Prepare the native V4 448 FP8 Q and 64 BF16 RoPE."""
+    batch, heads, width = q.shape
+    assert width == NOPE + ROPE and q.dtype == torch.bfloat16
+    blocks = q[..., :NOPE].float().reshape(batch, heads, NOPE // GROUP, GROUP)
+    exponent = (blocks.abs().amax(-1) / 448.0).clamp_min(1.0e-4).log2().ceil()
+    scales = torch.exp2(exponent)
+    fp8 = (blocks / scales[..., None]).to(torch.float8_e4m3fn)
+    rope = q[..., NOPE:].contiguous()
+    reference = q.clone()
+    reference[..., :NOPE] = (fp8.float() * scales[..., None]).reshape(
+        batch, heads, NOPE
+    )
+    return fp8.reshape(batch, heads, NOPE), rope, scales, reference
+
+
+def native_v4_inputs(inputs):
+    query, kv, indices, scale, value_dim, sink, length = inputs
+    if sink is not None or length is not None:
+        raise ValueError("Native V4 benchmark requires fixed top-k without sinks")
+    fp8, rope, scales, query_reference = quantize_v4_query(query)
+    cache, kv_reference = pack_v4_cache(kv)
+    baseline = query_reference, kv_reference, indices, scale, value_dim, sink, length
+    packed = (
+        fp8[:, None],
+        rope[:, None],
+        cache,
+        None,
+        scales[:, None],
+        None,
+        indices,
+        scale,
+    )
+    return baseline, packed
 
 
 @lru_cache(maxsize=1)
@@ -103,7 +196,7 @@ def flashmla_reference() -> ModuleType:
     return module
 
 
-def make_sparse_inputs(shape, dtype=torch.bfloat16):
+def make_sparse_inputs(shape, dtype=torch.bfloat16, *, sm_scale=None):
     s_q, h_q, d_qk, s_kv, h_kv, topk, d_v = shape[:7]
     sink, length, seed = shape[7:] if len(shape) == 10 else (False, False, 0)
     random.seed(seed)
@@ -140,7 +233,9 @@ def make_sparse_inputs(shape, dtype=torch.bfloat16):
         if length
         else None
     )
-    return q, kv, indices, 0.5, d_v, attn_sink, topk_length
+    if sm_scale is None:
+        sm_scale = d_qk**-0.5 if HYGON_INT8_MLA and d_qk == 576 else 0.5
+    return q, kv, indices, sm_scale, d_v, attn_sink, topk_length
 
 
 def _pack_sparse_qkv(q, kv, *, power_of_two=False):
@@ -308,7 +403,10 @@ def assert_mthreads_sparse_accuracy(actual, expected, *, output_atol=4e-3):
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
-@pytest.mark.skipif(not HAS_FP8_MLA, reason="Sparse FP8 MLA backend is unavailable")
+@pytest.mark.skipif(
+    not (HAS_FP8_MLA or sparse_int8_registered),
+    reason="Sparse W8A8 MLA backend is unavailable",
+)
 @pytest.mark.parametrize(
     "shape",
     [
@@ -319,11 +417,30 @@ def assert_mthreads_sparse_accuracy(actual, expected, *, output_atol=4e-3):
         (62, 64, 512, 1521, 1, 512, 512, True, False, 4),
         (62, 128, 576, 98816, 1, 256, 512, False, True, 5),
         (547, 64, 512, 98816, 1, 8320, 512, False, False, 195),
-    ],
+    ]
+    + (
+        [
+            (16, 64, 512, 675, 1, 640, 512, True, True, 7),
+            (16, 64, 512, 8461, 1, 8320, 512, True, True, 8),
+        ]
+        if HYGON_INT8_MLA
+        else []
+    ),
 )
 def test_flash_mla_sparse_flashmla(shape):
     inputs = make_sparse_inputs(shape)
     inputs[2][0].fill_(-1)
+    if HYGON_INT8_MLA:
+        inputs[2][1, 0, :2] = 1
+        packed = pack_hygon_fixture(*inputs)
+        packed[6][1, 0, 2] = packed[2].shape[0] * 64
+        output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+        assert_sparse_int8_reference(packed, inputs[1].shape[0], output, lse)
+        return
+    if METAX_INT8_MLA:
+        packed, _, _ = pack_metax_fixture(*inputs)
+        check_sparse_int8(packed, flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed))
+        return
     packed = quantize_sparse_fp8_fixture(*inputs)
     if MTHREADS_FP8_MLA:
         expected = mthreads_sparse_reference(
@@ -450,3 +567,659 @@ def test_mthreads_v32_nan_in_unselected_sentinel(rows, cache_component):
     expected = mthreads_sparse_reference(reference_inputs)
     output, lse = run()
     assert_mthreads_sparse_accuracy((output[:3], lse[:3]), expected, output_atol=2e-3)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(
+    not HAS_CUDA_FP8_MLA, reason="FP8 MLA requires NVIDIA Hopper and TLE"
+)
+@pytest.mark.parametrize("unaligned", [(0, 1), (2, 3)], ids=["query", "cache"])
+def test_v32_unaligned_rows(unaligned):
+    inputs = make_sparse_inputs((32, 64, 576, 2048, 1, 128, 512, False, False, 13))
+    packed = list(quantize_sparse_fp8_fixture(*inputs))
+    for index in unaligned:
+        tensor = packed[index]
+        storage = tensor.new_empty((*tensor.shape[:-1], tensor.shape[-1] + 1))
+        packed[index] = storage[..., 1:].copy_(tensor)
+    ref, _, ref_lse = flashmla_reference().flash_mla_sparse_fwd(*inputs)
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+    assert_sparse_fixture_close(out[:, 0], lse[:, :, 0], ref, ref_lse)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(
+    not HAS_CUDA_FP8_MLA, reason="FP8 MLA requires NVIDIA Hopper and TLE"
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (4, 64, 512, 256, 1, 128, 512, False, False, 10),
+        (64, 64, 512, 512, 1, 128, 512, False, False, 11),
+        (16, 64, 512, 1024, 1, 640, 512, False, False, 12),
+        (64, 64, 512, 1024, 1, 640, 512, False, False, 13),
+        (4, 64, 512, 9216, 1, 8320, 512, False, False, 14),
+    ],
+)
+def test_flash_mla_sparse_native_v4(shape):
+    inputs = make_sparse_inputs(shape)
+    inputs[2][0].fill_(-1)
+    baseline, packed = native_v4_inputs(inputs)
+    reference, _, reference_lse = flashmla_reference().flash_mla_sparse_fwd(*baseline)
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+    for columns in (slice(None), slice(NOPE, None)):
+        assert_sparse_fixture_close(
+            output[:, 0, :, columns],
+            lse[:, :, 0],
+            reference[..., columns],
+            reference_lse,
+        )
+
+
+def pack_hygon_fixture(
+    q, kv, indices, sm_scale, value_dim, attn_sink=None, topk_length=None
+):
+    if value_dim != 512:
+        raise ValueError("Sparse W8A8 MLA requires value_dim=512")
+
+    def quantize(tensor):
+        tensor = tensor.float()
+        scale = (tensor[..., :512].abs().amax(-1, keepdim=True) / 127).clamp_min(1e-30)
+        nope = (tensor[..., :512] / scale).round().clamp(-127, 127).to(torch.int8)
+        rope = (tensor[..., 512:] / scale).to(q.dtype).contiguous()
+        return nope, rope, scale
+
+    q_nope, q_rope, q_scale = quantize(q)
+    skv = kv.shape[0]
+    pages = math.ceil(skv / 64)
+    cache = torch.zeros((pages * 64, kv.shape[-1]), dtype=kv.dtype, device=kv.device)
+    cache[:skv].copy_(kv[:, 0])
+    k_nope, k_rope, k_scale = quantize(cache)
+    if pages * 64 != skv:
+        k_scale[skv:].fill_(1)
+    return (
+        q_nope[:, None],
+        q_rope[:, None],
+        k_nope.view(pages, 64, 512),
+        k_rope.view(pages, 64, q_rope.shape[-1]),
+        q_scale[:, None],
+        k_scale.view(pages, 64, 1),
+        torch.where((indices >= 0) & (indices < skv), indices, -1),
+        sm_scale,
+        attn_sink,
+        topk_length,
+    )
+
+
+def dequantize_sparse_int8_fixture(packed, skv, dtype):
+    q_nope, q_rope, kv_nope, kv_rope, q_scale, k_scale, indices, sm, sink, length = (
+        packed
+    )
+    q = torch.cat((q_nope.float(), q_rope.float()), -1) * q_scale
+    q = q.flatten(0, 1)
+    indices = indices.flatten(0, 1)[:, None]
+    k_nope = kv_nope.view(-1, 512)[:skv]
+    k_rope = kv_rope.view(kv_nope.shape[0] * 64, q_rope.shape[-1])[:skv]
+    k = torch.cat((k_nope.float(), k_rope.float()), -1) * k_scale.view(-1, 1)[:skv]
+    return q.to(dtype), k[:, None].to(dtype), indices, sm, 512, sink, length
+
+
+def assert_sparse_int8_close(output, lse, reference, reference_lse, *, lse_atol=2e-4):
+    reference = to_reference(reference)
+    reference_lse = to_reference(reference_lse)
+    output = to_cpu(output, reference)
+    lse = to_cpu(lse, reference_lse)
+    gems_assert_close(output, reference, output.dtype, atol=2e-3)
+    gems_assert_equal(torch.isposinf(lse), torch.isposinf(reference_lse))
+    finite = torch.isfinite(reference_lse)
+    gems_assert_close(lse[finite], reference_lse[finite], torch.float32, atol=lse_atol)
+
+
+def assert_sparse_int8_reference(packed, skv, output, lse, *, row_indices=None):
+    from tests.test_flash_mla_sparse_fwd import FlashmlaSparseTestKit
+
+    q, kv, indices, sm, dv, sink, length = dequantize_sparse_int8_fixture(
+        packed, skv, torch.float32
+    )
+    output = output.flatten(0, 1)
+    lse = lse.transpose(1, 2).flatten(0, 1)
+    if row_indices is not None:
+        q = q[row_indices]
+        indices = indices[row_indices]
+        output = output[row_indices]
+        lse = lse[row_indices]
+        if length is not None:
+            length = length[row_indices]
+    q_ref = to_reference(q)
+    kv_ref = to_reference(kv)
+    indices_ref = to_reference(indices)
+    sink_ref = to_reference(sink)
+    length_ref = to_reference(length)
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        for begin in range(0, q_ref.shape[0], 8):
+            part = slice(begin, begin + 8)
+            reference, _, reference_lse = (
+                FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+                    q_ref[part].shape[0],
+                    kv_ref.shape[0],
+                    q_ref.shape[1],
+                    kv_ref.shape[1],
+                    q_ref.shape[2],
+                    indices_ref.shape[2],
+                    q_ref[part],
+                    kv_ref,
+                    indices_ref[part],
+                    sm,
+                    dv,
+                    sink_ref,
+                    length_ref[part] if length_ref is not None else None,
+                )
+            )
+            assert_sparse_int8_close(output[part], lse[part], reference, reference_lse)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not HYGON_INT8_MLA, reason="Sparse INT8 MLA is not registered")
+@pytest.mark.parametrize("topk", [0, 65])
+def test_sparse_int8_multiquery_fp16(topk):
+    # SQ=2 also exercises the head-major LSE layout.
+    inputs = make_sparse_inputs((4, 16, 576, 71, 1, max(topk, 1), 512), torch.float16)
+    packed = pack_hygon_fixture(*inputs)
+    q, rope, k, kr, qs, ks, indices, sm, sink, length = packed
+    packed = (
+        q.view(2, 2, 16, 512),
+        rope.view(2, 2, 16, 64),
+        k,
+        kr,
+        qs.view(2, 2, 16, 1),
+        ks,
+        indices[..., :topk].view(2, 2, topk),
+        sm,
+        sink,
+        length,
+    )
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+    assert output.dtype == torch.float16 and output.shape == (2, 2, 16, 512)
+    assert lse.dtype == torch.float32 and lse.shape == (2, 16, 2)
+    if topk == 0:
+        expected_out = to_reference(torch.zeros_like(output))
+        expected_inf = to_reference(torch.ones_like(lse, dtype=torch.bool))
+        gems_assert_equal(to_cpu(output, expected_out), expected_out)
+        gems_assert_equal(to_cpu(torch.isposinf(lse), expected_inf), expected_inf)
+    else:
+        assert_sparse_int8_reference(packed, inputs[1].shape[0], output, lse)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not HYGON_INT8_MLA, reason="Sparse INT8 MLA is not registered")
+@pytest.mark.parametrize(
+    "batch,sq,heads,skv,dtype,clustered,seed",
+    [
+        # Exercises staged V32 with tile-location ordering, BV=256, SQ=2, and FP16.
+        (32, 2, 64, 65536, torch.float16, True, 11),
+        # Exercises staged V32 with H=128, BV=128, and bitcast P14 rounding.
+        (32, 1, 128, 4096, torch.bfloat16, False, 12),
+    ],
+)
+def test_sparse_int8_v32_staged(batch, sq, heads, skv, dtype, clustered, seed):
+    rows = batch * sq
+    inputs = make_sparse_inputs(
+        (rows, heads, 576, skv, 1, 2048, 512, True, True, seed), dtype=dtype
+    )
+    q, kv, indices, sm, dv, sink, length = inputs
+    if clustered:
+        # Nearby indices per tile trigger the KV-location sorting branch.
+        offsets = torch.arange(2048, dtype=torch.int32, device=indices.device)
+        starts = (
+            torch.arange(rows, dtype=torch.int32, device=indices.device) * 31
+        ) % skv
+        indices = ((starts[:, None] + offsets[None, :]) % skv)[:, None]
+        inputs = (q, kv, indices, sm, dv, sink, length)
+    inputs[2][0].fill_(-1)
+    inputs[2][1, 0, :2] = 7
+    packed = pack_hygon_fixture(*inputs)
+    q_nope, q_rope, k_lora, k_rope, q_scale, k_scale, idx, sm, sink, length = packed
+    idx[1, 0, 2] = k_lora.shape[0] * 64
+    packed = (
+        q_nope.view(batch, sq, heads, 512),
+        q_rope.view(batch, sq, heads, 64),
+        k_lora,
+        k_rope,
+        q_scale.view(batch, sq, heads, 1),
+        k_scale,
+        idx.view(batch, sq, 2048),
+        sm,
+        sink,
+        length,
+    )
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+    assert output.dtype == dtype and output.shape == (batch, sq, heads, 512)
+    assert lse.dtype == torch.float32 and lse.shape == (batch, heads, sq)
+    sample_rows = [0, 1, 2, 3, rows // 2, rows - 2, rows - 1]
+    assert_sparse_int8_reference(packed, skv, output, lse, row_indices=sample_rows)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not HYGON_INT8_MLA, reason="Sparse INT8 MLA is not registered")
+def test_sparse_int8_v32_vslice256():
+    # H=64, D576, topk=2048 with SKV<65536 and 1024<=rows<4096 exercises VSlice=256.
+    rows, skv = 1024, 4096
+    inputs = make_sparse_inputs(
+        (rows, 64, 576, skv, 1, 2048, 512, True, True, 13), dtype=torch.bfloat16
+    )
+    inputs[2][0].fill_(-1)
+    inputs[2][1, 0, :2] = 5
+    packed = pack_hygon_fixture(*inputs)
+    packed[6][1, 0, 2] = packed[2].shape[0] * 64
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed)
+    assert output.shape == (rows, 1, 64, 512)
+    assert lse.shape == (rows, 64, 1)
+    sample_rows = [0, 1, 2, 511, 512, rows - 2, rows - 1]
+    assert_sparse_int8_reference(packed, skv, output, lse, row_indices=sample_rows)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not HYGON_INT8_MLA, reason="Sparse INT8 MLA is not registered")
+def test_sparse_int8_invalid_softmax_scale():
+    inputs = make_sparse_inputs((2, 16, 512, 64, 1, 64, 512, False, False, 14))
+    packed = list(pack_hygon_fixture(*inputs))
+    with pytest.raises(TypeError):
+        flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed[:7], True, *packed[8:])
+    for bad_scale in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed[:7], bad_scale, *packed[8:])
+
+
+requires_int8_mla = pytest.mark.skipif(
+    not METAX_INT8_MLA, reason="INT8 MLA requires MetaX C550"
+)
+
+
+@contextmanager
+def disable_tf32():
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+def prepare_sparse_int8(*args, **kwargs):
+    from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd_w8a8 import (
+        prepare_flash_mla_sparse_fwd_w8a8,
+    )
+
+    return prepare_flash_mla_sparse_fwd_w8a8(*args, **kwargs)
+
+
+def pack_metax_fixture(
+    q, kv, indices, sm_scale, value_dim, attn_sink=None, topk_length=None
+):
+    if value_dim != 512 or kv.shape[1] != 1:
+        raise ValueError("sparse W8A8 MLA requires value_dim=512 and one KV head")
+    tokens, _, dims = kv.shape
+    pages = math.ceil(tokens / 64)
+    cache = kv[:, 0]
+    if tokens % 64:
+        cache = torch.nn.functional.pad(cache, (0, 0, 0, pages * 64 - tokens))
+    q_nope, q_rope, q_scale, native_q = quantize_w8a8(q)
+    k_nope, k_rope, k_scale, native_kv = quantize_w8a8(cache)
+    packed = (
+        q_nope[:, None],
+        q_rope[:, None],
+        k_nope.view(pages, 64, 512),
+        k_rope.view(pages, 64, dims - 512),
+        q_scale[:, None],
+        k_scale.view(pages, 64, 1),
+        torch.where((indices >= 0) & (indices < tokens), indices, -1),
+        sm_scale,
+        attn_sink,
+        topk_length,
+    )
+    return packed, native_q, None if native_kv is None else native_kv[:, None]
+
+
+def check_sparse_int8(packed, *outputs):
+    q, qr, kv, kr, qs, ks, indices, scale, sink, lengths = packed
+    rows = torch.linspace(
+        0, q.shape[0] - 1, min(16, q.shape[0]), device=q.device
+    ).long()
+    with disable_tf32():
+        expected = reference(
+            (q[rows], qr[rows], kv, kr, qs[rows], ks, indices[rows]),
+            attn_sink=sink,
+            topk_length=None if lengths is None else lengths[rows],
+            softmax_scale=scale,
+        )
+    for out, lse in outputs:
+        assert_accuracy((out[rows], lse[rows]), expected)
+
+
+def quantize_w8a8(x: torch.Tensor):
+    scale = x[..., :512].float().abs().amax(-1, keepdim=True) / 127.0
+    scale = torch.where(scale > 0, torch.exp2(torch.ceil(torch.log2(scale))), 1.0)
+    nope = (x[..., :512].float() / scale).round().to(torch.int8)
+    rope = (x[..., 512:].float() / scale).to(torch.bfloat16)
+    native = (torch.cat((nope.float(), rope.float()), -1) * scale).to(torch.bfloat16)
+    return nope, rope, scale, native
+
+
+def make_int8_inputs(
+    batch, queries, heads, topk, pages=32, dtype=torch.bfloat16, rope_dim=64
+):
+    shape = (
+        batch * queries,
+        heads,
+        512 + rope_dim,
+        pages * 64,
+        1,
+        topk,
+        512,
+        False,
+        False,
+        42,
+    )
+    packed, _, _ = pack_metax_fixture(*make_sparse_inputs(shape))
+    q, qr, kv, kr, qs, ks, indices = packed[:7]
+    return [
+        q.view(batch, queries, heads, 512),
+        qr.view(batch, queries, heads, rope_dim).to(dtype),
+        kv,
+        kr.to(dtype),
+        qs.view(batch, queries, heads, 1),
+        ks,
+        indices.view(batch, queries, topk),
+    ]
+
+
+def reference(inputs, *, attn_sink=None, topk_length=None, softmax_scale=None):
+    q, qr, kv, kr, qs, ks, indices = map(to_reference, inputs)
+    attn_sink = to_reference(attn_sink)
+    topk_length = to_reference(topk_length)
+    batch, queries, heads, _ = q.shape
+    dims = 512 + qr.shape[-1]
+    query = (torch.cat((q.float(), qr.float()), -1) * qs).view(-1, heads, dims)
+    cache = (torch.cat((kv.float(), kr.float()), -1) * ks).view(-1, dims)
+    indices = indices.flatten(0, 1)
+    valid = (indices >= 0) & (indices < cache.shape[0])
+    if topk_length is not None:
+        positions = torch.arange(indices.shape[-1], device=indices.device)
+        valid &= positions < topk_length.reshape(-1, 1)
+    gathered = cache.index_select(0, indices.masked_fill(~valid, 0).flatten()).view(
+        batch * queries, indices.shape[-1], dims
+    )
+    logits = query @ gathered.transpose(1, 2)
+    logits *= dims**-0.5 if softmax_scale is None else softmax_scale
+    logits.masked_fill_(~valid[:, None, :], float("-inf"))
+    lse = torch.logsumexp(logits, dim=-1)
+    normalizer = lse if attn_sink is None else torch.logaddexp(lse, attn_sink)
+    normalizer = normalizer.masked_fill(torch.isneginf(normalizer), float("inf"))
+    output = torch.exp(logits - normalizer.unsqueeze(-1)) @ gathered[..., :512]
+    lse = lse.masked_fill(torch.isneginf(lse), float("inf"))
+    return output.view(batch, queries, heads, 512), lse.view(
+        batch, queries, heads
+    ).transpose(1, 2)
+
+
+def assert_accuracy(actual, expected):
+    output, lse = actual
+    ref_output, ref_lse = expected
+    output, lse = to_cpu(output, ref_output), to_cpu(lse, ref_lse)
+    gems_assert_close(output, ref_output, output.dtype, atol=2e-3)
+    gems_assert_close(lse, ref_lse, torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+@pytest.mark.parametrize("batch, topk", [(1, 1), (4, 256), (33, 64)])
+def test_sink_before_fp16_store(batch, topk):
+    inputs = make_int8_inputs(batch, 1, 64, topk, dtype=torch.float16)
+    inputs[0].zero_()
+    inputs[1].zero_()
+    inputs[2].fill_(4)
+    inputs[3].zero_()
+    inputs[5].fill_(32768)
+    inputs[-1].fill_(-1)
+    inputs[-1][..., 0] = 0
+    sink = torch.full((64,), math.log(3), device=inputs[0].device)
+    sink[0] = torch.inf
+    run, (out, lse) = prepare_sparse_int8(*inputs, attn_sink=sink)
+    assert_accuracy((out, lse), reference(inputs, attn_sink=sink))
+    sink.fill_(math.log(7))
+    assert_accuracy(run(), reference(inputs, attn_sink=sink))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+@pytest.mark.parametrize("rope_dim", [0, 64])
+@pytest.mark.parametrize("queries", [1] if cfg.QUICK_MODE else [1, 2])
+@pytest.mark.parametrize("heads", [32, 64] if cfg.QUICK_MODE else [16, 32, 64, 128])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_sparse_decode(queries, heads, dtype, rope_dim):
+    with disable_tf32():
+        inputs = make_int8_inputs(
+            4, queries, heads, 129, dtype=dtype, rope_dim=rope_dim
+        )
+        inputs[4].mul_(1.3)
+        inputs[4][2].mul_(256)
+        inputs[5].mul_(0.7)
+        indices = inputs[-1]
+        indices[0].fill_(-1)
+        indices[1, :, ::3] = inputs[2].shape[0] * 64
+        indices[2, :, 1] = indices[2, :, 0]
+        lengths = torch.full(
+            (4, queries), 97, dtype=torch.int32, device=inputs[0].device
+        )
+        lengths[-1] = 0
+        sink = torch.randn(heads, dtype=torch.float32, device=inputs[0].device)
+        sink[0], sink[1] = float("inf"), -float("inf")
+        out = torch.empty(
+            (4, queries, heads, 512), dtype=dtype, device=inputs[0].device
+        )
+        _, actual = prepare_sparse_int8(
+            *inputs,
+            topk_length=lengths,
+            attn_sink=sink,
+            out=out,
+            softmax_scale=0.125,
+        )
+        assert actual[0] is out
+        assert_accuracy(
+            actual,
+            reference(inputs, topk_length=lengths, attn_sink=sink, softmax_scale=0.125),
+        )
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+@pytest.mark.parametrize("rope_dim", [0, 64])
+@pytest.mark.parametrize(
+    "topk", [0, 65, 2048] if cfg.QUICK_MODE else [0, 1, 64, 65, 512, 2048, 8320]
+)
+def test_sparse_decode_lengths(topk, rope_dim):
+    inputs = make_int8_inputs(2, 1, 64, topk, rope_dim=rope_dim)
+    if topk > 0:
+        inputs[-1][0].fill_(-1)
+        inputs[-1][1, :, ::4] = 2147483647
+    if topk == 8320:
+        inputs[4].mul_(256)
+    handle, _ = prepare_sparse_int8(*inputs)
+    actual = handle()
+    if topk == 0:
+        gems_assert_equal(actual[0], torch.zeros_like(to_reference(actual[0])))
+        gems_assert_equal(
+            actual[1], torch.full_like(to_reference(actual[1]), float("inf"))
+        )
+    else:
+        assert_accuracy(actual, reference(inputs))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+@pytest.mark.parametrize("empty", ["batch", "heads", "cache"])
+def test_sparse_decode_empty(empty):
+    inputs = make_int8_inputs(2, 1, 64, 65)
+    if empty == "batch":
+        for index in (0, 1, 4, 6):
+            inputs[index] = inputs[index][:0]
+    elif empty == "heads":
+        for index in (0, 1, 4):
+            inputs[index] = inputs[index][:, :, :0]
+    else:
+        for index in (2, 3, 5):
+            inputs[index] = inputs[index][:0]
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs)
+    gems_assert_equal(output, torch.zeros_like(to_reference(output)))
+    gems_assert_equal(lse, torch.full_like(to_reference(lse), float("inf")))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+@pytest.mark.parametrize(
+    ("topk", "has_lengths"), [(65, True), (128, False), (192, False)]
+)
+def test_sparse_decode_large_batch(topk, has_lengths):
+    batch = 257
+    inputs = make_int8_inputs(batch, 1, 64, topk, rope_dim=0)
+    indices = inputs[-1]
+    indices[0].fill_(-1)
+    indices[1, :, ::3] = inputs[2].shape[0] * 64
+    indices[2, :, 1] = indices[2, :, 0]
+    if topk == 192:
+        # Exercise an empty final page and a query with only a valid final page.
+        indices[3, :, -64:].fill_(-1)
+        indices[4, :, :-64].fill_(-1)
+    lengths = (
+        torch.full((batch, 1), topk - 1, dtype=torch.int32, device=indices.device)
+        if has_lengths
+        else None
+    )
+    actual = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs, topk_length=lengths)
+    assert_accuracy(actual, reference(inputs, topk_length=lengths))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+def test_sparse_rope_at_cached_index_limit(monkeypatch):
+    from importlib import import_module
+
+    op = import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd_w8a8"
+    )
+    # Exercise the exact row limit without allocating a production-sized cache.
+    monkeypatch.setattr(op, "MAX_SPARSE_ROWS", 258)
+    inputs = make_int8_inputs(129, 2, 64, 129, pages=4, rope_dim=64)
+    run, _ = prepare_sparse_int8(*inputs)
+    inputs[-1][-1, 0].fill_(-1)
+    inputs[5].mul_(1.25)
+    actual = run()
+    assert_accuracy(actual, reference(inputs))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+@pytest.mark.parametrize(
+    "batch, topk, rope_dim",
+    [(8, 4096, 0), (16, 640, 0), (257, 4096, 0), (64, 2048, 64)],
+)
+def test_sparse_raw_selected_partitions(batch, topk, rope_dim):
+    inputs = make_int8_inputs(
+        batch, 1, 64, topk, pages=max(32, topk // 32), rope_dim=rope_dim
+    )
+    indices = inputs[-1]
+    indices[0].fill_(-1)
+    indices[1, :, :-64].fill_(-1)
+    indices[2, :, 1] = indices[2, :, 0]
+    indices[2, :, -4] = inputs[2].shape[0] * 64
+    inputs[4][2].mul_(8)
+    actual = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs, softmax_scale=0.5)
+    first_rows = [
+        item[:4] if i in (0, 1, 4, 6) else item for i, item in enumerate(inputs)
+    ]
+    assert_accuracy(
+        (actual[0][:4], actual[1][:4]), reference(first_rows, softmax_scale=0.5)
+    )
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+@pytest.mark.parametrize("batch,topk,rope_dim", [(8, 4096, 0), (64, 2048, 64)])
+def test_sparse_extreme_logits(batch, topk, rope_dim):
+    inputs = make_int8_inputs(batch, 1, 64, topk, pages=2, rope_dim=rope_dim)
+    q, qr, kv, kr, qs, ks, indices = inputs
+    q.zero_()
+    q[:, :, 0].fill_(1)
+    q[:, :, 1].fill_(-1)
+    qr.zero_()
+    kv.fill_(1)
+    kv.view(-1, 512)[1].fill_(2)
+    kr.zero_()
+    qs.fill_(1)
+    ks.fill_(1)
+    indices.fill_(0)
+    indices[..., 1::2] = 1
+    actual = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs, softmax_scale=1.0)
+    assert_accuracy(actual, reference(inputs, softmax_scale=1.0))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+@pytest.mark.parametrize("topk, variable_lengths", [(8192, False), (4096, True)])
+def test_sparse_value_split_merge(topk, variable_lengths):
+    # For D512, 33 rows use the cached path instead of the fused path.
+    batch = 33
+    pages = 32 if variable_lengths else 128
+    inputs = make_int8_inputs(batch, 1, 64, topk, pages=pages, rope_dim=0)
+    lengths = None
+    if variable_lengths:
+        lengths = torch.full(
+            (batch,), pages * 64, dtype=torch.int32, device=inputs[0].device
+        )
+        lengths[0], lengths[1] = 1023, 0
+    packed = (*inputs, 0.5, None, lengths)
+    check_sparse_int8(packed, flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+def test_sparse_public_api_cuda_graph():
+    inputs = make_int8_inputs(64, 1, 64, 2048, pages=64, rope_dim=64)
+    # Warm up compilation caches before graph capture.
+    flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs, softmax_scale=576**-0.5)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+            *inputs, softmax_scale=576**-0.5
+        )
+    inputs[-1][0].fill_(-1)
+    inputs[-1][1, :, :8] = inputs[-1][1, :, 0:1]
+    inputs[5].mul_(1.25)
+    graph.replay()
+    torch.cuda.synchronize()
+    packed = (*inputs, 576**-0.5, None, None)
+    check_sparse_int8(packed, captured)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@requires_int8_mla
+def test_sparse_compact_large_topk():
+    # Exercises multi-tile compaction when topk exceeds COMPACT_BLOCK (1024).
+    inputs = make_int8_inputs(4, 1, 64, 2049, pages=48, rope_dim=64)
+    indices = inputs[-1]
+    indices[0].fill_(-1)
+    indices[1, :, ::5] = inputs[2].shape[0] * 64
+    indices[2, :, 1024] = indices[2, :, 0]
+    lengths = torch.tensor(
+        [2049, 1500, 1025, 0], dtype=torch.int32, device=indices.device
+    )
+    actual = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        *inputs, softmax_scale=576**-0.5, topk_length=lengths
+    )
+    assert_accuracy(
+        actual, reference(inputs, softmax_scale=576**-0.5, topk_length=lengths)
+    )

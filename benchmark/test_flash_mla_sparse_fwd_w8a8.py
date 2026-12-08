@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 
@@ -22,15 +23,25 @@ from packaging.version import Version
 import flaggems_vllm
 from tests.test_flash_mla_sparse_fwd_w8a8 import (
     HAS_FP8_MLA,
+    HYGON_INT8_MLA,
+    METAX_INT8_MLA,
     MTHREADS_FP8_MLA,
     assert_mthreads_sparse_accuracy,
     assert_sparse_fixture_close,
+    assert_sparse_int8_close,
+    check_sparse_int8,
+    dequantize_sparse_int8_fixture,
     flashmla_reference,
     make_mthreads_sparse_inputs,
     make_sparse_inputs,
     mthreads_sparse_reference,
+    native_v4_inputs,
+    pack_hygon_fixture,
+    pack_metax_fixture,
     prepare_flash_mla_sparse_fwd_w8a8,
+    prepare_sparse_int8,
     quantize_sparse_fp8_fixture,
+    sparse_int8_registered,
 )
 
 from . import base
@@ -166,13 +177,17 @@ class FlashmlaSparseBenchmark(base.Benchmark):
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
 
     def __init__(self):
+        if sparse_int8_registered:
+            from flash_mla import flash_mla_sparse_fwd
+
+            native = flash_mla_sparse_fwd
+        elif MTHREADS_FP8_MLA:
+            native = prepare_mate_baseline
+        else:
+            native = flashmla_reference().flash_mla_sparse_fwd
         super().__init__(
             "flash_mla_sparse_fwd_w8a8",
-            (
-                prepare_mate_baseline
-                if MTHREADS_FP8_MLA
-                else flashmla_reference().flash_mla_sparse_fwd
-            ),
+            native,
             [torch.bfloat16],
         )
         self.set_gems(
@@ -186,21 +201,67 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             yield from self._get_mthreads_inputs(dtype)
             return
         for shape in self.shapes:
-            if len(shape) not in (7, 10):
+            native_v4 = shape[-1] == "v4"
+            parameters = shape[:-1] if native_v4 else shape
+            if len(parameters) not in (7, 10):
                 raise ValueError(
                     "Sparse MLA shapes need SQ,HQ,DQK,SKV,HKV,TOPK,DV, "
                     "optionally followed by sink,topk_length,seed"
                 )
-            inputs = make_sparse_inputs(shape, dtype=dtype)
-            packed = quantize_sparse_fp8_fixture(*inputs)
+            inputs = make_sparse_inputs(
+                parameters,
+                dtype=dtype,
+                sm_scale=(
+                    576**-0.5 if METAX_INT8_MLA and parameters[2] == 576 else None
+                ),
+            )
+            if HYGON_INT8_MLA:
+                packed = pack_hygon_fixture(*inputs)
+                q, kv, indices, *options = dequantize_sparse_int8_fixture(
+                    packed, inputs[1].shape[0], dtype
+                )
+                # Validate on a separate clone because native flash_mla_sparse_fwd
+                # can sort indices in-place on Hygon.
+                validation_inputs = (q, kv, indices.clone(), *options)
+                inputs = (q, kv, indices.clone(), *options)
+                reference, _, reference_lse = self.torch_op(*validation_inputs)
+                output, lse = self.gems_op(*packed)
+                assert_sparse_int8_close(
+                    output[:, 0], lse[:, :, 0], reference, reference_lse, lse_atol=2e-3
+                )
+                yield inputs, packed, shape
+                continue
+            if METAX_INT8_MLA:
+                packed, query, cache = pack_metax_fixture(*inputs)
+                native, handle = self.prepare_metax_inputs(packed, query, cache)
+                yield native, handle, shape
+                continue
+            if native_v4:
+                inputs, packed = native_v4_inputs(inputs)
+            else:
+                packed = quantize_sparse_fp8_fixture(*inputs)
             reference, _, reference_lse = self.torch_op(*inputs)
             output, lse = self.gems_op(*packed)
-            assert_sparse_fixture_close(
-                output[:, 0], lse[:, :, 0], reference, reference_lse
-            )
+            channels = (slice(None), slice(448, None)) if native_v4 else (slice(None),)
+            for columns in channels:
+                assert_sparse_fixture_close(
+                    output[:, 0, :, columns],
+                    lse[:, :, 0],
+                    reference[..., columns],
+                    reference_lse,
+                )
             yield inputs, packed, shape
 
     def set_shapes(self, shape_file_path):
+        if METAX_INT8_MLA and (
+            shape_file_path is None
+            or Path(shape_file_path).resolve()
+            == Path(self.DEFAULT_SHAPE_FILES).resolve()
+        ):
+            shape_file_path = (
+                Path(__file__).resolve().parents[1]
+                / "src/flaggems_vllm/runtime/backend/_metax/core_shapes.yaml"
+            )
         if MTHREADS_FP8_MLA and Path(shape_file_path).resolve() == Path(
             self.DEFAULT_SHAPE_FILES
         ):
@@ -209,6 +270,13 @@ class FlashmlaSparseBenchmark(base.Benchmark):
                 / "src/flaggems_vllm/runtime/backend/_mthreads/core_shapes.yaml"
             )
         super().set_shapes(shape_file_path)
+        if flaggems_vllm.vendor_name == "nvidia" and Path(
+            shape_file_path
+        ).resolve() == Path(self.DEFAULT_SHAPE_FILES):
+            self.shapes = [
+                (*shape, "v4") if shape[2] == 512 and shape[-1] != "v4" else shape
+                for shape in self.shapes
+            ]
 
     def _get_mthreads_inputs(self, dtype):
         for shape in self.shapes:
@@ -249,6 +317,59 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             del expected
             yield native, gems, shape
 
+    def prepare_metax_inputs(self, packed, query, cache):
+        import flash_mla
+
+        scale, sink, lengths = packed[7:]
+        handle, actual = prepare_sparse_int8(
+            *packed[:7], softmax_scale=scale, attn_sink=sink, topk_length=lengths
+        )
+        indices = packed[6].clone()
+        valid = torch.zeros_like(indices[..., :1], dtype=torch.bool)
+        if query.shape[0] <= 1028 and sink is None and lengths is None:
+            # The vendor paged scheduler exceeds C550 shared memory at larger SQ.
+            metadata, splits = flash_mla.get_mla_metadata()
+            native = partial(
+                flash_mla.flash_mla_with_kvcache,
+                query[:, None],
+                cache.view(-1, 64, 1, cache.shape[-1]),
+                None,
+                None,
+                512,
+                metadata,
+                splits,
+                softmax_scale=scale,
+                indices=indices,
+                indices_all_valid_per_q=valid,
+            )
+            expected = native()
+        else:
+            native = partial(
+                self.torch_op,
+                query,
+                cache,
+                indices,
+                scale,
+                512,
+                indices_all_valid_per_q=valid[:, 0],
+                attn_sink=sink,
+                topk_length=lengths,
+            )
+            output, _, lse = native()
+            expected = output[:, None], lse[:, :, None]
+        check_sparse_int8(packed, actual, expected)
+        mutated = not torch.equal(indices, packed[6])
+        if mutated:
+            # The paged reference may rewrite invalid indices in place.
+            indices.copy_(packed[6])
+
+            def native_with_reset():
+                indices.copy_(packed[6])
+                return native()
+
+            return native_with_reset, handle
+        return native, handle
+
     def unpack_to_args_kwargs(self, input_tuple):
         return [input_tuple], {}
 
@@ -258,13 +379,16 @@ class FlashmlaSparseBenchmark(base.Benchmark):
     def get_latency(self, op, *args, **kwargs):
         original, packed, _ = args[0]
         selected = packed if op is self.gems_op else original
-        if MTHREADS_FP8_MLA:
+        if MTHREADS_FP8_MLA or METAX_INT8_MLA:
             return super().get_latency(selected)
         return super().get_latency(op, *selected)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
-@pytest.mark.skipif(not HAS_FP8_MLA, reason="Sparse FP8 MLA backend is unavailable")
+@pytest.mark.skipif(
+    not (HAS_FP8_MLA or sparse_int8_registered),
+    reason="Sparse W8A8 MLA backend is unavailable",
+)
 def test_flash_mla_sparse_fwd_w8a8(request):
     if request.config.getoption("--parallel") > 0:
         pytest.skip("Use test_blas_perf_parallel.py for --parallel")
