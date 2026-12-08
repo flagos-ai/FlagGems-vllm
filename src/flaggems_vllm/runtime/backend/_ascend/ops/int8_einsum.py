@@ -28,9 +28,6 @@ _REQUIRED_NATIVE_CUBE_OPS = (
     "QUANT_MODE_NO_QUANT",
     "data_copy_gm2l1_nd2nz",
     "fixpipe_l0c2gm",
-    "load_data_l12l0a",
-    "load_data_l12l0b",
-    "mmad_s8",
 )
 
 
@@ -52,6 +49,8 @@ def _native_cube_ops_available() -> bool:
     )
     dsa = importlib.import_module("triton.experimental.tle.language.dsa")
     if not {"tile_set_flag", "tile_wait_flag"}.issubset(vars(dsa)):
+        return False
+    if "mmad_l1" not in vars(dsa.ascend):
         return False
     exported = vars(ascend_ops)
     return all(name in exported for name in _REQUIRED_NATIVE_CUBE_OPS)
