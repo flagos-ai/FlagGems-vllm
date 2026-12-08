@@ -295,6 +295,7 @@ from flaggems_vllm.ops.unpack_seq import unpack_seq_triton
 from flaggems_vllm.ops import v2_gumbel_rng
 from flaggems_vllm.ops.v2_apply_penalties import v2_apply_penalties
 from flaggems_vllm.ops.v2_apply_temperature import v2_apply_temperature
+from flaggems_vllm.ops.vocab_parallel_embedding import vocab_parallel_embedding
 from flaggems_vllm.ops.weightnorm import (
     weight_norm_interface,
     weight_norm_interface_backward,
@@ -606,6 +607,7 @@ __all__ = [
     "v2_gumbel_rng",
     "vision_flash_attn_varlen",
     "vit_flash_attn_wrapper",
+    "vocab_parallel_embedding",
     "weight_norm",
     "weight_norm_interface",
     "weight_norm_interface_backward",
