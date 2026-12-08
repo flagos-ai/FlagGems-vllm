@@ -190,6 +190,7 @@ where = ["src"]
 "flaggems_vllm" = ["backends.yaml"]
 "flaggems_vllm.runtime" = ["*/**/*.yaml"]
 "flaggems_vllm.runtime.backend._metax.ops" = [
+    "flash_mla_int8_common.cuh",
     "flash_mla_sparse_fwd_w8a8.cu",
     "flash_mla_with_kvcache_w8a8.cu",
 ]

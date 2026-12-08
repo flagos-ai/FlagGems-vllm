@@ -663,28 +663,59 @@ def test_flash_mla_sparse_native_v4_repair_and_sentinel(batch, skv, topk):
         )
 
 
-def pack_hygon_fixture(
-    q, kv, indices, sm_scale, value_dim, attn_sink=None, topk_length=None
+@contextmanager
+def disable_tf32():
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+def _pack_sparse_int8_fixture(
+    q,
+    kv,
+    indices,
+    sm_scale,
+    value_dim,
+    attn_sink=None,
+    topk_length=None,
+    *,
+    power_of_two: bool,
+    return_native: bool = False,
 ):
-    if value_dim != 512:
-        raise ValueError("Sparse W8A8 MLA requires value_dim=512")
-
-    def quantize(tensor):
-        tensor = tensor.float()
-        scale = (tensor[..., :512].abs().amax(-1, keepdim=True) / 127).clamp_min(1e-30)
-        nope = (tensor[..., :512] / scale).round().clamp(-127, 127).to(torch.int8)
-        rope = (tensor[..., 512:] / scale).to(q.dtype).contiguous()
-        return nope, rope, scale
-
-    q_nope, q_rope, q_scale = quantize(q)
+    if value_dim != 512 or kv.shape[1] != 1:
+        raise ValueError("Sparse W8A8 MLA requires value_dim=512 and one KV head")
     skv = kv.shape[0]
     pages = math.ceil(skv / 64)
-    cache = torch.zeros((pages * 64, kv.shape[-1]), dtype=kv.dtype, device=kv.device)
-    cache[:skv].copy_(kv[:, 0])
-    k_nope, k_rope, k_scale = quantize(cache)
-    if pages * 64 != skv:
+    cache = kv[:, 0]
+    if skv % 64:
+        cache = torch.nn.functional.pad(cache, (0, 0, 0, pages * 64 - skv))
+    rope_dtype = torch.bfloat16 if power_of_two else q.dtype
+
+    def quantize(tensor):
+        tensor_f = tensor.float()
+        scale = tensor_f[..., :512].abs().amax(-1, keepdim=True) / 127.0
+        scale = (
+            torch.where(scale > 0, torch.exp2(torch.ceil(torch.log2(scale))), 1.0)
+            if power_of_two
+            else scale.clamp_min(1e-30)
+        )
+        nope = (tensor_f[..., :512] / scale).round().clamp(-127, 127).to(torch.int8)
+        rope = (tensor_f[..., 512:] / scale).to(rope_dtype).contiguous()
+        native = (
+            (torch.cat((nope.float(), rope.float()), -1) * scale).to(rope_dtype)
+            if return_native
+            else None
+        )
+        return nope, rope, scale, native
+
+    q_nope, q_rope, q_scale, native_q = quantize(q)
+    k_nope, k_rope, k_scale, native_kv = quantize(cache)
+    if not power_of_two and pages * 64 != skv:
         k_scale[skv:].fill_(1)
-    return (
+    packed = (
         q_nope[:, None],
         q_rope[:, None],
         k_nope.view(pages, 64, 512),
@@ -695,6 +726,19 @@ def pack_hygon_fixture(
         sm_scale,
         attn_sink,
         topk_length,
+    )
+    if return_native:
+        return packed, native_q, None if native_kv is None else native_kv[:, None]
+    return packed
+
+
+def pack_hygon_fixture(*args, **kwargs):
+    return _pack_sparse_int8_fixture(*args, **kwargs, power_of_two=False)
+
+
+def pack_metax_fixture(*args, **kwargs):
+    return _pack_sparse_int8_fixture(
+        *args, **kwargs, power_of_two=True, return_native=True
     )
 
 
@@ -719,7 +763,10 @@ def assert_sparse_int8_close(output, lse, reference, reference_lse, *, lse_atol=
     gems_assert_close(output, reference, output.dtype, atol=2e-3)
     gems_assert_equal(torch.isposinf(lse), torch.isposinf(reference_lse))
     finite = torch.isfinite(reference_lse)
-    gems_assert_close(lse[finite], reference_lse[finite], torch.float32, atol=lse_atol)
+    if finite.any():
+        gems_assert_close(
+            lse[finite], reference_lse[finite], torch.float32, atol=lse_atol
+        )
 
 
 def assert_sparse_int8_reference(packed, skv, output, lse, *, row_indices=None):
@@ -742,9 +789,7 @@ def assert_sparse_int8_reference(packed, skv, output, lse, *, row_indices=None):
     indices_ref = to_reference(indices)
     sink_ref = to_reference(sink)
     length_ref = to_reference(length)
-    old_tf32 = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
+    with disable_tf32():
         for begin in range(0, q_ref.shape[0], 8):
             part = slice(begin, begin + 8)
             reference, _, reference_lse = (
@@ -765,8 +810,6 @@ def assert_sparse_int8_reference(packed, skv, output, lse, *, row_indices=None):
                 )
             )
             assert_sparse_int8_close(output[part], lse[part], reference, reference_lse)
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = old_tf32
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
@@ -945,49 +988,12 @@ requires_int8_mla = pytest.mark.skipif(
 )
 
 
-@contextmanager
-def disable_tf32():
-    previous = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
-    try:
-        yield
-    finally:
-        torch.backends.cuda.matmul.allow_tf32 = previous
-
-
 def prepare_sparse_int8(*args, **kwargs):
     from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd_w8a8 import (
         prepare_flash_mla_sparse_fwd_w8a8,
     )
 
     return prepare_flash_mla_sparse_fwd_w8a8(*args, **kwargs)
-
-
-def pack_metax_fixture(
-    q, kv, indices, sm_scale, value_dim, attn_sink=None, topk_length=None
-):
-    if value_dim != 512 or kv.shape[1] != 1:
-        raise ValueError("sparse W8A8 MLA requires value_dim=512 and one KV head")
-    tokens, _, dims = kv.shape
-    pages = math.ceil(tokens / 64)
-    cache = kv[:, 0]
-    if tokens % 64:
-        cache = torch.nn.functional.pad(cache, (0, 0, 0, pages * 64 - tokens))
-    q_nope, q_rope, q_scale, native_q = quantize_w8a8(q)
-    k_nope, k_rope, k_scale, native_kv = quantize_w8a8(cache)
-    packed = (
-        q_nope[:, None],
-        q_rope[:, None],
-        k_nope.view(pages, 64, 512),
-        k_rope.view(pages, 64, dims - 512),
-        q_scale[:, None],
-        k_scale.view(pages, 64, 1),
-        torch.where((indices >= 0) & (indices < tokens), indices, -1),
-        sm_scale,
-        attn_sink,
-        topk_length,
-    )
-    return packed, native_q, None if native_kv is None else native_kv[:, None]
 
 
 def check_sparse_int8(packed, *outputs):
@@ -1004,15 +1010,6 @@ def check_sparse_int8(packed, *outputs):
         )
     for out, lse in outputs:
         assert_accuracy((out[rows], lse[rows]), expected)
-
-
-def quantize_w8a8(x: torch.Tensor):
-    scale = x[..., :512].float().abs().amax(-1, keepdim=True) / 127.0
-    scale = torch.where(scale > 0, torch.exp2(torch.ceil(torch.log2(scale))), 1.0)
-    nope = (x[..., :512].float() / scale).round().to(torch.int8)
-    rope = (x[..., 512:].float() / scale).to(torch.bfloat16)
-    native = (torch.cat((nope.float(), rope.float()), -1) * scale).to(torch.bfloat16)
-    return nope, rope, scale, native
 
 
 def make_int8_inputs(
@@ -1073,11 +1070,7 @@ def reference(inputs, *, attn_sink=None, topk_length=None, softmax_scale=None):
 
 
 def assert_accuracy(actual, expected):
-    output, lse = actual
-    ref_output, ref_lse = expected
-    output, lse = to_cpu(output, ref_output), to_cpu(lse, ref_lse)
-    gems_assert_close(output, ref_output, output.dtype, atol=2e-3)
-    gems_assert_close(lse, ref_lse, torch.float32, atol=2e-4)
+    assert_sparse_int8_close(*actual, *expected)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8

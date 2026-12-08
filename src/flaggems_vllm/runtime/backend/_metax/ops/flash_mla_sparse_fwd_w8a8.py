@@ -16,7 +16,6 @@ import functools
 import hashlib
 import math
 import os
-import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -31,7 +30,23 @@ from triton.runtime.cache import get_cache_manager
 
 from flaggems_vllm.ops.flash_mla import _get_num_sms
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
+    BaseFlashMLAInt8Handle,
+    ExternBitcodeKernel,
+    compile_stage_bitcode,
+    compiler_info,
+    device_index_of,
+    is_supported_metax_device,
+    launch_batch_order,
+    merge_int8_partials,
+    merge_int8_probabilities,
+    merge_int8_values,
+    scale_log2_hex,
+)
 from flaggems_vllm.utils import libentry
+
+_SOURCE = Path(__file__).with_suffix(".cu")
+_OP_NAME = "flash_mla_sparse_fwd_w8a8"
 
 MAX_SPARSE_SPLITS = 24
 LARGE_BATCH_ROWS = 256
@@ -65,73 +80,7 @@ class SparseMLATensors:
         )
 
 
-@functools.lru_cache(maxsize=None)
-def is_supported_metax_device(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index) == (8, 0)
-
-
-def device_index_of(tensor: torch.Tensor) -> int:
-    index = tensor.device.index
-    return torch.cuda.current_device() if index is None else index
-
-
-@libentry()
-@triton.jit
-def merge_int8_partials(
-    Partial,
-    Stats,
-    Output,
-    LSE,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    SQ: tl.constexpr,
-    SPLITS: tl.constexpr,
-    NORMALIZED: tl.constexpr = False,
-):
-    batch = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
-    splits = tl.arange(0, triton.next_power_of_2(SPLITS))
-    splits_i64 = splits.to(tl.int64)
-    dims = tl.arange(0, 512)
-    merged_heads = H * SQ
-    maxima = tl.load(
-        Stats + (splits_i64 * 2 * B + batch) * merged_heads + head,
-        splits < SPLITS,
-        -float("inf"),
-    )
-    maximum = tl.max(maxima, 0)
-    safe_maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
-    weights = tl.exp2(maxima - safe_maximum)
-    sums = tl.load(
-        Stats + ((splits_i64 * 2 + 1) * B + batch) * merged_heads + head,
-        splits < SPLITS,
-        0,
-    )
-    denominator = tl.sum(sums * weights, 0)
-    values = tl.load(
-        Partial
-        + ((splits_i64[:, None] * B + batch) * merged_heads + head) * 512
-        + dims[None, :],
-        splits[:, None] < SPLITS,
-        0,
-    )
-    if NORMALIZED:
-        weights = sums * weights / tl.where(denominator > 0, denominator, 1.0)
-        output = tl.sum(values * weights[:, None], 0)
-    else:
-        output = tl.sum(values * weights[:, None], 0) / tl.where(
-            denominator > 0, denominator, 1.0
-        )
-    tl.store(Output + (batch * merged_heads + head) * 512 + dims, output)
-    logsum = tl.where(
-        denominator > 0,
-        maximum * 0.6931471805599453 + tl.log(denominator),
-        float("inf"),
-    )
-    tl.store(LSE + (batch * H + head % H) * SQ + head // H, logsum)
-
-
-class FlashMLAInt8PreparedHandle:
+class FlashMLAInt8PreparedHandle(BaseFlashMLAInt8Handle):
     """Reuse workspace for decode; calls must be serialized on one stream."""
 
     def __init__(
@@ -150,60 +99,16 @@ class FlashMLAInt8PreparedHandle:
         self.cache_tokens = (
             tensors.kv_nope.shape[0] * 64 if cache_tokens is None else cache_tokens
         )
-        query = tensors.query_nope
-        rope = tensors.query_rope
-        self.batch, self.queries, self.heads, _ = query.shape
-        self.head_tile = 16
-        self.splits = splits
-        self.scale = scale
-        self.num_warps = 4
-        self.kernel_arguments = {}
-        self.batch_order = None
-        self.batch_order_kernel = None
-        self.grid = (
-            triton.cdiv(self.queries * self.heads, self.head_tile),
-            self.batch,
-            self.splits,
+        super().__init__(
+            tensors.query_nope,
+            torch.float32 if fp32_output else tensors.query_rope.dtype,
+            splits,
+            scale,
+            allocate_split_workspace=allocate_split_workspace,
         )
-        self.normalized_partials = False
-        self.output = torch.empty(
-            (self.batch, self.queries, self.heads, 512),
-            dtype=torch.float32 if fp32_output else rope.dtype,
-            device=query.device,
-        )
-        self.lse = torch.empty(
-            (self.batch, self.heads, self.queries),
-            dtype=torch.float32,
-            device=query.device,
-        )
-        if allocate_split_workspace:
-            workspace_splits = splits if splits > 1 else 0
-            self.partial = torch.empty(
-                (workspace_splits, self.batch, self.queries * self.heads, 512),
-                dtype=torch.float32,
-                device=query.device,
-            )
-            self.stats = torch.empty(
-                (workspace_splits, 2, self.batch, self.queries * self.heads),
-                dtype=torch.float32,
-                device=query.device,
-            )
-        else:
-            self.partial = None
-            self.stats = None
 
     def prepare_batch_order(self):
-        if self.batch_order is not None:
-            lengths = self.tensors.lengths
-            self.batch_order_kernel[(1,)](
-                lengths,
-                self.batch_order,
-                lengths.stride(0),
-                self.batch,
-                triton.next_power_of_2(self.batch),
-                num_warps=4,
-                num_stages=1,
-            )
+        launch_batch_order(self.tensors.lengths, self.batch_order, self.batch)
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.batch == 0 or self.heads == 0:
@@ -240,196 +145,7 @@ class FlashMLAInt8PreparedHandle:
         return self.output, self.lse
 
 
-@libentry()
-@triton.jit
-def merge_int8_probabilities(
-    Stats,
-    Metadata,
-    PS,
-    LSE,
-    Lengths,
-    SplitFlag,
-    LS: tl.constexpr,
-    B: tl.constexpr,
-    LENGTH_BLOCK: tl.constexpr,
-    H: tl.constexpr,
-    SQ: tl.constexpr,
-    ROWS: tl.constexpr,
-    SPLITS: tl.constexpr,
-    ADAPTIVE: tl.constexpr,
-    SORT_BATCHES: tl.constexpr = False,
-):
-    rows = tl.program_id(0) * 32 + tl.arange(0, 32)
-    positions = tl.arange(0, SPLITS * 4)
-    row_batches = rows // (H * SQ)
-    row_heads = rows % (H * SQ)
-    offsets = (
-        (row_batches[:, None].to(tl.int64) * SPLITS * 3 + (positions[None, :] // 4) * 3)
-        * 4
-        + positions[None, :] % 4
-    ) * H * SQ + row_heads[:, None]
-    maxima = tl.load(Stats + offsets, rows[:, None] < ROWS, -float("inf"))
-    weighted_maxima = tl.load(Stats + offsets + 4 * H * SQ, rows[:, None] < ROWS, 0.0)
-    local_denominators = tl.load(
-        Stats + offsets + 8 * H * SQ, rows[:, None] < ROWS, 0.0
-    )
-    maximum = tl.max(maxima, 1)
-    safe = tl.where(maximum == -float("inf"), 0.0, maximum)
-    weights = tl.exp2(maxima - safe[:, None])
-    denominator = tl.sum(local_denominators * weights, 1)
-    scale = tl.maximum(tl.max(weighted_maxima * weights, 1), 1.0e-30)
-    output_scale = scale / tl.where(denominator > 0, denominator, 1.0)
-    logsum = tl.where(
-        denominator > 0,
-        maximum * 0.6931471805599453 + tl.log(denominator),
-        float("inf"),
-    )
-    tl.store(
-        LSE + (row_batches * H + row_heads % H) * SQ + row_heads // H,
-        logsum,
-        rows < ROWS,
-    )
-    tl.store(Metadata + rows * 2, safe, rows < ROWS)
-    tl.store(Metadata + rows * 2 + 1, 1.0 / scale, rows < ROWS)
-    tl.store(PS + rows, output_scale, rows < ROWS)
-    if tl.program_id(0) == 0:
-        if ADAPTIVE or SORT_BATCHES:
-            maximum_length = tl.full((), -2147483648, tl.int32)
-            minimum_length = tl.full((), 2147483647, tl.int32)
-            for base in range(0, B, LENGTH_BLOCK):
-                batches = base + tl.arange(0, LENGTH_BLOCK)
-                valid = batches < B
-                lengths = tl.load(Lengths + batches * LS, valid, 0)
-                maximum_length = tl.maximum(
-                    maximum_length, tl.max(tl.where(valid, lengths, -2147483648), 0)
-                )
-                minimum_length = tl.minimum(
-                    minimum_length, tl.min(tl.where(valid, lengths, 2147483647), 0)
-                )
-        if ADAPTIVE:
-            tl.store(SplitFlag, maximum_length != minimum_length)
-        else:
-            tl.store(SplitFlag, 0)
-        if SORT_BATCHES:
-            tl.static_assert(B <= LENGTH_BLOCK)
-            batches = tl.arange(0, LENGTH_BLOCK)
-            lengths = tl.load(Lengths + batches * LS, batches < B, 0)
-            if maximum_length != minimum_length:
-                keys = tl.where(batches < B, lengths * LENGTH_BLOCK + batches, -1)
-                ordered = tl.sort(keys, descending=True) % LENGTH_BLOCK
-            else:
-                ordered = batches
-            tl.store(SplitFlag + 1 + batches, ordered, batches < B)
-
-
-@libentry()
-@triton.jit
-def merge_int8_values(
-    Partial,
-    Scale,
-    Output,
-    SplitFlag,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    SQ: tl.constexpr,
-    SPLITS: tl.constexpr,
-    UNIFORM_SPLITS: tl.constexpr,
-):
-    is_variable = tl.load(SplitFlag) != 0
-    if UNIFORM_SPLITS > 1 or is_variable:
-        batch = tl.program_id(0)
-        heads = tl.program_id(1) * 4 + tl.arange(0, 4)
-        dims = tl.arange(0, 512)
-        offsets = (batch.to(tl.int64) * H * SQ + heads[:, None]) * 512 + dims[None, :]
-        split_count = tl.where(is_variable, SPLITS, UNIFORM_SPLITS)
-        accumulator = tl.zeros((4, 512), tl.float32)
-        # Native PV leaves inactive partition buffers unwritten.
-        for split in tl.static_range(SPLITS):
-            values = tl.load(
-                Partial + split * B * H * SQ * 512 + offsets,
-                (heads[:, None] < H * SQ) & (split < split_count),
-                0.0,
-            )
-            accumulator += values
-        scale = tl.load(Scale + batch * H * SQ + heads, heads < H * SQ, 0.0)
-        tl.store(
-            Output + offsets, accumulator * scale[:, None], heads[:, None] < H * SQ
-        )
-
-
-@libentry()
-@triton.jit
-def sort_batches_by_length(
-    Lengths, Order, LS: tl.constexpr, B: tl.constexpr, BLOCK: tl.constexpr
-):
-    batches = tl.arange(0, BLOCK)
-    lengths = tl.load(Lengths + batches * LS, batches < B, 0)
-    maximum = tl.max(lengths, 0)
-    minimum = tl.min(tl.where(batches < B, lengths, 2147483647), 0)
-    if maximum != minimum:
-        keys = tl.where(batches < B, lengths * BLOCK + batches, -1)
-        ordered = tl.sort(keys, descending=True) % BLOCK
-    else:
-        ordered = batches
-    tl.store(Order + batches, ordered, batches < B)
-
-
-@functools.lru_cache(maxsize=1)
-def compiler_info():
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "warm up flash_mla_sparse_fwd_w8a8 before CUDA graph capture"
-        )
-    path = Path(os.environ.get("MACA_PATH", "/opt/maca")) / "mxgpu_llvm/bin/mxcc"
-    return path.resolve(), subprocess.check_output(
-        [str(path), "--version"], stderr=subprocess.STDOUT
-    )
-
-
-@functools.lru_cache(maxsize=128)
-def compile_stage_bitcode(stage, tile, spec):
-    """Build one CTA-wide device function; cached results are safe during graph capture."""
-    compiler, version = compiler_info()
-    source = Path(__file__).with_suffix(".cu")
-    flags = [
-        "-x",
-        "maca",
-        "--offload-arch=xcore1000",
-        "-maca-device-only",
-        "-fgpu-rdc",
-        "-emit-llvm",
-        "-c",
-        "-O3",
-        f"-DFMLA_STAGE_{stage.upper()}",
-    ]
-    if stage == "small":
-        flags.append(f"-DHEADS={tile}")
-    elif stage == "values":
-        flags.append(f"-DVDIM={tile}")
-    flags.extend(f"-DFMLA_{key}={value}" for key, value in spec)
-    key = hashlib.sha256(
-        source.read_bytes() + version + str(compiler).encode() + repr(flags).encode()
-    ).hexdigest()
-    cache = get_cache_manager(key)
-    filename = f"mla_int8_{stage}.bc"
-    cached = cache.get_file(filename)
-    if cached is not None:
-        return cached
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "warm up flash_mla_sparse_fwd_w8a8 before CUDA graph capture"
-        )
-    # A unique temporary directory also permits concurrent handle preparation.
-    with tempfile.TemporaryDirectory(prefix="flaggems-mla-int8-") as temporary:
-        output = Path(temporary) / filename
-        subprocess.run(
-            [str(compiler), *flags, str(source), "-o", str(output)], check=True
-        )
-        return cache.put(output.read_bytes(), filename)
-
-
 def build_scale_spec(handle):
-    value = struct.unpack("f", struct.pack("f", handle.scale * 1.4426950408889634))[0]
     index_spec = ()
     if handle.uses_raw_indices:
         index_spec += (
@@ -442,7 +158,7 @@ def build_scale_spec(handle):
         ("SQ", handle.queries),
         ("CAP", handle.tensors.page_table.shape[1] * 64),
         ("BF16", int(handle.tensors.query_rope.dtype == torch.bfloat16)),
-        ("SCALE", value.hex() + "f"),
+        ("SCALE", scale_log2_hex(handle.scale)),
     )
 
 
@@ -689,7 +405,7 @@ def bsm_offset_kernel():
     return BsmOffsetKernel(small_native.fn)
 
 
-class SmallKernel:
+class SmallKernel(ExternBitcodeKernel):
     def __init__(self, heads, handle):
         # Batch size only strides the split workspace when a merge is needed.
         batch_stride = handle.batch if handle.splits > 1 else 1
@@ -703,7 +419,7 @@ class SmallKernel:
             spec += (("FP32_OUTPUT", 1),)
         pages = handle.tensors.page_table.shape[1]
         # With one remainder page, only the last partition is longer.
-        self.reverse_splits = (
+        reverse_splits = (
             handle.uses_raw_indices
             and handle.tensors.query_rope.shape[-1] == 0
             and handle.batch <= 32
@@ -711,7 +427,7 @@ class SmallKernel:
             and 1 < handle.splits <= 6
             and pages % handle.splits == 1
         )
-        self.fn = (
+        fn = (
             bsm_offset_kernel()
             if heads == 32
             and handle.uses_raw_indices
@@ -723,47 +439,36 @@ class SmallKernel:
             else small_native
         )
         if (
-            self.fn is not small_native
+            fn is not small_native
             and "SelectedScales" in handle.kernel_arguments
             and handle.splits == 1
             and 3072 <= handle.batch <= 7168
             and 4096 <= pages * 64 <= 16384
         ):
             spec += (("PAGE_UNROLL", 3),)
-        self.bitcode = compile_stage_bitcode("small", heads, spec)
-
-    def __getitem__(self, grid):
-        def launch(*args, **kwargs):
-            kwargs.update(
-                num_warps=4,
-                num_stages=2,
-                scenario="mla",
-                extern_libs={"mla_int8_small": self.bitcode},
-            )
-            return self.fn[grid](*args, REVERSE_SPLITS=self.reverse_splits, **kwargs)
-
-        return launch
+        super().__init__(
+            fn,
+            "mla_int8_small",
+            compile_stage_bitcode(_SOURCE, "small", heads, spec, _OP_NAME),
+            num_warps=4,
+            num_stages=2,
+            fixed_kwargs={"REVERSE_SPLITS": reverse_splits},
+        )
 
 
-class ScoresKernel:
+class ScoresKernel(ExternBitcodeKernel):
     def __init__(self, handle):
         spec = build_scale_spec(handle) + (("SPLITS", handle.score_splits),)
-        self.bitcode = compile_stage_bitcode("scores", 64, spec)
-
-    def __getitem__(self, grid):
-        def launch(*args, **kwargs):
-            kwargs.update(
-                num_warps=4,
-                num_stages=1,
-                scenario="mla",
-                extern_libs={"mla_int8_scores": self.bitcode},
-            )
-            return scores_native[grid](*args, **kwargs)
-
-        return launch
+        super().__init__(
+            scores_native,
+            "mla_int8_scores",
+            compile_stage_bitcode(_SOURCE, "scores", 64, spec, _OP_NAME),
+            num_warps=4,
+            num_stages=1,
+        )
 
 
-class ValuesKernel:
+class ValuesKernel(ExternBitcodeKernel):
     def __init__(self, dims, handle):
         self.dims = dims
         spec = (
@@ -783,21 +488,16 @@ class ValuesKernel:
                 ("SPARSE_RAW", 1),
                 ("CACHE_TOKENS", handle.cache_tokens),
             )
-        self.bitcode = compile_stage_bitcode("values", dims, spec)
+        super().__init__(
+            values_native_fragments,
+            "mla_int8_pv",
+            compile_stage_bitcode(_SOURCE, "values", dims, spec, _OP_NAME),
+            num_warps=dims // 64,
+            num_stages=1,
+        )
 
-    def __getitem__(self, grid):
-        def launch(*args, **kwargs):
-            kwargs.update(
-                num_warps=self.dims // 64,
-                num_stages=1,
-                scenario="mla",
-                extern_libs={"mla_int8_pv": self.bitcode},
-            )
-            return values_native_fragments[(512 // self.dims, *grid[1:])](
-                *args, **kwargs
-            )
-
-        return launch
+    def _transform_grid(self, grid):
+        return (512 // self.dims, *grid[1:])
 
 
 class NativeSmallHandle(FlashMLAInt8PreparedHandle):
@@ -834,7 +534,6 @@ class NativeSmallHandle(FlashMLAInt8PreparedHandle):
             self.batch_order = torch.empty(
                 (self.batch,), dtype=torch.int32, device=tensors.query_nope.device
             )
-            self.batch_order_kernel = sort_batches_by_length
         self.kernel_arguments = {"BatchOrder": self.batch_order}
         self.grid = (1, self.batch, self.splits)
         self.kernel = SmallKernel(self.head_tile, self)
@@ -882,7 +581,6 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
             self.batch_order = torch.empty(
                 (self.batch,), dtype=torch.int32, device=device
             )
-            self.batch_order_kernel = sort_batches_by_length
         self.scores = torch.empty(
             (self.batch, self.capacity // 64, merged, 64),
             dtype=torch.uint16,
@@ -945,6 +643,7 @@ class NativeCachedHandle(FlashMLAInt8PreparedHandle):
                 self.score_splits,
                 self.adaptive,
                 SORT_BATCHES=self.sort_batches,
+                BatchOrder=self.batch_order,
                 num_warps=4,
                 num_stages=1,
             )

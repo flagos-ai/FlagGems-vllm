@@ -43,7 +43,10 @@ import torch
 import triton
 
 from flaggems_vllm.ops.flash_mla import _get_num_sms
-from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import validate_dense_outputs
+from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
+    validate_dense_int8_inputs,
+    validate_dense_outputs,
+)
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_dense_int8_kernels import (
     HAS_TLE,
@@ -59,7 +62,6 @@ from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_dense_int8_kernels impor
     native_int8_mla_pv_wide,
     small_head_int8_mla_pv,
 )
-from flaggems_vllm.utils.shape_utils import can_use_int32_index
 
 logger = logging.getLogger(__name__)
 
@@ -749,51 +751,7 @@ def prepare_flash_mla_with_kvcache_w8a8(
     """
     if not HAS_TLE:
         raise NotImplementedError(f"INT8 MLA requires Hygon TLE: {TLE_DISABLED_REASON}")
-    if q_nope.ndim != 4 or q_nope.shape[1] not in (1, 2) or q_nope.shape[-1] != 512:
-        raise NotImplementedError("requires Q [batch, 1 or 2, heads, 512]")
-    if q_nope.device.type != "cuda":
-        raise ValueError("requires Hygon device tensors")
-    batch, queries, heads, _ = q_nope.shape
-    if not (heads in (16, 32) or heads % 64 == 0):
-        raise NotImplementedError("requires 16, 32 or a multiple of 64 query heads")
-    if (
-        k_lora.ndim not in (3, 4)
-        or k_lora.shape[1] != 64
-        or k_lora.shape[-1] != 512
-        or (k_lora.ndim == 4 and k_lora.shape[2] != 1)
-        or head_dim_v != 512
-    ):
-        raise NotImplementedError("requires KV [pages, 64, 512] and head_dim_v=512")
-    expected_shapes = (
-        (batch, queries, heads, 64),
-        (*k_lora.shape[:-1], 64),
-        (batch, queries, heads, 1),
-        (*k_lora.shape[:-1], 1),
-        (batch,),
-    )
-    for tensor, shape in zip(
-        (q_rope, k_rope, q_scale, k_scale, cache_seqlens), expected_shapes
-    ):
-        if tensor.shape != shape:
-            raise ValueError(f"expected shape {shape}, got {tuple(tensor.shape)}")
-    if (
-        block_table.ndim != 2
-        or block_table.shape[0] != batch
-        or block_table.shape[1] == 0
-    ):
-        raise ValueError("block_table must have shape [batch, positive page capacity]")
-    if q_nope.dtype != torch.int8 or k_lora.dtype != torch.int8:
-        raise TypeError("Q and KV content must be INT8")
-    if (
-        q_rope.dtype not in (torch.float16, torch.bfloat16)
-        or k_rope.dtype != q_rope.dtype
-    ):
-        raise TypeError("RoPE tensors must have the same FP16 or BF16 dtype")
-    if q_scale.dtype != torch.float32 or k_scale.dtype != torch.float32:
-        raise TypeError("scales must be FP32")
-    if block_table.dtype != torch.int32 or cache_seqlens.dtype != torch.int32:
-        raise TypeError("block_table and cache_seqlens must be INT32")
-    tensors = (
+    batch, queries, heads, tensors, scale = validate_dense_int8_inputs(
         q_nope,
         q_rope,
         k_lora,
@@ -802,28 +760,12 @@ def prepare_flash_mla_with_kvcache_w8a8(
         k_scale,
         block_table,
         cache_seqlens,
+        head_dim_v,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        device_label="Hygon",
+        require_aligned_heads=True,
     )
-    for tensor in tensors:
-        if tensor.device != q_nope.device or (
-            tensor.numel() != 0 and tensor.stride(-1) != 1
-        ):
-            raise ValueError(
-                "all tensors must share a device and contiguous last dimension"
-            )
-    if not all(
-        can_use_int32_index(tensor)
-        for tensor in (q_nope, q_rope, q_scale, block_table, cache_seqlens)
-    ):
-        raise NotImplementedError("query and metadata offsets must fit signed INT32")
-    if not isinstance(causal, bool):
-        raise TypeError("causal must be a bool")
-    if softmax_scale is not None and (
-        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
-    ):
-        raise TypeError("softmax_scale must be a Python number")
-    scale = 576**-0.5 if softmax_scale is None else float(softmax_scale)
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError("softmax_scale must be finite and positive")
     num_splits = _as_split_count(num_splits)
     estimated_pages = block_table.shape[1]
     uniform_hint = False

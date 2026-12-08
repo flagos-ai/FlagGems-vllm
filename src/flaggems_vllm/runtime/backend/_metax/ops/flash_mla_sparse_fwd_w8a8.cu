@@ -1,52 +1,12 @@
 // Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
-#include <maca.h>
-#include <math.h>
+#include "flash_mla_int8_common.cuh"
 
 #ifndef FMLA_NO_ROPE
 #define FMLA_NO_ROPE 0
 #endif
 
-typedef unsigned uint2_ __attribute__((ext_vector_type(2)));
-typedef unsigned uint4_ __attribute__((ext_vector_type(4)));
-typedef int int4_ __attribute__((ext_vector_type(4)));
-typedef float float2_ __attribute__((ext_vector_type(2)));
-typedef float float4_ __attribute__((ext_vector_type(4)));
-#define GLOBAL __attribute__((address_space(1)))
-#define SHARED __attribute__((address_space(3)))
 namespace {
-template <class T>
-__device__ __forceinline__ const GLOBAL T *input(long long p) {
-  return (const GLOBAL T *)(__UINTPTR_TYPE__)p;
-}
-template <class T> __device__ __forceinline__ GLOBAL T *output(long long p) {
-  return (GLOBAL T *)(__UINTPTR_TYPE__)p;
-}
-__device__ __forceinline__ int uniform(int x) {
-  return __builtin_mxc_readfirstlane(x);
-}
-__device__ __forceinline__ long long uniform(long long x) {
-  return (
-      long long)((unsigned long long)(unsigned)uniform((int)x) |
-                 ((unsigned long long)(unsigned)uniform((int)(x >> 32)) << 32));
-}
-__device__ __forceinline__ void sync() {
-  __builtin_mxc_arrive_bsmcnt(0);
-  __builtin_mxc_barrier_ex(2);
-}
-__device__ __forceinline__ unsigned perm(unsigned hi, unsigned lo,
-                                         unsigned selector) {
-  return __builtin_mxc_byte_perm(hi, lo, selector);
-}
-__device__ __forceinline__ int4_ mma(unsigned a, unsigned b, int4_ c) {
-  return __builtin_mxc_mma_16x16x16i8((int)a, (int)b, c);
-}
-__device__ __forceinline__ float4_ rope_mma(uint2_ a, uint2_ b, float4_ c,
-                                            int bf16) {
-  if (bf16)
-    return __builtin_mxc_mma_16x16x16bf16(a, b, c);
-  return __builtin_mxc_mma_16x16x16f16(a, b, c);
-}
 // Sparse tables contain compact physical token IDs rather than page IDs.
 __device__ __forceinline__ long long cache_token(long long table, int batch,
                                                  long long page, int token) {
@@ -66,20 +26,10 @@ __device__ __forceinline__ bool cache_valid(long long table, int batch,
   return true;
 #endif
 }
-__device__ __forceinline__ unsigned pack_bf16(float a, float b) {
-  auto pair = __builtin_mxc_cvt_pk_f32tobf16((float2_){a, b});
-  return *(unsigned *)&pair;
-}
 } // namespace
-
-extern "C" __device__ __attribute__((const)) float
-reciprocal(float) __asm("llvm.mxc.rcp.f32");
 
 #if defined(FMLA_STAGE_SMALL)
 
-#ifndef HEADS
-#define HEADS 16
-#endif
 #if HEADS == 16 && !FMLA_NO_ROPE
 #define FMLA_SEPARATE_ROPE_STATS 1
 #else
@@ -90,24 +40,12 @@ reciprocal(float) __asm("llvm.mxc.rcp.f32");
 #else
 #define FMLA_PIPELINE_ROPE 0
 #endif
-namespace {
 #if defined(FMLA_SPARSE_RAW) && defined(FMLA_SCALE_TABLE) && HEADS == 32 && \
     FMLA_SPLITS == 1 && (FMLA_NO_ROPE || FMLA_CAP == 2048)
 #define FMLA_EARLY_SCALE 1
 #else
 #define FMLA_EARLY_SCALE 0
 #endif
-
-constexpr int NW = 64 / HEADS, NR = 4 / NW, QV = 8 / NW;
-
-__device__ __forceinline__ int koff(int token, int dim) {
-  return token * 128 + (dim ^ (((token >> 1) & 7) * 16));
-}
-__device__ __forceinline__ int roff(int token, int dim) {
-  return token * 64 + (dim ^ (((token >> 1) & 3) * 16));
-}
-
-} // namespace
 
 #if defined(FMLA_SPARSE_RAW) && defined(FMLA_SCALE_TABLE) && HEADS == 32 && \
     (FMLA_NO_ROPE || FMLA_CAP == 2048) && FMLA_SPLITS == 1 && FMLA_CAP > 128
@@ -169,20 +107,7 @@ compute_sparse_tile(long long qp, long long qrp, long long kp, long long krp,
 #if HEADS == 32
   unsigned query[32];
   uint2_ query_rope[4];
-#pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    const uint4_ words = *input<uint4_>(qp + qrow * 512 + k * 64 + group * 16);
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-      query[4 * k + j] = words[j];
-  }
-#pragma unroll
-  for (int k = 0; k < (FMLA_NO_ROPE ? 0 : 2); ++k) {
-    const uint4_ words =
-        *input<uint4_>(qrp + (qrow * 64 + group * 16 + k * 8) * 2);
-    query_rope[2 * k] = (uint2_){words[0], words[1]};
-    query_rope[2 * k + 1] = (uint2_){words[2], words[3]};
-  }
+  load_query_fragments<!FMLA_NO_ROPE>(qp, qrp, qrow, group, query, query_rope);
 
 #define QNOPE(chunk, k)                                                        \
   ((uint4_){query[(chunk) * 8 + (k) * 4], query[(chunk) * 8 + (k) * 4 + 1],    \
@@ -266,19 +191,7 @@ compute_sparse_tile(long long qp, long long qrp, long long kp, long long krp,
     const unsigned b = *(const unsigned *)(base + even + 128);
     const unsigned c = *(const unsigned *)(base + odd);
     const unsigned d = *(const unsigned *)(base + odd + 128);
-    if (QV == 2) {
-      const unsigned selector = 0x05040100 + (col & 2) * 0x01010101;
-      const unsigned u = perm(b, a, selector), v = perm(d, c, selector);
-      words[0] = perm(v, u, 0x06040200);
-      words[1] = perm(v, u, 0x07050301);
-    } else {
-      const unsigned u = perm(b, a, 0x05040100), v = perm(d, c, 0x05040100);
-      const unsigned w = perm(b, a, 0x07060302), z = perm(d, c, 0x07060302);
-      words[0] = perm(v, u, 0x06040200);
-      words[1] = perm(v, u, 0x07050301);
-      words[2] = perm(z, w, 0x06040200);
-      words[3] = perm(z, w, 0x07050301);
-    }
+    permute_v_fragment(a, b, c, d, col, words);
   };
   float4_ acc[QV * 4];
 #pragma unroll
@@ -754,63 +667,14 @@ compute_sparse_tile(long long qp, long long qrp, long long kp, long long krp,
     if (!DirectExp) acc[i] *= final_scale;
 #endif
 #undef FMLA_DEFER_NORMALIZATION
-  const long long outrow = ((long long)batch * allheads + head) * 512;
-#pragma unroll
-  for (int chunk = 0; chunk < 4; ++chunk) {
-    const int dim = chunk * 128 + wn * (128 / NW) + group * (4 * QV);
 #ifdef FMLA_FP32_OUTPUT
-    if (splits == 1) {
-#pragma unroll
-      for (int i = 0; i < 4 * QV; ++i)
-        output<float>(op)[outrow + dim + i] = acc[chunk * QV + i % QV][i / QV];
+  constexpr bool fp32_output = true;
 #else
-    if (splits == 1 && bf16) {
-#pragma unroll
-      for (int v = 0; v < QV / 2; ++v) {
-        uint4_ packed;
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          const int i = v * 8 + w * 2;
-          packed[w] = pack_bf16(acc[chunk * QV + i % QV][i / QV],
-                                acc[chunk * QV + (i + 1) % QV][(i + 1) / QV]);
-        }
-        *output<uint4_>(op + (outrow + dim + v * 8) * 2) = packed;
-      }
-    } else if (splits == 1) {
-#pragma unroll
-      for (int i = 0; i < 4 * QV; ++i)
-        output<_Float16>(op)[outrow + dim + i] =
-            (_Float16)acc[chunk * QV + i % QV][i / QV];
+  constexpr bool fp32_output = false;
 #endif
-    } else {
-#pragma unroll
-      for (int v = 0; v < QV; ++v) {
-        float4_ packed;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          const int i = v * 4 + j;
-          packed[j] = acc[chunk * QV + i % QV][i / QV];
-        }
-        const long long index =
-            (long long)split * batches * allheads * 512 + outrow + dim + v * 4;
-        *output<float4_>(pp + index * 4) = packed;
-      }
-    }
-  }
-  if (group == 0 && wn == 0) {
-    const long long r = (long long)batch * allheads + head;
-    if (splits == 1)
-      output<float>(
-          lsep)[((long long)batch * hq + head % hq) * sq + head / hq] =
-          denominator > 0.f ? maximum * 0.6931471805599453f + logf(denominator)
-                            : INFINITY;
-    else {
-      output<float>(sp)[(long long)(split * 2) * batches * allheads + r] =
-          maximum;
-      output<float>(sp)[(long long)(split * 2 + 1) * batches * allheads + r] =
-          denominator;
-    }
-  }
+  store_small_output<fp32_output>(acc, op, pp, lsep, sp, batch, head, allheads,
+                                  hq, sq, batches, splits, split, bf16, wn,
+                                  group, maximum, denominator);
   return true;
 }
 
@@ -836,22 +700,6 @@ mla_int8_small(long long qp, long long qrp, long long kp, long long krp,
 
 #elif defined(FMLA_STAGE_SCORES)
 
-namespace {
-__device__ __forceinline__ float max4(float4_ x) {
-  return fmaxf(fmaxf(x[0], x[1]), fmaxf(x[2], x[3]));
-}
-__device__ __forceinline__ float sum4(float4_ x) {
-  return (x[0] + x[1]) + (x[2] + x[3]);
-}
-
-__device__ __forceinline__ int koff(int token, int dim) {
-  return token * 256 + (dim ^ (((token >> 2) & 7) * 16));
-}
-__device__ __forceinline__ int roff(int token, int dim) {
-  return token * 64 + (dim ^ (((token >> 2) & 3) * 16));
-}
-
-} // namespace
 extern "C" __device__ __attribute__((used, always_inline)) float
 mla_int8_scores(long long qp, long long qrp, long long kp, long long krp,
                 long long qsp, long long ksp, long long tp, long long lp,
@@ -893,20 +741,7 @@ mla_int8_scores(long long qp, long long qrp, long long kp, long long krp,
   // A lane owns one complete 16-token quantization group.
   unsigned query[32];
   uint2_ query_rope[4];
-#pragma unroll
-  for (int k = 0; k < 8; ++k) {
-    const uint4_ words = *input<uint4_>(qp + qrow * 512 + k * 64 + group * 16);
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-      query[4 * k + j] = words[j];
-  }
-#pragma unroll
-  for (int k = 0; k < (FMLA_NO_ROPE ? 0 : 2); ++k) {
-    const uint4_ words =
-        *input<uint4_>(qrp + (qrow * 64 + group * 16 + k * 8) * 2);
-    query_rope[2 * k] = (uint2_){words[0], words[1]};
-    query_rope[2 * k + 1] = (uint2_){words[2], words[3]};
-  }
+  load_query_fragments<!FMLA_NO_ROPE>(qp, qrp, qrow, group, query, query_rope);
   __shared__ unsigned char key[16384];
   __shared__ unsigned short rope[4096];
   float maximum = -INFINITY, denominator = 0.f, pscale = 0.f;
@@ -1010,16 +845,7 @@ mla_int8_scores(long long qp, long long qrp, long long kp, long long krp,
                 inv = reciprocal(local_scale);
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
-      uint4_ packed;
-#pragma unroll
-      for (int w = 0; w < 4; ++w) {
-        const int i = half * 8 + w * 2;
-        const unsigned lo =
-            __float_as_uint(weighted[i % 4][i / 4] * inv + 8388608.f);
-        const unsigned hi = __float_as_uint(
-            weighted[(i + 1) % 4][(i + 1) / 4] * inv + 8388608.f);
-        packed[w] = __builtin_mxc_byte_perm(hi, lo, 0x05040100);
-      }
+      const uint4_ packed = pack_uint16_prob_half(weighted, inv, half);
       const long long dest =
           ((long long)batch * capacity + page_index * 64) * heads + head * 64 +
           group * 16 + half * 8;
@@ -1052,27 +878,8 @@ mla_int8_scores(long long qp, long long qrp, long long kp, long long krp,
 #elif defined(FMLA_STAGE_VALUES)
 
 // Coarse device-function organization follows FlagGems-vllm PR #972.
-#ifndef VDIM
-#define VDIM 512
-#endif
 constexpr int THREADS = VDIM;
 constexpr int PCOPIES = 512 / THREADS;
-
-namespace {
-
-__device__ __forceinline__ int voffset(int token, int dim) {
-  return token * VDIM + (dim ^ (((token >> 4) & 1) * 64));
-}
-__device__ __forceinline__ int poffset(int head, int token) {
-  return head * 64 + (token ^ (((head >> 1) & 3) * 16));
-}
-__device__ __forceinline__ unsigned quantize(unsigned value, float factor) {
-  const float biased = __uint_as_float(value | 0x4b000000u);
-  const float normalized = fmaf(biased, factor, -8388608.f * factor);
-  return __float_as_uint(normalized + 8388736.f);
-}
-
-} // namespace
 
 extern "C" __device__ __attribute__((used, always_inline)) float
 mla_int8_pv(long long kv_ptr, long long table_ptr, long long lengths_ptr,
@@ -1176,16 +983,9 @@ mla_int8_pv(long long kv_ptr, long long table_ptr, long long lengths_ptr,
 #pragma unroll
       for (int i = 0; i < 2; ++i) {
         const unsigned a = data.score[c][2 * i], b = data.score[c][2 * i + 1];
-        const unsigned x0 = quantize(a & 65535u, data.factor[c]),
-                       x1 = quantize(a >> 16, data.factor[c]);
-        const unsigned x2 = quantize(b & 65535u, data.factor[c]),
-                       x3 = quantize(b >> 16, data.factor[c]);
-        const unsigned p01 = perm(x1, x0, 0x05040100),
-                       p23 = perm(x3, x2, 0x05040100);
         const int dest = poffset(h, tokens + i * 4);
-        *(unsigned *)(probability[slot][0] + dest) = perm(p23, p01, 0x07050301);
-        *(unsigned *)(probability[slot][1] + dest) =
-            perm(p23, p01, 0x06040200) ^ 0x80808080u;
+        store_quantized_prob_quad(a, b, data.factor[c], probability[slot][0],
+                                  probability[slot][1], dest);
       }
     }
   };
@@ -1224,12 +1024,7 @@ mla_int8_pv(long long kv_ptr, long long table_ptr, long long lengths_ptr,
       const unsigned b = *(const unsigned *)(values + voffset(token + 1, col));
       const unsigned c = *(const unsigned *)(values + voffset(token + 2, col));
       const unsigned d = *(const unsigned *)(values + voffset(token + 3, col));
-      const unsigned p01 = perm(b, a, 0x05040100), p23 = perm(d, c, 0x05040100);
-      const unsigned q01 = perm(b, a, 0x07060302), q23 = perm(d, c, 0x07060302);
-      fragment[k][0] = perm(p23, p01, 0x06040200);
-      fragment[k][1] = perm(p23, p01, 0x07050301);
-      fragment[k][2] = perm(q23, q01, 0x06040200);
-      fragment[k][3] = perm(q23, q01, 0x07050301);
+      permute_v_fragment(a, b, c, d, col, fragment[k]);
     }
     sync();
     if (has_next) {
