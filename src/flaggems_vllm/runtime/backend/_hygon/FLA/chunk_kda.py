@@ -55,6 +55,13 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
     _prefer_v_first_state,
     _validate_chunk_kda_inputs,
 )
+from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_fwd_with_cumulative_g as _generic_cumulative_g_fwd,
+)
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_with_fused_gate_fwd as _generic_chunk_kda_with_fused_gate_fwd,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
@@ -76,6 +83,9 @@ else:
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -1038,6 +1048,8 @@ def hygon_chunk_kda_fwd_infer(
 #     because it still wins 5-9% there.
 # =============================================================================
 
+_GATE_STEP_BOUND = 5.0
+_CHUNK_GATE_BOUND = 16 * RCP_LN2 * _GATE_STEP_BOUND
 _GENERIC_ENV = "FG_KDA_BACKEND"
 _GENERIC_ALIASES = frozenset({"triton", "triton_fuse", "generic"})
 
@@ -1549,6 +1561,171 @@ def chunk_kda(
         dt_bias=dt_bias,
     )
 
+
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+):
+    """Pre-activated KDA forward on the BW1000, V-first state.
+
+    ``g`` is the per-token gate with the KDA activation already applied (natural
+    log space, ``-5 <= g <= 0``) and ``beta`` is already sigmoid'ed, so this
+    entry never runs the gate pass; ``initial_state``/``ht`` stay V-first
+    ``[N, H, V, K]`` like the FLA-compatible generic form.
+
+    The platform contribution is the gate bound: ``_GATE_STEP_BOUND`` is handed
+    to the shared dispatch as ``span_pt`` so the 16-token factorised intra pass
+    is selected without reading ``g`` back to the host.  With
+    ``FG_KDA_BACKEND=triton`` (or ``FLAGGEMS_CHUNK_KDA_BACKEND=triton``) the call
+    goes to the generic module instead, for an A/B run.
+    """
+    if _forced_generic():
+        return _generic_chunk_kda_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+    return _hygon_triton_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,  # g is already activated: skip the gate pass
+        use_beta_sigmoid_in_kernel=False,  # beta is already sigmoid'ed
+        state_v_first=True,  # FLA keeps its state V-first
+        cu_seqlens=cu_seqlens,
+        chunk_size=16,
+        cumulative_g=False,  # g is per token, so the kernel cumsums it
+        span_pt=_GATE_STEP_BOUND,
+    )
+
+
+def chunk_kda_fwd_with_cumulative_g(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_size: int = 16,
+    safe_gate: bool = False,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    state_v_first: bool = False,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Cumulative-gate KDA forward (vLLM ``_chunk_kda_fwd_with_cumulative_g`` shape).
+
+    ``g`` must already be the chunk-local cumulative gate in log2 space and
+    ``beta`` already activated, so the intra pass exponentiates it directly.
+    The chunk-local span of a 16-token chunk is bounded by
+    ``_CHUNK_GATE_BOUND`` and is passed to the dispatch instead of being read
+    back from ``g``.  ``safe_gate`` is accepted for signature parity: with a
+    cumulative ``g`` the activation already happened, so it changes no result.
+    ``out`` receives the output in place; unlike vLLM we never alias ``v`` when
+    ``out`` is omitted.  Per-segment checkpoints are not materialised, so
+    ``checkpoint_state``/``checkpoint_offsets`` must be None.
+    """
+    # The kernels build no autograd graph, so a caller that wants gradients would
+    # silently get a detached result.  Gate on the inputs rather than on
+    # `torch.is_grad_enabled()`: vLLM calls this under the ambient grad mode of
+    # the surrounding inference step, which is enabled but never differentiated.
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size != 16:
+        raise ValueError(
+            "chunk_kda_fwd_with_cumulative_g requires chunk_size=16, "
+            f"got {chunk_size}"
+        )
+    if _forced_generic():
+        o, final_state = _generic_cumulative_g_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            state_v_first=state_v_first,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+    else:
+        o, final_state = _hygon_triton_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=False,
+            use_beta_sigmoid_in_kernel=False,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            cumulative_g=True,
+            span_pt=_CHUNK_GATE_BOUND,
+        )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
+# ``chunk_kda_with_fused_gate_fwd`` is the one-shot fused-gate entry: gate
+# activation, in-chunk cumsum and forward are folded into one call.  This
+# backend has no fused-gate kernel of its own, so the entry reuses the tree
+# implementation instead of copying it; the real per-backend gains stay on the
+# ``chunk_kda_fwd``/``chunk_kda_fwd_with_cumulative_g`` entries above.
+chunk_kda_with_fused_gate_fwd = _generic_chunk_kda_with_fused_gate_fwd
 
 # The two gate helpers are elementwise launches with no platform tile to pick:
 # the generic kernels already saturate this part, so the platform entry is the

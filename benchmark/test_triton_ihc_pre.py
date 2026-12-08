@@ -9,15 +9,15 @@ from pathlib import Path
 
 import pytest
 import torch
+import triton
 
 import flaggems_vllm as gems
 from baseline import triton_ihc_pre as workload
 from tests.test_triton_ihc_pre import ihc_pre_reference
-from tools.collect_baseline_nvidia import _measure_latency
 
 from .base import Benchmark
 from .conftest import Config, update_result
-from .consts import BenchMode, lookup_base_record_ex
+from .consts import BenchMode, lookup_base_record_ex, lookup_scaling_factor
 
 _FIELDS = ("tokens", "channels", "hidden", "layout")
 _H800_PROTOCOL = "triton-do-bench-no-graph-25ms-warmup-100ms-median"
@@ -92,14 +92,26 @@ def _offline_status(data, key, dtype, detail):
         type(latency) not in (int, float) or not math.isfinite(latency) or latency <= 0
     ):
         reason = "offline NVIDIA record lacks a positive finite latency"
+    elif (data.get("_scaling_factors") or {}).get("reference_chip") != "H800":
+        reason = "missing or incompatible H800 reference chip"
     elif protocol != _H800_PROTOCOL:
         reason = f"offline NVIDIA timing protocol {protocol!r} does not match {_H800_PROTOCOL!r}"
     else:
+        factor = lookup_scaling_factor(
+            data, gems.vendor_name, record.get("bottle_neck_unit"), dtype
+        )
+        if factor is None or not math.isfinite(factor) or factor <= 0:
+            return {
+                "status": "N/A",
+                "reason": "no valid scaling factor for this device and reference",
+            }
         return {
             "status": "MATCH",
             "shape_key": key,
             "latency_ms": latency,
             "timing_protocol": protocol,
+            "reference_chip": data["_scaling_factors"]["reference_chip"],
+            "factor": factor,
         }
     return {"status": "N/A", "reason": reason}
 
@@ -226,7 +238,13 @@ class TritonIhcPreBenchmark(Benchmark):
                     warmup_budget_ms=25,
                     repetition_budget_ms=100,
                 )
-                latency = _measure_latency(workload, op, args, kwargs)
+                # Match the offline reference on the active device.
+                latency = triton.testing.do_bench(
+                    lambda: op(*args, **kwargs),
+                    warmup=25,
+                    rep=100,
+                    return_mode="median",
+                )
             else:
                 latency = super().get_latency(op, *args, **kwargs)
             if not math.isfinite(latency) or latency <= 0:
