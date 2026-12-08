@@ -427,9 +427,10 @@ class FusedMoEINT8Benchmark(base.Benchmark):
             ]
 
     def set_shapes(self, shape_file_path=None):
-        # (num_tokens, num_experts, hidden_size, intermediate_size, topk)
+        # Keep the shape set identical to benchmark/test_fused_moe.py and
+        # benchmark/test_fused_moe_fp8_blockwise.py.
         self.shapes = [
-            # Mixtral-like shapes
+            # Mixtral-like
             (1, 8, 4096, 14336, 2),
             (4, 8, 4096, 14336, 2),
             (16, 8, 4096, 14336, 2),
@@ -437,17 +438,27 @@ class FusedMoEINT8Benchmark(base.Benchmark):
             (128, 8, 4096, 14336, 2),
             (256, 8, 4096, 14336, 2),
             (512, 8, 4096, 14336, 2),
-            # MiniMax per-channel W8A8 shapes (TP=8 shard).
-            (64, 128, 6144, 384, 4),
-            (1024, 128, 6144, 384, 4),
-            (8192, 128, 6144, 384, 4),
-            # DeepSeek-V3-like shapes (TP=8 shard)
+            # DeepSeek-V3-like (TP=8 shard)
             (1, 256, 7168, 2048, 8),
             (4, 256, 7168, 2048, 8),
             (16, 256, 7168, 2048, 8),
             (64, 256, 7168, 2048, 8),
             (128, 256, 7168, 2048, 8),
             (256, 256, 7168, 2048, 8),
+            # Qwen3.6-35B-A3B, real prefill chunks from p1024/p4096/p32768.
+            (1036, 256, 2048, 128, 8),
+            (4435, 256, 2048, 128, 8),
+            (4108, 256, 2048, 128, 8),
+            (13422, 256, 2048, 128, 8),
+            (16384, 256, 2048, 128, 8),
+            (1036, 256, 2048, 512, 8),
+            (4435, 256, 2048, 512, 8),
+            (4108, 256, 2048, 512, 8),
+            (13422, 256, 2048, 512, 8),
+            (16384, 256, 2048, 512, 8),
+            # 285B profiling shapes from #1265: prefill M=8192, decode M=1.
+            (8192, 256, 4096, 4096, 8),
+            (1, 256, 4096, 4096, 8),
         ]
 
     def get_input_iter(self, cur_dtype):
