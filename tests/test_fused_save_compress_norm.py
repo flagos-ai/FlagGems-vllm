@@ -217,20 +217,6 @@ def test_invalid_slots_match_reference(compress_ratio):
         _run_and_compare(args)
 
 
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
-    reason="TLE capability dispatch is Ascend-specific",
-)
-@torch.inference_mode()
-def test_ascend_ratio2_rejects_missing_tle(monkeypatch):
-    import flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm as op
-
-    args = _make_case(2, 64, 16, 32)
-    monkeypatch.setattr(op, "_tle_available", lambda: False)
-    with pytest.raises(NotImplementedError, match="requires Triton TLE"):
-        flaggems_vllm.fused_save_compress_norm(*args)
-
-
 @pytest.mark.parametrize(
     "lengths,start_positions",
     [

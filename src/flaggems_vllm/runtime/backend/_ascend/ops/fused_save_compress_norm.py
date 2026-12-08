@@ -52,7 +52,20 @@ def _tle_available():
     if not hasattr(ascend, "UB"):
         return False
     is_tle_supported = getattr(tle_api, "is_tle_supported", None)
-    return callable(is_tle_supported) and bool(is_tle_supported(_TLE_FEATURES))
+    if callable(is_tle_supported):
+        return bool(is_tle_supported(_TLE_FEATURES))
+
+    # Older FlagTree builds have no registry API. Verify the Ascend backend
+    # and the CommonIR DSA bindings used by the compiler.
+    try:
+        from triton._C.libtriton import tle as tle_ir
+        from triton._flagtree_backend import FLAGTREE_BACKEND
+    except (ImportError, RuntimeError):
+        return False
+    if FLAGTREE_BACKEND != "ascend":
+        return False
+    dsa_ir = getattr(tle_ir, "dsa_ir", None)
+    return callable(getattr(dsa_ir, "load_tile_dialects", None))
 
 
 @triton.jit
