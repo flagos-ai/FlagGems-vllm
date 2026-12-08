@@ -112,8 +112,8 @@ def _record_kwargs(inputs, *, for_native):
 def native_inputs(inputs):
     """Share read-only workload tensors and allocate independent native records."""
     kwargs = inputs.copy()
-    kwargs.pop("records")
-    kwargs.pop("out", None)
+    for name in ("records", "correction_cache", "kg_cache", "out"):
+        kwargs.pop(name, None)
     kwargs.update(_record_kwargs(kwargs, for_native=True))
     return kwargs
 

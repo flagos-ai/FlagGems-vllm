@@ -56,7 +56,7 @@ class KDARecoverSSMVerifyBenchmark(Benchmark):
             self.dtype = dtype
             self.reference_data = None
             inputs = baseline.build(
-                self.case, dtype, self.device, vendor=gems.vendor_name
+                self.case, dtype, self.device, vendor=gems.vendor_name, for_native=True
             )
             yield (inputs,)
 

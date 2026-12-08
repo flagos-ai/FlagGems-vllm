@@ -148,7 +148,7 @@ def test_native_against_torch_oracle(case, dtype, state_dtype):
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
 def test_gems_matches_native(case, dtype, state_dtype):
-    gems_inputs = build(case, dtype, gems.device, state_dtype)
+    gems_inputs = build(case, dtype, gems.device, state_dtype, for_native=True)
     native_inputs = baseline.native_inputs(gems_inputs)
     checkpoint_before = gems_inputs["checkpoint_state"].clone()
 
@@ -164,14 +164,15 @@ def test_gems_matches_native(case, dtype, state_dtype):
     # requests) are never written by either kernel; compare written slots.
     case = Case(*case)
     native_records = records_by_request(native_inputs)
+    gems_records = records_by_request(gems_inputs)
     for b, length in enumerate(case.lengths):
         if b in case.null_requests:
             continue
         native_corr = native_records.correction[b, :, :length]
-        gems_corr = gems_inputs["records"].correction[b, :, :length]
+        gems_corr = gems_records.correction[b, :, :length]
         torch.testing.assert_close(gems_corr, native_corr, rtol=1e-4, atol=1e-5)
         native_kg = native_records.key_gate[b, :, :length]
-        gems_kg = gems_inputs["records"].key_gate[b, :, :length]
+        gems_kg = gems_records.key_gate[b, :, :length]
         assert torch.equal(gems_kg, native_kg)
     assert torch.equal(gems_inputs["checkpoint_state"], checkpoint_before)
 
@@ -271,4 +272,105 @@ def test_device_mismatch_rejected():
     inputs = build(case, torch.bfloat16, gems.device)
     inputs["state_indices"] = inputs["state_indices"].cpu()
     with pytest.raises(ValueError, match="same device"):
+        gems.kda_recoverssm_verify(**inputs)
+
+
+@pytest.mark.kda_recoverssm_verify
+@pytest.mark.parametrize(
+    "by_block", [False, True], ids=["request_rows", "physical_blocks"]
+)
+@pytest.mark.parametrize("call_style", ["positional", "keyword", "mixed"])
+@pytest.mark.parametrize("dim", [32, 128])
+def test_native_host_signatures(by_block, call_style, dim):
+    case = Case(
+        "cache_rows", [2, 1, 1, 3], window=4, heads=1, head_dim=dim, null_requests=(1,)
+    )
+    inputs = build(case, torch.float16, gems.device)
+    prefix = [
+        inputs[name]
+        for name in (
+            "q",
+            "k",
+            "v",
+            "raw_g",
+            "raw_beta",
+            "A_log",
+            "dt_bias",
+            "lower_bound",
+            "checkpoint_state",
+        )
+    ]
+    rows = inputs["checkpoint_state"].size(0) if by_block else len(case.lengths) + 1
+    shape = (rows, case.heads, case.window)
+    correction = inputs["v"].new_full((*shape, dim), -37, dtype=torch.float32)
+    key_gate = inputs["k"].new_full((*shape, 2 * dim), -37)
+    inputs.pop("records")
+    cache = (
+        dict(correction_cache=correction, kg_cache=key_gate)
+        if by_block
+        else dict(
+            records=types.SimpleNamespace(correction=correction, key_gate=key_gate)
+        )
+    )
+    inputs.update(cache)
+    out = torch.full_like(inputs["v"], float("nan"))
+    if call_style == "keyword":
+        result = gems.kda_recoverssm_verify(**inputs, out=out)
+    elif call_style == "positional":
+        result = gems.kda_recoverssm_verify(
+            *prefix,
+            *cache.values(),
+            inputs["query_start_loc"],
+            inputs["state_indices"],
+            case.window,
+            out,
+        )
+    else:
+        result = gems.kda_recoverssm_verify(
+            *prefix,
+            *cache.values(),
+            query_start_loc=inputs["query_start_loc"],
+            state_indices=inputs["state_indices"],
+            spec_query_len=case.window,
+            out=out,
+        )
+
+    assert result.data_ptr() == out.data_ptr()
+    expected, corr, written = reference(case, inputs)
+    torch.testing.assert_close(
+        out.to(expected), expected, rtol=0, atol=OUT_TOL[out.dtype]
+    )
+    assert_records_match(case, inputs, records_by_request(inputs), corr, written)
+    untouched = torch.ones((rows, case.window), device=out.device, dtype=torch.bool)
+    slots = inputs["state_indices"].tolist()
+    for b, length in enumerate(case.lengths):
+        if b not in case.null_requests:
+            untouched[slots[b] if by_block else b, :length] = False
+    for buf in (correction, key_gate):
+        assert (buf.transpose(1, 2)[untouched] == -37).all()
+
+
+@pytest.mark.kda_recoverssm_verify
+@pytest.mark.parametrize(
+    "by_block", [False, True], ids=["request_rows", "physical_blocks"]
+)
+def test_request_exceeds_window(monkeypatch, by_block):
+    case = Case("overlong", [6, 2], window=4, heads=1, head_dim=32)
+    inputs = build(case, torch.float16, gems.device)
+    if by_block:
+        records = inputs.pop("records")
+        rows = inputs["checkpoint_state"].size(0)
+        inputs["correction_cache"] = records.correction.new_empty(
+            (rows, *records.correction.shape[1:])
+        )
+        inputs["kg_cache"] = records.key_gate.new_empty(
+            (rows, *records.key_gate.shape[1:])
+        )
+    # A failing device assert can invalidate the pytest process's accelerator
+    # context. Use the same assertion on CPU after evaluating the real device check.
+    assert_async = torch._assert_async
+    monkeypatch.setattr(
+        torch, "_assert_async", lambda valid, msg: assert_async(valid.cpu(), msg)
+    )
+    with pytest.raises(RuntimeError, match="spec_query_len"):
         gems.kda_recoverssm_verify(**inputs)
