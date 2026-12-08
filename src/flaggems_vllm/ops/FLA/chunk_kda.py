@@ -2726,8 +2726,14 @@ def _softplus(x):
     return tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
 
 
-_GATE_BT_DEFAULT = 64 if _is_maca_device() else 16
-_GATE_WARPS_DEFAULT = 2 if _is_maca_device() else 4
+# Tile per backend.  The kernel is launch bound at small T, so the tile only
+# moves the bandwidth bound shapes: 32 tokens per program with two warps beats
+# the historical 16/4 on the CUDA like backends (H100 1.01-1.08x, C550
+# 1.02-1.09x, MTT S5000 1.03-1.07x) and replaces the old 64/2 C550 default
+# there, while the Hygon and PPU backends lose ~6% at 32/2 and keep 16/4.
+_GATE_WIDE_TILE = _is_nvidia_device() or _is_maca_device() or _is_musa_device()
+_GATE_BT_DEFAULT = 32 if _GATE_WIDE_TILE else 16
+_GATE_WARPS_DEFAULT = 2 if _GATE_WIDE_TILE else 4
 _GATE_BT = int(os.environ.get("FG_KDA_GATE_BT", str(_GATE_BT_DEFAULT)))
 _GATE_WARPS = int(os.environ.get("FG_KDA_GATE_WARPS", str(_GATE_WARPS_DEFAULT)))
 
