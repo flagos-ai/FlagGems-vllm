@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 
+from flaggems_vllm.runtime.flash_attention import split_workspace_bytes
+
 
 class MetaXKernelFamily(str, Enum):
     LEGACY = "legacy"
@@ -255,7 +257,7 @@ class MetaXAttentionScheduler:
             and (not seqlenq_ngroups_swapped)
             and (num_splits <= 1)
         )
-        split_workspace_per_split = total_q * num_heads * (head_size + 1) * 4
+        split_workspace_per_split = split_workspace_bytes(total_q, num_heads, head_size)
         workspace_split_cap = (
             MetaXAttentionScheduler.SPLIT_KV_MAX_WORKSPACE_BYTES
             // split_workspace_per_split

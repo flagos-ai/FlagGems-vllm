@@ -12,33 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Page32/GQA8 and page16/GQA4 single-prefill over fragment-major K/V.
-
-All input classification, collection and output writes run on the GPU. A valid
-group has one long prefill with single-token queries, or one short query in a two-request batch. Rejected groups
-retain the original attention route on every graph replay. KV copying and the
-decode path belong to the operator; no vendor attention call is used.
-
-
-The private JIT wrapper is specific to this kernel. It preserves the AST
-launcher signature and shared-memory contract while choosing PV layout and
-backend codegen options. Explicit barriers protect layout scratch lifetimes.
-Unsupported IR layouts retain the original compiled kernel.
-"""
+"""Continuous-KV prefill and grouped mixed attention."""
 import copy
-import copy as _cg_copy
-import hashlib as _pv_hashlib
-import json as _cg_json
-import re as _pv_re
-import types as _cg_types
-from pathlib import Path as _CGPath
 
 import torch
 import triton
-import triton.backends.metax.compiler as _cg_backend_module
 import triton.language as tl
-from triton.runtime.cache import get_cache_manager as _pv_cache_manager
-from triton.runtime.jit import JITFunction as _PVJITFunction
 
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.common import (
     tn_compile_scenario,
@@ -91,11 +70,18 @@ def _single_prefill_gather(
     PAD: tl.constexpr,
     BLOCK: tl.constexpr,
     PAGE_SIZE: tl.constexpr = 32,
+    K_HEAD_STRIDE: tl.constexpr = 0,
+    V_HEAD_STRIDE: tl.constexpr = 0,
 ):
     bid = tl.load(DESC)
     if bid < 0:
         return
     length = tl.load(USED + bid)
+    kv_head = tl.program_id(1)
+    K += kv_head * K_HEAD_STRIDE
+    V += kv_head * V_HEAD_STRIDE
+    KC += kv_head * PAD * 256
+    VC += kv_head * PAD * 256
     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     n = x // 256
     d = x % 256
@@ -210,299 +196,8 @@ def _scaled_online_softmax_t(
     return (accumulator_scale, probabilities_t, row_max, row_sum)
 
 
-PV_LAYOUT_COMPILES = []
-
-
-def _rewrite_pv_layout(ir):
-    pattern = (
-        "(?m)^#([\\w]+) = #ttg\\.maca_mma<\\{versionMajor = 2, versionMinor = 0, wa"
-        "rpsPerCTA = \\[4, 1\\], elementsMNK = \\[1, 1, 4\\]([^\\n]*)$"
-    )
-    matches = list(_pv_re.finditer(pattern, ir))
-    if len(matches) != 1:
-        return None
-    alias = matches[0].group(1)
-    if f"tensor<128x64xf32, #{alias}>" not in ir:
-        return None
-    ir = _pv_re.sub(
-        pattern,
-        lambda m: (
-            "#"
-            f"{m[1]}"
-            " = #ttg.maca_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [4, 1]"
-            ", elementsMNK = [1, 1, 8]"
-        )
-        + m[2],
-        ir,
-    )
-    pv = "#" + alias
-    v_pattern = _pv_re.compile(
-        (
-            "(?m)^(\\s*)(%[\\w]+) = ttg\\.convert_layout (%[\\w]+) : tensor<128x128xbf1"
-            "6, #([\\w]+)> -> tensor<128x128xbf16, #([\\w]+)>([^\\n]*)\\n\\s*(%[\\w]+) "
-            "= tt\\.trans \\2 \\{order = array<i32: 1, 0>\\} : tensor<128x128xbf16, #\\"
-            "5> -> tensor<128x128xbf16, #ttg\\.dot_op<\\{opIdx = 0, parent = "
-        )
-        + _pv_re.escape(pv)
-        + ("\\}>>([^\\n]*)$")
-    )
-
-    def v_rewrite(m):
-        (indent, temp, src, blocked, linear, loc1, dest, loc2) = m.groups()
-        return (
-            f"{indent}"
-            f"{temp}"
-            " = tt.trans "
-            f"{src}"
-            " {order = array<i32: 1, 0>} : tensor<128x128xbf16, #"
-            f"{blocked}"
-            "> -> tensor<128x128xbf16, #pv_local_transposed>"
-            f"{loc1}"
-            "\n"
-            f"{indent}"
-            f"{dest}"
-            " = ttg.convert_layout "
-            f"{temp}"
-            " : tensor<128x128xbf16, #pv_local_transposed> -> tensor<128x128xbf16, #ttg"
-            ".dot_op<{opIdx = 0, parent = "
-            f"{pv}"
-            "}>>"
-            f"{loc2}"
-        )
-
-    (ir, v_count) = v_pattern.subn(v_rewrite, ir)
-    if v_count != 6:
-        return None
-    o_pattern = _pv_re.compile(
-        (
-            "(?m)^(\\s*)(%acc[01]_f32) = tt\\.trans (%[\\w]+#[01]) \\{order = array<i32"
-            ": 1, 0>\\} : tensor<128x64xf32, "
-        )
-        + _pv_re.escape(pv)
-        + ("> -> tensor<64x128xf32, #([\\w]+)>([^\\n]*)$")
-    )
-
-    def o_rewrite(m):
-        (indent, dest, src, linear, loc) = m.groups()
-        temp = dest + "_pv_layout"
-        return (
-            f"{indent}"
-            f"{temp}"
-            " = ttg.convert_layout "
-            f"{src}"
-            " : tensor<128x64xf32, "
-            f"{pv}"
-            "> -> tensor<128x64xf32, #pv_local_transposed>"
-            f"{loc}"
-            "\n"
-            f"{indent}"
-            f"{dest}"
-            " = tt.trans "
-            f"{temp}"
-            " {order = array<i32: 1, 0>} : tensor<128x64xf32, #pv_local_transposed> -> "
-            "tensor<64x128xf32, #pv_local_output>"
-            f"{loc}"
-        )
-
-    output_aliases = [m.group(4) for m in o_pattern.finditer(ir)]
-    (ir, o_count) = o_pattern.subn(o_rewrite, ir)
-    if o_count != 2:
-        return None
-    for alias in set(output_aliases):
-        ir = _pv_re.sub("(?m)^#" + _pv_re.escape(alias) + " =[^\\n]*\\n", "", ir)
-        ir = ir.replace("#" + alias, "#pv_local_output")
-    alloc = {}
-    count = 0
-    lines = []
-    for line in ir.splitlines():
-        m = _pv_re.search(
-            (
-                "(%[\\w]+) = ttg.local_alloc (%[\\w]+) : \\(tensor<128x64xbf16, #([\\w]+)>"
-                "\\) -> !ttg.memdesc<128x64xbf16, #([\\w]+), #smem>"
-            ),
-            line,
-        )
-        if m:
-            alloc[m[1]] = (m[2], m[3])
-            continue
-        m = _pv_re.search(
-            (
-                "(%[\\w]+) = ttg.local_load (%[\\w]+) : !ttg.memdesc<128x64xbf16, #[\\w]+, "
-                "#smem> -> tensor<128x64xbf16, #ttg.dot_op<\\{opIdx = 1, parent = "
-            )
-            + _pv_re.escape(pv)
-            + ("\\}>>"),
-            line,
-        )
-        if m:
-            if m[2] not in alloc:
-                return None
-            (src, src_layout) = alloc[m[2]]
-            line = line[: len(line) - len(line.lstrip())] + (
-                f"{m[1]}"
-                " = ttg.convert_layout "
-                f"{src}"
-                " : tensor<128x64xbf16, #"
-                f"{src_layout}"
-                "> -> tensor<128x64xbf16, #ttg.dot_op<{opIdx = 1, parent = "
-                f"{pv}"
-                "}>>"
-            )
-            count += 1
-        lines.append(line)
-    if count != 3:
-        return None
-    prefix = (
-        "#pv_local_transposed = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWar"
-        "p = [16, 4], warpsPerCTA = [1, 4], order = [0, 1]}>\n#pv_local_output = #t"
-        "tg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 16], warpsPerCTA "
-        "= [4, 1], order = [1, 0]}>\n"
-    )
-    result = prefix + "\n".join(lines) + "\n"
-    lines = []
-    count = 0
-    for line in result.splitlines():
-        lines.append(line)
-        if (
-            ("ttg.convert_layout") in line
-            and ("-> tensor<") in line
-            and (("#ttg.dot_op<") in line)
-            and (("parent = ") + pv + ("}") in line)
-        ):
-            indent = line[: len(line) - len(line.lstrip())]
-            lines.append(indent + "ttg.barrier_shared")
-            count += 1
-    if count != 9:
-        return None
-    return "\n".join(lines) + "\n"
-
-
-def _private_nolicm_codegen(program, backend, target):
-    flag = " -mllvm -metaxgpu-disable-licm=true "
-    original_hash = program.hash
-    recipe = _pv_hashlib.sha256(
-        ("attention-nolicm-v1:" + original_hash + flag).encode()
-    ).hexdigest()
-    manager = _pv_cache_manager(recipe)
-    binary_path = manager.get_file("attention_nolicm.mcfatbin")
-    effective = []
-    if binary_path:
-        binary = _CGPath(binary_path).read_bytes()
-    else:
-        method = backend.make_mcfatbin
-        original_translate = _cg_backend_module.metax.translate_llvmir_to_mcfatbin
-
-        def local_translate(src, mxcc, maca, options):
-            effective.append(options + flag)
-            return original_translate(src, mxcc, maca, options + flag)
-
-        namespace = method.__globals__.copy()
-        namespace["metax"] = _cg_types.SimpleNamespace(
-            translate_llvmir_to_mcfatbin=local_translate
-        )
-        private_make = _cg_types.FunctionType(
-            method.__code__,
-            namespace,
-            name=("private_attention_nolicm"),
-            argdefs=method.__defaults__,
-            closure=method.__closure__,
-        )
-        binary = private_make(program.asm["llir"], {}, program.metadata, target.arch)
-        binary_path = manager.put(binary, "attention_nolicm.mcfatbin", binary=True)
-    new_hash = _pv_hashlib.sha256(
-        (recipe + _pv_hashlib.sha256(binary).hexdigest()).encode()
-    ).hexdigest()
-    changed = _cg_copy.copy(program)
-    changed.kernel = binary
-    changed.hash = new_hash
-    changed.metadata = program.metadata._replace(hash=new_hash)
-    changed.packed_metadata = backend.pack_metadata(changed.metadata)
-    changed.asm = dict(program.asm)
-    changed.asm[backend.binary_ext] = binary
-    changed.metadata_group = dict(program.metadata_group)
-    for name, path in list(changed.metadata_group.items()):
-        if name.endswith("." + backend.binary_ext):
-            changed.metadata_group[name] = binary_path
-        if name.endswith(".json"):
-            record = _cg_json.loads(_CGPath(path).read_text())
-            record["hash"] = new_hash
-            changed.metadata_group[name] = manager.put(
-                _cg_json.dumps(record), name, binary=False
-            )
-    changed.module = None
-    changed.function = None
-    changed._run = None
-    record = dict(
-        recipe=recipe,
-        extra_codegen_flag=flag,
-        pre_codegen_hash=original_hash,
-        kernel_hash=new_hash,
-        binary_sha256=_pv_hashlib.sha256(binary).hexdigest(),
-        binary_file=binary_path,
-        original_binary_sha256=_pv_hashlib.sha256(program.kernel).hexdigest(),
-        effective_options=effective,
-        global_compiler_mutation=False,
-        ast_launcher_signature_preserved=changed.src is program.src,
-        shared_bytes_preserved=changed.metadata.shared == program.metadata.shared,
-    )
-    manager.put(_cg_json.dumps(record), "attention_codegen_record.json", binary=False)
-    return (changed, record)
-
-
-class _PrivatePVLayoutJIT(_PVJITFunction):
-
-    def _do_compile(self, key, signature, device, constexprs, options, attrs, warmup):
-        base = super()._do_compile(
-            key, signature, device, constexprs, options, attrs, warmup
-        )
-        if base is None or not hasattr(base, "asm") or options.ir_override:
-            return base
-        (cache, _, target, backend, _) = self.device_caches[device]
-        if target.backend != "maca" or options.num_warps != 4:
-            return base
-        ir = _rewrite_pv_layout(base.asm["ttgir"])
-        if ir is None:
-            PV_LAYOUT_COMPILES.append(
-                {
-                    "optimized": False,
-                    "reason": "unsupported IR layout",
-                    "base_hash": base.hash,
-                }
-            )
-            return base
-        digest = _pv_hashlib.sha256(ir.encode()).hexdigest()
-        manager = _pv_cache_manager(digest)
-        path = manager.get_file("attention_pv_layout.ttgir") or manager.put(
-            ir, "attention_pv_layout.ttgir"
-        )
-        modified = backend.parse_options(dict(options.__dict__, ir_override=path))
-        kernel = super()._do_compile(
-            key, signature, device, constexprs, modified, attrs, warmup
-        )
-        (kernel, codegen) = _private_nolicm_codegen(kernel, backend, target)
-        cache[key] = kernel
-        PV_LAYOUT_COMPILES.append(
-            {
-                ("optimized"): True,
-                ("codegen"): codegen,
-                ("base_hash"): base.hash,
-                ("kernel_hash"): kernel.hash,
-                ("ir_sha256"): digest,
-                ("ir_file"): path,
-                ("base_ir_sha256"): _pv_hashlib.sha256(
-                    base.asm[("ttgir")].encode()
-                ).hexdigest(),
-            }
-        )
-        return kernel
-
-
-def _pv_layout_jit(**options):
-    return lambda fn: _PrivatePVLayoutJIT(fn, **options)
-
-
 @libentry()
-@_pv_layout_jit(do_not_specialize=["total_q", "host_q_len", "host_k_len"])
+@triton.jit(do_not_specialize=["total_q", "host_q_len", "host_k_len"])
 def flash_varlen_fwd_d256_tn_single_prefill_kernel(
     DESC,
     q_ptr,
@@ -681,6 +376,7 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
             pass
             n_block -= 1
     main_start = n_block_max - n_masking_steps - 1
+    split_pv: tl.constexpr = HEAD_RATIO == 8 or PAGE_SIZE == 16
     for n_block in tl.range(main_start, n_block_min - 1, step=-1):
         start_n = n_block * BLOCK_N
         col_idx = tl.max_contiguous(
@@ -700,8 +396,9 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
             scores_t = tl.dot(k_tile, q_tile, scores_t)
             q_tile_ptr += PAD_Q * NUM_HEADS * QK_BLOCK_K
             k_tile_ptr += PAD_K * QK_BLOCK_K
-        v_cache_offset = col_idx * 128
-        v0 = tl.load(v_base + v_cache_offset[:, None] + d_idx[None, :])
+        if not split_pv:
+            v_cache_offset = col_idx * 128
+            v0 = tl.load(v_base + v_cache_offset[:, None] + d_idx[None, :])
         (acc_scale, probabilities, row_max, row_sum) = _scaled_online_softmax_t(
             scores_t,
             row_max,
@@ -710,14 +407,42 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
             IS_BORDER=False,
         )
         probabilities = probabilities.to(v_ptr.type.element_ty)
-        acc0 = acc0 * acc_scale[None, :]
-        acc0 = tl.dot(tl.trans(v0), probabilities, acc0)
-        acc1 = acc1 * acc_scale[None, :]
-        v1 = tl.load(
-            v_base + v_cache_offset[:, None] + (PAD_K * BLOCK_K + d_idx)[None, :]
-        )
-        acc1 = tl.dot(tl.trans(v1), probabilities, acc1)
-        pass
+        if split_pv:
+            # Keep TN QK on the full tile. Consume each N64 probability tile
+            # in both output halves before loading the next value panel.
+            pv_probs = tl.permute(
+                tl.reshape(probabilities, (2, 64, BLOCK_M)), (1, 2, 0)
+            )
+            p0, p1 = tl.split(pv_probs)
+            v_offsets = (start_n + tl.arange(0, 64)) * 128
+            kv_half_offset: tl.constexpr = 64 * BLOCK_K
+            value_half_offset: tl.constexpr = PAD_K * BLOCK_K
+            acc0 *= acc_scale[None, :]
+            acc1 *= acc_scale[None, :]
+            v_first_low = tl.load(v_base + v_offsets[:, None] + (d_idx)[None, :])
+            acc0 = tl.dot(tl.trans(v_first_low), p0, acc0)
+            v_first_high = tl.load(
+                v_base + v_offsets[:, None] + (value_half_offset + d_idx)[None, :]
+            )
+            acc1 = tl.dot(tl.trans(v_first_high), p0, acc1)
+            v_second_low = tl.load(
+                v_base + v_offsets[:, None] + (kv_half_offset + d_idx)[None, :]
+            )
+            acc0 = tl.dot(tl.trans(v_second_low), p1, acc0)
+            v_second_high = tl.load(
+                v_base
+                + v_offsets[:, None]
+                + (kv_half_offset + value_half_offset + d_idx)[None, :]
+            )
+            acc1 = tl.dot(tl.trans(v_second_high), p1, acc1)
+        else:
+            acc0 = acc0 * acc_scale[None, :]
+            acc0 = tl.dot(tl.trans(v0), probabilities, acc0)
+            acc1 = acc1 * acc_scale[None, :]
+            v1 = tl.load(
+                v_base + v_cache_offset[:, None] + (PAD_K * BLOCK_K + d_idx)[None, :]
+            )
+            acc1 = tl.dot(tl.trans(v1), probabilities, acc1)
     o_mask = True if FULL_Q else row_idx[:, None] < q_len
     o0_ptr = (
         o_base
@@ -749,12 +474,23 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
     )
 
 
+def _single_prefill_min_query(params):
+    if params.h == 16:
+        return 1024
+    return 4096 if params.h == 4 else 4108
+
+
 def can_use_tp2_single_prefill(params, num_splits):
     return (
         num_splits == 0
-        and 1 <= params.b <= 64
+        and 1 <= params.b <= (128 if params.h == 16 else 64)
         and (
             (
+                params.h == 16
+                and 1024 < params.seqlen_q <= 16384
+                and 1024 <= params.seqlen_k <= 67584
+            )
+            or (
                 params.h == 8
                 and 4108 < params.seqlen_q <= 16384
                 and 16384 <= params.seqlen_k <= 67584
@@ -777,12 +513,14 @@ def can_use_tp2_single_prefill(params, num_splits):
                 and (params.b > 2 or params.total_q - params.seqlen_q > 16)
             )
         )
-        and (params.h in (4, 8))
-        and (params.hk == 1)
+        and (
+            (params.h == 16 and params.hk == 2)
+            or (params.h in (4, 8) and params.hk == 1)
+        )
         and (params.d == 256)
         and params.is_paged
         and (
-            (params.h == 8 and params.block_size == 32)
+            (params.h in (8, 16) and params.block_size == 32)
             or (params.h == 4 and params.block_size == 16)
         )
         and params.is_cu_seqlens_q
@@ -807,6 +545,8 @@ def _launch_tp2_single_token_group(params, *, num_splits, fallback):
     from flaggems_vllm.ops.attention import flash_attn_varlen_func
 
     heads = params.h
+    kv_heads = params.hk
+    head_ratio = heads // kv_heads
     (q, k, v, out) = (params.q_ptr, params.k_ptr, params.v_ptr, params.o_ptr)
     (cu, used, table) = (
         params.cu_seqlens_q_ptr,
@@ -826,7 +566,7 @@ def _launch_tp2_single_token_group(params, *, num_splits, fallback):
     du = torch.empty((b,), dtype=torch.int32, device=q.device)
     dq = torch.empty((b, heads, 256), dtype=q.dtype, device=q.device)
     do = torch.empty_like(dq)
-    kc = torch.empty((pad, 1, 256), dtype=k.dtype, device=k.device)
+    kc = torch.empty((kv_heads, pad, 256), dtype=k.dtype, device=k.device)
     vc = torch.empty_like(kc)
     pad_q = triton.cdiv(max_q, 128) * 128
     qc = torch.empty((4, pad_q * heads, 64), dtype=q.dtype, device=q.device)
@@ -840,10 +580,10 @@ def _launch_tp2_single_token_group(params, *, num_splits, fallback):
         fcu,
         b,
         triton.next_power_of_2(b + 1),
-        MIN_Q=4096 if heads == 4 else 4108,
+        MIN_Q=_single_prefill_min_query(params),
         num_warps=1,
     )
-    _single_prefill_gather[triton.cdiv(pad * 256, 1024),](
+    _single_prefill_gather[triton.cdiv(pad * 256, 1024), kv_heads](
         k,
         v,
         kc,
@@ -861,6 +601,8 @@ def _launch_tp2_single_token_group(params, *, num_splits, fallback):
         num_warps=4,
         num_stages=1,
         PAGE_SIZE=params.block_size,
+        K_HEAD_STRIDE=k.stride(2) if kv_heads > 1 else 0,
+        V_HEAD_STRIDE=v.stride(2) if kv_heads > 1 else 0,
     )
     _single_prefill_gather_q[triton.cdiv(pad_q * heads * 256, 1024),](
         q,
@@ -911,13 +653,7 @@ def _launch_tp2_single_token_group(params, *, num_splits, fallback):
     )
     scenario = tn_compile_scenario(q, kc, vc, out, lse, cu, used, table, desc)
     kernel = flash_varlen_fwd_d256_tn_single_prefill_kernel
-    if heads == 8:
-        from flaggems_vllm.runtime.backend._metax.ops.flash_attention.single_prefill_rf import (
-            flash_varlen_fwd_d256_tn_single_prefill_kernel_rf,
-        )
-
-        kernel = flash_varlen_fwd_d256_tn_single_prefill_kernel_rf
-    result = kernel[triton.cdiv(max_q * heads, 64), 1, 1](
+    result = kernel[triton.cdiv(max_q * head_ratio, 64), 1, kv_heads](
         desc,
         qc,
         kc,
@@ -928,8 +664,8 @@ def _launch_tp2_single_token_group(params, *, num_splits, fallback):
         256,
         256,
         q.stride(1),
-        256,
-        256,
+        pad * 256 if kv_heads > 1 else 256,
+        pad * 256 if kv_heads > 1 else 256,
         out.stride(0),
         out.stride(1),
         params.scale_softmax,
@@ -940,7 +676,7 @@ def _launch_tp2_single_token_group(params, *, num_splits, fallback):
         False,
         True,
         heads,
-        heads,
+        head_ratio,
         total,
         max_q,
         max_k,
@@ -958,7 +694,7 @@ def _launch_tp2_single_token_group(params, *, num_splits, fallback):
         QK_BLOCK_K=64,
         num_warps=4,
         num_stages=4,
-        PACK_GROUP=heads,
+        PACK_GROUP=head_ratio,
         TN_SCENARIO=scenario,
         TP2_FIRST_TILE=False,
         PAGE_SIZE=params.block_size,
@@ -1083,6 +819,8 @@ def _launch_tp2_short_query_group(params, *, num_splits, fallback):
     from flaggems_vllm.ops.attention import flash_attn_varlen_func
 
     heads = params.h
+    kv_heads = params.hk
+    head_ratio = heads // kv_heads
     (q, k, v, out) = (params.q_ptr, params.k_ptr, params.v_ptr, params.o_ptr)
     (cu, used, table) = (
         params.cu_seqlens_q_ptr,
@@ -1103,7 +841,7 @@ def _launch_tp2_short_query_group(params, *, num_splits, fallback):
     du = torch.empty((b,), dtype=torch.int32, device=q.device)
     dq = torch.empty((short_total, heads, 256), dtype=q.dtype, device=q.device)
     do = torch.empty_like(dq)
-    kc = torch.empty((pad, 1, 256), dtype=k.dtype, device=k.device)
+    kc = torch.empty((kv_heads, pad, 256), dtype=k.dtype, device=k.device)
     vc = torch.empty_like(kc)
     pad_q = triton.cdiv(max_q, 128) * 128
     qc = torch.empty((4, pad_q * heads, 64), dtype=q.dtype, device=q.device)
@@ -1119,10 +857,10 @@ def _launch_tp2_short_query_group(params, *, num_splits, fallback):
         triton.next_power_of_2(b + 1),
         short_total,
         max_q,
-        MIN_Q=4096 if heads == 4 else 4108,
+        MIN_Q=_single_prefill_min_query(params),
         num_warps=1,
     )
-    _single_prefill_gather[triton.cdiv(pad * 256, 1024),](
+    _single_prefill_gather[triton.cdiv(pad * 256, 1024), kv_heads](
         k,
         v,
         kc,
@@ -1140,6 +878,8 @@ def _launch_tp2_short_query_group(params, *, num_splits, fallback):
         num_warps=4,
         num_stages=1,
         PAGE_SIZE=params.block_size,
+        K_HEAD_STRIDE=k.stride(2) if kv_heads > 1 else 0,
+        V_HEAD_STRIDE=v.stride(2) if kv_heads > 1 else 0,
     )
     _single_prefill_gather_q[triton.cdiv(pad_q * heads * 256, 1024),](
         q,
@@ -1202,13 +942,7 @@ def _launch_tp2_short_query_group(params, *, num_splits, fallback):
     )
     scenario = tn_compile_scenario(q, kc, vc, out, lse, cu, used, table, desc)
     kernel = flash_varlen_fwd_d256_tn_single_prefill_kernel
-    if heads == 8:
-        from flaggems_vllm.runtime.backend._metax.ops.flash_attention.single_prefill_rf import (
-            flash_varlen_fwd_d256_tn_single_prefill_kernel_rf,
-        )
-
-        kernel = flash_varlen_fwd_d256_tn_single_prefill_kernel_rf
-    result = kernel[triton.cdiv(max_q * heads, 64), 1, 1](
+    result = kernel[triton.cdiv(max_q * head_ratio, 64), 1, kv_heads](
         desc,
         qc,
         kc,
@@ -1219,8 +953,8 @@ def _launch_tp2_short_query_group(params, *, num_splits, fallback):
         256,
         256,
         q.stride(1),
-        256,
-        256,
+        pad * 256 if kv_heads > 1 else 256,
+        pad * 256 if kv_heads > 1 else 256,
         out.stride(0),
         out.stride(1),
         params.scale_softmax,
@@ -1231,7 +965,7 @@ def _launch_tp2_short_query_group(params, *, num_splits, fallback):
         False,
         True,
         heads,
-        heads,
+        head_ratio,
         total,
         max_q,
         max_k,
@@ -1249,7 +983,7 @@ def _launch_tp2_short_query_group(params, *, num_splits, fallback):
         QK_BLOCK_K=64,
         num_warps=4,
         num_stages=4,
-        PACK_GROUP=heads,
+        PACK_GROUP=head_ratio,
         TN_SCENARIO=scenario,
         TP2_FIRST_TILE=False,
         PAGE_SIZE=params.block_size,
@@ -1291,6 +1025,8 @@ def launch_tp2_single_prefill(params, *, num_splits, fallback):
 
 def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
     heads = params.h
+    kv_heads = params.hk
+    head_ratio = heads // kv_heads
     (q, k, v, out) = (params.q_ptr, params.k_ptr, params.v_ptr, params.o_ptr)
     (cu, used, table) = (
         params.cu_seqlens_q_ptr,
@@ -1313,7 +1049,7 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
     dq = torch.empty((short_total, heads, 256), dtype=q.dtype, device=q.device)
     do = torch.empty_like(dq)
     row_map = torch.empty((short_total,), dtype=torch.int32, device=q.device)
-    kc = torch.empty((pad, 1, 256), dtype=k.dtype, device=k.device)
+    kc = torch.empty((kv_heads, pad, 256), dtype=k.dtype, device=k.device)
     vc = torch.empty_like(kc)
     pad_q = 16384
     qc = torch.empty((4, pad_q * heads, 64), dtype=q.dtype, device=q.device)
@@ -1329,10 +1065,10 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         triton.next_power_of_2(b + 1),
         short_total,
         max_q,
-        MIN_Q=4096 if heads == 4 else 4108,
+        MIN_Q=_single_prefill_min_query(params),
         num_warps=1,
     )
-    _single_prefill_gather[triton.cdiv(pad * 256, 1024),](
+    _single_prefill_gather[triton.cdiv(pad * 256, 1024), kv_heads](
         k,
         v,
         kc,
@@ -1350,6 +1086,8 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         num_warps=4,
         num_stages=1,
         PAGE_SIZE=params.block_size,
+        K_HEAD_STRIDE=k.stride(2) if kv_heads > 1 else 0,
+        V_HEAD_STRIDE=v.stride(2) if kv_heads > 1 else 0,
     )
     _single_prefill_gather_q[triton.cdiv(pad_q * heads * 256, 1024),](
         q,
@@ -1423,13 +1161,7 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
     )
     scenario = tn_compile_scenario(q, kc, vc, out, lse, cu, used, table, desc)
     kernel = flash_varlen_fwd_d256_tn_single_prefill_kernel
-    if heads == 8:
-        from flaggems_vllm.runtime.backend._metax.ops.flash_attention.single_prefill_rf import (
-            flash_varlen_fwd_d256_tn_single_prefill_kernel_rf,
-        )
-
-        kernel = flash_varlen_fwd_d256_tn_single_prefill_kernel_rf
-    result = kernel[triton.cdiv(max_q * heads, 64), 1, 1](
+    result = kernel[triton.cdiv(max_q * head_ratio, 64), 1, kv_heads](
         desc,
         qc,
         kc,
@@ -1440,8 +1172,8 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         256,
         256,
         q.stride(1),
-        256,
-        256,
+        pad * 256 if kv_heads > 1 else 256,
+        pad * 256 if kv_heads > 1 else 256,
         out.stride(0),
         out.stride(1),
         params.scale_softmax,
@@ -1452,7 +1184,7 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         False,
         True,
         heads,
-        heads,
+        head_ratio,
         total,
         max_q,
         max_k,
@@ -1470,7 +1202,7 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         QK_BLOCK_K=64,
         num_warps=4,
         num_stages=4,
-        PACK_GROUP=heads,
+        PACK_GROUP=head_ratio,
         TN_SCENARIO=scenario,
         TP2_FIRST_TILE=False,
         PAGE_SIZE=params.block_size,
