@@ -35,7 +35,16 @@ def _support_fp8e4nv_cast():
     return True
 
 
-SUPPORT_FP8E4NV_CAST: tl.constexpr = tl.constexpr(_support_fp8e4nv_cast())
+_support_fp8e4nv_cast_checked = False
+_support_fp8e4nv_cast_state = False
+
+
+def _check_support_fp8e4nv_cast():
+    global _support_fp8e4nv_cast_checked, _support_fp8e4nv_cast_state
+    if not _support_fp8e4nv_cast_checked:
+        _support_fp8e4nv_cast_checked = True
+        _support_fp8e4nv_cast_state = _support_fp8e4nv_cast()
+    return _support_fp8e4nv_cast_state
 
 
 @triton.jit
@@ -69,73 +78,12 @@ def _f32_to_e4m3_bits(x):
 
 
 @triton.jit
-def _kv_fp8_quant(
-    kv_quant_blk,  # [64], fp32
-    out_data_ptrs,  # [64]
-    out_scale_ptr,  # scalar
-):
-    FP8_MAX: tl.constexpr = 448.0
-    block_max = tl.max(tl.abs(kv_quant_blk), axis=-1)
-    block_max = tl.maximum(block_max, 1e-4)  # match CUDA: fmaxf(amax, 1e-4)
-    # scale = 2^ceil(log2(block_max / FP8_MAX))
-    raw_scale = block_max / FP8_MAX
-    log_scale = tl.log2(raw_scale)
-    exponent = tl.ceil(log_scale)
-    scale = tl.exp2(exponent)
-    # quantize to fp8: fp8_value = bf16_value / scale
-    x_scaled = kv_quant_blk / scale
-    x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    # convert to fp8, then bitcast to uint8 for storage
-    if SUPPORT_FP8E4NV_CAST:
-        x_fp8 = x_clamped.to(tl.float8e4nv)
-    else:
-        x_fp8 = _f32_to_e4m3_bits(x_clamped)
-    x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
-    # store quantized data
-    tl.store(out_data_ptrs, x_uint8)
-    # store scale: stored_value = exponent + 127 (bias)
-    encoded_scale = exponent + 127.0
-    encoded_scale = tl.maximum(tl.minimum(encoded_scale, 255.0), 0.0)
-    tl.store(out_scale_ptr, encoded_scale.to(tl.uint8))
-
-
-@triton.jit
-def _kv_fp8_quant_2d(
-    kv_quant_blk,  # [2, 32], fp32
-    out_data_ptrs,  # [2, 32]
-    out_scale_ptrs,  # [2, 1]
-):
-    FP8_MAX: tl.constexpr = 448.0
-    block_max = tl.max(tl.abs(kv_quant_blk), axis=-1, keep_dims=True)
-    block_max = tl.maximum(block_max, 1e-4)  # match CUDA: fmaxf(amax, 1e-4)
-    # scale = 2^ceil(log2(block_max / FP8_MAX))
-    raw_scale = block_max / FP8_MAX
-    log_scale = tl.log2(raw_scale)
-    exponent = tl.ceil(log_scale)
-    scale = tl.exp2(exponent)
-    # quantize to fp8: fp8_value = bf16_value / scale
-    x_scaled = kv_quant_blk / scale
-    x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
-    # convert to fp8, then bitcast to uint8 for storage
-    if SUPPORT_FP8E4NV_CAST:
-        x_fp8 = x_clamped.to(tl.float8e4nv)
-    else:
-        x_fp8 = _f32_to_e4m3_bits(x_clamped)
-    x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
-    # store quantized data
-    tl.store(out_data_ptrs, x_uint8)
-    # store scale: stored_value = exponent + 127 (bias)
-    encoded_scale = exponent + 127.0
-    encoded_scale = tl.maximum(tl.minimum(encoded_scale, 255.0), 0.0)
-    tl.store(out_scale_ptrs, encoded_scale.to(tl.uint8))
-
-
-@triton.jit
 def _kv_fp8_quant_3d(
     kv_quant_blk,  # [TPP, 2, 32], fp32
     out_data_ptrs,  # [TPP, 2, 32]
     out_scale_ptrs,  # [TPP, 2, 1]
     ins_ok,  # [TPP, 1, 1]
+    SUPPORT_FP8E4NV_CAST: tl.constexpr,
 ):
     FP8_MAX: tl.constexpr = 448.0
     block_max = tl.max(tl.abs(kv_quant_blk), axis=-1, keep_dims=True)
@@ -163,12 +111,37 @@ def _kv_fp8_quant_3d(
 
 
 @triton.jit
+def _kv_fp8_quant_2d(
+    kv_quant_blk,  # [2, 32], fp32
+    out_data_ptrs,  # [2, 32]
+    out_scale_ptrs,  # [2, 1]
+    SUPPORT_FP8E4NV_CAST: tl.constexpr,
+):
+    _kv_fp8_quant_3d(
+        kv_quant_blk, out_data_ptrs, out_scale_ptrs, True, SUPPORT_FP8E4NV_CAST
+    )
+
+
+@triton.jit
+def _kv_fp8_quant(
+    kv_quant_blk,  # [64], fp32
+    out_data_ptrs,  # [64]
+    out_scale_ptr,  # scalar
+    SUPPORT_FP8E4NV_CAST: tl.constexpr,
+):
+    _kv_fp8_quant_2d(
+        kv_quant_blk, out_data_ptrs, out_scale_ptr[None], SUPPORT_FP8E4NV_CAST
+    )
+
+
+@triton.jit
 def _deepseek_v4_kv_quant(
     qkv_blk_rope,  # [ROPE_DIM], bf16
     kv_base,
     block_base,
     pos_in_block,
     cache_block_size,
+    SUPPORT_FP8E4NV_CAST: tl.constexpr,
 ):
     NOPE_DIM: tl.constexpr = 448
     ROPE_DIM: tl.constexpr = 64
@@ -204,6 +177,7 @@ def _deepseek_v4_kv_quant(
         kv_quant_blk0.to(tl.float32),
         token_fp8_ptr + qblock_idx * QUANT_BLOCK + offset_quant,
         token_scale_ptr + qblock_idx,
+        SUPPORT_FP8E4NV_CAST,
     )
     # quant group 1
     qblock_idx = 1
@@ -211,6 +185,7 @@ def _deepseek_v4_kv_quant(
         kv_quant_blk1.to(tl.float32),
         token_fp8_ptr + qblock_idx * QUANT_BLOCK + offset_quant,
         token_scale_ptr + qblock_idx,
+        SUPPORT_FP8E4NV_CAST,
     )
     # quant group 2
     qblock_idx = 2
@@ -218,6 +193,7 @@ def _deepseek_v4_kv_quant(
         kv_quant_blk2.to(tl.float32),
         token_fp8_ptr + qblock_idx * QUANT_BLOCK + offset_quant,
         token_scale_ptr + qblock_idx,
+        SUPPORT_FP8E4NV_CAST,
     )
     # quant group 3
     qblock_idx = 3
@@ -225,6 +201,7 @@ def _deepseek_v4_kv_quant(
         kv_quant_blk3.to(tl.float32),
         token_fp8_ptr + qblock_idx * QUANT_BLOCK + offset_quant,
         token_scale_ptr + qblock_idx,
+        SUPPORT_FP8E4NV_CAST,
     )
     # quant group 4
     qblock_idx = 4
@@ -232,6 +209,7 @@ def _deepseek_v4_kv_quant(
         kv_quant_blk4.to(tl.float32),
         token_fp8_ptr + qblock_idx * QUANT_BLOCK + offset_quant,
         token_scale_ptr + qblock_idx,
+        SUPPORT_FP8E4NV_CAST,
     )
     # quant group 5
     qblock_idx = 5
@@ -239,6 +217,7 @@ def _deepseek_v4_kv_quant(
         kv_quant_blk5.to(tl.float32),
         token_fp8_ptr + qblock_idx * QUANT_BLOCK + offset_quant,
         token_scale_ptr + qblock_idx,
+        SUPPORT_FP8E4NV_CAST,
     )
     # quant group 6
     qblock_idx = 6
@@ -246,6 +225,7 @@ def _deepseek_v4_kv_quant(
         kv_quant_blk6.to(tl.float32),
         token_fp8_ptr + qblock_idx * QUANT_BLOCK + offset_quant,
         token_scale_ptr + qblock_idx,
+        SUPPORT_FP8E4NV_CAST,
     )
     # padding of scale
     tl.store(token_scale_ptr + NUM_QUANT_BLOCKS, tl.zeros((), dtype=tl.uint8))
@@ -258,6 +238,7 @@ def _deepseek_v41_kv_quant(
     block_base,
     pos_in_block,
     cache_block_size,
+    SUPPORT_FP8E4NV_CAST: tl.constexpr,
 ):
     """
     V4.1 (528 B/token, kv_mxfp8=true) -- RoPE is quantized as well, so the
@@ -289,6 +270,7 @@ def _deepseek_v41_kv_quant(
         + repeats[:, None] * QUANT_BLOCK
         + offset_quant[None, :],
         token_scale_ptr + NOPE_QUANT_BLOCKS + repeats[:, None],
+        SUPPORT_FP8E4NV_CAST,
     )
     # quant nope
     for i in range(NOPE_QUANT_BLOCKS // ROPE_QUANT_BLOCKS):
@@ -300,6 +282,7 @@ def _deepseek_v41_kv_quant(
             kv_quant_blk.to(tl.float32),
             token_data_ptr + chunk_offs[:, None] * QUANT_BLOCK + offset_quant[None, :],
             token_scale_ptr + chunk_offs[:, None],
+            SUPPORT_FP8E4NV_CAST,
         )
 
 
@@ -312,6 +295,7 @@ def _tiled_deepseek_v41_kv_quant(
     cache_block_size,
     TPP: tl.constexpr,  # tokens per program
     ins_ok,  # [TPP]
+    SUPPORT_FP8E4NV_CAST: tl.constexpr,
 ):
     """
     V4.1 (528 B/token, kv_mxfp8=true) -- RoPE is quantized as well, so the
@@ -344,6 +328,7 @@ def _tiled_deepseek_v41_kv_quant(
         + offset_quant[None, None, :],
         token_scale_ptr[:, None, None] + NOPE_QUANT_BLOCKS + repeats[None, :, None],
         ins_ok[:, None, None],
+        SUPPORT_FP8E4NV_CAST,
     )
     # quant nope
     for i in range(NOPE_QUANT_BLOCKS // ROPE_QUANT_BLOCKS):
@@ -360,6 +345,7 @@ def _tiled_deepseek_v41_kv_quant(
             + offset_quant[None, :],
             token_scale_ptr[:, None, None] + chunk_offs[None, :, None],
             ins_ok[:, None, None],
+            SUPPORT_FP8E4NV_CAST,
         )
 
 
@@ -383,6 +369,7 @@ def fused_qnorm_rope_kv_insert_kernel(
     num_heads: tl.constexpr,
     kv_block_stride,
     num_tokens_insert,
+    SUPPORT_FP8E4NV_CAST: tl.constexpr,
 ):
     HEAD_DIM: tl.constexpr = 512
     NOPE_DIM: tl.constexpr = 448
@@ -521,11 +508,21 @@ def fused_qnorm_rope_kv_insert_kernel(
     block_base = k_cache + block_idx * kv_block_stride
     if kv_mxfp8:
         _deepseek_v41_kv_quant(
-            qkv_blk_rope, kv_base, block_base, pos_in_block, cache_block_size
+            qkv_blk_rope,
+            kv_base,
+            block_base,
+            pos_in_block,
+            cache_block_size,
+            SUPPORT_FP8E4NV_CAST,
         )
     else:
         _deepseek_v4_kv_quant(
-            qkv_blk_rope, kv_base, block_base, pos_in_block, cache_block_size
+            qkv_blk_rope,
+            kv_base,
+            block_base,
+            pos_in_block,
+            cache_block_size,
+            SUPPORT_FP8E4NV_CAST,
         )
 
 
@@ -550,6 +547,7 @@ def _tiled_kernel(
     kv_block_stride,
     num_tokens_insert,
     TPP: tl.constexpr,  # tokens per program
+    SUPPORT_FP8E4NV_CAST: tl.constexpr,
 ):
     HEAD_DIM: tl.constexpr = 512
     NOPE_DIM: tl.constexpr = 448
@@ -587,7 +585,7 @@ def _tiled_kernel(
                 q_out
                 + tok[:, None, None] * q_head_padded * HEAD_DIM
                 + (lane_offs[None, :, None] * q_head_padded + slot_idx) * ELEMS_PER_LANE
-                + off[None, None, :],
+                + elem_offs[None, None, :],
                 0,
                 mask=tok_ok[:, None, None],
             )
@@ -620,7 +618,8 @@ def _tiled_kernel(
                 + (tok[:, None] * q_head_padded + slot_idx) * HEAD_DIM
                 + off[None, :],
                 q_blk.to(tl.bfloat16),
-                mask=tok_ok[:, None] & (off[None, :] < NOPE_DIM),
+                mask=tok_ok[:, None]
+                & (True if not apply_q_rope else (off[None, :] < NOPE_DIM)),
             )
         else:
             new_lane_offs = (slot_idx * WARP_SIZE + lane_offs) // num_heads
@@ -745,7 +744,14 @@ def _tiled_kernel(
         )
     else:
         _tiled_deepseek_v41_kv_quant(
-            rope, kv_base, block_base, pos_in_block, cache_block_size, TPP, ins_ok
+            rope,
+            kv_base,
+            k_cache + block_base,
+            pos_in_block,
+            cache_block_size,
+            TPP,
+            ins_ok,
+            SUPPORT_FP8E4NV_CAST,
         )
 
 
@@ -796,6 +802,7 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
     assert cos_sin_cache.dim() == 2 and cos_sin_cache.shape[1] == 64
     assert cos_sin_cache.dtype == torch.float32
 
+    SUPPORT_FP8E4NV_CAST = _check_support_fp8e4nv_cast()
     grid = num_tokens * (num_heads + 1)
     fused_qnorm_rope_kv_insert_kernel[(grid,)](
         q,
@@ -816,6 +823,7 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
         num_heads,
         k_cache.stride(0),
         num_tokens_insert,
+        SUPPORT_FP8E4NV_CAST=SUPPORT_FP8E4NV_CAST,
         num_warps=1,
         num_stages=2,
     )
@@ -905,6 +913,7 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2(
     else:
         q_out = q.new_empty([num_tokens, q_head_padded, 512])
 
+    SUPPORT_FP8E4NV_CAST = _check_support_fp8e4nv_cast()
     grid = num_tokens * (q_head_padded + 1)
     fused_qnorm_rope_kv_insert_kernel[(grid,)](
         q,
@@ -925,6 +934,7 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2(
         num_heads,
         k_cache.stride(0),
         num_tokens_insert,
+        SUPPORT_FP8E4NV_CAST=SUPPORT_FP8E4NV_CAST,
         num_warps=1,
         num_stages=2,
     )
@@ -959,6 +969,7 @@ def _fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_tiled(
     assert cos_sin_cache.dim() == 2 and cos_sin_cache.shape[1] == 64
     assert cos_sin_cache.dtype == torch.float32
 
+    SUPPORT_FP8E4NV_CAST = _check_support_fp8e4nv_cast()
     grid = triton.cdiv(num_tokens, TPP) * (num_heads + 1)
     _tiled_kernel[(grid,)](
         q,
@@ -980,6 +991,7 @@ def _fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_tiled(
         k_cache.stride(0),
         num_tokens_insert,
         TPP=TPP,
+        SUPPORT_FP8E4NV_CAST=SUPPORT_FP8E4NV_CAST,
         num_warps=num_warps,
         num_stages=2,
     )
@@ -1024,6 +1036,7 @@ def _fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_tiled_v2(
     else:
         q_out = q.new_empty([num_tokens, q_head_padded, 512])
 
+    SUPPORT_FP8E4NV_CAST = _check_support_fp8e4nv_cast()
     grid = triton.cdiv(num_tokens, TPP) * (q_head_padded + 1)
     _tiled_kernel[(grid,)](
         q,
@@ -1045,6 +1058,7 @@ def _fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_tiled_v2(
         k_cache.stride(0),
         num_tokens_insert,
         TPP=TPP,
+        SUPPORT_FP8E4NV_CAST=SUPPORT_FP8E4NV_CAST,
         num_warps=num_warps,
         num_stages=2,
     )

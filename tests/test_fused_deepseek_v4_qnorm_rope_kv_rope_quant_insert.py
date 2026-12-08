@@ -919,10 +919,11 @@ def test_matches_vllm_reference(num_tokens: int, n_heads: int, block_size: int):
 
 @pytest.mark.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert
 @pytest.mark.parametrize("n_heads", [16, 64])
+@pytest.mark.parametrize("is_q_interleaved", [False, True])
 @pytest.mark.parametrize("apply_q_norm", [False, True])
 @pytest.mark.parametrize("apply_q_rope", [False, True])
 def test_kv_mxfp8_and_q_interleaved(
-    n_heads: int, apply_q_norm: bool, apply_q_rope: bool
+    n_heads: int, is_q_interleaved: bool, apply_q_norm: bool, apply_q_rope: bool
 ):
     torch.manual_seed(5)
     device = flaggems_vllm.device
@@ -955,7 +956,7 @@ def test_kv_mxfp8_and_q_interleaved(
         apply_q_norm,
         True,  # kv_mxfp8
         apply_q_rope,
-        True,  # is_q_interleaved
+        is_q_interleaved,
     )
     q_out_res = fused_impl(
         q,
@@ -970,7 +971,7 @@ def test_kv_mxfp8_and_q_interleaved(
         apply_q_norm,
         True,  # kv_mxfp8
         apply_q_rope,
-        True,  # is_q_interleaved
+        is_q_interleaved,
     )
 
     _assert_close_by_token(q_out_res, q_out_ref, rtol=1e-2, atol=1e-2)

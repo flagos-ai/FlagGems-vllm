@@ -212,6 +212,8 @@ def gems_wrapper(
             slot_mapping,
             positions,
             cos_sin_cache,
+            eps,
+            block_size,
         )
         return q
 
