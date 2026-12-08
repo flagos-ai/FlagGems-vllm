@@ -68,6 +68,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.gdn_w8a16 import (
 from flaggems_vllm.runtime.backend._mthreads.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.runtime.backend._mthreads.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._mthreads.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -134,6 +137,9 @@ __all__ = [
     "gemma_rms_norm",
     "grouped_topk",
     "hc_combine",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
     "ihc_pre",
     "inplace_fused_experts",
     "mamba_mixer",

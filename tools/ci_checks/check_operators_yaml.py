@@ -22,6 +22,7 @@ Rules:
   4. id must be a non-empty string
   5. labels must be a non-empty list
   6. stages must be a non-empty list
+  7. (with --base) newly added ids must have every stage version >= MIN_NEW_STAGE_VERSION
 
 Exit codes:
   0 - all checks pass
@@ -31,12 +32,18 @@ Exit codes:
 
 import argparse
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 
 import yaml
 
 OPERATORS_YAML = Path("conf/operators.yaml")
+DEPRECATED_OPERATORS_YAML = Path("conf/deprecated_operators.yaml")
+
+# Minimum stage version required for operators newly added in a PR (next release tag: 0.4.0).
+MIN_NEW_STAGE_VERSION = (0, 4, 0)
 
 REQUIRED_FIELDS = {"id", "description", "for", "labels", "kind", "stages"}
 
@@ -62,6 +69,78 @@ def check_required_fields(ops: list[dict]) -> list[str]:
             if not isinstance(op["stages"], list) or len(op["stages"]) == 0:
                 errors.append(f"Operator '{op_id}': 'stages' must be a non-empty list")
     return errors
+
+
+def _parse_version(value) -> tuple[int, ...] | None:
+    """Parse '0.4' or '0.4.0' into a 3+ part tuple; return None if malformed."""
+    text = str(value).strip()
+    if not text:
+        return None
+    parts = text.split(".")
+    if not all(re.fullmatch(r"\d+", part) for part in parts):
+        return None
+    parsed = tuple(int(part) for part in parts)
+    if len(parsed) < len(MIN_NEW_STAGE_VERSION):
+        parsed = parsed + (0,) * (len(MIN_NEW_STAGE_VERSION) - len(parsed))
+    return parsed
+
+
+def check_new_op_stages(new_ops: list[dict]) -> list[str]:
+    """Check that every stage version of newly added operators is >= the minimum."""
+    errors = []
+    min_str = ".".join(map(str, MIN_NEW_STAGE_VERSION))
+    for op in new_ops:
+        op_id = op.get("id", "<unknown>")
+        stages = op.get("stages")
+        if not isinstance(stages, list):
+            continue  # reported by check_required_fields
+        for stage in stages:
+            if not isinstance(stage, dict) or not stage:
+                errors.append(
+                    f"Operator '{op_id}': stage entry {stage!r} must be a mapping "
+                    f"like {{beta: '{min_str}'}}"
+                )
+                continue
+            for name, version in stage.items():
+                parsed = _parse_version(version)
+                if parsed is None:
+                    errors.append(
+                        f"Operator '{op_id}': stage '{name}' has invalid version {version!r}"
+                    )
+                elif parsed < MIN_NEW_STAGE_VERSION:
+                    errors.append(
+                        f"Operator '{op_id}': stage '{name}' version {version} is below "
+                        f"the minimum {min_str} required for newly added operators"
+                    )
+    return errors
+
+
+def load_base_ids(base: str) -> set[str]:
+    """Return all operator ids present in the base commit's yaml files."""
+    verify = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{base}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if verify.returncode != 0:
+        raise ValueError(f"Invalid --base commit {base!r}: {verify.stderr.strip()}")
+
+    ids = set()
+    for path in (OPERATORS_YAML, DEPRECATED_OPERATORS_YAML):
+        result = subprocess.run(
+            ["git", "show", f"{base}:{path.as_posix()}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        if result.returncode != 0:
+            # File absent in base (e.g. deprecated yaml not yet created).
+            continue
+        data = yaml.safe_load(result.stdout)
+        if isinstance(data, dict) and isinstance(data.get("ops"), list):
+            ids.update(op.get("id") for op in data["ops"] if isinstance(op, dict))
+    return ids
 
 
 def check_duplicate_ids(ops: list[dict]) -> list[str]:
@@ -121,6 +200,13 @@ def main():
         action="store_true",
         help="Check all operators (for pre-commit use)",
     )
+    parser.add_argument(
+        "--base",
+        help="Base commit SHA. Operators whose id is absent from the base yaml are "
+        "treated as newly added and must use stage versions >= "
+        f"{'.'.join(map(str, MIN_NEW_STAGE_VERSION))}.",
+        default="",
+    )
     args = parser.parse_args()
 
     if not OPERATORS_YAML.exists():
@@ -128,7 +214,7 @@ def main():
         sys.exit(2)
 
     try:
-        with open(OPERATORS_YAML) as f:
+        with open(OPERATORS_YAML, encoding="utf-8") as f:
             data = yaml.safe_load(f)
     except yaml.YAMLError as e:
         print(f"::error::Failed to parse {OPERATORS_YAML}: {e}", file=sys.stderr)
@@ -158,6 +244,16 @@ def main():
     else:
         print("Checking required fields for all operators...")
         all_errors.extend(check_required_fields(ops))
+
+    if args.base:
+        try:
+            base_ids = load_base_ids(args.base)
+        except ValueError as e:
+            print(f"::error::{e}", file=sys.stderr)
+            sys.exit(2)
+        new_ops = [op for op in ops if op.get("id") not in base_ids]
+        print(f"Checking stage versions for {len(new_ops)} newly added operator(s)...")
+        all_errors.extend(check_new_op_stages(new_ops))
 
     # Enable sort order check
     sort_errors = check_sort_order(ops)

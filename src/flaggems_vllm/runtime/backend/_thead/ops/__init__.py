@@ -122,6 +122,9 @@ __all__ = [
     "get_num_sampled_and_rejected",
     "grouped_gemma_rmsnorm",
     "hc_combine",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
     "indexer_k_quant_and_cache",
     "inplace_fused_experts",
     "int8_einsum",
@@ -167,6 +170,9 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe import (  # noqa:
     fused_marlin_moe,
 )
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine import hc_combine
+from flaggems_vllm.runtime.backend._thead.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._thead.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._thead.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._thead.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )

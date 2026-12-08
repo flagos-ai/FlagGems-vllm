@@ -327,6 +327,9 @@ from flaggems_vllm.ops.fused_q_cutedsl import (
 )
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
+from flaggems_vllm.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.ops.hc_silu import hc_silu
 from flaggems_vllm.ops.kda_bounded import (
     chunk_kda_with_safe_gate,
     fused_recurrent_kda,
@@ -477,8 +480,11 @@ __all__ = [
     "gumbel_sample",
     "hadamard128",
     "hc_combine",
+    "hc_combine_norm",
     "hc_down_silu",
+    "hc_gate_mix",
     "hc_head_fused_kernel",
+    "hc_silu",
     "hc_split_sinkhorn",
     "ihc_post",
     "ihc_post_ref",
