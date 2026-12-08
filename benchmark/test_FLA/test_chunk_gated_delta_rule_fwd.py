@@ -147,7 +147,7 @@ class MetaXChunkMetadataBenchmark(Benchmark):
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX GDN metadata")
 def test_metax_gdn_metadata_benchmark():
     """Compare legacy skew readback with the host hint using operator timing."""
-    from flaggems_vllm.runtime.backend._metax.fused.gdn_chunk import (
+    from flaggems_vllm.runtime.backend._metax.ops.gdn_chunk import (
         chunk_gated_delta_rule_fwd,
     )
 

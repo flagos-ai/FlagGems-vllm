@@ -637,7 +637,7 @@ metax_only = pytest.mark.skipif(
 @pytest.mark.chunk_gated_delta_rule_fwd
 @metax_only
 def test_caller_metadata_preserves_output_and_state(monkeypatch, lengths, hint, dtype):
-    op = importlib.import_module("flaggems_vllm.runtime.backend._metax.fused.gdn_chunk")
+    op = importlib.import_module("flaggems_vllm.runtime.backend._metax.ops.gdn_chunk")
     wy = importlib.import_module("flaggems_vllm.ops.FLA.wy_fast")
     index = importlib.import_module("flaggems_vllm.ops.FLA.index")
     t = sum(lengths)
@@ -707,7 +707,7 @@ def test_caller_metadata_preserves_output_and_state(monkeypatch, lengths, hint, 
 @pytest.mark.chunk_gated_delta_rule_fwd
 @metax_only
 def test_invalid_hint_is_rejected(hint):
-    op = importlib.import_module("flaggems_vllm.runtime.backend._metax.fused.gdn_chunk")
+    op = importlib.import_module("flaggems_vllm.runtime.backend._metax.ops.gdn_chunk")
     q = torch.zeros(1, 64, 1, 128, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="chunk_skew_bucket"):
         op.chunk_gated_delta_rule_fwd_h_vmajor(
@@ -718,7 +718,7 @@ def test_invalid_hint_is_rejected(hint):
 @pytest.mark.chunk_gated_delta_rule_fwd
 @metax_only
 def test_metax_chunk_mapping_validation():
-    from flaggems_vllm.runtime.backend._metax.fused.gdn_chunk import (
+    from flaggems_vllm.runtime.backend._metax.ops.gdn_chunk import (
         _valid_chunk_metadata,
         _validate_chunks,
     )

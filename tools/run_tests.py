@@ -300,7 +300,7 @@ def _format_status(status, dur):
         "Passed": (GREEN, "OK"),
         "Failed": (RED, "FAILED"),
         "Timeout": (RED, "TIMEOUT"),
-        "Error": (RED, "ERROR"),
+        "Error": (RED, "FAILED"),
         "NotFound": (YELLOW, "NOTFOUND"),
         "Skipped": (YELLOW, "SKIPPED"),
     }
@@ -900,7 +900,7 @@ def run_accuracy_q(gpu_id, op):
     base = f'pytest -m "{op}" --record json --output accuracy_{op}.json'
     if op not in CFG.skip_cpu_tests:
         base += " --ref cpu"
-    cmd = base + " --continue-on-collection-errors -vs"
+    cmd = base + " --continue-on-collection-errors -v"
 
     accuracy_dir = ROOT.joinpath("tests")
     result_file = accuracy_dir / f"accuracy_{op}.json"
@@ -927,7 +927,7 @@ def run_accuracy_q(gpu_id, op):
 
     if not result_file.exists():
         return {
-            "status": "Error",
+            "status": "Failed" if code == 1 else "Error",
             "exit_code": code,
             "total": 0,
             "passed": 0,
@@ -944,6 +944,9 @@ def run_accuracy_q(gpu_id, op):
     result_file = dest
 
     result = parse_accuracy_data(result_file)
+    if code == 1:
+        # pytest also exits 1 when collection fails before any case is recorded.
+        result["status"] = "Failed"
     result["exit_code"] = code
     result["duration"] = dur
     result["data_file"] = str(result_file.relative_to(CFG.output_dir))
@@ -987,7 +990,7 @@ def run_benchmark_q(gpu_id, op):
 
     if not result_file.exists():
         return {
-            "status": "NotFound",
+            "status": "Failed" if code == 1 else "NotFound",
             "duration": dur,
             "exit_code": code,
             "data": {},
@@ -1004,6 +1007,8 @@ def run_benchmark_q(gpu_id, op):
         "data": {},
     }
     record.update(parse_perf_data(op, result_file))
+    if code == 1:
+        record["status"] = "Failed"
     return record
 
 
