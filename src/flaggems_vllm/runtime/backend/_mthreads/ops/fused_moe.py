@@ -3148,9 +3148,15 @@ def _grouped_gemm_kernel(
 
 try:
     import triton.experimental.tle.language as tle
+    from triton.experimental.tle import is_tle_supported
     from triton.tools.tensor_descriptor import TensorDescriptor
 
-    _HAS_TLE = True
+    # Importing TLE only proves the Python package is installed: the dense
+    # grouped GEMM also needs the backend to lower the pipe and warp-specialize
+    # primitives, so gate on the backend whitelist as well.
+    _HAS_TLE = is_tle_supported(
+        ("gpu.alloc", "gpu.copy", "gpu.wgmma", "gpu.warp_specialize", "pipe")
+    )
 except ImportError:  # pragma: no cover - older FlagTree builds
     tle = None
     TensorDescriptor = None
@@ -3343,6 +3349,28 @@ def _dense_get_buffers(M, E, H, n_inter, topk, device, dtype, max_tokens):
     return entry
 
 
+def _stream_is_capturing() -> bool:
+    """Whether the current stream is being captured into a graph."""
+    for api in (getattr(torch, "musa", None), getattr(torch, "cuda", None)):
+        probe = getattr(api, "is_current_stream_capturing", None) if api else None
+        if probe is not None:
+            try:
+                return bool(probe())
+            except Exception:  # pragma: no cover - backend without capture
+                return False
+    return False
+
+
+@triton.jit
+def _fill_m_indices_tail_kernel(
+    mi_ptr, total_ptr, nblocks, BM: tl.constexpr, BLOCK: tl.constexpr
+):
+    total = tl.load(total_ptr)
+    first = total // BM
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(mi_ptr + idx, 0, mask=(idx >= first) & (idx < nblocks))
+
+
 def _dense_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids):
     """Run the dense grouped (padded-contiguous) BF16/fp16 path."""
     M, H = hidden_states.shape
@@ -3384,7 +3412,17 @@ def _dense_fused_moe(hidden_states, w1, w2, topk_weights, topk_ids):
     _padded_offsets_kernel[(1,)](
         counts, offsets, E=E, BM=BM, BLOCK=triton.next_power_of_2(E)
     )
-    total = int(offsets[E].item())
+    if _stream_is_capturing():
+        # A capture cannot read the padded row count back to the host, so the
+        # captured graph runs on the worst-case bound and keeps the real total
+        # on the device: the extra blocks route to expert 0 and their rows are
+        # dropped by the unpermute (inv_perm stays negative for them).
+        total = max_tokens
+        _fill_m_indices_tail_kernel[(triton.cdiv(max_tokens // BM, 256),)](
+            m_indices, offsets[E:], max_tokens // BM, BM=BM, BLOCK=256
+        )
+    else:
+        total = int(offsets[E].item())
 
     _fill_m_indices_kernel[(E,)](offsets, counts, m_indices, E=E, BM=BM, BLOCK=256)
     _fill_neg_kernel[(triton.cdiv(total, 1024),)](row_token, total, BLOCK=1024)
