@@ -350,14 +350,14 @@ else:
         else:
             pass
         q_ptr = Q + batch * qb + heads[:, None] * qh + dims[None, :]
-        if HAS_ROPE and V32_ACC_LAYOUT is not None:
+        if V32_ACC_LAYOUT is not None:
             q_ptr = tle.gpu.set_layout(
                 q_ptr,
                 tle.gpu.BlockEncoding([1, 16], [1, 32], [PRODUCER_WARPS, 1], [1, 0]),
             )
         # Unaligned tensors still have a contiguous last dimension, but a row
         # can start between cp.async segments. Keep these loads synchronous.
-        sync_q: tl.constexpr = HAS_ROPE and not ALIGNED_Q
+        sync_q: tl.constexpr = not ALIGNED_Q
         query = tl.load(
             q_ptr, eviction_policy="" if sync_q else "evict_first", volatile=sync_q
         )
@@ -487,7 +487,7 @@ else:
                         + columns[None, :],
                         valid[:, None],
                         0.0,
-                        volatile=HAS_ROPE,
+                        volatile=True,
                     )
                     tl.store(
                         tle.gpu.local_ptr(
@@ -535,7 +535,7 @@ else:
             tle.gpu.barrier_arrive(kfull[1])
 
     @triton.constexpr_function
-    def sparse_v32_qk_asm():
+    def sparse_v32_qk_asm(has_rope):
         # Hopper WGMMA descriptors use 16-byte units. The 128-byte swizzle
         # spans four FP8 K32 instructions; the next Q/K slab has 64/128 rows.
         acc = "{" + ",".join(f"${i}" for i in range(64)) + "}"
@@ -543,7 +543,7 @@ else:
         for name, operand in (("q", 128), ("k", 192), ("rq", 256), ("rk", 320)):
             lines += [f"bfe.u32 tmp, ${operand}, 4, 14;", f"cvt.u64.u32 {name}, tmp;"]
         lines.append("wgmma.fence.sync.aligned;")
-        for rope in (False, True):
+        for rope in ((False, True) if has_rope else (False,)):
             op = "m64n128k16.f32.bf16.bf16" if rope else "m64n128k32.f32.e4m3.e4m3"
             for tile in range(4 if rope else 16):
                 base = (1 << 62) | (64 << 32)
@@ -565,10 +565,10 @@ else:
     V32_QK_CONSTRAINTS = tl.constexpr(",".join(["=f"] * 64 + ["r"] * 320))
 
     @triton.jit
-    def sparse_v32_qk(sq, sk, sr, skr):
+    def sparse_v32_qk(sq, sk, sr, skr, HAS_ROPE: tl.constexpr):
         carrier = tle.gpu.set_layout(tl.full((64, 128), 0, tl.uint32), V32_ACC_LAYOUT)
         return tl.inline_asm_elementwise(
-            sparse_v32_qk_asm(),
+            sparse_v32_qk_asm(HAS_ROPE),
             V32_QK_CONSTRAINTS,
             [
                 carrier,
@@ -696,8 +696,8 @@ else:
         for step in range(split_blocks):
             meta_buf = step % 2
             tle.gpu.barrier_wait(kfull[0])
-            if HAS_ROPE and V32_ACC_LAYOUT is not None:
-                logits = sparse_v32_qk(sq, sk.slot(0), sr, skr.slot(0))
+            if V32_ACC_LAYOUT is not None:
+                logits = sparse_v32_qk(sq, sk.slot(0), sr, skr.slot(0), HAS_ROPE)
             else:
                 content_logits = tle.gpu.wgmma(
                     sq, sk.slot(0), out_dtype=tl.float32, trans_b=True
@@ -753,7 +753,7 @@ else:
             tle.gpu.barrier_arrive(pfull[0])
             tle.gpu.barrier_arrive(pfull[1])
             acc0 *= beta[:, None]
-            if HAS_ROPE and V32_ACC_LAYOUT is not None:
+            if V32_ACC_LAYOUT is not None:
                 acc0 = sparse_v32_pv(sp, sv0, acc0, 0)
             else:
                 for half in tl.static_range(2):
@@ -893,7 +893,7 @@ else:
                         tle.gpu.barrier_arrive(vfull[outer])
                     else:
                         tle.gpu.barrier_arrive(kfree[outer])
-            if HAS_ROPE and V32_ACC_LAYOUT is not None:
+            if V32_ACC_LAYOUT is not None:
                 tle.gpu.barrier_wait(pfull[0])
                 correction = tl.load(tle.gpu.local_ptr(alpha.slot(0)))
                 tle.gpu.barrier_wait(pfull[1])
@@ -3597,9 +3597,15 @@ else:
         ):
             raise ValueError("Model1 tensors must share a CUDA device")
 
-        if topk == 128 or (topk == 640 and batch <= 16):
-            # Split a short query over output bands; a 640-key query
-            # instead supplies enough CTAs by splitting its selected keys.
+        # Each CTA handles 128 keys. Split long lists when the batch alone
+        # would leave most SMs idle, and merge their partials by output band.
+        use_key_pairs = (
+            topk == 128
+            or (topk == 640 and batch <= 16)
+            or (heads == 64 and topk == 640 and batch <= 64)
+            or (heads == 64 and topk == 8320 and batch <= 16)
+        )
+        if use_key_pairs:
             out = q_rope.new_empty((batch, 1, heads, 512))
             lse = q_scale.new_empty((batch, heads, 1))
             key_splits = topk // 128
@@ -3631,8 +3637,9 @@ else:
                 num_stages=1,
             )
             if key_splits > 1:
-                merge[(batch, heads, 1)](
-                    part, stats, out, lse, heads, key_splits, 512, num_warps=2
+                merge_width = 64 if key_splits > 8 else 512
+                merge[(batch, heads, 512 // merge_width)](
+                    part, stats, out, lse, heads, key_splits, merge_width, num_warps=2
                 )
             return out, lse
 
@@ -4102,13 +4109,17 @@ else:
             repair_flags,
             HAS_ROPE=has_rope,
             ALIGNED_Q=(
-                has_rope
-                and q_nope.data_ptr() % 16 == 0
+                q_nope.data_ptr() % 16 == 0
                 and q_nope.stride(0) % 16 == 0
                 and q_nope.stride(2) % 16 == 0
-                and q_rope.data_ptr() % 16 == 0
-                and q_rope.stride(0) % 8 == 0
-                and q_rope.stride(2) % 8 == 0
+                and (
+                    not has_rope
+                    or (
+                        q_rope.data_ptr() % 16 == 0
+                        and q_rope.stride(0) % 8 == 0
+                        and q_rope.stride(2) % 8 == 0
+                    )
+                )
             ),
             CAN_ASYNC_ROPE=(
                 has_rope

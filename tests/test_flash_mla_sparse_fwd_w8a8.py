@@ -574,8 +574,9 @@ def test_mthreads_v32_nan_in_unselected_sentinel(rows, cache_component):
     not HAS_CUDA_FP8_MLA, reason="FP8 MLA requires NVIDIA Hopper and TLE"
 )
 @pytest.mark.parametrize("unaligned", [(0, 1), (2, 3)], ids=["query", "cache"])
-def test_v32_unaligned_rows(unaligned):
-    inputs = make_sparse_inputs((32, 64, 576, 2048, 1, 128, 512, False, False, 13))
+@pytest.mark.parametrize("qk_dim", [512, 576])
+def test_v32_unaligned_rows(unaligned, qk_dim):
+    inputs = make_sparse_inputs((32, 64, qk_dim, 2048, 1, 128, 512, False, False, 13))
     packed = list(quantize_sparse_fp8_fixture(*inputs))
     for index in unaligned:
         tensor = packed[index]
