@@ -14,9 +14,9 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.kda_recoverssm_verify import _make_kda_verify
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.kda_recoverssm import make_kda_verify
 
 
 @lru_cache(maxsize=None)
@@ -727,4 +727,4 @@ def _launch(kernel_args, batch, num_heads, device, **meta):
     )
 
 
-kda_recoverssm_verify = make_kda_verify(_launch)
+kda_recoverssm_verify = _make_kda_verify(_launch)
