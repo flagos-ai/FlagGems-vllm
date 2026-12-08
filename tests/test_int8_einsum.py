@@ -23,7 +23,12 @@ from benchmark.test_int8_einsum import (
     _make_block_einsum_inputs,
 )
 
+from .accuracy_utils import gems_assert_close
 from .conftest import QUICK_MODE
+
+pytestmark = pytest.mark.skipif(
+    not _einsum_low_precision_available(), reason="requires an INT8 einsum backend"
+)
 
 _EINSUM_BATCHES = (1, 4, 8, 16, 32, 64, 128)
 if not QUICK_MODE:
@@ -33,10 +38,19 @@ _EINSUM_BLOCK_SHAPES = [
 ]
 
 
+def reference_int8_einsum(
+    x: torch.Tensor, xs: torch.Tensor, y: torch.Tensor, ys: torch.Tensor
+) -> torch.Tensor:
+    kk = torch.arange(x.shape[2]) // 128
+    nn = torch.arange(y.shape[1]) // 128
+    return torch.einsum(
+        "bhr,hdr->bhd",
+        x.cpu().float() * xs.cpu()[:, :, kk],
+        y.cpu().float() * ys.cpu()[:, nn, :][:, :, kk],
+    )
+
+
 @pytest.mark.fp8_einsum
-@pytest.mark.skipif(
-    not _einsum_low_precision_available(), reason="requires Hygon, MetaX or PPU INT8"
-)
 @pytest.mark.parametrize("shape", _EINSUM_BLOCK_SHAPES)
 def test_accuracy_int8_einsum(shape):
     x, xs, y, ys, xf, yf = _make_block_einsum_inputs(
@@ -48,12 +62,14 @@ def test_accuracy_int8_einsum(shape):
     assert torch.isfinite(out).all()
     rows = torch.linspace(0, b - 1, min(b, 32), device=x.device).long()
     cols = torch.linspace(0, d - 1, min(d, 32), device=x.device).long()
-    kk = torch.arange(r, device=x.device) // 128
-    xd = x[rows].float() * xs[rows][:, :, kk]
-    yd = y[:, cols].float() * ys[:, cols // 128, :][:, :, kk]
+    kk = torch.arange(r) // 128
+    xd = x[rows].cpu().float() * xs[rows].cpu()[:, :, kk]
+    yd = y[:, cols].cpu().float() * ys[:, cols // 128, :].cpu()[:, :, kk]
     ref = torch.einsum("bhr,hdr->bhd", xd, yd)
-    original = torch.einsum("bhr,hdr->bhd", xf[rows].float(), yf[:, cols].float())
-    sampled = out[rows][:, :, cols].float()
+    original = torch.einsum(
+        "bhr,hdr->bhd", xf[rows].cpu().float(), yf[:, cols].cpu().float()
+    )
+    sampled = out[rows][:, :, cols].cpu().float()
     nrms = ((sampled - ref).square().mean() / ref.square().mean()).sqrt().item()
     total = (
         ((sampled - original).square().mean() / original.square().mean()).sqrt().item()
@@ -66,7 +82,7 @@ def test_accuracy_int8_einsum(shape):
     # Validate the floating precision route for the same layouts, including
     # the largest interleaved input whose element offsets exceed int32.
     floating = _gems_einsum_bf16_wrapper(xf, None, yf, None, xf, yf)
-    floating_sample = floating[rows][:, :, cols].float()
+    floating_sample = floating[rows][:, :, cols].cpu().float()
     floating_nrms = (
         ((floating_sample - original).square().mean() / original.square().mean())
         .sqrt()
@@ -77,8 +93,8 @@ def test_accuracy_int8_einsum(shape):
 
 @pytest.mark.einsum
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("hygon", "thead"),
-    reason="Hygon DCU or PPU precision dispatch",
+    flaggems_vllm.vendor_name not in ("hygon", "thead", "ascend"),
+    reason="Hygon, PPU or Ascend precision dispatch",
 )
 @pytest.mark.parametrize("shape", [(3, 2, 129, 33), (16, 4, 256, 128)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -90,18 +106,29 @@ def test_einsum_precision_route(shape, dtype):
     out = flaggems_vllm.int8_einsum(
         "bhr,hdr->bhd", x, None, y, None, output_dtype=dtype
     )
-    ref = torch.einsum("bhr,hdr->bhd", x.float(), y.float())
-    error = ((out.float() - ref).square().mean() / ref.square().mean()).sqrt()
+    ref = torch.einsum("bhr,hdr->bhd", x.cpu().float(), y.cpu().float())
+    error = ((out.cpu().float() - ref).square().mean() / ref.square().mean()).sqrt()
     assert error.item() < 0.01
 
 
 @pytest.mark.fp8_einsum
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("hygon", "metax", "thead"),
-    reason="Hygon, MetaX or PPU INT8",
-)
 @pytest.mark.parametrize("layout", ["contiguous", "offset", "padded", "broadcast"])
-@pytest.mark.parametrize("shape", [(16, 2, 64, 32), (32, 2, 128, 128), (3, 2, 129, 33)])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (16, 2, 64, 32),
+        (32, 2, 128, 128),
+        (3, 2, 129, 33),
+        (24, 1, 4096, 129),
+        (256, 1, 4096, 128),
+        (64, 1, 4096, 128),
+        (128, 1, 4096, 128),
+        (40, 1, 4096, 1024),
+        (96, 1, 4096, 1024),
+        (1, 1, 4096, 1024),
+        (2, 1, 4096, 1024),
+    ],
+)
 def test_int8_einsum_layouts(shape, layout):
     torch.manual_seed(0)
     b, h, r, d = shape
@@ -125,20 +152,29 @@ def test_int8_einsum_layouts(shape, layout):
     xs = torch.rand((b, h, (r + 127) // 128), device=x.device) * 0.01
     ys = torch.rand((h, (d + 127) // 128, (r + 127) // 128), device=x.device) * 0.01
     out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
-    kk = torch.arange(r, device=x.device) // 128
-    nn = torch.arange(d, device=x.device) // 128
-    ref = torch.einsum(
-        "bhr,hdr->bhd", x.float() * xs[:, :, kk], y.float() * ys[:, nn, :][:, :, kk]
-    )
-    nrms = ((out.float() - ref).square().mean() / ref.square().mean()).sqrt()
+    ref = reference_int8_einsum(x, xs, y, ys)
+    nrms = ((out.cpu().float() - ref).square().mean() / ref.square().mean()).sqrt()
     assert torch.isfinite(out).all() and nrms.item() < 0.10
 
 
 @pytest.mark.fp8_einsum
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("hygon", "metax", "thead"),
-    reason="Hygon, MetaX or PPU INT8",
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend scale-cache layout regression"
 )
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_int8_einsum_strided_scales_ascend(dtype):
+    torch.manual_seed(894)
+    x = torch.randint(
+        -128, 128, (96, 1, 4096), device=flaggems_vllm.device, dtype=torch.int8
+    )
+    y = torch.randint(-128, 128, (1, 1024, 4096), device=x.device, dtype=torch.int8)
+    xs = (torch.randn((96, 1, 64), device=x.device) * 0.01).to(dtype)[:, :, ::2]
+    ys = (torch.randn((1, 8, 64), device=x.device) * 0.01).to(dtype)[:, :, ::2]
+    out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    gems_assert_close(out.cpu(), reference_int8_einsum(x, xs, y, ys), torch.bfloat16)
+
+
+@pytest.mark.fp8_einsum
 @pytest.mark.parametrize(
     "shape", [(0, 2, 128, 32), (3, 0, 128, 32), (3, 2, 0, 32), (3, 2, 128, 0)]
 )
@@ -169,10 +205,6 @@ def test_int8_einsum_empty(shape, dtype):
 
 
 @pytest.mark.fp8_einsum
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("hygon", "metax", "thead"),
-    reason="Hygon, MetaX or PPU INT8",
-)
 def test_int8_einsum_validation_and_extremes():
     x = torch.full((16, 2, 64), -128, dtype=torch.int8, device=flaggems_vllm.device)
     y = torch.full((2, 32, 64), 127, dtype=torch.int8, device=x.device)
@@ -180,11 +212,55 @@ def test_int8_einsum_validation_and_extremes():
     xs = torch.full((16, 2, 1), 0.5, device=x.device)
     ys = torch.full((2, 1, 1), 0.25, device=x.device)
     out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
-    ref = (torch.einsum("bhr,hdr->bhd", x.float(), y.float()) * 0.125).bfloat16()
-    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    ref = (
+        torch.einsum("bhr,hdr->bhd", x.cpu().float(), y.cpu().float()) * 0.125
+    ).bfloat16()
+    gems_assert_close(out.cpu(), ref, ref.dtype, rtol=0, atol=0)
     with pytest.raises(ValueError, match="equation|supports"):
         flaggems_vllm.int8_einsum("bij,bjk->bik", x, xs, y, ys)
     with pytest.raises(ValueError, match="scale"):
         flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, None, y, ys)
     with pytest.raises(TypeError, match="matching"):
         flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y.float(), ys)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend grouped pipeline"
+)
+@pytest.mark.parametrize(
+    "batch",
+    [1, 2, 17, 32, 33, 49, 64, 65, 97, 128, 129, 161, 257, 321, 401, 481, 512],
+)
+@pytest.mark.parametrize("layout", ["contiguous", "aligned_offset", "offset"])
+def test_int8_einsum_grouped_ascend(batch, layout):
+    torch.manual_seed(19)
+    storage = torch.randint(
+        -128, 128, (batch * 4096 + 32,), dtype=torch.int8, device=flaggems_vllm.device
+    )
+    start = {"contiguous": 0, "aligned_offset": 32, "offset": 1}[layout]
+    x = storage[start : start + batch * 4096].view(batch, 1, 4096)
+    y = torch.randint(-128, 128, (1, 1024, 4096), device=x.device, dtype=torch.int8)
+    xs = torch.randn((batch, 1, 32), device=x.device) * 0.01
+    ys = torch.randn((1, 8, 32), device=x.device) * 0.01
+    out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    assert out.is_contiguous() and torch.isfinite(out).all()
+    gems_assert_close(out.cpu(), reference_int8_einsum(x, xs, y, ys), torch.bfloat16)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend grouped pipeline"
+)
+@pytest.mark.parametrize("batch", [1, 40, 129, 321, 512])
+def test_int8_einsum_grouped_cancellation_ascend(batch):
+    x = torch.zeros((batch, 1, 4096), dtype=torch.int8, device=flaggems_vllm.device)
+    x[:, :, :128] = 127
+    x[:, :, 128:256] = -127
+    x[:, :, 128] = -126
+    y = torch.full((1, 1024, 4096), 127, dtype=torch.int8, device=x.device)
+    xs = torch.full((batch, 1, 32), 1 / 256, device=x.device)
+    ys = torch.ones((1, 8, 32), device=x.device)
+    out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    expected = torch.full_like(out, 127 / 256)
+    gems_assert_close(out, expected, torch.bfloat16)

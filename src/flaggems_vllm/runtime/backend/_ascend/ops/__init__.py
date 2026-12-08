@@ -115,6 +115,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score import (
 from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import (
     indexer_k_quant_and_cache,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._ascend.ops.insert_context_kv import (
     insert_context_kv,
 )
@@ -266,6 +267,7 @@ __all__ = [
     "indexer_k_quant_and_cache",
     "inplace_fused_experts",
     "insert_context_kv",
+    "int8_einsum",
     "kda_gate_cumsum_triton",
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
