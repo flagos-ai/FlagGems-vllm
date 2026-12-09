@@ -1,12 +1,3 @@
-import warnings
-
-import pytest
-import torch
-
-import flaggems_vllm
-
-from . import base
-
 # Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,7 +11,14 @@ from . import base
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import warnings
 
+import pytest
+import torch
+
+import flaggems_vllm
+
+from . import base
 
 vendor = flaggems_vllm.vendor_name
 _DISABLED_BASELINE_VENDORS = ("iluvatar", "thead", "hygon")
@@ -45,12 +43,7 @@ try:
             return q_out, kv_out
 
         reference_fused_q_kv_rmsnorm = _npu_fused_q_kv_rmsnorm
-    elif (
-        vendor == "iluvatar"
-        or vendor == "thead"
-        or vendor == "hygon"
-        or vendor == "nvidia"
-    ):
+    elif vendor == "nvidia":
 
         from vllm.models.deepseek_v4.common.ops import (
             fused_q_kv_rmsnorm as reference_fused_q_kv_rmsnorm,
