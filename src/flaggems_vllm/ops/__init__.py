@@ -327,6 +327,7 @@ from flaggems_vllm.ops.fused_q_cutedsl import (
 )
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
+from flaggems_vllm.ops.hc_collapse import hc_collapse
 from flaggems_vllm.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.ops.hc_silu import hc_silu
@@ -480,6 +481,7 @@ __all__ = [
     "grouped_topk",
     "gumbel_sample",
     "hadamard128",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",

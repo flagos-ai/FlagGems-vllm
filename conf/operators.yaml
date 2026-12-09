@@ -1811,6 +1811,17 @@ ops:
     - Sampling
   stages:
     - alpha: '5.4'
+- id: hc_collapse
+  description: Collapse BF16 hyperconnection streams using FP32 pre-mix weights and FP32 accumulation.
+  for:
+  - vllm_metax.model_executor.kernels.mhc.torch.mhc_pre_apply_mix_ref
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: hc_combine
   description: Pure hyperconnection combine with optional FP32 sigmoid injection gating.
   for:
