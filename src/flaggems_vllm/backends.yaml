@@ -192,6 +192,25 @@ backends:
       - attrs==25.3.0
       - psutil==7.0.0
 
+  ascend-cann921:
+    vendor: ascend
+    python: "3.12"
+    vllm_note: >-
+      vLLM 0.32.0+flagos and vllm-ascend 0.32.0rc1 ship in the FlagOS CANN 9.2.1
+      image; install them from that image and run
+      `tools/setup.sh --no-venv ascend-cann921` on top.
+    env_source:
+      - /usr/local/Ascend/ascend-toolkit/set_env.sh
+    deps:
+      - cann-shmem==1.6.0
+      - torch==2.13.0+cpu
+      - torch-npu==2.13.0
+      - torchvision==0.28.0+cpu
+      - torchaudio==2.11.0+cpu
+      - decorator==5.3.1
+      - attrs==24.2.0
+      - psutil==6.0.0
+
   # ---------------------------------------------------------------------------
   # Hygon DCU
   # ---------------------------------------------------------------------------
