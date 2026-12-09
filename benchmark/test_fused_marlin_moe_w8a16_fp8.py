@@ -12,8 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
+from itertools import groupby
+from operator import itemgetter
+from pathlib import Path
+
 import pytest
 import torch
+
+import flaggems_vllm
 
 try:
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
@@ -38,16 +45,22 @@ except ImportError:
 
 # vLLM 0.6.2 on Hygon registers no Marlin MoE ops (torch.ops._moe_C is empty),
 # so the Hygon path compares against the native Triton fused_experts kernel.
+# vLLM-MetaX 0.23's fused_experts wrapper reads a quant config field vLLM
+# no longer has, so MetaX calls outplace_fused_experts.
 try:
-    from vllm.model_executor.layers.fused_moe.fused_moe import (
-        fused_experts as vllm_fused_experts,
-    )
+    if flaggems_vllm.vendor_name == "metax":
+        from vllm_metax.model_executor.layers.fused_moe.fused_moe import (
+            outplace_fused_experts as vllm_fused_experts,
+        )
+    else:
+        from vllm.model_executor.layers.fused_moe.fused_moe import (
+            fused_experts as vllm_fused_experts,
+        )
 
     HAS_VLLM_FUSED_EXPERTS = True
 except ImportError:
     HAS_VLLM_FUSED_EXPERTS = False
 
-import flaggems_vllm
 from flaggems_vllm.ops.fused_marlin_moe import QUANT_TYPE_FP8_E4M3, fused_marlin_moe
 from flaggems_vllm.runtime import torch_device_fn
 
@@ -55,19 +68,17 @@ from . import base
 
 
 def is_supported_device():
-    if flaggems_vllm.vendor_name in ("hygon", "mthreads"):
-        return True
-    if flaggems_vllm.device != "cuda":
+    if flaggems_vllm.vendor_name in ("hygon", "metax", "mthreads", "thead"):
+        return flaggems_vllm.fused_marlin_moe is not fused_marlin_moe
+    if flaggems_vllm.vendor_name != "nvidia" or flaggems_vllm.device != "cuda":
         return False
-    major, minor = torch.cuda.get_device_capability()
-    sm_version_num = major * 10 + minor
-    return 90 <= sm_version_num < 100
+    return torch.cuda.get_device_capability()[0] == 9
 
 
 SUPPORTED_DEVICE = is_supported_device()
 HAS_REQUIRED_VLLM = (
     HAS_VLLM_FUSED_EXPERTS
-    if flaggems_vllm.vendor_name in ("hygon", "mthreads")
+    if flaggems_vllm.vendor_name in ("hygon", "metax", "mthreads")
     else HAS_VLLM_FUSED_MARLIN_MOE
 )
 GROUP_SIZE = 128
@@ -209,10 +220,9 @@ def _hygon_verify(op_name, config, inputs):
     """Check both implementations against the fp32 reference before timing."""
     (hidden_states, w1_bf16, w2_bf16, _, _, _, _, _, _, topk_weights, topk_ids) = inputs
     expected = _hygon_reference(hidden_states, w1_bf16, w2_bf16, topk_weights, topk_ids)
-    checks = (
-        ("flaggems", _gems_call_fp8(*inputs)),
-        ("vllm", _vllm_baseline_fp8(*inputs)),
-    )
+    checks = [("flaggems", _gems_call_fp8(*inputs))]
+    if HAS_REQUIRED_VLLM:
+        checks.append(("vllm", _vllm_baseline_fp8(*inputs)))
     errors = []
     for name, output in checks:
         rms, peak = _hygon_relative_errors(output, expected)
@@ -285,21 +295,52 @@ def _marlin_repack_per_expert_fp8(w_q, scales, dtype):
 class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
     """Compare the same E4M3 codes/scales in native and Marlin-repacked layouts."""
 
+    DEFAULT_SHAPE_DESC = "M, E, K, N, topk"
+    # Focus core W8A16 shapes on decode and small/medium prefill (M <= 1024),
+    # aligning with the memory-bound regime targeted by weight-only Marlin MoE.
+    DEFAULT_SHAPES = [
+        (tokens, experts, hidden, intermediate, topk)
+        for experts, hidden, intermediate, topk in (
+            (8, 4096, 14336, 2),  # Mixtral-8x7B
+            (256, 7168, 2048, 8),  # DeepSeek-V3 (TP=8)
+            (512, 4096, 1024, 10),  # Qwen3.5-397B-A17B
+            (256, 4096, 2048, 6),  # DeepSeek-V4-Flash
+        )
+        for tokens in (1, 16, 64, 256, 1024)
+    ]
+
     def __init__(self, op_name, torch_op, dtypes):
         super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
+        if not HAS_REQUIRED_VLLM:
+            # Without the vLLM baseline, time the FlagGems kernel only.
+            self.metrics = ["latency"]
         self._weight_cache = {}
+        self._active_input = None
+        self._active_case = None
+
+    def unpack_to_args_kwargs(self, input_tuple):
+        args, kwargs = super().unpack_to_args_kwargs(input_tuple)
+        self._active_case = (args, kwargs)
+        return args, kwargs
+
+    def _release_active_case(self):
+        if self._active_input is not None:
+            self._active_input.clear()
+            self._active_input = None
+        if self._active_case is not None:
+            self._active_case[0].clear()
+            self._active_case[1].clear()
+            self._active_case = None
 
     def set_shapes(self, shape_file_path=None):
-        self.shapes = [
-            (tokens, experts, hidden, intermediate, topk)
-            for experts, hidden, intermediate, topk in (
-                (8, 4096, 14336, 2),  # Mixtral-8x7B
-                (256, 7168, 2048, 8),  # DeepSeek-V3 (TP=8)
-                (512, 4096, 1024, 10),  # Qwen3.5-397B-A17B
-                (256, 4096, 2048, 6),  # DeepSeek-V4-Flash
-            )
-            for tokens in (1, 16, 64, 256, 1024, 4096, 16384)
-        ]
+        if (
+            shape_file_path
+            and Path(shape_file_path).resolve()
+            != Path(__file__).with_name("core_shapes.yaml").resolve()
+        ):
+            return super().set_shapes(shape_file_path)
+        self.shapes = self.DEFAULT_SHAPES.copy()
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
 
     def get_input_iter(self, cur_dtype):
         if flaggems_vllm.vendor_name == "nvidia":
@@ -324,13 +365,6 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
         weights = None
         for config in self.shapes:
             num_tokens, num_experts, hidden_size, intermediate_size, top_k = config
-            if num_tokens * top_k > 16384:
-                # The Hygon kernel allocates route workspaces of O(E * routes).
-                print(
-                    f"Skipping {config}: Hygon fused Marlin MoE supports at "
-                    "most 16384 routes"
-                )
-                continue
             next_geometry = (num_experts, hidden_size, intermediate_size)
             if geometry != next_geometry:
                 # Drop the previous geometry's tensors before allocating the new
@@ -341,7 +375,8 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
                 weights = _make_hygon_weights(
                     num_experts, hidden_size, intermediate_size, dtype
                 )
-                _hygon_ensure_vllm_expert_offset_int64([weights[4], weights[5]])
+                if HAS_REQUIRED_VLLM:
+                    _hygon_ensure_vllm_expert_offset_int64([weights[4], weights[5]])
                 geometry = next_geometry
             w1, w2, w1_scale, w2_scale, w1_bf16, w2_bf16 = weights
             torch.manual_seed(7 + num_tokens)
@@ -384,6 +419,9 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
         if cached is not None:
             return cached
         self._weight_cache.clear()
+        self._release_active_case()
+        gc.collect()
+        torch_device_fn.empty_cache()
 
         w1_fp = (
             torch.randn(
@@ -407,7 +445,10 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
         )
         w1_q_fp8, w1_scale_fp8 = _quantize_per_expert_fp8(w1_fp)
         w2_q_fp8, w2_scale_fp8 = _quantize_per_expert_fp8(w2_fp)
-        if flaggems_vllm.vendor_name == "mthreads":
+        if not HAS_REQUIRED_VLLM:
+            # Latency-only run: no baseline weights are needed.
+            w1_q_marlin = w1_scale_marlin = w2_q_marlin = w2_scale_marlin = None
+        elif flaggems_vllm.vendor_name in ("metax", "mthreads"):
             # Reuse the source buffers for the baseline's decoded weights.
             for quantized, scale, decoded in (
                 (w1_q_fp8, w1_scale_fp8, w1_fp),
@@ -464,7 +505,7 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
         topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
 
-        inputs = (
+        inputs = [
             hidden_states,
             w1_q_marlin,
             w2_q_marlin,
@@ -476,7 +517,8 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
             w2_scale_fp8,
             topk_weights,
             topk_ids,
-        )
+        ]
+        self._active_input = inputs
         yield inputs
 
 
@@ -495,7 +537,7 @@ def _vllm_baseline_fp8(
 ):
     """Baseline: vLLM's CUDA Marlin fused_marlin_moe (NVIDIA) or native BF16
     fused_experts (Hygon)."""
-    if flaggems_vllm.vendor_name in ("hygon", "mthreads"):
+    if flaggems_vllm.vendor_name in ("hygon", "metax", "mthreads"):
         return vllm_fused_experts(
             hidden_states,
             w1_q_marlin,
@@ -530,12 +572,7 @@ def _gems_call_fp8(
     topk_weights,
     topk_ids,
 ):
-    gems_op = (
-        flaggems_vllm.fused_marlin_moe
-        if flaggems_vllm.vendor_name in ("hygon", "mthreads")
-        else fused_marlin_moe
-    )
-    return gems_op(
+    return flaggems_vllm.fused_marlin_moe(
         bias1=None,
         bias2=None,
         quant_type_id=QUANT_TYPE_FP8_E4M3,
@@ -549,16 +586,193 @@ def _gems_call_fp8(
     )
 
 
+class _PpuMarlinFP8Benchmark(base.Benchmark):
+    """PPU-ZW810E FP8 benchmark comparing FlagGems against vLLM-SAIL DeepGEMM."""
+
+    DEFAULT_SHAPE_DESC = "M, E, K, N, topk"
+
+    def __init__(self, shapes):
+        super().__init__(
+            "fused_marlin_moe_w8a16", self.native_apply, dtypes=[torch.bfloat16]
+        )
+        self.base_variant = "fp8"
+        self.DEFAULT_SHAPES = shapes
+        self._active_case = None
+        self.set_gems(self.gems_apply)
+
+    def unpack_to_args_kwargs(self, input_tuple):
+        args, kwargs = super().unpack_to_args_kwargs(input_tuple)
+        self._active_case = (args, kwargs)
+        return args, kwargs
+
+    def set_shapes(self, shape_file_path=None):
+        if (
+            shape_file_path
+            and Path(shape_file_path).resolve()
+            != Path(__file__).with_name("core_shapes.yaml").resolve()
+        ):
+            return super().set_shapes(shape_file_path)
+        self.shapes = self.DEFAULT_SHAPES.copy()
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
+
+    @staticmethod
+    def native_apply(x, w1, w2, s1, s2, routing, ids, *, kernel, native_weights):
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        return kernel.apply(
+            x,
+            *native_weights,
+            routing,
+            ids,
+            MoEActivation.SILU,
+            w1.shape[0],
+            None,
+            False,
+        )
+
+    @staticmethod
+    def gems_apply(x, w1, w2, s1, s2, routing, ids, **kwargs):
+        return flaggems_vllm.fused_marlin_moe(
+            x,
+            w1,
+            w2,
+            None,
+            None,
+            s1,
+            s2,
+            routing,
+            ids,
+            QUANT_TYPE_FP8_E4M3,
+            group_size=GROUP_SIZE,
+        )
+
+    def record_shapes(self, x, w1, w2, s1, s2, routing, ids, **kwargs):
+        return {
+            "weights": self.base_variant,
+            "shape": [
+                x.shape[0],
+                w1.shape[0],
+                x.shape[1],
+                w1.shape[1] // 2,
+                ids.shape[1],
+            ],
+        }
+
+    def get_input_iter(self, dtype):
+        from vllm.platforms import current_platform
+        from vllm.v1.worker.workspace import (
+            init_workspace_manager,
+            is_workspace_manager_initialized,
+        )
+        from vllm_sail.compat import check_vllm_compatibility
+        from vllm_sail.registry import moe_backends, tuned_configs
+
+        if not current_platform.is_ppu():
+            raise RuntimeError(
+                "The PPU Marlin benchmark requires the vLLM-SAIL PPU platform"
+            )
+        check_vllm_compatibility()
+        current_platform.import_kernels()
+        tuned_configs.register()
+        moe_backends.register()
+        if not is_workspace_manager_initialized():
+            init_workspace_manager(torch.device("cuda", torch.cuda.current_device()))
+        for geometry, cases in groupby(self.shapes, key=itemgetter(1, 2, 3, 4)):
+            yield from self._geometry_inputs(geometry, list(cases), dtype)
+
+    def _geometry_inputs(self, geometry, cases, dtype):
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+        from vllm.model_executor.layers.fused_moe.config import (
+            FusedMoEConfig,
+            FusedMoEParallelConfig,
+            FusedMoEQuantConfig,
+            RoutingMethodType,
+        )
+        from vllm.model_executor.layers.fused_moe.oracle import unquantized
+        from vllm_sail.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
+            PPUDeepGemmExperts,
+        )
+
+        from tests.test_fused_marlin_moe import _reference_swiglu_moe
+
+        experts, hidden, intermediate, topk = geometry
+        config = FusedMoEConfig(
+            num_experts=experts,
+            experts_per_token=topk,
+            hidden_dim=hidden,
+            intermediate_size=intermediate,
+            num_local_experts=experts,
+            num_logical_experts=experts,
+            activation=MoEActivation.SILU,
+            device="cuda",
+            routing_method=RoutingMethodType.Unspecified,
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            in_dtype=dtype,
+            max_num_tokens=max(shape[0] for shape in cases),
+        )
+        w1, w2, s1, s2, ref1, ref2 = _make_hygon_weights(
+            experts, hidden, intermediate, dtype
+        )
+        w1, w2 = w1.view(torch.float8_e4m3fn), w2.view(torch.float8_e4m3fn)
+        backend, expert_cls = unquantized.select_unquantized_moe_backend(config)
+        if expert_cls is not PPUDeepGemmExperts:
+            raise RuntimeError(f"Expected PPUDeepGemmExperts, got {expert_cls}")
+        kernel = unquantized.make_unquantized_moe_kernel(
+            FusedMoEQuantConfig.make(), config, backend, expert_cls
+        )
+        native = dict(kernel=kernel, native_weights=(ref1, ref2))
+        last_case = None
+        try:
+            for shape in cases:
+                m = shape[0]
+                torch.manual_seed(7 + m)
+                x = torch.randn((m, hidden), device=w1.device, dtype=dtype) * 0.1
+                ids = (
+                    torch.rand((m, experts), device=w1.device)
+                    .topk(topk, dim=-1)
+                    .indices
+                )
+                routing = torch.randn((m, topk), device=w1.device).softmax(-1)
+                args = (x, w1, w2, s1, s2, routing, ids)
+                output = self.gems_apply(*args)
+                expected = self.native_apply(*args, **native)
+                ix = torch.linspace(0, m - 1, min(m, 8), device=w1.device).long()
+                ref = _reference_swiglu_moe(x[ix], ref1, ref2, routing[ix], ids[ix])
+                for actual, target in (
+                    (output, expected),
+                    (output[ix], ref),
+                    (expected[ix], ref),
+                ):
+                    rms, peak = _hygon_relative_errors(actual, target)
+                    assert (
+                        rms < 0.01 and peak < 0.02
+                    ), f"{shape}: rms={rms}, peak={peak}"
+                last_case = [*args, native]
+                yield last_case
+        finally:
+            if last_case is not None:
+                last_case.clear()
+            native.clear()
+            if self._active_case is not None:
+                self._active_case[0].clear()
+                self._active_case[1].clear()
+                self._active_case = None
+            gc.collect()
+            torch.cuda.empty_cache()
+
+
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    not HAS_REQUIRED_VLLM, reason="required vLLM baseline is unavailable"
-)
-@pytest.mark.skipif(
-    not SUPPORTED_DEVICE, reason="requires NVIDIA Hopper, Hygon, or Moore Threads"
+    not SUPPORTED_DEVICE, reason="requires Hopper or a registered FP8 Marlin backend"
 )
 def test_fused_marlin_moe_w8a16_fp8():
     """Compare identical E4M3 weights and per-group-128 scales; on Hygon the
     baseline is vLLM's native BF16 fused_experts over the decoded weights."""
+    if flaggems_vllm.vendor_name == "thead":
+        _PpuMarlinFP8Benchmark(FusedMarlinMoEW8A16FP8Benchmark.DEFAULT_SHAPES).run()
+        return
+    if not HAS_REQUIRED_VLLM:
+        print("required vLLM baseline is unavailable; recording latency only")
     bench = FusedMarlinMoEW8A16FP8Benchmark(
         op_name="fused_marlin_moe_w8a16",
         torch_op=_vllm_baseline_fp8,
