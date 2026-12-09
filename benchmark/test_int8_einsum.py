@@ -128,10 +128,8 @@ def _make_block_einsum_inputs(b, h, r, d, block_shape, device, dtype, seed=0):
 class INT8EinsumBenchmark(base.Benchmark):
     """Compare block-wise INT8 einsum with vendor-specific BF16 baselines.
 
-    Ascend evaluates both a dynamic-activation-dequantized BF16 baseline (static
-    weights prepared outside timing, activations dequantized inside timing) and
-    a fully pre-dequantized BF16 reference on the torch_npu primitive used by
-    vLLM-Ascend.
+    Ascend compares against the fully pre-dequantized BF16 reference on the
+    torch_npu primitive used by vLLM-Ascend.
     """
 
     DEFAULT_METRICS = base.consts.DEFAULT_METRICS[:] + ["tflops"]
@@ -189,16 +187,10 @@ class INT8EinsumBenchmark(base.Benchmark):
             if (
                 cur_dtype == EINSUM_LOW_PRECISION_DTYPE
                 and flaggems_vllm.vendor_name == "ascend"
-                and self.torch_op
-                in (
-                    _vllm_einsum_bf16_dynamic_act_dequant_wrapper,
-                    _vllm_einsum_bf16_predequantized_wrapper,
-                )
+                and self.torch_op is _vllm_einsum_bf16_predequantized_wrapper
             ):
                 # Release the unquantized activation before preparing the baseline.
-                x_bf16 = None
-                if self.torch_op is _vllm_einsum_bf16_predequantized_wrapper:
-                    x_bf16 = _dequantize_einsum_activation(x, xs)
+                x_bf16 = _dequantize_einsum_activation(x, xs)
                 y_bf16 = _dequantize_einsum_weight(y, ys, self.block_shape)
                 y_bf16 = y_bf16.transpose(1, 2).contiguous()
             yield x, xs, y, ys, x_bf16, y_bf16
@@ -283,30 +275,6 @@ def _dequantize_einsum_activation(x, xs, block_k=128):
     return activation
 
 
-def _vllm_einsum_bf16_dynamic_act_dequant_wrapper(x, xs, y, ys, x_bf16, y_bf16):
-    """Dequantize dynamic activations inside timing on pre-dequantized weights."""
-    import torch_npu
-
-    b, h, r = x.shape
-    block_k = DEFAULT_BLOCK_SHAPE[1]
-    k_groups = r // block_k
-    # W8A8 activations arrive quantized at runtime while weights are static.
-    act = (
-        x.view(b, h, k_groups, block_k).to(torch.bfloat16)
-        * xs.view(b, h, k_groups, 1).to(torch.bfloat16)
-    ).view(b, h, r)
-    return torch_npu.npu_transpose_batchmatmul(
-        act,
-        y_bf16,
-        bias=None,
-        scale=None,
-        perm_x1=(1, 0, 2),
-        perm_x2=(0, 1, 2),
-        perm_y=(1, 0, 2),
-        batch_split_factor=1,
-    )
-
-
 def _vllm_einsum_bf16_predequantized_wrapper(x, xs, y, ys, x_bf16, y_bf16):
     """Time only the model contraction on prepared BF16 effective inputs."""
     import torch_npu
@@ -359,12 +327,7 @@ def test_perf_int8_einsum(dtype):
         baselines.append(("flaggems_bf16", _gems_einsum_bf16_wrapper))
     elif low_precision and flaggems_vllm.vendor_name == "ascend":
         baselines = [
-            (
-                "vllm_bf16_dynamic_act_dequant",
-                _vllm_einsum_bf16_dynamic_act_dequant_wrapper,
-            ),
             ("vllm_bf16_predequantized", _vllm_einsum_bf16_predequantized_wrapper),
-            ("flaggems_bf16", _gems_einsum_bf16_wrapper),
         ]
     for baseline_name, baseline in baselines:
         previous = len(conftest.TEST_RESULTS.get(op_name, {}).get("details", []))
@@ -376,15 +339,6 @@ def test_perf_int8_einsum(dtype):
             previous:
         ]:
             detail["baseline"] = baseline_name
-            if baseline_name == "vllm_bf16_dynamic_act_dequant":
-                detail["activation_dequantization"] = "inside_timing"
-                detail["weight_dequantization"] = "outside_timing"
-            elif baseline_name == "vllm_bf16_predequantized":
+            if baseline_name == "vllm_bf16_predequantized":
                 detail["activation_dequantization"] = "outside_timing"
                 detail["weight_dequantization"] = "outside_timing"
-            elif (
-                baseline_name == "flaggems_bf16"
-                and flaggems_vllm.vendor_name == "ascend"
-            ):
-                # This is the local floating compatibility path, not flag_gems.bmm.
-                detail["baseline_implementation"] = "int8_einsum_float_compat"

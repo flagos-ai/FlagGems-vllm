@@ -434,7 +434,11 @@ def int8_einsum(
         if (
             is_int8
             and output_dtype == torch.bfloat16
-            and (h, r, d, sn) == (1, 4096, 1024, 128)
+            and sn == 128
+            and 512 <= r <= 16384
+            and r % 512 == 0
+            and 128 <= d <= 65535
+            and d % 128 == 0
             and x.is_contiguous()
             and y.is_contiguous()
             and xs.dtype == ys.dtype == torch.float32
@@ -442,7 +446,6 @@ def int8_einsum(
             and ys.is_contiguous()
             and x.data_ptr() % 32 == y.data_ptr() % 32 == 0
             and _native_cube_ops_available()
-            and torch.npu.get_device_name(x.device).startswith("Ascend910B")
         ):
             from flaggems_vllm.runtime.backend._ascend.ops.int8_einsum_grouped import (
                 grouped_int8_einsum,
