@@ -594,6 +594,38 @@ gated_activation:
       - 8
     block_n:
       - 1024
+
+hc_expand:
+  - META:
+      BLOCK: 256
+    num_warps: 2
+    num_stages: 2
+    num_ctas: 1
+
+  - META:
+      BLOCK: 512
+    num_warps: 2
+    num_stages: 3
+    num_ctas: 1
+
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+    num_stages: 3
+    num_ctas: 1
+
+  - META:
+      BLOCK: 4096
+    num_warps: 8
+    num_stages: 3
+    num_ctas: 1
+
+  - META:
+      BLOCK: 1024
+    num_warps: 8
+    num_stages: 3
+    num_ctas: 1
+
 scaled_int8_quant_static:
   - gen: true
     param_map:
@@ -1693,6 +1725,34 @@ gate_sigmoid_mul:
     num_stages: 1
   - META:
       BLOCK_SIZE: 1024
+    num_warps: 8
+    num_stages: 1
+kda_recoverssm_verify:
+  - META: {BV: 16}
+    num_warps: 2
+    num_stages: 1
+  - META: {BV: 16}
+    num_warps: 4
+    num_stages: 2
+  - META: {BV: 32}
+    num_warps: 2
+    num_stages: 1
+  - META: {BV: 32}
+    num_warps: 4
+    num_stages: 2
+  - META: {BV: 32}
+    num_warps: 8
+    num_stages: 2
+  - META: {BV: 32}
+    num_warps: 4
+    num_stages: 3
+  - META: {BV: 64}
+    num_warps: 4
+    num_stages: 1
+  - META: {BV: 64}
+    num_warps: 8
+    num_stages: 2
+  - META: {BV: 128}
     num_warps: 8
     num_stages: 1
 kda_kkt_inter:

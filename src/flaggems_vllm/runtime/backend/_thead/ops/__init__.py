@@ -37,6 +37,9 @@ from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_r
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_kv_rope_insert import (
+    fused_deepseek_v4_kv_rope_insert,
+)
 from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
@@ -46,11 +49,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_key_concat_ds_ml
 from flaggems_vllm.runtime.backend._thead.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
-from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
-    fused_experts_impl,
-    inplace_fused_experts,
-    outplace_fused_experts,
-)
+from flaggems_vllm.runtime.backend._thead.ops.fused_moe import fused_experts_impl
 from flaggems_vllm.runtime.backend._thead.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._thead.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._thead.ops.fused_q_cutedsl import fused_q_cutedsl
@@ -105,6 +104,7 @@ __all__ = [
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
     "flash_mla_with_kvcache",
+    "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -127,12 +127,10 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "indexer_k_quant_and_cache",
-    "inplace_fused_experts",
     "int8_einsum",
     "megapreattention",
     "mhc_pre_broadcast",
     "moe_unpermute",
-    "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "qsa_prepare",

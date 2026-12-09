@@ -14,7 +14,7 @@ import triton.language as tl
 from torch.sparse import SparseSemiStructuredTensor
 
 from flaggems_vllm import runtime
-from flaggems_vllm.runtime.backend._ascend.fused.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (
+from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (
     _two_sum,
 )
 
@@ -153,16 +153,22 @@ def _project(x, weight):
 def _read_bf16(
     X, Out, size, width: tl.constexpr, stride: tl.constexpr, BLOCK: tl.constexpr
 ):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    value = tl.load(X + (i // width) * stride + i % width, i < size, 0)
-    tl.store(Out + i, value.to(tl.float32), i < size)
+    for tile in range(tl.program_id(0), tl.cdiv(size, BLOCK), tl.num_programs(0)):
+        i = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        value = tl.load(X + (i // width) * stride + i % width, i < size, 0)
+        tl.store(Out + i, value.to(tl.float32), i < size)
 
 
 def _physical_fp32(tensor):
     out = torch.empty(tensor.shape, dtype=torch.float32, device=tensor.device)
-    if out.numel():
-        _read_bf16[(triton.cdiv(out.numel(), 256),)](
-            tensor.detach(), out, tensor.numel(), tensor.size(1), tensor.stride(0), 256
+    size = tensor.numel()
+    if size:
+        # Bound the physical grid even when the compiler does not map logical tiles.
+        block = 1024
+        cores = torch.npu.get_device_properties(tensor.device).vector_core_num
+        grid = (min(cores, triton.cdiv(size, block)),)
+        _read_bf16[grid](
+            tensor.detach(), out, size, tensor.size(1), tensor.stride(0), block
         )
     return out
 
