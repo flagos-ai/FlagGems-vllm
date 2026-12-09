@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""PDL-disabled replay of the vLLM gate used in the vendor measurements."""
+"""Installed vendor PLE gate and the PDL-disabled timing reference."""
+
+from importlib import import_module
 
 import torch
 import triton
@@ -97,3 +99,23 @@ def ple_gate_original(
         num_warps=4,
     )
     return gated, normed
+
+
+def vendor_native(vendor):
+    """Resolve ple_gate from the installed Ascend or MetaX vLLM distribution."""
+    if vendor not in ("ascend", "metax"):
+        return None
+    # vLLM-Ascend uses the upstream PLE API when present. vLLM-MetaX
+    # ships its adapted implementation under the same vllm namespace.
+    try:
+        module = import_module("vllm.models.qwen4_exp.common.ops.ple")
+    except ImportError:
+        return None
+    op = getattr(module, "ple_gate", None)
+    if not callable(op):
+        return None
+
+    def run(key, query, value, kw, qw, cw, hc, eps):
+        return op(key.flatten(1), value, query.flatten(1), kw, qw, cw, eps)
+
+    return run

@@ -6,7 +6,7 @@ from baseline import ple_gate_norm as native_workload
 from flaggems_vllm import ple_gate_norm, ple_prefill_short_conv_, vendor_name
 
 from . import base
-from .ple_gate_reference import ple_gate_original
+from .ple_gate_reference import ple_gate_original, vendor_native
 from .qwen4_references import prefill_conv_reference
 
 
@@ -49,7 +49,7 @@ def conv_inputs(shape, dtype, device):
 @pytest.mark.ple_gate_norm
 def test_ple_gate_norm_perf():
     if vendor_name in ("ascend", "metax"):
-        baseline_op = vendor_gate_reference
+        baseline_op = vendor_native(vendor_name) or vendor_gate_reference
     elif vendor_name == "nvidia":
         baseline_op = native_workload.native()
     else:

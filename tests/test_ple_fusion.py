@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from baseline.ple_gate_norm import native
+from benchmark.ple_gate_reference import vendor_native
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.qwen4.ple_fusion import (
     can_use_ple_gate_norm_triton,
@@ -134,7 +134,7 @@ def test_ple_gate_norm_backend(dtype, tokens, caplog):
     value = torch.randn((tokens, 2560), device=device, dtype=dtype)
     weights = [torch.randn(10240, device=device, dtype=dtype) for _ in range(3)]
     # The PLE gate modulates the per-layer embedding before convolution.
-    original_gate = native() if tokens else None
+    original_gate = vendor_native(vendor) if tokens else None
     if original_gate is not None:
         expected = tuple(
             output.view_as(key)
