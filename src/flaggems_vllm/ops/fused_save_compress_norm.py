@@ -455,10 +455,7 @@ def _fused_save_compress_norm_grouped_kernel(
                                 pooled = tl.sum(kv * tl.softmax(score, 0), 0)
                             _store_latent(pooled, t, norm_weight, latent, d, EPS)
                         if USE_GROUP_STATE:
-                            if SINGLE_REQUEST:
-                                end = num_tokens.to(tl.int64)
-                            else:
-                                end = tl.load(query_start_loc + req + 1).to(tl.int64)
+                            end = tl.load(query_start_loc + req + 1).to(tl.int64)
                             _store_group_state(
                                 kv,
                                 score,
