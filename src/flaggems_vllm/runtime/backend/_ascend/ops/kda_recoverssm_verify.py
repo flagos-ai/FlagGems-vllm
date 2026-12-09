@@ -30,8 +30,8 @@ def _vector_core_count(device: torch.device) -> int:
     return get_device_core_counts(device)[1]
 
 
-# Pair tiles keep metadata and prepared tokens in the persistent loop. Routing
-# them through the common tuple helpers changes Ascend scheduling and latency.
+# Pair tiles keep metadata local and retain the Ascend recurrence schedule.
+# The shared prepare/step helpers change instruction scheduling and latency.
 @triton.jit
 def _ascend_kda_prepared_step(state, normalized_k, q, v, decay, beta):
     state *= decay[None, :]
@@ -135,6 +135,7 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
     A = tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
     dt_bias = tl.load(dt_bias_ptr + pid_h * K + offs_k).to(tl.float32)
 
+    prepared_tokens = ()
     for token_offset in tl.static_range(SPEC_QUERY_LEN):
         token = bos + token_offset
         token_valid = token_offset < query_len
@@ -182,54 +183,9 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
             raw_g,
             mask=token_valid,
         )
-        if token_offset == 0:
-            q0 = q
-            normalized_k0 = normalized_k
-            normalized_k_q0 = normalized_k_q
-            decay0 = tl.exp(gate)
-            beta0 = tl.sigmoid(raw_beta)
-        elif token_offset == 1:
-            q1 = q
-            normalized_k1 = normalized_k
-            normalized_k_q1 = normalized_k_q
-            decay1 = tl.exp(gate)
-            beta1 = tl.sigmoid(raw_beta)
-        elif token_offset == 2:
-            q2 = q
-            normalized_k2 = normalized_k
-            normalized_k_q2 = normalized_k_q
-            decay2 = tl.exp(gate)
-            beta2 = tl.sigmoid(raw_beta)
-        elif token_offset == 3:
-            q3 = q
-            normalized_k3 = normalized_k
-            normalized_k_q3 = normalized_k_q
-            decay3 = tl.exp(gate)
-            beta3 = tl.sigmoid(raw_beta)
-        elif token_offset == 4:
-            q4 = q
-            normalized_k4 = normalized_k
-            normalized_k_q4 = normalized_k_q
-            decay4 = tl.exp(gate)
-            beta4 = tl.sigmoid(raw_beta)
-        elif token_offset == 5:
-            q5 = q
-            normalized_k5 = normalized_k
-            normalized_k_q5 = normalized_k_q
-            decay5 = tl.exp(gate)
-            beta5 = tl.sigmoid(raw_beta)
-        elif token_offset == 6:
-            q6 = q
-            normalized_k6 = normalized_k
-            normalized_k_q6 = normalized_k_q
-            decay6 = tl.exp(gate)
-            beta6 = tl.sigmoid(raw_beta)
-        else:
-            q7 = q
-            normalized_k7 = normalized_k
-            normalized_k_q7 = normalized_k_q
-            decay7 = tl.exp(gate)
-            beta7 = tl.sigmoid(raw_beta)
+        prepared_tokens += (
+            (q, normalized_k, normalized_k_q, tl.exp(gate), tl.sigmoid(raw_beta)),
+        )
 
     for pid_v in tl.static_range(V // BV):
         current_offs_v = pid_v * BV + offs_v
@@ -246,54 +202,9 @@ def _ascend_kda_recoverssm_verify_pair_kernel(
                 v = tl.load(
                     v_ptr + token * stride_v_token + pid_h * V + current_offs_v
                 ).to(tl.float32)
-                if token_offset == 0:
-                    q = q0
-                    normalized_k = normalized_k0
-                    normalized_k_q = normalized_k_q0
-                    decay = decay0
-                    beta = beta0
-                elif token_offset == 1:
-                    q = q1
-                    normalized_k = normalized_k1
-                    normalized_k_q = normalized_k_q1
-                    decay = decay1
-                    beta = beta1
-                elif token_offset == 2:
-                    q = q2
-                    normalized_k = normalized_k2
-                    normalized_k_q = normalized_k_q2
-                    decay = decay2
-                    beta = beta2
-                elif token_offset == 3:
-                    q = q3
-                    normalized_k = normalized_k3
-                    normalized_k_q = normalized_k_q3
-                    decay = decay3
-                    beta = beta3
-                elif token_offset == 4:
-                    q = q4
-                    normalized_k = normalized_k4
-                    normalized_k_q = normalized_k_q4
-                    decay = decay4
-                    beta = beta4
-                elif token_offset == 5:
-                    q = q5
-                    normalized_k = normalized_k5
-                    normalized_k_q = normalized_k_q5
-                    decay = decay5
-                    beta = beta5
-                elif token_offset == 6:
-                    q = q6
-                    normalized_k = normalized_k6
-                    normalized_k_q = normalized_k_q6
-                    decay = decay6
-                    beta = beta6
-                else:
-                    q = q7
-                    normalized_k = normalized_k7
-                    normalized_k_q = normalized_k_q7
-                    decay = decay7
-                    beta = beta7
+                q, normalized_k, normalized_k_q, decay, beta = prepared_tokens[
+                    token_offset
+                ]
                 if token_offset == SPEC_QUERY_LEN - 1:
                     correction, out = _ascend_kda_prepared_last_step(
                         state,
