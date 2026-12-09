@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import importlib
-import math
 from types import SimpleNamespace
 
 import pytest
@@ -62,24 +61,31 @@ def inputs(dtype=torch.bfloat16, layout="packed", block=16, kv_heads=10):
     return result, logical, qcpu, queries
 
 
-def reference(logical, q, queries, lengths):
+def reference(logical, q, queries, lengths, softmax_scale=None, return_lse=False):
     values = []
+    lse = []
     start = 0
+    scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
     for b, (count, length) in enumerate(zip(queries, lengths)):
         kv = logical[b, :length].float()
         repeats = q.shape[1] // kv.shape[1]
         kv = kv.repeat_interleave(repeats, dim=1)
-        scores = torch.einsum(
-            "qhd,khd->hqk", q[start : start + count].float(), kv[..., :128]
-        ) / math.sqrt(128)
+        scores = (
+            torch.einsum(
+                "qhd,khd->hqk", q[start : start + count].float(), kv[..., :128]
+            )
+            * scale
+        )
         mask = (
             torch.arange(length)[None, :]
             <= torch.arange(length - count, length)[:, None]
         )
         scores.masked_fill_(~mask[None, :, :], -float("inf"))
         values.append(torch.einsum("hqk,khd->qhd", scores.softmax(-1), kv[..., 128:]))
+        lse.append(scores.logsumexp(-1))
         start += count
-    return torch.cat(values).to(q.dtype)
+    out = torch.cat(values).to(q.dtype)
+    return (out, torch.cat(lse, dim=1)) if return_lse else out
 
 
 @pytest.mark.paged_causal_attention
@@ -260,3 +266,59 @@ def test_missing_native_abi_is_unavailable(monkeypatch):
     monkeypatch.setattr(flash_attn_cuda, "varlen_fwd", None)
     assert not mod.is_paged_causal_attention_available()
     mod._varlen_api.cache_clear()
+
+
+def test_same_arity_wrong_final_type_is_unavailable(monkeypatch):
+    from flash_attn.flash_attn_interface import flash_attn_cuda
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention"
+    )
+    original = flash_attn_cuda.varlen_fwd
+
+    def wrong_rng_slot(*args):
+        pytest.fail("An incompatible ABI must not execute")
+
+    wrong_rng_slot.__doc__ = original.__doc__.replace(
+        "arg22: bool", "arg22: torch.Tensor | None"
+    )
+    assert wrong_rng_slot.__doc__ != original.__doc__
+    mod._varlen_api.cache_clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(flash_attn_cuda, "varlen_fwd", wrong_rng_slot)
+        assert not mod.is_paged_causal_attention_available()
+    mod._varlen_api.cache_clear()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("scale", [0.037, 0.31])
+@torch.inference_mode()
+def test_nondefault_scale_chunked_output_lse_and_readonly(monkeypatch, dtype, scale):
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.paged_causal_attention"
+    )
+    args, logical, q_cpu, queries = inputs(dtype)
+    args["softmax_scale"] = scale
+    before = {
+        key: value.clone() for key, value in args.items() if torch.is_tensor(value)
+    }
+    expected, expected_lse = reference(
+        logical, q_cpu, queries, args["seq_lens"].cpu().tolist(), scale, return_lse=True
+    )
+    native = mod._varlen_api()
+    calls = []
+
+    def capture(*values):
+        result = native(*values)
+        calls.append((values, result[5].clone()))
+        return result
+
+    monkeypatch.setattr(mod, "_varlen_api", lambda: capture)
+    actual = flaggems_vllm.paged_causal_attention(**args)
+    torch.testing.assert_close(actual.cpu(), expected, atol=0.003, rtol=0.02)
+    assert len(calls) == 1
+    values, lse = calls[0]
+    assert values[13] == scale and values[20:23] == (None, None, False)
+    torch.testing.assert_close(lse.cpu(), expected_lse, atol=0.0005, rtol=2e-5)
+    for key, saved in before.items():
+        torch.testing.assert_close(args[key], saved, atol=0, rtol=0)

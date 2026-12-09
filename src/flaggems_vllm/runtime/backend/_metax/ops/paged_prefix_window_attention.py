@@ -16,6 +16,7 @@
 
 import functools
 import math
+import re
 
 import torch
 import triton
@@ -31,9 +32,26 @@ def _kv_api():
 
     fn = getattr(flash_attn_cuda, "fwd_kvcache", None)
     doc = getattr(fn, "__doc__", "") or ""
-    if not callable(fn) or "arg20:" not in doc or "arg21:" in doc:
+    # MACA flash_attn 2.6.3+metax3.8.1.0torch2.10 exposes argN names only.
+    # Check slot types too: arity alone cannot detect a misplaced scale/out.
+    expected = (
+        ("torch.Tensor",) * 3
+        + ("torch.Tensor | None",) * 10
+        + (
+            "typing.SupportsFloat",
+            "bool",
+            "typing.SupportsInt",
+            "typing.SupportsInt",
+            "typing.SupportsFloat",
+            "bool",
+            "typing.SupportsInt",
+            "torch.Tensor | None",
+        )
+    )
+    if not callable(fn) or tuple(re.findall(r"arg\d+: ([^,)]+)", doc)) != expected:
         raise RuntimeError(
-            "Unsupported MACA FlashAttention KV-cache ABI; expected 21 arguments"
+            "Unsupported MACA FlashAttention KV-cache ABI; expected 21 arguments "
+            "with deployed MACA slot types"
         )
     return fn
 
@@ -77,6 +95,8 @@ def _merge_prefix_window(
     batch, head = row // H, row % H
     d = tl.arange(0, BD)
     has_prefix = tl.load(PREFIX + batch) > 0
+    # A positive window always contains a token iff the full sequence does.
+    # The caller guarantees PREFIX <= max(LENGTHS - window_size, 0).
     has_tail = tl.load(LENGTHS + batch) > 0
     la = tl.load(LA + batch * la0 + head * la1, has_prefix, -float("inf"))
     lb = tl.load(LB + batch * lb0 + head * lb1, has_tail, -float("inf"))
@@ -195,27 +215,27 @@ def paged_prefix_window_attention(
 
         def attend(lengths, left, right, splits):
             return api(
-                query,
-                k_cache,
-                v_cache,
-                None,
-                None,
-                lengths,
-                None,
-                None,
-                None,
-                None,
-                block_table,
-                None,
-                None,
-                float(softmax_scale),
-                True,
-                left,
-                right,
-                0.0,
-                True,
-                splits,
-                None,
+                query,  # 0: q
+                k_cache,  # 1: kcache
+                v_cache,  # 2: vcache
+                None,  # 3: new k (cache is read-only)
+                None,  # 4: new v
+                lengths,  # 5: seqlens_k
+                None,  # 6: rotary_cos
+                None,  # 7: rotary_sin
+                None,  # 8: cache_batch_idx
+                None,  # 9: leftpad_k
+                block_table,  # 10: block_table
+                None,  # 11: alibi_slopes
+                None,  # 12: out (SDK allocates the partition output)
+                float(softmax_scale),  # 13: softmax_scale
+                True,  # 14: is_causal
+                left,  # 15: window_size_left
+                right,  # 16: window_size_right
+                0.0,  # 17: softcap
+                True,  # 18: is_rotary_interleaved (no rotary tensors here)
+                splits,  # 19: num_splits
+                None,  # 20: s_aux (attention sinks)
             )
 
         prefix_out, prefix_lse = attend(prefix_lens, -1, -1, prefix_splits)

@@ -117,9 +117,10 @@ def make_case(
     return args, logical, q_cpu, owner
 
 
-def reference(logical, q, prefixes, lengths, window):
+def reference(logical, q, prefixes, lengths, window, softmax_scale=None):
     result = []
     group = q.shape[1] // logical.shape[2]
+    scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
     for b, (prefix, length) in enumerate(zip(prefixes, lengths)):
         ids = torch.cat(
             (
@@ -128,9 +129,7 @@ def reference(logical, q, prefixes, lengths, window):
             )
         )
         kv = logical[b, ids].float().repeat_interleave(group, dim=1)
-        scores = torch.einsum("hd,lhd->hl", q[b].float(), kv[..., :128]) / math.sqrt(
-            128
-        )
+        scores = torch.einsum("hd,lhd->hl", q[b].float(), kv[..., :128]) * scale
         result.append(torch.einsum("hl,lhd->hd", scores.softmax(-1), kv[..., 128:]))
     return torch.stack(result)
 
@@ -142,6 +141,7 @@ def check(args, logical, q_cpu, prefixes, generated, onehot=False):
         prefixes,
         [p + generated + 1 for p in prefixes],
         args["window_size"],
+        args.get("softmax_scale"),
     )
     result = flaggems_vllm.paged_prefix_window_attention(**args)
     actual = result.float().cpu()
@@ -334,6 +334,121 @@ def test_vendor_abi_checked_before_selection(monkeypatch):
         with pytest.raises(RuntimeError, match="21 arguments"):
             module._kv_api()
     module._kv_api.cache_clear()
+
+
+def test_same_arity_wrong_slot_type_is_unavailable(monkeypatch):
+    module = importlib.import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.paged_prefix_window_attention"
+    )
+    interface = importlib.import_module("flash_attn.flash_attn_interface")
+    original = interface.flash_attn_cuda.fwd_kvcache
+
+    def wrong_scale_slot(*args):
+        pytest.fail("A mismatched ABI must not execute")
+
+    wrong_scale_slot.__doc__ = original.__doc__.replace(
+        "arg12: torch.Tensor | None", "arg12: typing.SupportsFloat"
+    )
+    assert wrong_scale_slot.__doc__ != original.__doc__
+    module._kv_api.cache_clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(interface.flash_attn_cuda, "fwd_kvcache", wrong_scale_slot)
+        assert not module.is_paged_prefix_window_attention_available()
+    module._kv_api.cache_clear()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("scale", [0.037, 0.31])
+@pytest.mark.parametrize("window", [1, 127, 128, 129, 257])
+@torch.inference_mode()
+def test_nondefault_scale_windows_empty_partitions_and_lse(
+    monkeypatch, dtype, scale, window
+):
+    module = importlib.import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.paged_prefix_window_attention"
+    )
+    args, logical, q_cpu, owner = make_case(
+        dtype=dtype, prefixes=(0, 1, 73, 73), generated=128, holes=False
+    )
+    lengths = [0, 1, 128, 202]
+    cuts = [min(p, max(n - window, 0)) for p, n in zip((0, 1, 73, 73), lengths)]
+    assert all(0 <= cut <= max(n - window, 0) for cut, n in zip(cuts, lengths))
+    args["seq_lens"].copy_(torch.tensor(lengths, device="cuda", dtype=torch.int32))
+    args["prefix_lens"].copy_(torch.tensor(cuts, device="cuda", dtype=torch.int32))
+    args.update(window_size=window, softmax_scale=scale)
+    # The merge supports an output whose last dimension is not contiguous.
+    storage = torch.full((4, 10, 256), float("nan"), device="cuda", dtype=dtype)
+    args["out"] = storage[..., ::2]
+    native = module._kv_api()
+    calls = []
+
+    def capture(*values):
+        result = native(*values)
+        calls.append((values, result))
+        return result
+
+    monkeypatch.setattr(module, "_kv_api", lambda: capture)
+    snapshots = {
+        key: value.clone()
+        for key, value in args.items()
+        if torch.is_tensor(value) and key != "out"
+    }
+    cache_before = owner.clone()
+    actual = flaggems_vllm.paged_prefix_window_attention(**args)
+    assert actual is args["out"] and len(calls) == 2
+    assert torch.isnan(storage[..., 1::2]).all()
+    expected = reference(logical, q_cpu, cuts, lengths, window, scale)
+    torch.testing.assert_close(actual.float().cpu(), expected, atol=0.002, rtol=0.01)
+    torch.testing.assert_close(owner, cache_before, atol=0, rtol=0)
+    for key, before in snapshots.items():
+        torch.testing.assert_close(args[key], before, atol=0, rtol=0)
+
+    native_lse = []
+    for partition, (values, (output, lse)) in enumerate(calls):
+        assert values[12] is None and values[13] == scale
+        assert values[15:17] == ((-1, -1) if partition == 0 else (window - 1, 0))
+        expected_lse = []
+        active = []
+        for row, (cut, length) in enumerate(zip(cuts, lengths)):
+            start, end = (
+                (0, cut) if partition == 0 else (max(length - window, 0), length)
+            )
+            kv = logical[row, start:end].float()
+            scores = (
+                torch.einsum("hd,lhd->hl", q_cpu[row].float(), kv[..., :128]) * scale
+            )
+            expected_lse.append(scores.logsumexp(-1))
+            active.append(end > start)
+            if end > start:
+                expected_out = torch.einsum(
+                    "hl,lhd->hd", scores.softmax(-1), kv[..., 128:]
+                )
+                torch.testing.assert_close(
+                    output[row, 0].float().cpu(), expected_out, atol=0.002, rtol=0.01
+                )
+        expected_lse = torch.stack(expected_lse)
+        # The SDK may return +inf/undefined values for an empty partition;
+        # the composition masks those to the log-sum-exp neutral element.
+        normalized_lse = torch.where(
+            torch.tensor(active)[:, None], lse[..., 0].cpu(), -float("inf")
+        )
+        torch.testing.assert_close(normalized_lse, expected_lse, atol=0.0005, rtol=2e-5)
+        native_lse.append(normalized_lse)
+    merged_lse = torch.logaddexp(*native_lse)
+    for row, (cut, length) in enumerate(zip(cuts, lengths)):
+        ids = torch.cat(
+            (torch.arange(cut), torch.arange(max(length - window, 0), length))
+        )
+        assert len(ids) == len(ids.unique()), "Prefix and tail must not overlap"
+        scores = (
+            torch.einsum(
+                "hd,lhd->hl", q_cpu[row].float(), logical[row, ids, :, :128].float()
+            )
+            * scale
+        )
+        torch.testing.assert_close(
+            merged_lse[row], scores.logsumexp(-1), atol=0.0005, rtol=2e-5
+        )
 
 
 def test_unsupported_vendor_rejected_before_optional_import(monkeypatch):

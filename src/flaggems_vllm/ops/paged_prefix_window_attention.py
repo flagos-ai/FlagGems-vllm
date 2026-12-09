@@ -47,10 +47,17 @@ def paged_prefix_window_attention(
     Lengths and block tables are contiguous int32 CUDA metadata. The framework
     supplies disjoint prefix counts:
     ``prefix_lens = min(original_prefix, max(seq_lens - window_size, 0))``.
+    Each row must satisfy ``0 <= prefix_lens <= max(seq_lens - window_size, 0)``;
+    attention covers [0, prefix_lens) and [max(seq_lens-window_size, 0), seq_lens).
+    Device metadata values are caller-owned and are not copied to the host
+    for validation, so this precondition also applies during graph replay.
     This represents R-SWA without double-counting early generated positions.
     Cache/Q inputs remain unchanged. Extra masks, quantization and prefill
     queries are outside this API. The initial vendor path supports FP16/BF16,
     D128, positive multiples-of-16 page sizes, and MetaX MACA FlashAttention.
+    Output may be strided in head_dim because the merge writes its strides.
+    Two SDK attention passes allocate partition outputs/LSE before the merge;
+    prefix_splits tunes only the prefix pass, while the window uses one split.
     """
     if runtime.device.vendor_name != "metax":
         raise NotImplementedError("Paged prefix/window attention requires MetaX")

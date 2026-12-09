@@ -16,6 +16,7 @@
 
 import functools
 import math
+import re
 
 import torch
 
@@ -28,8 +29,34 @@ def _varlen_api():
 
     fn = getattr(flash_attn_cuda, "varlen_fwd", None)
     doc = getattr(fn, "__doc__", "") or ""
-    if not callable(fn) or "arg22:" not in doc or "arg23:" in doc:
-        raise RuntimeError("Unsupported MACA varlen ABI; expected 23 arguments")
+    # Same deployed MACA wheel as the KV-cache adapter; semantic keyword
+    # names are not registered by its pybind binding.
+    expected = (
+        ("torch.Tensor",) * 3
+        + ("torch.Tensor | None",)
+        + ("torch.Tensor",) * 2
+        + ("torch.Tensor | None",) * 4
+        + (
+            "typing.SupportsInt",
+            "typing.SupportsInt",
+            "typing.SupportsFloat",
+            "typing.SupportsFloat",
+            "bool",
+            "bool",
+            "typing.SupportsInt",
+            "typing.SupportsInt",
+            "typing.SupportsFloat",
+            "bool",
+            "torch.Generator | None",
+            "torch.Tensor | None",
+            "bool",
+        )
+    )
+    if not callable(fn) or tuple(re.findall(r"arg\d+: ([^,)]+)", doc)) != expected:
+        raise RuntimeError(
+            "Unsupported MACA varlen ABI; expected 23 arguments "
+            "with deployed MACA slot types"
+        )
     return fn
 
 
@@ -136,29 +163,29 @@ def paged_causal_attention(
         # In paged mode cache lengths determine the K ranges. Reuse the
         # immutable query offsets for the required, unused cumulative-K arg.
         result = _varlen_api()(
-            q,
-            k_cache,
-            v_cache,
-            out,
-            query_start_loc,
-            query_start_loc,
-            seq_lens,
-            None,
-            block_table,
-            None,
-            max_query_len,
-            max_seq_len,
-            0.0,
-            float(softmax_scale),
-            False,
-            True,
-            -1,
-            -1,
-            0.0,
-            False,
-            None,
-            None,
-            False,
+            q,  # 0: q
+            k_cache,  # 1: k
+            v_cache,  # 2: v
+            out,  # 3: out
+            query_start_loc,  # 4: cu_seqlens_q
+            query_start_loc,  # 5: cu_seqlens_k (unused in paged mode)
+            seq_lens,  # 6: seqused_k
+            None,  # 7: leftpad_k
+            block_table,  # 8: block_table
+            None,  # 9: alibi_slopes
+            max_query_len,  # 10: max_seqlen_q
+            max_seq_len,  # 11: max_seqlen_k
+            0.0,  # 12: dropout_p
+            float(softmax_scale),  # 13: softmax_scale
+            False,  # 14: zero_tensors
+            True,  # 15: is_causal
+            -1,  # 16: window_size_left
+            -1,  # 17: window_size_right
+            0.0,  # 18: softcap
+            False,  # 19: return_softmax
+            None,  # 20: generator
+            None,  # 21: s_aux (attention sinks)
+            False,  # 22: return_max_logit (not an RNG-state input)
         )
     value = result[0]
     if value.shape != q.shape or value.dtype != q.dtype or value.device != q.device:
