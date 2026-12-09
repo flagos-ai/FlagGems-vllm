@@ -854,13 +854,14 @@ def _small_route_alignment_impl(
     EB: tl.constexpr,
 ):
     r = tl.arange(0, B)
-    raw = tl.load(IDS + r, r < R, EB - 1).to(tl.int32)
+    raw = tl.load(IDS + r, r < R, EB - 1)
+    valid = (r < R) & (raw >= 0) & (raw < E)
+    # Validate int64 IDs before narrowing; an invalid large ID must not wrap.
+    raw = tl.where(valid, raw, EB - 1).to(tl.int32)
     counts = tl.histogram(raw, EB)
     e = tl.arange(0, EB)
-    # Masked sort lanes were loaded into the last histogram bin.
-    # Unlike the original E896 adapter, E1024 has no out-of-range spare bin.
-    if E == EB:
-        counts = tl.where(e == EB - 1, counts - (B - R), counts)
+    # Remove masked and invalid lanes from the sentinel histogram bin.
+    counts = tl.where(e == EB - 1, counts - tl.sum((~valid).to(tl.int32), 0), counts)
     counts = tl.where(e < E, counts, 0)
     padded = tl.cdiv(counts, BM) * BM
     raw_end = tl.cumsum(counts, 0)
@@ -870,14 +871,15 @@ def _small_route_alignment_impl(
     total = tl.sum(padded, 0)
     tl.store(TOTAL, total)
     # Stable expert then route order. Sentinel keys sort behind all valid routes.
-    key = tl.where(r < R, raw * B + r, 0x7FFFFFFF)
+    key = tl.where(valid, raw * B + r, 0x7FFFFFFF)
     key = tl.sort(key, descending=False)
     owner = tl.minimum(key // B, EB - 1)
+    sorted_valid = key != 0x7FFFFFFF
     route = key % B
     position = r - tl.gather(raw_start, owner, 0)
     destination = tl.gather(pad_start, owner, 0) + position
-    tl.store(SORTED + destination, route, r < R)
-    tl.store(EXPERTS + destination // BM, owner, (r < R) & (position % BM == 0))
+    tl.store(SORTED + destination, route, sorted_valid)
+    tl.store(EXPERTS + destination // BM, owner, sorted_valid & (position % BM == 0))
     # Padding tails are disjoint from valid destinations; no clear/scatter race.
     for j in range(BM - 1):
         p = pad_start + counts + j
@@ -928,7 +930,14 @@ def _moe_align_small_routes(
 def moe_align_block_size_compact(topk_ids, block_size, num_experts, *, out=None):
     """Align a small MetaX routing batch without materializing unused tails.
 
-    IDs must lie in [0, num_experts). Return flat int32 (sorted_ids,
+    Accept contiguous int32/int64 IDs of shape [M,16], M=2..64, block_size=16
+    and num_experts in {896,1024}. For R=M*16, A=min(R,num_experts), allocate
+    16*(A+(R-A)//16) token slots, A+(R-A)//16 expert slots and one count.
+    One CTA handles at most 1024 routes; this is not a large-batch algorithm.
+
+    IDs outside [0, num_experts) are ignored; their original route positions
+    are never gathered. This policy also handles -1 and large int64 IDs
+    during Graph replay without a host synchronization. Return flat int32 (sorted_ids,
     block_experts, padded_count). Only the first padded_count entries of
     sorted_ids and padded_count // block_size entries of block_experts are
     defined. Padding entries in sorted_ids contain topk_ids.numel().
@@ -952,6 +961,8 @@ def moe_align_block_size_compact(topk_ids, block_size, num_experts, *, out=None)
 
     routes = topk_ids.numel()
     active = min(routes, num_experts)
+    # Tight bound: give one route to every active expert, then each extra
+    # group of block_size routes can add at most one padded block.
     blocks = active + (routes - active) // block_size
     sizes = (blocks * block_size, blocks, 1)
     if out is None:
@@ -1015,7 +1026,8 @@ def _align_small_routes(topk_ids, block_size, num_experts, pad_sorted_ids):
         triton.cdiv(capacity, block_size), dtype=torch.int32, device=topk_ids.device
     )
     total = torch.empty(1, dtype=torch.int32, device=topk_ids.device)
-    # Existing C550-qualified histogram/sort geometry. No global tuner changes.
+    # One CTA handles at most 1024 routes using a histogram and stable sort.
+    # The allocating API also initializes unused tails; compact leaves them alone.
     _moe_align_small_routes[(1,)](
         topk_ids,
         sorted_ids,
@@ -1051,7 +1063,16 @@ def moe_align_block_size_no_tle(
 
     ``workspace`` optionally supplies zero-initialized int32 cumsum/count buffers
     of sizes E+1 and (E+1)*E, allowing callers to initialize them without Torch.
+
+    MetaX uses one CTA for contiguous 2D int32/int64 top16 IDs with 2..64
+    tokens, block_size=16, num_experts=1024, expert_map=None and workspace=None.
+    The specialization ignores invalid expert IDs and initializes both full
+    output buffers, including unused tails. Other configurations use the
+    original four-stage implementation.
     """
+    # MetaX specialization: contiguous 2D int32/int64 IDs, 2..64 tokens,
+    # top16, block16, E1024, no expert_map or workspace. Invalid expert IDs
+    # are ignored. Other configurations retain the four-stage path below.
     num_routes = topk_ids.numel()
     if 32 <= num_routes <= 1024 and _small_routes_eligible(
         topk_ids, block_size, num_experts, expert_map, workspace

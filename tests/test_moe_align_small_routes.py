@@ -7,6 +7,8 @@ import torch
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
 
+from . import accuracy_utils as utils
+
 pytestmark = pytest.mark.skipif(
     runtime.device.vendor_name != "metax", reason="MetaX fast path"
 )
@@ -35,6 +37,7 @@ def _expected(ids, e=1024, block=16):
 @pytest.mark.parametrize("m", [2, 3, 12, 24, 64])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("pattern", ["spread", "random", "last_experts"])
+@pytest.mark.moe_align_block_size
 def test_small_route_full_buffers(m, dtype, pattern):
     torch.manual_seed(611 + m)
     if pattern == "spread":
@@ -49,9 +52,11 @@ def test_small_route_full_buffers(m, dtype, pattern):
         actual = moe_align_block_size_no_tle(
             ids, 16, 1024, pad_sorted_ids=pad_sorted_ids
         )
-        assert all(torch.equal(a.cpu(), b) for a, b in zip(actual, expected))
+        for a, b in zip(actual, expected):
+            utils.gems_assert_equal(a.cpu(), b)
 
 
+@pytest.mark.moe_align_block_size
 def test_small_route_changing_graph_last_bin():
     ids = torch.randint(0, 1024, (12, 16), device="cuda", dtype=torch.int32)
     moe_align_block_size_no_tle(ids, 16, 1024)
@@ -69,9 +74,11 @@ def test_small_route_changing_graph_last_bin():
             ids.copy_(torch.arange(192, device="cuda").reshape(12, 16))
         graph.replay()
         expected = _expected(ids)
-        assert all(torch.equal(a.cpu(), b) for a, b in zip(output, expected))
+        for a, b in zip(output, expected):
+            utils.gems_assert_equal(a.cpu(), b)
 
 
+@pytest.mark.moe_align_block_size
 def test_caller_workspace_retains_native_fallback():
     torch.manual_seed(710)
     ids = torch.randint(0, 1024, (12, 16), dtype=torch.int32, device="cuda")
@@ -81,4 +88,5 @@ def test_caller_workspace_retains_native_fallback():
     )
     expected = _expected(ids)
     actual = moe_align_block_size_no_tle(ids, 16, 1024, workspace=workspace)
-    assert all(torch.equal(a.cpu(), b) for a, b in zip(actual, expected))
+    for a, b in zip(actual, expected):
+        utils.gems_assert_equal(a.cpu(), b)

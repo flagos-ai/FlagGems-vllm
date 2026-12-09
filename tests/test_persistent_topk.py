@@ -23,7 +23,7 @@ import flaggems_vllm
 from . import conftest as cfg
 
 # Bind the top-level entry: on vendor backends with a specialized
-# implementation (e.g. _hygon/fused), flaggems_vllm.persistent_topk is the
+# implementation (e.g. _hygon/ops), flaggems_vllm.persistent_topk is the
 # vendor version (replaced at import time); on NVIDIA it is the generic one.
 persistent_topk = flaggems_vllm.persistent_topk
 
