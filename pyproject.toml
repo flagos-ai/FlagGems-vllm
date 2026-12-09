@@ -66,9 +66,6 @@ ascend = [
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
 metax = [
-    # MetaX 0.24 wheels matching the C550 maca3.8 test image.
-    "mcoplib @ https://repos.metax-tech.com/r/maca-pypi/packages/mcoplib/0.4.9+g8b5bd8b.maca3.8.0.25.torch2.10/mcoplib-0.4.9+g8b5bd8b.maca3.8.0.25.torch2.10-cp312-cp312-linux_x86_64.whl",
-    "vllm-metax @ https://repos.metax-tech.com/r/maca-pypi/packages/vllm-metax/0.24.0+g436274.d20260813.maca3.8.2.5.torch2.10.0/vllm_metax-0.24.0+g436274.d20260813.maca3.8.2.5.torch2.10.0-cp312-cp312-linux_x86_64.whl",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
