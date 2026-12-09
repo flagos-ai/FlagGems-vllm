@@ -2628,7 +2628,7 @@ ops:
   kind:
     - Attention
   stages:
-    - beta: '0.3'
+    - beta: '0.4'
 - id: reglu
   description: 'Rectified Gated Linear Unit is a variant of GLU that uses ReLU instead
     of the sigmoid function for gating.
