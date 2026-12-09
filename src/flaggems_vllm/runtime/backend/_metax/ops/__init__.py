@@ -44,6 +44,11 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe import (
+    fused_marlin_moe,
+    fused_marlin_moe_w4a16_int4,
+    fused_marlin_moe_w8a16_fp8,
+)
 from flaggems_vllm.runtime.backend._metax.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
@@ -112,6 +117,9 @@ __all__ = [
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_marlin_moe",
+    "fused_marlin_moe_w4a16_int4",
+    "fused_marlin_moe_w8a16_fp8",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q_cutedsl",
