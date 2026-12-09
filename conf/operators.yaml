@@ -1344,7 +1344,7 @@ ops:
     Includes an Ascend specialization for the full BF16 workload, validated on 910B4-1.
     Includes a Moore Threads MUSA specialization for the BF16 workload.
     Includes a T-Head PPU specialization with software E4M3FN encoding.
-    Includes Hygon BW1000 scheduling for the BF16 workload.
+    Includes a Hygon specialization for the BF16 workload, validated on BW1000.
   for:
     - vllm.models.deepseek_v32.common.kernels.fused_q
   labels:

@@ -13,17 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hygon BW1000 (gfx936) fused_q matching the public vLLM contract.
+"""Hygon fused_q matching the public vLLM contract (validated on BW1000).
 
 Every call allocates fresh, independent output tensors with no output slot
-caching or module-level tensor caches. On gfx936 (64-lane wavefront, 80 CU):
+caching or module-level tensor caches. On Hygon GPUs:
 - Standard contiguous BF16 -> FP8 inputs use 13-argument kernels with constant
   strides, precomputed per-CTA reciprocal scaling, short E4M3FN encoding,
   uint16-packed MQA RoPE stores, and branchless IEEE-754 UE8M0 quantization.
 - Non-contiguous BF16 -> FP8 views (e.g. split QKV / transposed ql_nope) use
   the stride-aware packed kernel.
 - Optional modes (has_indexer=False, quantize_mqa=False, interleaved RoPE,
-  zero tokens, or non-gfx936 devices) use the general fallback kernel.
+  or zero tokens) use the general fallback kernel.
 """
 
 from __future__ import annotations
@@ -35,30 +35,13 @@ import triton.language as tl
 _FP8_DTYPE = torch.float8_e4m3fn
 _USE_FNUZ = False
 _FP8_MAX = 448.0
-_IS_GFX936_CACHE: dict[int, bool] = {}
-
-
-def _is_hygon_gfx936(device_index: int) -> bool:
-    cached = _IS_GFX936_CACHE.get(device_index)
-    if cached is not None:
-        return cached
-    try:
-        target = triton.runtime.driver.active.get_current_target()
-        result = (
-            getattr(target, "backend", None) == "hip"
-            and getattr(target, "arch", None) == "gfx936"
-        )
-    except Exception:
-        result = False
-    _IS_GFX936_CACHE[device_index] = result
-    return result
 
 
 def _select_hygon_route(
     num_tokens: int,
     num_q_heads: int,
 ) -> tuple[str, int, int, int]:
-    """Select the measured gfx936 kernel route: (kind, mqa_heads, idx_heads, warps)."""
+    """Select the Hygon kernel route: (kind, mqa_heads, idx_heads, warps)."""
     if num_tokens <= 6 or num_q_heads % 2 != 0:
         return ("compact_3d", 2, 1, 1)
     if num_tokens < 96:
@@ -496,7 +479,7 @@ def _fused_q_fallback_kernel(
     FP8_MAX: tl.constexpr,
     USE_FNUZ: tl.constexpr,
 ):
-    """General fallback kernel for arbitrary dims, modes, or non-gfx936 GPUs."""
+    """General fallback kernel for arbitrary dims or optional modes."""
     tok_idx = tl.program_id(0).to(tl.int64)
     pid = tl.program_id(1)
     head_idx = tl.program_id(2)
@@ -650,11 +633,10 @@ def fused_q(
         raise NotImplementedError("fused_q requires a Hygon GPU")
 
     device = q_pe.device
-    dev_idx = device.index or 0
     pe_shape = q_pe.shape
     num_tokens = pe_shape[0]
 
-    # Fast path for standard DeepSeek-V3.2 BF16 -> FP8 workload on gfx936.
+    # Fast path for standard DeepSeek-V3.2 BF16 -> FP8 workload on Hygon GPUs.
     if (
         has_indexer
         and quantize_mqa
@@ -667,7 +649,6 @@ def fused_q(
         and index_weights is not None
         and q_pe.dtype == torch.bfloat16
         and not _USE_FNUZ
-        and _is_hygon_gfx936(dev_idx)
     ):
         num_q_heads = pe_shape[1]
         if (
