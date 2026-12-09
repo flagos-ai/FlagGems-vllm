@@ -28,10 +28,20 @@ from benchmark.base import Benchmark  # noqa: E402
 
 vendor = flaggems_vllm.vendor_name
 try:
-    if vendor == "nvidia" or vendor == "thead":
+    if vendor == "nvidia":
 
         os.environ["FLASHINFER_DISABLE_VERSION_CHECK"] = "1"
         from flashinfer.norm import gemma_rmsnorm as baseline_op
+
+    elif vendor == "thead":
+
+        os.environ["FLASHINFER_DISABLE_VERSION_CHECK"] = "1"
+        from flashinfer.norm import get_norm_module
+
+        def baseline_op(x, w, eps=1e-5):
+            out = torch.empty_like(x)
+            get_norm_module().gemma_rmsnorm(out, x, w, eps, False)
+            return out
 
     elif vendor == "hygon":
 
@@ -92,33 +102,8 @@ try:
             return (1 + w) * x * rrms
 
 except Exception as e:
-    # Fall back to vllm.model_executor.layers.layernorm.GemmaRMSNorm when
-    # the vendor-specific library (flashinfer, lightop, etc.) is absent.
-    try:
-        from vllm.model_executor.layers.layernorm import (
-            GemmaRMSNorm as _VllmGemmaRMSNorm,
-        )
-
-        def baseline_op(x, w, eps=1e-5):
-            # vLLM's CustomOp must be instantiated inside a vLLM config
-            # context; newer vLLM raises "Current vLLM config is not set"
-            # otherwise. A bare CompilationConfig() is not enough either:
-            # the "all"/"none" base mode in custom_ops is only filled in by
-            # VllmConfig.__post_init__, and CustomOp.default_on() asserts
-            # exactly one of them is present.
-            from vllm.config import VllmConfig, set_current_vllm_config
-
-            N = x.shape[-1]
-            with set_current_vllm_config(VllmConfig()):
-                norm = _VllmGemmaRMSNorm(hidden_size=N, eps=eps)
-            norm.weight = torch.nn.Parameter(w.float())
-            norm = norm.to(x.device)
-            with torch.inference_mode():
-                return norm(x)
-
-    except ImportError:
-        print(e)
-        baseline_op = None
+    print(e)
+    baseline_op = None
 
 if baseline_op is None:
     warnings.warn(

@@ -63,7 +63,7 @@ except ModuleNotFoundError:
 
     tle = _MissingTLE()
 
-from flaggems_vllm.runtime.backend._ascend.fused.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
+from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
     _f32_to_e4m3_bits,
     _ue8m0_scale,
 )

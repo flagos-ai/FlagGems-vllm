@@ -16,10 +16,6 @@ import pytest
 import torch
 
 try:
-    import vllm._custom_ops as vllm_ops
-    from vllm.model_executor.layers.fused_moe.fused_marlin_moe import (
-        fused_marlin_moe as vllm_fused_marlin_moe,
-    )
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
         marlin_permute_scales,
     )
@@ -28,6 +24,12 @@ try:
         pack_fp8_to_int32,
     )
     from vllm.scalar_type import scalar_types
+
+    from .test_fused_marlin_moe_w4a16_int4 import (
+        nvidia_marlin_inputs,
+        repack,
+        vllm_fused_marlin_moe,
+    )
 
     VLLM_QUANT_TYPE_FP8 = scalar_types.float8_e4m3fn
     HAS_VLLM_FUSED_MARLIN_MOE = True
@@ -258,8 +260,8 @@ def _marlin_repack_per_expert_fp8(w_q, scales, dtype):
     scale_list = []
     for expert in range(num_experts):
         qweight = pack_fp8_to_int32(w_q[expert], size_k_first=False)
-        qweight = vllm_ops.gptq_marlin_repack(
-            b_q_weight=qweight.T.contiguous(),
+        qweight = repack(
+            qweight=qweight.T.contiguous(),
             perm=perm,
             size_k=in_dim,
             size_n=out_dim,
@@ -300,6 +302,17 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
         ]
 
     def get_input_iter(self, cur_dtype):
+        if flaggems_vllm.vendor_name == "nvidia":
+
+            def encode(w):
+                q, scales = _quantize_per_expert_fp8(w)
+                native_q, native_scales = _marlin_repack_per_expert_fp8(
+                    q, scales, w.dtype
+                )
+                return native_q, native_scales, q, scales
+
+            yield from nvidia_marlin_inputs(self.shapes, cur_dtype, encode)
+            return
         if flaggems_vllm.vendor_name == "hygon":
             yield from self._get_hygon_input_iter(cur_dtype)
             return
