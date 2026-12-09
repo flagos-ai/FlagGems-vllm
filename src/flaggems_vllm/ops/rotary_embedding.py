@@ -70,17 +70,11 @@ def _rope_head(
     mask,
     cos,
     sin,
-    sync: tl.constexpr = False,
 ):
     ordered_cols = off_h * src_stride_h + (ordered_block * src_stride_d)
     rotated_cols = off_h * src_stride_h + (rotated_block * src_stride_d)
     x = tl.load(src_ptr + ordered_cols, mask=mask, other=0.0)
     rotated_x = tl.load(src_ptr + rotated_cols, mask=mask, other=0.0)
-    if sync:
-        # In place (dst == src), rotated_x is loaded by other threads than the
-        # ones that store its element: every load of this head must be done
-        # before any thread stores.
-        tl.debug_barrier()
     y = x * cos + rotated_x * sin
     tl.store(
         dst_ptr + off_h * dst_stride_h + (ordered_block * dst_stride_d), y, mask=mask
@@ -212,12 +206,66 @@ def apply_rotary_pos_emb_kernel(
             tl.store(ok_ptr + output_offs, y, mask=mask)
 
 
-# In place, the two halves of a head are loaded by different threads than the
-# ones that store them (rotary_interleaved=False pairs element i with i+D/2),
-# so _rope_head(sync=True) puts a barrier between the loads and the store of
-# every head. With the reorder hint the loads of eight heads are issued before
-# the first barrier (a barrier orders its own iteration only), so the in-place
-# path keeps the prefetch.
+@triton.jit
+def _rope_pair_inplace(first_ptr, second_ptr, mask, cos, sin):
+    # Each lane loads both original elements of a pair before writing either.
+    x = tl.load(first_ptr, mask=mask, other=0.0)
+    y = tl.load(second_ptr, mask=mask, other=0.0)
+    first_out = x * cos + y * (-sin)
+    second_out = y * cos + x * sin
+    tl.store(first_ptr, first_out, mask=mask)
+    tl.store(second_ptr, second_out, mask=mask)
+
+
+@triton.jit
+def _rope_head_inplace(ptr, off_h, stride_h, stride_d, first, second, mask, cos, sin):
+    head_ptr = ptr + off_h * stride_h
+    _rope_pair_inplace(
+        head_ptr + first * stride_d, head_ptr + second * stride_d, mask, cos, sin
+    )
+
+
+@triton.jit
+def _rope_head_tiles_inplace(
+    ptr,
+    stride_h,
+    stride_d,
+    first,
+    second,
+    pair_mask,
+    cos,
+    sin,
+    NUM_HEADS: tl.constexpr,
+    HEADS_PER_TILE: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    PADDED_HEAD_DIM: tl.constexpr,
+    PACKED_INTERLEAVED: tl.constexpr,
+):
+    for head_start in range(0, NUM_HEADS, HEADS_PER_TILE):
+        heads = head_start + tl.arange(0, HEADS_PER_TILE)
+        head_ptrs = ptr + heads[:, None] * stride_h
+        head_mask = heads[:, None] < NUM_HEADS
+
+        if PACKED_INTERLEAVED:
+            # Load and store adjacent elements together for contiguous heads.
+            cols = tl.arange(0, PADDED_HEAD_DIM)
+            ptrs = head_ptrs + cols[None, :] * stride_d
+            mask = head_mask & (cols[None, :] < HEAD_DIM)
+            values = tl.load(ptrs, mask=mask, other=0.0)
+            x, y = tl.split(values.reshape((HEADS_PER_TILE, PADDED_HEAD_DIM // 2, 2)))
+            first_out = x * cos[None, :] + y * (-sin[None, :])
+            second_out = y * cos[None, :] + x * sin[None, :]
+            tl.store(ptrs, tl.interleave(first_out, second_out), mask=mask)
+        else:
+            _rope_pair_inplace(
+                head_ptrs + first[None, :] * stride_d,
+                head_ptrs + second[None, :] * stride_d,
+                head_mask & pair_mask[None, :],
+                cos[None, :],
+                sin[None, :],
+            )
+
+
 @libentry()
 @triton.jit
 def apply_rotary_pos_emb_inplace_kernel(
@@ -243,6 +291,8 @@ def apply_rotary_pos_emb_inplace_kernel(
     ROTARY_INTERLEAVED: tl.constexpr,
     MAX_POSITION_EMBEDDINGS: tl.constexpr,
     REORDER_HEAD_LOOP: tl.constexpr,
+    Q_HEADS_PER_TILE: tl.constexpr,
+    K_HEADS_PER_TILE: tl.constexpr,
 ):
     s_id = ext.program_id(0)
 
@@ -257,95 +307,63 @@ def apply_rotary_pos_emb_inplace_kernel(
     # note: set TRITON_DEBUG=1 to enable this check
     tl.device_assert(pos_id < MAX_POSITION_EMBEDDINGS, "position id out of bound")
 
-    ordered_block = tl.arange(0, PADDED_HEAD_DIM)
-    mask = ordered_block < HEAD_DIM
+    pair = tl.arange(0, PADDED_HEAD_DIM // 2)
+    mask = pair < HEAD_DIM // 2
     if ROTARY_INTERLEAVED:
-        odd_mask = ordered_block % 2 == 0
-        rotated_block = tl.where(odd_mask, ordered_block + 1, ordered_block - 1)
-        sin_cos_block = ordered_block // 2
-        cos = tl.load(cos_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.load(sin_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.where(odd_mask, -sin, sin)
+        first = pair * 2
+        second = first + 1
     else:
-        rotated_block = (ordered_block + HEAD_DIM // 2) % HEAD_DIM
-        sin_cos_block = ordered_block % (HEAD_DIM // 2)
-        cos = tl.load(cos_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.load(sin_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.where(rotated_block < HEAD_DIM // 2, sin, -sin)
+        first = pair
+        second = pair + HEAD_DIM // 2
+    cos = tl.load(cos_ptr + pair, mask=mask, other=0.0).to(tl.float32)
+    sin = tl.load(sin_ptr + pair, mask=mask, other=0.0).to(tl.float32)
 
     q_ptr += s_id * q_stride_s
-
-    if REORDER_HEAD_LOOP:
-        for off_h in tle.range(0, NUM_Q_HEADS, loop_unroll_factor=8, reorder=True):
-            _rope_head(
-                q_ptr,
-                q_ptr,
-                off_h,
-                q_stride_h,
-                q_stride_d,
-                q_stride_h,
-                q_stride_d,
-                ordered_block,
-                rotated_block,
-                mask,
-                cos,
-                sin,
-                sync=True,
-            )  # In-place update
-    else:
-        for off_h in range(0, NUM_Q_HEADS):
-            _rope_head(
-                q_ptr,
-                q_ptr,
-                off_h,
-                q_stride_h,
-                q_stride_d,
-                q_stride_h,
-                q_stride_d,
-                ordered_block,
-                rotated_block,
-                mask,
-                cos,
-                sin,
-                sync=True,
-            )  # In-place update
-
     k_ptr += s_id * k_stride_s
 
     if REORDER_HEAD_LOOP:
+        for off_h in tle.range(0, NUM_Q_HEADS, loop_unroll_factor=8, reorder=True):
+            _rope_head_inplace(
+                q_ptr, off_h, q_stride_h, q_stride_d, first, second, mask, cos, sin
+            )
         for off_h in tle.range(0, NUM_K_HEADS, loop_unroll_factor=8, reorder=True):
-            _rope_head(
-                k_ptr,
-                k_ptr,
-                off_h,
-                k_stride_h,
-                k_stride_d,
-                k_stride_h,
-                k_stride_d,
-                ordered_block,
-                rotated_block,
-                mask,
-                cos,
-                sin,
-                sync=True,
-            )  # In-place update
+            _rope_head_inplace(
+                k_ptr, off_h, k_stride_h, k_stride_d, first, second, mask, cos, sin
+            )
     else:
-        for off_h in range(0, NUM_K_HEADS):
-            _rope_head(
-                k_ptr,
-                k_ptr,
-                off_h,
-                k_stride_h,
-                k_stride_d,
-                k_stride_h,
-                k_stride_d,
-                ordered_block,
-                rotated_block,
-                mask,
-                cos,
-                sin,
-                sync=True,
-            )  # In-place update
+        packed_interleaved: tl.constexpr = ROTARY_INTERLEAVED and (
+            NUM_Q_HEADS > 1 or NUM_K_HEADS > 1
+        )
+        _rope_head_tiles_inplace(
+            q_ptr,
+            q_stride_h,
+            q_stride_d,
+            first,
+            second,
+            mask,
+            cos,
+            sin,
+            NUM_Q_HEADS,
+            Q_HEADS_PER_TILE,
+            HEAD_DIM,
+            PADDED_HEAD_DIM,
+            packed_interleaved,
+        )
+        _rope_head_tiles_inplace(
+            k_ptr,
+            k_stride_h,
+            k_stride_d,
+            first,
+            second,
+            mask,
+            cos,
+            sin,
+            NUM_K_HEADS,
+            K_HEADS_PER_TILE,
+            HEAD_DIM,
+            PADDED_HEAD_DIM,
+            packed_interleaved,
+        )
 
 
 def apply_rotary_pos_emb(
@@ -416,6 +434,10 @@ def apply_rotary_pos_emb(
     launch_options = {} if warps is None else {"num_warps": warps}
 
     if inplace:
+        # Bound the working set for wide heads while processing small heads together.
+        max_heads_per_tile = min(8, max(1, 1024 // padded_head_dim))
+        q_heads_per_tile = min(triton.next_power_of_2(q_heads), max_heads_per_tile)
+        k_heads_per_tile = min(triton.next_power_of_2(k.shape[-2]), max_heads_per_tile)
         grid = (n_tokens,)
         with torch_device_fn.device(q.device):
             apply_rotary_pos_emb_inplace_kernel[grid](
@@ -441,6 +463,8 @@ def apply_rotary_pos_emb(
                 rotary_interleaved,
                 MAX_POSITION_EMBEDDINGS=cos.shape[0],
                 REORDER_HEAD_LOOP=_HAS_REORDER_LOOP_LOADS,
+                Q_HEADS_PER_TILE=q_heads_per_tile,
+                K_HEADS_PER_TILE=k_heads_per_tile,
                 **launch_options,
             )
         return q.view(q_shape), k.view(k_shape)

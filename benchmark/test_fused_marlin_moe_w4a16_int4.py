@@ -12,15 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+from itertools import groupby
+
 import pytest
 import torch
 
 # vLLM imports (baseline). Optional: when vllm is not installed (e.g. in CI),
 # the entire benchmark is skipped via the skipif marker below.
 try:
-    from vllm.model_executor.layers.fused_moe.fused_marlin_moe import (
-        fused_marlin_moe as vllm_fused_marlin_moe,
-    )
+    from vllm import _custom_ops as _vllm_custom_ops
+
+    try:
+        from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+            fused_marlin_moe as vllm_fused_marlin_moe,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name not in {
+            "vllm.model_executor.layers.fused_moe.experts",
+            "vllm.model_executor.layers.fused_moe.experts.marlin_moe",
+        }:
+            raise
+        from vllm.model_executor.layers.fused_moe.fused_marlin_moe import (
+            fused_marlin_moe as vllm_fused_marlin_moe,
+        )
+
     from vllm.model_executor.layers.quantization.utils.marlin_utils_test import (
         marlin_quantize,
     )
@@ -50,6 +66,67 @@ from flaggems_vllm.ops.fused_marlin_moe import fused_marlin_moe as gems_fused_ma
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import base
+
+
+# vLLM 0.32 removed the permutation input for non-act-order Marlin weights.
+def repack(qweight, perm, size_k, size_n, num_bits):
+    if "perm" in inspect.signature(_vllm_custom_ops.gptq_marlin_repack).parameters:
+        return _vllm_custom_ops.gptq_marlin_repack(
+            qweight, perm, size_k, size_n, num_bits
+        )
+    return _vllm_custom_ops.gptq_marlin_repack(qweight, size_k, size_n, num_bits)
+
+
+def repack_gptq_experts(codes, scales, group_size, bits):
+    """Convert the candidate's packed GPTQ weights and scales to Marlin layout."""
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        marlin_permute_scales,
+    )
+
+    experts, n, packed_k = codes.shape
+    k = packed_k * (8 // bits)
+    perm = codes.new_empty(0, dtype=torch.int32)
+    weights, native_scales = [], []
+    for e in range(experts):
+        weights.append(
+            repack(codes[e].view(torch.int32).T.contiguous(), perm, k, n, bits)
+        )
+        native_scales.append(
+            marlin_permute_scales(scales[e].T.contiguous(), k, n, group_size)
+        )
+    return torch.stack(weights), torch.stack(native_scales)
+
+
+def _expert_bank(experts, out_dim, in_dim, dtype, encode):
+    # Bound the source weights and repacking temporaries independently of E.
+    chunk = max(1, (64 << 20) // (out_dim * in_dim * dtype.itemsize))
+    for start in range(0, experts, chunk):
+        count = min(chunk, experts - start)
+        source = torch.randn(count, out_dim, in_dim, device="cuda", dtype=dtype).div_(
+            10
+        )
+        encoded = encode(source)
+        if start == 0:
+            banks = [x.new_empty((experts, *x.shape[1:])) for x in encoded]
+        for bank, x in zip(banks, encoded):
+            bank[start : start + count].copy_(x)
+    return banks
+
+
+def nvidia_marlin_inputs(shapes, dtype, encode):
+    """Keep one pair of packed projections for each consecutive expert geometry."""
+    for (experts, hidden, intermediate), cases in groupby(shapes, key=lambda s: s[1:4]):
+        up = _expert_bank(experts, intermediate * 2, hidden, dtype, encode)
+        down = _expert_bank(experts, hidden, intermediate, dtype, encode)
+        for tokens, _, _, _, topk in cases:
+            x = torch.randn(tokens, hidden, device="cuda", dtype=dtype)
+            logits = torch.randn(tokens, experts, device="cuda", dtype=torch.float32)
+            weights, ids = torch.topk(torch.softmax(logits, dim=-1), topk, dim=-1)
+            weights /= weights.sum(dim=-1, keepdim=True)
+            yield x, up[0], down[0], up[1], down[1], up[2], down[2], up[3], down[
+                3
+            ], weights, ids
+        del up, down
 
 
 def is_supported_device():
@@ -359,6 +436,15 @@ class FusedMarlinMoEW4A16INT4Benchmark(base.Benchmark):
         ]
 
     def get_input_iter(self, cur_dtype):
+        if flaggems_vllm.vendor_name == "nvidia":
+
+            def encode(w):
+                q, scales = _wna16_quantize_per_expert(w)
+                native_q, native_scales = repack_gptq_experts(q, scales, GROUP_SIZE, 4)
+                return q, scales, native_q, native_scales
+
+            yield from nvidia_marlin_inputs(self.shapes, cur_dtype, encode)
+            return
         if flaggems_vllm.vendor_name == "hygon":
             yield from self._get_hygon_input_iter(cur_dtype)
             return
