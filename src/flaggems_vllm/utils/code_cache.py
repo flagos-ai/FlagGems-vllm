@@ -20,11 +20,16 @@ from pathlib import Path
 
 @functools.lru_cache(maxsize=None)  # this is the same as functools.cache in Python 3.9+
 def cache_dir_path() -> Path:
-    """Return FGV cache root, with the legacy FlagGems setting as fallback."""
+    """Return the first nonempty cache setting, or ~/.flagdnn.
+
+    FLAGGEMS_VLLM_CACHE_DIR takes precedence over FLAGGEMS_CACHE_DIR.
+    The first access caches the result for this process. Set the environment
+    before importing or running operators that may access the cache.
+    """
     _cache_dir = os.environ.get("FLAGGEMS_VLLM_CACHE_DIR") or os.environ.get(
         "FLAGGEMS_CACHE_DIR"
     )
-    if _cache_dir is None:
+    if not _cache_dir:
         _cache_dir = Path.home() / ".flagdnn"  # type: ignore[assignment]
     else:
         _cache_dir = Path(_cache_dir)  # type: ignore[assignment]

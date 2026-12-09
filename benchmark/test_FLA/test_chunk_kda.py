@@ -15,6 +15,7 @@
 import inspect
 import itertools
 import math
+import os
 from importlib import import_module
 
 import pytest
@@ -28,12 +29,22 @@ try:
     chunk_kda = import_module(
         f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
     ).chunk_kda
-except ModuleNotFoundError:
+except (ModuleNotFoundError, AttributeError):
+    # A vendor package may implement only part of the FLA surface (MetaX ships
+    # the fused-gate entry alone), so fall back to the portable ops binding.
     from flaggems_vllm.ops.FLA import chunk_kda
+
+try:
+    chunk_kda_fwd_with_cumulative_g = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).chunk_kda_fwd_with_cumulative_g
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import chunk_kda_fwd_with_cumulative_g
 
 VENDOR = flaggems_vllm.vendor_name
 
 chunk_kda_vllm_fused_gate = None
+chunk_kda_vllm_cumulative_g = None
 supports_lower_bound = False
 l2norm_fwd = None
 
@@ -59,6 +70,9 @@ if VENDOR == "nvidia":
     # latter expects an already-activated gate and an already-sigmoided beta,
     # and silently drops A_log / dt_bias / lower_bound through **kwargs.
     chunk_kda_vllm_fused_gate = getattr(_kda_module, "chunk_kda_with_fused_gate", None)
+    chunk_kda_vllm_cumulative_g = getattr(
+        _kda_module, "chunk_kda_fwd_with_cumulative_g", None
+    )
     if callable(chunk_kda_vllm_fused_gate):
         supports_lower_bound = (
             "lower_bound" in inspect.signature(chunk_kda_vllm_fused_gate).parameters
@@ -79,7 +93,32 @@ elif VENDOR == "ascend":
     try:
         from vllm.model_executor.layers.fla.ops.l2norm import l2norm_fwd
     except ImportError:
-        from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+        try:
+            from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+        except ImportError:
+            l2norm_fwd = None
+
+    # The AscendC KDA prefill kernel: this is the operator vllm-ascend itself
+    # calls (``vllm_ascend.ops.kda.run_chunk_kda`` -> ``fla_npu.ops.ascendc``),
+    # so it is the true native baseline. Importing it is not enough -- the
+    # aclnn entry behind it only exists on A5-class parts -- so availability is
+    # probed with one live 64-token call (see _fla_npu_kda_available).
+    try:
+        from fla_npu.ops.ascendc import chunk_kda_fwd as fla_npu_chunk_kda
+    except ImportError as exc:
+        fla_npu_chunk_kda = None
+        fla_npu_chunk_kda_error = f"import failed: {exc!r}"
+    else:
+        fla_npu_chunk_kda_error = None
+
+    # vllm-ascend's Triton KDA prefill entry: its software fallback, used when
+    # the AscendC kernel is unavailable.
+    try:
+        from vllm_ascend.ops.triton.kda.kda import (
+            chunk_kda_with_fused_gate as chunk_kda_vllm_ascend,
+        )
+    except ImportError:
+        chunk_kda_vllm_ascend = None
 
 LOWER_BOUND = -5.0
 CHUNK_SIZE = 64  # vllm-ascend 0.26.0rc1 _KDA_CHUNK_SIZE; fwd supports 32/64/128
@@ -187,12 +226,160 @@ def _chunk_kda_ascendc_inference_op(*args, **kwargs):
         return result[0], result[1]
 
 
+def _chunk_kda_fla_npu_inference_op(*args, **kwargs):
+    """AscendC chunk_kda baseline (the operator vllm-ascend ships in production).
+
+    ``chunk_kda_fwd`` applies the bounded gate in-kernel from the raw gate plus
+    ``A_log``/``dt_bias``. Its in-kernel L2-norm/beta-sigmoid variant
+    (``aclnnChunkKdaFwdV2``) is not available here, so -- exactly like
+    vllm-ascend's own ``run_chunk_kda`` -- q/k normalisation and beta's sigmoid
+    are done at this layer and only the gate is fused. ``dt_bias`` must be
+    flattened to ``[H*K]`` fp32; a 2-D tensor is rejected with 161002.
+    """
+    q, k, v, g, beta = args
+    cu_seqlens = kwargs.get("cu_seqlens")
+    with torch.inference_mode():
+        out = fla_npu_chunk_kda(
+            torch.nn.functional.normalize(q.float(), p=2.0, dim=-1, eps=1e-6).to(
+                q.dtype
+            ),
+            torch.nn.functional.normalize(k.float(), p=2.0, dim=-1, eps=1e-6).to(
+                k.dtype
+            ),
+            v,
+            g,
+            beta.float().sigmoid(),
+            kwargs["scale"],
+            CHUNK_SIZE,
+            layout="BSND",
+            initial_state=kwargs["initial_state"],
+            output_final_state=kwargs.get("output_final_state", True),
+            cu_seqlens=None if cu_seqlens is None else cu_seqlens.tolist(),
+            disable_recompute=True,
+            return_intermediate_states=True,
+            state_v_first=True,
+            safe_gate=True,
+            lower_bound=kwargs.get("lower_bound", LOWER_BOUND),
+            use_gate_in_kernel=True,
+            A_log=kwargs["A_log"].reshape(-1).contiguous(),
+            # The aclnn entry requires the gate bias flattened to [H*K] fp32;
+            # a 2-D [H, K] tensor is rejected with 161002 (PARAM_INVALID).
+            dt_bias=kwargs["dt_bias"].reshape(-1).contiguous(),
+        )
+    return out[0], out[1]
+
+
+_fla_npu_kda_probe = None
+
+
+def _fla_npu_kda_available():
+    """Whether the AscendC chunk_kda kernel actually executes on this device.
+
+    The import succeeds even where the aclnn kernel is absent, so the check is
+    one live call on a minimal K=V=128 shape; the aclnn entry rejects the launch
+    immediately with "GetWorkspaceSize failed: 161002" on parts without it.
+    """
+    global _fla_npu_kda_probe
+    if _fla_npu_kda_probe is None:
+        if fla_npu_chunk_kda is None:
+            _fla_npu_kda_probe = (False, fla_npu_chunk_kda_error or "not importable")
+        else:
+            try:
+                torch.manual_seed(0)
+                dev = flaggems_vllm.device
+                t, h, d = CHUNK_SIZE, 1, 128
+                q = torch.randn(1, t, h, d, device=dev, dtype=torch.bfloat16)
+                init = torch.zeros(1, h, d, d, device=dev, dtype=torch.float32)
+                fla_npu_chunk_kda(
+                    q,
+                    q.clone(),
+                    q.clone(),
+                    q.clone(),
+                    torch.sigmoid(torch.randn(1, t, h, device=dev)),
+                    1.0 / math.sqrt(d),
+                    CHUNK_SIZE,
+                    layout="BSND",
+                    initial_state=init,
+                    output_final_state=True,
+                    disable_recompute=True,
+                    return_intermediate_states=True,
+                    safe_gate=True,
+                    lower_bound=LOWER_BOUND,
+                    use_gate_in_kernel=True,
+                    A_log=torch.rand(h, device=dev, dtype=torch.float32),
+                    dt_bias=torch.randn(h * d, device=dev, dtype=torch.float32),
+                    state_v_first=True,
+                )
+                torch.npu.synchronize()
+                _fla_npu_kda_probe = (True, None)
+            except Exception as exc:
+                _fla_npu_kda_probe = (False, f"{type(exc).__name__}: {exc}")
+    return _fla_npu_kda_probe
+
+
+def _chunk_kda_vllm_ascend_inference_op(*args, **kwargs):
+    """vllm-ascend Triton KDA prefill baseline.
+
+    ``chunk_kda_with_fused_gate`` takes the raw gate plus
+    ``A_log``/``dt_bias``/``lower_bound`` and does the q/k L2 norm in-kernel;
+    beta is sigmoided by the caller, matching the AscendC baseline above.
+    """
+    q, k, v, g, beta = args
+    with torch.inference_mode():
+        return chunk_kda_vllm_ascend(
+            q,
+            k,
+            v,
+            g,
+            beta.float().sigmoid(),
+            kwargs["A_log"].reshape(-1).contiguous(),
+            kwargs["dt_bias"].contiguous(),
+            scale=kwargs["scale"],
+            initial_state=kwargs["initial_state"],
+            output_final_state=kwargs.get("output_final_state", True),
+            use_qk_l2norm_in_kernel=kwargs.get("use_qk_l2norm_in_kernel", True),
+            cu_seqlens=kwargs.get("cu_seqlens"),
+            safe_gate=True,
+            lower_bound=kwargs.get("lower_bound", LOWER_BOUND),
+        )
+
+
+def _ascendc_available():
+    """The AscendC KDA custom ops are registered and usable."""
+    return (
+        custom_ops_enabled
+        and callable(l2norm_fwd)
+        and hasattr(torch.ops._C_ascend, "kda_gate_cumsum")
+        and hasattr(torch.ops._C_ascend, "chunk_kda_fwd")
+    )
+
+
+# The Triton KDA entry is a correctness-equivalent native baseline, but on
+# Ascend 910B it cannot run the benchmark's core shapes: T=8192 / H=96 / D=128
+# pushes a 32768-block grid through its chunk_gla_fwd_o stage, which trips the
+# device watchdog ("aicore execution times out", ~2 s per launch) while this
+# repo's kernel finishes the same workload in ~39 ms. It is therefore opt-in,
+# so the benchmark skips with a precise reason instead of dying on a timeout.
+_VLLM_ASCEND_KDA_ENV = "FLAGGEMS_BENCH_VLLM_ASCEND_KDA"
+
+
+def _vllm_ascend_kda_opt_in():
+    value = os.environ.get(_VLLM_ASCEND_KDA_ENV, "")
+    return value.strip().lower() in ("1", "true", "on", "yes")
+
+
 def _get_baseline_op():
     if VENDOR == "nvidia":
         return _chunk_kda_vllm_inference_op
 
     if VENDOR == "ascend":
-        return _chunk_kda_ascendc_inference_op
+        if _ascendc_available():
+            return _chunk_kda_ascendc_inference_op
+        if _fla_npu_kda_available()[0]:
+            return _chunk_kda_fla_npu_inference_op
+        if chunk_kda_vllm_ascend is not None and _vllm_ascend_kda_opt_in():
+            return _chunk_kda_vllm_ascend_inference_op
+        return None
 
     return None
 
@@ -308,26 +495,101 @@ def test_chunk_kda():
         ), "vLLM native chunk_kda_with_fused_gate is not available"
 
     elif VENDOR == "ascend":
-        if not custom_ops_enabled:
-            pytest.skip(
-                "vllm_ascend custom ops are not registered, so "
-                "torch.ops._C_ascend.kda_gate_cumsum/chunk_kda_fwd cannot be "
-                "used (A5 disables custom ops, or vllm_ascend_C was built "
-                "without KDA support)."
-            )
-        assert callable(l2norm_fwd), "vLLM l2norm_fwd is not available"
-        assert hasattr(
-            torch.ops._C_ascend,
-            "kda_gate_cumsum",
-        ), "torch.ops._C_ascend.kda_gate_cumsum is not available"
-        assert hasattr(
-            torch.ops._C_ascend,
-            "chunk_kda_fwd",
-        ), "torch.ops._C_ascend.chunk_kda_fwd is not available"
+        if baseline_op is None:
+            # ChunkKDABenchmark drops the baseline metrics when torch_op is
+            # None, so still measure the FlagGems latency and say why there is
+            # no SpeedUp column.
+            _, fla_npu_reason = _fla_npu_kda_available()
+            print(f"[chunk_kda] AscendC chunk_kda_fwd unusable: {fla_npu_reason}")
+            if chunk_kda_vllm_ascend is not None:
+                print(
+                    "[chunk_kda] vllm-ascend's Triton chunk_kda fallback is "
+                    "opt-in because it trips the 910B device watchdog on these "
+                    f"shapes ({_VLLM_ASCEND_KDA_ENV}=1 to time it). "
+                    "Reporting FlagGems latency only."
+                )
+            else:
+                print(
+                    "[chunk_kda] no vllm-ascend chunk_kda baseline available; "
+                    "reporting FlagGems latency only."
+                )
+        chosen = {
+            _chunk_kda_ascendc_inference_op: "torch.ops._C_ascend KDA ops",
+            _chunk_kda_fla_npu_inference_op: "fla_npu AscendC chunk_kda_fwd",
+            _chunk_kda_vllm_ascend_inference_op: "vllm-ascend Triton chunk_kda",
+        }.get(baseline_op, "unknown")
+        print(f"[chunk_kda] baseline: {chosen}")
 
     bench = ChunkKDABenchmark(
         op_name="chunk_kda",
         torch_op=baseline_op,
     )
     bench.set_gems(_chunk_kda_inference_op)
+    bench.run()
+
+
+def _cumulative_log2_gate(g, A_log, dt_bias, *, chunk_size, lower_bound):
+    """The gate the fused build would derive in-kernel, as the entry expects it."""
+    g_scale = 1.4426950216
+    a = torch.exp2(A_log.float() * g_scale)
+    log_gate = (lower_bound * g_scale) * torch.sigmoid(
+        a[None, None, :, None] * (g.float() + dt_bias.float()[None, None])
+    )
+    b, t, hv, k = log_gate.shape
+    chunks = t // chunk_size
+    return log_gate.view(b, chunks, chunk_size, hv, k).cumsum(2).reshape(b, t, hv, k)
+
+
+def _chunk_kda_cumulative_g_inference_op(*args, **kwargs):
+    with torch.inference_mode():
+        return chunk_kda_fwd_with_cumulative_g(*args, **kwargs)[0]
+
+
+class ChunkKDACumulativeGBenchmark(ChunkKDABenchmark):
+    """Benchmark the cumulative-g entry vLLM's model path actually calls.
+
+    The only difference from :class:`ChunkKDABenchmark` is where the gate is
+    prepared: here the caller hands over the activated, chunk-local cumulative
+    log2 gate and an already sigmoided beta, so the intra kernel does no gate
+    work at all.
+    """
+
+    def _build_inputs(self, seq_lens, H, D, dtype):
+        q, k, v, g, beta, kwargs = super()._build_inputs(seq_lens, H, D, dtype)
+        chunk_size = kwargs["chunk_size"]
+        g_cum = _cumulative_log2_gate(
+            g,
+            kwargs["A_log"],
+            kwargs["dt_bias"],
+            chunk_size=chunk_size,
+            lower_bound=kwargs["lower_bound"],
+        ).to(dtype)
+        beta_sig = torch.sigmoid(beta.float()).to(dtype)
+        return (
+            q,
+            k,
+            v,
+            g_cum,
+            beta_sig,
+            {
+                "scale": kwargs["scale"],
+                "initial_state": kwargs["initial_state"],
+                "output_final_state": kwargs["output_final_state"],
+                "cu_seqlens": kwargs["cu_seqlens"],
+                "chunk_size": chunk_size,
+                "state_v_first": kwargs["state_v_first"],
+            },
+        )
+
+
+@pytest.mark.chunk_kda_fwd_with_cumulative_g
+def test_chunk_kda_cumulative_g():
+    baseline_op = None
+    if VENDOR == "nvidia" and callable(chunk_kda_vllm_cumulative_g):
+        baseline_op = chunk_kda_vllm_cumulative_g
+    bench = ChunkKDACumulativeGBenchmark(
+        op_name="chunk_kda_fwd_with_cumulative_g",
+        torch_op=baseline_op,
+    )
+    bench.set_gems(_chunk_kda_cumulative_g_inference_op)
     bench.run()
