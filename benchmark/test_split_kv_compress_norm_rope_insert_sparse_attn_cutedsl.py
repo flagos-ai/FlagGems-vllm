@@ -150,72 +150,12 @@ class SplitBenchmark(Benchmark):
             ]
         super().set_metrics(desired)
 
-    def _offline(self, dtype):
-        if "speedup" not in self.to_bench_metrics:
-            return "offline comparison disabled by --metrics"
-        cfg = self.row["config"]
-        source = (
-            self.offline_entry.get("shapes", {}).get(cfg["case"], {}).get(str(dtype))
-        )
-        if not isinstance(source, dict) or source.get("config") != cfg:
-            return "no offline record for the complete configuration and weight dtype"
-        if (
-            source.get("native_status") != "PASS"
-            or source.get("native_accuracy") != "PASS"
-        ):
-            return "offline native lacks successful numerical qualification"
-        ms = source.get("latency_ms")
-        if not isinstance(ms, (float, int)) or not math.isfinite(ms) or ms <= 0:
-            return "offline native latency is missing or invalid"
-        if source.get("timing_protocol") != self.protocol:
-            return "offline timing mode, reset protocol, or sampling budget differs"
-
-        data = report.Config.base_data
-        gpu = data.get("_environment", {}).get("hardware", {}).get("gpu", {})
-        chip = gpu.get("name") or data.get("_qualification", {}).get("chip")
-        self.row.update(base_reference_chip=chip, base_latency_ms=ms)
-        sf = data.get("_scaling_factors", {})
-        reference_chip = sf.get("reference_chip")
-        if not consts._chip_matches(reference_chip, chip):
-            return "offline source chip differs from or lacks a scaling reference"
-        unit = source.get("bottle_neck_unit")
-        chips = [
-            c
-            for c in sf.get("chips", [])
-            if c.get("vendor") == gems.vendor_name
-            and consts._chip_matches(c.get("chip"), consts._SELF_CHIP)
-        ]
-        if len(chips) != 1:
-            return "no unique scaling factor for the measured target chip"
-        target = chips[0].get("chip")
-        if (
-            unit == "mem"
-            and f"{gems.vendor_name} {target}" in consts._ACHIEVABLE_BW_RATIO
-            and reference_chip != "H800"
-        ):
-            return "shared bandwidth calibration uses an H800 reference"
-        factor = consts.lookup_scaling_factor(
-            data, gems.vendor_name, unit, self.scaling_dtype
-        )
-        if (
-            not isinstance(factor, (float, int))
-            or not math.isfinite(factor)
-            or factor <= 0
-        ):
-            return "missing target scaling factor for the measured bottleneck"
-        self.row.update(
-            base_scaling_factor=factor, base_target_chip=target, base_bottleneck=unit
-        )
-        # Select one semantic binding before calling the shared shape lookup.
-        shape = str(cfg["inputs"]["state_cache"]["shape"])
-        self.variants[self.base_variant] = {"shapes": {shape: {str(dtype): source}}}
-        return None
-
     def get_input_iter(self, dtype):
         for shape in self.shapes:
             self.binding = dict(zip(workload.FIELDS, shape))
             cfg = workload.config(self.binding, dtype)
-            self.base_variant = (cfg["case"], str(dtype))
+            report.Config.base_data = None
+            self.row_key = (cfg["case"], str(dtype))
             args, kwargs = workload.build_inputs(self.binding, dtype, self.device)
             expected = reference(*args, **kwargs)
             buffers = [
@@ -240,20 +180,80 @@ class SplitBenchmark(Benchmark):
                 native_reason=self.native_reason,
                 timing_protocol=self.protocol,
             )
-            try:
-                self.row["offline_reason"] = self._offline(dtype)
-            except (AttributeError, KeyError, TypeError, ValueError) as exc:
-                self.row["offline_reason"] = f"invalid offline metadata: {exc}"
-            self.rows[self.base_variant] = self.row
+            self.row["offline_reason"] = None
+            self.rows[self.row_key] = self.row
             yield (*args, kwargs)
+
+    def _select_offline(self, key, dtype, config, info):
+        data = self.offline
+        if not data or "speedup" not in self.to_bench_metrics:
+            return None
+        row, reason = consts.lookup_base_record_ex(
+            data, self.op_name, dtype, {"baseline_key": key}
+        )
+        if not row:
+            return reason
+        if row.get("config") != config:
+            return "offline workload configuration mismatch"
+        protocol = row.get("timing_protocol")
+        if protocol != self.protocol and not (
+            self.mode == consts.BenchMode.KERNEL
+            and protocol
+            == "no-graph-device-event-reset-outside-5warmup-25sample-median"
+        ):
+            return "offline timing protocol mismatch"
+        # Public collector rows may omit the local native qualification fields.
+        for field in (
+            "status",
+            "native_status",
+            "accuracy",
+            "native_accuracy",
+            "native_timing",
+        ):
+            if field in row and str(row[field]).lower() not in ("pass", "passed", "ok"):
+                return row.get("reason") or f"invalid offline {field}"
+        ms = row.get("latency_ms")
+        if (
+            row.get("error_msg")
+            or row.get("unsupported_reason")
+            or type(ms) not in (float, int)
+            or not math.isfinite(ms)
+            or ms <= 0
+        ):
+            return "invalid offline measurement"
+        # Benchmark.run otherwise reports an unscaled ratio for a missing factor.
+        factor = consts.lookup_scaling_factor(
+            data,
+            gems.vendor_name,
+            row.get("bottle_neck_unit"),
+            self.scaling_dtype or dtype,
+        )
+        if not factor or not math.isfinite(factor) or factor <= 0:
+            return "missing device scaling factor"
+        info.update(
+            base_latency_ms=ms,
+            base_scaling_factor=factor,
+            base_bottleneck=row.get("bottle_neck_unit"),
+        )
+        report.Config.base_data = data
+        return None
 
     def record_shapes(self, *args, **kwargs):
         return dict(
-            case=self.base_variant[0], inputs=super().record_shapes(*args, **kwargs)
+            case=self.row_key[0],
+            baseline_key=self.row_key[0],
+            inputs=super().record_shapes(*args, **kwargs),
         )
 
     def get_latency(self, op, *args, **kwargs):
         if op is not _NATIVE_SLOT:
+            if self.row["native_status"] != "PASS":
+                try:
+                    self.row["offline_reason"] = self._select_offline(
+                        *self.row_key, self.row["config"], self.row
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    self.row["offline_reason"] = f"invalid offline metadata: {exc}"
             ms, samples, warmups = _measure(op, args, kwargs, self.buffers, self.mode)
             self.row.update(candidate_samples_ms=samples, candidate_warmups=warmups)
             if "base_latency_ms" in self.row:
@@ -312,19 +312,12 @@ class SplitBenchmark(Benchmark):
         return ms
 
     def run(self):
-        # Keep the standard dtype loop, metrics and JSON, and scope offline
-        # comparisons to qualified rows with complete physical configuration keys.
-        data = report.Config.base_data
-        self.rows, self.variants = {}, {}
-        self.offline_entry = (data or {}).get(self.op_name, {})
-        if report.Config.user_desired_metrics == ["latency"]:
-            data = None
-        elif data is not None:
-            data = {**data, self.op_name: {"variants": self.variants}}
+        self.rows = {}
+        self.offline = report.Config.base_data
         details = report.TEST_RESULTS.get(self.op_name, {}).get("details", [])
         first = len(details)
         with (
-            patch.object(report.Config, "base_data", data),
+            patch.object(report.Config, "base_data", None),
             workload.single_cpu_thread(),
         ):
             super().run()

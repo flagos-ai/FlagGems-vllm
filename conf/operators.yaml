@@ -1000,6 +1000,26 @@ ops:
   stages:
   - stable: '2.0'
   cpp: '4.0'
+- id: fused_deepseek_v4_kv_rope_insert
+  description: |
+    DeepSeekV4 KV-only GPT-J RoPE and paged cache insertion.
+    Triton implementation matching the native vLLM CUDA semantics.
+    Supports BF16, per-tensor FP8, packed V4 and MXFP8 cache interfaces.
+    Ascend backend uses software E4M3 encoding and a core-bound launch.
+    MetaX backend tunes multi-token tiles and uses Triton E4M3 conversion.
+    THead backend tunes multi-token tiles and encodes E4M3 bytes in Triton.
+    MThreads backend tunes multi-token tiles with native MUSA E4M3 conversion.
+    Hygon backend tunes wave64 token tiles and matches LightOp cosine-FMA RoPE.
+  for:
+    - torch.ops._C.fused_deepseek_v4_kv_rope_insert
+  labels:
+    - fused
+    - vLLM
+    - DeepSeekV4
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.5'
 - id: fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert
   description: Apply optional per-head RMSNorm and GPT-J RoPE to DeepSeek V4 queries
     and insert rotated KV rows into a paged BF16 full cache.
@@ -1542,6 +1562,21 @@ ops:
   - Attention
   stages:
   - alpha: '5.5'
+- id: fused_save_compress_norm
+  description: |
+    DeepSeek V4.1 compressed-KV state saving, learned softmax pooling and
+    RMSNorm. CR2 maintains one ring state block per request so token groups
+    can span packed inference chunks.
+  for:
+  - vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache.fused_save_compress_norm
+  labels:
+  - fused
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: fused_sigmoid_gating_delta_rule_update
   description: |
     Fused sigmoid-gating recurrent delta-rule update (GDN and KDA) with
@@ -2043,6 +2078,23 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: kda_recoverssm_verify
+  description: 'Verify one Kimi-K3 KDA speculative window per request against
+    its checkpointed SSM state without modifying the checkpoint, and write
+    per-token verify records (FP32 delta-rule correction u_t and the raw
+    key/gate pair) for the post-sampling state commit. Request b reads slot
+    state_indices[b] of the checkpoint pool (read-only; slots <=
+    NULL_BLOCK_ID produce zero outputs) and writes row b of the records.
+    Interface and semantics match the vLLM kernel.'
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.recoverssm.kda_recoverssm_verify
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
 - id: kpool_state_compress
   description: 'Fused fast path for the GLM5 Next A3 indexer pre-compress sequence:
 
@@ -2768,6 +2820,24 @@ ops:
   - Attention
   stages:
   - beta: '5.3'
+- id: qsa_select_paged_decode
+  description: 'QSA (Qwen4Exp / Qwen3.8-Flash-Next sparse attention) indexer decode-step
+
+    block selection: scores the visible compressed blocks of each request''s paged
+
+    key cache with sum_h relu(K . q) and writes the top-k block indices.
+
+    '
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.qsa_indexer.qsa_select_paged_decode
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: qsa_sparse_paged_attention
   description: 'Computes sparse grouped-query attention over paged BF16 or FP8 KV
     caches
