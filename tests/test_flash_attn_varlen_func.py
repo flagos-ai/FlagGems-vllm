@@ -726,6 +726,37 @@ def test_flash_attn_varlen_func_fa3_matches_fa2(
 
 
 @pytest.mark.flash_attn_varlen_func
+def test_paged_kv_pipeline_options_are_not_inherited_across_backends():
+    """A PPU must not pick up a pipeline option that was tuned on H20.
+
+    _thead overrides only ``mha_block_128``; every other tile falls through to
+    the NVIDIA entry, whose option would then override the PPU rule.
+    """
+    from flaggems_vllm.runtime.backend._nvidia import (
+        heuristics_config_utils as nvidia_heuristics,
+    )
+    from flaggems_vllm.runtime.backend._thead import (
+        heuristics_config_utils as thead_heuristics,
+    )
+
+    inherited = {
+        name: entry
+        for name, entry in nvidia_heuristics.HEURISTICS_CONFIGS.items()
+        if name.startswith("mha_block_")
+        and name not in thead_heuristics.HEURISTICS_CONFIGS
+    }
+    assert inherited, "the _thead heuristic overrides moved; update this test"
+    for name in sorted(inherited):
+        tuned_on_h20 = [
+            field for field in inherited[name] if field.startswith("pipeline_")
+        ]
+        assert not tuned_on_h20, (
+            f"{name} carries {tuned_on_h20} tuned on H20 and is not overridden in "
+            "runtime/backend/_thead/heuristics_config_utils.py, so a PPU inherits "
+            "those values; add a _thead entry for this tile"
+        )
+
+
 @pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
 @pytest.mark.parametrize(
     "query_length,capacity,kv_lengths",
