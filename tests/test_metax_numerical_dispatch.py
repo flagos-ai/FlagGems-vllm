@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 import flaggems_vllm as fgv
 from flaggems_vllm.ops.fused_moe import MoEActivation, apply_moe_activation
@@ -227,3 +228,122 @@ def test_masked_sum_preserves_route_filtering(reduction):
     out = torch.empty_like(x[:, 0, :])
     fgv.moe_sum(x, out, ids, expert_map, reduction=reduction)
     torch.testing.assert_close(out, torch.full_like(out, 0.75), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "activation",
+    [
+        MoEActivation.SILU,
+        MoEActivation.SWIGLUOAI,
+        MoEActivation.GELU,
+        MoEActivation.SWIGLUSTEP,
+        MoEActivation.RELU2,
+        MoEActivation.SILU_NO_MUL,
+        MoEActivation.GELU_NO_MUL,
+        MoEActivation.RELU2_NO_MUL,
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_default_activation_matches_reference_and_preserves_input(activation, dtype):
+    n = 128
+    columns = 2 * n if activation.is_gated else n
+    x = torch.randn(3, columns, device="cuda", dtype=dtype)
+    out = torch.empty(3, n, device="cuda", dtype=dtype)
+
+    def reference():
+        original = x.cpu()
+        value = original.float()
+        gate = value[:, :n]
+        if activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI):
+            return (F.silu(gate) * value[:, n:]).to(dtype).float()
+        if activation == MoEActivation.GELU:
+            return (
+                F.gelu(gate, approximate="none").to(dtype) * original[:, n:]
+            ).float()
+        if activation == MoEActivation.SWIGLUSTEP:
+            return (torch.sigmoid(gate).to(dtype) * original[:, n:]).float()
+        if activation == MoEActivation.RELU2:
+            return (F.relu(gate).to(dtype).square() * original[:, n:]).float()
+        if activation == MoEActivation.SILU_NO_MUL:
+            return F.silu(value).to(dtype).float()
+        if activation == MoEActivation.GELU_NO_MUL:
+            return F.gelu(value, approximate="none").to(dtype).float()
+        return F.relu(value).to(dtype).square().float()
+
+    def check():
+        expected = reference()
+        actual = out.cpu().float()
+        torch.testing.assert_close(
+            actual, expected, rtol=0.01 if dtype == torch.bfloat16 else 2e-6, atol=1e-6
+        )
+
+    for _ in range(3):
+        assert apply_moe_activation(activation, out, x) is out
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        apply_moe_activation(activation, out, x)
+    for seed in (715, 716):
+        torch.manual_seed(seed)
+        x.normal_()
+        before = x.cpu().clone()
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        check()
+        assert torch.equal(x.cpu(), before)
+
+
+@pytest.mark.parametrize("sigmoid_mode", ["native", "division"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_custom_clamped_swiglu_parameters(sigmoid_mode, dtype):
+    torch.manual_seed(717)
+    x = torch.randn(3, 384, device="cuda", dtype=dtype) * 5
+    out = torch.empty(3, 192, device="cuda", dtype=dtype)
+    apply_moe_activation(
+        MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        out,
+        x,
+        gemm1_alpha=0.5,
+        gemm1_beta=-0.5,
+        gemm1_clamp_limit=1.75,
+        sigmoid_mode=sigmoid_mode,
+    )
+    gate, up = x.cpu().float().chunk(2, -1)
+    gate, up = gate.clamp(max=1.75), up.clamp(-1.75, 1.75)
+    expected = gate / (1 + torch.exp(-0.5 * gate)) * (up - 0.5)
+    delta = out.cpu().float() - expected
+    tolerance = 0.004 if dtype == torch.bfloat16 else 2e-6
+    assert delta.norm() / expected.norm() <= tolerance
+
+
+@pytest.mark.parametrize("activation", ["silu", "swigluoai_uninterleave"])
+def test_common_moe_preserves_activation_parameters(activation):
+    common = importlib.import_module("flaggems_vllm.ops.fused_moe")
+    torch.manual_seed(718)
+    x = torch.randn(7, 128, device="cuda", dtype=torch.bfloat16) * 0.2
+    w1 = torch.randn(4, 128, 128, device=x.device, dtype=x.dtype) * 0.2
+    w2 = torch.randn(4, 128, 64, device=x.device, dtype=x.dtype) * 0.2
+    ids = torch.tensor([[0, 2]] * 7, device=x.device, dtype=torch.int32)
+    weights = torch.full((7, 2), 0.5, device=x.device)
+    params = (
+        dict(gemm1_alpha=0.5, gemm1_beta=-0.5, gemm1_clamp_limit=1.75)
+        if activation == "swigluoai_uninterleave"
+        else {}
+    )
+    actual = common.fused_experts_impl(
+        x, w1, w2, weights, ids, activation=activation, **params
+    )
+    expected = torch.zeros(7, 128)
+    for expert in (0, 2):
+        projected = F.linear(x.cpu().float(), w1[expert].cpu().float()).bfloat16()
+        gate, up = projected.float().chunk(2, -1)
+        if params:
+            gate, up = gate.clamp(max=1.75), up.clamp(-1.75, 1.75)
+            activated = gate * torch.sigmoid(0.5 * gate) * (up - 0.5)
+        else:
+            activated = F.silu(gate) * up
+        result = F.linear(activated.bfloat16().float(), w2[expert].cpu().float())
+        expected += (result * 0.5).bfloat16().float()
+    delta = actual.cpu().float() - expected.bfloat16().float()
+    assert delta.norm() / expected.norm() <= 0.008
+    assert actual.data_ptr() != x.data_ptr()
