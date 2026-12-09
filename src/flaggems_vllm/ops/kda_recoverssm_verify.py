@@ -21,7 +21,7 @@ from flaggems_vllm.utils import libentry, libtuner
 
 # Some vendor backends do not implement Triton device assertions reliably.
 _DEVICE_WINDOW_ASSERT = runtime.device.vendor_name in ("nvidia", "mthreads")
-_DEFERRED_WINDOW_ASSERT = runtime.device.vendor_name == "hygon"
+_DEFERRED_WINDOW_ASSERT = runtime.device.vendor_name in ("hygon", "metax")
 _CHECK_WINDOWS_IN_KERNEL = _DEVICE_WINDOW_ASSERT or _DEFERRED_WINDOW_ASSERT
 
 
