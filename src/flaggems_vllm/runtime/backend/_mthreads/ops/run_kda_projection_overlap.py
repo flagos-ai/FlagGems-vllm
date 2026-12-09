@@ -2,9 +2,9 @@
 # Copyright 2026 FlagOS Contributors
 """MUSA implementation of the Kimi-K3 projection and auxiliary-stream join."""
 
+import ctypes
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
-from pathlib import Path
 
 import torch
 import triton
@@ -18,95 +18,187 @@ _MUDNN_3_5_0 = 3500
 
 
 @lru_cache(maxsize=1)
-def projection_host():
-    import torch_musa
-    from torch.utils.cpp_extension import load_inline
-    from torch_musa.utils.musa_extension import MUSA_HOME
+def _mudnn_version():
+    # The native small-token reduction changed in muDNN 3.5.
+    version = ctypes.CDLL("libmudnn.so").mudnnGetVersion
+    version.restype = ctypes.c_size_t
+    return version()
 
-    torch_musa_dir = Path(torch_musa.__file__).resolve().parent
-    sdk = Path(MUSA_HOME)
-    return load_inline(
-        name="_fg_kda_musa_projection",
-        cpp_sources=r"""
-#include <ATen/autocast_mode.h>
-#include <ATen/Functions.h>
-#include <torch/csrc/utils/pybind.h>
-#include <torch_musa/csrc/aten/mudnn/BatchMatMul.h>
-#include <torch_musa/csrc/aten/utils/MudnnUtils.h>
-#include <torch_musa/csrc/aten/utils/Context.h>
-#include <torch_musa/csrc/aten/musa/MUSAContext.h>
-#include <mublas_v2.h>
-#include <mudnn_graph.h>
 
-static at::Tensor project(const at::Tensor& x, const at::Tensor& weight) {
-    const c10::DeviceGuard guard(x.device());
-    const auto m = x.size(-2), n = weight.size(-2), k = x.size(-1);
-    auto shape = x.sizes().vec();
-    shape.back() = n;
-    if (!k) return at::zeros(shape, x.options());
-    auto out = at::empty(shape, x.options());
-    if (!out.numel()) return out;
-    if (x.scalar_type() == at::kDouble) {
-        auto a = weight.contiguous(), b = x.contiguous();
-        // The FP64 BLAS path uses internal work outside the caller stream.
-        // Fence the packed inputs and the result before buffers can be reused.
-        C10_MUSA_CHECK(musaDeviceSynchronize());
-        const double one = 1., zero = 0.;
-        auto rc = mublasDgemm(at::musa::getCurrentMUSABlasHandle(), MUBLAS_OP_T,
-            MUBLAS_OP_N, n, m, k, &one, a.data_ptr<double>(), k,
-            b.data_ptr<double>(), k, &zero, out.data_ptr<double>(), n);
-        TORCH_CHECK(rc == MUBLAS_STATUS_SUCCESS, "KDA muBLAS Dgemm failed: ", rc);
-        C10_MUSA_CHECK(musaDeviceSynchronize());
-        return out;
-    }
-    // Pass contiguous descriptor storage in its original orientation, as muDNN expects.
-    auto right = weight.transpose(-2, -1);
-    bool ta = at::musa::IsTranspose(x), tb = at::musa::IsTranspose(right);
-    auto a = (ta ? x.transpose(-2, -1) : x).contiguous();
-    auto b = (tb ? weight : right).contiguous();
-    auto ma = at::musa::CreateMUTensor(a), mb = at::musa::CreateMUTensor(b);
-    auto mc = at::musa::CreateMUTensor(out);
-    // The batch dimension participates in muDNN's kernel selection.
-    at::musa::BatchMatMul mm;
-    at::musa::SetBatchMatMul(mm, at::musa::GetMatmulComputeModeFromCtx(x.scalar_type()),
-                            ta, tb, 1., 0., 1.);
-    auto rc = mm.Run(at::GetMudnnHandle(), mc, ma, mb, at::musa::InternalMemAlloc);
-    TORCH_CHECK(rc == MUDNN_STATUS_SUCCESS, "KDA muDNN MatMul failed: ", rc);
-    return out;
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("project", &project);
-    m.attr("mudnn_version") = mudnnGetVersion();
-    m.def("cache_token", [](const at::Tensor& t) {
-        auto device = at::kPrivateUse1;
-        TORCH_CHECK(t.numel() == 0 && t.device().type() == device);
-        auto dtype = at::autocast::get_autocast_dtype(device);
-        return at::autocast::cached_cast(dtype, t, device);
-    });
-}
-""",
-        no_implicit_headers=True,
-        extra_include_paths=[str(torch_musa_dir.parent), str(sdk / "include")],
-        extra_cflags=["-O1", "-DTORCH_MUSA_USE_MUDNN_C_API"],
-        extra_ldflags=[
-            f"-L{sdk / 'lib'}",
-            "-lmudnn",
-            "-lmublas",
-            f"-L{torch_musa_dir / 'lib'}",
-            "-lmusa_python",
-        ],
+def cache_token(token):
+    if token.shape != (0,) or token.device.type != "musa":
+        raise ValueError("Expected an empty MUSA autocast token")
+    # A one-operand identity einsum is a view. On this empty FP32 leaf its
+    # base is the native AMP cache entry. Redispatch also works inside the
+    # autocast-disabled region used by the compiled projection.
+    key = torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastPrivateUse1)
+    view = torch.ops.aten.einsum.default.redispatch(  # allow-torch-compute
+        key, "i->i", [token]
     )
+    return view._base
+
+
+def _projection_splits(m, n, k):
+    # The narrow TP8 F_A projection accumulates three K ranges. The wide
+    # Q projection uses two for short decode. Narrow only after summing them.
+    if n == 144 and k >= 1024:
+        return 3
+    if n == 6144 and k == 7168 and m <= 32:
+        return 2
+    return 1
 
 
 def _real_projection(x, weight):
+    # The dispatcher can enter here during backward on a non-current device.
+    with torch.musa.device(x.device):
+        return _launch_real_projection(x, weight)
+
+
+def _launch_real_projection(x, weight):
     x = x.clone() if x.is_neg() else x
     weight = weight.clone() if weight.is_neg() else weight
-    return projection_host().project(x, weight)
+    m, k = x.shape[-2:]
+    n = weight.size(-2)
+    shape = (*x.shape[:-1], n)
+    if not k:
+        return x.new_zeros(shape)
+    out = x.new_empty(shape)
+    if not out.numel():
+        return out
+    batch = x.shape[0] if x.ndim == 3 else 1
+    xb = x.stride(0) if x.ndim == 3 else 0
+    wb = weight.stride(0) if weight.ndim == 3 else 0
+    if (
+        x.dtype == torch.float32
+        and m <= 16
+        and n < 2048
+        and _mudnn_version() >= _MUDNN_3_5_0
+    ):
+        # The native small-M path vectorizes along K for a packed weight,
+        # and along output columns when the transposed weight is packed.
+        group = 4 if weight.is_contiguous() and k % 4 == 0 else 1
+        width = 32 if n >= 128 and n >= k else 64
+        _skinny_ordered_kernel[(triton.cdiv(n, 8), m, batch)](
+            x,
+            weight,
+            out,
+            n,
+            k,
+            *x.stride()[-2:],
+            *weight.stride()[-2:],
+            8,
+            width // group,
+            group,
+            m,
+            xb,
+            wb,
+        )
+    elif x.dtype in (torch.float32, torch.float64):
+        _ordered_projection[(triton.cdiv(n, 32), m, batch)](
+            x, weight, out, m, n, k, xb, wb, *x.stride()[-2:], *weight.stride()[-2:], 32
+        )
+    else:
+        splits = _projection_splits(m, n, k)
+        partials = (
+            x.new_empty((batch, splits, m, n), dtype=torch.float32)
+            if splits > 1
+            else out
+        )
+        _dense_projection_kernel[
+            (triton.cdiv(m, 16), triton.cdiv(n, 64), batch * splits)
+        ](
+            x,
+            weight,
+            partials,
+            m,
+            n,
+            k,
+            *x.stride()[-2:],
+            *weight.stride()[-2:],
+            16,
+            64,
+            64,
+            xb,
+            wb,
+            splits,
+        )
+        if splits > 1:
+            _sum_projection[(triton.cdiv(m * n, 256), batch)](
+                partials, out, m * n, splits, 256
+            )
+    return out
 
 
 @triton.jit
-def _skinny_kernel(
+def _ordered_projection(
+    X,
+    W,
+    Y,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    XB: tl.constexpr,
+    WB: tl.constexpr,
+    XS: tl.constexpr,
+    XK: tl.constexpr,
+    WS: tl.constexpr,
+    WK: tl.constexpr,
+    BN: tl.constexpr,
+):
+    batch = tl.program_id(2).to(tl.int64)
+    row = tl.program_id(1)
+    cols = tl.program_id(0) * BN + tl.arange(0, BN)
+    a = X + batch * XB + row.to(tl.int64) * XS
+    b = W + batch * WB + cols.to(tl.int64) * WS
+    acc = tl.full((BN,), 0, X.dtype.element_ty)
+    for pos in range(K):
+        k = pos
+        if X.dtype.element_ty == tl.float64 and M >= 128 and N >= 128 and K % 16 == 0:
+            # The FP64 tiled GEMM exchanges the first and last pairs of
+            # each 16-element reduction tile.
+            k = tl.where((pos % 16 < 2) | (pos % 16 >= 14), pos ^ 1, pos)
+        acc = tl.fma(tl.load(a + k * XK), tl.load(b + k * WK, cols < N, 0), acc)
+    tl.store(Y + (batch * M + row) * N + cols, acc, cols < N)
+
+
+@triton.jit
+def _projection_tile(
+    X,
+    W,
+    row,
+    col,
+    start,
+    stop,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    XS: tl.constexpr,
+    XK: tl.constexpr,
+    WS: tl.constexpr,
+    WK: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    kk = tl.arange(0, BK)
+    acc = tl.full((BM, BN), 0, tl.float32)
+    for block in range(tl.cdiv(stop - start, BK)):
+        k = start + block * BK + kk
+        x = tl.load(
+            X + row[:, None] * XS + k[None, :] * XK,
+            (row[:, None] < M) & (k[None, :] < stop),
+            0,
+        )
+        w = tl.load(
+            W + col[:, None] * WS + k[None, :] * WK,
+            (col[:, None] < N) & (k[None, :] < stop),
+            0,
+        )
+        acc = tl.dot(x, tl.trans(w), acc)
+    return acc
+
+
+@triton.jit
+def _dense_projection_kernel(
     X,
     W,
     Y,
@@ -120,24 +212,37 @@ def _skinny_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    XB: tl.constexpr = 0,
+    WB: tl.constexpr = 0,
+    SPLITS: tl.constexpr = 1,
+    FUSE_PAIR: tl.constexpr = False,
 ):
+    slab = tl.program_id(2).to(tl.int64)
+    batch = slab if FUSE_PAIR else slab // SPLITS
+    X += batch * XB
+    W += batch * WB
+    Y += slab * M * N
     row = tl.program_id(0) * BM + tl.arange(0, BM)
     col = tl.program_id(1) * BN + tl.arange(0, BN)
-    k = tl.arange(0, BK)
-    acc = tl.full((BM, BN), 0, tl.float32)
-    for block in range(tl.cdiv(K, BK)):
-        kk = block * BK + k
-        x = tl.load(
-            X + row[:, None] * XS + kk[None, :] * XK,
-            (row[:, None] < M) & (kk[None, :] < K),
-            0,
+    # Split the reduction at 64-element boundaries independent of the load tile.
+    span: tl.constexpr = tl.cdiv(tl.cdiv(K, 64), SPLITS) * 64 if SPLITS > 1 else K
+    if FUSE_PAIR:
+        # Small decode Q has two equal K partitions. Keep both partials
+        # on chip and narrow once, saving a workspace and a second launch.
+        tl.static_assert(SPLITS == 2 and K == 2 * span)
+        left = _projection_tile(
+            X, W, row, col, 0, span, M, N, XS, XK, WS, WK, BM, BN, BK
         )
-        w = tl.load(
-            W + col[:, None] * WS + kk[None, :] * WK,
-            (col[:, None] < N) & (kk[None, :] < K),
-            0,
+        right = _projection_tile(
+            X, W, row, col, span, K, M, N, XS, XK, WS, WK, BM, BN, BK
         )
-        acc = tl.dot(x, tl.trans(w), acc)
+        acc = left + right
+    else:
+        start = (slab % SPLITS) * span
+        stop = tl.minimum(start + span, K)
+        acc = _projection_tile(
+            X, W, row, col, start, stop, M, N, XS, XK, WS, WK, BM, BN, BK
+        )
     tl.store(
         Y + row[:, None] * N + col[None, :],
         acc,
@@ -145,30 +250,42 @@ def _skinny_kernel(
     )
 
 
-def _mudnn_fp32_projection(x, weight):
-    # muDNN selects the reduction from the FP32 input descriptors. BF16
-    # GEMM with an FP32 accumulator can select a different reduction.
-    operands = []
-    for t in (x, weight):
-        t = t.detach()
-        if t.is_neg():
-            t = torch._neg_view(t)
-        operands.append(torch.empty_like(t, dtype=torch.float32).copy_(t))
-    result = projection_host().project(*operands)
-    return x.new_empty(result.shape).copy_(result)
+@triton.jit
+def _sum_projection(
+    P, Y, SIZE: tl.constexpr, SPLITS: tl.constexpr, BLOCK: tl.constexpr
+):
+    batch = tl.program_id(1).to(tl.int64)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    base = P + batch * SPLITS * SIZE + i
+    acc = tl.load(base, i < SIZE, 0)
+    for part in tl.static_range(1, SPLITS):
+        acc += tl.load(base + part * SIZE, i < SIZE, 0)
+    tl.store(Y + batch * SIZE + i, acc, i < SIZE)
 
 
 def _fp32_projection(x, weight, *, physical=True):
-    # Small-M native kernels read storage directly. Only the one-token F_B
-    # projection observes the logical negative flag on its weight.
+    # One-token F_B observes a logical negative weight. Other skinny paths
+    # read the underlying BF16 storage directly.
     if not physical and weight.is_neg():
         weight = weight.clone()
-    if projection_host().mudnn_version != _MUDNN_3_4_0:
-        return _mudnn_fp32_projection(x, weight)
     m, k = x.shape
     n = weight.size(0)
     out = x.new_empty((m, n))
-    _skinny_kernel[(triton.cdiv(m, 16), triton.cdiv(n, 32))](
+    if _mudnn_version() != _MUDNN_3_4_0:
+        lanes = (32 if n == 140 else 16) if m == 1 else (8 if k == 128 else 16)
+        _skinny_ordered_kernel[(triton.cdiv(n, 8), m)](
+            x,
+            weight,
+            out,
+            n,
+            k,
+            *x.stride(),
+            *weight.stride(),
+            8,
+            lanes,
+        )
+        return out
+    _dense_projection_kernel[(triton.cdiv(m, 16), triton.cdiv(n, 32))](
         x, weight, out, m, n, k, *x.stride(), *weight.stride(), 16, 32, 32
     )
     return out
@@ -267,6 +384,45 @@ def _small_m_dot(
 
 
 @triton.jit
+def _skinny_ordered_kernel(
+    X,
+    W,
+    Y,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    XS: tl.constexpr,
+    XK: tl.constexpr,
+    WS: tl.constexpr,
+    WK: tl.constexpr,
+    BN: tl.constexpr,
+    LANES: tl.constexpr,
+    GROUP: tl.constexpr = 4,
+    M: tl.constexpr = 1,
+    XB: tl.constexpr = 0,
+    WB: tl.constexpr = 0,
+):
+    batch = tl.program_id(2).to(tl.int64)
+    X += batch * XB
+    W += batch * WB
+    Y += batch * M * N
+    row = tl.program_id(1)
+    cols = tl.program_id(0) * BN + tl.arange(0, BN)
+    lanes = tl.arange(0, LANES)
+    acc = tl.full((BN, LANES), 0, tl.float32)
+    for block in range(tl.cdiv(K, LANES * GROUP)):
+        for i in tl.static_range(GROUP):
+            k = (block * LANES + lanes) * GROUP + i
+            a = tl.load(X + row * XS + k * XK, k < K, 0).to(tl.float32)
+            b = tl.load(
+                W + cols[:, None] * WS + k[None, :] * WK,
+                (cols[:, None] < N) & (k[None, :] < K),
+                0,
+            ).to(tl.float32)
+            acc = tl.fma(a[None, :], b, acc)
+    tl.store(Y + row * N + cols, _fold_lanes(acc, BN, LANES), cols < N)
+
+
+@triton.jit
 def _decode_skinny_fp32(X, W, Q, FA, M: tl.constexpr):
     BN: tl.constexpr = 8
     # Both decode tokens share one load of each packed weight tile.
@@ -313,7 +469,7 @@ def _decode_launchers(device_index, m):
     # guarantees aligned BF16 pointers. Bind fresh addresses on every call.
     dtype = torch.bfloat16
     skinny = None
-    ordered = m <= 14 and projection_host().mudnn_version == _MUDNN_3_5_0
+    ordered = m <= 14 and _mudnn_version() == _MUDNN_3_5_0
     if m <= 14:
         skinny_kernel = _decode_skinny_fp32 if ordered else _decode_skinny
         tile = 8 if ordered else 64
@@ -327,12 +483,46 @@ def _decode_launchers(device_index, m):
     else:
         gate_kernel, grid = _decode_gate, (triton.cdiv(m, 16), 24, 1)
     gate = gate_kernel.warmup(dtype, dtype, dtype, m, grid=grid, num_warps=4)[grid]
-    return skinny, gate
+
+    def dense(n):
+        splits = _projection_splits(m, n, 7168)
+        fuse_pair = n == 6144 and m <= 14
+        bm = 16 if m <= 32 else (32 if m <= 64 else 64)
+        bn = 32 if m == 64 and n == 6144 else 64
+        bk = (512 if m <= 16 else 256) if n == 6144 and m <= 32 else 128
+        parts = 1 if fuse_pair else splits
+        tiles = (triton.cdiv(m, bm), triton.cdiv(n, bn), parts)
+        dtype_out = torch.float32 if parts > 1 else dtype
+        args = (m, n, 7168, 7168, 1, 7168, 1, bm, bn, bk, 0, 0, splits, fuse_pair)
+        project = _dense_projection_kernel.warmup(
+            dtype, dtype, dtype_out, *args, grid=tiles, num_warps=4, num_stages=1
+        )[tiles]
+        if parts == 1:
+            return lambda x, w, out, stream: project(
+                x.data_ptr(), w.data_ptr(), out.data_ptr(), *args, stream=stream
+            )
+        grid = (triton.cdiv(m * n, 256), 1, 1)
+        reduce = _sum_projection.warmup(
+            torch.float32, dtype, m * n, splits, 256, grid=grid
+        )[grid]
+
+        def launch(x, w, out, stream):
+            partials = x.new_empty((splits, m, n), dtype=torch.float32)
+            project(
+                x.data_ptr(), w.data_ptr(), partials.data_ptr(), *args, stream=stream
+            )
+            reduce(
+                partials.data_ptr(), out.data_ptr(), m * n, splits, 256, stream=stream
+            )
+
+        return launch
+
+    return skinny, gate, dense(6144) if m > 2 else None, dense(144) if m > 14 else None
 
 
 def _decode(x, weight, fb, aux, start, done):
     m = x.size(0)
-    skinny, gate = _decode_launchers(x.device.index, m)
+    skinny, gate, project_q, project_fa = _decode_launchers(x.device.index, m)
     caller = torch.musa.current_stream()
     # An idle auxiliary stream has no outstanding dependencies. Execute on
     # the caller in that case and order future auxiliary work after the gate.
@@ -362,7 +552,8 @@ def _decode(x, weight, fb, aux, start, done):
                 )
             else:
                 with nullcontext() if inline else torch.musa.stream(aux):
-                    fa = projection_host().project(x, weight[6144:])
+                    fa = x.new_empty((m, 144))
+                    project_fa(x, weight[6144:], fa, gate_stream.musa_stream)
                 if not inline:
                     fa.record_stream(caller)
             gate(
@@ -375,10 +566,10 @@ def _decode(x, weight, fb, aux, start, done):
         finally:
             if aux is not None:
                 done.record(gate_stream)
-        # Queue the gate first so the muDNN host setup overlaps its kernels.
         # The gate completion event covers F_A/F_B independently of Q.
         if m > 2:
-            q = projection_host().project(x, weight[:6144])
+            q = x.new_empty((m, 6144))
+            project_q(x, weight, q, caller.musa_stream)
     finally:
         # An already completed gate also satisfies the auxiliary dependency.
         # Avoid submitting a new wait packet to an otherwise idle MUSA queue.
@@ -889,10 +1080,7 @@ def run_kda_projection_overlap(
                 for t in (x, weight, fb)
             )
             and _supports_decode_tiles(x.device.index)
-            and (
-                m > 14
-                or projection_host().mudnn_version in (_MUDNN_3_4_0, _MUDNN_3_5_0)
-            )
+            and (m > 14 or _mudnn_version() in (_MUDNN_3_4_0, _MUDNN_3_5_0))
         ):
             return _decode(x, weight, fb, aux_stream, start, done)
         if aux_stream is not None:
