@@ -3334,6 +3334,9 @@ _FP8_TWON_PERSIST_ST = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST_ST", "3")
 # +5.5% (gate_up) / +10.3% (down) on the isolated SPMC kernel.
 _FP8_NOMASK = int(os.environ.get("GEMS_FP8_DENSE_NOMASK", "1"))
 _FP8_NOMASK_C = tl.constexpr(bool(_FP8_NOMASK))
+# Fold the padded m_indices fill into the routing assign pass: the assign
+# kernel already computes pos, so the extra store is free and a launch goes away.
+_FP8_MINDICES_FUSED = int(os.environ.get("GEMS_FP8_DENSE_MINDICES_FUSED", "1"))
 
 
 @triton.jit
@@ -3394,6 +3397,7 @@ def _fp8_assign_kernel(
     ids_ptr,
     offsets_ptr,
     counters_ptr,
+    m_indices_ptr,
     inv_perm_ptr,
     numel,
     topk: tl.constexpr,
@@ -3408,6 +3412,7 @@ def _fp8_assign_kernel(
     token = offs // topk
     j = offs % topk
     tl.store(inv_perm_ptr + token * topk + j, base + local, mask=mask)
+    tl.store(m_indices_ptr + base + local, e, mask=mask)
 
 
 @triton.jit
@@ -4384,7 +4389,9 @@ def _dense_fp8_get_buffers(M, E, H, n_inter, topk, device, max_tokens):
         _DENSE_FP8_CACHE.clear()
     meta = torch.zeros(3 * E + 1, dtype=torch.int32, device=device)
     inv_perm = torch.empty(M * topk, dtype=torch.int32, device=device)
-    m_indices = torch.empty(max_tokens, dtype=torch.int32, device=device)
+    # Padding rows keep expert 0: they are masked at unpermute, but the GEMM
+    # reads one id per row tile, so they must stay in range.
+    m_indices = torch.zeros(max_tokens, dtype=torch.int32, device=device)
     hidden_perm = torch.zeros(max_tokens, H, dtype=torch.float8_e4m3fn, device=device)
     a_scale = torch.zeros(max_tokens, H // 128, dtype=torch.float32, device=device)
     gate_up = torch.empty(max_tokens, 2 * n_inter, dtype=torch.bfloat16, device=device)
@@ -4492,11 +4499,13 @@ def _dense_fused_moe_fp8(
     )
     _padded_offsets_kernel[(1,)](counts, offsets, E=E, BM=BM, BLOCK=triton.next_power_of_2(E))
     total = int(offsets[E].item())
-    _fill_m_indices_kernel[(E,)](offsets, counts, m_indices, E=E, BM=BM, BLOCK=256)
+    if not _FP8_MINDICES_FUSED:
+        _fill_m_indices_kernel[(E,)](offsets, counts, m_indices, E=E, BM=BM, BLOCK=256)
     _fp8_assign_kernel[(triton.cdiv(numel, 1024),)](
         topk_ids.reshape(-1),
         offsets,
         counters,
+        m_indices,
         inv_perm,
         numel,
         topk=topk,
@@ -4616,7 +4625,9 @@ def _dense_get_buffers(M, E, H, n_inter, topk, device, dtype, max_tokens):
     meta = torch.zeros(3 * E + 1, dtype=torch.int32, device=device)
     row_token = torch.empty(max_tokens, dtype=torch.int32, device=device)
     inv_perm = torch.empty(M * topk, dtype=torch.int32, device=device)
-    m_indices = torch.empty(max_tokens, dtype=torch.int32, device=device)
+    # Padding rows keep expert 0: they are masked at unpermute, but the GEMM
+    # reads one id per row tile, so they must stay in range.
+    m_indices = torch.zeros(max_tokens, dtype=torch.int32, device=device)
     # The compaction kernel only writes rows that a token owns; the per-expert
     # padding rows must already be zero, so this buffer is zero-initialised
     # once per shape instead of being patched on every call.
