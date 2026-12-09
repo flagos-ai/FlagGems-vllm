@@ -37,6 +37,9 @@ from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_r
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_kv_rope_insert import (
+    fused_deepseek_v4_kv_rope_insert,
+)
 from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
@@ -46,11 +49,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_key_concat_ds_ml
 from flaggems_vllm.runtime.backend._thead.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
-from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
-    fused_experts_impl,
-    inplace_fused_experts,
-    outplace_fused_experts,
-)
+from flaggems_vllm.runtime.backend._thead.ops.fused_moe import fused_experts_impl
 from flaggems_vllm.runtime.backend._thead.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._thead.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._thead.ops.fused_q_cutedsl import fused_q_cutedsl
@@ -77,6 +76,7 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
+from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
@@ -104,6 +104,7 @@ __all__ = [
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
     "flash_mla_with_kvcache",
+    "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -122,12 +123,14 @@ __all__ = [
     "get_num_sampled_and_rejected",
     "grouped_gemma_rmsnorm",
     "hc_combine",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
     "indexer_k_quant_and_cache",
-    "inplace_fused_experts",
     "int8_einsum",
     "megapreattention",
+    "mhc_pre_broadcast",
     "moe_unpermute",
-    "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "qsa_prepare",
@@ -167,6 +170,9 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe import (  # noqa:
     fused_marlin_moe,
 )
 from flaggems_vllm.runtime.backend._thead.ops.hc_combine import hc_combine
+from flaggems_vllm.runtime.backend._thead.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._thead.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._thead.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._thead.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )

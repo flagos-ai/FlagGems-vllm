@@ -58,10 +58,9 @@ test-nvidia = [
 # Native vLLM builds that carry the reference kernels used by the benchmark
 # baselines. Each extra targets exactly one backend image.
 nvidia = [
-    "vllm @ https://files.pythonhosted.org/packages/a5/0d/0b15fda9a56ac485ebb607e466f0e3386c8c115bafeced6514298bd325b5/vllm-0.32.0-cp38-abi3-manylinux_2_28_x86_64.whl",
+    "flash-mla-fp8",  # Native per-token FP8 decode reference on Hopper.
 ]
 ascend = [
-    "vllm-ascend==0.32.0rc1",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -76,10 +75,14 @@ metax = [
 ]
 
 iluvatar = [
-    "ixformer @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/ixformer/0.7.0+corex.4.5.0.20260804/ixformer-0.7.0+corex.4.5.0.20260804-cp312-cp312-linux_x86_64.whl#sha256=413fe629b4ee707df83fd99a19366dd35ae757a2f495acdc2cffa7a49be7a688",
+    "ixformer @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/ixformer/0.7.0+corex.5.0.1/ixformer-0.7.0+corex.5.0.1-cp312-cp312-linux_x86_64.whl",
 ]
 
 hygon = [
+    "flash-attn==2.8.4+dtk2610.torch2130.2610211904.g0f1a5a",
+    "lightop==0.6.0+dtk2610.torch2130.2611272129.g183d21",
+    "pandas<3",  # AITER imports pandas with the QA image's NumPy 1.26.
+    "flash-mla",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -97,8 +100,12 @@ mthreads = [
 ]
 
 thead = [
-    # Vendor wheel for benchmark baselines; torch is pinned to the ppu2.2 build
-    # the wheel is compiled against.
+    # Benchmark providers for optest SDK 2.2.1 and its native Torch 2.13.0 stack.
+    "flash-mla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_mla/2.1.0+v1.1.0.ppu2.2.1/flash_mla-2.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=c7da086f5c406f8292285fe26e963f048d2f319bfa5a971569e303317d892507",
+    "pla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/pla/1.0.0+v0.1.0.ppu2.2.0/pla-1.0.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=591438e54ad63157ea3f4796d11c1bb3584b893a11821252abb9e6dd46d6b3c0",
+    "acext @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/acext/1.1.0+v0.2.0.ppu2.2.0/acext-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=558bd7c35c93f96d094fe80845ac8c6afd6e5957da8bff3dc875be4fc2b463bf",
+    "flash-attn @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn/2.8.2+v1.0.0.ppu2.2.1/flash_attn-2.8.2+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=ef3f1c667de486aadfbb1f6ca775272d67667924198fc6f8e9c15f500e446d0b",
+    "flash-attn-3 @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn_3/3.0.0+v0.2.0.ppu2.2.1/flash_attn_3-3.0.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=4d625b145ab0aeca4046e5e16cad0b572be1db1efaa547701a69cfb8853ba90c",
     "scikit-learn>=1.5,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -107,7 +114,7 @@ thead = [
 [tool.uv]
 exclude-dependencies = [
     # Image-provided runtimes that must not be replaced.
-    "numpy", "triton", "triton-ascend", "flagtree", "torch-npu",
+    "torch", "torchvision", "torchaudio", "numpy", "triton", "triton-ascend", "flagtree", "torch-npu",
     # CUDA runtime pulled by the upstream vLLM wheel (nvidia extra).
     "cuda-bindings", "cuda-core", "cuda-python", "cuda-tile", "cuda-toolkit",
     "nvidia-cuda-cccl", "nvidia-cuda-crt", "nvidia-cuda-nvcc", "nvidia-cuda-nvrtc",
@@ -119,19 +126,40 @@ exclude-dependencies = [
     # Transitive pins of the plugin wheels: letting them resolve downgrades the
     # base image, including the "+flagos" rebuilds only the vendor images ship.
     "torch_musa", "deep_ep",
-    "flash_attn_3", "flash_mla", "deep-gemm", "sageattention",
+    "sageattention",
 ]
 
-no-build-isolation-package = ["vllm-musa"]
+# Select the PPU FlashAttention wheel only for the thead extra.
+override-dependencies = [
+    "flash-attn-3 @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn_3/3.0.0+v0.2.0.ppu2.2.1/flash_attn_3-3.0.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=4d625b145ab0aeca4046e5e16cad0b572be1db1efaa547701a69cfb8853ba90c ; extra == 'thead'",
+]
+
+no-build-isolation-package = ["vllm-musa", "aiter", "flash-mla", "flash-mla-fp8"]
+
+[tool.uv.extra-build-variables]
+aiter = { AITER_BUILD_MODE = "wheel" }
+# The BW1000 QA driver requires code object V5.
+flash-mla = { FLASH_MLA_OPT = "1", FLASH_MLA_CODE_OBJECT_VERSION = "5" }
+
+flash-mla-fp8 = { CPATH = "/usr/local/cuda/include/cccl" }
 
 [tool.uv.sources]
-aiter-dtk = { path = "tools/aiter_wrapper" }
+aiter = { git = "https://github.com/HYGON-AI/aiter-das.git", rev = "2a167260f747fcbb17acc87471935c6e0cb93366", extra = "hygon" }
+lightop = { index = "hygon-dtk2610", extra = "hygon" }
+flash-attn = { index = "hygon-dtk2610", extra = "hygon" }
+flash-mla = { git = "https://github.com/HYGON-AI/FlashMLA-das.git", rev = "1cea260008b3f71cd0ec0a1f1cb9265f9e26b317", extra = "hygon" }
+flash-mla-fp8 = { git = "https://github.com/meituan-longcat/FlashMLA.git", rev = "a29b228de7f4152f10afc9d3ad1b95dd3aa52ec3", extra = "nvidia" }
 vllm-musa = { path = "tools/vllm_musa_wrapper" }
 tilelang-musa = { index = "mthreads" }
 
 [[tool.uv.index]]
 name = "mthreads"
 url = "https://dl.mthreads.com/repo/api/pypi/pypi/simple"
+explicit = true
+
+[[tool.uv.index]]
+name = "hygon-dtk2610"
+url = "https://pypi.sourcefind.cn/nightly/dtk2610/+simple/"
 explicit = true
 
 [project.urls]
