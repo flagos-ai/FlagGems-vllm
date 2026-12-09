@@ -218,64 +218,108 @@ def flash_mla_with_kvcache_w8a8(
                     (heads, queries, width, scale, causal, 0),
                 )
             else:
-                from flaggems_vllm.runtime.backend._ascend.ops import mla_w8a8_window
-
-                if mla_w8a8_window.HAS_PAGED_INT8_OPS:
-                    window_rows = min(128, heads * queries)
-                    g_tokens = 384
-                    tasks = batch * (heads * queries // window_rows)
-                    cores = min(20, tasks)
-                    plan_stride = (
-                        max(8, triton.next_power_of_2(triton.cdiv(tasks, cores)))
-                        if batch <= 128
-                        else 0
-                    )
-                    words = cores * 2 * window_rows * g_tokens
-                    lse_tmp_words = batch * queries * heads if queries == 2 else 0
-                    c, r, p, pv = mla_w8a8.allocate_scratch(
-                        device,
-                        words,
-                        cores * (4 * window_rows * 512 + 40 + plan_stride)
-                        + lse_tmp_words,
-                    )
-                    mla_w8a8.launch(
-                        mla_w8a8_window.window_pipeline,
-                        cores,
-                        (
-                            q_nope,
-                            q_rope,
-                            k_cache_lora,
-                            k_cache_rope,
-                            q_scale,
-                            k_scale,
-                            block_table,
-                            cache_seqlens,
-                            c,
-                            r,
-                            p,
-                            pv,
-                            pv.view(torch.float16),
-                            out,
-                            lse,
-                        ),
-                        (
-                            tasks,
-                            width,
-                            cores,
-                            scale,
-                            heads,
-                            queries,
-                            causal,
-                            window_rows,
-                            batch,
-                            plan_stride,
-                        ),
-                    )
-                else:
-                    mla_w8a8.launch(
-                        mla_w8a8.paged_decode,
-                        rows // 16,
-                        (*tensors, out, lse),
-                        (heads, queries, width, scale, causal, 1),
-                    )
+                _launch_long_window_or_fallback(
+                    device,
+                    q_nope,
+                    q_rope,
+                    k_cache_lora,
+                    k_cache_rope,
+                    q_scale,
+                    k_scale,
+                    block_table,
+                    cache_seqlens,
+                    out,
+                    lse,
+                    tensors,
+                    batch,
+                    queries,
+                    heads,
+                    rows,
+                    width,
+                    scale,
+                    causal,
+                )
     return out, lse
+
+
+def _launch_long_window_or_fallback(
+    device,
+    q_nope,
+    q_rope,
+    k_cache_lora,
+    k_cache_rope,
+    q_scale,
+    k_scale,
+    block_table,
+    cache_seqlens,
+    out,
+    lse,
+    tensors,
+    batch,
+    queries,
+    heads,
+    rows,
+    width,
+    scale,
+    causal,
+):
+    from flaggems_vllm.runtime.backend._ascend.ops import mla_w8a8, mla_w8a8_window
+
+    if not mla_w8a8_window.HAS_PAGED_INT8_OPS:
+        mla_w8a8.launch(
+            mla_w8a8.paged_decode,
+            rows // 16,
+            (*tensors, out, lse),
+            (heads, queries, width, scale, causal, 1),
+        )
+        return
+
+    g_tokens = 384
+    window_rows = min(128, heads * queries)
+    tasks = batch * (heads * queries // window_rows)
+    cores = min(20, tasks)
+    plan_stride = (
+        max(8, triton.next_power_of_2(triton.cdiv(tasks, cores)))
+        if batch <= 128
+        else 0
+    )
+    words = cores * 2 * window_rows * g_tokens
+    lse_tmp_words = batch * queries * heads if queries == 2 else 0
+    c, r, p, pv = mla_w8a8.allocate_scratch(
+        device,
+        words,
+        cores * (4 * window_rows * 512 + 40 + plan_stride) + lse_tmp_words,
+    )
+    mla_w8a8.launch(
+        mla_w8a8_window.window_pipeline,
+        cores,
+        (
+            q_nope,
+            q_rope,
+            k_cache_lora,
+            k_cache_rope,
+            q_scale,
+            k_scale,
+            block_table,
+            cache_seqlens,
+            c,
+            r,
+            p,
+            pv,
+            pv.view(torch.float16),
+            out,
+            lse,
+        ),
+        (
+            tasks,
+            width,
+            cores,
+            scale,
+            heads,
+            queries,
+            causal,
+            window_rows,
+            batch,
+            plan_stride,
+        ),
+    )

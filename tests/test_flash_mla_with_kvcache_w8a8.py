@@ -125,7 +125,11 @@ def assert_dense_fp8_close(actual, reference):
 
 
 def assert_lse_close(actual_lse, expected_lse, atol=2e-4):
-    expected_inf = expected_lse.masked_fill(torch.isneginf(expected_lse), torch.inf)
+    expected_inf = to_reference(
+        expected_lse.masked_fill(torch.isneginf(expected_lse), torch.inf)
+    )
+    if expected_inf.device.type == "cpu":
+        actual_lse = actual_lse.cpu()
     inf_mask = torch.isinf(expected_inf)
     gems_assert_equal(torch.isinf(actual_lse), inf_mask)
     finite_mask = ~inf_mask
@@ -242,7 +246,9 @@ def test_dense_decode_ascend(seq_q, causal, heads):
     expected, expected_lse = torch_reference(
         query, cache, table, lengths, 512, causal=causal
     )
-    gems_assert_close(actual, expected.to(actual.dtype), actual.dtype, atol=OUTPUT_ATOL)
+    gems_assert_close(
+        actual, to_reference(expected.to(actual.dtype)), actual.dtype, atol=OUTPUT_ATOL
+    )
     assert_lse_close(lse, expected_lse)
 
     empty_table = torch.empty((batch, 0), dtype=torch.int32, device=device)
@@ -251,10 +257,14 @@ def test_dense_decode_ascend(seq_q, causal, heads):
         q, qr, k, kr, qs, ks, empty_table, zero_lengths, 512, causal=causal
     )
     gems_assert_close(
-        empty_out, torch.zeros_like(empty_out), empty_out.dtype, atol=OUTPUT_ATOL
+        empty_out,
+        to_reference(torch.zeros_like(empty_out)),
+        empty_out.dtype,
+        atol=OUTPUT_ATOL,
     )
     gems_assert_equal(
-        torch.isinf(empty_lse), torch.ones_like(empty_lse, dtype=torch.bool)
+        torch.isinf(empty_lse),
+        to_reference(torch.ones_like(empty_lse, dtype=torch.bool)),
     )
 
 
@@ -284,7 +294,9 @@ def test_dense_decode_ascend_paged_windows(heads, seq_q, causal):
         query, cache, table, lengths, 512, causal=causal
     )
     assert actual is out and actual_lse is lse
-    gems_assert_close(out, expected.to(out.dtype), out.dtype, atol=WINDOW_ATOL)
+    gems_assert_close(
+        out, to_reference(expected.to(out.dtype)), out.dtype, atol=WINDOW_ATOL
+    )
     assert_lse_close(lse, expected_lse)
 
 
@@ -317,7 +329,9 @@ def test_dense_decode_ascend_peaked_and_outlier_scale():
         softmax_scale=0.00056,
         causal=True,
     )
-    gems_assert_close(actual, expected.to(actual.dtype), actual.dtype, atol=0.5)
+    gems_assert_close(
+        actual, to_reference(expected.to(actual.dtype)), actual.dtype, atol=0.5
+    )
     assert_lse_close(lse, expected_lse)
 
     k.zero_()
@@ -336,7 +350,9 @@ def test_dense_decode_ascend_peaked_and_outlier_scale():
         512,
         causal=True,
     )
-    gems_assert_close(actual_s, expected_s.to(actual_s.dtype), actual_s.dtype, atol=0.1)
+    gems_assert_close(
+        actual_s, to_reference(expected_s.to(actual_s.dtype)), actual_s.dtype, atol=0.1
+    )
     assert_lse_close(lse_s, expected_lse_s)
 
 
@@ -379,5 +395,7 @@ def test_dense_decode_ascend_split_kv(splits):
         causal=True,
     )
     assert result[0] is out and result[1] is lse
-    gems_assert_close(out, expected.to(out.dtype), out.dtype, atol=OUTPUT_ATOL)
+    gems_assert_close(
+        out, to_reference(expected.to(out.dtype)), out.dtype, atol=OUTPUT_ATOL
+    )
     assert_lse_close(lse, logs)

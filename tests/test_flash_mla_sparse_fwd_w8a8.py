@@ -601,6 +601,8 @@ def torch_sparse_int8_reference(
 
 
 def assert_ascend_sparse_close(actual_out, actual_lse, ref_out, ref_lse):
+    ref_out = to_reference(ref_out)
+    ref_lse = to_reference(ref_lse)
     gems_assert_equal(actual_out.shape == ref_out.shape, True)
     gems_assert_equal(actual_lse.shape == ref_lse.shape, True)
     gems_assert_close(
@@ -610,12 +612,13 @@ def assert_ascend_sparse_close(actual_out, actual_lse, ref_out, ref_lse):
         atol=ASCEND_OUTPUT_ATOL,
         rtol=ASCEND_OUTPUT_RTOL,
     )
-    gems_assert_equal(torch.isposinf(actual_lse), torch.isposinf(ref_lse))
-    gems_assert_equal(torch.isneginf(actual_lse), torch.isneginf(ref_lse))
+    actual_lse_cmp = to_cpu(actual_lse, ref_lse)
+    gems_assert_equal(torch.isposinf(actual_lse_cmp), torch.isposinf(ref_lse))
+    gems_assert_equal(torch.isneginf(actual_lse_cmp), torch.isneginf(ref_lse))
     finite = torch.isfinite(ref_lse)
     if bool(finite.any().item()):
         gems_assert_close(
-            actual_lse[finite],
+            actual_lse_cmp[finite],
             ref_lse[finite],
             torch.float32,
             atol=ASCEND_LSE_ATOL,
@@ -754,5 +757,8 @@ def test_flash_mla_sparse_ascend_int8_spiky_and_empty():
         gems_assert_equal(eo.shape == (b, 1, heads, 512), True)
         gems_assert_equal(el.shape == (b, heads, 1), True)
         if b > 0:
-            gems_assert_equal(eo, torch.zeros_like(eo))
-            gems_assert_equal(torch.isposinf(el), torch.ones_like(el, dtype=torch.bool))
+            gems_assert_equal(eo, to_reference(torch.zeros_like(eo)))
+            gems_assert_equal(
+                torch.isposinf(el),
+                to_reference(torch.ones_like(el, dtype=torch.bool)),
+            )

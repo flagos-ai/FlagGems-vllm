@@ -73,7 +73,7 @@ def _select_schedule(
 
     chunks_per_split = _cdiv(total_chunks, splits)
     max_nchunks = 2 if (m == 128 and has_rope) else 3
-    nchunks = min(max_nchunks, max(1, chunks_per_split))
+    nchunks = 1 if chunks_per_split <= 1 else max_nchunks
     total_tasks = base_tasks * splits
     cores = min(MAX_AIC_CORES, total_tasks)
     max_windows = _cdiv(chunks_per_split, nchunks)
@@ -255,8 +255,11 @@ def flash_mla_sparse_fwd_w8a8(
     qr_arg = q_rope if has_rope else out
     kr_arg = k_cache_rope if has_rope else out
     topk_len_arg = topk_length if has_topk_len else indices
-    sink_arg = attn_sink if has_sink else q_scale
-    has_multi_q = query_length > 1
+    lse_buf = (
+        lse
+        if query_length == 1
+        else torch.empty((rows, heads), device=device, dtype=torch.float32)
+    )
 
     # Scratch views and fresh out/lse allocations are 128B-aligned; check user pointers.
     align_mask = (
@@ -268,7 +271,6 @@ def flash_mla_sparse_fwd_w8a8(
         | (((k_scale.data_ptr() & 15) == 0) << 5)
         | (((indices.data_ptr() & 15) == 0) << 6)
         | (((topk_len_arg.data_ptr() & 15) == 0) << 7)
-        | (((sink_arg.data_ptr() & 15) == 0) << 8)
     )
     kernel = (
         fused.sparse_single_chunk_pipeline
@@ -277,16 +279,13 @@ def flash_mla_sparse_fwd_w8a8(
     )
     total_tokens = pages * PAGE_SIZE
     small_cache = total_tokens * D_CKV < (1 << 31)
+    is_split = splits > 1
     constexpr_key = (
-        scale,
         heads,
         m,
         nchunks,
-        splits,
+        is_split,
         has_rope,
-        has_topk_len,
-        has_sink,
-        has_multi_q,
         small_cache,
     )
     tensors = (
@@ -298,19 +297,25 @@ def flash_mla_sparse_fwd_w8a8(
         k_scale,
         indices,
         topk_len_arg,
-        sink_arg,
         *scratch,
         out,
-        lse,
+        lse_buf,
     )
     scalars = (
         rows,
-        query_length,
         total_tokens,
         topk,
         max_steps_per_core,
         cores,
-        *constexpr_key,
+        scale,
+        heads,
+        m,
+        nchunks,
+        splits,
+        is_split,
+        has_rope,
+        int(has_topk_len),
+        small_cache,
     )
     need_ctx = torch.npu.current_device() != dev_idx
     if need_ctx:
@@ -325,8 +330,22 @@ def flash_mla_sparse_fwd_w8a8(
                 scalars,
                 constexpr_key,
             )
+            if has_sink:
+                total_out_rows = rows * heads
+                sink_grid = min(MAX_AIC_CORES * 2, total_out_rows)
+                fused.apply_attn_sink_kernel[(sink_grid,)](
+                    out, lse_buf, attn_sink, total_out_rows, heads, sink_grid
+                )
     else:
         fused.launch_sparse(
             kernel, cores, dev_idx, stream, align_mask, tensors, scalars, constexpr_key
         )
+        if has_sink:
+            total_out_rows = rows * heads
+            sink_grid = min(MAX_AIC_CORES * 2, total_out_rows)
+            fused.apply_attn_sink_kernel[(sink_grid,)](
+                out, lse_buf, attn_sink, total_out_rows, heads, sink_grid
+            )
+    if query_length > 1:
+        lse.copy_(lse_buf.view(batch, query_length, heads).transpose(1, 2))
     return out, lse
