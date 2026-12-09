@@ -370,24 +370,34 @@ def test_hcu_small_head_replay_updates_lengths():
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
 @pytest.mark.skipif(not (IS_HCU and SUPPORTED), reason="Requires HCU dense INT8 MLA")
-def test_hcu_cached_handle_unbinds_inputs():
-    from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
-        _PREPARED_HANDLES,
-        _clear_prepared_handles,
+def test_hcu_plan_cache_and_workspace_pool_reuse(monkeypatch):
+    from importlib import import_module
+
+    hygon_mla = import_module(
+        "flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8"
     )
 
-    _clear_prepared_handles()
+    hygon_mla._clear_prepared_handles()
     device = flaggems_vllm.device
-    for seed in (1708, 1709):
+    for batch, pages_per_seq, seed in ((8, 64, 1708), (4, 64, 1709)):
         torch.manual_seed(seed)
-        q = torch.randn((4, 1, 64, 576), device=device, dtype=torch.bfloat16)
-        cache = torch.randn((256, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
-        table = torch.arange(256, device=device, dtype=torch.int32).view(4, 64)
-        lengths = torch.tensor([64, 127, 256, 512], device=device, dtype=torch.int32)
+        q = torch.randn((batch, 1, 64, 576), device=device, dtype=torch.bfloat16)
+        cache = (
+            torch.randn(
+                (batch * pages_per_seq, 64, 1, 576), device=device, dtype=q.dtype
+            )
+            * 0.1
+        )
+        table = torch.arange(
+            batch * pages_per_seq, device=device, dtype=torch.int32
+        ).view(batch, pages_per_seq)
+        lengths = torch.full((batch,), 512, device=device, dtype=torch.int32)
+        lengths[0] = 64
+        lengths[-1] = 127
         q8, qr, qs, query = quantize_dense_int8(q)
         k8, kr, ks, kv = quantize_dense_int8(cache)
-        out = torch.empty((4, 1, 64, 512), device=device, dtype=q.dtype)
-        lse = torch.empty((4, 64, 1), device=device, dtype=torch.float32)
+        out = torch.empty((batch, 1, 64, 512), device=device, dtype=q.dtype)
+        lse = torch.empty((batch, 64, 1), device=device, dtype=torch.float32)
         actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
             q8,
             qr,
@@ -406,10 +416,42 @@ def test_hcu_cached_handle_unbinds_inputs():
         assert_dense_w8a8_close(
             actual, torch_reference(query, kv, table, lengths, 512, causal=True)
         )
-        assert len(_PREPARED_HANDLES) == 1
-        cached = next(iter(_PREPARED_HANDLES.values()))
-        assert cached.tensors is None and cached.native_kv is None
-    _clear_prepared_handles()
+    # Two distinct shapes cached two lightweight plans, but share one stream buffer.
+    assert len(hygon_mla._LAUNCH_PLANS) == 2
+    assert hygon_mla._WORKSPACE_POOL.cached_count == 1
+    first_plan = next(iter(hygon_mla._LAUNCH_PLANS.values()))
+    assert hygon_mla._WORKSPACE_POOL.total_bytes == first_plan.workspace_bytes
+
+    # Exercise batch-chunked staged decode by tightening the chunk workspace cap.
+    hygon_mla._clear_prepared_handles()
+    torch.manual_seed(1716)
+    batch, pages_per_seq = 64, 64
+    q = torch.randn((batch, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((pages_per_seq, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(pages_per_seq, device=device, dtype=torch.int32).repeat(
+        batch, 1
+    )
+    lengths = torch.linspace(65, 4096, batch, device=device).to(torch.int32)
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    monkeypatch.setattr(hygon_mla, "_STAGED_CHUNK_WORKSPACE_BYTES", 20 * 1024**2)
+    actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8,
+        qr,
+        k_cache_lora=k8,
+        k_cache_rope=kr,
+        q_scale=qs,
+        k_scale=ks,
+        block_table=table,
+        cache_seqlens=lengths,
+        head_dim_v=512,
+        num_splits=1,
+    )
+    plan = next(iter(hygon_mla._LAUNCH_PLANS.values()))
+    assert plan.staged and plan.chunk_batch < batch
+    assert plan.workspace_bytes <= 24 * 1024**2
+    assert_dense_w8a8_close(actual, torch_reference(query, kv, table, lengths, 512))
+    hygon_mla._clear_prepared_handles()
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
@@ -490,3 +532,40 @@ def test_metax_dense_cuda_graph():
     assert_dense_w8a8_close(
         (out, lse), torch_reference(query, kv, table, lengths, 512, causal=True)
     )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_METAX and SUPPORTED), reason="Requires MetaX dense INT8 MLA"
+)
+@pytest.mark.parametrize("pages_per_seq", [64, 128])
+def test_metax_dense_batch_chunked_staged(monkeypatch, pages_per_seq):
+    from importlib import import_module
+
+    metax_mla = import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache_w8a8"
+    )
+
+    if not metax_mla.has_metax_commonir_tle():
+        pytest.skip("Requires FlagTree MetaX CommonIR TLE staged path")
+    torch.manual_seed(1717 + pages_per_seq)
+    device = flaggems_vllm.device
+    batch = 64
+    q = torch.randn((batch, 1, 128, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((pages_per_seq, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(pages_per_seq, device=device, dtype=torch.int32).repeat(
+        batch, 1
+    )
+    lengths = torch.linspace(65, pages_per_seq * 64, batch, device=device).to(
+        torch.int32
+    )
+    q8, qr, qs, query = quantize_dense_int8(q)
+    k8, kr, ks, kv = quantize_dense_int8(cache)
+    # Force batch chunking with BatchOrder + score_splits (+ value_splits at 128 pages).
+    monkeypatch.setattr(metax_mla, "STAGED_CHUNK_WORKSPACE_BYTES", 32 * 1024**2)
+    handle, actual = metax_mla.prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=False
+    )
+    assert isinstance(handle, metax_mla.TLEStagedDenseHandle)
+    assert handle.b_chunk < batch
+    assert_dense_w8a8_close(actual, torch_reference(query, kv, table, lengths, 512))

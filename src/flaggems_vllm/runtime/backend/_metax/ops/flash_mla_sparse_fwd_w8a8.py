@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -21,28 +20,31 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.flash_mla import _get_num_sms
+from flaggems_vllm.ops.flash_mla_sparse_fwd_w8a8 import (
+    validate_sparse_int8_inputs as _validate_sparse_int8_common,
+)
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
+    LOG2E,
+    MAX_WORKSPACE_BYTES,
+    STAGED_CHUNK_WORKSPACE_BYTES,
+    TLEStagedWorkspace,
     device_index_of,
-    fused_tle_32kb_w4_kernel,
+    estimate_tle_staged_workspace_bytes,
     get_metax_tle_layouts,
     has_metax_commonir_tle,
     is_supported_metax_device,
+    launch_tle_fused,
+    make_split_workspace,
     merge_int8_partials,
-    merge_tle_fused_1w_kernel,
-    merge_tle_probs_kernel,
-    merge_tle_v_1w_unperm_kernel,
-    scores_tle_kernel,
-    values_tle_db_swar_kernel,
+    online_int8_mla_pv_step,
+    store_int8_mla_epilogue,
 )
 from flaggems_vllm.utils import libentry
 
 MAX_SPARSE_ROWS = 16384
 LENGTH_BLOCK = 256
 COMPACT_BLOCK = 1024
-MAX_WORKSPACE_BYTES = 8 * 1024**3
-_CHUNK_WORKSPACE_BYTES = 1200 * 1024 * 1024
-_LOG2E = 1.4426950408889634
 
 
 @dataclass(frozen=True)
@@ -143,19 +145,6 @@ def sparse_output_epilogue(
     tl.store(Output + base, values)
 
 
-@triton.jit
-def _accumulate_sparse_int8_pv(
-    KVBase, Valid, PHigh, PLow, Rescale, PScale, Accumulator, OFFSET: tl.constexpr
-):
-    dims = OFFSET + tl.arange(0, 128)
-    value = tl.load(KVBase + dims[None, :], Valid[:, None], 0)
-    high = tl.dot(tl.trans(value), tl.trans(PHigh), out_dtype=tl.int32).to(tl.float32)
-    low = tl.dot(tl.trans(value), tl.trans(PLow), out_dtype=tl.int32).to(tl.float32)
-    return (
-        Accumulator * Rescale[None, :] + (high + low * (1.0 / 127.0)) * PScale[None, :]
-    )
-
-
 @libentry()
 @triton.jit
 def sparse_int8_mla_fallback_kernel(
@@ -250,79 +239,31 @@ def sparse_int8_mla_fallback_kernel(
             score_f * qs[:, None] * ks[None, :] * SCALE_LOG2,
             -float("inf"),
         )
-        next_maximum = tl.maximum(maximum, tl.max(scores, 1))
-        safe_maximum = tl.where(next_maximum == -float("inf"), 0.0, next_maximum)
-        probabilities = tl.exp2(scores - safe_maximum[:, None])
-        rescale = tl.exp2(maximum - safe_maximum)
-        denominator = denominator * rescale + tl.sum(probabilities, 1)
-        scaled = probabilities * ks[None, :]
-        probability_scale = tl.maximum(tl.max(scaled, 1) / 127.0, 1.0e-30)
-        scaled /= probability_scale[:, None]
-        high = tl.floor(scaled + 0.5).to(tl.int8)
-        low = tl.floor((scaled - high.to(tl.float32)) * 127.0 + 0.5).to(tl.int8)
-        acc0 = _accumulate_sparse_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc0, 0
+        maximum, denominator, acc0, acc1, acc2, acc3 = online_int8_mla_pv_step(
+            scores, ks, kv_base, valid, maximum, denominator, acc0, acc1, acc2, acc3
         )
-        acc1 = _accumulate_sparse_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc1, 128
-        )
-        acc2 = _accumulate_sparse_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc2, 256
-        )
-        acc3 = _accumulate_sparse_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc3, 384
-        )
-        maximum = next_maximum
-    out_dims = tl.arange(0, 128)
-    if SPLITS == 1:
-        inverse = 1.0 / tl.where(denominator > 0.0, denominator, 1.0)
-        base = Output + q_row[None, :] * 512 + out_dims[:, None]
-        tl.store(
-            base,
-            (acc0 * inverse[None, :]).to(Output.dtype.element_ty),
-            head_mask[None, :],
-        )
-        tl.store(
-            base + 128,
-            (acc1 * inverse[None, :]).to(Output.dtype.element_ty),
-            head_mask[None, :],
-        )
-        tl.store(
-            base + 256,
-            (acc2 * inverse[None, :]).to(Output.dtype.element_ty),
-            head_mask[None, :],
-        )
-        tl.store(
-            base + 384,
-            (acc3 * inverse[None, :]).to(Output.dtype.element_ty),
-            head_mask[None, :],
-        )
-        logsum = tl.where(
-            denominator > 0.0,
-            maximum * 0.6931471805599453 + tl.log(denominator),
-            float("inf"),
-        )
-        tl.store(LSE + q_row, logsum, head_mask)
-    else:
-        base = (
-            Partial
-            + ((split.to(tl.int64) * B + batch) * H + heads[None, :]) * 512
-            + out_dims[:, None]
-        )
-        tl.store(base, acc0, head_mask[None, :])
-        tl.store(base + 128, acc1, head_mask[None, :])
-        tl.store(base + 256, acc2, head_mask[None, :])
-        tl.store(base + 384, acc3, head_mask[None, :])
-        tl.store(
-            Stats + (split.to(tl.int64) * 2 * B + batch) * H + heads,
-            maximum,
-            head_mask,
-        )
-        tl.store(
-            Stats + ((split.to(tl.int64) * 2 + 1) * B + batch) * H + heads,
-            denominator,
-            head_mask,
-        )
+    store_int8_mla_epilogue(
+        acc0,
+        acc1,
+        acc2,
+        acc3,
+        maximum,
+        denominator,
+        Output,
+        LSE,
+        Partial,
+        Stats,
+        batch,
+        heads,
+        heads,
+        tl.zeros((BH,), tl.int32),
+        head_mask,
+        B,
+        H,
+        1,
+        split,
+        SPLITS,
+    )
 
 
 def _sparse_fused_splits(
@@ -368,10 +309,10 @@ def _sparse_staged_schedule(
         return sc_sp, v_sp, 256, fold, rows
 
     vdim = 512 if capacity >= 4096 else 256
-    per_row_bytes = (
-        capacity * heads * 2 + max_pages * heads * 4 + heads * 8 + head_tiles * 4
+    per_row_bytes = estimate_tle_staged_workspace_bytes(
+        1, heads, capacity, 1, 1, 0, True
     )
-    max_chunk = max(1, _CHUNK_WORKSPACE_BYTES // max(1, per_row_bytes))
+    max_chunk = max(1, STAGED_CHUNK_WORKSPACE_BYTES // max(1, per_row_bytes))
     if rows <= max_chunk:
         b_chunk = rows
     else:
@@ -415,24 +356,8 @@ class _SparseFallbackRunner:
                 triton.next_power_of_2(max_pages),
                 triton.next_power_of_2(max(1, triton.cdiv(2 * num_sms, base_ctas))),
             )
-        device = tensors.query_nope.device
-        self.partial = (
-            torch.empty(
-                (self.splits, self.rows, self.heads, 512),
-                dtype=torch.float32,
-                device=device,
-            )
-            if self.splits > 1
-            else None
-        )
-        self.stats = (
-            torch.empty(
-                (self.splits, 2, self.rows, self.heads),
-                dtype=torch.float32,
-                device=device,
-            )
-            if self.splits > 1
-            else None
+        self.partial, self.stats = make_split_workspace(
+            self.splits, self.rows, self.heads, tensors.query_nope.device
         )
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -458,7 +383,7 @@ class _SparseFallbackRunner:
             self.heads,
             self.capacity,
             self.splits,
-            self.scale * _LOG2E,
+            self.scale * LOG2E,
             self.head_tile,
             self.has_rope,
             self.uses_raw_indices,
@@ -510,86 +435,42 @@ class _TLEFusedSparseRunner:
         self.heads = tensors.query_nope.shape[2]
         self.has_rope = tensors.query_rope.shape[-1] > 0
         self.layouts = get_metax_tle_layouts()
-        device = tensors.query_nope.device
-        self.partial = (
-            torch.empty(
-                (splits, self.rows, self.heads, 512),
-                dtype=torch.float32,
-                device=device,
-            )
-            if splits > 1
-            else None
-        )
-        self.stats = (
-            torch.empty(
-                (splits, 2, self.rows, self.heads),
-                dtype=torch.float32,
-                device=device,
-            )
-            if splits > 1
-            else None
+        self.partial, self.stats = make_split_workspace(
+            splits, self.rows, self.heads, tensors.query_nope.device
         )
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
         t = self.tensors
-        lay = self.layouts
-        is_bh32 = self.head_tile == 32
-        fused_tle_32kb_w4_kernel[
-            (self.heads // self.head_tile, self.splits, self.rows)
-        ](
-            t.query_nope,
-            t.query_rope if self.has_rope else None,
-            t.kv_nope,
-            t.kv_rope if self.has_rope else None,
-            t.query_scale,
-            t.kv_scale,
-            self.selected_scales,
-            t.page_table,
-            t.lengths,
-            None,
-            self.output if self.splits == 1 else None,
-            self.lse if self.splits == 1 else None,
-            self.partial,
-            self.stats,
-            self.capacity,
-            self.rows,
-            self.heads,
-            1,
-            self.capacity,
-            self.splits,
-            self.scale * _LOG2E,
-            self.head_tile,
-            True,
-            self.uses_raw_indices,
-            self.has_rope,
-            False,
-            False,
-            lay["qk_2x2"] if is_bh32 else lay["qk_4x1"],
-            lay["pv_4x1"],
-            lay["rope_2x2"] if is_bh32 else lay["rope_4x1"],
-            lay["qt_128_2x2"] if is_bh32 else lay["qt_128_4x1"],
-            lay["qrt_2x2"] if is_bh32 else lay["qrt_4x1"],
-            lay["k_sh"],
-            lay["r_sh"],
-            lay["p_sh"],
-            lay["v_lds_128_4x1"],
-            num_warps=4,
+        launch_tle_fused(
+            q=t.query_nope,
+            qr=t.query_rope if self.has_rope else None,
+            kv=t.kv_nope,
+            kr=t.kv_rope if self.has_rope else None,
+            qs=t.query_scale,
+            ks=t.kv_scale,
+            selected_scales=self.selected_scales,
+            table=t.page_table,
+            lengths=t.lengths,
+            batch_order=None,
+            output=self.output,
+            lse=self.lse,
+            partial=self.partial,
+            stats=self.stats,
+            table_stride=self.capacity,
+            batch=self.rows,
+            heads=self.heads,
+            queries=1,
+            capacity=self.capacity,
+            splits=self.splits,
+            scale=self.scale,
+            head_tile=self.head_tile,
+            is_sparse=True,
+            uses_raw_indices=self.uses_raw_indices,
+            has_rope=self.has_rope,
+            causal=False,
+            layouts=self.layouts,
             num_stages=1,
-            scenario="mla",
         )
-        if self.splits > 1:
-            merge_tle_fused_1w_kernel[(self.rows, self.heads)](
-                self.partial,
-                self.stats,
-                self.output,
-                self.lse,
-                self.rows,
-                self.heads,
-                1,
-                self.splits,
-                num_warps=1,
-                num_stages=1,
-            )
         return self.output, self.lse
 
 
@@ -618,217 +499,49 @@ class _TLEStagedSparseRunner:
         self.cache_tokens = cache_tokens
         self.uses_raw_indices = uses_raw_indices
         self.selected_scales = selected_scales
-        self.score_splits = score_splits
-        self.value_splits = value_splits
-        self.vdim = vdim
-        self.fold_sc_splits = fold_sc_splits
-        self.b_chunk = b_chunk
         self.output = output
         self.lse = lse
         self.rows = tensors.query_nope.shape[0]
         self.heads = tensors.query_nope.shape[2]
         self.has_rope = tensors.query_rope.shape[-1] > 0
-        self.head_tiles = self.heads // 64
-        self.use_direct_exp = score_splits == 1
-        self.layouts = get_metax_tle_layouts()
-        max_pages = capacity // 64
-        device = tensors.query_nope.device
-        self.scores = torch.empty(
-            (b_chunk, max_pages, self.heads, 64), dtype=torch.uint16, device=device
-        )
-        self.scores_u32 = self.scores.view(torch.uint32)
-        self.page_exp = torch.empty(
-            (b_chunk, max_pages, self.heads), dtype=torch.int32, device=device
-        )
-        self.split_stats = (
-            torch.empty(
-                (b_chunk, score_splits, 3, self.heads),
-                dtype=torch.float32,
-                device=device,
-            )
-            if score_splits > 1
-            else None
-        )
-        self.global_exp = (
-            None
-            if fold_sc_splits > 0
-            else torch.empty((b_chunk, self.heads), dtype=torch.int32, device=device)
-        )
-        self.output_scale = torch.empty(
-            (b_chunk, self.heads), dtype=torch.float32, device=device
-        )
-        self.row_bad = (
-            torch.zeros((b_chunk * self.head_tiles,), dtype=torch.int32, device=device)
-            if self.use_direct_exp
-            else None
-        )
-        self.partial = (
-            torch.empty(
-                (value_splits, b_chunk, self.heads, 512),
-                dtype=torch.float32,
-                device=device,
-            )
-            if value_splits > 1
-            else None
+        self.staged = TLEStagedWorkspace(
+            b_chunk=b_chunk,
+            merged_heads=self.heads,
+            capacity=capacity,
+            score_splits=score_splits,
+            value_splits=value_splits,
+            vdim=vdim,
+            fold_sc_splits=fold_sc_splits,
+            use_direct_exp=score_splits == 1,
+            device=tensors.query_nope.device,
         )
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
         t = self.tensors
-        lay = self.layouts
-        use_v512 = self.vdim == 512
-        qr_arg = t.query_rope if self.has_rope else None
-        kr_arg = t.kv_rope if self.has_rope else None
-        for b0 in range(0, self.rows, self.b_chunk):
-            bc = min(self.b_chunk, self.rows - b0)
-            scores_tle_kernel[(self.score_splits, self.head_tiles, bc)](
-                t.query_nope,
-                qr_arg,
-                t.kv_nope,
-                kr_arg,
-                t.query_scale,
-                t.kv_scale,
-                self.selected_scales,
-                t.page_table,
-                t.lengths,
-                None,
-                self.scores,
-                self.page_exp,
-                self.split_stats,
-                self.global_exp if self.score_splits == 1 else None,
-                self.output_scale if self.score_splits == 1 else None,
-                self.lse if self.score_splits == 1 else None,
-                self.row_bad,
-                b0,
-                self.capacity,
-                self.heads,
-                1,
-                self.capacity,
-                self.score_splits,
-                self.scale * _LOG2E,
-                True,
-                self.uses_raw_indices,
-                self.has_rope,
-                False,
-                self.use_direct_exp,
-                False,
-                False,
-                lay["qk_1x4"],
-                lay["rope_1x4"],
-                lay["qt_128_1x4"],
-                lay["qrt_1x4"],
-                lay["k_sh"],
-                lay["r_sh"],
-                lay["mma_1x4_lin"],
-                num_warps=4,
-                num_stages=1,
-                scenario="mla",
-            )
-            if self.use_direct_exp:
-                scores_tle_kernel[(1, self.head_tiles, bc)](
-                    t.query_nope,
-                    qr_arg,
-                    t.kv_nope,
-                    kr_arg,
-                    t.query_scale,
-                    t.kv_scale,
-                    self.selected_scales,
-                    t.page_table,
-                    t.lengths,
-                    None,
-                    self.scores,
-                    self.page_exp,
-                    None,
-                    self.global_exp,
-                    self.output_scale,
-                    self.lse,
-                    self.row_bad,
-                    b0,
-                    self.capacity,
-                    self.heads,
-                    1,
-                    self.capacity,
-                    1,
-                    self.scale * _LOG2E,
-                    True,
-                    self.uses_raw_indices,
-                    self.has_rope,
-                    False,
-                    False,
-                    True,
-                    False,
-                    lay["qk_1x4"],
-                    lay["rope_1x4"],
-                    lay["qt_128_1x4"],
-                    lay["qrt_1x4"],
-                    lay["k_sh"],
-                    lay["r_sh"],
-                    lay["mma_1x4_lin"],
-                    num_warps=4,
-                    num_stages=1,
-                    scenario="mla",
-                )
-            elif self.score_splits > 1 and self.fold_sc_splits == 0:
-                merge_tle_probs_kernel[(triton.cdiv(bc * self.heads, 64),)](
-                    self.split_stats,
-                    self.global_exp,
-                    self.output_scale,
-                    self.lse,
-                    bc,
-                    self.heads,
-                    1,
-                    self.score_splits,
-                    num_warps=4,
-                    num_stages=1,
-                )
-            values_tle_db_swar_kernel[
-                (512 // self.vdim, self.head_tiles, bc * self.value_splits)
-            ](
-                t.kv_nope,
-                t.page_table,
-                t.lengths,
-                None,
-                self.scores_u32,
-                self.page_exp,
-                self.split_stats if self.fold_sc_splits > 0 else None,
-                self.global_exp,
-                self.output_scale,
-                self.output if self.value_splits == 1 else None,
-                self.lse if self.fold_sc_splits > 0 else None,
-                self.partial,
-                b0,
-                bc,
-                self.capacity,
-                self.heads,
-                1,
-                self.capacity,
-                self.cache_tokens,
-                self.value_splits,
-                self.vdim,
-                True,
-                self.uses_raw_indices,
-                False,
-                self.fold_sc_splits,
-                lay["pv_8x1"] if use_v512 else lay["pv_4x1"],
-                lay["k_sh"],
-                lay["v_lds_512"] if use_v512 else lay["v_lds_256"],
-                lay["p_sh"],
-                lay["u32_w8"] if use_v512 else lay["u32_w4"],
-                num_warps=8 if use_v512 else 4,
-                num_stages=1,
-                scenario="mla",
-            )
-            if self.value_splits > 1:
-                merge_tle_v_1w_unperm_kernel[(bc, self.heads * (512 // self.vdim))](
-                    self.partial,
-                    self.output_scale,
-                    self.output,
-                    bc,
-                    self.heads,
-                    self.value_splits,
-                    self.vdim,
-                    num_warps=1,
-                    num_stages=1,
-                )
+        self.staged.launch(
+            q=t.query_nope,
+            qr=t.query_rope if self.has_rope else None,
+            kv=t.kv_nope,
+            kr=t.kv_rope if self.has_rope else None,
+            qs=t.query_scale,
+            ks=t.kv_scale,
+            selected_scales=self.selected_scales,
+            table=t.page_table,
+            lengths=t.lengths,
+            batch_order=None,
+            output=self.output,
+            lse=self.lse,
+            total_batch=self.rows,
+            table_stride=self.capacity,
+            heads=self.heads,
+            queries=1,
+            cache_tokens=self.cache_tokens,
+            scale=self.scale,
+            is_sparse=True,
+            uses_raw_indices=self.uses_raw_indices,
+            has_rope=self.has_rope,
+            causal=False,
+        )
         return self.output, self.lse
 
 
@@ -1049,112 +762,35 @@ def prepare_flash_mla_sparse_fwd_w8a8(
     Negative/out-of-range indices are ignored; duplicates remain independent.
     Scales must be finite and positive. LSE excludes the optional attention sink.
     """
-    if k_rope is None or k_scale is None:
-        raise ValueError(
-            "INT8 sparse FlashMLA requires explicit k_cache_rope and k_scale"
+    batch, queries, heads, _, _, _, scale, tokens, topk_length = (
+        _validate_sparse_int8_common(
+            q_nope,
+            q_rope,
+            k_nope,
+            k_rope,
+            q_scale,
+            k_scale,
+            indices,
+            softmax_scale=softmax_scale,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            out=out,
+            cache_tokens=cache_tokens,
+            device_label="MetaX",
+            allow_4d_kv=True,
+            max_queries=2,
+            max_topk=65536,
+            allow_zero_heads=True,
+            allow_wide_heads=True,
+            topk_length_2d=True,
+            require_aligned16=True,
         )
-    if q_nope.ndim != 4 or q_nope.shape[1] not in (1, 2) or q_nope.shape[-1] != 512:
-        raise NotImplementedError("requires Q [batch, 1 or 2, heads, 512]")
-    batch, queries, heads, _ = q_nope.shape
-    if heads not in (0, 16, 32) and (heads < 64 or heads % 64 != 0):
-        raise NotImplementedError("requires 16, 32, or a multiple of 64 query heads")
-    if (
-        k_nope.ndim not in (3, 4)
-        or k_nope.shape[1] != 64
-        or k_nope.shape[-1] != 512
-        or (k_nope.ndim == 4 and k_nope.shape[2] != 1)
-    ):
-        raise NotImplementedError("requires KV [pages, 64, 512] or [pages, 64, 1, 512]")
-    if q_nope.dtype != torch.int8 or k_nope.dtype != torch.int8:
-        raise TypeError("Q and KV content must be INT8")
-    if (
-        q_rope.dtype not in (torch.bfloat16, torch.float16)
-        or k_rope.dtype != q_rope.dtype
-    ):
-        raise TypeError("RoPE must have matching BF16 or FP16 dtype")
-    if q_scale.dtype != torch.float32 or k_scale.dtype != torch.float32:
-        raise TypeError("scales must be FP32")
-    if (
-        indices.ndim != 3
-        or indices.shape[:2] != (batch, queries)
-        or indices.shape[-1] > 65536
-    ):
-        raise ValueError("indices must have shape [batch, queries, topk <= 65536]")
-    if indices.dtype != torch.int32:
-        raise TypeError("indices must be INT32")
-    if (
-        q_rope.ndim != 4
-        or q_rope.shape[-1] not in (0, 64)
-        or q_rope.shape != (batch, queries, heads, q_rope.shape[-1])
-        or k_rope.shape != (*k_nope.shape[:-1], q_rope.shape[-1])
-        or q_scale.shape != (batch, queries, heads, 1)
-        or k_scale.shape != (*k_nope.shape[:-1], 1)
-    ):
-        raise ValueError(
-            "RoPE/scales must match content rows with trailing dimension 0 or 64 / 1"
-        )
-    tensors = (q_nope, q_rope, k_nope, k_rope, q_scale, k_scale, indices)
-    optional = tuple(t for t in (topk_length, attn_sink, out) if t is not None)
-    if q_nope.device.type != "cuda" or any(
-        t.device != q_nope.device for t in tensors + optional
-    ):
-        raise ValueError("all inputs must share a MetaX device")
-    if any(not t.is_contiguous() for t in tensors + optional):
-        raise NotImplementedError("requires contiguous inputs and output")
-    if any(t.numel() and t.data_ptr() % 16 for t in tensors[:6]):
-        raise NotImplementedError("requires 16-byte aligned content, RoPE and scales")
-    if topk_length is not None and queries == 1 and topk_length.shape == (batch,):
-        topk_length = topk_length[:, None]
-    if topk_length is not None and (
-        topk_length.shape != (batch, queries) or topk_length.dtype != torch.int32
-    ):
-        raise ValueError("topk_length must be INT32 [batch, queries]")
-    if attn_sink is not None and (
-        attn_sink.shape != (heads,) or attn_sink.dtype != torch.float32
-    ):
-        raise ValueError("attn_sink must be FP32 [heads]")
-    if out is not None and (
-        out.shape != (batch, queries, heads, 512) or out.dtype != q_rope.dtype
-    ):
-        raise ValueError("out must match output shape and RoPE dtype")
-    if (
-        out is not None
-        and out.numel()
-        and any(
-            out.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
-            for tensor in tensors + optional[:-1]
-        )
-    ):
-        raise ValueError("out must not alias an input")
-    if softmax_scale is not None and (
-        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
-    ):
-        raise TypeError("softmax_scale must be a Python number")
-    scale = (
-        (512 + q_rope.shape[-1]) ** -0.5
-        if softmax_scale is None
-        else float(softmax_scale)
     )
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError("softmax_scale must be finite and positive")
+    tensors = (q_nope, q_rope, k_nope, k_rope, q_scale, k_scale, indices)
     if not is_supported_metax_device(device_index_of(q_nope)):
         raise NotImplementedError(
             "native sparse INT8 MLA requires MetaX compute capability 8.0"
         )
-    max_tokens = k_nope.shape[0] * 64
-    if cache_tokens is None:
-        tokens = max_tokens
-    else:
-        if (
-            isinstance(cache_tokens, bool)
-            or not isinstance(cache_tokens, int)
-            or cache_tokens < 0
-            or cache_tokens > max_tokens
-        ):
-            raise ValueError(
-                f"cache_tokens must be an integer in [0, {max_tokens}], got {cache_tokens!r}"
-            )
-        tokens = cache_tokens
     rows = batch * queries
     capacity = max(64, triton.cdiv(indices.shape[-1], 64) * 64)
     output_bytes = (
@@ -1190,14 +826,8 @@ def prepare_flash_mla_sparse_fwd_w8a8(
             sc_sp, v_sp, _, fold_sc, b_chunk = _sparse_staged_schedule(
                 rows, heads, capacity, num_sms
             )
-            max_pages = capacity // 64
-            staged = (
-                b_chunk * capacity * heads * 2
-                + b_chunk * max_pages * heads * 4
-                + (b_chunk * sc_sp * 3 * heads * 4 if sc_sp > 1 else 0)
-                + (b_chunk * heads * 4 if fold_sc == 0 else 0)
-                + b_chunk * heads * 4
-                + (v_sp * b_chunk * heads * 512 * 4 if v_sp > 1 else 0)
+            staged = estimate_tle_staged_workspace_bytes(
+                b_chunk, heads, capacity, sc_sp, v_sp, fold_sc, sc_sp == 1
             )
             fits = base_workspace + staged <= MAX_WORKSPACE_BYTES
     if rows > MAX_SPARSE_ROWS or k_nope.shape[0] * 64 >= 2**31 or not fits:

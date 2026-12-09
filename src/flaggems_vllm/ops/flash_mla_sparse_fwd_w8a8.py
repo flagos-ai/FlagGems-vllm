@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from typing import Optional, Tuple
 
 import torch
@@ -118,3 +119,164 @@ def flash_mla_sparse_fwd_w8a8(
         topk_length,
         cache_tokens=cache_tokens,
     )
+
+
+def validate_sparse_int8_inputs(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_cache_lora: torch.Tensor,
+    k_cache_rope: Optional[torch.Tensor],
+    q_scale: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
+    indices: torch.Tensor,
+    *,
+    softmax_scale: Optional[float],
+    attn_sink: Optional[torch.Tensor],
+    topk_length: Optional[torch.Tensor],
+    out: Optional[torch.Tensor] = None,
+    cache_tokens: Optional[int] = None,
+    device_label: str = "CUDA",
+    allow_4d_kv: bool = False,
+    max_queries: Optional[int] = None,
+    max_topk: Optional[int] = None,
+    allow_zero_heads: bool = False,
+    allow_wide_heads: bool = False,
+    topk_length_2d: bool = False,
+    require_aligned16: bool = False,
+) -> tuple[int, int, int, int, int, int, float, int, Optional[torch.Tensor]]:
+    """Shared contract validation for Hygon and MetaX INT8 sparse FlashMLA."""
+    if k_cache_rope is None or k_scale is None:
+        raise ValueError(
+            "INT8 sparse FlashMLA requires explicit k_cache_rope and k_scale"
+        )
+    if q_nope.ndim != 4 or q_nope.shape[-1] != 512:
+        raise NotImplementedError("requires Q [batch, queries, heads, 512]")
+    batch, sq, heads, _ = q_nope.shape
+    if max_queries is not None:
+        if sq < 1 or sq > max_queries:
+            raise NotImplementedError(
+                f"requires Q [batch, 1..{max_queries}, heads, 512]"
+            )
+    elif sq == 0:
+        raise ValueError("Requires positive SQ")
+    valid_heads = (
+        (allow_zero_heads and heads == 0)
+        or heads in (16, 32, 64, 128)
+        or (allow_wide_heads and heads >= 64 and heads % 64 == 0)
+    )
+    if not valid_heads:
+        raise NotImplementedError("requires supported INT8 sparse query head count")
+    if allow_4d_kv:
+        if (
+            k_cache_lora.ndim not in (3, 4)
+            or k_cache_lora.shape[1] != 64
+            or k_cache_lora.shape[-1] != 512
+            or (k_cache_lora.ndim == 4 and k_cache_lora.shape[2] != 1)
+        ):
+            raise NotImplementedError(
+                "requires KV [pages, 64, 512] or [pages, 64, 1, 512]"
+            )
+    else:
+        if (
+            k_cache_lora.ndim != 3
+            or k_cache_lora.shape[1] != 64
+            or k_cache_lora.shape[-1] != 512
+        ):
+            raise ValueError("Requires rank-three KV [pages, 64, 512]")
+    pages = k_cache_lora.shape[0]
+    if indices.ndim != 3 or indices.shape[:2] != (batch, sq):
+        raise ValueError("Expected indices [B, SQ, TOPK]")
+    topk = indices.shape[-1]
+    if max_topk is not None and topk > max_topk:
+        raise ValueError(f"indices must have topk <= {max_topk}")
+    if indices.dtype != torch.int32:
+        raise TypeError("indices must be INT32")
+    if q_nope.dtype != torch.int8 or k_cache_lora.dtype != torch.int8:
+        raise TypeError("Q and KV content must be INT8")
+    if (
+        q_rope.dtype not in (torch.bfloat16, torch.float16)
+        or k_cache_rope.dtype != q_rope.dtype
+    ):
+        raise TypeError("RoPE tensors must have matching BF16 or FP16 dtype")
+    if q_scale.dtype != torch.float32 or k_scale.dtype != torch.float32:
+        raise TypeError("scales must be FP32")
+    rope = q_rope.shape[-1]
+    if (
+        q_rope.ndim != 4
+        or rope not in (0, 64)
+        or q_rope.shape != (batch, sq, heads, rope)
+        or k_cache_rope.shape != (*k_cache_lora.shape[:-1], rope)
+        or q_scale.shape != (batch, sq, heads, 1)
+        or k_scale.shape != (*k_cache_lora.shape[:-1], 1)
+    ):
+        raise ValueError(
+            "RoPE/scales must match content rows with trailing dimension 0 or 64 / 1"
+        )
+    if topk_length is not None:
+        if topk_length_2d:
+            if sq == 1 and topk_length.shape == (batch,):
+                topk_length = topk_length[:, None]
+            if topk_length.shape != (batch, sq) or topk_length.dtype != torch.int32:
+                raise ValueError("topk_length must be INT32 [batch, queries]")
+        elif topk_length.dtype != torch.int32 or topk_length.shape != (batch * sq,):
+            raise ValueError("Expected int32 topk_length [B*SQ]")
+    if attn_sink is not None and (
+        attn_sink.shape != (heads,) or attn_sink.dtype != torch.float32
+    ):
+        raise ValueError("attn_sink must be FP32 [heads]")
+    if out is not None and (
+        out.shape != (batch, sq, heads, 512) or out.dtype != q_rope.dtype
+    ):
+        raise ValueError("out must match output shape and RoPE dtype")
+    core_tensors = (
+        q_nope,
+        q_rope,
+        k_cache_lora,
+        k_cache_rope,
+        q_scale,
+        k_scale,
+        indices,
+    )
+    optional = tuple(t for t in (topk_length, attn_sink, out) if t is not None)
+    device = q_nope.device
+    if device.type != "cuda" or any(
+        t.device != device for t in core_tensors + optional
+    ):
+        raise ValueError(f"all inputs must share a {device_label} device")
+    if any(not t.is_contiguous() for t in core_tensors + optional):
+        raise ValueError("all inputs and output must be contiguous")
+    if require_aligned16 and any(
+        t.numel() and t.data_ptr() % 16 for t in core_tensors[:6]
+    ):
+        raise NotImplementedError("requires 16-byte aligned content, RoPE and scales")
+    if (
+        out is not None
+        and out.numel()
+        and any(
+            out.untyped_storage().data_ptr() == tensor.untyped_storage().data_ptr()
+            for tensor in core_tensors + optional[:-1]
+        )
+    ):
+        raise ValueError("out must not alias an input")
+    if softmax_scale is not None and (
+        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
+    ):
+        raise TypeError("softmax_scale must be a Python number")
+    scale = (512 + rope) ** -0.5 if softmax_scale is None else float(softmax_scale)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError("softmax_scale must be finite and positive")
+    max_tokens = pages * 64
+    if cache_tokens is None:
+        tokens = max_tokens
+    else:
+        if (
+            isinstance(cache_tokens, bool)
+            or not isinstance(cache_tokens, int)
+            or cache_tokens < 0
+            or cache_tokens > max_tokens
+        ):
+            raise ValueError(
+                f"cache_tokens must be an integer in [0, {max_tokens}], got {cache_tokens!r}"
+            )
+        tokens = cache_tokens
+    return batch, sq, heads, pages, topk, rope, scale, tokens, topk_length

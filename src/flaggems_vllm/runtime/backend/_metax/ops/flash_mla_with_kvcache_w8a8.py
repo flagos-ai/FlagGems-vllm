@@ -26,39 +26,25 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
 )
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
+    MAX_WORKSPACE_BYTES,
+    STAGED_CHUNK_WORKSPACE_BYTES,
     BaseFlashMLAInt8Handle,
+    TLEStagedWorkspace,
     device_index_of,
-    fused_tle_32kb_w4_kernel,
+    estimate_tle_staged_workspace_bytes,
     get_metax_tle_layouts,
     has_metax_commonir_tle,
     is_supported_metax_device,
     launch_batch_order,
+    launch_tle_fused,
     merge_int8_partials,
-    merge_tle_fused_1w_kernel,
-    merge_tle_probs_kernel,
-    merge_tle_v_1w_unperm_kernel,
-    scores_tle_kernel,
-    values_tle_db_swar_kernel,
+    online_int8_mla_pv_step,
+    select_balanced_batch_chunk,
+    store_int8_mla_epilogue,
 )
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
-_LOG2E = 1.4426950408889634
-_MAX_WORKSPACE_BYTES = 8 * 1024**3
-
-
-@triton.jit
-def accumulate_int8_pv(
-    KVBase, Valid, PHigh, PLow, Rescale, PScale, Accumulator, OFFSET: tl.constexpr
-):
-    # Reload V in small tiles to bound live registers and shared-memory usage.
-    dims = OFFSET + tl.arange(0, 128)
-    value = tl.load(KVBase + dims[None, :], Valid[:, None], 0)
-    high = tl.dot(tl.trans(value), tl.trans(PHigh), out_dtype=tl.int32).to(tl.float32)
-    low = tl.dot(tl.trans(value), tl.trans(PLow), out_dtype=tl.int32).to(tl.float32)
-    return (
-        Accumulator * Rescale[None, :] + (high + low * (1.0 / 127.0)) * PScale[None, :]
-    )
 
 
 @libentry()
@@ -167,67 +153,31 @@ def dense_int8_mla_kernel(
             scores,
             -float("inf"),
         )
-        next_maximum = tl.maximum(maximum, tl.max(scores, 1))
-        safe_maximum = tl.where(next_maximum == -float("inf"), 0.0, next_maximum)
-        probabilities = tl.exp2(scores - safe_maximum[:, None])
-        rescale = tl.exp2(maximum - safe_maximum)
-        denominator = denominator * rescale + tl.sum(probabilities, 1)
-        scaled = probabilities * ks[None, :]
-        probability_scale = tl.maximum(tl.max(scaled, 1) / 127.0, 1.0e-30)
-        scaled /= probability_scale[:, None]
-        high = tl.floor(scaled + 0.5).to(tl.int8)
-        low = tl.floor((scaled - high.to(tl.float32)) * 127.0 + 0.5).to(tl.int8)
-        acc0 = accumulate_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc0, 0
+        maximum, denominator, acc0, acc1, acc2, acc3 = online_int8_mla_pv_step(
+            scores, ks, kv_base, valid, maximum, denominator, acc0, acc1, acc2, acc3
         )
-        acc1 = accumulate_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc1, 128
-        )
-        acc2 = accumulate_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc2, 256
-        )
-        acc3 = accumulate_int8_pv(
-            kv_base, valid, high, low, rescale, probability_scale, acc3, 384
-        )
-        maximum = next_maximum
-    out_dims = tl.arange(0, 128)
-    if SPLITS == 1:
-        inverse = 1.0 / tl.where(denominator > 0, denominator, 1.0)
-        base = (
-            Output + (batch * merged_heads + heads[None, :]) * 512 + out_dims[:, None]
-        )
-        tl.store(base, acc0 * inverse[None, :], heads[None, :] < merged_heads)
-        tl.store(base + 128, acc1 * inverse[None, :], heads[None, :] < merged_heads)
-        tl.store(base + 256, acc2 * inverse[None, :], heads[None, :] < merged_heads)
-        tl.store(base + 384, acc3 * inverse[None, :], heads[None, :] < merged_heads)
-        logsum = tl.where(
-            denominator > 0,
-            maximum * 0.6931471805599453 + tl.log(denominator),
-            float("inf"),
-        )
-        tl.store(
-            LSE + (batch * H + qheads) * SQ + queries, logsum, heads < merged_heads
-        )
-    else:
-        base = (
-            Partial
-            + ((split * B + batch) * merged_heads + heads[None, :]) * 512
-            + out_dims[:, None]
-        )
-        tl.store(base, acc0, heads[None, :] < merged_heads)
-        tl.store(base + 128, acc1, heads[None, :] < merged_heads)
-        tl.store(base + 256, acc2, heads[None, :] < merged_heads)
-        tl.store(base + 384, acc3, heads[None, :] < merged_heads)
-        tl.store(
-            Stats + (split * 2 * B + batch) * merged_heads + heads,
-            maximum,
-            heads < merged_heads,
-        )
-        tl.store(
-            Stats + ((split * 2 + 1) * B + batch) * merged_heads + heads,
-            denominator,
-            heads < merged_heads,
-        )
+    store_int8_mla_epilogue(
+        acc0,
+        acc1,
+        acc2,
+        acc3,
+        maximum,
+        denominator,
+        Output,
+        LSE,
+        Partial,
+        Stats,
+        batch,
+        heads,
+        qheads,
+        queries,
+        heads < merged_heads,
+        B,
+        H,
+        SQ,
+        split,
+        SPLITS,
+    )
 
 
 class FlashMLAInt8PreparedHandle(BaseFlashMLAInt8Handle):
@@ -324,8 +274,8 @@ def _dense_fused_splits(
 
 def _dense_staged_schedule(
     batch: int, merged_heads: int, capacity: int, num_sms: int
-) -> tuple[int, int, int, int, bool]:
-    """Return (score_splits, value_splits, vdim, fold_sc_splits, use_batch_order)."""
+) -> tuple[int, int, int, int, bool, int]:
+    """Return (score_splits, value_splits, vdim, fold_sc_splits, use_batch_order, b_chunk)."""
     max_pages = max(1, capacity // 64)
     slots = 2 * num_sms
     if merged_heads == 64 and batch <= 16 and 2048 <= capacity <= 16384:
@@ -339,41 +289,55 @@ def _dense_staged_schedule(
             sc_sp = max(1, min(max_pages, 64, slots // batch))
             v_sp = max(1, min(max_pages, 32, slots // (2 * batch)))
         fold = sc_sp if (sc_sp > 1 and v_sp > 1) else 0
-        return sc_sp, v_sp, 256, fold, False
-
-    head_tiles = merged_heads // 64
-    if merged_heads == 64:
-        sc_sp = max(1, min(max_pages, 32, max(8, slots // max(1, batch * head_tiles))))
+        use_batch_order = False
         vdim = 256
-        v_sp = max(
-            1,
-            min(max_pages, 16, max(2, slots // max(1, batch * head_tiles * 2))),
-        )
-    elif merged_heads == 128:
-        sc_sp = max(1, min(max_pages, 32, max(4, slots // max(1, batch * head_tiles))))
-        vdim = 256 if capacity <= 4096 else 512
-        if vdim == 256 and batch * head_tiles * 2 >= num_sms:
-            v_sp = 1
-        elif batch >= 64:
-            v_sp = max(1, min(max_pages, 2))
-        else:
+    else:
+        head_tiles = merged_heads // 64
+        if merged_heads == 64:
+            sc_sp = max(
+                1, min(max_pages, 32, max(8, slots // max(1, batch * head_tiles)))
+            )
+            vdim = 256
             v_sp = max(
                 1,
-                min(
-                    max_pages,
-                    16,
-                    slots // max(1, batch * head_tiles * (512 // vdim)),
-                ),
+                min(max_pages, 16, max(2, slots // max(1, batch * head_tiles * 2))),
             )
-    else:
-        sc_sp = max(1, min(max_pages, 32, max(4, slots // max(1, batch * head_tiles))))
-        vdim = 512
-        if batch * head_tiles >= slots:
-            v_sp = 1
+        elif merged_heads == 128:
+            sc_sp = max(
+                1, min(max_pages, 32, max(4, slots // max(1, batch * head_tiles)))
+            )
+            vdim = 256 if capacity <= 4096 else 512
+            if vdim == 256 and batch * head_tiles * 2 >= num_sms:
+                v_sp = 1
+            elif batch >= 64:
+                v_sp = max(1, min(max_pages, 2))
+            else:
+                v_sp = max(
+                    1,
+                    min(
+                        max_pages,
+                        16,
+                        slots // max(1, batch * head_tiles * (512 // vdim)),
+                    ),
+                )
         else:
-            v_sp = max(1, min(max_pages, 16, slots // max(1, batch * head_tiles)))
-    use_batch_order = 1 < batch <= 256
-    return sc_sp, v_sp, vdim, 0, use_batch_order
+            sc_sp = max(
+                1, min(max_pages, 32, max(4, slots // max(1, batch * head_tiles)))
+            )
+            vdim = 512
+            if batch * head_tiles >= slots:
+                v_sp = 1
+            else:
+                v_sp = max(1, min(max_pages, 16, slots // max(1, batch * head_tiles)))
+        fold = 0
+        use_batch_order = 1 < batch <= 256
+    per_batch_bytes = estimate_tle_staged_workspace_bytes(
+        1, merged_heads, capacity, sc_sp, v_sp, fold, batch >= 64
+    )
+    b_chunk = select_balanced_batch_chunk(
+        batch, per_batch_bytes, STAGED_CHUNK_WORKSPACE_BYTES
+    )
+    return sc_sp, v_sp, vdim, fold, use_batch_order, b_chunk
 
 
 class TLEFusedDenseHandle(FlashMLAInt8PreparedHandle):
@@ -410,73 +374,44 @@ class TLEFusedDenseHandle(FlashMLAInt8PreparedHandle):
         if self.batch == 0 or self.heads == 0:
             return self.output, self.lse
         q, qr, kv, kr, qs, ks, table, lengths = self.tensors
-        merged = self.queries * self.heads
-        lay = self.layouts
-        is_bh32 = self.head_tile == 32
         with torch_device_fn.device(q.device):
             self._prepare_batch_order()
-            fused_tle_32kb_w4_kernel[
-                (merged // self.head_tile, self.splits, self.batch)
-            ](
-                q,
-                qr,
-                kv,
-                kr,
-                qs,
-                ks,
-                None,
-                table,
-                lengths,
-                self.batch_order,
-                self.output,
-                self.lse,
-                self.partial if self.splits > 1 else None,
-                self.stats if self.splits > 1 else None,
-                table.stride(0),
-                self.batch,
-                self.heads,
-                self.queries,
-                self.capacity,
-                self.splits,
-                self.scale * _LOG2E,
-                self.head_tile,
-                False,
-                False,
-                True,
-                self.causal and self.queries > 1,
-                self.batch_order is not None,
-                lay["qk_2x2"] if is_bh32 else lay["qk_4x1"],
-                lay["pv_4x1"],
-                lay["rope_2x2"] if is_bh32 else lay["rope_4x1"],
-                lay["qt_128_2x2"] if is_bh32 else lay["qt_128_4x1"],
-                lay["qrt_2x2"] if is_bh32 else lay["qrt_4x1"],
-                lay["k_sh"],
-                lay["r_sh"],
-                lay["p_sh"],
-                lay["v_lds_128_4x1"],
-                num_warps=4,
+            launch_tle_fused(
+                q=q,
+                qr=qr,
+                kv=kv,
+                kr=kr,
+                qs=qs,
+                ks=ks,
+                selected_scales=None,
+                table=table,
+                lengths=lengths,
+                batch_order=self.batch_order,
+                output=self.output,
+                lse=self.lse,
+                partial=self.partial,
+                stats=self.stats,
+                table_stride=table.stride(0),
+                batch=self.batch,
+                heads=self.heads,
+                queries=self.queries,
+                capacity=self.capacity,
+                splits=self.splits,
+                scale=self.scale,
+                head_tile=self.head_tile,
+                is_sparse=False,
+                uses_raw_indices=False,
+                has_rope=True,
+                causal=self.causal and self.queries > 1,
+                layouts=self.layouts,
                 num_stages=2,
                 pipeline="basic",
-                scenario="mla",
             )
-            if self.splits > 1:
-                merge_tle_fused_1w_kernel[(self.batch, merged)](
-                    self.partial,
-                    self.stats,
-                    self.output,
-                    self.lse,
-                    self.batch,
-                    self.heads,
-                    self.queries,
-                    self.splits,
-                    num_warps=1,
-                    num_stages=1,
-                )
         return self.output, self.lse
 
 
 class TLEStagedDenseHandle(FlashMLAInt8PreparedHandle):
-    """Pure FlagTree#1834 TLE staged Scores+Values dense handle (BH=64)."""
+    """Pure FlagTree#1834 TLE batch-chunked staged Scores+Values dense handle (BH=64)."""
 
     def __init__(
         self,
@@ -488,6 +423,7 @@ class TLEStagedDenseHandle(FlashMLAInt8PreparedHandle):
         vdim: int,
         fold_sc_splits: int,
         use_batch_order: bool,
+        b_chunk: int,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
     ):
@@ -503,222 +439,54 @@ class TLEStagedDenseHandle(FlashMLAInt8PreparedHandle):
         merged = self.queries * self.heads
         device = tensors[0].device
         self.capacity = tensors[6].shape[1] * 64
-        max_pages = self.capacity // 64
         self.head_tile = 64
-        self.head_tiles = merged // 64
-        self.score_splits = score_splits
-        self.value_splits = value_splits
-        self.vdim = vdim
-        self.fold_sc_splits = fold_sc_splits
-        self.use_direct_exp = self.batch >= 64
-        self.layouts = get_metax_tle_layouts()
+        self.b_chunk = b_chunk
         if use_batch_order and self.batch > 1:
             self.batch_order = torch.empty(
                 (self.batch,), dtype=torch.int32, device=device
             )
-        self.scores = torch.empty(
-            (self.batch, max_pages, merged, 64), dtype=torch.uint16, device=device
-        )
-        self.scores_u32 = self.scores.view(torch.uint32)
-        self.page_exp = torch.empty(
-            (self.batch, max_pages, merged), dtype=torch.int32, device=device
-        )
-        self.split_stats = (
-            torch.empty(
-                (self.batch, score_splits, 3, merged),
-                dtype=torch.float32,
-                device=device,
-            )
-            if score_splits > 1
-            else None
-        )
-        self.global_exp = (
-            None
-            if fold_sc_splits > 0
-            else torch.empty((self.batch, merged), dtype=torch.int32, device=device)
-        )
-        self.output_scale = torch.empty(
-            (self.batch, merged), dtype=torch.float32, device=device
-        )
-        self.row_bad = (
-            torch.zeros(
-                (score_splits * self.batch * self.head_tiles,),
-                dtype=torch.int32,
-                device=device,
-            )
-            if self.use_direct_exp
-            else None
-        )
-        self.partial = (
-            torch.empty(
-                (value_splits, self.batch, merged, 512),
-                dtype=torch.float32,
-                device=device,
-            )
-            if value_splits > 1
-            else None
+        self.staged = TLEStagedWorkspace(
+            b_chunk=b_chunk,
+            merged_heads=merged,
+            capacity=self.capacity,
+            score_splits=score_splits,
+            value_splits=value_splits,
+            vdim=vdim,
+            fold_sc_splits=fold_sc_splits,
+            use_direct_exp=self.batch >= 64,
+            device=device,
         )
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.batch == 0 or self.heads == 0:
             return self.output, self.lse
         q, qr, kv, kr, qs, ks, table, lengths = self.tensors
-        merged = self.queries * self.heads
-        rows = self.batch * merged
-        head_tiles = merged // 64
-        lay = self.layouts
-        use_v512 = self.vdim == 512
         with torch_device_fn.device(q.device):
             self._prepare_batch_order()
-            scores_tle_kernel[(self.score_splits, head_tiles, self.batch)](
-                q,
-                qr,
-                kv,
-                kr,
-                qs,
-                ks,
-                None,
-                table,
-                lengths,
-                self.batch_order,
-                self.scores,
-                self.page_exp,
-                self.split_stats,
-                self.global_exp if self.score_splits == 1 else None,
-                self.output_scale if self.score_splits == 1 else None,
-                self.lse if self.score_splits == 1 else None,
-                self.row_bad,
-                0,
-                table.stride(0),
-                self.heads,
-                self.queries,
-                self.capacity,
-                self.score_splits,
-                self.scale * _LOG2E,
-                False,
-                False,
-                True,
-                self.causal and self.queries > 1,
-                self.use_direct_exp,
-                False,
-                self.batch_order is not None,
-                lay["qk_1x4"],
-                lay["rope_1x4"],
-                lay["qt_128_1x4"],
-                lay["qrt_1x4"],
-                lay["k_sh"],
-                lay["r_sh"],
-                lay["mma_1x4_lin"],
-                num_warps=4,
-                num_stages=1,
-                scenario="mla",
+            self.staged.launch(
+                q=q,
+                qr=qr,
+                kv=kv,
+                kr=kr,
+                qs=qs,
+                ks=ks,
+                selected_scales=None,
+                table=table,
+                lengths=lengths,
+                batch_order=self.batch_order,
+                output=self.output,
+                lse=self.lse,
+                total_batch=self.batch,
+                table_stride=table.stride(0),
+                heads=self.heads,
+                queries=self.queries,
+                cache_tokens=0,
+                scale=self.scale,
+                is_sparse=False,
+                uses_raw_indices=False,
+                has_rope=True,
+                causal=self.causal and self.queries > 1,
             )
-            if self.use_direct_exp:
-                scores_tle_kernel[(self.score_splits, head_tiles, self.batch)](
-                    q,
-                    qr,
-                    kv,
-                    kr,
-                    qs,
-                    ks,
-                    None,
-                    table,
-                    lengths,
-                    self.batch_order,
-                    self.scores,
-                    self.page_exp,
-                    self.split_stats,
-                    self.global_exp if self.score_splits == 1 else None,
-                    self.output_scale if self.score_splits == 1 else None,
-                    self.lse if self.score_splits == 1 else None,
-                    self.row_bad,
-                    0,
-                    table.stride(0),
-                    self.heads,
-                    self.queries,
-                    self.capacity,
-                    self.score_splits,
-                    self.scale * _LOG2E,
-                    False,
-                    False,
-                    True,
-                    self.causal and self.queries > 1,
-                    False,
-                    True,
-                    self.batch_order is not None,
-                    lay["qk_1x4"],
-                    lay["rope_1x4"],
-                    lay["qt_128_1x4"],
-                    lay["qrt_1x4"],
-                    lay["k_sh"],
-                    lay["r_sh"],
-                    lay["mma_1x4_lin"],
-                    num_warps=4,
-                    num_stages=1,
-                    scenario="mla",
-                )
-            if self.score_splits > 1 and self.fold_sc_splits == 0:
-                merge_tle_probs_kernel[(triton.cdiv(rows, 64),)](
-                    self.split_stats,
-                    self.global_exp,
-                    self.output_scale,
-                    self.lse,
-                    self.batch,
-                    self.heads,
-                    self.queries,
-                    self.score_splits,
-                    num_warps=4,
-                    num_stages=1,
-                )
-            values_tle_db_swar_kernel[
-                (512 // self.vdim, head_tiles, self.batch * self.value_splits)
-            ](
-                kv,
-                table,
-                lengths,
-                self.batch_order,
-                self.scores_u32,
-                self.page_exp,
-                self.split_stats if self.fold_sc_splits > 0 else None,
-                self.global_exp,
-                self.output_scale,
-                self.output if self.value_splits == 1 else None,
-                self.lse if self.fold_sc_splits > 0 else None,
-                self.partial,
-                0,
-                self.batch,
-                table.stride(0),
-                self.heads,
-                self.queries,
-                self.capacity,
-                0,
-                self.value_splits,
-                self.vdim,
-                False,
-                False,
-                self.batch_order is not None,
-                self.fold_sc_splits,
-                lay["pv_8x1"] if use_v512 else lay["pv_4x1"],
-                lay["k_sh"],
-                lay["v_lds_512"] if use_v512 else lay["v_lds_256"],
-                lay["p_sh"],
-                lay["u32_w8"] if use_v512 else lay["u32_w4"],
-                num_warps=8 if use_v512 else 4,
-                num_stages=1,
-                scenario="mla",
-            )
-            if self.value_splits > 1:
-                merge_tle_v_1w_unperm_kernel[(self.batch, merged * (512 // self.vdim))](
-                    self.partial,
-                    self.output_scale,
-                    self.output,
-                    self.batch,
-                    merged,
-                    self.value_splits,
-                    self.vdim,
-                    num_warps=1,
-                    num_stages=1,
-                )
         return self.output, self.lse
 
 
@@ -819,30 +587,32 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
         if 1 < batch <= 256:
             workspace_bytes += 4 * batch
     elif fast_path:
-        sc_sp, v_sp, vdim, fold_sc_splits, use_batch_order = _dense_staged_schedule(
-            batch, merged_heads, capacity, num_sms
+        sc_sp, v_sp, vdim, fold_sc_splits, use_batch_order, b_chunk = (
+            _dense_staged_schedule(batch, merged_heads, capacity, num_sms)
         )
-        max_pages = capacity // 64
         workspace_bytes = (
             output_bytes
-            + rows * capacity * 2
-            + rows * max_pages * 4
-            + (rows * sc_sp * 3 * 4 if sc_sp > 1 else 0)
-            + (rows * 4 if fold_sc_splits == 0 else 0)
-            + rows * 8
-            + (rows * v_sp * 512 * 4 if v_sp > 1 else 0)
-            + (4 * sc_sp * batch * (merged_heads // 64) if batch >= 64 else 0)
+            + rows * 4
+            + estimate_tle_staged_workspace_bytes(
+                b_chunk,
+                merged_heads,
+                capacity,
+                sc_sp,
+                v_sp,
+                fold_sc_splits,
+                batch >= 64,
+            )
             + (4 * batch if use_batch_order else 0)
         )
     if fast_path:
         if torch.cuda.is_current_stream_capturing():
-            fast_path = workspace_bytes <= _MAX_WORKSPACE_BYTES
+            fast_path = workspace_bytes <= MAX_WORKSPACE_BYTES
         else:
             free_bytes, _ = torch.cuda.mem_get_info(q_nope.device)
             free_bytes += torch.cuda.memory_reserved(
                 q_nope.device
             ) - torch.cuda.memory_allocated(q_nope.device)
-            fast_path = workspace_bytes <= min(_MAX_WORKSPACE_BYTES, free_bytes // 2)
+            fast_path = workspace_bytes <= min(MAX_WORKSPACE_BYTES, free_bytes // 2)
     if fast_path:
         if use_tle_fused:
             handle = TLEFusedDenseHandle(
@@ -864,6 +634,7 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
                 vdim,
                 fold_sc_splits,
                 use_batch_order,
+                b_chunk,
                 out=out,
                 lse=lse,
             )

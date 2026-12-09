@@ -21,82 +21,40 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
 logger = logging.getLogger(__name__)
 
-# Probe the required TLE layout surface and HCU primitive whitelist so builds
-# without TLE or gpu.set_layout still import flaggems_vllm cleanly.
-_REQUIRED_TLE_ATTRS = (
-    "gpu.BlockEncoding",
-    "gpu.SlicedEncoding",
-    "gpu.set_layout",
-    "gpu.swizzled_shared_layout",
-    "gpu.local_ptr",
-    "gpu.alloc",
-)
+# Probe the required HCU TLE primitives and layout constructors via
+# tle_api.is_tle_supported so builds without them still import cleanly.
 _REQUIRED_TLE_PRIMITIVES = ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr")
-_HYGON_TLE_BACKEND = "hcu"
-
-
-def _unsupported_tle_primitives() -> list[str]:
-    import triton.experimental.tle as tle_api
-
-    try:
-        supports = tle_api.is_tle_supported
-    except AttributeError:
-        pass
-    else:
-        return [name for name in _REQUIRED_TLE_PRIMITIVES if not supports(name)]
-    try:
-        supported = tle_api.supported_primitives
-    except AttributeError:
-        pass
-    else:
-        try:
-            names = supported(_HYGON_TLE_BACKEND)
-        except TypeError:
-            pass
-        else:
-            return [name for name in _REQUIRED_TLE_PRIMITIVES if name not in names]
-    try:
-        supports_primitive = tle_api.is_primitive_supported
-    except AttributeError:
-        from triton.backends.hcu.tle_supported import TLE_SUPPORTED_PRIMITIVES
-
-        return [
-            name
-            for name in _REQUIRED_TLE_PRIMITIVES
-            if name not in TLE_SUPPORTED_PRIMITIVES
-        ]
-    return [
-        name
-        for name in _REQUIRED_TLE_PRIMITIVES
-        if not supports_primitive(_HYGON_TLE_BACKEND, name)
-    ]
 
 
 def _probe_tle() -> tuple[bool, str]:
-    if not has_triton_tle_attrs(_REQUIRED_TLE_ATTRS, 3, 6, 0):
+    try:
+        import triton.experimental.tle as tle_api
+        import triton.experimental.tle.language as tle
+    except Exception as exc:
+        return False, f"triton.experimental.tle unavailable: {exc}"
+    try:
+        supported = tle_api.is_tle_supported(_REQUIRED_TLE_PRIMITIVES)
+    except Exception as exc:
+        return False, f"TLE capability probe failed: {exc}"
+    if not supported:
         missing = [
             name
-            for name in _REQUIRED_TLE_ATTRS
-            if not has_triton_tle_attrs((name,), 3, 6, 0)
+            for name in _REQUIRED_TLE_PRIMITIVES
+            if not tle_api.is_tle_supported(name)
         ]
-        return False, f"triton build lacks {', '.join(missing)}"
+        detail = ", ".join(missing) if missing else ", ".join(_REQUIRED_TLE_PRIMITIVES)
+        return False, f"compiler does not support {detail}"
     try:
-        missing = _unsupported_tle_primitives()
-    except (ImportError, AttributeError) as exc:
-        logger.debug(
-            "flash_mla INT8: TLE primitive whitelist unavailable (%s); "
-            "proceeding with verified TLE language attrs",
-            exc,
+        _ = (
+            tle.gpu.BlockEncoding,
+            tle.gpu.SlicedEncoding,
+            tle.gpu.swizzled_shared_layout,
         )
-        return True, ""
-    except Exception as exc:
-        return False, f"TLE primitive probe failed: {exc}"
-    if missing:
-        return False, f"compiler does not implement {', '.join(missing)}"
+    except AttributeError as exc:
+        return False, f"triton build lacks required TLE layout: {exc}"
     return True, ""
 
 
@@ -628,6 +586,14 @@ def mla_probability_scale(max_scaled, QUANT_MAX: tl.constexpr):
 
 
 @triton.jit
+def quantize_unsigned_p14(scaled):
+    """Split [0, 127] values into signed INT8 high/low limbs at 1/128 resolution."""
+    quant = (scaled + 65536.0).to(tl.int32, bitcast=True) - 0x47800000
+    high_raw = (quant + 64) >> 7
+    return high_raw, quant - (high_raw << 7)
+
+
+@triton.jit
 def accumulate_int8_pv(
     KVBase,
     PHigh,
@@ -807,10 +773,9 @@ def dense_int8_mla_kernel(
             low = tl.floor((scaled - high.to(tl.float32)) * 127.0 + 0.5).to(tl.int8)
         else:
             # scaled is in [0, 127]; the biased FP32 ULP is 1/128.
-            quant = (scaled + 65536.0).to(tl.int32, bitcast=True) - 0x47800000
-            high_raw = (quant + 64) >> 7
+            high_raw, low_raw = quantize_unsigned_p14(scaled)
             high = high_raw.to(tl.int8)
-            low = (quant - (high_raw << 7)).to(tl.int8)
+            low = low_raw.to(tl.int8)
         acc0 = accumulate_int8_pv(
             kv_base, high, low, rescale, probability_scale, acc0, 0, PV_BASE
         )
@@ -1247,9 +1212,7 @@ def _staged_int8_mla_requant(
         raw = tl.load(Packed + offset, heads[:, None] < mh, 0).to(tl.int32) & 65535
     scale = tl.load(Weight + base, heads < mh, 0.0)
     normalized = tl.minimum(raw.to(tl.float32) * scale[:, None], 127.0)
-    quant = (normalized + 65536.0).to(tl.int32, bitcast=True) - 0x47800000
-    high = (quant + 64) >> 7
-    low = quant - (high << 7)
+    high, low = quantize_unsigned_p14(normalized)
     code = high | ((low & 255) << 8)
     if REBASE_PACKED:
         tl.store(packed_base + offset, code.to(tl.int16), heads[:, None] < mh)
