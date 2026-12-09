@@ -529,6 +529,61 @@ def test_v32_padded_pages_and_empty_tiles():
     gems_assert_equal(lse, ref_lse)
 
 
+@pytest.mark.skipif(
+    not CUDA_AVAILABLE
+    or flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "hygon", "metax"),
+    reason="exercises large and negative V32 FP8 scales on available accelerator devices",
+)
+def test_v32_large_and_negative_scales():
+    device = flaggems_vllm.device
+    q = torch.zeros((1, 1, 64, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.zeros((1, 64, 1, 656), device=device, dtype=torch.uint8)
+    cache[0, 0, 0, :512] = 0x38  # E4M3 encodes 1.0.
+    cache[0, 1, 0, :512] = 0x00  # E4M3 encodes 0.0.
+    scales = torch.tensor(
+        [-512.0, 256.0, 1024.0, -0.5], device=device, dtype=torch.float32
+    )
+    cache[0, 0, 0, 512:528] = scales.view(torch.uint8)
+    cache[0, 1, 0, 512:528] = scales.view(torch.uint8)
+    ids = torch.full((1, 1, 64), -1, dtype=torch.int32, device=device)
+    ids[0, 0, 0], ids[0, 0, 1] = 0, 1
+    out, lse = _run_triton(q, cache, None, None, 512, is_fp8_kvcache=True, indices=ids)
+    ref = torch.empty_like(to_reference(out))
+    ref[0] = (0.5 * scales).to(ref.device).repeat_interleave(128).to(ref.dtype)
+    gems_assert_equal(out, ref)
+    gems_assert_close(
+        lse,
+        torch.full_like(to_reference(lse), math.log(2)),
+        torch.float32,
+        rtol=0,
+        atol=2e-4,
+    )
+
+
+@pytest.mark.skipif(
+    not CUDA_AVAILABLE
+    or flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "hygon", "metax"),
+    reason="exercises MODEL1 E8M0 zero exponent on available accelerator devices",
+)
+def test_model1_e8m0_zero_exponent():
+    device = flaggems_vllm.device
+    q = torch.zeros((1, 1, 64, 512), dtype=torch.bfloat16, device=device)
+    main = torch.zeros((1, 64, 1, 584), dtype=torch.uint8, device=device)
+    # Token 0 E4M3 NoPE is 448.0 with all UE8M0 scale exponents at 0 (2^-127).
+    main[0, 0, 0, :448] = 0x7E
+    indices = torch.full((1, 1, 64), -1, dtype=torch.int32, device=device)
+    indices[..., 0] = 0
+    length = torch.ones((1,), dtype=torch.int32, device=device)
+    out, lse = _run_triton(
+        q, main, None, None, 512, is_fp8_kvcache=True, indices=indices, topk_length=length
+    )
+    ref_out = to_reference(out)
+    ref_nope = torch.full_like(ref_out[..., :448], 448.0 * (2.0**-127))
+    gems_assert_equal(out[..., :448], ref_nope)
+    gems_assert_equal(out[..., 448:], torch.zeros_like(ref_out[..., 448:]))
+    gems_assert_equal(lse, torch.zeros_like(to_reference(lse)))
+
+
 @requires_cuda_reference
 def test_dense_decode_seq_q1():
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""

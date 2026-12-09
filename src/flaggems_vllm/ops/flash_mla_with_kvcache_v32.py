@@ -18,22 +18,33 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+try:
+    import triton.experimental.tle as tle_api
+    import triton.experimental.tle.language as tle
+    from triton.experimental.tle.language.gpu import (
+        async_commit_group as _tle_async_commit_group,
+    )
 
-if has_triton_tle(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
-        from triton.experimental.tle.language.gpu import (  # noqa: F401
-            alloc_barriers as _tle_alloc_barriers,
+    _ = _tle_async_commit_group
+    _HAS_V32_TLE = tle_api.is_tle_supported(
+        (
+            "gpu.alloc",
+            "gpu.alloc_barriers",
+            "gpu.barrier_arrive",
+            "gpu.barrier_wait",
+            "gpu.copy",
+            "gpu.local_ptr",
+            "gpu.warp_specialize",
+            "gpu.wgmma",
+            "gpu.wgmma_wait",
         )
-
-        _HAS_V32_TLE = True
-    except ImportError:
-        tle = None
-        _HAS_V32_TLE = False
-else:
+    )
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError):
     tle = None
     _HAS_V32_TLE = False
+
+if not _HAS_V32_TLE:
+    tle = None
 
 if _HAS_V32_TLE:
     from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import (

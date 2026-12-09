@@ -469,7 +469,8 @@ def _decode_m1(k, scales, HALF: tl.constexpr):
     ) & EXPONENT_MASK
     if HALF == 1:
         exponent = tl.where(vc < SECOND_HALF_WORDS_M1, exponent, 0)
-    scale = (exponent << FP32_EXPONENT_SHIFT).to(tl.float32, bitcast=True)
+    scale_bits = tl.where(exponent == 0, 0x00400000, exponent << FP32_EXPONENT_SHIFT)
+    scale = scale_bits.to(tl.float32, bitcast=True)
     packed = decode_four(words, scale)
     if HALF == 1:
         rope_ptr = tle.gpu.local_ptr(k, (vr, vc * DATA_COPY_ELEMENTS)).to(

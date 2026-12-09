@@ -109,21 +109,33 @@ from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_matmul import (
 from flaggems_vllm.runtime.backend._mthreads.ops.watermark import (
     draft_watermarking_mask,
 )
-from flaggems_vllm.utils import triton_version_utils
+try:
+    import triton.experimental.tle as tle_api
+    from triton.experimental.tle.language.gpu import (
+        BlockEncoding as _tle_block_encoding,
+        SlicedEncoding as _tle_sliced_encoding,
+    )
 
-if triton_version_utils.has_triton_tle_attrs(
-    (
-        "gpu.BlockEncoding",
-        "gpu.SlicedEncoding",
-        "gpu.alloc_barrier",
-        "gpu.warp_specialize",
-        "gpu.wgmma",
-        "gpu.wgmma_wait",
-        "extract_tile",
-    ),
-    3,
-    6,
-):
+    _ = (_tle_block_encoding, _tle_sliced_encoding)
+    _HAS_MTHREADS_MLA_TLE = tle_api.is_tle_supported(
+        (
+            "extract_tile",
+            "load",
+            "gpu.alloc",
+            "gpu.alloc_barrier",
+            "gpu.barrier_arrive",
+            "gpu.barrier_wait",
+            "gpu.local_ptr",
+            "gpu.set_layout",
+            "gpu.warp_specialize",
+            "gpu.wgmma",
+            "gpu.wgmma_wait",
+        )
+    )
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError):
+    _HAS_MTHREADS_MLA_TLE = False
+
+if _HAS_MTHREADS_MLA_TLE:
     from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache import (
         flash_mla_with_kvcache,
     )

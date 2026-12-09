@@ -27,29 +27,54 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.flash_mla_with_kvcache_v32 import sparse_decode_v32
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
-if has_triton_tle(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
+try:
+    import triton.experimental.tle as tle_api
+    import triton.experimental.tle.language as tle
 
-        HAS_TLE = hasattr(tle.gpu, "alloc_barriers")
-    except ImportError:
-        tle = None
-        HAS_TLE = False
-else:
+    HAS_TLE = tle_api.is_tle_supported(
+        ("pipe", "gpu.alloc", "gpu.copy", "gpu.local_ptr", "gpu.warp_specialize")
+    )
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError):
+    tle_api = None
     tle = None
     HAS_TLE = False
 
-if HAS_TLE:
+if not HAS_TLE:
+    tle = None
+
+if tle_api is not None:
     try:
+        from triton.experimental.tle.language.gpu import (
+            BlockEncoding as _tle_block_encoding,
+            async_commit_group as _tle_async_commit_group,
+            async_wait_group as _tle_async_wait_group,
+        )
+
         from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import (
             can_use_model1_tle,
             sparse_decode_model1_tle,
         )
 
-        HAS_TLE_MODEL1 = True
-    except ImportError:
+        _ = (
+            _tle_block_encoding,
+            _tle_async_commit_group,
+            _tle_async_wait_group,
+        )
+        HAS_TLE_MODEL1 = tle_api.is_tle_supported(
+            (
+                "gpu.alloc",
+                "gpu.alloc_barriers",
+                "gpu.barrier_arrive",
+                "gpu.barrier_wait",
+                "gpu.copy",
+                "gpu.set_layout",
+                "gpu.warp_specialize",
+                "gpu.wgmma",
+                "gpu.wgmma_wait",
+            )
+        )
+    except (ImportError, AttributeError, OSError, RuntimeError, TypeError):
         HAS_TLE_MODEL1 = False
 else:
     HAS_TLE_MODEL1 = False
@@ -269,13 +294,21 @@ def _sparse_decode_model1_kernel(
         scale5_u8 = tl.load(scale_base + 5, mask=valid_ids, other=127)
         scale6_u8 = tl.load(scale_base + 6, mask=valid_ids, other=127)
 
-        scale0 = (scale0_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale1 = (scale1_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale2 = (scale2_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale3 = (scale3_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale4 = (scale4_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale5 = (scale5_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale6 = (scale6_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        scale0_bits = tl.where(scale0_u8 == 0, 1, scale0_u8.to(tl.int32)) << 23
+        scale1_bits = tl.where(scale1_u8 == 0, 1, scale1_u8.to(tl.int32)) << 23
+        scale2_bits = tl.where(scale2_u8 == 0, 1, scale2_u8.to(tl.int32)) << 23
+        scale3_bits = tl.where(scale3_u8 == 0, 1, scale3_u8.to(tl.int32)) << 23
+        scale4_bits = tl.where(scale4_u8 == 0, 1, scale4_u8.to(tl.int32)) << 23
+        scale5_bits = tl.where(scale5_u8 == 0, 1, scale5_u8.to(tl.int32)) << 23
+        scale6_bits = tl.where(scale6_u8 == 0, 1, scale6_u8.to(tl.int32)) << 23
+
+        scale0 = scale0_bits.to(tl.float32, bitcast=True)
+        scale1 = scale1_bits.to(tl.float32, bitcast=True)
+        scale2 = scale2_bits.to(tl.float32, bitcast=True)
+        scale3 = scale3_bits.to(tl.float32, bitcast=True)
+        scale4 = scale4_bits.to(tl.float32, bitcast=True)
+        scale5 = scale5_bits.to(tl.float32, bitcast=True)
+        scale6 = scale6_bits.to(tl.float32, bitcast=True)
 
         kv_fp8_0 = kv_fp8_0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale_0 = tl.where(
@@ -287,7 +320,20 @@ def _sparse_decode_model1_kernel(
                 tl.where(offs_d[:, None] < 192, scale2[None, :], scale3[None, :]),
             ),
         )
-        kv_blk0 = (kv_fp8_0 * scale_0).to(tl.bfloat16)
+        zero_0 = tl.where(
+            offs_d[:, None] < 64,
+            (scale0_u8 == 0)[None, :],
+            tl.where(
+                offs_d[:, None] < 128,
+                (scale1_u8 == 0)[None, :],
+                tl.where(
+                    offs_d[:, None] < 192,
+                    (scale2_u8 == 0)[None, :],
+                    (scale3_u8 == 0)[None, :],
+                ),
+            ),
+        )
+        kv_blk0 = (kv_fp8_0 * scale_0 * tl.where(zero_0, 0.5, 1.0)).to(tl.bfloat16)
 
         kv_fp8_1 = kv_fp8_1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale_1 = tl.where(
@@ -295,7 +341,16 @@ def _sparse_decode_model1_kernel(
             scale4[None, :],
             tl.where(offs_d[:, None] < 128, scale5[None, :], scale6[None, :]),
         )
-        nope_tail = (kv_fp8_1 * scale_1).to(tl.bfloat16)
+        zero_1 = tl.where(
+            offs_d[:, None] < 64,
+            (scale4_u8 == 0)[None, :],
+            tl.where(
+                offs_d[:, None] < 128,
+                (scale5_u8 == 0)[None, :],
+                (scale6_u8 == 0)[None, :],
+            ),
+        )
+        nope_tail = (kv_fp8_1 * scale_1 * tl.where(zero_1, 0.5, 1.0)).to(tl.bfloat16)
 
         rope_ptr = (token_base + NOPE).to(tl.pointer_type(tl.bfloat16))
         rope_blk = tl.load(
@@ -389,13 +444,21 @@ def _sparse_decode_model1_kernel(
             scale5_u8 = tl.load(scale_base + 5, mask=valid_ids, other=127)
             scale6_u8 = tl.load(scale_base + 6, mask=valid_ids, other=127)
 
-            scale0 = (scale0_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale1 = (scale1_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale2 = (scale2_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale3 = (scale3_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale4 = (scale4_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale5 = (scale5_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale6 = (scale6_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+            scale0_bits = tl.where(scale0_u8 == 0, 1, scale0_u8.to(tl.int32)) << 23
+            scale1_bits = tl.where(scale1_u8 == 0, 1, scale1_u8.to(tl.int32)) << 23
+            scale2_bits = tl.where(scale2_u8 == 0, 1, scale2_u8.to(tl.int32)) << 23
+            scale3_bits = tl.where(scale3_u8 == 0, 1, scale3_u8.to(tl.int32)) << 23
+            scale4_bits = tl.where(scale4_u8 == 0, 1, scale4_u8.to(tl.int32)) << 23
+            scale5_bits = tl.where(scale5_u8 == 0, 1, scale5_u8.to(tl.int32)) << 23
+            scale6_bits = tl.where(scale6_u8 == 0, 1, scale6_u8.to(tl.int32)) << 23
+
+            scale0 = scale0_bits.to(tl.float32, bitcast=True)
+            scale1 = scale1_bits.to(tl.float32, bitcast=True)
+            scale2 = scale2_bits.to(tl.float32, bitcast=True)
+            scale3 = scale3_bits.to(tl.float32, bitcast=True)
+            scale4 = scale4_bits.to(tl.float32, bitcast=True)
+            scale5 = scale5_bits.to(tl.float32, bitcast=True)
+            scale6 = scale6_bits.to(tl.float32, bitcast=True)
 
             kv_fp8_0 = kv_fp8_0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
             scale_0 = tl.where(
@@ -407,7 +470,20 @@ def _sparse_decode_model1_kernel(
                     tl.where(offs_d[:, None] < 192, scale2[None, :], scale3[None, :]),
                 ),
             )
-            kv_blk0 = (kv_fp8_0 * scale_0).to(tl.bfloat16)
+            zero_0 = tl.where(
+                offs_d[:, None] < 64,
+                (scale0_u8 == 0)[None, :],
+                tl.where(
+                    offs_d[:, None] < 128,
+                    (scale1_u8 == 0)[None, :],
+                    tl.where(
+                        offs_d[:, None] < 192,
+                        (scale2_u8 == 0)[None, :],
+                        (scale3_u8 == 0)[None, :],
+                    ),
+                ),
+            )
+            kv_blk0 = (kv_fp8_0 * scale_0 * tl.where(zero_0, 0.5, 1.0)).to(tl.bfloat16)
 
             kv_fp8_1 = kv_fp8_1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
             scale_1 = tl.where(
@@ -415,7 +491,16 @@ def _sparse_decode_model1_kernel(
                 scale4[None, :],
                 tl.where(offs_d[:, None] < 128, scale5[None, :], scale6[None, :]),
             )
-            nope_tail = (kv_fp8_1 * scale_1).to(tl.bfloat16)
+            zero_1 = tl.where(
+                offs_d[:, None] < 64,
+                (scale4_u8 == 0)[None, :],
+                tl.where(
+                    offs_d[:, None] < 128,
+                    (scale5_u8 == 0)[None, :],
+                    (scale6_u8 == 0)[None, :],
+                ),
+            )
+            nope_tail = (kv_fp8_1 * scale_1 * tl.where(zero_1, 0.5, 1.0)).to(tl.bfloat16)
 
             rope_ptr = (token_base + NOPE).to(tl.pointer_type(tl.bfloat16))
             rope_blk = tl.load(

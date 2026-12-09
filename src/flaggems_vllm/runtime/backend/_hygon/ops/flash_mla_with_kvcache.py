@@ -94,7 +94,8 @@ def _dequant_m1(raw, rope, scales, BLOCK_N: tl.constexpr):
     exponent = tl.reshape(
         tl.broadcast_to(exponent[:, :, None], (BLOCK_N, 8, 64)), (BLOCK_N, HEAD_DIM)
     )
-    scale = (exponent << 23).to(tl.float32, bitcast=True).to(tl.bfloat16)
+    scale_bits = tl.where(exponent == 0, 0x00400000, exponent << 23)
+    scale = scale_bits.to(tl.float32, bitcast=True).to(tl.bfloat16)
     value = raw.to(tl.bfloat16) * scale
     rope = tl.reshape(
         tl.broadcast_to(rope[:, None, :], (BLOCK_N, 8, 64)), (BLOCK_N, HEAD_DIM)
