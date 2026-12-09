@@ -281,6 +281,37 @@ def test_ratio2_fused_state_store_ring_edges(lengths, start_positions):
     _run_and_compare(args)
 
 
+@torch.inference_mode()
+def test_ratio2_single_request_uses_real_query_end():
+    """Graph padding must not extend the single request's ring state range."""
+    torch.manual_seed(29)
+    num_tokens = 48
+    actual_tokens = 40
+    capacity = 32
+    positions = torch.arange(num_tokens, dtype=torch.int64, device=DEVICE)
+    slots = torch.full(
+        (num_tokens,),
+        -1,
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+    slots[:actual_tokens] = capacity + positions[:actual_tokens] % capacity
+    args = (
+        torch.randn(num_tokens, 1024, dtype=torch.float32, device=DEVICE),
+        positions,
+        torch.randn(2, capacity, 1024, dtype=torch.float32, device=DEVICE),
+        slots,
+        torch.tensor([0, actual_tokens], dtype=torch.int32, device=DEVICE),
+        torch.zeros(num_tokens, dtype=torch.int32, device=DEVICE),
+        torch.randn(512, dtype=torch.bfloat16, device=DEVICE),
+        1e-20,
+        2,
+        torch.empty(num_tokens, 512, dtype=torch.bfloat16, device=DEVICE),
+    )
+    args[-1].fill_(float("nan"))
+    _run_and_compare(args)
+
+
 @pytest.mark.parametrize("compress_ratio", [1, 2])
 @torch.inference_mode()
 def test_empty_mapping_is_noop(compress_ratio):
