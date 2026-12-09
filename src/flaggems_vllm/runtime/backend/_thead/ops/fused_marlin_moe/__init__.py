@@ -34,7 +34,6 @@ from flaggems_vllm.ops.fused_marlin_moe import (
 from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.dense import (
     eligible_for_dense,
     run_dense_batches,
-    run_fp8_ordered_overlap,
 )
 from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.sparse import (
     MarlinCall,
@@ -204,7 +203,6 @@ def dispatch_marlin_call(call: MarlinCall) -> None:
                 _PPU_DENSE_GATE_TILE,
                 down_tile,
                 _PPU_DENSE_MAX_WORKSPACE_BYTES,
-                overlap_fn=run_fp8_ordered_overlap,
             )
         elif can_use_fp8_reg_gemv(call):
             run_fp8_reg_gemv(call)

@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PPU dense BF16 bank-decode and ordered-overlap Marlin MoE path."""
+"""PPU single-stream dense BF16 chunked-bank Marlin MoE path."""
 
-from functools import lru_cache
-from typing import Callable, Dict, Optional, Tuple
+from typing import Dict, Tuple
 
 import torch
 import triton
@@ -176,6 +175,7 @@ def dense_w8_bf16_tile(
     block_experts,
     row_tile,
     col_tile,
+    first_expert,
     num_columns: tl.constexpr,
     reduction_size: tl.constexpr,
     EM: tl.constexpr,
@@ -195,11 +195,10 @@ def dense_w8_bf16_tile(
     BK: tl.constexpr,
     STAGES: tl.constexpr,
     DIRECT_B: tl.constexpr = False,
-    FIRST_EXPERT: tl.constexpr = 0,
 ):
     offsets = row_tile * BM + tl.arange(0, BM)
     tokens = tl.load(route_ids + offsets, offsets < EM, other=VALID)
-    expert = tl.load(block_experts + row_tile) - FIRST_EXPERT
+    expert = tl.load(block_experts + row_tile) - first_expert
     offset_type: tl.constexpr = tl.int32 if USE32 else tl.int64
     tokens = tokens.to(offset_type)
     expert = expert.to(offset_type)
@@ -280,29 +279,30 @@ def dense_w8_bf16_kernel(
     BK: tl.constexpr,
     GM: tl.constexpr,
     STAGES: tl.constexpr,
+    first_expert=0,
+    last_expert=0,
     DIRECT_B: tl.constexpr = False,
-    REVERSE_M: tl.constexpr = False,
-    FIRST_EXPERT: tl.constexpr = -1,
-    LAST_EXPERT: tl.constexpr = -1,
+    CHUNK_EXPERTS: tl.constexpr = False,
 ):
     """Gather routed activations and load a decoded BF16 bank."""
     tile_head = (activations, B, output_tile, router_weights, route_ids, block_experts)
     tile_strides = (VALID, AM, AK, BE, BKSTR, BNSTR, CM, CN)
     num_n = tl.cdiv(num_columns, BN)
-    if FIRST_EXPERT >= 0:
-        begin = tl.load(count_or_prefix + FIRST_EXPERT)
-        end = tl.load(count_or_prefix + LAST_EXPERT)
+    if CHUNK_EXPERTS:
+        begin = tl.load(count_or_prefix + first_expert)
+        end = tl.load(count_or_prefix + last_expert)
         num_m = (end - begin) // BM
         # Reuse CTAs for overflow tiles when routes concentrate in one window.
         for pid in range(tl.program_id(0), num_m * num_n, tl.num_programs(0)):
             row_tile, col_tile = tl.swizzle2d(
                 pid // num_n, pid % num_n, num_m, num_n, GM
             )
-            row_tile = end // BM - 1 - row_tile
+            row_tile = begin // BM + row_tile
             dense_w8_bf16_tile(
                 *tile_head,
                 row_tile,
                 col_tile,
+                first_expert,
                 num_columns,
                 reduction_size,
                 EM,
@@ -314,8 +314,7 @@ def dense_w8_bf16_kernel(
                 BN,
                 BK,
                 STAGES,
-                False,
-                FIRST_EXPERT,
+                DIRECT_B,
             )
         return
     pid = tl.program_id(0)
@@ -324,12 +323,11 @@ def dense_w8_bf16_kernel(
     live_rows = tl.load(count_or_prefix)
     if row_tile * BM >= live_rows:
         return
-    if REVERSE_M:
-        row_tile = live_rows // BM - 1 - row_tile
     dense_w8_bf16_tile(
         *tile_head,
         row_tile,
         col_tile,
+        0,
         num_columns,
         reduction_size,
         EM,
@@ -346,15 +344,13 @@ def dense_w8_bf16_kernel(
 
 
 # Dense prefill
-OVERLAP_BLOCK_ROWS = 64
-
 DENSE_ROUTING_ALIGN_WORDS = 4
-
-MIN_OVERLAP_TOKENS = 8192
 
 DENSE_WORKSPACE_HEADROOM_BYTES = 16 << 20
 
 _PPU_DENSE_MAX_DECODE_BYTES = 1 << 30
+
+_PPU_DENSE_MAX_BANK_BYTES = 256 << 20
 
 
 def dense_routing_sizes(
@@ -390,9 +386,16 @@ def align_dense_routes(
     )
 
 
-@lru_cache(maxsize=16)
-def eager_decode_stream(device: torch.device) -> torch.cuda.Stream:
-    return torch.cuda.Stream(device=device, priority=-1)
+def dense_w8_expert_chunk(
+    experts: int, tile: int, reduction: int, max_bank_bytes: int
+) -> int:
+    """Choose an expert window whose decoded BF16 tile fits in max_bank_bytes."""
+    bytes_per_expert = tile * reduction * 2
+    max_experts = max(1, max_bank_bytes // bytes_per_expert)
+    if max_experts >= experts:
+        return experts
+    num_chunks = triton.cdiv(experts, max_experts)
+    return triton.cdiv(experts, num_chunks)
 
 
 def decode_dense_bank(
@@ -427,164 +430,6 @@ def decode_dense_bank(
     )
 
 
-def run_fp8_ordered_overlap(
-    hidden: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    router: torch.Tensor,
-    output: torch.Tensor,
-    ids: torch.Tensor,
-    input_mul: bool,
-    banks: torch.Tensor,
-    gateup: torch.Tensor,
-    middle: torch.Tensor,
-    down: torch.Tensor,
-    routing: Tuple[torch.Tensor, ...],
-    side: torch.cuda.Stream,
-) -> torch.Tensor:
-    m, k = hidden.shape
-    experts_count, n2, _ = w1.shape
-    n = n2 // 2
-    topk = ids.size(1)
-    routes = m * topk
-    half = experts_count // 2
-    # Each bank holds one gate/up expert window or one down-projection column tile.
-    gate_bank, up_bank = banks.chunk(2)
-    gateup = gateup.view(routes, n2)
-    down_tile = down.size(-1)
-
-    main = torch.cuda.current_stream(hidden.device)
-    for operand in (w1, w2, w1_scale, w2_scale, ids):
-        operand.record_stream(side)
-
-    first, second = slice(half, experts_count), slice(0, half)
-    gate_weight, gate_scale = w1[:, :n], w1_scale[:, :n]
-    up_weight, up_scale = w1[:, n:], w1_scale[:, n:]
-    side.wait_stream(main)
-    with torch.cuda.stream(side):
-        align_dense_routes(ids, experts_count, OVERLAP_BLOCK_ROWS, routing)
-    sorted_ids, experts, padded, _, prefix = routing
-    decode_dense_bank(
-        gate_weight[first], gate_scale[first], gate_bank, QUANT_TYPE_FP8_E4M3
-    )
-    main.wait_stream(side)
-    em = sorted_ids.numel()
-    row_tiles = triton.cdiv(em, OVERLAP_BLOCK_ROWS)
-
-    def project_gate(
-        bank: torch.Tensor, projected: torch.Tensor, window: slice
-    ) -> None:
-        dense_w8_bf16_kernel[(triton.cdiv(row_tiles, 2),)](
-            hidden,
-            bank,
-            projected,
-            router,
-            sorted_ids,
-            experts,
-            prefix,
-            n,
-            k,
-            em,
-            routes,
-            *hidden.stride(),
-            k * n,
-            n,
-            1,
-            n2,
-            1,
-            topk,
-            input_mul,
-            True,
-            OVERLAP_BLOCK_ROWS,
-            256,
-            32,
-            8,
-            4,
-            num_warps=4,
-            num_stages=4,
-            FIRST_EXPERT=window.start,
-            LAST_EXPERT=window.stop,
-        )
-
-    gate_output, up_output = gateup[:, :n], gateup[:, n:]
-    for window in (first, second):
-        side.wait_stream(main)
-        project_gate(gate_bank, gate_output, window)
-        with torch.cuda.stream(side):
-            decode_dense_bank(
-                up_weight[window], up_scale[window], up_bank, QUANT_TYPE_FP8_E4M3
-            )
-        main.wait_stream(side)
-        side.wait_stream(main)
-        project_gate(up_bank, up_output, window)
-        with torch.cuda.stream(side):
-            if window == first:
-                decode_dense_bank(
-                    gate_weight[second],
-                    gate_scale[second],
-                    gate_bank,
-                    QUANT_TYPE_FP8_E4M3,
-                )
-            else:
-                decode_dense_bank(
-                    w2[:, :down_tile],
-                    w2_scale[:, :down_tile],
-                    gate_bank,
-                    QUANT_TYPE_FP8_E4M3,
-                )
-        main.wait_stream(side)
-    silu_and_mul_out(gate_output, up_output, middle)
-    for col in range(0, k, down_tile):
-        end = col + down_tile
-        if end < k:
-            side.wait_stream(main)
-        dense_w8_bf16_kernel[(row_tiles * (down_tile // 256),)](
-            middle,
-            gate_bank,
-            down,
-            router,
-            sorted_ids,
-            experts,
-            padded,
-            down_tile,
-            n,
-            em,
-            routes,
-            *middle.stride(),
-            down_tile * n,
-            down_tile,
-            1,
-            down_tile,
-            1,
-            1,
-            not input_mul,
-            True,
-            OVERLAP_BLOCK_ROWS,
-            256,
-            32,
-            8,
-            4,
-            DIRECT_B=True,
-            REVERSE_M=True,
-            num_warps=4,
-            num_stages=4,
-        )
-        moe_sum(down, output[:, col:end])
-        if end < k:
-            with torch.cuda.stream(side):
-                decode_dense_bank(
-                    w2[:, end : end + down_tile],
-                    w2_scale[:, end : end + down_tile],
-                    up_bank,
-                    QUANT_TYPE_FP8_E4M3,
-                )
-            main.wait_stream(side)
-            gate_bank, up_bank = up_bank, gate_bank
-    return output
-
-
 def project_dense_w8(
     activation: torch.Tensor,
     decoded: torch.Tensor,
@@ -592,11 +437,16 @@ def project_dense_w8(
     topk_weights: torch.Tensor,
     sorted_ids: torch.Tensor,
     experts: torch.Tensor,
-    padded: torch.Tensor,
+    count_or_prefix: torch.Tensor,
     multiply_router: bool,
     projection_topk: int,
     config: Dict[str, int],
     is_down: bool,
+    *,
+    first_expert: int = 0,
+    last_expert: int = 0,
+    chunk_experts: bool = False,
+    num_expert_chunks: int = 1,
 ) -> None:
     _, width, reduction = decoded.shape
     # Direct loads avoid staging aligned short-K down-projection tiles.
@@ -607,19 +457,16 @@ def project_dense_w8(
         and width % config["BLOCK_SIZE_N"] == 0
         and reduction % config["BLOCK_SIZE_K"] == 0
     )
-    dense_w8_bf16_kernel[
-        (
-            triton.cdiv(sorted_ids.numel(), config["BLOCK_SIZE_M"])
-            * triton.cdiv(width, config["BLOCK_SIZE_N"]),
-        )
-    ](
+    row_tiles = triton.cdiv(sorted_ids.numel(), config["BLOCK_SIZE_M"])
+    grid_m = triton.cdiv(row_tiles, num_expert_chunks) if chunk_experts else row_tiles
+    dense_w8_bf16_kernel[(grid_m * triton.cdiv(width, config["BLOCK_SIZE_N"]),)](
         activation,
         decoded,
         projected,
         topk_weights,
         sorted_ids,
         experts,
-        padded,
+        count_or_prefix,
         width,
         reduction,
         sorted_ids.numel(),
@@ -638,7 +485,10 @@ def project_dense_w8(
         config["BLOCK_SIZE_K"],
         config["GROUP_SIZE_M"],
         config["num_stages"],
+        first_expert,
+        last_expert,
         DIRECT_B=direct_b,
+        CHUNK_EXPERTS=chunk_experts,
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
     )
@@ -658,19 +508,19 @@ def run_dense_wna16(
     *,
     gate_tile: int,
     down_tile: int,
+    gate_experts: int,
+    down_experts: int,
     scratch: torch.Tensor,
     cache: torch.Tensor,
     activations: torch.Tensor,
     route_storage: torch.Tensor,
-    side: Optional[torch.cuda.Stream],
     configs: Tuple[Dict[str, int], Dict[str, int]],
-    overlap_fn: Callable = run_fp8_ordered_overlap,
 ) -> torch.Tensor:
     from flaggems_vllm.runtime.backend._thead.ops.fused_moe import (
         invoke_fused_moe_triton_kernel,
     )
 
-    m, k = hidden_states.shape
+    m, _ = hidden_states.shape
     e, n2, _ = w1.shape
     n, topk = n2 // 2, topk_ids.shape[1]
     is_w4 = quant_type_id in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1)
@@ -678,37 +528,14 @@ def run_dense_wna16(
     gateup = cache[: routes * n2].view(m, topk, n2)
     intermediate = activations[: routes * n].view(routes, n)
     down = cache[: routes * down_tile].view(m, topk, down_tile)
-    block_m = OVERLAP_BLOCK_ROWS if side is not None else configs[0]["BLOCK_SIZE_M"]
+    block_m = configs[0]["BLOCK_SIZE_M"]
     sizes, slots = dense_routing_sizes(routes, e, block_m)
     routing_buffers = tuple(
         slot[:size]
         for slot, size in zip(route_storage[: sum(slots)].split(slots), sizes)
     )
-    if side is not None:
-        try:
-            return overlap_fn(
-                hidden_states,
-                w1,
-                w2,
-                w1_scale,
-                w2_scale,
-                topk_weights,
-                output,
-                topk_ids,
-                apply_router_weight_on_input,
-                scratch,
-                gateup,
-                intermediate,
-                down,
-                routing_buffers,
-                side,
-            )
-        except BaseException:
-            # Keep the shared workspace live until queued side-stream work finishes.
-            torch.cuda.current_stream(hidden_states.device).wait_stream(side)
-            raise
     align_dense_routes(topk_ids, e, block_m, routing_buffers)
-    sorted_ids, experts, padded, _, _ = routing_buffers
+    sorted_ids, experts, padded, _, prefix = routing_buffers
     if quant_type_id == QUANT_TYPE_FP4_E2M1:
         w1_scale, w2_scale = w1_scale.view(torch.uint8), w2_scale.view(torch.uint8)
     for index, (weight, scales) in enumerate(((w1, w1_scale), (w2, w2_scale))):
@@ -718,55 +545,71 @@ def run_dense_wna16(
             reduction *= 2
         config = configs[index]
         tile = gate_tile if first else down_tile
+        expert_chunk = gate_experts if first else down_experts
+        chunk_experts = not is_w4 and expert_chunk < e
+        num_expert_chunks = triton.cdiv(e, expert_chunk)
         for col in range(0, output_size, tile):
             stop = min(col + tile, output_size)
             width = stop - col
-            qw, ss = weight[:, col:stop], scales[:, col:stop]
-            decode_dense_bank(
-                qw,
-                ss,
-                scratch,
-                quant_type_id,
-                pair_fp8=quant_type_id == QUANT_TYPE_FP8_E4M3,
-            )
-            decoded = (
-                scratch[: e * reduction * width]
-                .view(e, reduction, width)
-                .transpose(1, 2)
-            )
             projected = gateup[:, :, col:stop] if first else down[:, :, :width]
-            operands = (
-                hidden_states if first else intermediate,
-                decoded,
-                projected,
-            )
-            routing = (topk_weights, sorted_ids, experts, padded)
-            multiply_router = (
-                apply_router_weight_on_input
-                if first
-                else not apply_router_weight_on_input
-            )
-            projection_topk = topk if first else 1
-            if is_w4:
-                invoke_fused_moe_triton_kernel(
-                    *operands,
-                    None,
-                    None,
-                    *routing,
-                    multiply_router,
-                    projection_topk,
-                    config,
-                    tl.bfloat16,
+            for e_start in range(0, e, expert_chunk):
+                e_stop = min(e_start + expert_chunk, e)
+                chunk_e = e_stop - e_start
+                qw = weight[e_start:e_stop, col:stop]
+                ss = scales[e_start:e_stop, col:stop]
+                decode_dense_bank(
+                    qw,
+                    ss,
+                    scratch,
+                    quant_type_id,
+                    pair_fp8=quant_type_id == QUANT_TYPE_FP8_E4M3,
                 )
-            else:
-                project_dense_w8(
-                    *operands,
-                    *routing,
-                    multiply_router,
-                    projection_topk,
-                    config,
-                    is_down=not first,
+                decoded = (
+                    scratch[: chunk_e * reduction * width]
+                    .view(chunk_e, reduction, width)
+                    .transpose(1, 2)
                 )
+                operands = (
+                    hidden_states if first else intermediate,
+                    decoded,
+                    projected,
+                )
+                routing = (
+                    topk_weights,
+                    sorted_ids,
+                    experts,
+                    prefix if chunk_experts else padded,
+                )
+                multiply_router = (
+                    apply_router_weight_on_input
+                    if first
+                    else not apply_router_weight_on_input
+                )
+                projection_topk = topk if first else 1
+                if is_w4:
+                    invoke_fused_moe_triton_kernel(
+                        *operands,
+                        None,
+                        None,
+                        *routing,
+                        multiply_router,
+                        projection_topk,
+                        config,
+                        tl.bfloat16,
+                    )
+                else:
+                    project_dense_w8(
+                        *operands,
+                        *routing,
+                        multiply_router,
+                        projection_topk,
+                        config,
+                        is_down=not first,
+                        first_expert=e_start,
+                        last_expert=e_stop,
+                        chunk_experts=chunk_experts,
+                        num_expert_chunks=num_expert_chunks,
+                    )
             if not first:
                 moe_sum(projected, output[:, col:stop])
         if first:
@@ -800,17 +643,28 @@ def run_dense_batches(
     gate_limit: int,
     down_limit: int,
     workspace_limit: int,
-    overlap_fn: Callable = run_fp8_ordered_overlap,
 ) -> None:
     from flaggems_vllm.runtime.backend._thead.ops.fused_moe import get_default_config
 
     gate_tile = min(2 * call.shape.intermediate, gate_limit)
     down_tile = min(call.shape.hidden, down_limit)
     tokens, k, n, experts, top_k = call.shape
-    decode_elements = call.shape.experts * max(
-        gate_tile * call.shape.hidden, down_tile * call.shape.intermediate
+    is_w4 = call.quant_type_id in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1)
+    # Leave room for allocation and capture overhead even when a chunk fills the budget.
+    headroom = min(DENSE_WORKSPACE_HEADROOM_BYTES, workspace_limit // 4)
+    if is_w4:
+        gate_experts = down_experts = experts
+    else:
+        bank_limit = min(
+            _PPU_DENSE_MAX_BANK_BYTES, max(1, (workspace_limit - headroom) // 2)
+        )
+        gate_experts = dense_w8_expert_chunk(experts, gate_tile, k, bank_limit)
+        down_experts = dense_w8_expert_chunk(experts, down_tile, n, bank_limit)
+    decode_elements = max(
+        gate_experts * gate_tile * k,
+        down_experts * down_tile * n,
     )
-    projection_width = max(2 * call.shape.intermediate, down_tile)
+    projection_width = max(2 * n, down_tile)
     config_tokens = max(tokens, _PPU_DENSE_MIN_TOKENS)
     gate_config = get_default_config(
         config_tokens, experts, 2 * n, k, top_k, "bf16", gemm_stage="gemm1"
@@ -821,37 +675,18 @@ def run_dense_batches(
     block_m = gate_config["BLOCK_SIZE_M"]
     # Both projections consume routes grouped by the gate's row block.
     configs = (gate_config, dict(down_config, BLOCK_SIZE_M=block_m))
-    can_overlap = (
-        call.quant_type_id == QUANT_TYPE_FP8_E4M3
-        and experts in (128, 256)
-        and k == 4096
-        and n == 256
-        and 4 <= top_k <= 8
-        and gate_tile == n
-        and down_tile <= k // 2
-        and k % down_tile == 0
-        and down_tile % 256 == 0
-    )
 
     def workspace_words(batch: int) -> Tuple[int, int, int, int]:
         routes = batch * top_k
         routing = sum(dense_routing_sizes(routes, experts, block_m)[1])
-        if can_overlap and batch >= MIN_OVERLAP_TOKENS:
-            # The tail may use ordinary GEMMs with a different expert-block count.
-            routing = max(
-                routing,
-                sum(dense_routing_sizes(routes, experts, OVERLAP_BLOCK_ROWS)[1]),
-            )
-        # Each int32 word holds two BF16 elements; both projection widths are even.
+        # Each int32 word holds two BF16 elements.
         return (
-            decode_elements // 2,
-            routes * projection_width // 2,
-            routes * n // 2,
+            triton.cdiv(decode_elements, 2),
+            triton.cdiv(routes * projection_width, 2),
+            triton.cdiv(routes * n, 2),
             routing,
         )
 
-    # Leave room for allocation and capture overhead even when a chunk fills the budget.
-    headroom = min(DENSE_WORKSPACE_HEADROOM_BYTES, workspace_limit // 4)
     batch_tokens = plan_marlin_token_batch(
         tokens,
         lambda batch: sum(workspace_words(batch)) * 4,
@@ -866,21 +701,11 @@ def run_dense_batches(
                 "output must not partially overlap hidden_states in chunked dense MoE"
             )
     sizes = workspace_words(batch_tokens)
-    # One main-stream allocation survives every chunk. The side stream waits on
-    # main before reusing it, and main joins all side-stream work before return.
     storage = call.hidden_states.new_empty(sum(sizes), dtype=torch.int32)
     banks, projections, middle, route_storage = storage.split(sizes)
     scratch = banks.view(torch.bfloat16)
     cache = projections.view(torch.bfloat16)
     activations = middle.view(torch.bfloat16)
-    side = None
-    if can_overlap and batch_tokens >= MIN_OVERLAP_TOKENS:
-        device = call.hidden_states.device
-        side = (
-            torch.cuda.Stream(device=device, priority=-1)
-            if torch.cuda.is_current_stream_capturing()
-            else eager_decode_stream(device)
-        )
     for start in range(0, call.shape.tokens, batch_tokens):
         end = min(start + batch_tokens, call.shape.tokens)
         run_dense_wna16(
@@ -896,11 +721,11 @@ def run_dense_batches(
             call.apply_router_weight_on_input,
             gate_tile=gate_tile,
             down_tile=down_tile,
+            gate_experts=gate_experts,
+            down_experts=down_experts,
             scratch=scratch,
             cache=cache,
             activations=activations,
             route_storage=route_storage,
-            side=side if end - start >= MIN_OVERLAP_TOKENS else None,
             configs=configs,
-            overlap_fn=overlap_fn,
         )

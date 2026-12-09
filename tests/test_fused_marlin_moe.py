@@ -1786,34 +1786,41 @@ def test_fused_marlin_moe_w8a16_output_in_scale_padding_ppu():
 
 
 @pytest.mark.fused_marlin_moe_w8a16
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head FP8 overlap")
-def test_fused_marlin_moe_fp8_overlap_chunks_ppu(monkeypatch):
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head FP8 dense")
+def test_fused_marlin_moe_fp8_dense_chunks_ppu(monkeypatch):
     backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    dense_mod = importlib.import_module(f"{backend.__name__}.dense")
     hs, w1, w2, ref1, ref2, tw, ti, s1, s2 = _make_inputs_fp8_weight(
         24000, 128, 4096, 256, 6, torch.bfloat16, flaggems_vllm.device
     )
     args = (hs, w1, w2, None, None, s1, s2, tw, ti, QUANT_TYPE_FP8_E4M3)
-    budget = 440 << 20
-    # 11444-token overlap chunks reuse one workspace; the 1112-token tail is ordinary.
+    budget = 320 << 20
+    # Expert-windowed single bank (128 MiB) + token chunking stay within budget on one stream.
     monkeypatch.setattr(backend, "_PPU_DENSE_MAX_WORKSPACE_BYTES", budget)
-    overlap = backend.run_fp8_ordered_overlap
-    overlap_chunks = []
+    orig_run_dense = dense_mod.run_dense_wna16
+    chunk_tokens = []
+    expert_chunks = []
 
-    def count_overlap(*overlap_args):
-        overlap_chunks.append(overlap_args[0].size(0))
-        return overlap(*overlap_args)
+    def trace_dense(*dense_args, **dense_kwargs):
+        chunk_tokens.append(dense_args[0].size(0))
+        expert_chunks.append(
+            (dense_kwargs["gate_experts"], dense_kwargs["down_experts"])
+        )
+        return orig_run_dense(*dense_args, **dense_kwargs)
 
-    monkeypatch.setattr(backend, "run_fp8_ordered_overlap", count_overlap)
+    monkeypatch.setattr(dense_mod, "run_dense_wna16", trace_dense)
     # Exclude one-time kernel tuning from the steady-state workspace bound.
     flaggems_vllm.fused_marlin_moe(*args)
     torch_device_fn.synchronize()
-    overlap_chunks.clear()
+    chunk_tokens.clear()
+    expert_chunks.clear()
     initial_bytes = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     actual = flaggems_vllm.fused_marlin_moe(*args)
     torch_device_fn.synchronize()
     peak_bytes = torch.cuda.max_memory_allocated() - initial_bytes
-    assert overlap_chunks == [11444, 11444]
+    assert len(chunk_tokens) >= 2 and sum(chunk_tokens) == 24000
+    assert all(ge < 128 for ge, _ in expert_chunks)
     assert peak_bytes <= budget + hs.numel() * hs.element_size()
     reference = _reference_w8a16_grouped(hs, ref1, ref2, tw, ti)
     gems_assert_close(
