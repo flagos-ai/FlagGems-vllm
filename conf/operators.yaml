@@ -762,6 +762,10 @@ ops:
 
     unquantized BF16 weights.
 
+    Ascend 910B4 supports BF16 and block-scaled FP8 weights. The FP8 path
+    rounds activations to E4M3 in blocks of 128 and decodes the weights to BF16
+    for grouped projection.
+
     '
   for:
   - vllm.models.deepseek_v41.nvidia.ops.o_proj.dsv41_o_proj
