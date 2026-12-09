@@ -337,7 +337,7 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
     def test_config_loads_and_selects_the_enabled_platforms(self):
         self.assertEqual(
             [entry["platform"] for entry in self.selected],
-            ["hygon", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
+            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
         )
 
     def test_test_env_round_trips_as_json(self):
