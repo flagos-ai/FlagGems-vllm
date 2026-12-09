@@ -77,7 +77,7 @@ def use_expert_panel(bits, dtype, k, n, bm, r, e, cores) -> bool:
         and bm == 128
         and supports_cann91_pipeline()
         and (
-            (k == 4096 and n == 256 and r >= e * 256 and e >= cores)
+            (k == 4096 and n == 256 and r >= e * 64 and e >= cores)
             or (
                 n > 256
                 and k % 256 == 0
@@ -88,41 +88,44 @@ def use_expert_panel(bits, dtype, k, n, bm, r, e, cores) -> bool:
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "K", "TASKS"])
 def prepare_packed_kernel(
     W,
     S,
     Q,
     T,
-    N: tl.constexpr,
-    K: tl.constexpr,
+    N,
+    K,
     BN: tl.constexpr,
-    TASKS: tl.constexpr,
+    TASKS,
     BITS: tl.constexpr,
 ):
     PACK: tl.constexpr = 8 // BITS
     BYTES: tl.constexpr = 128 // PACK
-    GROUPS: tl.constexpr = K // 128
-    TILES_N: tl.constexpr = (N + BN - 1) // BN
+    groups = K // 128
+    tiles_n = tl.cdiv(N, BN)
+    n64 = tl.full((), 0, tl.int64) + N
+    k_pack64 = tl.full((), 0, tl.int64) + (K // PACK)
+    groups64 = tl.full((), 0, tl.int64) + groups
     for pid in range(tl.program_id(0), TASKS, tl.num_programs(0)):
-        pn = pid % TILES_N
-        g = (pid // TILES_N) % GROUPS
+        pn = pid % tiles_n
+        g = ((pid // tiles_n) % groups).to(tl.int64)
         # Packed expert weights can exceed 2 GiB; widen before address products.
-        e = (pid // (TILES_N * GROUPS)).to(tl.int64)
+        e = (pid // (tiles_n * groups)).to(tl.int64)
         ns = pn * BN + tl.arange(0, BN)
         kh = tl.arange(0, BYTES)
         v = tl.load(
-            W + (e * N + ns[:, None]) * (K // PACK) + g * BYTES + kh[None, :],
+            W + (e * n64 + ns[:, None].to(tl.int64)) * k_pack64 + g * BYTES + kh[None, :],
             ns[:, None] < N,
             other=0,
         )
         tl.store(
-            Q + ((e * GROUPS + g) * N + ns[:, None]) * BYTES + kh[None, :],
+            Q + ((e * groups64 + g) * n64 + ns[:, None].to(tl.int64)) * BYTES + kh[None, :],
             v ^ (0x88 if BITS == 4 else 0x80),
             ns[:, None] < N,
         )
-        s = tl.load(S + (e * N + ns) * GROUPS + g, ns < N, other=0)
-        tl.store(T + (e * GROUPS + g) * N + ns, s, ns < N)
+        s = tl.load(S + (e * n64 + ns.to(tl.int64)) * groups64 + g, ns < N, other=0)
+        tl.store(T + (e * groups64 + g) * n64 + ns.to(tl.int64), s, ns < N)
 
 
 _WEIGHT_CACHE: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
@@ -187,13 +190,13 @@ def prepare_weights(weight: torch.Tensor, scale: torch.Tensor, bits: int = 4):
     return packed, grouped_scale
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R", "E"])
 def count_routes(
     IDs,
     ChunkCounts,
     Inv,
-    R: tl.constexpr,
-    E: tl.constexpr,
+    R,
+    E,
     EP: tl.constexpr,
     B: tl.constexpr,
 ):
@@ -222,10 +225,8 @@ def count_routes(
     tl.store(Inv + route, ordered % B, route < R)
 
 
-@triton.jit
-def prefix_route_chunks(
-    ChunkCounts, Counts, E: tl.constexpr, CHUNKS: tl.constexpr, C: tl.constexpr
-):
+@triton.jit(do_not_specialize=["E", "CHUNKS"])
+def prefix_route_chunks(ChunkCounts, Counts, E, CHUNKS, C: tl.constexpr):
     group = tl.program_id(0) * 16 + tl.arange(0, 16)
     lane = tl.arange(0, C)
     total = tl.full((16,), 0, tl.int32)
@@ -239,7 +240,7 @@ def prefix_route_chunks(
     tl.store(Counts + group, total, group < E)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["R", "E", "CHUNKS", "TILES"])
 def scatter_routes(
     IDs,
     ChunkStarts,
@@ -247,13 +248,13 @@ def scatter_routes(
     Inv,
     Routes,
     Experts,
-    R: tl.constexpr,
-    E: tl.constexpr,
+    R,
+    E,
     EP: tl.constexpr,
     BM: tl.constexpr,
     B: tl.constexpr,
-    CHUNKS: tl.constexpr,
-    TILES: tl.constexpr,
+    CHUNKS,
+    TILES,
 ):
     chunk = tl.program_id(0)
     if chunk < CHUNKS:
@@ -284,16 +285,16 @@ def scatter_routes(
             tl.store(Experts + tile, expert_id, tile < end)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["E", "R"])
 def sort_route_indices(
     IDs,
     Keys,
     Starts,
     Counts,
     Offsets,
-    E: tl.constexpr,
+    E,
     EP: tl.constexpr,
-    R: tl.constexpr,
+    R,
     B: tl.constexpr,
     BM: tl.constexpr,
     STEPS: tl.constexpr,
@@ -324,7 +325,7 @@ def sort_route_indices(
     tl.store(Offsets + E, tl.sum(padded, 0))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["E", "TILES"])
 def unpack_route_indices(
     Keys,
     Starts,
@@ -333,10 +334,10 @@ def unpack_route_indices(
     Routes,
     Experts,
     Inv,
-    E: tl.constexpr,
+    E,
     B: tl.constexpr,
     BM: tl.constexpr,
-    TILES: tl.constexpr,
+    TILES,
 ):
     lane = tl.arange(0, BM)
     for e in range(tl.program_id(0), E, tl.num_programs(0)):
@@ -731,7 +732,7 @@ def read_route_projection(
     return value.to(DTYPE).to(tl.float32)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["WEIGHT_OFFSET"])
 def small_route_interval_kernel(
     X,
     Q1,
@@ -750,7 +751,7 @@ def small_route_interval_kernel(
     M: tl.constexpr,
     T: tl.constexpr,
     GRID: tl.constexpr,
-    WEIGHT_OFFSET: tl.constexpr = 0,
+    WEIGHT_OFFSET=0,
 ):
     routes: tl.constexpr = M * T
     with tle.scope(core_mode="cube"):
@@ -944,14 +945,14 @@ def small_route_moe(x, w1, w2, s1, s2, p, ids, out, bits):
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "TOTAL", "E"])
 def silu_kernel(
     H,
     Offsets,
     O,
-    N: tl.constexpr,
-    TOTAL: tl.constexpr,
-    E: tl.constexpr,
+    N,
+    TOTAL,
+    E,
     RB: tl.constexpr,
     NC: tl.constexpr,
     TileExperts=None,
@@ -959,7 +960,7 @@ def silu_kernel(
     BM: tl.constexpr = 128,
 ):
     active = TOTAL // N
-    if E >= 0:
+    if Offsets is not None:
         active = tl.load(Offsets + E)
     for block in range(
         tl.program_id(0), tl.cdiv(active, RB) * tl.cdiv(N, NC), tl.num_programs(0)
@@ -1000,23 +1001,26 @@ def silu_kernel(
         tl.store(po, out.to(O.dtype.element_ty), boundary_check=(0, 1))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["K", "OUTPUT_STRIDE", "M"])
 def combine_kernel(
     A,
     P,
     Inv,
     O,
-    K: tl.constexpr,
-    OUTPUT_STRIDE: tl.constexpr,
+    K,
+    OUTPUT_STRIDE,
     T: tl.constexpr,
-    M: tl.constexpr,
+    M,
     B: tl.constexpr,
     HAS_INV: tl.constexpr,
 ):
     UNROLL: tl.constexpr = T if A.dtype.element_ty == tl.float16 and T <= 8 else 1
-    for block in range(tl.program_id(0), M * tl.cdiv(K, B), tl.num_programs(0)):
-        row = block // tl.cdiv(K, B)
-        cols = block % tl.cdiv(K, B) * B + tl.arange(0, B)
+    k64 = tl.full((), 0, tl.int64) + K
+    os64 = tl.full((), 0, tl.int64) + OUTPUT_STRIDE
+    tiles_k = tl.cdiv(K, B)
+    for block in range(tl.program_id(0), M * tiles_k, tl.num_programs(0)):
+        row = block // tiles_k
+        cols = block % tiles_k * B + tl.arange(0, B)
         acc = tl.full((B,), 0, tl.float32)
         for t in tl.range(T, loop_unroll_factor=UNROLL):
             route = row * T + t
@@ -1024,15 +1028,17 @@ def combine_kernel(
             if HAS_INV:
                 pos = tl.load(Inv + route)
             prob = tl.load(P + route).to(tl.float32)
-            a = tl.load(A + pos * K + cols, cols < K, other=0).to(tl.float32)
+            a = tl.load(A + pos.to(tl.int64) * k64 + cols, cols < K, other=0).to(
+                tl.float32
+            )
             acc += a * prob
-        tl.store(O + row * OUTPUT_STRIDE + cols, acc, cols < K)
+        tl.store(O + row.to(tl.int64) * os64 + cols, acc, cols < K)
 
 
 def apply_swiglu(h, out, off=None, b=32, tile_experts=None, counts=None, bm=128):
     silu_kernel[(get_device_core_counts(h.device)[1],)](
         h,
-        off if off is not None else out,
+        off,
         out,
         out.shape[1],
         out.numel(),
@@ -1066,7 +1072,7 @@ def combine_expert_outputs(a, p, out, inv=None, b=4096):
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["K", "T", "TILES"])
 def pack_kernel(
     X,
     R,
@@ -1074,10 +1080,10 @@ def pack_kernel(
     Offsets,
     Experts,
     O,
-    K: tl.constexpr,
-    T: tl.constexpr,
+    K,
+    T,
     BM: tl.constexpr,
-    TILES: tl.constexpr,
+    TILES,
     BR: tl.constexpr,
     PK: tl.constexpr,
 ):
@@ -1139,7 +1145,7 @@ def pack_hidden_states(x, r, c, off, e, out, bm, t, br=4):
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["K", "T", "TILES"])
 def pack_rows_kernel(
     X,
     R,
@@ -1147,10 +1153,10 @@ def pack_rows_kernel(
     Offsets,
     Experts,
     O,
-    K: tl.constexpr,
-    T: tl.constexpr,
+    K,
+    T,
     BM: tl.constexpr,
-    TILES: tl.constexpr,
+    TILES,
     PK: tl.constexpr,
 ):
     kk = tl.arange(0, PK)
@@ -1168,10 +1174,8 @@ def pack_rows_kernel(
                 tl.store(O + (tile * BM + row) * K + kk, value, kk < K)
 
 
-@triton.jit
-def write_expert_offsets(
-    Counts, Offsets, E: tl.constexpr, EP: tl.constexpr, BM: tl.constexpr
-):
+@triton.jit(do_not_specialize=["E"])
+def write_expert_offsets(Counts, Offsets, E, EP: tl.constexpr, BM: tl.constexpr):
     ei = tl.arange(0, EP)
     count = tl.load(Counts + ei, ei < E, other=0)
     padded = tl.cdiv(count, BM) * BM
@@ -1181,10 +1185,8 @@ def write_expert_offsets(
     tl.store(Offsets + E, total)
 
 
-@triton.jit
-def scatter_token_rows(
-    X, Inv, PackedX, M: tl.constexpr, K: tl.constexpr, T: tl.constexpr
-):
+@triton.jit(do_not_specialize=["M", "T"])
+def scatter_token_rows(X, Inv, PackedX, M, K: tl.constexpr, T):
     kk = tl.arange(0, K)
     for token in range(tl.program_id(0), M, tl.num_programs(0)):
         x = tl.load(X + token * K + kk)
@@ -1194,9 +1196,9 @@ def scatter_token_rows(
                 tl.store(PackedX + row * K + kk, x)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["E"])
 def zero_expert_padding(
-    Counts, Offsets, PackedX, E: tl.constexpr, BM: tl.constexpr, K: tl.constexpr
+    Counts, Offsets, PackedX, E, BM: tl.constexpr, K: tl.constexpr
 ):
     kk = tl.arange(0, K)
     zeros = tl.full((K,), 0, PackedX.dtype.element_ty)
@@ -1227,7 +1229,7 @@ def zero_expert_padding(
                 tl.store(PackedX + row * K + kk, zeros)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["start", "rows", "E"])
 def clip_expert_ranges(
     Counts,
     Offsets,
@@ -1235,7 +1237,7 @@ def clip_expert_ranges(
     LocalOffsets,
     start,
     rows,
-    E: tl.constexpr,
+    E,
     EP: tl.constexpr,
 ):
     expert = tl.arange(0, EP)
@@ -1461,6 +1463,23 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
     out = torch.empty_like(x)
     if m == 0:
         return out
+    cores, vector_cores = get_device_core_counts(x.device)
+    # Use native INT8xINT8 Cube for memory-bound & medium-density BF16 batches
+    # (avg <= 36 routes/expert); dense compute-bound batches keep full-K L0C panels.
+    if (
+        bits == 8
+        and x.dtype == torch.bfloat16
+        and m * t <= e * 36
+    ):
+        from flaggems_vllm.runtime.backend._ascend._marlin_int8_cube import (
+            native_int8_cube_available,
+            run_int8_cube_moe_bf16,
+        )
+
+        if native_int8_cube_available():
+            return run_int8_cube_moe_bf16(
+                x, w1, w2, s1, s2, topk_weights, topk_ids, out
+            )
     w1, s1 = prepare_weights(w1, s1, bits)
     w2, s2 = prepare_weights(w2, s2, bits)
 
@@ -1473,7 +1492,6 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
         small_routes = 0
     if n > 4096:
         small_routes = min(small_routes, max(e - 1, 1))
-    cores, vector_cores = get_device_core_counts(x.device)
     start = 0
     batch = m
     while start < m:
@@ -1602,10 +1620,13 @@ def grouped_route_geometry(m, t, e, k, n, bits, dtype, portable_int8=False):
         if m >= 8192
         or (
             bits == 8
-            and dtype == torch.float16
+            and (
+                dtype == torch.float16
+                or (dtype == torch.bfloat16 and supports_cann91_pipeline())
+            )
             and k == 4096
             and n == 256
-            and r >= e * 72
+            and r >= e * 64
         )
         or (
             bits == 8

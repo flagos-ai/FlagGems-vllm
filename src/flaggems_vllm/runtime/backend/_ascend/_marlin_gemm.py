@@ -102,11 +102,9 @@ def weight_cache_offset(device_index: int) -> int:
 
 
 @triton.jit
-def streaming_weight_pointer(Q, OFFSET: tl.constexpr):
+def streaming_weight_pointer(Q, OFFSET):
     # The alias reads the same packed bytes without displacing the decoded tiles in L2.
-    if OFFSET:
-        return (Q.to(tl.uint64) + OFFSET).to(Q.dtype)
-    return Q
+    return (Q.to(tl.uint64) + (tl.full((), 0, tl.uint64) + OFFSET)).to(Q.dtype)
 
 
 @triton.jit
@@ -439,7 +437,7 @@ def direct_cube_tile_pair(
     iteration,
     K: tl.constexpr,
     N: tl.constexpr,
-    TopK: tl.constexpr,
+    TopK,
     BM: tl.constexpr,
     BN: tl.constexpr,
 ):
@@ -485,9 +483,9 @@ def direct_cube_gemm(
     K: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
-    TASKS: tl.constexpr,
-    GRID: tl.constexpr,
-    TopK: tl.constexpr,
+    TASKS,
+    GRID,
+    TopK,
 ):
     iteration = 0
     for task in range(PID, TASKS, GRID):
@@ -544,8 +542,8 @@ def cube_adaptive_gemm(
     PID,
     N: tl.constexpr,
     K: tl.constexpr,
-    TASKS: tl.constexpr,
-    GRID: tl.constexpr,
+    TASKS,
+    GRID,
 ):
     iteration = 0
     for task in range(PID, TASKS, GRID):
@@ -754,8 +752,8 @@ def dequantize_adaptive_weights(
     SUB,
     N: tl.constexpr,
     K: tl.constexpr,
-    TASKS: tl.constexpr,
-    GRID: tl.constexpr,
+    TASKS,
+    GRID,
 ):
     iteration = 0
     for task in range(PID, TASKS, GRID):
@@ -827,8 +825,8 @@ def cube_gemm(
     K: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
-    TASKS: tl.constexpr,
-    GRID: tl.constexpr,
+    TASKS,
+    GRID,
     MERGE: tl.constexpr,
     TILE: tl.constexpr = cube_tile,
     Counts=None,
@@ -974,8 +972,8 @@ def dequantize_weights(
     N: tl.constexpr,
     K: tl.constexpr,
     BN: tl.constexpr,
-    TASKS: tl.constexpr,
-    GRID: tl.constexpr,
+    TASKS,
+    GRID,
     MERGE: tl.constexpr,
     BITS: tl.constexpr,
     Offsets=None,
@@ -997,7 +995,9 @@ def dequantize_weights(
     drain_weight_ring(iteration, STAGES)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=["TASKS", "GRID", "TopK", "WEIGHT_OFFSET", "CORE_PADDING"]
+)
 def gemm_kernel(
     A,
     Q,
@@ -1009,17 +1009,17 @@ def gemm_kernel(
     N: tl.constexpr,
     K: tl.constexpr,
     BN: tl.constexpr,
-    TASKS: tl.constexpr,
-    GRID: tl.constexpr,
+    TASKS,
+    GRID,
     MERGE: tl.constexpr,
     BITS: tl.constexpr,
     Counts=None,
     Offsets=None,
     TAIL_TILES: tl.constexpr = False,
     Routes=None,
-    TopK: tl.constexpr = 1,
-    WEIGHT_OFFSET: tl.constexpr = 0,
-    CORE_PADDING: tl.constexpr = 0,
+    TopK=1,
+    WEIGHT_OFFSET=0,
+    CORE_PADDING=0,
 ):
     Work = Work + tl.program_id(0) * CORE_PADDING
     with tle.scope(core_mode="cube"):
@@ -1259,7 +1259,7 @@ def project_panel_rows(
             compact_panel_tile(A, panel, output, row + start, col, pid, K, N, BM, BN)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["E", "GRID", "WEIGHT_OFFSET", "CORE_PADDING"])
 def expert_panel_kernel(
     A,
     Q,
@@ -1271,18 +1271,18 @@ def expert_panel_kernel(
     K: tl.constexpr,
     N: tl.constexpr,
     WEIGHT_N: tl.constexpr,
-    E: tl.constexpr,
+    E,
     BM: tl.constexpr,
     BN: tl.constexpr,
-    GRID: tl.constexpr,
+    GRID,
     STAGES: tl.constexpr = 1,
     EXPERT_OUTER: tl.constexpr = False,
     GateCache=None,
     PANEL_ROWS: tl.constexpr = 0,
     PANEL_STRIDE: tl.constexpr = 0,
-    WEIGHT_OFFSET: tl.constexpr = 0,
+    WEIGHT_OFFSET=0,
     FULL_PANEL: tl.constexpr = False,
-    CORE_PADDING: tl.constexpr = 0,
+    CORE_PADDING=0,
 ):
     pid = tl.program_id(0)
     COLS: tl.constexpr = N // BN
@@ -1605,7 +1605,7 @@ def expert_panel_kernel(
             drain_weight_ring(vector_iteration, STAGES)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["expert", "WEIGHT_OFFSET"])
 def decode_expert_matrix(
     Q,
     S,
@@ -1614,7 +1614,7 @@ def decode_expert_matrix(
     expert,
     K: tl.constexpr,
     N: tl.constexpr,
-    WEIGHT_OFFSET: tl.constexpr = 0,
+    WEIGHT_OFFSET=0,
 ):
     Q = streaming_weight_pointer(Q, WEIGHT_OFFSET)
     S = streaming_weight_pointer(S, WEIGHT_OFFSET)

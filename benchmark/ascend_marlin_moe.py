@@ -125,7 +125,25 @@ def native_moe(x, w1, w2, probabilities, ids, s1=None, s2=None, z1=None, z2=None
     if apply_moe_mlp is not None:
         projected, _ = apply_moe_mlp(mlp, quant_method(quant_type))
     else:
-        projected = moe_mlp.unified_apply_mlp(mlp_compute_input=mlp)
+        from vllm import forward_context
+
+        # vllm-ascend 0.26 quant_apply_mlp reads fields on the active forward context.
+        prev_context = forward_context._forward_context
+        if prev_context is None:
+            forward_context._forward_context = SimpleNamespace(
+                moe_comm_type=None,
+                mc2_mask=None,
+                padded_num_tokens=None,
+                in_profile_run=False,
+                with_quant=True,
+                flash_comm_v1_enabled=False,
+                in_piecewise_cudagraph=False,
+            )
+        try:
+            projected = moe_mlp.unified_apply_mlp(mlp_compute_input=mlp)
+        finally:
+            if prev_context is None:
+                forward_context._forward_context = None
         if isinstance(projected, tuple):
             projected, _ = projected
     return routing.token_combine(projected, routed.combine_metadata)
@@ -152,7 +170,10 @@ def make_weights(experts, output_size, input_size, dtype, bits):
     )
     native = decoded
     if bits == 4:
-        from vllm_ascend.quantization.methods.wna16.w4a16 import pack_to_int32
+        try:
+            from vllm_ascend.quantization.methods.wna16.w4a16 import pack_to_int32
+        except ModuleNotFoundError:
+            from vllm_ascend.quantization.methods.w4a16 import pack_to_int32
 
         native = torch.empty(
             (experts, input_size, output_size // 8), device=device, dtype=torch.int32
