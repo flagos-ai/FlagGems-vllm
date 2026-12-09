@@ -367,9 +367,9 @@ def _ascend_kda_recoverssm_verify_kernel(
                 query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc
             ).to(tl.int64)
             query_len = eos - bos
-            state_idx = tl.load(
-                state_indices_ptr + pid_b * stride_state_indices
-            ).to(tl.int64)
+            state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(
+                tl.int64
+            )
             if CHECK_WINDOWS:
                 valid = _window_fits(bos, eos, total_tokens, SPEC_QUERY_LEN)
                 if not valid:

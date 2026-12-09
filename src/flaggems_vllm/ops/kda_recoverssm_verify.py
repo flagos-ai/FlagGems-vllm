@@ -264,9 +264,7 @@ def _kda_verify_tile(
                 USE_LOWER_BOUND,
             )
             q, normalized_k, decay, beta = prepared
-            state, correction, out = _kda_step(
-                state, q, normalized_k, decay, beta, v
-            )
+            state, correction, out = _kda_step(state, q, normalized_k, decay, beta, v)
             _store_kda_result(
                 out_head + token * stride_out_token,
                 correction_head + token_offset * stride_correction_pos,
