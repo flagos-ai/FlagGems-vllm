@@ -86,6 +86,10 @@ hygon = [
 ]
 
 mthreads = [
+    # Native benchmark providers require the MUSA extensions in vendor TVM FFI.
+    "mate==0.2.8.post2",
+    "tilelang-musa==0.1.12+musa.5",
+    "apache-tvm-ffi==0.1.11.post1+musa.1",
     # optest prepares the image-provided torchada before installing this extra.
     # tvm_ffi imports ml_dtypes from its Cython init without declaring it, and
     # ml_dtypes 0.6 requires NumPy 2; the MUSA image provides NumPy 1.26.
@@ -113,8 +117,6 @@ exclude-dependencies = [
     "nvidia-cuda-runtime", "nvidia-cuda-tileiras", "nvidia-cudnn-frontend",
     "nvidia-cutlass-dsl", "nvidia-cutlass-dsl-libs-base", "nvidia-cutlass-dsl-libs-cu13",
     "quack-kernels", "tilelang", "tokenspeed-mla", "tokenspeed-triton",
-    # Keep each vendor image's own apache-tvm-ffi build.
-    "apache-tvm-ffi",
     # Transitive pins of the plugin wheels: letting them resolve downgrades the
     # base image, including the "+flagos" rebuilds only the vendor images ship.
     "torch_musa", "deep_ep",
@@ -127,6 +129,8 @@ no-build-isolation-package = ["vllm-musa"]
 aiter-dtk = { path = "tools/aiter_wrapper" }
 vllm-musa = { path = "tools/vllm_musa_wrapper" }
 tilelang-musa = { index = "mthreads" }
+mate = { index = "mthreads", extra = "mthreads" }
+apache-tvm-ffi = { index = "mthreads", extra = "mthreads" }
 
 [[tool.uv.index]]
 name = "mthreads"
