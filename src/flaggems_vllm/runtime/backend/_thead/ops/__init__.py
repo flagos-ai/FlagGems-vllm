@@ -72,6 +72,10 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
     get_num_sampled_and_rejected,
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._thead.ops.lightning_attention import (
+    lightning_attention,
+    lightning_attention_decode,
+)
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
@@ -124,6 +128,8 @@ __all__ = [
     "hc_silu",
     "indexer_k_quant_and_cache",
     "int8_einsum",
+    "lightning_attention",
+    "lightning_attention_decode",
     "megapreattention",
     "mhc_pre_broadcast",
     "moe_unpermute",
