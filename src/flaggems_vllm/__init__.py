@@ -53,6 +53,7 @@ __all__ = [
     "disable_symm_mem",
     "enable_symm_mem",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
+    "fused_minimax_m3_qknorm_rope_kv_insert",
     "get_moe_permute_scratch",
     "gumbel_sample",
     "hc_combine_norm",

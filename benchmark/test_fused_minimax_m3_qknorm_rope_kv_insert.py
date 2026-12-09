@@ -45,6 +45,10 @@ class OperatorBenchmark(base.Benchmark):
 
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "metax",
+    reason="Use the native cache benchmark on MetaX",
+)
 def test_perf_fused_minimax_m3_qknorm_rope_kv_insert():
     bench = OperatorBenchmark(
         op_name="fused_minimax_m3_qknorm_rope_kv_insert",
@@ -53,3 +57,51 @@ def test_perf_fused_minimax_m3_qknorm_rope_kv_insert():
         dtypes=[torch.bfloat16],
     )
     bench.run()
+
+
+class MetaXCacheBenchmark(base.Benchmark):
+    """Compare the same native and logical BF16 cache layouts, including reset."""
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(t, b) for t in (16, 128, 192, 256) for b in (16, 64)]
+        self.shape_desc = "T, KV block size (Q8, KV1, index-Q1, D128, R64)"
+
+    def get_input_iter(self, dtype):
+        from baseline.minimax_m3_metax import make_case, validate
+
+        for t, block in self.shapes:
+            src, (na, no), (ga, go), expected = make_case(
+                torch, t, block, (8, 1, 1), self.device, "head-major"
+            )
+            self.torch_op(src, na, ga)
+            self.gems_op(src, na, ga)
+            validate("native vs CPU", no, expected)
+            validate("Dual-Q vs CPU", go, expected)
+            self.base_variant = f"Q8_B{block}"
+            yield src, na, ga
+
+
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX required")
+def test_perf_metax_minimax_m3_cache():
+    from baseline.minimax_m3_metax import native
+
+    try:
+        native_op = native()
+    except (ImportError, OSError, NotImplementedError) as exc:
+        pytest.skip(f"Native MetaX MiniMax baseline unavailable: {exc}")
+
+    def run_native(src, na, ga):
+        na[0].copy_(src)
+        native_op(*na)
+
+    def run_gems(src, na, ga):
+        ga[0].copy_(src)
+        flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
+
+    MetaXCacheBenchmark(
+        op_name="fused_minimax_m3_qknorm_rope_kv_insert",
+        torch_op=run_native,
+        gems_op=run_gems,
+        dtypes=[torch.bfloat16],
+    ).run()

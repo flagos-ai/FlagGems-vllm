@@ -150,6 +150,10 @@ def test_fused_minimax_m3_norm_only_graph():
         )
 
 
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name == "metax",
+    reason="MetaX uses a wave64 reduction and has tolerance-based checks",
+)
 @pytest.mark.parametrize("tokens", [1, 7, 64])
 @pytest.mark.parametrize("rotary", [32, 64, 128])
 @pytest.mark.parametrize("fp8", [False, True])
@@ -214,3 +218,54 @@ def test_fused_minimax_m3_native_bitwise(tokens, rotary, fp8, hnd):
     flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*args)
     for i in (0, 14, 15, 17, 18):
         assert torch.equal(args[i], expected[i]), i
+
+
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX required")
+@pytest.mark.parametrize("tokens", [16, 128, 192, 256])
+@pytest.mark.parametrize("block", [16, 64])
+def test_metax_dual_q_cache(tokens, block):
+    from baseline.minimax_m3_metax import make_case, validate
+    from flaggems_vllm.runtime.backend._metax.ops.fused_minimax_m3_qknorm_rope_kv_insert import (  # noqa: E501
+        use_dual_q,
+    )
+
+    assert use_dual_q(8, False)
+    _, _, (args, outputs), expected = make_case(
+        torch, tokens, block, (8, 1, 1), flaggems_vllm.device, "head-major"
+    )
+    flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*args)
+    validate("MetaX Dual-Q vs CPU", outputs, expected)
+
+
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX required")
+@pytest.mark.parametrize("nq", [1, 3, 8, 16])
+@pytest.mark.parametrize("gather", [False, True])
+def test_metax_dual_q_norm_only(nq, gather):
+    # Odd Q counts use the single-head path. The even path must also support
+    # the optional output being None, with in-place Q mutation.
+    t = 7
+    nkv = 1
+    x = torch.randn((t, nq + 2 * nkv, 128), device="cuda", dtype=torch.bfloat16)
+    original = x.clone()
+    w = torch.zeros(128, device="cuda", dtype=torch.bfloat16)
+    cs = torch.randn((16, 64), device="cuda", dtype=torch.bfloat16)
+    pos = torch.arange(t, device="cuda", dtype=torch.int64)
+    qout = torch.empty_like(x[:, :nq].contiguous()) if gather else None
+    flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(
+        x.flatten(1), w, w, cs, pos, nq, nkv, 64, 1e-6, q_out=qout
+    )
+    expected = literal_norm_rope(original[:, :nq], w, cs, pos, 64).bfloat16()
+    torch.testing.assert_close(
+        qout if gather else x[:, :nq], expected, atol=0.016, rtol=0.008
+    )
+    if gather:
+        assert torch.equal(x[:, :nq], original[:, :nq])
+    expected_k = literal_norm_rope(
+        original[:, nq : nq + nkv], w, cs, pos, 64
+    ).bfloat16()
+    torch.testing.assert_close(
+        x[:, nq : nq + nkv], expected_k, atol=0.016, rtol=0.008
+    )
+    assert torch.equal(x[:, nq + nkv :], original[:, nq + nkv :])
