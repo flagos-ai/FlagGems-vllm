@@ -105,6 +105,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._ascend.ops.hc_down_silu import hc_down_silu
+from flaggems_vllm.runtime.backend._ascend.ops.hc_expand import hc_expand
 from flaggems_vllm.runtime.backend._ascend.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._ascend.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._ascend.ops.hyperconnection import (
@@ -141,6 +142,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
 from flaggems_vllm.runtime.backend._ascend.ops.mega_gate import mega_gate
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_post import mhc_post
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_sinkhorn
+from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre_broadcast import (
+    mhc_pre_broadcast,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.pack_seq import pack_seq_triton
 from flaggems_vllm.runtime.backend._ascend.ops.pad_indexer_heads import (
     pad_indexer_heads,
@@ -264,6 +268,7 @@ __all__ = [
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",
+    "hc_expand",
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
@@ -280,6 +285,7 @@ __all__ = [
     "matmul_persistent",
     "mega_gate",
     "mhc_post",
+    "mhc_pre_broadcast",
     "npu_mhc_pre_clamp_sinkhorn",
     "outplace_fused_experts",
     "pack_seq_triton",
@@ -335,6 +341,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_r
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.moe_sum import moe_sum  # noqa: E402
 
@@ -344,5 +351,6 @@ __all__ += [
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "moe_sum",
 ]
