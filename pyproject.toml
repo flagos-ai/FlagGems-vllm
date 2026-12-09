@@ -71,6 +71,9 @@ metax = [
     # MetaX 0.24 wheels matching the C550 maca3.8 test image.
     "mcoplib @ https://repos.metax-tech.com/r/maca-pypi/packages/mcoplib/0.4.9+g8b5bd8b.maca3.8.0.25.torch2.10/mcoplib-0.4.9+g8b5bd8b.maca3.8.0.25.torch2.10-cp312-cp312-linux_x86_64.whl",
     "vllm-metax @ https://repos.metax-tech.com/r/maca-pypi/packages/vllm-metax/0.24.0+g436274.d20260813.maca3.8.2.5.torch2.10.0/vllm_metax-0.24.0+g436274.d20260813.maca3.8.2.5.torch2.10.0-cp312-cp312-linux_x86_64.whl",
+    # Native BF16 einsum baseline and its MetaX runtime dependency.
+    "deep-gemm @ https://repos.metax-tech.com/r/maca-pypi/packages/deep-gemm/0.1.0+maca3.8.0.4/deep_gemm-0.1.0+maca3.8.0.4-py3-none-any.whl#sha256=58251da975c3ba5a7aa53a4261750bb3c3236c6ebcaa671f66e6e0065b3e8e18",
+    "mctlassEx @ https://repos.metax-tech.com/r/maca-pypi/packages/mctlassex/0.1.1+metax3.8.1.0torch2.10/mctlassEx-0.1.1+metax3.8.1.0torch2.10-cp312-cp312-linux_x86_64.whl#sha256=ef653d00df91af906665ffc68eca1612e1f8c79cee6344281268b7bbb221f2c6",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
