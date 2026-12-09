@@ -259,6 +259,8 @@ def launch_attention(
 ):
     """Plan and launch C550 attention after common API input preparation."""
     if params.q_ptr.dtype == torch.float32:
+        if params.is_paged:
+            raise NotImplementedError("MetaX fp32 attention requires non-paged inputs")
         if params.total_q == 0:
             return None
         # The other families are tuned for low-precision/paged attention.
@@ -551,7 +553,7 @@ def flash_attn_varlen_func_w8a8_int8(
             if return_softmax_lse:
                 fill_tensor(lse, float("inf"))
         return (out, lse) if return_softmax_lse else out
-    from flaggems_vllm.runtime.backend._thead.fused.attention import (
+    from flaggems_vllm.runtime.backend._thead.ops.attention import (
         PACK_TILE,
         _flash_int8_merge_splits,
         _flash_int8_pack_kv,

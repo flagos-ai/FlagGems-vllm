@@ -347,6 +347,10 @@ def mha_varlan_fwd(
     CHECK_DEVICE(q), CHECK_DEVICE(k), CHECK_DEVICE(v)
     q_device = q.device
     q_dtype = q.dtype
+    # A bottom-right causal mask exposes all keys for a single query token.
+    if max_seqlen_q == 1 and alibi_slopes is None:
+        is_causal = False
+
     is_metax_fp32 = is_metax and q_dtype == torch.float32
     assert is_metax_fp32 or q_dtype in (
         torch.float16,
@@ -450,9 +454,6 @@ def mha_varlan_fwd(
     if seqused_k is not None:
         assert seqused_k.is_contiguous()
         assert seqused_k.size() == (batch_size,)
-
-    if max_seqlen_q == 1 and alibi_slopes is None:
-        is_causal = False
 
     if is_causal:
         window_size_right = 0

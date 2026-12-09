@@ -14,6 +14,7 @@
 
 # FP32 self-attention uses the existing block-64 profile after the short-context
 # region. Keep this policy next to the launch hyperparameters, not in the kernel.
+FP32_Q_TILE_BYTES = 32 * 1024
 FP32_ENCODER_MIN_CONTEXT = 128
 FP32_ENCODER_HEAD_SIZE = 64
 FP32_ENCODER_LONG_CONTEXT = 1024

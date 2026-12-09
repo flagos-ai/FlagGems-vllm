@@ -56,6 +56,11 @@ else:
     except Exception:
         pass
 
+# Prefix benchmark/consts.py uses when a baseline row exists but was recorded as
+# deliberately out of scope ("native skips RoPE for padded rows", ...). Such a
+# shape is not a missing baseline -- it must be skipped, not failed.
+_UNSUPPORTED_ROW_PREFIX = "baseline row is marked unsupported:"
+
 
 def import_vllm_benchmark_baseline(module_name):
     """Skip a benchmark when its vLLM baseline module is unavailable."""
@@ -91,6 +96,45 @@ def get_iter_count(fn):
     return max(1, int(Config.warm_up / latency)), max(
         1, int(Config.repetition / latency)
     )
+
+
+_DEVICE_PRIMED = False
+
+
+def _prime_device_once(args):
+    """Pay the one-off first-launch cost outside every timing window.
+
+    The first compute kernel launched in a process pays context / module
+    initialisation: 1.9-2.0 s on MUSA, a few hundred ms on CUDA.  In KERNEL
+    mode ``triton.testing.do_bench`` derives its repeat count from one timed
+    pass, so if the suite's *first* point is the one that pays this cost the
+    estimate is ~1000x too large and ``n_repeat`` collapses to 1 -- the value
+    reported as the median is then a single cold sample, and the point fails
+    the line for a reason that has nothing to do with the kernel.  Measured on
+    MTT S5000: est 382.6 ms -> n_repeat=1 -> 16.96 us vs 4.0 us steady state;
+    priming with a 4-element fill gives est 0.22 ms -> n_repeat=455 -> 4.0 us.
+    See mthreads/reports/20261202-firstpoint.md.
+
+    Priming is a one-off device warm-up, not a change to what is measured: the
+    same call is made in every process, before the first timed region, and its
+    cost is reported once so it stays visible.
+    """
+    global _DEVICE_PRIMED
+    if _DEVICE_PRIMED:
+        return
+    _DEVICE_PRIMED = True
+    device = None
+    for arg in args:
+        if torch.is_tensor(arg):
+            device = arg.device
+            break
+    if device is None:
+        return
+    start = time.perf_counter()
+    torch.empty(4, device=device).zero_()
+    torch_device_fn.synchronize()
+    cost_us = (time.perf_counter() - start) * 1e6
+    print(f"[prime] device first-launch paid before timing: {cost_us:.0f} us")
 
 
 def do_bench_cudagraph(
@@ -161,6 +205,169 @@ def do_bench_cudagraph(
     return latency
 
 
+_ascend_timing_source_reported = False
+
+
+def report_ascend_timing_source():
+    """Print which ``do_bench_npu`` the environment resolved, once per process.
+
+    The install is visible in the logs: ``per_call_rows_mul=True`` means the
+    build returns the per-call sum (triton 3.5.1, ``/opt/flagtree``), ``False``
+    means it returns the mean over kernel rows (flagtree 0.6.0, ``ft_dsa``).
+    """
+    global _ascend_timing_source_reported
+    if _ascend_timing_source_reported:
+        return
+    _ascend_timing_source_reported = True
+    import importlib.metadata as metadata
+
+    versions = {}
+    for package in ("flagtree", "flagtree_ascend", "triton", "torch-npu"):
+        try:
+            versions[package] = metadata.version(package)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        module = triton.backends.ascend.testing
+        # The row-count correction lives in the module-level collector, so the
+        # whole file has to be inspected - getsource(do_bench_npu) alone misses it.
+        with open(module.__file__, "r", encoding="utf-8") as fp:
+            source = fp.read()
+        print(
+            f"[timing] ascend do_bench_npu={module.__file__} "
+            f"per_call_rows_mul={'actual_rows // expected_rows' in source} "
+            f"versions={versions or {'triton': triton.__version__}}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[timing] ascend do_bench_npu introspection failed: {exc}")
+
+
+def do_bench_npu_per_call(fn, warmup=5, active=30):
+    """Ascend KERNEL latency: NPU device time of **one call** of ``fn``, in ms.
+
+    One call of ``fn`` is the unit the harness times, so the result must add up
+    every kernel that call launches.  The Ascend Triton builds disagree here:
+    ``triton.backends.ascend.testing.do_bench_npu`` returns the per-call *sum* of
+    the kernel rows on triton 3.5.1 (``/opt/flagtree``, which computes
+    ``mul = rows // expected_rows`` before dividing) and the *mean over kernel
+    rows* -- i.e. 1/N of the call for an N-launch function -- on flagtree 0.6.0
+    (``ft_dsa``, no ``mul``).  Measured on ``fused_mla_kv_concat`` (4 launches)
+    the two give 0.0485 ms vs 0.0121 ms for the same run command: a latency that
+    depends on which FlagTree is first on ``PYTHONPATH``.
+
+    Summing ``Duration(us)`` of every kernel row written by ``torch_npu``'s
+    profiler, divided by the number of calls, is that per-call device time
+    without depending on the installed ``do_bench_npu``.  Rationale,
+    measurements and the alternatives (per-call ``torch.npu.Event``,
+    wallclock) are in ``ascend/reports/20261130-timing.md``.
+    """
+    import shutil
+    import tempfile
+
+    import pandas as pd
+    import torch_npu
+
+    prof_dir = tempfile.mkdtemp(prefix="flaggems_ascend_bench_")
+    try:
+        for _ in range(warmup):
+            fn()
+        torch.npu.synchronize()
+        prof = torch_npu.profiler.profile(
+            activities=[torch_npu.profiler.ProfilerActivity.NPU],
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(prof_dir),
+            record_shapes=False,
+            profile_memory=False,
+            with_stack=False,
+            with_flops=False,
+            with_modules=False,
+            experimental_config=torch_npu.profiler._ExperimentalConfig(
+                aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
+                l2_cache=False,
+                data_simplification=False,
+            ),
+        )
+        with prof:
+            for _ in range(active):
+                fn()
+            torch.npu.synchronize()
+        details = None
+        for root, _, files in os.walk(prof_dir):
+            for name in files:
+                if name == "kernel_details.csv":
+                    details = os.path.join(root, name)
+                    break
+        if details is None:
+            raise RuntimeError("profiler produced no kernel_details.csv")
+        rows = pd.read_csv(details)
+        if "Type" in rows.columns:
+            # L2-clearing ReduceSum rows only appear with clear_l2_cache=True.
+            rows = rows[
+                ~rows["Type"]
+                .astype(str)
+                .str.contains(r"^ReduceSum$", case=False, na=False)
+            ]
+        duration = pd.to_numeric(rows["Duration(us)"], errors="coerce").fillna(0.0)
+        return float(duration.sum()) / active / 1e3
+    finally:
+        shutil.rmtree(prof_dir, ignore_errors=True)
+
+
+def _vendor_signature_mismatch(exc: BaseException) -> bool:
+    """True when the vendor entry point cannot even accept this case's arguments.
+
+    vLLM 0.24 ships ``fused_qk_rmsnorm_rope_gate`` without ``mrope_section`` /
+    ``norm_beta``, so the official MRoPE cases raise ``TypeError: got an
+    unexpected keyword argument``. That is a per-case limitation of the installed
+    vendor vLLM, not a failure of this operator: the case falls back to the NV
+    baseline while the vendor keeps serving the cases it does support.
+    """
+    text = str(exc)
+    return isinstance(exc, TypeError) and (
+        "unexpected keyword argument" in text or "positional argument" in text
+    )
+
+
+def _vendor_native_unavailable(exc: BaseException) -> bool:
+    """True when the vendor's own op simply cannot run on this backend.
+
+    Used for the *baseline* measurement only. The rule is source-based: if the
+    exception was raised inside the vendor vLLM package, that is an environment
+    limitation (missing ``_C``, unsupported fp8 dtype, a Triton/MLIR pass that
+    the vendor kernel trips on this backend) and we fall back to the NV
+    baseline. Anything raised from our own code is a real failure and is
+    re-raised.
+    """
+    if isinstance(exc, NotImplementedError):
+        return True
+    # ``torch.ops._C.fused_qk_norm_rope`` on a vendor build that shipped the
+    # Python wrapper but not the compiled kernel raises
+    # ``AttributeError: '_OpNamespace' '_C' object has no attribute ...``.
+    if isinstance(exc, AttributeError) and "_OpNamespace" in str(exc):
+        return True
+    text = str(exc)
+    for marker in (
+        "Failures have been detected while processing an MLIR pass pipeline",
+        "PassManager::run failed",
+        "not supported in this architecture",
+        "no kernel image is available",
+        "Could not run '",
+    ):
+        if marker in text:
+            return True
+    if type(exc).__name__ in {"CompilationError", "OutOfResources"}:
+        return True
+    # Last resort: the traceback runs through the vendor package. The baseline
+    # call enters ``/vllm/``; our own operators never do.
+    tb = exc.__traceback__
+    while tb is not None:
+        name = tb.tb_frame.f_code.co_filename
+        if "/vllm/" in name and "flaggems_vllm" not in name:
+            return True
+        tb = tb.tb_next
+    return False
+
+
 class Benchmark:
     device: str = device
     DEFAULT_METRICS = consts.DEFAULT_METRICS
@@ -185,6 +392,9 @@ class Benchmark:
         if is_backward and self.op_name.find("_backward") == -1:
             self.op_name += "_backward"
         self.torch_op = torch_op
+        # Cases the installed vendor vLLM cannot even be called with (see
+        # ``_vendor_signature_mismatch``); they fall back to the NV baseline.
+        self._vendor_skip_sigs: set[str] = set()
         self.gems_op = kwargs.get("gems_op", None)
         self.is_backward = is_backward
         self.is_inplace = is_inplace
@@ -375,7 +585,19 @@ class Benchmark:
         self.gems_op = gems_op
 
     def get_latency(self, op, *args, **kwargs):
+        _prime_device_once(args)
         fn = lambda: op(*args, **kwargs)
+        if not self.is_backward:
+            # One untimed call so that do_bench's *estimate* pass is not the
+            # first time this kernel or the vendor-native baseline runs.  The
+            # estimate sets n_repeat; when it is poisoned by a first-launch
+            # cost the reported median comes from a handful of samples (MTT:
+            # n_repeat 1; MetaX r1: baseline 36.1 us vs 8.4 us warm).
+            try:
+                fn()
+                torch_device_fn.synchronize()
+            except Exception:  # noqa: BLE001 - measurement must not fail here
+                pass
         if self.is_backward:
             out = fn()
             dout = torch.randn_like(out)
@@ -397,13 +619,29 @@ class Benchmark:
             latency = (end - start) / n_rep * 1000
         elif Config.mode == consts.BenchMode.KERNEL:
             if vendor_name == "ascend":
-                do_bench = triton.backends.ascend.testing.do_bench_npu
-                latency = do_bench(
-                    fn,
-                    # do_bench_npu requires iterations, rather than duration
-                    # warmup=Config.warm_up,
-                    # active=Config.repetition,
-                )
+                # Per-call device time.  do_bench_npu's return value depends on
+                # which FlagTree is installed (per-call sum of kernel rows vs
+                # mean over them), so measure it here; see
+                # ascend/reports/20261130-timing.md.  FLAGGEMS_ASCEND_TIMING=
+                # legacy reproduces the old, install-dependent number for A/B
+                # comparisons.
+                report_ascend_timing_source()
+                if os.getenv("FLAGGEMS_ASCEND_TIMING", "per_call").lower() == "legacy":
+                    latency = triton.backends.ascend.testing.do_bench_npu(fn)
+                else:
+                    try:
+                        latency = do_bench_npu_per_call(
+                            fn,
+                            # do_bench_npu's defaults: 5 warmup + 30 active calls
+                            warmup=5,
+                            active=30,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        print(
+                            f"[WARNING] ascend per-call timer failed ({exc}); "
+                            "falling back to do_bench_npu"
+                        )
+                        latency = triton.backends.ascend.testing.do_bench_npu(fn)
             else:
                 do_bench = triton.testing.do_bench
                 latency = do_bench(
@@ -494,6 +732,14 @@ class Benchmark:
             ]
         return args, kwargs
 
+    def get_baseline_scaling_factor(self, record, dtype):
+        return lookup_scaling_factor(
+            Config.base_data,
+            vendor_name,
+            record.get("bottle_neck_unit"),
+            self.scaling_dtype or dtype,
+        )
+
     def run(self):
         if Config.query:
             self.init_default_config()
@@ -534,13 +780,46 @@ class Benchmark:
                 try:
                     args, kwargs = self.unpack_to_args_kwargs(input)
                     metric.shape_detail = self.record_shapes(*args, **kwargs)
+                    _sig = repr(metric.shape_detail)
                     if (
                         "latency_base" in self.to_bench_metrics
                         and self.torch_op is not None
+                        and _sig not in self._vendor_skip_sigs
                     ):
-                        metric.latency_base = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
+                        try:
+                            metric.latency_base = self.get_latency(
+                                self.torch_op, *args, **kwargs
+                            )
+                        except Exception as exc:
+                            # The vendor wrapper can be importable and still be
+                            # unusable on this backend: vLLM without ``_C``
+                            # (NotImplementedError), a Triton kernel that asks
+                            # for ``tl.float8e4nv`` on a backend that only has
+                            # ``fp8e4b15``/``fp8e5`` (CompilationError), or the
+                            # vendor's own cute-dsl helpers asserting. All of
+                            # those mean "the vendor vLLM cannot run this
+                            # interface HERE", which is exactly the case the user
+                            # rule sends back to the NV baseline -- not a
+                            # benchmark failure.
+                            if _vendor_signature_mismatch(exc):
+                                print(
+                                    "WARNING: vendor-native baseline for "
+                                    f"{self.op_name} (dtype={dtype}) does not "
+                                    "accept this case's arguments "
+                                    f"({type(exc).__name__}: {exc}); using the "
+                                    "NV baseline for this case"
+                                )
+                                self._vendor_skip_sigs.add(_sig)
+                                metric.latency_base = None
+                            elif _vendor_native_unavailable(exc):
+                                print(
+                                    "WARNING: vendor-native baseline for "
+                                    f"{self.op_name} (dtype={dtype}) cannot run "
+                                    f"on this backend: {type(exc).__name__}: {exc}"
+                                )
+                                self.torch_op = None
+                            else:
+                                raise
                     if "latency" in self.to_bench_metrics:
                         if self.gems_op:
                             metric.latency = self.get_latency(
@@ -556,7 +835,42 @@ class Benchmark:
                         and metric.latency
                     ):
                         metric.speedup = metric.latency_base / metric.latency
-                    if Config.base_data is not None and metric.latency:
+                    # Baseline priority (user rule, 2026-11-24): when the
+                    # vendor's own vLLM ships this interface, the on-machine
+                    # vendor measurement IS the baseline -- no scaling factor,
+                    # no NV row. Only when the vendor vLLM lacks the interface
+                    # (or we are the reference chip ourselves) do we fall back
+                    # to the collected NV baseline and its scaling factor.
+                    # ``torch_op is None`` means "no vendor-native op here",
+                    # which includes the NotImplementedError degrade above.
+                    # FGV_BASELINE_SOURCE=nvidia forces the H100 ruler even on a
+                    # vendor card: the vendor kernel may be runnable, but the number
+                    # we want is the one measured against the H100 baseline / factor.
+                    _force_nv_ruler = os.environ.get(
+                        "FGV_BASELINE_SOURCE", ""
+                    ).strip().lower() in ("nvidia", "nv", "h100")
+                    _vendor_baseline = (
+                        not _force_nv_ruler
+                        and metric.latency_base is not None
+                        and metric.latency
+                        and vendor_name != "nvidia"
+                    )
+                    if _vendor_baseline:
+                        speedup = metric.latency_base / metric.latency
+                        metric.compared_speedup = speedup
+                        print(
+                            f"[vs Base] {self.op_name} "
+                            f"shape={metric.shape_detail} "
+                            f"base={metric.latency_base:.6f}ms "
+                            f"gems={metric.latency:.6f}ms "
+                            f"factor=1.0 vs_base={speedup:.3f} "
+                            f"source=vendor-native"
+                        )
+                    if (
+                        not _vendor_baseline
+                        and Config.base_data is not None
+                        and metric.latency
+                    ):
                         base_rec, miss_reason = lookup_base_record_ex(
                             Config.base_data,
                             self.op_name,
@@ -575,19 +889,15 @@ class Benchmark:
                             # away the hardware peak gap; missing factor -> raw
                             # ratio.
                             speedup = base_ms / metric.latency
-                            factor = lookup_scaling_factor(
-                                Config.base_data,
-                                vendor_name,
-                                base_rec.get("bottle_neck_unit"),
-                                self.scaling_dtype or dtype,
-                            )
+                            factor = self.get_baseline_scaling_factor(base_rec, dtype)
                             if factor:
                                 speedup /= factor
                             metric.compared_speedup = speedup
                             print(
                                 f"[vs Base] {self.op_name} shape={metric.shape_detail} "
                                 f"base={base_ms:.6f}ms gems={metric.latency:.6f}ms "
-                                f"factor={factor} vs_base={speedup:.3f}"
+                                f"factor={factor} vs_base={speedup:.3f} "
+                                f"source=nv-baseline"
                             )
                         else:
                             # No baseline match: record and print the precise
@@ -595,6 +905,19 @@ class Benchmark:
                             # aggregated later.
                             metric.base_miss_reason = miss_reason
                             print(f"[vs Base][未匹配] {miss_reason}")
+                            # A baseline row explicitly marked unsupported is not
+                            # a missing baseline: the shape was measured on the
+                            # reference chip and deliberately excluded from
+                            # like-for-like comparison (e.g. the NV native skips
+                            # RoPE for padded rows, so it is not the same
+                            # operator). Skip scoring this shape instead of
+                            # failing the whole benchmark file -- same policy as
+                            # tools/run_tests.py, which reports such rows as
+                            # 'unsupported'.
+                            if miss_reason.startswith(_UNSUPPORTED_ROW_PREFIX):
+                                print(f"[vs Base][SKIP] {miss_reason}")
+                                metric.unsupported_reason = miss_reason
+                                continue
                             # Method A hard error: when there is no on-machine
                             # reference (torch_op is None, i.e. the vendor has no
                             # native implementation) AND the NV baseline has no

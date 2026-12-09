@@ -14,16 +14,20 @@
 
 import inspect
 import random
+import sys
 from itertools import product
 
 import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.marlin_gemm import UINT4B8_ID, _marlin_gemm, marlin_gemm
+from flaggems_vllm.ops.marlin_gemm import UINT4B8_ID
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
+
+marlin_gemm = flaggems_vllm.marlin_gemm
+_marlin_gemm = sys.modules[marlin_gemm.__module__]._marlin_gemm
 
 GROUP_SIZE = 128
 
@@ -222,6 +226,13 @@ def test_marlin_gemm_odd_group_count_with_bias_and_out(shape, dtype, atol):
     utils.gems_assert_close(out, ref, dtype, atol=atol)
 
 
+def _marlin_quantize_compat(helpers, w, quant_type, group_size):
+    params = inspect.signature(helpers.marlin_quantize).parameters
+    if "act_order" in params:
+        return helpers.marlin_quantize(w, quant_type, group_size, False)
+    return helpers.marlin_quantize(w, quant_type, group_size)
+
+
 @pytest.fixture
 def vllm_marlin_helpers():
     pytest.importorskip("vllm")
@@ -234,7 +245,7 @@ def vllm_marlin_helpers():
 
     native_op = native()
     if native_op is None or not hasattr(torch.ops._C, "marlin_gemm"):
-        pytest.skip("vLLM CUDA Marlin extension is unavailable")
+        native_op = None
     return native_op, marlin_utils, marlin_utils_test
 
 
@@ -325,12 +336,14 @@ def test_marlin_gemm_vllm_int4(
     # vLLM 0.32 presents activations in weight order to the GEMM.
     native_a = a[:, perm.long()].contiguous() if act_order else a
     native_kwargs = dict(kwargs, a=native_a)
-    expected = native(c=None, **native_kwargs)
     # A native caller passes the same kwargs, with no layout switch.
     actual = flaggems_vllm.marlin_gemm(c=out, **native_kwargs)
     assert actual is out
     dense_ref = a @ w_ref + bias
-    comparisons = [(actual, dense_ref), (actual, expected)]
+    comparisons = [(actual, dense_ref)]
+    if native is not None:
+        expected = native(c=None, **native_kwargs)
+        comparisons.append((actual, expected))
     if act_order:
         internal = _marlin_gemm(
             c=None,
@@ -395,23 +408,29 @@ def test_marlin_gemm_vllm_positional_api(vllm_marlin_helpers):
     from vllm.scalar_type import scalar_types
 
     native, marlin_utils, fixtures = vllm_marlin_helpers
-    actual_params = inspect.signature(marlin_gemm).parameters.values()
-    native_params = inspect.signature(native).parameters.values()
-    assert [(p.name, p.kind, p.default) for p in actual_params] == [
-        (p.name, p.kind, p.default) for p in native_params
-    ]
+    if native is not None:
+        actual_params = inspect.signature(marlin_gemm).parameters.values()
+        native_params = inspect.signature(native).parameters.values()
+        assert [(p.name, p.kind, p.default) for p in actual_params] == [
+            (p.name, p.kind, p.default) for p in native_params
+        ]
 
     k = n = 128
     a = torch.randn((1, k), dtype=torch.float16, device="cuda")
     w = torch.randn((k, n), dtype=a.dtype, device=a.device)
     quant_type = scalar_types.uint4b8
-    _, weights, scales = fixtures.marlin_quantize(w, quant_type, -1)
-    zeros = marlin_utils.marlin_make_empty(a.device)
+    w_ref, weights, scales, *_ = _marlin_quantize_compat(fixtures, w, quant_type, -1)
+    make_empty = getattr(marlin_utils, "marlin_make_empty", None) or getattr(
+        marlin_utils, "marlin_make_empty_g_idx"
+    )
+    zeros = make_empty(a.device)
     workspace = marlin_utils.marlin_make_workspace_new(a.device)
     args = (weights, None, scales, None, None, zeros, workspace, quant_type)
     options = (False, True, False)
-    expected = native(a, None, *args, 1, n, k, *options)
     actual = flaggems_vllm.marlin_gemm(a, None, *args, 1, n, k, *options)
+    expected = (
+        native(a, None, *args, 1, n, k, *options) if native is not None else a @ w_ref
+    )
     torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.005)
 
     empty = a[:0]

@@ -1443,6 +1443,13 @@ def flash_attn_varlen_func(
     will only attend to keys between
     [i + seqlen_k - seqlen_q - window_size[0], i + seqlen_k - seqlen_q + window_size[1]] inclusive.
 
+    MetaX FP32 supports forward-only FA2 with packed, non-paged Q/K/V and
+    head dimensions 16, 32, 64, 128 or 256. Full bidirectional attention,
+    MQA/GQA and optional softmax LSE are supported. With max_seqlen_q == 1
+    and no ALiBi, causal=True is equivalent to full attention. Other causal
+    masks, local windows, ALiBi, softcap, dropout, split-KV, seqused_k and
+    FA3/context-parallel extensions are unsupported for MetaX FP32.
+
     Arguments:
         q: (total_q, nheads, headdim), where total_q = total number of query tokens in the batch.
         k: (total_k, nheads_k, headdim), where total_k = total number of key tokens in the batch.
@@ -1516,7 +1523,7 @@ def flash_attn_varlen_func(
         "metax",
     ):
         if runtime.device.vendor_name == "hygon":
-            from flaggems_vllm.runtime.backend._hygon.fused import (
+            from flaggems_vllm.runtime.backend._hygon.ops import (
                 attention as hygon_attention,
             )
 
@@ -1528,7 +1535,7 @@ def flash_attn_varlen_func(
 
             specialized_attention = flash_attn_varlen_func_w8a8_int8
         else:
-            from flaggems_vllm.runtime.backend._thead.fused import (
+            from flaggems_vllm.runtime.backend._thead.ops import (
                 attention as thead_attention,
             )
 

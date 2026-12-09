@@ -30,6 +30,7 @@ from flaggems_vllm.ops.flash_kernel import (
 )
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._metax.heuristics_config_utils import (
+    FP32_Q_TILE_BYTES,
     select_fp32_varlen_config,
 )
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.common import (
@@ -600,7 +601,9 @@ def launch_direct(
     if params.q_ptr.dtype == torch.float32 and head_size >= 128:
         # Half-precision tiles can require 80--152 KiB with FP32 D128/D256.
         # Bound the Q tile to 32 KiB and the KV tile to fit C550's 64 KiB limit.
-        cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 8192 // head_size)
+        cfg_params["BLOCK_M"] = min(
+            cfg_params["BLOCK_M"], FP32_Q_TILE_BYTES // (4 * head_size)
+        )
         cfg_params["BLOCK_N"] = min(cfg_params["BLOCK_N"], 16)
 
     logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)

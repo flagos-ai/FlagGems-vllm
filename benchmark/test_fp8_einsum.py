@@ -13,11 +13,13 @@
 # limitations under the License.
 
 import math
+from functools import partial
 
 import pytest
 import torch
 
 import flaggems_vllm
+from tests.test_fp8_einsum import vllm_fp8_einsum_reference
 
 from . import base
 
@@ -33,15 +35,6 @@ def is_cuda_available():
 
 
 CUDA_AVAILABLE = is_cuda_available()
-
-
-try:
-    from vllm.utils.deep_gemm import fp8_einsum as vllm_fp8_einsum
-    from vllm.utils.deep_gemm import is_deep_gemm_supported
-
-    HAS_VLLM = is_deep_gemm_supported()
-except ImportError:
-    HAS_VLLM = False
 
 
 def _ceil_to_ue8m0(x: torch.Tensor) -> torch.Tensor:
@@ -143,7 +136,7 @@ class FP8EinsumBenchmark(base.Benchmark):
             inputs = _make_fp8_einsum_inputs(b, h, r, d, DEFAULT_BLOCK_SHAPE, device)
             out = torch.empty((b, h, d), device=device, dtype=torch.bfloat16)
             # Compile and tune outside graph capture and latency measurements.
-            _vllm_fp8_einsum_wrapper(*inputs, out)
+            self.torch_op(*inputs, out)
             _gems_fp8_einsum_wrapper(*inputs, out)
             torch.cuda.synchronize()
             yield (*inputs, out)
@@ -155,9 +148,9 @@ class FP8EinsumBenchmark(base.Benchmark):
         return 2.0 * b * h * r * d
 
 
-def _vllm_fp8_einsum_wrapper(x_data, x_scale, y_data, y_scale, out):
+def _vllm_fp8_einsum_wrapper(reference, x_data, x_scale, y_data, y_scale, out):
     """vLLM's Hopper FP8 einsum entry point, backed by DeepGEMM."""
-    vllm_fp8_einsum(
+    reference(
         "bhr,hdr->bhd",
         (x_data, x_scale),
         (y_data, y_scale),
@@ -181,13 +174,13 @@ def _gems_fp8_einsum_wrapper(x_data, x_scale, y_data, y_scale, out):
 
 @pytest.mark.fp8_einsum
 @pytest.mark.skipif(
-    not (HAS_VLLM and CUDA_AVAILABLE),
+    not CUDA_AVAILABLE,
     reason="requires NVIDIA Hopper and vLLM with DeepGEMM support",
 )
 def test_perf_fp8_einsum_gems_vs_vllm():
     bench = FP8EinsumBenchmark(
         op_name="fp8_einsum",
-        torch_op=_vllm_fp8_einsum_wrapper,
+        torch_op=partial(_vllm_fp8_einsum_wrapper, vllm_fp8_einsum_reference()),
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fp8_einsum_wrapper)
