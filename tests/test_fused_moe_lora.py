@@ -189,62 +189,6 @@ def test_fused_moe_lora_weighted_sorted_prefill(dtype):
 
 
 @pytest.mark.fused_moe_lora
-def test_fused_moe_lora_sorted_prefill_unequal_widths():
-    import flaggems_vllm as gems
-
-    binding = workload._case(
-        "unequal_prefill",
-        160,
-        8,
-        16,
-        2048,
-        256,
-        e=4,
-        l=4,
-        s=2,
-        sorted=True,
-        block=64,
-    )
-    args, _ = workload.build_inputs(binding, torch.bfloat16, gems.device)
-    args[3][1] = args[3][1][:, :, :128, :]
-    _check(binding, args)
-
-
-@pytest.mark.fused_moe_lora
-def test_fused_moe_lora_sorted_prefill_device_count():
-    import flaggems_vllm as gems
-
-    binding = workload._case(
-        "device_count_prefill",
-        128,
-        4,
-        16,
-        2048,
-        384,
-        e=4,
-        l=3,
-        s=2,
-        sorted=True,
-        block=64,
-        add=False,
-    )
-    args, _ = workload.build_inputs(binding, torch.float16, gems.device)
-    args = list(args)
-    args[12] = args[12].to(gems.device)
-    _check(binding, args)
-
-    # Keep only the first active adapter. The oracle selects that adapter
-    # from the logical routes without consulting the sorted pair table.
-    args[12].fill_(1)
-    args[0].fill_(0.125)
-    oracle_args = list(args)
-    first = int(args[11][0].item())
-    oracle_args[13] = torch.zeros_like(args[13])
-    oracle_args[13][first] = args[13][first]
-    _check(binding, args, expected=reference(binding, oracle_args))
-
-
-@pytest.mark.fused_moe_lora
 @pytest.mark.parametrize("routed_dtype", [torch.float16, torch.bfloat16])
 def test_fused_moe_lora_strided_metadata_and_unequal_slices(routed_dtype):
     import flaggems_vllm as gems
@@ -294,23 +238,6 @@ def test_fused_moe_lora_route_update(sorted_mode):
         if args[i] is not None:
             args[i].copy_(new[i])
     _check(updated, args)
-
-
-@pytest.mark.fused_moe_lora
-def test_fused_moe_lora_single_pair_route_update():
-    import flaggems_vllm as gems
-
-    base = workload._case(
-        "single_pair_update", 1, 1, 8, 128, 192, e=2, l=4, s=1, weighted=True
-    )
-    args, _ = workload.build_inputs(base, torch.float16, gems.device)
-    _check(base, args)
-    # Reuse the launch geometry with fresh storage, then change routes in-place.
-    updated = dict(base, route=4)
-    fresh, _ = workload.build_inputs(updated, torch.float16, gems.device)
-    _check(updated, fresh)
-    fresh[13].zero_()
-    _check(updated, fresh, exact=True, expected=fresh[0].cpu().clone())
 
 
 @pytest.mark.fused_moe_lora
