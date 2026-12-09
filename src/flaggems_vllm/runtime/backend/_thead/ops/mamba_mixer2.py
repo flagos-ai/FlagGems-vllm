@@ -9,20 +9,20 @@ Scheduling here is local to PPU; no other backend implementation is imported.
 The shared entry retains argument validation, rounding and unsupported checks.
 """
 
-from functools import lru_cache
-
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.mamba_mixer2 import (
+    _capture_entry,
+)
 from flaggems_vllm.ops.mamba_mixer2 import _conv as _shared_conv
 from flaggems_vllm.ops.mamba_mixer2 import _decode as _shared_decode
 from flaggems_vllm.ops.mamba_mixer2 import _decode_scan as _shared_spec_scan
 from flaggems_vllm.ops.mamba_mixer2 import (
     _modern_preflight,
     _preflight,
-    _profile_warmup,
     _replay_decode,
     _round_fp16,
     _rounding_options,
@@ -1278,82 +1278,9 @@ def mamba_mixer2_forward(
         )
 
 
-@lru_cache(None)
-def _capture_entry():
-    from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-
-    return eager_break_during_capture(_mamba_mixer2)
-
-
 def mamba_mixer2(projected_states, output, layer_name):
-    """vLLM 0.32 entry, including breakable CUDA graph capture semantics."""
-    return _capture_entry()(projected_states, output, layer_name)
-
-
-def _mamba_mixer2(projected_states, output, layer_name):
-    """vLLM custom-op compatible entry; reads context, writes output and caches.
-
-    This function does not register/replace torch.ops.vllm. The caller/plugin
-    explicitly selects the exported entry.
-    """
-    from vllm.forward_context import get_forward_context
-    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-    from vllm.utils.torch_utils import _resolve_layer_name
-
-    name = _resolve_layer_name(layer_name)
-    context = get_forward_context()
-    layer = context.no_compile_layers[name]
-    meta = (
-        context.attn_metadata.get(name) if context.attn_metadata is not None else None
-    )
-    if meta is None:
-        _profile_warmup(layer, projected_states)
-        return
-    config = getattr(layer, "mamba_config", None)
-    rounding = (
-        dict(
-            backend=getattr(config.backend, "value", config.backend),
-            enable_stochastic_rounding=config.enable_stochastic_rounding,
-            stochastic_rounding_philox_rounds=config.stochastic_rounding_philox_rounds,
-        )
-        if config is not None
-        else None
-    )
-    replay = None
-    if getattr(layer, "use_replayssm", False):
-        replay = dict(
-            backend=getattr(config.backend, "value", config.backend),
-            window=layer.replayssm_buffer_len,
-            x_cache=layer.kv_cache[2],
-            dt_cache=layer.kv_cache[3],
-            B_cache=layer.kv_cache[4],
-            ring_start=getattr(layer, "_replayssm_ring_start", None),
-            prev_num_accepted=getattr(layer, "_replayssm_prev_num_accepted", None),
-            prev_query_len=getattr(layer, "_replayssm_prev_query_len", None),
-            commits_trackers=getattr(layer, "_commits_replayssm_trackers", True),
-            updates_trackers=getattr(layer, "_updates_replayssm_trackers", True),
-            num_spec=layer.num_spec,
-        )
-    conv = layer.kv_cache[0]
-    if not is_conv_state_dim_first():
-        conv = conv.transpose(-1, -2)
-    return mamba_mixer2_forward(
-        projected_states,
-        output,
-        conv_weight=layer.conv_weights,
-        conv_bias=layer.conv1d.bias,
-        A=layer.A,
-        D=layer.D,
-        dt_bias=layer.dt_bias,
-        conv_state=conv,
-        ssm_state=layer.kv_cache[1],
-        metadata=meta,
-        activation=layer.activation,
-        cache_mode=layer.cache_config.mamba_cache_mode,
-        num_spec=layer.num_spec,
-        mamba_block_size=getattr(layer.cache_config, "mamba_block_size", None),
-        replay=replay,
-        rounding=rounding,
+    return _capture_entry()(
+        projected_states, output, layer_name, forward=mamba_mixer2_forward
     )
 
 
