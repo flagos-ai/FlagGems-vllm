@@ -92,6 +92,23 @@ fused_recurrent_kda_fwd:
     - [kimik3_tp4_mtp2_bs16_actstate]
   shape_desc: "case"
 
+fused_recurrent_kda_packed_decode:
+  shapes:
+    - [kimik3_tp8_decode1_fp32state]
+    - [kimik3_tp8_decode8_fp32state]
+    - [kimik3_tp8_decode32_fp32state]
+    - [kimik3_tp8_decode128_fp32state]
+    - [kimik3_tp4_decode1_fp32state]
+    - [kimik3_tp4_decode16_fp32state]
+    - [kimik3_tp4_decode64_fp32state]
+    - [kimik3_tp2_decode32_fp32state]
+    - [kimik3_tp1_decode16_fp32state]
+    - [kimilinear_48b_tp4_decode32_fp32state]
+    - [kimilinear_48b_tp1_decode32_fp32state]
+    - [kimik3_tp4_postconv_strided_beta_decode32_fp32state]
+    - [kimik3_tp4_decode64_actstate]
+  shape_desc: "case"
+
 fused_recurrent_gated_delta_rule_packed_decode:
   shapes:
     - [1, 8, 16, 128, 128]
@@ -955,6 +972,19 @@ cast_sigmoid:
     - [4096, 4096]    # large 2D (16M)
   shape_desc: "small: [1], [1,256]; medium: [128,256], [4096,256]; large: [1048576], [4096,4096]"
 
+hc_expand:
+  shapes:
+    - [8192, 5120, 4]
+    - [1, 5120, 4]
+    - [16, 5120, 4]
+    - [256, 5120, 4]
+    - [1024, 5120, 4]
+    - [4096, 5120, 4]
+    - [16384, 5120, 4]
+    - [32768, 5120, 4]
+    - [1025, 5120, 4]
+    - [8193, 5120, 4]
+  shape_desc: "num_tokens, hidden_size, hc_mult"
 deep_gemm_fp8_o_proj:
   shapes:
     - [1, 8, 4096, 1024]
@@ -1114,6 +1144,18 @@ fused_qk_norm_rope:
     - [4, 3072]
     - [4, 3072]
   shape_desc: "tokens, packed_qkv_width = (num_heads_q + 2*num_heads_k) * head_dim"
+fused_q_cutedsl:
+  # tokens, num_q_heads, num_idx_heads, idx_rope_dim, has_indexer, quantize_mqa, index_rope_interleave
+  shapes:
+    - [1, 16, 16, 128, 1, 1, 1]
+    - [64, 16, 16, 128, 1, 1, 1]
+    - [512, 16, 16, 128, 1, 1, 1]
+    - [1024, 16, 16, 128, 1, 1, 1]
+    - [512, 32, 32, 128, 1, 1, 0]
+    - [512, 16, 16, 64, 1, 1, 1]
+    - [512, 16, 0, 128, 0, 1, 1]
+    - [512, 16, 16, 128, 1, 0, 1]
+  shape_desc: "tokens, num_q_heads, num_idx_heads, idx_rope_dim, has_indexer, quantize_mqa, index_rope_interleave"
 fused_mla_kv_concat:
   # vLLM tests/kernels/core/test_rotary_embedding_mla_cache_fused.py: seq_len 11/42,
   # rope_dim 64/128, block_size 16/64/256, cache auto/fp8, heads 128, num_blocks 64.
@@ -1129,3 +1171,46 @@ fused_mla_kv_concat:
     - [42, 128, 64, 0, 0]
     - [42, 128, 64, 1, 0]
   shape_desc: "tokens, num_q_heads, num_blocks, is_neox, kv_cache_is_fp8"
+
+run_kda_projection_overlap:
+  shapes: [[1], [2], [3], [8], [14], [15], [32], [128]]
+  shape_desc: "TP8 local decode token count (BF16, hidden size 7168)"
+
+hc_combine_norm:
+  shapes:
+    - [2, 4, 2560, 1]
+    - [1, 4, 2048, 1]
+    - [32, 4, 2048, 1]
+    - [512, 4, 2048, 1]
+    - [1, 4, 2560, 1]
+    - [32, 4, 2560, 1]
+    - [512, 4, 2560, 1]
+    - [1, 4, 2560, 0]
+    - [17, 4, 2560, 0]
+    - [2048, 4, 2560, 0]
+  shape_desc: "N, HC, H, has_logits; vLLM 0.32 upstream + synthetic coverage (BF16)"
+
+hc_gate_mix:
+  shapes:
+    - [2, 4, 2560]
+    - [1, 4, 2048]
+    - [32, 4, 2048]
+    - [512, 4, 2048]
+    - [1, 4, 2560]
+    - [32, 4, 2560]
+    - [512, 4, 2560]
+  shape_desc: "N, HC, H; upstream + synthetic decode/prefill (BF16)"
+
+hc_silu:
+  shapes:
+    - [1, 4, 320]
+    - [17, 4, 320]
+    - [32, 4, 320]
+    - [512, 4, 320]
+    - [1, 4, 2048]
+    - [32, 4, 2048]
+    - [512, 4, 2048]
+    - [1, 4, 2560]
+    - [32, 4, 2560]
+    - [512, 4, 2560]
+  shape_desc: "N, HC, DIM; vLLM 0.32 fused-reference + synthetic coverage (BF16)"

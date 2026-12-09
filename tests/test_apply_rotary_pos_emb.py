@@ -217,11 +217,11 @@ def test_apply_rotary_pos_emb_inplace_matches_out_of_place(
 def test_apply_rotary_pos_emb_inplace_matches_reference(rotary_interleaved, dtype):
     q, k, cos, sin, position_ids = _rope_inputs(257, 6, 2, 96, dtype)
     q_ref, k_ref = _torch_apply_rotary_pos_emb(
-        q.unsqueeze(0),
-        k.unsqueeze(0),
-        cos,
-        sin,
-        position_ids=position_ids.unsqueeze(0),
+        q=utils.to_reference(q).unsqueeze(0),
+        k=utils.to_reference(k).unsqueeze(0),
+        cos=utils.to_reference(cos),
+        sin=utils.to_reference(sin),
+        position_ids=utils.to_reference(position_ids).unsqueeze(0),
         rotary_interleaved=rotary_interleaved,
     )
     q_out, k_out = q.clone(), k.clone()

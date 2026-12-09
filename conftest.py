@@ -57,6 +57,7 @@ def pytest_ignore_collect(collection_path, config):
             "moe_unpermute",
             "mamba_mixer2",
             "quantize_and_insert_k_cache",
+            "run_kda_projection_overlap",
         ):
             if _requires_operator(marker, operator) or _requires_operator(
                 config.option.keyword, operator, keyword=True
