@@ -1297,3 +1297,23 @@ hygon_fused_moe_qwen_large:
       GROUP_SIZE_M: 1
     num_warps: 8
     num_stages: 2
+
+# Qwen3.6-35B-A3B INT8 W8A8 prefill tiling measured on gfx936
+# (fused-SiLU GEMM1 off, M >= 4096).
+hygon_fused_moe_qwen_int8_large_i512:
+  - META:
+      BLOCK_SIZE_M: 128
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 128
+      GROUP_SIZE_M: 1
+    num_warps: 4
+    num_stages: 2
+
+hygon_fused_moe_qwen_int8_large_i128:
+  - META:
+      BLOCK_SIZE_M: 128
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 128
+      GROUP_SIZE_M: 2
+    num_warps: 8
+    num_stages: 2
