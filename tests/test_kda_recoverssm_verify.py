@@ -435,9 +435,12 @@ def test_request_exceeds_window(monkeypatch, by_block):
         torch, "_assert_async", lambda valid, msg: assert_async(valid.cpu(), msg)
     )
     inputs = _overlong_window_inputs(by_block)
-    with pytest.raises(RuntimeError, match="spec_query_len"):
-        gems.kda_recoverssm_verify(**inputs)
-        torch_device_fn.synchronize()
+    # Exercise both the reporting program's request and a later request.
+    for split in (6, 2):
+        inputs["query_start_loc"][1] = split
+        with pytest.raises(RuntimeError, match="spec_query_len"):
+            gems.kda_recoverssm_verify(**inputs)
+            torch_device_fn.synchronize()
     if gems.vendor_name == "ascend":
         # The ops export uses the generic launcher even on Ascend.
         with pytest.raises(RuntimeError, match="spec_query_len"):

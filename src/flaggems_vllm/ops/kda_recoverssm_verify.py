@@ -21,6 +21,8 @@ from flaggems_vllm.utils import libentry, libtuner
 
 # Some vendor backends do not implement Triton device assertions reliably.
 _DEVICE_WINDOW_ASSERT = runtime.device.vendor_name in ("nvidia", "mthreads")
+_DEFERRED_WINDOW_ASSERT = runtime.device.vendor_name == "hygon"
+_CHECK_WINDOWS_IN_KERNEL = _DEVICE_WINDOW_ASSERT or _DEFERRED_WINDOW_ASSERT
 
 
 @triton.jit
@@ -28,6 +30,16 @@ def _window_fits(begin, end, total_tokens, window):
     return (
         (begin >= 0) & (end <= total_tokens) & (end >= begin) & (end - begin <= window)
     )
+
+
+@triton.jit
+def _all_windows_fit(starts, batch, stride, total_tokens, window):
+    valid = tl.full((), 1, tl.int32)
+    for row in range(batch):
+        begin = tl.load(starts + row * stride).to(tl.int64)
+        end = tl.load(starts + (row + 1) * stride).to(tl.int64)
+        valid &= _window_fits(begin, end, total_tokens, window).to(tl.int32)
+    return valid
 
 
 @triton.jit
@@ -339,6 +351,7 @@ def _kda_recoverssm_verify_kernel(
     RECORDS_BY_BLOCK: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
     WORKLOAD_BUCKET: tl.constexpr,
+    window_valid_ptr=None,
 ):
     pid_v = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -350,10 +363,23 @@ def _kda_recoverssm_verify_kernel(
     )
     if CHECK_WINDOWS:
         valid = _window_fits(bos, eos, total_tokens, SPEC_QUERY_LEN)
+        if window_valid_ptr is not None:
+            # One program reports the batch status before any per-request early return.
+            if pid_v == 0 and pid_b == 0 and pid_h == 0:
+                batch_valid = _all_windows_fit(
+                    query_start_loc_ptr,
+                    tl.num_programs(1),
+                    stride_query_start_loc,
+                    total_tokens,
+                    SPEC_QUERY_LEN,
+                )
+                tl.store(window_valid_ptr, batch_valid)
         if not valid:
-            tl.device_assert(
-                valid, "KDA RecoverSSM request exceeds spec_query_len or token bounds"
-            )
+            if window_valid_ptr is None:
+                tl.device_assert(
+                    valid,
+                    "KDA RecoverSSM request exceeds spec_query_len or token bounds",
+                )
             return
     query_len = eos - bos
     state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
@@ -427,12 +453,23 @@ def _launch(kernel_args, batch, num_heads, device, **meta):
         # Emit the window assertion even with TRITON_DEBUG unset. Enabling
         # unrelated overflow instrumentation here would tax every pointer offset.
         meta.update(debug=True, sanitize_overflow=False)
+    window_valid = (
+        torch.empty((), device=device, dtype=torch.int32)
+        if _DEFERRED_WINDOW_ASSERT
+        else None
+    )
     _kda_recoverssm_verify_kernel[grid](
         *kernel_args,
         kernel_args[0].size(1),
-        CHECK_WINDOWS=_DEVICE_WINDOW_ASSERT,
+        CHECK_WINDOWS=_CHECK_WINDOWS_IN_KERNEL,
+        window_valid_ptr=window_valid,
         **meta,
     )
+    if window_valid is not None:
+        torch._assert_async(
+            window_valid,
+            "KDA RecoverSSM request exceeds spec_query_len or token bounds",
+        )
 
 
 @triton.jit
@@ -714,4 +751,6 @@ def _verify(
     return out
 
 
-kda_recoverssm_verify = _make_kda_verify(_launch, checks_windows=_DEVICE_WINDOW_ASSERT)
+kda_recoverssm_verify = _make_kda_verify(
+    _launch, checks_windows=_CHECK_WINDOWS_IN_KERNEL
+)
