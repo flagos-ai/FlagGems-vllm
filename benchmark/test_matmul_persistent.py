@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Non-Graph matmul benchmark for NVIDIA and Ascend."""
+"""Non-graph benchmark for the batch-invariant matmul."""
 
 import inspect
 import math
@@ -36,6 +36,10 @@ from .consts import lookup_base_record_ex
 
 
 def _native_reference():
+    if gems.vendor_name == "mthreads":
+        # The frozen CUDA implementation is an accuracy oracle on MUSA.
+        # Performance comparisons use chip-scaled H800 records.
+        return None
     try:
         from vllm.model_executor.determinism.batch_invariant import (
             matmul_batch_invariant as native,
@@ -90,6 +94,8 @@ class MatmulPersistentBenchmark(base.Benchmark):
         return workload.NATIVE_KIND
 
     def _python_baseline(self):
+        if gems.vendor_name == "mthreads":
+            return None
         if gems.vendor_name == "ascend":
             return torch.matmul
         if not hasattr(self, "_baseline_op"):
@@ -232,10 +238,12 @@ class MatmulPersistentBenchmark(base.Benchmark):
 def test_matmul_persistent_benchmark():
     if gems.vendor_name == "ascend":
         assert torch.npu.is_available(), "Ascend NPU is unavailable"
+    elif gems.vendor_name == "mthreads":
+        assert torch.musa.is_available(), "MUSA GPU is unavailable"
     elif gems.vendor_name in ("nvidia", "hygon"):
         assert torch.cuda.is_available(), gems.vendor_name + " GPU is unavailable"
     else:
-        pytest.skip("NVIDIA CUDA, Ascend NPU or Hygon DCU required")
+        pytest.skip("Unsupported matmul_persistent benchmark backend")
     bench = MatmulPersistentBenchmark(
         op_name=workload.OP_NAME,
         torch_op=_native_reference(),
