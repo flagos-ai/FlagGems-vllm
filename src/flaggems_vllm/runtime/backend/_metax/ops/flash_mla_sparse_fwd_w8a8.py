@@ -12,48 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
-import hashlib
 import math
-import os
-import subprocess
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
-from triton.language.core import extern
-from triton.runtime.cache import get_cache_manager
 
 from flaggems_vllm.ops.flash_mla import _get_num_sms
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
-    BaseFlashMLAInt8Handle,
-    ExternBitcodeKernel,
-    compile_stage_bitcode,
-    compiler_info,
     device_index_of,
+    fused_tle_32kb_w4_kernel,
+    get_metax_tle_layouts,
+    has_metax_commonir_tle,
     is_supported_metax_device,
-    launch_batch_order,
     merge_int8_partials,
-    merge_int8_probabilities,
-    merge_int8_values,
-    scale_log2_hex,
+    merge_tle_fused_1w_kernel,
+    merge_tle_probs_kernel,
+    merge_tle_v_1w_unperm_kernel,
+    scores_tle_kernel,
+    values_tle_db_swar_kernel,
 )
 from flaggems_vllm.utils import libentry
 
-_SOURCE = Path(__file__).with_suffix(".cu")
-_OP_NAME = "flash_mla_sparse_fwd_w8a8"
-
-MAX_SPARSE_SPLITS = 24
-LARGE_BATCH_ROWS = 256
 MAX_SPARSE_ROWS = 16384
 LENGTH_BLOCK = 256
 COMPACT_BLOCK = 1024
 MAX_WORKSPACE_BYTES = 8 * 1024**3
+_CHUNK_WORKSPACE_BYTES = 1200 * 1024 * 1024
+_LOG2E = 1.4426950408889634
 
 
 @dataclass(frozen=True)
@@ -66,628 +55,6 @@ class SparseMLATensors:
     kv_scale: torch.Tensor
     page_table: torch.Tensor
     lengths: torch.Tensor
-
-    def as_kernel_args(self) -> tuple[torch.Tensor, ...]:
-        return (
-            self.query_nope,
-            self.query_rope,
-            self.kv_nope,
-            self.kv_rope,
-            self.query_scale,
-            self.kv_scale,
-            self.page_table,
-            self.lengths,
-        )
-
-
-class FlashMLAInt8PreparedHandle(BaseFlashMLAInt8Handle):
-    """Reuse workspace for decode; calls must be serialized on one stream."""
-
-    def __init__(
-        self,
-        tensors: SparseMLATensors,
-        splits: int,
-        scale: float,
-        *,
-        uses_raw_indices: bool = False,
-        cache_tokens: Optional[int] = None,
-        fp32_output: bool = False,
-        allocate_split_workspace: bool = True,
-    ):
-        self.tensors = tensors
-        self.uses_raw_indices = uses_raw_indices
-        self.cache_tokens = (
-            tensors.kv_nope.shape[0] * 64 if cache_tokens is None else cache_tokens
-        )
-        super().__init__(
-            tensors.query_nope,
-            torch.float32 if fp32_output else tensors.query_rope.dtype,
-            splits,
-            scale,
-            allocate_split_workspace=allocate_split_workspace,
-        )
-
-    def prepare_batch_order(self):
-        launch_batch_order(self.tensors.lengths, self.batch_order, self.batch)
-
-    def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.batch == 0 or self.heads == 0:
-            return self.output, self.lse
-        query = self.tensors.query_nope
-        rope = self.tensors.query_rope
-        with torch_device_fn.device(query.device):
-            self.prepare_batch_order()
-            self.kernel[self.grid](
-                *self.tensors.as_kernel_args(),
-                self.partial,
-                self.stats,
-                self.output,
-                self.lse,
-                self.splits,
-                num_warps=self.num_warps,
-                num_stages=2,
-                scenario="mla",
-                **self.kernel_arguments,
-            )
-            if self.splits > 1:
-                merge_int8_partials[(self.batch, self.queries * self.heads)](
-                    self.partial,
-                    self.stats,
-                    self.output,
-                    self.lse,
-                    self.batch,
-                    self.heads,
-                    self.queries,
-                    self.splits,
-                    NORMALIZED=self.normalized_partials,
-                    num_warps=2 if self.uses_raw_indices and rope.shape[-1] == 0 else 4,
-                )
-        return self.output, self.lse
-
-
-def build_scale_spec(handle):
-    index_spec = ()
-    if handle.uses_raw_indices:
-        index_spec += (
-            ("SPARSE_RAW", 1),
-            ("CACHE_TOKENS", handle.cache_tokens),
-        )
-    return index_spec + (
-        ("NO_ROPE", int(handle.tensors.query_rope.shape[-1] == 0)),
-        ("HQ", handle.heads),
-        ("SQ", handle.queries),
-        ("CAP", handle.tensors.page_table.shape[1] * 64),
-        ("BF16", int(handle.tensors.query_rope.dtype == torch.bfloat16)),
-        ("SCALE", scale_log2_hex(handle.scale)),
-    )
-
-
-SMALL_SIGNATURE = (tl.int64,) * 14 + (tl.int32,) * 3
-
-
-@extern
-def small_device_extern(*args, _semantic=None):
-    return tl.core.extern_elementwise(
-        "",
-        "",
-        list(args),
-        {SMALL_SIGNATURE: ("mla_int8_small", tl.float32)},
-        is_pure=False,
-        _semantic=_semantic,
-    )
-
-
-@triton.jit
-def small_native(
-    Q,
-    QR,
-    KV,
-    KR,
-    QS,
-    KS,
-    Table,
-    Lengths,
-    Partial,
-    Stats,
-    Output,
-    LSE,
-    SPLITS: tl.constexpr,
-    BatchOrder=None,
-    SelectedScales=None,
-    REVERSE_SPLITS: tl.constexpr = False,
-):
-    small_device_extern(
-        tl.cast(Q, tl.int64),
-        tl.cast(QR, tl.int64),
-        tl.cast(KV, tl.int64),
-        tl.cast(KR, tl.int64),
-        tl.cast(QS, tl.int64),
-        tl.cast(KS, tl.int64),
-        tl.cast(Table, tl.int64),
-        tl.cast(Lengths, tl.int64),
-        tl.cast(Partial, tl.int64),
-        tl.cast(Stats, tl.int64),
-        tl.cast(Output, tl.int64),
-        tl.cast(LSE, tl.int64),
-        (
-            tl.full((), 0, tl.int64)
-            if BatchOrder is None
-            else tl.cast(BatchOrder, tl.int64)
-        ),
-        (
-            tl.full((), 0, tl.int64)
-            if SelectedScales is None
-            else tl.cast(SelectedScales, tl.int64)
-        ),
-        tl.program_id(0),
-        tl.program_id(1),
-        SPLITS - 1 - tl.program_id(2) if REVERSE_SPLITS else tl.program_id(2),
-    )
-
-
-SCORES_SIGNATURE = (tl.int64,) * 12 + (tl.int32,) * 3
-
-
-@extern
-def scores_device_extern(*args, _semantic=None):
-    return tl.core.extern_elementwise(
-        "",
-        "",
-        list(args),
-        {SCORES_SIGNATURE: ("mla_int8_scores", tl.float32)},
-        is_pure=False,
-        _semantic=_semantic,
-    )
-
-
-@triton.jit
-def scores_native(
-    Q,
-    QR,
-    KV,
-    KR,
-    QS,
-    KS,
-    Table,
-    Lengths,
-    Quantized,
-    PageStats,
-    SplitStats,
-    BatchOrder=None,
-):
-    scores_device_extern(
-        tl.cast(Q, tl.int64),
-        tl.cast(QR, tl.int64),
-        tl.cast(KV, tl.int64),
-        tl.cast(KR, tl.int64),
-        tl.cast(QS, tl.int64),
-        tl.cast(KS, tl.int64),
-        tl.cast(Table, tl.int64),
-        tl.cast(Lengths, tl.int64),
-        tl.cast(Quantized, tl.int64),
-        tl.cast(PageStats, tl.int64),
-        tl.cast(SplitStats, tl.int64),
-        (
-            tl.full((), 0, tl.int64)
-            if BatchOrder is None
-            else tl.cast(BatchOrder, tl.int64)
-        ),
-        tl.program_id(0),
-        tl.program_id(1),
-        tl.program_id(2),
-    )
-
-
-VALUES_SIGNATURE = (tl.int64,) * 10 + (tl.int32,) * 3
-
-
-@extern
-def values_device_extern(*args, _semantic=None):
-    return tl.core.extern_elementwise(
-        "",
-        "",
-        list(args),
-        {VALUES_SIGNATURE: ("mla_int8_pv", tl.float32)},
-        is_pure=False,
-        _semantic=_semantic,
-    )
-
-
-@triton.jit
-def values_native_fragments(
-    KV,
-    Table,
-    Lengths,
-    Scores,
-    CacheMetadata,
-    Metadata,
-    PS,
-    Output,
-    Partial,
-    SplitFlag,
-):
-    values_device_extern(
-        tl.cast(KV, tl.int64),
-        tl.cast(Table, tl.int64),
-        tl.cast(Lengths, tl.int64),
-        tl.cast(Scores, tl.int64),
-        tl.cast(CacheMetadata, tl.int64),
-        tl.cast(Metadata, tl.int64),
-        tl.cast(PS, tl.int64),
-        tl.cast(Output, tl.int64),
-        tl.cast(Partial, tl.int64),
-        tl.cast(SplitFlag, tl.int64),
-        tl.program_id(0),
-        tl.program_id(1),
-        tl.program_id(2),
-    )
-
-
-@functools.lru_cache(maxsize=1)
-def bsm_offset_kernel():
-    """Use BSM immediates for this specialization only on the validated toolchain."""
-    from triton.backends.metax.compiler import get_lld_version
-    from triton.compiler import CompiledKernel, compile
-    from triton.runtime.jit import JITFunction
-
-    compiler, version = compiler_info()
-    if b"(d9102a1572)" not in version or get_lld_version() != 19:
-        return small_native
-
-    def compile_with_offsets(src, target=None, options=None, **kwargs):
-        standard = compile(src, target=target, options=options, **kwargs)
-        if (
-            "mcfatbin" not in standard.asm
-            or "llir" not in standard.asm
-            or target.backend != "maca"
-            or options.get("scenario") != "mla"
-            or options.get("pipeline") != "basic"
-            or options.get("num_stages") != 2
-            or options.get("debug")
-            or options.get("instrumentation_mode")
-            or os.environ.get("TRITON_COMPILER_OPT_PATH")
-        ):
-            return standard
-        maca_path = os.environ.get("MACA_PATH", "/opt/maca")
-        flags = (
-            "-metaxgpu-mma-sched=true",
-            "-map-use-pk-fma=1",
-            "-metaxgpu-split-regalloc=true",
-            "-metaxgpu-aggressive-fold=true",
-            "-metaxgpu-disable-licm=true",
-            "-metaxgpu-merge-copy-postra=false",
-            "--vectorize-slp=false",
-            "-metaxgpu-disable-bsm-offset=0",
-            f"-inputFuncBC={maca_path}/lib/maca_kernellib.bc",
-        )
-        key = hashlib.sha256(
-            standard.kernel + version + str(compiler).encode() + repr(flags).encode()
-        ).hexdigest()
-        entries = standard.metadata_group.copy()
-        binary = next(name for name in entries if name.endswith(".mcfatbin"))
-        cache = get_cache_manager(key)
-        path = cache.get_file(binary)
-        if path is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "warm up flash_mla_sparse_fwd_w8a8 before CUDA graph capture"
-                )
-            llvm_flags = [flag for item in flags for flag in ("-mllvm", item)]
-            with tempfile.TemporaryDirectory(prefix="flaggems-mla-bsm-") as work:
-                llir = Path(work) / "kernel.ll"
-                output = Path(work) / binary
-                llir.write_text(standard.asm["llir"])
-                subprocess.run(
-                    [
-                        str(compiler),
-                        "--fatbin",
-                        str(llir),
-                        *llvm_flags,
-                        "-maca-link",
-                        "-input-is-device",
-                        "--maca-path",
-                        maca_path,
-                        "-o",
-                        str(output),
-                    ],
-                    check=True,
-                )
-                path = cache.put(output.read_bytes(), binary)
-        entries[binary] = path
-        return CompiledKernel(src, entries, key)
-
-    class BsmOffsetKernel(JITFunction):
-        def create_binder(self):
-            binder = super().create_binder()
-            self.compile = compile_with_offsets
-            return binder
-
-    return BsmOffsetKernel(small_native.fn)
-
-
-class SmallKernel(ExternBitcodeKernel):
-    def __init__(self, heads, handle):
-        # Batch size only strides the split workspace when a merge is needed.
-        batch_stride = handle.batch if handle.splits > 1 else 1
-        spec = build_scale_spec(handle) + (
-            ("B", batch_stride),
-            ("SPLITS", handle.splits),
-        )
-        if "SelectedScales" in handle.kernel_arguments:
-            spec += (("SCALE_TABLE", 1),)
-        if handle.output.dtype == torch.float32:
-            spec += (("FP32_OUTPUT", 1),)
-        pages = handle.tensors.page_table.shape[1]
-        # With one remainder page, only the last partition is longer.
-        reverse_splits = (
-            handle.uses_raw_indices
-            and handle.tensors.query_rope.shape[-1] == 0
-            and handle.batch <= 32
-            and pages <= 16
-            and 1 < handle.splits <= 6
-            and pages % handle.splits == 1
-        )
-        fn = (
-            bsm_offset_kernel()
-            if heads == 32
-            and handle.uses_raw_indices
-            and (
-                handle.tensors.query_rope.shape[-1] == 0
-                or "SelectedScales" in handle.kernel_arguments
-            )
-            and is_supported_metax_device(device_index_of(handle.tensors.query_nope))
-            else small_native
-        )
-        if (
-            fn is not small_native
-            and "SelectedScales" in handle.kernel_arguments
-            and handle.splits == 1
-            and 3072 <= handle.batch <= 7168
-            and 4096 <= pages * 64 <= 16384
-        ):
-            spec += (("PAGE_UNROLL", 3),)
-        super().__init__(
-            fn,
-            "mla_int8_small",
-            compile_stage_bitcode(_SOURCE, "small", heads, spec, _OP_NAME),
-            num_warps=4,
-            num_stages=2,
-            fixed_kwargs={"REVERSE_SPLITS": reverse_splits},
-        )
-
-
-class ScoresKernel(ExternBitcodeKernel):
-    def __init__(self, handle):
-        spec = build_scale_spec(handle) + (("SPLITS", handle.score_splits),)
-        super().__init__(
-            scores_native,
-            "mla_int8_scores",
-            compile_stage_bitcode(_SOURCE, "scores", 64, spec, _OP_NAME),
-            num_warps=4,
-            num_stages=1,
-        )
-
-
-class ValuesKernel(ExternBitcodeKernel):
-    def __init__(self, dims, handle):
-        self.dims = dims
-        spec = (
-            ("B", handle.batch),
-            ("HEADS", handle.heads * handle.queries),
-            ("CAP", handle.capacity),
-            ("SPLITS", handle.value_splits),
-            ("ADAPTIVE", int(handle.adaptive)),
-            ("SORT", int(handle.sort_batches)),
-            ("UNIFORM", handle.uniform_value_splits),
-            ("BF16", int(handle.output.dtype == torch.bfloat16)),
-        )
-        if handle.output.dtype == torch.float32:
-            spec += (("FP32_OUTPUT", 1),)
-        if handle.uses_raw_indices:
-            spec += (
-                ("SPARSE_RAW", 1),
-                ("CACHE_TOKENS", handle.cache_tokens),
-            )
-        super().__init__(
-            values_native_fragments,
-            "mla_int8_pv",
-            compile_stage_bitcode(_SOURCE, "values", dims, spec, _OP_NAME),
-            num_warps=dims // 64,
-            num_stages=1,
-        )
-
-    def _transform_grid(self, grid):
-        return (512 // self.dims, *grid[1:])
-
-
-class NativeSmallHandle(FlashMLAInt8PreparedHandle):
-    def __init__(
-        self,
-        tensors: SparseMLATensors,
-        scale: float,
-        *,
-        uses_raw_indices: bool = False,
-        cache_tokens: Optional[int] = None,
-        fp32_output: bool = False,
-    ):
-        capacity = tensors.page_table.shape[1] * 64
-        splits = min(
-            (
-                4
-                if tensors.query_nope.shape[1] * tensors.query_nope.shape[2] == 32
-                and capacity <= 8192
-                else 8
-            ),
-            triton.next_power_of_2(tensors.page_table.shape[1]),
-        )
-        super().__init__(
-            tensors,
-            splits,
-            scale,
-            uses_raw_indices=uses_raw_indices,
-            cache_tokens=cache_tokens,
-            fp32_output=fp32_output,
-        )
-        self.head_tile = self.queries * self.heads
-        self.normalized_partials = True
-        if self.head_tile == 32 and 1 < self.batch <= 256:
-            self.batch_order = torch.empty(
-                (self.batch,), dtype=torch.int32, device=tensors.query_nope.device
-            )
-        self.kernel_arguments = {"BatchOrder": self.batch_order}
-        self.grid = (1, self.batch, self.splits)
-        self.kernel = SmallKernel(self.head_tile, self)
-
-
-class NativeCachedHandle(FlashMLAInt8PreparedHandle):
-    def __init__(
-        self,
-        tensors: SparseMLATensors,
-        scale: float,
-        *,
-        uses_raw_indices: bool = False,
-        cache_tokens: Optional[int] = None,
-        fp32_output: bool = False,
-    ):
-        super().__init__(
-            tensors,
-            1,
-            scale,
-            uses_raw_indices=uses_raw_indices,
-            cache_tokens=cache_tokens,
-            fp32_output=fp32_output,
-            allocate_split_workspace=False,
-        )
-        merged = self.queries * self.heads
-        rows = self.batch * merged
-        device = tensors.query_nope.device
-        self.capacity = tensors.page_table.shape[1] * 64
-        self.head_tile = 64
-        self.adaptive = merged <= 64
-        self.sort_batches = self.batch <= 256
-        self.value_splits = (
-            2 if self.adaptive and self.capacity <= 32768 else 4 if self.adaptive else 1
-        )
-        self.uniform_value_splits = (
-            2
-            if self.adaptive
-            and (self.capacity == 8192 or 16384 <= self.capacity <= 32768)
-            else 1
-        )
-        self.score_splits = (
-            8 if merged == 64 or (merged <= 128 and self.capacity >= 16384) else 4
-        )
-        if 1 < self.batch <= 256:
-            self.batch_order = torch.empty(
-                (self.batch,), dtype=torch.int32, device=device
-            )
-        self.scores = torch.empty(
-            (self.batch, self.capacity // 64, merged, 64),
-            dtype=torch.uint16,
-            device=device,
-        )
-        self.cache_metadata = torch.empty(
-            (self.batch, self.capacity // 64, 2, merged, 4),
-            dtype=torch.float32,
-            device=device,
-        )
-        self.stats = torch.empty(
-            (self.batch, self.score_splits, 3, 4, merged),
-            dtype=torch.float32,
-            device=device,
-        )
-        self.probability_metadata = torch.empty(
-            (rows, 2), dtype=torch.float32, device=device
-        )
-        self.probability_scale = torch.empty(
-            (rows,), dtype=torch.float32, device=device
-        )
-        self.split_flag = torch.empty(
-            (self.batch + 1,) if self.sort_batches else (),
-            dtype=torch.int32,
-            device=device,
-        )
-        workspace_splits = self.value_splits if self.adaptive else 0
-        self.partial = torch.empty(
-            (workspace_splits, rows, 512), dtype=torch.float32, device=device
-        )
-        self.score_kernel = ScoresKernel(self)
-        self.value_kernel = ValuesKernel(256 if merged <= 64 else 512, self)
-
-    def __call__(self):
-        tensors = self.tensors
-        merged = self.queries * self.heads
-        rows = self.batch * merged
-        with torch_device_fn.device(tensors.query_nope.device):
-            self.prepare_batch_order()
-            self.score_kernel[(self.score_splits, triton.cdiv(merged, 64), self.batch)](
-                *tensors.as_kernel_args(),
-                self.scores,
-                self.cache_metadata,
-                self.stats,
-                BatchOrder=self.batch_order,
-            )
-            merge_int8_probabilities[(triton.cdiv(rows, 32),)](
-                self.stats,
-                self.probability_metadata,
-                self.probability_scale,
-                self.lse,
-                tensors.lengths,
-                self.split_flag,
-                tensors.lengths.stride(0),
-                self.batch,
-                min(256, triton.next_power_of_2(self.batch)),
-                self.heads,
-                self.queries,
-                rows,
-                self.score_splits,
-                self.adaptive,
-                SORT_BATCHES=self.sort_batches,
-                BatchOrder=self.batch_order,
-                num_warps=4,
-                num_stages=1,
-            )
-            self.value_kernel[
-                (2, triton.cdiv(merged, 64), self.batch * self.value_splits)
-            ](
-                tensors.kv_nope,
-                tensors.page_table,
-                tensors.lengths,
-                self.scores,
-                self.cache_metadata,
-                self.probability_metadata,
-                self.probability_scale,
-                self.output,
-                self.partial,
-                self.split_flag,
-            )
-            if self.adaptive:
-                merge_int8_values[(self.batch, triton.cdiv(merged, 4))](
-                    self.partial,
-                    self.probability_scale,
-                    self.output,
-                    self.split_flag,
-                    self.batch,
-                    self.heads,
-                    self.queries,
-                    self.value_splits,
-                    UNIFORM_SPLITS=self.uniform_value_splits,
-                    num_warps=4,
-                    num_stages=1,
-                )
-        return self.output, self.lse
-
-
-def c550_small_route(rows, heads, capacity, rope, raw_indices):
-    if not raw_indices or heads != 64 or rope.shape[-1] != 0:
-        return None
-    if rows == 16 and 512 <= capacity <= 1024:
-        route = "prefetch_scales"
-    elif rows == 8 and 4096 <= capacity <= 16384:
-        route = "even_splits"
-    else:
-        return None
-    return route if is_supported_metax_device(device_index_of(rope)) else None
 
 
 @libentry()
@@ -776,25 +143,715 @@ def sparse_output_epilogue(
     tl.store(Output + base, values)
 
 
+@triton.jit
+def _accumulate_sparse_int8_pv(
+    KVBase, Valid, PHigh, PLow, Rescale, PScale, Accumulator, OFFSET: tl.constexpr
+):
+    dims = OFFSET + tl.arange(0, 128)
+    value = tl.load(KVBase + dims[None, :], Valid[:, None], 0)
+    high = tl.dot(tl.trans(value), tl.trans(PHigh), out_dtype=tl.int32).to(tl.float32)
+    low = tl.dot(tl.trans(value), tl.trans(PLow), out_dtype=tl.int32).to(tl.float32)
+    return (
+        Accumulator * Rescale[None, :] + (high + low * (1.0 / 127.0)) * PScale[None, :]
+    )
+
+
+@libentry()
+@triton.jit
+def sparse_int8_mla_fallback_kernel(
+    Q,
+    QR,
+    KV,
+    KR,
+    QS,
+    KS,
+    SelScales,
+    Table,
+    Lengths,
+    Partial,
+    Stats,
+    Output,
+    LSE,
+    TABLE_STRIDE: tl.constexpr,
+    B: tl.constexpr,
+    H: tl.constexpr,
+    CAP: tl.constexpr,
+    SPLITS: tl.constexpr,
+    SCALE_LOG2: tl.constexpr,
+    BH: tl.constexpr,
+    HAS_ROPE: tl.constexpr,
+    RAW_INDICES: tl.constexpr,
+):
+    head_tile, batch, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    heads = head_tile * BH + tl.arange(0, BH)
+    head_mask = heads < H
+    q_row = batch.to(tl.int64) * H + heads
+    content_dims = tl.arange(0, 64)
+    rope_dims = tl.arange(0, 64)
+    tokens = tl.arange(0, 64)
+    q_base = Q + q_row[:, None] * 512
+    if HAS_ROPE:
+        qr = tl.load(
+            QR + q_row[:, None] * 64 + rope_dims[None, :], head_mask[:, None], 0
+        )
+    qs = tl.load(QS + q_row, head_mask, 0.0)
+    if RAW_INDICES:
+        length = CAP
+        valid_pages: tl.constexpr = CAP // 64
+    else:
+        length = tl.load(Lengths + batch)
+        valid_pages = tl.cdiv(length, 64)
+    maximum = tl.full((BH,), -float("inf"), tl.float32)
+    denominator = tl.zeros((BH,), tl.float32)
+    acc0 = tl.zeros((128, BH), tl.float32)
+    acc1 = tl.zeros((128, BH), tl.float32)
+    acc2 = tl.zeros((128, BH), tl.float32)
+    acc3 = tl.zeros((128, BH), tl.float32)
+    first_page = valid_pages * split // SPLITS
+    end_page = valid_pages * (split + 1) // SPLITS
+    for page_idx in range(first_page, end_page):
+        if RAW_INDICES:
+            tok = tl.load(
+                Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens
+            )
+            ks_raw = tl.load(
+                SelScales + batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens
+            )
+            valid = ks_raw >= 0.0
+            ks = tl.where(valid, ks_raw, 0.0)
+            safe = tl.where(valid, tok, 0).to(tl.int64)
+        else:
+            valid = page_idx * 64 + tokens < length
+            tok = tl.load(
+                Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens,
+                mask=valid,
+                other=0,
+            )
+            safe = tl.where(valid, tok, 0).to(tl.int64)
+            ks = tl.load(KS + safe, mask=valid, other=0.0)
+        kv_base = KV + safe[:, None] * 512
+        content_raw = tl.zeros((64, BH), tl.int32)
+        for chunk in tl.range(8, loop_unroll_factor=1, disable_licm=True):
+            dims = chunk * 64 + content_dims
+            q = tl.load(q_base + dims[None, :], head_mask[:, None], 0, volatile=True)
+            key = tl.load(kv_base + dims[None, :], valid[:, None], 0)
+            content_raw = tl.dot(key, tl.trans(q), content_raw, out_dtype=tl.int32)
+        content_scores = tl.trans(content_raw).to(tl.float32)
+        if HAS_ROPE:
+            kr = tl.load(
+                KR + safe[:, None] * 64 + rope_dims[None, :], valid[:, None], 0
+            )
+            rope_scores = tl.trans(tl.dot(kr, tl.trans(qr), out_dtype=tl.float32))
+            score_f = content_scores + rope_scores
+        else:
+            score_f = content_scores
+        scores = tl.where(
+            valid[None, :],
+            score_f * qs[:, None] * ks[None, :] * SCALE_LOG2,
+            -float("inf"),
+        )
+        next_maximum = tl.maximum(maximum, tl.max(scores, 1))
+        safe_maximum = tl.where(next_maximum == -float("inf"), 0.0, next_maximum)
+        probabilities = tl.exp2(scores - safe_maximum[:, None])
+        rescale = tl.exp2(maximum - safe_maximum)
+        denominator = denominator * rescale + tl.sum(probabilities, 1)
+        scaled = probabilities * ks[None, :]
+        probability_scale = tl.maximum(tl.max(scaled, 1) / 127.0, 1.0e-30)
+        scaled /= probability_scale[:, None]
+        high = tl.floor(scaled + 0.5).to(tl.int8)
+        low = tl.floor((scaled - high.to(tl.float32)) * 127.0 + 0.5).to(tl.int8)
+        acc0 = _accumulate_sparse_int8_pv(
+            kv_base, valid, high, low, rescale, probability_scale, acc0, 0
+        )
+        acc1 = _accumulate_sparse_int8_pv(
+            kv_base, valid, high, low, rescale, probability_scale, acc1, 128
+        )
+        acc2 = _accumulate_sparse_int8_pv(
+            kv_base, valid, high, low, rescale, probability_scale, acc2, 256
+        )
+        acc3 = _accumulate_sparse_int8_pv(
+            kv_base, valid, high, low, rescale, probability_scale, acc3, 384
+        )
+        maximum = next_maximum
+    out_dims = tl.arange(0, 128)
+    if SPLITS == 1:
+        inverse = 1.0 / tl.where(denominator > 0.0, denominator, 1.0)
+        base = Output + q_row[None, :] * 512 + out_dims[:, None]
+        tl.store(
+            base,
+            (acc0 * inverse[None, :]).to(Output.dtype.element_ty),
+            head_mask[None, :],
+        )
+        tl.store(
+            base + 128,
+            (acc1 * inverse[None, :]).to(Output.dtype.element_ty),
+            head_mask[None, :],
+        )
+        tl.store(
+            base + 256,
+            (acc2 * inverse[None, :]).to(Output.dtype.element_ty),
+            head_mask[None, :],
+        )
+        tl.store(
+            base + 384,
+            (acc3 * inverse[None, :]).to(Output.dtype.element_ty),
+            head_mask[None, :],
+        )
+        logsum = tl.where(
+            denominator > 0.0,
+            maximum * 0.6931471805599453 + tl.log(denominator),
+            float("inf"),
+        )
+        tl.store(LSE + q_row, logsum, head_mask)
+    else:
+        base = (
+            Partial
+            + ((split.to(tl.int64) * B + batch) * H + heads[None, :]) * 512
+            + out_dims[:, None]
+        )
+        tl.store(base, acc0, head_mask[None, :])
+        tl.store(base + 128, acc1, head_mask[None, :])
+        tl.store(base + 256, acc2, head_mask[None, :])
+        tl.store(base + 384, acc3, head_mask[None, :])
+        tl.store(
+            Stats + (split.to(tl.int64) * 2 * B + batch) * H + heads,
+            maximum,
+            head_mask,
+        )
+        tl.store(
+            Stats + ((split.to(tl.int64) * 2 + 1) * B + batch) * H + heads,
+            denominator,
+            head_mask,
+        )
+
+
+def _sparse_fused_splits(
+    rows: int, heads: int, capacity: int, num_sms: int
+) -> tuple[int, int]:
+    """Return (head_tile, splits) for the 32 KB fused sparse TLE kernel."""
+    bh = heads if heads <= 32 else 32
+    head_tiles = heads // bh
+    max_pages = max(1, capacity // 64)
+    if capacity <= 128 and rows * head_tiles >= num_sms:
+        return bh, 1
+    if heads <= 32 and rows > 32:
+        if rows > 256 or capacity < 256:
+            return bh, 1
+        return bh, max(1, min(4, max_pages))
+    slots = 2 * num_sms
+    splits = max(1, min(16, max_pages, slots // max(1, rows * head_tiles)))
+    return bh, splits
+
+
+def _sparse_staged_schedule(
+    rows: int, heads: int, capacity: int, num_sms: int
+) -> tuple[int, int, int, int, int]:
+    """Return (score_splits, value_splits, vdim, fold_sc_splits, b_chunk)."""
+    head_tiles = heads // 64
+    max_pages = max(1, capacity // 64)
+    if rows * head_tiles < num_sms and capacity >= 512:
+        slots = 2 * num_sms
+        sc_sp = max(1, min(32, max_pages, slots // (rows * head_tiles)))
+        v_sp = max(
+            1,
+            min(
+                16,
+                max_pages,
+                (
+                    triton.cdiv(slots, rows * head_tiles * 2)
+                    if rows * head_tiles * 2 > slots // 2
+                    else slots // (rows * head_tiles * 2)
+                ),
+            ),
+        )
+        fold = sc_sp if (sc_sp > 1 and v_sp > 1) else 0
+        return sc_sp, v_sp, 256, fold, rows
+
+    vdim = 512 if capacity >= 4096 else 256
+    per_row_bytes = (
+        capacity * heads * 2 + max_pages * heads * 4 + heads * 8 + head_tiles * 4
+    )
+    max_chunk = max(1, _CHUNK_WORKSPACE_BYTES // max(1, per_row_bytes))
+    if rows <= max_chunk:
+        b_chunk = rows
+    else:
+        wave = max(1, num_sms // head_tiles)
+        b_chunk = min(rows, max(wave, (max_chunk // wave) * wave))
+    return 1, 1, vdim, 0, b_chunk
+
+
+class _SparseFallbackRunner:
+    """Pure-Triton fallback runner used when FlagTree#1834 CommonIR TLE is absent."""
+
+    def __init__(
+        self,
+        tensors: SparseMLATensors,
+        scale: float,
+        capacity: int,
+        uses_raw_indices: bool,
+        selected_scales: Optional[torch.Tensor],
+        output: torch.Tensor,
+        lse: torch.Tensor,
+    ):
+        self.tensors = tensors
+        self.scale = scale
+        self.capacity = capacity
+        self.uses_raw_indices = uses_raw_indices
+        self.selected_scales = selected_scales
+        self.output = output
+        self.lse = lse
+        self.rows = tensors.query_nope.shape[0]
+        self.heads = tensors.query_nope.shape[2]
+        self.has_rope = tensors.query_rope.shape[-1] > 0
+        self.head_tile = 16
+        num_sms = _get_num_sms(tensors.query_nope.device)
+        max_pages = max(1, capacity // 64)
+        base_ctas = self.rows * triton.cdiv(self.heads, self.head_tile)
+        if base_ctas >= 2 * num_sms:
+            self.splits = 1
+        else:
+            self.splits = min(
+                16,
+                triton.next_power_of_2(max_pages),
+                triton.next_power_of_2(max(1, triton.cdiv(2 * num_sms, base_ctas))),
+            )
+        device = tensors.query_nope.device
+        self.partial = (
+            torch.empty(
+                (self.splits, self.rows, self.heads, 512),
+                dtype=torch.float32,
+                device=device,
+            )
+            if self.splits > 1
+            else None
+        )
+        self.stats = (
+            torch.empty(
+                (self.splits, 2, self.rows, self.heads),
+                dtype=torch.float32,
+                device=device,
+            )
+            if self.splits > 1
+            else None
+        )
+
+    def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
+        t = self.tensors
+        sparse_int8_mla_fallback_kernel[
+            (triton.cdiv(self.heads, self.head_tile), self.rows, self.splits)
+        ](
+            t.query_nope,
+            t.query_rope if self.has_rope else None,
+            t.kv_nope,
+            t.kv_rope if self.has_rope else None,
+            t.query_scale,
+            t.kv_scale,
+            self.selected_scales,
+            t.page_table,
+            t.lengths,
+            self.partial,
+            self.stats,
+            self.output,
+            self.lse,
+            self.capacity,
+            self.rows,
+            self.heads,
+            self.capacity,
+            self.splits,
+            self.scale * _LOG2E,
+            self.head_tile,
+            self.has_rope,
+            self.uses_raw_indices,
+            num_warps=4,
+            num_stages=2,
+            scenario="mla",
+        )
+        if self.splits > 1:
+            merge_int8_partials[(self.rows, self.heads)](
+                self.partial,
+                self.stats,
+                self.output,
+                self.lse,
+                self.rows,
+                self.heads,
+                1,
+                self.splits,
+                NORMALIZED=False,
+                num_warps=4,
+            )
+        return self.output, self.lse
+
+
+class _TLEFusedSparseRunner:
+    """Pure FlagTree#1834 TLE 32 KB auto-aliased fused sparse runner (BH=16/32)."""
+
+    def __init__(
+        self,
+        tensors: SparseMLATensors,
+        scale: float,
+        capacity: int,
+        uses_raw_indices: bool,
+        selected_scales: Optional[torch.Tensor],
+        head_tile: int,
+        splits: int,
+        output: torch.Tensor,
+        lse: torch.Tensor,
+    ):
+        self.tensors = tensors
+        self.scale = scale
+        self.capacity = capacity
+        self.uses_raw_indices = uses_raw_indices
+        self.selected_scales = selected_scales
+        self.head_tile = head_tile
+        self.splits = splits
+        self.output = output
+        self.lse = lse
+        self.rows = tensors.query_nope.shape[0]
+        self.heads = tensors.query_nope.shape[2]
+        self.has_rope = tensors.query_rope.shape[-1] > 0
+        self.layouts = get_metax_tle_layouts()
+        device = tensors.query_nope.device
+        self.partial = (
+            torch.empty(
+                (splits, self.rows, self.heads, 512),
+                dtype=torch.float32,
+                device=device,
+            )
+            if splits > 1
+            else None
+        )
+        self.stats = (
+            torch.empty(
+                (splits, 2, self.rows, self.heads),
+                dtype=torch.float32,
+                device=device,
+            )
+            if splits > 1
+            else None
+        )
+
+    def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
+        t = self.tensors
+        lay = self.layouts
+        is_bh32 = self.head_tile == 32
+        fused_tle_32kb_w4_kernel[
+            (self.heads // self.head_tile, self.splits, self.rows)
+        ](
+            t.query_nope,
+            t.query_rope if self.has_rope else None,
+            t.kv_nope,
+            t.kv_rope if self.has_rope else None,
+            t.query_scale,
+            t.kv_scale,
+            self.selected_scales,
+            t.page_table,
+            t.lengths,
+            None,
+            self.output if self.splits == 1 else None,
+            self.lse if self.splits == 1 else None,
+            self.partial,
+            self.stats,
+            self.capacity,
+            self.rows,
+            self.heads,
+            1,
+            self.capacity,
+            self.splits,
+            self.scale * _LOG2E,
+            self.head_tile,
+            True,
+            self.uses_raw_indices,
+            self.has_rope,
+            False,
+            False,
+            lay["qk_2x2"] if is_bh32 else lay["qk_4x1"],
+            lay["pv_4x1"],
+            lay["rope_2x2"] if is_bh32 else lay["rope_4x1"],
+            lay["qt_128_2x2"] if is_bh32 else lay["qt_128_4x1"],
+            lay["qrt_2x2"] if is_bh32 else lay["qrt_4x1"],
+            lay["k_sh"],
+            lay["r_sh"],
+            lay["p_sh"],
+            lay["v_lds_128_4x1"],
+            num_warps=4,
+            num_stages=1,
+            scenario="mla",
+        )
+        if self.splits > 1:
+            merge_tle_fused_1w_kernel[(self.rows, self.heads)](
+                self.partial,
+                self.stats,
+                self.output,
+                self.lse,
+                self.rows,
+                self.heads,
+                1,
+                self.splits,
+                num_warps=1,
+                num_stages=1,
+            )
+        return self.output, self.lse
+
+
+class _TLEStagedSparseRunner:
+    """Pure FlagTree#1834 TLE staged Scores+Values sparse runner (BH=64)."""
+
+    def __init__(
+        self,
+        tensors: SparseMLATensors,
+        scale: float,
+        capacity: int,
+        cache_tokens: int,
+        uses_raw_indices: bool,
+        selected_scales: Optional[torch.Tensor],
+        score_splits: int,
+        value_splits: int,
+        vdim: int,
+        fold_sc_splits: int,
+        b_chunk: int,
+        output: torch.Tensor,
+        lse: torch.Tensor,
+    ):
+        self.tensors = tensors
+        self.scale = scale
+        self.capacity = capacity
+        self.cache_tokens = cache_tokens
+        self.uses_raw_indices = uses_raw_indices
+        self.selected_scales = selected_scales
+        self.score_splits = score_splits
+        self.value_splits = value_splits
+        self.vdim = vdim
+        self.fold_sc_splits = fold_sc_splits
+        self.b_chunk = b_chunk
+        self.output = output
+        self.lse = lse
+        self.rows = tensors.query_nope.shape[0]
+        self.heads = tensors.query_nope.shape[2]
+        self.has_rope = tensors.query_rope.shape[-1] > 0
+        self.head_tiles = self.heads // 64
+        self.use_direct_exp = score_splits == 1
+        self.layouts = get_metax_tle_layouts()
+        max_pages = capacity // 64
+        device = tensors.query_nope.device
+        self.scores = torch.empty(
+            (b_chunk, max_pages, self.heads, 64), dtype=torch.uint16, device=device
+        )
+        self.scores_u32 = self.scores.view(torch.uint32)
+        self.page_exp = torch.empty(
+            (b_chunk, max_pages, self.heads), dtype=torch.int32, device=device
+        )
+        self.split_stats = (
+            torch.empty(
+                (b_chunk, score_splits, 3, self.heads),
+                dtype=torch.float32,
+                device=device,
+            )
+            if score_splits > 1
+            else None
+        )
+        self.global_exp = (
+            None
+            if fold_sc_splits > 0
+            else torch.empty((b_chunk, self.heads), dtype=torch.int32, device=device)
+        )
+        self.output_scale = torch.empty(
+            (b_chunk, self.heads), dtype=torch.float32, device=device
+        )
+        self.row_bad = (
+            torch.zeros((b_chunk * self.head_tiles,), dtype=torch.int32, device=device)
+            if self.use_direct_exp
+            else None
+        )
+        self.partial = (
+            torch.empty(
+                (value_splits, b_chunk, self.heads, 512),
+                dtype=torch.float32,
+                device=device,
+            )
+            if value_splits > 1
+            else None
+        )
+
+    def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
+        t = self.tensors
+        lay = self.layouts
+        use_v512 = self.vdim == 512
+        qr_arg = t.query_rope if self.has_rope else None
+        kr_arg = t.kv_rope if self.has_rope else None
+        for b0 in range(0, self.rows, self.b_chunk):
+            bc = min(self.b_chunk, self.rows - b0)
+            scores_tle_kernel[(self.score_splits, self.head_tiles, bc)](
+                t.query_nope,
+                qr_arg,
+                t.kv_nope,
+                kr_arg,
+                t.query_scale,
+                t.kv_scale,
+                self.selected_scales,
+                t.page_table,
+                t.lengths,
+                None,
+                self.scores,
+                self.page_exp,
+                self.split_stats,
+                self.global_exp if self.score_splits == 1 else None,
+                self.output_scale if self.score_splits == 1 else None,
+                self.lse if self.score_splits == 1 else None,
+                self.row_bad,
+                b0,
+                self.capacity,
+                self.heads,
+                1,
+                self.capacity,
+                self.score_splits,
+                self.scale * _LOG2E,
+                True,
+                self.uses_raw_indices,
+                self.has_rope,
+                False,
+                self.use_direct_exp,
+                False,
+                False,
+                lay["qk_1x4"],
+                lay["rope_1x4"],
+                lay["qt_128_1x4"],
+                lay["qrt_1x4"],
+                lay["k_sh"],
+                lay["r_sh"],
+                lay["mma_1x4_lin"],
+                num_warps=4,
+                num_stages=1,
+                scenario="mla",
+            )
+            if self.use_direct_exp:
+                scores_tle_kernel[(1, self.head_tiles, bc)](
+                    t.query_nope,
+                    qr_arg,
+                    t.kv_nope,
+                    kr_arg,
+                    t.query_scale,
+                    t.kv_scale,
+                    self.selected_scales,
+                    t.page_table,
+                    t.lengths,
+                    None,
+                    self.scores,
+                    self.page_exp,
+                    None,
+                    self.global_exp,
+                    self.output_scale,
+                    self.lse,
+                    self.row_bad,
+                    b0,
+                    self.capacity,
+                    self.heads,
+                    1,
+                    self.capacity,
+                    1,
+                    self.scale * _LOG2E,
+                    True,
+                    self.uses_raw_indices,
+                    self.has_rope,
+                    False,
+                    False,
+                    True,
+                    False,
+                    lay["qk_1x4"],
+                    lay["rope_1x4"],
+                    lay["qt_128_1x4"],
+                    lay["qrt_1x4"],
+                    lay["k_sh"],
+                    lay["r_sh"],
+                    lay["mma_1x4_lin"],
+                    num_warps=4,
+                    num_stages=1,
+                    scenario="mla",
+                )
+            elif self.score_splits > 1 and self.fold_sc_splits == 0:
+                merge_tle_probs_kernel[(triton.cdiv(bc * self.heads, 64),)](
+                    self.split_stats,
+                    self.global_exp,
+                    self.output_scale,
+                    self.lse,
+                    bc,
+                    self.heads,
+                    1,
+                    self.score_splits,
+                    num_warps=4,
+                    num_stages=1,
+                )
+            values_tle_db_swar_kernel[
+                (512 // self.vdim, self.head_tiles, bc * self.value_splits)
+            ](
+                t.kv_nope,
+                t.page_table,
+                t.lengths,
+                None,
+                self.scores_u32,
+                self.page_exp,
+                self.split_stats if self.fold_sc_splits > 0 else None,
+                self.global_exp,
+                self.output_scale,
+                self.output if self.value_splits == 1 else None,
+                self.lse if self.fold_sc_splits > 0 else None,
+                self.partial,
+                b0,
+                bc,
+                self.capacity,
+                self.heads,
+                1,
+                self.capacity,
+                self.cache_tokens,
+                self.value_splits,
+                self.vdim,
+                True,
+                self.uses_raw_indices,
+                False,
+                self.fold_sc_splits,
+                lay["pv_8x1"] if use_v512 else lay["pv_4x1"],
+                lay["k_sh"],
+                lay["v_lds_512"] if use_v512 else lay["v_lds_256"],
+                lay["p_sh"],
+                lay["u32_w8"] if use_v512 else lay["u32_w4"],
+                num_warps=8 if use_v512 else 4,
+                num_stages=1,
+                scenario="mla",
+            )
+            if self.value_splits > 1:
+                merge_tle_v_1w_unperm_kernel[(bc, self.heads * (512 // self.vdim))](
+                    self.partial,
+                    self.output_scale,
+                    self.output,
+                    bc,
+                    self.heads,
+                    self.value_splits,
+                    self.vdim,
+                    num_warps=1,
+                    num_stages=1,
+                )
+        return self.output, self.lse
+
+
 class SparseMLAInt8PreparedHandle:
     """Reuse workspace; calls must be serialized on one stream. Indices may change."""
 
     def __init__(
         self,
         tensors: tuple[torch.Tensor, ...],
-        lengths,
-        sink,
-        out,
-        scale,
-        single_split,
-        tokens,
+        lengths: Optional[torch.Tensor],
+        sink: Optional[torch.Tensor],
+        out: Optional[torch.Tensor],
+        scale: float,
+        tokens: int,
     ):
         q, qr, kv, kr, qs, ks, indices = tensors
         self.batch, self.queries, self.heads, _ = q.shape
         self.indices, self.lengths, self.sink = indices, lengths, sink
         self.capacity = max(64, triton.cdiv(indices.shape[-1], 64) * 64)
         rows = self.batch * self.queries
+        self.rows = rows
         self.tokens = tokens
+        self.empty_topk = indices.shape[-1] == 0
         self.uses_raw_indices = (
             indices.shape[-1] > 0
             and indices.shape[-1] % 64 == 0
@@ -817,10 +874,29 @@ class SparseMLAInt8PreparedHandle:
             self.table = torch.empty(
                 (rows, self.capacity // 64, 64), dtype=torch.int32, device=q.device
             )
-        self.needs_epilogue = sink is not None or out is not None
+        self.selected_scales = (
+            torch.empty((rows, self.capacity), dtype=torch.float32, device=q.device)
+            if (self.uses_raw_indices and rows > 0 and self.heads > 0)
+            else None
+        )
         self.native = None
-        self.selected_scales = None
-        if rows > 0 and self.heads > 0:
+        self.needs_epilogue = False
+        if rows > 0 and self.heads > 0 and not self.empty_topk:
+            direct_out = out is not None and sink is None and out.data_ptr() % 16 == 0
+            self.needs_epilogue = sink is not None or (
+                out is not None and not direct_out
+            )
+            native_dtype = torch.float32 if sink is not None else qr.dtype
+            native_out = (
+                out.view(rows, 1, self.heads, 512)
+                if direct_out
+                else torch.empty(
+                    (rows, 1, self.heads, 512), dtype=native_dtype, device=q.device
+                )
+            )
+            native_lse = torch.empty(
+                (rows, self.heads, 1), dtype=torch.float32, device=q.device
+            )
             native_tensors = SparseMLATensors(
                 query_nope=q.view(rows, 1, self.heads, 512),
                 query_rope=qr.view(rows, 1, self.heads, qr.shape[-1]),
@@ -831,117 +907,60 @@ class SparseMLAInt8PreparedHandle:
                 page_table=self.table,
                 lengths=self.counts,
             )
-            if self.heads <= 32:
-                self.native = NativeSmallHandle(
+            num_sms = _get_num_sms(q.device)
+            if not has_metax_commonir_tle():
+                self.native = _SparseFallbackRunner(
                     native_tensors,
                     scale,
-                    uses_raw_indices=self.uses_raw_indices,
-                    cache_tokens=self.tokens,
-                    fp32_output=sink is not None,
+                    self.capacity,
+                    self.uses_raw_indices,
+                    self.selected_scales,
+                    native_out,
+                    native_lse,
                 )
-            elif rows <= 32 or single_split:
-                route = c550_small_route(
-                    rows, self.heads, self.capacity, qr, self.uses_raw_indices
+            elif self.heads <= 32 or (rows <= 32 and self.capacity <= 1024):
+                bh, splits = _sparse_fused_splits(
+                    rows, self.heads, self.capacity, num_sms
                 )
-                prefetch_scales = route == "prefetch_scales"
-                if single_split:
-                    # Each CTA completes its output tile without writing split partials.
-                    tile, splits = 32, 1
-                elif self.heads == 64 and self.capacity >= 4096:
-                    tile = 32
-                    # Fill two CTA slots per SM without excessive partial-buffer traffic.
-                    resident_splits = max(
-                        1,
-                        2
-                        * _get_num_sms(q.device)
-                        // (rows * triton.cdiv(self.heads, tile)),
-                    )
-                    splits = min(
-                        MAX_SPARSE_SPLITS, self.capacity // 64, resident_splits
-                    )
-                elif self.heads == 64 and self.capacity <= 1024:
-                    tile = 32 if prefetch_scales else 16
-                    # Use one CTA slot per SM with the wider prefetched tile.
-                    resident_splits = max(
-                        1,
-                        (1 if prefetch_scales else 2)
-                        * _get_num_sms(q.device)
-                        // (rows * triton.cdiv(self.heads, tile)),
-                    )
-                    splits = (
-                        1
-                        if self.capacity <= 128
-                        else min(self.capacity // 64, resident_splits)
-                    )
-                else:
-                    tile = 16 if rows <= 8 and self.capacity <= 1024 else 32
-                    target_programs = (
-                        256 if self.capacity >= 4096 else min(128, 16 * rows)
-                    )
-                    splits = min(
-                        16,
-                        triton.next_power_of_2(self.capacity // 64),
-                        triton.next_power_of_2(
-                            max(
-                                1,
-                                triton.cdiv(
-                                    target_programs,
-                                    rows * triton.cdiv(self.heads, tile),
-                                ),
-                            )
-                        ),
-                    )
-                if route == "even_splits" and splits > 1:
-                    splits -= splits % 2
-                self.native = FlashMLAInt8PreparedHandle(
+                self.native = _TLEFusedSparseRunner(
                     native_tensors,
+                    scale,
+                    self.capacity,
+                    self.uses_raw_indices,
+                    self.selected_scales,
+                    bh,
                     splits,
-                    scale,
-                    uses_raw_indices=self.uses_raw_indices,
-                    cache_tokens=self.tokens,
-                    fp32_output=sink is not None,
+                    native_out,
+                    native_lse,
                 )
-                self.native.head_tile = tile
-                self.native.normalized_partials = True
-                self.native.grid = (triton.cdiv(self.heads, tile), rows, splits)
-                if (
-                    self.uses_raw_indices
-                    and (
-                        qr.shape[-1] == 0
-                        or (single_split and self.heads == 64 and self.capacity == 2048)
-                    )
-                    and (
-                        single_split
-                        or prefetch_scales
-                        or (rows <= 32 and self.heads == 64 and self.capacity >= 4096)
-                    )
-                ):
-                    self.selected_scales = torch.empty(
-                        (rows, self.capacity), dtype=torch.float32, device=q.device
-                    )
-                    self.native.kernel_arguments["SelectedScales"] = (
-                        self.selected_scales
-                    )
-                self.native.kernel = SmallKernel(tile, self.native)
             else:
-                self.native = NativeCachedHandle(
+                sc_sp, v_sp, vdim, fold_sc, b_chunk = _sparse_staged_schedule(
+                    rows, self.heads, self.capacity, num_sms
+                )
+                self.native = _TLEStagedSparseRunner(
                     native_tensors,
                     scale,
-                    uses_raw_indices=self.uses_raw_indices,
-                    cache_tokens=self.tokens,
-                    fp32_output=sink is not None,
+                    self.capacity,
+                    self.tokens,
+                    self.uses_raw_indices,
+                    self.selected_scales,
+                    sc_sp,
+                    v_sp,
+                    vdim,
+                    fold_sc,
+                    b_chunk,
+                    native_out,
+                    native_lse,
                 )
             if out is not None:
                 self.output = out
             elif sink is not None:
                 self.output = torch.empty(q.shape, dtype=qr.dtype, device=q.device)
             else:
-                self.output = self.native.output.view(
-                    self.batch, self.queries, self.heads, 512
-                )
-            self.lse = self.native.lse.view(
-                self.batch, self.queries, self.heads
-            ).transpose(1, 2)
+                self.output = native_out.view(self.batch, self.queries, self.heads, 512)
+            self.lse = native_lse.view(self.batch, self.queries, self.heads).transpose(
+                1, 2
+            )
         else:
             self.output = (
                 out
@@ -959,14 +978,18 @@ class SparseMLAInt8PreparedHandle:
             )
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.native is None:
+        if self.rows == 0 or self.heads == 0:
+            return self.output, self.lse
+        if self.empty_topk:
+            self.output.zero_()
+            self.lse.fill_(float("inf"))
             return self.output, self.lse
         with torch_device_fn.device(self.indices.device):
             if not self.uses_raw_indices:
                 compact_block = min(
                     COMPACT_BLOCK, triton.next_power_of_2(self.capacity)
                 )
-                compact_sparse_indices[(self.batch * self.queries,)](
+                compact_sparse_indices[(self.rows,)](
                     self.indices,
                     self.lengths,
                     self.table,
@@ -981,7 +1004,7 @@ class SparseMLAInt8PreparedHandle:
             if self.selected_scales is not None:
                 count = self.indices.numel()
                 # Prepared calls can receive updated indices and scale values.
-                block = 128 if self.batch * self.queries <= 32 else 512
+                block = 128 if self.rows <= 32 else 512
                 gather_sparse_scales[(triton.cdiv(count, block),)](
                     self.indices,
                     self.native.tensors.kv_scale,
@@ -993,7 +1016,7 @@ class SparseMLAInt8PreparedHandle:
                 )
             native_output, _ = self.native()
             if self.needs_epilogue:
-                sparse_output_epilogue[(self.batch * self.queries, self.heads)](
+                sparse_output_epilogue[(self.rows, self.heads)](
                     native_output,
                     self.native.lse,
                     self.sink,
@@ -1134,67 +1157,55 @@ def prepare_flash_mla_sparse_fwd_w8a8(
         tokens = cache_tokens
     rows = batch * queries
     capacity = max(64, triton.cdiv(indices.shape[-1], 64) * 64)
-    uses_raw_indices = (
-        indices.shape[-1] > 0
-        and indices.shape[-1] % 64 == 0
-        and topk_length is None
-        and tokens > 0
-    )
     output_bytes = (
         (6 if out is None else 4)
         if attn_sink is not None
         else (2 if out is None else 0)
     )
-    base_workspace = rows * (
-        4 + (0 if uses_raw_indices else capacity * 4) + heads * (512 * output_bytes + 4)
-    )
-    if heads <= 32:
-        small_splits = min(
-            4 if heads == 32 and capacity <= 8192 else 8,
-            triton.next_power_of_2(capacity // 64),
-        )
-        split_workspace = (
-            (small_splits if small_splits > 1 else 0) * rows * heads * (512 * 4 + 2 * 4)
-        )
-        single_split = False
-        fits = base_workspace + split_workspace <= MAX_WORKSPACE_BYTES
+    base_workspace = rows * (4 + capacity * 4 + heads * (512 * output_bytes + 4))
+    if rows == 0 or heads == 0 or indices.shape[-1] == 0:
+        fits = True
     else:
-        cached_workspace = rows * (capacity * (3 * heads + 4) + heads * 8192)
-        cached_fits = (
-            rows < MAX_SPARSE_ROWS
-            and rows * capacity * max(heads, 1) < 2**30
-            and cached_workspace <= MAX_WORKSPACE_BYTES
-        )
-        # Fusing QK and PV reuses the gathered K tile and avoids cached-score traffic.
-        aligned_rope = (
-            heads == 64
-            and q_rope.shape[-1] == 64
-            and indices.shape[-1] == 2048
-            and topk_length is None
-        )
-        single_split = (rows > 32 and aligned_rope) or (
-            rows > LARGE_BATCH_ROWS
-            and heads >= 64
-            and (q_rope.shape[-1] == 0 or not cached_fits)
-        )
-        if single_split:
-            scale_table_bytes = rows * capacity * 4 if uses_raw_indices else 0
-            fits = base_workspace + scale_table_bytes <= MAX_WORKSPACE_BYTES
-        elif rows <= 32:
-            small_batch_workspace = (
-                base_workspace
-                + MAX_SPARSE_SPLITS * rows * heads * (512 * 4 + 2 * 4)
-                + rows * capacity * 4
+        num_sms = _get_num_sms(q_nope.device)
+        if not has_metax_commonir_tle():
+            base_ctas = rows * triton.cdiv(heads, 16)
+            fb_splits = (
+                1
+                if base_ctas >= 2 * num_sms
+                else min(
+                    16,
+                    triton.next_power_of_2(capacity // 64),
+                    triton.next_power_of_2(max(1, triton.cdiv(2 * num_sms, base_ctas))),
+                )
             )
-            fits = small_batch_workspace <= MAX_WORKSPACE_BYTES
+            extra = fb_splits * rows * heads * (512 * 4 + 8) if fb_splits > 1 else 0
+            fits = base_workspace + extra <= MAX_WORKSPACE_BYTES
+        elif heads <= 32 or (rows <= 32 and capacity <= 1024):
+            _, fused_splits = _sparse_fused_splits(rows, heads, capacity, num_sms)
+            extra = (
+                fused_splits * rows * heads * (512 * 4 + 8) if fused_splits > 1 else 0
+            )
+            fits = base_workspace + extra <= MAX_WORKSPACE_BYTES
         else:
-            fits = cached_fits
+            sc_sp, v_sp, _, fold_sc, b_chunk = _sparse_staged_schedule(
+                rows, heads, capacity, num_sms
+            )
+            max_pages = capacity // 64
+            staged = (
+                b_chunk * capacity * heads * 2
+                + b_chunk * max_pages * heads * 4
+                + (b_chunk * sc_sp * 3 * heads * 4 if sc_sp > 1 else 0)
+                + (b_chunk * heads * 4 if fold_sc == 0 else 0)
+                + b_chunk * heads * 4
+                + (v_sp * b_chunk * heads * 512 * 4 if v_sp > 1 else 0)
+            )
+            fits = base_workspace + staged <= MAX_WORKSPACE_BYTES
     if rows > MAX_SPARSE_ROWS or k_nope.shape[0] * 64 >= 2**31 or not fits:
         raise NotImplementedError(
             "native sparse workspace exceeds its indexing or 8 GiB budget"
         )
     handle = SparseMLAInt8PreparedHandle(
-        tensors, topk_length, attn_sink, out, scale, single_split, tokens
+        tensors, topk_length, attn_sink, out, scale, tokens
     )
     return handle, handle()
 

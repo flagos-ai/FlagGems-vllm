@@ -189,11 +189,6 @@ where = ["src"]
 "flaggems_vllm.flagtune.offline.contracts" = ["configs/*.yaml"]
 "flaggems_vllm" = ["backends.yaml"]
 "flaggems_vllm.runtime" = ["*/**/*.yaml"]
-"flaggems_vllm.runtime.backend._metax.ops" = [
-    "flash_mla_int8_common.cuh",
-    "flash_mla_sparse_fwd_w8a8.cu",
-    "flash_mla_with_kvcache_w8a8.cu",
-]
 "flaggems_vllm.runtime.backend._nvidia.hopper.mega.megamoe" = ["*.cu"]
 "flaggems_vllm.runtime.backend._thead.ops._sailshmem" = ["*.cpp", "*.cu"]
 "flaggems_vllm.testing" = ["*.hip"]
