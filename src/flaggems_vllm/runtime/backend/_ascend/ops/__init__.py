@@ -105,6 +105,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._ascend.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._ascend.ops.hc_down_silu import hc_down_silu
+from flaggems_vllm.runtime.backend._ascend.ops.hc_expand import hc_expand
 from flaggems_vllm.runtime.backend._ascend.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._ascend.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._ascend.ops.hyperconnection import (
@@ -267,6 +268,7 @@ __all__ = [
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",
+    "hc_expand",
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
@@ -339,6 +341,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_r
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.moe_sum import moe_sum  # noqa: E402
 
@@ -348,5 +351,6 @@ __all__ += [
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "moe_sum",
 ]
