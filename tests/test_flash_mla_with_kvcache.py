@@ -737,3 +737,142 @@ if __name__ == "__main__":
     for shape in MODEL1_SHAPES:
         test_sparse_decode_model1(*shape)
     test_dense_decode_seq_q1()
+
+
+@pytest.mark.flash_mla_with_kvcache
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
+)
+def test_bw1101_model1_requires_hcu_tle_layouts(monkeypatch):
+    args = _bw1101_prefill_case(8)
+    import triton.experimental.tle.language as tle
+
+    monkeypatch.delattr(tle.gpu, "HcuMmaEncoding", raising=False)
+    meta = triton_get_mla_metadata()[0]
+    with pytest.raises(NotImplementedError, match="HCU TLE MMA layouts"):
+        triton_flash_mla(**args, tile_scheduler_metadata=meta)
+
+
+def _bw1101_prefill_case(batch, empty=False):
+    import triton
+
+    if (
+        not torch.cuda.is_available()
+        or triton.runtime.driver.active.get_current_target().arch != "gfx938"
+    ):
+        pytest.skip("BW1101 required")
+    torch.manual_seed(9051 + batch)
+    q = torch.randn((batch, 1, 64, 512), dtype=torch.bfloat16, device="cuda") * 0.1
+    indices = torch.randint(512, (batch, 1, 128), dtype=torch.int32, device="cuda")
+    extra_indices = torch.randint(
+        512, (batch, 1, 512), dtype=torch.int32, device="cuda"
+    )
+    indices[:, :, 1] = -1
+    extra_indices[:, :, -1] = -1
+    sink = torch.randn((64,), dtype=torch.float32, device="cuda")
+    (sink[0], sink[1]) = (-float("inf"), float("inf"))
+    return dict(
+        q=q,
+        k_cache=generate_model1_fp8_kv_cache(2, 256, device="cuda"),
+        block_table=None,
+        cache_seqlens=None,
+        head_dim_v=512,
+        is_fp8_kvcache=True,
+        indices=indices,
+        topk_length=torch.full(
+            (batch,), 0 if empty else 128, dtype=torch.int32, device="cuda"
+        ),
+        extra_k_cache=generate_model1_fp8_kv_cache(4, 128, device="cuda"),
+        extra_indices_in_kvcache=extra_indices,
+        extra_topk_length=torch.full(
+            (batch,), 0 if empty else 512, dtype=torch.int32, device="cuda"
+        ),
+        attn_sink=sink,
+    )
+
+
+def _bw1101_prefill_compare(outputs, expected):
+    torch.testing.assert_close(outputs[0], expected[0], rtol=0.02, atol=0.002)
+    torch.testing.assert_close(outputs[1], expected[1], rtol=0.0005, atol=0.0005)
+
+
+@pytest.mark.flash_mla_with_kvcache
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
+)
+@pytest.mark.parametrize(
+    "batch", [33, 256, 257] if cfg.QUICK_MODE else [33, 35, 41, 52, 133, 179, 256, 257]
+)
+def test_bw1101_model1_prefill_row_boundaries_match_native(batch):
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
+    args = _bw1101_prefill_case(batch)
+    pattern = torch.arange(batch, dtype=torch.int32, device="cuda") % 8
+    args["topk_length"].copy_(
+        torch.tensor([0, 1, 63, 64, 65, 127, 128, 1], device="cuda", dtype=torch.int32)[
+            pattern
+        ]
+    )
+    args["extra_topk_length"].copy_(
+        torch.tensor(
+            [0, 1, 127, 128, 129, 255, 511, 512], device="cuda", dtype=torch.int32
+        )[pattern]
+    )
+    (cm, _) = triton_get_mla_metadata()
+    (nm, _) = native.get_mla_metadata()
+    actual = flaggems_vllm.flash_mla_with_kvcache(**args, tile_scheduler_metadata=cm)
+    expected = native.flash_mla_with_kvcache(**args, tile_scheduler_metadata=nm)
+    _bw1101_prefill_compare(actual, expected)
+    assert cm._bw1101_config[0] == (
+        16
+        if batch
+        <= 4 * torch.cuda.get_device_properties(args["q"].device).multi_processor_count
+        else 64
+    )
+
+
+@pytest.mark.flash_mla_with_kvcache
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
+)
+@pytest.mark.parametrize("batch", [33, 257] if cfg.QUICK_MODE else [33, 256, 257])
+@pytest.mark.parametrize("start_empty", [False, True])
+def test_bw1101_model1_prefill_graph_dynamic_lengths_and_poisoned_outputs(
+    batch, start_empty
+):
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
+    args = _bw1101_prefill_case(batch, start_empty)
+    (cm, _) = triton_get_mla_metadata()
+    flaggems_vllm.flash_mla_with_kvcache(**args, tile_scheduler_metadata=cm)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = [
+            flaggems_vllm.flash_mla_with_kvcache(**args, tile_scheduler_metadata=cm)
+            for _ in range(16)
+        ]
+    for empty, variant in ((False, 0), (False, 1), (True, 0), (False, 2)):
+        if empty:
+            args["topk_length"].zero_()
+            args["extra_topk_length"].zero_()
+        else:
+            row = (torch.arange(batch, device="cuda", dtype=torch.int32) + variant) % 8
+            args["topk_length"].copy_(
+                torch.tensor(
+                    [0, 1, 63, 64, 65, 127, 128, 1], device="cuda", dtype=torch.int32
+                )[row]
+            )
+            args["extra_topk_length"].copy_(
+                torch.tensor(
+                    [0, 1, 127, 128, 129, 255, 511, 512],
+                    device="cuda",
+                    dtype=torch.int32,
+                )[row]
+            )
+        for o, lse in outputs:
+            o.fill_(float("nan"))
+            lse.fill_(float("nan"))
+        graph.replay()
+        (nm, _) = native.get_mla_metadata()
+        expected = native.flash_mla_with_kvcache(**args, tile_scheduler_metadata=nm)
+        for output in outputs:
+            _bw1101_prefill_compare(output, expected)
+    graph.reset()

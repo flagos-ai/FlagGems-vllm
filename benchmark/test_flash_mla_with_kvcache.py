@@ -74,6 +74,7 @@ class TestParam:
     causal: bool = True
     dtype: torch.dtype = torch.bfloat16
     device: torch.device = flaggems_vllm.device
+    prefill_short_lengths: bool = False
 
 
 _counter = 0
@@ -485,6 +486,19 @@ def bw1101_model1_params(core=False):
     ]
 
 
+def bw1101_model1_prefill_params():
+    """Captured short-query prefill layouts, retaining the full cache storage."""
+    template = next(
+        p
+        for p in bw1101_model1_params()
+        if p.batch == 8 and p.extra_page_block_size == 256
+    )
+    return [
+        dataclasses.replace(template, batch=batch, prefill_short_lengths=True)
+        for batch in (35, 41, 52, 133, 179)
+    ]
+
+
 def _bw1101_padded_cache(num_pages, page_size, page_stride, device):
     storage = torch.empty(num_pages, page_stride, dtype=torch.uint8, device=device)
     storage.fill_(0xA5)
@@ -551,6 +565,10 @@ def make_bw1101_model1_input(param):
                 (batch,), param.extra_topk, dtype=torch.int32, device=device
             ),
         )
+    if param.prefill_short_lengths:
+        lengths = (3 + 8 * torch.arange(batch, dtype=torch.int32, device=device)) % 46
+        kwargs["topk_length"].copy_(lengths)
+        kwargs["extra_topk_length"].copy_(lengths)
     return q, cache, None, None, 512, kwargs
 
 
@@ -563,7 +581,9 @@ class BW1101Model1Benchmark(FlashMLAWithKVCacheBenchmark):
 
     @staticmethod
     def get_performance_test_params():
-        return bw1101_model1_params(core=base.Config.bench_level == BenchLevel.CORE)
+        core = base.Config.bench_level == BenchLevel.CORE
+        params = bw1101_model1_params(core=core)
+        return params if core else params + bw1101_model1_prefill_params()
 
     def get_input_iter(self, dtype):
         for param in self.get_performance_test_params():
