@@ -77,9 +77,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_mla_kv_concat import (
 from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
     dispatch_fused_moe_kernel,
     fused_experts_impl,
-    inplace_fused_experts,
     invoke_fused_moe_triton_kernel,
-    outplace_fused_experts,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._ascend.ops.fused_q import fused_q
@@ -278,7 +276,6 @@ __all__ = [
     "indexer_epilogue",
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",
-    "inplace_fused_experts",
     "insert_context_kv",
     "invoke_fused_moe_triton_kernel",
     "kda_gate_cumsum_triton",
@@ -291,7 +288,6 @@ __all__ = [
     "mhc_post",
     "mhc_pre_broadcast",
     "npu_mhc_pre_clamp_sinkhorn",
-    "outplace_fused_experts",
     "pack_seq_triton",
     "pad_indexer_heads",
     "paged_kv_block_gather",
