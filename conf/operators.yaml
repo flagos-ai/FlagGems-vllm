@@ -2699,9 +2699,13 @@ ops:
 
     cache. Supports BF16 and FP8 E4M3FN on NVIDIA SM90, MThreads MUSA, and MetaX MACA with caller-provided visibility,
 
-    FP32 scoring, block Top-K 512/1024/2048, and -1 padding for short rows. Direct-call
+    FP32 scoring, block Top-K 512/1024/2048, and -1 padding for short rows. On Ascend 910B
 
-    Python API; does not expand group indices to original tokens.'
+    the same API supports BF16 and INT8 Q/K; INT8 additionally takes q_scale [rows,heads]
+
+    and k_scale [pages,page_size,1] dequant scales. Direct-call Python API; does not
+
+    expand group indices to original tokens.'
   for:
   - None
   labels:

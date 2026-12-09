@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -235,6 +237,302 @@ def test_qsa_select_paged_prefill_perf_fp8():
         op_name="qsa_select_paged_prefill",
         torch_op=vendor_qsa,
         dtypes=[torch.float8_e4m3fn],
+    )
+    bench.set_gems(flaggems_vllm.qsa_select_paged_prefill)
+    bench.run()
+
+
+# ---------------------------------------------------------------------------
+# CANN lightning-indexer baseline (Ascend)
+#
+# The harness reports SpeedUp = baseline / gems, so the baseline has to be the
+# vendor's fused op: ``npu_lightning_indexer`` (bf16) or
+# ``npu_quant_lightning_indexer`` (int8, quantized q/K with explicit scales and
+# the 64-head padding that op requires), called the way vllm-ascend's
+# lightning_indexer model code calls it.  It lives next to its only caller
+# instead of in a helper module; ``torch_npu`` is imported inside the functions
+# so this file still imports on the non-NPU backends (the two tests below are
+# NPU-gated).
+# ---------------------------------------------------------------------------
+_CANN_PADDED_HEADS_INT8 = 64
+
+
+def _cann_row_block_table(page_table, rows, decode_query_len):
+    if decode_query_len == 1:
+        return page_table
+    token_to_req = (
+        torch.arange(rows, device=page_table.device, dtype=torch.int64)
+        // decode_query_len
+    )
+    return page_table[token_to_req]
+
+
+def _cann_check_contract(k_cache, page_table, block_topk):
+    page_size = k_cache.shape[1]
+    if page_size % 16 != 0:
+        raise ValueError(
+            f"CANN lightning indexer requires page_size % 16 == 0, "
+            f"got {page_size} (Ascend QSA deployments use 192)"
+        )
+    if k_cache.shape[2] != 1 or k_cache.shape[3] != 128:
+        raise ValueError(
+            f"CANN lightning indexer requires a [pages, ps, 1, 128] cache, "
+            f"got {tuple(k_cache.shape)}"
+        )
+    if not 1 <= block_topk <= 2048:
+        raise ValueError(f"sparse_count must be in [1, 2048], got {block_topk}")
+    if page_table.ndim != 2:
+        raise ValueError("page_table must be two-dimensional")
+
+
+def _cann_quant_indexer(
+    q, q_scale, k_cache, k_scale, page_table, visible_blocks, block_topk, query_len
+):
+    import torch_npu  # noqa: F401  (registers the quant indexer op)
+
+    rows, heads = q.shape[0], q.shape[1]
+    if heads > _CANN_PADDED_HEADS_INT8:
+        raise ValueError(f"CANN quant indexer supports at most 64 heads, got {heads}")
+    score_weight = 1.0 / math.sqrt(q.shape[2])
+    weights = torch.zeros(
+        (rows, _CANN_PADDED_HEADS_INT8), dtype=torch.float16, device=q.device
+    )
+    weights[:, :heads] = score_weight
+    if heads < _CANN_PADDED_HEADS_INT8:
+        q_padded = torch.zeros(
+            (rows, _CANN_PADDED_HEADS_INT8, q.shape[2]),
+            dtype=q.dtype,
+            device=q.device,
+        )
+        q_padded[:, :heads] = q
+        scale_padded = torch.ones(
+            (rows, _CANN_PADDED_HEADS_INT8), dtype=torch.float16, device=q.device
+        )
+        scale_padded[:, :heads] = q_scale.to(torch.float16)
+    else:
+        q_padded = q
+        scale_padded = q_scale.to(torch.float16)
+
+    groups = torch_npu.npu_quant_lightning_indexer(
+        q_padded,
+        k_cache,
+        weights,
+        scale_padded,
+        k_scale.to(torch.float16),
+        actual_seq_lengths_query=torch.arange(
+            1, rows + 1, dtype=torch.int32, device=q.device
+        ),
+        actual_seq_lengths_key=visible_blocks,
+        block_table=_cann_row_block_table(page_table, rows, query_len),
+        query_quant_mode=0,
+        key_quant_mode=0,
+        layout_query="TND",
+        layout_key="PA_BSND",
+        sparse_count=block_topk,
+        sparse_mode=0,
+    )
+    return groups.squeeze(1)
+
+
+def _cann_packed_owners(query_start_loc, rows):
+    """Row -> request index for packed prefill (offsets may start above zero)."""
+    ends = (query_start_loc[1:] - query_start_loc[0]).to(torch.int64)
+    row = torch.arange(rows, device=query_start_loc.device, dtype=torch.int64)
+    owners = (row[:, None] >= ends[None, :]).sum(1)
+    return owners.clamp_max(ends.numel() - 1)
+
+
+def cann_qsa_select_paged_prefill(
+    q,
+    k_cache,
+    page_table,
+    query_start_loc,
+    visible_blocks,
+    token_topk,
+    compress_ratio,
+    max_query_len,
+    block_indices,
+    max_seq_len,
+    q_scale=None,
+    k_scale=None,
+) -> None:
+    """CANN-op baseline with the (Ascend) ``qsa_select_paged_prefill`` contract.
+
+    Every query row is scored against its request's physical pages with the
+    row's own visible count; only the per-row block table differs from the
+    decode baseline (packed requests come from ``query_start_loc``).  BF16
+    routes to ``npu_lightning_indexer``; int8 (``q_scale`` [rows, heads],
+    ``k_scale`` [pages, page_size, 1]) routes to
+    ``npu_quant_lightning_indexer``.
+    """
+    del max_query_len, max_seq_len
+    rows = q.shape[0]
+    if rows == 0:
+        return
+    block_topk = token_topk // compress_ratio
+    _cann_check_contract(k_cache, page_table, block_topk)
+    owners = _cann_packed_owners(query_start_loc, rows)
+    row_table = page_table.index_select(0, owners).contiguous()
+    if q.dtype == torch.int8:
+        if q_scale is None or k_scale is None:
+            raise ValueError("int8 inputs require q_scale and k_scale")
+        groups = _cann_quant_indexer(
+            q, q_scale, k_cache, k_scale, row_table, visible_blocks, block_topk, 1
+        )
+        block_indices.copy_(groups)
+        return
+    import torch_npu  # noqa: F401
+
+    weights = torch.full(
+        (rows, q.shape[1]),
+        1.0 / math.sqrt(q.shape[2]),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    groups, _ = torch.ops.npu.npu_lightning_indexer.default(
+        q,
+        k_cache,
+        weights,
+        actual_seq_lengths_query=torch.arange(
+            1, rows + 1, dtype=torch.int32, device=q.device
+        ),
+        actual_seq_lengths_key=visible_blocks,
+        block_table=row_table,
+        layout_query="TND",
+        layout_key="PA_BSND",
+        sparse_count=block_topk,
+        sparse_mode=0,
+        pre_tokens=9223372036854775807,
+        next_tokens=9223372036854775807,
+        return_value=False,
+    )
+    block_indices.copy_(groups.squeeze(1))
+
+
+# ---------------------------------------------------------------------------
+# Ascend 910B coverage
+# ---------------------------------------------------------------------------
+ASCEND_PAGE_SIZE = 192
+ASCEND_MAX_PAGES = 88
+ASCEND_HEAD_DIM = 128
+ASCEND_NUM_HEADS = 4
+ASCEND_TOKEN_TOPK = 2048
+ASCEND_COMPRESS_RATIO = 4
+ASCEND_BLOCKS = 2712
+ASCEND_BLOCK_TOPK = ASCEND_TOKEN_TOPK // ASCEND_COMPRESS_RATIO
+
+# (num_requests, decode_query_len, compressed columns).  ``columns`` is bounded
+# by the page-table capacity (88 * 192 = 16896 in the deployment trace).
+ASCEND_CASES = [
+    (1, 1, 8192),
+    (1, 1, 16896),
+    (8, 1, 8192),
+    (8, 1, 16896),
+    (32, 1, 8192),
+    (32, 1, 16384),
+    (64, 1, 8192),
+    (64, 1, 16896),
+    (128, 1, 8192),
+    (128, 1, 16896),
+    (256, 1, 8192),
+    (256, 1, 16896),
+    (512, 1, 8192),
+    (512, 1, 16896),
+    (64, 4, 8192),  # packed multi-token requests
+    # Multi-token requests deep enough for the grouped (16-row) score tile.
+    (16, 16, 8192),
+    (16, 64, 8192),
+    (8, 64, 16896),
+]
+
+
+def _ascend_inputs(config, dtype, device):
+    num_requests, dql, columns = config
+    rows = num_requests * dql
+    capacity = ASCEND_MAX_PAGES * ASCEND_PAGE_SIZE
+    columns = min(columns, capacity)
+    q = torch.randn(
+        rows, ASCEND_NUM_HEADS, ASCEND_HEAD_DIM, device=device, dtype=torch.bfloat16
+    )
+    k_cache = torch.randn(
+        ASCEND_BLOCKS,
+        ASCEND_PAGE_SIZE,
+        1,
+        ASCEND_HEAD_DIM,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    scales = ()
+    if dtype == torch.int8:
+        # Ascend int8 variant: quantized q/k plus CANN's per-token-head and
+        # per-column dequant scales (fp16).
+        q = (q * 32).round().clamp(-127, 127).to(torch.int8)
+        k_cache = (k_cache * 32).round().clamp(-127, 127).to(torch.int8)
+        q_scale = (torch.rand(rows, ASCEND_NUM_HEADS, device=device) * 0.01 + 0.001).to(
+            torch.float16
+        )
+        k_scale = (
+            torch.rand(ASCEND_BLOCKS, ASCEND_PAGE_SIZE, 1, device=device) * 0.01 + 0.001
+        ).to(torch.float16)
+        scales = (q_scale, k_scale)
+    else:
+        q = q.to(dtype)
+        k_cache = k_cache.to(dtype)
+    flat = torch.randperm(ASCEND_BLOCKS, device=device)
+    entry = torch.arange(num_requests * ASCEND_MAX_PAGES, device=device)
+    page_table = (
+        flat[entry % ASCEND_BLOCKS].view(num_requests, ASCEND_MAX_PAGES).to(torch.int32)
+    )
+    starts = torch.arange(num_requests + 1, device=device, dtype=torch.int32) * dql
+    low = max(ASCEND_BLOCK_TOPK + 1, columns // 2)
+    visible = torch.randint(low, columns + 1, (rows,), device=device, dtype=torch.int32)
+    block_indices = torch.empty(
+        (rows, ASCEND_BLOCK_TOPK), dtype=torch.int32, device=device
+    )
+    return (
+        q,
+        k_cache,
+        page_table,
+        starts,
+        visible,
+        ASCEND_TOKEN_TOPK,
+        ASCEND_COMPRESS_RATIO,
+        dql,
+        block_indices,
+        columns * ASCEND_COMPRESS_RATIO,
+        *scales,
+    )
+
+
+class QSAPrefillAscendBenchmark(base.Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = ASCEND_CASES
+        self.shape_desc = "(num_requests, decode_query_len, compressed_columns)"
+
+    def get_input_iter(self, dtype):
+        for config in self.shapes:
+            yield _ascend_inputs(config, dtype, self.device)
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(flaggems_vllm.device != "npu", reason="Ascend NPU required")
+def test_ascend_prefill_vs_cann_bf16():
+    bench = QSAPrefillAscendBenchmark(
+        op_name="qsa_select_paged_prefill_ascend_bf16",
+        torch_op=cann_qsa_select_paged_prefill,
+        dtypes=[torch.bfloat16],
+    )
+    bench.set_gems(flaggems_vllm.qsa_select_paged_prefill)
+    bench.run()
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(flaggems_vllm.device != "npu", reason="Ascend NPU required")
+def test_ascend_prefill_vs_cann_int8():
+    bench = QSAPrefillAscendBenchmark(
+        op_name="qsa_select_paged_prefill_ascend_int8",
+        torch_op=cann_qsa_select_paged_prefill,
+        dtypes=[torch.int8],
     )
     bench.set_gems(flaggems_vllm.qsa_select_paged_prefill)
     bench.run()
