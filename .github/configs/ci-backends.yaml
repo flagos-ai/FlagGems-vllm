@@ -100,7 +100,6 @@ platforms:
       --ipc=host
       --device=/dev/alixpu_ctl
       --device=/dev/alixpu
-      --network=host
       --ulimit memlock=-1
       --ulimit stack=67108864
       --init
