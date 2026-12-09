@@ -323,10 +323,11 @@ def launch(fn, cores, tensors, scalars):
             runner = compiled_runners.get(key)
             if runner is None:
                 compiled = fn[grid](*tensors, *scalars, **options)
-                if compiled is not None:
-                    compiled_runners[key] = compiled[(cores, 1, 1)]
-                    if len(compiled_runners) > MAX_COMPILED_RUNNERS:
-                        compiled_runners.popitem(last=False)
+                if compiled is None:
+                    return
+                compiled_runners[key] = compiled[(cores, 1, 1)]
+                if len(compiled_runners) > MAX_COMPILED_RUNNERS:
+                    compiled_runners.popitem(last=False)
                 return
     else:
         compiled_runners.move_to_end(key)
@@ -339,12 +340,19 @@ def launch(fn, cores, tensors, scalars):
     runner(*tensors, *scalars, stream=driver.active.get_current_stream(device))
 
 
+_SCRATCH_CACHE: dict[int, torch.Tensor] = {}
+
+
 def allocate_scratch(device, words, pv_words):
-    # Dtype views of disjoint ranges on one fresh allocation. Pass actual
-    # interior tensor pointers to the native launcher for each typed region.
+    # Reuse one per-device backing buffer across decode calls to avoid repeated
+    # NPU allocator overhead while keeping interior typed views disjoint.
     p_words = words // 2
-    backing = torch.empty(
-        2 * words + p_words + pv_words, dtype=torch.int32, device=device
-    )
+    total = 2 * words + p_words + pv_words
+    dev_idx = device.index if device.index is not None else 0
+    buf = _SCRATCH_CACHE.get(dev_idx)
+    if buf is None or buf.numel() < total:
+        buf = torch.empty(total, dtype=torch.int32, device=device)
+        _SCRATCH_CACHE[dev_idx] = buf
+    backing = buf[:total]
     c, r, p, pv = backing.split((words, words, p_words, pv_words))
     return c, r.view(torch.float32), p.view(torch.int8), pv
