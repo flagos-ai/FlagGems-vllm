@@ -23,6 +23,9 @@ if triton.__version__ >= "3.4":
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_norm_rope import (  # noqa: F401
         fused_norm_rope,
     )
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.try_low_latency_gemm import (  # noqa: E501
+        try_low_latency_gemm,
+    )
     from flaggems_vllm.runtime.backend._nvidia.hopper.ops.w8a8_block_matmul import (  # noqa: F401
         w8a8_block_matmul,
     )
@@ -30,6 +33,7 @@ if triton.__version__ >= "3.4":
 __all__ = [
     "deep_gemm_fp8_o_proj",
     "fused_norm_rope",
+    "try_low_latency_gemm",
     "w8a8_block_matmul",
 ]
 

@@ -3216,6 +3216,22 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: try_low_latency_gemm
+  description: Shape-selected low-latency BF16 GEMM for Kimi-K3 decode projections
+    (x[M, K] @ weight[N, K].T with M <= 16). Dispatch is by local (N, K) and token
+    count, and shapes outside the table return None so callers fall back to F.linear.
+    Mirrors vLLM 0.32's try_low_latency_gemm; the Hopper backend runs per-shape
+    tile and split-K configs measured on H100.
+  for:
+  - vllm.models.kimi_k3.nvidia.low_latency_gemm.try_low_latency_gemm
+  labels:
+  - fused
+  - vLLM
+  - KimiK3
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
 - id: unpack_seq_triton
   description: Unpack a packed sequence tensor back to its original variable-length
     form.
