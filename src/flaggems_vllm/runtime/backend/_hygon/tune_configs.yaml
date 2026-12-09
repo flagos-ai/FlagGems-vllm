@@ -1177,3 +1177,123 @@ fused_norm_rope_hygon:
   - META: {}
     num_warps: 4
     num_stages: 1
+
+# Offline-selected Wave64 launch policies for fused_recurrent_kda_packed_decode (no online state replay).
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 32
+      UNROLL_V: 1
+    num_warps: 2
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_mid_fp32:
+  - META:
+      BV: 16
+      UNROLL_V: 1
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_med_fp32:
+  - META:
+      BV: 16
+      UNROLL_V: 1
+    num_warps: 2
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 8
+      UNROLL_V: 1
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 32
+      UNROLL_V: 1
+    num_warps: 2
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_mid_half:
+  - META:
+      BV: 16
+      UNROLL_V: 1
+    num_warps: 1
+    num_stages: 2
+
+fused_recurrent_kda_packed_decode_wide_half:
+  - META:
+      BV: 32
+      UNROLL_V: 1
+    num_warps: 1
+    num_stages: 2
+
+hc_combine_norm_hygon:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+  - META: {}
+    num_warps: 2
+    num_stages: 1
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+hc_gate_mix_hygon:
+  - META: {BLOCK_M: 1, BLOCK_H: 256}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 1, BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 1, BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 2, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 2, BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 4, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+
+hc_silu_hygon:
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+
+# Qwen3.6-35B-A3B W16A16 prefill tiling measured on gfx936.
+hygon_fused_moe_qwen_small:
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 64
+      GROUP_SIZE_M: 1
+    num_warps: 8
+    num_stages: 2
+
+hygon_fused_moe_qwen_large:
+  - META:
+      BLOCK_SIZE_M: 128
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 64
+      GROUP_SIZE_M: 1
+    num_warps: 8
+    num_stages: 2
