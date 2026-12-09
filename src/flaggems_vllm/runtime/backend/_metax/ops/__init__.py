@@ -98,6 +98,9 @@ else:
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._metax.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._metax.ops.hc_silu import hc_silu
+from flaggems_vllm.runtime.backend._metax.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
 
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
@@ -141,6 +144,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "top_k_top_p",
     "w8a8_block_int8_bmm",
