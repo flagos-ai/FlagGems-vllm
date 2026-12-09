@@ -107,6 +107,11 @@ _HALF_GEMM_TILE_M = 128
 _HALF_GEMM_TILE_K = 64
 _HALF_GEMM2_TILE_N = 256
 _PLAIN_HALF_CONFIG_DTYPES = ("fp16", "bf16")
+# INT8 W8A8 keeps the fused-SiLU GEMM1 below this token count: the extra
+# silu launch dominates at decode sizes (measured Mixtral M=1: 0.56 ms fused
+# vs 0.76 ms unfused), while prefill prefers the unfused 2N GEMM1 (measured
+# Qwen 16384 tokens: 5.89 vs 6.03 ms).
+_INT8_FUSED_SILU_MAX_TOKENS = 4096
 
 
 @functools.lru_cache(maxsize=1)
@@ -210,6 +215,59 @@ def _apply_qwen_w16a16_tuning(
     return tuned
 
 
+@functools.lru_cache(maxsize=2)
+def _qwen_int8_tuned_config(intermediate: int) -> dict[str, Any]:
+    """Load the measured Qwen INT8 W8A8 prefill tiling from the tune config."""
+    from flaggems_vllm import runtime
+
+    name = f"hygon_fused_moe_qwen_int8_large_i{intermediate}"
+    configs = runtime.get_tuned_config(name)
+    if not configs:
+        raise RuntimeError(f"missing tuned config: {name}")
+    triton_config = configs[0]
+    tuned = dict(triton_config.kwargs)
+    tuned["num_warps"] = triton_config.num_warps
+    tuned["num_stages"] = triton_config.num_stages
+    return tuned
+
+
+def _apply_qwen_int8_tuning(
+    config: dict[str, Any],
+    w1_shape: tuple[int, ...],
+    w2_shape: tuple[int, ...],
+    top_k: int,
+    dtype: str | None,
+    M: int,
+) -> dict[str, Any]:
+    """Use the measured Qwen3.6-35B-A3B INT8 W8A8 prefill tiling.
+
+    Covers the M >= 4096 prefill chunks (E=256, H=2048, intermediate 128/512).
+    The tiling was measured with the fused-SiLU GEMM1 off, matching
+    ``_INT8_FUSED_SILU_MAX_TOKENS``.
+    """
+    if dtype != "int8_w8a8" or M < MOE_GEMM_TUNING_MIN_TOKENS:
+        return config
+    if len(w1_shape) != 3 or len(w2_shape) != 3:
+        return config
+    E1, N1, K1 = w1_shape
+    E2, H, intermediate = w2_shape
+    if (
+        E1 != 256
+        or E2 != 256
+        or H != 2048
+        or K1 != 2048
+        or top_k != 8
+        or intermediate not in (128, 512)
+        or N1 != 2 * intermediate
+    ):
+        return config
+
+    tuned = dict(config)
+    tuned.update(_qwen_int8_tuned_config(intermediate))
+    tuned.pop("PAIR_GATE_UP_DOT", None)
+    return tuned
+
+
 @functools.lru_cache(maxsize=1)
 def try_get_optimal_moe_config(
     w1_shape: tuple[int, ...],
@@ -248,6 +306,14 @@ def try_get_optimal_moe_config(
         dtype,
         M,
         gemm_stage,
+    )
+    config = _apply_qwen_int8_tuning(
+        config,
+        w1_shape,
+        w2_shape,
+        top_k,
+        dtype,
+        M,
     )
     if return_is_embedded:
         return config, False
@@ -2313,11 +2379,18 @@ def _fused_experts_impl(
         # structure wins): TP=4 M<=2 (N=256), M=2, and M=16 TP4 (unfused
         # single-pass 2N GEMM1 + separate silu + BM16/W4 + gemm2 BK128:
         # 0.928 -> 0.977).
-        # Fused SiLU only for plain half configs: FP8/INT8 fused GEMM1
-        # halves N_out (single-pass 2N) which halves the grid and starves
-        # the GPU at small M (measured 1.85x slower vs vLLM's unfused).
-        do_fuse_silu = can_use_fused_silu and is_plain_half_config
-        if is_plain_half_config and (
+        # Fused SiLU for plain half configs, and for INT8 W8A8 below
+        # _INT8_FUSED_SILU_MAX_TOKENS (the extra silu launch dominates at
+        # decode sizes; measured win). FP8 stays unfused: fused GEMM1 halves
+        # N_out (single-pass 2N), which halves the grid and starves the GPU
+        # at small M.
+        int8_small_m_fused_silu = (
+            config_dtype == "int8_w8a8"
+            and tokens_in_chunk < _INT8_FUSED_SILU_MAX_TOKENS
+        )
+        fuse_silu_eligible = is_plain_half_config or int8_small_m_fused_silu
+        do_fuse_silu = can_use_fused_silu and fuse_silu_eligible
+        if fuse_silu_eligible and (
             (tokens_in_chunk <= 2 and (N <= 512 or tokens_in_chunk == 2))
             or (tokens_in_chunk == 16 and N <= 512)
             or (tokens_in_chunk >= 8192 and N == 2048)
