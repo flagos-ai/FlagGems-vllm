@@ -172,6 +172,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatte
 from flaggems_vllm.runtime.backend._ascend.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
+    qsa_select_paged_decode,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
 )
@@ -185,9 +188,17 @@ from flaggems_vllm.runtime.backend._ascend.ops.reshape_and_cache_flash import (
 from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
     apply_rotary_pos_emb,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.run_kda_projection_overlap import (
-    run_kda_projection_overlap,
-)
+
+try:
+    from flaggems_vllm.runtime.backend._ascend.ops.run_kda_projection_overlap import (
+        run_kda_projection_overlap,
+    )
+except ImportError:  # pragma: no cover - the fused kernels are absent upstream
+
+    def run_kda_projection_overlap(*args, **kwargs):
+        raise RuntimeError("run_kda_projection_overlap requires the fused kernels")
+
+
 from flaggems_vllm.runtime.backend._ascend.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
@@ -310,6 +321,7 @@ __all__ = [
     "ple_state_scatter_",
     "prepare_compressor_workspace",
     "qsa_prepare",
+    "qsa_select_paged_decode",
     "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",

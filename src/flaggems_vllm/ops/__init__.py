@@ -224,6 +224,7 @@ from flaggems_vllm.ops.qwen4 import (
     qwen4_vendor_qsa_mqa_paged,
     qwen4_vendor_store_qsa_rows,
     qsa_prepare,
+    qsa_select_paged_decode,
 )
 from flaggems_vllm.ops.lora_shrink import lora_shrink
 from flaggems_vllm.ops.minimax_m3_sparse_attn import (
@@ -562,6 +563,7 @@ __all__ = [
     "qsa_compress_norm_mrope_store_groups",
     "qsa_mqa_paged",
     "qsa_prepare",
+    "qsa_select_paged_decode",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
     "qsa_store_kv_cache_rows",
