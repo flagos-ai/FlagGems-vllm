@@ -1051,6 +1051,22 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2
+  description: 'fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert adapted
+
+    for vllm 0.32.0
+
+    '
+  for:
+  - torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert
+  labels:
+  - fused
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
 - id: fused_experts_impl
   description: An implementation of fused MoE.
   for:
@@ -1660,7 +1676,7 @@ ops:
     MThreads exposes native decode/MTP and prefill with FP8 VK state, independent
     indexed state pools, initialization flags and quantized rollback buffers.
 
-    INT8 supports packed decode and chunked prefill on PPU, Hygon and Ascend.
+    INT8 supports packed/separate-QKV decode and chunked prefill on PPU, Hygon and Ascend.
 
     '
   for:
@@ -1833,6 +1849,24 @@ ops:
     - NeuralNetwork
   stages:
     - beta: '0.3'
+- id: hc_expand
+  description: 'Expand each mHC input row into hc_mult identical streams while loading
+
+    the source row once. The output is contiguous [tokens, hc_mult, hidden].
+
+    '
+  for:
+  - vllm.model_executor.layers.mhc.hc_expand
+  - vllm.models.deepseek_v41.nvidia.ops.mhc.hc_expand
+  labels:
+  - fused
+  - vLLM
+  - DeepSeekV4
+  - DSA
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: hc_gate_mix
   description: 'Average sigmoid-gated HC branches in FP32 and return the input dtype.
 
@@ -1963,19 +1997,6 @@ ops:
   - Quantization
   stages:
   - beta: '5.3'
-- id: inplace_fused_experts
-  description: This operator writes output directly to `hidden_states`.
-  for:
-  - inplace_fused_experts
-  labels:
-  - fused
-  - Activation
-  - vLLM
-  kind:
-  - MoE
-  stages:
-  - beta: '5.0'
-  - stable: '5.3'
 - id: insert_context_kv
   description: Apply GPT-J RoPE to normalized DeepSeek DSpark KV and write the
     requested rows into the paged sliding-window cache in place.
@@ -2605,19 +2626,6 @@ ops:
   - BLAS
   stages:
   - stable: '2.0'
-- id: outplace_fused_experts
-  description: This operator allocates and returns a new output tensor.
-  for:
-  - outplace_fused_experts
-  labels:
-  - fused
-  - Activation
-  - vLLM
-  kind:
-  - MoE
-  stages:
-  - beta: '5.0'
-  - stable: '5.3'
 - id: pack_seq_triton
   description: Pack variable-length token sequences into a padded batched tensor.
   for:

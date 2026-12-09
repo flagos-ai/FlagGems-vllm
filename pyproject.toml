@@ -104,7 +104,14 @@ mthreads = [
 ]
 
 thead = [
-    # Vendor FA3 wheel for the PPU 2.2.1 image with Torch 2.13.
+    # Benchmark providers for optest SDK 2.2.1 and its native Torch 2.13.0 stack.
+    "vllm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm/0.31.0+v0.1.0.ppu2.2.0/vllm-0.31.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=3331bccd7075b28f07cc829ef4fa3f23fb639d0cf1467859931a6389efab07f4",
+    "vllm-sail @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm_sail/0.31.0+v0.1.0.ppu2.2.0/vllm_sail-0.31.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=65e7dfe794eaba41210d478cc4f3d95b35bc3130132f6582089d70cc1e7e6369",
+    "deep-gemm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.1.0+v1.1.0.ppu2.2.1/deep_gemm-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=e42a871992a434fe102e0a3a8a72b4da4b3b9be1197368cfbc990c635a751404",
+    "flash-mla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_mla/2.1.0+v1.1.0.ppu2.2.1/flash_mla-2.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=c7da086f5c406f8292285fe26e963f048d2f319bfa5a971569e303317d892507",
+    "pla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/pla/1.0.0+v0.1.0.ppu2.2.0/pla-1.0.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=591438e54ad63157ea3f4796d11c1bb3584b893a11821252abb9e6dd46d6b3c0",
+    "acext @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/acext/1.1.0+v0.2.0.ppu2.2.0/acext-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=558bd7c35c93f96d094fe80845ac8c6afd6e5957da8bff3dc875be4fc2b463bf",
+    "flash-attn @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn/2.8.2+v1.0.0.ppu2.2.1/flash_attn-2.8.2+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=ef3f1c667de486aadfbb1f6ca775272d67667924198fc6f8e9c15f500e446d0b",
     "flash-attn-3 @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_attn_3/3.0.0+v0.2.0.ppu2.2.1/flash_attn_3-3.0.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=4d625b145ab0aeca4046e5e16cad0b572be1db1efaa547701a69cfb8853ba90c",
     "scikit-learn>=1.5,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
@@ -126,7 +133,7 @@ exclude-dependencies = [
     # Transitive pins of the plugin wheels: letting them resolve downgrades the
     # base image, including the "+flagos" rebuilds only the vendor images ship.
     "torch_musa", "deep_ep",
-    "deep-gemm", "sageattention",
+    "sageattention",
 ]
 
 # Select the PPU FlashAttention wheel only for the thead extra.
