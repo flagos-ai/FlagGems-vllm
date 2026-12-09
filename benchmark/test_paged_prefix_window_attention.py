@@ -16,7 +16,6 @@
 
 import pytest
 import torch
-from vllm.v1.attention.ops.triton_unified_attention import unified_attention
 
 import flaggems_vllm
 
@@ -26,6 +25,8 @@ from . import base
 def native_reference(
     q, k, v, lengths, table, prefix, cut, window, starts, maxlen, out, workspace
 ):
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
     extra = {}
     if workspace is not None:
         extra = dict(

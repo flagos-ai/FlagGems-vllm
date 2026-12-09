@@ -14,7 +14,6 @@
 
 import pytest
 import torch
-from vllm.v1.attention.ops.triton_unified_attention import unified_attention
 
 import flaggems_vllm
 
@@ -22,6 +21,8 @@ from . import base
 
 
 def native(q, k, v, cu, lengths, table, max_q, max_k, out):
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
     unified_attention(
         q,
         k,
