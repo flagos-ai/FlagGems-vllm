@@ -14,9 +14,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.ops.mamba_mixer2 import (
-    _capture_entry,
-)
+from flaggems_vllm.ops.mamba_mixer2 import _capture_entry
 from flaggems_vllm.ops.mamba_mixer2 import _conv as _shared_conv
 from flaggems_vllm.ops.mamba_mixer2 import _decode as _shared_decode
 from flaggems_vllm.ops.mamba_mixer2 import _decode_scan as _shared_spec_scan
