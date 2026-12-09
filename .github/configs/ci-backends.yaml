@@ -87,7 +87,7 @@ platforms:
     gpu_check_script: tools/gpu_check_hygon.sh
 
   thead:
-    description: "T-Head PPU (ZW810E) on the FlagOS PPU vLLM 0.23.0 image"
+    description: "T-Head PPU (ZW810E) on the vLLM-for-SAIL image"
     # PR label that schedules this platform by hand.
     label: vendor/THead
     backend: thead
