@@ -55,11 +55,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_moe import (  # noqa: F401
 from flaggems_vllm.runtime.backend._hygon.ops.fused_norm_rope import (  # noqa: F401
     fused_norm_rope,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.fused_q import (
-    allocate_fused_q_slot,
-    fused_q,
-    prepare_fused_q_out,
-)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._hygon.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
@@ -127,7 +123,6 @@ from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_int8_bmm import (
 from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_matmul import w8a8_block_matmul
 
 __all__ = [
-    "allocate_fused_q_slot",
     "apply_thinking_budget",
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16",
@@ -169,7 +164,6 @@ __all__ = [
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
-    "prepare_fused_q_out",
     "qsa_prepare",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",

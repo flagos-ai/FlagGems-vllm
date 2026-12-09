@@ -17,7 +17,6 @@
 import inspect
 import math
 import warnings
-from functools import partial
 from pathlib import Path
 
 import pytest
@@ -28,11 +27,8 @@ from baseline import fused_q as workload
 from tests.test_fused_q import assert_benchmark_case
 from tests.test_fused_q_ascend import assert_ascend_outputs, build_ascend_inputs
 from tests.test_fused_q_hygon import (
-    HYGON_OUT_SHAPES,
-    allocate_hygon_slot,
     assert_hygon_outputs,
     build_hygon_inputs,
-    prepare_hygon_slot,
     require_hygon_operator,
 )
 from tests.test_fused_q_mthreads import (
@@ -261,68 +257,6 @@ class MusaFusedQBenchmark(CPUReferenceFusedQBenchmark):
 class HygonFusedQBenchmark(CPUReferenceFusedQBenchmark):
     build_device_inputs = staticmethod(build_hygon_inputs)
     assert_device_outputs = staticmethod(assert_hygon_outputs)
-
-    def record_shapes(self, *args, **kwargs):
-        detail = super().record_shapes(*args, **kwargs)
-        detail["output_allocation"] = "per_call"
-        return detail
-
-
-class HygonOutFusedQBenchmark(HygonFusedQBenchmark):
-    """Time the public Hygon entry with one caller-owned slot per shape."""
-
-    output_allocation = "caller_preallocated"
-
-    def set_shapes(self, shape_file_path=None):
-        super().set_shapes(shape_file_path)
-        self.shapes = [
-            shape for shape in self.shapes if tuple(shape) in HYGON_OUT_SHAPES
-        ]
-
-    def record_shapes(self, *args, **kwargs):
-        detail = super().record_shapes(*args, **kwargs)
-        detail["output_allocation"] = self.output_allocation
-        return detail
-
-    def prepare_output(self, values):
-        return allocate_hygon_slot(values)
-
-    def get_latency(self, op, *args, **kwargs):
-        slot = self.prepare_output(kwargs)
-        return super().get_latency(partial(op, out=slot), *args, **kwargs)
-
-
-class HygonPreparedOutFusedQBenchmark(HygonOutFusedQBenchmark):
-    output_allocation = "caller_prevalidated"
-
-    def prepare_output(self, values):
-        return prepare_hygon_slot(allocate_hygon_slot(values), values)
-
-
-@pytest.mark.fused_q
-def test_fused_q_hygon_prepared_out_benchmark():
-    if gems.vendor_name != "hygon":
-        pytest.skip("requires Hygon GPU")
-    HygonPreparedOutFusedQBenchmark(
-        op_name="fused_q_hygon_prepared_out",
-        torch_op=None,
-        gems_op=require_hygon_operator(),
-        dtypes=workload.DTYPES,
-        is_inplace=workload.IS_INPLACE,
-    ).run()
-
-
-@pytest.mark.fused_q
-def test_fused_q_hygon_out_benchmark():
-    if gems.vendor_name != "hygon":
-        pytest.skip("requires Hygon GPU")
-    HygonOutFusedQBenchmark(
-        op_name="fused_q_hygon_out",
-        torch_op=None,
-        gems_op=require_hygon_operator(),
-        dtypes=workload.DTYPES,
-        is_inplace=workload.IS_INPLACE,
-    ).run()
 
 
 @pytest.mark.fused_q
