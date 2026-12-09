@@ -110,8 +110,12 @@ _PLAIN_HALF_CONFIG_DTYPES = ("fp16", "bf16")
 # INT8 W8A8 keeps the fused-SiLU GEMM1 below this token count: the extra
 # silu launch dominates at decode sizes (measured Mixtral M=1: 0.56 ms fused
 # vs 0.76 ms unfused), while prefill prefers the unfused 2N GEMM1 (measured
-# Qwen 16384 tokens: 5.89 vs 6.03 ms).
+# Qwen 16384 tokens: 5.89 vs 6.03 ms). Mid-M wide GEMM1 (Mixtral 16..512
+# tokens, N=28672) also loses ~15-20% with the fused GEMM1, so INT8 only
+# fuses decode-sized chunks or narrow outputs.
 _INT8_FUSED_SILU_MAX_TOKENS = 4096
+_INT8_FUSED_SILU_DECODE_TOKENS = 4
+_INT8_FUSED_SILU_MAX_N = 1024
 
 
 @functools.lru_cache(maxsize=1)
@@ -2380,13 +2384,19 @@ def _fused_experts_impl(
         # single-pass 2N GEMM1 + separate silu + BM16/W4 + gemm2 BK128:
         # 0.928 -> 0.977).
         # Fused SiLU for plain half configs, and for INT8 W8A8 below
-        # _INT8_FUSED_SILU_MAX_TOKENS (the extra silu launch dominates at
-        # decode sizes; measured win). FP8 stays unfused: fused GEMM1 halves
-        # N_out (single-pass 2N), which halves the grid and starves the GPU
-        # at small M.
+        # _INT8_FUSED_SILU_MAX_TOKENS when the chunk is decode-sized or the
+        # GEMM1 output is narrow. Measured on benchmark/test_fused_moe_int8.py:
+        # fused wins at M<=4 and for Qwen N=256/1024; it loses for wide
+        # GEMM1 at mid M (Mixtral 16..512 tokens). FP8 stays unfused: fused
+        # GEMM1 halves N_out (single-pass 2N), which halves the grid and
+        # starves the GPU at small M.
         int8_small_m_fused_silu = (
             config_dtype == "int8_w8a8"
             and tokens_in_chunk < _INT8_FUSED_SILU_MAX_TOKENS
+            and (
+                tokens_in_chunk <= _INT8_FUSED_SILU_DECODE_TOKENS
+                or N <= _INT8_FUSED_SILU_MAX_N
+            )
         )
         fuse_silu_eligible = is_plain_half_config or int8_small_m_fused_silu
         do_fuse_silu = can_use_fused_silu and fuse_silu_eligible
