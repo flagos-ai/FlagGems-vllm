@@ -17,10 +17,18 @@ from baseline import insert_context_kv as workload
 
 from . import base, consts
 from .conftest import Config, emit_record_logger, update_result
-from .gumbel_baseline import canonical_chip
 
 OP_NAME = "insert_context_kv"
 torch_device_fn = flaggems_vllm.runtime.torch_device_fn
+
+
+def canonical_chip(name):
+    """Normalize spelling, preserving capacity, interface and model suffixes."""
+    if not isinstance(name, str):
+        return ""
+    name = name.lower().strip()
+    name = re.sub(r"^(?:nvidia|huawei|metax|iluvatar|moore\s+threads|ppu)\s+", "", name)
+    return re.sub(r"[\s_-]+", "", name)
 
 
 def _positive(value):
