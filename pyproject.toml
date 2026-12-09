@@ -58,11 +58,9 @@ test-nvidia = [
 # Native vLLM builds that carry the reference kernels used by the benchmark
 # baselines. Each extra targets exactly one backend image.
 nvidia = [
-    "vllm @ https://files.pythonhosted.org/packages/a5/0d/0b15fda9a56ac485ebb607e466f0e3386c8c115bafeced6514298bd325b5/vllm-0.32.0-cp38-abi3-manylinux_2_28_x86_64.whl",
     "flash-mla-fp8",  # Native per-token FP8 decode reference on Hopper.
 ]
 ascend = [
-    "vllm-ascend==0.32.0rc1",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -77,14 +75,12 @@ metax = [
 ]
 
 iluvatar = [
-    "ixformer @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/ixformer/0.7.0+corex.4.5.0.20260804/ixformer-0.7.0+corex.4.5.0.20260804-cp312-cp312-linux_x86_64.whl#sha256=413fe629b4ee707df83fd99a19366dd35ae757a2f495acdc2cffa7a49be7a688",
+    "ixformer @ https://resource.flagos.net/repository/flagos-pypi-iluvatar/packages/ixformer/0.7.0+corex.5.0.1/ixformer-0.7.0+corex.5.0.1-cp312-cp312-linux_x86_64.whl",
 ]
 
 hygon = [
-    "vllm==0.32.0+flagos",
     "flash-attn==2.8.4+dtk2610.torch2130.2610211904.g0f1a5a",
     "lightop==0.6.0+dtk2610.torch2130.2611272129.g183d21",
-    "aiter==0.1.8",
     "pandas<3",  # AITER imports pandas with the QA image's NumPy 1.26.
     "flash-mla",
     "scikit-learn>=1.4,<2.0",
@@ -105,9 +101,6 @@ mthreads = [
 
 thead = [
     # Benchmark providers for optest SDK 2.2.1 and its native Torch 2.13.0 stack.
-    "vllm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm/0.31.0+v0.1.0.ppu2.2.0/vllm-0.31.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=3331bccd7075b28f07cc829ef4fa3f23fb639d0cf1467859931a6389efab07f4",
-    "vllm-sail @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm_sail/0.31.0+v0.1.0.ppu2.2.0/vllm_sail-0.31.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=65e7dfe794eaba41210d478cc4f3d95b35bc3130132f6582089d70cc1e7e6369",
-    "deep-gemm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.1.0+v1.1.0.ppu2.2.1/deep_gemm-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=e42a871992a434fe102e0a3a8a72b4da4b3b9be1197368cfbc990c635a751404",
     "flash-mla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/flash_mla/2.1.0+v1.1.0.ppu2.2.1/flash_mla-2.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=c7da086f5c406f8292285fe26e963f048d2f319bfa5a971569e303317d892507",
     "pla @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/pla/1.0.0+v0.1.0.ppu2.2.0/pla-1.0.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=591438e54ad63157ea3f4796d11c1bb3584b893a11821252abb9e6dd46d6b3c0",
     "acext @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/acext/1.1.0+v0.2.0.ppu2.2.0/acext-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=558bd7c35c93f96d094fe80845ac8c6afd6e5957da8bff3dc875be4fc2b463bf",
