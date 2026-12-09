@@ -10,6 +10,7 @@ dispatch and stream dependencies. The reference runs outside the timed region.
 import hashlib
 import math
 import os
+from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
 from statistics import fmean
@@ -27,7 +28,12 @@ from benchmark.conftest import (
     kda_benchmark_cases,
     update_result,
 )
-from benchmark.consts import _chip_matches, collector_relative_scaling_factor
+from benchmark.consts import (
+    BenchmarkMetrics,
+    BenchmarkResult,
+    _chip_matches,
+    collector_relative_scaling_factor,
+)
 from benchmark.utils import TIMED_CALLS, TIMING_PROTOCOL, WARMUP_CALLS, event_samples
 
 EQUIVALENT_VENDORS = {
@@ -175,7 +181,29 @@ def _report_speedup(details):
     speedup = details["normalized_speedup"]
     if not _positive(speedup):
         raise ValueError(f"Invalid KDA equivalent speedup: {speedup}")
-    update_result(OP_NAME, details)
+    if Config.record_json:
+        live = "native_ms" in details
+        metric = BenchmarkMetrics(
+            shape_detail={"dims": {"tokens": details["tokens"], "hidden_size": 7168}},
+            latency_base=(
+                details["native_ms"] if live else details["baseline_latency_ms"]
+            ),
+            latency=details["gems_ms"] if live else details["gems_latency_ms"],
+            speedup=speedup if live else None,
+            compared_speedup=None if live else speedup,
+        )
+        group = asdict(
+            BenchmarkResult(
+                op_name=OP_NAME,
+                dtype=str(torch.bfloat16),
+                mode=Config.mode.value,
+                level=Config.bench_level.value,
+                result=[metric],
+            )
+        )
+        # Keep timing, scaling and provenance outside the stable per-shape key.
+        group["result"][0]["kda_measurement"] = details
+        update_result(OP_NAME, group, merge_by_dtype=True)
     summary = Config.performance_summaries.setdefault(
         OP_NAME,
         dict(

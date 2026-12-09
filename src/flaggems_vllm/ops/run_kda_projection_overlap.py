@@ -1048,11 +1048,12 @@ def _packed_blas():
 
         return autocast_cache()
     if runtime.device.vendor_name == "mthreads":
-        from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap import (
-            projection_host,
-        )
+        from importlib import import_module
 
-        return projection_host()
+        # MUSA exposes cache_token directly from its Python backend.
+        return import_module(
+            "flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap"
+        )
     from pathlib import Path
 
     try:

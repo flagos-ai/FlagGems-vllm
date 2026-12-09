@@ -138,6 +138,9 @@ from flaggems_vllm.ops.fused_matmul_reduce_scatter import (
     configure_fused_matmul_reduce_scatter,
     fused_matmul_reduce_scatter,
 )
+from flaggems_vllm.ops.fused_deepseek_v4_kv_rope_insert import (
+    fused_deepseek_v4_kv_rope_insert,
+)
 from flaggems_vllm.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (
     fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert,
 )
@@ -146,7 +149,9 @@ from flaggems_vllm.ops.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_inser
 )
 from flaggems_vllm.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2,
 )
+from flaggems_vllm.ops.fused_save_compress_norm import fused_save_compress_norm
 from flaggems_vllm.ops.fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
 from flaggems_vllm.ops.fused_indexer_k_norm import fused_indexer_k_norm
 from flaggems_vllm.ops.fused_indexer_q_rope_quant import fused_indexer_q_rope_quant
@@ -157,9 +162,7 @@ from flaggems_vllm.ops.fused_marlin_moe import fused_marlin_moe
 from flaggems_vllm.ops.fused_moe import (
     dispatch_fused_moe_kernel,
     fused_experts_impl,
-    inplace_fused_experts,
     invoke_fused_moe_triton_kernel,
-    outplace_fused_experts,
 )
 from flaggems_vllm.ops.fused_moe_lora import fused_moe_lora
 from flaggems_vllm.ops.geglu import dgeglu, geglu
@@ -167,6 +170,7 @@ from flaggems_vllm.ops.gelu_and_mul import gelu_and_mul
 from flaggems_vllm.ops.gemma_rms_norm import gemma_rms_norm
 from flaggems_vllm.ops.input_batch import get_num_sampled_and_rejected
 from flaggems_vllm.ops.grouped_topk import grouped_topk
+from flaggems_vllm.ops.hc_expand import hc_expand
 from flaggems_vllm.ops.indexer_k_quant_and_cache import indexer_k_quant_and_cache
 from flaggems_vllm.ops.insert_context_kv import insert_context_kv
 from flaggems_vllm.ops.instance_norm import instance_norm
@@ -220,6 +224,7 @@ from flaggems_vllm.ops.qwen4 import (
     qwen4_vendor_qsa_mqa_paged,
     qwen4_vendor_store_qsa_rows,
     qsa_prepare,
+    qsa_select_paged_decode,
 )
 from flaggems_vllm.ops.lora_shrink import lora_shrink
 from flaggems_vllm.ops.minimax_m3_sparse_attn import (
@@ -337,6 +342,7 @@ from flaggems_vllm.ops.kda_bounded import (
     safe_kda_gate,
     safe_kda_gate_chunk_cumsum,
 )
+from flaggems_vllm.ops.kda_recoverssm_verify import kda_recoverssm_verify
 from flaggems_vllm.ops.kpool import (
     fwht128_quant_fp8,
     hadamard128,
@@ -429,9 +435,11 @@ __all__ = [
     "fp8_fp4_paged_mqa_logits_graph",
     "fused_add_rms_norm",
     "fused_allreduce_rms_norm",
+    "fused_deepseek_v4_kv_rope_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "fused_experts_impl",
     "fused_indexer_k_norm",
     "fused_indexer_q_rope_quant",
@@ -461,6 +469,7 @@ __all__ = [
     "fused_recurrent_kda",
     "fused_recurrent_kda_fwd",
     "fused_recurrent_kda_packed_decode",
+    "fused_save_compress_norm",
     "fused_sigmoid_gating_delta_rule_update",
     "fwht128_quant_fp8",
     "gate_sigmoid_mul",
@@ -482,6 +491,7 @@ __all__ = [
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",
+    "hc_expand",
     "hc_gate_mix",
     "hc_head_fused_kernel",
     "hc_silu",
@@ -490,11 +500,11 @@ __all__ = [
     "ihc_post_ref",
     "ihc_pre",
     "indexer_k_quant_and_cache",
-    "inplace_fused_experts",
     "insert_context_kv",
     "instance_norm",
     "invoke_fused_moe_triton_kernel",
     "is_fused_q_cutedsl_supported",
+    "kda_recoverssm_verify",
     "kpool_compress_and_write_cache",
     "kpool_decode_update_and_maybe_write_cache_batched",
     "kpool_seed_tail_cache",
@@ -531,7 +541,6 @@ __all__ = [
     "mv",
     "NULL_BLOCK_ID",
     "outer",
-    "outplace_fused_experts",
     "pack_seq_triton",
     "pad_attention_heads",
     "pad_indexer_heads",
@@ -554,6 +563,7 @@ __all__ = [
     "qsa_compress_norm_mrope_store_groups",
     "qsa_mqa_paged",
     "qsa_prepare",
+    "qsa_select_paged_decode",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
     "qsa_store_kv_cache_rows",

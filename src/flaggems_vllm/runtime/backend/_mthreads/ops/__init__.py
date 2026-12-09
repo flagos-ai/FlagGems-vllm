@@ -37,6 +37,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_kv_rope_insert import (
+    fused_deepseek_v4_kv_rope_insert,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
@@ -46,11 +49,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_inv_rope_fp8_quant import
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
-from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import (
-    fused_experts_impl,
-    inplace_fused_experts,
-    outplace_fused_experts,
-)
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_moe import fused_experts_impl
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_q_cutedsl import fused_q_cutedsl
@@ -143,6 +142,7 @@ __all__ = [
     "flash_attn_varlen_func_w8a8_fp8",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache",
+    "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
@@ -162,12 +162,10 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "ihc_pre",
-    "inplace_fused_experts",
     "mamba_mixer",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
-    "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
@@ -198,6 +196,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_qnorm_rope_kv
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402,E501
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_marlin_moe import (  # noqa: E402
     fused_marlin_moe,
@@ -216,6 +215,7 @@ __all__ += [
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "moe_sum",
     "top_k_per_row_prefill",
     "fused_add_rms_norm",
