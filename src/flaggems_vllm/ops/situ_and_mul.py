@@ -14,11 +14,11 @@ _tanh = tl_extra_shim.tanh
 _exp2 = tl_extra_shim.exp2
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["ELEMENTS"])
 def _situ_and_mul_kernel(
     GATE_UP,
     ACTIVATED,
-    ELEMENTS: tl.constexpr,
+    ELEMENTS,
     I: tl.constexpr,
     BETA: tl.constexpr,
     LINEAR_BETA: tl.constexpr,
@@ -52,8 +52,13 @@ def situ_and_mul(
 
     The sensitive arithmetic and sigmoid are FP32; the final product uses the
     accepted positive-zero FMA convention before BF16 materialization.
-    Negative linear_beta leaves the up branch unbounded. This implementation
+    This caller-owned out-first interface returns None. Input and output may not
+    share storage. Its existing public name is retained for deployed callers.
+    Nonpositive linear_beta leaves the up branch unbounded. This implementation
     is qualified on MetaX; it does not fall back to Torch computation.
+    The block-256/four-warp launch is fixed: this MetaX pointwise operator
+    has no autotune search or NVIDIA dispatch. ELEMENTS is a non-specialized
+    runtime length; width and activation parameters remain compile-time.
     """
     if runtime.device.vendor_name != "metax":
         raise NotImplementedError("This SiTU implementation is qualified on MetaX")
@@ -69,7 +74,7 @@ def situ_and_mul(
         or tuple(out.shape) != (input.shape[0], input.shape[1] // 2)
     ):
         raise ValueError("SiTU requires matching contiguous input/output on one device")
-    if not isinstance(beta, (int, float)) or not isinstance(linear_beta, (int, float)):
+    if type(beta) not in (int, float) or type(linear_beta) not in (int, float):
         raise TypeError("SiTU parameters must be Python scalars")
     if input.numel() >= 2**31:
         raise NotImplementedError(

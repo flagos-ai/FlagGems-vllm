@@ -22,25 +22,11 @@ import flaggems_vllm
 from . import base, consts
 
 try:
-    from vllm.model_executor.layers.quantization.utils.int8_utils import (
-        w8a8_block_int8_matmul as vllm_w8a8_block_int8_matmul,
-    )
-
-    VLLM_W8A8_BLOCK_INT8_AVAILABLE = True
-except Exception:
-    vllm_w8a8_block_int8_matmul = None
-    VLLM_W8A8_BLOCK_INT8_AVAILABLE = False
-
-
-try:
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         w8a8_triton_block_scaled_mm as vllm_w8a8_triton_block_scaled_mm,
     )
-
-    VLLM_W8A8_BLOCK_FP8_AVAILABLE = True
 except Exception:
     vllm_w8a8_triton_block_scaled_mm = None
-    VLLM_W8A8_BLOCK_FP8_AVAILABLE = False
 
 
 W8A8_BLOCK_MNK_SHAPES = [
@@ -49,8 +35,6 @@ W8A8_BLOCK_MNK_SHAPES = [
     (1, 4096, 7168),
     (16, 4096, 7168),
     (64, 4096, 7168),
-    (83, 7748, 3884),
-    (84, 7168, 3884),
 ]
 
 W8A8_BLOCK_SIZE = [128, 128]
@@ -71,6 +55,7 @@ def rand_quantized_tensor(shape, device, dtype):
 
 
 class W8A8BlockMatmulBenchmark(base.Benchmark):
+    DEFAULT_SHAPES = W8A8_BLOCK_MNK_SHAPES
     DEFAULT_METRICS = consts.DEFAULT_METRICS[:] + ["tflops"]
 
     def __init__(self, *args, block_size=None, **kwargs):
@@ -84,8 +69,13 @@ class W8A8BlockMatmulBenchmark(base.Benchmark):
         self.shape_desc = "M, N, K"
 
     def set_shapes(self, shape_file_path=None):
-        self.shapes = W8A8_BLOCK_MNK_SHAPES[:]
+        if shape_file_path:
+            super().set_shapes(shape_file_path)
+        else:
+            self.shapes = self.DEFAULT_SHAPES[:]
         self.shape_desc = "M, N, K"
+        if not self.shapes or any(len(s) != 3 or min(s) <= 0 for s in self.shapes):
+            raise ValueError("Expected nonempty positive M,N,K shapes")
 
     def get_input_iter(self, dtype) -> Generator:
         if dtype is None:
@@ -115,7 +105,7 @@ class W8A8BlockMatmulBenchmark(base.Benchmark):
                 + 0.005
             ).contiguous()
 
-            yield A, B, As, Bs, self.block_size[:], torch.bfloat16
+            yield A, B, As, Bs, self.block_size[:], torch.float16
 
     def get_tflops(self, op, *args, **kwargs):
         A, B = args[0], args[1]
@@ -126,28 +116,29 @@ class W8A8BlockMatmulBenchmark(base.Benchmark):
 
 @pytest.mark.w8a8_block_matmul
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("thead", "nvidia", "mthreads"),
+    flaggems_vllm.vendor_name not in ("thead", "metax", "hygon", "nvidia", "mthreads"),
     reason="No W8A8 block matmul backend",
 )
 def test_perf_w8a8_block_matmul():
     if not hasattr(flaggems_vllm, "w8a8_block_matmul"):
         pytest.skip("W8A8 block matmul is unavailable on this architecture")
-    if flaggems_vllm.vendor_name == "thead":
-        if not VLLM_W8A8_BLOCK_INT8_AVAILABLE:
-            pytest.skip("W8A8 block matmul benchmark requires the vLLM INT8 baseline")
-        torch_op = vllm_w8a8_block_int8_matmul
+    if flaggems_vllm.vendor_name == "mthreads":
+        import torchada  # noqa: F401
+
+    if vllm_w8a8_triton_block_scaled_mm is None:
+        pytest.skip("W8A8 block matmul benchmark requires the vLLM Triton baseline")
+
+    # The Triton baseline uses the input dtype for the dot product.
+    if flaggems_vllm.vendor_name in ("thead", "metax", "hygon"):
         dtypes = [torch.int8]
     else:
-        if not VLLM_W8A8_BLOCK_FP8_AVAILABLE:
-            pytest.skip("W8A8 block matmul benchmark requires the vLLM FP8 baseline")
         if not consts.FP8_DTYPES:
             pytest.skip("W8A8 block matmul benchmark requires FP8 support")
-        torch_op = vllm_w8a8_triton_block_scaled_mm
         dtypes = consts.FP8_DTYPES
 
     bench = W8A8BlockMatmulBenchmark(
         op_name="w8a8_block_matmul",
-        torch_op=torch_op,
+        torch_op=vllm_w8a8_triton_block_scaled_mm,
         gems_op=flaggems_vllm.w8a8_block_matmul,
         dtypes=dtypes,
     )

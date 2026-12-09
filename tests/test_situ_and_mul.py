@@ -7,6 +7,8 @@ import torch
 
 from flaggems_vllm import runtime, situ_and_mul
 
+from . import accuracy_utils as utils
+
 pytestmark = pytest.mark.skipif(
     runtime.device.vendor_name != "metax", reason="MetaX implementation"
 )
@@ -38,6 +40,7 @@ def _errors(actual, ref):
 )
 @pytest.mark.parametrize("pattern", ["normal", "zero", "tiny", "saturated"])
 @pytest.mark.parametrize("beta,linear_beta", [(4.0, 25.0), (1.0, -1.0)])
+@pytest.mark.situ_and_mul
 def test_situ_precision_and_shape(m, width, pattern, beta, linear_beta):
     torch.manual_seed(851 + m)
     cpu = torch.randn(m, width).bfloat16()
@@ -56,12 +59,18 @@ def test_situ_precision_and_shape(m, width, pattern, beta, linear_beta):
     a, b = _errors(out, ref), _errors(baseline, ref)
     cap = float(ref.abs().max()) / 128 + 1e-6 if ref.numel() else 1e-6
     assert torch.isfinite(out).all()
-    assert a[0] <= min(cap, b[0] * 1.02 + 1e-6)
+    utils.gems_assert_close(
+        out.cpu().float(), ref.float(), torch.float32, atol=cap, rtol=0
+    )
+    # The shared helper covers pointwise error. Keep the original extra
+    # non-inferiority checks against the materialized FP32 primitive chain.
+    assert a[0] <= b[0] * 1.02 + 1e-6
     assert a[1] <= b[1] * 1.02 + 1e-7
     assert a[2] <= b[2] * 1.02 + 1e-6
-    assert torch.equal(x.cpu().view(torch.int16), cpu.view(torch.int16))
+    utils.gems_assert_equal(x.cpu().view(torch.int16), cpu.view(torch.int16))
 
 
+@pytest.mark.situ_and_mul
 def test_situ_changing_graph_and_positive_zero():
     x = torch.randn(17, 1536, dtype=torch.bfloat16, device="cuda")
     out = torch.empty(17, 768, dtype=x.dtype, device=x.device)
@@ -76,12 +85,17 @@ def test_situ_changing_graph_and_positive_zero():
         graph.replay()
         eager = torch.empty_like(out)
         situ_and_mul(eager, x, 4.0, 25.0)
-        assert torch.equal(eager.view(torch.int16), out.view(torch.int16))
+        utils.gems_assert_equal(
+            eager.cpu().view(torch.int16), out.cpu().view(torch.int16)
+        )
     x.fill_(-0.0)
     graph.replay()
-    assert (out.view(torch.int16) == 0).all()
+    utils.gems_assert_equal(
+        out.cpu().view(torch.int16), torch.zeros_like(out.cpu(), dtype=torch.int16)
+    )
 
 
+@pytest.mark.situ_and_mul
 def test_situ_rejects_alias_dtype_and_stride():
     x = torch.zeros(1, 1536, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError, match="share storage"):
@@ -92,3 +106,27 @@ def test_situ_rejects_alias_dtype_and_stride():
         situ_and_mul(torch.empty(1, 384, dtype=x.dtype, device=x.device), x[:, ::2])
     with pytest.raises(ValueError):
         situ_and_mul(torch.empty(1, 768, dtype=x.dtype, device=x.device), x, 0.0)
+
+
+@pytest.mark.parametrize(
+    "beta,linear_beta", [(True, 25.0), (4.0, False), (False, True)]
+)
+@pytest.mark.situ_and_mul
+def test_situ_rejects_bool(beta, linear_beta):
+    x = torch.zeros((1, 16), dtype=torch.bfloat16, device="cuda")
+    out = torch.full((1, 8), -7.0, dtype=x.dtype, device=x.device)
+    with pytest.raises(TypeError, match="Python scalars"):
+        situ_and_mul(out, x, beta, linear_beta)
+    utils.gems_assert_equal(out.cpu(), torch.full_like(out.cpu(), -7.0))
+
+
+@pytest.mark.situ_and_mul
+def test_out_contract_and_runtime_element_count():
+    from flaggems_vllm.ops.situ_and_mul import _situ_and_mul_kernel
+
+    assert 2 not in _situ_and_mul_kernel.constexprs
+    x = torch.zeros((1, 16), dtype=torch.bfloat16, device="cuda")
+    out = torch.empty((1, 8), dtype=x.dtype, device=x.device)
+    ptr = out.data_ptr()
+    assert situ_and_mul(out, x) is None
+    assert out.data_ptr() == ptr
