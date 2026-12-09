@@ -163,6 +163,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatte
 from flaggems_vllm.runtime.backend._ascend.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill import (
+    qsa_select_paged_prefill,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
 )
@@ -298,6 +301,7 @@ __all__ = [
     "ple_state_scatter_",
     "prepare_compressor_workspace",
     "qsa_prepare",
+    "qsa_select_paged_prefill",
     "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
