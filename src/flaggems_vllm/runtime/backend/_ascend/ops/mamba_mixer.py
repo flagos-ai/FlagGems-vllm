@@ -17,6 +17,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import os
+import threading
+
 import torch
 import triton
 import triton.language as tl
@@ -64,6 +69,34 @@ _MAX_POOLED_SCRATCH_BYTES = 64 << 20
 _KERNEL_PARAM_SPEC: dict[int, tuple[tuple[int, int, bool], ...]] = {}
 _COMPILED_CACHE: dict[tuple, tuple] = {}
 _SCRATCH_POOL: dict[tuple[int, int], torch.Tensor] = {}
+_COMPILE_LOCK = threading.Lock()
+logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _all_blocks_parallel(enabled: bool):
+    """Control TRITON_ALL_BLOCKS_PARALLEL during Ascend kernel compilation.
+
+    flag_gems's sparse_attention sets TRITON_ALL_BLOCKS_PARALLEL=1 process-wide
+    at import time, which miscompiles >40-block decode/scan grids on CANN 9.0.0
+    so block 0 re-executes and corrupts in-place conv_state / ssm_state.
+    Conversely, _ascend_scan_short_prefill_kernel requires auto-blockify loop
+    lowering on CANN 9.0.0 for its dynamic token recurrence.
+    """
+    with _COMPILE_LOCK:
+        had_var = "TRITON_ALL_BLOCKS_PARALLEL" in os.environ
+        saved = os.environ.get("TRITON_ALL_BLOCKS_PARALLEL")
+        if enabled:
+            os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = "1"
+        else:
+            os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
+        try:
+            yield
+        finally:
+            if had_var:
+                os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = saved
+            else:
+                os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
 
 
 def _get_scratch(
@@ -87,6 +120,7 @@ def _launch(
     *,
     dev_idx: int | None = None,
     stream: int | None = None,
+    all_blocks_parallel: bool = False,
     **opts,
 ) -> None:
     """Dispatch a Triton kernel via its cached CompiledKernel to skip binder overhead."""
@@ -96,7 +130,8 @@ def _launch(
     if bool(getattr(enter_hook, "calls", enter_hook)) or bool(
         getattr(exit_hook, "calls", exit_hook)
     ):
-        kernel[grid](*args, **opts)
+        with _all_blocks_parallel(all_blocks_parallel):
+            kernel[grid](*args, **opts)
         return
 
     kid = id(kernel)
@@ -118,7 +153,7 @@ def _launch(
     if stream is None:
         stream = torch_device_fn.current_stream(dev_idx).npu_stream
 
-    key_parts = [kid, dev_idx]
+    key_parts = [kid, dev_idx, all_blocks_parallel]
     if opts:
         key_parts.append(tuple(sorted(opts.items())))
     for idx, kind, spec_align in spec:
@@ -148,10 +183,13 @@ def _launch(
     key = tuple(key_parts)
     entry = _COMPILED_CACHE.get(key)
     if entry is None:
-        ck = kernel.warmup(*args, grid=grid, **opts)
-        ck._init_handles()
-        entry = (ck, ck._run, ck.function, ck.packed_metadata)
-        _COMPILED_CACHE[key] = entry
+        with _all_blocks_parallel(all_blocks_parallel):
+            entry = _COMPILED_CACHE.get(key)
+            if entry is None:
+                ck = kernel.warmup(*args, grid=grid, **opts)
+                ck._init_handles()
+                entry = (ck, ck._run, ck.function, ck.packed_metadata)
+                _COMPILED_CACHE[key] = entry
 
     _, run_fn, fn, packed = entry
     gx = grid[0]
@@ -1712,8 +1750,11 @@ def _ascend_scan_inter_chunk_kernel(
         offs = cid * cs_stride + base_off
         tl.store(CHUNK_INIT_H + offs, state, mask=mask)
         ca = tl.load(CHUNK_A + offs, mask=mask, other=1.0)
+        # Consume `state * ca` before loading `ch_val` so CANN 9.0.0 BiShengHIR
+        # (with multibuffer=False) reuses `ca`'s UB buffer instead of aliasing `state`.
+        state = state * ca
         ch_val = tl.load(CHUNK_H + offs, mask=mask, other=0.0)
-        state = state * ca + ch_val
+        state = state + ch_val
 
     if HAS_SSM_STATE:
         if slot_valid and (c_end > c_start):
@@ -1949,6 +1990,7 @@ def mamba_mixer(
     null_block_id: int = 0,
 ) -> torch.Tensor:
     """Run the Mamba-1 mixer on Ascend 910B4 with optimized Triton kernels."""
+    logger.debug("GEMS_ASCEND MAMBA_MIXER")
     if hidden_states.ndim != 2:
         raise ValueError("hidden_states must have shape [total_tokens, hidden_size]")
     dtype = hidden_states.dtype
@@ -2388,37 +2430,38 @@ def mamba_mixer(
                     stream=stream,
                 )
             else:
-                _mamba_conv1d_varlen_kernel[
-                    (num_sequences, triton.cdiv(intermediate_size, 16))
-                ](
-                    projected,
-                    conv1d_weight,
-                    conv1d_bias,
-                    conv_state,
-                    query_start_loc,
-                    cache_indices,
-                    has_initial_state,
-                    conv_out,
-                    total_tokens,
-                    intermediate_size,
-                    num_sequences,
-                    conv_w_stride_i,
-                    conv_w_stride_k,
-                    conv_s_slot,
-                    conv_s_i,
-                    conv_s_k,
-                    HAS_BIAS=conv1d_bias is not None,
-                    HAS_CONV_STATE=has_cache,
-                    HAS_QUERY_START_LOC=has_qsl,
-                    HAS_CACHE_INDICES=has_cache_indices,
-                    HAS_INITIAL_STATE_PTR=has_init_ptr,
-                    INIT_ALL_TRUE=init_all_true,
-                    IS_DECODE=True,
-                    APPLY_SILU=apply_silu,
-                    NULL_BLOCK_ID=null_block_id,
-                    KERNEL_SIZE=kernel_size,
-                    BLOCK_I=16,
-                )
+                with _all_blocks_parallel(False):
+                    _mamba_conv1d_varlen_kernel[
+                        (num_sequences, triton.cdiv(intermediate_size, 16))
+                    ](
+                        projected,
+                        conv1d_weight,
+                        conv1d_bias,
+                        conv_state,
+                        query_start_loc,
+                        cache_indices,
+                        has_initial_state,
+                        conv_out,
+                        total_tokens,
+                        intermediate_size,
+                        num_sequences,
+                        conv_w_stride_i,
+                        conv_w_stride_k,
+                        conv_s_slot,
+                        conv_s_i,
+                        conv_s_k,
+                        HAS_BIAS=conv1d_bias is not None,
+                        HAS_CONV_STATE=has_cache,
+                        HAS_QUERY_START_LOC=has_qsl,
+                        HAS_CACHE_INDICES=has_cache_indices,
+                        HAS_INITIAL_STATE_PTR=has_init_ptr,
+                        INIT_ALL_TRUE=init_all_true,
+                        IS_DECODE=True,
+                        APPLY_SILU=apply_silu,
+                        NULL_BLOCK_ID=null_block_id,
+                        KERNEL_SIZE=kernel_size,
+                        BLOCK_I=16,
+                    )
         elif conv_w_stride_k == 1 and (not has_cache or conv_s_k == 1 or conv_s_i == 1):
             if total_tokens >= 256:
                 bt_conv, bi_conv = 256, 32
@@ -2436,6 +2479,8 @@ def mamba_mixer(
                 and bt_conv >= 256
                 and (intermediate_size % bi_conv) == 0
             )
+            # FP32 Conv1D tiles exceed CANN 9.0.0's 192 KiB UB when auto multi-buffered.
+            conv_opts = {"multibuffer": False} if dtype == torch.float32 else {}
             if use_parallel_conv:
                 conv_t_grid = (
                     num_sequences
@@ -2477,6 +2522,7 @@ def mamba_mixer(
                     ),
                     dev_idx=dev_idx,
                     stream=stream,
+                    **conv_opts,
                 )
             else:
                 max_conv_chunks = triton.cdiv(total_tokens, bt_conv) + num_sequences
@@ -2536,6 +2582,7 @@ def mamba_mixer(
                     ),
                     dev_idx=dev_idx,
                     stream=stream,
+                    **conv_opts,
                 )
             if has_cache and not update_conv_inline:
                 _launch(
@@ -2567,37 +2614,38 @@ def mamba_mixer(
                     stream=stream,
                 )
         else:
-            _mamba_conv1d_varlen_kernel[
-                (num_sequences, triton.cdiv(intermediate_size, 16))
-            ](
-                projected,
-                conv1d_weight,
-                conv1d_bias,
-                conv_state,
-                query_start_loc,
-                cache_indices,
-                has_initial_state,
-                conv_out,
-                total_tokens,
-                intermediate_size,
-                num_sequences,
-                conv_w_stride_i,
-                conv_w_stride_k,
-                conv_s_slot,
-                conv_s_i,
-                conv_s_k,
-                HAS_BIAS=conv1d_bias is not None,
-                HAS_CONV_STATE=has_cache,
-                HAS_QUERY_START_LOC=has_qsl,
-                HAS_CACHE_INDICES=has_cache_indices,
-                HAS_INITIAL_STATE_PTR=has_init_ptr,
-                INIT_ALL_TRUE=init_all_true,
-                IS_DECODE=False,
-                APPLY_SILU=apply_silu,
-                NULL_BLOCK_ID=null_block_id,
-                KERNEL_SIZE=kernel_size,
-                BLOCK_I=16,
-            )
+            with _all_blocks_parallel(False):
+                _mamba_conv1d_varlen_kernel[
+                    (num_sequences, triton.cdiv(intermediate_size, 16))
+                ](
+                    projected,
+                    conv1d_weight,
+                    conv1d_bias,
+                    conv_state,
+                    query_start_loc,
+                    cache_indices,
+                    has_initial_state,
+                    conv_out,
+                    total_tokens,
+                    intermediate_size,
+                    num_sequences,
+                    conv_w_stride_i,
+                    conv_w_stride_k,
+                    conv_s_slot,
+                    conv_s_i,
+                    conv_s_k,
+                    HAS_BIAS=conv1d_bias is not None,
+                    HAS_CONV_STATE=has_cache,
+                    HAS_QUERY_START_LOC=has_qsl,
+                    HAS_CACHE_INDICES=has_cache_indices,
+                    HAS_INITIAL_STATE_PTR=has_init_ptr,
+                    INIT_ALL_TRUE=init_all_true,
+                    IS_DECODE=False,
+                    APPLY_SILU=apply_silu,
+                    NULL_BLOCK_ID=null_block_id,
+                    KERNEL_SIZE=kernel_size,
+                    BLOCK_I=16,
+                )
 
         # ---- x_proj & optional 3-way RMSNorm ----
         _linear(
@@ -2729,6 +2777,7 @@ def mamba_mixer(
                 ),
                 dev_idx=dev_idx,
                 stream=stream,
+                all_blocks_parallel=True,
                 multibuffer=False,
             )
         else:
@@ -2742,43 +2791,44 @@ def mamba_mixer(
             )
 
             if is_decode:
-                _mamba_selective_scan_varlen_kernel[
-                    (num_sequences, triton.cdiv(intermediate_size, 8))
-                ](
-                    projected,
-                    conv_out,
-                    ssm_params,
-                    dt,
-                    A,
-                    D,
-                    dt_proj_bias,
-                    ssm_state,
-                    query_start_loc,
-                    cache_indices,
-                    has_initial_state,
-                    scan_out,
-                    total_tokens,
-                    intermediate_size,
-                    num_sequences,
-                    time_step_rank,
-                    params_width,
-                    A.stride(0),
-                    A.stride(1),
-                    ssm_s_slot,
-                    ssm_s_i,
-                    ssm_s_s,
-                    HAS_DT_BIAS=dt_proj_bias is not None,
-                    HAS_SSM_STATE=has_cache,
-                    HAS_QUERY_START_LOC=has_qsl,
-                    HAS_CACHE_INDICES=has_cache_indices,
-                    HAS_INITIAL_STATE_PTR=has_init_ptr,
-                    INIT_ALL_TRUE=init_all_true,
-                    IS_DECODE=True,
-                    NULL_BLOCK_ID=null_block_id,
-                    STATE_SIZE=state_size,
-                    BLOCK_S=block_s,
-                    BLOCK_I=8,
-                )
+                with _all_blocks_parallel(False):
+                    _mamba_selective_scan_varlen_kernel[
+                        (num_sequences, triton.cdiv(intermediate_size, 8))
+                    ](
+                        projected,
+                        conv_out,
+                        ssm_params,
+                        dt,
+                        A,
+                        D,
+                        dt_proj_bias,
+                        ssm_state,
+                        query_start_loc,
+                        cache_indices,
+                        has_initial_state,
+                        scan_out,
+                        total_tokens,
+                        intermediate_size,
+                        num_sequences,
+                        time_step_rank,
+                        params_width,
+                        A.stride(0),
+                        A.stride(1),
+                        ssm_s_slot,
+                        ssm_s_i,
+                        ssm_s_s,
+                        HAS_DT_BIAS=dt_proj_bias is not None,
+                        HAS_SSM_STATE=has_cache,
+                        HAS_QUERY_START_LOC=has_qsl,
+                        HAS_CACHE_INDICES=has_cache_indices,
+                        HAS_INITIAL_STATE_PTR=has_init_ptr,
+                        INIT_ALL_TRUE=init_all_true,
+                        IS_DECODE=True,
+                        NULL_BLOCK_ID=null_block_id,
+                        STATE_SIZE=state_size,
+                        BLOCK_S=block_s,
+                        BLOCK_I=8,
+                    )
             elif total_tokens < _SHORT_PREFILL_MAX_TOKENS:
                 bi_short = 64 if block_s <= 32 else 32
                 _launch(
@@ -2823,6 +2873,7 @@ def mamba_mixer(
                     ),
                     dev_idx=dev_idx,
                     stream=stream,
+                    all_blocks_parallel=True,
                     multibuffer=False,
                 )
             else:
@@ -2893,6 +2944,7 @@ def mamba_mixer(
                     ),
                     dev_idx=dev_idx,
                     stream=stream,
+                    multibuffer=False,
                 )
                 _launch(
                     _ascend_scan_inter_chunk_kernel,
@@ -2955,6 +3007,7 @@ def mamba_mixer(
                     ),
                     dev_idx=dev_idx,
                     stream=stream,
+                    multibuffer=False,
                 )
 
         # ---- out_proj ----

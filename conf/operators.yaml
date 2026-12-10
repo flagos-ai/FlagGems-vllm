@@ -1401,6 +1401,7 @@ ops:
     Includes an Ascend specialization for the full BF16 workload, validated on 910B4-1.
     Includes a Moore Threads MUSA specialization for the BF16 workload.
     Includes a T-Head PPU specialization with software E4M3FN encoding.
+    Includes a Hygon specialization for the BF16 workload, validated on BW1000.
   for:
     - vllm.models.deepseek_v32.common.kernels.fused_q
   labels:
@@ -2925,6 +2926,21 @@ ops:
   kind: [NeuralNetwork]
   stages:
     - alpha: '5.4'
+- id: recompute_w_u_fwd
+  description: |
+    Recomputes chunked WY representation outputs (w, u) and chunk-end gated
+    keys (kg) for Kimi Delta Attention (KDA) linear attention forward pass.
+  for:
+    - vllm.model_executor.layers.fla.ops.kda.recompute_w_u_fwd
+    - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.recompute_w_u_fwd
+  labels:
+    - fused
+    - FLA
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - beta: '0.4'
 - id: reglu
   description: 'Rectified Gated Linear Unit is a variant of GLU that uses ReLU instead
     of the sigmoid function for gating.
@@ -3166,6 +3182,31 @@ ops:
   - Activation
   stages:
   - stable: '2.0'
+- id: silu_and_mul_quant
+  description: A fused operator that applies SiLU-and-multiply and quantizes the result to FP8 in one pass, or to INT8 on back ends without FP8 storage support (e.g. Ascend 910B), where the same per-tensor scaled value is stored with the vLLM-Ascend encoding (rounded onto the fp16 grid, truncated toward zero, saturated to [-128, 127]) or, on builds without a saturating cast, the exact round-half-to-even one.
+  for:
+  - silu_and_mul_quant
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - beta: '5.3'
+- id: silu_and_mul_quant_out
+  description: A variant of `silu_and_mul_quant` with an extra `out` argument; the output dtype picks FP8 storage, or INT8 where the back end has no FP8 storage support.
+  for:
+  - silu_and_mul_quant.out
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - beta: '5.3'
+
 - id: silu_and_mul_with_clamp
   description: A custom operator in vLLM as activation function for SwiGLU.
   for:
