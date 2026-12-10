@@ -18,10 +18,6 @@ import torch
 # vLLM imports (baseline). Optional: when vllm is not installed (e.g. in CI),
 # the entire benchmark is skipped via the skipif marker below.
 try:
-    import vllm._custom_ops as vllm_ops
-    from vllm.model_executor.layers.fused_moe.fused_marlin_moe import (
-        fused_marlin_moe as vllm_fused_marlin_moe,
-    )
     from vllm.model_executor.layers.quantization.utils.marlin_utils import (
         marlin_permute_scales,
     )
@@ -29,6 +25,12 @@ try:
         mxfp4_marlin_process_scales,
     )
     from vllm.scalar_type import scalar_types
+
+    from .test_fused_marlin_moe_w4a16_int4 import (
+        nvidia_marlin_inputs,
+        repack,
+        vllm_fused_marlin_moe,
+    )
 
     VLLM_QUANT_TYPE_FP4 = scalar_types.float4_e2m1f
     HAS_VLLM_FUSED_MARLIN_MOE = True
@@ -304,9 +306,7 @@ def _marlin_mxfp4_quantize_per_expert(w_fp, dtype):
         nib, sc = _quantize_mxfp4_2d(w_fp[e], MXFP4_GROUP_SIZE)
         packed = (nib[:, 1::2] * 16 + nib[:, ::2]).to(torch.uint8)
         perm = torch.empty(0, dtype=torch.int, device=w_fp.device)
-        qw = vllm_ops.gptq_marlin_repack(
-            packed.view(torch.int32).T.contiguous(), perm, in_dim, out_dim, 4, False
-        )
+        qw = repack(packed.view(torch.int32).T.contiguous(), perm, in_dim, out_dim, 4)
         ms = marlin_permute_scales(
             sc.T.to(dtype), in_dim, out_dim, MXFP4_GROUP_SIZE, False
         )
@@ -347,6 +347,15 @@ class FusedMarlinMoEW4A16MXFP4Benchmark(base.Benchmark):
         ]
 
     def get_input_iter(self, cur_dtype):
+        if flaggems_vllm.vendor_name == "nvidia":
+
+            def encode(w):
+                q, scales = _mxfp4_quantize_per_expert(w)
+                native_q, native_scales = _marlin_mxfp4_quantize_per_expert(w, w.dtype)
+                return q, scales, native_q, native_scales
+
+            yield from nvidia_marlin_inputs(self.shapes, cur_dtype, encode)
+            return
         if flaggems_vllm.vendor_name == "hygon":
             yield from self._get_hygon_input_iter(cur_dtype)
             return

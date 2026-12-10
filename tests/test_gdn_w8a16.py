@@ -119,7 +119,6 @@ def test_gdn_w8a16_accuracy(h, hv, n, t):
     q, k, v, g, beta, cu, indices = make_inputs(n, t, h, hv, torch.bfloat16)
     initial = torch.zeros(n, hv, 128, 128, device=q.device, dtype=q.dtype)
     fp8, scales = quantize_gdn_state_fp8(initial)
-    expected, expected_state = reference(q, k, v, g, beta, initial, n, t)
     actual, returned_fp8, returned_scale = flaggems_vllm.gdn_w8a16(
         q,
         k,
@@ -135,9 +134,26 @@ def test_gdn_w8a16_accuracy(h, hv, n, t):
         max_sequence_length=t,
     )
     assert returned_fp8 is fp8 and returned_scale is scales
-    restored = dequantize_gdn_state_fp8(fp8, scales)
-    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-3, rtol=5e-2)
-    torch.testing.assert_close(restored, expected_state, atol=2e-2, rtol=0.25)
+    # Validate independent sequences in batches. Materializing several full
+    # FP32 states for a 16K-sequence decode leaves little room for later JITs.
+    for start in range(0, n, 128):
+        stop = min(n, start + 128)
+        seq = slice(start * t, stop * t)
+        expected, expected_state = reference(
+            q[:, seq],
+            k[:, seq],
+            v[:, seq],
+            g[:, seq],
+            beta[:, seq],
+            initial[start:stop],
+            stop - start,
+            t,
+        )
+        restored = dequantize_gdn_state_fp8(fp8[start:stop], scales[start:stop])
+        torch.testing.assert_close(
+            actual[:, seq].float(), expected.float(), atol=2e-3, rtol=5e-2
+        )
+        torch.testing.assert_close(restored, expected_state, atol=2e-2, rtol=0.25)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -502,7 +518,7 @@ def torch_int8_state_gdn_decode(
     )
 
 
-def build_int8_gdn_decode_inputs(shape, dtype, reduction=128):
+def build_int8_gdn_decode_inputs(shape, dtype, reduction=128, separate_qkv=False):
     tokens, packed, heads, columns = shape
     device = flaggems_vllm.device
     mixed = torch.randn((tokens, packed), device=device, dtype=dtype)
@@ -523,6 +539,16 @@ def build_int8_gdn_decode_inputs(shape, dtype, reduction=128):
     shared = (mixed, a, b, A_log, dt_bias, reduction**-0.5)
     reference_args = (*shared, reference_state, reference_output, indices, True)
     gems_args = (*shared, state, scales, output, indices, True)
+    if separate_qkv:
+        query_dim = (packed - heads * columns) // 2
+        query_heads = query_dim // reduction
+        query, key, value = mixed.split((query_dim, query_dim, heads * columns), dim=1)
+        qkv = (
+            query.reshape(1, tokens, query_heads, reduction).contiguous(),
+            key.reshape(1, tokens, query_heads, reduction).contiguous(),
+            value.reshape(1, tokens, heads, columns).contiguous(),
+        )
+        gems_args = (qkv, *gems_args[1:])
     return torch_int8_state_gdn_decode, reference_args, gems_args
 
 
@@ -705,14 +731,18 @@ def test_int8_state_gdn_prefill_independent_calls(
     reason="backend does not export INT8-state GDN",
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("tokens", [1, 3, 49])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 49])
 @pytest.mark.parametrize("steps", [1, 32])
 @pytest.mark.parametrize("dimensions", [(8192, 32, 128, 128), (100, 2, 17, 33)])
-def test_int8_state_gdn_decode(dtype, tokens, steps, dimensions, caplog):
+@pytest.mark.parametrize("separate_qkv", [False, True])
+def test_int8_state_gdn_decode(dtype, tokens, steps, dimensions, separate_qkv, caplog):
     torch.manual_seed(42)
     packed, heads, columns, reduction = dimensions
     baseline, reference_args, gems_args = build_int8_gdn_decode_inputs(
-        (tokens, packed, heads, columns), dtype, reduction=reduction
+        (tokens, packed, heads, columns),
+        dtype,
+        reduction=reduction,
+        separate_qkv=separate_qkv,
     )
     reference_args = list(reference_args)
     reference_args[6] = reference_args[6].float()
@@ -742,10 +772,11 @@ def test_int8_state_gdn_decode(dtype, tokens, steps, dimensions, caplog):
     reason="backend does not export INT8-state GDN",
 )
 @pytest.mark.parametrize("tokens", [0, 2])
-def test_int8_state_gdn_null_slots(tokens):
+@pytest.mark.parametrize("separate_qkv", [False, True])
+def test_int8_state_gdn_null_slots(tokens, separate_qkv):
     torch.manual_seed(42)
     baseline, reference_args, gems_args = build_int8_gdn_decode_inputs(
-        (tokens, 8192, 32, 128), torch.bfloat16
+        (tokens, 8192, 32, 128), torch.bfloat16, separate_qkv=separate_qkv
     )
     gems_args[-2].zero_()
     old_state = gems_args[6].clone()
