@@ -143,6 +143,17 @@ chunk_kda_fwd_intra_token_parallel:
     - [1, 32, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024]
   shape_desc: "B, H, sequence_lengths... (packed when multiple)"
 
+recompute_w_u_fwd:
+  shapes:
+    - [1, 23, 64, 128, 128, 64, 4, 19]
+    - [1, 448, 32, 128, 128, 64, 64, 127, 257]
+    - [1, 4096, 32, 128, 128, 64, 1024, 1024, 1024, 1024]
+    - [1, 8192, 32, 128, 128, 64]
+    - [1, 8192, 64, 128, 128, 64]
+    - [1, 8192, 64, 128, 128, 64, 1300, 547, 2048, 963, 271, 3063]
+    - [1, 8192, 96, 128, 128, 64]
+  shape_desc: "B, T, H, K, V, BT, seq_lens... (seq_lens omitted for single sequence)"
+
 fused_indexer_weight_scale:
   # Native GLM-5.3-Flash calls with dummy weights; top 10 by descending count.
   shapes:
