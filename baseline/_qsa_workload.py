@@ -248,7 +248,7 @@ def _ascend_cache(blocks, device, seed):
     return key, torch.randn_like(key)
 
 
-def build_ascend_case(path, case, device):
+def build_ascend_case(path, case, device, *, request_lengths=None):
     case_id, rows, old_blocks, requests, _calls = case
     blocks = old_blocks * 784 // 128
     base_seed = 7800 if path == "fia" else 2026
@@ -277,12 +277,19 @@ def build_ascend_case(path, case, device):
             lengths,
         )
 
-    base, remainder = divmod(rows, requests)
-    q_lengths = tuple(base + (req < remainder) for req in range(requests))
-    q_pages = sum((length + 127) // 128 for length in q_lengths)
-    prefix = min(4064, (blocks - q_pages) // requests * 128)
-    kv_lengths = tuple(length + prefix for length in q_lengths)
-    pos = [i for length in q_lengths for i in range(prefix + 1, prefix + length + 1)]
+    if request_lengths is None:
+        base, remainder = divmod(rows, requests)
+        q_lengths = tuple(base + (req < remainder) for req in range(requests))
+        q_pages = sum((length + 127) // 128 for length in q_lengths)
+        prefix = min(4064, (blocks - q_pages) // requests * 128)
+        kv_lengths = tuple(length + prefix for length in q_lengths)
+    else:
+        q_lengths, kv_lengths = request_lengths
+    pos = [
+        i
+        for q_length, kv_length in zip(q_lengths, kv_lengths)
+        for i in range(kv_length - q_length + 1, kv_length + 1)
+    ]
     visible = torch.tensor(pos, device=device, dtype=torch.int32)
     full = (visible // 4).clamp_min(1)[:, None]
     count = full.clamp_max(512)
@@ -297,3 +304,54 @@ def build_ascend_case(path, case, device):
         slots < counts[:, None], physical[logical.clamp_max(blocks - 1).long()], -1
     )
     return q, key, value, compact, table, visible, q_lengths, kv_lengths
+
+
+def build_auto_inputs(case, request_lengths, phases, device):
+    if request_lengths is None and not any(phases):
+        q, key, value, compact, table, request, position, lengths = build_ascend_case(
+            "gbsa", case, device
+        )
+        kv_lengths = (65536,) * len(phases)
+        q_lengths = (1,) * len(phases)
+    else:
+        q, key, value, compact, table, visible, q_lengths, kv_lengths = (
+            build_ascend_case("fia", case, device, request_lengths=request_lengths)
+        )
+        # Keep the same set of selected tokens on older candidate kernels that
+        # reserve one complete-group slot when a partial causal tail is visible.
+        compact[:, 511] = torch.where(visible % 4 == 0, compact[:, 511], -1)
+        lengths = torch.tensor(kv_lengths, dtype=torch.int32, device=device)
+        request = torch.repeat_interleave(
+            torch.arange(len(phases), dtype=torch.int32, device=device),
+            torch.tensor(q_lengths, device=device),
+            output_size=len(q),
+        )
+        position = visible - 1
+    return (
+        (q, key, value, compact, table, request, position, lengths),
+        q_lengths,
+        kv_lengths,
+    )
+
+
+def reference_sample(inputs, rows):
+    q, k, v, compact, table, request, position, lengths = inputs
+    expected = []
+    for row in rows:
+        req = int(request[row].item())
+        visible = min(int(position[row].item()) + 1, int(lengths[req].item()))
+        group = compact[row, :512].cpu().long()
+        group = group[(group >= 0) & (group < visible // 4)]
+        tokens = (group[:, None] * 4 + torch.arange(4)).flatten()
+        if visible % 4:
+            tokens = torch.cat((tokens, torch.arange(visible // 4 * 4, visible)))
+        if not len(tokens):
+            expected.append(torch.zeros(q.shape[1:], dtype=torch.float32))
+            continue
+        pages = table[req, (tokens // 128).to(q.device)].long()
+        offsets = (tokens % 128).to(q.device)
+        keys = k[pages, offsets, 0].cpu().float()
+        values = v[pages, offsets, 0].cpu().float()
+        scores = q[row].cpu().float() @ keys.T * (q.shape[-1] ** -0.5)
+        expected.append(scores.softmax(dim=-1) @ values)
+    return torch.stack(expected)

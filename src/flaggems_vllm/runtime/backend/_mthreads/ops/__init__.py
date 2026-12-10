@@ -73,7 +73,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.qsa import qwen4_store_qsa_kv_r
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._mthreads.ops.qsa_sparse_paged_attention import (
-    qsa_sparse_paged_attention,
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,

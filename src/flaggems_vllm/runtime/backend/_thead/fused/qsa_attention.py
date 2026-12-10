@@ -266,6 +266,7 @@ def _bf16_small_merge(
     SPLITS: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HAS_OUTPUT_GATE: tl.constexpr = True,
 ):
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -289,12 +290,13 @@ def _bf16_small_merge(
     result = tl.where(
         denominator > 0.0, numerator / tl.maximum(denominator, 1.0e-20), 0.0
     )
-    gate_value = tl.load(
-        gate + (row * (GROUP * KV_HEADS) + head) * HEAD_DIM + d,
-        mask=d < HEAD_DIM,
-        other=0.0,
-    ).to(tl.float32)
-    result = result.to(out.dtype.element_ty).to(tl.float32) * tl.sigmoid(gate_value)
+    if HAS_OUTPUT_GATE:
+        gate_value = tl.load(
+            gate + (row * (GROUP * KV_HEADS) + head) * HEAD_DIM + d,
+            mask=d < HEAD_DIM,
+            other=0.0,
+        ).to(tl.float32)
+        result = result.to(out.dtype.element_ty).to(tl.float32) * tl.sigmoid(gate_value)
     tl.store(
         out + row * stride_row + head * stride_head + d * stride_dim,
         result,
@@ -325,19 +327,21 @@ def _bf16_small_attention(
         logical_indices,
         block_table,
         token_to_req,
-        output_gate,
     )
-    if any(x.device != q.device for x in tensors):
+    if any(x.device != q.device for x in tensors) or (
+        output_gate is not None and output_gate.device != q.device
+    ):
         raise ValueError("All tensors must be on the query device")
     if any(
         x.dtype != torch.int32 for x in (logical_indices, block_table, token_to_req)
     ):
         raise ValueError("Indices, block table and request mapping must be int32")
-    if not output_gate.is_contiguous() or output_gate.numel() != q.numel():
+    if output_gate is not None and (
+        not output_gate.is_contiguous() or output_gate.numel() != q.numel()
+    ):
         raise ValueError(
             "Gate must be contiguous and contain one value per query element"
         )
-    gate = output_gate.view_as(q)
     if out is None:
         out = torch.empty_like(q)
     if out.shape != q.shape or out.dtype != q.dtype or out.device != q.device:
@@ -391,7 +395,7 @@ def _bf16_small_attention(
         maxima,
         norms,
         out,
-        gate,
+        out if output_gate is None else output_gate.view_as(q),
         *out.stride(),
         GROUP=6,
         KV_HEADS=1,
@@ -400,6 +404,7 @@ def _bf16_small_attention(
         SPLITS=split,
         BLOCK_S=split,
         BLOCK_D=256,
+        HAS_OUTPUT_GATE=output_gate is not None,
         num_warps=4,
     )
     return out
@@ -448,6 +453,7 @@ def _bf16_qsa_kernel(
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
     CONTIGUOUS_K: tl.constexpr = False,
+    HAS_OUTPUT_GATE: tl.constexpr = True,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -587,15 +593,18 @@ def _bf16_qsa_kernel(
         # Preserve the unfused path's BF16 attention-output rounding before
         # applying the gate in FP32.
         normalized_output = normalized_output.to(output_ptr.dtype.element_ty)
-        output_gate = tl.load(
-            output_gate_ptr
-            + row * stride_output_gate_row
-            + (first_head + head_offsets[:, None]) * stride_output_gate_head
-            + dim_offsets[None, :],
-            mask=output_mask,
-            other=0.0,
-        ).to(tl.float32)
-        normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(output_gate)
+        if HAS_OUTPUT_GATE:
+            output_gate = tl.load(
+                output_gate_ptr
+                + row * stride_output_gate_row
+                + (first_head + head_offsets[:, None]) * stride_output_gate_head
+                + dim_offsets[None, :],
+                mask=output_mask,
+                other=0.0,
+            ).to(tl.float32)
+            normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(
+                output_gate
+            )
         tl.store(
             output_ptr
             + row * stride_output_row
@@ -641,6 +650,7 @@ def _bf16_merge_kernel(
     NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
+    HAS_OUTPUT_GATE: tl.constexpr = True,
 ) -> None:
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -670,13 +680,14 @@ def _bf16_merge_kernel(
     # Preserve the unfused path's BF16 attention-output rounding before
     # applying the gate in FP32.
     merged = merged.to(output_ptr.dtype.element_ty)
-    output_gate = tl.load(
-        output_gate_ptr
-        + row * stride_output_gate_row
-        + head * stride_output_gate_head
-        + dim_offsets
-    ).to(tl.float32)
-    merged = merged.to(tl.float32) * tl.sigmoid(output_gate)
+    if HAS_OUTPUT_GATE:
+        output_gate = tl.load(
+            output_gate_ptr
+            + row * stride_output_gate_row
+            + head * stride_output_gate_head
+            + dim_offsets
+        ).to(tl.float32)
+        merged = merged.to(tl.float32) * tl.sigmoid(output_gate)
     tl.store(
         output_ptr + row * stride_output_row + head * stride_output_head + dim_offsets,
         merged,
@@ -754,8 +765,10 @@ def _bf16_attention(
         raise ValueError("QSA sparse output must match its query")
     assert out.dtype == q.dtype and out.device == q.device
     assert out.stride(2) == 1
-    assert output_gate.is_contiguous()
-    output_gate_view = output_gate.view_as(q)
+    output_gate_view = out
+    if output_gate is not None:
+        assert output_gate.is_contiguous()
+        output_gate_view = output_gate.view_as(q)
     if not q.shape[0]:
         return out
 
@@ -829,6 +842,7 @@ def _bf16_attention(
         BLOCK_N=block_n,
         IS_FP8=is_fp8,
         CONTIGUOUS_K=_BF16_CONTIGUOUS_K and not is_fp8,
+        HAS_OUTPUT_GATE=output_gate is not None,
         num_warps=partial_warps,
         num_stages=_BF16_STAGES,
     )
@@ -849,6 +863,7 @@ def _bf16_attention(
         NUM_QUERY_HEADS=q.shape[1],
         NUM_SPLITS=num_splits,
         BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+        HAS_OUTPUT_GATE=output_gate is not None,
         num_warps=2,
         num_stages=1,
     )
@@ -932,6 +947,7 @@ def _fp8_qsa_kernel(
     NUM_TILES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    HAS_OUTPUT_GATE: tl.constexpr = True,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -1095,15 +1111,18 @@ def _fp8_qsa_kernel(
         # Preserve the unfused path's BF16 attention-output rounding before
         # applying the gate in FP32.
         normalized_output = normalized_output.to(output_ptr.dtype.element_ty)
-        output_gate = tl.load(
-            output_gate_ptr
-            + row * stride_output_gate_row
-            + (first_head + head_offsets[:, None]) * stride_output_gate_head
-            + dim_offsets[None, :],
-            mask=output_mask,
-            other=0.0,
-        ).to(tl.float32)
-        normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(output_gate)
+        if HAS_OUTPUT_GATE:
+            output_gate = tl.load(
+                output_gate_ptr
+                + row * stride_output_gate_row
+                + (first_head + head_offsets[:, None]) * stride_output_gate_head
+                + dim_offsets[None, :],
+                mask=output_mask,
+                other=0.0,
+            ).to(tl.float32)
+            normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(
+                output_gate
+            )
         tl.store(
             output_ptr
             + row * stride_output_row
@@ -1149,6 +1168,7 @@ def _fp8_merge_kernel(
     NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
+    HAS_OUTPUT_GATE: tl.constexpr = True,
 ) -> None:
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -1178,13 +1198,14 @@ def _fp8_merge_kernel(
     # Preserve the unfused path's BF16 attention-output rounding before
     # applying the gate in FP32.
     merged = merged.to(output_ptr.dtype.element_ty)
-    output_gate = tl.load(
-        output_gate_ptr
-        + row * stride_output_gate_row
-        + head * stride_output_gate_head
-        + dim_offsets
-    ).to(tl.float32)
-    merged = merged.to(tl.float32) * tl.sigmoid(output_gate)
+    if HAS_OUTPUT_GATE:
+        output_gate = tl.load(
+            output_gate_ptr
+            + row * stride_output_gate_row
+            + head * stride_output_gate_head
+            + dim_offsets
+        ).to(tl.float32)
+        merged = merged.to(tl.float32) * tl.sigmoid(output_gate)
     tl.store(
         output_ptr + row * stride_output_row + head * stride_output_head + dim_offsets,
         merged,
@@ -1270,8 +1291,10 @@ def _fp8_attention(
         raise ValueError("QSA sparse output must match its query")
     assert out.dtype == q.dtype and out.device == q.device
     assert out.stride(2) == 1
-    assert output_gate.is_contiguous()
-    output_gate_view = output_gate.view_as(q)
+    output_gate_view = out
+    if output_gate is not None:
+        assert output_gate.is_contiguous()
+        output_gate_view = output_gate.view_as(q)
     if not q.shape[0]:
         return out
 
@@ -1339,6 +1362,7 @@ def _fp8_attention(
         NUM_TILES=num_tiles,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
+        HAS_OUTPUT_GATE=output_gate is not None,
         num_warps=partial_warps,
         num_stages=2,
     )
@@ -1359,6 +1383,7 @@ def _fp8_attention(
         NUM_QUERY_HEADS=q.shape[1],
         NUM_SPLITS=num_splits,
         BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+        HAS_OUTPUT_GATE=output_gate is not None,
         num_warps=2,
         num_stages=1,
     )
@@ -1458,7 +1483,7 @@ def qsa_sparse_paged_attention(
 
 
 @functools.wraps(_packed_qsa_sparse_paged_attention)
-def qsa_sparse_paged_attention_dispatch(*args, **kwargs):
+def qsa_sparse_paged_attention_vllm(*args, **kwargs):
     """Route the packed vLLM interface while keeping legacy PPU calls working."""
     if (
         "output_gate" in kwargs

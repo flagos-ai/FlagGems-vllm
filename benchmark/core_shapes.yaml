@@ -816,6 +816,27 @@ flash_mla_sparse_fwd_w8a8:
     - [12, 64, 512, 1114624, 1, 640, 512, false, false, 17]
     - [12, 64, 512, 98816, 1, 8320, 512, false, false, 18]
     - [4112, 64, 512, 66048, 1, 128, 512, false, false, 19]
+_RecordedQSABenchmark:
+  shape_desc: query rows, physical KV pages, requests, recorded call count
+  shapes:
+    - [1, 512, 1, 96]
+    - [40, 512, 40, 96]
+    - [184, 512, 184, 96]
+    - [6177, 2712, 57, 48]
+    - [16384, 2712, 10, 96]
+    - [16384, 2712, 2048, 48]
+
+AscendQSARecordedBenchmark:
+  shape_desc: query rows, physical KV pages, requests, recorded call count
+  shapes:
+    - [1, 512, 1, 96]
+    - [128, 512, 128, 96]
+    - [512, 2712, 512, 192]
+    - [902, 2712, 451, 48]
+    - [16384, 2712, 4, 96]
+    - [16384, 2712, 6, 96]
+    - [16384, 2712, 2048, 48]
+
 qsa_sparse_paged_attention:
   shapes:
     # From Qwen3.8-Flash-Next-FP8 production captures.

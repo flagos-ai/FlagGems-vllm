@@ -145,7 +145,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import
     qsa_fia_attention,
     qsa_fia_paged_attention,
     qsa_gbsa_attention,
-    qsa_sparse_paged_attention,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,

@@ -157,6 +157,15 @@ def test_qsa_vendor_entry(rows, prefill, fp8):
     result = op(*args, out=out, **kwargs)
     assert result is out
     torch.testing.assert_close(out.cpu(), expected, atol=0.02, rtol=0.016)
+    if VENDOR == "metax" and fp8:
+        from flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention import (
+            qsa_sparse_paged_attention,
+        )
+
+        backend_out = torch.full_like(q, float("nan"))
+        result = qsa_sparse_paged_attention(*args, out=backend_out, **kwargs)
+        assert result is backend_out
+        torch.testing.assert_close(backend_out, out, atol=0, rtol=0)
 
 
 def _vendor_qsa_reference(args, kwargs, byte_fp8=False):
@@ -802,7 +811,6 @@ def test_qsa_ascend_public_entry(path, use_prefill):
     from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
         QSAFIAMetadata,
         QSAGBSAMetadata,
-        _run_packed_qsa,
     )
 
     public = flaggems_vllm.qsa_sparse_paged_attention
@@ -891,8 +899,7 @@ def test_qsa_ascend_public_entry(path, use_prefill):
     result = torch.empty((3, 6, 260), dtype=dtype, device=device)[..., :256]
 
     def run():
-        op = _run_packed_qsa if "ascend_metadata" in kwargs else public
-        return op(
+        return public(
             q_device,
             k_device,
             v_device,
@@ -913,3 +920,27 @@ def test_qsa_ascend_public_entry(path, use_prefill):
         run()
     graph.replay()
     torch.testing.assert_close(result.cpu(), expected, atol=0.02, rtol=0.016)
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Requires the Ascend QSA backend"
+)
+def test_qsa_ascend_032_scheduler_cutoff():
+    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+        QSARequestLayout,
+        _scheduler_routes,
+    )
+
+    layout = QSARequestLayout.for_vllm_ascend_032(
+        (0, 1, 3, 5, 6, 8, 10, 12),
+        (2000, 24576, 24577, 321, 24578, 1024, 1024),
+        (False, True, True, False, True, True, True),
+        9,
+    )
+    assert _scheduler_routes(layout, 12, 7) == [
+        (0, 1, 0, 1, False),
+        (1, 5, 1, 3, True),
+        (5, 8, 3, 5, False),
+        (8, 9, 5, 6, True),
+    ]

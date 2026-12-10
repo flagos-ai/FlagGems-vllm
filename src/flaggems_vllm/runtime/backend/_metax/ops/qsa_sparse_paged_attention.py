@@ -3,6 +3,8 @@
 
 """MetaX sparse paged QSA with BF16 and FP8 KV."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -4598,7 +4600,7 @@ def _select_fp8_launch_config(rows):
     return cfg
 
 
-def qsa_sparse_paged_attention(
+def qsa_sparse_paged_attention_vllm(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
@@ -4611,10 +4613,12 @@ def qsa_sparse_paged_attention(
     v_scale: float | None = None,
     *,
     output_gate: torch.Tensor,
+    compress_ratio: int | None = None,
+    selection_count_hint: int | None = None,
 ) -> torch.Tensor:
-    """Complete QSA with the vLLM v0.32 signature and output gate."""
+    """Run packed QSA with optional MetaX BF16 dispatch metadata and a gate."""
     if k_cache.dtype == torch.float8_e4m3fn:
-        return _fp8_attention(
+        return qsa_sparse_paged_attention(
             q,
             k_cache,
             v_cache,
@@ -4626,7 +4630,6 @@ def qsa_sparse_paged_attention(
             k_scale=k_scale,
             v_scale=v_scale,
             output_gate=output_gate,
-            **_select_fp8_launch_config(q.shape[0]),
         )
 
     if (
@@ -4642,6 +4645,20 @@ def qsa_sparse_paged_attention(
         and out.untyped_storage().data_ptr() == output_gate.untyped_storage().data_ptr()
     ):
         raise ValueError("QSA output shares storage with the gate")
+    if compress_ratio is not None or selection_count_hint is not None:
+        attention = qsa_sparse_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            use_prefill_config,
+            out,
+            compress_ratio,
+            selection_count_hint,
+        )
+        return apply_output_gate(attention, output_gate)
     return _run_layout_mma(
         q,
         k_cache,
@@ -4709,4 +4726,91 @@ def qsa_sparse_paged_attention_fma(
         compress_ratio,
         selection_count_hint,
         prefer_fma=True,
+    )
+
+
+def _select_bf16_path(
+    q, k_cache, v_cache, logical_indices, compress_ratio, selection_count_hint
+):
+    # Match the MetaX v0.29/v0.30 host routing. The kernels retain their own
+    # launch policies once a path is selected.
+    page_size = k_cache.shape[1]
+    grouped = compress_ratio == 4 and page_size % 4 == 0
+    flash_enabled = os.environ.get("VLLM_METAX_QSA_FLASH_SUBPAGES", "1").lower()
+    if (
+        grouped
+        and flash_enabled not in ("0", "false")
+        and k_cache.stride() == v_cache.stride()
+        and k_cache.stride(0) == page_size * k_cache.stride(1)
+    ):
+        return "flash"
+
+    fusion_enabled = os.environ.get("VLLM_METAX_QSA_FUSED_GQA", "1").lower()
+    if grouped and q.shape[2] == 256 and fusion_enabled not in ("0", "false"):
+        count = selection_count_hint
+        if count is not None:
+            count = min(max(count, 0), logical_indices.shape[1] - 1)
+        kv_heads = k_cache.shape[2]
+        return _select_attention_backend(
+            q.shape[0], kv_heads, q.shape[1] // kv_heads, count
+        )
+    return "fma"
+
+
+def qsa_sparse_paged_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    use_prefill_config: bool,
+    out: torch.Tensor | None = None,
+    compress_ratio: int | None = None,
+    selection_count_hint: int | None = None,
+    *,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    output_gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run vendor-aligned BF16 attention or FP8 KV with scales and fused gate."""
+    if k_cache.dtype == torch.float8_e4m3fn:
+        if output_gate is None:
+            raise ValueError("MetaX FP8 QSA requires an output gate")
+        return _fp8_attention(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            use_prefill_config,
+            out=out,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            output_gate=output_gate,
+            **_select_fp8_launch_config(q.shape[0]),
+        )
+    if k_scale is not None or v_scale is not None or output_gate is not None:
+        raise ValueError("MetaX BF16 vendor attention takes no KV scales or gate")
+
+    path = _select_bf16_path(
+        q, k_cache, v_cache, logical_indices, compress_ratio, selection_count_hint
+    )
+    operator = {
+        "flash": qsa_sparse_paged_attention_flash,
+        "fma": qsa_sparse_paged_attention_fma,
+        "mma": qsa_sparse_paged_attention_mma,
+    }[path]
+    return operator(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        use_prefill_config,
+        out,
+        compress_ratio,
+        selection_count_hint,
     )

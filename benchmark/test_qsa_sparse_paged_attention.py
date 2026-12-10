@@ -15,19 +15,25 @@
 """QSA performance against a vendor-native op or collected NVIDIA baseline."""
 
 import inspect
+import math
 import sys
 from base64 import urlsafe_b64encode
+from contextlib import ExitStack
 from functools import partial
 from hashlib import sha256
 from importlib import import_module, metadata
 from itertools import accumulate, groupby
 from pathlib import Path
+from statistics import median
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pytest
 import torch
 import triton
 
 import flaggems_vllm
+from baseline import _qsa_ungated
 from baseline import _qsa_workload as workload
 from baseline import qsa_sparse_paged_attention as qsa_baseline
 
@@ -65,30 +71,8 @@ def metax_uses_small_interface(op):
     return {"compress_ratio", "selection_count_hint"} <= parameters.keys()
 
 
-def _metax_complete(
-    op, *args, use_prefill_config, out=None, k_scale=None, v_scale=None, output_gate
-):
-    from flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention import (
-        apply_output_gate,
-    )
-
-    if args[1].dtype != torch.bfloat16:
-        raise ValueError("The installed MetaX QSA small interface requires BF16 KV")
-    raw = op(*args, use_prefill_config, out=out, compress_ratio=4)
-    return apply_output_gate(raw, output_gate)
-
-
 def _vendor_native(vendor):
-    """Resolve installed vendor QSA to the packed vLLM call contract.
-
-    Add vendor providers here as their baseline packages become available.
-    """
-    if vendor == "metax":
-        op = metax_vendor_entry()
-        if callable(op) and metax_uses_small_interface(op):
-            return partial(_metax_complete, op)
-        return op
-
+    """Resolve the installed QSA baseline for the selected backend."""
     if vendor == "thead":
         patch = _installed_module("vllm_sail.patch.performance.qsa_select_config")
         module = _installed_module("vllm.models.qwen4_exp.nvidia.ops.qsa")
@@ -110,10 +94,10 @@ def _vendor_native(vendor):
         if module is None:
             return None
         source = Path(module.__file__)
-        # vLLM-MUSA PR #347, vendor patches 0207 and 0215.
-        # https://github.com/MooreThreads/vllm-musa/pull/347
-        expected = "14075e12d62b1c0fd732f11a7e532e5a370a398fe7d6a55e2ed25a668640cb50"
-        if sha256(source.read_bytes()).hexdigest() != expected:
+        if (
+            sha256(source.read_bytes()).hexdigest()
+            != _qsa_ungated.MTHREADS_SOURCE_SHA256
+        ):
             return None
         return getattr(module, qsa_baseline.OP_NAME, None)
 
@@ -151,24 +135,43 @@ def test_qsa_sparse_paged_attention_benchmark():
 
 
 class _RecordedQSABenchmark(base.Benchmark):
+    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
+    DEFAULT_SHAPES = workload.REPRESENTATIVE_RECORDS
+    DEFAULT_SHAPE_DESC = "query rows, physical KV pages, requests, recorded call count"
+
     def set_shapes(self, shape_file_path=None):
-        core = base.Config.bench_level == base.consts.BenchLevel.CORE
-        self.shapes = workload.REPRESENTATIVE_RECORDS if core else workload.RECORDS
-        self.shape_desc = "query rows, physical KV pages, requests, recorded call count"
+        path = Path(shape_file_path or self.DEFAULT_SHAPE_FILES)
+        super().set_shapes(str(path))
+        if (
+            path.resolve() == Path(self.DEFAULT_SHAPE_FILES).resolve()
+            and base.Config.bench_level == base.consts.BenchLevel.COMPREHENSIVE
+            and not base.Config.query
+        ):
+            self.shapes = workload.RECORDS
+        if any(
+            len(shape) != 4
+            or any(not isinstance(dim, int) or dim < 1 for dim in shape)
+            or shape[2] > shape[0]
+            for shape in self.shapes
+        ):
+            raise ValueError(f"Expected QSA shapes as {self.DEFAULT_SHAPE_DESC}")
+
+
+class AscendQSARecordedBenchmark(_RecordedQSABenchmark):
+    def ascend_cases(self):
+        recorded_ids = {tuple(case[1:]): case[0] for case in workload.ASCEND_RECORDS}
+        for index, shape in enumerate(self.shapes, len(workload.RECORDS) + 1):
+            yield (recorded_ids.get(shape, index), *shape)
 
 
 class VendorQSASparsePagedAttentionBenchmark(_RecordedQSABenchmark):
-    def __init__(self, reference, prefill, dtypes=None, *, small_op=None):
+    def __init__(self, reference, candidate, prefill):
         self.prefill = prefill
-        self.small_op = small_op
-        name = (
-            f"{qsa_baseline.OP_NAME}_thead_small" if small_op else qsa_baseline.OP_NAME
-        )
         super().__init__(
-            name,
+            f"{qsa_baseline.OP_NAME}_{VENDOR}_small",
             reference,
-            dtypes or [torch.bfloat16, workload.VENDOR_FP8_DTYPES[VENDOR]],
-            gems_op=small_op or flaggems_vllm.qsa_sparse_paged_attention,
+            [torch.bfloat16, workload.VENDOR_FP8_DTYPES[VENDOR]],
+            gems_op=candidate,
         )
 
     def get_input_iter(self, dtype):
@@ -180,8 +183,7 @@ class VendorQSASparsePagedAttentionBenchmark(_RecordedQSABenchmark):
                 prefill=self.prefill,
                 byte_fp8=VENDOR == "thead" and dtype != torch.bfloat16,
             )
-            if self.small_op is not None:
-                kwargs["output_gate"] = None
+            kwargs.pop("output_gate")
             kwargs["out"] = torch.empty_like(args[0])
             # Compare the full output outside the timed calls.
             baseline_kwargs = dict(kwargs, out=torch.empty_like(args[0]))
@@ -192,19 +194,19 @@ class VendorQSASparsePagedAttentionBenchmark(_RecordedQSABenchmark):
 
 
 @pytest.mark.qsa_sparse_paged_attention
-@pytest.mark.skipif(
-    VENDOR not in workload.VENDOR_FP8_DTYPES or VENDOR in {"hygon", "metax"},
-    reason="Requires the shared vendor QSA interface",
-)
+@pytest.mark.skipif(VENDOR != "mthreads", reason="Requires the MThreads backend")
 @pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
 @torch.inference_mode()
-def test_qsa_vendor_benchmark(prefill):
-    reference = _vendor_native(VENDOR)
-    if not callable(reference):
-        if VENDOR == "mthreads":
-            pytest.skip("Install the vLLM-MUSA QSA with PR #347 patches 0207 and 0215")
-        pytest.skip(f"Install the vendor QSA baseline for {VENDOR}")
-    VendorQSASparsePagedAttentionBenchmark(reference, prefill).run()
+def test_qsa_mthreads_small_benchmark(prefill):
+    vendor = _vendor_native(VENDOR)
+    if vendor is None:
+        pytest.skip("Install the vLLM-MUSA QSA with PR #347 patches 0207 and 0215")
+    candidate = partial(flaggems_vllm.qsa_sparse_paged_attention, output_gate=None)
+    source = Path(inspect.getsourcefile(vendor))
+    with _qsa_ungated.ungated_baseline(
+        source, _qsa_ungated.MTHREADS_SOURCE_SHA256
+    ) as reference:
+        VendorQSASparsePagedAttentionBenchmark(reference, candidate, prefill).run()
 
 
 def _check_metax_compiler():
@@ -245,7 +247,7 @@ _METAX_PATH_SYMBOL = {
 }
 
 
-def _check_metax_vendor_path(op, path, call):
+def _observe_metax_vendor_path(op, call):
     namespace = op.__globals__
     seen = set()
     flash = namespace[_METAX_PATH_SYMBOL["flash"]].__code__
@@ -279,62 +281,85 @@ def _check_metax_vendor_path(op, path, call):
         sys.setprofile(previous)
         for name, kernel in kernels.items():
             namespace[_METAX_PATH_SYMBOL[name]] = kernel
-    assert seen == {path}, f"Expected MetaX baseline {path}, observed {seen}"
-    return result
+    return result, sorted(seen)
+
+
+def _metax_bf16_candidate(
+    candidate,
+    q,
+    k_cache,
+    v_cache,
+    logical_indices,
+    block_table,
+    token_to_req,
+    use_prefill_config,
+    out=None,
+    compress_ratio=None,
+    selection_count_hint=None,
+):
+    """Expose the vendor's BF16 signature for the timed candidate."""
+    return candidate(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        use_prefill_config=use_prefill_config,
+        out=out,
+        compress_ratio=compress_ratio,
+        selection_count_hint=selection_count_hint,
+    )
 
 
 class MetaXQSABenchmark(_RecordedQSABenchmark):
-    def __init__(self, vendor, reference, candidate, phase, path, complete):
-        self.vendor = vendor
-        self.prefill = phase == "prefill"
-        self.path = path
-        self.complete = complete
-        scope = "complete" if complete else "small"
+    def __init__(self, vendor, candidate, select_path, prefill):
+        self.prefill = prefill
+        self.select_path = select_path
+        self.routes = {}
         super().__init__(
-            f"{qsa_baseline.OP_NAME}_metax_{path}_{phase}_{scope}",
-            reference,
+            f"{qsa_baseline.OP_NAME}_metax_small",
+            vendor,
             [torch.bfloat16],
             gems_op=candidate,
         )
+
+    def record_shapes(self, *args, **kwargs):
+        return {"inputs": super().record_shapes(*args, **kwargs), **self.routes}
 
     def get_input_iter(self, dtype):
         for record in self.shapes:
             args, kwargs = workload.build_inputs(
                 record, dtype, self.device, prefill=self.prefill, grouped=True
             )
-            if not self.complete:
-                kwargs = {
-                    "use_prefill_config": self.prefill,
-                    "compress_ratio": 4,
-                    "selection_count_hint": 2048 if self.path == "mma" else None,
-                }
-            kwargs["out"] = torch.empty_like(args[0])
+            # The synthetic workload uses four-token groups. The v0.29 model
+            # supplies a compression ratio and leaves the count hint unset.
+            kwargs = dict(
+                use_prefill_config=kwargs["use_prefill_config"],
+                compress_ratio=4,
+                out=torch.empty_like(args[0]),
+            )
             baseline_kwargs = dict(kwargs, out=torch.empty_like(args[0]))
-            expected = _check_metax_vendor_path(
-                self.vendor, self.path, partial(self.torch_op, *args, **baseline_kwargs)
+            expected, vendor_routes = _observe_metax_vendor_path(
+                self.torch_op, partial(self.torch_op, *args, **baseline_kwargs)
             )
             actual = self.gems_op(*args, **kwargs)
             torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.016)
+            self.routes = {
+                "vendor_paths": vendor_routes,
+                "candidate_path": self.select_path(*args[:4], 4, None),
+            }
             yield (*args, kwargs)
 
 
 @pytest.mark.qsa_sparse_paged_attention
 @pytest.mark.skipif(VENDOR != "metax", reason="Requires the MetaX backend")
-@pytest.mark.parametrize("phase", ["prefill", "decode"])
-@pytest.mark.parametrize(
-    "path,complete",
-    [("flash", True), ("flash", False), ("fma", False), ("mma", False)],
-    ids=["flash-complete", "flash-small", "fma-small", "mma-small"],
-)
+@pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
 @torch.inference_mode()
-def test_qsa_metax_bf16_benchmark(phase, path, complete, monkeypatch):
-    monkeypatch.setenv("VLLM_METAX_QSA_FLASH_SUBPAGES", "1" if path == "flash" else "0")
-    monkeypatch.setenv("VLLM_METAX_QSA_FUSED_GQA", "1")
+def test_qsa_metax_small_benchmark(prefill):
     vendor = metax_vendor_entry()
-    if not callable(vendor):
-        pytest.skip("Install the vendor MetaX QSA baseline")
-    if not metax_uses_small_interface(vendor):
-        pytest.skip("This benchmark requires the MetaX v0.29 small interface")
+    if not callable(vendor) or not metax_uses_small_interface(vendor):
+        pytest.skip("Install the MetaX v0.29/v0.30 BF16 QSA baseline")
     if not base.Config.query:
         _check_metax_compiler()
         assert (
@@ -344,42 +369,19 @@ def test_qsa_metax_bf16_benchmark(phase, path, complete, monkeypatch):
     print(
         f"MetaX QSA baseline: {source} sha256={sha256(source.read_bytes()).hexdigest()}"
     )
-    if complete:
-        reference = _vendor_native(VENDOR)
-        candidate = flaggems_vllm.qsa_sparse_paged_attention
-    else:
-        candidates = import_module(
-            "flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention"
-        )
-        reference = vendor
-        candidate = getattr(candidates, f"qsa_sparse_paged_attention_{path}")
-        vendor_params, candidate_params = (
-            [
-                param.replace(annotation=inspect.Parameter.empty)
-                for param in inspect.signature(op).parameters.values()
-            ]
-            for op in (reference, candidate)
-        )
-        assert vendor_params == candidate_params
-    MetaXQSABenchmark(vendor, reference, candidate, phase, path, complete).run()
-
-
-@pytest.mark.qsa_sparse_paged_attention
-@pytest.mark.skipif(VENDOR != "metax", reason="Requires the MetaX backend")
-@pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
-@torch.inference_mode()
-def test_qsa_metax_fp8_benchmark(prefill):
-    vendor = metax_vendor_entry()
-    if not callable(vendor) or metax_uses_small_interface(vendor):
-        pytest.skip("The installed MetaX QSA does not provide an FP8 baseline")
-    if not base.Config.query:
-        _check_metax_compiler()
-        assert (
-            base.Config.mode == base.consts.BenchMode.CUDAGRAPH
-        ), "Use --mode cudagraph"
-    VendorQSASparsePagedAttentionBenchmark(
-        vendor, prefill, dtypes=[workload.VENDOR_FP8_DTYPES[VENDOR]]
-    ).run()
+    backend = import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention"
+    )
+    candidate = partial(_metax_bf16_candidate, backend.qsa_sparse_paged_attention)
+    vendor_params, candidate_params = (
+        [
+            param.replace(annotation=inspect.Parameter.empty)
+            for param in inspect.signature(op).parameters.values()
+        ]
+        for op in (vendor, candidate)
+    )
+    assert vendor_params == candidate_params
+    MetaXQSABenchmark(vendor, candidate, backend._select_bf16_path, prefill).run()
 
 
 @pytest.mark.qsa_sparse_paged_attention
@@ -388,26 +390,24 @@ def test_qsa_metax_fp8_benchmark(prefill):
 @torch.inference_mode()
 def test_qsa_thead_small_benchmark(prefill):
     reference = _vendor_native("thead")
-    module = inspect.getmodule(reference) if callable(reference) else None
+    if not callable(reference):
+        pytest.skip("Install vLLM QSA and activate the SAIL scheduling patch")
+    module = inspect.getmodule(reference)
     kernel = getattr(module, "_qsa_sparse_paged_gqa_splitk_kernel", None)
-    if "HAS_OUTPUT_GATE" not in getattr(kernel, "arg_names", ()):
-        pytest.skip(
-            "Install the SAIL-dispatched Triton QSA with ungated benchmark support"
-        )
-    backend = import_module("flaggems_vllm.runtime.backend._thead.fused.qsa_attention")
+    candidate = partial(flaggems_vllm.qsa_sparse_paged_attention, output_gate=None)
+    if "HAS_OUTPUT_GATE" in getattr(kernel, "arg_names", ()):
+        reference = partial(reference, output_gate=None)
+        VendorQSASparsePagedAttentionBenchmark(reference, candidate, prefill).run()
+        return
 
-    def candidate(q, k, v, *args, **kwargs):
-        if k.dtype == torch.uint8:
-            implementation = backend._fp8_attention
-        else:
-            implementation = (
-                backend._bf16_small_attention
-                if q.shape[0] <= 8
-                else backend._bf16_attention
-            )
-        return implementation(q, k, v, *args, **kwargs)
-
-    VendorQSASparsePagedAttentionBenchmark(reference, prefill, small_op=candidate).run()
+    path = Path(inspect.getsourcefile(reference))
+    source_sha256 = _qsa_ungated.THEAD_SOURCE_SHA256
+    if sha256(path.read_bytes()).hexdigest() != source_sha256:
+        pytest.skip("Install the vLLM 8b10bda QSA source or its ungated SAIL version")
+    with _qsa_ungated.ungated_baseline(
+        path, source_sha256, select_config=module._select_config
+    ) as reference:
+        VendorQSASparsePagedAttentionBenchmark(reference, candidate, prefill).run()
 
 
 class HygonNativeQSABenchmark(_RecordedQSABenchmark):
@@ -463,7 +463,7 @@ def test_qsa_hygon_native_benchmark(dtype, suffix):
     backend = import_module(
         "flaggems_vllm.runtime.backend._hygon.ops.qsa_sparse_paged_attention"
     )
-    candidate = getattr(backend, f"_native_qsa_sparse_paged_attention{suffix}")
+    candidate = getattr(backend, f"sparse_gqa_paged_attn{suffix}_func")
     HygonNativeQSABenchmark(reference, candidate, dtype).run()
 
 
@@ -571,10 +571,13 @@ def _run_fia_small(q, k, v, compact, table, visible, q_lengths, kv_lengths, out)
     )
 
 
-class AscendQSASmallBenchmark(base.Benchmark):
+class AscendQSASmallBenchmark(AscendQSARecordedBenchmark):
     def __init__(self, path, reference, candidate):
         super().__init__(
-            qsa_baseline.OP_NAME, reference, [torch.bfloat16], gems_op=candidate
+            f"{qsa_baseline.OP_NAME}_ascend_{path}",
+            reference,
+            [torch.bfloat16],
+            gems_op=candidate,
         )
         self.path = path
         self.current_case = None
@@ -593,11 +596,9 @@ class AscendQSASmallBenchmark(base.Benchmark):
         }
 
     def get_input_iter(self, dtype):
-        suite = workload.ASCEND_RECORDS
-        core = {1, 38, 103, 104, 105, 160, 164}
-        if base.Config.bench_level != base.consts.BenchLevel.COMPREHENSIVE:
-            suite = tuple(case for case in suite if case[0] in core)
-        for case in suite:
+        for case in self.ascend_cases():
+            if (case[1] == case[3]) != (self.path == "gbsa"):
+                continue
             self.current_case = case
             inputs = workload.build_ascend_case(self.path, case, flaggems_vllm.device)
             q = inputs[0]
@@ -651,3 +652,225 @@ def test_qsa_ascend_vendor_benchmark(path):
         pytest.skip(f"Installed vendor QSA {path} baseline is unavailable")
     candidate = _run_fia_small if path == "fia" else qsa_gbsa_attention
     AscendQSASmallBenchmark(path, reference, candidate).run()
+
+
+def _ascend_vendor_dispatch(inputs, starts, phases, kv_lengths):
+    """Run the request planner and QSA entry from the installed vendor image."""
+    from vllm_ascend.utils import enable_custom_op
+
+    if not enable_custom_op():
+        raise RuntimeError("Could not register the Ascend QSA extensions")
+    from vllm_ascend.models.qwen4_exp import attention_dispatch as dispatch
+
+    q, k, v, table, position, lengths = (*inputs[:3], inputs[4], *inputs[6:])
+    union = hasattr(dispatch, "prepare_qsa_union_batches")
+    starts_cpu = torch.tensor(starts, device="cpu")
+    phases_cpu = torch.tensor(phases, device="cpu")
+    if union:
+        plan = (
+            dispatch.build_qsa_request_plan(starts_cpu, len(q), phases_cpu)
+            if any(phases)
+            else None
+        )
+        fia_phases = phases
+        entries = (
+            ("qsa_union_gbsa_attention", "union_gbsa"),
+            ("qsa_union_gbsa_attention_batch", "union_gbsa_batch"),
+            ("qsa_gbsa_attention", "gbsa"),
+        )
+
+        def apply(out):
+            prepared_plan = plan
+            if plan is not None:
+                visible = (position + 1).clamp_min(0)
+                prepared_plan = dispatch.prepare_qsa_union_batches(
+                    plan, visible, lengths, table
+                )
+            return dispatch.dispatch_qsa_attention(*inputs, out, prepared_plan)
+
+    else:
+        plan = (
+            dispatch.build_qsa_request_plan(
+                starts_cpu, torch.tensor(kv_lengths, device="cpu"), len(q), phases_cpu
+            )
+            if any(phases)
+            else None
+        )
+        fia_requests = plan.fia_requests if plan is not None else ()
+        fia_ids = {entry.request_index for entry in fia_requests}
+        fia_phases = tuple(index in fia_ids for index in range(len(phases)))
+        entries = (("qsa_fia_attention", "fia"), ("qsa_gbsa_attention", "gbsa"))
+
+        # The model normally supplies this separate dense view for a first chunk.
+        # Construct it outside timing only for cases whose vendor plan uses it.
+        dense_k, dense_v = None, None
+        dense_requests = tuple(
+            entry for entry in fia_requests if not entry.use_paged_kv
+        )
+        if dense_requests:
+            layout = (len(q), *k.shape[2:])
+            dense_k, dense_v = k.new_empty(layout), v.new_empty(layout)
+            for entry in dense_requests:
+                rows = slice(entry.query_start, entry.fia_query_end)
+                loc = position[rows].long()
+                pages = table[entry.request_index, loc // k.shape[1]].long()
+                offsets = loc % k.shape[1]
+                dense_k[rows], dense_v[rows] = k[pages, offsets], v[pages, offsets]
+
+        def apply(out):
+            return dispatch.dispatch_qsa_attention(
+                q, dense_k, dense_v, *inputs[1:], out, plan
+            )
+
+    def observe(out):
+        calls = []
+
+        def record(op, name):
+            def wrapper(query, *args, **kwargs):
+                calls.append((name, len(query)))
+                return op(query, *args, **kwargs)
+
+            return wrapper
+
+        with ExitStack() as hooks:
+            for method, name in entries:
+                hooks.enter_context(
+                    patch.object(
+                        dispatch, method, record(getattr(dispatch, method), name)
+                    )
+                )
+            apply(out)
+        return calls
+
+    return apply, observe, fia_phases
+
+
+class AscendQSAAutoBenchmark(AscendQSARecordedBenchmark):
+    def __init__(self):
+        super().__init__(
+            f"{qsa_baseline.OP_NAME}_ascend_auto",
+            lambda out, **ops: ops["vendor"](out),
+            [torch.bfloat16],
+            gems_op=lambda out, **ops: ops["candidate"](out),
+        )
+
+    def record_shapes(self, *args, **kwargs):
+        return self.current_case
+
+    def get_input_iter(self, dtype):
+        from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+            QSAModelMetadata,
+            QSARequestLayout,
+            run_compact_attention,
+        )
+
+        layout_factory = (
+            QSARequestLayout.for_vllm_ascend_032
+            if metadata.version("vllm-ascend") == "0.32.0rc1"
+            else QSARequestLayout
+        )
+        for case in self.ascend_cases():
+            case_id, rows, blocks, requests, calls = case
+            phases = (rows != requests,) * requests
+            inputs, q_lengths, kv_lengths = workload.build_auto_inputs(
+                case, None, phases, self.device
+            )
+            q, k, v, compact, table, request, position, lengths = inputs
+            starts = tuple(accumulate(q_lengths, initial=0))
+            vendor, observe_vendor, fia_phases = _ascend_vendor_dispatch(
+                inputs, starts, phases, kv_lengths
+            )
+            layout = layout_factory(starts, kv_lengths, phases, rows)
+            request_metadata = QSAModelMetadata(
+                compact, position, lengths, None, layout
+            )
+
+            def candidate(out, trace=None):
+                return run_compact_attention(
+                    q, k, v, table, request, out, request_metadata, trace=trace
+                )
+
+            reference = torch.full_like(q, float("nan"))
+            output = torch.full_like(q, float("nan"))
+            vendor_trace = observe_vendor(reference)
+            candidate_trace = []
+            assert candidate(output, candidate_trace) == rows
+            torch.testing.assert_close(output, reference, atol=0.02, rtol=0.016)
+            indices = sorted({0, rows // 2, rows - 1})
+            independent = workload.reference_sample(inputs, indices)
+            for actual in (reference, output):
+                torch.testing.assert_close(
+                    actual[indices].cpu().float(), independent, atol=0.02, rtol=0.016
+                )
+
+            prefill_rows = sum(
+                length for length, phase in zip(q_lengths, phases) if phase
+            )
+            expected_fia_rows = [
+                row
+                for start, stop, use_fia in zip(starts, starts[1:], fia_phases)
+                if use_fia
+                for row in range(start, stop)
+            ]
+            candidate_fia_rows = [
+                row
+                for path, start, stop in candidate_trace
+                if path == "fia"
+                for row in range(start, stop)
+            ]
+            assert candidate_fia_rows == expected_fia_rows
+            fia_rows = len(candidate_fia_rows)
+            assert (
+                sum(count for path, count in vendor_trace if path != "gbsa") == fia_rows
+            )
+            assert sum(count for _, count in vendor_trace) == rows
+            self.current_case = {
+                "case": case_id,
+                "T": rows,
+                "requests": requests,
+                "old_blocks": blocks,
+                "calls": calls,
+                "page_size": 128,
+                "gate": False,
+                "metadata": "synthetic_from_recorded_shape",
+                "prefill_requests": sum(phases),
+                "prefill_rows": prefill_rows,
+                "candidate_fia_rows": fia_rows,
+                "kv_min": min(kv_lengths),
+                "kv_max": max(kv_lengths),
+                "q_max": max(q_lengths),
+                "vendor_paths": vendor_trace,
+                "candidate_paths": candidate_trace,
+                "correctness": "matched_vendor_and_fp32_sample",
+                "timing_boundary": "device_preparation_attention_and_merge",
+            }
+            print(
+                f"QSA routes {case_id}: {vendor_trace} vs {candidate_trace}", flush=True
+            )
+            yield output, {"vendor": vendor, "candidate": candidate}
+
+    def get_latency(self, op, *args, **kwargs):
+        if base.Config.mode != base.consts.BenchMode.KERNEL:
+            return super().get_latency(op, *args, **kwargs)
+        from triton.backends.ascend.testing import do_bench_npu
+
+        samples = []
+        for _ in range(5):
+            with TemporaryDirectory(prefix="qsa_auto_capture_") as profile:
+                latency = do_bench_npu(
+                    lambda: op(*args, **kwargs), warmup=0, active=1, prof_dir=profile
+                )
+            if latency is not None and math.isfinite(latency) and latency > 0:
+                samples.append(latency)
+                if len(samples) == 2:
+                    return median(samples)
+        raise RuntimeError(f"Insufficient valid NPU kernel timing samples: {samples}")
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(VENDOR != "ascend", reason="Requires the vLLM-Ascend baseline")
+@torch.inference_mode()
+def test_qsa_ascend_auto_benchmark():
+    if _installed_module("vllm_ascend.models.qwen4_exp.attention_dispatch") is None:
+        pytest.skip("Install the vLLM-Ascend QSA dispatcher")
+    AscendQSAAutoBenchmark().run()

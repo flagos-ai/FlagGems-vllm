@@ -291,6 +291,7 @@ def _pv(
     N: tl.constexpr,
     OUT_DIM: tl.constexpr,
     IS_FP8: tl.constexpr,
+    HAS_OUTPUT_GATE: tl.constexpr,
 ):
     row = tl.program_id(0)
     dims = tl.program_id(1) * OUT_DIM + tl.arange(0, OUT_DIM)
@@ -335,12 +336,14 @@ def _pv(
         accumulator = tl.dot(weights.to(values.dtype), values, acc=accumulator)
     attention = (accumulator * value_scale).to(out.dtype.element_ty)
     mask = (heads[:, None] < HEADS) & (dims[None, :] < DIM)
-    gates = tl.load(
-        gate + (row * HEADS + heads[:, None]) * DIM + dims[None, :],
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    result = attention.to(tl.float32) * tl.sigmoid(gates)
+    result = attention
+    if HAS_OUTPUT_GATE:
+        gates = tl.load(
+            gate + (row * HEADS + heads[:, None]) * DIM + dims[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        result = attention.to(tl.float32) * tl.sigmoid(gates)
     tl.store(
         out + row * out_row + heads[:, None] * out_head + dims[None, :],
         result,
@@ -438,6 +441,7 @@ def _pv_merge(
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
     SPLITS: tl.constexpr,
+    HAS_OUTPUT_GATE: tl.constexpr,
 ):
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -448,8 +452,10 @@ def _pv_merge(
     ) * DIM + dims[None, :]
     partials = tl.load(partial + address)
     attention = (tl.sum(partials, 0) * value_scale).to(out.dtype.element_ty)
-    gates = tl.load(gate + (row * HEADS + head) * DIM + dims).to(tl.float32)
-    result = attention.to(tl.float32) * tl.sigmoid(gates)
+    result = attention
+    if HAS_OUTPUT_GATE:
+        gates = tl.load(gate + (row * HEADS + head) * DIM + dims).to(tl.float32)
+        result = attention.to(tl.float32) * tl.sigmoid(gates)
     tl.store(out + row * out_row + head * out_head + dims, result)
 
 
@@ -579,6 +585,7 @@ def _pv_offsets(
     N: tl.constexpr,
     OUT_DIM: tl.constexpr,
     IS_FP8: tl.constexpr,
+    HAS_OUTPUT_GATE: tl.constexpr,
 ):
     row = tl.program_id(0)
     dims = tl.program_id(1) * OUT_DIM + tl.arange(0, OUT_DIM)
@@ -616,12 +623,14 @@ def _pv_offsets(
         accumulator = tl.dot(weights.to(values.dtype), values, acc=accumulator)
     attention = (accumulator * value_scale).to(out.dtype.element_ty)
     mask = (heads[:, None] < HEADS) & (dims[None, :] < DIM)
-    gates = tl.load(
-        gate + (row * HEADS + heads[:, None]) * DIM + dims[None, :],
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    result = attention.to(tl.float32) * tl.sigmoid(gates)
+    result = attention
+    if HAS_OUTPUT_GATE:
+        gates = tl.load(
+            gate + (row * HEADS + heads[:, None]) * DIM + dims[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        result = attention.to(tl.float32) * tl.sigmoid(gates)
     tl.store(
         out + row * out_row + heads[:, None] * out_head + dims[None, :],
         result,
@@ -801,16 +810,15 @@ def _prefill_attention(
             logical_indices,
             block_table,
             token_to_req,
-            output_gate,
         )
-    ):
+    ) or (output_gate is not None and output_gate.device != q.device):
         raise ValueError("All tensors must share a device")
     if any(
         x.stride(-1) != 1
         for x in (q, k_cache, v_cache, logical_indices, block_table, token_to_req)
     ):
         raise ValueError("Unsupported inner stride")
-    if (
+    if output_gate is not None and (
         output_gate.dtype not in (torch.bfloat16, torch.float32)
         or output_gate.numel() != q.numel()
         or not output_gate.is_contiguous()
@@ -840,7 +848,11 @@ def _prefill_attention(
             token_to_req,
             output_gate,
         ):
-            if tensor.untyped_storage().data_ptr() == out.untyped_storage().data_ptr():
+            if (
+                tensor is not None
+                and tensor.untyped_storage().data_ptr()
+                == out.untyped_storage().data_ptr()
+            ):
                 raise ValueError("Output may not share storage with inputs")
         # Trial accepts strided rows/heads when their address ranges do not overlap.
         if out.stride(1) < dim or out.stride(0) < (heads - 1) * out.stride(1) + dim:
@@ -950,7 +962,7 @@ def _prefill_attention(
             precomputed,
             probabilities,
             out,
-            output_gate,
+            output_gate if output_gate is not None else out,
             v_cache.stride(0),
             v_cache.stride(1),
             logical_indices.stride(0),
@@ -961,6 +973,7 @@ def _prefill_attention(
             k_cache.shape[0],
             value_scale,
             **meta,
+            HAS_OUTPUT_GATE=output_gate is not None,
             **launch,
         )
         if RESOURCE_SINK is not None:
@@ -1003,11 +1016,12 @@ def _prefill_attention(
         compiled = _pv_merge[grid](
             partial,
             out,
-            output_gate,
+            output_gate if output_gate is not None else out,
             rows,
             out.stride(0),
             out.stride(1),
             value_scale,
+            HAS_OUTPUT_GATE=output_gate is not None,
             **launch,
         )
         if RESOURCE_SINK is not None:
@@ -1024,7 +1038,7 @@ def _prefill_attention(
             token_to_req,
             probabilities,
             out,
-            output_gate,
+            output_gate if output_gate is not None else out,
             v_cache.stride(0),
             v_cache.stride(1),
             logical_indices.stride(0),
@@ -1035,6 +1049,7 @@ def _prefill_attention(
             k_cache.shape[0],
             value_scale,
             **meta,
+            HAS_OUTPUT_GATE=output_gate is not None,
             **launch,
         )
         if RESOURCE_SINK is not None:
@@ -1076,11 +1091,12 @@ def _prefill_attention(
         compiled = _pv_merge[grid](
             partial,
             out,
-            output_gate,
+            output_gate if output_gate is not None else out,
             rows,
             out.stride(0),
             out.stride(1),
             value_scale,
+            HAS_OUTPUT_GATE=output_gate is not None,
             **launch,
         )
         if RESOURCE_SINK is not None:
@@ -1153,6 +1169,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_N: "tl.constexpr",
     REF_BLOCK_N: "tl.constexpr",
     IS_FP8: "tl.constexpr",
+    HAS_OUTPUT_GATE: "tl.constexpr",
 ) -> "None":
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
@@ -1341,15 +1358,18 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         # Preserve the unfused path's BF16 attention-output rounding before
         # applying the gate in FP32.
         normalized_output = normalized_output.to(output_ptr.dtype.element_ty)
-        output_gate = tl.load(
-            output_gate_ptr
-            + row * stride_output_gate_row
-            + (first_head + head_offsets[:, None]) * stride_output_gate_head
-            + dim_offsets[None, :],
-            mask=output_mask,
-            other=0.0,
-        ).to(tl.float32)
-        normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(output_gate)
+        if HAS_OUTPUT_GATE:
+            output_gate = tl.load(
+                output_gate_ptr
+                + row * stride_output_gate_row
+                + (first_head + head_offsets[:, None]) * stride_output_gate_head
+                + dim_offsets[None, :],
+                mask=output_mask,
+                other=0.0,
+            ).to(tl.float32)
+            normalized_output = normalized_output.to(tl.float32) * tl.sigmoid(
+                output_gate
+            )
         tl.store(
             output_ptr
             + row * stride_output_row
@@ -1395,6 +1415,7 @@ def _qsa_merge_splitk_kernel(
     NUM_QUERY_HEADS: "tl.constexpr",
     NUM_SPLITS: "tl.constexpr",
     BLOCK_SPLITS: "tl.constexpr",
+    HAS_OUTPUT_GATE: "tl.constexpr",
 ) -> "None":
     row = tl.program_id(0)
     head = tl.program_id(1)
@@ -1424,13 +1445,14 @@ def _qsa_merge_splitk_kernel(
     # Preserve the unfused path's BF16 attention-output rounding before
     # applying the gate in FP32.
     merged = merged.to(output_ptr.dtype.element_ty)
-    output_gate = tl.load(
-        output_gate_ptr
-        + row * stride_output_gate_row
-        + head * stride_output_gate_head
-        + dim_offsets
-    ).to(tl.float32)
-    merged = merged.to(tl.float32) * tl.sigmoid(output_gate)
+    if HAS_OUTPUT_GATE:
+        output_gate = tl.load(
+            output_gate_ptr
+            + row * stride_output_gate_row
+            + head * stride_output_gate_head
+            + dim_offsets
+        ).to(tl.float32)
+        merged = merged.to(tl.float32) * tl.sigmoid(output_gate)
     tl.store(
         output_ptr + row * stride_output_row + head * stride_output_head + dim_offsets,
         merged,
@@ -1623,8 +1645,10 @@ def _split_attention(
         raise ValueError("QSA sparse output must match its query")
     assert out.dtype == q.dtype and out.device == q.device
     assert out.stride(2) == 1
-    assert output_gate.is_contiguous()
-    output_gate_view = output_gate.view_as(q)
+    output_gate_view = out
+    if output_gate is not None:
+        assert output_gate.is_contiguous()
+        output_gate_view = output_gate.view_as(q)
     if not q.shape[0]:
         return out
 
@@ -1697,6 +1721,7 @@ def _split_attention(
         BLOCK_N=block_n,
         REF_BLOCK_N=reference_block_n,
         IS_FP8=is_fp8,
+        HAS_OUTPUT_GATE=output_gate is not None,
         num_warps=partial_warps,
         num_stages=2,
     )
@@ -1717,6 +1742,7 @@ def _split_attention(
         NUM_QUERY_HEADS=q.shape[1],
         NUM_SPLITS=num_splits,
         BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+        HAS_OUTPUT_GATE=output_gate is not None,
         num_warps=2,
         num_stages=1,
     )
@@ -1727,7 +1753,7 @@ def _split_attention(
 # Copyright 2026 FlagOS Contributors
 
 
-def qsa_sparse_paged_attention(
+def qsa_sparse_paged_attention_vllm(
     q,
     k_cache,
     v_cache,

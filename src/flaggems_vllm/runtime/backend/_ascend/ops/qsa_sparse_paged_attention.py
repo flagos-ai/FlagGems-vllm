@@ -450,6 +450,34 @@ def _single_long(q, k, v, table, compact, visible, kv_length, out, kernels):
             kernels._qsa75_merge_split2[(rows * _QUERY_HEADS,)](partial, lse, ot, rows)
 
 
+@lru_cache(maxsize=1)
+def _load_fia_kernels():
+    # Keep the optional extension out of the import path for packed QSA and GBSA.
+    try:
+        import triton.experimental.tle as tle
+    except ImportError as exc:
+        raise RuntimeError("Ascend QSA FIA requires FlagTree with Triton-TLE") from exc
+
+    supports = getattr(tle, "is_tle_supported", None)
+    features = (
+        "dsa.alloc",
+        "dsa.copy",
+        "dsa.extract_slice",
+        "dsa.subview",
+        "dsa.to_buffer",
+        "dsa.to_tensor",
+    )
+    if callable(supports) and not supports(features):
+        raise RuntimeError("Ascend QSA FIA requires Triton-TLE DSA support")
+
+    # Older FlagTree releases expose the intrinsics without a capability registry.
+    try:
+        from . import _qsa_fia_kernels
+    except ImportError as exc:
+        raise RuntimeError("Ascend QSA FIA requires Ascend TLE intrinsics") from exc
+    return _qsa_fia_kernels
+
+
 def qsa_fia_paged_attention(
     query,
     key,
@@ -546,8 +574,7 @@ def qsa_fia_paged_attention(
         ):
             raise ValueError("Expected valid page128 K/V tensors and block table")
 
-    # Other Ascend operators can still import on installations without Triton-TLE.
-    from . import _qsa_fia_kernels as kernels
+    kernels = _load_fia_kernels()
 
     if block_table is None:
         _single_long(
@@ -1556,8 +1583,166 @@ def _apply_gate(
     tl.store(Out + dst, value * tl.sigmoid(gate), valid)
 
 
-def run_compact_qsa(q, k, v, table, token_to_req, gate, out, metadata):
-    attention = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+_V032_FIA_HISTORY_LIMIT = 24 * 1024
+
+
+@dataclass(frozen=True)
+class QSARequestLayout:
+    """Host scheduler inputs and the optional bound on history for FIA."""
+
+    starts: tuple[int, ...]
+    kv_lengths: tuple[int, ...]
+    is_prefilling: tuple[bool, ...]
+    active_rows: int
+    fia_history_limit: int | None = None
+
+    @classmethod
+    def for_vllm_ascend_032(cls, starts, kv_lengths, is_prefilling, active_rows):
+        """Use the 0.32 rule with the original scheduler phases."""
+        return cls(
+            starts, kv_lengths, is_prefilling, active_rows, _V032_FIA_HISTORY_LIMIT
+        )
+
+
+@dataclass(frozen=True)
+class QSAModelMetadata:
+    """Compact inputs and scheduler metadata from vLLM-Ascend.
+
+    A prebuilt plan can supply FIA choices and coalesced GBSA row spans.
+    With raw scheduler metadata, pick the layout for the vendor release.
+    A layout without an FIA history limit sends every Prefill chunk to FIA.
+    The compact and packed selections must describe the same attention.
+    """
+
+    compact_indices: torch.Tensor
+    logical_positions: torch.Tensor
+    seq_lens: torch.Tensor
+    request_plan: object | None
+    request_layout: QSARequestLayout | None = None
+
+
+def _scheduler_routes(layout, rows, requests):
+    starts, lengths, phases = layout.starts, layout.kv_lengths, layout.is_prefilling
+    active = layout.active_rows
+    if (
+        len(starts) != requests + 1
+        or len(lengths) != requests
+        or len(phases) != requests
+        or starts[0] != 0
+        or not 0 <= active <= min(rows, starts[-1])
+        or any(a > b for a, b in zip(starts, starts[1:]))
+    ):
+        raise ValueError("QSA scheduler metadata must cover the active query prefix")
+
+    routes = []
+    for index, (start, stop, prefill) in enumerate(zip(starts, starts[1:], phases)):
+        stop = min(stop, active)
+        if start >= stop:
+            continue
+        history = lengths[index] - (stop - start)
+        if history < 0:
+            raise ValueError("QSA scheduler KV length is shorter than its query range")
+        use_fia = prefill and (
+            layout.fia_history_limit is None or history < layout.fia_history_limit
+        )
+        if routes:
+            first, prev_end, first_req, end_req, prev_phase = routes[-1]
+            if (
+                prev_end == start
+                and prev_phase == use_fia
+                and (not use_fia or end_req == index)
+            ):
+                routes[-1] = (first, stop, first_req, index + 1, use_fia)
+                continue
+        routes.append((start, stop, index, index + 1, use_fia))
+    return routes
+
+
+def _model_routes(plan, rows, requests):
+    if plan is None:
+        return [(0, rows, None)]
+    if hasattr(plan, "union_batches"):
+        # Union GBSA and its residual groups have a different contract.
+        return []
+
+    routes = [
+        (request.query_start, request.fia_query_end, request)
+        for request in plan.fia_requests
+    ]
+    routes.extend((start, stop, None) for start, stop in plan.gbsa_spans)
+    routes.sort(key=lambda route: route[0])
+    covered = 0
+    for start, stop, request in routes:
+        if start != covered or not start < stop <= rows:
+            raise ValueError("QSA request plan must partition the active query prefix")
+        if request is not None and (
+            not 0 <= request.request_index < requests
+            or request.kv_length < stop - start
+        ):
+            raise ValueError("QSA request plan has invalid FIA request metadata")
+        covered = stop
+    return routes
+
+
+@triton.jit
+def _fia_visible_lens(
+    Positions, Length, Visible, ROWS: tl.constexpr, TILE: tl.constexpr
+):
+    row = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    position = tl.load(Positions + row, row < ROWS, -1).to(tl.int64)
+    kv_length = tl.load(Length)
+    visible = tl.minimum(tl.maximum(position + 1, 0), kv_length)
+    tl.store(Visible + row, visible, row < ROWS)
+
+
+@triton.jit
+def _batch_fia_visible_lens(
+    Positions, Request, Lengths, Visible, ROWS: tl.constexpr, TILE: tl.constexpr
+):
+    row = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    index = tl.load(Request + row, row < ROWS, 0)
+    position = tl.load(Positions + row, row < ROWS, -1).to(tl.int64)
+    kv_length = tl.load(Lengths + index, row < ROWS, 0)
+    visible = tl.minimum(tl.maximum(position + 1, 0), kv_length)
+    tl.store(Visible + row, visible, row < ROWS)
+
+
+def run_compact_attention(q, k, v, table, token_to_req, out, metadata, *, trace=None):
+    """Run the model's compact attention without applying the output gate."""
+    rows = len(q)
+    layout = None
+    if isinstance(metadata, QSAModelMetadata):
+        layout = metadata.request_layout
+        if layout is None:
+            routes = _model_routes(metadata.request_plan, rows, len(table))
+        else:
+            routes = _scheduler_routes(layout, rows, len(table))
+        if not routes:
+            return 0
+        rows = routes[-1][1]
+        compact, positions, lengths = (
+            metadata.compact_indices,
+            metadata.logical_positions,
+            metadata.seq_lens,
+        )
+        if (
+            compact.ndim != 2
+            or len(compact) < rows
+            or positions.ndim != 1
+            or len(positions) < rows
+            or lengths.shape != (len(table),)
+            or any(
+                t.dtype != torch.int32 or t.device != q.device
+                for t in (compact, positions, lengths)
+            )
+            or not positions.is_contiguous()
+            or not lengths.is_contiguous()
+        ):
+            raise ValueError(
+                "QSA request plan tensors must cover the active rows and requests"
+            )
+
+    attention = out[:rows]
     if isinstance(metadata, QSAFIAMetadata):
         qsa_fia_paged_attention(
             q.contiguous(),
@@ -1582,17 +1767,102 @@ def run_compact_qsa(q, k, v, table, token_to_req, gate, out, metadata):
             metadata.seq_lens,
             attention,
         )
+    elif layout is not None:
+        for start, stop, first_req, end_req, prefill in routes:
+            span = slice(start, stop)
+            if prefill:
+                count = stop - start
+                visible = torch.empty(count, dtype=torch.int32, device=q.device)
+                _batch_fia_visible_lens[(triton.cdiv(count, 128),)](
+                    positions[span], token_to_req[span], lengths, visible, count, 128
+                )
+                request_span = slice(first_req, end_req)
+                q_lengths = tuple(
+                    min(b, stop) - a
+                    for a, b in zip(
+                        layout.starts[first_req:end_req],
+                        layout.starts[first_req + 1 : end_req + 1],
+                    )
+                )
+                qsa_fia_paged_attention(
+                    q[span].contiguous(),
+                    k,
+                    v,
+                    compact[span],
+                    visible,
+                    q_lengths,
+                    layout.kv_lengths[request_span],
+                    attention[span],
+                    block_table=table[request_span],
+                )
+            else:
+                qsa_gbsa_attention(
+                    q[span],
+                    k,
+                    v,
+                    compact[span],
+                    table,
+                    token_to_req[span],
+                    positions[span],
+                    lengths,
+                    attention[span],
+                )
+            if trace is not None:
+                trace.append(("fia" if prefill else "gbsa", start, stop))
+    elif isinstance(metadata, QSAModelMetadata):
+        for start, stop, request in routes:
+            span = slice(start, stop)
+            if request is None:
+                qsa_gbsa_attention(
+                    q[span],
+                    k,
+                    v,
+                    compact[span],
+                    table,
+                    token_to_req[span],
+                    positions[span],
+                    lengths,
+                    attention[span],
+                )
+            else:
+                length = stop - start
+                index = request.request_index
+                visible = torch.empty(length, dtype=torch.int32, device=q.device)
+                _fia_visible_lens[(triton.cdiv(length, 128),)](
+                    positions[span], lengths[index : index + 1], visible, length, 128
+                )
+                qsa_fia_paged_attention(
+                    q[span].contiguous(),
+                    k,
+                    v,
+                    compact[span],
+                    visible,
+                    (length,),
+                    (request.kv_length,),
+                    attention[span],
+                    block_table=table[index : index + 1],
+                )
     else:
-        raise TypeError("Expected Ascend FIA or GBSA metadata")
-    _apply_gate[(triton.cdiv(q.numel(), 512),)](
+        raise TypeError("Expected Ascend FIA, GBSA or model request metadata")
+    return rows
+
+
+def run_compact_qsa(q, k, v, table, token_to_req, gate, out, metadata):
+    attention = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+    rows = run_compact_attention(q, k, v, table, token_to_req, attention, metadata)
+    if not rows:
+        return 0
+    attention = attention[:rows]
+    _apply_gate[(triton.cdiv(attention.numel(), 512),)](
         attention,
         gate,
         out,
-        len(q),
+        rows,
         *out.stride()[:2],
         512,
         num_warps=1,
     )
+    return rows
 
 
 # SPDX-License-Identifier: Apache-2.0
@@ -1989,8 +2259,8 @@ def _run_packed_qsa(
                 )
 
     if ascend_metadata is not None and q.device.type == "npu" and not is_fp8:
-
-        run_compact_qsa(
+        output_gate_view = output_gate_view.contiguous()
+        dispatched = run_compact_qsa(
             q,
             k_cache,
             v_cache,
@@ -2000,7 +2270,20 @@ def _run_packed_qsa(
             out,
             ascend_metadata,
         )
-        return out
+        if dispatched:
+            if dispatched < num_rows:
+                _run_packed_qsa(
+                    q[dispatched:],
+                    k_cache,
+                    v_cache,
+                    logical_indices[dispatched:],
+                    block_table,
+                    token_to_req[dispatched:],
+                    use_prefill_config,
+                    out=out[dispatched:],
+                    output_gate=output_gate_view[dispatched:],
+                )
+            return out
 
     group_size = q_shape[1] // k_shape[2]
     block_m = max(_QSA_MIN_BLOCK_M, triton.next_power_of_2(group_size))
@@ -2115,7 +2398,7 @@ def _run_packed_qsa(
     return out
 
 
-def qsa_sparse_paged_attention(
+def qsa_sparse_paged_attention_vllm(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
@@ -2128,6 +2411,7 @@ def qsa_sparse_paged_attention(
     v_scale: float | None = None,
     *,
     output_gate: torch.Tensor,
+    ascend_metadata: QSAFIAMetadata | QSAGBSAMetadata | QSAModelMetadata | None = None,
 ) -> torch.Tensor:
     """Ascend packed QSA using the vLLM v0.32 interface."""
     return _run_packed_qsa(
@@ -2142,4 +2426,5 @@ def qsa_sparse_paged_attention(
         k_scale=k_scale,
         v_scale=v_scale,
         output_gate=output_gate,
+        ascend_metadata=ascend_metadata,
     )

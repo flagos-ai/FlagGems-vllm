@@ -465,6 +465,8 @@ def _qsa_sparse_paged_gqa_splitk_clamped_kernel(
     BLOCK_N: tl.constexpr,
     IS_FP8: tl.constexpr,
     SCAN_BLOCK: tl.constexpr,
+    SPLIT_BF16: tl.constexpr,
+    PREMAPPED: tl.constexpr,
 ) -> None:
     """Sparse paged GQA, ported from vLLM's Apache-2.0 QSA kernel."""
     row = tl.program_id(0)
@@ -477,8 +479,10 @@ def _qsa_sparse_paged_gqa_splitk_clamped_kernel(
     dim_offsets = tl.arange(0, HEAD_DIM)
     column_offsets = tl.arange(0, BLOCK_N)
     first_head = kv_head * GROUP_SIZE
-    if IS_FP8 and HEAD_DIM >= 32:
+    SPLIT_HEAD: tl.constexpr = (IS_FP8 or SPLIT_BF16) and HEAD_DIM >= 32
+    if SPLIT_HEAD:
         dim_half = tl.arange(0, HEAD_DIM // 2)
+    if SPLIT_HEAD:
         query_lo = tl.load(
             q_ptr
             + row * stride_q_row
@@ -507,12 +511,15 @@ def _qsa_sparse_paged_gqa_splitk_clamped_kernel(
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    if IS_FP8 and HEAD_DIM >= 32:
+    if SPLIT_HEAD:
         accumulator_lo = tl.zeros((BLOCK_M, HEAD_DIM // 2), dtype=tl.float32)
         accumulator_hi = tl.zeros((BLOCK_M, HEAD_DIM // 2), dtype=tl.float32)
     else:
         accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
+
+    if IS_FP8 and PREMAPPED:
+        k_scale = tl.load(k_scale_ptr)
 
     # Find the last nonnegative index only within this split's own tile
     # range. Later nonempty splits do not require this split to do work.
@@ -542,73 +549,111 @@ def _qsa_sparse_paged_gqa_splitk_clamped_kernel(
     )
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
-        logical_token = tl.load(
-            indices_ptr + row * stride_indices_row + columns,
-            mask=columns < TOPK,
-            other=-1,
-        )
-        safe_token = tl.maximum(logical_token, 0)
-        logical_page = safe_token // PAGE_SIZE
-        page_offset = safe_token % PAGE_SIZE
-        valid = (
-            (request >= 0)
-            & (request < num_requests)
-            & (logical_token >= 0)
-            & (logical_page < PAGE_TABLE_WIDTH)
-            & (columns < TOPK)
-        )
-        physical_page = tl.load(
-            block_table_ptr
-            + safe_request * stride_table_req
-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
-            mask=valid,
-            other=-1,
-        )
-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
-        # The block-stride product can overflow int32 for large caches.
-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
-        if IS_FP8 and HEAD_DIM >= 32:
+        if PREMAPPED:
+            slot = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=columns < TOPK,
+                other=-1,
+            )
+            valid = (
+                (columns < TOPK) & (slot >= 0) & (slot < num_cache_blocks * PAGE_SIZE)
+            )
+            slot = tl.where(valid, slot, 0)
+            kv_offset = slot.to(tl.int64) * HEAD_DIM
+        else:
+            logical_token = tl.load(
+                indices_ptr + row * stride_indices_row + columns,
+                mask=columns < TOPK,
+                other=-1,
+            )
+            safe_token = tl.maximum(logical_token, 0)
+            logical_page = safe_token // PAGE_SIZE
+            page_offset = safe_token % PAGE_SIZE
+            valid = (
+                (request >= 0)
+                & (request < num_requests)
+                & (logical_token >= 0)
+                & (logical_page < PAGE_TABLE_WIDTH)
+                & (columns < TOPK)
+            )
+            physical_page = tl.load(
+                block_table_ptr
+                + safe_request * stride_table_req
+                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+                mask=valid,
+                other=-1,
+            )
+            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+            # Unmapped caches may have independent strides larger than int32.
+            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+        if SPLIT_HEAD:
             # Accumulate QK in two head-dimension chunks so each K tile and
             # FP8 conversion temporary is half the size of the original.
-            keys = tl.load(
-                k_cache_ptr
-                + safe_page[None, :] * stride_k_block
-                + page_offset[None, :] * stride_k_token
-                + kv_head * stride_k_head
-                + dim_half[:, None],
-                mask=valid[None, :],
-                other=0.0,
-            )
+            if PREMAPPED:
+                keys = tl.load(
+                    k_cache_ptr + kv_offset[None, :] + dim_half[:, None],
+                    mask=valid[None, :],
+                    other=0.0,
+                )
+            else:
+                keys = tl.load(
+                    k_cache_ptr
+                    + safe_page[None, :] * stride_k_block
+                    + page_offset[None, :] * stride_k_token
+                    + kv_head * stride_k_head
+                    + dim_half[:, None],
+                    mask=valid[None, :],
+                    other=0.0,
+                )
             if IS_FP8:
                 keys = keys.to(tl.bfloat16)
             scores = tl.dot(query_lo, keys)
-            keys = tl.load(
-                k_cache_ptr
-                + safe_page[None, :] * stride_k_block
-                + page_offset[None, :] * stride_k_token
-                + kv_head * stride_k_head
-                + (dim_half[:, None] + HEAD_DIM // 2),
-                mask=valid[None, :],
-                other=0.0,
-            )
+            if PREMAPPED:
+                keys = tl.load(
+                    k_cache_ptr
+                    + kv_offset[None, :]
+                    + (dim_half[:, None] + HEAD_DIM // 2),
+                    mask=valid[None, :],
+                    other=0.0,
+                )
+            else:
+                keys = tl.load(
+                    k_cache_ptr
+                    + safe_page[None, :] * stride_k_block
+                    + page_offset[None, :] * stride_k_token
+                    + kv_head * stride_k_head
+                    + (dim_half[:, None] + HEAD_DIM // 2),
+                    mask=valid[None, :],
+                    other=0.0,
+                )
             if IS_FP8:
                 keys = keys.to(tl.bfloat16)
             scores = tl.dot(query_hi, keys, acc=scores)
         else:
-            keys = tl.load(
-                k_cache_ptr
-                + safe_page[None, :] * stride_k_block
-                + page_offset[None, :] * stride_k_token
-                + kv_head * stride_k_head
-                + dim_offsets[:, None],
-                mask=valid[None, :],
-                other=0.0,
-            )
+            if PREMAPPED:
+                keys = tl.load(
+                    k_cache_ptr + kv_offset[None, :] + dim_offsets[:, None],
+                    mask=valid[None, :],
+                    other=0.0,
+                )
+            else:
+                keys = tl.load(
+                    k_cache_ptr
+                    + safe_page[None, :] * stride_k_block
+                    + page_offset[None, :] * stride_k_token
+                    + kv_head * stride_k_head
+                    + dim_offsets[:, None],
+                    mask=valid[None, :],
+                    other=0.0,
+                )
             if IS_FP8:
                 keys = keys.to(tl.bfloat16)
             scores = tl.dot(query, keys)
         if IS_FP8:
-            scores *= tl.load(k_scale_ptr)
+            if PREMAPPED:
+                scores *= k_scale
+            else:
+                scores *= tl.load(k_scale_ptr)
         # Scale scores so the query is not re-quantized after scaling.
         scores *= softmax_scale_log2
         scores = tl.where(valid[None, :], scores, -1.0e20)
@@ -617,46 +662,73 @@ def _qsa_sparse_paged_gqa_splitk_clamped_kernel(
         probabilities = tl.where(
             valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
         )
-        if IS_FP8 and HEAD_DIM >= 32:
+        if SPLIT_HEAD:
             # Split the output dimension of PV to shorten each FP8 V tile.
-            values = tl.load(
-                v_cache_ptr
-                + safe_page[:, None] * stride_v_block
-                + page_offset[:, None] * stride_v_token
-                + kv_head * stride_v_head
-                + dim_half[None, :],
-                mask=valid[:, None],
-                other=0.0,
-            ).to(tl.bfloat16)
+            if PREMAPPED:
+                values = tl.load(
+                    v_cache_ptr + kv_offset[:, None] + dim_half[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+            else:
+                values = tl.load(
+                    v_cache_ptr
+                    + safe_page[:, None] * stride_v_block
+                    + page_offset[:, None] * stride_v_token
+                    + kv_head * stride_v_head
+                    + dim_half[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+            if IS_FP8:
+                values = values.to(tl.bfloat16)
             accumulator_lo = tl.dot(
                 probabilities.to(values.dtype),
                 values,
                 acc=accumulator_lo * alpha[:, None],
             )
-            values = tl.load(
-                v_cache_ptr
-                + safe_page[:, None] * stride_v_block
-                + page_offset[:, None] * stride_v_token
-                + kv_head * stride_v_head
-                + (dim_half[None, :] + HEAD_DIM // 2),
-                mask=valid[:, None],
-                other=0.0,
-            ).to(tl.bfloat16)
+            if PREMAPPED:
+                values = tl.load(
+                    v_cache_ptr
+                    + kv_offset[:, None]
+                    + (dim_half[None, :] + HEAD_DIM // 2),
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+            else:
+                values = tl.load(
+                    v_cache_ptr
+                    + safe_page[:, None] * stride_v_block
+                    + page_offset[:, None] * stride_v_token
+                    + kv_head * stride_v_head
+                    + (dim_half[None, :] + HEAD_DIM // 2),
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+            if IS_FP8:
+                values = values.to(tl.bfloat16)
             accumulator_hi = tl.dot(
                 probabilities.to(values.dtype),
                 values,
                 acc=accumulator_hi * alpha[:, None],
             )
         else:
-            values = tl.load(
-                v_cache_ptr
-                + safe_page[:, None] * stride_v_block
-                + page_offset[:, None] * stride_v_token
-                + kv_head * stride_v_head
-                + dim_offsets[None, :],
-                mask=valid[:, None],
-                other=0.0,
-            )
+            if PREMAPPED:
+                values = tl.load(
+                    v_cache_ptr + kv_offset[:, None] + dim_offsets[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
+            else:
+                values = tl.load(
+                    v_cache_ptr
+                    + safe_page[:, None] * stride_v_block
+                    + page_offset[:, None] * stride_v_token
+                    + kv_head * stride_v_head
+                    + dim_offsets[None, :],
+                    mask=valid[:, None],
+                    other=0.0,
+                )
             if IS_FP8:
                 values = values.to(tl.bfloat16)
             accumulator = tl.dot(
@@ -669,16 +741,17 @@ def _qsa_sparse_paged_gqa_splitk_clamped_kernel(
 
     has_values = normalizer > 0
     inv_normalizer = 1.0 / tl.maximum(normalizer, 1.0e-20)
-    if IS_FP8 and HEAD_DIM >= 32:
+    if SPLIT_HEAD:
         normalized_lo = tl.where(
             has_values[:, None], accumulator_lo * inv_normalizer[:, None], 0.0
         )
         normalized_hi = tl.where(
             has_values[:, None], accumulator_hi * inv_normalizer[:, None], 0.0
         )
-        v_scale = tl.load(v_scale_ptr)
-        normalized_lo *= v_scale
-        normalized_hi *= v_scale
+        if IS_FP8:
+            v_scale = tl.load(v_scale_ptr)
+            normalized_lo *= v_scale
+            normalized_hi *= v_scale
     else:
         normalized_output = tl.where(
             has_values[:, None],
@@ -689,7 +762,7 @@ def _qsa_sparse_paged_gqa_splitk_clamped_kernel(
             normalized_output *= tl.load(v_scale_ptr)
     output_mask = head_offsets[:, None] < GROUP_SIZE
     if NUM_SPLITS == 1:
-        if IS_FP8 and HEAD_DIM >= 32:
+        if SPLIT_HEAD:
             dst = (
                 output_ptr
                 + row * stride_output_row
@@ -714,7 +787,7 @@ def _qsa_sparse_paged_gqa_splitk_clamped_kernel(
             -float("inf"),
         )
         partial_row = (split_id * num_rows + row).to(tl.int64)
-        if IS_FP8 and HEAD_DIM >= 32:
+        if SPLIT_HEAD:
             dst = (
                 partial_output_ptr
                 + (partial_row * NUM_QUERY_HEADS + first_head + head_offsets[:, None])
@@ -881,6 +954,123 @@ def _select_sparse_launch_config(
     return _select_qsa_sparse_config(rows, kv_heads, topk, head_dim, block_m)
 
 
+@triton.jit
+def _map_qsa_slots_kernel(
+    indices,
+    table,
+    requests,
+    out,
+    indices_stride,
+    table_stride,
+    num_requests,
+    num_blocks,
+    WIDTH: tl.constexpr,
+    TABLE_WIDTH: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    request = tl.load(requests + row)
+    logical = tl.load(indices + row * indices_stride + col, col < WIDTH, other=-1)
+    safe = tl.maximum(logical, 0)
+    page = safe // PAGE_SIZE
+    valid = (col < WIDTH) & (request >= 0) & (request < num_requests) & (logical >= 0)
+    valid &= page < TABLE_WIDTH
+    physical = tl.load(
+        table
+        + tl.maximum(0, tl.minimum(request, num_requests - 1)) * table_stride
+        + tl.minimum(page, TABLE_WIDTH - 1),
+        valid,
+        other=-1,
+    )
+    valid &= (physical >= 0) & (physical < num_blocks)
+    slot = (
+        tl.maximum(0, tl.minimum(physical, num_blocks - 1)) * PAGE_SIZE
+        + safe % PAGE_SIZE
+    )
+    tl.store(
+        out + row.to(tl.int64) * WIDTH + col, tl.where(valid, slot, -1), col < WIDTH
+    )
+
+
+def _map_qsa_slots(indices, table, requests, cache):
+    slots = torch.empty(indices.shape, device=indices.device, dtype=torch.int32)
+    width = indices.shape[1]
+    tile = 256
+    _map_qsa_slots_kernel[(indices.shape[0], triton.cdiv(width, tile))](
+        indices,
+        table,
+        requests,
+        slots,
+        indices.stride(0),
+        table.stride(0),
+        table.shape[0],
+        cache.shape[0],
+        WIDTH=width,
+        TABLE_WIDTH=table.shape[1],
+        PAGE_SIZE=cache.shape[1],
+        BLOCK=tile,
+        num_warps=2,
+    )
+    return slots
+
+
+def _select_hygon_native_config(
+    q, k_cache, v_cache, logical_indices, block_table, config
+):
+    """Return the launch config and the two shape-specialized kernel flags."""
+    rows, heads, dim = q.shape
+    if (heads, dim, *k_cache.shape[1:], logical_indices.shape[1]) != (
+        6,
+        256,
+        784,
+        1,
+        256,
+        2051,
+    ):
+        return config, False, False
+    pages = k_cache.shape[0]
+    if pages not in (512, 2712):
+        return config, False, False
+
+    if k_cache.dtype == torch.bfloat16:
+        if rows == 256 and pages == 512:
+            return {**config, "target_splits": 4}, True, False
+        more_large_page_cases = pages == 2712 and (
+            rows == 152 or 304 <= rows <= 320 or 496 <= rows <= 512
+        )
+        if 160 <= rows <= 288 or more_large_page_cases:
+            return {**config, "target_splits": 2}, True, False
+        split_head = 48 <= rows <= 144 or rows >= 2369
+        return config, split_head, False
+
+    if k_cache.dtype == torch.float8_e5m2:
+        if rows in (2, 4):
+            return (
+                {**config, "num_warps": 2, "merge_dim_tile": 64, "merge_warps": 2},
+                False,
+                False,
+            )
+        if rows == 8 and pages == 2712:
+            return {**config, "block_n": 16, "target_splits": 64}, False, False
+        if rows == 32 and pages == 2712:
+            return {**config, "target_splits": 16}, False, False
+        # The specialization reads slots from continuous one-head caches.
+        # Bound the contiguous metadata's address arithmetic as well.
+        premap = (
+            (40 <= rows <= 512 or (rows == 16384 and pages == 2712))
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+            and logical_indices.is_contiguous()
+            and block_table.is_contiguous()
+            and block_table.numel() < 2**31
+        )
+        return config, False, premap
+
+    return config, False, False
+
+
 def _launch_qsa_sparse_paged_attention(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -892,12 +1082,24 @@ def _launch_qsa_sparse_paged_attention(
     out: torch.Tensor | None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    *,
+    tune_hygon: bool = False,
 ) -> torch.Tensor:
     """Launch validated sparse QSA with an explicit static configuration."""
     if out is None:
         out = torch.empty_like(q)
     if not q.shape[0]:
         return out
+
+    split_bf16 = premap = False
+    if tune_hygon:
+        config, split_bf16, premap = _select_hygon_native_config(
+            q, k_cache, v_cache, logical_indices, block_table, config
+        )
+    if premap:
+        logical_indices = _map_qsa_slots(
+            logical_indices, block_table, token_to_req, k_cache
+        )
 
     is_fp8 = k_scale is not None
     scale_k = k_scale if is_fp8 else q
@@ -971,6 +1173,8 @@ def _launch_qsa_sparse_paged_attention(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             IS_FP8=is_fp8,
+            SPLIT_BF16=split_bf16,
+            PREMAPPED=premap,
             SCAN_BLOCK=min(
                 1024,
                 triton.next_power_of_2(triton.cdiv(num_tiles, num_splits) * block_n),
@@ -1065,7 +1269,7 @@ def _qsa_sparse_paged_attention_with_config(
     )
 
 
-def _native_qsa_sparse_paged_attention(
+def sparse_gqa_paged_attn_func(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
@@ -1083,11 +1287,19 @@ def _native_qsa_sparse_paged_attention(
 
     config = _select_recorded_launch_config(q, k_cache, logical_indices)
     return _launch_qsa_sparse_paged_attention(
-        q, k_cache, v_cache, logical_indices, block_table, token_to_req, config, out
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        config,
+        out,
+        tune_hygon=True,
     )
 
 
-def _native_qsa_sparse_paged_attention_fp8(
+def sparse_gqa_paged_attn_fp8_func(
     q,
     k_cache,
     v_cache,
@@ -1167,6 +1379,7 @@ def _native_qsa_sparse_paged_attention_fp8(
         out,
         k_scale,
         v_scale,
+        tune_hygon=True,
     )
 
 
@@ -1447,7 +1660,7 @@ def _with_native_backend(
     return out
 
 
-def qsa_sparse_paged_attention(
+def qsa_sparse_paged_attention_vllm(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
@@ -1478,6 +1691,6 @@ def qsa_sparse_paged_attention(
         k_scale,
         v_scale,
         output_gate=output_gate,
-        native_bf16=_native_qsa_sparse_paged_attention,
-        native_fp8=_native_qsa_sparse_paged_attention_fp8,
+        native_bf16=sparse_gqa_paged_attn_func,
+        native_fp8=sparse_gqa_paged_attn_fp8_func,
     )
