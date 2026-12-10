@@ -105,10 +105,12 @@ def _prepare_hc_combine_norm(
 
 
 def _prune_hc_combine_norm_configs(configs, named_args, **kwargs):
-    """Keep native order for integer outputs and HCU negative epsilon."""
+    """Keep native reduction order and MACA packed-multiply semantics."""
     args = {**named_args, **kwargs}
-    native_hcu_reduction = runtime.device.vendor_name == "hygon" and args["EPS"] < 0
-    if named_args["O"].dtype.is_floating_point and not native_hcu_reduction:
+    native_layout = runtime.device.vendor_name == "metax" or (
+        args["EPS"] < 0 and runtime.device.vendor_name in ("hygon", "mthreads", "thead")
+    )
+    if named_args["O"].dtype.is_floating_point and not native_layout:
         return configs
     return [
         config
@@ -133,25 +135,82 @@ def _native_reduction_vector(residual, block_output, norm_weight, hidden):
 
 
 @triton.jit
-def _native_square_sum(rounded, H: tl.constexpr, VECTOR: tl.constexpr):
+def _native_square_sum(
+    rounded, H: tl.constexpr, VECTOR: tl.constexpr, USE_SPLIT: tl.constexpr = False
+):
     # Preserve native FP32 rounding when negative epsilon cancels the mean square.
     TILES: tl.constexpr = triton.next_power_of_2(triton.cdiv(H, 512))
     LANES: tl.constexpr = min(128, 512 // VECTOR)
     LOCAL: tl.constexpr = 512 // LANES
     WARPS: tl.constexpr = LANES // 32
     GROUPS: tl.constexpr = max(1, VECTOR // 4)
-    lanes = tl.arange(0, LANES)
-    first = lanes * VECTOR + (1 % VECTOR) + (1 // VECTOR) * LANES * VECTOR
-    x1 = tl.gather(rounded, tl.broadcast_to(first[None, :], (TILES, LANES)), 1)
-    sums = x1 * x1
-    x0 = tl.gather(
-        rounded, tl.broadcast_to((lanes * VECTOR)[None, :], (TILES, LANES)), 1
-    )
-    sums = tl.fma(x0, x0, sums)
-    for index in tl.static_range(2, LOCAL):
-        columns = lanes * VECTOR + index % VECTOR + (index // VECTOR) * LANES * VECTOR
-        value = tl.gather(rounded, tl.broadcast_to(columns[None, :], (TILES, LANES)), 1)
-        sums = tl.fma(value, value, sums)
+    if USE_SPLIT:
+        # Split register groups instead of lowering cross-thread gather operations.
+        values = tl.reshape(rounded, (TILES, LOCAL // VECTOR, LANES, VECTOR))
+        values = tl.reshape(
+            tl.trans(values, (0, 2, 1, 3)), (TILES, LANES, LOCAL // 4, 2, 2)
+        )
+        even, odd = tl.split(values)
+        v0, v2 = tl.split(even)
+        v1, v3 = tl.split(odd)
+        if LOCAL == 4:
+            x0 = tl.reshape(v0, (TILES, LANES))
+            x1 = tl.reshape(v1, (TILES, LANES))
+            x2 = tl.reshape(v2, (TILES, LANES))
+            x3 = tl.reshape(v3, (TILES, LANES))
+        elif LOCAL == 8:
+            x0, x4 = tl.split(v0)
+            x1, x5 = tl.split(v1)
+            x2, x6 = tl.split(v2)
+            x3, x7 = tl.split(v3)
+        else:
+            v0a, v0b = tl.split(tl.reshape(v0, (TILES, LANES, 2, 2)))
+            v1a, v1b = tl.split(tl.reshape(v1, (TILES, LANES, 2, 2)))
+            v2a, v2b = tl.split(tl.reshape(v2, (TILES, LANES, 2, 2)))
+            v3a, v3b = tl.split(tl.reshape(v3, (TILES, LANES, 2, 2)))
+            x0, x8 = tl.split(v0a)
+            x4, x12 = tl.split(v0b)
+            x1, x9 = tl.split(v1a)
+            x5, x13 = tl.split(v1b)
+            x2, x10 = tl.split(v2a)
+            x6, x14 = tl.split(v2b)
+            x3, x11 = tl.split(v3a)
+            x7, x15 = tl.split(v3b)
+        sums = x1 * x1
+        sums = tl.fma(x0, x0, sums)
+        sums = tl.fma(x2, x2, sums)
+        sums = tl.fma(x3, x3, sums)
+        if LOCAL >= 8:
+            sums = tl.fma(x4, x4, sums)
+            sums = tl.fma(x5, x5, sums)
+            sums = tl.fma(x6, x6, sums)
+            sums = tl.fma(x7, x7, sums)
+        if LOCAL == 16:
+            sums = tl.fma(x8, x8, sums)
+            sums = tl.fma(x9, x9, sums)
+            sums = tl.fma(x10, x10, sums)
+            sums = tl.fma(x11, x11, sums)
+            sums = tl.fma(x12, x12, sums)
+            sums = tl.fma(x13, x13, sums)
+            sums = tl.fma(x14, x14, sums)
+            sums = tl.fma(x15, x15, sums)
+    else:
+        lanes = tl.arange(0, LANES)
+        first = lanes * VECTOR + (1 % VECTOR) + (1 // VECTOR) * LANES * VECTOR
+        x1 = tl.gather(rounded, tl.broadcast_to(first[None, :], (TILES, LANES)), 1)
+        sums = x1 * x1
+        x0 = tl.gather(
+            rounded, tl.broadcast_to((lanes * VECTOR)[None, :], (TILES, LANES)), 1
+        )
+        sums = tl.fma(x0, x0, sums)
+        for index in tl.static_range(2, LOCAL):
+            columns = (
+                lanes * VECTOR + index % VECTOR + (index // VECTOR) * LANES * VECTOR
+            )
+            value = tl.gather(
+                rounded, tl.broadcast_to(columns[None, :], (TILES, LANES)), 1
+            )
+            sums = tl.fma(value, value, sums)
     sums = tl.reshape(sums, (TILES, WARPS, 32))
     for step in tl.static_range(5):
         halves = tl.trans(tl.reshape(sums, (TILES, WARPS, 2, 16 >> step)), (0, 1, 3, 2))
@@ -194,6 +253,7 @@ def _hc_combine_norm_kernel(
     SPEC: tl.constexpr,
     EPS: tl.constexpr,
     NATIVE_VEC: tl.constexpr,
+    USE_SPLIT: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     H: tl.constexpr = SPEC[1]
@@ -241,7 +301,7 @@ def _hc_combine_norm_kernel(
     # The materialized residual dtype is a mandatory rounding boundary.
     rounded = combined.to(tl.float32)
     if EPS < 0 and NATIVE_VEC:
-        sum_sq = _native_square_sum(rounded, H, NATIVE_VEC)
+        sum_sq = _native_square_sum(rounded, H, NATIVE_VEC, USE_SPLIT)
     else:
         sum_sq = tl.sum(tl.sum(rounded * rounded, axis=1), axis=0)
     if EPS < 0 and not NATIVE_VEC:
@@ -280,7 +340,7 @@ def hc_combine_norm(
         return output, normalized
     native_vector = (
         _native_reduction_vector(residual, block_output, norm_weight, spec[1])
-        if eps < 0 and runtime.device.vendor_name != "hygon"
+        if eps < 0 and runtime.device.vendor_name not in ("hygon", "mthreads", "metax")
         else 0
     )
     with runtime.torch_device_fn.device(residual.device):
@@ -294,6 +354,7 @@ def hc_combine_norm(
             SPEC=spec,
             EPS=eps,
             NATIVE_VEC=native_vector,
+            USE_SPLIT=runtime.device.vendor_name == "thead",
         )
     return output, normalized
 
