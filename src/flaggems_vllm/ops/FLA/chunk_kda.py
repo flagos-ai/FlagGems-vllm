@@ -4233,11 +4233,9 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size) -> int:
     segments.  (Row timings above are the repo's do_bench harness, 5 warm-up and
     10 repetitions, the same protocol as the benchmark table.)
 
-    Auto is enabled on MACA and on NVIDIA -- the remaining backends keep the
-    serial scan until they are measured.
-
-    ``FG_KDA_HO_SEG`` overrides: ``off``/``0`` disables, an integer sets the count
-    (rounded down to a divisor of the chunk count).
+    Auto is disabled on every backend (the segmented compose is numerically
+    wrong, see below); ``FG_KDA_HO_SEG`` overrides: ``off``/``0`` disables, an
+    integer sets the count (rounded down to a divisor of the chunk count).
     """
     if cu_seqlens is not None or chunk_size != 16 or T % BT:
         return 1
@@ -4253,38 +4251,14 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size) -> int:
         except ValueError:
             return 1
     else:
-        if not (_is_maca_device() or _is_nvidia_device()):
-            return 1
-        sm = _sm_count()
-        if sm <= 0:
-            return 1
-        cta0 = max(1, N * HV * triton.cdiv(V, 16))
-        if n_chunks < 128:
-            return 1
-        if _is_maca_device():
-            if cta0 * 3 > sm:
-                return 1
-        elif n_chunks < 512:
-            # The split has to earn back two extra launches plus the per-segment
-            # prep, so on the H100 it only pays for a long serial chain.  Measured
-            # end to end on cumulative_g fp16 (do_bench medians, ``1/T/8/64/64``):
-            # T=8192 goes 0.288 -> 0.147 ms, but T=4096 goes 0.148 -> 0.151 at the
-            # 16 segments this floor would have allowed and T=2048 0.105 -> 0.145
-            # at 8, while 32 segments at T=2048 cost 0.172.  512 chunks (8192
-            # tokens) is where the win starts, and there it is large.
-            return 1
-        elif cta0 * 3 > sm * 2:
-            # The win also grows with how much of the grid the serial walk leaves
-            # idle, and that is the only thing that sets the width: at T=8192/H=8
-            # a segment is 16 chunks long, and 32 segments (the cap below) measure
-            # 0.150 ms at V=64 and 0.327 at V=128 against 0.288 / 0.444 serial
-            # while 4 segments lose (0.369 / 0.572).  At H=32 the serial grid is
-            # already 128 programs on the 132 SMs, 8 segments buy 5% (0.428 ->
-            # 0.404) and more buy less, so the bar is two thirds of the SMs:
-            # ``H=8`` clears it at ``V=64`` (32 programs) and ``V=128`` (64),
-            # ``H=32`` does not (128 and 256).
-            return 1
-        n_seg = min(n_chunks // 16, max(1, (16 * sm) // cta0))
+        # Auto segmentation is off: the segmented compose is numerically wrong.
+        # Measured on H100 (cumg T=8192 H=8 K=V=64 bf16, same inputs): error
+        # 0.0045 serial -> 0.0188 at 4 segments -> 0.0727 at 16 -> 0.151 at 32,
+        # and the first token of a segment is already 15% off before any state is
+        # carried in, while fp32 and a manual unroll reproduce it, so this is the
+        # compose itself, not rounding.  Opt in with ``FG_KDA_HO_SEG=<n>`` while
+        # the scan is being fixed.
+        return 1
     for cand in range(min(n_seg, n_chunks), 1, -1):
         if n_chunks % cand == 0 and n_chunks // cand >= 4:
             return cand

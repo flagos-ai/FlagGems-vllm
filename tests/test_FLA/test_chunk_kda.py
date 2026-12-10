@@ -253,11 +253,29 @@ def _reference_chunk_kda_cumulative_gate(
     kernel and reference then see identical numbers.
     """
     b, t, hv, kdim = g_cum.shape
-    nch = t // chunk_size
-    gd = g_cum.to(torch.float32).view(b, nch, chunk_size, hv, kdim)
-    g_log2 = torch.cat(
-        [gd[:, :, :1], gd[:, :, 1:] - gd[:, :, :-1]], dim=2
-    ).reshape(b, t, hv, kdim)
+    if cu_seqlens is None:
+        nch = t // chunk_size
+        gd = g_cum.to(torch.float32).view(b, nch, chunk_size, hv, kdim)
+        g_log2 = torch.cat(
+            [gd[:, :, :1], gd[:, :, 1:] - gd[:, :, :-1]], dim=2
+        ).reshape(b, t, hv, kdim)
+    else:
+        # Packed varlen: chunk each segment on its own grid (see
+        # ``_cumulative_log2_gate``) instead of differencing a global grid.
+        g_log2 = torch.empty_like(g_cum, dtype=torch.float32)
+        bounds = cu_seqlens.detach().cpu().tolist()
+        for lo, hi in zip(bounds[:-1], bounds[1:]):
+            seg = g_cum[:, lo:hi].to(torch.float32)
+            seg_t = seg.shape[1]
+            seg_chunks = (seg_t + chunk_size - 1) // chunk_size
+            pad = seg_chunks * chunk_size - seg_t
+            if pad:
+                seg = torch.cat([seg, seg.new_zeros(b, pad, hv, kdim)], dim=1)
+            gd = seg.view(b, seg_chunks, chunk_size, hv, kdim)
+            gl = torch.cat(
+                [gd[:, :, :1], gd[:, :, 1:] - gd[:, :, :-1]], dim=2
+            ).reshape(b, seg_chunks * chunk_size, hv, kdim)
+            g_log2[:, lo:hi] = gl[:, :seg_t]
     g_nat = g_log2 * math.log(2.0)
 
     q = F.normalize(q.float(), p=2.0, dim=-1, eps=1e-6)
@@ -936,16 +954,39 @@ def test_chunk_kda_fwd_matches_torch_reference(case):
     _assert_close("o", o_new, o_ref, ref_source="torch")
 
 
-def _cumulative_log2_gate(g, A_log, dt_bias, *, chunk_size, lower_bound):
-    """Reproduce the in-kernel safe gate, then the in-chunk cumsum, on the host."""
+def _cumulative_log2_gate(g, A_log, dt_bias, *, chunk_size, lower_bound, cu_seqlens=None):
+    """Reproduce the in-kernel safe gate, then the in-chunk cumsum, on the host.
+
+    With ``cu_seqlens`` the cumsum follows the packed-varlen contract of vLLM's
+    ``chunk_local_cumsum``: every segment is chunked on its own ``chunk_size``
+    grid, so a chunk never straddles two segments.  A single global grid (the
+    previous behaviour) hands the kernel a gate whose chunk-local differences
+    mean something else at a segment boundary, which shows up as NaNs when the
+    first segment does not end on a chunk boundary.
+    """
     g_scale = 1.4426950216
     a = torch.exp2(A_log.float() * g_scale)
     log_gate = (lower_bound * g_scale) * torch.sigmoid(
         a[None, None, :, None] * (g.float() + dt_bias.float()[None, None])
     )
     b, t, hv, k = log_gate.shape
-    chunks = t // chunk_size
-    return log_gate.view(b, chunks, chunk_size, hv, k).cumsum(2).reshape(b, t, hv, k)
+    if cu_seqlens is None:
+        chunks = t // chunk_size
+        return log_gate.view(b, chunks, chunk_size, hv, k).cumsum(2).reshape(b, t, hv, k)
+    out = torch.empty_like(log_gate)
+    bounds = cu_seqlens.detach().cpu().tolist()
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        seg = log_gate[:, lo:hi]
+        seg_t = seg.shape[1]
+        chunks = (seg_t + chunk_size - 1) // chunk_size
+        pad = chunks * chunk_size - seg_t
+        if pad:
+            seg = torch.cat([seg, seg.new_zeros(b, pad, hv, k)], dim=1)
+        cum = seg.view(b, chunks, chunk_size, hv, k).cumsum(2).reshape(
+            b, chunks * chunk_size, hv, k
+        )
+        out[:, lo:hi] = cum[:, :seg_t]
+    return out
 
 
 # Production cumulative-g tiles: the GQA-free serving prefill profile at 8K
@@ -1004,6 +1045,7 @@ def test_chunk_kda_fwd_with_cumulative_g_matches_torch_reference(case):
         kwargs["dt_bias"],
         chunk_size=chunk_size,
         lower_bound=LOWER_BOUND,
+        cu_seqlens=kwargs["cu_seqlens"],
     ).to(dtype)
     beta_sig = torch.sigmoid(beta.float()).to(dtype)
 
