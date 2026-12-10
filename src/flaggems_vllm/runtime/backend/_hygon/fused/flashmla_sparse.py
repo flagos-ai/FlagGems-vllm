@@ -1028,7 +1028,7 @@ def flash_mla_sparse_fwd(
                 # Tuned for this kernel: ds32 beats ds80 by 0.5% and ds2-4 by 2.5%.
                 **dict(
                     lds_options,
-                    tle_lds_dot_operands=True,
+                    lds_dot_operands=True,
                     sched_latency="mmac5-ds32",
                 ),
             )
