@@ -126,8 +126,13 @@ def test_moe_align_local_experts_graph_changes_ownership():
 def test_moe_align_default_keeps_nonlocal_blocks(monkeypatch):
     module = importlib.import_module("flaggems_vllm.ops.moe_align_block_size")
 
-    def align_global(ids, experts, block_size, sorted_ids, expert_ids, total):
+    atomic_mask_values = []
+
+    def align_global(
+        ids, experts, block_size, sorted_ids, expert_ids, total, *, SUPPORT_ATOMIC_MASK
+    ):
         assert experts == 2 and block_size == 2
+        atomic_mask_values.append(SUPPORT_ATOMIC_MASK)
         sorted_ids.copy_(torch.tensor([0, 2, 1, 2]))
         expert_ids.copy_(torch.tensor([0, 1]))
         total.fill_(4)
@@ -135,10 +140,15 @@ def test_moe_align_default_keeps_nonlocal_blocks(monkeypatch):
     monkeypatch.setattr(module, "moe_align_block_size_triton", align_global)
     ids = torch.tensor([[0, 1]], dtype=torch.int32)
     expert_map = torch.tensor([-1, 0], dtype=torch.int32)
-    for kwargs in ({}, {"ignore_invalid_experts": False}):
-        _, expert_ids, total = moe_align_block_size(ids, 2, 2, expert_map, **kwargs)
+    routes = (
+        moe_align_block_size(ids, 2, 2, expert_map),
+        moe_align_block_size(ids, 2, 2, expert_map, False, False),
+        moe_align_block_size(ids, 2, 2, expert_map, ignore_invalid_experts=False),
+    )
+    for _, expert_ids, total in routes:
         assert expert_ids.tolist() == [-1, 0]
         assert total.tolist() == [4]
+    assert atomic_mask_values == [True, False, True]
 
 
 @pytest.mark.moe_align_block_size_triton

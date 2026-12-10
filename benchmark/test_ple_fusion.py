@@ -2,10 +2,12 @@
 import pytest
 import torch
 
-from flaggems_vllm import ple_gate_norm, ple_prefill_short_conv_
+from baseline import ple_gate_norm as native_workload
+from flaggems_vllm import ple_gate_norm, ple_prefill_short_conv_, vendor_name
 
 from . import base
-from .qwen4_references import _gate_norm_reference, prefill_conv_reference
+from .ple_gate_reference import ple_gate_original, vendor_native
+from .qwen4_references import prefill_conv_reference
 
 
 class PLEBenchmark(base.GenericBenchmark):
@@ -15,20 +17,12 @@ class PLEBenchmark(base.GenericBenchmark):
 
 
 def gate_inputs(shape, dtype, device):
-    tokens, hidden = shape
-    x = torch.randn(tokens, 4, hidden, device=device, dtype=dtype)
-    yield (
-        x,
-        torch.randn_like(x),
-        torch.randn(tokens, hidden, device=device, dtype=dtype),
-        *[torch.randn(4 * hidden, device=device, dtype=dtype) * 0.01 for _ in range(3)],
-        4,
-        1e-6,
-    )
+    args, _ = native_workload.build_inputs({"shape": shape}, dtype, device)
+    yield args
 
 
-def gate_reference(key, query, value, kw, qw, cw, hc, eps):
-    return _gate_norm_reference(key, query, value, kw, qw, cw, eps)
+def vendor_gate_reference(key, query, value, kw, qw, cw, hc, eps):
+    return ple_gate_original(key.flatten(1), value, query.flatten(1), kw, qw, cw, eps)
 
 
 def conv_inputs(shape, dtype, device):
@@ -52,14 +46,20 @@ def conv_inputs(shape, dtype, device):
     }
 
 
-@pytest.mark.ple_fusion
+@pytest.mark.ple_gate_norm
 def test_ple_gate_norm_perf():
-    PLEBenchmark(
+    if vendor_name in ("ascend", "metax"):
+        baseline_op = vendor_native(vendor_name) or vendor_gate_reference
+    elif vendor_name == "nvidia":
+        baseline_op = native_workload.native()
+    else:
+        baseline_op = None
+    base.GenericBenchmark(
         input_fn=gate_inputs,
         op_name="ple_gate_norm",
-        torch_op=gate_reference,
+        torch_op=baseline_op,
         gems_op=ple_gate_norm,
-        dtypes=[torch.bfloat16, torch.float16, torch.float32],
+        dtypes=native_workload.DTYPES,
     ).run()
 
 
