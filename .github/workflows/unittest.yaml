@@ -436,6 +436,8 @@ jobs:
         env:
           INSTALL_WITH_SETUP_SH: ${{ matrix.install_with_setup_sh }}
           COMPILER: ${{ matrix.platform == 'nvidia' && 'triton' || 'keep' }}
+          PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
+          SKIP_BACKEND_TEST_DEPS: "1"
         run: |
           python3 --version
           command -v python3
@@ -449,7 +451,7 @@ jobs:
             # (and normally flag-gems). Install this repository without touching
             # torch or vLLM, plus only missing pure-Python runtime/test deps so
             # we do not spend minutes upgrading preinstalled wheels like scipy.
-            pip_flags=(--disable-pip-version-check --no-build-isolation --extra-index-url https://mirrors.aliyun.com/pypi/simple/)
+            pip_flags=(--disable-pip-version-check --no-build-isolation --extra-index-url https://pypi.tuna.tsinghua.edu.cn/simple)
             if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
               pip_flags+=(--break-system-packages)
             fi

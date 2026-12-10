@@ -89,6 +89,7 @@ SKIP_VLLM="${SKIP_VLLM:-0}"
 SKIP_COMPILER="${SKIP_COMPILER:-0}"
 SKIP_SMOKE="${SKIP_SMOKE:-0}"
 SKIP_BACKEND_DEPS="${SKIP_BACKEND_DEPS:-}"
+SKIP_BACKEND_TEST_DEPS="${SKIP_BACKEND_TEST_DEPS:-0}"
 SKIP_FLAGGEMS="${SKIP_FLAGGEMS:-0}"
 SKIP_PROJECT="${SKIP_PROJECT:-0}"
 STRICT_TRITON_IMPORT="${STRICT_TRITON_IMPORT:-0}"
@@ -1289,11 +1290,14 @@ PY
       --constraint "${CONSTRAINTS_FILE}"
     ok
 
-    if [ "${#PROJECT_TEST_DEPS[@]}" -gt 0 ] || [ "${#BACKEND_TEST_DEPS[@]}" -gt 0 ]; then
+    local -a test_deps=("${PROJECT_TEST_DEPS[@]+"${PROJECT_TEST_DEPS[@]}"}")
+    if [ "${SKIP_BACKEND_TEST_DEPS}" != "1" ]; then
+      test_deps+=("${BACKEND_TEST_DEPS[@]+"${BACKEND_TEST_DEPS[@]}"}")
+    fi
+    if [ "${#test_deps[@]}" -gt 0 ]; then
       printf "Installing test dependencies ..."
       install_packages \
-        "${PROJECT_TEST_DEPS[@]+"${PROJECT_TEST_DEPS[@]}"}" \
-        "${BACKEND_TEST_DEPS[@]+"${BACKEND_TEST_DEPS[@]}"}" \
+        "${test_deps[@]}" \
         --constraint "${CONSTRAINTS_FILE}"
       ok
     fi
