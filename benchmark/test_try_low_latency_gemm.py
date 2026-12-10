@@ -8,7 +8,8 @@ into one operator score:
 * ``try_low_latency_gemm`` -- the official score: our op against vLLM 0.32's
   public ``try_low_latency_gemm``. Shapes, weight shapes and token counts come
   from its SM90 (H100/H200) projection table, so every point is a case vLLM
-  serves. The public function rebuilds its dispatch plan on every call.
+  serves. They are recorded under ``benchmark/core_shapes.yaml``. The public
+  function rebuilds its dispatch plan on every call.
 * ``try_low_latency_gemm_vs_vllm_plan`` -- the same vLLM kernels through the
   production path: build each ``(N, K)`` plan once and reuse it via
   ``_run_plan``. Device time matches the public call; this row documents that
@@ -31,48 +32,6 @@ import torch
 import flaggems_vllm
 
 from . import base, consts
-
-# (M, N, K) from vLLM's SM90 table: the smallest and largest served token count.
-SHAPES = [
-    (1, 1536, 128),
-    (8, 1536, 128),
-    (1, 3072, 128),
-    (9, 3072, 128),
-    (1, 1536, 7168),
-    (16, 1536, 7168),
-    (1, 3072, 7168),
-    (4, 3072, 7168),
-    (1, 2112, 7168),
-    (16, 2112, 7168),
-    (1, 2304, 1536),
-    (8, 2304, 1536),
-    (1, 4608, 1536),
-    (3, 4608, 1536),
-    (1, 3584, 7168),
-    (3, 3584, 7168),
-    (1, 6288, 7168),
-    (3, 6288, 7168),
-    (1, 12448, 7168),
-    (3, 12448, 7168),
-    (1, 7168, 768),
-    (2, 7168, 768),
-    (1, 7168, 1536),
-    (2, 7168, 1536),
-    (1, 7168, 3072),
-    (3, 7168, 3072),
-    (1, 7168, 3584),
-    (3, 7168, 3584),
-    (1, 7168, 4224),
-    (2, 7168, 4224),
-    (1, 7168, 8448),
-    (2, 7168, 8448),
-    (1, 7168, 14336),
-    (2, 7168, 14336),
-    (1, 20480, 7168),
-    (3, 20480, 7168),
-]
-
-RESIDUAL_SHAPES = [(m, 7168, 3584) for m in (1, 2, 3, 4)]
 
 
 def addmm_baseline(x, weight, residual):
@@ -108,14 +67,7 @@ def vllm_precomputed_plan_op(module):
 
 class LowLatencyGemmBenchmark(base.Benchmark):
     DEFAULT_METRICS = consts.DEFAULT_METRICS[:]
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.shape_desc = "M, N, K"
-
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = SHAPES[:]
-        self.shape_desc = "M, N, K"
+    DEFAULT_SHAPE_DESC = "M, N, K"
 
     def get_input_iter(self, dtype):
         for m, n, k in self.shapes:
@@ -125,10 +77,6 @@ class LowLatencyGemmBenchmark(base.Benchmark):
 
 
 class LowLatencyGemmResidualBenchmark(LowLatencyGemmBenchmark):
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = RESIDUAL_SHAPES[:]
-        self.shape_desc = "M, N, K"
-
     def get_input_iter(self, dtype):
         for m, n, k in self.shapes:
             x = torch.randn(m, k, dtype=torch.bfloat16, device=self.device)

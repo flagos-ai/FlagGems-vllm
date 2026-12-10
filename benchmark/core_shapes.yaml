@@ -1043,6 +1043,60 @@ deep_gemm_fp8_o_proj:
     - [4096, 16, 4096, 1024]
   shape_desc: "tokens, n_groups, group_dim, o_lora_rank"
 
+# (M, N, K) from vLLM 0.32's SM90 projection table: the smallest and largest
+# served token count per (N, K). The extra report rows share the same shapes.
+try_low_latency_gemm: &try_low_latency_gemm_shapes
+  shapes:
+    - [1, 1536, 128]
+    - [8, 1536, 128]
+    - [1, 3072, 128]
+    - [9, 3072, 128]
+    - [1, 1536, 7168]
+    - [16, 1536, 7168]
+    - [1, 3072, 7168]
+    - [4, 3072, 7168]
+    - [1, 2112, 7168]
+    - [16, 2112, 7168]
+    - [1, 2304, 1536]
+    - [8, 2304, 1536]
+    - [1, 4608, 1536]
+    - [3, 4608, 1536]
+    - [1, 3584, 7168]
+    - [3, 3584, 7168]
+    - [1, 6288, 7168]
+    - [3, 6288, 7168]
+    - [1, 12448, 7168]
+    - [3, 12448, 7168]
+    - [1, 7168, 768]
+    - [2, 7168, 768]
+    - [1, 7168, 1536]
+    - [2, 7168, 1536]
+    - [1, 7168, 3072]
+    - [3, 7168, 3072]
+    - [1, 7168, 3584]
+    - [3, 7168, 3584]
+    - [1, 7168, 4224]
+    - [2, 7168, 4224]
+    - [1, 7168, 8448]
+    - [2, 7168, 8448]
+    - [1, 7168, 14336]
+    - [2, 7168, 14336]
+    - [1, 20480, 7168]
+    - [3, 20480, 7168]
+  shape_desc: "M, N, K"
+
+try_low_latency_gemm_vs_vllm_plan: *try_low_latency_gemm_shapes
+
+try_low_latency_gemm_vs_linear: *try_low_latency_gemm_shapes
+
+try_low_latency_gemm_residual:
+  shapes:
+    - [1, 7168, 3584]
+    - [2, 7168, 3584]
+    - [3, 7168, 3584]
+    - [4, 7168, 3584]
+  shape_desc: "M, N, K"
+
 fused_q:
   shape_desc: "N, H, NoPE, RoPE, index_heads, index_head_dim"
   shapes:
