@@ -188,9 +188,7 @@ def _llg_splitk_kernel(
     per_split = tl.cdiv(num_k_blocks, SPLIT_K)
     k_start = pid_k * per_split
     k_end = tl.minimum(k_start + per_split, num_k_blocks)
-    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + (
-        k_start * BLOCK_K + offs_k
-    )[None, :]
+    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + (k_start * BLOCK_K + offs_k)[None, :]
     w_ptrs = w_ptr + offs_n[:, None] * K + (k_start * BLOCK_K + offs_k)[None, :]
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for _ in range(k_start, k_end):
@@ -275,9 +273,7 @@ def _llg_dp1_kernel(
     rows = n0 + offs_r
     row_mask = rows < N
     if HAS_RESIDUAL:
-        result += tl.load(
-            residual_ptr + rows, mask=row_mask, other=0.0
-        ).to(tl.float32)
+        result += tl.load(residual_ptr + rows, mask=row_mask, other=0.0).to(tl.float32)
     tl.store(out_ptr + rows, result.to(tl.bfloat16), mask=row_mask)
 
 
@@ -663,9 +659,7 @@ def _llg_fused_splitk_kernel(
     per_split = tl.cdiv(total_k, SPLIT_K)
     k_start = pid_k * per_split
     k_end = tl.minimum(k_start + per_split, total_k)
-    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + (
-        k_start * BLOCK_K + offs_k
-    )[None, :]
+    x_ptrs = x_ptr + offs_m[:, None] * stride_xm + (k_start * BLOCK_K + offs_k)[None, :]
     w_ptrs = w_ptr + offs_n[:, None] * K + (k_start * BLOCK_K + offs_k)[None, :]
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for _ in range(k_start, k_end):
@@ -696,10 +690,7 @@ def _llg_fused_splitk_kernel(
         total = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for split in tl.static_range(SPLIT_K):
             total += tl.load(
-                partial_ptr
-                + split * M * N
-                + offs_m[:, None] * N
-                + offs_n[None, :],
+                partial_ptr + split * M * N + offs_m[:, None] * N + offs_n[None, :],
                 mask=out_mask,
                 other=0.0,
             )
@@ -727,7 +718,9 @@ def _run_fused(x, weight, residual, config):
     residual_ptr = residual if residual is not None else out
     has_residual = residual is not None
     partial = torch.empty((split_k, M, N), dtype=torch.float32, device=x.device)
-    counter = _tile_counter(num_n, x.device, torch.cuda.current_stream(x.device).cuda_stream)
+    counter = _tile_counter(
+        num_n, x.device, torch.cuda.current_stream(x.device).cuda_stream
+    )
     key = (
         "fused",
         M,
@@ -799,20 +792,32 @@ def _run(x, weight, residual, config):
     with torch_device_fn.device(x.device):
         if split_k == 1:
             _run_gemm(
-                x, weight, out, residual_ptr, M, N, K, x.stride(0),
-                residual is not None, config,
+                x,
+                weight,
+                out,
+                residual_ptr,
+                M,
+                N,
+                K,
+                x.stride(0),
+                residual is not None,
+                config,
             )
         else:
-            partial = torch.empty(
-                (split_k, M, N), dtype=torch.float32, device=x.device
-            )
+            partial = torch.empty((split_k, M, N), dtype=torch.float32, device=x.device)
             _run_gemm(
-                x, weight, partial, residual_ptr, M, N, K, x.stride(0),
-                False, config,
+                x,
+                weight,
+                partial,
+                residual_ptr,
+                M,
+                N,
+                K,
+                x.stride(0),
+                False,
+                config,
             )
-            _run_reduce(
-                partial, out, residual_ptr, M, N, split_k, residual is not None
-            )
+            _run_reduce(partial, out, residual_ptr, M, N, split_k, residual is not None)
     return out
 
 

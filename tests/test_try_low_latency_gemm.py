@@ -15,9 +15,8 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.ops.try_low_latency_gemm import PROJECTIONS, RESIDUAL_PROJECTIONS
 from flaggems_vllm.ops.try_low_latency_gemm import (
-    PROJECTIONS,
-    RESIDUAL_PROJECTIONS,
     try_low_latency_gemm as generic_try_low_latency_gemm,
 )
 
@@ -54,9 +53,7 @@ pytestmark = [
 def _load_vllm_reference():
     """Import vLLM 0.32's operator, or return None when it is unavailable."""
     try:
-        module = importlib.import_module(
-            "vllm.models.kimi_k3.nvidia.low_latency_gemm"
-        )
+        module = importlib.import_module("vllm.models.kimi_k3.nvidia.low_latency_gemm")
     except Exception:  # pragma: no cover - vLLM without the Kimi-K3 kernels
         return None
     return getattr(module, "try_low_latency_gemm", None)
@@ -90,9 +87,9 @@ def test_accuracy_against_fp32(num_tokens, N, K):
     assert out.shape == (num_tokens, N)
     assert out.dtype == torch.bfloat16
 
-    ref = utils.to_reference(x, upcast=True) @ utils.to_reference(
-        weight, upcast=True
-    ).t()
+    ref = (
+        utils.to_reference(x, upcast=True) @ utils.to_reference(weight, upcast=True).t()
+    )
     utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)
 
 
@@ -104,9 +101,9 @@ def test_accuracy_generic_implementation(num_tokens, N, K):
     out = generic_try_low_latency_gemm(x, weight)
 
     assert out is not None
-    ref = utils.to_reference(x, upcast=True) @ utils.to_reference(
-        weight, upcast=True
-    ).t()
+    ref = (
+        utils.to_reference(x, upcast=True) @ utils.to_reference(weight, upcast=True).t()
+    )
     utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)
 
 
@@ -120,10 +117,9 @@ def test_residual(num_tokens):
     out = OP(x, weight, residual)
 
     assert out is not None
-    ref = (
-        utils.to_reference(x, upcast=True) @ utils.to_reference(weight, upcast=True).t()
-        + utils.to_reference(residual, upcast=True)
-    )
+    ref = utils.to_reference(x, upcast=True) @ utils.to_reference(
+        weight, upcast=True
+    ).t() + utils.to_reference(residual, upcast=True)
     utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)
 
 
@@ -151,8 +147,7 @@ def test_operand_guards_return_none():
     assert OP(x, weight, torch.zeros(1, 7168, device=DEVICE)) is None  # fp32 residual
     # Residual is only served for the projections in RESIDUAL_PROJECTIONS.
     assert (
-        OP(x, weight, torch.zeros(1, 7168, dtype=torch.bfloat16, device=DEVICE))
-        is None
+        OP(x, weight, torch.zeros(1, 7168, dtype=torch.bfloat16, device=DEVICE)) is None
     )
 
 
