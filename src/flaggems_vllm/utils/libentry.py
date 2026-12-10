@@ -145,6 +145,7 @@ DEVICE_COUNT = runtime.device.device_count
 
 version = triton.__version__.split(".")
 major_version, minor_version = eval(version[0]), eval(version[1])
+_FULL_KERNEL_ARGS = (3, 3) <= (major_version, minor_version) <= (3, 9)
 
 
 try:
@@ -1127,10 +1128,32 @@ def libtuner(
     return decorator
 
 
+def _descriptor_key(arg):
+    return (
+        "TensorDescriptor",
+        tuple(arg.shape) if hasattr(arg, "shape") else None,
+        tuple(arg.strides) if hasattr(arg, "strides") else None,
+        tuple(arg.block_shape) if hasattr(arg, "block_shape") else None,
+        getattr(arg, "padding", None),
+    )
+
+
+def _captured_arg(name, tune_constexprs, heur_constexprs, constexprs):
+    if name in tune_constexprs:
+        return tune_constexprs[name]
+    if name in heur_constexprs:
+        return heur_constexprs[name]
+    if name in constexprs:
+        return constexprs[name]
+    raise RuntimeError(f"[libentry]: kernel parameter {name!r} was not captured")
+
+
 class LibEntry(triton.KernelInterface):
     def __init__(
         self,
         fn,
+        *,
+        cache_binding=False,
     ):
         self.fn = fn
         self.arg_names = fn.arg_names
@@ -1156,6 +1179,7 @@ class LibEntry(triton.KernelInterface):
         self.signature = fn.signature
         self._param_names = tuple(self.signature.parameters)
         self._kernel_params = frozenset(p.name for p in self.jit_function.params)
+        self._binding_plans = {} if cache_binding and _FULL_KERNEL_ARGS else None
 
     @cached_property
     def cache_key(self) -> str:
@@ -1274,12 +1298,7 @@ class LibEntry(triton.KernelInterface):
         options.sort()
         return tuple(options)
 
-    def run(self, *args, **kwargs):
-        grid = kwargs["grid"]
-        if self._has_flagtune_tuner:
-            self._apply_flagtune(args, kwargs)
-
-        # collect all the arguments
+    def _bind_args(self, args, kwargs):
         spec_args = []  # specialize arguments
         dns_args = []  # do not specialize arguments
         const_args = []  # constexpr arguments
@@ -1291,15 +1310,7 @@ class LibEntry(triton.KernelInterface):
                 hasattr(arg, "__class__")
                 and arg.__class__.__name__ == "TensorDescriptor"
             ):
-                # Create a hashable representation of TensorDescriptor
-                hashable_arg = (
-                    "TensorDescriptor",
-                    tuple(arg.shape) if hasattr(arg, "shape") else None,
-                    tuple(arg.strides) if hasattr(arg, "strides") else None,
-                    tuple(arg.block_shape) if hasattr(arg, "block_shape") else None,
-                    arg.padding if hasattr(arg, "padding") else None,
-                    # Add other relevant attributes
-                )
+                hashable_arg = _descriptor_key(arg)
             if i in self.specialize_indices:
                 k_args[param_names[i]] = arg
                 spec_args.append(hashable_arg)
@@ -1307,7 +1318,7 @@ class LibEntry(triton.KernelInterface):
                 k_args[param_names[i]] = arg
                 dns_args.append(hashable_arg)
             else:
-                if (3, 3) <= (major_version, minor_version) <= (3, 9):
+                if _FULL_KERNEL_ARGS:
                     k_args[param_names[i]] = arg
                 const_args.append(hashable_arg)
         for p in self.jit_function.params[len(args) :]:
@@ -1320,7 +1331,7 @@ class LibEntry(triton.KernelInterface):
 
             if p.is_constexpr:
                 const_args.append(val)
-                if (3, 3) <= (major_version, minor_version) <= (3, 9):
+                if _FULL_KERNEL_ARGS:
                     k_args[p.name] = val
             elif p.do_not_specialize:
                 dns_args.append(val)
@@ -1329,8 +1340,57 @@ class LibEntry(triton.KernelInterface):
                 spec_args.append(val)
                 k_args[p.name] = val
 
+        return (spec_args, dns_args, const_args), k_args
+
+    def _bind_cached_args(self, args, kwargs):
+        # Only the call convention is cached. Tensor addresses, descriptor
+        # metadata, scalar values and compile options belong to this launch.
+        nargs = len(args)
+        convention = (nargs, self._kernel_params.intersection(kwargs))
+        plan = self._binding_plans.get(convention)
+        if plan is None:
+            params = self.jit_function.params
+            tail = tuple((p.name, p.default) for p in params[nargs:])
+            specialized, unspecialized, constexpr, implicit = [], [], [], []
+            for i, p in enumerate(params):
+                if i >= nargs and p.name not in kwargs and p.default is inspect._empty:
+                    implicit.append((i, p.name))
+                elif p.is_constexpr:
+                    constexpr.append(i)
+                elif p.do_not_specialize:
+                    unspecialized.append(i)
+                else:
+                    specialized.append(i)
+            plan = tail, (specialized, unspecialized, constexpr), implicit
+            self._binding_plans[convention] = plan
+        tail, groups, implicit = plan
+
+        values = list(args)
+        values.extend(kwargs.get(name, default) for name, default in tail)
+        key_values = [
+            (
+                _descriptor_key(value)
+                if value.__class__.__name__ == "TensorDescriptor"
+                else value
+            )
+            for value in values
+        ]
+        key_parts = tuple([key_values[i] for i in indices] for indices in groups)
+        return key_parts, values, implicit
+
+    def run(self, *args, **kwargs):
+        grid = kwargs["grid"]
         if self._has_flagtune_tuner:
-            flagtune_dtypes = _infer_tensor_dtypes(k_args.values())
+            self._apply_flagtune(args, kwargs)
+        if self._binding_plans is None:
+            key_parts, k_args = self._bind_args(args, kwargs)
+            dtype_args = k_args.values()
+        else:
+            key_parts, all_args, implicit = self._bind_cached_args(args, kwargs)
+            dtype_args = all_args
+        spec_args, dns_args, const_args = key_parts
+        if self._has_flagtune_tuner:
+            flagtune_dtypes = _infer_tensor_dtypes(dtype_args)
             const_args.append(
                 ("flagtune_dtypes",) + tuple(str(value) for value in flagtune_dtypes)
             )
@@ -1428,34 +1488,32 @@ class LibEntry(triton.KernelInterface):
             for pre_hook, hook_kwargs in launch_pre_hooks:
                 pre_hook({**hook_nargs, **hook_kwargs})
 
-        if (3, 3) <= (major_version, minor_version) <= (3, 9):
-            all_args = []
-            missing_keys = []
-            for key in param_names:
-                if key in k_args:
-                    all_args.append(k_args[key])
-                elif key in tune_constexprs:
-                    all_args.append(tune_constexprs[key])
-                elif key in heur_constexprs:
-                    all_args.append(heur_constexprs[key])
-                elif key in constexprs:
-                    all_args.append(constexprs[key])
-                else:
-                    missing_keys.append(key)
-                if len(missing_keys):
-                    raise RuntimeError(
-                        f"[libentry]: probably a bug, the following kernel params where not captured: {missing_keys}"
+        if self._binding_plans is not None:
+            for index, name in implicit:
+                all_args[index] = _captured_arg(
+                    name, tune_constexprs, heur_constexprs, constexprs
+                )
+        elif _FULL_KERNEL_ARGS:
+            all_args = [
+                (
+                    k_args[name]
+                    if name in k_args
+                    else _captured_arg(
+                        name, tune_constexprs, heur_constexprs, constexprs
                     )
-            kernel[grid[0:3]](*all_args)
+                )
+                for name in self._param_names
+            ]
         else:
-            kernel[grid[0:3]](*k_args.values())
+            all_args = k_args.values()
+        kernel[grid[:3]](*all_args)
         return kernel, constexprs
 
 
-def libentry():
-    """Decorator for triton library entries."""
+def libentry(*, cache_binding=False):
+    """Decorate a Triton entry, optionally reusing its argument binding layout."""
 
     def decorator(fn):
-        return LibEntry(fn)
+        return LibEntry(fn, cache_binding=cache_binding)
 
     return decorator

@@ -728,16 +728,19 @@ def test_flash_attn_varlen_func_fa3_matches_fa2(
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
 @pytest.mark.parametrize(
-    "query_length,capacity,kv_lengths",
+    "query_length,capacity,kv_lengths,num_splits",
     [
-        (1, 2048, [129, 0]),
-        (512, 512, [512, 493]),
-        (1024, 1024, [1024, 1015, 1021]),
-        (1040, 1040, [0, 217, 1040]),
+        (1, 2048, [129, 0], 0),
+        (1, 2048, [129, 0], 8),
+        (512, 512, [512, 493], 0),
+        (1024, 1024, [1024, 1015, 1021], 0),
+        (1040, 1040, [0, 217, 1040], 0),
     ],
 )
 @torch.inference_mode()
-def test_flash_attn_varlen_func_fa3_paged_capacity(query_length, capacity, kv_lengths):
+def test_flash_attn_varlen_func_fa3_paged_capacity(
+    query_length, capacity, kv_lengths, num_splits
+):
     """Graph capacity can exceed the live KV lengths, including an empty split."""
     utils.init_seed(1234567)
     batch = len(kv_lengths)
@@ -762,10 +765,18 @@ def test_flash_attn_varlen_func_fa3_paged_capacity(query_length, capacity, kv_le
         block_table=pages,
         causal=True,
         fa_version=3,
+        num_splits=num_splits,
         out=out,
         return_softmax_lse=True,
     )
+    first, _ = flaggems_vllm.flash_attn_varlen_func(**kwargs)
+    first_result = first.clone()
+    # Reuse the launch layout with fresh input and output storage.
+    q = -q
+    out = torch.empty_like(q)
+    kwargs.update(q=q, out=out)
     got, lse = flaggems_vllm.flash_attn_varlen_func(**kwargs)
+    torch.testing.assert_close(first, first_result, rtol=0, atol=0)
     if query_length == 1:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
