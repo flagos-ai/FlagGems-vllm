@@ -96,7 +96,7 @@ def _cube_load_q_to_l1(
         q_sub1 = tle.dsa.subview(q_l1, [0, BAND, 0], [16, BAND, 32], [1, 1, 1])
         qt0 = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (Q + q_row0 * 512).to(tl.uint64),
+            Q + q_row0 * 512,
             1,
             BAND,
             512,
@@ -110,7 +110,7 @@ def _cube_load_q_to_l1(
         tle.dsa.to_buffer(qt0, bind_buffer=q_sub0)
         qt1 = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (Q + q_row1 * 512).to(tl.uint64),
+            Q + q_row1 * 512,
             1,
             BAND,
             512,
@@ -127,7 +127,7 @@ def _cube_load_q_to_l1(
         qr_sub1 = tle.dsa.subview(qr_l1, [0, BAND, 0], [4, BAND, 16], [1, 1, 1])
         qrt0 = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (QR + q_row0 * 64).to(tl.uint64),
+            QR + q_row0 * 64,
             1,
             BAND,
             64,
@@ -141,7 +141,7 @@ def _cube_load_q_to_l1(
         tle.dsa.to_buffer(qrt0, bind_buffer=qr_sub0)
         qrt1 = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (QR + q_row1 * 64).to(tl.uint64),
+            QR + q_row1 * 64,
             1,
             BAND,
             64,
@@ -157,7 +157,7 @@ def _cube_load_q_to_l1(
         q_row = b.to(tl.int64) * S * H + head
         qt = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (Q + q_row * 512).to(tl.uint64),
+            Q + q_row * 512,
             1,
             M,
             512,
@@ -171,7 +171,7 @@ def _cube_load_q_to_l1(
         tle.dsa.to_buffer(qt, bind_buffer=q_l1)
         qrt = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (QR + q_row * 64).to(tl.uint64),
+            QR + q_row * 64,
             1,
             M,
             64,
@@ -189,23 +189,38 @@ def _cube_load_q_to_l1(
 def _cube_copy_k_chunk(
     K,
     Table,
-    k_l1,
+    kc_l1,
     tab_base,
     group,
     pages,
     ch: tl.constexpr,
     PAGES_PER_GRP: tl.constexpr = 6,
 ):
-    for p_local in tl.static_range(0, 2):
-        p = ch * 2 + p_local
-        p_idx = tl.minimum(group * PAGES_PER_GRP + p, pages - 1)
-        pg = tl.load(Table + tab_base + p_idx).to(tl.int64)
-        k_sub = tle.dsa.subview(
-            k_l1, [ch, 0, p_local * 64, 0], [1, 16, 64, 32], [1, 1, 1, 1]
-        )
+    p0 = ch * 2
+    p_idx0 = tl.minimum(group * PAGES_PER_GRP + p0, pages - 1)
+    p_idx1 = tl.minimum(group * PAGES_PER_GRP + p0 + 1, pages - 1)
+    pg0 = tl.load(Table + tab_base + p_idx0).to(tl.int64)
+    pg1 = tl.load(Table + tab_base + p_idx1).to(tl.int64)
+    if pg1 == pg0 + 1:
         kt = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (K + pg * (64 * 512)).to(tl.uint64),
+            K + pg0 * (64 * 512),
+            1,
+            128,
+            512,
+            0,
+            512,
+            128,
+            1,
+            0,
+            out=tle.dsa.to_tensor(kc_l1, writable=True),
+        )
+        tle.dsa.to_buffer(kt, bind_buffer=kc_l1)
+    else:
+        k_sub0 = tle.dsa.subview(kc_l1, [0, 0, 0], [16, 64, 32], [1, 1, 1])
+        kt0 = tle_raw.call(
+            "ascend_data_copy_gm2l1_nd2nz",
+            K + pg0 * (64 * 512),
             1,
             64,
             512,
@@ -214,32 +229,62 @@ def _cube_copy_k_chunk(
             128,
             1,
             0,
-            out=tle.dsa.to_tensor(k_sub, writable=True),
+            out=tle.dsa.to_tensor(k_sub0, writable=True),
         )
-        tle.dsa.to_buffer(kt, bind_buffer=k_sub)
+        tle.dsa.to_buffer(kt0, bind_buffer=k_sub0)
+        k_sub1 = tle.dsa.subview(kc_l1, [0, 64, 0], [16, 64, 32], [1, 1, 1])
+        kt1 = tle_raw.call(
+            "ascend_data_copy_gm2l1_nd2nz",
+            K + pg1 * (64 * 512),
+            1,
+            64,
+            512,
+            0,
+            512,
+            128,
+            1,
+            0,
+            out=tle.dsa.to_tensor(k_sub1, writable=True),
+        )
+        tle.dsa.to_buffer(kt1, bind_buffer=k_sub1)
 
 
 @triton.jit
 def _cube_copy_kr_chunk(
     KR,
     Table,
-    kr_l1,
+    krc_l1,
     tab_base,
     group,
     pages,
     ch: tl.constexpr,
     PAGES_PER_GRP: tl.constexpr = 6,
 ):
-    for p_local in tl.static_range(0, 2):
-        p = ch * 2 + p_local
-        p_idx = tl.minimum(group * PAGES_PER_GRP + p, pages - 1)
-        pg = tl.load(Table + tab_base + p_idx).to(tl.int64)
-        kr_sub = tle.dsa.subview(
-            kr_l1, [ch, 0, p_local * 64, 0], [1, 4, 64, 16], [1, 1, 1, 1]
-        )
+    p0 = ch * 2
+    p_idx0 = tl.minimum(group * PAGES_PER_GRP + p0, pages - 1)
+    p_idx1 = tl.minimum(group * PAGES_PER_GRP + p0 + 1, pages - 1)
+    pg0 = tl.load(Table + tab_base + p_idx0).to(tl.int64)
+    pg1 = tl.load(Table + tab_base + p_idx1).to(tl.int64)
+    if pg1 == pg0 + 1:
         krt = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (KR + pg * (64 * 64)).to(tl.uint64),
+            KR + pg0 * (64 * 64),
+            1,
+            128,
+            64,
+            0,
+            64,
+            128,
+            1,
+            0,
+            out=tle.dsa.to_tensor(krc_l1, writable=True),
+        )
+        tle.dsa.to_buffer(krt, bind_buffer=krc_l1)
+    else:
+        kr_sub0 = tle.dsa.subview(krc_l1, [0, 0, 0], [4, 64, 16], [1, 1, 1])
+        krt0 = tle_raw.call(
+            "ascend_data_copy_gm2l1_nd2nz",
+            KR + pg0 * (64 * 64),
             1,
             64,
             64,
@@ -248,18 +293,32 @@ def _cube_copy_kr_chunk(
             128,
             1,
             0,
-            out=tle.dsa.to_tensor(kr_sub, writable=True),
+            out=tle.dsa.to_tensor(kr_sub0, writable=True),
         )
-        tle.dsa.to_buffer(krt, bind_buffer=kr_sub)
+        tle.dsa.to_buffer(krt0, bind_buffer=kr_sub0)
+        kr_sub1 = tle.dsa.subview(krc_l1, [0, 64, 0], [4, 64, 16], [1, 1, 1])
+        krt1 = tle_raw.call(
+            "ascend_data_copy_gm2l1_nd2nz",
+            KR + pg1 * (64 * 64),
+            1,
+            64,
+            64,
+            0,
+            64,
+            128,
+            1,
+            0,
+            out=tle.dsa.to_tensor(kr_sub1, writable=True),
+        )
+        tle.dsa.to_buffer(krt1, bind_buffer=kr_sub1)
 
 
 @triton.jit
 def _cube_qk_s8_tile(
     q_l1_r,
-    k_l1_r,
+    kc_l1_r,
     c_l0,
     C_dst,
-    ch: tl.constexpr,
     step_start: tl.constexpr,
     M: tl.constexpr,
     PLANAR_CR: tl.constexpr,
@@ -287,8 +346,8 @@ def _cube_qk_s8_tile(
         tle_raw.call(
             "ascend_load_data_l12l0b",
             l0_off,
-            k_l1_r,
-            ch * 128 + part * 64,
+            kc_l1_r,
+            part * 64,
             0,
             1,
             False,
@@ -326,7 +385,7 @@ def _cube_qk_s8_tile(
     dst_stride: tl.constexpr = 128 if PLANAR_CR else 384
     tle_raw.call(
         "ascend_fixpipe_l0c2gm",
-        C_dst.to(tl.uint64),
+        C_dst,
         c_fix,
         128,
         M,
@@ -346,12 +405,12 @@ def _cube_qk_s8_tile(
 @triton.jit
 def _cube_rope_bf16_tile(
     qr_l1_r,
-    kr_l1_r,
+    krc_l1_r,
     r_l0,
     R_dst,
     K,
     Table,
-    next_k_l1,
+    next_kc_l1,
     tab_base,
     group,
     pages,
@@ -382,8 +441,8 @@ def _cube_rope_bf16_tile(
     tle_raw.call(
         "ascend_load_data_l12l0b",
         r_off,
-        kr_l1_r,
-        ch * 32,
+        krc_l1_r,
+        0,
         0,
         1,
         False,
@@ -393,8 +452,7 @@ def _cube_rope_bf16_tile(
     )
     if DO_REFILL_NEXT_K:
         if REFILL_NEXT_K:
-            _cube_copy_k_chunk(K, Table, next_k_l1, tab_base, group + 1, pages, ch)
-            tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 3 + ch)
+            _cube_copy_k_chunk(K, Table, next_kc_l1, tab_base, group + 1, pages, ch)
 
     tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, r_step & 1)
     tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, r_step & 1)
@@ -425,7 +483,7 @@ def _cube_rope_bf16_tile(
     dst_stride: tl.constexpr = 128 if PLANAR_CR else 384
     tle_raw.call(
         "ascend_fixpipe_l0c2gm",
-        R_dst.to(tl.uint64),
+        R_dst,
         r_fix,
         128,
         M,
@@ -446,8 +504,12 @@ def _cube_rope_bf16_tile(
 def _cube_qk_rope_window(
     q_l1,
     qr_l1,
-    k_l1,
-    next_k_l1,
+    k_l1_0,
+    k_l1_1,
+    k_l1_2,
+    next_k_l1_0,
+    next_k_l1_1,
+    next_k_l1_2,
     K,
     KR,
     Table,
@@ -463,7 +525,9 @@ def _cube_qk_rope_window(
     REFILL_NEXT_K,
 ):
     DB_L0C: tl.constexpr = M <= 64
-    kr_l1 = tle.dsa.alloc([3, 4, 128, 16], tl.bfloat16, tle.dsa.ascend.L1)
+    kr_l1_0 = tle.dsa.alloc([4, 128, 16], tl.bfloat16, tle.dsa.ascend.L1)
+    kr_l1_1 = tle.dsa.alloc([4, 128, 16], tl.bfloat16, tle.dsa.ascend.L1)
+    kr_l1_2 = tle.dsa.alloc([4, 128, 16], tl.bfloat16, tle.dsa.ascend.L1)
     if DB_L0C:
         c_l0_0 = tle.dsa.alloc([M, 128], tl.int32, tle.dsa.ascend.L0C)
         c_l0_1 = tle.dsa.alloc([M, 128], tl.int32, tle.dsa.ascend.L0C)
@@ -474,53 +538,58 @@ def _cube_qk_rope_window(
         r_l0 = tle.dsa.alloc([M, 128], tl.float32, tle.dsa.ascend.L0C)
 
     if not K_PRELOADED:
-        _cube_copy_k_chunk(K, Table, k_l1, tab_base, group, pages, 0)
-    _cube_copy_kr_chunk(KR, Table, kr_l1, tab_base, group, pages, 0)
-    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+        _cube_copy_k_chunk(K, Table, k_l1_0, tab_base, group, pages, 0)
+    _cube_copy_kr_chunk(KR, Table, kr_l1_0, tab_base, group, pages, 0)
 
     q_l1_r = tle.dsa.to_tensor(q_l1, writable=False)
     qr_l1_r = tle.dsa.to_tensor(qr_l1, writable=False)
 
     for ch in tl.static_range(0, 3):
-        if ch + 1 < 3:
+        if ch == 0:
             if not K_PRELOADED:
-                _cube_copy_k_chunk(K, Table, k_l1, tab_base, group, pages, ch + 1)
-            _cube_copy_kr_chunk(KR, Table, kr_l1, tab_base, group, pages, ch + 1)
-            tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, (ch + 1) & 1)
-
-        if K_PRELOADED:
-            tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 3 + ch)
+                _cube_copy_k_chunk(K, Table, k_l1_1, tab_base, group, pages, 1)
+            _cube_copy_kr_chunk(KR, Table, kr_l1_1, tab_base, group, pages, 1)
+            kc_l1 = k_l1_0
+            krc_l1 = kr_l1_0
+            next_kc_l1 = next_k_l1_0
+        elif ch == 1:
+            if not K_PRELOADED:
+                _cube_copy_k_chunk(K, Table, k_l1_2, tab_base, group, pages, 2)
+            _cube_copy_kr_chunk(KR, Table, kr_l1_2, tab_base, group, pages, 2)
+            kc_l1 = k_l1_1
+            krc_l1 = kr_l1_1
+            next_kc_l1 = next_k_l1_1
         else:
-            tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, ch & 1)
+            kc_l1 = k_l1_2
+            krc_l1 = kr_l1_2
+            next_kc_l1 = next_k_l1_2
 
-        k_l1_r = tle.dsa.to_tensor(k_l1, writable=False)
+        kc_l1_r = tle.dsa.to_tensor(kc_l1, writable=False)
         ch_off = (ch * (M * 128)) if PLANAR_CR else (ch * 128)
         if DB_L0C and (ch & 1) == 0:
             _cube_qk_s8_tile(
-                q_l1_r, k_l1_r, c_l0_0, C + c_base + ch_off, ch, ch * 3, M, PLANAR_CR
+                q_l1_r, kc_l1_r, c_l0_0, C + c_base + ch_off, ch * 3, M, PLANAR_CR
             )
         elif DB_L0C:
             _cube_qk_s8_tile(
-                q_l1_r, k_l1_r, c_l0_1, C + c_base + ch_off, ch, ch * 3, M, PLANAR_CR
+                q_l1_r, kc_l1_r, c_l0_1, C + c_base + ch_off, ch * 3, M, PLANAR_CR
             )
         else:
             _cube_qk_s8_tile(
-                q_l1_r, k_l1_r, c_l0, C + c_base + ch_off, ch, ch * 3, M, PLANAR_CR
+                q_l1_r, kc_l1_r, c_l0, C + c_base + ch_off, ch * 3, M, PLANAR_CR
             )
 
-        if K_PRELOADED:
-            tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, ch & 1)
-        kr_l1_r = tle.dsa.to_tensor(kr_l1, writable=False)
+        krc_l1_r = tle.dsa.to_tensor(krc_l1, writable=False)
 
         if DB_L0C and (ch & 1) == 0:
             _cube_rope_bf16_tile(
                 qr_l1_r,
-                kr_l1_r,
+                krc_l1_r,
                 r_l0_0,
                 R + c_base + ch_off,
                 K,
                 Table,
-                next_k_l1,
+                next_kc_l1,
                 tab_base,
                 group,
                 pages,
@@ -534,12 +603,12 @@ def _cube_qk_rope_window(
         elif DB_L0C:
             _cube_rope_bf16_tile(
                 qr_l1_r,
-                kr_l1_r,
+                krc_l1_r,
                 r_l0_1,
                 R + c_base + ch_off,
                 K,
                 Table,
-                next_k_l1,
+                next_kc_l1,
                 tab_base,
                 group,
                 pages,
@@ -553,12 +622,12 @@ def _cube_qk_rope_window(
         else:
             _cube_rope_bf16_tile(
                 qr_l1_r,
-                kr_l1_r,
+                krc_l1_r,
                 r_l0,
                 R + c_base + ch_off,
                 K,
                 Table,
-                next_k_l1,
+                next_kc_l1,
                 tab_base,
                 group,
                 pages,
@@ -572,15 +641,15 @@ def _cube_qk_rope_window(
 
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
-    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
 
 
 @triton.jit
 def _cube_pv_single(
     p_gm_ptr,
     pv_gm_ptr,
-    v_l1,
+    v_l1_0,
+    v_l1_1,
+    v_l1_2,
     K,
     Table,
     tab_base,
@@ -597,31 +666,63 @@ def _cube_pv_single(
     PV_NT: tl.constexpr = 512 // PV_N
     PV_B_REP: tl.constexpr = PV_N // 32
     PV_B_FRACTS: tl.constexpr = PV_N // 16
-    p_l1 = tle.dsa.alloc([NCHUNKS * 4, M, 32], tl.int8, tle.dsa.ascend.L1)
     c_l0_0 = tle.dsa.alloc([M, PV_N], tl.int32, tle.dsa.ascend.L0C)
     c_l0_1 = tle.dsa.alloc([M, PV_N], tl.int32, tle.dsa.ascend.L0C)
 
     if PLANAR_P:
-        for ch in tl.static_range(0, NCHUNKS):
-            p_sub = tle.dsa.subview(p_l1, [ch * 4, 0, 0], [4, M, 32], [1, 1, 1])
-            p_t = tle_raw.call(
-                "ascend_data_copy_gm2l1_nd2nz",
-                (p_gm_ptr + ch * (M * 128)).to(tl.uint64),
-                1,
-                M,
-                128,
-                0,
-                128,
-                M,
-                1,
-                0,
-                out=tle.dsa.to_tensor(p_sub, writable=True),
-            )
-            tle.dsa.to_buffer(p_t, bind_buffer=p_sub)
+        p_l1_0 = tle.dsa.alloc([4, M, 32], tl.int8, tle.dsa.ascend.L1)
+        p_l1_1 = tle.dsa.alloc([4, M, 32], tl.int8, tle.dsa.ascend.L1)
+        p_l1_2 = tle.dsa.alloc([4, M, 32], tl.int8, tle.dsa.ascend.L1)
+        p_t0 = tle_raw.call(
+            "ascend_data_copy_gm2l1_nd2nz",
+            p_gm_ptr,
+            1,
+            M,
+            128,
+            0,
+            128,
+            M,
+            1,
+            0,
+            out=tle.dsa.to_tensor(p_l1_0, writable=True),
+        )
+        tle.dsa.to_buffer(p_t0, bind_buffer=p_l1_0)
+        p_t1 = tle_raw.call(
+            "ascend_data_copy_gm2l1_nd2nz",
+            p_gm_ptr + M * 128,
+            1,
+            M,
+            128,
+            0,
+            128,
+            M,
+            1,
+            0,
+            out=tle.dsa.to_tensor(p_l1_1, writable=True),
+        )
+        tle.dsa.to_buffer(p_t1, bind_buffer=p_l1_1)
+        p_t2 = tle_raw.call(
+            "ascend_data_copy_gm2l1_nd2nz",
+            p_gm_ptr + 2 * (M * 128),
+            1,
+            M,
+            128,
+            0,
+            128,
+            M,
+            1,
+            0,
+            out=tle.dsa.to_tensor(p_l1_2, writable=True),
+        )
+        tle.dsa.to_buffer(p_t2, bind_buffer=p_l1_2)
+        p_r_0 = tle.dsa.to_tensor(p_l1_0, writable=False)
+        p_r_1 = tle.dsa.to_tensor(p_l1_1, writable=False)
+        p_r_2 = tle.dsa.to_tensor(p_l1_2, writable=False)
     else:
+        p_l1 = tle.dsa.alloc([NCHUNKS * 4, M, 32], tl.int8, tle.dsa.ascend.L1)
         p_t = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            p_gm_ptr.to(tl.uint64),
+            p_gm_ptr,
             1,
             M,
             NCHUNKS * 128,
@@ -633,11 +734,11 @@ def _cube_pv_single(
             out=tle.dsa.to_tensor(p_l1, writable=True),
         )
         tle.dsa.to_buffer(p_t, bind_buffer=p_l1)
-    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 0)
+        p_l1_r = tle.dsa.to_tensor(p_l1, writable=False)
 
-    p_l1_r = tle.dsa.to_tensor(p_l1, writable=False)
-    v_l1_r = tle.dsa.to_tensor(v_l1, writable=False)
+    v_r_0 = tle.dsa.to_tensor(v_l1_0, writable=False)
+    v_r_1 = tle.dsa.to_tensor(v_l1_1, writable=False)
+    v_r_2 = tle.dsa.to_tensor(v_l1_2, writable=False)
 
     for nt in tl.static_range(0, PV_NT):
         c_bank = nt & 1
@@ -651,12 +752,19 @@ def _cube_pv_single(
                     TILE_PIPE_M, TILE_PIPE_MTE1, (nt * NCHUNKS + kt) & 1
                 )
 
+            if PLANAR_P:
+                p_src_r = p_r_0 if kt == 0 else (p_r_1 if kt == 1 else p_r_2)
+                p_base_f = 0
+            else:
+                p_src_r = p_l1_r
+                p_base_f = (kt * 4) * M_FRACTS
+
             for m_blk in tl.static_range(0, M_FRACTS):
                 tle_raw.call(
                     "ascend_load_data_l12l0a",
                     l0_off + m_blk * 4 * 512,
-                    p_l1_r,
-                    (kt * 4) * M_FRACTS + m_blk,
+                    p_src_r,
+                    p_base_f + m_blk,
                     0,
                     M_FRACTS,
                     False,
@@ -664,12 +772,13 @@ def _cube_pv_single(
                     0,
                     0,
                 )
+            v_src_r = v_r_0 if kt == 0 else (v_r_1 if kt == 1 else v_r_2)
             for kb in tl.static_range(0, 4):
                 tle_raw.call(
                     "ascend_load_data_l12l0b_transpose",
                     l0_off + kb * PV_B_FRACTS * 512,
-                    v_l1_r,
-                    kt * 64 + (nt * PV_B_REP) * 4 + kb,
+                    v_src_r,
+                    (nt * PV_B_REP) * 4 + kb,
                     PV_B_REP,
                     4,
                     1,
@@ -679,19 +788,17 @@ def _cube_pv_single(
 
             if nt == PV_NT - 1:
                 if DO_REFILL_K:
-                    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3 + kt)
-                    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 3 + kt)
+                    v_dst = v_l1_0 if kt == 0 else (v_l1_1 if kt == 1 else v_l1_2)
                     _cube_copy_k_chunk(
                         K,
                         Table,
-                        v_l1,
+                        v_dst,
                         tab_base,
                         refill_group,
                         pages,
                         kt,
                         PAGES_PER_GRP,
                     )
-                    tle.dsa.tile_set_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, 3 + kt)
 
             tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (nt * NCHUNKS + kt) & 1)
             tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, (nt * NCHUNKS + kt) & 1)
@@ -730,7 +837,7 @@ def _cube_pv_single(
             c_fix_t = tle.dsa.to_tensor(c_l0_1, writable=False)
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
-            (pv_gm_ptr + nt * PV_N).to(tl.uint64),
+            pv_gm_ptr + nt * PV_N,
             c_fix_t,
             PV_N,
             M,
@@ -748,5 +855,3 @@ def _cube_pv_single(
 
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
-    tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 0)
