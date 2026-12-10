@@ -737,7 +737,9 @@ def test_qsa_sparse_paged_attention_masking_gates_and_strides(
 @torch.inference_mode()
 def test_qsa_ascend_fia_entry(q_lengths):
     """Test the compact-index FIA entry, including changing indices on replay."""
-    from flaggems_vllm.runtime.backend._ascend.ops import qsa_fia_paged_attention
+    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+        qsa_fia_paged_attention,
+    )
 
     device = flaggems_vllm.device
     requests = len(q_lengths)

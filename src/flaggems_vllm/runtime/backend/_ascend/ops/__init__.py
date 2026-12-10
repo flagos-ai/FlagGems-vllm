@@ -176,11 +176,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
     qsa_select_paged_decode,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
-    qsa_fia_attention,
-    qsa_fia_paged_attention,
-    qsa_gbsa_attention,
-)
-from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
@@ -328,9 +323,6 @@ __all__ = [
     "ple_conv",
     "ple_state_scatter_",
     "prepare_compressor_workspace",
-    "qsa_fia_attention",
-    "qsa_fia_paged_attention",
-    "qsa_gbsa_attention",
     "qsa_prepare",
     "qsa_select_paged_decode",
     "qsa_sparse_paged_attention",
