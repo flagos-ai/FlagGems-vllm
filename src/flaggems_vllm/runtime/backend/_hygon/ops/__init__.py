@@ -38,6 +38,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_kv_rope_insert import (
+    fused_deepseek_v4_kv_rope_insert,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
@@ -49,12 +52,11 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_mla_kv_concat import (
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_moe import (  # noqa: F401
     fused_experts_impl,
-    inplace_fused_experts,
-    outplace_fused_experts,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_norm_rope import (  # noqa: F401
     fused_norm_rope,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._hygon.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
@@ -77,6 +79,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.gdn_w8a16 import quantize_gdn_stat
 from flaggems_vllm.runtime.backend._hygon.ops.gemma_rms_norm import (  # noqa: F401
     gemma_rms_norm,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.hc_combine_norm import hc_combine_norm
+from flaggems_vllm.runtime.backend._hygon.ops.hc_gate_mix import hc_gate_mix
+from flaggems_vllm.runtime.backend._hygon.ops.hc_silu import hc_silu
 from flaggems_vllm.runtime.backend._hygon.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -110,6 +115,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.run_kda_projection_overlap import 
     run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
+    silu_and_mul_quant,
+    silu_and_mul_quant_out,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
 )
@@ -132,11 +141,13 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "fused_add_rms_norm",
+    "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_mla_kv_concat",
     "fused_norm_rope",
+    "fused_q",
     "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
@@ -148,8 +159,10 @@ __all__ = [
     "gdn_w8a16",
     "gdn_w8a16_int8",
     "gemma_rms_norm",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
     "ihc_pre",
-    "inplace_fused_experts",
     "int8_einsum",
     "lightning_indexer",
     "mamba_mixer",
@@ -159,7 +172,6 @@ __all__ = [
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
-    "outplace_fused_experts",
     "per_token_group_quant_fp8",
     "persistent_topk",
     "ple_conv",
@@ -173,6 +185,8 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "silu_and_mul_quant",
+    "silu_and_mul_quant_out",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
@@ -193,6 +207,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_qnorm_rope_kv_ro
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
+    fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_inv_rope_fp8_quant import (  # noqa: E402
     fused_inv_rope_fp8_quant,
@@ -213,6 +228,7 @@ __all__ += [
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
+    "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "fused_inv_rope_fp8_quant",
     "fused_marlin_moe",
     "moe_sum",
