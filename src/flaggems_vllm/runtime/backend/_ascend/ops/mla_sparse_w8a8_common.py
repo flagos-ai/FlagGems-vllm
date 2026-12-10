@@ -355,7 +355,7 @@ def _sync_cv(slot2, base_id: tl.constexpr, WAIT: tl.constexpr):
 def _cube_load_q(Q, QR, q_l1, qr_l1, q_row, M: tl.constexpr, HAS_ROPE: tl.constexpr):
     qt = tle_raw.call(
         "ascend_data_copy_gm2l1_nd2nz",
-        (Q + q_row * 512).to(tl.uint64),
+        Q + q_row * 512,
         1,
         M,
         512,
@@ -370,7 +370,7 @@ def _cube_load_q(Q, QR, q_l1, qr_l1, q_row, M: tl.constexpr, HAS_ROPE: tl.conste
     if HAS_ROPE:
         qrt = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (QR + q_row * 64).to(tl.uint64),
+            QR + q_row * 64,
             1,
             M,
             64,
@@ -389,7 +389,7 @@ def _cube_copy_k_ws_chunk(K_ws, k_l1, k_ws_base, ch: tl.constexpr):
     k_sub = tle.dsa.subview(k_l1, [ch * 16, 0, 0, 0], [16, 8, 16, 32], [1, 1, 1, 1])
     kt = tle_raw.call(
         "ascend_data_copy_gm2l1_nd2nz",
-        (K_ws + k_ws_base + ch * (128 * 512)).to(tl.uint64),
+        K_ws + k_ws_base + ch * (128 * 512),
         1,
         128,
         512,
@@ -408,7 +408,7 @@ def _cube_copy_kr_ws_chunk(KR_ws, kr_l1, kr_ws_base, ch: tl.constexpr):
     kr_sub = tle.dsa.subview(kr_l1, [ch * 4, 0, 0, 0], [4, 8, 16, 16], [1, 1, 1, 1])
     krt = tle_raw.call(
         "ascend_data_copy_gm2l1_nd2nz",
-        (KR_ws + kr_ws_base + ch * (128 * 64)).to(tl.uint64),
+        KR_ws + kr_ws_base + ch * (128 * 64),
         1,
         128,
         64,
@@ -497,7 +497,7 @@ def _cube_qk_window_n(
 
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
-            (C + c_base + ch * (M * 128)).to(tl.uint64),
+            C + c_base + ch * (M * 128),
             tl.reshape(c_fix, (8, M, 16)),
             128,
             M,
@@ -528,7 +528,7 @@ def _cube_qk_window_n(
                 r_fix = tle.dsa.to_tensor(r_l0, writable=False)
             tle_raw.call(
                 "ascend_fixpipe_l0c2gm",
-                (R + c_base + ch * (M * 128)).to(tl.uint64),
+                R + c_base + ch * (M * 128),
                 tl.reshape(r_fix, (8, M, 16)),
                 128,
                 M,
@@ -685,7 +685,7 @@ def _cube_pv_single_n(
         )
         p_t = tle_raw.call(
             "ascend_data_copy_gm2l1_nd2nz",
-            (p_gm_ptr + ch * (M * 128)).to(tl.uint64),
+            p_gm_ptr + ch * (M * 128),
             1,
             M,
             128,
@@ -724,7 +724,7 @@ def _cube_pv_single_n(
         c_fix_t = tle.dsa.to_tensor(acc_buf, writable=False)
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
-            (pv_gm_ptr + nt * PV_N).to(tl.uint64),
+            pv_gm_ptr + nt * PV_N,
             tl.reshape(c_fix_t, (PV_N // 16, M, 16)),
             PV_N,
             M,

@@ -276,6 +276,7 @@ def requires_portable_short():
 LAUNCH_OPTIONS = dict(
     enable_auto_bind_sub_block=False,
     disable_auto_inject_block_sync=True,
+    enable_legacy_insert_load_store_for_mix_cv=True,
     multibuffer=False,
 )
 MAX_COMPILED_RUNNERS = 256

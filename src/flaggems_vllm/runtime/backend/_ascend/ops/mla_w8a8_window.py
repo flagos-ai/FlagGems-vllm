@@ -97,11 +97,6 @@ def window_pipeline(
         al.sync_block_wait("vector", "cube", 7, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
         al.sync_block_set("cube", "vector", 7, PIPE.PIPE_FIX, PIPE.PIPE_MTE2)
 
-        k0_l1 = tle.dsa.alloc([3, 16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-        k1_l1 = tle.dsa.alloc([3, 16, 128, 32], tl.int8, tle.dsa.ascend.L1)
-        q_l1 = tle.dsa.alloc([16, M, 32], tl.int8, tle.dsa.ascend.L1)
-        qr_l1 = tle.dsa.alloc([4, M, 16], tl.bfloat16, tle.dsa.ascend.L1)
-
         for index in tl.range(core, TASKS, CORES, disable_licm=True):
             task = index
             if STRIDE:
@@ -112,15 +107,38 @@ def window_pipeline(
             pages = tl.cdiv(n, 64)
             groups = tl.cdiv(n, G_TOKENS)
             if groups > 0:
+                k0_l1_0 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
+                k0_l1_1 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
+                k0_l1_2 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
+                k1_l1_0 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
+                k1_l1_1 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
+                k1_l1_2 = tle.dsa.alloc([16, 128, 32], tl.int8, tle.dsa.ascend.L1)
+                q_l1 = tle.dsa.alloc([16, M, 32], tl.int8, tle.dsa.ascend.L1)
+                qr_l1 = tle.dsa.alloc([4, M, 16], tl.bfloat16, tle.dsa.ascend.L1)
                 _cube_load_q_to_l1(Q, QR, q_l1, qr_l1, b, head, H, S, M, band)
 
                 tab_base = b.to(tl.int64) * WIDTH
-                c_base0 = (core * 2).to(tl.int64) * M * G_TOKENS
+                slot_idx_0 = (core * 2).to(tl.int64)
+                slot_idx_1 = (core * 2 + 1).to(tl.int64)
+                c_base0 = slot_idx_0 * M * G_TOKENS
+                c_base1 = slot_idx_1 * M * G_TOKENS
+                p_hi_base_0 = slot_idx_0 * (2 * M * G_TOKENS)
+                p_lo_base_0 = p_hi_base_0 + M * G_TOKENS
+                pv_hi_base_0 = slot_idx_0 * (2 * M * 512)
+                pv_lo_base_0 = pv_hi_base_0 + M * 512
+                p_hi_base_1 = slot_idx_1 * (2 * M * G_TOKENS)
+                p_lo_base_1 = p_hi_base_1 + M * G_TOKENS
+                pv_hi_base_1 = slot_idx_1 * (2 * M * 512)
+                pv_lo_base_1 = pv_hi_base_1 + M * 512
                 _cube_qk_rope_window(
                     q_l1,
                     qr_l1,
-                    k0_l1,
-                    k1_l1,
+                    k0_l1_0,
+                    k0_l1_1,
+                    k0_l1_2,
+                    k1_l1_0,
+                    k1_l1_1,
+                    k1_l1_2,
                     K,
                     KR,
                     Table,
@@ -137,129 +155,146 @@ def window_pipeline(
                 )
                 stage_sync(0, 0, False)
 
-                for group in tl.range(0, groups, disable_licm=True):
-                    slot = group % 2
+                for group in tl.range(0, groups, 2, disable_licm=True):
+                    # Even phase (slot 0): QK on k1 (group+1), PV on k0 (group) with refill to k0 (group+2).
                     if group + 1 < groups:
-                        next_slot = 1 - slot
-                        c_base_n = (core * 2 + next_slot).to(tl.int64) * M * G_TOKENS
-                        if slot == 0:
+                        _cube_qk_rope_window(
+                            q_l1,
+                            qr_l1,
+                            k1_l1_0,
+                            k1_l1_1,
+                            k1_l1_2,
+                            k0_l1_0,
+                            k0_l1_1,
+                            k0_l1_2,
+                            K,
+                            KR,
+                            Table,
+                            C,
+                            R,
+                            tab_base,
+                            c_base1,
+                            group + 1,
+                            pages,
+                            M,
+                            PLANAR,
+                            True,
+                            False,
+                        )
+                        stage_sync(1, 0, False)
+
+                    stage_sync(0, 1, True)
+                    need_lo_0 = 1
+                    use_fast_1d_0 = (n > 1024) & ((n - group * G_TOKENS) > 64)
+                    if use_fast_1d_0:
+                        f0_0 = tl.load(Flags + slot_idx_0 * 16)
+                        f1_0 = tl.load(Flags + slot_idx_0 * 16 + 8)
+                        need_lo_0 = tl.where((f0_0 | f1_0) != 0, 1, 0)
+
+                    refill_k_0 = group + 2 < groups
+                    _cube_pv_single(
+                        P + p_hi_base_0,
+                        PV_h + pv_hi_base_0,
+                        k0_l1_0,
+                        k0_l1_1,
+                        k0_l1_2,
+                        K,
+                        Table,
+                        tab_base,
+                        group + 2,
+                        pages,
+                        refill_k_0 & (need_lo_0 == 0),
+                        M,
+                        PLANAR,
+                    )
+                    if need_lo_0 != 0:
+                        _cube_pv_single(
+                            P + p_lo_base_0,
+                            PV_h + pv_lo_base_0,
+                            k0_l1_0,
+                            k0_l1_1,
+                            k0_l1_2,
+                            K,
+                            Table,
+                            tab_base,
+                            group + 2,
+                            pages,
+                            refill_k_0,
+                            M,
+                            PLANAR,
+                        )
+                    stage_sync(0, 2, False)
+
+                    # Odd phase (slot 1): QK on k0 (group+2), PV on k1 (group+1) with refill to k1 (group+3).
+                    if group + 1 < groups:
+                        group1 = group + 1
+                        if group + 2 < groups:
                             _cube_qk_rope_window(
                                 q_l1,
                                 qr_l1,
-                                k1_l1,
-                                k0_l1,
+                                k0_l1_0,
+                                k0_l1_1,
+                                k0_l1_2,
+                                k1_l1_0,
+                                k1_l1_1,
+                                k1_l1_2,
                                 K,
                                 KR,
                                 Table,
                                 C,
                                 R,
                                 tab_base,
-                                c_base_n,
-                                group + 1,
+                                c_base0,
+                                group + 2,
                                 pages,
                                 M,
                                 PLANAR,
                                 True,
                                 False,
                             )
-                        else:
-                            _cube_qk_rope_window(
-                                q_l1,
-                                qr_l1,
-                                k0_l1,
-                                k1_l1,
-                                K,
-                                KR,
-                                Table,
-                                C,
-                                R,
-                                tab_base,
-                                c_base_n,
-                                group + 1,
-                                pages,
-                                M,
-                                PLANAR,
-                                True,
-                                False,
-                            )
-                        stage_sync(next_slot, 0, False)
+                            stage_sync(0, 0, False)
 
-                    stage_sync(slot, 1, True)
-                    slot_idx_c = (core * 2 + slot).to(tl.int64)
-                    p_hi_base_c = slot_idx_c * (2 * M * G_TOKENS)
-                    p_lo_base_c = p_hi_base_c + M * G_TOKENS
-                    pv_hi_base_c = slot_idx_c * (2 * M * 512)
-                    pv_lo_base_c = pv_hi_base_c + M * 512
+                        stage_sync(1, 1, True)
+                        need_lo_1 = 1
+                        use_fast_1d_1 = (n > 1024) & ((n - group1 * G_TOKENS) > 64)
+                        if use_fast_1d_1:
+                            f0_1 = tl.load(Flags + slot_idx_1 * 16)
+                            f1_1 = tl.load(Flags + slot_idx_1 * 16 + 8)
+                            need_lo_1 = tl.where((f0_1 | f1_1) != 0, 1, 0)
 
-                    need_lo = 1
-                    use_fast_1d = (n > 1024) & ((n - group * G_TOKENS) > 64)
-                    if use_fast_1d:
-                        f0 = tl.load(Flags + slot_idx_c * 16)
-                        f1 = tl.load(Flags + slot_idx_c * 16 + 8)
-                        need_lo = tl.where((f0 | f1) != 0, 1, 0)
-
-                    pv_hi_ptr = PV_h + pv_hi_base_c
-                    pv_lo_ptr = PV_h + pv_lo_base_c
-
-                    refill_k = group + 2 < groups
-                    if slot == 0:
+                        refill_k_1 = group + 3 < groups
                         _cube_pv_single(
-                            P + p_hi_base_c,
-                            pv_hi_ptr,
-                            k0_l1,
+                            P + p_hi_base_1,
+                            PV_h + pv_hi_base_1,
+                            k1_l1_0,
+                            k1_l1_1,
+                            k1_l1_2,
                             K,
                             Table,
                             tab_base,
-                            group + 2,
+                            group + 3,
                             pages,
-                            refill_k & (need_lo == 0),
+                            refill_k_1 & (need_lo_1 == 0),
                             M,
                             PLANAR,
                         )
-                        if need_lo != 0:
+                        if need_lo_1 != 0:
                             _cube_pv_single(
-                                P + p_lo_base_c,
-                                pv_lo_ptr,
-                                k0_l1,
+                                P + p_lo_base_1,
+                                PV_h + pv_lo_base_1,
+                                k1_l1_0,
+                                k1_l1_1,
+                                k1_l1_2,
                                 K,
                                 Table,
                                 tab_base,
-                                group + 2,
+                                group + 3,
                                 pages,
-                                refill_k,
+                                refill_k_1,
                                 M,
                                 PLANAR,
                             )
-                    else:
-                        _cube_pv_single(
-                            P + p_hi_base_c,
-                            pv_hi_ptr,
-                            k1_l1,
-                            K,
-                            Table,
-                            tab_base,
-                            group + 2,
-                            pages,
-                            refill_k & (need_lo == 0),
-                            M,
-                            PLANAR,
-                        )
-                        if need_lo != 0:
-                            _cube_pv_single(
-                                P + p_lo_base_c,
-                                pv_lo_ptr,
-                                k1_l1,
-                                K,
-                                Table,
-                                tab_base,
-                                group + 2,
-                                pages,
-                                refill_k,
-                                M,
-                                PLANAR,
-                            )
-
-                    stage_sync(slot, 2, False)
+                        stage_sync(1, 2, False)
             al.sync_block_wait("vector", "cube", 6, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
 
     with al.scope(core_mode="vector"):
