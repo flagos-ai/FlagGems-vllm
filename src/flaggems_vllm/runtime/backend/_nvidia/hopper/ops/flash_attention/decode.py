@@ -1133,6 +1133,100 @@ def launch_decode_page_tiles(
     )
 
 
+@triton.jit
+def _fast_decode_paged_loop(
+    q,
+    K,
+    V,
+    Table,
+    bid,
+    kv_head,
+    k_len,
+    k_batch_stride,
+    k_row_stride,
+    k_head_stride,
+    v_row_stride,
+    v_head_stride,
+    table_stride,
+    dims,
+    DIM: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    PAGE: tl.constexpr,
+    NUM_PAGES: tl.constexpr,
+    SCALE_LOG2: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
+):
+    tok = tl.arange(0, PAGE)
+    k_head_off = kv_head.to(tl.int64) if WIDE_OFFSETS else kv_head
+    tok_off = tok.to(tl.int64) if WIDE_OFFSETS else tok
+    m_i = tl.full([16], float("-inf"), tl.float32)
+    l_i = tl.zeros([16], tl.float32)
+    acc = tl.zeros([16, BLOCK_K], tl.float32)
+    dim_mask = dims[None, :] < DIM
+    for p in tl.static_range(0, NUM_PAGES):
+        if p * PAGE < k_len:
+            page = tl.load(Table + bid.to(tl.int64) * table_stride + p).to(tl.int64)
+            k_base = (
+                K + page * k_batch_stride + tok_off[:, None] * k_row_stride
+                + k_head_off * k_head_stride + dims[None, :]
+            )
+            v_base = (
+                V + page * k_batch_stride + tok_off[:, None] * v_row_stride
+                + k_head_off * v_head_stride + dims[None, :]
+            )
+            tok_idx = p * PAGE + tok
+            tok_valid = tok_idx < k_len
+            kv_mask = tok_valid[:, None] & dim_mask
+            k = tl.load(k_base, mask=kv_mask, other=0.0, eviction_policy="evict_first")
+            v = tl.load(v_base, mask=kv_mask, other=0.0, eviction_policy="evict_first")
+            score = tl.where(tok_valid[None, :], tl.dot(q, tl.trans(k)) * SCALE_LOG2, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(score, 1))
+            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+            alpha = tl.math.exp2(m_i - m_safe)
+            w = tl.math.exp2(score - m_safe[:, None])
+            l_i = l_i * alpha + tl.sum(w, 1)
+            acc = acc * alpha[:, None] + tl.dot(w.to(v.dtype), v)
+            m_i = m_new
+    return acc, m_i, l_i
+
+
+@triton.jit
+def _store_fast_decode_out(
+    Out,
+    Lse,
+    acc,
+    maximum,
+    rowsum,
+    q_bos,
+    out_row_stride,
+    out_head_stride,
+    heads,
+    rows,
+    dims,
+    valid_q,
+    total_q,
+    RATIO: tl.constexpr,
+    STORE_LSE: tl.constexpr,
+):
+    invalid = (rowsum == 0.0) | (rowsum != rowsum)
+    acc = acc * tl.where(invalid, 1.0, 1.0 / rowsum)[:, None]
+    tl.store(
+        Out
+        + q_bos.to(tl.int64) * out_row_stride
+        + heads[:, None].to(tl.int64) * out_head_stride
+        + dims[None, :],
+        acc.to(Out.dtype.element_ty),
+        mask=valid_q,
+    )
+    if STORE_LSE:
+        lse = tl.where(
+            invalid,
+            float("-inf"),
+            maximum * 0.6931471805599453 + tl.log(rowsum),
+        )
+        tl.store(Lse + heads * total_q + q_bos, lse, mask=rows < RATIO)
+
+
 @triton.jit(
     do_not_specialize=[
         "table_stride",
@@ -1186,10 +1280,18 @@ def _fast_decode_single_tile_kernel(
         else:
             k_bos = tl.load(CuSeqlensK + bid).to(tl.int32)
             k_len = tl.load(CuSeqlensK + bid + 1).to(tl.int32) - k_bos
-        rows = tl.arange(0, 16)
+        ROW_CAP: tl.constexpr = 8 if (SINGLE_TOKEN_K and RATIO <= 8) else 16
+        rows = tl.arange(0, ROW_CAP)
         dims = tl.arange(0, BLOCK_K)
         heads = kv_head * RATIO + rows
         valid_q = (rows[:, None] < RATIO) & (dims[None, :] < DIM)
+        PAGED_LOOP: tl.constexpr = (
+            IS_PAGED
+            and (not SINGLE_TOKEN_K)
+            and (BLOCK_N > PAGE)
+            and (BLOCK_N % PAGE == 0)
+            and (PAGE >= 16)
+        )
         if SINGLE_TOKEN_K:
             has_k = k_len > 0
             if IS_PAGED:
@@ -1202,8 +1304,13 @@ def _fast_decode_single_tile_kernel(
                 k_row = k_bos.to(tl.int64) if WIDE_OFFSETS else k_bos
                 k_base = K + k_row * k_row_stride + kv_head * k_head_stride
                 v_base = V + k_row * v_row_stride + kv_head * v_head_stride
-            v_vec = tl.load(v_base + dims, mask=has_k & (dims < DIM), other=0.0)
-            acc = tl.broadcast_to(v_vec[None, :], [16, BLOCK_K])
+            v_vec = tl.load(
+                v_base + dims,
+                mask=has_k & (dims < DIM),
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            acc = tl.broadcast_to(v_vec[None, :], [ROW_CAP, BLOCK_K])
             tl.store(
                 Out
                 + q_bos.to(tl.int64) * out_row_stride
@@ -1221,10 +1328,35 @@ def _fast_decode_single_tile_kernel(
                     mask=valid_q,
                     other=0.0,
                 )
-                k_vec = tl.load(k_base + dims, mask=has_k & (dims < DIM), other=0.0)
+                k_vec = tl.load(
+                    k_base + dims,
+                    mask=has_k & (dims < DIM),
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
                 score = tl.sum(q.to(tl.float32) * k_vec[None, :].to(tl.float32), 1)
                 lse = tl.where(has_k, score * SCALE_SOFTMAX, float("-inf"))
                 tl.store(Lse + heads * total_q + q_bos, lse, mask=rows < RATIO)
+        elif PAGED_LOOP:
+            q = tl.load(
+                Q
+                + q_bos.to(tl.int64) * q_row_stride
+                + heads[:, None].to(tl.int64) * q_head_stride
+                + dims[None, :],
+                mask=valid_q,
+                other=0.0,
+            )
+            acc, maximum, rowsum = _fast_decode_paged_loop(
+                q, K, V, Table, bid, kv_head, k_len,
+                k_batch_stride, k_row_stride, k_head_stride,
+                v_row_stride, v_head_stride, table_stride, dims,
+                DIM, BLOCK_K, PAGE, BLOCK_N // PAGE, SCALE_LOG2, WIDE_OFFSETS,
+            )
+            _store_fast_decode_out(
+                Out, Lse, acc, maximum, rowsum, q_bos,
+                out_row_stride, out_head_stride, heads, rows, dims, valid_q,
+                total_q, RATIO, STORE_LSE,
+            )
         else:
             q = tl.load(
                 Q
@@ -1265,8 +1397,12 @@ def _fast_decode_single_tile_kernel(
                     + dims[None, :]
                 )
             kv_mask = valid_tok[:, None] & (dims[None, :] < DIM)
-            k = tl.load(k_ptrs, mask=kv_mask, other=0.0)
-            v = tl.load(v_ptrs, mask=kv_mask, other=0.0)
+            k = tl.load(
+                k_ptrs, mask=kv_mask, other=0.0, eviction_policy="evict_first"
+            )
+            v = tl.load(
+                v_ptrs, mask=kv_mask, other=0.0, eviction_policy="evict_first"
+            )
             score = tl.dot(q, tl.trans(k)) * SCALE_LOG2
             score = tl.where(valid_tok[None, :], score, float("-inf"))
             maximum = tl.max(score, 1)
@@ -1274,23 +1410,11 @@ def _fast_decode_single_tile_kernel(
             weight = tl.math.exp2(score - m_safe[:, None])
             rowsum = tl.sum(weight, 1)
             acc = tl.dot(weight.to(v.dtype), v)
-            invalid = (rowsum == 0.0) | (rowsum != rowsum)
-            acc = acc * tl.where(invalid, 1.0, 1.0 / rowsum)[:, None]
-            tl.store(
-                Out
-                + q_bos.to(tl.int64) * out_row_stride
-                + heads[:, None].to(tl.int64) * out_head_stride
-                + dims[None, :],
-                acc.to(Out.dtype.element_ty),
-                mask=valid_q,
+            _store_fast_decode_out(
+                Out, Lse, acc, maximum, rowsum, q_bos,
+                out_row_stride, out_head_stride, heads, rows, dims, valid_q,
+                total_q, RATIO, STORE_LSE,
             )
-            if STORE_LSE:
-                lse = tl.where(
-                    invalid,
-                    float("-inf"),
-                    maximum * 0.6931471805599453 + tl.log(rowsum),
-                )
-                tl.store(Lse + heads * total_q + q_bos, lse, mask=rows < RATIO)
 
 
 def launch_fast_decode_single_tile(
