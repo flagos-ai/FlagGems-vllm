@@ -19,32 +19,32 @@ from typing import Optional
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
-from triton.language import core
 
-HEAD_DIM_NOPE = 512
-HEAD_DIM_ROPE = 64
-HEAD_DIM_TOTAL = HEAD_DIM_NOPE + HEAD_DIM_ROPE
-PAGE_BLOCK_SIZE = 64
-LOG2_E = tl.constexpr(1.4426950408889634)
-LN_2 = tl.constexpr(0.6931471805599453)
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle = None
+
+from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
+    HEAD_DIM_NOPE,
+    HEAD_DIM_ROPE,
+    HEAD_DIM_TOTAL,
+    LN_2,
+    LOG2_E,
+    MIN_PROBABILITY_SCALE,
+    PAGE_BLOCK_SIZE,
+    PPU_REQUIRED_FLAGTREE_PRS,
+    PPU_W8A8_DENSE_TLE_PRIMITIVES,
+    is_ppu_tle_supported,
+    native_rcpf,
+    sum_and_max,
+    swizzled_2d,
+)
+
 # Leave headroom below 127.0 so round-to-nearest cannot overflow signed int8.
 P7_INV_MAX_QUANT = tl.constexpr(1.0 / 126.99)
-MIN_PROBABILITY_SCALE = tl.constexpr(1.0e-30)
 MAX_GPU_SORT_BATCH = 2048
-
-
-@core.extern
-def native_rcpf(x, _semantic=None):
-    return core.extern_elementwise(
-        "",
-        "",
-        [x],
-        {(core.float32,): ("__builtin_ppu_rcpf", core.float32)},
-        is_pure=True,
-        _semantic=_semantic,
-    )
 
 
 # PPU inline assembly rounds 4 FP32 probabilities in [0, 127] to signed int8
@@ -78,18 +78,6 @@ def quantize_mla_probabilities_p7(normalized_probabilities):
         dtype=tl.int8,
         is_pure=True,
         pack=4,
-    )
-
-
-@triton.jit
-def sum_and_max(sum_left, max_left, sum_right, max_right):
-    return sum_left + sum_right, tl.maximum(max_left, max_right)
-
-
-@triton.constexpr_function
-def swizzled_2d(vec, max_phase):
-    return tle.gpu.swizzled_shared_layout(
-        vec, 1, max_phase, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
     )
 
 
@@ -1420,145 +1408,154 @@ class FlashMLAInt8PreparedHandle:
         if self.batch == 0 or self.total_heads == 0:
             return self.out, self.lse
         q, qr, kv, kr, qs, ks, block_table, cache_seqlens = self.tensors
-        if self.flat_q2:
-            n_pow2 = triton.next_power_of_2(max(self.batch, 16))
-            prep_flat_q2_kernel[(1,)](
-                cache_seqlens,
-                self.flat_order,
-                self.eff_lengths,
-                self.batch,
-                self.causal,
-                self.use_order,
-                n_pow2,
-                num_warps=4,
-            )
-            batch_order = self.flat_order
-            lengths_arg = self.eff_lengths
-            use_batch_order = True
-            grid = (self.heads // self.bh, self.splits, self.batch * 2)
-            q_s0, qr_s0, qs_s0 = q.stride(1), qr.stride(1), qs.stride(1)
-            single_query = True
-            heads_aligned = True
-        else:
-            if self.use_order and self.batch_order is not None:
-                n_pow2 = triton.next_power_of_2(self.batch)
-                sort_requests_kernel[(1,)](
-                    cache_seqlens, self.batch_order, self.batch, n_pow2, num_warps=4
+        with torch.cuda.device(q.device):
+            if self.flat_q2:
+                n_pow2 = triton.next_power_of_2(max(self.batch, 16))
+                prep_flat_q2_kernel[(1,)](
+                    cache_seqlens,
+                    self.flat_order,
+                    self.eff_lengths,
+                    self.batch,
+                    self.causal,
+                    self.use_order,
+                    n_pow2,
+                    num_warps=4,
                 )
-                batch_order = self.batch_order
+                batch_order = self.flat_order
+                lengths_arg = self.eff_lengths
+                use_batch_order = True
+                grid = (self.heads // self.bh, self.splits, self.batch * 2)
+                q_s0, qr_s0, qs_s0 = q.stride(1), qr.stride(1), qs.stride(1)
+                single_query = True
+                heads_aligned = True
             else:
-                batch_order = cache_seqlens
-            lengths_arg = cache_seqlens
-            use_batch_order = self.use_order and self.batch_order is not None
-            grid = (triton.cdiv(self.total_heads, self.bh), self.splits, self.batch)
-            q_s0, qr_s0, qs_s0 = q.stride(0), qr.stride(0), qs.stride(0)
-            single_query = self.queries == 1
-            heads_aligned = (self.total_heads % self.bh) == 0
+                if self.use_order and self.batch_order is not None:
+                    n_pow2 = triton.next_power_of_2(self.batch)
+                    sort_requests_kernel[(1,)](
+                        cache_seqlens,
+                        self.batch_order,
+                        self.batch,
+                        n_pow2,
+                        num_warps=4,
+                    )
+                    batch_order = self.batch_order
+                else:
+                    batch_order = cache_seqlens
+                lengths_arg = cache_seqlens
+                use_batch_order = self.use_order and self.batch_order is not None
+                grid = (
+                    triton.cdiv(self.total_heads, self.bh),
+                    self.splits,
+                    self.batch,
+                )
+                q_s0, qr_s0, qs_s0 = q.stride(0), qr.stride(0), qs.stride(0)
+                single_query = self.queries == 1
+                heads_aligned = (self.total_heads % self.bh) == 0
 
-        if self.splits > 1:
-            tgt_out, tgt_lse = self.part_out, self.part_lse
-        else:
-            tgt_out, tgt_lse = self.out, self.lse
+            if self.splits > 1:
+                tgt_out, tgt_lse = self.part_out, self.part_lse
+            else:
+                tgt_out, tgt_lse = self.out, self.lse
 
-        if self.bh == 16:
-            dense_int8_mla_tle_bh16_bk64_kernel[grid](
-                q,
-                qr,
-                kv,
-                kr,
-                ks,
-                qs,
-                block_table,
-                lengths_arg,
-                batch_order,
-                tgt_out,
-                tgt_lse,
-                q_s0,
-                q.stride(1),
-                q.stride(2),
-                qr_s0,
-                qr.stride(1),
-                qr.stride(2),
-                kv.stride(0),
-                kv.stride(1),
-                kr.stride(0),
-                kr.stride(1),
-                qs_s0,
-                qs.stride(1),
-                qs.stride(2),
-                ks.stride(0),
-                ks.stride(1),
-                block_table.stride(0),
-                self.batch,
-                self.total_heads,
-                self.heads,
-                self.softmax_scale,
-                self.splits,
-                use_batch_order,
-                self.causal,
-                single_query,
-                heads_aligned,
-                self.out_dtype_tl,
-                num_warps=4,
-                num_stages=1,
-            )
-        else:
-            dense_int8_mla_tle_kernel[grid](
-                q,
-                qr,
-                kv,
-                kr,
-                ks,
-                qs,
-                block_table,
-                lengths_arg,
-                batch_order,
-                tgt_out,
-                tgt_lse,
-                q_s0,
-                q.stride(1),
-                q.stride(2),
-                qr_s0,
-                qr.stride(1),
-                qr.stride(2),
-                kv.stride(0),
-                kv.stride(1),
-                kr.stride(0),
-                kr.stride(1),
-                qs_s0,
-                qs.stride(1),
-                qs.stride(2),
-                ks.stride(0),
-                ks.stride(1),
-                block_table.stride(0),
-                self.batch,
-                self.total_heads,
-                self.heads,
-                self.softmax_scale,
-                self.splits,
-                use_batch_order,
-                self.causal,
-                single_query,
-                heads_aligned,
-                self.flat_q2,
-                self.contig_q2_h16,
-                self.out_dtype_tl,
-                num_warps=8,
-                num_stages=1,
-            )
-        if self.splits > 1:
-            merge_splits_kernel[(self.batch * self.total_heads,)](
-                self.part_out,
-                self.part_lse,
-                self.out,
-                self.lse,
-                self.batch,
-                self.total_heads,
-                self.heads,
-                self.splits,
-                self.out_dtype_tl,
-                num_warps=4,
-            )
+            if self.bh == 16:
+                dense_int8_mla_tle_bh16_bk64_kernel[grid](
+                    q,
+                    qr,
+                    kv,
+                    kr,
+                    ks,
+                    qs,
+                    block_table,
+                    lengths_arg,
+                    batch_order,
+                    tgt_out,
+                    tgt_lse,
+                    q_s0,
+                    q.stride(1),
+                    q.stride(2),
+                    qr_s0,
+                    qr.stride(1),
+                    qr.stride(2),
+                    kv.stride(0),
+                    kv.stride(1),
+                    kr.stride(0),
+                    kr.stride(1),
+                    qs_s0,
+                    qs.stride(1),
+                    qs.stride(2),
+                    ks.stride(0),
+                    ks.stride(1),
+                    block_table.stride(0),
+                    self.batch,
+                    self.total_heads,
+                    self.heads,
+                    self.softmax_scale,
+                    self.splits,
+                    use_batch_order,
+                    self.causal,
+                    single_query,
+                    heads_aligned,
+                    self.out_dtype_tl,
+                    num_warps=4,
+                    num_stages=1,
+                )
+            else:
+                dense_int8_mla_tle_kernel[grid](
+                    q,
+                    qr,
+                    kv,
+                    kr,
+                    ks,
+                    qs,
+                    block_table,
+                    lengths_arg,
+                    batch_order,
+                    tgt_out,
+                    tgt_lse,
+                    q_s0,
+                    q.stride(1),
+                    q.stride(2),
+                    qr_s0,
+                    qr.stride(1),
+                    qr.stride(2),
+                    kv.stride(0),
+                    kv.stride(1),
+                    kr.stride(0),
+                    kr.stride(1),
+                    qs_s0,
+                    qs.stride(1),
+                    qs.stride(2),
+                    ks.stride(0),
+                    ks.stride(1),
+                    block_table.stride(0),
+                    self.batch,
+                    self.total_heads,
+                    self.heads,
+                    self.softmax_scale,
+                    self.splits,
+                    use_batch_order,
+                    self.causal,
+                    single_query,
+                    heads_aligned,
+                    self.flat_q2,
+                    self.contig_q2_h16,
+                    self.out_dtype_tl,
+                    num_warps=8,
+                    num_stages=1,
+                )
+            if self.splits > 1:
+                merge_splits_kernel[(self.batch * self.total_heads,)](
+                    self.part_out,
+                    self.part_lse,
+                    self.out,
+                    self.lse,
+                    self.batch,
+                    self.total_heads,
+                    self.heads,
+                    self.splits,
+                    self.out_dtype_tl,
+                    num_warps=4,
+                )
         return self.out, self.lse
 
 
@@ -1653,6 +1650,11 @@ def prepare_flash_mla_with_kvcache_w8a8(
         raise ValueError("softmax_scale must be finite and positive")
     if num_splits is not None and num_splits not in (1, 2, 4, 8, 16):
         raise ValueError("num_splits must be one of 1, 2, 4, 8, 16")
+    if not is_ppu_tle_supported(PPU_W8A8_DENSE_TLE_PRIMITIVES):
+        raise RuntimeError(
+            "PPU dense W8A8 FlashMLA requires FlagTree TLE primitives "
+            f"{PPU_W8A8_DENSE_TLE_PRIMITIVES} ({PPU_REQUIRED_FLAGTREE_PRS})."
+        )
 
     # Read lengths once for host-side launch planning. Replays reuse the plan.
     lengths = cache_seqlens.tolist() if batch > 1 else []

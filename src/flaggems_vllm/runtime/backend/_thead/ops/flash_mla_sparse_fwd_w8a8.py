@@ -20,22 +20,20 @@ try:
 except ImportError:
     tle = None
 
+from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
+    HEAD_DIM_NOPE,
+    HEAD_DIM_ROPE,
+    LN_2,
+    LOG2_E,
+    MIN_PROBABILITY_SCALE,
+    PAGE_BLOCK_SIZE,
+    has_ppu_sparse_fast_path_hw,
+    native_rcpf,
+    sum_and_max,
+)
 from flaggems_vllm.runtime.backend._thead.ops.flash_attention.decode import (
     splitkv_merge_kernel,
 )
-
-
-@core.extern
-def _reciprocal(probability_scale, _semantic=None):
-    return core.extern_elementwise(
-        "",
-        "",
-        [probability_scale],
-        {(core.float32,): ("__builtin_ppu_rcpf", core.float32)},
-        is_pure=True,
-        _semantic=_semantic,
-    )
-
 
 P15_NORMALIZED_PACKED_ASM = tl.constexpr(
     """{
@@ -58,11 +56,6 @@ ppu.add.u32 pair1, pair1, 0x00800080;
 ppu.prmt.b32 $0, pair0, pair1, 0x7531;
 }"""
 )
-
-
-@triton.jit
-def _sum_and_max(sum_left, max_left, sum_right, max_right):
-    return sum_left + sum_right, tl.maximum(max_left, max_right)
 
 
 @triton.jit
@@ -157,19 +150,17 @@ def _sparse_decode(
             kr = tl.load(KR + ids[:, None] * R + rd[None, :], valid[:, None], 0)
             logits += tl.dot(qr, tl.trans(kr))
         ks = tl.load(KS + ids, valid, 0)
-        logits = (
-            tl.trans(logits) * qs[None, :] * ks[:, None] * (SCALE * 1.4426950408889634)
-        )
+        logits = tl.trans(logits) * qs[None, :] * ks[:, None] * (SCALE * LOG2_E)
         logits = tl.where(valid[:, None], logits, -float("inf"))
         next_max = tl.maximum(maximum, tl.max(logits, 0))
         safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
         correction = tl.exp2(maximum - safe_max)
         p = tl.exp2(logits - safe_max[None, :])
         weights = p * ks[:, None]
-        psum, pmax = tl.reduce((p, weights), 0, _sum_and_max)
+        psum, pmax = tl.reduce((p, weights), 0, sum_and_max)
         denom = denom * correction + psum
-        unit = tl.maximum(pmax * (1.0 / 127.0), 1.0e-30)
-        norm = weights * _reciprocal(unit)[None, :]
+        unit = tl.maximum(pmax * (1.0 / 127.0), MIN_PROBABILITY_SCALE)
+        norm = weights * native_rcpf(unit)[None, :]
         # Encode round(256 * norm) as 256 * hi + signed lo (#1241).
         hi, lo = tl.inline_asm_elementwise(
             P15_NORMALIZED_PACKED_ASM,
@@ -196,9 +187,7 @@ def _sparse_decode(
     if SPLITS > 1:
         _store_partition(Out, LSE, row, heads, dims, acc, maximum, denom, ROWS, H)
         return
-    logsum = tl.where(
-        denom > 0, maximum * 0.6931471805599453 + tl.log(denom), float("inf")
-    )
+    logsum = tl.where(denom > 0, maximum * LN_2 + tl.log(denom), float("inf"))
     inverse = 1.0 / tl.where(denom > 0, denom, 1.0)
     if HAS_SINK:
         sink = tl.load(Sink + heads, heads < H, 0.0)
@@ -243,7 +232,7 @@ def _fixed_decode(
     initial = tl.load(ids_base + first * BN + cols, first * BN + cols < K, -1)
     mask = (initial >= 0) & (initial < TOKENS)
     initial_scale = tl.load(KS + tl.where(mask, initial, 0), mask, 0.0)
-    anchor = tl.maximum(tl.max(initial_scale, 0), 1.0e-30)
+    anchor = tl.maximum(tl.max(initial_scale, 0), MIN_PROBABILITY_SCALE)
     factor = 32.0 / anchor
     high_sum = tl.full((BH, 512), 0, tl.int32)
     low_sum = tl.full((BH, 512), 0, tl.int32)
@@ -264,7 +253,7 @@ def _fixed_decode(
         )
         dot = tl.dot(q, tl.trans(values)).to(tl.float32)
         ks = tl.load(KS + idx, valid, 0.0)
-        logit = tl.trans(dot) * qs[None, :] * ks[:, None] * (SCALE * 1.4426950408889634)
+        logit = tl.trans(dot) * qs[None, :] * ks[:, None] * (SCALE * LOG2_E)
         prob = tl.where(valid[:, None], tl.exp2(logit), 0.0)
         denominator += prob
         normalized = prob * (ks * factor)[:, None]
@@ -455,7 +444,7 @@ def _native_sparse_kernel(
         tl.program_id(0),
         tl.full((), K, tl.int32),
         tl.full((), T, tl.int32),
-        tl.full((), SCALE * 1.4426950408889634, tl.float32),
+        tl.full((), SCALE * LOG2_E, tl.float32),
     )
     if REPAIR:
         # One CTA owns the entire row, including all of its error bounds.
@@ -474,7 +463,7 @@ def _selected_scale_max(
     ids = tl.load(Ids + row * K + n, n < K, -1)
     valid = (ids >= 0) & (ids < T)
     ks = tl.load(KS + tl.where(valid, ids, 0), valid, 0.0)
-    peak = tl.maximum(tl.max(ks, 0), 1.0e-30)
+    peak = tl.maximum(tl.max(ks, 0), MIN_PROBABILITY_SCALE)
     if K == 640:
         # Rare large scales and typical scales both constrain the U8 step.
         count = tl.maximum(tl.sum(valid.to(tl.int32), 0), 1)
@@ -662,16 +651,19 @@ def flash_mla_sparse_fwd_w8a8(
     if q_nope.ndim != 4 or k_cache_lora.ndim not in (3, 4) or q_rope.ndim != 4:
         raise ValueError("Expected rank-4 queries and a paged single-head cache")
     batch, queries, heads, width = q_nope.shape
-    if queries not in (1, 2) or heads < 1 or width != 512:
+    if queries not in (1, 2) or heads < 1 or width != HEAD_DIM_NOPE:
         raise NotImplementedError(
             "PPU sparse MLA requires 1 or 2 queries and NoPE width 512"
         )
     rope = q_rope.shape[-1]
-    if rope not in (0, 64) or q_rope.shape[:-1] != q_nope.shape[:-1]:
+    if rope not in (0, HEAD_DIM_ROPE) or q_rope.shape[:-1] != q_nope.shape[:-1]:
         raise ValueError("Expected matching query rows and RoPE width 0 or 64")
     prefix = k_cache_lora.shape[:-1]
     pages = prefix[0]
-    if prefix not in ((pages, 64), (pages, 64, 1)) or k_cache_lora.shape[-1] != 512:
+    if (
+        prefix not in ((pages, PAGE_BLOCK_SIZE), (pages, PAGE_BLOCK_SIZE, 1))
+        or k_cache_lora.shape[-1] != HEAD_DIM_NOPE
+    ):
         raise ValueError("Expected a page64, single-head, 512-wide cache")
     if k_cache_rope.shape != (*prefix, rope) or k_scale.shape != (*prefix, 1):
         raise ValueError("Cache RoPE and scales must match the content rows")
@@ -730,9 +722,14 @@ def flash_mla_sparse_fwd_w8a8(
     full_heads = (
         heads == 64 and queries == 1 and attn_sink is None and topk_length is None
     )
+    device_index = (
+        q_nope.device.index
+        if q_nope.device.index is not None
+        else torch.cuda.current_device()
+    )
     if (
         full_heads
-        and 0 < pages * 64 < 2**31
+        and 0 < pages * PAGE_BLOCK_SIZE < 2**31
         and q_rope.dtype == torch.bfloat16
         and (
             (0 < batch <= 16 and topk == 8320)
@@ -746,8 +743,7 @@ def flash_mla_sparse_fwd_w8a8(
             t.data_ptr() % 16 == 0 for t in (q_nope, q_rope, k_cache_lora, k_cache_rope)
         )
         and all(t.data_ptr() % 4 == 0 for t in (q_scale, k_scale, indices))
-        and tle is not None
-        and torch.cuda.get_device_name(q_nope.device) == "PPU-ZW810E"
+        and has_ppu_sparse_fast_path_hw(device_index)
         and _sdk_clang() is not None
     ):
         with torch.cuda.device(q_nope.device):

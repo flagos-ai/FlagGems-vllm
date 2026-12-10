@@ -625,3 +625,16 @@ def test_flash_mla_int8_auto_splits(batch, varlen):
         replay, replay_lse = handle()
         gems_assert_close(replay, expected, torch.bfloat16, atol=INT8_OUTPUT_ATOL)
         gems_assert_close(replay_lse, expected_lse, torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not PPU_MLA_SUPPORTED, reason="backend has no matching INT8 MLA path"
+)
+def test_flash_mla_int8_tle_capability_guard(monkeypatch):
+    vendor = importlib.import_module(PPU_MLA_MODULE)
+    assert vendor.is_ppu_tle_supported(vendor.PPU_W8A8_DENSE_TLE_PRIMITIVES)
+    tensors = make_dense_int8_inputs(1, 16, 64)
+    monkeypatch.setattr(vendor, "is_ppu_tle_supported", lambda _primitives: False)
+    with pytest.raises(RuntimeError, match="#1502, #1782, #1783"):
+        vendor.prepare_flash_mla_with_kvcache_w8a8(*tensors)
