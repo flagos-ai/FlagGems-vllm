@@ -138,6 +138,8 @@ __all__ = [
     "quantize_gdn_state_int8",
     "qwen4_hc_inject_combine",
     "run_kda_projection_overlap",
+    "silu_and_mul_quant",
+    "silu_and_mul_quant_out",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "w8a8_block_int8_bmm",
@@ -179,6 +181,10 @@ from flaggems_vllm.runtime.backend._thead.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._thead.ops.moe_sum import moe_sum  # noqa: E402
 from flaggems_vllm.runtime.backend._thead.ops.qsa_attention import (  # noqa: E402
     qsa_sparse_paged_attention,
+)
+from flaggems_vllm.runtime.backend._thead.ops.silu_and_mul_quant import (  # noqa: E402
+    silu_and_mul_quant,
+    silu_and_mul_quant_out,
 )
 
 __all__ += [

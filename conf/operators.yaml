@@ -3166,6 +3166,31 @@ ops:
   - Activation
   stages:
   - stable: '2.0'
+- id: silu_and_mul_quant
+  description: A fused operator that applies SiLU-and-multiply and quantizes the result to FP8 in one pass, or to INT8 on back ends without FP8 storage support (e.g. Ascend 910B), where the same per-tensor scaled value is stored with the vLLM-Ascend encoding (rounded onto the fp16 grid, truncated toward zero, saturated to [-128, 127]) or, on builds without a saturating cast, the exact round-half-to-even one.
+  for:
+  - silu_and_mul_quant
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - beta: '5.3'
+- id: silu_and_mul_quant_out
+  description: A variant of `silu_and_mul_quant` with an extra `out` argument; the output dtype picks FP8 storage, or INT8 where the back end has no FP8 storage support.
+  for:
+  - silu_and_mul_quant.out
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - beta: '5.3'
+
 - id: silu_and_mul_with_clamp
   description: A custom operator in vLLM as activation function for SwiGLU.
   for:
