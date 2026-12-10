@@ -105,9 +105,9 @@ def _prepare_hc_combine_norm(
 
 
 def _prune_hc_combine_norm_configs(configs, named_args, **kwargs):
-    """Keep native reduction order and MACA packed-multiply semantics."""
+    """Preserve backend reduction order and compatible store layouts."""
     args = {**named_args, **kwargs}
-    native_layout = runtime.device.vendor_name == "metax" or (
+    native_layout = runtime.device.vendor_name in ("metax", "ascend") or (
         args["EPS"] < 0 and runtime.device.vendor_name in ("hygon", "mthreads", "thead")
     )
     if named_args["O"].dtype.is_floating_point and not native_layout:
@@ -254,6 +254,7 @@ def _hc_combine_norm_kernel(
     EPS: tl.constexpr,
     NATIVE_VEC: tl.constexpr,
     USE_SPLIT: tl.constexpr,
+    SINGLE_ROW: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     H: tl.constexpr = SPEC[1]
@@ -267,7 +268,8 @@ def _hc_combine_norm_kernel(
         TILE_H: tl.constexpr = 512
         TILES: tl.constexpr = triton.next_power_of_2(triton.cdiv(H, 512))
     elif O.dtype.element_ty.is_floating():
-        TILE_H: tl.constexpr = BLOCK_H
+        # CANN can overwrite adjacent groups with fully masked 2-D store rows.
+        TILE_H: tl.constexpr = triton.next_power_of_2(H) if SINGLE_ROW else BLOCK_H
         TILES: tl.constexpr = triton.next_power_of_2(triton.cdiv(H, TILE_H))
     else:
         tl.static_assert(
@@ -355,6 +357,7 @@ def hc_combine_norm(
             EPS=eps,
             NATIVE_VEC=native_vector,
             USE_SPLIT=runtime.device.vendor_name == "thead",
+            SINGLE_ROW=runtime.device.vendor_name == "ascend",
         )
     return output, normalized
 

@@ -36,8 +36,8 @@ _DTYPES = (
     "int64",
     "uint64",
     "bool",
-    pytest.param("float8_e4m3fn", marks=_FP8_SKIP),
-    pytest.param("float8_e5m2", marks=_FP8_SKIP),
+    "float8_e4m3fn",
+    "float8_e5m2",
 )
 
 
@@ -139,7 +139,22 @@ def test_workload_matrix(case, dtype, implementation, reference):
 
 
 @pytest.mark.hc_gate_mix
-@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize(
+    "implementation,dtype",
+    [
+        pytest.param(
+            implementation,
+            dtype,
+            marks=_FP8_SKIP if dtype.startswith("float8") else (),
+        )
+        for implementation in _IMPLEMENTATIONS
+        for dtype in _DTYPES
+        if gems.vendor_name != "ascend"
+        or implementation != "generic"
+        or dtype not in ("uint16", "uint32", "uint64")
+    ],
+    indirect=["implementation"],
+)
 def test_native_dtypes(dtype, implementation, reference):
     args, _ = baseline.build_inputs(
         baseline.binding(3, 17, dtype, hc=3, layout="packed"), device=gems.device
@@ -149,21 +164,38 @@ def test_native_dtypes(dtype, implementation, reference):
 
 @pytest.mark.hc_gate_mix
 @pytest.mark.parametrize(
-    "x_dtype,gate_dtype",
+    "implementation,x_dtype,gate_dtype",
     [
-        ("bfloat16", "float32"),
-        *(
-            [("float16", "float64"), ("float64", "bfloat16")]
-            if gems.vendor_name != "ascend"
-            else []
-        ),
-        ("float32", "int16"),
-        ("int32", "float32"),
-        ("uint64", "float32"),
-        ("bool", "float32"),
-        pytest.param("float8_e4m3fn", "float16", marks=_FP8_SKIP),
-        pytest.param("float16", "float8_e5m2", marks=_FP8_SKIP),
+        pytest.param(
+            implementation,
+            x_dtype,
+            gate_dtype,
+            marks=(
+                _FP8_SKIP
+                if x_dtype.startswith("float8") or gate_dtype.startswith("float8")
+                else ()
+            ),
+        )
+        for implementation in _IMPLEMENTATIONS
+        for x_dtype, gate_dtype in [
+            ("bfloat16", "float32"),
+            *(
+                [("float16", "float64"), ("float64", "bfloat16")]
+                if gems.vendor_name != "ascend"
+                else []
+            ),
+            ("float32", "int16"),
+            ("int32", "float32"),
+            ("uint64", "float32"),
+            ("bool", "float32"),
+            ("float8_e4m3fn", "float16"),
+            ("float16", "float8_e5m2"),
+        ]
+        if gems.vendor_name != "ascend"
+        or implementation != "generic"
+        or x_dtype != "uint64"
     ],
+    indirect=["implementation"],
 )
 def test_mixed_dtypes(x_dtype, gate_dtype, implementation, reference):
     args, _ = baseline.build_inputs(

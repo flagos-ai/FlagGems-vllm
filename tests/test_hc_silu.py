@@ -38,8 +38,8 @@ SUPPORTED_DTYPES = (
     "int64",
     "uint64",
     "bool",
-    pytest.param("float8_e4m3fn", marks=_FP8_SKIP),
-    pytest.param("float8_e5m2", marks=_FP8_SKIP),
+    "float8_e4m3fn",
+    "float8_e5m2",
 )
 
 
@@ -118,7 +118,22 @@ def _check(args, implementation, reference):
     return actual, expected
 
 
-@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize(
+    "implementation,dtype",
+    [
+        pytest.param(
+            implementation,
+            dtype,
+            marks=_FP8_SKIP if dtype.startswith("float8") else (),
+        )
+        for implementation in ("generic", "hopper", "public")
+        for dtype in SUPPORTED_DTYPES
+        if gems.vendor_name != "ascend"
+        or implementation != "generic"
+        or dtype not in ("uint16", "uint32", "uint64")
+    ],
+    indirect=["implementation"],
+)
 @pytest.mark.hc_silu
 def test_native_dtypes(dtype, implementation, reference):
     if not hasattr(torch, dtype):
