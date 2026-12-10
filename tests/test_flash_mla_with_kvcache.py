@@ -14,7 +14,7 @@
 
 """
 Tests for flash_mla_with_kvcache Triton implementation.
-Uses the CUDA FlashMLA implementation from vLLM as ground truth.
+Uses native FlashMLA references on NVIDIA and Hygon.
 """
 
 import math
@@ -22,26 +22,11 @@ import math
 import pytest
 import torch
 
-from . import conftest as cfg
-
-# CUDA reference
-try:
-    from vllm.plugins import load_general_plugins
-
-    # Bind the platform's native provider before importing the vLLM wrapper.
-    load_general_plugins()
-    from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
-    from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
-    from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
-
-    VLLM_AVAILABLE, FLASHMLA_UNAVAILABLE_REASON = is_flashmla_sparse_supported()
-except ImportError:
-    VLLM_AVAILABLE = False
-    FLASHMLA_UNAVAILABLE_REASON = "vLLM FlashMLA reference interface is not installed"
-
 # Triton implementation under test
 import flaggems_vllm
 from benchmark.test_flash_mla_with_kvcache import (
+    CUDA_FLASHMLA,
+    FLASHMLA_UNAVAILABLE_REASON,
     bw1101_model1_params,
     make_bw1101_model1_input,
 )
@@ -51,6 +36,8 @@ from flaggems_vllm.ops.flash_mla_with_kvcache import (
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
 )
+
+from . import conftest as cfg
 
 # The operator as registered, so a backend that replaces it is what is tested.
 triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
@@ -179,8 +166,8 @@ def check_close(triton_out, cuda_out, name, cos_threshold=0.99):
 
 
 def _run_cuda(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    cuda_meta, _ = cuda_get_mla_metadata()
-    return cuda_flash_mla(
+    cuda_meta, _ = CUDA_FLASHMLA.get_mla_metadata()
+    return CUDA_FLASHMLA.flash_mla_with_kvcache(
         q, k_cache, block_table, cache_seqlens, head_dim_v, cuda_meta, **kwargs
     )
 
@@ -197,7 +184,7 @@ pytestmark = [
     pytest.mark.skipif(not CUDA_AVAILABLE, reason="a CUDA or ROCm device is required"),
 ]
 requires_vllm = pytest.mark.skipif(
-    not VLLM_AVAILABLE, reason=FLASHMLA_UNAVAILABLE_REASON
+    CUDA_FLASHMLA is None, reason=FLASHMLA_UNAVAILABLE_REASON
 )
 
 

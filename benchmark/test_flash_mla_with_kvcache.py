@@ -21,32 +21,34 @@ import pytest
 import torch
 
 import flaggems_vllm
-
-from . import base
-from .consts import BenchLevel
-
-try:
-    from vllm.plugins import load_general_plugins
-
-    # Bind the platform's native provider before importing the vLLM wrapper.
-    load_general_plugins()
-    from vllm.v1.attention.ops.flashmla import flash_mla_with_kvcache as cuda_flash_mla
-    from vllm.v1.attention.ops.flashmla import get_mla_metadata as cuda_get_mla_metadata
-    from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
-
-    HAS_CUDA_FLASHMLA, FLASHMLA_UNAVAILABLE_REASON = is_flashmla_sparse_supported()
-except ImportError:
-    HAS_CUDA_FLASHMLA = False
-    FLASHMLA_UNAVAILABLE_REASON = "vLLM FlashMLA reference interface is not installed"
-
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
 )
+
+from . import base
+from .consts import BenchLevel
 
 # Match the functional tests and the public backend dispatch.
 triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
 
 FP8_MAX = 448.0
+
+
+def _get_cuda_flashmla_reference():
+    if flaggems_vllm.vendor_name != "nvidia":
+        return None, "Requires the NVIDIA CUDA FlashMLA reference"
+    try:
+        from vllm.v1.attention.ops import flashmla
+        from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
+    except ImportError:
+        return None, "vLLM FlashMLA reference interface is not installed"
+    supported, reason = is_flashmla_sparse_supported()
+    if not supported:
+        return None, reason
+    return flashmla, None
+
+
+CUDA_FLASHMLA, FLASHMLA_UNAVAILABLE_REASON = _get_cuda_flashmla_reference()
 
 
 @dataclasses.dataclass
@@ -177,8 +179,8 @@ def generate_model1_fp8_kv_cache(
 
 
 def _cuda_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    meta, _ = cuda_get_mla_metadata()
-    return cuda_flash_mla(
+    meta, _ = CUDA_FLASHMLA.get_mla_metadata()
+    return CUDA_FLASHMLA.flash_mla_with_kvcache(
         q, k_cache, block_table, cache_seqlens, head_dim_v, meta, **kwargs
     )
 
@@ -454,7 +456,7 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
 
 
 @pytest.mark.flash_mla_with_kvcache
-@pytest.mark.skipif(not HAS_CUDA_FLASHMLA, reason=FLASHMLA_UNAVAILABLE_REASON)
+@pytest.mark.skipif(CUDA_FLASHMLA is None, reason=FLASHMLA_UNAVAILABLE_REASON)
 def test_flash_mla_with_kvcache():
     bench = FlashMLAWithKVCacheBenchmark()
     bench.run()
