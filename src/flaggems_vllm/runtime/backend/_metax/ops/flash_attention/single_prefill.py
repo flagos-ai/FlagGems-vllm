@@ -531,7 +531,7 @@ def can_use_tp2_single_prefill(params, num_splits):
         and (not params.is_dropout)
         and (not params.is_alibi)
         and (not params.is_softcap)
-        and (params.q_ptr.dtype == torch.bfloat16)
+        and (params.q_ptr.dtype in (torch.bfloat16, torch.float16))
         and all(
             (
                 x.stride(-1) == 1

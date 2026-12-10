@@ -799,8 +799,8 @@ def launch_d256_tn_splitkv(
         and params.h_hk_ratio == 1
         and num_heads == 1
     )
-    if params.q_ptr.dtype != torch.bfloat16:
-        raise ValueError("Async-TN Split-KV requires BF16 Q/K/V")
+    if params.q_ptr.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("Async-TN Split-KV requires BF16 or FP16 Q/K/V")
     page16_short_q = (
         params.block_size == 16
         and not packed_decode
@@ -1236,8 +1236,8 @@ def launch_d256_tn_compact_splitkv(
         and (params.h_hk_ratio == 1)
         and (num_heads == 1)
     )
-    if params.q_ptr.dtype != torch.bfloat16:
-        raise ValueError("Async-TN Split-KV requires BF16 Q/K/V")
+    if params.q_ptr.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError("Async-TN Split-KV requires BF16 or FP16 Q/K/V")
     page16_short_q = (
         params.block_size == 16
         and (not packed_decode)

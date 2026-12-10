@@ -101,7 +101,7 @@ def launch_metax_attention(
         )
         use_d256_tn_splitkv = (
             is_paged
-            and params.q_ptr.dtype == torch.bfloat16
+            and params.q_ptr.dtype in (torch.bfloat16, torch.float16)
             and (head_size == 256)
             and (
                 params.block_size == 32
@@ -302,6 +302,7 @@ def launch_attention(
     )
     plan = MetaXAttentionScheduler.build(
         is_bfloat16=params.q_ptr.dtype is torch.bfloat16,
+        is_float16=params.q_ptr.dtype is torch.float16,
         is_paged=params.is_paged,
         block_size=params.block_size,
         is_cu_seqlens_q=params.is_cu_seqlens_q,
