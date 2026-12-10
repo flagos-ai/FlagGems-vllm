@@ -366,6 +366,7 @@ chunk_kda = _tree.chunk_kda
 # backend has no fused-gate kernel of its own, so the entry reuses the tree
 # implementation instead of copying it; the real per-backend gains stay on the
 # ``chunk_kda_fwd``/``chunk_kda_fwd_with_cumulative_g`` entries above.
+# The public chunk_kda_with_fused_gate uses the separate ops.FLA implementation.
 chunk_kda_with_fused_gate_fwd = _tree.chunk_kda_with_fused_gate_fwd
 
 # Both gate entries are a single elementwise launch with no chunking, layout or

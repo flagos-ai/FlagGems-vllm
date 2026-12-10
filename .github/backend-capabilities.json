@@ -100,6 +100,7 @@
     },
     "thead": {
       "tests_allow": [
+        "tests/test_FLA/test_chunk_kda_with_fused_gate.py",
         "tests/test_fused_indexer_weight_scale.py",
         "tests/test_megapreattention.py",
         "tests/test_fused_qk_rmsnorm_rope_gate.py",

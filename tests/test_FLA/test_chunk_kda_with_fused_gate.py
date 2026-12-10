@@ -153,6 +153,7 @@ def test_chunk_kda_with_fused_gate_reference(case, dtype, flags):
         for x in (*args[:2], *args[3:], kw["initial_state"])
     ]
     original_v = args[2]
+    # On PPU the first FP16 all-flags case also exercises the recompute launcher.
     actual = get_op()(*args, **kw)
     check(actual[0], expected[0], dtype)
     assert actual[0].data_ptr() == original_v.data_ptr()
