@@ -19,6 +19,7 @@ import flaggems_vllm
 
 from .compressor_cases import (
     ALL_CASES,
+    ascendc_norm_rope_dtype,
     clone_inputs,
     compressor_torch,
     make_inputs,
@@ -111,7 +112,12 @@ def test_compressor_matches_ascendc(case_name):
     if not vllm_ascend_utils.enable_custom_op():
         pytest.skip("vllm-ascend custom operators are unavailable")
 
-    inputs = make_inputs(case_name, device=flaggems_vllm.device, seed=42)
+    inputs = make_inputs(
+        case_name,
+        device=flaggems_vllm.device,
+        seed=42,
+        norm_rope_dtype=ascendc_norm_rope_dtype(),
+    )
     official_inputs = clone_inputs(inputs)
     tensor_inputs, config = split_operator_inputs(clone_inputs(inputs))
 
