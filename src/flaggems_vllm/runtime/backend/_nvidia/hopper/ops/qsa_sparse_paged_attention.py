@@ -17,10 +17,23 @@ def _kernel():
     return run
 
 
+@lru_cache(maxsize=1)
+def _fp8_kernel():
+    try:
+        from ._qsa_fp8 import run
+    except ImportError as error:
+        if not (error.name or "").startswith("triton.experimental"):
+            raise
+        return None
+    return run
+
+
 def _compatible(q, k, v, indices, table, request, gate, out):
     if q.ndim != 3 or k.ndim != 4 or v.shape != k.shape or not all(k.shape):
         return False
     n, heads, dim = q.shape
+    fp8 = k.dtype == torch.float8_e4m3fn
+    gate_dtypes = (torch.bfloat16, torch.float32) if fp8 else (torch.bfloat16,)
     inputs = (q, k, v, indices, table, request, gate)
     if (
         not n
@@ -32,7 +45,11 @@ def _compatible(q, k, v, indices, table, request, gate, out):
         or q.device.type != "cuda"
         or torch.cuda.get_device_capability(q.device) != (9, 0)
         or any(t.device != q.device for t in inputs)
-        or any(t.dtype != torch.bfloat16 for t in (q, k, v, gate))
+        or q.dtype != torch.bfloat16
+        or k.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+        or v.dtype != k.dtype
+        or gate.dtype not in gate_dtypes
+        or (fp8 and heads != 8 * k.shape[2])
         or indices.ndim != 2
         or indices.shape[0] != n
         or indices.shape[1] < 2
@@ -45,7 +62,10 @@ def _compatible(q, k, v, indices, table, request, gate, out):
         or not gate.is_contiguous()
     ):
         return False
-    if any(t.data_ptr() % 16 or any(s % 8 for s in t.stride()[:3]) for t in (k, v)):
+    alignment = 16 if fp8 else 8
+    if any(
+        t.data_ptr() % 16 or any(s % alignment for s in t.stride()[:3]) for t in (k, v)
+    ):
         return False
     return out is None or (
         out.shape == q.shape
@@ -87,39 +107,60 @@ def qsa_sparse_paged_attention(
         output_gate,
         out,
     ):
-        kernel = _kernel()
+        fp8 = k_cache.dtype == torch.float8_e4m3fn
+        kernel = _fp8_kernel() if fp8 else _kernel()
         if kernel is not None:
-            rows, heads, _ = q.shape
+            rows, heads, dim = q.shape
             kv_heads = k_cache.size(2)
             policy = get_heuristic_config("qsa_sparse_paged_attention") or {}
             settings = dict(
                 num_rows=rows,
                 num_kv_heads=kv_heads,
                 use_prefill_config=use_prefill_config,
-                is_fp8=False,
+                is_fp8=fp8,
             )
             splits = policy["NUM_SPLITS"](settings) if "NUM_SPLITS" in policy else 1
             splits = min(splits, triton.cdiv(logical_indices.size(1) - 1, 64))
-            settings.update(num_splits=splits, group_size=heads // kv_heads)
-            tile = (
-                policy["LAUNCH_CONFIG"](settings)[0]
-                if "LAUNCH_CONFIG" in policy
-                else 64
-            )
-            if splits == 1 or tile in (32, 64, 128):
-                result = torch.empty_like(q) if out is None else out
-                return kernel(
-                    q,
-                    k_cache,
-                    v_cache,
-                    logical_indices,
-                    block_table,
-                    token_to_req,
-                    output_gate.view_as(q),
-                    result,
-                    splits,
-                    tile,
+            if fp8:
+                if isinstance(k_scale, (float, int)) and isinstance(
+                    v_scale, (float, int)
+                ):
+                    result = torch.empty_like(q) if out is None else out
+                    return kernel(
+                        q,
+                        k_cache,
+                        v_cache,
+                        logical_indices,
+                        block_table,
+                        token_to_req,
+                        output_gate.view_as(q),
+                        result,
+                        splits,
+                        use_prefill_config,
+                        float(k_scale) * dim**-0.5,
+                        float(v_scale),
+                    )
+            else:
+                settings.update(num_splits=splits, group_size=heads // kv_heads)
+                tile = (
+                    policy["LAUNCH_CONFIG"](settings)[0]
+                    if "LAUNCH_CONFIG" in policy
+                    else 64
                 )
+                if splits == 1 or tile in (32, 64, 128):
+                    result = torch.empty_like(q) if out is None else out
+                    return kernel(
+                        q,
+                        k_cache,
+                        v_cache,
+                        logical_indices,
+                        block_table,
+                        token_to_req,
+                        output_gate.view_as(q),
+                        result,
+                        splits,
+                        tile,
+                    )
     return generic(
         q,
         k_cache,
