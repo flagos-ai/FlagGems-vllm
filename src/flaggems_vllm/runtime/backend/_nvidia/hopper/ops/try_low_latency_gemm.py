@@ -609,8 +609,16 @@ _FUSED_SHAPES = {(1536, 7168), (2112, 7168)}
 _COUNTERS = {}
 
 
-def _tile_counter(num_n, device):
-    key = (str(device), num_n)
+def _tile_counter(num_n, device, stream):
+    """Zeroed arrival counters for one output tile set on one stream.
+
+    The counter is per ``(device, stream, num_n)``: kernels on different streams
+    can overlap, and sharing a counter between them would let one launch consume
+    another launch's arrivals. Kernels on the same stream are ordered by the
+    stream, so a single buffer is safe there. The fused kernel resets each
+    counter to 0 before returning, so no memset is needed per call.
+    """
+    key = (str(device), int(stream), num_n)
     buf = _COUNTERS.get(key)
     if buf is None:
         buf = torch.zeros(num_n, dtype=torch.int32, device=device)
@@ -642,7 +650,9 @@ def _llg_fused_splitk_kernel(
     baseline on the M=16 projections. Each tile counts arrivals; the CTA that
     sees the last arrival loads the SPLIT_K partials in order, adds the
     residual and writes the bf16 tile, then resets its counter so the next call
-    sees a clean tile.
+    sees a clean tile. ``counter_ptr`` belongs to one stream (see
+    ``_tile_counter``), so overlapping launches on other streams cannot consume
+    this launch's arrivals.
     """
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
@@ -717,7 +727,7 @@ def _run_fused(x, weight, residual, config):
     residual_ptr = residual if residual is not None else out
     has_residual = residual is not None
     partial = torch.empty((split_k, M, N), dtype=torch.float32, device=x.device)
-    counter = _tile_counter(num_n, x.device)
+    counter = _tile_counter(num_n, x.device, torch.cuda.current_stream(x.device).cuda_stream)
     key = (
         "fused",
         M,

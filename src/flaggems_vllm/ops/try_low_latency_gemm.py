@@ -69,7 +69,10 @@ PROJECTIONS = {
     (20480, 7168): frozenset(range(1, 4)),
 }
 
-# Shapes with a residual variant in the vLLM SM90 table and their token counts.
+# Shapes with a residual variant in vLLM's SM100/SM103 tables and their token
+# counts. The SM90 table has no ``residual_configs`` entry, so on H100 vLLM
+# returns ``None`` for every residual call; serving these here is an extension,
+# not a mirror of the SM90 fallback behavior.
 RESIDUAL_PROJECTIONS = {
     (7168, 3584): frozenset(range(1, 5)),
 }
