@@ -2137,6 +2137,23 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: lightning_attention
+  description: >-
+    MiniMax causal linear attention with per-head decay. Prefill returns the
+    output and FP32 history snapshots in 256-token blocks. Single-token decode
+    updates the indexed KV state in place. The MThreads kernels accept FP32 and
+    BF16 activations and preserve the KV state's storage dtype.
+  for:
+  - vllm.model_executor.layers.lightning_attn.lightning_attention
+  - vllm.model_executor.layers.lightning_attn.linear_decode_forward_triton
+  labels:
+  - fused
+  - vLLM
+  - NoCPU
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: lightning_indexer
   description: 'TLE implementation of the Ascend paged-attention Lightning Indexer:
 
