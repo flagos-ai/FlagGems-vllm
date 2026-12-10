@@ -770,7 +770,7 @@ def _refresh_fp16_dot_precision() -> None:
     if _FP16_DOT_PRECISION_REFRESHED:
         return
     try:
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and _is_nvidia_device():
             major, _ = torch.cuda.get_device_capability(torch.cuda.current_device())
             if major >= 8:
                 _FP16_DOT_PRECISION = tl.constexpr("tf32")
