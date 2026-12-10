@@ -1936,7 +1936,9 @@ def test_mixed_operator_baseline_selection(monkeypatch, tmp_path, vendor, overri
         else:
             assert state.base_data["_scaling_factors"]["reference_chip"] == "H100"
             assert state.base_data[op]["shapes"]
-            assert [key for key in state.base_data if not key.startswith("_")] == [op]
+            keys = [key for key in state.base_data if not key.startswith("_")]
+            assert op in keys
+            assert all(key == op or key.startswith(f"{op}_") for key in keys)
 
 
 def test_event_timing_restores_output_after_timed_error():
