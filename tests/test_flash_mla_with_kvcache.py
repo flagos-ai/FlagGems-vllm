@@ -743,14 +743,48 @@ if __name__ == "__main__":
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
 )
-def test_bw1101_model1_requires_hcu_tle_layouts(monkeypatch):
+def test_bw1101_model1_runs_with_stock_tle(monkeypatch):
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
     args = _bw1101_prefill_case(8)
     import triton.experimental.tle.language as tle
 
     monkeypatch.delattr(tle.gpu, "HcuMmaEncoding", raising=False)
     meta = triton_get_mla_metadata()[0]
-    with pytest.raises(NotImplementedError, match="HCU TLE MMA layouts"):
+    native_meta = native.get_mla_metadata()[0]
+    actual = triton_flash_mla(**args, tile_scheduler_metadata=meta)
+    expected = native.flash_mla_with_kvcache(
+        **args, tile_scheduler_metadata=native_meta
+    )
+    assert meta._bw1101_pipeline == "native_flow"
+    _bw1101_prefill_compare(actual, expected)
+
+
+@pytest.mark.flash_mla_with_kvcache
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
+)
+@pytest.mark.parametrize("batch", [8, 33], ids=["tle-decode", "triton-prefill"])
+def test_bw1101_model1_tle_capability_check(batch, monkeypatch):
+    from triton.experimental import tle as tle_api
+
+    args = _bw1101_prefill_case(batch)
+    meta = triton_get_mla_metadata()[0]
+    checks = []
+
+    def unsupported(primitives):
+        checks.append(primitives)
+        return False
+
+    monkeypatch.setattr(tle_api, "is_tle_supported", unsupported)
+    if batch == 8:
+        with pytest.raises(NotImplementedError, match="requires FlagTree TLE support"):
+            triton_flash_mla(**args, tile_scheduler_metadata=meta)
+        assert checks == [("gpu.set_layout", "gpu.alloc", "gpu.local_ptr")]
+        assert meta.tile_scheduler_metadata is None
+    else:
         triton_flash_mla(**args, tile_scheduler_metadata=meta)
+        assert not checks
+        assert meta._bw1101_config[0] == 64
 
 
 def _bw1101_prefill_case(batch, empty=False):
@@ -801,7 +835,75 @@ def _bw1101_prefill_compare(outputs, expected):
     flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
 )
 @pytest.mark.parametrize(
-    "batch", [33, 256, 257] if cfg.QUICK_MODE else [33, 35, 41, 52, 133, 179, 256, 257]
+    "batch, main_topk, has_extra",
+    [
+        pytest.param(16, 128, False, id="tle-main-only"),
+        pytest.param(8, 128, True, id="tle-main-extra"),
+        pytest.param(33, 128, True, id="triton-prefill"),
+        pytest.param(8, 64, True, id="triton-legacy"),
+    ],
+)
+def test_bw1101_model1_masks_out_of_range_kv_indices(batch, main_topk, has_extra):
+    args = _bw1101_prefill_case(batch)
+    args["q"].zero_()
+    args["indices"] = args["indices"][..., :main_topk].contiguous()
+    args["topk_length"].fill_(main_topk)
+    cache_indices = [("k_cache", "indices")]
+    if has_extra:
+        cache_indices.append(("extra_k_cache", "extra_indices_in_kvcache"))
+    else:
+        del (
+            args["extra_k_cache"],
+            args["extra_indices_in_kvcache"],
+            args["extra_topk_length"],
+        )
+
+    out_of_range = {}
+    for cache_key, index_key in cache_indices:
+        # Poison hidden pages without making an erroneous read hit unowned memory.
+        # Main and extra have different logical capacities (256 and 128).
+        backing = args[cache_key]
+        backing[1:].fill_(0x7F)  # E4M3 NaN
+        cache = args[cache_key] = backing[:1]
+        capacity = cache.shape[0] * cache.shape[1]
+        ids = args[index_key]
+        ids.fill_(-1)
+        for start in (0, ids.shape[-1] - 3):
+            ids[..., start] = capacity - 1
+            ids[..., start + 1] = capacity
+            ids[..., start + 2] = capacity + 1
+        ids[0].fill_(capacity)
+        out_of_range[index_key] = ids
+        args[index_key] = ids.masked_fill(ids >= capacity, -1)
+
+    (meta, _) = triton_get_mla_metadata()
+    expected = triton_flash_mla(**args, tile_scheduler_metadata=meta)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = triton_flash_mla(**args, tile_scheduler_metadata=meta)
+    for name, ids in out_of_range.items():
+        args[name].copy_(ids)
+    graph.replay()
+
+    _bw1101_prefill_compare(actual, expected)
+    assert torch.count_nonzero(actual[0][0]).item() == 0
+    assert torch.isposinf(actual[1][0]).all().item()
+    torch.testing.assert_close(
+        actual[1][1:],
+        torch.full_like(actual[1][1:], math.log(2 * len(cache_indices))),
+        rtol=5e-4,
+        atol=5e-4,
+    )
+    graph.reset()
+
+
+@pytest.mark.flash_mla_with_kvcache
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
+)
+@pytest.mark.parametrize(
+    "batch",
+    [32, 33, 257] if cfg.QUICK_MODE else [32, 33, 35, 41, 52, 133, 179, 256, 257],
 )
 def test_bw1101_model1_prefill_row_boundaries_match_native(batch):
     native = pytest.importorskip("flash_mla.flash_mla_interface")
@@ -822,12 +924,7 @@ def test_bw1101_model1_prefill_row_boundaries_match_native(batch):
     actual = flaggems_vllm.flash_mla_with_kvcache(**args, tile_scheduler_metadata=cm)
     expected = native.flash_mla_with_kvcache(**args, tile_scheduler_metadata=nm)
     _bw1101_prefill_compare(actual, expected)
-    assert cm._bw1101_config[0] == (
-        16
-        if batch
-        <= 4 * torch.cuda.get_device_properties(args["q"].device).multi_processor_count
-        else 64
-    )
+    assert cm._bw1101_config[0] == (16 if batch <= 32 else 64)
 
 
 @pytest.mark.flash_mla_with_kvcache
