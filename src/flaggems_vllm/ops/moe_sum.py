@@ -16,7 +16,6 @@ import logging
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
 
 logger = logging.getLogger(__name__)
@@ -196,7 +195,7 @@ def _moe_sum_general_kernel(
         + token_idx * input_stride_token
         + hidden_offsets * input_stride_hidden
     )
-    for expert_idx in tle.range(topk, loop_vectorize_factor=4):
+    for expert_idx in range(topk):
         mask = hidden_mask
         if MASKED:
             route = tl.load(
