@@ -464,22 +464,22 @@ jobs:
             while IFS= read -r pkg; do
               [ -n "$pkg" ] && missing_deps+=("$pkg")
             done < <(python3 - <<'PY'
-import importlib.util
+          import importlib.util
 
-checks = [
-    ("packaging", "packaging"),
-    ("pybind11", "pybind11"),
-    ("yaml", "PyYAML>=6.0"),
-    ("sqlalchemy", "sqlalchemy"),
-    ("pytest", "pytest>=7.1.0"),
-    ("scipy", "scipy>=1.14,<1.18.0"),
-    ("einops", "einops>=0.6"),
-    ("distro", "distro>=1.9.0"),
-]
-for mod, spec in checks:
-    if importlib.util.find_spec(mod) is None:
-        print(spec)
-PY
+          checks = [
+              ("packaging", "packaging"),
+              ("pybind11", "pybind11"),
+              ("yaml", "PyYAML>=6.0"),
+              ("sqlalchemy", "sqlalchemy"),
+              ("pytest", "pytest>=7.1.0"),
+              ("scipy", "scipy>=1.14,<1.18.0"),
+              ("einops", "einops>=0.6"),
+              ("distro", "distro>=1.9.0"),
+          ]
+          for mod, spec in checks:
+              if importlib.util.find_spec(mod) is None:
+                  print(spec)
+          PY
             )
             if [ "${#missing_deps[@]}" -gt 0 ]; then
               python3 -m pip install "${pip_flags[@]}" "${missing_deps[@]}"
