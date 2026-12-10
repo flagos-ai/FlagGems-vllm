@@ -2815,7 +2815,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - beta: '0.3'
+  - beta: '0.4.0'
 - id: qsa_prepare
   description: 'Horizontally-fused Qwen4Exp QSA prepare: Gemma RMSNorm and MRoPE for
     the
