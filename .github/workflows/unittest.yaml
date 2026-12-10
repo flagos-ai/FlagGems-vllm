@@ -426,7 +426,10 @@ jobs:
 
       - name: Fix git safe directory
         shell: bash --login -e -o pipefail {0}
-        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+        run: |
+          if command -v git >/dev/null 2>&1; then
+            git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          fi
 
       - name: install FlagGems-vllm into the vendor image
         shell: bash --login -e -o pipefail {0}

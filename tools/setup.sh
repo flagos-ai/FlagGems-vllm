@@ -1201,15 +1201,37 @@ main() {
       printf "flag_gems %s is older than the required %s; upgrading\n" \
         "${fg_state#*|}" "${FLAG_GEMS_VERSION}"
     fi
-    printf "Installing FlagGems%s ..." \
-      "${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}"
-    # --no-deps keeps flag-gems' strict transitive pins (numpy, packaging,
-    # sqlalchemy) from replacing the vendor stack. The runtime dependencies we
-    # actually need are installed explicitly below.
-    install_packages --index-mode=flag-gems --no-deps \
-      "flag-gems${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}" \
-      --constraint "${CONSTRAINTS_FILE}"
-    ok
+    if [ "${NO_VENV}" = "1" ] && [ "${DRY_RUN}" != "1" ] \
+        && ! "${PYTHON_BIN}" - "${FLAG_GEMS_INDEX}" "${FLAG_GEMS_FALLBACK_INDEX}" <<'PY' >/dev/null 2>&1
+import sys, urllib.request
+
+for url in sys.argv[1:]:
+    if not url:
+        continue
+    try:
+        urllib.request.urlopen(url, timeout=3).close()
+        sys.exit(0)
+    except Exception:
+        pass
+sys.exit(1)
+PY
+    then
+      warn "${FLAG_GEMS_INDEX} is unreachable; installing flag-gems from mirror (${MIRROR})"
+      install_packages --index-mode=mirror --no-deps \
+        "flag-gems" \
+        --constraint "${CONSTRAINTS_FILE}"
+      ok
+    else
+      printf "Installing FlagGems%s ..." \
+        "${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}"
+      # --no-deps keeps flag-gems' strict transitive pins (numpy, packaging,
+      # sqlalchemy) from replacing the vendor stack. The runtime dependencies we
+      # actually need are installed explicitly below.
+      install_packages --index-mode=flag-gems --no-deps \
+        "flag-gems${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}" \
+        --constraint "${CONSTRAINTS_FILE}"
+      ok
+    fi
   fi
 
   if [ "${#PROJECT_RUNTIME_DEPS[@]}" -gt 0 ]; then
