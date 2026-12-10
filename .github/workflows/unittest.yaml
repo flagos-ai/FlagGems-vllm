@@ -170,6 +170,7 @@ jobs:
       # If the wait fails, the run continues with whatever labels are present.
       - id: wait-for-triage
         name: wait for triage
+        timeout-minutes: 2
         if: github.event_name == 'pull_request'
         uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
         with:
