@@ -14,12 +14,15 @@
 
 """Persistent ping-pong kernel for the Hopper FA3 long-sequence family."""
 
+from collections import OrderedDict
+
 import torch
 import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flaggems_vllm import runtime
+from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.common import (
     _apply_alibi_v3,
     _apply_mask_v3,
@@ -45,12 +48,17 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.common imp
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.config import (
     PERSISTENT_AUTOTUNE_POLICY_VERSION,
     block_k,
+    config_smem_bytes,
+    make_persistent_config,
     padded_head_dim,
     persistent_configs,
     persistent_launch_plan,
     prune_persistent_configs,
     select_sm_count_profile,
     select_stable_config,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.decode import (
+    _run_compiled_kernel,
 )
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.libentry import LibTuner
@@ -163,6 +171,7 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
     hk: tl.constexpr,
     h_hk_ratio: tl.constexpr,
     seqlen_q,
+    seqlen_k,
     d: tl.constexpr,
     is_causal: tl.constexpr,
     is_local: tl.constexpr,
@@ -260,18 +269,14 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
         )
         work_valid = tile_idx < total_tiles
     while work_valid:
-        if HOST_Q:
-            q_bos = bid * seqlen_q
-            q_len = seqlen_q
-        else:
-            q_eos = tl.load(cu_seqlens_q_ptr + bid + 1).to(tl.int32)
-            q_bos = tl.load(cu_seqlens_q_ptr + bid).to(tl.int32)
-            q_len = q_eos - q_bos
+        q_eos = tl.load(cu_seqlens_q_ptr + bid + 1).to(tl.int32)
+        q_bos = tl.load(cu_seqlens_q_ptr + bid).to(tl.int32)
+        q_len = q_eos - q_bos
         q_offset = q_bos * q_row_stride
 
         if is_seqused_k:
             k_len = tl.load(seqused_k_ptr + bid).to(tl.int32)
-            k_bos = bid * seqlen_q if STAGED_KV else 0
+            k_bos = bid * seqlen_k if STAGED_KV else 0
         else:
             k_eos = tl.load(cu_seqlens_k_ptr + bid + 1).to(tl.int32)
             k_bos = tl.load(cu_seqlens_k_ptr + bid).to(tl.int32)
@@ -346,6 +351,9 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                             strides=[q_row_stride, 1],
                             block_shape=[BM_SPLIT, HEAD_DIM_PADDED],
                         )
+                USE_HOST_KV_DESC: tl.constexpr = STAGED_KV and ACTIVE_WGMMA_N == (
+                    64 if d == 256 else 128
+                )
                 if is_paged and (not PAGED_KV_NON_TMA):
                     k_desc = tl.make_tensor_descriptor(
                         base=k_base,
@@ -359,7 +367,7 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                         strides=[page_stride_rows * v_row_stride, v_row_stride, 1],
                         block_shape=[1, ACTIVE_WGMMA_N, HEAD_DIM_PADDED],
                     )
-                elif STAGED_KV and ACTIVE_WGMMA_N == 128:
+                elif USE_HOST_KV_DESC:
                     k_desc = host_k_desc
                     v_desc = host_v_desc
                 elif not is_paged:
@@ -523,7 +531,7 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                             HEAD_DIM_PADDED,
                             bid,
                             kv_head,
-                            STAGED_KV and ACTIVE_WGMMA_N == 128,
+                            USE_HOST_KV_DESC,
                         )
 
                 if NUM_MMA_GROUPS == 2:
@@ -632,7 +640,7 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                         HEAD_DIM_PADDED,
                         bid,
                         kv_head,
-                        STAGED_KV and ACTIVE_WGMMA_N == 128,
+                        USE_HOST_KV_DESC,
                     )
                 accum_cnt_kv += 1
 
@@ -816,7 +824,7 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                                 HEAD_DIM_PADDED,
                                 bid,
                                 kv_head,
-                                STAGED_KV and ACTIVE_WGMMA_N == 128,
+                                USE_HOST_KV_DESC,
                             )
 
                     if is_paged and PAGED_KV_NON_TMA:
@@ -854,7 +862,7 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                             HEAD_DIM_PADDED,
                             bid,
                             kv_head,
-                            STAGED_KV and ACTIVE_WGMMA_N == 128,
+                            USE_HOST_KV_DESC,
                         )
                     accum_cnt_kv += 1
 
@@ -1005,7 +1013,6 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
     ping_to_c0,
     ping_to_c1,
     o_store_ready,
-    UNIFORM_Q: tl.constexpr,
     scheduler_state,
     scheduler_empty,
     scheduler_full,
@@ -1092,13 +1099,9 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
         )
         work_valid = tile_idx < total_tiles
     while work_valid:
-        if UNIFORM_Q:
-            q_bos = bid * seqlen_q
-            q_len = seqlen_q
-        else:
-            q_eos = tl.load(cu_seqlens_q_ptr + bid + 1).to(tl.int32)
-            q_bos = tl.load(cu_seqlens_q_ptr + bid).to(tl.int32)
-            q_len = q_eos - q_bos
+        q_eos = tl.load(cu_seqlens_q_ptr + bid + 1).to(tl.int32)
+        q_bos = tl.load(cu_seqlens_q_ptr + bid).to(tl.int32)
+        q_len = q_eos - q_bos
         o_offset = q_bos * o_row_stride
         lse_offset = q_bos
         if is_seqused_k:
@@ -1973,10 +1976,26 @@ def flash_varlen_fwd_v3_tle_kernel(
     else:
         ws_s_aux_ptr = q_ptr
     tl.static_assert(is_paged or USE_TMA_KV, "dense KV producer supports only TMA")
+    USE_HOST_Q_DESC: tl.constexpr = HOST_Q and USE_TMA_QO
+    USE_HOST_KV_DESC: tl.constexpr = STAGED_KV and ACTIVE_WGMMA_N == (
+        64 if d == 256 else 128
+    )
+    NEED_O_DESC: tl.constexpr = (
+        (not SPLIT_KV) and USE_TMA_QO and (PACK_GQA or HEAD_DIM_PADDED < 256)
+    )
 
     # Keep these argument tuples inline.  Assigning a mixed runtime/constexpr
     # tuple to a local first materializes its constexpr entries as scalar
     # tensors, which makes descriptor block shapes invalid in the partitions.
+    CONSUMER_MAXNREG: tl.constexpr = (
+        248
+        if NUM_MMA_GROUPS == 1
+        else (
+            216
+            if (is_paged and PAGED_KV_NON_TMA_EFFECTIVE and HEAD_DIM_PADDED == 256)
+            else (240 if (STAGED_KV and HEAD_DIM_PADDED == 128) else 232)
+        )
+    )
     if NUM_MMA_GROUPS == 2:
         tle.gpu.warp_specialize(
             [
@@ -2002,6 +2021,7 @@ def flash_varlen_fwd_v3_tle_kernel(
                         hk,
                         h_hk_ratio,
                         seqlen_q,
+                        seqlen_k,
                         d,
                         is_causal,
                         is_local,
@@ -2012,9 +2032,9 @@ def flash_varlen_fwd_v3_tle_kernel(
                         page_table_batch_stride,
                         block_size,
                         page_stride_rows,
-                        host_q_desc,
-                        host_k_desc,
-                        host_v_desc,
+                        host_q_desc if USE_HOST_Q_DESC else q_smem,
+                        host_k_desc if USE_HOST_KV_DESC else q_smem,
+                        host_v_desc if USE_HOST_KV_DESC else q_smem,
                         STAGED_KV,
                         HOST_Q,
                         q_smem,
@@ -2053,7 +2073,7 @@ def flash_varlen_fwd_v3_tle_kernel(
                         q_ptr,
                         k_ptr,
                         o_ptr,
-                        o_desc,
+                        o_desc if NEED_O_DESC else q_smem,
                         softmax_lse_ptr,
                         partial_out_ptr,
                         partial_lse_ptr,
@@ -2098,7 +2118,6 @@ def flash_varlen_fwd_v3_tle_kernel(
                         ping_to_c0,
                         ping_to_c1,
                         o_store_ready,
-                        STAGED_KV,
                         scheduler_state,
                         scheduler_empty,
                         scheduler_full,
@@ -2131,7 +2150,7 @@ def flash_varlen_fwd_v3_tle_kernel(
                         q_ptr,
                         k_ptr,
                         o_ptr,
-                        o_desc,
+                        o_desc if NEED_O_DESC else q_smem,
                         softmax_lse_ptr,
                         partial_out_ptr,
                         partial_lse_ptr,
@@ -2176,7 +2195,6 @@ def flash_varlen_fwd_v3_tle_kernel(
                         ping_to_c0,
                         ping_to_c1,
                         o_store_ready,
-                        STAGED_KV,
                         scheduler_state,
                         scheduler_empty,
                         scheduler_full,
@@ -2208,7 +2226,7 @@ def flash_varlen_fwd_v3_tle_kernel(
                 NUM_MMA_WARPS // NUM_MMA_GROUPS,
                 NUM_MMA_WARPS // NUM_MMA_GROUPS,
             ],
-            [232, 232],
+            [CONSUMER_MAXNREG, CONSUMER_MAXNREG],
         )
     else:
         tle.gpu.warp_specialize(
@@ -2235,6 +2253,7 @@ def flash_varlen_fwd_v3_tle_kernel(
                         hk,
                         h_hk_ratio,
                         seqlen_q,
+                        seqlen_k,
                         d,
                         is_causal,
                         is_local,
@@ -2245,9 +2264,9 @@ def flash_varlen_fwd_v3_tle_kernel(
                         page_table_batch_stride,
                         block_size,
                         page_stride_rows,
-                        host_q_desc,
-                        host_k_desc,
-                        host_v_desc,
+                        host_q_desc if USE_HOST_Q_DESC else q_smem,
+                        host_k_desc if USE_HOST_KV_DESC else q_smem,
+                        host_v_desc if USE_HOST_KV_DESC else q_smem,
                         STAGED_KV,
                         HOST_Q,
                         q_smem,
@@ -2286,7 +2305,7 @@ def flash_varlen_fwd_v3_tle_kernel(
                         q_ptr,
                         k_ptr,
                         o_ptr,
-                        o_desc,
+                        o_desc if NEED_O_DESC else q_smem,
                         softmax_lse_ptr,
                         partial_out_ptr,
                         partial_lse_ptr,
@@ -2331,7 +2350,6 @@ def flash_varlen_fwd_v3_tle_kernel(
                         ping_to_c0,
                         ping_to_c1,
                         o_store_ready,
-                        STAGED_KV,
                         scheduler_state,
                         scheduler_empty,
                         scheduler_full,
@@ -2364,6 +2382,461 @@ def flash_varlen_fwd_v3_tle_kernel(
         )
 
 
+_PERSISTENT_FAST_CACHE_MAXSIZE = 512
+_PERSISTENT_FAST_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
+_EAGER_DYNAMIC_SCHED_COUNTERS: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _select_deterministic_persistent_config(
+    *,
+    head_size: int,
+    staged_kv: bool,
+    is_paged: bool,
+    paged_kv_non_tma: bool,
+    pack_gqa: bool,
+    batch_size: int,
+    num_heads_k: int,
+    max_seqlen_k: int,
+    total_q: int = 0,
+    max_splits: int = 1,
+    split_kv: bool = False,
+    is_fp16: bool = True,
+):
+    if head_size == 128:
+        if staged_kv or not is_paged:
+            if batch_size == 1 and max_seqlen_k <= 512:
+                return make_persistent_config(
+                    block_n=128,
+                    num_buffers_kv=2,
+                    num_buffers_q=1,
+                    block_m=128,
+                    num_mma_groups=2,
+                    use_tma_qo=True,
+                    stagger_kv=False,
+                    early_cast_p=True,
+                )
+            return make_persistent_config(
+                block_n=128,
+                num_buffers_kv=2,
+                num_buffers_q=2,
+                block_m=128,
+                num_mma_groups=2,
+                use_tma_qo=True,
+                stagger_kv=(
+                    batch_size > 1 and max_seqlen_k >= 2048 and total_q >= 4096
+                ),
+            )
+        return make_persistent_config(
+            block_n=128,
+            num_buffers_kv=2,
+            num_buffers_q=1,
+            block_m=128,
+            num_mma_groups=2,
+            use_tma_qo=True,
+            stagger_kv=paged_kv_non_tma,
+        )
+    if head_size == 256:
+        if staged_kv:
+            if num_heads_k == 1 and batch_size > 1 and max_seqlen_k >= 32768:
+                return make_persistent_config(
+                    block_n=64,
+                    num_buffers_kv=2,
+                    num_buffers_q=1,
+                    block_m=64,
+                    num_mma_groups=1,
+                    use_tma_qo=True,
+                    stagger_kv=False,
+                    early_cast_p=False,
+                )
+            return make_persistent_config(
+                block_n=64,
+                num_buffers_kv=2,
+                num_buffers_q=1,
+                block_m=128,
+                num_mma_groups=2,
+                use_tma_qo=True,
+                stagger_kv=True,
+                early_cast_p=(num_heads_k == 1 and is_fp16),
+            )
+        if (
+            split_kv
+            and is_paged
+            and paged_kv_non_tma
+            and pack_gqa
+            and (batch_size == 1 or max_splits == 6)
+        ):
+            return make_persistent_config(
+                block_n=64,
+                num_buffers_kv=2,
+                num_buffers_q=1,
+                block_m=64,
+                num_mma_groups=1,
+                use_tma_qo=True,
+                stagger_kv=True,
+                early_cast_p=True,
+            )
+        if split_kv and is_paged and paged_kv_non_tma and pack_gqa:
+            return make_persistent_config(
+                block_n=64,
+                num_buffers_kv=2,
+                num_buffers_q=1,
+                block_m=128,
+                num_mma_groups=2,
+                use_tma_qo=True,
+                stagger_kv=True,
+                early_cast_p=True,
+            )
+        if is_paged and paged_kv_non_tma and not pack_gqa:
+            return make_persistent_config(
+                block_n=64,
+                num_buffers_kv=2,
+                num_buffers_q=1,
+                block_m=64,
+                num_mma_groups=1,
+                use_tma_qo=False,
+                stagger_kv=True,
+                early_cast_p=True,
+            )
+        if (
+            is_paged
+            and paged_kv_non_tma
+            and batch_size <= 16
+            and num_heads_k <= 2
+            and max_seqlen_k <= 2048
+        ):
+            # BM=64 doubles CTA concurrency on small-batch short D=256 prefill
+            # (e.g. B=1/16, HK=1..2), while larger batches keep BM=128/TMA QO.
+            return make_persistent_config(
+                block_n=64,
+                num_buffers_kv=2,
+                num_buffers_q=1,
+                block_m=64,
+                num_mma_groups=1,
+                use_tma_qo=pack_gqa,
+                stagger_kv=True,
+                early_cast_p=(batch_size == 1),
+            )
+        if (
+            is_paged
+            and paged_kv_non_tma
+            and not split_kv
+            and num_heads_k == 1
+            and batch_size > 1
+            and max_seqlen_k >= 32768
+        ):
+            # Single-KV-head multi-sequence long-KV batches (e.g. mixed short+long
+            # sequences at TP4) double CTA concurrency across 132 SMs with BM=64.
+            return make_persistent_config(
+                block_n=64,
+                num_buffers_kv=2,
+                num_buffers_q=1,
+                block_m=64,
+                num_mma_groups=1,
+                use_tma_qo=True,
+                stagger_kv=True,
+                early_cast_p=False,
+            )
+        return make_persistent_config(
+            block_n=64,
+            num_buffers_kv=2,
+            num_buffers_q=1,
+            block_m=128,
+            num_mma_groups=2,
+            use_tma_qo=True,
+            stagger_kv=(
+                is_paged
+                and paged_kv_non_tma
+                and not (num_heads_k >= 2 and batch_size > 1)
+            ),
+        )
+    return None
+
+
+_PERSISTENT_CONSTEXPR_NAMES = (
+    "BLOCK_M",
+    "BLOCK_N",
+    "BLOCK_K",
+    "ACTIVE_WGMMA_N",
+    "NUM_BUFFERS_Q",
+    "NUM_BUFFERS_KV",
+    "NUM_MMA_WARPS",
+    "NUM_MMA_GROUPS",
+    "Q_STAGE_CAPACITY",
+    "USE_TMA_QO",
+    "Q_PIPE_ASYNC",
+    "REUSE_Q_SMEM_O",
+    "USE_TMA_KV",
+    "PAGED_KV_NON_TMA",
+    "PACK_GQA",
+    "RAGGED_SCHEDULER",
+    "HEADS_IN_L2",
+    "DYNAMIC_SCHEDULER",
+    "SPLIT_KV",
+    "MAX_SPLITS",
+    "EXPLICIT_SPLIT_K_CHUNK",
+    "STORE_LSE",
+    "PAGED_PREFILL_PROFILE",
+    "SM_COUNT_PROFILE",
+    "EXACT_PAGED_KV_TILES",
+    "AUTOTUNE_POLICY_VERSION",
+    "PAGED_GATHER_MODE",
+    "STAGGER_KV",
+    "RESCALE_O_BEFORE_PV",
+    "EARLY_CAST_P",
+)
+
+
+def _build_persistent_kwargs(constexpr_vals: tuple) -> dict:
+    return dict(zip(_PERSISTENT_CONSTEXPR_NAMES, constexpr_vals))
+
+
+def _run_persistent_fast(
+    *,
+    cfg,
+    grid_x: int,
+    fwd_args: tuple,
+    q_desc,
+    k_desc,
+    v_desc,
+    staged_kv: bool,
+    host_q: bool,
+    o_desc,
+    scheduler_counter,
+    partial_out,
+    partial_lse,
+    paged_kv_non_tma: bool,
+    pack_gqa: bool,
+    ragged_scheduler: bool,
+    resolved_heads_in_l2: int,
+    dynamic_scheduler: bool,
+    split_kv: bool,
+    max_splits: int,
+    explicit_split_k_chunk: int,
+    store_lse: bool,
+    paged_prefill_profile: bool,
+    sm_count_profile: int,
+    exact_paged_kv_tiles: bool,
+    paged_gather_mode: int,
+    stream_id=None,
+):
+    jit_fn = flash_varlen_fwd_v3_tle_kernel.jit_function
+    kw = cfg.kwargs
+    head_size = fwd_args[25]
+    block_k_val = padded_head_dim(head_size)
+    stagger_kv = kw.get("STAGGER_KV", False)
+    rescale_o_before_pv = kw.get("RESCALE_O_BEFORE_PV", False)
+    early_cast_p = kw.get("EARLY_CAST_P", False)
+    constexpr_vals = (
+        kw["BLOCK_M"],
+        kw["BLOCK_N"],
+        block_k_val,
+        kw["ACTIVE_WGMMA_N"],
+        kw["NUM_BUFFERS_Q"],
+        kw["NUM_BUFFERS_KV"],
+        kw["NUM_MMA_WARPS"],
+        kw["NUM_MMA_GROUPS"],
+        kw["Q_STAGE_CAPACITY"],
+        kw["USE_TMA_QO"],
+        kw["Q_PIPE_ASYNC"],
+        kw["REUSE_Q_SMEM_O"],
+        kw["USE_TMA_KV"],
+        paged_kv_non_tma,
+        pack_gqa,
+        ragged_scheduler,
+        resolved_heads_in_l2,
+        dynamic_scheduler,
+        split_kv,
+        max_splits,
+        explicit_split_k_chunk,
+        store_lse,
+        paged_prefill_profile,
+        sm_count_profile,
+        exact_paged_kv_tiles,
+        PERSISTENT_AUTOTUNE_POLICY_VERSION,
+        paged_gather_mode,
+        stagger_kv,
+        rescale_o_before_pv,
+        early_cast_p,
+    )
+    pos_args = (
+        *fwd_args,
+        q_desc,
+        k_desc,
+        v_desc,
+        staged_kv,
+        host_q,
+        o_desc,
+        scheduler_counter,
+        partial_out,
+        partial_lse,
+    )
+    has_hook = False
+    enter_hook = triton.knobs.runtime.launch_enter_hook
+    if enter_hook is not None:
+        try:
+            has_hook = bool(enter_hook.calls)
+        except AttributeError:
+            has_hook = True
+    exit_hook = triton.knobs.runtime.launch_exit_hook
+    if not has_hook and exit_hook is not None:
+        try:
+            has_hook = bool(exit_hook.calls)
+        except AttributeError:
+            has_hook = True
+    if has_hook:
+        all_kwargs = _build_persistent_kwargs(constexpr_vals)
+        return jit_fn[(grid_x,)](*pos_args, **all_kwargs, num_warps=cfg.num_warps)
+
+    # Include non-do_not_specialize stride signatures and pointer alignment
+    # in the cache key so Triton's compiled specialization always matches.
+    q_ptr, k_ptr, v_ptr, o_ptr = fwd_args[0], fwd_args[1], fwd_args[2], fwd_args[3]
+    stride_sig = (
+        fwd_args[5] == 1,
+        (fwd_args[5] & 15) == 0,
+        fwd_args[6] == 1,
+        (fwd_args[6] & 15) == 0,
+        fwd_args[7] == 1,
+        (fwd_args[7] & 15) == 0,
+        fwd_args[8] == 1,
+        (fwd_args[8] & 15) == 0,
+        fwd_args[9] == 1,
+        (fwd_args[9] & 15) == 0,
+        fwd_args[10] == 1,
+        (fwd_args[10] & 15) == 0,
+        fwd_args[11] == 1,
+        (fwd_args[11] & 15) == 0,
+        fwd_args[12] == 1,
+        (fwd_args[12] & 15) == 0,
+        fwd_args[42] == 1,
+        (fwd_args[42] & 15) == 0,
+    )
+    sk_ptr = fwd_args[17]
+    alibi_ptr = fwd_args[36]
+    s_aux_ptr = fwd_args[39]
+    align_mask = (
+        ((q_ptr.data_ptr() & 15) == 0)
+        | (((k_ptr.data_ptr() & 15) == 0) << 1)
+        | (((v_ptr.data_ptr() & 15) == 0) << 2)
+        | (((o_ptr.data_ptr() & 15) == 0) << 3)
+        | (((fwd_args[4].data_ptr() & 15) == 0) << 4)
+        | (((fwd_args[14].data_ptr() & 15) == 0) << 5)
+        | (((fwd_args[16].data_ptr() & 15) == 0) << 6)
+        | (((0 if sk_ptr is None else (sk_ptr.data_ptr() & 15) == 0)) << 7)
+        | (((0 if alibi_ptr is None else (alibi_ptr.data_ptr() & 15) == 0)) << 8)
+        | (((0 if s_aux_ptr is None else (s_aux_ptr.data_ptr() & 15) == 0)) << 9)
+        | (((fwd_args[41].data_ptr() & 15) == 0) << 10)
+        | (((scheduler_counter.data_ptr() & 15) == 0) << 11)
+        | (((partial_out.data_ptr() & 15) == 0) << 12)
+        | (((partial_lse.data_ptr() & 15) == 0) << 13)
+    )
+    # Constexpr ABI fields inside fwd_args: is_seqused_k[15], h[20], hk[21],
+    # h_hk_ratio[22], d[25], is_softcap[26], softcap[27], scale_softmax[28],
+    # scale_softmax_log2[29], is_causal[30], is_local[31], window_left[32],
+    # window_right[33], is_paged[34], is_alibi[35], alibi_slopes_batch_stride[37],
+    # is_s_aux[38], page_table_batch_stride[42], block_size[43].
+    cache_key = (
+        o_ptr.device.index,
+        o_ptr.dtype,
+        fwd_args[15],
+        fwd_args[20],
+        fwd_args[21],
+        fwd_args[22],
+        fwd_args[25],
+        fwd_args[26],
+        fwd_args[27],
+        fwd_args[28],
+        fwd_args[29],
+        fwd_args[30],
+        fwd_args[31],
+        fwd_args[32],
+        fwd_args[33],
+        fwd_args[34],
+        fwd_args[35],
+        fwd_args[37],
+        fwd_args[38],
+        fwd_args[42],
+        fwd_args[43],
+        staged_kv,
+        host_q,
+        isinstance(q_desc, TensorDescriptor),
+        isinstance(k_desc, TensorDescriptor),
+        isinstance(o_desc, TensorDescriptor),
+        stride_sig,
+        align_mask,
+        constexpr_vals,
+        cfg.num_warps,
+    )
+    entry = _PERSISTENT_FAST_CACHE.get(cache_key)
+    if entry is None:
+        all_kwargs = _build_persistent_kwargs(constexpr_vals)
+        ck = jit_fn.warmup(
+            *pos_args, **all_kwargs, grid=(grid_x,), num_warps=cfg.num_warps
+        )
+        ck._init_handles()
+        run_fn = ck.run
+        try:
+            debug_enabled = bool(ck.metadata.debug_enabled)
+        except AttributeError:
+            debug_enabled = False
+        direct_launch = (
+            run_fn.global_scratch_size == 0
+            and run_fn.profile_scratch_size == 0
+            and not debug_enabled
+        )
+        entry = (
+            ck,
+            run_fn,
+            ck.function,
+            ck.packed_metadata,
+            direct_launch,
+            run_fn.launch_cooperative_grid,
+            run_fn.launch_pdl,
+        )
+        _PERSISTENT_FAST_CACHE[cache_key] = entry
+        if len(_PERSISTENT_FAST_CACHE) > _PERSISTENT_FAST_CACHE_MAXSIZE:
+            _PERSISTENT_FAST_CACHE.popitem(last=False)
+    else:
+        _PERSISTENT_FAST_CACHE.move_to_end(cache_key)
+    ck, run_fn, fn_handle, packed_meta, direct_launch, coop, pdl = entry
+    stream = (
+        torch_device_fn.current_stream(o_ptr.device).cuda_stream
+        if stream_id is None
+        else stream_id
+    )
+    launch_vals = (*pos_args, *constexpr_vals)
+    if direct_launch:
+        run_fn.launch(
+            grid_x,
+            1,
+            1,
+            stream,
+            fn_handle,
+            coop,
+            pdl,
+            None,
+            None,
+            packed_meta,
+            None,
+            None,
+            None,
+            *launch_vals,
+        )
+    else:
+        run_fn(
+            grid_x,
+            1,
+            1,
+            stream,
+            fn_handle,
+            packed_meta,
+            None,
+            None,
+            None,
+            *launch_vals,
+        )
+    return ck
+
+
 def launch_persistent(
     fwd_args,
     *,
@@ -2394,52 +2867,117 @@ def launch_persistent(
     max_splits=1,
     explicit_split_k_chunk=12 * 128,
     scheduler_counter=None,
+    stream_id=None,
+    capturing=None,
 ):
     """Launch the long family using its private persistent grid."""
     gqa_ratio = num_heads // num_heads_k
     split_kv = partial_out is not None
     sm_count_profile = select_sm_count_profile(num_sms)
-    num_mma_groups, block_m, resolved_heads_in_l2 = persistent_launch_plan(
-        heads_in_l2=heads_in_l2,
-        allow_head_swizzle=not split_kv,
-        pack_gqa=pack_gqa,
-        gqa_ratio=gqa_ratio,
-        effective_num_heads=effective_num_heads,
-        max_seqlen_k=max_seqlen_k,
-        head_size=head_size,
-        element_size=output.element_size(),
-    )
+    is_paged = fwd_args[34]
+    block_size = fwd_args[43]
+    is_local = fwd_args[31]
+    is_alibi = fwd_args[35]
+    is_softcap = fwd_args[26]
+    is_s_aux = fwd_args[38]
+    det_cfg = None
+    if (
+        (
+            not split_kv
+            or (head_size == 256 and pack_gqa and paged_kv_non_tma and batch_size <= 8)
+        )
+        and not is_local
+        and not is_alibi
+        and not is_softcap
+        and not is_s_aux
+        and head_size in (128, 256)
+        and (not is_paged or block_size in (16, 32))
+        and (batch_size <= 16 or total_q <= 16384)
+    ):
+        cand_cfg = _select_deterministic_persistent_config(
+            head_size=head_size,
+            staged_kv=staged_kv,
+            is_paged=is_paged,
+            paged_kv_non_tma=paged_kv_non_tma,
+            pack_gqa=pack_gqa,
+            batch_size=batch_size,
+            num_heads_k=num_heads_k,
+            max_seqlen_k=max_seqlen_k,
+            total_q=total_q,
+            max_splits=max_splits,
+            split_kv=split_kv,
+            is_fp16=(output.dtype == torch.float16),
+        )
+        if cand_cfg is not None:
+            smem_budget = (
+                225 * 1024
+                if cand_cfg.kwargs["ACTIVE_WGMMA_N"] != cand_cfg.kwargs["BLOCK_N"]
+                else 220 * 1024
+            )
+            if config_smem_bytes(cand_cfg, head_size, pack_gqa=pack_gqa) <= smem_budget:
+                det_cfg = cand_cfg
+
+    if det_cfg is not None:
+        num_mma_groups = det_cfg.kwargs["NUM_MMA_GROUPS"]
+        block_m = det_cfg.kwargs["BLOCK_M"]
+        _, _, resolved_heads_in_l2 = persistent_launch_plan(
+            heads_in_l2=heads_in_l2,
+            allow_head_swizzle=not split_kv,
+            pack_gqa=pack_gqa,
+            gqa_ratio=gqa_ratio,
+            effective_num_heads=effective_num_heads,
+            max_seqlen_k=max_seqlen_k,
+            head_size=head_size,
+            element_size=output.element_size(),
+        )
+    else:
+        num_mma_groups, block_m, resolved_heads_in_l2 = persistent_launch_plan(
+            heads_in_l2=heads_in_l2,
+            allow_head_swizzle=not split_kv,
+            pack_gqa=pack_gqa,
+            gqa_ratio=gqa_ratio,
+            effective_num_heads=effective_num_heads,
+            max_seqlen_k=max_seqlen_k,
+            head_size=head_size,
+            element_size=output.element_size(),
+        )
     o_block_rows = block_m // num_mma_groups
     o_block_heads = 1
     if pack_gqa:
         o_block_rows //= pack_factor
         o_block_heads = pack_factor
-    o_desc = TensorDescriptor(
-        output,
-        shape=[total_q, num_heads, head_size],
-        strides=[output.stride(-3), output.stride(-2), 1],
-        # Match the kernel's BLOCK_K heuristic.  TensorDescriptor block
-        # dimensions must be powers of two, whereas FA's generic rounded
-        # head dimension can be 192.
-        block_shape=[
-            o_block_rows,
-            o_block_heads,
-            padded_head_dim(head_size),
-        ],
+    need_o_desc = (
+        not split_kv
+        and (pack_gqa or head_size < 256)
+        and (det_cfg is None or det_cfg.kwargs["USE_TMA_QO"])
     )
+    if need_o_desc:
+        o_desc = TensorDescriptor(
+            output,
+            shape=[total_q, num_heads, head_size],
+            strides=[output.stride(-3), output.stride(-2), 1],
+            # Match the kernel's BLOCK_K heuristic.  TensorDescriptor block
+            # dimensions must be powers of two, whereas FA's generic rounded
+            # head dimension can be 192.
+            block_shape=[
+                o_block_rows,
+                o_block_heads,
+                padded_head_dim(head_size),
+            ],
+        )
+    else:
+        o_desc = output
     host_q = (
         compact_prefill
         and not ragged_scheduler
         and pack_gqa
-        and head_size == 128
-        and output.dtype == torch.bfloat16
+        and head_size in (128, 256)
+        and output.dtype in (torch.float16, torch.bfloat16)
         and not split_kv
         and effective_max_q >= 256 * pack_factor
-        and effective_max_q * batch_size == total_q * pack_factor
         and effective_max_q % block_m == 0
-        and pack_factor == 4
     )
-    if host_q:
+    if host_q and (det_cfg is None or det_cfg.kwargs["USE_TMA_QO"]):
         query = fwd_args[0]
         q_desc = TensorDescriptor(
             query,
@@ -2448,24 +2986,98 @@ def launch_persistent(
             [o_block_rows, o_block_heads, padded_head_dim(head_size)],
         )
     else:
-        q_desc = o_desc
+        q_desc = output
     if staged_kv:
         k, v = fwd_args[1:3]
         shape = [batch_size, max_seqlen_k, num_heads_k * head_size]
         strides = [max_seqlen_k * num_heads_k * head_size, num_heads_k * head_size, 1]
-        k_desc = TensorDescriptor(k, shape, strides, [1, 128, head_size])
-        v_desc = TensorDescriptor(v, shape, strides, [1, 128, head_size])
+        host_kv_block_n = 64 if head_size == 256 else 128
+        k_desc = TensorDescriptor(
+            k, shape, strides, [1, host_kv_block_n, padded_head_dim(head_size)]
+        )
+        v_desc = TensorDescriptor(
+            v, shape, strides, [1, host_kv_block_n, padded_head_dim(head_size)]
+        )
     else:
-        k_desc = v_desc = o_desc
+        k_desc = v_desc = output
     if scheduler_counter is None:
-        scheduler_counter = torch.empty((1,), dtype=torch.int32, device=output.device)
+        is_capturing = (
+            torch_device_fn.is_current_stream_capturing()
+            if capturing is None
+            else capturing
+        )
+        if dynamic_scheduler and not split_kv and not is_capturing:
+            sid = (
+                torch_device_fn.current_stream(output.device).cuda_stream
+                if stream_id is None
+                else stream_id
+            )
+            skey = (output.device.index, sid)
+            scheduler_counter = _EAGER_DYNAMIC_SCHED_COUNTERS.get(skey)
+            if scheduler_counter is None:
+                scheduler_counter = torch.empty((1,), dtype=torch.int32, device=output.device)
+                _EAGER_DYNAMIC_SCHED_COUNTERS[skey] = scheduler_counter
+        elif dynamic_scheduler and not split_kv:
+            scheduler_counter = torch.empty((1,), dtype=torch.int32, device=output.device)
+        else:
+            # Static scheduler never touches scheduler_counter_ptr; reuse output.
+            scheduler_counter = output
     # Split-KV supplies a cached counter reset by its preceding combine.
     # The non-split path has no combine, so initialize before each launch.
     if dynamic_scheduler and not split_kv:
-        _reset_scheduler_counter[(1,)](scheduler_counter, num_warps=1)
+        _run_compiled_kernel(
+            (
+                "reset_scheduler_counter",
+                scheduler_counter.device.index,
+                (scheduler_counter.data_ptr() & 15) == 0,
+            ),
+            _reset_scheduler_counter,
+            (1,),
+            (scheduler_counter,),
+            num_warps=1,
+            device=scheduler_counter.device,
+            stream_id=stream_id,
+        )
     if not split_kv:
         partial_out = output
         partial_lse = output
+    if det_cfg is not None:
+        det_bm = det_cfg.kwargs["BLOCK_M"]
+        if ragged_scheduler:
+            m_tiles = (total_q * pack_factor + det_bm - 1) // det_bm + batch_size - 1
+            work = m_tiles * effective_num_heads * max_splits
+        else:
+            m_tiles = (effective_max_q + det_bm - 1) // det_bm
+            work = m_tiles * batch_size * effective_num_heads * max_splits
+        grid_x = min(num_sms, work)
+        return _run_persistent_fast(
+            cfg=det_cfg,
+            grid_x=grid_x,
+            fwd_args=fwd_args,
+            q_desc=q_desc,
+            k_desc=k_desc,
+            v_desc=v_desc,
+            staged_kv=staged_kv,
+            host_q=host_q,
+            o_desc=o_desc,
+            scheduler_counter=scheduler_counter,
+            partial_out=partial_out,
+            partial_lse=partial_lse,
+            paged_kv_non_tma=paged_kv_non_tma,
+            pack_gqa=pack_gqa,
+            ragged_scheduler=ragged_scheduler,
+            resolved_heads_in_l2=resolved_heads_in_l2,
+            dynamic_scheduler=dynamic_scheduler,
+            split_kv=split_kv,
+            max_splits=max_splits,
+            explicit_split_k_chunk=explicit_split_k_chunk,
+            store_lse=store_lse,
+            paged_prefill_profile=paged_prefill_profile,
+            sm_count_profile=sm_count_profile,
+            exact_paged_kv_tiles=exact_paged_kv_tiles,
+            paged_gather_mode=paged_gather_mode,
+            stream_id=stream_id,
+        )
     grid = lambda meta: (
         min(
             num_sms,

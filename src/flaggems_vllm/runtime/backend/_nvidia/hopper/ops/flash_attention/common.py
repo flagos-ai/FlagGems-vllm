@@ -98,15 +98,46 @@ def _fa3_device_properties(device: torch.device):
     return torch.cuda.get_device_properties(device)
 
 
+_FA3_SUPPORTED_CACHE: dict[int, bool] = {}
+
+
 def is_fa3_supported(device=None) -> bool:
-    if tle is None or not torch.cuda.is_available():
+    if tle is None:
         return False
-    device = (
-        torch.device("cuda", torch.cuda.current_device())
-        if device is None
-        else torch.device(device)
-    )
-    return device.type == "cuda" and _fa3_device_properties(device).major == 9
+    if device is None:
+        if not torch.cuda.is_available():
+            return False
+        dev_idx = torch.cuda.current_device()
+        cached = _FA3_SUPPORTED_CACHE.get(dev_idx)
+        if cached is not None:
+            return cached
+        supported = _fa3_device_properties(torch.device("cuda", dev_idx)).major == 9
+        _FA3_SUPPORTED_CACHE[dev_idx] = supported
+        return supported
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return False
+        dev_idx = torch.cuda.current_device() if device.index is None else device.index
+        cached = _FA3_SUPPORTED_CACHE.get(dev_idx)
+        if cached is not None:
+            return cached
+        if not torch.cuda.is_available():
+            return False
+        supported = _fa3_device_properties(device).major == 9
+        _FA3_SUPPORTED_CACHE[dev_idx] = supported
+        return supported
+    if not torch.cuda.is_available():
+        return False
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return False
+    dev_idx = torch.cuda.current_device() if dev.index is None else dev.index
+    cached = _FA3_SUPPORTED_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    supported = _fa3_device_properties(dev).major == 9
+    _FA3_SUPPORTED_CACHE[dev_idx] = supported
+    return supported
 
 
 @triton.jit

@@ -418,6 +418,7 @@ def make_persistent_config(
     *,
     block_n: int,
     num_buffers_kv: int,
+    num_buffers_q: int = 1,
     block_m: int = PERSISTENT_DEFAULT_BLOCK_M,
     num_mma_groups: int = 2,
     use_tma_qo: bool = True,
@@ -426,7 +427,6 @@ def make_persistent_config(
     rescale_o_before_pv: bool = False,
     early_cast_p: bool = False,
 ):
-    num_buffers_q = 1
     num_mma_warps = 4 * num_mma_groups
     q_stage_capacity = num_mma_groups * num_buffers_q
     if active_wgmma_n is None:
@@ -463,11 +463,18 @@ def persistent_configs():
         configs.append(make_persistent_config(**config_kwargs))
 
     add_config(block_n=128, num_buffers_kv=2)
+    add_config(block_n=128, num_buffers_kv=2, num_buffers_q=2)
     add_config(block_n=64, num_buffers_kv=2)
     add_config(
         block_n=64,
         num_buffers_kv=2,
         stagger_kv=True,
+    )
+    add_config(
+        block_n=64,
+        num_buffers_kv=2,
+        stagger_kv=True,
+        early_cast_p=True,
     )
     # The compact D256 candidate has one legal transport/topology after
     # the static contract and production pruner are applied: staggered
@@ -630,24 +637,29 @@ def prune_persistent_configs(configs, nargs, **kwargs):
         return config_smem_bytes(config, head_dim, pack_gqa=pack_gqa) <= budget
 
     def sm_profile_compatible(config):
-        return not (
-            large_sm_count_profile
-            and tiled_extent_policy
-            and config.kwargs["NUM_MMA_GROUPS"] == 2
-            and config.kwargs["ACTIVE_WGMMA_N"] == PERSISTENT_LEGACY_ACTIVE_WGMMA_N
-        )
+        # Keep power-of-2 ACTIVE_WGMMA_N=64 dual-group ping-pong configs enabled
+        # on large-SM Hopper parts (e.g. H800 SM=132) for D=256.
+        return True
 
     def selected_shape_config(config):
         stagger_kv = config.kwargs.get("STAGGER_KV", False)
         tiled_extent = config.kwargs["ACTIVE_WGMMA_N"] != config.kwargs["BLOCK_N"]
         rescale_o_before_pv = config.kwargs.get("RESCALE_O_BEFORE_PV", False)
         early_cast_p = config.kwargs.get("EARLY_CAST_P", False)
-        if rescale_o_before_pv and not tiled_extent:
+        d256_n64_eligible = (
+            head_dim == 256
+            and config.kwargs["BLOCK_N"] == 64
+            and config.kwargs["NUM_MMA_GROUPS"] == 2
+        )
+        if rescale_o_before_pv and not (tiled_extent or d256_n64_eligible):
             return False
-        if early_cast_p and not tiled_extent:
+        if early_cast_p and not (tiled_extent or d256_n64_eligible):
             return False
         if (stagger_kv or tiled_extent or rescale_o_before_pv) and not (
-            wide_paged_prefill_packgqa_ws or explicit_wide_split_ws or compact_prefill
+            wide_paged_prefill_packgqa_ws
+            or explicit_wide_split_ws
+            or compact_prefill
+            or d256_n64_eligible
         ):
             return False
         if tiled_extent and (

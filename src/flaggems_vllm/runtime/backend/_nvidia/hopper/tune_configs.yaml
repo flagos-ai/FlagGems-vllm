@@ -126,6 +126,41 @@ flash_attn_varlen_fa3_persistent:
       STAGGER_KV: true
       RESCALE_O_BEFORE_PV: false
       EARLY_CAST_P: true
+  - <<: *persistent_group2
+    META:
+      BLOCK_M: 128
+      BLOCK_N: 128
+      ACTIVE_WGMMA_N: 128
+      NUM_BUFFERS_Q: 2
+      NUM_BUFFERS_KV: 2
+      NUM_MMA_WARPS: 8
+      NUM_MMA_GROUPS: 2
+      Q_STAGE_CAPACITY: 4
+      USE_TMA_QO: true
+      Q_PIPE_ASYNC: true
+      REUSE_Q_SMEM_O: true
+      USE_TMA_KV: true
+      STAGGER_KV: false
+    num_warps: 4
+    num_stages: 3
+  - <<: *persistent_group2
+    META:
+      BLOCK_M: 128
+      BLOCK_N: 64
+      ACTIVE_WGMMA_N: 64
+      NUM_BUFFERS_Q: 1
+      NUM_BUFFERS_KV: 2
+      NUM_MMA_WARPS: 8
+      NUM_MMA_GROUPS: 2
+      Q_STAGE_CAPACITY: 2
+      USE_TMA_QO: true
+      Q_PIPE_ASYNC: true
+      REUSE_Q_SMEM_O: true
+      USE_TMA_KV: true
+      STAGGER_KV: true
+      EARLY_CAST_P: true
+    num_warps: 4
+    num_stages: 3
   - &persistent_group1
     META:
       BLOCK_M: 64

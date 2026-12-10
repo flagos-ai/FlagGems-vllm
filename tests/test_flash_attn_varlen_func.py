@@ -794,5 +794,1033 @@ def test_flash_attn_varlen_func_fa3_paged_capacity(query_length, capacity, kv_le
         ref_lse = torch.logsumexp(scores, dim=-1)
         probs = torch.softmax(scores, -1).nan_to_num()
         ref = torch.einsum("hqk,khd->qhd", probs, unpack(v))
-        torch.testing.assert_close(got[rows].float(), ref, atol=2e-2, rtol=1e-2)
-        torch.testing.assert_close(lse[:, rows], ref_lse, atol=1e-3, rtol=1e-3)
+        utils.gems_assert_close(
+            got[rows].float(), ref, dtype=torch.float32, atol=2e-2, rtol=1e-2
+        )
+        utils.gems_assert_close(
+            lse[:, rows], ref_lse, dtype=torch.float32, atol=1e-3, rtol=1e-3
+        )
+
+
+def _make_paged_varlen_inputs(
+    total_q: int,
+    cu_seqlens_q_list: List[int],
+    seqused_k_list: List[int],
+    max_seqlen_k: int,
+    num_heads: Tuple[int, int],
+    head_size: int,
+    block_size: int,
+    dtype: torch.dtype,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    batch_size = len(seqused_k_list)
+    num_query_heads, num_kv_heads = num_heads
+    blocks_per_seq = (max_seqlen_k + block_size - 1) // block_size
+    num_blocks = max(1, batch_size * blocks_per_seq)
+    q = torch.randn(total_q, num_query_heads, head_size, device=device, dtype=dtype)
+    k = torch.randn(
+        num_blocks, block_size, num_kv_heads, head_size, device=device, dtype=dtype
+    )
+    v = torch.randn_like(k)
+    pages = torch.randperm(num_blocks, device=device, dtype=torch.int32).view(
+        batch_size, blocks_per_seq
+    )
+    cu_q = torch.tensor(cu_seqlens_q_list, device=device, dtype=torch.int32)
+    seq_k = torch.tensor(seqused_k_list, device=device, dtype=torch.int32)
+    return q, k, v, cu_q, seq_k, pages
+
+
+def _assert_paged_varlen_matches_ref(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    output: torch.Tensor,
+    lse: Optional[torch.Tensor],
+    cu_seqlens_q_list: List[int],
+    seqused_k_list: List[int],
+    block_table: torch.Tensor,
+    causal: bool,
+    scale: float,
+    q_chunk_size: int = 64,
+) -> None:
+    num_heads = q.shape[1]
+    num_kv_heads = k.shape[2]
+    head_size = q.shape[2]
+    gqa_ratio = num_heads // num_kv_heads
+
+    for b, kv_len in enumerate(seqused_k_list):
+        q_bos = cu_seqlens_q_list[b]
+        q_eos = cu_seqlens_q_list[b + 1]
+        q_len = q_eos - q_bos
+        if q_len == 0:
+            continue
+        if kv_len == 0:
+            assert torch.count_nonzero(output[q_bos:q_eos]) == 0
+            if lse is not None:
+                assert torch.isneginf(lse[:, q_bos:q_eos]).all()
+            continue
+
+        blocks_needed = (kv_len + k.shape[1] - 1) // k.shape[1]
+        pages_b = block_table[b, :blocks_needed].long()
+        k_b = (
+            k[pages_b]
+            .reshape(-1, num_kv_heads, head_size)[:kv_len]
+            .float()
+            .repeat_interleave(gqa_ratio, dim=1)
+        )
+        v_b = (
+            v[pages_b]
+            .reshape(-1, num_kv_heads, head_size)[:kv_len]
+            .float()
+            .repeat_interleave(gqa_ratio, dim=1)
+        )
+        k_positions = torch.arange(kv_len, device=q.device)
+        for start in range(0, q_len, q_chunk_size):
+            end = min(q_len, start + q_chunk_size)
+            q_chunk = q[q_bos + start : q_bos + end].float()
+            scores = torch.einsum("qhd,khd->hqk", q_chunk, k_b) * scale
+            if causal:
+                q_pos = (
+                    torch.arange(start, end, device=q.device) + kv_len - q_len
+                )
+                scores.masked_fill_(k_positions > q_pos[:, None], -torch.inf)
+            ref_lse = torch.logsumexp(scores, dim=-1)
+            probs = torch.softmax(scores, dim=-1).nan_to_num()
+            ref = torch.einsum("hqk,khd->qhd", probs, v_b)
+            utils.gems_assert_close(
+                output[q_bos + start : q_bos + end].float(),
+                ref,
+                dtype=torch.float32,
+                atol=2e-2,
+                rtol=1e-2,
+            )
+            if lse is not None:
+                utils.gems_assert_close(
+                    lse[:, q_bos + start : q_bos + end],
+                    ref_lse,
+                    dtype=torch.float32,
+                    atol=1e-3,
+                    rtol=1e-3,
+                )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize(
+    "cu_seqlens_q_list, seqused_k_list",
+    [
+        ([0, 1024, 1500], [1024, 1024]),
+        ([0, 0, 1024], [1024, 1024]),
+    ],
+)
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_padded_q_prefill(
+    cu_seqlens_q_list: List[int],
+    seqused_k_list: List[int],
+) -> None:
+    """Padded-Q prefill with staged_kv must load cu_seqlens_q and leave tail untouched."""
+    utils.init_seed(20261210)
+    max_q, max_k, dim, block_size = 1024, 1024, 128, 16
+    num_heads = (32, 8)
+    total_q = len(seqused_k_list) * max_q
+    q, k, v, cu_q, seq_k, pages = _make_paged_varlen_inputs(
+        total_q=total_q,
+        cu_seqlens_q_list=cu_seqlens_q_list,
+        seqused_k_list=seqused_k_list,
+        max_seqlen_k=max_k,
+        num_heads=num_heads,
+        head_size=dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    scale = dim**-0.5
+    used_q = cu_seqlens_q_list[-1]
+
+    out_zero = torch.zeros_like(q)
+    got_zero, lse_zero = flaggems_vllm.flash_attn_varlen_func(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=True,
+        softmax_scale=scale,
+        out=out_zero,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    assert got_zero.data_ptr() == out_zero.data_ptr()
+    assert torch.count_nonzero(got_zero[used_q:]) == 0
+    _assert_paged_varlen_matches_ref(
+        q, k, v, got_zero, lse_zero, cu_seqlens_q_list, seqused_k_list, pages, True, scale
+    )
+
+    out_sentinel = torch.full_like(q, 3.5)
+    got_sentinel, lse_sentinel = flaggems_vllm.flash_attn_varlen_func(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_k,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=True,
+        softmax_scale=scale,
+        out=out_sentinel,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    utils.gems_assert_equal(
+        got_sentinel[used_q:], torch.full_like(got_sentinel[used_q:], 3.5)
+    )
+    _assert_paged_varlen_matches_ref(
+        q,
+        k,
+        v,
+        got_sentinel,
+        lse_sentinel,
+        cu_seqlens_q_list,
+        seqused_k_list,
+        pages,
+        True,
+        scale,
+    )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize(
+    "total_q, cu_seqlens_q_list, seqused_k_list, max_seqlen_k, use_cuda_graph",
+    [
+        (2, [0, 0, 1], [0, 1024], 1024, True),
+        (4, [0, 0, 1], [0, 1024], 1024, False),
+        (2, [0, 0, 1], [0, 2048], 2048, True),
+        (1, [0, 1], [0], 128, False),
+        (2, [0, 1, 2], [0, 128], 128, False),
+        (1, [0, 1], [0], 1024, True),
+        (2, [0, 1, 2], [0, 2048], 2048, True),
+        (1, [0, 1], [0], 4096, True),
+    ],
+)
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_padded_q_decode(
+    total_q: int,
+    cu_seqlens_q_list: List[int],
+    seqused_k_list: List[int],
+    max_seqlen_k: int,
+    use_cuda_graph: bool,
+) -> None:
+    """Padded-Q and k_len=0 decode must index via cu_seqlens_q and leave tail untouched."""
+    utils.init_seed(20261211)
+    max_q, dim, block_size = 1, 128, 16
+    num_heads = (32, 8)
+    q, k, v, cu_q, seq_k, pages = _make_paged_varlen_inputs(
+        total_q=total_q,
+        cu_seqlens_q_list=cu_seqlens_q_list,
+        seqused_k_list=seqused_k_list,
+        max_seqlen_k=max_seqlen_k,
+        num_heads=num_heads,
+        head_size=dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    scale = dim**-0.5
+    used_q = cu_seqlens_q_list[-1]
+    out = torch.zeros_like(q)
+    out[used_q:].fill_(3.5)
+
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_seqlen_k,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=True,
+        softmax_scale=scale,
+        out=out,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    got, lse = flaggems_vllm.flash_attn_varlen_func(**kwargs)
+    assert got.data_ptr() == out.data_ptr()
+    if used_q < total_q:
+        utils.gems_assert_equal(
+            got[used_q:], torch.full_like(got[used_q:], 3.5)
+        )
+    _assert_paged_varlen_matches_ref(
+        q, k, v, got, lse, cu_seqlens_q_list, seqused_k_list, pages, True, scale
+    )
+
+    if use_cuda_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            got, lse = flaggems_vllm.flash_attn_varlen_func(**kwargs)
+        for _ in range(3):
+            out[:used_q].fill_(float("nan"))
+            out[used_q:].fill_(3.5)
+            graph.replay()
+            assert torch.isfinite(got[:used_q]).all()
+            if used_q < total_q:
+                utils.gems_assert_equal(
+                    got[used_q:], torch.full_like(got[used_q:], 3.5)
+                )
+        _assert_paged_varlen_matches_ref(
+            q, k, v, got, lse, cu_seqlens_q_list, seqused_k_list, pages, True, scale
+        )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize(
+    "batch_size, query_len, kv_len",
+    [
+        (4, 512, 2048),
+        (1, 1024, 2048),
+    ],
+)
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_chunked_prefill_staged_kv(
+    batch_size: int,
+    query_len: int,
+    kv_len: int,
+    causal: bool,
+    dtype: torch.dtype,
+) -> None:
+    """Chunked prefill (Q < KV) must match FP32 reference for causal and non-causal."""
+    utils.init_seed(20261212)
+    num_heads, dim, block_size = (32, 8), 128, 16
+    cu_seqlens_q_list = [i * query_len for i in range(batch_size + 1)]
+    seqused_k_list = [kv_len] * batch_size
+    q, k, v, cu_q, seq_k, pages = _make_paged_varlen_inputs(
+        total_q=batch_size * query_len,
+        cu_seqlens_q_list=cu_seqlens_q_list,
+        seqused_k_list=seqused_k_list,
+        max_seqlen_k=kv_len,
+        num_heads=num_heads,
+        head_size=dim,
+        block_size=block_size,
+        dtype=dtype,
+    )
+    scale = dim**-0.5
+    got, lse = flaggems_vllm.flash_attn_varlen_func(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=query_len,
+        max_seqlen_k=kv_len,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=causal,
+        softmax_scale=scale,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    _assert_paged_varlen_matches_ref(
+        q, k, v, got, lse, cu_seqlens_q_list, seqused_k_list, pages, causal, scale
+    )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize(
+    "batch_size, max_seqlen_k, seqused_k_list",
+    [
+        (2, 2048, [2048, 2048]),
+        (2, 2048, [1500, 0]),
+        (1, 4096, [4096]),
+        (1, 4096, [2500]),
+    ],
+)
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_multitile_decode(
+    batch_size: int,
+    max_seqlen_k: int,
+    seqused_k_list: List[int],
+) -> None:
+    """Multi-tile _decode_page_tile routes must match FP32 reference in eager and graph."""
+    utils.init_seed(20261213)
+    num_heads, dim, block_size = (32, 8), 128, 16
+    cu_seqlens_q_list = list(range(batch_size + 1))
+    q, k, v, cu_q, seq_k, pages = _make_paged_varlen_inputs(
+        total_q=batch_size,
+        cu_seqlens_q_list=cu_seqlens_q_list,
+        seqused_k_list=seqused_k_list,
+        max_seqlen_k=max_seqlen_k,
+        num_heads=num_heads,
+        head_size=dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    scale = dim**-0.5
+    out = torch.empty_like(q)
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=1,
+        max_seqlen_k=max_seqlen_k,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=True,
+        softmax_scale=scale,
+        out=out,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    got, lse = flaggems_vllm.flash_attn_varlen_func(**kwargs)
+    _assert_paged_varlen_matches_ref(
+        q, k, v, got, lse, cu_seqlens_q_list, seqused_k_list, pages, True, scale
+    )
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got, lse = flaggems_vllm.flash_attn_varlen_func(**kwargs)
+    for _ in range(3):
+        out.fill_(float("nan"))
+        graph.replay()
+        assert torch.isfinite(got).all()
+    _assert_paged_varlen_matches_ref(
+        q, k, v, got, lse, cu_seqlens_q_list, seqused_k_list, pages, True, scale
+    )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize(
+    "total_q, cu_seqlens_q_list, seqused_k_list, max_seqlen_q, max_seqlen_k, num_heads, head_dim",
+    [
+        (12, [0, 12], [2048], 12, 2048, (32, 8), 128),
+        (12, [0, 12], [2048], 12, 2048, (4, 1), 256),
+        (12, [0, 5, 12], [1024, 2048], 12, 2048, (32, 8), 128),
+        (24, [0, 0, 5], [0, 2048], 12, 2048, (32, 8), 128),
+        (9, [0, 5, 9], [0, 2048], 12, 2048, (32, 8), 128),
+    ],
+)
+@pytest.mark.parametrize("causal", [True, False])
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_short_q_split_kv(
+    total_q: int,
+    cu_seqlens_q_list: List[int],
+    seqused_k_list: List[int],
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    num_heads: Tuple[int, int],
+    head_dim: int,
+    causal: bool,
+) -> None:
+    """Short-Q multi-row (1 < Q <= 16) handles causal, non-causal, and varlen/padded Q."""
+    utils.init_seed(20261214)
+    block_size = 16
+    q, k, v, cu_q, seq_k, pages = _make_paged_varlen_inputs(
+        total_q=total_q,
+        cu_seqlens_q_list=cu_seqlens_q_list,
+        seqused_k_list=seqused_k_list,
+        max_seqlen_k=max_seqlen_k,
+        num_heads=num_heads,
+        head_size=head_dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    scale = head_dim**-0.5
+    used_q = cu_seqlens_q_list[-1]
+    out = torch.zeros_like(q)
+    out[used_q:].fill_(3.5)
+
+    got, lse = flaggems_vllm.flash_attn_varlen_func(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=causal,
+        softmax_scale=scale,
+        out=out,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    if used_q < total_q:
+        utils.gems_assert_equal(
+            got[used_q:], torch.full_like(got[used_q:], 3.5)
+        )
+    _assert_paged_varlen_matches_ref(
+        q, k, v, got, lse, cu_seqlens_q_list, seqused_k_list, pages, causal, scale
+    )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize(
+    "batch_size, query_len, kv_len, num_heads, head_dim",
+    [
+        (2, 1, 2048, (32, 8), 128),
+        (1, 12, 8192, (4, 1), 256),
+    ],
+)
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_bounded_split_counter_cache(
+    batch_size: int,
+    query_len: int,
+    kv_len: int,
+    num_heads: Tuple[int, int],
+    head_dim: int,
+) -> None:
+    """Repeated eager calls with out=None and num_splits=0 must not leak counter entries."""
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention import (
+        launcher,
+    )
+
+    utils.init_seed(20261215)
+    block_size = 16
+    cu_seqlens_q_list = [i * query_len for i in range(batch_size + 1)]
+    seqused_k_list = [kv_len] * batch_size
+    base_q, k, v, cu_q, seq_k, pages = _make_paged_varlen_inputs(
+        total_q=batch_size * query_len,
+        cu_seqlens_q_list=cu_seqlens_q_list,
+        seqused_k_list=seqused_k_list,
+        max_seqlen_k=kv_len,
+        num_heads=num_heads,
+        head_size=head_dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    scale = head_dim**-0.5
+
+    # Warm once before measuring cache growth across distinct tensor allocations.
+    ref_out = flaggems_vllm.flash_attn_varlen_func(
+        q=base_q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=query_len,
+        max_seqlen_k=kv_len,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=True,
+        softmax_scale=scale,
+        num_splits=0,
+        fa_version=3,
+    )
+    _assert_paged_varlen_matches_ref(
+        base_q, k, v, ref_out, None, cu_seqlens_q_list, seqused_k_list, pages, True, scale
+    )
+
+    decode_before = len(launcher._decode_split_counters)
+    sched_before = len(launcher._split_scheduler_counters)
+    # Retain allocated Q tensors so PyTorch does not immediately reuse data_ptr().
+    distinct_qs = [base_q.clone() for _ in range(24)]
+    for q_i in distinct_qs:
+        got = flaggems_vllm.flash_attn_varlen_func(
+            q=q_i,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_q,
+            max_seqlen_q=query_len,
+            max_seqlen_k=kv_len,
+            seqused_k=seq_k,
+            block_table=pages,
+            causal=True,
+            softmax_scale=scale,
+            num_splits=0,
+            fa_version=3,
+        )
+        utils.gems_assert_close(
+            got.float(), ref_out.float(), dtype=torch.float32, atol=2e-2, rtol=1e-2
+        )
+
+    assert len(launcher._decode_split_counters) - decode_before <= 1
+    assert len(launcher._split_scheduler_counters) - sched_before <= 1
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize(
+    "shape_name, cu_seqlens_q_list, seqused_k_list, num_heads, block_size",
+    [
+        ("tp1_short_prefill", [0, 1035], [1035], (16, 2), 32),
+        ("tp1_batched_decode", list(range(257)), [1] * 256, (16, 2), 32),
+        (
+            "tp1_mixed_short_kv",
+            [0, 1, 2, 3, 4, 46, 4152, 8258, 12364, 16384],
+            [4110, 4108, 4107, 4107, 4106, 4106, 4106, 4106, 4020],
+            (16, 2),
+            32,
+        ),
+        ("tp1_mixed_long_kv", [0, 12, 16384], [32780, 16372], (16, 2), 32),
+        (
+            "tp1_short_q_long_kv",
+            [0, 1, 2, 3, 67],
+            [65560, 65555, 65550, 65546],
+            (16, 2),
+            32,
+        ),
+        ("tp1_large_q_long_kv", [0, 16384], [65536], (16, 2), 32),
+        ("tp4_short_prefill", [0, 1036], [1036], (4, 1), 16),
+        ("tp4_batched_decode", list(range(513)), [32] * 512, (4, 1), 16),
+        (
+            "tp4_mixed_short_kv",
+            list(range(17))
+            + [
+                182,
+                1217,
+                2253,
+                3287,
+                4321,
+                5355,
+                6390,
+                7424,
+                8458,
+                9494,
+                10528,
+                11562,
+                12596,
+                13631,
+                14667,
+                15702,
+                16384,
+            ],
+            [
+                1038,
+                1035,
+                1035,
+                1037,
+                1035,
+                1035,
+                1035,
+                1035,
+                1035,
+                1035,
+                1036,
+                1035,
+                1037,
+                1035,
+                1035,
+                1035,
+                1034,
+                1035,
+                1036,
+                1034,
+                1034,
+                1034,
+                1035,
+                1034,
+                1034,
+                1036,
+                1034,
+                1034,
+                1034,
+                1035,
+                1036,
+                1035,
+                682,
+            ],
+            (4, 1),
+            16,
+        ),
+        ("tp4_mixed_long_kv", [0, 12, 16384], [65548, 16372], (4, 1), 16),
+        ("tp4_short_q_long_kv", [0, 12], [32780], (4, 1), 16),
+        ("tp4_large_q_long_kv", [0, 16384], [65536], (4, 1), 16),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_d256_cohort1_accuracy(
+    shape_name: str,
+    cu_seqlens_q_list: List[int],
+    seqused_k_list: List[int],
+    num_heads: Tuple[int, int],
+    block_size: int,
+    dtype: torch.dtype,
+) -> None:
+    """D=256 Cohort 1 shapes (FP16 and BF16) must match FP32 reference."""
+    utils.init_seed(20261216)
+    head_dim = 256
+    total_q = cu_seqlens_q_list[-1]
+    max_seqlen_q = max(
+        b - a for a, b in zip(cu_seqlens_q_list[:-1], cu_seqlens_q_list[1:])
+    )
+    max_seqlen_k = max(seqused_k_list)
+    q, k, v, cu_q, seq_k, pages = _make_paged_varlen_inputs(
+        total_q=total_q,
+        cu_seqlens_q_list=cu_seqlens_q_list,
+        seqused_k_list=seqused_k_list,
+        max_seqlen_k=max_seqlen_k,
+        num_heads=num_heads,
+        head_size=head_dim,
+        block_size=block_size,
+        dtype=dtype,
+    )
+    scale = head_dim**-0.5
+    got, lse = flaggems_vllm.flash_attn_varlen_func(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=True,
+        softmax_scale=scale,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    _assert_paged_varlen_matches_ref(
+        q, k, v, got, lse, cu_seqlens_q_list, seqused_k_list, pages, True, scale
+    )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize(
+    "batch_size, query_len, kv_len, num_heads, head_dim",
+    [
+        (1, 512, 512, (32, 8), 128),
+        (4, 512, 2048, (32, 8), 128),
+        (1, 1036, 1036, (4, 1), 256),
+    ],
+)
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_persistent_fast_softmax_scale(
+    batch_size: int,
+    query_len: int,
+    kv_len: int,
+    num_heads: Tuple[int, int],
+    head_dim: int,
+) -> None:
+    """Persistent fast-path cache must distinguish alternating softmax_scale values."""
+    utils.init_seed(20261217)
+    block_size = 16
+    cu_q_list = [i * query_len for i in range(batch_size + 1)]
+    seq_k_list = [kv_len] * batch_size
+    q, k, v, cu_q, seq_k, pages = _make_paged_varlen_inputs(
+        total_q=batch_size * query_len,
+        cu_seqlens_q_list=cu_q_list,
+        seqused_k_list=seq_k_list,
+        max_seqlen_k=kv_len,
+        num_heads=num_heads,
+        head_size=head_dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    for scale in (head_dim**-0.5, 2.0, 0.05):
+        got, lse = flaggems_vllm.flash_attn_varlen_func(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_q,
+            max_seqlen_q=query_len,
+            max_seqlen_k=kv_len,
+            seqused_k=seq_k,
+            block_table=pages,
+            causal=True,
+            softmax_scale=scale,
+            return_softmax_lse=True,
+            fa_version=3,
+        )
+        _assert_paged_varlen_matches_ref(
+            q, k, v, got, lse, cu_q_list, seq_k_list, pages, True, scale
+        )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_persistent_fast_page_table_stride() -> None:
+    """Persistent fast-path cache must distinguish block_table.stride(0) and max_seqlen_k."""
+    utils.init_seed(20261218)
+    dim, block_size, num_heads = 128, 16, (32, 8)
+    scale = dim**-0.5
+
+    cu1 = [0, 512]
+    sk1 = [512]
+    q1, k1, v1, cu_q1, seq_k1, bt1 = _make_paged_varlen_inputs(
+        total_q=512,
+        cu_seqlens_q_list=cu1,
+        seqused_k_list=sk1,
+        max_seqlen_k=512,
+        num_heads=num_heads,
+        head_size=dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    got1, lse1 = flaggems_vllm.flash_attn_varlen_func(
+        q=q1,
+        k=k1,
+        v=v1,
+        cu_seqlens_q=cu_q1,
+        max_seqlen_q=512,
+        max_seqlen_k=512,
+        seqused_k=seq_k1,
+        block_table=bt1,
+        causal=False,
+        softmax_scale=scale,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    _assert_paged_varlen_matches_ref(
+        q1, k1, v1, got1, lse1, cu1, sk1, bt1, False, scale
+    )
+
+    cu4 = [i * 512 for i in range(5)]
+    sk4 = [2048] * 4
+    q4, k4, v4, cu_q4, seq_k4, bt4 = _make_paged_varlen_inputs(
+        total_q=2048,
+        cu_seqlens_q_list=cu4,
+        seqused_k_list=sk4,
+        max_seqlen_k=2048,
+        num_heads=num_heads,
+        head_size=dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    for bt in (bt4, torch.nn.functional.pad(bt4, (0, 64), value=0)):
+        got4, lse4 = flaggems_vllm.flash_attn_varlen_func(
+            q=q4,
+            k=k4,
+            v=v4,
+            cu_seqlens_q=cu_q4,
+            max_seqlen_q=512,
+            max_seqlen_k=2048,
+            seqused_k=seq_k4,
+            block_table=bt,
+            causal=False,
+            softmax_scale=scale,
+            return_softmax_lse=True,
+            fa_version=3,
+        )
+        _assert_paged_varlen_matches_ref(
+            q4, k4, v4, got4, lse4, cu4, sk4, bt, False, scale
+        )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("num_heads", [(24, 3), (12, 3)])
+@pytest.mark.parametrize("causal", [True, False])
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_staged_kv_non_pow2_kv_heads(
+    batch_size: int,
+    num_heads: Tuple[int, int],
+    causal: bool,
+) -> None:
+    """staged_kv packing must handle non-power-of-2 num_heads_k without OOB."""
+    utils.init_seed(20261219)
+    query_len, kv_len, dim, block_size = 1024, 1024, 128, 16
+    cu_q_list = [i * query_len for i in range(batch_size + 1)]
+    seq_k_list = [kv_len] * batch_size
+    q, k, v, cu_q, seq_k, pages = _make_paged_varlen_inputs(
+        total_q=batch_size * query_len,
+        cu_seqlens_q_list=cu_q_list,
+        seqused_k_list=seq_k_list,
+        max_seqlen_k=kv_len,
+        num_heads=num_heads,
+        head_size=dim,
+        block_size=block_size,
+        dtype=torch.bfloat16,
+    )
+    scale = dim**-0.5
+    got, lse = flaggems_vllm.flash_attn_varlen_func(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=query_len,
+        max_seqlen_k=kv_len,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=causal,
+        softmax_scale=scale,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    _assert_paged_varlen_matches_ref(
+        q, k, v, got, lse, cu_q_list, seq_k_list, pages, causal, scale
+    )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_split_kv_decode_variants(
+    batch_size: int,
+    dtype: torch.dtype,
+) -> None:
+    """num_splits=0 split-KV decode works for D=256 paged and D=128 dense GQA."""
+    utils.init_seed(20261220)
+    # Part A: D=256 paged decode with max_k=1024, B<=2.
+    dim_p, block_size_p, kv_len_p = 256, 32, 1024
+    cu_q_list = list(range(batch_size + 1))
+    seq_k_list = [kv_len_p] * batch_size
+    q_p, k_p, v_p, cu_q_p, seq_k_p, pages_p = _make_paged_varlen_inputs(
+        total_q=batch_size,
+        cu_seqlens_q_list=cu_q_list,
+        seqused_k_list=seq_k_list,
+        max_seqlen_k=kv_len_p,
+        num_heads=(16, 2),
+        head_size=dim_p,
+        block_size=block_size_p,
+        dtype=dtype,
+    )
+    scale_p = dim_p**-0.5
+    got_p, lse_p = flaggems_vllm.flash_attn_varlen_func(
+        q=q_p,
+        k=k_p,
+        v=v_p,
+        cu_seqlens_q=cu_q_p,
+        max_seqlen_q=1,
+        max_seqlen_k=kv_len_p,
+        seqused_k=seq_k_p,
+        block_table=pages_p,
+        causal=True,
+        softmax_scale=scale_p,
+        num_splits=0,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    _assert_paged_varlen_matches_ref(
+        q_p, k_p, v_p, got_p, lse_p, cu_q_list, seq_k_list, pages_p, True, scale_p
+    )
+
+    # Part B: D=128 dense GQA decode with max_k=2048.
+    dim_d, kv_len_d, num_heads_d, num_kv_heads_d = 128, 2048, 32, 8
+    q_d = torch.randn(batch_size, num_heads_d, dim_d, device=device, dtype=dtype)
+    k_d = torch.randn(
+        batch_size * kv_len_d, num_kv_heads_d, dim_d, device=device, dtype=dtype
+    )
+    v_d = torch.randn_like(k_d)
+    cu_q_d = torch.arange(batch_size + 1, device=device, dtype=torch.int32)
+    cu_k_d = torch.arange(batch_size + 1, device=device, dtype=torch.int32) * kv_len_d
+    scale_d = dim_d**-0.5
+    got_d, lse_d = flaggems_vllm.flash_attn_varlen_func(
+        q=q_d,
+        k=k_d,
+        v=v_d,
+        cu_seqlens_q=cu_q_d,
+        cu_seqlens_k=cu_k_d,
+        max_seqlen_q=1,
+        max_seqlen_k=kv_len_d,
+        causal=True,
+        softmax_scale=scale_d,
+        num_splits=0,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    gqa_ratio = num_heads_d // num_kv_heads_d
+    for b in range(batch_size):
+        k_b = (
+            k_d[b * kv_len_d : (b + 1) * kv_len_d]
+            .float()
+            .repeat_interleave(gqa_ratio, dim=1)
+        )
+        v_b = (
+            v_d[b * kv_len_d : (b + 1) * kv_len_d]
+            .float()
+            .repeat_interleave(gqa_ratio, dim=1)
+        )
+        scores = torch.einsum("qhd,khd->hqk", q_d[b : b + 1].float(), k_b) * scale_d
+        ref_lse = torch.logsumexp(scores, dim=-1)
+        ref = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v_b)
+        utils.gems_assert_close(
+            got_d[b : b + 1].float(), ref, dtype=torch.float32, atol=2e-2, rtol=1e-2
+        )
+        utils.gems_assert_close(
+            lse_d[:, b : b + 1], ref_lse, dtype=torch.float32, atol=1e-3, rtol=1e-3
+        )
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.skipif(not IS_HOPPER, reason="FA3 requires Hopper")
+@torch.inference_mode()
+def test_flash_attn_varlen_func_fa3_explicit_splits_non_tma_and_empty_total_q() -> None:
+    """Explicit num_splits>1 with non-TMA Q/Out and total_q==0 with max_seqlen_q>1."""
+    utils.init_seed(20261221)
+    # Part A: non-TMA-aligned Q and Out with explicit num_splits=8, D=256.
+    dim, kv_len, block_size = 256, 16384, 16
+    q_nc = torch.randn(16, 16, 260, device=device, dtype=torch.bfloat16)[..., :dim]
+    out_nc = torch.empty(16, 16, 260, device=device, dtype=torch.bfloat16)[..., :dim]
+    num_blocks = kv_len // block_size
+    k_p = torch.randn(num_blocks, block_size, 4, dim, device=device, dtype=torch.bfloat16)
+    v_p = torch.randn_like(k_p)
+    cu_q = torch.tensor([0, 16], device=device, dtype=torch.int32)
+    seq_k = torch.tensor([kv_len], device=device, dtype=torch.int32)
+    pages = torch.randperm(num_blocks, device=device, dtype=torch.int32).view(1, -1)
+    scale = dim**-0.5
+    got, lse = flaggems_vllm.flash_attn_varlen_func(
+        q=q_nc,
+        k=k_p,
+        v=v_p,
+        cu_seqlens_q=cu_q,
+        max_seqlen_q=16,
+        max_seqlen_k=kv_len,
+        seqused_k=seq_k,
+        block_table=pages,
+        causal=True,
+        softmax_scale=scale,
+        num_splits=8,
+        out=out_nc,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    assert got.data_ptr() == out_nc.data_ptr()
+    _assert_paged_varlen_matches_ref(
+        q_nc, k_p, v_p, got, lse, [0, 16], [kv_len], pages, True, scale
+    )
+
+    # Part B: total_q == 0 with max_seqlen_q > 1 must not crash TensorDescriptor.
+    q0 = torch.empty((0, 32, 128), device=device, dtype=torch.bfloat16)
+    k0 = torch.randn(128, 16, 8, 128, device=device, dtype=torch.bfloat16)
+    v0 = torch.randn_like(k0)
+    cu0 = torch.tensor([0, 0, 0], device=device, dtype=torch.int32)
+    sk0 = torch.tensor([1024, 1024], device=device, dtype=torch.int32)
+    bt0 = torch.arange(128, device=device, dtype=torch.int32).view(2, 64)
+    out0 = flaggems_vllm.flash_attn_varlen_func(
+        q=q0,
+        k=k0,
+        v=v0,
+        cu_seqlens_q=cu0,
+        max_seqlen_q=1024,
+        max_seqlen_k=1024,
+        seqused_k=sk0,
+        block_table=bt0,
+        causal=True,
+        fa_version=3,
+    )
+    assert out0.shape == (0, 32, 128)
+    out0_lse, lse0 = flaggems_vllm.flash_attn_varlen_func(
+        q=q0,
+        k=k0,
+        v=v0,
+        cu_seqlens_q=cu0,
+        max_seqlen_q=1024,
+        max_seqlen_k=1024,
+        seqused_k=sk0,
+        block_table=bt0,
+        causal=True,
+        return_softmax_lse=True,
+        fa_version=3,
+    )
+    assert out0_lse.shape == (0, 32, 128)
+    assert lse0.shape == (32, 0)

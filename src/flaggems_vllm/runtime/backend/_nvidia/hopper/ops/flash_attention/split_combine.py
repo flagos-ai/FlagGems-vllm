@@ -24,6 +24,9 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.common imp
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.config import (
     combine_launch_plan,
 )
+from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.decode import (
+    _run_compiled_kernel,
+)
 from flaggems_vllm.utils import libentry
 
 
@@ -206,6 +209,7 @@ def combine_persistent_split_kv(
     explicit_split_k_chunk,
     store_lse,
     fixed_splits=False,
+    stream_id=None,
 ):
     """Combine normalized partial O and natural-log LSE tensors."""
 
@@ -225,13 +229,15 @@ def combine_persistent_split_kv(
         if compact_ragged
         else (triton.cdiv(max_seqlen_q, block_m), batch_size, num_heads)
     )
-    return _combine_persistent_split_kv_kernel[grid](
+    counter_arg = output if scheduler_counter is None else scheduler_counter
+    seqused_k_arg = cu_seqlens_q if seqused_k is None else seqused_k
+    args = (
         output,
         softmax_lse,
         partial_out,
         partial_lse,
-        scheduler_counter,
-        seqused_k,
+        counter_arg,
+        seqused_k_arg,
         cu_seqlens_q,
         output.stride(-3),
         output.stride(-2),
@@ -239,12 +245,51 @@ def combine_persistent_split_kv(
         num_heads,
         head_dim,
         total_q,
-        BLOCK_M=block_m,
-        BLOCK_K=block_k,
-        MAX_SPLITS=max_splits,
-        EXPLICIT_SPLIT_K_CHUNK=explicit_split_k_chunk,
-        COMPACT_RAGGED=compact_ragged,
-        STORE_LSE=store_lse,
-        FIXED_SPLITS=fixed_splits,
+        block_m,
+        block_k,
+        max_splits,
+        explicit_split_k_chunk,
+        compact_ragged,
+        store_lse,
+        fixed_splits,
+    )
+    align_mask = (
+        ((output.data_ptr() & 15) == 0)
+        | (((softmax_lse.data_ptr() & 15) == 0) << 1)
+        | (((partial_out.data_ptr() & 15) == 0) << 2)
+        | (((partial_lse.data_ptr() & 15) == 0) << 3)
+        | (((counter_arg.data_ptr() & 15) == 0) << 4)
+        | (((seqused_k_arg.data_ptr() & 15) == 0) << 5)
+        | (((cu_seqlens_q.data_ptr() & 15) == 0) << 6)
+    )
+    stride_sig = (
+        output.stride(-3) == 1,
+        (output.stride(-3) & 15) == 0,
+        output.stride(-2) == 1,
+        (output.stride(-2) & 15) == 0,
+    )
+    cache_key = (
+        "combine_persistent_split_kv",
+        output.device.index,
+        output.dtype,
+        num_heads,
+        head_dim,
+        block_m,
+        block_k,
+        max_splits,
+        explicit_split_k_chunk,
+        compact_ragged,
+        store_lse,
+        fixed_splits,
+        stride_sig,
+        align_mask,
+    )
+    return _run_compiled_kernel(
+        cache_key,
+        _combine_persistent_split_kv_kernel.jit_function,
+        grid,
+        args,
         num_warps=8,
+        device=output.device,
+        stream_id=stream_id,
     )

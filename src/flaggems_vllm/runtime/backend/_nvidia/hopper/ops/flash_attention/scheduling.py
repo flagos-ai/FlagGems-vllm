@@ -45,6 +45,7 @@ def _splits_for_exact_target_wave(base_work: int, num_sms: int) -> int:
     return _splits_for_target_wave(base_work, num_sms)
 
 
+@lru_cache(maxsize=512)
 def select_decode_schedule(
     batch_size, num_heads_k, max_seqlen_k, num_sms, num_splits, allow_split
 ):
@@ -171,6 +172,7 @@ def select_paged_schedule(
         and workload in {"token_query", "short_query"}
         and (workload == "token_query" or is_causal)
         and plain_scores
+        and qo_tma_aligned
     )
     auto_wide_split = (
         num_splits == 0
@@ -184,10 +186,12 @@ def select_paged_schedule(
     if auto_wide_split:
         # Short queries need KV parallelism. Bound the launch by one wave,
         # useful KV work per slice, and the cost of combining partial outputs.
+        min_chunk = 512 if (head_dim == 256 and max_seqlen_k >= 16384) else MIN_AUTO_SPLIT_K
+        target_splits = _splits_for_target_wave(wide_split_work, num_sms)
         split_limit = min(
             64,
-            _ceil_div(max_seqlen_k, MIN_AUTO_SPLIT_K),
-            _splits_for_target_wave(wide_split_work, num_sms),
+            _ceil_div(max_seqlen_k, min_chunk),
+            target_splits,
         )
     base_pack_factor = pack_factor
     paged_prefill = workload == "prefill"
@@ -306,6 +310,18 @@ def select_paged_schedule(
                 # Splitting enabled wide packing and family selection. Resolve
                 # both again without splitting before deriving launch controls.
                 continue
+        elif (
+            split_kv
+            and auto_wide_split
+            and single_long_query
+            and population != "single"
+            and workload == "short_query"
+            and head_dim == 256
+            and (block_size, gqa_ratio) == (32, 8)
+            and is_causal
+            and plain_scores
+        ):
+            persistent_num_splits = min(persistent_num_splits, 6)
         break
 
     paged_gather_mode = PAGED_GATHER_AUTO
@@ -344,7 +360,9 @@ def select_paged_schedule(
         # This one-long-query cohort benefits from page-aligned KV loads.
         paged_gather_mode = PAGED_GATHER_BLOCKWISE
     explicit_split_k_chunk = (
-        MIN_AUTO_SPLIT_K if auto_wide_split else MIN_EXPLICIT_SPLIT_K
+        MIN_AUTO_SPLIT_K
+        if (auto_wide_split and persistent_num_splits != 6)
+        else MIN_EXPLICIT_SPLIT_K
     )
     if (
         split_kv
@@ -358,6 +376,19 @@ def select_paged_schedule(
         # from device KV lengths even when the graph has a larger capacity.
         explicit_split_k_chunk = 128
     if (
+        split_kv
+        and persistent_num_splits == 64
+        and population == "single"
+        and workload == "short_query"
+        and head_dim == 256
+        and block_size == 16
+        and gqa_ratio == 4
+        and total_q == max_seqlen_q
+        and 8 < max_seqlen_q <= 16
+        and max_seqlen_k >= 16384
+    ):
+        explicit_split_k_chunk = 512
+    elif (
         split_kv
         and persistent_num_splits == 32
         and population == "single"
