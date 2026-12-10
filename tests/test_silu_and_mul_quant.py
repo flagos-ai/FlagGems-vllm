@@ -80,6 +80,19 @@ def torch_silu_and_mul_quant(x, scale, out_dtype=torch.float8_e4m3fn):
     return scaled.clamp(-limit, limit).to(out_dtype)
 
 
+def _fp8_step(v):
+    """One e4m3 step at ``v`` (dequantized units of ``v`` itself).
+
+    Mantissa is 3 bits, so the normal field steps by ``2**(exp-3)``; below the
+    smallest normal the subnormal grid is uniform at ``2**-9``.
+    """
+    a = v.abs()
+    e = torch.floor(torch.log2(a.clamp_min(2.0 ** -9)))
+    return torch.where(
+        a >= 2.0 ** -6, torch.pow(2.0, e - 3.0), torch.full_like(a, 2.0 ** -9)
+    )
+
+
 def _check(q, ref, dtype, scale):
     # int8 storage uses a uniform grid, so a one-step difference at a small
     # value is a 100% relative error and the fp8 criterion below would reject
@@ -94,10 +107,17 @@ def _check(q, ref, dtype, scale):
     # Comparing float values also keeps `-0.0` and `+0.0` equal, which the
     # raw fp8 byte comparison would flag as a 128-index difference.
     total = ref.numel()
-    dr = ref.float() * float(scale.reshape(-1)[0].item())
-    dq = q.float() * float(scale.reshape(-1)[0].item())
+    scale_val = float(scale.reshape(-1)[0].item())
+    dr = ref.float() * scale_val
+    dq = q.float() * scale_val
     err = (dq - dr).abs()
-    hard = int((err > 0.25 * dr.abs().clamp_min(1e-6)).sum())
+    # "Two fp8 steps" is a relative statement only above the smallest normal
+    # (2**-6): below it the e4m3 grid is uniform at 2**-9, so a single step is
+    # already 25% of a value near the floor and the relative bound alone would
+    # flag a legitimate rounding difference.  Flag an element only when both
+    # the relative bound and the two-step grid bound are exceeded.
+    step = _fp8_step(dr / scale_val) * scale_val
+    hard = int(((err > 0.25 * dr.abs().clamp_min(1e-6)) & (err > 2.0 * step)).sum())
     assert hard == 0, f"{dtype}: {hard} element(s) deviate by more than two fp8 steps"
     allowed = max(1 if total < 4096 else 0, int(total * 0.001))
     bad = int((err > 0).sum())
