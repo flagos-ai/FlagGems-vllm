@@ -33,6 +33,14 @@ device = runtime.device.name
 vendor_name = runtime.device.vendor_name
 runtime.replace_customized_ops(globals())
 
+if vendor_name in ("hygon", "metax", "mthreads"):
+    from flaggems_vllm import ops as _ops
+
+    # Both public imports use the decode entry selected by the backend registrar.
+    _ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert = (
+        fused_kimi_k3_mla_decode_q_concat_kv_cache_insert  # noqa: F405
+    )
+
 try:
     __version__ = _metadata_version("flaggems_vllm")
 except PackageNotFoundError:
