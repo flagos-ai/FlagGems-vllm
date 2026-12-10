@@ -84,6 +84,8 @@ platforms:
       --ulimit memlock=-1
       --ulimit stack=67108864
     container_volumes: []
+    # The vendor base vLLM image ships torch, Triton and vLLM without flag-gems.
+    install_with_setup_sh: true
     gpu_check_script: tools/gpu_check_hygon.sh
 
   thead:

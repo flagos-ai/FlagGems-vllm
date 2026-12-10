@@ -1252,6 +1252,12 @@ main() {
   if [ "${SKIP_PROJECT}" = "1" ]; then
     warn "skipping FlagGems-vllm installation (SKIP_PROJECT=1)"
   else
+    if [ "${NO_VENV}" = "1" ] \
+        && ! "${PYTHON_BIN}" -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
+      printf "Upgrading setuptools for PEP 660 editable install ..."
+      install_packages "setuptools>=64,<82" wheel packaging
+      ok
+    fi
     printf "Installing FlagGems-vllm editable (--no-deps) ..."
     # Install the project without resolving its dependencies: flag-gems is
     # already installed, and its metadata pins conflict with several vendor
