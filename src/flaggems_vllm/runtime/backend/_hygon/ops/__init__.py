@@ -38,6 +38,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_kv_rope_insert import (
+    fused_deepseek_v4_kv_rope_insert,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
@@ -111,6 +114,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.run_kda_projection_overlap import 
     run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
+    silu_and_mul_quant,
+    silu_and_mul_quant_out,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
 )
@@ -133,6 +140,7 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "fused_add_rms_norm",
+    "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
@@ -175,6 +183,8 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "silu_and_mul_quant",
+    "silu_and_mul_quant_out",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
