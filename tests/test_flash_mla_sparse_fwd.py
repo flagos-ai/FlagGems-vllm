@@ -479,6 +479,134 @@ def test_flash_mla_sparse_flashmla(param: Flashmla_Sparse_Test_Param):
     )
 
 
+def _check_against_torch(q, kv, indices, attn_sink, topk_length, d_v=512):
+    """Run the operator and compare all three outputs with the torch reference."""
+    s_q, h_q, d_qk = q.shape
+    sm_scale = 0.5
+    (
+        ref_output,
+        ref_max_logits,
+        ref_lse,
+    ) = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        s_q,
+        kv.shape[0],
+        h_q,
+        1,
+        d_qk,
+        indices.shape[-1],
+        q,
+        kv,
+        indices,
+        sm_scale,
+        d_v,
+        attn_sink,
+        topk_length,
+    )
+    output, max_logits, lse = flaggems_vllm.flash_mla_sparse_fwd(
+        q, kv, indices, sm_scale, d_v, attn_sink, topk_length
+    )
+    torch.testing.assert_close(
+        output, ref_output, atol=8e-4, rtol=3.01 / 128, equal_nan=False
+    )
+    torch.testing.assert_close(
+        max_logits, ref_max_logits, atol=1e-4, rtol=2.01 / 65536, equal_nan=False
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-4, rtol=2.01 / 65536)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("d_qk", [512, 576])
+@pytest.mark.parametrize("invalid", ["negative", "out_of_range"])
+@pytest.mark.parametrize("have_topk_length", [False, True])
+def test_flash_mla_sparse_leading_block_invalid(d_qk, invalid, have_topk_length):
+    """The first key blocks of every row hold no valid index.
+
+    A kernel that rescales its accumulator against the running max has no max to
+    adopt yet, and must not carry a sentinel into the blocks that follow.
+    """
+    param = Flashmla_Sparse_Test_Param(
+        96,
+        4096,
+        640,
+        h_q=64,
+        d_qk=d_qk,
+        have_attn_sink=True,
+        have_topk_length=have_topk_length,
+    )
+    q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
+        param
+    )
+    # 64 slots cover the first key block of either d_qk.
+    indices[:, :, :64] = -1 if invalid == "negative" else param.s_kv + 5
+    if topk_length is not None:
+        topk_length.clamp_(min=0, max=640)
+    _check_against_torch(q, kv, indices, attn_sink, topk_length)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("d_qk", [512, 576])
+def test_flash_mla_sparse_running_max_jump(d_qk):
+    """The first block scores far below every later one.
+
+    Every score in the first block is 0 and every later one is d_qk / 2, so the
+    running max jumps by 256-288 nats (370-415 in base 2) in one step, beyond
+    what f32 holds for exp2 against the stale max. The result must still be
+    the exact softmax, which is a single value.
+    """
+    s_q, s_kv, topk, block = 96, 4096, 640, 64
+    device = flaggems_vllm.device
+    q = torch.ones((s_q, 64, d_qk), dtype=torch.bfloat16, device=device)
+    kv = torch.ones((s_kv, 1, d_qk), dtype=torch.bfloat16, device=device)
+    kv[:block] = 0
+    # Row ids [0, block) are the low-scoring ones and come first in every row;
+    # the rest are drawn from the high-scoring ids.
+    FlashmlaSparseTestKit._init_seed(7)
+    rest = torch.rand(s_q, s_kv - block, device=device).argsort(dim=-1)
+    rest = (rest[:, : topk - block] + block).to(torch.int32)
+    head = torch.arange(block, dtype=torch.int32, device=device).expand(s_q, block)
+    indices = torch.cat([head, rest], dim=-1).view(s_q, 1, topk).contiguous()
+    attn_sink = torch.zeros((64,), dtype=torch.float32, device=device)
+    _check_against_torch(q, kv, indices, attn_sink, None)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("have_topk_length", [False, True])
+def test_flash_mla_sparse_split_leading_block_invalid(have_topk_length):
+    """Few tokens and a long TOPK split the key blocks over several CTAs.
+
+    Each split starts at its own first block, so a split whose leading block is
+    invalid has to cope the same way a whole row does.
+    """
+    param = Flashmla_Sparse_Test_Param(
+        8,
+        20000,
+        8192,
+        h_q=64,
+        d_qk=512,
+        have_attn_sink=True,
+        have_topk_length=have_topk_length,
+    )
+    q, kv, indices, attn_sink, topk_length = FlashmlaSparseTestKit.make_input_flashmla(
+        param
+    )
+    # Blank out whole stretches so that some splits start on an invalid block.
+    for start in range(0, 8192, 1024):
+        indices[:, :, start : start + 64] = -1
+    _check_against_torch(q, kv, indices, attn_sink, topk_length)
+
+
+@pytest.mark.flash_mla_sparse_fwd
+@pytest.mark.parametrize("d_qk", [512, 576])
+def test_flash_mla_sparse_rows_without_valid_index(d_qk):
+    """Rows with no valid index return O = 0, max_logits = -inf and lse = +inf."""
+    param = Flashmla_Sparse_Test_Param(
+        96, 4096, 640, h_q=64, d_qk=d_qk, have_attn_sink=True
+    )
+    q, kv, indices, attn_sink, _ = FlashmlaSparseTestKit.make_input_flashmla(param)
+    indices[::3] = -1
+    _check_against_torch(q, kv, indices, attn_sink, None)
+
+
 @pytest.mark.flash_mla_sparse_fwd
 def test_flash_mla_sparse_large_kv_offset(monkeypatch):
     if flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available():

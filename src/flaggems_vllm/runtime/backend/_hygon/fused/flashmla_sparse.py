@@ -42,6 +42,7 @@ from typing import Optional, Tuple
 
 import torch
 import triton
+import triton.experimental.tle.language as tle
 import triton.language as tl
 
 from flaggems_vllm.runtime import torch_device_fn
@@ -51,6 +52,8 @@ LOG2E = 1.4426950408889634
 LN2 = tl.constexpr(0.6931471805599453)
 # Finite, so a fully masked block yields no NaN from exp2 without extra selects.
 M_FLOOR = tl.constexpr(-1.0e30)
+# Above this a row's sum has left f32 headroom and the work item is swept again.
+L_LIMIT = tl.constexpr(1.0e19)
 
 BLOCK_H = 64
 # 512 prefers the narrow block (119 -> 45 spills, +3%); at 576 the extra pe
@@ -73,7 +76,8 @@ _WAVES_SINGLE = 1
 _NUM_STAGES = 1
 # Detecting a growing max costs a cross-wave reduction and an s_barrier per
 # iteration, so rescale on a fixed cadence. m_ref lags but m_i still tracks the
-# exact running max, and the epilogue divides the lag back out.
+# exact running max, and the epilogue divides the lag back out. A power of two,
+# since the loop tests the counter against `RESCALE_PERIOD - 1` with a mask.
 RESCALE_PERIOD = 32
 # Read the KV tile twice - transposed for QK, natural for PV - rather than
 # transposing it in registers, which costs an LDS round trip on the critical
@@ -131,6 +135,7 @@ def _hcu_sparse_mla_fwd_kernel(
     DV: tl.constexpr,
     RESCALE_PERIOD: tl.constexpr,
     QK_TRANSPOSED: tl.constexpr,
+    SINGLE_BLOCK: tl.constexpr = False,
 ):
     """One work item: BH heads of one query token over `chunk` key blocks."""
     NHB: tl.constexpr = HQ // BH
@@ -159,7 +164,14 @@ def _hcu_sparse_mla_fwd_kernel(
     else:
         topk_len = TOPK
     lo = split * chunk
-    hi = tl.minimum(lo + chunk, tl.cdiv(topk_len, BK))
+    if SINGLE_BLOCK:
+        # Keep the one-block loop bounds static so the body is peeled even when
+        # topk_length is a runtime tensor. vLLM always passes topk_length; with
+        # a runtime `hi` the compiler emits a real loop around the peeled body
+        # and the TOPK=128 path regresses by ~15%.
+        hi = 1
+    else:
+        hi = tl.minimum(lo + chunk, tl.cdiv(topk_len, BK))
 
     # online softmax in log2 units; m_ref is what the accumulator is carried
     # against, and equals m_i when the rescale period is 0.
@@ -171,87 +183,158 @@ def _hcu_sparse_mla_fwd_kernel(
         accs = accs + (tl.zeros([BH, BD], dtype=tl.float32),)
     t_base = indices + tok * stride_tm
 
-    for ck in range(lo, hi):
-        t_offs = ck * BK + offs_t
-        ids = tl.load(t_base + t_offs, mask=t_offs < topk_len, other=-1)
-        valid = (ids >= 0) & (ids < SKV)
-        ids = tl.where(valid, ids, 0)
-        kv_ptr = kv + ids[:, None].to(tl.int64) * stride_kvn
+    if RESCALE_PERIOD == 0:
+        # Single block: the loop is peeled, so accs and l_i are still zero on
+        # entry and the softmax is exact with nothing to renormalise.
+        for ck in range(lo, hi):
+            t_offs = ck * BK + offs_t
+            ids = tl.load(t_base + t_offs, mask=t_offs < topk_len, other=-1)
+            valid = (ids >= 0) & (ids < SKV)
+            ids = tl.where(valid, ids, 0)
+            kv_ptr = kv + ids[:, None].to(tl.int64) * stride_kvn
 
-        # whole KV rows, one chunk per load: all NBD loads are issued before the
-        # first dot, which is what gives the gather its memory-level parallelism
-        if QK_TRANSPOSED:
-            # Swapping the indices yields [BD, BK] straight from memory, so the
-            # QK operand needs no transpose. PV reads the same bytes back below
-            # in their natural order, from the lines this pass leaves in L1/L2.
-            i64 = ids.to(tl.int64) * stride_kvn
-            base_t = kv + i64[None, :]
-            ks = ()
-            for c in tl.static_range(NBD):
-                ks = ks + (tl.load(base_t + c * BD + offs_d[:, None]),)
-            s = tl.dot(qs[0], ks[0])
-            for c in tl.static_range(1, NBD):
-                s = tl.dot(qs[c], ks[c], s)
-            if DQK == 576:
-                kt = tl.load(kv_ptr + DV + offs_td[None, :])
-                s = tl.dot(qt, tl.trans(kt), s)
-        else:
-            ks = ()
-            for c in tl.static_range(NBD):
-                ks = ks + (tl.load(kv_ptr + c * BD + offs_d[None, :]),)
+            # whole KV rows, one chunk per load: all NBD loads are issued before the
+            # first dot, which is what gives the gather its memory-level parallelism
+            if QK_TRANSPOSED:
+                # Swapping the indices yields [BD, BK] straight from memory, so the
+                # QK operand needs no transpose. PV reads the same bytes back below
+                # in their natural order, from the lines this pass leaves in L1/L2.
+                i64 = ids.to(tl.int64) * stride_kvn
+                base_t = kv + i64[None, :]
+                ks = ()
+                for c in tl.static_range(NBD):
+                    ks = ks + (tl.load(base_t + c * BD + offs_d[:, None]),)
+                s = tl.dot(qs[0], ks[0])
+                for c in tl.static_range(1, NBD):
+                    s = tl.dot(qs[c], ks[c], s)
+                if DQK == 576:
+                    kt = tl.load(kv_ptr + DV + offs_td[None, :])
+                    s = tl.dot(qt, tl.trans(kt), s)
+            else:
+                ks = ()
+                for c in tl.static_range(NBD):
+                    ks = ks + (tl.load(kv_ptr + c * BD + offs_d[None, :]),)
 
-            s = tl.dot(qs[0], tl.trans(ks[0]))
-            for c in tl.static_range(1, NBD):
-                s = tl.dot(qs[c], tl.trans(ks[c]), s)
-            if DQK == 576:
-                kt = tl.load(kv_ptr + DV + offs_td[None, :])
-                s = tl.dot(qt, tl.trans(kt), s)
-        s = tl.where(valid[None, :], s * sm_scale_log2, float("-inf"))
+                s = tl.dot(qs[0], tl.trans(ks[0]))
+                for c in tl.static_range(1, NBD):
+                    s = tl.dot(qs[c], tl.trans(ks[c]), s)
+                if DQK == 576:
+                    kt = tl.load(kv_ptr + DV + offs_td[None, :])
+                    s = tl.dot(qt, tl.trans(kt), s)
+            s = tl.where(valid[None, :], s * sm_scale_log2, float("-inf"))
 
-        # Rescale on a fixed cadence rather than on a data-dependent gate. m_i
-        # stays the exact running max and what max_logits reports; the
-        # accumulator and l_i ride on m_ref, which may trail it by up to
-        # RESCALE_PERIOD blocks, so p is up to 2^period larger than exact -
-        # well inside f32 range, and the epilogue divides it back out.
-        blk_max = tl.max(s, axis=1)
-        if RESCALE_PERIOD == 0:
-            # Peeled single-block path: one iteration, so accs and l_i are still
-            # zero on entry and there is nothing to renormalise.
+            blk_max = tl.max(s, axis=1)
             m_i = tl.maximum(m_i, blk_max)
             m_ref = m_i
-        else:
-            m_i = tl.maximum(m_i, blk_max)
-            # Counted from the work item's first block, so a split never starts
-            # with m_ref at M_FLOOR and overflows. The last block always
-            # rescales, so that p is cast to bf16 against the exact max.
-            if ((ck - lo) % RESCALE_PERIOD == 0) | (ck == hi - 1):
-                alpha = tl.math.exp2(m_ref - m_i)
-                l_i = l_i * alpha
-                rescaled = ()
-                for c in tl.static_range(NBD):
-                    rescaled = rescaled + (accs[c] * alpha[:, None],)
-                accs = rescaled
-                m_ref = m_i
-
-        if RESCALE_PERIOD == 0:
             # m_ref is m_i here; naming it would keep a second copy live.
             p = tl.math.exp2(s - m_i[:, None])
-        else:
-            p = tl.math.exp2(s - m_ref[:, None])
-        l_i += tl.sum(p, axis=1)
-        pb = p.to(tl.bfloat16)
-        if QK_TRANSPOSED:
-            # PV wants the natural [BK, BD]; re-read it. The first pass left it
-            # in L1/L2, so this is a hit rather than a second trip to DRAM.
-            pvp = kv + i64[:, None] + offs_d[None, :]
-            updated = ()
-            for c in tl.static_range(NBD):
-                updated = updated + (tl.dot(pb, tl.load(pvp + c * BD), accs[c]),)
-        else:
-            updated = ()
-            for c in tl.static_range(NBD):
-                updated = updated + (tl.dot(pb, ks[c], accs[c]),)
-        accs = updated
+            l_i += tl.sum(p, axis=1)
+            pb = p.to(tl.bfloat16)
+            if QK_TRANSPOSED:
+                # PV wants the natural [BK, BD]; re-read it. The first pass left it
+                # in L1/L2, so this is a hit rather than a second trip to DRAM.
+                pvp = kv + i64[:, None] + offs_d[None, :]
+                updated = ()
+                for c in tl.static_range(NBD):
+                    updated = updated + (tl.dot(pb, tl.load(pvp + c * BD), accs[c]),)
+            else:
+                updated = ()
+                for c in tl.static_range(NBD):
+                    updated = updated + (tl.dot(pb, ks[c], accs[c]),)
+            accs = updated
+    else:
+        # Multi-block. The fixed-period rescale normally keeps l_i inside f32. If
+        # a row's running max jumped far enough within one period to overflow it,
+        # sweep the work item once more with a rescale on every block (cad == 0).
+        # The body repeats the one above instead of sharing it: a helper costs
+        # 2-19x. `again` is uniform and false for any input that stays in range.
+        cad = RESCALE_PERIOD - 1
+        again = True
+        while again:
+            for ck in range(lo, hi):
+                t_offs = ck * BK + offs_t
+                ids = tl.load(t_base + t_offs, mask=t_offs < topk_len, other=-1)
+                valid = (ids >= 0) & (ids < SKV)
+                ids = tl.where(valid, ids, 0)
+                kv_ptr = kv + ids[:, None].to(tl.int64) * stride_kvn
+
+                # KV gather and both dots as in the single-block body.
+                if QK_TRANSPOSED:
+                    i64 = ids.to(tl.int64) * stride_kvn
+                    base_t = kv + i64[None, :]
+                    ks = ()
+                    for c in tl.static_range(NBD):
+                        ks = ks + (tl.load(base_t + c * BD + offs_d[:, None]),)
+                    s = tl.dot(qs[0], ks[0])
+                    for c in tl.static_range(1, NBD):
+                        s = tl.dot(qs[c], ks[c], s)
+                    if DQK == 576:
+                        kt = tl.load(kv_ptr + DV + offs_td[None, :])
+                        s = tl.dot(qt, tl.trans(kt), s)
+                else:
+                    ks = ()
+                    for c in tl.static_range(NBD):
+                        ks = ks + (tl.load(kv_ptr + c * BD + offs_d[None, :]),)
+
+                    s = tl.dot(qs[0], tl.trans(ks[0]))
+                    for c in tl.static_range(1, NBD):
+                        s = tl.dot(qs[c], tl.trans(ks[c]), s)
+                    if DQK == 576:
+                        kt = tl.load(kv_ptr + DV + offs_td[None, :])
+                        s = tl.dot(qt, tl.trans(kt), s)
+                s = tl.where(valid[None, :], s * sm_scale_log2, float("-inf"))
+
+                # Rescale on a fixed cadence rather than on a data-dependent gate. m_i
+                # stays the exact running max and what max_logits reports; the
+                # accumulator and l_i ride on m_ref, which may trail it by up to
+                # RESCALE_PERIOD blocks, so p is up to 2^period larger than exact -
+                # well inside f32 range, and the epilogue divides it back out.
+                blk_max = tl.max(s, axis=1)
+                m_i = tl.maximum(m_i, blk_max)
+                # A work item whose first block has no valid index has no
+                # accumulator or sum to rescale yet. Adopt the first finite max
+                # instead of keeping m_ref at M_FLOOR, where exp2(s - m_ref)
+                # overflows on the next block.
+                m_ref = tl.where(m_ref <= M_FLOOR * 0.5, m_i, m_ref)
+                # Counted from the work item's first block, so a split never starts
+                # with m_ref at M_FLOOR and overflows. The last block always
+                # rescales, so that p is cast to bf16 against the exact max.
+                if (((ck - lo) & cad) == 0) | (ck == hi - 1):
+                    alpha = tl.math.exp2(m_ref - m_i)
+                    l_i = l_i * alpha
+                    rescaled = ()
+                    for c in tl.static_range(NBD):
+                        rescaled = rescaled + (accs[c] * alpha[:, None],)
+                    accs = rescaled
+                    m_ref = m_i
+
+                p = tl.math.exp2(s - m_ref[:, None])
+                l_i += tl.sum(p, axis=1)
+                pb = p.to(tl.bfloat16)
+                if QK_TRANSPOSED:
+                    pvp = kv + i64[:, None] + offs_d[None, :]
+                    updated = ()
+                    for c in tl.static_range(NBD):
+                        updated = updated + (
+                            tl.dot(pb, tl.load(pvp + c * BD), accs[c]),
+                        )
+                else:
+                    updated = ()
+                    for c in tl.static_range(NBD):
+                        updated = updated + (tl.dot(pb, ks[c], accs[c]),)
+                accs = updated
+            again = False
+            if cad != 0:
+                again = tl.max((~(l_i <= L_LIMIT)).to(tl.int32), axis=0) > 0
+                if again:
+                    cad = 0
+                    m_i = tl.full([BH], M_FLOOR, dtype=tl.float32)
+                    m_ref = tl.full([BH], M_FLOOR, dtype=tl.float32)
+                    l_i = tl.zeros([BH], dtype=tl.float32)
+                    fresh = ()
+                    for _c in tl.static_range(NBD):
+                        fresh = fresh + (tl.zeros([BH, BD], dtype=tl.float32),)
+                    accs = fresh
 
     row_valid = l_i > 0
     inv_l = tl.where(row_valid, 1.0 / l_i, 0.0)
@@ -272,6 +355,174 @@ def _hcu_sparse_mla_fwd_kernel(
         if HAVE_ATTN_SINK:
             sink = tl.load(attn_sink + h0 + offs_h)
             # no valid key: lse_i = -inf, sink - lse_i is NaN for sink = -inf
+            factor = tl.where(
+                row_valid, factor / (1.0 + tl.math.exp(sink - lse_i)), 0.0
+            )
+        tl.store(
+            max_logits + tok * stride_mm + h0 + offs_h,
+            tl.where(row_valid, m_i * LN2, float("-inf")),
+        )
+        tl.store(
+            lse + tok * stride_lm + h0 + offs_h,
+            tl.where(row_valid, lse_i, float("inf")),
+        )
+        o_ptr = output + tok * stride_om + (h0 + offs_h)[:, None] * stride_oh
+        for c in tl.static_range(NBD):
+            tl.store(
+                o_ptr + c * BD + offs_d[None, :],
+                (accs[c] * factor[:, None]).to(tl.bfloat16),
+            )
+
+
+@triton.jit
+def _hcu_sparse_mla_lds_fwd(
+    q,
+    kv,
+    indices,
+    attn_sink,
+    topk_length,
+    sm_scale_log2,
+    output,
+    max_logits,
+    lse,
+    o_part,
+    ml_part,
+    stride_qm,
+    stride_qh,
+    stride_kvn,
+    stride_tm,
+    stride_om,
+    stride_oh,
+    stride_mm,
+    stride_lm,
+    SKV,
+    TOPK,
+    nsplit,
+    chunk,
+    HQ: tl.constexpr,
+    DQK: tl.constexpr,
+    HAVE_ATTN_SINK: tl.constexpr,
+    HAVE_TOPK_LENGTH: tl.constexpr,
+    PARTIAL: tl.constexpr,
+    BH: tl.constexpr,
+    BK: tl.constexpr,
+    BD: tl.constexpr,
+    DV: tl.constexpr,
+    RESCALE_PERIOD: tl.constexpr,
+):
+    """`_hcu_sparse_mla_fwd_kernel` with the KV tile staged in LDS.
+
+    The rows are gathered once into LDS, read transposed for QK and in their
+    natural order for PV, instead of being gathered twice from memory.
+    """
+    NHB: tl.constexpr = HQ // BH
+    NBD: tl.constexpr = DV // BD
+    offs_h = tl.arange(0, BH)
+    offs_d = tl.arange(0, BD)
+    offs_t = tl.arange(0, BK)
+    item = tl.program_id(0)
+    hb = item % NHB
+    ts = item // NHB
+    split = ts % nsplit
+    tok = (ts // nsplit).to(tl.int64)
+    h0 = hb * BH
+    q_ptr = q + tok * stride_qm + (h0 + offs_h)[:, None] * stride_qh
+    qs = ()
+    for c in tl.static_range(NBD):
+        qs = qs + (tl.load(q_ptr + c * BD + offs_d[None, :]),)
+    if HAVE_TOPK_LENGTH:
+        topk_len = tl.minimum(tl.maximum(tl.load(topk_length + tok), 0), TOPK)
+    else:
+        topk_len = TOPK
+    lo = split * chunk
+    hi = tl.minimum(lo + chunk, tl.cdiv(topk_len, BK))
+    m_i = tl.full([BH], M_FLOOR, dtype=tl.float32)
+    m_ref = tl.full([BH], M_FLOOR, dtype=tl.float32)
+    l_i = tl.zeros([BH], dtype=tl.float32)
+    accs = ()
+    for _c in tl.static_range(NBD):
+        accs = accs + (tl.zeros([BH, BD], dtype=tl.float32),)
+    t_base = indices + tok * stride_tm
+    bufs = ()
+    for _c in tl.static_range(NBD):
+        bufs = bufs + (
+            tle.gpu.alloc(
+                [BK, BD],
+                dtype=tl.bfloat16,
+                layout=None,
+                scope=tle.gpu.smem,
+                nv_mma_shared_layout=False,
+            ),
+        )
+    cad = RESCALE_PERIOD - 1 if RESCALE_PERIOD > 0 else 0
+    again = True
+    while again:
+        for ck in range(lo, hi):
+            t_offs = ck * BK + offs_t
+            ids = tl.load(t_base + t_offs, mask=t_offs < topk_len, other=-1)
+            valid = (ids >= 0) & (ids < SKV)
+            ids = tl.where(valid, ids, 0)
+            kv_ptr = kv + ids[:, None].to(tl.int64) * stride_kvn
+            for c in tl.static_range(NBD):
+                tle.gpu.copy(
+                    kv_ptr + c * BD + offs_d[None, :],
+                    bufs[c],
+                    [BK, BD],
+                    is_async=True,
+                )
+            tle.gpu.async_commit_group()
+            tle.gpu.async_wait_group(0)
+            tl.debug_barrier()
+            s = tl.zeros([BH, BK], dtype=tl.float32)
+            for c in tl.static_range(NBD):
+                k = tl.trans(tl.load(tle.gpu.local_ptr(bufs[c])))
+                s = tl.dot(qs[c], k, s)
+            s = tl.where(valid[None, :], s * sm_scale_log2, float("-inf"))
+            blk_max = tl.max(s, axis=1)
+            m_i = tl.maximum(m_i, blk_max)
+            m_ref = tl.where(m_ref <= M_FLOOR * 0.5, m_i, m_ref)
+            if (((ck - lo) & cad) == 0) | (ck == hi - 1):
+                alpha = tl.math.exp2(m_ref - m_i)
+                l_i = l_i * alpha
+                rs = ()
+                for c in tl.static_range(NBD):
+                    rs = rs + (accs[c] * alpha[:, None],)
+                accs = rs
+                m_ref = m_i
+            p = tl.math.exp2(s - m_ref[:, None])
+            l_i += tl.sum(p, axis=1)
+            pb = p.to(tl.bfloat16)
+            upd = ()
+            for c in tl.static_range(NBD):
+                v = tl.load(tle.gpu.local_ptr(bufs[c]))
+                upd = upd + (tl.dot(pb, v, accs[c]),)
+            accs = upd
+        again = False
+        if cad != 0:
+            again = tl.max((~(l_i <= L_LIMIT)).to(tl.int32), axis=0) > 0
+            if again:
+                cad = 0
+                m_i = tl.full([BH], M_FLOOR, dtype=tl.float32)
+                m_ref = tl.full([BH], M_FLOOR, dtype=tl.float32)
+                l_i = tl.zeros([BH], dtype=tl.float32)
+                fresh = ()
+                for _c in tl.static_range(NBD):
+                    fresh = fresh + (tl.zeros([BH, BD], dtype=tl.float32),)
+                accs = fresh
+    row_valid = l_i > 0
+    inv_l = tl.where(row_valid, 1.0 / l_i, 0.0)
+    if PARTIAL:
+        prow = (tok * nsplit + split) * HQ + h0 + offs_h
+        op_ptr = o_part + prow[:, None] * DV
+        for c in tl.static_range(NBD):
+            tl.store(op_ptr + c * BD + offs_d[None, :], accs[c] * inv_l[:, None])
+        tl.store(ml_part + prow * 2, m_ref if RESCALE_PERIOD > 0 else m_i)
+        tl.store(ml_part + prow * 2 + 1, l_i)
+    else:
+        lse_i = (m_i + tl.math.log2(l_i)) * LN2
+        factor = inv_l
+        if HAVE_ATTN_SINK:
+            sink = tl.load(attn_sink + h0 + offs_h)
             factor = tl.where(
                 row_valid, factor / (1.0 + tl.math.exp(sink - lse_i)), 0.0
             )
@@ -354,6 +605,7 @@ def _hcu_sparse_mla_combine_kernel(
 
 # LibEntry caches compiled kernels by argument values, not by launch options.
 _FWD_KERNEL = libentry()(_hcu_sparse_mla_fwd_kernel)
+_LDS_FWD_KERNEL = libentry()(_hcu_sparse_mla_lds_fwd)
 
 
 @functools.lru_cache(maxsize=None)
@@ -713,8 +965,69 @@ def flash_mla_sparse_fwd(
             chunk,
         )
 
+    # The KV tile fits in LDS whole only at this block size. Keeping it there
+    # lets QK and PV read the gathered rows once instead of twice, which is the
+    # difference between the two layouts' gather traffic.
+    lds_tile = DQK == DV == 512 and nsplit == 1 and chunk > 1
+
     def _fwd_launch():
         fwd_options = _backend_launch_options(DQK, nsplit > 1, chunk == 1)
+        if lds_tile:
+            # The tile is [16, 512] in LDS; split the work item's key range at
+            # the same 16-row granularity.
+            lds_chunk = triton.cdiv(chunk * block_k, 16)
+            # The tile is written through a TLE local buffer, which owns the
+            # shared layout; the register-transpose path assumes a plain
+            # converted tensor and must stay off.
+            lds_options = {
+                k: v
+                for k, v in fwd_options.items()
+                if k not in ("in_thread_transpose", "fold_load_to_dot_operand")
+            }
+            return _LDS_FWD_KERNEL[(SQ * (HQ // BLOCK_H),)](
+                q,
+                kv,
+                indices,
+                attn_sink,
+                topk_length,
+                sm_scale * LOG2E,
+                output,
+                max_logits,
+                lse,
+                output,
+                output,
+                q_s0,
+                q_s1,
+                kv_s0,
+                idx_s0,
+                out_s0,
+                out_s1,
+                ml_s0,
+                lse_s0,
+                SKV,
+                TOPK,
+                nsplit,
+                lds_chunk,
+                HQ=HQ,
+                DQK=DQK,
+                HAVE_ATTN_SINK=attn_sink is not None,
+                HAVE_TOPK_LENGTH=topk_length is not None,
+                PARTIAL=False,
+                BH=BLOCK_H,
+                BK=16,
+                BD=128,
+                DV=DV,
+                RESCALE_PERIOD=RESCALE_PERIOD if lds_chunk > 1 else 0,
+                num_warps=_NUM_WARPS,
+                num_stages=_NUM_STAGES,
+                waves_per_eu=1,
+                # Tuned for this kernel: ds32 beats ds80 by 0.5% and ds2-4 by 2.5%.
+                **dict(
+                    lds_options,
+                    tle_lds_dot_operands=True,
+                    sched_latency="mmac5-ds32",
+                ),
+            )
         return _FWD_KERNEL[(SQ * nsplit * (HQ // BLOCK_H),)](
             *_fwd_args(),
             HQ=HQ,
@@ -727,6 +1040,7 @@ def flash_mla_sparse_fwd(
             BD=block_d,
             DV=DV,
             RESCALE_PERIOD=RESCALE_PERIOD if chunk > 1 else 0,
+            SINGLE_BLOCK=chunk == 1 and nsplit == 1,
             # Only where the loop actually iterates: with one key block the tile
             # is never re-read from cache, so the second read is a second miss
             # (0.831x -> 0.735x on the TOPK=128 band) while TOPK=640 gains
