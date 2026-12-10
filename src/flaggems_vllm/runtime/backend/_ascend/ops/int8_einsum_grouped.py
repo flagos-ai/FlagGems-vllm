@@ -108,12 +108,8 @@ def _copy_chunk_to_l1(
     BN: tl.constexpr,
     TRANSPOSED: tl.constexpr,
 ):
-    xa = (
-        X + x_head_off + row.to(tl.int64) * X_STRIDE_B + chunk * _L1_CHUNK_K
-    ).to(tl.uint64)
-    ya = (
-        Y + y_head_off + col.to(tl.int64) * K_DIM + chunk * _L1_CHUNK_K
-    ).to(tl.uint64)
+    xa = X + x_head_off + row.to(tl.int64) * X_STRIDE_B + chunk * _L1_CHUNK_K
+    ya = Y + y_head_off + col.to(tl.int64) * K_DIM + chunk * _L1_CHUNK_K
     if TRANSPOSED:
         # Computing Y @ X^T puts the N tile on L0A and the M tile on L0B so
         # each sub-vector consumes one weight scale block along its inner axis.
@@ -207,7 +203,7 @@ def _cube_mmad_chunk4(
         c_fix = tl.reshape(tle.dsa.to_tensor(acc, writable=False), (N // 16, M, 16))
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
-            (p_ptr + ks * tile_elems).to(tl.uint64),
+            p_ptr + ks * tile_elems,
             c_fix,
             N,
             M,
@@ -963,6 +959,7 @@ def grouped_int8_einsum(x, xs, y, ys, output):
             CORES=cube_cores,
             enable_auto_bind_sub_block=False,
             disable_auto_inject_block_sync=True,
+            enable_legacy_insert_load_store_for_mix_cv=True,
             multibuffer=False,
         )
         _split_vec_kernel[(vec_cores,)](
@@ -1019,5 +1016,6 @@ def grouped_int8_einsum(x, xs, y, ys, output):
         CORES=cube_cores,
         enable_auto_bind_sub_block=False,
         disable_auto_inject_block_sync=True,
+        enable_legacy_insert_load_store_for_mix_cv=True,
         multibuffer=False,
     )
