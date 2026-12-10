@@ -19,6 +19,7 @@ of the projection is the documented numeric boundary of this implementation.
 """
 
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -132,6 +133,24 @@ _HC_CASES = [1, 4] if QUICK_MODE else [1, 2, 4, 8]
 # ---------------------------------------------------------------------------
 
 
+@contextmanager
+def _ieee_fp32_matmul():
+    """Keep the reference GEMM in full fp32 for the duration of the block.
+
+    Some CI runners (and the MetaX torch build there) enable TF32 globally.
+    The reference post would then pick up the reduced-precision ``bmm``
+    rounding, while the Triton kernel accumulates in fp32; near a collapse
+    cancellation the difference is amplified past the bf16 tolerance even
+    though the operator itself is no less accurate than the fp32 reference.
+    """
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
 def _norm_ref(layer_input, norm_weight, norm_eps):
     if norm_weight is None:
         return layer_input
@@ -175,9 +194,10 @@ def mhc_shifted_post_pre_ref(
     The projection materialises in bfloat16 before the RMS scaling, which is the
     numeric boundary the Triton kernel reproduces.
     """
-    residual_cur = mhc_post_ref(
-        x, residual, post_layer_mix, comb_res_mix, mix_layout=MixLayout.TRANSPOSED
-    )
+    with _ieee_fp32_matmul():
+        residual_cur = mhc_post_ref(
+            x, residual, post_layer_mix, comb_res_mix, mix_layout=MixLayout.TRANSPOSED
+        )
     hc = residual.shape[-2]
     hidden_size = residual.shape[-1]
     flat = residual_cur.flatten(-2).bfloat16()
