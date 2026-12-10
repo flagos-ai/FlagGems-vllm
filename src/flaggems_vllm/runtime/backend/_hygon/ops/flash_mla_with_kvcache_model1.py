@@ -1622,7 +1622,7 @@ def attention_raw_resident(
         logs = tl.where(den != 0, tl.fma(m, scale_log2, tl.log2(den)), float("-inf"))
         natural = tl.where(den > 0, logs * 0.6931471805599453, float("inf"))
         if FIXED_TILES:
-            whole = FIXED_SPLITS == 1
+            whole: tl.constexpr = FIXED_SPLITS == 1
         elif MAX_SHAPE:
             whole = tl.load(prefix + b + 1) - tl.load(prefix + b) == 1
         else:
@@ -1695,6 +1695,9 @@ def sparse_decode_native_flow(
     # compute unit (measured as64), independently of the BW1000 PR policy.
     parts = torch.cuda.get_device_properties(q.device).multi_processor_count
     max_shape = not extra and parts == 64 and batch in (16, 24, 32) and topk == 2 * bk
+    # For these unsplit main requests, the native payload covers both tiles,
+    # and its remaining budget is too small to start the next request.
+    unsplit = max_shape
     analytic = (
         parts == 64
         and topk == 128
@@ -1735,11 +1738,19 @@ def sparse_decode_native_flow(
                     "BW1101 FlashMLA requires FlagTree TLE support for "
                     + ", ".join(_BW1101_TLE_PRIMITIVES)
                 )
+        partial = partial_lse = None
+        if not unsplit:
+            partial = torch.empty(
+                (segment_slots, 64, 512), dtype=torch.float32, device=q.device
+            )
+            partial_lse = torch.empty(
+                (segment_slots, 64), dtype=torch.float32, device=q.device
+            )
         workspace = (
             torch.empty((parts, 8), dtype=torch.int32, device=q.device),
             torch.empty(batch + 1, dtype=torch.int32, device=q.device),
-            torch.empty((batch + parts, 64, 512), dtype=torch.float32, device=q.device),
-            torch.empty((batch + parts, 64), dtype=torch.float32, device=q.device),
+            partial,
+            partial_lse,
             (
                 torch.empty(0, dtype=torch.int32, device=q.device)
                 if max_shape
@@ -1792,9 +1803,6 @@ def sparse_decode_native_flow(
     # All maximum-capacity tiles are scheduled. Kernels read live lengths and
     # mask invalid entries, including when lengths change during graph replay.
     sink = attn_sink if attn_sink is not None else lse
-    # For these unsplit main requests, the native payload covers both tiles,
-    # and its remaining budget is too small to start the next request.
-    unsplit = max_shape
     fixed_tiles = 2 if unsplit else 0
     fixed_splits = 1 if unsplit else 0
     if use_legacy_prefill:

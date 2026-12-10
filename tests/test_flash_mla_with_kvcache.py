@@ -586,6 +586,17 @@ def test_sparse_decode_model1_bw1101(param):
     assert lse.shape == (param.batch, 64, 1)
     assert lse.dtype == torch.float32
     assert meta._bw1101_pipeline == "native_flow"
+    workspace = meta._native_flow_workspace
+    partial, partial_lse = workspace[2:4]
+    if not param.extra_topk and param.batch in (16, 24, 32):
+        assert meta._bw1101_combine == "single_partition"
+        assert partial is None and partial_lse is None
+    else:
+        assert meta._bw1101_combine == "launched"
+        slots = param.batch + meta.tile_scheduler_metadata.shape[0]
+        assert partial.shape == (slots, 64, 512)
+        assert partial_lse.shape == (slots, 64)
+        assert partial.dtype == partial_lse.dtype == torch.float32
     if param.batch == 32 and param.extra_topk:
         assert meta._bw1101_cta_order == "head_then_longest_segment"
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
@@ -595,6 +606,7 @@ def test_sparse_decode_model1_bw1101(param):
     # Repeat both normal entry points with the same metadata and output storage.
     expected, expected_lse = native.flash_mla_with_kvcache(*args, native_meta, **kwargs)
     actual, lse = triton_flash_mla(*args, meta, out=out_buffer, **kwargs)
+    assert meta._native_flow_workspace is workspace
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
     torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
 
