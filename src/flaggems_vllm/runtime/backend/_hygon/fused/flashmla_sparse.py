@@ -696,13 +696,17 @@ def _cu_count(device_index: int) -> int:
 # name everything the rest of the tuple fixes.
 _LAUNCH_CACHE = {}
 
-# Argument layout of the generated C entry point, which `HIPLauncher.__call__`
-# only prefixes two fixed values onto:
+# Argument layout of the generated C entry point. `HIPLauncher.__call__` adds
+# the cooperative-launch flag and the profile scratch in front of the call, so
+# what it receives is:
 #
-#   launch(coop, gridX, gridY, gridZ, stream, function, profile_scratch,
-#          packed_metadata, launch_metadata, enter_hook, exit_hook, *kernel_args)
+#   __call__(gridX, gridY, gridZ, stream, function, packed_metadata,
+#            launch_metadata, enter_hook, exit_hook, *kernel_args)
 #
-# so kernel argument i sits at _ARG0 + i and the stream at _STREAM_SLOT.
+# and the C entry it forwards to is (coop, *that, with profile_scratch after
+# function). Kernel argument i therefore sits at _ARG0 + i and the stream at
+# _STREAM_SLOT. This layout is the runtime's; FlagTree main has since inserted
+# a global_scratch pointer after function, which shifts _ARG0.
 _STREAM_SLOT = 4
 _ARG0 = 11
 
