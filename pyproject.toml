@@ -88,12 +88,15 @@ hygon = [
 mthreads = [
     # Native benchmark providers require the MUSA extensions in vendor TVM FFI.
     "mate==0.2.8.post2",
+    "mate-mubin==0.2.8.post2",
+    # vLLM-MUSA's FlashMLA baseline imports this MATE-backed interface package.
+    "flash-mla==0.2.8.post2+musa",
     "tilelang-musa==0.1.12+musa.5",
     "apache-tvm-ffi==0.1.11.post1+musa.1",
     # optest prepares the image-provided torchada before installing this extra.
     # tvm_ffi imports ml_dtypes from its Cython init without declaring it, and
     # ml_dtypes 0.6 requires NumPy 2; the MUSA image provides NumPy 1.26.
-    "ml_dtypes<0.6",
+    "ml_dtypes==0.5.4",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -120,7 +123,7 @@ exclude-dependencies = [
     # Transitive pins of the plugin wheels: letting them resolve downgrades the
     # base image, including the "+flagos" rebuilds only the vendor images ship.
     "torch_musa", "deep_ep",
-    "flash_attn_3", "flash_mla", "deep-gemm", "sageattention",
+    "flash_attn_3", "deep-gemm", "sageattention",
 ]
 
 no-build-isolation-package = ["vllm-musa"]
@@ -128,8 +131,10 @@ no-build-isolation-package = ["vllm-musa"]
 [tool.uv.sources]
 aiter-dtk = { path = "tools/aiter_wrapper" }
 vllm-musa = { path = "tools/vllm_musa_wrapper" }
-tilelang-musa = { index = "mthreads" }
+tilelang-musa = { index = "mthreads", extra = "mthreads" }
 mate = { index = "mthreads", extra = "mthreads" }
+mate-mubin = { index = "mthreads", extra = "mthreads" }
+flash-mla = { index = "mthreads", extra = "mthreads" }
 apache-tvm-ffi = { index = "mthreads", extra = "mthreads" }
 
 [[tool.uv.index]]
