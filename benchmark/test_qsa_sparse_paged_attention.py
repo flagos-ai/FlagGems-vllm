@@ -15,7 +15,6 @@
 """QSA performance against a vendor-native op or collected NVIDIA baseline."""
 
 import inspect
-import math
 import sys
 from base64 import urlsafe_b64encode
 from contextlib import ExitStack
@@ -24,8 +23,6 @@ from hashlib import sha256
 from importlib import import_module, metadata
 from itertools import accumulate, groupby
 from pathlib import Path
-from statistics import median
-from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pytest
@@ -136,19 +133,12 @@ def test_qsa_sparse_paged_attention_benchmark():
 
 class _RecordedQSABenchmark(base.Benchmark):
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
-    DEFAULT_SHAPES = workload.REPRESENTATIVE_RECORDS
+    DEFAULT_SHAPES = ()
     DEFAULT_SHAPE_DESC = "query rows, physical KV pages, requests, recorded call count"
 
     def set_shapes(self, shape_file_path=None):
-        path = Path(shape_file_path or self.DEFAULT_SHAPE_FILES)
-        super().set_shapes(str(path))
-        if (
-            path.resolve() == Path(self.DEFAULT_SHAPE_FILES).resolve()
-            and base.Config.bench_level == base.consts.BenchLevel.COMPREHENSIVE
-            and not base.Config.query
-        ):
-            self.shapes = workload.RECORDS
-        if any(
+        super().set_shapes(shape_file_path or self.DEFAULT_SHAPE_FILES)
+        if not self.shapes or any(
             len(shape) != 4
             or any(not isinstance(dim, int) or dim < 1 for dim in shape)
             or shape[2] > shape[0]
@@ -159,9 +149,8 @@ class _RecordedQSABenchmark(base.Benchmark):
 
 class AscendQSARecordedBenchmark(_RecordedQSABenchmark):
     def ascend_cases(self):
-        recorded_ids = {tuple(case[1:]): case[0] for case in workload.ASCEND_RECORDS}
-        for index, shape in enumerate(self.shapes, len(workload.RECORDS) + 1):
-            yield (recorded_ids.get(shape, index), *shape)
+        for index, shape in enumerate(self.shapes, 1):
+            yield (index, *shape)
 
 
 class VendorQSASparsePagedAttentionBenchmark(_RecordedQSABenchmark):
@@ -215,7 +204,6 @@ def _check_metax_compiler():
         installed = metadata.distribution("flagtree")
     except metadata.PackageNotFoundError:
         installed = None
-    version = installed.version if installed else None
     record = (
         next(
             (
@@ -233,9 +221,6 @@ def _check_metax_compiler():
         if record.hash is not None and record.hash.mode == "sha256":
             actual = urlsafe_b64encode(sha256(path.read_bytes()).digest()).decode()
             active = active or actual.rstrip("=") == record.hash.value
-    print(
-        f"MetaX QSA compiler: Triton {triton.__version__} ({path}), FlagTree {version}"
-    )
     if not active:
         pytest.fail("Load the MetaX build of FlagTree Triton to run this benchmark")
 
@@ -365,10 +350,6 @@ def test_qsa_metax_small_benchmark(prefill):
         assert (
             base.Config.mode == base.consts.BenchMode.CUDAGRAPH
         ), "Use --mode cudagraph"
-    source = Path(inspect.getsourcefile(vendor))
-    print(
-        f"MetaX QSA baseline: {source} sha256={sha256(source.read_bytes()).hexdigest()}"
-    )
     backend = import_module(
         "flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention"
     )
@@ -597,45 +578,19 @@ class AscendQSASmallBenchmark(AscendQSARecordedBenchmark):
 
     def get_input_iter(self, dtype):
         for case in self.ascend_cases():
-            if (case[1] == case[3]) != (self.path == "gbsa"):
+            _, rows, _, requests, _ = case
+            is_decode = rows == requests
+            if is_decode != (self.path == "gbsa"):
                 continue
             self.current_case = case
             inputs = workload.build_ascend_case(self.path, case, flaggems_vllm.device)
             q = inputs[0]
             reference = torch.empty_like(q)
             output = torch.empty_like(q)
-            print(
-                f"QSA {self.path} case={case[0]} T={case[1]} requests={case[3]}",
-                flush=True,
-            )
             self.torch_op(*inputs, reference)
             self.gems_op(*inputs, output)
             torch.testing.assert_close(output, reference, atol=0.02, rtol=0.016)
             yield (*inputs, output)
-
-    def get_latency(self, op, *args, **kwargs):
-        if base.Config.mode != base.consts.BenchMode.KERNEL:
-            return super().get_latency(op, *args, **kwargs)
-        import math
-        from tempfile import TemporaryDirectory
-
-        from triton.backends.ascend.testing import do_bench_npu
-
-        for attempt in range(2):
-            with TemporaryDirectory(prefix="qsa_capture_") as profile:
-                latency = do_bench_npu(
-                    lambda: op(*args, **kwargs),
-                    warmup=0,
-                    active=1,
-                    prof_dir=profile,
-                )
-            if math.isfinite(latency) and latency > 0:
-                return latency
-            print(
-                f"QSA {self.path} invalid profiler capture {attempt + 1}: {latency}",
-                flush=True,
-            )
-        raise RuntimeError("No valid NPU kernel timing")
 
 
 @pytest.mark.qsa_sparse_paged_attention
@@ -844,27 +799,7 @@ class AscendQSAAutoBenchmark(AscendQSARecordedBenchmark):
                 "correctness": "matched_vendor_and_fp32_sample",
                 "timing_boundary": "device_preparation_attention_and_merge",
             }
-            print(
-                f"QSA routes {case_id}: {vendor_trace} vs {candidate_trace}", flush=True
-            )
             yield output, {"vendor": vendor, "candidate": candidate}
-
-    def get_latency(self, op, *args, **kwargs):
-        if base.Config.mode != base.consts.BenchMode.KERNEL:
-            return super().get_latency(op, *args, **kwargs)
-        from triton.backends.ascend.testing import do_bench_npu
-
-        samples = []
-        for _ in range(5):
-            with TemporaryDirectory(prefix="qsa_auto_capture_") as profile:
-                latency = do_bench_npu(
-                    lambda: op(*args, **kwargs), warmup=0, active=1, prof_dir=profile
-                )
-            if latency is not None and math.isfinite(latency) and latency > 0:
-                samples.append(latency)
-                if len(samples) == 2:
-                    return median(samples)
-        raise RuntimeError(f"Insufficient valid NPU kernel timing samples: {samples}")
 
 
 @pytest.mark.qsa_sparse_paged_attention
