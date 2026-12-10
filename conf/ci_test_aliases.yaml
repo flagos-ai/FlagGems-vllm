@@ -35,6 +35,8 @@ beam_search_score_: test_beam_search_score
 minimax_m3_sparse_attn_decode: test_minimax_m3_sparse_attn
 mul_: test_mul
 silu_and_mul_out: test_silu_and_mul
+silu_and_mul_quant: test_silu_and_mul_quant
+silu_and_mul_quant_out: test_silu_and_mul_quant
 silu_and_mul_with_clamp_out: test_silu_and_mul_with_clamp
 weight_norm_interface_backward: test_weight_norm_interface
 
