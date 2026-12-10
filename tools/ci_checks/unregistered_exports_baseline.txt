@@ -25,6 +25,7 @@ ihc_post
 ihc_post_ref
 ihc_pre
 invoke_fused_moe_triton_kernel
+is_fused_q_cutedsl_supported
 kpool_compress_and_write_cache
 kpool_decode_update_and_maybe_write_cache_batched
 kpool_seed_tail_cache
@@ -40,7 +41,6 @@ paged_mqa_logits
 parallel_nsa
 parallel_nsa_compression
 permute_copy
-ple_gate_norm
 ple_gate_norm_
 ple_prefill_short_conv_
 ple_short_conv_

@@ -253,10 +253,19 @@ def _fa2_varlen_reference(
         if cu_seqlens_k is not None
         else seqused_k.max().item()
     )
+    fa_version = 2
     if vendor_name == "mthreads":
         flash_attn_varlen_func = flaggems_vllm.flash_attn_varlen_func
     else:
-        from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
+        from vllm.vllm_flash_attn.flash_attn_interface import (
+            flash_attn_varlen_func,
+            is_fa_version_supported,
+        )
+
+        # vLLM's FA2 library ships sm_80 PTX without sm_90 SASS, triggering
+        # costly cold driver JIT per head-dim bucket on Hopper; FA3 ships sm_90a cubins.
+        if vendor_name == "nvidia" and is_fa_version_supported(3):
+            fa_version = 3
 
     return flash_attn_varlen_func(
         q=q,
@@ -273,7 +282,7 @@ def _fa2_varlen_reference(
         out=torch.empty_like(q),
         return_softmax_lse=return_softmax_lse,
         window_size=window_size,
-        fa_version=2,
+        fa_version=fa_version,
     )
 
 

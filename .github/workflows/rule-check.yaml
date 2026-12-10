@@ -135,6 +135,46 @@ jobs:
           fi
           python tools/ci_checks/check_no_torch_fallback.py "${files[@]}"
 
+      # Operators and runtime code under src/ must not import or call vllm.
+      # Check only diff-added lines so legacy backlog does not block unrelated PRs.
+      - name: Check no vllm imports or calls in src diff
+        id: check-no-vllm-import
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            diff_base="${PR_TARGET_BASE}"
+            git diff --name-only --diff-filter=d -z "${PR_TARGET_BASE}...${PR_HEAD_SHA}" -- 'src/' > changed_src_py.bin
+          elif [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+            diff_base="${BEFORE_SHA}"
+            git diff --name-only --diff-filter=d -z "${BEFORE_SHA}" "${GITHUB_SHA}" -- 'src/' > changed_src_py.bin
+          else
+            diff_base=""
+            git diff-tree --no-commit-id --name-only --diff-filter=d -r -z "${GITHUB_SHA}" -- 'src/' > changed_src_py.bin
+          fi
+          files=()
+          while IFS= read -r -d '' path; do
+            if [[ "${path}" == *.py ]]; then
+              files+=("${path}")
+            fi
+          done < changed_src_py.bin
+          rm -f changed_src_py.bin
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "No changed Python files under src/."
+            exit 0
+          fi
+          if [[ -n "${diff_base}" ]]; then
+            python tools/ci_checks/check_no_vllm_import.py --base "${diff_base}" "${files[@]}"
+          else
+            python tools/ci_checks/check_no_vllm_import.py "${files[@]}"
+          fi
+
       # rule-check steps need a base SHA, so they only run on pull_request.
       - name: Derive changed operators
         id: derive
@@ -151,9 +191,12 @@ jobs:
         id: check-operators-yaml
         if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
         continue-on-error: true
+        env:
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
         run: |
           python3 tools/ci_checks/check_operators_yaml.py \
-            --operators '${{ steps.derive.outputs.changed_operators }}'
+            --operators '${{ steps.derive.outputs.changed_operators }}' \
+            --base "${PR_TARGET_BASE}"
 
       - name: Check __init__.py exports
         id: check-init-exports
@@ -202,7 +245,7 @@ jobs:
           STEPS_JSON: ${{ toJSON(steps) }}
         run: |
           failed=0
-          for step_id in check-operators-yaml check-init-exports check-exported-ops-registered check-operator-markers check-aten-operators; do
+          for step_id in check-operators-yaml check-init-exports check-exported-ops-registered check-operator-markers check-aten-operators check-no-vllm-import; do
             result=$(echo "$STEPS_JSON" | jq -r --arg id "$step_id" '.[$id].outcome // "skipped"')
             echo "$step_id: $result"
             if [ "$result" = "failure" ]; then

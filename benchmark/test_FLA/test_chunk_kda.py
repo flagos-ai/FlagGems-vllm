@@ -24,6 +24,7 @@ import torch.nn.functional as F
 
 import flaggems_vllm
 from benchmark.base import Benchmark
+from benchmark.conftest import Config
 
 try:
     chunk_kda = import_module(
@@ -34,9 +35,18 @@ except (ModuleNotFoundError, AttributeError):
     # the fused-gate entry alone), so fall back to the portable ops binding.
     from flaggems_vllm.ops.FLA import chunk_kda
 
+try:
+    chunk_kda_fwd_with_cumulative_g = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).chunk_kda_fwd_with_cumulative_g
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import chunk_kda_fwd_with_cumulative_g
+
 VENDOR = flaggems_vllm.vendor_name
 
+
 chunk_kda_vllm_fused_gate = None
+chunk_kda_vllm_cumulative_g = None
 supports_lower_bound = False
 l2norm_fwd = None
 
@@ -45,6 +55,26 @@ _VLLM_KDA_MODULES = [
     "vllm.third_party.flash_linear_attention.ops.kda",  # 0.26+
     "vllm.model_executor.layers.fla.ops.kda",  # 0.25
 ]
+
+
+def _probe_vllm_cumulative_g(module):
+    """Return vLLM's cumulative-g KDA entry, under either of its names.
+
+    vLLM 0.32 keeps the public ``chunk_kda`` / ``chunk_kda_fwd`` /
+    ``chunk_kda_with_fused_gate`` entries; the cumulative-g variant this
+    benchmark measures (``g`` already chunk-local cumulative in log2 space,
+    ``beta`` already activated) is exposed only as the private
+    ``_chunk_kda_fwd_with_cumulative_g``.
+    """
+    for _name in (
+        "chunk_kda_fwd_with_cumulative_g",
+        "_chunk_kda_fwd_with_cumulative_g",
+    ):
+        _op = getattr(module, _name, None)
+        if callable(_op):
+            return _op
+    return None
+
 
 if VENDOR == "nvidia":
     for _module_name in _VLLM_KDA_MODULES:
@@ -62,6 +92,7 @@ if VENDOR == "nvidia":
     # latter expects an already-activated gate and an already-sigmoided beta,
     # and silently drops A_log / dt_bias / lower_bound through **kwargs.
     chunk_kda_vllm_fused_gate = getattr(_kda_module, "chunk_kda_with_fused_gate", None)
+    chunk_kda_vllm_cumulative_g = _probe_vllm_cumulative_g(_kda_module)
     if callable(chunk_kda_vllm_fused_gate):
         supports_lower_bound = (
             "lower_bound" in inspect.signature(chunk_kda_vllm_fused_gate).parameters
@@ -108,6 +139,21 @@ elif VENDOR == "ascend":
         )
     except ImportError:
         chunk_kda_vllm_ascend = None
+
+else:
+    # The other vendor images ship the same vLLM KDA module, so probe it for
+    # the cumulative-g native baseline instead of reporting a missing one
+    # (base.py raises when neither a vendor-native op nor an NV baseline row
+    # covers the shape). Only the cumulative-g entry is used here: the
+    # fused-gate entry has NVIDIA-specific argument conventions.
+    for _module_name in _VLLM_KDA_MODULES:
+        try:
+            _kda_module = import_module(_module_name)
+        except ImportError:
+            continue
+        chunk_kda_vllm_cumulative_g = _probe_vllm_cumulative_g(_kda_module)
+        if chunk_kda_vllm_cumulative_g is not None:
+            break
 
 LOWER_BOUND = -5.0
 CHUNK_SIZE = 64  # vllm-ascend 0.26.0rc1 _KDA_CHUNK_SIZE; fwd supports 32/64/128
@@ -399,15 +445,35 @@ class ChunkKDABenchmark(Benchmark):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Ascend keeps the upstream dtype matrix (bf16).  An older vLLM-Ascend
+        # build that has no bf16 cumulative-g baseline reports the FlagGems
+        # latency only -- handled by the ``torch_op is None`` branch below.
         if self.torch_op is None:
             self.metrics = [
                 metric for metric in self.metrics if metric not in self.BASELINE_METRICS
             ]
             self.to_bench_metrics = self.metrics
+            # base.py still consults Config.base_data for the NV ruler even when
+            # no baseline metric was requested; without a matching row for the
+            # dev shapes it raises instead of reporting latency-only rows, so
+            # drop the inherited baseline file for this benchmark.
+            Config.base_data = None
 
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
         self.shapes = self.DEFAULT_SHAPES
+        # vLLM-Ascend 0.24 exposes no usable cumulative-g baseline and every
+        # (shape, dtype) pair costs a several-minute cold Triton build, so the
+        # CI matrix only keeps the fixed 8192-token case unless the full sweep
+        # is requested explicitly.
+        if VENDOR == "ascend" and os.environ.get(
+            "FG_KDA_ASCEND_BENCH_FULL", ""
+        ).strip().lower() not in (
+            "1",
+            "true",
+            "yes",
+        ):
+            self.shapes = self.DEFAULT_SHAPES[:1]
 
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
@@ -514,4 +580,79 @@ def test_chunk_kda():
         torch_op=baseline_op,
     )
     bench.set_gems(_chunk_kda_inference_op)
+    bench.run()
+
+
+def _cumulative_log2_gate(g, A_log, dt_bias, *, chunk_size, lower_bound):
+    """The gate the fused build would derive in-kernel, as the entry expects it."""
+    g_scale = 1.4426950216
+    a = torch.exp2(A_log.float() * g_scale)
+    log_gate = (lower_bound * g_scale) * torch.sigmoid(
+        a[None, None, :, None] * (g.float() + dt_bias.float()[None, None])
+    )
+    b, t, hv, k = log_gate.shape
+    chunks = t // chunk_size
+    return log_gate.view(b, chunks, chunk_size, hv, k).cumsum(2).reshape(b, t, hv, k)
+
+
+def _chunk_kda_cumulative_g_inference_op(*args, **kwargs):
+    with torch.inference_mode():
+        return chunk_kda_fwd_with_cumulative_g(*args, **kwargs)[0]
+
+
+def _chunk_kda_vllm_cumulative_g_inference_op(*args, **kwargs):
+    """vLLM native cumulative-g entry (private ``_`` name on 0.32)."""
+    native_kwargs = dict(kwargs)
+    native_kwargs.pop("state_v_first", None)  # repo extension; vLLM is always True
+    with torch.inference_mode():
+        return chunk_kda_vllm_cumulative_g(*args, **native_kwargs)[0]
+
+
+class ChunkKDACumulativeGBenchmark(ChunkKDABenchmark):
+    """Benchmark the cumulative-g entry vLLM's model path actually calls.
+
+    The only difference from :class:`ChunkKDABenchmark` is where the gate is
+    prepared: here the caller hands over the activated, chunk-local cumulative
+    log2 gate and an already sigmoided beta, so the intra kernel does no gate
+    work at all.
+    """
+
+    def _build_inputs(self, seq_lens, H, D, dtype):
+        q, k, v, g, beta, kwargs = super()._build_inputs(seq_lens, H, D, dtype)
+        chunk_size = kwargs["chunk_size"]
+        g_cum = _cumulative_log2_gate(
+            g,
+            kwargs["A_log"],
+            kwargs["dt_bias"],
+            chunk_size=chunk_size,
+            lower_bound=kwargs["lower_bound"],
+        ).to(dtype)
+        beta_sig = torch.sigmoid(beta.float()).to(dtype)
+        return (
+            q,
+            k,
+            v,
+            g_cum,
+            beta_sig,
+            {
+                "scale": kwargs["scale"],
+                "initial_state": kwargs["initial_state"],
+                "output_final_state": kwargs["output_final_state"],
+                "cu_seqlens": kwargs["cu_seqlens"],
+                "chunk_size": chunk_size,
+                "state_v_first": kwargs["state_v_first"],
+            },
+        )
+
+
+@pytest.mark.chunk_kda_fwd_with_cumulative_g
+def test_chunk_kda_cumulative_g():
+    baseline_op = None
+    if callable(chunk_kda_vllm_cumulative_g):
+        baseline_op = _chunk_kda_vllm_cumulative_g_inference_op
+    bench = ChunkKDACumulativeGBenchmark(
+        op_name="chunk_kda_fwd_with_cumulative_g",
+        torch_op=baseline_op,
+    )
+    bench.set_gems(_chunk_kda_cumulative_g_inference_op)
     bench.run()

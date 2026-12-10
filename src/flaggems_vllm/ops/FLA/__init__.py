@@ -8,6 +8,8 @@ from flaggems_vllm.ops.FLA.chunk_gdn2 import chunk_gdn2
 from flaggems_vllm.ops.FLA.chunk_kda import (
     chunk_kda,
     chunk_kda_fwd,
+    chunk_kda_fwd_with_cumulative_g,
+    chunk_kda_with_fused_gate_fwd,
     fused_kda_gate,
     fused_kda_gate_beta,
 )
@@ -39,6 +41,7 @@ from flaggems_vllm.ops.FLA.index import (
 )
 from flaggems_vllm.ops.FLA.parallel_nsa import parallel_nsa
 from flaggems_vllm.ops.FLA.parallel_nsa_compression import parallel_nsa_compression
+from flaggems_vllm.ops.FLA.recompute_w_u_fwd import recompute_w_u_fwd
 from flaggems_vllm.ops.FLA.triton_ops_helper import autotune_cache_kwargs, exp, log
 
 __all__ = [
@@ -47,9 +50,11 @@ __all__ = [
     "chunk_gdn2",
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
     "chunk_kda_fwd_intra_token_parallel",
     "chunk_kda_scaled_dot_kkt_fwd",
     "chunk_kda_with_fused_gate",
+    "chunk_kda_with_fused_gate_fwd",
     "exp",
     "fused_kda_gate",
     "fused_kda_gate_beta",
@@ -66,6 +71,7 @@ __all__ = [
     "prepare_chunk_indices",
     "prepare_chunk_offsets",
     "prepare_token_indices",
+    "recompute_w_u_fwd",
 ]
 
 # Select backend implementations before ops and the top-level package import
@@ -81,6 +87,7 @@ if _runtime.device.vendor_name == "ascend":
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
 
     if BackendArchEvent().arch == "a5":
@@ -99,6 +106,8 @@ if _runtime.device.vendor_name == "ascend":
         # ``chunk_kda`` is this module's; A5 keeps the portable implementation.
         from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda import (  # noqa: F811
             chunk_kda_fwd,
+            chunk_kda_fwd_with_cumulative_g,
+            chunk_kda_with_fused_gate_fwd,
             fused_kda_gate,
             fused_kda_gate_beta,
         )
@@ -111,6 +120,8 @@ elif _runtime.device.vendor_name == "hygon":
     )
     from flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
+        chunk_kda_with_fused_gate_fwd,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
@@ -121,9 +132,12 @@ elif _runtime.device.vendor_name == "metax":
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
+        recompute_w_u_fwd,
     )
     from flaggems_vllm.runtime.backend._metax.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
+        chunk_kda_with_fused_gate_fwd,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
@@ -136,6 +150,8 @@ elif _runtime.device.vendor_name == "mthreads":
     )
     from flaggems_vllm.runtime.backend._mthreads.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
+        chunk_kda_with_fused_gate_fwd,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
@@ -148,6 +164,8 @@ elif _runtime.device.vendor_name == "thead":
     )
     from flaggems_vllm.runtime.backend._thead.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
+        chunk_kda_with_fused_gate_fwd,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
@@ -155,6 +173,8 @@ elif _runtime.device.vendor_name == "thead":
 elif _runtime.device.vendor_name == "nvidia":
     from flaggems_vllm.runtime.backend._nvidia.FLA.chunk_kda import (  # noqa: F811
         chunk_kda_fwd,
+        chunk_kda_fwd_with_cumulative_g,
+        chunk_kda_with_fused_gate_fwd,
         fused_kda_gate,
         fused_kda_gate_beta,
     )
