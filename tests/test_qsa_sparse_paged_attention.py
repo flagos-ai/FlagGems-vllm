@@ -25,7 +25,7 @@ import pytest
 import torch
 
 import flaggems_vllm
-from baseline import _qsa_workload as workload
+from benchmark import _qsa_workload as workload
 
 from . import conftest as cfg
 

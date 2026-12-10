@@ -892,16 +892,8 @@ _RecordedQSABenchmark:
   shape_desc: query rows, physical KV pages, requests, recorded call count
   shapes:
     - [1, 512, 1, 96]
-    - [40, 512, 40, 96]
-    - [6177, 2712, 57, 48]
-    - [16384, 2712, 10, 96]
-
-AscendQSARecordedBenchmark:
-  shape_desc: query rows, physical KV pages, requests, recorded call count
-  shapes:
-    - [1, 512, 1, 96]
     - [128, 512, 128, 96]
-    - [902, 2712, 451, 48]
+    - [2369, 2712, 54, 48]
     - [16384, 2712, 4, 96]
 
 qsa_sparse_paged_attention:
