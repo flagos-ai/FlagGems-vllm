@@ -436,11 +436,37 @@ jobs:
         env:
           INSTALL_WITH_SETUP_SH: ${{ matrix.install_with_setup_sh }}
           COMPILER: ${{ matrix.platform == 'nvidia' && 'triton' || 'keep' }}
-          PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
           SKIP_BACKEND_TEST_DEPS: "1"
         run: |
           python3 --version
           command -v python3
+          if [[ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}" ]]; then
+            if ! python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1 \
+                && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+                   python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1; then
+              echo "[WARN] Configured HTTP(S) proxy is unreachable; unsetting proxy env for package install"
+              unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+            fi
+          fi
+          best_index="$(python3 - <<'PY'
+          import urllib.request
+
+          for url in (
+              "https://pypi.tuna.tsinghua.edu.cn/simple",
+              "https://mirrors.aliyun.com/pypi/simple/",
+              "https://pypi.org/simple",
+          ):
+              try:
+                  urllib.request.urlopen(url, timeout=3).close()
+                  print(url)
+                  break
+              except Exception:
+                  pass
+          PY
+          )"
+          if [[ -n "${best_index}" ]]; then
+            export PIP_INDEX_URL="${best_index}"
+          fi
           if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
             # The image has no flag-gems. --no-venv keeps its torch, Triton
             # and vLLM and only adds flag-gems, this repository and the test
@@ -451,7 +477,10 @@ jobs:
             # (and normally flag-gems). Install this repository without touching
             # torch or vLLM, plus only missing pure-Python runtime/test deps so
             # we do not spend minutes upgrading preinstalled wheels like scipy.
-            pip_flags=(--disable-pip-version-check --no-build-isolation --extra-index-url https://pypi.tuna.tsinghua.edu.cn/simple)
+            pip_flags=(--disable-pip-version-check --no-build-isolation)
+            if [[ -n "${best_index}" ]]; then
+              pip_flags+=(--extra-index-url "${best_index}")
+            fi
             if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
               pip_flags+=(--break-system-packages)
             fi
