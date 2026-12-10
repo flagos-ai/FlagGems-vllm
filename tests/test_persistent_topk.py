@@ -192,8 +192,6 @@ def _gems_decode(logits, seq_lens, top_k, max_seq_len=None):
 @_needs_histogram
 def test_persistent_topk_cross_agreement(num_rows, seq_len, max_seq_len, data_type):
     utils.init_seed(42)
-    if seq_len <= BASELINE_BROKEN_MAX_SEQ:
-        pytest.skip("vllm-metax baseline decode path broken on MetaX (seq_len<=8192)")
     seq_lens = [seq_len] * num_rows
     logits = _padded_logits(num_rows, seq_len, data_type)
 
