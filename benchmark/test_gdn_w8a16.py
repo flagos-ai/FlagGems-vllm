@@ -47,7 +47,19 @@ from tests.test_gdn_w8a16 import make_inputs as make_fp8_gdn_inputs  # noqa: E40
 
 
 def _vllm_bf16(q, k, v, g, beta, state_bf16, state_fp8, state_scale, cu, indices, t):
-    from vllm.model_executor.layers.fla.ops import fused_recurrent_gated_delta_rule
+    try:
+        from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
+            fused_recurrent_gated_delta_rule,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name not in {
+            "vllm.third_party",
+            "vllm.third_party.flash_linear_attention",
+            "vllm.third_party.flash_linear_attention.ops",
+            "vllm.third_party.flash_linear_attention.ops.fused_recurrent",
+        }:
+            raise
+        from vllm.model_executor.layers.fla.ops import fused_recurrent_gated_delta_rule
 
     return fused_recurrent_gated_delta_rule(
         q=q,
@@ -608,14 +620,6 @@ def native_int8_state_gdn_baseline(reference, args):
 def run_int8_state_gdn(reference, args):
     if reference[0] == "prefill":
         return flaggems_vllm.chunk_gated_delta_rule_w8a16_int8(*args)
-    elif reference[0] == "update" and not (HYGON_INT8_STATE or ASCEND_INT8_STATE):
-        import flag_gems
-
-        tokens = args[0][0].shape[1]
-        mixed = flag_gems.cat(
-            tuple(tensor.view(tokens, -1) for tensor in args[0]), dim=1
-        )
-        return flaggems_vllm.gdn_w8a16_int8(mixed, *args[1:])
     else:
         return flaggems_vllm.gdn_w8a16_int8(*args)
 

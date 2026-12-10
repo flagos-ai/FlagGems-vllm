@@ -374,6 +374,25 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_fwd
+  description: 'KDA prefill forward for vLLM inference. Chunked delta-rule attention
+    over sequence-first Q/K/V with a log2 gate and a pre-sigmoided beta:
+    the intra-chunk step picks a 32 or 64 token kernel per shape, the
+    state propagation runs a segmented parallel scan, and the CUDA
+    path overlaps contiguous stages through programmatic dependent
+    launch. Returns attention output and optionally an FP32 final
+    state.
+    '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.chunk_kda_fwd
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
+
 - id: chunk_kda_fwd_h
   description: Ascend prepared KDA H stage with resident FP32 VK state and BF16 snapshots.
   for:
@@ -401,6 +420,23 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: chunk_kda_fwd_with_cumulative_g
+  description: 'KDA prefill forward for an already gated, chunk-local cumulative
+    log2 gate and a pre-sigmoided beta, matching the vLLM inference entry of the
+    same name. The intra-chunk kernel skips the gate activation and the in-chunk
+    cumsum, so the caller owns the safe-gate bookkeeping. Returns attention output
+    and optionally an FP32 final state.
+
+    '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.chunk_kda_fwd_with_cumulative_g
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - beta: '0.3'
 - id: chunk_kda_scaled_dot_kkt_fwd
   description: Causal KDA KKT and QKT matrices from cumulative log2 gates.
   for:
@@ -426,6 +462,23 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: chunk_kda_with_fused_gate_fwd
+  description: 'KDA prefill with the softplus gate, the beta sigmoid and the chunk
+    cumsum fused into the intra-chunk kernels. Takes raw gate logits
+    and raw beta logits, applies the activation in-kernel with the
+    shared A_log/dt_bias table, and returns attention output plus an
+    optional FP32 final state.
+    '
+  for:
+  - vllm.model_executor.layers.fla.ops.kda.chunk_kda_with_fused_gate_fwd
+  labels:
+  - fused
+  - FLA
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
+
 - id: combine_topk_swa_indices
   description: 'Combines compressed top-k sparse attention indices with sliding-window
     attention indices
@@ -701,6 +754,10 @@ ops:
 
     and a BF16 wo_a is read in place without a full copy.
 
+    MetaX C550 uses grouped block-scaled INT8 GEMM for FP8 weights and grouped
+    BF16 GEMM for BF16 weights, with Triton inverse RoPE in both paths.
+    C550 BF16 prefill uses shape-specific grouped GEMM tiles.
+
     MThreads S5000 uses native block-scaled FP8 grouped GEMM and also supports
 
     unquantized BF16 weights.
@@ -943,6 +1000,26 @@ ops:
   stages:
   - stable: '2.0'
   cpp: '4.0'
+- id: fused_deepseek_v4_kv_rope_insert
+  description: |
+    DeepSeekV4 KV-only GPT-J RoPE and paged cache insertion.
+    Triton implementation matching the native vLLM CUDA semantics.
+    Supports BF16, per-tensor FP8, packed V4 and MXFP8 cache interfaces.
+    Ascend backend uses software E4M3 encoding and a core-bound launch.
+    MetaX backend tunes multi-token tiles and uses Triton E4M3 conversion.
+    THead backend tunes multi-token tiles and encodes E4M3 bytes in Triton.
+    MThreads backend tunes multi-token tiles with native MUSA E4M3 conversion.
+    Hygon backend tunes wave64 token tiles and matches LightOp cosine-FMA RoPE.
+  for:
+    - torch.ops._C.fused_deepseek_v4_kv_rope_insert
+  labels:
+    - fused
+    - vLLM
+    - DeepSeekV4
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.5'
 - id: fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert
   description: Apply optional per-head RMSNorm and GPT-J RoPE to DeepSeek V4 queries
     and insert rotated KV rows into a paged BF16 full cache.
@@ -982,6 +1059,22 @@ ops:
     per-head RMSNorm + GPT-J RoPE for Q, and GPT-J RoPE + UE8M0 FP8
 
     quant + paged cache insert for KV, all in one kernel launch.
+
+    '
+  for:
+  - torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert
+  labels:
+  - fused
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
+- id: fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2
+  description: 'fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert adapted
+
+    for vllm 0.32.0
 
     '
   for:
@@ -1308,6 +1401,7 @@ ops:
     Includes an Ascend specialization for the full BF16 workload, validated on 910B4-1.
     Includes a Moore Threads MUSA specialization for the BF16 workload.
     Includes a T-Head PPU specialization with software E4M3FN encoding.
+    Includes a Hygon specialization for the BF16 workload, validated on BW1000.
   for:
     - vllm.models.deepseek_v32.common.kernels.fused_q
   labels:
@@ -1318,6 +1412,25 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: fused_q_cutedsl
+  description: |
+    DeepSeek-V3.2 fused query path: quantizes the MQA NoPE part, applies RoPE
+    to the PE part and packs both into an FP8 MQA query; optionally ropes and
+    quantizes the indexer query and rescales its per-token weights.
+    A portable Triton implementation serves every backend; Ascend ships
+    a dedicated specialization selected only on that vendor.
+  for:
+    - vllm.models.deepseek_v32.nvidia.ops.fused_q_cutedsl.fused_q_cutedsl
+  labels:
+    - fused
+    - Attention
+    - vLLM
+    - DSA
+    - Quantization
+  kind:
+    - NeuralNetwork
+  stages:
+    - beta: '5.3'
 - id: fused_q_kv_rmsnorm
   description: 'Applies RMSNorm to Q and KV tensors in a single fused kernel for DeepSeekV4
     attention.
@@ -1433,6 +1546,36 @@ ops:
   - vLLM
   kind:
   - Attention
+  stages:
+  - alpha: '5.5'
+- id: fused_recurrent_kda_packed_decode
+  description: |
+    Kimi-K3 / KimiLinear single-token packed post-conv KDA decode with fused QK
+    L2 normalization, bounded or softplus gate activation, beta sigmoid, and
+    in-place [pool, H, V, K] state updates.
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.third_party.kda.fused_recurrent.fused_recurrent_kda_packed_decode
+  labels:
+  - fused
+  - FLA
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.5'
+- id: fused_save_compress_norm
+  description: |
+    DeepSeek V4.1 compressed-KV state saving, learned softmax pooling and
+    RMSNorm. CR2 maintains one ring state block per request so token groups
+    can span packed inference chunks.
+  for:
+  - vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache.fused_save_compress_norm
+  labels:
+  - fused
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
   stages:
   - alpha: '5.5'
 - id: fused_sigmoid_gating_delta_rule_update
@@ -1569,7 +1712,7 @@ ops:
     MThreads exposes native decode/MTP and prefill with FP8 VK state, independent
     indexed state pools, initialization flags and quantized rollback buffers.
 
-    INT8 supports packed decode and chunked prefill on PPU, Hygon and Ascend.
+    INT8 supports packed/separate-QKV decode and chunked prefill on PPU, Hygon and Ascend.
 
     '
   for:
@@ -1714,6 +1857,23 @@ ops:
   - Pointwise
   stages:
   - beta: '0.3'
+- id: hc_combine_norm
+  description: 'Fuse optional HC sigmoid-gated residual combination with per-branch
+    Gemma RMSNorm,
+
+    preserving the residual-dtype materialization before FP32 normalization.
+
+    '
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.hc.hc_combine_norm
+  labels:
+  - fused
+  - vLLM
+  - Normalization
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.3'
 - id: hc_down_silu
   description: BF16 HC down projection with FP32 accumulation and SiLU after BF16 rounding.
   for:
@@ -1725,6 +1885,38 @@ ops:
     - NeuralNetwork
   stages:
     - beta: '0.3'
+- id: hc_expand
+  description: 'Expand each mHC input row into hc_mult identical streams while loading
+
+    the source row once. The output is contiguous [tokens, hc_mult, hidden].
+
+    '
+  for:
+  - vllm.model_executor.layers.mhc.hc_expand
+  - vllm.models.deepseek_v41.nvidia.ops.mhc.hc_expand
+  labels:
+  - fused
+  - vLLM
+  - DeepSeekV4
+  - DSA
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: hc_gate_mix
+  description: 'Average sigmoid-gated HC branches in FP32 and return the input dtype.
+
+    '
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.hc.hc_gate_mix
+  labels:
+  - fused
+  - vLLM
+  - Reduction
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.3'
 - id: hc_head_fused_kernel
   description: 'The head fusion kernel for MHC (Manifold-Constrained Hyper-Connections).
 
@@ -1744,6 +1936,20 @@ ops:
   stages:
   - beta: '5.2'
   - stable: '5.3'
+- id: hc_silu
+  description: 'Apply SiLU to the FP32 input divided by HC and return the input dtype.
+
+    '
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.hc.hc_silu
+  labels:
+  - fused
+  - vLLM
+  - Pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.3'
 - id: hc_split_sinkhorn
   description: 'Splits the mHC mix coefficients into the pre/post gates and the comb
     matrix, then runs the Sinkhorn normalisation on the comb matrix.
@@ -1827,19 +2033,6 @@ ops:
   - Quantization
   stages:
   - beta: '5.3'
-- id: inplace_fused_experts
-  description: This operator writes output directly to `hidden_states`.
-  for:
-  - inplace_fused_experts
-  labels:
-  - fused
-  - Activation
-  - vLLM
-  kind:
-  - MoE
-  stages:
-  - beta: '5.0'
-  - stable: '5.3'
 - id: insert_context_kv
   description: Apply GPT-J RoPE to normalized DeepSeek DSpark KV and write the
     requested rows into the paged sliding-window cache in place.
@@ -1886,6 +2079,23 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: kda_recoverssm_verify
+  description: 'Verify one Kimi-K3 KDA speculative window per request against
+    its checkpointed SSM state without modifying the checkpoint, and write
+    per-token verify records (FP32 delta-rule correction u_t and the raw
+    key/gate pair) for the post-sampling state commit. Request b reads slot
+    state_indices[b] of the checkpoint pool (read-only; slots <=
+    NULL_BLOCK_ID produce zero outputs) and writes row b of the records.
+    Interface and semantics match the vLLM kernel.'
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.recoverssm.kda_recoverssm_verify
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
 - id: kpool_state_compress
   description: 'Fused fast path for the GLM5 Next A3 indexer pre-compress sequence:
 
@@ -2469,19 +2679,6 @@ ops:
   - BLAS
   stages:
   - stable: '2.0'
-- id: outplace_fused_experts
-  description: This operator allocates and returns a new output tensor.
-  for:
-  - outplace_fused_experts
-  labels:
-  - fused
-  - Activation
-  - vLLM
-  kind:
-  - MoE
-  stages:
-  - beta: '5.0'
-  - stable: '5.3'
 - id: pack_seq_triton
   description: Pack variable-length token sequences into a padded batched tensor.
   for:
@@ -2606,6 +2803,20 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: ple_gate_norm
+  description: Fuses grouped RMS normalization and PLE gating for Qwen4Exp inference.
+    Returns the gated value and its grouped RMS-normalized result.
+  for:
+  - vllm.models.qwen4_exp.common.ops.ple.ple_gate
+  labels:
+  - fused
+  - vLLM
+  - Qwen4Exp
+  - NoCPU
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: qsa_prepare
   description: 'Horizontally-fused Qwen4Exp QSA prepare: Gemma RMSNorm and MRoPE for
     the
@@ -2624,6 +2835,24 @@ ops:
   - Attention
   stages:
   - beta: '5.3'
+- id: qsa_select_paged_decode
+  description: 'QSA (Qwen4Exp / Qwen3.8-Flash-Next sparse attention) indexer decode-step
+
+    block selection: scores the visible compressed blocks of each request''s paged
+
+    key cache with sum_h relu(K . q) and writes the top-k block indices.
+
+    '
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.qsa_indexer.qsa_select_paged_decode
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: qsa_sparse_paged_attention
   description: 'Computes sparse grouped-query attention over paged BF16 or FP8 KV
     caches
@@ -2711,6 +2940,21 @@ ops:
   kind: [NeuralNetwork]
   stages:
     - alpha: '5.4'
+- id: recompute_w_u_fwd
+  description: |
+    Recomputes chunked WY representation outputs (w, u) and chunk-end gated
+    keys (kg) for Kimi Delta Attention (KDA) linear attention forward pass.
+  for:
+    - vllm.model_executor.layers.fla.ops.kda.recompute_w_u_fwd
+    - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.recompute_w_u_fwd
+  labels:
+    - fused
+    - FLA
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - beta: '0.4'
 - id: reglu
   description: 'Rectified Gated Linear Unit is a variant of GLU that uses ReLU instead
     of the sigmoid function for gating.
@@ -2774,6 +3018,79 @@ ops:
   - Attention
   stages:
   - alpha: '0.3'
+- id: run_kda_projection_overlap
+  description: |
+    Kimi-K3 TP8 decode input projections on NVIDIA SM90, T-Head PPU, MThreads MUSA, MetaX, Hygon and Ascend, vLLM 0.32.0.
+    On Ascend 910B4-1 (CANN 9.0.0, FlagTree 3.5.1), aligned BF16 TP8 inference
+    overlaps the gate on the auxiliary stream. At one or two tokens, Triton
+    computes Q in 1024-wide K tiles. Larger Q projections use repeatable CANN
+    matrix multiplication. For up to 14 tokens, Triton computes F_A in
+    512-wide K tiles. Both skinny projections check for cancellation and
+    recompute ill-conditioned tiles in CANN's 128-wide FP32 accumulation order.
+    Larger batches use dense BF16 F_A. The final Triton projection reads the
+    rounded BF16 F_A with its original row stride.
+    The host caches descriptors and scratch for the most recent stream pair
+    and shape. Every call reads the current input and weight values.
+    Hygon DTK uses hipBLAS and hipBLASLt for dense projections and Triton for
+    strided BF16 reads, sparse and 2:4 inputs. It runs the shared correctness suite.
+    MUSA uses a BF16 Triton kernel for small-M skinny projections, muDNN and
+    muBLAS for general dense GEMMs, and Triton for sparse and compressed inputs.
+    FP64 GEMMs synchronize the device around the muBLAS call on MTT S5000.
+    Eager single-rank API returning QKVG, F_B(F_A), and the strided beta view.
+    T-Head uses Triton for storage conversion, sparse projections and complex
+    combination, with the PPU BLAS ABI for real GEMMs. PPU 2:4 inputs use
+    two packed values and four index bits per group; no NVIDIA libraries or
+    PyTorch computation are used as a production fallback. Aligned BF16 TP8
+    inference uses fused Triton projections for M<=14, a PPU BLAS host launcher
+    for 15<=M<128, and a packed BLASLt projection plus Triton F_B/output
+    finishing for M>=128. F_A is stored as BF16 before F_B. Fixed Triton
+    schedules are measured on the shared TP8 matrix (T-Head-only autotune
+    exemption); Lt selects from 32 compatible algorithms by device, shape,
+    alignment and auxiliary-stream mode. Only descriptors/configurations are
+    cached. Other layouts, dtypes and differentiation keep the general paths.
+    MetaX C550 uses Triton for aligned BF16 skinny projections. Its split-K gate
+    accumulates FP32 partials before rounding F_A to BF16. A host launcher
+    schedules Triton and mcBLAS on the caller and auxiliary streams.
+    BW1000 packs Q and F_A into a split-K Triton grid for up to six tokens,
+    then reduces Q and rounds F_A to BF16 before projecting F_B. Larger
+    batches overlap the dense Q GEMM with the gate on the supplied stream.
+    At 64 or more tokens the gate splits K into four partitions. Tile sizes
+    and warp counts are fixed from BW1000 measurements for this TP8 geometry.
+    The 128-token Q uses a measured BF16 rocBLAS solution on the matching DTK
+    build and gfx936 target. Other library builds use the hipBLAS heuristic.
+    The BW1000 runner checks that every measured equivalent speedup exceeds 0.95.
+    T-Head, MThreads, MetaX, Hygon and Ascend equivalent performance reuse all 19 H100 BF16 TP8 records, with
+    10 warmups and the mean of 50 device Event samples, without Graphs. Each
+    H100/target latency ratio is divided by the record's bottleneck hardware factor
+    to report equivalent speedup. H100 uses the live native/Gems latency ratio.
+    The Ascend runner requires a speedup strictly above 0.95 at every shape.
+    Cases strictly below 0.95 are listed for review. Records, inputs and timing protocols are validated.
+    M=1..14 follows the native BF16 skinny-kernel constraints. At M=1 QKVG
+    and F_A/beta read physical BF16 values and F_B honors the weight's negative view.
+    For M>14, the three projections follow CUDA mm slicing, shape, dtype and layout semantics,
+    including noncontiguous dense matrices and supported sparse operands.
+    FP16 and BF16 2:4 cuSPARSELt hidden states and F_B weights project directly
+    from compressed storage on the general mm branches. INT8 uses 2:4 hidden
+    states and F_B weights with a dense INT8 packed weight, INT32 accumulation
+    and INT8 intermediate and output tensors.
+    Uses the vLLM 0.32 CuTe/CUDA skinny primitives for their BF16 reduction
+    order, cuBLAS for dense projections and cuBLASLt for the FP32, FP64 and complex backend
+    preference. Sparse projections handle empty storage before numeric dispatch.
+    Sparse projections use the installed cuSPARSE and cuSPARSELt libraries.
+    COO duplicates are merged in stable order before SpMM. BSR
+    uses an ordered reduction for real FP16/BF16/FP32 in deterministic mode.
+    The dense KDA dispatcher operator supports fake tensors and reverse-mode
+    differentiation after tracing or export. CUDA autocast uses copies
+    and caches eligible leaf inputs for the lifetime of the AMP cache when
+    the host launcher is available. KDA and aten.mm have distinct dispatcher
+    nodes and cached casts. The host launcher can be compiled on first use.
+    Reuses the caller's auxiliary stream and fork/join events.
+  for:
+    - vllm.models.kimi_k3.nvidia.low_latency_gemm.run_kda_projection_overlap
+  labels: [fused, vLLM, NoCPU]
+  kind: [BLAS]
+  stages:
+    - alpha: '5.5'
 - id: rwkv_ka_fusion
   description: 'Merges, aligns, and enhances features from different data sources
     or spatial directions
@@ -2879,6 +3196,31 @@ ops:
   - Activation
   stages:
   - stable: '2.0'
+- id: silu_and_mul_quant
+  description: A fused operator that applies SiLU-and-multiply and quantizes the result to FP8 in one pass, or to INT8 on back ends without FP8 storage support (e.g. Ascend 910B), where the same per-tensor scaled value is stored with the vLLM-Ascend encoding (rounded onto the fp16 grid, truncated toward zero, saturated to [-128, 127]) or, on builds without a saturating cast, the exact round-half-to-even one.
+  for:
+  - silu_and_mul_quant
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - beta: '5.3'
+- id: silu_and_mul_quant_out
+  description: A variant of `silu_and_mul_quant` with an extra `out` argument; the output dtype picks FP8 storage, or INT8 where the back end has no FP8 storage support.
+  for:
+  - silu_and_mul_quant.out
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - beta: '5.3'
+
 - id: silu_and_mul_with_clamp
   description: A custom operator in vLLM as activation function for SwiGLU.
   for:

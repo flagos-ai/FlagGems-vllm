@@ -399,6 +399,11 @@ fused_recurrent_kda:
     num_warps: 1
     num_stages: 1
 
+kda_recoverssm_verify_ascend:
+  - META: {BV: 64}
+    num_warps: 8
+    num_stages: 2
+
 chunk_kda_fwd_intra_token_parallel:
   # Eight heads fit the packed core workload in a single physical launch.
   - META:
@@ -640,3 +645,58 @@ chunk_kda_ho:
     bv: [16, 32, 64]
     warps: [2, 4]
     stages: [2, 3]
+
+fused_recurrent_kda_packed_decode_tiny:
+  - META: {BV: 32}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_mid:
+  - META: {BV: 64}
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide:
+  - META: {BV: 128}
+    num_warps: 1
+    num_stages: 1
+
+hc_combine_norm_ascend:
+  - META:
+      BLOCK_M: 1
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_M: 2
+    num_warps: 4
+    num_stages: 1
+
+hc_combine_norm_bf16_ascend:
+  - META:
+      BLOCK_M: 4
+    num_warps: 4
+    num_stages: 1
+
+hc_gate_mix_ascend:
+  - META:
+      BLOCK_M: 8
+      BLOCK_H: 512
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_M: 1
+      BLOCK_H: 256
+    num_warps: 4
+    num_stages: 1
+
+hc_silu_ascend:
+  - META:
+      BLOCK_SIZE: 4096
+      BLOCK_M: 8
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_SIZE: 256
+      BLOCK_M: 1
+    num_warps: 4
+    num_stages: 1

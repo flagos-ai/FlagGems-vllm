@@ -843,3 +843,116 @@ chunk_kda_ho:
     bv: [32]
     warps: [2, 4]
     stages: [2, 3]
+
+fused_recurrent_kda_packed_decode_tiny_fp32:
+  - META:
+      BV: 4
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_small_fp32:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_fp32:
+  - META:
+      BV: 8
+    num_warps: 1
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_tiny_half:
+  - META:
+      BV: 32
+    num_warps: 4
+    num_stages: 1
+
+fused_recurrent_kda_packed_decode_wide_half:
+  - META:
+      BV: 16
+    num_warps: 1
+    num_stages: 1
+
+hc_combine_norm_metax:
+  - META: {BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 256}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 512}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_H: 1024}
+    num_warps: 8
+    num_stages: 1
+
+hc_gate_mix_metax:
+  - META: {BLOCK_M: 1, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 1, BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 1, BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 2, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 4, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 4, BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+
+hc_silu_metax:
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 4
+    num_stages: 1
+
+fused_deepseek_v4_kv_rope_insert:
+  - META: {BLOCK_TOKENS: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 2}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 4}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 4}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 8}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 16}
+    num_warps: 4
+    num_stages: 1

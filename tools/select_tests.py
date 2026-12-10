@@ -135,6 +135,26 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_ascend/ops/gdn_w8a16_int8.py": [
         "tests/test_gdn_w8a16.py"
     ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/gdn_w8a16_int8.py": [
+        "tests/test_gdn_w8a16.py"
+    ],
+    # The Ascend pack/unpack overrides have both a shared test and an
+    # Ascend-only one. matching_targets_for_stem returns on the exact match
+    # (tests/test_pack_seq.py), so the _ascend file needs naming here or it
+    # would never be selected.
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/pack_seq.py": [
+        "tests/test_pack_seq.py",
+        "tests/test_pack_seq_ascend.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/unpack_seq.py": [
+        "tests/test_unpack_seq.py",
+        "tests/test_unpack_seq_ascend.py",
+    ],
+    # Both TV fast paths are gated and budgeted by this module.
+    "src/flaggems_vllm/runtime/backend/_ascend/tensorview.py": [
+        "tests/test_pack_seq_ascend.py",
+        "tests/test_unpack_seq_ascend.py",
+    ],
     "src/flaggems_vllm/ops/flash_mla.py": [
         "tests/test_flash_mla.py",
         "tests/test_flash_mla_with_kvcache_w8a8.py",
@@ -160,7 +180,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "tests/test_megamoe.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     **{
@@ -254,7 +274,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_thead/fused/flashmla_sparse.py": [
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flashmla_sparse.py": [
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
@@ -264,7 +284,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/w8a8_block_int8_bmm.py": [
         "tests/test_int8_einsum.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_hygon/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/ops/attention.py": [
@@ -275,7 +295,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/w8a8_block_int8_bmm.py": [
         "tests/test_int8_einsum.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_thead/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_thead/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/w8a8_block_int8_bmm.py": [
@@ -311,11 +331,15 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_q.py": [
+        "tests/test_fused_q_hygon.py",
+        "tests/test_fused_q_contract.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
         "tests/test_fused_q_mthreads.py",
         "tests/test_fused_q_contract.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_mthreads/fused/moe_sum.py": [
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/moe_sum.py": [
         "tests/test_fused_experts_impl.py",
         "tests/test_moe_sum.py",
     ],
@@ -392,7 +416,7 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
         "benchmark/test_megamoe.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     **{
@@ -461,13 +485,13 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_attn_varlen_func.py",
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_hygon/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/w8a8_block_int8_bmm.py": [
         "benchmark/test_int8_einsum.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_thead/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_thead/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/w8a8_block_int8_bmm.py": [
@@ -480,7 +504,7 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/ops/flashmla_sparse.py": [
         "benchmark/test_flash_mla_sparse_fwd.py"
     ],
-    "src/flaggems_vllm/runtime/backend/_thead/fused/flashmla_sparse.py": [
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flashmla_sparse.py": [
         "benchmark/test_flash_mla_sparse_fwd.py"
     ],
     "src/flaggems_vllm/ops/fused_moe.py": [
@@ -526,10 +550,13 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_q.py": [
+        "benchmark/test_fused_q.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
         "benchmark/test_fused_q.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_mthreads/fused/moe_sum.py": [
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/moe_sum.py": [
         "benchmark/test_fused_moe.py",
         "benchmark/test_moe_sum.py",
     ],
