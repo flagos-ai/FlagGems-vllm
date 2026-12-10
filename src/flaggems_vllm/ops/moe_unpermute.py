@@ -9,11 +9,10 @@ from threading import RLock
 import torch
 import triton
 import triton.language as tl
+from triton import knobs as triton_knobs
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
-
-_TRITON_KNOBS = getattr(triton, "knobs", None)
 
 _HYGON = tl.constexpr(runtime.device.vendor_name == "hygon")
 
@@ -421,29 +420,12 @@ def _run_prepared_nvidia(runner, addresses, device):
         else runtime.torch_device_fn.current_stream(device).cuda_stream
     )
     args = (*addresses, *runner.constants)
-    runtime_knobs = getattr(_TRITON_KNOBS, "runtime", None)
-    hook_chain_type = getattr(_TRITON_KNOBS, "HookChain", None)
-    enter = getattr(runtime_knobs, "launch_enter_hook", None)
-    exit = getattr(runtime_knobs, "launch_exit_hook", None)
+    enter = triton_knobs.runtime.launch_enter_hook
+    exit = triton_knobs.runtime.launch_exit_hook
     if (
         runner.native_launch is not None
-        and runtime_knobs is not None
-        and (
-            enter is None
-            or (
-                hook_chain_type is not None
-                and type(enter) is hook_chain_type
-                and not enter.calls
-            )
-        )
-        and (
-            exit is None
-            or (
-                hook_chain_type is not None
-                and type(exit) is hook_chain_type
-                and not exit.calls
-            )
-        )
+        and (enter is None or type(enter) is triton_knobs.HookChain and not enter.calls)
+        and (exit is None or type(exit) is triton_knobs.HookChain and not exit.calls)
     ):
         runner.native_launch(*runner.grid, stream, *runner.native_args, args)
     else:
