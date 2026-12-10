@@ -2920,7 +2920,15 @@ def _launch_gate_row(
         return False
     if A_log.numel() != H:
         return False
-    bt = min(16, max(1, _GATE_ROW_BLOCK // hd))
+    # The row kernel holds BT x (H*D) fp32 tiles plus their staging copies in
+    # registers/UB.  At H*D=2048 the 16-row tile asks bishengir for ~2 MiB of
+    # AIV UB (192 KiB available) and the kernel is rejected ("ub overflow,
+    # requires 2105344 bits while 1572864 bits available"), so the Ascend tile
+    # is capped by bytes rather than by rows.
+    block = _GATE_ROW_BLOCK
+    if _is_ascend_like() and hd >= 1024:
+        block = min(block, 8192)
+    bt = min(16, max(1, block // hd))
     _kda_gate_beta_row_kernel[(triton.cdiv(T, bt), B)](
         raw_g,
         raw_beta,

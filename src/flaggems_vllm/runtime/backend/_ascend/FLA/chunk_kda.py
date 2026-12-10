@@ -317,6 +317,18 @@ def _chunk_kda_backend() -> str:
         ) from exc
 
 
+# The AscendC/TLE kernels tile the head dimension inside the AIV UB.  At K=128
+# the state kernel asks bishengir for 2 MiB of UB (192 KiB available) and the
+# whole kernel is rejected ("ub overflow, requires 2097152 bits while 1572864
+# bits available"), so K/V=128 shapes take the portable Triton pipeline instead
+# of failing to compile.  K=64 stays on the fast path.
+_TLE_MAX_HEAD_DIM = 64
+
+
+def _tle_head_dims_ok(k: torch.Tensor, v: torch.Tensor) -> bool:
+    return k.shape[-1] <= _TLE_MAX_HEAD_DIM and v.shape[-1] <= _TLE_MAX_HEAD_DIM
+
+
 @triton.jit
 def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
@@ -1624,7 +1636,7 @@ def chunk_kda(
             "(FlagTree triton on Ascend)"
         )
 
-    if backend in {"auto", "tle"} and HAS_TLE_KDA:
+    if backend in {"auto", "tle"} and HAS_TLE_KDA and _tle_head_dims_ok(k, v):
         return ascend_tle_chunk_kda_fwd_infer(
             q=q,
             k=k,
@@ -1707,7 +1719,7 @@ def _dispatch_activated_gate(
             "(FlagTree triton on Ascend)"
         )
 
-    if backend in {"auto", "tle"} and HAS_TLE_KDA:
+    if backend in {"auto", "tle"} and HAS_TLE_KDA and _tle_head_dims_ok(k, v):
         return ascend_tle_chunk_kda_fwd_infer(
             q=q,
             k=k,
