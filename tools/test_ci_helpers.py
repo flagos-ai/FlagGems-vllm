@@ -81,6 +81,75 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
             ["tests/deep/nested/test_second.py", "tests/test_first.py"],
         )
 
+    def test_nvidia_tuning_changes_select_all_functional_tests(self):
+        self.make_file("tests/test_first.py")
+        self.make_file("tests/deep/nested/test_second.py")
+        self.make_file("benchmark/test_first.py")
+
+        for directory in ("_nvidia", "_nvidia/hopper"):
+            with self.subTest(directory=directory):
+                mode, tests, benchmarks = select_tests.select_targets(
+                    self.repo_root,
+                    [
+                        f"src/flaggems_vllm/runtime/backend/{directory}/tune_configs.yaml"
+                    ],
+                )
+                self.assertEqual(mode, "smoke")
+                self.assertEqual(
+                    tests,
+                    ["tests/deep/nested/test_second.py", "tests/test_first.py"],
+                )
+                self.assertEqual(benchmarks, [])
+
+    def test_benchmark_changes_keep_functional_tests_without_benchmarks(self):
+        cases = (
+            ("deep/nested/test_mul.py", "tests/deep/nested/test_mul.py"),
+            ("test_fused_marlin_moe_w8a16_fp8.py", "tests/test_fused_marlin_moe.py"),
+            ("test_fused_marlin_moe_w8a16_int8.py", "tests/test_fused_marlin_moe.py"),
+        )
+        changed_files = self.repo_root / "changed.txt"
+        for benchmark, target in cases:
+            with self.subTest(benchmark=benchmark):
+                self.make_file(f"benchmark/{benchmark}")
+                self.make_file(target)
+                changed_files.write_text(f"benchmark/{benchmark}\n", encoding="utf-8")
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(Path(select_tests.__file__).resolve()),
+                        "--repo-root",
+                        str(self.repo_root),
+                        "--changed-files",
+                        str(changed_files),
+                        "--no-benchmarks",
+                        "--format",
+                        "json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["mode"], "selected")
+                self.assertEqual(payload["tests"], [target])
+                self.assertEqual(payload["benchmarks"], [])
+
+    def test_docs_and_environment_changes_keep_zero_operator_targets(self):
+        self.make_file("tests/test_mul.py")
+        self.make_file("benchmark/test_mul.py")
+        cases = (
+            ("docs/guide.md", "skip"),
+            ("pyproject.toml", "smoke"),
+            ("src/flaggems_vllm/runtime/backend/_nvidia/__init__.py", "smoke"),
+            ("src/flaggems_vllm/runtime/backend/_metax/tune_configs.yaml", "smoke"),
+        )
+        for path, mode in cases:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]),
+                    (mode, [], []),
+                )
+
     def test_backend_operator_change_selects_matching_test(self):
         self.make_file("tests/test_mul.py")
 
@@ -119,6 +188,122 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
     def test_missing_changed_files_input_fails(self):
         with self.assertRaises(FileNotFoundError):
             select_tests.read_changed_files(str(self.repo_root / "missing"))
+
+    def test_shard_targets_round_robin_covers_all_without_overlap(self):
+        items = [f"tests/test_{i}.py" for i in range(10)]
+        shards = [select_tests.shard_targets(items, i, 4) for i in range(4)]
+
+        self.assertEqual([len(s) for s in shards], [3, 3, 2, 2])
+        flattened = sorted(item for shard in shards for item in shard)
+        self.assertEqual(flattened, sorted(items))
+
+    def test_shard_targets_rejects_invalid_bounds(self):
+        with self.assertRaises(ValueError):
+            select_tests.shard_targets(["a"], 0, 0)
+        with self.assertRaises(ValueError):
+            select_tests.shard_targets(["a"], 2, 2)
+        with self.assertRaises(ValueError):
+            select_tests.shard_targets(["a"], -1, 2)
+
+    def test_cli_all_benchmarks_and_sharding(self):
+        for i in range(5):
+            self.make_file(f"benchmark/test_op_{i}.py")
+        self.make_file("benchmark/test_FLA/test_nested.py")
+
+        collected = []
+        for idx in range(3):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "select_tests.py"),
+                    "--repo-root",
+                    str(self.repo_root),
+                    "--all-benchmarks",
+                    "--shard-index",
+                    str(idx),
+                    "--total-shards",
+                    "3",
+                    "--format",
+                    "json",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["mode"], "all")
+            self.assertEqual(payload["tests"], [])
+            collected.extend(payload["benchmarks"])
+
+        self.assertEqual(
+            sorted(collected),
+            [
+                "benchmark/test_FLA/test_nested.py",
+                *(f"benchmark/test_op_{i}.py" for i in range(5)),
+            ],
+        )
+
+    def test_cli_empty_shard_sets_skip_mode(self):
+        self.make_file("benchmark/test_only_one.py")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "select_tests.py"),
+                "--repo-root",
+                str(self.repo_root),
+                "--all-benchmarks",
+                "--shard-index",
+                "1",
+                "--total-shards",
+                "2",
+                "--format",
+                "github",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("mode=skip", proc.stdout)
+        self.assertIn("should_run=false", proc.stdout)
+
+    def test_cli_blacklist_excludes_targets_before_sharding(self):
+        for i in range(4):
+            self.make_file(f"tests/test_op_{i}.py")
+        blacklist = self.repo_root / "blacklist.txt"
+        blacklist.write_text(
+            "# comment line\n\ntests/test_op_1.py # inline reason\n",
+            encoding="utf-8",
+        )
+
+        collected = []
+        for idx in range(2):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parent / "select_tests.py"),
+                    "--repo-root",
+                    str(self.repo_root),
+                    "--all-tests",
+                    "--blacklist",
+                    str(blacklist),
+                    "--shard-index",
+                    str(idx),
+                    "--total-shards",
+                    "2",
+                    "--format",
+                    "json",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            payload = json.loads(proc.stdout)
+            collected.extend(payload["tests"])
+
+        self.assertEqual(
+            sorted(collected),
+            ["tests/test_op_0.py", "tests/test_op_2.py", "tests/test_op_3.py"],
+        )
 
 
 class SelectBackendsTest(unittest.TestCase):
@@ -951,6 +1136,207 @@ class CiSummaryTest(unittest.TestCase):
             with self.subTest(name=name):
                 result = self.run_summary(**values)
                 self.assertNotEqual(result.returncode, 0)
+
+
+class ConftestDeviceProbeTest(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parents[1]
+    CONFTEST_PATH = REPO_ROOT / "tests" / "conftest.py"
+
+    def _load_conftest_with_stubs(self, synchronize_fn):
+        import types
+
+        stub_torch_device_fn = types.SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=synchronize_fn,
+        )
+        stub_runtime = types.ModuleType("flaggems_vllm.runtime")
+        stub_runtime.device = types.SimpleNamespace(name="cuda", vendor_name="nvidia")
+        stub_runtime.torch_device_fn = stub_torch_device_fn
+
+        stub_flaggems = types.ModuleType("flaggems_vllm")
+        stub_flaggems.device = "cuda"
+        stub_flaggems.runtime = stub_runtime
+
+        stub_fcntl = types.ModuleType("fcntl")
+        stub_fcntl.LOCK_EX = 2
+        stub_fcntl.flock = lambda *args, **kwargs: None
+
+        stub_pytest = types.ModuleType("pytest")
+
+        def hookimpl(**kwargs):
+            def decorator(fn):
+                fn._hookimpl_kwargs = kwargs
+                return fn
+
+            return decorator
+
+        class Skipped(Exception):
+            pass
+
+        def skip(msg=""):
+            raise Skipped(msg)
+
+        stub_pytest.hookimpl = hookimpl
+        stub_pytest.skip = skip
+        stub_pytest.Skipped = Skipped
+
+        saved = {}
+        overrides = {
+            "fcntl": stub_fcntl,
+            "pytest": stub_pytest,
+            "flaggems_vllm": stub_flaggems,
+            "flaggems_vllm.runtime": stub_runtime,
+        }
+        for key, value in overrides.items():
+            saved[key] = sys.modules.get(key)
+            sys.modules[key] = value
+
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "_test_conftest_probe", self.CONFTEST_PATH
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            for key, prev in saved.items():
+                if prev is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = prev
+
+        return module, stub_flaggems, stub_pytest
+
+    def test_teardown_hook_is_hookwrapper_and_survives_stub_runtime(self):
+        import types
+
+        sync_calls = []
+        conftest, stub_flaggems, stub_pytest = self._load_conftest_with_stubs(
+            lambda: sync_calls.append("sync")
+        )
+
+        hook_kwargs = getattr(conftest.pytest_runtest_teardown, "_hookimpl_kwargs", {})
+        self.assertTrue(hook_kwargs.get("hookwrapper"))
+
+        # Simulate a test replacing flaggems_vllm.runtime without torch_device_fn
+        # (like tests/flagtune/test_offline_binding.py::runtime_binding).
+        real_runtime = stub_flaggems.runtime
+        stub_flaggems.runtime = types.ModuleType("flaggems_vllm.runtime")
+
+        item = types.SimpleNamespace(nodeid="tests/test_dummy.py::test_stub")
+        gen = conftest.pytest_runtest_teardown(item, None)
+        next(gen)
+        # No probe has happened before yield (fixture teardown happens during yield).
+        self.assertEqual(sync_calls, [])
+
+        # Even if runtime still lacks torch_device_fn after yield, probe falls back
+        # without raising AttributeError or poisoning _DEVICE_CONTEXT_DEAD.
+        with self.assertRaises(StopIteration):
+            next(gen)
+        self.assertEqual(sync_calls, ["sync"])
+        self.assertFalse(conftest._DEVICE_CONTEXT_DEAD)
+
+        stub_flaggems.runtime = real_runtime
+        conftest.pytest_runtest_setup(item)
+        self.assertNotIsInstance(stub_pytest.Skipped, type(None))
+
+    def test_device_fault_poisons_context_and_skips_next_test(self):
+        import types
+
+        def failing_sync():
+            raise RuntimeError("cudaErrorIllegalInstruction")
+
+        conftest, _, stub_pytest = self._load_conftest_with_stubs(failing_sync)
+        item = types.SimpleNamespace(
+            nodeid="tests/test_fault.py::test_kernel",
+            get_closest_marker=lambda name: None,
+        )
+        gen = conftest.pytest_runtest_teardown(item, None)
+        next(gen)
+        with self.assertRaises(StopIteration):
+            next(gen)
+        self.assertTrue(conftest._DEVICE_CONTEXT_DEAD)
+        with self.assertRaises(stub_pytest.Skipped):
+            conftest.pytest_runtest_setup(item)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pytest") is not None, "requires pytest"
+    )
+    def test_pytest_subprocess_teardown_after_runtime_monkeypatch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            pkg = tmp / "flaggems_vllm"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text(
+                textwrap.dedent(
+                    """\
+                    from types import SimpleNamespace
+                    from flaggems_vllm import runtime
+                    device = "cuda"
+                    """
+                ),
+                encoding="utf-8",
+            )
+            (pkg / "runtime.py").write_text(
+                textwrap.dedent(
+                    """\
+                    from types import SimpleNamespace
+                    device = SimpleNamespace(name="cuda", vendor_name="nvidia")
+                    class _Dev:
+                        @staticmethod
+                        def is_available():
+                            return True
+                        @staticmethod
+                        def synchronize():
+                            return None
+                    torch_device_fn = _Dev()
+                    """
+                ),
+                encoding="utf-8",
+            )
+            (tmp / "fcntl.py").write_text(
+                "LOCK_EX = 2\ndef flock(*args, **kwargs):\n    return None\n",
+                encoding="utf-8",
+            )
+            tests_dir = tmp / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "conftest.py").write_text(
+                self.CONFTEST_PATH.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (tests_dir / "test_regression.py").write_text(
+                textwrap.dedent(
+                    """\
+                    import sys
+                    from types import ModuleType
+                    import flaggems_vllm
+
+                    def test_monkeypatch_runtime_without_torch_device_fn(monkeypatch):
+                        fake_runtime = ModuleType("flaggems_vllm.runtime")
+                        monkeypatch.setitem(sys.modules, "flaggems_vllm.runtime", fake_runtime)
+                        monkeypatch.setattr(flaggems_vllm, "runtime", fake_runtime, raising=False)
+                        assert not hasattr(flaggems_vllm.runtime, "torch_device_fn")
+
+                    def test_subsequent_test_runs_cleanly():
+                        assert hasattr(flaggems_vllm.runtime, "torch_device_fn")
+                    """
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(tmp),
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            }
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", str(tests_dir)],
+                cwd=tmp,
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("2 passed", proc.stdout)
 
 
 if __name__ == "__main__":

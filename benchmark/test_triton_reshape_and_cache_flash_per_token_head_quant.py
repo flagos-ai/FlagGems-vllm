@@ -42,6 +42,7 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
         # The shared offline lookup keys on the first tensor shape. This op
         # needs matching K/V widths, four layouts, cache format and ABI.
         config = conftest.Config
+        self.offline = config.base_data
         details = conftest.TEST_RESULTS.get(self.op_name, {}).get("details", [])
         start = len(details)
         with pytest.MonkeyPatch.context() as patch:
@@ -54,6 +55,8 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
             for row in detail["result"]:
                 shape = row["shape_detail"]
                 row.update(shape["native"])
+                if row.get("offline_reason") and row.get("compared_speedup") is None:
+                    row["base_miss_reason"] = row["offline_reason"]
                 if row["native_reason"] is not None:
                     misses.append({"shape": shape, "reason": row["native_reason"]})
             if misses:
@@ -62,9 +65,67 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
                     dict.fromkeys(miss["reason"] for miss in misses)
                 )
 
+    def _select_offline(self, key, dtype, config, info):
+        data = self.offline
+        if not data or "speedup" not in self.to_bench_metrics:
+            return None
+        row, reason = consts.lookup_base_record_ex(
+            data, self.op_name, dtype, {"baseline_key": key}
+        )
+        if not row:
+            return reason
+        # The NVIDIA wrapper binds KVQuantMode from the cache dtype.
+        abi = row.get("config", {}).get("native_abi")
+        if abi not in ("7-argument", "8-argument (KVQuantMode)"):
+            return "incompatible offline cache ABI"
+        config = {**config, "native_abi": abi}
+        if row.get("config") != config:
+            return "offline workload configuration mismatch"
+        if (
+            row.get("timing_protocol")
+            != "no-graph-device-event-reset-outside-5warmup-25sample-median"
+        ):
+            return "offline timing protocol mismatch"
+        # Public collector rows may omit the local native qualification fields.
+        for field in (
+            "status",
+            "native_status",
+            "accuracy",
+            "native_accuracy",
+            "native_timing",
+        ):
+            if field in row and str(row[field]).lower() not in ("pass", "passed", "ok"):
+                return row.get("reason") or f"invalid offline {field}"
+        ms = row.get("latency_ms")
+        if (
+            row.get("error_msg")
+            or row.get("unsupported_reason")
+            or type(ms) not in (float, int)
+            or not math.isfinite(ms)
+            or ms <= 0
+        ):
+            return "invalid offline measurement"
+        # Benchmark.run otherwise reports an unscaled ratio for a missing factor.
+        factor = consts.lookup_scaling_factor(
+            data,
+            flaggems_vllm.vendor_name,
+            row.get("bottle_neck_unit"),
+            self.scaling_dtype or dtype,
+        )
+        if not factor or not math.isfinite(factor) or factor <= 0:
+            return "missing device scaling factor"
+        info.update(
+            base_latency_ms=ms,
+            base_scaling_factor=factor,
+            base_bottleneck=row.get("bottle_neck_unit"),
+        )
+        conftest.Config.base_data = data
+        return None
+
     def record_shapes(self, *args, **kwargs):
         return {
             "case": workload.key_shape(self._binding),
+            "baseline_key": workload.key_shape(self._binding),
             "inputs": super().record_shapes(*args, **kwargs),
             "config": workload.config(self._binding, self._dtype),
             "native": self._row,
@@ -77,6 +138,7 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
                     f"expected benchmark shape fields {self.DEFAULT_SHAPE_DESC}"
                 )
             self._binding = dict(zip(workload.SHAPE_FIELDS, shape))
+            conftest.Config.base_data = None
             self._dtype = dtype
             args, _ = workload.build_inputs(self._binding, dtype, self.device)
             self._initial = [out.clone() for out in workload.snapshot_outputs(args)]
@@ -132,6 +194,20 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
 
     def get_latency(self, op, *args, **kwargs):
         if op is self.gems_op:
+            if (
+                self._row["native_status"] != "PASS"
+                and self.offline
+                and "speedup" in self.to_bench_metrics
+            ):
+                try:
+                    self._row["offline_reason"] = self._select_offline(
+                        workload.key_shape(self._binding),
+                        self._dtype,
+                        workload.config(self._binding, self._dtype),
+                        self._row,
+                    )
+                except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                    self._row["offline_reason"] = f"invalid offline metadata: {exc}"
             return self._measure(op, args, kwargs)
 
         native_args, _ = workload.build_inputs(self._binding, self._dtype, self.device)
