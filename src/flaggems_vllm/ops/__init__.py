@@ -44,6 +44,7 @@ from flaggems_vllm.ops.chunk_gated_delta_rule import chunk_gated_delta_rule
 from flaggems_vllm.ops.chunk_kda_fwd_h import chunk_kda_fwd_h
 from flaggems_vllm.ops.concat_and_cache_mla import concat_and_cache_mla
 from flaggems_vllm.ops.concat_mla_q import concat_mla_q
+from flaggems_vllm.ops.fused_kda_gate import fused_kda_gate
 from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
     fused_kimi_k3_mla_decode_q_concat_ds_mla_insert,
 )
@@ -90,7 +91,6 @@ from flaggems_vllm.ops.FLA import (
     chunk_kda_fwd_intra_token_parallel,
     chunk_kda_with_fused_gate,
     chunk_kda_with_fused_gate_fwd,
-    fused_kda_gate,
     fused_kda_gate_beta,
     fused_recurrent_gated_delta_rule_fwd,
     fused_recurrent_gated_delta_rule_packed_decode,

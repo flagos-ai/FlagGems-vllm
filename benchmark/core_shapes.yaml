@@ -1250,3 +1250,15 @@ fused_deepseek_v4_kv_rope_insert:
     - [8192, 8192, 32]
     - [16384, 16384, 32]
   shape_desc: "num_tokens, num_tokens_insert, cache_block_size"
+
+fused_kda_gate:
+  shape_desc: "tokens, heads, head_dim"
+  shapes:
+    - [1, 16, 128]
+    - [2, 16, 128]
+    - [128, 16, 128]
+    - [129, 16, 128]
+    - [257, 16, 128]
+    - [1024, 16, 128]
+    - [1025, 16, 128]
+    - [2048, 16, 128]
