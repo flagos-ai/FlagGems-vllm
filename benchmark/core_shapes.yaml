@@ -143,6 +143,17 @@ chunk_kda_fwd_intra_token_parallel:
     - [1, 32, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024]
   shape_desc: "B, H, sequence_lengths... (packed when multiple)"
 
+recompute_w_u_fwd:
+  shapes:
+    - [1, 23, 64, 128, 128, 64, 4, 19]
+    - [1, 448, 32, 128, 128, 64, 64, 127, 257]
+    - [1, 4096, 32, 128, 128, 64, 1024, 1024, 1024, 1024]
+    - [1, 8192, 32, 128, 128, 64]
+    - [1, 8192, 64, 128, 128, 64]
+    - [1, 8192, 64, 128, 128, 64, 1300, 547, 2048, 963, 271, 3063]
+    - [1, 8192, 96, 128, 128, 64]
+  shape_desc: "B, T, H, K, V, BT, seq_lens... (seq_lens omitted for single sequence)"
+
 fused_indexer_weight_scale:
   # Native GLM-5.3-Flash calls with dummy weights; top 10 by descending count.
   shapes:
@@ -888,6 +899,19 @@ flash_mla_sparse_fwd_w8a8:
     - [12, 64, 512, 1114624, 1, 640, 512, false, false, 17]
     - [12, 64, 512, 98816, 1, 8320, 512, false, false, 18]
     - [4112, 64, 512, 66048, 1, 128, 512, false, false, 19]
+ple_gate_norm:
+  shape_desc: tokens,branches,hidden
+  shapes:
+    - [64, 4, 2560]
+    - [128, 4, 2560]
+    - [512, 4, 2560]
+    - [1000, 4, 2560]
+    - [2048, 4, 2560]
+    - [4096, 4, 2560]
+    - [5000, 4, 2560]
+    - [8191, 4, 2560]
+    - [8192, 4, 2560]
+
 qsa_sparse_paged_attention:
   shapes:
     # From Qwen3.8-Flash-Next-FP8 production captures.
