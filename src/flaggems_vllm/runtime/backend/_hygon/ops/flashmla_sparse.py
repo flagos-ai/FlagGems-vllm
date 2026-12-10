@@ -47,9 +47,9 @@ _HIP_SOURCE = r'''
 // Why this is not plain Triton: a Triton kernel needs 128 VGPRs for Q plus 128 for the accumulator, which is all of the
 // 256 a wave can address, so it has no room for a K/V pipeline and must route K through registers and a second LDS copy.
 //
-// The data path follows the structure of the open-source gfx93 sparse prefill kernel in the vendor flash_mla library
-// (MIT licensed): 64-head work groups, KV gathered to LDS with idxen buffer loads, ds_read_m32x16 for V. The code is a
-// separate implementation. What it adds is a wider gather (128-256 B of a KV row per DMA instruction instead of 64 B),
+// The data path follows the structure of the gfx93 sparse prefill kernel in the vendor flash_mla library, MIT licensed,
+// https://developer.sourcefind.cn/codes/OpenDAS/flashmla at csrc/gfx93/prefill/sparse/phase1.cuh: 64-head work groups,
+// KV gathered to LDS with idxen buffer loads, ds_read_m32x16 for V. The code is a separate implementation. What it adds is a wider gather (128-256 B of a KV row per DMA instruction instead of 64 B),
 // the Q load placed after the index wait so it overlaps the first K gather, and the output tile written out through LDS.
 #include <stdint.h>
 #include <type_traits>
