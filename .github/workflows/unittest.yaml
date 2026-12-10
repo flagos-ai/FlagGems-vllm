@@ -384,40 +384,147 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-        continue-on-error: true
+
+      - name: Copy root profile to GitHub Actions home
+        shell: bash --noprofile --norc -e -o pipefail {0}
+        run: |
+          for f in /root/.bash_profile /root/.profile /root/.bashrc; do
+            [ -f "$f" ] && cp -f "$f" "$HOME/" || true
+          done
+          # Preserve .profile/.bashrc sourcing if no /root/.bash_profile existed
+          # before appending extracted init lines below.
+          if [ ! -f "$HOME/.bash_profile" ]; then
+            if [ -f "$HOME/.profile" ]; then
+              printf '[ -f "$HOME/.profile" ] && . "$HOME/.profile"\n' > "$HOME/.bash_profile"
+            elif [ -f "$HOME/.bashrc" ]; then
+              printf '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\n' > "$HOME/.bash_profile"
+            fi
+          fi
+          # .bashrc may have interactive guards ([ -z "$PS1" ] or case $-) that
+          # skip conda/venv/vendor env setup in non-interactive CI shells.
+          if [ -f /root/.bashrc ]; then
+            grep -E '(conda\.sh|conda activate|set_env\.sh|\.local/bin/env)' /root/.bashrc \
+              | sed 's#\$HOME\/\.local#/root\/\.local#g' >> "$HOME/.bash_profile" || true
+          fi
+          if [ -d /flagos/bin ]; then
+            echo 'case ":$PATH:" in *":/flagos/bin:"*) ;; *) export PATH="/flagos/bin:$PATH";; esac' >> "$HOME/.bash_profile"
+          fi
+          if [ "${{ matrix.platform }}" = "ascend" ]; then
+            ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"
+            mkdir -p "$ASCEND_WORK_PATH"
+            echo "ASCEND_WORK_PATH=$ASCEND_WORK_PATH" >> "$GITHUB_ENV"
+            {
+              echo 'export ASCEND_WORK_PATH="${ASCEND_WORK_PATH:-/tmp/ascend_work/${GITHUB_RUN_ID:-manual}}"'
+              echo 'mkdir -p "$ASCEND_WORK_PATH"'
+              for env_script in /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/nnal/atb/set_env.sh; do
+                [ -f "$env_script" ] && echo "source \"$env_script\" || true"
+              done
+              [ -f "$HOME/.bash_profile" ] && cat "$HOME/.bash_profile"
+            } > "$HOME/.bash_profile.tmp"
+            mv "$HOME/.bash_profile.tmp" "$HOME/.bash_profile"
+          fi
+
+      - name: Fix git safe directory
+        shell: bash --login -e -o pipefail {0}
+        run: |
+          if command -v git >/dev/null 2>&1; then
+            git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          fi
 
       - name: install FlagGems-vllm into the vendor image
-        shell: bash
-        continue-on-error: true
+        shell: bash --login -e -o pipefail {0}
         env:
           INSTALL_WITH_SETUP_SH: ${{ matrix.install_with_setup_sh }}
-          COMPILER: triton
+          COMPILER: ${{ matrix.platform == 'nvidia' && 'triton' || 'keep' }}
+          SKIP_BACKEND_TEST_DEPS: "1"
         run: |
-          set -euo pipefail
           python3 --version
+          command -v python3
+          if [[ -n "${https_proxy:-}${HTTPS_PROXY:-}${http_proxy:-}${HTTP_PROXY:-}" ]]; then
+            if ! python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1 \
+                && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+                   python3 -c 'import urllib.request; urllib.request.urlopen("https://pypi.tuna.tsinghua.edu.cn/simple", timeout=3).close()' >/dev/null 2>&1; then
+              echo "[WARN] Configured HTTP(S) proxy is unreachable; unsetting proxy env for package install"
+              unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+            fi
+          fi
+          best_index="$(python3 - <<'PY'
+          import urllib.request
+
+          for url in (
+              "https://pypi.tuna.tsinghua.edu.cn/simple",
+              "https://mirrors.aliyun.com/pypi/simple/",
+              "https://pypi.org/simple",
+          ):
+              try:
+                  urllib.request.urlopen(url, timeout=3).close()
+                  print(url)
+                  break
+              except Exception:
+                  pass
+          PY
+          )"
+          if [[ -n "${best_index}" ]]; then
+            export PIP_INDEX_URL="${best_index}"
+          fi
           if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
             # The image has no flag-gems. --no-venv keeps its torch, Triton
             # and vLLM and only adds flag-gems, this repository and the test
-            # dependencies. COMPILER=triton prevents flagtree upgrade.
-            bash tools/setup.sh --no-venv "${BACKEND}"
+            # dependencies.
+            bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
           else
             # The image already ships a vendor-patched torch/triton/vLLM stack
-            # and flag-gems. Install this repository only, so pip cannot pull
-            # a generic PyPI torch over the vendor build.
-            python3 -m pip install --no-build-isolation --no-deps -e .
-            python3 -m pip install --no-build-isolation pytest einops
+            # (and normally flag-gems). Install this repository without touching
+            # torch or vLLM, plus only missing pure-Python runtime/test deps so
+            # we do not spend minutes upgrading preinstalled wheels like scipy.
+            pip_flags=(--disable-pip-version-check --no-build-isolation)
+            if [[ -n "${best_index}" ]]; then
+              pip_flags+=(--extra-index-url "${best_index}")
+            fi
+            if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
+              pip_flags+=(--break-system-packages)
+            fi
+            if ! python3 -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
+              python3 -m pip install "${pip_flags[@]}" "setuptools>=64,<82" wheel packaging
+            fi
+            python3 -m pip install "${pip_flags[@]}" --no-deps -e .
+            if ! python3 -c 'import flag_gems' >/dev/null 2>&1; then
+              python3 -m pip install "${pip_flags[@]}" --no-deps flag-gems
+            fi
+            missing_deps=()
+            while IFS= read -r pkg; do
+              [ -n "$pkg" ] && missing_deps+=("$pkg")
+            done < <(python3 - <<'PY'
+          import importlib.util
+
+          checks = [
+              ("packaging", "packaging"),
+              ("pybind11", "pybind11"),
+              ("yaml", "PyYAML>=6.0"),
+              ("sqlalchemy", "sqlalchemy"),
+              ("pytest", "pytest>=7.1.0"),
+              ("scipy", "scipy>=1.14,<1.18.0"),
+              ("einops", "einops>=0.6"),
+              ("distro", "distro>=1.9.0"),
+          ]
+          for mod, spec in checks:
+              if importlib.util.find_spec(mod) is None:
+                  print(spec)
+          PY
+            )
+            if [ "${#missing_deps[@]}" -gt 0 ]; then
+              python3 -m pip install "${pip_flags[@]}" "${missing_deps[@]}"
+            fi
           fi
 
       - name: check gpu availability
-        shell: bash
-        continue-on-error: true
+        shell: bash --login -e -o pipefail {0}
         env:
           GPU_CHECK_SCRIPT: ${{ matrix.gpu_check_script }}
         run: bash "${GPU_CHECK_SCRIPT}"
 
       - name: run selected tests
-        shell: bash
-        continue-on-error: true
+        shell: bash --login -e -o pipefail {0}
         env: ${{ fromJSON(matrix.test_env) }}
         run: |
           python3 tools/run_ci_targets.py \
