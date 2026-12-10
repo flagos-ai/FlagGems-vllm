@@ -151,6 +151,9 @@ class _VllmKdaNamespace:
         )
 
 
+_HAS_VLLM_KDA = None
+
+
 def _vllm_kda():
     required = (
         "chunk_kda_fwd",
@@ -174,11 +177,22 @@ def _vllm_kda():
             seen.append(candidate)
             if any(hasattr(module, attr) for attr in required):
                 found.append(module)
+    global _HAS_VLLM_KDA
+    _HAS_VLLM_KDA = bool(found)
     if found:
         return _VllmKdaNamespace(found)
-    if seen:
-        pytest.skip(f"vLLM KDA modules imported but expose none of {required}: {seen}")
-    pytest.skip("no vLLM KDA module in this environment")
+    # A vendor image may ship an older vLLM without the KDA entry points (the
+    # C550 images still install vLLM 0.30).  That is not a reason to drop the
+    # operator: the FlagGems kernel is still timed and compared against the
+    # H100 --base-data ruler when one is supplied.  Returning None lets each
+    # case fall back to a latency-only measurement instead of skipping.
+    detail = (
+        f"vLLM KDA modules imported but expose none of {required}: {seen}"
+        if seen
+        else "no vLLM KDA module in this environment"
+    )
+    print(f"chunk_kda benchmark: {detail}; recording FlagGems latency only")
+    return None
 
 
 GEMS_ONLY = os.environ.get("FG_KDA_GEMS_ONLY", "").strip().lower() in (
@@ -197,6 +211,8 @@ def _kda_entry(kda, *names):
     with ``kda.get`` raises ``AttributeError`` on plain modules.
     """
 
+    if kda is None:
+        return None
     for name in names:
         getter = getattr(kda, "get", None)
         entry = getter(name) if callable(getter) else None
@@ -314,6 +330,10 @@ class _KdaBenchmark(base.Benchmark):
         drops rows outright for a one-off rerun.
         """
         substitutes = _BASELINE_SHAPE_SUBSTITUTES.get(base.vendor_name, {})
+        if _HAS_VLLM_KDA is False:
+            # No vendor baseline exists to substitute for; the H100 ruler
+            # covers the production tiles directly.
+            substitutes = {}
         if os.environ.get("FGV_BASELINE_SOURCE", "").strip().lower() in (
             "nvidia",
             "nv",
@@ -433,7 +453,7 @@ def test_chunk_kda_fwd():
 
     bench = _ForwardBenchmark(
         op_name="chunk_kda_fwd",
-        torch_op=_reference(_official),
+        torch_op=_reference(_official) if kda is not None else None,
         gems_op=_gems,
         dtypes=[torch.float16, torch.bfloat16],
     )
@@ -466,7 +486,7 @@ def test_chunk_kda_fwd_with_cumulative_g():
 
     bench = _CumulativeBenchmark(
         op_name="chunk_kda_fwd_with_cumulative_g",
-        torch_op=_reference(_official),
+        torch_op=_reference(_official) if cum is not None else None,
         gems_op=_gems,
         dtypes=[torch.float16, torch.bfloat16],
     )
@@ -475,8 +495,10 @@ def test_chunk_kda_fwd_with_cumulative_g():
 
 @pytest.mark.chunk_kda_with_fused_gate_fwd
 def test_chunk_kda_with_fused_gate_fwd():
+    kda = _vllm_kda()
+
     def _official(q, k, v, raw_g, raw_beta, a_log, g_bias, scale, h0):
-        return _vllm_kda().chunk_kda_with_fused_gate_fwd(
+        return kda.chunk_kda_with_fused_gate_fwd(
             q,
             k,
             v,
@@ -507,7 +529,7 @@ def test_chunk_kda_with_fused_gate_fwd():
 
     bench = _FusedGateBenchmark(
         op_name="chunk_kda_with_fused_gate_fwd",
-        torch_op=_reference(_official),
+        torch_op=_reference(_official) if kda is not None else None,
         gems_op=_gems,
         dtypes=[torch.float16, torch.bfloat16],
     )
@@ -520,7 +542,7 @@ def test_fused_kda_gate_beta():
     # ``getattr`` would trigger the namespace skip hook, which is exactly the
     # "no data" behaviour this case is meant to avoid; ask the namespace for
     # a plain lookup instead.
-    beta_fn = kda.get("_fused_kda_gate_beta")
+    beta_fn = kda.get("_fused_kda_gate_beta") if kda is not None else None
     torch_op = (
         (lambda g4, raw_beta, a_log: beta_fn(g4, raw_beta, a_log, None, -5.0))
         if beta_fn is not None
@@ -533,9 +555,8 @@ def test_fused_kda_gate_beta():
         # latency only, so drop the inherited base file for this benchmark.
         print(
             "chunk_kda benchmark: installed vLLM has no fused gate+beta"
-            " kernel; recording the FlagGems latency without a baseline"
+            " kernel; recording the FlagGems latency against the H100 ruler"
         )
-        base.Config.base_data = None
 
     bench = _GateBenchmark(
         op_name="fused_kda_gate_beta",

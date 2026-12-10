@@ -203,6 +203,78 @@ def _state_from_kv_layout(
     return state
 
 
+def _reference_chunk_kda_cumulative_gate(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g_cum: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    state_v_first: bool,
+    cu_seqlens: torch.Tensor | None,
+    chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Reference that consumes the *same* cumulative gate tensor as the entry.
+
+    The cumulative-g entry receives ``g_cum`` already summed inside each chunk
+    in the input dtype.  With gates of this size (|g_cum| reaches hundreds) that
+    tensor cannot hold the fp32 gate to better than one unit of log2, i.e. a
+    factor of two on a decay weight, so comparing the kernel against a reference
+    that accumulates the fp32 gate measures the quantisation of the input, not
+    the kernel.  Recover the per-token gate from ``g_cum`` in fp32 (chunk-local
+    differences, converted from log2 to natural log) and recur on that instead:
+    kernel and reference then see identical numbers.
+    """
+    b, t, hv, kdim = g_cum.shape
+    nch = t // chunk_size
+    gd = g_cum.to(torch.float32).view(b, nch, chunk_size, hv, kdim)
+    g_log2 = torch.cat(
+        [gd[:, :, :1], gd[:, :, 1:] - gd[:, :, :-1]], dim=2
+    ).reshape(b, t, hv, kdim)
+    g_nat = g_log2 * math.log(2.0)
+
+    q = F.normalize(q.float(), p=2.0, dim=-1, eps=1e-6)
+    k = F.normalize(k.float(), p=2.0, dim=-1, eps=1e-6)
+    beta = beta.float().sigmoid()
+
+    if cu_seqlens is None:
+        out, final_state = _naive_recurrent_kda(
+            q=q,
+            k=k,
+            v=v.float(),
+            g=g_nat,
+            beta=beta,
+            scale=scale,
+            initial_state=_state_to_kv_layout(initial_state, state_v_first),
+            output_final_state=output_final_state,
+        )
+        return out.to(v.dtype), _state_from_kv_layout(final_state, state_v_first)
+
+    cu_seqlens_list = cu_seqlens.detach().cpu().tolist()
+    outs, final_states = [], []
+    for i, (start, end) in enumerate(zip(cu_seqlens_list[:-1], cu_seqlens_list[1:])):
+        initial_state_i = initial_state[i : i + 1] if initial_state is not None else None
+        out_i, final_state_i = _naive_recurrent_kda(
+            q=q[:, start:end],
+            k=k[:, start:end],
+            v=v[:, start:end].float(),
+            g=g_nat[:, start:end],
+            beta=beta[:, start:end],
+            scale=scale,
+            initial_state=_state_to_kv_layout(initial_state_i, state_v_first),
+            output_final_state=output_final_state,
+        )
+        outs.append(out_i)
+        if output_final_state:
+            final_states.append(_state_from_kv_layout(final_state_i, state_v_first))
+    out = torch.cat(outs, dim=1).to(v.dtype)
+    final_state = torch.cat(final_states, dim=0) if output_final_state else None
+    return out, final_state
+
+
 def _reference_chunk_kda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -835,8 +907,10 @@ def test_chunk_kda_fwd_with_cumulative_g_matches_torch_reference(dtype):
     """The cumulative-g entry must agree with the naive torch reference.
 
     This entry receives the gate already cumulative-summed inside each chunk in
-    the input dtype, while the reference accumulates it in fp32; both then run
-    the same intra/inter arithmetic.
+    the input dtype, so the reference must recover the per-token gate from that
+    same tensor (see ``_reference_chunk_kda_cumulative_gate``); comparing against
+    an fp32 accumulated gate would instead measure the bf16 quantisation of a
+    tensor whose magnitude reaches hundreds.
     """
     seq_len, H, HV, D = 512, 4, 4, 64
     (q, k, v, g, beta), kwargs = _make_inputs(
@@ -864,19 +938,18 @@ def test_chunk_kda_fwd_with_cumulative_g_matches_torch_reference(dtype):
     beta_sig = torch.sigmoid(beta.float()).to(dtype)
 
     with torch.inference_mode():
-        o_ref, ht_ref = _reference_chunk_kda(
+        o_ref, ht_ref = _reference_chunk_kda_cumulative_gate(
             q,
             k,
             v,
-            g,
+            g_cum,
             beta,
             scale=kwargs["scale"],
             initial_state=kwargs["initial_state"],
             output_final_state=True,
-            A_log=kwargs["A_log"],
-            dt_bias=kwargs["dt_bias"],
             state_v_first=False,
             cu_seqlens=kwargs["cu_seqlens"],
+            chunk_size=chunk_size,
         )
         o_new, ht_new = chunk_kda_fwd_with_cumulative_g(
             q,
