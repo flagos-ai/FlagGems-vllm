@@ -879,6 +879,17 @@ _FWD_CASES = (
         ([1300, 547, 2048, 963, 271, 3063], 8, 8, 64, torch.bfloat16),
         id="prod_varlen_pack",
     ),
+    # [new][P0][real] Kimi-K3 TP1 full prefill 8K: H=96, K=V=128, hv=H.
+    pytest.param(([8192], 96, 96, 128, torch.bfloat16), id="prod_k3_tp1_8192_k128_bf16"),
+    # [new][P0][real] Kimi-K3 TP8 per-rank prefill 8K: H=12 (fp16 axis).
+    pytest.param(([8192], 12, 12, 128, torch.float16), id="prod_k3_tp8_8192_k128_fp16"),
+    # [new][P1][real] Kimi-K3 TP4/TP2 per-rank prefill 8K: H=24/48.
+    pytest.param(([8192], 24, 24, 128, torch.bfloat16), id="prod_k3_tp4_8192_k128_bf16"),
+    pytest.param(([8192], 48, 48, 128, torch.bfloat16), id="prod_k3_tp2_8192_k128_bf16"),
+    # [new][P1][real] KimiLinear-48B TP1 8K: H=32, K=V=128.
+    pytest.param(([8192], 32, 32, 128, torch.bfloat16), id="prod_kimilinear48b_tp1_8192_k128_bf16"),
+    # [new][P1][repo] Kimi-K3 TP1 32K long prefill (T=32768 is a multiple of 64).
+    pytest.param(([32768], 96, 96, 128, torch.bfloat16), id="prod_k3_tp1_32768_k128_bf16"),
 )
 if cfg.QUICK_MODE:
     _FWD_CASES = _FWD_CASES[:1]
@@ -1003,6 +1014,17 @@ _CUMG_CASES = (
         ([1300, 547, 2048, 963, 271, 3063], 8, 8, 64, torch.bfloat16),
         id="prod_varlen_pack_bf16",
     ),
+    # [new][P0][real] Kimi-K3 TP1 8K: chunk-local log2 cumulative gate.
+    pytest.param(([8192], 96, 96, 128, torch.bfloat16), id="prod_k3_tp1_8192_k128_bf16"),
+    # [new][P0][real] Kimi-K3 TP8 8K (fp16 axis).
+    pytest.param(([8192], 12, 12, 128, torch.float16), id="prod_k3_tp8_8192_k128_fp16"),
+    # [new][P1][real] Kimi-K3 TP4/TP2 8K.
+    pytest.param(([8192], 24, 24, 128, torch.bfloat16), id="prod_k3_tp4_8192_k128_bf16"),
+    pytest.param(([8192], 48, 48, 128, torch.bfloat16), id="prod_k3_tp2_8192_k128_bf16"),
+    # [new][P1][real] KimiLinear-48B TP1 8K.
+    pytest.param(([8192], 32, 32, 128, torch.bfloat16), id="prod_kimilinear48b_tp1_8192_k128_bf16"),
+    # [new][P1][repo] GLM-5.3-Flash TP16 32K long prefill (same H/K, longer T).
+    pytest.param(([32768], 8, 8, 64, torch.bfloat16), id="prod_tp16_32768_k64_bf16"),
 )
 if cfg.QUICK_MODE:
     _CUMG_CASES = _CUMG_CASES[:2]
@@ -1138,6 +1160,17 @@ FUSED_GATE_KDA_CASES = [
     (8192, 8, 64, 64, torch.bfloat16),
     (8192, 8, 128, 128, torch.bfloat16),
     (4096, 8, 64, 64, torch.float16),
+    # [new][P0][real] Kimi-K3 TP1 8K: raw gate+beta activated inside the kernel.
+    (8192, 96, 128, 128, torch.bfloat16),
+    # [new][P0][real] Kimi-K3 TP8 8K (fp16 axis).
+    (8192, 12, 128, 128, torch.float16),
+    # [new][P1][real] Kimi-K3 TP4/TP2 8K.
+    (8192, 24, 128, 128, torch.bfloat16),
+    (8192, 48, 128, 128, torch.bfloat16),
+    # [new][P1][real] KimiLinear-48B TP1 8K.
+    (8192, 32, 128, 128, torch.bfloat16),
+    # [new][P1][repo] GLM-5.3-Flash TP16 32K long prefill.
+    (32768, 8, 64, 64, torch.bfloat16),
 ]
 if cfg.QUICK_MODE:
     FUSED_GATE_KDA_CASES = FUSED_GATE_KDA_CASES[:2]
@@ -1156,6 +1189,17 @@ FUSED_GATE_BETA_SIZES = (
     (8192, 8, 64),  # GLM-5.3-Flash TP16 prefill rows
     (8192, 32, 64),  # 32-head EP-sharded variant
     (32768, 8, 64),  # long prefill / decode-batch rows
+    # [new][P0][real] Kimi-K3 TP1 8K: H=96, K=128 (fp32 output, ~402 MB).
+    (8192, 96, 128),
+    # [new][P0][real] Kimi-K3 TP8 8K: H=12.
+    (8192, 12, 128),
+    # [new][P1][real] Kimi-K3 TP4/TP2 8K.
+    (8192, 24, 128),
+    (8192, 48, 128),
+    # [new][P1][real] KimiLinear-48B TP1 8K.
+    (8192, 32, 128),
+    # [new][P1][repo] GLM-5.3-Flash orthogonality row: K=V=128.
+    (8192, 8, 128),
 )
 GATE_ATOL = 1e-2
 GATE_RTOL = 1e-2

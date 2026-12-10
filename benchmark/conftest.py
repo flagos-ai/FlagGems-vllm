@@ -151,6 +151,19 @@ H100_OPERATORS = (
 )
 
 
+# benchmark/test_chunk_kda.py measures FOUR operators in one file, so the
+# per-file routing used by H100_OPERATORS cannot address a per-operator
+# artifact: the stem of that file is "chunk_kda". Its H100 ruler therefore
+# lives in one combined artifact whose top-level keys are the operator names.
+CHUNK_KDA_OPS = (
+    "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
+    "fused_kda_gate_beta",
+)
+MULTI_OP_BASELINE_FILES = {"chunk_kda": "chunk_kda_h100.json"}
+
+
 @lru_cache(maxsize=None)
 def read_baseline(path):
     with open(path, encoding="utf-8") as stream:
@@ -738,6 +751,18 @@ def _configure_baseline(config, item_path):
         return
 
     selected = config.getoption("--base-data")
+    multi = MULTI_OP_BASELINE_FILES.get(op)
+    if is_benchmark and multi is not None:
+        # Multi-operator benchmark file: honor --base-data only when it really
+        # carries every operator of this file (same precedence rule as
+        # baseline_path()); otherwise fall back to the bundled H100 artifact.
+        override = read_baseline(selected) if selected else None
+        if override is not None and all(name in override for name in CHUNK_KDA_OPS):
+            Config.base_data = override
+        else:
+            Config.base_data = read_baseline(H100_DATA_DIR / multi)
+        return
+
     if (
         is_benchmark
         and op in H100_OPERATORS

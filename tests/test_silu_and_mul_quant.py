@@ -53,6 +53,12 @@ SHAPES = [
     (2048, 8192),
     (4096, 8192),
     (4096, 14336),
+    # [new][P0][real] Xing4.1-Preview (285B) prefill row from the profiler dump.
+    (8192, 4096),
+    # [new][P0][real] Xing4.1-Preview decode row (single token per seq).
+    (1, 4096),
+    # [new][P1][inferred] Xing serving decode aggregate batch (max-num-seqs=128).
+    (128, 4096),
 ]
 
 DTYPES = [torch.float16, torch.bfloat16]

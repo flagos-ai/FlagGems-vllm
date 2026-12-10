@@ -1,4 +1,4 @@
-﻿# Copyright 2026 FlagOS Contributors
+# Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -388,6 +388,37 @@ _HO_CONFIGS = [
     for num_stages in _HO_STAGES
     if _ho_cell_is_safe(bv, num_warps, num_stages)
 ]
+
+
+# Which (dtype, K, V, BT, UNROLL) h/o specialisations the Triton autotuner could
+# not lower on this device.  ``PassManager::run failed`` is raised from
+# ``make_ttgir`` when some cell of the space cannot be lowered for the given
+# dtype/constexpr set: on the H100 pod an fp16 ``K = V = 128`` call raises there
+# while the very same cells compile for bf16, and the autotuner raises instead of
+# skipping the cell.  Those specialisations are served by the pinned 2-stage
+# cell, which compiles and is numerically identical, so one failed tuning attempt
+# does not abort the operator.  The Hopper fp16 case is recognised statically
+# below, so a fresh process does not pay a doomed 12-cell tuning pass; the set
+# also catches anything that only fails at run time.
+_HO_PINNED_FALLBACK = set()
+
+_SM90_NVIDIA_CACHE: bool | None = None
+
+
+def _is_sm90_nvidia() -> bool:
+    """True on an NVIDIA Hopper-class device (CUDA capability 9.0 or newer)."""
+    global _SM90_NVIDIA_CACHE
+    if _SM90_NVIDIA_CACHE is not None:
+        return _SM90_NVIDIA_CACHE
+    result = False
+    if _is_nvidia_device():
+        try:
+            major, minor = torch.cuda.get_device_capability(0)
+            result = major * 10 + minor >= 90
+        except Exception:  # noqa: BLE001
+            result = False
+    _SM90_NVIDIA_CACHE = result
+    return result
 
 
 def _intra_config_is_safe(config):
@@ -4477,7 +4508,52 @@ def _kda_fwd_h_o_triton(
             )
         )
     else:
-        _kda_fwd_h_o_triton_kernel[grid](**ho_kwargs)
+        _pin_key = (kg.dtype, K, V, BT, unroll)
+        # Triton 3.7.1 on Hopper cannot lower the 3-stage cells for fp16
+        # ``K = V = 128`` (``make_ttgir`` raises ``PassManager::run failed``)
+        # while the identical cells compile for bf16, and the autotuner raises
+        # instead of skipping them.  Seed the pinned fallback before the tune
+        # attempt: every fresh process would otherwise burn ~8 minutes on 12
+        # failing compiles before reaching the same cell, and the number served
+        # afterwards is unchanged.
+        if (
+            kg.dtype == torch.float16
+            and K == 128
+            and V == 128
+            and _is_sm90_nvidia()
+        ):
+            _HO_PINNED_FALLBACK.add(_pin_key)
+
+        def _pinned_launch():
+            # The same conservative cell the segmented and BT=64 paths pin:
+            # BV=16, 2 warps, 2 stages.  Three-dimensional grid because the
+            # kernel reads its head index from program_id(2), and the
+            # ``triton.heuristics`` defaults have to be passed explicitly when
+            # the autotuner is bypassed.
+            _ho = _kda_fwd_h_o_triton_kernel.fn.fn
+            _ho[(triton.cdiv(V, 16), n_seg, N * HV)](
+                **dict(
+                    ho_kwargs,
+                    BV=16,
+                    IS_VARLEN=cu_seqlens is not None,
+                    USE_INITIAL_STATE=initial_state is not None,
+                    STORE_FINAL_STATE=final_state is not None,
+                    num_warps=2,
+                    num_stages=2,
+                )
+            )
+
+        if _pin_key in _HO_PINNED_FALLBACK:
+            _pinned_launch()
+        else:
+            try:
+                _kda_fwd_h_o_triton_kernel[grid](**ho_kwargs)
+            except RuntimeError:
+                # See ``_HO_PINNED_FALLBACK``: some Triton linker/pipeliner
+                # failures (not resource errors) are per-specialisation, and a
+                # working cell exists in the same space.
+                _HO_PINNED_FALLBACK.add(_pin_key)
+                _pinned_launch()
     return o, final_state
 
 
