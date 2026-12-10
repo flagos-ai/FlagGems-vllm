@@ -14,13 +14,18 @@
 
 """QSA performance against a vendor-native op or collected NVIDIA baseline."""
 
+import ast
 import inspect
+import sys
 from base64 import urlsafe_b64encode
-from functools import partial
+from contextlib import contextmanager
+from functools import lru_cache, partial
 from hashlib import sha256
 from importlib import import_module, metadata
+from importlib.util import module_from_spec, spec_from_file_location
 from itertools import accumulate
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import torch
@@ -29,11 +34,296 @@ import triton
 import flaggems_vllm
 from baseline import qsa_sparse_paged_attention as qsa_baseline
 
-from . import _qsa_ungated
-from . import _qsa_workload as workload
 from . import base
 
 VENDOR = flaggems_vllm.vendor_name
+
+
+VENDOR_FP8_DTYPES = {
+    "metax": torch.float8_e4m3fn,
+    "mthreads": torch.float8_e4m3fn,
+    "thead": torch.float8_e4m3fn,
+    "hygon": torch.float8_e5m2,
+}
+
+
+def build_inputs(record, kv_dtype, device, *, prefill, byte_fp8=False, grouped=False):
+    """Build the same packed-index inputs for both implementations."""
+    rows, blocks, requests, _ = record
+    page_size, table_width, head_dim = 784, 88, 256
+    selection_width, count = 2051, 2048
+    torch.manual_seed(2)
+    q = torch.randn((rows, 6, head_dim), dtype=torch.bfloat16, device=device)
+    gate = torch.randn_like(q)
+    cache_device = "cpu" if byte_fp8 else device
+    kv = torch.randn(
+        (blocks, page_size, 1, 2 * head_dim),
+        dtype=torch.bfloat16,
+        device=cache_device,
+    )
+    k, v = kv.split(head_dim, dim=-1)
+    k_scale = v_scale = 1.0
+    if kv_dtype != torch.bfloat16:
+        k_scale, v_scale = 0.5, 2.0
+        k.div_(k_scale)
+        v.div_(v_scale)
+        kv = kv.to(kv_dtype)
+        if byte_fp8:
+            kv = kv.view(torch.uint8).to(device)
+        k, v = kv.split(head_dim, dim=-1)
+        if kv_dtype == torch.float8_e5m2:
+            # The Hygon FlashAttention comparison uses separate FP8 buffers.
+            k, v = k.contiguous(), v.contiguous()
+
+    row_ids = torch.arange(rows, device=device, dtype=torch.int32)
+    table_positions = torch.arange(requests * table_width, device=device)
+    page_order = torch.randperm(blocks, device=device)
+    table = page_order[table_positions % blocks].reshape(requests, table_width)
+    token_to_req = row_ids * requests // rows
+    capacity = table_width * page_size
+    indices = torch.full(
+        (rows, selection_width + 1), -1, device=device, dtype=torch.int32
+    )
+    if grouped:
+        subpage_count = capacity // 4
+        selected = torch.randperm(subpage_count, device=device)[: count // 4]
+        starts = ((selected + row_ids[:, None]) % subpage_count) * 4
+        lanes = torch.arange(4, device=device)
+        indices[:, :count] = (starts[:, :, None] + lanes).flatten(1)
+    else:
+        selected = torch.randperm(capacity, device=device)[:count]
+        indices[:, :count] = (selected + row_ids[:, None]) % capacity
+    indices[:, -1] = count
+    return (q, k, v, indices, table.to(torch.int32), token_to_req), {
+        "use_prefill_config": prefill,
+        "k_scale": k_scale,
+        "v_scale": v_scale,
+        "output_gate": gate,
+    }
+
+
+@lru_cache(maxsize=1)
+def _ascend_cache(blocks, device, seed):
+    torch.manual_seed(seed + blocks)
+    key = torch.randn((blocks, 128, 1, 256), dtype=torch.bfloat16, device=device)
+    return key, torch.randn_like(key)
+
+
+def build_ascend_case(path, case, device, *, request_lengths=None):
+    case_id, rows, old_blocks, requests, _calls = case
+    blocks = old_blocks * 784 // 128
+    base_seed = 7800 if path == "fia" else 2026
+    key, value = _ascend_cache(blocks, device, base_seed)
+    torch.manual_seed(base_seed + case_id)
+    q = torch.randn((rows, 6, 256), dtype=torch.bfloat16, device=device)
+    row = torch.arange(rows, dtype=torch.int32, device=device)
+    slots = torch.arange(539, dtype=torch.int32, device=device)
+    groups = torch.arange(512, dtype=torch.int32, device=device)
+    compact = torch.full((rows, 515), -1, dtype=torch.int32, device=device)
+
+    if path == "gbsa":
+        req = torch.arange(requests, dtype=torch.int32, device=device)
+        table = ((req[:, None] * 539 + slots[None, :]) % blocks).contiguous()
+        positions = torch.full((rows,), 65535, dtype=torch.int32, device=device)
+        lengths = torch.full((requests,), 65536, dtype=torch.int32, device=device)
+        compact[:, :512] = (groups[None, :] * 31 + row[:, None] * 37) % 16384
+        return (
+            q,
+            key,
+            value,
+            compact,
+            table,
+            (row % requests).contiguous(),
+            positions,
+            lengths,
+        )
+
+    if request_lengths is None:
+        base, remainder = divmod(rows, requests)
+        q_lengths = tuple(base + (req < remainder) for req in range(requests))
+        q_pages = sum((length + 127) // 128 for length in q_lengths)
+        prefix = min(4064, (blocks - q_pages) // requests * 128)
+        kv_lengths = tuple(length + prefix for length in q_lengths)
+    else:
+        q_lengths, kv_lengths = request_lengths
+    pos = [
+        i
+        for q_length, kv_length in zip(q_lengths, kv_lengths)
+        for i in range(kv_length - q_length + 1, kv_length + 1)
+    ]
+    visible = torch.tensor(pos, device=device, dtype=torch.int32)
+    full = (visible // 4).clamp_min(1)[:, None]
+    count = full.clamp_max(512)
+    chosen = (groups[None, :] * full // count + row[:, None] * 37) % full
+    compact[:, :512] = torch.where(groups[None, :] < count, chosen, -1)
+    physical = torch.randperm(blocks, device=device).to(torch.int32)
+    counts = torch.tensor(
+        [(n + 127) // 128 for n in kv_lengths], dtype=torch.int32, device=device
+    )
+    logical = (counts.cumsum(0) - counts)[:, None] + slots
+    table = torch.where(
+        slots < counts[:, None], physical[logical.clamp_max(blocks - 1).long()], -1
+    )
+    return q, key, value, compact, table, visible, q_lengths, kv_lengths
+
+
+def build_auto_inputs(case, request_lengths, phases, device):
+    if request_lengths is None and not any(phases):
+        q, key, value, compact, table, request, position, lengths = build_ascend_case(
+            "gbsa", case, device
+        )
+        kv_lengths = (65536,) * len(phases)
+        q_lengths = (1,) * len(phases)
+    else:
+        q, key, value, compact, table, visible, q_lengths, kv_lengths = (
+            build_ascend_case("fia", case, device, request_lengths=request_lengths)
+        )
+        # Keep the same set of selected tokens on older candidate kernels that
+        # reserve one complete-group slot when a partial causal tail is visible.
+        compact[:, 511] = torch.where(visible % 4 == 0, compact[:, 511], -1)
+        lengths = torch.tensor(kv_lengths, dtype=torch.int32, device=device)
+        request = torch.repeat_interleave(
+            torch.arange(len(phases), dtype=torch.int32, device=device),
+            torch.tensor(q_lengths, device=device),
+            output_size=len(q),
+        )
+        position = visible - 1
+    return (
+        (q, key, value, compact, table, request, position, lengths),
+        q_lengths,
+        kv_lengths,
+    )
+
+
+def reference_sample(inputs, rows):
+    q, k, v, compact, table, request, position, lengths = inputs
+    expected = []
+    for row in rows:
+        req = int(request[row].item())
+        visible = min(int(position[row].item()) + 1, int(lengths[req].item()))
+        group = compact[row, :512].cpu().long()
+        group = group[(group >= 0) & (group < visible // 4)]
+        tokens = (group[:, None] * 4 + torch.arange(4)).flatten()
+        if visible % 4:
+            tokens = torch.cat((tokens, torch.arange(visible // 4 * 4, visible)))
+        if not len(tokens):
+            expected.append(torch.zeros(q.shape[1:], dtype=torch.float32))
+            continue
+        pages = table[req, (tokens // 128).to(q.device)].long()
+        offsets = (tokens % 128).to(q.device)
+        keys = k[pages, offsets, 0].cpu().float()
+        values = v[pages, offsets, 0].cpu().float()
+        scores = q[row].cpu().float() @ keys.T * (q.shape[-1] ** -0.5)
+        expected.append(scores.softmax(dim=-1) @ values)
+    return torch.stack(expected)
+
+
+# vLLM-MUSA PR #347, patches 0207 and 0215.
+# https://github.com/MooreThreads/vllm-musa/pull/347
+MTHREADS_SOURCE_SHA256 = (
+    "14075e12d62b1c0fd732f11a7e532e5a370a398fe7d6a55e2ed25a668640cb50"
+)
+# vLLM 8b10bda, with the SAIL selector injected after loading.
+# https://github.com/vllm-project/vllm/blob/8b10bda57ceab3a741d2fb3718af48cef691023e/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+THEAD_SOURCE_SHA256 = "cac685c7b31c32064be1251570b963b360f98e323dfae3f39d4f5bb5e67f7be8"
+ENTRY = "qsa_sparse_paged_attention"
+KERNELS = {"_qsa_sparse_paged_gqa_splitk_kernel", "_qsa_merge_splitk_kernel"}
+GATE_NAMES = {
+    "output_gate",
+    "output_gate_ptr",
+    "output_gate_view",
+    "stride_output_gate_row",
+    "stride_output_gate_head",
+}
+
+
+def _gate_argument(node):
+    return isinstance(node, ast.Name) and node.id in GATE_NAMES
+
+
+class _RemoveGate(ast.NodeTransformer):
+    def visit_Assign(self, node):
+        if any(_gate_argument(target) for target in node.targets):
+            return None
+        if (
+            isinstance(node.value, ast.BinOp)
+            and isinstance(node.value.op, ast.Mult)
+            and ast.unparse(node.value.right) == "tl.sigmoid(output_gate)"
+        ):
+            return None
+        return self.generic_visit(node)
+
+    def visit_Assert(self, node):
+        if ast.unparse(node.test) == "output_gate.is_contiguous()":
+            return None
+        return self.generic_visit(node)
+
+    def visit_Call(self, node):
+        node.args = [
+            arg
+            for arg in node.args
+            if not _gate_argument(arg)
+            and not (
+                isinstance(arg, ast.Call)
+                and ast.unparse(arg.func) == "output_gate_view.stride"
+            )
+        ]
+        return self.generic_visit(node)
+
+
+def _ungated_source(source, expected_sha256):
+    if sha256(source).hexdigest() != expected_sha256:
+        raise ValueError("The ungated benchmark requires the pinned vendor QSA source")
+    module = ast.parse(source)
+    # The specialized module serves only the attention benchmark.
+    module.body = [
+        node
+        for node in module.body
+        if not (
+            isinstance(node, ast.FunctionDef)
+            and node.name == "warmup_qsa_sparse_paged_attention"
+        )
+        and not (
+            isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "__all__"
+                for target in node.targets
+            )
+        )
+    ]
+    for node in module.body:
+        if not isinstance(node, ast.FunctionDef) or node.name not in KERNELS | {ENTRY}:
+            continue
+        node.args.args = [arg for arg in node.args.args if arg.arg not in GATE_NAMES]
+        keyword_args = [
+            (arg, default)
+            for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults)
+            if arg.arg not in GATE_NAMES
+        ]
+        node.args.kwonlyargs = [arg for arg, _ in keyword_args]
+        node.args.kw_defaults = [default for _, default in keyword_args]
+        _RemoveGate().visit(node)
+        if any(_gate_argument(child) for child in ast.walk(node)):
+            raise ValueError(f"Gate references remain in {node.name}")
+    return ast.unparse(module) + "\n"
+
+
+@contextmanager
+def ungated_baseline(source, expected_sha256, *, select_config=None):
+    code = _ungated_source(source.read_bytes(), expected_sha256)
+    with TemporaryDirectory(prefix="qsa_ungated_") as directory:
+        path = Path(directory) / "qsa.py"
+        path.write_text(code, encoding="utf-8")
+        spec = spec_from_file_location(Path(directory).name, path)
+        module = module_from_spec(spec)
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+            if select_config is not None:
+                module._select_config = select_config
+            yield module.qsa_sparse_paged_attention
+        finally:
+            del sys.modules[spec.name]
 
 
 def _get_baseline_op():
@@ -88,10 +378,7 @@ def _vendor_native(vendor):
         if module is None:
             return None
         source = Path(module.__file__)
-        if (
-            sha256(source.read_bytes()).hexdigest()
-            != _qsa_ungated.MTHREADS_SOURCE_SHA256
-        ):
+        if sha256(source.read_bytes()).hexdigest() != MTHREADS_SOURCE_SHA256:
             return None
         return getattr(module, qsa_baseline.OP_NAME, None)
 
@@ -117,7 +404,7 @@ class QSASparsePagedAttentionBenchmark(base.Benchmark):
 
 @pytest.mark.qsa_sparse_paged_attention
 @pytest.mark.skipif(
-    VENDOR == "ascend" or VENDOR in workload.VENDOR_FP8_DTYPES,
+    VENDOR == "ascend" or VENDOR in VENDOR_FP8_DTYPES,
     reason="Uses the vendor workload",
 )
 @torch.inference_mode()
@@ -150,13 +437,13 @@ class VendorQSASparsePagedAttentionBenchmark(_RecordedQSABenchmark):
         super().__init__(
             f"{qsa_baseline.OP_NAME}_{VENDOR}_small",
             reference,
-            [torch.bfloat16, workload.VENDOR_FP8_DTYPES[VENDOR]],
+            [torch.bfloat16, VENDOR_FP8_DTYPES[VENDOR]],
             gems_op=candidate,
         )
 
     def get_input_iter(self, dtype):
         for record in self.shapes:
-            args, kwargs = workload.build_inputs(
+            args, kwargs = build_inputs(
                 record,
                 dtype,
                 self.device,
@@ -183,9 +470,7 @@ def test_qsa_mthreads_small_benchmark(prefill):
         pytest.skip("Install the vLLM-MUSA QSA with PR #347 patches 0207 and 0215")
     candidate = partial(flaggems_vllm.qsa_sparse_paged_attention, output_gate=None)
     source = Path(inspect.getsourcefile(vendor))
-    with _qsa_ungated.ungated_baseline(
-        source, _qsa_ungated.MTHREADS_SOURCE_SHA256
-    ) as reference:
+    with ungated_baseline(source, MTHREADS_SOURCE_SHA256) as reference:
         VendorQSASparsePagedAttentionBenchmark(reference, candidate, prefill).run()
 
 
@@ -228,7 +513,7 @@ class MetaXQSABenchmark(_RecordedQSABenchmark):
 
     def get_input_iter(self, dtype):
         for record in self.shapes:
-            args, kwargs = workload.build_inputs(
+            args, kwargs = build_inputs(
                 record, dtype, self.device, prefill=self.prefill, grouped=True
             )
             # The synthetic workload uses four-token groups. The v0.29 model
@@ -281,10 +566,10 @@ def test_qsa_thead_small_benchmark(prefill):
         return
 
     path = Path(inspect.getsourcefile(reference))
-    source_sha256 = _qsa_ungated.THEAD_SOURCE_SHA256
+    source_sha256 = THEAD_SOURCE_SHA256
     if sha256(path.read_bytes()).hexdigest() != source_sha256:
         pytest.skip("Install the vLLM 8b10bda QSA source or its ungated SAIL version")
-    with _qsa_ungated.ungated_baseline(
+    with ungated_baseline(
         path, source_sha256, select_config=module._select_config
     ) as reference:
         VendorQSASparsePagedAttentionBenchmark(reference, candidate, prefill).run()
@@ -301,9 +586,7 @@ class HygonNativeQSABenchmark(_RecordedQSABenchmark):
 
     def get_input_iter(self, dtype):
         for record in self.shapes:
-            args, outer = workload.build_inputs(
-                record, dtype, self.device, prefill=False
-            )
+            args, outer = build_inputs(record, dtype, self.device, prefill=False)
             q, k, v, packed, table, token_to_req = args
             indices = packed[:, :-1].contiguous()
             columns = torch.arange(indices.shape[1], device=indices.device)
@@ -406,7 +689,7 @@ class AscendQSAAutoBenchmark(_RecordedQSABenchmark):
         for case_id, shape in enumerate(self.shapes, 1):
             rows, blocks, requests, calls = shape
             phases = (rows != requests,) * requests
-            inputs, q_lengths, kv_lengths = workload.build_auto_inputs(
+            inputs, q_lengths, kv_lengths = build_auto_inputs(
                 (case_id, *shape), None, phases, self.device
             )
             q, k, v, compact, table, request, position, lengths = inputs
@@ -437,7 +720,7 @@ class AscendQSAAutoBenchmark(_RecordedQSABenchmark):
             assert candidate(output) == rows
             torch.testing.assert_close(output, reference, atol=0.02, rtol=0.016)
             indices = sorted({0, rows // 2, rows - 1})
-            independent = workload.reference_sample(inputs, indices)
+            independent = reference_sample(inputs, indices)
             for actual in (reference, output):
                 torch.testing.assert_close(
                     actual[indices].cpu().float(), independent, atol=0.02, rtol=0.016

@@ -25,13 +25,13 @@ import pytest
 import torch
 
 import flaggems_vllm
-from benchmark import _qsa_workload as workload
+from benchmark.test_qsa_sparse_paged_attention import VENDOR_FP8_DTYPES, build_inputs
 
 from . import conftest as cfg
 
 VENDOR = flaggems_vllm.vendor_name
 _generic_qsa_only = pytest.mark.skipif(
-    VENDOR in workload.VENDOR_FP8_DTYPES,
+    VENDOR in VENDOR_FP8_DTYPES,
     reason="Generic shape coverage; vendor QSA is exercised below on its model layout",
 )
 
@@ -124,7 +124,7 @@ def _make_logical_indices(
 
 @pytest.mark.qsa_sparse_paged_attention
 @pytest.mark.skipif(
-    VENDOR not in workload.VENDOR_FP8_DTYPES, reason="Requires a vendor QSA backend"
+    VENDOR not in VENDOR_FP8_DTYPES, reason="Requires a vendor QSA backend"
 )
 @pytest.mark.parametrize("rows", [1, 33])
 @pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
@@ -133,9 +133,9 @@ def _make_logical_indices(
 def test_qsa_vendor_entry(rows, prefill, fp8):
     op = flaggems_vllm.qsa_sparse_paged_attention
     assert op.__module__.startswith(f"flaggems_vllm.runtime.backend._{VENDOR}.")
-    dtype = workload.VENDOR_FP8_DTYPES[VENDOR] if fp8 else torch.bfloat16
+    dtype = VENDOR_FP8_DTYPES[VENDOR] if fp8 else torch.bfloat16
     byte_fp8 = VENDOR == "thead" and fp8
-    args, kwargs = workload.build_inputs(
+    args, kwargs = build_inputs(
         (rows, 8, min(rows, 2), 0),
         dtype,
         flaggems_vllm.device,
@@ -176,7 +176,7 @@ def _vendor_qsa_reference(args, kwargs, byte_fp8=False):
     cpu_indices = cpu_indices.masked_fill(ranks >= counts, -1)
     cpu_k, cpu_v = k.cpu(), v.cpu()
     if byte_fp8:
-        dtype = workload.VENDOR_FP8_DTYPES[VENDOR]
+        dtype = VENDOR_FP8_DTYPES[VENDOR]
         cpu_k, cpu_v = cpu_k.view(dtype), cpu_v.view(dtype)
 
     # Convert raw cache values before gathering, so reference float8 indexing
@@ -207,7 +207,7 @@ def test_qsa_metax_grouped(prefill):
 
     from . import accuracy_utils as utils
 
-    args, kwargs = workload.build_inputs(
+    args, kwargs = build_inputs(
         (4, 8, 2, 0),
         torch.bfloat16,
         flaggems_vllm.device,
