@@ -1,4 +1,4 @@
-# Copyright 2026 FlagOS Contributors
+﻿# Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -522,7 +522,14 @@ _PLAIN_INTRA_CONFIGS = _plain_intra_space()
 # FG_KDA_INTRA_FORM overrides the choice for measurement: "diff" forces the
 # difference form everywhere, "fact" forces the factorised one even where it can
 # overflow (it then reproduces the pre-change NaNs, which is the point).
-_INTRA_FORM = os.environ.get("FG_KDA_INTRA_FORM", "auto").strip().lower()
+_INTRA_FORM = (
+    os.environ.get("FG_KDA_INTRA_FORM", "").strip().lower()
+    or ("diff" if _is_maca_device() else "auto")
+)
+# MACA (C550) miscompiles the factorised form's chained ``exp2`` factors: the
+# same launch lands anywhere between 0.03x and 0.09x of the reference over
+# repeated runs, while the direct difference form stays at 0.4%.  Accuracy wins
+# over the 0-40% intra win on a backend whose KDA perf rows are not tracked.
 
 # Head-room the factorised form needs before exp2(-g) overflows; the run-time
 # check this replaces used the same number.
