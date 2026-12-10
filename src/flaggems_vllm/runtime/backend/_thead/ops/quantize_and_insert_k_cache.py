@@ -2,13 +2,12 @@
 # Copyright 2026 FlagOS Contributors
 """PPU paged K-cache insertion with software OCP E4M3 byte encoding."""
 
-import logging
 from threading import RLock
 
 import torch
 import triton
 import triton.language as tl
-from triton import knobs as triton_knobs
+from triton.runtime import driver
 
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
@@ -148,83 +147,6 @@ def _quantize_and_insert_k_cache_tiled_kernel(
 # pointer alignment because Triton specializes loads/stores on divisibility.
 _launchers = {}
 _compile_lock = RLock()
-_get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
-_get_current_device = getattr(
-    torch._C, "_cuda_getDevice", runtime.torch_device_fn.current_device
-)
-_host_prepare = None
-
-# Optional CPU metadata bridge; it never reads tensor contents or computes on
-# the device. Tensor subclasses and unusual dtypes keep the Python entry.
-_HOST_SOURCE = r"""
-#include <torch/csrc/autograd/python_variable.h>
-#include <pybind11/pybind11.h>
-#include <cstdint>
-namespace py = pybind11;
-
-static py::object prepare(py::handle k_obj, py::handle cache_obj,
-                          py::handle slots_obj, int64_t block_size) {
-    if (!THPVariable_CheckExact(k_obj.ptr())
-        || !THPVariable_CheckExact(cache_obj.ptr())
-        || !THPVariable_CheckExact(slots_obj.ptr())) return py::none();
-    const auto& k = THPVariable_Unpack(k_obj.ptr());
-    const auto& cache = THPVariable_Unpack(cache_obj.ptr());
-    const auto& slots = THPVariable_Unpack(slots_obj.ptr());
-    if (k.dim() != 2 || k.size(1) != 512 || cache.dim() < 1 || slots.dim() < 1
-        || k.scalar_type() != at::ScalarType::BFloat16
-        || cache.scalar_type() != at::ScalarType::Byte
-        || slots.scalar_type() != at::ScalarType::Long
-        || !k.is_cuda() || cache.device() != k.device() || slots.device() != k.device()
-        || k.layout() != c10::kStrided || cache.layout() != c10::kStrided
-        || slots.layout() != c10::kStrided) return py::none();
-    const int64_t n = slots.size(0), stride = cache.stride(0);
-    if (n == 0) return py::none();
-    const uintptr_t kp = reinterpret_cast<uintptr_t>(k.const_data_ptr());
-    const uintptr_t cp = reinterpret_cast<uintptr_t>(cache.const_data_ptr());
-    const uintptr_t sp = reinterpret_cast<uintptr_t>(slots.const_data_ptr());
-    bool tiled = n >= 4096 && (block_size == 16 || block_size == 64);
-    if (tiled) {
-        const auto& out_storage = cache.storage();
-        const uintptr_t first = reinterpret_cast<uintptr_t>(out_storage.data_ptr().get());
-        const __int128 last = static_cast<__int128>(first) + out_storage.nbytes();
-        for (const at::Tensor* input : {&k, &slots}) {
-            const auto& storage = input->storage();
-            const uintptr_t start = reinterpret_cast<uintptr_t>(storage.data_ptr().get());
-            if (start < last && first < static_cast<__int128>(start) + storage.nbytes())
-                tiled = false;
-        }
-    }
-    auto key = py::make_tuple(k.device().index(), n, block_size, stride, tiled,
-                             kp % 16, cp % 16, sp % 16);
-    return py::make_tuple(key, py::make_tuple(kp, cp, sp));
-}
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("prepare", &prepare); }
-"""
-
-
-def _python_metadata(*args):
-    return None
-
-
-def _initialize_host_prepare():
-    global _host_prepare
-    with _compile_lock:
-        if _host_prepare is None:
-            try:
-                from torch.utils.cpp_extension import load_inline
-
-                _host_prepare = load_inline(
-                    name="_fg_thead_kcache_host",
-                    cpp_sources=_HOST_SOURCE,
-                    extra_cflags=["-O3"],
-                    with_cuda=False,
-                    no_implicit_headers=True,
-                ).prepare
-            except Exception as exc:
-                logging.getLogger(__name__).warning(
-                    "PPU K-cache metadata bridge unavailable; using Python: %s", exc
-                )
-                _host_prepare = _python_metadata
 
 
 def _prepare_launcher(kernel, grid, tensors, constants, num_warps, key):
@@ -237,53 +159,10 @@ def _prepare_launcher(kernel, grid, tensors, constants, num_warps, key):
                     *tensors, *constants, grid=grid, num_warps=num_warps
                 )
                 runner = compiled[grid]
-                runner.grid = grid
-                runner.constants = constants
-                launcher = compiled.run
-                # This is the FlagTree PPU ABI. Other launchers and kernels
-                # requiring scratch allocations retain the compiled runner.
-                direct = (
-                    type(launcher).__module__ == "triton.backends.ppu.driver"
-                    and getattr(launcher, "global_scratch_size", 1) == 0
-                    and getattr(launcher, "profile_scratch_size", 1) == 0
-                )
-                runner.native_launch = launcher.launch if direct else None
-                runner.native_args = (
-                    compiled.function,
-                    getattr(launcher, "launch_cooperative_grid", False),
-                    getattr(launcher, "launch_pdl", False),
-                    None,
-                    None,
-                    compiled.packed_metadata,
-                    None,
-                    None,
-                    None,
-                )
                 if len(_launchers) >= 512:
                     _launchers.clear()
                 _launchers[key] = runner
     return runner
-
-
-def _run_prepared(runner, addresses, device):
-    stream = (
-        _get_raw_stream(device)
-        if _get_raw_stream is not None
-        else runtime.torch_device_fn.current_stream(device).cuda_stream
-    )
-    enter = triton_knobs.runtime.launch_enter_hook
-    exit = triton_knobs.runtime.launch_exit_hook
-    if (
-        runner.native_launch is not None
-        and (enter is None or type(enter) is triton_knobs.HookChain and not enter.calls)
-        and (exit is None or type(exit) is triton_knobs.HookChain and not exit.calls)
-    ):
-        runner.native_launch(
-            *runner.grid, stream, *runner.native_args, *addresses, *runner.constants
-        )
-    else:
-        # Preserve instrumentation hooks and scratch allocation handling.
-        runner(*addresses, *runner.constants, stream=stream)
 
 
 def _launch(kernel, grid, tensors, constants, num_warps):
@@ -291,7 +170,7 @@ def _launch(kernel, grid, tensors, constants, num_warps):
     device = k.device.index
     addresses = (k.data_ptr(), cache.data_ptr(), slots.data_ptr())
     key = (
-        kernel,
+        kernel.fn,
         device,
         k.dtype,
         cache.dtype,
@@ -304,30 +183,10 @@ def _launch(kernel, grid, tensors, constants, num_warps):
         num_warps,
     )
     runner = _prepare_launcher(kernel, grid, tensors, constants, num_warps, key)
-    _run_prepared(runner, addresses, device)
-
-
-def _launch_metadata(k, cache, slots, key, addresses):
-    device = key[0]
-    if _get_current_device() != device:
-        with runtime.torch_device_fn.device(device):
-            return _launch_metadata(k, cache, slots, key, addresses)
-    runner = _launchers.get(key)
-    if runner is None:
-        _, n, block_size, stride, tiled, *_ = key
-        kernel = (
-            _quantize_and_insert_k_cache_tiled_kernel
-            if tiled
-            else _quantize_and_insert_k_cache_kernel
-        )
-        tokens = 8 if n >= 8192 else 1
-        grid = (triton.cdiv(n, tokens) if tiled else n, 1, 1)
-        constants = (n, block_size, stride, tokens) if tiled else (block_size, stride)
-        warps = 2 if tiled and tokens == 8 else (4 if n < 128 else 1)
-        runner = _prepare_launcher(
-            kernel, grid, (k, cache, slots), constants, warps, key
-        )
-    _run_prepared(runner, addresses, device)
+    # Use Triton's stream query without allocating a torch.cuda.Stream wrapper.
+    # Query on every call so non-default streams and Graph capture stay correct.
+    stream = driver.active.get_current_stream(device)
+    runner(*addresses, *constants, stream=stream)
 
 
 def _cache_storage_overlaps_inputs(k, cache, slots):
@@ -365,23 +224,12 @@ def quantize_and_insert_k_cache(
     are computed exactly from FP32 bits, without logarithms or division.
     Schedules are fixed by offline measurement. Compiled launchers are cached
     by device, dtype, alignment and launch constants, never by tensor contents
-    or addresses. An optional C++ bridge batches CPU metadata reads; if its
-    compiler is unavailable, the Python metadata path remains available.
+    or addresses. Python reads tensor metadata and checks storage overlap;
+    kernels run through the standard Triton launcher on the current stream.
+    Launcher keys use the Python function rather than hashing Triton source.
     No runtime autotuning, workspace or torch compute fallback;
     cold/warm Graph capture never replays a mutating call during tuning.
     """
-    if is_ue8m0 and not use_fnuz:
-        if _host_prepare is None and slot_mapping.shape[0] != 0:
-            _initialize_host_prepare()
-        prepared = (
-            _host_prepare(k, k_cache, slot_mapping, block_size)
-            if _host_prepare is not None
-            else None
-        )
-        if prepared is not None:
-            key, addresses = prepared
-            _launch_metadata(k, k_cache, slot_mapping, key, addresses)
-            return
     assert (
         k.dim() == 2 and k.shape[1] == 512
     ), f"K must be [num_tokens, 512], got {k.shape}"

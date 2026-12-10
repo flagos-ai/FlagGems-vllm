@@ -1,20 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""PPU MoE unpermute with native storage semantics and software FP8 rounding.
+"""PPU MoE unpermute using Python dispatch and Triton kernels.
 
-Backend registration selects this implementation only on T-Head. NVIDIA and
-MUSA keep their original kernels, launchers and tuning configurations.
+Preserves native storage semantics and software FP8 rounding. Compiled kernels
+are cached, while storage, aliases and the current stream are checked per call.
 """
 
-import logging
-import os
-from pathlib import Path
 from threading import RLock
 
 import torch
 import triton
 import triton.language as tl
-from triton import knobs as triton_knobs
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.moe_unpermute import (
@@ -376,255 +372,6 @@ def _unpermute_stream(
 # tensor addresses and the current stream are checked anew on every call.
 _launchers = {}
 _compile_lock = RLock()
-_host_prepare = None
-_host_make_plan = None
-_get_current_device = getattr(
-    torch._C, "_cuda_getDevice", runtime.torch_device_fn.current_device
-)
-_get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
-
-
-# CPU validation and launch bridge: no device reads or device allocation.
-# Computation stays in Triton; launches use FlagTree's PPU driver ABI. Keep
-# this optional extension local to T-Head, including its SDK header dependency.
-_HOST_SOURCE = r"""
-#include <torch/csrc/autograd/python_variable.h>
-#include <pybind11/pybind11.h>
-#include <cstdint>
-#include <dlfcn.h>
-#include <hggc.h>
-#include <limits>
-#include <stdexcept>
-#include <string>
-
-namespace py = pybind11;
-
-struct Driver {
-    void* library = dlopen("libhggc.so", RTLD_LAZY | RTLD_LOCAL);
-    decltype(&hgLaunchKernelEx) launch = library
-        ? reinterpret_cast<decltype(launch)>(dlsym(library, "hgLaunchKernelEx")) : nullptr;
-    decltype(&hgCtxGetCurrent) context = library
-        ? reinterpret_cast<decltype(context)>(dlsym(library, "hgCtxGetCurrent")) : nullptr;
-    decltype(&hgGetErrorString) error = library
-        ? reinterpret_cast<decltype(error)>(dlsym(library, "hgGetErrorString")) : nullptr;
-};
-
-static Driver& native_driver() {
-    static Driver driver;
-    return driver;
-}
-
-struct LaunchPlan {
-    HGfunction function;
-    HGlaunchConfig config{};
-    bool has_offsets;
-};
-
-static py::object make_plan(uintptr_t function, py::tuple grid,
-                            py::tuple metadata, bool has_offsets) {
-    auto& driver = native_driver();
-    if (metadata.size() != 3 || !driver.launch || !driver.context || !driver.error
-        || metadata[1].cast<int>() != 1) return py::none();
-    auto* plan = new LaunchPlan;
-    plan->function = reinterpret_cast<HGfunction>(function);
-    plan->config.gridDimX = grid[0].cast<unsigned>();
-    plan->config.gridDimY = grid[1].cast<unsigned>();
-    plan->config.gridDimZ = grid[2].cast<unsigned>();
-    plan->config.blockDimX = 32 * metadata[0].cast<unsigned>();
-    plan->config.blockDimY = plan->config.blockDimZ = 1;
-    plan->config.sharedMemBytes = metadata[2].cast<unsigned>();
-    plan->has_offsets = has_offsets;
-    return py::capsule(plan, "thead_unpermute_launch", [](PyObject* capsule) {
-        delete static_cast<LaunchPlan*>(
-            PyCapsule_GetPointer(capsule, "thead_unpermute_launch"));
-    });
-}
-
-static bool plain_tensor(py::handle obj) {
-    // Tensor subclasses can override Python metadata access. Keep their
-    // existing Python entry semantics rather than bypassing those overrides.
-    return THPVariable_CheckExact(obj.ptr());
-}
-
-static int64_t available(const at::Tensor& t) {
-    const __int128 bytes = static_cast<__int128>(t.storage().nbytes())
-        - static_cast<__int128>(t.storage_offset()) * t.element_size();
-    if (bytes < 0 || bytes > std::numeric_limits<int64_t>::max()) return -1;
-    return static_cast<int64_t>(bytes);
-}
-
-static bool readable(const at::Tensor& t, __int128 bytes) {
-    return bytes >= 0 && bytes <= available(t);
-}
-
-static bool inactive_hook(py::handle hook, py::handle chain_type) {
-    return hook.is_none()
-        || (py::type::of(hook).is(chain_type) && py::len(hook.attr("calls")) == 0);
-}
-
-static py::object prepare(py::handle out_obj, py::handle y_obj,
-                          py::handle w_obj, py::handle inv_obj,
-                          py::handle off_obj, py::dict launchers,
-                          py::handle get_device, py::handle get_stream,
-                          py::handle hooks, py::handle chain_type) {
-    const bool ep = !off_obj.is_none();
-    if (!plain_tensor(out_obj) || !plain_tensor(y_obj)
-        || !plain_tensor(w_obj) || !plain_tensor(inv_obj)
-        || (ep && !plain_tensor(off_obj))) return py::none();
-    const auto& out = THPVariable_Unpack(out_obj.ptr());
-    const auto& y = THPVariable_Unpack(y_obj.ptr());
-    const auto& w = THPVariable_Unpack(w_obj.ptr());
-    const auto& inv = THPVariable_Unpack(inv_obj.ptr());
-    const at::Tensor* off = ep ? &THPVariable_Unpack(off_obj.ptr()) : nullptr;
-    if (!out.is_cuda() || out.dim() < 2 || y.dim() < 1 || w.dim() < 2
-        || (ep && off->dim() < 1)) return py::none();
-    for (const at::Tensor* t : {&out, &y, &w, &inv, off}) {
-        if (!t) continue;
-        if (t->device() != out.device() || t->layout() != c10::kStrided
-            || t->is_neg() || t->is_conj()) return py::none();
-    }
-    if (y.scalar_type() != out.scalar_type()) return py::none();
-    switch (out.scalar_type()) {
-        case at::ScalarType::Half:
-        case at::ScalarType::BFloat16:
-        case at::ScalarType::Float:
-        case at::ScalarType::Float8_e4m3fn:
-        case at::ScalarType::Float8_e5m2:
-        case at::ScalarType::Byte: break;
-        default: return py::none();
-    }
-    const int64_t n = out.size(0), h = out.size(1), k = w.size(1);
-    const int64_t size = out.element_size();
-    if ((static_cast<__int128>(y.size(-1)) * size) % 16 != 0
-        || n == 0 || h == 0 || h % 4 != 0) return py::none();
-    const int64_t width = h / (16 / size) * (16 / size);
-    if (width == 0) return py::none();
-    const int64_t local = ep ? off->size(0) - 1 : 0;
-    if (local < 0) return py::none();
-    const __int128 output_bytes = static_cast<__int128>(n) * h * size;
-    const __int128 route_bytes = static_cast<__int128>(n) * k * 4;
-    const __int128 offset_bytes = ep ? (static_cast<__int128>(local) + 1) * 8 : 0;
-    const int64_t y_bytes = available(y);
-    if (y_bytes < 0 || !readable(out, output_bytes)
-        || !readable(w, route_bytes) || !readable(inv, route_bytes)
-        || (ep && !readable(*off, offset_bytes))) return py::none();
-    const int64_t rows = y_bytes / (static_cast<__int128>(width) * size);
-    const uintptr_t yp = reinterpret_cast<uintptr_t>(y.const_data_ptr());
-    const uintptr_t wp = reinterpret_cast<uintptr_t>(w.const_data_ptr());
-    const uintptr_t ip = reinterpret_cast<uintptr_t>(inv.const_data_ptr());
-    const uintptr_t op = ep ? reinterpret_cast<uintptr_t>(off->const_data_ptr()) : 0;
-    const uintptr_t target = reinterpret_cast<uintptr_t>(out.const_data_ptr());
-    const __int128 end = static_cast<__int128>(target) + output_bytes;
-    auto overlaps = [&](uintptr_t ptr, __int128 bytes) {
-        return bytes > 0 && ptr < end
-            && target < static_cast<__int128>(ptr) + bytes;
-    };
-    if (overlaps(yp, y_bytes) || overlaps(wp, route_bytes)
-        || overlaps(ip, route_bytes) || overlaps(op, offset_bytes)) return py::none();
-    py::object off_alignment = ep ? py::object(py::bool_(op % 16 == 0)) : py::none();
-    auto alignment = py::make_tuple(yp % 16 == 0, wp % 16 == 0, ip % 16 == 0,
-                                     off_alignment, target % 16 == 0);
-    auto key = py::make_tuple(out.device().index(), out_obj.attr("dtype"),
-                             n, h, k, local, ep, rows, alignment);
-    // Reuse code only. Validate storage and reconstruct every address above,
-    // then obtain this thread's current device/stream on every invocation.
-    // The plan uses the same HGGC launch ABI as FlagTree, without Python
-    // argument packing. Keep the owning runner alive while releasing the GIL.
-    PyObject* cached = PyDict_GetItemWithError(launchers.ptr(), key.ptr());
-    if (!cached && PyErr_Occurred()) throw py::error_already_set();
-    py::object current_device;
-    if (cached && !get_stream.is_none()
-        && inactive_hook(hooks.attr("launch_enter_hook"), chain_type)
-        && inactive_hook(hooks.attr("launch_exit_hook"), chain_type)) {
-        current_device = py::reinterpret_steal<py::object>(
-            PyObject_CallNoArgs(get_device.ptr()));
-        if (!current_device) throw py::error_already_set();
-    }
-    if (current_device && current_device.cast<int>() == out.device().index()) {
-        auto runner = py::reinterpret_borrow<py::object>(cached);
-        auto capsule = runner.attr("host_plan");
-        if (!capsule.is_none()) {
-            auto* plan = static_cast<LaunchPlan*>(
-                PyCapsule_GetPointer(capsule.ptr(), "thead_unpermute_launch"));
-            if (!plan) throw py::error_already_set();
-            auto stream = py::reinterpret_steal<py::object>(PyObject_CallOneArg(
-                get_stream.ptr(), PyTuple_GET_ITEM(key.ptr(), 0)));
-            if (!stream) throw py::error_already_set();
-            HGlaunchConfig config = plan->config;
-            config.hStream = reinterpret_cast<HGstream>(stream.cast<uintptr_t>());
-            uintptr_t y_arg = yp, w_arg = wp, inv_arg = ip, off_arg = op;
-            uintptr_t out_arg = target, global_scratch = 0, profile_scratch = 0;
-            void* params[7] = {&y_arg, &w_arg, &inv_arg};
-            int count = 3;
-            if (plan->has_offsets) params[count++] = &off_arg;
-            params[count++] = &out_arg;
-            params[count++] = &global_scratch;
-            params[count++] = &profile_scratch;
-            auto& driver = native_driver();
-            HGcontext context = nullptr;
-            HGresult status;
-            {
-                py::gil_scoped_release release;
-                status = driver.context(&context);
-                if (status == HGGC_SUCCESS && context) {
-                    status = driver.launch(&config, plan->function, params, nullptr);
-                }
-            }
-            if (status != HGGC_SUCCESS) {
-                const char* message = "unknown error";
-                driver.error(status, &message);
-                throw std::runtime_error(std::string("PPU moe_unpermute: ") + message);
-            }
-            if (context) return py::bool_(true);
-        }
-    }
-    // Only the general launcher needs boxed pointers. The native plan above
-    // consumes the freshly validated C++ addresses directly.
-    py::object off_address = ep ? py::object(py::int_(op)) : py::none();
-    return py::make_tuple(key, py::make_tuple(yp, wp, ip, off_address, target));
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("prepare", &prepare);
-    m.def("make_plan", &make_plan);
-}
-"""
-
-
-def _python_metadata(*args):
-    return None
-
-
-def _initialize_host_prepare():
-    global _host_prepare, _host_make_plan
-    with _compile_lock:
-        if _host_prepare is None:
-            try:
-                from torch.utils.cpp_extension import load_inline
-
-                bridge = load_inline(
-                    name="_fg_thead_moe_unpermute_host",
-                    cpp_sources=_HOST_SOURCE,
-                    extra_cflags=["-O3"],
-                    extra_include_paths=[
-                        str(
-                            Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK"))
-                            / "include"
-                        )
-                    ],
-                    extra_ldflags=["-ldl"],
-                    with_cuda=False,
-                    no_implicit_headers=True,
-                )
-                _host_prepare = bridge.prepare
-                _host_make_plan = bridge.make_plan
-            except Exception as exc:
-                logging.getLogger(__name__).warning(
-                    "PPU moe_unpermute metadata bridge unavailable; "
-                    "using Python validation: %s",
-                    exc,
-                )
-                _host_prepare = _python_metadata
 
 
 def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=None):
@@ -634,7 +381,7 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=
         key = (out.device.index, out.dtype, n, h, k, local, ep, rows, alignment)
     runner = _launchers.get(key)
     if runner is None:
-        if _get_current_device() != out.device.index:
+        if runtime.torch_device_fn.current_device() != out.device.index:
             with runtime.torch_device_fn.device(out.device):
                 return _prepare_launcher(
                     y, w, inv, off, out, n, h, k, local, rows, addresses, key
@@ -699,45 +446,6 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=
                 if tiled:
                     runner.constants = (*runner.constants, meta["T"])
                 runner.grid = grid_fn(meta)
-                launcher = compiled.run
-                # This is FlagTree's PPU launcher ABI, not the NVIDIA binding.
-                # Retain the full launcher for other versions, descriptors,
-                # scratch allocations, and active instrumentation hooks.
-                direct = (
-                    type(launcher).__module__ == "triton.backends.ppu.driver"
-                    and getattr(launcher, "global_scratch_size", 1) == 0
-                    and getattr(launcher, "profile_scratch_size", 1) == 0
-                    and not any(
-                        str(s).startswith("tensordesc")
-                        for s in compiled.src.signature.values()
-                    )
-                )
-                runner.native_launch = launcher.launch if direct else None
-                runner.native_args = (
-                    compiled.function,
-                    getattr(launcher, "launch_cooperative_grid", False),
-                    getattr(launcher, "launch_pdl", False),
-                    None,
-                    None,
-                    compiled.packed_metadata,
-                    None,
-                    None,
-                    None,
-                )
-                runner.host_plan = (
-                    _host_make_plan(
-                        compiled.function, runner.grid, compiled.packed_metadata, ep
-                    )
-                    if direct
-                    and _host_make_plan is not None
-                    and not getattr(launcher, "launch_cooperative_grid", False)
-                    and not getattr(launcher, "launch_pdl", False)
-                    and all(
-                        str(signature).startswith("*") or str(signature) == "constexpr"
-                        for signature in compiled.src.signature.values()
-                    )
-                    else None
-                )
                 runner.launch_config = dict(
                     kernel=compiled.name, grid=runner.grid, **meta
                 )
@@ -748,25 +456,13 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=
 
 
 def _run_prepared(runner, addresses, device):
-    if _get_current_device() != device:
+    if runtime.torch_device_fn.current_device() != device:
         with runtime.torch_device_fn.device(device):
             return _run_prepared(runner, addresses, device)
-    stream = (
-        _get_raw_stream(device)
-        if _get_raw_stream is not None
-        else runtime.torch_device_fn.current_stream(device).cuda_stream
-    )
-    args = (*addresses, *runner.constants)
-    enter = triton_knobs.runtime.launch_enter_hook
-    exit = triton_knobs.runtime.launch_exit_hook
-    if (
-        runner.native_launch is not None
-        and (enter is None or type(enter) is triton_knobs.HookChain and not enter.calls)
-        and (exit is None or type(exit) is triton_knobs.HookChain and not exit.calls)
-    ):
-        runner.native_launch(*runner.grid, stream, *runner.native_args, *args)
-    else:
-        runner(*args, stream=stream)
+    stream = runtime.torch_device_fn.current_stream(device).cuda_stream
+    # Use Triton's supported launcher so it manages hooks, scratch buffers and
+    # the PPU launch ABI. Only code is cached; pointers and stream are current.
+    runner(*addresses, *runner.constants, stream=stream)
 
 
 def _launch(y, w, inv, off, out, n, h, k, local, rows, addresses):
@@ -807,43 +503,6 @@ def moe_unpermute(
     Native out-of-storage/cross-device accesses remain unsupported. Routing
     indices/offset values must describe valid readable storage, as in vLLM.
     """
-    if runtime.device.vendor_name == "thead":
-        if _host_prepare is None:
-            _initialize_host_prepare()
-        prepared = _host_prepare(
-            out,
-            permuted_hidden_states,
-            topk_weights,
-            inv_permuted_idx,
-            expert_first_token_offset,
-            _launchers,
-            _get_current_device,
-            _get_raw_stream,
-            triton_knobs.runtime,
-            triton_knobs.HookChain,
-        )
-        if prepared is True:
-            return
-        if prepared is not None:
-            key, addresses = prepared
-            runner = _launchers.get(key)
-            if runner is None:
-                runner = _prepare_launcher(
-                    permuted_hidden_states,
-                    topk_weights,
-                    inv_permuted_idx,
-                    expert_first_token_offset,
-                    out,
-                    key[2],
-                    key[3],
-                    key[4],
-                    key[5],
-                    key[7],
-                    addresses,
-                    key,
-                )
-            _run_prepared(runner, addresses, key[0])
-            return
     y, w, inv, off = (
         permuted_hidden_states,
         topk_weights,
@@ -929,7 +588,7 @@ def moe_unpermute(
         if off is not None:
             off = _snapshot_if_overlap(off, target, output_bytes, offset_bytes)
         addresses = None
-    if _get_current_device() == device.index:
+    if runtime.torch_device_fn.current_device() == device.index:
         _launch(y, w, inv, off, out, n, h, k, local, rows, addresses)
     else:
         with runtime.torch_device_fn.device(device):
