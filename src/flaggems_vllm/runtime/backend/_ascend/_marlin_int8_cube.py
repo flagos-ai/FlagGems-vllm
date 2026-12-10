@@ -584,8 +584,8 @@ def _copy_moe_chunk_to_l1(
     k64 = tl.full((), 0, tl.int64) + k_dim
     n64 = tl.full((), 0, tl.int64) + n_dim
     k_u16 = (tl.full((), 0, tl.int32) + k_dim).to(tl.uint16)
-    xa = (AQ + row_start.to(tl.int64) * k64 + k_off).to(tl.uint64)
-    wa = (WQ + (expert64 * n64 + col) * k64 + k_off).to(tl.uint64) + weight_offset
+    xa = AQ + row_start.to(tl.int64) * k64 + k_off
+    wa = WQ + ((expert64 * n64 + col) * k64 + k_off + weight_offset)
     a_tensor = tle_raw.call(
         "ascend_data_copy_gm2l1_nd2nz",
         xa,
@@ -648,7 +648,7 @@ def _cube_mmad_chunk_deqf16(
         c_fix = tl.reshape(tle.dsa.to_tensor(acc, writable=False), (BN // 16, BM, 16))
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
-            (p_ptr + ks * tile_elems).to(tl.uint64),
+            p_ptr + ks * tile_elems,
             c_fix,
             BN,
             BM,
@@ -688,7 +688,7 @@ def _split_cube_taskdb_kernel(
     gpc: tl.constexpr = K_DIM // 128
     k_blocks: tl.constexpr = K_DIM // 32
     tile_elems: tl.constexpr = BM * BN
-    wo = tl.full((), 0, tl.uint64) + weight_offset_u64
+    wo = tl.full((), 0, tl.int64) + weight_offset_u64
     k_rt = tl.full((), K_DIM, tl.int32)
     n_mt = NumMTiles if DIRECT_ROUTES else tl.load(NumMTiles)
     total_tasks = n_mt * ntiles_n
@@ -1202,7 +1202,7 @@ def _moe_cube_stage(
     l1_chunks = k_dim // L1_CHUNK_K
     tile_elems: tl.constexpr = BM * BN
     bank_elems: tl.constexpr = groups_per_chunk * tile_elems
-    wo = tl.full((), 0, tl.uint64) + weight_offset_u64
+    wo = tl.full((), 0, tl.int64) + weight_offset_u64
     one_row = tl.full((), 1, tl.int32)
 
     a_l1_0 = tle.dsa.alloc([k_blocks, BM // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
@@ -1580,6 +1580,7 @@ def launch_moe_int8_cube_gemm(
                 DIRECT_ROUTES=direct_routes,
                 enable_auto_bind_sub_block=False,
                 disable_auto_inject_block_sync=True,
+                enable_legacy_insert_load_store_for_mix_cv=True,
                 multibuffer=False,
             )
             n_chunks = 4 if (r < 192 and ntiles_n % 4 == 0) else 1
@@ -1639,6 +1640,7 @@ def launch_moe_int8_cube_gemm(
         DIRECT_ROUTES=direct_routes,
         enable_auto_bind_sub_block=False,
         disable_auto_inject_block_sync=True,
+        enable_legacy_insert_load_store_for_mix_cv=True,
         multibuffer=False,
     )
 
