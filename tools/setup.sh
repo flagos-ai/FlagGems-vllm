@@ -1205,14 +1205,15 @@ main() {
         && ! "${PYTHON_BIN}" - "${FLAG_GEMS_INDEX}" "${FLAG_GEMS_FALLBACK_INDEX}" <<'PY' >/dev/null 2>&1
 import sys, urllib.request
 
-for url in sys.argv[1:]:
-    if not url:
-        continue
-    try:
-        urllib.request.urlopen(url, timeout=3).close()
-        sys.exit(0)
-    except Exception:
-        pass
+for _attempt in range(2):
+    for url in sys.argv[1:]:
+        if not url:
+            continue
+        try:
+            urllib.request.urlopen(url, timeout=5).close()
+            sys.exit(0)
+        except Exception:
+            pass
 sys.exit(1)
 PY
     then

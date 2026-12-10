@@ -446,20 +446,44 @@ jobs:
             bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
           else
             # The image already ships a vendor-patched torch/triton/vLLM stack
-            # and flag-gems. Install this repository without touching torch or
-            # vLLM, plus the pure-Python runtime and test dependencies.
-            pip_flags=(--disable-pip-version-check --no-build-isolation)
+            # (and normally flag-gems). Install this repository without touching
+            # torch or vLLM, plus only missing pure-Python runtime/test deps so
+            # we do not spend minutes upgrading preinstalled wheels like scipy.
+            pip_flags=(--disable-pip-version-check --no-build-isolation --extra-index-url https://mirrors.aliyun.com/pypi/simple/)
             if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
               pip_flags+=(--break-system-packages)
             fi
-            index_args=(-i https://mirrors.aliyun.com/pypi/simple/)
             if ! python3 -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
-              python3 -m pip install "${pip_flags[@]}" "${index_args[@]}" "setuptools>=64,<82" wheel packaging
+              python3 -m pip install "${pip_flags[@]}" "setuptools>=64,<82" wheel packaging
             fi
             python3 -m pip install "${pip_flags[@]}" --no-deps -e .
-            python3 -m pip install "${pip_flags[@]}" "${index_args[@]}" \
-              packaging pybind11 "PyYAML>=6.0" sqlalchemy \
-              "pytest>=7.1.0" "scipy>=1.14,<1.18.0" "einops>=0.6" "distro>=1.9.0"
+            if ! python3 -c 'import flag_gems' >/dev/null 2>&1; then
+              python3 -m pip install "${pip_flags[@]}" --no-deps flag-gems
+            fi
+            missing_deps=()
+            while IFS= read -r pkg; do
+              [ -n "$pkg" ] && missing_deps+=("$pkg")
+            done < <(python3 - <<'PY'
+import importlib.util
+
+checks = [
+    ("packaging", "packaging"),
+    ("pybind11", "pybind11"),
+    ("yaml", "PyYAML>=6.0"),
+    ("sqlalchemy", "sqlalchemy"),
+    ("pytest", "pytest>=7.1.0"),
+    ("scipy", "scipy>=1.14,<1.18.0"),
+    ("einops", "einops>=0.6"),
+    ("distro", "distro>=1.9.0"),
+]
+for mod, spec in checks:
+    if importlib.util.find_spec(mod) is None:
+        print(spec)
+PY
+            )
+            if [ "${#missing_deps[@]}" -gt 0 ]; then
+              python3 -m pip install "${pip_flags[@]}" "${missing_deps[@]}"
+            fi
           fi
 
       - name: check gpu availability
