@@ -750,6 +750,15 @@ def test_qsa_ascend_auto_benchmark():
         pytest.skip("Install the vLLM-Ascend v0.32.0rc1 QSA baseline")
     from vllm_ascend.utils import enable_custom_op
 
+    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+        _load_fia_kernels,
+    )
+
     if not enable_custom_op():
         pytest.fail("Could not register the Ascend QSA extensions")
+    if not base.Config.query:
+        try:
+            _load_fia_kernels()
+        except RuntimeError as exc:
+            pytest.skip(str(exc))
     AscendQSAAutoBenchmark(dispatch).run()
