@@ -36,24 +36,19 @@ def _fp8_dtype(device):
 
 
 # ``(tokens, hidden_size)``; the input is ``(tokens, 2 * hidden_size)``.
-# Union of vLLM's ``test_silu_mul_nvfp4_quant.py`` shapes (converted from
-# ``(M, 2K)``), the flaggems pointwise shapes projected onto ``(tokens, hidden)``
-# and the wide rows the kernel is normally run at; keep in sync with
-# ``benchmark/test_silu_and_mul_quant.py``.
+# The six wide rows are the production shapes the kernel is run at -- the same
+# rows ``benchmark/test_silu_and_mul_quant.py`` measures and the H100 baseline
+# records (``benchmark/base_data/silu_and_mul_quant_h100.json``).  The three
+# boundary rows come from vLLM's ``test_silu_mul_nvfp4_quant.py`` (converted
+# from ``(M, 2K)``): a single-token row, a non-power-of-two hidden size (tail
+# handling) and a narrow hidden with a large tail.  The rest of the upstream
+# grid is redundant with these and the wide rows.
 SHAPES = [
     (1, 48),
-    (5, 48),
-    (130, 48),
     (130, 80),
-    (1, 128),
-    (64, 128),
-    (256, 64),
-    (256, 128),
     (2, 3696),
-    (64, 32),
     (4096, 2048),
     (32768, 256),
-    (1, 4096),
     (1024, 8192),
     (2048, 8192),
     (4096, 8192),

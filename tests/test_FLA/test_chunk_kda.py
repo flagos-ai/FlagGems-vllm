@@ -129,6 +129,30 @@ if VLLM_CHUNK_KDA is not None and flaggems_vllm.vendor_name == "nvidia":
     REF_SOURCES.append("vllm")
 
 
+# Production KDA tiles the serving profiles behind this operator actually issue:
+#   * GLM-5.3-Flash TP16 prefill: per-rank H=8, K=V=64, T up to 8192, plus the
+#     K=V=128 tile and the 32-head EP-sharded variant -- the same rows the KDA
+#     benchmark entries measure (``benchmark/core_shapes.yaml`` chunk_kda).
+#   * Kimi K3 packed prefill: ``[1300, 547, 2048, 963, 271, 3063]`` (8192
+#     tokens), the varlen split the native-baseline collection uses
+#     (``baseline/chunk_kda.py`` VARLEN_CASES).
+_PRODUCTION_DENSE = (
+    (8192, 8, 64),
+    (8192, 8, 128),
+    (4096, 8, 64),
+    (2048, 32, 64),
+)
+_PRODUCTION_VARLEN = ((1300, 547, 2048, 963, 271, 3063), 8, 64)
+
+
+def _ascend_prod_acc_enabled() -> bool:
+    return os.environ.get("FG_KDA_ASCEND_PROD_ACC", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def _naive_kda_lowerbound_gate(
     g: torch.Tensor,
     A_log: torch.Tensor,
@@ -827,19 +851,42 @@ def test_chunk_kda_batch_items_are_independent(monkeypatch):
         _assert_close(f"o[b={b}]", o_full[b : b + 1], o_slice)
 
 
+_FWD_CASES = (
+    pytest.param(([512], 4, 4, 64, torch.float16), id="dense_512"),
+    pytest.param(([8192], 8, 8, 64, torch.bfloat16), id="prod_tp16_8192_k64"),
+    pytest.param(([8192], 8, 8, 128, torch.bfloat16), id="prod_tp16_8192_k128"),
+    pytest.param(([4096], 8, 8, 64, torch.float16), id="prod_tp16_4096_k64"),
+    pytest.param(([2048], 32, 32, 64, torch.bfloat16), id="prod_ep32_2048_k64"),
+    pytest.param(
+        ([1300, 547, 2048, 963, 271, 3063], 8, 8, 64, torch.bfloat16),
+        id="prod_varlen_pack",
+    ),
+)
+if cfg.QUICK_MODE:
+    _FWD_CASES = _FWD_CASES[:1]
+elif flaggems_vllm.vendor_name == "ascend" and not _ascend_prod_acc_enabled():
+    # Cold Triton compilation dominates at 8K on 910B; keep one dense and one
+    # production tile unless the run opts in with FG_KDA_ASCEND_PROD_ACC=1.
+    _FWD_CASES = _FWD_CASES[:2]
+
+
+@pytest.mark.parametrize("case", _FWD_CASES)
 @pytest.mark.chunk_kda_fwd
 @torch.inference_mode()
-def test_chunk_kda_fwd_matches_torch_reference():
+def test_chunk_kda_fwd_matches_torch_reference(case):
     """The pre-activated entry must agree with the naive torch reference.
 
     ``chunk_kda_fwd`` receives the per-token gate already in log space (the
     kernel only cumsums it), while the reference rebuilds that gate from the raw
     logits; both then run the same intra/inter arithmetic.
+
+    ``dense_512`` is the original micro case; the ``prod_*`` cases are the
+    prefill tiles the serving profiles actually issue (8192/4096/2048 tokens,
+    H=8/32, K=64/128, plus the packed 8192-token varlen split).
     """
-    dtype = torch.float16
-    seq_len, H, HV, D = 512, 4, 4, 64
+    seq_lens, H, HV, D, dtype = case
     (q, k, v, g, beta), kwargs = _make_inputs(
-        seq_lens=[seq_len],
+        seq_lens=seq_lens,
         H=H,
         HV=HV,
         D=D,
@@ -901,9 +948,32 @@ def _cumulative_log2_gate(g, A_log, dt_bias, *, chunk_size, lower_bound):
     return log_gate.view(b, chunks, chunk_size, hv, k).cumsum(2).reshape(b, t, hv, k)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+# Production cumulative-g tiles: the GQA-free serving prefill profile at 8K
+# (H=8, K=64/128), the 512-token micro case kept for fast triage, and the packed
+# 8192-token varlen split.  The bf16 8K tile is the one that exposed the bf16
+# gate-quantisation gap, so it stays on every backend.
+_CUMG_CASES = (
+    pytest.param(([512], 4, 4, 64, torch.float16), id="dense_512_fp16"),
+    pytest.param(([512], 4, 4, 64, torch.bfloat16), id="dense_512_bf16"),
+    pytest.param(([8192], 8, 8, 64, torch.bfloat16), id="prod_tp16_8192_k64_bf16"),
+    pytest.param(([8192], 8, 8, 64, torch.float16), id="prod_tp16_8192_k64_fp16"),
+    pytest.param(([8192], 8, 8, 128, torch.bfloat16), id="prod_tp16_8192_k128_bf16"),
+    pytest.param(
+        ([1300, 547, 2048, 963, 271, 3063], 8, 8, 64, torch.bfloat16),
+        id="prod_varlen_pack_bf16",
+    ),
+)
+if cfg.QUICK_MODE:
+    _CUMG_CASES = _CUMG_CASES[:2]
+elif flaggems_vllm.vendor_name == "ascend" and not _ascend_prod_acc_enabled():
+    # Keep the dense pair plus the bf16 8K tile that the acceptance run tripped
+    # on; the rest opt in with FG_KDA_ASCEND_PROD_ACC=1.
+    _CUMG_CASES = _CUMG_CASES[:3]
+
+
+@pytest.mark.parametrize("case", _CUMG_CASES)
 @pytest.mark.chunk_kda_fwd_with_cumulative_g
-def test_chunk_kda_fwd_with_cumulative_g_matches_torch_reference(dtype):
+def test_chunk_kda_fwd_with_cumulative_g_matches_torch_reference(case):
     """The cumulative-g entry must agree with the naive torch reference.
 
     This entry receives the gate already cumulative-summed inside each chunk in
@@ -912,9 +982,9 @@ def test_chunk_kda_fwd_with_cumulative_g_matches_torch_reference(dtype):
     an fp32 accumulated gate would instead measure the bf16 quantisation of a
     tensor whose magnitude reaches hundreds.
     """
-    seq_len, H, HV, D = 512, 4, 4, 64
+    seq_lens, H, HV, D, dtype = case
     (q, k, v, g, beta), kwargs = _make_inputs(
-        seq_lens=[seq_len],
+        seq_lens=seq_lens,
         H=H,
         HV=HV,
         D=D,
@@ -1015,25 +1085,36 @@ def test_chunk_kda_fwd_with_cumulative_g_rejects_training_inputs():
 # functional coverage here.
 # ---------------------------------------------------------------------------
 
-# (T, H, K, V): one chunk-aligned shape and one that spans many 16-token chunks.
+# (T, H, K, V, dtype): one chunk-aligned micro shape, one spanning many 16-token
+# chunks, and the production prefill tiles (GLM-5.3-Flash TP16 H=8, K=V=64/128
+# at 8K plus the 4K variant).  bf16 is the serving dtype; the micro shapes also
+# cover fp16.
 FUSED_GATE_KDA_CASES = [
-    (64, 8, 64, 64),
-    (1024, 8, 64, 64),
+    (64, 8, 64, 64, torch.float16),
+    (64, 8, 64, 64, torch.bfloat16),
+    (1024, 8, 64, 64, torch.bfloat16),
+    (8192, 8, 64, 64, torch.bfloat16),
+    (8192, 8, 128, 128, torch.bfloat16),
+    (4096, 8, 64, 64, torch.float16),
 ]
 if cfg.QUICK_MODE:
-    FUSED_GATE_KDA_CASES = FUSED_GATE_KDA_CASES[:1]
-elif flaggems_vllm.vendor_name == "ascend" and os.environ.get(
-    "FG_KDA_ASCEND_FULL_ACC", ""
-).strip().lower() not in ("1", "true", "yes"):
+    FUSED_GATE_KDA_CASES = FUSED_GATE_KDA_CASES[:2]
+elif flaggems_vllm.vendor_name == "ascend" and not _ascend_prod_acc_enabled():
     # Each distinct shape/dtype pair costs a fresh Ascend compilation of the
     # fused gate plus the chunked forward; the 1024-token case alone took more
-    # than ten minutes cold on 910B.  The CI matrix keeps the small case and
-    # the full pair stays available through FG_KDA_ASCEND_FULL_ACC=1.
-    FUSED_GATE_KDA_CASES = FUSED_GATE_KDA_CASES[:1]
+    # than ten minutes cold on 910B.  Keep the micro pair and opt into the
+    # production tiles with FG_KDA_ASCEND_PROD_ACC=1.
+    FUSED_GATE_KDA_CASES = FUSED_GATE_KDA_CASES[:2]
 
-# The two gate entries are elementwise, so one shape is enough; 128 tokens span
-# several 16/64-token blocks on every backend.
-FUSED_GATE_SHAPE = (128, 8, 64)  # (T, H, K)
+# The gate entries are elementwise; 128 tokens span several 16/64-token blocks
+# on every backend, while the wider rows are the production prefill/EP shapes.
+FUSED_GATE_SHAPE = (128, 8, 64)  # (T, H, K) -- fused_kda_gate micro shape
+FUSED_GATE_BETA_SIZES = (
+    FUSED_GATE_SHAPE,
+    (8192, 8, 64),  # GLM-5.3-Flash TP16 prefill rows
+    (8192, 32, 64),  # 32-head EP-sharded variant
+    (32768, 8, 64),  # long prefill / decode-batch rows
+)
 GATE_ATOL = 1e-2
 GATE_RTOL = 1e-2
 
@@ -1056,9 +1137,9 @@ def _reference_fused_gate(raw_g, A_log, dt_bias, *, lower_bound):
     return -a * F.softplus(g, beta=1.0, threshold=20.0)
 
 
-def _make_fused_gate_inputs(dtype):
+def _make_fused_gate_inputs(dtype, shape=None):
     """Raw gate/beta and the per-head gate parameters for the gate entries."""
-    seq_len, heads, key_dim = FUSED_GATE_SHAPE
+    seq_len, heads, key_dim = shape or FUSED_GATE_SHAPE
     device = flaggems_vllm.device
     torch.manual_seed(2026)
     raw_g = torch.randn(1, seq_len, heads, key_dim, device=device, dtype=dtype)
@@ -1107,9 +1188,10 @@ def test_fused_kda_gate_matches_torch_reference(dtype, lower_bound):
 @pytest.mark.parametrize(
     "lower_bound", [LOWER_BOUND, None], ids=["safe_gate", "softplus"]
 )
+@pytest.mark.parametrize("shape", FUSED_GATE_BETA_SIZES)
 @pytest.mark.fused_kda_gate_beta
 @torch.inference_mode()
-def test_fused_kda_gate_beta_matches_torch_reference(dtype, lower_bound):
+def test_fused_kda_gate_beta_matches_torch_reference(shape, dtype, lower_bound):
     """``fused_kda_gate_beta`` = ``fused_kda_gate`` plus ``sigmoid(raw_beta)``.
 
     vLLM's fused prefill materialises the gate and the beta in one launch.  The
@@ -1117,7 +1199,7 @@ def test_fused_kda_gate_beta_matches_torch_reference(dtype, lower_bound):
     beta half is exactly ``sigmoid(raw_beta)``; both equivalences are asserted
     next to the fp32 reference so a drift in either half is caught.
     """
-    raw_g, raw_beta, A_log, dt_bias = _make_fused_gate_inputs(dtype)
+    raw_g, raw_beta, A_log, dt_bias = _make_fused_gate_inputs(dtype, shape)
 
     gate, beta = fused_kda_gate_beta(raw_g, raw_beta, A_log, dt_bias, lower_bound)
 
@@ -1170,8 +1252,7 @@ def _make_fused_gate_kda_inputs(*, seq_len, heads, key_dim, value_dim, dtype):
     return q, k, v, raw_g, raw_beta, A_log, g_bias, initial_state
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("T, H, K, V", FUSED_GATE_KDA_CASES)
+@pytest.mark.parametrize("T, H, K, V, dtype", FUSED_GATE_KDA_CASES)
 @torch.inference_mode()
 @pytest.mark.chunk_kda_with_fused_gate_fwd
 def test_chunk_kda_with_fused_gate_fwd_matches_torch_reference(T, H, K, V, dtype):
@@ -1183,6 +1264,9 @@ def test_chunk_kda_with_fused_gate_fwd_matches_torch_reference(T, H, K, V, dtype
     checks the gate/beta plumbing against the gate-then-forward path.  Backends
     that hoist the gate (Ascend) quantise it to the input dtype first, hence the
     wider 2% budget.
+
+    ``prod_*`` rows cover the serving prefill tiles at 8K (H=8, K=V=64/128) and
+    the 4K variant.
     """
     q, k, v, raw_g, raw_beta, A_log, g_bias, h0 = _make_fused_gate_kda_inputs(
         seq_len=T, heads=H, key_dim=K, value_dim=V, dtype=dtype
