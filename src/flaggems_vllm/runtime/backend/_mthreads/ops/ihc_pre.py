@@ -91,6 +91,60 @@ def _ihc_pre_short_row(
     tl.store(Y + row * D + d, y, d < D)
 
 
+@triton.jit
+def _pack_ihc_inputs(
+    X,
+    Scale,
+    Base,
+    DenseX,
+    DenseScale,
+    DenseBase,
+    D: tl.constexpr,
+    HC: tl.constexpr,
+    STRIDE_N: tl.constexpr,
+    STRIDE_H: tl.constexpr,
+    STRIDE_D: tl.constexpr,
+    STRIDE_S: tl.constexpr,
+    STRIDE_B: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    hidden_block = tl.program_id(0)
+    row = tl.program_id(1).to(tl.int64)
+    d = hidden_block * BLOCK_D + tl.arange(0, BLOCK_D)
+    x_row = X + (row // HC) * STRIDE_N + (row % HC) * STRIDE_H
+    values = tl.load(x_row + d.to(tl.int64) * STRIDE_D, d < D, 0)
+    tl.store(DenseX + row * D + d, values, d < D)
+    if (row == 0) & (hidden_block == 0):
+        gate = tl.arange(0, 2 * HC)
+        tl.store(DenseBase + gate, tl.load(Base + gate * STRIDE_B))
+        i = tl.arange(0, 2)
+        tl.store(DenseScale + i, tl.load(Scale + i * STRIDE_S))
+
+
+def _pack_strided_inputs(x, scale, base):
+    block_d = 256
+    n, hc, d = x.shape
+    dense_x = x.new_empty(x.shape)
+    dense_scale = scale.new_empty(scale.shape)
+    dense_base = base.new_empty(base.shape)
+    _pack_ihc_inputs[(triton.cdiv(d, block_d), n * hc)](
+        x,
+        scale,
+        base,
+        dense_x,
+        dense_scale,
+        dense_base,
+        d,
+        hc,
+        *x.stride(),
+        scale.stride(0),
+        base.stride(0),
+        block_d,
+        num_warps=4,
+    )
+    return dense_x, dense_scale, dense_base
+
+
 def _launch(x, weight, scale, base, magnitude, hc_eps, norm_eps, pipeline):
     n, hc, d = x.shape
     k = hc * d
@@ -127,7 +181,11 @@ def _launch(x, weight, scale, base, magnitude, hc_eps, norm_eps, pipeline):
         return _launch_ihc_pre(
             x, weight, scale, base, magnitude, hc_eps, norm_eps, pipeline
         )
-    x, scale, base = x.contiguous(), scale.contiguous(), base.contiguous()
+    if x.stride(2) > 1:
+        # Pack wide, strided prefill rows and both gate parameters in one launch.
+        x, scale, base = _pack_strided_inputs(x, scale, base)
+    else:
+        x, scale, base = x.contiguous(), scale.contiguous(), base.contiguous()
     y = x.new_empty((n, d))
     post = weight.new_empty((n, hc))
     squares = weight.new_empty((splits, n))

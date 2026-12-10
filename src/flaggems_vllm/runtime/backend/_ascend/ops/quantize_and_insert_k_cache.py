@@ -13,7 +13,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.quantize_and_insert_k_cache import _storage_may_alias
-from flaggems_vllm.runtime.backend._ascend.fused.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
+from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
     _ue8m0_scale,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import (

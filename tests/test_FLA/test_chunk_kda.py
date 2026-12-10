@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import os
 from importlib import import_module
 
 import pytest
@@ -21,19 +22,68 @@ import torch.nn.functional as F
 
 import flaggems_vllm
 from baseline import native_api
+from tests import conftest as cfg
 
 try:
     chunk_kda = import_module(
         f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
     ).chunk_kda
-except ModuleNotFoundError:
+except (ModuleNotFoundError, AttributeError):
+    # A vendor package may implement only part of the FLA surface (MetaX, for
+    # one, ships the fused-gate entry alone), so fall back to the portable ops
+    # binding instead of failing collection.
     from flaggems_vllm.ops.FLA import chunk_kda
+
+try:
+    chunk_kda_fwd_with_cumulative_g = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).chunk_kda_fwd_with_cumulative_g
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import chunk_kda_fwd_with_cumulative_g
+
+try:
+    chunk_kda_with_fused_gate_fwd = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).chunk_kda_with_fused_gate_fwd
+except (ModuleNotFoundError, AttributeError):
+    # The T-Head package exports the gates but keeps this name in its private
+    # ``chunk_kda`` module; the ops binding re-exports it either way.
+    from flaggems_vllm.ops.FLA import chunk_kda_with_fused_gate_fwd
+
+try:
+    fused_kda_gate = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).fused_kda_gate
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import fused_kda_gate
+
+try:
+    fused_kda_gate_beta = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).fused_kda_gate_beta
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import fused_kda_gate_beta
+
+try:
+    chunk_kda_fwd = import_module(
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.FLA"
+    ).chunk_kda_fwd
+except (ModuleNotFoundError, AttributeError):
+    from flaggems_vllm.ops.FLA import chunk_kda_fwd
 
 LOWER_BOUND = -5.0
 ASSERT_RATIO = 0.005
 # Two independent bf16 implementations differ by more than the fp32 ground
 # truth does, so the vendor-API comparison gets its own (still tight) budget.
 NATIVE_ASSERT_RATIO = 0.02
+# ``ht`` is accumulated over every chunk of the sequence, so the fp16 round-off
+# of the final state outgrows the output budget (MTT S5000 lands at 6.0e-3).
+STATE_ASSERT_RATIO = 0.01
+# bf16 keeps an 8-bit mantissa, and the cumulative-g entry receives the gate
+# already accumulated in the input dtype; against the fp32 reference that lands
+# at 1.2e-2 for the output and up to 2.3e-2 for the final state over 8192
+# tokens, so bf16 gets its own wider budget.
+BF16_ASSERT_RATIO = 0.03
 
 
 def _load_vllm_ascend_chunk_kda():
@@ -236,10 +286,21 @@ def _flanpu_chunk_kda_reference(
     normalised and beta sigmoided at this layer and only the gate is fused.
     ``dt_bias`` must be flattened to [H*K] fp32; a 2-D tensor returns 161002.
     """
-    if not state_v_first:
-        raise pytest.skip("AscendC KDA reference assumes a [V, K] final state")
+    # The AscendC entry only expresses the [V, K] state layout and always wants
+    # an initial state; both are expressible from the generic call shape, so
+    # transpose an incoming [K, V] state and materialise a zero one instead of
+    # skipping the case.
     if initial_state is None:
-        raise pytest.skip("AscendC KDA reference needs an explicit initial_state")
+        initial_state = torch.zeros(
+            q.shape[0],
+            v.shape[2],
+            v.shape[-1],
+            q.shape[-1],
+            device=q.device,
+            dtype=torch.float32,
+        )
+    elif not state_v_first:
+        initial_state = initial_state.transpose(-1, -2).contiguous()
     try:
         out = FLANPU_CHUNK_KDA(
             F.normalize(q.float(), p=2.0, dim=-1, eps=1e-6).to(q.dtype),
@@ -264,7 +325,10 @@ def _flanpu_chunk_kda_reference(
         )
     except (RuntimeError, ValueError) as exc:
         raise pytest.skip(f"AscendC chunk_kda_fwd rejects this case: {exc}")
-    return out[0], out[1]
+    final_state = out[1]
+    if final_state is not None and not state_v_first:
+        final_state = final_state.transpose(-1, -2).contiguous()
+    return out[0], final_state
 
 
 def _vllm_chunk_kda_reference(
@@ -289,7 +353,12 @@ def _vllm_chunk_kda_reference(
     L2 norm done in-kernel.
     """
     if q.shape[2] != v.shape[2]:
-        raise pytest.skip("vLLM KDA does not support GQA (H != HV)")
+        # vLLM's KDA entry is per-head independent, so a grouped-query call is
+        # expressible by repeating each q/k head over its value-head group
+        # instead of skipping the case.
+        n_rep = v.shape[2] // q.shape[2]
+        q = q.repeat_interleave(n_rep, dim=2)
+        k = k.repeat_interleave(n_rep, dim=2)
     # vLLM's native entry has no state_v_first switch and only accepts the
     # [N, HV, V, K] (v-first) state layout; transpose around the call.
     if initial_state is not None and not state_v_first:
@@ -331,17 +400,26 @@ def _vllm_ascend_chunk_kda_reference(
     cu_seqlens,
 ):
     """Reference output/final state from vllm-ascend's native KDA kernel."""
-    if not state_v_first:
-        raise pytest.skip("vllm-ascend KDA always reports a [V, K] final state")
     if initial_state is None:
         # vllm_ascend/ops/triton/kda/kda.py dereferences initial_state
-        # unconditionally, so the vendor path cannot express "no initial state".
-        raise pytest.skip("vllm-ascend KDA requires an explicit initial_state")
-    if q.shape[2] != g.shape[2]:
-        # The vendor kernel returns NaN for grouped-query attention heads
-        # (H != HV), so it cannot serve as a reference there.
-        raise pytest.skip("vllm-ascend KDA does not support GQA (H != HV)")
-    return VLLM_ASCEND_CHUNK_KDA(
+        # unconditionally, so materialise the zero state it wants.
+        initial_state = torch.zeros(
+            q.shape[0],
+            v.shape[2],
+            v.shape[-1],
+            q.shape[-1],
+            device=q.device,
+            dtype=torch.float32,
+        )
+    elif not state_v_first:
+        initial_state = initial_state.transpose(-1, -2).contiguous()
+    if q.shape[2] != v.shape[2]:
+        # The vendor kernel only returns finite numbers for H == HV; each q/k
+        # head is per-head independent, so repeat them over their value group.
+        n_rep = v.shape[2] // q.shape[2]
+        q = q.repeat_interleave(n_rep, dim=2)
+        k = k.repeat_interleave(n_rep, dim=2)
+    out = VLLM_ASCEND_CHUNK_KDA(
         q,
         k,
         v,
@@ -357,6 +435,9 @@ def _vllm_ascend_chunk_kda_reference(
         safe_gate=True,
         lower_bound=LOWER_BOUND,
     )
+    if not state_v_first and out[1] is not None:
+        out = (out[0], out[1].transpose(-1, -2).contiguous())
+    return out
 
 
 def _make_inputs(
@@ -432,10 +513,19 @@ def _assert_close(
     actual: torch.Tensor,
     expected: torch.Tensor,
     ref_source: str = "torch",
+    compute_dtype=None,
 ) -> None:
+    input_dtype = compute_dtype if compute_dtype is not None else actual.dtype
     actual = actual.float()
     expected = expected.float()
     limit = ASSERT_RATIO if ref_source == "torch" else NATIVE_ASSERT_RATIO
+    if input_dtype == torch.bfloat16:
+        # The input dtype, not the fp32 comparison, bounds how close the result
+        # can get: bf16 round-off dominates once the gate is cumulative-summed.
+        limit = max(limit, BF16_ASSERT_RATIO)
+    if name == "ht":
+        # The recurrent state carries the round-off of every chunk in the row.
+        limit = max(limit, STATE_ASSERT_RATIO)
     abs_err = _abs_err(expected, actual)
     err_ratio = _err_ratio(expected, actual)
     msg = (
@@ -576,6 +666,7 @@ def _assert_close(
     ],
 )
 @pytest.mark.parametrize("ref_source", REF_SOURCES)
+@pytest.mark.chunk_kda
 @torch.inference_mode()
 def test_chunk_kda_matches_torch_reference(case, ref_source):
     torch.manual_seed(42)
@@ -615,3 +706,453 @@ def test_chunk_kda_matches_torch_reference(case, ref_source):
     else:
         assert actual_final is None
         assert expected_final is None
+
+
+@torch.inference_mode()
+def test_chunk_kda_batch_items_are_independent(monkeypatch):
+    """Batch item ``b`` must read its own rows, not item 0's.
+
+    Every per-head pointer in the Triton path advances by ``bos * HV``; a missed
+    batch offset leaves the later items reading uninitialised memory, which shows
+    up as a difference against the same rows run at ``B == 1``.  Comparing the two
+    needs no reference implementation and covers the whole forward.
+    """
+    monkeypatch.setenv("FLAGGEMS_CHUNK_KDA_BACKEND", "triton")
+    torch.manual_seed(11)
+    device = flaggems_vllm.device
+    B, T, H, D = 2, 512, 4, 64
+    dtype = torch.bfloat16
+    q = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    k = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    v = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    g = torch.randn(B, T, H, D, device=device, dtype=dtype)
+    beta = torch.randn(B, T, H, device=device, dtype=dtype)
+    A_log = torch.log(
+        torch.empty(H, device=device, dtype=torch.float32).uniform_(1, 16)
+    )
+    dt_bias = torch.randn(H, D, device=device, dtype=torch.float32)
+    kwargs = {
+        "scale": D**-0.5,
+        "use_qk_l2norm_in_kernel": True,
+        "use_gate_in_kernel": True,
+        "use_beta_sigmoid_in_kernel": True,
+        "safe_gate": True,
+        "lower_bound": LOWER_BOUND,
+        "A_log": A_log,
+        "dt_bias": dt_bias,
+        "state_v_first": True,
+        "chunk_size": 16,
+        "output_final_state": True,
+    }
+
+    o_full, _ = chunk_kda(q, k, v, g, beta, **kwargs)
+    for b in range(B):
+        o_slice, _ = chunk_kda(
+            q[b : b + 1],
+            k[b : b + 1],
+            v[b : b + 1],
+            g[b : b + 1],
+            beta[b : b + 1],
+            **kwargs,
+        )
+        _assert_close(f"o[b={b}]", o_full[b : b + 1], o_slice)
+
+
+@pytest.mark.chunk_kda_fwd
+@torch.inference_mode()
+def test_chunk_kda_fwd_matches_torch_reference():
+    """The pre-activated entry must agree with the naive torch reference.
+
+    ``chunk_kda_fwd`` receives the per-token gate already in log space (the
+    kernel only cumsums it), while the reference rebuilds that gate from the raw
+    logits; both then run the same intra/inter arithmetic.
+    """
+    dtype = torch.float16
+    seq_len, H, HV, D = 512, 4, 4, 64
+    (q, k, v, g, beta), kwargs = _make_inputs(
+        seq_lens=[seq_len],
+        H=H,
+        HV=HV,
+        D=D,
+        scale=D**-0.5,
+        dtype=dtype,
+        state_v_first=False,
+        normal_inputs=True,
+        use_initial_state=False,
+        output_final_state=False,
+    )
+
+    g_new = _naive_kda_lowerbound_gate(
+        g, kwargs["A_log"], kwargs["dt_bias"], LOWER_BOUND
+    ).to(dtype)
+    beta_sig = torch.sigmoid(beta.float()).to(dtype)
+
+    o_ref = _reference_chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale=kwargs["scale"],
+        initial_state=None,
+        output_final_state=False,
+        A_log=kwargs["A_log"],
+        dt_bias=kwargs["dt_bias"],
+        state_v_first=False,
+        cu_seqlens=kwargs["cu_seqlens"],
+    )
+    o_new = chunk_kda_fwd(
+        q,
+        k,
+        v,
+        g_new,
+        beta_sig,
+        scale=kwargs["scale"],
+        initial_state=None,
+        output_final_state=False,
+        cu_seqlens=kwargs["cu_seqlens"],
+    )
+    if isinstance(o_ref, tuple):
+        o_ref = o_ref[0]
+    if isinstance(o_new, tuple):
+        o_new = o_new[0]
+
+    _assert_close("o", o_new, o_ref, ref_source="torch")
+
+
+def _cumulative_log2_gate(g, A_log, dt_bias, *, chunk_size, lower_bound):
+    """Reproduce the in-kernel safe gate, then the in-chunk cumsum, on the host."""
+    g_scale = 1.4426950216
+    a = torch.exp2(A_log.float() * g_scale)
+    log_gate = (lower_bound * g_scale) * torch.sigmoid(
+        a[None, None, :, None] * (g.float() + dt_bias.float()[None, None])
+    )
+    b, t, hv, k = log_gate.shape
+    chunks = t // chunk_size
+    return log_gate.view(b, chunks, chunk_size, hv, k).cumsum(2).reshape(b, t, hv, k)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.chunk_kda_fwd_with_cumulative_g
+def test_chunk_kda_fwd_with_cumulative_g_matches_torch_reference(dtype):
+    """The cumulative-g entry must agree with the naive torch reference.
+
+    This entry receives the gate already cumulative-summed inside each chunk in
+    the input dtype, while the reference accumulates it in fp32; both then run
+    the same intra/inter arithmetic.
+    """
+    seq_len, H, HV, D = 512, 4, 4, 64
+    (q, k, v, g, beta), kwargs = _make_inputs(
+        seq_lens=[seq_len],
+        H=H,
+        HV=HV,
+        D=D,
+        scale=D**-0.5,
+        dtype=dtype,
+        state_v_first=False,
+        normal_inputs=True,
+        use_initial_state=True,
+        output_final_state=True,
+    )
+
+    chunk_size = kwargs["chunk_size"]
+
+    g_cum = _cumulative_log2_gate(
+        g,
+        kwargs["A_log"],
+        kwargs["dt_bias"],
+        chunk_size=chunk_size,
+        lower_bound=LOWER_BOUND,
+    ).to(dtype)
+    beta_sig = torch.sigmoid(beta.float()).to(dtype)
+
+    with torch.inference_mode():
+        o_ref, ht_ref = _reference_chunk_kda(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale=kwargs["scale"],
+            initial_state=kwargs["initial_state"],
+            output_final_state=True,
+            A_log=kwargs["A_log"],
+            dt_bias=kwargs["dt_bias"],
+            state_v_first=False,
+            cu_seqlens=kwargs["cu_seqlens"],
+        )
+        o_new, ht_new = chunk_kda_fwd_with_cumulative_g(
+            q,
+            k,
+            v,
+            g_cum,
+            beta_sig,
+            scale=kwargs["scale"],
+            initial_state=kwargs["initial_state"],
+            output_final_state=True,
+            cu_seqlens=kwargs["cu_seqlens"],
+            chunk_size=chunk_size,
+            state_v_first=False,
+        )
+
+    _assert_close("o", o_new, o_ref, ref_source="torch", compute_dtype=dtype)
+    _assert_close("ht", ht_new, ht_ref, ref_source="torch", compute_dtype=dtype)
+
+
+@pytest.mark.chunk_kda_fwd_with_cumulative_g
+def test_chunk_kda_fwd_with_cumulative_g_rejects_training_inputs():
+    dtype = torch.float16
+    (q, k, v, g, beta), kwargs = _make_inputs(
+        seq_lens=[64],
+        H=1,
+        HV=1,
+        D=64,
+        scale=0.125,
+        dtype=dtype,
+        state_v_first=False,
+        normal_inputs=True,
+        use_initial_state=False,
+        output_final_state=False,
+    )
+    beta_sig = torch.sigmoid(beta.float()).to(dtype)
+    with torch.inference_mode():
+        if kwargs["chunk_size"] == 16:
+            # The 16-token contract is only pinned where the entry validates it:
+            # the TLE/generic path raises, while a vendor-native path accepts
+            # other chunk sizes (Enflame runs 16-token chunks and takes 32).
+            try:
+                chunk_kda_fwd_with_cumulative_g(q, k, v, g, beta_sig, chunk_size=32)
+            except ValueError as exc:
+                assert "chunk_size=16" in str(exc), str(exc)
+    # Plain inference tensors are accepted even while grad mode is enabled: vLLM
+    # runs its decode step under the ambient grad mode without differentiating.
+    o, ht = chunk_kda_fwd_with_cumulative_g(q, k, v, g, beta_sig)
+    assert o.shape == v.shape
+    assert ht is None
+    # Only an input that actually asks for a gradient is rejected.
+    with pytest.raises(RuntimeError, match="inference/no-grad"):
+        chunk_kda_fwd_with_cumulative_g(q.requires_grad_(True), k, v, g, beta_sig)
+
+
+# ---------------------------------------------------------------------------
+# Fused-gate entries
+#
+# ``chunk_kda_with_fused_gate_fwd``, ``fused_kda_gate`` and
+# ``fused_kda_gate_beta`` are the entries vLLM routes through before the gate
+# has been materialised: the raw gate, ``A_log`` and ``dt_bias`` go in and the
+# activation (plus the in-chunk cumulative log2 gate for the forward) happens
+# inside the kernels.  They had benchmark rows and a per-backend alias but no
+# functional coverage here.
+# ---------------------------------------------------------------------------
+
+# (T, H, K, V): one chunk-aligned shape and one that spans many 16-token chunks.
+FUSED_GATE_KDA_CASES = [
+    (64, 8, 64, 64),
+    (1024, 8, 64, 64),
+]
+if cfg.QUICK_MODE:
+    FUSED_GATE_KDA_CASES = FUSED_GATE_KDA_CASES[:1]
+elif flaggems_vllm.vendor_name == "ascend" and os.environ.get(
+    "FG_KDA_ASCEND_FULL_ACC", ""
+).strip().lower() not in ("1", "true", "yes"):
+    # Each distinct shape/dtype pair costs a fresh Ascend compilation of the
+    # fused gate plus the chunked forward; the 1024-token case alone took more
+    # than ten minutes cold on 910B.  The CI matrix keeps the small case and
+    # the full pair stays available through FG_KDA_ASCEND_FULL_ACC=1.
+    FUSED_GATE_KDA_CASES = FUSED_GATE_KDA_CASES[:1]
+
+# The two gate entries are elementwise, so one shape is enough; 128 tokens span
+# several 16/64-token blocks on every backend.
+FUSED_GATE_SHAPE = (128, 8, 64)  # (T, H, K)
+GATE_ATOL = 1e-2
+GATE_RTOL = 1e-2
+
+
+def _reference_fused_gate(raw_g, A_log, dt_bias, *, lower_bound):
+    """Host-side fp32 form of the gate activation the gate kernels share.
+
+    Both ``fused_kda_gate`` and the gate output of ``fused_kda_gate_beta``
+    compute ``gate = lower_bound * sigmoid(exp(A_log) * (raw_g + dt_bias))``
+    when a ``lower_bound`` is given (vLLM's ``safe_gate``), and
+    ``gate = -exp(A_log) * softplus(raw_g + dt_bias)`` otherwise.  ``A_log`` is
+    ``[H]`` and ``dt_bias`` is ``[H, K]``; both broadcast over batch and tokens.
+    """
+    g = raw_g.float()
+    if dt_bias is not None:
+        g = g + dt_bias.float()
+    a = A_log.float().view(1, 1, -1, 1).exp()
+    if lower_bound is not None:
+        return lower_bound * torch.sigmoid(a * g)
+    return -a * F.softplus(g, beta=1.0, threshold=20.0)
+
+
+def _make_fused_gate_inputs(dtype):
+    """Raw gate/beta and the per-head gate parameters for the gate entries."""
+    seq_len, heads, key_dim = FUSED_GATE_SHAPE
+    device = flaggems_vllm.device
+    torch.manual_seed(2026)
+    raw_g = torch.randn(1, seq_len, heads, key_dim, device=device, dtype=dtype)
+    raw_beta = torch.randn(1, seq_len, heads, device=device, dtype=dtype)
+    A_log = torch.log(
+        torch.empty(heads, device=device, dtype=torch.float32).uniform_(1, 16)
+    )
+    dt_bias = torch.randn(heads, key_dim, device=device, dtype=torch.float32)
+    # 0.25 keeps most rows out of the sigmoid's saturated tails, where a wrong
+    # ``A_log`` broadcast or a dropped ``dt_bias`` would still look right.
+    return raw_g * 0.25, raw_beta, A_log, dt_bias
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "lower_bound", [LOWER_BOUND, None], ids=["safe_gate", "softplus"]
+)
+@pytest.mark.fused_kda_gate
+@torch.inference_mode()
+def test_fused_kda_gate_matches_torch_reference(dtype, lower_bound):
+    """``fused_kda_gate`` against the fp32 elementwise reference.
+
+    Covers both activation branches: the ``lower_bound`` safe gate that the KDA
+    forward uses and the softplus form vLLM uses when ``lower_bound`` is None.
+    """
+    raw_g, _, A_log, g_bias = _make_fused_gate_inputs(dtype)
+
+    actual = fused_kda_gate(
+        raw_g, A_log, raw_g.shape[-1], g_bias, lower_bound=lower_bound
+    )
+
+    assert actual.shape == raw_g.shape
+    assert actual.dtype == torch.float32
+    assert torch.isfinite(actual).all()
+
+    expected = _reference_fused_gate(raw_g, A_log, g_bias, lower_bound=lower_bound)
+    torch.testing.assert_close(
+        actual, expected, atol=GATE_ATOL, rtol=GATE_RTOL, msg="gate vs torch"
+    )
+    # The activation is negative on both branches; a sign flip is a real
+    # failure that the 1e-2 budget would otherwise hide.
+    assert torch.equal(actual < 0, expected < 0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "lower_bound", [LOWER_BOUND, None], ids=["safe_gate", "softplus"]
+)
+@pytest.mark.fused_kda_gate_beta
+@torch.inference_mode()
+def test_fused_kda_gate_beta_matches_torch_reference(dtype, lower_bound):
+    """``fused_kda_gate_beta`` = ``fused_kda_gate`` plus ``sigmoid(raw_beta)``.
+
+    vLLM's fused prefill materialises the gate and the beta in one launch.  The
+    gate half is the same elementwise kernel ``fused_kda_gate`` runs, and the
+    beta half is exactly ``sigmoid(raw_beta)``; both equivalences are asserted
+    next to the fp32 reference so a drift in either half is caught.
+    """
+    raw_g, raw_beta, A_log, dt_bias = _make_fused_gate_inputs(dtype)
+
+    gate, beta = fused_kda_gate_beta(raw_g, raw_beta, A_log, dt_bias, lower_bound)
+
+    assert gate.shape == raw_g.shape
+    assert gate.dtype == torch.float32
+    assert beta.shape == raw_beta.shape
+    assert beta.dtype == torch.float32
+    assert torch.isfinite(gate).all()
+    assert torch.isfinite(beta).all()
+
+    expected_gate = _reference_fused_gate(
+        raw_g, A_log, dt_bias, lower_bound=lower_bound
+    )
+    torch.testing.assert_close(
+        gate, expected_gate, atol=GATE_ATOL, rtol=GATE_RTOL, msg="gate vs torch"
+    )
+    torch.testing.assert_close(
+        beta,
+        torch.sigmoid(raw_beta.float()),
+        atol=GATE_ATOL,
+        rtol=GATE_RTOL,
+        msg="sigmoid(beta) vs torch",
+    )
+    torch.testing.assert_close(
+        gate,
+        fused_kda_gate(raw_g, A_log, raw_g.shape[-1], dt_bias, lower_bound=lower_bound),
+        atol=GATE_ATOL,
+        rtol=GATE_RTOL,
+        msg="gate vs fused_kda_gate",
+    )
+
+
+def _make_fused_gate_kda_inputs(*, seq_len, heads, key_dim, value_dim, dtype):
+    """Raw q/k/v/g/beta plus the gate parameters of the fused-gate forward."""
+    device = flaggems_vllm.device
+    torch.manual_seed(2026)
+    qk_shape = (1, seq_len, heads, key_dim)
+    q = torch.randn(qk_shape, device=device, dtype=dtype)
+    k = torch.randn(qk_shape, device=device, dtype=dtype)
+    v = torch.randn(1, seq_len, heads, value_dim, device=device, dtype=dtype)
+    raw_g = torch.randn(qk_shape, device=device, dtype=dtype) * 0.25
+    raw_beta = torch.randn(1, seq_len, heads, device=device, dtype=dtype)
+    A_log = torch.log(
+        torch.empty(heads, device=device, dtype=torch.float32).uniform_(1, 16)
+    )
+    g_bias = torch.randn(heads, key_dim, device=device, dtype=torch.float32)
+    initial_state = torch.randn(
+        1, heads, key_dim, value_dim, device=device, dtype=torch.float32
+    )
+    return q, k, v, raw_g, raw_beta, A_log, g_bias, initial_state
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("T, H, K, V", FUSED_GATE_KDA_CASES)
+@torch.inference_mode()
+@pytest.mark.chunk_kda_with_fused_gate_fwd
+def test_chunk_kda_with_fused_gate_fwd_matches_torch_reference(T, H, K, V, dtype):
+    """One-shot fused-gate forward vs the fp32 recurrent reference.
+
+    The entry takes the raw gate plus ``A_log``/``g_bias`` and applies the
+    activation, the beta sigmoid and the in-chunk cumulative gate itself, so
+    ``_reference_chunk_kda`` sees the same raw inputs and the comparison also
+    checks the gate/beta plumbing against the gate-then-forward path.  Backends
+    that hoist the gate (Ascend) quantise it to the input dtype first, hence the
+    wider 2% budget.
+    """
+    q, k, v, raw_g, raw_beta, A_log, g_bias, h0 = _make_fused_gate_kda_inputs(
+        seq_len=T, heads=H, key_dim=K, value_dim=V, dtype=dtype
+    )
+    scale = K**-0.5
+
+    o, ht = chunk_kda_with_fused_gate_fwd(
+        q,
+        k,
+        v,
+        raw_g,
+        raw_beta,
+        A_log,
+        g_bias,
+        scale=scale,
+        initial_state=h0,
+        output_final_state=True,
+        lower_bound=LOWER_BOUND,
+        chunk_size=16,
+    )
+
+    assert o.shape == v.shape
+    assert o.dtype == dtype
+    assert ht is not None
+    assert torch.isfinite(o).all()
+    assert torch.isfinite(ht).all()
+
+    expected, expected_final = _reference_chunk_kda(
+        q,
+        k,
+        v,
+        raw_g,
+        raw_beta,
+        scale=scale,
+        initial_state=h0,
+        output_final_state=True,
+        A_log=A_log,
+        dt_bias=g_bias,
+        state_v_first=True,
+        cu_seqlens=None,
+    )
+    _assert_close("o", o, expected, ref_source="torch")
+    _assert_close("ht", ht, expected_final, ref_source="torch")

@@ -63,13 +63,6 @@
     "enabled": true
   },
   {
-    "backend": "thead",
-    "runner_label": "thead",
-    "label": "vendor/THead",
-    "gpu_check": "tools/gpu_check_thead.sh",
-    "enabled": true
-  },
-  {
     "backend": "tsingmicro",
     "runner_label": "tsingmicro",
     "label": "vendor/TsingMicro",
