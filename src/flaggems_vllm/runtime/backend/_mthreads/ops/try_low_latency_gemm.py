@@ -17,9 +17,11 @@ warp size 32, ~1.2 TB/s copy bandwidth):
   activation tile, so the weight stream stays vectorized.  ``BLOCK_M = 16``
   covers the whole decode batch without extra weight traffic.
 * The ``N = 6288`` shapes have a row stride that is not 128-byte aligned, which
-  makes the MMA tile loads uncoalesced; for ``M > 1`` they use the vector
-  row-loop kernel (``_gv_kernel``) instead, which reads the weight tile once per
-  K chunk and reduces it against every activation row.
+  makes the MMA tile loads uncoalesced; they use the vector paths instead.
+* The mid-size and unaligned projections that measured slower on the MMA path
+  run a row-unrolled kernel for ``2 <= M <= 4``: one elementwise
+  ``[BLOCK_N, BLOCK_K]`` accumulator per row, reduced once after the K loop, so
+  the loop body is loads plus FMA with no cross-lane reduction.
 * Narrow projections split the reduction over K: ``x[M, K] @ weight[N, K].T``
   only has ``N / BLOCK_N`` independent tiles, which leaves most of the 60 SMs
   idle.  Split-K writes FP32 partials that a small second kernel reduces into
@@ -81,8 +83,8 @@ _DP_CONFIGS = {
 }
 
 # M > 1: local (N, K) -> (kernel, BLOCK_N, BLOCK_K, num_warps, num_stages,
-# SPLIT_K).  ``kernel`` is "dot" for the MMA path and "gv" for the vector
-# row-loop path used by the projections with an unaligned row stride.
+# SPLIT_K).  ``kernel`` is "dot" for the MMA path, "gv" for the vector row-loop
+# path and "row" for the row-unrolled elementwise accumulators (2 <= M <= 4).
 _MN_CONFIGS = {
     (1536, 128): ("dot", 64, 128, 4, 2, 1),
     (3072, 128): ("dot", 64, 128, 4, 2, 1),
@@ -91,15 +93,15 @@ _MN_CONFIGS = {
     (2112, 7168): ("dot", 64, 256, 4, 2, 2),
     (2304, 1536): ("dot", 64, 128, 4, 2, 1),
     (4608, 1536): ("dot", 64, 128, 4, 2, 1),
-    (3584, 7168): ("dot", 64, 256, 4, 2, 1),
-    (6288, 7168): ("gv", 16, 128, 4, 2, 2),
-    (12448, 7168): ("gv", 32, 64, 4, 3, 2),
+    (3584, 7168): ("row", 8, 128, 8, 2, 1),
+    (6288, 7168): ("row", 16, 128, 8, 3, 1),
+    (12448, 7168): ("row", 16, 32, 4, 2, 1),
     (7168, 768): ("dot", 64, 128, 4, 2, 1),
-    (7168, 1536): ("dot", 64, 128, 4, 2, 1),
+    (7168, 1536): ("row", 16, 128, 8, 3, 1),
     (7168, 3072): ("dot", 64, 256, 4, 2, 1),
     (7168, 3584): ("dot", 64, 128, 4, 2, 1),
-    (7168, 4224): ("dot", 64, 128, 4, 2, 1),
-    (7168, 8448): ("dot", 64, 256, 4, 2, 1),
+    (7168, 4224): ("row", 16, 128, 8, 2, 1),
+    (7168, 8448): ("row", 16, 128, 8, 3, 1),
     (7168, 14336): ("dot", 64, 256, 4, 2, 1),
     (20480, 7168): ("dot", 64, 128, 4, 2, 2),
 }
@@ -273,6 +275,86 @@ def _gv_kernel(
             acc,
             mask=mask,
         )
+
+
+@triton.jit
+def _row_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    residual_ptr,
+    M,
+    N,
+    K,
+    stride_xm,
+    ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+):
+    """2 <= M <= 4: one accumulator tile per row, no reduce inside the K loop.
+
+    The weight tile is read once per K chunk and multiplied into ``ROWS``
+    elementwise ``[BLOCK_N, BLOCK_K]`` accumulators; each row is reduced once
+    after the loop.  ``ROWS == M`` exactly, so no row mask is needed.  This is
+    the fastest path for the unaligned and mid-size projections, where the MMA
+    path pays 20-50 % extra and the per-row reduce of ``_gv_kernel`` dominates.
+    """
+    pid = tl.program_id(0)
+    num_n = tl.cdiv(N, BLOCK_N)
+    pid_n = pid % num_n
+    pid_k = pid // num_n
+    k_per = (K // BLOCK_K // SPLIT_K) * BLOCK_K
+    k_start = pid_k * k_per
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    w_ptrs = w_ptr + offs_n[:, None] * K + k_start + offs_k[None, :]
+    x_base = x_ptr + k_start + offs_k
+    acc0 = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+    acc1 = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+    acc2 = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+    acc3 = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
+    for _ in range(K // BLOCK_K // SPLIT_K):
+        w = tl.load(w_ptrs).to(tl.float32)
+        acc0 += w * tl.load(x_base).to(tl.float32)[None, :]
+        if ROWS > 1:
+            acc1 += w * tl.load(x_base + stride_xm).to(tl.float32)[None, :]
+        if ROWS > 2:
+            acc2 += w * tl.load(x_base + 2 * stride_xm).to(tl.float32)[None, :]
+        if ROWS > 3:
+            acc3 += w * tl.load(x_base + 3 * stride_xm).to(tl.float32)[None, :]
+        w_ptrs += BLOCK_K
+        x_base += BLOCK_K
+    if SPLIT_K == 1:
+        row = tl.sum(acc0, axis=1)
+        if HAS_RESIDUAL:
+            row += tl.load(residual_ptr + offs_n).to(tl.float32)
+        tl.store(out_ptr + offs_n, row.to(tl.bfloat16))
+        if ROWS > 1:
+            row = tl.sum(acc1, axis=1)
+            if HAS_RESIDUAL:
+                row += tl.load(residual_ptr + N + offs_n).to(tl.float32)
+            tl.store(out_ptr + N + offs_n, row.to(tl.bfloat16))
+        if ROWS > 2:
+            row = tl.sum(acc2, axis=1)
+            if HAS_RESIDUAL:
+                row += tl.load(residual_ptr + 2 * N + offs_n).to(tl.float32)
+            tl.store(out_ptr + 2 * N + offs_n, row.to(tl.bfloat16))
+        if ROWS > 3:
+            row = tl.sum(acc3, axis=1)
+            if HAS_RESIDUAL:
+                row += tl.load(residual_ptr + 3 * N + offs_n).to(tl.float32)
+            tl.store(out_ptr + 3 * N + offs_n, row.to(tl.bfloat16))
+    else:
+        part = out_ptr + pid_k * M * N
+        tl.store(part + offs_n, tl.sum(acc0, axis=1))
+        if ROWS > 1:
+            tl.store(part + N + offs_n, tl.sum(acc1, axis=1))
+        if ROWS > 2:
+            tl.store(part + 2 * N + offs_n, tl.sum(acc2, axis=1))
+        if ROWS > 3:
+            tl.store(part + 3 * N + offs_n, tl.sum(acc3, axis=1))
 
 
 @triton.jit
@@ -620,7 +702,11 @@ def _run(x, weight, residual):
             return out
         kind, block_n, block_k, num_warps, num_stages, split_k = _MN_CONFIGS[(n, k)]
         config = (block_n, block_k, num_warps, num_stages, split_k)
-        if kind == "gv":
+        if kind == "row":
+            _launch_rows(
+                _row_kernel, "row", num_tokens, x, weight, out, residual, config
+            )
+        elif kind == "gv":
             rows = 1
             while rows < num_tokens:
                 rows *= 2
