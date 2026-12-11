@@ -1,0 +1,1444 @@
+{
+ "shapes": {
+  "m1_n1536_k128": {
+   "torch.bfloat16": {
+    "latency_ms": 0.006257,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        128
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        1536,
+        128
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        1536
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 1536,
+      "k": 128
+     }
+    }
+   }
+  },
+  "m8_n1536_k128": {
+   "torch.bfloat16": {
+    "latency_ms": 0.006414,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        8,
+        128
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        1536,
+        128
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        8,
+        1536
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 8,
+      "n": 1536,
+      "k": 128
+     }
+    }
+   }
+  },
+  "m1_n3072_k128": {
+   "torch.bfloat16": {
+    "latency_ms": 0.006563,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        128
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        3072,
+        128
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        3072
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 3072,
+      "k": 128
+     }
+    }
+   }
+  },
+  "m9_n3072_k128": {
+   "torch.bfloat16": {
+    "latency_ms": 0.006493,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        9,
+        128
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        3072,
+        128
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        9,
+        3072
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 9,
+      "n": 3072,
+      "k": 128
+     }
+    }
+   }
+  },
+  "m1_n1536_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.014559,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        1536,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        1536
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 1536,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m16_n1536_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.017279,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        16,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        1536,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        16,
+        1536
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 16,
+      "n": 1536,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m1_n3072_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.022304,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        3072,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        3072
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 3072,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m4_n3072_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.023543,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        4,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        3072,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        4,
+        3072
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 4,
+      "n": 3072,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m1_n2112_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.017694,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        2112,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        2112
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 2112,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m16_n2112_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.020682,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        16,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        2112,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        16,
+        2112
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 16,
+      "n": 2112,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m1_n2304_k1536": {
+   "torch.bfloat16": {
+    "latency_ms": 0.009613,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        2304,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        2304
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 2304,
+      "k": 1536
+     }
+    }
+   }
+  },
+  "m8_n2304_k1536": {
+   "torch.bfloat16": {
+    "latency_ms": 0.009856,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        8,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        2304,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        8,
+        2304
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 8,
+      "n": 2304,
+      "k": 1536
+     }
+    }
+   }
+  },
+  "m1_n4608_k1536": {
+   "torch.bfloat16": {
+    "latency_ms": 0.012181,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        4608,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        4608
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 4608,
+      "k": 1536
+     }
+    }
+   }
+  },
+  "m3_n4608_k1536": {
+   "torch.bfloat16": {
+    "latency_ms": 0.012269,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        3,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        4608,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        3,
+        4608
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 3,
+      "n": 4608,
+      "k": 1536
+     }
+    }
+   }
+  },
+  "m1_n3584_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.02475,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        3584,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        3584
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 3584,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m3_n3584_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.02542,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        3,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        3584,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        3,
+        3584
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 3,
+      "n": 3584,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m1_n6288_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.037493,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        6288,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        6288
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 6288,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m3_n6288_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.039636,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        3,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        6288,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        3,
+        6288
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 3,
+      "n": 6288,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m1_n12448_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.067079,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        12448,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        12448
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 12448,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m3_n12448_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.069145,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        3,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        12448,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        3,
+        12448
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 3,
+      "n": 12448,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m1_n7168_k768": {
+   "torch.bfloat16": {
+    "latency_ms": 0.010935,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        768
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        768
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 7168,
+      "k": 768
+     }
+    }
+   }
+  },
+  "m2_n7168_k768": {
+   "torch.bfloat16": {
+    "latency_ms": 0.010959,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        2,
+        768
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        768
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        2,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 2,
+      "n": 7168,
+      "k": 768
+     }
+    }
+   }
+  },
+  "m1_n7168_k1536": {
+   "torch.bfloat16": {
+    "latency_ms": 0.014631,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 7168,
+      "k": 1536
+     }
+    }
+   }
+  },
+  "m2_n7168_k1536": {
+   "torch.bfloat16": {
+    "latency_ms": 0.014932,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        2,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        1536
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        2,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 2,
+      "n": 7168,
+      "k": 1536
+     }
+    }
+   }
+  },
+  "m1_n7168_k3072": {
+   "torch.bfloat16": {
+    "latency_ms": 0.022205,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        3072
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        3072
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 7168,
+      "k": 3072
+     }
+    }
+   }
+  },
+  "m3_n7168_k3072": {
+   "torch.bfloat16": {
+    "latency_ms": 0.022928,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        3,
+        3072
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        3072
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        3,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 3,
+      "n": 7168,
+      "k": 3072
+     }
+    }
+   }
+  },
+  "m1_n7168_k3584": {
+   "torch.bfloat16": {
+    "latency_ms": 0.024244,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        3584
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        3584
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 7168,
+      "k": 3584
+     }
+    }
+   }
+  },
+  "m3_n7168_k3584": {
+   "torch.bfloat16": {
+    "latency_ms": 0.025876,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        3,
+        3584
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        3584
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        3,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 3,
+      "n": 7168,
+      "k": 3584
+     }
+    }
+   }
+  },
+  "m1_n7168_k4224": {
+   "torch.bfloat16": {
+    "latency_ms": 0.029234,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        4224
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        4224
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 7168,
+      "k": 4224
+     }
+    }
+   }
+  },
+  "m2_n7168_k4224": {
+   "torch.bfloat16": {
+    "latency_ms": 0.030073,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        2,
+        4224
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        4224
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        2,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 2,
+      "n": 7168,
+      "k": 4224
+     }
+    }
+   }
+  },
+  "m1_n7168_k8448": {
+   "torch.bfloat16": {
+    "latency_ms": 0.049098,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        8448
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        8448
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 7168,
+      "k": 8448
+     }
+    }
+   }
+  },
+  "m2_n7168_k8448": {
+   "torch.bfloat16": {
+    "latency_ms": 0.050491,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        2,
+        8448
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        8448
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        2,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 2,
+      "n": 7168,
+      "k": 8448
+     }
+    }
+   }
+  },
+  "m1_n7168_k14336": {
+   "torch.bfloat16": {
+    "latency_ms": 0.077371,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        14336
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        14336
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 7168,
+      "k": 14336
+     }
+    }
+   }
+  },
+  "m2_n7168_k14336": {
+   "torch.bfloat16": {
+    "latency_ms": 0.078008,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        2,
+        14336
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        7168,
+        14336
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        2,
+        7168
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 2,
+      "n": 7168,
+      "k": 14336
+     }
+    }
+   }
+  },
+  "m1_n20480_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.105978,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        1,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        20480,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        1,
+        20480
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 1,
+      "n": 20480,
+      "k": 7168
+     }
+    }
+   }
+  },
+  "m3_n20480_k7168": {
+   "torch.bfloat16": {
+    "latency_ms": 0.108109,
+    "bottle_neck_unit": "mem",
+    "config": {
+     "inputs": {
+      "x": {
+       "shape": [
+        3,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      },
+      "weight": {
+       "shape": [
+        20480,
+        7168
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "randn"
+      }
+     },
+     "outputs": {
+      "out": {
+       "shape": [
+        3,
+        20480
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "tokens": 3,
+      "n": 20480,
+      "k": 7168
+     }
+    }
+   }
+  }
+ }
+}

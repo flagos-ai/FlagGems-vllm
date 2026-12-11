@@ -109,6 +109,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.split_kv_compress_norm_rope_ins
 from flaggems_vllm.runtime.backend._mthreads.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.try_low_latency_gemm import (
+    try_low_latency_gemm,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_matmul import (
     w8a8_block_matmul,
 )
@@ -168,6 +171,7 @@ __all__ = [
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
+    "try_low_latency_gemm",
     "w8a8_block_matmul",
 ]
 
