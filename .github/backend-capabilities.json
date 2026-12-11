@@ -39,6 +39,7 @@
         "benchmark/test_fused_q_cutedsl.py"
       ]
     },
+    "evas-epoch100": {},
     "iluvatar": {
       "tests_allow": [
         "tests/test_mul.py"
