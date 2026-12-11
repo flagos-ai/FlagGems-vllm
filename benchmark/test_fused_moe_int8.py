@@ -58,6 +58,7 @@ _CACHE = {
     "experts": None,
     "ctx": None,
     "workspace_ready": False,
+    "vendor_plugins_ready": False,
 }
 _HYGON_PRODUCTION_AVAILABLE = None
 
@@ -119,6 +120,26 @@ def _init_workspace():
     if not _CACHE["workspace_ready"]:
         init_workspace_manager(torch.device("cuda"))
         _CACHE["workspace_ready"] = True
+
+
+def _register_vendor_plugins():
+    '''Load the vendor out-of-tree registry before building the layer.
+
+    A bare FusedMoE build never triggers vLLM general-plugin loading, so
+    without this the oracle stays upstream.  On PPU that means the
+    benchmark would time the generic Triton backend instead of the
+    production PPU DeepGEMM experts.
+    '''
+    if _CACHE.get('vendor_plugins_ready'):
+        return
+    if VENDOR == 'thead':
+        try:
+            import vllm_sail.registry as sail_registry
+
+            sail_registry.register()
+        except Exception as exc:  # vendor package is optional
+            print(f'[int8 baseline] vllm-sail registry unavailable: {exc}')
+    _CACHE['vendor_plugins_ready'] = True
 
 
 def _hygon_production_available():
@@ -204,6 +225,7 @@ def _build_int8_layer(
     from vllm.config import VllmConfig, set_current_vllm_config
 
     _init_workspace()
+    _register_vendor_plugins()
     if vendor == "hygon":
         ctx = _hygon_make_vllm_config()
         if hasattr(ctx, "kernel_config"):
