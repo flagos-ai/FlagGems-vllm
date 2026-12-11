@@ -43,13 +43,11 @@ from benchmark.consts import (
 )
 
 from . import consts
+from .test_flash_mla_sparse_fwd_w8a8 import HAS_FP8_MLA, FlashmlaSparseBenchmark
 from .test_w8a8_block_matmul import (
-    VLLM_W8A8_BLOCK_FP8_AVAILABLE,
-    VLLM_W8A8_BLOCK_INT8_AVAILABLE,
     W8A8BlockMatmulBenchmark,
     rand_quantized_tensor,
     torch_w8a8_block_matmul,
-    vllm_w8a8_block_int8_matmul,
     vllm_w8a8_triton_block_scaled_mm,
 )
 
@@ -726,7 +724,13 @@ class ParallelBenchmarkMixin:
             pytest.fail(
                 f"--parallel is not supported on device type '{flaggems_vllm.device}'."
             )
-        env[visible_devices_env] = str(gpu_id)
+        # gpu_id is an ordinal within the parent's visible devices.
+        visible_devices = env.get(visible_devices_env)
+        env[visible_devices_env] = (
+            visible_devices.split(",")[gpu_id].strip()
+            if visible_devices is not None
+            else str(gpu_id)
+        )
         env[PARALLEL_WORKER_ENV] = "1"
         env[PARALLEL_RESULT_FILE_ENV] = tmp_result_path
 
@@ -862,6 +866,18 @@ class ParallelBenchmarkMixin:
             if os.environ.get(PARALLEL_RESULT_FILE_ENV):
                 with open(os.environ[PARALLEL_RESULT_FILE_ENV], "wb") as result_file:
                     pickle.dump(result, result_file)
+
+
+class ParallelFlashmlaSparseBenchmark(ParallelBenchmarkMixin, FlashmlaSparseBenchmark):
+    RECORD_PARALLEL_RESULTS = True
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not HAS_FP8_MLA, reason="Sparse FP8 MLA backend is unavailable")
+def test_perf_flash_mla_sparse_fwd_w8a8_parallel():
+    if not Config.parallel and not os.environ.get(PARALLEL_WORKER_ENV):
+        pytest.skip("Requires --parallel N")
+    ParallelFlashmlaSparseBenchmark().run()
 
 
 class ParallelBlasBenchmark(ParallelBenchmarkMixin, BlasBenchmark):
@@ -1278,20 +1294,19 @@ def test_perf_w8a8_block_matmul():
     if flaggems_vllm.vendor_name == "mthreads":
         import torchada  # noqa: F401
 
-    if flaggems_vllm.vendor_name == "ascend":
-        torch_op = torch_w8a8_block_matmul
-        dtypes = [torch.int8]
-    elif flaggems_vllm.vendor_name in ("thead", "metax", "hygon"):
-        if not VLLM_W8A8_BLOCK_INT8_AVAILABLE:
-            pytest.skip("W8A8 block matmul benchmark requires the vLLM INT8 baseline")
-        torch_op = vllm_w8a8_block_int8_matmul
+    torch_op = (
+        torch_w8a8_block_matmul
+        if flaggems_vllm.vendor_name == "ascend"
+        else vllm_w8a8_triton_block_scaled_mm
+    )
+    if torch_op is None:
+        pytest.skip("W8A8 block matmul benchmark requires the vLLM Triton baseline")
+
+    if flaggems_vllm.vendor_name in ("thead", "metax", "hygon", "ascend"):
         dtypes = [torch.int8]
     else:
-        if not VLLM_W8A8_BLOCK_FP8_AVAILABLE:
-            pytest.skip("W8A8 block matmul benchmark requires the vLLM FP8 baseline")
         if not consts.FP8_DTYPES:
             pytest.skip("W8A8 block matmul benchmark requires FP8 support")
-        torch_op = vllm_w8a8_triton_block_scaled_mm
         dtypes = consts.FP8_DTYPES
 
     bench = ParallelW8A8BlockMatmulBenchmark(

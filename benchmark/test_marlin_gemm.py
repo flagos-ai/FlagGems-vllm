@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import os
+import sys
 
 # ruff: noqa: I001
 os.environ["FLAGTREE_AABS"] = "0"
@@ -31,11 +33,10 @@ from baseline.marlin_gemm import (  # noqa: E402
     quantize_uint4b8,
 )
 from benchmark.base import Benchmark  # noqa: E402
-from flaggems_vllm.ops.marlin_gemm import (  # noqa: E402
-    UINT4B8_ID,
-    _marlin_gemm,
-    marlin_gemm,
-)
+from flaggems_vllm.ops.marlin_gemm import UINT4B8_ID  # noqa: E402
+
+marlin_gemm = flaggems_vllm.marlin_gemm
+_marlin_gemm = sys.modules[marlin_gemm.__module__]._marlin_gemm
 
 NATIVE_INT4_SHAPES = [
     (1, 512, 512),
@@ -44,41 +45,74 @@ NATIVE_INT4_SHAPES = [
     (128, 2048, 2048),
 ]
 
+IS_NVIDIA = flaggems_vllm.vendor_name == "nvidia"
+
 try:
-    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-        marlin_make_workspace_new,
-    )
     from vllm.scalar_type import scalar_types
+except ImportError:
+    scalar_types = None
 
-    _vllm_marlin_gemm = native()
+_vllm_marlin_gemm = None
+_marlin_make_workspace_new = None
+HAS_BASELINE_OP = False
 
-    def baseline_op(a, _, native_weights, b_scales, workspace, size_m, size_n, size_k):
-        return _vllm_marlin_gemm(
-            a=a,
-            c=None,
-            b_q_weight=native_weights,
-            b_bias=None,
-            b_scales=b_scales,
-            a_scales=None,
-            global_scale=None,
-            b_zeros=None,
-            workspace=workspace,
-            b_q_type=scalar_types.uint4b8,
-            size_m=size_m,
-            size_n=size_n,
-            size_k=size_k,
+# Only import vLLM's CUDA Marlin op as baseline_op on NVIDIA platforms.
+# Non-NVIDIA backends without a vendor-native Marlin op leave baseline_op=None
+# so the benchmark framework falls back to the H800 scaled baseline.
+if IS_NVIDIA:
+    try:
+        from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+            marlin_make_workspace_new as _marlin_make_workspace_new,
         )
 
-    def make_workspace(device):
-        return marlin_make_workspace_new(torch.device(device), 4)
+        _vllm_marlin_gemm = native()
+        HAS_BASELINE_OP = (
+            _vllm_marlin_gemm is not None
+            and scalar_types is not None
+            and hasattr(torch.ops._C, "marlin_gemm")
+            and hasattr(torch.ops._C, "gptq_marlin_repack")
+        )
+    except ImportError:
+        _vllm_marlin_gemm = None
+        _marlin_make_workspace_new = None
+        HAS_BASELINE_OP = False
 
-    HAS_BASELINE_OP = (
-        _vllm_marlin_gemm is not None
-        and hasattr(torch.ops._C, "marlin_gemm")
-        and hasattr(torch.ops._C, "gptq_marlin_repack")
+
+def _vllm_baseline_op(
+    a, _, native_weights, b_scales, workspace, size_m, size_n, size_k
+):
+    return _vllm_marlin_gemm(
+        a=a,
+        c=None,
+        b_q_weight=native_weights,
+        b_bias=None,
+        b_scales=b_scales,
+        a_scales=None,
+        global_scale=None,
+        b_zeros=None,
+        workspace=workspace,
+        b_q_type=scalar_types.uint4b8,
+        size_m=size_m,
+        size_n=size_n,
+        size_k=size_k,
     )
-except ImportError:
-    HAS_BASELINE_OP = False
+
+
+baseline_op = _vllm_baseline_op if HAS_BASELINE_OP else None
+
+
+def make_workspace(device):
+    if _marlin_make_workspace_new is not None:
+        return _marlin_make_workspace_new(torch.device(device), 4)
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    return torch.zeros(sms * 4, dtype=torch.int32, device=device)
+
+
+def _marlin_quantize_compat(helpers, w, quant_type, group_size):
+    params = inspect.signature(helpers.marlin_quantize).parameters
+    if "act_order" in params:
+        return helpers.marlin_quantize(w, quant_type, group_size, False)
+    return helpers.marlin_quantize(w, quant_type, group_size)
 
 
 class MarlinGemmBenchmark(Benchmark):
@@ -91,20 +125,25 @@ class MarlinGemmBenchmark(Benchmark):
             q, scales = quantize_uint4b8(n, k, dtype, device)
             # Repack the same logical weights for the two nibble orders.
             weights = pack_flaggems_weights(q)
-            native_weights = pack_vllm_weights(q)
+            native_weights = pack_vllm_weights(q) if HAS_BASELINE_OP else None
             a = torch.randn((m, k), dtype=dtype, device=device)
             workspace = make_workspace(device)
             yield a, weights, native_weights, scales, workspace, m, n, k
 
     def record_shapes(self, a, weights, _native_weights, scales, workspace, m, n, k):
-        return super().record_shapes(a, weights, scales, workspace, m, n, k)
+        return {
+            "baseline_key": [m, n, k],
+            "a": list(a.shape),
+            "b_q_weight": list(weights.shape),
+            "b_scales": list(scales.shape),
+        }
 
 
 class NativeMarlinInt4Benchmark(Benchmark):
     def __init__(self, scheme, helpers):
         super().__init__(
-            op_name=f"marlin_gemm_{scheme}_int4",
-            torch_op=_vllm_marlin_gemm,
+            op_name="marlin_gemm",
+            torch_op=_vllm_marlin_gemm if HAS_BASELINE_OP else None,
             dtypes=DTYPES,
         )
         self.scheme = scheme
@@ -120,8 +159,8 @@ class NativeMarlinInt4Benchmark(Benchmark):
             w = torch.randn((k, n), dtype=dtype, device=device)
             if self.scheme == "gptq":
                 quant_type = scalar_types.uint4b8
-                _, weights, scales, *_ = self.helpers.marlin_quantize(
-                    w, quant_type, GROUP_SIZE
+                _, weights, scales, *_ = _marlin_quantize_compat(
+                    self.helpers, w, quant_type, GROUP_SIZE
                 )
                 zeros = None
             else:
@@ -153,14 +192,19 @@ class NativeMarlinInt4Benchmark(Benchmark):
     def record_shapes(
         self, a, b_q_weight, b_scales, b_zeros, workspace, size_m, size_n, size_k, **_
     ):
-        return super().record_shapes(
-            a, b_q_weight, b_scales, b_zeros, workspace, size_m, size_n, size_k
-        )
+        details = {
+            "baseline_key": [size_m, size_n, size_k],
+            "scheme": self.scheme,
+            "a": list(a.shape),
+            "b_q_weight": list(b_q_weight.shape),
+            "b_scales": list(b_scales.shape),
+        }
+        if b_zeros is not None:
+            details["b_zeros"] = list(b_zeros.shape)
+        return details
 
 
-@pytest.mark.skipif(
-    not HAS_BASELINE_OP, reason="Missing vLLM marlin_gemm on current platform"
-)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.marlin_gemm
 @pytest.mark.parametrize("scheme", ["legacy", "gptq", "awq"])
 def test_marlin_gemm(scheme):
@@ -168,6 +212,8 @@ def test_marlin_gemm(scheme):
         helpers = pytest.importorskip(
             "vllm.model_executor.layers.quantization.utils.marlin_utils_test"
         )
+        if scalar_types is None:
+            pytest.skip("Missing vLLM scalar_types on current platform")
         bench = NativeMarlinInt4Benchmark(scheme, helpers)
         bench.set_gems(marlin_gemm)
         bench.run()
@@ -194,7 +240,7 @@ def test_marlin_gemm(scheme):
 
     bench = MarlinGemmBenchmark(
         op_name="marlin_gemm",
-        torch_op=baseline_op,
+        torch_op=baseline_op if HAS_BASELINE_OP else None,
         dtypes=DTYPES,
     )
     bench.set_gems(gems_op)

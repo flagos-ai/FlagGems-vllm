@@ -51,3 +51,8 @@ __all__ = [
     "scaled_int8_quant",
     "topk_softplus_sqrt",
 ]
+
+# Former `fused` package exports, now living directly under the vendor package.
+from flaggems_vllm.runtime.backend._iluvatar.ops.moe_sum import moe_sum  # noqa: E402
+
+__all__ += ["moe_sum"]

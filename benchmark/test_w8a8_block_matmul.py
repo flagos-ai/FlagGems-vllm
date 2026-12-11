@@ -23,25 +23,11 @@ from baseline.w8a8_block_matmul import torch_w8a8_block_matmul
 from . import base, consts
 
 try:
-    from vllm.model_executor.layers.quantization.utils.int8_utils import (
-        w8a8_block_int8_matmul as vllm_w8a8_block_int8_matmul,
-    )
-
-    VLLM_W8A8_BLOCK_INT8_AVAILABLE = True
-except Exception:
-    vllm_w8a8_block_int8_matmul = None
-    VLLM_W8A8_BLOCK_INT8_AVAILABLE = False
-
-
-try:
     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
         w8a8_triton_block_scaled_mm as vllm_w8a8_triton_block_scaled_mm,
     )
-
-    VLLM_W8A8_BLOCK_FP8_AVAILABLE = True
 except Exception:
     vllm_w8a8_triton_block_scaled_mm = None
-    VLLM_W8A8_BLOCK_FP8_AVAILABLE = False
 
 
 W8A8_BLOCK_MNK_SHAPES = [
@@ -155,20 +141,19 @@ def test_perf_w8a8_block_matmul():
     if flaggems_vllm.vendor_name == "mthreads":
         import torchada  # noqa: F401
 
-    if flaggems_vllm.vendor_name == "ascend":
-        torch_op = torch_w8a8_block_matmul
-        dtypes = [torch.int8]
-    elif flaggems_vllm.vendor_name in ("thead", "metax", "hygon"):
-        if not VLLM_W8A8_BLOCK_INT8_AVAILABLE:
-            pytest.skip("W8A8 block matmul benchmark requires the vLLM INT8 baseline")
-        torch_op = vllm_w8a8_block_int8_matmul
+    torch_op = (
+        torch_w8a8_block_matmul
+        if flaggems_vllm.vendor_name == "ascend"
+        else vllm_w8a8_triton_block_scaled_mm
+    )
+    if torch_op is None:
+        pytest.skip("W8A8 block matmul benchmark requires the vLLM Triton baseline")
+
+    if flaggems_vllm.vendor_name in ("thead", "metax", "hygon", "ascend"):
         dtypes = [torch.int8]
     else:
-        if not VLLM_W8A8_BLOCK_FP8_AVAILABLE:
-            pytest.skip("W8A8 block matmul benchmark requires the vLLM FP8 baseline")
         if not consts.FP8_DTYPES:
             pytest.skip("W8A8 block matmul benchmark requires FP8 support")
-        torch_op = vllm_w8a8_triton_block_scaled_mm
         dtypes = consts.FP8_DTYPES
 
     bench = W8A8BlockMatmulBenchmark(

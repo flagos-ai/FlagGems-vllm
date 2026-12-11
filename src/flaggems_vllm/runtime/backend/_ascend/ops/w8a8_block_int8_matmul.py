@@ -20,229 +20,69 @@ weight block scales in FP32 before converting the result to the requested
 output dtype.
 """
 
+from functools import lru_cache
+
 import torch
 import triton
-import triton.experimental.tle as tle
 import triton.language as tl
-from triton.experimental.tle.language.dsa.ascend import (
-    PIPE,
-    sub_vec_id,
-    sync_block_set,
-    sync_block_wait,
-)
+from triton.backends.ascend.testing import do_bench_npu
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.w8a8_block_matmul import (
+    _MAX_SPLITS,
+    _splitk_post_hook,
+    _w8a8_block_int8_gemv_kernel,
+    _w8a8_block_int8_kernel_core,
+    _w8a8_block_int8_reduce_splitk,
+)
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
 
+try:
+    import triton.experimental.tle as tle_api
+    from triton.experimental.tle.language.dsa.ascend import (
+        PIPE,
+        sub_vec_id,
+        sync_block_set,
+        sync_block_wait,
+    )
+except (ImportError, RuntimeError):
+    tle_api = None
 
-@triton.jit
-def _w8a8_block_int8_kernel_core(
-    A,
-    B,
-    C,
-    As,
-    Bs,
-    M,
-    N,
-    K,
-    stride_am,
-    stride_ak,
-    stride_bk,
-    stride_bn,
-    stride_cm,
-    stride_cn,
-    stride_asm,
-    stride_ask,
-    stride_bsn,
-    stride_bsk,
-    GROUP_N: tl.constexpr,
-    GROUP_K: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr,
-    SWAP: tl.constexpr,
-    SPLITS: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    num_pid_m = tl.cdiv(M, BLOCK_M)
-    num_pid_n = tl.cdiv(N, BLOCK_N)
-    group_width = GROUP_M * num_pid_n
-    group_id = pid // group_width
-    first_pid_m = group_id * GROUP_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-    pid_m = first_pid_m + pid % group_size_m
-    pid_n = (pid % group_width) // group_size_m
-
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
-    mask_m = offs_m < M
-    mask_n = offs_n < N
-
-    a_ptrs = A + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
-    b_ptrs = B + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
-    a_scale_ptrs = As + offs_m * stride_asm
-    b_scale_ptrs = Bs + (offs_n // GROUP_N) * stride_bsn
-    scalar_b_scale = BLOCK_N <= GROUP_N and GROUP_N % BLOCK_N == 0
-
-    split = tl.program_id(1)
-    a_ptrs += split * BLOCK_K * stride_ak
-    b_ptrs += split * BLOCK_K * stride_bk
-    if SWAP:
-        acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
-    else:
-        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k_tile in range(split, tl.cdiv(K, BLOCK_K), SPLITS):
-        k_remaining = K - k_tile * BLOCK_K
-        if SWAP:
-            # The swap path maps the wide N dimension to the first dot
-            # operand.  Load directly in [BN, BK] x [BK, BM] order so Ascend 910B
-            # can test the transposed task layout without a separate output transpose.
-            a = tl.load(
-                A
-                + (k_tile * BLOCK_K + offs_k[:, None]) * stride_ak
-                + offs_m[None, :] * stride_am,
-                mask=(offs_k[:, None] < k_remaining) & mask_m[None, :],
-                other=0,
-            )
-            b = tl.load(
-                B
-                + offs_n[:, None] * stride_bn
-                + (k_tile * BLOCK_K + offs_k[None, :]) * stride_bk,
-                mask=mask_n[:, None] & (offs_k[None, :] < k_remaining),
-                other=0,
-            )
-        else:
-            a = tl.load(
-                a_ptrs,
-                mask=mask_m[:, None] & (offs_k[None, :] < k_remaining),
-                other=0,
-            )
-            b = tl.load(
-                b_ptrs,
-                mask=mask_n[None, :] & (offs_k[:, None] < k_remaining),
-                other=0,
-            )
-        a_scale = tl.load(
-            a_scale_ptrs + (k_tile * BLOCK_K // GROUP_K) * stride_ask,
-            mask=mask_m,
-            other=0.0,
-        )
-        if SWAP:
-            partial = tl.dot(b, a, out_dtype=tl.int32)
-            if scalar_b_scale:
-                b_scale_scalar = tl.load(
-                    Bs
-                    + (pid_n * BLOCK_N // GROUP_N) * stride_bsn
-                    + (k_tile * BLOCK_K // GROUP_K) * stride_bsk
-                )
-                acc += partial.to(tl.float32) * (b_scale_scalar * a_scale[None, :])
-            else:
-                b_scale = tl.load(
-                    b_scale_ptrs + (k_tile * BLOCK_K // GROUP_K) * stride_bsk,
-                    mask=mask_n,
-                    other=0.0,
-                )
-                acc += partial.to(tl.float32) * (b_scale[:, None] * a_scale[None, :])
-        else:
-            partial = tl.dot(a, b, out_dtype=tl.int32)
-            if scalar_b_scale:
-                b_scale_scalar = tl.load(
-                    Bs
-                    + (pid_n * BLOCK_N // GROUP_N) * stride_bsn
-                    + (k_tile * BLOCK_K // GROUP_K) * stride_bsk
-                )
-                acc += partial.to(tl.float32) * (a_scale[:, None] * b_scale_scalar)
-            else:
-                b_scale = tl.load(
-                    b_scale_ptrs + (k_tile * BLOCK_K // GROUP_K) * stride_bsk,
-                    mask=mask_n,
-                    other=0.0,
-                )
-                acc += partial.to(tl.float32) * (a_scale[:, None] * b_scale[None, :])
-        a_ptrs += SPLITS * BLOCK_K * stride_ak
-        b_ptrs += SPLITS * BLOCK_K * stride_bk
-
-    C += split * M * N
-    if SWAP:
-        # ``acc`` is [BLOCK_N, BLOCK_M] on the swap path.  Store it with
-        # transposed pointer arithmetic so Ascend 910B does not need a separate
-        # layout conversion before the store.
-        c_ptrs = C + offs_n[:, None] * stride_cn + offs_m[None, :] * stride_cm
-        mask_c = mask_n[:, None] & mask_m[None, :]
-    else:
-        c_ptrs = C + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
-        mask_c = mask_m[:, None] & mask_n[None, :]
-    if C.dtype.element_ty == tl.float16:
-        result = acc.to(tl.float16)
-    elif C.dtype.element_ty == tl.bfloat16:
-        result = acc.to(tl.bfloat16)
-    else:
-        result = acc
-    tl.store(c_ptrs, result, mask=mask_c)
+_TLE_WORKSPACE_LIMIT = 256 * 1024 * 1024
+_GROUP_WORKSPACE_LIMIT = 128 * 1024 * 1024
 
 
-@triton.jit
-def _w8a8_block_int8_gemv_kernel(
-    A,
-    B,
-    C,
-    As,
-    Bs,
-    N,
-    K,
-    stride_ak,
-    stride_bk,
-    stride_bn,
-    stride_ask,
-    stride_bsn,
-    stride_bsk,
-    GROUP_N: tl.constexpr,
-    GROUP_K: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    pid_n = tl.program_id(0)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask_n = offs_n < N
-    offs_k = tl.arange(0, BLOCK_K)
-    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    for k_tile in range(0, tl.cdiv(K, BLOCK_K)):
-        remaining = K - k_tile * BLOCK_K
-        a = tl.load(
-            A + k_tile * BLOCK_K * stride_ak + offs_k * stride_ak,
-            mask=offs_k < remaining,
-            other=0,
-        )
-        b = tl.load(
-            B
-            + (k_tile * BLOCK_K + offs_k[:, None]) * stride_bk
-            + offs_n[None, :] * stride_bn,
-            mask=(offs_k[:, None] < remaining) & mask_n[None, :],
-            other=0,
-        )
-        rows = tl.arange(0, 16)
-        a_matrix = tl.broadcast_to(a[None, :], (16, BLOCK_K))
-        partial = tl.dot(a_matrix, b, out_dtype=tl.int32)
-        partial = tl.sum(tl.where(rows[:, None] == 0, partial, 0), axis=0)
-        a_scale = tl.load(As + k_tile * BLOCK_K // GROUP_K * stride_ask)
-        b_scale = tl.load(
-            Bs
-            + (offs_n // GROUP_N) * stride_bsn
-            + k_tile * BLOCK_K // GROUP_K * stride_bsk,
-            mask=mask_n,
-            other=0.0,
-        )
-        acc += partial.to(tl.float32) * a_scale * b_scale
-    if C.dtype.element_ty == tl.float16:
-        result = acc.to(tl.float16)
-    elif C.dtype.element_ty == tl.bfloat16:
-        result = acc.to(tl.bfloat16)
-    else:
-        result = acc
-    tl.store(C + offs_n, result, mask=mask_n)
+_DSA_OPS = ("alloc", "copy", "subview", "to_buffer", "to_tensor")
+_DSA_FEATURES = tuple(f"dsa.{op}" for op in _DSA_OPS)
+
+
+@lru_cache(maxsize=1)
+def _has_ascend_dsa():
+    dsa = getattr(tle_api, "dsa", None)
+    ascend = getattr(dsa, "ascend", None)
+    if not all(callable(getattr(dsa, op, None)) for op in _DSA_OPS):
+        return False
+    if not callable(getattr(tle_api, "scope", None)):
+        return False
+    if not hasattr(ascend, "L1") or not hasattr(ascend, "UB"):
+        return False
+
+    # Core scopes and Ascend sync intrinsics are outside the DSA registry.
+    is_tle_supported = getattr(tle_api, "is_tle_supported", None)
+    if callable(is_tle_supported):
+        return bool(is_tle_supported(_DSA_FEATURES))
+
+    # Older FlagTree builds lack the registry. Check their native DSA lowering
+    # as well as the Python surface before enabling the fast paths.
+    try:
+        from triton._C.libtriton import tle as tle_ir
+        from triton._flagtree_backend import FLAGTREE_BACKEND
+    except (ImportError, RuntimeError):
+        return False
+    return FLAGTREE_BACKEND == "ascend" and callable(
+        getattr(getattr(tle_ir, "dsa_ir", None), "load_tile_dialects", None)
+    )
 
 
 def _prune_matmul_configs(configs, named_args, **kwargs):
@@ -292,6 +132,7 @@ def _w8a8_block_int8_kernel_general(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
     SPLITS: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ):
     _w8a8_block_int8_kernel_core(
         A,
@@ -320,6 +161,7 @@ def _w8a8_block_int8_kernel_general(
         GROUP_M=GROUP_M,
         SWAP=False,
         SPLITS=SPLITS,
+        WIDE_OFFSETS=WIDE_OFFSETS,
     )
 
 
@@ -362,6 +204,7 @@ def _w8a8_block_int8_kernel_swap(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
     SPLITS: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ):
     _w8a8_block_int8_kernel_core(
         A,
@@ -390,6 +233,7 @@ def _w8a8_block_int8_kernel_swap(
         GROUP_M=GROUP_M,
         SWAP=True,
         SPLITS=SPLITS,
+        WIDE_OFFSETS=WIDE_OFFSETS,
     )
 
 
@@ -399,14 +243,19 @@ def _prune_gemv_configs(configs, named_args, **kwargs):
     return [config for config in configs if config.kwargs["BLOCK_K"] == group_k]
 
 
+def _bench_gemv(kernel_call, quantiles=None):
+    # The host-based timer can misrank these short kernels.
+    elapsed = float(do_bench_npu(kernel_call, warmup=5, active=30))
+    return [elapsed, elapsed, elapsed]
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("w8a8_block_int8_gemv_ascend"),
     key=["N", "K"],
     strategy="default",
-    warmup=1,
-    rep=5,
-    use_cuda_graph=False,
+    do_bench=_bench_gemv,
+    cache_version=1,
     flagtune_op_name="w8a8_block_int8_matmul",
     flagtune_expand_op_name="w8a8_block_int8_gemv",
     prune_configs_by={"early_config_prune": _prune_gemv_configs},
@@ -430,6 +279,7 @@ def _w8a8_block_int8_gemv_kernel_tuned(
     GROUP_K: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ):
     _w8a8_block_int8_gemv_kernel(
         A,
@@ -449,37 +299,9 @@ def _w8a8_block_int8_gemv_kernel_tuned(
         GROUP_K=GROUP_K,
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
+        WIDE_OFFSETS=WIDE_OFFSETS,
+        MIN_DOT_M=16,
     )
-
-
-# The last workspace element records the active split count.  The reduction
-# consumes only initialized slices, even when LibTuner selects fewer splits.
-_MAX_SPLITS = tl.constexpr(16)
-
-
-@triton.jit
-def _w8a8_block_int8_reduce_splitk(
-    P, C, M: tl.constexpr, N: tl.constexpr, BLOCK: tl.constexpr
-):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    split = tl.arange(0, _MAX_SPLITS)
-    active_splits = tl.load(P + tl.cast(M, tl.int64) * N * _MAX_SPLITS).to(tl.int32)
-    partial = tl.load(
-        P + split[:, None].to(tl.int64) * M * N + offsets[None, :],
-        (split[:, None] < active_splits) & (offsets[None, :] < M * N),
-        other=0.0,
-    )
-    tl.store(C + offsets, tl.sum(partial, axis=0), offsets < M * N)
-
-
-def _splitk_post_hook(args, exception):
-    # Include reduction in candidate timings rather than tuning partial GEMM
-    # alone.  LibEntry launches the selected partial kernel on cache hits;
-    # the public wrapper launches the same reduction after it.
-    if exception is None:
-        _w8a8_block_int8_reduce_splitk[(triton.cdiv(args["M"] * args["N"], 256),)](
-            args["P"], args["C"], args["M"], args["N"], 256, num_warps=4
-        )
 
 
 def _prune_splitk_configs(configs, named_args, **kwargs):
@@ -518,6 +340,7 @@ def _w8a8_block_int8_kernel_splitk(
     BLOCK_N: tl.constexpr,
     GROUP_M: tl.constexpr,
     SPLITS: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
     SWAP: tl.constexpr,
 ):
     groups = tl.cdiv(K, GROUP_K)
@@ -548,6 +371,7 @@ def _w8a8_block_int8_kernel_splitk(
         GROUP_M=GROUP_M,
         SWAP=SWAP,
         SPLITS=SPLITS,
+        WIDE_OFFSETS=WIDE_OFFSETS,
     )
     if tl.program_id(0) == 0 and tl.program_id(1) == 0:
         tl.store(P + tl.cast(M, tl.int64) * N * _MAX_SPLITS, SPLITS)
@@ -564,7 +388,18 @@ def _splitk_matmul(A, B, As, Bs, M, N, K, group_n, group_k, output_dtype):
     )
     with torch_device_fn.device(A.device):
         _w8a8_block_int8_kernel_splitk[grid](
-            A, B, P, C, As, Bs, M, N, K, GROUP_N=group_n, GROUP_K=group_k
+            A,
+            B,
+            P,
+            C,
+            As,
+            Bs,
+            M,
+            N,
+            K,
+            GROUP_N=group_n,
+            GROUP_K=group_k,
+            WIDE_OFFSETS=max(M * K, N * K, M * N * _MAX_SPLITS.value) > 2**31,
         )
         _w8a8_block_int8_reduce_splitk[(triton.cdiv(M * N, 256),)](
             P, C, M, N, 256, num_warps=4
@@ -592,6 +427,27 @@ def _pad_int8_rows(
 
 
 @triton.jit
+def _l1_group_dot(ap, bp, ab, bb, rows, BN: tl.constexpr, GK: tl.constexpr):
+    tle_api.dsa.copy(ap, ab, [rows, GK])
+    tle_api.dsa.copy(bp, bb, [BN, GK])
+    a = tle_api.dsa.to_tensor(ab, writable=False)
+    b = tle_api.dsa.to_tensor(bb, writable=False)
+    return tl.dot(a, tl.trans(b), out_dtype=tl.int32)
+
+
+@triton.jit
+def _scale_group(partial, scale_a, scale_b):
+    return partial.to(tl.float32) * scale_a * scale_b
+
+
+@triton.jit
+def _add_to_ub(accum, r0, value, VR: tl.constexpr, BN: tl.constexpr):
+    view = tle_api.dsa.subview(accum, [r0, 0], [VR, BN], [1, 1])
+    previous = tle_api.dsa.to_tensor(view, writable=False)
+    tle_api.dsa.to_buffer(previous + value, bind_buffer=view)
+
+
+@triton.jit
 def _w8a8_block_int8_group_dots(
     A,
     B,
@@ -603,24 +459,20 @@ def _w8a8_block_int8_group_dots(
     BN: tl.constexpr,
     GK: tl.constexpr,
 ):
-    with tle.scope(core_mode="cube"):
+    with tle_api.scope(core_mode="cube"):
         task = tl.program_id(0)
         g = tl.program_id(1)
         pm = task // (NP // BN)
         pn = task % (NP // BN)
-        ab = tle.dsa.alloc([BM, GK], tl.int8, tle.dsa.ascend.L1)
-        bb = tle.dsa.alloc([BN, GK], tl.int8, tle.dsa.ascend.L1)
+        ab = tle_api.dsa.alloc([BM, GK], tl.int8, tle_api.dsa.ascend.L1)
+        bb = tle_api.dsa.alloc([BN, GK], tl.int8, tle_api.dsa.ascend.L1)
         ap = tl.make_block_ptr(
             A + pm * BM * KP + g * GK, (BM, GK), (KP, 1), (0, 0), (BM, GK), (1, 0)
         )
         bp = tl.make_block_ptr(
             B + pn * BN * KP + g * GK, (BN, GK), (KP, 1), (0, 0), (BN, GK), (1, 0)
         )
-        tle.dsa.copy(ap, ab, [BM, GK])
-        tle.dsa.copy(bp, bb, [BN, GK])
-        a = tle.dsa.to_tensor(ab, writable=False)
-        b = tle.dsa.to_tensor(bb, writable=False)
-        dot = tl.dot(a, tl.trans(b), out_dtype=tl.int32)
+        dot = _l1_group_dot(ap, bp, ab, bb, BM, BN, GK)
         tl.store(
             P
             + (task * (KP // GK) + g) * BM * BN
@@ -682,14 +534,14 @@ def _w8a8_block_int8_group_reduce_rows(
         + c[None, None, :],
         g[:, None, None] < G,
         0,
-    ).to(tl.float32)
+    )
     sa = tl.load(
         As + (pm * BM + r[None, :]) * G + g[:, None],
         (g[:, None] < G) & ((pm * BM + r[None, :]) < M),
         0,
     )
     sb = tl.load(Bs + (pn * BN // GN) * G + g, (g < G) & (pn * BN < N), 0)
-    res = tl.sum(v * sa[:, :, None] * sb[:, None, None], 0)
+    res = tl.sum(_scale_group(v, sa[:, :, None], sb[:, None, None]), 0)
     tl.store(
         C + (pm * BM + r[:, None]) * N + pn * BN + c[None, :],
         res.to(C.dtype.element_ty),
@@ -750,18 +602,20 @@ def _w8a8_block_int8_stream(
     PRELOAD: tl.constexpr = True,
 ):
     worker = tl.program_id(0)
-    ab = tle.dsa.alloc([BM, 128], tl.int8, tle.dsa.ascend.L1)
-    bb = tle.dsa.alloc([BN, 128], tl.int8, tle.dsa.ascend.L1)
-    accum = tle.dsa.alloc([BM // 2, BN], tl.float32, tle.dsa.ascend.UB)
+    ab = tle_api.dsa.alloc([BM, 128], tl.int8, tle_api.dsa.ascend.L1)
+    bb = tle_api.dsa.alloc([BN, 128], tl.int8, tle_api.dsa.ascend.L1)
+    accum = tle_api.dsa.alloc([BM // 2, BN], tl.float32, tle_api.dsa.ascend.UB)
     if PRELOAD:
-        asbuf = tle.dsa.alloc([RG, BM // 2], tl.float32, tle.dsa.ascend.UB)
-        bsbuf = tle.dsa.alloc([RG], tl.float32, tle.dsa.ascend.UB)
+        asbuf = tle_api.dsa.alloc([RG, BM // 2], tl.float32, tle_api.dsa.ascend.UB)
+        bsbuf = tle_api.dsa.alloc([RG], tl.float32, tle_api.dsa.ascend.UB)
     scratch = P + worker * BM * BN
     for task in range(worker, (M // BM) * (N // BN), WORKERS):
         pm = task // (N // BN)
         pn = task % (N // BN)
-        with tle.scope(core_mode="vector"):
-            tle.dsa.to_buffer(tl.full((BM // 2, BN), 0, tl.float32), bind_buffer=accum)
+        with tle_api.scope(core_mode="vector"):
+            tle_api.dsa.to_buffer(
+                tl.full((BM // 2, BN), 0, tl.float32), bind_buffer=accum
+            )
             if PRELOAD:
                 sub = sub_vec_id().to(tl.int32)
                 rr = pm * BM + sub * (BM // 2) + tl.arange(0, BM // 2)
@@ -783,10 +637,10 @@ def _w8a8_block_int8_stream(
                     (gg < K // 128) & (pn * BN < NR),
                     0,
                 )
-                tle.dsa.to_buffer(tl.trans(av), bind_buffer=asbuf)
-                tle.dsa.to_buffer(bv, bind_buffer=bsbuf)
+                tle_api.dsa.to_buffer(tl.trans(av), bind_buffer=asbuf)
+                tle_api.dsa.to_buffer(bv, bind_buffer=bsbuf)
         for g in range(K // 128):
-            with tle.scope(core_mode="cube"):
+            with tle_api.scope(core_mode="cube"):
                 ap = tl.make_block_ptr(
                     A + pm * BM * K + g * 128,
                     (BM, 128),
@@ -803,11 +657,7 @@ def _w8a8_block_int8_stream(
                     (BN, 128),
                     (1, 0),
                 )
-                tle.dsa.copy(ap, ab, [BM, 128])
-                tle.dsa.copy(bp, bb, [BN, 128])
-                a = tle.dsa.to_tensor(ab, writable=False)
-                b = tle.dsa.to_tensor(bb, writable=False)
-                dot = tl.dot(a, tl.trans(b), out_dtype=tl.int32)
+                dot = _l1_group_dot(ap, bp, ab, bb, BM, BN, 128)
                 tl.store(
                     scratch
                     + tl.arange(0, BM)[:, None] * BN
@@ -815,12 +665,12 @@ def _w8a8_block_int8_stream(
                     dot,
                 )
                 sync_block_set("cube", "vector", 0, PIPE.PIPE_FIX, PIPE.PIPE_S)
-            with tle.scope(core_mode="vector"):
+            with tle_api.scope(core_mode="vector"):
                 sync_block_wait("cube", "vector", 0, PIPE.PIPE_FIX, PIPE.PIPE_S)
                 sub = sub_vec_id().to(tl.int32)
                 if PRELOAD:
-                    bview = tle.dsa.subview(bsbuf, [g], [1], [1])
-                    bs = tl.sum(tle.dsa.to_tensor(bview, writable=False), 0)
+                    bview = tle_api.dsa.subview(bsbuf, [g], [1], [1])
+                    bs = tl.sum(tle_api.dsa.to_tensor(bview, writable=False), 0)
                 else:
                     bs = tl.load(Bs + (pn * BN // 128) * (K // 128) + g)
                 for r0 in range(0, BM // 2, VR):
@@ -828,10 +678,12 @@ def _w8a8_block_int8_stream(
                     part = tl.load(
                         scratch + r[:, None] * BN + tl.arange(0, BN)[None, :],
                         volatile=True,
-                    ).to(tl.float32)
+                    )
                     if PRELOAD:
-                        aview = tle.dsa.subview(asbuf, [g, r0], [1, VR], [1, 1])
-                        sa = tl.reshape(tle.dsa.to_tensor(aview, writable=False), (VR,))
+                        aview = tle_api.dsa.subview(asbuf, [g, r0], [1, VR], [1, 1])
+                        sa = tl.reshape(
+                            tle_api.dsa.to_tensor(aview, writable=False), (VR,)
+                        )
                     else:
                         if M == MR or (not PRELOAD and pm * BM + BM <= MR):
                             sa = tl.load(As + (pm * BM + r) * (K // 128) + g)
@@ -839,20 +691,19 @@ def _w8a8_block_int8_stream(
                             sa = tl.load(
                                 As + (pm * BM + r) * (K // 128) + g, pm * BM + r < MR, 0
                             )
-                    accv = tle.dsa.subview(accum, [r0, 0], [VR, BN], [1, 1])
-                    old = tle.dsa.to_tensor(accv, writable=False)
-                    tle.dsa.to_buffer(old + part * sa[:, None] * bs, bind_buffer=accv)
+                    scaled = _scale_group(part, sa[:, None], bs)
+                    _add_to_ub(accum, r0, scaled, VR, BN)
                 sync_block_set("vector", "cube", 1, PIPE.PIPE_V, PIPE.PIPE_S)
             # Keep the acknowledgement in Cube scope so it survives pipelining.
             # The last group must also wait before reusing scratch for the next task.
-            with tle.scope(core_mode="cube"):
+            with tle_api.scope(core_mode="cube"):
                 sync_block_wait("vector", "cube", 1, PIPE.PIPE_V, PIPE.PIPE_S)
-        with tle.scope(core_mode="vector"):
+        with tle_api.scope(core_mode="vector"):
             sub = sub_vec_id().to(tl.int32)
             for r0 in range(0, BM // 2, VR):
                 r = sub * (BM // 2) + r0 + tl.arange(0, VR)
-                accv = tle.dsa.subview(accum, [r0, 0], [VR, BN], [1, 1])
-                v = tle.dsa.to_tensor(accv, writable=False)
+                accv = tle_api.dsa.subview(accum, [r0, 0], [VR, BN], [1, 1])
+                v = tle_api.dsa.to_tensor(accv, writable=False)
                 if (M == MR and N == NR) or (
                     not PRELOAD and pm * BM + BM <= MR and pn * BN + BN <= NR
                 ):
@@ -877,13 +728,8 @@ def _w8a8_block_int8_stream(
 
 def _prune_pipeline_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
-    group_chunk = 8 if args["K"] >= 1024 else 4
-    block_m = (
-        64
-        if args["SCALE_MAJOR"]
-        and args["MR"] < 1024
-        and (args["K"] < 4096 or args["MR"] <= 192)
-        else 128
+    _, _, group_chunk, _, block_m = _pipeline_geometry(
+        args["MR"], args["NR"], args["K"], args["SCALE_MAJOR"]
     )
     return [
         cfg
@@ -925,17 +771,14 @@ def _w8a8_block_int8_pipeline(
     DIRECT_B: tl.constexpr,
 ):
     worker = tl.program_id(0)
-    ab = tle.dsa.alloc([BM, 128], tl.int8, tle.dsa.ascend.L1)
-    bb = tle.dsa.alloc([BN, 128], tl.int8, tle.dsa.ascend.L1)
-    accum = tle.dsa.alloc([BM // 2, BN], tl.float32, tle.dsa.ascend.UB)
+    ab = tle_api.dsa.alloc([BM, 128], tl.int8, tle_api.dsa.ascend.L1)
+    bb = tle_api.dsa.alloc([BN, 128], tl.int8, tle_api.dsa.ascend.L1)
+    accum = tle_api.dsa.alloc([BM // 2, BN], tl.float32, tle_api.dsa.ascend.UB)
     scratch = P + worker * 2 * GG * BM * BN
     # Slot ownership is continuous across task boundaries. This overlaps
     # Cube production with Vector consumption even for a one-chunk task.
     chunks: tl.constexpr = tl.cdiv(K // 128, GG)
-    # Two free slots initially; producer/consumer explicitly own every event.
-    sync_block_set("vector", "cube", 2, PIPE.PIPE_V, PIPE.PIPE_FIX)
-    sync_block_set("vector", "cube", 3, PIPE.PIPE_V, PIPE.PIPE_FIX)
-    with tle.scope(core_mode="cube"):
+    with tle_api.scope(core_mode="cube"):
         for task in range(worker, (M // BM) * (N // BN), W):
             pm = task // (N // BN)
             pn = task % (N // BN)
@@ -982,14 +825,8 @@ def _w8a8_block_int8_pipeline(
                             (BN, 128),
                             (1, 0),
                         )
-                    if DIRECT_A:
-                        tle.dsa.copy(ap, ab, [tl.minimum(BM, MR - pm * BM), 128])
-                    else:
-                        tle.dsa.copy(ap, ab, [BM, 128])
-                    tle.dsa.copy(bp, bb, [BN, 128])
-                    a = tle.dsa.to_tensor(ab, writable=False)
-                    b = tle.dsa.to_tensor(bb, writable=False)
-                    dot = tl.dot(a, tl.trans(b), out_dtype=tl.int32)
+                    rows = tl.minimum(BM, MR - pm * BM) if DIRECT_A else BM
+                    dot = _l1_group_dot(ap, bp, ab, bb, rows, BN, 128)
                     tl.store(
                         scratch
                         + slot * GG * BM * BN
@@ -999,12 +836,19 @@ def _w8a8_block_int8_pipeline(
                         dot,
                     )
                 sync_block_set("cube", "vector", slot, PIPE.PIPE_FIX, PIPE.PIPE_MTE2)
+        # Consume both final credits, including a slot a worker never used.
+        sync_block_wait("vector", "cube", 2, PIPE.PIPE_V, PIPE.PIPE_FIX)
+        sync_block_wait("vector", "cube", 3, PIPE.PIPE_V, PIPE.PIPE_FIX)
     # The independently running Vector loop uses the same task/slot sequence.
-    with tle.scope(core_mode="vector"):
+    with tle_api.scope(core_mode="vector"):
+        sync_block_set("vector", "cube", 2, PIPE.PIPE_V, PIPE.PIPE_FIX)
+        sync_block_set("vector", "cube", 3, PIPE.PIPE_V, PIPE.PIPE_FIX)
         for task in range(worker, (M // BM) * (N // BN), W):
             pm = task // (N // BN)
             pn = task % (N // BN)
-            tle.dsa.to_buffer(tl.full((BM // 2, BN), 0, tl.float32), bind_buffer=accum)
+            tle_api.dsa.to_buffer(
+                tl.full((BM // 2, BN), 0, tl.float32), bind_buffer=accum
+            )
             for batch in range(chunks):
                 g0 = batch * GG
                 step = (task // W) * chunks + batch
@@ -1024,7 +868,7 @@ def _w8a8_block_int8_pipeline(
                         gg[:, None, None] < K // 128,
                         0,
                         volatile=True,
-                    ).to(tl.float32)
+                    )
                     if SCALE_MAJOR:
                         sa = tl.load(
                             As + gg[:, None] * M + pm * BM + r[None, :],
@@ -1032,7 +876,7 @@ def _w8a8_block_int8_pipeline(
                             0,
                         )
                         scale = sa * bs[:, None]
-                        v = tl.sum(part * scale[:, :, None], axis=0)
+                        v = tl.sum(part.to(tl.float32) * scale[:, :, None], axis=0)
                     else:
                         sa = tl.load(
                             As + (pm * BM + r[:, None]) * (K // 128) + gg[None, :],
@@ -1040,17 +884,18 @@ def _w8a8_block_int8_pipeline(
                             0,
                         )
                         v = tl.sum(
-                            part * tl.trans(sa)[:, :, None] * bs[:, None, None], axis=0
+                            _scale_group(
+                                part, tl.trans(sa)[:, :, None], bs[:, None, None]
+                            ),
+                            axis=0,
                         )
-                    accv = tle.dsa.subview(accum, [r0, 0], [VR, BN], [1, 1])
-                    prev = tle.dsa.to_tensor(accv, writable=False)
-                    tle.dsa.to_buffer(prev + v, bind_buffer=accv)
+                    _add_to_ub(accum, r0, v, VR, BN)
                 sync_block_set("vector", "cube", 2 + slot, PIPE.PIPE_V, PIPE.PIPE_FIX)
             sub = sub_vec_id().to(tl.int32)
             for r0 in range(0, BM // 2, VR):
                 r = sub * (BM // 2) + r0 + tl.arange(0, VR)
-                accv = tle.dsa.subview(accum, [r0, 0], [VR, BN], [1, 1])
-                v = tle.dsa.to_tensor(accv, writable=False)
+                accv = tle_api.dsa.subview(accum, [r0, 0], [VR, BN], [1, 1])
+                v = tle_api.dsa.to_tensor(accv, writable=False)
                 tl.store(
                     C
                     + (pm * BM + r[:, None]) * NR
@@ -1060,9 +905,6 @@ def _w8a8_block_int8_pipeline(
                     ((pm * BM + r[:, None]) < MR)
                     & ((pn * BN + tl.arange(0, BN)[None, :]) < NR),
                 )
-    # Drain final releases before a persistent worker exits.
-    sync_block_wait("vector", "cube", 2, PIPE.PIPE_V, PIPE.PIPE_FIX)
-    sync_block_wait("vector", "cube", 3, PIPE.PIPE_V, PIPE.PIPE_FIX)
 
 
 @triton.jit
@@ -1095,6 +937,34 @@ def _pack_w8a8_scales(X, Y, M: tl.constexpr, MP: tl.constexpr, G: tl.constexpr):
     tl.store(Y + group * MP + rows, values, rows < MP)
 
 
+def _pipeline_geometry(M, N, K, scale_major):
+    bm = 64 if scale_major and M < 1024 and (K < 4096 or M <= 192) else 128
+    mp = triton.cdiv(M, bm) * bm
+    groups = K // 128
+    chunk = 8 if groups >= 8 else 4
+    workers = min(20, (mp // bm) * (N // 128))
+    return mp, groups, chunk, workers, bm
+
+
+def _pipeline_layout(M, N, K, scale_major, direct_a=False, direct_b=False):
+    mp, groups, chunk, workers, bm = _pipeline_geometry(M, N, K, scale_major)
+    scratch = workers * 2 * chunk * bm * 128 * 4
+    scales = mp * groups * 4 if scale_major else 0
+    pack_a = mp * K
+    pack_b = N * K
+
+    def workspace():
+        return (
+            scratch + scales + (0 if direct_a else pack_a) + (0 if direct_b else pack_b)
+        )
+
+    if workspace() > _TLE_WORKSPACE_LIMIT:
+        direct_b = True
+    if workspace() > _TLE_WORKSPACE_LIMIT:
+        direct_a = True
+    return (direct_a, direct_b) if workspace() <= _TLE_WORKSPACE_LIMIT else None
+
+
 def _pipelined_matmul(
     A,
     B,
@@ -1108,11 +978,8 @@ def _pipelined_matmul(
     direct_a=False,
     direct_b=False,
 ):
-    bm = 64 if scale_major and M < 1024 and (K < 4096 or M <= 192) else 128
     bn = 128
-    mp = triton.cdiv(M, bm) * bm
-    groups = K // 128
-    chunk = 8 if groups >= 8 else 4
+    mp, groups, chunk, workers, bm = _pipeline_geometry(M, N, K, scale_major)
     ap = (
         A
         if direct_a
@@ -1124,7 +991,6 @@ def _pipelined_matmul(
         else torch.empty((groups, N, 128), device=A.device, dtype=torch.int8)
     )
     C = torch.empty(A.shape[:-1] + (N,), device=A.device, dtype=output_dtype)
-    workers = min(20, (mp // bm) * (N // bn))
     P = torch.empty(
         (workers * 2 * chunk * bm * bn,), device=A.device, dtype=torch.int32
     )
@@ -1187,6 +1053,24 @@ def _group_tile(M, N, K):
     if M == 64 and N >= 512 and K >= 1024:
         return 64, 128
     return 32, 64
+
+
+def _padded_operand_bytes(M, N, K, mp, np, kp):
+    a = mp * kp if M != mp or K != kp else 0
+    b = np * kp if N != np or K != kp else 0
+    return a + b
+
+
+def _group_workspace_bytes(M, N, K):
+    bm, bn = _group_tile(M, N, K)
+    mp, np, kp = (triton.cdiv(x, t) * t for x, t in ((M, bm), (N, bn), (K, 128)))
+    return 4 * mp * np * (kp // 128) + _padded_operand_bytes(M, N, K, mp, np, kp)
+
+
+def _stream_workspace_bytes(M, N, K):
+    bm = _stream_block_m(M, triton.cdiv(K, 128))
+    mp, np, kp = (triton.cdiv(x, t) * t for x, t in ((M, bm), (N, 128), (K, 128)))
+    return 4 * 20 * bm * 128 + _padded_operand_bytes(M, N, K, mp, np, kp)
 
 
 def _pad_group_inputs(A, B, M, N, K, mp, np, kp):
@@ -1348,85 +1232,88 @@ def w8a8_block_int8_matmul(
     # An empty K runs zero iterations and writes 0.
     if M == 0 or N == 0:
         return torch.empty(A.shape[:-1] + (N,), device=A.device, dtype=output_dtype)
-    # Group-major scales avoid a gather/transpose in every Vector row tile.
-    # Narrow-N long-K has little A reuse: read A directly and pack only B.
-    narrow_direct = N == 512 and M >= 1024 and K >= 4096
-    scale_pipeline = (
-        (M >= 33 and N >= 3072 and K >= 1024)
-        or (M >= 17 and N == 4608 and K >= 6144)
-        or (M >= 129 and N >= 1024 and K >= 1024)
-        or narrow_direct
-    )
-    packed_bytes = (triton.cdiv(M, 128) * 128 + N) * K
+    wide_offsets = max(M * K, N * K, M * N) > 2**31
     if (
         group_n == group_k == 128
-        and N % 128 == K % 128 == 0
-        and 4 <= groups <= 64
-        and packed_bytes <= 256 * 1024 * 1024
-        and scale_pipeline
-    ):
-        return _pipelined_matmul(
-            A,
-            B,
-            As,
-            Bs,
-            M,
-            N,
-            K,
-            output_dtype,
-            scale_major=True,
-            direct_a=narrow_direct,
-            direct_b=M <= 1152 and K >= 4096 and not narrow_direct,
-        )
-    # Aligned, repeatedly reused tiles amortize group-major packing. Small
-    # or short-K matrices retain their lower-launch-overhead paths below.
-    packed_bytes = (triton.cdiv(M, 128) * 128 + N) * K
-    if (
-        group_n == group_k == 128
-        and N >= 512
-        and N % 128 == K % 128 == 0
-        and 4 <= groups <= 64
-        and packed_bytes <= 256 * 1024 * 1024
-        and not (M == 64 and N <= 1536)
-        and (
-            (M >= 129 and groups >= 16)
-            or M >= 1024
-            or (M > 32 and N >= 1024 and groups >= 24)
-        )
-    ):
-        return _pipelined_matmul(A, B, As, Bs, M, N, K, output_dtype)
-    # Narrow N, long K otherwise misses both TLE paths. Small M benefits
-    # from group parallelism (at most 24 MiB of partials here); larger M
-    # amortizes the persistent path while keeping its scratch bounded.
-    if group_n == 128 and group_k == 128 and N == 128 and M > 128 and 4096 <= K <= 8192:
-        if M <= 768:
-            return _grouped_matmul(A, B, As, Bs, M, N, K, output_dtype)
-        return _stream_matmul(A, B, As, Bs, M, N, K, output_dtype)
-    # A persistent mixed Cube/Vector path bounds scratch independently of M
-    # and K groups. Short K avoids a separate partial-reduction launch; narrow
-    # long-K workloads keep the more parallel group path.
-    if (
-        group_n == 128
-        and group_k == 128
-        and M >= 32
-        and N >= 512
-        and 1 < groups <= 64
-        and (groups <= 2 or (M >= 65 and (M > 128 or N >= 1024)))
-    ):
-        return _stream_matmul(A, B, As, Bs, M, N, K, output_dtype)
-    # TLE group-parallel path is bounded to avoid a large INT32 workspace.
-    # Other scale groups / large workloads retain the existing tuned kernels.
-    bm, bn = _group_tile(M, N, K)
-    workspace_bytes = 4 * triton.cdiv(M, bm) * bm * triton.cdiv(N, bn) * bn * groups
-    if (
-        group_n == 128
-        and group_k == 128
-        and 1 <= M <= 128
-        and (M > 1 or (N >= 256 and K >= 1024))
         and 0 < groups <= 64
-        and workspace_bytes <= 128 * 1024 * 1024
+        and not wide_offsets
+        and _has_ascend_dsa()
     ):
-        return _grouped_matmul(A, B, As, Bs, M, N, K, output_dtype)
+        pipeline_eligible = N % 128 == K % 128 == 0 and groups >= 4
+        # Group-major scales avoid transposing each Vector tile. Keep the
+        # existing direct-load choices before considering the workspace cap.
+        narrow_direct = N == 512 and M >= 1024 and K >= 4096
+        scale_pipeline = (
+            (M >= 33 and N >= 3072 and K >= 1024)
+            or (M >= 17 and N == 4608 and K >= 6144)
+            or (M >= 129 and N >= 1024 and K >= 1024)
+            or narrow_direct
+        )
+        if pipeline_eligible and scale_pipeline:
+            layout = _pipeline_layout(
+                M,
+                N,
+                K,
+                True,
+                direct_a=narrow_direct,
+                direct_b=M <= 1152 and K >= 4096 and not narrow_direct,
+            )
+            if layout is not None:
+                return _pipelined_matmul(
+                    A,
+                    B,
+                    As,
+                    Bs,
+                    M,
+                    N,
+                    K,
+                    output_dtype,
+                    scale_major=True,
+                    direct_a=layout[0],
+                    direct_b=layout[1],
+                )
+        if (
+            pipeline_eligible
+            and N >= 512
+            and not (M == 64 and N <= 1536)
+            and (
+                (M >= 129 and groups >= 16)
+                or M >= 1024
+                or (M > 32 and N >= 1024 and groups >= 24)
+            )
+        ):
+            layout = _pipeline_layout(M, N, K, False)
+            if layout is not None:
+                return _pipelined_matmul(
+                    A,
+                    B,
+                    As,
+                    Bs,
+                    M,
+                    N,
+                    K,
+                    output_dtype,
+                    direct_a=layout[0],
+                    direct_b=layout[1],
+                )
+        if N == 128 and M > 128 and 4096 <= K <= 8192:
+            if M <= 768 and _group_workspace_bytes(M, N, K) <= _GROUP_WORKSPACE_LIMIT:
+                return _grouped_matmul(A, B, As, Bs, M, N, K, output_dtype)
+            if _stream_workspace_bytes(M, N, K) <= _TLE_WORKSPACE_LIMIT:
+                return _stream_matmul(A, B, As, Bs, M, N, K, output_dtype)
+        if (
+            M >= 32
+            and N >= 512
+            and (1 < groups <= 2 or (groups > 2 and M >= 65 and (M > 128 or N >= 1024)))
+            and _stream_workspace_bytes(M, N, K) <= _TLE_WORKSPACE_LIMIT
+        ):
+            return _stream_matmul(A, B, As, Bs, M, N, K, output_dtype)
+        if (
+            M <= 128
+            and (M > 1 or (N >= 256 and K >= 1024))
+            and _group_workspace_bytes(M, N, K) <= _GROUP_WORKSPACE_LIMIT
+        ):
+            return _grouped_matmul(A, B, As, Bs, M, N, K, output_dtype)
     # Keep temporary storage bounded. Split selection is tuned together with
     # its reduction via the post-hook, rather than timing partial GEMM alone.
     if K >= 4096 and M <= 128 and N <= 1536 and M * N <= 65536:
@@ -1454,6 +1341,7 @@ def w8a8_block_int8_matmul(
                 1,
                 GROUP_N=group_n,
                 GROUP_K=group_k,
+                WIDE_OFFSETS=wide_offsets,
             )
         else:
             entry = (
@@ -1489,5 +1377,6 @@ def w8a8_block_int8_matmul(
                 GROUP_K=group_k,
                 BLOCK_K=group_k,
                 SPLITS=1,
+                WIDE_OFFSETS=wide_offsets,
             )
     return C

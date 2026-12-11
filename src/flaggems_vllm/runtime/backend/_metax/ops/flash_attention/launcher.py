@@ -538,7 +538,7 @@ def flash_attn_varlen_func_w8a8_int8(
             if return_softmax_lse:
                 fill_tensor(lse, float("inf"))
         return (out, lse) if return_softmax_lse else out
-    from flaggems_vllm.runtime.backend._thead.fused.attention import (
+    from flaggems_vllm.runtime.backend._thead.ops.attention import (
         PACK_TILE,
         _flash_int8_merge_splits,
         _flash_int8_pack_kv,

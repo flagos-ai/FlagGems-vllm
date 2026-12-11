@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark the shared fused_q workload on NVIDIA, Ascend and T-Head PPU."""
+"""Benchmark the shared fused_q workload on NVIDIA, Ascend, T-Head PPU, MUSA and Hygon."""
 
 import inspect
 import math
@@ -26,6 +26,16 @@ import flaggems_vllm as gems
 from baseline import fused_q as workload
 from tests.test_fused_q import assert_benchmark_case
 from tests.test_fused_q_ascend import assert_ascend_outputs, build_ascend_inputs
+from tests.test_fused_q_hygon import (
+    assert_hygon_outputs,
+    build_hygon_inputs,
+    require_hygon_operator,
+)
+from tests.test_fused_q_mthreads import (
+    assert_mthreads_outputs,
+    build_mthreads_inputs,
+    require_mthreads_operator,
+)
 from tests.test_fused_q_ppu import (
     assert_ppu_outputs,
     build_ppu_inputs,
@@ -239,8 +249,27 @@ class PPUFusedQBenchmark(CPUReferenceFusedQBenchmark):
     assert_device_outputs = staticmethod(assert_ppu_outputs)
 
 
+class MusaFusedQBenchmark(CPUReferenceFusedQBenchmark):
+    build_device_inputs = staticmethod(build_mthreads_inputs)
+    assert_device_outputs = staticmethod(assert_mthreads_outputs)
+
+
+class HygonFusedQBenchmark(CPUReferenceFusedQBenchmark):
+    build_device_inputs = staticmethod(build_hygon_inputs)
+    assert_device_outputs = staticmethod(assert_hygon_outputs)
+
+
 @pytest.mark.fused_q
 def test_fused_q_benchmark():
+    if gems.vendor_name == "hygon":
+        HygonFusedQBenchmark(
+            op_name="fused_q",
+            torch_op=None,
+            gems_op=require_hygon_operator(),
+            dtypes=workload.DTYPES,
+            is_inplace=workload.IS_INPLACE,
+        ).run()
+        return
     if gems.vendor_name == "thead":
         PPUFusedQBenchmark(
             op_name="fused_q",
@@ -261,8 +290,17 @@ def test_fused_q_benchmark():
             is_inplace=workload.IS_INPLACE,
         ).run()
         return
+    if gems.vendor_name == "mthreads":
+        MusaFusedQBenchmark(
+            op_name="fused_q",
+            torch_op=None,
+            gems_op=require_mthreads_operator(),
+            dtypes=workload.DTYPES,
+            is_inplace=workload.IS_INPLACE,
+        ).run()
+        return
     if gems.vendor_name != "nvidia":
-        pytest.skip("requires NVIDIA, Ascend or T-Head PPU")
+        pytest.skip("requires NVIDIA, Ascend, T-Head PPU, Moore Threads MUSA or Hygon")
     assert torch.cuda.is_available(), "NVIDIA CUDA is unavailable"
     bench = FusedQBenchmark(
         op_name="fused_q",
