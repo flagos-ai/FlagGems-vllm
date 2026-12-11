@@ -252,6 +252,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_mhc_ops.py",
         "tests/test_mhc_with_norm.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/hc_split_sinkhorn.py": [
+        "tests/test_mhc_ops.py",
+    ],
     "src/flaggems_vllm/ops/mhc/mhc_pre_broadcast.py": [
         "tests/test_mhc_pre_broadcast.py",
     ],
@@ -353,6 +356,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    "src/flaggems_vllm/runtime/backend/_metax/ops/hc_split_sinkhorn.py": [
+        "benchmark/test_mhc.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],

@@ -602,6 +602,11 @@ class MHCSplitSinkhornBenchmark(base.Benchmark):
             (128, 128, 2),
             (256, 256, 2),
         ]
+        if (
+            flaggems_vllm.vendor_name == "metax"
+            and "C588" in torch.cuda.get_device_name()
+        ):
+            self.shapes[:0] = [(1, tokens, 4) for tokens in (1, 4, 17, 32, 64, 129)]
 
     def get_input_iter(self, dtype):
         for batch, seqlen, hc_mult in self.shapes:
