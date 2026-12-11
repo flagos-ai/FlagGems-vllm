@@ -171,9 +171,7 @@ def _llg_stream_kernel(
         w_ptrs += BLOCK
     result = tl.sum(acc, axis=1)
     if HAS_RESIDUAL:
-        result += tl.load(residual_ptr + rows, mask=row_mask, other=0.0).to(
-            tl.float32
-        )
+        result += tl.load(residual_ptr + rows, mask=row_mask, other=0.0).to(tl.float32)
     tl.store(out_ptr + rows, result.to(tl.bfloat16), mask=row_mask)
 
 
@@ -218,17 +216,17 @@ def _llg_mrow_kernel(
                 other=0.0,
                 eviction_policy="evict_first",
             ).to(tl.float32)
-            x = tl.load(
-                x_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0.0
-            ).to(tl.float32)
+            x = tl.load(x_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0.0).to(
+                tl.float32
+            )
         acc += x * w[None, :]
         x_ptrs += BLOCK
         w_ptrs += BLOCK
     result = tl.sum(acc, axis=1)
     if HAS_RESIDUAL:
-        result += tl.load(
-            residual_ptr + offs_m * N + n, mask=mask_m, other=0.0
-        ).to(tl.float32)
+        result += tl.load(residual_ptr + offs_m * N + n, mask=mask_m, other=0.0).to(
+            tl.float32
+        )
     tl.store(out_ptr + offs_m * N + n, result.to(tl.bfloat16), mask=mask_m)
 
 

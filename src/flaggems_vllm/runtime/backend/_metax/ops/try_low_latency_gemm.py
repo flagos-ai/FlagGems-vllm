@@ -38,6 +38,7 @@ equivalent-performance benchmarks.
 import torch
 import triton
 import triton.language as tl
+
 from flaggems_vllm.ops.try_low_latency_gemm import (
     PROJECTIONS,
     RESIDUAL_PROJECTIONS,
@@ -681,4 +682,3 @@ def try_low_latency_gemm(
         # Not in the measured C550 table: use the portable implementation.
         return _generic_try_low_latency_gemm(x, weight, residual)
     return _run(x, weight, residual, config, tiny=tiny)
-
