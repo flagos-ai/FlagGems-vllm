@@ -145,6 +145,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._ascend.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
@@ -315,6 +316,7 @@ __all__ = [
     "kv_rmsnorm_rope_cache",
     "lightning_indexer",
     "mamba_mixer",
+    "marlin_gemm",
     "matmul_persistent",
     "mega_gate",
     "mhc_post",
