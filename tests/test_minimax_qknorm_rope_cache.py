@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from benchmark.minimax_m3_reference import ascend_native
 
 CACHE_NAMES = ("key_cache", "value_cache", "index_cache")
 
@@ -161,6 +162,11 @@ def check_call(op, case, *, check_untouched=True):
 @torch.inference_mode()
 def test_minimax_qknorm_rope_cache(tokens, heads, layout, device, caplog):
     case = build_case(tokens, heads, device, layout=layout, edge=tokens != 1)
+    # Check the installed vLLM-Ascend API against the same independent oracle.
+    # Keep the oracle even when the original implementation is not installed.
+    original = ascend_native() if device.type == "npu" else None
+    if original is not None and tokens:
+        check_call(original, case)
     with caplog.at_level(
         "DEBUG", logger=flaggems_vllm.minimax_qknorm_rope_cache.__module__
     ):

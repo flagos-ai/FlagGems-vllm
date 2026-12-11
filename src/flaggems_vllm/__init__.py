@@ -22,6 +22,7 @@ from importlib.metadata import version as _metadata_version
 from flaggems_vllm import testing  # noqa: F401
 from flaggems_vllm import runtime
 from flaggems_vllm.ops import *  # noqa: F401,F403
+from flaggems_vllm.runtime import flagtune  # noqa: F401
 from flaggems_vllm.runtime.symm_mem import (
     disable_symm_mem,
     enable_symm_mem,
@@ -49,10 +50,27 @@ for _alias, _target in _COMPAT_OP_ALIASES.items():
         globals()[_alias] = globals()[_target]
 
 __all__ = [
-    "minimax_qknorm_rope_cache",
     "disable_symm_mem",
     "enable_symm_mem",
-    "SUPPORTED_FP8_DTYPE",
+    "fused_deepseek_v4_kv_rope_insert",
+    "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
+    "fused_minimax_m3_qknorm_rope_kv_insert",
+    "get_moe_permute_scratch",
     "gumbel_sample",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
+    "insert_context_kv",
+    "lora_expand",
+    "mamba_mixer2",
+    "mamba_mixer2_forward",
+    "minimax_qknorm_rope_cache",
+    "moe_permute",
+    "moe_unpermute",
+    "MoEPermuteScratch",
+    "quantize_and_insert_k_cache",
+    "run_kda_projection_overlap",
+    "SUPPORTED_FP8_DTYPE",
+    "triton_reshape_and_cache_flash_per_token_head_quant",
     "use_symm_mem",
 ]

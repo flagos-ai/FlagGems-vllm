@@ -5,7 +5,8 @@ import pytest
 import torch
 
 import flaggems_vllm
-from baseline.minimax_qknorm_rope_cache import native
+from baseline.minimax_qknorm_rope_cache import native, separate_inputs
+from benchmark.minimax_m3_reference import ascend_native
 
 from . import base
 from .conftest import Config
@@ -17,44 +18,18 @@ class MiniMaxBenchmark(base.Benchmark):
         tokens = (
             (16, 128, 256)
             if Config.bench_level == BenchLevel.CORE
-            else (1, 4, 16, 64, 128, 192, 256, 512)
+            else (1, 4, 8, 16, 32, 64, 128, 192, 256, 512)
         )
-        self.shapes = [(t, q) for q in (8, 16) for t in tokens]
-        self.shape_desc = "tokens, query heads"
+        self.shapes = [(t, q, 16) for q in (8, 16) for t in tokens]
+        self.shape_desc = "tokens, query heads, block size"
 
     def get_input_iter(self, dtype):
-        for tokens, heads in self.shapes:
-            block_size = 16
-            blocks = (tokens + block_size - 1) // block_size + 1
-            device = self.device
-            cache_shape = (blocks, block_size, 1, 128)
-            slots = torch.arange(tokens, dtype=torch.int64, device=device)
-            weights = [
-                torch.randn(128, dtype=dtype, device=device) * 0.1 for _ in range(4)
-            ]
+        for tokens, heads, block in self.shapes:
             yield (
-                dict(
-                    packed=torch.randn(
-                        tokens, (heads + 4) * 128, dtype=dtype, device=device
-                    ),
-                    cos_sin_cache=torch.randn(tokens, 64, dtype=dtype, device=device),
-                    positions=slots,
-                    q_weight=weights[0],
-                    k_weight=weights[1],
-                    index_q_weight=weights[2],
-                    index_k_weight=weights[3],
-                    key_cache=torch.empty(cache_shape, dtype=dtype, device=device),
-                    value_cache=torch.empty(cache_shape, dtype=dtype, device=device),
-                    index_cache=torch.empty(
-                        (blocks, block_size, 128), dtype=dtype, device=device
-                    ),
-                    slot_mapping=slots,
-                    index_slot_mapping=slots,
-                    num_actual_tokens=tokens,
-                    num_q_heads=heads,
-                    num_kv_heads=1,
-                    num_index_heads=1,
-                    eps=1e-6,
+                separate_inputs(
+                    {"tokens": tokens, "heads": heads, "block_size": block},
+                    dtype,
+                    self.device,
                 ),
             )
 
@@ -129,10 +104,16 @@ def test_perf_minimax_qknorm_rope_cache():
             if not hasattr(torch.ops._C, "fused_minimax_m3_qknorm_rope_kv_insert"):
                 pytest.skip("vLLM was built without the MiniMax M3 CUDA operator")
             reference = native()
+            if reference is None:
+                pytest.skip("NVIDIA vLLM native API unavailable")
             print("Both CUDA timings include one packed-input reset.")
     elif vendor == "ascend":
         if not torch.npu.get_device_name().startswith("Ascend910B"):
             pytest.skip("Ascend 910B benchmark")
+        if not Config.query:
+            reference = ascend_native()
+            if reference is None:
+                print("Installed vLLM-Ascend MiniMax unavailable; candidate-only timing.")
     else:
         pytest.skip("MiniMax requires NVIDIA CUDA or Ascend 910B")
     if not Config.query and Config.mode != BenchMode.KERNEL:

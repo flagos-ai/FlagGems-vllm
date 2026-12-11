@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -250,8 +250,11 @@ def minimax_qknorm_rope_cache(
             eps,
             index_packed,
         )
-    if packed.device.type != "cuda":
-        raise NotImplementedError("MiniMax requires CUDA or Ascend")
+    if packed.device.type != "cuda" or device.vendor_name != "nvidia":
+        raise NotImplementedError(
+            "Separate-cache MiniMax requires NVIDIA or Ascend; "
+            "MetaX uses fused_minimax_m3_qknorm_rope_kv_insert"
+        )
     index_packed, index_offset = _validate_minimax_inputs(
         packed,
         cos_sin_cache,
