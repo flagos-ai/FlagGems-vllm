@@ -234,7 +234,11 @@ def _kda_entry(kda, *names):
         entry = getattr(kda, name, None)
         if entry is not None:
             return entry
-    pytest.skip(f"installed vLLM exposes none of {names}")
+    # Degrade to a FlagGems-only row instead of skipping: a vendor image may
+    # import one KDA module but still lack this particular entry point (e.g.
+    # the MetaX 0.30 build has chunk_kda_fwd but no cumulative-g kernel), and
+    # ``benchmark/base.py`` falls back to the H100 ruler for that row.
+    return None
 
 
 def _reference(fn):
