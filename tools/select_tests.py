@@ -101,6 +101,23 @@ MARLIN_BACKEND_SOURCES = {
         f"src/flaggems_vllm/runtime/backend/_metax/ops/fused_marlin_moe/{name}.py"
         for name in ("__init__", "kernels", "quant")
     ),
+    "mthreads": (
+        "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_marlin_moe.py",
+    ),
+    "nvidia": tuple(
+        f"src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/fused_marlin_moe/{name}.py"
+        for name in (
+            "__init__",
+            "asym_kernels",
+            "fp8_asym_kernels",
+            "fp8_kernels",
+            "fp8_launcher",
+            "fp8_pack",
+            "kernels",
+            "launcher",
+            "pack",
+        )
+    ),
     "thead": tuple(
         f"src/flaggems_vllm/runtime/backend/_thead/ops/fused_marlin_moe/{name}.py"
         for name in (
@@ -592,7 +609,18 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
             MARLIN_BENCHMARKS["w4a16_int4"],
             MARLIN_BENCHMARKS["w8a16_fp8"],
         ]
-        for path in MARLIN_BACKEND_SOURCES["metax"]
+        for path in (
+            *MARLIN_BACKEND_SOURCES["metax"],
+            *MARLIN_BACKEND_SOURCES["mthreads"],
+        )
+    },
+    **{
+        path: [
+            MARLIN_BENCHMARKS["w4a16_int4"],
+            MARLIN_BENCHMARKS["w4a16_mxfp4"],
+            MARLIN_BENCHMARKS["w8a16_fp8"],
+        ]
+        for path in MARLIN_BACKEND_SOURCES["nvidia"]
     },
     "src/flaggems_vllm/runtime/backend/_thead/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
