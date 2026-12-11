@@ -90,7 +90,6 @@ from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
     HygonFP8MegaMoELocalScratchPool,
-    HygonFP8MegaMoEPersistentWorkspace,
     HygonFP8MegaMoEWorkspace,
     megamoe_fp8,
     megamoe_int8,
@@ -159,7 +158,6 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "HygonFP8MegaMoELocalScratchPool",
-    "HygonFP8MegaMoEPersistentWorkspace",
     "HygonFP8MegaMoEWorkspace",
     "ihc_pre",
     "int8_einsum",

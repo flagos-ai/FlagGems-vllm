@@ -74,7 +74,7 @@ def _random_expert_weights(device, seed):
         yield torch.rand((48, n), device=device, generator=generator) * 0.0004 + 0.0003
 
 
-def _reference(inputs, weights, sample, rank, rows):
+def _reference(inputs, weights, sample, rank, rows, *, output_scale=1.0):
     hidden, experts, mixing = inputs
     packet = tuple(t[sample].cpu() for t in inputs)
     packets = [None] * 8
@@ -118,7 +118,10 @@ def _reference(inputs, weights, sample, rank, rows):
     own = partials[rank * len(sample) : (rank + 1) * len(sample)]
     for slot in range(6):
         combined += own[:, slot] * mixing[sample, slot : slot + 1].cpu()
-    return combined.bfloat16().float()
+    out_bf16 = combined.bfloat16()
+    if output_scale != 1.0:
+        out_bf16 = (out_bf16.float() * float(output_scale)).bfloat16()
+    return out_bf16.float()
 
 
 def _accuracy(
@@ -134,12 +137,15 @@ def _accuracy(
     changed_inputs=None,
     on_before_launch=None,
     extra_replays=0,
+    output_scale=1.0,
 ):
     sample = [0, tokens // 2, tokens - 1]
 
     def compare(output, expected=None):
         if expected is None:
-            expected = _reference(inputs, weights, sample, rank, tokens)
+            expected = _reference(
+                inputs, weights, sample, rank, tokens, output_scale=output_scale
+            )
         if eager_only:
             output_cpu = output.detach().cpu()
             actual = output_cpu[sample].float()
@@ -311,10 +317,9 @@ def _run_worker(args):
                 (w1, s1), (w2, s2)
             )
         frozen = {}
-        if args.tile_gather and not args.benchmark:
-            # Compute the same independent references before allocating all nine
-            # IPC workspaces. On HCU this avoids blocking a sampled device-to-host
-            # copy after the workspaces coexist; retain both inputs for exact reuse.
+        if not args.benchmark:
+            # Compute independent references before allocating multiple IPC
+            # workspaces; retain both inputs for exact reuse.
             pool = torch.randperm(384, generator=torch.Generator().manual_seed(4201))[
                 :12
             ]
@@ -330,22 +335,35 @@ def _run_worker(args):
                 )
                 sample = [0, tokens // 2, tokens - 1]
                 references = (
-                    _reference(original, weights, sample, rank, tokens),
-                    _reference(alternate, weights, sample, rank, tokens),
+                    _reference(
+                        original,
+                        weights,
+                        sample,
+                        rank,
+                        tokens,
+                        output_scale=args.output_scale,
+                    ),
+                    _reference(
+                        alternate,
+                        weights,
+                        sample,
+                        rank,
+                        tokens,
+                        output_scale=args.output_scale,
+                    ),
                 )
                 frozen[tokens] = (original, alternate, references)
 
         with ExitStack() as workspaces:
             cases = []
-            prepared_weights = {}
             local_pool = (
                 flaggems_vllm.HygonFP8MegaMoELocalScratchPool(
                     max(args.tokens), device=device
                 )
-                if args.tile_gather and args.graph_mode
+                if args.shared_pool
                 else None
             )
-            inplace_packed = None
+            shared_packed = None
             for tokens in args.tokens:
                 if rank == 0:
                     print(f"Loading public FP8 MegaMoE on EP8, T={tokens}", flush=True)
@@ -358,45 +376,44 @@ def _run_worker(args):
                     if not args.benchmark and tokens in (33, 304):
                         hidden, ids, route_weights = inputs
                         inputs = hidden, ids.to(torch.int32), route_weights
-                if args.tile_gather:
-                    ws_kwargs = (
-                        dict(graph_mode=True, local_scratch_pool=local_pool)
-                        if args.graph_mode
-                        else {}
+                workspace = workspaces.enter_context(
+                    flaggems_vllm.HygonFP8MegaMoEWorkspace(
+                        tokens, local_scratch_pool=local_pool
                     )
-                    workspace = workspaces.enter_context(
-                        flaggems_vllm.HygonFP8MegaMoEPersistentWorkspace(
-                            tokens, **ws_kwargs
-                        )
-                    )
-                    expected_ctas = 192 if tokens <= 103 else 256
-                    assert workspace._tile_gather
-                    assert workspace._persistent_sync.ncta == expected_ctas
-                    if tokens in (42, 43):
-                        # At top-6, these buckets straddle the 256 route-slot limit.
-                        assert workspace._mask_words == (8 if tokens == 42 else 0)
-                else:
-                    workspace = workspaces.enter_context(
-                        flaggems_vllm.HygonFP8MegaMoEWorkspace(tokens)
-                    )
-                if args.tile_gather and args.graph_mode:
-                    if inplace_packed is None:
+                )
+                expected_ctas = 192 if tokens <= 103 else 256
+                assert workspace._persistent_sync.ncta == expected_ctas
+                if tokens in (42, 43):
+                    # At top-6, these buckets straddle the 256 route-slot limit.
+                    assert workspace._mask_words == (8 if tokens == 42 else 0)
+                if tokens <= 103:
+                    # Sparse path fuses W1 + qA2 in registers (no activation scratch).
+                    assert workspace._activation.numel() == 16
+                    assert workspace._w1_piece_peaks.numel() == 16
+                if tokens <= 96:
+                    # Compact M=16 W2 computes ratios on-the-fly from a2_scale.
+                    assert workspace._activation_peaks.numel() == 16
+
+                if shared_packed is None:
+                    if args.shared_pool:
                         w1_in = weights[0].clone()
                         w2_in = weights[2].clone()
                         w1_ptr, w2_ptr = w1_in.data_ptr(), w2_in.data_ptr()
-                        inplace_packed = workspace.prepare_weights_in_place(
+                        shared_packed = workspace.prepare_weights_in_place(
                             w1_in, weights[1], w2_in, weights[3]
                         )
-                        assert inplace_packed._storage[0].data_ptr() == w1_ptr
-                        assert inplace_packed._storage[2].data_ptr() == w2_ptr
-                        assert inplace_packed._storage[2].ndim == 5
-                    packed = inplace_packed
-                else:
-                    layout = tokens <= 32
-                    if layout not in prepared_weights:
-                        prepared_weights[layout] = workspace.prepare_weights(*weights)
-                    packed = prepared_weights[layout]
-                workspace.warmup(*inputs, packed)
+                        assert shared_packed._storage[0].data_ptr() == w1_ptr
+                        assert shared_packed._storage[2].data_ptr() == w2_ptr
+                    else:
+                        shared_packed = workspace.prepare_weights(*weights)
+                    # Single universal 5-D compact W2 layout (no dual W2 copy).
+                    assert shared_packed._storage[2].ndim == 5
+                    assert not hasattr(shared_packed, "_compact_storage")
+                packed = shared_packed
+
+                workspace.warmup(*inputs, packed, output_scale=args.output_scale)
+                if args.check_output_scale_bitwise:
+                    workspace.warmup(*inputs, packed, output_scale=1.0)
                 incumbent = (
                     _prepare_incumbent(native, inputs, native_w1, native_w2, workspaces)
                     if args.benchmark
@@ -405,7 +422,6 @@ def _run_worker(args):
                 cases.append((tokens, inputs, workspace, packed, incumbent))
 
             interference_stream = None
-            submit_interference = None
             interference_out = None
             if args.contention:
                 interference_stream = torch.cuda.Stream(device=device)
@@ -429,20 +445,26 @@ def _run_worker(args):
                     copy_dst.copy_(copy_src)
                 interference_stream.synchronize()
 
-                def _submit_interference():
+                def submit_interference():
                     with torch.cuda.stream(interference_stream):
                         for _ in range(4):
                             torch.matmul(int_a, int_b, out=interference_out)
                             copy_dst.copy_(copy_src)
 
-                submit_interference = _submit_interference
+            else:
+                submit_interference = None
 
             for tokens, inputs, workspace, packed, incumbent in cases:
                 if rank == 0:
                     print(f"Running public FP8 MegaMoE on EP8, T={tokens}", flush=True)
 
                 def candidate():
-                    return flaggems_vllm.megamoe_fp8(*inputs, packed, workspace)
+                    return flaggems_vllm.megamoe_fp8(
+                        *inputs,
+                        packed,
+                        workspace,
+                        output_scale=args.output_scale,
+                    )
 
                 if incumbent is not None:
                     for _ in range(2):
@@ -454,6 +476,27 @@ def _run_worker(args):
                     )
                     record["sync_status"] = int(workspace.sync_status.item())
                 else:
+                    bitwise_equal = None
+                    bitwise_max_abs = None
+                    if args.check_output_scale_bitwise:
+                        unscaled = flaggems_vllm.megamoe_fp8(
+                            *inputs, packed, workspace, output_scale=1.0
+                        ).clone()
+                        torch.cuda.synchronize()
+                        dist.barrier()
+                        scaled = flaggems_vllm.megamoe_fp8(
+                            *inputs,
+                            packed,
+                            workspace,
+                            output_scale=args.output_scale,
+                        ).clone()
+                        torch.cuda.synchronize()
+                        dist.barrier()
+                        expected_scaled = unscaled.mul(args.output_scale)
+                        bitwise_equal = bool(torch.equal(scaled, expected_scaled))
+                        bitwise_max_abs = float(
+                            (scaled.float() - expected_scaled.float()).abs().max()
+                        )
                     record = _accuracy(
                         candidate,
                         inputs,
@@ -461,15 +504,19 @@ def _run_worker(args):
                         workspace,
                         rank,
                         tokens,
-                        eager_only=args.tile_gather
-                        and (not args.graph_mode or tokens > 32),
+                        eager_only=tokens > 32,
                         expected_outputs=(
                             frozen[tokens][2] if tokens in frozen else None
                         ),
                         changed_inputs=frozen[tokens][1] if tokens in frozen else None,
                         on_before_launch=submit_interference,
                         extra_replays=5 if args.contention else 0,
+                        output_scale=args.output_scale,
                     )
+                    if args.check_output_scale_bitwise:
+                        record["output_scale"] = args.output_scale
+                        record["bitwise_equal_to_mul"] = bitwise_equal
+                        record["bitwise_max_abs_diff"] = bitwise_max_abs
                     if interference_stream is not None:
                         interference_stream.synchronize()
                         record["interference_finite"] = bool(
@@ -492,9 +539,10 @@ def launch_ep8(
     benchmark=False,
     pairs=8,
     repeats=4,
-    tile_gather=False,
-    graph_mode=False,
+    shared_pool=False,
     contention=False,
+    output_scale=1.0,
+    check_output_scale_bitwise=False,
 ):
     if torch.cuda.device_count() < 8 or any(
         getattr(torch.cuda.get_device_properties(i), "gcnArchName", "").split(":")[0]
@@ -516,15 +564,17 @@ def launch_ep8(
         str(output),
         "--tokens",
         *map(str, tokens),
+        "--output-scale",
+        str(output_scale),
     ]
     if benchmark:
         command.extend(
             ("--benchmark", "--pairs", str(pairs), "--repeats", str(repeats))
         )
-    if tile_gather:
-        command.append("--tile-gather")
-    if graph_mode:
-        command.append("--graph-mode")
+    if shared_pool:
+        command.append("--shared-pool")
+    if check_output_scale_bitwise:
+        command.append("--check-output-scale-bitwise")
     env = None
     if contention:
         command.append("--contention")
@@ -536,36 +586,9 @@ def launch_ep8(
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
 def test_megamoe_fp8_hygon_ep8(tmp_path):
-    tokens = (8, 32, 33, 48, 103, 104, 304, 1024)
+    # Cover compact routing capacity, both density boundaries, Graph decode, and long prefill.
+    tokens = (8, 32, 33, 42, 43, 96, 97, 103, 104, 304, 1024)
     launch_ep8(tmp_path, tokens)
-    for token in tokens:
-        for rank in range(8):
-            result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
-            assert result["finite"] and result["graph_matches_eager"], result
-            assert result["sync_status"] == 0, result
-            assert result["worst_sampled_row_relative_l2"] <= 0.03, result
-
-
-@pytest.mark.megamoe
-@pytest.mark.megamoe_fp8_hygon
-def test_megamoe_fp8_hygon_ep8_tile_gather(tmp_path):
-    # Cover compact routing capacity, both density boundaries, and long prefill.
-    tokens = (8, 33, 42, 43, 96, 97, 103, 104, 1024)
-    launch_ep8(tmp_path, tokens, tile_gather=True)
-    for token in tokens:
-        for rank in range(8):
-            result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
-            assert result["finite"] and result["sync_status"] == 0, result
-            assert result["worst_sampled_row_relative_l2"] <= 0.03, result
-
-
-@pytest.mark.megamoe
-@pytest.mark.megamoe_fp8_hygon
-def test_megamoe_fp8_hygon_ep8_persistent_graph_shared_pool(tmp_path):
-    # Cover Decode Full Graph buckets [8, 16, 24, 32] and Prefill Eager [256, 1024]
-    # sharing one in-place single-W2 weight layout and one HygonFP8MegaMoELocalScratchPool.
-    tokens = (8, 16, 24, 32, 256, 1024)
-    launch_ep8(tmp_path, tokens, tile_gather=True, graph_mode=True)
     for token in tokens:
         for rank in range(8):
             result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
@@ -577,12 +600,28 @@ def test_megamoe_fp8_hygon_ep8_persistent_graph_shared_pool(tmp_path):
 
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
-def test_megamoe_fp8_hygon_ep8_persistent_multistream_contention(tmp_path):
+def test_megamoe_fp8_hygon_ep8_shared_pool_graph(tmp_path):
+    # Cover Decode Full Graph buckets [8, 16, 24, 32] and Prefill Eager [256, 1024]
+    # sharing one in-place single-W2 weight layout and one HygonFP8MegaMoELocalScratchPool.
+    tokens = (8, 16, 24, 32, 256, 1024)
+    launch_ep8(tmp_path, tokens, shared_pool=True)
+    for token in tokens:
+        for rank in range(8):
+            result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
+            assert result["finite"] and result["sync_status"] == 0, result
+            if token <= 32:
+                assert result["graph_matches_eager"], result
+            assert result["worst_sampled_row_relative_l2"] <= 0.03, result
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_multistream_contention(tmp_path):
     # Verify lock-free forward progress WITHOUT GPU_MAX_HW_QUEUES=1 while a second HIP
     # stream continuously submits GEMM + copy interference kernels alongside Decode Full
     # Graph [8, 16, 24, 32] replays and Prefill Persistent Eager [256, 1024].
     tokens = (8, 16, 24, 32, 256, 1024)
-    launch_ep8(tmp_path, tokens, tile_gather=True, graph_mode=True, contention=True)
+    launch_ep8(tmp_path, tokens, shared_pool=True, contention=True)
     for token in tokens:
         for rank in range(8):
             result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
@@ -594,8 +633,32 @@ def test_megamoe_fp8_hygon_ep8_persistent_multistream_contention(tmp_path):
             assert result["worst_sampled_row_relative_l2"] <= 0.03, result
 
 
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_output_scale_contract(tmp_path):
+    # Verify megamoe_fp8(..., output_scale=1.5) is bitwise identical to
+    # megamoe_fp8(..., output_scale=1.0).mul_(1.5) across Sparse and Dense buckets.
+    tokens = (8, 32, 256, 1024)
+    launch_ep8(
+        tmp_path,
+        tokens,
+        output_scale=1.5,
+        check_output_scale_bitwise=True,
+    )
+    for token in tokens:
+        for rank in range(8):
+            result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
+            assert result["finite"] and result["sync_status"] == 0, result
+            assert result["bitwise_equal_to_mul"], result
+            assert result["bitwise_max_abs_diff"] == 0.0, result
+            if token <= 32:
+                assert result["graph_matches_eager"], result
+            assert result["worst_sampled_row_relative_l2"] <= 0.03, result
+
+
 def test_megamoe_fp8_hygon_workspace_limits():
     from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
+        HygonFP8MegaMoELocalScratchPool,
         HygonFP8MegaMoEWorkspace,
     )
 
@@ -603,6 +666,10 @@ def test_megamoe_fp8_hygon_workspace_limits():
         HygonFP8MegaMoEWorkspace(0)
     with pytest.raises(ValueError, match="rows per rank"):
         HygonFP8MegaMoEWorkspace(1025)
+    with pytest.raises(ValueError, match="rows per rank"):
+        HygonFP8MegaMoELocalScratchPool(0, device="cuda")
+    with pytest.raises(ValueError, match="rows per rank"):
+        HygonFP8MegaMoELocalScratchPool(1025, device="cuda")
 
 
 def _outputs(hidden, ids, weights):
@@ -707,9 +774,10 @@ if __name__ == "__main__":
     cli.add_argument("--output", type=Path, required=True)
     cli.add_argument("--tokens", type=int, nargs="+", required=True)
     cli.add_argument("--benchmark", action="store_true")
-    cli.add_argument("--tile-gather", action="store_true")
-    cli.add_argument("--graph-mode", action="store_true")
+    cli.add_argument("--shared-pool", action="store_true")
     cli.add_argument("--contention", action="store_true")
+    cli.add_argument("--output-scale", type=float, default=1.0)
+    cli.add_argument("--check-output-scale-bitwise", action="store_true")
     cli.add_argument("--pairs", type=int, default=8)
     cli.add_argument("--repeats", type=int, default=4)
     _run_worker(cli.parse_args())

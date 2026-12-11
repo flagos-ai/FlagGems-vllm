@@ -36,7 +36,6 @@ runtime.replace_customized_ops(globals())
 if vendor_name == "hygon":
     from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
         HygonFP8MegaMoELocalScratchPool,
-        HygonFP8MegaMoEPersistentWorkspace,
         HygonFP8MegaMoEWorkspace,
     )
 
@@ -81,7 +80,6 @@ __all__ = [
 if vendor_name == "hygon":
     __all__ += [
         "HygonFP8MegaMoELocalScratchPool",
-        "HygonFP8MegaMoEPersistentWorkspace",
         "HygonFP8MegaMoEWorkspace",
         "megamoe_fp8",
     ]

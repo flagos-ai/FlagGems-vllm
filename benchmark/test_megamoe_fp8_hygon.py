@@ -97,7 +97,7 @@ def test_megamoe_fp8_hygon_ep8(request, tmp_path):
     pytest.importorskip("deepgemm.mega.mega_moe")
     core = request.config.getoption("--level") == "core"
     tokens = (8, 48, 304, 1024) if core else (8, 16, 24, 32, 48, 120, 304, 1024)
-    launch_ep8(tmp_path, tokens, benchmark=True)
+    launch_ep8(tmp_path, tokens, benchmark=True, shared_pool=True)
     for token in tokens:
         reports = [
             json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
