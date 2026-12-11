@@ -20,6 +20,7 @@ requiring an Ascend device.
 """
 
 import pytest
+
 from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
     _MAX_BLOCK_T,
     _half_pad,
