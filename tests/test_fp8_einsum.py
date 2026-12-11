@@ -26,6 +26,8 @@ DEFAULT_BLOCK_SHAPE = [128, 128]
 
 
 def is_cuda_available():
+    if flaggems_vllm.vendor_name == "mthreads":
+        return torch.musa.is_available()
     if flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available():
         return False
     major, minor = torch.cuda.get_device_capability()
@@ -36,7 +38,7 @@ def is_cuda_available():
 CUDA_AVAILABLE = is_cuda_available()
 pytestmark = [
     pytest.mark.fp8_einsum,
-    pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires NVIDIA Hopper GPU"),
+    pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires NVIDIA Hopper or MUSA GPU"),
 ]
 
 
@@ -109,6 +111,9 @@ def _make_fp8_einsum_inputs(b, h, r, d, block_shape, device, seed=0):
     x_fp8 = per_token_cast_to_fp8(x.view(-1, r), use_ue8m0=True, gran_k=block_k)
     x_data = x_fp8[0].view(b, h, r)
     x_scale = x_fp8[1].view(b, h, math.ceil(r / block_k))
+    if flaggems_vllm.vendor_name == "mthreads":
+        # MATE consumes packed [head, batch, K-block] scales after permuting.
+        x_scale = x_scale.permute(1, 0, 2).contiguous().permute(1, 0, 2)
 
     y_data = torch.empty_like(y, dtype=torch.float8_e4m3fn)
     y_scale = torch.empty(
@@ -234,6 +239,9 @@ def test_fp8_einsum_splitk_repeated(dtype):
 
 
 @pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "nvidia", reason="tests NVIDIA TLE dispatch"
+)
 def test_fp8_einsum_without_tle(monkeypatch):
     import importlib
 
@@ -316,6 +324,10 @@ def test_fp8_einsum_invalid_inputs(case):
 
 
 def vllm_fp8_einsum_reference():
+    if flaggems_vllm.vendor_name == "mthreads":
+        from mate.deep_gemm import fp8_einsum as reference
+
+        return reference
     # Keep the JIT extension and its CUDA template headers from the same build.
     try:
         from vllm.third_party.deep_gemm import fp8_einsum as reference
@@ -341,6 +353,9 @@ def test_fp8_einsum_vllm_reference():
 
 
 @pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "nvidia", reason="tests NVIDIA tuning configurations"
+)
 def test_fp8_einsum_exports_and_configs():
     from flaggems_vllm import runtime
 

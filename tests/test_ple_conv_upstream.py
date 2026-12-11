@@ -317,8 +317,7 @@ def _make_conv_case(
     state_layout: str,
     spec_query_len: int = 1,
 ):
-    # CPU generator stays portable across CUDA / MUSA / NPU backends.
-    rng = torch.Generator(device="cpu").manual_seed(seed)
+    rng = torch.Generator(device=device).manual_seed(seed)
     state_len = (kernel_size - 1) * dilation
     state_width = state_len + spec_query_len - 1
     state_shape = (

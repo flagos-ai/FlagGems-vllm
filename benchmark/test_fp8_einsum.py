@@ -27,6 +27,8 @@ DEFAULT_BLOCK_SHAPE = [128, 128]
 
 
 def is_cuda_available():
+    if flaggems_vllm.vendor_name == "mthreads":
+        return torch.musa.is_available()
     if flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available():
         return False
     major, minor = torch.cuda.get_device_capability()
@@ -98,6 +100,9 @@ def _make_fp8_einsum_inputs(b, h, r, d, block_shape, device, seed=0):
     x_fp8 = per_token_cast_to_fp8(x.view(-1, r), use_ue8m0=True)
     x_data = x_fp8[0].view(b, h, r)
     x_scale = x_fp8[1].view(b, h, math.ceil(r / block_k))
+    if flaggems_vllm.vendor_name == "mthreads":
+        # Prepare MATE's packed scale layout outside both timed calls.
+        x_scale = x_scale.permute(1, 0, 2).contiguous().permute(1, 0, 2)
 
     y_data = torch.empty_like(y, dtype=torch.float8_e4m3fn)
     y_scale = torch.empty(
@@ -149,7 +154,7 @@ class FP8EinsumBenchmark(base.Benchmark):
 
 
 def _vllm_fp8_einsum_wrapper(reference, x_data, x_scale, y_data, y_scale, out):
-    """vLLM's Hopper FP8 einsum entry point, backed by DeepGEMM."""
+    """Native FP8 einsum: MATE on MUSA, vLLM DeepGEMM on Hopper."""
     reference(
         "bhr,hdr->bhd",
         (x_data, x_scale),
@@ -175,7 +180,7 @@ def _gems_fp8_einsum_wrapper(x_data, x_scale, y_data, y_scale, out):
 @pytest.mark.fp8_einsum
 @pytest.mark.skipif(
     not CUDA_AVAILABLE,
-    reason="requires NVIDIA Hopper and vLLM with DeepGEMM support",
+    reason="requires NVIDIA Hopper with DeepGEMM or MUSA with MATE",
 )
 def test_perf_fp8_einsum_gems_vs_vllm():
     bench = FP8EinsumBenchmark(

@@ -245,7 +245,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
 from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_temperature import (
     v2_apply_temperature,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
+    w8a8_block_int8_matmul,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
+
+w8a8_block_matmul = w8a8_block_int8_matmul
 
 __all__ = [
     "add_rms_norm",
@@ -356,6 +361,8 @@ __all__ = [
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",
+    "w8a8_block_int8_matmul",
+    "w8a8_block_matmul",
 ]
 
 # Former `fused` package exports, now living directly under the vendor package.
