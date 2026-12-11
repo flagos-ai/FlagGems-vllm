@@ -100,6 +100,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap impo
 from flaggems_vllm.runtime.backend._mthreads.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
@@ -157,6 +160,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
