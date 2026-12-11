@@ -70,6 +70,10 @@ def _is_sm90():
     )
 
 
+def _is_mthreads():
+    return flaggems_vllm.vendor_name == "mthreads"
+
+
 def _make_inputs(num_tokens, n, k):
     x = torch.randn(num_tokens, k, dtype=torch.bfloat16, device=DEVICE)
     weight = torch.randn(n, k, dtype=torch.bfloat16, device=DEVICE)
@@ -178,6 +182,53 @@ def test_hopper_specialization_is_resolved():
     assert OP.__module__ == (
         "flaggems_vllm.runtime.backend._nvidia.hopper.ops.try_low_latency_gemm"
     )
+
+
+@pytest.mark.skipif(not _is_mthreads(), reason="MThreads specialization is MUSA-only")
+def test_mthreads_specialization_is_resolved():
+    assert OP.__module__ == (
+        "flaggems_vllm.runtime.backend._mthreads.ops.try_low_latency_gemm"
+    )
+
+
+@pytest.mark.skipif(not _is_mthreads(), reason="MThreads-only token counts")
+@pytest.mark.parametrize(
+    "num_tokens, N, K",
+    [
+        (2, 1536, 7168),  # MMA kernel below its BLOCK_M
+        (5, 2112, 7168),  # between the two token counts the benchmark times
+        (2, 6288, 7168),  # row-loop kernel on the unaligned projection
+        (2, 12448, 7168),  # row-loop kernel on the wider unaligned projection
+        (4, 1536, 128),  # short reduction
+    ],
+)
+def test_mthreads_intermediate_token_counts(num_tokens, N, K):
+    """Every served token count must be correct, not only the measured ones."""
+    x, weight = _make_inputs(num_tokens, N, K)
+
+    out = OP(x, weight)
+
+    assert out is not None
+    ref = (
+        utils.to_reference(x, upcast=True) @ utils.to_reference(weight, upcast=True).t()
+    )
+    utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)
+
+
+@pytest.mark.skipif(not _is_mthreads(), reason="MThreads-only launcher cache")
+def test_mthreads_repeated_calls_reuse_the_launcher():
+    """The cached runner must serve a new activation tensor of the same shape."""
+    N, K = 7168, 1536
+    weight = torch.randn(N, K, dtype=torch.bfloat16, device=DEVICE)
+    for num_tokens in (1, 2, 1, 2):
+        x = torch.randn(num_tokens, K, dtype=torch.bfloat16, device=DEVICE)
+        out = OP(x, weight)
+        assert out is not None
+        ref = (
+            utils.to_reference(x, upcast=True)
+            @ utils.to_reference(weight, upcast=True).t()
+        )
+        utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)
 
 
 @pytest.mark.skipif(VLLM_OP is None, reason="vLLM 0.32 operator unavailable")
