@@ -37,6 +37,17 @@ def supported() -> bool:
     )
 
 
+def benchmark_supported() -> bool:
+    if not supported():
+        return False
+    try:
+        from mate.flashmla import get_mla_metadata  # noqa: F401
+        from mate.jit.mla_ops import get_mla_ops_module  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def quantize(
     x: torch.Tensor, *, benchmark: bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:

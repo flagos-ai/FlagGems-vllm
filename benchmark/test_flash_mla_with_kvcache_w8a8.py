@@ -30,7 +30,7 @@ from . import base
 from .test_blas_perf_parallel import ParallelBenchmarkMixin
 
 ADAPTER = get_backend_adapter()
-SUPPORTED = ADAPTER is not None and ADAPTER.supported()
+SUPPORTED = ADAPTER is not None and ADAPTER.benchmark_supported()
 PREPARED_HANDLES = {}
 UPSTREAM_SHAPES = [
     (batch, query_length, length, heads, varlen)
@@ -155,7 +155,8 @@ class FlashMLAWithKVCacheW8A8Benchmark(ParallelBenchmarkMixin, base.Benchmark):
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
 @pytest.mark.skipif(
-    not SUPPORTED, reason="No registered quantized dense MLA implementation"
+    not SUPPORTED,
+    reason="No registered quantized dense MLA implementation or native baseline",
 )
 def test_flash_mla_with_kvcache_w8a8():
     FlashMLAWithKVCacheW8A8Benchmark().run()

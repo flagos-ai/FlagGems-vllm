@@ -49,6 +49,19 @@ def supported() -> bool:
     )
 
 
+def benchmark_supported() -> bool:
+    if not supported():
+        return False
+    try:
+        from flash_mla_fp8 import (  # noqa: F401
+            flash_mla_ckv_fp8_per_token,
+            get_mla_metadata,
+        )
+    except ImportError:
+        return False
+    return True
+
+
 def quantize(
     x: torch.Tensor, *, benchmark: bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
