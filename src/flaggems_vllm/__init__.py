@@ -53,6 +53,7 @@ __all__ = [
     "situ_and_mul",
     "disable_symm_mem",
     "enable_symm_mem",
+    "fused_deepseek_v4_kv_rope_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "get_moe_permute_scratch",
     "gumbel_sample",
