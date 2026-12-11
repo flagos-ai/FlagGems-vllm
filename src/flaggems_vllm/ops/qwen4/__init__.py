@@ -47,6 +47,7 @@ from flaggems_vllm.ops.qwen4.qsa import (
     qwen4_vendor_store_qsa_rows,
 )
 from flaggems_vllm.ops.qwen4.qsa_prepare import qsa_prepare
+from flaggems_vllm.ops.qwen4.qsa_select_paged_decode import qsa_select_paged_decode
 from flaggems_vllm.ops.qwen4.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention,
 )
@@ -90,4 +91,5 @@ __all__ = [
     "qwen4_vendor_qsa_mqa_paged",
     "qwen4_vendor_store_qsa_rows",
     "qsa_prepare",
+    "qsa_select_paged_decode",
 ]
