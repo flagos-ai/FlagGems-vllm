@@ -59,6 +59,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.dequantize_and_gather_k_cache imp
 from flaggems_vllm.runtime.backend._ascend.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_kv_rope_insert import (
+    fused_deepseek_v4_kv_rope_insert,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
@@ -75,9 +78,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import (
+    dispatch_fused_moe_kernel,
     fused_experts_impl,
-    inplace_fused_experts,
-    outplace_fused_experts,
+    invoke_fused_moe_triton_kernel,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_norm_rope import fused_norm_rope
 from flaggems_vllm.runtime.backend._ascend.ops.fused_q import fused_q
@@ -87,6 +90,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_qk_norm_rope import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.fused_qk_rmsnorm_rope_gate import (
     fused_qk_rmsnorm_rope_gate,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
+    fused_save_compress_norm,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
@@ -124,6 +130,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.insert_context_kv import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.kda_gate_cumsum import (
     kda_gate_cumsum_triton,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.kda_recoverssm_verify import (
+    kda_recoverssm_verify,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.kpool_state_compress import (
     glm5_next_kpool_state_compress_and_write_cache_triton as kpool_state_compress,
@@ -163,6 +172,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatte
 from flaggems_vllm.runtime.backend._ascend.ops.qsa import qwen4_store_qsa_kv_rows
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_prepare import qsa_prepare
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
+    qsa_select_paged_decode,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.quant_lightning_indexer import (
     quant_lightning_indexer,
 )
@@ -176,9 +188,17 @@ from flaggems_vllm.runtime.backend._ascend.ops.reshape_and_cache_flash import (
 from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
     apply_rotary_pos_emb,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.run_kda_projection_overlap import (
-    run_kda_projection_overlap,
-)
+
+try:
+    from flaggems_vllm.runtime.backend._ascend.ops.run_kda_projection_overlap import (
+        run_kda_projection_overlap,
+    )
+except ImportError:  # pragma: no cover - the fused kernels are absent upstream
+
+    def run_kda_projection_overlap(*args, **kwargs):
+        raise RuntimeError("run_kda_projection_overlap requires the fused kernels")
+
+
 from flaggems_vllm.runtime.backend._ascend.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
@@ -187,6 +207,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.scatter_conv_state import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.scatter_kda_state import (
     scatter_kda_state,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_quant import (
+    silu_and_mul_quant,
+    silu_and_mul_quant_out,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_with_clamp import (
     silu_and_mul_with_clamp,
@@ -221,7 +245,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
 from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_temperature import (
     v2_apply_temperature,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
+    w8a8_block_int8_matmul,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
+
+w8a8_block_matmul = w8a8_block_int8_matmul
 
 __all__ = [
     "add_rms_norm",
@@ -244,8 +273,10 @@ __all__ = [
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
+    "dispatch_fused_moe_kernel",
     "draft_watermarking_mask",
     "fused_add_rms_norm",
+    "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_int8_quant",
@@ -258,6 +289,7 @@ __all__ = [
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
+    "fused_save_compress_norm",
     "gather_conv_state",
     "gather_kda_state",
     "gather_sampler_output",
@@ -275,9 +307,10 @@ __all__ = [
     "indexer_epilogue",
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",
-    "inplace_fused_experts",
     "insert_context_kv",
+    "invoke_fused_moe_triton_kernel",
     "kda_gate_cumsum_triton",
+    "kda_recoverssm_verify",
     "kpool_state_compress",
     "kv_rmsnorm_rope_cache",
     "lightning_indexer",
@@ -287,7 +320,6 @@ __all__ = [
     "mhc_post",
     "mhc_pre_broadcast",
     "npu_mhc_pre_clamp_sinkhorn",
-    "outplace_fused_experts",
     "pack_seq_triton",
     "pad_indexer_heads",
     "paged_kv_block_gather",
@@ -298,6 +330,7 @@ __all__ = [
     "ple_state_scatter_",
     "prepare_compressor_workspace",
     "qsa_prepare",
+    "qsa_select_paged_decode",
     "quant_lightning_indexer",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
@@ -311,6 +344,8 @@ __all__ = [
     "scaled_int8_quant",
     "scatter_conv_state",
     "scatter_kda_state",
+    "silu_and_mul_quant",
+    "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
     "skip_layer_norm",
@@ -326,6 +361,8 @@ __all__ = [
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",
+    "w8a8_block_int8_matmul",
+    "w8a8_block_matmul",
 ]
 
 # Former `fused` package exports, now living directly under the vendor package.

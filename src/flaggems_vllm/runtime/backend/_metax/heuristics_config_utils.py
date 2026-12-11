@@ -34,8 +34,42 @@ def select_fp32_varlen_config(default, *, head_size, max_query_len, self_attenti
     return default
 
 
+def fused_save_compress_norm_launch_config_heur(args):
+    """Launch configuration tuned on MetaX C550 core shapes."""
+    num_tokens = args["num_tokens"]
+    compress_ratio = args["COMPRESS_RATIO"]
+
+    if compress_ratio == 1:
+        if num_tokens <= 8:
+            return 1, 4, 1
+        if num_tokens <= 2048:
+            return 2, 1, 1
+        if num_tokens <= 4096:
+            return 4, 1, 1
+        return 2, 1, 1
+
+    if num_tokens <= 8:
+        return 2, 2, 1
+    if num_tokens <= 1024:
+        return 1, 2, 2
+    if num_tokens <= 4096:
+        return 1, 4, 1
+    return 1, 2, 1
+
+
+def fused_save_compress_norm_use_group_state_heur(args):
+    """Use fused group tail stores only where they amortize their metadata."""
+    if args["COMPRESS_RATIO"] != 2:
+        return False
+    return 512 <= args["num_tokens"] <= 1024
+
+
 # Direct defaults; paged D128/D256 resource overrides live in launch_direct.
 HEURISTICS_CONFIGS = {
+    "fused_save_compress_norm": {
+        "LAUNCH_CONFIG": fused_save_compress_norm_launch_config_heur,
+        "USE_GROUP_STATE": fused_save_compress_norm_use_group_state_heur,
+    },
     "mha_fp32_encoder_long": {
         # Keep the native N=16 reduction grouping for sensitive long-context
         # token embeddings, while reducing M and overlapping two stages.
