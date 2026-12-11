@@ -346,10 +346,6 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_metax/ops/try_low_latency_gemm.py": [
-        "tests/test_try_low_latency_gemm_metax.py",
-        "tests/test_try_low_latency_gemm.py",
-    ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
@@ -357,9 +353,6 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
-    "src/flaggems_vllm/runtime/backend/_metax/ops/try_low_latency_gemm.py": [
-        "benchmark/test_try_low_latency_gemm_metax.py",
-    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],
