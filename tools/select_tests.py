@@ -101,6 +101,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_decode.py": [
+        "tests/test_lightning_attention.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_prefill.py": [
+        "tests/test_lightning_attention.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/w8a8_block_fp8_bmm.py": [
         "tests/test_fp8_einsum.py",
         "tests/test_deep_gemm_fp8_o_proj.py",
@@ -355,6 +361,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_decode.py": [
+        "benchmark/test_lightning_attention.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/lightning_attention_prefill.py": [
+        "benchmark/test_lightning_attention.py",
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/w8a8_block_fp8_bmm.py": [
         "benchmark/test_fp8_einsum.py",
