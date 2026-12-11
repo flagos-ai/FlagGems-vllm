@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import os
 import warnings
 
 import pytest
@@ -117,6 +118,11 @@ def test_fused_add_rms_norm(shape, dtype):
         ref_out = utils.to_reference(ref_out, True)
         ref_new_residual = utils.to_reference(ref_new_residual, True)
     else:
+        if not cfg.TO_CPU and os.environ.get("BACKEND") == "nvidia-cuda133":
+            pytest.fail(
+                "NVIDIA CI requires the native _C::fused_add_rms_norm reference; "
+                "the torch formula would otherwise be used."
+            )
         ref_inp = utils.to_reference(inp, True)
         ref_residual = utils.to_reference(residual, True)
         ref_weight = utils.to_reference(weight, True)
