@@ -56,6 +56,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_moe import (  # noqa: F401
 from flaggems_vllm.runtime.backend._hygon.ops.fused_norm_rope import (  # noqa: F401
     fused_norm_rope,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._hygon.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._hygon.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
@@ -114,6 +115,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.run_kda_projection_overlap import 
     run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
+    silu_and_mul_quant,
+    silu_and_mul_quant_out,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
 )
@@ -142,6 +147,7 @@ __all__ = [
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_mla_kv_concat",
     "fused_norm_rope",
+    "fused_q",
     "fused_q_cutedsl",
     "fused_q_kv_rmsnorm",
     "fused_qk_norm_rope",
@@ -179,6 +185,8 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "silu_and_mul_quant",
+    "silu_and_mul_quant_out",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "triton_ihc_pre",

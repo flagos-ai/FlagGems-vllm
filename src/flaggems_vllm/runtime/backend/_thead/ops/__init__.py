@@ -40,6 +40,9 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
 from flaggems_vllm.runtime.backend._thead.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_indexer_weight_scale import (
+    fused_indexer_weight_scale,
+)
 from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
@@ -75,6 +78,7 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
     get_num_sampled_and_rejected,
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
@@ -83,6 +87,7 @@ from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
     per_token_group_quant_fp8,
 )
 from flaggems_vllm.runtime.backend._thead.ops.persistent_topk import persistent_topk
+from flaggems_vllm.runtime.backend._thead.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._thead.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._thead.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
@@ -106,6 +111,7 @@ __all__ = [
     "flash_mla_with_kvcache",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
+    "fused_indexer_weight_scale",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_mla_kv_concat",
@@ -128,16 +134,20 @@ __all__ = [
     "hc_silu",
     "indexer_k_quant_and_cache",
     "int8_einsum",
+    "mamba_mixer",
     "megapreattention",
     "mhc_pre_broadcast",
     "moe_unpermute",
     "per_token_group_quant_fp8",
     "persistent_topk",
+    "ple_conv",
     "qsa_prepare",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
     "qwen4_hc_inject_combine",
     "run_kda_projection_overlap",
+    "silu_and_mul_quant",
+    "silu_and_mul_quant_out",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "w8a8_block_int8_bmm",
@@ -179,6 +189,10 @@ from flaggems_vllm.runtime.backend._thead.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._thead.ops.moe_sum import moe_sum  # noqa: E402
 from flaggems_vllm.runtime.backend._thead.ops.qsa_attention import (  # noqa: E402
     qsa_sparse_paged_attention,
+)
+from flaggems_vllm.runtime.backend._thead.ops.silu_and_mul_quant import (  # noqa: E402
+    silu_and_mul_quant,
+    silu_and_mul_quant_out,
 )
 
 __all__ += [

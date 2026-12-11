@@ -208,6 +208,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.scatter_conv_state import (
 from flaggems_vllm.runtime.backend._ascend.ops.scatter_kda_state import (
     scatter_kda_state,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_quant import (
+    silu_and_mul_quant,
+    silu_and_mul_quant_out,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_with_clamp import (
     silu_and_mul_with_clamp,
     silu_and_mul_with_clamp_out,
@@ -335,6 +339,8 @@ __all__ = [
     "scaled_int8_quant",
     "scatter_conv_state",
     "scatter_kda_state",
+    "silu_and_mul_quant",
+    "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
     "skip_layer_norm",
