@@ -226,6 +226,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv import (
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
     sparse_flash_attention,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.swiglu import swiglu
 from flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_decode import (
     top_k_per_row_decode,
@@ -351,6 +354,7 @@ __all__ = [
     "skip_layer_norm",
     "sparse_attn_sharedkv",
     "sparse_flash_attention",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",
     "top_k_per_row_decode",
