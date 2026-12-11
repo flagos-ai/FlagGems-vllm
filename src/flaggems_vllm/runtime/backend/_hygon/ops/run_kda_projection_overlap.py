@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Kimi-K3 TP8 projections on Hygon DTK, using hipBLAS and Triton."""
+"""Kimi-K3 TP8 projections on Hygon DTK, using Triton and the DTK BLAS C API."""
 
-from contextlib import nullcontext
+import ctypes
+from contextlib import ExitStack, nullcontext
 from functools import lru_cache
-from pathlib import Path
+from threading import local
+from weakref import finalize
 
 import torch
 import triton
 import triton.language as tl
 from torch.sparse import SparseSemiStructuredTensor
+from triton import knobs
 
 from flaggems_vllm.utils import libentry
 
@@ -145,63 +148,165 @@ def _fp32_tile(
 
 
 @triton.jit
-def _decode_partial(X, W, P, M: tl.constexpr, N: tl.constexpr, BN: tl.constexpr):
-    tile, part = tl.program_id(0), tl.program_id(1)
+def _bf16_q_tile(X, W, Q, tile, M: tl.constexpr, PARTS: tl.constexpr):
     rows = tl.arange(0, 16)
-    cols = tile * BN + tl.arange(0, BN)
-    acc = _fp32_tile(X, W, rows, cols, part, 0, M, N, BN)
+    cols = tile * 32 + tl.arange(0, 32)
+    kk = tl.arange(0, 256)
+    q = tl.full((16, 32), 0, tl.float32)
+    # Each program owns a full output tile, so the caller stream can run Q
+    # independently while the gate computes its own split-K reduction.
+    for part in range(PARTS):
+        partial = tl.full((16, 32), 0, tl.float32)
+        for block in range(7168 // (PARTS * 256)):
+            k = part * (7168 // PARTS) + block * 256 + kk
+            a = tl.load(X + rows[:, None] * 7168 + k[None, :], rows[:, None] < M, 0)
+            b = tl.load(W + cols[:, None] * 7168 + k[None, :])
+            partial = tl.dot(a, tl.trans(b), partial)
+        q += partial
+    tl.store(Q + rows[:, None] * 6144 + cols[None, :], q, rows[:, None] < M)
+
+
+@triton.jit
+def _small_projection_tile(
+    X, W, OUT, tile, M: tl.constexpr, N: tl.constexpr, ROTATE: tl.constexpr
+):
+    # Eight independent, interleaved SGEMM sums. Each workgroup reduces its
+    # own 32 output columns in DTK order and writes BF16 directly.
+    rows = tl.arange(0, 16)
+    cols = tile * 32 + tl.arange(0, 32)
+    split = tl.arange(0, 8)
+    lane = tl.arange(0, 32)
+    acc = tl.full((8, 16, 32), 0, tl.float32)
+    shift = (tile // 2 % 8) * 2 if ROTATE else 0
+    for i in range(28):
+        k = ((i + shift) % 28) * 256 + split[:, None] * 32 + lane[None, :]
+        a = tl.load(
+            X + rows[None, :, None] * 7168 + k[:, None, :], rows[None, :, None] < M, 0
+        )
+        b = tl.load(
+            W + cols[None, :, None] * 7168 + k[:, None, :], cols[None, :, None] < N, 0
+        )
+        acc = tl.dot(
+            a.to(tl.float32),
+            b.permute(0, 2, 1).to(tl.float32),
+            acc,
+            input_precision="ieee",
+        )
+    index = tl.full((1, 16, 32), 0, tl.int32)
+    total = tl.gather(acc, index, 0)
+    for part in tl.static_range(1, 8):
+        total += tl.gather(acc, index + part, 0)
     tl.store(
-        P + (part * M + rows[:, None]) * N + cols[None, :],
-        acc,
+        OUT + rows[:, None] * N + cols[None, :],
+        tl.reshape(total, (16, 32)),
         (rows[:, None] < M) & (cols[None, :] < N),
     )
 
 
 @triton.jit
-def _packed_partial(X, W, P, M: tl.constexpr, FS: tl.constexpr):
-    tile, part = tl.program_id(0), tl.program_id(1)
-    rows = tl.arange(0, 16)
-    cols = tile * 64 + tl.arange(0, 64)
-    n: tl.constexpr = 6144 + FS
-    if M > 2 and tile < 96:
-        # The dense Q branch benefits from wider contiguous K transactions.
-        acc = tl.full((16, 64), 0, tl.float32)
-        if part < 7:
-            k = part * 1024 + tl.arange(0, 128)
-            for block in range(8):
-                kk = k + 128 * block
-                a = tl.load(
-                    X + rows[:, None] * 7168 + kk[None, :], rows[:, None] < M, 0
-                )
-                b = tl.load(W + cols[:, None] * 7168 + kk[None, :])
-                acc = tl.dot(a, tl.trans(b), acc)
+def _small_q_fa(X, W, Q, FA, M: tl.constexpr, FS: tl.constexpr):
+    tile = tl.program_id(0)
+    if tile < 192:
+        _small_projection_tile(X, W, Q, tile, M, 6144, True)
     else:
-        shift = tl.where(tile < 96, (tile % 8) * 2, 0)
-        acc = _fp32_tile(X, W, rows, cols, part, shift, M, n, 64)
-    tl.store(
-        P + (part * M + rows[:, None]) * n + cols[None, :],
-        acc,
-        (rows[:, None] < M) & (cols[None, :] < n),
-    )
+        _small_projection_tile(X, W + 6144 * 7168, FA, tile - 192, M, FS, False)
 
 
 @triton.jit
-def _wide_gate_partial(X, W, P, M: tl.constexpr):
-    # Four K partitions expose enough work for the narrow 144-column gate.
+def _q_and_gate_partial(X, W, Q, P, M: tl.constexpr):
+    tile = tl.program_id(0)
+    if tile < 192:
+        _bf16_q_tile(X, W, Q, tile, M, 7 if M <= 6 else 4)
+    else:
+        part, n = (tile - 192) // 9, (tile - 192) % 9
+        rows = tl.arange(0, 16)
+        cols = n * 16 + tl.arange(0, 16)
+        gate = _fp32_tile(X, W + 6144 * 7168, rows, cols, part, 0, M, 144, 16)
+        tl.store(
+            P + (part * M + rows[:, None]) * 144 + cols[None, :],
+            gate,
+            rows[:, None] < M,
+        )
+
+
+@triton.jit
+def _decode_q(X, W, Q, M: tl.constexpr, PARTS: tl.constexpr):
+    _bf16_q_tile(X, W, Q, tl.program_id(0), M, PARTS)
+
+
+@triton.jit
+def _wide_gate_partial(X, W, P, M: tl.constexpr, PARTS: tl.constexpr):
+    # Split K to expose enough work for the narrow 144-column gate.
     rows = tl.program_id(1) * 32 + tl.arange(0, 32)
     cols = tl.program_id(0) * 16 + tl.arange(0, 16)
     part = tl.program_id(2)
-    kk = part * 1792 + tl.arange(0, 128)
+    kk = part * (7168 // PARTS) + tl.arange(0, 128)
     a = X + rows[:, None] * 7168 + kk[None, :]
     b = W + cols[:, None] * 7168 + kk[None, :]
     acc = tl.full((32, 16), 0, tl.float32)
-    for _ in range(14):
+    for _ in range(7168 // (PARTS * 128)):
         acc = tl.dot(tl.load(a, rows[:, None] < M, 0), tl.trans(tl.load(b)), acc)
         a += 128
         b += 128
     tl.store(
         P + (part * M + rows[:, None]) * 144 + cols[None, :], acc, rows[:, None] < M
     )
+
+
+@triton.jit
+def _wide_gate(
+    X, W, FB, P, COUNTS, G, FA, M: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr
+):
+    # Each row tile has four K splits. Its last producer has acquired every
+    # partial sum and can immediately run the second projection.
+    row_tile = tl.program_id(1)
+    block = tl.program_id(0)
+    tiles: tl.constexpr = (144 + BN - 1) // BN
+    part, tile = block // tiles, block % tiles
+    rows = row_tile * BM + tl.arange(0, BM)
+    cols = tile * BN + tl.arange(0, BN)
+    k = part * 1792 + tl.arange(0, 128)
+    a = X + rows[:, None] * 7168 + k[None, :]
+    b = W + cols[:, None] * 7168 + k[None, :]
+    acc = tl.full((BM, BN), 0, tl.float32)
+    for _ in range(14):
+        acc = tl.dot(tl.load(a), tl.trans(tl.load(b, cols[:, None] < 144, 0)), acc)
+        a += 128
+        b += 128
+    tl.store(
+        P + (part * M + rows[:, None]) * 144 + cols[None, :], acc, cols[None, :] < 144
+    )
+    tl.debug_barrier()
+    ticket = tl.atomic_add(COUNTS + row_tile, 1, sem="acq_rel", scope="gpu")
+    if ticket == 4 * tiles - 1:
+        lane = tl.arange(0, 128)
+        head = rows[:, None] * 144 + lane[None, :]
+        tail = rows[:, None] * 144 + 128 + tl.arange(0, 16)[None, :]
+        gate = tl.load(P + head)
+        beta = tl.load(P + tail)
+        for i in tl.static_range(1, 4):
+            gate += tl.load(P + i * M * 144 + head)
+            beta += tl.load(P + i * M * 144 + tail)
+        rounded = gate.to(tl.bfloat16)
+        tl.store(FA + head, rounded)
+        tl.store(FA + tail, beta)
+        for i in range(12):
+            col = i * 128 + tl.arange(0, 128)
+            fb = tl.load(FB + col[:, None] * 128 + lane[None, :])
+            tl.store(
+                G + rows[:, None] * 1536 + col[None, :], tl.dot(rounded, tl.trans(fb))
+            )
+        tl.atomic_xchg(COUNTS + row_tile, 0, sem="release", scope="gpu")
+
+
+@lru_cache(maxsize=32)
+def _wide_workspace(device, gate, m):
+    # Allocate and initialize on the stream that owns the buffers. Each launch
+    # finishes the entire reduction before the next launch on that stream.
+    with torch.cuda.device(device), torch.cuda.stream(gate):
+        parts = torch.empty((4 * m, 144), dtype=torch.float32, device=device)
+        counters = torch.zeros((m // 16,), dtype=torch.int32, device=device)
+    return parts, counters, parts.data_ptr(), counters.data_ptr()
 
 
 @triton.jit
@@ -216,7 +321,6 @@ def _gate_tile(
     FS: tl.constexpr,
     PS: tl.constexpr,
     PARTS: tl.constexpr,
-    NEG_FB: tl.constexpr,
 ):
     rows = row_tile * 16 + tl.arange(0, 16)
     cols = col_tile * 32 + tl.arange(0, 32)
@@ -239,8 +343,6 @@ def _gate_tile(
                 beta += tl.load(P + part * M * PS + j, mask, 0)
             tl.store(FA + rows[:, None] * FS + tail[None, :], beta, mask)
     b = tl.load(FB + cols[:, None] * 128 + k[None, :])
-    if NEG_FB:
-        b = -b
     if M <= 14:
         result = tl.dot(
             a.to(tl.float32), tl.trans(b.to(tl.float32)), input_precision="ieee"
@@ -254,358 +356,592 @@ def _gate_tile(
 def _decode_gate_finish(
     P, FB, G, FA, M: tl.constexpr, FS: tl.constexpr, PARTS: tl.constexpr
 ):
-    _gate_tile(
-        P, FB, G, FA, tl.program_id(0), tl.program_id(1), M, FS, FS, PARTS, False
-    )
+    _gate_tile(P, FB, G, FA, tl.program_id(0), tl.program_id(1), M, FS, FS, PARTS)
 
 
-@triton.jit
-def _packed_finish(
-    P, FB, Q, G, FA, M: tl.constexpr, FS: tl.constexpr, NEG_FB: tl.constexpr
-):
-    tile = tl.program_id(0)
-    n: tl.constexpr = 6144 + FS
-    if tile < M * 24:
-        i = tile * 256 + tl.arange(0, 256)
-        j = (i // 6144) * n + i % 6144
-        q = tl.load(P + j)
-        for part in tl.static_range(1, 8):
-            q += tl.load(P + part * M * n + j)
-        tl.store(Q + i, q)
-    else:
-        _gate_tile(P + 6144, FB, G, FA, 0, tile - M * 24, M, FS, n, 8, NEG_FB)
+def _has_launch_hooks():
+    enter = knobs.runtime.launch_enter_hook
+    leave = knobs.runtime.launch_exit_hook
+    return bool(getattr(enter, "calls", enter) or getattr(leave, "calls", leave))
 
 
 @lru_cache(maxsize=256)
-def _decode_launchers(device, m, neg_fb):
-    # Cache programs only. Each launch uses the current tensors and stream.
+def _decode_launchers(device, m):
     bf, fp = torch.bfloat16, torch.float32
     fs = 140 if m == 1 else 144
 
-    def prepare(kernel, types, constants, grid, warps=4):
+    def prepare(kernel, types, constants, grid, warps):
         program = kernel.warmup(
             *types, *constants, grid=grid, num_warps=warps, num_stages=1
         )
-        program._init_handles()
-        return projection_host().Program(program, grid)
+        launch = program[grid]
+        hip = program.run
+        # Keep Triton's hooks and scratch allocator for instrumented launches.
+        # The common HCU kernel has only pointer operands and no profile scratch.
+        if (
+            not hasattr(hip, "launch")
+            or getattr(hip, "profile_scratch_size", None) != 0
+            or getattr(hip, "launch_cooperative_grid", True)
+        ):
+            return lambda stream, *args: launch(*args, *constants, stream=stream)
+        raw = hip.launch
+        function, metadata = program.function, program.packed_metadata
+        gx, gy, gz = grid
 
-    if m <= 6:
-        # The packed grid covers 96 Q tiles and three F_A/beta tiles.
-        packed = prepare(_packed_partial, (bf, bf, fp), (m, fs), (99, 8, 1), warps=2)
+        def run(stream, *args):
+            if _has_launch_hooks():
+                launch(*args, *constants, stream=stream)
+            else:
+                raw(
+                    False,
+                    gx,
+                    gy,
+                    gz,
+                    stream,
+                    function,
+                    None,
+                    metadata,
+                    None,
+                    None,
+                    None,
+                    *args,
+                    *constants,
+                )
+
+        return run
+
+    if m in (32, 64):
+        bm = bn = 16 if m == 32 else 32
+        const = (m, bm, bn)
+        fused = prepare(
+            _wide_gate,
+            (bf, bf, bf, fp, torch.int32, bf, bf),
+            const,
+            (4 * triton.cdiv(144, bn), m // bm, 1),
+            2 if m == 32 else 4,
+        )
+        return _bw_q_gemm(device, m), fused, None
+
+    if m <= 2:
+        project = prepare(_small_q_fa, (bf, bf, bf, bf), (m, fs), (197, 1, 1), 4)
         finish = prepare(
-            _packed_finish, (fp, bf, bf, bf, bf), (m, fs, neg_fb), (m * 24 + 48, 1, 1)
+            _decode_gate_finish, (bf, bf, bf, bf), (m, fs, 1), (1, 48, 1), 4
         )
-        return packed, finish
-    fa = None
+        return None, project, finish
+
     if m <= 14:
-        fa = prepare(_decode_partial, (bf, bf, fp), (m, fs, 16), (9, 8, 1), warps=2)
-    elif m >= 64:
-        fa = prepare(
-            _wide_gate_partial, (bf, bf, fp), (m,), (9, triton.cdiv(m, 32), 4), warps=2
+        project = prepare(_q_and_gate_partial, (bf, bf, bf, fp), (m,), (264, 1, 1), 2)
+        finish = prepare(
+            _decode_gate_finish, (fp, bf, bf, bf), (m, fs, 8), (1, 48, 1), 4
         )
-    parts = 8 if m <= 14 else 4 if m >= 64 else 1
-    gate = prepare(
-        _decode_gate_finish,
-        (fp if parts > 1 else bf, bf, bf, bf),
-        (m, fs, parts),
-        (triton.cdiv(m, 16), 48, 1),
+        return None, project, finish
+
+    q = None
+    if m <= 16:
+        q = prepare(_decode_q, (bf, bf, bf), (m, 4), (192, 1, 1), 2)
+    splits = 7 if m <= 16 else 4
+    partial = prepare(
+        _wide_gate_partial,
+        (bf, bf, fp),
+        (m, splits),
+        (9, triton.cdiv(m, 32), splits),
+        2,
     )
-    return fa, gate
+    finish = prepare(
+        _decode_gate_finish,
+        (fp, bf, bf, bf),
+        (m, fs, splits),
+        (triton.cdiv(m, 16), 48, 1),
+        4,
+    )
+    return q, partial, finish
 
 
-_PROJECTION_HOST_CPP = r"""
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2026 FlagOS Contributors
-#include <ATen/autocast_mode.h>
-#include <ATen/Context.h>
-#include <ATen/hip/EmptyTensor.h>
-#include <ATen/hip/HIPContext.h>
-#include <c10/hip/HIPGuard.h>
-#include <torch/csrc/cuda/Event.h>
-#include <torch/csrc/cuda/Stream.h>
-#include <ATen/core/Tensor.h>
-#include <hipblas/hipblas.h>
-#include <hipblaslt/hipblaslt.h>
-#include <rocblas/rocblas.h>
-#include <torch/csrc/utils/pybind.h>
+class _GateBlasHandle:
+    """A thread-owned BLAS handle bound to one HIP stream."""
 
-#include <array>
-#include <memory>
-#include <string_view>
+    def __init__(self, stream):
+        lib = ctypes.CDLL("libhipblas.so")
+        self.stream = stream
+        self.handle = ctypes.c_void_p()
+        _check_blas(lib.hipblasCreate(ctypes.byref(self.handle)))
+        self._release = finalize(self, lib.hipblasDestroy, self.handle)
+        _check_blas(
+            lib.hipblasSetStream(self.handle, ctypes.c_void_p(stream.cuda_stream))
+        )
 
-namespace {
 
-void check(hipblasStatus_t status) {
-    TORCH_CHECK(status == HIPBLAS_STATUS_SUCCESS, "KDA hipBLAS status ", int(status));
-}
+_gate_blas = local()
 
-template <typename T, auto Create, auto Destroy, typename... Args>
-auto descriptor(Args... args) {
-    T handle = nullptr;
-    check(Create(&handle, args...));
-    return std::unique_ptr<std::remove_pointer_t<T>, decltype(Destroy)>(handle, Destroy);
-}
 
-// The Lt preference changes the reduction order even for the same input and
-// output layouts. Use DTK's heuristic with the configured workspace budget.
-bool lt_gemm(const at::Tensor& a, const at::Tensor& b, at::Tensor& c,
-             hipblasOperation_t ta, hipblasOperation_t tb, int lda, int ldb, int k,
-             hipDataType type, const at::Tensor& workspace, hipStream_t stream) {
-    auto handle = descriptor<hipblasLtHandle_t, hipblasLtCreate, hipblasLtDestroy>();
-    auto op = descriptor<hipblasLtMatmulDesc_t, hipblasLtMatmulDescCreate,
-                         hipblasLtMatmulDescDestroy>(HIPBLAS_COMPUTE_32F, HIP_R_32F);
-    check(hipblasLtMatmulDescSetAttribute(op.get(), HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
-    check(hipblasLtMatmulDescSetAttribute(op.get(), HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
-    const int batches = c.dim() == 3 ? c.size(0) : 1;
-    const int n = c.size(-1), m = c.size(-2);
-    auto layout = [&](const at::Tensor& tensor, int rows, int cols, int ld) {
-        auto desc = descriptor<hipblasLtMatrixLayout_t, hipblasLtMatrixLayoutCreate,
-                               hipblasLtMatrixLayoutDestroy>(type, rows, cols, ld);
-        if (batches > 1) {
-            int64_t stride = tensor.stride(0);
-            check(hipblasLtMatrixLayoutSetAttribute(desc.get(), HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT,
-                                                     &batches, sizeof(batches)));
-            check(hipblasLtMatrixLayoutSetAttribute(desc.get(), HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
-                                                     &stride, sizeof(stride)));
-        }
-        return desc;
-    };
-    auto ad = layout(a, ta == HIPBLAS_OP_T ? k : n, ta == HIPBLAS_OP_T ? n : k, lda);
-    auto bd = layout(b, tb == HIPBLAS_OP_T ? m : k, tb == HIPBLAS_OP_T ? k : m, ldb);
-    auto cd = layout(c, n, m, n);
-    auto pref = descriptor<hipblasLtMatmulPreference_t, hipblasLtMatmulPreferenceCreate,
-                           hipblasLtMatmulPreferenceDestroy>();
-    const uint64_t bytes = workspace.nbytes();
-    check(hipblasLtMatmulPreferenceSetAttribute(pref.get(), HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                 &bytes, sizeof(bytes)));
-    hipblasLtMatmulHeuristicResult_t result{};
-    int count = 0;
-    const auto status = hipblasLtMatmulAlgoGetHeuristic(handle.get(), op.get(), ad.get(), bd.get(),
-        cd.get(), cd.get(), pref.get(), 1, &result, &count);
-    if (status == HIPBLAS_STATUS_NOT_SUPPORTED) return false;
-    check(status);
-    if (!count) return false;
-    const float one = 1, zero = 0;
-    check(hipblasLtMatmul(handle.get(), op.get(), &one, a.data_ptr(), ad.get(), b.data_ptr(), bd.get(),
-        &zero, c.data_ptr(), cd.get(), c.data_ptr(), cd.get(), &result.algo, workspace.data_ptr(), bytes, stream));
-    return true;
-}
+def _gate_handle(stream):
+    owner = getattr(_gate_blas, "owner", None)
+    if owner is None or owner.stream != stream:
+        owner = _gate_blas.owner = _GateBlasHandle(stream)
+    return owner
 
-template <typename T, auto Gemm, auto Batched>
-void real_gemm(hipblasHandle_t handle, hipblasOperation_t ta, hipblasOperation_t tb,
-               const at::Tensor& a, const at::Tensor& b, at::Tensor& c, int lda, int ldb, int k) {
-    const int n = c.size(-1), m = c.size(-2);
-    const T one = 1, zero = 0;
-    if (c.dim() == 3 && c.size(0) > 1) {
-        check(Batched(handle, ta, tb, n, m, k, &one, a.data_ptr<T>(), lda, a.stride(0),
-                      b.data_ptr<T>(), ldb, b.stride(0), &zero, c.data_ptr<T>(), n, c.stride(0), c.size(0)));
-    } else {
-        check(Gemm(handle, ta, tb, n, m, k, &one, a.data_ptr<T>(), lda,
-                   b.data_ptr<T>(), ldb, &zero, c.data_ptr<T>(), n));
-    }
-}
 
-void project(const at::Tensor& a, const at::Tensor& b, at::Tensor c, bool trans_a, bool trans_b,
-             int lda, int ldb, int k, uintptr_t handle_ptr, uintptr_t stream_ptr,
-             const std::optional<at::Tensor>& workspace) {
-    auto handle = reinterpret_cast<hipblasHandle_t>(handle_ptr);
-    auto ta = trans_a ? HIPBLAS_OP_T : HIPBLAS_OP_N;
-    auto tb = trans_b ? HIPBLAS_OP_T : HIPBLAS_OP_N;
-    const auto dtype = c.scalar_type();
-    if (dtype == at::kDouble) {
-        return real_gemm<double, hipblasDgemm, hipblasDgemmStridedBatched>(handle, ta, tb, a, b, c, lda, ldb, k);
-    }
-    const auto type = dtype == at::kBFloat16 ? HIP_R_16BF : dtype == at::kHalf ? HIP_R_16F : HIP_R_32F;
-    if (workspace && lt_gemm(a, b, c, ta, tb, lda, ldb, k, type, *workspace,
-                            reinterpret_cast<hipStream_t>(stream_ptr))) return;
-    if (dtype == at::kFloat) {
-        return real_gemm<float, hipblasSgemm, hipblasSgemmStridedBatched>(handle, ta, tb, a, b, c, lda, ldb, k);
-    }
-    TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16, "Unsupported KDA hipBLAS dtype");
-    const int n = c.size(-1), m = c.size(-2);
-    const float one = 1, zero = 0;
-    if (c.dim() == 3 && c.size(0) > 1) {
-        check(hipblasGemmStridedBatchedEx(handle, ta, tb, n, m, k, &one, a.data_ptr(), type, lda,
-            a.stride(0), b.data_ptr(), type, ldb, b.stride(0), &zero, c.data_ptr(), type, n,
-            c.stride(0), c.size(0), HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-    } else {
-        check(hipblasGemmEx(handle, ta, tb, n, m, k, &one, a.data_ptr(), type, lda, b.data_ptr(),
-            type, ldb, &zero, c.data_ptr(), type, n, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-    }
-}
-namespace py = pybind11;
+def _native_gate_128(handle, xp, wp, fb, fa, g):
+    # The vendor's staggered K traversal in F_A matters at BF16 rounding
+    # boundaries. Feed the complete, 144-column result to the second GEMM.
+    gemm = _hipblas_gemm(torch.bfloat16)
+    dtype = _HIP_TYPE[torch.bfloat16]
+    fa_ptr = fa.data_ptr()
+    _check_blas(
+        gemm(
+            handle,
+            _OP_T,
+            _OP_N,
+            144,
+            128,
+            7168,
+            _ONE,
+            wp + 2 * 6144 * 7168,
+            dtype,
+            7168,
+            xp,
+            dtype,
+            7168,
+            _ZERO,
+            fa_ptr,
+            dtype,
+            144,
+            _COMPUTE_32F,
+            _GEMM_DEFAULT,
+        )
+    )
+    _check_blas(
+        gemm(
+            handle,
+            _OP_T,
+            _OP_N,
+            1536,
+            128,
+            128,
+            _ONE,
+            fb.data_ptr(),
+            dtype,
+            128,
+            fa_ptr,
+            dtype,
+            144,
+            _ZERO,
+            g.data_ptr(),
+            dtype,
+            1536,
+            _COMPUTE_32F,
+            _GEMM_DEFAULT,
+        )
+    )
 
-// The HCU launch ABI takes tensor pointers followed by two scratch pointers.
-// These kernels have neither global nor profiling scratch. Keep the owning
-// Triton program alive for the lifetime of its HIP module and function.
-struct Program {
-    py::object owner;
-    hipFunction_t function;
-    std::array<unsigned, 3> grid;
-    unsigned threads, shared;
-    Program(py::object program, std::array<unsigned, 3> dims)
-        : owner(program), function(reinterpret_cast<hipFunction_t>(program.attr("function").cast<uintptr_t>())),
-          grid(dims) {
-        auto meta = program.attr("metadata");
-        threads = meta.attr("num_warps").cast<unsigned>() * meta.attr("warp_size").cast<unsigned>();
-        shared = meta.attr("shared").cast<unsigned>();
-        TORCH_CHECK(!meta.attr("profile_scratch_size").cast<unsigned>(), "Unexpected KDA scratch");
-    }
-    template <typename... P>
-    void launch(hipStream_t stream, P... pointers) const {
-        uintptr_t scratch = 0;
-        void* args[] = {static_cast<void*>(&pointers)..., &scratch, &scratch};
-        C10_CUDA_CHECK(hipModuleLaunchKernel(function, grid[0], grid[1], grid[2],
-                       threads, 1, 1, shared, stream, args, nullptr));
-    }
-};
 
-// DTK solution indices are local to its installed Tensile library. This
-// workspace-free BF16 solution was measured for the 128-token Q projection.
-// On a different library or architecture let hipBLAS select its usual GEMM.
-bool has_bw_gemm(int device) {
-    static const bool library_matches = []() {
-        char version[128]{};
-        return rocblas_get_version_string(version, sizeof(version)) == rocblas_status_success &&
-               std::string_view(version) == "5.2.0.2e172d3e3-dirty";
-    }();
-    auto arch = std::string_view(at::cuda::getDeviceProperties(device)->gcnArchName);
-    return library_matches && arch.substr(0, arch.find(':')) == "gfx936";
-}
+def _decode_128(x, weight, fb, aux, start, done, caller):
+    empty = torch._C._dynamo.guards._empty_strided_cuda
+    bf = torch.bfloat16
+    q = empty((128, 6144), (6144, 1), bf)
+    g = empty((128, 1536), (1536, 1), bf)
+    fa = empty((128, 144), (144, 1), bf)
+    xp, wp = x.data_ptr(), weight.data_ptr()
+    run_q = _bw_q_gemm(x.device.index, 128)
+    capture = torch.cuda.is_current_stream_capturing()
+    ready = aux is not None and not capture and caller.query()
+    if aux is not None and not ready:
+        start.record(caller)
+    if run_q is None:
+        _decode_gemm(128, 6144, xp, wp, q)
+    else:
+        run_q(xp, wp, q)
+    gate = caller if aux is None else aux
+    if aux is not None:
+        if ready:
+            start.record(aux)
+        elif capture or not start.query():
+            start.wait(aux)
+    try:
+        if capture or aux is None:
+            # Use the framework handle and its graph-managed BLAS workspace.
+            with torch.cuda.stream(gate):
+                _native_gate_128(torch.cuda.current_blas_handle(), xp, wp, fb, fa, g)
+        else:
+            _native_gate_128(_gate_handle(gate).handle, xp, wp, fb, fa, g)
+    finally:
+        if aux is not None:
+            done.record(aux)
+            if capture or not done.query():
+                done.wait(caller)
+    return q, g, fa.as_strided((128, 12), (144, 1), 128)
 
-// All buffers are allocated on the caller stream. Its wait on the gate event
-// also orders reuse of these allocations after the auxiliary kernels.
-py::object decode(const at::Tensor& x, const at::Tensor& w, const at::Tensor& fb,
-                  py::object aux, py::sequence events, py::function prepare) {
-    if (!x.is_cuda() || x.dim() != 2 || w.device() != x.device() || fb.device() != x.device()) return py::none();
-    const auto m = x.size(0);
-    if (m < 1 || m > 128 || x.size(1) != 7168 ||
-        w.sizes() != at::IntArrayRef({6288, 7168}) ||
-        fb.sizes() != at::IntArrayRef({1536, 128})) return py::none();
-    for (auto t : {&x, &w, &fb}) {
-        if (t->layout() != at::kStrided || t->scalar_type() != at::kBFloat16 ||
-            !t->is_contiguous() || (m > 2 && t->is_neg()) || (at::GradMode::is_enabled() && t->requires_grad()) ||
-            reinterpret_cast<uintptr_t>(t->const_data_ptr()) % 16) return py::none();
-    }
-    if (x.stride(0) != 7168 ||
-        at::globalContext().blasPreferredBackend() == at::BlasBackend::Cublaslt ||
-        at::globalContext().allowTF32CuBLAS()) return py::none();
-    const c10::cuda::CUDAGuard guard(x.device());
-    // The native skinny reads physical BF16 storage. Only the single-token
-    // F_B projection observes its logical negative bit.
-    auto kernels = prepare(x.get_device(), m, m == 1 && fb.is_neg()).cast<py::tuple>();
-    const int fs = m == 1 ? 140 : 144;
-    auto alloc = [&](int rows, int cols, at::ScalarType dtype) {
-        return at::Tensor(at::detail::empty_cuda({rows, cols}, dtype, x.device(), c10::MemoryFormat::Contiguous));
-    };
-    auto raw = [](const at::Tensor& t){ return reinterpret_cast<uintptr_t>(t.const_data_ptr()); };
-    const auto caller = c10::cuda::getCurrentCUDAStream(x.get_device());
-    const auto gate = aux.is_none() ? caller : reinterpret_cast<THCPStream*>(aux.ptr())->cuda_stream;
-    if (gate.device_index() != x.get_device()) return py::none();
-    const auto gate_weights = raw(w) + 2LL * 6144 * 7168;
-    auto gemm = [&](int n, uintptr_t weight, at::Tensor& out) {
-        const float one = 1.f, zero = 0.f;
-        auto handle = at::cuda::getCurrentCUDABlasHandle();
-        if (m == 128 && n == 6144 && has_bw_gemm(x.get_device())) {
-            constexpr int solution = 21207;
-            auto status = rocblas_gemm_ex(reinterpret_cast<rocblas_handle>(handle),
-                rocblas_operation_transpose, rocblas_operation_none, n, m, 7168,
-                &one, reinterpret_cast<void*>(weight), rocblas_datatype_bf16_r, 7168,
-                x.const_data_ptr(), rocblas_datatype_bf16_r, 7168, &zero,
-                out.data_ptr(), rocblas_datatype_bf16_r, n, out.data_ptr(), rocblas_datatype_bf16_r, n,
-                rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index, solution, 0);
-            if (status == rocblas_status_success) return;
-            TORCH_CHECK(status == rocblas_status_not_implemented || status == rocblas_status_invalid_value,
-                        "KDA rocBLAS GEMM status ", int(status));
-        }
-        check(hipblasGemmEx(handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
-            n, m, 7168, &one, reinterpret_cast<void*>(weight), HIP_R_16BF, 7168,
-            x.const_data_ptr(), HIP_R_16BF, 7168, &zero, out.data_ptr(), HIP_R_16BF, n,
-            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
-    };
-    at::cuda::CUDAEvent *start = nullptr, *done = nullptr;
-    const bool capture = !aux.is_none() && caller.is_capturing();
-    if (!aux.is_none()) {
-        start = &reinterpret_cast<THCPEvent*>(events[0].ptr())->cuda_event;
-        done = &reinterpret_cast<THCPEvent*>(events[1].ptr())->cuda_event;
-        start->record(caller);
-    }
-    auto q = alloc(m, 6144, at::kBFloat16);
-    if (m > 6 && m < 64) gemm(6144, raw(w), q);
-    auto fa = alloc(m, fs, at::kBFloat16), g = alloc(m, 1536, at::kBFloat16);
-    const int parts = m <= 14 ? 8 : (m >= 64 ? 4 : 1);
-    auto fp = parts > 1 ? alloc(m * parts, m <= 6 ? 6144 + fs : fs, at::kFloat) : fa;
-    // Completed events already satisfy the dependency. Always enqueue the
-    // dependency during capture so subsequent graph replays keep the edge.
-    if (start && (capture || !start->query())) start->block(gate);
-    auto join = [&]() {
-        if (done && (capture || !done->query())) done->block(caller);
-    };
-    try {
-        if (m <= 6) {
-            kernels[0].cast<const Program&>().launch(gate.stream(), raw(x), raw(w), raw(fp));
-            kernels[1].cast<const Program&>().launch(gate.stream(), raw(fp), raw(fb), raw(q), raw(g), raw(fa));
-        } else {
-            if (parts > 1) {
-                kernels[0].cast<const Program&>().launch(gate.stream(), raw(x), gate_weights, raw(fp));
-            } else {
-                c10::cuda::CUDAStreamGuard guard(gate);
-                gemm(fs, gate_weights, fa);
-            }
-            kernels[1].cast<const Program&>().launch(gate.stream(), raw(fp), raw(fb), raw(g), raw(fa));
-        }
-    } catch (...) {
-        if (done) done->record(gate);
-        join();
-        throw;
-    }
-    if (done) done->record(gate);
-    // At larger M, submit the gate first to overlap its two short kernels
-    // with the host setup and execution of the wide Q projection.
-    try {
-        if (m >= 64) gemm(6144, raw(w), q);
-    } catch (...) { join(); throw; }
-    join();
-    return py::make_tuple(q, g, fa.as_strided({m, 12}, {fs, 1}, 128));
-}
-}  // namespace
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    py::class_<Program>(m, "Program").def(py::init<py::object, std::array<unsigned, 3>>());
-    m.def("project", &project);
-    m.def("decode", &decode);
-    m.def("cache_token", [](const at::Tensor& t) {
-        TORCH_CHECK(t.numel() == 0 && t.is_cuda());
-        return at::autocast::cached_cast(at::autocast::get_autocast_dtype(at::kCUDA), t);
-    });
-}
-"""
+@lru_cache(maxsize=None)
+def _bw_q_gemm(device, m):
+    # Tensile solution indices are specific to the installed DTK library.
+    # These workspace-free kernels preserve the native Q reduction on BW1000.
+    solution = {32: 21065, 64: 21068, 128: 21207}.get(m)
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    if solution is None or arch != "gfx936":
+        return None
+    lib = ctypes.CDLL("librocblas.so")
+    version = ctypes.create_string_buffer(128)
+    status = lib.rocblas_get_version_string(version, ctypes.c_size_t(len(version)))
+    if status or version.value != b"5.2.0.2e172d3e3-dirty":
+        return None
+    gemm = lib.rocblas_gemm_ex
+    ptr, i = ctypes.c_void_p, ctypes.c_int
+    gemm.argtypes = (
+        ptr,
+        i,
+        i,
+        i,
+        i,
+        i,
+        ptr,
+        ptr,
+        i,
+        i,
+        ptr,
+        i,
+        i,
+        ptr,
+        ptr,
+        i,
+        i,
+        ptr,
+        i,
+        i,
+        i,
+        i,
+        i,
+        ctypes.c_uint32,
+    )
+    gemm.restype = i
+
+    def run(x_ptr, w_ptr, out):
+        q = out.data_ptr()
+        # rocBLAS datatypes bf16_r and f32_r; solution-index algorithm.
+        status = gemm(
+            torch.cuda.current_blas_handle(),
+            _OP_T,
+            _OP_N,
+            6144,
+            m,
+            7168,
+            _ONE,
+            w_ptr,
+            168,
+            7168,
+            x_ptr,
+            168,
+            7168,
+            _ZERO,
+            q,
+            168,
+            6144,
+            q,
+            168,
+            6144,
+            151,
+            1,
+            solution,
+            0,
+        )
+        if status in (2, 11):  # Unsupported solution or invalid value.
+            _decode_gemm(m, 6144, x_ptr, w_ptr, out)
+        else:
+            _check_blas(status)
+
+    return run
+
+
+def _decode_gemm(m, n, x_ptr, w_ptr, out):
+    gemm = _hipblas_gemm(torch.bfloat16)
+    status = gemm(
+        torch.cuda.current_blas_handle(),
+        _OP_T,
+        _OP_N,
+        n,
+        m,
+        7168,
+        _ONE,
+        w_ptr,
+        _HIP_TYPE[torch.bfloat16],
+        7168,
+        x_ptr,
+        _HIP_TYPE[torch.bfloat16],
+        7168,
+        _ZERO,
+        out.data_ptr(),
+        _HIP_TYPE[torch.bfloat16],
+        n,
+        _COMPUTE_32F,
+        _GEMM_DEFAULT,
+    )
+    _check_blas(status)
+
+
+@lru_cache(maxsize=64)
+def _stream_wrapper(stream_id, device_index, device_type):
+    return torch.cuda.Stream(
+        stream_id=stream_id, device_index=device_index, device_type=device_type
+    )
+
+
+@lru_cache(maxsize=256)
+def _decode_guard(device, m, inference):
+    # Dynamo's tensor guard checks type, dtype, dispatch keys, device, grad,
+    # shape and strides. It stores metadata only, independent of user tensors.
+    sample = torch.empty((0, 0), device=device, dtype=torch.bfloat16)
+    return torch._C._dynamo.guards.TensorGuards(
+        sample,
+        sample,
+        sample,
+        dynamic_dims_sizes=[[m, 7168], [6288, 7168], [1536, 128]],
+        dynamic_dims_strides=[[7168, 1], [7168, 1], [128, 1]],
+    )
+
+
+def _packed_decode(x, weight, fb, aux, start, done):
+    m = x.size(0)
+    fs = 140 if m == 1 else 144
+    caller = _stream_wrapper(*torch._C._cuda_getCurrentStream(x.device.index))
+    if m == 128:
+        return _decode_128(x, weight, fb, aux, start, done, caller)
+    run_q, partial, finish = _decode_launchers(x.device.index, m)
+    gate = caller if aux is None else aux
+    empty = torch._C._dynamo.guards._empty_strided_cuda
+    bf, fp = torch.bfloat16, torch.float32
+    xp, wp = x.data_ptr(), weight.data_ptr()
+    stream = gate.cuda_stream
+    capture = aux is not None and torch.cuda.is_current_stream_capturing()
+    if finish is None:
+        q = empty((m, 6144), (6144, 1), bf)
+        fa = empty((m, 144), (144, 1), bf)
+        g = empty((m, 1536), (1536, 1), bf)
+        # Captured graphs can replay on another stream. Give each graph its own
+        # counters and intermediate storage, with initialization in the graph.
+        if torch.cuda.is_current_stream_capturing():
+            workspace = torch.empty((4 * m, 144), device=x.device, dtype=fp)
+            counters = torch.zeros((m // 16,), device=x.device, dtype=torch.int32)
+            p_ptr, count_ptr = workspace.data_ptr(), counters.data_ptr()
+        else:
+            workspace, counters, p_ptr, count_ptr = _wide_workspace(x.device, gate, m)
+        ready = aux is not None and not capture and caller.query()
+        if aux is not None and not ready:
+            start.record(caller)
+        if run_q is None:
+            _decode_gemm(m, 6144, xp, wp, q)
+        else:
+            run_q(xp, wp, q)
+        if aux is not None:
+            if ready:
+                start.record(aux)
+            elif capture or not start.query():
+                start.wait(aux)
+        try:
+            partial(
+                stream,
+                xp,
+                wp + 2 * 6144 * 7168,
+                fb.data_ptr(),
+                p_ptr,
+                count_ptr,
+                g.data_ptr(),
+                fa.data_ptr(),
+            )
+        finally:
+            if aux is not None:
+                done.record(aux)
+                if capture or not done.query():
+                    done.wait(caller)
+        return q, g, fa.as_strided((m, 12), (144, 1), 128)
+
+    if m <= 14:
+        q = empty((m, 6144), (6144, 1), bf)
+        intermediate = (
+            empty((m, fs), (fs, 1), bf) if m <= 2 else empty((8 * m, fs), (fs, 1), fp)
+        )
+        q_ptr, p_ptr = q.data_ptr(), intermediate.data_ptr()
+        ready = aux is None or (not capture and aux.query())
+        if ready:
+            partial(caller.cuda_stream, xp, wp, q_ptr, p_ptr)
+        fa = intermediate if m <= 2 else empty((m, fs), (fs, 1), bf)
+        g = empty((m, 1536), (1536, 1), bf)
+        if aux is not None:
+            start.record(caller)
+            if capture or not start.query():
+                start.wait(aux)
+        try:
+            if not ready:
+                partial(stream, xp, wp, q_ptr, p_ptr)
+            finish(stream, p_ptr, fb.data_ptr(), g.data_ptr(), fa.data_ptr())
+        finally:
+            if aux is not None:
+                done.record(aux)
+                if capture or not done.query():
+                    done.wait(caller)
+        return q, g, fa.as_strided((m, 12), (fs, 1), 128)
+    splits = 7 if m <= 16 else 4
+    parts = empty((splits * m, fs), (fs, 1), fp)
+    q = empty((m, 6144), (6144, 1), bf)
+    fa = empty((m, fs), (fs, 1), bf)
+    g = empty((m, 1536), (1536, 1), bf)
+    if aux is not None:
+        start.record(caller)
+    if run_q is not None:
+        run_q(caller.cuda_stream, xp, wp, q.data_ptr())
+    else:
+        _decode_gemm(m, 6144, xp, wp, q)
+    if aux is not None and (capture or not start.query()):
+        start.wait(aux)
+    try:
+        partial(stream, xp, wp + 2 * 6144 * 7168, parts.data_ptr())
+        finish(stream, parts.data_ptr(), fb.data_ptr(), g.data_ptr(), fa.data_ptr())
+    finally:
+        if aux is not None:
+            done.record(aux)
+            if capture or not done.query():
+                done.wait(caller)
+    return q, g, fa.as_strided((m, 12), (fs, 1), 128)
+
+
+# DTK's public hipBLAS C ABI. The host handle always follows the current stream.
+_HIP_TYPE = {torch.float32: 0, torch.float16: 2, torch.bfloat16: 14}
+_OP_N, _OP_T = 111, 112
+_COMPUTE_32F, _GEMM_DEFAULT = 2, 160
+_ONE = ctypes.pointer(ctypes.c_float(1))
+_ZERO = ctypes.pointer(ctypes.c_float(0))
+
+
+@lru_cache(maxsize=None)
+def _hipblas_gemm(dtype, batched=False):
+    lib = ctypes.CDLL("libhipblas.so")
+    ptr, integer, stride = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+    header = (ptr, integer, integer, integer, integer, integer)
+    batch_suffix = "StridedBatched" if batched else ""
+    if dtype in (torch.float32, torch.float64):
+        precision = "S" if dtype == torch.float32 else "D"
+        fn = getattr(lib, f"hipblas{precision}gemm{batch_suffix}")
+        matrix = (ptr, integer)
+        tail = ()
+    else:
+        fn = getattr(lib, f"hipblasGemm{batch_suffix}Ex")
+        matrix = (ptr, integer, integer)
+        tail = (integer, integer)
+    if batched:
+        matrix += (stride,)
+        tail = (integer, *tail)
+    fn.argtypes = (*header, ptr, *matrix, *matrix, ptr, *matrix, *tail)
+    fn.restype = integer
+    return fn
+
+
+def _check_blas(status):
+    if status:
+        raise RuntimeError(f"Hygon KDA GEMM failed with status {status}")
+
+
+class _LtAlgorithm(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_uint8 * 16), ("max_workspace", ctypes.c_size_t)]
+
+
+class _LtResult(ctypes.Structure):
+    _fields_ = [
+        ("algo", _LtAlgorithm),
+        ("workspace", ctypes.c_size_t),
+        ("state", ctypes.c_int),
+        ("waves", ctypes.c_float),
+        ("reserved", ctypes.c_int * 4),
+    ]
 
 
 @lru_cache(maxsize=1)
-def projection_host():
-    from torch.utils.cpp_extension import ROCM_HOME, load_inline
+def _hipblaslt():
+    return ctypes.CDLL("libhipblaslt.so")
 
-    if ROCM_HOME is None:
-        raise RuntimeError("Building the Hygon KDA launcher requires the DTK SDK")
-    sdk = Path(ROCM_HOME)
-    return load_inline(
-        name="_fg_kda_hygon_projection",
-        cpp_sources=_PROJECTION_HOST_CPP,
-        no_implicit_headers=True,
-        extra_include_paths=[str(sdk / "include")],
-        extra_cflags=["-O2", "-D__HIP_PLATFORM_AMD__"],
-        extra_ldflags=[
-            f"-L{sdk / 'lib'}",
-            "-lhipblas",
-            "-lhipblaslt",
-            "-lrocblas",
-            "-ltorch_hip",
-            "-lc10_hip",
-            "-lamdhip64",
-        ],
-        with_cuda=False,
-    )
+
+def _lt_projection(a, b, out, ta, tb, lda, ldb, k):
+    lib = _hipblaslt()
+    ptr, ref = ctypes.c_void_p, ctypes.byref
+    m, n = out.shape[-2:]
+    element = _HIP_TYPE[out.dtype]
+    size = torch.backends.cuda.cublaslt_workspace_size()  # allow-torch-compute
+    with ExitStack() as stack:
+
+        def create(kind, *args):
+            handle = ptr()
+            prefix = "hipblasLt" + kind
+            _check_blas(getattr(lib, prefix + "Create")(ref(handle), *args))
+            stack.callback(getattr(lib, prefix + "Destroy"), handle)
+            return handle
+
+        def attr(set_attribute, desc, key, value):
+            size = ctypes.c_size_t(ctypes.sizeof(value))
+            _check_blas(set_attribute(desc, key, ref(value), size))
+
+        handle = create("")
+        op = create("MatmulDesc", _COMPUTE_32F, _HIP_TYPE[torch.float32])
+        attr(lib.hipblasLtMatmulDescSetAttribute, op, 0, ctypes.c_int(ta))
+        attr(lib.hipblasLtMatmulDescSetAttribute, op, 1, ctypes.c_int(tb))
+        layouts = []
+        for t, rows, cols, ld in (
+            (a, k if ta == _OP_T else n, n if ta == _OP_T else k, lda),
+            (b, m if tb == _OP_T else k, k if tb == _OP_T else m, ldb),
+            (out, n, m, n),
+        ):
+            layout = create(
+                "MatrixLayout",
+                element,
+                ctypes.c_uint64(rows),
+                ctypes.c_uint64(cols),
+                ctypes.c_int64(ld),
+            )
+            if out.ndim == 3 and out.size(0) > 1:
+                attr(
+                    lib.hipblasLtMatrixLayoutSetAttribute,
+                    layout,
+                    0,
+                    ctypes.c_int(out.size(0)),
+                )
+                attr(
+                    lib.hipblasLtMatrixLayoutSetAttribute,
+                    layout,
+                    1,
+                    ctypes.c_int64(t.stride(0)),
+                )
+            layouts.append(layout)
+        al, bl, cl = layouts
+        pref = create("MatmulPreference")
+        attr(lib.hipblasLtMatmulPreferenceSetAttribute, pref, 1, ctypes.c_uint64(size))
+        result, count = _LtResult(), ctypes.c_int()
+        status = lib.hipblasLtMatmulAlgoGetHeuristic(
+            handle, op, al, bl, cl, cl, pref, 1, ref(result), ref(count)
+        )
+        if status == 7:  # HIPBLAS_STATUS_NOT_SUPPORTED
+            return False
+        _check_blas(status)
+        if not count.value:
+            return False
+        workspace = out.new_empty((size,), dtype=torch.uint8)
+        target = ptr(out.data_ptr())
+        status = lib.hipblasLtMatmul(
+            handle,
+            op,
+            _ONE,
+            ptr(a.data_ptr()),
+            al,
+            ptr(b.data_ptr()),
+            bl,
+            _ZERO,
+            target,
+            cl,
+            target,
+            cl,
+            ref(result.algo),
+            ptr(workspace.data_ptr()),
+            ctypes.c_size_t(size),
+            ptr(torch.cuda.current_stream(out.device).cuda_stream),
+        )
+        _check_blas(status)
+        return True
 
 
 def _real_projection(x, weight):
@@ -613,31 +949,53 @@ def _real_projection(x, weight):
 
     x = x.clone() if x.is_neg() else x
     weight = weight.clone() if weight.is_neg() else weight
-    out = x.new_empty((*x.shape[:-1], weight.size(-2)))
+    m, k = x.shape[-2:]
+    n = weight.size(-2)
+    out = x.new_empty((*x.shape[:-1], n))
     a, ta, lda = _blas_operand(weight, transpose=False)
     b, tb, ldb = _blas_operand(x, transpose=True)
-    workspace = None
+    ta, tb = (_OP_T if ta else _OP_N), (_OP_T if tb else _OP_N)
     if (
         x.dtype != torch.float64
         and torch.backends.cuda.preferred_blas_library()  # allow-torch-compute
         == torch._C._BlasBackend.Cublaslt
+        and _lt_projection(a, b, out, ta, tb, lda, ldb, k)
     ):
-        # Query the configured hipBLASLt workspace budget in bytes.
-        size = torch.backends.cuda.cublaslt_workspace_size()  # allow-torch-compute
-        workspace = x.new_empty((size,), dtype=torch.uint8)
-    projection_host().project(
-        a,
-        b,
-        out,
+        return out
+    batched = x.ndim == 3 and x.size(0) > 1
+    extended = x.dtype in (torch.float16, torch.bfloat16)
+
+    def matrix(t, ld):
+        args = [t.data_ptr()]
+        if extended:
+            args.append(_HIP_TYPE[x.dtype])
+        args.append(ld)
+        if batched:
+            args.append(t.stride(0))
+        return args
+
+    one, zero = _ONE, _ZERO
+    if x.dtype == torch.float64:
+        one, zero = ctypes.byref(ctypes.c_double(1)), ctypes.byref(ctypes.c_double(0))
+    tail = [x.size(0)] if batched else []
+    if extended:
+        tail.extend((_COMPUTE_32F, _GEMM_DEFAULT))
+    fn = _hipblas_gemm(x.dtype, batched)
+    status = fn(
+        torch.cuda.current_blas_handle(),
         ta,
         tb,
-        lda,
-        ldb,
-        x.size(-1),
-        torch.cuda.current_blas_handle(),
-        torch.cuda.current_stream(x.device).cuda_stream,
-        workspace,
+        n,
+        m,
+        k,
+        one,
+        *matrix(a, lda),
+        *matrix(b, ldb),
+        zero,
+        *matrix(out, n),
+        *tail,
     )
+    _check_blas(status)
     return out
 
 
@@ -960,44 +1318,49 @@ def run_kda_projection_overlap(
     hidden_states, packed_weight, f_b_weight, aux_stream, events
 ):
     x, weight, fb = hidden_states, packed_weight, f_b_weight
+    device = x.device
+    m = x.size(0) if x.ndim else 0
+    compiling = torch.compiler.is_compiling()
     if (
-        not torch.compiler.is_compiling()
-        and type(x) is type(weight) is type(fb) is torch.Tensor
-        and x.dtype == torch.bfloat16
-        and not torch.jit.is_tracing()
+        not compiling
+        and type(x) is torch.Tensor
+        and device.type == "cuda"
+        and 1 <= m <= 128
+        and not torch._C._is_tracing()
         and not torch._C._are_functorch_transforms_active()
         and not torch._C._len_torch_dispatch_stack()
         and torch.autograd.forward_ad._current_level < 0
         and not torch.is_autocast_enabled("cuda")  # allow-torch-compute
+        and _decode_guard(
+            device, m, torch.is_inference_mode_enabled()  # allow-torch-compute
+        ).check(x, weight, fb)
+        and (x.data_ptr() | weight.data_ptr() | fb.data_ptr()) % 16 == 0
         and type(events) in (tuple, list)
         and len(events) == 2
         and (
             aux_stream is None
             or (
                 type(aux_stream) is torch.cuda.Stream
-                and type(events[0]) is torch.cuda.Event
-                and type(events[1]) is torch.cuda.Event
+                and aux_stream.device == device
+                and type(events[0]) is type(events[1]) is torch.cuda.Event
             )
         )
+        and not torch._C._get_cublas_allow_tf32()
+        and torch._C._get_blas_preferred_backend() != torch._C._BlasBackend.Cublaslt
     ):
-        result = projection_host().decode(
-            x, weight, fb, aux_stream, events, _decode_launchers
-        )
-        if result is not None:
-            return result
+        if torch._C._cuda_getDevice() == device.index:
+            return _packed_decode(x, weight, fb, aux_stream, *events)
+        with torch.cuda.device(device):
+            return _packed_decode(x, weight, fb, aux_stream, *events)
+
     if x.device.type != "cuda":
         raise NotImplementedError("KDA projection requires a Hygon device")
     if x.ndim != 2 or weight.ndim != 2 or fb.ndim != 2:
         raise ValueError("KDA projection expects three matrices")
     if weight.device != x.device or fb.device != x.device:
         raise ValueError("KDA projection inputs must share a device")
-    if (
-        aux_stream is not None
-        and not torch.compiler.is_compiling()
-        and aux_stream.device != x.device
-    ):
+    if aux_stream is not None and not compiling and aux_stream.device != device:
         raise ValueError("aux_stream must belong to the input device")
-    m = x.size(0)
     if m == 0:
         raise ValueError("skinny-N requires a positive token count")
     if weight.layout != torch.strided or isinstance(weight, SparseSemiStructuredTensor):
@@ -1022,11 +1385,8 @@ def run_kda_projection_overlap(
         return _mm_projection(a, b)
 
     guard = nullcontext()
-    if (
-        not torch.compiler.is_compiling()
-        and torch.cuda.current_device() != x.device.index
-    ):
-        guard = torch.cuda.device(x.device)
+    if not compiling and torch.cuda.current_device() != device.index:
+        guard = torch.cuda.device(device)
     with guard:
         start, done = events
         if aux_stream is not None:

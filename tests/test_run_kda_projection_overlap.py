@@ -370,7 +370,7 @@ def test_run_kda_projection_overlap(m):
     _assert_outputs(actual, reference, m)
 
 
-@pytest.mark.parametrize("m", (1, 2, 8, 14))
+@pytest.mark.parametrize("m", (1, 2, 8, 14, 16))
 def test_eager_stream_ordering(m):
     args = _inputs(m)
     caller = DEVICE_FN.Stream()
@@ -387,10 +387,11 @@ def test_eager_stream_ordering(m):
                 torch.testing.assert_close(copy, result, rtol=0, atol=0)
 
 
-def test_eager_single_stream():
-    x, packed, fb, _, events = _inputs(3)
+@pytest.mark.parametrize("m", (3, 16))
+def test_eager_single_stream(m):
+    x, packed, fb, _, events = _inputs(m)
     outputs = gems.run_kda_projection_overlap(x, packed, fb, None, events)
-    _assert_outputs(outputs, workload.reference(x, packed, fb), 3)
+    _assert_outputs(outputs, workload.reference(x, packed, fb), m)
     assert all(event.device is None for event in events)
 
 
