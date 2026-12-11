@@ -7,6 +7,10 @@ follow vLLM 0.32's Kimi-K3 NVIDIA implementation
 (``vllm.models.kimi_k3.nvidia.low_latency_gemm.try_low_latency_gemm``); the
 same shapes and token counts are reused here. Outputs are checked against an
 FP32 reference, and against the vLLM 0.32 operator itself when it is importable.
+
+Vendor specializations (Hopper, Hygon BW1000) are resolved through
+``flaggems_vllm.try_low_latency_gemm``; the Hygon suite additionally sweeps
+every served token count because its streaming kernels dispatch by ``M``.
 """
 
 import importlib
@@ -68,6 +72,10 @@ def _is_sm90():
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability() == (9, 0)
     )
+
+
+def _is_hygon():
+    return flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
 
 
 def _make_inputs(num_tokens, n, k):
@@ -180,7 +188,10 @@ def test_hopper_specialization_is_resolved():
     )
 
 
-@pytest.mark.skipif(VLLM_OP is None, reason="vLLM 0.32 operator unavailable")
+@pytest.mark.skipif(
+    VLLM_OP is None or flaggems_vllm.vendor_name != "nvidia",
+    reason="vLLM 0.32 serves these shapes on NVIDIA only",
+)
 @pytest.mark.parametrize("num_tokens, N, K", TOKEN_CASES)
 def test_accuracy_against_vllm(num_tokens, N, K):
     x, weight = _make_inputs(num_tokens, N, K)
@@ -196,7 +207,10 @@ def test_accuracy_against_vllm(num_tokens, N, K):
     torch.testing.assert_close(out, expected, atol=2.0, rtol=2e-2)
 
 
-@pytest.mark.skipif(VLLM_OP is None, reason="vLLM 0.32 operator unavailable")
+@pytest.mark.skipif(
+    VLLM_OP is None or flaggems_vllm.vendor_name != "nvidia",
+    reason="vLLM 0.32 serves these shapes on NVIDIA only",
+)
 def test_vllm_fallback_parity():
     if not _is_sm90():
         pytest.skip("the vLLM table is per device capability; compare on SM90")
@@ -204,3 +218,36 @@ def test_vllm_fallback_parity():
         x, weight = _make_inputs(num_tokens, N, K)
         assert VLLM_OP(x, weight) is None
         assert OP(x, weight) is None
+
+
+@pytest.mark.skipif(
+    not _is_hygon(), reason="the Hygon specialization only loads on BW1000"
+)
+def test_hygon_specialization_is_resolved():
+    assert OP.__module__ == (
+        "flaggems_vllm.runtime.backend._hygon.ops.try_low_latency_gemm"
+    )
+
+
+# Hygon dispatches by token count (M == 1 streaming, 2..8 multi-row streaming,
+# >8 dot kernel), so every served count is exercised, including the padded
+# 3/5/6/7 rows that are not powers of two.
+HYGON_TOKEN_CASES = [
+    (num_tokens, n, k)
+    for (n, k) in SHAPES
+    for num_tokens in sorted(PROJECTIONS[(n, k)])
+]
+
+
+@pytest.mark.skipif(not _is_hygon(), reason="BW1000 full served-token sweep")
+@pytest.mark.parametrize("num_tokens, N, K", HYGON_TOKEN_CASES)
+def test_accuracy_hygon_all_served_token_counts(num_tokens, N, K):
+    x, weight = _make_inputs(num_tokens, N, K)
+
+    out = OP(x, weight)
+
+    assert out is not None
+    ref = (
+        utils.to_reference(x, upcast=True) @ utils.to_reference(weight, upcast=True).t()
+    )
+    utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)

@@ -3563,7 +3563,8 @@ ops:
     (x[M, K] @ weight[N, K].T with M <= 16). Dispatch is by local (N, K) and token
     count, and shapes outside the table return None so callers fall back to F.linear.
     Mirrors vLLM 0.32's try_low_latency_gemm; the Hopper backend runs per-shape
-    tile and split-K configs measured on H100.
+    tile and split-K configs measured on H100, and the Hygon BW1000 backend runs
+    measured streaming kernels for M <= 8 plus tile/split-K configs above that.
   for:
   - vllm.models.kimi_k3.nvidia.low_latency_gemm.try_low_latency_gemm
   labels:

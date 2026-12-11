@@ -24,7 +24,16 @@ into one operator score:
 
 The benchmark harness times with ``triton.testing.do_bench`` (median, L2
 flushed between calls), so the numbers are device time per call.
+
+vLLM ships no Hygon build of this operator (``_low_latency_table()`` is
+``None`` there), so the BW1000 backend is timed on its own and compared with
+``optest/data``'s vLLM 0.32 H800 recording through the same
+``vs_base = (base_ms / gems_ms) / factor`` ruler as the other Hygon
+benchmarks.
 """
+
+import json
+import os
 
 import pytest
 import torch
@@ -32,6 +41,25 @@ import torch
 import flaggems_vllm
 
 from . import base, consts
+from .conftest import Config
+
+
+def _is_hygon():
+    return flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
+
+
+_DEFAULT_HYGON_BASE_DATA = "/home/zhangbin/optest/data/op_vllm_perf_baseline.json"
+
+
+def _ensure_hygon_base_data():
+    """Load the optest vLLM H800 recording so ``vs Base`` is always available."""
+    if Config.base_data is not None:
+        return
+    path = os.environ.get("FLAGGEMS_LLG_BASE_DATA", _DEFAULT_HYGON_BASE_DATA)
+    if os.path.isfile(path):
+        with open(path, "r") as f:
+            Config.base_data = json.load(f)
+        print(f"[base-data] 已加载基线 {path}（等效性能对比）")
 
 
 def addmm_baseline(x, weight, residual):
@@ -87,11 +115,39 @@ class LowLatencyGemmResidualBenchmark(LowLatencyGemmBenchmark):
 
 @pytest.mark.try_low_latency_gemm
 def test_perf_try_low_latency_gemm():
-    """Official score: the public vLLM 0.32 operator on the same shapes."""
-    module = vllm_module()
+    """Official score: vLLM 0.32 on NVIDIA, latency-only elsewhere."""
+    torch_op = None
+    if not _is_hygon():
+        module = vllm_module()
+        torch_op = module.try_low_latency_gemm
     bench = LowLatencyGemmBenchmark(
         op_name="try_low_latency_gemm",
-        torch_op=module.try_low_latency_gemm,
+        torch_op=torch_op,
+        gems_op=flaggems_vllm.try_low_latency_gemm,
+        dtypes=[torch.bfloat16],
+    )
+    bench.run()
+
+
+@pytest.mark.try_low_latency_gemm
+@pytest.mark.skipif(
+    not _is_hygon(),
+    reason="Hygon-only: equivalent performance vs the optest vLLM H800 record",
+)
+def test_perf_try_low_latency_gemm_hygon_vs_base():
+    """Cross-chip equivalent score for the BW1000 specialization.
+
+    ``optest/data/op_vllm_perf_baseline.json`` holds the native vLLM 0.32.0
+    latency on the reference H800 plus the per-chip ``_scaling_factors``. The
+    harness prints ``vs_base = (base_ms / gems_ms) / factor`` with ``factor``
+    the BW1000/H800 bandwidth ratio of the record's bottleneck resource
+    (``mem`` for every shape here), i.e. the same ruler as the other Hygon
+    benchmarks. Override the file with ``FLAGGEMS_LLG_BASE_DATA``.
+    """
+    _ensure_hygon_base_data()
+    bench = LowLatencyGemmBenchmark(
+        op_name="try_low_latency_gemm",
+        torch_op=None,
         gems_op=flaggems_vllm.try_low_latency_gemm,
         dtypes=[torch.bfloat16],
     )
