@@ -52,6 +52,8 @@ TLE_COMMON_FEATURES = (
     "gpu.local_ptr",
 )
 TLE_CLUSTER_FEATURES = (*TLE_COMMON_FEATURES, "remote", "shard_id")
+TLE_SMALL_ALIGN_FEATURES = ("cumsum",)
+TLE_SMALL_ALIGN_MAX_ROUTES = 128
 _TRITON_ALLOCATOR_INSTALLED = False
 TLE_ATOMIC_WARPS_CONFIGS = [
     triton.Config(kwargs={}, num_warps=4),
@@ -854,6 +856,102 @@ def moe_align_block_size_small_grouped(
         MAX_BLOCKS_PER_EXPERT=triton.cdiv(num_routes, block_size),
     )
     return sorted_token_ids, expert_ids, num_tokens_post_pad
+
+
+@triton.jit
+def _moe_align_block_size_tle_small_grouped_kernel(
+    topk_ids_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_pad_ptr,
+    NUM_ROUTES: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_EXPERT: tl.constexpr,
+    BLOCK_ROUTES: tl.constexpr,
+    MAX_BLOCKS: tl.constexpr,
+    NUM_SORTED: tl.constexpr,
+    NUM_EXPERT_IDS: tl.constexpr,
+):
+    expert_offsets = tl.arange(0, BLOCK_EXPERT)
+    expert_mask = expert_offsets < NUM_EXPERTS
+    counts = tl.zeros((BLOCK_EXPERT,), dtype=tl.int32)
+    for route_idx in tl.static_range(0, BLOCK_ROUTES):
+        if route_idx < NUM_ROUTES:
+            expert_id = tl.load(topk_ids_ptr + route_idx).to(tl.int32)
+            counts += tl.where(expert_offsets == expert_id, 1, 0)
+
+    aligned_counts = tl.cdiv(counts, BLOCK_SIZE_M) * BLOCK_SIZE_M
+    starts, total_tokens = tle.cumsum(aligned_counts, 0)
+    tl.store(num_tokens_post_pad_ptr, total_tokens)
+
+    for off in tl.static_range(0, NUM_SORTED, 128):
+        idx = off + tl.arange(0, 128)
+        tl.store(sorted_token_ids_ptr + idx, NUM_ROUTES, mask=idx < NUM_SORTED)
+    for off in tl.static_range(0, NUM_EXPERT_IDS, 128):
+        idx = off + tl.arange(0, 128)
+        tl.store(expert_ids_ptr + idx, 0, mask=idx < NUM_EXPERT_IDS)
+
+    for block_idx in tl.static_range(0, MAX_BLOCKS):
+        block_offset = block_idx * BLOCK_SIZE_M
+        valid_block = expert_mask & (block_offset < aligned_counts)
+        out_idx = starts // BLOCK_SIZE_M + block_idx
+        tl.store(
+            expert_ids_ptr + out_idx,
+            expert_offsets,
+            mask=valid_block & (out_idx < NUM_EXPERT_IDS),
+        )
+
+    ranks = tl.zeros((BLOCK_EXPERT,), dtype=tl.int32)
+    for route_idx in tl.static_range(0, BLOCK_ROUTES):
+        if route_idx < NUM_ROUTES:
+            expert_id = tl.load(topk_ids_ptr + route_idx).to(tl.int32)
+            is_expert = expert_offsets == expert_id
+            rank = tl.sum(tl.where(is_expert, ranks, 0), 0)
+            start = tl.sum(tl.where(is_expert, starts, 0), 0)
+            tl.store(sorted_token_ids_ptr + start + rank, route_idx)
+            ranks += tl.where(is_expert, 1, 0)
+
+
+def moe_align_block_size_tle_small_grouped(
+    topk_ids: torch.Tensor,
+    block_size: int,
+    num_experts: int,
+) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None":
+    """Small-route TLE align path using the TLE exclusive cumsum primitive."""
+    if not HAS_TLE or not hasattr(tle_api, "is_tle_supported"):
+        return None
+    if not tle_api.is_tle_supported(TLE_SMALL_ALIGN_FEATURES):
+        return None
+    num_routes = topk_ids.numel()
+    if num_routes > TLE_SMALL_ALIGN_MAX_ROUTES:
+        return None
+    max_num_tokens_padded = num_routes + num_experts * (block_size - 1)
+    if num_routes < num_experts:
+        max_num_tokens_padded = min(num_routes * block_size, max_num_tokens_padded)
+    sorted_ids = torch.empty(
+        (max_num_tokens_padded,), dtype=torch.int32, device=topk_ids.device
+    )
+    numel_expert_ids = ceil_div(max_num_tokens_padded, block_size)
+    expert_ids = torch.empty(
+        (numel_expert_ids,), dtype=torch.int32, device=topk_ids.device
+    )
+    num_tokens_post_pad = torch.empty((1,), dtype=torch.int32, device=topk_ids.device)
+    _moe_align_block_size_tle_small_grouped_kernel[(1,)](
+        topk_ids,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_pad,
+        NUM_ROUTES=num_routes,
+        NUM_EXPERTS=num_experts,
+        BLOCK_SIZE_M=block_size,
+        BLOCK_EXPERT=triton.next_power_of_2(num_experts),
+        BLOCK_ROUTES=triton.next_power_of_2(num_routes),
+        MAX_BLOCKS=ceil_div(num_routes, block_size),
+        NUM_SORTED=max_num_tokens_padded,
+        NUM_EXPERT_IDS=numel_expert_ids,
+    )
+    return sorted_ids, expert_ids, num_tokens_post_pad
 
 
 def moe_align_block_size_no_tle(

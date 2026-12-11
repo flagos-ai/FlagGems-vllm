@@ -22,7 +22,10 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
+from flaggems_vllm.ops.moe_align_block_size import (
+    moe_align_block_size_no_tle,
+    moe_align_block_size_tle_small_grouped,
+)
 from flaggems_vllm.utils import pointwise_dynamic
 
 
@@ -107,6 +110,15 @@ _HALF_GEMM_TILE_M = 128
 _HALF_GEMM_TILE_K = 64
 _HALF_GEMM2_TILE_N = 256
 _PLAIN_HALF_CONFIG_DTYPES = ("fp16", "bf16")
+# INT8 W8A8 keeps the fused-SiLU GEMM1 below this token count: the extra
+# silu launch dominates at decode sizes (measured Mixtral M=1: 0.56 ms fused
+# vs 0.76 ms unfused), while prefill prefers the unfused 2N GEMM1 (measured
+# Qwen 16384 tokens: 5.89 vs 6.03 ms). Mid-M wide GEMM1 (Mixtral 16..512
+# tokens, N=28672) also loses ~15-20% with the fused GEMM1, so INT8 only
+# fuses decode-sized chunks or narrow outputs.
+_INT8_FUSED_SILU_MAX_TOKENS = 4096
+_INT8_FUSED_SILU_DECODE_TOKENS = 4
+_INT8_FUSED_SILU_MAX_N = 1024
 
 
 @functools.lru_cache(maxsize=1)
@@ -210,6 +222,105 @@ def _apply_qwen_w16a16_tuning(
     return tuned
 
 
+@functools.lru_cache(maxsize=2)
+def _qwen_int8_tuned_config(intermediate: int) -> dict[str, Any]:
+    """Load the measured Qwen INT8 W8A8 prefill tiling from the tune config."""
+    from flaggems_vllm import runtime
+
+    name = f"hygon_fused_moe_qwen_int8_large_i{intermediate}"
+    configs = runtime.get_tuned_config(name)
+    if not configs:
+        raise RuntimeError(f"missing tuned config: {name}")
+    triton_config = configs[0]
+    tuned = dict(triton_config.kwargs)
+    tuned["num_warps"] = triton_config.num_warps
+    tuned["num_stages"] = triton_config.num_stages
+    return tuned
+
+
+def _apply_qwen_int8_tuning(
+    config: dict[str, Any],
+    w1_shape: tuple[int, ...],
+    w2_shape: tuple[int, ...],
+    top_k: int,
+    dtype: str | None,
+    M: int,
+) -> dict[str, Any]:
+    """Use the measured Qwen3.6-35B-A3B INT8 W8A8 prefill tiling.
+
+    Covers the M >= 4096 prefill chunks (E=256, H=2048, intermediate 128/512).
+    The tiling was measured with the fused-SiLU GEMM1 off, matching
+    ``_INT8_FUSED_SILU_MAX_TOKENS``.
+    """
+    if dtype != "int8_w8a8" or M < MOE_GEMM_TUNING_MIN_TOKENS:
+        return config
+    if len(w1_shape) != 3 or len(w2_shape) != 3:
+        return config
+    E1, N1, K1 = w1_shape
+    E2, H, intermediate = w2_shape
+    if (
+        E1 != 256
+        or E2 != 256
+        or H != 2048
+        or K1 != 2048
+        or top_k != 8
+        or intermediate not in (128, 512)
+        or N1 != 2 * intermediate
+    ):
+        return config
+
+    tuned = dict(config)
+    tuned.update(_qwen_int8_tuned_config(intermediate))
+    tuned.pop("PAIR_GATE_UP_DOT", None)
+    return tuned
+
+
+def _apply_small_m_tuning(
+    config: dict[str, Any],
+    w1_shape: tuple[int, ...],
+    w2_shape: tuple[int, ...],
+    top_k: int,
+    dtype: str | None,
+    M: int,
+    gemm_stage: str,
+) -> dict[str, Any]:
+    """Use the measured Mixtral/DeepSeek small-M tiling heuristic."""
+    if dtype not in ("bf16", "fp16") or M > 64:
+        return config
+    if len(w1_shape) != 3 or len(w2_shape) != 3:
+        return config
+    E1, N1, K1 = w1_shape
+    E2, H, intermediate = w2_shape
+    is_mixtral = (
+        E1 == 8
+        and E2 == 8
+        and H == 4096
+        and K1 == 4096
+        and intermediate == 14336
+        and top_k == 2
+        and N1 == 2 * intermediate
+    )
+    is_deepseek = (
+        E1 == 256
+        and E2 == 256
+        and H == 7168
+        and K1 == 7168
+        and intermediate == 2048
+        and top_k == 8
+        and N1 == 2 * intermediate
+    )
+    if not (is_mixtral or is_deepseek):
+        return config
+
+    tuned = dict(config)
+    if gemm_stage == "gemm1":
+        tuned.update(BLOCK_SIZE_N=64, BLOCK_SIZE_K=128)
+    else:
+        tuned.update(BLOCK_SIZE_N=64, BLOCK_SIZE_K=64)
+    tuned.pop("PAIR_GATE_UP_DOT", None)
+    return tuned
+
+
 @functools.lru_cache(maxsize=1)
 def try_get_optimal_moe_config(
     w1_shape: tuple[int, ...],
@@ -241,6 +352,23 @@ def try_get_optimal_moe_config(
         enable_gemm_fast_path=enable_gemm_fast_path,
     )
     config = _apply_qwen_w16a16_tuning(
+        config,
+        w1_shape,
+        w2_shape,
+        top_k,
+        dtype,
+        M,
+        gemm_stage,
+    )
+    config = _apply_qwen_int8_tuning(
+        config,
+        w1_shape,
+        w2_shape,
+        top_k,
+        dtype,
+        M,
+    )
+    config = _apply_small_m_tuning(
         config,
         w1_shape,
         w2_shape,
@@ -648,6 +776,7 @@ def _get_config_dtype_str(
     dtype: Optional[torch.dtype] = None,
     use_fp8_w8a8: bool = False,
     use_fp8_w8a16: bool = False,
+    use_int8_w8a8: bool = False,
     use_int8_w8a16: bool = False,
     use_int4_w4a16: bool = False,
     ocp_mx_scheme: str | None = None,
@@ -657,6 +786,10 @@ def _get_config_dtype_str(
         return "fp8_w8a8"
     elif use_fp8_w8a16:
         return "fp8_w8a16"
+    elif use_int8_w8a8:
+        # Floating input activations are quantized inside fused_experts_impl.
+        # Do not select plain-half GEMM paths, which do not apply INT8 scales.
+        return "int8_w8a8"
     elif use_int8_w8a16:
         return "int8_w8a16"
     elif use_int4_w4a16:
@@ -870,19 +1003,155 @@ def _int8_quantize(
         return A_q, scale
 
     elif per_act_token:
-        A_flat = A.reshape(-1, A.size(-1))
-        amax = A_flat.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
-        scale = amax / int8_max
-        A_q = (A_flat.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        A_q = A_q.reshape(A.shape)
-        scale = scale.reshape(A.shape[:-1] + (1,))
-        return A_q, scale
+        A_q, scale = _int8_quantize_per_token_triton(A.reshape(-1, A.size(-1)))
+        return A_q.reshape(A.shape), scale.reshape(A.shape[:-1] + (1,))
 
     else:
         assert A_scale is not None, "int8 per-tensor requires A_scale"
         scale = A_scale.float().view(1, 1) if A_scale.numel() == 1 else A_scale.float()
         A_q = (A.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
         return A_q, A_scale
+
+
+# Widest row the single-pass quantizer keeps resident in registers; wider
+# rows take the two-pass kernel instead.
+_INT8_QUANT_MAX_SINGLE_PASS_K = 8192
+
+
+@triton.jit
+def _round_to_int8_even(x):
+    """Portable round-to-nearest-even for the bounded INT8 quotient."""
+    # Clamp before rounding so the endpoints and Inf are handled explicitly;
+    # for finite inputs this agrees with rounding first, half-way cases
+    # included.  A NaN quotient only arises from a NaN input row, where the
+    # scale is NaN too, so the quantized value is reported as zero.
+    x = tl.where(x == x, x, 0.0)
+    x = tl.minimum(tl.maximum(x, -128.0), 127.0)
+    floor_x = tl.floor(x)
+    fraction = x - floor_x
+    odd = (floor_x.to(tl.int32) & 1) != 0
+    rounded = floor_x + ((fraction > 0.5) | ((fraction == 0.5) & odd)).to(tl.float32)
+    return rounded.to(tl.int8)
+
+
+@triton.jit
+def _per_token_int8_values(x, valid, storage_dtype: tl.constexpr):
+    """Per-row dynamic INT8 scale and quantized values, computed in FP32."""
+    x = x.to(tl.float32)
+    amax = tl.max(tl.where(valid, tl.abs(x), 0.0), axis=0)
+    # tl.max ignores NaN, so recover propagation explicitly: this term is zero
+    # for finite rows and NaN when any valid lane holds NaN.
+    nan_term = tl.sum(tl.where(valid & (x != x), x, 0.0), axis=0)
+    # Form the literal in FP32 first. Triton's low-precision tl.full can
+    # underflow this BF16 clamp constant on the target compiler.
+    eps = tl.full((), 1e-10, tl.float32).to(storage_dtype).to(tl.float32)
+    amax = tl.maximum(amax, eps)
+    amax += nan_term
+    scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
+    # Round-to-nearest division rather than Triton's default approximate
+    # reciprocal, which can land on the wrong side of an INT8 half-way point.
+    return _round_to_int8_even(tl.div_rn(x, scale)), scale
+
+
+@triton.jit
+def _int8_quantize_per_token_kernel(
+    input_ptr,
+    output_ptr,
+    scale_ptr,
+    K: tl.constexpr,
+    stride_im: tl.constexpr,
+    stride_ik: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_K).to(tl.int64)
+    valid = cols < K
+    x = tl.load(input_ptr + row * stride_im + cols * stride_ik, valid, other=0)
+    q, scale = _per_token_int8_values(x, valid, input_ptr.dtype.element_ty)
+    tl.store(output_ptr + row * K + cols, q, valid)
+    tl.store(scale_ptr + row, scale)
+
+
+@triton.jit
+def _int8_quantize_per_token_wide_kernel(
+    input_ptr,
+    output_ptr,
+    scale_ptr,
+    K,
+    stride_im,
+    stride_ik,
+    BLOCK_K: tl.constexpr,
+):
+    """Two-pass variant for rows too wide to hold in one block.
+
+    Reduces over K, then re-reads the row to divide.  Same arithmetic as the
+    single-pass kernel; it just cannot keep the row resident between passes.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    base = input_ptr + row * stride_im
+    storage_dtype: tl.constexpr = input_ptr.dtype.element_ty
+
+    amax = tl.zeros((), tl.float32)
+    nan_term = tl.zeros((), tl.float32)
+    for start in tl.range(0, K, BLOCK_K):
+        cols = start + tl.arange(0, BLOCK_K).to(tl.int64)
+        valid = cols < K
+        x = tl.load(base + cols * stride_ik, valid, other=0).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.where(valid, tl.abs(x), 0.0), axis=0))
+        nan_term += tl.sum(tl.where(valid & (x != x), x, 0.0), axis=0)
+
+    eps = tl.full((), 1e-10, tl.float32).to(storage_dtype).to(tl.float32)
+    amax = tl.maximum(amax, eps) + nan_term
+    scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
+    tl.store(scale_ptr + row, scale)
+
+    for start in tl.range(0, K, BLOCK_K):
+        cols = start + tl.arange(0, BLOCK_K).to(tl.int64)
+        valid = cols < K
+        x = tl.load(base + cols * stride_ik, valid, other=0).to(tl.float32)
+        q = _round_to_int8_even(tl.div_rn(x, scale))
+        tl.store(output_ptr + row * K + cols, q, valid)
+
+
+def _int8_quantize_per_token_triton(
+    A: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Stride-aware 2D dynamic INT8 quantizer; one program per input row."""
+    assert A.ndim == 2, f"per-token INT8 quant expects a 2D input, got {A.ndim}D"
+    assert A.dtype in (
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+    ), f"unsupported per-token INT8 quant input dtype {A.dtype}"
+    M, K = A.shape
+    assert K > 0, f"per-token INT8 quant needs a non-empty row, got K={K}"
+    A_q = torch.empty((M, K), device=A.device, dtype=torch.int8)
+    scale = torch.empty((M, 1), device=A.device, dtype=torch.float32)
+    if M:
+        if K <= _INT8_QUANT_MAX_SINGLE_PASS_K:
+            _int8_quantize_per_token_kernel[(M,)](
+                A,
+                A_q,
+                scale,
+                K,
+                A.stride(0),
+                A.stride(1),
+                BLOCK_K=triton.next_power_of_2(K),
+                num_warps=4 if K <= 2048 else 8,
+            )
+        else:
+            # Wider than one block: reduce and divide in two passes.
+            _int8_quantize_per_token_wide_kernel[(M,)](
+                A,
+                A_q,
+                scale,
+                K,
+                A.stride(0),
+                A.stride(1),
+                BLOCK_K=_INT8_QUANT_MAX_SINGLE_PASS_K,
+                num_warps=8,
+            )
+    return A_q, scale
 
 
 def moe_kernel_quantize_input(
@@ -2001,6 +2270,7 @@ def _fused_experts_impl(
 
     config_dtype = _get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,
+        use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
         use_int4_w4a16=use_int4_w4a16,
         ocp_mx_scheme=ocp_mx_scheme,
@@ -2147,15 +2417,28 @@ def _fused_experts_impl(
         )
 
         if not naive_block_assignment:
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_block_size_no_tle(
+            tle_small = None
+            if (
+                expert_map is None
+                and moe_align_block_size_tle_small_grouped is not None
+            ):
+                tle_small = moe_align_block_size_tle_small_grouped(
                     curr_topk_ids,
                     base_config["BLOCK_SIZE_M"],
                     global_num_experts,
-                    expert_map,
-                    # ignore_invalid_experts=True,
                 )
-            )
+            if tle_small is not None:
+                sorted_token_ids, expert_ids, num_tokens_post_padded = tle_small
+            else:
+                sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                    moe_align_block_size_no_tle(
+                        curr_topk_ids,
+                        base_config["BLOCK_SIZE_M"],
+                        global_num_experts,
+                        expert_map,
+                        # ignore_invalid_experts=True,
+                    )
+                )
         else:
             max_num_tokens_padded = topk_ids.numel() * base_config["BLOCK_SIZE_M"]
             expert_ids = curr_topk_ids.view(-1)
@@ -2171,11 +2454,24 @@ def _fused_experts_impl(
         # structure wins): TP=4 M<=2 (N=256), M=2, and M=16 TP4 (unfused
         # single-pass 2N GEMM1 + separate silu + BM16/W4 + gemm2 BK128:
         # 0.928 -> 0.977).
-        # Fused SiLU only for plain half configs: FP8/INT8 fused GEMM1
-        # halves N_out (single-pass 2N) which halves the grid and starves
-        # the GPU at small M (measured 1.85x slower vs vLLM's unfused).
-        do_fuse_silu = can_use_fused_silu and is_plain_half_config
-        if is_plain_half_config and (
+        # Fused SiLU for plain half configs, and for INT8 W8A8 below
+        # _INT8_FUSED_SILU_MAX_TOKENS when the chunk is decode-sized or the
+        # GEMM1 output is narrow. Measured on benchmark/test_fused_moe_int8.py:
+        # fused wins at M<=4 and for Qwen N=256/1024; it loses for wide
+        # GEMM1 at mid M (Mixtral 16..512 tokens). FP8 stays unfused: fused
+        # GEMM1 halves N_out (single-pass 2N), which halves the grid and
+        # starves the GPU at small M.
+        int8_small_m_fused_silu = (
+            config_dtype == "int8_w8a8"
+            and tokens_in_chunk < _INT8_FUSED_SILU_MAX_TOKENS
+            and (
+                tokens_in_chunk <= _INT8_FUSED_SILU_DECODE_TOKENS
+                or N <= _INT8_FUSED_SILU_MAX_N
+            )
+        )
+        fuse_silu_eligible = is_plain_half_config or int8_small_m_fused_silu
+        do_fuse_silu = can_use_fused_silu and fuse_silu_eligible
+        if fuse_silu_eligible and (
             (tokens_in_chunk <= 2 and (N <= 512 or tokens_in_chunk == 2))
             or (tokens_in_chunk == 16 and N <= 512)
             or (tokens_in_chunk >= 8192 and N == 2048)
