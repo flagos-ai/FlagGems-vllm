@@ -262,6 +262,38 @@
   "chunk_kda_fwd": {
     "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd",
     "shapes": {
+      "[1, 1024, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 217.120007,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.2171200066804886,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 218.848005,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.21884800493717194,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
+      "[1, 16384, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 569.61599,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.5696159899234772,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 565.312028,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.5653120279312134,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
       "[1, 2048, 8, 64]": {
         "torch.bfloat16": {
           "T_us": 211.792,
@@ -274,6 +306,22 @@
           "T_us": 209.887996,
           "bottle_neck_unit": "mem",
           "latency_ms": 0.20988799631595612,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
+      "[1, 256, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 210.096002,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.21009600162506104,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 201.920003,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.20192000269889832,
           "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd",
           "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
         }
@@ -379,6 +427,38 @@
   "chunk_kda_fwd_with_cumulative_g": {
     "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd_with_cumulative_g",
     "shapes": {
+      "[1, 1024, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 160.304002,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.1603040024638176,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd_with_cumulative_g",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 157.343999,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.1573439985513687,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd_with_cumulative_g",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
+      "[1, 16384, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 506.847978,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.5068479776382446,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd_with_cumulative_g",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 503.903985,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.5039039850234985,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd_with_cumulative_g",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
       "[1, 2048, 8, 64]": {
         "torch.bfloat16": {
           "T_us": 156.320006,
@@ -391,6 +471,22 @@
           "T_us": 152.032003,
           "bottle_neck_unit": "mem",
           "latency_ms": 0.1520320028066635,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd_with_cumulative_g",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
+      "[1, 256, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 154.400006,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.15440000593662262,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd_with_cumulative_g",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 152.735993,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.15273599326610565,
           "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_fwd_with_cumulative_g",
           "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
         }
@@ -496,6 +592,38 @@
   "chunk_kda_with_fused_gate_fwd": {
     "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_with_fused_gate_fwd",
     "shapes": {
+      "[1, 1024, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 219.551995,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.21955199539661407,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_with_fused_gate_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 222.304001,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.22230400145053864,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_with_fused_gate_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
+      "[1, 16384, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 496.94401,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.49694401025772095,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_with_fused_gate_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 497.280002,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.4972800016403198,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_with_fused_gate_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
       "[1, 2048, 8, 64]": {
         "torch.bfloat16": {
           "T_us": 251.231998,
@@ -508,6 +636,22 @@
           "T_us": 242.816001,
           "bottle_neck_unit": "mem",
           "latency_ms": 0.2428160011768341,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_with_fused_gate_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
+      "[1, 256, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 217.247993,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.21724799275398254,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_with_fused_gate_fwd",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 211.776003,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.211776003241539,
           "native_api": "vllm.third_party.flash_linear_attention.ops.kda.chunk_kda_with_fused_gate_fwd",
           "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
         }
