@@ -66,6 +66,9 @@ ascend = [
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
 metax = [
+    # C550 vLLM 0.30 uses MetaX torch 2.10 for its native attention references.
+    "flash-mla @ https://repos.metax-tech.com/r/maca-pypi/packages/flash-mla/1.0.1+metax3.9.0.8torch2.10/flash_mla-1.0.1+metax3.9.0.8torch2.10-cp312-cp312-linux_x86_64.whl#sha256=842eb5a6940ffd1ebbae9656b896284e22f533c04f6885337538f19a93f24a80 ; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "flash-attn @ https://repos.metax-tech.com/r/maca-pypi/packages/flash-attn/2.6.3+metax3.9.0.8torch2.10/flash_attn-2.6.3+metax3.9.0.8torch2.10-cp312-cp312-linux_x86_64.whl#sha256=006bedf51877c5a1b01a6790d5688c249c520065b980ef2fcd54d33ac84a32ae ; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
