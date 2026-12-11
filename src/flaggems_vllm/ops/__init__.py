@@ -235,6 +235,7 @@ from flaggems_vllm.ops.minimax_m3_sparse_attn import (
 from flaggems_vllm.ops.moe_align_block_size import (
     moe_align_block_size,
     moe_align_block_size_no_tle,
+    moe_align_block_size_compact,
     moe_align_block_size_triton,
 )
 from flaggems_vllm.ops.moe_sum import moe_sum
@@ -534,6 +535,7 @@ __all__ = [
     "minimax_m3_sparse_attn_decode",
     "MixLayout",
     "moe_align_block_size",
+    "moe_align_block_size_compact",
     "moe_align_block_size_no_tle",
     "moe_align_block_size_triton",
     "moe_permute",

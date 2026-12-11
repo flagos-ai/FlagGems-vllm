@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm import runtime
 from flaggems_vllm.utils import has_triton_tle, libentry, libtuner
 
 if has_triton_tle(3, 6, 0):
@@ -856,6 +857,211 @@ def moe_align_block_size_small_grouped(
     return sorted_token_ids, expert_ids, num_tokens_post_pad
 
 
+@triton.jit
+def _small_route_alignment_impl(
+    IDS,
+    SORTED,
+    EXPERTS,
+    TOTAL,
+    R: tl.constexpr,
+    E: tl.constexpr,
+    BM: tl.constexpr,
+    B: tl.constexpr,
+    EB: tl.constexpr,
+):
+    r = tl.arange(0, B)
+    raw = tl.load(IDS + r, r < R, EB - 1)
+    valid = (r < R) & (raw >= 0) & (raw < E)
+    # Validate int64 IDs before narrowing; an invalid large ID must not wrap.
+    raw = tl.where(valid, raw, EB - 1).to(tl.int32)
+    counts = tl.histogram(raw, EB)
+    e = tl.arange(0, EB)
+    # Remove masked and invalid lanes from the sentinel histogram bin.
+    counts = tl.where(e == EB - 1, counts - tl.sum((~valid).to(tl.int32), 0), counts)
+    counts = tl.where(e < E, counts, 0)
+    padded = tl.cdiv(counts, BM) * BM
+    raw_end = tl.cumsum(counts, 0)
+    pad_end = tl.cumsum(padded, 0)
+    raw_start = raw_end - counts
+    pad_start = pad_end - padded
+    total = tl.sum(padded, 0)
+    tl.store(TOTAL, total)
+    # Stable expert then route order. Sentinel keys sort behind all valid routes.
+    key = tl.where(valid, raw * B + r, 0x7FFFFFFF)
+    key = tl.sort(key, descending=False)
+    owner = tl.minimum(key // B, EB - 1)
+    sorted_valid = key != 0x7FFFFFFF
+    route = key % B
+    position = r - tl.gather(raw_start, owner, 0)
+    destination = tl.gather(pad_start, owner, 0) + position
+    tl.store(SORTED + destination, route, sorted_valid)
+    tl.store(EXPERTS + destination // BM, owner, sorted_valid & (position % BM == 0))
+    # Padding tails are disjoint from valid destinations; no clear/scatter race.
+    for j in range(BM - 1):
+        p = pad_start + counts + j
+        tl.store(SORTED + p, R, (e < E) & (j < padded - counts))
+    return total
+
+
+@triton.jit
+def _moe_align_small_routes_compact(
+    IDS,
+    SORTED,
+    EXPERTS,
+    TOTAL,
+    R: tl.constexpr,
+    E: tl.constexpr,
+    BM: tl.constexpr,
+    B: tl.constexpr,
+    EB: tl.constexpr,
+):
+    """Caller-owned compact buffers; entries beyond the valid prefix are undefined."""
+    _small_route_alignment_impl(IDS, SORTED, EXPERTS, TOTAL, R, E, BM, B, EB)
+
+
+@triton.jit
+def _moe_align_small_routes(
+    IDS,
+    SORTED,
+    EXPERTS,
+    TOTAL,
+    R: tl.constexpr,
+    E: tl.constexpr,
+    BM: tl.constexpr,
+    B: tl.constexpr,
+    EB: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    EXPERT_CAPACITY: tl.constexpr,
+):
+    total = _small_route_alignment_impl(IDS, SORTED, EXPERTS, TOTAL, R, E, BM, B, EB)
+    e = tl.arange(0, EB)
+    # Preserve the complete allocating API, including initialized unused tails.
+    # These addresses are disjoint from the valid/padded prefix above.
+    for base in range(tl.cdiv(CAPACITY, 1024)):
+        tail = base * 1024 + tl.arange(0, 1024)
+        tl.store(SORTED + tail, R, (tail >= total) & (tail < CAPACITY))
+    tl.store(EXPERTS + e, -1, (e >= total // BM) & (e < EXPERT_CAPACITY))
+
+
+def moe_align_block_size_compact(topk_ids, block_size, num_experts, *, out=None):
+    """Align a small MetaX routing batch without materializing unused tails.
+
+    Accept contiguous int32/int64 IDs of shape [M,16], M=2..64, block_size=16
+    and num_experts in {896,1024}. For R=M*16, A=min(R,num_experts), allocate
+    16*(A+(R-A)//16) token slots, A+(R-A)//16 expert slots and one count.
+    One CTA handles at most 1024 routes; this is not a large-batch algorithm.
+
+    IDs outside [0, num_experts) are ignored; their original route positions
+    are never gathered. This policy also handles -1 and large int64 IDs
+    during Graph replay without a host synchronization. Return flat int32 (sorted_ids,
+    block_experts, padded_count). Only the first padded_count entries of
+    sorted_ids and padded_count // block_size entries of block_experts are
+    defined. Padding entries in sorted_ids contain topk_ids.numel().
+    Optional out buffers must be contiguous, on the input device and use
+    separate storage. Their capacities are checked without reading device data.
+    """
+    if runtime.device.vendor_name != "metax" or not topk_ids.is_cuda:
+        raise NotImplementedError("Compact route alignment is qualified on MetaX")
+    if (
+        topk_ids.ndim != 2
+        or topk_ids.shape[1] != 16
+        or not 2 <= topk_ids.shape[0] <= 64
+        or block_size != 16
+        or num_experts not in (896, 1024)
+    ):
+        raise ValueError(
+            "Expected 2..64 tokens, top16, block16 and 896 or 1024 experts"
+        )
+    if topk_ids.dtype not in (torch.int32, torch.int64) or not topk_ids.is_contiguous():
+        raise ValueError("Expected contiguous int32 or int64 route IDs")
+
+    routes = topk_ids.numel()
+    active = min(routes, num_experts)
+    # Tight bound: give one route to every active expert, then each extra
+    # group of block_size routes can add at most one padded block.
+    blocks = active + (routes - active) // block_size
+    sizes = (blocks * block_size, blocks, 1)
+    if out is None:
+        out = tuple(
+            torch.empty(size, dtype=torch.int32, device=topk_ids.device)
+            for size in sizes
+        )
+    else:
+        if len(out) != 3 or any(
+            t.ndim != 1
+            or t.dtype != torch.int32
+            or t.device != topk_ids.device
+            or not t.is_contiguous()
+            or t.numel() < size
+            for t, size in zip(out, sizes)
+        ):
+            raise ValueError(
+                "Expected three sufficiently large contiguous int32 output buffers"
+            )
+        if len({t.untyped_storage().data_ptr() for t in (topk_ids, *out)}) != 4:
+            raise ValueError("Route IDs and compact outputs must use separate storage")
+
+    _moe_align_small_routes_compact[(1,)](
+        topk_ids,
+        *out,
+        routes,
+        num_experts,
+        block_size,
+        triton.next_power_of_2(routes),
+        triton.next_power_of_2(num_experts),
+        num_warps=4,
+    )
+    return out
+
+
+def _small_routes_eligible(topk_ids, block_size, num_experts, expert_map, workspace):
+    return (
+        runtime.device.vendor_name == "metax"
+        and num_experts == 1024
+        and block_size == 16
+        and expert_map is None
+        and workspace is None
+        and topk_ids.ndim == 2
+        and topk_ids.shape[1] == 16
+        and 2 <= topk_ids.shape[0] <= 64
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and topk_ids.is_cuda
+        and topk_ids.is_contiguous()
+    )
+
+
+def _align_small_routes(topk_ids, block_size, num_experts, pad_sorted_ids):
+    routes = topk_ids.numel()
+    capacity = routes + num_experts * (block_size - 1)
+    if pad_sorted_ids:
+        capacity = triton.cdiv(capacity, block_size) * block_size
+    if routes < num_experts:
+        capacity = min(routes * block_size, capacity)
+    sorted_ids = torch.empty(capacity, dtype=torch.int32, device=topk_ids.device)
+    expert_ids = torch.empty(
+        triton.cdiv(capacity, block_size), dtype=torch.int32, device=topk_ids.device
+    )
+    total = torch.empty(1, dtype=torch.int32, device=topk_ids.device)
+    # One CTA handles at most 1024 routes using a histogram and stable sort.
+    # The allocating API also initializes unused tails; compact leaves them alone.
+    _moe_align_small_routes[(1,)](
+        topk_ids,
+        sorted_ids,
+        expert_ids,
+        total,
+        routes,
+        num_experts,
+        block_size,
+        triton.next_power_of_2(routes),
+        triton.next_power_of_2(num_experts),
+        capacity,
+        expert_ids.numel(),
+        num_warps=4,
+        num_stages=1,
+    )
+    return sorted_ids, expert_ids, total
+
+
 def moe_align_block_size_no_tle(
     topk_ids: torch.Tensor,
     block_size: int,
@@ -873,17 +1079,29 @@ def moe_align_block_size_no_tle(
 
     ``workspace`` optionally supplies zero-initialized int32 cumsum/count buffers
     of sizes E+1 and (E+1)*E, allowing callers to initialize them without Torch.
+
+    MetaX uses one CTA for contiguous 2D int32/int64 top16 IDs with 2..64
+    tokens, block_size=16, num_experts=1024, expert_map=None and workspace=None.
+    The specialization ignores invalid expert IDs and initializes both full
+    output buffers, including unused tails. Other configurations use the
+    original four-stage implementation.
     """
-    max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
+    # MetaX specialization: contiguous 2D int32/int64 IDs, 2..64 tokens,
+    # top16, block16, E1024, no expert_map or workspace. Invalid expert IDs
+    # are ignored. Other configurations retain the four-stage path below.
+    num_routes = topk_ids.numel()
+    if 32 <= num_routes <= 1024 and _small_routes_eligible(
+        topk_ids, block_size, num_experts, expert_map, workspace
+    ):
+        return _align_small_routes(topk_ids, block_size, num_experts, pad_sorted_ids)
+    max_num_tokens_padded = num_routes + num_experts * (block_size - 1)
     if pad_sorted_ids:
         max_num_tokens_padded = round_up(max_num_tokens_padded, block_size)
-    if topk_ids.numel() < num_experts:
+    if num_routes < num_experts:
         # Small-batch tightening (same as vLLM): otherwise the
         # (numel + E*(block_size-1)) bound inflates the sorted/expert buffers
         # and the per-block masks of stage1/stage4.
-        max_num_tokens_padded = min(
-            topk_ids.numel() * block_size, max_num_tokens_padded
-        )
+        max_num_tokens_padded = min(num_routes * block_size, max_num_tokens_padded)
     sorted_ids = torch.empty(
         (max_num_tokens_padded,), dtype=torch.int32, device=topk_ids.device
     )

@@ -62,3 +62,4 @@ fused_marlin_moe_w8a16: test_fused_marlin_moe
 pad_trailing_draft_slots: test_speculator
 
 paged_scatter_triton: test_paged_scatter
+moe_align_block_size_compact: test_moe_align_compact_out
