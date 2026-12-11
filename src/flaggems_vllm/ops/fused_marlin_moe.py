@@ -4074,11 +4074,35 @@ def _fused_marlin_moe_w8a16(
         raise ValueError(
             "output must match hidden_states shape, dtype, device, and contiguous layout"
         )
+    if t == 0:
+        return torch.empty_like(hidden_states) if destination is None else destination
+    if (
+        use_fp8
+        and runtime.device.vendor == vendors.NVIDIA
+        and device_info.has_full_hopper_sm_count
+        and group_size == 128
+        and w1_zeros is None
+        and w2_zeros is None
+        and h >= 512
+    ):
+        _, _, fp8_fn = _get_hopper_dispatch()
+        hopper_out = fp8_fn(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            group_size=group_size,
+            inplace=inplace,
+            output=output,
+        )
+        if hopper_out is not None:
+            return hopper_out
     # Accumulate separately even when output aliases the input. Clearing the input
     # before gate-up would destroy the activations needed by every expert.
     result = torch.empty_like(hidden_states)
-    if t == 0:
-        return result if destination is None else destination
     with runtime.torch_device_fn.device(hidden_states.device):
         packed_int8 = (
             not use_fp8
@@ -4207,22 +4231,24 @@ def fused_marlin_moe_w8a16_int8(
 # ----------------------------------------------------------------------------
 # Public entry point: vLLM-aligned wrapper.
 # ----------------------------------------------------------------------------
-_HOPPER_W4A16_DISPATCH = None
+_HOPPER_DISPATCH = None
 
 
-def _get_hopper_w4a16_dispatch():
-    global _HOPPER_W4A16_DISPATCH
-    if _HOPPER_W4A16_DISPATCH is None:
+def _get_hopper_dispatch():
+    global _HOPPER_DISPATCH
+    if _HOPPER_DISPATCH is None:
         from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe import (
             fused_marlin_moe_w4a16_int4_hopper,
             fused_marlin_moe_w4a16_mxfp4_hopper,
+            fused_marlin_moe_w8a16_fp8_hopper,
         )
 
-        _HOPPER_W4A16_DISPATCH = (
+        _HOPPER_DISPATCH = (
             fused_marlin_moe_w4a16_int4_hopper,
             fused_marlin_moe_w4a16_mxfp4_hopper,
+            fused_marlin_moe_w8a16_fp8_hopper,
         )
-    return _HOPPER_W4A16_DISPATCH
+    return _HOPPER_DISPATCH
 
 
 def _run_hopper_w4a16_if_eligible(
@@ -4245,7 +4271,7 @@ def _run_hopper_w4a16_if_eligible(
         runtime.device.vendor == vendors.NVIDIA
         and _get_device_info(hidden_states.device).has_full_hopper_sm_count
     ):
-        int4_fn, mxfp4_fn = _get_hopper_w4a16_dispatch()
+        int4_fn, mxfp4_fn, _ = _get_hopper_dispatch()
         hopper_fn = mxfp4_fn if is_mxfp4 else int4_fn
         return hopper_fn(
             hidden_states=hidden_states,

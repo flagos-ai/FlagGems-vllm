@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hopper (SM90) fused W4A16 (INT4 uint4b8 & MXFP4) MoE kernels."""
+"""Hopper (SM90) fused W4A16 (INT4 uint4b8 & MXFP4) and W8A16 (FP8) MoE kernels."""
 
+from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_launcher import (
+    fused_marlin_moe_w8a16_fp8_hopper,
+)
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.launcher import (
     fused_marlin_moe_w4a16_int4_hopper,
     fused_marlin_moe_w4a16_mxfp4_hopper,
@@ -22,4 +25,5 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.launcher 
 __all__ = [
     "fused_marlin_moe_w4a16_int4_hopper",
     "fused_marlin_moe_w4a16_mxfp4_hopper",
+    "fused_marlin_moe_w8a16_fp8_hopper",
 ]

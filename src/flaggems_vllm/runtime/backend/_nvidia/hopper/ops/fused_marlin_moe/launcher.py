@@ -1134,20 +1134,21 @@ def fused_marlin_moe_w4a16_int4_hopper(
         output=output,
     ):
         return None
-    return _run_hopper_w4a16(
-        hidden_states,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        is_mxfp4=False,
-        group_size=group_size,
-        apply_router_weight_on_input=apply_router_weight_on_input,
-        inplace=inplace,
-        output=output,
-    )
+    with torch.cuda.device(hidden_states.device):
+        return _run_hopper_w4a16(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            is_mxfp4=False,
+            group_size=group_size,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            inplace=inplace,
+            output=output,
+        )
 
 
 def fused_marlin_moe_w4a16_mxfp4_hopper(
@@ -1180,17 +1181,18 @@ def fused_marlin_moe_w4a16_mxfp4_hopper(
         output=output,
     ):
         return None
-    return _run_hopper_w4a16(
-        hidden_states,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        is_mxfp4=True,
-        group_size=group_size,
-        apply_router_weight_on_input=apply_router_weight_on_input,
-        inplace=inplace,
-        output=output,
-    )
+    with torch.cuda.device(hidden_states.device):
+        return _run_hopper_w4a16(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            is_mxfp4=True,
+            group_size=group_size,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            inplace=inplace,
+            output=output,
+        )
