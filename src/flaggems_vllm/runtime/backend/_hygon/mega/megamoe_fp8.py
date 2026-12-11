@@ -180,10 +180,18 @@ class HygonFP8MegaMoELocalScratchPool:
             "ring_a1": ring_rows * _HIDDEN,
             "ring_a1_scale": ring_rows * 4,
             # Ring-indexed in TILE_GATHER Persistent mode (36 MiB instead of 243 MiB for cap=1024).
-            "activation": max(ring_rows * _INTERMEDIATE * 2, decode_padded * _INTERMEDIATE * 4),
+            "activation": max(
+                ring_rows * _INTERMEDIATE * 2, decode_padded * _INTERMEDIATE * 4
+            ),
             "a2": max(padded_rows, decode_padded) * _INTERMEDIATE,
-            "a2_scale": max(padded_rows * (_INTERMEDIATE // 384), decode_padded * (_INTERMEDIATE // 128)) * 4,
-            "activation_peaks": max(padded_rows, decode_padded) * (_INTERMEDIATE // 128) * 4,
+            "a2_scale": max(
+                padded_rows * (_INTERMEDIATE // 384),
+                decode_padded * (_INTERMEDIATE // 128),
+            )
+            * 4,
+            "activation_peaks": max(padded_rows, decode_padded)
+            * (_INTERMEDIATE // 128)
+            * 4,
             "w1_piece_peaks": ring_rows * (_INTERMEDIATE // 128) * 4,
         }
         offsets = {}
@@ -226,7 +234,15 @@ class HygonFP8MegaMoEWorkspace:
     _prepared_weights_class = HygonFP8MegaMoEWeights
     _prepared_w1_k = 64
 
-    def __init__(self, tokens, *, group=None, device=None, _allocate_a1=True, _shared_local_pool=None):
+    def __init__(
+        self,
+        tokens,
+        *,
+        group=None,
+        device=None,
+        _allocate_a1=True,
+        _shared_local_pool=None,
+    ):
         if (
             not isinstance(tokens, int)
             or isinstance(tokens, bool)
@@ -309,6 +325,7 @@ class HygonFP8MegaMoEWorkspace:
         self._counts = empty((_LOCAL_EXPERTS,), i32)
         self._ends = empty((_LOCAL_EXPERTS,), i32)
         self._w2_ends = empty((_LOCAL_EXPERTS,), i32)
+
         def alloc_local(name, shape, dtype):
             if _shared_local_pool is not None:
                 return _shared_local_pool.view(name, shape, dtype, device)
@@ -323,12 +340,18 @@ class HygonFP8MegaMoEWorkspace:
             self._a1_scale = None
         activation_dtype = f32 if self._quant_group == 128 else bf16
         if _allocate_a1:
-            self._activation = alloc_local("activation", (padded_rows, _INTERMEDIATE), activation_dtype)
+            self._activation = alloc_local(
+                "activation", (padded_rows, _INTERMEDIATE), activation_dtype
+            )
         else:
             self._activation = None
         self._a2 = alloc_local("a2", (padded_rows, _INTERMEDIATE), fp8)
-        self._a2_scale = alloc_local("a2_scale", (padded_rows, _INTERMEDIATE // self._quant_group), f32)
-        self._activation_peaks = alloc_local("activation_peaks", (padded_rows, _INTERMEDIATE // 128), f32)
+        self._a2_scale = alloc_local(
+            "a2_scale", (padded_rows, _INTERMEDIATE // self._quant_group), f32
+        )
+        self._activation_peaks = alloc_local(
+            "activation_peaks", (padded_rows, _INTERMEDIATE // 128), f32
+        )
         self._programs = min(_PROGRAMS, max_blocks * (_HIDDEN // 128))
 
         definitions = (
@@ -433,7 +456,9 @@ class HygonFP8MegaMoEWorkspace:
             packed_w2 = pack_w2_panels(w2, 128, 128, 1)
         if getattr(self, "_tile_gather", False):
             if self._graph_mode:
-                return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
+                return self._prepared_weights_class(
+                    (packed_w1, w1_scale, packed_w2, w2_scale)
+                )
             # Both views own W2 bytes; W1 and both scale tensors are shared.
             compact_w2 = pack_w2_panels(w2, 128, 128, 1)
             return self._prepared_weights_class(
@@ -479,7 +504,11 @@ class HygonFP8MegaMoEWorkspace:
         w1_expert_bytes = output_channels * hidden
         w2_expert_bytes = w2.shape[1] * w2.shape[2]
         need_bytes = max(w1_expert_bytes, w2_expert_bytes)
-        if scratch is None or scratch.numel() < need_bytes or scratch.device != w1.device:
+        if (
+            scratch is None
+            or scratch.numel() < need_bytes
+            or scratch.device != w1.device
+        ):
             scratch = torch.empty(need_bytes, dtype=torch.uint8, device=w1.device)
 
         w1_u8 = w1.view(torch.uint8)
@@ -510,7 +539,9 @@ class HygonFP8MegaMoEWorkspace:
             w1_shape = (output_channels // (2 * n), hidden // k, 2, n, k)
             dst_w1_view = w1_buf.view(w1_shape)
             for ex in range(e):
-                panels = w1_u8[ex].reshape(2, output_channels // (2 * n), n, hidden // k, k)
+                panels = w1_u8[ex].reshape(
+                    2, output_channels // (2 * n), n, hidden // k, k
+                )
                 dst_w1_view.copy_(panels.permute(1, 3, 0, 2, 4))
                 w1_u8[ex].view(-1).copy_(w1_buf)
             packed_w1 = w1.view((e,) + w1_shape)
@@ -3053,7 +3084,9 @@ def _p1020_fp8_megamoe(
                 decision = tl.atomic_add(released + 3, 0, sem="acquire", scope="sys")
                 spins = 0
                 while (tl.abs(decision) < epoch) & (spins < LIMIT):
-                    decision = tl.atomic_add(released + 3, 0, sem="acquire", scope="sys")
+                    decision = tl.atomic_add(
+                        released + 3, 0, sem="acquire", scope="sys"
+                    )
                     spins += 1
                 if tl.abs(decision) < epoch:
                     decision = _p1020_publish_epoch(released + 3, epoch, -epoch)
@@ -3193,9 +3226,7 @@ def _p1020_fp8_megamoe(
                                 scope="gpu",
                             )
             block += 1
-    if (TILE_GATHER and (not is_early_w2)) or (
-        (not TILE_GATHER) and pid >= DISPATCH
-    ):
+    if (TILE_GATHER and (not is_early_w2)) or ((not TILE_GATHER) and pid >= DISPATCH):
         # Producers join the W1 work-stealing queue after publishing their last input block.
         # Single atomic inside the loop avoids LLVM TailMerging irreducible CFG (%irr.guard).
         if TILE_GATHER:
@@ -3300,7 +3331,9 @@ def _p1020_fp8_megamoe(
                         else:
                             self_cols = self_panel * 128 + tl.arange(0, 128)
                             tl.store(
-                                activation + slot_rows[:, None] * I + self_cols[None, :],
+                                activation
+                                + slot_rows[:, None] * I
+                                + self_cols[None, :],
                                 z_self,
                                 valid[:, None],
                             )
@@ -3521,7 +3554,12 @@ def _p1020_fp8_megamoe(
                             )
                     if group_ready:
                         tl.debug_barrier()
-                        if TILE_GATHER and M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
+                        if (
+                            TILE_GATHER
+                            and M == 16
+                            and GROUP == 128
+                            and RANK_SLOTS <= 256
+                        ):
                             tl.atomic_xchg(
                                 w1_piece_mask + block * GROUPS + group,
                                 epoch,
@@ -4352,7 +4390,11 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             # Synchronization/epoch masks remain strictly per-workspace (tiny, <32 KiB)
             # so Prefill bitmasks (0..7) can never collide with Decode epoch stamps (1, 2, ...).
             self._w1_piece_mask = torch.zeros_like(self._w1_owner)
-            wpp_shape = (ring_rows, _INTERMEDIATE // 128) if self._tile_gather else self._activation_peaks.shape
+            wpp_shape = (
+                (ring_rows, _INTERMEDIATE // 128)
+                if self._tile_gather
+                else self._activation_peaks.shape
+            )
             if local_scratch_pool is not None:
                 self._w1_piece_peaks = local_scratch_pool.view(
                     "w1_piece_peaks",
@@ -4377,7 +4419,9 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 self._gather_publisher = tiny
             else:
                 self._gather_owners = torch.zeros(
-                    (max_blocks, self._persistent_m), dtype=torch.int32, device=self.device
+                    (max_blocks, self._persistent_m),
+                    dtype=torch.int32,
+                    device=self.device,
                 )
                 self._gather_order = torch.empty_like(self._gather_owners)
                 self._gather_arrivals = torch.empty_like(self._block_input_ready)
@@ -4411,9 +4455,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 (16,) if mask_words else (2, _LOCAL_EXPERTS, _WORLD, tokens * _TOP_K)
             )
             inbox_offset = (
-                triton.cdiv(
-                    2 * _EXPERTS * (1 + mask_words) * torch.int32.itemsize, 256
-                )
+                triton.cdiv(2 * _EXPERTS * (1 + mask_words) * torch.int32.itemsize, 256)
                 * 256
             )
             self._mask_words = mask_words
@@ -4424,9 +4466,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             )
             error = None
             try:
-                self._send_counts = self._route_slab.view(
-                    0, (2, _EXPERTS), torch.int32
-                )
+                self._send_counts = self._route_slab.view(0, (2, _EXPERTS), torch.int32)
                 self._count_peers = self._route_slab.pointers(0)
                 self._send_counts.zero_()
                 self._route_bits = (

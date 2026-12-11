@@ -158,6 +158,9 @@ __all__ = [
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
+    "HygonFP8MegaMoELocalScratchPool",
+    "HygonFP8MegaMoEPersistentWorkspace",
+    "HygonFP8MegaMoEWorkspace",
     "ihc_pre",
     "int8_einsum",
     "lightning_indexer",
@@ -188,9 +191,6 @@ __all__ = [
     "triton_scaled_mm",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
-    "HygonFP8MegaMoELocalScratchPool",
-    "HygonFP8MegaMoEPersistentWorkspace",
-    "HygonFP8MegaMoEWorkspace",
 ]
 
 # Former `fused` package exports, now living directly under the vendor package.

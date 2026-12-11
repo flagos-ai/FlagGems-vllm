@@ -429,11 +429,13 @@ def _run_worker(args):
                     copy_dst.copy_(copy_src)
                 interference_stream.synchronize()
 
-                def submit_interference():
+                def _submit_interference():
                     with torch.cuda.stream(interference_stream):
                         for _ in range(4):
                             torch.matmul(int_a, int_b, out=interference_out)
                             copy_dst.copy_(copy_src)
+
+                submit_interference = _submit_interference
 
             for tokens, inputs, workspace, packed, incumbent in cases:
                 if rank == 0:
@@ -459,7 +461,8 @@ def _run_worker(args):
                         workspace,
                         rank,
                         tokens,
-                        eager_only=args.tile_gather and (not args.graph_mode or tokens > 32),
+                        eager_only=args.tile_gather
+                        and (not args.graph_mode or tokens > 32),
                         expected_outputs=(
                             frozen[tokens][2] if tokens in frozen else None
                         ),
