@@ -3563,9 +3563,11 @@ ops:
     (x[M, K] @ weight[N, K].T with M <= 16). Dispatch is by local (N, K) and token
     count, and shapes outside the table return None so callers fall back to F.linear.
     Mirrors vLLM 0.32's try_low_latency_gemm; the Hopper backend runs per-shape
-    tile and split-K configs measured on H100, and the MThreads backend runs a
-    streaming M=1 dot-product kernel plus per-shape MMA/row-loop configs
-    measured on the MTT S5000.
+    tile and split-K configs measured on H100, the MetaX backend runs C550
+    configs (streaming dot-product for M=1, split-K tl.dot above it), the T-Head
+    PPU backend runs measured stream/dot configs with a cached launcher, and the
+    MThreads backend runs a streaming M=1 dot-product kernel plus per-shape
+    MMA/row-loop configs measured on the MTT S5000.
   for:
   - vllm.models.kimi_k3.nvidia.low_latency_gemm.try_low_latency_gemm
   labels:

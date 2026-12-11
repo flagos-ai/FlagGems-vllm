@@ -7,6 +7,14 @@ follow vLLM 0.32's Kimi-K3 NVIDIA implementation
 (``vllm.models.kimi_k3.nvidia.low_latency_gemm.try_low_latency_gemm``); the
 same shapes and token counts are reused here. Outputs are checked against an
 FP32 reference, and against the vLLM 0.32 operator itself when it is importable.
+
+The same cases also exercise the vendor specializations, which keep the same
+table and guards: the MetaX C550
+(``runtime/backend/_metax/ops/try_low_latency_gemm.py``) and the T-Head PPU
+(``runtime/backend/_thead/ops/try_low_latency_gemm.py``). The module-level
+tests below additionally assert that dispatch resolved to the vendor kernel,
+that the measured C550 config table covers every specialized path there, and
+that the PPU kernels agree with the portable implementation.
 """
 
 import importlib
@@ -72,6 +80,15 @@ def _is_sm90():
 
 def _is_mthreads():
     return flaggems_vllm.vendor_name == "mthreads"
+
+
+def _is_metax():
+    return flaggems_vllm.vendor_name == "metax" and torch.cuda.is_available()
+
+
+def _is_thead():
+    """T-Head PPU: its own streaming/dot kernels, same table and guards."""
+    return flaggems_vllm.vendor_name == "thead" and torch.cuda.is_available()
 
 
 def _make_inputs(num_tokens, n, k):
@@ -189,6 +206,94 @@ def test_mthreads_specialization_is_resolved():
     assert OP.__module__ == (
         "flaggems_vllm.runtime.backend._mthreads.ops.try_low_latency_gemm"
     )
+
+
+@pytest.mark.skipif(
+    not _is_metax(), reason="the MetaX specialization only loads on metax"
+)
+def test_metax_specialization_is_resolved():
+    assert OP.__module__ == (
+        "flaggems_vllm.runtime.backend._metax.ops.try_low_latency_gemm"
+    )
+
+
+@pytest.mark.skipif(not _is_metax(), reason="C550 config coverage")
+def test_metax_split_k_configs_are_exercised():
+    """The C550 table must cover both direct and split-K paths."""
+    impl = importlib.import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.try_low_latency_gemm"
+    )
+    split_configs = [
+        cfg
+        for cfg in list(impl._DP1_CONFIGS.values()) + list(impl._DOT_CONFIGS.values())
+        if cfg[4] > 1
+    ]
+    assert split_configs, "expected at least one split-K config"
+    assert any(cfg[4] == 1 for cfg in impl._DOT_CONFIGS.values())
+
+
+@pytest.mark.skipif(not _is_metax(), reason="C550 config coverage")
+def test_metax_short_k_configs_are_exercised():
+    """Every K=128 projection must route to the short-K kernel."""
+    impl = importlib.import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.try_low_latency_gemm"
+    )
+    short_k = {shape for shape in PROJECTIONS if shape[1] == 128}
+    assert short_k
+    assert short_k <= set(impl._TINY_CONFIGS)
+
+
+@pytest.mark.skipif(not _is_metax(), reason="MetaX path coverage")
+@pytest.mark.parametrize(
+    "num_tokens, N, K",
+    [
+        (8, 1536, 128),  # short-K multi-row dot-product
+        (9, 3072, 128),  # short-K projection, largest served token count
+        (16, 1536, 7168),  # split-K tl.dot
+        (3, 12448, 7168),  # large-N split-K tl.dot
+    ],
+)
+def test_metax_specialized_paths_accuracy(num_tokens, N, K):
+    """Cover the short-K and split-K C550 paths in quick mode too."""
+    x, weight = _make_inputs(num_tokens, N, K)
+
+    out = OP(x, weight)
+
+    assert out is not None
+    ref = (
+        utils.to_reference(x, upcast=True) @ utils.to_reference(weight, upcast=True).t()
+    )
+    utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)
+
+
+@pytest.mark.skipif(
+    not _is_thead(), reason="the PPU specialization only loads on the T-Head PPU"
+)
+def test_thead_specialization_is_resolved():
+    assert OP.__module__ == (
+        "flaggems_vllm.runtime.backend._thead.ops.try_low_latency_gemm"
+    )
+
+
+@pytest.mark.skipif(
+    not _is_thead(), reason="the PPU specialization only loads on the T-Head PPU"
+)
+@pytest.mark.parametrize("num_tokens, N, K", TOKEN_CASES)
+def test_thead_matches_portable_implementation(num_tokens, N, K):
+    """The PPU kernels must serve the same values as the portable ones.
+
+    The two implementations only differ in tiling and accumulation order, so the
+    table lookups, the residual contract and the ``None`` fallback must agree
+    case by case.
+    """
+    x, weight = _make_inputs(num_tokens, N, K)
+
+    expected = generic_try_low_latency_gemm(x, weight)
+    out = OP(x, weight)
+
+    assert (expected is None) == (out is None)
+    assert out is not None
+    torch.testing.assert_close(out, expected, atol=2.0, rtol=2e-2)
 
 
 @pytest.mark.skipif(not _is_mthreads(), reason="MThreads-only token counts")

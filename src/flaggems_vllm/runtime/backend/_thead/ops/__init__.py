@@ -98,6 +98,9 @@ from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import 
 from flaggems_vllm.runtime.backend._thead.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
+from flaggems_vllm.runtime.backend._thead.ops.try_low_latency_gemm import (
+    try_low_latency_gemm,
+)
 from flaggems_vllm.runtime.backend._thead.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
 )
@@ -150,6 +153,7 @@ __all__ = [
     "silu_and_mul_quant_out",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
+    "try_low_latency_gemm",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]
