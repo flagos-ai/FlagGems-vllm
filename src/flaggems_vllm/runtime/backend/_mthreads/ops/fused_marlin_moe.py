@@ -16,24 +16,44 @@
 
 The weight layout matches the generic operator, not Marlin's int32 repack.
 INT4 packs consecutive reduction elements low nibble first with bias eight.
-Both formats share routing, group-scale decoding and A16 matrix multiplication.
-Weights and scales are read on every call, including graph replay.
+Contiguous group-aligned INT4 weights use vectorized int32 register decoding,
+single-launch CTA route alignment for small/medium batches, parallel-route
+decode GEMV for sparse routing, and fused gate/up+SiLU grouped GEMM.
+Weights and scales are read live on every call, including graph replay.
 """
 
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.ops.moe_align_block_size import (
-    moe_align_block_size_no_tle,
-    moe_align_block_size_singleton,
-)
+from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_singleton
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum as _moe_sum
 from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.shape_utils import (
+    align_marlin_routes_no_tle,
+    plan_marlin_token_batch,
+    tensors_overlap,
+)
+
+# Bias constants for magic-number nibble decode into BF16 (2^7 + 8) / FP16 (2^10 + 8).
+_INT4_BF16_MAGIC = tl.constexpr(0x43004300)
+_INT4_FP16_MAGIC = tl.constexpr(0x64006400)
+_ATOMIC_ALIGN_MAX_ROUTES = 4096
+_ATOMIC_ALIGN_MAX_EXPERTS = 1024
+_MAX_WORKSPACE_BYTES = 2 << 30
+
+
+class _Int4Tile(NamedTuple):
+    bn: int
+    bk: int
+    num_warps: int
+    num_stages: int
+    swap_ab: bool
+    n_tiles: int = 1
 
 
 @triton.jit
@@ -42,20 +62,352 @@ def _zero_workspace(X, N: tl.constexpr, B: tl.constexpr):
     tl.store(X + offsets, 0, offsets < N)
 
 
+@triton.jit
+def _atomic_align_kernel(
+    topk_ids_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_pad_ptr,
+    counters_ptr,
+    NUM_EXPERTS: tl.constexpr,
+    NUM_ROUTES: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_EXPERTS: tl.constexpr,
+    BLOCK_ROUTES: tl.constexpr,
+):
+    route_offsets = tl.arange(0, BLOCK_ROUTES)
+    valid_route = route_offsets < NUM_ROUTES
+    ids = tl.load(topk_ids_ptr + route_offsets, mask=valid_route, other=0).to(tl.int32)
+    counts = tl.histogram(ids, BLOCK_EXPERTS, mask=valid_route)
+    padded_counts = tl.cdiv(counts, BLOCK_SIZE_M) * BLOCK_SIZE_M
+    padded_starts = tl.cumsum(padded_counts, 0) - padded_counts
+    tl.store(num_tokens_post_pad_ptr, tl.sum(padded_counts, 0))
+
+    expert_offsets = tl.arange(0, BLOCK_EXPERTS)
+    tl.store(counters_ptr + expert_offsets, 0, mask=expert_offsets < NUM_EXPERTS)
+    tl.debug_barrier()
+    ranks = tl.atomic_add(
+        counters_ptr + ids, 1, mask=valid_route, sem="relaxed", scope="cta"
+    )
+    destinations = tl.gather(padded_starts, ids, axis=0) + ranks
+    tl.store(sorted_token_ids_ptr + destinations, route_offsets, mask=valid_route)
+    tl.store(
+        expert_ids_ptr + destinations // BLOCK_SIZE_M,
+        ids,
+        mask=valid_route & (ranks % BLOCK_SIZE_M == 0),
+    )
+
+    padding_offsets = tl.arange(0, BLOCK_SIZE_M)
+    padding_destinations = (
+        padded_starts[:, None] + counts[:, None] + padding_offsets[None, :]
+    )
+    tl.store(
+        sorted_token_ids_ptr + padding_destinations,
+        NUM_ROUTES,
+        mask=(expert_offsets[:, None] < NUM_EXPERTS)
+        & (padding_offsets[None, :] < (padded_counts - counts)[:, None]),
+    )
+
+
 def _align_routes(ids, bm, experts):
-    """Reuse the four-stage aligner with Triton-initialized scratch storage."""
+    """Align routed token indices into per-expert BM-padded blocks."""
     routes = ids.numel()
-    if routes <= 16:
+    # A single token's top-k experts are distinct, so singleton alignment wastes no grouping.
+    if ids.shape[0] == 1 and routes <= 16:
         return moe_align_block_size_singleton(ids, bm)
-    workspace = torch.empty(
-        ((experts + 1) * (experts + 1),), device=ids.device, dtype=torch.int32
+    if routes <= _ATOMIC_ALIGN_MAX_ROUTES and experts <= _ATOMIC_ALIGN_MAX_EXPERTS:
+        capacity = min(routes * bm, routes + experts * (bm - 1))
+        sorted_ids = ids.new_empty((capacity,), dtype=torch.int32)
+        expert_ids = ids.new_empty((triton.cdiv(capacity, bm),), dtype=torch.int32)
+        num_tokens_post_pad = ids.new_empty((1,), dtype=torch.int32)
+        counters = ids.new_empty((experts,), dtype=torch.int32)
+        _atomic_align_kernel[(1,)](
+            ids,
+            sorted_ids,
+            expert_ids,
+            num_tokens_post_pad,
+            counters,
+            NUM_EXPERTS=experts,
+            NUM_ROUTES=routes,
+            BLOCK_SIZE_M=bm,
+            BLOCK_EXPERTS=max(16, triton.next_power_of_2(experts)),
+            BLOCK_ROUTES=triton.next_power_of_2(max(256, routes)),
+            num_warps=4,
+        )
+        return sorted_ids, expert_ids, num_tokens_post_pad
+    alignment, _ = align_marlin_routes_no_tle(
+        ids,
+        bm,
+        experts,
+        zero_fn=lambda ws: _zero_workspace[(triton.cdiv(ws.numel(), 256),)](
+            ws, ws.numel(), 256
+        ),
     )
-    cumsum = workspace[: experts + 1]
-    counts = workspace[experts + 1 :]
-    _zero_workspace[(triton.cdiv(workspace.numel(), 256),)](
-        workspace, workspace.numel(), 256
+    return alignment
+
+
+@triton.jit
+def _decode_uint4b8_words(
+    word, ROWS: tl.constexpr, COLS: tl.constexpr, DTYPE: tl.constexpr
+):
+    """Decode int32 words of 8 low-nibble-first uint4b8 codes to [ROWS, COLS] biased floats."""
+    magic = _INT4_BF16_MAGIC if DTYPE == tl.bfloat16 else _INT4_FP16_MAGIC
+    pair0 = (word & 0x000F000F) | magic
+    pair1 = ((word >> 4) & 0x000F000F) | magic
+    pair2 = ((word >> 8) & 0x000F000F) | magic
+    pair3 = ((word >> 12) & 0x000F000F) | magic
+    low0 = pair0.to(tl.int16).to(DTYPE, bitcast=True)
+    low1 = pair1.to(tl.int16).to(DTYPE, bitcast=True)
+    low2 = pair2.to(tl.int16).to(DTYPE, bitcast=True)
+    low3 = pair3.to(tl.int16).to(DTYPE, bitcast=True)
+    high0 = (pair0 >> 16).to(tl.int16).to(DTYPE, bitcast=True)
+    high1 = (pair1 >> 16).to(tl.int16).to(DTYPE, bitcast=True)
+    high2 = (pair2 >> 16).to(tl.int16).to(DTYPE, bitcast=True)
+    high3 = (pair3 >> 16).to(tl.int16).to(DTYPE, bitcast=True)
+    even = tl.join(tl.join(low0, high0), tl.join(low2, high2))
+    odd = tl.join(tl.join(low1, high1), tl.join(low3, high3))
+    return tl.reshape(tl.join(even, odd), (ROWS, COLS))
+
+
+@triton.jit
+def _int4_gemm(
+    A,
+    W,
+    S,
+    Weights,
+    Routes,
+    Experts,
+    Padded,
+    C,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    R,
+    TOPK: tl.constexpr,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    GROUP: tl.constexpr,
+    FIRST: tl.constexpr,
+    ROUTER_INPUT: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    N_TILES: tl.constexpr,
+    N_INNER: tl.constexpr,
+):
+    """Vectorized int32-word INT4 grouped GEMM with fused gate/up+SiLU on Stage 1."""
+    if N_INNER:
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+    else:
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+    if pid_m * BM >= tl.load(Padded):
+        return
+    route = tl.load(Routes + pid_m * BM + tl.arange(0, BM)).to(tl.int64)
+    rmask = route < R
+    expert = tl.load(Experts + pid_m).to(tl.int64)
+    dtype: tl.constexpr = A.dtype.element_ty
+    bias = tl.full((), 136.0 if dtype == tl.bfloat16 else 1032.0, dtype)
+    words_k: tl.constexpr = BK // 8
+    rk = tl.arange(0, BK)
+    rw_k = tl.arange(0, words_k)
+    row = route // TOPK if FIRST else route
+    a_base = A + row[:, None] * K + rk[None, :]
+    w_base = W + expert * stride_we + rw_k[None, :]
+    s_base = S + expert * stride_se
+    mul_rw: tl.constexpr = (FIRST and ROUTER_INPUT) or (not FIRST and not ROUTER_INPUT)
+    if mul_rw:
+        rw = tl.load(Weights + route, mask=rmask, other=0.0).to(tl.float32)
+
+    num_k: tl.constexpr = K // BK
+    if N_TILES > 1 and num_k == 2 and not FIRST:
+        # Short-K down projection: keep both activation tiles in registers across N_TILES.
+        a0 = tl.load(a_base, mask=rmask[:, None], other=0.0)
+        a1 = tl.load(a_base + BK, mask=rmask[:, None], other=0.0)
+        grp1: tl.constexpr = BK // GROUP
+        for nt in tl.static_range(N_TILES):
+            n = ((pid_n * N_TILES + nt) * BN + tl.arange(0, BN)).to(tl.int64)
+            w0 = tl.load(w_base + n[:, None] * stride_wn)
+            sc0 = tl.load(s_base + n * stride_sn)
+            q0 = (_decode_uint4b8_words(w0, BN, BK, dtype) - bias) * sc0[:, None]
+            acc = tl.dot(q0, tl.trans(a0)) if SWAP_AB else tl.dot(a0, tl.trans(q0))
+            w1 = tl.load(w_base + n[:, None] * stride_wn + words_k)
+            sc1 = tl.load(s_base + n * stride_sn + grp1)
+            q1 = (_decode_uint4b8_words(w1, BN, BK, dtype) - bias) * sc1[:, None]
+            acc = (
+                tl.dot(q1, tl.trans(a1), acc)
+                if SWAP_AB
+                else tl.dot(a1, tl.trans(q1), acc)
+            )
+            if SWAP_AB:
+                acc = tl.trans(acc)
+            if mul_rw:
+                acc *= rw[:, None]
+            tl.store(
+                C + route[:, None] * N + n[None, :], acc.to(dtype), mask=rmask[:, None]
+            )
+        return
+
+    n = (pid_n * BN + tl.arange(0, BN)).to(tl.int64)
+    w_ptrs = w_base + n[:, None] * stride_wn
+    s_ptrs = s_base + n * stride_sn
+    a_ptrs = a_base
+    if FIRST:
+        wu_ptrs = w_ptrs + N * stride_wn
+        su_ptrs = s_ptrs + N * stride_sn
+        up = tl.zeros((BN, BM) if SWAP_AB else (BM, BN), dtype=tl.float32)
+    acc = tl.zeros((BN, BM) if SWAP_AB else (BM, BN), dtype=tl.float32)
+    for tile in tl.range(num_k):
+        a = tl.load(a_ptrs, mask=rmask[:, None], other=0.0)
+        word = tl.load(w_ptrs)
+        grp = tile * BK // GROUP
+        sc = tl.load(s_ptrs + grp)
+        q = (_decode_uint4b8_words(word, BN, BK, dtype) - bias) * sc[:, None]
+        acc = tl.dot(q, tl.trans(a), acc) if SWAP_AB else tl.dot(a, tl.trans(q), acc)
+        if FIRST:
+            word_u = tl.load(wu_ptrs)
+            sc_u = tl.load(su_ptrs + grp)
+            qu = (_decode_uint4b8_words(word_u, BN, BK, dtype) - bias) * sc_u[:, None]
+            up = tl.dot(qu, tl.trans(a), up) if SWAP_AB else tl.dot(a, tl.trans(qu), up)
+            wu_ptrs += words_k
+        a_ptrs += BK
+        w_ptrs += words_k
+    if SWAP_AB:
+        acc = tl.trans(acc)
+        if FIRST:
+            up = tl.trans(up)
+    if mul_rw:
+        acc *= rw[:, None]
+        if FIRST:
+            up *= rw[:, None]
+    if FIRST:
+        gate = acc.to(dtype).to(tl.float32)
+        up_v = up.to(dtype).to(tl.float32)
+        acc = gate * tl.sigmoid(gate) * up_v
+    tl.store(C + route[:, None] * N + n[None, :], acc.to(dtype), mask=rmask[:, None])
+
+
+@triton.jit
+def _int4_gemv(
+    A,
+    W,
+    S,
+    Weights,
+    Ids,
+    C,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    TOPK: tl.constexpr,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    GROUP: tl.constexpr,
+    FIRST: tl.constexpr,
+    ROUTER_INPUT: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    FUSE_TOPK: tl.constexpr = False,
+):
+    """Vectorized int32-word INT4 GEMV for sparse decode batches."""
+    row = tl.program_id(0).to(tl.int64)
+    offs_n = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
+    offs_k = tl.arange(0, BK)
+    words_k: tl.constexpr = BK // 8
+    rw_k = tl.arange(0, words_k)
+    dtype: tl.constexpr = A.dtype.element_ty
+    bias = tl.full((), 136.0 if dtype == tl.bfloat16 else 1032.0, dtype)
+    total = tl.zeros((BN,), dtype=tl.float32)
+    n_slots: tl.constexpr = TOPK if (FUSE_TOPK and not FIRST) else 1
+    for slot in tl.static_range(n_slots):
+        route = row * TOPK + slot if (FUSE_TOPK and not FIRST) else row
+        expert = tl.load(Ids + route).to(tl.int64)
+        src_row = route // TOPK if FIRST else route
+        a_ptrs = A + src_row * K + offs_k
+        w_ptrs = W + expert * stride_we + offs_n[:, None] * stride_wn + rw_k[None, :]
+        s_ptrs = S + expert * stride_se + offs_n * stride_sn
+        acc = tl.zeros((BN,), dtype=tl.float32)
+        if FIRST:
+            up = tl.zeros((BN,), dtype=tl.float32)
+            wu_ptrs = w_ptrs + N * stride_wn
+            su_ptrs = s_ptrs + N * stride_sn
+        for tile in tl.range(K // BK):
+            a = tl.load(a_ptrs).to(tl.float32)
+            grp = tile * BK // GROUP
+            sc = tl.load(s_ptrs + grp)
+            word = tl.load(w_ptrs)
+            q = (_decode_uint4b8_words(word, BN, BK, dtype) - bias) * sc[:, None]
+            acc += tl.sum(q.to(tl.float32) * a[None, :], axis=1)
+            if FIRST:
+                sc_u = tl.load(su_ptrs + grp)
+                word_u = tl.load(wu_ptrs)
+                qu = (_decode_uint4b8_words(word_u, BN, BK, dtype) - bias) * sc_u[
+                    :, None
+                ]
+                up += tl.sum(qu.to(tl.float32) * a[None, :], axis=1)
+                wu_ptrs += words_k
+            a_ptrs += BK
+            w_ptrs += words_k
+        if (FIRST and ROUTER_INPUT) or (not FIRST and not ROUTER_INPUT):
+            rw = tl.load(Weights + route).to(tl.float32)
+            acc *= rw
+            if FIRST:
+                up *= rw
+        if FIRST:
+            gate = acc.to(dtype).to(tl.float32)
+            up_v = up.to(dtype).to(tl.float32)
+            total = gate * tl.sigmoid(gate) * up_v
+        else:
+            total += acc.to(dtype).to(tl.float32)
+    tl.store(C + row * N + offs_n, total.to(dtype))
+
+
+def _can_use_int4_word_path(w1, w2, s1, s2, k, n, group, quant):
+    return (
+        quant == 0
+        and group >= 64
+        and group % 64 == 0
+        and k % 64 == 0
+        and n % 64 == 0
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and s1.is_contiguous()
+        and s2.is_contiguous()
+        and w1.data_ptr() % 4 == 0
+        and w2.data_ptr() % 4 == 0
     )
-    return moe_align_block_size_no_tle(ids, bm, experts, workspace=(cumsum, counts))
+
+
+def _select_int4_plan(r, e, k, n, group):
+    """Select BM and Stage-1/Stage-2 tile parameters tuned on MTT-S5000."""
+    rpe = r / e
+    bk128_ok = k % 128 == 0 and group % 128 == 0
+    if rpe < 12.0:
+        bm = 16
+        s1_bn = 64
+        s1_bk = 128 if bk128_ok else 64
+        s1 = _Int4Tile(s1_bn, s1_bk, 4, 2, swap_ab=True)
+    elif rpe < 48.0:
+        bm = 32
+        s1_bn = 64
+        s1_bk = 128 if bk128_ok else 64
+        s1 = _Int4Tile(s1_bn, s1_bk, 8, 2, swap_ab=False)
+    else:
+        bm = 64
+        s1_bn = 64
+        s1_bk = 128 if bk128_ok else 64
+        s1 = _Int4Tile(s1_bn, s1_bk, 8, 2, swap_ab=False)
+
+    s2_bn = 128 if k % 128 == 0 else 64
+    if n == 256 and group % 128 == 0 and k % (s2_bn * 2) == 0:
+        s2 = _Int4Tile(s2_bn, 128, 8, 2, swap_ab=True, n_tiles=2)
+    else:
+        s2_stages = 3 if bm >= 32 else 2
+        s2 = _Int4Tile(s2_bn, 64, 8, s2_stages, swap_ab=False, n_tiles=1)
+    return bm, s1, s2
 
 
 @triton.jit
@@ -334,14 +686,152 @@ def _validate(a, w1, w2, s1, s2, tw, ids, output, inplace, group, quant):
             raise ValueError("Output must be contiguous and inference-only")
     target = a if inplace else output
     if target is not None and target.numel():
-        for tensor in (w1, w2, s1, s2, tw, ids):
-            if (
-                tensor.numel()
-                and target.untyped_storage().data_ptr()
-                == tensor.untyped_storage().data_ptr()
-            ):
-                raise ValueError("Output must not alias weights, scales or routing")
+        if any(tensors_overlap(target, tensor) for tensor in (w1, w2, s1, s2, tw, ids)):
+            raise ValueError("Output must not alias weights, scales or routing")
     return m, k, n, e, ids.shape[1]
+
+
+def _run_int4_chunk(
+    hidden_states,
+    w1_i32,
+    w2_i32,
+    w1_scale,
+    w2_scale,
+    topk_weights,
+    topk_ids,
+    out,
+    k,
+    n,
+    e,
+    topk,
+    group_size,
+    apply_router_weight_on_input,
+):
+    m = hidden_states.shape[0]
+    r = m * topk
+    intermediate = torch.empty((r, n), device=out.device, dtype=out.dtype)
+    if r <= e or m <= 4:
+        bn = 16
+        bk1 = 128 if (k % 128 == 0 and group_size % 128 == 0) else 64
+        bk2 = 128 if (n % 128 == 0 and group_size % 128 == 0) else 64
+        # Fuse top-k reduction into Stage 2 for narrow tiny-M decode to avoid
+        # launching a separate moe_sum kernel over a short reduction dimension.
+        fuse_topk = m <= 4 and n <= 512 and topk <= 8
+        _int4_gemv[(r, n // bn)](
+            hidden_states,
+            w1_i32,
+            w1_scale,
+            topk_weights,
+            topk_ids,
+            intermediate,
+            n,
+            k,
+            topk,
+            w1_i32.stride(0),
+            w1_i32.stride(1),
+            w1_scale.stride(0),
+            w1_scale.stride(1),
+            group_size,
+            True,
+            apply_router_weight_on_input,
+            bn,
+            bk1,
+            False,
+            num_warps=4,
+        )
+        if fuse_topk:
+            _int4_gemv[(m, k // bn)](
+                intermediate,
+                w2_i32,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+                out,
+                k,
+                n,
+                topk,
+                w2_i32.stride(0),
+                w2_i32.stride(1),
+                w2_scale.stride(0),
+                w2_scale.stride(1),
+                group_size,
+                False,
+                apply_router_weight_on_input,
+                bn,
+                bk2,
+                True,
+                num_warps=8,
+            )
+            return
+        result = torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
+        _int4_gemv[(r, k // bn)](
+            intermediate,
+            w2_i32,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            result,
+            k,
+            n,
+            topk,
+            w2_i32.stride(0),
+            w2_i32.stride(1),
+            w2_scale.stride(0),
+            w2_scale.stride(1),
+            group_size,
+            False,
+            apply_router_weight_on_input,
+            bn,
+            bk2,
+            False,
+            num_warps=4,
+        )
+        _moe_sum(result, out)
+        return
+
+    result = torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
+
+    bm, s1, s2 = _select_int4_plan(r, e, k, n, group_size)
+    routes, experts, padded = _align_routes(topk_ids, bm, e)
+    m_blocks = triton.cdiv(routes.numel(), bm)
+    for a, w, s, c, first, nk, kk, tile in (
+        (hidden_states, w1_i32, w1_scale, intermediate, True, n, k, s1),
+        (intermediate, w2_i32, w2_scale, result, False, k, n, s2),
+    ):
+        n_blocks = nk // (tile.bn * tile.n_tiles)
+        # Keep N inner when M-blocks dominate so adjacent SMs reuse A/W in L2.
+        n_inner = m_blocks > n_blocks * 8
+        grid = (n_blocks, m_blocks) if n_inner else (m_blocks, n_blocks)
+        _int4_gemm[grid](
+            a,
+            w,
+            s,
+            topk_weights,
+            routes,
+            experts,
+            padded,
+            c,
+            nk,
+            kk,
+            r,
+            topk,
+            w.stride(0),
+            w.stride(1),
+            s.stride(0),
+            s.stride(1),
+            group_size,
+            first,
+            apply_router_weight_on_input,
+            bm,
+            tile.bn,
+            tile.bk,
+            tile.swap_ab,
+            tile.n_tiles,
+            n_inner,
+            num_warps=tile.num_warps,
+            num_stages=tile.num_stages,
+        )
+    _moe_sum(result, out)
 
 
 def fused_marlin_moe(
@@ -432,10 +922,52 @@ def fused_marlin_moe(
         out = torch.empty_like(hidden_states)
     if m == 0:
         return out
-    r = m * topk
-    # Reuse decoded weights across more rows when routing is dense.
-    bm = 16 if r < e * 16 else 64
+
     with torch_device_fn.device(hidden_states.device):
+        if _can_use_int4_word_path(
+            w1, w2, w1_scale, w2_scale, k, n, group_size, quant_type_id
+        ):
+            w1_i32 = w1.view(torch.int32)
+            w2_i32 = w2.view(torch.int32)
+            elem_bytes = out.element_size()
+            chunk_m = plan_marlin_token_batch(
+                m,
+                lambda tokens: tokens * topk * (n + k) * elem_bytes,
+                _MAX_WORKSPACE_BYTES,
+                backend_name="MUSA",
+            )
+            shifted_overlap = (
+                not inplace
+                and output is not None
+                and output.data_ptr() != hidden_states.data_ptr()
+                and tensors_overlap(output, hidden_states)
+            )
+            target = torch.empty_like(out) if (chunk_m < m and shifted_overlap) else out
+            for start in range(0, m, chunk_m):
+                end = min(start + chunk_m, m)
+                _run_int4_chunk(
+                    hidden_states[start:end],
+                    w1_i32,
+                    w2_i32,
+                    w1_scale,
+                    w2_scale,
+                    topk_weights[start:end],
+                    topk_ids[start:end],
+                    target[start:end],
+                    k,
+                    n,
+                    e,
+                    topk,
+                    group_size,
+                    apply_router_weight_on_input,
+                )
+            if target is not out:
+                out.copy_(target)
+            return out
+
+        r = m * topk
+        # Reuse decoded weights across more rows when routing is dense.
+        bm = 16 if r < e * 16 else 64
         # Direct vector reductions avoid padded matrix work for sparse routing.
         # FP16 INT4 vector conversion is not supported by this MUSA compiler.
         direct = hidden_states.dtype == torch.bfloat16 and (
