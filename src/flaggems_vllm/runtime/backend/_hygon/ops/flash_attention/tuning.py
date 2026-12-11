@@ -7,6 +7,8 @@ import hashlib
 from functools import lru_cache
 from pathlib import Path
 
+import torch
+
 from flaggems_vllm.runtime.flash_attention import split_workspace_bytes
 from flaggems_vllm.utils.libentry import LibEntry
 
@@ -35,6 +37,33 @@ def prune_configs(configs, arguments, **kwargs):
     if not result:
         raise RuntimeError("No legal Hygon attention tuning configurations")
     return result
+
+
+def prune_paged_configs(configs, arguments, **kwargs):
+    arguments = {**arguments, **kwargs}
+    candidates = prune_configs(configs, arguments)
+    if (
+        arguments["Q"].dtype == torch.bfloat16
+        and arguments["HQ"] == 4
+        and arguments["HK"] == 1
+        and arguments["D"] == 256
+        and arguments["PAGE"] == 64
+        and arguments["CAUSAL"]
+        and arguments["BATCHES"] > 1
+        and 768 <= arguments["MAX_Q"] <= 2048
+        and arguments["MAX_K"] <= 2048
+    ):
+        for config in candidates:
+            meta = config.kwargs
+            if (
+                meta["BM"] == meta["BN"] == 64
+                and meta["ORDER"] == 1
+                and meta["REVERSE"]
+                and meta["kpack"] == 1
+                and config.num_warps == 4
+            ):
+                return [config]
+    return candidates
 
 
 def kv_bucket(length):

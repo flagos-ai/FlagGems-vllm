@@ -114,21 +114,33 @@ def step(
     CAUSAL: tl.constexpr,
     FULL: tl.constexpr,
     FIXED: tl.constexpr,
+    STAGGER_LOADS: tl.constexpr,
 ):
     ns, ds = tl.arange(0, BN), tl.arange(0, 128)
     cols = start + ns
     page = tl.load(TABLE + batch * TS + start // PAGE).to(tl.int64)
     ko = page * KP + (start % PAGE + ns) * KS
     vo = page * VP + (start % PAGE + ns) * VS
+    k0_ptr = K + ko[None, :] + kh * KH + ds[:, None]
+    k1_ptr = k0_ptr + 128
+    v0_ptr = V + vo[:, None] + kh * VH + ds[None, :]
     if FULL:
-        k0 = tl.load(K + ko[None, :] + kh * KH + ds[:, None])
-        k1 = tl.load(K + ko[None, :] + kh * KH + ds[:, None] + 128)
+        k0 = tl.load(k0_ptr)
     else:
-        k0 = tl.load(K + ko[None, :] + kh * KH + ds[:, None], cols[None, :] < klen, 0)
-        k1 = tl.load(
-            K + ko[None, :] + kh * KH + ds[:, None] + 128, cols[None, :] < klen, 0
-        )
-    s = tl.dot(q0, k0)
+        k0 = tl.load(k0_ptr, cols[None, :] < klen, 0)
+    if STAGGER_LOADS:
+        s = tl.dot(q0, k0)
+    if FULL:
+        k1 = tl.load(k1_ptr)
+    else:
+        k1 = tl.load(k1_ptr, cols[None, :] < klen, 0)
+    if not STAGGER_LOADS:
+        s = tl.dot(q0, k0)
+    if STAGGER_LOADS:
+        if FULL:
+            v0 = tl.load(v0_ptr)
+        else:
+            v0 = tl.load(v0_ptr, cols[:, None] < klen, 0)
     s = tl.dot(q1, k1, s) * (SCALE * 1.4426950408889634)
     if not FULL:
         mask = cols[None, :] < klen
@@ -143,10 +155,11 @@ def step(
         p, alpha, nm, row_sum = online_softmax_step(s, m, row_sum)
         a0 *= alpha[:, None]
         a1 *= alpha[:, None]
-    if FULL:
-        v0 = tl.load(V + vo[:, None] + kh * VH + ds[None, :])
-    else:
-        v0 = tl.load(V + vo[:, None] + kh * VH + ds[None, :], cols[:, None] < klen, 0)
+    if not STAGGER_LOADS:
+        if FULL:
+            v0 = tl.load(v0_ptr)
+        else:
+            v0 = tl.load(v0_ptr, cols[:, None] < klen, 0)
     if FIXED and V.dtype.element_ty == tl.bfloat16:
         bits = p.to(tl.uint32, bitcast=True)
         rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
@@ -272,6 +285,14 @@ def attention_kernel(
         )
     else:
         fixed_ok = False
+    STAGGER_LOADS: tl.constexpr = (
+        Q.dtype.element_ty == tl.bfloat16
+        and CAUSAL
+        and BATCHES == 1
+        and HQ == 16
+        and HK == 2
+        and TQ >= 8192
+    )
     for fixed in tl.static_range(2):
         if (fixed == 1 and fixed_ok) or (fixed == 0 and not fixed_ok):
             for full in tl.static_range(2):
@@ -308,6 +329,7 @@ def attention_kernel(
                         CAUSAL,
                         full == 0,
                         fixed == 1,
+                        STAGGER_LOADS,
                     )
     denom = tl.where(row_sum > 0, row_sum, 1.0)
     op = O + (qb + qi[:, None]).to(tl.int64) * OS + head * OH + ds[None, :]

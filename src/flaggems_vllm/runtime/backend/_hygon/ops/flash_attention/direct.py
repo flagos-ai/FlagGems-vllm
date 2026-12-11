@@ -13,6 +13,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.flash_attention.common import (
 from flaggems_vllm.runtime.backend._hygon.ops.flash_attention.tuning import (
     AttentionEntry,
     prune_configs,
+    prune_paged_configs,
     source_version,
     tuning_strategy,
 )
@@ -279,7 +280,7 @@ def paged_step(
     configs=runtime.get_tuned_config("hygon_attention_paged"),
     key=ATTENTION_TUNING_KEY + ["SHORT_LIMIT"],
     strategy=tuning_strategy(ATTENTION_TUNING_KEY + ["SHORT_LIMIT"]),
-    prune_configs_by={"early_config_prune": prune_configs},
+    prune_configs_by={"early_config_prune": prune_paged_configs},
     cache_version=source_version(),
     use_cuda_graph=True,
     warmup=5,
