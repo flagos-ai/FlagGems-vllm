@@ -143,6 +143,17 @@ chunk_kda_fwd_intra_token_parallel:
     - [1, 32, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024]
   shape_desc: "B, H, sequence_lengths... (packed when multiple)"
 
+recompute_w_u_fwd:
+  shapes:
+    - [1, 23, 64, 128, 128, 64, 4, 19]
+    - [1, 448, 32, 128, 128, 64, 64, 127, 257]
+    - [1, 4096, 32, 128, 128, 64, 1024, 1024, 1024, 1024]
+    - [1, 8192, 32, 128, 128, 64]
+    - [1, 8192, 64, 128, 128, 64]
+    - [1, 8192, 64, 128, 128, 64, 1300, 547, 2048, 963, 271, 3063]
+    - [1, 8192, 96, 128, 128, 64]
+  shape_desc: "B, T, H, K, V, BT, seq_lens... (seq_lens omitted for single sequence)"
+
 fused_indexer_weight_scale:
   # Native GLM-5.3-Flash calls with dummy weights; top 10 by descending count.
   shapes:
@@ -914,6 +925,19 @@ qsa_compress_groups_with_ratio:
     - [3263, 256]
     - [85, 63]
   shape_desc: "rows, requests"
+ple_gate_norm:
+  shape_desc: tokens,branches,hidden
+  shapes:
+    - [64, 4, 2560]
+    - [128, 4, 2560]
+    - [512, 4, 2560]
+    - [1000, 4, 2560]
+    - [2048, 4, 2560]
+    - [4096, 4, 2560]
+    - [5000, 4, 2560]
+    - [8191, 4, 2560]
+    - [8192, 4, 2560]
+
 qsa_sparse_paged_attention:
   shapes:
     # From Qwen3.8-Flash-Next-FP8 production captures.
@@ -952,6 +976,28 @@ gdn_w8a16_int8:
     - [35, 8192, 32, 128]
     - [51, 8192, 32, 128]
   shape_desc: "decode: T,packed,HV,V; prefill: B,T,H,K,HV,V,N; update: update,B,T,H,K,HV,V,N"
+
+fused_save_compress_norm:
+  shapes:
+    - [1, 1, 2, 1]
+    - [1, 1, 2, 2]
+    - [8, 8, 16, 1]
+    - [8, 8, 16, 2]
+    - [512, 128, 256, 1]
+    - [512, 128, 256, 2]
+    - [1024, 64, 128, 1]
+    - [1024, 64, 128, 2]
+    - [2048, 512, 1024, 1]
+    - [2048, 512, 1024, 2]
+    - [4096, 1, 2, 1]
+    - [4096, 1, 2, 2]
+    - [8192, 64, 128, 1]
+    - [8192, 64, 128, 2]
+    - [16384, 256, 512, 1]
+    - [16384, 256, 512, 2]
+    - [32768, 512, 1024, 1]
+    - [32768, 512, 1024, 2]
+  shape_desc: "num_tokens, num_reqs, block_nums, compress_ratio"
 
 gate_sigmoid_mul:
   # Full dtype/layout sweep is defined in baseline/gate_sigmoid_mul.py.
@@ -998,6 +1044,19 @@ cast_sigmoid:
     - [4096, 4096]    # large 2D (16M)
   shape_desc: "small: [1], [1,256]; medium: [128,256], [4096,256]; large: [1048576], [4096,4096]"
 
+hc_expand:
+  shapes:
+    - [8192, 5120, 4]
+    - [1, 5120, 4]
+    - [16, 5120, 4]
+    - [256, 5120, 4]
+    - [1024, 5120, 4]
+    - [4096, 5120, 4]
+    - [16384, 5120, 4]
+    - [32768, 5120, 4]
+    - [1025, 5120, 4]
+    - [8193, 5120, 4]
+  shape_desc: "num_tokens, hidden_size, hc_mult"
 deep_gemm_fp8_o_proj:
   shapes:
     - [1, 8, 4096, 1024]
@@ -1188,3 +1247,56 @@ fused_mla_kv_concat:
 run_kda_projection_overlap:
   shapes: [[1], [2], [3], [8], [14], [15], [32], [128]]
   shape_desc: "TP8 local decode token count (BF16, hidden size 7168)"
+
+hc_combine_norm:
+  shapes:
+    - [2, 4, 2560, 1]
+    - [1, 4, 2048, 1]
+    - [32, 4, 2048, 1]
+    - [512, 4, 2048, 1]
+    - [1, 4, 2560, 1]
+    - [32, 4, 2560, 1]
+    - [512, 4, 2560, 1]
+    - [1, 4, 2560, 0]
+    - [17, 4, 2560, 0]
+    - [2048, 4, 2560, 0]
+  shape_desc: "N, HC, H, has_logits; vLLM 0.32 upstream + synthetic coverage (BF16)"
+
+hc_gate_mix:
+  shapes:
+    - [2, 4, 2560]
+    - [1, 4, 2048]
+    - [32, 4, 2048]
+    - [512, 4, 2048]
+    - [1, 4, 2560]
+    - [32, 4, 2560]
+    - [512, 4, 2560]
+  shape_desc: "N, HC, H; upstream + synthetic decode/prefill (BF16)"
+
+hc_silu:
+  shapes:
+    - [1, 4, 320]
+    - [17, 4, 320]
+    - [32, 4, 320]
+    - [512, 4, 320]
+    - [1, 4, 2048]
+    - [32, 4, 2048]
+    - [512, 4, 2048]
+    - [1, 4, 2560]
+    - [32, 4, 2560]
+    - [512, 4, 2560]
+  shape_desc: "N, HC, DIM; vLLM 0.32 fused-reference + synthetic coverage (BF16)"
+
+fused_deepseek_v4_kv_rope_insert:
+  shapes:
+    - [1, 1, 32]
+    - [2, 2, 32]
+    - [4, 4, 32]
+    - [8, 8, 32]
+    - [64, 64, 32]
+    - [100, 100, 32]
+    - [1027, 1024, 32]
+    - [2048, 2048, 32]
+    - [8192, 8192, 32]
+    - [16384, 16384, 32]
+  shape_desc: "num_tokens, num_tokens_insert, cache_block_size"

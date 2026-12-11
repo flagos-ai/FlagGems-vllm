@@ -15,6 +15,7 @@
 """Exercise the public package entry, never an experimental candidate loader."""
 
 import importlib
+import importlib.util
 import inspect
 import os
 from pathlib import Path
@@ -25,17 +26,45 @@ import torch
 import flaggems_vllm as gems
 from baseline import matmul_persistent as workload
 
-impl = importlib.import_module("flaggems_vllm.ops.matmul_persistent")
+
+def _impl_module_name():
+    """Resolve the operator from the active vendor package when it has one."""
+    vendor_module = (
+        f"flaggems_vllm.runtime.backend._{gems.vendor_name}.ops.matmul_persistent"
+    )
+    try:
+        if importlib.util.find_spec(vendor_module) is not None:
+            return vendor_module
+    except (ImportError, AttributeError):
+        pass
+    return "flaggems_vllm.ops.matmul_persistent"
+
+
+impl = importlib.import_module(_impl_module_name())
 DTYPES = [torch.float16, torch.bfloat16, torch.float32]
+
+# Third-party reference tolerance: RMS error of the operator relative to an
+# fp64 torch matmul, normalised by the reference's own RMS magnitude.
+#
+# Measured worst case on MetaX C550: fp16 4.5e-05, bf16 8.7e-05, fp32 8.2e-04.
+# fp32 needs the looser bound because Triton's fp32 tl.dot runs at TF32-class
+# precision on MACA (the vendored baseline shows the identical 8.2e-04 against
+# an exact fp64 reference, so this is platform behaviour, not a port defect).
+# On BW1000 the same fp32 case measures 1.1e-07, i.e. exact fp32 accumulate.
+TORCH_REF_RATIO = {
+    torch.float16: 1e-3,
+    torch.bfloat16: 1e-3,
+    torch.float32: 3e-3,
+}
 
 
 @pytest.fixture(scope="module")
 def gpu():
-    available = torch.cuda.is_available() and torch.version.hip is None
+    available = torch.cuda.is_available()
     if not available:
         if os.environ.get("MATMUL_PERSISTENT_REQUIRE_CUDA") == "1":
-            pytest.fail("NVIDIA CUDA is required for acceptance")
-        pytest.skip("NVIDIA CUDA unavailable")
+            pytest.fail("A GPU device is required for acceptance")
+        pytest.skip("GPU unavailable")
     if torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("SM80 or newer required")
     return torch.device("cuda", torch.cuda.current_device())
@@ -50,6 +79,24 @@ def tensors(a_shape, b_shape, dtype, device, *, signed=True):
     )
 
 
+def torch_reference(a, b):
+    """Pure PyTorch reference: fp64 accumulate, cast back to the input dtype.
+
+    fp64 (not fp32) so the reference cannot itself be produced by a reduced
+    precision BLAS path, which is what happens on some accelerators.
+    """
+    return torch.matmul(a.double(), b.double()).to(a.dtype)
+
+
+def rms_ratio(expected, actual):
+    """RMS error over the reference RMS, the same metric the FLA tests use."""
+    expected = expected.float()
+    actual = actual.float()
+    err = (expected - actual).square().mean().sqrt().item()
+    base = expected.square().mean().sqrt().item()
+    return err / (base + 1e-8)
+
+
 def assert_case(a, b, out=None):
     before = (a.clone(), b.clone())
     expected = workload.native()(a, b)
@@ -61,6 +108,15 @@ def assert_case(a, b, out=None):
         assert actual is out
     for x, saved in zip((a, b), before):
         torch.testing.assert_close(x, saved, rtol=0, atol=0, equal_nan=True)
+    # Independent of the vendored baseline: an exact torch matmul must agree.
+    # Skipped only when the data itself is non-finite (special-value cases).
+    reference = torch_reference(*before)
+    if torch.isfinite(reference).all():
+        ratio = rms_ratio(reference, actual)
+        limit = TORCH_REF_RATIO[actual.dtype]
+        assert (
+            ratio < limit
+        ), f"torch reference mismatch: rms ratio {ratio:.3e} (limit {limit})"
     return actual
 
 
@@ -76,11 +132,19 @@ def test_matmul_persistent(binding, dtype, gpu):
 
 @pytest.mark.matmul_persistent
 def test_public_contract(gpu):
-    expected = (
-        Path(__file__).resolve().parents[1]
-        / "src/flaggems_vllm/ops/matmul_persistent.py"
-    )
-    assert Path(inspect.getfile(gems.matmul_persistent)).resolve() == expected
+    # The implementation lives either in the generic ops package or in the
+    # active vendor package; vendor-overridden operators must still be the
+    # exact callable this suite exercises, never a wrapper.
+    src_root = Path(__file__).resolve().parents[1] / "src/flaggems_vllm"
+    allowed = {
+        (src_root / "ops/matmul_persistent.py").resolve(),
+        (
+            src_root / f"runtime/backend/_{gems.vendor_name}/ops/matmul_persistent.py"
+        ).resolve(),
+    }
+    resolved = Path(inspect.getfile(gems.matmul_persistent)).resolve()
+    assert resolved in allowed
+    assert resolved == Path(inspect.getfile(impl)).resolve()
     assert gems.matmul_persistent is impl.matmul_persistent
     assert str(inspect.signature(gems.matmul_persistent)) == "(a, b, *, out=None)"
     ops = importlib.import_module("flaggems_vllm.ops")
@@ -236,8 +300,8 @@ def test_special_values(dtype, gpu):
 @pytest.mark.matmul_persistent
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 def test_no_copy_launch_storage(dtype, gpu, monkeypatch):
-    if not impl._device_policy(gpu.index)["h20"]:
-        pytest.skip("H20-specific path")
+    if not impl._device_policy(gpu.index)["small_matrix"]:
+        pytest.skip("small-matrix path not enabled")
     original = impl._broadcast_bmm
     calls = []
     a, b = tensors((1, 2, 32, 64), (4, 2, 64, 16), dtype, gpu)
@@ -278,6 +342,8 @@ def test_cuda_graph(dtype, batched, gpu):
 @pytest.mark.parametrize("m", [8, 32, 256, 2048])
 @pytest.mark.parametrize("transpose_b", [False, True])
 def test_vllm_tuned_bucket_invariance(m, transpose_b, gpu):
+    if gems.vendor_name != "nvidia":
+        pytest.skip("vLLM tuned bucket tables are NVIDIA family specific")
     a, b = tensors((m, 2048), (2048, 2048), torch.bfloat16, gpu)
     if transpose_b:
         b = b.t()

@@ -46,6 +46,9 @@ from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_
 from flaggems_vllm.ops.FLA.chunk_kda import (
     chunk_kda_fwd_with_cumulative_g as _generic_cumulative_g_fwd,
 )
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_with_fused_gate_fwd as _generic_chunk_kda_with_fused_gate_fwd,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
@@ -56,6 +59,7 @@ __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -319,6 +323,13 @@ def chunk_kda_fwd_with_cumulative_g(
 # re-exported here only so ``from ..._nvidia.FLA import chunk_kda`` keeps
 # resolving to a callable on this backend.
 chunk_kda = _generic_chunk_kda
+
+# ``chunk_kda_with_fused_gate_fwd`` is the one-shot fused-gate entry: gate
+# activation, in-chunk cumsum and forward are folded into one call.  This
+# backend has no fused-gate kernel of its own, so the entry reuses the tree
+# implementation instead of copying it; the real per-backend gains stay on the
+# ``chunk_kda_fwd``/``chunk_kda_fwd_with_cumulative_g`` entries above.
+chunk_kda_with_fused_gate_fwd = _generic_chunk_kda_with_fused_gate_fwd
 
 # Both gate entries are a single elementwise launch with no chunking, layout or
 # measurement decision to make, and the tree kernel is already the NVIDIA one:
