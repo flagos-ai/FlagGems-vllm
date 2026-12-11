@@ -75,13 +75,18 @@ def pytest_pycollect_makemodule(module_path, parent):
     return None
 
 
-def update_result(op, data):
+def update_result(op, data, *, merge_by_dtype=False):
     if not Config.record_json:
         return
 
-    TEST_RESULTS.setdefault(op, {})
-    TEST_RESULTS[op].setdefault("details", [])
-    TEST_RESULTS[op]["details"].append(data)
+    groups = TEST_RESULTS.setdefault(op, {}).setdefault("details", [])
+    if merge_by_dtype:
+        # The report reader expects all shapes for a dtype in a single result list.
+        for group in groups:
+            if group["dtype"] == data["dtype"]:
+                group["result"].extend(data["result"])
+                return
+    groups.append(data)
 
 
 def emit_record_logger(message: str) -> None:
@@ -142,6 +147,7 @@ H100_OPERATORS = (
     "moe_unpermute",
     "quantize_and_insert_k_cache",
     "run_kda_projection_overlap",
+    "silu_and_mul_quant",
 )
 
 

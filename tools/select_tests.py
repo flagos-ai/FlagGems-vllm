@@ -331,6 +331,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_q.py": [
+        "tests/test_fused_q_hygon.py",
+        "tests/test_fused_q_contract.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
         "tests/test_fused_q_mthreads.py",
         "tests/test_fused_q_contract.py",
@@ -545,6 +549,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_q.py": [
+        "benchmark/test_fused_q.py",
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
         "benchmark/test_fused_q.py",
