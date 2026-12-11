@@ -14,16 +14,9 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.fp8_storage import encode_e4m3fn as _encode
 
 logger = logging.getLogger(__name__)
-_ASCEND = runtime.device.vendor_name == "ascend"
-
-if _ASCEND:
-    from flaggems_vllm.runtime.backend._ascend.ops.per_token_group_quant_fp8 import (
-        _f32_to_fp8_e4m3fn as _encode,
-    )
-else:
-    from flaggems_vllm.ops.fp8_storage import encode_e4m3fn as _encode
 
 
 @triton.jit
@@ -606,7 +599,6 @@ def _dispatch_c4(
         )
         return
 
-    grid = min(n, 65535) if _ASCEND else n
     kernel = tuned_kernel if tuned_kernel is not None else _fused_c4
     opts = {} if tuned_kernel is not None else {"num_warps": 4, "num_stages": 1}
     kernel_args = (
@@ -635,7 +627,7 @@ def _dispatch_c4(
         fp8_max,
     )
     with runtime.torch_device_fn.device(device):
-        launch = kernel[(grid,)](
+        launch = kernel[(n,)](
             state_cache,
             token_to_req_indices,
             positions,
@@ -650,9 +642,9 @@ def _dispatch_c4(
             **opts,
         )
     if cacheable:
-        launch_cache.remember(tensors, options, launch, grid, kernel_args)
+        launch_cache.remember(tensors, options, launch, n, kernel_args)
     if tuned_kernel is not None:
-        return launch, grid, kernel_args
+        return launch, n, kernel_args
 
 
 __all__ = ["fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl"]
