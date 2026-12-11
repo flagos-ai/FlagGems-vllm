@@ -319,6 +319,7 @@ __all__ = [
     "mega_gate",
     "mhc_post",
     "mhc_pre_broadcast",
+    "minimax_qknorm_rope_cache",
     "npu_mhc_pre_clamp_sinkhorn",
     "pack_seq_triton",
     "pad_indexer_heads",
@@ -379,6 +380,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_r
 from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
+    minimax_qknorm_rope_cache,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.moe_sum import moe_sum  # noqa: E402
 

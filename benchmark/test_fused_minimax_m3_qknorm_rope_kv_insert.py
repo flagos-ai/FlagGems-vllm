@@ -6,6 +6,7 @@ import torch
 import flaggems_vllm
 
 from . import base, consts
+from .conftest import Config
 
 
 def reference(x, w, cs, pos):
@@ -45,6 +46,10 @@ class OperatorBenchmark(base.Benchmark):
 
 
 @pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name in ("nvidia", "metax"),
+    reason="Use the native cache benchmark on NVIDIA and MetaX",
+)
 def test_perf_fused_minimax_m3_qknorm_rope_kv_insert():
     bench = OperatorBenchmark(
         op_name="fused_minimax_m3_qknorm_rope_kv_insert",
@@ -53,3 +58,56 @@ def test_perf_fused_minimax_m3_qknorm_rope_kv_insert():
         dtypes=[torch.bfloat16],
     )
     bench.run()
+
+
+class NativeCacheBenchmark(base.Benchmark):
+    """Compare the same native and logical BF16 cache layouts, including reset."""
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(t, 8, b) for t in (16, 128, 192, 256) for b in (16, 64)]
+        self.shape_desc = "T, Q heads, KV block size (KV1, index-Q1, D128, R64)"
+
+    def get_input_iter(self, dtype):
+        from benchmark.minimax_m3_reference import make_case, validate
+
+        for t, heads, block in self.shapes:
+            src, (na, no), (ga, go), expected = make_case(
+                torch, t, block, (heads, 1, 1), self.device, "head-major"
+            )
+            self.torch_op(src, na, ga)
+            self.gems_op(src, na, ga)
+            validate("native vs CPU", no, expected)
+            validate("FlagGems vs CPU", go, expected)
+            self.base_variant = f"Q8_B{block}"
+            yield src, na, ga
+
+
+@pytest.mark.fused_minimax_m3_qknorm_rope_kv_insert
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("nvidia", "metax"),
+    reason="NVIDIA or MetaX required",
+)
+def test_perf_native_minimax_m3_cache():
+    from benchmark.minimax_m3_reference import native
+
+    native_op = None
+    if not Config.query:
+        try:
+            native_op = native()
+        except (ImportError, OSError, NotImplementedError) as exc:
+            pytest.skip(f"Native MiniMax baseline unavailable: {exc}")
+
+    def run_native(src, na, ga):
+        na[0].copy_(src)
+        native_op(*na)
+
+    def run_gems(src, na, ga):
+        ga[0].copy_(src)
+        flaggems_vllm.fused_minimax_m3_qknorm_rope_kv_insert(*ga)
+
+    NativeCacheBenchmark(
+        op_name="fused_minimax_m3_qknorm_rope_kv_insert",
+        torch_op=run_native,
+        gems_op=run_gems,
+        dtypes=[torch.bfloat16],
+    ).run()

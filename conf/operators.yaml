@@ -1336,6 +1336,17 @@ ops:
   - Distributed
   stages:
   - alpha: '5.4'
+- id: fused_minimax_m3_qknorm_rope_kv_insert
+  description: Fuse MiniMax M3 QK RMSNorm, NeoX RoPE and paged KV and index cache insertion.
+  for:
+  - _C.fused_minimax_m3_qknorm_rope_kv_insert
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: fused_mla_kv_concat
   description: |
     Fused MLA KV concat: rotate the q/k pe parts (NeoX or interleaved) and
@@ -2439,6 +2450,16 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: minimax_qknorm_rope_cache
+  description: MiniMax M3 Gemma RMSNorm, NeoX RoPE and separate paged cache insertion.
+  for:
+  - _C.fused_minimax_m3_qknorm_rope_kv_insert
+  labels:
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: moe_align_block_size_triton
   description: 'Aligns the token distribution across experts to be compatible with
     block size
