@@ -76,15 +76,60 @@ def _get_supported_dtypes():
     return [torch.bfloat16, torch.float16]
 
 
+def _randn_lowmem(shape, device, dtype):
+    """torch.randn without the full-size fp32 intermediate.
+
+    torch_npu generates low-precision randn by allocating an fp32 tensor of
+    the full shape and casting it, which OOMs on the huge DeepSeek-weight
+    shapes (e.g. (256, 4096, 7168) -> a 28 GiB fp32 temporary). Generate in
+    chunks along dim 0 instead, capping the fp32 temporary at ~2 GiB.
+    """
+    row = 1
+    for d in shape[1:]:
+        row *= d
+    rows_per_chunk = max(1, (2 * 1024**3 // 4) // row)
+    if rows_per_chunk >= shape[0]:
+        return torch.randn(shape, device=device, dtype=dtype)
+    out = torch.empty(shape, device=device, dtype=dtype)
+    offset = 0
+    for i in range(0, shape[0], rows_per_chunk):
+        chunk_size = min(rows_per_chunk, shape[0] - i)
+        chunk = torch.randn(
+            (min(rows_per_chunk, shape[0] - i),) + tuple(shape[1:]),
+            device=device,
+            dtype=dtype,
+        )
+        out[offset : offset + chunk_size] = chunk
+        offset += chunk_size
+        del chunk
+    return out
+
+
 def _input_fn(shape, dtype, device):
     num_tokens, num_experts, hidden_size, intermediate_size, topk = shape
     hidden_states = torch.randn(num_tokens, hidden_size, dtype=dtype, device=device)
-    w1 = torch.randn(
-        num_experts, intermediate_size * 2, hidden_size, dtype=dtype, device=device
-    )
-    w2 = torch.randn(
-        num_experts, hidden_size, intermediate_size, dtype=dtype, device=device
-    )
+    if VENDOR != "ascend":
+        w1 = torch.randn(
+            num_experts,
+            intermediate_size * 2,
+            hidden_size,
+            dtype=dtype,
+            device=device,
+        )
+        w2 = torch.randn(
+            num_experts, hidden_size, intermediate_size, dtype=dtype, device=device
+        )
+    else:
+        w1 = _randn_lowmem(
+            (num_experts, intermediate_size * 2, hidden_size),
+            device=device,
+            dtype=dtype,
+        )
+        w2 = _randn_lowmem(
+            (num_experts, hidden_size, intermediate_size),
+            device=device,
+            dtype=dtype,
+        )
     gating = torch.randn(num_tokens, num_experts, dtype=torch.float32, device=device)
     topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
     topk_ids = topk_ids.to(torch.int32)
@@ -609,6 +654,45 @@ def hygon_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
             return qm.apply(**kwargs)
 
 
+def ascend_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
+    # adapted from
+    # https://github.com/vllm-project/vllm-ascend/blob/v0.24.0rc1/vllm_ascend/ops/fused_moe/moe_comm_method.py#L124
+    import torch_npu
+    from vllm_ascend.ops.fused_moe.moe_mlp import unquant_apply_mlp
+
+    num_tokens, hidden_size = hidden_states.shape
+    topk = topk_ids.shape[1]
+    num_experts = w1.shape[0]
+    (expanded_x, expanded_row_idx, expert_token_cumsum_or_count, _) = (
+        torch_npu.npu_moe_init_routing_v2(
+            hidden_states,
+            topk_ids.int(),
+            scale=None,
+            offset=None,
+            active_num=num_tokens * topk,
+            expert_num=num_experts,
+            expert_tokens_num_type=1,
+            expert_tokens_num_flag=True,
+            quant_mode=-1,
+            active_expert_range=[0, num_experts],
+            row_idx_type=0,
+        )
+    )
+    b = torch.empty_like(topk_weights.reshape(-1))
+    b[expanded_row_idx] = topk_weights.reshape(-1)
+    out_sorted = unquant_apply_mlp(
+        expanded_x,
+        w1,
+        w2,
+        expert_token_cumsum_or_count,
+        activation="silu",
+        topk_scales=b.unsqueeze(-1).to(expanded_x.dtype),
+        need_trans=True,
+    )
+    out = out_sorted[expanded_row_idx]
+    return out.view(num_tokens, topk, hidden_size).sum(dim=1)
+
+
 # Vendors whose production MoE is not the stock vLLM fused_experts_impl.
 PRODUCTION_MOE_VENDORS = {
     "thead": thead_fused_moe_op,
@@ -616,6 +700,7 @@ PRODUCTION_MOE_VENDORS = {
     "mthreads": mthreads_fused_moe_op,
     "hygon": hygon_fused_moe_op,
     "nvidia": nvidia_fused_moe_op,
+    "ascend": ascend_fused_moe_op,
 }
 
 
@@ -626,7 +711,14 @@ def production_moe_op(vendor_name):
     return PRODUCTION_MOE_VENDORS.get(vendor_name)
 
 
-_PRODUCTION_BASELINE_VENDORS = {"thead", "metax", "mthreads", "hygon", "nvidia"}
+_PRODUCTION_BASELINE_VENDORS = {
+    "thead",
+    "metax",
+    "mthreads",
+    "hygon",
+    "nvidia",
+    "ascend",
+}
 
 
 def _get_baseline_op():
