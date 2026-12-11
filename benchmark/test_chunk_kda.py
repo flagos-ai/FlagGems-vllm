@@ -66,6 +66,12 @@ _VLLM_KDA_MODULES = (
     "vllm.models.kimi_k3.amd.ops.third_party.kda.chunk",
     # vLLM >= 0.32 (GLM-5 next shared KDA helpers)
     "vllm.models.glm5next.common.kda",
+    # vLLM 0.30 model-level KDA modules: the Kimi-K3 vendor copy the MetaX /
+    # Hygon images still ship before the FLA package split.  Kept last so the
+    # newer package paths above keep priority wherever they both import.
+    "vllm.models.kimi_k3.nvidia.kda",
+    "vllm.models.kimi_k3.amd.kda",
+    "vllm.models.kimi_k3.common.kda",
 )
 
 # A package entry may lag behind the concrete modules across vLLM releases, so
@@ -166,13 +172,18 @@ def _vllm_kda():
     )
     found = []
     seen = []
+    errors = []
     for name in _VLLM_KDA_MODULES:
         for candidate in (name,) + tuple(
             f"{name}.{sub}" for sub in _VLLM_KDA_SUBMODULES
         ):
             try:
                 module = importlib.import_module(candidate)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                # Keep looking, but remember why a candidate was rejected: a
+                # silently swallowed ImportError is how the C550 image spent a
+                # whole round looking like "vLLM has no KDA at all".
+                errors.append(f"{candidate}: {type(exc).__name__}: {exc}")
                 continue
             seen.append(candidate)
             if any(hasattr(module, attr) for attr in required):
@@ -191,6 +202,8 @@ def _vllm_kda():
         if seen
         else "no vLLM KDA module in this environment"
     )
+    if errors:
+        detail += f" (import errors: {'; '.join(errors[:6])})"
     print(f"chunk_kda benchmark: {detail}; recording FlagGems latency only")
     return None
 
@@ -560,7 +573,10 @@ def test_fused_kda_gate_beta():
 
     bench = _GateBenchmark(
         op_name="fused_kda_gate_beta",
-        torch_op=torch_op,
+        # ``FG_KDA_GEMS_ONLY`` has to drop this reference too; otherwise the
+        # vendor's gate kernel still runs on a device whose vLLM cannot launch
+        # it (the C550 round got an AttributeError from the missing namespace).
+        torch_op=_reference(torch_op) if torch_op is not None else None,
         gems_op=lambda g4, raw_beta, a_log: gems.fused_kda_gate_beta(
             g4, raw_beta, a_log, None, -5.0
         ),
