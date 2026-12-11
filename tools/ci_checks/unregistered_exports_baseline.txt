@@ -33,7 +33,6 @@ mhc_fused_post_pre_with_norm
 mhc_pre_with_norm
 mhc_rms_norm
 MixLayout
-moe_align_block_size
 moe_align_block_size_no_tle
 NULL_BLOCK_ID
 pad_attention_heads
