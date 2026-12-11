@@ -26,6 +26,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+
 from flaggems_vllm.ops.rotary_embedding import apply_rotary_pos_emb as _generic
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._ascend.tensorview import (
