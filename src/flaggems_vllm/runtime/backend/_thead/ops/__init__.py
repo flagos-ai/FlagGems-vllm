@@ -98,6 +98,9 @@ from flaggems_vllm.runtime.backend._thead.ops.quantize_and_insert_k_cache import
 from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import (
     run_kda_projection_overlap,
 )
+from flaggems_vllm.runtime.backend._thead.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
 from flaggems_vllm.runtime.backend._thead.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
@@ -152,6 +155,7 @@ __all__ = [
     "run_kda_projection_overlap",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "w8a8_block_int8_bmm",
