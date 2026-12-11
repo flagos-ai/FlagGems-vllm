@@ -11,9 +11,17 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flaggems_vllm import NULL_BLOCK_ID, ple_conv
+from flaggems_vllm import NULL_BLOCK_ID
+from flaggems_vllm import device as DEVICE
+from flaggems_vllm import ple_conv, runtime
 
-pytestmark = pytest.mark.ple_conv
+pytestmark = [
+    pytest.mark.ple_conv,
+    pytest.mark.skipif(
+        DEVICE == "cpu" or not runtime.torch_device_fn.is_available(),
+        reason="requires the active accelerator",
+    ),
+]
 
 _KERNEL_STATE_BLOCKS = 64
 
@@ -309,7 +317,8 @@ def _make_conv_case(
     state_layout: str,
     spec_query_len: int = 1,
 ):
-    rng = torch.Generator(device=device).manual_seed(seed)
+    # CPU generator stays portable across CUDA / MUSA / NPU backends.
+    rng = torch.Generator(device="cpu").manual_seed(seed)
     state_len = (kernel_size - 1) * dilation
     state_width = state_len + spec_query_len - 1
     state_shape = (
@@ -701,7 +710,6 @@ def _dispatch_pytorch(
         residual.index_copy_(0, non_spec_token_indices, residual_non_spec)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("state_layout", ["SD", "DS"])
 @pytest.mark.parametrize(
     "case",
@@ -752,7 +760,7 @@ def _dispatch_pytorch(
 )
 @pytest.mark.parametrize("fuse_residual", [False, True])
 def test_ple_conv_matches_eager(case, state_layout, fuse_residual):
-    device = torch.device("cuda")
+    device = torch.device(DEVICE)
     metadata, num_real_tokens = _make_conv_metadata(case, device)
     conv_state_len = (case.kernel_size - 1) * case.dilation
     dilation = case.dilation
