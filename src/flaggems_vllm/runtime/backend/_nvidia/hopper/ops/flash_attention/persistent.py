@@ -1129,157 +1129,136 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
 
         effective_q_len = q_len * pack_factor
         valid_q_tile = m_block * BLOCK_M < effective_q_len
-        if valid_q_tile:
-            q_block_start = (m_block * BLOCK_M) // pack_factor
-            q_block_end = tl.cdiv((m_block + 1) * BLOCK_M, pack_factor)
-            if is_local:
-                n_block_min = tl.maximum(
-                    0,
-                    (q_block_start + k_len - q_len - window_size_left)
-                    // ACTIVE_WGMMA_N,
-                )
-            else:
-                n_block_min = 0
+        q_block_start = (m_block * BLOCK_M) // pack_factor
+        q_block_end = tl.cdiv((m_block + 1) * BLOCK_M, pack_factor)
+        if is_local:
+            n_block_min = tl.maximum(
+                0,
+                (q_block_start + k_len - q_len - window_size_left)
+                // ACTIVE_WGMMA_N,
+            )
+        else:
+            n_block_min = 0
 
-            n_block_max = tl.cdiv(k_len, ACTIVE_WGMMA_N)
-            if is_causal or is_local:
-                n_block_max = tl.minimum(
-                    n_block_max,
-                    tl.cdiv(
-                        q_block_end + k_len - q_len + window_size_right,
-                        ACTIVE_WGMMA_N,
-                    ),
-                )
-            if SPLIT_KV:
-                n_block_min, n_block_max = _split_n_block_range(
-                    n_block_min,
-                    n_block_max,
-                    split_id,
-                    split_count,
-                )
+        n_block_max = tl.cdiv(k_len, ACTIVE_WGMMA_N)
+        if is_causal or is_local:
+            n_block_max = tl.minimum(
+                n_block_max,
+                tl.cdiv(
+                    q_block_end + k_len - q_len + window_size_right,
+                    ACTIVE_WGMMA_N,
+                ),
+            )
+        if SPLIT_KV:
+            n_block_min, n_block_max = _split_n_block_range(
+                n_block_min,
+                n_block_max,
+                split_id,
+                split_count,
+            )
 
-            cid1_active = (m_block * BLOCK_M + BM_SPLIT) < effective_q_len
-            if NUM_MMA_GROUPS == 2 and cid == 1 and (not cid1_active):
-                for _ in tl.range(n_block_min, n_block_max):
-                    if not USE_WARP_MMA:
-                        k_reader.wait(accum_cnt_kv)
-                        k_reader.release(accum_cnt_kv)
-                    v_reader.wait(accum_cnt_kv)
-                    v_reader.release(accum_cnt_kv)
-                    accum_cnt_kv += 1
-            else:
-                if not PACK_GQA:
-                    o_base = o_ptr + o_offset + hid * o_head_stride
-                q_buf, q_phase_idx = _buf_phase_tle(tile_count, NUM_BUFFERS_Q)
-                q_idx = q_buf + cid * NUM_BUFFERS_Q
-                if n_block_min < n_block_max:
-                    # A causal KV tile is mask-free only when its exclusive end
-                    # is no greater than the earliest query row's causal bound.
-                    # Using n_block_max alone is wrong for unaligned k_len-q_len
-                    # offsets because two trailing tiles can both be partial.
-                    causal_col_exclusive = (
-                        packed_row_start // pack_factor + k_len - q_len + 1
-                    )
-                    causal_full_block_max = tl.maximum(
-                        n_block_min, causal_col_exclusive // ACTIVE_WGMMA_N
-                    )
-                    rowmax = tl.full([BM_SPLIT], float("-inf"), dtype=tl.float32)
-                    rowsum = tl.zeros([BM_SPLIT], dtype=tl.float32)
-                    acc = tl.zeros([BM_SPLIT, HEAD_DIM_PADDED], dtype=tl.float32)
+        cid1_active = (m_block * BLOCK_M + BM_SPLIT) < effective_q_len
+        if NUM_MMA_GROUPS == 2 and cid == 1 and valid_q_tile and (not cid1_active):
+            for _ in tl.range(n_block_min, n_block_max):
+                if not USE_WARP_MMA:
+                    k_reader.wait(accum_cnt_kv)
+                    k_reader.release(accum_cnt_kv)
+                v_reader.wait(accum_cnt_kv)
+                v_reader.release(accum_cnt_kv)
+                accum_cnt_kv += 1
+        elif valid_q_tile:
+            if not PACK_GQA:
+                o_base = o_ptr + o_offset + hid * o_head_stride
+            q_buf, q_phase_idx = _buf_phase_tle(tile_count, NUM_BUFFERS_Q)
+            q_idx = q_buf + cid * NUM_BUFFERS_Q
+            if n_block_min < n_block_max:
+                # A causal KV tile is mask-free only when its exclusive end
+                # is no greater than the earliest query row's causal bound.
+                # Using n_block_max alone is wrong for unaligned k_len-q_len
+                # offsets because two trailing tiles can both be partial.
+                causal_col_exclusive = (
+                    packed_row_start // pack_factor + k_len - q_len + 1
+                )
+                causal_full_block_max = tl.maximum(
+                    n_block_min, causal_col_exclusive // ACTIVE_WGMMA_N
+                )
+                rowmax = tl.full([BM_SPLIT], float("-inf"), dtype=tl.float32)
+                rowsum = tl.zeros([BM_SPLIT], dtype=tl.float32)
+                acc = tl.zeros([BM_SPLIT, HEAD_DIM_PADDED], dtype=tl.float32)
 
-                    if USE_TMA_QO:
-                        tle.gpu.barrier_wait(q_fulls[q_idx], phaseIdx=q_phase_idx)
-                        q_tile = q_smem.slot(q_idx)
-                    elif NUM_MMA_GROUPS == 1 and Q_PIPE_ASYNC:
-                        q_tile = q_reader.wait(tile_count).slot.q
+                if USE_TMA_QO:
+                    tle.gpu.barrier_wait(q_fulls[q_idx], phaseIdx=q_phase_idx)
+                    q_tile = q_smem.slot(q_idx)
+                elif NUM_MMA_GROUPS == 1 and Q_PIPE_ASYNC:
+                    q_tile = q_reader.wait(tile_count).slot.q
+                else:
+                    tle.gpu.barrier_wait(q_fulls_manual[q_idx], phaseIdx=q_phase_idx)
+                    q_tile = q_smem.slot(q_idx)
+
+                if not USE_WARP_MMA:
+                    k_tile = k_reader.wait(accum_cnt_kv).slot.kv
+
+                if NUM_MMA_GROUPS == 2 and cid1_active:
+                    if cid == 0:
+                        tle.gpu.barrier_wait(ping_to_c0)
                     else:
-                        tle.gpu.barrier_wait(q_fulls_manual[q_idx], phaseIdx=q_phase_idx)
-                        q_tile = q_smem.slot(q_idx)
-
-                    if not USE_WARP_MMA:
-                        k_tile = k_reader.wait(accum_cnt_kv).slot.kv
-
-                    if NUM_MMA_GROUPS == 2 and cid1_active:
-                        if cid == 0:
-                            tle.gpu.barrier_wait(ping_to_c0)
-                        else:
-                            tle.gpu.barrier_wait(ping_to_c1)
-                    if USE_WARP_MMA:
-                        q_regs = tl.load(tle.gpu.local_ptr(q_tile))
-                        k_regs = _load_paged_k_for_warp_mma(
-                            k_ptr,
-                            k_row_stride,
-                            k_head_stride,
-                            kv_head,
-                            page_table_ptr_b,
-                            n_block_min * ACTIVE_WGMMA_N,
-                            k_len,
-                            d,
-                            block_size,
-                            page_stride_rows,
-                            ACTIVE_WGMMA_N,
-                            HEAD_DIM_PADDED,
-                        )
-                        qk = tl.dot(q_regs, k_regs, out_dtype=tl.float32)
-                    else:
-                        qk = tle.gpu.wgmma(
-                            q_tile,
-                            k_tile,
-                            out_dtype=tl.float32,
-                            trans_b=True,
-                        )
-                    if NUM_MMA_GROUPS == 2 and cid1_active:
-                        if cid == 0:
-                            tle.gpu.barrier_arrive(ping_to_c1)
-                        else:
-                            tle.gpu.barrier_arrive(ping_to_c0)
-
-                    if not USE_WARP_MMA:
-                        qk = tle.gpu.wgmma_wait(0, qk)
-                        k_reader.release(accum_cnt_kv)
-
-                    n_block = n_block_min
-                    col_idx = n_block * ACTIVE_WGMMA_N + tl.arange(0, BLOCK_N)
-                    qk = _apply_softcap_v3(qk, softcap, is_softcap)
-                    qk = _apply_alibi_v3(
-                        qk,
-                        col_idx,
-                        row_idx_q,
-                        q_len,
+                        tle.gpu.barrier_wait(ping_to_c1)
+                if USE_WARP_MMA:
+                    q_regs = tl.load(tle.gpu.local_ptr(q_tile))
+                    k_regs = _load_paged_k_for_warp_mma(
+                        k_ptr,
+                        k_row_stride,
+                        k_head_stride,
+                        kv_head,
+                        page_table_ptr_b,
+                        n_block_min * ACTIVE_WGMMA_N,
                         k_len,
-                        IS_CAUSAL=is_causal,
-                        IS_ALIBI=is_alibi,
-                        alibi_slope=alibi_slope,
+                        d,
+                        block_size,
+                        page_stride_rows,
+                        ACTIVE_WGMMA_N,
+                        HEAD_DIM_PADDED,
                     )
-                    if is_causal and not is_local:
-                        if n_block < causal_full_block_max:
-                            alpha, p, rowmax, rowsum = _softmax_online_deferred(
-                                qk,
-                                rowmax,
-                                rowsum,
-                                softmax_scale_log2e=scale_softmax_log2,
-                                IS_BORDER=False,
-                            )
-                        else:
-                            qk = _apply_mask_v3(
-                                qk,
-                                col_idx,
-                                row_idx_q,
-                                q_len,
-                                k_len,
-                                window_size_left,
-                                window_size_right,
-                                IS_EVEN_MN=False,
-                                IS_CAUSAL=True,
-                                IS_LOCAL=False,
-                            )
-                            alpha, p, rowmax, rowsum = _softmax_online_deferred(
-                                qk,
-                                rowmax,
-                                rowsum,
-                                softmax_scale_log2e=scale_softmax_log2,
-                                IS_BORDER=True,
-                            )
+                    qk = tl.dot(q_regs, k_regs, out_dtype=tl.float32)
+                else:
+                    qk = tle.gpu.wgmma(
+                        q_tile,
+                        k_tile,
+                        out_dtype=tl.float32,
+                        trans_b=True,
+                    )
+                if NUM_MMA_GROUPS == 2 and cid1_active:
+                    if cid == 0:
+                        tle.gpu.barrier_arrive(ping_to_c1)
+                    else:
+                        tle.gpu.barrier_arrive(ping_to_c0)
+
+                if not USE_WARP_MMA:
+                    qk = tle.gpu.wgmma_wait(0, qk)
+                    k_reader.release(accum_cnt_kv)
+
+                n_block = n_block_min
+                col_idx = n_block * ACTIVE_WGMMA_N + tl.arange(0, BLOCK_N)
+                qk = _apply_softcap_v3(qk, softcap, is_softcap)
+                qk = _apply_alibi_v3(
+                    qk,
+                    col_idx,
+                    row_idx_q,
+                    q_len,
+                    k_len,
+                    IS_CAUSAL=is_causal,
+                    IS_ALIBI=is_alibi,
+                    alibi_slope=alibi_slope,
+                )
+                if is_causal and not is_local:
+                    if n_block < causal_full_block_max:
+                        alpha, p, rowmax, rowsum = _softmax_online_deferred(
+                            qk,
+                            rowmax,
+                            rowsum,
+                            softmax_scale_log2e=scale_softmax_log2,
+                            IS_BORDER=False,
+                        )
                     else:
                         qk = _apply_mask_v3(
                             qk,
@@ -1290,8 +1269,8 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                             window_size_left,
                             window_size_right,
                             IS_EVEN_MN=False,
-                            IS_CAUSAL=is_causal,
-                            IS_LOCAL=is_local,
+                            IS_CAUSAL=True,
+                            IS_LOCAL=False,
                         )
                         alpha, p, rowmax, rowsum = _softmax_online_deferred(
                             qk,
@@ -1300,170 +1279,182 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                             softmax_scale_log2e=scale_softmax_log2,
                             IS_BORDER=True,
                         )
-                    if EARLY_CAST_P:
-                        p = p.to(INPUT_DTYPE)
-                    accum_cnt_kv += 1
+                else:
+                    qk = _apply_mask_v3(
+                        qk,
+                        col_idx,
+                        row_idx_q,
+                        q_len,
+                        k_len,
+                        window_size_left,
+                        window_size_right,
+                        IS_EVEN_MN=False,
+                        IS_CAUSAL=is_causal,
+                        IS_LOCAL=is_local,
+                    )
+                    alpha, p, rowmax, rowsum = _softmax_online_deferred(
+                        qk,
+                        rowmax,
+                        rowsum,
+                        softmax_scale_log2e=scale_softmax_log2,
+                        IS_BORDER=True,
+                    )
+                if EARLY_CAST_P:
+                    p = p.to(INPUT_DTYPE)
+                accum_cnt_kv += 1
 
-                    # Static unrolling retains separate full and border loops in
-                    # the generated kernel while sharing their QK/PV pipeline.
-                    for phase in tl.static_range(2 if is_causal and not is_local else 1):
-                        if is_causal and not is_local:
-                            boundary = tl.minimum(n_block_max, causal_full_block_max)
-                            if phase == 0:
-                                loop_start = n_block_min + 1
-                                loop_end = boundary
-                            else:
-                                loop_start = tl.maximum(n_block_min + 1, boundary)
-                                loop_end = n_block_max
-                        else:
+                # Static unrolling retains separate full and border loops in
+                # the generated kernel while sharing their QK/PV pipeline.
+                for phase in tl.static_range(2 if is_causal and not is_local else 1):
+                    if is_causal and not is_local:
+                        boundary = tl.minimum(n_block_max, causal_full_block_max)
+                        if phase == 0:
                             loop_start = n_block_min + 1
+                            loop_end = boundary
+                        else:
+                            loop_start = tl.maximum(n_block_min + 1, boundary)
                             loop_end = n_block_max
-                        for n_block in tl.range(loop_start, loop_end):
-                            if not USE_WARP_MMA:
-                                k_tile = k_reader.wait(accum_cnt_kv).slot.kv
+                    else:
+                        loop_start = n_block_min + 1
+                        loop_end = n_block_max
+                    for n_block in tl.range(loop_start, loop_end):
+                        if not USE_WARP_MMA:
+                            k_tile = k_reader.wait(accum_cnt_kv).slot.kv
 
-                            if NUM_MMA_GROUPS == 2 and cid1_active:
-                                if cid == 0:
-                                    tle.gpu.barrier_wait(ping_to_c0)
-                                else:
-                                    tle.gpu.barrier_wait(ping_to_c1)
-                            if USE_WARP_MMA:
-                                q_regs = tl.load(tle.gpu.local_ptr(q_tile))
-                                k_regs = _load_paged_k_for_warp_mma(
-                                    k_ptr,
-                                    k_row_stride,
-                                    k_head_stride,
-                                    kv_head,
-                                    page_table_ptr_b,
-                                    n_block * ACTIVE_WGMMA_N,
-                                    k_len,
-                                    d,
-                                    block_size,
-                                    page_stride_rows,
-                                    ACTIVE_WGMMA_N,
-                                    HEAD_DIM_PADDED,
-                                )
-                                qk = tl.dot(q_regs, k_regs, out_dtype=tl.float32)
+                        if NUM_MMA_GROUPS == 2 and cid1_active:
+                            if cid == 0:
+                                tle.gpu.barrier_wait(ping_to_c0)
                             else:
-                                qk = tle.gpu.wgmma(
-                                    q_tile,
-                                    k_tile,
-                                    out_dtype=tl.float32,
-                                    trans_b=True,
-                                )
-                            if NUM_MMA_GROUPS == 2 and cid1_active:
-                                if cid == 0:
-                                    tle.gpu.barrier_arrive(ping_to_c1)
-                                else:
-                                    tle.gpu.barrier_arrive(ping_to_c0)
-
-                            v_tile = v_reader.wait(accum_cnt_kv - 1).slot.kv
-                            if RESCALE_O_BEFORE_PV:
-                                acc = acc * alpha[:, None]
-                            if USE_WARP_MMA:
-                                v_regs = tl.load(tle.gpu.local_ptr(v_tile))
-                                acc = tl.dot(
-                                    p.to(INPUT_DTYPE),
-                                    v_regs,
-                                    acc,
-                                    out_dtype=tl.float32,
-                                )
+                                tle.gpu.barrier_wait(ping_to_c1)
+                        if USE_WARP_MMA:
+                            q_regs = tl.load(tle.gpu.local_ptr(q_tile))
+                            k_regs = _load_paged_k_for_warp_mma(
+                                k_ptr,
+                                k_row_stride,
+                                k_head_stride,
+                                kv_head,
+                                page_table_ptr_b,
+                                n_block * ACTIVE_WGMMA_N,
+                                k_len,
+                                d,
+                                block_size,
+                                page_stride_rows,
+                                ACTIVE_WGMMA_N,
+                                HEAD_DIM_PADDED,
+                            )
+                            qk = tl.dot(q_regs, k_regs, out_dtype=tl.float32)
+                        else:
+                            qk = tle.gpu.wgmma(
+                                q_tile,
+                                k_tile,
+                                out_dtype=tl.float32,
+                                trans_b=True,
+                            )
+                        if NUM_MMA_GROUPS == 2 and cid1_active:
+                            if cid == 0:
+                                tle.gpu.barrier_arrive(ping_to_c1)
                             else:
-                                acc = tle.gpu.wgmma(
-                                    p.to(INPUT_DTYPE),
-                                    v_tile,
-                                    acc,
-                                )
-                                qk = tle.gpu.wgmma_wait(1, qk)
-                                k_reader.release(accum_cnt_kv)
+                                tle.gpu.barrier_arrive(ping_to_c0)
 
-                            col_idx = n_block * ACTIVE_WGMMA_N + tl.arange(0, BLOCK_N)
-                            qk = _apply_softcap_v3(qk, softcap, is_softcap)
-                            qk = _apply_alibi_v3(
+                        v_tile = v_reader.wait(accum_cnt_kv - 1).slot.kv
+                        if RESCALE_O_BEFORE_PV:
+                            acc = acc * alpha[:, None]
+                        if USE_WARP_MMA:
+                            v_regs = tl.load(tle.gpu.local_ptr(v_tile))
+                            acc = tl.dot(
+                                p.to(INPUT_DTYPE),
+                                v_regs,
+                                acc,
+                                out_dtype=tl.float32,
+                            )
+                        else:
+                            acc = tle.gpu.wgmma(
+                                p.to(INPUT_DTYPE),
+                                v_tile,
+                                acc,
+                            )
+                            qk = tle.gpu.wgmma_wait(1, qk)
+                            k_reader.release(accum_cnt_kv)
+
+                        col_idx = n_block * ACTIVE_WGMMA_N + tl.arange(0, BLOCK_N)
+                        qk = _apply_softcap_v3(qk, softcap, is_softcap)
+                        qk = _apply_alibi_v3(
+                            qk,
+                            col_idx,
+                            row_idx_q,
+                            q_len,
+                            k_len,
+                            IS_CAUSAL=is_causal,
+                            IS_ALIBI=is_alibi,
+                            alibi_slope=alibi_slope,
+                        )
+                        # The full causal phase has no elementwise mask. The border
+                        # phase also covers noncausal tails and local windows.
+                        if not is_causal or is_local or phase == 1:
+                            qk = _apply_mask_v3(
                                 qk,
                                 col_idx,
                                 row_idx_q,
                                 q_len,
                                 k_len,
+                                window_size_left,
+                                window_size_right,
+                                IS_EVEN_MN=False,
                                 IS_CAUSAL=is_causal,
-                                IS_ALIBI=is_alibi,
-                                alibi_slope=alibi_slope,
+                                IS_LOCAL=is_local,
                             )
-                            # The full causal phase has no elementwise mask. The border
-                            # phase also covers noncausal tails and local windows.
-                            if not is_causal or is_local or phase == 1:
-                                qk = _apply_mask_v3(
-                                    qk,
-                                    col_idx,
-                                    row_idx_q,
-                                    q_len,
-                                    k_len,
-                                    window_size_left,
-                                    window_size_right,
-                                    IS_EVEN_MN=False,
-                                    IS_CAUSAL=is_causal,
-                                    IS_LOCAL=is_local,
-                                )
-                            alpha, p, rowmax, rowsum = _softmax_online_deferred(
-                                qk,
-                                rowmax,
-                                rowsum,
-                                softmax_scale_log2e=scale_softmax_log2,
-                                IS_BORDER=not is_causal or is_local or phase == 1,
-                            )
-                            if EARLY_CAST_P:
-                                p = p.to(INPUT_DTYPE)
-
-                            if not USE_WARP_MMA:
-                                acc = tle.gpu.wgmma_wait(0, acc)
-                            v_reader.release(accum_cnt_kv - 1)
-                            if not RESCALE_O_BEFORE_PV:
-                                acc = acc * alpha[:, None]
-                            accum_cnt_kv += 1
-
-                    v_tile = v_reader.wait(accum_cnt_kv - 1).slot.kv
-                    if RESCALE_O_BEFORE_PV:
-                        acc = acc * alpha[:, None]
-                    if USE_WARP_MMA:
-                        v_regs = tl.load(tle.gpu.local_ptr(v_tile))
-                        acc = tl.dot(
-                            p.to(INPUT_DTYPE),
-                            v_regs,
-                            acc,
-                            out_dtype=tl.float32,
+                        alpha, p, rowmax, rowsum = _softmax_online_deferred(
+                            qk,
+                            rowmax,
+                            rowsum,
+                            softmax_scale_log2e=scale_softmax_log2,
+                            IS_BORDER=not is_causal or is_local or phase == 1,
                         )
+                        if EARLY_CAST_P:
+                            p = p.to(INPUT_DTYPE)
+
+                        if not USE_WARP_MMA:
+                            acc = tle.gpu.wgmma_wait(0, acc)
+                        v_reader.release(accum_cnt_kv - 1)
+                        if not RESCALE_O_BEFORE_PV:
+                            acc = acc * alpha[:, None]
+                        accum_cnt_kv += 1
+
+                v_tile = v_reader.wait(accum_cnt_kv - 1).slot.kv
+                if RESCALE_O_BEFORE_PV:
+                    acc = acc * alpha[:, None]
+                if USE_WARP_MMA:
+                    v_regs = tl.load(tle.gpu.local_ptr(v_tile))
+                    acc = tl.dot(
+                        p.to(INPUT_DTYPE),
+                        v_regs,
+                        acc,
+                        out_dtype=tl.float32,
+                    )
+                else:
+                    acc = tle.gpu.wgmma(
+                        p.to(INPUT_DTYPE),
+                        v_tile,
+                        acc,
+                    )
+                    acc = tle.gpu.wgmma_wait(1, acc)
+                # Dense output and the register-store fallback no longer need
+                # Q once WGMMA has retired.  Packed TMA output reuses this Q
+                # slot as its epilogue staging buffer, so keep ownership until
+                # that store has completed below.
+                if not (PACK_GQA and USE_TMA_QO and REUSE_Q_SMEM_O):
+                    if USE_TMA_QO or NUM_MMA_GROUPS == 2 or not Q_PIPE_ASYNC:
+                        tle.gpu.barrier_arrive(q_empties[q_idx], phaseIdx=q_phase_idx)
                     else:
-                        acc = tle.gpu.wgmma(
-                            p.to(INPUT_DTYPE),
-                            v_tile,
-                            acc,
-                        )
-                        acc = tle.gpu.wgmma_wait(1, acc)
-                    # Dense output and the register-store fallback no longer need
-                    # Q once WGMMA has retired.  Packed TMA output reuses this Q
-                    # slot as its epilogue staging buffer, so keep ownership until
-                    # that store has completed below.
-                    if not (PACK_GQA and USE_TMA_QO and REUSE_Q_SMEM_O):
-                        if USE_TMA_QO or NUM_MMA_GROUPS == 2 or not Q_PIPE_ASYNC:
-                            tle.gpu.barrier_arrive(q_empties[q_idx], phaseIdx=q_phase_idx)
-                        else:
-                            q_reader.release(tile_count)
+                        q_reader.release(tile_count)
 
-                    if not USE_WARP_MMA:
-                        acc = tle.gpu.wgmma_wait(0, acc)
-                    v_reader.release(accum_cnt_kv - 1)
+                if not USE_WARP_MMA:
+                    acc = tle.gpu.wgmma_wait(0, acc)
+                v_reader.release(accum_cnt_kv - 1)
 
-                    if is_s_aux:
-                        if SPLIT_KV:
-                            if split_id == 0:
-                                sink = tl.load(s_aux_ptr + query_head)
-                                rowmax, rowsum = _merge_attention_sink(
-                                    rowmax,
-                                    rowsum,
-                                    sink,
-                                    softmax_scale_log2e=scale_softmax_log2,
-                                )
-                        else:
+                if is_s_aux:
+                    if SPLIT_KV:
+                        if split_id == 0:
                             sink = tl.load(s_aux_ptr + query_head)
                             rowmax, rowsum = _merge_attention_sink(
                                 rowmax,
@@ -1471,156 +1462,133 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                                 sink,
                                 softmax_scale_log2e=scale_softmax_log2,
                             )
-                    invalid = (rowsum == 0) | (rowsum != rowsum)
-                    inv_sum = tl.where(invalid, 1.0, 1.0 / rowsum)
-                    acc = acc * inv_sum[:, None]
-                    if SPLIT_KV or STORE_LSE:
-                        lse = tl.where(
-                            invalid,
-                            float("-inf"),
-                            rowmax * scale_softmax + tl.log(rowsum),
+                    else:
+                        sink = tl.load(s_aux_ptr + query_head)
+                        rowmax, rowsum = _merge_attention_sink(
+                            rowmax,
+                            rowsum,
+                            sink,
+                            softmax_scale_log2e=scale_softmax_log2,
                         )
-                    tile_count += 1
-                else:
-                    acc = tl.zeros([BM_SPLIT, HEAD_DIM_PADDED], dtype=tl.float32)
-                    if SPLIT_KV or STORE_LSE:
-                        lse = tl.full(
-                            [BM_SPLIT],
-                            float("-inf"),
-                            dtype=tl.float32,
-                        )
-                        if is_s_aux:
-                            # Without packed GQA query_head is a scalar; broadcast
-                            # the sink so both branches yield a [BM_SPLIT] LSE.
-                            if SPLIT_KV:
-                                if split_id == 0:
-                                    sink = tl.load(s_aux_ptr + query_head)
-                                    lse = tl.full([BM_SPLIT], 0.0, tl.float32) + sink
-                            else:
+                invalid = (rowsum == 0) | (rowsum != rowsum)
+                inv_sum = tl.where(invalid, 1.0, 1.0 / rowsum)
+                acc = acc * inv_sum[:, None]
+                if SPLIT_KV or STORE_LSE:
+                    lse = tl.where(
+                        invalid,
+                        float("-inf"),
+                        rowmax * scale_softmax + tl.log(rowsum),
+                    )
+                tile_count += 1
+            else:
+                acc = tl.zeros([BM_SPLIT, HEAD_DIM_PADDED], dtype=tl.float32)
+                if SPLIT_KV or STORE_LSE:
+                    lse = tl.full(
+                        [BM_SPLIT],
+                        float("-inf"),
+                        dtype=tl.float32,
+                    )
+                    if is_s_aux:
+                        # Without packed GQA query_head is a scalar; broadcast
+                        # the sink so both branches yield a [BM_SPLIT] LSE.
+                        if SPLIT_KV:
+                            if split_id == 0:
                                 sink = tl.load(s_aux_ptr + query_head)
                                 lse = tl.full([BM_SPLIT], 0.0, tl.float32) + sink
-
-                if SPLIT_KV:
-                    if SELECTIVE_STAGE_MODE == 2:
-                        short_q_off = tl.load(short_q_offsets_ptr + bid).to(tl.int32)
-                        write_partial = short_q_off >= 0
-                        partial_row_off = short_q_off
-                        p_total_q = partial_total_q
-                    else:
-                        write_partial = True
-                        partial_row_off = lse_offset
-                        p_total_q = total_q
-                    if write_partial:
-                        partial_split_stride = h * p_total_q * d
-                        partial_head_stride = p_total_q * d
-                        partial_base = partial_out_ptr + split_id * partial_split_stride
-                        _store_packed_gqa_tile_from_regs(
-                            partial_base,
-                            partial_row_off * d,
-                            d,
-                            partial_head_stride,
-                            hid,
-                            acc,
-                            packed_row_start,
-                            q_len,
-                            d,
-                            pack_factor,
-                            BM_SPLIT,
-                            HEAD_DIM_PADDED,
-                        )
-                        partial_lse_base = (
-                            split_id * h * p_total_q + query_head * p_total_q
-                        )
-                        tl.store(
-                            partial_lse_ptr
-                            + partial_lse_base
-                            + partial_row_off
-                            + row_idx_q,
-                            lse,
-                            mask=packed_row < effective_q_len,
-                        )
-                else:
-                    write_partial = False
-
-                write_direct_out = (not SPLIT_KV) or (
-                    SELECTIVE_STAGE_MODE == 2 and (not write_partial)
-                )
-                final_q_len = q_len if write_direct_out else 0
-
-                if PACK_GQA:
-                    packed_row_offset = packed_row_start
-                    full_o_tile = packed_row_offset + BM_SPLIT <= effective_q_len
-                    has_kv_tile = n_block_min < n_block_max
-                    if not write_direct_out:
-                        pass
-                    elif (not SPLIT_KV) and USE_TMA_QO and REUSE_Q_SMEM_O:
-                        if full_o_tile and has_kv_tile:
-                            # TensorDescriptor.store(register_tensor) asks Triton
-                            # for a separate BM_SPLIT x D shared staging tile.
-                            # Reuse the Q slot after its final WGMMA instead,
-                            # matching the CUDA FA3 epilogue and saving 32 KiB for
-                            # BM_SPLIT=64, D=128.
-                            packed_o = acc.to(o_ptr.dtype.element_ty)
-                            tl.store(tle.gpu.local_ptr(q_smem.slot(q_idx)), packed_o)
-                            # local_store is executed cooperatively by all four
-                            # warps, while TMA store is issued by one elected
-                            # thread. Synchronize before that thread reads SMEM.
-                            tle.gpu.barrier_wait(o_store_ready[cid])
-                            packed_o_smem = q_smem.slot(q_idx).reshape(
-                                [BM_SPLIT // pack_factor, pack_factor, HEAD_DIM_PADDED]
-                            )
-                            tle.gpu.copy(
-                                packed_o_smem,
-                                o_desc,
-                                [
-                                    BM_SPLIT // pack_factor,
-                                    pack_factor,
-                                    HEAD_DIM_PADDED,
-                                ],
-                                [
-                                    lse_offset + packed_row_offset // pack_factor,
-                                    hid * pack_factor,
-                                    0,
-                                ],
-                            )
-                            # TMA completion is tracked by the elected issuing
-                            # thread. Reconverge before publishing Q as reusable.
-                            tle.gpu.barrier_wait(o_store_ready[cid])
                         else:
-                            # Keep TensorDescriptor.store out of this compile-time
-                            # specialization; otherwise its implicit 32-KiB SMEM
-                            # tile defeats Q-buffer reuse even when never executed.
-                            _store_packed_gqa_tile_from_regs(
-                                o_ptr,
-                                o_offset,
-                                o_row_stride,
-                                o_head_stride,
-                                hid,
-                                acc.to(o_ptr.dtype.element_ty),
-                                packed_row_offset,
-                                final_q_len,
-                                d,
+                            sink = tl.load(s_aux_ptr + query_head)
+                            lse = tl.full([BM_SPLIT], 0.0, tl.float32) + sink
+
+            if SPLIT_KV:
+                if SELECTIVE_STAGE_MODE == 2:
+                    short_q_off = tl.load(short_q_offsets_ptr + bid).to(tl.int32)
+                    write_partial = short_q_off >= 0
+                    partial_row_off = short_q_off
+                    p_total_q = partial_total_q
+                else:
+                    write_partial = True
+                    partial_row_off = lse_offset
+                    p_total_q = total_q
+                if write_partial:
+                    partial_split_stride = h * p_total_q * d
+                    partial_head_stride = p_total_q * d
+                    partial_base = partial_out_ptr + split_id * partial_split_stride
+                    _store_packed_gqa_tile_from_regs(
+                        partial_base,
+                        partial_row_off * d,
+                        d,
+                        partial_head_stride,
+                        hid,
+                        acc,
+                        packed_row_start,
+                        q_len,
+                        d,
+                        pack_factor,
+                        BM_SPLIT,
+                        HEAD_DIM_PADDED,
+                    )
+                    partial_lse_base = (
+                        split_id * h * p_total_q + query_head * p_total_q
+                    )
+                    tl.store(
+                        partial_lse_ptr
+                        + partial_lse_base
+                        + partial_row_off
+                        + row_idx_q,
+                        lse,
+                        mask=packed_row < effective_q_len,
+                    )
+            else:
+                write_partial = False
+
+            write_direct_out = (not SPLIT_KV) or (
+                SELECTIVE_STAGE_MODE == 2 and (not write_partial)
+            )
+            final_q_len = q_len if write_direct_out else 0
+
+            if PACK_GQA:
+                packed_row_offset = packed_row_start
+                full_o_tile = packed_row_offset + BM_SPLIT <= effective_q_len
+                has_kv_tile = n_block_min < n_block_max
+                if not write_direct_out:
+                    pass
+                elif (not SPLIT_KV) and USE_TMA_QO and REUSE_Q_SMEM_O:
+                    if full_o_tile and has_kv_tile:
+                        # TensorDescriptor.store(register_tensor) asks Triton
+                        # for a separate BM_SPLIT x D shared staging tile.
+                        # Reuse the Q slot after its final WGMMA instead,
+                        # matching the CUDA FA3 epilogue and saving 32 KiB for
+                        # BM_SPLIT=64, D=128.
+                        packed_o = acc.to(o_ptr.dtype.element_ty)
+                        tl.store(tle.gpu.local_ptr(q_smem.slot(q_idx)), packed_o)
+                        # local_store is executed cooperatively by all four
+                        # warps, while TMA store is issued by one elected
+                        # thread. Synchronize before that thread reads SMEM.
+                        tle.gpu.barrier_wait(o_store_ready[cid])
+                        packed_o_smem = q_smem.slot(q_idx).reshape(
+                            [BM_SPLIT // pack_factor, pack_factor, HEAD_DIM_PADDED]
+                        )
+                        tle.gpu.copy(
+                            packed_o_smem,
+                            o_desc,
+                            [
+                                BM_SPLIT // pack_factor,
                                 pack_factor,
-                                BM_SPLIT,
                                 HEAD_DIM_PADDED,
-                            )
-                    elif (not SPLIT_KV) and USE_TMA_QO and full_o_tile:
-                        o_desc.store(
+                            ],
                             [
                                 lse_offset + packed_row_offset // pack_factor,
                                 hid * pack_factor,
                                 0,
                             ],
-                            tl.reshape(
-                                acc.to(o_ptr.dtype.element_ty),
-                                [
-                                    BM_SPLIT // pack_factor,
-                                    pack_factor,
-                                    HEAD_DIM_PADDED,
-                                ],
-                            ),
                         )
+                        # TMA completion is tracked by the elected issuing
+                        # thread. Reconverge before publishing Q as reusable.
+                        tle.gpu.barrier_wait(o_store_ready[cid])
                     else:
+                        # Keep TensorDescriptor.store out of this compile-time
+                        # specialization; otherwise its implicit 32-KiB SMEM
+                        # tile defeats Q-buffer reuse even when never executed.
                         _store_packed_gqa_tile_from_regs(
                             o_ptr,
                             o_offset,
@@ -1635,49 +1603,80 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                             BM_SPLIT,
                             HEAD_DIM_PADDED,
                         )
-                elif (
-                    USE_TMA_QO
-                    and HEAD_DIM_PADDED < 256
-                    and packed_row_start + BM_SPLIT <= q_len
-                ):
-                    # TensorDescriptor.store(register_tensor) materializes an
-                    # implicit BM_SPLIT x D shared staging tile.  At padded D256
-                    # that adds 32 KiB per consumer and can exceed Hopper's CTA
-                    # shared-memory limit.  Wide unpacked output uses the existing
-                    # register-to-global fallback below while retaining TMA Q.
-                    # TMA bounds cover all sequences, so a partial sequence tile
-                    # must also use masked stores to avoid overwriting the next.
+                elif (not SPLIT_KV) and USE_TMA_QO and full_o_tile:
                     o_desc.store(
                         [
-                            lse_offset + m_block * BLOCK_M + cid * BM_SPLIT,
-                            hid,
+                            lse_offset + packed_row_offset // pack_factor,
+                            hid * pack_factor,
                             0,
                         ],
                         tl.reshape(
                             acc.to(o_ptr.dtype.element_ty),
-                            [BM_SPLIT, 1, HEAD_DIM_PADDED],
+                            [
+                                BM_SPLIT // pack_factor,
+                                pack_factor,
+                                HEAD_DIM_PADDED,
+                            ],
                         ),
                     )
                 else:
-                    # Store the unpacked register tile for valid Q rows and columns.
-                    store_rows = m_block * BLOCK_M + cid * BM_SPLIT + tl.arange(0, BM_SPLIT)
-                    store_cols = tl.arange(0, HEAD_DIM_PADDED)
-                    store_ptrs = (
-                        o_base + store_rows[:, None] * o_row_stride + store_cols[None, :]
-                    )
-                    store_mask = (store_rows[:, None] < q_len) & (store_cols[None, :] < d)
-                    tl.store(
-                        store_ptrs,
+                    _store_packed_gqa_tile_from_regs(
+                        o_ptr,
+                        o_offset,
+                        o_row_stride,
+                        o_head_stride,
+                        hid,
                         acc.to(o_ptr.dtype.element_ty),
-                        mask=store_mask,
+                        packed_row_offset,
+                        final_q_len,
+                        d,
+                        pack_factor,
+                        BM_SPLIT,
+                        HEAD_DIM_PADDED,
                     )
-                if STORE_LSE and write_direct_out:
-                    lse_ptr = (
-                        softmax_lse_ptr + query_head * total_q + lse_offset + row_idx_q
-                    )
-                    tl.store(lse_ptr, lse, mask=packed_row < effective_q_len)
-                if PACK_GQA and USE_TMA_QO and REUSE_Q_SMEM_O and has_kv_tile:
-                    tle.gpu.barrier_arrive(q_empties[q_idx], phaseIdx=q_phase_idx)
+            elif (
+                USE_TMA_QO
+                and HEAD_DIM_PADDED < 256
+                and packed_row_start + BM_SPLIT <= q_len
+            ):
+                # TensorDescriptor.store(register_tensor) materializes an
+                # implicit BM_SPLIT x D shared staging tile.  At padded D256
+                # that adds 32 KiB per consumer and can exceed Hopper's CTA
+                # shared-memory limit.  Wide unpacked output uses the existing
+                # register-to-global fallback below while retaining TMA Q.
+                # TMA bounds cover all sequences, so a partial sequence tile
+                # must also use masked stores to avoid overwriting the next.
+                o_desc.store(
+                    [
+                        lse_offset + m_block * BLOCK_M + cid * BM_SPLIT,
+                        hid,
+                        0,
+                    ],
+                    tl.reshape(
+                        acc.to(o_ptr.dtype.element_ty),
+                        [BM_SPLIT, 1, HEAD_DIM_PADDED],
+                    ),
+                )
+            else:
+                # Store the unpacked register tile for valid Q rows and columns.
+                store_rows = m_block * BLOCK_M + cid * BM_SPLIT + tl.arange(0, BM_SPLIT)
+                store_cols = tl.arange(0, HEAD_DIM_PADDED)
+                store_ptrs = (
+                    o_base + store_rows[:, None] * o_row_stride + store_cols[None, :]
+                )
+                store_mask = (store_rows[:, None] < q_len) & (store_cols[None, :] < d)
+                tl.store(
+                    store_ptrs,
+                    acc.to(o_ptr.dtype.element_ty),
+                    mask=store_mask,
+                )
+            if STORE_LSE and write_direct_out:
+                lse_ptr = (
+                    softmax_lse_ptr + query_head * total_q + lse_offset + row_idx_q
+                )
+                tl.store(lse_ptr, lse, mask=packed_row < effective_q_len)
+            if PACK_GQA and USE_TMA_QO and REUSE_Q_SMEM_O and has_kv_tile:
+                tle.gpu.barrier_arrive(q_empties[q_idx], phaseIdx=q_phase_idx)
 
         if DYNAMIC_SCHEDULER:
             tle.gpu.barrier_wait(scheduler_full)
