@@ -7,6 +7,12 @@ follow vLLM 0.32's Kimi-K3 NVIDIA implementation
 (``vllm.models.kimi_k3.nvidia.low_latency_gemm.try_low_latency_gemm``); the
 same shapes and token counts are reused here. Outputs are checked against an
 FP32 reference, and against the vLLM 0.32 operator itself when it is importable.
+
+Vendor specializations are resolved through
+``flaggems_vllm.runtime.backend._<vendor>`` and covered in this file as well:
+Hopper (SM90) and the T-Head PPU keep the same table and guards, so they must
+agree with the portable implementation on every served call and return ``None``
+for the rest.
 """
 
 import importlib
@@ -68,6 +74,11 @@ def _is_sm90():
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability() == (9, 0)
     )
+
+
+def _is_thead():
+    """T-Head PPU: its own streaming/dot kernels, same table and guards."""
+    return flaggems_vllm.vendor_name == "thead" and torch.cuda.is_available()
 
 
 def _make_inputs(num_tokens, n, k):
@@ -178,6 +189,36 @@ def test_hopper_specialization_is_resolved():
     assert OP.__module__ == (
         "flaggems_vllm.runtime.backend._nvidia.hopper.ops.try_low_latency_gemm"
     )
+
+
+@pytest.mark.skipif(
+    not _is_thead(), reason="the PPU specialization only loads on the T-Head PPU"
+)
+def test_thead_specialization_is_resolved():
+    assert OP.__module__ == (
+        "flaggems_vllm.runtime.backend._thead.ops.try_low_latency_gemm"
+    )
+
+
+@pytest.mark.skipif(
+    not _is_thead(), reason="the PPU specialization only loads on the T-Head PPU"
+)
+@pytest.mark.parametrize("num_tokens, N, K", TOKEN_CASES)
+def test_thead_matches_portable_implementation(num_tokens, N, K):
+    """The PPU kernels must serve the same values as the portable ones.
+
+    The two implementations only differ in tiling and accumulation order, so the
+    table lookups, the residual contract and the ``None`` fallback must agree
+    case by case.
+    """
+    x, weight = _make_inputs(num_tokens, N, K)
+
+    expected = generic_try_low_latency_gemm(x, weight)
+    out = OP(x, weight)
+
+    assert (expected is None) == (out is None)
+    assert out is not None
+    torch.testing.assert_close(out, expected, atol=2.0, rtol=2e-2)
 
 
 @pytest.mark.skipif(VLLM_OP is None, reason="vLLM 0.32 operator unavailable")
