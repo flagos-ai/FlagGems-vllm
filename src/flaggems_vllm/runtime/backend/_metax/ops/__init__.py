@@ -56,6 +56,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_mla_kv_concat import (
 )
 from flaggems_vllm.runtime.backend._metax.ops.fused_moe import fused_experts_impl
 from flaggems_vllm.runtime.backend._metax.ops.fused_norm_rope import fused_norm_rope
+from flaggems_vllm.runtime.backend._metax.ops.fused_q import fused_q
 from flaggems_vllm.runtime.backend._metax.ops.fused_q_cutedsl import fused_q_cutedsl
 from flaggems_vllm.runtime.backend._metax.ops.fused_qk_norm_rope import (
     fused_qk_norm_rope,
@@ -92,6 +93,10 @@ from flaggems_vllm.runtime.backend._metax.ops.run_kda_projection_overlap import 
     run_kda_projection_overlap,
 )
 from flaggems_vllm.runtime.backend._metax.ops.scaled_int8_quant import scaled_int8_quant
+from flaggems_vllm.runtime.backend._metax.ops.silu_and_mul_quant import (
+    silu_and_mul_quant,
+    silu_and_mul_quant_out,
+)
 from flaggems_vllm.runtime.backend._metax.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
@@ -124,6 +129,7 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_mla_kv_concat",
     "fused_norm_rope",
+    "fused_q",
     "fused_q_cutedsl",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
@@ -155,6 +161,8 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "silu_and_mul_quant",
+    "silu_and_mul_quant_out",
     "SUPPORTED_FP8_DTYPE",
     "top_k_top_p",
     "w8a8_block_int8_bmm",
