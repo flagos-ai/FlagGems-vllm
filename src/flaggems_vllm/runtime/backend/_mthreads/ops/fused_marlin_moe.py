@@ -16,9 +16,9 @@
 
 The weight layout matches the generic operator, not Marlin's int32 repack.
 INT4 packs consecutive reduction elements low nibble first with bias eight.
-Contiguous group-aligned INT4 weights use vectorized int32 register decoding,
+Contiguous group-aligned INT4 and E4M3FN weights use vectorized int32 loads,
 single-launch CTA route alignment for small/medium batches, parallel-route
-decode GEMV for sparse routing, and fused gate/up+SiLU grouped GEMM.
+decode GEMV for sparse routing, and MTT-S5000 tuned grouped GEMM.
 Weights and scales are read live on every call, including graph replay.
 """
 
@@ -54,6 +54,15 @@ class _Int4Tile(NamedTuple):
     num_stages: int
     swap_ab: bool
     n_tiles: int = 1
+
+
+class _Fp8Tile(NamedTuple):
+    bn: int
+    bk: int
+    num_warps: int
+    use_i32: bool
+    post_group: bool
+    swap_ab: bool
 
 
 @triton.jit
@@ -121,6 +130,7 @@ def _align_routes(ids, bm, experts):
         expert_ids = ids.new_empty((triton.cdiv(capacity, bm),), dtype=torch.int32)
         num_tokens_post_pad = ids.new_empty((1,), dtype=torch.int32)
         counters = ids.new_empty((experts,), dtype=torch.int32)
+        block_routes = triton.next_power_of_2(max(256, routes))
         _atomic_align_kernel[(1,)](
             ids,
             sorted_ids,
@@ -131,8 +141,8 @@ def _align_routes(ids, bm, experts):
             NUM_ROUTES=routes,
             BLOCK_SIZE_M=bm,
             BLOCK_EXPERTS=max(16, triton.next_power_of_2(experts)),
-            BLOCK_ROUTES=triton.next_power_of_2(max(256, routes)),
-            num_warps=4,
+            BLOCK_ROUTES=block_routes,
+            num_warps=16 if block_routes >= 1024 else 4,
         )
         return sorted_ids, expert_ids, num_tokens_post_pad
     alignment, _ = align_marlin_routes_no_tle(
@@ -407,6 +417,318 @@ def _select_int4_plan(r, e, k, n, group):
     else:
         s2_stages = 3 if bm >= 32 else 2
         s2 = _Int4Tile(s2_bn, 64, 8, s2_stages, swap_ab=False, n_tiles=1)
+    return bm, s1, s2
+
+
+@triton.jit
+def _decode_fp8_words(w32, ROWS: tl.constexpr, COLS: tl.constexpr, DTYPE: tl.constexpr):
+    """Unpack 4x E4M3FN bytes per int32 word via hardware float8e4nv conversion."""
+    b0 = (w32 & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(DTYPE)
+    b1 = ((w32 >> 8) & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(DTYPE)
+    b2 = ((w32 >> 16) & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(DTYPE)
+    b3 = ((w32 >> 24) & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(DTYPE)
+    return tl.reshape(tl.join(tl.join(b0, b2), tl.join(b1, b3)), (ROWS, COLS))
+
+
+@triton.jit
+def _silu_mul_kernel(X, Y, N: tl.constexpr, BS: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.program_id(1) * BS + tl.arange(0, BS)
+    dtype: tl.constexpr = X.dtype.element_ty
+    g = tl.load(X + row * (2 * N) + offs).to(tl.float32)
+    u = tl.load(X + row * (2 * N) + N + offs).to(tl.float32)
+    tl.store(Y + row * N + offs, (g * tl.sigmoid(g) * u).to(dtype))
+
+
+@triton.jit
+def _fp8_gemv(
+    A64,
+    W32,
+    S,
+    Weights,
+    Ids,
+    C,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    TOPK: tl.constexpr,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    GROUP: tl.constexpr,
+    FIRST: tl.constexpr,
+    ROUTER_INPUT: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    FUSE_TOPK: tl.constexpr,
+    DTYPE: tl.constexpr,
+):
+    """Vectorized int32-word E4M3FN GEMV using 4-lane int64 activation loads."""
+    row = tl.program_id(0).to(tl.int64)
+    offs_n = (tl.program_id(1) * BN + tl.arange(0, BN)).to(tl.int64)
+    wk: tl.constexpr = BK // 4
+    k4: tl.constexpr = K // 4
+    rw_k = tl.arange(0, wk)
+    total = tl.zeros((BN,), dtype=tl.float32)
+    n_slots: tl.constexpr = TOPK if (FUSE_TOPK and not FIRST) else 1
+    mul_rw: tl.constexpr = (FIRST and ROUTER_INPUT) or (not FIRST and not ROUTER_INPUT)
+    for slot in tl.static_range(n_slots):
+        route = row * TOPK + slot if (FUSE_TOPK and not FIRST) else row
+        expert = tl.load(Ids + route).to(tl.int64)
+        src_row = route // TOPK if FIRST else route
+        a_ptrs = A64 + src_row * k4 + rw_k
+        w_ptrs = W32 + expert * stride_we + offs_n[:, None] * stride_wn + rw_k[None, :]
+        s_ptrs = S + expert * stride_se + offs_n * stride_sn
+        acc = tl.zeros((BN,), dtype=tl.float32)
+        if FIRST:
+            up = tl.zeros((BN,), dtype=tl.float32)
+            wu_ptrs = w_ptrs + N * stride_wn
+            su_ptrs = s_ptrs + N * stride_sn
+        for tile in tl.range(K // BK):
+            a64 = tl.load(a_ptrs)
+            a0 = (a64 & 0xFFFF).to(tl.int16).to(DTYPE, bitcast=True).to(tl.float32)
+            a1 = (
+                ((a64 >> 16) & 0xFFFF)
+                .to(tl.int16)
+                .to(DTYPE, bitcast=True)
+                .to(tl.float32)
+            )
+            a2 = (
+                ((a64 >> 32) & 0xFFFF)
+                .to(tl.int16)
+                .to(DTYPE, bitcast=True)
+                .to(tl.float32)
+            )
+            a3 = (
+                ((a64 >> 48) & 0xFFFF)
+                .to(tl.int16)
+                .to(DTYPE, bitcast=True)
+                .to(tl.float32)
+            )
+            grp = 0 if GROUP == -1 else (tile * BK // GROUP)
+            w32 = tl.load(w_ptrs)
+            p = (
+                (w32 & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+                * a0[None, :]
+                + ((w32 >> 8) & 0xFF)
+                .to(tl.uint8)
+                .to(tl.float8e4nv, bitcast=True)
+                .to(tl.float32)
+                * a1[None, :]
+                + ((w32 >> 16) & 0xFF)
+                .to(tl.uint8)
+                .to(tl.float8e4nv, bitcast=True)
+                .to(tl.float32)
+                * a2[None, :]
+                + ((w32 >> 24) & 0xFF)
+                .to(tl.uint8)
+                .to(tl.float8e4nv, bitcast=True)
+                .to(tl.float32)
+                * a3[None, :]
+            )
+            if GROUP == -1:
+                acc += tl.sum(p, axis=1)
+            else:
+                acc += tl.sum(p, axis=1) * tl.load(s_ptrs + grp).to(tl.float32)
+            if FIRST:
+                wu32 = tl.load(wu_ptrs)
+                pu = (
+                    (wu32 & 0xFF)
+                    .to(tl.uint8)
+                    .to(tl.float8e4nv, bitcast=True)
+                    .to(tl.float32)
+                    * a0[None, :]
+                    + ((wu32 >> 8) & 0xFF)
+                    .to(tl.uint8)
+                    .to(tl.float8e4nv, bitcast=True)
+                    .to(tl.float32)
+                    * a1[None, :]
+                    + ((wu32 >> 16) & 0xFF)
+                    .to(tl.uint8)
+                    .to(tl.float8e4nv, bitcast=True)
+                    .to(tl.float32)
+                    * a2[None, :]
+                    + ((wu32 >> 24) & 0xFF)
+                    .to(tl.uint8)
+                    .to(tl.float8e4nv, bitcast=True)
+                    .to(tl.float32)
+                    * a3[None, :]
+                )
+                if GROUP == -1:
+                    up += tl.sum(pu, axis=1)
+                else:
+                    up += tl.sum(pu, axis=1) * tl.load(su_ptrs + grp).to(tl.float32)
+                wu_ptrs += wk
+            a_ptrs += wk
+            w_ptrs += wk
+        if GROUP == -1:
+            acc *= tl.load(s_ptrs).to(tl.float32)
+            if FIRST:
+                up *= tl.load(su_ptrs).to(tl.float32)
+        if mul_rw:
+            rw = tl.load(Weights + route).to(tl.float32)
+            acc *= rw
+            if FIRST:
+                up *= rw
+        if FIRST:
+            gate = acc.to(DTYPE).to(tl.float32)
+            up_v = up.to(DTYPE).to(tl.float32)
+            total = gate * tl.sigmoid(gate) * up_v
+        else:
+            total += acc.to(DTYPE).to(tl.float32)
+    tl.store(C + row * N + offs_n, total.to(DTYPE))
+
+
+@triton.jit
+def _fp8_gemm(
+    A,
+    W,
+    S,
+    Weights,
+    Routes,
+    Experts,
+    Padded,
+    C,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    R,
+    TOPK: tl.constexpr,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    GROUP: tl.constexpr,
+    FIRST: tl.constexpr,
+    ROUTER_INPUT: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+    USE_I32: tl.constexpr,
+    POST_GROUP: tl.constexpr,
+):
+    """Unfused E4M3FN grouped GEMM tuned for MTT-S5000 memory and MMA regimes."""
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    if pid_m * BM >= tl.load(Padded):
+        return
+    route = tl.load(Routes + pid_m * BM + tl.arange(0, BM)).to(tl.int64)
+    rmask = route < R
+    expert = tl.load(Experts + pid_m).to(tl.int64)
+    dtype: tl.constexpr = A.dtype.element_ty
+    n = (pid_n * BN + tl.arange(0, BN)).to(tl.int64)
+    rk = tl.arange(0, BK)
+    row = route // TOPK if FIRST else route
+    a_ptrs = A + row[:, None] * K + rk[None, :]
+    wk: tl.constexpr = BK // 4
+    w_ptrs = (
+        W
+        + expert * stride_we
+        + n[:, None] * stride_wn
+        + (tl.arange(0, wk)[None, :] if USE_I32 else rk[None, :])
+    )
+    w_step: tl.constexpr = wk if USE_I32 else BK
+    s_ptrs = S + expert * stride_se + n * stride_sn
+    acc = tl.zeros((BN, BM) if SWAP_AB else (BM, BN), dtype=tl.float32)
+
+    if POST_GROUP and GROUP == 128 and BK == 64:
+        # Accumulate two BK=64 sub-tiles before applying the per-128 scale once in FP32.
+        for g in tl.range(K // 128):
+            a0 = tl.load(a_ptrs, mask=rmask[:, None], other=0.0)
+            w0 = (
+                _decode_fp8_words(tl.load(w_ptrs), BN, BK, dtype)
+                if USE_I32
+                else tl.load(w_ptrs).to(dtype)
+            )
+            p = tl.dot(w0, tl.trans(a0)) if SWAP_AB else tl.dot(a0, tl.trans(w0))
+            a1 = tl.load(a_ptrs + BK, mask=rmask[:, None], other=0.0)
+            w1 = (
+                _decode_fp8_words(tl.load(w_ptrs + w_step), BN, BK, dtype)
+                if USE_I32
+                else tl.load(w_ptrs + w_step).to(dtype)
+            )
+            p = tl.dot(w1, tl.trans(a1), p) if SWAP_AB else tl.dot(a1, tl.trans(w1), p)
+            sc = tl.load(s_ptrs + g).to(tl.float32)
+            acc += p * (sc[:, None] if SWAP_AB else sc[None, :])
+            a_ptrs += 128
+            w_ptrs += 2 * w_step
+    else:
+        for tile in tl.range(K // BK):
+            a = tl.load(a_ptrs, mask=rmask[:, None], other=0.0)
+            w = (
+                _decode_fp8_words(tl.load(w_ptrs), BN, BK, dtype)
+                if USE_I32
+                else tl.load(w_ptrs).to(dtype)
+            )
+            if GROUP == -1:
+                q = w
+            else:
+                grp = tile * BK // GROUP
+                if S.dtype.element_ty == tl.float32 and dtype == tl.float16:
+                    q = (w.to(tl.float32) * tl.load(s_ptrs + grp)[:, None]).to(dtype)
+                else:
+                    q = w * tl.load(s_ptrs + grp).to(dtype)[:, None]
+            acc = (
+                tl.dot(q, tl.trans(a), acc) if SWAP_AB else tl.dot(a, tl.trans(q), acc)
+            )
+            a_ptrs += BK
+            w_ptrs += w_step
+        if GROUP == -1:
+            sc = tl.load(s_ptrs).to(tl.float32)
+            acc *= sc[:, None] if SWAP_AB else sc[None, :]
+
+    if SWAP_AB:
+        acc = tl.trans(acc)
+    if (FIRST and ROUTER_INPUT) or (not FIRST and not ROUTER_INPUT):
+        rw = tl.load(Weights + route, mask=rmask, other=0.0).to(tl.float32)
+        acc *= rw[:, None]
+    tl.store(C + route[:, None] * N + n[None, :], acc.to(dtype), mask=rmask[:, None])
+
+
+def _can_use_fp8_fast_path(w1, w2, s1, s2, k, n, group, quant):
+    return (
+        quant == 2
+        and (group == -1 or (group >= 64 and group % 64 == 0))
+        and k % 64 == 0
+        and n % 64 == 0
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and s1.is_contiguous()
+        and s2.is_contiguous()
+        and w1.data_ptr() % 4 == 0
+        and w2.data_ptr() % 4 == 0
+    )
+
+
+def _select_fp8_plan(r, e, k, n, group):
+    """Select BM and Stage-1/Stage-2 E4M3FN tile parameters tuned on MTT-S5000."""
+    rpe = r / e
+    if rpe < 16.0:
+        bm = 16
+        s1 = _Fp8Tile(
+            64,
+            64,
+            4,
+            use_i32=True,
+            post_group=(group == 128 and k % 128 == 0),
+            swap_ab=True,
+        )
+        s2 = _Fp8Tile(64, 64, 4, use_i32=True, post_group=False, swap_ab=False)
+    elif rpe < 36.0:
+        bm = 32
+        s1_bk = 128 if (k % 128 == 0 and (group == -1 or group % 128 == 0)) else 64
+        s1 = _Fp8Tile(64, s1_bk, 8, use_i32=True, post_group=False, swap_ab=False)
+        s2 = _Fp8Tile(64, 64, 4, use_i32=True, post_group=False, swap_ab=False)
+    elif rpe < 72.0:
+        bm = 64
+        s1 = _Fp8Tile(64, 64, 4, use_i32=True, post_group=False, swap_ab=True)
+        s2 = _Fp8Tile(64, 64, 4, use_i32=True, post_group=False, swap_ab=False)
+    else:
+        bm = 128
+        s2_bn = 128 if k % 128 == 0 else 64
+        s2_bk = 32 if (rpe >= 128.0 and (group == -1 or group % 32 == 0)) else 64
+        s1 = _Fp8Tile(128, 64, 16, use_i32=False, post_group=False, swap_ab=False)
+        s2 = _Fp8Tile(s2_bn, s2_bk, 16, use_i32=False, post_group=False, swap_ab=False)
     return bm, s1, s2
 
 
@@ -834,6 +1156,227 @@ def _run_int4_chunk(
     _moe_sum(result, out)
 
 
+def _run_fp8_chunk(
+    hidden_states,
+    w1_fp8,
+    w2_fp8,
+    w1_i32,
+    w2_i32,
+    w1_scale,
+    w2_scale,
+    topk_weights,
+    topk_ids,
+    out,
+    k,
+    n,
+    e,
+    topk,
+    group_size,
+    apply_router_weight_on_input,
+):
+    m = hidden_states.shape[0]
+    r = m * topk
+    if hidden_states.data_ptr() % 8 == 0 and (
+        m <= 4 or (r <= e and m <= 16 and n <= 512)
+    ):
+        bn = 16
+        bk1 = (
+            128
+            if (k % 128 == 0 and (group_size == -1 or group_size % 128 == 0))
+            else 64
+        )
+        bk2 = (
+            128
+            if (n % 128 == 0 and (group_size == -1 or group_size % 128 == 0))
+            else 64
+        )
+        tl_dtype = tl.bfloat16 if out.dtype == torch.bfloat16 else tl.float16
+        intermediate = torch.empty((r, n), device=out.device, dtype=out.dtype)
+        fuse_topk = m <= 4 and n <= 512 and topk <= 8
+        _fp8_gemv[(r, n // bn)](
+            hidden_states.view(torch.int64),
+            w1_i32,
+            w1_scale,
+            topk_weights,
+            topk_ids,
+            intermediate,
+            n,
+            k,
+            topk,
+            w1_i32.stride(0),
+            w1_i32.stride(1),
+            w1_scale.stride(0),
+            w1_scale.stride(1),
+            group_size,
+            True,
+            apply_router_weight_on_input,
+            bn,
+            bk1,
+            False,
+            tl_dtype,
+            num_warps=4,
+        )
+        if fuse_topk:
+            _fp8_gemv[(m, k // bn)](
+                intermediate.view(torch.int64),
+                w2_i32,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+                out,
+                k,
+                n,
+                topk,
+                w2_i32.stride(0),
+                w2_i32.stride(1),
+                w2_scale.stride(0),
+                w2_scale.stride(1),
+                group_size,
+                False,
+                apply_router_weight_on_input,
+                bn,
+                bk2,
+                True,
+                tl_dtype,
+                num_warps=8,
+            )
+            return
+        result = torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
+        _fp8_gemv[(r, k // bn)](
+            intermediate.view(torch.int64),
+            w2_i32,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            result,
+            k,
+            n,
+            topk,
+            w2_i32.stride(0),
+            w2_i32.stride(1),
+            w2_scale.stride(0),
+            w2_scale.stride(1),
+            group_size,
+            False,
+            apply_router_weight_on_input,
+            bn,
+            bk2,
+            False,
+            tl_dtype,
+            num_warps=4,
+        )
+        _moe_sum(result, out)
+        return
+
+    bm, s1, s2 = _select_fp8_plan(r, e, k, n, group_size)
+    routes, experts, padded = _align_routes(topk_ids, bm, e)
+    m_blocks = triton.cdiv(routes.numel(), bm)
+    inter2 = torch.empty((r, 2 * n), device=out.device, dtype=out.dtype)
+    intermediate = torch.empty((r, n), device=out.device, dtype=out.dtype)
+    result = torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
+
+    w1_in = w1_i32 if s1.use_i32 else w1_fp8
+    _fp8_gemm[(2 * n // s1.bn, m_blocks)](
+        hidden_states,
+        w1_in,
+        w1_scale,
+        topk_weights,
+        routes,
+        experts,
+        padded,
+        inter2,
+        2 * n,
+        k,
+        r,
+        topk,
+        w1_in.stride(0),
+        w1_in.stride(1),
+        w1_scale.stride(0),
+        w1_scale.stride(1),
+        group_size,
+        True,
+        apply_router_weight_on_input,
+        bm,
+        s1.bn,
+        s1.bk,
+        s1.swap_ab,
+        s1.use_i32,
+        s1.post_group,
+        num_warps=s1.num_warps,
+        num_stages=1,
+    )
+    silu_bs = 256 if n % 256 == 0 else (128 if n % 128 == 0 else 64)
+    _silu_mul_kernel[(r, n // silu_bs)](inter2, intermediate, n, silu_bs, num_warps=4)
+    w2_in = w2_i32 if s2.use_i32 else w2_fp8
+    _fp8_gemm[(k // s2.bn, m_blocks)](
+        intermediate,
+        w2_in,
+        w2_scale,
+        topk_weights,
+        routes,
+        experts,
+        padded,
+        result,
+        k,
+        n,
+        r,
+        topk,
+        w2_in.stride(0),
+        w2_in.stride(1),
+        w2_scale.stride(0),
+        w2_scale.stride(1),
+        group_size,
+        False,
+        apply_router_weight_on_input,
+        bm,
+        s2.bn,
+        s2.bk,
+        s2.swap_ab,
+        s2.use_i32,
+        s2.post_group,
+        num_warps=s2.num_warps,
+        num_stages=1,
+    )
+    _moe_sum(result, out)
+
+
+def _run_chunked(
+    hidden_states,
+    topk_weights,
+    topk_ids,
+    out,
+    inplace,
+    output,
+    bytes_per_token,
+    chunk_fn,
+):
+    m = hidden_states.shape[0]
+    chunk_m = plan_marlin_token_batch(
+        m,
+        lambda tokens: tokens * bytes_per_token,
+        _MAX_WORKSPACE_BYTES,
+        backend_name="MUSA",
+    )
+    shifted_overlap = (
+        not inplace
+        and output is not None
+        and output.data_ptr() != hidden_states.data_ptr()
+        and tensors_overlap(output, hidden_states)
+    )
+    target = torch.empty_like(out) if (chunk_m < m and shifted_overlap) else out
+    for start in range(0, m, chunk_m):
+        end = min(start + chunk_m, m)
+        chunk_fn(
+            hidden_states[start:end],
+            topk_weights[start:end],
+            topk_ids[start:end],
+            target[start:end],
+        )
+    if target is not out:
+        out.copy_(target)
+    return out
+
+
 def fused_marlin_moe(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -929,41 +1472,65 @@ def fused_marlin_moe(
         ):
             w1_i32 = w1.view(torch.int32)
             w2_i32 = w2.view(torch.int32)
-            elem_bytes = out.element_size()
-            chunk_m = plan_marlin_token_batch(
-                m,
-                lambda tokens: tokens * topk * (n + k) * elem_bytes,
-                _MAX_WORKSPACE_BYTES,
-                backend_name="MUSA",
-            )
-            shifted_overlap = (
-                not inplace
-                and output is not None
-                and output.data_ptr() != hidden_states.data_ptr()
-                and tensors_overlap(output, hidden_states)
-            )
-            target = torch.empty_like(out) if (chunk_m < m and shifted_overlap) else out
-            for start in range(0, m, chunk_m):
-                end = min(start + chunk_m, m)
-                _run_int4_chunk(
-                    hidden_states[start:end],
+            return _run_chunked(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                out,
+                inplace,
+                output,
+                topk * (n + k) * out.element_size(),
+                lambda hs_c, tw_c, ids_c, out_c: _run_int4_chunk(
+                    hs_c,
                     w1_i32,
                     w2_i32,
                     w1_scale,
                     w2_scale,
-                    topk_weights[start:end],
-                    topk_ids[start:end],
-                    target[start:end],
+                    tw_c,
+                    ids_c,
+                    out_c,
                     k,
                     n,
                     e,
                     topk,
                     group_size,
                     apply_router_weight_on_input,
-                )
-            if target is not out:
-                out.copy_(target)
-            return out
+                ),
+            )
+        if _can_use_fp8_fast_path(
+            w1, w2, w1_scale, w2_scale, k, n, group_size, quant_type_id
+        ):
+            w1_fp8 = w1.view(torch.float8_e4m3fn)
+            w2_fp8 = w2.view(torch.float8_e4m3fn)
+            w1_i32 = w1.view(torch.uint8).view(torch.int32)
+            w2_i32 = w2.view(torch.uint8).view(torch.int32)
+            return _run_chunked(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                out,
+                inplace,
+                output,
+                topk * (3 * n + k) * out.element_size(),
+                lambda hs_c, tw_c, ids_c, out_c: _run_fp8_chunk(
+                    hs_c,
+                    w1_fp8,
+                    w2_fp8,
+                    w1_i32,
+                    w2_i32,
+                    w1_scale,
+                    w2_scale,
+                    tw_c,
+                    ids_c,
+                    out_c,
+                    k,
+                    n,
+                    e,
+                    topk,
+                    group_size,
+                    apply_router_weight_on_input,
+                ),
+            )
 
         r = m * topk
         # Reuse decoded weights across more rows when routing is dense.
