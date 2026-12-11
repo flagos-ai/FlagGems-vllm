@@ -92,6 +92,25 @@ def _runs_generic_impl():
     return not _has_vendor_op()
 
 
+# The generic FP8 W8A16 kernels target SM90+. On older NVIDIA GPUs the operator
+# rejects FP8 with NotImplementedError, which the pre-Hopper rejection tests
+# (test_fused_marlin_moe_w8a16_dispatch and ..._native_arch_dispatch) verify;
+# the numeric FP8 cases only run where the kernels exist.
+def _has_generic_fp8_w8a16():
+    # Mirrors the operator's dispatch gate (_get_device_info: major >= 9).
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability()[0] >= 9
+
+
+_NO_GENERIC_FP8_W8A16 = pytest.mark.skipif(
+    _runs_generic_impl() and not _has_generic_fp8_w8a16(),
+    reason="generic FP8 W8A16 requires NVIDIA SM90+",
+)
+
+_FP8_W8A16 = pytest.param("fp8", marks=_NO_GENERIC_FP8_W8A16)
+
+
 # -----------------------------------------------------------------------------
 # Local GPTQ uint4b8 quantization helper (self-contained, no vllm dependency).
 # Matches the layout produced by vllm.quantize_weights(..., uint4b8): values
@@ -737,7 +756,7 @@ def _check_w4a16_int4(inputs, apply_router_weight_on_input):
                 reason="MThreads backend does not implement INT8 W8A16",
             ),
         ),
-        "fp8",
+        _FP8_W8A16,
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -799,7 +818,7 @@ def test_fused_marlin_moe_w8a16_output(precision, dtype, output_mode, shape):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", ["int8", _FP8_W8A16])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_tokens", [1, 16])
 def test_fused_marlin_moe_w8a16_precision_entry(precision, dtype, num_tokens):
@@ -843,7 +862,7 @@ def test_fused_marlin_moe_w8a16_int8_packed_dequant(dtype):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", ["int8", _FP8_W8A16])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_marlin_moe_w8a16_shared_silu(monkeypatch, precision, dtype):
     module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
@@ -1226,6 +1245,7 @@ def test_fused_marlin_moe_w8a16_tuning_cache(tmp_path, blocks):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
+@_NO_GENERIC_FP8_W8A16
 @pytest.mark.parametrize("num_tokens", [512, 513, 1024])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_marlin_moe_w8a16_fp8_gateup_pipeline(num_tokens, dtype):
@@ -1245,7 +1265,7 @@ def test_fused_marlin_moe_w8a16_fp8_gateup_pipeline(num_tokens, dtype):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", ["int8", _FP8_W8A16])
 def test_fused_marlin_moe_w8a16_empty_and_invalid(precision):
     make_inputs = (
         _make_inputs_fp8_weight if precision == "fp8" else _make_inputs_w8a16_int8
@@ -1376,7 +1396,13 @@ def test_fused_marlin_moe_w8a16_shared_routing(
 @pytest.mark.parametrize(
     "precision,t,group_size,zero_points",
     [
-        (precision, t, group_size, "none")
+        pytest.param(
+            precision,
+            t,
+            group_size,
+            "none",
+            marks=_NO_GENERIC_FP8_W8A16 if precision == "fp8" else (),
+        )
         for precision in ("int8", "fp8")
         for t, group_size in ((1, 256), (16, 384), (64, 256), (1025, 128), (1025, 384))
     ]
@@ -1442,7 +1468,7 @@ def test_fused_marlin_moe_w8a16_group_alignment(
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", ["int8", _FP8_W8A16])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_tokens", [1025, 4096, 32768])
 def test_fused_marlin_moe_w8a16_large_batch(precision, dtype, num_tokens):
