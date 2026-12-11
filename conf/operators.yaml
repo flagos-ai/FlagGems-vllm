@@ -2449,7 +2449,7 @@ ops:
   kind:
   - MoE
   stages:
-  - beta: '5.5'
+  - beta: '0.4'
 - id: moe_align_block_size_triton
   description: 'Aligns the token distribution across experts to be compatible with
     block size
