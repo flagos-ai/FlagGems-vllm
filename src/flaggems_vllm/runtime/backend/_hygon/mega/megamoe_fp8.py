@@ -955,6 +955,7 @@ class HygonFP8MegaMoEWorkspace:
                 num_stages=1,
                 launch_cooperative_grid=False,
                 kpack=2,
+                sched_latency="mmac5-ds10",
                 **main_constants,
             )
             if hasattr(prep, "result"):
@@ -1950,7 +1951,7 @@ def _p1020_fp8_megamoe(
     COMBINE_WIDTH: tl.constexpr = 512,
 ):
     GATHER_ROWS: tl.constexpr = 8 if GROUP == 128 else 16
-    DISPATCH: tl.constexpr = 16
+    DISPATCH: tl.constexpr = 8
     tl.static_assert(RING_SLOTS >= DISPATCH and RING_SLOTS % DISPATCH == 0)
     tl.static_assert(NCTA > DISPATCH and NCTA >= WORLD and WORLD == 8)
     GROUPS: tl.constexpr = I // GROUP
@@ -1958,7 +1959,7 @@ def _p1020_fp8_megamoe(
     SHARE_PROJECTION: tl.constexpr = GROUP == 384
     PIECES: tl.constexpr = PARTS if SHARE_PROJECTION else 1
     JOBS: tl.constexpr = GROUPS * PIECES
-    EARLY_W2: tl.constexpr = 64
+    EARLY_W2: tl.constexpr = 112 if GROUP == 384 else 64
     FULL: tl.constexpr = (1 << GROUPS) - 1
     COMPACT: tl.constexpr = GROUP == 128 and RANK_SLOTS <= 256
     tl.static_assert(GROUP % 128 == 0 and I % GROUP == 0 and GROUPS < 32)
@@ -2237,8 +2238,12 @@ def _p1020_fp8_megamoe(
                     block = start + (offset & 1)
                     group = offset >> 1
                 elif extent > 2:
-                    block = start + offset % extent
-                    group = offset // extent
+                    c_id = offset // (8 * JOBS)
+                    c_base = start + c_id * 8
+                    c_len = tl.minimum(8, stop - c_base)
+                    c_off = offset - c_id * (8 * JOBS)
+                    block = c_base + c_off % c_len
+                    group = c_off // c_len
                 piece = group % PIECES
                 group = group // PIECES
                 slot = block % RING_SLOTS
@@ -2485,8 +2490,12 @@ def _p1020_fp8_megamoe(
                 block = first + (ticket_in_expert & 1)
                 panel = ticket_in_expert >> 1
             else:
-                block = first + ticket_in_expert % block_count
-                panel = ticket_in_expert // block_count
+                c_id = ticket_in_expert // (8 * panels)
+                c_base = first + c_id * 8
+                c_len = tl.minimum(8, first + block_count - c_base)
+                c_off = ticket_in_expert - c_id * (8 * panels)
+                block = c_base + c_off % c_len
+                panel = c_off // c_len
             if M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
                 running = _compact_acquire_all(
                     w1_piece_mask, block, epoch, status, LIMIT
