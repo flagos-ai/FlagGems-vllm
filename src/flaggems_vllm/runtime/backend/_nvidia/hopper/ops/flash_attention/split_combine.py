@@ -27,7 +27,7 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.config imp
 from flaggems_vllm.utils import libentry
 
 
-@libentry()
+@libentry(cache_binding=True)
 @triton.jit(
     do_not_specialize=[
         "batch_size",
