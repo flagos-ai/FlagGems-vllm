@@ -40,6 +40,10 @@ from flaggems_vllm.ops.fused_marlin_moe import (
     QUANT_TYPE_UINT4B8,
     QUANT_TYPE_UINT8B128,
     _dequant_w8a16_int8_packed,
+    _e8m0_fold_safe,
+    _pack_scale_e8m0,
+    _pack_scale_e8m0_fold,
+    _pack_w_interleave,
     _prepare_w8a16_routing,
     fused_marlin_moe,
 )
@@ -86,6 +90,25 @@ _MTHREADS_NO_INT8 = pytest.mark.skipif(
 
 def _runs_generic_impl():
     return not _has_vendor_op()
+
+
+# The generic FP8 W8A16 kernels target SM90+. On older NVIDIA GPUs the operator
+# rejects FP8 with NotImplementedError, which the pre-Hopper rejection tests
+# (test_fused_marlin_moe_w8a16_dispatch and ..._native_arch_dispatch) verify;
+# the numeric FP8 cases only run where the kernels exist.
+def _has_generic_fp8_w8a16():
+    # Mirrors the operator's dispatch gate (_get_device_info: major >= 9).
+    if not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability()[0] >= 9
+
+
+_NO_GENERIC_FP8_W8A16 = pytest.mark.skipif(
+    _runs_generic_impl() and not _has_generic_fp8_w8a16(),
+    reason="generic FP8 W8A16 requires NVIDIA SM90+",
+)
+
+_FP8_W8A16 = pytest.param("fp8", marks=_NO_GENERIC_FP8_W8A16)
 
 
 # -----------------------------------------------------------------------------
@@ -733,7 +756,7 @@ def _check_w4a16_int4(inputs, apply_router_weight_on_input):
                 reason="MThreads backend does not implement INT8 W8A16",
             ),
         ),
-        "fp8",
+        _FP8_W8A16,
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -795,7 +818,7 @@ def test_fused_marlin_moe_w8a16_output(precision, dtype, output_mode, shape):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", ["int8", _FP8_W8A16])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_tokens", [1, 16])
 def test_fused_marlin_moe_w8a16_precision_entry(precision, dtype, num_tokens):
@@ -839,7 +862,7 @@ def test_fused_marlin_moe_w8a16_int8_packed_dequant(dtype):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", ["int8", _FP8_W8A16])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_marlin_moe_w8a16_shared_silu(monkeypatch, precision, dtype):
     module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
@@ -1103,10 +1126,18 @@ def test_fused_marlin_moe_w8a16_library_tuning():
 def test_fused_marlin_moe_w8a16_fp8_down_prune():
     """Few tokens and a short K loop drop the deeper pipelines; others keep all."""
     module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
-    down = module._fused_moe_kernel_w8a16_down_fp8.fn
     prune = module._prune_w8a16_fp8_down_configs
-    configs = list(down.configs)
-    assert any(config.num_stages > 1 for config in configs)
+    # Exercise every stage independently of the backend production table.
+    configs = [
+        triton.Config(
+            {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": block_k},
+            num_warps=4,
+            num_stages=stages,
+        )
+        for block_k in (64, 128)
+        for stages in (1, 2, 3)
+    ]
+    assert {config.num_stages for config in configs} == {1, 2, 3}
 
     def kept(num_tokens, intermediate):
         return prune(configs, {"T": num_tokens, "I": intermediate})
@@ -1114,9 +1145,64 @@ def test_fused_marlin_moe_w8a16_fp8_down_prune():
     # I=256 gives at most four K iterations: only one-stage candidates stay.
     assert kept(16, 256)
     assert {config.num_stages for config in kept(16, 256)} == {1}
+    assert kept(16, 256) == [config for config in configs if config.num_stages == 1]
     # More tokens, or a longer K loop, keep every candidate.
     assert kept(17, 256) == configs
     assert kept(16, 768) == configs
+
+
+@pytest.mark.parametrize("is_hopper", [False, True])
+def test_fused_marlin_moe_w8a16_compatible_configs(is_hopper):
+    module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
+    configs = [
+        triton.Config({"BLOCK_SIZE_N": 64}, num_stages=stage) for stage in (1, 2, 3)
+    ]
+    name = "fused_marlin_moe_w8a16_fp8_down"
+    result = module._w8a16_compatible_configs(configs, is_hopper, name)
+    if is_hopper:
+        assert result == configs[:1]
+        with pytest.raises(NotImplementedError, match="single-stage"):
+            module._w8a16_compatible_configs(configs[1:], True, name)
+    else:
+        assert result is configs
+    assert (
+        module._w8a16_compatible_configs(
+            configs, is_hopper, "fused_marlin_moe_w8a16_fp8_gateup"
+        )
+        is configs
+    )
+    assert [config.num_stages for config in configs] == [1, 2, 3]
+
+
+def test_fused_marlin_moe_w8a16_fp8_down_stage_table():
+    from flaggems_vllm.runtime.backend import BackendArchEvent
+
+    module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
+    is_hopper = (
+        flaggems_vllm.vendor_name == "nvidia" and BackendArchEvent().arch == "hopper"
+    )
+    kernels = {
+        name: value.fn
+        for name, value in vars(module).items()
+        if name.startswith("_fused_moe_kernel_w8a16_")
+    }
+    assert len(kernels) == 9
+    affected = {
+        "_fused_moe_kernel_w8a16_gateup_silu_int8",
+        "_fused_moe_kernel_w8a16_unified_moe_int8",
+        "_fused_moe_kernel_w8a16_gateup_silu_fp8",
+        "_fused_moe_kernel_w8a16_down_fp8",
+        "_fused_moe_kernel_w8a16_unified_moe_fp8",
+    }
+    for name, kernel in kernels.items():
+        assert kernel.configs
+        if is_hopper and name in affected:
+            assert {config.num_stages for config in kernel.configs} == {1}
+    gateup = module._fused_moe_kernel_w8a16_gateup_fp8.fn
+    assert any(config.num_stages > 1 for config in gateup.configs)
+    if not is_hopper:
+        down = module._fused_moe_kernel_w8a16_down_fp8.fn
+        assert any(config.num_stages > 1 for config in down.configs)
 
 
 def test_fused_marlin_moe_w8a16_fp8_down_cache_version():
@@ -1159,6 +1245,7 @@ def test_fused_marlin_moe_w8a16_tuning_cache(tmp_path, blocks):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
+@_NO_GENERIC_FP8_W8A16
 @pytest.mark.parametrize("num_tokens", [512, 513, 1024])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_marlin_moe_w8a16_fp8_gateup_pipeline(num_tokens, dtype):
@@ -1178,7 +1265,7 @@ def test_fused_marlin_moe_w8a16_fp8_gateup_pipeline(num_tokens, dtype):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", ["int8", _FP8_W8A16])
 def test_fused_marlin_moe_w8a16_empty_and_invalid(precision):
     make_inputs = (
         _make_inputs_fp8_weight if precision == "fp8" else _make_inputs_w8a16_int8
@@ -1309,7 +1396,13 @@ def test_fused_marlin_moe_w8a16_shared_routing(
 @pytest.mark.parametrize(
     "precision,t,group_size,zero_points",
     [
-        (precision, t, group_size, "none")
+        pytest.param(
+            precision,
+            t,
+            group_size,
+            "none",
+            marks=_NO_GENERIC_FP8_W8A16 if precision == "fp8" else (),
+        )
         for precision in ("int8", "fp8")
         for t, group_size in ((1, 256), (16, 384), (64, 256), (1025, 128), (1025, 384))
     ]
@@ -1375,7 +1468,7 @@ def test_fused_marlin_moe_w8a16_group_alignment(
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", ["int8", _FP8_W8A16])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_tokens", [1025, 4096, 32768])
 def test_fused_marlin_moe_w8a16_large_batch(precision, dtype, num_tokens):
@@ -2203,3 +2296,89 @@ def test_fused_marlin_moe_w8a16(precision, config, dtype, _unused):
         _check_w8a16_fp8(config, dtype)
     else:
         _check_w8a16_int8(config, dtype)
+
+
+@pytest.mark.parametrize("block_size_k", [8, 16, 24, 64, 128])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.skipif(not _is_hopper(), reason="generic Hopper Marlin packing")
+def test_interleaved_packing(block_size_k, strided):
+    E, N, K_half = 2, 5, block_size_k
+    shape = (2 * E, 2 * N, 2 * K_half) if strided else (E, N, K_half)
+    w = (
+        torch.arange(shape[0] * shape[1] * shape[2], device=flaggems_vllm.device)
+        .to(torch.uint8)
+        .reshape(shape)
+    )
+    if strided:
+        w = w[::2, ::2, ::2]
+    logical = torch.stack((w & 0xF, (w >> 4) & 0xF), dim=-1)
+    B = block_size_k // 8
+    tiled = logical.reshape(E, N, 2, 8, B).transpose(-2, -1)
+    shifts = torch.tensor(
+        (0, 16, 4, 20, 8, 24, 12, 28), dtype=torch.int32, device=w.device
+    )
+    expected = (tiled.to(torch.int32) << shifts).sum(-1, dtype=torch.int32)
+    expected = expected.reshape(E, N, K_half // 4).transpose(-2, -1).contiguous()
+    actual = _pack_w_interleave(w, block_size_k)
+    assert actual.is_contiguous()
+    gems_assert_equal(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("fold", [False, True])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("scale_view", [False, True])
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.skipif(not _is_hopper(), reason="generic Hopper Marlin packing")
+def test_e8m0_packing_all_bytes(dtype, fold, strided, scale_view):
+    raw = (
+        torch.arange(256, device=flaggems_vllm.device).to(torch.uint8).reshape(2, 16, 8)
+    )
+    if strided:
+        storage = torch.empty((4, 32, 16), dtype=torch.uint8, device=raw.device)
+        s = storage[::2, ::2, ::2]
+        s.copy_(raw)
+    else:
+        s = raw
+    if scale_view:
+        scale_dtype = getattr(torch, "float8_e8m0fnu", torch.uint8)
+        s = s.view(scale_dtype)
+    bias = (126 if dtype == torch.bfloat16 else 14) if fold else 0
+    expected = torch.exp2((raw.to(torch.int32) - 127 + bias).float()).to(dtype)
+    expected = expected.transpose(-2, -1).contiguous()
+    if fold:
+        bits = expected.view(torch.int16).to(torch.int32) & 0xFFFF
+        expected = (bits << 16) | bits
+        actual = _pack_scale_e8m0_fold(s, dtype)
+    else:
+        actual = _pack_scale_e8m0(s, dtype)
+        actual = actual.view(torch.int16)
+        expected = expected.view(torch.int16)
+    assert actual.is_contiguous()
+    gems_assert_equal(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("max_byte", [0, 128, 129, 255])
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.skipif(not _is_hopper(), reason="generic Hopper Marlin packing")
+def test_e8m0_fold_boundary(dtype, max_byte):
+    s = torch.tensor([0, max_byte], dtype=torch.uint8, device=flaggems_vllm.device)
+    s = s.reshape(1, 1, 2)
+    assert _e8m0_fold_safe(s, dtype) == (max_byte <= 128)
+
+
+@pytest.mark.parametrize("shape", [(0, 5, 16), (2, 0, 16), (2, 5, 0)])
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.skipif(not _is_hopper(), reason="generic Hopper Marlin packing")
+def test_empty_packing(shape):
+    empty = torch.empty(shape, dtype=torch.uint8, device=flaggems_vllm.device)
+    packed = _pack_w_interleave(empty, 16)
+    assert packed.shape == (shape[0], shape[2] // 4, shape[1])
+    assert packed.dtype == torch.int32
+    assert packed.numel() == 0
+    for pack in (_pack_scale_e8m0, _pack_scale_e8m0_fold):
+        scales = pack(empty, torch.bfloat16)
+        assert scales.shape == (shape[0], shape[2], shape[1])
+        assert scales.numel() == 0
