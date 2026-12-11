@@ -283,17 +283,17 @@ class HygonFP8MegaMoELocalScratchPool:
 
 @dataclass(frozen=True)
 class HygonFP8MegaMoEWeights:
-    """Prepared FP8 expert weights with single zero-pitch MM16 W1 and 5-D compact W2."""
+    """Prepared FP8 expert weights with single zero-pitch MM16 W1 and 11-D MM16 W2."""
 
     _storage: tuple
 
 
-def _pack_w2_compact(w2):
+def _pack_w2_mm16(w2):
     experts, hidden, intermediate = w2.shape
     panels = w2.view(torch.uint8).reshape(
-        experts, hidden // 128, 128, intermediate // 128, 128
+        experts, hidden // 128, 2, 4, 16, intermediate // 128, 2, 2, 2, 2, 8
     )
-    return panels.permute(0, 1, 3, 2, 4).contiguous().view(w2.dtype)
+    return panels.permute(0, 1, 5, 2, 6, 3, 7, 8, 4, 9, 10).contiguous().view(w2.dtype)
 
 
 class _PersistentSyncState:
@@ -626,7 +626,7 @@ class HygonFP8MegaMoEWorkspace:
         )
 
     def prepare_weights(self, w1, w1_scale, w2, w2_scale):
-        """Pack FP8 weights into one universal zero-pitch MM16 W1 + 5-D compact W2 layout.
+        """Pack FP8 weights into one universal zero-pitch MM16 W1 + 11-D MM16 W2 layout.
 
         The returned HygonFP8MegaMoEWeights stores a single physical copy of W1
         and W2 (zero duplicate W2 storage) and can be shared across every token
@@ -649,7 +649,7 @@ class HygonFP8MegaMoEWorkspace:
             .contiguous()
             .view(w1.dtype)
         )
-        packed_w2 = _pack_w2_compact(w2)
+        packed_w2 = _pack_w2_mm16(w2)
         return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
 
     def prepare_weights_in_place(self, w1, w1_scale, w2, w2_scale, *, scratch=None):
@@ -657,7 +657,7 @@ class HygonFP8MegaMoEWorkspace:
 
         Peak temporary allocation is a single expert of W1 (~22.5 MiB) reused across
         all 48 local experts and all layers, avoiding the ~1.58 GiB full-layer spike.
-        Produces the exact same single zero-pitch MM16 W1 + 5-D compact W2 layout as
+        Produces the exact same single zero-pitch MM16 W1 + 11-D MM16 W2 layout as
         ``prepare_weights`` and can be shared across every token bucket ``1..1024``.
         """
         if self._slab is None or torch.cuda.is_current_stream_capturing():
@@ -705,11 +705,11 @@ class HygonFP8MegaMoEWorkspace:
         w2_u8 = w2.view(torch.uint8)
         w2_buf = scratch[:w2_expert_bytes]
         h, inter = w2.shape[1], w2.shape[2]
-        w2_shape = (h // 128, inter // 128, 128, 128)
+        w2_shape = (h // 128, inter // 128, 2, 2, 4, 2, 2, 16, 2, 8)
         dst_w2_view = w2_buf.view(w2_shape)
         for ex in range(e):
-            panels = w2_u8[ex].reshape(h // 128, 128, inter // 128, 128)
-            dst_w2_view.copy_(panels.permute(0, 2, 1, 3))
+            panels = w2_u8[ex].reshape(h // 128, 2, 4, 16, inter // 128, 2, 2, 2, 2, 8)
+            dst_w2_view.copy_(panels.permute(0, 4, 1, 5, 2, 6, 7, 3, 8, 9))
             w2_u8[ex].view(-1).copy_(w2_buf)
         packed_w2 = w2.view((e,) + w2_shape)
 
@@ -774,10 +774,8 @@ class HygonFP8MegaMoEWorkspace:
         w1, s1, w2, s2 = packed
         if w1.ndim != 12:
             raise ValueError("unrecognized W1 weight layout; expected 12-D MM16 tensor")
-        if w2.ndim != 5:
-            raise ValueError(
-                "unrecognized W2 weight layout; expected 5-D compact N-major tensor"
-            )
+        if w2.ndim != 11:
+            raise ValueError("unrecognized W2 weight layout; expected 11-D MM16 tensor")
         key = (topk_ids.dtype, placement is not None, float(output_scale))
         if compile_only:
             args_prep = (
@@ -2642,9 +2640,7 @@ def _p1020_w2_tail_tile(
     kk = tl.arange(0, K)
     a = a2 + rows[:, None] * I + kk[None, :]
     panel = w + (expert.to(tl.int64) * tiles + tile) * (N * I)
-    ncols = tl.arange(0, N)
     packed_k: tl.constexpr = 128
-    b = panel + ncols[None, :] * packed_k + kk[:, None]
     stride: tl.constexpr = N * packed_k
     acc = tl.full((COMPUTE_M, N), 0.0, tl.float32)
     row_scales = scales + rows * groups
@@ -2676,7 +2672,7 @@ def _p1020_w2_tail_tile(
                 acc = acc * ratio[:, None]
             for piece in tl.static_range(GROUP // K):
                 k = group * GROUP + piece * K
-                weight = tl.load(b + (k // K) * stride)
+                weight = _load_mm16_weights(panel + (k // K) * stride, K, N)
                 acc = tl.dot(tl.load(a + k), weight, acc)
     if GROUP == 128 and COMPUTE_M == 16:
         final_scale = tl.load(row_scales + groups - 1)

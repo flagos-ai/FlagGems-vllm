@@ -381,7 +381,7 @@ def _run_worker(args):
                         tokens, local_scratch_pool=local_pool
                     )
                 )
-                expected_ctas = 192 if tokens <= 103 else 256
+                expected_ctas = 256
                 assert workspace._persistent_sync.ncta == expected_ctas
                 if tokens in (42, 43):
                     # At top-6, these buckets straddle the 256 route-slot limit.
@@ -406,8 +406,8 @@ def _run_worker(args):
                         assert shared_packed._storage[2].data_ptr() == w2_ptr
                     else:
                         shared_packed = workspace.prepare_weights(*weights)
-                    # Single universal 5-D compact W2 layout (no dual W2 copy).
-                    assert shared_packed._storage[2].ndim == 5
+                    # Single universal 11-D MM16 W2 layout (no dual W2 copy).
+                    assert shared_packed._storage[2].ndim == 11
                     assert not hasattr(shared_packed, "_compact_storage")
                 packed = shared_packed
 
