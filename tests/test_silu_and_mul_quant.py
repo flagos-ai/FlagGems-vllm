@@ -258,6 +258,12 @@ def _quant_int8_probe(y_ptr, o_ptr, N: tl.constexpr):
 def test_quant_int8_rounding():
     """The int8 helper matches ``round().clamp(-128, 127)`` exactly, ties included."""
     device = flaggems_vllm.device
+    # The int8 encoder is only consumed by backends without fp8 storage (the
+    # Ascend 910B W8A8 path); on fp8 backends this probe is dead code, and on
+    # MUSA its saturating float->int8 conversion crashes the vendor ``llc`` at
+    # instruction selection instead of failing cleanly.  Gate it like the other
+    # int8-only tests so the probe is never compiled where int8 cannot be used.
+    _int8_only(device)
     values = [
         0.0,
         -0.0,
