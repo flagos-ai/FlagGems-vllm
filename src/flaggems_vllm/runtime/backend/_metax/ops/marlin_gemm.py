@@ -51,7 +51,11 @@ if has_triton_tle(3, 6, 0):
         import triton.experimental.tle as _tle_pkg
         import triton.experimental.tle.language as tle
 
-        _tle_prims = _tle_pkg.get_supported_primitives("metax")
+        try:
+            _tle_prims = _tle_pkg.get_supported_primitives("metax")
+        except TypeError:
+            # The C550 OPTest build queries the active backend without an argument.
+            _tle_prims = _tle_pkg.get_supported_primitives()
         _HAS_TLE_SMEM = (
             hasattr(tle, "gpu")
             and "gpu.alloc" in _tle_prims
