@@ -75,7 +75,7 @@ def _detect_vllm_fused_add_rms_norm():
     return ops
 
 
-_vllm_ops = _detect_vllm_fused_add_rms_norm()
+_vllm_ops = None if cfg.TO_CPU else _detect_vllm_fused_add_rms_norm()
 _HAS_VLLM_FUSED_ADD_RMS_NORM = _vllm_ops is not None
 
 
@@ -98,20 +98,13 @@ def test_fused_add_rms_norm(shape, dtype):
     weight = torch.randn(layer_shape, dtype=dtype, device=flaggems_vllm.device)
     eps = 1e-5
 
-    # Prefer vLLM's native fused_add_rms_norm as the reference when available;
-    # fall back to the torch composition otherwise.
+    # CPU reference mode uses the independent torch formula below.
     if _HAS_VLLM_FUSED_ADD_RMS_NORM:
         ref_inp = inp.clone()
         ref_res = residual.clone()
         ref_out, ref_new_residual = _vllm_fused_add_rms_norm_ref(
             ref_inp, ref_res, weight, eps
         )
-        # The vLLM baseline runs on-device (CUDA/MUSA/etc.) and leaves its
-        # outputs there, unlike the torch-reference branch below, whose
-        # inputs are already normalized to the reference device/dtype via
-        # utils.to_reference() *before* the computation. Without this step,
-        # gems_assert_close -> accuracy_utils.to_cpu()'s device assertion
-        # fails on any vendor where TO_CPU is set (e.g. MThreads/MUSA).
         ref_out = utils.to_reference(ref_out, True)
         ref_new_residual = utils.to_reference(ref_new_residual, True)
     else:
@@ -132,7 +125,7 @@ def test_fused_add_rms_norm(shape, dtype):
             eps=eps,
         )
 
-    res_out, res_new_residual = flaggems_vllm.ops.fused_add_rms_norm(
+    res_out, res_new_residual = flaggems_vllm.fused_add_rms_norm(
         inp, residual, list(layer_shape), weight=weight, eps=eps
     )
 
