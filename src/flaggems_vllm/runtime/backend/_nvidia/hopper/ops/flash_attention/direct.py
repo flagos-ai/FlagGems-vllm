@@ -40,7 +40,6 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.config imp
     prune_direct_configs,
 )
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.decode import (
-    _run_compiled_kernel,
     flash_varlen_fwd_v3_tle_decode_kernel,
 )
 from flaggems_vllm.utils import libentry, libtuner
@@ -563,38 +562,6 @@ def flash_varlen_fwd_v3_tle_direct_kernel(
             tl.store(lse_ptr, lse, mask=packed_row < effective_q_len)
 
 
-def _select_fast_direct_decode_config(
-    *,
-    head_dim: int,
-    gqa_ratio: int,
-    block_size: int,
-    batch_size: int,
-    num_heads_k: int,
-    max_seqlen_k: int,
-    max_splits: int,
-    fused_split_kv: bool,
-):
-    if head_dim not in (128, 256):
-        return None
-    if fused_split_kv:
-        if head_dim == 128:
-            return 128, 4, 2
-        if batch_size == 1 and num_heads_k == 1 and max_seqlen_k >= 16384:
-            return 128, 4, 2
-        if gqa_ratio <= 4:
-            return (128 if block_size >= 32 else 64), 4, 1
-        if gqa_ratio > 8:
-            return 64, 8, 2
-        return 64, 4, 2
-    if max_splits == 1 and head_dim == 256 and block_size in (16, 32):
-        return 64, (8 if block_size == 16 else 4), 1
-    if max_splits > 1 and head_dim == 128:
-        return 128, 4, 2
-    if max_splits > 1 and head_dim == 256:
-        return 64, (8 if gqa_ratio > 8 else 4), 2
-    return None
-
-
 def launch_direct(
     fwd_args,
     *,
@@ -620,7 +587,6 @@ def launch_direct(
     fused_split_kv=False,
     split_counter=None,
     index_int64=False,
-    stream_id=None,
 ):
     """Launch the direct family using its private grid and shape bucket."""
     batch_first_grid, single_kv_tile, shape_bucket = direct_launch_plan(
@@ -644,158 +610,6 @@ def launch_direct(
         if gqa_decode
         else ()
     )
-
-    is_softcap = fwd_args[26]
-    is_local = fwd_args[31]
-    is_alibi = fwd_args[35]
-    is_s_aux = fwd_args[38]
-    if (
-        gqa_decode
-        and is_paged
-        and paged_kv_non_tma
-        and not ragged_scheduler
-        and not (is_softcap or is_local or is_alibi or is_s_aux)
-    ):
-        head_dim = fwd_args[25]
-        gqa_ratio = fwd_args[22]
-        block_size = fwd_args[43]
-        num_heads_k = fwd_args[21]
-        fast_cfg = _select_fast_direct_decode_config(
-            head_dim=head_dim,
-            gqa_ratio=gqa_ratio,
-            block_size=block_size,
-            batch_size=batch_size,
-            num_heads_k=num_heads_k,
-            max_seqlen_k=max_seqlen_k,
-            max_splits=max_splits,
-            fused_split_kv=fused_split_kv,
-        )
-        if fast_cfg is not None:
-            block_n, num_warps, num_stages = fast_cfg
-            block_m = 16
-            block_k_val = _next_power_of_2(head_dim)
-            if max_splits > 1:
-                grid_tuple = (
-                    (effective_max_q + block_m - 1) // block_m,
-                    batch_size,
-                    effective_num_heads * max_splits,
-                )
-            elif batch_first_grid:
-                grid_tuple = (
-                    batch_size,
-                    (effective_max_q + block_m - 1) // block_m,
-                    effective_num_heads,
-                )
-            else:
-                grid_tuple = (
-                    (effective_max_q + block_m - 1) // block_m,
-                    batch_size,
-                    effective_num_heads,
-                )
-            o_ptr = fwd_args[3]
-            p_out = o_ptr if partial_out is None else partial_out
-            p_lse = o_ptr if partial_lse is None else partial_lse
-            tail_args = (
-                block_m,
-                block_n,
-                block_k_val,
-                shape_bucket,
-                pack_gqa,
-                batch_first_grid,
-                single_kv_tile,
-                store_lse,
-                paged_kv_non_tma,
-                ragged_scheduler,
-                resolved_heads_in_l2,
-                paged_gather_mode,
-                max_splits,
-                decode_shape_bucket[0],
-                decode_shape_bucket[1],
-                0,
-                0,
-                DIRECT_DECODE_POLICY_VERSION,
-                index_int64,
-            )
-            if fused_split_kv:
-                jit_fn = flash_varlen_fwd_v3_tle_decode_kernel.jit_function
-                launch_args = (*fwd_args, p_out, p_lse, split_counter, *tail_args)
-                sc_aligned = (split_counter.data_ptr() & 15) == 0
-            else:
-                jit_fn = flash_varlen_fwd_v3_tle_direct_kernel.jit_function
-                launch_args = (*fwd_args, p_out, p_lse, *tail_args)
-                sc_aligned = True
-            sk_ptr = fwd_args[17]
-            align_mask = (
-                ((fwd_args[0].data_ptr() & 15) == 0)
-                | (((fwd_args[1].data_ptr() & 15) == 0) << 1)
-                | (((fwd_args[2].data_ptr() & 15) == 0) << 2)
-                | (((o_ptr.data_ptr() & 15) == 0) << 3)
-                | (((fwd_args[4].data_ptr() & 15) == 0) << 4)
-                | (((fwd_args[14].data_ptr() & 15) == 0) << 5)
-                | (((fwd_args[16].data_ptr() & 15) == 0) << 6)
-                | (((0 if sk_ptr is None else (sk_ptr.data_ptr() & 15) == 0)) << 7)
-                | (((fwd_args[41].data_ptr() & 15) == 0) << 8)
-                | (((p_out.data_ptr() & 15) == 0) << 9)
-                | (((p_lse.data_ptr() & 15) == 0) << 10)
-                | (sc_aligned << 11)
-            )
-            stride_sig = (
-                fwd_args[5] == 1,
-                (fwd_args[5] & 15) == 0,
-                fwd_args[6] == 1,
-                (fwd_args[6] & 15) == 0,
-                fwd_args[7] == 1,
-                (fwd_args[7] & 15) == 0,
-                fwd_args[8] == 1,
-                (fwd_args[8] & 15) == 0,
-                fwd_args[9] == 1,
-                (fwd_args[9] & 15) == 0,
-                fwd_args[10] == 1,
-                (fwd_args[10] & 15) == 0,
-                fwd_args[11] == 1,
-                (fwd_args[11] & 15) == 0,
-                fwd_args[12] == 1,
-                (fwd_args[12] & 15) == 0,
-            )
-            cache_key = (
-                "fast_decode" if fused_split_kv else "fast_direct_decode",
-                o_ptr.device.index,
-                o_ptr.dtype,
-                fwd_args[15],
-                fwd_args[20],
-                fwd_args[21],
-                fwd_args[22],
-                fwd_args[25],
-                fwd_args[28],
-                fwd_args[30],
-                fwd_args[32],
-                fwd_args[33],
-                fwd_args[34],
-                fwd_args[43],
-                block_n,
-                shape_bucket,
-                batch_first_grid,
-                single_kv_tile,
-                store_lse,
-                resolved_heads_in_l2,
-                paged_gather_mode,
-                max_splits,
-                index_int64,
-                num_warps,
-                num_stages,
-                stride_sig,
-                align_mask,
-            )
-            return _run_compiled_kernel(
-                cache_key,
-                jit_fn,
-                grid_tuple,
-                launch_args,
-                num_warps=num_warps,
-                num_stages=num_stages,
-                device=o_ptr.device,
-                stream_id=stream_id,
-            )
 
     def grid(meta):
         if max_splits > 1:
