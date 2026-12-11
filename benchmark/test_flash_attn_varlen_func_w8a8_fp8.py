@@ -124,6 +124,27 @@ def _dequantize_varlen_per_block_fp8(x, seq_lens, descale, block_size=128):
     return dequantized.contiguous()
 
 
+_FA3_FP8_BASELINE_READY = None
+_VLLM_FA_VARLEN_FUNC = None
+
+
+def _get_vllm_fa_baseline():
+    global _FA3_FP8_BASELINE_READY, _VLLM_FA_VARLEN_FUNC
+    if _VLLM_FA_VARLEN_FUNC is None:
+        from vllm.vllm_flash_attn.flash_attn_interface import (
+            flash_attn_varlen_func,
+            is_fa_version_supported,
+        )
+
+        _VLLM_FA_VARLEN_FUNC = flash_attn_varlen_func
+        _FA3_FP8_BASELINE_READY = (
+            vendor_name == "nvidia"
+            and torch_device_fn.get_device_capability()[0] == 9
+            and is_fa_version_supported(3)
+        )
+    return _VLLM_FA_VARLEN_FUNC, _FA3_FP8_BASELINE_READY
+
+
 def baseline_flash_attn_varlen_func_w8a8_fp8(
     q,
     k,
@@ -165,7 +186,34 @@ def baseline_flash_attn_varlen_func_w8a8_fp8(
             fa_version=2,
         )
 
-    from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
+    flash_attn_varlen_func, use_fa3_fp8 = _get_vllm_fa_baseline()
+    head_size = q_fp8.shape[-1]
+    if (
+        use_fa3_fp8
+        and block_table is None
+        and seqused_k is None
+        and q_fp8.dtype == torch.float8_e4m3fn
+        and baseline_out.dtype == torch.bfloat16
+        and 16 <= head_size <= 256
+        and (head_size & 15) == 0
+    ):
+        # Compare against same-precision Hopper FA3 FP8 W8A8 (per-head descale).
+        return flash_attn_varlen_func(
+            q_fp8,
+            k_fp8,
+            v_fp8,
+            max_seqlen_q,
+            cu_seqlens_q,
+            max_seqlen_k,
+            cu_seqlens_k,
+            softmax_scale=scale,
+            causal=causal,
+            out=baseline_out,
+            q_descale=q_descale.select(2, 0),
+            k_descale=k_descale.select(2, 0),
+            v_descale=v_descale.select(2, 0),
+            fa_version=3,
+        )
 
     return flash_attn_varlen_func(
         q,
