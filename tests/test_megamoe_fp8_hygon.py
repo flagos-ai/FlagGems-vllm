@@ -132,6 +132,8 @@ def _accuracy(
     eager_only=False,
     expected_outputs=None,
     changed_inputs=None,
+    on_before_launch=None,
+    extra_replays=0,
 ):
     sample = [0, tokens // 2, tokens - 1]
 
@@ -153,6 +155,8 @@ def _accuracy(
             finite,
         )
 
+    if on_before_launch is not None:
+        on_before_launch()
     eager = call().clone()
     first = compare(eager, None if expected_outputs is None else expected_outputs[0])
     graph = None
@@ -163,6 +167,8 @@ def _accuracy(
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             result = call()
+        if on_before_launch is not None:
+            on_before_launch()
         graph.replay()
         graph_equal = torch.equal(result, eager)
     expert_pool = None
@@ -174,19 +180,35 @@ def _accuracy(
         changed_inputs = _inputs(tokens, 6129 + rank, expert_pool)
     for target, value in zip(inputs, changed_inputs):
         target.copy_(value)
+    torch.cuda.synchronize()
     dist.barrier()
     expected_changed = None if expected_outputs is None else expected_outputs[1]
+    worst_l2 = first[0]
+    max_abs = first[1]
+    all_finite = first[2]
     if graph is None:
-        changed = compare(call(), expected_changed)
+        for _ in range(1 + extra_replays):
+            if on_before_launch is not None:
+                on_before_launch()
+            changed = compare(call(), expected_changed)
+            worst_l2 = max(worst_l2, changed[0])
+            max_abs = max(max_abs, changed[1])
+            all_finite = all_finite and changed[2]
     else:
-        graph.replay()
-        changed = compare(result, expected_changed)
+        for _ in range(1 + extra_replays):
+            if on_before_launch is not None:
+                on_before_launch()
+            graph.replay()
+            changed = compare(result, expected_changed)
+            worst_l2 = max(worst_l2, changed[0])
+            max_abs = max(max_abs, changed[1])
+            all_finite = all_finite and changed[2]
         graph.reset()
     return {
         "sampled_rows": sample,
-        "worst_sampled_row_relative_l2": max(first[0], changed[0]),
-        "max_absolute_error": max(first[1], changed[1]),
-        "finite": first[2] and changed[2],
+        "worst_sampled_row_relative_l2": worst_l2,
+        "max_absolute_error": max_abs,
+        "finite": all_finite,
         "graph_matches_eager": graph_equal,
         "changed_graph_expert_pool": (
             384 if expert_pool is None else expert_pool.numel()
@@ -382,6 +404,37 @@ def _run_worker(args):
                 )
                 cases.append((tokens, inputs, workspace, packed, incumbent))
 
+            interference_stream = None
+            submit_interference = None
+            interference_out = None
+            if args.contention:
+                interference_stream = torch.cuda.Stream(device=device)
+                gen = torch.Generator(device=device).manual_seed(9001 + rank)
+                int_a = torch.randn(
+                    (512, 5120), dtype=torch.bfloat16, device=device, generator=gen
+                )
+                int_b = torch.randn(
+                    (5120, 2304), dtype=torch.bfloat16, device=device, generator=gen
+                )
+                interference_out = torch.empty(
+                    (512, 2304), dtype=torch.bfloat16, device=device
+                )
+                copy_src = torch.ones(
+                    (4 * 1024 * 1024,), dtype=torch.uint8, device=device
+                )
+                copy_dst = torch.empty_like(copy_src)
+                # Warm up the interference GEMM outside the measured launches.
+                with torch.cuda.stream(interference_stream):
+                    torch.matmul(int_a, int_b, out=interference_out)
+                    copy_dst.copy_(copy_src)
+                interference_stream.synchronize()
+
+                def submit_interference():
+                    with torch.cuda.stream(interference_stream):
+                        for _ in range(4):
+                            torch.matmul(int_a, int_b, out=interference_out)
+                            copy_dst.copy_(copy_src)
+
             for tokens, inputs, workspace, packed, incumbent in cases:
                 if rank == 0:
                     print(f"Running public FP8 MegaMoE on EP8, T={tokens}", flush=True)
@@ -411,7 +464,17 @@ def _run_worker(args):
                             frozen[tokens][2] if tokens in frozen else None
                         ),
                         changed_inputs=frozen[tokens][1] if tokens in frozen else None,
+                        on_before_launch=submit_interference,
+                        extra_replays=5 if args.contention else 0,
                     )
+                    if interference_stream is not None:
+                        interference_stream.synchronize()
+                        record["interference_finite"] = bool(
+                            torch.isfinite(interference_out).all()
+                        )
+                        record["gpu_max_hw_queues"] = os.environ.get(
+                            "GPU_MAX_HW_QUEUES"
+                        )
                 record.update(tokens=tokens, rank=rank)
                 path = args.output / f"t{tokens}-rank{rank}.json"
                 path.write_text(json.dumps(record, indent=2) + "\n")
@@ -428,6 +491,7 @@ def launch_ep8(
     repeats=4,
     tile_gather=False,
     graph_mode=False,
+    contention=False,
 ):
     if torch.cuda.device_count() < 8 or any(
         getattr(torch.cuda.get_device_properties(i), "gcnArchName", "").split(":")[0]
@@ -458,7 +522,12 @@ def launch_ep8(
         command.append("--tile-gather")
     if graph_mode:
         command.append("--graph-mode")
-    subprocess.run(command, check=True, timeout=580)
+    env = None
+    if contention:
+        command.append("--contention")
+        env = os.environ.copy()
+        env.pop("GPU_MAX_HW_QUEUES", None)
+    subprocess.run(command, check=True, timeout=580, env=env)
 
 
 @pytest.mark.megamoe
@@ -497,6 +566,25 @@ def test_megamoe_fp8_hygon_ep8_persistent_graph_shared_pool(tmp_path):
     for token in tokens:
         for rank in range(8):
             result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
+            assert result["finite"] and result["sync_status"] == 0, result
+            if token <= 32:
+                assert result["graph_matches_eager"], result
+            assert result["worst_sampled_row_relative_l2"] <= 0.03, result
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_persistent_multistream_contention(tmp_path):
+    # Verify lock-free forward progress WITHOUT GPU_MAX_HW_QUEUES=1 while a second HIP
+    # stream continuously submits GEMM + copy interference kernels alongside Decode Full
+    # Graph [8, 16, 24, 32] replays and Prefill Persistent Eager [256, 1024].
+    tokens = (8, 16, 24, 32, 256, 1024)
+    launch_ep8(tmp_path, tokens, tile_gather=True, graph_mode=True, contention=True)
+    for token in tokens:
+        for rank in range(8):
+            result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
+            assert result["gpu_max_hw_queues"] is None, result
+            assert result["interference_finite"], result
             assert result["finite"] and result["sync_status"] == 0, result
             if token <= 32:
                 assert result["graph_matches_eager"], result
@@ -618,6 +706,7 @@ if __name__ == "__main__":
     cli.add_argument("--benchmark", action="store_true")
     cli.add_argument("--tile-gather", action="store_true")
     cli.add_argument("--graph-mode", action="store_true")
+    cli.add_argument("--contention", action="store_true")
     cli.add_argument("--pairs", type=int, default=8)
     cli.add_argument("--repeats", type=int, default=4)
     _run_worker(cli.parse_args())

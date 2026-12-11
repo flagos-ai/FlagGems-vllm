@@ -917,6 +917,33 @@ def _prepare_hidden(
 
 
 @triton.jit
+def _cta_atomic_add(ptr, val):
+    """CTA-uniform scalar atomic_add guarded against LDS[0] broadcast races."""
+    tl.debug_barrier()
+    out = tl.atomic_add(ptr, val, sem="relaxed", scope="gpu")
+    tl.debug_barrier()
+    return out
+
+
+@triton.jit
+def _cta_atomic_load_sys(ptr):
+    """CTA-uniform scalar system-scope acquire load guarded against LDS[0] races."""
+    tl.debug_barrier()
+    out = tl.atomic_add(ptr, 0, sem="acquire", scope="sys")
+    tl.debug_barrier()
+    return out
+
+
+@triton.jit
+def _cta_atomic_load_gpu(ptr):
+    """CTA-uniform scalar GPU-scope acquire load guarded against LDS[0] races."""
+    tl.debug_barrier()
+    out = tl.atomic_add(ptr, 0, sem="acquire", scope="gpu")
+    tl.debug_barrier()
+    return out
+
+
+@triton.jit
 def _bw_prepare_routed(
     hidden,
     topk_ids,
@@ -933,12 +960,23 @@ def _bw_prepare_routed(
     inbox_peers,
     completion,
     flag_table,
+    tickets,
+    ring_ready,
+    ring_retired,
+    w1_mask,
+    w2_block_done,
     HAS_PLACEMENT: tl.constexpr,
     ADVANCE_EPOCH: tl.constexpr,
     ROWS: tl.constexpr,
     PE: tl.constexpr,
+    MAX_BLOCKS: tl.constexpr,
+    RING_SLOTS: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    prev_epoch = tl.load(epoch)
+    bad_epoch = (prev_epoch < 0) | (prev_epoch >= 0x3FFFFFFE)
+    era = tl.where(bad_epoch, tl.maximum(prev_epoch, 1), prev_epoch + 1)
+    cur_parity = era & 1
     if pid < ROWS:
         _prepare_hidden(
             hidden,
@@ -953,53 +991,72 @@ def _bw_prepare_routed(
             epoch,
             status,
             HAS_PLACEMENT,
-            ADVANCE_EPOCH,
+            False,
         )
     else:
-        slot = (pid - ROWS) * 128 + tl.arange(0, 128)
-        active = slot < ROWS * 6
-        expert = tl.load(topk_ids + slot, active, -1)
-        mix = tl.load(topk_weights + slot, active, 0.0)
-        valid = active & (expert >= 0) & (expert < 384) & (mix != 0.0)
-        if HAS_PLACEMENT:
-            expert = tl.load(placement + tl.where(valid, expert, 0), valid, -1)
-            valid = valid & (expert >= 0) & (expert < 384)
-        safe = tl.where(valid, expert, 0)
-        ordinal = tl.atomic_add(
-            send_counts + safe, 1, valid, sem="relaxed", scope="gpu"
-        )
-        dest = tl.load(inbox_peers + safe // 48).to(tl.pointer_type(tl.int32))
-        tl.store(
-            dest + ((safe % 48) * 8 + PE) * (ROWS * 6) + tl.where(valid, ordinal, 0),
-            slot,
-            valid,
-        )
-    # Each contributing CTA publishes after every wave has completed its stores.
-    # The last arrival acquires all producers and releases the inputs to all peers.
-    tl.debug_barrier()
+        if not bad_epoch:
+            slot = (pid - ROWS) * 128 + tl.arange(0, 128)
+            active = slot < ROWS * 6
+            expert = tl.load(topk_ids + slot, active, -1)
+            mix = tl.load(topk_weights + slot, active, 0.0)
+            valid = active & (expert >= 0) & (expert < 384) & (mix != 0.0)
+            if HAS_PLACEMENT:
+                expert = tl.load(placement + tl.where(valid, expert, 0), valid, -1)
+                valid = valid & (expert >= 0) & (expert < 384)
+            safe = tl.where(valid, expert, 0)
+            ordinal = tl.atomic_add(
+                send_counts + cur_parity * 384 + safe,
+                1,
+                valid,
+                sem="relaxed",
+                scope="gpu",
+            )
+            dest = tl.load(inbox_peers + safe // 48).to(tl.pointer_type(tl.int32))
+            tl.store(
+                dest
+                + ((cur_parity * 48 + (safe % 48)) * 8 + PE) * (ROWS * 6)
+                + tl.where(valid, ordinal, 0),
+                slot,
+                valid,
+            )
+    if pid == 0:
+        tl.store(tickets + tl.arange(0, 8), 0)
+        slots = tl.arange(0, RING_SLOTS)
+        tl.store(ring_ready + slots, 0)
+        tl.store(ring_retired + slots, 0)
     grid = tl.num_programs(0)
-    if True:
-        chunk = pid // 16
-        size = tl.minimum(16, grid - chunk * 16)
-        arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="sys")
-        final_in_chunk = arrived == size - 1
-        if final_in_chunk:
-            tl.atomic_xchg(completion + 1 + chunk, 0, sem="relaxed", scope="gpu")
-        groups = tl.cdiv(grid, 16)
-    else:
-        final_in_chunk = True
-        groups = grid
+    for base in range(pid * 256, MAX_BLOCKS, grid * 256):
+        off = base + tl.arange(0, 256)
+        live = off < MAX_BLOCKS
+        tl.store(w1_mask + off, 0, live)
+        tl.store(w2_block_done + off, 0, live)
+    # Each contributing CTA publishes after every wave has completed its stores.
+    # The last arrival updates epoch once (race-free) and releases inputs to all peers.
+    tl.debug_barrier()
+    chunk = pid // 16
+    size = tl.minimum(16, grid - chunk * 16)
+    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="sys")
+    tl.debug_barrier()
+    final_in_chunk = arrived == size - 1
+    if final_in_chunk:
+        tl.atomic_xchg(completion + 1 + chunk, 0, sem="relaxed", scope="gpu")
+    groups = tl.cdiv(grid, 16)
     if final_in_chunk:
         last = tl.atomic_add(completion, 1, sem="acq_rel", scope="sys")
+        tl.debug_barrier()
         if last == groups - 1:
             tl.atomic_xchg(completion, 0, sem="relaxed", scope="gpu")
-            era = tl.load(epoch)
-            status_word = tl.atomic_add(status, 0, sem="acquire", scope="gpu")
+            if ADVANCE_EPOCH:
+                if bad_epoch:
+                    tl.atomic_or(status, 1, sem="relaxed", scope="gpu")
+                else:
+                    tl.store(epoch, era)
+            status_word = _cta_atomic_load_gpu(status)
             peers = tl.arange(0, 8)
             flags = tl.load(flag_table + peers).to(tl.pointer_type(tl.int32))
             tl.atomic_xchg(
                 flags + PE,
-                tl.where(status_word == 0, era, -era),
+                tl.where((status_word == 0) & (not bad_epoch), era, -era),
                 sem="release",
                 scope="sys",
             )
@@ -1025,10 +1082,7 @@ def _bw_prepare_bitmaps(
     ring_ready,
     ring_retired,
     w1_mask,
-    q2_mask,
-    arrivals,
-    w1_owner,
-    done,
+    w2_block_done,
     MAX_BLOCKS: tl.constexpr,
     RING_SLOTS: tl.constexpr,
     NCTA: tl.constexpr,
@@ -1039,6 +1093,10 @@ def _bw_prepare_bitmaps(
     TILE_E: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    prev_epoch = tl.load(epoch)
+    bad_epoch = (prev_epoch < 0) | (prev_epoch >= 0x3FFFFFFE)
+    era = tl.where(bad_epoch, tl.maximum(prev_epoch, 1), prev_epoch + 1)
+    cur_parity = era & 1
     if pid < ROWS:
         _prepare_hidden(
             hidden,
@@ -1053,48 +1111,72 @@ def _bw_prepare_bitmaps(
             epoch,
             status,
             HAS_PLACEMENT,
-            ADVANCE_EPOCH,
+            False,
         )
     else:
-        words: tl.constexpr = triton.cdiv(ROWS * 6, 32)
-        job = pid - ROWS
-        experts = (job // words) * TILE_E + tl.arange(0, TILE_E)
-        word = job % words
-        bit = tl.arange(0, 32)
-        ordinal = word * 32 + bit
-        expert = tl.load(topk_ids + ordinal, ordinal < ROWS * 6, -1)
-        live = (ordinal < ROWS * 6) & (expert >= 0) & (expert < 384)
-        if HAS_PLACEMENT:
-            expert = tl.load(placement + tl.where(live, expert, 0), live, -1)
-        mix = tl.load(topk_weights + ordinal, ordinal < ROWS * 6, 0.0)
-        hit = (
-            (expert[None, :] == experts[:, None])
-            & live[None, :]
-            & (mix[None, :] != 0.0)
-        )
-        packed = tl.sum(hit.to(tl.uint32) << bit[None, :], 1)
-        tl.store(
-            masks + experts * words + word,
-            packed.to(tl.int32, bitcast=True),
-            experts < 384,
-        )
+        if not bad_epoch:
+            words: tl.constexpr = triton.cdiv(ROWS * 6, 32)
+            job = pid - ROWS
+            experts = (job // words) * TILE_E + tl.arange(0, TILE_E)
+            word = job % words
+            bit = tl.arange(0, 32)
+            ordinal = word * 32 + bit
+            expert = tl.load(topk_ids + ordinal, ordinal < ROWS * 6, -1)
+            live = (ordinal < ROWS * 6) & (expert >= 0) & (expert < 384)
+            if HAS_PLACEMENT:
+                expert = tl.load(placement + tl.where(live, expert, 0), live, -1)
+            mix = tl.load(topk_weights + ordinal, ordinal < ROWS * 6, 0.0)
+            hit = (
+                (expert[None, :] == experts[:, None])
+                & live[None, :]
+                & (mix[None, :] != 0.0)
+            )
+            packed = tl.sum(hit.to(tl.uint32) << bit[None, :], 1)
+            tl.store(
+                masks + (cur_parity * 384 + experts) * words + word,
+                packed.to(tl.int32, bitcast=True),
+                experts < 384,
+            )
     if pid == 0:
-        tl.store(tickets, NCTA)
-        tl.store(tickets + 1, NCTA - 16)
-        tl.store(tickets + 2, 0)
-        tl.store(tickets + 3, 0)
+        tl.store(tickets + tl.arange(0, 8), 0)
         slots = tl.arange(0, RING_SLOTS)
         tl.store(ring_ready + slots, 0)
         tl.store(ring_retired + slots, 0)
-        idx = tl.arange(0, triton.next_power_of_2(MAX_BLOCKS))
-        live = idx < MAX_BLOCKS
-        tl.store(w1_mask + idx, 0, live)
-        tl.store(q2_mask + idx, 0, live)
-        tl.store(arrivals + idx, 0, live)
-        tl.store(tickets + 48 + idx, 0, live)
-    for base in range(pid * 128, MAX_BLOCKS * 18, tl.num_programs(0) * 128):
-        off = base + tl.arange(0, 128)
-        tl.store(w1_owner + off, 0, off < MAX_BLOCKS * 18)
+    grid = tl.num_programs(0)
+    for base in range(pid * 256, MAX_BLOCKS, grid * 256):
+        off = base + tl.arange(0, 256)
+        live = off < MAX_BLOCKS
+        tl.store(w1_mask + off, 0, live)
+        tl.store(w2_block_done + off, 0, live)
+    # Publish Phase-0 readiness from the last-finishing prep CTA (race-free epoch update).
+    tl.debug_barrier()
+    chunk = pid // 16
+    size = tl.minimum(16, grid - chunk * 16)
+    arrived = tl.atomic_add(completion + 1 + chunk, 1, sem="acq_rel", scope="sys")
+    tl.debug_barrier()
+    final_in_chunk = arrived == size - 1
+    if final_in_chunk:
+        tl.atomic_xchg(completion + 1 + chunk, 0, sem="relaxed", scope="gpu")
+    groups = tl.cdiv(grid, 16)
+    if final_in_chunk:
+        last = tl.atomic_add(completion, 1, sem="acq_rel", scope="sys")
+        tl.debug_barrier()
+        if last == groups - 1:
+            tl.atomic_xchg(completion, 0, sem="relaxed", scope="gpu")
+            if ADVANCE_EPOCH:
+                if bad_epoch:
+                    tl.atomic_or(status, 1, sem="relaxed", scope="gpu")
+                else:
+                    tl.store(epoch, era)
+            status_word = _cta_atomic_load_gpu(status)
+            peers = tl.arange(0, 8)
+            flags = tl.load(flag_table + peers).to(tl.pointer_type(tl.int32))
+            tl.atomic_xchg(
+                flags + PE,
+                tl.where((status_word == 0) & (not bad_epoch), era, -era),
+                sem="release",
+                scope="sys",
+            )
 
 
 @triton.jit
@@ -1640,13 +1722,9 @@ def _p1020_peer_i32(table, pe):
 def _p1020_publish_epoch(released, epoch, proposed):
     """Publish one immutable success/abort decision for an epoch."""
 
-    observed = tl.atomic_add(
-        released,
-        0,
-        sem="acquire",
-        scope="sys",
-    )
+    observed = _cta_atomic_load_sys(released)
     if tl.abs(observed) < epoch:
+        tl.debug_barrier()
         previous = tl.atomic_cas(
             released,
             observed,
@@ -1654,6 +1732,7 @@ def _p1020_publish_epoch(released, epoch, proposed):
             sem="acq_rel",
             scope="sys",
         )
+        tl.debug_barrier()
         observed = tl.where(previous == observed, proposed, previous)
     return observed
 
@@ -1893,6 +1972,96 @@ def _p1020_rank_epoch_barrier(
 
 
 @triton.jit
+def _weave_combine_1d(
+    local_token_arrived,
+    cur_parity,
+    combine_ticket,
+    status,
+    LIMIT: tl.constexpr,
+    partials,
+    active_ids,
+    mixing,
+    output,
+    TOKENS: tl.constexpr,
+    H: tl.constexpr,
+    TOP: tl.constexpr,
+    EXPERTS: tl.constexpr,
+    N: tl.constexpr,
+    OUTPUT_SCALE: tl.constexpr,
+):
+    tl.static_assert(TOP == 6 and H % N == 0)
+    tiles: tl.constexpr = H // N
+    total_combine: tl.constexpr = TOKENS * tiles
+    c_more = tl.full((), True, tl.int1)
+    while c_more:
+        cjob = _cta_atomic_add(combine_ticket, 1)
+        c_more = cjob < total_combine
+        if c_more:
+            row = cjob // tiles
+            tile = cjob % tiles
+            base_slot = row * TOP
+            e0 = tl.load(active_ids + base_slot + 0)
+            e1 = tl.load(active_ids + base_slot + 1)
+            e2 = tl.load(active_ids + base_slot + 2)
+            e3 = tl.load(active_ids + base_slot + 3)
+            e4 = tl.load(active_ids + base_slot + 4)
+            e5 = tl.load(active_ids + base_slot + 5)
+            l0 = (e0 >= 0) & (e0 < EXPERTS)
+            l1 = (e1 >= 0) & (e1 < EXPERTS)
+            l2 = (e2 >= 0) & (e2 < EXPERTS)
+            l3 = (e3 >= 0) & (e3 < EXPERTS)
+            l4 = (e4 >= 0) & (e4 < EXPERTS)
+            l5 = (e5 >= 0) & (e5 < EXPERTS)
+            expected = (
+                l0.to(tl.int32)
+                + l1.to(tl.int32)
+                + l2.to(tl.int32)
+                + l3.to(tl.int32)
+                + l4.to(tl.int32)
+                + l5.to(tl.int32)
+            )
+            ok_row = tl.full((), True, tl.int1)
+            if expected > 0:
+                arr_ptr = local_token_arrived + cur_parity * TOKENS + row
+                seen = tl.full((), 0, tl.int32)
+                spins = 0
+                while (seen < expected) & (spins < LIMIT):
+                    seen = _cta_atomic_load_sys(arr_ptr)
+                    spins += 1
+                if seen < expected:
+                    tl.atomic_or(status, 2, sem="release", scope="sys")
+                    ok_row = False
+            tl.debug_barrier()
+            cols = tile * N + tl.arange(0, N)
+            if ok_row:
+                w0 = tl.load(mixing + base_slot + 0)
+                w1 = tl.load(mixing + base_slot + 1)
+                w2 = tl.load(mixing + base_slot + 2)
+                w3 = tl.load(mixing + base_slot + 3)
+                w4 = tl.load(mixing + base_slot + 4)
+                w5 = tl.load(mixing + base_slot + 5)
+                v0 = tl.load(partials + (base_slot + 0) * H + cols, l0, 0.0)
+                v1 = tl.load(partials + (base_slot + 1) * H + cols, l1, 0.0)
+                v2 = tl.load(partials + (base_slot + 2) * H + cols, l2, 0.0)
+                v3 = tl.load(partials + (base_slot + 3) * H + cols, l3, 0.0)
+                v4 = tl.load(partials + (base_slot + 4) * H + cols, l4, 0.0)
+                v5 = tl.load(partials + (base_slot + 5) * H + cols, l5, 0.0)
+                acc = (
+                    v0.to(tl.float32) * tl.where(l0, w0, 0.0)
+                    + v1.to(tl.float32) * tl.where(l1, w1, 0.0)
+                    + v2.to(tl.float32) * tl.where(l2, w2, 0.0)
+                    + v3.to(tl.float32) * tl.where(l3, w3, 0.0)
+                    + v4.to(tl.float32) * tl.where(l4, w4, 0.0)
+                    + v5.to(tl.float32) * tl.where(l5, w5, 0.0)
+                )
+                if OUTPUT_SCALE != 1.0:
+                    acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                tl.store(output + row * H + cols, acc, cols < H)
+            else:
+                tl.store(output + row * H + cols, float("nan"), cols < H)
+
+
+@triton.jit
 def _p1020_combine_1d(
     partials,
     ids,
@@ -2043,10 +2212,10 @@ def _compact_acquire_all(flags, block, epoch, status, LIMIT: tl.constexpr):
 
 @triton.jit
 def _role_wait(ready, epoch, status, LIMIT: tl.constexpr):
-    observed = tl.atomic_add(ready, 0, sem="acquire", scope="gpu")
+    observed = epoch - 1
     spins = 0
     while (observed < epoch) & (spins < LIMIT):
-        observed = tl.atomic_add(ready, 0, sem="acquire", scope="gpu")
+        observed = _cta_atomic_load_gpu(ready)
         spins += 1
     ok = observed == epoch
     if not ok:
@@ -2553,6 +2722,8 @@ def _p1020_fp8_megamoe(
     gather_publisher,
     w1_piece_mask,
     w1_piece_peaks,
+    token_arrived_peers,
+    w2_block_done,
     PE: tl.constexpr,
     WORLD: tl.constexpr,
     WORLD_POW2: tl.constexpr,
@@ -2601,114 +2772,236 @@ def _p1020_fp8_megamoe(
     EARLY_W2: tl.constexpr = 64 if (TILE_GATHER and GROUP == 384) else 0
     COMPUTE: tl.constexpr = NCTA - DISPATCH - EARLY_W2
     FULL: tl.constexpr = (1 << GROUPS) - 1
+    COMPACT: tl.constexpr = TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256
     tl.static_assert(GROUP % 128 == 0 and I % GROUP == 0 and GROUPS < 32)
     pid = tl.program_id(0)
     epoch = tl.load(epoch_ptr)
     if (epoch <= 0) | (tl.load(status) != 0):
-        if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256 and pid == 0:
-            peers = tl.load(peer_flags + tl.arange(0, WORLD)).to(
-                tl.pointer_type(tl.int32)
-            )
-            tl.atomic_xchg(
-                peers + PE, -tl.maximum(epoch, 1), sem="release", scope="sys"
-            )
         tl.atomic_xchg(status, 1, sem="release", scope="sys")
         _p1020_poison_output(output, TOKENS, H, 512)
         return
-    if pid == 0 and not (TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256):
-        ex = tl.arange(0, triton.next_power_of_2(EXPERTS))
-        if TILE_GATHER:
-            # ends2[0] = dynamic W2 ticket starting at 0 so EARLY_W2 CTAs claim block 0 immediately.
-            tl.store(ends2, 0)
-            tl.store(ends2 + 1, COMPUTE)
-            if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
-                tl.store(ends2 + 2, 0)
-            tl.store(ends2 + 3, 0)
-        if not TILE_GATHER:
-            tl.store(send_counts + ex, 0, ex < EXPERTS)
-        slots = tl.arange(0, RING_SLOTS)
-        tl.store(ring_ready + slots, 0)
-        tl.store(ring_retired + slots, 0)
-        block_offsets = tl.arange(0, triton.next_power_of_2(MAX_BLOCKS))
-        active = block_offsets < MAX_BLOCKS
-        tl.store(w1_mask + block_offsets, 0, active)
-        if not TILE_GATHER:
-            tl.store(q2_mask + block_offsets, 0, active)
-            tl.store(gather_arrivals + block_offsets, 0, active)
-            for group in range(GROUPS):
-                tl.store(w1_owner + block_offsets * GROUPS + group, 0, active)
-        if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
-            tl.store(ends2 + E + block_offsets, 0, active)
-        for group in range(GROUPS):
-            tl.store(w1_owner + block_offsets * GROUPS + group, 0, active)
-    # All source inputs and routing words were written by the preceding
-    # launch on this workspace's stream. Exactly one CTA publishes each rank.
-    if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256 and pid == 0:
-        destinations = tl.arange(0, WORLD)
-        flags = tl.load(peer_flags + destinations).to(tl.pointer_type(tl.int32))
-        tl.atomic_xchg(flags + PE, epoch, sem="release", scope="sys")
-    ok = _p1020_rank_epoch_barrier(
-        peer_flags,
-        done,
-        released,
-        rank_released,
-        status,
-        epoch,
-        0,
-        0,
-        PE,
-        WORLD,
-        WORLD_POW2,
-        NCTA,
-        NCTA_POW2,
-        LIMIT,
-        LEADER_INIT_ONLY=TILE_GATHER,
-    )
-    if not ok:
-        _p1020_poison_output(output, TOKENS, H, 512)
-        return
-    if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
-        # Each expert has exactly one writer. The incoming order is rank then
-        # original top-k slot. A masked slot has no effect on the prefix sum.
-        if pid < E:
+    if TILE_GATHER:
+        # Dynamic role claim: the earliest CTAs scheduled onto CUs claim leader,
+        # interleaved Dispatch/W1 roles, and finally EARLY_W2 so forward progress
+        # never requires 100% grid co-residency.
+        role_id = _cta_atomic_add(ends2 + 4, 1)
+        cur_parity = epoch & 1
+        prev_parity = cur_parity ^ 1
+        local_token_arrived = _p1020_peer_i32(token_arrived_peers, PE)
+        if role_id == 0:
+            local_flags = _p1020_peer_i32(peer_flags, PE)
+            peers = tl.arange(0, WORLD_POW2)
+            live = peers < WORLD
+            observed = tl.atomic_add(
+                local_flags + peers,
+                0,
+                mask=live,
+                sem="acquire",
+                scope="sys",
+            )
+            minimum = tl.min(tl.where(live, observed, epoch), axis=0)
+            aborted = tl.max(
+                tl.where(live & (observed == -epoch), 1, 0),
+                axis=0,
+            )
+            spins = 0
+            while (minimum < epoch) & (aborted == 0) & (spins < LIMIT):
+                observed = tl.atomic_add(
+                    local_flags + peers,
+                    0,
+                    mask=live,
+                    sem="acquire",
+                    scope="sys",
+                )
+                minimum = tl.min(tl.where(live, observed, epoch), axis=0)
+                aborted = tl.max(
+                    tl.where(live & (observed == -epoch), 1, 0),
+                    axis=0,
+                )
+                spins += 1
+            peers_ready = (minimum >= epoch) & (aborted == 0)
+            if peers_ready:
+                # All 8 ranks have exited epoch-1 and published epoch's inputs;
+                # safely clear the opposite parity buffer for epoch+1.
+                for t_base in range(0, TOKENS, 256):
+                    t_off = t_base + tl.arange(0, 256)
+                    tl.store(
+                        local_token_arrived + prev_parity * TOKENS + t_off,
+                        0,
+                        t_off < TOKENS,
+                    )
+                if not COMPACT:
+                    ex_clr = tl.arange(0, triton.next_power_of_2(EXPERTS))
+                    tl.store(
+                        send_counts + prev_parity * EXPERTS + ex_clr,
+                        0,
+                        ex_clr < EXPERTS,
+                    )
+                    experts = tl.arange(0, EPAD)
+                    sources = tl.arange(0, WORLD)
+                    source_base = tl.load(count_peers + sources).to(
+                        tl.pointer_type(tl.int32)
+                    )
+                    remote_count = tl.load(
+                        source_base[None, :]
+                        + cur_parity * EXPERTS
+                        + PE * E
+                        + experts[:, None],
+                        experts[:, None] < E,
+                        0,
+                    )
+                    tl.store(
+                        received + experts[:, None] * WORLD + sources[None, :],
+                        remote_count,
+                        experts[:, None] < E,
+                    )
+                    count = tl.sum(remote_count, 1)
+                    tl.store(counts + experts, count, experts < E)
+                    prefix = tl.cumsum(tl.cdiv(count, M), 0)
+                    tl.store(ends + experts, prefix, experts < E)
+                tl.debug_barrier()
+            else:
+                tl.atomic_xchg(status, 1, sem="release", scope="sys")
+                for peer in tl.static_range(0, WORLD):
+                    remote_flags = _p1020_peer_i32(peer_flags, peer)
+                    tl.atomic_xchg(
+                        remote_flags + PE, -epoch, sem="release", scope="sys"
+                    )
+            decision = _p1020_publish_epoch(
+                rank_released,
+                epoch,
+                tl.where(peers_ready, epoch, -epoch),
+            )
+            ok = decision == epoch
+            if not ok:
+                tl.atomic_xchg(status, 1, sem="release", scope="sys")
+                for peer in tl.static_range(0, WORLD):
+                    remote_flags = _p1020_peer_i32(peer_flags, peer)
+                    tl.atomic_xchg(
+                        remote_flags + PE, -epoch, sem="release", scope="sys"
+                    )
+        else:
+            decision = tl.full((), 0, tl.int32)
+            spins = 0
+            while (tl.abs(decision) < epoch) & (spins < LIMIT):
+                decision = _cta_atomic_load_sys(rank_released)
+                spins += 1
+            if tl.abs(decision) < epoch:
+                decision = _p1020_publish_epoch(rank_released, epoch, -epoch)
+            ok = decision == epoch
+            if not ok:
+                tl.atomic_xchg(status, 1, sem="release", scope="sys")
+        tl.debug_barrier()
+        if not ok:
+            _p1020_poison_output(output, TOKENS, H, 512)
+            return
+        if COMPACT:
+            # Dynamic work-stealing route bitmap unpack: even 1 resident CTA finishes all E experts.
             words: tl.constexpr = triton.cdiv(RANK_SLOTS, 32)
             stride: tl.constexpr = triton.next_power_of_2(words)
             indices = tl.arange(0, WORLD * stride)
             src = indices // stride
             windex = indices % stride
             peer = tl.load(count_peers + src).to(tl.pointer_type(tl.uint32))
-            mask = tl.load(
-                peer + EXPERTS + (PE * E + pid) * words + windex, windex < words, 0
-            )
-            counts_word = _bw_popc(mask)
-            prefix = tl.cumsum(counts_word, 0) - counts_word
-            bit = tl.arange(0, 32)
-            flag = tl.full((32,), 1, tl.uint32) << bit
-            hit = (mask[:, None] & flag[None, :]) != 0
-            prior = _bw_popc(mask[:, None] & (flag[None, :] - 1))
-            position = src[:, None] * RANK_SLOTS + windex[:, None] * 32 + bit[None, :]
-            tl.store(
-                routes + pid * (WORLD * RANK_SLOTS) + prefix[:, None] + prior,
-                position,
-                hit,
-            )
-            per_src = tl.sum(tl.reshape(counts_word, (WORLD, stride)), 1)
-            tl.store(received + pid * WORLD + tl.arange(0, WORLD), per_src)
-            tl.store(counts + pid, tl.sum(counts_word, 0))
-        if pid < E:
+            route_bit = tl.arange(0, 32)
+            route_flag = tl.full((32,), 1, tl.uint32) << route_bit
+            e_more = tl.full((), True, tl.int1)
+            while e_more:
+                e_idx = _cta_atomic_add(ends2 + 6, 1)
+                e_more = e_idx < E
+                if e_more:
+                    route_mask = tl.load(
+                        peer
+                        + 2 * EXPERTS
+                        + (cur_parity * EXPERTS + PE * E + e_idx) * words
+                        + windex,
+                        windex < words,
+                        0,
+                    )
+                    counts_word = _bw_popc(route_mask)
+                    route_prefix = tl.cumsum(counts_word, 0) - counts_word
+                    route_hit = (route_mask[:, None] & route_flag[None, :]) != 0
+                    route_prior = _bw_popc(
+                        route_mask[:, None] & (route_flag[None, :] - 1)
+                    )
+                    route_pos = (
+                        src[:, None] * RANK_SLOTS
+                        + windex[:, None] * 32
+                        + route_bit[None, :]
+                    )
+                    tl.store(
+                        routes
+                        + e_idx * (WORLD * RANK_SLOTS)
+                        + route_prefix[:, None]
+                        + route_prior,
+                        route_pos,
+                        route_hit,
+                    )
+                    per_src = tl.sum(tl.reshape(counts_word, (WORLD, stride)), 1)
+                    tl.store(received + e_idx * WORLD + tl.arange(0, WORLD), per_src)
+                    tl.store(counts + e_idx, tl.sum(counts_word, 0))
+                    tl.debug_barrier()
+                    done_e = tl.atomic_add(ends2 + 2, 1, sem="acq_rel", scope="gpu")
+                    tl.debug_barrier()
+                    if done_e == E - 1:
+                        ex = tl.arange(0, EPAD)
+                        load = tl.load(counts + ex, ex < E, 0)
+                        eprefix = tl.cumsum(tl.cdiv(load, M), 0)
+                        tl.store(ends + ex, eprefix, ex < E)
+                        tl.debug_barrier()
+                        _p1020_publish_epoch(released + 3, epoch, epoch)
+            decision = tl.full((), 0, tl.int32)
+            spins = 0
+            while (tl.abs(decision) < epoch) & (spins < LIMIT):
+                decision = _cta_atomic_load_sys(released + 3)
+                spins += 1
+            if tl.abs(decision) < epoch:
+                decision = _p1020_publish_epoch(released + 3, epoch, -epoch)
+            ok = decision == epoch
+            if not ok:
+                tl.atomic_xchg(status, 1, sem="release", scope="sys")
             tl.debug_barrier()
-            prior = tl.atomic_add(ends2 + 2, 1, sem="acq_rel", scope="gpu")
-            if prior == E - 1:
-                ex = tl.arange(0, EPAD)
-                load = tl.load(counts + ex, ex < E, 0)
-                prefix = tl.cumsum(tl.cdiv(load, M), 0)
-                tl.store(ends + ex, prefix, ex < E)
-                tl.debug_barrier()
-                _p1020_publish_epoch(released + 3, epoch, epoch)
-        ok = True
-    elif TILE_GATHER:
-        ok = True
+            if not ok:
+                _p1020_poison_output(output, TOKENS, H, 512)
+                return
     else:
+        role_id = pid
+        cur_parity = epoch & 1
+        prev_parity = cur_parity ^ 1
+        local_token_arrived = _p1020_peer_i32(token_arrived_peers, PE)
+        if pid == 0:
+            ex = tl.arange(0, triton.next_power_of_2(EXPERTS))
+            tl.store(send_counts + ex, 0, ex < EXPERTS)
+            slots = tl.arange(0, RING_SLOTS)
+            tl.store(ring_ready + slots, 0)
+            tl.store(ring_retired + slots, 0)
+            block_offsets = tl.arange(0, triton.next_power_of_2(MAX_BLOCKS))
+            active = block_offsets < MAX_BLOCKS
+            tl.store(w1_mask + block_offsets, 0, active)
+            tl.store(q2_mask + block_offsets, 0, active)
+            tl.store(gather_arrivals + block_offsets, 0, active)
+            for group in range(GROUPS):
+                tl.store(w1_owner + block_offsets * GROUPS + group, 0, active)
+        ok = _p1020_rank_epoch_barrier(
+            peer_flags,
+            done,
+            released,
+            rank_released,
+            status,
+            epoch,
+            0,
+            0,
+            PE,
+            WORLD,
+            WORLD_POW2,
+            NCTA,
+            NCTA_POW2,
+            LIMIT,
+            LEADER_INIT_ONLY=False,
+        )
+        if not ok:
+            _p1020_poison_output(output, TOKENS, H, 512)
+            return
         if pid < 4:
             _role_push(
                 active_ids, send_counts, inbox_peers, PE, E, WORLD, RANK_SLOTS, 4
@@ -2730,15 +3023,12 @@ def _p1020_fp8_megamoe(
             LIMIT,
             True,
         )
-    if not ok:
-        _p1020_poison_output(output, TOKENS, H, 512)
-        return
-    if pid == 0 and not (TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256):
-        experts = tl.arange(0, EPAD)
-        sources = tl.arange(0, WORLD)
-        if TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256:
-            count = tl.load(counts + experts, experts < E, 0)
-        else:
+        if not ok:
+            _p1020_poison_output(output, TOKENS, H, 512)
+            return
+        if pid == 0:
+            experts = tl.arange(0, EPAD)
+            sources = tl.arange(0, WORLD)
             source_base = tl.load(count_peers + sources).to(tl.pointer_type(tl.int32))
             remote_count = tl.load(
                 source_base[None, :] + PE * E + experts[:, None],
@@ -2752,88 +3042,96 @@ def _p1020_fp8_megamoe(
             )
             count = tl.sum(remote_count, 1)
             tl.store(counts + experts, count, experts < E)
-        prefix = tl.cumsum(tl.cdiv(count, M), 0)
-        tl.store(ends + experts, prefix, experts < E)
-    if GROUP == 128 or TILE_GATHER:
-        tl.debug_barrier()
-        if pid == 0 and not (TILE_GATHER and GROUP == 128 and RANK_SLOTS <= 256):
-            decision = _p1020_publish_epoch(released + 3, epoch, epoch)
-            ok = decision == epoch
-        else:
-            decision = tl.atomic_add(released + 3, 0, sem="acquire", scope="sys")
-            spins = 0
-            while (tl.abs(decision) < epoch) & (spins < LIMIT):
+            prefix = tl.cumsum(tl.cdiv(count, M), 0)
+            tl.store(ends + experts, prefix, experts < E)
+        if GROUP == 128:
+            tl.debug_barrier()
+            if pid == 0:
+                decision = _p1020_publish_epoch(released + 3, epoch, epoch)
+                ok = decision == epoch
+            else:
                 decision = tl.atomic_add(released + 3, 0, sem="acquire", scope="sys")
-                spins += 1
-            if tl.abs(decision) < epoch:
-                decision = _p1020_publish_epoch(released + 3, epoch, -epoch)
-            ok = decision == epoch
+                spins = 0
+                while (tl.abs(decision) < epoch) & (spins < LIMIT):
+                    decision = tl.atomic_add(released + 3, 0, sem="acquire", scope="sys")
+                    spins += 1
+                if tl.abs(decision) < epoch:
+                    decision = _p1020_publish_epoch(released + 3, epoch, -epoch)
+                ok = decision == epoch
+            if not ok:
+                tl.atomic_xchg(status, 1, sem="release", scope="sys")
+            tl.debug_barrier()
+        else:
+            ok = _p1020_local_epoch_barrier(
+                done, released, status, epoch, 3, NCTA, NCTA_POW2, LIMIT
+            )
         if not ok:
-            tl.atomic_xchg(status, 1, sem="release", scope="sys")
-        tl.debug_barrier()
-    else:
-        ok = _p1020_local_epoch_barrier(
-            done, released, status, epoch, 3, NCTA, NCTA_POW2, LIMIT
-        )
-    if not ok:
-        _p1020_poison_output(output, TOKENS, H, 512)
-        return
+            _p1020_poison_output(output, TOKENS, H, 512)
+            return
 
     blocks = tl.load(ends + E - 1)
     running = tl.full((), True, tl.int1)
-    if TILE_GATHER and pid < DISPATCH:
-        # A producer owns the same physical slots across generations.
-        # The preceding generation of each slot has the same producer
-        # because RING_SLOTS is a multiple of DISPATCH.
-        block = pid
-        while (block < blocks) & running:
-            slot = block % RING_SLOTS
-            generation = block // RING_SLOTS + 1
-            if TILE_GATHER and M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
-                if block >= RING_SLOTS:
+    # Interleave Dispatch Producers (even role_ids < 2*DISPATCH) with W1 Consumers
+    # so any >=2 resident CTAs guarantee simultaneous Producer + Consumer progress.
+    is_dispatch = (role_id < 2 * DISPATCH) & ((role_id & 1) == 0)
+    is_early_w2 = (EARLY_W2 > 0) & (role_id >= NCTA - EARLY_W2)
+    inbox_cur = inbox + (
+        (cur_parity * (E * WORLD * RANK_SLOTS)) if (TILE_GATHER and not COMPACT) else 0
+    )
+    if TILE_GATHER and is_dispatch:
+        d_more = tl.full((), True, tl.int1)
+        while d_more & running:
+            block = _cta_atomic_add(ends2 + 5, 1)
+            d_more = block < blocks
+            if d_more:
+                slot = block % RING_SLOTS
+                generation = block // RING_SLOTS + 1
+                if COMPACT and M == 16:
+                    if block >= RING_SLOTS:
+                        running = _role_wait(
+                            block_retired + block - RING_SLOTS, epoch, status, LIMIT
+                        )
+                else:
                     running = _role_wait(
-                        block_retired + block - RING_SLOTS, epoch, status, LIMIT
+                        ring_retired + slot, generation - 1, status, LIMIT
                     )
-            else:
-                running = _role_wait(ring_retired + slot, generation - 1, status, LIMIT)
-            if running:
-                expert, _, _ = _expert_tile(block, counts, ends, E, EPAD, M)
-                first = tl.load(ends + expert - 1, expert > 0, 0)
-                local_begin = (block - first) * M
-                valid_rows = tl.minimum(M, tl.load(counts + expert) - local_begin)
-                _role_gather_source_tile(
-                    slot,
-                    local_begin,
-                    expert,
-                    valid_rows,
-                    received,
-                    inbox,
-                    routes,
-                    peer_a,
-                    peer_s,
-                    a1,
-                    a1_scale,
-                    WORLD,
-                    RANK_SLOTS,
-                    M,
-                    H,
-                    TOP,
-                    ROWS=GATHER_ROWS,
-                    COMPACT_ROUTES=GROUP == 128 and RANK_SLOTS <= 256,
-                )
-                if SHARE_PROJECTION:
-                    g = tl.arange(0, triton.next_power_of_2(GROUPS))
-                    tl.store(w1_piece_mask + block * GROUPS + g, 0, g < GROUPS)
-                tl.debug_barrier()
-                if M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
+                if running:
+                    expert, _, _ = _expert_tile(block, counts, ends, E, EPAD, M)
+                    first = tl.load(ends + expert - 1, expert > 0, 0)
+                    local_begin = (block - first) * M
+                    valid_rows = tl.minimum(M, tl.load(counts + expert) - local_begin)
+                    _role_gather_source_tile(
+                        slot,
+                        local_begin,
+                        expert,
+                        valid_rows,
+                        received,
+                        inbox_cur,
+                        routes,
+                        peer_a,
+                        peer_s,
+                        a1,
+                        a1_scale,
+                        WORLD,
+                        RANK_SLOTS,
+                        M,
+                        H,
+                        TOP,
+                        ROWS=GATHER_ROWS,
+                        COMPACT_ROUTES=COMPACT,
+                    )
+                    if SHARE_PROJECTION:
+                        g = tl.arange(0, triton.next_power_of_2(GROUPS))
+                        tl.store(w1_piece_mask + block * GROUPS + g, 0, g < GROUPS)
+                    tl.debug_barrier()
+                    if COMPACT and M == 16:
+                        tl.atomic_xchg(
+                            input_ready + block, epoch, sem="release", scope="gpu"
+                        )
                     tl.atomic_xchg(
-                        input_ready + block, epoch, sem="release", scope="gpu"
+                        ring_ready + slot, generation, sem="release", scope="gpu"
                     )
-                tl.atomic_xchg(
-                    ring_ready + slot, generation, sem="release", scope="gpu"
-                )
-            block += DISPATCH
-    elif pid < DISPATCH:
+    elif (not TILE_GATHER) and pid < DISPATCH:
         block = 0
         while (block < blocks) & running:
             slot = block % RING_SLOTS
@@ -2895,260 +3193,189 @@ def _p1020_fp8_megamoe(
                                 scope="gpu",
                             )
             block += 1
-    if (TILE_GATHER and pid < NCTA - EARLY_W2) or (
+    if (TILE_GATHER and (not is_early_w2)) or (
         (not TILE_GATHER) and pid >= DISPATCH
     ):
-        # Producers join the W1 queue after publishing their last input block. Each CTA's next
-        # input dependency is on its own block or an earlier ring generation.
+        # Producers join the W1 work-stealing queue after publishing their last input block.
+        # Single atomic inside the loop avoids LLVM TailMerging irreducible CFG (%irr.guard).
         if TILE_GATHER:
             w1_experts = tl.arange(0, EPAD)
             w1_ends = tl.load(ends + w1_experts, w1_experts < E, 0)
-        task = pid - DISPATCH
-        if TILE_GATHER and pid < DISPATCH:
-            if blocks * JOBS <= COMPUTE:
-                task = blocks * JOBS
-            else:
-                task = tl.atomic_add(ends2 + 1, 1, sem="relaxed", scope="gpu")
-        while (task < blocks * JOBS) & running:
-            block, group = task // JOBS, task % JOBS
+            task = tl.full((), 0, tl.int32)
+            w1_more = tl.full((), True, tl.int1)
+        else:
+            task = pid - DISPATCH
+            w1_more = task < blocks * JOBS
+        while w1_more & running:
             if TILE_GATHER:
-                # Pair only adjacent blocks of one expert in the same ring generation.
-                # The two CTAs reading a group's weights consume different M tiles.
-                tl.static_assert(RING_SLOTS % 2 == 0)
-                expert = tl.sum(((block >= w1_ends) & (w1_experts < E)).to(tl.int32), 0)
-                first = tl.load(ends + expert - 1, expert > 0, 0)
-                end = tl.load(ends + expert)
-                window = block // RING_SLOTS * RING_SLOTS
-                start = tl.maximum(first, window)
-                stop = tl.minimum(end, window + RING_SLOTS)
-                offset = task - start * JOBS
-                extent = stop - start
-                if extent == 2:
-                    block = start + (offset & 1)
-                    group = offset >> 1
-                elif extent > 2:
-                    block = start + offset % extent
-                    group = offset // extent
-            piece = group % PIECES
-            group = group // PIECES
-            slot = block % RING_SLOTS
-            generation = block // RING_SLOTS + 1
-            if TILE_GATHER and M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
-                running = _role_wait(input_ready + block, epoch, status, LIMIT)
-            else:
-                running = _role_wait(ring_ready + slot, generation, status, LIMIT)
-            if running:
-                if (not SHARE_PROJECTION) and (not TILE_GATHER):
-                    tl.store(w1_owner + block * GROUPS + group, pid + 1)
+                task = _cta_atomic_add(ends2 + 1, 1)
+                w1_more = task < blocks * JOBS
+            if w1_more:
+                block, group = task // JOBS, task % JOBS
                 if TILE_GATHER:
-                    valid = (block - first) * M + tl.arange(0, M) < tl.load(
-                        counts + expert
+                    # Pair only adjacent blocks of one expert in the same ring generation.
+                    # The two CTAs reading a group's weights consume different M tiles.
+                    tl.static_assert(RING_SLOTS % 2 == 0)
+                    expert = tl.sum(
+                        ((block >= w1_ends) & (w1_experts < E)).to(tl.int32), 0
                     )
+                    first = tl.load(ends + expert - 1, expert > 0, 0)
+                    end = tl.load(ends + expert)
+                    window = block // RING_SLOTS * RING_SLOTS
+                    start = tl.maximum(first, window)
+                    stop = tl.minimum(end, window + RING_SLOTS)
+                    offset = task - start * JOBS
+                    extent = stop - start
+                    if extent == 2:
+                        block = start + (offset & 1)
+                        group = offset >> 1
+                    elif extent > 2:
+                        block = start + offset % extent
+                        group = offset // extent
+                piece = group % PIECES
+                group = group // PIECES
+                slot = block % RING_SLOTS
+                generation = block // RING_SLOTS + 1
+                if TILE_GATHER and M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
+                    running = _role_wait(input_ready + block, epoch, status, LIMIT)
                 else:
-                    expert, _, valid = _expert_tile(block, counts, ends, E, EPAD, M)
-                group_ready = tl.full((), True, tl.int1)
-                if SHARE_PROJECTION:
-                    tl.static_assert(BUNDLE == 1 and PIECES == PARTS)
-                    self_panel = group * PARTS + piece
-                    z_self, p_self = _role_w1_panel(
-                        block,
-                        slot,
-                        self_panel,
-                        expert,
-                        valid,
-                        a1,
-                        a1_scale,
-                        w1,
-                        s1,
-                        activation,
-                        w1_piece_peaks,
-                        H,
-                        I,
-                        M,
-                        128,
-                        W1K,
-                        PREFETCH=True,
-                        MM16=W1_MM16,
-                        RETURN_TILE=True,
-                        PANEL_PITCH=W1_PANEL_PITCH,
-                    )
-                    rows = block * M + tl.arange(0, M)
-                    slot_rows = slot * M + tl.arange(0, M)
-                    # Check if the other two pieces have already published before spilling z_self to HBM.
-                    # Non-last pieces MUST store z_self/p_self BEFORE releasing their bit in w1_piece_mask!
-                    # Safe race-free protocol: peek with relaxed load; only if all other bits are ALREADY set
-                    # do we claim the final bit via atomic_or(acq_rel) without storing to HBM!
-                    # Ring-indexed by slot: ring_retired[slot] is only released after all GROUPS finish W1.
-                    other_mask = ((1 << PIECES) - 1) ^ (1 << piece)
-                    seen = tl.atomic_add(
-                        w1_piece_mask + block * GROUPS + group,
-                        0,
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-                    if (seen & other_mask) == other_mask:
-                        old = tl.atomic_or(
-                            w1_piece_mask + block * GROUPS + group,
-                            1 << piece,
-                            sem="acq_rel",
-                            scope="gpu",
+                    running = _role_wait(ring_ready + slot, generation, status, LIMIT)
+                if running:
+                    if (not SHARE_PROJECTION) and (not TILE_GATHER):
+                        tl.store(w1_owner + block * GROUPS + group, pid + 1)
+                    if TILE_GATHER:
+                        valid = (block - first) * M + tl.arange(0, M) < tl.load(
+                            counts + expert
                         )
-                        if old & (1 << piece):
-                            tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
-                        group_ready = (old | (1 << piece)) == (1 << PIECES) - 1
                     else:
-                        self_cols = self_panel * 128 + tl.arange(0, 128)
-                        tl.store(
-                            activation + slot_rows[:, None] * I + self_cols[None, :],
-                            z_self,
-                            valid[:, None],
-                        )
-                        tl.store(
-                            w1_piece_peaks + slot_rows * (I // 128) + self_panel,
-                            p_self,
-                            valid,
-                        )
-                        tl.debug_barrier()
-                        old = tl.atomic_or(
-                            w1_piece_mask + block * GROUPS + group,
-                            1 << piece,
-                            sem="acq_rel",
-                            scope="gpu",
-                        )
-                        if old & (1 << piece):
-                            tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
-                        group_ready = (old | (1 << piece)) == (1 << PIECES) - 1
-                    if group_ready:
-                        peak = tl.where(valid, tl.maximum(p_self, 1.0e-4), 1.0e-4)
-                        for sub in tl.static_range(PARTS):
-                            if sub != piece:
-                                p = tl.load(
-                                    w1_piece_peaks
-                                    + slot_rows * (I // 128)
-                                    + group * PARTS
-                                    + sub,
-                                    valid,
-                                    0.0,
-                                )
-                                peak = tl.maximum(peak, p)
-                        inv = _public_reciprocal(peak[:, None])
-                        # Quantize self piece directly from registers (matching BF16 rounding of activation)
-                        self_cols = self_panel * 128 + tl.arange(0, 128)
-                        v_self = tl.where(
-                            valid[:, None], z_self.to(tl.bfloat16).to(tl.float32), 0.0
-                        )
-                        q_self = tl.minimum(
-                            448.0,
-                            tl.maximum(-448.0, (v_self * 448.0) * inv),
-                        )
-                        tl.store(
-                            a2 + rows[:, None] * I + self_cols[None, :],
-                            q_self.to(tl.float8e4nv),
-                        )
-                        for sub in tl.static_range(PARTS):
-                            if sub != piece:
-                                cols = group * GROUP + sub * 128 + tl.arange(0, 128)
-                                v = tl.load(
-                                    activation + slot_rows[:, None] * I + cols[None, :],
-                                    valid[:, None],
-                                    0.0,
-                                )
-                                q = tl.minimum(
-                                    448.0,
-                                    tl.maximum(
-                                        -448.0, (v.to(tl.float32) * 448.0) * inv
-                                    ),
-                                )
-                                tl.store(
-                                    a2 + rows[:, None] * I + cols[None, :],
-                                    q.to(tl.float8e4nv),
-                                )
-                        tl.store(a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0))
-                elif PARTS == 1:
-                    value, peak = _role_w1_panel(
-                        block,
-                        slot,
-                        group,
-                        expert,
-                        valid,
-                        a1,
-                        a1_scale,
-                        w1,
-                        s1,
-                        activation,
-                        peaks,
-                        H,
-                        I,
-                        M,
-                        128,
-                        W1K,
-                        PREFETCH=TILE_GATHER,
-                        MM16=W1_MM16,
-                        PANEL_PITCH=W1_PANEL_PITCH,
-                        RETURN_TILE=True,
-                    )
-                    peak = tl.where(valid, tl.maximum(peak, 1.0e-4), 1.0e-4)
-                    rows = block * M + tl.arange(0, M)
-                    cols = group * 128 + tl.arange(0, 128)
-                    value = tl.where(valid[:, None], value, 0.0)
-                    quantized = (value * 448.0) * _public_reciprocal(peak[:, None])
-                    tl.store(
-                        a2 + rows[:, None] * I + cols[None, :],
-                        tl.minimum(448.0, tl.maximum(-448.0, quantized)).to(
-                            tl.float8e4nv
-                        ),
-                    )
-                    tl.store(a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0))
-                elif W1_REGISTER_GROUP and PARTS >= 2:
-                    v0, p0 = _role_w1_panel(
-                        block,
-                        slot,
-                        group * PARTS + 0,
-                        expert,
-                        valid,
-                        a1,
-                        a1_scale,
-                        w1,
-                        s1,
-                        activation,
-                        peaks,
-                        H,
-                        I,
-                        M,
-                        128,
-                        W1K,
-                        PREFETCH=TILE_GATHER,
-                        MM16=W1_MM16,
-                        PANEL_PITCH=W1_PANEL_PITCH,
-                        RETURN_TILE=True,
-                    )
-                    v1, p1 = _role_w1_panel(
-                        block,
-                        slot,
-                        group * PARTS + 1,
-                        expert,
-                        valid,
-                        a1,
-                        a1_scale,
-                        w1,
-                        s1,
-                        activation,
-                        peaks,
-                        H,
-                        I,
-                        M,
-                        128,
-                        W1K,
-                        PREFETCH=TILE_GATHER,
-                        MM16=W1_MM16,
-                        PANEL_PITCH=W1_PANEL_PITCH,
-                        RETURN_TILE=True,
-                    )
-                    if PARTS == 3:
-                        v2, p2 = _role_w1_panel(
+                        expert, _, valid = _expert_tile(block, counts, ends, E, EPAD, M)
+                    group_ready = tl.full((), True, tl.int1)
+                    if SHARE_PROJECTION:
+                        tl.static_assert(BUNDLE == 1 and PIECES == PARTS)
+                        self_panel = group * PARTS + piece
+                        z_self, p_self = _role_w1_panel(
                             block,
                             slot,
-                            group * PARTS + 2,
+                            self_panel,
+                            expert,
+                            valid,
+                            a1,
+                            a1_scale,
+                            w1,
+                            s1,
+                            activation,
+                            w1_piece_peaks,
+                            H,
+                            I,
+                            M,
+                            128,
+                            W1K,
+                            PREFETCH=True,
+                            MM16=W1_MM16,
+                            RETURN_TILE=True,
+                            PANEL_PITCH=W1_PANEL_PITCH,
+                        )
+                        rows = block * M + tl.arange(0, M)
+                        slot_rows = slot * M + tl.arange(0, M)
+                        other_mask = ((1 << PIECES) - 1) ^ (1 << piece)
+                        tl.debug_barrier()
+                        seen = tl.atomic_add(
+                            w1_piece_mask + block * GROUPS + group,
+                            0,
+                            sem="relaxed",
+                            scope="gpu",
+                        )
+                        tl.debug_barrier()
+                        if (seen & other_mask) == other_mask:
+                            old = tl.atomic_or(
+                                w1_piece_mask + block * GROUPS + group,
+                                1 << piece,
+                                sem="acq_rel",
+                                scope="gpu",
+                            )
+                            tl.debug_barrier()
+                            if old & (1 << piece):
+                                tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
+                            group_ready = (old | (1 << piece)) == (1 << PIECES) - 1
+                        else:
+                            self_cols = self_panel * 128 + tl.arange(0, 128)
+                            tl.store(
+                                activation + slot_rows[:, None] * I + self_cols[None, :],
+                                z_self,
+                                valid[:, None],
+                            )
+                            tl.store(
+                                w1_piece_peaks + slot_rows * (I // 128) + self_panel,
+                                p_self,
+                                valid,
+                            )
+                            tl.debug_barrier()
+                            old = tl.atomic_or(
+                                w1_piece_mask + block * GROUPS + group,
+                                1 << piece,
+                                sem="acq_rel",
+                                scope="gpu",
+                            )
+                            tl.debug_barrier()
+                            if old & (1 << piece):
+                                tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
+                            group_ready = (old | (1 << piece)) == (1 << PIECES) - 1
+                        if group_ready:
+                            peak = tl.where(valid, tl.maximum(p_self, 1.0e-4), 1.0e-4)
+                            for sub in tl.static_range(PARTS):
+                                if sub != piece:
+                                    p = tl.load(
+                                        w1_piece_peaks
+                                        + slot_rows * (I // 128)
+                                        + group * PARTS
+                                        + sub,
+                                        valid,
+                                        0.0,
+                                    )
+                                    peak = tl.maximum(peak, p)
+                            inv = _public_reciprocal(peak[:, None])
+                            self_cols = self_panel * 128 + tl.arange(0, 128)
+                            v_self = tl.where(
+                                valid[:, None],
+                                z_self.to(tl.bfloat16).to(tl.float32),
+                                0.0,
+                            )
+                            q_self = tl.minimum(
+                                448.0,
+                                tl.maximum(-448.0, (v_self * 448.0) * inv),
+                            )
+                            tl.store(
+                                a2 + rows[:, None] * I + self_cols[None, :],
+                                q_self.to(tl.float8e4nv),
+                            )
+                            for sub in tl.static_range(PARTS):
+                                if sub != piece:
+                                    cols = group * GROUP + sub * 128 + tl.arange(0, 128)
+                                    v = tl.load(
+                                        activation
+                                        + slot_rows[:, None] * I
+                                        + cols[None, :],
+                                        valid[:, None],
+                                        0.0,
+                                    )
+                                    q = tl.minimum(
+                                        448.0,
+                                        tl.maximum(
+                                            -448.0, (v.to(tl.float32) * 448.0) * inv
+                                        ),
+                                    )
+                                    tl.store(
+                                        a2 + rows[:, None] * I + cols[None, :],
+                                        q.to(tl.float8e4nv),
+                                    )
+                            tl.store(
+                                a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0)
+                            )
+                    elif PARTS == 1:
+                        value, peak = _role_w1_panel(
+                            block,
+                            slot,
+                            group,
                             expert,
                             valid,
                             a1,
@@ -3167,34 +3394,23 @@ def _p1020_fp8_megamoe(
                             PANEL_PITCH=W1_PANEL_PITCH,
                             RETURN_TILE=True,
                         )
-                    peak = tl.maximum(1.0e-4, tl.maximum(p0, p1))
-                    if PARTS == 3:
-                        peak = tl.maximum(peak, p2)
-                    peak = tl.where(valid, peak, 1.0e-4)
-                    rows = block * M + tl.arange(0, M)
-                    cols = group * GROUP + tl.arange(0, 128)
-                    out = a2 + rows[:, None] * I + cols[None, :]
-                    inv = _public_reciprocal(peak[:, None])
-                    for j in tl.static_range(PARTS):
-                        if j == 0:
-                            v = v0.to(tl.bfloat16)
-                        elif j == 1:
-                            v = v1.to(tl.bfloat16)
-                        else:
-                            v = v2.to(tl.bfloat16)
-                        x = (
-                            tl.where(valid[:, None], v.to(tl.float32), 0.0) * 448.0
-                        ) * inv
-                        q = tl.minimum(448.0, tl.maximum(-448.0, x))
-                        tl.store(out + j * 128, q.to(tl.float8e4nv))
-                    tl.store(a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0))
-                else:
-                    for part in range(PARTS):
-                        panel = group * PARTS + part
-                        _role_w1_panel(
+                        peak = tl.where(valid, tl.maximum(peak, 1.0e-4), 1.0e-4)
+                        rows = block * M + tl.arange(0, M)
+                        cols = group * 128 + tl.arange(0, 128)
+                        value = tl.where(valid[:, None], value, 0.0)
+                        quantized = (value * 448.0) * _public_reciprocal(peak[:, None])
+                        tl.store(
+                            a2 + rows[:, None] * I + cols[None, :],
+                            tl.minimum(448.0, tl.maximum(-448.0, quantized)).to(
+                                tl.float8e4nv
+                            ),
+                        )
+                        tl.store(a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0))
+                    elif W1_REGISTER_GROUP and PARTS >= 2:
+                        v0, p0 = _role_w1_panel(
                             block,
                             slot,
-                            panel,
+                            group * PARTS + 0,
                             expert,
                             valid,
                             a1,
@@ -3211,134 +3427,270 @@ def _p1020_fp8_megamoe(
                             PREFETCH=TILE_GATHER,
                             MM16=W1_MM16,
                             PANEL_PITCH=W1_PANEL_PITCH,
+                            RETURN_TILE=True,
                         )
-                if group_ready:
-                    tl.debug_barrier()
-                    if TILE_GATHER and M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
-                        tl.atomic_xchg(
-                            w1_piece_mask + block * GROUPS + group,
-                            epoch,
-                            sem="release",
-                            scope="sys",
+                        v1, p1 = _role_w1_panel(
+                            block,
+                            slot,
+                            group * PARTS + 1,
+                            expert,
+                            valid,
+                            a1,
+                            a1_scale,
+                            w1,
+                            s1,
+                            activation,
+                            peaks,
+                            H,
+                            I,
+                            M,
+                            128,
+                            W1K,
+                            PREFETCH=TILE_GATHER,
+                            MM16=W1_MM16,
+                            PANEL_PITCH=W1_PANEL_PITCH,
+                            RETURN_TILE=True,
                         )
-                    bit = 1 << group
-                    consumed = tl.atomic_or(
-                        w1_mask + block, bit, sem="acq_rel", scope="gpu"
-                    )
-                    if consumed & bit:
-                        tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
-                    if ((consumed | bit) == FULL) & ((consumed & bit) == 0):
-                        if (not TILE_GATHER) or (
-                            M == 16 and GROUP == 128 and RANK_SLOTS <= 256
-                        ):
-                            tl.atomic_xchg(
-                                block_retired + block, epoch, sem="release", scope="gpu"
+                        if PARTS == 3:
+                            v2, p2 = _role_w1_panel(
+                                block,
+                                slot,
+                                group * PARTS + 2,
+                                expert,
+                                valid,
+                                a1,
+                                a1_scale,
+                                w1,
+                                s1,
+                                activation,
+                                peaks,
+                                H,
+                                I,
+                                M,
+                                128,
+                                W1K,
+                                PREFETCH=TILE_GATHER,
+                                MM16=W1_MM16,
+                                PANEL_PITCH=W1_PANEL_PITCH,
+                                RETURN_TILE=True,
                             )
-                        tl.atomic_xchg(
-                            ring_retired + slot, generation, sem="release", scope="gpu"
-                        )
-                        # The last W1 group has acquired every producer's qA2 stores.
-                        # Register-fused W1 leaves its FP32 peak scratch free here.
-                        rr = block * M + tl.arange(0, M)
-                        gg = tl.arange(0, triton.next_power_of_2(GROUPS))
-                        ss = a2_scale + rr[:, None] * GROUPS
-                        current_sf = tl.load(
-                            ss + gg[None, :], gg[None, :] < GROUPS, 1.0
-                        )
-                        previous_sf = tl.load(
-                            ss + tl.maximum(gg - 1, 0)[None, :],
-                            gg[None, :] < GROUPS,
-                            1.0,
-                        )
-                        ratio = previous_sf * _public_reciprocal(current_sf)
-                        if GROUP == 128:
-                            # Each W2 consumer reads a single group's ratios across contiguous rows.
-                            # Group zero stores the final multiplier; the first dot needs no ratio.
-                            last_sf = tl.load(ss + GROUPS - 1)
-                            address = (
-                                peaks
-                                + block * M * GROUPS
-                                + tl.arange(0, M)[:, None]
-                                + gg[None, :] * M
+                        peak = tl.maximum(1.0e-4, tl.maximum(p0, p1))
+                        if PARTS == 3:
+                            peak = tl.maximum(peak, p2)
+                        peak = tl.where(valid, peak, 1.0e-4)
+                        rows = block * M + tl.arange(0, M)
+                        cols = group * GROUP + tl.arange(0, 128)
+                        out = a2 + rows[:, None] * I + cols[None, :]
+                        inv = _public_reciprocal(peak[:, None])
+                        for j in tl.static_range(PARTS):
+                            if j == 0:
+                                v = v0.to(tl.bfloat16)
+                            elif j == 1:
+                                v = v1.to(tl.bfloat16)
+                            else:
+                                v = v2.to(tl.bfloat16)
+                            x = (
+                                tl.where(valid[:, None], v.to(tl.float32), 0.0) * 448.0
+                            ) * inv
+                            q = tl.minimum(448.0, tl.maximum(-448.0, x))
+                            tl.store(out + j * 128, q.to(tl.float8e4nv))
+                        tl.store(a2_scale + rows * GROUPS + group, peak * (1.0 / 448.0))
+                    else:
+                        for part in range(PARTS):
+                            panel = group * PARTS + part
+                            _role_w1_panel(
+                                block,
+                                slot,
+                                panel,
+                                expert,
+                                valid,
+                                a1,
+                                a1_scale,
+                                w1,
+                                s1,
+                                activation,
+                                peaks,
+                                H,
+                                I,
+                                M,
+                                128,
+                                W1K,
+                                PREFETCH=TILE_GATHER,
+                                MM16=W1_MM16,
+                                PANEL_PITCH=W1_PANEL_PITCH,
                             )
-                            tl.store(
-                                address,
-                                tl.where(gg[None, :] == 0, last_sf, ratio),
-                                gg[None, :] < GROUPS,
-                            )
-                        else:
-                            tl.store(
-                                peaks + rr[:, None] * GROUPS + gg[None, :],
-                                ratio,
-                                (gg[None, :] > 0) & (gg[None, :] < GROUPS),
-                            )
+                    if group_ready:
                         tl.debug_barrier()
-                        # All qA2 tiles precede the release sequence on w1_mask.
-                        if not TILE_GATHER:
-                            tl.store(q2_mask + block, FULL)
-                        tl.atomic_xchg(
-                            q2_ready + block, epoch, sem="release", scope="gpu"
+                        if TILE_GATHER and M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
+                            tl.atomic_xchg(
+                                w1_piece_mask + block * GROUPS + group,
+                                epoch,
+                                sem="release",
+                                scope="sys",
+                            )
+                        bit = 1 << group
+                        consumed = tl.atomic_or(
+                            w1_mask + block, bit, sem="acq_rel", scope="gpu"
                         )
-            if TILE_GATHER:
-                # First-wave assignments stay fixed. The next ready compute CTA
-                # takes the next block/group after finishing the prior group.
-                if blocks * JOBS <= COMPUTE:
-                    task = blocks * JOBS
-                else:
-                    task = tl.atomic_add(ends2 + 1, 1, sem="relaxed", scope="gpu")
-            else:
+                        tl.debug_barrier()
+                        if consumed & bit:
+                            tl.atomic_or(status, 4, sem="acq_rel", scope="sys")
+                        if ((consumed | bit) == FULL) & ((consumed & bit) == 0):
+                            if (not TILE_GATHER) or (
+                                M == 16 and GROUP == 128 and RANK_SLOTS <= 256
+                            ):
+                                tl.atomic_xchg(
+                                    block_retired + block,
+                                    epoch,
+                                    sem="release",
+                                    scope="gpu",
+                                )
+                            tl.atomic_xchg(
+                                ring_retired + slot,
+                                generation,
+                                sem="release",
+                                scope="gpu",
+                            )
+                            rr = block * M + tl.arange(0, M)
+                            gg = tl.arange(0, triton.next_power_of_2(GROUPS))
+                            ss = a2_scale + rr[:, None] * GROUPS
+                            current_sf = tl.load(
+                                ss + gg[None, :], gg[None, :] < GROUPS, 1.0
+                            )
+                            previous_sf = tl.load(
+                                ss + tl.maximum(gg - 1, 0)[None, :],
+                                gg[None, :] < GROUPS,
+                                1.0,
+                            )
+                            ratio = previous_sf * _public_reciprocal(current_sf)
+                            if GROUP == 128:
+                                last_sf = tl.load(ss + GROUPS - 1)
+                                address = (
+                                    peaks
+                                    + block * M * GROUPS
+                                    + tl.arange(0, M)[:, None]
+                                    + gg[None, :] * M
+                                )
+                                tl.store(
+                                    address,
+                                    tl.where(gg[None, :] == 0, last_sf, ratio),
+                                    gg[None, :] < GROUPS,
+                                )
+                            else:
+                                tl.store(
+                                    peaks + rr[:, None] * GROUPS + gg[None, :],
+                                    ratio,
+                                    (gg[None, :] > 0) & (gg[None, :] < GROUPS),
+                                )
+                            tl.debug_barrier()
+                            if not TILE_GATHER:
+                                tl.store(q2_mask + block, FULL)
+                            tl.atomic_xchg(
+                                q2_ready + block, epoch, sem="release", scope="gpu"
+                            )
+            if not TILE_GATHER:
                 task += COMPUTE
+                w1_more = task < blocks * JOBS
 
     DUAL_W2: tl.constexpr = TILE_GATHER and GROUP == 384 and W2_MM16 and M >= 64
     panels: tl.constexpr = (H // (2 * W2N)) if DUAL_W2 else (H // W2N)
     if TILE_GATHER:
         expert_lanes = tl.arange(0, EPAD)
         expert_ends = tl.load(ends + expert_lanes, expert_lanes < E, 0)
-    if TILE_GATHER:
-        if GROUP == 128 and RANK_SLOTS <= 256:
-            job = pid
-        else:
-            job = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
+        job = tl.full((), 0, tl.int32)
+        w2_more = tl.full((), True, tl.int1)
     else:
         job = pid
-    finished_panels = tl.full((), 0, tl.int32)
-    while (job < blocks * panels) & running:
-        block, panel = job // panels, job % panels
+        w2_more = job < blocks * panels
+    while w2_more & running:
         if TILE_GATHER:
-            # Adjacent tickets reuse the same weight panel on consecutive M blocks.
-            expert = tl.sum(
-                ((block >= expert_ends) & (expert_lanes < E)).to(tl.int32), 0
-            )
-            first = tl.load(ends + expert - 1, expert > 0, 0)
-            block_count = tl.load(ends + expert) - first
-            ticket_in_expert = job - first * panels
-            if block_count == 1:
-                block, panel = first, ticket_in_expert
-            elif block_count == 2:
-                block = first + (ticket_in_expert & 1)
-                panel = ticket_in_expert >> 1
-            else:
-                block = first + ticket_in_expert % block_count
-                panel = ticket_in_expert // block_count
-        if (
-            TILE_GATHER
-            and M == 16
-            and GROUP == 128
-            and RANK_SLOTS <= 256
-            and not W2_MM16
-        ):
-            running = _compact_acquire_all(w1_piece_mask, block, epoch, status, LIMIT)
-        else:
-            running = _role_wait(q2_ready + block, epoch, status, LIMIT)
-        if running:
-            if not TILE_GATHER:
-                expert, _, _ = _expert_tile(block, counts, ends, E, EPAD, M)
+            job = _cta_atomic_add(ends2, 1)
+            w2_more = job < blocks * panels
+        if w2_more:
+            block, panel = job // panels, job % panels
+            if TILE_GATHER:
+                # Adjacent tickets reuse the same weight panel on consecutive M blocks.
+                expert = tl.sum(
+                    ((block >= expert_ends) & (expert_lanes < E)).to(tl.int32), 0
+                )
                 first = tl.load(ends + expert - 1, expert > 0, 0)
-            local_begin = (block - first) * M
-            live_rows = tl.load(counts + expert) - local_begin
-            if DUAL_W2:
-                if live_rows <= 32:
-                    _p1020_w2_dual_panel_ret8(
+                block_count = tl.load(ends + expert) - first
+                ticket_in_expert = job - first * panels
+                if block_count == 1:
+                    block, panel = first, ticket_in_expert
+                elif block_count == 2:
+                    block = first + (ticket_in_expert & 1)
+                    panel = ticket_in_expert >> 1
+                else:
+                    block = first + ticket_in_expert % block_count
+                    panel = ticket_in_expert // block_count
+            if (
+                TILE_GATHER
+                and M == 16
+                and GROUP == 128
+                and RANK_SLOTS <= 256
+                and not W2_MM16
+            ):
+                running = _compact_acquire_all(
+                    w1_piece_mask, block, epoch, status, LIMIT
+                )
+            else:
+                running = _role_wait(q2_ready + block, epoch, status, LIMIT)
+            if running:
+                if not TILE_GATHER:
+                    expert, _, _ = _expert_tile(block, counts, ends, E, EPAD, M)
+                    first = tl.load(ends + expert - 1, expert > 0, 0)
+                local_begin = (block - first) * M
+                live_rows = tl.load(counts + expert) - local_begin
+                if DUAL_W2:
+                    if live_rows <= 32:
+                        _p1020_w2_dual_panel_ret8(
+                            expert,
+                            panel,
+                            local_begin,
+                            block * M,
+                            live_rows,
+                            routes,
+                            a2,
+                            a2_scale,
+                            peaks,
+                            w2,
+                            s2,
+                            peer_partial,
+                            RANK_SLOTS,
+                            H,
+                            I,
+                            GROUP,
+                            min(M, 32),
+                            W2N,
+                            W2K,
+                            MM16=True,
+                        )
+                    else:
+                        _p1020_w2_dual_panel_ret8(
+                            expert,
+                            panel,
+                            local_begin,
+                            block * M,
+                            live_rows,
+                            routes,
+                            a2,
+                            a2_scale,
+                            peaks,
+                            w2,
+                            s2,
+                            peer_partial,
+                            RANK_SLOTS,
+                            H,
+                            I,
+                            GROUP,
+                            M,
+                            W2N,
+                            W2K,
+                            MM16=True,
+                        )
+                elif TILE_GATHER and live_rows <= 32:
+                    _p1020_w2_tail_tile(
                         expert,
                         panel,
                         local_begin,
@@ -3358,10 +3710,16 @@ def _p1020_fp8_megamoe(
                         min(M, 32),
                         W2N,
                         W2K,
-                        MM16=True,
+                        (
+                            8
+                            if (TILE_GATHER and GROUP == 384)
+                            else (4 if TILE_GATHER else 1)
+                        ),
+                        1,
+                        MM16=W2_MM16,
                     )
                 else:
-                    _p1020_w2_dual_panel_ret8(
+                    _p1020_w2_tail_tile(
                         expert,
                         panel,
                         local_begin,
@@ -3381,144 +3739,115 @@ def _p1020_fp8_megamoe(
                         M,
                         W2N,
                         W2K,
-                        MM16=True,
+                        (
+                            8
+                            if (TILE_GATHER and GROUP == 384)
+                            else (4 if TILE_GATHER else 1)
+                        ),
+                        1,
+                        MM16=W2_MM16,
                     )
-            elif TILE_GATHER and live_rows <= 32:
-                _p1020_w2_tail_tile(
-                    expert,
-                    panel,
-                    local_begin,
-                    block * M,
-                    live_rows,
-                    routes,
-                    a2,
-                    a2_scale,
-                    peaks,
-                    w2,
-                    s2,
-                    peer_partial,
-                    RANK_SLOTS,
-                    H,
-                    I,
-                    GROUP,
-                    min(M, 32),
-                    W2N,
-                    W2K,
-                    (
-                        8
-                        if (TILE_GATHER and GROUP == 384)
-                        else (4 if TILE_GATHER else 1)
-                    ),
-                    1,
-                    MM16=W2_MM16,
-                )
-            else:
-                _p1020_w2_tail_tile(
-                    expert,
-                    panel,
-                    local_begin,
-                    block * M,
-                    live_rows,
-                    routes,
-                    a2,
-                    a2_scale,
-                    peaks,
-                    w2,
-                    s2,
-                    peer_partial,
-                    RANK_SLOTS,
-                    H,
-                    I,
-                    GROUP,
-                    M,
-                    W2N,
-                    W2K,
-                    (
-                        8
-                        if (TILE_GATHER and GROUP == 384)
-                        else (4 if TILE_GATHER else 1)
-                    ),
-                    1,
-                    MM16=W2_MM16,
-                )
-            if TILE_GATHER:
-                finished_panels += 1
-        if TILE_GATHER:
-            if GROUP == 128 and RANK_SLOTS <= 256 and blocks * panels <= NCTA:
-                job = blocks * panels
-            else:
-                job = tl.atomic_add(ends2, 1, sem="relaxed", scope="gpu")
-        else:
+                if TILE_GATHER:
+                    # Drain any pending inline-ASM global_store_dwordx4 remote partial writes
+                    # on every warp BEFORE the CTA barrier and block completion counter.
+                    tl.inline_asm_elementwise(
+                        "s_waitcnt vmcnt(0)\nv_mov_b32 $0, 0",
+                        "=v,~{memory}",
+                        [],
+                        dtype=tl.int32,
+                        is_pure=False,
+                        pack=1,
+                    )
+                    tl.debug_barrier()
+                    done_panels = tl.atomic_add(
+                        w2_block_done + block, 1, sem="acq_rel", scope="sys"
+                    )
+                    tl.debug_barrier()
+                    if done_panels == panels - 1:
+                        # Last panel for this M-block has acquired all panels' remote partial
+                        # writes. Atomically increment per-token arrival count on each source rank.
+                        sig_lane = tl.arange(0, M)
+                        sig_valid = sig_lane < live_rows
+                        sig_route = tl.load(
+                            routes
+                            + expert * (WORLD * RANK_SLOTS)
+                            + local_begin
+                            + sig_lane,
+                            sig_valid,
+                            0,
+                        )
+                        sig_rank = sig_route // RANK_SLOTS
+                        sig_tok = (sig_route % RANK_SLOTS) // TOP
+                        sig_arr = tl.load(token_arrived_peers + sig_rank).to(
+                            tl.pointer_type(tl.int32)
+                        )
+                        tl.atomic_add(
+                            sig_arr + cur_parity * TOKENS + sig_tok,
+                            1,
+                            mask=sig_valid,
+                            sem="release",
+                            scope="sys",
+                        )
+        if not TILE_GATHER:
             job += NCTA
+            w2_more = job < blocks * panels
     if TILE_GATHER:
-        # Drain any pending inline-ASM global_store_dwordx4 remote partial writes
-        # on every warp BEFORE the CTA barrier and system-scope completion counter.
-        tl.inline_asm_elementwise(
-            "s_waitcnt vmcnt(0)\nv_mov_b32 $0, 0",
-            "=v,~{memory}",
-            [],
-            dtype=tl.int32,
-            is_pure=False,
-            pack=1,
+        if not running:
+            _p1020_poison_output(output, TOKENS, H, 512)
+            return
+        # Weave per-token arrival-driven combine: NO tail tag-2 all-rank barrier and
+        # NO full-grid barrier. Any free CTA slices arrived tokens along H dynamically.
+        _weave_combine_1d(
+            local_token_arrived,
+            cur_parity,
+            ends2 + 3,
+            status,
+            LIMIT,
+            partials,
+            active_ids,
+            mixing,
+            output,
+            TOKENS,
+            H,
+            TOP,
+            EXPERTS,
+            COMBINE_WIDTH,
+            OUTPUT_SCALE,
         )
-        # Count all actual panel writes (including the eight peers' partials),
-        # once per writing CTA. Acquire/release at system scope forms a chain
-        # through the counter. For a rank with no work CTA 0 publishes directly.
-        tl.debug_barrier()
-        tl.atomic_xchg(done + 6 * NCTA + pid, epoch, sem="release", scope="sys")
-        total = blocks * panels
-        last_writer = (total == 0) & (pid == 0)
-        if finished_panels > 0:
-            before = tl.atomic_add(
-                ends2 + 3, finished_panels, sem="acq_rel", scope="sys"
-            )
-            last_writer = last_writer | (before + finished_panels == total)
-        bad = not running
-        if last_writer or bad:
-            state = tl.atomic_add(status, 0, sem="acquire", scope="sys")
-            era = tl.where((state == 0) & (not bad), epoch, -epoch)
-            peers = tl.arange(0, WORLD)
-            words = tl.load(peer_flags + peers).to(tl.pointer_type(tl.int32))
-            tl.atomic_xchg(words + 2 * WORLD + PE, era, sem="release", scope="sys")
-            _p1020_publish_epoch(released + 6, epoch, era)
-    ok = _p1020_rank_epoch_barrier(
-        peer_flags,
-        done,
-        released,
-        rank_released,
-        status,
-        epoch,
-        6,
-        2,
-        PE,
-        WORLD,
-        WORLD_POW2,
-        NCTA,
-        NCTA_POW2,
-        LIMIT,
-        True,
-        OUTPUT_PREPUBLISHED=TILE_GATHER,
-    )
-    if not ok:
-        _p1020_poison_output(output, TOKENS, H, 512)
-        return
-    # Every rank has finished reading this epoch's input counts before this
-    # final rank rendezvous. The next preparation uses the same ordered stream.
-    if TILE_GATHER and not (GROUP == 128 and RANK_SLOTS <= 256) and pid == 0:
-        reset = tl.arange(0, triton.next_power_of_2(EXPERTS))
-        tl.store(send_counts + reset, 0, reset < EXPERTS)
-    _p1020_combine_1d(
-        partials,
-        active_ids,
-        mixing,
-        output,
-        TOKENS,
-        H,
-        TOP,
-        EXPERTS,
-        COMBINE_WIDTH,
-        OUTPUT_SCALE,
-    )
+    else:
+        ok = _p1020_rank_epoch_barrier(
+            peer_flags,
+            done,
+            released,
+            rank_released,
+            status,
+            epoch,
+            6,
+            2,
+            PE,
+            WORLD,
+            WORLD_POW2,
+            NCTA,
+            NCTA_POW2,
+            LIMIT,
+            True,
+            OUTPUT_PREPUBLISHED=False,
+        )
+        if not ok:
+            _p1020_poison_output(output, TOKENS, H, 512)
+            return
+        _p1020_combine_1d(
+            partials,
+            active_ids,
+            mixing,
+            output,
+            TOKENS,
+            H,
+            TOP,
+            EXPERTS,
+            COMBINE_WIDTH,
+            OUTPUT_SCALE,
+        )
 
 
 @triton.jit
@@ -3847,7 +4176,7 @@ class _PersistentSyncState:
     The caller checks cooperative grid capacity for each compiled signature.
     """
 
-    def __init__(self, ncta, *, group=None, device=None):
+    def __init__(self, ncta, *, tokens=_MAX_TOKENS, group=None, device=None):
         if not dist.is_initialized():
             raise RuntimeError("distributed group must be initialized")
         world = dist.get_world_size(group)
@@ -3869,13 +4198,18 @@ class _PersistentSyncState:
         self.world = world
         self.ncta = ncta
         self.device = device
-        self._slab = _HipIpcSlab(
-            (3 * world + 256) * torch.int32.itemsize, device, group
-        )
+        token_arrived_offset = 256
+        token_arrived_bytes = 2 * int(tokens) * torch.int32.itemsize
+        slab_bytes = triton.cdiv(token_arrived_offset + token_arrived_bytes, 256) * 256
+        self._slab = _HipIpcSlab(slab_bytes, device, group)
         allocation_error = None
         try:
             self.flags = self._slab.view(0, (3 * world,), torch.int32)
             self.flag_peers = self._slab.pointers(0)
+            self.token_arrived = self._slab.view(
+                token_arrived_offset, (2, int(tokens)), torch.int32
+            )
+            self.token_arrived_peers = self._slab.pointers(token_arrived_offset)
             self.done = torch.zeros((7, ncta), dtype=torch.int32, device=device)
             self.released = torch.zeros(7, dtype=torch.int32, device=device)
             self.rank_released = torch.zeros(3, dtype=torch.int32, device=device)
@@ -3893,6 +4227,7 @@ class _PersistentSyncState:
             self._slab.close()
             self._slab = None
             self.flags = self.flag_peers = None
+            self.token_arrived = self.token_arrived_peers = None
             self.done = self.released = self.rank_released = None
 
 
@@ -4030,6 +4365,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                     wpp_shape, dtype=self._activation_peaks.dtype, device=self.device
                 )
             self._w1_mask = torch.empty_like(self._block_input_ready)
+            self._w2_block_done = torch.zeros_like(self._block_input_ready)
             self._q2_mask = torch.empty_like(self._block_input_ready)
             self._block_retired = torch.zeros_like(self._block_input_ready)
             # Non-TILE_GATHER gather debug buffers are unused when _tile_gather is True.
@@ -4058,13 +4394,12 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             raise RuntimeError(f"persistent scratch initialization failed: {errors}")
         try:
             self._persistent_sync = _PersistentSyncState(
-                ncta, group=group, device=self.device
+                ncta, tokens=tokens, group=group, device=self.device
             )
             if self._persistent_sync.ncta != expected_ctas:
                 raise ValueError(
                     f"Persistent FP8 MegaMoE requires a {expected_ctas} CTA grid in this mode"
                 )
-            inbox_shape = (_LOCAL_EXPERTS, _WORLD, tokens * _TOP_K)
             mask_words = (
                 triton.cdiv(tokens * _TOP_K, 32)
                 if self._tile_gather
@@ -4072,8 +4407,13 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 and tokens * _TOP_K <= 256
                 else 0
             )
+            inbox_shape = (
+                (16,) if mask_words else (2, _LOCAL_EXPERTS, _WORLD, tokens * _TOP_K)
+            )
             inbox_offset = (
-                triton.cdiv(_EXPERTS * (1 + mask_words) * torch.int32.itemsize, 256)
+                triton.cdiv(
+                    2 * _EXPERTS * (1 + mask_words) * torch.int32.itemsize, 256
+                )
                 * 256
             )
             self._mask_words = mask_words
@@ -4084,12 +4424,16 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             )
             error = None
             try:
-                self._send_counts = self._route_slab.view(0, (_EXPERTS,), torch.int32)
+                self._send_counts = self._route_slab.view(
+                    0, (2, _EXPERTS), torch.int32
+                )
                 self._count_peers = self._route_slab.pointers(0)
                 self._send_counts.zero_()
                 self._route_bits = (
                     self._route_slab.view(
-                        _EXPERTS * 4, (_EXPERTS, mask_words), torch.int32
+                        2 * _EXPERTS * torch.int32.itemsize,
+                        (2, _EXPERTS, mask_words),
+                        torch.int32,
                     )
                     if mask_words
                     else None
@@ -4131,6 +4475,32 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
         self._call_args.clear()
         self._persistent_launchers.clear()
         super().close()
+
+    def warmup(
+        self,
+        hidden,
+        topk_ids,
+        topk_weights,
+        weights,
+        *,
+        placement=None,
+        output_scale=1.0,
+    ):
+        """Compile and load kernels on every rank and align all streams collectively."""
+        packed = _validate_call(
+            hidden, topk_ids, topk_weights, weights, self, placement, 10.0, output_scale
+        )
+        self._run(
+            hidden,
+            topk_ids,
+            topk_weights,
+            packed,
+            placement,
+            output_scale,
+            compile_only=True,
+        )
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self._slab.group)
 
     def _run(
         self,
@@ -4180,10 +4550,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                     self._ring_ready,
                     self._ring_retired,
                     self._w1_mask,
-                    self._q2_mask,
-                    self._gather_arrivals,
-                    self._w1_owner,
-                    self._persistent_sync.done,
+                    self._w2_block_done,
                 )
             else:
                 args_prep += (
@@ -4191,6 +4558,11 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                     self._inbox_peers,
                     self._prep_completion,
                     self._persistent_sync.flag_peers,
+                    self._w2_ends,
+                    self._ring_ready,
+                    self._ring_retired,
+                    self._w1_mask,
+                    self._w2_block_done,
                 )
             _, _, _, ids, mixing = self._staging
             peer_a, peer_s, peer_ids, peer_partial, _ = self._peers
@@ -4243,6 +4615,8 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 self._gather_publisher,
                 self._w1_piece_mask,
                 self._w1_piece_peaks,
+                sync.token_arrived_peers,
+                self._w2_block_done,
             )
             self._warmup_persistent(key, args_prep, args_main)
             ref = lambda t: t
@@ -4320,7 +4694,12 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 )
             else:
                 prep_kernel = _bw_prepare_routed
-                prep_constants.update(ROWS=self.tokens, PE=self.rank)
+                prep_constants.update(
+                    ROWS=self.tokens,
+                    PE=self.rank,
+                    MAX_BLOCKS=self._block_input_ready.numel(),
+                    RING_SLOTS=self._ring_slots,
+                )
                 prep_grid = (self.tokens + triton.cdiv(self.tokens * _TOP_K, 128), 1, 1)
             main_constants = dict(
                 PE=self.rank,
@@ -4409,7 +4788,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             )
             units = torch.cuda.get_device_properties(self.device).multi_processor_count
             capacity = blocks.value * units
-            if ncta > capacity:
+            if (not self._graph_mode) and ncta > capacity:
                 raise RuntimeError(
                     f"cooperative grid {ncta} exceeds occupancy {capacity}"
                 )

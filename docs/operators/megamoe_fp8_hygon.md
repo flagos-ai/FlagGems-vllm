@@ -67,11 +67,16 @@ N-major layout) in place using a bounded ~22.5 MiB temporary buffer, avoiding a
 second physical W2 copy.
 
 `graph_mode=True` launches the 192/256-CTA persistent kernel with an ordinary
-HIP launch so it can be captured and replayed inside HIP Graphs. Because the
-grid saturates all 64 CUs on gfx938, serialize concurrent GPU streams on the
-same device (for example, avoid overlapping shared-expert GEMMs on an alternate
-stream and set `GPU_MAX_HW_QUEUES=1` when auxiliary background streams are
-active). Keep IPC slabs and epoch state separate per bucket workspace.
+HIP launch so it can be captured and replayed inside HIP Graphs. Dynamic
+ticket-based role claiming (leader, interleaved Dispatch/W1 producers and
+consumers, and `EARLY_W2`), Weave per-token arrival counting, and GC-MoE
+even/odd double-buffered routing/arrival state (`epoch & 1`) eliminate the
+full-grid barrier (`_p1020_local_epoch_barrier`) and tail cross-rank barrier,
+guaranteeing forward progress even when external HIP streams (such as shared
+experts or HiCache transfers) preempt CUs without setting
+`GPU_MAX_HW_QUEUES=1`. `HygonFP8MegaMoEPersistentWorkspace.warmup()` performs
+device synchronization and a collective `dist.barrier()` before returning.
+Keep IPC slabs and epoch state separate per bucket workspace.
 
 ## Compiler and tests
 
