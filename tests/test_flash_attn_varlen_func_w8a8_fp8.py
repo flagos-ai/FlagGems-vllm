@@ -632,10 +632,10 @@ def test_flash_attn_varlen_func_w8a8_fp8_uniform_lse(
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_flash_attn_varlen_func_w8a8_fp8_uniform_splitkv(monkeypatch, dtype):
-    """Uniform packed batches reuse the dense mha_fwd, whose split-KV combine
-    writes into the BSHD view of `out`. Only the device SM count is overridden
-    so that the split choice is deterministic. D64 is the only head size that
-    takes this path (D128 uses split-D instead).
+    """NVIDIA uniform batches reuse dense mha_fwd and its split-KV combine.
+    MThreads explicitly disables that shortcut and uses its varlen kernel.
+    Check the selected backend path and numerical output in either case.
+    Only the SM count is overridden to make NVIDIA's split deterministic.
     """
     utils.init_seed(1234567890)
     batch, num_heads, seq_len, head_size = 1, 4, 1024, 64
@@ -684,7 +684,10 @@ def test_flash_attn_varlen_func_w8a8_fp8_uniform_splitkv(monkeypatch, dtype):
     result, (ref_q, ref_k, ref_v), cu_q, cu_k = _run_w8a8_varlen(
         q, k, v, lengths, lengths, scale, False
     )
-    assert observed_splits and all(n > 1 for n in observed_splits)
+    if vendor_name == "nvidia":
+        assert observed_splits and all(n > 1 for n in observed_splits)
+    else:
+        assert not observed_splits
 
     expected = _fa2_varlen_reference(ref_q, ref_k, ref_v, cu_q, cu_k, scale, False)
     _assert_w8a8_attention_close(result, expected)

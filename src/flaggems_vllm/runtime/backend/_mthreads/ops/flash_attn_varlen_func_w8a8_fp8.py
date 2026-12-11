@@ -39,6 +39,14 @@ HAS_TLE = has_triton_tle_attrs(
 )
 if HAS_TLE:
     import triton.experimental.tle.language as tle
+
+    try:
+        from triton.experimental.tle.language.gpu.semantic import COMMON_IR_ENABLED
+    except ImportError:
+        COMMON_IR_ENABLED = False
+    # CommonIR currently rejects masked gpu.copy. The ordinary FP8 Triton
+    # path handles these inputs without requiring that compiler feature.
+    HAS_TLE = not COMMON_IR_ENABLED
 else:
     tle = None
 
