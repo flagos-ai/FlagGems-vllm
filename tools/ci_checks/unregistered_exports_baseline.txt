@@ -33,7 +33,6 @@ mhc_fused_post_pre_with_norm
 mhc_pre_with_norm
 mhc_rms_norm
 MixLayout
-moe_align_block_size
 moe_align_block_size_no_tle
 NULL_BLOCK_ID
 pad_attention_heads
@@ -41,7 +40,6 @@ paged_mqa_logits
 parallel_nsa
 parallel_nsa_compression
 permute_copy
-ple_gate_norm
 ple_gate_norm_
 ple_prefill_short_conv_
 ple_short_conv_
