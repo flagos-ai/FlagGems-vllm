@@ -17,13 +17,14 @@ import torch
 
 import flaggems_vllm
 from baseline.hc_collapse import all_cases, build_inputs
+from benchmark.hc_collapse_reference import source_reference, vendor_native
 
 from . import accuracy_utils, conftest
 
 pytestmark = pytest.mark.skipif(
     flaggems_vllm.device not in ("cuda", "npu")
-    or flaggems_vllm.vendor_name not in ("nvidia", "ascend"),
-    reason="Requires NVIDIA CUDA or Ascend NPU",
+    or flaggems_vllm.vendor_name not in ("nvidia", "ascend", "metax"),
+    reason="Requires NVIDIA, Ascend or MetaX",
 )
 
 
@@ -34,7 +35,10 @@ def test_hc_collapse(binding, caplog):
         pytest.skip("Outside the quick shape set")
     torch.manual_seed(0)
     (x, p), _ = build_inputs(binding, torch.bfloat16, flaggems_vllm.device)
-    expected = (p.unsqueeze(-1) * x.float()).sum(1).to(x.dtype)
+    original = vendor_native(flaggems_vllm.vendor_name) if x.numel() else None
+    expected = (original or source_reference)(x, p)
+    old_x, old_p = x.clone(), p.clone()
+
     entry = flaggems_vllm.hc_collapse
     with caplog.at_level("DEBUG", logger=accuracy_utils.gems_log_logger(entry)):
         actual = entry(x, p)
@@ -43,6 +47,7 @@ def test_hc_collapse(binding, caplog):
     assert actual.is_contiguous()
     torch.testing.assert_close(actual, expected, atol=0.016, rtol=0.01)
     assert torch.isfinite(actual).all().item()
+    assert torch.equal(x, old_x) and torch.equal(p, old_p)
     if x.shape[0]:
         torch.testing.assert_close(actual[0], x[0, -1], atol=0, rtol=0)
     if x.shape[0] > 1 and x.shape[1] == 4:
@@ -83,4 +88,25 @@ def test_hc_collapse_special_values():
     expected = (p[..., None] * x.float()).sum(1).to(x.dtype)
     torch.testing.assert_close(
         flaggems_vllm.hc_collapse(x, p), expected, equal_nan=True
+    )
+
+
+@pytest.mark.hc_collapse
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX required")
+@pytest.mark.parametrize("strided", (False, True))
+def test_hc_collapse_wave64(strided):
+    from flaggems_vllm.runtime.backend._metax.ops.hc_collapse import _use_wave64
+
+    (x, p), _ = build_inputs(
+        {"shape": (4096, 4, 127), "strided": strided},
+        torch.bfloat16,
+        flaggems_vllm.device,
+    )
+    assert _use_wave64(x.shape)
+    assert "._metax." in flaggems_vllm.hc_collapse.__module__
+    torch.testing.assert_close(
+        flaggems_vllm.hc_collapse(x, p),
+        source_reference(x, p),
+        atol=0.016,
+        rtol=0.01,
     )

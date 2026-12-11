@@ -46,6 +46,22 @@ CASES = PERF_CASES + [
 ]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _limit_accuracy_cpu_threads():
+    if gems.vendor_name not in ("thead", "metax"):
+        yield
+        return
+
+    # The FP64 reference issues many small Torch operations. Limit the thread
+    # pool to avoid CPU contention between concurrent accuracy workers.
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
 def reference(data):
     q, k, v, gate, beta = (
         data[key].detach().cpu().double() for key in ("q", "k", "v", "g", "beta")

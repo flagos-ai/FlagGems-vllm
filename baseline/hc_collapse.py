@@ -51,7 +51,7 @@ def all_cases():
 
 
 def grid():
-    return [{"shape": list(s), "strided": False} for s in SHAPES if s[0] > 0]
+    return [binding for binding in all_cases() if binding["shape"][0] > 0]
 
 
 def build_inputs(binding, dtype, device):
@@ -72,7 +72,7 @@ def build_inputs(binding, dtype, device):
 
 
 def key_shape(binding):
-    return list(binding["shape"])
+    return [*binding["shape"], int(binding.get("strided", False))]
 
 
 def config(binding, dtype):

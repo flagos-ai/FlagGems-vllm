@@ -8,6 +8,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from benchmark.ple_gate_reference import vendor_native
+from flaggems_vllm import runtime
 from flaggems_vllm.ops.qwen4.ple_fusion import (
     can_use_ple_gate_norm_triton,
     ple_gate_norm,
@@ -113,6 +115,42 @@ def _prefill_conv_reference(
     )
     conv_state.index_copy_(0, safe_indices[update_mask], selected[update_mask])
     return output
+
+
+@pytest.mark.ple_gate_norm
+@pytest.mark.skipif(
+    runtime.device.vendor_name not in ("ascend", "metax"),
+    reason="Requires the Ascend or MetaX PLE specialization",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "tokens", [129] if cfg.QUICK_MODE else [0, 1, 64, 128, 129, 512]
+)
+def test_ple_gate_norm_backend(dtype, tokens, caplog):
+    device = runtime.device.name
+    vendor = runtime.device.vendor_name
+    key = torch.randn((tokens, 4, 2560), device=device, dtype=dtype)
+    query = torch.randn_like(key)
+    value = torch.randn((tokens, 2560), device=device, dtype=dtype)
+    weights = [torch.randn(10240, device=device, dtype=dtype) for _ in range(3)]
+    # The PLE gate modulates the per-layer embedding before convolution.
+    original_gate = vendor_native(vendor) if tokens else None
+    if original_gate is not None:
+        expected = tuple(
+            output.view_as(key)
+            for output in original_gate(key, query, value, *weights, 4, 1e-6)
+        )
+    else:
+        expected = _gate_norm_reference(key, query, value, *weights, 1e-6)
+    gated = torch.empty_like(key)
+    normalized = torch.empty_like(key)
+    module = f"flaggems_vllm.runtime.backend._{vendor}.ops.qwen4.ple_fusion"
+    with caplog.at_level("DEBUG", logger=module):
+        ple_gate_norm_(key, query, value, *weights, gated, normalized, 4, 1e-6)
+    dispatched = tokens > 0 and (vendor != "ascend" or tokens >= 128)
+    assert (f"GEMS_{vendor.upper()} PLE_GATE_NORM" in caplog.text) == dispatched
+    for actual, reference in zip((gated, normalized), expected):
+        torch.testing.assert_close(actual, reference, atol=0.04, rtol=0.04)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

@@ -123,12 +123,12 @@ if runtime.device.vendor_name == "nvidia":
     )
 
 
-# The specialized launcher below is tested with the H20 Torch/FlagTree ABI.
+# The guarded launcher below uses the Torch/FlagTree ABI verified on H20 and ZW810E.
 # Other builds and devices retain the normal checked LibEntry launch.
 _cuda_plans = {}
 _tensor_guards = None
 if (
-    runtime.device.vendor_name == "nvidia"
+    runtime.device.vendor_name in ("nvidia", "thead")
     and torch.__version__.split(".")[:2] == ["2", "13"]
     and triton.__version__.split(".")[:2] == ["3", "6"]
 ):
@@ -158,8 +158,14 @@ def _launch_hooks_active():
     ) or getattr(getattr(_cuda_hooks, "launch_exit_hook", None), "calls", True)
 
 
+def _supports_cuda_plan(device):
+    if runtime.device.vendor_name == "thead":
+        return "ZW810E" in torch.cuda.get_device_name(device)
+    return torch.cuda.get_device_capability(device)[0] == 9
+
+
 def _remember_cuda_launch(entry, result, pointers, constants, config, grid, page, rope):
-    # LibEntry specializes NVIDIA pointers on dtype and alignment. TensorGuards
+    # LibEntry specializes NVIDIA and THead pointers on dtype and alignment. TensorGuards
     # checks shape, strides, dtype, device and dispatch keys on every rebind.
     tensors = pointers if rope else pointers[:7]
     if (
@@ -167,7 +173,7 @@ def _remember_cuda_launch(entry, result, pointers, constants, config, grid, page
         or _launch_hooks_active()
         or any(type(t) is not torch.Tensor for t in tensors)
         or any(t.data_ptr() % entry.divisibility for t in tensors)
-        or "H20" not in torch.cuda.get_device_name(tensors[0].device)
+        or not _supports_cuda_plan(tensors[0].device)
         or getattr(entry.fn, "shared_config_pre_hook", None)
         or getattr(getattr(entry.fn, "best_config", None), "pre_hook", None)
     ):
@@ -183,19 +189,47 @@ def _remember_cuda_launch(entry, result, pointers, constants, config, grid, page
         return
     compiled, selected = result
     if not all(
-        hasattr(compiled, attr) for attr in ("run", "function", "packed_metadata")
+        hasattr(compiled, attr)
+        for attr in ("run", "function", "packed_metadata", "metadata")
     ):
         return
     tile = {**config, **selected}["HEADS_PER_PROGRAM"]
     dims = (*grid({"HEADS_PER_PROGRAM": tile}), 1, 1)
+    launcher = compiled.run
+    metadata = compiled.metadata
+    if getattr(metadata, "debug_enabled", False) or getattr(
+        metadata, "debug_launch_hidden_arg", False
+    ):
+        return
+    prefix = (compiled.function, compiled.packed_metadata, None, None, None)
+    run = launcher
+    if (
+        callable(getattr(launcher, "launch", None))
+        and (
+            runtime.device.vendor_name != "thead"
+            or (
+                getattr(metadata, "backend_name", None) == "ppu"
+                and getattr(metadata, "debug", None) is False
+                and getattr(metadata, "instrumentation_mode", None) == ""
+            )
+        )
+        and getattr(launcher, "global_scratch_size", None) == 0
+        and getattr(launcher, "profile_scratch_size", None) == 0
+        and getattr(launcher, "launch_cooperative_grid", None) is False
+        and getattr(launcher, "launch_pdl", None) is False
+    ):
+        # No scratch, cooperative launch, or instrumentation is needed.
+        # The generated launcher accepts the current stream and checked addresses.
+        run = launcher.launch
+        prefix = (compiled.function, False, False, None, None, *prefix[1:])
     plan = _CudaLaunch(
         check,
         tensors[0].device.index,
         entry.divisibility,
         tuple(map(type, tensors)),
         compiled,
-        partial(compiled.run, *dims),
-        (compiled.function, compiled.packed_metadata, None, None, None),
+        partial(run, *dims),
+        prefix,
         (*constants, tile),
     )
     if len(_cuda_plans) >= 64:

@@ -86,9 +86,15 @@ def hc_collapse(x, pre_mix):
 
         return ascend_hc_collapse(x, pre_mix)
 
+    if runtime.device.vendor_name == "metax":
+        from flaggems_vllm.runtime.backend._metax.ops.hc_collapse import (
+            hc_collapse as metax_hc_collapse,
+        )
+
+        return metax_hc_collapse(x, pre_mix)
     validate_inputs(x, pre_mix)
-    if x.device.type != "cuda":
-        raise NotImplementedError("hc_collapse requires CUDA or Ascend NPU tensors")
+    if x.device.type != "cuda" or runtime.device.vendor_name != "nvidia":
+        raise NotImplementedError("hc_collapse requires NVIDIA, Ascend or MetaX tensors")
     t, hc, h = x.shape
     if not t or not h:
         return x.new_empty((t, h))
