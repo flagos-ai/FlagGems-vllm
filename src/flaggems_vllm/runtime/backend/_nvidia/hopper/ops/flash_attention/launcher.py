@@ -51,6 +51,7 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.persistent
 )
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.prefill import (
     pack_prefill_pages,
+    pack_selective_prefill_pages,
 )
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.flash_attention.scheduling import (
     MIN_EXPLICIT_SPLIT_K,
@@ -387,10 +388,8 @@ def launch_attention(
         and max_seqlen_k >= 2048
         and max_seqlen_q * gqa_ratio <= 64
         and batch_size * num_heads_k * 4 < num_sms
-        and (
-            (1 < max_seqlen_q <= 16 and head_dim <= 128)
-            or (max_seqlen_q == 1 and head_dim != 128)
-        )
+        and 1 < max_seqlen_q <= 16
+        and head_dim <= 128
     ):
         split_count = min(
             64 if max_seqlen_k >= 16384 else 32,
@@ -498,6 +497,344 @@ def launch_attention(
     qo_tma_aligned = _tma_stride_signature_is_aligned(2, q_strides) and (
         out_strides is None or _tma_stride_signature_is_aligned(2, out_strides)
     )
+    # Mixed/ragged paged D=256 batches combine long prefill sequences (high KV
+    # reuse, compute-bound) with short/decode sequences (zero reuse, bandwidth-
+    # bound). Stage only long-Q sequences into a compact flat TMA buffer and run
+    # remaining short sequences directly on paged KV (with Split-KV when long).
+    if (
+        is_paged
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and causal
+        and head_dim == 256
+        and gqa_ratio in (4, 8)
+        and block_size in (16, 32)
+        and k.is_contiguous()
+        and 2 <= batch_size <= 128
+        and total_q >= 512
+        and 256 <= max_seqlen_q <= max_seqlen_k
+        and total_q < batch_size * max_seqlen_q
+        and (
+            max_seqlen_k >= 8192
+            or (
+                max_seqlen_k >= 2048
+                and (
+                    (
+                        total_q >= 384 * batch_size
+                        and batch_size * max_seqlen_k * num_heads_k * head_dim * 4
+                        > 128 * 1024**2
+                    )
+                    or (
+                        max_seqlen_q >= 1024
+                        and total_q >= 4096
+                        and 4 * total_q <= 3 * batch_size * max_seqlen_q
+                    )
+                )
+            )
+        )
+        and requested_window[0] < 0
+        and requested_window[1] < 0
+        and num_splits == 0
+        and softcap == 0
+        and alibi_slopes is None
+        and s_aux is None
+        and qo_tma_aligned
+    ):
+        ensure_tma_allocator()
+        scale = head_dim**-0.5 if softmax_scale is None else float(softmax_scale)
+        short_work_est = max(1, (batch_size - 1) * num_heads_k)
+        use_short_split = (batch_size <= 16 and max_seqlen_k >= 8192) or (
+            max_seqlen_k >= 4096
+            and short_work_est * 2 <= num_sms
+            and (short_work_est * 3 <= num_sms or block_size == 16)
+        )
+        if use_short_split:
+            per_seq_short_q = 256 if batch_size <= 16 else 32
+            short_q_cap = min(total_q, max(64, (batch_size - 1) * per_seq_short_q))
+            max_short_splits = min(
+                32 if num_heads_k == 1 else 16,
+                max(2, num_sms // short_work_est),
+            )
+            if max_seqlen_k < 8192:
+                max_short_splits = min(
+                    max_short_splits, max(2, _ceil_div(max_seqlen_k, 1024))
+                )
+            while (
+                max_short_splits > 2
+                and max_short_splits * num_heads * short_q_cap * head_dim * 4
+                > 128 * 1024 * 1024
+            ):
+                max_short_splits //= 2
+        else:
+            short_q_cap = 0
+            max_short_splits = 1
+
+        scheduler_owner = q if out is None else out
+        with device_ctx:
+            if out is None:
+                out = torch.empty_like(q)
+                out_strides = out.stride()
+            if return_softmax_lse:
+                lse = torch.empty(
+                    (num_heads, total_q), dtype=torch.float32, device=q_device
+                )
+                lse_ptr = lse
+            else:
+                lse = None
+                lse_ptr = q
+            is_capturing = (
+                torch_device_fn.is_current_stream_capturing()
+                if capturing is None
+                else capturing
+            )
+            packed_k, packed_v, stage_offsets, short_q_offsets, stage_cap = (
+                pack_selective_prefill_pages(
+                    k,
+                    v,
+                    block_table,
+                    cu_seqlens_q,
+                    seqused_k,
+                    total_q,
+                    max_seqlen_k,
+                    short_q_cap=short_q_cap,
+                    stream_id=stream_id,
+                    capturing=is_capturing,
+                )
+            )
+            pk_strides = packed_k.stride()
+            scale_log2 = scale * 1.4426950408889634
+            # Pass 1: Dense TMA persistent prefill on staged long-Q sequences.
+            prefill_args = (
+                q,
+                packed_k,
+                packed_v,
+                out,
+                lse_ptr,
+                q_strides[-3],
+                pk_strides[-3],
+                pk_strides[-3],
+                q_strides[-2],
+                pk_strides[-2],
+                pk_strides[-2],
+                out_strides[-3],
+                out_strides[-2],
+                0,
+                cu_seqlens_q,
+                True,
+                cu_seqlens_q,
+                seqused_k,
+                batch_size,
+                0,
+                num_heads,
+                num_heads_k,
+                gqa_ratio,
+                max_seqlen_q,
+                max_seqlen_k,
+                head_dim,
+                False,
+                0.0,
+                scale,
+                scale_log2,
+                True,
+                False,
+                -1,
+                0,
+                False,
+                False,
+                None,
+                0,
+                False,
+                None,
+                total_q,
+                cu_seqlens_q,
+                cu_seqlens_q.stride(0),
+                1,
+            )
+            prefill_work = (
+                _ceil_div(total_q * gqa_ratio, 128) + batch_size - 1
+            ) * num_heads_k
+            launch_persistent(
+                prefill_args,
+                output=out,
+                staged_kv=True,
+                compact_prefill=True,
+                total_q=total_q,
+                head_size=head_dim,
+                num_sms=num_sms,
+                max_seqlen_k=max_seqlen_k,
+                batch_size=batch_size,
+                num_heads=num_heads,
+                num_heads_k=num_heads_k,
+                effective_max_q=max_seqlen_q * gqa_ratio,
+                effective_num_heads=num_heads_k,
+                pack_factor=gqa_ratio,
+                pack_gqa=True,
+                paged_gather_mode=PAGED_GATHER_AUTO,
+                paged_kv_non_tma=False,
+                exact_paged_kv_tiles=False,
+                ragged_scheduler=True,
+                heads_in_l2="l2_auto",
+                dynamic_scheduler=prefill_work > num_sms,
+                store_lse=return_softmax_lse,
+                paged_prefill_profile=False,
+                partial_out=None,
+                partial_lse=None,
+                max_splits=1,
+                explicit_split_k_chunk=MIN_EXPLICIT_SPLIT_K,
+                scheduler_counter=None,
+                stream_id=stream_id,
+                capturing=is_capturing,
+                stage_offsets=stage_offsets,
+                short_q_offsets=short_q_offsets,
+                selective_stage_mode=1,
+                stage_cap=stage_cap,
+            )
+            # Pass 2: Paged cp.async persistent (with Split-KV for long K) on
+            # remaining unstaged short/decode sequences.
+            paged_args = (
+                q,
+                k,
+                v,
+                out,
+                lse_ptr,
+                q_strides[-3],
+                k_strides[-3],
+                v_strides[-3],
+                q_strides[-2],
+                k_strides[-2],
+                v_strides[-2],
+                out_strides[-3],
+                out_strides[-2],
+                k_strides[0],
+                cu_seqlens_q,
+                True,
+                cu_seqlens_q,
+                seqused_k,
+                batch_size,
+                k.size(0),
+                num_heads,
+                num_heads_k,
+                gqa_ratio,
+                max_seqlen_q,
+                max_seqlen_k,
+                head_dim,
+                False,
+                0.0,
+                scale,
+                scale_log2,
+                True,
+                False,
+                -1,
+                0,
+                True,
+                False,
+                None,
+                0,
+                False,
+                None,
+                total_q,
+                block_table,
+                block_table.stride(0),
+                block_size,
+            )
+            short_partial_out = short_partial_lse = short_counter = None
+            short_split_chunk = 1024
+            if max_short_splits > 1:
+                if not is_capturing:
+                    sid = (
+                        torch_device_fn.current_stream(q_device).cuda_stream
+                        if stream_id is None
+                        else stream_id
+                    )
+                    out_elems = max_short_splits * num_heads * short_q_cap * head_dim
+                    lse_elems = max_short_splits * num_heads * short_q_cap
+                    out_buf, lse_buf = _get_eager_partials(
+                        q_device, sid, out_elems, lse_elems
+                    )
+                    short_partial_out = out_buf.view(
+                        max_short_splits, num_heads, short_q_cap, head_dim
+                    )
+                    short_partial_lse = lse_buf.view(
+                        max_short_splits, num_heads, short_q_cap
+                    )
+                else:
+                    short_partial_out = torch.empty(
+                        (max_short_splits, num_heads, short_q_cap, head_dim),
+                        dtype=torch.float32,
+                        device=q_device,
+                    )
+                    short_partial_lse = torch.empty(
+                        (max_short_splits, num_heads, short_q_cap),
+                        dtype=torch.float32,
+                        device=q_device,
+                    )
+                short_counter = _get_split_scheduler_counter(
+                    scheduler_owner,
+                    max_short_splits,
+                    stream_id=stream_id,
+                    capturing=is_capturing,
+                )
+            launch_persistent(
+                paged_args,
+                output=out,
+                staged_kv=False,
+                compact_prefill=(block_size == 16),
+                total_q=total_q,
+                head_size=head_dim,
+                num_sms=num_sms,
+                max_seqlen_k=max_seqlen_k,
+                batch_size=batch_size,
+                num_heads=num_heads,
+                num_heads_k=num_heads_k,
+                effective_max_q=max_seqlen_q * gqa_ratio,
+                effective_num_heads=num_heads_k,
+                pack_factor=gqa_ratio,
+                pack_gqa=True,
+                paged_gather_mode=PAGED_GATHER_AUTO,
+                paged_kv_non_tma=True,
+                exact_paged_kv_tiles=False,
+                ragged_scheduler=True,
+                heads_in_l2=1,
+                dynamic_scheduler=True,
+                store_lse=return_softmax_lse,
+                paged_prefill_profile=False,
+                partial_out=short_partial_out,
+                partial_lse=short_partial_lse,
+                max_splits=max_short_splits,
+                explicit_split_k_chunk=short_split_chunk,
+                scheduler_counter=short_counter,
+                stream_id=stream_id,
+                capturing=is_capturing,
+                stage_offsets=stage_offsets,
+                short_q_offsets=short_q_offsets,
+                partial_total_q=short_q_cap if max_short_splits > 1 else total_q,
+                selective_stage_mode=2,
+            )
+            if max_short_splits > 1:
+                combine_persistent_split_kv(
+                    out,
+                    lse_ptr,
+                    short_partial_out,
+                    short_partial_lse,
+                    short_counter,
+                    seqused_k,
+                    cu_seqlens_q,
+                    batch_size=batch_size,
+                    num_heads=num_heads,
+                    num_heads_k=num_heads_k,
+                    block_size=block_size,
+                    max_seqlen_q=max_seqlen_q,
+                    head_dim=head_dim,
+                    total_q=total_q,
+                    max_splits=max_short_splits,
+                    explicit_split_k_chunk=short_split_chunk,
+                    store_lse=return_softmax_lse,
+                    fixed_splits=False,
+                    stream_id=stream_id,
+                    short_q_offsets=short_q_offsets,
+                    partial_total_q=short_q_cap,
+                )
+        return (out, lse) if return_softmax_lse else out
+
     staged_kv = False
     # Reuse each staged KV page across many causal query tiles when
     # long KV (>= 2048) amortizes staging and fits within 256 MiB.
@@ -511,6 +848,7 @@ def launch_attention(
         and k.is_contiguous()
         and 1 <= batch_size <= 64
         and total_q >= 512
+        and (batch_size == 1 or total_q >= 512 * batch_size)
         and 256 <= max_seqlen_q <= max_seqlen_k
         and max_seqlen_k >= 2048
         and batch_size * max_seqlen_k * num_heads_k * head_dim * 4 <= 256 * 1024**2
@@ -654,7 +992,20 @@ def launch_attention(
         window_left = 0
     direct_num_splits = 1
     explicit_pow2_decode = (
-        gqa_decode and num_splits > 1 and gqa_ratio & (gqa_ratio - 1) == 0
+        gqa_decode
+        and num_splits > 1
+        and gqa_ratio & (gqa_ratio - 1) == 0
+        and not (head_dim == 256 and gqa_ratio > 8)
+    )
+    auto_d256_fused_decode = (
+        gqa_decode
+        and num_splits == 0
+        and head_dim == 256
+        and gqa_ratio <= 8
+        and gqa_ratio & (gqa_ratio - 1) == 0
+        and is_paged
+        and plain_scores
+        and not is_s_aux
     )
     if gqa_decode:
         decode_pack_gqa, direct_num_splits = select_decode_schedule(
@@ -740,7 +1091,9 @@ def launch_attention(
         )
     ):
         direct_num_splits = 1
-    fused_split_kv = explicit_pow2_decode and direct_num_splits > 1
+    fused_split_kv = (
+        explicit_pow2_decode or auto_d256_fused_decode
+    ) and direct_num_splits > 1
 
     if direct_num_splits > 1:
         # Add KV parallelism to the decode cases selected above.
@@ -962,6 +1315,7 @@ def launch_attention(
                 fused_split_kv=fused_split_kv,
                 split_counter=scheduler_counter,
                 index_int64=index_int64,
+                stream_id=stream_id,
             )
         else:
             paged_prefill_profile = paged_d256_prefill and not split_kv

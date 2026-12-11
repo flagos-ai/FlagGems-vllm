@@ -480,6 +480,8 @@ def _ragged_persistent_tile_coords(
     BLOCK_M: tl.constexpr,
     PACK_FACTOR: tl.constexpr = 1,
     HEADS_IN_L2: tl.constexpr = 0,
+    STAGE_FILTER: tl.constexpr = 0,
+    stage_offsets_ptr=None,
 ):
     """Map a compact ragged work id to M block, batch, and head."""
 
@@ -498,6 +500,12 @@ def _ragged_persistent_tile_coords(
         q_eos = tl.load(cu_seqlens_q_ptr + bids + 1, mask=valid, other=0)
         q_len = q_eos - q_bos
         m_blocks = tl.cdiv(q_len * PACK_FACTOR, BLOCK_M)
+        if STAGE_FILTER == 1:
+            keep = tl.load(stage_offsets_ptr + bids, mask=valid, other=-1) >= 0
+            m_blocks = tl.where(keep, m_blocks, 0)
+        elif STAGE_FILTER == 2:
+            keep = tl.load(stage_offsets_ptr + bids, mask=valid, other=0) < 0
+            m_blocks = tl.where(keep, m_blocks, 0)
         batch_work = tl.where(valid, m_blocks * num_heads, 0)
         work_prefix = tl.cumsum(batch_work, axis=0)
         work_before = work_prefix - batch_work
@@ -567,6 +575,9 @@ def _ragged_persistent_split_tile_coords(
     PACK_FACTOR: tl.constexpr = 1,
     HEADS_IN_L2: tl.constexpr = 0,
     EXPLICIT_SPLIT_K_CHUNK: tl.constexpr = 12 * 128,
+    STAGE_FILTER: tl.constexpr = 0,
+    stage_offsets_ptr=None,
+    short_q_offsets_ptr=None,
 ):
     """Map a compact ragged Split-KV work id to its work unit."""
 
@@ -592,6 +603,11 @@ def _ragged_persistent_split_tile_coords(
             MAX_SPLITS,
             EXPLICIT_SPLIT_K_CHUNK,
         )
+        if STAGE_FILTER == 2:
+            stage_off = tl.load(stage_offsets_ptr + bids, mask=valid, other=0)
+            short_off = tl.load(short_q_offsets_ptr + bids, mask=valid, other=-1)
+            m_blocks = tl.where(stage_off < 0, m_blocks, 0)
+            split_counts = tl.where(short_off >= 0, split_counts, 1)
         batch_work = tl.where(valid, m_blocks * num_heads * split_counts, 0)
         work_prefix = tl.cumsum(batch_work, axis=0)
         work_before = work_prefix - batch_work
@@ -713,11 +729,19 @@ def _copy_dense_kv_tma_tile_to_pipe(
     batch=0,
     head=0,
     HOST: tl.constexpr = False,
+    HOST_FLAT: tl.constexpr = False,
 ):
     """Publish one contiguous K/V tile through a TMA descriptor and TLE pipe."""
 
     slot = writer.acquire(iteration)
-    if HOST:
+    if HOST_FLAT:
+        tle.gpu.copy(
+            desc,
+            slot.kv,
+            [BLOCK_N, HEAD_DIM_PADDED],
+            [row_offset, head * HEAD_DIM_PADDED],
+        )
+    elif HOST:
         tle.gpu.copy(
             desc,
             slot.kv,

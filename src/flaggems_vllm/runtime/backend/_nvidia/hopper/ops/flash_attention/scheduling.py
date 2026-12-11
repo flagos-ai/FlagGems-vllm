@@ -321,7 +321,10 @@ def select_paged_schedule(
             and is_causal
             and plain_scores
         ):
-            persistent_num_splits = min(persistent_num_splits, 6)
+            persistent_num_splits = min(
+                persistent_num_splits,
+                max(1, num_sms // max(1, wide_split_work)),
+            )
         break
 
     paged_gather_mode = PAGED_GATHER_AUTO

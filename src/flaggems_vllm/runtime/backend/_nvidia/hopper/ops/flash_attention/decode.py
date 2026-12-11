@@ -173,11 +173,13 @@ def _decode_step(
         k_base + physical[None, :] * k_row_stride + dims[:, None],
         mask=(dims[:, None] < d) & ((indices[None, :] < k_len) | (not MASK_K)),
         other=0.0,
+        eviction_policy="evict_first",
     )
     v = tl.load(
         v_base + physical[:, None] * v_row_stride + dims[None, :],
         mask=((indices[:, None] < k_len) | (not MASK_K)) & (dims[None, :] < d),
         other=0.0,
+        eviction_policy="evict_first",
     )
     scores = tl.dot(q, k, out_dtype=tl.float32)
     if MASK_K:
@@ -295,9 +297,14 @@ def _decode_attention(
                 True,
                 INDEX_INT64,
             )
-        # Dense D256 loads need one stage to stay within shared-memory capacity.
+        # Dense D256 and wide-N D256 loads need fewer stages to avoid SMEM overflow.
+        LOOP_STAGES: tl.constexpr = (
+            1
+            if not IS_PAGED
+            else (2 if (BLOCK_K >= 256 and BLOCK_N >= 128) else 3)
+        )
         for block in tl.range(
-            dense_end - 1, n_min - 1, -1, num_stages=3 if IS_PAGED else 1
+            dense_end - 1, n_min - 1, -1, num_stages=LOOP_STAGES
         ):
             acc, rowmax, rowsum = _decode_step(
                 q,
@@ -351,6 +358,7 @@ def _combine_decode_splits(
     STORE_LSE: tl.constexpr,
 ):
     # Four partials at a time bound register use independently of the split cap.
+    INV_LN2: tl.constexpr = 1.4426950408889634
     heads = head_pid * ratio + tl.arange(0, triton.next_power_of_2(ratio))
     valid_heads = tl.arange(0, triton.next_power_of_2(ratio)) < ratio
     splits = tl.arange(0, triton.next_power_of_2(MAX_SPLITS))
@@ -363,7 +371,11 @@ def _combine_decode_splits(
     )
     lse_max = tl.max(lses, 1)
     lse_safe = tl.where(lse_max == float("-inf"), 0.0, lse_max)
-    weights = tl.where(lses != float("-inf"), tl.exp(lses - lse_safe[:, None]), 0.0)
+    weights = tl.where(
+        lses != float("-inf"),
+        tl.math.exp2((lses - lse_safe[:, None]) * INV_LN2),
+        0.0,
+    )
     weight_sum = tl.sum(weights, 1)
     cols = tl.arange(0, BLOCK_K)
     acc = tl.zeros([triton.next_power_of_2(ratio), BLOCK_K], tl.float32)
@@ -378,7 +390,9 @@ def _combine_decode_splits(
             cache_modifier=".cg",
         )
         weight = tl.where(
-            part_lses != float("-inf"), tl.exp(part_lses - lse_safe[:, None]), 0.0
+            part_lses != float("-inf"),
+            tl.math.exp2((part_lses - lse_safe[:, None]) * INV_LN2),
+            0.0,
         )
         parts = tl.load(
             partial_out_ptr + part_rows[:, :, None] * d + cols[None, None, :],
@@ -545,18 +559,11 @@ def flash_varlen_fwd_v3_tle_decode_kernel(
         valid = (rows[:, None] < h_hk_ratio) & (dims[None, :] < d)
         if k_len <= 1:
             # A graph's maximum can be a capacity, including during warmup.
-            q = tl.load(
-                q_ptr
-                + q_bos * q_row_stride
-                + heads[:, None] * q_head_stride
-                + dims[None, :],
-                mask=valid,
-                other=0.0,
-            )
+            has_k = k_len > 0
             if is_paged:
                 page = tl.load(
                     page_table_ptr + bid * page_table_batch_stride,
-                    mask=k_len > 0,
+                    mask=has_k,
                     other=0,
                 ).to(tl.int64)
                 k_base = k_ptr + page * k_batch_stride + head_pid * k_head_stride
@@ -565,21 +572,31 @@ def flash_varlen_fwd_v3_tle_decode_kernel(
                 k_row = tl.cast(k_bos, tl.int64) if INDEX_INT64 else k_bos
                 k_base = k_ptr + k_row * k_row_stride + head_pid * k_head_stride
                 v_base = v_ptr + k_row * v_row_stride + head_pid * v_head_stride
-            kval = tl.load(k_base + dims, mask=(dims < d) & (k_len > 0), other=0.0)
-            vval = tl.load(v_base + dims, mask=(dims < d) & (k_len > 0), other=0.0)
-            score = tl.sum(q.to(tl.float32) * kval[None, :].to(tl.float32), 1)
-            score_safe = tl.where(score == float("-inf"), 0.0, score)
-            prob = tl.where(
-                k_len > 0,
-                tl.exp2(score * scale_softmax_log2 - score_safe * scale_softmax_log2),
-                0.0,
+            vval = tl.load(
+                v_base + dims,
+                mask=(dims < d) & has_k,
+                other=0.0,
+                eviction_policy="evict_first",
             )
-            invalid = (prob == 0.0) | (prob != prob)
-            acc = prob.to(v_ptr.dtype.element_ty)[:, None].to(tl.float32) * vval[
-                None, :
-            ].to(tl.float32)
-            acc *= tl.where(invalid, 1.0, 1.0 / prob)[:, None]
-            lse = tl.where(invalid, float("-inf"), score * scale_softmax + tl.log(prob))
+            acc = tl.broadcast_to(vval[None, :].to(tl.float32), [16, BLOCK_K])
+            lse = tl.full([16], float("-inf"), tl.float32)
+            if STORE_LSE:
+                q = tl.load(
+                    q_ptr
+                    + q_bos * q_row_stride
+                    + heads[:, None] * q_head_stride
+                    + dims[None, :],
+                    mask=valid,
+                    other=0.0,
+                )
+                kval = tl.load(
+                    k_base + dims,
+                    mask=(dims < d) & has_k,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                score = tl.sum(q.to(tl.float32) * kval[None, :].to(tl.float32), 1)
+                lse = tl.where(has_k, score * scale_softmax, float("-inf"))
         elif k_len <= 64:
             acc, lse = _decode_attention(
                 q_ptr,

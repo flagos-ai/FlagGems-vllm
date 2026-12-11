@@ -187,6 +187,9 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
     host_v_desc,
     STAGED_KV: tl.constexpr,
     HOST_Q: tl.constexpr,
+    stage_offsets_ptr,
+    short_q_offsets_ptr,
+    SELECTIVE_STAGE_MODE: tl.constexpr,
     q_smem,
     q_writer0,
     k_writer,
@@ -225,6 +228,7 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
 
     tile_idx = prog_id
     tile_count = 0
+    q1_tile_count = 0
     accum_cnt_kv = 0
     VECTOR_PAGES: tl.constexpr = (
         HOST_Q and block_size == 16 and (ACTIVE_WGMMA_N == 64 or ACTIVE_WGMMA_N == 128)
@@ -248,6 +252,9 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
             pack_factor,
             HEADS_IN_L2,
             EXPLICIT_SPLIT_K_CHUNK,
+            STAGE_FILTER=SELECTIVE_STAGE_MODE,
+            stage_offsets_ptr=stage_offsets_ptr,
+            short_q_offsets_ptr=short_q_offsets_ptr,
         )
     elif RAGGED_SCHEDULER:
         m_block, bid, hid, work_valid = _ragged_persistent_tile_coords(
@@ -258,6 +265,8 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
             BLOCK_M,
             pack_factor,
             HEADS_IN_L2,
+            STAGE_FILTER=SELECTIVE_STAGE_MODE,
+            stage_offsets_ptr=stage_offsets_ptr,
         )
     else:
         m_block, bid, hid = _persistent_tile_coords(
@@ -276,7 +285,10 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
 
         if is_seqused_k:
             k_len = tl.load(seqused_k_ptr + bid).to(tl.int32)
-            k_bos = bid * seqlen_k if STAGED_KV else 0
+            if SELECTIVE_STAGE_MODE == 1:
+                k_bos = tl.load(stage_offsets_ptr + bid).to(tl.int32)
+            else:
+                k_bos = bid * seqlen_k if STAGED_KV else 0
         else:
             k_eos = tl.load(cu_seqlens_k_ptr + bid + 1).to(tl.int32)
             k_bos = tl.load(cu_seqlens_k_ptr + bid).to(tl.int32)
@@ -354,6 +366,9 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                 USE_HOST_KV_DESC: tl.constexpr = STAGED_KV and ACTIVE_WGMMA_N == (
                     64 if d == 256 else 128
                 )
+                USE_HOST_FLAT_KV: tl.constexpr = (
+                    SELECTIVE_STAGE_MODE == 1 and USE_HOST_KV_DESC
+                )
                 if is_paged and (not PAGED_KV_NON_TMA):
                     k_desc = tl.make_tensor_descriptor(
                         base=k_base,
@@ -386,7 +401,7 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
 
                 q_buf, q_phase_idx = _buf_phase_tle(tile_count, NUM_BUFFERS_Q)
                 q0_idx = q_buf
-                q1_idx = q_buf + NUM_BUFFERS_Q
+                cid1_active = (m_block * BLOCK_M + BM_SPLIT) < effective_q_len
 
                 if USE_TMA_QO:
                     tle.gpu.barrier_wait(q_empties[q0_idx], phaseIdx=q_phase_idx)
@@ -526,17 +541,20 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                             k_writer,
                             accum_cnt_kv,
                             k_desc,
-                            kv_offset,
+                            (k_bos + kv_offset) if USE_HOST_FLAT_KV else kv_offset,
                             ACTIVE_WGMMA_N,
                             HEAD_DIM_PADDED,
                             bid,
                             kv_head,
                             USE_HOST_KV_DESC,
+                            USE_HOST_FLAT_KV,
                         )
 
-                if NUM_MMA_GROUPS == 2:
+                if NUM_MMA_GROUPS == 2 and cid1_active:
+                    q1_buf, q1_phase_idx = _buf_phase_tle(q1_tile_count, NUM_BUFFERS_Q)
+                    q1_idx = q1_buf + NUM_BUFFERS_Q
                     if USE_TMA_QO:
-                        tle.gpu.barrier_wait(q_empties[q1_idx], phaseIdx=q_phase_idx)
+                        tle.gpu.barrier_wait(q_empties[q1_idx], phaseIdx=q1_phase_idx)
                         if PACK_GQA:
                             q1_packed_smem = q_smem.slot(q1_idx).reshape(
                                 [
@@ -570,7 +588,7 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                                 barrier=q_fulls[q1_idx],
                             )
                     elif PACK_GQA:
-                        tle.gpu.barrier_wait(q_empties[q1_idx], phaseIdx=q_phase_idx)
+                        tle.gpu.barrier_wait(q_empties[q1_idx], phaseIdx=q1_phase_idx)
                         _copy_packed_gqa_tile_to_smem(
                             q_ptr,
                             q_offset,
@@ -586,10 +604,10 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                             HEAD_DIM_PADDED,
                         )
                         tle.gpu.barrier_arrive(
-                            q_fulls_manual[q1_idx], phaseIdx=q_phase_idx
+                            q_fulls_manual[q1_idx], phaseIdx=q1_phase_idx
                         )
                     else:
-                        tle.gpu.barrier_wait(q_empties[q1_idx], phaseIdx=q_phase_idx)
+                        tle.gpu.barrier_wait(q_empties[q1_idx], phaseIdx=q1_phase_idx)
                         _copy_dense_tile_to_smem(
                             q_base,
                             q_row_stride,
@@ -601,8 +619,9 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                             HEAD_DIM_PADDED,
                         )
                         tle.gpu.barrier_arrive(
-                            q_fulls_manual[q1_idx], phaseIdx=q_phase_idx
+                            q_fulls_manual[q1_idx], phaseIdx=q1_phase_idx
                         )
+                    q1_tile_count += 1
 
                 if is_paged and PAGED_KV_NON_TMA:
                     if not STAGGER_KV:
@@ -635,12 +654,13 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                         v_writer,
                         accum_cnt_kv,
                         v_desc,
-                        kv_offset,
+                        (k_bos + kv_offset) if USE_HOST_FLAT_KV else kv_offset,
                         ACTIVE_WGMMA_N,
                         HEAD_DIM_PADDED,
                         bid,
                         kv_head,
                         USE_HOST_KV_DESC,
+                        USE_HOST_FLAT_KV,
                     )
                 accum_cnt_kv += 1
 
@@ -771,39 +791,10 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                         VECTOR=VECTOR_PAGES,
                     )
 
-                remaining_n_block_start = n_block_min + 1
-                if is_paged and PAGED_KV_NON_TMA:
-                    remaining_n_block_start = n_block_max
-                for n_block in tl.range(remaining_n_block_start, n_block_max):
-                    kv_offset = n_block * ACTIVE_WGMMA_N
-
-                    if is_paged and PAGED_KV_NON_TMA:
-                        cache_state = _paged_tile_cache_state(
-                            kv_offset,
-                            k_len,
-                            page_table_ptr_b,
-                            block_size,
-                            page_stride_rows,
-                            ACTIVE_WGMMA_N,
-                            True,
-                            VECTOR=VECTOR_PAGES,
-                        )
+                if is_paged and (not PAGED_KV_NON_TMA):
+                    for n_block in tl.range(n_block_min + 1, n_block_max):
+                        kv_offset = n_block * ACTIVE_WGMMA_N
                         if BM_SPLIT != 16:
-                            _copy_paged_kv_tile_to_pipe(
-                                k_writer,
-                                accum_cnt_kv,
-                                k_base,
-                                k_row_stride,
-                                kv_offset,
-                                k_len,
-                                d,
-                                cache_state,
-                                ACTIVE_WGMMA_N,
-                                HEAD_DIM_PADDED,
-                                VECTOR=VECTOR_PAGES,
-                            )
-                    elif BM_SPLIT != 16:
-                        if is_paged:
                             _copy_paged_kv_tma_tile_to_pipe(
                                 k_writer,
                                 accum_cnt_kv,
@@ -814,34 +805,6 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                                 ACTIVE_WGMMA_N,
                                 HEAD_DIM_PADDED,
                             )
-                        else:
-                            _copy_dense_kv_tma_tile_to_pipe(
-                                k_writer,
-                                accum_cnt_kv,
-                                k_desc,
-                                kv_offset,
-                                ACTIVE_WGMMA_N,
-                                HEAD_DIM_PADDED,
-                                bid,
-                                kv_head,
-                                USE_HOST_KV_DESC,
-                            )
-
-                    if is_paged and PAGED_KV_NON_TMA:
-                        _copy_paged_kv_tile_to_pipe(
-                            v_writer,
-                            accum_cnt_kv,
-                            v_base,
-                            v_row_stride,
-                            kv_offset,
-                            k_len,
-                            d,
-                            cache_state,
-                            ACTIVE_WGMMA_N,
-                            HEAD_DIM_PADDED,
-                            VECTOR=VECTOR_PAGES,
-                        )
-                    elif is_paged:
                         _copy_paged_kv_tma_tile_to_pipe(
                             v_writer,
                             accum_cnt_kv,
@@ -852,19 +815,37 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                             ACTIVE_WGMMA_N,
                             HEAD_DIM_PADDED,
                         )
-                    else:
+                        accum_cnt_kv += 1
+
+                if not is_paged:
+                    for n_block in tl.range(n_block_min + 1, n_block_max):
+                        kv_offset = n_block * ACTIVE_WGMMA_N
+                        if BM_SPLIT != 16:
+                            _copy_dense_kv_tma_tile_to_pipe(
+                                k_writer,
+                                accum_cnt_kv,
+                                k_desc,
+                                (k_bos + kv_offset) if USE_HOST_FLAT_KV else kv_offset,
+                                ACTIVE_WGMMA_N,
+                                HEAD_DIM_PADDED,
+                                bid,
+                                kv_head,
+                                USE_HOST_KV_DESC,
+                                USE_HOST_FLAT_KV,
+                            )
                         _copy_dense_kv_tma_tile_to_pipe(
                             v_writer,
                             accum_cnt_kv,
                             v_desc,
-                            kv_offset,
+                            (k_bos + kv_offset) if USE_HOST_FLAT_KV else kv_offset,
                             ACTIVE_WGMMA_N,
                             HEAD_DIM_PADDED,
                             bid,
                             kv_head,
                             USE_HOST_KV_DESC,
+                            USE_HOST_FLAT_KV,
                         )
-                    accum_cnt_kv += 1
+                        accum_cnt_kv += 1
 
                 tile_count += 1
 
@@ -903,6 +884,9 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                 pack_factor,
                 HEADS_IN_L2,
                 EXPLICIT_SPLIT_K_CHUNK,
+                STAGE_FILTER=SELECTIVE_STAGE_MODE,
+                stage_offsets_ptr=stage_offsets_ptr,
+                short_q_offsets_ptr=short_q_offsets_ptr,
             )
         elif RAGGED_SCHEDULER:
             m_block, bid, hid, work_valid = _ragged_persistent_tile_coords(
@@ -913,6 +897,8 @@ def _flash_varlen_fwd_v3_tle_persistent_producer(
                 BLOCK_M,
                 pack_factor,
                 HEADS_IN_L2,
+                STAGE_FILTER=SELECTIVE_STAGE_MODE,
+                stage_offsets_ptr=stage_offsets_ptr,
             )
         else:
             m_block, bid, hid = _persistent_tile_coords(
@@ -972,6 +958,9 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
     softmax_lse_ptr,
     partial_out_ptr,
     partial_lse_ptr,
+    stage_offsets_ptr,
+    short_q_offsets_ptr,
+    partial_total_q,
     o_row_stride,
     o_head_stride,
     cu_seqlens_q_ptr,
@@ -1037,6 +1026,7 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
     MAX_SPLITS: tl.constexpr,
     EXPLICIT_SPLIT_K_CHUNK: tl.constexpr,
     STORE_LSE: tl.constexpr,
+    SELECTIVE_STAGE_MODE: tl.constexpr,
 ):
     INPUT_DTYPE = q_ptr.dtype.element_ty
     USE_WARP_MMA: tl.constexpr = BM_SPLIT == 16
@@ -1078,6 +1068,9 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
             pack_factor,
             HEADS_IN_L2,
             EXPLICIT_SPLIT_K_CHUNK,
+            STAGE_FILTER=SELECTIVE_STAGE_MODE,
+            stage_offsets_ptr=stage_offsets_ptr,
+            short_q_offsets_ptr=short_q_offsets_ptr,
         )
     elif RAGGED_SCHEDULER:
         m_block, bid, hid, work_valid = _ragged_persistent_tile_coords(
@@ -1088,6 +1081,8 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
             BLOCK_M,
             pack_factor,
             HEADS_IN_L2,
+            STAGE_FILTER=SELECTIVE_STAGE_MODE,
+            stage_offsets_ptr=stage_offsets_ptr,
         )
     else:
         m_block, bid, hid = _persistent_tile_coords(
@@ -1163,98 +1158,128 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                     split_count,
                 )
 
-            if not PACK_GQA:
-                o_base = o_ptr + o_offset + hid * o_head_stride
-            q_buf, q_phase_idx = _buf_phase_tle(tile_count, NUM_BUFFERS_Q)
-            q_idx = q_buf + cid * NUM_BUFFERS_Q
-            if n_block_min < n_block_max:
-                # A causal KV tile is mask-free only when its exclusive end
-                # is no greater than the earliest query row's causal bound.
-                # Using n_block_max alone is wrong for unaligned k_len-q_len
-                # offsets because two trailing tiles can both be partial.
-                causal_col_exclusive = (
-                    packed_row_start // pack_factor + k_len - q_len + 1
-                )
-                causal_full_block_max = tl.maximum(
-                    n_block_min, causal_col_exclusive // ACTIVE_WGMMA_N
-                )
-                rowmax = tl.full([BM_SPLIT], float("-inf"), dtype=tl.float32)
-                rowsum = tl.zeros([BM_SPLIT], dtype=tl.float32)
-                acc = tl.zeros([BM_SPLIT, HEAD_DIM_PADDED], dtype=tl.float32)
-
-                if USE_TMA_QO:
-                    tle.gpu.barrier_wait(q_fulls[q_idx], phaseIdx=q_phase_idx)
-                    q_tile = q_smem.slot(q_idx)
-                elif NUM_MMA_GROUPS == 1 and Q_PIPE_ASYNC:
-                    q_tile = q_reader.wait(tile_count).slot.q
-                else:
-                    tle.gpu.barrier_wait(q_fulls_manual[q_idx], phaseIdx=q_phase_idx)
-                    q_tile = q_smem.slot(q_idx)
-
-                if not USE_WARP_MMA:
-                    k_tile = k_reader.wait(accum_cnt_kv).slot.kv
-
-                if NUM_MMA_GROUPS == 2:
-                    if cid == 0:
-                        tle.gpu.barrier_wait(ping_to_c0)
-                    else:
-                        tle.gpu.barrier_wait(ping_to_c1)
-                if USE_WARP_MMA:
-                    q_regs = tl.load(tle.gpu.local_ptr(q_tile))
-                    k_regs = _load_paged_k_for_warp_mma(
-                        k_ptr,
-                        k_row_stride,
-                        k_head_stride,
-                        kv_head,
-                        page_table_ptr_b,
-                        n_block_min * ACTIVE_WGMMA_N,
-                        k_len,
-                        d,
-                        block_size,
-                        page_stride_rows,
-                        ACTIVE_WGMMA_N,
-                        HEAD_DIM_PADDED,
+            cid1_active = (m_block * BLOCK_M + BM_SPLIT) < effective_q_len
+            if NUM_MMA_GROUPS == 2 and cid == 1 and (not cid1_active):
+                for _ in tl.range(n_block_min, n_block_max):
+                    if not USE_WARP_MMA:
+                        k_reader.wait(accum_cnt_kv)
+                        k_reader.release(accum_cnt_kv)
+                    v_reader.wait(accum_cnt_kv)
+                    v_reader.release(accum_cnt_kv)
+                    accum_cnt_kv += 1
+            else:
+                if not PACK_GQA:
+                    o_base = o_ptr + o_offset + hid * o_head_stride
+                q_buf, q_phase_idx = _buf_phase_tle(tile_count, NUM_BUFFERS_Q)
+                q_idx = q_buf + cid * NUM_BUFFERS_Q
+                if n_block_min < n_block_max:
+                    # A causal KV tile is mask-free only when its exclusive end
+                    # is no greater than the earliest query row's causal bound.
+                    # Using n_block_max alone is wrong for unaligned k_len-q_len
+                    # offsets because two trailing tiles can both be partial.
+                    causal_col_exclusive = (
+                        packed_row_start // pack_factor + k_len - q_len + 1
                     )
-                    qk = tl.dot(q_regs, k_regs, out_dtype=tl.float32)
-                else:
-                    qk = tle.gpu.wgmma(
-                        q_tile,
-                        k_tile,
-                        out_dtype=tl.float32,
-                        trans_b=True,
+                    causal_full_block_max = tl.maximum(
+                        n_block_min, causal_col_exclusive // ACTIVE_WGMMA_N
                     )
-                if NUM_MMA_GROUPS == 2:
-                    if cid == 0:
-                        tle.gpu.barrier_arrive(ping_to_c1)
+                    rowmax = tl.full([BM_SPLIT], float("-inf"), dtype=tl.float32)
+                    rowsum = tl.zeros([BM_SPLIT], dtype=tl.float32)
+                    acc = tl.zeros([BM_SPLIT, HEAD_DIM_PADDED], dtype=tl.float32)
+
+                    if USE_TMA_QO:
+                        tle.gpu.barrier_wait(q_fulls[q_idx], phaseIdx=q_phase_idx)
+                        q_tile = q_smem.slot(q_idx)
+                    elif NUM_MMA_GROUPS == 1 and Q_PIPE_ASYNC:
+                        q_tile = q_reader.wait(tile_count).slot.q
                     else:
-                        tle.gpu.barrier_arrive(ping_to_c0)
+                        tle.gpu.barrier_wait(q_fulls_manual[q_idx], phaseIdx=q_phase_idx)
+                        q_tile = q_smem.slot(q_idx)
 
-                if not USE_WARP_MMA:
-                    qk = tle.gpu.wgmma_wait(0, qk)
-                    k_reader.release(accum_cnt_kv)
+                    if not USE_WARP_MMA:
+                        k_tile = k_reader.wait(accum_cnt_kv).slot.kv
 
-                n_block = n_block_min
-                col_idx = n_block * ACTIVE_WGMMA_N + tl.arange(0, BLOCK_N)
-                qk = _apply_softcap_v3(qk, softcap, is_softcap)
-                qk = _apply_alibi_v3(
-                    qk,
-                    col_idx,
-                    row_idx_q,
-                    q_len,
-                    k_len,
-                    IS_CAUSAL=is_causal,
-                    IS_ALIBI=is_alibi,
-                    alibi_slope=alibi_slope,
-                )
-                if is_causal and not is_local:
-                    if n_block < causal_full_block_max:
-                        alpha, p, rowmax, rowsum = _softmax_online_deferred(
-                            qk,
-                            rowmax,
-                            rowsum,
-                            softmax_scale_log2e=scale_softmax_log2,
-                            IS_BORDER=False,
+                    if NUM_MMA_GROUPS == 2 and cid1_active:
+                        if cid == 0:
+                            tle.gpu.barrier_wait(ping_to_c0)
+                        else:
+                            tle.gpu.barrier_wait(ping_to_c1)
+                    if USE_WARP_MMA:
+                        q_regs = tl.load(tle.gpu.local_ptr(q_tile))
+                        k_regs = _load_paged_k_for_warp_mma(
+                            k_ptr,
+                            k_row_stride,
+                            k_head_stride,
+                            kv_head,
+                            page_table_ptr_b,
+                            n_block_min * ACTIVE_WGMMA_N,
+                            k_len,
+                            d,
+                            block_size,
+                            page_stride_rows,
+                            ACTIVE_WGMMA_N,
+                            HEAD_DIM_PADDED,
                         )
+                        qk = tl.dot(q_regs, k_regs, out_dtype=tl.float32)
+                    else:
+                        qk = tle.gpu.wgmma(
+                            q_tile,
+                            k_tile,
+                            out_dtype=tl.float32,
+                            trans_b=True,
+                        )
+                    if NUM_MMA_GROUPS == 2 and cid1_active:
+                        if cid == 0:
+                            tle.gpu.barrier_arrive(ping_to_c1)
+                        else:
+                            tle.gpu.barrier_arrive(ping_to_c0)
+
+                    if not USE_WARP_MMA:
+                        qk = tle.gpu.wgmma_wait(0, qk)
+                        k_reader.release(accum_cnt_kv)
+
+                    n_block = n_block_min
+                    col_idx = n_block * ACTIVE_WGMMA_N + tl.arange(0, BLOCK_N)
+                    qk = _apply_softcap_v3(qk, softcap, is_softcap)
+                    qk = _apply_alibi_v3(
+                        qk,
+                        col_idx,
+                        row_idx_q,
+                        q_len,
+                        k_len,
+                        IS_CAUSAL=is_causal,
+                        IS_ALIBI=is_alibi,
+                        alibi_slope=alibi_slope,
+                    )
+                    if is_causal and not is_local:
+                        if n_block < causal_full_block_max:
+                            alpha, p, rowmax, rowsum = _softmax_online_deferred(
+                                qk,
+                                rowmax,
+                                rowsum,
+                                softmax_scale_log2e=scale_softmax_log2,
+                                IS_BORDER=False,
+                            )
+                        else:
+                            qk = _apply_mask_v3(
+                                qk,
+                                col_idx,
+                                row_idx_q,
+                                q_len,
+                                k_len,
+                                window_size_left,
+                                window_size_right,
+                                IS_EVEN_MN=False,
+                                IS_CAUSAL=True,
+                                IS_LOCAL=False,
+                            )
+                            alpha, p, rowmax, rowsum = _softmax_online_deferred(
+                                qk,
+                                rowmax,
+                                rowsum,
+                                softmax_scale_log2e=scale_softmax_log2,
+                                IS_BORDER=True,
+                            )
                     else:
                         qk = _apply_mask_v3(
                             qk,
@@ -1265,8 +1290,8 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                             window_size_left,
                             window_size_right,
                             IS_EVEN_MN=False,
-                            IS_CAUSAL=True,
-                            IS_LOCAL=False,
+                            IS_CAUSAL=is_causal,
+                            IS_LOCAL=is_local,
                         )
                         alpha, p, rowmax, rowsum = _softmax_online_deferred(
                             qk,
@@ -1275,182 +1300,170 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                             softmax_scale_log2e=scale_softmax_log2,
                             IS_BORDER=True,
                         )
-                else:
-                    qk = _apply_mask_v3(
-                        qk,
-                        col_idx,
-                        row_idx_q,
-                        q_len,
-                        k_len,
-                        window_size_left,
-                        window_size_right,
-                        IS_EVEN_MN=False,
-                        IS_CAUSAL=is_causal,
-                        IS_LOCAL=is_local,
-                    )
-                    alpha, p, rowmax, rowsum = _softmax_online_deferred(
-                        qk,
-                        rowmax,
-                        rowsum,
-                        softmax_scale_log2e=scale_softmax_log2,
-                        IS_BORDER=True,
-                    )
-                if EARLY_CAST_P:
-                    p = p.to(INPUT_DTYPE)
-                accum_cnt_kv += 1
+                    if EARLY_CAST_P:
+                        p = p.to(INPUT_DTYPE)
+                    accum_cnt_kv += 1
 
-                # Static unrolling retains separate full and border loops in
-                # the generated kernel while sharing their QK/PV pipeline.
-                for phase in tl.static_range(2 if is_causal and not is_local else 1):
-                    if is_causal and not is_local:
-                        boundary = tl.minimum(n_block_max, causal_full_block_max)
-                        if phase == 0:
+                    # Static unrolling retains separate full and border loops in
+                    # the generated kernel while sharing their QK/PV pipeline.
+                    for phase in tl.static_range(2 if is_causal and not is_local else 1):
+                        if is_causal and not is_local:
+                            boundary = tl.minimum(n_block_max, causal_full_block_max)
+                            if phase == 0:
+                                loop_start = n_block_min + 1
+                                loop_end = boundary
+                            else:
+                                loop_start = tl.maximum(n_block_min + 1, boundary)
+                                loop_end = n_block_max
+                        else:
                             loop_start = n_block_min + 1
-                            loop_end = boundary
-                        else:
-                            loop_start = tl.maximum(n_block_min + 1, boundary)
                             loop_end = n_block_max
-                    else:
-                        loop_start = n_block_min + 1
-                        loop_end = n_block_max
-                    for n_block in tl.range(loop_start, loop_end):
-                        if not USE_WARP_MMA:
-                            k_tile = k_reader.wait(accum_cnt_kv).slot.kv
+                        for n_block in tl.range(loop_start, loop_end):
+                            if not USE_WARP_MMA:
+                                k_tile = k_reader.wait(accum_cnt_kv).slot.kv
 
-                        if NUM_MMA_GROUPS == 2:
-                            if cid == 0:
-                                tle.gpu.barrier_wait(ping_to_c0)
+                            if NUM_MMA_GROUPS == 2 and cid1_active:
+                                if cid == 0:
+                                    tle.gpu.barrier_wait(ping_to_c0)
+                                else:
+                                    tle.gpu.barrier_wait(ping_to_c1)
+                            if USE_WARP_MMA:
+                                q_regs = tl.load(tle.gpu.local_ptr(q_tile))
+                                k_regs = _load_paged_k_for_warp_mma(
+                                    k_ptr,
+                                    k_row_stride,
+                                    k_head_stride,
+                                    kv_head,
+                                    page_table_ptr_b,
+                                    n_block * ACTIVE_WGMMA_N,
+                                    k_len,
+                                    d,
+                                    block_size,
+                                    page_stride_rows,
+                                    ACTIVE_WGMMA_N,
+                                    HEAD_DIM_PADDED,
+                                )
+                                qk = tl.dot(q_regs, k_regs, out_dtype=tl.float32)
                             else:
-                                tle.gpu.barrier_wait(ping_to_c1)
-                        if USE_WARP_MMA:
-                            q_regs = tl.load(tle.gpu.local_ptr(q_tile))
-                            k_regs = _load_paged_k_for_warp_mma(
-                                k_ptr,
-                                k_row_stride,
-                                k_head_stride,
-                                kv_head,
-                                page_table_ptr_b,
-                                n_block * ACTIVE_WGMMA_N,
-                                k_len,
-                                d,
-                                block_size,
-                                page_stride_rows,
-                                ACTIVE_WGMMA_N,
-                                HEAD_DIM_PADDED,
-                            )
-                            qk = tl.dot(q_regs, k_regs, out_dtype=tl.float32)
-                        else:
-                            qk = tle.gpu.wgmma(
-                                q_tile,
-                                k_tile,
-                                out_dtype=tl.float32,
-                                trans_b=True,
-                            )
-                        if NUM_MMA_GROUPS == 2:
-                            if cid == 0:
-                                tle.gpu.barrier_arrive(ping_to_c1)
+                                qk = tle.gpu.wgmma(
+                                    q_tile,
+                                    k_tile,
+                                    out_dtype=tl.float32,
+                                    trans_b=True,
+                                )
+                            if NUM_MMA_GROUPS == 2 and cid1_active:
+                                if cid == 0:
+                                    tle.gpu.barrier_arrive(ping_to_c1)
+                                else:
+                                    tle.gpu.barrier_arrive(ping_to_c0)
+
+                            v_tile = v_reader.wait(accum_cnt_kv - 1).slot.kv
+                            if RESCALE_O_BEFORE_PV:
+                                acc = acc * alpha[:, None]
+                            if USE_WARP_MMA:
+                                v_regs = tl.load(tle.gpu.local_ptr(v_tile))
+                                acc = tl.dot(
+                                    p.to(INPUT_DTYPE),
+                                    v_regs,
+                                    acc,
+                                    out_dtype=tl.float32,
+                                )
                             else:
-                                tle.gpu.barrier_arrive(ping_to_c0)
+                                acc = tle.gpu.wgmma(
+                                    p.to(INPUT_DTYPE),
+                                    v_tile,
+                                    acc,
+                                )
+                                qk = tle.gpu.wgmma_wait(1, qk)
+                                k_reader.release(accum_cnt_kv)
 
-                        v_tile = v_reader.wait(accum_cnt_kv - 1).slot.kv
-                        if RESCALE_O_BEFORE_PV:
-                            acc = acc * alpha[:, None]
-                        if USE_WARP_MMA:
-                            v_regs = tl.load(tle.gpu.local_ptr(v_tile))
-                            acc = tl.dot(
-                                p.to(INPUT_DTYPE),
-                                v_regs,
-                                acc,
-                                out_dtype=tl.float32,
-                            )
-                        else:
-                            acc = tle.gpu.wgmma(
-                                p.to(INPUT_DTYPE),
-                                v_tile,
-                                acc,
-                            )
-                            qk = tle.gpu.wgmma_wait(1, qk)
-                            k_reader.release(accum_cnt_kv)
-
-                        col_idx = n_block * ACTIVE_WGMMA_N + tl.arange(0, BLOCK_N)
-                        qk = _apply_softcap_v3(qk, softcap, is_softcap)
-                        qk = _apply_alibi_v3(
-                            qk,
-                            col_idx,
-                            row_idx_q,
-                            q_len,
-                            k_len,
-                            IS_CAUSAL=is_causal,
-                            IS_ALIBI=is_alibi,
-                            alibi_slope=alibi_slope,
-                        )
-                        # The full causal phase has no elementwise mask. The border
-                        # phase also covers noncausal tails and local windows.
-                        if not is_causal or is_local or phase == 1:
-                            qk = _apply_mask_v3(
+                            col_idx = n_block * ACTIVE_WGMMA_N + tl.arange(0, BLOCK_N)
+                            qk = _apply_softcap_v3(qk, softcap, is_softcap)
+                            qk = _apply_alibi_v3(
                                 qk,
                                 col_idx,
                                 row_idx_q,
                                 q_len,
                                 k_len,
-                                window_size_left,
-                                window_size_right,
-                                IS_EVEN_MN=False,
                                 IS_CAUSAL=is_causal,
-                                IS_LOCAL=is_local,
+                                IS_ALIBI=is_alibi,
+                                alibi_slope=alibi_slope,
                             )
-                        alpha, p, rowmax, rowsum = _softmax_online_deferred(
-                            qk,
-                            rowmax,
-                            rowsum,
-                            softmax_scale_log2e=scale_softmax_log2,
-                            IS_BORDER=not is_causal or is_local or phase == 1,
+                            # The full causal phase has no elementwise mask. The border
+                            # phase also covers noncausal tails and local windows.
+                            if not is_causal or is_local or phase == 1:
+                                qk = _apply_mask_v3(
+                                    qk,
+                                    col_idx,
+                                    row_idx_q,
+                                    q_len,
+                                    k_len,
+                                    window_size_left,
+                                    window_size_right,
+                                    IS_EVEN_MN=False,
+                                    IS_CAUSAL=is_causal,
+                                    IS_LOCAL=is_local,
+                                )
+                            alpha, p, rowmax, rowsum = _softmax_online_deferred(
+                                qk,
+                                rowmax,
+                                rowsum,
+                                softmax_scale_log2e=scale_softmax_log2,
+                                IS_BORDER=not is_causal or is_local or phase == 1,
+                            )
+                            if EARLY_CAST_P:
+                                p = p.to(INPUT_DTYPE)
+
+                            if not USE_WARP_MMA:
+                                acc = tle.gpu.wgmma_wait(0, acc)
+                            v_reader.release(accum_cnt_kv - 1)
+                            if not RESCALE_O_BEFORE_PV:
+                                acc = acc * alpha[:, None]
+                            accum_cnt_kv += 1
+
+                    v_tile = v_reader.wait(accum_cnt_kv - 1).slot.kv
+                    if RESCALE_O_BEFORE_PV:
+                        acc = acc * alpha[:, None]
+                    if USE_WARP_MMA:
+                        v_regs = tl.load(tle.gpu.local_ptr(v_tile))
+                        acc = tl.dot(
+                            p.to(INPUT_DTYPE),
+                            v_regs,
+                            acc,
+                            out_dtype=tl.float32,
                         )
-                        if EARLY_CAST_P:
-                            p = p.to(INPUT_DTYPE)
-
-                        if not USE_WARP_MMA:
-                            acc = tle.gpu.wgmma_wait(0, acc)
-                        v_reader.release(accum_cnt_kv - 1)
-                        if not RESCALE_O_BEFORE_PV:
-                            acc = acc * alpha[:, None]
-                        accum_cnt_kv += 1
-
-                v_tile = v_reader.wait(accum_cnt_kv - 1).slot.kv
-                if RESCALE_O_BEFORE_PV:
-                    acc = acc * alpha[:, None]
-                if USE_WARP_MMA:
-                    v_regs = tl.load(tle.gpu.local_ptr(v_tile))
-                    acc = tl.dot(
-                        p.to(INPUT_DTYPE),
-                        v_regs,
-                        acc,
-                        out_dtype=tl.float32,
-                    )
-                else:
-                    acc = tle.gpu.wgmma(
-                        p.to(INPUT_DTYPE),
-                        v_tile,
-                        acc,
-                    )
-                    acc = tle.gpu.wgmma_wait(1, acc)
-                # Dense output and the register-store fallback no longer need
-                # Q once WGMMA has retired.  Packed TMA output reuses this Q
-                # slot as its epilogue staging buffer, so keep ownership until
-                # that store has completed below.
-                if not (PACK_GQA and USE_TMA_QO and REUSE_Q_SMEM_O):
-                    if USE_TMA_QO or NUM_MMA_GROUPS == 2 or not Q_PIPE_ASYNC:
-                        tle.gpu.barrier_arrive(q_empties[q_idx], phaseIdx=q_phase_idx)
                     else:
-                        q_reader.release(tile_count)
+                        acc = tle.gpu.wgmma(
+                            p.to(INPUT_DTYPE),
+                            v_tile,
+                            acc,
+                        )
+                        acc = tle.gpu.wgmma_wait(1, acc)
+                    # Dense output and the register-store fallback no longer need
+                    # Q once WGMMA has retired.  Packed TMA output reuses this Q
+                    # slot as its epilogue staging buffer, so keep ownership until
+                    # that store has completed below.
+                    if not (PACK_GQA and USE_TMA_QO and REUSE_Q_SMEM_O):
+                        if USE_TMA_QO or NUM_MMA_GROUPS == 2 or not Q_PIPE_ASYNC:
+                            tle.gpu.barrier_arrive(q_empties[q_idx], phaseIdx=q_phase_idx)
+                        else:
+                            q_reader.release(tile_count)
 
-                if not USE_WARP_MMA:
-                    acc = tle.gpu.wgmma_wait(0, acc)
-                v_reader.release(accum_cnt_kv - 1)
+                    if not USE_WARP_MMA:
+                        acc = tle.gpu.wgmma_wait(0, acc)
+                    v_reader.release(accum_cnt_kv - 1)
 
-                if is_s_aux:
-                    if SPLIT_KV:
-                        if split_id == 0:
+                    if is_s_aux:
+                        if SPLIT_KV:
+                            if split_id == 0:
+                                sink = tl.load(s_aux_ptr + query_head)
+                                rowmax, rowsum = _merge_attention_sink(
+                                    rowmax,
+                                    rowsum,
+                                    sink,
+                                    softmax_scale_log2e=scale_softmax_log2,
+                                )
+                        else:
                             sink = tl.load(s_aux_ptr + query_head)
                             rowmax, rowsum = _merge_attention_sink(
                                 rowmax,
@@ -1458,113 +1471,156 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                                 sink,
                                 softmax_scale_log2e=scale_softmax_log2,
                             )
-                    else:
-                        sink = tl.load(s_aux_ptr + query_head)
-                        rowmax, rowsum = _merge_attention_sink(
-                            rowmax,
-                            rowsum,
-                            sink,
-                            softmax_scale_log2e=scale_softmax_log2,
+                    invalid = (rowsum == 0) | (rowsum != rowsum)
+                    inv_sum = tl.where(invalid, 1.0, 1.0 / rowsum)
+                    acc = acc * inv_sum[:, None]
+                    if SPLIT_KV or STORE_LSE:
+                        lse = tl.where(
+                            invalid,
+                            float("-inf"),
+                            rowmax * scale_softmax + tl.log(rowsum),
                         )
-                invalid = (rowsum == 0) | (rowsum != rowsum)
-                inv_sum = tl.where(invalid, 1.0, 1.0 / rowsum)
-                acc = acc * inv_sum[:, None]
-                if SPLIT_KV or STORE_LSE:
-                    lse = tl.where(
-                        invalid,
-                        float("-inf"),
-                        rowmax * scale_softmax + tl.log(rowsum),
-                    )
-                tile_count += 1
-            else:
-                acc = tl.zeros([BM_SPLIT, HEAD_DIM_PADDED], dtype=tl.float32)
-                if SPLIT_KV or STORE_LSE:
-                    lse = tl.full(
-                        [BM_SPLIT],
-                        float("-inf"),
-                        dtype=tl.float32,
-                    )
-                    if is_s_aux:
-                        # Without packed GQA query_head is a scalar; broadcast
-                        # the sink so both branches yield a [BM_SPLIT] LSE.
-                        if SPLIT_KV:
-                            if split_id == 0:
+                    tile_count += 1
+                else:
+                    acc = tl.zeros([BM_SPLIT, HEAD_DIM_PADDED], dtype=tl.float32)
+                    if SPLIT_KV or STORE_LSE:
+                        lse = tl.full(
+                            [BM_SPLIT],
+                            float("-inf"),
+                            dtype=tl.float32,
+                        )
+                        if is_s_aux:
+                            # Without packed GQA query_head is a scalar; broadcast
+                            # the sink so both branches yield a [BM_SPLIT] LSE.
+                            if SPLIT_KV:
+                                if split_id == 0:
+                                    sink = tl.load(s_aux_ptr + query_head)
+                                    lse = tl.full([BM_SPLIT], 0.0, tl.float32) + sink
+                            else:
                                 sink = tl.load(s_aux_ptr + query_head)
                                 lse = tl.full([BM_SPLIT], 0.0, tl.float32) + sink
-                        else:
-                            sink = tl.load(s_aux_ptr + query_head)
-                            lse = tl.full([BM_SPLIT], 0.0, tl.float32) + sink
 
-            if SPLIT_KV:
-                partial_split_stride = h * total_q * d
-                partial_head_stride = total_q * d
-                partial_base = partial_out_ptr + split_id * partial_split_stride
-                _store_packed_gqa_tile_from_regs(
-                    partial_base,
-                    lse_offset * d,
-                    d,
-                    partial_head_stride,
-                    hid,
-                    acc,
-                    packed_row_start,
-                    q_len,
-                    d,
-                    pack_factor,
-                    BM_SPLIT,
-                    HEAD_DIM_PADDED,
-                )
-                partial_lse_base = split_id * h * total_q + query_head * total_q
-                tl.store(
-                    partial_lse_ptr + partial_lse_base + lse_offset + row_idx_q,
-                    lse,
-                    mask=packed_row < effective_q_len,
-                )
-
-            final_q_len = 0 if SPLIT_KV else q_len
-
-            if PACK_GQA:
-                packed_row_offset = packed_row_start
-                full_o_tile = packed_row_offset + BM_SPLIT <= effective_q_len
-                has_kv_tile = n_block_min < n_block_max
                 if SPLIT_KV:
-                    pass
-                elif USE_TMA_QO and REUSE_Q_SMEM_O:
-                    if full_o_tile and has_kv_tile:
-                        # TensorDescriptor.store(register_tensor) asks Triton
-                        # for a separate BM_SPLIT x D shared staging tile.
-                        # Reuse the Q slot after its final WGMMA instead,
-                        # matching the CUDA FA3 epilogue and saving 32 KiB for
-                        # BM_SPLIT=64, D=128.
-                        packed_o = acc.to(o_ptr.dtype.element_ty)
-                        tl.store(tle.gpu.local_ptr(q_smem.slot(q_idx)), packed_o)
-                        # local_store is executed cooperatively by all four
-                        # warps, while TMA store is issued by one elected
-                        # thread. Synchronize before that thread reads SMEM.
-                        tle.gpu.barrier_wait(o_store_ready[cid])
-                        packed_o_smem = q_smem.slot(q_idx).reshape(
-                            [BM_SPLIT // pack_factor, pack_factor, HEAD_DIM_PADDED]
+                    if SELECTIVE_STAGE_MODE == 2:
+                        short_q_off = tl.load(short_q_offsets_ptr + bid).to(tl.int32)
+                        write_partial = short_q_off >= 0
+                        partial_row_off = short_q_off
+                        p_total_q = partial_total_q
+                    else:
+                        write_partial = True
+                        partial_row_off = lse_offset
+                        p_total_q = total_q
+                    if write_partial:
+                        partial_split_stride = h * p_total_q * d
+                        partial_head_stride = p_total_q * d
+                        partial_base = partial_out_ptr + split_id * partial_split_stride
+                        _store_packed_gqa_tile_from_regs(
+                            partial_base,
+                            partial_row_off * d,
+                            d,
+                            partial_head_stride,
+                            hid,
+                            acc,
+                            packed_row_start,
+                            q_len,
+                            d,
+                            pack_factor,
+                            BM_SPLIT,
+                            HEAD_DIM_PADDED,
                         )
-                        tle.gpu.copy(
-                            packed_o_smem,
-                            o_desc,
-                            [
-                                BM_SPLIT // pack_factor,
+                        partial_lse_base = (
+                            split_id * h * p_total_q + query_head * p_total_q
+                        )
+                        tl.store(
+                            partial_lse_ptr
+                            + partial_lse_base
+                            + partial_row_off
+                            + row_idx_q,
+                            lse,
+                            mask=packed_row < effective_q_len,
+                        )
+                else:
+                    write_partial = False
+
+                write_direct_out = (not SPLIT_KV) or (
+                    SELECTIVE_STAGE_MODE == 2 and (not write_partial)
+                )
+                final_q_len = q_len if write_direct_out else 0
+
+                if PACK_GQA:
+                    packed_row_offset = packed_row_start
+                    full_o_tile = packed_row_offset + BM_SPLIT <= effective_q_len
+                    has_kv_tile = n_block_min < n_block_max
+                    if not write_direct_out:
+                        pass
+                    elif (not SPLIT_KV) and USE_TMA_QO and REUSE_Q_SMEM_O:
+                        if full_o_tile and has_kv_tile:
+                            # TensorDescriptor.store(register_tensor) asks Triton
+                            # for a separate BM_SPLIT x D shared staging tile.
+                            # Reuse the Q slot after its final WGMMA instead,
+                            # matching the CUDA FA3 epilogue and saving 32 KiB for
+                            # BM_SPLIT=64, D=128.
+                            packed_o = acc.to(o_ptr.dtype.element_ty)
+                            tl.store(tle.gpu.local_ptr(q_smem.slot(q_idx)), packed_o)
+                            # local_store is executed cooperatively by all four
+                            # warps, while TMA store is issued by one elected
+                            # thread. Synchronize before that thread reads SMEM.
+                            tle.gpu.barrier_wait(o_store_ready[cid])
+                            packed_o_smem = q_smem.slot(q_idx).reshape(
+                                [BM_SPLIT // pack_factor, pack_factor, HEAD_DIM_PADDED]
+                            )
+                            tle.gpu.copy(
+                                packed_o_smem,
+                                o_desc,
+                                [
+                                    BM_SPLIT // pack_factor,
+                                    pack_factor,
+                                    HEAD_DIM_PADDED,
+                                ],
+                                [
+                                    lse_offset + packed_row_offset // pack_factor,
+                                    hid * pack_factor,
+                                    0,
+                                ],
+                            )
+                            # TMA completion is tracked by the elected issuing
+                            # thread. Reconverge before publishing Q as reusable.
+                            tle.gpu.barrier_wait(o_store_ready[cid])
+                        else:
+                            # Keep TensorDescriptor.store out of this compile-time
+                            # specialization; otherwise its implicit 32-KiB SMEM
+                            # tile defeats Q-buffer reuse even when never executed.
+                            _store_packed_gqa_tile_from_regs(
+                                o_ptr,
+                                o_offset,
+                                o_row_stride,
+                                o_head_stride,
+                                hid,
+                                acc.to(o_ptr.dtype.element_ty),
+                                packed_row_offset,
+                                final_q_len,
+                                d,
                                 pack_factor,
+                                BM_SPLIT,
                                 HEAD_DIM_PADDED,
-                            ],
+                            )
+                    elif (not SPLIT_KV) and USE_TMA_QO and full_o_tile:
+                        o_desc.store(
                             [
                                 lse_offset + packed_row_offset // pack_factor,
                                 hid * pack_factor,
                                 0,
                             ],
+                            tl.reshape(
+                                acc.to(o_ptr.dtype.element_ty),
+                                [
+                                    BM_SPLIT // pack_factor,
+                                    pack_factor,
+                                    HEAD_DIM_PADDED,
+                                ],
+                            ),
                         )
-                        # TMA completion is tracked by the elected issuing
-                        # thread. Reconverge before publishing Q as reusable.
-                        tle.gpu.barrier_wait(o_store_ready[cid])
                     else:
-                        # Keep TensorDescriptor.store out of this compile-time
-                        # specialization; otherwise its implicit 32-KiB SMEM
-                        # tile defeats Q-buffer reuse even when never executed.
                         _store_packed_gqa_tile_from_regs(
                             o_ptr,
                             o_offset,
@@ -1579,80 +1635,49 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                             BM_SPLIT,
                             HEAD_DIM_PADDED,
                         )
-                elif USE_TMA_QO and full_o_tile:
+                elif (
+                    USE_TMA_QO
+                    and HEAD_DIM_PADDED < 256
+                    and packed_row_start + BM_SPLIT <= q_len
+                ):
+                    # TensorDescriptor.store(register_tensor) materializes an
+                    # implicit BM_SPLIT x D shared staging tile.  At padded D256
+                    # that adds 32 KiB per consumer and can exceed Hopper's CTA
+                    # shared-memory limit.  Wide unpacked output uses the existing
+                    # register-to-global fallback below while retaining TMA Q.
+                    # TMA bounds cover all sequences, so a partial sequence tile
+                    # must also use masked stores to avoid overwriting the next.
                     o_desc.store(
                         [
-                            lse_offset + packed_row_offset // pack_factor,
-                            hid * pack_factor,
+                            lse_offset + m_block * BLOCK_M + cid * BM_SPLIT,
+                            hid,
                             0,
                         ],
                         tl.reshape(
                             acc.to(o_ptr.dtype.element_ty),
-                            [
-                                BM_SPLIT // pack_factor,
-                                pack_factor,
-                                HEAD_DIM_PADDED,
-                            ],
+                            [BM_SPLIT, 1, HEAD_DIM_PADDED],
                         ),
                     )
                 else:
-                    _store_packed_gqa_tile_from_regs(
-                        o_ptr,
-                        o_offset,
-                        o_row_stride,
-                        o_head_stride,
-                        hid,
-                        acc.to(o_ptr.dtype.element_ty),
-                        packed_row_offset,
-                        final_q_len,
-                        d,
-                        pack_factor,
-                        BM_SPLIT,
-                        HEAD_DIM_PADDED,
+                    # Store the unpacked register tile for valid Q rows and columns.
+                    store_rows = m_block * BLOCK_M + cid * BM_SPLIT + tl.arange(0, BM_SPLIT)
+                    store_cols = tl.arange(0, HEAD_DIM_PADDED)
+                    store_ptrs = (
+                        o_base + store_rows[:, None] * o_row_stride + store_cols[None, :]
                     )
-            elif (
-                USE_TMA_QO
-                and HEAD_DIM_PADDED < 256
-                and packed_row_start + BM_SPLIT <= q_len
-            ):
-                # TensorDescriptor.store(register_tensor) materializes an
-                # implicit BM_SPLIT x D shared staging tile.  At padded D256
-                # that adds 32 KiB per consumer and can exceed Hopper's CTA
-                # shared-memory limit.  Wide unpacked output uses the existing
-                # register-to-global fallback below while retaining TMA Q.
-                # TMA bounds cover all sequences, so a partial sequence tile
-                # must also use masked stores to avoid overwriting the next.
-                o_desc.store(
-                    [
-                        lse_offset + m_block * BLOCK_M + cid * BM_SPLIT,
-                        hid,
-                        0,
-                    ],
-                    tl.reshape(
+                    store_mask = (store_rows[:, None] < q_len) & (store_cols[None, :] < d)
+                    tl.store(
+                        store_ptrs,
                         acc.to(o_ptr.dtype.element_ty),
-                        [BM_SPLIT, 1, HEAD_DIM_PADDED],
-                    ),
-                )
-            else:
-                # Store the unpacked register tile for valid Q rows and columns.
-                store_rows = m_block * BLOCK_M + cid * BM_SPLIT + tl.arange(0, BM_SPLIT)
-                store_cols = tl.arange(0, HEAD_DIM_PADDED)
-                store_ptrs = (
-                    o_base + store_rows[:, None] * o_row_stride + store_cols[None, :]
-                )
-                store_mask = (store_rows[:, None] < q_len) & (store_cols[None, :] < d)
-                tl.store(
-                    store_ptrs,
-                    acc.to(o_ptr.dtype.element_ty),
-                    mask=store_mask,
-                )
-            if STORE_LSE and not SPLIT_KV:
-                lse_ptr = (
-                    softmax_lse_ptr + query_head * total_q + lse_offset + row_idx_q
-                )
-                tl.store(lse_ptr, lse, mask=packed_row < effective_q_len)
-            if PACK_GQA and USE_TMA_QO and REUSE_Q_SMEM_O and has_kv_tile:
-                tle.gpu.barrier_arrive(q_empties[q_idx], phaseIdx=q_phase_idx)
+                        mask=store_mask,
+                    )
+                if STORE_LSE and write_direct_out:
+                    lse_ptr = (
+                        softmax_lse_ptr + query_head * total_q + lse_offset + row_idx_q
+                    )
+                    tl.store(lse_ptr, lse, mask=packed_row < effective_q_len)
+                if PACK_GQA and USE_TMA_QO and REUSE_Q_SMEM_O and has_kv_tile:
+                    tle.gpu.barrier_arrive(q_empties[q_idx], phaseIdx=q_phase_idx)
 
         if DYNAMIC_SCHEDULER:
             tle.gpu.barrier_wait(scheduler_full)
@@ -1679,6 +1704,9 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                 pack_factor,
                 HEADS_IN_L2,
                 EXPLICIT_SPLIT_K_CHUNK,
+                STAGE_FILTER=SELECTIVE_STAGE_MODE,
+                stage_offsets_ptr=stage_offsets_ptr,
+                short_q_offsets_ptr=short_q_offsets_ptr,
             )
         elif RAGGED_SCHEDULER:
             m_block, bid, hid, work_valid = _ragged_persistent_tile_coords(
@@ -1689,6 +1717,8 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
                 BLOCK_M,
                 pack_factor,
                 HEADS_IN_L2,
+                STAGE_FILTER=SELECTIVE_STAGE_MODE,
+                stage_offsets_ptr=stage_offsets_ptr,
             )
         else:
             m_block, bid, hid = _persistent_tile_coords(
@@ -1725,6 +1755,7 @@ def _flash_varlen_fwd_v3_tle_persistent_consumer(
         "seqlen_q",
         "seqlen_k",
         "total_q",
+        "partial_total_q",
     ]
 )
 def flash_varlen_fwd_v3_tle_kernel(
@@ -1781,6 +1812,9 @@ def flash_varlen_fwd_v3_tle_kernel(
     scheduler_counter_ptr,
     partial_out_ptr,
     partial_lse_ptr,
+    stage_offsets_ptr,
+    short_q_offsets_ptr,
+    partial_total_q,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -1811,6 +1845,7 @@ def flash_varlen_fwd_v3_tle_kernel(
     STAGGER_KV: tl.constexpr = False,
     RESCALE_O_BEFORE_PV: tl.constexpr = False,
     EARLY_CAST_P: tl.constexpr = False,
+    SELECTIVE_STAGE_MODE: tl.constexpr = 0,
 ):
     BM_SPLIT: tl.constexpr = BLOCK_M // NUM_MMA_GROUPS
     HEAD_DIM_PADDED: tl.constexpr = BLOCK_K
@@ -1955,8 +1990,8 @@ def flash_varlen_fwd_v3_tle_kernel(
         scheduler_empty = q_empties[0]
         scheduler_full = q_empties[0]
 
-    # ``warp_specialize`` lowers partition arguments to explicit IR captures
-    # and cannot capture Python ``None``.  These pointers are only read behind
+    # warp_specialize lowers partition arguments to explicit IR captures
+    # and cannot capture Python None.  These pointers are only read behind
     # their matching constexpr flags, so use a valid, never-dereferenced
     # fallback for disabled optional inputs.
     if is_seqused_k:
@@ -2037,6 +2072,9 @@ def flash_varlen_fwd_v3_tle_kernel(
                         host_v_desc if USE_HOST_KV_DESC else q_smem,
                         STAGED_KV,
                         HOST_Q,
+                        stage_offsets_ptr,
+                        short_q_offsets_ptr,
+                        SELECTIVE_STAGE_MODE,
                         q_smem,
                         q_writer0,
                         k_pipe.writer(),
@@ -2057,7 +2095,9 @@ def flash_varlen_fwd_v3_tle_kernel(
                         USE_TMA_QO,
                         Q_PIPE_ASYNC_EFFECTIVE,
                         PAGED_KV_NON_TMA_EFFECTIVE if is_paged else False,
-                        STAGGER_KV if is_paged else False,
+                        STAGGER_KV
+                        if (is_paged and PAGED_KV_NON_TMA_EFFECTIVE)
+                        else False,
                         PACK_GQA,
                         RAGGED_SCHEDULER,
                         HEADS_IN_L2,
@@ -2077,6 +2117,9 @@ def flash_varlen_fwd_v3_tle_kernel(
                         softmax_lse_ptr,
                         partial_out_ptr,
                         partial_lse_ptr,
+                        stage_offsets_ptr,
+                        short_q_offsets_ptr,
+                        partial_total_q,
                         o_row_stride,
                         o_head_stride,
                         cu_seqlens_q_ptr,
@@ -2142,6 +2185,7 @@ def flash_varlen_fwd_v3_tle_kernel(
                         MAX_SPLITS,
                         EXPLICIT_SPLIT_K_CHUNK,
                         STORE_LSE,
+                        SELECTIVE_STAGE_MODE,
                     ),
                 ),
                 (
@@ -2154,6 +2198,9 @@ def flash_varlen_fwd_v3_tle_kernel(
                         softmax_lse_ptr,
                         partial_out_ptr,
                         partial_lse_ptr,
+                        stage_offsets_ptr,
+                        short_q_offsets_ptr,
+                        partial_total_q,
                         o_row_stride,
                         o_head_stride,
                         cu_seqlens_q_ptr,
@@ -2219,6 +2266,7 @@ def flash_varlen_fwd_v3_tle_kernel(
                         MAX_SPLITS,
                         EXPLICIT_SPLIT_K_CHUNK,
                         STORE_LSE,
+                        SELECTIVE_STAGE_MODE,
                     ),
                 ),
             ],
@@ -2269,6 +2317,9 @@ def flash_varlen_fwd_v3_tle_kernel(
                         host_v_desc if USE_HOST_KV_DESC else q_smem,
                         STAGED_KV,
                         HOST_Q,
+                        stage_offsets_ptr,
+                        short_q_offsets_ptr,
+                        SELECTIVE_STAGE_MODE,
                         q_smem,
                         q_writer0,
                         k_pipe.writer(),
@@ -2289,7 +2340,9 @@ def flash_varlen_fwd_v3_tle_kernel(
                         USE_TMA_QO,
                         Q_PIPE_ASYNC_EFFECTIVE,
                         PAGED_KV_NON_TMA_EFFECTIVE if is_paged else False,
-                        STAGGER_KV if is_paged else False,
+                        STAGGER_KV
+                        if (is_paged and PAGED_KV_NON_TMA_EFFECTIVE)
+                        else False,
                         PACK_GQA,
                         RAGGED_SCHEDULER,
                         HEADS_IN_L2,
@@ -2309,6 +2362,9 @@ def flash_varlen_fwd_v3_tle_kernel(
                         softmax_lse_ptr,
                         partial_out_ptr,
                         partial_lse_ptr,
+                        stage_offsets_ptr,
+                        short_q_offsets_ptr,
+                        partial_total_q,
                         o_row_stride,
                         o_head_stride,
                         cu_seqlens_q_ptr,
@@ -2374,6 +2430,7 @@ def flash_varlen_fwd_v3_tle_kernel(
                         MAX_SPLITS,
                         EXPLICIT_SPLIT_K_CHUNK,
                         STORE_LSE,
+                        SELECTIVE_STAGE_MODE,
                     ),
                 ),
             ],
@@ -2401,6 +2458,7 @@ def _select_deterministic_persistent_config(
     max_splits: int = 1,
     split_kv: bool = False,
     is_fp16: bool = True,
+    selective_stage_mode: int = 0,
 ):
     if head_size == 128:
         if staged_kv or not is_paged:
@@ -2436,18 +2494,18 @@ def _select_deterministic_persistent_config(
             stagger_kv=paged_kv_non_tma,
         )
     if head_size == 256:
+        if selective_stage_mode == 2:
+            return make_persistent_config(
+                block_n=64,
+                num_buffers_kv=2,
+                num_buffers_q=1,
+                block_m=64,
+                num_mma_groups=1,
+                use_tma_qo=True,
+                stagger_kv=paged_kv_non_tma,
+                early_cast_p=True,
+            )
         if staged_kv:
-            if num_heads_k == 1 and batch_size > 1 and max_seqlen_k >= 32768:
-                return make_persistent_config(
-                    block_n=64,
-                    num_buffers_kv=2,
-                    num_buffers_q=1,
-                    block_m=64,
-                    num_mma_groups=1,
-                    use_tma_qo=True,
-                    stagger_kv=False,
-                    early_cast_p=False,
-                )
             return make_persistent_config(
                 block_n=64,
                 num_buffers_kv=2,
@@ -2455,15 +2513,14 @@ def _select_deterministic_persistent_config(
                 block_m=128,
                 num_mma_groups=2,
                 use_tma_qo=True,
-                stagger_kv=True,
+                stagger_kv=False,
                 early_cast_p=(num_heads_k == 1 and is_fp16),
             )
         if (
             split_kv
             and is_paged
-            and paged_kv_non_tma
             and pack_gqa
-            and (batch_size == 1 or max_splits == 6)
+            and (batch_size == 1 or 5 <= max_splits <= 12)
         ):
             return make_persistent_config(
                 block_n=64,
@@ -2472,10 +2529,10 @@ def _select_deterministic_persistent_config(
                 block_m=64,
                 num_mma_groups=1,
                 use_tma_qo=True,
-                stagger_kv=True,
+                stagger_kv=paged_kv_non_tma,
                 early_cast_p=True,
             )
-        if split_kv and is_paged and paged_kv_non_tma and pack_gqa:
+        if split_kv and is_paged and pack_gqa:
             return make_persistent_config(
                 block_n=64,
                 num_buffers_kv=2,
@@ -2483,7 +2540,7 @@ def _select_deterministic_persistent_config(
                 block_m=128,
                 num_mma_groups=2,
                 use_tma_qo=True,
-                stagger_kv=True,
+                stagger_kv=paged_kv_non_tma,
                 early_cast_p=True,
             )
         if is_paged and paged_kv_non_tma and not pack_gqa:
@@ -2499,13 +2556,13 @@ def _select_deterministic_persistent_config(
             )
         if (
             is_paged
-            and paged_kv_non_tma
             and batch_size <= 16
             and num_heads_k <= 2
             and max_seqlen_k <= 2048
+            and total_q <= 2048
         ):
             # BM=64 doubles CTA concurrency on small-batch short D=256 prefill
-            # (e.g. B=1/16, HK=1..2), while larger batches keep BM=128/TMA QO.
+            # (e.g. B=1, HK=1..2, totQ<=2048), while larger batches keep BM=128/G=2.
             return make_persistent_config(
                 block_n=64,
                 num_buffers_kv=2,
@@ -2513,28 +2570,8 @@ def _select_deterministic_persistent_config(
                 block_m=64,
                 num_mma_groups=1,
                 use_tma_qo=pack_gqa,
-                stagger_kv=True,
+                stagger_kv=paged_kv_non_tma,
                 early_cast_p=(batch_size == 1),
-            )
-        if (
-            is_paged
-            and paged_kv_non_tma
-            and not split_kv
-            and num_heads_k == 1
-            and batch_size > 1
-            and max_seqlen_k >= 32768
-        ):
-            # Single-KV-head multi-sequence long-KV batches (e.g. mixed short+long
-            # sequences at TP4) double CTA concurrency across 132 SMs with BM=64.
-            return make_persistent_config(
-                block_n=64,
-                num_buffers_kv=2,
-                num_buffers_q=1,
-                block_m=64,
-                num_mma_groups=1,
-                use_tma_qo=True,
-                stagger_kv=True,
-                early_cast_p=False,
             )
         return make_persistent_config(
             block_n=64,
@@ -2543,11 +2580,8 @@ def _select_deterministic_persistent_config(
             block_m=128,
             num_mma_groups=2,
             use_tma_qo=True,
-            stagger_kv=(
-                is_paged
-                and paged_kv_non_tma
-                and not (num_heads_k >= 2 and batch_size > 1)
-            ),
+            stagger_kv=(is_paged and paged_kv_non_tma),
+            early_cast_p=(num_heads_k == 1),
         )
     return None
 
@@ -2583,6 +2617,7 @@ _PERSISTENT_CONSTEXPR_NAMES = (
     "STAGGER_KV",
     "RESCALE_O_BEFORE_PV",
     "EARLY_CAST_P",
+    "SELECTIVE_STAGE_MODE",
 )
 
 
@@ -2604,6 +2639,10 @@ def _run_persistent_fast(
     scheduler_counter,
     partial_out,
     partial_lse,
+    stage_offsets,
+    short_q_offsets,
+    partial_total_q: int,
+    selective_stage_mode: int,
     paged_kv_non_tma: bool,
     pack_gqa: bool,
     ragged_scheduler: bool,
@@ -2657,6 +2696,7 @@ def _run_persistent_fast(
         stagger_kv,
         rescale_o_before_pv,
         early_cast_p,
+        selective_stage_mode,
     )
     pos_args = (
         *fwd_args,
@@ -2669,6 +2709,9 @@ def _run_persistent_fast(
         scheduler_counter,
         partial_out,
         partial_lse,
+        stage_offsets,
+        short_q_offsets,
+        partial_total_q,
     )
     has_hook = False
     enter_hook = triton.knobs.runtime.launch_enter_hook
@@ -2728,6 +2771,8 @@ def _run_persistent_fast(
         | (((scheduler_counter.data_ptr() & 15) == 0) << 11)
         | (((partial_out.data_ptr() & 15) == 0) << 12)
         | (((partial_lse.data_ptr() & 15) == 0) << 13)
+        | (((stage_offsets.data_ptr() & 15) == 0) << 14)
+        | (((short_q_offsets.data_ptr() & 15) == 0) << 15)
     )
     # Constexpr ABI fields inside fwd_args: is_seqused_k[15], h[20], hk[21],
     # h_hk_ratio[22], d[25], is_softcap[26], softcap[27], scale_softmax[28],
@@ -2869,6 +2914,11 @@ def launch_persistent(
     scheduler_counter=None,
     stream_id=None,
     capturing=None,
+    stage_offsets=None,
+    short_q_offsets=None,
+    partial_total_q=None,
+    selective_stage_mode=0,
+    stage_cap=0,
 ):
     """Launch the long family using its private persistent grid."""
     gqa_ratio = num_heads // num_heads_k
@@ -2884,7 +2934,12 @@ def launch_persistent(
     if (
         (
             not split_kv
-            or (head_size == 256 and pack_gqa and paged_kv_non_tma and batch_size <= 8)
+            or (
+                head_size == 256
+                and pack_gqa
+                and paged_kv_non_tma
+                and batch_size <= 16
+            )
         )
         and not is_local
         and not is_alibi
@@ -2892,7 +2947,7 @@ def launch_persistent(
         and not is_s_aux
         and head_size in (128, 256)
         and (not is_paged or block_size in (16, 32))
-        and (batch_size <= 16 or total_q <= 16384)
+        and (batch_size <= 16 or total_q <= 16384 or selective_stage_mode > 0)
     ):
         cand_cfg = _select_deterministic_persistent_config(
             head_size=head_size,
@@ -2907,6 +2962,7 @@ def launch_persistent(
             max_splits=max_splits,
             split_kv=split_kv,
             is_fp16=(output.dtype == torch.float16),
+            selective_stage_mode=selective_stage_mode,
         )
         if cand_cfg is not None:
             smem_budget = (
@@ -2987,7 +3043,18 @@ def launch_persistent(
         )
     else:
         q_desc = output
-    if staged_kv:
+    if staged_kv and selective_stage_mode == 1:
+        k, v = fwd_args[1:3]
+        shape = [stage_cap, num_heads_k * head_size]
+        strides = [num_heads_k * head_size, 1]
+        host_kv_block_n = 64 if head_size == 256 else 128
+        k_desc = TensorDescriptor(
+            k, shape, strides, [host_kv_block_n, padded_head_dim(head_size)]
+        )
+        v_desc = TensorDescriptor(
+            v, shape, strides, [host_kv_block_n, padded_head_dim(head_size)]
+        )
+    elif staged_kv:
         k, v = fwd_args[1:3]
         shape = [batch_size, max_seqlen_k, num_heads_k * head_size]
         strides = [max_seqlen_k * num_heads_k * head_size, num_heads_k * head_size, 1]
@@ -3041,6 +3108,9 @@ def launch_persistent(
     if not split_kv:
         partial_out = output
         partial_lse = output
+    stage_offsets_arg = fwd_args[14] if stage_offsets is None else stage_offsets
+    short_q_offsets_arg = fwd_args[14] if short_q_offsets is None else short_q_offsets
+    eff_partial_total_q = total_q if partial_total_q is None else partial_total_q
     if det_cfg is not None:
         det_bm = det_cfg.kwargs["BLOCK_M"]
         if ragged_scheduler:
@@ -3063,6 +3133,10 @@ def launch_persistent(
             scheduler_counter=scheduler_counter,
             partial_out=partial_out,
             partial_lse=partial_lse,
+            stage_offsets=stage_offsets_arg,
+            short_q_offsets=short_q_offsets_arg,
+            partial_total_q=eff_partial_total_q,
+            selective_stage_mode=selective_stage_mode,
             paged_kv_non_tma=paged_kv_non_tma,
             pack_gqa=pack_gqa,
             ragged_scheduler=ragged_scheduler,
@@ -3098,6 +3172,9 @@ def launch_persistent(
         scheduler_counter,
         partial_out,
         partial_lse,
+        stage_offsets_arg,
+        short_q_offsets_arg,
+        eff_partial_total_q,
         PAGED_KV_NON_TMA=paged_kv_non_tma,
         PACK_GQA=pack_gqa,
         RAGGED_SCHEDULER=ragged_scheduler,
@@ -3112,4 +3189,5 @@ def launch_persistent(
         EXACT_PAGED_KV_TILES=exact_paged_kv_tiles,
         AUTOTUNE_POLICY_VERSION=PERSISTENT_AUTOTUNE_POLICY_VERSION,
         PAGED_GATHER_MODE=paged_gather_mode,
+        SELECTIVE_STAGE_MODE=selective_stage_mode,
     )
