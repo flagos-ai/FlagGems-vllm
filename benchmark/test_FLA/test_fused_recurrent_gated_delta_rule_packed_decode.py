@@ -53,22 +53,13 @@ class PackedDecodeBenchmark(base.Benchmark):
         if "latency_base" not in self.to_bench_metrics:
             self._native_import_reason = self.native_reason
             return
-        try:
-            from vllm.model_executor.layers.fla.ops.fused_recurrent import (
-                fused_recurrent_gated_delta_rule_packed_decode as native,
-            )
-        except ImportError as exc:
-            self.native_reason = f"Native import unavailable: {exc}"
-        else:
-            if not callable(native):
-                self.native_reason = "Native entry is not callable"
-            elif native is getattr(flaggems_vllm.ops, OP) or native is getattr(
-                flaggems_vllm, OP
-            ):
-                self.native_reason = "Native entry resolves to the Gems candidate"
-            else:
-                self.native_op = native
-                self.native_reason = None
+        self.native_op = workload.native()
+        self.native_reason = workload.NATIVE_UNAVAILABLE_REASON
+        if self.native_op is getattr(
+            flaggems_vllm.ops, OP
+        ) or self.native_op is getattr(flaggems_vllm, OP):
+            self.native_op = None
+            self.native_reason = "Native entry resolves to the Gems candidate"
         self._native_import_reason = self.native_reason
 
     def run(self):
@@ -82,6 +73,9 @@ class PackedDecodeBenchmark(base.Benchmark):
     def get_input_iter(self, dtype):
         # One framework result block per dtype, containing both public entries.
         # Separate blocks with the same dtype overwrite each other downstream.
+        reason = self._native_import_reason
+        if self.native_op is not None:
+            reason = workload.unsupported_reason(None, dtype, self.device)
         misses = []
         for entry in ("generic", "top"):
             self.entry = entry
@@ -92,7 +86,7 @@ class PackedDecodeBenchmark(base.Benchmark):
                 self._shape = shape
                 self._dtype = dtype
                 self._latencies = None
-                self.native_reason = self._native_import_reason
+                self.native_reason = reason
                 self._native_result = dict(
                     accuracy="NOT_RUN", performance="N/A", reason=self.native_reason
                 )
@@ -154,12 +148,13 @@ class PackedDecodeBenchmark(base.Benchmark):
 
         expected = self.reference(data, True)
         functions = {"gems": self.gems_op}
-        if self.native_op is not None:
+        if self.native_op is not None and self.native_reason is None:
             functions["native"] = self.native_op
         for name, fn in list(functions.items()):
             restore()
             try:
-                fn(**data, use_qk_l2norm_in_kernel=True)
+                out, state = fn(**data, use_qk_l2norm_in_kernel=True)
+                assert out is data["out"] and state is data["initial_state"]
                 self.assert_result(data, expected, self._dtype)
             except Exception as exc:
                 if name == "gems":
@@ -207,7 +202,8 @@ class PackedDecodeBenchmark(base.Benchmark):
         for name, fn in functions.items():
             restore()
             try:
-                fn(**data, use_qk_l2norm_in_kernel=True)
+                out, state = fn(**data, use_qk_l2norm_in_kernel=True)
+                assert out is data["out"] and state is data["initial_state"]
                 self.assert_result(data, expected, self._dtype)
             except Exception as exc:
                 if name == "gems":

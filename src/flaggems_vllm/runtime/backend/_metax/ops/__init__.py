@@ -44,6 +44,9 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_key_concat_kv_cache_insert,
+)
 from flaggems_vllm.runtime.backend._metax.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
@@ -106,6 +109,9 @@ else:
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.runtime.backend._metax.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._metax.ops.hc_silu import hc_silu
+from flaggems_vllm.runtime.backend._metax.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
 
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
@@ -117,6 +123,7 @@ __all__ = [
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kimi_k3_mla_key_concat_kv_cache_insert",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
@@ -153,6 +160,7 @@ __all__ = [
     "scaled_int8_quant",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "top_k_top_p",
     "w8a8_block_int8_bmm",
