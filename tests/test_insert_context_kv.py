@@ -28,6 +28,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.utils.device_info import get_device_capability
 
 HEAD_DIM = 512
 NOPE_DIM = 448
@@ -39,6 +40,17 @@ LEAVES = {
     "fp8": "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
     "v4": "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
 }
+
+
+def _require_full_fp8_support(cache_format):
+    if cache_format != "fp8" or flaggems_vllm.vendor_name != "nvidia":
+        return
+    major, minor = get_device_capability()
+    if (major, minor) < (8, 9):
+        pytest.skip(
+            "The NVIDIA full-cache FP8 fused operator requires SM89+ for "
+            f"fp8e4nv conversion; this device is SM{major}{minor}"
+        )
 
 
 def _cache_view(backing, case):
@@ -243,6 +255,7 @@ def _run_and_check(actual, expected):
 def test_insert_context_kv_full_backing(
     cache_format, tokens, block_size, heads, mode, layout
 ):
+    _require_full_fp8_support(cache_format)
     case = _make_case(cache_format, tokens, block_size, heads, mode, layout)
     expected = _reference(case)
     actual = _to_device(case, flaggems_vllm.device)
@@ -265,6 +278,7 @@ def test_insert_context_kv_full_backing(
 @pytest.mark.parametrize("block_size", (64, 256))
 @pytest.mark.insert_context_kv
 def test_insert_context_kv_model_layout(cache_format, block_size):
+    _require_full_fp8_support(cache_format)
     # vLLM 6a80b746 sparse_swa.py uses alignment 576 for V4, 512 otherwise.
     # The V4 logical view excludes the allocator's per-page alignment padding.
     case = _make_case(
