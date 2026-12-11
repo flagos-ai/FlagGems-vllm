@@ -434,7 +434,7 @@ class HygonFP8MegaMoEWorkspace:
         self._quant_group = quant_group
         self._block_m = block_m
         self._ring_slots = ring_slots
-        expected_ctas = 192 if self._quant_group == 128 else 256
+        expected_ctas = 256
         if ncta is None:
             ncta = expected_ctas
 
@@ -953,10 +953,10 @@ class HygonFP8MegaMoEWorkspace:
             main = _p1020_fp8_megamoe.warmup(
                 *args_main,
                 grid=main_grid,
-                num_warps=8 if self._block_m <= 16 else 4,
+                num_warps=4,
                 num_stages=1,
                 launch_cooperative_grid=False,
-                kpack=2 if self._quant_group == 384 else 1,
+                kpack=2,
                 **main_constants,
             )
             if hasattr(prep, "result"):
@@ -1839,7 +1839,7 @@ def _role_w1_panel(
     up = tl.full((M, N), 0.0, tl.float32)
     SLAB: tl.constexpr = 128
     tile = a1 + slot * M * H
-    if M >= 32:
+    if M >= 16:
         gate, up = _gate_up_dot(panel, tile, row_offsets, M, H, 128, 0)
     else:
         for k in tl.range(H // K, loop_unroll_factor=2):
@@ -1960,7 +1960,7 @@ def _p1020_fp8_megamoe(
     SHARE_PROJECTION: tl.constexpr = GROUP == 384
     PIECES: tl.constexpr = PARTS if SHARE_PROJECTION else 1
     JOBS: tl.constexpr = GROUPS * PIECES
-    EARLY_W2: tl.constexpr = 64 if GROUP == 384 else 0
+    EARLY_W2: tl.constexpr = 64
     FULL: tl.constexpr = (1 << GROUPS) - 1
     COMPACT: tl.constexpr = GROUP == 128 and RANK_SLOTS <= 256
     tl.static_assert(GROUP % 128 == 0 and I % GROUP == 0 and GROUPS < 32)
