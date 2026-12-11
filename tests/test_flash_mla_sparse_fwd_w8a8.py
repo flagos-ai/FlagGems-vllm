@@ -570,6 +570,70 @@ def test_mthreads_v32_nan_in_unselected_sentinel(rows, cache_component):
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not MTHREADS_FP8_MLA, reason="Requires MThreads sparse FP8 MLA")
+@pytest.mark.parametrize(
+    "rows, topk, rope_dim",
+    [
+        pytest.param(4, 640, 0, id="m1-short"),
+        pytest.param(129, 128, 0, id="m1-large"),
+        pytest.param(64, 2048, 64, id="v32-mixed"),
+        pytest.param(576, 2048, 64, id="v32-large"),
+    ],
+)
+def test_mthreads_cache_tokens(rows, topk, rope_dim):
+    # Partial last page (not a multiple of 16 or 64) with poisoned tail tokens.
+    cache_tokens = 4077
+    packed, _ = make_mthreads_sparse_inputs(
+        rows, 64, topk, cache_tokens, torch.bfloat16, rope_dim, seed=17
+    )
+    indices = packed[-1]
+    indices[0].fill_(-1)
+    indices[1, 0, ::4] = cache_tokens + 3
+    indices[2, 0, ::5] = cache_tokens
+    # Poison padded tail entries beyond cache_tokens to verify strict bounds masking.
+    packed[5].view(-1)[cache_tokens:] = float("nan")
+    if rope_dim:
+        packed[3].view(-1, rope_dim)[cache_tokens:] = float("nan")
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        *packed, cache_tokens=cache_tokens
+    )
+    assert torch.isfinite(output).all()
+    clean_indices = torch.where((indices >= 0) & (indices < cache_tokens), indices, -1)
+    clean_ks = packed[5].clone()
+    clean_ks.view(-1)[cache_tokens:] = 0.0
+    clean_kr = packed[3].clone()
+    if rope_dim:
+        clean_kr.view(-1, rope_dim)[cache_tokens:] = 0.0
+    sample = slice(0, min(rows, 4))
+    ref_inputs = [
+        packed[0][sample],
+        packed[1][sample],
+        packed[2],
+        clean_kr,
+        packed[4][sample],
+        clean_ks,
+        clean_indices[sample],
+    ]
+    expected = mthreads_sparse_reference(ref_inputs)
+    assert_mthreads_sparse_accuracy((output[sample], lse[sample]), expected)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not MTHREADS_FP8_MLA, reason="Requires MThreads sparse FP8 MLA")
+def test_mthreads_cache_tokens_edge_cases():
+    packed, _ = make_mthreads_sparse_inputs(
+        4, 64, 128, 128, torch.bfloat16, 64, seed=29
+    )
+    max_tokens = packed[2].shape[0] * 64
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed, cache_tokens=0)
+    assert torch.all(output == 0)
+    assert torch.all(torch.isposinf(lse))
+    for bad in (True, -1, max_tokens + 1, 1.5):
+        with pytest.raises(ValueError, match="cache_tokens"):
+            flaggems_vllm.flash_mla_sparse_fwd_w8a8(*packed, cache_tokens=bad)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(
     not HAS_CUDA_FP8_MLA, reason="FP8 MLA requires NVIDIA Hopper and TLE"
 )
