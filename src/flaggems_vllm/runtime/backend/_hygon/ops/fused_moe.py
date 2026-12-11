@@ -22,7 +22,10 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
+from flaggems_vllm.ops.moe_align_block_size import (
+    moe_align_block_size_no_tle,
+    moe_align_block_size_tle_small_grouped,
+)
 from flaggems_vllm.utils import pointwise_dynamic
 
 
@@ -272,6 +275,52 @@ def _apply_qwen_int8_tuning(
     return tuned
 
 
+def _apply_small_m_tuning(
+    config: dict[str, Any],
+    w1_shape: tuple[int, ...],
+    w2_shape: tuple[int, ...],
+    top_k: int,
+    dtype: str | None,
+    M: int,
+    gemm_stage: str,
+) -> dict[str, Any]:
+    """Use the measured Mixtral/DeepSeek small-M tiling heuristic."""
+    if dtype not in ("bf16", "fp16") or M > 64:
+        return config
+    if len(w1_shape) != 3 or len(w2_shape) != 3:
+        return config
+    E1, N1, K1 = w1_shape
+    E2, H, intermediate = w2_shape
+    is_mixtral = (
+        E1 == 8
+        and E2 == 8
+        and H == 4096
+        and K1 == 4096
+        and intermediate == 14336
+        and top_k == 2
+        and N1 == 2 * intermediate
+    )
+    is_deepseek = (
+        E1 == 256
+        and E2 == 256
+        and H == 7168
+        and K1 == 7168
+        and intermediate == 2048
+        and top_k == 8
+        and N1 == 2 * intermediate
+    )
+    if not (is_mixtral or is_deepseek):
+        return config
+
+    tuned = dict(config)
+    if gemm_stage == "gemm1":
+        tuned.update(BLOCK_SIZE_N=64, BLOCK_SIZE_K=128)
+    else:
+        tuned.update(BLOCK_SIZE_N=64, BLOCK_SIZE_K=64)
+    tuned.pop("PAIR_GATE_UP_DOT", None)
+    return tuned
+
+
 @functools.lru_cache(maxsize=1)
 def try_get_optimal_moe_config(
     w1_shape: tuple[int, ...],
@@ -318,6 +367,15 @@ def try_get_optimal_moe_config(
         top_k,
         dtype,
         M,
+    )
+    config = _apply_small_m_tuning(
+        config,
+        w1_shape,
+        w2_shape,
+        top_k,
+        dtype,
+        M,
+        gemm_stage,
     )
     if return_is_embedded:
         return config, False
@@ -2359,15 +2417,28 @@ def _fused_experts_impl(
         )
 
         if not naive_block_assignment:
-            sorted_token_ids, expert_ids, num_tokens_post_padded = (
-                moe_align_block_size_no_tle(
+            tle_small = None
+            if (
+                expert_map is None
+                and moe_align_block_size_tle_small_grouped is not None
+            ):
+                tle_small = moe_align_block_size_tle_small_grouped(
                     curr_topk_ids,
                     base_config["BLOCK_SIZE_M"],
                     global_num_experts,
-                    expert_map,
-                    # ignore_invalid_experts=True,
                 )
-            )
+            if tle_small is not None:
+                sorted_token_ids, expert_ids, num_tokens_post_padded = tle_small
+            else:
+                sorted_token_ids, expert_ids, num_tokens_post_padded = (
+                    moe_align_block_size_no_tle(
+                        curr_topk_ids,
+                        base_config["BLOCK_SIZE_M"],
+                        global_num_experts,
+                        expert_map,
+                        # ignore_invalid_experts=True,
+                    )
+                )
         else:
             max_num_tokens_padded = topk_ids.numel() * base_config["BLOCK_SIZE_M"]
             expert_ids = curr_topk_ids.view(-1)
