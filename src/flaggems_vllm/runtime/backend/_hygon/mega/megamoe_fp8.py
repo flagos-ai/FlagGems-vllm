@@ -153,6 +153,61 @@ def _require_tensor(tensor, name, shape, dtype, device):
         raise ValueError(f"{name} must be contiguous {dtype} {shape} on {device}")
 
 
+class HygonFP8MegaMoELocalScratchPool:
+    """Decoupled local scratch pool shared across mutually-exclusive execution phases.
+
+    Each named region is sized to the maximum byte requirement across the phases
+    sharing the pool and allocated once at a fixed device address before Graph
+    capture, so captured HIP Graphs retain valid pointers for their lifetime.
+    Only non-IPC local scratch belongs here; IPC slabs and epoch/sync state remain
+    per-workspace.
+    """
+
+    def __init__(self, max_tokens, *, device):
+        self.device = torch.device(device)
+        self.max_tokens = int(max_tokens)
+        route_slots = self.max_tokens * _TOP_K
+        route_capacity = _WORLD * route_slots
+        block_m = 16 if self.max_tokens <= 32 else 64
+        max_blocks = route_capacity // block_m + _LOCAL_EXPERTS
+        padded_rows = max_blocks * block_m
+        decode_padded = (32 * _TOP_K * _WORLD // 16 + _LOCAL_EXPERTS) * 16
+        # Ring rows: max(128 * 64 = 8192 for prefill, 256 * 16 = 4096 for decode)
+        ring_rows = max(128 * 64, 256 * 16)
+        specs = {
+            "output": max(self.max_tokens, 32) * _HIDDEN * 2,
+            "routes": _LOCAL_EXPERTS * route_capacity * 4,
+            "ring_a1": ring_rows * _HIDDEN,
+            "ring_a1_scale": ring_rows * 4,
+            # Ring-indexed in TILE_GATHER Persistent mode (36 MiB instead of 243 MiB for cap=1024).
+            "activation": max(ring_rows * _INTERMEDIATE * 2, decode_padded * _INTERMEDIATE * 4),
+            "a2": max(padded_rows, decode_padded) * _INTERMEDIATE,
+            "a2_scale": max(padded_rows * (_INTERMEDIATE // 384), decode_padded * (_INTERMEDIATE // 128)) * 4,
+            "activation_peaks": max(padded_rows, decode_padded) * (_INTERMEDIATE // 128) * 4,
+            "w1_piece_peaks": ring_rows * (_INTERMEDIATE // 128) * 4,
+        }
+        offsets = {}
+        total = 0
+        for name, nbytes in specs.items():
+            total = triton.cdiv(total, 256) * 256
+            offsets[name] = (total, nbytes)
+            total += nbytes
+        self._raw = torch.zeros(total, dtype=torch.uint8, device=self.device)
+        self._offsets = offsets
+        self.total_bytes = total
+
+    def view(self, name, shape, dtype, device):
+        if torch.device(device) != self.device:
+            raise ValueError("Shared scratch pool device mismatch")
+        offset, capacity = self._offsets[name]
+        needed = prod(shape) * dtype.itemsize
+        if needed > capacity:
+            raise ValueError(
+                f"Shared scratch region {name!r} needs {needed} bytes, pool has {capacity}"
+            )
+        return self._raw[offset : offset + needed].view(dtype).view(shape)
+
+
 @dataclass(frozen=True)
 class HygonFP8MegaMoEWeights:
     """Prepared expert weights. Construct through the workspace's prepare_weights."""
@@ -171,7 +226,7 @@ class HygonFP8MegaMoEWorkspace:
     _prepared_weights_class = HygonFP8MegaMoEWeights
     _prepared_w1_k = 64
 
-    def __init__(self, tokens, *, group=None, device=None):
+    def __init__(self, tokens, *, group=None, device=None, _allocate_a1=True, _shared_local_pool=None):
         if (
             not isinstance(tokens, int)
             or isinstance(tokens, bool)
@@ -206,7 +261,7 @@ class HygonFP8MegaMoEWorkspace:
         if long_m not in (32, 64, 128):
             raise ValueError("Unsupported long-prefill M tile")
         if tokens > 64:
-            self._block_m = long_m
+            self._block_m = 64 if not _allocate_a1 else long_m
         self._quant_group = 128 if tokens * _WORLD * _TOP_K < 13 * _EXPERTS else 384
         self._w1_warps = 4
         self._w1_k = 64
@@ -246,18 +301,34 @@ class HygonFP8MegaMoEWorkspace:
             raise ValueError("Invalid BF16 IPC return width")
         self._epoch = torch.zeros(1, dtype=i32, device=device)
         self.sync_status = torch.zeros_like(self._epoch)
-        self._output = empty((tokens, _HIDDEN), bf16)
+        self._output = (
+            _shared_local_pool.view("output", (tokens, _HIDDEN), bf16, device)
+            if _shared_local_pool is not None
+            else empty((tokens, _HIDDEN), bf16)
+        )
         self._counts = empty((_LOCAL_EXPERTS,), i32)
         self._ends = empty((_LOCAL_EXPERTS,), i32)
         self._w2_ends = empty((_LOCAL_EXPERTS,), i32)
-        self._routes = empty((_LOCAL_EXPERTS, route_capacity), i32)
-        self._a1 = empty((padded_rows, _HIDDEN), fp8)
-        self._a1_scale = empty((padded_rows,), f32)
+        def alloc_local(name, shape, dtype):
+            if _shared_local_pool is not None:
+                return _shared_local_pool.view(name, shape, dtype, device)
+            return empty(shape, dtype)
+
+        self._routes = alloc_local("routes", (_LOCAL_EXPERTS, route_capacity), i32)
+        if _allocate_a1:
+            self._a1 = empty((padded_rows, _HIDDEN), fp8)
+            self._a1_scale = empty((padded_rows,), f32)
+        else:
+            self._a1 = None
+            self._a1_scale = None
         activation_dtype = f32 if self._quant_group == 128 else bf16
-        self._activation = empty((padded_rows, _INTERMEDIATE), activation_dtype)
-        self._a2 = empty((padded_rows, _INTERMEDIATE), fp8)
-        self._a2_scale = empty((padded_rows, _INTERMEDIATE // self._quant_group), f32)
-        self._activation_peaks = empty((padded_rows, _INTERMEDIATE // 128), f32)
+        if _allocate_a1:
+            self._activation = alloc_local("activation", (padded_rows, _INTERMEDIATE), activation_dtype)
+        else:
+            self._activation = None
+        self._a2 = alloc_local("a2", (padded_rows, _INTERMEDIATE), fp8)
+        self._a2_scale = alloc_local("a2_scale", (padded_rows, _INTERMEDIATE // self._quant_group), f32)
+        self._activation_peaks = alloc_local("activation_peaks", (padded_rows, _INTERMEDIATE // 128), f32)
         self._programs = min(_PROGRAMS, max_blocks * (_HIDDEN // 128))
 
         definitions = (
@@ -332,7 +403,7 @@ class HygonFP8MegaMoEWorkspace:
             # Preserve the MM16 fragment order. A small gap between panels
             # changes their relative alignment for concurrently scheduled W1 reads.
             panel_bytes = 2 * n * hidden
-            pitch = panel_bytes + 4096
+            pitch = panel_bytes if self._graph_mode else panel_bytes + 4096
             storage = torch.empty(
                 (e, layout.shape[1], pitch), dtype=torch.uint8, device=w1.device
             )
@@ -342,6 +413,11 @@ class HygonFP8MegaMoEWorkspace:
         else:
             packed_w1 = pack_w1_panels(w1, self._prepared_w1_k, 1)
         if getattr(self, "_tile_gather", False):
+            if self._graph_mode and self._persistent_m == 16:
+                compact_w2 = pack_w2_panels(w2, 128, 128, 1)
+                return self._prepared_weights_class(
+                    (packed_w1, w1_scale, compact_w2, w2_scale)
+                )
             # The physical K x N fragment order is the one consumed by
             # _load_mm16_weights. This is a byte permutation during preparation.
             e, h, i = w2.shape
@@ -356,12 +432,113 @@ class HygonFP8MegaMoEWorkspace:
         else:
             packed_w2 = pack_w2_panels(w2, 128, 128, 1)
         if getattr(self, "_tile_gather", False):
+            if self._graph_mode:
+                return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
             # Both views own W2 bytes; W1 and both scale tensors are shared.
             compact_w2 = pack_w2_panels(w2, 128, 128, 1)
             return self._prepared_weights_class(
                 (packed_w1, w1_scale, packed_w2, w2_scale),
                 (packed_w1, w1_scale, compact_w2, w2_scale),
             )
+        return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
+
+    def prepare_weights_in_place(self, w1, w1_scale, w2, w2_scale, *, scratch=None):
+        """Permute FP8 weights in-place one expert at a time using bounded temporary storage.
+
+        Peak temporary allocation is a single expert of W1 (~22.5 MiB) reused across
+        all 48 local experts and all layers, avoiding the ~1.58 GiB full-layer spike.
+        Requires graph_mode=True (zero panel pitch) so packed W1/W2 fit exactly inside
+        the original checkpoint storage.
+        """
+        if self._slab is None or torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "prepare_weights_in_place requires an open workspace outside capture"
+            )
+        if not getattr(self, "_graph_mode", False):
+            raise ValueError("prepare_weights_in_place requires graph_mode=True")
+        fp8 = torch.float8_e4m3fn
+        _require_tensor(
+            w1, "w1", (_LOCAL_EXPERTS, 2 * _INTERMEDIATE, _HIDDEN), fp8, self.device
+        )
+        _require_tensor(
+            w2, "w2", (_LOCAL_EXPERTS, _HIDDEN, _INTERMEDIATE), fp8, self.device
+        )
+        _require_tensor(
+            w1_scale,
+            "w1_scale",
+            (_LOCAL_EXPERTS, 2 * _INTERMEDIATE),
+            torch.float32,
+            self.device,
+        )
+        _require_tensor(
+            w2_scale, "w2_scale", (_LOCAL_EXPERTS, _HIDDEN), torch.float32, self.device
+        )
+        e, output_channels, hidden = w1.shape
+        k, n = self._prepared_w1_k, 128
+        assert k == n == 128
+        w1_expert_bytes = output_channels * hidden
+        w2_expert_bytes = w2.shape[1] * w2.shape[2]
+        need_bytes = max(w1_expert_bytes, w2_expert_bytes)
+        if scratch is None or scratch.numel() < need_bytes or scratch.device != w1.device:
+            scratch = torch.empty(need_bytes, dtype=torch.uint8, device=w1.device)
+
+        w1_u8 = w1.view(torch.uint8)
+        w1_buf = scratch[:w1_expert_bytes]
+        if getattr(self, "_tile_gather", False):
+            w1_shape = (
+                output_channels // (2 * n),
+                hidden // k,
+                2,
+                2,
+                2,
+                4,
+                2,
+                2,
+                16,
+                2,
+                8,
+            )
+            dst_w1_view = w1_buf.view(w1_shape)
+            for ex in range(e):
+                frag = w1_u8[ex].reshape(
+                    2, output_channels // (2 * n), 2, 4, 16, hidden // k, 2, 2, 2, 2, 8
+                )
+                dst_w1_view.copy_(frag.permute(1, 5, 0, 2, 6, 3, 7, 8, 4, 9, 10))
+                w1_u8[ex].view(-1).copy_(w1_buf)
+            packed_w1 = w1.view((e,) + w1_shape)
+        else:
+            w1_shape = (output_channels // (2 * n), hidden // k, 2, n, k)
+            dst_w1_view = w1_buf.view(w1_shape)
+            for ex in range(e):
+                panels = w1_u8[ex].reshape(2, output_channels // (2 * n), n, hidden // k, k)
+                dst_w1_view.copy_(panels.permute(1, 3, 0, 2, 4))
+                w1_u8[ex].view(-1).copy_(w1_buf)
+            packed_w1 = w1.view((e,) + w1_shape)
+
+        w2_u8 = w2.view(torch.uint8)
+        w2_buf = scratch[:w2_expert_bytes]
+        h, inter = w2.shape[1], w2.shape[2]
+        if getattr(self, "_tile_gather", False) and not (
+            self._graph_mode and self._persistent_m == 16
+        ):
+            w2_shape = (h // 128, inter // 128, 2, 2, 4, 2, 2, 16, 2, 8)
+            dst_w2_view = w2_buf.view(w2_shape)
+            for ex in range(e):
+                panels = w2_u8[ex].reshape(
+                    h // 128, 2, 4, 16, inter // 128, 2, 2, 2, 2, 8
+                )
+                dst_w2_view.copy_(panels.permute(0, 4, 1, 5, 2, 6, 7, 3, 8, 9))
+                w2_u8[ex].view(-1).copy_(w2_buf)
+            packed_w2 = w2.view((e,) + w2_shape)
+        else:
+            w2_shape = (h // 128, inter // 128, 128, 128)
+            dst_w2_view = w2_buf.view(w2_shape)
+            for ex in range(e):
+                panels = w2_u8[ex].reshape(h // 128, 128, inter // 128, 128)
+                dst_w2_view.copy_(panels.permute(0, 2, 1, 3))
+                w2_u8[ex].view(-1).copy_(w2_buf)
+            packed_w2 = w2.view((e,) + w2_shape)
+
         return self._prepared_weights_class((packed_w1, w1_scale, packed_w2, w2_scale))
 
     def close(self):
@@ -2796,10 +2973,12 @@ def _p1020_fp8_megamoe(
                         PANEL_PITCH=W1_PANEL_PITCH,
                     )
                     rows = block * M + tl.arange(0, M)
+                    slot_rows = slot * M + tl.arange(0, M)
                     # Check if the other two pieces have already published before spilling z_self to HBM.
                     # Non-last pieces MUST store z_self/p_self BEFORE releasing their bit in w1_piece_mask!
                     # Safe race-free protocol: peek with relaxed load; only if all other bits are ALREADY set
                     # do we claim the final bit via atomic_or(acq_rel) without storing to HBM!
+                    # Ring-indexed by slot: ring_retired[slot] is only released after all GROUPS finish W1.
                     other_mask = ((1 << PIECES) - 1) ^ (1 << piece)
                     seen = tl.atomic_add(
                         w1_piece_mask + block * GROUPS + group,
@@ -2820,12 +2999,12 @@ def _p1020_fp8_megamoe(
                     else:
                         self_cols = self_panel * 128 + tl.arange(0, 128)
                         tl.store(
-                            activation + rows[:, None] * I + self_cols[None, :],
+                            activation + slot_rows[:, None] * I + self_cols[None, :],
                             z_self,
                             valid[:, None],
                         )
                         tl.store(
-                            w1_piece_peaks + rows * (I // 128) + self_panel,
+                            w1_piece_peaks + slot_rows * (I // 128) + self_panel,
                             p_self,
                             valid,
                         )
@@ -2845,7 +3024,7 @@ def _p1020_fp8_megamoe(
                             if sub != piece:
                                 p = tl.load(
                                     w1_piece_peaks
-                                    + rows * (I // 128)
+                                    + slot_rows * (I // 128)
                                     + group * PARTS
                                     + sub,
                                     valid,
@@ -2870,7 +3049,7 @@ def _p1020_fp8_megamoe(
                             if sub != piece:
                                 cols = group * GROUP + sub * 128 + tl.arange(0, 128)
                                 v = tl.load(
-                                    activation + rows[:, None] * I + cols[None, :],
+                                    activation + slot_rows[:, None] * I + cols[None, :],
                                     valid[:, None],
                                     0.0,
                                 )
@@ -3272,6 +3451,16 @@ def _p1020_fp8_megamoe(
         else:
             job += NCTA
     if TILE_GATHER:
+        # Drain any pending inline-ASM global_store_dwordx4 remote partial writes
+        # on every warp BEFORE the CTA barrier and system-scope completion counter.
+        tl.inline_asm_elementwise(
+            "s_waitcnt vmcnt(0)\nv_mov_b32 $0, 0",
+            "=v,~{memory}",
+            [],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
         # Count all actual panel writes (including the eight peers' partials),
         # once per writing CTA. Acquire/release at system scope forms a chain
         # through the counter. For a rank with no work CTA 0 publishes directly.
@@ -3716,18 +3905,38 @@ class HygonFP8MegaMoEPersistentWeights:
 
 
 class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
-    """Opt-in eager workspace for the cooperative FP8 pipeline on gfx938.
+    """Persistent FP8 pipeline on gfx938, with optional HIP Graph recording.
 
     Every rank warms and calls the same token bucket in the same order. Calls
     use one stream per workspace. A failed epoch poisons the result and leaves
     a sticky status. Recreate the workspace collectively before retrying.
+    In graph_mode all calls use an ordinary HIP launch on dedicated devices.
+    Serialize eager execution and graph replays using this workspace. Warm up
+    outside capture and keep the workspace and weights alive until graphs close.
     """
 
     _prepared_weights_class = HygonFP8MegaMoEPersistentWeights
     _prepared_w1_k = 128
 
-    def __init__(self, tokens, *, group=None, device=None, ncta=None):
-        super().__init__(tokens, group=group, device=device)
+    def __init__(
+        self,
+        tokens,
+        *,
+        group=None,
+        device=None,
+        ncta=None,
+        graph_mode=False,
+        local_scratch_pool=None,
+    ):
+        super().__init__(
+            tokens,
+            group=group,
+            device=device,
+            _allocate_a1=False,
+            _shared_local_pool=local_scratch_pool,
+        )
+        self._graph_mode = graph_mode
+        self._local_scratch_pool = local_scratch_pool
         self._persistent_sync = None
         self._route_slab = None
         self._persistent_launchers = {}
@@ -3747,16 +3956,13 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
         # Initialize padded rows before replacing A1 with a bounded input ring.
         error = None
         try:
-            scratch = (
-                self._a1,
-                self._a1_scale,
-                self._activation,
-                self._activation_peaks,
-                self._a2,
-                self._a2_scale,
-            )
-            for tensor in scratch:
-                tensor.zero_()
+            if local_scratch_pool is None:
+                for tensor in (
+                    self._activation_peaks,
+                    self._a2,
+                    self._a2_scale,
+                ):
+                    tensor.zero_()
             max_blocks = self._a2.shape[0] // self._persistent_m
             if (
                 self._tile_gather
@@ -3770,12 +3976,28 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                     self._ring_slots, triton.next_power_of_2(max_blocks)
                 )
             ring_rows = self._ring_slots * self._persistent_m
-            self._a1 = torch.empty(
-                (ring_rows, _HIDDEN), dtype=self._a1.dtype, device=self.device
-            )
-            self._a1_scale = torch.empty(
-                ring_rows, dtype=torch.float32, device=self.device
-            )
+            act_dtype = torch.float32 if self._quant_group == 128 else torch.bfloat16
+            act_rows = ring_rows if self._tile_gather else self._a2.shape[0]
+            if local_scratch_pool is not None:
+                self._a1 = local_scratch_pool.view(
+                    "ring_a1", (ring_rows, _HIDDEN), torch.float8_e4m3fn, self.device
+                )
+                self._a1_scale = local_scratch_pool.view(
+                    "ring_a1_scale", (ring_rows,), torch.float32, self.device
+                )
+                self._activation = local_scratch_pool.view(
+                    "activation", (act_rows, _INTERMEDIATE), act_dtype, self.device
+                )
+            else:
+                self._a1 = torch.empty(
+                    (ring_rows, _HIDDEN), dtype=torch.float8_e4m3fn, device=self.device
+                )
+                self._a1_scale = torch.empty(
+                    ring_rows, dtype=torch.float32, device=self.device
+                )
+                self._activation = torch.zeros(
+                    (act_rows, _INTERMEDIATE), dtype=act_dtype, device=self.device
+                )
             self._ring_ready = torch.zeros(
                 self._ring_slots, dtype=torch.int32, device=self.device
             )
@@ -3792,17 +4014,38 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
             self._w1_owner = torch.empty(
                 (max_blocks, groups), dtype=torch.int32, device=self.device
             )
+            # Synchronization/epoch masks remain strictly per-workspace (tiny, <32 KiB)
+            # so Prefill bitmasks (0..7) can never collide with Decode epoch stamps (1, 2, ...).
             self._w1_piece_mask = torch.zeros_like(self._w1_owner)
-            self._w1_piece_peaks = torch.empty_like(self._activation_peaks)
+            wpp_shape = (ring_rows, _INTERMEDIATE // 128) if self._tile_gather else self._activation_peaks.shape
+            if local_scratch_pool is not None:
+                self._w1_piece_peaks = local_scratch_pool.view(
+                    "w1_piece_peaks",
+                    wpp_shape,
+                    self._activation_peaks.dtype,
+                    self.device,
+                )
+            else:
+                self._w1_piece_peaks = torch.empty(
+                    wpp_shape, dtype=self._activation_peaks.dtype, device=self.device
+                )
             self._w1_mask = torch.empty_like(self._block_input_ready)
             self._q2_mask = torch.empty_like(self._block_input_ready)
             self._block_retired = torch.zeros_like(self._block_input_ready)
-            self._gather_owners = torch.zeros(
-                (max_blocks, self._persistent_m), dtype=torch.int32, device=self.device
-            )
-            self._gather_order = torch.empty_like(self._gather_owners)
-            self._gather_arrivals = torch.empty_like(self._block_input_ready)
-            self._gather_publisher = torch.empty_like(self._block_input_ready)
+            # Non-TILE_GATHER gather debug buffers are unused when _tile_gather is True.
+            if self._tile_gather:
+                tiny = torch.zeros(1, dtype=torch.int32, device=self.device)
+                self._gather_owners = tiny
+                self._gather_order = tiny
+                self._gather_arrivals = torch.empty_like(self._block_input_ready)
+                self._gather_publisher = tiny
+            else:
+                self._gather_owners = torch.zeros(
+                    (max_blocks, self._persistent_m), dtype=torch.int32, device=self.device
+                )
+                self._gather_order = torch.empty_like(self._gather_owners)
+                self._gather_arrivals = torch.empty_like(self._block_input_ready)
+                self._gather_publisher = torch.empty_like(self._block_input_ready)
             self._received = torch.empty(
                 (_LOCAL_EXPERTS, _WORLD), dtype=torch.int32, device=self.device
             )
@@ -3900,10 +4143,13 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
         *,
         compile_only=False,
     ):
-        if torch.cuda.is_current_stream_capturing():
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing and not self._graph_mode:
             raise NotImplementedError(
                 "cooperative persistent MegaMoE requires an eager HIP stream"
             )
+        if capturing and compile_only:
+            raise RuntimeError("warm up the persistent workspace before Graph capture")
 
         w1, s1, w2, s2 = packed
         key = (topk_ids.dtype, placement is not None, float(output_scale))
@@ -4029,9 +4275,9 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 "collectively warm up this persistent signature before first use"
             )
         stream = torch.cuda.current_stream(self.device).cuda_stream
-        if self._persistent_stream is None:
+        if not self._graph_mode and self._persistent_stream is None:
             self._persistent_stream = stream
-        if self._persistent_stream != stream:
+        if not self._graph_mode and self._persistent_stream != stream:
             raise RuntimeError(
                 "persistent MegaMoE workspace belongs to one eager stream"
             )
@@ -4121,7 +4367,7 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
                 grid=main_grid,
                 num_warps=8 if self._persistent_m <= 16 else 4,
                 num_stages=1,
-                launch_cooperative_grid=True,
+                launch_cooperative_grid=not self._graph_mode,
                 kpack=2 if self._quant_group in (256, 384) else 1,
                 **main_constants,
             )
@@ -4170,11 +4416,12 @@ class HygonFP8MegaMoEPersistentWorkspace(HygonFP8MegaMoEWorkspace):
         except Exception as exc:
             local_error = f"{type(exc).__name__}: {exc}"
         errors = [None] * _WORLD
-        dist.all_gather_object(errors, (local_error, self._tile_gather), group=group)
+        mode = (self._tile_gather, self._graph_mode)
+        dist.all_gather_object(errors, (local_error, mode), group=group)
         if any(error is not None for error, _ in errors):
             raise RuntimeError(f"persistent warmup failed: {errors}")
-        if any(enabled != self._tile_gather for _, enabled in errors):
+        if any(peer_mode != mode for _, peer_mode in errors):
             raise RuntimeError(
-                "persistent warmup requires the same tile gather mode on every rank"
+                "persistent warmup requires matching tile gather and launch modes"
             )
         self._persistent_launchers[key] = (launchers, (prep, main), capacity)

@@ -22,6 +22,7 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (
     megamoe_int8,
 )
 from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8 import (
+    HygonFP8MegaMoELocalScratchPool,
     HygonFP8MegaMoEPersistentWorkspace,
     HygonFP8MegaMoEWeights,
     HygonFP8MegaMoEWorkspace,
@@ -29,6 +30,7 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8 import (
 )
 
 __all__ = [
+    "HygonFP8MegaMoELocalScratchPool",
     "HygonFP8MegaMoEPersistentWorkspace",
     "HygonFP8MegaMoEWeights",
     "HygonFP8MegaMoEWorkspace",

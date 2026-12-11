@@ -52,9 +52,26 @@ token, then preserves the final cross-rank epoch check. W2 reads the
 128-channel scale ratios across contiguous rows.
 
 Use the persistent workspace to pack weights and warm up collectively
-before the first call. It requires an Eager HIP stream and enough device
-resources to co-reside the entire grid. Use `HygonFP8MegaMoEWorkspace` for
-HIP Graph capture.
+before the first call. By default (`graph_mode=False`), it uses a cooperative
+launch on an Eager HIP stream.
+
+### Persistent HIP Graph mode, shared scratch pool, and single-W2 in-place packing
+
+For multi-bucket serving (such as Decode Full Graph buckets `[8, 16, 24, 32]`
+alternating with Prefill Persistent Eager buckets up to `1024`), construct one
+`flaggems_vllm.HygonFP8MegaMoELocalScratchPool(max_tokens, device=device)` and
+pass `graph_mode=True, local_scratch_pool=pool` to each
+`HygonFP8MegaMoEPersistentWorkspace`. Call `prepare_weights_in_place` once per
+layer at load time to permute W1 (zero-pitch MM16) and W2 (single 5-D compact
+N-major layout) in place using a bounded ~22.5 MiB temporary buffer, avoiding a
+second physical W2 copy.
+
+`graph_mode=True` launches the 192/256-CTA persistent kernel with an ordinary
+HIP launch so it can be captured and replayed inside HIP Graphs. Because the
+grid saturates all 64 CUs on gfx938, serialize concurrent GPU streams on the
+same device (for example, avoid overlapping shared-expert GEMMs on an alternate
+stream and set `GPU_MAX_HW_QUEUES=1` when auxiliary background streams are
+active). Keep IPC slabs and epoch state separate per bucket workspace.
 
 ## Compiler and tests
 

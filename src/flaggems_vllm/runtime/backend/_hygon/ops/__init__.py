@@ -89,6 +89,8 @@ from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
+    HygonFP8MegaMoELocalScratchPool,
+    HygonFP8MegaMoEPersistentWorkspace,
     HygonFP8MegaMoEWorkspace,
     megamoe_fp8,
     megamoe_int8,
@@ -186,6 +188,8 @@ __all__ = [
     "triton_scaled_mm",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
+    "HygonFP8MegaMoELocalScratchPool",
+    "HygonFP8MegaMoEPersistentWorkspace",
     "HygonFP8MegaMoEWorkspace",
 ]
 

@@ -316,6 +316,14 @@ def _run_worker(args):
         with ExitStack() as workspaces:
             cases = []
             prepared_weights = {}
+            local_pool = (
+                flaggems_vllm.HygonFP8MegaMoELocalScratchPool(
+                    max(args.tokens), device=device
+                )
+                if args.tile_gather and args.graph_mode
+                else None
+            )
+            inplace_packed = None
             for tokens in args.tokens:
                 if rank == 0:
                     print(f"Loading public FP8 MegaMoE on EP8, T={tokens}", flush=True)
@@ -328,23 +336,44 @@ def _run_worker(args):
                     if not args.benchmark and tokens in (33, 304):
                         hidden, ids, route_weights = inputs
                         inputs = hidden, ids.to(torch.int32), route_weights
-                workspace_cls = (
-                    flaggems_vllm.HygonFP8MegaMoEPersistentWorkspace
-                    if args.tile_gather
-                    else flaggems_vllm.HygonFP8MegaMoEWorkspace
-                )
-                workspace = workspaces.enter_context(workspace_cls(tokens))
                 if args.tile_gather:
+                    ws_kwargs = (
+                        dict(graph_mode=True, local_scratch_pool=local_pool)
+                        if args.graph_mode
+                        else {}
+                    )
+                    workspace = workspaces.enter_context(
+                        flaggems_vllm.HygonFP8MegaMoEPersistentWorkspace(
+                            tokens, **ws_kwargs
+                        )
+                    )
                     expected_ctas = 192 if tokens <= 103 else 256
                     assert workspace._tile_gather
                     assert workspace._persistent_sync.ncta == expected_ctas
                     if tokens in (42, 43):
                         # At top-6, these buckets straddle the 256 route-slot limit.
                         assert workspace._mask_words == (8 if tokens == 42 else 0)
-                layout = tokens <= 32
-                if layout not in prepared_weights:
-                    prepared_weights[layout] = workspace.prepare_weights(*weights)
-                packed = prepared_weights[layout]
+                else:
+                    workspace = workspaces.enter_context(
+                        flaggems_vllm.HygonFP8MegaMoEWorkspace(tokens)
+                    )
+                if args.tile_gather and args.graph_mode:
+                    if inplace_packed is None:
+                        w1_in = weights[0].clone()
+                        w2_in = weights[2].clone()
+                        w1_ptr, w2_ptr = w1_in.data_ptr(), w2_in.data_ptr()
+                        inplace_packed = workspace.prepare_weights_in_place(
+                            w1_in, weights[1], w2_in, weights[3]
+                        )
+                        assert inplace_packed._storage[0].data_ptr() == w1_ptr
+                        assert inplace_packed._storage[2].data_ptr() == w2_ptr
+                        assert inplace_packed._storage[2].ndim == 5
+                    packed = inplace_packed
+                else:
+                    layout = tokens <= 32
+                    if layout not in prepared_weights:
+                        prepared_weights[layout] = workspace.prepare_weights(*weights)
+                    packed = prepared_weights[layout]
                 workspace.warmup(*inputs, packed)
                 incumbent = (
                     _prepare_incumbent(native, inputs, native_w1, native_w2, workspaces)
@@ -377,7 +406,7 @@ def _run_worker(args):
                         workspace,
                         rank,
                         tokens,
-                        eager_only=args.tile_gather,
+                        eager_only=args.tile_gather and (not args.graph_mode or tokens > 32),
                         expected_outputs=(
                             frozen[tokens][2] if tokens in frozen else None
                         ),
@@ -391,7 +420,14 @@ def _run_worker(args):
 
 
 def launch_ep8(
-    output, tokens, *, benchmark=False, pairs=8, repeats=4, tile_gather=False
+    output,
+    tokens,
+    *,
+    benchmark=False,
+    pairs=8,
+    repeats=4,
+    tile_gather=False,
+    graph_mode=False,
 ):
     if torch.cuda.device_count() < 8 or any(
         getattr(torch.cuda.get_device_properties(i), "gcnArchName", "").split(":")[0]
@@ -420,6 +456,8 @@ def launch_ep8(
         )
     if tile_gather:
         command.append("--tile-gather")
+    if graph_mode:
+        command.append("--graph-mode")
     subprocess.run(command, check=True, timeout=580)
 
 
@@ -446,6 +484,22 @@ def test_megamoe_fp8_hygon_ep8_tile_gather(tmp_path):
         for rank in range(8):
             result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
             assert result["finite"] and result["sync_status"] == 0, result
+            assert result["worst_sampled_row_relative_l2"] <= 0.03, result
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_persistent_graph_shared_pool(tmp_path):
+    # Cover Decode Full Graph buckets [8, 16, 24, 32] and Prefill Eager [256, 1024]
+    # sharing one in-place single-W2 weight layout and one HygonFP8MegaMoELocalScratchPool.
+    tokens = (8, 16, 24, 32, 256, 1024)
+    launch_ep8(tmp_path, tokens, tile_gather=True, graph_mode=True)
+    for token in tokens:
+        for rank in range(8):
+            result = json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
+            assert result["finite"] and result["sync_status"] == 0, result
+            if token <= 32:
+                assert result["graph_matches_eager"], result
             assert result["worst_sampled_row_relative_l2"] <= 0.03, result
 
 
@@ -563,6 +617,7 @@ if __name__ == "__main__":
     cli.add_argument("--tokens", type=int, nargs="+", required=True)
     cli.add_argument("--benchmark", action="store_true")
     cli.add_argument("--tile-gather", action="store_true")
+    cli.add_argument("--graph-mode", action="store_true")
     cli.add_argument("--pairs", type=int, default=8)
     cli.add_argument("--repeats", type=int, default=4)
     _run_worker(cli.parse_args())
