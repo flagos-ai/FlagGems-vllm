@@ -74,6 +74,7 @@ def try_get_optimal_moe_config(
     gemm_stage: str = "gemm1",
     enable_gemm_fast_path: bool = False,
     return_is_embedded: bool = False,
+    use_int8_w8a8: bool = False,
 ) -> dict[str, Any] | tuple[dict[str, Any], bool]:
     if gemm_stage not in ("gemm1", "gemm2"):
         raise ValueError(f"Unsupported MoE GEMM stage: {gemm_stage}")
@@ -101,6 +102,7 @@ def try_get_optimal_moe_config(
             block_shape,
             gemm_stage=gemm_stage,
             enable_gemm_fast_path=enable_gemm_fast_path,
+            use_int8_w8a8=use_int8_w8a8,
         )
         is_embedded = False
     if return_is_embedded:
@@ -188,9 +190,22 @@ def get_default_config(
     block_shape: list[int] | None = None,
     gemm_stage: str = "gemm1",
     enable_gemm_fast_path: bool = False,
+    use_int8_w8a8: bool = False,
 ) -> dict[str, Any]:
     """PPU MoE GEMM tile selection (BM/BN/BK; w4/s4/GM8 fixed)."""
     tokens_per_expert = M * topk / max(E, 1)
+    if use_int8_w8a8 and (M > 1024 or tokens_per_expert >= 48):
+        # INT8 large-M: 128x128x128 with 8 warps (2.9x over the half-precision
+        # tiles on Qwen I=512 M=16384).
+        return {
+            "BLOCK_SIZE_M": 128,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 128,
+            "GROUP_SIZE_M": 8,
+            "num_warps": 8,
+            "num_stages": 4,
+            "USE_INT32_OFFSETS": False,
+        }
     if M > 1024 or tokens_per_expert >= 48:
         bm, bn, bk = 64, 256, 32
     elif tokens_per_expert >= 4:
@@ -221,9 +236,12 @@ def _get_config_dtype_str(
     use_fp8_w8a16: bool = False,
     use_int8_w8a16: bool = False,
     use_int4_w4a16: bool = False,
+    use_int8_w8a8: bool = False,
     ocp_mx_scheme: str | None = None,
 ) -> str | None:
     """Return dtype string for kernel config lookup."""
+    if use_int8_w8a8:
+        return "int8_w8a8"
     if use_int8_w8a16:
         return "int8_w8a16"
     elif use_int4_w4a16:
@@ -317,46 +335,24 @@ def _int8_quantize(
     per_act_token: bool,
     block_shape: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """INT8 quantization: per-tensor, per-token, or block-wise."""
-    iinfo = torch.iinfo(torch.int8)
-    int8_max = iinfo.max
-    int8_min = iinfo.min
-    eps = 1e-10
+    """INT8 quantization: PPU-local Triton kernels (no torch elementwise ops)."""
+    from flaggems_vllm.runtime.backend._thead.ops.int8_quant import (
+        int8_quantize_blockwise,
+        int8_quantize_per_tensor,
+        int8_quantize_per_token,
+    )
 
     if block_shape is not None:
         assert not per_act_token
         assert len(block_shape) == 2
-        block_k = block_shape[1]
-        assert A.size(-1) % block_k == 0
-        orig_shape = A.shape
-        A_flat = A.reshape(-1, A.size(-1))
-        M, K = A_flat.shape
-        A_groups = A_flat.reshape(M * (K // block_k), block_k)
-        amax = (
-            A_groups.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
-        )
-        scale = amax / int8_max
-        A_q = (
-            (A_groups.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        )
-        A_q = A_q.reshape(orig_shape)
-        scale = scale.reshape(M, K // block_k)
-        return A_q, scale
+        return int8_quantize_blockwise(A, block_shape[1])
 
-    elif per_act_token:
-        A_flat = A.reshape(-1, A.size(-1))
-        amax = A_flat.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
-        scale = amax / int8_max
-        A_q = (A_flat.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        A_q = A_q.reshape(A.shape)
-        scale = scale.reshape(A.shape[:-1] + (1,))
-        return A_q, scale
+    if per_act_token:
+        A_q, scale = int8_quantize_per_token(A.reshape(-1, A.size(-1)))
+        return A_q.reshape(A.shape), scale.reshape(A.shape[:-1] + (1,))
 
-    else:
-        assert A_scale is not None, "int8 per-tensor requires A_scale"
-        scale = A_scale.float().view(1, 1) if A_scale.numel() == 1 else A_scale.float()
-        A_q = (A.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        return A_q, A_scale
+    assert A_scale is not None, "int8 per-tensor requires A_scale"
+    return int8_quantize_per_tensor(A, A_scale)
 
 
 def moe_kernel_quantize_input(
@@ -1656,6 +1652,134 @@ def dispatch_fused_moe_kernel(
 _GEMV_CFG = None  # optional gemv tuning override: {"BLOCK_N":..,"BLOCK_K":..}
 
 
+
+_GROUPED_INT8_CFG = {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_K_GATHER": 512,
+    "BLOCK_SIZE_N1": 256,
+    "BLOCK_SIZE_K1": 64,
+    "WARPS1": 8,
+    "STAGES1": 3,
+    "BLOCK_SIZE_N2": 256,
+    "BLOCK_SIZE_K2": 64,
+    "WARPS2": 8,
+    "STAGES2": 3,
+}
+
+
+def _grouped_int8_precheck(
+    use_int8_w8a8,
+    per_channel_quant,
+    use_fp8_w8a8,
+    use_int8_w8a16,
+    use_int4_w4a16,
+    block_shape,
+    expert_map,
+    w1_bias,
+    w2_bias,
+    activation_enum,
+    apply_router_weight_on_input,
+    tokens,
+    top_k,
+    K,
+    N,
+):
+    """Shape/dtype checks for the grouped INT8 path that skip routed ids."""
+    import os
+
+    if os.environ.get("FLAGGEMS_PPU_INT8_GROUPED", "0") not in ("1", "true", "True"):
+        return False
+    if not use_int8_w8a8 or not per_channel_quant:
+        return False
+    if use_fp8_w8a8 or use_int8_w8a16 or use_int4_w4a16:
+        return False
+    if block_shape is not None or expert_map is not None:
+        return False
+    if w1_bias is not None or w2_bias is not None:
+        return False
+    if activation_enum is not MoEActivation.SILU or apply_router_weight_on_input:
+        return False
+    if tokens * top_k < 4096:
+        return False
+    I = N // 2
+    if I <= 0 or (I & (I - 1)) != 0:  # fused silu kernel needs a power-of-two row
+        return False
+    if N % _GROUPED_INT8_CFG["BLOCK_SIZE_N1"]:
+        return False
+    if I % _GROUPED_INT8_CFG["BLOCK_SIZE_K2"] or K % _GROUPED_INT8_CFG["BLOCK_SIZE_N2"]:
+        return False
+    if K % _GROUPED_INT8_CFG["BLOCK_SIZE_K1"]:
+        return False
+    return True
+
+
+def _grouped_tile_bm(tokens, top_k, I):
+    """Half-height tiles for narrow experts and tiny batches (measured on Qwen)."""
+    if I <= 128 or (tokens * top_k <= 16384 and I <= 512):
+        return 64
+    return 128
+
+
+def _grouped_int8_ok(sorted_token_ids, *args):
+    if sorted_token_ids is None:
+        return False
+    return _grouped_int8_precheck(*args)
+
+
+def _run_grouped_int8(
+    a_q,
+    a_scale,
+    w1,
+    w1_scale,
+    w2,
+    w2_scale,
+    topk_weights,
+    sorted_token_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    tokens,
+    top_k,
+    out,
+    align_bm=128,
+):
+    from flaggems_vllm.runtime.backend._thead.ops.fused_moe_int8_grouped import (
+        run_int8_grouped,
+    )
+
+    cfg = dict(_GROUPED_INT8_CFG)
+    I = w1.size(1) // 2
+    bm = _grouped_tile_bm(tokens, top_k, I)
+    cfg["BLOCK_SIZE_M"] = bm
+    if bm == 64:
+        cfg.update(WARPS1=4, STAGES1=4)
+    if I <= 128:
+        # Narrow experts: reading A through the routed ids beats materializing
+        # the gathered copy (measured 2.19 ms vs 2.44 ms on Qwen I=128).
+        cfg["DIRECT_A"] = True
+    elif tokens * top_k >= 100000:
+        # Large routed batches: the swizzled schedule keeps the narrower N tile
+        # resident in L2 (5.72 ms vs 5.81 ms at Qwen I=512 M=16384).
+        cfg["BLOCK_SIZE_N2"] = 128
+    return run_int8_grouped(
+        a_q,
+        a_scale.view(-1),
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        topk_weights.reshape(-1),
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        tokens,
+        top_k,
+        out,
+        cfg,
+        True,
+        align_bm=align_bm,
+    )
+
+
 def _fused_experts_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1730,6 +1854,7 @@ def _fused_experts_impl(
 
     config_dtype = _get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,
+        use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
         use_int4_w4a16=use_int4_w4a16,
         ocp_mx_scheme=ocp_mx_scheme,
@@ -1751,6 +1876,7 @@ def _fused_experts_impl(
         block_shape=block_shape,
         E=E,
         return_is_embedded=True,
+        use_int8_w8a8=use_int8_w8a8,
     )
 
     base_config, is_embedded_config = get_moe_config(M)
@@ -1794,7 +1920,9 @@ def _fused_experts_impl(
 
     direct_sum_supported = is_plain_half_config or is_fp8_blockwise
 
-    _FUSE_SILU_SMALL_M_TOKENS = 256
+    import os as _os
+
+    _FUSE_SILU_SMALL_M_TOKENS = int(_os.environ.get("FLAGGEMS_FUSE_SILU_TOKENS", "256"))
 
     # PPU: for large M, fused GEMM1 (dual accumulator) measures 11-20%
     # slower than the non-fused path (FUSE_SILU experiments, 2026-08-13),
@@ -1850,11 +1978,30 @@ def _fused_experts_impl(
             )
         )
 
+        _align_bm = base_config["BLOCK_SIZE_M"]
         if not naive_block_assignment:
+            if _grouped_int8_precheck(
+                use_int8_w8a8,
+                per_channel_quant,
+                use_fp8_w8a8,
+                use_int8_w8a16,
+                use_int4_w4a16,
+                block_shape,
+                expert_map,
+                w1_bias,
+                w2_bias,
+                activation_enum,
+                apply_router_weight_on_input,
+                tokens_in_chunk,
+                top_k_num,
+                K,
+                N,
+            ):
+                _align_bm = _grouped_tile_bm(tokens_in_chunk, top_k_num, N // 2)
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
                 moe_align_block_size_no_tle(
                     curr_topk_ids,
-                    base_config["BLOCK_SIZE_M"],
+                    _align_bm,
                     global_num_experts,
                     expert_map,
                     # ignore_invalid_experts=True,
@@ -1868,6 +2015,46 @@ def _fused_experts_impl(
             )
             num_tokens_post_padded.fill_(max_num_tokens_padded)
             sorted_token_ids = None
+
+        if _grouped_int8_ok(
+            sorted_token_ids,
+            use_int8_w8a8,
+            per_channel_quant,
+            use_fp8_w8a8,
+            use_int8_w8a16,
+            use_int4_w4a16,
+            block_shape,
+            expert_map,
+            w1_bias,
+            w2_bias,
+            activation_enum,
+            apply_router_weight_on_input,
+            tokens_in_chunk,
+            top_k_num,
+            K,
+            N,
+        ):
+            _run_grouped_int8(
+                qcurr_hidden_states,
+                a1q_scale,
+                w1,
+                w1_scale,
+                w2,
+                w2_scale,
+                curr_topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                tokens_in_chunk,
+                top_k_num,
+                intermediate_cache3.view(-1, K),
+                align_bm=_align_bm,
+            )
+            moe_sum(
+                intermediate_cache3,
+                out_hidden_states[begin_chunk_idx:end_chunk_idx],
+            )
+            continue
 
         # 1. Extract a unified boolean flag for GEMM1 fusion and select config
         do_fuse_silu = can_use_fused_silu and not naive_block_assignment
