@@ -87,6 +87,11 @@ def _is_thead():
     return flaggems_vllm.vendor_name == "thead" and torch.cuda.is_available()
 
 
+def _is_ascend():
+    """Ascend 910B has its own kernels but no in-process vLLM to time against."""
+    return flaggems_vllm.vendor_name == "ascend"
+
+
 _DEFAULT_OPTEST_BASE_DATA = "/home/zhangbin/optest/data/op_vllm_perf_baseline.json"
 # 1 = one do_bench median (default); N > 1 = min of N medians (low-noise mode).
 _LOW_NOISE_REPEAT = max(1, int(os.environ.get("FLAGGEMS_LLG_LOW_NOISE", "1")))
@@ -328,7 +333,7 @@ class MThreadsLowLatencyGemmBenchmark(_OptestKeyedShapes, LowLatencyGemmBenchmar
 def test_perf_try_low_latency_gemm():
     """Official score: vLLM 0.32 on NVIDIA, latency-only elsewhere."""
     torch_op = None
-    if not _is_hygon():
+    if not (_is_hygon() or _is_ascend()):
         module = vllm_module()
         torch_op = module.try_low_latency_gemm
     bench = LowLatencyGemmBenchmark(
@@ -452,6 +457,29 @@ def test_perf_try_low_latency_gemm_mthreads():
     """
     _ensure_optest_base_data()
     bench = MThreadsLowLatencyGemmBenchmark(
+        op_name="try_low_latency_gemm",
+        torch_op=None,
+        gems_op=flaggems_vllm.try_low_latency_gemm,
+        dtypes=[torch.bfloat16],
+    )
+    bench.run()
+
+
+@pytest.mark.try_low_latency_gemm
+@pytest.mark.skipif(not _is_ascend(), reason="Ascend 910B: H800-equivalent speedup")
+def test_perf_try_low_latency_gemm_ascend_vs_base():
+    """Ascend 910B kernels vs the optest vLLM 0.32 H800 baseline.
+
+    vLLM has no Ascend build of this interface, so every projection of the SM90
+    table is timed on its own (``torch_op=None``) and compared with the H800
+    recording under ``optest/data`` normalised by the Ascend910B4 bandwidth
+    factor (all records of this operator are memory-bound). Run with::
+
+        pytest benchmark/test_try_low_latency_gemm.py \
+            --base-data /home/zhangbin/optest/data/op_vllm_perf_baseline.json
+    """
+    _ensure_optest_base_data()
+    bench = LowLatencyGemmBenchmark(
         op_name="try_low_latency_gemm",
         torch_op=None,
         gems_op=flaggems_vllm.try_low_latency_gemm,

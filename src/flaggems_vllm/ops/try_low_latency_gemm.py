@@ -21,8 +21,9 @@ This module is the portable implementation of that interface:
   behavior vLLM itself uses.
 
 The kernel is a plain blocked Triton GEMM with ``BLOCK_M = 16``. It is portable
-and exact; ``runtime/backend/_nvidia/hopper/ops/try_low_latency_gemm.py``
-replaces it on Hopper with measured tile configs and a cached launcher.
+and exact; the vendor modules under ``runtime/backend`` replace it with measured
+tile configs (``_nvidia/hopper``, ``_hygon``, ``_metax``, ``_mthreads``, ``_thead``
+and ``_ascend``).
 """
 
 import logging

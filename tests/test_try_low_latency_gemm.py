@@ -51,7 +51,12 @@ def _device_available():
     if DEVICE == "musa":
         return hasattr(torch, "musa") and torch.musa.is_available()
     if DEVICE == "npu":
-        return hasattr(torch, "torch_npu") and torch.npu.is_available()
+        try:
+            import torch_npu  # noqa: F401
+
+            return torch.npu.is_available()
+        except ImportError:
+            return False
     return torch.cuda.is_available()
 
 
@@ -96,6 +101,11 @@ def _is_metax():
 def _is_thead():
     """T-Head PPU: its own streaming/dot kernels, same table and guards."""
     return flaggems_vllm.vendor_name == "thead" and torch.cuda.is_available()
+
+
+def _is_ascend():
+    """Ascend 910B: one measured tl.dot tile per projection, same table."""
+    return flaggems_vllm.vendor_name == "ascend"
 
 
 def _make_inputs(num_tokens, n, k):
@@ -397,6 +407,52 @@ HYGON_TOKEN_CASES = [
 @pytest.mark.skipif(not _is_hygon(), reason="BW1000 full served-token sweep")
 @pytest.mark.parametrize("num_tokens, N, K", HYGON_TOKEN_CASES)
 def test_accuracy_hygon_all_served_token_counts(num_tokens, N, K):
+    x, weight = _make_inputs(num_tokens, N, K)
+
+    out = OP(x, weight)
+
+    assert out is not None
+    ref = (
+        utils.to_reference(x, upcast=True) @ utils.to_reference(weight, upcast=True).t()
+    )
+    utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)
+
+
+@pytest.mark.skipif(
+    not _is_ascend(), reason="the Ascend specialization only loads on 910B"
+)
+def test_ascend_specialization_is_resolved():
+    assert OP.__module__ == (
+        "flaggems_vllm.runtime.backend._ascend.ops.try_low_latency_gemm"
+    )
+
+
+@pytest.mark.skipif(not _is_ascend(), reason="Ascend-only: measured tile table")
+def test_ascend_measured_table_covers_all_projections():
+    """Every served projection must have a measured Ascend config."""
+    impl = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.try_low_latency_gemm"
+    )
+    missing = [shape for shape in SHAPES if shape not in impl._CONFIGS]
+    assert not missing, f"projections without a measured config: {missing}"
+    # The kernel takes no K tail, so every BLOCK_K must divide its projection's K.
+    bad = [shape for shape in SHAPES if shape[1] % impl._CONFIGS[shape][1] != 0]
+    assert not bad, f"configs whose BLOCK_K does not divide K: {bad}"
+    assert all(len(cfg) == 4 for cfg in impl._CONFIGS.values())
+
+
+@pytest.mark.skipif(not _is_ascend(), reason="Ascend-only token counts")
+@pytest.mark.parametrize(
+    "num_tokens, N, K",
+    [
+        (5, 2112, 7168),  # padded M inside the 16-row tile
+        (2, 6288, 7168),  # 128-wide tile on a large projection
+        (3, 7168, 3584),  # largest served count of the residual projection
+        (2, 7168, 4224),  # K not divisible by 256 -> the 128-wide K tile
+    ],
+)
+def test_ascend_intermediate_token_counts(num_tokens, N, K):
+    """Every served token count must be correct, not only the measured ones."""
     x, weight = _make_inputs(num_tokens, N, K)
 
     out = OP(x, weight)

@@ -3569,7 +3569,8 @@ ops:
     tl.dot above it), the T-Head PPU backend runs measured stream/dot configs
     with a cached launcher, and the MThreads backend runs a streaming M=1
     dot-product kernel plus per-shape MMA/row-loop configs measured on the MTT
-    S5000.
+    S5000, and the Ascend 910B backend runs one measured tl.dot tile per
+    projection.
   for:
   - vllm.models.kimi_k3.nvidia.low_latency_gemm.try_low_latency_gemm
   labels:
