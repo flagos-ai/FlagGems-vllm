@@ -46,8 +46,11 @@ _TORCH_TO_TL_DTYPE = {
 
 _LOG2E = 1.4426950408889634
 _COMPILE_CACHE_MAX = 256
+_VT_WORKSPACES_MAX = 32
 _COMPILE_CACHE: OrderedDict[tuple, tuple] = OrderedDict()
-_VT_WORKSPACES: dict[tuple[int, int], tuple[torch.Tensor, tuple, torch.Tensor]] = {}
+_VT_WORKSPACES: OrderedDict[
+    tuple[int, int], tuple[torch.Tensor, tuple, torch.Tensor]
+] = OrderedDict()
 _HOPPER_DEVICE_OK: dict[int, bool] = {}
 _TMA_ALLOC_READY = False
 _HOOK_CHAIN_TYPE = knobs.HookChain
@@ -127,6 +130,7 @@ def _get_vt_workspace(
     cached = _VT_WORKSPACES.get(key)
     view_spec = (shape, dtype)
     if cached is not None:
+        _VT_WORKSPACES.move_to_end(key)
         buf, cached_spec, cached_view = cached
         if cached_spec == view_spec:
             return cached_view
@@ -139,6 +143,8 @@ def _get_vt_workspace(
     buf = torch.empty((needed,), dtype=torch.uint8, device=device)
     view = buf.view(dtype).view(shape)
     _VT_WORKSPACES[key] = (buf, view_spec, view)
+    if len(_VT_WORKSPACES) > _VT_WORKSPACES_MAX:
+        _VT_WORKSPACES.popitem(last=False)
     return view
 
 
@@ -205,6 +211,13 @@ def _exec_entry(
     )
 
 
+def _fits_i32(*vals: int) -> bool:
+    for val in vals:
+        if val < -0x80000000 or val > 0x7FFFFFFF:
+            return False
+    return True
+
+
 @triton.jit
 def _rcp_approx(val):
     return tl.inline_asm_elementwise(
@@ -215,6 +228,20 @@ def _rcp_approx(val):
         is_pure=True,
         pack=1,
     )
+
+
+@triton.jit
+def _safe_v_ratio(v_sc_prev, v_sc_eff):
+    # Power-of-2 exponent pre-scaling keeps denom inside [1e-30, 1e30] so
+    # rcp.approx.ftz.f32 never flushes subnormal or >1e36 reciprocals to zero.
+    denom = tl.where(v_sc_eff == 0.0, 1.0, v_sc_eff)
+    abs_d = tl.abs(denom)
+    shift = tl.where(
+        abs_d < 1e-30,
+        4294967296.0,
+        tl.where(abs_d > 1e30, 2.3283064365386963e-10, 1.0),
+    )
+    return (v_sc_prev * shift) * _rcp_approx(denom * shift)
 
 
 @triton.jit
@@ -254,18 +281,22 @@ def _transpose_v_varlen_kernel(
     vd_base = vd_ptr + bid * vd_bs + hid * vd_hs
     v_sc = tl.load(vd_base + kv_blk * vd_ks).to(tl.float32)
 
-    # Zero blocks whose descale is zero or negligible relative to an earlier
-    # block (v_sc * 1e12 < v_max_prefix) so attention skips them with zero
-    # register overhead and without FP32 reciprocal overflow.
-    v_max = v_sc
-    blk_off = tl.arange(0, 64)
-    for base_b in tl.range(0, kv_blk, 64, num_stages=1):
-        b_idx = base_b + blk_off
-        b_val = tl.load(
-            vd_base + b_idx * vd_ks, mask=b_idx < kv_blk, other=0.0
-        ).to(tl.float32)
-        v_max = tl.maximum(v_max, tl.max(b_val, axis=0))
-    v_keep = (v_sc > 0.0) & (v_sc * 1e12 >= v_max)
+    # Zero blocks whose descale is zero or more than 1e18x smaller than an
+    # earlier block's magnitude so attention skips them branchlessly with zero
+    # extra registers, zero NaN leakage, and bounded FP32 accumulator range.
+    abs_v = tl.abs(v_sc)
+    v_max = abs_v
+    if vd_ks != 0:
+        blk_off = tl.arange(0, 64)
+        for base_b in tl.range(0, kv_blk, 64, num_stages=1):
+            b_idx = base_b + blk_off
+            b_val = tl.abs(
+                tl.load(vd_base + b_idx * vd_ks, mask=b_idx < kv_blk, other=0.0).to(
+                    tl.float32
+                )
+            )
+            v_max = tl.maximum(v_max, tl.max(b_val, axis=0))
+    v_keep = (abs_v > 0.0) & (abs_v * 1e18 >= v_max)
 
     # Fold v_keep into the load mask to avoid an scf.if around the [HD, BN] tile.
     v_base = v_ptr + (k_bos + k_start).to(tl.int64) * v_s0 + hid.to(tl.int64) * v_s1
@@ -326,7 +357,6 @@ def _flash_attn_w8a8_hopper_notrans_kernel(
     Q_GROUP: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     EVEN_D: tl.constexpr,
-    EVEN_N: tl.constexpr,
     STORE_LSE: tl.constexpr,
     SHORT_K_MODE: tl.constexpr,
     Q_DTYPE: tl.constexpr,
@@ -335,7 +365,7 @@ def _flash_attn_w8a8_hopper_notrans_kernel(
     OUT_DTYPE: tl.constexpr,
 ):
     # SHORT_K_MODE: 0=all fast, 1=long-K only (k_len > 128) fast,
-    # 2=short-K only (k_len <= 128) precise, 3=all precise.
+    # 2=short-K only (k_len <= 128) precise, 3=all precise on border/short-K.
     PRECISE_P: tl.constexpr = (SHORT_K_MODE == 2) or (SHORT_K_MODE == 3)
     PREF: tl.constexpr = STAGES - 1
     NBAR: tl.constexpr = 8 if STAGES >= 3 else 4
@@ -371,19 +401,19 @@ def _flash_attn_w8a8_hopper_notrans_kernel(
     if q_start >= q_len:
         return
 
-    if EVEN_N:
-        n_block_max = k_len // BLOCK_N
-        n_full = n_block_max
-    else:
-        if IS_CAUSAL:
-            q_end_row = tl.minimum(q_len, q_start + BLOCK_M) - 1
-            max_col = tl.minimum(k_len, q_end_row + 1 + k_len - q_len)
-            causal_full = tl.maximum(0, (q_start + k_len - q_len + 1) // BLOCK_N)
-        else:
-            max_col = k_len
-            causal_full = k_len // BLOCK_N
+    if IS_CAUSAL:
+        q_end_row = tl.minimum(q_len, q_start + BLOCK_M) - 1
+        max_col = tl.minimum(k_len, q_end_row + 1 + k_len - q_len)
         n_block_max = tl.cdiv(tl.maximum(0, max_col), BLOCK_N)
-        n_full = tl.maximum(0, tl.minimum(causal_full, n_block_max - 1))
+        causal_full = tl.maximum(0, (q_start + k_len - q_len + 1) // BLOCK_N)
+        n_full_base = tl.maximum(0, tl.minimum(causal_full, k_len // BLOCK_N))
+    else:
+        n_block_max = tl.cdiv(tl.maximum(0, k_len), BLOCK_N)
+        n_full_base = tl.maximum(0, k_len) // BLOCK_N
+    if PRECISE_P:
+        n_full = tl.where(k_len <= 128, 0, tl.minimum(n_full_base, n_block_max - 1))
+    else:
+        n_full = n_full_base
 
     if n_block_max == 0:
         r_idx0 = q_start + tl.arange(0, BLOCK_M)
@@ -454,19 +484,40 @@ def _flash_attn_w8a8_hopper_notrans_kernel(
                 [vt_bos + s, hid, 0, 0],
                 barrier=bar_kv[V_OFF + s],
             )
-    tle.gpu.barrier_wait(bar_q[0], phaseIdx=0)
-
     q_sc = tl.load(qd_ptr + bid * qd_bs + hid * qd_hs + (q_start >> 7) * qd_qs).to(
         tl.float32
     )
     q_sc_log2e = q_sc * scale_log2e
     kd_base = kd_ptr + bid * kd_bs + hid * kd_hs
     vd_base = vd_ptr + bid * vd_bs + hid * vd_hs
+    # Phase 0 uses tl.max(qk) * s_qk (valid for s_qk >= 0); overlap this scan
+    # with the in-flight TMA prefetch of Q/K/Vt and fall back to Phase 1 if any
+    # q/k descale is negative.
+    if n_full > 0:
+        if q_sc < 0.0:
+            n_full = 0
+        elif kd_ks == 0:
+            if tl.load(kd_base).to(tl.float32) < 0.0:
+                n_full = 0
+        else:
+            n_kblks = n_full if BLOCK_N == 128 else ((n_full + 1) >> 1)
+            k_min = tl.full((), 0.0, dtype=tl.float32)
+            kb_off = tl.arange(0, 64)
+            for kb_base in tl.range(0, n_kblks, 64, num_stages=1):
+                kb_idx = kb_base + kb_off
+                kv = tl.load(
+                    kd_base + kb_idx * kd_ks, mask=kb_idx < n_kblks, other=0.0
+                ).to(tl.float32)
+                k_min = tl.minimum(k_min, tl.min(kv, axis=0))
+            if k_min < 0.0:
+                n_full = 0
+    tle.gpu.barrier_wait(bar_q[0], phaseIdx=0)
 
     rowmax = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
     rowsum = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     v_sc_prev = tl.full((), 0.0, dtype=tl.float32)
+    v_max_abs = tl.full((), 0.0, dtype=tl.float32)
 
     # Phase 0: interior unmasked KV blocks.
     for nb in tl.range(0, n_full, num_stages=1):
@@ -497,11 +548,13 @@ def _flash_attn_w8a8_hopper_notrans_kernel(
         rowsum = rowsum * alpha + tl.sum(p, axis=1)
         rowmax = m_new
 
-        v_skip = (v_sc == 0.0) | (v_sc * 1e12 < v_sc_prev)
+        abs_v = tl.abs(v_sc)
+        v_skip = (abs_v == 0.0) | (abs_v * 1e18 < v_max_abs)
         v_sc_eff = tl.where(v_skip, v_sc_prev, v_sc)
-        v_rcp = _rcp_approx(tl.where(v_sc_eff == 0.0, 1.0, v_sc_eff))
-        acc = acc * (alpha * (v_sc_prev * v_rcp))[:, None]
+        v_ratio = _safe_v_ratio(v_sc_prev, v_sc_eff)
+        acc = acc * (alpha * v_ratio)[:, None]
         v_sc_prev = v_sc_eff
+        v_max_abs = tl.maximum(v_max_abs, abs_v)
 
         tle.gpu.barrier_wait(bar_kv[V_OFF + cur], phaseIdx=phase)
         acc = tle.gpu.wgmma(
@@ -517,12 +570,11 @@ def _flash_attn_w8a8_hopper_notrans_kernel(
                 barrier=bar_kv[V_OFF + nxt],
             )
 
-    # Phase 1: masked border and tail KV blocks.
+    # Phase 1: masked border, tail, and short-KV blocks.
     r_idx = q_start + tl.arange(0, BLOCK_M)
     c_base = tl.arange(0, BLOCK_N)
     col_rb = tl.minimum(k_len - 1, r_idx + k_len - q_len)
-    p1_end = n_full if EVEN_N else n_block_max
-    for nb in tl.range(n_full, p1_end, num_stages=1):
+    for nb in tl.range(n_full, n_block_max, num_stages=1):
         cur = nb & 1 if STAGES == 2 else nb % STAGES
         nxt = (cur ^ 1) if STAGES == 2 else (nb + PREF) % STAGES
         phase = ((nb >> 1) & 1) if STAGES == 2 else ((nb // STAGES) & 1)
@@ -555,16 +607,17 @@ def _flash_attn_w8a8_hopper_notrans_kernel(
         rowmax = m_new
         p_fp8 = p.to(tl.float8e4nv)
 
-        v_skip = (v_sc == 0.0) | (v_sc * 1e12 < v_sc_prev)
+        abs_v = tl.abs(v_sc)
+        v_skip = (abs_v == 0.0) | (abs_v * 1e18 < v_max_abs)
         v_sc_eff = tl.where(v_skip, v_sc_prev, v_sc)
-        v_rcp = _rcp_approx(tl.where(v_sc_eff == 0.0, 1.0, v_sc_eff))
+        v_ratio = _safe_v_ratio(v_sc_prev, v_sc_eff)
 
         tle.gpu.barrier_wait(bar_kv[V_OFF + cur], phaseIdx=phase)
         if PRECISE_P:
             # Short-KV and boundary rows amplify E4M3 P rounding; accumulate the
             # 1/32 residual in-place with exact power-of-2 scaling (no extra acc).
             p_res = ((p - p_fp8.to(tl.float32)) * 32.0).to(tl.float8e4nv)
-            acc = acc * (alpha * (v_sc_prev * v_rcp) * 32.0)[:, None]
+            acc = acc * (alpha * v_ratio * 32.0)[:, None]
             acc = tle.gpu.wgmma(
                 p_res, sVt.slot(cur), acc, out_dtype=tl.float32, trans_b=True
             )
@@ -575,12 +628,13 @@ def _flash_attn_w8a8_hopper_notrans_kernel(
             )
             acc = tle.gpu.wgmma_wait(0, acc)
         else:
-            acc = acc * (alpha * (v_sc_prev * v_rcp))[:, None]
+            acc = acc * (alpha * v_ratio)[:, None]
             acc = tle.gpu.wgmma(
                 p_fp8, sVt.slot(cur), acc, out_dtype=tl.float32, trans_b=True
             )
             acc = tle.gpu.wgmma_wait(0, acc)
         v_sc_prev = v_sc_eff
+        v_max_abs = tl.maximum(v_max_abs, abs_v)
         if nb + PREF < n_block_max:
             tle.gpu.copy(
                 vt_desc,
@@ -591,7 +645,7 @@ def _flash_attn_w8a8_hopper_notrans_kernel(
             )
 
     empty = (rowsum == 0.0) | (rowsum != rowsum)
-    inv_l = tl.where(empty, 0.0, v_sc_prev / rowsum)
+    inv_l = tl.where(empty, 0.0, tl.div_rn(v_sc_prev, rowsum))
     out_val = (acc * inv_l[:, None]).to(OUT_DTYPE)
     d_idx = tl.arange(0, HEAD_DIM)
     r_mask = r_idx < q_len
@@ -642,7 +696,6 @@ def _flash_attn_w8a8_hopper_direct_kernel(
     BLOCK_N: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     EVEN_D: tl.constexpr,
-    EVEN_N: tl.constexpr,
     STORE_LSE: tl.constexpr,
     PRECISE_P: tl.constexpr,
     Q_DTYPE: tl.constexpr,
@@ -668,19 +721,19 @@ def _flash_attn_w8a8_hopper_direct_kernel(
     k_eos = tl.load(cu_seqlens_k_ptr + 1).to(tl.int32)
     k_len = k_eos - k_bos
 
-    if EVEN_N:
-        n_block_max = k_len // BLOCK_N
-        n_full = n_block_max
-    else:
-        if IS_CAUSAL:
-            q_end_row = tl.minimum(q_len, q_start + BLOCK_M) - 1
-            max_col = tl.minimum(k_len, q_end_row + 1 + k_len - q_len)
-            causal_full = tl.maximum(0, (q_start + k_len - q_len + 1) // BLOCK_N)
-        else:
-            max_col = k_len
-            causal_full = k_len // BLOCK_N
+    if IS_CAUSAL:
+        q_end_row = tl.minimum(q_len, q_start + BLOCK_M) - 1
+        max_col = tl.minimum(k_len, q_end_row + 1 + k_len - q_len)
         n_block_max = tl.cdiv(tl.maximum(0, max_col), BLOCK_N)
-        n_full = tl.maximum(0, tl.minimum(causal_full, n_block_max - 1))
+        causal_full = tl.maximum(0, (q_start + k_len - q_len + 1) // BLOCK_N)
+        n_full = (
+            0
+            if PRECISE_P
+            else tl.maximum(0, tl.minimum(causal_full, k_len // BLOCK_N))
+        )
+    else:
+        n_block_max = tl.cdiv(tl.maximum(0, k_len), BLOCK_N)
+        n_full = 0 if PRECISE_P else (tl.maximum(0, k_len) // BLOCK_N)
 
     if n_block_max == 0:
         r_idx0 = q_start + tl.arange(0, BLOCK_M)
@@ -751,17 +804,34 @@ def _flash_attn_w8a8_hopper_direct_kernel(
         [k_bos, hid, 0],
         barrier=bar_kv[2],
     )
-    tle.gpu.barrier_wait(bar_q[0], phaseIdx=0)
-
     q_sc = tl.load(qd_ptr + hid * qd_hs + (q_start >> 7) * qd_qs).to(tl.float32)
     q_sc_log2e = q_sc * scale_log2e
     kd_base = kd_ptr + hid * kd_hs
     vd_base = vd_ptr + hid * vd_hs
+    if n_full > 0:
+        if q_sc < 0.0:
+            n_full = 0
+        elif kd_ks == 0:
+            if tl.load(kd_base).to(tl.float32) < 0.0:
+                n_full = 0
+        else:
+            k_min = tl.full((), 0.0, dtype=tl.float32)
+            kb_off = tl.arange(0, 64)
+            for kb_base in tl.range(0, n_full, 64, num_stages=1):
+                kb_idx = kb_base + kb_off
+                kv = tl.load(
+                    kd_base + kb_idx * kd_ks, mask=kb_idx < n_full, other=0.0
+                ).to(tl.float32)
+                k_min = tl.minimum(k_min, tl.min(kv, axis=0))
+            if k_min < 0.0:
+                n_full = 0
+    tle.gpu.barrier_wait(bar_q[0], phaseIdx=0)
 
     rowmax = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
     rowsum = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     v_sc_prev = tl.full((), 0.0, dtype=tl.float32)
+    v_max_abs = tl.full((), 0.0, dtype=tl.float32)
 
     # Symmetric 4x4 thread tiling avoids scalar st.shared.b8 stores after trans.
     v_enc: tl.constexpr = tle.gpu.BlockEncoding([4, 4], [8, 4], [4, 1], [1, 0])
@@ -808,11 +878,13 @@ def _flash_attn_w8a8_hopper_direct_kernel(
         rowsum = rowsum * alpha + tl.sum(p, axis=1)
         rowmax = m_new
 
-        v_skip = (v_sc == 0.0) | (v_sc * 1e12 < v_sc_prev)
+        abs_v = tl.abs(v_sc)
+        v_skip = (abs_v == 0.0) | (abs_v * 1e18 < v_max_abs)
         v_sc_eff = tl.where(v_skip, v_sc_prev, v_sc)
-        v_rcp = _rcp_approx(tl.where(v_sc_eff == 0.0, 1.0, v_sc_eff))
-        acc = acc * (alpha * (v_sc_prev * v_rcp))[:, None]
+        v_ratio = _safe_v_ratio(v_sc_prev, v_sc_eff)
+        acc = acc * (alpha * v_ratio)[:, None]
         v_sc_prev = v_sc_eff
+        v_max_abs = tl.maximum(v_max_abs, abs_v)
         if v_skip:
             tl.store(
                 tle.gpu.local_ptr(sVt),
@@ -825,8 +897,7 @@ def _flash_attn_w8a8_hopper_direct_kernel(
     r_idx = q_start + tl.arange(0, BLOCK_M)
     c_base = tl.arange(0, BLOCK_N)
     col_rb = tl.minimum(k_len - 1, r_idx + k_len - q_len)
-    p1_end = n_full if EVEN_N else n_block_max
-    for nb in tl.range(n_full, p1_end, num_stages=1):
+    for nb in tl.range(n_full, n_block_max, num_stages=1):
         cur = nb & 1
         nxt = cur ^ 1
         phase = (nb >> 1) & 1
@@ -873,9 +944,10 @@ def _flash_attn_w8a8_hopper_direct_kernel(
         rowmax = m_new
         p_fp8 = p.to(tl.float8e4nv)
 
-        v_skip = (v_sc == 0.0) | (v_sc * 1e12 < v_sc_prev)
+        abs_v = tl.abs(v_sc)
+        v_skip = (abs_v == 0.0) | (abs_v * 1e18 < v_max_abs)
         v_sc_eff = tl.where(v_skip, v_sc_prev, v_sc)
-        v_rcp = _rcp_approx(tl.where(v_sc_eff == 0.0, 1.0, v_sc_eff))
+        v_ratio = _safe_v_ratio(v_sc_prev, v_sc_eff)
         if v_skip:
             tl.store(
                 tle.gpu.local_ptr(sVt),
@@ -884,20 +956,21 @@ def _flash_attn_w8a8_hopper_direct_kernel(
         tl.debug_barrier()
         if PRECISE_P:
             p_res = ((p - p_fp8.to(tl.float32)) * 32.0).to(tl.float8e4nv)
-            acc = acc * (alpha * (v_sc_prev * v_rcp) * 32.0)[:, None]
+            acc = acc * (alpha * v_ratio * 32.0)[:, None]
             acc = tle.gpu.wgmma(p_res, sVt, acc, out_dtype=tl.float32, trans_b=True)
             acc = tle.gpu.wgmma_wait(0, acc)
             acc = acc * 0.03125
             acc = tle.gpu.wgmma(p_fp8, sVt, acc, out_dtype=tl.float32, trans_b=True)
             acc = tle.gpu.wgmma_wait(0, acc)
         else:
-            acc = acc * (alpha * (v_sc_prev * v_rcp))[:, None]
+            acc = acc * (alpha * v_ratio)[:, None]
             acc = tle.gpu.wgmma(p_fp8, sVt, acc, out_dtype=tl.float32, trans_b=True)
             acc = tle.gpu.wgmma_wait(0, acc)
         v_sc_prev = v_sc_eff
+        v_max_abs = tl.maximum(v_max_abs, abs_v)
 
     empty = (rowsum == 0.0) | (rowsum != rowsum)
-    inv_l = tl.where(empty, 0.0, v_sc_prev / rowsum)
+    inv_l = tl.where(empty, 0.0, tl.div_rn(v_sc_prev, rowsum))
     out_val = (acc * inv_l[:, None]).to(OUT_DTYPE)
     d_idx = tl.arange(0, HEAD_DIM)
     r_mask = r_idx < q_len
@@ -1046,7 +1119,15 @@ def _try_hopper_w8a8_fp8(
 
     total_q, num_heads, head_size = q.shape
     total_k = k.shape[0]
-    if head_size < 32 or head_size > 256 or (head_size & 15) != 0 or k.shape[2] != head_size:
+    if (
+        total_q <= 0
+        or total_k <= 0
+        or num_heads <= 0
+        or head_size < 16
+        or head_size > 256
+        or (head_size & 15) != 0
+        or k.shape[2] != head_size
+    ):
         return None
     q_s0, q_s1, q_s2 = q.stride()
     k_s0, k_s1, k_s2 = k.stride()
@@ -1072,7 +1153,7 @@ def _try_hopper_w8a8_fp8(
         return None
 
     scale = (1.0 / math.sqrt(head_size)) if softmax_scale is None else float(softmax_scale)
-    if scale < 0.0:
+    if not math.isfinite(scale) or scale < 0.0:
         return None
 
     if (
@@ -1101,6 +1182,8 @@ def _try_hopper_w8a8_fp8(
             or out.device != q_device
             or out.dtype not in _HIGH_PRECISION_DTYPES
             or o_s2 != 1
+            or o_s1 <= 0
+            or o_s0 <= 0
             or o_ptr == q_ptr
             or o_ptr == k_ptr
             or o_ptr == v_ptr
@@ -1188,11 +1271,8 @@ def _try_hopper_w8a8_fp8(
     if batch_size == 1 and max_seqlen_q <= 512 and hd_pad <= 128 and v_tma_ok:
         block_n = 128
         precise_p = max_seqlen_k <= 128
-        even_n = (
-            not is_causal
-            and not precise_p
-            and total_k == max_seqlen_k
-            and (max_seqlen_k & 127) == 0
+        direct_ok = ptrs_aligned and _fits_i32(
+            o_s0, o_s1, qd_hs, qd_qs, kd_hs, kd_ks, vd_hs, vd_ks, total_q
         )
         q_desc = _fast_tensor_descriptor(
             q, [total_q, num_heads, head_size], [q_s0, q_s1, 1], [block_m, 1, hd_pad]
@@ -1231,7 +1311,6 @@ def _try_hopper_w8a8_fp8(
             block_n,
             is_causal,
             even_d,
-            even_n,
             return_softmax_lse,
             precise_p,
             tl_q_dtype,
@@ -1246,7 +1325,6 @@ def _try_hopper_w8a8_fp8(
             head_size,
             block_n,
             is_causal,
-            even_n,
             return_softmax_lse,
             precise_p,
             q_dtype,
@@ -1254,14 +1332,14 @@ def _try_hopper_w8a8_fp8(
             _pack_int_specs(o_s0, o_s1, qd_hs, qd_qs, kd_hs, kd_ks, vd_hs, vd_ks, total_q),
         )
         _exec_entry(
-            _COMPILE_CACHE.get(cache_key) if ptrs_aligned else None,
+            _COMPILE_CACHE.get(cache_key) if direct_ok else None,
             cache_key,
             _flash_attn_w8a8_hopper_direct_kernel,
             grid,
             stream_id,
             args,
             {"num_warps": 4, "num_stages": 1},
-            ptrs_aligned,
+            direct_ok,
         )
         return (out, lse) if return_softmax_lse else out
 
@@ -1275,7 +1353,11 @@ def _try_hopper_w8a8_fp8(
     )
     vt_s0, vt_s1, vt_s2, _ = vt_buf.stride()
 
-    v_direct = no_hooks and ((v_ptr | cu_k_ptr | vd_ptr) & 15) == 0
+    v_direct = (
+        no_hooks
+        and ((v_ptr | cu_k_ptr | vd_ptr) & 15) == 0
+        and _fits_i32(v_s0, v_s1, vt_s0, vt_s1, vt_s2, vd_bs, vd_hs, vd_ks)
+    )
     tv_grid = (max_n_blocks, batch_size, num_heads)
     tv_args = (
         v,
@@ -1333,14 +1415,6 @@ def _try_hopper_w8a8_fp8(
     else:
         modes = (1, 2)
 
-    even_n = (
-        not is_causal
-        and batch_size == 1
-        and total_k == max_seqlen_k
-        and max_seqlen_k > 128
-        and (max_seqlen_k & (block_n - 1)) == 0
-        and modes == (0,)
-    )
     # 4-Q head-grouped swizzle improves L2 slice spread on dense multi-batch D64
     # without hitting sustained power throttling; 3-stage helps single-batch D256 BN64.
     if (
@@ -1353,7 +1427,14 @@ def _try_hopper_w8a8_fp8(
         stages = 2
         q_group = 4
         attn_grid = (q_group * num_heads, batch_size, (q_tiles + q_group - 1) // q_group)
-    elif hd_pad == 256 and block_n == 64 and even_n:
+    elif (
+        hd_pad == 256
+        and block_n == 64
+        and not is_causal
+        and batch_size == 1
+        and max_seqlen_k >= 1024
+        and modes == (0,)
+    ):
         stages = 3
         q_group = 0
         attn_grid = (q_tiles, batch_size, num_heads)
@@ -1362,6 +1443,9 @@ def _try_hopper_w8a8_fp8(
         q_group = 0
         attn_grid = (q_tiles, batch_size, num_heads)
 
+    attn_direct = ptrs_aligned and _fits_i32(
+        o_s0, o_s1, qd_bs, qd_hs, qd_qs, kd_bs, kd_hs, kd_ks, vd_bs, vd_hs, vd_ks, total_q
+    )
     attn_spec = _pack_int_specs(
         o_s0, o_s1, qd_bs, qd_hs, qd_qs, kd_bs, kd_hs, kd_ks, vd_bs, vd_hs, vd_ks, total_q
     )
@@ -1405,7 +1489,6 @@ def _try_hopper_w8a8_fp8(
             q_group,
             is_causal,
             even_d,
-            even_n,
             return_softmax_lse,
             short_k_mode,
             tl_q_dtype,
@@ -1422,14 +1505,13 @@ def _try_hopper_w8a8_fp8(
             stages,
             q_group,
             is_causal,
-            even_n,
             return_softmax_lse,
             short_k_mode,
             q_dtype,
             out.dtype,
             attn_spec,
         )
-        attn_entry = _COMPILE_CACHE.get(attn_key) if ptrs_aligned else None
+        attn_entry = _COMPILE_CACHE.get(attn_key) if attn_direct else None
         attn_launches.append((attn_entry, attn_key, attn_args, launch_kw))
 
     _exec_entry(
@@ -1451,7 +1533,7 @@ def _try_hopper_w8a8_fp8(
             stream_id,
             attn_args,
             launch_kw,
-            ptrs_aligned,
+            attn_direct,
         )
 
     return (out, lse) if return_softmax_lse else out
@@ -1491,6 +1573,42 @@ def flash_attn_varlen_func_w8a8_fp8(
     fa_version: int = 2,
 ):
     """Compute block-scaled FP8 FlashAttention on NVIDIA Hopper using TLE WGMMA."""
+    if isinstance(q, torch.Tensor) and q.device.type == "cuda":
+        q_dev_idx = q.device.index
+        if torch.cuda.current_device() != q_dev_idx:
+            with torch.cuda.device(q_dev_idx):
+                return flash_attn_varlen_func_w8a8_fp8(
+                    q=q,
+                    k=k,
+                    v=v,
+                    max_seqlen_q=max_seqlen_q,
+                    cu_seqlens_q=cu_seqlens_q,
+                    max_seqlen_k=max_seqlen_k,
+                    cu_seqlens_k=cu_seqlens_k,
+                    seqused_k=seqused_k,
+                    q_v=q_v,
+                    dropout_p=dropout_p,
+                    softmax_scale=softmax_scale,
+                    causal=causal,
+                    window_size=window_size,
+                    softcap=softcap,
+                    alibi_slopes=alibi_slopes,
+                    deterministic=deterministic,
+                    return_attn_probs=return_attn_probs,
+                    block_table=block_table,
+                    return_softmax_lse=return_softmax_lse,
+                    out=out,
+                    scheduler_metadata=scheduler_metadata,
+                    q_descale=q_descale,
+                    k_descale=k_descale,
+                    v_descale=v_descale,
+                    s_aux=s_aux,
+                    num_splits=num_splits,
+                    cp_world_size=cp_world_size,
+                    cp_rank=cp_rank,
+                    cp_tot_seqused_k=cp_tot_seqused_k,
+                    fa_version=fa_version,
+                )
     result = _try_hopper_w8a8_fp8(
         q,
         k,
