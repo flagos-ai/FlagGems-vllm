@@ -37,6 +37,7 @@ except ImportError:
 OUTPUT_ATOL = 2e-3
 IS_HCU = flaggems_vllm.vendor_name == "hygon"
 IS_METAX = flaggems_vllm.vendor_name == "metax"
+IS_MTHREADS = flaggems_vllm.vendor_name == "mthreads"
 if IS_HCU:
     from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
         HAS_TLE,
@@ -54,6 +55,12 @@ elif IS_METAX:
         in dict(flaggems_vllm.runtime.backend.get_customized_ops())
         and flaggems_vllm.runtime.torch_device_fn.is_available()
     )
+elif IS_MTHREADS:
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache_w8a8 import (
+        HAS_TLE,
+    )
+
+    SUPPORTED = HAS_TLE and flaggems_vllm.runtime.torch_device_fn.is_available()
 else:
     from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import HAS_TLE
 
@@ -235,8 +242,38 @@ def metax_benchmark_reference(inputs: tuple) -> tuple[torch.Tensor, torch.Tensor
     return output, lse
 
 
+def mthreads_native_reference(
+    q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
+):
+    mate_flashmla = import_module("mate.flashmla")
+    metadata, splits = mate_flashmla.get_mla_metadata(
+        cache_seqlens,
+        q.shape[1] * q.shape[2],
+        1,
+        num_heads_q=q.shape[2],
+        q=q,
+    )
+    output, lse = mate_flashmla.flash_mla_with_kvcache(
+        q,
+        k_cache,
+        block_table,
+        cache_seqlens,
+        head_dim_v,
+        metadata,
+        splits,
+        **kwargs,
+    )
+    return output, lse.transpose(1, 2)
+
+
 if IS_METAX:
     REFERENCES = (torch_reference, metax_native_reference)
+elif IS_MTHREADS:
+    try:
+        import_module("mate.flashmla")
+        REFERENCES = (torch_reference, mthreads_native_reference)
+    except ImportError:
+        REFERENCES = (torch_reference,)
 else:
     REFERENCES = (
         (torch_reference, vllm_reference)
@@ -249,7 +286,7 @@ REFERENCE_CASES = [
     pytest.param(torch.bfloat16, reference, id=reference.__name__)
     for reference in REFERENCES
 ]
-if IS_METAX:
+if IS_METAX or IS_MTHREADS:
     REFERENCE_CASES.append(
         pytest.param(torch.float16, torch_reference, id="fp16-torch_reference")
     )
@@ -569,3 +606,169 @@ def test_metax_dense_batch_chunked_staged(monkeypatch, pages_per_seq):
     assert isinstance(handle, metax_mla.TLEStagedDenseHandle)
     assert handle.b_chunk < batch
     assert_dense_w8a8_close(actual, torch_reference(query, kv, table, lengths, 512))
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+@pytest.mark.parametrize("seq_q", (1, 2))
+@pytest.mark.parametrize("causal", (False, True))
+def test_mthreads_dense_partial_pages_nan_and_zero_len(seq_q, causal):
+    torch.manual_seed(1707 + seq_q * 10 + int(causal))
+    device = flaggems_vllm.device
+    batch, heads, pages_per_seq = 6, 64, 4
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, seq_q, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.randperm(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    host_lengths = [0, 1, 63, 64, 65, 127]
+    lengths = torch.tensor(host_lengths, device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_fp8(q, power_of_two=True)
+    k8, kr, ks, kv = quantize_dense_fp8(cache, power_of_two=True)
+    # Pad inactive tail tokens on partial pages with NaNs to verify zeroing in SMEM.
+    for row, length in enumerate(host_lengths):
+        if length > 0 and length % 64 != 0:
+            page = table[row, (length - 1) // 64]
+            k8[page, length % 64 :].fill_(float("nan"))
+            kr[page, length % 64 :].fill_(float("nan"))
+            ks[page, length % 64 :].fill_(float("nan"))
+    out = torch.empty((batch, seq_q, heads, 512), device=device, dtype=q.dtype)
+    lse = torch.empty((batch, heads, seq_q), device=device, dtype=torch.float32)
+    actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8,
+        qr,
+        k8,
+        kr,
+        qs,
+        ks,
+        table,
+        lengths,
+        512,
+        num_splits=torch.tensor([1], device=device, dtype=torch.int32),
+        causal=causal,
+        out=out,
+        lse=lse,
+    )
+    assert actual[0] is out and actual[1] is lse
+    expected = torch_reference(query, kv, table, lengths, 512, causal=causal)
+    assert_dense_w8a8_close(actual, expected)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+def test_mthreads_dense_prepared_handle_and_mutation():
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache_w8a8 import (
+        prepare_flash_mla_with_kvcache_w8a8,
+    )
+
+    torch.manual_seed(1712)
+    device = flaggems_vllm.device
+    batch, seq_q, heads, pages_per_seq = 8, 2, 128, 16
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, seq_q, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    host_lengths = [512] * batch
+    lengths = torch.tensor(host_lengths, device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_fp8(q, power_of_two=True)
+    k8, kr, ks, kv = quantize_dense_fp8(cache, power_of_two=True)
+    handle, actual = prepare_flash_mla_with_kvcache_w8a8(
+        q8,
+        qr,
+        k8,
+        kr,
+        qs,
+        ks,
+        table,
+        lengths,
+        512,
+        causal=True,
+        initial_cache_seqlens=host_lengths,
+        max_cache_seqlens=host_lengths,
+    )
+    assert handle.has_static_plan
+    assert_dense_w8a8_close(
+        actual, torch_reference(query, kv, table, lengths, 512, causal=True)
+    )
+    # Replay steady-state graph path, then mutate lengths in-place and re-verify.
+    replayed = handle()
+    assert_dense_w8a8_close(
+        replayed, torch_reference(query, kv, table, lengths, 512, causal=True)
+    )
+    lengths[0] = 129
+    lengths[-1] = 1023
+    mutated = handle()
+    assert not handle.has_static_plan
+    assert_dense_w8a8_close(
+        mutated, torch_reference(query, kv, table, lengths, 512, causal=True)
+    )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+def test_mthreads_dense_musa_graph():
+    torch.manual_seed(1715)
+    device = flaggems_vllm.device
+    batch, seq_q, heads, pages_per_seq = 8, 1, 64, 32
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, seq_q, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    lengths = torch.full((batch,), 1024, device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_fp8(q, power_of_two=True)
+    k8, kr, ks, kv = quantize_dense_fp8(cache, power_of_two=True)
+    out = torch.empty((batch, seq_q, heads, 512), device=device, dtype=q.dtype)
+    lse = torch.empty((batch, heads, seq_q), device=device, dtype=torch.float32)
+    # Warm up Triton compilation and workspace pool before capture.
+    flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
+    )
+    torch.musa.synchronize()
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        flaggems_vllm.flash_mla_with_kvcache_w8a8(
+            q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
+        )
+    lengths[0] = 321
+    lengths[3] = 2048
+    graph.replay()
+    torch.musa.synchronize()
+    assert_dense_w8a8_close(
+        (out, lse), torch_reference(query, kv, table, lengths, 512, causal=True)
+    )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+def test_mthreads_dense_fallback_path():
+    torch.manual_seed(1716)
+    device = flaggems_vllm.device
+    batch, seq_q, heads, pages_per_seq = 4, 2, 8, 4
+    total_pages = batch * pages_per_seq
+    q = torch.randn((batch, seq_q, heads, 576), device=device, dtype=torch.bfloat16)
+    cache = torch.randn((total_pages, 64, 1, 576), device=device, dtype=q.dtype) * 0.1
+    table = torch.arange(total_pages, device=device, dtype=torch.int32).view(
+        batch, pages_per_seq
+    )
+    lengths = torch.tensor([0, 17, 128, 200], device=device, dtype=torch.int32)
+    q8, qr, qs, query = quantize_dense_fp8(q, power_of_two=True)
+    k8, kr, ks, kv = quantize_dense_fp8(cache, power_of_two=True)
+    actual = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True
+    )
+    assert_dense_w8a8_close(
+        actual, torch_reference(query, kv, table, lengths, 512, causal=True)
+    )
