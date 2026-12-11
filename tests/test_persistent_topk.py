@@ -23,7 +23,7 @@ import flaggems_vllm
 from . import conftest as cfg
 
 # Bind the top-level entry: on vendor backends with a specialized
-# implementation (e.g. _hygon/fused), flaggems_vllm.persistent_topk is the
+# implementation (e.g. _hygon/ops), flaggems_vllm.persistent_topk is the
 # vendor version (replaced at import time); on NVIDIA it is the generic one.
 persistent_topk = flaggems_vllm.persistent_topk
 
@@ -40,7 +40,7 @@ def _has_histogram_mask():
         return False
 
 
-pytestmark = pytest.mark.skipif(
+_needs_histogram = pytest.mark.skipif(
     not _has_histogram_mask(),
     reason="tl.histogram with mask parameter not available",
 )
@@ -188,6 +188,7 @@ def _gems_decode(logits, seq_lens, top_k, max_seq_len=None):
 @pytest.mark.parametrize("num_rows, seq_len, max_seq_len", SHAPES)
 @pytest.mark.parametrize("data_type", DATA_TYPES)
 @torch.inference_mode()
+@_needs_histogram
 def test_persistent_topk_cross_agreement(num_rows, seq_len, max_seq_len, data_type):
     if seq_len <= BASELINE_BROKEN_MAX_SEQ:
         pytest.skip("vllm-metax baseline decode path broken on MetaX (seq_len<=8192)")
@@ -206,6 +207,7 @@ def test_persistent_topk_cross_agreement(num_rows, seq_len, max_seq_len, data_ty
 @pytest.mark.parametrize("num_rows, seq_len, max_seq_len", SHAPES)
 @pytest.mark.parametrize("data_type", DATA_TYPES)
 @torch.inference_mode()
+@_needs_histogram
 def test_persistent_topk_vs_torch(num_rows, seq_len, max_seq_len, data_type):
     seq_lens = [seq_len] * num_rows
     logits = _padded_logits(num_rows, seq_len, data_type)
@@ -249,6 +251,7 @@ def _make_hetero_logits(lengths_list):
     "max_seq_len,lengths_list,case_id", HETERO_CASES, ids=lambda x: x
 )
 @torch.inference_mode()
+@_needs_histogram
 def test_persistent_topk_heterogeneous(max_seq_len, lengths_list, case_id):
     logits, lengths = _make_hetero_logits(lengths_list)
     num_rows = len(lengths_list)
@@ -274,6 +277,7 @@ def test_persistent_topk_heterogeneous(max_seq_len, lengths_list, case_id):
     ],
 )
 @torch.inference_mode()
+@_needs_histogram
 def test_persistent_topk_k_values(k, lengths_list, max_seq_len):
     logits, lengths = _make_hetero_logits(lengths_list)
     num_rows = len(lengths_list)
@@ -291,6 +295,7 @@ def test_persistent_topk_k_values(k, lengths_list, max_seq_len):
 
 @pytest.mark.persistent_topk
 @torch.inference_mode()
+@_needs_histogram
 def test_persistent_topk_mtp():
     next_n = 2
     lengths_2d = torch.tensor([[32773, 32774]], dtype=torch.int32, device=device)
@@ -328,6 +333,7 @@ BOUNDARY_CASES = [
 @pytest.mark.persistent_topk
 @pytest.mark.parametrize("lengths_list,max_seq_len,case_id", BOUNDARY_CASES)
 @torch.inference_mode()
+@_needs_histogram
 def test_persistent_topk_boundary(lengths_list, max_seq_len, case_id):
     logits, lengths = _make_hetero_logits(lengths_list)
     num_rows = len(lengths_list)
@@ -367,6 +373,7 @@ def _make_hetero_logits_dist(lengths_list, dist="random"):
 
 @pytest.mark.persistent_topk
 @torch.inference_mode()
+@_needs_histogram
 def test_persistent_topk_random_stress():
     max_seq_len = 1048576
     for seed in range(3):
@@ -403,6 +410,7 @@ DATA_DIST_CASES = [
 @pytest.mark.persistent_topk
 @pytest.mark.parametrize("lengths_list,dist", DATA_DIST_CASES)
 @torch.inference_mode()
+@_needs_histogram
 def test_persistent_topk_data_distributions(lengths_list, dist):
     logits, lengths = _make_hetero_logits_dist(lengths_list, dist)
     num_rows = len(lengths_list)
@@ -416,3 +424,53 @@ def test_persistent_topk_data_distributions(lengths_list, dist):
     vals_g = _selected_values(logits, indices)
     vals_t = _selected_values(logits, ref)
     torch.testing.assert_close(vals_g, vals_t, atol=1e-4, rtol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# Ascend 910B coverage
+#
+# The routes above require tl.histogram(mask=...), which the Ascend builders
+# do not have; the operator selects through its own seg-sort/radix routes
+# instead (including the k>1024 half route), so the selected index set per row
+# is compared against torch.topk directly.
+# ---------------------------------------------------------------------------
+
+# (rows, columns, k):
+#   k=2048 / cols=16896  -> 5 segments, k>1024 half route
+#   k=2048 / cols=32768  -> 8 segments, k>1024 half route
+#   k=512  / 8..128 rows -> full-segment route (wide grid only from 128 rows)
+_ASCEND_CASES = [
+    (32, 16896, 2048),
+    (32, 32768, 2048),
+    (8, 16896, 512),
+    (128, 16896, 512),
+    (32, 32768, 512),
+]
+
+
+@pytest.mark.persistent_topk
+@pytest.mark.parametrize("rows,cols,k", _ASCEND_CASES)
+@torch.inference_mode()
+@pytest.mark.skipif(
+    vendor_name != "ascend", reason="Ascend persistent_topk routes only"
+)
+def test_persistent_topk_ascend_exact(rows, cols, k):
+    torch.manual_seed(20261205)
+    logits = torch.randn(rows, cols, device=device, dtype=torch.float32)
+    lengths = torch.randint(
+        cols // 2, cols + 1, (rows,), device=device, dtype=torch.int32
+    )
+    out = torch.full((rows, k), -1, device=device, dtype=torch.int32)
+    ws = torch.empty(max(1 << 20, rows * 20480), dtype=torch.uint8, device=device)
+
+    persistent_topk(logits, lengths, out, ws, k=k, max_seq_len=cols)
+    torch.npu.synchronize()
+
+    for r in range(rows):
+        n = int(lengths[r].item())
+        want = torch.topk(logits[r, :n], k).indices.sort().values
+        got = out[r].sort().values
+        assert torch.equal(got, want), (
+            f"rows={rows} cols={cols} k={k}: row {r} selection differs from "
+            f"torch.topk"
+        )

@@ -68,6 +68,10 @@ def sunrise_heuristics_for_num_warps(tile_size):
         return 32
 
 
+def evas_heuristics_for_num_warps(tile_size):
+    return 1
+
+
 @dataclass
 class CodeGenConfig:
     max_tile_size: int
@@ -145,6 +149,13 @@ CODEGEN_COFIGS = {
         True,
         prefer_1d_tile=int(triton.__version__[0]) < 3,
     ),
+    vendors.EVAS: CodeGenConfig(
+        8192,
+        (65536, 65536, 65536),
+        1,
+        False,
+        prefer_1d_tile=True,
+    ),
 }
 
 HEURISTICS_CONFIG = {
@@ -154,6 +165,7 @@ HEURISTICS_CONFIG = {
     vendors.HYGON: hygon_heuristics_for_num_warps,
     vendors.TSINGMICRO: tsingmicro_heuristics_for_num_warps,
     vendors.SUNRISE: sunrise_heuristics_for_num_warps,
+    vendors.EVAS: evas_heuristics_for_num_warps,
 }
 
 
