@@ -51,15 +51,14 @@ def cache_dtype(binding):
     if binding["cache"] == "fp8":
         if "fp8_dtype" in binding:
             return binding["fp8_dtype"]
-        import flaggems_vllm
-
-        # Match the neighboring FlagGems cache path. AMD platforms may use
-        # either E4M3 format, depending on the device generation.
-        if flaggems_vllm.vendor_name == "amd":
-            if torch.cuda.get_device_properties().gcnArchName.split(":")[0] == "gfx942":
-                return torch.float8_e4m3fnuz
-        if flaggems_vllm.vendor_name == "hygon":
+        # Cache encoding is a workload property, independent of the installed
+        # vLLM native's supported FP8 format.
+        if hasattr(torch, "__hcu_version__"):
             return torch.float8_e4m3fnuz
+        if getattr(torch.version, "hip", None):
+            props = torch.cuda.get_device_properties(torch.cuda.current_device())
+            if props.gcnArchName.split(":")[0] == "gfx942":
+                return torch.float8_e4m3fnuz
         return torch.float8_e4m3fn
     raise ValueError(f"unknown cache kind: {binding['cache']}")
 
@@ -234,10 +233,13 @@ def build_inputs(binding, dtype, device):
     return tuple(buffers), {}
 
 
+def _backing(tensor):
+    size = tensor.untyped_storage().nbytes() // tensor.element_size()
+    return tensor.as_strided((size,), (1,), 0)
+
+
 def reference(args):
     """CPU FP32 math and indexed writes into complete copies of the four buffers."""
-    from baseline.triton_reshape_and_cache_flash import backing, encode_fp8_cpu
-
     key, value, kc, vc, ks, vs, slots = args
     valid = slots.cpu().long()
     take = (valid >= 0) & (valid < kc.shape[0] * kc.shape[1])
@@ -254,13 +256,13 @@ def reference(args):
         scale = (rows.abs().amax(dim=-1) / qmax).clamp_min_(1e-6)
         values = rows * scale.reciprocal()[..., None]
         if fp8:
-            codes = encode_fp8_cpu(values.clamp(-qmax, qmax), cache.dtype)
+            codes = values.clamp(-qmax, qmax).to(cache.dtype).view(torch.uint8)
         else:
             adjusted = torch.where(values >= 0, values + 0.5, values - 0.5)
             codes = adjusted.clamp(-128, 127).to(torch.int8).view(torch.uint8)
 
-        data = backing(cache).view(torch.uint8).cpu().clone()
-        scales = backing(scale_cache).cpu().clone()
+        data = _backing(cache).view(torch.uint8).cpu().clone()
+        scales = _backing(scale_cache).cpu().clone()
         data.as_strided(cache.shape, cache.stride(), cache.storage_offset())[
             pages, offsets
         ] = codes
@@ -273,9 +275,7 @@ def reference(args):
 
 
 def snapshot_outputs(args):
-    from baseline.triton_reshape_and_cache_flash import backing
-
-    return tuple(backing(args[i]).view(torch.uint8) for i in MUTATED_INPUTS)
+    return tuple(_backing(args[i]).view(torch.uint8) for i in MUTATED_INPUTS)
 
 
 def assert_outputs(args, expected, *, scale_rtol=0):
@@ -291,3 +291,20 @@ def assert_outputs(args, expected, *, scale_rtol=0):
             torch.testing.assert_close(
                 actual[~untouched], want[~untouched], rtol=scale_rtol, atol=0
             )
+
+
+def unsupported_reason(binding, dtype):
+    """Qualify the NVIDIA collector's native writebacks before timing this row."""
+    op = native()
+    if op is None:
+        return NATIVE_UNAVAILABLE_REASON
+    args, kwargs = build_inputs(binding, dtype, "cuda")
+    expected = reference(args)
+    try:
+        if op(*args, **kwargs) is not None:
+            return "native returned a value for an in-place cache write"
+        # The benchmark requires byte-identical cache and scale writebacks.
+        assert_outputs(args, expected)
+    except (AssertionError, RuntimeError, ValueError) as exc:
+        return f"native qualification: {type(exc).__name__}: {exc}"
+    return None

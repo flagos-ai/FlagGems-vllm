@@ -16,6 +16,8 @@ from flaggems_vllm.runtime import torch_device_fn
 
 from . import base, conftest, consts
 
+# The base runner can keep a Gems-only row when this slot returns None.
+_NATIVE_SLOT = object()
 _SHAPE_FIELDS = workloads.SHAPE_FIELDS
 _TIMING_PROTOCOL = {
     "graph": False,
@@ -34,15 +36,6 @@ def _positive_finite(value):
         and math.isfinite(value)
         and value > 0
     )
-
-
-def _chip_key(name):
-    name = str(name or "").strip().lower()
-    if name.startswith("nvidia "):
-        name = name[7:]
-    # Separator-insensitive: the spec spells SKUs like "MTT-S5000" while the
-    # device reports "MTT S5000"; keep this in step with consts._chip_matches.
-    return "".join(ch for ch in name if ch.isalnum())
 
 
 class CacheFlashBenchmark(base.Benchmark):
@@ -67,14 +60,14 @@ class CacheFlashBenchmark(base.Benchmark):
         if self.mode != consts.BenchMode.KERNEL:
             raise ValueError("cache benchmark requires --mode kernel with no Graph")
         self._records = {}
-        self.torch_op = None
+        self._native = None
         self._native_reason = "native timing disabled by --metrics"
         if "latency_base" in self.to_bench_metrics:
             try:
                 native = workloads.native()
                 if native is self.gems_op:
                     raise RuntimeError("native resolves to the Gems candidate")
-                self.torch_op = native
+                self._native = native
                 self._native_reason = workloads.NATIVE_UNAVAILABLE_REASON
                 if native is None and self._native_reason is None:
                     self._native_reason = "installed vLLM callable unavailable"
@@ -84,14 +77,14 @@ class CacheFlashBenchmark(base.Benchmark):
                 )
 
     def run(self):
-        # Only expose a validated per-case projection to the shared lookup.
-        # Its normal miss path raises when there is also no installed native.
         config = conftest.Config
-        self._offline_data = config.base_data
         details = conftest.TEST_RESULTS.get(self.op_name, {}).get("details", [])
         first_new_detail = len(details)
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(config, "base_data", None)
+        if config.user_desired_metrics == ["latency"]:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(config, "base_data", None)
+                super().run()
+        else:
             super().run()
         for detail in conftest.TEST_RESULTS.get(self.op_name, {}).get("details", [])[
             first_new_detail:
@@ -115,98 +108,15 @@ class CacheFlashBenchmark(base.Benchmark):
                 )
                 detail["native_baseline_misses"] = misses
 
-    def _enable_offline(self, args):
-        shape = self._shape_detail
-        case = shape["case"]
-        dtype = str(self._dtype)
-        message = f"[native N/A] {case} {dtype}: {self._row_metadata['native_reason']}"
-        try:
-            record, scaling, factor = self._offline_record(case, shape["config"], dtype)
-        except ValueError as exc:
-            reason = f"{self._row_metadata['native_reason']}; offline NV: {exc}"
-            self._row_metadata["base_miss_reason"] = reason
-            message += f"; offline NV: {exc}"
-        else:
-            # The shared lookup indexes simple records by their first tensor
-            # shape. Expose only the record already validated by exact case.
-            conftest.Config.base_data = {
-                self.op_name: {"shapes": {str(list(args[0].shape)): {dtype: record}}},
-                "_scaling_factors": scaling,
-            }
-            self._row_metadata.update(
-                base_latency_ms=record["latency_ms"],
-                base_scaling_factor=factor,
-                base_shape_key=case,
-                base_data_source=f"offline NVIDIA ({scaling['reference_chip']})",
-            )
-        print(message)
-        conftest.emit_record_logger(message)
-
-    def _offline_record(self, case, config, dtype):
-        data = self._offline_data
-        if data is None:
-            raise ValueError("no baseline data")
-        try:
-            record = data[self.op_name]["shapes"][case][dtype]
-        except (KeyError, TypeError) as exc:
-            raise ValueError("no record for exact case and dtype") from exc
-        if not isinstance(record, dict) or record.get("config") != config:
-            raise ValueError("configuration mismatch")
-        if record.get("native_status") != "PASS" or not _positive_finite(
-            record.get("latency_ms")
-        ):
-            raise ValueError("no qualified positive native latency")
-        protocol = record.get("timing_protocol")
-        expected_protocol = self._row_metadata["timing_protocol"]
-        if not isinstance(protocol, dict) or any(
-            protocol.get(key) != value for key, value in expected_protocol.items()
-        ):
-            raise ValueError("incompatible timing protocol")
-
-        scaling = data.get("_scaling_factors")
-        if not isinstance(scaling, dict) or not scaling.get("reference_chip"):
-            raise ValueError("missing reference chip metadata")
-        reference = scaling["reference_chip"]
-        try:
-            chip = _chip_key(torch_device_fn.get_device_name(0))
-        except (AttributeError, RuntimeError, TypeError):
-            chip = _chip_key(consts._SELF_CHIP)
-        if not chip:
-            raise ValueError("missing target chip")
-        if flaggems_vllm.vendor_name == "nvidia" and _chip_key(reference) == chip:
-            # The common unscaled ratio is valid for the reference chip itself.
-            return record, {"reference_chip": reference}, 1.0
-        # The shared factor helper may fall back to another SKU from the same
-        # vendor. Only expose the exact target SKU to that helper.
-        chips = scaling.get("chips")
-        targets = [
-            target
-            for target in (chips if isinstance(chips, list) else [])
-            if isinstance(target, dict)
-            and target.get("vendor") == flaggems_vllm.vendor_name
-            and _chip_key(target.get("chip")) == chip
-        ]
-        if len(targets) != 1:
-            raise ValueError("no unique scaling entry for the target chip")
-        scaling = {"reference_chip": reference, "chips": targets}
-        factor = consts.lookup_scaling_factor(
-            {"_scaling_factors": scaling},
-            flaggems_vllm.vendor_name,
-            record.get("bottle_neck_unit"),
-            dtype,
-        )
-        if not _positive_finite(factor):
-            raise ValueError("no valid scaling factor for the target chip and resource")
-        return record, scaling, factor
-
     def record_shapes(self, *args, **kwargs):
         # Stable, actual tensor shapes with variant metadata for optest keys.
-        self._shape_detail = {
-            "case": workloads.key_shape(self._binding),
+        case = workloads.key_shape(self._binding)
+        return {
+            "case": case,
+            "baseline_key": case,
             "inputs": super().record_shapes(*args, **kwargs),
             "config": workloads.config(self._binding, self._dtype),
         }
-        return self._shape_detail
 
     @staticmethod
     def _bytes(tensor):
@@ -246,7 +156,6 @@ class CacheFlashBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
-            conftest.Config.base_data = None
             if len(shape) != len(_SHAPE_FIELDS):
                 raise ValueError(
                     f"cache flash shapes must have {self.DEFAULT_SHAPE_DESC}"
@@ -270,7 +179,7 @@ class CacheFlashBenchmark(base.Benchmark):
                 ),
                 "native_reason": self._native_reason,
                 "native_provenance": (
-                    workloads.NATIVE_PROVENANCE if self.torch_op else None
+                    workloads.NATIVE_PROVENANCE if self._native else None
                 ),
                 "timing_protocol": {
                     **_TIMING_PROTOCOL,
@@ -286,6 +195,10 @@ class CacheFlashBenchmark(base.Benchmark):
     def get_latency(self, op, *args, **kwargs):
         # The common timer has no reset hook outside the measured interval.
         candidate = op is self.gems_op
+        if op is _NATIVE_SLOT:
+            if self._native is None:
+                return None
+            op = self._native
         phase = "qualification"
         try:
             if not candidate:
@@ -298,6 +211,15 @@ class CacheFlashBenchmark(base.Benchmark):
             result = op(*args, **kwargs)
             torch_device_fn.synchronize()
             self._check_result(result, tensors, identities)
+            # A native byte copy of prequantized input can pass the bit check
+            # even if its platform interprets those bytes as a different FP8.
+            if not candidate and kwargs["kv_cache_dtype"].startswith("fp8"):
+                native_fmt = workloads.NATIVE_PROVENANCE["fp8_dtype"]
+                expected_fmt = self._binding.get("format", workloads.fp8_dtype())
+                if native_fmt != str(expected_fmt):
+                    raise ValueError(
+                        f"native cache format {native_fmt} differs from {expected_fmt}"
+                    )
             phase = "timing"
             start_budget = time.perf_counter()
             while time.perf_counter() - start_budget < conftest.Config.warm_up / 1000:
@@ -339,8 +261,6 @@ class CacheFlashBenchmark(base.Benchmark):
             self._row_metadata["candidate_accuracy"] = "PASS"
             if "speedup" not in self.to_bench_metrics:
                 self._row_metadata["base_miss_reason"] = "speedup disabled by --metrics"
-            elif self._row_metadata["native_status"] != "PASS":
-                self._enable_offline(args)
         else:
             self._row_metadata.update(native_status="PASS", native_reason=None)
         return latency
@@ -350,7 +270,7 @@ class CacheFlashBenchmark(base.Benchmark):
 def test_triton_reshape_and_cache_flash():
     bench = CacheFlashBenchmark(
         op_name=workloads.OP_NAME,
-        torch_op=None,
+        torch_op=_NATIVE_SLOT,
         gems_op=flaggems_vllm.triton_reshape_and_cache_flash,
         dtypes=workloads.DTYPES,
         is_inplace=workloads.IS_INPLACE,
