@@ -74,6 +74,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.utils import libentry
+from flaggems_vllm.utils.topk import normalize_decode_seq_lens
 
 logger = logging.getLogger(__name__)
 
@@ -466,6 +467,9 @@ def top_k_per_row_decode(
     logger.debug("GEMS_ENFLAME TOP_K_PER_ROW_DECODE")
 
     assert num_rows == logits.shape[0]
+    seq_lens, next_n = normalize_decode_seq_lens(seq_lens, next_n, num_rows)
+    if num_rows == 0:
+        return
     device = logits.device
     vocab = logits.shape[1]
     # Chunk-width dispatch: small grids stay on the narrow 8192 chunk (the
