@@ -1507,79 +1507,150 @@ def _weave_combine_1d(
     EXPERTS: tl.constexpr,
     N: tl.constexpr,
     OUTPUT_SCALE: tl.constexpr,
+    WHOLE_TOKEN: tl.constexpr = False,
 ):
     tl.static_assert(TOP == 6 and H % N == 0)
     tiles: tl.constexpr = H // N
-    total_combine: tl.constexpr = TOKENS * tiles
-    c_more = tl.full((), True, tl.int1)
-    while c_more:
-        cjob = _cta_atomic_add(combine_ticket, 1)
-        c_more = cjob < total_combine
-        if c_more:
-            row = cjob // tiles
-            tile = cjob % tiles
-            base_slot = row * TOP
-            e0 = tl.load(active_ids + base_slot + 0)
-            e1 = tl.load(active_ids + base_slot + 1)
-            e2 = tl.load(active_ids + base_slot + 2)
-            e3 = tl.load(active_ids + base_slot + 3)
-            e4 = tl.load(active_ids + base_slot + 4)
-            e5 = tl.load(active_ids + base_slot + 5)
-            l0 = (e0 >= 0) & (e0 < EXPERTS)
-            l1 = (e1 >= 0) & (e1 < EXPERTS)
-            l2 = (e2 >= 0) & (e2 < EXPERTS)
-            l3 = (e3 >= 0) & (e3 < EXPERTS)
-            l4 = (e4 >= 0) & (e4 < EXPERTS)
-            l5 = (e5 >= 0) & (e5 < EXPERTS)
-            expected = (
-                l0.to(tl.int32)
-                + l1.to(tl.int32)
-                + l2.to(tl.int32)
-                + l3.to(tl.int32)
-                + l4.to(tl.int32)
-                + l5.to(tl.int32)
-            )
-            ok_row = tl.full((), True, tl.int1)
-            if expected > 0:
-                arr_ptr = local_token_arrived + cur_parity * TOKENS + row
-                seen = tl.full((), 0, tl.int32)
-                spins = 0
-                while (seen < expected) & (spins < LIMIT):
-                    seen = _cta_atomic_load_sys(arr_ptr)
-                    spins += 1
-                if seen < expected:
-                    tl.atomic_or(status, 2, sem="release", scope="sys")
-                    ok_row = False
-            tl.debug_barrier()
-            cols = tile * N + tl.arange(0, N)
-            if ok_row:
-                w0 = tl.load(mixing + base_slot + 0)
-                w1 = tl.load(mixing + base_slot + 1)
-                w2 = tl.load(mixing + base_slot + 2)
-                w3 = tl.load(mixing + base_slot + 3)
-                w4 = tl.load(mixing + base_slot + 4)
-                w5 = tl.load(mixing + base_slot + 5)
-                v0 = tl.load(partials + (base_slot + 0) * H + cols, l0, 0.0)
-                v1 = tl.load(partials + (base_slot + 1) * H + cols, l1, 0.0)
-                v2 = tl.load(partials + (base_slot + 2) * H + cols, l2, 0.0)
-                v3 = tl.load(partials + (base_slot + 3) * H + cols, l3, 0.0)
-                v4 = tl.load(partials + (base_slot + 4) * H + cols, l4, 0.0)
-                v5 = tl.load(partials + (base_slot + 5) * H + cols, l5, 0.0)
-                acc = (
-                    v0.to(tl.float32) * tl.where(l0, w0, 0.0)
-                    + v1.to(tl.float32) * tl.where(l1, w1, 0.0)
-                    + v2.to(tl.float32) * tl.where(l2, w2, 0.0)
-                    + v3.to(tl.float32) * tl.where(l3, w3, 0.0)
-                    + v4.to(tl.float32) * tl.where(l4, w4, 0.0)
-                    + v5.to(tl.float32) * tl.where(l5, w5, 0.0)
+    if WHOLE_TOKEN:
+        c_more = tl.full((), True, tl.int1)
+        while c_more:
+            row = _cta_atomic_add(combine_ticket, 1)
+            c_more = row < TOKENS
+            if c_more:
+                base_slot = row * TOP
+                e0 = tl.load(active_ids + base_slot + 0)
+                e1 = tl.load(active_ids + base_slot + 1)
+                e2 = tl.load(active_ids + base_slot + 2)
+                e3 = tl.load(active_ids + base_slot + 3)
+                e4 = tl.load(active_ids + base_slot + 4)
+                e5 = tl.load(active_ids + base_slot + 5)
+                l0 = (e0 >= 0) & (e0 < EXPERTS)
+                l1 = (e1 >= 0) & (e1 < EXPERTS)
+                l2 = (e2 >= 0) & (e2 < EXPERTS)
+                l3 = (e3 >= 0) & (e3 < EXPERTS)
+                l4 = (e4 >= 0) & (e4 < EXPERTS)
+                l5 = (e5 >= 0) & (e5 < EXPERTS)
+                expected = (
+                    l0.to(tl.int32)
+                    + l1.to(tl.int32)
+                    + l2.to(tl.int32)
+                    + l3.to(tl.int32)
+                    + l4.to(tl.int32)
+                    + l5.to(tl.int32)
                 )
-                if OUTPUT_SCALE != 1.0:
-                    # Bitwise equivalent to megamoe_fp8(..., output_scale=1.0).mul_(output_scale):
-                    # round FP32 accumulation to BF16 before multiplying by output_scale.
-                    acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
-                tl.store(output + row * H + cols, acc, cols < H)
-            else:
-                tl.store(output + row * H + cols, float("nan"), cols < H)
+                ok_row = tl.full((), True, tl.int1)
+                if expected > 0:
+                    arr_ptr = local_token_arrived + cur_parity * TOKENS + row
+                    seen = tl.full((), 0, tl.int32)
+                    spins = 0
+                    while (seen < expected) & (spins < LIMIT):
+                        seen = _cta_atomic_load_sys(arr_ptr)
+                        spins += 1
+                    if seen < expected:
+                        tl.atomic_or(status, 2, sem="release", scope="sys")
+                        ok_row = False
+                tl.debug_barrier()
+                if ok_row:
+                    w0 = tl.where(l0, tl.load(mixing + base_slot + 0), 0.0)
+                    w1 = tl.where(l1, tl.load(mixing + base_slot + 1), 0.0)
+                    w2 = tl.where(l2, tl.load(mixing + base_slot + 2), 0.0)
+                    w3 = tl.where(l3, tl.load(mixing + base_slot + 3), 0.0)
+                    w4 = tl.where(l4, tl.load(mixing + base_slot + 4), 0.0)
+                    w5 = tl.where(l5, tl.load(mixing + base_slot + 5), 0.0)
+                    for tile in tl.static_range(tiles):
+                        cols = tile * N + tl.arange(0, N)
+                        v0 = tl.load(partials + (base_slot + 0) * H + cols, l0, 0.0)
+                        v1 = tl.load(partials + (base_slot + 1) * H + cols, l1, 0.0)
+                        v2 = tl.load(partials + (base_slot + 2) * H + cols, l2, 0.0)
+                        v3 = tl.load(partials + (base_slot + 3) * H + cols, l3, 0.0)
+                        v4 = tl.load(partials + (base_slot + 4) * H + cols, l4, 0.0)
+                        v5 = tl.load(partials + (base_slot + 5) * H + cols, l5, 0.0)
+                        acc = (
+                            v0.to(tl.float32) * w0
+                            + v1.to(tl.float32) * w1
+                            + v2.to(tl.float32) * w2
+                            + v3.to(tl.float32) * w3
+                            + v4.to(tl.float32) * w4
+                            + v5.to(tl.float32) * w5
+                        )
+                        if OUTPUT_SCALE != 1.0:
+                            acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                        tl.store(output + row * H + cols, acc, cols < H)
+                else:
+                    for tile in tl.static_range(tiles):
+                        cols = tile * N + tl.arange(0, N)
+                        tl.store(output + row * H + cols, float("nan"), cols < H)
+    else:
+        total_combine: tl.constexpr = TOKENS * tiles
+        c_more = tl.full((), True, tl.int1)
+        while c_more:
+            cjob = _cta_atomic_add(combine_ticket, 1)
+            c_more = cjob < total_combine
+            if c_more:
+                row = cjob // tiles
+                tile = cjob % tiles
+                base_slot = row * TOP
+                e0 = tl.load(active_ids + base_slot + 0)
+                e1 = tl.load(active_ids + base_slot + 1)
+                e2 = tl.load(active_ids + base_slot + 2)
+                e3 = tl.load(active_ids + base_slot + 3)
+                e4 = tl.load(active_ids + base_slot + 4)
+                e5 = tl.load(active_ids + base_slot + 5)
+                l0 = (e0 >= 0) & (e0 < EXPERTS)
+                l1 = (e1 >= 0) & (e1 < EXPERTS)
+                l2 = (e2 >= 0) & (e2 < EXPERTS)
+                l3 = (e3 >= 0) & (e3 < EXPERTS)
+                l4 = (e4 >= 0) & (e4 < EXPERTS)
+                l5 = (e5 >= 0) & (e5 < EXPERTS)
+                expected = (
+                    l0.to(tl.int32)
+                    + l1.to(tl.int32)
+                    + l2.to(tl.int32)
+                    + l3.to(tl.int32)
+                    + l4.to(tl.int32)
+                    + l5.to(tl.int32)
+                )
+                ok_row = tl.full((), True, tl.int1)
+                if expected > 0:
+                    arr_ptr = local_token_arrived + cur_parity * TOKENS + row
+                    seen = tl.full((), 0, tl.int32)
+                    spins = 0
+                    while (seen < expected) & (spins < LIMIT):
+                        seen = _cta_atomic_load_sys(arr_ptr)
+                        spins += 1
+                    if seen < expected:
+                        tl.atomic_or(status, 2, sem="release", scope="sys")
+                        ok_row = False
+                tl.debug_barrier()
+                cols = tile * N + tl.arange(0, N)
+                if ok_row:
+                    w0 = tl.load(mixing + base_slot + 0)
+                    w1 = tl.load(mixing + base_slot + 1)
+                    w2 = tl.load(mixing + base_slot + 2)
+                    w3 = tl.load(mixing + base_slot + 3)
+                    w4 = tl.load(mixing + base_slot + 4)
+                    w5 = tl.load(mixing + base_slot + 5)
+                    v0 = tl.load(partials + (base_slot + 0) * H + cols, l0, 0.0)
+                    v1 = tl.load(partials + (base_slot + 1) * H + cols, l1, 0.0)
+                    v2 = tl.load(partials + (base_slot + 2) * H + cols, l2, 0.0)
+                    v3 = tl.load(partials + (base_slot + 3) * H + cols, l3, 0.0)
+                    v4 = tl.load(partials + (base_slot + 4) * H + cols, l4, 0.0)
+                    v5 = tl.load(partials + (base_slot + 5) * H + cols, l5, 0.0)
+                    acc = (
+                        v0.to(tl.float32) * tl.where(l0, w0, 0.0)
+                        + v1.to(tl.float32) * tl.where(l1, w1, 0.0)
+                        + v2.to(tl.float32) * tl.where(l2, w2, 0.0)
+                        + v3.to(tl.float32) * tl.where(l3, w3, 0.0)
+                        + v4.to(tl.float32) * tl.where(l4, w4, 0.0)
+                        + v5.to(tl.float32) * tl.where(l5, w5, 0.0)
+                    )
+                    if OUTPUT_SCALE != 1.0:
+                        # Bitwise equivalent to megamoe_fp8(..., output_scale=1.0).mul_(output_scale):
+                        # round FP32 accumulation to BF16 before multiplying by output_scale.
+                        acc = acc.to(tl.bfloat16).to(tl.float32) * OUTPUT_SCALE
+                    tl.store(output + row * H + cols, acc, cols < H)
+                else:
+                    tl.store(output + row * H + cols, float("nan"), cols < H)
 
 
 @triton.jit
@@ -2532,6 +2603,7 @@ def _p1020_fp8_megamoe(
         EXPERTS,
         COMBINE_WIDTH,
         OUTPUT_SCALE,
+        WHOLE_TOKEN=(TOKENS >= NCTA),
     )
 
 
