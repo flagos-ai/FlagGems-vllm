@@ -1402,6 +1402,7 @@ ops:
     Includes a Moore Threads MUSA specialization for the BF16 workload.
     Includes a T-Head PPU specialization with software E4M3FN encoding.
     Includes a Hygon specialization for the BF16 workload, validated on BW1000.
+    Includes a MetaX specialization for the BF16 workload, validated on C550.
   for:
     - vllm.models.deepseek_v32.common.kernels.fused_q
   labels:
@@ -2803,6 +2804,20 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: ple_gate_norm
+  description: Fuses grouped RMS normalization and PLE gating for Qwen4Exp inference.
+    Returns the gated value and its grouped RMS-normalized result.
+  for:
+  - vllm.models.qwen4_exp.common.ops.ple.ple_gate
+  labels:
+  - fused
+  - vLLM
+  - Qwen4Exp
+  - NoCPU
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
 - id: qsa_prepare
   description: 'Horizontally-fused Qwen4Exp QSA prepare: Gemma RMSNorm and MRoPE for
     the
