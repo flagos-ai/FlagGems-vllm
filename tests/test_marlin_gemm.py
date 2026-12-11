@@ -15,19 +15,26 @@
 import inspect
 import random
 import sys
+import types
 from itertools import product
 
 import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.ops.marlin_gemm import UINT4B8_ID
+from flaggems_vllm.ops.marlin_gemm import UINT4_ID, UINT4B8_ID
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+IS_NVIDIA = flaggems_vllm.vendor_name == "nvidia"
+
 marlin_gemm = flaggems_vllm.marlin_gemm
 _marlin_gemm = sys.modules[marlin_gemm.__module__]._marlin_gemm
+_HAS_DEVICE = (
+    flaggems_vllm.device != "cpu"
+    and flaggems_vllm.runtime.torch_device_fn.is_available()
+)
 
 GROUP_SIZE = 128
 
@@ -141,7 +148,7 @@ if cfg.QUICK_MODE:
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 @pytest.mark.parametrize("shape", _marlin_gemm_shapes)
 @pytest.mark.parametrize("dtype,atol", [(torch.float16, 5e-3), (torch.bfloat16, 5e-2)])
 def test_marlin_gemm(shape, dtype, atol):
@@ -159,7 +166,7 @@ def test_marlin_gemm(shape, dtype, atol):
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_with_bias():
     device = flaggems_vllm.device
     a, b_q_weight, b_scales, b_bias, ref = _make_inputs(
@@ -173,7 +180,7 @@ def test_marlin_gemm_with_bias():
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_out_buffer():
     device = flaggems_vllm.device
     a, b_q_weight, b_scales, _, ref = _make_inputs(16, 256, 256, torch.float16, device)
@@ -187,7 +194,7 @@ def test_marlin_gemm_out_buffer():
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_unsupported_quant_type():
     device = flaggems_vllm.device
     a, b_q_weight, b_scales, _, _ = _make_inputs(16, 256, 256, torch.float16, device)
@@ -196,7 +203,7 @@ def test_marlin_gemm_unsupported_quant_type():
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_unsupported_act_order():
     device = flaggems_vllm.device
     a, b_q_weight, b_scales, _, _ = _make_inputs(16, 256, 256, torch.float16, device)
@@ -206,7 +213,7 @@ def test_marlin_gemm_unsupported_act_order():
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 @pytest.mark.parametrize("shape", [(1, 320, 896), (3, 192, 640), (33, 192, 384)])
 @pytest.mark.parametrize("dtype,atol", [(torch.float16, 5e-3), (torch.bfloat16, 5e-2)])
 def test_marlin_gemm_odd_group_count_with_bias_and_out(shape, dtype, atol):
@@ -233,31 +240,189 @@ def _marlin_quantize_compat(helpers, w, quant_type, group_size):
     return helpers.marlin_quantize(w, quant_type, group_size)
 
 
+class _TorchMarlinHelpers:
+    """Pure-PyTorch Marlin quantization/packing helpers for non-NVIDIA tests.
+
+    Mirrors vLLM's Marlin INT4 weight, scale, zero-point, and bias layouts so
+    non-NVIDIA backends validate all GPTQ/AWQ paths against PyTorch without
+    importing ``vllm``.
+    """
+
+    scalar_types = types.SimpleNamespace(uint4=UINT4_ID, uint4b8=UINT4B8_ID)
+
+    @staticmethod
+    def _get_scale_perms():
+        scale_perm = [i + 8 * j for i in range(8) for j in range(8)]
+        scale_perm_single = [
+            2 * i + j for i in range(4) for j in (0, 1, 8, 9, 16, 17, 24, 25)
+        ]
+        return scale_perm, scale_perm_single
+
+    @classmethod
+    def marlin_permute_scales(cls, s, size_k, size_n, group_size):
+        scale_perm, scale_perm_single = cls._get_scale_perms()
+        perm = (
+            scale_perm
+            if (group_size < size_k and group_size != -1)
+            else scale_perm_single
+        )
+        return s.reshape(-1, len(perm))[:, perm].reshape(-1, size_n).contiguous()
+
+    @classmethod
+    def marlin_permute_bias(cls, bias):
+        origin_shape = bias.shape
+        _, scale_perm_single = cls._get_scale_perms()
+        out = bias.reshape(-1, len(scale_perm_single))[:, scale_perm_single]
+        return out.reshape(*origin_shape).contiguous()
+
+    @staticmethod
+    def marlin_make_workspace_new(device):
+        props = flaggems_vllm.runtime.torch_device_fn.get_device_properties(device)
+        cores = (
+            getattr(props, "multi_processor_count", None)
+            or getattr(props, "cube_core_num", None)
+            or 64
+        )
+        return torch.zeros(cores * 4, dtype=torch.int32, device=device)
+
+    @staticmethod
+    def marlin_make_empty(device):
+        return torch.empty(0, dtype=torch.int32, device=device)
+
+    @staticmethod
+    def get_weight_perm(num_bits):
+        assert num_bits == 4
+        perm_list = []
+        for i in range(32):
+            col = i // 4
+            perm1 = []
+            for block in (0, 1):
+                for row in (
+                    2 * (i % 4),
+                    2 * (i % 4) + 1,
+                    2 * (i % 4 + 4),
+                    2 * (i % 4 + 4) + 1,
+                ):
+                    perm1.append(16 * row + col + 8 * block)
+            for j in range(4):
+                perm_list.extend(p + 256 * j for p in perm1)
+        interleave = [0, 2, 4, 6, 1, 3, 5, 7]
+        perm = torch.tensor(perm_list, dtype=torch.long)
+        return perm.reshape(-1, len(interleave))[:, interleave].reshape(-1)
+
+    @staticmethod
+    def _pack_int4_cols(q_w):
+        vals = q_w.to(torch.int64).reshape(q_w.shape[0], -1, 8)
+        shifts = torch.arange(8, device=q_w.device, dtype=torch.int64) * 4
+        return (vals << shifts).sum(dim=-1).to(torch.int32).contiguous()
+
+    @classmethod
+    def marlin_weights(cls, q_w, size_k, size_n, num_bits, perm):
+        assert num_bits == 4
+        tile = 16
+        w = q_w.reshape(size_k // tile, tile, size_n // tile, tile)
+        w = w.permute(0, 2, 1, 3).reshape(size_k // tile, size_n * tile)
+        perm_dev = perm.to(device=q_w.device, dtype=torch.long)
+        w = w.reshape(-1, perm_dev.numel())[:, perm_dev].reshape(w.shape)
+        return cls._pack_int4_cols(w)
+
+    @classmethod
+    def _marlin_zero_points(cls, zp, num_groups, size_n):
+        scale_perm, _ = cls._get_scale_perms()
+        zp = zp.reshape(-1, len(scale_perm))[:, scale_perm]
+        interleave = [0, 2, 4, 6, 1, 3, 5, 7]
+        zp = zp.reshape(-1, len(interleave))[:, interleave].reshape(num_groups, size_n)
+        return cls._pack_int4_cols(zp.contiguous())
+
+    @staticmethod
+    def quantize_weights(w, quant_type, group_size, zero_points=False):
+        orig_dtype = w.dtype
+        size_k, size_n = w.shape
+        gs = size_k if group_size == -1 else group_size
+        grouped = w.reshape(-1, gs, size_n).permute(1, 0, 2).reshape(gs, -1)
+
+        max_val = grouped.max(dim=0, keepdim=True).values
+        min_val = grouped.min(dim=0, keepdim=True).values
+        if zero_points:
+            w_s = (max_val - min_val).clamp(min=1e-5) / 15.0
+            w_zp = torch.round((min_val / w_s).abs()).clamp(0, 15).int()
+            w_q = (torch.round(grouped / w_s).int() + w_zp).clamp(0, 15)
+            w_ref = (w_q - w_zp).to(orig_dtype) * w_s
+        else:
+            w_s = torch.maximum((max_val / 7.0).abs(), (min_val / -8.0).abs())
+            w_q = torch.round(grouped / w_s).int().clamp(-8, 7)
+            w_ref = w_q.to(orig_dtype) * w_s
+            w_q = w_q + 8
+            w_zp = None
+
+        w_q = (
+            w_q.reshape(gs, -1, size_n)
+            .permute(1, 0, 2)
+            .reshape(size_k, size_n)
+            .contiguous()
+        )
+        w_ref = (
+            w_ref.reshape(gs, -1, size_n)
+            .permute(1, 0, 2)
+            .reshape(size_k, size_n)
+            .contiguous()
+        )
+        w_s = w_s.reshape(-1, size_n).contiguous()
+        if w_zp is not None:
+            w_zp = w_zp.reshape(-1, size_n).contiguous()
+        return w_ref, w_q, w_s, w_zp
+
+    @classmethod
+    def marlin_quantize(cls, w, quant_type, group_size):
+        size_k, size_n = w.shape
+        gs = size_k if group_size == -1 else group_size
+        w_ref, q_w, s, _ = cls.quantize_weights(w, quant_type, gs, zero_points=False)
+        marlin_q_w = cls.marlin_weights(q_w, size_k, size_n, 4, cls.get_weight_perm(4))
+        marlin_s = cls.marlin_permute_scales(s, size_k, size_n, gs)
+        return w_ref, marlin_q_w, marlin_s
+
+    @classmethod
+    def awq_marlin_quantize(cls, w, quant_type, group_size):
+        size_k, size_n = w.shape
+        gs = size_k if group_size == -1 else group_size
+        num_groups = size_k // gs
+        w_ref, q_w, s, zp = cls.quantize_weights(w, quant_type, gs, zero_points=True)
+        marlin_q_w = cls.marlin_weights(q_w, size_k, size_n, 4, cls.get_weight_perm(4))
+        marlin_s = cls.marlin_permute_scales(s, size_k, size_n, gs)
+        marlin_zp = cls._marlin_zero_points(zp, num_groups, size_n)
+        return w_ref, marlin_q_w, marlin_s, marlin_zp
+
+
 @pytest.fixture
 def vllm_marlin_helpers():
-    pytest.importorskip("vllm")
-    from vllm.model_executor.layers.quantization.utils import (
-        marlin_utils,
-        marlin_utils_test,
-    )
+    # Only compare against vLLM's native CUDA marlin_gemm on NVIDIA.
+    # Non-NVIDIA backends compare solely against PyTorch using pure-PyTorch
+    # Marlin layout helpers so tests do not depend on vLLM runtime packages.
+    if IS_NVIDIA:
+        pytest.importorskip("vllm")
+        from vllm.model_executor.layers.quantization.utils import (
+            marlin_utils,
+            marlin_utils_test,
+            quant_utils,
+        )
+        from vllm.scalar_type import scalar_types
 
-    from baseline.marlin_gemm import native
+        from baseline.marlin_gemm import native
 
-    native_op = native()
-    if native_op is None or not hasattr(torch.ops._C, "marlin_gemm"):
-        native_op = None
-    return native_op, marlin_utils, marlin_utils_test
+        native_op = native()
+        if native_op is None or not hasattr(torch.ops._C, "marlin_gemm"):
+            native_op = None
+        return native_op, marlin_utils, marlin_utils_test, quant_utils, scalar_types
+
+    helpers = _TorchMarlinHelpers()
+    return None, helpers, helpers, helpers, helpers.scalar_types
 
 
 def _make_gptq_inputs(
-    w, quant_type, group_size, helpers, marlin_utils, permutation=None
+    w, quant_type, group_size, helpers, marlin_utils, quant_utils, permutation=None
 ):
-    from vllm.model_executor.layers.quantization.utils.quant_utils import (
-        quantize_weights,
-    )
-
     full_k, n = w.shape
-    ref, codes, scales, _ = quantize_weights(w, quant_type, group_size)
+    ref, codes, scales, _ = quant_utils.quantize_weights(w, quant_type, group_size)
     g_idx = perm = None
     if permutation is not None:
         # Assign group IDs before shuffling K. Sorting a local shard can leave
@@ -276,7 +441,7 @@ def _make_gptq_inputs(
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "scheme,group_size,shape,act_order,is_k_full",
@@ -296,18 +461,16 @@ def _make_gptq_inputs(
 def test_marlin_gemm_vllm_int4(
     vllm_marlin_helpers, dtype, scheme, group_size, shape, act_order, is_k_full
 ):
-    from vllm.scalar_type import scalar_types
-
-    native, marlin_utils, fixtures = vllm_marlin_helpers
+    native, marlin_utils, fixtures, quant_utils, scalar_types = vllm_marlin_helpers
     m, n, k = shape
-    a = torch.randn((m, k + 16), device="cuda", dtype=dtype)[:, 8 : k + 8]
+    a = torch.randn((m, k + 16), device=flaggems_vllm.device, dtype=dtype)[:, 8 : k + 8]
     w = torch.randn((k, n), device=a.device, dtype=dtype)
     bias = torch.randn(n, device=a.device, dtype=dtype)
     if scheme == "gptq":
         quant_type = scalar_types.uint4b8
         permutation = torch.randperm(k, device=w.device) if act_order else None
         w_ref, weights, scales, g_idx, perm = _make_gptq_inputs(
-            w, quant_type, group_size, fixtures, marlin_utils, permutation
+            w, quant_type, group_size, fixtures, marlin_utils, quant_utils, permutation
         )
         zeros = None
     else:
@@ -360,21 +523,26 @@ def test_marlin_gemm_vllm_int4(
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_marlin_gemm_vllm_gptq_partial_groups(vllm_marlin_helpers, dtype):
-    from vllm.scalar_type import scalar_types
-
-    _, marlin_utils, fixtures = vllm_marlin_helpers
+    _, marlin_utils, fixtures, quant_utils, scalar_types = vllm_marlin_helpers
     m, n, k = 3, 256, 256
     full_k, group_size = 384, 128
-    generator = torch.Generator(device="cuda").manual_seed(0)
-    a = torch.randn((m, k), device="cuda", dtype=dtype, generator=generator)
+    device = flaggems_vllm.device
+    generator = torch.Generator(device=device).manual_seed(0)
+    a = torch.randn((m, k), device=device, dtype=dtype, generator=generator)
     w = torch.randn((full_k, n), device=a.device, dtype=dtype, generator=generator)
     quant_type = scalar_types.uint4b8
     permutation = torch.randperm(full_k, generator=torch.Generator().manual_seed(1))
     ref_w, weights, scales, local_groups, perm = _make_gptq_inputs(
-        w, quant_type, group_size, fixtures, marlin_utils, permutation[:k].to(w.device)
+        w,
+        quant_type,
+        group_size,
+        fixtures,
+        marlin_utils,
+        quant_utils,
+        permutation[:k].to(w.device),
     )
     kwargs = dict(
         a=a,
@@ -403,11 +571,9 @@ def test_marlin_gemm_vllm_gptq_partial_groups(vllm_marlin_helpers, dtype):
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_vllm_positional_api(vllm_marlin_helpers):
-    from vllm.scalar_type import scalar_types
-
-    native, marlin_utils, fixtures = vllm_marlin_helpers
+    native, marlin_utils, fixtures, _, scalar_types = vllm_marlin_helpers
     if native is not None:
         actual_params = inspect.signature(marlin_gemm).parameters.values()
         native_params = inspect.signature(native).parameters.values()
@@ -416,7 +582,7 @@ def test_marlin_gemm_vllm_positional_api(vllm_marlin_helpers):
         ]
 
     k = n = 128
-    a = torch.randn((1, k), dtype=torch.float16, device="cuda")
+    a = torch.randn((1, k), dtype=torch.float16, device=flaggems_vllm.device)
     w = torch.randn((k, n), dtype=a.dtype, device=a.device)
     quant_type = scalar_types.uint4b8
     w_ref, weights, scales, *_ = _marlin_quantize_compat(fixtures, w, quant_type, -1)
