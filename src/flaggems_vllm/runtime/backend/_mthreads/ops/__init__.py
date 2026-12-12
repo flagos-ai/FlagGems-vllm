@@ -116,6 +116,42 @@ from flaggems_vllm.runtime.backend._mthreads.ops.watermark import (
     draft_watermarking_mask,
 )
 
+try:
+    import triton.experimental.tle as tle_api
+    from triton.experimental.tle.language.gpu import (
+        BlockEncoding as _tle_block_encoding,
+    )
+    from triton.experimental.tle.language.gpu import (
+        SlicedEncoding as _tle_sliced_encoding,
+    )
+
+    _ = (_tle_block_encoding, _tle_sliced_encoding)
+    _HAS_MTHREADS_MLA_TLE = tle_api.is_tle_supported(
+        (
+            "extract_tile",
+            "load",
+            "gpu.alloc",
+            "gpu.alloc_barrier",
+            "gpu.alloc_barriers",
+            "gpu.barrier_arrive",
+            "gpu.barrier_wait",
+            "gpu.local_ptr",
+            "gpu.set_layout",
+            "gpu.warp_specialize",
+            "gpu.wgmma",
+            "gpu.wgmma_wait",
+        )
+    )
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError):
+    _HAS_MTHREADS_MLA_TLE = False
+
+if _HAS_MTHREADS_MLA_TLE:
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache import (
+        flash_mla_with_kvcache,
+    )
+else:
+    from flaggems_vllm.ops.flash_mla_with_kvcache import flash_mla_with_kvcache
+
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_fp8",
@@ -127,6 +163,7 @@ __all__ = [
     "dsv41_o_proj",
     "flash_attn_varlen_func_w8a8_fp8",
     "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
