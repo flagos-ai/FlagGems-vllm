@@ -633,8 +633,150 @@ def test_flash_mla_int8_auto_splits(batch, varlen):
 )
 def test_flash_mla_int8_tle_capability_guard(monkeypatch):
     vendor = importlib.import_module(PPU_MLA_MODULE)
-    assert vendor.is_ppu_tle_supported(vendor.PPU_W8A8_DENSE_TLE_PRIMITIVES)
-    tensors = make_dense_int8_inputs(1, 16, 64)
+    tle_available = vendor.is_ppu_tle_supported(vendor.PPU_W8A8_DENSE_TLE_PRIMITIVES)
+    assert isinstance(tle_available, bool)
+
+    if tle_available:
+        tensors_tle = make_dense_int8_inputs(2, 32, 129, queries=1)
+        handle_tle, _ = vendor.prepare_flash_mla_with_kvcache_w8a8(
+            *tensors_tle, causal=True
+        )
+        assert handle_tle.use_tle
+
+    # Force the pure-Triton stock-FlagTree fallback regardless of compiler build.
     monkeypatch.setattr(vendor, "is_ppu_tle_supported", lambda _primitives: False)
-    with pytest.raises(RuntimeError, match="#1502, #1782, #1783"):
-        vendor.prepare_flash_mla_with_kvcache_w8a8(*tensors)
+    for batch, heads, length, queries, splits, ragged in (
+        (1, 16, 64, 1, 1, False),
+        (3, 17, 129, 2, 4, True),
+        (2, 64, 193, 1, 1, False),
+    ):
+        tensors = make_dense_int8_inputs(
+            batch, heads, length, queries=queries, ragged=ragged, strided=True, seed=314
+        )
+        handle, (output, lse) = vendor.prepare_flash_mla_with_kvcache_w8a8(
+            *tensors, causal=True, num_splits=splits
+        )
+        assert not handle.use_tle
+        assert output.is_contiguous() and lse.is_contiguous()
+        expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
+        gems_assert_close(
+            output.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL
+        )
+        gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not PPU_MLA_SUPPORTED, reason="backend has no matching INT8 MLA path"
+)
+@pytest.mark.parametrize("queries", [1, 2])
+@pytest.mark.parametrize("splits", [1, 4])
+def test_flash_mla_int8_api_parity_and_unbind(queries, splits):
+    vendor = importlib.import_module(PPU_MLA_MODULE)
+    tensors = make_dense_int8_inputs(
+        4, 32, 193, queries=queries, ragged=True, strided=True, seed=1707
+    )
+    q, qr, kv, kr, qs, ks, table, lengths = tensors
+    expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
+    host_lengths = [int(v) for v in lengths.tolist()]
+
+    out = torch.empty((4, queries, 32, 512), dtype=qr.dtype, device=q.device)
+    lse = torch.empty((4, 32, queries), dtype=torch.float32, device=q.device)
+    actual_out, actual_lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        *tensors,
+        tile_scheduler_metadata=object(),
+        num_splits=torch.tensor([splits], dtype=torch.int32, device=q.device),
+        causal=True,
+        out=out,
+        lse=lse,
+    )
+    assert actual_out is out and actual_lse is lse
+    gems_assert_close(
+        actual_out.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL
+    )
+    gems_assert_close(actual_lse, expected_lse, torch.float32, atol=2e-4)
+
+    # Prepared handle supports run_initial=False, host length certificates, out/lse, and unbind().
+    out2 = torch.full_like(out, 7.0)
+    lse2 = torch.full_like(lse, 7.0)
+    handle, (init_out, init_lse) = vendor.prepare_flash_mla_with_kvcache_w8a8(
+        *tensors,
+        causal=True,
+        num_splits=splits,
+        out=out2,
+        lse=lse2,
+        initial_cache_seqlens=host_lengths,
+        max_cache_seqlens=[table.shape[1] * 64] * 4,
+        run_initial=False,
+    )
+    assert init_out is out2 and init_lse is lse2
+    assert torch.all(out2 == 7.0) and torch.all(lse2 == 7.0)
+    replay_out, replay_lse = handle()
+    assert replay_out is out2 and replay_lse is lse2
+    gems_assert_close(
+        replay_out.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL
+    )
+    gems_assert_close(replay_lse, expected_lse, torch.float32, atol=2e-4)
+
+    out3 = torch.empty_like(out)
+    lse3 = torch.empty_like(lse)
+    override_out, override_lse = handle(out=out3, lse=lse3)
+    assert override_out is out3 and override_lse is lse3
+    gems_assert_close(
+        override_out.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL
+    )
+    gems_assert_close(override_lse, expected_lse, torch.float32, atol=2e-4)
+
+    handle.unbind()
+    assert handle.tensors is None
+    with pytest.raises(RuntimeError, match="unbound"):
+        handle()
+
+    with pytest.raises(TypeError, match="num_splits"):
+        flaggems_vllm.flash_mla_with_kvcache_w8a8(*tensors, num_splits=True)
+    with pytest.raises(TypeError, match="softmax_scale"):
+        flaggems_vllm.flash_mla_with_kvcache_w8a8(*tensors, softmax_scale=True)
+    with pytest.raises(ValueError, match="contiguous"):
+        flaggems_vllm.flash_mla_with_kvcache_w8a8(
+            *tensors,
+            lse=torch.empty_strided(
+                (4, 32, queries), (1, 4, 128), dtype=torch.float32, device=q.device
+            ),
+        )
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not PPU_MLA_SUPPORTED, reason="backend has no matching INT8 MLA path"
+)
+@pytest.mark.parametrize("queries,splits", [(1, 1), (2, 1), (2, 4)])
+def test_flash_mla_int8_cuda_graph(queries, splits):
+    tensors = make_dense_int8_inputs(
+        4, 32, 256, queries=queries, extra_pages=2, seed=1734
+    )
+    q, qr, kv, kr, qs, ks, table, lengths = tensors
+    out = torch.empty((4, queries, 32, 512), dtype=qr.dtype, device=q.device)
+    lse = torch.empty((4, 32, queries), dtype=torch.float32, device=q.device)
+
+    # Warm up Triton compilation before graph capture.
+    flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        *tensors, num_splits=splits, causal=True, out=out, lse=lse
+    )
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_out, captured_lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+            *tensors, num_splits=splits, causal=True, out=out, lse=lse
+        )
+    assert captured_out is out and captured_lse is lse
+
+    # Mutate cache_seqlens in-place (including zero and partial pages) and replay.
+    lengths.copy_(
+        torch.tensor([0, 65, 193, 320], dtype=torch.int32, device=lengths.device)
+    )
+    graph.replay()
+    torch.cuda.synchronize()
+    expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
+    gems_assert_close(out.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL)
+    gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)

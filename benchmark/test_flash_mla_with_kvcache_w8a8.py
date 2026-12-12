@@ -275,7 +275,12 @@ class DenseInt8MLABenchmark(base.Benchmark):
             )
             handle, _ = importlib.import_module(
                 PPU_MLA_MODULE
-            ).prepare_flash_mla_with_kvcache_w8a8(*tensors, causal=True)
+            ).prepare_flash_mla_with_kvcache_w8a8(
+                *tensors,
+                causal=True,
+                initial_cache_seqlens=lengths,
+                max_cache_seqlens=lengths,
+            )
             metadata, _ = get_mla_metadata()
             inputs = DenseInt8MLAInputs(
                 handle,
