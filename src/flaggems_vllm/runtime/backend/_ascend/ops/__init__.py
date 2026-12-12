@@ -56,6 +56,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.deepseek_v4_attention_fused_q_kv_
 from flaggems_vllm.runtime.backend._ascend.ops.dequantize_and_gather_k_cache import (
     dequantize_and_gather_k_cache,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8 import (
+    flash_mla_sparse_fwd_w8a8,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_w8a8,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -278,6 +284,8 @@ __all__ = [
     "dequantize_and_gather_k_cache",
     "dispatch_fused_moe_kernel",
     "draft_watermarking_mask",
+    "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache_w8a8",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",

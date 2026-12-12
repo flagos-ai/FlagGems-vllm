@@ -893,7 +893,7 @@ ops:
   stages:
   - alpha: '5.3'
 - id: flash_mla_sparse_fwd_w8a8
-  description: Sparse MLA decoding with per-token FP8 NoPE and BF16 RoPE query and
+  description: Sparse MLA decoding with per-token 8-bit NoPE and BF16 RoPE query and
     shared key/value.
   for:
   - flash_mla_sparse_fwd_w8a8
