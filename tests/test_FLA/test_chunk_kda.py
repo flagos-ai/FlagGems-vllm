@@ -1398,17 +1398,15 @@ def test_chunk_kda_with_fused_gate_fwd_matches_torch_reference(T, H, K, V, dtype
     if (
         flaggems_vllm.vendor_name == "ascend"
         and T == 32768
-        and os.environ.get("FG_KDA_ASCEND_DEVICE_BOUND") != "1"
+        and os.environ.get("FG_KDA_ASCEND_SHARED_DEVICE") == "1"
     ):
-        # A shared NPU (conftest could not bind an exclusive card, e.g. because
-        # the pipeline opted in with FG_KDA_ASCEND_SHARED_DEVICE=1, or the box
-        # has no idle card) allows the 32K fused-gate pass to overrun the AICore
-        # watchdog (507014).  With an exclusive card -- which tests/conftest.py
-        # arranges for plain ``pytest`` -- the row runs and passes.
+        # A caller that declares a shared NPU (``FG_KDA_ASCEND_SHARED_DEVICE=1``)
+        # cannot run the 32K fused-gate pass safely: a co-tenant on the same card
+        # makes it overrun the AICore watchdog (507014).  The default is to run
+        # the row -- the CI runner isolates devices on its own.
         pytest.skip(
-            "910B: no exclusive NPU bound; the 32K fused-gate pass can trip the"
-            " AICore watchdog (507014). Bind a card (ASCEND_RT_VISIBLE_DEVICES)"
-            " or leave the exclusivity hook enabled"
+            "910B: FG_KDA_ASCEND_SHARED_DEVICE=1 declared; the 32K fused-gate"
+            " pass can trip the AICore watchdog (507014)"
         )
     q, k, v, raw_g, raw_beta, A_log, g_bias, h0 = _make_fused_gate_kda_inputs(
         seq_len=T, heads=H, key_dim=K, value_dim=V, dtype=dtype

@@ -116,7 +116,18 @@ def vendor_silu_and_mul_quant(x, scale):
     out_dtype = module.fp8_dtype(x.device)
     d = x.shape[-1] // 2
     out = torch.empty(x.shape[:-1] + (d,), dtype=out_dtype, device=x.device)
-    op(out, x, scale)
+    try:
+        op(out, x, scale)
+    except RuntimeError as exc:
+        # Vendors that ship the wrapper but not the fp8 kernel (the PPU stack
+        # raises "act_and_mul_quant_kernel_fp8_type not implemented for
+        # 'Float8_e4m3fnuz'") hit this path; ``benchmark/base.py`` treats it as
+        # the documented vendor-unsupported degrade rather than a failure.
+        if "not implemented for" in str(exc) or "not supported" in str(exc):
+            raise NotImplementedError(
+                f"vendor fused silu_and_mul_quant cannot run this dtype: {exc}"
+            ) from exc
+        raise
     return out
 
 
