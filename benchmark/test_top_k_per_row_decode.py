@@ -23,6 +23,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from tools.vllm_reference import load_vllm_custom_op
 
 from . import base
 
@@ -32,26 +33,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 # --- vLLM's own kernel as the baseline, non-TLE Triton path as fallback ---
-try:
-    import vllm._custom_ops  # noqa: F401 — loads torch.ops._C
-
-    # Import alone does not prove the op exists; check the symbol (hasattr, not
-    # dir(): torch.ops._C resolves lazily).
-    if not hasattr(torch.ops._C, "top_k_per_row_decode"):
-        raise AttributeError("vLLM build exposes no top_k_per_row_decode")
-
-    def _vllm_top_k_per_row_decode(
-        logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-    ):
-        torch.ops._C.top_k_per_row_decode(
-            logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-        )
-
-    HAS_VLLM = True
-except (ImportError, AttributeError, RuntimeError):
-    # RuntimeError: vLLM raises it at import when two platform plugins are active.
-    HAS_VLLM = False
-    _vllm_top_k_per_row_decode = None
+_vllm_top_k_per_row_decode, _VLLM_UNAVAILABLE_REASON = load_vllm_custom_op(
+    "top_k_per_row_decode"
+)
+HAS_VLLM = _vllm_top_k_per_row_decode is not None
 
 
 def _torch_topk_ref(
@@ -119,6 +104,61 @@ def test_top_k_per_row_decode():
     bench = TopKPerRowDecodeBenchmark(
         op_name="top_k_per_row_decode",
         torch_op=baseline_op,
+        gems_op=flaggems_vllm.top_k_per_row_decode,
+        dtypes=[torch.float32],
+    )
+    bench.run()
+
+
+def _decode_row_lengths_reference(
+    logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+):
+    """Normalize only metadata for the native baseline; never derive row ends."""
+    lengths = seq_lens.contiguous().view(-1)
+    if HAS_VLLM:
+        return _vllm_top_k_per_row_decode(
+            logits, 1, lengths, indices, num_rows, stride0, stride1, top_k
+        )
+    # Explicit device-side Torch reference when the native binary is absent.
+    positions = torch.arange(logits.shape[1], device=logits.device)
+    masked = logits.masked_fill(positions[None, :] >= lengths[:, None], -float("inf"))
+    selected = masked.topk(top_k, dim=-1, sorted=False).indices
+    indices.copy_(
+        torch.where(selected < lengths[:, None], selected, -1).to(torch.int32)
+    )
+
+
+class TopKPerRowDecodeLengthsBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "num_rows, vocab_size, next_n, top_k"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (8, 1536, 2, 512),
+            (128, 1536, 2, 512),
+            (128, 4096, 2, 512),
+            (8, 129280, 2, 512),
+        ]
+
+    def get_input_iter(self, dtype):
+        for rows, width, next_n, k in self.shapes:
+            torch.manual_seed(42)
+            logits = torch.randn((rows, width), dtype=dtype, device=self.device)
+            lengths = (
+                torch.arange(rows, device=self.device, dtype=torch.int32)
+                .remainder(4)
+                .mul(127)
+                .add(271)
+                .reshape(-1, next_n)
+            )
+            output = torch.empty((rows, k), dtype=torch.int32, device=self.device)
+            yield (logits, next_n, lengths, output, rows, *logits.stride(), k)
+
+
+@pytest.mark.top_k_per_row_decode
+def test_top_k_per_row_decode_lengths():
+    bench = TopKPerRowDecodeLengthsBenchmark(
+        op_name="top_k_per_row_decode",
+        torch_op=_decode_row_lengths_reference,
         gems_op=flaggems_vllm.top_k_per_row_decode,
         dtypes=[torch.float32],
     )

@@ -24,6 +24,7 @@ import torch
 
 import flaggems_vllm
 from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode as _generic_impl
+from tools.vllm_reference import load_vllm_custom_op
 
 from . import conftest as cfg
 
@@ -46,26 +47,10 @@ else:
     TOP_K_LIST = [64, 128, 256, 512, 1024]
 
 # --- vLLM's own kernel as reference (optional) ---
-try:
-    import vllm._custom_ops  # noqa: F401 — loads torch.ops._C
-
-    # Import alone does not prove the op exists; check the symbol (hasattr, not
-    # dir(): torch.ops._C resolves lazily).
-    if not hasattr(torch.ops._C, "top_k_per_row_decode"):
-        raise AttributeError("vLLM build exposes no top_k_per_row_decode")
-
-    def _vllm_top_k_per_row_decode(
-        logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-    ):
-        torch.ops._C.top_k_per_row_decode(
-            logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-        )
-
-    HAS_VLLM = True
-except (ImportError, AttributeError, RuntimeError):
-    # RuntimeError: vLLM raises it at import when two platform plugins are active.
-    HAS_VLLM = False
-    _vllm_top_k_per_row_decode = None
+_vllm_top_k_per_row_decode, _VLLM_UNAVAILABLE_REASON = load_vllm_custom_op(
+    "top_k_per_row_decode"
+)
+HAS_VLLM = _vllm_top_k_per_row_decode is not None
 
 
 def check_topk_values_match(logits, indices_test, indices_ref, top_k):
@@ -109,8 +94,11 @@ def _torch_topk_ref(
     for i in range(num_rows):
         batch_id = i // next_n
         batch_offset = i % next_n
-        seq_len = seq_lens[batch_id]
-        row_len = seq_len - next_n + batch_offset + 1
+        lengths = seq_lens.reshape(-1)
+        if lengths.numel() == num_rows:
+            row_len = int(lengths[i])
+        else:
+            row_len = max(0, int(lengths[batch_id]) - next_n + batch_offset + 1)
         row_slice = logits[i, :row_len]
         k = min(top_k, row_len)
         _, topk_idx = torch.topk(row_slice, k, largest=True, sorted=False)
@@ -275,7 +263,7 @@ def test_logits_in_a_narrow_band():
 
 
 @pytest.mark.top_k_per_row_decode
-@pytest.mark.skipif(not HAS_VLLM, reason="vLLM is not installed")
+@pytest.mark.skipif(not HAS_VLLM, reason=_VLLM_UNAVAILABLE_REASON)
 @pytest.mark.parametrize(
     "vocab_size, top_k", [(129280, 1024), (32768, 512), (4096, 64)]
 )
@@ -331,3 +319,147 @@ def test_backend_override_matches_reference(batch_size, vocab_size, top_k):
     _torch_topk_ref(logits_ref, next_n, seq_lens, indices_ref, num_rows, s0, s1, k)
 
     assert check_topk_values_match(logits, indices, indices_ref, k)
+
+
+@pytest.mark.top_k_per_row_decode
+@pytest.mark.parametrize("impl", [flaggems_vllm.top_k_per_row_decode, _generic_impl])
+@pytest.mark.parametrize("length_dtype", [torch.int32])
+@pytest.mark.parametrize("contract", ["request", "request_column", "row", "row_matrix"])
+@pytest.mark.parametrize("layout", ["contiguous", "strided_lengths", "strided_logits"])
+def test_decode_length_contract_graph(impl, length_dtype, contract, layout):
+    """Repeated compressed ends are per-row bounds, not request-end lengths."""
+    next_n, rows, width, k = 2, 8, 1536, 512
+    request_ends = torch.tensor([1, 512, 513, 601], dtype=length_dtype)
+    row_ends = torch.tensor([0, 1, 511, 512, 513, 513, 600, 601], dtype=length_dtype)
+    values = request_ends if contract.startswith("request") else row_ends
+    if contract == "row_matrix":
+        values = values.view(-1, next_n)
+    elif contract == "request_column":
+        values = values.view(-1, 1)
+    lengths = values.to(device)
+    if layout == "strided_lengths":
+        storage = torch.full(
+            (lengths.numel() * 2 + 2,), -77, dtype=length_dtype, device=device
+        )
+        lengths = storage[1:-1:2].view(lengths.shape)
+        lengths.copy_(values)
+    else:
+        storage = None
+    logits = (
+        torch.arange(width, dtype=torch.float32, device=device).expand(rows, -1).clone()
+    )
+    if layout == "strided_logits":
+        backing = torch.full((rows, width * 2 + 8), -9999.0, device=device)
+        backing[:, : width * 2 : 2].copy_(logits)
+        logits = backing[:, : width * 2 : 2]
+    output_storage = torch.full((rows + 2, k), -12345, dtype=torch.int32, device=device)
+    output = output_storage[1:-1]
+    args = (logits, next_n, lengths, output, rows, *logits.stride(), k)
+
+    def check():
+        # Independent CPU oracle: these logits are strictly monotonic. No
+        # ordering between selected indices is required by the public API.
+        ends = lengths.cpu().reshape(-1).tolist()
+        actual = output.cpu().tolist()
+        for row, selected in enumerate(actual):
+            end = (
+                ends[row]
+                if len(ends) == rows
+                else max(0, ends[row // next_n] - next_n + row % next_n + 1)
+            )
+            assert sorted(i for i in selected if i >= 0) == list(
+                range(max(0, end - k), end)
+            )
+            assert selected[min(end, k) :] == [-1] * max(0, k - end)
+        assert bool((output_storage[0] == -12345).all())
+        assert bool((output_storage[-1] == -12345).all())
+
+    impl(*args)
+    check()
+    if not hasattr(torch, "cuda") or not torch.cuda.is_available():
+        return  # Accelerator numerical coverage above; CUDA Graph is optional.
+    # Warm the exact entry on a side stream before capture, including any
+    # metadata copy. Replay must consume new lengths and overwrite old output.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        impl(*args)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        impl(*args)
+    for updated in (values.flip(0), values):
+        lengths.copy_(updated)
+        old_logits = logits.clone()
+        old_lengths = lengths.clone()
+        old_storage = storage.clone() if storage is not None else None
+        output.fill_(-12345)
+        graph.replay()
+        check()
+        assert torch.equal(logits, old_logits)
+        assert torch.equal(lengths, old_lengths)
+        if storage is not None:
+            assert torch.equal(storage, old_storage)
+
+
+@pytest.mark.top_k_per_row_decode
+@pytest.mark.parametrize("next_n", [1, 3])
+@pytest.mark.parametrize("per_row", [False, True])
+def test_decode_query_counts(next_n, per_row):
+    rows, width, k = 4 * next_n, 4096, 64
+    lengths = torch.tensor([1, 63, 65, 103], dtype=torch.int32, device=device)
+    if per_row:
+        lengths = lengths[:, None].expand(-1, next_n).clone()
+    logits = torch.randn(rows, width, dtype=torch.float32, device=device)
+    output = torch.full((rows, k), -12345, dtype=torch.int32, device=device)
+    expected = torch.empty_like(output)
+    args = (logits, next_n, lengths, output, rows, *logits.stride(), k)
+    flaggems_vllm.top_k_per_row_decode(*args)
+    _torch_topk_ref(logits, next_n, lengths, expected, rows, *logits.stride(), k)
+    assert check_topk_values_match(logits, output, expected, k)
+
+
+@pytest.mark.top_k_per_row_decode
+@pytest.mark.parametrize(
+    "shape,next_n", [((3,), 2), ((2, 2, 2), 2), ((8,), 0), ((8,), 3)]
+)
+def test_decode_invalid_lengths_before_write(shape, next_n):
+    logits = torch.zeros((8, 1536), device=device)
+    output = torch.full((8, 512), -12345, dtype=torch.int32, device=device)
+    lengths = torch.zeros(shape, dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="seq_lens|num_rows"):
+        _generic_impl(logits, next_n, lengths, output, 8, *logits.stride(), 512)
+    assert bool((output == -12345).all())
+
+
+@pytest.mark.top_k_per_row_decode
+@pytest.mark.parametrize("next_n", [1, 2])
+def test_decode_empty_rows(next_n):
+    logits = torch.empty((0, 1536), device=device)
+    lengths = torch.empty((0, next_n), dtype=torch.int32, device=device)
+    output = torch.empty((0, 512), dtype=torch.int32, device=device)
+    assert (
+        _generic_impl(logits, next_n, lengths, output, 0, *logits.stride(), 512) is None
+    )
+
+
+@pytest.mark.top_k_per_row_decode
+@pytest.mark.parametrize("rows,width", [(128, 1536), (8, 65536), (8, 262144)])
+def test_decode_per_row_batched_widths(rows, width):
+    next_n, k = 2, 512
+    logits = (
+        torch.arange(width, dtype=torch.float32, device=device)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    ends = [0, 271, 511, 512, 513, 601, 1024, width] * (rows // 8)
+    lengths = torch.tensor(ends, dtype=torch.int32, device=device).view(-1, next_n)
+    output = torch.full((rows, k), -12345, dtype=torch.int32, device=device)
+    flaggems_vllm.top_k_per_row_decode(
+        logits, next_n, lengths, output, rows, *logits.stride(), k
+    )
+    for end, selected in zip(ends, output.cpu().tolist()):
+        assert sorted(i for i in selected if i >= 0) == list(
+            range(max(0, end - k), end)
+        )
+        assert selected[min(end, k) :] == [-1] * max(0, k - end)
