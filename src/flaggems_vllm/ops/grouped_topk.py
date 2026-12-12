@@ -23,6 +23,11 @@ from flaggems_vllm import runtime
 from flaggems_vllm.utils import libtuner, tl_extra_shim
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
+if runtime.device.vendor_name == "metax":
+    from flaggems_vllm.runtime.backend._metax.grouped_topk_materialization import (
+        materialized_topk,
+    )
+
 
 def backend_tle_enabled():
     from flaggems_vllm.runtime import backend, device
@@ -1635,8 +1640,14 @@ def _grouped_topk_fused_select_kernel(
     )
 
 
-def _validate_padding(scores, bias, is_padding, n_group, topk_group, topk):
-    if runtime.device.vendor_name != "nvidia" or scores.device.type != "cuda":
+def _validate_padding(
+    scores, bias, is_padding, n_group, topk_group, topk, *, sigmoid_mode="native"
+):
+    vendor = runtime.device.vendor_name
+    supports_padding = vendor == "nvidia" or (
+        vendor == "metax" and sigmoid_mode == "fp32_then_input"
+    )
+    if not supports_padding or scores.device.type != "cuda":
         raise NotImplementedError("grouped_topk padding requires NVIDIA CUDA")
     rows, experts = scores.shape
     if (
@@ -1681,15 +1692,31 @@ def grouped_topk(
     bias: torch.Tensor,
     scoring_func: int = 0,
     is_padding: Optional[torch.Tensor] = None,
+    *,
+    sigmoid_mode: str = "native",
 ):
-    """Route scores; optional CUDA padding rows emit zero weights and -1 IDs."""
+    """Route scores. Padding rows emit zero weights and -1 IDs.
+
+    The default sigmoid_mode uses the native scoring path. On MetaX,
+    fp32_then_input rounds FP32 sigmoid probabilities to the input dtype
+    before bias and selection. Unsupported configurations of this mode
+    raise NotImplementedError.
+    """
     logger.debug("GEMS GROUPED TOPK")
     if scores.ndim != 2:
         raise ValueError("scores must be a 2D Tensor")
     num_tokens, num_experts = scores.shape
     has_padding = is_padding is not None
     if has_padding:
-        _validate_padding(scores, bias, is_padding, n_group, topk_group, topk)
+        _validate_padding(
+            scores,
+            bias,
+            is_padding,
+            n_group,
+            topk_group,
+            topk,
+            sigmoid_mode=sigmoid_mode,
+        )
     if num_experts % n_group != 0:
         raise ValueError("num_experts must be divisible by n_group")
     if n_group > 32:
@@ -1698,6 +1725,23 @@ def grouped_topk(
         raise ValueError("topk should be smaller than or equal to 32 for now")
     if scoring_func not in (0, 1):
         raise ValueError("scoring_func must be 0 (none) or 1 (sigmoid)")
+
+    if sigmoid_mode == "fp32_then_input":
+        if runtime.device.vendor_name != "metax":
+            raise NotImplementedError("fp32_then_input requires MetaX")
+        return materialized_topk(
+            scores,
+            bias,
+            n_group,
+            topk_group,
+            topk,
+            renormalize,
+            routed_scaling_factor,
+            scoring_func,
+            is_padding,
+        )
+    if sigmoid_mode != "native":
+        raise ValueError(f"Unknown sigmoid materialization: {sigmoid_mode}")
 
     if bias.ndim != 1:
         bias = bias.flatten()
