@@ -1,18 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""PPU MoE unpermute with native storage semantics and software FP8 rounding.
+"""PPU MoE unpermute using Python dispatch and Triton kernels.
 
-Backend registration selects this implementation only on T-Head. NVIDIA and
-MUSA keep their original kernels, launchers and tuning configurations.
+Preserves native storage semantics and software FP8 rounding. Compiled kernels
+are cached, while storage, aliases and the current stream are checked per call.
 """
 
-import logging
 from threading import RLock
 
 import torch
 import triton
 import triton.language as tl
-from triton import knobs as triton_knobs
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.moe_unpermute import (
@@ -290,142 +288,90 @@ def _unpermute_tiled(
     )
 
 
+def _prune_stream_configs(configs, named_args, **kwargs):
+    # Small top-k needs fewer CTAs; large top-k needs enough independent
+    # requests to hide the gather latency without excessive register pressure.
+    k = named_args["K"]
+    output_bytes = named_args["N"] * named_args["H"] * named_args["OUT"].element_size()
+    if k == 2 and output_bytes > 16777216:
+        # Output/reset traffic pushes the working set past the cache-resident
+        # regime. A whole-row CTA wins in a warm loop but loses with resets.
+        return [config for config in configs if config.kwargs["B"] == 512]
+    return [
+        config
+        for config in configs
+        if (config.kwargs["B"] >= 1024 if k <= 2 else config.kwargs["B"] <= 1024)
+    ]
+
+
+@libentry()
+@libtuner(
+    configs=runtime.get_tuned_config("thead_moe_unpermute"),
+    key=["N", "H", "K", "EP"],
+    prune_configs_by={"early_config_prune": _prune_stream_configs},
+    use_cuda_graph=True,
+    cache_version="reset-aware-v1",
+)
+@triton.jit
+def _unpermute_stream(
+    Y,
+    W,
+    INV,
+    OFF,
+    OUT,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    L: tl.constexpr,
+    EP: tl.constexpr,
+    ROWS: tl.constexpr,
+    USE_PTX: tl.constexpr,
+    B: tl.constexpr,
+):
+    if K <= 2:
+        token = tl.program_id(0)
+        block = tl.program_id(1)
+    else:
+        # Finish the hidden slices of eight nearby tokens before moving to
+        # the next group, improving locality for both gathered rows and stores.
+        tiles: tl.constexpr = triton.cdiv(H, B)
+        pid = tl.program_id(0)
+        first = pid // (8 * tiles) * 8
+        group_size = tl.minimum(N - first, 8)
+        within = pid % (8 * tiles)
+        token = first + within % group_size
+        block = within // group_size
+    h = block * B + tl.arange(0, B)
+    width: tl.constexpr = (
+        H
+        // (128 // OUT.dtype.element_ty.primitive_bitwidth)
+        * (128 // OUT.dtype.element_ty.primitive_bitwidth)
+    )
+    limit = tl.load(OFF + L) if EP else ROWS
+    cache: tl.constexpr = (
+        ".cg"
+        if K == 2 and N * H * OUT.dtype.element_ty.primitive_bitwidth > 134217728
+        else ""
+    )
+    acc = tl.full((B,), 0, tl.float32)
+    for j in tl.static_range(K):
+        row = tl.load(INV + token * K + j)
+        valid = (row >= 0) & (row < limit) & (row < ROWS)
+        weight = tl.load(W + token * K + j, valid, other=0.0)
+        value = tl.load(
+            Y + row * width + h,
+            valid & (h < width),
+            other=0.0,
+            cache_modifier=cache,
+        ).to(tl.float32)
+        acc = tl.where(valid, tl.fma(weight, value, acc), acc)
+    tl.store(OUT + token * H + h, acc.to(OUT.dtype.element_ty), h < width)
+
+
 # Cache only code and shape/alignment constants. Storage, alias decisions,
 # tensor addresses and the current stream are checked anew on every call.
 _launchers = {}
 _compile_lock = RLock()
-_host_prepare = None
-_get_current_device = getattr(
-    torch._C, "_cuda_getDevice", runtime.torch_device_fn.current_device
-)
-_get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
-
-
-# CPU metadata only: no device reads, device allocation or kernel launch.
-# Keep the source here so this optional extension belongs entirely to T-Head.
-_HOST_SOURCE = r"""
-#include <torch/csrc/autograd/python_variable.h>
-#include <pybind11/pybind11.h>
-#include <cstdint>
-#include <limits>
-
-namespace py = pybind11;
-
-static bool plain_tensor(py::handle obj) {
-    // Tensor subclasses can override Python metadata access. Keep their
-    // existing Python entry semantics rather than bypassing those overrides.
-    return THPVariable_CheckExact(obj.ptr());
-}
-
-static int64_t available(const at::Tensor& t) {
-    const __int128 bytes = static_cast<__int128>(t.storage().nbytes())
-        - static_cast<__int128>(t.storage_offset()) * t.element_size();
-    if (bytes < 0 || bytes > std::numeric_limits<int64_t>::max()) return -1;
-    return static_cast<int64_t>(bytes);
-}
-
-static bool readable(const at::Tensor& t, __int128 bytes) {
-    return bytes >= 0 && bytes <= available(t);
-}
-
-static py::object prepare(py::handle out_obj, py::handle y_obj,
-                          py::handle w_obj, py::handle inv_obj,
-                          py::handle off_obj) {
-    const bool ep = !off_obj.is_none();
-    if (!plain_tensor(out_obj) || !plain_tensor(y_obj)
-        || !plain_tensor(w_obj) || !plain_tensor(inv_obj)
-        || (ep && !plain_tensor(off_obj))) return py::none();
-    const auto& out = THPVariable_Unpack(out_obj.ptr());
-    const auto& y = THPVariable_Unpack(y_obj.ptr());
-    const auto& w = THPVariable_Unpack(w_obj.ptr());
-    const auto& inv = THPVariable_Unpack(inv_obj.ptr());
-    const at::Tensor* off = ep ? &THPVariable_Unpack(off_obj.ptr()) : nullptr;
-    if (!out.is_cuda() || out.dim() < 2 || y.dim() < 1 || w.dim() < 2
-        || (ep && off->dim() < 1)) return py::none();
-    for (const at::Tensor* t : {&out, &y, &w, &inv, off}) {
-        if (!t) continue;
-        if (t->device() != out.device() || t->layout() != c10::kStrided
-            || t->is_neg() || t->is_conj()) return py::none();
-    }
-    if (y.scalar_type() != out.scalar_type()) return py::none();
-    switch (out.scalar_type()) {
-        case at::ScalarType::Half:
-        case at::ScalarType::BFloat16:
-        case at::ScalarType::Float:
-        case at::ScalarType::Float8_e4m3fn:
-        case at::ScalarType::Float8_e5m2:
-        case at::ScalarType::Byte: break;
-        default: return py::none();
-    }
-    const int64_t n = out.size(0), h = out.size(1), k = w.size(1);
-    const int64_t size = out.element_size();
-    if ((static_cast<__int128>(y.size(-1)) * size) % 16 != 0
-        || n == 0 || h == 0 || h % 4 != 0) return py::none();
-    const int64_t width = h / (16 / size) * (16 / size);
-    if (width == 0) return py::none();
-    const int64_t local = ep ? off->size(0) - 1 : 0;
-    if (local < 0) return py::none();
-    const __int128 output_bytes = static_cast<__int128>(n) * h * size;
-    const __int128 route_bytes = static_cast<__int128>(n) * k * 4;
-    const __int128 offset_bytes = ep ? (static_cast<__int128>(local) + 1) * 8 : 0;
-    const int64_t y_bytes = available(y);
-    if (y_bytes < 0 || !readable(out, output_bytes)
-        || !readable(w, route_bytes) || !readable(inv, route_bytes)
-        || (ep && !readable(*off, offset_bytes))) return py::none();
-    const int64_t rows = y_bytes / (static_cast<__int128>(width) * size);
-    const uintptr_t yp = reinterpret_cast<uintptr_t>(y.const_data_ptr());
-    const uintptr_t wp = reinterpret_cast<uintptr_t>(w.const_data_ptr());
-    const uintptr_t ip = reinterpret_cast<uintptr_t>(inv.const_data_ptr());
-    const uintptr_t op = ep ? reinterpret_cast<uintptr_t>(off->const_data_ptr()) : 0;
-    const uintptr_t target = reinterpret_cast<uintptr_t>(out.const_data_ptr());
-    const __int128 end = static_cast<__int128>(target) + output_bytes;
-    auto overlaps = [&](uintptr_t ptr, __int128 bytes) {
-        return bytes > 0 && ptr < end
-            && target < static_cast<__int128>(ptr) + bytes;
-    };
-    if (overlaps(yp, y_bytes) || overlaps(wp, route_bytes)
-        || overlaps(ip, route_bytes) || overlaps(op, offset_bytes)) return py::none();
-    py::object off_address = ep ? py::object(py::int_(op)) : py::none();
-    py::object off_alignment = ep ? py::object(py::bool_(op % 16 == 0)) : py::none();
-    auto addresses = py::make_tuple(yp, wp, ip, off_address, target);
-    auto alignment = py::make_tuple(yp % 16 == 0, wp % 16 == 0, ip % 16 == 0,
-                                     off_alignment, target % 16 == 0);
-    auto key = py::make_tuple(out.device().index(), out_obj.attr("dtype"),
-                             n, h, k, local, ep, rows, alignment);
-    return py::make_tuple(key, addresses);
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("prepare", &prepare);
-}
-"""
-
-
-def _python_metadata(*args):
-    return None
-
-
-def _initialize_host_prepare():
-    global _host_prepare
-    with _compile_lock:
-        if _host_prepare is None:
-            try:
-                from torch.utils.cpp_extension import load_inline
-
-                _host_prepare = load_inline(
-                    name="_fg_thead_moe_unpermute_host",
-                    cpp_sources=_HOST_SOURCE,
-                    extra_cflags=["-O3"],
-                    with_cuda=False,
-                    no_implicit_headers=True,
-                ).prepare
-            except Exception as exc:
-                logging.getLogger(__name__).warning(
-                    "PPU moe_unpermute metadata bridge unavailable; "
-                    "using Python validation: %s",
-                    exc,
-                )
-                _host_prepare = _python_metadata
 
 
 def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=None):
@@ -435,7 +381,7 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=
         key = (out.device.index, out.dtype, n, h, k, local, ep, rows, alignment)
     runner = _launchers.get(key)
     if runner is None:
-        if _get_current_device() != out.device.index:
+        if runtime.torch_device_fn.current_device() != out.device.index:
             with runtime.torch_device_fn.device(out.device):
                 return _prepare_launcher(
                     y, w, inv, off, out, n, h, k, local, rows, addresses, key
@@ -447,6 +393,16 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=
                 fp8 = out.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
                 lookup = fp8 and n * h >= 1048576
                 tiled = out.dtype == torch.uint8 and k >= 4 and n * h >= 16777216
+                # All element offsets below are proven to fit signed i32. Keep
+                # FP8/UINT8 conversions, small inputs and wide storage on
+                # their original general kernels.
+                stream = (
+                    out.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                    and h >= 1024
+                    and n * h >= 1048576
+                    and k <= 8
+                    and max(rows * h, n * h, n * k) < 2147483648
+                )
                 e4 = out.dtype == torch.float8_e4m3fn
                 if fp8:
                     entry = _unpermute_fp8_lookup if lookup else _unpermute_fp8
@@ -455,6 +411,8 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=
                         out = triton.reinterpret(out, tl.uint8)
                 elif tiled:
                     entry = _unpermute_tiled
+                elif stream:
+                    entry = _unpermute_stream
                 if w.dtype != torch.float32:
                     w = triton.reinterpret(w, tl.float32)
                 if inv.dtype != torch.int32:
@@ -462,11 +420,16 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=
                 if ep and off.dtype != torch.int64:
                     off = triton.reinterpret(off, tl.int64)
                 constants = (n, h, k, local, ep, rows, e4 if lookup else False)
-                grid_fn = lambda meta: (
-                    triton.cdiv(n, meta["T"]) if tiled else n,
-                    triton.cdiv(h, meta["B"]),
-                    1,
-                )
+
+                def grid_fn(meta):
+                    if stream and k > 2:
+                        return (n * triton.cdiv(h, meta["B"]), 1, 1)
+                    return (
+                        triton.cdiv(n, meta["T"]) if tiled else n,
+                        triton.cdiv(h, meta["B"]),
+                        1,
+                    )
+
                 compiled, meta = entry.run(
                     y,
                     w,
@@ -483,31 +446,6 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=
                 if tiled:
                     runner.constants = (*runner.constants, meta["T"])
                 runner.grid = grid_fn(meta)
-                launcher = compiled.run
-                # This is FlagTree's PPU launcher ABI, not the NVIDIA binding.
-                # Retain the full launcher for other versions, descriptors,
-                # scratch allocations, and active instrumentation hooks.
-                direct = (
-                    type(launcher).__module__ == "triton.backends.ppu.driver"
-                    and getattr(launcher, "global_scratch_size", 1) == 0
-                    and getattr(launcher, "profile_scratch_size", 1) == 0
-                    and not any(
-                        str(s).startswith("tensordesc")
-                        for s in compiled.src.signature.values()
-                    )
-                )
-                runner.native_launch = launcher.launch if direct else None
-                runner.native_args = (
-                    compiled.function,
-                    getattr(launcher, "launch_cooperative_grid", False),
-                    getattr(launcher, "launch_pdl", False),
-                    None,
-                    None,
-                    compiled.packed_metadata,
-                    None,
-                    None,
-                    None,
-                )
                 runner.launch_config = dict(
                     kernel=compiled.name, grid=runner.grid, **meta
                 )
@@ -518,25 +456,13 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key=
 
 
 def _run_prepared(runner, addresses, device):
-    if _get_current_device() != device:
+    if runtime.torch_device_fn.current_device() != device:
         with runtime.torch_device_fn.device(device):
             return _run_prepared(runner, addresses, device)
-    stream = (
-        _get_raw_stream(device)
-        if _get_raw_stream is not None
-        else runtime.torch_device_fn.current_stream(device).cuda_stream
-    )
-    args = (*addresses, *runner.constants)
-    enter = triton_knobs.runtime.launch_enter_hook
-    exit = triton_knobs.runtime.launch_exit_hook
-    if (
-        runner.native_launch is not None
-        and (enter is None or type(enter) is triton_knobs.HookChain and not enter.calls)
-        and (exit is None or type(exit) is triton_knobs.HookChain and not exit.calls)
-    ):
-        runner.native_launch(*runner.grid, stream, *runner.native_args, *args)
-    else:
-        runner(*args, stream=stream)
+    stream = runtime.torch_device_fn.current_stream(device).cuda_stream
+    # Use Triton's supported launcher so it manages hooks, scratch buffers and
+    # the PPU launch ABI. Only code is cached; pointers and stream are current.
+    runner(*addresses, *runner.constants, stream=stream)
 
 
 def _launch(y, w, inv, off, out, n, h, k, local, rows, addresses):
@@ -577,36 +503,6 @@ def moe_unpermute(
     Native out-of-storage/cross-device accesses remain unsupported. Routing
     indices/offset values must describe valid readable storage, as in vLLM.
     """
-    if runtime.device.vendor_name == "thead":
-        if _host_prepare is None:
-            _initialize_host_prepare()
-        prepared = _host_prepare(
-            out,
-            permuted_hidden_states,
-            topk_weights,
-            inv_permuted_idx,
-            expert_first_token_offset,
-        )
-        if prepared is not None:
-            key, addresses = prepared
-            runner = _launchers.get(key)
-            if runner is None:
-                runner = _prepare_launcher(
-                    permuted_hidden_states,
-                    topk_weights,
-                    inv_permuted_idx,
-                    expert_first_token_offset,
-                    out,
-                    key[2],
-                    key[3],
-                    key[4],
-                    key[5],
-                    key[7],
-                    addresses,
-                    key,
-                )
-            _run_prepared(runner, addresses, key[0])
-            return
     y, w, inv, off = (
         permuted_hidden_states,
         topk_weights,
@@ -692,7 +588,7 @@ def moe_unpermute(
         if off is not None:
             off = _snapshot_if_overlap(off, target, output_bytes, offset_bytes)
         addresses = None
-    if _get_current_device() == device.index:
+    if runtime.torch_device_fn.current_device() == device.index:
         _launch(y, w, inv, off, out, n, h, k, local, rows, addresses)
     else:
         with runtime.torch_device_fn.device(device):

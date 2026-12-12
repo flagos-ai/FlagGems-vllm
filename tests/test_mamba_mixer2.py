@@ -19,14 +19,18 @@ import torch
 
 import flaggems_vllm as gems
 from baseline import mamba_mixer2 as workload
-from flaggems_vllm.ops.mamba_mixer2 import convolution
 from tests import conftest as cfg
 
-if gems.vendor_name in ("hygon", "ascend"):
+if gems.vendor_name in ("hygon", "ascend", "thead"):
     # Exercise the same public entry that vLLM callers use.
     from flaggems_vllm import mamba_mixer2, mamba_mixer2_forward
 else:
     from flaggems_vllm.ops.mamba_mixer2 import mamba_mixer2, mamba_mixer2_forward
+
+if gems.vendor_name == "thead":
+    from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import convolution
+else:
+    from flaggems_vllm.ops.mamba_mixer2 import convolution
 
 _IS_NVIDIA = gems.vendor_name == "nvidia"
 _TEST_DEVICE = gems.device
