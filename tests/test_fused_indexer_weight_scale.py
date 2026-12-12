@@ -373,7 +373,9 @@ def test_fused_indexer_weight_scale_unsupported(weights_shape, q_scale_shape):
     weights = torch.empty(weights_shape, device=flaggems_vllm.device)
     q_scale = torch.empty(q_scale_shape, device=flaggems_vllm.device)
     expected_error = (
-        ValueError if flaggems_vllm.vendor_name == "metax" else NotImplementedError
+        ValueError
+        if flaggems_vllm.vendor_name in ("hygon", "metax")
+        else NotImplementedError
     )
     with pytest.raises(expected_error):
         flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.125)
@@ -384,7 +386,9 @@ def test_fused_indexer_weight_scale_unsupported_dtype():
     weights = torch.ones((4, 32), dtype=torch.float64, device=flaggems_vllm.device)
     q_scale = torch.ones((4, 32, 1), device=flaggems_vllm.device)
     expected_error = (
-        TypeError if flaggems_vllm.vendor_name == "metax" else NotImplementedError
+        TypeError
+        if flaggems_vllm.vendor_name in ("hygon", "metax")
+        else NotImplementedError
     )
     with pytest.raises(expected_error):
         flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.125)
