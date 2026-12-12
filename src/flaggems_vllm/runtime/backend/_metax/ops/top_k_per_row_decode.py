@@ -181,11 +181,28 @@ def _blocks_per_row(num_rows):
 
 
 def top_k_per_row_decode(
-    logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+    logits,
+    next_n,
+    seq_lens,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    mask_negative_infinity=False,
 ):
-    if ensure_tle():
+    if not mask_negative_infinity and ensure_tle():
         # Read by the generic host dispatch on this very call.
         _generic.MULTIPLE_BLOCKS_PER_ROW_CONFIG = _blocks_per_row(num_rows)
     return _generic.top_k_per_row_decode(
-        logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+        logits,
+        next_n,
+        seq_lens,
+        indices,
+        num_rows,
+        stride0,
+        stride1,
+        top_k,
+        mask_negative_infinity=mask_negative_infinity,
     )
