@@ -2846,32 +2846,9 @@ _GATE_WARPS = int(os.environ.get("FG_KDA_GATE_WARPS", str(_GATE_WARPS_DEFAULT)))
 _GATE_ROW_BLOCK = int(
     os.environ.get(
         "FG_KDA_GATE_ROW_BLOCK",
-        (
-            "16384"
-            if (_is_ascend_like() or _is_hcu_device())
-            else ("4096" if _is_maca_device() else "2048")
-        ),
+        "16384" if _is_ascend_like() else ("4096" if _is_maca_device() else "2048"),
     )
 )
-
-
-def _hygon_gate_block(hd: int) -> int:
-    """Ask the Hygon backend for its fused gate+beta row tile.
-
-    The vendor module owns the measured plan (see
-    ``runtime/backend/_hygon/FLA/chunk_kda.py:gate_row_block``); a missing
-    module or hook falls back to the shared default.
-    """
-    import importlib
-
-    try:
-        mod = importlib.import_module(
-            "flaggems_vllm.runtime.backend._hygon.FLA.chunk_kda"
-        )
-        fn = getattr(mod, "gate_row_block", None)
-        return int(fn(hd)) if fn is not None else 0
-    except Exception:  # noqa: BLE001 - a vendor hook must never break the op
-        return 0
 
 
 # Below this token count the per-program row tile is too small to pay for its
@@ -2998,10 +2975,6 @@ def _launch_gate_row(
     # requires 2105344 bits while 1572864 bits available"), so the Ascend tile
     # is capped by bytes rather than by rows.
     block = _GATE_ROW_BLOCK
-    if _is_hcu_device():
-        # BW1000 wants the 16-row tile at HD=512 (measured: 0.957 -> 1.008 at
-        # 2048 -> 16384); the vendor module owns that number.
-        block = max(block, _hygon_gate_block(hd))
     if _is_ascend_like() and hd >= 1024:
         block = min(block, 8192)
     bt = min(16, max(1, block // hd))

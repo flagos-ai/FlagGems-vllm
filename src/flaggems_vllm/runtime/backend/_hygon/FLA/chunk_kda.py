@@ -89,37 +89,7 @@ __all__ = [
     "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
-    "gate_row_block",
 ]
-
-# =============================================================================
-# Fused gate + beta row plan (consulted by the shared launcher)
-# =============================================================================
-
-GATE_ROW_BLOCK = 16384
-
-
-def gate_row_block(hd: int) -> int:
-    """Gate+beta row tile the BW1000 wants per program (in elements).
-
-    Swept through ``FG_KDA_GATE_ROW_BLOCK`` on the acceptance benchmark
-    (``-m fused_kda_gate_beta --level core``; T=8192/32768, H=8, D=64,
-    fp16+bf16, speedup vs the H100 ruler):
-
-    =======  ===========  ===============
-    block    rows x cols  compared speedup
-    =======  ===========  ===============
-    2048     4 x 512      0.957 - 1.014
-    8192     16 x 512     1.007 - 1.064
-    16384    16 x 512     1.008 - 1.064
-    =======  ===========  ===============
-
-    The shared kernel caps a tile at 16 rows, so 16384 ties 8192 at HD=512 and
-    still gives 4 rows at HD=4096; the four-warp launch is left alone (8 warps
-    measured ~5% slower on the HCU's 64-lane wavefronts).
-    """
-    del hd  # one block size covers both HD=512 and HD=4096 under the row cap
-    return GATE_ROW_BLOCK
 
 
 # =============================================================================
