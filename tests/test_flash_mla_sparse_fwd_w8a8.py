@@ -450,3 +450,520 @@ def test_mthreads_v32_nan_in_unselected_sentinel(rows, cache_component):
     expected = mthreads_sparse_reference(reference_inputs)
     output, lse = run()
     assert_mthreads_sparse_accuracy((output[:3], lse[:3]), expected, output_atol=2e-3)
+
+
+PPU_SPARSE_SUPPORTED = (
+    "flash_mla_sparse_fwd_w8a8"
+    in dict(flaggems_vllm.runtime.backend.get_customized_ops())
+    and flaggems_vllm.vendor_name == "thead"
+)
+
+
+def quantize_sparse_int8(x, *, power_of_two=False):
+    scale = x[..., :512].float().abs().amax(-1, keepdim=True) / 127
+    if power_of_two:
+        scale = torch.where(scale > 0, torch.exp2(torch.ceil(torch.log2(scale))), 1.0)
+    else:
+        scale = scale.clamp_min(1e-12 / 127)
+    content = (x[..., :512].float() / scale).round().clamp(-127, 127).to(torch.int8)
+    rope = (x[..., 512:].float() / scale).to(x.dtype)
+    return content, rope, scale
+
+
+def make_sparse_decode_inputs(lengths, queries, heads, topk, dtype, rope_dim=64):
+    torch.manual_seed(0)
+    batch = len(lengths)
+    padded = math.ceil(max(lengths) / 256) * 256
+    device = flaggems_vllm.device
+    q = torch.randn(batch, queries, heads, 512 + rope_dim, dtype=dtype, device=device)
+    q, qr, qs = quantize_sparse_int8(q)
+    native_q = (torch.cat((q.float(), qr.float()), -1) * qs).to(dtype)
+    pages = batch * padded // 64
+    kv = torch.empty((pages, 64, 512), dtype=torch.int8, device=device)
+    kr = torch.empty((pages, 64, rope_dim), dtype=dtype, device=device)
+    ks = torch.empty((pages, 64, 1), dtype=torch.float32, device=device)
+    native_kv = torch.empty((pages, 64, 1, 512 + rope_dim), dtype=dtype, device=device)
+    # Chunk fixture construction to bound temporary memory on long ragged cases.
+    for start in range(0, pages, 1024):
+        part = slice(start, min(start + 1024, pages))
+        source = torch.randn_like(native_kv[part, :, 0])
+        v, r, s = quantize_sparse_int8(source)
+        kv[part], kr[part], ks[part] = v, r, s
+        native_kv[part, :, 0] = (torch.cat((v.float(), r.float()), -1) * s).to(dtype)
+    ids = torch.full((batch, queries, topk), -1, dtype=torch.int32)
+    generator = torch.Generator().manual_seed(0)
+    for i, length in enumerate(lengths):
+        if length < padded:
+            kr.view(batch, padded, rope_dim)[i, length:] = torch.nan
+            ks.view(batch, padded)[i, length:] = torch.nan
+            native_kv.view(batch, padded, 512 + rope_dim)[i, length:] = torch.nan
+        for j in range(queries):
+            visible = length - queries + j + 1
+            chosen = torch.randperm(visible, generator=generator)[:topk]
+            ids[i, j, : len(chosen)] = i * padded + chosen
+    return (q, qr, kv, kr, qs, ks, ids.to(device)), native_q, native_kv
+
+
+def check_sparse_decode_sample(
+    native_q, native_cache, indices, scale, sink, lengths, candidate, baseline
+):
+    from tests.test_flash_mla_sparse_fwd import FlashmlaSparseTestKit
+
+    # Power-of-two scales reconstruct the INT8 fixture exactly in BF16.
+    rows = (
+        torch.linspace(0, native_q.shape[0] - 1, min(native_q.shape[0], 16))
+        .long()
+        .tolist()
+    )
+    dim = native_q.shape[-1]
+    for i in rows:
+        ids = indices[i, 0].long()
+        topk = ids.numel()
+        cache = native_cache.view(-1, dim)[
+            ids.clamp(0, native_cache.numel() // dim - 1)
+        ].cpu()
+        valid = ((ids >= 0) & (ids < native_cache.numel() // dim)).cpu()
+        local_ids = (
+            torch.arange(topk, dtype=torch.int32)
+            .masked_fill(~valid, -1)
+            .view(1, 1, topk)
+        )
+        y, _, lse = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+            1,
+            topk,
+            native_q.shape[2],
+            1,
+            dim,
+            topk,
+            native_q[i].cpu(),
+            cache[:, None],
+            local_ids,
+            scale,
+            512,
+            None if sink is None else sink.cpu(),
+            None if lengths is None else lengths[i : i + 1].cpu(),
+        )
+        for out, logsum in (candidate, baseline):
+            gems_assert_close(out[i, 0].cpu(), y[0], out.dtype, atol=0.002)
+            gems_assert_close(logsum[i, :, 0].cpu(), lse[0], torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+@pytest.mark.parametrize(
+    "queries,heads,topk", [(1, 16, 1), (2, 32, 129), (2, 65, 137), (1, 128, 257)]
+)
+@pytest.mark.parametrize("rope_dim", [0, 64])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_sparse_decode_ppu(queries, heads, topk, rope_dim, dtype):
+    from tests.test_flash_mla_sparse_fwd import FlashmlaSparseTestKit
+
+    inputs, _, _ = make_sparse_decode_inputs(
+        [79, 215, 302], queries, heads, topk, dtype, rope_dim
+    )
+    q, qr, kv, kr, qs, ks, indices = inputs
+    indices[0] = -1
+    indices[2, :, 3::5] = kv.shape[0] * 64
+    if topk > 1:
+        indices[2, :, 1] = indices[2, :, 0]
+    lengths = torch.tensor(
+        [topk, 0, max(1, topk - 5)], device=q.device, dtype=torch.int32
+    )
+    sink = torch.randn(heads, device=q.device)
+    sink[0], sink[1] = torch.inf, -torch.inf
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        *inputs, softmax_scale=0.0625, attn_sink=sink, topk_length=lengths
+    )
+    rows = 3 * queries
+    dim = 512 + rope_dim
+    expected, _, expected_lse = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        rows,
+        kv.shape[0] * 64,
+        heads,
+        1,
+        dim,
+        topk,
+        (torch.cat((q.float(), qr.float()), -1) * qs).view(rows, heads, dim).cpu(),
+        (torch.cat((kv.float(), kr.float()), -1) * ks).view(-1, 1, dim).cpu(),
+        indices.view(rows, 1, topk).cpu(),
+        0.0625,
+        512,
+        sink.cpu(),
+        lengths.repeat_interleave(queries).cpu(),
+    )
+    gems_assert_close(
+        out.float().view_as(expected).cpu(), expected.float(), torch.float32, atol=0.008
+    )
+    actual_lse = lse.transpose(1, 2).reshape(rows, heads).cpu()
+    gems_assert_equal(torch.isposinf(actual_lse), torch.isposinf(expected_lse))
+    mask = torch.isfinite(expected_lse)
+    gems_assert_close(actual_lse[mask], expected_lse[mask], torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+@pytest.mark.parametrize("topk", [128, 640])
+def test_sparse_decode_ppu_no_rope_without_lengths(topk):
+    from tests.test_flash_mla_sparse_fwd import FlashmlaSparseTestKit
+
+    inputs, _, _ = make_sparse_decode_inputs([topk] * 4, 1, 64, topk, torch.bfloat16, 0)
+    q, _, kv, _, qs, ks, ids = inputs
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs)
+    expected, _, expected_lse = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        4,
+        kv.shape[0] * 64,
+        64,
+        1,
+        512,
+        topk,
+        (q.float() * qs)[:, 0].cpu(),
+        (kv.float() * ks).view(-1, 1, 512).cpu(),
+        ids.cpu(),
+        512**-0.5,
+        512,
+        None,
+        None,
+    )
+    gems_assert_close(out[:, 0].cpu(), expected, torch.bfloat16, atol=0.002)
+    gems_assert_close(lse[:, :, 0].cpu(), expected_lse, torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+@pytest.mark.parametrize("empty", ["indices", "pages", "batch"])
+def test_sparse_decode_ppu_empty(empty):
+    inputs, _, _ = make_sparse_decode_inputs([8], 2, 16, 7, torch.bfloat16)
+    q, qr, kv, kr, qs, ks, ids = inputs
+    if empty == "indices":
+        ids = ids[..., :0]
+    elif empty == "pages":
+        kv, kr, ks = kv[:0], kr[:0], ks[:0]
+    else:
+        q, qr, qs, ids = q[:0], qr[:0], qs[:0], ids[:0]
+    output, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        q, qr, kv.unsqueeze(2), kr.unsqueeze(2), qs, ks.unsqueeze(2), ids
+    )
+    assert output.shape == q.shape and lse.shape == (q.shape[0], 16, 2)
+    gems_assert_equal(output, to_reference(torch.zeros_like(output)))
+    gems_assert_equal(lse, to_reference(torch.full_like(lse, torch.inf)))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+def test_sparse_decode_ppu_mixed_partitions():
+    batch, heads, topk = 2, 64, 640
+    device = flaggems_vllm.device
+    torch.manual_seed(7)
+    q = torch.randint(-32, 32, (batch, 1, heads, 512), device=device, dtype=torch.int8)
+    kv = torch.randint(-40, 40, (10, 64, 512), device=device, dtype=torch.int8)
+    qs = torch.full((batch, 1, heads, 1), 1 / 256, device=device)
+    ks = torch.full((10, 64, 1), 1 / 256, device=device)
+    ids = torch.arange(topk, device=device, dtype=torch.int32).repeat(batch, 1, 1)
+    ids[0, :, :128] = -1
+    ids[1] = -1
+    # One active partition must rebase its logits after a large key-scale change.
+    ks[4:6] = 4.0
+    qr = torch.empty((*q.shape[:-1], 0), dtype=torch.bfloat16, device=device)
+    kr = torch.empty((*kv.shape[:-1], 0), dtype=torch.bfloat16, device=device)
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(q, qr, kv, kr, qs, ks, ids)
+    keys = (kv.float() * ks).view(topk, 512).cpu()[128:]
+    scores = ((q[0, 0].float() * qs[0, 0]).cpu() @ keys.T) * 512**-0.5
+    gems_assert_close(out[0, 0].cpu(), scores.softmax(-1) @ keys, out.dtype, atol=0.002)
+    gems_assert_close(
+        lse[0, :, 0].cpu(), scores.logsumexp(-1), torch.float32, atol=2e-4
+    )
+    gems_assert_equal(out[1], to_reference(torch.zeros_like(out[1])))
+    gems_assert_equal(lse[1], to_reference(torch.full_like(lse[1], torch.inf)))
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+@pytest.mark.parametrize(
+    "batch,topk,rope",
+    [
+        (4, 8320, 0),
+        (4, 8320, 64),
+        (9, 8320, 0),
+        (64, 2048, 64),
+        (64, 640, 0),
+        (259, 640, 0),
+        (16, 640, 0),
+        (9, 640, 64),
+        (16, 640, 64),
+    ],
+)
+def test_sparse_decode_ppu_replayed_scale_and_indices(batch, topk, rope):
+    from tests.test_flash_mla_sparse_fwd import FlashmlaSparseTestKit
+
+    device = flaggems_vllm.device
+    torch.manual_seed(43)
+    h, n, d = 64, 256, 512 + rope
+    query = torch.randn((batch, 1, h, d), device=device, dtype=torch.bfloat16) * 0.1
+    cache = torch.randn((n // 64, 64, d), device=device, dtype=torch.bfloat16) * 0.1
+    short_no_rope = topk == 640 and batch == 16 and rope == 0
+    if short_no_rope:
+        query += 0.04
+        cache -= 0.03
+    q, qr, qs = quantize_sparse_int8(query, power_of_two=True)
+    v, kr, ks = quantize_sparse_int8(cache, power_of_two=True)
+    ids = torch.randint(n, (batch, 1, topk), device=device, dtype=torch.int32)
+    scale = 0.5 if not rope else 1 / 24
+    args = (q, qr, v, kr, qs, ks, ids, scale)
+    flaggems_vllm.flash_mla_sparse_fwd_w8a8(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*args)
+    check = [0, 1, batch - 1]
+    for update in (False, True):
+        if update:
+            # Force rebasing and change both invalid and duplicate IDs after capture.
+            if short_no_rope:
+                v.neg_()
+            ks[0, 0] = 4.0
+            ids[0, 0, :32] = 0
+            ids[0, 0, 32:64] = n
+            ids[1] = -1
+            ids[-1, 0, -32:] = 0
+        graph.replay()
+        cpu_q = (
+            torch.cat((q[check, 0].float(), qr[check, 0].float()), -1) * qs[check, 0]
+        ).cpu()
+        cpu_k = (torch.cat((v.float(), kr.float()), -1) * ks).view(n, 1, d).cpu()
+        expected, _, logsum = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+            len(check),
+            n,
+            h,
+            1,
+            d,
+            topk,
+            cpu_q,
+            cpu_k,
+            ids[check].cpu(),
+            scale,
+            512,
+            None,
+            None,
+        )
+        gems_assert_close(out[check, 0].cpu(), expected, out.dtype, atol=0.002)
+        gems_assert_close(lse[check, :, 0].cpu(), logsum, torch.float32, atol=0.0002)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+@pytest.mark.parametrize("batch,topk,rope", [(64, 2048, 64), (16, 640, 0)])
+def test_sparse_decode_ppu_non_pow2_scales(batch, topk, rope):
+    from tests.test_flash_mla_sparse_fwd import FlashmlaSparseTestKit
+
+    device = flaggems_vllm.device
+    torch.manual_seed(17)
+    h, n, d = 64, 256, 512 + rope
+    query = torch.randn((batch, 1, h, d), device=device, dtype=torch.bfloat16) * 0.1
+    cache = torch.randn((n // 64, 64, d), device=device, dtype=torch.bfloat16) * 0.1
+    q, qr, qs = quantize_sparse_int8(query, power_of_two=False)
+    v, kr, ks = quantize_sparse_int8(cache, power_of_two=False)
+    ids = torch.randint(n, (batch, 1, topk), device=device, dtype=torch.int32)
+    scale = 0.5 if not rope else d**-0.5
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(q, qr, v, kr, qs, ks, ids, scale)
+    check = [0, batch // 2, batch - 1]
+    cpu_q = (
+        torch.cat((q[check, 0].float(), qr[check, 0].float()), -1) * qs[check, 0]
+    ).cpu()
+    cpu_k = (torch.cat((v.float(), kr.float()), -1) * ks).view(n, 1, d).cpu()
+    expected, _, logsum = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        len(check),
+        n,
+        h,
+        1,
+        d,
+        topk,
+        cpu_q,
+        cpu_k,
+        ids[check].cpu(),
+        scale,
+        512,
+        None,
+        None,
+    )
+    gems_assert_close(out[check, 0].cpu(), expected, out.dtype, atol=0.002)
+    gems_assert_close(lse[check, :, 0].cpu(), logsum, torch.float32, atol=0.0002)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+@pytest.mark.parametrize(
+    "batch,topk,rope",
+    [
+        (4, 640, 0),
+        (4, 8320, 0),
+        (16, 640, 0),
+        (64, 640, 0),
+        (64, 2048, 64),
+        (4, 128, 64),
+    ],
+)
+def test_sparse_decode_ppu_cache_tokens(batch, topk, rope):
+    from tests.test_flash_mla_sparse_fwd import FlashmlaSparseTestKit
+
+    device = flaggems_vllm.device
+    torch.manual_seed(29)
+    h, cache_tokens, d = 64, 237, 512 + rope
+    pages = math.ceil(cache_tokens / 64)
+    padded_tokens = pages * 64
+    query = torch.randn((batch, 1, h, d), device=device, dtype=torch.bfloat16) * 0.1
+    cache = torch.randn((padded_tokens, d), device=device, dtype=torch.bfloat16) * 0.1
+    q, qr, qs = quantize_sparse_int8(query, power_of_two=True)
+    v, kr, ks = quantize_sparse_int8(cache.view(pages, 64, d), power_of_two=True)
+    ids = torch.randint(
+        cache_tokens, (batch, 1, topk), device=device, dtype=torch.int32
+    )
+    ids[0].fill_(-1)
+    ids[1, 0, ::4] = cache_tokens
+    ids[2, 0, ::5] = cache_tokens + 3
+    # Poison padded tail beyond cache_tokens to verify strict bounds masking.
+    ks.view(-1)[cache_tokens:] = float("nan")
+    if rope:
+        kr.view(-1, rope)[cache_tokens:] = float("nan")
+    scale = 0.5 if not rope else d**-0.5
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        q, qr, v, kr, qs, ks, ids, scale, cache_tokens=cache_tokens
+    )
+    assert lse.is_contiguous()
+    assert torch.isfinite(out).all()
+    check = [0, 1, 2, batch - 1]
+    clean_ks = ks.clone()
+    clean_ks.view(-1)[cache_tokens:] = 0.0
+    clean_kr = kr.clone()
+    if rope:
+        clean_kr.view(-1, rope)[cache_tokens:] = 0.0
+    clean_ids = torch.where((ids >= 0) & (ids < cache_tokens), ids, -1)
+    cpu_q = (
+        torch.cat((q[check, 0].float(), qr[check, 0].float()), -1) * qs[check, 0]
+    ).cpu()
+    cpu_k = (
+        (torch.cat((v.float(), clean_kr.float()), -1) * clean_ks)
+        .view(padded_tokens, 1, d)
+        .cpu()
+    )
+    expected, _, logsum = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        len(check),
+        padded_tokens,
+        h,
+        1,
+        d,
+        topk,
+        cpu_q,
+        cpu_k,
+        clean_ids[check].cpu(),
+        scale,
+        512,
+        None,
+        None,
+    )
+    gems_assert_close(out[check, 0].cpu(), expected, out.dtype, atol=0.002)
+    actual_lse = lse[check, :, 0].cpu()
+    gems_assert_equal(torch.isposinf(actual_lse), torch.isposinf(logsum))
+    finite = torch.isfinite(logsum)
+    gems_assert_close(actual_lse[finite], logsum[finite], torch.float32, atol=0.0002)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+def test_sparse_decode_ppu_cache_tokens_and_scale_validation():
+    inputs, _, _ = make_sparse_decode_inputs([128] * 4, 1, 64, 640, torch.bfloat16, 64)
+    q, qr, kv, kr, qs, ks, ids = inputs
+    max_tokens = kv.shape[0] * 64
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs, cache_tokens=0)
+    assert lse.is_contiguous()
+    gems_assert_equal(out, to_reference(torch.zeros_like(out)))
+    gems_assert_equal(lse, to_reference(torch.full_like(lse, torch.inf)))
+    # Verify contiguous LSE on split-K paths (both _sparse_decode and _fixed_decode).
+    _, split_rope_lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs)
+    assert split_rope_lse.is_contiguous()
+    qr0 = torch.empty((*q.shape[:-1], 0), dtype=qr.dtype, device=q.device)
+    kr0 = torch.empty((*kv.shape[:-1], 0), dtype=kr.dtype, device=q.device)
+    _, split_fixed_lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        q, qr0, kv, kr0, qs, ks, ids
+    )
+    assert split_fixed_lse.is_contiguous()
+    for bad_tokens in (True, -1, max_tokens + 1, 1.5):
+        with pytest.raises(ValueError, match="cache_tokens"):
+            flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs, cache_tokens=bad_tokens)
+    for bad_type in (True, False, "0.5"):
+        with pytest.raises(TypeError, match="softmax_scale"):
+            flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs, softmax_scale=bad_type)
+    for bad_val in (0.0, -0.5, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="softmax_scale"):
+            flaggems_vllm.flash_mla_sparse_fwd_w8a8(*inputs, softmax_scale=bad_val)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+@pytest.mark.parametrize(
+    "batch,topk,rope,seed,q_shift,k_shift",
+    [
+        (16, 8320, 0, 1, None, None),
+        (64, 640, 0, 2, None, None),
+        (64, 640, 0, 8, None, None),
+        (64, 640, 0, 13, None, None),
+        (64, 640, 0, 14, None, None),
+        (4, 640, 0, 4, None, None),
+        (64, 640, 0, 0, 0.15, 0.15),
+        (64, 640, 0, 0, 0.15, -0.15),
+        (16, 640, 0, 0, 0.5, 0.5),
+        (64, 2048, 64, 4, 0.2, 0.2),
+    ],
+)
+def test_sparse_decode_ppu_nonzero_mean_multi_seed(
+    batch, topk, rope, seed, q_shift, k_shift
+):
+    from tests.test_flash_mla_sparse_fwd import FlashmlaSparseTestKit
+
+    d = 512 + rope
+    skv = max(256, min(topk, 2048))
+    if q_shift is None:
+        shape = (batch, 64, d, skv, 1, topk, 512, False, False, seed)
+        query, cache, ids, _, _, _, _ = make_sparse_inputs(shape, torch.bfloat16)
+        query = query[:, None]
+        cache = cache[:, 0]
+    else:
+        device = flaggems_vllm.device
+        torch.manual_seed(seed + 100)
+        query = (
+            torch.randn((batch, 1, 64, d), device=device, dtype=torch.bfloat16) * 0.1
+            + q_shift
+        )
+        cache = (
+            torch.randn((skv, d), device=device, dtype=torch.bfloat16) * 0.1 + k_shift
+        )
+        ids = torch.randint(skv, (batch, 1, topk), device=device, dtype=torch.int32)
+    if cache.shape[0] % 64:
+        cache = torch.nn.functional.pad(cache, (0, 0, 0, 64 - cache.shape[0] % 64))
+    q, qr, qs = quantize_sparse_int8(query, power_of_two=True)
+    v, kr, ks = quantize_sparse_int8(cache.view(-1, 64, d), power_of_two=True)
+    scale = 0.5 if not rope else d**-0.5
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(q, qr, v, kr, qs, ks, ids, scale)
+    assert lse.is_contiguous()
+    check = sorted({0, 1, batch // 2, batch - 1})
+    cpu_q = (
+        torch.cat((q[check, 0].float(), qr[check, 0].float()), -1) * qs[check, 0]
+    ).cpu()
+    cpu_k = (
+        (torch.cat((v.float(), kr.float()), -1) * ks).view(cache.shape[0], 1, d).cpu()
+    )
+    expected, _, logsum = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        len(check),
+        cache.shape[0],
+        64,
+        1,
+        d,
+        topk,
+        cpu_q,
+        cpu_k,
+        ids[check].cpu(),
+        scale,
+        512,
+        None,
+        None,
+    )
+    gems_assert_close(out[check, 0].cpu(), expected, out.dtype, atol=0.002)
+    gems_assert_close(lse[check, :, 0].cpu(), logsum, torch.float32, atol=0.0002)
