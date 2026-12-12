@@ -697,7 +697,7 @@ def test_mthreads_dense_prepared_handle_and_mutation():
     assert_dense_w8a8_close(
         actual, torch_reference(query, kv, table, lengths, 512, causal=True)
     )
-    # Replay steady-state graph path, then mutate lengths in-place and re-verify.
+    # Replay steady-state static plan, mutate lengths in-place, then unbind.
     replayed = handle()
     assert_dense_w8a8_close(
         replayed, torch_reference(query, kv, table, lengths, 512, causal=True)
@@ -709,6 +709,41 @@ def test_mthreads_dense_prepared_handle_and_mutation():
     assert_dense_w8a8_close(
         mutated, torch_reference(query, kv, table, lengths, 512, causal=True)
     )
+    handle.unbind()
+    with pytest.raises(RuntimeError, match="unbound"):
+        handle()
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
+)
+def test_mthreads_dense_workspace_pool_budget():
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache_w8a8 import (
+        _StreamWorkspacePool,
+    )
+
+    device = torch.device(flaggems_vllm.device)
+    pool = _StreamWorkspacePool(max_bytes=2048)
+    s1, s2 = torch.musa.Stream(device), torch.musa.Stream(device)
+    with torch.musa.stream(s1):
+        with pool.acquire(device, 1024) as buf1:
+            ptr1 = buf1.data_ptr()
+            assert pool.total_bytes == 1024
+        with pool.acquire(device, 512) as buf1_reused:
+            assert buf1_reused.data_ptr() == ptr1
+    with torch.musa.stream(s2):
+        with pool.acquire(device, 1024):
+            assert pool.cached_count == 2 and pool.total_bytes == 2048
+        # Growing s2 past remaining budget evicts idle s1 before allocation.
+        with pool.acquire(device, 1536):
+            assert pool.total_bytes == 1536 and pool.cached_count == 1
+        # Oversized request bypasses caching instead of exceeding max_bytes.
+        with pool.acquire(device, 4096) as oversized:
+            assert oversized.numel() == 4096
+            assert pool.total_bytes <= pool.max_bytes
+    pool.clear()
+    assert pool.total_bytes == 0 and pool.cached_count == 0
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
@@ -716,6 +751,10 @@ def test_mthreads_dense_prepared_handle_and_mutation():
     not (IS_MTHREADS and SUPPORTED), reason="Requires MThreads dense FP8 MLA"
 )
 def test_mthreads_dense_musa_graph():
+    from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_with_kvcache_w8a8 import (
+        _WORKSPACE_POOL,
+    )
+
     torch.manual_seed(1715)
     device = flaggems_vllm.device
     batch, seq_q, heads, pages_per_seq = 8, 1, 64, 32
@@ -730,7 +769,7 @@ def test_mthreads_dense_musa_graph():
     k8, kr, ks, kv = quantize_dense_fp8(cache, power_of_two=True)
     out = torch.empty((batch, seq_q, heads, 512), device=device, dtype=q.dtype)
     lse = torch.empty((batch, heads, seq_q), device=device, dtype=torch.float32)
-    # Warm up Triton compilation and workspace pool before capture.
+    # Warm up Triton compilation before graph capture.
     flaggems_vllm.flash_mla_with_kvcache_w8a8(
         q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
     )
@@ -740,6 +779,8 @@ def test_mthreads_dense_musa_graph():
         flaggems_vllm.flash_mla_with_kvcache_w8a8(
             q8, qr, k8, kr, qs, ks, table, lengths, 512, causal=True, out=out, lse=lse
         )
+    # Clearing the shared pool verifies captured graph memory is isolated from pool evictions.
+    _WORKSPACE_POOL.clear()
     lengths[0] = 321
     lengths[3] = 2048
     graph.replay()

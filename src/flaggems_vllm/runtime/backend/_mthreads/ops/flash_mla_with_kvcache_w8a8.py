@@ -14,7 +14,11 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import threading
+from collections import OrderedDict
+from contextlib import contextmanager
 from typing import Optional, Sequence
 
 import torch
@@ -22,26 +26,30 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import validate_dense_outputs
 
-HAS_TLE = has_triton_tle_attrs(
-    (
-        "gpu.alloc",
-        "gpu.alloc_barriers",
-        "gpu.copy",
-        "gpu.local_ptr",
-        "gpu.warp_specialize",
-        "gpu.wgmma",
-    ),
-    3,
-    6,
-    0,
+logger = logging.getLogger(__name__)
+
+_DENSE_TLE_PRIMITIVES = (
+    "gpu.alloc",
+    "gpu.alloc_barriers",
+    "gpu.barrier_arrive",
+    "gpu.barrier_wait",
+    "gpu.copy",
+    "gpu.local_ptr",
+    "gpu.warp_specialize",
+    "gpu.wgmma",
+    "gpu.wgmma_wait",
 )
-tle = (
-    __import__("triton.experimental.tle.language", fromlist=["gpu"])
-    if HAS_TLE
-    else None
-)
+
+try:
+    import triton.experimental.tle as tle_api
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle_api = None
+    tle = None
+
+HAS_TLE = tle_api is not None and tle_api.is_tle_supported(_DENSE_TLE_PRIMITIVES)
 try:
     from triton.tools.tensor_descriptor import TensorDescriptor
 except ImportError:
@@ -55,10 +63,8 @@ D_CKV = 512
 D_ROPE = 64
 D_QK = 576
 PAGE_SIZE = 64
-FP8_MAX = 448.0
-LOG2E = 1.4426950408889634
-LN2 = 0.6931471805599453
 DEFAULT_NUM_SMS = 60
+_MAX_CACHED_WORKSPACE_BYTES = 512 * 1024 * 1024
 
 # Pure FlagTree TLE MUSA compiler options (zero extern_libs, zero inline asm).
 _TLE_MUSA_OPTIONS = {
@@ -82,23 +88,77 @@ _TLE_MUSA_OPTIONS = {
 
 
 class _StreamWorkspacePool:
-    """Bounded per-stream reusable scratchpad buffer pool for dynamic decode."""
+    """Byte-bounded per-(device, stream) workspace pool with pre-allocation eviction."""
 
-    def __init__(self, max_entries: int = 8) -> None:
-        self._max_entries = max_entries
-        self._buffers: dict[tuple[int, int], torch.Tensor] = {}
+    def __init__(self, max_bytes: int = _MAX_CACHED_WORKSPACE_BYTES) -> None:
+        self._lock = threading.Lock()
+        self._buffers: "OrderedDict[tuple[int, int], torch.Tensor]" = OrderedDict()
+        self._in_use: set[tuple[int, int]] = set()
+        self._total_bytes = 0
+        self.max_bytes = max_bytes
 
-    def acquire(self, device: torch.device, total_bytes: int) -> torch.Tensor:
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    @property
+    def cached_count(self) -> int:
+        with self._lock:
+            return len(self._buffers)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buffers.clear()
+            self._total_bytes = 0
+
+    @contextmanager
+    def acquire(self, device: torch.device, total_bytes: int):
+        aligned = max(256, _align_up(total_bytes))
+        if torch.musa.is_current_stream_capturing():
+            # Captured graphs freeze buffer addresses; never alias the shared pool.
+            yield torch.empty((aligned,), dtype=torch.uint8, device=device)
+            return
         stream_id = int(torch.musa.current_stream(device).musa_stream)
         key = (device.index if device.index is not None else 0, stream_id)
-        buf = self._buffers.get(key)
-        aligned = max(256, ((total_bytes + 255) // 256) * 256)
-        if buf is None or buf.numel() < aligned:
-            if len(self._buffers) >= self._max_entries and key not in self._buffers:
-                del self._buffers[next(iter(self._buffers))]
-            buf = torch.empty((aligned,), dtype=torch.uint8, device=device)
-            self._buffers[key] = buf
-        return buf
+        pinned = False
+        with self._lock:
+            buf = self._buffers.get(key)
+            if buf is not None and buf.numel() >= aligned:
+                self._buffers.move_to_end(key)
+                self._in_use.add(key)
+                pinned = True
+            else:
+                # Drop undersized buffer before allocating to avoid doubling peak VRAM.
+                if buf is not None and key not in self._in_use:
+                    self._buffers.pop(key)
+                    self._total_bytes -= buf.numel()
+                    del buf
+                # Evict idle LRU buffers from other streams before allocating.
+                for old_key in list(self._buffers.keys()):
+                    if self._total_bytes + aligned <= self.max_bytes:
+                        break
+                    if old_key in self._in_use:
+                        continue
+                    evicted = self._buffers.pop(old_key)
+                    self._total_bytes -= evicted.numel()
+                    del evicted
+                buf = torch.empty((aligned,), dtype=torch.uint8, device=device)
+                if (
+                    key not in self._in_use
+                    and aligned <= self.max_bytes
+                    and self._total_bytes + aligned <= self.max_bytes
+                ):
+                    self._buffers[key] = buf
+                    self._total_bytes += aligned
+                    self._in_use.add(key)
+                    pinned = True
+        try:
+            yield buf
+        finally:
+            if pinned:
+                with self._lock:
+                    self._in_use.discard(key)
 
 
 _WORKSPACE_POOL = _StreamWorkspacePool()
@@ -111,7 +171,7 @@ def _align_up(value: int, alignment: int = 256) -> int:
 def _view_from_pool(
     pool_buf: torch.Tensor, offset: int, shape: tuple[int, ...], dtype: torch.dtype
 ) -> tuple[torch.Tensor, int]:
-    elem_size = torch.tensor([], dtype=dtype).element_size()
+    elem_size = dtype.itemsize
     start = _align_up(offset, max(256, elem_size))
     end = start + math.prod(shape) * elem_size
     return pool_buf[start:end].view(dtype).view(shape), end
@@ -196,29 +256,17 @@ def _validate_outputs(
     output_dtype: torch.dtype,
     head_dim_v: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    validate_dense_outputs(out, lse, q_nope, output_dtype, head_dim_v)
     batch, queries, heads, _ = q_nope.shape
-    out_shape, lse_shape = (batch, queries, heads, head_dim_v), (batch, heads, queries)
     if out is None:
-        out = torch.empty(out_shape, dtype=output_dtype, device=q_nope.device)
-    elif (
-        tuple(out.shape) != out_shape
-        or out.dtype != output_dtype
-        or out.device != q_nope.device
-        or not out.is_contiguous()
-    ):
-        raise ValueError(
-            f"out must be contiguous with shape {out_shape} and dtype {output_dtype}"
+        out = torch.empty(
+            (batch, queries, heads, head_dim_v),
+            dtype=output_dtype,
+            device=q_nope.device,
         )
     if lse is None:
-        lse = torch.empty(lse_shape, dtype=torch.float32, device=q_nope.device)
-    elif (
-        tuple(lse.shape) != lse_shape
-        or lse.dtype != torch.float32
-        or lse.device != q_nope.device
-        or not lse.is_contiguous()
-    ):
-        raise ValueError(
-            f"lse must be contiguous with shape {lse_shape} and dtype float32"
+        lse = torch.empty(
+            (batch, heads, queries), dtype=torch.float32, device=q_nope.device
         )
     return out, lse
 
@@ -1445,61 +1493,63 @@ def _launch_dynamic_tle(
         + _align_up(max_partial * qh * 4)
         + 1024
     )
-    pool_buf = _WORKSPACE_POOL.acquire(q_nope.device, total_bytes)
-    tasks, off = _view_from_pool(pool_buf, 0, (max_tasks, 6), torch.int32)
-    split_list, off = _view_from_pool(pool_buf, off, (batch, 3), torch.int32)
-    partial, off = _view_from_pool(pool_buf, off, (max_partial, qh, D_CKV), out.dtype)
-    stats, _ = _view_from_pool(pool_buf, off, (max_partial, qh), torch.float32)
-
-    _plan_dynamic_worklist_kernel[(1,)](
-        cache_seqlens,
-        ns_ptr,
-        tasks,
-        split_list,
-        cache_seqlens.stride(0),
-        batch,
-        p_logical,
-        max_tasks,
-        queries,
-        causal,
-        has_ns_tensor,
-        force_no_split,
-        num_warps=1,
-    )
-    descs = _make_descriptors(q_nope, q_rope, k_cache_lora, k_cache_rope, sub_bh)
-    rope_tl_dtype = tl.bfloat16 if q_rope.dtype == torch.bfloat16 else tl.float16
-    _launch_tle_kernel(
-        _select_tle_kernel(n_wg),
-        max_tasks * group_count,
-        (qs, ks, block_table, tasks, descs, out, lse, partial, stats),
-        (
-            heads,
-            queries,
-            softmax_scale,
-            sub_bh,
-            group_count,
-            causal,
-            True,
-            True,
-            True,
-            rope_tl_dtype,
-        ),
-    )
-    if not force_no_split:
-        hpc = 16 if qh >= 16 else 8
-        _fast_combine_kernel[(batch, qh // hpc)](
-            partial,
-            stats,
-            split_list,
-            out,
-            lse,
-            qh,
-            heads,
-            queries,
-            hpc,
-            True,
-            num_warps=4,
+    with _WORKSPACE_POOL.acquire(q_nope.device, total_bytes) as pool_buf:
+        tasks, off = _view_from_pool(pool_buf, 0, (max_tasks, 6), torch.int32)
+        split_list, off = _view_from_pool(pool_buf, off, (batch, 3), torch.int32)
+        partial, off = _view_from_pool(
+            pool_buf, off, (max_partial, qh, D_CKV), out.dtype
         )
+        stats, _ = _view_from_pool(pool_buf, off, (max_partial, qh), torch.float32)
+
+        _plan_dynamic_worklist_kernel[(1,)](
+            cache_seqlens,
+            ns_ptr,
+            tasks,
+            split_list,
+            cache_seqlens.stride(0),
+            batch,
+            p_logical,
+            max_tasks,
+            queries,
+            causal,
+            has_ns_tensor,
+            force_no_split,
+            num_warps=1,
+        )
+        descs = _make_descriptors(q_nope, q_rope, k_cache_lora, k_cache_rope, sub_bh)
+        rope_tl_dtype = tl.bfloat16 if q_rope.dtype == torch.bfloat16 else tl.float16
+        _launch_tle_kernel(
+            _select_tle_kernel(n_wg),
+            max_tasks * group_count,
+            (qs, ks, block_table, tasks, descs, out, lse, partial, stats),
+            (
+                heads,
+                queries,
+                softmax_scale,
+                sub_bh,
+                group_count,
+                causal,
+                True,
+                True,
+                True,
+                rope_tl_dtype,
+            ),
+        )
+        if not force_no_split:
+            hpc = 16 if qh >= 16 else 8
+            _fast_combine_kernel[(batch, qh // hpc)](
+                partial,
+                stats,
+                split_list,
+                out,
+                lse,
+                qh,
+                heads,
+                queries,
+                hpc,
+                True,
+                num_warps=4,
+            )
     return out, lse
 
 
@@ -1666,12 +1716,27 @@ class FlashMLAFp8MthreadsPreparedHandle:
                 num_warps=4,
             )
 
+    def unbind(self) -> None:
+        """Release caller input and descriptor references held by this handle."""
+        self._inputs = None
+        self.q_nope = None
+        self.block_table = None
+        self.cache_seqlens = None
+        self._qs = None
+        self._ks = None
+        self._descs = None
+        self._cached_out = None
+        self._cached_lse = None
+        self.has_static_plan = False
+
     def launch(
         self,
         *,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._inputs is None:
+            raise RuntimeError("prepared handle is unbound")
         if (
             self.has_static_plan
             and out is self._cached_out
@@ -1781,10 +1846,8 @@ def flash_mla_with_kvcache_w8a8(
         cache_seqlens,
     )
     _validate_inputs(inputs, head_dim_v)
-    if tile_scheduler_metadata is not None and not isinstance(
-        tile_scheduler_metadata, (torch.Tensor, object)
-    ):
-        raise ValueError("Unsupported tile_scheduler_metadata")
+    if tile_scheduler_metadata is not None:
+        logger.debug("flash_mla FP8: ignoring external scheduler metadata on MThreads")
     out, lse = _validate_outputs(out, lse, q_nope, q_rope.dtype, head_dim_v)
     if q_nope.shape[0] == 0:
         return out, lse

@@ -22,14 +22,6 @@ from triton.runtime.jit import JITFunction
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
-
-# The general Triton kernel also runs with compilers that lack MUSA TLE.
-HAS_TLE = has_triton_tle_attrs(("gpu",))
-if HAS_TLE:
-    from triton.experimental.tle import language as tle
-else:
-    tle = None
 
 _TLE_PIPELINE_PRIMITIVES = (
     "gpu.alloc",
@@ -45,13 +37,21 @@ _TLE_PIPELINE_PRIMITIVES = (
     "gpu.wgmma_wait",
 )
 
+# The general Triton kernel also runs with compilers that lack MUSA TLE.
 try:
-    from triton.experimental.tle import is_tle_supported
+    import triton.experimental.tle as tle_api
+    from triton.experimental.tle import language as tle
+except ImportError:
+    tle_api = None
+    tle = None
+
+HAS_TLE = tle_api is not None and tle_api.is_tle_supported(_TLE_PIPELINE_PRIMITIVES)
+try:
     from triton.tools.tensor_descriptor import TensorDescriptor
 except ImportError:
-    HAS_MODEL1_PIPELINE = False
-else:
-    HAS_MODEL1_PIPELINE = HAS_TLE and is_tle_supported(_TLE_PIPELINE_PRIMITIVES)
+    TensorDescriptor = None
+
+HAS_MODEL1_PIPELINE = HAS_TLE and TensorDescriptor is not None
 
 # MLIR PassManager failures in libtriton surface as RuntimeError alongside
 # CompilationError and OutOfResources during kernel warmup.
@@ -2300,7 +2300,7 @@ def prepare_short_pipeline(
                 grid=grid,
                 **V32_SQMMA_OPTIONS,
             )
-        except (CompilationError, OutOfResources, RuntimeError) as error:
+        except COMPILE_FALLBACK_ERRORS as error:
             logging.getLogger(__name__).debug(
                 "Sparse FP8 short path compile failed (fused_repair=%s): %s",
                 direct_repair is not None,
@@ -7344,8 +7344,67 @@ def _sparse_fp8_row(
         tl.store(Stats + base * 2 + 1, denominator, heads < H)
 
 
-# Keep the rare repair path out of the fused combine kernel's fast path.
-_sparse_fp8_row_outlined = triton.jit(_sparse_fp8_row.fn, noinline=True)
+@triton.jit
+def _vector_repair_row_heads(
+    Q,
+    QR,
+    KV,
+    KR,
+    QS,
+    KS,
+    Indices,
+    Output,
+    LSE,
+    row,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    TOKENS: tl.constexpr,
+    ROPE: tl.constexpr,
+    SCALE: tl.constexpr,
+    BH: tl.constexpr,
+):
+    # Low-SMEM exact FP32 vector repair (zero tl.dot, zero stack spill) keeps
+    # MUSA 0-repair fast paths free of local-memory allocation stalls.
+    dims = tl.arange(0, 512)
+    if ROPE > 0:
+        rdims = tl.arange(0, ROPE)
+    base_h = tl.program_id(1) * BH
+    for hi in range(BH):
+        h = base_h + hi
+        if h < H:
+            q_scale = tl.load(QS + row * H + h)
+            qv = tl.load(Q + (row * H + h) * 512 + dims).to(tl.float32) * q_scale
+            if ROPE > 0:
+                qrv = (
+                    tl.load(QR + (row * H + h) * ROPE + rdims).to(tl.float32) * q_scale
+                )
+            m = tl.full((), float("-inf"), tl.float32)
+            denom = tl.full((), 0.0, tl.float32)
+            acc = tl.full((512,), 0.0, tl.float32)
+            for t in range(K):
+                tok = tl.load(Indices + row * K + t)
+                if (tok >= 0) & (tok < TOKENS):
+                    t64 = tok.to(tl.int64)
+                    ks = tl.load(KS + t64)
+                    kv = tl.load(KV + t64 * 512 + dims).to(tl.float32) * ks
+                    dot = tl.sum(qv * kv, 0)
+                    if ROPE > 0:
+                        krv = tl.load(KR + t64 * ROPE + rdims).to(tl.float32) * ks
+                        dot = dot + tl.sum(qrv * krv, 0)
+                    score = dot * SCALE
+                    nm = tl.maximum(m, score)
+                    alpha = tl.where(m == float("-inf"), 0.0, tl.exp(m - nm))
+                    w = tl.exp(score - nm)
+                    denom = denom * alpha + w
+                    acc = acc * alpha + w * kv
+                    m = nm
+            safe_denom = tl.where(denom > 0.0, denom, 1.0)
+            inv = tl.where(denom > 0.0, 1.0 / safe_denom, 0.0)
+            tl.store(Output + (row * H + h) * 512 + dims, acc * inv)
+            tl.store(
+                LSE + row * H + h,
+                tl.where(denom > 0.0, m + tl.log(safe_denom), float("inf")),
+            )
 
 
 @triton.jit
@@ -7378,38 +7437,9 @@ def _sparse_fp8_row_vector(
     BN: tl.constexpr,
     FULL_ROWS: tl.constexpr = 0,
 ):
-    # Low-SMEM exact FP32 vector repair (zero tl.dot, zero stack spill) so short
-    # MODEL1 kernels avoid MUSA local-memory setup stalls on the 0-repair fast path.
-    dims = tl.arange(0, 512)
-    base_h = tl.program_id(1) * BH
-    for hi in range(BH):
-        h = base_h + hi
-        if h < H:
-            q_scale = tl.load(QS + row * H + h)
-            qv = tl.load(Q + (row * H + h) * 512 + dims).to(tl.float32) * q_scale
-            m = tl.full((), float("-inf"), tl.float32)
-            denom = tl.full((), 0.0, tl.float32)
-            acc = tl.full((512,), 0.0, tl.float32)
-            for t in range(K):
-                tok = tl.load(Indices + row * K + t)
-                if (tok >= 0) & (tok < TOKENS):
-                    t64 = tok.to(tl.int64)
-                    ks = tl.load(KS + t64)
-                    kv = tl.load(KV + t64 * 512 + dims).to(tl.float32) * ks
-                    score = tl.sum(qv * kv, 0) * SCALE
-                    nm = tl.maximum(m, score)
-                    alpha = tl.where(m == float("-inf"), 0.0, tl.exp(m - nm))
-                    w = tl.exp(score - nm)
-                    denom = denom * alpha + w
-                    acc = acc * alpha + w * kv
-                    m = nm
-            safe_denom = tl.where(denom > 0.0, denom, 1.0)
-            inv = tl.where(denom > 0.0, 1.0 / safe_denom, 0.0)
-            tl.store(Output + (row * H + h) * 512 + dims, acc * inv)
-            tl.store(
-                LSE + row * H + h,
-                tl.where(denom > 0.0, m + tl.log(safe_denom), float("inf")),
-            )
+    _vector_repair_row_heads(
+        Q, QR, KV, KR, QS, KS, Indices, Output, LSE, row, H, K, TOKENS, ROPE, SCALE, BH
+    )
 
 
 _SPARSE_MLA_CONFIGS = runtime.get_tuned_config("mthreads_sparse_fp8_mla")
@@ -7602,40 +7632,24 @@ def finish_v32_mixed(
                     tl.where(total > 0.0, tl.log(total), float("inf")),
                 )
     if needs_repair:
-        # Low-SMEM exact FP32 vector repair keeps the fast path free of
-        # heavy local-memory allocation stalls on MUSA when no rows need repair.
-        dims = tl.arange(0, 512)
-        rdims = tl.arange(0, 64)
-        base_h = tl.program_id(1) * BH
-        for hi in range(BH):
-            h = base_h + hi
-            q_scale = tl.load(QS + row * 64 + h)
-            qv = tl.load(Q + (row * 64 + h) * 512 + dims).to(tl.float32) * q_scale
-            qrv = tl.load(QR + (row * 64 + h) * 64 + rdims).to(tl.float32) * q_scale
-            m = tl.full((), float("-inf"), tl.float32)
-            denom = tl.full((), 0.0, tl.float32)
-            acc = tl.full((512,), 0.0, tl.float32)
-            for t in range(TOPK):
-                tok = tl.load(Indices + row * TOPK + t)
-                if (tok >= 0) & (tok < TOKENS):
-                    t64 = tok.to(tl.int64)
-                    ks = tl.load(KS + t64)
-                    kv = tl.load(KV + t64 * 512 + dims).to(tl.float32) * ks
-                    krv = tl.load(KR + t64 * 64 + rdims).to(tl.float32) * ks
-                    score = (tl.sum(qv * kv, 0) + tl.sum(qrv * krv, 0)) * SCALE
-                    nm = tl.maximum(m, score)
-                    alpha = tl.where(m == float("-inf"), 0.0, tl.exp(m - nm))
-                    w = tl.exp(score - nm)
-                    denom = denom * alpha + w
-                    acc = acc * alpha + w * kv
-                    m = nm
-            safe_denom = tl.where(denom > 0.0, denom, 1.0)
-            inv = tl.where(denom > 0.0, 1.0 / safe_denom, 0.0)
-            tl.store(Output + (row * 64 + h) * 512 + dims, acc * inv)
-            tl.store(
-                LSE + row * 64 + h,
-                tl.where(denom > 0.0, m + tl.log(safe_denom), float("inf")),
-            )
+        _vector_repair_row_heads(
+            Q,
+            QR,
+            KV,
+            KR,
+            QS,
+            KS,
+            Indices,
+            Output,
+            LSE,
+            row,
+            64,
+            TOPK,
+            TOKENS,
+            64,
+            SCALE,
+            BH,
+        )
 
 
 @triton.jit
@@ -7656,38 +7670,24 @@ def flagged_v32_repair(
 ):
     row = tl.program_id(0).to(tl.int64)
     if tl.load(Flags + row):
-        dims = tl.arange(0, 512)
-        rdims = tl.arange(0, 64)
-        base_h = tl.program_id(1) * 8
-        for hi in range(8):
-            h = base_h + hi
-            q_scale = tl.load(QS + row * 64 + h)
-            qv = tl.load(Q + (row * 64 + h) * 512 + dims).to(tl.float32) * q_scale
-            qrv = tl.load(QR + (row * 64 + h) * 64 + rdims).to(tl.float32) * q_scale
-            m = tl.full((), float("-inf"), tl.float32)
-            denom = tl.full((), 0.0, tl.float32)
-            acc = tl.full((512,), 0.0, tl.float32)
-            for t in range(TOPK):
-                tok = tl.load(Indices + row * TOPK + t)
-                if (tok >= 0) & (tok < TOKENS):
-                    t64 = tok.to(tl.int64)
-                    ks = tl.load(KS + t64)
-                    kv = tl.load(KV + t64 * 512 + dims).to(tl.float32) * ks
-                    krv = tl.load(KR + t64 * 64 + rdims).to(tl.float32) * ks
-                    score = (tl.sum(qv * kv, 0) + tl.sum(qrv * krv, 0)) * SCALE
-                    nm = tl.maximum(m, score)
-                    alpha = tl.where(m == float("-inf"), 0.0, tl.exp(m - nm))
-                    w = tl.exp(score - nm)
-                    denom = denom * alpha + w
-                    acc = acc * alpha + w * kv
-                    m = nm
-            safe_denom = tl.where(denom > 0.0, denom, 1.0)
-            inv = tl.where(denom > 0.0, 1.0 / safe_denom, 0.0)
-            tl.store(Output + (row * 64 + h) * 512 + dims, acc * inv)
-            tl.store(
-                LSE + row * 64 + h,
-                tl.where(denom > 0.0, m + tl.log(safe_denom), float("inf")),
-            )
+        _vector_repair_row_heads(
+            Q,
+            QR,
+            KV,
+            KR,
+            QS,
+            KS,
+            Indices,
+            Output,
+            LSE,
+            row,
+            64,
+            TOPK,
+            TOKENS,
+            64,
+            SCALE,
+            8,
+        )
 
 
 @triton.jit
@@ -7917,37 +7917,24 @@ def flagged_sparse_fp8(
     columns = tl.arange(0, BLOCK_FLAGS)
     flags = tl.load(Flags + row * FLAGS_PER_ROW + columns, columns < FLAGS_PER_ROW, 0)
     if tl.max(flags, 0) != 0:
-        # Low-SMEM exact FP32 vector repair avoids MUSA local-memory spikes
-        # on the 0-repair fast path after 16-warp TLE kernels.
-        dims = tl.arange(0, 512)
-        base_h = tl.program_id(1) * 8
-        for hi in range(8):
-            h = base_h + hi
-            q_scale = tl.load(QS + row * 64 + h)
-            qv = tl.load(Q + (row * 64 + h) * 512 + dims).to(tl.float32) * q_scale
-            m = tl.full((), float("-inf"), tl.float32)
-            denom = tl.full((), 0.0, tl.float32)
-            acc = tl.full((512,), 0.0, tl.float32)
-            for t in range(K):
-                tok = tl.load(Indices + row * K + t)
-                if (tok >= 0) & (tok < TOKENS):
-                    t64 = tok.to(tl.int64)
-                    ks = tl.load(KS + t64)
-                    kv = tl.load(KV + t64 * 512 + dims).to(tl.float32) * ks
-                    score = tl.sum(qv * kv, 0) * SCALE
-                    nm = tl.maximum(m, score)
-                    alpha = tl.where(m == float("-inf"), 0.0, tl.exp(m - nm))
-                    w = tl.exp(score - nm)
-                    denom = denom * alpha + w
-                    acc = acc * alpha + w * kv
-                    m = nm
-            safe_denom = tl.where(denom > 0.0, denom, 1.0)
-            inv = tl.where(denom > 0.0, 1.0 / safe_denom, 0.0)
-            tl.store(Output + (row * 64 + h) * 512 + dims, acc * inv)
-            tl.store(
-                LSE + row * 64 + h,
-                tl.where(denom > 0.0, m + tl.log(safe_denom), float("inf")),
-            )
+        _vector_repair_row_heads(
+            Q,
+            None,
+            KV,
+            None,
+            QS,
+            KS,
+            Indices,
+            Output,
+            LSE,
+            row,
+            64,
+            K,
+            TOKENS,
+            0,
+            SCALE,
+            8,
+        )
 
 
 def prepare_flash_mla_sparse_fwd_w8a8(
