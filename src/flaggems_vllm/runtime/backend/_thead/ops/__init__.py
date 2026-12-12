@@ -158,8 +158,9 @@ __all__ = [
     "w8a8_block_matmul",
 ]
 
-# Older FlagGems CI pins do not export the shared PPU INT8 MM implementation.
-if "mm_w8a8_int8" in vars(flag_gems):
+# Other backends import the attention helpers here, but only THead provides
+# the AIU kernel used by BMM. Older FlagGems pins may lack INT8 MM entirely.
+if "mm_w8a8_int8" in vars(flag_gems) and flag_gems.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops.bmm_w8a8_int8 import bmm_w8a8_int8
 
     __all__ += ["bmm_w8a8_int8"]

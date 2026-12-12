@@ -15,6 +15,7 @@
 import inspect
 import itertools
 import math
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -26,8 +27,6 @@ DESCALE_BLOCK = 128
 # Preserve #779's tolerances after migration to the shared comparison helper.
 OUTPUT_RTOL = 0.025 if flaggems_vllm.vendor_name == "thead" else None
 LSE_RTOL = 2e-5 if flaggems_vllm.vendor_name == "thead" else None
-# LSE comparisons need a full FP32 reference matmul.
-torch.backends.cuda.matmul.allow_tf32 = False
 
 pytestmark = [
     pytest.mark.flash_attn_varlen_func_w8a8,
@@ -36,6 +35,17 @@ pytestmark = [
         reason="INT8 attention backend unavailable",
     ),
 ]
+
+
+@contextmanager
+def _full_precision_reference():
+    # Other test modules can change the matmul mode during pytest collection.
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 def _inputs(lengths, heads, dim, broadcast_scales=False, scale_length=None):
@@ -74,6 +84,7 @@ def _inputs(lengths, heads, dim, broadcast_scales=False, scale_length=None):
     return quant, scales, ref, cu
 
 
+@_full_precision_reference()
 def _reference(q, k, v, qlens, klens, causal, window=(-1, -1), cap=0, alibi=None):
     outputs, lses = [], []
     q_offset = k_offset = 0
@@ -223,6 +234,12 @@ def _run_case(
     )
     result, lse = actual if return_lse else (actual, None)
     ref, ref_lse = _reference(qr, kr, vr, qlens, klens, causal, window, cap, alibi)
+    # A single visible key gives V exactly. Its final BF16 store alone can
+    # round by more than the absolute tolerance for large V scales.
+    if dtype == torch.bfloat16 and 1 in klens:
+        for rows, nk in zip(ref.split(qlens), klens):
+            if nk == 1:
+                rows.copy_(rows.to(dtype))
     assert result is out
     gems_assert_close(
         result.float(), ref, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
@@ -433,24 +450,42 @@ def test_long_sequences(dim, causal, qlens, klens):
 
 @pytest.mark.flash_attn_varlen_func_w8a8
 @pytest.mark.parametrize(
-    "seed,query_length,kv_length,is_cancellation",
+    "seed,query_length,kv_length,is_cancellation,value_scale",
     [
-        (0, 512, 512, False),
-        (1, 512, 512, False),
-        (2, 512, 512, False),
-        (3, 512, 512, False),
-        (0, 1024, 2048, True),
-        (0, 2048, 4096, True),
+        (0, 512, 512, False, 1.7),
+        (1, 512, 512, False, 1.7),
+        (2, 512, 512, False, 1.7),
+        (3, 512, 512, False, 1.7),
+        (0, 1024, 2048, True, 1.7),
+        (0, 2048, 4096, True, 1.7),
+        (0, 128, 2048, True, 0.125),
+        (0, 128, 2048, True, 0.25),
+        (0, 128, 2048, True, -1.7),
+        (0, 128, 2048, True, 0.0),
+        (0, 128, 65536, True, 0.125),
+        (0, 128, 2048, True, (0.125, 1.7) * 4),
     ],
-    ids=["random-0", "random-1", "random-2", "random-3", "cancel-short", "cancel-long"],
+    ids=[
+        "random-0",
+        "random-1",
+        "random-2",
+        "random-3",
+        "cancel-short",
+        "cancel-long",
+        "cancel-below-bound",
+        "cancel-above-bound",
+        "cancel-negative-scale",
+        "cancel-zero-scale",
+        "cancel-long-kv",
+        "cancel-mixed-head-scales",
+    ],
 )
 def test_probability_quantization_accuracy(
-    seed, query_length, kv_length, is_cancellation
+    seed, query_length, kv_length, is_cancellation, value_scale
 ):
     if is_cancellation:
         # Opposite V rows expose probability rounding when two logits almost agree.
         score_gap = 0.000244
-        value_scale = 1.7
         device = flaggems_vllm.device
         q = torch.full((query_length, 32, 128), 127, dtype=torch.int8, device=device)
         q[:, :, 0] = 1
@@ -466,7 +501,10 @@ def test_probability_quantization_accuracy(
         ks = torch.full((1, 8, 1), score_gap * math.sqrt(128), device=device).expand(
             1, 8, kv_length // 128
         )
-        vs = torch.full((1, 8, 1), value_scale, device=device).expand_as(ks)
+        v_scales = torch.as_tensor(
+            value_scale, dtype=torch.float32, device=device
+        ).expand(8)
+        vs = v_scales[None, :, None].expand_as(ks)
         cuq = torch.tensor([0, query_length], dtype=torch.int32, device=device)
         used = torch.tensor([kv_length], dtype=torch.int32, device=device)
         table = torch.arange(kv_length // 16, dtype=torch.int32, device=device).reshape(
@@ -488,9 +526,9 @@ def test_probability_quantization_accuracy(
             causal=True,
             out=out,
         )
-        expected = torch.full_like(
-            actual, -127 * value_scale * math.tanh(score_gap / 2), dtype=torch.float32
-        )
+        expected = (-127 * v_scales.repeat_interleave(4) * math.tanh(score_gap / 2))[
+            None, :, None
+        ].expand_as(actual)
         gems_assert_close(
             actual.float(), expected, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
         )
