@@ -168,6 +168,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: bf16_paged_mqa_prefill_logits
+  description: Weighted BF16 paged MQA logits with per-query start and end
+    bounds and whole-page skipping on MetaX C550.
+  for:
+  - bf16_paged_mqa_prefill_logits
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: bincount
   description: Count the frequency of each value in an array of non-negative integers.
   for:

@@ -34,7 +34,10 @@ from flaggems_vllm.ops.trace_replay import apply_trace_tokens
 from flaggems_vllm.ops.attn_res import attn_res
 from flaggems_vllm.ops.bad_words import apply_bad_words
 from flaggems_vllm.ops.beam_search_score import beam_search_score, beam_search_score_
-from flaggems_vllm.ops.bf16_paged_mqa_logits import bf16_paged_mqa_logits
+from flaggems_vllm.ops.bf16_paged_mqa_logits import (
+    bf16_paged_mqa_logits,
+    bf16_paged_mqa_prefill_logits,
+)
 from flaggems_vllm.ops.bincount import bincount
 from flaggems_vllm.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
@@ -384,6 +387,7 @@ __all__ = [
     "beam_search_score",
     "beam_search_score_",
     "bf16_paged_mqa_logits",
+    "bf16_paged_mqa_prefill_logits",
     "bincount",
     "bucket_sort_topk",
     "build_flashinfer_mixed_sparse_indices",
