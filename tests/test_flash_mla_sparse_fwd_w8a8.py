@@ -28,7 +28,10 @@ import torch
 
 import flaggems_vllm
 from tests.test_flash_mla_with_kvcache_w8a8 import SUPPORTED as DENSE_SUPPORTED
-from tests.test_flash_mla_with_kvcache_w8a8 import quantize_dense_fp8
+from tests.test_flash_mla_with_kvcache_w8a8 import (
+    assert_w8a8_output_close,
+    quantize_dense_fp8,
+)
 
 from . import conftest as cfg
 from .accuracy_utils import gems_assert_close, gems_assert_equal, to_cpu, to_reference
@@ -272,10 +275,7 @@ def assert_sparse_fixture_close(output, lse, reference, reference_lse):
     reference_lse = to_reference(reference_lse)
     output = to_cpu(output, reference)
     lse = to_cpu(lse, reference_lse)
-    relative = torch.linalg.vector_norm(
-        output.float() - reference.float()
-    ) / torch.linalg.vector_norm(reference.float()).clamp_min(1e-12)
-    gems_assert_close(relative, torch.zeros_like(relative), torch.float32, atol=0.05)
+    assert_w8a8_output_close(output, reference)
     gems_assert_equal(torch.isposinf(lse), torch.isposinf(reference_lse))
     gems_assert_equal(torch.isneginf(lse), torch.isneginf(reference_lse))
     finite = torch.isfinite(reference_lse)
@@ -387,7 +387,7 @@ def mthreads_sparse_reference(
     ).transpose(1, 2)
 
 
-def assert_mthreads_sparse_accuracy(actual, expected, *, output_atol=4e-3):
+def assert_mthreads_sparse_accuracy(actual, expected):
     ref_output, ref_lse = expected
     output, lse = actual
     assert output.shape == ref_output.shape and lse.shape == ref_lse.shape
@@ -398,7 +398,7 @@ def assert_mthreads_sparse_accuracy(actual, expected, *, output_atol=4e-3):
         logsum = lse[first:last].to(ref_lse.device)
         reference_value = ref_output[first:last]
         reference_logsum = ref_lse[first:last]
-        gems_assert_close(value, reference_value, output.dtype, atol=output_atol)
+        assert_w8a8_output_close(value, reference_value)
         gems_assert_close(logsum, reference_logsum, torch.float32, atol=2e-4)
 
 
@@ -484,7 +484,7 @@ def test_mthreads_k128_prepared_row_update(dtype):
     packed[6][0].fill_(-1)
     packed[4][1].mul_(256)
     expected = mthreads_sparse_reference(packed)
-    assert_mthreads_sparse_accuracy(run(), expected, output_atol=2e-3)
+    assert_mthreads_sparse_accuracy(run(), expected)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
@@ -495,13 +495,13 @@ def test_mthreads_v32_prepared_scale_update(dtype):
     packed[6][0].fill_(-1)
     run, actual = prepare_flash_mla_sparse_fwd_w8a8(*packed)
     expected = mthreads_sparse_reference(packed)
-    assert_mthreads_sparse_accuracy(actual, expected, output_atol=2e-3)
+    assert_mthreads_sparse_accuracy(actual, expected)
 
     # A larger, non-power-of-two scale exercises the IEEE FP32 recomputation.
     packed[4][1::2].mul_(4.03125)
     packed[5].mul_(4.03125)
     expected = mthreads_sparse_reference(packed)
-    assert_mthreads_sparse_accuracy(run(), expected, output_atol=2e-3)
+    assert_mthreads_sparse_accuracy(run(), expected)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
@@ -528,7 +528,7 @@ def test_mthreads_v32_prepared_rope_update(rows, first_row):
     expected = mthreads_sparse_reference(reference_inputs)
     output, lse = run()
     assert_mthreads_sparse_accuracy(
-        (output[affected_rows], lse[affected_rows]), expected, output_atol=2e-3
+        (output[affected_rows], lse[affected_rows]), expected
     )
 
 
@@ -566,7 +566,7 @@ def test_mthreads_v32_nan_in_unselected_sentinel(rows, cache_component):
         packed[cache_component].flatten()[0] = float("nan")
     expected = mthreads_sparse_reference(reference_inputs)
     output, lse = run()
-    assert_mthreads_sparse_accuracy((output[:3], lse[:3]), expected, output_atol=2e-3)
+    assert_mthreads_sparse_accuracy((output[:3], lse[:3]), expected)
 
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
@@ -824,7 +824,7 @@ def assert_sparse_int8_close(output, lse, reference, reference_lse, *, lse_atol=
     reference_lse = to_reference(reference_lse)
     output = to_cpu(output, reference)
     lse = to_cpu(lse, reference_lse)
-    gems_assert_close(output, reference, output.dtype, atol=2e-3)
+    assert_w8a8_output_close(output, reference)
     gems_assert_equal(torch.isposinf(lse), torch.isposinf(reference_lse))
     finite = torch.isfinite(reference_lse)
     if finite.any():

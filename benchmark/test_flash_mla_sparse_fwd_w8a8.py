@@ -302,9 +302,16 @@ class FlashmlaSparseBenchmark(base.Benchmark):
             kwargs = dict(attn_sink=attn_sink, topk_length=topk_length)
             expected = mthreads_sparse_reference(packed, **kwargs)
             gems, actual = self.gems_op(*packed, **kwargs)
-            assert_mthreads_sparse_accuracy(actual, expected, output_atol=2e-3)
+            assert_mthreads_sparse_accuracy(actual, expected)
             native = self.torch_op(packed, query, **kwargs)
-            assert_mthreads_sparse_accuracy(native(), expected, output_atol=2e-3)
+            native_result = native()
+            try:
+                assert_mthreads_sparse_accuracy(native_result, expected)
+            except AssertionError as error:
+                raise AssertionError(
+                    f"[BASELINE_FAIL] MATE sparse FlashMLA vs reference: {error}"
+                ) from error
+            del native_result
             del expected
             yield native, gems, shape
 

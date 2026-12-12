@@ -34,7 +34,6 @@ try:
 except ImportError:
     VLLM_AVAILABLE = False
 
-OUTPUT_ATOL = 2e-3
 IS_HCU = flaggems_vllm.vendor_name == "hygon"
 IS_METAX = flaggems_vllm.vendor_name == "metax"
 IS_MTHREADS = flaggems_vllm.vendor_name == "mthreads"
@@ -165,13 +164,21 @@ def vllm_reference(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs)
     )
 
 
+def assert_w8a8_output_close(output, reference):
+    # vLLM tests/v1/attention/test_mla_backends.py uses this tolerance for
+    # FP8 attention output. Apply it to W8A8 outputs only, never to LSE.
+    assert torch.isfinite(output).all(), "Non-finite W8A8 output"
+    assert torch.isfinite(reference).all(), "Non-finite W8A8 reference"
+    gems_assert_close(output, reference, output.dtype, atol=0.15, rtol=0.01)
+
+
 def assert_dense_w8a8_close(actual, reference):
     reference = tuple(to_reference(tensor) for tensor in reference)
     if reference[0].device.type == "cpu":
         actual = tuple(tensor.cpu() for tensor in actual)
     else:
         pass
-    gems_assert_close(actual[0], reference[0], actual[0].dtype, atol=OUTPUT_ATOL)
+    assert_w8a8_output_close(actual[0], reference[0])
     gems_assert_close(actual[1], reference[1], torch.float32, atol=2e-4)
 
 
