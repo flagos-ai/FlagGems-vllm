@@ -56,6 +56,8 @@ from flaggems_vllm.utils.marlin_moe_kernels import (
 )
 from flaggems_vllm.utils.shape_utils import (
     align_marlin_routes_no_tle,
+    plan_marlin_token_batch,
+    tensors_overlap,
     validate_plain_marlin_moe_inputs,
     validate_plain_marlin_moe_options,
 )
@@ -76,12 +78,7 @@ FP8_ALIGN_MAX_ROUTES = 4096
 # Sub-warp route gathers fail to lower on the C550 compiler.
 FP8_ALIGN_MIN_TILE = 256
 
-FP8_GEMV_MAX_ROUTES_PER_EXPERT = 0.5
-
-INT4_GEMV_MAX_ROUTES_PER_EXPERT = 0.75
-
-# Sparse INT4 batches precompute activation sums; dense ones sum per tile.
-INT4_PRESUM_MAX_ROUTES_PER_EXPERT = 16
+GEMV_MAX_ROUTES_PER_EXPERT = 0.5
 
 GEMV_BLOCK_K = 128
 
@@ -91,6 +88,8 @@ GEMV_NARROW_MAX_OUTPUTS = 8192
 FP8_DENSE_MIN_ROUTES_PER_EXPERT = 127
 
 FP8_DENSE_MAX_WORKSPACE_BYTES = 1 << 30
+
+MAX_CHUNK_WORKSPACE_BYTES = 992 << 20
 
 DOWN_ROUTE_MAX_BYTES = 256 << 20
 
@@ -109,6 +108,7 @@ class MoeTile(NamedTuple):
     scenario: str = ""
     # N tiles walked per program, so a short K still keeps loads in flight.
     n_tiles: int = 1
+    group_m: int = 1
 
 
 # (max routes per expert, gate/up tile, down tile), tuned on C550.
@@ -146,14 +146,6 @@ FP8_NARROW_TIERS = (
     ),
 )
 
-WIDE_TIERS = (
-    SPARSE_TIER,
-    (32,) + (MoeTile(32, 128, 128, 4, 4, "cpasync"),) * 2,
-    (128,) + (MoeTile(64, 128, 128, 4, 4, "cpasync"),) * 2,
-    # K=128 is slower than K=64 for 128-row tiles on C550.
-    (math.inf,) + (MoeTile(128, 128, 64, 4, 4, "cpasync"),) * 2,
-)
-
 FP8_WIDE_TIERS = (
     SPARSE_TIER,
     (28,) + (MoeTile(32, 128, 128, 4, 4, "cpasync", "unroll"),) * 2,
@@ -161,8 +153,18 @@ FP8_WIDE_TIERS = (
     (math.inf,) + (MoeTile(128, 128, 64, 4, 4, "cpasync", "unroll"),) * 2,
 )
 
-# INT4 keeps 64-row tiles for dense batches; 128-row tiles are slower.
-INT4_TIERS = WIDE_TIERS[:2] + ((math.inf,) + WIDE_TIERS[2][1:],)
+# INT4 uses 256-element K tiles (128B/row coalesced loads) with register split
+# across two group-128 scales; launch_gemm falls back to K=128 if indivisible.
+INT4_TIERS = (
+    (
+        12,
+        MoeTile(16, 64, 256, 4, 2, "basic"),
+        MoeTile(16, 64, 256, 4, 2, "basic", n_tiles=8),
+    ),
+    (36,) + (MoeTile(32, 128, 256, 4, 3, "cpasync"),) * 2,
+    # INT4 keeps 64-row tiles for dense batches; 128-row tiles spill on C550.
+    (math.inf,) + (MoeTile(64, 128, 256, 4, 3, "cpasync", group_m=4),) * 2,
+)
 
 FP8_DENSE_GATE_UP = {
     "BLOCK_SIZE_M": 128,
@@ -292,16 +294,25 @@ def launch_gemm(
     while out_features % (tile.block_n * n_tiles):
         n_tiles //= 2
     is_int4 = weight.dtype == torch.uint8
-    presum = (
-        is_int4 and num_routes <= INT4_PRESUM_MAX_ROUTES_PER_EXPERT * weight.shape[0]
-    )
+    block_k = tile.block_k
+    num_stages = tile.num_stages
+    if (
+        is_int4
+        and block_k == 256
+        and (n_tiles > 1 or group_size != 128 or reduction % 256 != 0)
+    ):
+        block_k = 128
+        if tile.pipeline == "cpasync" and num_stages == 3:
+            num_stages = 4
+    presum = is_int4
     activation_sums = activation
     if presum:
         rows = activation.shape[0]
-        chunks = reduction // tile.block_k
+        sum_chunk = 128 if (block_k == 256 and group_size == 128) else block_k
+        chunks = reduction // sum_chunk
         activation_sums = activation.new_empty((rows, chunks), dtype=torch.float32)
-        chunk_sum_kernel[(rows, chunks)](
-            activation, activation_sums, reduction, CHUNK=tile.block_k
+        chunk_sum_kernel[(triton.cdiv(rows, 16), chunks)](
+            activation, activation_sums, rows, reduction, CHUNK=sum_chunk
         )
     need_nan_fixup = (not is_int4) and n_tiles > 1
     if need_nan_fixup:
@@ -313,8 +324,11 @@ def launch_gemm(
         nan_flag = alignment[2]
     row_tiles = triton.cdiv(problem_m, tile.block_m)
     sorted_row_group = 8 if sorted_weights is not None else 0
+    group_m = 1 if sorted_row_group else tile.group_m
     if sorted_row_group:
         row_tiles = triton.cdiv(row_tiles, sorted_row_group) * sorted_row_group
+    elif group_m > 1:
+        row_tiles = triton.cdiv(row_tiles, group_m) * group_m
     num_programs = row_tiles * (out_features // (tile.block_n * n_tiles))
     weight_words = weight.view(torch.int32)
     moe_gemm_kernel[(num_programs,)](
@@ -337,7 +351,7 @@ def launch_gemm(
         scale.stride(1),
         BLOCK_SIZE_M=tile.block_m,
         BLOCK_SIZE_N=tile.block_n,
-        BLOCK_SIZE_K=tile.block_k,
+        BLOCK_SIZE_K=block_k,
         N_TILES=n_tiles,
         ALIGN_BLOCK_M=align_block_m,
         GROUP_SIZE=group_size,
@@ -346,8 +360,9 @@ def launch_gemm(
         WEIGHT_BITS=4 if is_int4 else 8,
         PRESUM=presum,
         SORTED_ROW_GROUP=sorted_row_group,
+        GROUP_M=group_m,
         num_warps=tile.num_warps,
-        num_stages=tile.num_stages,
+        num_stages=num_stages,
         pipeline=tile.pipeline,
         scenario=tile.scenario,
     )
@@ -377,8 +392,15 @@ def launch_gemv(activation, weight, scale, topk_ids, topk_weights, output, **kw)
     num_rows, width = output.shape
     is_int4 = weight.dtype == torch.uint8
     if is_int4:
-        # Narrower tiles keep the device busy when there are few outputs.
-        block_n = 16 if num_rows * width < GEMV_NARROW_MAX_OUTPUTS else 32
+        # Narrower tiles keep the device busy when there are few outputs, while
+        # M=1 wide projections benefit from 32-column tiles.
+        if (
+            (width >= 1024 or num_rows * width >= GEMV_NARROW_MAX_OUTPUTS)
+            and width % 32 == 0
+        ) or (activation.shape[0] == 1 and width % 32 == 0):
+            block_n = 32
+        else:
+            block_n = 16
     else:
         # Narrower N tiles improve wave balance across C550's 104 CUs for few routes.
         prefer_narrow_16 = (
@@ -408,14 +430,14 @@ def launch_gemv(activation, weight, scale, topk_ids, topk_weights, output, **kw)
     # A handful of routes leaves the long gate/up reduction underoccupied.
     split_k = 1
     if (
-        not is_int4
-        and kw["FIRST"]
+        kw["FIRST"]
         and activation.dtype == torch.bfloat16
         and kw["GROUP_SIZE"] == 128
         and (activation.shape[1] // 128) % 4 == 0
         and (
             (
-                activation.shape[0] <= 4
+                not is_int4
+                and activation.shape[0] <= 4
                 and activation.shape[1] == 4096
                 and width == 256
                 and kw["top_k"] == 6
@@ -588,10 +610,17 @@ def run_quant_moe(hs, w1, w2, s1, s2, topk_weights, topk_ids, output, **options)
     group_size = options["group_size"]
     router_on_input = options["apply_router_weight_on_input"]
     is_int4 = w1.dtype == torch.uint8
-    gemv_max_routes = (
-        INT4_GEMV_MAX_ROUTES_PER_EXPERT if is_int4 else FP8_GEMV_MAX_ROUTES_PER_EXPERT
-    )
-    if routes_per_expert <= gemv_max_routes:
+    if is_int4:
+        # Wide-intermediate models share experts faster via Tensor Core GEMM once
+        # M > 1, whereas narrow intermediates (N <= 512) favor GEMV up to 0.5 rpe.
+        use_gemv = (
+            routes_per_expert <= GEMV_MAX_ROUTES_PER_EXPERT
+            if intermediate_size <= FP8_NARROW_MAX_INTERMEDIATE
+            else num_tokens == 1
+        )
+    else:
+        use_gemv = routes_per_expert <= GEMV_MAX_ROUTES_PER_EXPERT
+    if use_gemv:
         activated = hs.new_empty((num_routes, intermediate_size))
         common = dict(GROUP_SIZE=group_size, top_k=top_k)
         launch_gemv(
@@ -607,14 +636,14 @@ def run_quant_moe(hs, w1, w2, s1, s2, topk_weights, topk_ids, output, **options)
             pipeline="basic",
             **common,
         )
-        if (
-            not is_int4
-            and group_size == 128
-            and (num_tokens == 1 or hidden_size >= 7168)
+        use_par_down = (
+            group_size == 128
             and hidden_size % 32 == 0
             and intermediate_size % 128 == 0
             and top_k <= 32
-        ):
+            and (num_tokens == 1 or (not is_int4 and hidden_size >= 7168))
+        )
+        if use_par_down:
             launch_fp8_gemv_down_par(
                 activated,
                 w2,
@@ -629,6 +658,7 @@ def run_quant_moe(hs, w1, w2, s1, s2, topk_weights, topk_ids, output, **options)
                 group_size=group_size,
                 mul_routed_weight=not router_on_input,
                 block_k=GEMV_BLOCK_K,
+                weight_bits=4 if is_int4 else 8,
             )
         else:
             launch_gemv(
@@ -724,9 +754,7 @@ def run_quant_moe(hs, w1, w2, s1, s2, topk_weights, topk_ids, output, **options)
             topk_ids, align_block_m, num_experts
         )
     else:
-        alignment = align_routes(
-            topk_ids, align_block_m, num_experts, use_atomic=not is_int4
-        )
+        alignment = align_routes(topk_ids, align_block_m, num_experts, use_atomic=True)
     if fuse_sorted:
         route_rows = alignment[1].numel() * align_block_m
         gate_up = hs.new_empty((route_rows, intermediate_size))
@@ -1101,19 +1129,83 @@ def fused_marlin_moe(
         output = torch.empty_like(hidden_states)
     if hidden_states.shape[0] == 0:
         return output
-    with torch_device_fn.device(hidden_states.device):
-        return run_quant_moe(
-            hidden_states,
-            w1,
-            w2,
-            w1_scale,
-            w2_scale,
-            topk_weights,
-            topk_ids,
-            output,
-            group_size=group_size,
-            apply_router_weight_on_input=apply_router_weight_on_input,
+    num_tokens, hidden_size = hidden_states.shape
+    num_experts, fused_intermediate, _ = w1.shape
+    intermediate_size = fused_intermediate // 2
+    top_k = topk_ids.shape[1]
+    elem_size = hidden_states.element_size()
+    is_int4 = quant_type_id == QUANT_TYPE_UINT4B8
+    dense_block_m = FP8_DENSE_GATE_UP["BLOCK_SIZE_M"]
+
+    def chunk_workspace_bytes(chunk_tokens: int) -> int:
+        routes = chunk_tokens * top_k
+        align_cap = min(
+            routes * dense_block_m, routes + num_experts * (dense_block_m - 1)
         )
+        align_bytes = 4 * (
+            align_cap
+            + triton.cdiv(align_cap, dense_block_m)
+            + (num_experts + 1) ** 2
+            + 1
+        )
+        gate_up_peak = 3 * routes * intermediate_size * elem_size
+        if is_int4:
+            a1_sum_bytes = chunk_tokens * (hidden_size // 128) * 4
+            gate_up_peak = max(
+                gate_up_peak, 2 * routes * intermediate_size * elem_size + a1_sum_bytes
+            )
+            a2_sum_bytes = routes * (intermediate_size // 128) * 4
+        else:
+            a2_sum_bytes = 0
+        routed_bytes = max(
+            routes * 128 * elem_size,
+            min(DOWN_ROUTE_MAX_BYTES, routes * hidden_size * elem_size),
+        )
+        down_peak = routes * intermediate_size * elem_size + routed_bytes + a2_sum_bytes
+        return max(gate_up_peak, down_peak) + align_bytes
+
+    chunk_tokens = plan_marlin_token_batch(
+        num_tokens,
+        chunk_workspace_bytes,
+        MAX_CHUNK_WORKSPACE_BYTES,
+        backend_name="MetaX",
+    )
+    with torch_device_fn.device(hidden_states.device):
+        if chunk_tokens == num_tokens:
+            return run_quant_moe(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+                output,
+                group_size=group_size,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+            )
+        starts = range(0, num_tokens, chunk_tokens)
+        if (
+            not inplace
+            and output.data_ptr() > hidden_states.data_ptr()
+            and tensors_overlap(output, hidden_states)
+        ):
+            starts = reversed(starts)
+        for start in starts:
+            stop = min(start + chunk_tokens, num_tokens)
+            run_quant_moe(
+                hidden_states[start:stop],
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_weights[start:stop],
+                topk_ids[start:stop],
+                output[start:stop],
+                group_size=group_size,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+            )
+        return output
 
 
 def fused_marlin_moe_w4a16_int4(

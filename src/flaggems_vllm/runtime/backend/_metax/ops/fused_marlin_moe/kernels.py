@@ -19,6 +19,8 @@ import triton.language as tl
 
 from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.quant import (
     FP8_DECODE_SCALE,
+    INT4_BF16_BIAS,
+    INT4_FP16_BIAS,
     decode_fp8_e4m3,
     decode_fp8_e4m3_words,
     fold_fp8_nan_flags,
@@ -26,18 +28,31 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.quant import (
 )
 from flaggems_vllm.utils.marlin_moe_kernels import decode_uint4b8_words
 
-INT4_BF16_BIAS = tl.constexpr(128.0 + 8.0)
-
-INT4_FP16_BIAS = tl.constexpr(1024.0 + 8.0)
-
 
 @triton.jit
-def chunk_sum_kernel(x_ptr, out_ptr, K: tl.constexpr, CHUNK: tl.constexpr):
+def chunk_sum_kernel(
+    x_ptr,
+    out_ptr,
+    rows,
+    K: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr = 16,
+):
     """out[row, c] = sum of x[row, c * CHUNK : (c + 1) * CHUNK] in FP32."""
-    row = tl.program_id(axis=0).to(tl.int64)
-    offs = tl.program_id(axis=1) * CHUNK + tl.arange(0, CHUNK)
-    x = tl.load(x_ptr + row * K + offs).to(tl.float32)
-    tl.store(out_ptr + row * (K // CHUNK) + tl.program_id(axis=1), tl.sum(x, axis=0))
+    row = tl.program_id(axis=0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(
+        tl.int64
+    )
+    row_mask = row < rows
+    chunk_idx = tl.program_id(axis=1)
+    offs = chunk_idx * CHUNK + tl.arange(0, CHUNK)
+    values = tl.load(
+        x_ptr + row[:, None] * K + offs[None, :], mask=row_mask[:, None], other=0.0
+    ).to(tl.float32)
+    tl.store(
+        out_ptr + row * (K // CHUNK) + chunk_idx,
+        tl.sum(values, axis=1),
+        mask=row_mask,
+    )
 
 
 @triton.jit
@@ -80,6 +95,7 @@ def scaled_partial(
 def gemv_partial(
     word,
     activation,
+    act_bias,
     scale,
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
@@ -89,9 +105,7 @@ def gemv_partial(
     """FP32 [ROWS] products of one K tile with FP32 activation [1, COLS]."""
     if WEIGHT_BITS == 4:
         code = decode_uint4b8_words(word, ROWS, COLS, compute_type)
-        bias = INT4_BF16_BIAS if compute_type == tl.bfloat16 else INT4_FP16_BIAS
-        product = tl.sum(code.to(tl.float32) * activation, axis=1)
-        product -= bias * tl.sum(activation, axis=1)
+        product = tl.sum(code.to(tl.float32) * activation, axis=1) - act_bias
     else:
         code = decode_fp8_e4m3_words(word, ROWS, COLS, tl.float16).to(tl.float32)
         product = tl.sum(code * activation, axis=1)
@@ -130,20 +144,36 @@ def moe_gemm_kernel(
     WEIGHT_BITS: tl.constexpr,
     PRESUM: tl.constexpr,
     SORTED_ROW_GROUP: tl.constexpr = 0,
+    GROUP_M: tl.constexpr = 1,
 ):
     """B is UINT4B8 or E4M3FN viewed as int32 words. Routes are padded per
     expert to ALIGN_BLOCK_M, a multiple of BLOCK_SIZE_M."""
     compute_type = a_ptr.dtype.element_ty
     pid = tl.program_id(axis=0)
-    pid_m = pid // (N // (BLOCK_SIZE_N * N_TILES))
-    pid_n = pid % (N // (BLOCK_SIZE_N * N_TILES))
+    num_post_padded = tl.load(num_tokens_post_padded_ptr)
     if SORTED_ROW_GROUP:
         # Adjacent row blocks reuse the same expert's W2 columns.
         column_tiles: tl.constexpr = N // BLOCK_SIZE_N
         group = pid // (SORTED_ROW_GROUP * column_tiles)
         pid_m = group * SORTED_ROW_GROUP + pid % SORTED_ROW_GROUP
         pid_n = (pid // SORTED_ROW_GROUP) % column_tiles
-    if pid_m * BLOCK_SIZE_M >= tl.load(num_tokens_post_padded_ptr):
+    elif GROUP_M > 1:
+        column_tiles: tl.constexpr = N // (BLOCK_SIZE_N * N_TILES)
+        num_m = tl.cdiv(num_post_padded, BLOCK_SIZE_M)
+        group = pid // (GROUP_M * column_tiles)
+        first_m = group * GROUP_M
+        if first_m >= num_m:
+            return
+        group_size_m = tl.minimum(num_m - first_m, GROUP_M)
+        pid_in_group = pid % (GROUP_M * column_tiles)
+        pid_n = pid_in_group // group_size_m
+        if pid_n >= column_tiles:
+            return
+        pid_m = first_m + (pid_in_group % group_size_m)
+    else:
+        pid_m = pid // (N // (BLOCK_SIZE_N * N_TILES))
+        pid_n = pid % (N // (BLOCK_SIZE_N * N_TILES))
+    if pid_m * BLOCK_SIZE_M >= num_post_padded:
         return
     offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
     offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
@@ -179,35 +209,78 @@ def moe_gemm_kernel(
         # Pointer-increment loop; measurably faster than the flat loop below.
         offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
         b_ptrs += offs_n[:, None] * stride_bn
-        scale_ptrs += offs_n * stride_bsn
-        if WEIGHT_BITS == 8:
-            nan_acc = tl.zeros((BLOCK_SIZE_N, nan_cols), dtype=tl.int32)
-        for tile in tl.range(num_k_tiles):
-            if SORTED_ROW_GROUP:
-                activation = tl.load(a_ptrs)
-            else:
-                activation = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
-            scale = tl.load(scale_ptrs + tile * BLOCK_SIZE_K // GROUP_SIZE)
-            word = tl.load(b_ptrs)
-            if WEIGHT_BITS == 8:
-                nan_acc |= fold_fp8_nan_words(word, BLOCK_SIZE_N, words_k)
-            row_sum = 0.0
-            if WEIGHT_BITS == 4:
-                row_sum = tile_row_sum(
-                    activation, a_sum_ptrs + tile, token_mask, PRESUM
-                )
-            accumulator += scaled_partial(
-                activation,
-                row_sum,
-                word,
-                scale.to(tl.float32),
-                BLOCK_SIZE_N,
-                BLOCK_SIZE_K,
-                compute_type,
-                WEIGHT_BITS,
+        if WEIGHT_BITS == 4 and BLOCK_SIZE_K == 256 and GROUP_SIZE == 128:
+            # 32 int32 words (128B/row) achieve full HBM coalescing on C550,
+            # then split in registers across two 128-element scale groups.
+            scale_pair_ptrs = (
+                scale_ptrs + offs_n[:, None] * stride_bsn + tl.arange(0, 2)[None, :]
             )
-            a_ptrs += BLOCK_SIZE_K * (64 if SORTED_ROW_GROUP else 1)
-            b_ptrs += words_k
+            sum_pair_ptrs = (
+                a_sum_ptr
+                + (offs_token[:, None] // top_k) * (K // 128)
+                + tl.arange(0, 2)[None, :]
+            )
+            for tile in tl.range(num_k_tiles):
+                act_all = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+                word_all = tl.load(b_ptrs)
+                scale0, scale1 = tl.split(
+                    tl.load(scale_pair_ptrs + tile * 2).to(tl.float32)
+                )
+                act0, act1 = tl.split(
+                    tl.permute(tl.reshape(act_all, (BLOCK_SIZE_M, 2, 128)), (0, 2, 1))
+                )
+                word0, word1 = tl.split(
+                    tl.permute(tl.reshape(word_all, (BLOCK_SIZE_N, 2, 16)), (0, 2, 1))
+                )
+                if PRESUM:
+                    row_sum0, row_sum1 = tl.split(
+                        tl.load(
+                            sum_pair_ptrs + tile * 2,
+                            mask=token_mask[:, None],
+                            other=0.0,
+                        )
+                    )
+                else:
+                    row_sum0 = tl.sum(act0.to(tl.float32), axis=1)
+                    row_sum1 = tl.sum(act1.to(tl.float32), axis=1)
+                accumulator += scaled_partial(
+                    act0, row_sum0, word0, scale0, BLOCK_SIZE_N, 128, compute_type, 4
+                )
+                accumulator += scaled_partial(
+                    act1, row_sum1, word1, scale1, BLOCK_SIZE_N, 128, compute_type, 4
+                )
+                a_ptrs += 256
+                b_ptrs += 32
+        else:
+            scale_ptrs += offs_n * stride_bsn
+            if WEIGHT_BITS == 8:
+                nan_acc = tl.zeros((BLOCK_SIZE_N, nan_cols), dtype=tl.int32)
+            for tile in tl.range(num_k_tiles):
+                if SORTED_ROW_GROUP:
+                    activation = tl.load(a_ptrs)
+                else:
+                    activation = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+                scale = tl.load(scale_ptrs + tile * BLOCK_SIZE_K // GROUP_SIZE)
+                word = tl.load(b_ptrs)
+                if WEIGHT_BITS == 8:
+                    nan_acc |= fold_fp8_nan_words(word, BLOCK_SIZE_N, words_k)
+                row_sum = 0.0
+                if WEIGHT_BITS == 4:
+                    row_sum = tile_row_sum(
+                        activation, a_sum_ptrs + tile, token_mask, PRESUM
+                    )
+                accumulator += scaled_partial(
+                    activation,
+                    row_sum,
+                    word,
+                    scale.to(tl.float32),
+                    BLOCK_SIZE_N,
+                    BLOCK_SIZE_K,
+                    compute_type,
+                    WEIGHT_BITS,
+                )
+                a_ptrs += BLOCK_SIZE_K * (64 if SORTED_ROW_GROUP else 1)
+                b_ptrs += words_k
         if WEIGHT_BITS == 8:
             col_has_nan = (
                 tl.sum(((nan_acc & -0x7F7F7F80) != 0).to(tl.int32), axis=1) != 0
@@ -237,12 +310,30 @@ def moe_gemm_kernel(
         else:
             nan_any = tl.zeros((BLOCK_SIZE_N, nan_cols), dtype=tl.int32)
         group1: tl.constexpr = BLOCK_SIZE_K // GROUP_SIZE
+        b_pair_base = b_ptr + expert * stride_be + tl.arange(0, 2 * words_k)[None, :]
         for n_tile in tl.range(N_TILES):
             offs_n = (pid_n * N_TILES + n_tile) * BLOCK_SIZE_N + tl.arange(
                 0, BLOCK_SIZE_N
             )
-            w0 = tl.load(b_ptrs + offs_n[:, None] * stride_bn)
-            sc0 = tl.load(scale_ptrs + offs_n * stride_bsn).to(tl.float32)
+            if WEIGHT_BITS == 4 and BLOCK_SIZE_K == 128 and GROUP_SIZE == 128:
+                word_all = tl.load(b_pair_base + offs_n[:, None] * stride_bn)
+                w0, w1 = tl.split(
+                    tl.permute(
+                        tl.reshape(word_all, (BLOCK_SIZE_N, 2, words_k)), (0, 2, 1)
+                    )
+                )
+                sc0, sc1 = tl.split(
+                    tl.load(
+                        scale_ptrs
+                        + offs_n[:, None] * stride_bsn
+                        + tl.arange(0, 2)[None, :]
+                    ).to(tl.float32)
+                )
+            else:
+                w0 = tl.load(b_ptrs + offs_n[:, None] * stride_bn)
+                sc0 = tl.load(scale_ptrs + offs_n * stride_bsn).to(tl.float32)
+                w1 = tl.load(b_ptrs + offs_n[:, None] * stride_bn + words_k)
+                sc1 = tl.load(scale_ptrs + offs_n * stride_bsn + group1).to(tl.float32)
             acc = scaled_partial(
                 act0,
                 rs0,
@@ -253,8 +344,6 @@ def moe_gemm_kernel(
                 compute_type,
                 WEIGHT_BITS,
             )
-            w1 = tl.load(b_ptrs + offs_n[:, None] * stride_bn + words_k)
-            sc1 = tl.load(scale_ptrs + offs_n * stride_bsn + group1).to(tl.float32)
             acc += scaled_partial(
                 act1,
                 rs1,
@@ -437,17 +526,26 @@ def moe_gemv_kernel(
             split = tl.program_id(2)
             first_k = split * (K // SPLIT_K)
             a_ptrs += first_k
-            w_ptrs += first_k // 4
+            w_ptrs += first_k * WEIGHT_BITS // 32
             scale_ptrs += first_k // GROUP_SIZE
+        int4_bias = INT4_BF16_BIAS if compute_type == tl.bfloat16 else INT4_FP16_BIAS
         for tile in tl.range(K // (SPLIT_K * BLOCK_SIZE_K)):
             group = tile * BLOCK_SIZE_K // GROUP_SIZE
             a = tl.load(a_ptrs).to(tl.float32)[None, :]
+            act_bias = int4_bias * tl.sum(a, axis=1) if WEIGHT_BITS == 4 else 0.0
             scale = tl.load(scale_ptrs + group).to(tl.float32)
             word = tl.load(w_ptrs)
             if WEIGHT_BITS == 8:
                 nan_acc |= fold_fp8_nan_words(word, BLOCK_SIZE_N, w_step)
             acc += gemv_partial(
-                word, a, scale, BLOCK_SIZE_N, BLOCK_SIZE_K, compute_type, WEIGHT_BITS
+                word,
+                a,
+                act_bias,
+                scale,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                compute_type,
+                WEIGHT_BITS,
             )
             if FIRST:
                 scale_up = tl.load(scale_ptrs + N * stride_sn + group).to(tl.float32)
@@ -457,6 +555,7 @@ def moe_gemv_kernel(
                 up += gemv_partial(
                     word_up,
                     a,
+                    act_bias,
                     scale_up,
                     BLOCK_SIZE_N,
                     BLOCK_SIZE_K,
@@ -469,9 +568,14 @@ def moe_gemv_kernel(
             acc *= FP8_DECODE_SCALE
             up *= FP8_DECODE_SCALE
         if SPLIT_K > 1:
-            has_nan = tl.sum(((nan_acc & -0x7F7F7F80) != 0).to(tl.int32), axis=1) != 0
             base = out_ptr + (row * SPLIT_K + split) * (2 * N) + offs_n
-            tl.store(base, tl.where(has_nan, float("nan"), acc))
+            if WEIGHT_BITS == 8:
+                has_nan = (
+                    tl.sum(((nan_acc & -0x7F7F7F80) != 0).to(tl.int32), axis=1) != 0
+                )
+                tl.store(base, tl.where(has_nan, float("nan"), acc))
+            else:
+                tl.store(base, acc)
             tl.store(base + N, up)
             return
         if MUL_ROUTED_WEIGHT:

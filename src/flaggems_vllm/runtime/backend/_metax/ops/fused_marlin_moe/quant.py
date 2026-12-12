@@ -18,8 +18,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.utils.marlin_moe_kernels import decode_uint4b8_words
+
 FP8_DECODE_SCALE = tl.constexpr(256.0)
 FP8_BF16_REBIAS = tl.constexpr(2.0**120)
+INT4_BF16_BIAS = tl.constexpr(128.0 + 8.0)
+INT4_FP16_BIAS = tl.constexpr(1024.0 + 8.0)
 
 
 @triton.jit
@@ -136,21 +140,23 @@ def fp8_gemv_down_par_kernel(
     GROUP_SIZE: tl.constexpr,
     MUL_ROUTED_WEIGHT: tl.constexpr,
     SPLIT_K: tl.constexpr,
+    WEIGHT_BITS: tl.constexpr = 8,
 ):
-    """Parallel-route (and optional split-K) FP8 down-projection GEMV."""
+    """Parallel-route (and optional split-K) down-projection GEMV."""
+    compute_type = a_ptr.dtype.element_ty
     route = tl.program_id(0).to(tl.int64)
     offs_n = tl.program_id(1) * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     split = tl.program_id(2)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    w_step: tl.constexpr = BLOCK_SIZE_K // 4
-    nan_cols: tl.constexpr = w_step // 4
+    w_step: tl.constexpr = BLOCK_SIZE_K * WEIGHT_BITS // 32
+    nan_cols: tl.constexpr = w_step // 4 if w_step >= 4 else w_step
     expert = tl.load(topk_ids_ptr + route).to(tl.int64)
     first_k = split * (K // SPLIT_K)
     w_ptrs = (
         w_ptr
         + expert * stride_we
         + offs_n[:, None] * stride_wn
-        + first_k // 4
+        + first_k * WEIGHT_BITS // 32
         + tl.arange(0, w_step)[None, :]
     )
     scale_ptrs = (
@@ -158,24 +164,34 @@ def fp8_gemv_down_par_kernel(
     )
     a_ptrs = a_ptr + route * K + first_k + offs_k
     acc = tl.zeros((BLOCK_SIZE_N,), dtype=tl.float32)
-    nan_acc = tl.zeros((BLOCK_SIZE_N, nan_cols), dtype=tl.int32)
+    if WEIGHT_BITS == 8:
+        nan_acc = tl.zeros((BLOCK_SIZE_N, nan_cols), dtype=tl.int32)
     for tile in tl.range(K // (SPLIT_K * BLOCK_SIZE_K)):
         group = tile * BLOCK_SIZE_K // GROUP_SIZE
         a = tl.load(a_ptrs).to(tl.float32)[None, :]
         sc = tl.load(scale_ptrs + group).to(tl.float32)
         word = tl.load(w_ptrs)
-        nan_acc |= fold_fp8_nan_words(word, BLOCK_SIZE_N, w_step)
-        code = decode_fp8_e4m3_words(word, BLOCK_SIZE_N, BLOCK_SIZE_K, tl.float16).to(
-            tl.float32
-        )
-        acc += tl.sum(code * a, axis=1) * sc
+        if WEIGHT_BITS == 4:
+            code = decode_uint4b8_words(
+                word, BLOCK_SIZE_N, BLOCK_SIZE_K, compute_type
+            ).to(tl.float32)
+            bias = INT4_BF16_BIAS if compute_type == tl.bfloat16 else INT4_FP16_BIAS
+            acc += (tl.sum(code * a, axis=1) - bias * tl.sum(a, axis=1)) * sc
+        else:
+            nan_acc |= fold_fp8_nan_words(word, BLOCK_SIZE_N, w_step)
+            code = decode_fp8_e4m3_words(
+                word, BLOCK_SIZE_N, BLOCK_SIZE_K, tl.float16
+            ).to(tl.float32)
+            acc += tl.sum(code * a, axis=1) * sc
         a_ptrs += BLOCK_SIZE_K
         w_ptrs += w_step
-    acc *= FP8_DECODE_SCALE
+    if WEIGHT_BITS == 8:
+        acc *= FP8_DECODE_SCALE
     if MUL_ROUTED_WEIGHT:
         acc *= tl.load(topk_weights_ptr + route).to(tl.float32)
-    has_nan = tl.sum(((nan_acc & -0x7F7F7F80) != 0).to(tl.int32), axis=1) != 0
-    acc = tl.where(has_nan, float("nan"), acc)
+    if WEIGHT_BITS == 8:
+        has_nan = tl.sum(((nan_acc & -0x7F7F7F80) != 0).to(tl.int32), axis=1) != 0
+        acc = tl.where(has_nan, float("nan"), acc)
     out_val = acc if SPLIT_K > 1 else acc.to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + (route * SPLIT_K + split) * N + offs_n, out_val)
 
@@ -381,18 +397,25 @@ def launch_fp8_gemv_down_par(
     group_size,
     mul_routed_weight,
     block_k,
+    weight_bits=8,
 ):
     num_routes = num_tokens * top_k
-    bn2 = (
-        64 if hidden_size % 64 == 0 and num_routes * (hidden_size // 64) >= 256 else 32
-    )
-    sk2 = (
-        2
-        if num_routes * (hidden_size // bn2) <= 256
-        and intermediate_size >= 4096
-        and (intermediate_size // 128) % 2 == 0
-        else 1
-    )
+    if weight_bits == 4:
+        bn2 = 32
+        sk2 = 1
+    else:
+        bn2 = (
+            64
+            if hidden_size % 64 == 0 and num_routes * (hidden_size // 64) >= 256
+            else 32
+        )
+        sk2 = (
+            2
+            if num_routes * (hidden_size // bn2) <= 256
+            and intermediate_size >= 4096
+            and (intermediate_size // 128) % 2 == 0
+            else 1
+        )
     r2 = output.new_empty(
         (num_routes * sk2, hidden_size),
         dtype=torch.float32 if sk2 > 1 else output.dtype,
@@ -416,6 +439,7 @@ def launch_fp8_gemv_down_par(
         group_size,
         mul_routed_weight,
         sk2,
+        WEIGHT_BITS=weight_bits,
         num_warps=4,
         num_stages=2,
         pipeline="basic",
