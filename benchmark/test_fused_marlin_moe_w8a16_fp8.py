@@ -138,7 +138,10 @@ def _hygon_ensure_vllm_expert_offset_int64(weights):
     kernel only; the installed package is not modified.
     """
     global _HYGON_ADDRESS_PATCH
-    if _HYGON_ADDRESS_PATCH is not None and _HYGON_ADDRESS_PATCH["address_patch"]:
+    if _HYGON_ADDRESS_PATCH is not None and (
+        _HYGON_ADDRESS_PATCH["address_patch"]
+        or _HYGON_ADDRESS_PATCH.get("already_int64")
+    ):
         return _HYGON_ADDRESS_PATCH
     required = any(
         sum((size - 1) * stride for size, stride in zip(w.shape, w.stride()))
@@ -161,7 +164,11 @@ def _hygon_ensure_vllm_expert_offset_int64(weights):
     original = module.fused_moe_kernel.src
     before = "off_experts = tl.load(expert_ids_ptr + pid_m)"
     after = before + ".to(tl.int64)"
-    if original.count(before) != 1 or after in original:
+    if after in original:
+        _HYGON_ADDRESS_PATCH = dict(address_patch=False, already_int64=True)
+        print("HYGON_VLLM_ADDRESS", _HYGON_ADDRESS_PATCH, flush=True)
+        return _HYGON_ADDRESS_PATCH
+    if original.count(before) != 1:
         raise RuntimeError(
             "Unexpected vLLM source; review the address fix before benchmarking"
         )
