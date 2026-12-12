@@ -21,6 +21,10 @@ import triton.language as tl
 
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.kernels import (
     _concat_k64,
+    _store_down_tile,
+    _swiglu,
+    _swizzle_pid_mn,
+    _zero_out_cta0,
 )
 
 
@@ -152,17 +156,38 @@ def _dequant_fp8_vals(
 
 
 @triton.jit
-def _dequant_fp8_tile(
-    b_u32,
+def _fp8_load_dequant_k64_sc(
+    b_ptrs,
+    sc,
+    BLOCK_N: tl.constexpr,
+    IS_FP16: tl.constexpr,
+    FOLD_SCALE: tl.constexpr,
+    EVICT_W: tl.constexpr,
+):
+    """Load one BK=64 packed FP8 tile with a preloaded scale and pack for WGMMA."""
+    ev: tl.constexpr = "evict_first" if EVICT_W else ""
+    bs = _dequant_fp8_vals(
+        tl.load(b_ptrs, eviction_policy=ev), sc, IS_FP16, FOLD_SCALE
+    )
+    return _concat_k64(bs, BLOCK_N)
+
+
+@triton.jit
+def _fp8_load_dequant_k64(
+    b_ptrs,
     scale_base,
     k,
     stride_bsg,
+    BLOCK_N: tl.constexpr,
     IS_FP16: tl.constexpr,
     FOLD_SCALE: tl.constexpr,
+    EVICT_W: tl.constexpr,
 ):
-    """Load per-128 scale for BK=64 tile index k and dequantize 4x FP8."""
+    """Load one BK=64 packed FP8 tile + per-128 scale and pack for WGMMA."""
     sc = tl.load(scale_base + (k >> 1) * stride_bsg)[:, None]
-    return _dequant_fp8_vals(b_u32, sc, IS_FP16, FOLD_SCALE)
+    return _fp8_load_dequant_k64_sc(
+        b_ptrs, sc, BLOCK_N, IS_FP16, FOLD_SCALE, EVICT_W
+    )
 
 
 # ============================================================================
@@ -221,7 +246,7 @@ def _silu_mul_sorted_kernel(
         base = gu_ptr + pid_m * (2 * I) + offs_i
         g = tl.load(base, mask=mask, other=0.0).to(tl.float32)
         u = tl.load(base + I, mask=mask, other=0.0).to(tl.float32)
-        val = ((g * tl.sigmoid(g)) * u).to(out_dtype)
+        val = _swiglu(g, u).to(out_dtype)
     else:
         val = tl.zeros((BLOCK_I,), dtype=out_dtype)
     tl.store(out_ptr + pid_m * I + offs_i, val, mask=mask)
@@ -231,103 +256,7 @@ def _silu_mul_sorted_kernel(
 # 2-Kernel Tiny-Decode Direct-Route Path (BK=64, Split-K1 Barrier, Hopper PDL)
 # ============================================================================
 @triton.jit
-def _direct_fp8_gateup_silu_zero_kernel(
-    a_ptr,
-    b_ptr,
-    c_ptr,
-    out_zero_ptr,
-    s_ptr,
-    topk_ids_ptr,
-    I: tl.constexpr,
-    K: tl.constexpr,
-    stride_am,
-    stride_ak,
-    stride_be,
-    stride_bk,
-    stride_bn,
-    stride_bse,
-    stride_bsg,
-    stride_bsn,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    TOP_K: tl.constexpr,
-    ZERO_OUT_ELEMS: tl.constexpr,
-    IS_FP16: tl.constexpr,
-    FOLD_SCALE: tl.constexpr,
-    USE_PDL: tl.constexpr,
-):
-    """2-kernel tiny-M FP8 GEMM1: static BK=64 loop, fused SiLU & out.zero_()."""
-    compute_type: tl.constexpr = tl.float16 if IS_FP16 else tl.bfloat16
-    pid_r = tl.program_id(0)
-    pid_n = tl.program_id(1)
-
-    if ZERO_OUT_ELEMS > 0:
-        if (pid_r == 0) & (pid_n == 0):
-            offs_z = tl.arange(0, 1024)
-            zval = tl.zeros((1024,), dtype=compute_type)
-            for zb in range(0, ZERO_OUT_ELEMS, 1024):
-                zi = zb + offs_z
-                tl.store(out_zero_ptr + zi, zval, mask=zi < ZERO_OUT_ELEMS)
-
-    off_e = tl.load(topk_ids_ptr + pid_r).to(tl.int64)
-    tok_id = pid_r // TOP_K
-    offs_m = tl.arange(0, BM)
-    tmask = offs_m == 0
-
-    offs_cn = pid_n * BN + tl.arange(0, BN)
-    offs_g = offs_cn % I
-    offs_u = offs_g + I
-    offs_bk = tl.arange(0, 16)
-    offs_ak = tl.arange(0, 64)
-
-    a_base = a_ptr + tok_id.to(tl.int64) * stride_am + tl.zeros((1, BM), dtype=tl.int64)
-    bg_ptrs = (
-        b_ptr
-        + off_e * stride_be
-        + offs_g[:, None] * stride_bn
-        + offs_bk[None, :] * stride_bk
-    )
-    bu_ptrs = (
-        b_ptr
-        + off_e * stride_be
-        + offs_u[:, None] * stride_bn
-        + offs_bk[None, :] * stride_bk
-    )
-    sg_base = s_ptr + off_e * stride_bse + offs_g * stride_bsn
-    su_base = s_ptr + off_e * stride_bse + offs_u * stride_bsn
-
-    acc_g = tl.zeros((BN, BM), dtype=tl.float32)
-    acc_u = tl.zeros((BN, BM), dtype=tl.float32)
-
-    for k in range(0, K // 64):
-        bg = tl.load(bg_ptrs)
-        bu = tl.load(bu_ptrs)
-        bsg = _dequant_fp8_tile(bg, sg_base, k, stride_bsg, IS_FP16, FOLD_SCALE)
-        bsu = _dequant_fp8_tile(bu, su_base, k, stride_bsg, IS_FP16, FOLD_SCALE)
-        af = tl.load(
-            a_base + (k * 64 + offs_ak[:, None]) * stride_ak,
-            mask=tmask[None, :],
-            other=0.0,
-        )
-        acc_g = tl.dot(_concat_k64(bsg, BN), af, acc=acc_g)
-        acc_u = tl.dot(_concat_k64(bsu, BN), af, acc=acc_u)
-        bg_ptrs += 16 * stride_bk
-        bu_ptrs += 16 * stride_bk
-
-    acc = (acc_g * tl.sigmoid(acc_g)) * acc_u
-    c_ptrs = (
-        c_ptr
-        + pid_r.to(tl.int64) * I
-        + offs_cn[:, None]
-        + tl.zeros((1, BM), dtype=tl.int64)
-    )
-    tl.store(c_ptrs, acc.to(compute_type), mask=tmask[None, :] & (offs_cn[:, None] < I))
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
-
-
-@triton.jit
-def _direct_fp8_gateup_silu_splitk_kernel(
+def _direct_fp8_gateup_silu_kernel(
     a_ptr,
     b_ptr,
     part_ptr,
@@ -355,28 +284,23 @@ def _direct_fp8_gateup_silu_splitk_kernel(
     FOLD_SCALE: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
-    """Split-K1 FP8 GEMM1 with self-resetting last-CTA atomic barrier and fused SiLU."""
+    """2-kernel tiny-M FP8 GEMM1: static BK=64 loop, fused SiLU + out.zero_(), optional Split-K1."""
     K_ITERS: tl.constexpr = K // 64
     ITERS_PER_SK: tl.constexpr = K_ITERS // SPLIT_K
-    NUM_N: tl.constexpr = (I + BN - 1) // BN
     compute_type: tl.constexpr = tl.float16 if IS_FP16 else tl.bfloat16
 
     pid_r = tl.program_id(0)
     pid_n = tl.program_id(1)
-    pid_k = tl.program_id(2)
+    pid_k = 0 if SPLIT_K == 1 else tl.program_id(2)
 
     if ZERO_OUT_ELEMS > 0:
-        if (pid_r == 0) & (pid_n == 0) & (pid_k == 0):
-            offs_z = tl.arange(0, 1024)
-            zval = tl.zeros((1024,), dtype=compute_type)
-            for zb in range(0, ZERO_OUT_ELEMS, 1024):
-                zi = zb + offs_z
-                tl.store(out_zero_ptr + zi, zval, mask=zi < ZERO_OUT_ELEMS)
+        is_cta0 = (pid_r == 0) & (pid_n == 0) if SPLIT_K == 1 else (pid_r == 0) & (pid_n == 0) & (pid_k == 0)
+        if is_cta0:
+            _zero_out_cta0(out_zero_ptr, ZERO_OUT_ELEMS, compute_type)
 
     off_e = tl.load(topk_ids_ptr + pid_r).to(tl.int64)
     tok_id = pid_r // TOP_K
-    offs_m = tl.arange(0, BM)
-    tmask = offs_m == 0
+    tmask = tl.arange(0, BM) == 0
 
     offs_cn = pid_n * BN + tl.arange(0, BN)
     offs_g = offs_cn % I
@@ -384,7 +308,7 @@ def _direct_fp8_gateup_silu_splitk_kernel(
     offs_bk = tl.arange(0, 16)
     offs_ak = tl.arange(0, 64)
 
-    k_start = pid_k * ITERS_PER_SK
+    k_start = 0 if SPLIT_K == 1 else pid_k * ITERS_PER_SK
     a_base = a_ptr + tok_id.to(tl.int64) * stride_am + tl.zeros((1, BM), dtype=tl.int64)
     bg_ptrs = (
         b_ptr
@@ -406,46 +330,58 @@ def _direct_fp8_gateup_silu_splitk_kernel(
 
     for ki in range(0, ITERS_PER_SK):
         k = k_start + ki
-        bg = tl.load(bg_ptrs)
-        bu = tl.load(bu_ptrs)
-        bsg = _dequant_fp8_tile(bg, sg_base, k, stride_bsg, IS_FP16, FOLD_SCALE)
-        bsu = _dequant_fp8_tile(bu, su_base, k, stride_bsg, IS_FP16, FOLD_SCALE)
+        wg = _fp8_load_dequant_k64(
+            bg_ptrs, sg_base, k, stride_bsg, BN, IS_FP16, FOLD_SCALE, False
+        )
+        wu = _fp8_load_dequant_k64(
+            bu_ptrs, su_base, k, stride_bsg, BN, IS_FP16, FOLD_SCALE, False
+        )
         af = tl.load(
             a_base + (k * 64 + offs_ak[:, None]) * stride_ak,
             mask=tmask[None, :],
             other=0.0,
         )
-        acc_g = tl.dot(_concat_k64(bsg, BN), af, acc=acc_g)
-        acc_u = tl.dot(_concat_k64(bsu, BN), af, acc=acc_u)
+        acc_g = tl.dot(wg, af, acc=acc_g)
+        acc_u = tl.dot(wu, af, acc=acc_u)
         bg_ptrs += 16 * stride_bk
         bu_ptrs += 16 * stride_bk
 
-    g_vec = tl.sum(tl.where(tmask[None, :], acc_g, 0.0), axis=1)
-    u_vec = tl.sum(tl.where(tmask[None, :], acc_u, 0.0), axis=1)
-
-    tile_id = pid_r * NUM_N + pid_n
-    offs_n = tl.arange(0, BN)
-    pbase = part_ptr + (tile_id.to(tl.int64) * SPLIT_K + pid_k) * (2 * BN)
-    tl.store(pbase + offs_n, g_vec)
-    tl.store(pbase + BN + offs_n, u_vec)
-    tl.debug_barrier()
-
-    arrived = tl.atomic_add(bar_ptr + tile_id, 1, sem="acq_rel", scope="gpu")
-    if arrived == SPLIT_K - 1:
-        tl.store(bar_ptr + tile_id, 0)
-        sg = tl.zeros((BN,), dtype=tl.float32)
-        su = tl.zeros((BN,), dtype=tl.float32)
-        tbase = part_ptr + tile_id.to(tl.int64) * (SPLIT_K * 2 * BN)
-        for sk in tl.static_range(0, SPLIT_K):
-            sb = tbase + sk * (2 * BN)
-            sg += tl.load(sb + offs_n)
-            su += tl.load(sb + BN + offs_n)
-        out_v = (sg * tl.sigmoid(sg)) * su
-        tl.store(
-            c_ptr + pid_r.to(tl.int64) * I + offs_cn,
-            out_v.to(compute_type),
-            mask=offs_cn < I,
+    if SPLIT_K == 1:
+        acc = _swiglu(acc_g, acc_u)
+        c_ptrs = (
+            c_ptr
+            + pid_r.to(tl.int64) * I
+            + offs_cn[:, None]
+            + tl.zeros((1, BM), dtype=tl.int64)
         )
+        tl.store(c_ptrs, acc.to(compute_type), mask=tmask[None, :] & (offs_cn[:, None] < I))
+    else:
+        NUM_N: tl.constexpr = (I + BN - 1) // BN
+        g_vec = tl.sum(tl.where(tmask[None, :], acc_g, 0.0), axis=1)
+        u_vec = tl.sum(tl.where(tmask[None, :], acc_u, 0.0), axis=1)
+        tile_id = pid_r * NUM_N + pid_n
+        offs_n = tl.arange(0, BN)
+        pbase = part_ptr + (tile_id.to(tl.int64) * SPLIT_K + pid_k) * (2 * BN)
+        tl.store(pbase + offs_n, g_vec)
+        tl.store(pbase + BN + offs_n, u_vec)
+        tl.debug_barrier()
+
+        arrived = tl.atomic_add(bar_ptr + tile_id, 1, sem="acq_rel", scope="gpu")
+        if arrived == SPLIT_K - 1:
+            tl.store(bar_ptr + tile_id, 0)
+            sg = tl.zeros((BN,), dtype=tl.float32)
+            su = tl.zeros((BN,), dtype=tl.float32)
+            tbase = part_ptr + tile_id.to(tl.int64) * (SPLIT_K * 2 * BN)
+            for sk in tl.static_range(0, SPLIT_K):
+                sb = tbase + sk * (2 * BN)
+                sg += tl.load(sb + offs_n)
+                su += tl.load(sb + BN + offs_n)
+            out_v = _swiglu(sg, su)
+            tl.store(
+                c_ptr + pid_r.to(tl.int64) * I + offs_cn,
+                out_v.to(compute_type),
+                mask=offs_cn < I,
+            )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -486,8 +422,7 @@ def _direct_fp8_down_atomic_kernel(
 
     off_e = tl.load(topk_ids_ptr + pid_r).to(tl.int64)
     tok_id = pid_r // TOP_K
-    offs_m = tl.arange(0, BM)
-    tmask = offs_m == 0
+    tmask = tl.arange(0, BM) == 0
 
     offs_cn = pid_n * BN + tl.arange(0, BN)
     offs_bn = offs_cn % N
@@ -510,14 +445,15 @@ def _direct_fp8_down_atomic_kernel(
 
     for ki in range(0, ITERS_PER_SK):
         k = k_start + ki
-        bp = tl.load(b_ptrs)
-        bs = _dequant_fp8_tile(bp, s_base, k, stride_bsg, IS_FP16, FOLD_SCALE)
+        w = _fp8_load_dequant_k64(
+            b_ptrs, s_base, k, stride_bsg, BN, IS_FP16, FOLD_SCALE, False
+        )
         af = tl.load(
             a_base + (k * 64 + offs_ak[:, None]),
             mask=tmask[None, :],
             other=0.0,
         )
-        acc = tl.dot(_concat_k64(bs, BN), af, acc=acc)
+        acc = tl.dot(w, af, acc=acc)
         b_ptrs += 16 * stride_bk
 
     rw = tl.load(topk_weights_ptr + pid_r).to(tl.float32)
@@ -574,23 +510,14 @@ def _hopper_fp8_gateup_silu_kernel(
 ):
     """Fused W8A16 FP8 Gate/Up + SwiGLU writing sorted-order inter (0 on padded rows)."""
     compute_type: tl.constexpr = tl.float16 if IS_FP16 else tl.bfloat16
-    ev: tl.constexpr = "evict_first" if EVICT_W else ""
-
-    pid = tl.program_id(axis=0)
-    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
-    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    num_pid_in_group = GROUP_SIZE_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_SIZE_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
+    pid_m, pid_n = _swizzle_pid_mn(
+        tl.program_id(axis=0), EM, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M
+    )
 
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
-    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
-    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+    if pid_m * BLOCK_SIZE_M >= tl.load(num_tokens_post_padded_ptr):
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
         return
@@ -612,7 +539,6 @@ def _hopper_fp8_gateup_silu_kernel(
     offs_ak = tl.arange(0, 64)
 
     a_base = a_ptr + (offs_token[None, :] // top_k) * stride_am
-
     b_ptrs_gate = (
         b_ptr
         + off_experts * stride_be
@@ -635,65 +561,54 @@ def _hopper_fp8_gateup_silu_kernel(
         for g in range(0, K // 128):
             sg = tl.load(scale_base_gate + g * stride_bsg)[:, None]
             su = tl.load(scale_base_up + g * stride_bsg)[:, None]
-            bg0 = tl.load(b_ptrs_gate, eviction_policy=ev)
-            bu0 = tl.load(b_ptrs_up, eviction_policy=ev)
+            wg0 = _fp8_load_dequant_k64_sc(
+                b_ptrs_gate, sg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+            )
+            wu0 = _fp8_load_dequant_k64_sc(
+                b_ptrs_up, su, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+            )
             a0 = tl.load(
                 a_base + (g * 128 + offs_ak[:, None]) * stride_ak,
                 mask=token_mask[None, :],
                 other=0.0,
             )
-            acc_gate = tl.dot(
-                _concat_k64(_dequant_fp8_vals(bg0, sg, IS_FP16, FOLD_SCALE), BLOCK_SIZE_N),
-                a0,
-                acc=acc_gate,
+            acc_gate = tl.dot(wg0, a0, acc=acc_gate)
+            acc_up = tl.dot(wu0, a0, acc=acc_up)
+            wg1 = _fp8_load_dequant_k64_sc(
+                b_ptrs_gate + 16 * stride_bk, sg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
             )
-            acc_up = tl.dot(
-                _concat_k64(_dequant_fp8_vals(bu0, su, IS_FP16, FOLD_SCALE), BLOCK_SIZE_N),
-                a0,
-                acc=acc_up,
+            wu1 = _fp8_load_dequant_k64_sc(
+                b_ptrs_up + 16 * stride_bk, su, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
             )
-            bg1 = tl.load(b_ptrs_gate + 16 * stride_bk, eviction_policy=ev)
-            bu1 = tl.load(b_ptrs_up + 16 * stride_bk, eviction_policy=ev)
             a1 = tl.load(
                 a_base + (g * 128 + 64 + offs_ak[:, None]) * stride_ak,
                 mask=token_mask[None, :],
                 other=0.0,
             )
-            acc_gate = tl.dot(
-                _concat_k64(_dequant_fp8_vals(bg1, sg, IS_FP16, FOLD_SCALE), BLOCK_SIZE_N),
-                a1,
-                acc=acc_gate,
-            )
-            acc_up = tl.dot(
-                _concat_k64(_dequant_fp8_vals(bu1, su, IS_FP16, FOLD_SCALE), BLOCK_SIZE_N),
-                a1,
-                acc=acc_up,
-            )
+            acc_gate = tl.dot(wg1, a1, acc=acc_gate)
+            acc_up = tl.dot(wu1, a1, acc=acc_up)
             b_ptrs_gate += 32 * stride_bk
             b_ptrs_up += 32 * stride_bk
     else:
         for k in range(0, K // 64):
-            b_gate = tl.load(b_ptrs_gate, eviction_policy=ev)
-            b_up = tl.load(b_ptrs_up, eviction_policy=ev)
-            bs_gate = _dequant_fp8_tile(
-                b_gate, scale_base_gate, k, stride_bsg, IS_FP16, FOLD_SCALE
+            wg = _fp8_load_dequant_k64(
+                b_ptrs_gate, scale_base_gate, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
             )
-            bs_up = _dequant_fp8_tile(
-                b_up, scale_base_up, k, stride_bsg, IS_FP16, FOLD_SCALE
+            wu = _fp8_load_dequant_k64(
+                b_ptrs_up, scale_base_up, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
             )
             a_tile = tl.load(
                 a_base + (k * 64 + offs_ak[:, None]) * stride_ak,
                 mask=token_mask[None, :],
                 other=0.0,
             )
-            acc_gate = tl.dot(_concat_k64(bs_gate, BLOCK_SIZE_N), a_tile, acc=acc_gate)
-            acc_up = tl.dot(_concat_k64(bs_up, BLOCK_SIZE_N), a_tile, acc=acc_up)
+            acc_gate = tl.dot(wg, a_tile, acc=acc_gate)
+            acc_up = tl.dot(wu, a_tile, acc=acc_up)
             b_ptrs_gate += 16 * stride_bk
             b_ptrs_up += 16 * stride_bk
 
-    accumulator = (acc_gate * tl.sigmoid(acc_gate)) * acc_up
     # Store in contiguous sorted-token order with 0 on padded rows so G2 loads without gather.
-    out = tl.where(token_mask[None, :], accumulator, 0.0).to(compute_type)
+    out = tl.where(token_mask[None, :], _swiglu(acc_gate, acc_up), 0.0).to(compute_type)
     c_ptrs = c_ptr + stride_cm * offs_token_id[None, :] + stride_cn * offs_cn[:, None]
     tl.store(c_ptrs, out, mask=offs_cn[:, None] < N)
     if USE_PDL:
@@ -732,20 +647,12 @@ def _hopper_fp8_gateup_unfused_kernel(
 ):
     """Unfused high-occupancy FP8 Gate/Up GEMM for large-M compute-bound batches."""
     compute_type: tl.constexpr = tl.float16 if IS_FP16 else tl.bfloat16
-
-    pid = tl.program_id(axis=0)
-    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
-    num_pid_n = tl.cdiv(N2, BLOCK_SIZE_N)
-    num_pid_in_group = GROUP_SIZE_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_SIZE_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
+    pid_m, pid_n = _swizzle_pid_mn(
+        tl.program_id(axis=0), EM, N2, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M
+    )
 
     if pid_m * BLOCK_SIZE_M >= tl.load(num_tokens_post_padded_ptr):
         return
-
     off_experts = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
     if off_experts < 0:
         return
@@ -770,14 +677,15 @@ def _hopper_fp8_gateup_unfused_kernel(
     acc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
 
     for k in range(0, K // 64):
-        b_packed = tl.load(b_ptrs)
-        bs = _dequant_fp8_tile(b_packed, scale_base, k, stride_bsg, IS_FP16, FOLD_SCALE)
+        w = _fp8_load_dequant_k64(
+            b_ptrs, scale_base, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, False
+        )
         a_tile = tl.load(
             a_base + (k * 64 + offs_ak[:, None]) * stride_ak,
             mask=token_mask[None, :],
             other=0.0,
         )
-        acc = tl.dot(_concat_k64(bs, BLOCK_SIZE_N), a_tile, acc=acc)
+        acc = tl.dot(w, a_tile, acc=acc)
         b_ptrs += 16 * stride_bk
 
     c_ptrs = c_ptr + stride_cm * offs_token_id[None, :] + stride_cn * offs_cn[:, None]
@@ -819,20 +727,11 @@ def _hopper_fp8_down_kernel(
 ):
     """W8A16 FP8 Down GEMM reading contiguous sorted-order inter (zero gather)."""
     compute_type: tl.constexpr = tl.float16 if IS_FP16 else tl.bfloat16
-    ev: tl.constexpr = "evict_first" if EVICT_W else ""
+    pid_m, pid_n = _swizzle_pid_mn(
+        tl.program_id(axis=0), EM, N, BLOCK_SIZE_M, BLOCK_SIZE_N, GROUP_SIZE_M
+    )
 
-    pid = tl.program_id(axis=0)
-    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
-    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    num_pid_in_group = GROUP_SIZE_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_SIZE_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
-
-    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
-    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+    if pid_m * BLOCK_SIZE_M >= tl.load(num_tokens_post_padded_ptr):
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
         return
@@ -865,40 +764,39 @@ def _hopper_fp8_down_kernel(
     if DOUBLE_PUMP:
         for g in range(0, K // 128):
             sc = tl.load(scale_base + g * stride_bsg)[:, None]
-            b0 = tl.load(b_ptrs, eviction_policy=ev)
+            w0 = _fp8_load_dequant_k64_sc(
+                b_ptrs, sc, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+            )
             a0 = tl.load(a_base + (g * 128 + offs_ak[:, None]) * stride_ak)
-            accumulator = tl.dot(
-                _concat_k64(_dequant_fp8_vals(b0, sc, IS_FP16, FOLD_SCALE), BLOCK_SIZE_N),
-                a0,
-                acc=accumulator,
+            accumulator = tl.dot(w0, a0, acc=accumulator)
+            w1 = _fp8_load_dequant_k64_sc(
+                b_ptrs + 16 * stride_bk, sc, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
             )
-            b1 = tl.load(b_ptrs + 16 * stride_bk, eviction_policy=ev)
             a1 = tl.load(a_base + (g * 128 + 64 + offs_ak[:, None]) * stride_ak)
-            accumulator = tl.dot(
-                _concat_k64(_dequant_fp8_vals(b1, sc, IS_FP16, FOLD_SCALE), BLOCK_SIZE_N),
-                a1,
-                acc=accumulator,
-            )
+            accumulator = tl.dot(w1, a1, acc=accumulator)
             b_ptrs += 32 * stride_bk
     else:
         for k in range(0, K // 64):
-            b_packed = tl.load(b_ptrs, eviction_policy=ev)
-            bs = _dequant_fp8_tile(
-                b_packed, scale_base, k, stride_bsg, IS_FP16, FOLD_SCALE
+            w = _fp8_load_dequant_k64(
+                b_ptrs, scale_base, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
             )
             a_tile = tl.load(a_base + (k * 64 + offs_ak[:, None]) * stride_ak)
-            accumulator = tl.dot(_concat_k64(bs, BLOCK_SIZE_N), a_tile, acc=accumulator)
+            accumulator = tl.dot(w, a_tile, acc=accumulator)
             b_ptrs += 16 * stride_bk
 
     offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
-    token_mask = offs_token < num_valid_tokens
-    moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0).to(
-        tl.float32
+    _store_down_tile(
+        c_ptr,
+        accumulator,
+        offs_token,
+        offs_token < num_valid_tokens,
+        offs_cn,
+        N,
+        stride_cm,
+        stride_cn,
+        topk_weights_ptr,
+        True,
+        compute_type,
     )
-    accumulator = accumulator * moe_weight[None, :]
-
-    c_ptrs = c_ptr + stride_cm * offs_token[None, :] + stride_cn * offs_cn[:, None]
-    c_mask = token_mask[None, :] & (offs_cn[:, None] < N)
-    tl.store(c_ptrs, accumulator.to(compute_type), mask=c_mask)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()

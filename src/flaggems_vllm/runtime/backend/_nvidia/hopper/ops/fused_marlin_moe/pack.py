@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hopper W4A16 B=16 weight/scale packing, workspace, and direct launcher utilities."""
+"""Hopper B=16 weight/scale packing, unified PackCache, workspace, and launcher utils."""
 
 from __future__ import annotations
 
 import weakref
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import triton
@@ -28,6 +28,8 @@ INT4_GROUP_SIZE = 128
 MXFP4_GROUP_SIZE = 32
 BLOCK_K = 128
 MAX_SCRATCH_BYTES = 64 << 20
+MAX_WORK_BYTES = 1 << 30
+_LARGE_BANK_EVICT_BYTES = 512 << 20
 _FP4_BIAS_EXP = {torch.bfloat16: 126, torch.float16: 14}
 _COMPUTE_DTYPE_MAX_EXP = {torch.bfloat16: 127, torch.float16: 15}
 
@@ -45,21 +47,161 @@ _SCRATCH_VIEW_CACHE: Dict[Tuple[object, ...], torch.Tensor] = {}
 # last-CTA reduction. Each tile resets its own counter back to 0 before completion.
 _BARRIER_CACHE: Dict[Tuple[int, int], torch.Tensor] = {}
 
-# Backing weak caches so freed weight banks are reclaimed promptly across shapes.
-_PACK_CACHE_INT4: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-_PACK_CACHE_MXFP4: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-_LAST_PACK_INT4: Optional[Tuple[object, ...]] = None
-_LAST_PACK_MXFP4: Optional[Tuple[object, ...]] = None
+
+class _PackEntry:
+    """Cached packed weight bank with a one-time CUDA event for cross-stream safety."""
+
+    __slots__ = ("r2", "rs1", "rs2", "key", "packed", "stream_ptr", "ready_event")
+
+    def __init__(
+        self,
+        r2,
+        rs1,
+        rs2,
+        key: Tuple[object, ...],
+        packed: Tuple[object, ...],
+        stream_ptr: int,
+        ready_event: Optional[torch.cuda.Event],
+    ):
+        self.r2 = r2
+        self.rs1 = rs1
+        self.rs2 = rs2
+        self.key = key
+        self.packed = packed
+        self.stream_ptr = stream_ptr
+        self.ready_event = ready_event
 
 
-def _clear_last_pack_int4(_ref=None):
-    global _LAST_PACK_INT4
-    _LAST_PACK_INT4 = None
+class PackCache:
+    """Version-checked weak weight-bank cache with cross-stream event synchronization."""
+
+    def __init__(self, max_entries: int = 4):
+        self._max_entries = max_entries
+        self._cache: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
+        self._last: Optional[Tuple[object, _PackEntry]] = None
+
+    def _clear_last(self, _ref=None) -> None:
+        self._last = None
+
+    def clear(self) -> None:
+        self._cache.clear()
+        self._last = None
+
+    @staticmethod
+    def _ensure_stream_ready(entry: _PackEntry, dev_idx: int, stream_ptr: int) -> None:
+        # Fast path: same stream that launched the pack kernel needs no event or record_stream.
+        if stream_ptr == entry.stream_ptr:
+            return
+        cur_stream = torch.cuda.current_stream(dev_idx)
+        ev = entry.ready_event
+        if ev is not None:
+            if ev.query():
+                entry.ready_event = None
+            else:
+                cur_stream.wait_event(ev)
+        # Keep CUDACachingAllocator from recycling evicted packed tensors while cur_stream reads them.
+        for t in entry.packed[:4]:
+            t.record_stream(cur_stream)
+
+    def get(
+        self,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        extra_key: object,
+        dev_idx: int,
+        stream_ptr: int,
+    ) -> Optional[Tuple[object, ...]]:
+        key = (
+            w1._version,
+            w2._version,
+            w1_scale._version,
+            w2_scale._version,
+            extra_key,
+        )
+        last = self._last
+        if last is not None:
+            r1, entry = last
+            if (
+                r1() is w1
+                and entry.r2() is w2
+                and entry.rs1() is w1_scale
+                and entry.rs2() is w2_scale
+                and entry.key == key
+            ):
+                self._ensure_stream_ready(entry, dev_idx, stream_ptr)
+                return entry.packed
+
+        entry = self._cache.get(w1)
+        if (
+            entry is not None
+            and entry.r2() is w2
+            and entry.rs1() is w1_scale
+            and entry.rs2() is w2_scale
+            and entry.key == key
+        ):
+            self._ensure_stream_ready(entry, dev_idx, stream_ptr)
+            self._last = (weakref.ref(w1, self._clear_last), entry)
+            return entry.packed
+        return None
+
+    def put(
+        self,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w1_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        extra_key: object,
+        packed: Tuple[object, ...],
+        dev_idx: int,
+        stream_ptr: int,
+    ) -> Tuple[object, ...]:
+        if len(self._cache) >= self._max_entries:
+            self._cache.clear()
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(dev_idx))
+        key = (
+            w1._version,
+            w2._version,
+            w1_scale._version,
+            w2_scale._version,
+            extra_key,
+        )
+        entry = _PackEntry(
+            weakref.ref(w2),
+            weakref.ref(w1_scale),
+            weakref.ref(w2_scale),
+            key,
+            packed,
+            stream_ptr,
+            ev,
+        )
+        self._cache[w1] = entry
+        self._last = (weakref.ref(w1, self._clear_last), entry)
+        return packed
 
 
-def _clear_last_pack_mxfp4(_ref=None):
-    global _LAST_PACK_MXFP4
-    _LAST_PACK_MXFP4 = None
+_ALL_PACK_CACHES: List[PackCache] = []
+
+
+def register_pack_cache(cache: PackCache) -> PackCache:
+    _ALL_PACK_CACHES.append(cache)
+    return cache
+
+
+def evict_peer_pack_banks(w1: torch.Tensor, w2: torch.Tensor) -> None:
+    """Release stale multi-GB packed banks symmetrically across all quant formats."""
+    if (w1.nbytes + w2.nbytes) >= _LARGE_BANK_EVICT_BYTES:
+        for cache in _ALL_PACK_CACHES:
+            cache.clear()
+
+
+_PACK_CACHE_INT4 = register_pack_cache(PackCache())
+_PACK_CACHE_MXFP4 = register_pack_cache(PackCache())
+
+
+_TRITON_GET_STREAM = None
 
 
 def align256(n: int) -> int:
@@ -67,7 +209,13 @@ def align256(n: int) -> int:
 
 
 def get_current_stream_ptr(dev_idx: int) -> int:
-    return torch._C._cuda_getCurrentRawStream(dev_idx)
+    """Return the raw CUDA stream handle via Triton's public driver API (~0.15 us)."""
+    global _TRITON_GET_STREAM
+    fn = _TRITON_GET_STREAM
+    if fn is None:
+        fn = triton.runtime.driver.active.get_current_stream
+        _TRITON_GET_STREAM = fn
+    return fn(dev_idx)
 
 
 def _evict_scratch_views(dev_idx: int, stream_ptr: int):
@@ -183,7 +331,7 @@ def launch_kernel(
 
 
 # ============================================================================
-# Fast Triton B=16 (BLOCK_K=128) weight & scale packing kernels
+# Fast Triton B=16 (BLOCK_K=128) weight & unified scale packing kernels
 # ============================================================================
 @triton.jit(do_not_specialize=["E", "N", "K8", "stride_ie", "stride_in"])
 def _pack_w_interleave_b16_kernel(
@@ -196,15 +344,16 @@ def _pack_w_interleave_b16_kernel(
     stride_in,
     BLOCK_N: tl.constexpr,
 ):
-    """Pack (E, N, K//2) uint8 -> (E, K//8, N) int32 with B=16 nibble interleave."""
+    """Pack (E, N, K//2) uint8 nibbles -> (E, K//8, N) int32 with B=16 interleave."""
     pid_n = tl.program_id(0)
     pid_g = tl.program_id(1)
     pid_e = tl.program_id(2).to(tl.int64)
 
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     n_mask = offs_n < N
-    offs_b = tl.arange(0, 8)
     offs_kp = tl.arange(0, 16)
+    byte_idx = offs_kp >> 1
+    is_odd = offs_kp & 1
 
     base = (
         w_in_ptr
@@ -212,35 +361,27 @@ def _pack_w_interleave_b16_kernel(
         + offs_n[:, None].to(tl.int64) * stride_in
         + pid_g * 64
     )
+    shift = (is_odd[None, :] * 4).to(tl.uint32)
 
-    b0 = tl.load(base + 0 + offs_b[None, :], mask=n_mask[:, None], other=0).to(tl.uint32)
-    b1 = tl.load(base + 8 + offs_b[None, :], mask=n_mask[:, None], other=0).to(tl.uint32)
-    b2 = tl.load(base + 16 + offs_b[None, :], mask=n_mask[:, None], other=0).to(tl.uint32)
-    b3 = tl.load(base + 24 + offs_b[None, :], mask=n_mask[:, None], other=0).to(tl.uint32)
-    b4 = tl.load(base + 32 + offs_b[None, :], mask=n_mask[:, None], other=0).to(tl.uint32)
-    b5 = tl.load(base + 40 + offs_b[None, :], mask=n_mask[:, None], other=0).to(tl.uint32)
-    b6 = tl.load(base + 48 + offs_b[None, :], mask=n_mask[:, None], other=0).to(tl.uint32)
-    b7 = tl.load(base + 56 + offs_b[None, :], mask=n_mask[:, None], other=0).to(tl.uint32)
+    q0 = (tl.load(base + 0 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
+    q1 = (tl.load(base + 8 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
+    q2 = (tl.load(base + 16 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
+    q3 = (tl.load(base + 24 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
+    q4 = (tl.load(base + 32 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
+    q5 = (tl.load(base + 40 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
+    q6 = (tl.load(base + 48 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
+    q7 = (tl.load(base + 56 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
 
-    v0 = tl.reshape(tl.join(b0 & 0xF, (b0 >> 4) & 0xF), (BLOCK_N, 16))
-    v1 = tl.reshape(tl.join(b1 & 0xF, (b1 >> 4) & 0xF), (BLOCK_N, 16))
-    v2 = tl.reshape(tl.join(b2 & 0xF, (b2 >> 4) & 0xF), (BLOCK_N, 16))
-    v3 = tl.reshape(tl.join(b3 & 0xF, (b3 >> 4) & 0xF), (BLOCK_N, 16))
-    v4 = tl.reshape(tl.join(b4 & 0xF, (b4 >> 4) & 0xF), (BLOCK_N, 16))
-    v5 = tl.reshape(tl.join(b5 & 0xF, (b5 >> 4) & 0xF), (BLOCK_N, 16))
-    v6 = tl.reshape(tl.join(b6 & 0xF, (b6 >> 4) & 0xF), (BLOCK_N, 16))
-    v7 = tl.reshape(tl.join(b7 & 0xF, (b7 >> 4) & 0xF), (BLOCK_N, 16))
-
-    # Bit positions follow _NIBBLE_PERM = (0, 4, 1, 5, 2, 6, 3, 7).
+    # Bit layout matches SM90 inline PTX SIMD bf16x2/f16x2 nibble extraction order.
     packed = (
-        v0
-        | (v1 << 16)
-        | (v2 << 4)
-        | (v3 << 20)
-        | (v4 << 8)
-        | (v5 << 24)
-        | (v6 << 12)
-        | (v7 << 28)
+        q0
+        | (q2 << 4)
+        | (q4 << 8)
+        | (q6 << 12)
+        | (q1 << 16)
+        | (q3 << 20)
+        | (q5 << 24)
+        | (q7 << 28)
     )
 
     out_k = (pid_g * 16 + offs_kp).to(tl.int64)
@@ -269,8 +410,11 @@ def _pack_scale_transpose_kernel(
     stride_ig,
     BLOCK_N: tl.constexpr,
     BLOCK_G: tl.constexpr,
+    CAST_OUT: tl.constexpr,
+    FOLD_BF16_BIAS: tl.constexpr,
+    OUT_FP16: tl.constexpr,
 ):
-    """Transpose (E, N, G) bf16/fp16 -> (E, G, N) contiguous."""
+    """Transpose (E, N, G) -> (E, G, N), optionally casting and folding 2^120 for FP8 BF16."""
     pid_n = tl.program_id(0)
     pid_g = tl.program_id(1)
     pid_e = tl.program_id(2).to(tl.int64)
@@ -279,22 +423,30 @@ def _pack_scale_transpose_kernel(
     offs_g = pid_g * BLOCK_G + tl.arange(0, BLOCK_G)
     mask = (offs_n[:, None] < N) & (offs_g[None, :] < G)
 
-    s = tl.load(
+    in_ptrs = (
         s_in_ptr
         + pid_e * stride_ie
         + offs_n[:, None].to(tl.int64) * stride_in
-        + offs_g[None, :].to(tl.int64) * stride_ig,
-        mask=mask,
-        other=0,
+        + offs_g[None, :].to(tl.int64) * stride_ig
     )
+    s = tl.load(in_ptrs, mask=mask, other=0)
+    if CAST_OUT:
+        vals = s.to(tl.float32)
+        if FOLD_BF16_BIAS:
+            # 2^120 = 2^(127 - 7) maps shifted E4M3 exponents directly to exact BF16.
+            vals = vals * 1329227995784915872903807060280344576.0
+        out_dtype: tl.constexpr = tl.float16 if OUT_FP16 else tl.bfloat16
+        out_val = tl.trans(vals).to(out_dtype)
+    else:
+        out_val = tl.trans(s)
+
     out_ptrs = (
         s_out_ptr
         + pid_e * G * N
         + offs_g[:, None].to(tl.int64) * N
         + offs_n[None, :].to(tl.int64)
     )
-    out_mask = (offs_g[:, None] < G) & (offs_n[None, :] < N)
-    tl.store(out_ptrs, tl.trans(s), mask=out_mask)
+    tl.store(out_ptrs, out_val, mask=tl.trans(mask))
 
 
 @triton.jit(do_not_specialize=["E", "N", "G4", "stride_ie", "stride_in", "stride_ig"])
@@ -337,8 +489,7 @@ def _pack_scale_e8m0_u32_kernel(
         + offs_g4[:, None].to(tl.int64) * N
         + offs_n[None, :].to(tl.int64)
     )
-    out_mask = (offs_g4[:, None] < G4) & (offs_n[None, :] < N)
-    tl.store(out_ptrs, tl.trans(packed).to(tl.int32, bitcast=True), mask=out_mask)
+    tl.store(out_ptrs, tl.trans(packed).to(tl.int32, bitcast=True), mask=tl.trans(mask))
 
 
 @triton.jit(do_not_specialize=["E", "N", "G", "stride_ie", "stride_in", "stride_ig"])
@@ -353,11 +504,11 @@ def _pack_scale_e8m0_fallback_kernel(
     stride_ig,
     BIAS_EXP: tl.constexpr,
     IS_BF16: tl.constexpr,
-    FOLD: tl.constexpr,
+    FOLD_SCALE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_G: tl.constexpr,
 ):
-    """Fallback E8M0 unpack for fp16 or extreme E8M0 bytes (>128): -> (E, G, N)."""
+    """Fallback E8M0 scale packer for fp16, extreme exponents (>128), or graph capture."""
     pid_n = tl.program_id(0)
     pid_g = tl.program_id(1)
     pid_e = tl.program_id(2).to(tl.int64)
@@ -372,70 +523,97 @@ def _pack_scale_e8m0_fallback_kernel(
         + offs_n[:, None].to(tl.int64) * stride_in
         + offs_g[None, :].to(tl.int64) * stride_ig,
         mask=mask,
-        other=127,
+        other=0,
     ).to(tl.int32)
-    exp = u8 + (BIAS_EXP if FOLD else 0)
-    fp32_bits = tl.where(
-        exp <= 0,
-        tl.where(exp == 0, 0x00400000, 0),
-        tl.where(exp >= 255, 0x7FC00000, exp << 23),
-    )
-    val_f32 = fp32_bits.to(tl.float32, bitcast=True)
-    val_16 = val_f32.to(tl.bfloat16) if IS_BF16 else val_f32.to(tl.float16)
     out_ptrs = (
         s_out_ptr
         + pid_e * G * N
         + offs_g[:, None].to(tl.int64) * N
         + offs_n[None, :].to(tl.int64)
     )
-    out_mask = (offs_g[:, None] < G) & (offs_n[None, :] < N)
-    if FOLD:
-        bits = val_16.to(tl.uint16, bitcast=True).to(tl.uint32)
-        packed = (bits << 16) | bits
-        tl.store(out_ptrs, tl.trans(packed).to(tl.int32, bitcast=True), mask=out_mask)
+    out_mask = tl.trans(mask)
+    if FOLD_SCALE and (not IS_BF16):
+        # Pack two identical fp16 folded scales (2^(u8 - 127 + 14)) per int32 for f16x2.
+        h16 = ((u8 - 127 + 15 + BIAS_EXP) << 10).to(tl.uint32) & 0xFFFF
+        h16 = tl.where(u8 == 0, 0, h16)
+        packed = (h16 | (h16 << 16)).to(tl.int32, bitcast=True)
+        tl.store(out_ptrs, tl.trans(packed), mask=out_mask)
+    elif IS_BF16:
+        # Unfolded bf16 scale 2^(u8 - 127) via exact bit construction.
+        f32 = tl.where(u8 == 0, 0.0, (u8 << 23).to(tl.float32, bitcast=True))
+        tl.store(out_ptrs, tl.trans(f32.to(tl.bfloat16)), mask=out_mask)
     else:
-        tl.store(out_ptrs, tl.trans(val_16), mask=out_mask)
+        f32 = tl.where(u8 == 0, 0.0, (u8 << 23).to(tl.float32, bitcast=True))
+        tl.store(out_ptrs, tl.trans(f32.to(tl.float16)), mask=out_mask)
 
 
-def _pack_w_b16(w: torch.Tensor, stream_ptr: int) -> torch.Tensor:
-    w_c = w.contiguous()
-    E, N, K_half = w_c.shape
-    K8 = K_half // 4
-    num_g = K_half // 64
-    out = torch.empty((E, K8, N), dtype=torch.int32, device=w_c.device)
-    if out.numel() == 0:
-        return out
-    BN = 32
-    grid = (triton.cdiv(N, BN), num_g, E)
-    launch_kernel(
-        _pack_w_interleave_b16_kernel,
-        ("pack_w_b16", w_c.device.index, w_c.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0),
-        grid,
-        (w_c, out, E, N, K8, w_c.stride(0), w_c.stride(1), BN),
-        stream_ptr=stream_ptr,
-        num_warps=4,
-        num_stages=2,
-    )
-    return out
-
-
-def _pack_scale_int4(s: torch.Tensor, stream_ptr: int) -> torch.Tensor:
+def pack_scale_transpose(
+    s: torch.Tensor,
+    out_dtype: torch.dtype,
+    stream_ptr: int,
+    *,
+    cast_out: bool = False,
+    fold_bf16_bias: bool = False,
+) -> torch.Tensor:
+    """Transpose (E, N, G) scales -> (E, G, N) with optional cast & BF16 bias fold."""
     E, N, G = s.shape
-    out = torch.empty((E, G, N), dtype=s.dtype, device=s.device)
-    if out.numel() == 0:
-        return out
-    BN, BG = 64, 16
-    grid = (triton.cdiv(N, BN), triton.cdiv(G, BG), E)
+    out = torch.empty((E, G, N), dtype=out_dtype, device=s.device)
+    bn, bg = 64, 32
+    out_fp16 = out_dtype == torch.float16
+    fold_bf16 = cast_out and fold_bf16_bias and (not out_fp16)
     launch_kernel(
         _pack_scale_transpose_kernel,
-        ("pack_s_i4", s.device.index, s.dtype, s.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0),
-        grid,
-        (s, out, E, N, G, s.stride(0), s.stride(1), s.stride(2), BN, BG),
+        (
+            "pack_scale",
+            s.device.index,
+            s.dtype,
+            out_dtype,
+            s.data_ptr() % 16 == 0,
+            out.data_ptr() % 16 == 0,
+            cast_out,
+            fold_bf16,
+            out_fp16,
+            bn,
+            bg,
+        ),
+        (triton.cdiv(N, bn), triton.cdiv(G, bg), E),
+        (
+            s,
+            out,
+            E,
+            N,
+            G,
+            s.stride(0),
+            s.stride(1),
+            s.stride(2),
+            bn,
+            bg,
+            cast_out,
+            fold_bf16,
+            out_fp16,
+        ),
+        stream_ptr=stream_ptr,
+        num_warps=4,
+        num_stages=2 if not cast_out else 1,
+    )
+    return out
+
+
+def _pack_w_b16(w_u8: torch.Tensor, stream_ptr: int) -> torch.Tensor:
+    E, N, K2 = w_u8.shape
+    K8 = K2 // 4
+    w_out = torch.empty((E, K8, N), dtype=torch.int32, device=w_u8.device)
+    bn = 64
+    launch_kernel(
+        _pack_w_interleave_b16_kernel,
+        ("pack_w_b16", w_u8.device.index, w_u8.data_ptr() % 16 == 0, w_out.data_ptr() % 16 == 0, bn),
+        (triton.cdiv(N, bn), K2 // 64, E),
+        (w_u8, w_out, E, N, K8, w_u8.stride(0), w_u8.stride(1), bn),
         stream_ptr=stream_ptr,
         num_warps=4,
         num_stages=2,
     )
-    return out
+    return w_out
 
 
 def _pack_scale_e8m0_u32(s: torch.Tensor, stream_ptr: int) -> torch.Tensor:
@@ -443,15 +621,12 @@ def _pack_scale_e8m0_u32(s: torch.Tensor, stream_ptr: int) -> torch.Tensor:
     E, N, G = s_u8.shape
     G4 = G // 4
     out = torch.empty((E, G4, N), dtype=torch.int32, device=s.device)
-    if out.numel() == 0:
-        return out
-    BN, BG4 = 64, 16
-    grid = (triton.cdiv(N, BN), triton.cdiv(G4, BG4), E)
+    bn, bg4 = 64, 16
     launch_kernel(
         _pack_scale_e8m0_u32_kernel,
-        ("pack_s_u32", s.device.index, s_u8.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0),
-        grid,
-        (s_u8, out, E, N, G4, s_u8.stride(0), s_u8.stride(1), s_u8.stride(2), BN, BG4),
+        ("pack_s_u32", s.device.index, s_u8.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0, bn, bg4),
+        (triton.cdiv(N, bn), triton.cdiv(G4, bg4), E),
+        (s_u8, out, E, N, G4, s_u8.stride(0), s_u8.stride(1), s_u8.stride(2), bn, bg4),
         stream_ptr=stream_ptr,
         num_warps=4,
         num_stages=2,
@@ -464,18 +639,15 @@ def _pack_scale_e8m0_fallback(
 ) -> torch.Tensor:
     s_u8 = s.view(torch.uint8) if s.dtype != torch.uint8 else s
     E, N, G = s_u8.shape
-    out_dtype = torch.int32 if fold else compute_dtype
-    out = torch.empty((E, G, N), dtype=out_dtype, device=s.device)
-    if out.numel() == 0:
-        return out
-    BN, BG = 64, 32
-    grid = (triton.cdiv(N, BN), triton.cdiv(G, BG), E)
-    bias_exp = _FP4_BIAS_EXP[compute_dtype]
     is_bf16 = compute_dtype == torch.bfloat16
+    out_dtype = torch.int32 if (fold and not is_bf16) else compute_dtype
+    out = torch.empty((E, G, N), dtype=out_dtype, device=s.device)
+    bn, bg = 64, 32
+    bias_exp = _FP4_BIAS_EXP[compute_dtype]
     launch_kernel(
         _pack_scale_e8m0_fallback_kernel,
-        ("pack_s_fb", s.device.index, is_bf16, fold, s_u8.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0),
-        grid,
+        ("pack_s_fb", s.device.index, is_bf16, fold, s_u8.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0, bn, bg),
+        (triton.cdiv(N, bn), triton.cdiv(G, bg), E),
         (
             s_u8,
             out,
@@ -488,8 +660,8 @@ def _pack_scale_e8m0_fallback(
             bias_exp,
             is_bf16,
             fold,
-            BN,
-            BG,
+            bn,
+            bg,
         ),
         stream_ptr=stream_ptr,
         num_warps=4,
@@ -498,22 +670,20 @@ def _pack_scale_e8m0_fallback(
     return out
 
 
-def _build_pack_meta(
+def build_pack_meta(
     w1_p: torch.Tensor,
     w2_p: torch.Tensor,
     s1_p: torch.Tensor,
     s2_p: torch.Tensor,
-    fold_scale: bool,
-    use_u32: bool,
-):
-    """Precompute packed tensor strides and alignment flags once per weight bank."""
+    *flags: bool,
+) -> Tuple[object, ...]:
+    """Precompute packed tensor strides and 16B alignment flags once per weight bank."""
     return (
         w1_p,
         w2_p,
         s1_p,
         s2_p,
-        fold_scale,
-        use_u32,
+        *flags,
         w1_p.stride(0),
         w1_p.stride(1),
         w1_p.stride(2),
@@ -543,73 +713,32 @@ def get_packed_int4(
 ):
     """Return packed B=16 weights/scales; always re-pack live during CUDA Graph capture."""
     if capturing:
-        return _build_pack_meta(
+        return build_pack_meta(
             _pack_w_b16(w1, stream_ptr),
             _pack_w_b16(w2, stream_ptr),
-            _pack_scale_int4(w1_scale, stream_ptr),
-            _pack_scale_int4(w2_scale, stream_ptr),
+            pack_scale_transpose(w1_scale, w1_scale.dtype, stream_ptr),
+            pack_scale_transpose(w2_scale, w2_scale.dtype, stream_ptr),
             False,
             False,
         )
 
-    global _LAST_PACK_INT4
-    v1 = w1._version
-    v2 = w2._version
-    vs1 = w1_scale._version
-    vs2 = w2_scale._version
-    last = _LAST_PACK_INT4
-    if last is not None:
-        r1, r2, rs1, rs2, lv1, lv2, lvs1, lvs2, packed = last
-        if (
-            r1() is w1
-            and r2() is w2
-            and rs1() is w1_scale
-            and rs2() is w2_scale
-            and lv1 == v1
-            and lv2 == v2
-            and lvs1 == vs1
-            and lvs2 == vs2
-        ):
-            return packed
+    dev_idx = w1.device.index
+    cached = _PACK_CACHE_INT4.get(w1, w2, w1_scale, w2_scale, None, dev_idx, stream_ptr)
+    if cached is not None:
+        return cached
 
-    v = (v1, v2, vs1, vs2)
-    entry = _PACK_CACHE_INT4.get(w1)
-    if entry is not None:
-        r2, rs1, rs2, lv, packed = entry
-        if r2() is w2 and rs1() is w1_scale and rs2() is w2_scale and lv == v:
-            _LAST_PACK_INT4 = (
-                weakref.ref(w1, _clear_last_pack_int4),
-                r2,
-                rs1,
-                rs2,
-                v1,
-                v2,
-                vs1,
-                vs2,
-                packed,
-            )
-            return packed
-
-    packed = _build_pack_meta(
+    evict_peer_pack_banks(w1, w2)
+    packed = build_pack_meta(
         _pack_w_b16(w1, stream_ptr),
         _pack_w_b16(w2, stream_ptr),
-        _pack_scale_int4(w1_scale, stream_ptr),
-        _pack_scale_int4(w2_scale, stream_ptr),
+        pack_scale_transpose(w1_scale, w1_scale.dtype, stream_ptr),
+        pack_scale_transpose(w2_scale, w2_scale.dtype, stream_ptr),
         False,
         False,
     )
-    if len(_PACK_CACHE_INT4) >= 4:
-        _PACK_CACHE_INT4.clear()
-    if (w1.nbytes + w2.nbytes) >= (512 << 20):
-        _PACK_CACHE_MXFP4.clear()
-        _clear_last_pack_mxfp4()
-    r1 = weakref.ref(w1, _clear_last_pack_int4)
-    r2 = weakref.ref(w2)
-    rs1 = weakref.ref(w1_scale)
-    rs2 = weakref.ref(w2_scale)
-    _PACK_CACHE_INT4[w1] = (r2, rs1, rs2, v, packed)
-    _LAST_PACK_INT4 = (r1, r2, rs1, rs2, v1, v2, vs1, vs2, packed)
-    return packed
+    return _PACK_CACHE_INT4.put(
+        w1, w2, w1_scale, w2_scale, None, packed, dev_idx, stream_ptr
+    )
 
 
 def get_packed_mxfp4(
@@ -625,7 +754,7 @@ def get_packed_mxfp4(
     if capturing:
         # Graph capture cannot synchronize to inspect max E8M0 byte, and re-packs
         # live so in-place scale/weight mutations remain visible across graph replays.
-        return _build_pack_meta(
+        return build_pack_meta(
             _pack_w_b16(w1, stream_ptr),
             _pack_w_b16(w2, stream_ptr),
             _pack_scale_e8m0_fallback(w1_scale, compute_dtype, False, stream_ptr),
@@ -634,45 +763,12 @@ def get_packed_mxfp4(
             False,
         )
 
-    global _LAST_PACK_MXFP4
-    v1 = w1._version
-    v2 = w2._version
-    vs1 = w1_scale._version
-    vs2 = w2_scale._version
-    last = _LAST_PACK_MXFP4
-    if last is not None:
-        r1, r2, rs1, rs2, lv1, lv2, lvs1, lvs2, ldt, packed = last
-        if (
-            r1() is w1
-            and r2() is w2
-            and rs1() is w1_scale
-            and rs2() is w2_scale
-            and lv1 == v1
-            and lv2 == v2
-            and lvs1 == vs1
-            and lvs2 == vs2
-            and ldt == compute_dtype
-        ):
-            return packed
-
-    v = (v1, v2, vs1, vs2, compute_dtype)
-    entry = _PACK_CACHE_MXFP4.get(w1)
-    if entry is not None:
-        r2, rs1, rs2, lv, packed = entry
-        if r2() is w2 and rs1() is w1_scale and rs2() is w2_scale and lv == v:
-            _LAST_PACK_MXFP4 = (
-                weakref.ref(w1, _clear_last_pack_mxfp4),
-                r2,
-                rs1,
-                rs2,
-                v1,
-                v2,
-                vs1,
-                vs2,
-                compute_dtype,
-                packed,
-            )
-            return packed
+    dev_idx = w1.device.index
+    cached = _PACK_CACHE_MXFP4.get(
+        w1, w2, w1_scale, w2_scale, compute_dtype, dev_idx, stream_ptr
+    )
+    if cached is not None:
+        return cached
 
     max_byte_limit = (
         _COMPUTE_DTYPE_MAX_EXP[compute_dtype] + 127 - _FP4_BIAS_EXP[compute_dtype]
@@ -684,6 +780,7 @@ def get_packed_mxfp4(
         int(s1_u8.max().item()) <= max_byte_limit  # ops-lint: ignore[NO_HOTPATH_SYNC]
         and int(s2_u8.max().item()) <= max_byte_limit  # ops-lint: ignore[NO_HOTPATH_SYNC]
     )
+    evict_peer_pack_banks(w1, w2)
     use_u32 = fold_scale and (compute_dtype == torch.bfloat16)
     if use_u32:
         s1_p = _pack_scale_e8m0_u32(w1_scale, stream_ptr)
@@ -692,7 +789,7 @@ def get_packed_mxfp4(
         s1_p = _pack_scale_e8m0_fallback(w1_scale, compute_dtype, fold_scale, stream_ptr)
         s2_p = _pack_scale_e8m0_fallback(w2_scale, compute_dtype, fold_scale, stream_ptr)
 
-    packed = _build_pack_meta(
+    packed = build_pack_meta(
         _pack_w_b16(w1, stream_ptr),
         _pack_w_b16(w2, stream_ptr),
         s1_p,
@@ -700,15 +797,6 @@ def get_packed_mxfp4(
         fold_scale,
         use_u32,
     )
-    if len(_PACK_CACHE_MXFP4) >= 4:
-        _PACK_CACHE_MXFP4.clear()
-    if (w1.nbytes + w2.nbytes) >= (512 << 20):
-        _PACK_CACHE_INT4.clear()
-        _clear_last_pack_int4()
-    r1 = weakref.ref(w1, _clear_last_pack_mxfp4)
-    r2 = weakref.ref(w2)
-    rs1 = weakref.ref(w1_scale)
-    rs2 = weakref.ref(w2_scale)
-    _PACK_CACHE_MXFP4[w1] = (r2, rs1, rs2, v, packed)
-    _LAST_PACK_MXFP4 = (r1, r2, rs1, rs2, v1, v2, vs1, vs2, compute_dtype, packed)
-    return packed
+    return _PACK_CACHE_MXFP4.put(
+        w1, w2, w1_scale, w2_scale, compute_dtype, packed, dev_idx, stream_ptr
+    )

@@ -25,8 +25,10 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.kernels import (
-    _concat_k_wgmma,
-    _dequant_w4_tile,
+    _dequant_w4_k,
+    _store_down_tile,
+    _store_w4_gateup_tile,
+    _swizzle_pid_mn,
 )
 
 
@@ -74,21 +76,14 @@ def _hopper_w4a16_gateup_silu_asym_kernel(
     BLOCK_SIZE_K_PACK: tl.constexpr = BLOCK_SIZE_K // 8
     compute_type: tl.constexpr = tl.float16 if IS_FP16 else tl.bfloat16
 
-    pid = tl.program_id(axis=0)
-    num_pid_m = tl.cdiv(EM, BM_SUP)
-    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    num_pid_in_group = GROUP_SIZE_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_SIZE_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
+    pid_m, pid_n = _swizzle_pid_mn(
+        tl.program_id(axis=0), EM, N, BM_SUP, BLOCK_SIZE_N, GROUP_SIZE_M
+    )
 
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
-    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
-    if pid_m * BM_SUP >= num_tokens_post_padded:
+    if pid_m * BM_SUP >= tl.load(num_tokens_post_padded_ptr):
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
         return
@@ -133,9 +128,10 @@ def _hopper_w4a16_gateup_silu_asym_kernel(
     scale_base_gate = b_scale_ptr + off_experts * stride_bse + offs_bn_gate * stride_bsn
     scale_base_up = b_scale_ptr + off_experts * stride_bse + offs_bn_up * stride_bsn
 
+    acc_g0 = tl.zeros((BLOCK_SIZE_N, BM_MAIN), dtype=tl.float32)
+    acc_u0 = tl.zeros((BLOCK_SIZE_N, BM_MAIN), dtype=tl.float32)
+
     if not has_tail:
-        acc_g0 = tl.zeros((BLOCK_SIZE_N, BM_MAIN), dtype=tl.float32)
-        acc_u0 = tl.zeros((BLOCK_SIZE_N, BM_MAIN), dtype=tl.float32)
         for k in range(0, K // BLOCK_SIZE_K):
             klb = k * BLOCK_SIZE_K
             bg = tl.load(b_ptrs_gate)
@@ -145,60 +141,18 @@ def _hopper_w4a16_gateup_silu_asym_kernel(
                 mask=mask0[None, :],
                 other=0.0,
             )
-            wg = _concat_k_wgmma(
-                _dequant_w4_tile(
-                    bg,
-                    scale_base_gate,
-                    k,
-                    stride_bsg,
-                    GROUP_SIZE_K,
-                    BLOCK_SIZE_K,
-                    IS_MXFP4,
-                    IS_FP16,
-                    FOLD_SCALE,
-                    USE_U32_SCALE,
-                ),
-                BLOCK_SIZE_N,
-                BLOCK_SIZE_K,
+            wg = _dequant_w4_k(
+                bg, scale_base_gate, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
+                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
             )
             acc_g0 = tl.dot(wg, a0, acc=acc_g0)
-            wu = _concat_k_wgmma(
-                _dequant_w4_tile(
-                    bu,
-                    scale_base_up,
-                    k,
-                    stride_bsg,
-                    GROUP_SIZE_K,
-                    BLOCK_SIZE_K,
-                    IS_MXFP4,
-                    IS_FP16,
-                    FOLD_SCALE,
-                    USE_U32_SCALE,
-                ),
-                BLOCK_SIZE_N,
-                BLOCK_SIZE_K,
+            wu = _dequant_w4_k(
+                bu, scale_base_up, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
+                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
             )
             acc_u0 = tl.dot(wu, a0, acc=acc_u0)
             b_ptrs_gate += BLOCK_SIZE_K_PACK * stride_bk
             b_ptrs_up += BLOCK_SIZE_K_PACK * stride_bk
-
-        if APPLY_WEIGHT_BEFORE_SILU:
-            mw0 = tl.load(topk_weights_ptr + offs_tok0, mask=mask0, other=0.0).to(
-                tl.float32
-            )
-            acc_g0 = acc_g0 * mw0[None, :]
-            acc_u0 = acc_u0 * mw0[None, :]
-        acc0 = (acc_g0 * tl.sigmoid(acc_g0)) * acc_u0
-        if APPLY_WEIGHT_AFTER_SILU:
-            mw0 = tl.load(topk_weights_ptr + offs_tok0, mask=mask0, other=0.0).to(
-                tl.float32
-            )
-            acc0 = acc0 * mw0[None, :]
-        tl.store(
-            c_ptr + stride_cm * offs_tok0[None, :] + stride_cn * offs_cn[:, None],
-            acc0.to(compute_type),
-            mask=mask0[None, :] & (offs_cn[:, None] < N),
-        )
     else:
         offs_tok1 = tl.load(
             sorted_token_ids_ptr
@@ -208,9 +162,6 @@ def _hopper_w4a16_gateup_silu_asym_kernel(
         ).to(tl.int64)
         mask1 = offs_tok1 < num_valid_tokens
         a_base1 = a_ptr + (offs_tok1[None, :] // top_k) * stride_am
-
-        acc_g0 = tl.zeros((BLOCK_SIZE_N, BM_MAIN), dtype=tl.float32)
-        acc_u0 = tl.zeros((BLOCK_SIZE_N, BM_MAIN), dtype=tl.float32)
         acc_g1 = tl.zeros((BLOCK_SIZE_N, BM_TAIL), dtype=tl.float32)
         acc_u1 = tl.zeros((BLOCK_SIZE_N, BM_TAIL), dtype=tl.float32)
         for k in range(0, K // BLOCK_SIZE_K):
@@ -227,77 +178,29 @@ def _hopper_w4a16_gateup_silu_asym_kernel(
                 mask=mask1[None, :],
                 other=0.0,
             )
-            wg = _concat_k_wgmma(
-                _dequant_w4_tile(
-                    bg,
-                    scale_base_gate,
-                    k,
-                    stride_bsg,
-                    GROUP_SIZE_K,
-                    BLOCK_SIZE_K,
-                    IS_MXFP4,
-                    IS_FP16,
-                    FOLD_SCALE,
-                    USE_U32_SCALE,
-                ),
-                BLOCK_SIZE_N,
-                BLOCK_SIZE_K,
+            wg = _dequant_w4_k(
+                bg, scale_base_gate, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
+                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
             )
             acc_g0 = tl.dot(wg, a0, acc=acc_g0)
             acc_g1 = tl.dot(wg, a1, acc=acc_g1)
-            wu = _concat_k_wgmma(
-                _dequant_w4_tile(
-                    bu,
-                    scale_base_up,
-                    k,
-                    stride_bsg,
-                    GROUP_SIZE_K,
-                    BLOCK_SIZE_K,
-                    IS_MXFP4,
-                    IS_FP16,
-                    FOLD_SCALE,
-                    USE_U32_SCALE,
-                ),
-                BLOCK_SIZE_N,
-                BLOCK_SIZE_K,
+            wu = _dequant_w4_k(
+                bu, scale_base_up, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
+                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
             )
             acc_u0 = tl.dot(wu, a0, acc=acc_u0)
             acc_u1 = tl.dot(wu, a1, acc=acc_u1)
             b_ptrs_gate += BLOCK_SIZE_K_PACK * stride_bk
             b_ptrs_up += BLOCK_SIZE_K_PACK * stride_bk
+        _store_w4_gateup_tile(
+            c_ptr, acc_g1, acc_u1, offs_tok1, mask1, offs_cn, N, stride_cm, stride_cn,
+            topk_weights_ptr, APPLY_WEIGHT_BEFORE_SILU, APPLY_WEIGHT_AFTER_SILU, compute_type,
+        )
 
-        if APPLY_WEIGHT_BEFORE_SILU:
-            mw0 = tl.load(topk_weights_ptr + offs_tok0, mask=mask0, other=0.0).to(
-                tl.float32
-            )
-            mw1 = tl.load(topk_weights_ptr + offs_tok1, mask=mask1, other=0.0).to(
-                tl.float32
-            )
-            acc_g0 = acc_g0 * mw0[None, :]
-            acc_u0 = acc_u0 * mw0[None, :]
-            acc_g1 = acc_g1 * mw1[None, :]
-            acc_u1 = acc_u1 * mw1[None, :]
-        acc0 = (acc_g0 * tl.sigmoid(acc_g0)) * acc_u0
-        acc1 = (acc_g1 * tl.sigmoid(acc_g1)) * acc_u1
-        if APPLY_WEIGHT_AFTER_SILU:
-            mw0 = tl.load(topk_weights_ptr + offs_tok0, mask=mask0, other=0.0).to(
-                tl.float32
-            )
-            mw1 = tl.load(topk_weights_ptr + offs_tok1, mask=mask1, other=0.0).to(
-                tl.float32
-            )
-            acc0 = acc0 * mw0[None, :]
-            acc1 = acc1 * mw1[None, :]
-        tl.store(
-            c_ptr + stride_cm * offs_tok0[None, :] + stride_cn * offs_cn[:, None],
-            acc0.to(compute_type),
-            mask=mask0[None, :] & (offs_cn[:, None] < N),
-        )
-        tl.store(
-            c_ptr + stride_cm * offs_tok1[None, :] + stride_cn * offs_cn[:, None],
-            acc1.to(compute_type),
-            mask=mask1[None, :] & (offs_cn[:, None] < N),
-        )
+    _store_w4_gateup_tile(
+        c_ptr, acc_g0, acc_u0, offs_tok0, mask0, offs_cn, N, stride_cm, stride_cn,
+        topk_weights_ptr, APPLY_WEIGHT_BEFORE_SILU, APPLY_WEIGHT_AFTER_SILU, compute_type,
+    )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -344,18 +247,11 @@ def _hopper_w4a16_down_asym_kernel(
     BLOCK_SIZE_K_PACK: tl.constexpr = BLOCK_SIZE_K // 8
     compute_type: tl.constexpr = tl.float16 if IS_FP16 else tl.bfloat16
 
-    pid = tl.program_id(axis=0)
-    num_pid_m = tl.cdiv(EM, BM_SUP)
-    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    num_pid_in_group = GROUP_SIZE_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_SIZE_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
+    pid_m, pid_n = _swizzle_pid_mn(
+        tl.program_id(axis=0), EM, N, BM_SUP, BLOCK_SIZE_N, GROUP_SIZE_M
+    )
 
-    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
-    if pid_m * BM_SUP >= num_tokens_post_padded:
+    if pid_m * BM_SUP >= tl.load(num_tokens_post_padded_ptr):
         if USE_PDL:
             tl.extra.cuda.gdc_launch_dependents()
         return
@@ -389,12 +285,12 @@ def _hopper_w4a16_down_asym_kernel(
         + offs_bk[None, :] * stride_bk
     )
     scale_base = b_scale_ptr + off_experts * stride_bse + offs_bn * stride_bsn
+    acc0 = tl.zeros((BLOCK_SIZE_N, BM_MAIN), dtype=tl.float32)
 
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
     if not has_tail:
-        acc0 = tl.zeros((BLOCK_SIZE_N, BM_MAIN), dtype=tl.float32)
         for k in range(0, K // BLOCK_SIZE_K):
             klb = k * BLOCK_SIZE_K
             bp = tl.load(b_ptrs)
@@ -403,34 +299,12 @@ def _hopper_w4a16_down_asym_kernel(
                 mask=mask0[None, :],
                 other=0.0,
             )
-            w = _concat_k_wgmma(
-                _dequant_w4_tile(
-                    bp,
-                    scale_base,
-                    k,
-                    stride_bsg,
-                    GROUP_SIZE_K,
-                    BLOCK_SIZE_K,
-                    IS_MXFP4,
-                    IS_FP16,
-                    FOLD_SCALE,
-                    USE_U32_SCALE,
-                ),
-                BLOCK_SIZE_N,
-                BLOCK_SIZE_K,
+            w = _dequant_w4_k(
+                bp, scale_base, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
+                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
             )
             acc0 = tl.dot(w, a0, acc=acc0)
             b_ptrs += BLOCK_SIZE_K_PACK * stride_bk
-        if MUL_ROUTED_WEIGHT:
-            mw0 = tl.load(topk_weights_ptr + offs_tok0, mask=mask0, other=0.0).to(
-                tl.float32
-            )
-            acc0 = acc0 * mw0[None, :]
-        tl.store(
-            c_ptr + stride_cm * offs_tok0[None, :] + stride_cn * offs_cn[:, None],
-            acc0.to(compute_type),
-            mask=mask0[None, :] & (offs_cn[:, None] < N),
-        )
     else:
         offs_tok1 = tl.load(
             sorted_token_ids_ptr
@@ -440,8 +314,6 @@ def _hopper_w4a16_down_asym_kernel(
         ).to(tl.int64)
         mask1 = offs_tok1 < num_valid_tokens
         a_base1 = a_ptr + offs_tok1[None, :] * stride_am
-
-        acc0 = tl.zeros((BLOCK_SIZE_N, BM_MAIN), dtype=tl.float32)
         acc1 = tl.zeros((BLOCK_SIZE_N, BM_TAIL), dtype=tl.float32)
         for k in range(0, K // BLOCK_SIZE_K):
             klb = k * BLOCK_SIZE_K
@@ -456,43 +328,21 @@ def _hopper_w4a16_down_asym_kernel(
                 mask=mask1[None, :],
                 other=0.0,
             )
-            w = _concat_k_wgmma(
-                _dequant_w4_tile(
-                    bp,
-                    scale_base,
-                    k,
-                    stride_bsg,
-                    GROUP_SIZE_K,
-                    BLOCK_SIZE_K,
-                    IS_MXFP4,
-                    IS_FP16,
-                    FOLD_SCALE,
-                    USE_U32_SCALE,
-                ),
-                BLOCK_SIZE_N,
-                BLOCK_SIZE_K,
+            w = _dequant_w4_k(
+                bp, scale_base, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
+                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
             )
             acc0 = tl.dot(w, a0, acc=acc0)
             acc1 = tl.dot(w, a1, acc=acc1)
             b_ptrs += BLOCK_SIZE_K_PACK * stride_bk
-        if MUL_ROUTED_WEIGHT:
-            mw0 = tl.load(topk_weights_ptr + offs_tok0, mask=mask0, other=0.0).to(
-                tl.float32
-            )
-            mw1 = tl.load(topk_weights_ptr + offs_tok1, mask=mask1, other=0.0).to(
-                tl.float32
-            )
-            acc0 = acc0 * mw0[None, :]
-            acc1 = acc1 * mw1[None, :]
-        tl.store(
-            c_ptr + stride_cm * offs_tok0[None, :] + stride_cn * offs_cn[:, None],
-            acc0.to(compute_type),
-            mask=mask0[None, :] & (offs_cn[:, None] < N),
+        _store_down_tile(
+            c_ptr, acc1, offs_tok1, mask1, offs_cn, N, stride_cm, stride_cn,
+            topk_weights_ptr, MUL_ROUTED_WEIGHT, compute_type,
         )
-        tl.store(
-            c_ptr + stride_cm * offs_tok1[None, :] + stride_cn * offs_cn[:, None],
-            acc1.to(compute_type),
-            mask=mask1[None, :] & (offs_cn[:, None] < N),
-        )
+
+    _store_down_tile(
+        c_ptr, acc0, offs_tok0, mask0, offs_cn, N, stride_cm, stride_cn,
+        topk_weights_ptr, MUL_ROUTED_WEIGHT, compute_type,
+    )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
