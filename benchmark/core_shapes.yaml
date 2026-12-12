@@ -1274,3 +1274,11 @@ fused_deepseek_v4_kv_rope_insert:
     - [8192, 8192, 32]
     - [16384, 16384, 32]
   shape_desc: "num_tokens, num_tokens_insert, cache_block_size"
+
+moe_weighted_sum_out:
+  shapes:
+    - [1, 16, 3584, 0, 3584]
+    - [64, 16, 3584, 0, 3584]
+    - [2048, 16, 1024, 1024, 3584]
+    - [4096, 16, 512, 3072, 3584]
+  shape_desc: "tokens, topk, route_width, column_start, output_width"

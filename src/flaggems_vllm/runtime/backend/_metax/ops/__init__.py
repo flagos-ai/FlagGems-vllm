@@ -184,6 +184,9 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_inv_rope_fp8_quant import ( 
 from flaggems_vllm.runtime.backend._metax.ops.gdn_chunk import (  # noqa: E402
     chunk_gated_delta_rule_fwd,
 )
+from flaggems_vllm.runtime.backend._metax.ops.moe_sum import (  # noqa: E402
+    moe_weighted_sum_out,
+)
 from flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_decode import (  # noqa: E402
     top_k_per_row_decode,
 )
@@ -198,6 +201,7 @@ __all__ += [
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "fused_inv_rope_fp8_quant",
     "chunk_gated_delta_rule_fwd",
+    "moe_weighted_sum_out",
     "top_k_per_row_decode",
     "top_k_per_row_prefill",
 ]

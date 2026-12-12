@@ -350,6 +350,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/moe_sum.py": [
+        "tests/test_moe_sum.py",
+        "tests/test_moe_weighted_sum_out.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
@@ -569,6 +573,10 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/moe_sum.py": [
+        "benchmark/test_moe_sum.py",
+        "benchmark/test_moe_weighted_sum_out.py",
     ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
