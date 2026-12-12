@@ -16,6 +16,11 @@
 flaggems_vllm - DNN operations implemented with Triton
 """
 
+# Must be imported before any backend import: CANN latches the visible-device
+# set at the first device initialisation, which happens while this package is
+# being imported.  No-op on non-Ascend hosts.  See _device_isolation.py.
+import flaggems_vllm._device_isolation  # noqa: E402,F401  # isort: skip
+
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _metadata_version
 

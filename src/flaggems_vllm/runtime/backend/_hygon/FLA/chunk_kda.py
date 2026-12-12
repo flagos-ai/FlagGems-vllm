@@ -89,7 +89,38 @@ __all__ = [
     "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
+    "gate_row_block",
 ]
+
+# =============================================================================
+# Fused gate + beta row plan (consulted by the shared launcher)
+# =============================================================================
+
+GATE_ROW_BLOCK = 16384
+
+
+def gate_row_block(hd: int) -> int:
+    """Gate+beta row tile the BW1000 wants per program (in elements).
+
+    Swept through ``FG_KDA_GATE_ROW_BLOCK`` on the acceptance benchmark
+    (``-m fused_kda_gate_beta --level core``; T=8192/32768, H=8, D=64,
+    fp16+bf16, speedup vs the H100 ruler):
+
+    =======  ===========  ===============
+    block    rows x cols  compared speedup
+    =======  ===========  ===============
+    2048     4 x 512      0.957 - 1.014
+    8192     16 x 512     1.007 - 1.064
+    16384    16 x 512     1.008 - 1.064
+    =======  ===========  ===============
+
+    The shared kernel caps a tile at 16 rows, so 16384 ties 8192 at HD=512 and
+    still gives 4 rows at HD=4096; the four-warp launch is left alone (8 warps
+    measured ~5% slower on the HCU's 64-lane wavefronts).
+    """
+    del hd  # one block size covers both HD=512 and HD=4096 under the row cap
+    return GATE_ROW_BLOCK
+
 
 # =============================================================================
 # Shared helpers
@@ -1131,11 +1162,16 @@ def _ho_segment_count(
     n_chunks = q.shape[1] // chunk_size
     if n_chunks < 128:
         return 1
-    sm = _kda_sm_count()
-    cta0 = max(1, bh * triton.cdiv(v.shape[-1], 16))
-    wanted = (
-        int(raw) if raw.isdigit() else min(n_chunks // 16, max(1, (16 * sm) // cta0))
-    )
+    # Automatic splitting is off: the segmented pass1/scan/pass2 compose is not
+    # numerically sound yet on this part.  With the split on, the cumulative-g
+    # row drifts from T>=4096 (BW1000, K=V=64, fp16: the first bad row is 2052,
+    # o ratio 0.24 at T=4096 and 0.15 at T=8192); pinning FG_KDA_HO_SEG=off
+    # makes every one of those rows pass, so the serial scan is the correct
+    # baseline here.  An explicit integer still pins a segment count for
+    # benchmarking experiments.
+    if not raw.isdigit():
+        return 1
+    wanted = int(raw)
     if wanted <= 1:
         return 1
     # Every segment has to hold a whole number of chunks and enough of them for

@@ -1,0 +1,298 @@
+{
+  "_environment": {
+    "baseline_notes": {
+      "bottle_neck_unit_reason": "KDA chunked scan is DRAM-bound on H100 (roughly 40 flop/byte against a ~300 flop/byte fp16 ridge point), so the chip scaling factor uses the memory row of the hardware spec table.",
+      "reason": "H100 equivalent baseline for the KDA family: latency_ms is the measured vLLM 0.32 native kernel latency (benchmark latency_base) on the H100 pod. chunk_kda_fwd / chunk_kda_fwd_with_cumulative_g / fused_kda_gate_beta rows come from the d0e69d9-tree measurement; chunk_kda_with_fused_gate_fwd was re-measured on 2026-12-11 because its d0e69d9 rows (a constant 0.72-0.74 ms) no longer describe the current vendor fused kernel (0.25-0.43 ms, shape-scaled). benchmark/test_fused_kda_gate_beta.py is the per-operator benchmark file.",
+      "timing": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+    },
+    "chip": "H100",
+    "hardware": "NVIDIA H100 80GB HBM3",
+    "run": {
+      "native_api": "vllm.third_party.flash_linear_attention.ops.kda"
+    },
+    "source": "measured on the H100 pod: d0e69d9 tree for chunk_kda_fwd / chunk_kda_fwd_with_cumulative_g / fused_kda_gate_beta; chunk_kda_with_fused_gate_fwd re-measured 2026-12-11 against the current vLLM 0.32 native fused kernel"
+  },
+  "_scaling_factors": {
+    "chips": [
+      {
+        "chip": "H800",
+        "measured": {
+          "bandwidth_gbps": 1.0,
+          "tensor": {
+            "bf16": 1.0,
+            "fp16": 0.95861,
+            "fp32": 1.0,
+            "fp64": 0.016979,
+            "fp8": 0.953978,
+            "int8": 1.012001,
+            "tf32": 1.037078
+          },
+          "vector": {
+            "bf16": 1.00015,
+            "fp16": 1.00015,
+            "fp32": 1.007437,
+            "fp64": 0.034124,
+            "fp8": null,
+            "int8": 0.9997
+          }
+        },
+        "vendor": "nvidia"
+      },
+      {
+        "chip": "H100",
+        "measured": {
+          "bandwidth_gbps": 1.0,
+          "tensor": {
+            "bf16": 1.0,
+            "fp16": 1.0,
+            "fp32": 1.0,
+            "fp64": 1.0,
+            "fp8": 1.0,
+            "int8": 1.0,
+            "tf32": 1.0
+          },
+          "vector": {
+            "bf16": 1.0,
+            "fp16": 1.0,
+            "fp32": 1.0,
+            "fp64": 1.0,
+            "fp8": null,
+            "int8": 1.0
+          }
+        },
+        "vendor": "nvidia"
+      },
+      {
+        "chip": "PPU-ZW810E",
+        "measured": {
+          "bandwidth_gbps": 0.66226,
+          "tensor": {
+            "bf16": 0.133197,
+            "fp16": 0.136763,
+            "fp32": 0.561111,
+            "fp64": 0.112063,
+            "fp8": null,
+            "int8": 0.114325,
+            "tf32": 0.124446
+          },
+          "vector": {
+            "bf16": 0.818645,
+            "fp16": 0.829287,
+            "fp32": 0.420094,
+            "fp64": 0.208645,
+            "fp8": null,
+            "int8": 0.198592
+          }
+        },
+        "vendor": "thead"
+      },
+      {
+        "chip": "S60",
+        "measured": {
+          "bandwidth_gbps": 0.150341,
+          "tensor": {
+            "bf16": 0.135387,
+            "fp16": 0.138772,
+            "fp32": 0.672634,
+            "fp64": null,
+            "fp8": null,
+            "int8": 0.136002,
+            "tf32": null
+          },
+          "vector": {
+            "bf16": 0.026229,
+            "fp16": 0.026229,
+            "fp32": 0.029747,
+            "fp64": null,
+            "fp8": null,
+            "int8": 0.013334
+          }
+        },
+        "vendor": "enflame"
+      },
+      {
+        "chip": "Ascend910B4",
+        "measured": {
+          "bandwidth_gbps": 0.389412,
+          "tensor": {
+            "bf16": 0.035172,
+            "fp16": 0.035917,
+            "fp32": 0.416872,
+            "fp64": null,
+            "fp8": null,
+            "int8": 0.035266,
+            "tf32": null
+          },
+          "vector": {
+            "bf16": 0.02488,
+            "fp16": 0.031175,
+            "fp32": 0.025194,
+            "fp64": null,
+            "fp8": null,
+            "int8": 0.004719
+          }
+        },
+        "vendor": "ascend"
+      },
+      {
+        "chip": "C550",
+        "measured": {
+          "bandwidth_gbps": 0.472539,
+          "tensor": {
+            "bf16": 0.285784,
+            "fp16": 0.285786,
+            "fp32": 0.816461,
+            "fp64": null,
+            "fp8": null,
+            "int8": 0.294509,
+            "tf32": 0.275671
+          },
+          "vector": {
+            "bf16": 0.041667,
+            "fp16": 0.136091,
+            "fp32": 0.546062,
+            "fp64": 0.073448,
+            "fp8": null,
+            "int8": 0.06802
+          }
+        },
+        "vendor": "metax"
+      },
+      {
+        "chip": "P800",
+        "measured": {
+          "bandwidth_gbps": 0.206687,
+          "tensor": {
+            "bf16": 0.032282,
+            "fp16": 0.033095,
+            "fp32": null,
+            "fp64": null,
+            "fp8": null,
+            "int8": null,
+            "tf32": 0.064397
+          },
+          "vector": {
+            "bf16": 0.017536,
+            "fp16": 0.036571,
+            "fp32": 0.038549,
+            "fp64": null,
+            "fp8": null,
+            "int8": 0.000899
+          }
+        },
+        "vendor": "kunlunxin"
+      },
+      {
+        "chip": "MTT-S5000",
+        "measured": {
+          "bandwidth_gbps": 0.42387,
+          "tensor": {
+            "bf16": 0.46863,
+            "fp16": 0.479161,
+            "fp32": 0.585391,
+            "fp64": 0.229787,
+            "fp8": 0.481298,
+            "int8": 0.469014,
+            "tf32": 0.46622
+          },
+          "vector": {
+            "bf16": 0.285072,
+            "fp16": 0.284922,
+            "fp32": 0.257247,
+            "fp64": null,
+            "fp8": null,
+            "int8": 0.094988
+          }
+        },
+        "vendor": "mthreads"
+      },
+      {
+        "chip": "BW1000",
+        "measured": {
+          "bandwidth_gbps": 0.473529,
+          "tensor": {
+            "bf16": 0.494279,
+            "fp16": 0.504655,
+            "fp32": 1.253704,
+            "fp64": 0.492561,
+            "fp8": 0.256008,
+            "int8": 0.496474,
+            "tf32": 0.492998
+          },
+          "vector": {
+            "bf16": 0.110012,
+            "fp16": 0.454736,
+            "fp32": 0.230536,
+            "fp64": 0.492038,
+            "fp8": null,
+            "int8": 0.114091
+          }
+        },
+        "vendor": "hygon"
+      },
+      {
+        "chip": "BI-V150",
+        "measured": {
+          "bandwidth_gbps": 0.356378,
+          "tensor": {
+            "bf16": 0.220302,
+            "fp16": 0.224962,
+            "fp32": 0.940123,
+            "fp64": null,
+            "fp8": null,
+            "int8": 0.395769,
+            "tf32": null
+          },
+          "vector": {
+            "bf16": 0.461331,
+            "fp16": 0.469424,
+            "fp32": 0.232509,
+            "fp64": null,
+            "fp8": null,
+            "int8": 0.119859
+          }
+        },
+        "vendor": "iluvatar"
+      }
+    ],
+    "reference_chip": "H100",
+    "source_specs": "hardware_specs.json"
+  },
+  "fused_kda_gate_beta": {
+    "native_api": "vllm.third_party.flash_linear_attention.ops.kda.fused_kda_gate_beta",
+    "shapes": {
+      "[1, 32768, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 45.375999,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.0453759990632534,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.fused_kda_gate_beta",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 45.600001,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.04560000076889992,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.fused_kda_gate_beta",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      },
+      "[1, 8192, 8, 64]": {
+        "torch.bfloat16": {
+          "T_us": 16.128,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.016127999871969223,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.fused_kda_gate_beta",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        },
+        "torch.float16": {
+          "T_us": 15.776001,
+          "bottle_neck_unit": "mem",
+          "latency_ms": 0.015776000916957855,
+          "native_api": "vllm.third_party.flash_linear_attention.ops.kda.fused_kda_gate_beta",
+          "timing_protocol": "cuda-event-do_bench-median-warmup1000ms-iter100ms"
+        }
+      }
+    }
+  }
+}
