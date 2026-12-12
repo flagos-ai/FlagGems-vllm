@@ -81,10 +81,11 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
         config = {**config, "native_abi": abi}
         if row.get("config") != config:
             return "offline workload configuration mismatch"
-        if (
-            row.get("timing_protocol")
-            != "no-graph-device-event-reset-outside-5warmup-25sample-median"
-        ):
+        entry = data[self.op_name]
+        protocol = row.get("timing_protocol", entry.get("timing_protocol"))
+        if "timing_protocol" in entry and protocol != entry["timing_protocol"]:
+            return "conflicting offline timing protocols"
+        if protocol != "no-graph-device-event-reset-outside-5warmup-25sample-median":
             return "offline timing protocol mismatch"
         # Public collector rows may omit the local native qualification fields.
         for field in (
