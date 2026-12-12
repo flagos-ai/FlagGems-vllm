@@ -3196,6 +3196,19 @@ ops:
   - Activation
   stages:
   - stable: '2.0'
+- id: silu_and_mul_dynamic_int8_quant
+  description: Fuse BF16 SwiGLU and symmetric per-token INT8 quantization on MetaX.
+  for:
+  - silu_and_mul
+  - dynamic_scaled_int8_quant
+  labels:
+  - fused
+  - vLLM
+  - Quantization
+  kind:
+  - Quantization
+  stages:
+  - beta: '0.3'
 - id: silu_and_mul_out
   description: A variant of `silu_and_mul` with an extra `out` argument.
   for:
