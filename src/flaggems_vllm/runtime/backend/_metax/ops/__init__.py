@@ -66,6 +66,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_recurrent import (
 from flaggems_vllm.runtime.backend._metax.ops.gdn_w8a16 import gdn_w8a16
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._metax.ops.hc_down_silu import hc_down_silu
+from flaggems_vllm.runtime.backend._metax.ops.hc_split_sinkhorn import hc_split_sinkhorn
 from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -141,6 +142,7 @@ __all__ = [
     "hc_down_silu",
     "hc_gate_mix",
     "hc_silu",
+    "hc_split_sinkhorn",
     "int8_einsum",
     "mamba_mixer",
     "marlin_gemm",
