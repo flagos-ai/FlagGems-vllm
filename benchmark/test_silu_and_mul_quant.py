@@ -163,7 +163,15 @@ def test_silu_and_mul_quant_perf():
         # one throwaway session on a tiny kernel so every case below is timed
         # by a warm profiler.  See SILU_AND_MUL_QUANT_RESULTS.md section 9.7.
         _warm = torch.zeros(8, device=flaggems_vllm.device)
-        base.do_bench_npu_per_call(lambda: _warm.add_(1))
+        try:
+            base.do_bench_npu_per_call(lambda: _warm.add_(1))
+        except Exception:  # noqa: BLE001 - the profiler timer needs optional pandas
+            # Without pandas the per-call profiler timer is unavailable and
+            # ``benchmark/base.py`` falls back to the legacy ``do_bench_npu``
+            # for every case, so burn the warm-up the same way.
+            import triton.backends.ascend.testing as _asc_testing
+
+            _asc_testing.do_bench_npu(lambda: _warm.add_(1))
     bench.run()
 
 
