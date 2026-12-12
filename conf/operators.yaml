@@ -3257,6 +3257,18 @@ ops:
   - Activation
   stages:
   - stable: '5.3'
+- id: situ_and_mul
+  description: Write BF16 SiTU activation times the optional bounded up projection into a separate output tensor.
+  for:
+  - situ_and_mul
+  labels:
+  - fused
+  - vLLM
+  - Activation
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: "0.4.0"
 - id: skip_layer_norm
   description: 'An optimized operation used in Transformer models to improve performance
 
