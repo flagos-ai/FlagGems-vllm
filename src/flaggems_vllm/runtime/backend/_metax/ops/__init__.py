@@ -24,6 +24,9 @@ from flaggems_vllm.runtime.backend._metax.FLA.fused_recurrent_kda_packed_decode 
 from flaggems_vllm.runtime.backend._metax.FLA.fused_sigmoid_gating_delta_rule_update import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from flaggems_vllm.runtime.backend._metax.ops.bf16_paged_mqa_logits import (
+    bf16_paged_mqa_logits,
+)
 from flaggems_vllm.runtime.backend._metax.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
 )
@@ -114,6 +117,7 @@ from flaggems_vllm.runtime.backend._metax.ops.split_kv_compress_norm_rope_insert
 )
 
 __all__ = [
+    "bf16_paged_mqa_logits",
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
     "cooperative_topk",
