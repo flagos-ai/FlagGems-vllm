@@ -34,6 +34,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.primitives import
     store_k16,
     store_k16_7op,
     store_k32,
+    store_k32_mul,
 )
 from flaggems_vllm.utils import libentry
 
@@ -288,7 +289,36 @@ def write_fp8_expert_scale_safety(
     BLOCK: tl.constexpr,
     chunk_id=0,
     CHUNKS: tl.constexpr = 1,
+    IS_MXFP4: tl.constexpr = False,
 ):
+    if IS_MXFP4 and SG == 1 and G % 4 == 0 and SN % 4 == 0 and SE % 4 == 0:
+        # Pack four E8M0 bytes per u32 and test any byte > 128 without carry.
+        gw: tl.constexpr = G // 4
+        total_w: tl.constexpr = num_columns * gw
+        if CHUNKS > 1:
+            chunk_w: tl.constexpr = (total_w + CHUNKS - 1) // CHUNKS
+            start = chunk_id * chunk_w
+            stop = tl.minimum(start + chunk_w, total_w)
+        else:
+            start = 0
+            stop = total_w
+        s_u32 = scales.to(tl.pointer_type(tl.uint32))
+        bad_bits = tl.full((), 0, tl.uint32)
+        for base in tl.range(start, stop, BLOCK):
+            i = base + tl.arange(0, BLOCK).to(tl.int64)
+            valid = i < stop
+            n, wg = i // gw, i % gw
+            word = tl.load(
+                s_u32 + expert * (SE // 4) + n * (SN // 4) + wg, valid, other=0
+            )
+            hi = (((word & 0x7F7F7F7F) + 0x7F7F7F7F) & word) & 0x80808080
+            bad_bits |= tl.reduce_or(tl.where(valid, hi, 0), 0)
+        if CHUNKS > 1:
+            if bad_bits != 0:
+                tl.atomic_and(Safe + expert, 0, sem="relaxed", scope="gpu")
+        else:
+            tl.store(Safe + expert, bad_bits == 0)
+        return
     total: tl.constexpr = num_columns * G
     if CHUNKS > 1:
         chunk_size: tl.constexpr = (total + CHUNKS - 1) // CHUNKS
@@ -303,7 +333,10 @@ def write_fp8_expert_scale_safety(
         valid = i < stop
         n, lane_group = i // G, i % G
         scale = tl.load(scales + expert * SE + n * SN + lane_group * SG, valid, other=1)
-        bad = is_fp8_scale_fold_overflow(scale) & valid
+        if IS_MXFP4:
+            bad = (scale.to(tl.uint32) > 128) & valid
+        else:
+            bad = is_fp8_scale_fold_overflow(scale) & valid
         bad_count += tl.sum(bad.to(tl.int32))
     if CHUNKS > 1:
         if bad_count > 0:
@@ -431,6 +464,7 @@ def fp8_safety_and_routes(
     BLOCK_EXPERTS: tl.constexpr,
     PACK_WIDTH: tl.constexpr = False,
     CHUNKS: tl.constexpr = 1,
+    IS_MXFP4: tl.constexpr = False,
 ):
     if tl.program_id(0) == 0:
         # Routing never reads other CTAs' flags; GEMMs consume both after this launch.
@@ -467,6 +501,7 @@ def fp8_safety_and_routes(
                 BLOCK1,
                 chunk_id,
                 CHUNKS,
+                IS_MXFP4=IS_MXFP4,
             )
             write_fp8_expert_scale_safety(
                 down_scales,
@@ -480,6 +515,7 @@ def fp8_safety_and_routes(
                 BLOCK2,
                 chunk_id,
                 CHUNKS,
+                IS_MXFP4=IS_MXFP4,
             )
         return
     if NUM_ROUTES <= NUM_EXPERTS:
@@ -495,10 +531,28 @@ def fp8_safety_and_routes(
         )
         if is_first:
             write_fp8_expert_scale_safety(
-                gate_scales, gate_scale_flags, expert, N1, G1, SE1, SN1, SG1, BLOCK1
+                gate_scales,
+                gate_scale_flags,
+                expert,
+                N1,
+                G1,
+                SE1,
+                SN1,
+                SG1,
+                BLOCK1,
+                IS_MXFP4=IS_MXFP4,
             )
             write_fp8_expert_scale_safety(
-                down_scales, down_scale_flags, expert, N2, G2, SE2, SN2, SG2, BLOCK2
+                down_scales,
+                down_scale_flags,
+                expert,
+                N2,
+                G2,
+                SE2,
+                SN2,
+                SG2,
+                BLOCK2,
+                IS_MXFP4=IS_MXFP4,
             )
     else:
         # An expert with no routed tokens has no GEMM consuming its flags.
@@ -508,10 +562,28 @@ def fp8_safety_and_routes(
         is_active = tl.sum((routed == expert).to(tl.int32), 0) != 0
         if is_active:
             write_fp8_expert_scale_safety(
-                gate_scales, gate_scale_flags, expert, N1, G1, SE1, SN1, SG1, BLOCK1
+                gate_scales,
+                gate_scale_flags,
+                expert,
+                N1,
+                G1,
+                SE1,
+                SN1,
+                SG1,
+                BLOCK1,
+                IS_MXFP4=IS_MXFP4,
             )
             write_fp8_expert_scale_safety(
-                down_scales, down_scale_flags, expert, N2, G2, SE2, SN2, SG2, BLOCK2
+                down_scales,
+                down_scale_flags,
+                expert,
+                N2,
+                G2,
+                SE2,
+                SN2,
+                SG2,
+                BLOCK2,
+                IS_MXFP4=IS_MXFP4,
             )
 
 
@@ -739,6 +811,7 @@ def check_routed_fp8_scales(
     BLOCK1: tl.constexpr,
     BLOCK2: tl.constexpr,
     CHUNKS: tl.constexpr = 1,
+    IS_MXFP4: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     expert = (pid // CHUNKS).to(tl.int64)
@@ -756,6 +829,7 @@ def check_routed_fp8_scales(
             BLOCK1,
             chunk_id,
             CHUNKS,
+            IS_MXFP4=IS_MXFP4,
         )
         write_fp8_expert_scale_safety(
             down_scales,
@@ -769,6 +843,7 @@ def check_routed_fp8_scales(
             BLOCK2,
             chunk_id,
             CHUNKS,
+            IS_MXFP4=IS_MXFP4,
         )
 
 
@@ -1402,11 +1477,12 @@ def routed_activation_offset(
     PERMUTE_K16: tl.constexpr,
     PERMUTE_K32: tl.constexpr,
     PERMUTE_K16_7OP: tl.constexpr = False,
+    PERMUTE_K32_MUL: tl.constexpr = False,
 ):
     rows = rows[:, None].to(tl.int64)
     if PERMUTE_K32:
         tl.static_assert(WIDTH % 32 == 0 and not PERMUTE_K16 and not DEINTERLEAVE_K)
-        columns = store_k32(columns)
+        columns = store_k32_mul(columns) if PERMUTE_K32_MUL else store_k32(columns)
     elif PERMUTE_K16:
         tl.static_assert(WIDTH % 16 == 0 and not DEINTERLEAVE_K)
         columns = store_k16_7op(columns) if PERMUTE_K16_7OP else store_k16(columns)
@@ -1438,6 +1514,7 @@ def stage_routed_activations_kernel(
     PERMUTE_K32: tl.constexpr = False,
     SKIP_INACTIVE: tl.constexpr = False,
     PERMUTE_K16_7OP: tl.constexpr = False,
+    PERMUTE_K32_MUL: tl.constexpr = False,
 ):
     """Gather expert-sorted rows into a contiguous AIU input matrix."""
     num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
@@ -1470,6 +1547,7 @@ def stage_routed_activations_kernel(
         PERMUTE_K16,
         PERMUTE_K32,
         PERMUTE_K16_7OP,
+        PERMUTE_K32_MUL,
     )
     tl.store(
         routed_a_ptr + store_offset,
@@ -1496,6 +1574,7 @@ def silu_and_stage_routed_kernel(
     SKIP_UNUSED_UPPER_ROWS: tl.constexpr = False,
     PAIRED_DOWN: tl.constexpr = False,
     PERMUTE_K16_7OP: tl.constexpr = False,
+    PERMUTE_K32_MUL: tl.constexpr = False,
 ):
     """Fuse SwiGLU with the expert-sorted layout required by GEMM2.
 
@@ -1553,6 +1632,7 @@ def silu_and_stage_routed_kernel(
         PERMUTE_K16,
         PERMUTE_K32,
         PERMUTE_K16_7OP,
+        PERMUTE_K32_MUL,
     )
     if PERMUTE_K16 and PAIRED_DOWN:
         tl.static_assert(BLOCK_SIZE_M == 8)
@@ -1780,6 +1860,7 @@ def stage_bf16_activation_pairs_kernel(
     SKIP_UNUSED_UPPER_ROWS: tl.constexpr = False,
     PERMUTE_K32: tl.constexpr = False,
     PERMUTE_K16_7OP: tl.constexpr = False,
+    PERMUTE_K32_MUL: tl.constexpr = False,
 ):
     padded = tl.load(NumTokensPostPadded)
     start = tl.program_id(0) * BLOCK_SIZE_M
@@ -1798,7 +1879,23 @@ def stage_bf16_activation_pairs_kernel(
         other=0,
     )
     # Permute whole BF16 pairs before the contiguous store.
-    if PERMUTE_K32:
+    if PERMUTE_K32_MUL:
+        # Match decode_mx_mul_pair: pair (k0,k4),(k1,k5),(k2,k6),(k3,k7) per lane.
+        p01, p23 = tl.split(
+            tl.permute(
+                tl.reshape(pairs, (BLOCK_SIZE_M, BLOCK_SIZE_K // 4, 2, 2)),
+                (0, 1, 3, 2),
+            )
+        )
+        even_s = byte_permute(p01, p23, 0x5410)
+        odd_s = byte_permute(p01, p23, 0x7632)
+        grouped = tl.reshape(
+            tl.join(even_s, odd_s), (BLOCK_SIZE_M, BLOCK_SIZE_K // 16, 4, 4)
+        )
+        pairs = tl.reshape(
+            tl.permute(grouped, (0, 1, 3, 2)), (BLOCK_SIZE_M, BLOCK_SIZE_K)
+        )
+    elif PERMUTE_K32:
         grouped = tl.reshape(pairs, (BLOCK_SIZE_M, BLOCK_SIZE_K // 16, 4, 4))
         pairs = tl.reshape(
             tl.permute(grouped, (0, 1, 3, 2)), (BLOCK_SIZE_M, BLOCK_SIZE_K)

@@ -420,9 +420,124 @@ def decode_mx_register(q, s0, s1, WIDE: tl.constexpr = False):
 
 
 @triton.jit
+def decode_mx_mul_4(q, s_fold):
+    # Unpack 8 E2M1 nibbles into 4 BF16x2 pairs ordered (k0,k4), (k1,k5), (k2,k6), (k3,k7).
+    return tl.inline_asm_elementwise(
+        "{ .reg .u32 qh, t0, t1, t2, t3;\n"
+        "ppu.and.b32 t0, $4, 0x000f000f;\n"
+        "ppu.mul.lo.u32 t0, t0, 0x1040;\n"
+        "ppu.and.b32 t0, t0, 0x81c081c0;\n"
+        "ppu.mul.rn.bf16x2 $0, t0, $5;\n"
+        "ppu.and.b32 t1, $4, 0x00f000f0;\n"
+        "ppu.mul.lo.u32 t1, t1, 0x0104;\n"
+        "ppu.and.b32 t1, t1, 0x81c081c0;\n"
+        "ppu.mul.rn.bf16x2 $1, t1, $5;\n"
+        "ppu.shr.b32 qh, $4, 8;\n"
+        "ppu.and.b32 t2, qh, 0x000f000f;\n"
+        "ppu.mul.lo.u32 t2, t2, 0x1040;\n"
+        "ppu.and.b32 t2, t2, 0x81c081c0;\n"
+        "ppu.mul.rn.bf16x2 $2, t2, $5;\n"
+        "ppu.and.b32 t3, qh, 0x00f000f0;\n"
+        "ppu.mul.lo.u32 t3, t3, 0x0104;\n"
+        "ppu.and.b32 t3, t3, 0x81c081c0;\n"
+        "ppu.mul.rn.bf16x2 $3, t3, $5;\n"
+        "}",
+        "=r,=r,=r,=r,r,r",
+        [q, s_fold],
+        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def decode_mx_mul_pair(q, scale, HI: tl.constexpr, FAST: tl.constexpr):
+    # FAST folds 2^126 into the E8M0 scale (exact for e <= 128); the general
+    # branch rebiases by 2^126 first so e in [129, 255] never overflows.
+    rebias: tl.constexpr = (
+        ""
+        if FAST
+        else (
+            "ppu.mov.b32 bias, 0x7e807e80;\n"
+            "ppu.mul.rn.bf16x2 t0, t0, bias;\n"
+            "ppu.mul.rn.bf16x2 t1, t1, bias;\n"
+        )
+    )
+    if HI == 0:
+        regs: tl.constexpr = "t0, t1" if FAST else "t0, t1, bias"
+        return tl.inline_asm_elementwise(
+            "{ .reg .u32 " + regs + ";\n"
+            "ppu.and.b32 t0, $2, 0x000f000f;\n"
+            "ppu.mul.lo.u32 t0, t0, 0x1040;\n"
+            "ppu.and.b32 t0, t0, 0x81c081c0;\n"
+            "ppu.and.b32 t1, $2, 0x00f000f0;\n"
+            "ppu.mul.lo.u32 t1, t1, 0x0104;\n"
+            "ppu.and.b32 t1, t1, 0x81c081c0;\n"
+            + rebias
+            + "ppu.mul.rn.bf16x2 $0, t0, $3;\n"
+            "ppu.mul.rn.bf16x2 $1, t1, $3;\n"
+            "}",
+            "=r,=r,r,r",
+            [q, scale],
+            dtype=(tl.uint32, tl.uint32),
+            is_pure=True,
+            pack=1,
+        )
+    else:
+        regs: tl.constexpr = "qh, t0, t1" if FAST else "qh, t0, t1, bias"
+        return tl.inline_asm_elementwise(
+            "{ .reg .u32 " + regs + ";\n"
+            "ppu.shr.b32 qh, $2, 8;\n"
+            "ppu.and.b32 t0, qh, 0x000f000f;\n"
+            "ppu.mul.lo.u32 t0, t0, 0x1040;\n"
+            "ppu.and.b32 t0, t0, 0x81c081c0;\n"
+            "ppu.and.b32 t1, qh, 0x00f000f0;\n"
+            "ppu.mul.lo.u32 t1, t1, 0x0104;\n"
+            "ppu.and.b32 t1, t1, 0x81c081c0;\n"
+            + rebias
+            + "ppu.mul.rn.bf16x2 $0, t0, $3;\n"
+            "ppu.mul.rn.bf16x2 $1, t1, $3;\n"
+            "}",
+            "=r,=r,r,r",
+            [q, scale],
+            dtype=(tl.uint32, tl.uint32),
+            is_pure=True,
+            pack=1,
+        )
+
+
+@triton.jit
+def dot4_bf16x2_to_f32(w0, w1, w2, w3, b0, b1, b2, b3):
+    # Packed BF16x2 FMA chain runs at full non-MMA VALU rate on PPU.
+    pair_sum = tl.inline_asm_elementwise(
+        "{ .reg .u32 p;\n"
+        "ppu.mul.rn.bf16x2 p, $1, $5;\n"
+        "ppu.fma.rn.bf16x2 p, $2, $6, p;\n"
+        "ppu.fma.rn.bf16x2 p, $3, $7, p;\n"
+        "ppu.fma.rn.bf16x2 $0, $4, $8, p;\n"
+        "}",
+        "=r,r,r,r,r,r,r,r,r",
+        [w0, w1, w2, w3, b0, b1, b2, b3],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    return (pair_sum << 16).to(tl.float32, bitcast=True) + (pair_sum & 0xFFFF0000).to(
+        tl.float32, bitcast=True
+    )
+
+
+@triton.jit
 def e8m0_to_bf16_bits(byte):
     bits = tl.where(byte == 0, 0x0040, byte << 7)
     return tl.where(byte == 255, 0x7FC0, bits)
+
+
+@triton.jit
+def e8m0_to_f32(byte):
+    bits = tl.where(byte == 0, 0x00400000, byte << 23)
+    bits = tl.where(byte == 255, 0x7FC00000, bits)
+    return bits.to(tl.float32, bitcast=True)
 
 
 # Packed expert tiles
@@ -556,6 +671,23 @@ def prefetch_quantized_tile(
 def store_k32(k):
     # FP4 has eight K values per loaded word; its permutation is self-inverse.
     return (k & ~31) | (k & 1) | ((k & 6) << 2) | ((k & 24) >> 2)
+
+
+@triton.jit
+def store_k32_mul(k):
+    # Match (k0,k4),(k1,k5) / (k2,k6),(k3,k7) emitted by decode_mx_mul_pair.
+    return (k & ~31) | ((k & 3) << 3) | ((k & 28) >> 2)
+
+
+@triton.jit
+def mx_packed_scale_pair(word, idx: tl.constexpr, FAST: tl.constexpr):
+    if FAST:
+        # Caller pre-added 0x7E7E7E7E to word so byte idx holds e + 126.
+        return byte_permute(word, 0, 0x4040 + idx * 0x0101) << 7
+    else:
+        byte = (word >> (idx * 8)) & 255
+        bits = e8m0_to_bf16_bits(byte)
+        return bits | (bits << 16)
 
 
 @triton.jit

@@ -32,6 +32,7 @@ from flaggems_vllm.ops.fused_marlin_moe import (
     fused_marlin_moe as generic_fused_marlin_moe,
 )
 from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.dense import (
+    DENSE_WORKSPACE_HEADROOM_BYTES,
     eligible_for_dense,
     run_dense_batches,
 )
@@ -40,13 +41,18 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.sparse import (
     QuantizedStage,
     ScaleLayout,
     can_use_fp8_reg_gemv,
+    can_use_mxfp4_reg_gemv,
+    can_use_mxfp4_simt_bm2,
     run_direct,
     run_fp8_reg_gemv,
     run_grouped,
+    run_mxfp4_reg_gemv,
+    run_mxfp4_simt_bm2,
     select_sparse_plan,
 )
 from flaggems_vllm.utils.shape_utils import (
     MarlinMoEShape,
+    plan_marlin_token_batch,
     validate_plain_marlin_moe_inputs,
     validate_plain_marlin_moe_options,
 )
@@ -188,17 +194,103 @@ def supports_marlin_tle(device: torch.device) -> bool:
             return False
 
 
+def _run_sparse_call(call: MarlinCall, workspace_limit: int) -> None:
+    plan = select_sparse_plan(call, workspace_limit)
+    stage1, stage2 = prepare_quantized_weights(
+        call.w1,
+        call.w2,
+        call.w1_scale,
+        call.w2_scale,
+        needs_expert_flags=plan.is_joint_safety,
+        is_mxfp4=call.quant_type_id == QUANT_TYPE_FP4_E2M1,
+    )
+    if plan.direct:
+        run_direct(call, plan, stage1, stage2)
+    else:
+        run_grouped(call, plan, stage1, stage2)
+
+
+def _sparse_workspace_bytes(call: MarlinCall, batch: int) -> int:
+    _, hidden, intermediate, experts, top_k = call.shape
+    routes = batch * top_k
+    block_m = 128 if routes >= 64 * experts else 64
+    em = routes + min(routes, experts) * (block_m - 1)
+    elem_bytes = call.out.element_size()
+    # Peak transient memory holds c3, c1, one staged activation matrix, and routes.
+    return (
+        routes * (hidden + 2 * intermediate) * elem_bytes
+        + em * max(hidden, intermediate) * elem_bytes
+        + 4 * (em + (experts + 1) * experts + 2 * experts + 4)
+    )
+
+
+def _dispatch_bounded_sparse(call: MarlinCall, workspace_limit: int) -> None:
+    headroom = min(2 * DENSE_WORKSPACE_HEADROOM_BYTES, workspace_limit // 4)
+    budget = workspace_limit - headroom
+    if _sparse_workspace_bytes(call, call.shape.tokens) <= budget:
+        _run_sparse_call(call, workspace_limit)
+        return
+    batch_tokens = plan_marlin_token_batch(
+        call.shape.tokens,
+        lambda batch: _sparse_workspace_bytes(call, batch),
+        budget,
+        backend_name="PPU sparse",
+    )
+    if batch_tokens < call.shape.tokens and call.out is not call.hidden_states:
+        distance = abs(call.out.data_ptr() - call.hidden_states.data_ptr())
+        if 0 < distance < call.hidden_states.nbytes:
+            raise ValueError(
+                "output must not partially overlap hidden_states in chunked MoE"
+            )
+    for start in range(0, call.shape.tokens, batch_tokens):
+        end = min(start + batch_tokens, call.shape.tokens)
+        sub_shape = MarlinMoEShape(
+            end - start,
+            call.shape.hidden,
+            call.shape.intermediate,
+            call.shape.experts,
+            call.shape.top_k,
+        )
+        sub_call = MarlinCall(
+            sub_shape,
+            call.hidden_states[start:end],
+            call.w1,
+            call.w2,
+            call.w1_scale,
+            call.w2_scale,
+            call.topk_weights[start:end],
+            call.topk_ids[start:end],
+            call.out[start:end],
+            call.group_size,
+            call.quant_type_id,
+            call.apply_router_weight_on_input,
+            call.compute_type,
+        )
+        _run_sparse_call(sub_call, workspace_limit)
+
+
 def dispatch_marlin_call(call: MarlinCall) -> None:
     with torch.cuda.device(call.hidden_states.device):
+        if call.quant_type_id == QUANT_TYPE_FP4_E2M1:
+            scale_layout(call.w1_scale, True)
+            scale_layout(call.w2_scale, True)
         if eligible_for_dense(call):
-            # A full down tile avoids repeated strided reductions for this INT8 layout.
-            down_tile = (
-                call.shape.hidden
-                if call.quant_type_id == QUANT_TYPE_UINT8B128
+            # A wider down tile avoids repeated strided reductions for short-N layers.
+            if (
+                call.quant_type_id == QUANT_TYPE_UINT8B128
                 and call.shape.hidden == 4096
                 and call.shape.intermediate == 256
-                else _PPU_DENSE_DOWN_TILE
-            )
+            ):
+                down_tile = call.shape.hidden
+            elif (
+                call.quant_type_id == QUANT_TYPE_FP4_E2M1
+                and _PPU_DENSE_DOWN_TILE == 1024
+                and call.shape.hidden >= 2048
+                and call.shape.intermediate == 256
+            ):
+                down_tile = 2048
+            else:
+                down_tile = _PPU_DENSE_DOWN_TILE
             run_dense_batches(
                 call,
                 _PPU_DENSE_GATE_TILE,
@@ -207,20 +299,12 @@ def dispatch_marlin_call(call: MarlinCall) -> None:
             )
         elif can_use_fp8_reg_gemv(call):
             run_fp8_reg_gemv(call)
+        elif can_use_mxfp4_reg_gemv(call):
+            run_mxfp4_reg_gemv(call)
+        elif can_use_mxfp4_simt_bm2(call):
+            run_mxfp4_simt_bm2(call)
         else:
-            plan = select_sparse_plan(call, _PPU_DENSE_MAX_WORKSPACE_BYTES)
-            stage1, stage2 = prepare_quantized_weights(
-                call.w1,
-                call.w2,
-                call.w1_scale,
-                call.w2_scale,
-                needs_expert_flags=plan.is_joint_safety,
-                is_mxfp4=call.quant_type_id == QUANT_TYPE_FP4_E2M1,
-            )
-            if plan.direct:
-                run_direct(call, plan, stage1, stage2)
-            else:
-                run_grouped(call, plan, stage1, stage2)
+            _dispatch_bounded_sparse(call, _PPU_DENSE_MAX_WORKSPACE_BYTES)
 
 
 def run_marlin_moe(

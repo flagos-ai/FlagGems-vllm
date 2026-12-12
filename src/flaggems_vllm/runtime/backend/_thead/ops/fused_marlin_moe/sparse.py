@@ -52,6 +52,13 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.direct_kernels im
     w8_one_cta_routes,
     w8_small_routes_kernel,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.mxfp4_kernels import (
+    mxfp4_gemv_gate_up_silu_kernel,
+    mxfp4_gemv_reg_kernel,
+    mxfp4_simt_bm2_kernel,
+    raw_mxfp4_bk256_kernel,
+    raw_mxfp4_k256_ntile_kernel,
+)
 from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.raw_kernels import (
     marlin_moe_gemm_grouped_narrow_kernel,
     marlin_moe_gemm_grouped_square_kernel,
@@ -113,6 +120,7 @@ class SparsePlan(NamedTuple):
     use_wide128_tile: bool
     raw_w8: bool
     raw_w4: bool
+    raw_mx_bk256: bool
     direct: bool
     is_tiny_int8_matvec: bool
     small_fp8_gate: bool
@@ -156,6 +164,7 @@ def align_grouped_tokens(
     fp8_safety: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     is_one_cta: bool = False,
     packed_width: bool = False,
+    is_mxfp4: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if is_one_cta:
         routes = topk_ids.numel()
@@ -224,6 +233,7 @@ def align_grouped_tokens(
                 triton.next_power_of_2(num_experts),
                 PACK_WIDTH=packed_width,
                 CHUNKS=chunks,
+                IS_MXFP4=is_mxfp4,
                 num_warps=warps,
                 num_stages=1,
             )
@@ -244,6 +254,7 @@ def align_grouped_tokens(
             b1,
             b2,
             CHUNKS=chunks,
+            IS_MXFP4=is_mxfp4,
             num_warps=16 if max(b1, b2) >= LARGE_SCALE_WARP_THRESHOLD else 4,
         )
     return aligned
@@ -404,6 +415,15 @@ def direct_schedule(
     return direct, is_tiny_int8_matvec, small_fp8_gate, decode_fp8_gate
 
 
+def _has_packed_mx_scales(scale: torch.Tensor) -> bool:
+    return (
+        scale.stride(2) == 1
+        and scale.stride(0) % 4 == 0
+        and scale.stride(1) % 4 == 0
+        and scale.data_ptr() % 4 == 0
+    )
+
+
 def select_sparse_plan(call: MarlinCall, workspace_limit: int) -> SparsePlan:
     tokens, hidden, intermediate, experts, top_k = call.shape
     routes = tokens * top_k
@@ -413,6 +433,15 @@ def select_sparse_plan(call: MarlinCall, workspace_limit: int) -> SparsePlan:
         == call.w1_scale.dtype
         == call.w2_scale.dtype
         == torch.bfloat16
+    )
+    raw_mx_bk256 = (
+        call.quant_type_id == QUANT_TYPE_FP4_E2M1
+        and call.group_size == 32
+        and call.compute_type == tl.bfloat16
+        and hidden % 256 == 0
+        and intermediate % 256 == 0
+        and _has_packed_mx_scales(call.w1_scale)
+        and _has_packed_mx_scales(call.w2_scale)
     )
     wide_gate_shape = hidden == 4096 and intermediate == 256 and 4 <= top_k <= 8
     wide_fp8_gate_shape = packed_fp8 and call.group_size == 128 and wide_gate_shape
@@ -443,11 +472,13 @@ def select_sparse_plan(call: MarlinCall, workspace_limit: int) -> SparsePlan:
             and not (wide_gate_shape and routes <= 32 * experts)
         )
     )
-    raw_w8, raw_w4 = raw_tile_modes(call, use_wide_tile)
+    raw_w8, raw_w4 = raw_tile_modes(call, use_wide_tile or raw_mx_bk256)
     direct, is_tiny_int8_matvec, small_fp8_gate, decode_fp8_gate = direct_schedule(
         call, workspace_limit, packed_fp8, wide_fp8_gate_shape, raw_w8, raw_w4
     )
-    is_joint_safety = raw_w8 and packed_fp8 and not direct
+    is_joint_safety = (raw_w8 and packed_fp8 and not direct) or (
+        raw_mx_bk256 and not direct
+    )
     return SparsePlan(
         packed_fp8,
         wide_fp8_gate_shape,
@@ -455,6 +486,7 @@ def select_sparse_plan(call: MarlinCall, workspace_limit: int) -> SparsePlan:
         use_wide128_tile and raw_w8,
         raw_w8,
         raw_w4,
+        raw_mx_bk256 and not direct,
         direct,
         is_tiny_int8_matvec,
         small_fp8_gate,
@@ -687,6 +719,7 @@ def stage_grouped_activations(
     should_skip_inactive: bool = False,
     use_packed_gather: bool = False,
     permute_k16_7op: bool = False,
+    permute_k32_mul: bool = False,
 ) -> torch.Tensor:
     routed_a = torch.empty(
         (em, activations.size(1)), dtype=activations.dtype, device=activations.device
@@ -714,9 +747,11 @@ def stage_grouped_activations(
             top_k,
             16,
             256,
-            SKIP_UNUSED_UPPER_ROWS=block_m == 16 and not permute_k32,
+            SKIP_UNUSED_UPPER_ROWS=block_m == 16
+            and (not permute_k32 or permute_k32_mul),
             PERMUTE_K32=permute_k32,
             PERMUTE_K16_7OP=permute_k16_7op,
+            PERMUTE_K32_MUL=permute_k32_mul,
             num_warps=8,
             num_stages=1,
         )
@@ -741,6 +776,7 @@ def stage_grouped_activations(
         PERMUTE_K32=permute_k32,
         SKIP_INACTIVE=should_skip_inactive,
         PERMUTE_K16_7OP=permute_k16_7op,
+        PERMUTE_K32_MUL=permute_k32_mul,
         num_warps=4,
         num_stages=1,
     )
@@ -762,6 +798,7 @@ def silu_and_stage_grouped(
     skip_unused_upper_rows: bool = False,
     paired_down: bool = False,
     permute_k16_7op: bool = False,
+    permute_k32_mul: bool = False,
 ) -> torch.Tensor:
     n = intermediate1.size(1) // 2
     routed = torch.empty(
@@ -786,6 +823,7 @@ def silu_and_stage_grouped(
         SKIP_UNUSED_UPPER_ROWS=skip_unused_upper_rows,
         PAIRED_DOWN=paired_down,
         PERMUTE_K16_7OP=permute_k16_7op,
+        PERMUTE_K32_MUL=permute_k32_mul,
         num_warps=4,
         num_stages=1,
     )
@@ -806,6 +844,7 @@ def launch_raw_projection(
     quant_type_id: int,
     is_down_projection: bool = False,
     raw_w4: bool = False,
+    raw_mx_bk256: bool = False,
     packed_width: bool = False,
     paired_down: bool = False,
 ) -> None:
@@ -823,6 +862,68 @@ def launch_raw_projection(
             num_valid_tokens * output_tile.stride(-2) + n * output_tile.stride(-1),
         )
         use32 = largest_offset < (1 << 31)
+    if raw_mx_bk256:
+        reduction = routed_a.size(1)
+        if is_down_projection and reduction == 256 and n % 512 == 0:
+            ntiles = 8 if n % 1024 == 0 else 4
+            raw_mxfp4_k256_ntile_kernel[
+                (triton.cdiv(em, block_m) * (n // (128 * ntiles)),)
+            ](
+                routed_a,
+                B,
+                output_tile,
+                B_scale,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                n,
+                num_valid_tokens,
+                B.stride(0),
+                B.stride(2),
+                stride_se,
+                stride_sg,
+                stride_sn,
+                output_tile.stride(-2),
+                output_tile.stride(-1),
+                mul_routed_weight,
+                stage.scale_safe,
+                BM=block_m,
+                NTILES=ntiles,
+                USE32=use32,
+                PACK_WIDTH=packed_width,
+                num_warps=8,
+                num_stages=1,
+            )
+        else:
+            raw_mxfp4_bk256_kernel[(triton.cdiv(em, block_m) * (n // 128),)](
+                routed_a,
+                B,
+                output_tile,
+                B_scale,
+                topk_weights,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                n,
+                reduction,
+                num_valid_tokens,
+                B.stride(0),
+                B.stride(2),
+                stride_se,
+                stride_sg,
+                stride_sn,
+                output_tile.stride(-2),
+                output_tile.stride(-1),
+                mul_routed_weight,
+                stage.scale_safe,
+                BM=block_m,
+                USE32=use32,
+                PACK_WIDTH=packed_width,
+                num_warps=8,
+                num_stages=1,
+            )
+        return
     packed_mx_scales = (
         raw_w4
         and quant_type_id == QUANT_TYPE_FP4_E2M1
@@ -948,6 +1049,7 @@ def invoke_marlin_moe_gemm_grouped(
     is_down_projection: bool = False,
     raw_w8: bool = False,
     raw_w4: bool = False,
+    raw_mx_bk256: bool = False,
     packed_width: bool = False,
     paired_down: bool = False,
 ) -> None:
@@ -970,6 +1072,7 @@ def invoke_marlin_moe_gemm_grouped(
             quant_type_id=quant_type_id,
             is_down_projection=is_down_projection,
             raw_w4=raw_w4,
+            raw_mx_bk256=raw_mx_bk256,
             packed_width=packed_width,
             paired_down=paired_down,
         )
@@ -1216,8 +1319,18 @@ def group_routes(
     call: MarlinCall, plan: SparsePlan, stage1: QuantizedStage, stage2: QuantizedStage
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, bool]:
     packed_width = False
+    routes = call.shape.tokens * call.shape.top_k
     bm = select_grouped_block_m(call.shape.tokens, call.shape.experts, call.shape.top_k)
-    if plan.raw_w8 and plan.use_wide128_tile:
+    if plan.raw_mx_bk256:
+        if routes <= 4 * call.shape.experts:
+            bm = 8
+        elif routes <= 14 * call.shape.experts:
+            bm = 16
+        elif routes <= 32 * call.shape.experts:
+            bm = 32
+        else:
+            bm = 64
+    elif plan.raw_w8 and plan.use_wide128_tile:
         bm = 128
     elif (plan.raw_w8 or plan.raw_w4) and plan.use_wide_tile:
         bm = 64
@@ -1229,21 +1342,17 @@ def group_routes(
             # Small-E batches can exceed 8 routes per expert under random routing;
             # BM=16 still short-circuits to 8 rows when an expert stays sparse.
             narrow_density = 2
-        bm = (
-            8
-            if call.shape.tokens * call.shape.top_k
-            <= narrow_density * call.shape.experts
-            else 16
-        )
+        bm = 8 if routes <= narrow_density * call.shape.experts else 16
     elif plan.raw_w4:
-        bm = 8 if call.shape.tokens * call.shape.top_k <= 5 * call.shape.experts else 16
+        bm = 8 if routes <= 5 * call.shape.experts else 16
     if (
-        (plan.raw_w4 or (plan.raw_w8 and call.quant_type_id == QUANT_TYPE_UINT8B128))
+        (
+            (plan.raw_w4 and not plan.raw_mx_bk256)
+            or (plan.raw_w8 and call.quant_type_id == QUANT_TYPE_UINT8B128)
+        )
         and call.shape.tokens <= 2
         and call.shape.top_k <= _PPU_SMALL_ALIGN_MAX_TOPK
-        and call.shape.tokens * call.shape.top_k
-        <= call.shape.experts
-        <= _PPU_SMALL_ALIGN_MAX_EXPERTS
+        and routes <= call.shape.experts <= _PPU_SMALL_ALIGN_MAX_EXPERTS
     ):
         if call.shape.tokens == 1:
             # One token typically routes to distinct experts.
@@ -1258,9 +1367,8 @@ def group_routes(
     elif (
         plan.raw_w8
         and call.quant_type_id == QUANT_TYPE_UINT8B128
-        and call.shape.tokens * call.shape.top_k <= _PPU_W8_PAIR_ALIGN_MAX_ROUTES
+        and routes <= _PPU_W8_PAIR_ALIGN_MAX_ROUTES
     ):
-        routes = call.shape.tokens * call.shape.top_k
         max_padded_routes = min(routes * bm, routes + call.shape.experts * (bm - 1))
         sorted_ids = torch.empty(
             (max_padded_routes,), device=call.topk_ids.device, dtype=torch.int32
@@ -1280,7 +1388,7 @@ def group_routes(
     else:
         is_one_cta = (
             (plan.raw_w8 or plan.raw_w4)
-            and call.shape.tokens * call.shape.top_k <= 4096
+            and routes <= 4096
             and call.shape.experts <= 1024
         )
         if plan.is_joint_safety:
@@ -1289,10 +1397,11 @@ def group_routes(
                 call.topk_ids,
                 bm,
                 call.shape.experts,
-                fp8_scales=(call.w1_scale, call.w2_scale),
+                fp8_scales=(stage1.scale, stage2.scale),
                 fp8_safety=(stage1.scale_safe, stage2.scale_safe),
                 packed_width=packed_width,
                 is_one_cta=is_one_cta,
+                is_mxfp4=plan.raw_mx_bk256,
             )
         else:
             sorted_ids, experts, padded = align_grouped_tokens(
@@ -1337,6 +1446,7 @@ def run_grouped(
         permute_k16=plan.raw_w8,
         permute_k16_7op=plan.raw_w8 and call.quant_type_id == QUANT_TYPE_FP8_E4M3,
         permute_k32=plan.raw_w4,
+        permute_k32_mul=plan.raw_mx_bk256,
         should_skip_inactive=plan.raw_w8
         or plan.raw_w4
         or call.quant_type_id == QUANT_TYPE_FP8_E4M3,
@@ -1364,6 +1474,7 @@ def run_grouped(
         quant_type_id=call.quant_type_id,
         raw_w8=plan.raw_w8,
         raw_w4=plan.raw_w4,
+        raw_mx_bk256=plan.raw_mx_bk256,
         packed_width=packed_width,
     )
     paired_down = (
@@ -1379,9 +1490,11 @@ def run_grouped(
         **staging,
         paired_down=paired_down,
         skip_unused_upper_rows=(
-            plan.raw_w8 and bm == 16 and (plan.packed_fp8 or paired_down)
+            (plan.raw_w8 and bm == 16 and (plan.packed_fp8 or paired_down))
+            or (plan.raw_mx_bk256 and bm == 16)
         ),
     )
+    del c1
     invoke_marlin_moe_gemm_grouped(
         routed_a=routed_c2,
         output_tile=c3,
@@ -1400,6 +1513,7 @@ def run_grouped(
         paired_down=paired_down,
         raw_w8=plan.raw_w8,
         raw_w4=plan.raw_w4,
+        raw_mx_bk256=plan.raw_mx_bk256,
         packed_width=packed_width,
     )
     moe_sum(c3, call.out)
@@ -1537,3 +1651,195 @@ def run_fp8_reg_gemv(call: MarlinCall) -> None:
         )
     else:
         moe_sum(c3, call.out)
+
+
+def _is_aligned_mxfp4_simt(call: MarlinCall) -> bool:
+    _, hidden, intermediate, experts, _ = call.shape
+    return (
+        call.quant_type_id == QUANT_TYPE_FP4_E2M1
+        and call.group_size == 32
+        and call.hidden_states.dtype == torch.bfloat16
+        and hidden >= 256
+        and hidden % 256 == 0
+        and intermediate >= 256
+        and intermediate % 256 == 0
+        and call.hidden_states.stride(1) == 1
+        and call.hidden_states.stride(0) % 2 == 0
+        and call.hidden_states.data_ptr() % 4 == 0
+        and call.w1.stride(2) == 1
+        and call.w1.stride(1) % 4 == 0
+        and call.w1.stride(0) % 4 == 0
+        and call.w1.data_ptr() % 4 == 0
+        and call.w2.stride(2) == 1
+        and call.w2.stride(1) % 4 == 0
+        and call.w2.stride(0) % 4 == 0
+        and call.w2.data_ptr() % 4 == 0
+        and call.w1_scale.shape == (experts, 2 * intermediate, hidden // 32)
+        and call.w2_scale.shape == (experts, hidden, intermediate // 32)
+        and call.out.is_contiguous()
+    )
+
+
+def can_use_mxfp4_reg_gemv(call: MarlinCall) -> bool:
+    tokens, _, intermediate, experts, top_k = call.shape
+    routes = tokens * top_k
+    return _is_aligned_mxfp4_simt(call) and (
+        tokens == 1 or (routes * 2 <= experts and intermediate <= 512)
+    )
+
+
+def can_use_mxfp4_simt_bm2(call: MarlinCall) -> bool:
+    tokens, _, _, experts, top_k = call.shape
+    routes = tokens * top_k
+    return (
+        _is_aligned_mxfp4_simt(call)
+        and tokens > 1
+        and routes < 2 * experts
+        and routes <= 4096
+        and experts <= 1024
+    )
+
+
+def run_mxfp4_reg_gemv(call: MarlinCall) -> None:
+    tokens, hidden, intermediate, _, top_k = call.shape
+    routes = tokens * top_k
+    device = call.out.device
+    s1 = call.w1_scale.view(torch.uint8)
+    s2 = call.w2_scale.view(torch.uint8)
+    w1_u8 = call.w1.view(torch.uint8)
+    w2_u8 = call.w2.view(torch.uint8)
+    ids_flat = call.topk_ids.reshape(-1).contiguous()
+    w_flat = call.topk_weights.reshape(-1).contiguous()
+    c2 = torch.empty((routes, intermediate), device=device, dtype=call.out.dtype)
+    r1 = 2 if (tokens == 1 and intermediate <= 2048) else 4
+    g1 = 16 if hidden % 512 == 0 else 8
+    mxfp4_gemv_gate_up_silu_kernel[(intermediate // r1, routes)](
+        call.hidden_states,
+        w1_u8,
+        c2,
+        s1,
+        w_flat,
+        ids_flat,
+        intermediate,
+        hidden,
+        call.hidden_states.stride(0),
+        w1_u8.stride(0),
+        w1_u8.stride(1),
+        s1.stride(0),
+        s1.stride(2),
+        s1.stride(1),
+        top_k,
+        call.apply_router_weight_on_input,
+        r1,
+        g1,
+        num_warps=1,
+        num_stages=1,
+    )
+    c3 = torch.empty((tokens, top_k, hidden), device=device, dtype=call.out.dtype)
+    r2 = 2 if (tokens == 1 and intermediate <= 2048) else 4
+    g2 = 16 if (intermediate >= 512 and intermediate % 512 == 0) else 8
+    mxfp4_gemv_reg_kernel[(hidden // r2, routes)](
+        c2,
+        w2_u8,
+        c3.view(routes, hidden),
+        s2,
+        w_flat,
+        ids_flat,
+        intermediate,
+        c2.stride(0),
+        w2_u8.stride(0),
+        w2_u8.stride(1),
+        s2.stride(0),
+        s2.stride(2),
+        s2.stride(1),
+        hidden,
+        1,
+        not call.apply_router_weight_on_input,
+        r2,
+        g2,
+        num_warps=1,
+        num_stages=1,
+    )
+    if tokens == 1:
+        reduce_m1_output_kernel[(triton.cdiv(hidden, 128),)](
+            c3.view(top_k, hidden),
+            call.out.view(hidden),
+            hidden,
+            top_k,
+            128,
+            num_warps=4,
+        )
+    else:
+        moe_sum(c3, call.out)
+
+
+def run_mxfp4_simt_bm2(call: MarlinCall) -> None:
+    tokens, hidden, intermediate, experts, top_k = call.shape
+    routes = tokens * top_k
+    device = call.out.device
+    s1 = call.w1_scale.view(torch.uint8)
+    s2 = call.w2_scale.view(torch.uint8)
+    w1_u8 = call.w1.view(torch.uint8)
+    w2_u8 = call.w2.view(torch.uint8)
+    w_flat = call.topk_weights.reshape(-1).contiguous()
+    sorted_ids, block_experts, padded = align_grouped_tokens(
+        call.topk_ids, 2, experts, is_one_cta=True
+    )
+    em = sorted_ids.numel()
+    rows = 4
+    c1 = torch.empty((routes, 2 * intermediate), device=device, dtype=call.out.dtype)
+    mxfp4_simt_bm2_kernel[(triton.cdiv(em, 2) * (2 * intermediate // rows),)](
+        call.hidden_states,
+        w1_u8,
+        c1,
+        s1,
+        w_flat if call.apply_router_weight_on_input else None,
+        sorted_ids,
+        block_experts,
+        padded,
+        2 * intermediate,
+        hidden,
+        routes,
+        call.hidden_states.stride(0),
+        w1_u8.stride(0),
+        w1_u8.stride(1),
+        s1.stride(0),
+        s1.stride(2),
+        s1.stride(1),
+        c1.stride(0),
+        top_k,
+        call.apply_router_weight_on_input,
+        rows,
+        num_warps=1,
+        num_stages=1,
+    )
+    c2 = torch.empty((routes, intermediate), device=device, dtype=call.out.dtype)
+    silu_and_mul_out(c1[:, :intermediate], c1[:, intermediate:], c2)
+    del c1
+    c3 = torch.empty((tokens, top_k, hidden), device=device, dtype=call.out.dtype)
+    mxfp4_simt_bm2_kernel[(triton.cdiv(em, 2) * (hidden // rows),)](
+        c2,
+        w2_u8,
+        c3.view(routes, hidden),
+        s2,
+        None if call.apply_router_weight_on_input else w_flat,
+        sorted_ids,
+        block_experts,
+        padded,
+        hidden,
+        intermediate,
+        routes,
+        c2.stride(0),
+        w2_u8.stride(0),
+        w2_u8.stride(1),
+        s2.stride(0),
+        s2.stride(2),
+        s2.stride(1),
+        hidden,
+        1,
+        not call.apply_router_weight_on_input,
+        rows,
+        num_warps=1,
+        num_stages=1,
+    )
+    moe_sum(c3, call.out)

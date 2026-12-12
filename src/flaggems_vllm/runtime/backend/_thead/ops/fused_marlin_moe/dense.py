@@ -35,8 +35,8 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.primitives import
     _TL_QUANT_TYPE_UINT4B8,
     decode_fp8_scaled_bf16_normalized,
     decode_fp8_word,
-    decode_mx_register,
     e8m0_to_bf16_bits,
+    multiply_bf16_pairs,
 )
 from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.sparse import (
     _PPU_DENSE_MIN_TOKENS,
@@ -107,29 +107,28 @@ def decode_bank(
                 (ns[:, None] < num_columns) & (gs[None, :] * 32 < reduction_size),
                 other=127,
             ).to(tl.uint32)
-            bits = e8m0_to_bf16_bits(byte)
-            scale = bits.to(tl.uint16).to(tl.bfloat16, bitcast=True)
-            scale = tl.reshape(
-                tl.broadcast_to(scale[:, :, None], (BN, BK // 32, 16)), (BN, BK // 2)
-            )
-            if reduction_size >= num_columns:
-                # Embed each E2M1 nibble in BF16 before correcting the exponent.
-                low_bits = ((q & 15).to(tl.uint16) * 0x1040) & 0x81C0
-                high_bits = ((q >> 4).to(tl.uint16) * 0x1040) & 0x81C0
-                lo = (
-                    low_bits.to(tl.bfloat16, bitcast=True).to(tl.float32) * (2.0**126)
-                ).to(tl.bfloat16)
-                hi = (
-                    high_bits.to(tl.bfloat16, bitcast=True).to(tl.float32) * (2.0**126)
-                ).to(tl.bfloat16)
-                lo = (lo * scale).to(tl.bfloat16)
-                hi = (hi * scale).to(tl.bfloat16)
+            # Embed both nibbles as BF16 * 2^-126 and fold 2^126 into the scale when safe.
+            lo_u16 = ((q & 15).to(tl.uint16) * 0x1040) & 0x81C0
+            hi_u16 = ((q >> 4).to(tl.uint16) * 0x1040) & 0x81C0
+            pair_raw = lo_u16.to(tl.uint32) | (hi_u16.to(tl.uint32) << 16)
+            if tl.max(byte) <= 128:
+                s_fold = (byte + 126) << 7
+                s_b = tl.reshape(
+                    tl.broadcast_to(s_fold[:, :, None], (BN, BK // 32, 16)),
+                    (BN, BK // 2),
+                )
+                pair = multiply_bf16_pairs(pair_raw, s_b | (s_b << 16))
             else:
-                bits = scale.to(tl.uint16, bitcast=True).to(tl.uint32)
-                pair_scale = bits | (bits << 16)
-                pair, _ = decode_mx_register(q.to(tl.uint32), pair_scale, pair_scale)
-                lo = pair.to(tl.uint16).to(tl.bfloat16, bitcast=True)
-                hi = (pair >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+                s_bits = e8m0_to_bf16_bits(byte)
+                s_b = tl.reshape(
+                    tl.broadcast_to(s_bits[:, :, None], (BN, BK // 32, 16)),
+                    (BN, BK // 2),
+                )
+                pair = multiply_bf16_pairs(
+                    multiply_bf16_pairs(pair_raw, 0x7E807E80), s_b | (s_b << 16)
+                )
+            lo = pair.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+            hi = (pair >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
         value = tl.reshape(tl.join(lo, hi), (BN, BK))
     else:
         q = tl.load(
@@ -352,6 +351,8 @@ _PPU_DENSE_MAX_DECODE_BYTES = 1 << 30
 
 _PPU_DENSE_MAX_BANK_BYTES = 256 << 20
 
+_PPU_MXFP4_DENSE_MIN_TOKENS = 8192
+
 
 def dense_routing_sizes(
     routes: int, experts: int, block_m: int
@@ -412,7 +413,11 @@ def decode_dense_bank(
         if quant_type_id in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1)
         else packed_k
     )
-    columns = 128 if quant_type_id == QUANT_TYPE_FP8_E4M3 and width >= 128 else 64
+    columns = (
+        128
+        if quant_type_id in (QUANT_TYPE_FP8_E4M3, QUANT_TYPE_FP4_E2M1) and width >= 128
+        else 64
+    )
     decode_bank[(triton.cdiv(width, columns), triton.cdiv(reduction, 128), experts)](
         weight.view(torch.uint8),
         scales,
@@ -524,6 +529,7 @@ def run_dense_wna16(
     e, n2, _ = w1.shape
     n, topk = n2 // 2, topk_ids.shape[1]
     is_w4 = quant_type_id in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1)
+    is_int4 = quant_type_id == QUANT_TYPE_UINT4B8
     routes = m * topk
     gateup = cache[: routes * n2].view(m, topk, n2)
     intermediate = activations[: routes * n].view(routes, n)
@@ -546,7 +552,7 @@ def run_dense_wna16(
         config = configs[index]
         tile = gate_tile if first else down_tile
         expert_chunk = gate_experts if first else down_experts
-        chunk_experts = not is_w4 and expert_chunk < e
+        chunk_experts = not is_int4 and expert_chunk < e
         num_expert_chunks = triton.cdiv(e, expert_chunk)
         for col in range(0, output_size, tile):
             stop = min(col + tile, output_size)
@@ -586,7 +592,7 @@ def run_dense_wna16(
                     else not apply_router_weight_on_input
                 )
                 projection_topk = topk if first else 1
-                if is_w4:
+                if is_int4:
                     invoke_fused_moe_triton_kernel(
                         *operands,
                         None,
@@ -620,11 +626,13 @@ def run_dense_wna16(
 
 def eligible_for_dense(call: MarlinCall) -> bool:
     routes = call.shape.tokens * call.shape.top_k
+    is_mxfp4 = call.quant_type_id == QUANT_TYPE_FP4_E2M1
+    min_tokens = _PPU_MXFP4_DENSE_MIN_TOKENS if is_mxfp4 else _PPU_DENSE_MIN_TOKENS
     decode_bytes = max(call.w1.numel(), call.w2.numel()) * (
         4 if call.quant_type_id in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1) else 2
     )
     return (
-        call.shape.tokens >= _PPU_DENSE_MIN_TOKENS
+        call.shape.tokens >= min_tokens
         and routes > 32 * call.shape.experts
         and call.hidden_states.dtype == torch.bfloat16
         and (
@@ -632,7 +640,7 @@ def eligible_for_dense(call: MarlinCall) -> bool:
                 call.group_size == 128
                 and call.w1_scale.dtype == call.w2_scale.dtype == torch.bfloat16
             )
-            or call.quant_type_id == QUANT_TYPE_FP4_E2M1
+            or is_mxfp4
         )
         and decode_bytes <= _PPU_DENSE_MAX_DECODE_BYTES
     )
@@ -649,10 +657,10 @@ def run_dense_batches(
     gate_tile = min(2 * call.shape.intermediate, gate_limit)
     down_tile = min(call.shape.hidden, down_limit)
     tokens, k, n, experts, top_k = call.shape
-    is_w4 = call.quant_type_id in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1)
+    is_int4 = call.quant_type_id == QUANT_TYPE_UINT4B8
     # Leave room for allocation and capture overhead even when a chunk fills the budget.
     headroom = min(DENSE_WORKSPACE_HEADROOM_BYTES, workspace_limit // 4)
-    if is_w4:
+    if is_int4:
         gate_experts = down_experts = experts
     else:
         bank_limit = min(
