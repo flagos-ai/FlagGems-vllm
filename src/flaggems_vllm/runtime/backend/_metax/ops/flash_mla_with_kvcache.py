@@ -206,6 +206,7 @@ def sparse_decode_model1(
     if has_extra and batch >= 8 and extra_topk >= 2048:
         parts = 104
         prefix_tiles = torch.empty((batch + 1,), dtype=torch.int32, device=q.device)
+        block_b = min(512, max(64, triton.next_power_of_2(batch)))
         m1_prefix_kernel[(1,)](
             topk_length,
             extra_lengths,
@@ -215,6 +216,7 @@ def sparse_decode_model1(
             extra_topk,
             HAS_EXTRA=True,
             BLOCK_N=BLOCK_N,
+            BLOCK_B=block_b,
             num_warps=1,
         )
         partial = torch.empty(
@@ -256,13 +258,14 @@ def sparse_decode_model1(
             QK_MMA=layouts["qk_mma"],
             PV_MMA=layouts["pv_mma"],
             K_SH=layouts["r_sh"],
-            P_SH=layouts["r_sh"],
+            P_SH=layouts["p_col"],
+            M_RED=layouts["m_red"],
             QT_COPY_128=layouts["qt_copy_128"],
-            QT_COPY_64=layouts["qt_copy_64"],
             USE_ASM_DQ=USE_ASM_DQ,
             num_warps=8,
-            num_stages=1,
-            scenario="reduceSmemUsage",
+            num_stages=2,
+            pipeline="basic",
+            scenario="mla",
         )
         group = 1 if batch <= 16 else (2 if batch <= 40 else 4)
         combine_m1_uni_kernel[(batch * (64 // group),)](
@@ -326,24 +329,25 @@ def sparse_decode_model1(
         page_size,
         extra_page_size,
         topk,
-        extra_topk,
+        extra_topk if has_extra else 0,
         sm_scale * LOG2E,
         min(kv.shape[0] * page_size, 0x7FFFFFFF),
         min(extra_cache.shape[0] * extra_page_size, 0x7FFFFFFF),
         SP=sp,
         DIRECT_OUT=direct_out,
-        HAS_EXTRA=has_extra,
+        HAS_EXTRA=True,
         HAS_SINK=attn_sink is not None,
         BLOCK_N=BLOCK_N,
         QK_MMA=layouts["qk_mma"],
         PV_MMA=layouts["pv_mma"],
         K_SH=layouts["r_sh"],
-        P_SH=layouts["r_sh"],
+        P_SH=layouts["p_col"],
+        M_RED=layouts["m_red"],
         QT_COPY_128=layouts["qt_copy_128"],
-        QT_COPY_64=layouts["qt_copy_64"],
         USE_ASM_DQ=USE_ASM_DQ,
         num_warps=8,
         num_stages=1,
+        scenario="mla",
     )
     if not direct_out:
         _launch_combine_sp(
@@ -397,6 +401,13 @@ def sparse_decode_v32(
         partial_lse = torch.empty(
             (batch + parts, 64), dtype=torch.float32, device=q.device
         )
+        has_mid = batch > parts and batch <= 2 * parts
+        multi_req = batch > 2 * parts
+        uni_kw = (
+            {"num_stages": 2, "pipeline": "basic", "scenario": "mla"}
+            if (has_mid or multi_req)
+            else {"num_stages": 1, "scenario": "mla"}
+        )
         v32_uni_tle_kernel[(parts,)](
             q,
             kv_u8,
@@ -415,17 +426,18 @@ def sparse_decode_v32(
             QK_MMA=layouts["qk_mma"],
             PV_MMA=layouts["pv_mma"],
             K_SH=layouts["r_sh"],
-            P_SH=layouts["r_sh"],
+            P_SH=layouts["p_col"],
+            M_RED=layouts["m_red"],
             QT_COPY_128=layouts["qt_copy_128"],
             QT_COPY_64=layouts["qt_copy_64"],
             USE_ASM_DQ=USE_ASM_DQ,
             MULTI_REQ=(batch > 2 * parts),
-            HAS_MID=(batch > parts and batch <= 2 * parts),
+            HAS_MID=has_mid,
             num_warps=8,
-            num_stages=1,
-            scenario="reduceSmemUsage",
+            **uni_kw,
         )
-        combine_uni_kernel[(batch * 32,)](
+        group = 4 if batch >= 96 else 2
+        combine_uni_kernel[(batch * (64 // group),)](
             partial,
             partial_lse,
             sink,
@@ -439,7 +451,7 @@ def sparse_decode_v32(
             HAS_SINK=attn_sink is not None,
             TILES=tiles,
             PARTS=parts,
-            GROUP=2,
+            GROUP=group,
             num_warps=1,
         )
         return
@@ -479,12 +491,14 @@ def sparse_decode_v32(
             QK_MMA=layouts["qk_mma"],
             PV_MMA=layouts["pv_mma"],
             K_SH=layouts["r_sh"],
-            P_SH=layouts["r_sh"],
+            P_SH=layouts["p_col"],
+            M_RED=layouts["m_red"],
             QT_COPY_128=layouts["qt_copy_128"],
             QT_COPY_64=layouts["qt_copy_64"],
             USE_ASM_DQ=USE_ASM_DQ,
             num_warps=8,
             num_stages=1,
+            scenario="mla",
         )
     else:
         v32_split_tle_kernel[(batch, sp)](
@@ -519,12 +533,14 @@ def sparse_decode_v32(
             QK_MMA=layouts["qk_mma"],
             PV_MMA=layouts["pv_mma"],
             K_SH=layouts["r_sh"],
-            P_SH=layouts["r_sh"],
+            P_SH=layouts["p_col"],
+            M_RED=layouts["m_red"],
             QT_COPY_128=layouts["qt_copy_128"],
             QT_COPY_64=layouts["qt_copy_64"],
             USE_ASM_DQ=USE_ASM_DQ,
             num_warps=8,
             num_stages=1,
+            scenario="mla",
         )
     if not direct_out:
         _launch_combine_sp(

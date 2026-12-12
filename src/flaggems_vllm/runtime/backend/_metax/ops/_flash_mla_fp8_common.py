@@ -113,15 +113,37 @@ def get_metax_fp8_tle_layouts() -> dict:
     r_sh = tle.gpu.swizzled_shared_layout(
         8, 1, 8, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
     )
+    p_col = tle.gpu.swizzled_shared_layout(
+        4, 2, 4, [0, 1], [1, 1], [1, 1], [1, 1], [0, 1]
+    )
     qk_mma = tle.gpu.metax.MmaEncoding((2, 0), (2, 4), (1, 1, 8))
-    pv_mma = tle.gpu.metax.MmaEncoding((2, 0), (4, 2), (1, 1, 4))
+    pv_mma = tle.gpu.metax.MmaEncoding((2, 0), (8, 1), (1, 1, 4))
+    m_red = tle.gpu.distributed_linear_layout(
+        [[1, 0]],
+        [[0, 1], [0, 2], [0, 4], [0, 8], [0, 0], [0, 0]],
+        [[0, 16], [0, 32], [0, 0]],
+        [],
+        [2, 64],
+    )
     return {
         "r_sh": r_sh,
+        "p_col": p_col,
         "qk_mma": qk_mma,
         "pv_mma": pv_mma,
+        "m_red": m_red,
         "qt_copy_128": _make_qt_copy_layout(128, 2, 4),
         "qt_copy_64": _make_qt_copy_layout(64, 2, 4),
     }
+
+
+@triton.jit
+def _f32_to_bf16_fast(x):
+    """Convert finite FP32 values to BF16 without 1/8-rate cvt.f32tobf16 on C550."""
+    return (
+        ((x.to(tl.uint32, bitcast=True) + 0x7FFF) >> 16)
+        .to(tl.uint16)
+        .to(tl.bfloat16, bitcast=True)
+    )
 
 
 @triton.jit
@@ -212,12 +234,70 @@ def _dq5_u32(val_u32, scale, USE_ASM_DQ: tl.constexpr = True):
 
 
 @triton.jit
-def _dq_pow2_u32(val_u32, exp_u32, USE_ASM_DQ: tl.constexpr = True):
-    """Dequantize 4 packed E4M3FN bytes (uint32) using UE8M0 power-of-2 exponent."""
+def _ue8m0_scales(exp_u32):
+    """Decode UE8M0 exponents into (pre_scale, exp_scale) FP32 factors."""
     is_zero = exp_u32 == 0
     pre_scale = tl.where(is_zero, 6.646139978924579e35, 1.3292279957849159e36)
     exp_bits = tl.where(is_zero, 0x00800000, tl.where(exp_u32 >= 255, 0, exp_u32 << 23))
-    exp_scale = exp_bits.to(tl.float32, bitcast=True)
+    return pre_scale, exp_bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _pack_bf16_u32x2(val_u32, u0, u1, u2, u3, USE_ASM_DQ: tl.constexpr):
+    """Pack 4 FP32 magnitudes and 4 FP8 sign bits into two packed-BF16 uint32 tensors."""
+    if USE_ASM_DQ:
+        sel_mag = tl.full(val_u32.shape, 0x07060302, tl.uint32)
+        sel_s01 = tl.full(val_u32.shape, 0x01000000, tl.uint32)
+        sel_s23 = tl.full(val_u32.shape, 0x03020200, tl.uint32)
+        m01 = tl.inline_asm_elementwise(
+            "perm_b32 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            [u1, u0, sel_mag],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        m23 = tl.inline_asm_elementwise(
+            "perm_b32 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            [u3, u2, sel_mag],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        s01 = (
+            tl.inline_asm_elementwise(
+                "perm_b32 $0, $1, $2, $3;",
+                "=r,r,r,r",
+                [val_u32, val_u32, sel_s01],
+                dtype=tl.uint32,
+                is_pure=True,
+                pack=1,
+            )
+            & 0x80008000
+        )
+        s23 = (
+            tl.inline_asm_elementwise(
+                "perm_b32 $0, $1, $2, $3;",
+                "=r,r,r,r",
+                [val_u32, val_u32, sel_s23],
+                dtype=tl.uint32,
+                is_pure=True,
+                pack=1,
+            )
+            & 0x80008000
+        )
+        return m01 ^ s01, m23 ^ s23
+    r0 = (u0 >> 16) ^ ((val_u32 & 0x80) << 8)
+    r1 = (u1 >> 16) ^ (val_u32 & 0x8000)
+    r2 = (u2 >> 16) ^ ((val_u32 & 0x800000) >> 8)
+    r3 = (u3 >> 16) ^ ((val_u32 & 0x80000000) >> 16)
+    return r0 | (r1 << 16), r2 | (r3 << 16)
+
+
+@triton.jit
+def _dq_2scale_u32x2(val_u32, pre_scale, exp_scale, USE_ASM_DQ: tl.constexpr = True):
+    """Dequantize 4 packed E4M3FN bytes (uint32) into packed BF16 pairs (uint32)."""
     u0 = (
         (((val_u32 & 0x7F) << 20).to(tl.float32, bitcast=True) * pre_scale) * exp_scale
     ).to(tl.uint32, bitcast=True)
@@ -233,7 +313,26 @@ def _dq_pow2_u32(val_u32, exp_u32, USE_ASM_DQ: tl.constexpr = True):
         (((val_u32 & 0x7F000000) >> 4).to(tl.float32, bitcast=True) * pre_scale)
         * exp_scale
     ).to(tl.uint32, bitcast=True)
-    return _pack_bf16_u32(val_u32, u0, u1, u2, u3, USE_ASM_DQ)
+    bf01, bf23 = _pack_bf16_u32x2(val_u32, u0, u1, u2, u3, USE_ASM_DQ)
+    return tl.join(bf01, bf23).reshape(val_u32.shape[0], val_u32.shape[1] * 2)
+
+
+@triton.jit
+def _dq_2scale_u32(val_u32, pre_scale, exp_scale, USE_ASM_DQ: tl.constexpr = True):
+    """Dequantize 4 packed E4M3FN bytes (uint32) using precomputed FP32 scales."""
+    u32_2 = _dq_2scale_u32x2(val_u32, pre_scale, exp_scale, USE_ASM_DQ)
+    return (
+        tl.join(u32_2.to(tl.uint16), (u32_2 >> 16).to(tl.uint16))
+        .reshape(val_u32.shape[0], val_u32.shape[1] * 4)
+        .to(tl.bfloat16, bitcast=True)
+    )
+
+
+@triton.jit
+def _dq_pow2_u32(val_u32, exp_u32, USE_ASM_DQ: tl.constexpr = True):
+    """Dequantize 4 packed E4M3FN bytes (uint32) using UE8M0 power-of-2 exponent."""
+    pre_scale, exp_scale = _ue8m0_scales(exp_u32)
+    return _dq_2scale_u32(val_u32, pre_scale, exp_scale, USE_ASM_DQ)
 
 
 @libentry()
@@ -295,7 +394,7 @@ def combine_m1_uni_kernel(
         + b.to(tl.int64) * out_stride_b
         + h_offs[:, None] * out_stride_h
         + d_offs[None, :],
-        (acc * factor[:, None]).to(tl.bfloat16),
+        _f32_to_bf16_fast(acc * factor[:, None]),
     )
     tl.store(Lse + b.to(tl.int64) * lse_stride_b + h_offs * lse_stride_h, natural)
 
@@ -348,7 +447,7 @@ def combine_sp_many_kernel(
         factor *= sink_factor(Sink, h, natural)
     tl.store(
         Out + b.to(tl.int64) * out_stride_b + h * out_stride_h + d_offs,
-        (acc * factor).to(tl.bfloat16),
+        _f32_to_bf16_fast(acc * factor),
     )
     if chunk == 0:
         tl.store(Lse + b.to(tl.int64) * lse_stride_b + h * lse_stride_h, natural)
@@ -413,7 +512,7 @@ def combine_sp_kernel(
         + b.to(tl.int64) * out_stride_b
         + h_offs[:, None] * out_stride_h
         + d_offs[None, :],
-        (acc * factor[:, None]).to(tl.bfloat16),
+        _f32_to_bf16_fast(acc * factor[:, None]),
     )
     tl.store(Lse + b.to(tl.int64) * lse_stride_b + h_offs * lse_stride_h, natural)
 
@@ -472,6 +571,6 @@ def combine_uni_kernel(
         + b.to(tl.int64) * out_stride_b
         + h_offs[:, None] * out_stride_h
         + d_offs[None, :],
-        (acc * factor[:, None]).to(tl.bfloat16),
+        _f32_to_bf16_fast(acc * factor[:, None]),
     )
     tl.store(Lse + b.to(tl.int64) * lse_stride_b + h_offs * lse_stride_h, natural)
