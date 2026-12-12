@@ -176,8 +176,9 @@ _VLLM_QUANT_TYPE_FP8_E4M3 = 2814749767172868
 def supports_marlin_tle(device: torch.device) -> bool:
     if tle_api is None or tle_async is None:
         return False
-    is_tle_supported = getattr(tle_api, "is_tle_supported", None)
-    if is_tle_supported is None:
+    try:
+        is_tle_supported = tle_api.is_tle_supported
+    except AttributeError:
         return False
     with torch.cuda.device(device):
         try:

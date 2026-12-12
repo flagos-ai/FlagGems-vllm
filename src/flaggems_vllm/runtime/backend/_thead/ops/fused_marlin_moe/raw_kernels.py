@@ -60,6 +60,34 @@ except ImportError:
 
 
 @triton.jit
+def thread_tile_coords(col_tile, THREADS: tl.constexpr, COL_BLOCK: tl.constexpr):
+    thread = tl.arange(0, THREADS)
+    lane = thread % 32
+    warp = thread // 32
+    lane_group = lane // 4
+    lane_in_group = lane % 4
+    inner_n = warp * 16 + lane_group
+    n0 = col_tile * COL_BLOCK + inner_n
+    return lane, warp, lane_group, lane_in_group, inner_n, n0
+
+
+@triton.jit
+def smem_base_ptr(buffer):
+    return tle_async.gpu.local_ptr(buffer, (0,)).to(tl.int64).to(tl.int32)
+
+
+@triton.jit
+def load_can_fold(scale_flags, expert):
+    return tl.load(scale_flags + expert) != 0 if scale_flags is not None else False
+
+
+@triton.jit
+def load_w8_scale_pair(scales, expert, SE, SG, SN, n0, k_tile):
+    base = scales + expert * SE + k_tile * SG + n0 * SN
+    return tl.load(base), tl.load(base + 8 * SN)
+
+
+@triton.jit
 def square_accumulate(
     qmem,
     amem,
@@ -122,8 +150,9 @@ def square_accumulate(
         for inner_k in tl.static_range(tiles_per_scale_load):
             k_tile = chunk * tiles_per_scale_load + inner_k
             if not SCALE_PAIR:
-                scale0 = tl.load(scales + expert * SE + k_tile * SG + n0 * SN)
-                scale1 = tl.load(scales + expert * SE + k_tile * SG + (n0 + 8) * SN)
+                scale0, scale1 = load_w8_scale_pair(
+                    scales, expert, SE, SG, SN, n0, k_tile
+                )
             if k_tile + 1 < reduction_size // 128:
                 copy_token = prefetch_quantized_tile(
                     w8_slot_address(qmem, (k_tile + 1) % 2),
@@ -218,12 +247,7 @@ def marlin_moe_gemm_grouped_square_kernel(
         short_tile = (expert_word & SHORT_TILE_FLAG) != 0
     else:
         expert = expert_word.to(offset_type)
-    thread = tl.arange(0, 256)
-    lane = thread % 32
-    warp = thread // 32
-    lane_group = lane // 4
-    lane_in_group = lane % 4
-    n0 = col_tile * 128 + warp * 16 + lane_group
+    _, warp, _, lane_in_group, inner_n, n0 = thread_tile_coords(col_tile, 256, 128)
     qmem = tle_async.gpu.alloc(
         [2, W8_TILE_BYTES],
         tl.uint8,
@@ -241,7 +265,6 @@ def marlin_moe_gemm_grouped_square_kernel(
     weight_smem = w8_slot_address(qmem, 0)
     activation_smem = w8_slot_address(amem, 0)
     weight_base = weight_bytes + expert * QE + col_tile * 128 * QN
-    inner_n = warp * 16 + lane_group
     if not PACK_WIDTH:
         short_tile = tl.load(route_ids + row_tile * 16 + 8) >= VALID
     if short_tile:
@@ -282,45 +305,17 @@ def marlin_moe_gemm_grouped_square_kernel(
             QN,
         )
         tile_coordinates = (row_tile * 2, expert, n0, inner_n, SE, SG, SN)
-        if FP8:
-            can_fold = (
-                tl.load(scale_flags + expert) != 0 if scale_flags is not None else False
-            )
-            if can_fold:
-                c0, c1, c2, c3 = w8_narrow_accumulate(
-                    *tile_inputs,
-                    reduction_size,
-                    *tile_coordinates,
-                    True,
-                    True,
-                    IS_SPLIT_Q=True,
-                    initial_dep=copy_token,
-                    PAIRED_ROWS=PAIRED_DOWN,
-                    SCALE_PAIR=SCALE_PAIR,
-                )
-            else:
-                c0, c1, c2, c3 = w8_narrow_accumulate(
-                    *tile_inputs,
-                    reduction_size,
-                    *tile_coordinates,
-                    True,
-                    False,
-                    IS_SPLIT_Q=True,
-                    initial_dep=copy_token,
-                    PAIRED_ROWS=PAIRED_DOWN,
-                    SCALE_PAIR=SCALE_PAIR,
-                )
-        else:
-            c0, c1, c2, c3 = w8_narrow_accumulate(
-                *tile_inputs,
-                reduction_size,
-                *tile_coordinates,
-                False,
-                False,
-                IS_SPLIT_Q=True,
-                initial_dep=copy_token,
-                PAIRED_ROWS=PAIRED_DOWN,
-            )
+        c0, c1, c2, c3 = dispatch_w8_narrow_accumulate(
+            tile_inputs,
+            tile_coordinates,
+            scale_flags,
+            reduction_size,
+            FP8,
+            IS_SPLIT_Q=True,
+            initial_dep=copy_token,
+            PAIRED_ROWS=PAIRED_DOWN,
+            SCALE_PAIR=SCALE_PAIR,
+        )
         if PREFETCH_ROUTES:
             token0 = early0.to(offset_type)
             token1 = early1.to(offset_type)
@@ -380,10 +375,7 @@ def marlin_moe_gemm_grouped_square_kernel(
     tile_inputs = (qmem, amem, weight_base, activations, scales, QN)
     tile_coordinates = (row_tile, expert, n0, warp, SE, SG, SN)
     if FP8:
-        can_fold = (
-            tl.load(scale_flags + expert) != 0 if scale_flags is not None else False
-        )
-        if can_fold:
+        if load_can_fold(scale_flags, expert):
             c = square_accumulate(
                 *tile_inputs,
                 reduction_size,
@@ -485,12 +477,7 @@ def raw_w4_square_kernel(
         return
     offset_type: tl.constexpr = tl.int32 if USE32 else tl.int64
     expert = tl.load(block_experts + row_tile).to(offset_type)
-    thread = tl.arange(0, 128)
-    lane = thread % 32
-    warp = thread // 32
-    lane_group = lane // 4
-    lane_in_group = lane % 4
-    n0 = col_tile * 64 + warp * 16 + lane_group
+    lane, warp, _, lane_in_group, _, n0 = thread_tile_coords(col_tile, 128, 64)
     qm = tle_async.gpu.alloc(
         [2 * 64 * 64],
         tl.uint8,
@@ -505,8 +492,8 @@ def raw_w4_square_kernel(
         scope=tle_async.gpu.smem,
         nv_mma_shared_layout=False,
     )
-    weight_smem = tle_async.gpu.local_ptr(qm, (0,)).to(tl.int64).to(tl.int32)
-    activation_smem = tle_async.gpu.local_ptr(am, (0,)).to(tl.int64).to(tl.int32)
+    weight_smem = smem_base_ptr(qm)
+    activation_smem = smem_base_ptr(am)
     weight_base = weight_bytes + expert * QE + col_tile * 64 * QN
     copy_token = tl.full((128,), 0, tl.int32)
     copy_token = prefetch_w4_square(
@@ -535,8 +522,7 @@ def raw_w4_square_kernel(
             src0 = mx_scale_source(scale_ptr, PACKED_SCALE)
             src1 = mx_scale_source(scale_ptr + 8 * SN, PACKED_SCALE)
         if not MX and ROWS == 16:
-            scale0 = tl.load(scales + expert * SE + k_tile * SG + n0 * SN)
-            scale1 = tl.load(scales + expert * SE + k_tile * SG + (n0 + 8) * SN)
+            scale0, scale1 = load_w8_scale_pair(scales, expert, SE, SG, SN, n0, k_tile)
         if k_tile + 1 < reduction_size // 128:
             copy_token = prefetch_w4_square(
                 weight_smem + ((k_tile + 1) % 2) * 4096,
@@ -557,8 +543,9 @@ def raw_w4_square_kernel(
         ahere = activation_smem + (k_tile % 2) * (ROWS * 256)
         if not MX:
             if ROWS == 8:
-                scale0 = tl.load(scales + expert * SE + k_tile * SG + n0 * SN)
-                scale1 = tl.load(scales + expert * SE + k_tile * SG + (n0 + 8) * SN)
+                scale0, scale1 = load_w8_scale_pair(
+                    scales, expert, SE, SG, SN, n0, k_tile
+                )
             s0 = scale0.to(tl.uint16, bitcast=True).to(tl.uint32)
             s1 = scale1.to(tl.uint16, bitcast=True).to(tl.uint32)
             s0 = s0 | (s0 << 16)
@@ -708,8 +695,9 @@ def w8_narrow_accumulate(
         for inner_k in tl.static_range(tiles_per_scale_load):
             k_tile = chunk * tiles_per_scale_load + inner_k
             if not SCALE_PAIR:
-                scale0 = tl.load(scales + expert * SE + k_tile * SG + n0 * SN)
-                scale1 = tl.load(scales + expert * SE + k_tile * SG + (n0 + 8) * SN)
+                scale0, scale1 = load_w8_scale_pair(
+                    scales, expert, SE, SG, SN, n0, k_tile
+                )
             if k_tile + 1 < reduction_size // 128:
                 copy_token = prefetch_quantized_tile(
                     shared + (k_tile + 1) % 2 * W8_TILE_BYTES,
@@ -781,6 +769,57 @@ def w8_narrow_accumulate(
 
 
 @triton.jit
+def dispatch_w8_narrow_accumulate(
+    tile_inputs,
+    tile_coordinates,
+    scale_flags,
+    reduction_size: tl.constexpr,
+    FP8: tl.constexpr,
+    IS_SPLIT_Q: tl.constexpr = False,
+    initial_dep=None,
+    PAIRED_ROWS: tl.constexpr = False,
+    SCALE_PAIR: tl.constexpr = False,
+):
+    expert = tile_coordinates[1]
+    if FP8:
+        if load_can_fold(scale_flags, expert):
+            return w8_narrow_accumulate(
+                *tile_inputs,
+                reduction_size,
+                *tile_coordinates,
+                True,
+                True,
+                IS_SPLIT_Q=IS_SPLIT_Q,
+                initial_dep=initial_dep,
+                PAIRED_ROWS=PAIRED_ROWS,
+                SCALE_PAIR=SCALE_PAIR,
+            )
+        else:
+            return w8_narrow_accumulate(
+                *tile_inputs,
+                reduction_size,
+                *tile_coordinates,
+                True,
+                False,
+                IS_SPLIT_Q=IS_SPLIT_Q,
+                initial_dep=initial_dep,
+                PAIRED_ROWS=PAIRED_ROWS,
+                SCALE_PAIR=SCALE_PAIR,
+            )
+    else:
+        return w8_narrow_accumulate(
+            *tile_inputs,
+            reduction_size,
+            *tile_coordinates,
+            False,
+            False,
+            IS_SPLIT_Q=IS_SPLIT_Q,
+            initial_dep=initial_dep,
+            PAIRED_ROWS=PAIRED_ROWS,
+        )
+
+
+@triton.jit
 def marlin_moe_gemm_grouped_narrow_kernel(
     activations,
     weight_bytes,
@@ -816,13 +855,7 @@ def marlin_moe_gemm_grouped_narrow_kernel(
         return
     offset_type: tl.constexpr = tl.int32 if USE32 else tl.int64
     expert = tl.load(block_experts + row_tile).to(offset_type)
-    thread = tl.arange(0, 256)
-    lane = thread % 32
-    warp = thread // 32
-    lane_group = lane // 4
-    lane_in_group = lane % 4
-    inner_n = warp * 16 + lane_group
-    n0 = col_tile * 128 + inner_n
+    _, _, _, lane_in_group, inner_n, n0 = thread_tile_coords(col_tile, 256, 128)
     smem = tle_async.gpu.alloc(
         [32768],
         tl.uint8,
@@ -837,63 +870,38 @@ def marlin_moe_gemm_grouped_narrow_kernel(
         scope=tle_async.gpu.smem,
         nv_mma_shared_layout=False,
     )
-    shared = tle_async.gpu.local_ptr(smem, (0,)).to(tl.int64).to(tl.int32)
-    ashared = tle_async.gpu.local_ptr(act, (0,)).to(tl.int64).to(tl.int32)
+    shared = smem_base_ptr(smem)
+    ashared = smem_base_ptr(act)
     qbase = weight_bytes + expert * QE + col_tile * 128 * QN
     tile_inputs = (shared, ashared, qbase, activations, scales, QN)
     tile_coordinates = (row_tile, expert, n0, inner_n, SE, SG, SN)
-    if FP8:
-        if PAIRED_DOWN:
-            copy_token = tl.full((256,), 0, tl.int32)
-            copy_token = prefetch_quantized_tile(
-                shared,
-                ashared,
-                qbase,
-                activations,
-                QN,
-                reduction_size,
-                row_tile,
-                0,
-                copy_token,
-                8,
-                PAIRED_ROWS=True,
-            )
-        else:
-            copy_token = None
-        can_fold = (
-            tl.load(scale_flags + expert) != 0 if scale_flags is not None else False
-        )
-        if can_fold:
-            c0, c1, c2, c3 = w8_narrow_accumulate(
-                *tile_inputs,
-                reduction_size,
-                *tile_coordinates,
-                True,
-                True,
-                initial_dep=copy_token,
-                PAIRED_ROWS=PAIRED_DOWN,
-                SCALE_PAIR=SCALE_PAIR,
-            )
-        else:
-            c0, c1, c2, c3 = w8_narrow_accumulate(
-                *tile_inputs,
-                reduction_size,
-                *tile_coordinates,
-                True,
-                False,
-                initial_dep=copy_token,
-                PAIRED_ROWS=PAIRED_DOWN,
-                SCALE_PAIR=SCALE_PAIR,
-            )
-    else:
-        c0, c1, c2, c3 = w8_narrow_accumulate(
-            *tile_inputs,
+    if FP8 and PAIRED_DOWN:
+        copy_token = tl.full((256,), 0, tl.int32)
+        copy_token = prefetch_quantized_tile(
+            shared,
+            ashared,
+            qbase,
+            activations,
+            QN,
             reduction_size,
-            *tile_coordinates,
-            False,
-            False,
-            PAIRED_ROWS=PAIRED_DOWN,
+            row_tile,
+            0,
+            copy_token,
+            8,
+            PAIRED_ROWS=True,
         )
+    else:
+        copy_token = None
+    c0, c1, c2, c3 = dispatch_w8_narrow_accumulate(
+        tile_inputs,
+        tile_coordinates,
+        scale_flags,
+        reduction_size,
+        FP8,
+        initial_dep=copy_token,
+        PAIRED_ROWS=PAIRED_DOWN,
+        SCALE_PAIR=SCALE_PAIR,
+    )
     token0 = tl.load(route_ids + row_tile * 8 + 2 * lane_in_group).to(offset_type)
     token1 = tl.load(route_ids + row_tile * 8 + 2 * lane_in_group + 1).to(offset_type)
     store_narrow8_tile(
@@ -968,8 +976,9 @@ def accumulate_quantized_wide_tile(
         for inner_k in tl.static_range(tiles_per_scale):
             k_tile = chunk * tiles_per_scale + inner_k
             if not MX and not (IS_FP8 and SCALE_PAIR):
-                scale0 = tl.load(scales + expert * SE + k_tile * SG + n0 * SN)
-                scale1 = tl.load(scales + expert * SE + k_tile * SG + (n0 + 8) * SN)
+                scale0, scale1 = load_w8_scale_pair(
+                    scales, expert, SE, SG, SN, n0, k_tile
+                )
             elif MX:
                 scale_ptr = scales + expert * SE + (k_tile * 4) * SG + n0 * SN
                 src0 = mx_scale_source(scale_ptr, PACKED_SCALE)
@@ -1045,41 +1054,35 @@ def accumulate_quantized_wide_tile(
 
 @triton.jit
 def project_quantized_wide_tile(
-    weight_smem,
-    activation_smem,
-    weight_base,
-    activations,
-    output_tile,
-    scales,
-    router_weights,
-    route_ids,
-    scale_flags,
+    ptrs,
+    strides,
+    coords,
+    amem,
+    col_tile,
     QTYPE: tl.constexpr,
     PACKED_SCALE: tl.constexpr,
     reduction_size: tl.constexpr,
-    QN,
-    SE,
-    SG,
-    SN,
-    CM,
-    CN,
-    VALID,
     MUL: tl.constexpr,
     LIVE: tl.constexpr,
     offset_type: tl.constexpr,
-    expert,
-    n0,
-    warp,
-    row_tile,
-    lane_in_group,
-    amem,
-    col_tile,
     SCALE_PAIR: tl.constexpr = False,
 ):
-    can_fold = tl.load(scale_flags + expert) != 0 if scale_flags is not None else False
+    (
+        weight_smem,
+        activation_smem,
+        weight_base,
+        activations,
+        output_tile,
+        scales,
+        router_weights,
+        route_ids,
+        scale_flags,
+    ) = ptrs
+    QN, SE, SG, SN, CM, CN, VALID = strides
+    expert, n0, warp, row_tile, lane_in_group = coords
     tile_inputs = (weight_smem, activation_smem, weight_base, activations, scales, QN)
     tile_coordinates = (row_tile, expert, n0, warp, SE, SG, SN)
-    if can_fold:
+    if load_can_fold(scale_flags, expert):
         acc = accumulate_quantized_wide_tile(
             *tile_inputs,
             reduction_size,
@@ -1187,11 +1190,7 @@ def quantized_wide_grouped_kernel(
         return
     offset_type: tl.constexpr = tl.int32 if USE32 else tl.int64
     expert = tl.load(block_experts + row_tile).to(offset_type)
-    thread = tl.arange(0, 256)
-    lane = thread % 32
-    warp = thread // 32
-    n0 = col_tile * 128 + warp * 16 + lane // 4
-    lane_in_group = lane % 4
+    _, warp, _, lane_in_group, _, n0 = thread_tile_coords(col_tile, 256, 128)
     W4: tl.constexpr = (
         QTYPE == _TL_QUANT_TYPE_UINT4B8 or QTYPE == _TL_QUANT_TYPE_FP4_E2M1
     )
@@ -1219,8 +1218,8 @@ def quantized_wide_grouped_kernel(
             scope=tle_async.gpu.smem,
             nv_mma_shared_layout=False,
         )
-    weight_smem = tle_async.gpu.local_ptr(qmem, (0,)).to(tl.int64).to(tl.int32)
-    activation_smem = tle_async.gpu.local_ptr(amem, (0,)).to(tl.int64).to(tl.int32)
+    weight_smem = smem_base_ptr(qmem)
+    activation_smem = smem_base_ptr(amem)
     weight_base = weight_bytes + expert * QE + col_tile * 128 * QN
     # Padding is contiguous at the end of each expert tile.
     base_route = route_ids + row_tile * 64
@@ -1239,63 +1238,63 @@ def quantized_wide_grouped_kernel(
     coords = (expert, n0, warp, row_tile, lane_in_group)
     if tl.load(base_route + 16) >= VALID:
         project_quantized_wide_tile(
-            *ptrs,
+            ptrs,
+            strides,
+            coords,
+            amem,
+            col_tile,
             QTYPE,
             PACKED_SCALE,
             reduction_size,
-            *strides,
             MUL,
             16,
             offset_type,
-            *coords,
-            amem,
-            col_tile,
-            SCALE_PAIR=SCALE_PAIR,
+            SCALE_PAIR,
         )
     elif tl.load(base_route + 32) >= VALID:
         project_quantized_wide_tile(
-            *ptrs,
+            ptrs,
+            strides,
+            coords,
+            amem,
+            col_tile,
             QTYPE,
             PACKED_SCALE,
             reduction_size,
-            *strides,
             MUL,
             32,
             offset_type,
-            *coords,
-            amem,
-            col_tile,
-            SCALE_PAIR=SCALE_PAIR,
+            SCALE_PAIR,
         )
     elif tl.load(base_route + 48) >= VALID:
         project_quantized_wide_tile(
-            *ptrs,
+            ptrs,
+            strides,
+            coords,
+            amem,
+            col_tile,
             QTYPE,
             PACKED_SCALE,
             reduction_size,
-            *strides,
             MUL,
             48,
             offset_type,
-            *coords,
-            amem,
-            col_tile,
-            SCALE_PAIR=SCALE_PAIR,
+            SCALE_PAIR,
         )
     else:
         project_quantized_wide_tile(
-            *ptrs,
+            ptrs,
+            strides,
+            coords,
+            amem,
+            col_tile,
             QTYPE,
             PACKED_SCALE,
             reduction_size,
-            *strides,
             MUL,
             64,
             offset_type,
-            *coords,
-            amem,
-            col_tile,
-            SCALE_PAIR=SCALE_PAIR,
+            SCALE_PAIR,
         )
 
 
@@ -1355,8 +1354,9 @@ def accumulate_wide128_fp8_tile(
         for inner_k in tl.static_range(tiles_per_scale):
             k_tile = chunk * tiles_per_scale + inner_k
             if not SCALE_PAIR:
-                scale0 = tl.load(scales + expert * SE + k_tile * SG + n0 * SN)
-                scale1 = tl.load(scales + expert * SE + k_tile * SG + (n0 + 8) * SN)
+                scale0, scale1 = load_w8_scale_pair(
+                    scales, expert, SE, SG, SN, n0, k_tile
+                )
             if k_tile + 1 < total_k_tiles:
                 next_slot = (k_tile + 1) % 2
                 copy_token = copy_tile_async(
@@ -1416,37 +1416,31 @@ def accumulate_wide128_fp8_tile(
 
 @triton.jit
 def project_wide128_fp8_tile(
-    weight_smem,
-    activation_smem,
-    weight_base,
-    activations,
-    output_tile,
-    scales,
-    router_weights,
-    route_ids,
-    scale_flags,
+    ptrs,
+    strides,
+    coords,
     reduction_size: tl.constexpr,
-    QN,
-    SE,
-    SG,
-    SN,
-    CM,
-    CN,
-    VALID,
     MUL: tl.constexpr,
     LIVE: tl.constexpr,
     offset_type: tl.constexpr,
-    expert,
-    n0,
-    warp,
-    row_tile,
-    lane_in_group,
     SCALE_PAIR: tl.constexpr = False,
 ):
-    can_fold = tl.load(scale_flags + expert) != 0 if scale_flags is not None else False
+    (
+        weight_smem,
+        activation_smem,
+        weight_base,
+        activations,
+        output_tile,
+        scales,
+        router_weights,
+        route_ids,
+        scale_flags,
+    ) = ptrs
+    QN, SE, SG, SN, CM, CN, VALID = strides
+    expert, n0, warp, row_tile, lane_in_group = coords
     tile_inputs = (weight_smem, activation_smem, weight_base, activations, scales, QN)
     tile_coords = (row_tile, expert, n0, warp, SE, SG, SN)
-    if can_fold:
+    if load_can_fold(scale_flags, expert):
         acc = accumulate_wide128_fp8_tile(
             *tile_inputs,
             reduction_size,
@@ -1515,11 +1509,7 @@ def quantized_wide128_fp8_kernel(
         return
     offset_type: tl.constexpr = tl.int32 if USE32 else tl.int64
     expert = tl.load(block_experts + row_tile).to(offset_type)
-    thread = tl.arange(0, 256)
-    lane = thread % 32
-    warp = thread // 32
-    n0 = col_tile * 128 + warp * 16 + lane // 4
-    lane_in_group = lane % 4
+    _, warp, _, lane_in_group, _, n0 = thread_tile_coords(col_tile, 256, 128)
     qmem = tle_async.gpu.alloc(
         [2 * W8_TILE_BYTES],
         tl.uint8,
@@ -1534,8 +1524,8 @@ def quantized_wide128_fp8_kernel(
         scope=tle_async.gpu.smem,
         nv_mma_shared_layout=False,
     )
-    weight_smem = tle_async.gpu.local_ptr(qmem, (0,)).to(tl.int64).to(tl.int32)
-    activation_smem = tle_async.gpu.local_ptr(amem, (0,)).to(tl.int64).to(tl.int32)
+    weight_smem = smem_base_ptr(qmem)
+    activation_smem = smem_base_ptr(amem)
     weight_base = weight_bytes + expert * QE + col_tile * 128 * QN
     base_route = route_ids + row_tile * 128
     ptrs = (
@@ -1553,67 +1543,25 @@ def quantized_wide128_fp8_kernel(
     coords = (expert, n0, warp, row_tile, lane_in_group)
     if tl.load(base_route + 32) >= VALID:
         project_wide128_fp8_tile(
-            *ptrs,
-            reduction_size,
-            *strides,
-            MUL,
-            32,
-            offset_type,
-            *coords,
-            SCALE_PAIR=SCALE_PAIR,
+            ptrs, strides, coords, reduction_size, MUL, 32, offset_type, SCALE_PAIR
         )
     elif tl.load(base_route + 64) >= VALID:
         project_wide128_fp8_tile(
-            *ptrs,
-            reduction_size,
-            *strides,
-            MUL,
-            64,
-            offset_type,
-            *coords,
-            SCALE_PAIR=SCALE_PAIR,
+            ptrs, strides, coords, reduction_size, MUL, 64, offset_type, SCALE_PAIR
         )
     elif tl.load(base_route + 80) >= VALID:
         project_wide128_fp8_tile(
-            *ptrs,
-            reduction_size,
-            *strides,
-            MUL,
-            80,
-            offset_type,
-            *coords,
-            SCALE_PAIR=SCALE_PAIR,
+            ptrs, strides, coords, reduction_size, MUL, 80, offset_type, SCALE_PAIR
         )
     elif tl.load(base_route + 96) >= VALID:
         project_wide128_fp8_tile(
-            *ptrs,
-            reduction_size,
-            *strides,
-            MUL,
-            96,
-            offset_type,
-            *coords,
-            SCALE_PAIR=SCALE_PAIR,
+            ptrs, strides, coords, reduction_size, MUL, 96, offset_type, SCALE_PAIR
         )
     elif tl.load(base_route + 112) >= VALID:
         project_wide128_fp8_tile(
-            *ptrs,
-            reduction_size,
-            *strides,
-            MUL,
-            112,
-            offset_type,
-            *coords,
-            SCALE_PAIR=SCALE_PAIR,
+            ptrs, strides, coords, reduction_size, MUL, 112, offset_type, SCALE_PAIR
         )
     else:
         project_wide128_fp8_tile(
-            *ptrs,
-            reduction_size,
-            *strides,
-            MUL,
-            128,
-            offset_type,
-            *coords,
-            SCALE_PAIR=SCALE_PAIR,
+            ptrs, strides, coords, reduction_size, MUL, 128, offset_type, SCALE_PAIR
         )
