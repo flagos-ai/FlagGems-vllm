@@ -20,17 +20,16 @@ https://github.com/flagos-ai/FlagTree.git, align with vLLM implementation.
 """
 
 import logging
-import os
 
 import torch
 import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.utils.tle_capabilities import supports_topk_tle
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 _LAUNCH_GEOMETRY = None
+TLE_TOP_K_PRIMITIVES = ("cumsum", "gpu.alloc", "gpu.local_ptr")
 
 
 def _launch_geometry():
@@ -58,51 +57,28 @@ def _num_warps(block_size):
     return max(1, min(block_size // warp, maxt // warp))
 
 
-def _vendor_tle_enabled() -> bool:
-    """Whether the backend declares TLE support in its VendorDescriptor.
+def _stage_launch_kwargs(num_stages):
+    """Preserve backend-default stages unless a vendor opts into a value."""
+    return {} if num_stages is None else {"num_stages": num_stages}
 
-    `has_triton_tle()` only proves the module imports, not that the backend can
-    lower `tle.gpu.alloc`. FLAGGEMS_FORCE_TLE overrides.
-    """
-    override = os.environ.get("FLAGGEMS_FORCE_TLE")
-    if override is not None:
-        return override.lower() not in {"0", "false", "off", "no"}
+
+if has_triton_tle(3, 6, 0):
     try:
-        return bool(getattr(runtime.device.info, "tle_enabled", False))
-    except Exception:  # noqa: BLE001 - never let detection break the import
-        return False
+        import triton.experimental.tle as tle_api
 
-
-if has_triton_tle(3, 6, 0) and _vendor_tle_enabled():
-    try:
-        import triton.experimental.tle.language as tle
-
-        HAS_TLE = supports_topk_tle(tle)
-        if not HAS_TLE:
-            # Triton's dependency walk also visits disabled TLE branches.
+        HAS_TLE = bool(tle_api.is_tle_supported(TLE_TOP_K_PRIMITIVES))
+        if HAS_TLE:
+            import triton.experimental.tle.language as tle
+        else:
             tle = None
-    except ImportError:
+    except (ImportError, AttributeError):
+        tle_api = None
         tle = None
         HAS_TLE = False
 else:
+    tle_api = None
     tle = None
     HAS_TLE = False
-
-
-# A disabled constexpr branch still participates in Triton's dependency walk.
-# Keep the scan helper defined without referencing a missing optional symbol.
-if HAS_TLE:
-
-    @triton.jit
-    def _exclusive_cumsum(counts):
-        return tle.cumsum(counts, axis=0, reverse=False)
-
-else:
-
-    @triton.jit
-    def _exclusive_cumsum(counts):
-        total = tl.sum(counts)
-        return total - tl.cumsum(counts, axis=0, reverse=True), total
 
 
 logger = logging.getLogger(__name__)
@@ -114,6 +90,8 @@ SPLIT_WORK_THRESHOLD = 200 * 1000
 NUM_THREADS_PER_BLOCK = 512
 MULTIPLE_BLOCKS_PER_ROW_CONFIG = 10
 NUM_THREADS_PER_BLOCK_MERGE = 1024
+NUM_STAGES = None
+NUM_STAGES_MERGE = None
 NUM_FILNAL_ITEMS = 2048
 NUM_BINS = 2048
 RADIX_BITS_FINAL = 8
@@ -497,7 +475,11 @@ def _process_histogram_step(
             bins = round_idx * BLOCK_SIZE + lane
             counts = tl.load(s_histogram_ptr + bins)
             if HAS_TLE:
-                prefix_sum, counts_total = _exclusive_cumsum(counts)
+                prefix_sum, counts_total = tle.cumsum(
+                    counts,
+                    axis=0,
+                    reverse=False,
+                )
             else:
                 counts_total = tl.sum(counts)
                 prefix_sum = counts_total - tl.cumsum(counts, axis=0, reverse=True)
@@ -800,7 +782,7 @@ def _final_select_radix(
 
                 tl.debug_barrier()
                 counts = tl.load(radix_count_vec_ptr)
-                prefix_sum, _ = _exclusive_cumsum(counts)
+                prefix_sum, _ = tle.cumsum(counts, axis=0, reverse=False)
                 next_prefix_sum = prefix_sum + counts
                 threshold_mask = (prefix_sum < k_to_find) & (
                     next_prefix_sum >= k_to_find
@@ -1324,6 +1306,7 @@ def top_k_per_row_decode(
                 MULTIPLE_BLOCKS_NUM=1,
                 MERGE_BLOCKS=False,
                 num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+                **_stage_launch_kwargs(NUM_STAGES),
             )
         else:
             device = logits.device
@@ -1360,6 +1343,7 @@ def top_k_per_row_decode(
                 MULTIPLE_BLOCKS_NUM=MULTIPLE_BLOCKS_PER_ROW_CONFIG,
                 MERGE_BLOCKS=False,
                 num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+                **_stage_launch_kwargs(NUM_STAGES),
             )
             tle_top_k_per_row_decode[(num_rows,)](
                 out_logits_aux,
@@ -1379,6 +1363,7 @@ def top_k_per_row_decode(
                 MULTIPLE_BLOCKS_NUM=MULTIPLE_BLOCKS_PER_ROW_CONFIG,
                 MERGE_BLOCKS=True,
                 num_warps=_num_warps(NUM_THREADS_PER_BLOCK_MERGE),
+                **_stage_launch_kwargs(NUM_STAGES_MERGE),
             )
     else:
         # based on tle version
@@ -1416,4 +1401,5 @@ def top_k_per_row_decode(
             TOPK=top_k,
             BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
             num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+            **_stage_launch_kwargs(NUM_STAGES),
         )

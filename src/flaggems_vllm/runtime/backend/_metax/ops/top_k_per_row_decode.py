@@ -18,6 +18,7 @@ import threading
 import types
 from importlib import import_module
 
+import torch
 import triton
 import triton.language as tl
 
@@ -119,6 +120,367 @@ def _build_shim():
 
 _SHIM = _build_shim()
 
+# Sampling fast path for the decode workload. Each row uses one CTA, samples
+# a small prefix of the ordered key space to choose a candidate cutoff, then
+# performs one full scan instead of the generic histogram + collect scans.
+SAMPLE_MIN_ROWS = 96
+SAMPLE_MIN_VOCAB = 131072
+SAMPLE_MAX_TOPK = 1024
+SAMPLE_BLOCK = 512
+SAMPLE_VEC = 4
+SAMPLE_BINS = 512
+SAMPLE_TILES = 4
+
+
+@triton.jit
+def _sample_key9(x):
+    h = x.to(tl.float16)
+    bits = h.to(tl.uint16, bitcast=True)
+    sign_mask = tl.full(bits.shape, 0x8000, tl.uint16)
+    sign_set = (bits & sign_mask) != 0
+    inv = (~bits) & tl.full(bits.shape, 0x7FFF, tl.uint16)
+    mapped = tl.where(sign_set, bits, inv)
+    return (mapped >> 7).to(tl.int32)
+
+
+@triton.jit
+def _sample_find_bin(hist_ptr, target, BLOCK: tl.constexpr, NB: tl.constexpr):
+    lane = tl.arange(0, BLOCK)
+    carry = tl.zeros((), tl.int32)
+    threshold = tl.full((), NB, tl.int32)
+    found = tl.full((), False, tl.int1)
+    for r in tl.static_range(0, NB // BLOCK):
+        bins = r * BLOCK + lane
+        counts = tl.load(hist_ptr + bins)
+        total = tl.sum(counts)
+        prefix = carry + total - tl.cumsum(counts, axis=0, reverse=True)
+        hit = (prefix < target) & (prefix + counts >= target)
+        candidate = tl.min(tl.where(hit, bins, NB), axis=0)
+        threshold = tl.where((not found) & (candidate < NB), candidate, threshold)
+        found = found | tl.reduce_or(hit, axis=0)
+        carry += total
+    return threshold
+
+
+@triton.jit
+def _sample_radix_topk(
+    cand_idx_ptr,
+    cand_val_ptr,
+    cand_count_ptr,
+    hist_ptr,
+    out_count_ptr,
+    out_ptr,
+    count,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    lane = tl.arange(0, BLOCK)
+    bins = tl.arange(0, 256)
+    desired = tl.zeros((), tl.uint32)
+    desired_mask = tl.zeros((), tl.uint32)
+    k_to_find = TOPK + 1
+    for digit_pos in tl.static_range(24, -1, -8):
+        if k_to_find > 1:
+            tl.store(hist_ptr + bins, 0)
+            tl.debug_barrier()
+            for tile in tl.range(0, tl.cdiv(count, BLOCK)):
+                pos = tile * BLOCK + lane
+                valid = pos < count
+                x = tl.load(cand_val_ptr + pos, mask=valid, other=0.0)
+                key = _generic._convert_to_uint32(x)
+                digit = ((key >> digit_pos) & 255).to(tl.int32)
+                tl.atomic_add(
+                    hist_ptr + digit,
+                    1,
+                    mask=valid & ((key & desired_mask) == desired),
+                    sem="relaxed",
+                    scope="cta",
+                )
+            tl.debug_barrier()
+            counts = tl.load(hist_ptr + bins)
+            total = tl.sum(counts)
+            prefix = total - tl.cumsum(counts, axis=0, reverse=True)
+            hit = (prefix < k_to_find) & (prefix + counts >= k_to_find)
+            threshold = tl.min(tl.where(hit, bins, 256), axis=0).to(tl.int32)
+            threshold = tl.where(threshold == 256, 255, threshold)
+            counts_lt = tl.max(tl.where(bins == threshold, prefix, 0), axis=0).to(
+                tl.int32
+            )
+            desired = desired | (threshold.to(tl.uint32) << digit_pos)
+            desired_mask = desired_mask | (tl.full((), 255, tl.uint32) << digit_pos)
+            k_to_find = k_to_find - counts_lt
+
+    threshold_key = desired
+    out_ptrs = out_count_ptr + tl.zeros([BLOCK], tl.int32)
+    tl.debug_barrier()
+    for equal in tl.static_range(0, 2):
+        for tile in tl.range(0, tl.cdiv(count, BLOCK)):
+            pos = tile * BLOCK + lane
+            valid = pos < count
+            x = tl.load(cand_val_ptr + pos, mask=valid, other=0.0)
+            key = _generic._convert_to_uint32(x)
+            if equal == 0:
+                take = valid & (key < threshold_key)
+            else:
+                take = valid & (key == threshold_key)
+            out_pos = tl.atomic_add(
+                out_ptrs,
+                1,
+                mask=take,
+                sem="relaxed",
+                scope="cta",
+            )
+            idx = tl.load(cand_idx_ptr + pos, mask=take, other=-1)
+            tl.store(out_ptr + out_pos, idx, mask=take & (out_pos < TOPK))
+        tl.debug_barrier()
+
+
+@triton.jit
+def _sample_topk_decode(
+    logits_ptr,
+    seq_lens_ptr,
+    out_indices_ptr,
+    next_n,
+    stride0,
+    stride1,
+    vocab_size,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    VEC: tl.constexpr,
+    SAMPLE_NB: tl.constexpr,
+    SAMPLE_TILES: tl.constexpr,
+    CAP: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    batch_id = row_id // next_n
+    batch_offset = row_id % next_n
+    seq_len = tl.load(seq_lens_ptr + batch_id)
+    row_len = seq_len - next_n + batch_offset + 1
+
+    hist = _SHIM.gpu.alloc(
+        [SAMPLE_NB],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    cand_idx = _SHIM.gpu.alloc(
+        [CAP],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    cand_val = _SHIM.gpu.alloc(
+        [CAP],
+        dtype=tl.float32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    cand_count = _SHIM.gpu.alloc(
+        [1],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    out_count = _SHIM.gpu.alloc(
+        [1],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+
+    hist_ptr = _SHIM.gpu.local_ptr(hist, (0,))
+    cand_idx_ptr = _SHIM.gpu.local_ptr(cand_idx, (0,))
+    cand_val_ptr = _SHIM.gpu.local_ptr(cand_val, (0,))
+    cand_count_ptr = _SHIM.gpu.local_ptr(cand_count, (0,))
+    out_count_ptr = _SHIM.gpu.local_ptr(out_count, (0,))
+
+    lane = tl.arange(0, BLOCK)
+    vec = tl.arange(0, VEC)
+    row_logits = logits_ptr + row_id * stride0
+    row_out = out_indices_ptr + row_id * TOPK
+
+    if row_len <= TOPK:
+        for chunk in tl.static_range(0, (TOPK + BLOCK - 1) // BLOCK):
+            pos = chunk * BLOCK + lane
+            valid = pos < row_len
+            tl.store(row_out + pos, pos.to(tl.int32), mask=valid)
+            tl.store(row_out + pos, -1, mask=(pos >= row_len) & (pos < TOPK))
+        return
+
+    for r in tl.static_range(0, SAMPLE_NB // BLOCK):
+        tl.store(hist_ptr + r * BLOCK + lane, 0)
+    tl.store(cand_count_ptr, 0)
+    tl.store(out_count_ptr, 0)
+    tl.debug_barrier()
+
+    sample_span = tl.maximum(row_len // SAMPLE_TILES, BLOCK * VEC)
+    for tile in tl.static_range(0, SAMPLE_TILES):
+        base = tile * sample_span + lane * VEC
+        offs = base[:, None] + vec[None, :]
+        valid = offs < row_len
+        x = tl.load(row_logits + offs * stride1, mask=valid, other=float("-inf"))
+        bins = _sample_key9(x)
+        tl.atomic_add(
+            hist_ptr + bins,
+            1,
+            mask=valid,
+            sem="relaxed",
+            scope="cta",
+        )
+    tl.debug_barrier()
+
+    sample_count = SAMPLE_TILES * BLOCK * VEC
+    target = tl.maximum(tl.cdiv(TOPK * sample_count, row_len), 1) * 3 // 2
+    sample_threshold = _sample_find_bin(
+        hist_ptr,
+        target,
+        BLOCK=BLOCK,
+        NB=SAMPLE_NB,
+    )
+    tl.debug_barrier()
+
+    for tile in tl.range(0, tl.cdiv(row_len, BLOCK * VEC)):
+        base = tile * BLOCK * VEC + lane * VEC
+        offs = base[:, None] + vec[None, :]
+        valid = offs < row_len
+        x = tl.load(row_logits + offs * stride1, mask=valid, other=float("-inf"))
+        bins = _sample_key9(x)
+        take = valid & (bins <= sample_threshold)
+        count_ptrs = cand_count_ptr + tl.zeros([BLOCK, VEC], tl.int32)
+        pos = tl.atomic_add(
+            count_ptrs,
+            1,
+            mask=take,
+            sem="relaxed",
+            scope="cta",
+        )
+        keep = take & (pos < CAP)
+        tl.store(cand_idx_ptr + pos, offs.to(tl.int32), mask=keep)
+        tl.store(cand_val_ptr + pos, x, mask=keep)
+    tl.debug_barrier()
+
+    raw_count = tl.load(cand_count_ptr)
+    count = tl.minimum(raw_count, CAP)
+    if (raw_count > CAP) | (raw_count < TOPK + TOPK // 4):
+        tl.store(row_out, -2)
+        return
+
+    _sample_radix_topk(
+        cand_idx_ptr,
+        cand_val_ptr,
+        cand_count_ptr,
+        hist_ptr,
+        out_count_ptr,
+        row_out,
+        count,
+        TOPK=TOPK,
+        BLOCK=BLOCK,
+    )
+
+
+@triton.jit
+def _sample_fallback_decode(
+    logits_ptr,
+    seq_lens_ptr,
+    out_indices_ptr,
+    next_n,
+    stride0,
+    stride1,
+    vocab_size,
+    TOPK: tl.constexpr,
+    TOPKP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    row_out = out_indices_ptr + row_id * TOPK
+    if tl.load(row_out) != -2:
+        return
+
+    hist = _SHIM.gpu.alloc(
+        [2048],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    final_logits = _SHIM.gpu.alloc(
+        [2048],
+        dtype=tl.float32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    out_indices = _SHIM.gpu.alloc(
+        [TOPKP],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    final_cnt = _SHIM.gpu.alloc(
+        [1],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    threshold_bin = _SHIM.gpu.alloc(
+        [1],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    final_bin_size = _SHIM.gpu.alloc(
+        [1],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+    found_topk = _SHIM.gpu.alloc(
+        [1],
+        dtype=tl.int32,
+        layout=None,
+        scope=_SHIM.gpu.smem,
+        nv_mma_shared_layout=False,
+    )
+
+    batch_id = row_id // next_n
+    batch_offset = row_id % next_n
+    row_len = tl.load(seq_lens_ptr + batch_id) - next_n + batch_offset + 1
+    row_logits = logits_ptr + row_id * stride0
+    _generic._top_k_per_row_job(
+        row_logits,
+        row_out,
+        0,
+        row_len,
+        stride1,
+        vocab_size,
+        0,
+        None,
+        None,
+        _SHIM.gpu.local_ptr(hist, (0,)),
+        _SHIM.gpu.local_ptr(final_logits, (0,)),
+        _SHIM.gpu.local_ptr(final_cnt, (0,)),
+        _SHIM.gpu.local_ptr(threshold_bin, (0,)),
+        _SHIM.gpu.local_ptr(final_bin_size, (0,)),
+        _SHIM.gpu.local_ptr(found_topk, (0,)),
+        _SHIM.gpu.local_ptr(out_indices, (0,)),
+        None,
+        TOPK=TOPK,
+        BLOCK_SIZE=BLOCK,
+        USE_RADIX_FINAL=False,
+        HAS_TLE=True,
+        MULTIPLE_BLOCKS_PER_ROW=False,
+        MERGE_BLOCKS=False,
+    )
+
 
 _lock = threading.Lock()
 _state = {"done": False, "on": False, "why": "not checked yet"}
@@ -175,17 +537,94 @@ MAX_BLOCKS_PER_ROW = 16
 
 
 def _blocks_per_row(num_rows):
+    if num_rows == 32:
+        return 9
+    if num_rows in (40, 56):
+        return 5
     target = max(1, MAX_PROGRAMS // max(1, num_rows))
     pow2 = 1 << (target.bit_length() - 1)
     return max(MIN_BLOCKS_PER_ROW, min(MAX_BLOCKS_PER_ROW, pow2))
+
+
+def _sample_cap(top_k):
+    return max(2048, triton.next_power_of_2(2 * top_k))
+
+
+def _threads_per_block(num_rows):
+    if num_rows in (4, 8) or 36 <= num_rows <= 52:
+        return 1024
+    return SAMPLE_BLOCK
+
+
+def _num_stages(num_rows):
+    if num_rows in (8, 24, 32):
+        return 5
+    if num_rows >= 16:
+        return 4
+    return 3
+
+
+def _num_stages_merge(num_rows):
+    if num_rows == 1:
+        return 3
+    if num_rows in (24, 32, 56):
+        return 4
+    return 5
+
+
+def _use_sample_path(logits, num_rows, stride1, top_k):
+    return (
+        logits.dim() == 2
+        and logits.dtype == torch.float32
+        and stride1 == 1
+        and logits.shape[1] >= SAMPLE_MIN_VOCAB
+        and num_rows >= SAMPLE_MIN_ROWS
+        and 0 < top_k <= min(SAMPLE_MAX_TOPK, logits.shape[1])
+    )
 
 
 def top_k_per_row_decode(
     logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
 ):
     if ensure_tle():
+        if _use_sample_path(logits, num_rows, stride1, top_k):
+            _sample_topk_decode[(num_rows,)](
+                logits,
+                seq_lens,
+                indices,
+                next_n,
+                stride0,
+                stride1,
+                logits.shape[1],
+                TOPK=top_k,
+                BLOCK=SAMPLE_BLOCK,
+                VEC=SAMPLE_VEC,
+                SAMPLE_NB=SAMPLE_BINS,
+                SAMPLE_TILES=SAMPLE_TILES,
+                CAP=_sample_cap(top_k),
+                num_warps=_MAX_THREADS // 64,
+                num_stages=1,
+            )
+            _sample_fallback_decode[(num_rows,)](
+                logits,
+                seq_lens,
+                indices,
+                next_n,
+                stride0,
+                stride1,
+                logits.shape[1],
+                TOPK=top_k,
+                TOPKP=triton.next_power_of_2(top_k),
+                BLOCK=SAMPLE_BLOCK,
+                num_warps=_MAX_THREADS // 64,
+                num_stages=1,
+            )
+            return None
         # Read by the generic host dispatch on this very call.
         _generic.MULTIPLE_BLOCKS_PER_ROW_CONFIG = _blocks_per_row(num_rows)
+        _generic.NUM_THREADS_PER_BLOCK = _threads_per_block(num_rows)
+        _generic.NUM_STAGES = _num_stages(num_rows)
+        _generic.NUM_STAGES_MERGE = _num_stages_merge(num_rows)
     return _generic.top_k_per_row_decode(
         logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
     )
