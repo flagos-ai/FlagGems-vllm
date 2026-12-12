@@ -171,13 +171,30 @@ WIDE_TILE_VOCAB = 16384
 
 
 def top_k_per_row_prefill(
-    logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+    logits,
+    row_starts,
+    row_ends,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    mask_negative_infinity=False,
 ):
-    if ensure_tle():
+    if not mask_negative_infinity and ensure_tle():
         # Read by the generic host dispatch on this very call.
         _generic.NUM_THREADS_PER_BLOCK = (
             1024 if logits.shape[1] >= WIDE_TILE_VOCAB else 512
         )
     return _generic.top_k_per_row_prefill(
-        logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+        logits,
+        row_starts,
+        row_ends,
+        indices,
+        num_rows,
+        stride0,
+        stride1,
+        top_k,
+        mask_negative_infinity=mask_negative_infinity,
     )
