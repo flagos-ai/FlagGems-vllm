@@ -43,6 +43,17 @@ TLE_FLASHMLA_PREFILL_PAIR_BLOCKS = 2
 TLE_FLASHMLA_PREFILL_WORKER_NUM_WARPS = 4
 
 
+def _supports_metax_c550() -> bool:
+    """Check the device contract for the C550 BF16 sparse MLA provider."""
+    if runtime.device.vendor_name != "metax" or not torch.cuda.is_available():
+        return False
+    properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return (
+        "c550" in properties.name.lower()
+        and getattr(properties, "shared_memory_per_block", 0) >= 64 * 1024
+    )
+
+
 # SQ and SKV are deliberately absent from the autotune key: the winning config
 # is the same from SQ=128 to SQ=8192 (measured on H800/sm_90a), and SKV only
 # feeds a bounds check. Keying on them made every new token count or KV-cache
@@ -1210,3 +1221,6 @@ def flash_mla_sparse_fwd(
         topk_length is not None,
     )
     return output, max_logits, lse
+
+
+flash_mla_sparse_fwd.supports_metax_c550 = _supports_metax_c550

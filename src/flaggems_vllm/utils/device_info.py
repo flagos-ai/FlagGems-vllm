@@ -114,6 +114,22 @@ def kernel_supports_fp8_e4m3() -> bool:
     return get_device_capability() >= (9, 0)
 
 
+@lru_cache(maxsize=None)
+def _requires_bf16_fp8_dot(device_id: int) -> bool:
+    from triton.runtime.driver import driver
+
+    target = driver.active.get_current_target()
+    # MACA arch 80 supports E4M3FN loads and casts, but the compiler fails
+    # to lower FP8 dot operands. Other targets keep their existing path.
+    return target.backend == "maca" and target.arch == 80
+
+
+def requires_bf16_fp8_dot() -> bool:
+    """Whether the current Triton device needs BF16 operands for FP8 dot."""
+    # The compiler target is stable for each active device.
+    return _requires_bf16_fp8_dot(torch_device_fn.current_device())
+
+
 @lru_cache(maxsize=1)
 def get_device_info() -> DeviceInfo:
     props = get_device_properties()
