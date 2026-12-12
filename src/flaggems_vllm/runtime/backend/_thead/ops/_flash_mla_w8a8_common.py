@@ -21,7 +21,6 @@ import functools
 import torch
 import triton
 import triton.language as tl
-from triton.language import core
 
 try:
     import triton.experimental.tle as tle_api
@@ -78,18 +77,6 @@ def has_ppu_sparse_fast_path_hw(
         props.major >= 8
         and props.warp_size == 32
         and props.shared_memory_per_block_optin >= min_smem_bytes
-    )
-
-
-@core.extern
-def native_rcpf(x, _semantic=None):
-    return core.extern_elementwise(
-        "",
-        "",
-        [x],
-        {(core.float32,): ("__builtin_ppu_rcpf", core.float32)},
-        is_pure=True,
-        _semantic=_semantic,
     )
 
 
