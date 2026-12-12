@@ -252,6 +252,32 @@ def test_fp8_einsum_splitk_repeated(dtype):
 
 @pytest.mark.fp8_einsum
 @pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "mthreads", reason="MUSA tile dispatch"
+)
+@pytest.mark.parametrize("tokens", [2, 16, 17, 64, 65, 128, 129, 512, 513, 4096])
+def test_fp8_einsum_musa_no_tle_tile(monkeypatch, tokens):
+    """A pruned multi-row workload must never fall back to row-wise GEMV."""
+    import importlib
+
+    bmm = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm"
+    )
+    monkeypatch.setattr(bmm, "_has_tile_config", lambda *args: False)
+    monkeypatch.setattr(bmm, "gemv_fp8", None)
+    inputs = _make_fp8_einsum_inputs(tokens, 2, 256, 256, [128, 128], "cuda")
+    buf = torch.full(
+        (tokens, 2, 272), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    out = buf[..., :256]
+    result = fp8_einsum("bhr,hdr->bhd", *inputs, out=out)
+    assert result is out
+    ref = torch_fp8_block_einsum_reference(*inputs, [128, 128])
+    torch.testing.assert_close(result, ref.to(out.dtype), rtol=2e-2, atol=0.25)
+    assert torch.isnan(buf[..., 256:]).all()
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
     flaggems_vllm.vendor_name != "nvidia", reason="tests NVIDIA TLE dispatch"
 )
 def test_fp8_einsum_without_tle(monkeypatch):

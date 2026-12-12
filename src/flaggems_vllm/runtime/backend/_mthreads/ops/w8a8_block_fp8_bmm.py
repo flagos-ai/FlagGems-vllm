@@ -26,6 +26,11 @@ import triton.language as tl
 from triton.language import core as tl_core
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from flaggems_vllm.runtime.backend._mthreads.ops._block_fp8_bmm import (
+    _o_proj_bmm_kernel,
+    _tile_config,
+)
+
 # ============================================================================
 # Constants
 # ============================================================================
@@ -1199,7 +1204,8 @@ def w8a8_block_fp8_bmm(
     """``z[B,M,N] = x[B,M,K] @ y[B,N,K]^T`` with 128x128 block scales
     ``xs[B,M,K/128]`` and ``ys[B,N/128,K/128]``.
 
-    The TME descriptors address y as [B*N, K], and x (with xs) either as
+    The tiled path reads strided inputs directly. On the TLE path,
+    TME descriptors address y as [B*N, K], and x (with xs) either as
     [B*M, K] when batch-major or as [M, B*K] when it is an [M,B,K] tensor seen
     through ``transpose(0, 1)``, as ``fp8_einsum`` passes it.  Any other layout
     is copied first.  ``z`` may be strided along B and M."""
@@ -1223,8 +1229,10 @@ def w8a8_block_fp8_bmm(
     if k == 0:
         return z.zero_()
     k_blocks = k // BLOCK_K.value
-    y = _tme_ready(y)
-    if m == 1 or not _has_tile_config(m, n, k_blocks, batch):
+    # Single-row GEMV avoids computing unused rows for shorter reductions.
+    # With long reductions even a single token benefits from FP8 dot.
+    if m == 1 and k <= 4096:
+        y = _tme_ready(y)
         x = x if x.stride(-1) == 1 else x.contiguous()
         xs = xs if xs.stride(-1) == 1 else xs.contiguous()
         gemv_fp8[(n // GEMV_BLOCK_N, batch, m)](
@@ -1249,6 +1257,36 @@ def w8a8_block_fp8_bmm(
             num_warps=8,
         )
         return z
+    # The TLE wave limit can reject every tile on long prefills. Keep
+    # matrix reuse in that case. Small batches also avoid TME descriptor
+    # setup, scale repacking and split-K workspace with this strided kernel.
+    if m <= 512 or not _has_tile_config(m, n, k_blocks, batch):
+        bm, bn, group_m, warps, stages = _tile_config(m, n)
+        grid = (triton.cdiv(m, bm) * (n // bn), batch)
+        _o_proj_bmm_kernel[grid](
+            x,
+            xs,
+            y,
+            ys,
+            z,
+            m,
+            *x.stride(),
+            *xs.stride(),
+            *y.stride(),
+            *ys.stride(),
+            *z.stride(),
+            N=n,
+            K=k,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=BLOCK_K.value,
+            GROUP_M=group_m,
+            num_warps=warps,
+            num_stages=stages,
+        )
+        return z
+
+    y = _tme_ready(y)
     interleaved = (
         batch > 1 and x.transpose(0, 1).is_contiguous() and x.data_ptr() % 16 == 0
     )
