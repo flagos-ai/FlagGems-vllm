@@ -94,6 +94,7 @@ from flaggems_vllm.ops.FLA import (
     fused_kda_gate_beta,
     fused_recurrent_gated_delta_rule_fwd,
     fused_recurrent_gated_delta_rule_packed_decode,
+    fused_recurrent_kda,
     fused_recurrent_kda_fwd,
     fused_recurrent_kda_packed_decode,
     fused_sigmoid_gating_delta_rule_update,
@@ -342,7 +343,6 @@ from flaggems_vllm.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.ops.hc_silu import hc_silu
 from flaggems_vllm.ops.kda_bounded import (
     chunk_kda_with_safe_gate,
-    fused_recurrent_kda,
     recurrent_kda,
     safe_kda_gate,
     safe_kda_gate_chunk_cumsum,
