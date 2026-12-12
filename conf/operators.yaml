@@ -3617,6 +3617,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: vocab_parallel_embedding
+  description: Gathers the local BF16 shard of a vLLM vocabulary embedding and zeros nonlocal token IDs.
+  for:
+  - vllm.model_executor.layers.vocab_parallel_embedding.VocabParallelEmbedding
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: w8a8_block_matmul
   description: Matrix multiplication with block-wise scaled INT8 or FP8 activations
     and weights.
