@@ -4,6 +4,8 @@
 Collectors must restore v outside warmup/timing; MUTATED_INPUTS identifies it.
 """
 
+from importlib import import_module
+
 import torch
 
 OP_NAME = "chunk_kda_with_fused_gate"
@@ -15,21 +17,32 @@ NATIVE_UNAVAILABLE_REASON = None
 
 def native():
     global NATIVE_UNAVAILABLE_REASON
-    try:
-        from vllm.model_executor.layers.fla.ops.kda import chunk_kda_with_fused_gate
-    except (ImportError, AttributeError) as exc:
-        NATIVE_UNAVAILABLE_REASON = repr(exc)
-        return None
-    op = chunk_kda_with_fused_gate
-    NATIVE_UNAVAILABLE_REASON = (
-        None if callable(op) else "Native CKFG entry is not callable"
-    )
-    return op if callable(op) else None
+    # Both public FLA entries take activated beta. The Kimi-specific entry
+    # accepts raw_beta and applies another sigmoid inside its gate kernel.
+    errors = []
+    for path in (
+        "vllm.third_party.flash_linear_attention.ops.kda",
+        "vllm.model_executor.layers.fla.ops.kda",
+    ):
+        try:
+            op = getattr(import_module(path), OP_NAME)
+        except (ImportError, AttributeError) as exc:
+            errors.append(f"{path}: {exc!r}")
+            continue
+        if callable(op) and not getattr(op, "__module__", "").startswith(
+            "flaggems_vllm"
+        ):
+            NATIVE_UNAVAILABLE_REASON = None
+            return op
+        errors.append(f"{path}.{OP_NAME} is not an independent native callable")
+    NATIVE_UNAVAILABLE_REASON = "; ".join(errors)
+    return None
 
 
 def grid():
     return [
         {"lengths": [64], "H": 8, "K": 64, "V": 64},
+        {"lengths": [129, 127, 256], "H": 8, "K": 128, "V": 128},
         {"lengths": [512], "H": 8, "K": 128, "V": 128},
         {"lengths": [2048], "H": 16, "K": 128, "V": 128},
         {"lengths": [8192], "H": 96, "K": 128, "V": 128},

@@ -2441,6 +2441,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: moe_align_block_size
+  description: Aligns token distribution across experts to the requested block size.
+  for:
+  - moe_align_block_size
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - beta: '0.4'
 - id: moe_align_block_size_triton
   description: 'Aligns the token distribution across experts to be compatible with
     block size
