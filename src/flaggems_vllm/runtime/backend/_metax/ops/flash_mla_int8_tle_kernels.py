@@ -50,6 +50,7 @@ def scores_tle_kernel(
     H: tl.constexpr,
     SQ: tl.constexpr,
     CAP: tl.constexpr,
+    CACHE_TOKENS: tl.constexpr,
     SPLITS: tl.constexpr,
     SCALE_LOG2: tl.constexpr,
     IS_SPARSE: tl.constexpr,
@@ -59,6 +60,7 @@ def scores_tle_kernel(
     DIRECT_EXP: tl.constexpr,
     REPAIR_ONLY: tl.constexpr,
     HAS_BATCH_ORDER: tl.constexpr,
+    USE_SEL: tl.constexpr,
     QK_MMA: tl.constexpr,
     ROPE_MMA: tl.constexpr,
     QT_COPY: tl.constexpr,
@@ -66,6 +68,8 @@ def scores_tle_kernel(
     K_SHARED: tl.constexpr,
     R_SHARED: tl.constexpr,
     U16_STORE: tl.constexpr,
+    PE_LIN: tl.constexpr,
+    I32_ADDR: tl.constexpr = False,
 ):
     split = tl.program_id(0)
     head_tile = tl.program_id(1)
@@ -83,7 +87,9 @@ def scores_tle_kernel(
     ws_b = local_b
     merged: tl.constexpr = H * SQ
     heads = head_tile * 64 + tl.arange(0, 64)
-    q_row = batch.to(tl.int64) * merged + heads
+    q_row = (
+        (batch * merged + heads) if I32_ADDR else (batch.to(tl.int64) * merged + heads)
+    )
     d128 = tl.arange(0, 128)
     d64 = tl.arange(0, 64)
     tokens = tl.arange(0, 64)
@@ -131,58 +137,68 @@ def scores_tle_kernel(
         pages = tl.cdiv(length, 64)
     if CAUSAL:
         bound = tl.maximum(length - SQ + (heads // H) + 1, 0)
-    begin = pages * split // SPLITS
-    end = pages * (split + 1) // SPLITS
     max_pages: tl.constexpr = CAP // 64
+    if SPLITS == 1:
+        begin = 0
+        end = pages
+    else:
+        begin = pages * split // SPLITS
+        end = pages * (split + 1) // SPLITS
 
-    k_sm0 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
     k_sm1 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
-    if HAS_ROPE:
-        r_sm = tle.gpu.alloc((64, 64), QR.dtype.element_ty, layout=R_SHARED)
     if DIRECT_EXP:
-        den_acc = tle.gpu.set_layout(tl.zeros((64, 64), tl.float32), QK_MMA)
+        split_den = tl.zeros((64,), tl.float32)
         split_tot_exp = tl.full((64,), -1000000.0, tl.float32)
     else:
         split_max = tl.full((64,), -float("inf"), tl.float32)
         split_tot_exp = tl.full((64,), -1000000.0, tl.float32)
         split_den = tl.zeros((64,), tl.float32)
 
-    c_off = (
-        ((heads[None, :] // 16) * 16 + (tokens[:, None] // 4)) * 16
-        + (heads[None, :] % 16)
-    ) * 4 + (tokens[:, None] % 4)
     for page_idx in range(begin, end):
+        k_sm0 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
         if IS_SPARSE:
+            tbl_idx = (
+                (batch * TABLE_STRIDE + page_idx * 64 + tokens)
+                if I32_ADDR
+                else (batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens)
+            )
             if RAW_INDICES:
-                tok = tl.load(
-                    Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens
-                )
-                ks_raw = tl.load(
-                    SelScales
-                    + batch.to(tl.int64) * TABLE_STRIDE
-                    + page_idx * 64
-                    + tokens
-                )
-                valid = ks_raw >= 0.0
-                ks = tl.where(valid, ks_raw, 0.0)
-                safe = tl.where(valid, tok, 0).to(tl.int64)
+                tok = tl.load(Table + tbl_idx)
+                if USE_SEL:
+                    ks_raw = tl.load(SelScales + tbl_idx)
+                    valid = ks_raw >= 0.0
+                    ks = tl.where(valid, ks_raw, 0.0)
+                    safe = tl.where(valid, tok, 0)
+                else:
+                    valid = (tok >= 0) & (tok < CACHE_TOKENS)
+                    safe = tl.where(valid, tok, 0)
+                    ks = tl.load(
+                        KS + (safe if I32_ADDR else safe.to(tl.int64)),
+                        mask=valid,
+                        other=0.0,
+                    )
             else:
                 valid = page_idx * 64 + tokens < length
-                tok = tl.load(
-                    Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens,
+                tok = tl.load(Table + tbl_idx, mask=valid, other=0)
+                safe = tl.where(valid, tok, 0)
+                ks = tl.load(
+                    KS + (safe if I32_ADDR else safe.to(tl.int64)),
                     mask=valid,
-                    other=0,
+                    other=0.0,
                 )
-                safe = tl.where(valid, tok, 0).to(tl.int64)
-                ks = tl.load(KS + safe, mask=valid, other=0.0)
-            row_off = safe * 512
+            safe_idx = safe if I32_ADDR else safe.to(tl.int64)
+            row_off = safe_idx * 512
         else:
-            pg = tl.load(Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx).to(
-                tl.int64
+            pg_off = (
+                (batch * TABLE_STRIDE + page_idx)
+                if I32_ADDR
+                else (batch.to(tl.int64) * TABLE_STRIDE + page_idx)
             )
+            pg = tl.load(Table + pg_off)
+            pg_idx = pg if I32_ADDR else pg.to(tl.int64)
             valid = page_idx * 64 + tokens < length
-            row_off = (pg * 64 + tokens) * 512
-            ks = tl.load(KS + pg * 64 + tokens, mask=valid, other=0.0)
+            row_off = (pg_idx * 64 + tokens) * 512
+            ks = tl.load(KS + pg_idx * 64 + tokens, mask=valid, other=0.0)
         tle.gpu.copy(
             KV + row_off[:, None] + 0 + d128[None, :],
             k_sm0,
@@ -198,23 +214,6 @@ def scores_tle_kernel(
             mask=valid[:, None],
             is_async=True,
         )
-        if HAS_ROPE:
-            if IS_SPARSE:
-                tle.gpu.copy(
-                    KR + safe[:, None] * 64 + d64[None, :],
-                    r_sm,
-                    (64, 64),
-                    mask=valid[:, None],
-                    is_async=True,
-                )
-            else:
-                tle.gpu.copy(
-                    KR + (pg * 64 + tokens[:, None]) * 64 + d64[None, :],
-                    r_sm,
-                    (64, 64),
-                    mask=valid[:, None],
-                    is_async=True,
-                )
         tle.gpu.async_commit_group()
         tle.gpu.async_wait_group(1)
         tle.gpu.metax.barrier()
@@ -247,15 +246,6 @@ def scores_tle_kernel(
             ),
             QK_MMA,
         )
-        if HAS_ROPE:
-            rope_s = tle.gpu.set_layout(
-                tl.dot(
-                    tle.gpu.set_layout(r_sm.load(), ROPE_OP_A),
-                    qrt,
-                    tl.zeros((64, 64), tl.float32),
-                ),
-                ROPE_MMA,
-            )
         tle.gpu.metax.barrier_shared()
         tle.gpu.copy(
             KV + row_off[:, None] + 384 + d128[None, :],
@@ -276,8 +266,31 @@ def scores_tle_kernel(
             ),
             QK_MMA,
         )
-        tle.gpu.async_wait_group(0)
-        tle.gpu.metax.barrier()
+        if HAS_ROPE:
+            tle.gpu.metax.barrier_shared()
+            r_sm = tle.gpu.alloc((64, 64), QR.dtype.element_ty, layout=R_SHARED)
+            if IS_SPARSE:
+                tle.gpu.copy(
+                    KR + safe_idx[:, None] * 64 + d64[None, :],
+                    r_sm,
+                    (64, 64),
+                    mask=valid[:, None],
+                    is_async=True,
+                )
+            else:
+                tle.gpu.copy(
+                    KR + (pg_idx * 64 + tokens[:, None]) * 64 + d64[None, :],
+                    r_sm,
+                    (64, 64),
+                    mask=valid[:, None],
+                    is_async=True,
+                )
+            tle.gpu.async_commit_group()
+            tle.gpu.async_wait_group(1)
+            tle.gpu.metax.barrier()
+        else:
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
         qk = tle.gpu.set_layout(
             tl.dot(
                 tle.gpu.set_layout(k_sm1.load(), QK_OP_A),
@@ -287,8 +300,21 @@ def scores_tle_kernel(
             ),
             QK_MMA,
         )
-        tle.gpu.metax.barrier_shared()
-        score_f = qk.to(tl.float32) + rope_s if HAS_ROPE else qk.to(tl.float32)
+        if HAS_ROPE:
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
+            score_f = tle.gpu.set_layout(
+                tl.dot(
+                    tle.gpu.set_layout(r_sm.load(), ROPE_OP_A),
+                    qrt,
+                    tle.gpu.set_layout(qk.to(tl.float32), ROPE_MMA),
+                ),
+                ROPE_MMA,
+            )
+            tle.gpu.metax.barrier_shared()
+        else:
+            tle.gpu.metax.barrier_shared()
+            score_f = qk.to(tl.float32)
         if CAUSAL:
             attend = (page_idx * 64 + tokens[:, None]) < bound[None, :]
             scores = tl.where(
@@ -298,25 +324,31 @@ def scores_tle_kernel(
             scores = tl.where(
                 valid[:, None], score_f * qs[None, :] * ks[:, None], -float("inf")
             )
+        c_off = (
+            ((heads[None, :] // 16) * 16 + (tokens[:, None] // 4)) * 16
+            + (heads[None, :] % 16)
+        ) * 4 + (tokens[:, None] % 4)
+        ws_page = (
+            (ws_b * max_pages + page_idx)
+            if I32_ADDR
+            else (ws_b.to(tl.int64) * max_pages + page_idx)
+        )
+        page_base = ws_page * merged * 64
+        pe_ptr = tle.gpu.set_layout(
+            PageExp + ws_page * merged + heads,
+            PE_LIN,
+        )
         if DIRECT_EXP:
             probs = tl.exp2(scores)
-            den_acc += probs
+            split_den += tl.sum(probs, axis=0)
             weighted = probs * ks[:, None]
             ppeak = tl.max(weighted, axis=0)
             bits = ppeak.to(tl.uint32, bitcast=True)
-            exp_i = tl.maximum(
-                ((bits >> 23).to(tl.int32) - 127 - 14)
-                + (((bits & 0x7FFFFF) > 0x7E0000).to(tl.int32)),
-                -100,
-            )
+            exp_i = tl.maximum(((bits + 0x00020000) >> 23).to(tl.int32) - 141, -100)
             inv_ps = (((127 - exp_i).to(tl.uint32)) << 23).to(tl.float32, bitcast=True)
             u16 = (weighted * inv_ps[None, :] + 0.5).to(tl.uint16)
-            page_base = (ws_b.to(tl.int64) * max_pages + page_idx) * merged * 64
             tl.store(tle.gpu.set_layout(ScoresU16 + page_base + c_off, U16_STORE), u16)
-            tl.store(
-                PageExp + (ws_b.to(tl.int64) * max_pages + page_idx) * merged + heads,
-                exp_i,
-            )
+            tl.store(pe_ptr, exp_i)
             split_tot_exp = tl.maximum(split_tot_exp, exp_i.to(tl.float32))
         else:
             pmax_raw = tl.max(scores, axis=0)
@@ -331,20 +363,12 @@ def scores_tle_kernel(
             weighted = probs * ks[:, None]
             ppeak = tl.max(weighted, axis=0)
             bits = ppeak.to(tl.uint32, bitcast=True)
-            exp_i = tl.maximum(
-                ((bits >> 23).to(tl.int32) - 127 - 14)
-                + (((bits & 0x7FFFFF) > 0x7E0000).to(tl.int32)),
-                -100,
-            )
+            exp_i = tl.maximum(((bits + 0x00020000) >> 23).to(tl.int32) - 141, -100)
             inv_ps = (((127 - exp_i).to(tl.uint32)) << 23).to(tl.float32, bitcast=True)
             u16 = (weighted * inv_ps[None, :] + 0.5).to(tl.uint16)
-            page_base = (ws_b.to(tl.int64) * max_pages + page_idx) * merged * 64
             tl.store(tle.gpu.set_layout(ScoresU16 + page_base + c_off, U16_STORE), u16)
             tot_exp_i = tl.where(has_valid, pmax_i + exp_i, -1000000)
-            tl.store(
-                PageExp + (ws_b.to(tl.int64) * max_pages + page_idx) * merged + heads,
-                tot_exp_i,
-            )
+            tl.store(pe_ptr, tot_exp_i)
             raised = tl.maximum(split_max, pmax)
             safe_r = tl.where(raised == -float("inf"), 0.0, raised)
             split_den = split_den * tl.exp2(split_max - safe_r) + psum * tl.exp2(
@@ -353,22 +377,32 @@ def scores_tle_kernel(
             split_tot_exp = tl.maximum(split_tot_exp, tot_exp_i.to(tl.float32))
             split_max = raised
 
+    sp_ep = tl.program_id(0)
+    ht_ep = tl.program_id(1)
+    lb_ep = tl.program_id(2)
+    h_ep = ht_ep * 64 + tl.arange(0, 64)
     if SPLITS == 1:
+        b_ep = (
+            tl.load(BatchOrder + lb_ep + B_OFFSET)
+            if HAS_BATCH_ORDER
+            else (lb_ep + B_OFFSET)
+        )
         if DIRECT_EXP:
-            den = tl.sum(den_acc, axis=0)
             g_exp_i = tl.maximum(split_tot_exp, -100.0).to(tl.int32)
-            osc = tl.exp2(g_exp_i.to(tl.float32)) / tl.where(den > 0.0, den, 1.0)
-            lse = tl.where(den > 0.0, tl.log(den), float("inf"))
-            bad_head = (begin < end) & (
-                (den <= 1e-3)
-                | (den >= 1e14)
-                | (den != den)
+            osc = tl.exp2(g_exp_i.to(tl.float32)) / tl.where(
+                split_den > 0.0, split_den, 1.0
+            )
+            lse = tl.where(split_den > 0.0, tl.log(split_den), float("inf"))
+            bad_head = (split_tot_exp > -999999.0) & (
+                (split_den <= 1e-3)
+                | (split_den >= 1e14)
+                | (split_den != split_den)
                 | (split_tot_exp > 80.0)
                 | (split_tot_exp < -80.0)
             )
-            bad_ptr = RowBad + local_b * tl.num_programs(1) + head_tile
+            bad_ptr = RowBad + lb_ep * tl.num_programs(1) + ht_ep
             tl.store(
-                bad_ptr + tl.zeros((64,), tl.int32),
+                tle.gpu.set_layout(bad_ptr + tl.zeros((64,), tl.int32), PE_LIN),
                 tl.full((64,), 1, tl.int32),
                 mask=bad_head,
             )
@@ -384,43 +418,63 @@ def scores_tle_kernel(
                 float("inf"),
             )
             if REPAIR_ONLY:
-                tl.store(RowBad + local_b * tl.num_programs(1) + head_tile, 0)
-        tl.store(GlobalExp + ws_b.to(tl.int64) * merged + heads, g_exp_i)
-        tl.store(OutputScale + ws_b.to(tl.int64) * merged + heads, osc)
-        tl.store(LSE + (batch.to(tl.int64) * H + heads % H) * SQ + heads // H, lse)
+                tl.store(RowBad + lb_ep * tl.num_programs(1) + ht_ep, 0)
+        tl.store(
+            tle.gpu.set_layout(GlobalExp + lb_ep.to(tl.int64) * merged + h_ep, PE_LIN),
+            g_exp_i,
+        )
+        tl.store(
+            tle.gpu.set_layout(
+                OutputScale + lb_ep.to(tl.int64) * merged + h_ep, PE_LIN
+            ),
+            osc,
+        )
+        tl.store(
+            tle.gpu.set_layout(
+                LSE + (b_ep.to(tl.int64) * H + h_ep % H) * SQ + h_ep // H, PE_LIN
+            ),
+            lse,
+        )
     else:
-        st_off = (ws_b.to(tl.int64) * SPLITS + split) * 3 * merged + heads
+        st_off = (lb_ep.to(tl.int64) * SPLITS + sp_ep) * 3 * merged + h_ep
         if DIRECT_EXP:
-            den = tl.sum(den_acc, axis=0)
-            smax = tl.where(den > 0.0, 0.0, -float("inf"))
-            tl.store(SplitStats + st_off, smax)
-            tl.store(SplitStats + st_off + merged, split_tot_exp)
-            tl.store(SplitStats + st_off + 2 * merged, den)
-            bad_head = (begin < end) & (
-                (den <= 1e-3)
-                | (den >= 1e14)
-                | (den != den)
+            smax = tl.where(split_den > 0.0, 0.0, -float("inf"))
+            tl.store(tle.gpu.set_layout(SplitStats + st_off, PE_LIN), smax)
+            tl.store(
+                tle.gpu.set_layout(SplitStats + st_off + merged, PE_LIN), split_tot_exp
+            )
+            tl.store(
+                tle.gpu.set_layout(SplitStats + st_off + 2 * merged, PE_LIN), split_den
+            )
+            bad_head = (split_tot_exp > -999999.0) & (
+                (split_den <= 1e-3)
+                | (split_den >= 1e14)
+                | (split_den != split_den)
                 | (split_tot_exp > 80.0)
                 | (split_tot_exp < -80.0)
             )
             bad_ptr = (
                 RowBad
-                + (split * tl.num_programs(2) + local_b) * tl.num_programs(1)
-                + head_tile
+                + (sp_ep * tl.num_programs(2) + lb_ep) * tl.num_programs(1)
+                + ht_ep
             )
             tl.store(
-                bad_ptr + tl.zeros((64,), tl.int32),
+                tle.gpu.set_layout(bad_ptr + tl.zeros((64,), tl.int32), PE_LIN),
                 tl.full((64,), 1, tl.int32),
                 mask=bad_head,
             )
         else:
-            tl.store(SplitStats + st_off, split_max)
-            tl.store(SplitStats + st_off + merged, split_tot_exp)
-            tl.store(SplitStats + st_off + 2 * merged, split_den)
+            tl.store(tle.gpu.set_layout(SplitStats + st_off, PE_LIN), split_max)
+            tl.store(
+                tle.gpu.set_layout(SplitStats + st_off + merged, PE_LIN), split_tot_exp
+            )
+            tl.store(
+                tle.gpu.set_layout(SplitStats + st_off + 2 * merged, PE_LIN), split_den
+            )
             if REPAIR_ONLY:
-                bad_idx = (split * tl.num_programs(2) + local_b) * tl.num_programs(
+                bad_idx = (sp_ep * tl.num_programs(2) + lb_ep) * tl.num_programs(
                     1
-                ) + head_tile
+                ) + ht_ep
                 tl.store(RowBad + bad_idx, 0)
 
 
@@ -436,24 +490,25 @@ def _load_rebase_p32_swar(
     heads,
     c_off_u32,
     U32_LOAD: tl.constexpr,
+    I32_ADDR: tl.constexpr = False,
 ):
-    page_base_u32 = (ws_b.to(tl.int64) * max_pages + page_idx) * merged * 32
+    ws_page = (
+        (ws_b * max_pages + page_idx)
+        if I32_ADDR
+        else (ws_b.to(tl.int64) * max_pages + page_idx)
+    )
+    page_base_u32 = ws_page * merged * 32
     packed = tl.load(
         tle.gpu.set_layout(ScoresU32 + page_base_u32 + c_off_u32, U32_LOAD)
     )
-    p_exp = tl.load(
-        PageExp + (ws_b.to(tl.int64) * max_pages + page_idx) * merged + heads
-    )
+    p_exp = tl.load(PageExp + ws_page * merged + heads)
     shift = tl.minimum(tl.maximum(g_exp - p_exp, 0), 16).to(tl.uint32)
     bias = ((1 << shift) >> 1) * 0x10001
     mask = (0xFFFF >> shift) * 0x10001
-    reb = (((packed + bias[:, None]) >> shift[:, None]) & mask[:, None]) + 0x00800080
-    lo16 = (reb & 0xFFFF).to(tl.int32)
-    hi16 = (reb >> 16).to(tl.int32)
-    p_hi = tl.join((lo16 >> 8).to(tl.int8), (hi16 >> 8).to(tl.int8)).reshape(64, 64)
-    p_lo = tl.join(
-        ((lo16 & 255) - 128).to(tl.int8), ((hi16 & 255) - 128).to(tl.int8)
-    ).reshape(64, 64)
+    val = ((packed + bias[:, None]) >> shift[:, None]) & mask[:, None]
+    reb = val + 0x00800080
+    p_hi = tl.join((reb >> 8).to(tl.int8), (reb >> 24).to(tl.int8)).reshape(64, 64)
+    p_lo = tl.join(val.to(tl.int8), (val >> 16).to(tl.int8)).reshape(64, 64)
     return p_hi, p_lo
 
 
@@ -468,24 +523,37 @@ def _load_kv_page_rows(
     CACHE_TOKENS: tl.constexpr,
     IS_SPARSE: tl.constexpr,
     RAW_INDICES: tl.constexpr,
+    I32_ADDR: tl.constexpr = False,
 ):
     if IS_SPARSE and RAW_INDICES:
-        tok = tl.load(
-            Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens
+        tbl_off = (
+            (batch * TABLE_STRIDE + page_idx * 64 + tokens)
+            if I32_ADDR
+            else (batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens)
         )
+        tok = tl.load(Table + tbl_off)
         valid = (tok >= 0) & (tok < CACHE_TOKENS)
-        return tl.where(valid, tok, 0).to(tl.int64) * 512, valid
+        safe = tl.where(valid, tok, 0)
+        return (safe if I32_ADDR else safe.to(tl.int64)) * 512, valid
     if IS_SPARSE:
-        valid = page_idx * 64 + tokens < length
-        tok = tl.load(
-            Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens,
-            mask=valid,
-            other=0,
+        tbl_off = (
+            (batch * TABLE_STRIDE + page_idx * 64 + tokens)
+            if I32_ADDR
+            else (batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens)
         )
-        return tl.where(valid, tok, 0).to(tl.int64) * 512, valid
-    pg = tl.load(Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx).to(tl.int64)
+        valid = page_idx * 64 + tokens < length
+        tok = tl.load(Table + tbl_off, mask=valid, other=0)
+        safe = tl.where(valid, tok, 0)
+        return (safe if I32_ADDR else safe.to(tl.int64)) * 512, valid
+    pg_off = (
+        (batch * TABLE_STRIDE + page_idx)
+        if I32_ADDR
+        else (batch.to(tl.int64) * TABLE_STRIDE + page_idx)
+    )
+    pg = tl.load(Table + pg_off)
+    pg_idx = pg if I32_ADDR else pg.to(tl.int64)
     valid = page_idx * 64 + tokens < length
-    return (pg * 64 + tokens) * 512, valid
+    return (pg_idx * 64 + tokens) * 512, valid
 
 
 @libentry()
@@ -521,18 +589,18 @@ def values_tle_db_swar_kernel(
     V_LDS: tl.constexpr,
     P_SHARED: tl.constexpr,
     U32_LOAD: tl.constexpr,
+    I32_ADDR: tl.constexpr = False,
 ):
     v_tile = tl.program_id(0)
     head_tile = tl.program_id(1)
     job = tl.program_id(2)
-    if HAS_BATCH_ORDER:
-        local_b = job // SPLITS
-        split = job % SPLITS
-        batch = tl.load(BatchOrder + local_b + B_OFFSET)
-    else:
-        local_b = job % B_CHUNK
-        split = job // B_CHUNK
-        batch = local_b + B_OFFSET
+    local_b = job // SPLITS
+    split = job % SPLITS
+    batch = (
+        tl.load(BatchOrder + local_b + B_OFFSET)
+        if HAS_BATCH_ORDER
+        else (local_b + B_OFFSET)
+    )
     ws_b = local_b
     merged: tl.constexpr = H * SQ
     WM: tl.constexpr = VDIM // 64
@@ -548,8 +616,12 @@ def values_tle_db_swar_kernel(
     else:
         length = tl.load(Lengths + batch)
         pages = tl.cdiv(length, 64)
-    begin = pages * split // SPLITS
-    end = pages * (split + 1) // SPLITS
+    if SPLITS == 1:
+        begin = 0
+        end = pages
+    else:
+        begin = pages * split // SPLITS
+        end = pages * (split + 1) // SPLITS
     max_pages: tl.constexpr = CAP // 64
 
     if FOLD_SC_SPLITS > 0:
@@ -594,7 +666,14 @@ def values_tle_db_swar_kernel(
             tl.store(OutputScale + ws_b.to(tl.int64) * merged + heads, osc_store)
             tl.store(LSE + (batch.to(tl.int64) * H + heads % H) * SQ + heads // H, lse)
     else:
-        g_exp = tl.load(GlobalExp + ws_b.to(tl.int64) * merged + heads)
+        g_exp = tl.load(
+            GlobalExp
+            + (
+                (ws_b * merged + heads)
+                if I32_ADDR
+                else (ws_b.to(tl.int64) * merged + heads)
+            )
+        )
 
     v_sm = tle.gpu.alloc((64, VDIM), tl.int8, layout=K_SHARED)
     p_hi0 = tle.gpu.alloc((64, 64), tl.int8, layout=P_SHARED)
@@ -619,6 +698,7 @@ def values_tle_db_swar_kernel(
             CACHE_TOKENS,
             IS_SPARSE,
             RAW_INDICES,
+            I32_ADDR,
         )
         tle.gpu.copy(
             KV + row0[:, None] + dims[None, :],
@@ -639,6 +719,7 @@ def values_tle_db_swar_kernel(
             heads,
             c_off_u32,
             U32_LOAD,
+            I32_ADDR,
         )
         p_hi0.store(hi_f)
         p_lo0.store(lo_f)
@@ -649,21 +730,6 @@ def values_tle_db_swar_kernel(
     while p_idx < end:
         has1 = p_idx + 1 < end
         nxt1 = tl.where(has1, p_idx + 1, p_idx)
-        if has1:
-            hi_n, lo_n = _load_rebase_p32_swar(
-                ScoresU32,
-                PageExp,
-                g_exp,
-                ws_b,
-                nxt1,
-                max_pages,
-                merged,
-                heads,
-                c_off_u32,
-                U32_LOAD,
-            )
-            p_hi1.store(hi_n)
-            p_lo1.store(lo_n)
         vt_op = tle.gpu.set_layout(
             tle.gpu.set_layout(v_sm.load(), V_LDS)
             .reshape(64, WM, 16, 4)
@@ -683,6 +749,7 @@ def values_tle_db_swar_kernel(
                 CACHE_TOKENS,
                 IS_SPARSE,
                 RAW_INDICES,
+                I32_ADDR,
             )
             tle.gpu.copy(
                 KV + row1[:, None] + dims[None, :],
@@ -694,6 +761,7 @@ def values_tle_db_swar_kernel(
             tle.gpu.async_commit_group()
         pt_hi = tle.gpu.set_layout(tl.trans(p_hi0.load()), PV_OP_B)
         pt_lo = tle.gpu.set_layout(tl.trans(p_lo0.load()), PV_OP_B)
+        tle.gpu.metax.iglp(0)
         acc_hi = tle.gpu.set_layout(
             tl.dot(vt_op, pt_hi, acc_hi, out_dtype=tl.int32), PV_MMA
         )
@@ -701,25 +769,25 @@ def values_tle_db_swar_kernel(
             tl.dot(vt_op, pt_lo, acc_lo, out_dtype=tl.int32), PV_MMA
         )
         if has1:
+            hi_n, lo_n = _load_rebase_p32_swar(
+                ScoresU32,
+                PageExp,
+                g_exp,
+                ws_b,
+                nxt1,
+                max_pages,
+                merged,
+                heads,
+                c_off_u32,
+                U32_LOAD,
+                I32_ADDR,
+            )
+            p_hi1.store(hi_n)
+            p_lo1.store(lo_n)
             tle.gpu.async_wait_group(0)
             tle.gpu.metax.barrier()
             has2 = p_idx + 2 < end
             nxt2 = tl.where(has2, p_idx + 2, nxt1)
-            if has2:
-                hi_n2, lo_n2 = _load_rebase_p32_swar(
-                    ScoresU32,
-                    PageExp,
-                    g_exp,
-                    ws_b,
-                    nxt2,
-                    max_pages,
-                    merged,
-                    heads,
-                    c_off_u32,
-                    U32_LOAD,
-                )
-                p_hi0.store(hi_n2)
-                p_lo0.store(lo_n2)
             vt_op2 = tle.gpu.set_layout(
                 tle.gpu.set_layout(v_sm.load(), V_LDS)
                 .reshape(64, WM, 16, 4)
@@ -739,6 +807,7 @@ def values_tle_db_swar_kernel(
                     CACHE_TOKENS,
                     IS_SPARSE,
                     RAW_INDICES,
+                    I32_ADDR,
                 )
                 tle.gpu.copy(
                     KV + row2[:, None] + dims[None, :],
@@ -750,6 +819,7 @@ def values_tle_db_swar_kernel(
                 tle.gpu.async_commit_group()
             pt_hi2 = tle.gpu.set_layout(tl.trans(p_hi1.load()), PV_OP_B)
             pt_lo2 = tle.gpu.set_layout(tl.trans(p_lo1.load()), PV_OP_B)
+            tle.gpu.metax.iglp(0)
             acc_hi = tle.gpu.set_layout(
                 tl.dot(vt_op2, pt_hi2, acc_hi, out_dtype=tl.int32), PV_MMA
             )
@@ -757,6 +827,21 @@ def values_tle_db_swar_kernel(
                 tl.dot(vt_op2, pt_lo2, acc_lo, out_dtype=tl.int32), PV_MMA
             )
             if has2:
+                hi_n2, lo_n2 = _load_rebase_p32_swar(
+                    ScoresU32,
+                    PageExp,
+                    g_exp,
+                    ws_b,
+                    nxt2,
+                    max_pages,
+                    merged,
+                    heads,
+                    c_off_u32,
+                    U32_LOAD,
+                    I32_ADDR,
+                )
+                p_hi0.store(hi_n2)
+                p_lo0.store(lo_n2)
                 tle.gpu.async_wait_group(0)
                 tle.gpu.metax.barrier()
         p_idx += 2
@@ -766,7 +851,14 @@ def values_tle_db_swar_kernel(
         osc = (
             osc_folded
             if FOLD_SC_SPLITS > 0
-            else tl.load(OutputScale + ws_b.to(tl.int64) * merged + heads)
+            else tl.load(
+                OutputScale
+                + (
+                    (ws_b * merged + heads)
+                    if I32_ADDR
+                    else (ws_b.to(tl.int64) * merged + heads)
+                )
+            )
         )
         out_t = (
             (out_f * osc[None, :])
@@ -812,6 +904,7 @@ def fused_tle_32kb_w4_kernel(
     H: tl.constexpr,
     SQ: tl.constexpr,
     CAP: tl.constexpr,
+    CACHE_TOKENS: tl.constexpr,
     SPLITS: tl.constexpr,
     SCALE_LOG2: tl.constexpr,
     BH: tl.constexpr,
@@ -820,6 +913,7 @@ def fused_tle_32kb_w4_kernel(
     HAS_ROPE: tl.constexpr,
     CAUSAL: tl.constexpr,
     HAS_BATCH_ORDER: tl.constexpr,
+    USE_SEL: tl.constexpr,
     QK_MMA: tl.constexpr,
     PV_MMA: tl.constexpr,
     ROPE_MMA: tl.constexpr,
@@ -829,6 +923,7 @@ def fused_tle_32kb_w4_kernel(
     R_SHARED: tl.constexpr,
     P_SHARED: tl.constexpr,
     V_LDS: tl.constexpr,
+    EXACT_STEP: tl.constexpr = 0,
 ):
     head_tile = tl.program_id(0)
     split = tl.program_id(1)
@@ -888,17 +983,23 @@ def fused_tle_32kb_w4_kernel(
         pages = tl.cdiv(length, 64)
     if CAUSAL:
         bound = tl.maximum(length - SQ + (heads // H) + 1, 0)
-    begin = pages * split // SPLITS
-    end = pages * (split + 1) // SPLITS
+    if EXACT_STEP > 0:
+        begin = split * EXACT_STEP
+        end = begin + EXACT_STEP
+    else:
+        begin = pages * split // SPLITS
+        end = pages * (split + 1) // SPLITS
 
     acc0 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
     acc1 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
     acc2 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
     acc3 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
-    rden = tl.zeros((BH,), tl.float32)
+    acc_p = tle.gpu.set_layout(tl.zeros((64, BH), tl.float32), QK_MMA)
     rmax = tl.full((BH,), -float("inf"), tl.float32)
 
-    for page_idx in range(begin, end):
+    loop_n = EXACT_STEP if EXACT_STEP > 0 else (end - begin)
+    for step in range(0, loop_n):
+        page_idx = begin + step
         k_sm0 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
         k_sm1 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
         k_sm2 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
@@ -908,15 +1009,20 @@ def fused_tle_32kb_w4_kernel(
                 tok = tl.load(
                     Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx * 64 + tokens
                 )
-                ks_raw = tl.load(
-                    SelScales
-                    + batch.to(tl.int64) * TABLE_STRIDE
-                    + page_idx * 64
-                    + tokens
-                )
-                valid = ks_raw >= 0.0
-                ks = tl.where(valid, ks_raw, 0.0)
-                safe_t = tl.where(valid, tok, 0).to(tl.int64)
+                if USE_SEL:
+                    ks_raw = tl.load(
+                        SelScales
+                        + batch.to(tl.int64) * TABLE_STRIDE
+                        + page_idx * 64
+                        + tokens
+                    )
+                    valid = ks_raw >= 0.0
+                    ks = tl.where(valid, ks_raw, 0.0)
+                    safe_t = tl.where(valid, tok, 0).to(tl.int64)
+                else:
+                    valid = (tok >= 0) & (tok < CACHE_TOKENS)
+                    safe_t = tl.where(valid, tok, 0).to(tl.int64)
+                    ks = tl.load(KS + safe_t, mask=valid, other=0.0)
             else:
                 valid = page_idx * 64 + tokens < length
                 tok = tl.load(
@@ -1063,24 +1169,20 @@ def fused_tle_32kb_w4_kernel(
         safe = tl.where(nmax == -float("inf"), 0.0, nmax)
         probs = tl.exp2(scores - safe[None, :])
         alpha = tl.exp2(rmax - safe)
-        rden = rden * alpha + tl.sum(probs, axis=0)
+        acc_p = acc_p * alpha[None, :] + probs
         rmax = nmax
         weighted = probs * ks[:, None]
         ppeak = tl.max(weighted, axis=0)
         bits = ppeak.to(tl.uint32, bitcast=True)
-        exp_i = tl.maximum(
-            ((bits >> 23).to(tl.int32) - 127 - 14)
-            + (((bits & 0x7FFFFF) > 0x7E0000).to(tl.int32)),
-            -100,
-        )
+        exp_i = tl.maximum(((bits + 0x00020000) >> 23).to(tl.int32) - 141, -100)
         pscale = (((exp_i + 127).to(tl.uint32)) << 23).to(tl.float32, bitcast=True)
         inv_ps = (((127 - exp_i).to(tl.uint32)) << 23).to(tl.float32, bitcast=True)
-        q_bias = (weighted * inv_ps[None, :] + 128.5).to(tl.int32)
+        q_val = (weighted * inv_ps[None, :] + 0.5).to(tl.int32)
         tle.gpu.metax.barrier_shared()
         p_hi_sm = tle.gpu.alloc((BH, 64), tl.int8, layout=P_SHARED)
         p_lo_sm = tle.gpu.alloc((BH, 64), tl.int8, layout=P_SHARED)
-        p_hi_sm.store(tl.trans((q_bias >> 8).to(tl.int8)))
-        p_lo_sm.store(tl.trans(((q_bias & 255) - 128).to(tl.int8)))
+        p_hi_sm.store(tl.trans(((q_val + 128) >> 8).to(tl.int8)))
+        p_lo_sm.store(tl.trans(q_val.to(tl.int8)))
         tle.gpu.metax.barrier_shared()
         pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
         pt_lo = tle.gpu.set_layout(tl.trans(p_lo_sm.load()), PV_OP_B)
@@ -1151,6 +1253,7 @@ def fused_tle_32kb_w4_kernel(
         )
         tle.gpu.metax.barrier_shared()
 
+    rden = tl.sum(acc_p, axis=0)
     q_row = batch.to(tl.int64) * merged + heads
     if SPLITS == 1:
         inv_den = 1.0 / tl.where(rden > 0.0, rden, 1.0)

@@ -29,6 +29,8 @@ from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
     MAX_WORKSPACE_BYTES,
     STAGED_CHUNK_WORKSPACE_BYTES,
     TLEStagedWorkspace,
+    _capture_tle_launch,
+    _fast_launch_allowed,
     device_index_of,
     estimate_tle_staged_workspace_bytes,
     get_metax_tle_layouts,
@@ -38,6 +40,7 @@ from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
     make_split_workspace,
     merge_int8_partials,
     online_int8_mla_pv_step,
+    replay_tle_launch_plan,
     store_int8_mla_epilogue,
 )
 from flaggems_vllm.utils import libentry
@@ -266,51 +269,98 @@ def sparse_int8_mla_fallback_kernel(
     )
 
 
+def _use_sparse_tle_fused(rows: int, heads: int, capacity: int, has_rope: bool) -> bool:
+    """Return True when the 32 KB fused TLE kernel beats staged Scores+Values."""
+    if heads <= 32:
+        return True
+    if capacity <= 512 and rows <= 32:
+        return True
+    if not has_rope and rows <= 12 and capacity <= 1024:
+        return True
+    return not has_rope and rows <= 4
+
+
+def _largest_divisor_in_range(n: int, lo: int, hi: int) -> int:
+    for d in range(hi, lo - 1, -1):
+        if n % d == 0:
+            return d
+    return hi
+
+
 def _sparse_fused_splits(
     rows: int, heads: int, capacity: int, num_sms: int
 ) -> tuple[int, int]:
     """Return (head_tile, splits) for the 32 KB fused sparse TLE kernel."""
-    bh = heads if heads <= 32 else 32
+    if heads <= 32:
+        bh = heads
+    elif rows <= 4 and capacity <= 1024:
+        bh = 16
+    else:
+        bh = 32
     head_tiles = heads // bh
     max_pages = max(1, capacity // 64)
-    if capacity <= 128 and rows * head_tiles >= num_sms:
+    if capacity <= 128:
         return bh, 1
     if heads <= 32 and rows > 32:
         if rows > 256 or capacity < 256:
             return bh, 1
         return bh, max(1, min(4, max_pages))
     slots = 2 * num_sms
-    splits = max(1, min(16, max_pages, slots // max(1, rows * head_tiles)))
+    page_cap = max(1, max_pages // 2) if max_pages >= 4 else max_pages
+    max_sp = max(1, min(32, page_cap, slots // max(1, rows * head_tiles)))
+    splits = _largest_divisor_in_range(max_pages, max(1, max_sp // 2), max_sp)
     return bh, splits
 
 
 def _sparse_staged_schedule(
-    rows: int, heads: int, capacity: int, num_sms: int
-) -> tuple[int, int, int, int, int]:
-    """Return (score_splits, value_splits, vdim, fold_sc_splits, b_chunk)."""
+    rows: int, heads: int, capacity: int, has_rope: bool, num_sms: int
+) -> tuple[int, int, int, int, bool, bool, int]:
+    """Return (score_splits, value_splits, vdim, fold_sc_splits, use_direct_exp, use_sel, b_chunk)."""
     head_tiles = heads // 64
     max_pages = max(1, capacity // 64)
-    if rows * head_tiles < num_sms and capacity >= 512:
-        slots = 2 * num_sms
-        sc_sp = max(1, min(32, max_pages, slots // (rows * head_tiles)))
-        v_sp = max(
-            1,
-            min(
-                16,
-                max_pages,
-                (
-                    triton.cdiv(slots, rows * head_tiles * 2)
-                    if rows * head_tiles * 2 > slots // 2
-                    else slots // (rows * head_tiles * 2)
-                ),
-            ),
-        )
-        fold = sc_sp if (sc_sp > 1 and v_sp > 1) else 0
-        return sc_sp, v_sp, 256, fold, rows
+    sc_base = rows * head_tiles
+    sc_slots = (4 if not has_rope else 3) * num_sms
+    v_slots = 2 * num_sms
 
-    vdim = 512 if capacity >= 4096 else 256
+    if sc_base < num_sms and capacity >= 512:
+        use_sel = rows > 64
+        if sc_base <= 32:
+            max_sc = max(1, min(32, max_pages, sc_slots // sc_base))
+            sc_sp = _largest_divisor_in_range(
+                max_pages, max(1, (max_sc * 3) // 4), max_sc
+            )
+        elif max_pages >= 16 and max_pages % 8 == 0:
+            sc_sp = 8
+        else:
+            sc_sp = max(1, min(8, max_pages, sc_slots // sc_base))
+        v_base = sc_base * 2
+        if v_base <= v_slots // 2:
+            v_sp = max(
+                1,
+                min(16, max(1, max_pages // 3), v_slots // v_base),
+            )
+        else:
+            v_sp = 3 if max_pages >= 12 else 1
+        fold = sc_sp if (sc_sp > 1 and v_sp > 1) else 0
+        return sc_sp, v_sp, 256, fold, False, use_sel, rows
+
+    sc_sp = 1
+    if has_rope and sc_base <= 5 * num_sms and max_pages >= 16:
+        eff1 = sc_base / (triton.cdiv(sc_base, sc_slots) * sc_slots)
+        best_score = eff1 + 0.08
+        for cand in (2, 3):
+            eff_c = (cand * sc_base) / (
+                triton.cdiv(cand * sc_base, sc_slots) * sc_slots
+            )
+            score_c = eff_c - 0.09 * (cand - 1)
+            if score_c > best_score:
+                best_score = score_c
+                sc_sp = cand
+
+    fold = 0
+    use_direct_exp = sc_sp == 1 and capacity >= 2048 and rows > 512
     per_row_bytes = estimate_tle_staged_workspace_bytes(
-        1, heads, capacity, 1, 1, 0, True
+        1, heads, capacity, sc_sp, 1, fold, use_direct_exp
     )
     max_chunk = max(1, STAGED_CHUNK_WORKSPACE_BYTES // max(1, per_row_bytes))
     if rows <= max_chunk:
@@ -318,7 +368,7 @@ def _sparse_staged_schedule(
     else:
         wave = max(1, num_sms // head_tiles)
         b_chunk = min(rows, max(wave, (max_chunk // wave) * wave))
-    return 1, 1, vdim, 0, b_chunk
+    return sc_sp, 1, 256, fold, use_direct_exp, True, b_chunk
 
 
 class _SparseFallbackRunner:
@@ -415,6 +465,7 @@ class _TLEFusedSparseRunner:
         tensors: SparseMLATensors,
         scale: float,
         capacity: int,
+        cache_tokens: int,
         uses_raw_indices: bool,
         selected_scales: Optional[torch.Tensor],
         head_tile: int,
@@ -425,6 +476,7 @@ class _TLEFusedSparseRunner:
         self.tensors = tensors
         self.scale = scale
         self.capacity = capacity
+        self.cache_tokens = cache_tokens
         self.uses_raw_indices = uses_raw_indices
         self.selected_scales = selected_scales
         self.head_tile = head_tile
@@ -438,10 +490,17 @@ class _TLEFusedSparseRunner:
         self.partial, self.stats = make_split_workspace(
             splits, self.rows, self.heads, tensors.query_nope.device
         )
+        self._device_index = device_index_of(tensors.query_nope)
+        self._fast_plan: Optional[list] = None
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
+        allow_fast = _fast_launch_allowed()
+        if allow_fast and self._fast_plan is not None:
+            replay_tle_launch_plan(self._fast_plan, self._device_index)
+            return self.output, self.lse
         t = self.tensors
-        launch_tle_fused(
+        plan: Optional[list] = [] if allow_fast else None
+        ok = launch_tle_fused(
             q=t.query_nope,
             qr=t.query_rope if self.has_rope else None,
             kv=t.kv_nope,
@@ -470,7 +529,12 @@ class _TLEFusedSparseRunner:
             causal=False,
             layouts=self.layouts,
             num_stages=1,
+            pipeline="cpasync",
+            cache_tokens=self.cache_tokens,
+            scenario="",
+            fast_plan=plan,
         )
+        self._fast_plan = plan if ok and plan else None
         return self.output, self.lse
 
 
@@ -489,6 +553,7 @@ class _TLEStagedSparseRunner:
         value_splits: int,
         vdim: int,
         fold_sc_splits: int,
+        use_direct_exp: bool,
         b_chunk: int,
         output: torch.Tensor,
         lse: torch.Tensor,
@@ -512,7 +577,7 @@ class _TLEStagedSparseRunner:
             value_splits=value_splits,
             vdim=vdim,
             fold_sc_splits=fold_sc_splits,
-            use_direct_exp=score_splits == 1,
+            use_direct_exp=use_direct_exp,
             device=tensors.query_nope.device,
         )
 
@@ -587,13 +652,39 @@ class SparseMLAInt8PreparedHandle:
             self.table = torch.empty(
                 (rows, self.capacity // 64, 64), dtype=torch.int32, device=q.device
             )
+        has_rope = qr.shape[-1] > 0
+        has_tle = has_metax_commonir_tle()
+        use_fused = has_tle and _use_sparse_tle_fused(
+            rows, self.heads, self.capacity, has_rope
+        )
+        staged_cfg = None
+        if (
+            rows > 0
+            and self.heads > 0
+            and not self.empty_topk
+            and has_tle
+            and not use_fused
+        ):
+            num_sms = _get_num_sms(q.device)
+            staged_cfg = _sparse_staged_schedule(
+                rows, self.heads, self.capacity, has_rope, num_sms
+            )
+        needs_sel = (
+            self.uses_raw_indices
+            and rows > 0
+            and self.heads > 0
+            and not self.empty_topk
+            and (not has_tle or (staged_cfg is not None and staged_cfg[5]))
+        )
         self.selected_scales = (
             torch.empty((rows, self.capacity), dtype=torch.float32, device=q.device)
-            if (self.uses_raw_indices and rows > 0 and self.heads > 0)
+            if needs_sel
             else None
         )
         self.native = None
         self.needs_epilogue = False
+        self._device_index = device_index_of(q)
+        self._gather_plan: Optional[list] = None
         if rows > 0 and self.heads > 0 and not self.empty_topk:
             direct_out = out is not None and sink is None and out.data_ptr() % 16 == 0
             self.needs_epilogue = sink is not None or (
@@ -621,7 +712,7 @@ class SparseMLAInt8PreparedHandle:
                 lengths=self.counts,
             )
             num_sms = _get_num_sms(q.device)
-            if not has_metax_commonir_tle():
+            if not has_tle:
                 self.native = _SparseFallbackRunner(
                     native_tensors,
                     scale,
@@ -631,7 +722,7 @@ class SparseMLAInt8PreparedHandle:
                     native_out,
                     native_lse,
                 )
-            elif self.heads <= 32 or (rows <= 32 and self.capacity <= 1024):
+            elif use_fused:
                 bh, splits = _sparse_fused_splits(
                     rows, self.heads, self.capacity, num_sms
                 )
@@ -639,6 +730,7 @@ class SparseMLAInt8PreparedHandle:
                     native_tensors,
                     scale,
                     self.capacity,
+                    self.tokens,
                     self.uses_raw_indices,
                     self.selected_scales,
                     bh,
@@ -647,9 +739,7 @@ class SparseMLAInt8PreparedHandle:
                     native_lse,
                 )
             else:
-                sc_sp, v_sp, vdim, fold_sc, b_chunk = _sparse_staged_schedule(
-                    rows, self.heads, self.capacity, num_sms
-                )
+                sc_sp, v_sp, vdim, fold_sc, use_direct_exp, _, b_chunk = staged_cfg
                 self.native = _TLEStagedSparseRunner(
                     native_tensors,
                     scale,
@@ -661,6 +751,7 @@ class SparseMLAInt8PreparedHandle:
                     v_sp,
                     vdim,
                     fold_sc,
+                    use_direct_exp,
                     b_chunk,
                     native_out,
                     native_lse,
@@ -715,18 +806,29 @@ class SparseMLAInt8PreparedHandle:
                     num_warps=4,
                 )
             if self.selected_scales is not None:
-                count = self.indices.numel()
-                # Prepared calls can receive updated indices and scale values.
-                block = 128 if self.rows <= 32 else 512
-                gather_sparse_scales[(triton.cdiv(count, block),)](
-                    self.indices,
-                    self.native.tensors.kv_scale,
-                    self.selected_scales,
-                    count,
-                    self.tokens,
-                    block,
-                    num_warps=2 if block == 128 else 4,
-                )
+                allow_fast = _fast_launch_allowed()
+                if allow_fast and self._gather_plan is not None:
+                    replay_tle_launch_plan(self._gather_plan, self._device_index)
+                else:
+                    count = self.indices.numel()
+                    # Prepared calls can receive updated indices and scale values.
+                    block = 128 if self.rows <= 32 else 512
+                    plan: Optional[list] = [] if allow_fast else None
+                    ok = _capture_tle_launch(
+                        gather_sparse_scales,
+                        (triton.cdiv(count, block),),
+                        (
+                            self.indices,
+                            self.native.tensors.kv_scale,
+                            self.selected_scales,
+                            count,
+                            self.tokens,
+                            block,
+                        ),
+                        {"num_warps": 2 if block == 128 else 4},
+                        plan,
+                    )
+                    self._gather_plan = plan if ok and plan else None
             native_output, _ = self.native()
             if self.needs_epilogue:
                 sparse_output_epilogue[(self.rows, self.heads)](
@@ -816,18 +918,20 @@ def prepare_flash_mla_sparse_fwd_w8a8(
             )
             extra = fb_splits * rows * heads * (512 * 4 + 8) if fb_splits > 1 else 0
             fits = base_workspace + extra <= MAX_WORKSPACE_BYTES
-        elif heads <= 32 or (rows <= 32 and capacity <= 1024):
+        elif _use_sparse_tle_fused(rows, heads, capacity, q_rope.shape[-1] > 0):
             _, fused_splits = _sparse_fused_splits(rows, heads, capacity, num_sms)
             extra = (
                 fused_splits * rows * heads * (512 * 4 + 8) if fused_splits > 1 else 0
             )
             fits = base_workspace + extra <= MAX_WORKSPACE_BYTES
         else:
-            sc_sp, v_sp, _, fold_sc, b_chunk = _sparse_staged_schedule(
-                rows, heads, capacity, num_sms
+            sc_sp, v_sp, _, fold_sc, use_direct_exp, _, b_chunk = (
+                _sparse_staged_schedule(
+                    rows, heads, capacity, q_rope.shape[-1] > 0, num_sms
+                )
             )
             staged = estimate_tle_staged_workspace_bytes(
-                b_chunk, heads, capacity, sc_sp, v_sp, fold_sc, sc_sp == 1
+                b_chunk, heads, capacity, sc_sp, v_sp, fold_sc, use_direct_exp
             )
             fits = base_workspace + staged <= MAX_WORKSPACE_BYTES
     if rows > MAX_SPARSE_ROWS or k_nope.shape[0] * 64 >= 2**31 or not fits:

@@ -164,6 +164,9 @@ def get_metax_tle_layouts() -> dict[str, object]:
         "qt_128_1x4": _make_qt_copy_layout(128, 64, 1, 4),
         "qrt_1x4": _make_qrt_copy_layout(64, 1, 4),
         "mma_1x4_lin": _make_mma_out_lin(64, 64, 1, 4),
+        "pe_lin_1x4": tle.gpu.distributed_linear_layout(
+            [], [[1], [2], [4], [8], [0], [0]], [[16], [32]], [], [64]
+        ),
         # Staged Values (VDIM=512 8w 48KB & VDIM=256 4w 32KB -> 2 CTAs/SM)
         "pv_8x1": tle.gpu.metax.MmaEncoding((2, 0), (8, 1), (1, 1, 16)),
         "v_lds_512": _make_v_lds_i8(512, 8, 1),
@@ -420,19 +423,23 @@ def merge_tle_fused_1w_kernel(
     H: tl.constexpr,
     SQ: tl.constexpr,
     SPLITS: tl.constexpr,
+    DTILE: tl.constexpr = 512,
 ):
     batch = tl.program_id(0)
-    h = tl.program_id(1)
+    bid = tl.program_id(1)
+    nt: tl.constexpr = 512 // DTILE
+    h = bid // nt
+    dt = bid % nt
     merged: tl.constexpr = H * SQ
     row = batch.to(tl.int64) * merged + h
-    d = tl.arange(0, 512)
+    d = dt * DTILE + tl.arange(0, DTILE)
     gmax = -float("inf")
     for s in tl.static_range(SPLITS):
         mx = tl.load(SplitStats + (s * 2 + 0) * B * merged + row)
         gmax = tl.maximum(gmax, mx)
     safe = tl.where(gmax == -float("inf"), 0.0, gmax)
     gden = 0.0
-    acc = tl.zeros((512,), tl.float32)
+    acc = tl.zeros((DTILE,), tl.float32)
     for s in tl.static_range(SPLITS):
         mx = tl.load(SplitStats + (s * 2 + 0) * B * merged + row)
         dn = tl.load(SplitStats + (s * 2 + 1) * B * merged + row)
@@ -441,10 +448,13 @@ def merge_tle_fused_1w_kernel(
         acc += tl.load(Partial + (s * B * merged + row) * 512 + d) * w
     inv = 1.0 / tl.where(gden > 0.0, gden, 1.0)
     tl.store(Output + row * 512 + d, (acc * inv).to(Output.dtype.element_ty))
-    tl.store(
-        LSE + (batch.to(tl.int64) * H + h % H) * SQ + h // H,
-        tl.where(gden > 0.0, gmax * 0.6931471805599453 + tl.log(gden), float("inf")),
-    )
+    if dt == 0:
+        tl.store(
+            LSE + (batch.to(tl.int64) * H + h % H) * SQ + h // H,
+            tl.where(
+                gden > 0.0, gmax * 0.6931471805599453 + tl.log(gden), float("inf")
+            ),
+        )
 
 
 @libentry()
@@ -597,6 +607,45 @@ def select_balanced_batch_chunk(
     return max(1, triton.cdiv(batch, num_chunks))
 
 
+def _fast_launch_allowed() -> bool:
+    try:
+        runtime = triton.knobs.runtime
+        return runtime.launch_enter_hook is None and runtime.launch_exit_hook is None
+    except AttributeError:
+        return True
+
+
+def _capture_tle_launch(kernel, grid, args, kwargs, plan: Optional[list]) -> bool:
+    """Launch a Triton kernel and append a direct CompiledKernel entry when supported."""
+    if plan is not None:
+        try:
+            fn = kernel.fn
+        except AttributeError:
+            fn = None
+        if fn is not None:
+            ck = fn[grid](*args, **kwargs)
+            try:
+                run_fn = ck.run
+                func = ck.function
+                meta = ck.packed_metadata
+            except AttributeError:
+                return False
+            gx = grid[0]
+            gy = grid[1] if len(grid) > 1 else 1
+            gz = grid[2] if len(grid) > 2 else 1
+            plan.append((run_fn, gx, gy, gz, func, meta, args))
+            return True
+    kernel[grid](*args, **kwargs)
+    return False
+
+
+def replay_tle_launch_plan(plan: list, device_index: int) -> None:
+    """Replay a captured CompiledKernel launch plan on the current stream."""
+    stream = torch.cuda.current_stream(device_index).cuda_stream
+    for run_fn, gx, gy, gz, func, meta, args in plan:
+        run_fn(gx, gy, gz, stream, func, meta, None, None, None, *args)
+
+
 def launch_tle_fused(
     *,
     q: torch.Tensor,
@@ -628,17 +677,27 @@ def launch_tle_fused(
     layouts: dict[str, object],
     num_stages: int,
     pipeline: Optional[str] = None,
-) -> None:
+    cache_tokens: int = 0,
+    scenario: str = "mla",
+    fast_plan: Optional[list] = None,
+) -> bool:
     merged = queries * heads
     is_bh32 = head_tile == 32
     launch_kwargs = {
         "num_warps": 4,
         "num_stages": num_stages,
-        "scenario": "mla",
+        "scenario": scenario,
     }
     if pipeline is not None:
         launch_kwargs["pipeline"] = pipeline
-    fused_tle_32kb_w4_kernel[(merged // head_tile, splits, batch)](
+    use_sel = selected_scales is not None
+    max_pages = max(1, capacity // 64)
+    exact_step = (
+        max_pages // splits
+        if (is_sparse and uses_raw_indices and max_pages % splits == 0)
+        else 0
+    )
+    fused_args = (
         q,
         qr,
         kv,
@@ -658,6 +717,7 @@ def launch_tle_fused(
         heads,
         queries,
         capacity,
+        cache_tokens,
         splits,
         scale * LOG2E,
         head_tile,
@@ -666,6 +726,7 @@ def launch_tle_fused(
         has_rope,
         causal,
         batch_order is not None,
+        use_sel,
         layouts["qk_2x2"] if is_bh32 else layouts["qk_4x1"],
         layouts["pv_4x1"],
         layouts["rope_2x2"] if is_bh32 else layouts["rope_4x1"],
@@ -675,21 +736,29 @@ def launch_tle_fused(
         layouts["r_sh"],
         layouts["p_sh"],
         layouts["v_lds_128_4x1"],
-        **launch_kwargs,
+        exact_step,
+    )
+    ok = _capture_tle_launch(
+        fused_tle_32kb_w4_kernel,
+        (merged // head_tile, splits, batch),
+        fused_args,
+        launch_kwargs,
+        fast_plan,
     )
     if splits > 1:
-        merge_tle_fused_1w_kernel[(batch, merged)](
-            partial,
-            stats,
-            output,
-            lse,
-            batch,
-            heads,
-            queries,
-            splits,
-            num_warps=1,
-            num_stages=1,
+        dtile = 256 if (batch * merged <= 256 and splits >= 16) else 512
+        merge_args = (partial, stats, output, lse, batch, heads, queries, splits, dtile)
+        ok = (
+            _capture_tle_launch(
+                merge_tle_fused_1w_kernel,
+                (batch, merged * (512 // dtile)),
+                merge_args,
+                {"num_warps": 1, "num_stages": 1},
+                fast_plan if ok else None,
+            )
+            and ok
         )
+    return ok
 
 
 class TLEStagedWorkspace:
@@ -761,6 +830,11 @@ class TLEStagedWorkspace:
             if value_splits > 1
             else None
         )
+        self._fast_key = None
+        self._fast_plan: Optional[list] = None
+        self._device_index = (
+            torch.cuda.current_device() if device.index is None else device.index
+        )
 
     def launch(
         self,
@@ -788,13 +862,72 @@ class TLEStagedWorkspace:
         has_rope: bool,
         causal: bool,
     ) -> None:
+        key = (
+            q.data_ptr(),
+            0 if qr is None else qr.data_ptr(),
+            kv.data_ptr(),
+            0 if kr is None else kr.data_ptr(),
+            qs.data_ptr(),
+            ks.data_ptr(),
+            0 if selected_scales is None else selected_scales.data_ptr(),
+            table.data_ptr(),
+            lengths.data_ptr(),
+            0 if batch_order is None else batch_order.data_ptr(),
+            output.data_ptr(),
+            lse.data_ptr(),
+            output.dtype,
+            None if qr is None else qr.dtype,
+            total_batch,
+            table_stride,
+            heads,
+            queries,
+            cache_tokens,
+            scale,
+            is_sparse,
+            uses_raw_indices,
+            has_rope,
+            causal,
+        )
+        allow_fast = _fast_launch_allowed()
+        if allow_fast and self._fast_plan is not None and self._fast_key == key:
+            replay_tle_launch_plan(self._fast_plan, self._device_index)
+            return
+
+        plan: Optional[list] = [] if allow_fast else None
+        ok = allow_fast
         lay = self.layouts
         use_v512 = self.vdim == 512
         has_order = batch_order is not None
+        use_sel = selected_scales is not None
         scale_log2 = scale * LOG2E
+        i32_addr = (
+            kv.numel() < 2**31
+            and (kr is None or kr.numel() < 2**31)
+            and q.numel() < 2**31
+            and (qr is None or qr.numel() < 2**31)
+            and (cache_tokens <= 0 or cache_tokens * 512 < 2**31)
+            and total_batch * table_stride < 2**31
+            and self.b_chunk * self.capacity * self.merged_heads < 2**31
+        )
+        scores_launch_kwargs = (
+            {"num_warps": 4, "num_stages": 2, "pipeline": "basic", "scenario": "mla"}
+            if has_rope and not is_sparse
+            else {
+                "num_warps": 4,
+                "num_stages": 1,
+                "pipeline": "cpasync",
+                "scenario": "",
+            }
+        )
+        values_launch_kwargs = {
+            "num_warps": 8 if use_v512 else 4,
+            "num_stages": 1,
+            "pipeline": "cpasync",
+            "scenario": "",
+        }
         for b0 in range(0, total_batch, self.b_chunk):
             bc = min(self.b_chunk, total_batch - b0)
-            scores_tle_kernel[(self.score_splits, self.head_tiles, bc)](
+            sc_args = (
                 q,
                 qr,
                 kv,
@@ -817,6 +950,7 @@ class TLEStagedWorkspace:
                 heads,
                 queries,
                 self.capacity,
+                cache_tokens,
                 self.score_splits,
                 scale_log2,
                 is_sparse,
@@ -826,6 +960,7 @@ class TLEStagedWorkspace:
                 self.use_direct_exp,
                 False,
                 has_order,
+                use_sel,
                 lay["qk_1x4"],
                 lay["rope_1x4"],
                 lay["qt_128_1x4"],
@@ -833,56 +968,38 @@ class TLEStagedWorkspace:
                 lay["k_sh"],
                 lay["r_sh"],
                 lay["mma_1x4_lin"],
-                num_warps=4,
-                num_stages=1,
-                scenario="mla",
+                lay["pe_lin_1x4"],
+                i32_addr,
+            )
+            ok = (
+                _capture_tle_launch(
+                    scores_tle_kernel,
+                    (self.score_splits, self.head_tiles, bc),
+                    sc_args,
+                    scores_launch_kwargs,
+                    plan if ok else None,
+                )
+                and ok
             )
             if self.use_direct_exp:
-                scores_tle_kernel[(self.score_splits, self.head_tiles, bc)](
-                    q,
-                    qr,
-                    kv,
-                    kr,
-                    qs,
-                    ks,
-                    selected_scales,
-                    table,
-                    lengths,
-                    batch_order,
-                    self.scores,
-                    self.page_exp,
-                    self.split_stats,
-                    self.global_exp if self.score_splits == 1 else None,
-                    self.output_scale if self.score_splits == 1 else None,
-                    lse if self.score_splits == 1 else None,
-                    self.row_bad,
-                    b0,
-                    table_stride,
-                    heads,
-                    queries,
-                    self.capacity,
-                    self.score_splits,
-                    scale_log2,
-                    is_sparse,
-                    uses_raw_indices,
-                    has_rope,
-                    causal,
+                rep_args = (
+                    *sc_args[:29],
                     False,
                     True,
-                    has_order,
-                    lay["qk_1x4"],
-                    lay["rope_1x4"],
-                    lay["qt_128_1x4"],
-                    lay["qrt_1x4"],
-                    lay["k_sh"],
-                    lay["r_sh"],
-                    lay["mma_1x4_lin"],
-                    num_warps=4,
-                    num_stages=1,
-                    scenario="mla",
+                    *sc_args[31:],
+                )
+                ok = (
+                    _capture_tle_launch(
+                        scores_tle_kernel,
+                        (self.score_splits, self.head_tiles, bc),
+                        rep_args,
+                        scores_launch_kwargs,
+                        plan if ok else None,
+                    )
+                    and ok
                 )
             if self.score_splits > 1 and self.fold_sc_splits == 0:
-                merge_tle_probs_kernel[(triton.cdiv(bc * self.merged_heads, 64),)](
+                mp_args = (
                     self.split_stats,
                     self.global_exp,
                     self.output_scale,
@@ -894,12 +1011,18 @@ class TLEStagedWorkspace:
                     queries,
                     self.score_splits,
                     has_order,
-                    num_warps=4,
-                    num_stages=1,
                 )
-            values_tle_db_swar_kernel[
-                (512 // self.vdim, self.head_tiles, bc * self.value_splits)
-            ](
+                ok = (
+                    _capture_tle_launch(
+                        merge_tle_probs_kernel,
+                        (triton.cdiv(bc * self.merged_heads, 64),),
+                        mp_args,
+                        {"num_warps": 4, "num_stages": 1},
+                        plan if ok else None,
+                    )
+                    and ok
+                )
+            v_args = (
                 kv,
                 table,
                 lengths,
@@ -930,14 +1053,20 @@ class TLEStagedWorkspace:
                 lay["v_lds_512"] if use_v512 else lay["v_lds_256"],
                 lay["p_sh"],
                 lay["u32_w8"] if use_v512 else lay["u32_w4"],
-                num_warps=8 if use_v512 else 4,
-                num_stages=1,
-                scenario="mla",
+                i32_addr and (self.value_splits > 1 or has_rope),
+            )
+            ok = (
+                _capture_tle_launch(
+                    values_tle_db_swar_kernel,
+                    (512 // self.vdim, self.head_tiles, bc * self.value_splits),
+                    v_args,
+                    values_launch_kwargs,
+                    plan if ok else None,
+                )
+                and ok
             )
             if self.value_splits > 1:
-                merge_tle_v_1w_unperm_kernel[
-                    (bc, self.merged_heads * (512 // self.vdim))
-                ](
+                mv_args = (
                     self.partial,
                     self.output_scale,
                     output,
@@ -948,9 +1077,23 @@ class TLEStagedWorkspace:
                     self.value_splits,
                     self.vdim,
                     has_order,
-                    num_warps=1,
-                    num_stages=1,
                 )
+                ok = (
+                    _capture_tle_launch(
+                        merge_tle_v_1w_unperm_kernel,
+                        (bc, self.merged_heads * (512 // self.vdim)),
+                        mv_args,
+                        {"num_warps": 1, "num_stages": 1},
+                        plan if ok else None,
+                    )
+                    and ok
+                )
+        if ok and plan:
+            self._fast_key = key
+            self._fast_plan = plan
+        else:
+            self._fast_key = None
+            self._fast_plan = None
 
 
 class BaseFlashMLAInt8Handle:
