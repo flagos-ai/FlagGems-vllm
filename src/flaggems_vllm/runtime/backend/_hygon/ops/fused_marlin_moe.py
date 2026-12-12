@@ -49,7 +49,8 @@ arithmetic. Backward, expert parallelism, and Marlin int32 layouts are
 unsupported.
 """
 
-from typing import Any, Callable, Optional
+from enum import Enum
+from typing import Callable, Optional, Union
 
 import torch
 import triton
@@ -79,7 +80,7 @@ _SUPPORTED_QUANT_TYPES = {
 _SHARED_ROUTING_MIN_ROUTES = 1024
 _SHARED_ROUTING_MIN_ROUTES_PER_EXPERT = 4
 # Resident inputs and the caller-visible output are outside the scratch budget.
-_MAX_WORKSPACE_BYTES = 2 << 30
+_MAX_WORKSPACE_BYTES = 1 << 30
 
 
 @triton.jit
@@ -1310,13 +1311,20 @@ def _validate_inputs(
     is_w4 = is_mxfp4 or quant_type_id == QUANT_TYPE_UINT4B8
     allowed_groups = (-1, 32, 64, 128) if is_fp8 else ((32,) if is_mxfp4 else (128,))
     alignment = 32 if group_size == -1 else group_size
-    fp8_dtype = getattr(torch, "float8_e4m3fn", torch.uint8)
-    e8m0_dtype = getattr(torch, "float8_e8m0fnu", torch.uint8)
-    weight_dtypes = (torch.uint8, fp8_dtype) if is_fp8 else (torch.uint8,)
+    if is_fp8:
+        try:
+            weight_dtypes = (torch.uint8, torch.float8_e4m3fn)
+        except AttributeError:
+            weight_dtypes = (torch.uint8,)
+    else:
+        weight_dtypes = (torch.uint8,)
     if is_fp8:
         scale_dtypes = (torch.float16, torch.bfloat16, torch.float32)
     elif is_mxfp4:
-        scale_dtypes = (torch.uint8, e8m0_dtype)
+        try:
+            scale_dtypes = (torch.uint8, torch.float8_e8m0fnu)
+        except AttributeError:
+            scale_dtypes = (torch.uint8,)
     else:
         scale_dtypes = (a.dtype,)
     return validate_plain_marlin_moe_inputs(
@@ -1357,7 +1365,7 @@ def fused_marlin_moe(
     quant_type_id: int,
     apply_router_weight_on_input: bool = False,
     global_num_experts: int = -1,
-    activation: Any = None,
+    activation: Optional[Union[str, Enum]] = None,
     activation_func: Optional[Callable] = None,
     moe_sum: Optional[Callable] = None,
     expert_map: Optional[torch.Tensor] = None,
