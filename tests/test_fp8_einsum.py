@@ -251,6 +251,72 @@ def test_fp8_einsum_splitk_repeated(dtype):
 
 
 @pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+@pytest.mark.parametrize(
+    "tokens,heads,k",
+    [(1, 8, 4096), (128, 8, 4096), (128, 16, 7168), (4096, 8, 4096), (4096, 16, 7168)],
+)
+def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
+    """Inspect the actual launch and verify that a second call uses fresh buffers."""
+    import importlib
+
+    bmm = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm"
+    )
+    from flaggems_vllm.runtime.backend._mthreads.ops.dsv41_o_proj import (
+        _prefill_backend,
+    )
+
+    device = torch.musa.current_device()
+    if bmm._num_sms(device) != 60 or _prefill_backend(device) is None:
+        pytest.skip("requires S5000 with TLE")
+    launches = []
+    launch = bmm._launch_einsum
+
+    def track(record, kernel, grid, args, options):
+        launches.append((kernel, grid, options))
+        launch(record, kernel, grid, args, options)
+
+    monkeypatch.setattr(bmm, "_launch_einsum", track)
+    x, xs, y, ys = _make_fp8_einsum_inputs(tokens, heads, k, 1024, [128, 128], "musa")
+    first = fp8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    # Switch both scale and output addresses, including zero and signed scales.
+    other = torch.empty_strided(xs.shape, xs.stride(), device=xs.device, dtype=xs.dtype)
+    other.copy_(-xs)
+    other[::2] = 0
+    second = fp8_einsum("bhr,hdr->bhd", x, other, y, ys)
+    assert len(launches) == 2
+    kernel, grid, options = launches[0]
+    if tokens == 4096:
+        assert kernel is bmm._ws_gemm_fp8 and grid == (60,)
+        assert options["X_BATCH_MAJOR"] == 0 and options["STAGES"] == 4
+    else:
+        assert kernel is bmm._o_proj_bmm_kernel
+        tile = (16, 64) if tokens == 1 else (64, 64)
+        assert (options["BLOCK_M"], options["BLOCK_N"]) == tile
+    expected = -first
+    expected[::2] = 0
+    torch.testing.assert_close(second, expected, rtol=0, atol=0)
+    if tokens > 1:
+        # Token-major scales use the regular strided path.
+        plain = fp8_einsum("bhr,hdr->bhd", x, other.contiguous(), y, ys)
+        assert len(launches) == 2
+        torch.testing.assert_close(plain, expected, rtol=2e-2, atol=1.0)
+    # The descriptor specialization cannot write this padded output directly.
+    padded = torch.empty((tokens, heads, 1040), device="musa", dtype=first.dtype)
+    assert (
+        bmm._einsum_record(
+            x.transpose(0, 1),
+            xs.transpose(0, 1),
+            y,
+            ys,
+            padded[..., :1024].transpose(0, 1),
+        )
+        is None
+    )
+
+
+@pytest.mark.fp8_einsum
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "mthreads", reason="MUSA tile dispatch"
 )

@@ -1198,6 +1198,58 @@ def _tme_ready(t):
     return t if t.is_contiguous() and t.data_ptr() % 16 == 0 else t.contiguous()
 
 
+@lru_cache(maxsize=128)
+def _einsum_launch(device, batch, m, k, strides):
+    # Only aligned E4M3/FP32/BF16 signatures reach here. Strides (including
+    # singleton dimensions) are scalar JIT arguments. Never retain tensors,
+    # descriptors or stream handles in the cache.
+    return {}
+
+
+def _einsum_record(x, xs, y, ys, z):
+    batch, m, k = x.shape
+    if (
+        not (1 <= m <= 16 or m in (128, 4096))
+        or (batch, k) not in ((8, 4096), (16, 7168))
+        or y.shape[1] != 1024
+        or z.dtype != torch.bfloat16
+        or x.dtype != torch.float8_e4m3fn
+        or y.dtype != torch.float8_e4m3fn
+        or xs.dtype != torch.float32
+        or ys.dtype != torch.float32
+    ):
+        return None
+
+    # Import lazily: the projection modules also use the kernels in this file.
+    from .dsv41_o_proj import _device_capability
+
+    device = x.device.index
+    if (
+        _device_capability(device) != (3, 1)
+        or _num_sms(device) != 60
+        or not x.transpose(0, 1).is_contiguous()
+        or not z.transpose(0, 1).is_contiguous()
+        or not xs.is_contiguous()
+        or not y.is_contiguous()
+        or not ys.is_contiguous()
+    ):
+        return None
+    tensors = (x, xs, y, ys, z)
+    if any(t.data_ptr() % 16 for t in tensors):
+        return None
+    return _einsum_launch(device, batch, m, k, tuple(t.stride() for t in tensors))
+
+
+def _launch_einsum(record, kernel, grid, args, options):
+    from .deep_gemm_fp8_o_proj import _current_stream, _dispatch, _launch_hooks_absent
+
+    # A profiler may have attached since the signature was first compiled.
+    if not _launch_hooks_absent():
+        kernel[grid](*args, **options)
+        return
+    _dispatch(kernel, grid, args, options, record, "einsum", _current_stream())
+
+
 def w8a8_block_fp8_bmm(
     x, y, xs, ys, block_size=[128, 128], z=None, output_dtype=torch.bfloat16
 ):
@@ -1228,10 +1280,27 @@ def w8a8_block_fp8_bmm(
         return z
     if k == 0:
         return z.zero_()
+    if torch.musa.current_device() != x.device.index:
+        with torch.musa.device(x.device):
+            return w8a8_block_fp8_bmm(x, y, xs, ys, block_size, z, output_dtype)
     k_blocks = k // BLOCK_K.value
-    # Single-row GEMV avoids computing unused rows for shorter reductions.
-    # With long reductions even a single token benefits from FP8 dot.
-    if m == 1 and k <= 4096:
+    record = _einsum_record(x, xs, y, ys, z)
+    if record is not None and m == 4096:
+        from .dsv41_o_proj import _prefill_backend
+
+        prefill = _prefill_backend(x.device.index)
+        if prefill is not None:
+            # One resident CTA per MP, no split-K or staged scales. Both 32
+            # and 56 K blocks fill whole four-stage groups. This specialization
+            # is independent of the generic tuner's eight-wave safety limit.
+            launch = prefill.prepare_prefill_bmm(
+                x, y, xs, ys, z.transpose(0, 1), interleaved=True
+            )
+            _launch_einsum(record, *launch)
+            return z
+        record = None
+    # On the measured S5000 decode shapes a 16x64 dot beats even cached GEMV.
+    if record is None and m == 1 and k <= 4096:
         y = _tme_ready(y)
         x = x if x.stride(-1) == 1 else x.contiguous()
         xs = xs if xs.stride(-1) == 1 else xs.contiguous()
@@ -1263,7 +1332,7 @@ def w8a8_block_fp8_bmm(
     if m <= 512 or not _has_tile_config(m, n, k_blocks, batch):
         bm, bn, group_m, warps, stages = _tile_config(m, n)
         grid = (triton.cdiv(m, bm) * (n // bn), batch)
-        _o_proj_bmm_kernel[grid](
+        args = (
             x,
             xs,
             y,
@@ -1275,6 +1344,8 @@ def w8a8_block_fp8_bmm(
             *y.stride(),
             *ys.stride(),
             *z.stride(),
+        )
+        options = dict(
             N=n,
             K=k,
             BLOCK_M=bm,
@@ -1284,6 +1355,10 @@ def w8a8_block_fp8_bmm(
             num_warps=warps,
             num_stages=stages,
         )
+        if record is None:
+            _o_proj_bmm_kernel[grid](*args, **options)
+        else:
+            _launch_einsum(record, _o_proj_bmm_kernel, grid, args, options)
         return z
 
     y = _tme_ready(y)

@@ -248,7 +248,9 @@ def _prefill_kernel(
     )
 
 
-def prepare_prefill_bmm(activation, weight, act_scale, weight_scale, output):
+def prepare_prefill_bmm(
+    activation, weight, act_scale, weight_scale, output, *, interleaved=False
+):
     """Build the TME descriptors and launch arguments for the grouped projection."""
     groups, tokens, k = activation.shape
     rank = weight.shape[1]
@@ -256,14 +258,20 @@ def prepare_prefill_bmm(activation, weight, act_scale, weight_scale, output):
     width, slices, warps = (
         (32, 5, 8) if tokens <= 128 and groups >= 16 else (128, 2, 16)
     )
-    x = TensorDescriptor.from_tensor(
-        activation.view(groups * tokens, k), block_shape=[128, 128]
-    )
+    # Both callers pass [groups, tokens, K]. Einsum stores heads side by
+    # side in each token. Only the persistent producer can address that view.
+    if interleaved:
+        x_view = activation.transpose(0, 1).view(tokens, groups * k)
+    else:
+        x_view = activation.view(groups * tokens, k)
+    x = TensorDescriptor.from_tensor(x_view, block_shape=[128, 128])
     w = TensorDescriptor.from_tensor(
         weight.view(groups * rank, k), block_shape=[width, 128]
     )
     tiles = groups * triton.cdiv(tokens, 128) * triton.cdiv(rank, width * slices)
-    persistent = tokens >= 512 and groups in (8, 16) and rank == 1024 and k == 4096
+    persistent = interleaved or (
+        tokens >= 512 and groups in (8, 16) and rank == 1024 and k == 4096
+    )
     grid = min(tiles, _num_sms(activation.device.index)) if persistent else tiles
     common = dict(num_warps=warps, llc_options=LLC_OPTIONS, extern_libs=_extern_libs())
     layout = sqmma_layout(128, width, 128, warps)
@@ -291,7 +299,7 @@ def prepare_prefill_bmm(activation, weight, act_scale, weight_scale, output):
             ROW_SCALE_PAD=k // 128,
             Z_STRIDE_M=groups * rank,
             Z_STRIDE_B=rank,
-            X_BATCH_MAJOR=1,
+            X_BATCH_MAJOR=int(not interleaved),
             **common,
         )
         k_blocks = k // 128
