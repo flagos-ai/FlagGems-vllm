@@ -45,12 +45,16 @@ def has_metax_tle() -> bool:
         from triton._common_ir import ENABLED as common_ir_enabled
         from triton.experimental.tle.language.gpu import (
             distributed_linear_layout as _dist_layout,
+        )
+        from triton.experimental.tle.language.gpu import (
             swizzled_shared_layout as _swizzled_shared_layout,
         )
         from triton.experimental.tle.language.gpu.metax import (
             DotOperandEncoding as _dot_op_enc,
-            MmaEncoding as _mma_enc,
-            barrier as _barrier,
+        )
+        from triton.experimental.tle.language.gpu.metax import MmaEncoding as _mma_enc
+        from triton.experimental.tle.language.gpu.metax import barrier as _barrier
+        from triton.experimental.tle.language.gpu.metax import (
             barrier_shared as _barrier_shared,
         )
 
@@ -196,12 +200,12 @@ def _dq5_u32(val_u32, scale, USE_ASM_DQ: tl.constexpr = True):
     u0 = ((((val_u32 & 0x7F) << 20).to(tl.float32, bitcast=True) * c120) * scale).to(
         tl.uint32, bitcast=True
     )
-    u1 = (
-        (((val_u32 & 0x7F00) << 12).to(tl.float32, bitcast=True) * c120) * scale
-    ).to(tl.uint32, bitcast=True)
-    u2 = (
-        (((val_u32 & 0x7F0000) << 4).to(tl.float32, bitcast=True) * c120) * scale
-    ).to(tl.uint32, bitcast=True)
+    u1 = ((((val_u32 & 0x7F00) << 12).to(tl.float32, bitcast=True) * c120) * scale).to(
+        tl.uint32, bitcast=True
+    )
+    u2 = ((((val_u32 & 0x7F0000) << 4).to(tl.float32, bitcast=True) * c120) * scale).to(
+        tl.uint32, bitcast=True
+    )
     u3 = (
         (((val_u32 & 0x7F000000) >> 4).to(tl.float32, bitcast=True) * c120) * scale
     ).to(tl.uint32, bitcast=True)
@@ -213,13 +217,10 @@ def _dq_pow2_u32(val_u32, exp_u32, USE_ASM_DQ: tl.constexpr = True):
     """Dequantize 4 packed E4M3FN bytes (uint32) using UE8M0 power-of-2 exponent."""
     is_zero = exp_u32 == 0
     pre_scale = tl.where(is_zero, 6.646139978924579e35, 1.3292279957849159e36)
-    exp_bits = tl.where(
-        is_zero, 0x00800000, tl.where(exp_u32 >= 255, 0, exp_u32 << 23)
-    )
+    exp_bits = tl.where(is_zero, 0x00800000, tl.where(exp_u32 >= 255, 0, exp_u32 << 23))
     exp_scale = exp_bits.to(tl.float32, bitcast=True)
     u0 = (
-        (((val_u32 & 0x7F) << 20).to(tl.float32, bitcast=True) * pre_scale)
-        * exp_scale
+        (((val_u32 & 0x7F) << 20).to(tl.float32, bitcast=True) * pre_scale) * exp_scale
     ).to(tl.uint32, bitcast=True)
     u1 = (
         (((val_u32 & 0x7F00) << 12).to(tl.float32, bitcast=True) * pre_scale)
@@ -424,9 +425,7 @@ def v32_split_tle_kernel(
             m_ij = tl.max(scores, axis=0)
             m_new = tl.maximum(m_i, m_ij)
             alpha = tl.exp2(m_i - m_new)
-            p = tl.exp2(
-                scores - tl.where(m_new > -1.0e29, m_new, 0.0)[None, :]
-            )
+            p = tl.exp2(scores - tl.where(m_new > -1.0e29, m_new, 0.0)[None, :])
             l_i = l_i * alpha + tl.sum(p, axis=0)
             m_i = m_new
             p_sm.store(p.to(tl.bfloat16))
@@ -535,12 +534,30 @@ def v32_split_tle_kernel(
 @libentry()
 @triton.jit
 def v32_single_tle_kernel(
-    Q, KV_u8, Indices, Partial, PartialLse,
-    q_stride_b, q_stride_h, idx_stride_b, kv_stride0, page_shift: tl.constexpr,
-    topk, scale_log2, cap_i32, SP: tl.constexpr, IS_CONTIG: tl.constexpr,
-    FULL_TILES: tl.constexpr, BLOCK_N: tl.constexpr, QK_MMA: tl.constexpr,
-    PV_MMA: tl.constexpr, K_SH: tl.constexpr, P_SH: tl.constexpr,
-    QT_COPY_128: tl.constexpr, QT_COPY_64: tl.constexpr, USE_ASM_DQ: tl.constexpr = True,
+    Q,
+    KV_u8,
+    Indices,
+    Partial,
+    PartialLse,
+    q_stride_b,
+    q_stride_h,
+    idx_stride_b,
+    kv_stride0,
+    page_shift: tl.constexpr,
+    topk,
+    scale_log2,
+    cap_i32,
+    SP: tl.constexpr,
+    IS_CONTIG: tl.constexpr,
+    FULL_TILES: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    QK_MMA: tl.constexpr,
+    PV_MMA: tl.constexpr,
+    K_SH: tl.constexpr,
+    P_SH: tl.constexpr,
+    QT_COPY_128: tl.constexpr,
+    QT_COPY_64: tl.constexpr,
+    USE_ASM_DQ: tl.constexpr = True,
 ):
     b = tl.program_id(0)
     sp = tl.program_id(1)
@@ -566,38 +583,89 @@ def v32_single_tle_kernel(
         valid = (ids >= 0) & (ids < cap_i32)
     else:
         in_b = idx0 < topk
-        ids = tl.load(Indices + b.to(tl.int64) * idx_stride_b + idx0, mask=in_b, other=-1)
+        ids = tl.load(
+            Indices + b.to(tl.int64) * idx_stride_b + idx0, mask=in_b, other=-1
+        )
         valid = in_b & (ids >= 0) & (ids < cap_i32)
     tok_byte = _v32_tok_byte(ids, valid, kv_stride0, page_shift, IS_CONTIG)
     sc_ptr = (KV_u8 + tok_byte + 512).to(tl.pointer_type(tl.float32))
     sc0 = tl.load(sc_ptr + 0, mask=valid, other=0.0)
     sc1 = tl.load(sc_ptr + 1, mask=valid, other=0.0)
-    u0 = tl.load((KV_u8 + tok_byte[:, None] + 0).to(tl.pointer_type(tl.uint32)) + d32[None, :], mask=valid[:, None], other=0)
-    u1 = tl.load((KV_u8 + tok_byte[:, None] + 128).to(tl.pointer_type(tl.uint32)) + d32[None, :], mask=valid[:, None], other=0)
+    u0 = tl.load(
+        (KV_u8 + tok_byte[:, None] + 0).to(tl.pointer_type(tl.uint32)) + d32[None, :],
+        mask=valid[:, None],
+        other=0,
+    )
+    u1 = tl.load(
+        (KV_u8 + tok_byte[:, None] + 128).to(tl.pointer_type(tl.uint32)) + d32[None, :],
+        mask=valid[:, None],
+        other=0,
+    )
     q_row = Q + b.to(tl.int64) * q_stride_b + h_offs[None, :] * q_stride_h
     q_row_n = Q + b.to(tl.int64) * q_stride_b + h_offs[:, None] * q_stride_h
-    qt0 = tle.gpu.set_layout(tl.load(tle.gpu.set_layout(q_row + 0 + d128[:, None], QT_COPY_128)), QK_B)
-    qt1 = tle.gpu.set_layout(tl.load(tle.gpu.set_layout(q_row + 128 + d128[:, None], QT_COPY_128)), QK_B)
-    qt2 = tle.gpu.set_layout(tl.load(tle.gpu.set_layout(q_row + 256 + d128[:, None], QT_COPY_128)), QK_B)
+    qt0 = tle.gpu.set_layout(
+        tl.load(tle.gpu.set_layout(q_row + 0 + d128[:, None], QT_COPY_128)), QK_B
+    )
+    qt1 = tle.gpu.set_layout(
+        tl.load(tle.gpu.set_layout(q_row + 128 + d128[:, None], QT_COPY_128)), QK_B
+    )
+    qt2 = tle.gpu.set_layout(
+        tl.load(tle.gpu.set_layout(q_row + 256 + d128[:, None], QT_COPY_128)), QK_B
+    )
     qt3_sm.store(tl.load(q_row_n + 384 + d128[None, :]))
-    qrt = tle.gpu.set_layout(tl.load(tle.gpu.set_layout(q_row + 512 + d64[:, None], QT_COPY_64)), QK_B)
+    qrt = tle.gpu.set_layout(
+        tl.load(tle.gpu.set_layout(q_row + 512 + d64[:, None], QT_COPY_64)), QK_B
+    )
     k_sm0.store(_dq5_u32(u0, sc0[:, None], USE_ASM_DQ))
     k_sm1.store(_dq5_u32(u1, sc1[:, None], USE_ASM_DQ))
     sc2 = tl.load(sc_ptr + 2, mask=valid, other=0.0)
     sc3 = tl.load(sc_ptr + 3, mask=valid, other=0.0)
-    u2 = tl.load((KV_u8 + tok_byte[:, None] + 256).to(tl.pointer_type(tl.uint32)) + d32[None, :], mask=valid[:, None], other=0)
-    u3 = tl.load((KV_u8 + tok_byte[:, None] + 384).to(tl.pointer_type(tl.uint32)) + d32[None, :], mask=valid[:, None], other=0)
-    r_raw = tl.load((KV_u8 + tok_byte[:, None] + 528).to(tl.pointer_type(tl.bfloat16)) + d64[None, :], mask=valid[:, None], other=0.0)
+    u2 = tl.load(
+        (KV_u8 + tok_byte[:, None] + 256).to(tl.pointer_type(tl.uint32)) + d32[None, :],
+        mask=valid[:, None],
+        other=0,
+    )
+    u3 = tl.load(
+        (KV_u8 + tok_byte[:, None] + 384).to(tl.pointer_type(tl.uint32)) + d32[None, :],
+        mask=valid[:, None],
+        other=0,
+    )
+    r_raw = tl.load(
+        (KV_u8 + tok_byte[:, None] + 528).to(tl.pointer_type(tl.bfloat16))
+        + d64[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    )
     tle.gpu.metax.barrier()
-    qk = tle.gpu.set_layout(tl.dot(tle.gpu.set_layout(k_sm0.load(), QK_A), qt0, tl.zeros((BLOCK_N, 64), tl.float32)), QK_MMA)
-    qk = tle.gpu.set_layout(tl.dot(tle.gpu.set_layout(k_sm1.load(), QK_A), qt1, qk), QK_MMA)
+    qk = tle.gpu.set_layout(
+        tl.dot(
+            tle.gpu.set_layout(k_sm0.load(), QK_A),
+            qt0,
+            tl.zeros((BLOCK_N, 64), tl.float32),
+        ),
+        QK_MMA,
+    )
+    qk = tle.gpu.set_layout(
+        tl.dot(tle.gpu.set_layout(k_sm1.load(), QK_A), qt1, qk), QK_MMA
+    )
     k_sm2.store(_dq5_u32(u2, sc2[:, None], USE_ASM_DQ))
     k_sm3.store(_dq5_u32(u3, sc3[:, None], USE_ASM_DQ))
     r_sm.store(r_raw)
     tle.gpu.metax.barrier()
-    qk = tle.gpu.set_layout(tl.dot(tle.gpu.set_layout(k_sm2.load(), QK_A), qt2, qk), QK_MMA)
-    qk = tle.gpu.set_layout(tl.dot(tle.gpu.set_layout(k_sm3.load(), QK_A), tle.gpu.set_layout(tl.trans(qt3_sm.load()), QK_B), qk), QK_MMA)
-    qk = tle.gpu.set_layout(tl.dot(tle.gpu.set_layout(r_sm.load(), QK_A), qrt, qk), QK_MMA)
+    qk = tle.gpu.set_layout(
+        tl.dot(tle.gpu.set_layout(k_sm2.load(), QK_A), qt2, qk), QK_MMA
+    )
+    qk = tle.gpu.set_layout(
+        tl.dot(
+            tle.gpu.set_layout(k_sm3.load(), QK_A),
+            tle.gpu.set_layout(tl.trans(qt3_sm.load()), QK_B),
+            qk,
+        ),
+        QK_MMA,
+    )
+    qk = tle.gpu.set_layout(
+        tl.dot(tle.gpu.set_layout(r_sm.load(), QK_A), qrt, qk), QK_MMA
+    )
     scores = tl.where(valid[:, None], qk * scale_log2, -1.0e30)
     m_i = tl.max(scores, axis=0)
     p = tl.exp2(scores - tl.where(m_i > -1.0e29, m_i, 0.0)[None, :])
@@ -605,19 +673,59 @@ def v32_single_tle_kernel(
     p_sm.store(p.to(tl.bfloat16))
     tle.gpu.metax.barrier()
     p_op = tle.gpu.set_layout(p_sm.load(), PV_B)
-    acc0 = tle.gpu.set_layout(tl.dot(tle.gpu.set_layout(tl.trans(k_sm0.load()), PV_A), p_op, tl.zeros((128, 64), tl.float32)), PV_MMA)
-    acc1 = tle.gpu.set_layout(tl.dot(tle.gpu.set_layout(tl.trans(k_sm1.load()), PV_A), p_op, tl.zeros((128, 64), tl.float32)), PV_MMA)
-    acc2 = tle.gpu.set_layout(tl.dot(tle.gpu.set_layout(tl.trans(k_sm2.load()), PV_A), p_op, tl.zeros((128, 64), tl.float32)), PV_MMA)
-    acc3 = tle.gpu.set_layout(tl.dot(tle.gpu.set_layout(tl.trans(k_sm3.load()), PV_A), p_op, tl.zeros((128, 64), tl.float32)), PV_MMA)
+    acc0 = tle.gpu.set_layout(
+        tl.dot(
+            tle.gpu.set_layout(tl.trans(k_sm0.load()), PV_A),
+            p_op,
+            tl.zeros((128, 64), tl.float32),
+        ),
+        PV_MMA,
+    )
+    acc1 = tle.gpu.set_layout(
+        tl.dot(
+            tle.gpu.set_layout(tl.trans(k_sm1.load()), PV_A),
+            p_op,
+            tl.zeros((128, 64), tl.float32),
+        ),
+        PV_MMA,
+    )
+    acc2 = tle.gpu.set_layout(
+        tl.dot(
+            tle.gpu.set_layout(tl.trans(k_sm2.load()), PV_A),
+            p_op,
+            tl.zeros((128, 64), tl.float32),
+        ),
+        PV_MMA,
+    )
+    acc3 = tle.gpu.set_layout(
+        tl.dot(
+            tle.gpu.set_layout(tl.trans(k_sm3.load()), PV_A),
+            p_op,
+            tl.zeros((128, 64), tl.float32),
+        ),
+        PV_MMA,
+    )
     nonempty = (l_i > 0.0) & (m_i > -1.0e29)
     safe_l = tl.where(nonempty, l_i, 1.0)
     factor = tl.where(nonempty, 1.0 / safe_l, 0.0)
     lse_val = tl.where(nonempty, m_i + tl.log2(safe_l), -float("inf"))
     pslot = (b.to(tl.int64) * SP + sp) * 64 + h_offs[None, :]
-    tl.store(Partial + pslot * 512 + 0 + d128[:, None], (acc0 * factor[None, :]).to(tl.bfloat16))
-    tl.store(Partial + pslot * 512 + 128 + d128[:, None], (acc1 * factor[None, :]).to(tl.bfloat16))
-    tl.store(Partial + pslot * 512 + 256 + d128[:, None], (acc2 * factor[None, :]).to(tl.bfloat16))
-    tl.store(Partial + pslot * 512 + 384 + d128[:, None], (acc3 * factor[None, :]).to(tl.bfloat16))
+    tl.store(
+        Partial + pslot * 512 + 0 + d128[:, None],
+        (acc0 * factor[None, :]).to(tl.bfloat16),
+    )
+    tl.store(
+        Partial + pslot * 512 + 128 + d128[:, None],
+        (acc1 * factor[None, :]).to(tl.bfloat16),
+    )
+    tl.store(
+        Partial + pslot * 512 + 256 + d128[:, None],
+        (acc2 * factor[None, :]).to(tl.bfloat16),
+    )
+    tl.store(
+        Partial + pslot * 512 + 384 + d128[:, None],
+        (acc3 * factor[None, :]).to(tl.bfloat16),
+    )
     tl.store(PartialLse + (b.to(tl.int64) * SP + sp) * 64 + h_offs, lse_val)
 
 
@@ -693,8 +801,7 @@ def _v32_uni_req(
         other=0,
     )
     u1 = tl.load(
-        (KV_u8 + tok_byte[:, None] + 128).to(tl.pointer_type(tl.uint32))
-        + d32[None, :],
+        (KV_u8 + tok_byte[:, None] + 128).to(tl.pointer_type(tl.uint32)) + d32[None, :],
         mask=valid[:, None],
         other=0,
     )
@@ -785,27 +892,19 @@ def _v32_uni_req(
         p_op = tle.gpu.set_layout(p_sm.load(), PV_B)
         a_pv = tle.gpu.set_layout(alpha[None, :], PV_MMA)
         acc0 = tle.gpu.set_layout(
-            tl.dot(
-                tle.gpu.set_layout(tl.trans(k_sm0.load()), PV_A), p_op, acc0 * a_pv
-            ),
+            tl.dot(tle.gpu.set_layout(tl.trans(k_sm0.load()), PV_A), p_op, acc0 * a_pv),
             PV_MMA,
         )
         acc1 = tle.gpu.set_layout(
-            tl.dot(
-                tle.gpu.set_layout(tl.trans(k_sm1.load()), PV_A), p_op, acc1 * a_pv
-            ),
+            tl.dot(tle.gpu.set_layout(tl.trans(k_sm1.load()), PV_A), p_op, acc1 * a_pv),
             PV_MMA,
         )
         acc2 = tle.gpu.set_layout(
-            tl.dot(
-                tle.gpu.set_layout(tl.trans(k_sm2.load()), PV_A), p_op, acc2 * a_pv
-            ),
+            tl.dot(tle.gpu.set_layout(tl.trans(k_sm2.load()), PV_A), p_op, acc2 * a_pv),
             PV_MMA,
         )
         acc3 = tle.gpu.set_layout(
-            tl.dot(
-                tle.gpu.set_layout(tl.trans(k_sm3.load()), PV_A), p_op, acc3 * a_pv
-            ),
+            tl.dot(tle.gpu.set_layout(tl.trans(k_sm3.load()), PV_A), p_op, acc3 * a_pv),
             PV_MMA,
         )
         tle.gpu.metax.barrier_shared()
@@ -815,7 +914,8 @@ def _v32_uni_req(
     lse_val = tl.where(nonempty, m_i + tl.log2(safe_l), -float("inf"))
     pslot = slot.to(tl.int64) * 64 + h_offs[None, :]
     tl.store(
-        Partial + pslot * 512 + 0 + d128[:, None], (acc0 * factor[None, :]).to(tl.bfloat16)
+        Partial + pslot * 512 + 0 + d128[:, None],
+        (acc0 * factor[None, :]).to(tl.bfloat16),
     )
     tl.store(
         Partial + pslot * 512 + 128 + d128[:, None],
@@ -882,43 +982,127 @@ def v32_uni_tle_kernel(
             ts = tl.maximum(begin_g, rs) - rs
             te = tl.minimum(end_g, rs + tiles) - rs
             _v32_uni_req(
-                Q, KV_u8, Indices, Partial, PartialLse,
-                r, ts, te, r + part,
-                q_stride_b, q_stride_h, idx_stride_b,
-                scale_log2, cap_i32,
-                k_sm0, k_sm1, k_sm2, k_sm3, r_sm, p_sm, qt3_sm,
-                BLOCK_N, QK_MMA, PV_MMA, QT_COPY_128, QT_COPY_64, USE_ASM_DQ,
+                Q,
+                KV_u8,
+                Indices,
+                Partial,
+                PartialLse,
+                r,
+                ts,
+                te,
+                r + part,
+                q_stride_b,
+                q_stride_h,
+                idx_stride_b,
+                scale_log2,
+                cap_i32,
+                k_sm0,
+                k_sm1,
+                k_sm2,
+                k_sm3,
+                r_sm,
+                p_sm,
+                qt3_sm,
+                BLOCK_N,
+                QK_MMA,
+                PV_MMA,
+                QT_COPY_128,
+                QT_COPY_64,
+                USE_ASM_DQ,
             )
             tle.gpu.metax.barrier()
     else:
         _v32_uni_req(
-            Q, KV_u8, Indices, Partial, PartialLse,
-            first, first_tile, t0_end, first + part,
-            q_stride_b, q_stride_h, idx_stride_b,
-            scale_log2, cap_i32,
-            k_sm0, k_sm1, k_sm2, k_sm3, r_sm, p_sm, qt3_sm,
-            BLOCK_N, QK_MMA, PV_MMA, QT_COPY_128, QT_COPY_64, USE_ASM_DQ,
+            Q,
+            KV_u8,
+            Indices,
+            Partial,
+            PartialLse,
+            first,
+            first_tile,
+            t0_end,
+            first + part,
+            q_stride_b,
+            q_stride_h,
+            idx_stride_b,
+            scale_log2,
+            cap_i32,
+            k_sm0,
+            k_sm1,
+            k_sm2,
+            k_sm3,
+            r_sm,
+            p_sm,
+            qt3_sm,
+            BLOCK_N,
+            QK_MMA,
+            PV_MMA,
+            QT_COPY_128,
+            QT_COPY_64,
+            USE_ASM_DQ,
         )
         if HAS_MID:
             if last > first + 1:
                 tle.gpu.metax.barrier()
                 _v32_uni_req(
-                    Q, KV_u8, Indices, Partial, PartialLse,
-                    first + 1, 0, tiles, first + 1 + part,
-                    q_stride_b, q_stride_h, idx_stride_b,
-                    scale_log2, cap_i32,
-                    k_sm0, k_sm1, k_sm2, k_sm3, r_sm, p_sm, qt3_sm,
-                    BLOCK_N, QK_MMA, PV_MMA, QT_COPY_128, QT_COPY_64, USE_ASM_DQ,
+                    Q,
+                    KV_u8,
+                    Indices,
+                    Partial,
+                    PartialLse,
+                    first + 1,
+                    0,
+                    tiles,
+                    first + 1 + part,
+                    q_stride_b,
+                    q_stride_h,
+                    idx_stride_b,
+                    scale_log2,
+                    cap_i32,
+                    k_sm0,
+                    k_sm1,
+                    k_sm2,
+                    k_sm3,
+                    r_sm,
+                    p_sm,
+                    qt3_sm,
+                    BLOCK_N,
+                    QK_MMA,
+                    PV_MMA,
+                    QT_COPY_128,
+                    QT_COPY_64,
+                    USE_ASM_DQ,
                 )
         if last > first:
             tle.gpu.metax.barrier()
             _v32_uni_req(
-                Q, KV_u8, Indices, Partial, PartialLse,
-                last, 0, last_tile, last + part,
-                q_stride_b, q_stride_h, idx_stride_b,
-                scale_log2, cap_i32,
-                k_sm0, k_sm1, k_sm2, k_sm3, r_sm, p_sm, qt3_sm,
-                BLOCK_N, QK_MMA, PV_MMA, QT_COPY_128, QT_COPY_64, USE_ASM_DQ,
+                Q,
+                KV_u8,
+                Indices,
+                Partial,
+                PartialLse,
+                last,
+                0,
+                last_tile,
+                last + part,
+                q_stride_b,
+                q_stride_h,
+                idx_stride_b,
+                scale_log2,
+                cap_i32,
+                k_sm0,
+                k_sm1,
+                k_sm2,
+                k_sm3,
+                r_sm,
+                p_sm,
+                qt3_sm,
+                BLOCK_N,
+                QK_MMA,
+                PV_MMA,
+                QT_COPY_128,
+                QT_COPY_64,
+                USE_ASM_DQ,
             )
 
 
@@ -1065,9 +1249,7 @@ def _m1_kv_loop(
             m_ij = tl.max(scores, axis=0)
             m_new = tl.maximum(m_i, m_ij)
             alpha = tl.exp2(m_i - m_new)
-            p = tl.exp2(
-                scores - tl.where(m_new > -1.0e29, m_new, 0.0)[None, :]
-            )
+            p = tl.exp2(scores - tl.where(m_new > -1.0e29, m_new, 0.0)[None, :])
             l_i = l_i * alpha + tl.sum(p, axis=0)
             m_i = m_new
             p_sm.store(p.to(tl.bfloat16))
@@ -1358,8 +1540,6 @@ def model1_qt2sm_tle_kernel(
             (acc_r * factor[None, :]).to(tl.bfloat16),
         )
         tl.store(PartialLse + (b.to(tl.int64) * SP + sp) * 64 + h_offs, lse_val)
-
-
 
 
 @triton.jit
@@ -1841,7 +2021,9 @@ def combine_sp_kernel(
     acc = tl.zeros((GROUP, 512), tl.float32)
     for sp in range(SP):
         pv = tl.load(
-            Partial + ((b.to(tl.int64) * SP + sp) * 64 + h_offs[:, None]) * 512 + d_offs[None, :]
+            Partial
+            + ((b.to(tl.int64) * SP + sp) * 64 + h_offs[:, None]) * 512
+            + d_offs[None, :]
         ).to(tl.float32)
         w = tl.sum(tl.where(sp_offs[:, None] == sp, ws, 0.0), axis=0)
         acc += pv * w[:, None]

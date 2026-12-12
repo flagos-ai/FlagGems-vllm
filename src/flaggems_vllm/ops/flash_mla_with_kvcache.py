@@ -47,7 +47,11 @@ if tle_api is not None:
     try:
         from triton.experimental.tle.language.gpu import (
             BlockEncoding as _tle_block_encoding,
+        )
+        from triton.experimental.tle.language.gpu import (
             async_commit_group as _tle_async_commit_group,
+        )
+        from triton.experimental.tle.language.gpu import (
             async_wait_group as _tle_async_wait_group,
         )
 
@@ -500,7 +504,9 @@ def _sparse_decode_model1_kernel(
                     (scale6_u8 == 0)[None, :],
                 ),
             )
-            nope_tail = (kv_fp8_1 * scale_1 * tl.where(zero_1, 0.5, 1.0)).to(tl.bfloat16)
+            nope_tail = (kv_fp8_1 * scale_1 * tl.where(zero_1, 0.5, 1.0)).to(
+                tl.bfloat16
+            )
 
             rope_ptr = (token_base + NOPE).to(tl.pointer_type(tl.bfloat16))
             rope_blk = tl.load(

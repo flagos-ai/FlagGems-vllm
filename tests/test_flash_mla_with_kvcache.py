@@ -575,7 +575,14 @@ def test_model1_e8m0_zero_exponent():
     indices[..., 0] = 0
     length = torch.ones((1,), dtype=torch.int32, device=device)
     out, lse = _run_triton(
-        q, main, None, None, 512, is_fp8_kvcache=True, indices=indices, topk_length=length
+        q,
+        main,
+        None,
+        None,
+        512,
+        is_fp8_kvcache=True,
+        indices=indices,
+        topk_length=length,
     )
     ref_out = to_reference(out)
     ref_nope = torch.full_like(ref_out[..., :448], 448.0 * (2.0**-127))

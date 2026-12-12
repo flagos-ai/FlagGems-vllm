@@ -291,7 +291,9 @@ def sparse_decode_model1(
         partial = torch.empty(
             (batch * sp, 64, 512), dtype=torch.bfloat16, device=q.device
         )
-        partial_lse = torch.empty((batch * sp, 64), dtype=torch.float32, device=q.device)
+        partial_lse = torch.empty(
+            (batch * sp, 64), dtype=torch.float32, device=q.device
+        )
     model1_qt2sm_tle_kernel[(batch, sp)](
         q,
         kv_u8,
