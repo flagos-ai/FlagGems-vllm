@@ -70,7 +70,11 @@ try:
             logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
         )
 
-    HAS_VLLM = True
+    # Vendor builds can register the schema without an accelerator kernel.
+    HAS_VLLM = torch._C._dispatch_has_computed_kernel_for_dispatch_key(
+        "_C::top_k_per_row_prefill",
+        torch._C._dispatch_key_for_device(torch.device(device).type),
+    )
 except (ImportError, AttributeError, RuntimeError):
     # RuntimeError: vLLM raises it at import when two platform plugins are active.
     HAS_VLLM = False
@@ -321,7 +325,7 @@ def test_top_k_per_row_prefill_nonzero_starts(num_rows):
 
 
 @pytest.mark.top_k_per_row_prefill
-@pytest.mark.skipif(not HAS_VLLM, reason="vLLM is not installed")
+@pytest.mark.skipif(not HAS_VLLM, reason="vLLM kernel unavailable on this device")
 @pytest.mark.parametrize("num_rows", [1, 32, 64])
 def test_top_k_per_row_prefill_vs_vllm(num_rows):
     """Test against vLLM's own top_k_per_row_prefill."""
@@ -424,3 +428,76 @@ def test_backend_override_matches_reference(num_rows):
     assert check_topk_values_match(
         logits, indices_test, indices_ref, row_starts, top_k
     ), f"FAIL: override, num_rows={num_rows}"
+
+
+@pytest.mark.top_k_per_row_prefill
+@pytest.mark.parametrize(
+    "vocab", [2048, 8192] if cfg.QUICK_MODE else [2048, 8192, 17600, 65536]
+)
+@pytest.mark.parametrize(
+    "pattern", ["finite", "nan", "nan_payloads", "all_nan", "infinities", "signed_zero"]
+)
+@pytest.mark.parametrize("stride", [1, 2])
+def test_special_value_boundaries(vocab, pattern, stride):
+    from .test_top_k_per_row_decode import _assert_selected_values, _special_logits
+
+    k = 512
+    logits = _special_logits(vocab, pattern, stride)
+    starts = torch.tensor([0, 1, 3, 7, 0, 16, 1, 0], device=device, dtype=torch.int32)
+    lengths = torch.tensor(
+        [0, 1, 511, 512, 513, vocab // 2, vocab - 1, vocab],
+        device=device,
+        dtype=torch.int32,
+    )
+    ends = starts + lengths
+    out = torch.full((8, k), -777, device=device, dtype=torch.int32)
+    flaggems_vllm.top_k_per_row_prefill(
+        logits, starts, ends, out, 8, logits.stride(0), logits.stride(1), k
+    )
+    _assert_selected_values(logits, starts, ends, out, k)
+
+
+@pytest.mark.top_k_per_row_prefill
+@pytest.mark.skipif(device != "cuda", reason="CUDA-compatible graph API required")
+@pytest.mark.parametrize("stride", [1, 2])
+def test_special_values_graph_replay(stride):
+    from .test_top_k_per_row_decode import _assert_selected_values, _special_logits
+
+    k, vocab = 512, 8192
+    logits = _special_logits(vocab, "nan", stride)
+    starts = torch.zeros(8, device=device, dtype=torch.int32)
+    ends = torch.full((8,), vocab, device=device, dtype=torch.int32)
+    out = torch.full((8, k), -777, device=device, dtype=torch.int32)
+
+    def run():
+        flaggems_vllm.top_k_per_row_prefill(
+            logits, starts, ends, out, 8, logits.stride(0), logits.stride(1), k
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for pattern in [
+        "finite",
+        "nan",
+        "nan_payloads",
+        "all_nan",
+        "infinities",
+        "signed_zero",
+    ]:
+        logits.copy_(_special_logits(vocab, pattern))
+        starts.copy_(
+            torch.tensor([0, 1, 3, 7, 0, 16, 1, 0], device=device, dtype=torch.int32)
+        )
+        ends.copy_(
+            starts
+            + torch.tensor(
+                [0, 1, 511, 512, 513, vocab // 2, vocab - 1, vocab],
+                device=device,
+                dtype=torch.int32,
+            )
+        )
+        out.fill_(-777)
+        graph.replay()
+        _assert_selected_values(logits, starts, ends, out, k)
