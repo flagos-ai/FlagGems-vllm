@@ -31,6 +31,7 @@ import math
 
 import torch
 import triton
+import triton.experimental.tle.language as tle
 import triton.language as tl
 
 logger = logging.getLogger(__name__)
@@ -90,7 +91,7 @@ def add_rms_norm_kernel(
 
     base_row = pid * N_ROWS
     rows = min(base_row + N_ROWS, MAX_ROWS) - base_row
-    for row_off in tl.range(0, rows, 1):
+    for row_off in tle.range(0, rows, 1, loop_vectorize_factor=2):
         cols = row_off * N + col_off
         x1 = tl.load(X1 + cols, mask, other=0.0)
         x2 = tl.load(X2 + cols, mask, other=0.0)
