@@ -22,7 +22,8 @@ decode GEMV for sparse routing, and MTT-S5000 tuned grouped GEMM.
 Weights and scales are read live on every call, including graph replay.
 """
 
-from typing import Any, Callable, NamedTuple, Optional
+import enum
+from typing import Callable, NamedTuple, Optional, Union
 
 import torch
 import triton
@@ -33,18 +34,22 @@ from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_singleto
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum as _moe_sum
 from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.marlin_moe_kernels import (
+    atomic_align_kernel,
+    decode_uint4b8_words,
+    zero_workspace_kernel,
+)
 from flaggems_vllm.utils.shape_utils import (
     align_marlin_routes_no_tle,
     plan_marlin_token_batch,
     tensors_overlap,
+    validate_plain_marlin_moe_inputs,
+    validate_plain_marlin_moe_options,
 )
 
-# Bias constants for magic-number nibble decode into BF16 (2^7 + 8) / FP16 (2^10 + 8).
-_INT4_BF16_MAGIC = tl.constexpr(0x43004300)
-_INT4_FP16_MAGIC = tl.constexpr(0x64006400)
 _ATOMIC_ALIGN_MAX_ROUTES = 4096
 _ATOMIC_ALIGN_MAX_EXPERTS = 1024
-_MAX_WORKSPACE_BYTES = 2 << 30
+_MAX_WORKSPACE_BYTES = 1 << 30
 
 
 class _Int4Tile(NamedTuple):
@@ -65,59 +70,6 @@ class _Fp8Tile(NamedTuple):
     swap_ab: bool
 
 
-@triton.jit
-def _zero_workspace(X, N: tl.constexpr, B: tl.constexpr):
-    offsets = tl.program_id(0) * B + tl.arange(0, B)
-    tl.store(X + offsets, 0, offsets < N)
-
-
-@triton.jit
-def _atomic_align_kernel(
-    topk_ids_ptr,
-    sorted_token_ids_ptr,
-    expert_ids_ptr,
-    num_tokens_post_pad_ptr,
-    counters_ptr,
-    NUM_EXPERTS: tl.constexpr,
-    NUM_ROUTES: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_EXPERTS: tl.constexpr,
-    BLOCK_ROUTES: tl.constexpr,
-):
-    route_offsets = tl.arange(0, BLOCK_ROUTES)
-    valid_route = route_offsets < NUM_ROUTES
-    ids = tl.load(topk_ids_ptr + route_offsets, mask=valid_route, other=0).to(tl.int32)
-    counts = tl.histogram(ids, BLOCK_EXPERTS, mask=valid_route)
-    padded_counts = tl.cdiv(counts, BLOCK_SIZE_M) * BLOCK_SIZE_M
-    padded_starts = tl.cumsum(padded_counts, 0) - padded_counts
-    tl.store(num_tokens_post_pad_ptr, tl.sum(padded_counts, 0))
-
-    expert_offsets = tl.arange(0, BLOCK_EXPERTS)
-    tl.store(counters_ptr + expert_offsets, 0, mask=expert_offsets < NUM_EXPERTS)
-    tl.debug_barrier()
-    ranks = tl.atomic_add(
-        counters_ptr + ids, 1, mask=valid_route, sem="relaxed", scope="cta"
-    )
-    destinations = tl.gather(padded_starts, ids, axis=0) + ranks
-    tl.store(sorted_token_ids_ptr + destinations, route_offsets, mask=valid_route)
-    tl.store(
-        expert_ids_ptr + destinations // BLOCK_SIZE_M,
-        ids,
-        mask=valid_route & (ranks % BLOCK_SIZE_M == 0),
-    )
-
-    padding_offsets = tl.arange(0, BLOCK_SIZE_M)
-    padding_destinations = (
-        padded_starts[:, None] + counts[:, None] + padding_offsets[None, :]
-    )
-    tl.store(
-        sorted_token_ids_ptr + padding_destinations,
-        NUM_ROUTES,
-        mask=(expert_offsets[:, None] < NUM_EXPERTS)
-        & (padding_offsets[None, :] < (padded_counts - counts)[:, None]),
-    )
-
-
 def _align_routes(ids, bm, experts):
     """Align routed token indices into per-expert BM-padded blocks."""
     routes = ids.numel()
@@ -131,7 +83,7 @@ def _align_routes(ids, bm, experts):
         num_tokens_post_pad = ids.new_empty((1,), dtype=torch.int32)
         counters = ids.new_empty((experts,), dtype=torch.int32)
         block_routes = triton.next_power_of_2(max(256, routes))
-        _atomic_align_kernel[(1,)](
+        atomic_align_kernel[(1,)](
             ids,
             sorted_ids,
             expert_ids,
@@ -149,34 +101,11 @@ def _align_routes(ids, bm, experts):
         ids,
         bm,
         experts,
-        zero_fn=lambda ws: _zero_workspace[(triton.cdiv(ws.numel(), 256),)](
-            ws, ws.numel(), 256
+        zero_fn=lambda ws: zero_workspace_kernel[(triton.cdiv(ws.numel(), 256),)](
+            ws, ws.numel(), BLOCK=256
         ),
     )
     return alignment
-
-
-@triton.jit
-def _decode_uint4b8_words(
-    word, ROWS: tl.constexpr, COLS: tl.constexpr, DTYPE: tl.constexpr
-):
-    """Decode int32 words of 8 low-nibble-first uint4b8 codes to [ROWS, COLS] biased floats."""
-    magic = _INT4_BF16_MAGIC if DTYPE == tl.bfloat16 else _INT4_FP16_MAGIC
-    pair0 = (word & 0x000F000F) | magic
-    pair1 = ((word >> 4) & 0x000F000F) | magic
-    pair2 = ((word >> 8) & 0x000F000F) | magic
-    pair3 = ((word >> 12) & 0x000F000F) | magic
-    low0 = pair0.to(tl.int16).to(DTYPE, bitcast=True)
-    low1 = pair1.to(tl.int16).to(DTYPE, bitcast=True)
-    low2 = pair2.to(tl.int16).to(DTYPE, bitcast=True)
-    low3 = pair3.to(tl.int16).to(DTYPE, bitcast=True)
-    high0 = (pair0 >> 16).to(tl.int16).to(DTYPE, bitcast=True)
-    high1 = (pair1 >> 16).to(tl.int16).to(DTYPE, bitcast=True)
-    high2 = (pair2 >> 16).to(tl.int16).to(DTYPE, bitcast=True)
-    high3 = (pair3 >> 16).to(tl.int16).to(DTYPE, bitcast=True)
-    even = tl.join(tl.join(low0, high0), tl.join(low2, high2))
-    odd = tl.join(tl.join(low1, high1), tl.join(low3, high3))
-    return tl.reshape(tl.join(even, odd), (ROWS, COLS))
 
 
 @triton.jit
@@ -242,11 +171,11 @@ def _int4_gemm(
             n = ((pid_n * N_TILES + nt) * BN + tl.arange(0, BN)).to(tl.int64)
             w0 = tl.load(w_base + n[:, None] * stride_wn)
             sc0 = tl.load(s_base + n * stride_sn)
-            q0 = (_decode_uint4b8_words(w0, BN, BK, dtype) - bias) * sc0[:, None]
+            q0 = (decode_uint4b8_words(w0, BN, BK, dtype) - bias) * sc0[:, None]
             acc = tl.dot(q0, tl.trans(a0)) if SWAP_AB else tl.dot(a0, tl.trans(q0))
             w1 = tl.load(w_base + n[:, None] * stride_wn + words_k)
             sc1 = tl.load(s_base + n * stride_sn + grp1)
-            q1 = (_decode_uint4b8_words(w1, BN, BK, dtype) - bias) * sc1[:, None]
+            q1 = (decode_uint4b8_words(w1, BN, BK, dtype) - bias) * sc1[:, None]
             acc = (
                 tl.dot(q1, tl.trans(a1), acc)
                 if SWAP_AB
@@ -275,12 +204,12 @@ def _int4_gemm(
         word = tl.load(w_ptrs)
         grp = tile * BK // GROUP
         sc = tl.load(s_ptrs + grp)
-        q = (_decode_uint4b8_words(word, BN, BK, dtype) - bias) * sc[:, None]
+        q = (decode_uint4b8_words(word, BN, BK, dtype) - bias) * sc[:, None]
         acc = tl.dot(q, tl.trans(a), acc) if SWAP_AB else tl.dot(a, tl.trans(q), acc)
         if FIRST:
             word_u = tl.load(wu_ptrs)
             sc_u = tl.load(su_ptrs + grp)
-            qu = (_decode_uint4b8_words(word_u, BN, BK, dtype) - bias) * sc_u[:, None]
+            qu = (decode_uint4b8_words(word_u, BN, BK, dtype) - bias) * sc_u[:, None]
             up = tl.dot(qu, tl.trans(a), up) if SWAP_AB else tl.dot(a, tl.trans(qu), up)
             wu_ptrs += words_k
         a_ptrs += BK
@@ -349,12 +278,12 @@ def _int4_gemv(
             grp = tile * BK // GROUP
             sc = tl.load(s_ptrs + grp)
             word = tl.load(w_ptrs)
-            q = (_decode_uint4b8_words(word, BN, BK, dtype) - bias) * sc[:, None]
+            q = (decode_uint4b8_words(word, BN, BK, dtype) - bias) * sc[:, None]
             acc += tl.sum(q.to(tl.float32) * a[None, :], axis=1)
             if FIRST:
                 sc_u = tl.load(su_ptrs + grp)
                 word_u = tl.load(wu_ptrs)
-                qu = (_decode_uint4b8_words(word_u, BN, BK, dtype) - bias) * sc_u[
+                qu = (decode_uint4b8_words(word_u, BN, BK, dtype) - bias) * sc_u[
                     :, None
                 ]
                 up += tl.sum(qu.to(tl.float32) * a[None, :], axis=1)
@@ -441,6 +370,30 @@ def _silu_mul_kernel(X, Y, N: tl.constexpr, BS: tl.constexpr):
 
 
 @triton.jit
+def _fp8_word_dot(w32, a0, a1, a2, a3):
+    """Accumulate four packed E4M3FN bytes in w32 against four FP32 activation lanes."""
+    return (
+        (w32 & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        * a0[None, :]
+        + ((w32 >> 8) & 0xFF)
+        .to(tl.uint8)
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.float32)
+        * a1[None, :]
+        + ((w32 >> 16) & 0xFF)
+        .to(tl.uint8)
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.float32)
+        * a2[None, :]
+        + ((w32 >> 24) & 0xFF)
+        .to(tl.uint8)
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.float32)
+        * a3[None, :]
+    )
+
+
+@triton.jit
 def _fp8_gemv(
     A64,
     W32,
@@ -506,54 +459,13 @@ def _fp8_gemv(
                 .to(tl.float32)
             )
             grp = 0 if GROUP == -1 else (tile * BK // GROUP)
-            w32 = tl.load(w_ptrs)
-            p = (
-                (w32 & 0xFF).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-                * a0[None, :]
-                + ((w32 >> 8) & 0xFF)
-                .to(tl.uint8)
-                .to(tl.float8e4nv, bitcast=True)
-                .to(tl.float32)
-                * a1[None, :]
-                + ((w32 >> 16) & 0xFF)
-                .to(tl.uint8)
-                .to(tl.float8e4nv, bitcast=True)
-                .to(tl.float32)
-                * a2[None, :]
-                + ((w32 >> 24) & 0xFF)
-                .to(tl.uint8)
-                .to(tl.float8e4nv, bitcast=True)
-                .to(tl.float32)
-                * a3[None, :]
-            )
+            p = _fp8_word_dot(tl.load(w_ptrs), a0, a1, a2, a3)
             if GROUP == -1:
                 acc += tl.sum(p, axis=1)
             else:
                 acc += tl.sum(p, axis=1) * tl.load(s_ptrs + grp).to(tl.float32)
             if FIRST:
-                wu32 = tl.load(wu_ptrs)
-                pu = (
-                    (wu32 & 0xFF)
-                    .to(tl.uint8)
-                    .to(tl.float8e4nv, bitcast=True)
-                    .to(tl.float32)
-                    * a0[None, :]
-                    + ((wu32 >> 8) & 0xFF)
-                    .to(tl.uint8)
-                    .to(tl.float8e4nv, bitcast=True)
-                    .to(tl.float32)
-                    * a1[None, :]
-                    + ((wu32 >> 16) & 0xFF)
-                    .to(tl.uint8)
-                    .to(tl.float8e4nv, bitcast=True)
-                    .to(tl.float32)
-                    * a2[None, :]
-                    + ((wu32 >> 24) & 0xFF)
-                    .to(tl.uint8)
-                    .to(tl.float8e4nv, bitcast=True)
-                    .to(tl.float32)
-                    * a3[None, :]
-                )
+                pu = _fp8_word_dot(tl.load(wu_ptrs), a0, a1, a2, a3)
                 if GROUP == -1:
                     up += tl.sum(pu, axis=1)
                 else:
@@ -952,65 +864,89 @@ def _gemv(
     tl.store(C + route * N + n, acc, n < N)
 
 
-def _validate(a, w1, w2, s1, s2, tw, ids, output, inplace, group, quant):
-    if a.ndim != 2 or w1.ndim != 3 or w2.ndim != 3 or ids.ndim != 2:
-        raise ValueError("Expected activations/routing rank 2 and weights rank 3")
-    m, k = a.shape
-    e, n2, _ = w1.shape
-    n = n2 // 2
-    if e <= 0 or n2 % 2 or min(k, n) <= 0 or k % 32 or n % 32:
-        raise ValueError("Positive K/N multiples of 32 and paired gate/up required")
-    if not isinstance(group, int) or (group <= 0 and not (quant == 2 and group == -1)):
-        raise NotImplementedError("Unsupported quantization group size")
-    if group != -1 and (k % group or n % group):
-        raise ValueError("Input dimensions must be divisible by group_size")
-    pack = 2 if quant == 0 else 1
-    if w1.shape != (e, 2 * n, k // pack) or w2.shape != (e, k, n // pack):
-        raise ValueError("Weight shapes do not match activations")
-    g1, g2 = (1, 1) if group == -1 else (k // group, n // group)
-    if s1.shape != (e, 2 * n, g1) or s2.shape != (e, k, g2):
-        raise ValueError("Scale shapes do not match quantization groups")
-    if a.dtype not in (torch.float16, torch.bfloat16):
-        raise NotImplementedError("MUSA Marlin MoE requires FP16 or BF16 activations")
-    weight_dtypes = (torch.uint8,) if quant == 0 else (torch.uint8, torch.float8_e4m3fn)
-    if w1.dtype not in weight_dtypes or w2.dtype not in weight_dtypes:
-        raise NotImplementedError("Expected packed UINT4B8 or E4M3FN weights")
-    scale_dtypes = (
-        (a.dtype,) if quant == 0 else (torch.float16, torch.bfloat16, torch.float32)
+def _run_sparse_gemv(
+    kernel,
+    a1,
+    w1_i32,
+    w2_i32,
+    w1_scale,
+    w2_scale,
+    topk_weights,
+    topk_ids,
+    out,
+    k,
+    n,
+    topk,
+    group_size,
+    apply_router_weight_on_input,
+    *,
+    view_a2_i64: bool = False,
+    extra_args: tuple = (),
+):
+    m = topk_ids.shape[0]
+    r = m * topk
+    bn = 16
+    group_128 = group_size == -1 or group_size % 128 == 0
+    bk1 = 128 if (k % 128 == 0 and group_128) else 64
+    bk2 = 128 if (n % 128 == 0 and group_128) else 64
+    intermediate = torch.empty((r, n), device=out.device, dtype=out.dtype)
+    # Fuse top-k reduction into Stage 2 for narrow tiny-M decode to avoid
+    # launching a separate moe_sum kernel over a short reduction dimension.
+    fuse_topk = m <= 4 and n <= 512 and topk <= 8
+    kernel[(r, n // bn)](
+        a1,
+        w1_i32,
+        w1_scale,
+        topk_weights,
+        topk_ids,
+        intermediate,
+        n,
+        k,
+        topk,
+        w1_i32.stride(0),
+        w1_i32.stride(1),
+        w1_scale.stride(0),
+        w1_scale.stride(1),
+        group_size,
+        True,
+        apply_router_weight_on_input,
+        bn,
+        bk1,
+        False,
+        *extra_args,
+        num_warps=4,
     )
-    if s1.dtype not in scale_dtypes or s2.dtype not in scale_dtypes:
-        raise NotImplementedError("Unsupported scale dtype")
-    if tw.shape != ids.shape or ids.shape[0] != m or not 1 <= ids.shape[1] <= e:
-        raise ValueError("Routing must have shape [M, topk], 1 <= topk <= E")
-    if ids.dtype not in (torch.int32, torch.int64) or tw.dtype not in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
-    ):
-        raise NotImplementedError("Unsupported routing dtype")
-    tensors = (a, w1, w2, s1, s2, tw, ids)
-    if a.device.type != "musa" or any(t.device != a.device for t in tensors):
-        raise ValueError("All tensors must reside on the same MUSA device")
-    if any(t.requires_grad for t in tensors):
-        raise NotImplementedError("MUSA Marlin MoE is inference-only")
-    if any(not t.is_contiguous() for t in (a, tw, ids)):
-        raise NotImplementedError("Activations and routing must be contiguous")
-    if inplace and output is not None:
-        raise ValueError("Cannot pass both inplace=True and output")
-    if output is not None:
-        if (
-            output.shape != a.shape
-            or output.dtype != a.dtype
-            or output.device != a.device
-        ):
-            raise ValueError("Output shape/dtype/device must match hidden_states")
-        if not output.is_contiguous() or output.requires_grad:
-            raise ValueError("Output must be contiguous and inference-only")
-    target = a if inplace else output
-    if target is not None and target.numel():
-        if any(tensors_overlap(target, tensor) for tensor in (w1, w2, s1, s2, tw, ids)):
-            raise ValueError("Output must not alias weights, scales or routing")
-    return m, k, n, e, ids.shape[1]
+    a2 = intermediate.view(torch.int64) if view_a2_i64 else intermediate
+    target = (
+        out
+        if fuse_topk
+        else torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
+    )
+    kernel[(m if fuse_topk else r, k // bn)](
+        a2,
+        w2_i32,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        target,
+        k,
+        n,
+        topk,
+        w2_i32.stride(0),
+        w2_i32.stride(1),
+        w2_scale.stride(0),
+        w2_scale.stride(1),
+        group_size,
+        False,
+        apply_router_weight_on_input,
+        bn,
+        bk2,
+        fuse_topk,
+        *extra_args,
+        num_warps=8 if fuse_topk else 4,
+    )
+    if not fuse_topk:
+        _moe_sum(target, out)
 
 
 def _run_int4_chunk(
@@ -1031,86 +967,26 @@ def _run_int4_chunk(
 ):
     m = hidden_states.shape[0]
     r = m * topk
-    intermediate = torch.empty((r, n), device=out.device, dtype=out.dtype)
     if r <= e or m <= 4:
-        bn = 16
-        bk1 = 128 if (k % 128 == 0 and group_size % 128 == 0) else 64
-        bk2 = 128 if (n % 128 == 0 and group_size % 128 == 0) else 64
-        # Fuse top-k reduction into Stage 2 for narrow tiny-M decode to avoid
-        # launching a separate moe_sum kernel over a short reduction dimension.
-        fuse_topk = m <= 4 and n <= 512 and topk <= 8
-        _int4_gemv[(r, n // bn)](
+        _run_sparse_gemv(
+            _int4_gemv,
             hidden_states,
             w1_i32,
-            w1_scale,
-            topk_weights,
-            topk_ids,
-            intermediate,
-            n,
-            k,
-            topk,
-            w1_i32.stride(0),
-            w1_i32.stride(1),
-            w1_scale.stride(0),
-            w1_scale.stride(1),
-            group_size,
-            True,
-            apply_router_weight_on_input,
-            bn,
-            bk1,
-            False,
-            num_warps=4,
-        )
-        if fuse_topk:
-            _int4_gemv[(m, k // bn)](
-                intermediate,
-                w2_i32,
-                w2_scale,
-                topk_weights,
-                topk_ids,
-                out,
-                k,
-                n,
-                topk,
-                w2_i32.stride(0),
-                w2_i32.stride(1),
-                w2_scale.stride(0),
-                w2_scale.stride(1),
-                group_size,
-                False,
-                apply_router_weight_on_input,
-                bn,
-                bk2,
-                True,
-                num_warps=8,
-            )
-            return
-        result = torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
-        _int4_gemv[(r, k // bn)](
-            intermediate,
             w2_i32,
+            w1_scale,
             w2_scale,
             topk_weights,
             topk_ids,
-            result,
+            out,
             k,
             n,
             topk,
-            w2_i32.stride(0),
-            w2_i32.stride(1),
-            w2_scale.stride(0),
-            w2_scale.stride(1),
             group_size,
-            False,
             apply_router_weight_on_input,
-            bn,
-            bk2,
-            False,
-            num_warps=4,
         )
-        _moe_sum(result, out)
         return
 
+    intermediate = torch.empty((r, n), device=out.device, dtype=out.dtype)
     result = torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
 
     bm, s1, s2 = _select_int4_plan(r, e, k, n, group_size)
@@ -1179,93 +1055,25 @@ def _run_fp8_chunk(
     if hidden_states.data_ptr() % 8 == 0 and (
         m <= 4 or (r <= e and m <= 16 and n <= 512)
     ):
-        bn = 16
-        bk1 = (
-            128
-            if (k % 128 == 0 and (group_size == -1 or group_size % 128 == 0))
-            else 64
-        )
-        bk2 = (
-            128
-            if (n % 128 == 0 and (group_size == -1 or group_size % 128 == 0))
-            else 64
-        )
         tl_dtype = tl.bfloat16 if out.dtype == torch.bfloat16 else tl.float16
-        intermediate = torch.empty((r, n), device=out.device, dtype=out.dtype)
-        fuse_topk = m <= 4 and n <= 512 and topk <= 8
-        _fp8_gemv[(r, n // bn)](
+        _run_sparse_gemv(
+            _fp8_gemv,
             hidden_states.view(torch.int64),
             w1_i32,
-            w1_scale,
-            topk_weights,
-            topk_ids,
-            intermediate,
-            n,
-            k,
-            topk,
-            w1_i32.stride(0),
-            w1_i32.stride(1),
-            w1_scale.stride(0),
-            w1_scale.stride(1),
-            group_size,
-            True,
-            apply_router_weight_on_input,
-            bn,
-            bk1,
-            False,
-            tl_dtype,
-            num_warps=4,
-        )
-        if fuse_topk:
-            _fp8_gemv[(m, k // bn)](
-                intermediate.view(torch.int64),
-                w2_i32,
-                w2_scale,
-                topk_weights,
-                topk_ids,
-                out,
-                k,
-                n,
-                topk,
-                w2_i32.stride(0),
-                w2_i32.stride(1),
-                w2_scale.stride(0),
-                w2_scale.stride(1),
-                group_size,
-                False,
-                apply_router_weight_on_input,
-                bn,
-                bk2,
-                True,
-                tl_dtype,
-                num_warps=8,
-            )
-            return
-        result = torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
-        _fp8_gemv[(r, k // bn)](
-            intermediate.view(torch.int64),
             w2_i32,
+            w1_scale,
             w2_scale,
             topk_weights,
             topk_ids,
-            result,
+            out,
             k,
             n,
             topk,
-            w2_i32.stride(0),
-            w2_i32.stride(1),
-            w2_scale.stride(0),
-            w2_scale.stride(1),
             group_size,
-            False,
             apply_router_weight_on_input,
-            bn,
-            bk2,
-            False,
-            tl_dtype,
-            num_warps=4,
+            view_a2_i64=True,
+            extra_args=(tl_dtype,),
         )
-        _moe_sum(result, out)
         return
 
     bm, s1, s2 = _select_fp8_plan(r, e, k, n, group_size)
@@ -1340,6 +1148,69 @@ def _run_fp8_chunk(
     _moe_sum(result, out)
 
 
+def _run_fallback_chunk(
+    hidden_states,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    topk_weights,
+    topk_ids,
+    out,
+    k,
+    n,
+    e,
+    topk,
+    group_size,
+    quant_type_id,
+    apply_router_weight_on_input,
+):
+    m = hidden_states.shape[0]
+    r = m * topk
+    # Reuse decoded weights across more rows when routing is dense.
+    bm = 16 if r < e * 16 else 64
+    # Direct vector reductions avoid padded matrix work for sparse routing.
+    # FP16 INT4 vector conversion is not supported by this MUSA compiler.
+    direct = hidden_states.dtype == torch.bfloat16 and (
+        m <= 4 or (quant_type_id == 2 and r <= e)
+    )
+    if not direct:
+        routes, experts, padded = _align_routes(topk_ids, bm, e)
+    intermediate = torch.empty((r, n), device=out.device, dtype=out.dtype)
+    result = torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
+    for a, w, s, c, first, nk, kk in (
+        (hidden_states, w1, w1_scale, intermediate, True, n, k),
+        (intermediate, w2, w2_scale, result, False, k, n),
+    ):
+        if quant_type_id == 2:
+            w = w.view(torch.uint8)
+        prefix = (a, w, s, topk_weights)
+        suffix = (
+            c,
+            nk,
+            kk,
+            r,
+            topk,
+            (*w.stride(), *s.stride()),
+            quant_type_id,
+            group_size,
+            first,
+            apply_router_weight_on_input,
+        )
+        if direct:
+            _gemv[lambda meta: (r, triton.cdiv(nk, meta["BN"]))](
+                *prefix, topk_ids, *suffix
+            )
+        else:
+            _gemm[
+                lambda meta: (
+                    triton.cdiv(routes.numel(), bm),
+                    triton.cdiv(nk, meta["BN"]),
+                )
+            ](*prefix, routes, experts, padded, *suffix, bm)
+    _moe_sum(result, out)
+
+
 def _run_chunked(
     hidden_states,
     topk_weights,
@@ -1390,7 +1261,7 @@ def fused_marlin_moe(
     quant_type_id: int,
     apply_router_weight_on_input: bool = False,
     global_num_experts: int = -1,
-    activation: Optional[Any] = None,
+    activation: Optional[Union[str, enum.Enum]] = None,
     activation_func: Optional[Callable] = None,
     moe_sum: Optional[Callable] = None,
     expert_map: Optional[torch.Tensor] = None,
@@ -1417,37 +1288,43 @@ def fused_marlin_moe(
     """Evaluate native INT4/FP8 SwiGLU MoE without quantizing activations."""
     if quant_type_id not in (0, 2):
         raise NotImplementedError("Unsupported quant_type_id: MUSA supports INT4/FP8")
-    activation_str = getattr(
-        activation, "value", getattr(activation, "name", activation)
+    validate_plain_marlin_moe_options(
+        "MUSA",
+        w1,
+        global_num_experts=global_num_experts,
+        activation=activation,
+        input_dtype=input_dtype,
+        is_k_full=is_k_full,
+        inplace=inplace,
+        output=output,
+        act_order_tensors=(g_idx1, g_idx2, sort_indices1, sort_indices2),
+        unsupported_options=(
+            bias1,
+            bias2,
+            activation_func,
+            moe_sum,
+            expert_map,
+            input_global_scale1,
+            input_global_scale2,
+            global_scale1,
+            global_scale2,
+            w1_zeros,
+            w2_zeros,
+            workspace,
+            intermediate_cache13,
+            intermediate_cache2,
+            clamp_limit,
+        ),
     )
-    if activation_str is not None and str(activation_str).lower() != "silu":
-        raise NotImplementedError("MUSA Marlin MoE supports only SiLU")
-    if any(x is not None for x in (g_idx1, g_idx2, sort_indices1, sort_indices2)):
-        raise NotImplementedError("MUSA Marlin MoE does not support act_order")
-    if input_dtype is not None:
-        raise NotImplementedError("MUSA Marlin MoE does not support FP8 input")
-    unsupported = (
-        bias1,
-        bias2,
-        activation_func,
-        moe_sum,
-        expert_map,
-        input_global_scale1,
-        input_global_scale2,
-        global_scale1,
-        global_scale2,
-        w1_zeros,
-        w2_zeros,
-        workspace,
-        intermediate_cache13,
-        intermediate_cache2,
-        clamp_limit,
-    )
-    if any(x is not None for x in unsupported) or not is_k_full:
-        raise NotImplementedError("Unsupported MUSA Marlin MoE option")
-    if w1.ndim != 3 or global_num_experts not in (-1, w1.shape[0]):
-        raise NotImplementedError("MUSA Marlin MoE requires local expert weights")
-    m, k, n, e, topk = _validate(
+    if hidden_states.device.type != "musa":
+        raise ValueError("All tensors must reside on the same MUSA device")
+    if (
+        not isinstance(group_size, int)
+        or isinstance(group_size, bool)
+        or (group_size <= 0 and not (quant_type_id == 2 and group_size == -1))
+    ):
+        raise NotImplementedError("Unsupported quantization group size")
+    shape = validate_plain_marlin_moe_inputs(
         hidden_states,
         w1,
         w2,
@@ -1456,10 +1333,27 @@ def fused_marlin_moe(
         topk_weights,
         topk_ids,
         output,
-        inplace,
-        group_size,
-        quant_type_id,
+        inplace=inplace,
+        group_size=group_size,
+        packing=2 if quant_type_id == 0 else 1,
+        alignment=32,
+        weight_dtypes=(
+            (torch.uint8,) if quant_type_id == 0 else (torch.uint8, torch.float8_e4m3fn)
+        ),
+        scale_dtypes=(
+            (hidden_states.dtype,)
+            if quant_type_id == 0
+            else (torch.float16, torch.bfloat16, torch.float32)
+        ),
+        backend_name="MUSA",
+        allow_strided_scales=True,
+        require_contiguous_weights=False,
+        require_unit_group_stride=False,
+        reject_requires_grad=True,
     )
+    m, k, n, e, topk = shape
+    if group_size != -1 and (k % group_size or n % group_size):
+        raise ValueError("Input dimensions must be divisible by group_size")
     out = hidden_states if inplace else output
     if out is None:
         out = torch.empty_like(hidden_states)
@@ -1532,50 +1426,32 @@ def fused_marlin_moe(
                 ),
             )
 
-        r = m * topk
-        # Reuse decoded weights across more rows when routing is dense.
-        bm = 16 if r < e * 16 else 64
-        # Direct vector reductions avoid padded matrix work for sparse routing.
-        # FP16 INT4 vector conversion is not supported by this MUSA compiler.
-        direct = hidden_states.dtype == torch.bfloat16 and (
-            m <= 4 or (quant_type_id == 2 and r <= e)
-        )
-        if not direct:
-            routes, experts, padded = _align_routes(topk_ids, bm, e)
-        intermediate = torch.empty((r, n), device=out.device, dtype=out.dtype)
-        result = torch.empty((m, topk, k), device=out.device, dtype=out.dtype)
-        for a, w, s, c, first, nk, kk in (
-            (hidden_states, w1, w1_scale, intermediate, True, n, k),
-            (intermediate, w2, w2_scale, result, False, k, n),
-        ):
-            if quant_type_id == 2:
-                w = w.view(torch.uint8)
-            prefix = (a, w, s, topk_weights)
-            suffix = (
-                c,
-                nk,
-                kk,
-                r,
+        return _run_chunked(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            out,
+            inplace,
+            output,
+            topk * (n + k) * out.element_size(),
+            lambda hs_c, tw_c, ids_c, out_c: _run_fallback_chunk(
+                hs_c,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                tw_c,
+                ids_c,
+                out_c,
+                k,
+                n,
+                e,
                 topk,
-                (*w.stride(), *s.stride()),
-                quant_type_id,
                 group_size,
-                first,
+                quant_type_id,
                 apply_router_weight_on_input,
-            )
-            if direct:
-                _gemv[lambda meta: (r, triton.cdiv(nk, meta["BN"]))](
-                    *prefix, topk_ids, *suffix
-                )
-            else:
-                _gemm[
-                    lambda meta: (
-                        triton.cdiv(routes.numel(), bm),
-                        triton.cdiv(nk, meta["BN"]),
-                    )
-                ](*prefix, routes, experts, padded, *suffix, bm)
-        _moe_sum(result, out)
-    return out
+            ),
+        )
 
 
 def fused_marlin_moe_w4a16_int4(
@@ -1593,6 +1469,11 @@ def fused_marlin_moe_w4a16_int4(
     inplace=False,
     swap_ab=True,
 ):
+    """Evaluate W4A16 UINT4B8 SwiGLU MoE on MUSA.
+
+    ``swap_ab`` is accepted for signature compatibility with other backends;
+    MUSA selects per-stage tile orientation internally via ``_select_int4_plan``.
+    """
     return fused_marlin_moe(
         hidden_states,
         w1,
