@@ -702,4 +702,5 @@ elif _runtime.device.vendor_name == "ascend":
     )
     flash_attn_varlen_func = ascend_attention.flash_attn_varlen_func  # noqa: F811
     flash_attn_varlen_func_w8a8 = ascend_attention.flash_attn_varlen_func_w8a8
-    __all__.append("flash_attn_varlen_func_w8a8")
+    int8_einsum = ascend_ops.int8_einsum  # noqa: F811
+    __all__ += ["flash_attn_varlen_func_w8a8", "int8_einsum"]
