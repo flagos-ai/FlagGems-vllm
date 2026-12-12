@@ -272,6 +272,24 @@ hygon_marlin_gemm:
     num_warps: 8
     num_stages: 2
   - META:
+      BN: 64
+      BK: 128
+      DOT_LAYOUT: 2
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 64
+      BK: 128
+      DOT_LAYOUT: 2
+    num_warps: 8
+    num_stages: 1
+  - META:
+      BN: 128
+      BK: 128
+      DOT_LAYOUT: 2
+    num_warps: 4
+    num_stages: 1
+  - META:
       BN: 32
       BK: 128
       DOT_LAYOUT: 1
