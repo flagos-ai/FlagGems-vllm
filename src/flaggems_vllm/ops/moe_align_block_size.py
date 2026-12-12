@@ -916,7 +916,29 @@ def moe_align_block_size(
     expert_map: Optional[torch.Tensor] = None,
     pad_sorted_ids: bool = False,
     SUPPORT_ATOMIC_MASK: bool = True,
+    *,
+    ignore_invalid_experts: bool = False,
 ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
+    """Align expert routes to block boundaries.
+
+    By default every expert contributes to alignment. Pass
+    ``ignore_invalid_experts=True`` with an expert map to omit nonlocal routes
+    entirely from the active blocks. This mode supports the MetaX Top8
+    workload with 256 global experts.
+    """
+    if ignore_invalid_experts and expert_map is not None:
+        from flaggems_vllm.runtime import device
+
+        if device.vendor_name != "metax":
+            raise NotImplementedError("Local expert alignment is supported on MetaX")
+        from flaggems_vllm.runtime.backend._metax.ops.moe_align_block_size import (
+            align_local_experts,
+        )
+
+        return align_local_experts(
+            topk_ids, block_size, num_experts, expert_map, pad_sorted_ids
+        )
+
     max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
     if pad_sorted_ids:
         max_num_tokens_padded = round_up(max_num_tokens_padded, block_size)
