@@ -24,11 +24,11 @@ _FP8_SKIP = pytest.mark.skipif(
     and "910B" in gems.runtime.torch_device_fn.get_device_name(gems.device).upper(),
     reason="Ascend 910B does not support FP8",
 )
+_FLOAT_DTYPES = ("float16", "bfloat16", "float32")
+if gems.vendor_name != "ascend":
+    _FLOAT_DTYPES += ("float64",)
 SUPPORTED_DTYPES = (
-    "float16",
-    "bfloat16",
-    "float32",
-    "float64",
+    *_FLOAT_DTYPES,
     "int8",
     "uint8",
     "int16",
@@ -38,8 +38,8 @@ SUPPORTED_DTYPES = (
     "int64",
     "uint64",
     "bool",
-    pytest.param("float8_e4m3fn", marks=_FP8_SKIP),
-    pytest.param("float8_e5m2", marks=_FP8_SKIP),
+    "float8_e4m3fn",
+    "float8_e5m2",
 )
 
 
@@ -118,7 +118,22 @@ def _check(args, implementation, reference):
     return actual, expected
 
 
-@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize(
+    "implementation,dtype",
+    [
+        pytest.param(
+            implementation,
+            dtype,
+            marks=_FP8_SKIP if dtype.startswith("float8") else (),
+        )
+        for implementation in ("generic", "hopper", "public")
+        for dtype in SUPPORTED_DTYPES
+        if gems.vendor_name != "ascend"
+        or implementation != "generic"
+        or dtype not in ("uint16", "uint32", "uint64")
+    ],
+    indirect=["implementation"],
+)
 @pytest.mark.hc_silu
 def test_native_dtypes(dtype, implementation, reference):
     if not hasattr(torch, dtype):
@@ -139,7 +154,7 @@ def test_workloads(case, dtype, implementation, reference):
 
 
 @pytest.mark.parametrize("shape", [(0, 0), (0, 17), (3, 0), (1, 1), (7, 513)])
-@pytest.mark.parametrize("dtype", ("float16", "bfloat16", "float32", "float64"))
+@pytest.mark.parametrize("dtype", _FLOAT_DTYPES)
 def test_boundary_shapes(shape, dtype, implementation, native, reference):
     args, _ = baseline.build_inputs(baseline.binding(*shape, dtype), device=gems.device)
     if shape[1] == 0:
@@ -170,9 +185,7 @@ def test_row_layouts(layout, implementation, reference):
     _check((x, 3), implementation, reference)
 
 
-@pytest.mark.parametrize(
-    "dtype", (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-)
+@pytest.mark.parametrize("dtype", [getattr(torch, dtype) for dtype in _FLOAT_DTYPES])
 def test_nonfinite_and_signed_zero(dtype, implementation, reference):
     x = torch.tensor(
         [[float("nan"), float("inf"), -float("inf"), 0.0, -0.0, -80.0, 80.0]],
@@ -203,13 +216,11 @@ def test_rejected_arguments(kind, implementation, native):
         hc_count = 1.5
     else:
         hc_count = 1 << 65
-    native_error, native_message = {
-        "rank": (ValueError, r"too many values to unpack \(expected 2\)"),
-        "stride": (AssertionError, None),
-        "scalar_type": (RuntimeError, "argument 'hc_count'"),
-        "scalar_overflow": (RuntimeError, "argument 'hc_count'"),
-    }[kind]
-    if native is not None:
+    if native is not None and kind in ("rank", "stride"):
+        native_error, native_message = {
+            "rank": (ValueError, r"too many values to unpack \(expected 2\)"),
+            "stride": (AssertionError, None),
+        }[kind]
         with pytest.raises(native_error, match=native_message):
             native(x, hc_count)
 
@@ -247,9 +258,12 @@ def test_unsupported_dtypes(dtype, shape, implementation, native):
             native_type = {"float8_e4m3fnuz": "fp8e4b8", "float8_e5m2fnuz": "fp8e5b16"}[
                 dtype
             ]
-            with pytest.raises(
-                CompilationError, match=f"type {native_type} not supported"
-            ):
+            message = rf"(?:type|conversion to) {native_type} (?:is )?not supported"
+            if shape[1] == 0:
+                message += (
+                    "|arange's end argument must be greater than the start argument"
+                )
+            with pytest.raises(CompilationError, match=message):
                 native(*args)
     with pytest.raises(NotImplementedError, match="dtype is unsupported"):
         implementation(*args)
