@@ -639,6 +639,7 @@ def flash_varlen_int8_fwd_kernel(
     PROGRAM_TILE=None,
     BATCH_ID=None,
     HEAD_ID=None,
+    STREAM_MIXED_PV: tl.constexpr = False,
     HEAD_FIRST: tl.constexpr = 0,  # Number of heads in the flattened tile/head grid.
 ):
     mapped_head = tl.program_id(0) % HEAD_FIRST if HEAD_FIRST else tl.program_id(2)
@@ -807,7 +808,7 @@ def flash_varlen_int8_fwd_kernel(
                 # V/conversion state on the native MetaX compiler. The residual
                 # path retains its high-plus-low probability compensation.
                 STREAM_PV: tl.constexpr = (
-                    LOGICAL_KV == 2
+                    (LOGICAL_KV == 2 or STREAM_MIXED_PV)
                     and HEAD_DIM == 256
                     and LOGICAL_KV
                     and not RESIDUAL_PATH
@@ -947,7 +948,9 @@ def flash_varlen_int8_fwd_kernel(
                             # rescaling. Skip only the exact identity alpha == 1.
                             # Long KV contexts lose more to the branch than they save.
                             SCALE_GUARD: tl.constexpr = (
-                                BM >= 64 and hk // HEAD_DIM <= 8192
+                                not STREAM_MIXED_PV
+                                and BM >= 64
+                                and hk // HEAD_DIM <= 8192
                             )
                             needs_scale = tl.full((), True, tl.int1)
                             if SCALE_GUARD:
@@ -1777,6 +1780,12 @@ def flash_varlen_int8_mixed_main(
             PROGRAM_TILE=PROGRAM_TILE,
             BATCH_ID=BATCH_ID,
             HEAD_ID=HEAD_ID,
+            # Keep two D128 accumulators in MMA order and load one V slice
+            # at a time on the packed, broadcast-scale mixed main path.
+            STREAM_MIXED_PV=HEAD_DIM == 256
+            and LOGICAL_KV == 1
+            and not RESIDUAL_PATH
+            and vs2 == 0,
             HEAD_FIRST=HEAD_FIRST,
         )
 

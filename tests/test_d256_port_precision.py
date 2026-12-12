@@ -19,7 +19,12 @@ import torch
 
 import flaggems_vllm
 from tests.accuracy_utils import gems_assert_close
-from tests.test_flash_attn_varlen_func_w8a8_int8 import _lse_atol, _reference
+from tests.test_flash_attn_varlen_func_w8a8_int8 import _reference
+
+pytestmark = [
+    pytest.mark.flash_attn_varlen_func_w8a8,
+    pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX D256 PV"),
+]
 
 
 @pytest.mark.parametrize(
@@ -130,4 +135,4 @@ def test_probability_quantization_accuracy_d256(
     )
     expected, expected_lse = _reference(*references, [512], [512], True)
     gems_assert_close(out.float(), expected, dtype=(out.float()).dtype, atol=0.025)
-    gems_assert_close(lse, expected_lse, dtype=(lse).dtype, atol=_lse_atol())
+    gems_assert_close(lse, expected_lse, dtype=(lse).dtype, atol=2e-5)

@@ -96,7 +96,7 @@ def test_mixed_mutable_lengths_graph():
             qr, kr, vr, [nq, total - nq], [nk, 1153], True
         )
         gems_assert_close(out.float(), expected, dtype=torch.float32, atol=0.025)
-        gems_assert_close(lse, expected_lse, dtype=torch.float32, atol=0.0015)
+        gems_assert_close(lse, expected_lse, dtype=torch.float32, atol=2e-5)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -151,4 +151,4 @@ def test_non_power_of_two_partitions(monkeypatch):
         return_lse=True,
     )
     # _run_case checks the LSE-returning call and the out-only call.
-    assert calls == [15, 15]
+    assert calls == ([15, 15] if launcher._TUNED_D256_ATTENTION_SCHEDULE else [])

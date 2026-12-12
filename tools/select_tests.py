@@ -36,15 +36,18 @@ NON_TEST_FILES = {
 }
 
 ENV_SMOKE_TRIGGER_FILES = {
+    ".github/actions/setup-flaggems/action.yml",
     ".github/backend-capabilities.json",
+    ".github/backends.json",
     ".github/configs/ci-backends.yaml",
-    ".github/workflows/basic-ci.yml",
+    ".github/workflows/backend-test.yaml",
+    ".github/workflows/unittest.yaml",
     "benchmark/conftest.py",
+    "src/flaggems_vllm/backends.yaml",
     "pyproject.toml",
     "pytest.ini",
     "tests/conftest.py",
     "tools/check_backend_env.py",
-    "tools/check_ci_pins.py",
     "tools/prepare-flaggems-ci-env.sh",
     "tools/run-multi-backend-tests.sh",
     "tools/run_ci_targets.py",
@@ -52,6 +55,7 @@ ENV_SMOKE_TRIGGER_FILES = {
     "tools/select_ci_backends.py",
     "tools/select_tests.py",
     "tools/setup.sh",
+    "tools/source_env_bash.sh",
 }
 
 ENV_SMOKE_TRIGGER_PREFIXES = (
@@ -82,15 +86,116 @@ FULL_BENCHMARK_TRIGGER_FILES = {
     "benchmark/performance_utils.py",
 }
 
+THEAD_MEGAPREATTENTION_SOURCES = (
+    "megapreattention.py",
+    "megapreattention_kernel.py",
+    "_sailshmem/__init__.py",
+    "_sailshmem/bootstrap.cpp",
+    "_sailshmem/p2p.cu",
+)
+
+
 # Some existing tests do not follow the source-stem naming convention, so keep
 # a small explicit map here to avoid missing those tests.
 EXPLICIT_SOURCE_TO_TESTS = {
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
+        "tests/test_dsv41_o_proj.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/w8a8_block_fp8_bmm.py": [
+        "tests/test_fp8_einsum.py",
+        "tests/test_deep_gemm_fp8_o_proj.py",
+        "tests/test_dsv41_o_proj.py",
+    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "tests/test_megapreattention.py"
+        ]
+        for name in THEAD_MEGAPREATTENTION_SOURCES
+    },
+    "src/flaggems_vllm/ops/rejection_sampler.py": [
+        "tests/test_gather_draft_sampled.py",
+        "tests/test_rejection_sampler.py",
+    ],
+    "conftest.py": ["tests/test_fused_matmul_reduce_scatter.py"],
+    "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [
+        "tests/test_fused_matmul_reduce_scatter.py"
+    ],
+    "src/flaggems_vllm/runtime/symm_mem.py": [
+        "tests/test_fused_matmul_reduce_scatter.py",
+    ],
+    **{
+        f"src/flaggems_vllm/ops/{name}.py": [
+            "tests/test_fused_matmul_reduce_scatter.py"
+        ]
+        for name in (
+            "_fused_matmul_reduce_scatter_tle",
+            "_fused_matmul_reduce_scatter_runtime",
+        )
+    },
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/gdn_w8a16_int8.py": [
+        "tests/test_gdn_w8a16.py"
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/gdn_w8a16_int8.py": [
+        "tests/test_gdn_w8a16.py"
+    ],
+    # The Ascend pack/unpack overrides have both a shared test and an
+    # Ascend-only one. matching_targets_for_stem returns on the exact match
+    # (tests/test_pack_seq.py), so the _ascend file needs naming here or it
+    # would never be selected.
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/pack_seq.py": [
+        "tests/test_pack_seq.py",
+        "tests/test_pack_seq_ascend.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/unpack_seq.py": [
+        "tests/test_unpack_seq.py",
+        "tests/test_unpack_seq_ascend.py",
+    ],
+    # Both TV fast paths are gated and budgeted by this module.
+    "src/flaggems_vllm/runtime/backend/_ascend/tensorview.py": [
+        "tests/test_pack_seq_ascend.py",
+        "tests/test_unpack_seq_ascend.py",
+    ],
     "src/flaggems_vllm/ops/flash_mla.py": [
         "tests/test_flash_mla.py",
         "tests/test_flash_mla_with_kvcache_w8a8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/fused/attention.py": [
+    "src/flaggems_vllm/testing/megamoe_hygon_baseline.py": [
+        "tests/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/testing/megamoe_hygon_host.hip": [
+        "tests/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/__init__.py": [
+        "tests/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamoe/__init__.py": [
+        "tests/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamoe/api.py": [
+        "tests/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamoe/kernel.py": [
+        "tests/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
+        "tests/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
+    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_flash_attention/{name}.py": [
+            "tests/test_sparse_flash_attention.py"
+        ]
+        for name in ("__init__", "common", "attention", "pipeline")
+    },
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mhc_post.py": [
+        "tests/test_mhc_post.py",
+    ],
+    # The test does not follow the source-stem convention because the operator
+    # is named after what it does (it clamps before the Sinkhorn rounds).
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/mhc_pre.py": [
+        "tests/test_npu_mhc_pre_clamp_sinkhorn.py",
     ],
     "benchmark/test_bmm_w8a8.py": ["tests/test_bmm_w8a8.py"],
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
@@ -126,7 +231,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_mixed_short_split_precision.py",
         "tests/test_prefill_head_order_precision.py",
     ],
-    "src/flaggems_vllm/ops/qwen4/ple_conv.py": ["tests/test_ple_conv.py"],
+    "src/flaggems_vllm/ops/qwen4/ple_conv.py": [
+        "tests/test_ple_conv.py",
+        "tests/test_ple_conv_upstream.py",
+    ],
     "src/flaggems_vllm/ops/qwen4/grouped_gemma_rmsnorm.py": [
         "tests/test_grouped_gemma_rmsnorm.py",
         "tests/test_qwen4_self_kernels.py",
@@ -166,6 +274,21 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_mhc_ops.py",
         "tests/test_mhc_with_norm.py",
     ],
+    "src/flaggems_vllm/ops/mhc/mhc_pre_broadcast.py": [
+        "tests/test_mhc_pre_broadcast.py",
+    ],
+    "src/flaggems_vllm/ops/mhc/mhc_shifted_post_pre.py": [
+        "tests/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/mhc_shifted_post_pre.py": [
+        "tests/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py": [
+        "tests/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/mhc_shifted_post_pre.py": [
+        "tests/test_mhc_shifted_post_pre.py",
+    ],
     "src/flaggems_vllm/ops/mhc_with_norm.py": [
         "tests/test_mhc_with_norm.py",
     ],
@@ -173,7 +296,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_thead/fused/flashmla_sparse.py": [
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flashmla_sparse.py": [
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
@@ -183,7 +306,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/w8a8_block_int8_bmm.py": [
         "tests/test_int8_einsum.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_hygon/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/ops/attention.py": [
@@ -194,7 +317,7 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/w8a8_block_int8_bmm.py": [
         "tests/test_int8_einsum.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_thead/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_thead/ops/attention.py": [
         "tests/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/w8a8_block_int8_bmm.py": [
@@ -230,7 +353,19 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "tests/test_fused_experts_impl.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_mthreads/fused/moe_sum.py": [
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_q.py": [
+        "tests/test_fused_q_hygon.py",
+        "tests/test_fused_q_contract.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/fused_q.py": [
+        "tests/test_fused_q_metax.py",
+        "tests/test_fused_q_contract.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
+        "tests/test_fused_q_mthreads.py",
+        "tests/test_fused_q_contract.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/moe_sum.py": [
         "tests/test_fused_experts_impl.py",
         "tests/test_moe_sum.py",
     ],
@@ -244,13 +379,78 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
+        "benchmark/test_dsv41_o_proj.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/w8a8_block_fp8_bmm.py": [
+        "benchmark/test_fp8_einsum.py",
+        "benchmark/test_deep_gemm_fp8_o_proj.py",
+        "benchmark/test_dsv41_o_proj.py",
+    ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/{name}": [
+            "benchmark/test_megapreattention.py"
+        ]
+        for name in THEAD_MEGAPREATTENTION_SOURCES
+    },
+    "src/flaggems_vllm/ops/rejection_sampler.py": [
+        "benchmark/test_gather_draft_sampled.py",
+        "benchmark/test_rejection_sampler.py",
+    ],
+    "conftest.py": ["benchmark/test_fused_matmul_reduce_scatter.py"],
+    "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [
+        "benchmark/test_fused_matmul_reduce_scatter.py"
+    ],
+    "src/flaggems_vllm/runtime/symm_mem.py": [
+        "benchmark/test_fused_matmul_reduce_scatter.py"
+    ],
+    **{
+        f"src/flaggems_vllm/ops/{name}.py": [
+            "benchmark/test_fused_matmul_reduce_scatter.py"
+        ]
+        for name in (
+            "_fused_matmul_reduce_scatter_tle",
+            "_fused_matmul_reduce_scatter_runtime",
+        )
+    },
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/gdn_w8a16_int8.py": [
+        "benchmark/test_gdn_w8a16.py"
+    ],
+    "src/flaggems_vllm/runtime/backend/_thead/ops/gdn_w8a16_int8.py": [
+        "benchmark/test_gdn_w8a16.py"
+    ],
     "src/flaggems_vllm/ops/flash_mla.py": [
         "benchmark/test_flash_mla.py",
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/fused/attention.py": [
+    "src/flaggems_vllm/testing/megamoe_hygon_baseline.py": [
+        "benchmark/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/testing/megamoe_hygon_host.hip": ["benchmark/test_megamoe.py"],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/__init__.py": [
+        "benchmark/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamoe/__init__.py": [
+        "benchmark/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamoe/api.py": [
+        "benchmark/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/mega/megamoe/kernel.py": [
+        "benchmark/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/megamoe.py": [
+        "benchmark/test_megamoe.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
+    **{
+        f"src/flaggems_vllm/runtime/backend/_ascend/ops/sparse_flash_attention/{name}.py": [
+            "benchmark/test_sparse_flash_attention.py"
+        ]
+        for name in ("__init__", "common", "attention", "pipeline")
+    },
     "src/flaggems_vllm/runtime/backend/_thead/ops/bmm_w8a8_int8.py": [
         "benchmark/test_bmm_w8a8.py",
     ],
@@ -289,6 +489,18 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/ops/paged_mqa.py": ["benchmark/test_glm5_cache_perf.py"],
     "src/flaggems_vllm/ops/mhc_with_norm.py": ["benchmark/test_glm5_ops_perf.py"],
+    "src/flaggems_vllm/ops/mhc/mhc_shifted_post_pre.py": [
+        "benchmark/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/mhc_shifted_post_pre.py": [
+        "benchmark/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/mhc_shifted_post_pre.py": [
+        "benchmark/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/mhc_shifted_post_pre.py": [
+        "benchmark/test_mhc_shifted_post_pre.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/w8a8_block_fp8_bmm.py": [
         "benchmark/test_fp8_einsum.py",
     ],
@@ -299,13 +511,13 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_attn_varlen_func.py",
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_hygon/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/w8a8_block_int8_bmm.py": [
         "benchmark/test_int8_einsum.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_thead/fused/attention.py": [
+    "src/flaggems_vllm/runtime/backend/_thead/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
     ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/w8a8_block_int8_bmm.py": [
@@ -318,7 +530,7 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/ops/flashmla_sparse.py": [
         "benchmark/test_flash_mla_sparse_fwd.py"
     ],
-    "src/flaggems_vllm/runtime/backend/_thead/fused/flashmla_sparse.py": [
+    "src/flaggems_vllm/runtime/backend/_thead/ops/flashmla_sparse.py": [
         "benchmark/test_flash_mla_sparse_fwd.py"
     ],
     "src/flaggems_vllm/ops/fused_moe.py": [
@@ -364,7 +576,16 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_mthreads/fused/moe_sum.py": [
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_q.py": [
+        "benchmark/test_fused_q.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/fused_q.py": [
+        "benchmark/test_fused_q.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
+        "benchmark/test_fused_q.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/moe_sum.py": [
         "benchmark/test_fused_moe.py",
         "benchmark/test_moe_sum.py",
     ],
@@ -484,6 +705,16 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     return matching_targets_for_stem(stem, benchmarks, "benchmark")
 
 
+def tests_for_benchmark(path: str, tests: set[str]) -> list[str]:
+    stem = Path(path).stem.removeprefix("test_")
+    targets = set(matching_targets_for_stem(stem, tests, "tests"))
+    # Reuse existing dependencies when benchmark and functional names differ.
+    for source, benchmarks in EXPLICIT_SOURCE_TO_BENCHMARKS.items():
+        if path in benchmarks:
+            targets.update(tests_for_source(source, tests))
+    return sorted(targets)
+
+
 def is_non_test_change(path: str) -> bool:
     return path in NON_TEST_FILES or path.startswith(NON_TEST_PREFIXES)
 
@@ -534,8 +765,14 @@ def select_targets(
     smoke_required = any(
         triggers_env_smoke_tests(path) for path in normalized_changed_files
     )
+    # Tuning tables change generated kernels, so environment smoke is insufficient.
     full_tests_required = any(
-        path in FULL_TEST_TRIGGER_FILES for path in normalized_changed_files
+        path in FULL_TEST_TRIGGER_FILES
+        or (
+            path.startswith("src/flaggems_vllm/runtime/backend/_nvidia/")
+            and Path(path).name == "tune_configs.yaml"
+        )
+        for path in normalized_changed_files
     )
     full_benchmarks_required = any(
         path in FULL_BENCHMARK_TRIGGER_FILES for path in normalized_changed_files
@@ -547,6 +784,8 @@ def select_targets(
 
         if path.startswith("benchmark/") and Path(path).name.startswith("test_"):
             add_target(benchmark_targets, path, benchmarks)
+            for target in tests_for_benchmark(path, tests):
+                add_target(test_targets, target, tests)
 
         source_tests = tests_for_source(path, tests)
         for target in source_tests:
@@ -616,6 +855,32 @@ def read_changed_files(path: str | None) -> list[str]:
     return data.decode("utf-8", errors="surrogateescape").splitlines()
 
 
+def read_blacklist(path: str | None) -> set[str]:
+    """Load target paths to exclude, supporting '#'-prefixed and inline comments."""
+    if not path:
+        return set()
+    blacklist_path = Path(path)
+    if not blacklist_path.exists():
+        raise FileNotFoundError(f"blacklist input does not exist: {path}")
+    excluded: set[str] = set()
+    for raw_line in blacklist_path.read_text(encoding="utf-8").splitlines():
+        entry = raw_line.split("#", 1)[0].strip()
+        if entry:
+            excluded.add(normalize_path(entry))
+    return excluded
+
+
+def shard_targets(targets: list[str], shard_index: int, total_shards: int) -> list[str]:
+    """Slice sorted targets round-robin so every shard stays balanced."""
+    if total_shards < 1:
+        raise ValueError(f"total_shards must be >= 1, got {total_shards}")
+    if not 0 <= shard_index < total_shards:
+        raise ValueError(
+            f"shard_index must be in [0, {total_shards}), got {shard_index}"
+        )
+    return targets[shard_index::total_shards]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=".", help="repository root")
@@ -632,6 +897,27 @@ def parse_args() -> argparse.Namespace:
         help="select every functional test",
     )
     parser.add_argument(
+        "--all-benchmarks",
+        action="store_true",
+        help="select every benchmark",
+    )
+    parser.add_argument(
+        "--shard-index",
+        type=int,
+        default=None,
+        help="zero-based shard index when splitting selected targets",
+    )
+    parser.add_argument(
+        "--total-shards",
+        type=int,
+        default=None,
+        help="total number of shards when splitting selected targets",
+    )
+    parser.add_argument(
+        "--blacklist",
+        help="file listing test/benchmark paths to exclude",
+    )
+    parser.add_argument(
         "--force-smoke",
         action="store_true",
         help="run the environment smoke lane even when no target was selected",
@@ -641,16 +927,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="discard benchmark targets selected from the changed files",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if (args.shard_index is None) != (args.total_shards is None):
+        parser.error("--shard-index and --total-shards must be provided together")
+    if args.total_shards is not None:
+        if args.total_shards < 1:
+            parser.error("--total-shards must be >= 1")
+        if not 0 <= args.shard_index < args.total_shards:
+            parser.error(f"--shard-index must be in [0, {args.total_shards})")
+    return args
 
 
 def main() -> int:
     args = parse_args()
     repo_root = Path(args.repo_root)
-    if args.all_tests:
+    if args.all_tests or args.all_benchmarks:
         mode = "all"
-        tests = existing_tests(repo_root)
-        benchmarks: list[str] = []
+        tests = existing_tests(repo_root) if args.all_tests else []
+        benchmarks = existing_benchmarks(repo_root) if args.all_benchmarks else []
     else:
         mode, tests, benchmarks = select_targets(
             repo_root,
@@ -660,6 +954,19 @@ def main() -> int:
     if args.no_benchmarks:
         benchmarks = []
         if mode == "selected" and not tests:
+            mode = "skip"
+
+    blacklist = read_blacklist(args.blacklist)
+    if blacklist:
+        tests = [target for target in tests if target not in blacklist]
+        benchmarks = [target for target in benchmarks if target not in blacklist]
+        if mode in ("all", "selected") and not tests and not benchmarks:
+            mode = "skip"
+
+    if args.total_shards is not None:
+        tests = shard_targets(tests, args.shard_index, args.total_shards)
+        benchmarks = shard_targets(benchmarks, args.shard_index, args.total_shards)
+        if mode in ("all", "selected") and not tests and not benchmarks:
             mode = "skip"
 
     if args.force_smoke and mode == "skip":

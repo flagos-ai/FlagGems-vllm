@@ -18,7 +18,8 @@ pytestmark = [
 @pytest.mark.parametrize("batch", [17, 512])
 @pytest.mark.parametrize("length", [32, 2051, 65536])
 @pytest.mark.parametrize("scale", [1.7, 16.0, -16.0])
-def test_decode_residual_cancellation(length, scale, batch):
+@pytest.mark.parametrize("with_lse", [True, False])
+def test_decode_residual_cancellation(length, scale, batch, with_lse):
     heads, dim, page = 4, 256, 16
     npages = (length + page - 1) // page
     q = torch.full((batch, heads, dim), 127, device=gems.device, dtype=torch.int8)
@@ -41,7 +42,7 @@ def test_decode_residual_cancellation(length, scale, batch):
         batch, 1, 576
     )
     vs = torch.full((batch, 1, 1), scale, device=gems.device).expand(batch, 1, 576)
-    actual, lse = gems.flash_attn_varlen_func(
+    result = gems.flash_attn_varlen_func(
         q,
         k,
         v,
@@ -55,9 +56,12 @@ def test_decode_residual_cancellation(length, scale, batch):
         v_descale=vs,
         causal=True,
         num_splits=32,
-        return_softmax_lse=True,
+        return_softmax_lse=with_lse,
     )
+    actual, lse = result if with_lse else (result, None)
     expected = torch.full_like(actual.float(), -127 * scale * math.tanh(gap / 2))
     gems_assert_close(actual.float(), expected, dtype=torch.float32, atol=0.025)
+    if not with_lse:
+        return
     expected_lse = torch.full_like(lse, math.log1p(math.exp(gap)))
-    gems_assert_close(lse, expected_lse, dtype=torch.float32, atol=0.0015)
+    gems_assert_close(lse, expected_lse, dtype=torch.float32, atol=2e-5)

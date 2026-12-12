@@ -7,7 +7,7 @@ import torch
 
 import flaggems_vllm
 from tests.accuracy_utils import gems_assert_close
-from tests.test_flash_attn_varlen_func_w8a8_int8 import _lse_atol, _run_case
+from tests.test_flash_attn_varlen_func_w8a8_int8 import _run_case
 
 pytestmark = [
     pytest.mark.flash_attn_varlen_func_w8a8,
@@ -87,5 +87,5 @@ def test_long_prefill_residual_head_selection(scale):
     ].expand_as(actual)
     gems_assert_close(actual.float(), expected, dtype=torch.float32, atol=0.025)
     expected_lse = torch.full_like(lse, math.log1p(math.exp(gap)))
-    gems_assert_close(lse, expected_lse, dtype=torch.float32, atol=_lse_atol())
+    gems_assert_close(lse, expected_lse, dtype=torch.float32, atol=2e-5)
     assert actual.data_ptr() == out.data_ptr()

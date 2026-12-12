@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import warnings
 
 import pytest
 import torch
@@ -20,13 +21,17 @@ import flaggems_vllm
 from . import base
 
 vendor = flaggems_vllm.vendor_name
+_DISABLED_BASELINE_VENDORS = ("iluvatar", "thead", "hygon")
+
+reference_fused_q_kv_rmsnorm = None
 
 try:
-    if vendor == "mthreads":
+    if vendor in _DISABLED_BASELINE_VENDORS:
+        reference_fused_q_kv_rmsnorm = None
+    elif vendor == "mthreads":
         from vllm_musa import _custom_ops as vendor_ops
 
         reference_fused_q_kv_rmsnorm = vendor_ops.deepseek_v4_fused_q_kv_rmsnorm
-
     elif vendor == "ascend":
         import torch_npu
 
@@ -38,22 +43,37 @@ try:
             return q_out, kv_out
 
         reference_fused_q_kv_rmsnorm = _npu_fused_q_kv_rmsnorm
+    elif vendor == "nvidia":
 
-    elif (
-        vendor == "iluvatar"
-        or vendor == "thead"
-        or vendor == "nvidia"
-        or vendor == "hygon"
-    ):
         from vllm.models.deepseek_v4.common.ops import (
             fused_q_kv_rmsnorm as reference_fused_q_kv_rmsnorm,
         )
-
-    _HAS_REFERENCE_FUSED_Q_KV_RMSNORM = True
+    elif vendor == "enflame":
+        # GCU has no vendor-native aten op for this fusion; vLLM's upstream
+        # Triton kernel is the native baseline (it compiles on GCU through
+        # FlagTree) and is the reference the historical speedups were
+        # measured against.
+        from vllm.v1.attention.ops.deepseek_v4_ops import (
+            fused_q_kv_rmsnorm as reference_fused_q_kv_rmsnorm,
+        )
 except Exception as e:
     print(e)
     reference_fused_q_kv_rmsnorm = None
-    _HAS_REFERENCE_FUSED_Q_KV_RMSNORM = False
+
+if reference_fused_q_kv_rmsnorm is None:
+    if vendor in _DISABLED_BASELINE_VENDORS:
+        reason = (
+            f"[fused_q_kv_rmsnorm] baseline comparison is disabled for "
+            f"vendor {vendor!r} by policy: upstream vLLM "
+            f"fused_q_kv_rmsnorm is not imported. Running FlagGems "
+            f"latency-only; baseline columns will be N/A."
+        )
+    else:
+        reason = (
+            f"Baseline op of current platform: {vendor} can't be loaded. "
+            "There will be `N/A` outputs in some columns."
+        )
+    warnings.warn(reason)
 
 
 class FusedQKVRMSNormBenchmark(base.Benchmark):
@@ -82,40 +102,13 @@ class FusedQKVRMSNormBenchmark(base.Benchmark):
     def get_input_iter(self, dtype):
         device = flaggems_vllm.runtime.device.name
         for tokens, qdim, kvdim in self.shapes:
-            qr = torch.randn(
-                (tokens, qdim),
-                device=device,
-                dtype=dtype,
-            )
-            kv = torch.randn(
-                (tokens, kvdim),
-                device=device,
-                dtype=dtype,
-            )
-            q_weight = torch.randn(
-                (qdim,),
-                device=device,
-                dtype=dtype,
-            )
-            kv_weight = torch.randn(
-                (kvdim,),
-                device=device,
-                dtype=dtype,
-            )
-
-            yield (
-                qr,
-                kv,
-                q_weight,
-                kv_weight,
-                1e-6,
-            )
+            qr = torch.randn((tokens, qdim), device=device, dtype=dtype)
+            kv = torch.randn((tokens, kvdim), device=device, dtype=dtype)
+            q_weight = torch.randn((qdim,), device=device, dtype=dtype)
+            kv_weight = torch.randn((kvdim,), device=device, dtype=dtype)
+            yield (qr, kv, q_weight, kv_weight, 1e-6)
 
 
 @pytest.mark.fused_q_kv_rmsnorm
-@pytest.mark.skipif(
-    not _HAS_REFERENCE_FUSED_Q_KV_RMSNORM,
-    reason="requires fused_q_kv_rmsnorm reference implementation",
-)
 def test_fused_q_kv_rmsnorm_benchmark():
     FusedQKVRMSNormBenchmark().run()

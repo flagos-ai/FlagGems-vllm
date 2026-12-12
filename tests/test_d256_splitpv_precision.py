@@ -14,10 +14,16 @@
 
 import pytest
 
+import flaggems_vllm
 from tests.test_d256_port_precision import (
     test_probability_quantization_accuracy_d256 as _cancel_case,
 )
 from tests.test_flash_attn_varlen_func_w8a8_int8 import _run_case
+
+pytestmark = [
+    pytest.mark.flash_attn_varlen_func_w8a8,
+    pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX D256 PV"),
+]
 
 
 @pytest.mark.parametrize("causal", [False, True])

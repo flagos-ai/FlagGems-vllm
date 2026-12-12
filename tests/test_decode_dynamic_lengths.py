@@ -18,7 +18,8 @@ pytestmark = [
 @pytest.mark.parametrize("batch", [255, 256])
 @pytest.mark.parametrize("group", [4, 8])
 @pytest.mark.parametrize("graph_replay", [False, True])
-def test_decode_mutable_lengths(group, graph_replay, batch):
+@pytest.mark.parametrize("with_lse", [True, False])
+def test_decode_mutable_lengths(group, graph_replay, batch, with_lse):
     kvheads, dim = 2, 256
     heads = kvheads * group
     device = gems.device
@@ -49,8 +50,8 @@ def test_decode_mutable_lengths(group, graph_replay, batch):
             v_descale=vs,
             causal=True,
             num_splits=32,
-            return_softmax_lse=True,
-            out=out,
+            return_softmax_lse=with_lse,
+            out=out if with_lse else None,
         )
 
     result = run()
@@ -72,9 +73,14 @@ def test_decode_mutable_lengths(group, graph_replay, batch):
             result = run()
         expected = torch.full_like(out, (-32 + (length - 1) / 2) * 1.5 if length else 0)
         gems_assert_close(
-            out.float(), expected.float(), dtype=torch.float32, atol=0.025
+            (out if with_lse else result).float(),
+            expected.float(),
+            dtype=torch.float32,
+            atol=0.025,
         )
+        if not with_lse:
+            continue
         expected_lse = torch.full_like(
             result[1], math.log(length) if length else float("inf")
         )
-        gems_assert_close(result[1], expected_lse, dtype=torch.float32, atol=0.0015)
+        gems_assert_close(result[1], expected_lse, dtype=torch.float32, atol=2e-5)

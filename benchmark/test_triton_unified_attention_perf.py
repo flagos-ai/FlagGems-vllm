@@ -14,10 +14,23 @@
 
 """Performance benchmark for triton_unified_attention."""
 
+import importlib.util
+
 import pytest
 import torch
 
 from flaggems_vllm.ops.triton_unified_attention import triton_unified_attention
+
+pytestmark = [
+    pytest.mark.skipif(
+        not torch.cuda.is_available(),
+        reason="CUDA required",
+    ),
+    pytest.mark.skipif(
+        importlib.util.find_spec("pytest_benchmark") is None,
+        reason="requires pytest-benchmark",
+    ),
+]
 
 BENCH_CONFIGS = [
     # Decode: B=1, KV=1024, GQA 32:8, head_size=128

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 
 import torch
@@ -52,6 +53,7 @@ from flaggems_vllm.runtime.backend._metax.ops.flash_attention.scheduling import 
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.splitkv import (
     launch_d256_tn_splitkv,
     launch_page16_decode,
+    launch_page32_gqa8_decode,
     launch_splitkv,
 )
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.tn_direct import (
@@ -68,14 +70,17 @@ D256_TN_SPLITKV_MAX_Q = 132
 D256_TN_SPLITKV_MAX_TOTAL_Q = 139
 
 
-try:
-    # The native 3.9 compiler benefits from its MMA/min-register schedule for
-    # packed D256. Keep the tuned FlagTree schedule and other compiler builds.
-    _NATIVE_D256_ATTENTION_SCHEDULE = not hasattr(
-        triton, "_flagtree_backend"
-    ) and version("triton").startswith("3.6.0+metax3.9.")
-except PackageNotFoundError:
-    _NATIVE_D256_ATTENTION_SCHEDULE = False
+def _use_tuned_d256_schedule():
+    # Only enable compiler-specific launch options on validated builds.
+    try:
+        if hasattr(triton, "_flagtree_spec") or hasattr(triton, "_flagtree_backend"):
+            return version("flagtree-metax") == "0.7.1.dev20261209"
+        return version("triton").startswith("3.6.0+metax3.9.")
+    except PackageNotFoundError:
+        return False
+
+
+_TUNED_D256_ATTENTION_SCHEDULE = _use_tuned_d256_schedule()
 
 
 def launch_metax_attention(
@@ -91,6 +96,7 @@ def launch_metax_attention(
     head_size,
     is_paged,
     _skip_selection_desc=None,
+    packed_short_decode=False,
 ):
     """Validate a plan and dispatch through the selected family adapter."""
     validate_metax_attention_plan(plan)
@@ -118,7 +124,7 @@ def launch_metax_attention(
         )
         use_d256_tn_splitkv = (
             is_paged
-            and params.q_ptr.dtype == torch.bfloat16
+            and params.q_ptr.dtype in (torch.bfloat16, torch.float16)
             and (head_size == 256)
             and (
                 params.block_size == 32
@@ -188,6 +194,7 @@ def launch_metax_attention(
             block_m=plan.split_kv_block_m,
             block_n=plan.split_kv_block_n,
             q_tiles=plan.split_kv_q_tiles,
+            packed_short_decode=packed_short_decode,
         )
     if plan.family is MetaXKernelFamily.LEGACY:
         return launch_direct(
@@ -292,8 +299,33 @@ def launch_attention(
         return launch_tp2_single_prefill(
             params, num_splits=num_splits, fallback=launch_attention
         )
+    packed_short_decode = (
+        num_splits == 0
+        and params.is_paged
+        and params.seqlenq_ngroups_swapped
+        and params.is_seqused_k
+        and params.d == 256
+        and params.block_size == 32
+        and params.h == params.hk == 2
+        and not params.is_cu_seqlens_q
+        and params.seqlen_q == 8
+        and params.total_q == params.b * 8
+        and params.b >= 48
+        and params.q_ptr.dtype == torch.bfloat16
+        and not (
+            params.is_causal
+            or params.is_local
+            or params.is_dropout
+            or params.is_alibi
+            or params.is_softcap
+        )
+        and params.k_ptr.stride(0) == params.v_ptr.stride(0)
+        and params.k_ptr.stride(1) == params.v_ptr.stride(1)
+        and params.k_ptr.stride(2) == params.v_ptr.stride(2)
+    )
     plan = MetaXAttentionScheduler.build(
         is_bfloat16=params.q_ptr.dtype is torch.bfloat16,
+        is_float16=params.q_ptr.dtype is torch.float16,
         is_paged=params.is_paged,
         block_size=params.block_size,
         is_cu_seqlens_q=params.is_cu_seqlens_q,
@@ -313,6 +345,8 @@ def launch_attention(
         seqlenq_ngroups_swapped=params.seqlenq_ngroups_swapped,
         num_splits=num_splits,
     )
+    if packed_short_decode and plan.family is not MetaXKernelFamily.SPLIT_KV:
+        return launch_page32_gqa8_decode(params)
     return launch_metax_attention(
         plan,
         params,
@@ -325,6 +359,7 @@ def launch_attention(
         head_size=params.d,
         is_paged=params.is_paged,
         _skip_selection_desc=_skip_selection_desc,
+        packed_short_decode=packed_short_decode,
     )
 
 
@@ -359,6 +394,85 @@ def normalize_int8_descale(descale, batch_size, num_heads, nblocks, device, name
         ):
             raise ValueError(f"{name} must be [B, H, nblocks]")
     return descale
+
+
+@lru_cache(maxsize=512)
+def _paged_decode_config(
+    total,
+    heads,
+    dim,
+    batch,
+    kv_heads,
+    page,
+    splits_requested,
+    max_k,
+    table_stride,
+    q_strides,
+    k_strides,
+    v_strides,
+    qs,
+    ks,
+    vs,
+    scale,
+    causal,
+):
+    """Cache only validated scalar geometry. Device pointers and lengths stay per call."""
+    group = heads // kv_heads
+    splits = min(
+        splits_requested,
+        triton.cdiv(max_k, 64),
+        max(1, (256 * 1024**2) // (total * heads * (dim + 2) * 4)),
+    )
+    partial_shape = (splits, total, heads, dim)
+    stats_shape = (splits, 2, heads, total)
+    short = batch * kv_heads >= 512 and vs[2] == 0
+    # Match the producer metadata below for contiguous BF16 output,
+    # no LSE, no window, no alibi, and the active split-KV grid.
+    meta = (
+        q_strides[0],
+        q_strides[1],
+        k_strides[1],
+        k_strides[2],
+        k_strides[0],
+        v_strides[1],
+        v_strides[2],
+        v_strides[0],
+        heads * dim,
+        dim,
+        *qs,
+        *ks,
+        *vs,
+        table_stride,
+        0,
+        total,
+        group,
+        dim,
+        256,
+        page,
+        True,
+        causal,
+        -1,
+        -1,
+        0.0,
+        scale,
+        False,
+        True,
+        splits,
+        total * heads * dim,
+        2 * heads * total,
+        False,
+        batch,
+        False,
+        True,
+        16,
+        64,
+        3,
+        True,
+        False,
+        short,
+    )
+    vinfo = (v_strides[0], v_strides[1], v_strides[2], vs[0], vs[1], table_stride)
+    return partial_shape, stats_shape, meta, vinfo, short
 
 
 def flash_attn_varlen_func_w8a8_int8(
@@ -562,7 +676,7 @@ def flash_attn_varlen_func_w8a8_int8(
             if return_softmax_lse:
                 fill_tensor(lse, float("inf"))
         return (out, lse) if return_softmax_lse else out
-    from flaggems_vllm.runtime.backend._thead.fused.attention import (
+    from flaggems_vllm.runtime.backend._thead.ops.attention import (
         PACK_TILE,
         _flash_int8_merge_splits,
         _flash_int8_pack_kv,
@@ -590,13 +704,116 @@ def flash_attn_varlen_func_w8a8_int8(
     group = heads // kv_heads
     paged = block_table is not None
     page_size = input_k_shape[1] if paged else 0
+    if (
+        _TUNED_D256_ATTENTION_SCHEDULE
+        and paged
+        and dim == 256
+        and max_seqlen_q == 1
+        and max_seqlen_k > 64
+        and num_splits > 1
+        and 1 < group <= 16
+        and group & (group - 1) == 0
+        and total * heads * (dim + 2) * 8 <= 256 * 1024**2
+        and type(softmax_scale) in (float, int)
+        and type(causal) is bool
+        and out is None
+        and not return_softmax_lse
+        and alibi_slopes is None
+        and real_window_size == (-1, -1)
+        and softcap == 0
+    ):
+        partial_shape, stats_shape, meta, vinfo, short = _paged_decode_config(
+            total,
+            heads,
+            dim,
+            batch,
+            kv_heads,
+            page_size,
+            num_splits,
+            max_seqlen_k,
+            block_table.stride(0),
+            q_strides,
+            k.stride(),
+            v.stride(),
+            q_descale.stride(),
+            k_descale.stride(),
+            v_descale.stride(),
+            softmax_scale,
+            causal,
+        )
+        splits = partial_shape[0]
+        with torch_device_fn.device(q_device):
+            out = torch.empty(q_shape, dtype=torch.bfloat16, device=q_device)
+            partial = torch.empty(partial_shape, dtype=torch.float32, device=q_device)
+            stats = torch.empty(stats_shape, dtype=torch.float32, device=q_device)
+            flash_varlen_int8_decode_launch[(splits, batch, kv_heads)](
+                q,
+                k,
+                v,
+                partial,
+                stats,
+                cu_seqlens_q,
+                None,
+                seqused_k,
+                block_table,
+                q_descale,
+                k_descale,
+                v_descale,
+                None,
+                meta,
+                num_warps=4,
+                num_stages=1,
+                pipeline="basic",
+            )
+            common = (
+                partial,
+                stats,
+                out,
+                None,
+                cu_seqlens_q,
+                None,
+                seqused_k,
+                v,
+                v_descale,
+                block_table,
+                total,
+                heads,
+                dim,
+                splits,
+                64,
+                True,
+                heads * dim,
+                dim,
+                False,
+                group,
+                vinfo,
+            )
+            if short:
+                flash_varlen_int8_decode_merge[(batch, heads)](
+                    *common,
+                    q,
+                    k,
+                    q_descale,
+                    k_descale,
+                    None,
+                    meta,
+                    num_warps=1,
+                    scenario="flashattn-fwd",
+                    pipeline="basic",
+                    num_stages=1,
+                )
+            else:
+                flash_varlen_int8_decode_merge_legacy[(batch, heads)](
+                    *common, num_warps=1
+                )
+        return out
     # Amortize D256 packing over long queries and bound the INT8 K + FP16 V
     # scratch allocation, even when max_seqlen_k is a padded upper bound.
     # Short KV packing needs enough query/head work to amortize allocation and
     # packing. Small GQA and heavily padded batches retain the original path.
     # The existing byte limits still bound packed storage.
     short_packed_d256 = (
-        _NATIVE_D256_ATTENTION_SCHEDULE
+        _TUNED_D256_ATTENTION_SCHEDULE
         and dim == 256
         and 1024 <= max_seqlen_k < 2048
         and max_seqlen_q >= 1024
@@ -706,7 +923,7 @@ def flash_attn_varlen_func_w8a8_int8(
     split_kv = splits > 1
     # This native C550 schedule preserves the original split-KV grid.
     active_decode_splits = (
-        _NATIVE_D256_ATTENTION_SCHEDULE
+        _TUNED_D256_ATTENTION_SCHEDULE
         and dim == 256
         and max_seqlen_q == 1
         and fold
@@ -769,7 +986,7 @@ def flash_attn_varlen_func_w8a8_int8(
             # The capacity limit avoids the observed order-sensitive cases.
             logical_kv = (
                 2
-                if _NATIVE_D256_ATTENTION_SCHEDULE
+                if _TUNED_D256_ATTENTION_SCHEDULE
                 and batch * max_seqlen_k * kv_heads * dim * 3 <= 128 * 1024 * 1024
                 else 1
             )
@@ -873,7 +1090,7 @@ def flash_attn_varlen_func_w8a8_int8(
             # V scales select their precision path entirely on the device.
             select_residual = max_seqlen_q >= 128 and v_descale.stride(2) == 0
             residual_flags = None
-            if select_residual and dim == 256 and _NATIVE_D256_ATTENTION_SCHEDULE:
+            if select_residual and dim == 256 and _TUNED_D256_ATTENTION_SCHEDULE:
                 residual_flags = torch.empty(
                     (kv_heads,), dtype=torch.int32, device=q_device
                 )
@@ -893,7 +1110,7 @@ def flash_attn_varlen_func_w8a8_int8(
             # Split only those requests, retaining the existing prefill schedule.
             # Reserve at least two splits without exceeding 128 MiB of scratch.
             mixed_short = (
-                _NATIVE_D256_ATTENTION_SCHEDULE
+                _TUNED_D256_ATTENTION_SCHEDULE
                 and dim == 256
                 and logical_kv
                 and 2 <= batch <= 16
@@ -914,7 +1131,7 @@ def flash_attn_varlen_func_w8a8_int8(
             # Interleave a small head group for each prefill tile to reuse packed KV.
             # Wider head groups retain the original measured schedule.
             head_first = (
-                _NATIVE_D256_ATTENTION_SCHEDULE
+                _TUNED_D256_ATTENTION_SCHEDULE
                 and dim == 256
                 and logical_kv
                 and not compact
@@ -1000,7 +1217,7 @@ def flash_attn_varlen_func_w8a8_int8(
                     # Restore the opt-in layout used by the published D128 benchmark.
                     scenario=(
                         "flashattn-fwd"
-                        if dim == 256 and logical_kv and _NATIVE_D256_ATTENTION_SCHEDULE
+                        if dim == 256 and logical_kv and _TUNED_D256_ATTENTION_SCHEDULE
                         else (
                             "attention-query-warps" if dim == 128 and logical_kv else ""
                         )

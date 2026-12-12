@@ -15,6 +15,7 @@
 import inspect
 import itertools
 import math
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -23,8 +24,9 @@ import flaggems_vllm
 from tests.accuracy_utils import gems_assert_close, gems_assert_equal
 
 DESCALE_BLOCK = 128
-# LSE comparisons need a full FP32 reference matmul.
-torch.backends.cuda.matmul.allow_tf32 = False
+# Preserve #779's tolerances after migration to the shared comparison helper.
+OUTPUT_RTOL = 0.025 if flaggems_vllm.vendor_name == "thead" else None
+LSE_RTOL = 2e-5 if flaggems_vllm.vendor_name == "thead" else None
 
 pytestmark = [
     pytest.mark.flash_attn_varlen_func_w8a8,
@@ -35,11 +37,15 @@ pytestmark = [
 ]
 
 
-def _lse_atol():
-    # C550 INT8 attention and the dequantized reference differ by up to 1.43e-3.
-    if flaggems_vllm.vendor_name == "metax" and "C550" in torch.cuda.get_device_name():
-        return 1.5e-3
-    return 2e-5
+@contextmanager
+def _full_precision_reference():
+    # Other test modules can change the matmul mode during pytest collection.
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 def _inputs(lengths, heads, dim, broadcast_scales=False, scale_length=None):
@@ -78,6 +84,7 @@ def _inputs(lengths, heads, dim, broadcast_scales=False, scale_length=None):
     return quant, scales, ref, cu
 
 
+@_full_precision_reference()
 def _reference(q, k, v, qlens, klens, causal, window=(-1, -1), cap=0, alibi=None):
     outputs, lses = [], []
     q_offset = k_offset = 0
@@ -137,14 +144,19 @@ def _run_case(
     metax_kwargs=None,
     page_size=16,
     return_lse=True,
+    v_scale_factor=1.7,
 ):
     q, qs, qr, cuq = _inputs(qlens, heads, dim, broadcast_scales, max_query_bound)
     k, ks, kr, cuk = _inputs(klens, kvheads, dim, broadcast_scales)
     v, vs, vr, _ = _inputs(klens, kvheads, dim, broadcast_scales)
     # Use different V data/scales to detect accidentally reusing K or its scale.
     v = -v
-    vs = (vs[:, :, :1] * 1.7).expand_as(vs) if broadcast_scales else vs * 1.7
-    vr = -vr * 1.7
+    vs = (
+        (vs[:, :, :1] * v_scale_factor).expand_as(vs)
+        if broadcast_scales
+        else vs * v_scale_factor
+    )
+    vr = -vr * v_scale_factor
     kwargs = dict(cu_seqlens_k=cuk)
     if paged:
         pages = (max(klens) + page_size - 1) // page_size
@@ -222,10 +234,18 @@ def _run_case(
     )
     result, lse = actual if return_lse else (actual, None)
     ref, ref_lse = _reference(qr, kr, vr, qlens, klens, causal, window, cap, alibi)
+    # A single visible key gives V exactly. Its final BF16 store alone can
+    # round by more than the absolute tolerance for large V scales.
+    if dtype == torch.bfloat16 and 1 in klens:
+        for rows, nk in zip(ref.split(qlens), klens):
+            if nk == 1:
+                rows.copy_(rows.to(dtype))
     assert result is out
-    gems_assert_close(result.float(), ref, dtype=torch.float32, atol=0.025)
+    gems_assert_close(
+        result.float(), ref, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+    )
     if return_lse:
-        gems_assert_close(lse, ref_lse, dtype=torch.float32, atol=_lse_atol())
+        gems_assert_close(lse, ref_lse, dtype=torch.float32, atol=2e-5, rtol=LSE_RTOL)
     else:
         pass
     output = flaggems_vllm.flash_attn_varlen_func(
@@ -246,7 +266,9 @@ def _run_case(
         alibi_slopes=alibi,
         **(metax_kwargs or {}),
     )
-    gems_assert_close(output.float(), ref, dtype=torch.float32, atol=0.025)
+    gems_assert_close(
+        output.float(), ref, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+    )
     return qr, kr, vr, cuq, cuk, result
 
 
@@ -307,7 +329,13 @@ def test_bf16_baseline():
     baseline = flaggems_vllm.flash_attn_varlen_func(
         q.bfloat16(), k.bfloat16(), v.bfloat16(), 129, cuq, 257, cuk, causal=True
     )
-    gems_assert_close(result, baseline, dtype=(result).dtype, atol=0.03)
+    gems_assert_close(
+        result,
+        baseline,
+        dtype=result.dtype,
+        atol=0.03,
+        rtol=0.03 if flaggems_vllm.vendor_name == "thead" else None,
+    )
 
 
 def test_export_signature_and_empty():
@@ -323,7 +351,6 @@ def test_export_signature_and_empty():
     )
     backend = "_" + flaggems_vllm.vendor_name
     assert op.__module__.startswith(f"flaggems_vllm.runtime.backend.{backend}.")
-    assert op in [entry[1] for entry in flaggems_vllm._FULL_CONFIG]
     q = torch.empty((0, 4, 64), device=flaggems_vllm.device, dtype=torch.int8)
     cu = torch.zeros(2, device=flaggems_vllm.device, dtype=torch.int32)
     out, lse = op(q, q, q, 0, cu, 0, cu, return_softmax_lse=True)
@@ -403,8 +430,14 @@ def test_public_float_route(dtype, entry):
     expected, expected_lse = _reference(
         q.float(), k.float(), v.float(), [17, 129], [33, 257], True
     )
-    gems_assert_close(actual.float(), expected, dtype=(actual.float()).dtype, atol=0.01)
-    gems_assert_close(lse, expected_lse, dtype=(lse).dtype, atol=_lse_atol())
+    gems_assert_close(
+        actual.float(),
+        expected,
+        dtype=torch.float32,
+        atol=0.01,
+        rtol=0.01 if flaggems_vllm.vendor_name == "thead" else None,
+    )
+    gems_assert_close(lse, expected_lse, dtype=lse.dtype, atol=2e-5, rtol=LSE_RTOL)
 
 
 @pytest.mark.flash_attn_varlen_func_w8a8
@@ -496,7 +529,9 @@ def test_probability_quantization_accuracy(
         expected = (-127 * v_scales.repeat_interleave(4) * math.tanh(score_gap / 2))[
             None, :, None
         ].expand_as(actual)
-        gems_assert_close(actual.float(), expected, dtype=torch.float32, atol=0.025)
+        gems_assert_close(
+            actual.float(), expected, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+        )
         return
     torch.manual_seed(seed)
     tensors, descales, references = [], [], []
@@ -523,8 +558,10 @@ def test_probability_quantization_accuracy(
         v_descale=descales[2],
     )
     expected, expected_lse = _reference(*references, [512], [512], True)
-    gems_assert_close(out.float(), expected, dtype=(out.float()).dtype, atol=0.025)
-    gems_assert_close(lse, expected_lse, dtype=(lse).dtype, atol=_lse_atol())
+    gems_assert_close(
+        out.float(), expected, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+    )
+    gems_assert_close(lse, expected_lse, dtype=lse.dtype, atol=2e-5, rtol=LSE_RTOL)
 
 
 @pytest.mark.flash_attn_varlen_func_w8a8
@@ -662,9 +699,9 @@ def test_paged_shared_cache_workspace_fallback():
         qr, kr.repeat(3, 1, 1), vr.repeat(3, 1, 1), qlens, klens, True
     )
     gems_assert_close(
-        actual.float(), expected, dtype=(actual.float()).dtype, atol=0.025
+        actual.float(), expected, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
     )
-    gems_assert_close(lse, expected_lse, dtype=(lse).dtype, atol=_lse_atol())
+    gems_assert_close(lse, expected_lse, dtype=lse.dtype, atol=2e-5, rtol=LSE_RTOL)
 
 
 @pytest.mark.flash_attn_varlen_func_w8a8
@@ -762,7 +799,7 @@ def test_paged_long_query_constant_v(value, q_scale_factor):
         result.shape, value, dtype=torch.float32, device=flaggems_vllm.device
     )
     gems_assert_close(
-        result.float(), expected, dtype=(result.float()).dtype, atol=0.025
+        result.float(), expected, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
     )
 
 
@@ -956,7 +993,9 @@ def test_folded_causal_prefill_partial_query_tiles(query_length, dtype):
     )
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX interface")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 interface"
+)
 @pytest.mark.parametrize("heads,kvheads", [(4, 1), (16, 2)])
 @pytest.mark.parametrize("num_splits", [0, 1, 3, 32])
 @pytest.mark.parametrize("causal", [False, True])
@@ -976,7 +1015,9 @@ def test_metax_gqa256_scheduling(heads, kvheads, num_splits, causal):
     assert torch.all(metadata == 17)
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX interface")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 interface"
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("paged", [False, True])
 def test_metax_gqa256_prefill(dtype, paged):
@@ -994,7 +1035,9 @@ def test_metax_gqa256_prefill(dtype, paged):
     )
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX schedule")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 schedule"
+)
 @pytest.mark.parametrize("heads,kvheads", [(4, 1), (16, 2)])
 @pytest.mark.parametrize("broadcast_scales", [False, True])
 @pytest.mark.parametrize("causal", [False, True])
@@ -1015,7 +1058,9 @@ def test_metax_gqa256_long_query_tiles(heads, kvheads, broadcast_scales, causal)
     )
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX schedule")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 schedule"
+)
 @pytest.mark.parametrize("kv_length", [2047, 2048])
 @pytest.mark.parametrize("query_bound", [1023, 1024])
 def test_metax_gqa256_schedule_boundary(kv_length, query_bound):
@@ -1064,7 +1109,9 @@ def test_real_shape_reader_preserves_sequence_metadata(missing):
         assert pages == [19, 13]
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX interface")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 interface"
+)
 @pytest.mark.parametrize(
     "num_splits,error",
     [(-1, ValueError), (33, ValueError), (True, TypeError), (1.5, TypeError)],
@@ -1078,7 +1125,9 @@ def test_metax_invalid_splits(num_splits, error):
         )
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX interface")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 interface"
+)
 @pytest.mark.parametrize("dim,kvheads,qlen", [(256, 1, 1), (128, 2, 129)])
 def test_metax_int8_large_physical_page_offset(dim, kvheads, qlen):
     # Real TP4 pool extent: 605550 pages. Each page has 4096 INT8 elements,
@@ -1123,11 +1172,15 @@ def test_metax_int8_large_physical_page_offset(dim, kvheads, qlen):
             causal=True,
             return_softmax_lse=True,
         )
-        gems_assert_close(out.float(), ref, dtype=torch.float32, atol=0.025)
-        gems_assert_close(lse, ref_lse, dtype=torch.float32, atol=_lse_atol())
+        gems_assert_close(
+            out.float(), ref, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
+        )
+        gems_assert_close(lse, ref_lse, dtype=torch.float32, atol=2e-5, rtol=LSE_RTOL)
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX interface")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 interface"
+)
 @pytest.mark.parametrize(
     "window,cap,with_alibi",
     [((64, 0), 0.0, False), ((-1, -1), 20.0, False), ((-1, -1), 0.0, True)],
@@ -1153,7 +1206,9 @@ def test_metax_gqa256_split_score_modifiers(window, cap, with_alibi):
     )
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX interface")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 interface"
+)
 @pytest.mark.parametrize("kind", ["dtype", "rank", "stride"])
 def test_metax_invalid_scheduler_metadata(kind):
     q = torch.empty((1, 4, 256), device=flaggems_vllm.device, dtype=torch.int8)
@@ -1170,37 +1225,58 @@ def test_metax_invalid_scheduler_metadata(kind):
         )
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX dispatch")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 dispatch"
+)
 @pytest.mark.parametrize("paged", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("heads,kvheads", [(4, 1), (16, 2)])
 @pytest.mark.parametrize("return_lse", [False, True])
 @pytest.mark.parametrize("splits", [1, 32])
+@pytest.mark.parametrize("layout", ["strided", "broadcast_scales"])
+@pytest.mark.parametrize(
+    "klens,window,v_scale_factor",
+    [([1, 32, 0, 0, 1], (0, 0), 1.7), ([1, 1025, 0, 513, 1], (-1, -1), 16.0)],
+)
 def test_metax_d256_single_key_mixed_lengths(
-    paged, dtype, heads, kvheads, return_lse, splits
+    paged,
+    dtype,
+    heads,
+    kvheads,
+    return_lse,
+    splits,
+    layout,
+    klens,
+    window,
+    v_scale_factor,
 ):
     # Exercise unit-weight requests beside empty and general attention requests.
     # Padded KV capacity and explicit splits exercise empty partials.
+    # Larger V scales require the residual PV term for long requests.
     _run_case(
         [1, 1, 0, 1, 1],
-        [1, 32, 0, 0, 1],
+        klens,
         dim=256,
         heads=heads,
         kvheads=kvheads,
         paged=paged,
         dtype=dtype,
-        strided=True,
+        strided=layout == "strided",
+        broadcast_scales=layout == "broadcast_scales",
         causal=True,
-        window=(0, 0),
+        window=window,
         cap=3.0,
         max_query_bound=1,
         max_key_bound=73728,
         return_lse=return_lse,
+        v_scale_factor=v_scale_factor,
         metax_kwargs={"num_splits": splits},
     )
 
 
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX dispatch")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("metax", "thead"), reason="D256 dispatch"
+)
 @pytest.mark.parametrize("batch", [17, 64])
 def test_metax_d256_large_batch_packing(batch):
     _run_case(

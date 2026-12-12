@@ -1,5 +1,7 @@
 # MetaX C550 FA2 W8A8 retained optimizations
 
+> Historical results for `ecf4fea`. See the [December C550 report](../metax_fa2_w8a8_20261212/README.md) for current tolerances, compiler selection and measurements.
+
 ## Operator fixes and optimizations
 
 The original accuracy fix keeps probability-residual compensation for cancellation-sensitive attention and adjusts the C550 LSE absolute tolerance from `2e-5` to `1.5e-3`. Attention-output unit tolerance remains `0.025`; the residual-selection bound remains `0.01`. No additional tolerance relaxation is included.

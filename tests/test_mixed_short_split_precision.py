@@ -33,7 +33,7 @@ def dispatch_audit(monkeypatch):
             return call
 
     monkeypatch.setattr(module, "flash_varlen_int8_mixed_short", Audit())
-    return calls
+    return calls, module._TUNED_D256_ATTENTION_SCHEDULE
 
 
 @pytest.mark.parametrize(
@@ -55,7 +55,8 @@ def test_mixed_short_split_reference(shortq, longk, dtype, causal, dispatch_audi
         broadcast_scales=True,
         return_lse=True,
     )
-    assert bool(dispatch_audit) == (longk >= 8192)
+    calls, enabled = dispatch_audit
+    assert bool(calls) == (enabled and longk >= 8192)
 
 
 @pytest.mark.parametrize("scale", [1.7, 16.0, -16.0])
@@ -106,8 +107,9 @@ def test_mixed_short_split_cancellation(scale, shortq, dispatch_audit):
         actual[:shortq].float(), expected, dtype=torch.float32, atol=0.025
     )
     expected_lse = torch.full_like(lse[:, :shortq], math.log1p(math.exp(gap)))
-    gems_assert_close(lse[:, :shortq], expected_lse, dtype=torch.float32, atol=0.0015)
-    assert dispatch_audit, "cancellation must exercise the split producer"
+    gems_assert_close(lse[:, :shortq], expected_lse, dtype=torch.float32, atol=2e-5)
+    calls, enabled = dispatch_audit
+    assert bool(calls) == enabled
     gems_assert_close(
         actual[shortq:].float(),
         torch.zeros_like(actual[shortq:].float()),
@@ -120,5 +122,5 @@ def test_mixed_short_split_cancellation(scale, shortq, dispatch_audit):
         .log()[None, :]
         .expand_as(lse[:, shortq:]),
         dtype=torch.float32,
-        atol=0.0015,
+        atol=2e-5,
     )
