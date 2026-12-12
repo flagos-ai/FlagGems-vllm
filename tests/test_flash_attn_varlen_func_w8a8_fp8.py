@@ -389,6 +389,58 @@ def _check_w8a8_head_dim(
 
 
 @pytest.mark.flash_attn_varlen_func_w8a8
+@pytest.mark.skipif(
+    cfg.TO_CPU or vendor_name != "mthreads" or not _supports_fp8_backend(),
+    reason="Requires Moore Threads FP8",
+)
+@pytest.mark.parametrize(
+    "head_size,max_q,causal,tile",
+    [
+        (64, 513, False, (32, 32)),
+        (64, 1025, False, (32, 64)),
+        (96, 511, False, (16, 64)),
+        (128, 1024, True, (32, 64)),
+        (128, 1025, True, (32, 128)),
+        (192, 511, True, (32, 64)),
+        (256, 1025, False, (32, 64)),
+    ],
+)
+def test_flash_attn_varlen_func_w8a8_fp8_mp31_half_pv(
+    head_size, max_q, causal, tile, monkeypatch
+):
+    backend = importlib.import_module(w8a8_varlen.__module__)
+    if (
+        torch_device_fn.get_device_capability() != (3, 1)
+        or not backend.COMMON_IR_ENABLED
+    ):
+        pytest.skip("Requires MP31 CommonIR")
+
+    get_config = backend._get_varlen_fwd_config
+    launches = []
+
+    def record_config(*args, **kwargs):
+        config = get_config(*args, **kwargs)
+        launches.append(config.copy())
+        return config
+
+    monkeypatch.setattr(backend, "_get_varlen_fwd_config", record_config)
+    _check_w8a8_head_dim(
+        head_size,
+        torch.bfloat16,
+        _get_fp8_dtype(),
+        [129, 17, max_q],
+        [33, 133, max_q + 13],
+        causal=causal,
+        return_lse=True,
+    )
+    assert launches
+    for config in launches:
+        assert (config["BLOCK_M"], config["BLOCK_N"]) == tile
+        assert config["BLOCK_D"] == triton.next_power_of_2(head_size)
+        assert not config["SPLIT_D"]
+
+
+@pytest.mark.flash_attn_varlen_func_w8a8
 def test_flash_attn_varlen_func_w8a8_fp8_signature():
     assert inspect.signature(w8a8_varlen) == inspect.signature(fa2_varlen)
     assert flaggems_vllm.flash_attn_varlen_func_w8a8_fp8 is w8a8_varlen
