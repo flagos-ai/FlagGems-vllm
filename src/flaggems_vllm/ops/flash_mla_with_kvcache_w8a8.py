@@ -29,6 +29,7 @@ from flaggems_vllm.ops.flash_mla import (
     _get_tensor_descriptor_cls,
 )
 from flaggems_vllm.utils import has_triton_tle_attrs, libentry, libtuner
+from flaggems_vllm.utils.shape_utils import can_use_int32_index
 
 HAS_TLE = runtime.device.vendor_name == "nvidia" and has_triton_tle_attrs(
     ("gpu.warp_specialize", "gpu.wgmma", "gpu.copy"), 3, 6, 0
@@ -169,6 +170,192 @@ LSE_FINALIZE_BLOCK = 256
 
 if HAS_TLE:
 
+    @triton.jit
+    def fence_proxy_async_shared(carrier):
+        return tl.inline_asm_elementwise(
+            "{ fence.proxy.async.shared::cta; mov.b32 $0, $1; }",
+            "=r,r",
+            [carrier],
+            dtype=carrier.dtype,
+            is_pure=False,
+            pack=1,
+        )
+
+    @triton.jit
+    def cp_async_cg_16(dst, src, size):
+        tl.inline_asm_elementwise(
+            "{ cp.async.cg.shared.global [$1], [$2], 16, $3; mov.u32 $0, 0; }",
+            "=r,r,l,r",
+            [dst.to(tl.uint64).to(tl.uint32), src.to(tl.uint64), size],
+            dtype=tl.uint32,
+            is_pure=False,
+            pack=1,
+        )
+
+    @triton.jit
+    def cp_async_cg_16_pred(dst, src, size, pred):
+        tl.inline_asm_elementwise(
+            "{ .reg .pred active; setp.ne.u32 active, $4, 0; "
+            "@active cp.async.cg.shared.global [$1], [$2], 16, $3; mov.u32 $0, 0; }",
+            "=r,r,l,r,r",
+            [dst.to(tl.uint64).to(tl.uint32), src.to(tl.uint64), size, pred],
+            dtype=tl.uint32,
+            is_pure=False,
+            pack=1,
+        )
+
+    @triton.jit
+    def cp_async_wait_all(carrier, FENCE: tl.constexpr = False):
+        asm: tl.constexpr = (
+            "{ cp.async.commit_group; cp.async.wait_group 0; "
+            "fence.proxy.async.shared::cta; mov.u32 $0, $1; }"
+            if FENCE
+            else "{ cp.async.commit_group; cp.async.wait_group 0; mov.u32 $0, $1; }"
+        )
+        tl.inline_asm_elementwise(
+            asm,
+            "=r,r",
+            [carrier],
+            dtype=carrier.dtype,
+            is_pure=False,
+            pack=1,
+        )
+
+    @triton.constexpr_function
+    def publish_p_fp8_sw64_asm(prequantized: bool = False) -> str:
+        header = (
+            "{\n"
+            + (
+                ""
+                if prequantized
+                else ".reg .b16 h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15;\n"
+            )
+            + ".reg .b32 tid, warp_off, row_off, common, tmp, phys0, phys1, addr0, addr1;\n"
+            ".reg .b32 a0, a1, a2, a3, b0, b1, b2, b3;\n"
+            "mov.u32 tid, %tid.x;\n"
+            "and.b32 warp_off, tid, 96;\n"
+            "shl.b32 warp_off, warp_off, 5;\n"
+            "and.b32 row_off, tid, 15;\n"
+            "shl.b32 row_off, row_off, 6;\n"
+            "or.b32 common, warp_off, row_off;\n"
+            "and.b32 tmp, tid, 16;\n"
+            "or.b32 common, common, tmp;\n"
+        )
+        if prequantized:
+            conv_lines = []
+            dst_regs = ("a0", "a1", "a2", "a3", "b0", "b1", "b2", "b3")
+            for idx in range(4):
+                r0, r1 = 32 + idx * 2, 33 + idx * 2
+                conv_lines.append(
+                    f"prmt.b32 {dst_regs[idx * 2]}, ${r0}, ${r1}, 0x5410;\n"
+                )
+                conv_lines.append(
+                    f"prmt.b32 {dst_regs[idx * 2 + 1]}, ${r0}, ${r1}, 0x7632;\n"
+                )
+            conversion = "".join(conv_lines)
+            base_op = "$40"
+        else:
+            cvt_lines = [
+                f"cvt.rn.satfinite.e4m3x2.f32 h{i}, ${33 + 2 * i}, ${32 + 2 * i};\n"
+                for i in range(16)
+            ]
+            pack_lines = [
+                f"mov.b32 {'a' if i < 4 else 'b'}{i % 4}, "
+                f"{{h{(i // 2) * 4 + (i % 2)}, h{(i // 2) * 4 + (i % 2) + 2}}};\n"
+                for i in range(8)
+            ]
+            conversion = "".join(cvt_lines) + "".join(pack_lines)
+            base_op = "$64"
+        publication = (
+            "shr.u32 tmp, common, 7;\n"
+            "and.b32 tmp, tmp, 3;\n"
+            "shl.b32 tmp, tmp, 4;\n"
+            "xor.b32 phys0, common, tmp;\n"
+            "add.u32 common, common, 32;\n"
+            "shr.u32 tmp, common, 7;\n"
+            "and.b32 tmp, tmp, 3;\n"
+            "shl.b32 tmp, tmp, 4;\n"
+            "xor.b32 phys1, common, tmp;\n"
+            f"add.u32 addr0, {base_op}, phys0;\n"
+            f"add.u32 addr1, {base_op}, phys1;\n"
+            "stmatrix.sync.aligned.x4.m8n8.shared.b16 [addr0], {a0, a1, a2, a3};\n"
+            "stmatrix.sync.aligned.x4.m8n8.shared.b16 [addr1], {b0, b1, b2, b3};\n"
+            "fence.proxy.async.shared::cta;\n"
+            f"mov.u32 $0, {base_op};\n"
+            "}"
+        )
+        return header + conversion + publication
+
+    @triton.constexpr_function
+    def publish_p_fp8_sw64_constraints(
+        packs: int = 1, prequantized: bool = False
+    ) -> str:
+        outputs = ["=r"] * (32 * packs)
+        inputs = (["r"] * (8 * packs)) if prequantized else (["f"] * (32 * packs))
+        bases = ["r"] * (32 * packs * packs)
+        return ",".join(outputs + inputs + bases)
+
+    @triton.constexpr_function
+    def vtranspose_fp8_64x128_coupled_asm() -> str:
+        """SW128 -> SW64 FP8 transpose with coupled K permutation and bank-distributed rows."""
+        return (
+            "{\n"
+            ".reg .b32 tid, lane, warp, src_row, tmp, tmp2;\n"
+            ".reg .b32 src_log, src_phys, src_addr0, src_addr1;\n"
+            ".reg .b32 dst_row_r, dst_col, dst_log0, dst_log1;\n"
+            ".reg .b32 dst_phys0, dst_phys1, dst_addr0, dst_addr1;\n"
+            ".reg .b32 a0, a1, a2, a3, b0, b1, b2, b3;\n"
+            ".reg .b32 c0, c1, c2, c3, d0, d1, d2, d3;\n"
+            "mov.u32 tid, %tid.x;\n"
+            "and.b32 tid, tid, 127;\n"
+            "and.b32 lane, tid, 31;\n"
+            "shr.u32 warp, tid, 5;\n"
+            "add.u32 warp, warp, $4;\n"
+            "mov.u32 src_row, lane;\n"
+            "shl.b32 src_log, src_row, 7;\n"
+            "shl.b32 tmp, warp, 4;\n"
+            "add.u32 src_log, src_log, tmp;\n"
+            "shr.u32 tmp, src_log, 7;\n"
+            "and.b32 tmp, tmp, 7;\n"
+            "shl.b32 tmp, tmp, 4;\n"
+            "xor.b32 src_phys, src_log, tmp;\n"
+            "add.u32 src_addr0, $2, src_phys;\n"
+            "add.u32 src_addr1, src_addr0, 4096;\n"
+            "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {a0, a1, a2, a3}, [src_addr0];\n"
+            "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {b0, b1, b2, b3}, [src_addr1];\n"
+            "prmt.b32 c0, a0, a1, 0x6420;\n"
+            "prmt.b32 c1, a0, a1, 0x7531;\n"
+            "prmt.b32 c2, a2, a3, 0x6420;\n"
+            "prmt.b32 c3, a2, a3, 0x7531;\n"
+            "prmt.b32 d0, b0, b1, 0x6420;\n"
+            "prmt.b32 d1, b0, b1, 0x7531;\n"
+            "prmt.b32 d2, b2, b3, 0x6420;\n"
+            "prmt.b32 d3, b2, b3, 0x7531;\n"
+            "and.b32 dst_row_r, lane, 15;\n"
+            "shl.b32 tmp, warp, 4;\n"
+            "add.u32 dst_row_r, dst_row_r, tmp;\n"
+            "shr.u32 dst_col, lane, 4;\n"
+            "and.b32 dst_col, dst_col, 1;\n"
+            "shl.b32 dst_col, dst_col, 4;\n"
+            "shl.b32 dst_log0, dst_row_r, 6;\n"
+            "add.u32 dst_log0, dst_log0, dst_col;\n"
+            "add.u32 dst_log1, dst_log0, 32;\n"
+            "shr.u32 tmp, dst_log0, 7;\n"
+            "and.b32 tmp, tmp, 3;\n"
+            "shl.b32 tmp, tmp, 4;\n"
+            "xor.b32 dst_phys0, dst_log0, tmp;\n"
+            "shr.u32 tmp2, dst_log1, 7;\n"
+            "and.b32 tmp2, tmp2, 3;\n"
+            "shl.b32 tmp2, tmp2, 4;\n"
+            "xor.b32 dst_phys1, dst_log1, tmp2;\n"
+            "add.u32 dst_addr0, $3, dst_phys0;\n"
+            "add.u32 dst_addr1, $3, dst_phys1;\n"
+            "stmatrix.sync.aligned.x4.m8n8.shared.b16 [dst_addr0], {c0, c1, c2, c3};\n"
+            "stmatrix.sync.aligned.x4.m8n8.shared.b16 [dst_addr1], {d0, d1, d2, d3};\n"
+            "mov.u32 $0, $1;\n"
+            "}"
+        )
+
     # Saturating FP8 publication also supplies the bound for scaled probabilities.
     @triton.jit
     def publish_p_fp8_sw64_coupled_stmatrix(s_p, p):
@@ -183,65 +370,8 @@ if HAS_TLE:
             pack=1,
         )
         return tl.inline_asm_elementwise(
-            asm=(
-                "{\n"
-                ".reg .b16 h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15;\n"
-                ".reg .b32 tid, warp_off, row_off, common, tmp, phys0, phys1, addr0, addr1;\n"
-                ".reg .b32 a0, a1, a2, a3, b0, b1, b2, b3;\n"
-                "mov.u32 tid, %tid.x;\n"
-                "and.b32 warp_off, tid, 96;\n"
-                "shl.b32 warp_off, warp_off, 5;\n"
-                "and.b32 row_off, tid, 15;\n"
-                "shl.b32 row_off, row_off, 6;\n"
-                "or.b32 common, warp_off, row_off;\n"
-                "and.b32 tmp, tid, 16;\n"
-                "or.b32 common, common, tmp;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h0, $33, $32;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h1, $35, $34;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h2, $37, $36;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h3, $39, $38;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h4, $41, $40;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h5, $43, $42;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h6, $45, $44;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h7, $47, $46;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h8, $49, $48;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h9, $51, $50;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h10, $53, $52;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h11, $55, $54;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h12, $57, $56;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h13, $59, $58;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h14, $61, $60;\n"
-                "cvt.rn.satfinite.e4m3x2.f32 h15, $63, $62;\n"
-                "mov.b32 a0, {h0, h2};\n"
-                "mov.b32 a1, {h1, h3};\n"
-                "mov.b32 a2, {h4, h6};\n"
-                "mov.b32 a3, {h5, h7};\n"
-                "mov.b32 b0, {h8, h10};\n"
-                "mov.b32 b1, {h9, h11};\n"
-                "mov.b32 b2, {h12, h14};\n"
-                "mov.b32 b3, {h13, h15};\n"
-                "shr.u32 tmp, common, 7;\n"
-                "and.b32 tmp, tmp, 3;\n"
-                "shl.b32 tmp, tmp, 4;\n"
-                "xor.b32 phys0, common, tmp;\n"
-                "add.u32 common, common, 32;\n"
-                "shr.u32 tmp, common, 7;\n"
-                "and.b32 tmp, tmp, 3;\n"
-                "shl.b32 tmp, tmp, 4;\n"
-                "xor.b32 phys1, common, tmp;\n"
-                "add.u32 addr0, $64, phys0;\n"
-                "add.u32 addr1, $64, phys1;\n"
-                "stmatrix.sync.aligned.x4.m8n8.shared.b16 [addr0], {a0, a1, a2, a3};\n"
-                "stmatrix.sync.aligned.x4.m8n8.shared.b16 [addr1], {b0, b1, b2, b3};\n"
-                "fence.proxy.async.shared::cta;\n"
-                "mov.u32 $0, $64;\n"
-                "}"
-            ),
-            constraints=(
-                "=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,"
-                "=r,=r,=r,=r,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,r,r,r,r,"
-                "r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r,r"
-            ),
+            asm=publish_p_fp8_sw64_asm(False),
+            constraints=publish_p_fp8_sw64_constraints(1, False),
             args=[p, base_u32],
             dtype=tl.uint32,
             is_pure=False,
@@ -4415,6 +4545,120 @@ if HAS_TLE:
         tl.store(LSE + (batch * HEADS + head) * QUERIES + query, lse, lse_mask)
 
 
+def validate_dense_int8_inputs(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_lora: torch.Tensor,
+    k_rope: torch.Tensor,
+    q_scale: torch.Tensor,
+    k_scale: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    head_dim_v: int,
+    *,
+    softmax_scale: Optional[float],
+    causal: bool,
+    device_label: str = "CUDA",
+    require_aligned_heads: bool = False,
+) -> tuple[int, int, int, tuple[torch.Tensor, ...], float]:
+    if q_nope.ndim != 4 or q_nope.shape[1] not in (1, 2) or q_nope.shape[-1] != 512:
+        raise NotImplementedError("requires Q [batch, 1 or 2, heads, 512]")
+    if q_nope.device.type != "cuda":
+        raise ValueError(f"requires {device_label} device tensors")
+    batch, queries, heads, _ = q_nope.shape
+    if require_aligned_heads and not (heads in (16, 32) or heads % 64 == 0):
+        raise NotImplementedError("requires 16, 32 or a multiple of 64 query heads")
+    if (
+        k_lora.ndim not in (3, 4)
+        or k_lora.shape[1] != 64
+        or k_lora.shape[-1] != 512
+        or (k_lora.ndim == 4 and k_lora.shape[2] != 1)
+        or head_dim_v != 512
+    ):
+        raise NotImplementedError("requires KV [pages, 64, 512] and head_dim_v=512")
+    expected_shapes = (
+        (batch, queries, heads, 64),
+        (*k_lora.shape[:-1], 64),
+        (batch, queries, heads, 1),
+        (*k_lora.shape[:-1], 1),
+        (batch,),
+    )
+    for tensor, shape in zip(
+        (q_rope, k_rope, q_scale, k_scale, cache_seqlens), expected_shapes
+    ):
+        if tensor.shape != shape:
+            raise ValueError(f"expected shape {shape}, got {tuple(tensor.shape)}")
+    if (
+        block_table.ndim != 2
+        or block_table.shape[0] != batch
+        or block_table.shape[1] == 0
+    ):
+        raise ValueError("block_table must have shape [batch, positive page capacity]")
+    if q_nope.dtype != torch.int8 or k_lora.dtype != torch.int8:
+        raise TypeError("Q and KV content must be INT8")
+    if (
+        q_rope.dtype not in (torch.float16, torch.bfloat16)
+        or k_rope.dtype != q_rope.dtype
+    ):
+        raise TypeError("RoPE tensors must have the same FP16 or BF16 dtype")
+    if q_scale.dtype != torch.float32 or k_scale.dtype != torch.float32:
+        raise TypeError("scales must be FP32")
+    if block_table.dtype != torch.int32 or cache_seqlens.dtype != torch.int32:
+        raise TypeError("block_table and cache_seqlens must be INT32")
+    tensors = (
+        q_nope,
+        q_rope,
+        k_lora,
+        k_rope,
+        q_scale,
+        k_scale,
+        block_table,
+        cache_seqlens,
+    )
+    for tensor in tensors:
+        if tensor.device != q_nope.device or (
+            tensor.numel() != 0 and tensor.stride(-1) != 1
+        ):
+            raise ValueError(
+                "all tensors must share a device and contiguous last dimension"
+            )
+    if not all(
+        can_use_int32_index(tensor)
+        for tensor in (q_nope, q_rope, q_scale, block_table, cache_seqlens)
+    ):
+        raise NotImplementedError("query and metadata offsets must fit signed INT32")
+    if not isinstance(causal, bool):
+        raise TypeError("causal must be a bool")
+    if softmax_scale is not None and (
+        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
+    ):
+        raise TypeError("softmax_scale must be a Python number")
+    scale = 576**-0.5 if softmax_scale is None else float(softmax_scale)
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("softmax_scale must be finite and positive")
+    return batch, queries, heads, tensors, scale
+
+
+def validate_dense_outputs(
+    out: Optional[torch.Tensor],
+    lse: Optional[torch.Tensor],
+    query: torch.Tensor,
+    output_dtype: torch.dtype,
+    head_dim_v: int,
+) -> None:
+    batch, queries, heads, _ = query.shape
+    for tensor, shape, dtype, label in (
+        (out, (batch, queries, heads, head_dim_v), output_dtype, "out"),
+        (lse, (batch, heads, queries), torch.float32, "lse"),
+    ):
+        if tensor is None:
+            continue
+        if tuple(tensor.shape) != shape or tensor.dtype != dtype:
+            raise ValueError(f"{label} must have shape {shape} and dtype {dtype}")
+        if tensor.device != query.device or not tensor.is_contiguous():
+            raise ValueError(f"{label} must be contiguous on the query device")
+
+
 def validate_dense_query_layout(query: torch.Tensor) -> None:
     if query.ndim != 4 or query.shape[1] not in (1, 2):
         raise NotImplementedError("dense MLA supports one or two query tokens")
@@ -4692,14 +4936,7 @@ def flash_mla_with_kvcache_w8a8(
         lse = torch.empty(
             (batch, heads, queries), dtype=torch.float32, device=q_nope.device
         )
-    for tensor, shape, dtype, label in (
-        (out, (batch, queries, heads, head_dim_v), q_rope.dtype, "out"),
-        (lse, (batch, heads, queries), torch.float32, "lse"),
-    ):
-        if tuple(tensor.shape) != shape or tensor.dtype != dtype:
-            raise ValueError(f"{label} must have shape {shape} and dtype {dtype}")
-        if tensor.device != q_nope.device or not tensor.is_contiguous():
-            raise ValueError(f"{label} must be contiguous on the query device")
+    validate_dense_outputs(out, lse, q_nope, q_rope.dtype, head_dim_v)
     launch_length_scheduled_decode(
         q_nope.view(batch, 1, merged_heads, D_CKV),
         q_rope.view(batch, 1, merged_heads, D_ROPE),
