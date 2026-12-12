@@ -26,8 +26,6 @@ DESCALE_BLOCK = 128
 # Preserve #779's tolerances after migration to the shared comparison helper.
 OUTPUT_RTOL = 0.025 if flaggems_vllm.vendor_name == "thead" else None
 LSE_RTOL = 2e-5 if flaggems_vllm.vendor_name == "thead" else None
-# LSE comparisons need a full FP32 reference matmul.
-torch.backends.cuda.matmul.allow_tf32 = False
 
 pytestmark = [
     pytest.mark.flash_attn_varlen_func_w8a8,
@@ -36,6 +34,17 @@ pytestmark = [
         reason="INT8 attention backend unavailable",
     ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def full_precision_reference():
+    # Collection of other test modules can enable TF32 after this module loads.
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 def _inputs(lengths, heads, dim, broadcast_scales=False, scale_length=None):
