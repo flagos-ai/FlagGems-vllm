@@ -2843,12 +2843,17 @@ _GATE_WARPS = int(os.environ.get("FG_KDA_GATE_WARPS", str(_GATE_WARPS_DEFAULT)))
 # The row kernel's tile is BT x (H*D); on the NPU a 4-token tile (the older
 # 2048-column default at H*D=512) turns into thousands of tiny programs and
 # costs ~3x on Ascend, so the NPU default keeps BT=16 instead.
-_GATE_ROW_BLOCK = int(
-    os.environ.get(
-        "FG_KDA_GATE_ROW_BLOCK",
-        "16384" if _is_ascend_like() else ("4096" if _is_maca_device() else "2048"),
-    )
+_GATE_ROW_BLOCK_DEFAULT = (
+    "16384" if _is_ascend_like() else ("4096" if _is_maca_device() else "2048")
 )
+# Hygon: the row kernel streams a BT x (H*D) fp32 tile, so the tile width sets
+# how many bytes are in flight per CTA.  The 2048 column default leaves the
+# 32768 row at 100.2 us (1.02 TB/s of the ~1.2 TB/s the part sustains) and the
+# 8192 row at 33.3 us; 8192 columns reaches 94.9 us and 30.6 us, i.e. 1.015x /
+# 1.090x against the vendor op (cell 0.961 -> 1.015, mean 0.970 -> 1.053).
+if _is_hcu_device():
+    _GATE_ROW_BLOCK_DEFAULT = "8192"
+_GATE_ROW_BLOCK = int(os.environ.get("FG_KDA_GATE_ROW_BLOCK", _GATE_ROW_BLOCK_DEFAULT))
 
 
 # Below this token count the per-program row tile is too small to pay for its
