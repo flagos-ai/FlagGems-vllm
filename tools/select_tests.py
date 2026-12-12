@@ -95,8 +95,47 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 )
 
 
-# Some existing tests do not follow the source-stem naming convention, so keep
-# a small explicit map here to avoid missing those tests.
+MARLIN_BACKEND_SOURCES = {
+    "hygon": ("src/flaggems_vllm/runtime/backend/_hygon/ops/fused_marlin_moe.py",),
+    "metax": tuple(
+        f"src/flaggems_vllm/runtime/backend/_metax/ops/fused_marlin_moe/{name}.py"
+        for name in ("__init__", "kernels", "quant")
+    ),
+    "mthreads": (
+        "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_marlin_moe.py",
+    ),
+    "nvidia": tuple(
+        f"src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/fused_marlin_moe/{name}.py"
+        for name in (
+            "__init__",
+            "asym_kernels",
+            "fp8_asym_kernels",
+            "fp8_kernels",
+            "fp8_launcher",
+            "fp8_pack",
+            "kernels",
+            "launcher",
+            "pack",
+        )
+    ),
+    "thead": tuple(
+        f"src/flaggems_vllm/runtime/backend/_thead/ops/fused_marlin_moe/{name}.py"
+        for name in (
+            "__init__",
+            "dense",
+            "direct_kernels",
+            "primitives",
+            "raw_kernels",
+            "sparse",
+        )
+    ),
+}
+MARLIN_BENCHMARKS = {
+    precision: f"benchmark/test_fused_marlin_moe_{precision}.py"
+    for precision in ("w4a16_int4", "w4a16_mxfp4", "w8a16_int8", "w8a16_fp8")
+}
+
+# Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
@@ -304,7 +343,15 @@ EXPLICIT_SOURCE_TO_TESTS = {
     ],
     "src/flaggems_vllm/ops/rotary_embedding.py": ["tests/test_apply_rotary_pos_emb.py"],
     "src/flaggems_vllm/ops/fused_moe.py": ["tests/test_fused_experts_impl.py"],
+    **{
+        path: ["tests/test_fused_marlin_moe.py"]
+        for paths in MARLIN_BACKEND_SOURCES.values()
+        for path in paths
+    },
     "src/flaggems_vllm/ops/fused_marlin_moe.py": ["tests/test_fused_marlin_moe.py"],
+    "src/flaggems_vllm/utils/marlin_moe_kernels.py": [
+        "tests/test_fused_marlin_moe.py",
+    ],
     "src/flaggems_vllm/ops/sparse_attention.py": ["tests/test_flash_attention.py"],
     "src/flaggems_vllm/ops/quant.py": ["tests/test_quant.py"],
     "src/flaggems_vllm/ops/FLA/chunk_delta_h.py": [
@@ -520,10 +567,15 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_fused_moe_int8_w8a16.py",
         "benchmark/test_fused_moe_w8a16.py",
     ],
-    "src/flaggems_vllm/ops/fused_marlin_moe.py": [
-        "benchmark/test_fused_marlin_moe_w8a16_fp8.py",
-        "benchmark/test_fused_marlin_moe_w8a16_int8.py",
-    ],
+    **{
+        path: list(MARLIN_BENCHMARKS.values())
+        for path in (
+            *MARLIN_BACKEND_SOURCES["hygon"],
+            *MARLIN_BACKEND_SOURCES["thead"],
+        )
+    },
+    "src/flaggems_vllm/ops/fused_marlin_moe.py": list(MARLIN_BENCHMARKS.values()),
+    "src/flaggems_vllm/utils/marlin_moe_kernels.py": list(MARLIN_BENCHMARKS.values()),
     "src/flaggems_vllm/ops/sparse_attention.py": [
         "benchmark/test_sparse_attention.py",
     ],
@@ -570,6 +622,24 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
     ],
+    **{
+        path: [
+            MARLIN_BENCHMARKS["w4a16_int4"],
+            MARLIN_BENCHMARKS["w8a16_fp8"],
+        ]
+        for path in (
+            *MARLIN_BACKEND_SOURCES["metax"],
+            *MARLIN_BACKEND_SOURCES["mthreads"],
+        )
+    },
+    **{
+        path: [
+            MARLIN_BENCHMARKS["w4a16_int4"],
+            MARLIN_BENCHMARKS["w4a16_mxfp4"],
+            MARLIN_BENCHMARKS["w8a16_fp8"],
+        ]
+        for path in MARLIN_BACKEND_SOURCES["nvidia"]
+    },
     "src/flaggems_vllm/runtime/backend/_thead/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
     ],

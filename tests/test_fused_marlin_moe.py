@@ -78,9 +78,9 @@ _GATE_REASON = "requires Hopper or a vendor backend that overrides the operator"
 
 _GENERIC_GATE_REASON = "exercises the generic NVIDIA implementation"
 
-_MTHREADS_NO_INT8 = pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "mthreads",
-    reason="MThreads backend does not implement INT8 W8A16",
+NO_INT8 = pytest.mark.skipif(
+    flaggems_vllm.vendor_name in ("metax", "mthreads"),
+    reason="MetaX and MThreads backends do not implement INT8 W8A16",
 )
 
 
@@ -729,8 +729,8 @@ def _check_w4a16_int4(inputs, apply_router_weight_on_input):
         pytest.param(
             "int8",
             marks=pytest.mark.skipif(
-                flaggems_vllm.vendor_name == "mthreads",
-                reason="MThreads backend does not implement INT8 W8A16",
+                flaggems_vllm.vendor_name in ("metax", "mthreads"),
+                reason="MetaX and MThreads backends do not implement INT8 W8A16",
             ),
         ),
         "fp8",
@@ -1429,7 +1429,7 @@ def _check_w8a16_int8(config, dtype):
         topk_ids=ti,
     )
     ref = _reference_w8a16_grouped(hs, w1_ref, w2_ref, tw, ti)
-    torch.cuda.synchronize()
+    torch_device_fn.synchronize()
     # INT8 should be tighter than INT4; same vLLM Marlin metric.
     max_diff = compute_max_diff(result.float(), ref)
     assert max_diff < 0.04, f"max_diff={max_diff:.4f}"
@@ -1566,6 +1566,11 @@ def _check_w8a16_fp8(
     assert max_diff < 0.04, f"max_diff={max_diff:.4f}"
 
 
+# -----------------------------------------------------------------------------
+# T-Head PPU regression tests
+# -----------------------------------------------------------------------------
+
+
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "thead",
     reason="T-Head dispatch is only available on T-Head devices",
@@ -1607,9 +1612,7 @@ def test_fused_marlin_moe_w8a16_fp8_ppu(
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(not _runs_quantized_moe(), reason=_GATE_REASON)
-@pytest.mark.parametrize(
-    "precision", [pytest.param("int8", marks=_MTHREADS_NO_INT8), "fp8"]
-)
+@pytest.mark.parametrize("precision", [pytest.param("int8", marks=NO_INT8), "fp8"])
 @pytest.mark.parametrize(
     "num_tokens",
     [
@@ -1619,6 +1622,12 @@ def test_fused_marlin_moe_w8a16_fp8_ppu(
             4096,
             marks=pytest.mark.skipif(
                 flaggems_vllm.vendor_name != "thead", reason="T-Head bounded dense path"
+            ),
+        ),
+        pytest.param(
+            512,
+            marks=pytest.mark.skipif(
+                flaggems_vllm.vendor_name != "metax", reason="MetaX dense FP8 path"
             ),
         ),
     ],
@@ -1705,7 +1714,122 @@ def test_fused_marlin_moe_w8a16_workspace_chunks_ppu(
     assert (
         torch.cuda.max_memory_allocated() - initial_bytes <= (13 << 20) + output_bytes
     )
-    gems_assert_equal(actual, reference)
+    gems_assert_equal(actual, to_reference(reference))
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head dense path")
+def test_fused_marlin_moe_w8a16_dense_stage_blocks_ppu(monkeypatch):
+    kernels = importlib.import_module(
+        "flaggems_vllm.runtime.backend._thead.ops.fused_moe"
+    )
+    hs, w1, w2, _, _, tw, ti, s1, s2 = _make_inputs_w8a16_int8(
+        4096, 4, 128, 256, 2, torch.bfloat16, flaggems_vllm.device
+    )
+    args = (hs, w1, w2, None, None, s1, s2, tw, ti, QUANT_TYPE_UINT8B128)
+    reference = flaggems_vllm.fused_marlin_moe(*args)
+    get_config = kernels.get_default_config
+
+    def tuned_config(*args, gemm_stage):
+        config = get_config(*args, gemm_stage=gemm_stage)
+        return dict(config, BLOCK_SIZE_M=32) if gemm_stage == "gemm2" else config
+
+    monkeypatch.setattr(kernels, "get_default_config", tuned_config)
+    gems_assert_equal(flaggems_vllm.fused_marlin_moe(*args), to_reference(reference))
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head dense path")
+def test_fused_marlin_moe_w8a16_shifted_chunk_output_ppu(monkeypatch):
+    backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    hs, w1, w2, _, _, tw, ti, s1, s2 = _make_inputs_w8a16_int8(
+        4096, 4, 128, 256, 2, torch.bfloat16, flaggems_vllm.device
+    )
+    storage = hs.new_full((hs.size(0) + 1, hs.size(1)), 7)
+    monkeypatch.setattr(backend, "_PPU_DENSE_MAX_WORKSPACE_BYTES", 4 << 20)
+    with pytest.raises(ValueError, match="partially overlap"):
+        flaggems_vllm.fused_marlin_moe(
+            storage[:-1],
+            w1,
+            w2,
+            None,
+            None,
+            s1,
+            s2,
+            tw,
+            ti,
+            QUANT_TYPE_UINT8B128,
+            output=storage[1:],
+        )
+    gems_assert_equal(storage, to_reference(torch.full_like(storage, 7)))
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head scale layouts")
+def test_fused_marlin_moe_w8a16_output_in_scale_padding_ppu():
+    hs, w1, w2, _, _, tw, ti, s1, s2 = _make_inputs_w8a16_int8(
+        1, 4, 256, 128, 2, torch.bfloat16, flaggems_vllm.device
+    )
+    storage = s1.new_empty((*s1.shape[:2], s1.size(2) + hs.numel()))
+    scales = storage[..., : s1.size(2)]
+    scales.copy_(s1)
+    args = (hs, w1, w2, None, None, scales, s2, tw, ti, QUANT_TYPE_UINT8B128)
+    reference = flaggems_vllm.fused_marlin_moe(*args)
+    output = storage[0, 0, s1.size(2) :].view_as(hs)
+    flaggems_vllm.fused_marlin_moe(*args, output=output)
+    gems_assert_equal(output, to_reference(reference))
+    # Shift by one element so the output now includes a live scale.
+    with pytest.raises(ValueError, match="overlap"):
+        flaggems_vllm.fused_marlin_moe(
+            *args, output=storage[0, 0, 1 : 1 + hs.numel()].view_as(hs)
+        )
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head FP8 dense")
+def test_fused_marlin_moe_fp8_dense_chunks_ppu(monkeypatch):
+    backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    dense_mod = importlib.import_module(f"{backend.__name__}.dense")
+    hs, w1, w2, ref1, ref2, tw, ti, s1, s2 = _make_inputs_fp8_weight(
+        24000, 128, 4096, 256, 6, torch.bfloat16, flaggems_vllm.device
+    )
+    args = (hs, w1, w2, None, None, s1, s2, tw, ti, QUANT_TYPE_FP8_E4M3)
+    budget = 320 << 20
+    # Expert-windowed single bank (128 MiB) + token chunking stay within budget on one stream.
+    monkeypatch.setattr(backend, "_PPU_DENSE_MAX_WORKSPACE_BYTES", budget)
+    orig_run_dense = dense_mod.run_dense_wna16
+    chunk_tokens = []
+    expert_chunks = []
+
+    def trace_dense(*dense_args, **dense_kwargs):
+        chunk_tokens.append(dense_args[0].size(0))
+        expert_chunks.append(
+            (dense_kwargs["gate_experts"], dense_kwargs["down_experts"])
+        )
+        return orig_run_dense(*dense_args, **dense_kwargs)
+
+    monkeypatch.setattr(dense_mod, "run_dense_wna16", trace_dense)
+    # Exclude one-time kernel tuning from the steady-state workspace bound.
+    flaggems_vllm.fused_marlin_moe(*args)
+    torch_device_fn.synchronize()
+    chunk_tokens.clear()
+    expert_chunks.clear()
+    initial_bytes = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    actual = flaggems_vllm.fused_marlin_moe(*args)
+    torch_device_fn.synchronize()
+    peak_bytes = torch.cuda.max_memory_allocated() - initial_bytes
+    assert len(chunk_tokens) >= 2 and sum(chunk_tokens) == 24000
+    assert all(ge < 128 for ge, _ in expert_chunks)
+    assert peak_bytes <= budget + hs.numel() * hs.element_size()
+    reference = _reference_w8a16_grouped(hs, ref1, ref2, tw, ti)
+    gems_assert_close(
+        actual,
+        to_reference(reference.to(hs.dtype)),
+        hs.dtype,
+        atol=0.02 * reference.abs().max().item(),
+        rtol=0,
+    )
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1743,7 +1867,7 @@ def test_fused_marlin_moe_w8a16_projection_tiles_ppu(
         full_projection.setattr(backend, "_PPU_DENSE_DOWN_TILE", w2.shape[1])
         reference = flaggems_vllm.fused_marlin_moe(**kwargs)
     actual = flaggems_vllm.fused_marlin_moe(**kwargs, inplace=inplace)
-    gems_assert_equal(actual, reference)
+    gems_assert_equal(actual, to_reference(reference))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1770,14 +1894,55 @@ def test_fused_marlin_moe_w8a16_dense_large_scale_ppu(
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "thead", reason="T-Head FP8 graph replay"
+    flaggems_vllm.vendor_name != "thead", reason="T-Head FP8 down projection"
 )
-@pytest.mark.parametrize("config", [(1, 16, 1024, 128, 6), (88, 64, 1024, 128, 4)])
+def test_fused_marlin_moe_fp8_mixed_expert_tiles_ppu():
+    hs, w1, w2, ref1, ref2, weights, ids, s1, s2 = _make_inputs_fp8_weight(
+        24, 8, 4096, 256, 4, torch.bfloat16, flaggems_vllm.device
+    )
+    # Experts 0..3 each have a full 16-row tile and a one-row tail; 4..7 have seven rows.
+    ids[:] = torch.arange(4, device=hs.device)
+    ids[17:] += 4
+    actual = flaggems_vllm.fused_marlin_moe(
+        hs, w1, w2, None, None, s1, s2, weights, ids, QUANT_TYPE_FP8_E4M3
+    )
+    reference = _reference_w8a16_grouped(hs, ref1, ref2, weights, ids)
+    gems_assert_close(
+        actual,
+        to_reference(reference.to(hs.dtype)),
+        hs.dtype,
+        atol=0.02 * reference.abs().max().item(),
+        rtol=0,
+    )
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("thead", "metax"),
+    reason="T-Head and MetaX FP8 graph replay",
+)
+@pytest.mark.parametrize(
+    "config",
+    [
+        (1, 16, 1024, 128, 6),
+        (88, 64, 1024, 128, 4),
+        pytest.param(
+            (512, 4, 128, 256, 2),
+            marks=pytest.mark.skipif(
+                flaggems_vllm.vendor_name != "metax", reason="MetaX dense FP8 path"
+            ),
+            id="metax-dense",
+        ),
+    ],
+)
 @pytest.mark.parametrize("apply_router_weight_on_input", [False, True])
+@pytest.mark.parametrize(
+    "use_inference_mode", [True, False], ids=["inference", "normal"]
+)
 def test_fused_marlin_moe_w8a16_fp8_graph_scale_updates_ppu(
-    config, apply_router_weight_on_input
+    config, apply_router_weight_on_input, use_inference_mode
 ):
-    with torch.inference_mode():
+    with torch.inference_mode(use_inference_mode):
         args = _make_inputs_fp8_weight(*config, torch.bfloat16, flaggems_vllm.device)
         hs, w1, w2, ref1, ref2, tw, ti, s1, s2 = args
 
@@ -1798,9 +1963,11 @@ def test_fused_marlin_moe_w8a16_fp8_graph_scale_updates_ppu(
 
         call()
         torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            actual = call()
+        # The graph runtime keeps mutable RNG state across captures.
+        with torch.inference_mode(False):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph), torch.inference_mode(use_inference_mode):
+                actual = call()
         # Switch from safe scales to scales whose folded exponent overflows.
         s1.mul_(2.0**20)
         ref1.mul_(2.0**20)
@@ -1813,20 +1980,41 @@ def test_fused_marlin_moe_w8a16_fp8_graph_scale_updates_ppu(
         s1.zero_()
         graph.replay()
         torch.cuda.synchronize()
-        gems_assert_equal(actual, torch.zeros_like(hs))
+        gems_assert_equal(actual, to_reference(torch.zeros_like(hs)))
 
 
 @pytest.mark.fused_marlin_moe_w4a16
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head MXFP4")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("thead", "hygon"),
+    reason="T-Head or Hygon W4A16 scale updates",
+)
+@pytest.mark.parametrize(
+    "precision",
+    [
+        "mxfp4",
+        pytest.param(
+            "int4",
+            marks=pytest.mark.skipif(
+                flaggems_vllm.vendor_name != "hygon", reason="Hygon INT4 scale updates"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("num_tokens", [1, 33])
 @pytest.mark.parametrize("updated_tensor", ["w1_scale", "w2_scale"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("capture", [False, True], ids=["inference", "graph"])
-def test_fused_marlin_moe_mxfp4_scale_updates_ppu(
-    num_tokens, updated_tensor, dtype, capture
+def test_fused_marlin_moe_w4a16_scale_updates(
+    precision, num_tokens, updated_tensor, dtype, capture
 ):
+    if precision == "mxfp4":
+        make_inputs = _make_inputs_w4a16_mxfp4
+        quant_type, group_size = QUANT_TYPE_FP4_E2M1, MXFP4_GROUP_SIZE
+    else:
+        make_inputs = _make_inputs_w4a16_int4
+        quant_type, group_size = QUANT_TYPE_UINT4B8, GROUP_SIZE
     with torch.inference_mode(not capture):
-        hs, w1, w2, ref1, ref2, tw, ti, s1, s2 = _make_inputs_w4a16_mxfp4(
+        hs, w1, w2, ref1, ref2, tw, ti, s1, s2 = make_inputs(
             num_tokens, 4, 128, 256, 2, dtype, flaggems_vllm.device
         )
         kwargs = dict(
@@ -1839,34 +2027,48 @@ def test_fused_marlin_moe_mxfp4_scale_updates_ppu(
             w2_scale=s2,
             topk_weights=tw,
             topk_ids=ti,
-            quant_type_id=QUANT_TYPE_FP4_E2M1,
-            group_size=MXFP4_GROUP_SIZE,
+            quant_type_id=quant_type,
+            group_size=group_size,
         )
         scale = kwargs[updated_tensor]
-        flaggems_vllm.fused_marlin_moe(**kwargs)
+        version = None
         if capture:
-            backend = importlib.import_module(
-                "flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe"
-            )
-            version = scale._version
-            cached = backend._SCALE_CACHE.get(scale)
-            assert cached is not None and cached[0] == version
-            torch.cuda.synchronize()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            # Warm the same stream so a stream-keyed cache can be hit in capture.
+            with torch.cuda.stream(stream):
+                flaggems_vllm.fused_marlin_moe(**kwargs)
+            stream.synchronize()
+            if flaggems_vllm.vendor_name == "thead":
+                backend = importlib.import_module(
+                    "flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe"
+                )
+                version = scale._version
+                cached = backend._SCALE_CACHE.get(scale)
+                assert cached is not None and cached[0] == version
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, stream=stream):
                 actual = flaggems_vllm.fused_marlin_moe(**kwargs)
-        scale.view(torch.uint8).add_(1)
+        else:
+            flaggems_vllm.fused_marlin_moe(**kwargs)
+        if precision == "mxfp4":
+            scale.view(torch.uint8).add_(1)
+        else:
+            scale.mul_(2)
         if updated_tensor == "w1_scale":
             ref1 = ref1 * 2
         else:
             ref2 = ref2 * 2
         if capture:
-            assert scale._version > version
+            if version is not None:
+                assert scale._version > version
             graph.replay()
         else:
             actual = flaggems_vllm.fused_marlin_moe(**kwargs)
         reference = _reference_swiglu_moe(hs, ref1, ref2, tw, ti)
-        gems_assert_close(actual, reference.to(dtype), dtype, reduce_dim=128)
+        gems_assert_close(
+            actual, to_reference(reference.to(dtype)), dtype, reduce_dim=128
+        )
 
 
 @pytest.mark.fused_marlin_moe_w4a16
@@ -1894,7 +2096,8 @@ def test_fused_marlin_moe_mxfp4_alignment_ppu(hidden_size, intermediate_size):
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "thead", reason="T-Head E4M3 byte decoding"
+    flaggems_vllm.vendor_name not in ("thead", "metax", "hygon"),
+    reason="T-Head, MetaX, or Hygon E4M3 byte decoding",
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_tokens", [1, 33])
@@ -1919,36 +2122,119 @@ def test_fused_marlin_moe_w8a16_fp8_finite_codes_ppu(dtype, num_tokens, num_expe
         hs, w1, w2, None, None, s1, s2, tw, ti, QUANT_TYPE_FP8_E4M3
     )
     reference = _reference_swiglu_moe(hs, w1_ref, w2_ref, tw, ti)
-    gems_assert_close(actual, reference.to(dtype), dtype, reduce_dim=128)
+    gems_assert_close(actual, to_reference(reference.to(dtype)), dtype, reduce_dim=128)
 
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "thead", reason="T-Head E4M3 byte decoding"
+    flaggems_vllm.vendor_name not in ("thead", "metax", "hygon"),
+    reason="T-Head, MetaX, or Hygon E4M3 byte decoding",
 )
-@pytest.mark.parametrize("num_tokens,num_experts", [(1, 2), (33, 2), (1, 16), (4, 16)])
-@pytest.mark.parametrize("scale_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
-    "special", ["weight_nan", "scale_inf", "scale_nan", "scale_large"]
+    "num_tokens,num_experts",
+    [
+        (1, 2),
+        (33, 2),
+        (1, 16),
+        (4, 16),
+        pytest.param(
+            512,
+            2,
+            marks=pytest.mark.skipif(
+                flaggems_vllm.vendor_name != "metax", reason="MetaX dense FP8 path"
+            ),
+            id="metax-dense",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "hidden_size,intermediate_size,group_size",
+    [
+        pytest.param(
+            96,
+            160,
+            -1,
+            marks=pytest.mark.skipif(
+                flaggems_vllm.vendor_name not in ("thead", "hygon"),
+                reason="T-Head or Hygon per-channel shape",
+            ),
+            id="per-channel",
+        ),
+        pytest.param(
+            128,
+            128,
+            128,
+            marks=pytest.mark.skipif(
+                flaggems_vllm.vendor_name != "metax", reason="MetaX group-128 shape"
+            ),
+            id="metax-group128",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "scale_dtype",
+    [
+        torch.float32,
+        torch.bfloat16,
+        pytest.param(
+            torch.float16,
+            marks=pytest.mark.skipif(
+                flaggems_vllm.vendor_name == "metax",
+                reason="MetaX FP8 scales must match activation dtype or FP32",
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "special",
+    [
+        "weight_nan",
+        "weight_neg_nan",
+        "scale_inf",
+        "scale_nan",
+        "scale_nan_payload",
+        "scale_large",
+    ],
 )
 def test_fused_marlin_moe_w8a16_fp8_special_values_ppu(
-    num_tokens, num_experts, scale_dtype, special
+    num_tokens,
+    num_experts,
+    hidden_size,
+    intermediate_size,
+    group_size,
+    scale_dtype,
+    special,
 ):
     hs, w1, w2, _, _, tw, ti, s1, s2 = _make_inputs_fp8_weight(
-        num_tokens, num_experts, 96, 160, 2, torch.bfloat16, flaggems_vllm.device, -1
+        num_tokens,
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        2,
+        torch.bfloat16,
+        flaggems_vllm.device,
+        group_size,
     )
     # Positive subnormal codes isolate scale overflow from cancellation error.
     w1.view(torch.uint8).fill_(1)
     w2.view(torch.uint8).fill_(1)
     hs.fill_(1e-15)
     s1 = s1.to(scale_dtype)
-    if special == "weight_nan":
-        w1.view(torch.uint8)[0, 0, 0] = 127
+    s2 = s2.to(scale_dtype)
+    if special in ("weight_nan", "weight_neg_nan"):
+        w1.view(torch.uint8)[0, 0, 0] = 127 if special == "weight_nan" else 255
+    elif special == "scale_nan_payload":
+        if scale_dtype == torch.float32:
+            s1.view(torch.int32).fill_(0x7FFFFFFF)
+        else:
+            s1.view(torch.int16).fill_(0x7FFF)
     else:
         s1.fill_(
-            {"scale_inf": float("inf"), "scale_nan": float("nan"), "scale_large": 1e20}[
-                special
-            ]
+            {
+                "scale_inf": float("inf"),
+                "scale_nan": float("nan"),
+                "scale_large": min(1e20, torch.finfo(scale_dtype).max),
+            }[special]
         )
     w1_ref = (w1.float() * s1.expand(w1.shape)).to(hs.dtype)
     w2_ref = (w2.float() * s2.expand(w2.shape)).to(hs.dtype)
@@ -1963,12 +2249,255 @@ def test_fused_marlin_moe_w8a16_fp8_special_values_ppu(
         topk_weights=tw,
         topk_ids=ti,
         quant_type_id=QUANT_TYPE_FP8_E4M3,
-        group_size=-1,
+        group_size=group_size,
     )
     reference = _reference_swiglu_moe(hs, w1_ref, w2_ref, tw, ti)
     gems_assert_close(
-        actual, reference.to(hs.dtype), hs.dtype, equal_nan=True, reduce_dim=128
+        actual,
+        to_reference(reference.to(hs.dtype)),
+        hs.dtype,
+        equal_nan=True,
+        reduce_dim=128,
     )
+
+
+# -----------------------------------------------------------------------------
+# MetaX C550 regression tests
+# -----------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax",
+    reason="MetaX dispatch is only available on MetaX devices",
+)
+def test_fused_marlin_moe_uses_metax_specialization():
+    assert flaggems_vllm.fused_marlin_moe.__module__ == (
+        "flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe"
+    )
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX FP16 E4M3 NaN decoding"
+)
+@pytest.mark.parametrize("num_tokens", [1, 16, 512])
+@pytest.mark.parametrize("nan_code", [0x7F, 0xFF])
+def test_fused_marlin_moe_w8a16_fp8_fp16_nan_metax(num_tokens, nan_code):
+    hs, w1, w2, _, _, tw, ti, s1, s2 = _make_inputs_fp8_weight(
+        num_tokens, 2, 128, 128, 2, torch.float16, flaggems_vllm.device, 128
+    )
+    w1.view(torch.uint8).fill_(0x30)
+    w2.view(torch.uint8).fill_(0x30)
+    w1.view(torch.uint8)[0, 0, 0] = nan_code
+    hs.fill_(0.5)
+    s1.fill_(0.01)
+    s2.fill_(0.01)
+    w1_ref = (w1.float() * s1.expand(w1.shape)).to(hs.dtype)
+    w2_ref = (w2.float() * s2.expand(w2.shape)).to(hs.dtype)
+    actual = flaggems_vllm.fused_marlin_moe(
+        hs, w1, w2, None, None, s1, s2, tw, ti, QUANT_TYPE_FP8_E4M3
+    )
+    reference = _reference_w8a16_grouped(hs, w1_ref, w2_ref, tw, ti)
+    gems_assert_close(
+        actual,
+        to_reference(reference.to(hs.dtype)),
+        hs.dtype,
+        equal_nan=True,
+        reduce_dim=128,
+    )
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax",
+    reason="MetaX N_TILES>1 Stage 2 FP8 NaN fixup coverage",
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("intermediate_size", [256, 384])
+@pytest.mark.parametrize("nan_code", [0x7F, 0xFF])
+def test_fused_marlin_moe_w8a16_fp8_w2_ntiles_nan_metax(
+    dtype, intermediate_size, nan_code
+):
+    # M=32, E=8, topk=2 -> 8 routes/expert (SPARSE_TIER); H=512 -> N_TILES=8.
+    hs, w1, w2, _, _, tw, ti, s1, s2 = _make_inputs_fp8_weight(
+        32, 8, 512, intermediate_size, 2, dtype, flaggems_vllm.device, 128
+    )
+    w1.view(torch.uint8).fill_(0x30)
+    w2.view(torch.uint8).fill_(0x30)
+    hs.fill_(0.5)
+    s1.fill_(0.01)
+    s2.fill_(0.01)
+    w2_nan = w2.clone()
+    w2_nan.view(torch.uint8)[0, 5, 3] = nan_code
+    w1_ref = (w1.float() * s1.repeat_interleave(128, dim=-1)).to(dtype)
+    w2_ref = (w2_nan.float() * s2.repeat_interleave(128, dim=-1)).to(dtype)
+    actual = flaggems_vllm.fused_marlin_moe(
+        hs, w1, w2_nan, None, None, s1, s2, tw, ti, QUANT_TYPE_FP8_E4M3
+    )
+    reference = _reference_w8a16_grouped(hs, w1_ref, w2_ref, tw, ti)
+    assert torch.isnan(actual).any()
+    gems_assert_close(
+        actual,
+        to_reference(reference.to(dtype)),
+        dtype,
+        equal_nan=True,
+        reduce_dim=intermediate_size,
+    )
+    # Clean call after NaN fixup must not leak NaN via a stale flag.
+    clean = flaggems_vllm.fused_marlin_moe(
+        hs, w1, w2, None, None, s1, s2, tw, ti, QUANT_TYPE_FP8_E4M3
+    )
+    assert not torch.isnan(clean).any()
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX bounded dense workspace"
+)
+@pytest.mark.parametrize("inplace", [False, True])
+def test_fused_marlin_moe_w8a16_dense_workspace_metax(monkeypatch, inplace):
+    backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    hs, w1, w2, _, _, tw, ti, s1, s2 = _make_inputs_fp8_weight(
+        512, 4, 256, 256, 2, torch.bfloat16, flaggems_vllm.device
+    )
+    kwargs = dict(
+        hidden_states=hs,
+        w1=w1,
+        w2=w2,
+        bias1=None,
+        bias2=None,
+        w1_scale=s1,
+        w2_scale=s2,
+        topk_weights=tw,
+        topk_ids=ti,
+        quant_type_id=QUANT_TYPE_FP8_E4M3,
+    )
+    reference = flaggems_vllm.fused_marlin_moe(**kwargs)
+    # Force multi-chunk expert w1 dequant (2 expert chunks) and multi-tile down routing.
+    monkeypatch.setattr(backend, "FP8_DENSE_MAX_WORKSPACE_BYTES", 2 << 20)
+    monkeypatch.setattr(backend, "DOWN_ROUTE_MAX_BYTES", 256 << 10)
+    flaggems_vllm.fused_marlin_moe(**kwargs)
+    hs_in = hs.clone() if inplace else hs
+    torch_device_fn.synchronize()
+    initial_bytes = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    actual = flaggems_vllm.fused_marlin_moe(
+        **dict(kwargs, hidden_states=hs_in), inplace=inplace
+    )
+    torch_device_fn.synchronize()
+    output_bytes = 0 if inplace else hs.numel() * hs.element_size()
+    assert torch.cuda.max_memory_allocated() - initial_bytes <= (2 << 20) + output_bytes
+    gems_assert_equal(actual, to_reference(reference))
+    del actual
+    if inplace:
+        del hs_in
+    torch_device_fn.synchronize()
+    expected_after = initial_bytes - (hs.numel() * hs.element_size() if inplace else 0)
+    assert torch.cuda.memory_allocated() == expected_after
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX 4-byte weight alignment check"
+)
+@pytest.mark.parametrize("quant", [QUANT_TYPE_FP8_E4M3, QUANT_TYPE_UINT4B8])
+@pytest.mark.parametrize("num_tokens", [1, 16])
+def test_fused_marlin_moe_alignment_metax(quant, num_tokens):
+    make_inputs = (
+        _make_inputs_fp8_weight
+        if quant == QUANT_TYPE_FP8_E4M3
+        else _make_inputs_w4a16_int4
+    )
+    hs, w1, w2, _, _, tw, ti, s1, s2 = make_inputs(
+        num_tokens, 4, 128, 256, 2, torch.bfloat16, flaggems_vllm.device
+    )
+    raw = torch.empty(w1.numel() + 1, device=w1.device, dtype=torch.uint8)
+    raw[1:].copy_(w1.view(torch.uint8).reshape(-1))
+    w1_unaligned = raw[1:].view(w1.dtype).reshape(w1.shape)
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        flaggems_vllm.fused_marlin_moe(
+            hs, w1_unaligned, w2, None, None, s1, s2, tw, ti, quant
+        )
+
+
+# -----------------------------------------------------------------------------
+# Hygon BW regression tests
+# -----------------------------------------------------------------------------
+
+
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Hygon output alias checks"
+)
+@pytest.mark.parametrize(
+    "input_name",
+    [
+        "w1",
+        "w2",
+        "w1_scale",
+        "w2_scale",
+        "topk_weights",
+        "topk_ids",
+        "w1_strided",
+        "w2_strided",
+    ],
+)
+@pytest.mark.parametrize(
+    "placement", ["before", "after", "overlap_begin", "overlap_end"]
+)
+def test_fused_marlin_moe_hygon_output_overlap(input_name, placement):
+    hs, w1, w2, ref1, ref2, tw, ti, s1, s2 = _minimal_args()
+    kwargs = dict(
+        hidden_states=hs,
+        w1=w1,
+        w2=w2,
+        bias1=None,
+        bias2=None,
+        w1_scale=s1,
+        w2_scale=s2,
+        topk_weights=tw,
+        topk_ids=ti,
+        quant_type_id=QUANT_TYPE_UINT4B8,
+    )
+    strided = input_name.endswith("_strided")
+    name = input_name[:-8] if strided else input_name
+    original = kwargs[name]
+    strides = tuple(stride * (2 if strided else 1) for stride in original.stride())
+    span = (
+        1 + sum((size - 1) * stride for size, stride in zip(original.shape, strides))
+    ) * original.element_size()
+    output_bytes = hs.numel() * hs.element_size()
+    shared = torch.empty(
+        span + output_bytes + hs.element_size(), device=hs.device, dtype=torch.uint8
+    )
+    input_start = output_bytes if placement == "before" else 0
+    output_start = {
+        "before": 0,
+        "after": span + hs.element_size() - 1,
+        "overlap_begin": 0,
+        "overlap_end": span - hs.element_size(),
+    }[placement]
+    # Keep the output aligned when a uint8 weight view has an odd byte span.
+    output_start -= output_start % hs.element_size()
+    view = (
+        shared[input_start : input_start + span]
+        .view(original.dtype)
+        .as_strided(original.shape, strides)
+    )
+    view.copy_(original)
+    kwargs[name] = view
+    kwargs["output"] = (
+        shared[output_start : output_start + output_bytes].view(hs.dtype).view_as(hs)
+    )
+    if placement.startswith("overlap"):
+        with pytest.raises(ValueError, match="Output must not alias"):
+            flaggems_vllm.fused_marlin_moe(**kwargs)
+    else:
+        result = flaggems_vllm.fused_marlin_moe(**kwargs)
+        assert result is kwargs["output"]
+        reference = _reference_swiglu_moe(hs, ref1, ref2, tw, ti)
+        assert compute_max_diff(result.float(), reference.float()) < 0.04
 
 
 # -----------------------------------------------------------------------------
@@ -1978,9 +2507,9 @@ def test_fused_marlin_moe_w8a16_fp8_special_values_ppu(
 # -----------------------------------------------------------------------------
 _DTYPES = [torch.bfloat16, torch.float16]
 
-_MTHREADS_NO_MXFP4 = pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "mthreads",
-    reason="MThreads backend does not implement MXFP4 W4A16",
+NO_MXFP4 = pytest.mark.skipif(
+    flaggems_vllm.vendor_name in ("metax", "mthreads"),
+    reason="MetaX and MThreads backends do not implement MXFP4 W4A16",
 )
 
 
@@ -2010,7 +2539,7 @@ def _cases(
 
 
 _W4A16_CASES = _cases("int4", FULL_CONFIGS, with_router_weight_on_input=True) + _cases(
-    "mxfp4", FULL_CONFIGS, marks=_MTHREADS_NO_MXFP4
+    "mxfp4", FULL_CONFIGS, marks=NO_MXFP4
 )
 if flaggems_vllm.vendor_name == "nvidia":
     # Keep both router-weight modes next to the cases using the same bank.
@@ -2028,9 +2557,19 @@ _W4A16_CASES += _cases(
     ),
     id_prefix="ppu-",
 )
+_W4A16_CASES += _cases(
+    "mxfp4",
+    [(1, 4, 96, 160, 2), (33, 4, 96, 160, 2)],
+    marks=pytest.mark.skipif(
+        flaggems_vllm.vendor_name != "hygon", reason="Hygon MXFP4 group-32 tails"
+    ),
+    id_prefix="hygon-tail-",
+)
 
 _W8A16_CASES = _cases("fp8", W8A16_CONFIGS) + _cases(
-    "int8", W8A16_CONFIGS, marks=_MTHREADS_NO_INT8
+    "int8",
+    W8A16_CONFIGS,
+    marks=NO_INT8,
 )
 
 _W8A16_CASES += [
