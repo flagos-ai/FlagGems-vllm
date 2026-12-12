@@ -208,6 +208,10 @@ from flaggems_vllm.runtime.backend._ascend.ops.scatter_conv_state import (
 from flaggems_vllm.runtime.backend._ascend.ops.scatter_kda_state import (
     scatter_kda_state,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_quant import (
+    silu_and_mul_quant,
+    silu_and_mul_quant_out,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.silu_and_mul_with_clamp import (
     silu_and_mul_with_clamp,
     silu_and_mul_with_clamp_out,
@@ -221,6 +225,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
     sparse_flash_attention,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.swiglu import swiglu
 from flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_decode import (
@@ -241,7 +248,12 @@ from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
 from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_temperature import (
     v2_apply_temperature,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
+    w8a8_block_int8_matmul,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
+
+w8a8_block_matmul = w8a8_block_int8_matmul
 
 __all__ = [
     "add_rms_norm",
@@ -335,11 +347,14 @@ __all__ = [
     "scaled_int8_quant",
     "scatter_conv_state",
     "scatter_kda_state",
+    "silu_and_mul_quant",
+    "silu_and_mul_quant_out",
     "silu_and_mul_with_clamp",
     "silu_and_mul_with_clamp_out",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
     "sparse_flash_attention",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",
     "top_k_per_row_decode",
@@ -350,6 +365,8 @@ __all__ = [
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",
+    "w8a8_block_int8_matmul",
+    "w8a8_block_matmul",
 ]
 
 # Former `fused` package exports, now living directly under the vendor package.

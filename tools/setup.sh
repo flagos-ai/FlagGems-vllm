@@ -89,6 +89,7 @@ SKIP_VLLM="${SKIP_VLLM:-0}"
 SKIP_COMPILER="${SKIP_COMPILER:-0}"
 SKIP_SMOKE="${SKIP_SMOKE:-0}"
 SKIP_BACKEND_DEPS="${SKIP_BACKEND_DEPS:-}"
+SKIP_BACKEND_TEST_DEPS="${SKIP_BACKEND_TEST_DEPS:-0}"
 SKIP_FLAGGEMS="${SKIP_FLAGGEMS:-0}"
 SKIP_PROJECT="${SKIP_PROJECT:-0}"
 STRICT_TRITON_IMPORT="${STRICT_TRITON_IMPORT:-0}"
@@ -143,6 +144,7 @@ Backends:
     mthreads     -> mthreads-musa520
     cambricon    -> cambricon-neuware472
     enflame      -> enflame-tops1106
+    evas         -> evas-epoch100
     kunlunxin    -> kunlunxin-xre5371
     thead        -> thead-ppu210
     tsingmicro   -> tsingmicro-tsm260610
@@ -1201,15 +1203,38 @@ main() {
       printf "flag_gems %s is older than the required %s; upgrading\n" \
         "${fg_state#*|}" "${FLAG_GEMS_VERSION}"
     fi
-    printf "Installing FlagGems%s ..." \
-      "${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}"
-    # --no-deps keeps flag-gems' strict transitive pins (numpy, packaging,
-    # sqlalchemy) from replacing the vendor stack. The runtime dependencies we
-    # actually need are installed explicitly below.
-    install_packages --index-mode=flag-gems --no-deps \
-      "flag-gems${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}" \
-      --constraint "${CONSTRAINTS_FILE}"
-    ok
+    if [ "${NO_VENV}" = "1" ] && [ "${DRY_RUN}" != "1" ] \
+        && ! "${PYTHON_BIN}" - "${FLAG_GEMS_INDEX}" "${FLAG_GEMS_FALLBACK_INDEX}" <<'PY' >/dev/null 2>&1
+import sys, urllib.request
+
+for _attempt in range(2):
+    for url in sys.argv[1:]:
+        if not url:
+            continue
+        try:
+            urllib.request.urlopen(url, timeout=5).close()
+            sys.exit(0)
+        except Exception:
+            pass
+sys.exit(1)
+PY
+    then
+      warn "${FLAG_GEMS_INDEX} is unreachable; installing flag-gems from mirror (${MIRROR})"
+      install_packages --index-mode=mirror --no-deps \
+        "flag-gems" \
+        --constraint "${CONSTRAINTS_FILE}"
+      ok
+    else
+      printf "Installing FlagGems%s ..." \
+        "${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}"
+      # --no-deps keeps flag-gems' strict transitive pins (numpy, packaging,
+      # sqlalchemy) from replacing the vendor stack. The runtime dependencies we
+      # actually need are installed explicitly below.
+      install_packages --index-mode=flag-gems --no-deps \
+        "flag-gems${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}" \
+        --constraint "${CONSTRAINTS_FILE}"
+      ok
+    fi
   fi
 
   if [ "${#PROJECT_RUNTIME_DEPS[@]}" -gt 0 ]; then
@@ -1252,6 +1277,12 @@ main() {
   if [ "${SKIP_PROJECT}" = "1" ]; then
     warn "skipping FlagGems-vllm installation (SKIP_PROJECT=1)"
   else
+    if [ "${NO_VENV}" = "1" ] \
+        && ! "${PYTHON_BIN}" -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
+      printf "Upgrading setuptools for PEP 660 editable install ..."
+      install_packages "setuptools>=64,<82" wheel packaging
+      ok
+    fi
     printf "Installing FlagGems-vllm editable (--no-deps) ..."
     # Install the project without resolving its dependencies: flag-gems is
     # already installed, and its metadata pins conflict with several vendor
@@ -1260,11 +1291,14 @@ main() {
       --constraint "${CONSTRAINTS_FILE}"
     ok
 
-    if [ "${#PROJECT_TEST_DEPS[@]}" -gt 0 ] || [ "${#BACKEND_TEST_DEPS[@]}" -gt 0 ]; then
+    local -a test_deps=("${PROJECT_TEST_DEPS[@]+"${PROJECT_TEST_DEPS[@]}"}")
+    if [ "${SKIP_BACKEND_TEST_DEPS}" != "1" ]; then
+      test_deps+=("${BACKEND_TEST_DEPS[@]+"${BACKEND_TEST_DEPS[@]}"}")
+    fi
+    if [ "${#test_deps[@]}" -gt 0 ]; then
       printf "Installing test dependencies ..."
       install_packages \
-        "${PROJECT_TEST_DEPS[@]+"${PROJECT_TEST_DEPS[@]}"}" \
-        "${BACKEND_TEST_DEPS[@]+"${BACKEND_TEST_DEPS[@]}"}" \
+        "${test_deps[@]}" \
         --constraint "${CONSTRAINTS_FILE}"
       ok
     fi
