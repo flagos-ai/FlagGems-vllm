@@ -158,7 +158,7 @@ def _bucket_geometry(tokens: int):
     block_m = (
         16
         if route_capacity <= 12 * _EXPERTS
-        else 32 if route_capacity <= 20 * _EXPERTS else 64
+        else 32 if route_capacity <= 25 * _EXPERTS else 64
     )
     max_blocks = route_capacity // block_m + _LOCAL_EXPERTS
     padded_rows = max_blocks * block_m
@@ -211,7 +211,7 @@ class HygonFP8MegaMoELocalScratchPool:
                 min(self.max_tokens, 42),
                 min(self.max_tokens, 96),
                 min(self.max_tokens, 103),
-                min(self.max_tokens, 160),
+                min(self.max_tokens, 200),
                 self.max_tokens,
             }
         )
