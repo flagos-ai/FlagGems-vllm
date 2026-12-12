@@ -33,7 +33,6 @@ from flaggems_vllm.ops.silu_and_mul import silu_and_mul_out
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops import fused_moe as metax_fused_moe
 from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.kernels import (
-    atomic_align_kernel,
     chunk_sum_kernel,
     combine_fp8_gemv_gate_up,
     dense_fp8_gate_up_chunk_kernel,
@@ -44,7 +43,6 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.kernels import (
     pack_fp8_gate_up_kernel,
     packed_sorted_down_kernel,
     strided_sum_routes_kernel,
-    zero_workspace_kernel,
 )
 from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.quant import (
     dequantize_fp8,
@@ -52,6 +50,10 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.quant import (
     launch_fp8_mreuse,
 )
 from flaggems_vllm.runtime.backend._metax.ops.moe_sum import _qwen_moe_sum_kernel
+from flaggems_vllm.utils.marlin_moe_kernels import (
+    atomic_align_kernel,
+    zero_workspace_kernel,
+)
 from flaggems_vllm.utils.shape_utils import (
     align_marlin_routes_no_tle,
     validate_plain_marlin_moe_inputs,
@@ -262,6 +264,7 @@ def atomic_align_routes(topk_ids: torch.Tensor, block_m: int, num_experts: int):
         BLOCK_SIZE_M=block_m,
         BLOCK_EXPERTS=triton.next_power_of_2(num_experts),
         BLOCK_ROUTES=triton.next_power_of_2(max(FP8_ALIGN_MIN_TILE, num_routes)),
+        ZERO_EXTRA_FLAG=True,
         num_warps=4,
     )
     return sorted_ids, expert_ids, num_tokens_post_pad

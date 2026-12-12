@@ -20,10 +20,6 @@ import triton.language as tl
 
 FP8_DECODE_SCALE = tl.constexpr(256.0)
 FP8_BF16_REBIAS = tl.constexpr(2.0**120)
-# A nibble ORed into the mantissa of 2^7 (BF16) or 2^10 (FP16) gives that
-# power plus the nibble exactly; the bias also removes the UINT4B8 zero point.
-INT4_BF16_MAGIC = tl.constexpr(0x43004300)
-INT4_FP16_MAGIC = tl.constexpr(0x64006400)
 
 
 @triton.jit
@@ -91,31 +87,6 @@ def decode_fp8_e4m3_words(
     return tl.reshape(
         tl.join(tl.join(byte0, byte2), tl.join(byte1, byte3)), (ROWS, COLS)
     )
-
-
-@triton.jit
-def decode_uint4b8_words(
-    word, ROWS: tl.constexpr, COLS: tl.constexpr, compute_type: tl.constexpr
-):
-    """int32 words of eight K-consecutive UINT4B8 nibbles, low nibble first, to
-    [ROWS, COLS] values offset by 2^7 (BF16) or 2^10 (FP16)."""
-    magic = INT4_BF16_MAGIC if compute_type == tl.bfloat16 else INT4_FP16_MAGIC
-    # Pair j holds nibble j in its low half and nibble j + 4 in its high half.
-    pair0 = (word & 0x000F000F) | magic
-    pair1 = ((word >> 4) & 0x000F000F) | magic
-    pair2 = ((word >> 8) & 0x000F000F) | magic
-    pair3 = ((word >> 12) & 0x000F000F) | magic
-    low0 = pair0.to(tl.int16).to(compute_type, bitcast=True)
-    low1 = pair1.to(tl.int16).to(compute_type, bitcast=True)
-    low2 = pair2.to(tl.int16).to(compute_type, bitcast=True)
-    low3 = pair3.to(tl.int16).to(compute_type, bitcast=True)
-    high0 = (pair0 >> 16).to(tl.int16).to(compute_type, bitcast=True)
-    high1 = (pair1 >> 16).to(tl.int16).to(compute_type, bitcast=True)
-    high2 = (pair2 >> 16).to(tl.int16).to(compute_type, bitcast=True)
-    high3 = (pair3 >> 16).to(tl.int16).to(compute_type, bitcast=True)
-    even = tl.join(tl.join(low0, high0), tl.join(low2, high2))
-    odd = tl.join(tl.join(low1, high1), tl.join(low3, high3))
-    return tl.reshape(tl.join(even, odd), (ROWS, COLS))
 
 
 @triton.jit

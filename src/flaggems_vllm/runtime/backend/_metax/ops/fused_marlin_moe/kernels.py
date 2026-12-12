@@ -21,10 +21,10 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.quant import (
     FP8_DECODE_SCALE,
     decode_fp8_e4m3,
     decode_fp8_e4m3_words,
-    decode_uint4b8_words,
     fold_fp8_nan_flags,
     fold_fp8_nan_words,
 )
+from flaggems_vllm.utils.marlin_moe_kernels import decode_uint4b8_words
 
 INT4_BF16_BIAS = tl.constexpr(128.0 + 8.0)
 
@@ -893,61 +893,4 @@ def strided_sum_routes_kernel(
         output_ptr + token_idx * output_stride_m + offs,
         acc.to(output_ptr.dtype.element_ty),
         mask=mask,
-    )
-
-
-@triton.jit
-def zero_workspace_kernel(x_ptr, numel, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    tl.store(x_ptr + offsets, 0, mask=offsets < numel)
-
-
-@triton.jit
-def atomic_align_kernel(
-    topk_ids_ptr,
-    sorted_token_ids_ptr,
-    expert_ids_ptr,
-    num_tokens_post_pad_ptr,
-    counters_ptr,
-    NUM_EXPERTS: tl.constexpr,
-    NUM_ROUTES: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_EXPERTS: tl.constexpr,
-    BLOCK_ROUTES: tl.constexpr,
-):
-    route_offsets = tl.arange(0, BLOCK_ROUTES)
-    valid_route = route_offsets < NUM_ROUTES
-    ids = tl.load(topk_ids_ptr + route_offsets, mask=valid_route, other=0).to(tl.int32)
-    counts = tl.histogram(ids, BLOCK_EXPERTS, mask=valid_route)
-    padded_counts = tl.cdiv(counts, BLOCK_SIZE_M) * BLOCK_SIZE_M
-    padded_starts = tl.cumsum(padded_counts, 0) - padded_counts
-    tl.store(num_tokens_post_pad_ptr, tl.sum(padded_counts, 0))
-    # Element 1 doubles as the FP8 N_TILES > 1 NaN flag, zeroed inside the graph.
-    tl.store(num_tokens_post_pad_ptr + 1, 0)
-
-    expert_offsets = tl.arange(0, BLOCK_EXPERTS)
-    tl.store(counters_ptr + expert_offsets, 0, mask=expert_offsets < NUM_EXPERTS)
-    # Every thread must see the counter reset before assigning route ranks.
-    tl.debug_barrier()
-    ranks = tl.atomic_add(
-        counters_ptr + ids, 1, mask=valid_route, sem="relaxed", scope="cta"
-    )
-    destinations = tl.gather(padded_starts, ids, axis=0) + ranks
-    tl.store(sorted_token_ids_ptr + destinations, route_offsets, mask=valid_route)
-    tl.store(
-        expert_ids_ptr + destinations // BLOCK_SIZE_M,
-        ids,
-        mask=valid_route & (ranks % BLOCK_SIZE_M == 0),
-    )
-
-    # Atomic ranks occupy [0, counts); padding occupies [counts, padded_counts).
-    padding_offsets = tl.arange(0, BLOCK_SIZE_M)
-    padding_destinations = (
-        padded_starts[:, None] + counts[:, None] + padding_offsets[None, :]
-    )
-    tl.store(
-        sorted_token_ids_ptr + padding_destinations,
-        NUM_ROUTES,
-        mask=(expert_offsets[:, None] < NUM_EXPERTS)
-        & (padding_offsets[None, :] < (padded_counts - counts)[:, None]),
     )
