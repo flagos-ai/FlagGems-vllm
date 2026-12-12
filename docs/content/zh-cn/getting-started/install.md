@@ -136,7 +136,8 @@ source tools/setup.sh nvidia
 
 ### 环境变量
 
-所有默认值来自 `src/flaggems_vllm/backends.yaml`，可通过环境变量覆盖：
+后端安装默认值来自 `src/flaggems_vllm/backends.yaml`，可通过环境变量覆盖。
+下表同时列出运行时缓存目录设置。
 
 | 变量 | 含义 |
 | --- | --- |
@@ -144,6 +145,8 @@ source tools/setup.sh nvidia
 | `PYTHON_VERSION` | 虚拟环境的 Python 版本。 |
 | `VENV_DIR` | 虚拟环境目录（默认 `.venv`）。 |
 | `PIP_INDEX_URL` | 主包索引（默认 PyPI；网络较慢时可改为国内镜像）。 |
+| `FLAGGEMS_VLLM_CACHE_DIR` | FGV 生成代码和调优缓存的首选根目录。 |
+| `FLAGGEMS_CACHE_DIR` | 兼容旧配置的缓存根目录，在 `FLAGGEMS_VLLM_CACHE_DIR` 未设置或为空时使用。 |
 | `FLAG_GEMS_VERSION` | 覆盖 registry 中的 `flag-gems` 版本（默认 5.4.0）。 |
 | `FLAG_GEMS_INDEX` | 发布 `flag-gems` 的索引（默认 FlagOS hosted 索引）。 |
 | `FLAG_GEMS_FALLBACK_INDEX` | `FLAG_GEMS_INDEX` 中没有所需版本时的备用索引（默认 FlagOS daily 索引）。 |
@@ -159,6 +162,10 @@ source tools/setup.sh nvidia
 | `STRICT_PIP_CHECK` | `1` 表示依赖冲突即报错。 |
 | `UV_REFRESH` | `1` 强制刷新 uv 缓存。 |
 | `CUDA_HOME` | NVIDIA 配置使用的 CUDA 路径。 |
+
+缓存目录按 `FLAGGEMS_VLLM_CACHE_DIR` → `FLAGGEMS_CACHE_DIR` → `~/.flagdnn` 的顺序选择。
+未设置或为空的值会回退到下一项。首次访问后，目录选择结果会在进程内缓存，
+因此应在导入或运行可能使用缓存的算子之前设置这些变量。修改设置后请重启进程。
 
 示例：
 

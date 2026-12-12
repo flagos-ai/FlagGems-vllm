@@ -143,7 +143,8 @@ The script supports these modes and flags:
 
 ### Environment variables
 
-All defaults come from `src/flaggems_vllm/backends.yaml` and can be overridden:
+Backend setup defaults come from `src/flaggems_vllm/backends.yaml` and can be
+overridden. Runtime cache settings are also listed below.
 
 | Variable | Meaning |
 | --- | --- |
@@ -151,6 +152,8 @@ All defaults come from `src/flaggems_vllm/backends.yaml` and can be overridden:
 | `PYTHON_VERSION` | Python version for the virtual environment. |
 | `VENV_DIR` | Virtual environment directory (default `.venv`). |
 | `PIP_INDEX_URL` | Primary package index (default: PyPI; use a regional mirror if needed). |
+| `FLAGGEMS_VLLM_CACHE_DIR` | Preferred root for generated FGV code and tuning caches. |
+| `FLAGGEMS_CACHE_DIR` | Legacy cache root, used when `FLAGGEMS_VLLM_CACHE_DIR` is unset or empty. |
 | `FLAG_GEMS_VERSION` | Override the registry's `flag-gems` pin (default 5.4.0). |
 | `FLAG_GEMS_INDEX` | Index that publishes `flag-gems` (default: FlagOS hosted index). |
 | `FLAG_GEMS_FALLBACK_INDEX` | Searched when `FLAG_GEMS_INDEX` lacks the pinned release (default: FlagOS daily index). |
@@ -166,6 +169,12 @@ All defaults come from `src/flaggems_vllm/backends.yaml` and can be overridden:
 | `STRICT_PIP_CHECK` | `1` = fail when dependency resolution reports conflicts. |
 | `UV_REFRESH` | `1` = force uv cache revalidation. |
 | `CUDA_HOME` | CUDA toolkit path for NVIDIA profiles. |
+
+Cache precedence is `FLAGGEMS_VLLM_CACHE_DIR` → `FLAGGEMS_CACHE_DIR` → `~/.flagdnn`.
+Unset and empty values fall through to the next choice. The root is resolved on
+first access and cached in the process, so set these variables before importing
+or running operators that may touch the cache. Restart the process after changing
+the settings.
 
 Examples:
 
