@@ -109,10 +109,13 @@ from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_matmul import (
 from flaggems_vllm.runtime.backend._mthreads.ops.watermark import (
     draft_watermarking_mask,
 )
+
 try:
     import triton.experimental.tle as tle_api
     from triton.experimental.tle.language.gpu import (
         BlockEncoding as _tle_block_encoding,
+    )
+    from triton.experimental.tle.language.gpu import (
         SlicedEncoding as _tle_sliced_encoding,
     )
 
@@ -123,6 +126,7 @@ try:
             "load",
             "gpu.alloc",
             "gpu.alloc_barrier",
+            "gpu.alloc_barriers",
             "gpu.barrier_arrive",
             "gpu.barrier_wait",
             "gpu.local_ptr",
