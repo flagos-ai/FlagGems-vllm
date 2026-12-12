@@ -147,7 +147,7 @@ def _per_token_quant_int8_metax_flat_kernel(
 ):
     # One CTA owns one wide row. Keeping the row one-dimensional avoids the
     # extra layout and register pressure of the general row-tiled kernel.
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.max_contiguous(tl.arange(0, BLOCK_N), VEC_SIZE)
     mask = (row < M) & (cols < N)
     in_base = row * stride_xm
@@ -155,7 +155,11 @@ def _per_token_quant_int8_metax_flat_kernel(
     if ALIGNED:
         in_base = tl.multiple_of(in_base, 16)
         out_base = tl.multiple_of(out_base, 16)
-    x = tl.load(x_ptr + in_base + cols * stride_xn, mask=mask, other=0.0)
+    if stride_xn == 1:
+        col_offsets = cols
+    else:
+        col_offsets = cols.to(tl.int64) * stride_xn
+    x = tl.load(x_ptr + in_base + col_offsets, mask=mask, other=0.0)
     xf = x.to(tl.float32)
     absmax = tl.maximum(tl.max(tl.abs(xf), axis=0).to(tl.float32), 1e-10)
     scale = absmax / 127.0

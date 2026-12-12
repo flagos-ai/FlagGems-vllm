@@ -157,12 +157,16 @@ def _per_token_quant_int8_kernel(
             row_block = tl.program_id(0) * ROW_TILES + row_tile
         else:
             row_block = tl.program_id(0) + row_tile * tl.num_programs(0)
-        rows = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
+        rows = row_block.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
         # Balance input load coalescing against packed INT8 stores.
         cols = tl.max_contiguous(tl.arange(0, BLOCK_N), VEC_SIZE)
         mask = (rows[:, None] < M) & (cols[None, :] < N)
+        if stride_xn == 1:
+            col_offsets = cols[None, :]
+        else:
+            col_offsets = cols[None, :].to(tl.int64) * stride_xn
         x = tl.load(
-            x_ptr + rows[:, None] * stride_xm + cols[None, :] * stride_xn,
+            x_ptr + rows[:, None] * stride_xm + col_offsets,
             mask=mask,
             other=0.0,
         )
@@ -196,8 +200,12 @@ def _per_token_quant_int8_kernel(
                 tl.arange(0, BLOCK_N // QUANT_PARTS), VEC_SIZE
             )
             mask = (rows[:, None] < M) & (cols[None, :] < N)
+            if stride_xn == 1:
+                col_offsets = cols[None, :]
+            else:
+                col_offsets = cols[None, :].to(tl.int64) * stride_xn
             x = tl.load(
-                x_ptr + rows[:, None] * stride_xm + cols[None, :] * stride_xn,
+                x_ptr + rows[:, None] * stride_xm + col_offsets,
                 mask=mask,
                 other=0.0,
             )
