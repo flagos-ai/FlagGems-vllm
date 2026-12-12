@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import hashlib
+import math
 import os
 import subprocess
 import tempfile
@@ -28,33 +29,7 @@ from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
     MIN_PROBABILITY_SCALE,
     PAGE_BLOCK_SIZE,
     has_ppu_sparse_fast_path_hw,
-    native_rcpf,
     sum_and_max,
-)
-from flaggems_vllm.runtime.backend._thead.ops.flash_attention.decode import (
-    splitkv_merge_kernel,
-)
-
-P15_NORMALIZED_PACKED_ASM = tl.constexpr(
-    """{
-.reg .s32 quantized<4>;
-.reg .f32 rounded<4>;
-.reg .b32 pair0, pair1;
-ppu.fma.rn.f32 rounded0, $2, 0f43800000, 0f3F000000;
-ppu.cvt.rmi.s32.f32 quantized0, rounded0;
-ppu.fma.rn.f32 rounded1, $3, 0f43800000, 0f3F000000;
-ppu.cvt.rmi.s32.f32 quantized1, rounded1;
-ppu.fma.rn.f32 rounded2, $4, 0f43800000, 0f3F000000;
-ppu.cvt.rmi.s32.f32 quantized2, rounded2;
-ppu.fma.rn.f32 rounded3, $5, 0f43800000, 0f3F000000;
-ppu.cvt.rmi.s32.f32 quantized3, rounded3;
-ppu.prmt.b32 pair0, quantized0, quantized1, 0x5410;
-ppu.prmt.b32 pair1, quantized2, quantized3, 0x5410;
-ppu.prmt.b32 $1, pair0, pair1, 0x6420;
-ppu.add.u32 pair0, pair0, 0x00800080;
-ppu.add.u32 pair1, pair1, 0x00800080;
-ppu.prmt.b32 $0, pair0, pair1, 0x7531;
-}"""
 )
 
 
@@ -80,6 +55,86 @@ def _store_partition(
 
 
 @triton.jit
+def _merge_sparse_partitions(
+    Part,
+    Stats,
+    Out,
+    LSE,
+    Q,
+    KV,
+    QS,
+    KS,
+    Ids,
+    tokens,
+    ROWS: tl.constexpr,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    LARGE_CACHE: tl.constexpr,
+    SCALE: tl.constexpr,
+    S: tl.constexpr,
+    REPAIR_FIXED: tl.constexpr = False,
+):
+    row, head = tl.program_id(0), tl.program_id(1)
+    splits = tl.arange(0, triton.next_power_of_2(S))
+    dims = tl.arange(0, 512)
+    ls = tl.load(
+        Stats + splits * 2 * H * ROWS + head * ROWS + row,
+        splits < S,
+        -float("inf"),
+    )
+    sums = tl.load(
+        Stats + (splits * 2 + 1) * H * ROWS + head * ROWS + row,
+        splits < S,
+        0.0,
+    )
+    maximum = tl.max(ls, 0)
+    maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
+    weight = tl.exp2(ls - maximum)
+    denom = tl.sum(weight * sums, 0)
+    if (not REPAIR_FIXED) or (denom == denom):
+        values = tl.load(
+            Part
+            + ((splits * ROWS + row).to(tl.int64) * H + head)[:, None] * 512
+            + dims[None, :],
+            splits[:, None] < S,
+            0.0,
+        )
+        result = tl.sum(values * weight[:, None], 0) / tl.where(denom > 0, denom, 1.0)
+        tl.store(Out + (row.to(tl.int64) * H + head) * 512 + dims, result)
+        tl.store(
+            LSE + row * H + head,
+            tl.where(denom > 0, maximum * LN_2 + tl.log(denom), float("inf")),
+        )
+    else:
+        # Rare 1-head exact FP32 recomputation when _fixed_decode flags an unsafe head.
+        qrow = row.to(tl.int64) * H + head
+        q = tl.load(Q + qrow * 512 + dims).to(tl.float32) * tl.load(QS + qrow)
+        m_val = -float("inf")
+        d_val = 0.0
+        acc = tl.zeros((512,), dtype=tl.float32)
+        for i in range(0, K):
+            idx = tl.load(Ids + row.to(tl.int64) * K + i)
+            if idx >= 0 and idx < tokens:
+                idx64 = idx.to(tl.int64) if LARGE_CACHE else idx
+                ks = tl.load(KS + idx64)
+                kv = tl.load(KV + idx64 * 512 + dims).to(tl.float32) * ks
+                score = tl.sum(q * kv, 0) * (SCALE * LOG2_E)
+                nmax = tl.maximum(m_val, score)
+                safe_max = tl.where(nmax == -float("inf"), 0.0, nmax)
+                corr = tl.exp2(m_val - safe_max)
+                p = tl.exp2(score - safe_max)
+                d_val = d_val * corr + p
+                acc = acc * corr + p * kv
+                m_val = nmax
+        inv = 1.0 / tl.where(d_val > 0, d_val, 1.0)
+        tl.store(Out + qrow * 512 + dims, acc * inv)
+        tl.store(
+            LSE + row * H + head,
+            tl.where(d_val > 0, m_val * LN_2 + tl.log(d_val), float("inf")),
+        )
+
+
+@triton.jit
 def _sparse_decode(
     Q,
     QR,
@@ -92,10 +147,11 @@ def _sparse_decode(
     Sink,
     Out,
     LSE,
+    tokens,
     H: tl.constexpr,
     SQ: tl.constexpr,
     K: tl.constexpr,
-    TOKENS: tl.constexpr,
+    LARGE_CACHE: tl.constexpr,
     R: tl.constexpr,
     SCALE: tl.constexpr,
     HAS_LENGTH: tl.constexpr,
@@ -134,9 +190,9 @@ def _sparse_decode(
     for start in range(first, end, BN):
         col = start + tl.arange(0, BN)
         ids = tl.load(Indices + row.to(tl.int64) * K + col, col < length, -1)
-        valid = (ids >= 0) & (ids < TOKENS)
+        valid = (ids >= 0) & (ids < tokens)
         ids = tl.where(valid, ids, 0)
-        if TOKENS > (1 << 31) // 512:
+        if LARGE_CACHE:
             ids = ids.to(tl.int64)
         kv = tl.load(
             KV + ids[:, None] * 512 + dims[None, :],
@@ -160,16 +216,11 @@ def _sparse_decode(
         psum, pmax = tl.reduce((p, weights), 0, sum_and_max)
         denom = denom * correction + psum
         unit = tl.maximum(pmax * (1.0 / 127.0), MIN_PROBABILITY_SCALE)
-        norm = weights * native_rcpf(unit)[None, :]
-        # Encode round(256 * norm) as 256 * hi + signed lo (#1241).
-        hi, lo = tl.inline_asm_elementwise(
-            P15_NORMALIZED_PACKED_ASM,
-            "=r,=r,f,f,f,f",
-            [norm],
-            dtype=(tl.int8, tl.int8),
-            is_pure=True,
-            pack=4,
-        )
+        norm = weights * (1.0 / unit)[None, :]
+        # Encode round(256 * norm) as 256 * hi + signed lo (#1241) in pure Triton.
+        encoded = tl.floor(norm * 256.0 + 0.5).to(tl.int32)
+        lo = encoded.to(tl.int8)
+        hi = ((encoded + 128) >> 8).to(tl.int8)
         hi_sum = tl.dot(tl.trans(hi), kv)
         pv = tl.dot(tl.trans(lo), kv, hi_sum * 256).to(tl.float32)
         if REFINE:
@@ -209,9 +260,11 @@ def _fixed_decode(
     Ids,
     Out,
     Lse,
+    Error,
+    tokens,
     H: tl.constexpr,
     K: tl.constexpr,
-    TOKENS: tl.constexpr,
+    LARGE_CACHE: tl.constexpr,
     SCALE: tl.constexpr,
     BH: tl.constexpr,
     BN: tl.constexpr,
@@ -230,20 +283,19 @@ def _fixed_decode(
     first, end = tiles * split // SPLITS, tiles * (split + 1) // SPLITS
     ids_base = Ids + row.to(tl.int64) * K
     initial = tl.load(ids_base + first * BN + cols, first * BN + cols < K, -1)
-    mask = (initial >= 0) & (initial < TOKENS)
+    mask = (initial >= 0) & (initial < tokens)
     initial_scale = tl.load(KS + tl.where(mask, initial, 0), mask, 0.0)
     anchor = tl.maximum(tl.max(initial_scale, 0), MIN_PROBABILITY_SCALE)
     factor = 32.0 / anchor
     high_sum = tl.full((BH, 512), 0, tl.int32)
     low_sum = tl.full((BH, 512), 0, tl.int32)
     denominator = tl.full((BN, BH), 0.0, tl.float32)
-    unsafe = tl.full((BN, BH), False, tl.int1)
     for tile in range(first, end):
         col = tile * BN + cols
         ids = tl.load(ids_base + col, col < K, -1)
-        valid = (ids >= 0) & (ids < TOKENS)
+        valid = (ids >= 0) & (ids < tokens)
         idx = tl.where(valid, ids, 0)
-        if TOKENS > (1 << 31) // 512:
+        if LARGE_CACHE:
             idx = idx.to(tl.int64)
         values = tl.load(
             KV + idx[:, None] * 512 + dims[None, :],
@@ -255,74 +307,43 @@ def _fixed_decode(
         ks = tl.load(KS + idx, valid, 0.0)
         logit = tl.trans(dot) * qs[None, :] * ks[:, None] * (SCALE * LOG2_E)
         prob = tl.where(valid[:, None], tl.exp2(logit), 0.0)
-        denominator += prob
         normalized = prob * (ks * factor)[:, None]
-        unsafe |= valid[:, None] & ~(
+        unsafe = valid[:, None] & ~(
             (normalized <= 127.0)
             & (normalized >= 1.0)
             & (prob < 1.0e16)
             & (prob > 1.0e-16)
         )
-        hi, lo = tl.inline_asm_elementwise(
-            P15_NORMALIZED_PACKED_ASM,
-            "=r,=r,f,f,f,f",
-            [normalized],
-            dtype=(tl.int8, tl.int8),
-            is_pure=True,
-            pack=4,
-        )
+        # Fold unsafe flags into NaN to avoid a second 2D inter-warp reduction.
+        denominator += tl.where(unsafe, float("nan"), prob)
+        encoded = tl.floor(normalized * 256.0 + 0.5).to(tl.int32)
+        lo = encoded.to(tl.int8)
+        hi = ((encoded + 128) >> 8).to(tl.int8)
         high_sum = tl.dot(tl.trans(hi), values, high_sum)
         low_sum = tl.dot(tl.trans(lo), values, low_sum)
     total = tl.sum(denominator, 0)
     # Half an encoding step times the largest INT8 magnitude bounds each output component.
     bound = (anchor / 32.0) * (0.25 * BN) * (end - first)
-    bad_bound = tl.sum(((total > 0) & (bound > 0.0005 * total)).to(tl.int32), 0) > 0
-    if bad_bound or tl.sum(tl.sum(unsafe.to(tl.int32), 0), 0) > 0:
-        _sparse_decode(
-            Q,
-            None,
-            KV,
-            None,
-            QS,
-            KS,
-            Ids,
-            None,
-            None,
+    bad_head = ~((total >= 0.0) & ((total == 0.0) | (bound <= 0.0005 * total)))
+    acc = high_sum.to(tl.float32) * 256.0 + low_sum.to(tl.float32)
+    if SPLITS > 1:
+        _store_partition(
             Out,
             Lse,
-            H,
-            1,
-            K,
-            TOKENS,
-            0,
-            SCALE,
-            False,
-            False,
-            BH,
-            BN,
+            row,
+            heads,
+            dims,
+            acc * (anchor / (32.0 * 256.0)),
+            tl.where(total > 0, 0.0, -float("inf")),
+            tl.where(bad_head, float("nan"), total),
             ROWS,
-            SPLITS,
-            REFINE=True,
+            H,
         )
     else:
-        acc = high_sum.to(tl.float32) * 256.0 + low_sum.to(tl.float32)
-        if SPLITS > 1:
-            _store_partition(
-                Out,
-                Lse,
-                row,
-                heads,
-                dims,
-                acc * (anchor / (32.0 * 256.0)),
-                tl.where(total > 0, 0.0, -float("inf")),
-                total,
-                ROWS,
-                H,
-            )
-        else:
-            inv = (anchor / (32.0 * 256.0)) / tl.where(total > 0, total, 1.0)
-            tl.store(Out + qrow[:, None] * 512 + dims[None, :], acc * inv[:, None])
-            tl.store(Lse + qrow, tl.where(total > 0, tl.log(total), float("inf")))
+        inv = (anchor / (32.0 * 256.0)) / tl.where(total > 0, total, 1.0)
+        tl.store(Out + qrow[:, None] * 512 + dims[None, :], acc * inv[:, None])
+        tl.store(Lse + qrow, tl.where(total > 0, tl.log(total), float("inf")))
+        tl.store(Error + qrow, tl.where(bad_head, float("inf"), 0.0))
 
 
 @lru_cache(maxsize=1)
@@ -402,11 +423,10 @@ def _native_sparse_kernel(
     LSE,
     Error,
     Anchor,
+    tokens,
     K: tl.constexpr,
-    T: tl.constexpr,
     R: tl.constexpr,
     SCALE: tl.constexpr,
-    REPAIR: tl.constexpr = False,
 ):
     # Two KV/RoPE buffers, packed probabilities, scales and warp reduction storage.
     shared_bytes: tl.constexpr = (
@@ -443,33 +463,79 @@ def _native_sparse_kernel(
         tl.program_id(1),
         tl.program_id(0),
         tl.full((), K, tl.int32),
-        tl.full((), T, tl.int32),
+        tokens.to(tl.int32),
         tl.full((), SCALE * LOG2_E, tl.float32),
     )
-    if REPAIR:
-        # One CTA owns the entire row, including all of its error bounds.
-        tl.debug_barrier()
-        _repair_probability_error(
-            Q, QR, KV, KR, QS, KS, Ids, Out, LSE, Error, K, T, R, SCALE, WHOLE_ROW=True
-        )
 
 
 @triton.jit
 def _selected_scale_max(
-    KS, Ids, Anchor, K: tl.constexpr, T: tl.constexpr, BLOCK: tl.constexpr
+    Q,
+    QS,
+    KV,
+    KS,
+    Ids,
+    Anchor,
+    tokens,
+    K: tl.constexpr,
+    SCALE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LARGE_CACHE: tl.constexpr,
 ):
     row = tl.program_id(0)
+    row_base = Ids + row.to(tl.int64) * K
     n = tl.arange(0, BLOCK)
-    ids = tl.load(Ids + row * K + n, n < K, -1)
-    valid = (ids >= 0) & (ids < T)
-    ks = tl.load(KS + tl.where(valid, ids, 0), valid, 0.0)
+    ids = tl.load(row_base + n, n < K, -1)
+    valid = (ids >= 0) & (ids < tokens)
+    idx = tl.where(valid, ids, 0)
+    ks = tl.load(KS + idx, valid, 0.0)
     peak = tl.maximum(tl.max(ks, 0), MIN_PROBABILITY_SCALE)
+    count = tl.maximum(tl.sum(valid.to(tl.int32), 0), 1)
+    mean = tl.maximum(tl.sum(ks, 0) / count, MIN_PROBABILITY_SCALE)
     if K == 640:
-        # Rare large scales and typical scales both constrain the U8 step.
-        count = tl.maximum(tl.sum(valid.to(tl.int32), 0), 1)
-        mean = tl.sum(ks, 0) / count
-        peak = 224.0 * tl.maximum(peak / 152.0, mean / 124.0)
-    tl.store(Anchor + row, peak)
+        # Cap rare single-token scale outliers so rounding stays bounded while
+        # the exact per-head error guard still catches any true clipping outlier.
+        eff_peak = tl.minimum(peak, mean * 1.9)
+        anchor = 224.0 * tl.maximum(eff_peak / 168.0, mean / 140.0)
+    else:
+        eff_peak = tl.minimum(peak, mean * 1.6)
+        anchor = 224.0 * tl.maximum(eff_peak / 200.0, mean / 140.0)
+
+    # Estimate the common DC logit offset (8 keys x 256 ch and 64 query heads x 64 ch)
+    # and fold exp2(log2_shift) into the U8 encoding anchor without touching the hot loop.
+    s = tl.arange(0, 8)
+    step: tl.constexpr = K // 8
+    s_ids = tl.load(row_base + s * step)
+    s_valid = (s_ids >= 0) & (s_ids < tokens)
+    s_idx = tl.where(s_valid, s_ids, 0)
+    s_ks = tl.load(KS + s_idx, s_valid, 0.0)
+    if LARGE_CACHE:
+        s_idx = s_idx.to(tl.int64)
+    c = tl.arange(0, 256)
+    base_c = (s % 2) * 256
+    kv_samp = tl.load(
+        KV + s_idx[:, None] * 512 + base_c[:, None] + c[None, :],
+        s_valid[:, None],
+        0,
+    ).to(tl.float32)
+    k_tok = (tl.sum(kv_samp, 1) * (1.0 / 256.0)) * s_ks
+    s_cnt = tl.maximum(tl.sum(s_valid.to(tl.int32), 0), 1)
+    k_mean = tl.sum(k_tok, 0) / s_cnt
+
+    qh = tl.arange(0, 64)
+    qc = tl.arange(0, 64)
+    q_row = row.to(tl.int64) * 64 + qh
+    q_base_c = (qh % 8) * 64
+    q_samp = tl.load(Q + q_row[:, None] * 512 + q_base_c[:, None] + qc[None, :]).to(
+        tl.float32
+    )
+    q_sc = tl.load(QS + q_row)
+    q_sum = tl.sum(tl.sum(q_samp, 1) * q_sc, 0) * 0.125
+    log2_shift = q_sum * k_mean * (SCALE * LOG2_E)
+    center = tl.where(
+        (log2_shift > -20.0) & (log2_shift < 20.0), tl.exp2(log2_shift), 1.0
+    )
+    tl.store(Anchor + row, anchor * center)
 
 
 @triton.jit
@@ -508,8 +574,9 @@ def _repair_probability_error(
     Out,
     LSE,
     Error,
+    tokens,
     K: tl.constexpr,
-    T: tl.constexpr,
+    LARGE_CACHE: tl.constexpr,
     R: tl.constexpr,
     SCALE: tl.constexpr,
     WHOLE_ROW: tl.constexpr = False,
@@ -541,10 +608,11 @@ def _repair_probability_error(
                     None,
                     Out,
                     LSE,
+                    tokens,
                     64,
                     1,
                     K,
-                    T,
+                    LARGE_CACHE,
                     R,
                     SCALE,
                     False,
@@ -557,21 +625,32 @@ def _repair_probability_error(
                 )
 
 
-def _launch_native(q, qr, kv, kr, qs, ks, ids, scale, out):
+def _launch_native(q, qr, kv, kr, qs, ks, ids, scale, out, tokens):
     batch = q.shape[0]
-    topk, rope, tokens = ids.shape[-1], qr.shape[-1], kv.shape[0] * 64
+    topk, rope = ids.shape[-1], qr.shape[-1]
+    large_cache = tokens > (1 << 31) // 512
     splits = 1
     if batch <= 16 and topk == 8320:
         splits = 2 if 9 <= batch <= 10 else 5
     lse = torch.empty((batch, 64, 1), device=q.device, dtype=torch.float32)
     error = torch.empty_like(lse)
-    short_local = batch <= 16 and topk == 640
-    local_scale = short_local or (splits > 1 and rope != 0)
+    short_local = splits == 1 and batch <= 16 and topk == 640
     anchor = lse
-    if not local_scale:
+    if not short_local:
         anchor = torch.empty((batch,), device=q.device, dtype=torch.float32)
         _selected_scale_max[(batch,)](
-            ks, ids, anchor, topk, tokens, triton.next_power_of_2(topk), num_warps=4
+            q,
+            qs,
+            kv,
+            ks,
+            ids,
+            anchor,
+            tokens,
+            topk,
+            scale,
+            triton.next_power_of_2(topk),
+            large_cache,
+            num_warps=4,
         )
     if splits == 1:
         partial, den, partial_error = out, lse, error
@@ -593,11 +672,10 @@ def _launch_native(q, qr, kv, kr, qs, ks, ids, scale, out):
         den,
         partial_error,
         anchor,
-        topk,
         tokens,
+        topk,
         rope,
         scale,
-        REPAIR=splits == 1,
         num_warps=16,
         num_stages=1,
         extern_libs=_native_library(
@@ -608,24 +686,27 @@ def _launch_native(q, qr, kv, kr, qs, ks, ids, scale, out):
         _merge_native_partitions[(64, batch)](
             partial, den, partial_error, out, lse, error, batch, splits, num_warps=4
         )
-        _repair_probability_error[(4, batch)](
-            q,
-            qr,
-            kv,
-            kr,
-            qs,
-            ks,
-            ids,
-            out,
-            lse,
-            error,
-            topk,
-            tokens,
-            rope,
-            scale,
-            num_warps=8,
-            num_stages=1,
-        )
+    whole_row = batch >= 64
+    _repair_probability_error[(1 if whole_row else 4, batch)](
+        q,
+        qr,
+        kv,
+        kr,
+        qs,
+        ks,
+        ids,
+        out,
+        lse,
+        error,
+        tokens,
+        topk,
+        large_cache,
+        rope,
+        scale,
+        WHOLE_ROW=whole_row,
+        num_warps=8,
+        num_stages=1,
+    )
     return out, lse
 
 
@@ -640,13 +721,16 @@ def flash_mla_sparse_fwd_w8a8(
     softmax_scale: Optional[float] = None,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    *,
+    cache_tokens: Optional[int] = None,
 ):
     """Sparse INT8 decode with scaled NoPE/RoPE and absolute page64 token IDs.
 
     Invalid IDs are ignored. The optional per-request length bounds each query's
-    index list. Both content and RoPE are stored divided by their positive
-    finite FP32 scale. Sink logits affect output only. Empty rows return zero
-    and +inf. Output uses the RoPE dtype and LSE is FP32 [batch, heads, queries].
+    index list, and cache_tokens optionally excludes padding in the last page.
+    Both content and RoPE are stored divided by their positive finite FP32 scale.
+    Sink logits affect output only. Empty rows return zero and +inf. Output uses
+    the RoPE dtype and LSE is contiguous FP32 [batch, heads, queries].
     """
     if q_nope.ndim != 4 or k_cache_lora.ndim not in (3, 4) or q_rope.ndim != 4:
         raise ValueError("Expected rank-4 queries and a paged single-head cache")
@@ -709,10 +793,40 @@ def flash_mla_sparse_fwd_w8a8(
         if t is not None
     ):
         raise ValueError("Expected contiguous tensors on one PPU")
-    out = torch.empty_like(q_nope, dtype=q_rope.dtype)
+    if softmax_scale is not None and (
+        isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float))
+    ):
+        raise TypeError("softmax_scale must be a Python number")
     scale = (512 + rope) ** -0.5 if softmax_scale is None else float(softmax_scale)
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError("softmax_scale must be finite and positive")
+    max_tokens = pages * PAGE_BLOCK_SIZE
+    if cache_tokens is None:
+        tokens = max_tokens
+    else:
+        if (
+            isinstance(cache_tokens, bool)
+            or not isinstance(cache_tokens, int)
+            or cache_tokens < 0
+            or cache_tokens > max_tokens
+        ):
+            raise ValueError(
+                f"cache_tokens must be an integer in [0, {max_tokens}], got {cache_tokens!r}"
+            )
+        tokens = cache_tokens
+    out = torch.empty_like(q_nope, dtype=q_rope.dtype)
     topk = indices.shape[-1]
     rows = batch * queries
+    if not batch or not tokens or not topk:
+        out.zero_()
+        lse = torch.full(
+            (batch, heads, queries),
+            float("inf"),
+            device=q_nope.device,
+            dtype=torch.float32,
+        )
+        return out, lse
+    large_cache = tokens > (1 << 31) // 512
     bh = 64 if heads >= 128 else min(32, max(16, triton.next_power_of_2(heads)))
     # The no-RoPE 32x256 lowering can exceed the shared-memory limit.
     bn = 256 if bh == 32 and rope and topk > 128 else 128
@@ -729,11 +843,11 @@ def flash_mla_sparse_fwd_w8a8(
     )
     if (
         full_heads
-        and 0 < pages * PAGE_BLOCK_SIZE < 2**31
+        and 0 < tokens < 2**31
         and q_rope.dtype == torch.bfloat16
         and (
             (0 < batch <= 16 and topk == 8320)
-            or (9 <= batch <= 16 and topk == 640)
+            or (7 <= batch <= 16 and topk == 640 and (rope == 0 or batch >= 9))
             or (
                 64 <= batch <= 16384
                 and (topk in (2048, 8320) or (rope == 0 and topk == 640))
@@ -757,6 +871,7 @@ def flash_mla_sparse_fwd_w8a8(
                 indices,
                 scale,
                 out,
+                tokens,
             )
     if full_heads and rope and topk == 128 and 12 <= batch <= 16:
         bh = 64
@@ -770,13 +885,10 @@ def flash_mla_sparse_fwd_w8a8(
             splits = 2 if batch == 9 else 5
         elif fixed and batch <= 8:
             splits = min(triton.cdiv(topk, bn), 5)
+    lse = torch.empty(
+        (batch, heads, queries), device=q_nope.device, dtype=torch.float32
+    )
     if splits > 1:
-        lse = torch.empty_strided(
-            (batch, heads, 1),
-            (1, batch, batch * heads),
-            device=q_nope.device,
-            dtype=torch.float32,
-        )
         partial = torch.empty(
             (splits, rows, heads, 512), device=q_nope.device, dtype=torch.float32
         )
@@ -784,15 +896,17 @@ def flash_mla_sparse_fwd_w8a8(
             (splits, 2, heads, rows), device=q_nope.device, dtype=torch.float32
         )
     else:
-        lse = torch.empty(
-            (batch, heads, queries), device=q_nope.device, dtype=torch.float32
-        )
         partial, stats = out, lse
-    if not batch:
-        return out, lse
     grid = (triton.cdiv(heads, bh), rows, splits)
     with torch.cuda.device(q_nope.device):
         if fixed:
+            error = (
+                lse
+                if splits > 1
+                else torch.empty(
+                    (batch, heads, 1), device=q_nope.device, dtype=torch.float32
+                )
+            )
             # Both INT32 PV sums are bounded for at most 32768 signed INT8 products.
             _fixed_decode[grid](
                 q_nope,
@@ -802,9 +916,11 @@ def flash_mla_sparse_fwd_w8a8(
                 indices,
                 partial,
                 stats,
+                error,
+                tokens,
                 heads,
                 topk,
-                pages * 64,
+                large_cache,
                 scale,
                 bh,
                 bn,
@@ -813,6 +929,49 @@ def flash_mla_sparse_fwd_w8a8(
                 num_warps=warps,
                 num_stages=1,
             )
+            if splits > 1:
+                _merge_sparse_partitions[(rows, heads)](
+                    partial,
+                    stats,
+                    out,
+                    lse,
+                    q_nope,
+                    k_cache_lora,
+                    q_scale,
+                    k_scale,
+                    indices,
+                    tokens,
+                    rows,
+                    heads,
+                    topk,
+                    large_cache,
+                    scale,
+                    splits,
+                    REPAIR_FIXED=True,
+                    num_warps=4,
+                )
+            else:
+                whole_row = batch >= 64
+                _repair_probability_error[(1 if whole_row else 4, batch)](
+                    q_nope,
+                    q_rope,
+                    k_cache_lora,
+                    k_cache_rope,
+                    q_scale,
+                    k_scale,
+                    indices,
+                    out,
+                    lse,
+                    error,
+                    tokens,
+                    topk,
+                    large_cache,
+                    0,
+                    scale,
+                    WHOLE_ROW=whole_row,
+                    num_warps=8,
+                    num_stages=1,
+                )
         else:
             _sparse_decode[grid](
                 q_nope,
@@ -826,10 +985,11 @@ def flash_mla_sparse_fwd_w8a8(
                 attn_sink,
                 partial,
                 stats,
+                tokens,
                 heads,
                 queries,
                 topk,
-                pages * 64,
+                large_cache,
                 rope,
                 scale,
                 topk_length is not None,
@@ -841,26 +1001,26 @@ def flash_mla_sparse_fwd_w8a8(
                 num_warps=warps,
                 num_stages=1,
             )
-        if splits > 1:
-            splitkv_merge_kernel[(rows, heads, 1)](
-                partial,
-                stats,
-                out,
-                lse,
-                None,
-                None,
-                rows,
-                rows,
-                heads,
-                512,
-                heads * 512,
-                512,
-                splits,
-                triton.next_power_of_2(splits),
-                512,
-                0,
-                num_warps=4,
-            )
+            if splits > 1:
+                _merge_sparse_partitions[(rows, heads)](
+                    partial,
+                    stats,
+                    out,
+                    lse,
+                    q_nope,
+                    k_cache_lora,
+                    q_scale,
+                    k_scale,
+                    indices,
+                    tokens,
+                    rows,
+                    heads,
+                    topk,
+                    large_cache,
+                    scale,
+                    splits,
+                    num_warps=4,
+                )
     return out, lse
 
 
@@ -871,12 +1031,11 @@ NATIVE_SPARSE_SOURCE = rb"""// Copyright 2026 FlagOS Contributors
 // asynchronous copies alternate between two KV tiles in shared memory.
 constexpr int BH = 64, BN = 128, W = 16, CUBE = REFINE_LAST ? 512 : 256;
 constexpr int GROUP = (ROPE || PARTS > 1) ? 32 : 16;
-constexpr bool LOCAL = SHORT_LOCAL || (PARTS > 1 && ROPE);
+constexpr bool LOCAL = SHORT_LOCAL && PARTS == 1;
 constexpr float FACTOR = 224.0f;
 // Used for one 640-token selection. Even 640 * 255 * 128 * 16 fits in INT32.
 constexpr int residual_radix = 16;
-static_assert(!REFINE_LAST || (PARTS == 1 && ROPE == 0),
-              "last-tile refinement");
+static_assert(!REFINE_LAST || ROPE == 0, "last-tile refinement");
 using u32 = unsigned;
 using u16 = unsigned short;
 using u64 = unsigned long long;
@@ -888,7 +1047,8 @@ extern "C" u32 cta_count() asm("llvm.nvvm.read.ptx.sreg.nctaid.y");
 extern "C" void sync() asm("llvm.nvvm.barrier0");
 extern "C" float ex2(float) asm("llvm.nvvm.ex2.approx.ftz.f");
 extern "C" float lg2(float) asm("llvm.nvvm.lg2.approx.ftz.f");
-extern "C" u32 trans8(u32) asm("__flagtree_ppu_intrinsic__mat.trans.b8");
+extern "C" __attribute__((const)) u32 trans8(u32)
+    asm("__flagtree_ppu_intrinsic__mat.trans.b8");
 extern "C" void commit() asm("llvm.nvvm.cp.async.commit.group");
 extern "C" void wait0(int) asm("llvm.nvvm.cp.async.wait.group");
 extern "C" int shfl(int, int, int, int) asm("llvm.nvvm.shfl.sync.idx.i32");
@@ -997,12 +1157,12 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
   S<float> *sums = allscales + 2 * BN;
   S<u32> *low_packed = (S<u32> *)(sums + 2 * WN * BH);
   float anchor;
-  // Short selections and RoPE partitions scan their scales in the same CTA.
+  // Short single-split selections scan their scales and DC logit offset in-CTA.
   if constexpr (LOCAL) {
     float z = 1.e-30f, scale_sum = 0.f;
     int count = 0;
     float key_sum = 0.f, query_sum = 0.f;
-    if constexpr (REFINE_LAST) {
+    {
       // Sample 32 channels per query head and four channels per selected key.
       int h = tid / 8, col = (tid % 8) * 16 + h % 16;
       u32 word = ((G<u32> *)qp)[(row * BH + h) * 128 + col];
@@ -1013,37 +1173,29 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
       if ((unsigned)idx < (unsigned)tokens) {
         float x = ks[idx];
         z = z > x ? z : x;
-        if constexpr (REFINE_LAST) {
-          scale_sum += x;
-          key_sum += sum_bytes(((G<u32> *)vp)[(u64)idx * 128 + i % 128]) * x;
-          ++count;
-        }
+        scale_sum += x;
+        key_sum += sum_bytes(((G<u32> *)vp)[(u64)idx * 128 + i % 128]) * x;
+        ++count;
       }
     }
     UNROLL for (int a = 1; a < 32; a *= 2) {
       float x = __builtin_bit_cast(
           float, shfl(-1, __builtin_bit_cast(int, z), lane ^ a, 31));
       z = z > x ? z : x;
-    }
-    if constexpr (REFINE_LAST) {
-      UNROLL for (int a = 1; a < 32; a *= 2) {
-        scale_sum += __builtin_bit_cast(
-            float, shfl(-1, __builtin_bit_cast(int, scale_sum), lane ^ a, 31));
-        count += shfl(-1, count, lane ^ a, 31);
-        key_sum += __builtin_bit_cast(
-            float, shfl(-1, __builtin_bit_cast(int, key_sum), lane ^ a, 31));
-        query_sum += __builtin_bit_cast(
-            float, shfl(-1, __builtin_bit_cast(int, query_sum), lane ^ a, 31));
-      }
+      scale_sum += __builtin_bit_cast(
+          float, shfl(-1, __builtin_bit_cast(int, scale_sum), lane ^ a, 31));
+      count += shfl(-1, count, lane ^ a, 31);
+      key_sum += __builtin_bit_cast(
+          float, shfl(-1, __builtin_bit_cast(int, key_sum), lane ^ a, 31));
+      query_sum += __builtin_bit_cast(
+          float, shfl(-1, __builtin_bit_cast(int, query_sum), lane ^ a, 31));
     }
     if (lane == 0) {
       sums[warp] = z;
-      if constexpr (REFINE_LAST) {
-        sums[W + warp] = scale_sum;
-        sums[2 * W + warp] = (float)count;
-        sums[3 * W + warp] = key_sum;
-        sums[4 * W + warp] = query_sum;
-      }
+      sums[W + warp] = scale_sum;
+      sums[2 * W + warp] = (float)count;
+      sums[3 * W + warp] = key_sum;
+      sums[4 * W + warp] = query_sum;
     }
     sync();
     anchor = 1.e-30f;
@@ -1053,25 +1205,28 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
     UNROLL for (int j = 0; j < W; ++j) {
       float x = sums[j];
       anchor = anchor > x ? anchor : x;
-      if constexpr (REFINE_LAST) {
-        scale_sum += sums[W + j];
-        valid += sums[2 * W + j];
-        key_sum += sums[3 * W + j];
-        query_sum += sums[4 * W + j];
-      }
+      scale_sum += sums[W + j];
+      valid += sums[2 * W + j];
+      key_sum += sums[3 * W + j];
+      query_sum += sums[4 * W + j];
     }
+    float n = valid > 0 ? valid : 1.f;
+    float mean = scale_sum / n;
+    mean = mean > 1.e-30f ? mean : 1.e-30f;
+    float log2_center = (key_sum / (4.f * n)) *
+                        (query_sum / (W * 32.f * 4.f)) * 512.f * scale;
+    float center =
+        log2_center > -20.f && log2_center < 20.f ? ex2(log2_center) : 1.f;
     if constexpr (REFINE_LAST) {
-      float n = valid > 0 ? valid : 1.f;
-      float typical = scale_sum / (140.f * n);
-      float peak = anchor / 168.f;
-      // Estimate a common logit offset from the channel means. This sets the
-      // encoding scale only. The exact logits still determine P, LSE and the
-      // bound.
-      float log2_center = (key_sum / (4.f * n)) *
-                          (query_sum / (W * 32.f * 4.f)) * 512.f * scale;
-      float center =
-          log2_center >= -2.f && log2_center <= 2.f ? ex2(log2_center) : 1.f;
-      anchor = FACTOR * (peak > typical ? peak : typical) * center;
+      float eff_peak = anchor < mean * 1.9f ? anchor : mean * 1.9f;
+      float p_unit = eff_peak / 168.f;
+      float m_unit = mean / 140.f;
+      anchor = FACTOR * (p_unit > m_unit ? p_unit : m_unit) * center;
+    } else {
+      float eff_peak = anchor < mean * 1.6f ? anchor : mean * 1.6f;
+      float p_unit = eff_peak / 200.f;
+      float m_unit = mean / 140.f;
+      anchor = FACTOR * (p_unit > m_unit ? p_unit : m_unit) * center;
     }
   } else
     anchor = ((G<float> *)anchors)[row];
