@@ -24,6 +24,7 @@ import torch
 
 import flaggems_vllm
 from flaggems_vllm.ops.top_k_per_row_decode import top_k_per_row_decode as _generic_impl
+from tools.vllm_reference import load_vllm_custom_op
 
 from . import conftest as cfg
 
@@ -46,26 +47,10 @@ else:
     TOP_K_LIST = [64, 128, 256, 512, 1024]
 
 # --- vLLM's own kernel as reference (optional) ---
-try:
-    import vllm._custom_ops  # noqa: F401 — loads torch.ops._C
-
-    # Import alone does not prove the op exists; check the symbol (hasattr, not
-    # dir(): torch.ops._C resolves lazily).
-    if not hasattr(torch.ops._C, "top_k_per_row_decode"):
-        raise AttributeError("vLLM build exposes no top_k_per_row_decode")
-
-    def _vllm_top_k_per_row_decode(
-        logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-    ):
-        torch.ops._C.top_k_per_row_decode(
-            logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-        )
-
-    HAS_VLLM = True
-except (ImportError, AttributeError, RuntimeError):
-    # RuntimeError: vLLM raises it at import when two platform plugins are active.
-    HAS_VLLM = False
-    _vllm_top_k_per_row_decode = None
+_vllm_top_k_per_row_decode, _VLLM_UNAVAILABLE_REASON = load_vllm_custom_op(
+    "top_k_per_row_decode"
+)
+HAS_VLLM = _vllm_top_k_per_row_decode is not None
 
 
 def check_topk_values_match(logits, indices_test, indices_ref, top_k):
@@ -278,7 +263,7 @@ def test_logits_in_a_narrow_band():
 
 
 @pytest.mark.top_k_per_row_decode
-@pytest.mark.skipif(not HAS_VLLM, reason="vLLM is not installed")
+@pytest.mark.skipif(not HAS_VLLM, reason=_VLLM_UNAVAILABLE_REASON)
 @pytest.mark.parametrize(
     "vocab_size, top_k", [(129280, 1024), (32768, 512), (4096, 64)]
 )

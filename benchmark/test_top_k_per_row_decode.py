@@ -23,6 +23,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from tools.vllm_reference import load_vllm_custom_op
 
 from . import base
 
@@ -32,26 +33,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 # --- vLLM's own kernel as the baseline, non-TLE Triton path as fallback ---
-try:
-    import vllm._custom_ops  # noqa: F401 — loads torch.ops._C
-
-    # Import alone does not prove the op exists; check the symbol (hasattr, not
-    # dir(): torch.ops._C resolves lazily).
-    if not hasattr(torch.ops._C, "top_k_per_row_decode"):
-        raise AttributeError("vLLM build exposes no top_k_per_row_decode")
-
-    def _vllm_top_k_per_row_decode(
-        logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-    ):
-        torch.ops._C.top_k_per_row_decode(
-            logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-        )
-
-    HAS_VLLM = True
-except (ImportError, AttributeError, RuntimeError):
-    # RuntimeError: vLLM raises it at import when two platform plugins are active.
-    HAS_VLLM = False
-    _vllm_top_k_per_row_decode = None
+_vllm_top_k_per_row_decode, _VLLM_UNAVAILABLE_REASON = load_vllm_custom_op(
+    "top_k_per_row_decode"
+)
+HAS_VLLM = _vllm_top_k_per_row_decode is not None
 
 
 def _torch_topk_ref(
