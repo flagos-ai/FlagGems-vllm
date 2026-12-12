@@ -159,6 +159,30 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla.py",
         "tests/test_flash_mla_with_kvcache_w8a8.py",
     ],
+    "src/flaggems_vllm/ops/flash_mla_with_kvcache_common.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/ops/flash_mla_with_kvcache_model1.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/ops/flash_mla_with_kvcache_v32.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_fp8_common.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_fp8_model1.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_fp8_v32.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_musa_common.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_v32_fp8.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
     "src/flaggems_vllm/testing/megamoe_hygon_baseline.py": [
         "tests/test_megamoe.py",
     ],
@@ -400,6 +424,30 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/ops/flash_mla.py": [
         "benchmark/test_flash_mla.py",
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/ops/flash_mla_with_kvcache_common.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/ops/flash_mla_with_kvcache_model1.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/ops/flash_mla_with_kvcache_v32.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_fp8_common.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_fp8_model1.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_fp8_v32.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_musa_common.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_mthreads/ops/_flash_mla_v32_fp8.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/testing/megamoe_hygon_baseline.py": [
         "benchmark/test_megamoe.py",

@@ -31,9 +31,13 @@ from flaggems_vllm.runtime.backend._metax.ops._flash_mla_fp8_common import (
     get_metax_fp8_tle_layouts,
     has_metax_tle,
     is_metax_c550,
+)
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_fp8_model1 import (
     m1_prefix_kernel,
     model1_qt2sm_tle_kernel,
     model1_uni_tle_kernel,
+)
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_fp8_v32 import (
     v32_single_tle_kernel,
     v32_split_tle_kernel,
     v32_uni_tle_kernel,
