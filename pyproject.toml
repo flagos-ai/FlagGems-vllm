@@ -90,11 +90,13 @@ hygon = [
 mthreads = [
     # torchada (the MUSA torch adapter) is baked into the MTT-S5000 vLLM image,
     # pulled transitively by vllm_musa (optest mthreads-mtt-s5000 Dockerfile).
-    # ml_dtypes<0.7 is kept as a guard: tvm_ffi imports it from its Cython
-    # init without declaring it, and
-    # ml_dtypes 0.7 is built against the NumPy 2 C-API: 0.6 is the newest build
-    # that loads on the NumPy 1.26 every MUSA image runs.
-    "ml_dtypes<0.7",
+    # Keep the image's apache-tvm-ffi and its NumPy 1.26 ABI.
+    "ml_dtypes==0.5.4",
+    "mate==0.2.8.post2",
+    "mate-mubin==0.2.8.post2",
+    "flash-mla==0.2.8.post2+musa",
+    "flash-attn-3==0.2.8.post2+musa",
+    "tilelang-musa==0.1.12+musa.5",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -135,7 +137,11 @@ flash-mla-fp8 = { CPATH = "/usr/local/cuda/include/cccl" }
 [tool.uv.sources]
 flash-mla-fp8 = { git = "https://github.com/meituan-longcat/FlashMLA.git", rev = "a29b228de7f4152f10afc9d3ad1b95dd3aa52ec3", extra = "nvidia" }
 vllm-musa = { path = "tools/vllm_musa_wrapper" }
-tilelang-musa = { index = "mthreads" }
+flash-attn-3 = { index = "mthreads", extra = "mthreads" }
+flash-mla = { index = "mthreads", extra = "mthreads" }
+mate = { index = "mthreads", extra = "mthreads" }
+mate-mubin = { index = "mthreads", extra = "mthreads" }
+tilelang-musa = { index = "mthreads", extra = "mthreads" }
 
 [[tool.uv.index]]
 name = "mthreads"

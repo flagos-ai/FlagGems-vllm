@@ -26,6 +26,8 @@ DEFAULT_BLOCK_SHAPE = [128, 128]
 
 
 def is_cuda_available():
+    if flaggems_vllm.vendor_name == "mthreads":
+        return torch.musa.is_available()
     if flaggems_vllm.vendor_name != "nvidia" or not torch.cuda.is_available():
         return False
     major, minor = torch.cuda.get_device_capability()
@@ -36,7 +38,7 @@ def is_cuda_available():
 CUDA_AVAILABLE = is_cuda_available()
 pytestmark = [
     pytest.mark.fp8_einsum,
-    pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires NVIDIA Hopper GPU"),
+    pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires NVIDIA Hopper or MUSA GPU"),
 ]
 
 
@@ -109,6 +111,9 @@ def _make_fp8_einsum_inputs(b, h, r, d, block_shape, device, seed=0):
     x_fp8 = per_token_cast_to_fp8(x.view(-1, r), use_ue8m0=True, gran_k=block_k)
     x_data = x_fp8[0].view(b, h, r)
     x_scale = x_fp8[1].view(b, h, math.ceil(r / block_k))
+    if flaggems_vllm.vendor_name == "mthreads":
+        # MATE consumes packed [head, batch, K-block] scales after permuting.
+        x_scale = x_scale.permute(1, 0, 2).contiguous().permute(1, 0, 2)
 
     y_data = torch.empty_like(y, dtype=torch.float8_e4m3fn)
     y_scale = torch.empty(
@@ -176,9 +181,21 @@ def test_accuracy_fp8_einsum(config, block_shape):
         block_size=block_shape,
     )
 
-    ref = torch_fp8_block_einsum_reference(
-        x_data, x_scale, y_data, y_scale, block_shape
-    )
+    # MUSA's full-tensor reference can misaddress rows beyond INT32_MAX.
+    # Split only the independent batch dimension of the reference. The kernel
+    # above must still exercise the full address range in one launch.
+    if flaggems_vllm.vendor_name == "mthreads" and x_data.numel() > 2**31 - 1:
+        ref = torch.cat(
+            [
+                torch_fp8_block_einsum_reference(x, xs, y_data, y_scale, block_shape)
+                for x, xs in zip(x_data.split(2048), x_scale.split(2048))
+            ],
+            dim=0,
+        )
+    else:
+        ref = torch_fp8_block_einsum_reference(
+            x_data, x_scale, y_data, y_scale, block_shape
+        )
 
     torch.cuda.synchronize()
 
@@ -234,6 +251,115 @@ def test_fp8_einsum_splitk_repeated(dtype):
 
 
 @pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+@pytest.mark.parametrize(
+    "tokens,heads,k",
+    [
+        (1, 8, 4096),
+        (16, 8, 4096),
+        (16, 16, 7168),
+        (128, 8, 4096),
+        (128, 16, 7168),
+        (4096, 8, 4096),
+        (4096, 16, 7168),
+    ],
+)
+def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
+    """Inspect the actual launch and verify that a second call uses fresh buffers."""
+    import importlib
+
+    bmm = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm"
+    )
+    from flaggems_vllm.runtime.backend._mthreads.ops.dsv41_o_proj import (
+        _prefill_backend,
+    )
+
+    device = torch.musa.current_device()
+    if bmm._num_sms(device) != 60 or _prefill_backend(device) is None:
+        pytest.skip("requires S5000 with TLE")
+    launches = []
+    launch = bmm._launch_einsum
+
+    def track(record, kernel, grid, args, options):
+        launches.append((kernel, grid, options))
+        launch(record, kernel, grid, args, options)
+
+    monkeypatch.setattr(bmm, "_launch_einsum", track)
+    x, xs, y, ys = _make_fp8_einsum_inputs(tokens, heads, k, 1024, [128, 128], "musa")
+    first = fp8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    # Switch both scale and output addresses, including zero and signed scales.
+    other = torch.empty_strided(xs.shape, xs.stride(), device=xs.device, dtype=xs.dtype)
+    other.copy_(-xs)
+    other[::2] = 0
+    second = fp8_einsum("bhr,hdr->bhd", x, other, y, ys)
+    assert len(launches) == 2
+    kernel, grid, options = launches[0]
+    if tokens == 4096:
+        assert kernel is bmm._ws_gemm_fp8 and grid == (60,)
+        assert options["X_BATCH_MAJOR"] == 0 and options["STAGES"] == 2
+        assert options["STAGE_ROW_SCALES"] == 1
+        assert options["ROW_SCALE_PAD"] == (32 if k == 4096 else 64)
+    elif tokens == 128:
+        assert kernel is _prefill_backend(device)._prefill_kernel
+        assert options["INTERLEAVED"] and grid == (heads * 7,)
+        assert (options["WIDTH"], options["SLICES"]) == (32, 5)
+    else:
+        assert kernel is bmm._o_proj_bmm_kernel
+        assert (options["BLOCK_M"], options["BLOCK_N"]) == (16, 64)
+        assert options["num_stages"] == 1
+    expected = -first
+    expected[::2] = 0
+    torch.testing.assert_close(second, expected, rtol=0, atol=0)
+    if tokens > 1:
+        # Token-major scales use the regular strided path.
+        plain = fp8_einsum("bhr,hdr->bhd", x, other.contiguous(), y, ys)
+        assert len(launches) == 2
+        torch.testing.assert_close(plain, expected, rtol=2e-2, atol=1.0)
+    # The descriptor specialization cannot write this padded output directly.
+    padded = torch.empty((tokens, heads, 1040), device="musa", dtype=first.dtype)
+    assert (
+        bmm._einsum_record(
+            x.transpose(0, 1),
+            xs.transpose(0, 1),
+            y,
+            ys,
+            padded[..., :1024].transpose(0, 1),
+        )
+        is None
+    )
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "mthreads", reason="MUSA tile dispatch"
+)
+@pytest.mark.parametrize("tokens", [2, 16, 17, 64, 65, 128, 129, 512, 513, 4096])
+def test_fp8_einsum_musa_no_tle_tile(monkeypatch, tokens):
+    """A pruned multi-row workload must never fall back to row-wise GEMV."""
+    import importlib
+
+    bmm = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm"
+    )
+    monkeypatch.setattr(bmm, "_has_tile_config", lambda *args: False)
+    monkeypatch.setattr(bmm, "gemv_fp8", None)
+    inputs = _make_fp8_einsum_inputs(tokens, 2, 256, 256, [128, 128], "cuda")
+    buf = torch.full(
+        (tokens, 2, 272), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    out = buf[..., :256]
+    result = fp8_einsum("bhr,hdr->bhd", *inputs, out=out)
+    assert result is out
+    ref = torch_fp8_block_einsum_reference(*inputs, [128, 128])
+    torch.testing.assert_close(result, ref.to(out.dtype), rtol=2e-2, atol=0.25)
+    assert torch.isnan(buf[..., 256:]).all()
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "nvidia", reason="tests NVIDIA TLE dispatch"
+)
 def test_fp8_einsum_without_tle(monkeypatch):
     import importlib
 
@@ -316,6 +442,10 @@ def test_fp8_einsum_invalid_inputs(case):
 
 
 def vllm_fp8_einsum_reference():
+    if flaggems_vllm.vendor_name == "mthreads":
+        from mate.deep_gemm import fp8_einsum as reference
+
+        return reference
     # Keep the JIT extension and its CUDA template headers from the same build.
     try:
         from vllm.third_party.deep_gemm import fp8_einsum as reference
@@ -341,6 +471,9 @@ def test_fp8_einsum_vllm_reference():
 
 
 @pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "nvidia", reason="tests NVIDIA tuning configurations"
+)
 def test_fp8_einsum_exports_and_configs():
     from flaggems_vllm import runtime
 
