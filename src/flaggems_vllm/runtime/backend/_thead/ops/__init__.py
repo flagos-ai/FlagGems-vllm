@@ -192,7 +192,7 @@ from flaggems_vllm.runtime.backend._thead.ops.hyperconnection import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.moe_sum import moe_sum  # noqa: E402
 from flaggems_vllm.runtime.backend._thead.ops.qsa_attention import (  # noqa: E402
-    qsa_sparse_paged_attention,
+    qsa_sparse_paged_attention_vllm as qsa_sparse_paged_attention,
 )
 from flaggems_vllm.runtime.backend._thead.ops.silu_and_mul_quant import (  # noqa: E402
     silu_and_mul_quant,

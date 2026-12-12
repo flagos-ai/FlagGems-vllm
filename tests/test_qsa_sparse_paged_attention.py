@@ -25,12 +25,14 @@ import pytest
 import torch
 
 import flaggems_vllm
+from benchmark.test_qsa_sparse_paged_attention import VENDOR_FP8_DTYPES, build_inputs
 
 from . import conftest as cfg
 
-pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "thead",
-    reason="T-Head retains the legacy QSA interface tested in test_qsa_attention.py",
+VENDOR = flaggems_vllm.vendor_name
+_generic_qsa_only = pytest.mark.skipif(
+    VENDOR in VENDOR_FP8_DTYPES,
+    reason="Generic shape coverage; vendor QSA is exercised below on its model layout",
 )
 
 
@@ -121,6 +123,124 @@ def _make_logical_indices(
 
 
 @pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(
+    VENDOR not in VENDOR_FP8_DTYPES, reason="Requires a vendor QSA backend"
+)
+@pytest.mark.parametrize("rows", [1, 33])
+@pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16-kv", "fp8-kv"])
+@torch.inference_mode()
+def test_qsa_vendor_entry(rows, prefill, fp8):
+    op = flaggems_vllm.qsa_sparse_paged_attention
+    assert op.__module__.startswith(f"flaggems_vllm.runtime.backend._{VENDOR}.")
+    dtype = VENDOR_FP8_DTYPES[VENDOR] if fp8 else torch.bfloat16
+    byte_fp8 = VENDOR == "thead" and fp8
+    args, kwargs = build_inputs(
+        (rows, 8, min(rows, 2), 0),
+        dtype,
+        flaggems_vllm.device,
+        prefill=prefill,
+        byte_fp8=byte_fp8,
+    )
+    q, k, v, indices, table, mapping = args
+    if rows > 1:
+        # Keep valid indices past the packed count to catch implementations
+        # that use the full width or stop only at -1.
+        indices[1::3, -1] = 11
+        indices[2::3, -1] = 0
+
+    expected = _vendor_qsa_reference(args, kwargs, byte_fp8)
+    expected = (expected.float() * kwargs["output_gate"].cpu().float().sigmoid()).to(
+        q.dtype
+    )
+    out = torch.full_like(q, float("nan"))
+    result = op(*args, out=out, **kwargs)
+    assert result is out
+    torch.testing.assert_close(out.cpu(), expected, atol=0.02, rtol=0.016)
+    if VENDOR == "metax" and fp8:
+        from flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention import (
+            qsa_sparse_paged_attention,
+        )
+
+        backend_out = torch.full_like(q, float("nan"))
+        result = qsa_sparse_paged_attention(*args, out=backend_out, **kwargs)
+        assert result is backend_out
+        torch.testing.assert_close(backend_out, out, atol=0, rtol=0)
+
+
+def _vendor_qsa_reference(args, kwargs, byte_fp8=False):
+    q, k, v, indices, table, mapping = args
+    counts = indices[:, -1:].cpu()
+    cpu_indices = indices[:, :-1].cpu()
+    ranks = torch.arange(cpu_indices.shape[1])
+    cpu_indices = cpu_indices.masked_fill(ranks >= counts, -1)
+    cpu_k, cpu_v = k.cpu(), v.cpu()
+    if byte_fp8:
+        dtype = VENDOR_FP8_DTYPES[VENDOR]
+        cpu_k, cpu_v = cpu_k.view(dtype), cpu_v.view(dtype)
+
+    # Convert raw cache values before gathering, so reference float8 indexing
+    # also works with PyTorch builds that cannot index float8 tensors.
+    return _qsa_sparse_paged_attention_reference(
+        q.cpu(),
+        cpu_k.float(),
+        cpu_v.float(),
+        cpu_indices,
+        table.cpu(),
+        mapping.cpu(),
+        q.shape[-1] ** -0.5,
+        kwargs["k_scale"],
+        kwargs["v_scale"],
+    )
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(VENDOR != "metax", reason="Requires the MetaX backend")
+@pytest.mark.parametrize("prefill", [True, False], ids=["prefill", "decode"])
+@torch.inference_mode()
+def test_qsa_metax_grouped(prefill):
+    from flaggems_vllm.runtime.backend._metax.ops.qsa_sparse_paged_attention import (
+        qsa_sparse_paged_attention_flash,
+        qsa_sparse_paged_attention_fma,
+        qsa_sparse_paged_attention_mma,
+    )
+
+    from . import accuracy_utils as utils
+
+    args, kwargs = build_inputs(
+        (4, 8, 2, 0),
+        torch.bfloat16,
+        flaggems_vllm.device,
+        prefill=prefill,
+        grouped=True,
+    )
+    q, _, _, indices, _, _ = args
+    indices[:, -1] = torch.tensor([0, 11, 129, 2048], device=q.device)
+    reference_args = tuple(utils.to_reference(tensor) for tensor in args)
+    expected = _vendor_qsa_reference(reference_args, kwargs)
+    out = torch.empty((*q.shape[:2], 2 * q.shape[2]), device=q.device, dtype=q.dtype)[
+        ..., : q.shape[2]
+    ]
+    for op, hint in (
+        (qsa_sparse_paged_attention_flash, None),
+        (qsa_sparse_paged_attention_fma, None),
+        (qsa_sparse_paged_attention_mma, 2048),
+    ):
+        result = op(
+            *args, prefill, out=out, compress_ratio=4, selection_count_hint=hint
+        )
+        assert result is out
+        utils.gems_assert_close(out.cpu(), expected, dtype=q.dtype, atol=0.02)
+    expected = (expected.float() * kwargs["output_gate"].cpu().float().sigmoid()).to(
+        q.dtype
+    )
+    result = flaggems_vllm.qsa_sparse_paged_attention(*args, out=out, **kwargs)
+    assert result is out
+    utils.gems_assert_close(out.cpu(), expected, dtype=q.dtype, atol=0.02)
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@_generic_qsa_only
 @pytest.mark.parametrize(
     "num_rows, num_query_heads, num_kv_heads, page_size, "
     "use_prefill_config, num_requests, fp8",
@@ -276,6 +396,7 @@ def test_qsa_sparse_paged_attention(
 
 
 @pytest.mark.qsa_sparse_paged_attention
+@_generic_qsa_only
 @pytest.mark.parametrize("index_kind", ["random", "group4"])
 @pytest.mark.parametrize("contiguous_kv", [False, True])
 @pytest.mark.parametrize("fp8", [False, True])
@@ -405,6 +526,7 @@ def test_qsa_sparse_paged_attention_edge_indices(
 
 
 @pytest.mark.qsa_sparse_paged_attention
+@_generic_qsa_only
 @pytest.mark.parametrize("selection_width", [17, 63, 65])
 @torch.inference_mode()
 def test_qsa_sparse_paged_attention_small_selection_width(selection_width: int) -> None:
@@ -473,6 +595,7 @@ def test_qsa_sparse_paged_attention_small_selection_width(selection_width: int) 
 
 
 @pytest.mark.qsa_sparse_paged_attention
+@_generic_qsa_only
 @pytest.mark.parametrize(
     "head_dim, group_size, fp8, selection_width",
     [
@@ -604,3 +727,222 @@ def test_qsa_sparse_paged_attention_masking_gates_and_strides(
     flaggems_vllm.testing.assert_close(
         out[8], ungated[8] * 0.5, dtype=q.dtype, atol=2e-2
     )
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Requires the Ascend FIA backend"
+)
+@pytest.mark.parametrize("q_lengths", [(1, 1), (2, 3, 9), (9, 9)])
+@torch.inference_mode()
+def test_qsa_ascend_fia_entry(q_lengths):
+    """Test the compact-index FIA entry, including changing indices on replay."""
+    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+        qsa_fia_paged_attention,
+    )
+
+    device = flaggems_vllm.device
+    requests = len(q_lengths)
+    rows = sum(q_lengths)
+    kv_length = 256
+    query = torch.randn((rows, 6, 256), device=device, dtype=torch.bfloat16)
+    key = torch.randn((2 * requests, 128, 1, 256), device=device, dtype=query.dtype)
+    value = torch.randn_like(key)
+    # Reverse physical pages to verify that logical and physical offsets differ.
+    table = torch.arange(2 * requests - 1, -1, -1, dtype=torch.int32).reshape(-1, 2)
+    mapping = torch.tensor([r for r, q in enumerate(q_lengths) for _ in range(q)])
+    visible = torch.full((rows,), kv_length, dtype=torch.int32)
+    visible[0] = 0
+    compact = torch.full((rows, 515), -1, dtype=torch.int32, device=device)
+    visible_device = visible.to(device)
+    table_device = table.to(device)
+    out = torch.empty_like(query)
+
+    def run():
+        return qsa_fia_paged_attention(
+            query,
+            key,
+            value,
+            compact,
+            visible_device,
+            q_lengths,
+            [kv_length] * requests,
+            out,
+            block_table=table_device,
+        )
+
+    def expected(groups):
+        indices = torch.tensor(
+            [4 * group + slot for group in groups for slot in range(4)]
+        )
+        indices = indices.expand(rows, -1).clone()
+        indices[0].fill_(-1)
+        return _qsa_sparse_paged_attention_reference(
+            query.cpu(), key.cpu(), value.cpu(), indices, table, mapping, 256**-0.5
+        )
+
+    compact[:, :2] = torch.tensor([0, 36], dtype=torch.int32, device=device)
+    assert run() is out
+    torch.testing.assert_close(out.cpu(), expected((0, 36)), atol=0.02, rtol=0.016)
+    graph = torch.npu.NPUGraph()
+    torch.npu.synchronize()
+    with torch.npu.graph(graph):
+        run()
+    compact[:, :2] = torch.tensor([3, 43], dtype=torch.int32, device=device)
+    graph.replay()
+    torch.testing.assert_close(out.cpu(), expected((3, 43)), atol=0.02, rtol=0.016)
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Requires the Ascend QSA backend"
+)
+@pytest.mark.parametrize(
+    ("path", "use_prefill"),
+    [
+        ("packed", False),
+        ("fia", True),
+        ("gbsa", False),
+        ("gbsa-wide", False),
+        ("fp8", False),
+        ("fp8", True),
+    ],
+)
+@torch.inference_mode()
+def test_qsa_ascend_public_entry(path, use_prefill):
+    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+        QSAFIAMetadata,
+        QSAGBSAMetadata,
+    )
+
+    public = flaggems_vllm.qsa_sparse_paged_attention
+    assert public.__module__.startswith("flaggems_vllm.runtime.backend._ascend.")
+    device = flaggems_vllm.device
+    dtype = torch.bfloat16
+    generator = torch.Generator().manual_seed(132)
+    q = torch.randn((3, 6, 256), dtype=dtype, generator=generator)
+    key = torch.randn((4, 128, 1, 256), generator=generator)
+    value = torch.randn((4, 128, 1, 256), generator=generator)
+    gate = torch.randn(q.shape, dtype=torch.float32, generator=generator)
+    table = torch.tensor([[3, 1], [0, 2]], dtype=torch.int32)
+    request = torch.tensor([0, 0, 1], dtype=torch.int32)
+    # Rows 0 and 2 select two complete groups. Row 1 needs an implicit tail.
+    rows = [
+        [0, 1, 2, 3, 144, 145, 146, 147],
+        [0, 1, 2, 3, 148, 149],
+        [0, 1, 2, 3, 144, 145, 146, 147],
+    ]
+    if path == "fp8":
+        rows[0].extend(range(64, 84))  # Exercise more than one 16-token tile.
+    if path == "gbsa-wide":
+        rows[0] = list(range(2048))
+        table = table.repeat(1, 270)[:, :539].contiguous()
+    selection_width = 2051 if path == "gbsa-wide" else 32
+    packed = torch.full((3, selection_width + 1), -1, dtype=torch.int32)
+    tokens = packed[:, :-1].clone()
+    for index, row in enumerate(rows):
+        packed[index, : len(row)] = tokens[index, : len(row)] = torch.tensor(row)
+        packed[index, -1] = len(row)
+    # A stale token beyond count must not be read by the packed path.
+    packed[1, len(rows[1])] = 32
+
+    kwargs = {}
+    if path == "fp8":
+        k_scale, v_scale = 0.375, 1.625
+        key = (key / k_scale).to(torch.float8_e4m3fn)
+        value = (value / v_scale).to(torch.float8_e4m3fn)
+        k_device = key.view(torch.uint8).to(device).view(key.dtype)
+        v_device = value.view(torch.uint8).to(device).view(value.dtype)
+        kwargs.update(k_scale=k_scale, v_scale=v_scale)
+    else:
+        k_scale = v_scale = 1.0
+        key, value = key.to(dtype), value.to(dtype)
+        k_device, v_device = key.to(device), value.to(device)
+    if path in ("fia", "gbsa", "gbsa-wide"):
+        compact = torch.full((3, 515), -1, dtype=torch.int32, device=device)
+        compact[:, :2] = torch.tensor(
+            [[0, 36], [0, -1], [0, 36]], dtype=torch.int32, device=device
+        )
+        visible = torch.tensor([148, 150, 148], dtype=torch.int32, device=device)
+        if path == "gbsa-wide":
+            compact[0, :512] = torch.arange(512, dtype=torch.int32, device=device)
+            visible[0] = 2048
+
+        if path == "fia":
+            kwargs["ascend_metadata"] = QSAFIAMetadata(
+                compact, visible, (2, 1), (150, 148)
+            )
+        else:
+            first_length = 2048 if path == "gbsa-wide" else 150
+            lengths = torch.tensor(
+                [first_length, 148], dtype=torch.int32, device=device
+            )
+            kwargs["ascend_metadata"] = QSAGBSAMetadata(compact, visible - 1, lengths)
+
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        key.float(),
+        value.float(),
+        tokens,
+        table,
+        request,
+        256**-0.5,
+        k_scale,
+        v_scale,
+    )
+    expected = (expected.float() * torch.sigmoid(gate)).to(dtype)
+    q_device = q.to(device)
+    packed_device = packed.to(device)
+    table_device, request_device, gate_device = (
+        table.to(device),
+        request.to(device),
+        gate.to(device),
+    )
+    result = torch.empty((3, 6, 260), dtype=dtype, device=device)[..., :256]
+
+    def run():
+        return public(
+            q_device,
+            k_device,
+            v_device,
+            packed_device,
+            table_device,
+            request_device,
+            use_prefill,
+            out=result,
+            output_gate=gate_device,
+            **kwargs,
+        )
+
+    assert run() is result
+    torch.testing.assert_close(result.cpu(), expected, atol=0.02, rtol=0.016)
+    graph = torch.npu.NPUGraph()
+    torch.npu.synchronize()
+    with torch.npu.graph(graph):
+        run()
+    graph.replay()
+    torch.testing.assert_close(result.cpu(), expected, atol=0.02, rtol=0.016)
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Requires the Ascend QSA backend"
+)
+def test_qsa_ascend_032_scheduler_cutoff():
+    from flaggems_vllm.runtime.backend._ascend.ops.qsa_sparse_paged_attention import (
+        QSARequestLayout,
+        _scheduler_routes,
+    )
+
+    layout = QSARequestLayout.for_vllm_ascend_032(
+        (0, 1, 3, 5, 6, 8, 10, 12),
+        (2000, 24576, 24577, 321, 24578, 1024, 1024),
+        (False, True, True, False, True, True, True),
+        9,
+    )
+    assert _scheduler_routes(layout, 12, 7) == [
+        (0, 1, 0, 1, False),
+        (1, 5, 1, 3, True),
+        (5, 8, 3, 5, False),
+        (8, 9, 5, 6, True),
+    ]

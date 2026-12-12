@@ -912,6 +912,14 @@ ple_gate_norm:
     - [8191, 4, 2560]
     - [8192, 4, 2560]
 
+_RecordedQSABenchmark:
+  shape_desc: query rows, physical KV pages, requests, recorded call count
+  shapes:
+    - [1, 512, 1, 96]
+    - [128, 512, 128, 96]
+    - [2369, 2712, 54, 48]
+    - [16384, 2712, 4, 96]
+
 qsa_sparse_paged_attention:
   shapes:
     # From Qwen3.8-Flash-Next-FP8 production captures.
