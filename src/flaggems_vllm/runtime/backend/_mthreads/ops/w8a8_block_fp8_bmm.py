@@ -234,11 +234,19 @@ def _produce(
                     tle.gpu.barrier_arrive(producer_sync[0], phaseIdx=sync_phase)
                     tle.gpu.barrier_wait(producer_sync[0], phaseIdx=sync_phase)
                     sync_phase = 1 - sync_phase
+                # Einsum's activation is token-major, but its scales are
+                # head-major. Generic BMM uses matching layouts for both.
+                if BLOCK_SCALE_FMA:
+                    scale_row = batch * m + m_tile * BLOCK_M
+                    scale_col = k_block0
+                else:
+                    scale_row = row0
+                    scale_col = x_k_block0
                 tle.gpu.copy(
                     x_scale_desc,
                     row_scales,
                     (BLOCK_M, ROW_SCALE_PAD),
-                    (row0, x_k_block0),
+                    (scale_row, scale_col),
                     barrier=row_scales_full[0],
                 )
                 row_scales_phase = 1 - row_scales_phase
@@ -363,35 +371,45 @@ def _consume(
         if BLOCK_SCALE_FMA:
             # Multiply each 128-wide partial by its own scales before reusing
             # its activation tile. This also preserves zero and signed scales.
-            # Fetch the next K block's scales before waiting for the current SQMMA.
-            row, weights = _block_scales(
-                batch_x_scale,
-                y_scale_ptrs,
-                staged_row_scales,
-                k_block0,
-                0,
-                row_scale_offsets,
-                x_scale_stride_k,
-                y_scale_stride_k,
-                N_SLICES,
-                STAGE_ROW_SCALES,
-            )
+            # Only global scale loads need a one-block lookahead. For staged
+            # rows, carrying two sets of scales increases register pressure.
+            if not STAGE_ROW_SCALES:
+                row, weights = _block_scales(
+                    batch_x_scale,
+                    y_scale_ptrs,
+                    staged_row_scales,
+                    k_block0,
+                    0,
+                    row_scale_offsets,
+                    x_scale_stride_k,
+                    y_scale_stride_k,
+                    N_SLICES,
+                    STAGE_ROW_SCALES,
+                )
             for it in tl.range(0, UNIT_K_BLOCKS // STAGES, num_stages=1):
                 for s in tl.static_range(0, STAGES):
                     k_block = k_block0 + it * STAGES + s
-                    next_k = tl.minimum(k_block + 1, k_block0 + UNIT_K_BLOCKS - 1)
-                    next_row, next_weights = _block_scales(
+                    load_k = (
+                        k_block
+                        if STAGE_ROW_SCALES
+                        else tl.minimum(k_block + 1, k_block0 + UNIT_K_BLOCKS - 1)
+                    )
+                    loaded_row, loaded_weights = _block_scales(
                         batch_x_scale,
                         y_scale_ptrs,
                         staged_row_scales,
-                        next_k,
-                        next_k - k_block0,
+                        load_k,
+                        load_k - k_block0,
                         row_scale_offsets,
                         x_scale_stride_k,
                         y_scale_stride_k,
                         N_SLICES,
                         STAGE_ROW_SCALES,
                     )
+                    if STAGE_ROW_SCALES:
+                        factors = ()
+                        for p in tl.static_range(N_SLICES):
+                            factors += (loaded_row * loaded_weights[p],)
                     step = _pipe_step((group + it) * STAGES + s)
                     stage = operands.wait(step)
                     if ORDERED:
@@ -412,11 +430,10 @@ def _consume(
                     new_accs = ()
                     for p in tl.static_range(N_SLICES):
                         block = tle.gpu.wgmma_wait(0, pending[p])
-                        new_accs = new_accs + (
-                            tl.fma(block, (row * weights[p])[:, None], accs[p]),
-                        )
-                    row = next_row
-                    weights = next_weights
+                        scale = factors[p] if STAGE_ROW_SCALES else row * weights[p]
+                        new_accs += (tl.fma(block, scale[:, None], accs[p]),)
+                    if not STAGE_ROW_SCALES:
+                        row, weights = loaded_row, loaded_weights
                     accs = new_accs
                     operands.release(step)
             results = accs
@@ -1285,14 +1302,13 @@ def w8a8_block_fp8_bmm(
             return w8a8_block_fp8_bmm(x, y, xs, ys, block_size, z, output_dtype)
     k_blocks = k // BLOCK_K.value
     record = _einsum_record(x, xs, y, ys, z)
-    if record is not None and m == 4096:
+    if record is not None and m in (128, 4096):
         from .dsv41_o_proj import _prefill_backend
 
         prefill = _prefill_backend(x.device.index)
         if prefill is not None:
-            # One resident CTA per MP, no split-K or staged scales. Both 32
-            # and 56 K blocks fill whole four-stage groups. This specialization
-            # is independent of the generic tuner's eight-wave safety limit.
+            # Short batches use five narrow slices, long ones a persistent
+            # two-stage pipeline. Neither changes the generic TLE wave limit.
             launch = prefill.prepare_prefill_bmm(
                 x, y, xs, ys, z.transpose(0, 1), interleaved=True
             )
@@ -1331,6 +1347,10 @@ def w8a8_block_fp8_bmm(
     # setup, scale repacking and split-K workspace with this strided kernel.
     if m <= 512 or not _has_tile_config(m, n, k_blocks, batch):
         bm, bn, group_m, warps, stages = _tile_config(m, n)
+        # One 16-row tile along M is faster without software pipelining on
+        # the aligned S5000 decode shapes. Keep projection defaults intact.
+        if record is not None and m <= 16:
+            stages = 1
         grid = (triton.cdiv(m, bm) * (n // bn), batch)
         args = (
             x,

@@ -254,7 +254,15 @@ def test_fp8_einsum_splitk_repeated(dtype):
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
 @pytest.mark.parametrize(
     "tokens,heads,k",
-    [(1, 8, 4096), (128, 8, 4096), (128, 16, 7168), (4096, 8, 4096), (4096, 16, 7168)],
+    [
+        (1, 8, 4096),
+        (16, 8, 4096),
+        (16, 16, 7168),
+        (128, 8, 4096),
+        (128, 16, 7168),
+        (4096, 8, 4096),
+        (4096, 16, 7168),
+    ],
 )
 def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     """Inspect the actual launch and verify that a second call uses fresh buffers."""
@@ -289,11 +297,17 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     kernel, grid, options = launches[0]
     if tokens == 4096:
         assert kernel is bmm._ws_gemm_fp8 and grid == (60,)
-        assert options["X_BATCH_MAJOR"] == 0 and options["STAGES"] == 4
+        assert options["X_BATCH_MAJOR"] == 0 and options["STAGES"] == 2
+        assert options["STAGE_ROW_SCALES"] == 1
+        assert options["ROW_SCALE_PAD"] == (32 if k == 4096 else 64)
+    elif tokens == 128:
+        assert kernel is _prefill_backend(device)._prefill_kernel
+        assert options["INTERLEAVED"] and grid == (heads * 7,)
+        assert (options["WIDTH"], options["SLICES"]) == (32, 5)
     else:
         assert kernel is bmm._o_proj_bmm_kernel
-        tile = (16, 64) if tokens == 1 else (64, 64)
-        assert (options["BLOCK_M"], options["BLOCK_N"]) == tile
+        assert (options["BLOCK_M"], options["BLOCK_N"]) == (16, 64)
+        assert options["num_stages"] == 1
     expected = -first
     expected[::2] = 0
     torch.testing.assert_close(second, expected, rtol=0, atol=0)
