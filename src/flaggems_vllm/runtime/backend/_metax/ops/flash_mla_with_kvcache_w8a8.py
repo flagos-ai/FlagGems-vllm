@@ -19,6 +19,11 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:  # pragma: no cover - non-FlagTree Triton builds
+    tle = None
+
 from flaggems_vllm.ops.flash_mla import _get_num_sms
 from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
     validate_dense_int8_inputs,
@@ -26,8 +31,8 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
 )
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
+    LOG2E,
     MAX_WORKSPACE_BYTES,
-    STAGED_CHUNK_WORKSPACE_BYTES,
     BaseFlashMLAInt8Handle,
     TLEStagedWorkspace,
     device_index_of,
@@ -36,8 +41,8 @@ from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
     has_metax_commonir_tle,
     is_supported_metax_device,
     launch_batch_order,
-    launch_tle_fused,
     merge_int8_partials,
+    merge_tle_fused_1w_kernel,
     online_int8_mla_pv_step,
     select_balanced_batch_chunk,
     store_int8_mla_epilogue,
@@ -45,6 +50,8 @@ from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
+# Keep large varlen staged batches (up to 256 heads at 32K+ capacity) in one chunk.
+STAGED_CHUNK_WORKSPACE_BYTES = 2400 * 1024 * 1024
 
 
 @libentry()
@@ -259,6 +266,398 @@ class FlashMLAInt8PreparedHandle(BaseFlashMLAInt8Handle):
         return self.output, self.lse
 
 
+@libentry()
+@triton.jit
+def dense_fused_32kb_w4_kernel(
+    Q,
+    QR,
+    KV,
+    KR,
+    QS,
+    KS,
+    Table,
+    Lengths,
+    BatchOrder,
+    Output,
+    LSE,
+    Partial,
+    SplitStats,
+    TABLE_STRIDE: tl.constexpr,
+    B: tl.constexpr,
+    H: tl.constexpr,
+    SQ: tl.constexpr,
+    SPLITS: tl.constexpr,
+    SCALE_LOG2: tl.constexpr,
+    BH: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    HAS_BATCH_ORDER: tl.constexpr,
+    DEFER_DEN: tl.constexpr,
+    USE_IGLP: tl.constexpr,
+    QK_MMA: tl.constexpr,
+    PV_MMA: tl.constexpr,
+    ROPE_MMA: tl.constexpr,
+    QT_COPY: tl.constexpr,
+    QRT_COPY: tl.constexpr,
+    K_SHARED: tl.constexpr,
+    R_SHARED: tl.constexpr,
+    P_SHARED: tl.constexpr,
+    V_LDS: tl.constexpr,
+):
+    """32 KB auto-aliased pure-TLE dense fused kernel (zero-spill BH=16/32)."""
+    head_tile = tl.program_id(0)
+    split = tl.program_id(1)
+    raw_b = tl.program_id(2)
+    batch = tl.load(BatchOrder + raw_b) if HAS_BATCH_ORDER else raw_b
+    merged: tl.constexpr = H * SQ
+    heads = head_tile * BH + tl.arange(0, BH)
+    q_row0 = batch.to(tl.int64) * merged + heads
+    d128 = tl.arange(0, 128)
+    d64 = tl.arange(0, 64)
+    tokens = tl.arange(0, 64)
+    WM_PV: tl.constexpr = 4
+    MT_PV: tl.constexpr = 2
+    QK_OP_A: tl.constexpr = tle.gpu.metax.DotOperandEncoding(0, QK_MMA)
+    QK_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, QK_MMA)
+    PV_OP_A: tl.constexpr = tle.gpu.metax.DotOperandEncoding(0, PV_MMA)
+    PV_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, PV_MMA)
+    ROPE_OP_A: tl.constexpr = tle.gpu.metax.DotOperandEncoding(0, ROPE_MMA)
+    ROPE_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, ROPE_MMA)
+
+    qt0 = tle.gpu.set_layout(
+        tl.load(
+            tle.gpu.set_layout(Q + q_row0[None, :] * 512 + 0 + d128[:, None], QT_COPY)
+        ),
+        QK_OP_B,
+    )
+    qt1 = tle.gpu.set_layout(
+        tl.load(
+            tle.gpu.set_layout(Q + q_row0[None, :] * 512 + 128 + d128[:, None], QT_COPY)
+        ),
+        QK_OP_B,
+    )
+    qt2 = tle.gpu.set_layout(
+        tl.load(
+            tle.gpu.set_layout(Q + q_row0[None, :] * 512 + 256 + d128[:, None], QT_COPY)
+        ),
+        QK_OP_B,
+    )
+    qt3 = tle.gpu.set_layout(
+        tl.load(
+            tle.gpu.set_layout(Q + q_row0[None, :] * 512 + 384 + d128[:, None], QT_COPY)
+        ),
+        QK_OP_B,
+    )
+    qrt = tle.gpu.set_layout(
+        tl.load(tle.gpu.set_layout(QR + q_row0[None, :] * 64 + d64[:, None], QRT_COPY)),
+        ROPE_OP_B,
+    )
+    qs = tl.load(QS + q_row0) * SCALE_LOG2
+    length = tl.load(Lengths + batch)
+    pages = tl.cdiv(length, 64)
+    begin = pages * split // SPLITS
+    end = pages * (split + 1) // SPLITS
+
+    acc0 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
+    acc1 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
+    acc2 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
+    acc3 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
+    if DEFER_DEN:
+        # Deferring the BH=16 denominator reduction to the epilogue avoids a
+        # per-page cross-warp SMEM reduction while staying at zero spills.
+        den_acc = tle.gpu.set_layout(tl.zeros((64, BH), tl.float32), QK_MMA)
+    else:
+        rden = tl.zeros((BH,), tl.float32)
+    rmax = tl.full((BH,), -float("inf"), tl.float32)
+
+    for page_idx in range(begin, end):
+        k_sm0 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
+        k_sm1 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
+        k_sm2 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
+        k_sm3 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
+        pg = tl.load(Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx).to(tl.int64)
+        valid = page_idx * 64 + tokens < length
+        row_off = (pg * 64 + tokens) * 512
+        ks = tl.load(KS + pg * 64 + tokens, mask=valid, other=0.0)
+        tle.gpu.copy(
+            KV + row_off[:, None] + 0 + d128[None, :],
+            k_sm0,
+            (64, 128),
+            mask=valid[:, None],
+            is_async=True,
+        )
+        tle.gpu.copy(
+            KV + row_off[:, None] + 128 + d128[None, :],
+            k_sm1,
+            (64, 128),
+            mask=valid[:, None],
+            is_async=True,
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.copy(
+            KV + row_off[:, None] + 256 + d128[None, :],
+            k_sm2,
+            (64, 128),
+            mask=valid[:, None],
+            is_async=True,
+        )
+        tle.gpu.copy(
+            KV + row_off[:, None] + 384 + d128[None, :],
+            k_sm3,
+            (64, 128),
+            mask=valid[:, None],
+            is_async=True,
+        )
+        tle.gpu.async_commit_group()
+        tle.gpu.async_wait_group(1)
+        tle.gpu.metax.barrier()
+        qk = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(k_sm0.load(), QK_OP_A),
+                qt0,
+                tl.zeros((64, BH), tl.int32),
+                out_dtype=tl.int32,
+            ),
+            QK_MMA,
+        )
+        vt0 = tle.gpu.set_layout(
+            tle.gpu.set_layout(k_sm0.load(), V_LDS)
+            .reshape(64, WM_PV, 16, MT_PV)
+            .permute(3, 1, 2, 0)
+            .reshape(128, 64),
+            PV_OP_A,
+        )
+        tle.gpu.metax.barrier_shared()
+        r_sm = tle.gpu.alloc((64, 64), QR.dtype.element_ty, layout=R_SHARED)
+        tle.gpu.copy(
+            KR + (pg * 64 + tokens[:, None]) * 64 + d64[None, :],
+            r_sm,
+            (64, 64),
+            mask=valid[:, None],
+            is_async=True,
+        )
+        tle.gpu.async_commit_group()
+        qk = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(k_sm1.load(), QK_OP_A),
+                qt1,
+                qk,
+                out_dtype=tl.int32,
+            ),
+            QK_MMA,
+        )
+        tle.gpu.async_wait_group(1)
+        tle.gpu.metax.barrier()
+        qk = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(k_sm2.load(), QK_OP_A),
+                qt2,
+                qk,
+                out_dtype=tl.int32,
+            ),
+            QK_MMA,
+        )
+        qk = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(k_sm3.load(), QK_OP_A),
+                qt3,
+                qk,
+                out_dtype=tl.int32,
+            ),
+            QK_MMA,
+        )
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        rope_s = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(r_sm.load(), ROPE_OP_A),
+                qrt,
+                tl.zeros((64, BH), tl.float32),
+            ),
+            ROPE_MMA,
+        )
+        score_f = qk.to(tl.float32) + rope_s
+        scores = tl.where(
+            valid[:, None], score_f * qs[None, :] * ks[:, None], -float("inf")
+        )
+        if CAUSAL:
+            # Uniform scalar guard skips per-query causal masking on interior
+            # pages and keeps BH=32 register pressure low under cpasync.
+            if page_idx * 64 + 64 > length - SQ + 1:
+                q_off = (head_tile * BH + tl.arange(0, BH)) // H
+                bound = tl.maximum(length - SQ + q_off + 1, 0)
+                attend = (page_idx * 64 + tokens[:, None]) < bound[None, :]
+                scores = tl.where(attend, scores, -float("inf"))
+        pmax = tl.max(scores, axis=0)
+        nmax = tl.maximum(rmax, pmax)
+        safe = tl.where(nmax == -float("inf"), 0.0, nmax)
+        probs = tl.exp2(scores - safe[None, :])
+        alpha = tl.exp2(rmax - safe)
+        if DEFER_DEN:
+            den_acc = den_acc * alpha[None, :] + probs
+        else:
+            rden = rden * alpha + tl.sum(probs, axis=0)
+        rmax = nmax
+        weighted = probs * ks[:, None]
+        ppeak = tl.max(weighted, axis=0)
+        bits = ppeak.to(tl.uint32, bitcast=True)
+        exp_i = tl.maximum(
+            ((bits >> 23).to(tl.int32) - 127 - 14)
+            + (((bits & 0x7FFFFF) > 0x7E0000).to(tl.int32)),
+            -100,
+        )
+        pscale = (((exp_i + 127).to(tl.uint32)) << 23).to(tl.float32, bitcast=True)
+        inv_ps = (((127 - exp_i).to(tl.uint32)) << 23).to(tl.float32, bitcast=True)
+        q_bias = (weighted * inv_ps[None, :] + 128.5).to(tl.int32)
+        tle.gpu.metax.barrier_shared()
+        p_hi_sm = tle.gpu.alloc((BH, 64), tl.int8, layout=P_SHARED)
+        p_lo_sm = tle.gpu.alloc((BH, 64), tl.int8, layout=P_SHARED)
+        p_hi_sm.store(tl.trans((q_bias >> 8).to(tl.int8)))
+        p_lo_sm.store(tl.trans(((q_bias & 255) - 128).to(tl.int8)))
+        tle.gpu.metax.barrier_shared()
+        pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
+        pt_lo = tle.gpu.set_layout(tl.trans(p_lo_sm.load()), PV_OP_B)
+        if USE_IGLP:
+            tle.gpu.metax.iglp(0)
+        h0 = tle.gpu.set_layout(
+            tl.dot(vt0, pt_hi, tl.zeros((128, BH), tl.int32), out_dtype=tl.int32),
+            PV_MMA,
+        )
+        acc0 = (
+            acc0 * alpha[None, :]
+            + tle.gpu.set_layout(
+                tl.dot(vt0, pt_lo, h0 * 256, out_dtype=tl.int32), PV_MMA
+            ).to(tl.float32)
+            * pscale[None, :]
+        )
+        vt1 = tle.gpu.set_layout(
+            tle.gpu.set_layout(k_sm1.load(), V_LDS)
+            .reshape(64, WM_PV, 16, MT_PV)
+            .permute(3, 1, 2, 0)
+            .reshape(128, 64),
+            PV_OP_A,
+        )
+        if USE_IGLP:
+            tle.gpu.metax.iglp(0)
+        h1 = tle.gpu.set_layout(
+            tl.dot(vt1, pt_hi, tl.zeros((128, BH), tl.int32), out_dtype=tl.int32),
+            PV_MMA,
+        )
+        acc1 = (
+            acc1 * alpha[None, :]
+            + tle.gpu.set_layout(
+                tl.dot(vt1, pt_lo, h1 * 256, out_dtype=tl.int32), PV_MMA
+            ).to(tl.float32)
+            * pscale[None, :]
+        )
+        vt2 = tle.gpu.set_layout(
+            tle.gpu.set_layout(k_sm2.load(), V_LDS)
+            .reshape(64, WM_PV, 16, MT_PV)
+            .permute(3, 1, 2, 0)
+            .reshape(128, 64),
+            PV_OP_A,
+        )
+        if USE_IGLP:
+            tle.gpu.metax.iglp(0)
+        h2 = tle.gpu.set_layout(
+            tl.dot(vt2, pt_hi, tl.zeros((128, BH), tl.int32), out_dtype=tl.int32),
+            PV_MMA,
+        )
+        acc2 = (
+            acc2 * alpha[None, :]
+            + tle.gpu.set_layout(
+                tl.dot(vt2, pt_lo, h2 * 256, out_dtype=tl.int32), PV_MMA
+            ).to(tl.float32)
+            * pscale[None, :]
+        )
+        vt3 = tle.gpu.set_layout(
+            tle.gpu.set_layout(k_sm3.load(), V_LDS)
+            .reshape(64, WM_PV, 16, MT_PV)
+            .permute(3, 1, 2, 0)
+            .reshape(128, 64),
+            PV_OP_A,
+        )
+        if USE_IGLP:
+            tle.gpu.metax.iglp(0)
+        h3 = tle.gpu.set_layout(
+            tl.dot(vt3, pt_hi, tl.zeros((128, BH), tl.int32), out_dtype=tl.int32),
+            PV_MMA,
+        )
+        acc3 = (
+            acc3 * alpha[None, :]
+            + tle.gpu.set_layout(
+                tl.dot(vt3, pt_lo, h3 * 256, out_dtype=tl.int32), PV_MMA
+            ).to(tl.float32)
+            * pscale[None, :]
+        )
+        tle.gpu.metax.barrier_shared()
+
+    if DEFER_DEN:
+        rden = tl.sum(den_acc, axis=0)
+    q_row = batch.to(tl.int64) * merged + heads
+    if SPLITS == 1:
+        inv_den = 1.0 / tl.where(rden > 0.0, rden, 1.0)
+        tl.store(
+            Output + q_row[None, :] * 512 + 0 + d128[:, None],
+            (acc0 * inv_den[None, :])
+            .to(Output.dtype.element_ty)
+            .reshape(MT_PV, WM_PV, 16, BH)
+            .permute(1, 2, 0, 3)
+            .reshape(128, BH),
+        )
+        tl.store(
+            Output + q_row[None, :] * 512 + 128 + d128[:, None],
+            (acc1 * inv_den[None, :])
+            .to(Output.dtype.element_ty)
+            .reshape(MT_PV, WM_PV, 16, BH)
+            .permute(1, 2, 0, 3)
+            .reshape(128, BH),
+        )
+        tl.store(
+            Output + q_row[None, :] * 512 + 256 + d128[:, None],
+            (acc2 * inv_den[None, :])
+            .to(Output.dtype.element_ty)
+            .reshape(MT_PV, WM_PV, 16, BH)
+            .permute(1, 2, 0, 3)
+            .reshape(128, BH),
+        )
+        tl.store(
+            Output + q_row[None, :] * 512 + 384 + d128[:, None],
+            (acc3 * inv_den[None, :])
+            .to(Output.dtype.element_ty)
+            .reshape(MT_PV, WM_PV, 16, BH)
+            .permute(1, 2, 0, 3)
+            .reshape(128, BH),
+        )
+        tl.store(
+            LSE + (batch.to(tl.int64) * H + heads % H) * SQ + heads // H,
+            tl.where(
+                rden > 0.0,
+                rmax * 0.6931471805599453 + tl.log(rden),
+                float("inf"),
+            ),
+        )
+    else:
+        p_base = (split.to(tl.int64) * B * merged + q_row[None, :]) * 512
+        tl.store(
+            Partial + p_base + 0 + d128[:, None],
+            acc0.reshape(MT_PV, WM_PV, 16, BH).permute(1, 2, 0, 3).reshape(128, BH),
+        )
+        tl.store(
+            Partial + p_base + 128 + d128[:, None],
+            acc1.reshape(MT_PV, WM_PV, 16, BH).permute(1, 2, 0, 3).reshape(128, BH),
+        )
+        tl.store(
+            Partial + p_base + 256 + d128[:, None],
+            acc2.reshape(MT_PV, WM_PV, 16, BH).permute(1, 2, 0, 3).reshape(128, BH),
+        )
+        tl.store(
+            Partial + p_base + 384 + d128[:, None],
+            acc3.reshape(MT_PV, WM_PV, 16, BH).permute(1, 2, 0, 3).reshape(128, BH),
+        )
+        tl.store(SplitStats + (split.to(tl.int64) * 2 + 0) * B * merged + q_row, rmax)
+        tl.store(SplitStats + (split.to(tl.int64) * 2 + 1) * B * merged + q_row, rden)
+
+
 def _dense_fused_splits(
     batch: int, merged_heads: int, capacity: int, num_sms: int
 ) -> int:
@@ -266,7 +665,7 @@ def _dense_fused_splits(
     if batch <= 16:
         target = max(1, (2 * num_sms) // max(1, batch))
         return max(1, min(16, max_pages, target))
-    base = 8 if capacity >= 32768 else 4
+    base = 8 if capacity >= 24576 else 4
     if batch <= 64:
         base = max(base, (2 * num_sms) // batch)
     return max(1, min(16, max_pages, base))
@@ -293,20 +692,32 @@ def _dense_staged_schedule(
         vdim = 256
     else:
         head_tiles = merged_heads // 64
+        fold = 0
         if merged_heads == 64:
-            sc_sp = max(
-                1, min(max_pages, 32, max(8, slots // max(1, batch * head_tiles)))
-            )
-            vdim = 256
-            v_sp = max(
-                1,
-                min(max_pages, 16, max(2, slots // max(1, batch * head_tiles * 2))),
-            )
+            if batch >= 64 and capacity <= 4096:
+                sc_sp = max(1, min(max_pages, 4))
+                vdim = 256
+                v_sp = max(1, min(max_pages, 2))
+                fold = sc_sp if (sc_sp > 1 and v_sp > 1) else 0
+            else:
+                sc_sp = max(
+                    1, min(max_pages, 32, max(8, slots // max(1, batch * head_tiles)))
+                )
+                vdim = 256
+                min_v_sp = 4 if (batch >= 64 and capacity >= 16384) else 2
+                v_sp = max(
+                    1,
+                    min(
+                        max_pages,
+                        16,
+                        max(min_v_sp, slots // max(1, batch * head_tiles * 2)),
+                    ),
+                )
         elif merged_heads == 128:
             sc_sp = max(
                 1, min(max_pages, 32, max(4, slots // max(1, batch * head_tiles)))
             )
-            vdim = 256 if capacity <= 4096 else 512
+            vdim = 256 if capacity <= 12288 else 512
             if vdim == 256 and batch * head_tiles * 2 >= num_sms:
                 v_sp = 1
             elif batch >= 64:
@@ -321,15 +732,15 @@ def _dense_staged_schedule(
                     ),
                 )
         else:
+            min_sc = 2 if (batch * head_tiles >= slots and capacity <= 12288) else 4
             sc_sp = max(
-                1, min(max_pages, 32, max(4, slots // max(1, batch * head_tiles)))
+                1, min(max_pages, 32, max(min_sc, slots // max(1, batch * head_tiles)))
             )
             vdim = 512
             if batch * head_tiles >= slots:
                 v_sp = 1
             else:
                 v_sp = max(1, min(max_pages, 16, slots // max(1, batch * head_tiles)))
-        fold = 0
         use_batch_order = 1 < batch <= 256
     per_batch_bytes = estimate_tle_staged_workspace_bytes(
         1, merged_heads, capacity, sc_sp, v_sp, fold, batch >= 64
@@ -338,6 +749,15 @@ def _dense_staged_schedule(
         batch, per_batch_bytes, STAGED_CHUNK_WORKSPACE_BYTES
     )
     return sc_sp, v_sp, vdim, fold, use_batch_order, b_chunk
+
+
+def _has_metax_iglp() -> bool:
+    if tle is None:
+        return False
+    try:
+        return tle.gpu.metax.iglp is not None
+    except AttributeError:
+        return False
 
 
 class TLEFusedDenseHandle(FlashMLAInt8PreparedHandle):
@@ -365,6 +785,7 @@ class TLEFusedDenseHandle(FlashMLAInt8PreparedHandle):
         self.head_tile = head_tile
         self.capacity = tensors[6].shape[1] * 64
         self.layouts = get_metax_tle_layouts()
+        self.use_iglp = head_tile == 16 and _has_metax_iglp()
         if 1 < self.batch <= 256:
             self.batch_order = torch.empty(
                 (self.batch,), dtype=torch.int32, device=tensors[0].device
@@ -374,39 +795,65 @@ class TLEFusedDenseHandle(FlashMLAInt8PreparedHandle):
         if self.batch == 0 or self.heads == 0:
             return self.output, self.lse
         q, qr, kv, kr, qs, ks, table, lengths = self.tensors
+        merged = self.queries * self.heads
+        is_bh32 = self.head_tile == 32
+        lay = self.layouts
         with torch_device_fn.device(q.device):
             self._prepare_batch_order()
-            launch_tle_fused(
-                q=q,
-                qr=qr,
-                kv=kv,
-                kr=kr,
-                qs=qs,
-                ks=ks,
-                selected_scales=None,
-                table=table,
-                lengths=lengths,
-                batch_order=self.batch_order,
-                output=self.output,
-                lse=self.lse,
-                partial=self.partial,
-                stats=self.stats,
-                table_stride=table.stride(0),
-                batch=self.batch,
-                heads=self.heads,
-                queries=self.queries,
-                capacity=self.capacity,
-                splits=self.splits,
-                scale=self.scale,
-                head_tile=self.head_tile,
-                is_sparse=False,
-                uses_raw_indices=False,
-                has_rope=True,
-                causal=self.causal and self.queries > 1,
-                layouts=self.layouts,
-                num_stages=2,
-                pipeline="basic",
+            dense_fused_32kb_w4_kernel[
+                (merged // self.head_tile, self.splits, self.batch)
+            ](
+                q,
+                qr,
+                kv,
+                kr,
+                qs,
+                ks,
+                table,
+                lengths,
+                self.batch_order,
+                self.output if self.splits == 1 else None,
+                self.lse if self.splits == 1 else None,
+                self.partial if self.splits > 1 else None,
+                self.stats if self.splits > 1 else None,
+                table.stride(0),
+                self.batch,
+                self.heads,
+                self.queries,
+                self.splits,
+                self.scale * LOG2E,
+                self.head_tile,
+                self.causal and self.queries > 1,
+                self.batch_order is not None,
+                not is_bh32,
+                self.use_iglp,
+                lay["qk_2x2"] if is_bh32 else lay["qk_4x1"],
+                lay["pv_4x1"],
+                lay["rope_2x2"] if is_bh32 else lay["rope_4x1"],
+                lay["qt_128_2x2"] if is_bh32 else lay["qt_128_4x1"],
+                lay["qrt_2x2"] if is_bh32 else lay["qrt_4x1"],
+                lay["k_sh"],
+                lay["r_sh"],
+                lay["p_sh"],
+                lay["v_lds_128_4x1"],
+                num_warps=4,
+                num_stages=1,
+                pipeline="cpasync",
+                scenario="",
             )
+            if self.splits > 1:
+                merge_tle_fused_1w_kernel[(self.batch, merged)](
+                    self.partial,
+                    self.stats,
+                    self.output,
+                    self.lse,
+                    self.batch,
+                    self.heads,
+                    self.queries,
+                    self.splits,
+                    num_warps=1,
+                    num_stages=1,
+                )
         return self.output, self.lse
 
 
