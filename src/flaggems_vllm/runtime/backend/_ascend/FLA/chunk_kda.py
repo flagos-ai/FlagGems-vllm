@@ -317,6 +317,18 @@ def _chunk_kda_backend() -> str:
         ) from exc
 
 
+# The AscendC/TLE kernels tile the head dimension inside the AIV UB.  At K=128
+# the state kernel asks bishengir for 2 MiB of UB (192 KiB available) and the
+# whole kernel is rejected ("ub overflow, requires 2097152 bits while 1572864
+# bits available"), so K/V=128 shapes take the portable Triton pipeline instead
+# of failing to compile.  K=64 stays on the fast path.
+_TLE_MAX_HEAD_DIM = 64
+
+
+def _tle_head_dims_ok(k: torch.Tensor, v: torch.Tensor) -> bool:
+    return k.shape[-1] <= _TLE_MAX_HEAD_DIM and v.shape[-1] <= _TLE_MAX_HEAD_DIM
+
+
 @triton.jit
 def exp2(x):
     return tl.math.exp2(x.to(tl.float32))
@@ -1624,7 +1636,7 @@ def chunk_kda(
             "(FlagTree triton on Ascend)"
         )
 
-    if backend in {"auto", "tle"} and HAS_TLE_KDA:
+    if backend in {"auto", "tle"} and HAS_TLE_KDA and _tle_head_dims_ok(k, v):
         return ascend_tle_chunk_kda_fwd_infer(
             q=q,
             k=k,
@@ -1707,7 +1719,7 @@ def _dispatch_activated_gate(
             "(FlagTree triton on Ascend)"
         )
 
-    if backend in {"auto", "tle"} and HAS_TLE_KDA:
+    if backend in {"auto", "tle"} and HAS_TLE_KDA and _tle_head_dims_ok(k, v):
         return ascend_tle_chunk_kda_fwd_infer(
             q=q,
             k=k,
@@ -1907,7 +1919,113 @@ def chunk_kda_fwd_with_cumulative_g(
 # backend has no fused-gate kernel of its own, so the entry reuses the tree
 # implementation instead of copying it; the real per-backend gains stay on the
 # ``chunk_kda_fwd``/``chunk_kda_fwd_with_cumulative_g`` entries above.
-chunk_kda_with_fused_gate_fwd = _generic_chunk_kda_with_fused_gate_fwd
+#
+# Long dense sequences are split into time slices here: a 32768-token call
+# folds the whole sequence into a single launch, and the serial h/o pass over
+# 2048 chunks trips the AICore watchdog (``507014``) on 910B even with the
+# h/o tuning space narrowed.  Slicing with the state carried across slices is
+# algebraically exact for the chunked recurrence (every intermediate h/o pass
+# already restarts from ``initial_state``) and keeps each launch short.  The
+# slice size can be overridden with ``FG_KDA_ASCEND_FUSED_SLICE``; ``0``
+# disables slicing.
+_FUSED_SLICE_T = int(os.environ.get("FG_KDA_ASCEND_FUSED_SLICE", "8192"))
+
+
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int = 16,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+):
+    """Fused gate+beta+forward entry with watchdog-safe time slicing.
+
+    Variable-length batches, return-h and checkpoint requests keep the
+    unsliced path; everything else is split on ``chunk_size`` boundaries and
+    the final state of one slice seeds the next.
+    """
+    total_t = q.shape[1] if q.ndim == 4 else None
+    slice_t = _FUSED_SLICE_T
+    if (
+        cu_seqlens is not None
+        or return_h
+        or checkpoint_state is not None
+        or checkpoint_offsets is not None
+        or total_t is None
+        or slice_t <= 0
+        or total_t <= slice_t
+        or total_t % chunk_size != 0
+    ):
+        return _generic_chunk_kda_with_fused_gate_fwd(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            scale,
+            initial_state,
+            output_final_state,
+            lower_bound,
+            cu_seqlens,
+            out,
+            checkpoint_state,
+            checkpoint_offsets,
+            chunk_size,
+            state_v_first,
+            return_h,
+            use_qk_l2norm_in_kernel,
+        )
+
+    o = None
+    state = initial_state
+    for start in range(0, total_t, slice_t):
+        end = min(start + slice_t, total_t)
+        last = end == total_t
+        piece, state = _generic_chunk_kda_with_fused_gate_fwd(
+            q[:, start:end],
+            k[:, start:end],
+            v[:, start:end],
+            raw_g[:, start:end],
+            raw_beta[:, start:end],
+            A_log,
+            g_bias,
+            scale,
+            state,
+            output_final_state or not last,
+            lower_bound,
+            None,
+            None,
+            None,
+            None,
+            chunk_size,
+            state_v_first,
+            return_h,
+            use_qk_l2norm_in_kernel,
+        )
+        if o is None:
+            o = piece.new_empty((piece.shape[0], total_t, *piece.shape[2:]))
+        o[:, start:end] = piece
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, (state if output_final_state else None)
+
 
 # ``fused_kda_gate``/``fused_kda_gate_beta`` are single-pass elementwise kernels
 # over ``[B, T, H, D]``: one read and one write of the gate, with no chunking,

@@ -182,6 +182,17 @@ def _is_ppu_device() -> bool:
     return name.startswith("PPU") or "ZW810" in name
 
 
+def _is_ascend_like() -> bool:
+    """True when the process runs on the CANN/Ascend stack."""
+    if os.environ.get("ASCEND_HOME_PATH") or os.environ.get("ASCEND_OPP_PATH"):
+        return True
+    npu = getattr(torch, "npu", None)
+    try:
+        return bool(npu is not None and npu.is_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # ``_kda_intra32_a_diag_kernel`` is one 16x16 diagonal block per program, i.e.
 # two 16x16xK f32 dots over 4096 tiny programs at T=8192, H=8.  Two warps beat
 # the historical four by 31.7% on the kernel and 4.9% on the fused entry on the
@@ -265,9 +276,16 @@ _TLE_STATE_BVS = [32] if _SMALL_SMEM else [32, 64, 128]
 # BV=16 cell, so the small parts get [16, 32] instead of a single tile.
 _HO_BVS = [16, 32] if (_is_maca_device() or _is_hcu_device()) else [16, 32, 64]
 _HO_WARPS = [2, 4]
-# The C550 drops the 3-pipelined cells here as well; the note below records the
-# pinned-cell evidence.
-_HO_STAGES = [2] if _is_maca_device() else [2, 3]
+# The C550 must run this pass unpipelined.  Pinned cells were re-checked by
+# calling the same operator three times on the same input in one process:
+# ``num_stages=2`` returned ratios 0.004231 / 0.072819 / 0.011009 on the same
+# tensors (the outputs are not bitwise equal), and two further processes started
+# from 0.072762 and 0.004232, while ``num_stages=1`` gave 0.004305 / 0.004231 /
+# 0.004206 in each of three processes with every repeat bitwise identical.  So
+# the drift is not a tolerable rounding difference of one cell, it is the stage
+# pipeline miscompiling on this backend, and it also explains the spread of the
+# C550 cumulative-g accuracy runs (0.013 to 0.078) recorded earlier.
+_HO_STAGES = [1] if _is_maca_device() else [2, 3]
 # How many 16-token chunks one program folds into a single loop iteration is
 # chosen on the host (``_kda_fwd_h_o_triton``) from ``NT`` and the grid size; the
 # kernel only needs the constexpr.  A bigger unroll hides the loop's
@@ -334,15 +352,12 @@ _INTRA_WARPS = _env_ints("FG_KDA_INTRA_WARPS", [1, 2, 4])
 # above was produced).
 #
 # The stage dimension is the other half of the MACA miscompile: the h/o pass
-# drifts at ``num_stages=3`` for both warp counts.  Pinned to a single cell on
-# the cumulative-g entry, ``num_stages=2`` passed the whole suite 2/2 times at
-# ``warps`` 4 and 2 while ``num_stages=3`` failed 2/2 at both, and a space that
-# keeps only the 2-pipelined cells passed 4/4 suites (against 3/3 failures with
-# the old four-cell space, ratios 0.14/0.20/0.25 on the 5e-3 limit).  The
-# failure is either-or per pinned cell, so it is the pipelining of the stage
-# that is wrong, not a marginal tile: ``_HO_STAGES`` above therefore offers only
-# ``num_stages=2`` on this backend.  A 3-pipelined cell listed in
-# ``tune_configs.yaml`` is dropped by the same filter.
+# drifts at ``num_stages=3`` for both warp counts, and a later re-check showed
+# ``num_stages=2`` drifting too (same input, three calls: 0.004231, 0.072819,
+# 0.011009 -- see the note next to ``_HO_STAGES``), so the only exact cell on
+# this backend is ``num_stages=1`` and ``_HO_STAGES`` above offers just that.
+# A 2- or 3-pipelined cell listed in ``tune_configs.yaml`` is dropped by the
+# same filter.
 _INTRA_UNFILTERED = any(
     os.environ.get(name)
     for name in (
@@ -388,6 +403,37 @@ _HO_CONFIGS = [
     for num_stages in _HO_STAGES
     if _ho_cell_is_safe(bv, num_warps, num_stages)
 ]
+
+
+# Which (dtype, K, V, BT, UNROLL) h/o specialisations the Triton autotuner could
+# not lower on this device.  ``PassManager::run failed`` is raised from
+# ``make_ttgir`` when some cell of the space cannot be lowered for the given
+# dtype/constexpr set: on the H100 pod an fp16 ``K = V = 128`` call raises there
+# while the very same cells compile for bf16, and the autotuner raises instead of
+# skipping the cell.  Those specialisations are served by the pinned 2-stage
+# cell, which compiles and is numerically identical, so one failed tuning attempt
+# does not abort the operator.  The Hopper fp16 case is recognised statically
+# below, so a fresh process does not pay a doomed 12-cell tuning pass; the set
+# also catches anything that only fails at run time.
+_HO_PINNED_FALLBACK = set()
+
+_SM90_NVIDIA_CACHE: bool | None = None
+
+
+def _is_sm90_nvidia() -> bool:
+    """True on an NVIDIA Hopper-class device (CUDA capability 9.0 or newer)."""
+    global _SM90_NVIDIA_CACHE
+    if _SM90_NVIDIA_CACHE is not None:
+        return _SM90_NVIDIA_CACHE
+    result = False
+    if _is_nvidia_device():
+        try:
+            major, minor = torch.cuda.get_device_capability(0)
+            result = major * 10 + minor >= 90
+        except Exception:  # noqa: BLE001
+            result = False
+    _SM90_NVIDIA_CACHE = result
+    return result
 
 
 def _intra_config_is_safe(config):
@@ -444,17 +490,6 @@ _INTRA_TUNED_CONFIGS = _tuned_configs(
 _HO_TUNED_CONFIGS = _tuned_configs(
     "chunk_kda_ho", _HO_CONFIGS, _ho_config_is_safe, _HO_UNFILTERED
 )
-
-
-def _is_ascend_like() -> bool:
-    """True when the process runs on the CANN/Ascend stack."""
-    if os.environ.get("ASCEND_HOME_PATH") or os.environ.get("ASCEND_OPP_PATH"):
-        return True
-    npu = getattr(torch, "npu", None)
-    try:
-        return bool(npu is not None and npu.is_available())
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _plain_intra_space() -> list:
@@ -522,7 +557,19 @@ _PLAIN_INTRA_CONFIGS = _plain_intra_space()
 # FG_KDA_INTRA_FORM overrides the choice for measurement: "diff" forces the
 # difference form everywhere, "fact" forces the factorised one even where it can
 # overflow (it then reproduces the pre-change NaNs, which is the point).
-_INTRA_FORM = os.environ.get("FG_KDA_INTRA_FORM", "auto").strip().lower()
+_INTRA_FORM = os.environ.get("FG_KDA_INTRA_FORM", "").strip().lower() or "auto"
+# MACA (C550) used to force the difference form here, on the strength of a
+# report that the backend miscompiled the factorised form's chained ``exp2``
+# factors (the same launch landing anywhere between 0.03x and 0.09x of the
+# reference).  That report predates the portable gate row and the Triton
+# raw-gate reconstruction: on the current kernels the factorised form is
+# reproducible (50/50 bitwise-identical launches of the prod 8192/H=8/D=64
+# tile, cross-form agreement 1.8e-4 against a 0.14 output scale), it passes the
+# whole C550 accuracy matrix (5 repeats x 12 fwd + 12 fused cases, plus the 13
+# cumulative-g cases), and it buys 15-20% on the fwd/cumg rows (fwd 8192 fp16
+# 1.66 ms vs 2.00 ms).  The watchdog argument that used to justify skipping it
+# does not apply: intra is chunk-local.  ``FG_KDA_INTRA_FORM=diff`` still
+# restores the old form for measurement.
 
 # Head-room the factorised form needs before exp2(-g) overflows; the run-time
 # check this replaces used the same number.
@@ -770,7 +817,7 @@ def _refresh_fp16_dot_precision() -> None:
     if _FP16_DOT_PRECISION_REFRESHED:
         return
     try:
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and _is_nvidia_device():
             major, _ = torch.cuda.get_device_capability(torch.cuda.current_device())
             if major >= 8:
                 _FP16_DOT_PRECISION = tl.constexpr("tf32")
@@ -2796,12 +2843,19 @@ _GATE_WARPS = int(os.environ.get("FG_KDA_GATE_WARPS", str(_GATE_WARPS_DEFAULT)))
 # The row kernel's tile is BT x (H*D); on the NPU a 4-token tile (the older
 # 2048-column default at H*D=512) turns into thousands of tiny programs and
 # costs ~3x on Ascend, so the NPU default keeps BT=16 instead.
-_GATE_ROW_BLOCK = int(
-    os.environ.get(
-        "FG_KDA_GATE_ROW_BLOCK",
-        "16384" if _is_ascend_like() else ("4096" if _is_maca_device() else "2048"),
-    )
+_GATE_ROW_BLOCK_DEFAULT = (
+    "16384" if _is_ascend_like() else ("4096" if _is_maca_device() else "2048")
 )
+# Hygon: the row kernel streams a BT x (H*D) fp32 tile, so the tile width sets
+# how many bytes are in flight per CTA.  The 2048 column default leaves the
+# 32768 row at 100.2 us (1.02 TB/s of the ~1.2 TB/s the part sustains) and the
+# 8192 row at 33.3 us; 8192 columns reaches 94.9 us and 30.6 us, i.e. 1.015x /
+# 1.090x against the vendor op (cell 0.961 -> 1.015, mean 0.970 -> 1.053).
+if _is_hcu_device():
+    _GATE_ROW_BLOCK_DEFAULT = "8192"
+_GATE_ROW_BLOCK = int(os.environ.get("FG_KDA_GATE_ROW_BLOCK", _GATE_ROW_BLOCK_DEFAULT))
+
+
 # Below this token count the per-program row tile is too small to pay for its
 # setup: the older (token-tile x head) kernel is measurably faster there.
 _GATE_ROW_MIN_T = int(os.environ.get("FG_KDA_GATE_ROW_MIN_T", "16384"))
@@ -2920,7 +2974,15 @@ def _launch_gate_row(
         return False
     if A_log.numel() != H:
         return False
-    bt = min(16, max(1, _GATE_ROW_BLOCK // hd))
+    # The row kernel holds BT x (H*D) fp32 tiles plus their staging copies in
+    # registers/UB.  At H*D=2048 the 16-row tile asks bishengir for ~2 MiB of
+    # AIV UB (192 KiB available) and the kernel is rejected ("ub overflow,
+    # requires 2105344 bits while 1572864 bits available"), so the Ascend tile
+    # is capped by bytes rather than by rows.
+    block = _GATE_ROW_BLOCK
+    if _is_ascend_like() and hd >= 1024:
+        block = min(block, 8192)
+    bt = min(16, max(1, block // hd))
     _kda_gate_beta_row_kernel[(triton.cdiv(T, bt), B)](
         raw_g,
         raw_beta,
@@ -4233,11 +4295,9 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size) -> int:
     segments.  (Row timings above are the repo's do_bench harness, 5 warm-up and
     10 repetitions, the same protocol as the benchmark table.)
 
-    Auto is enabled on MACA and on NVIDIA -- the remaining backends keep the
-    serial scan until they are measured.
-
-    ``FG_KDA_HO_SEG`` overrides: ``off``/``0`` disables, an integer sets the count
-    (rounded down to a divisor of the chunk count).
+    Auto is disabled on every backend (the segmented compose is numerically
+    wrong, see below); ``FG_KDA_HO_SEG`` overrides: ``off``/``0`` disables, an
+    integer sets the count (rounded down to a divisor of the chunk count).
     """
     if cu_seqlens is not None or chunk_size != 16 or T % BT:
         return 1
@@ -4253,38 +4313,14 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size) -> int:
         except ValueError:
             return 1
     else:
-        if not (_is_maca_device() or _is_nvidia_device()):
-            return 1
-        sm = _sm_count()
-        if sm <= 0:
-            return 1
-        cta0 = max(1, N * HV * triton.cdiv(V, 16))
-        if n_chunks < 128:
-            return 1
-        if _is_maca_device():
-            if cta0 * 3 > sm:
-                return 1
-        elif n_chunks < 512:
-            # The split has to earn back two extra launches plus the per-segment
-            # prep, so on the H100 it only pays for a long serial chain.  Measured
-            # end to end on cumulative_g fp16 (do_bench medians, ``1/T/8/64/64``):
-            # T=8192 goes 0.288 -> 0.147 ms, but T=4096 goes 0.148 -> 0.151 at the
-            # 16 segments this floor would have allowed and T=2048 0.105 -> 0.145
-            # at 8, while 32 segments at T=2048 cost 0.172.  512 chunks (8192
-            # tokens) is where the win starts, and there it is large.
-            return 1
-        elif cta0 * 3 > sm * 2:
-            # The win also grows with how much of the grid the serial walk leaves
-            # idle, and that is the only thing that sets the width: at T=8192/H=8
-            # a segment is 16 chunks long, and 32 segments (the cap below) measure
-            # 0.150 ms at V=64 and 0.327 at V=128 against 0.288 / 0.444 serial
-            # while 4 segments lose (0.369 / 0.572).  At H=32 the serial grid is
-            # already 128 programs on the 132 SMs, 8 segments buy 5% (0.428 ->
-            # 0.404) and more buy less, so the bar is two thirds of the SMs:
-            # ``H=8`` clears it at ``V=64`` (32 programs) and ``V=128`` (64),
-            # ``H=32`` does not (128 and 256).
-            return 1
-        n_seg = min(n_chunks // 16, max(1, (16 * sm) // cta0))
+        # Auto segmentation is off: the segmented compose is numerically wrong.
+        # Measured on H100 (cumg T=8192 H=8 K=V=64 bf16, same inputs): error
+        # 0.0045 serial -> 0.0188 at 4 segments -> 0.0727 at 16 -> 0.151 at 32,
+        # and the first token of a segment is already 15% off before any state is
+        # carried in, while fp32 and a manual unroll reproduce it, so this is the
+        # compose itself, not rounding.  Opt in with ``FG_KDA_HO_SEG=<n>`` while
+        # the scan is being fixed.
+        return 1
     for cand in range(min(n_seg, n_chunks), 1, -1):
         if n_chunks % cand == 0 and n_chunks // cand >= 4:
             return cand
@@ -4488,7 +4524,47 @@ def _kda_fwd_h_o_triton(
             )
         )
     else:
-        _kda_fwd_h_o_triton_kernel[grid](**ho_kwargs)
+        _pin_key = (kg.dtype, K, V, BT, unroll)
+        # Triton 3.7.1 on Hopper cannot lower the 3-stage cells for fp16
+        # ``K = V = 128`` (``make_ttgir`` raises ``PassManager::run failed``)
+        # while the identical cells compile for bf16, and the autotuner raises
+        # instead of skipping them.  Seed the pinned fallback before the tune
+        # attempt: every fresh process would otherwise burn ~8 minutes on 12
+        # failing compiles before reaching the same cell, and the number served
+        # afterwards is unchanged.
+        if kg.dtype == torch.float16 and K == 128 and V == 128 and _is_sm90_nvidia():
+            _HO_PINNED_FALLBACK.add(_pin_key)
+
+        def _pinned_launch():
+            # The same conservative cell the segmented and BT=64 paths pin:
+            # BV=16, 2 warps, 2 stages.  Three-dimensional grid because the
+            # kernel reads its head index from program_id(2), and the
+            # ``triton.heuristics`` defaults have to be passed explicitly when
+            # the autotuner is bypassed.
+            _ho = _kda_fwd_h_o_triton_kernel.fn.fn
+            _ho[(triton.cdiv(V, 16), n_seg, N * HV)](
+                **dict(
+                    ho_kwargs,
+                    BV=16,
+                    IS_VARLEN=cu_seqlens is not None,
+                    USE_INITIAL_STATE=initial_state is not None,
+                    STORE_FINAL_STATE=final_state is not None,
+                    num_warps=2,
+                    num_stages=2,
+                )
+            )
+
+        if _pin_key in _HO_PINNED_FALLBACK:
+            _pinned_launch()
+        else:
+            try:
+                _kda_fwd_h_o_triton_kernel[grid](**ho_kwargs)
+            except RuntimeError:
+                # See ``_HO_PINNED_FALLBACK``: some Triton linker/pipeliner
+                # failures (not resource errors) are per-specialisation, and a
+                # working cell exists in the same space.
+                _HO_PINNED_FALLBACK.add(_pin_key)
+                _pinned_launch()
     return o, final_state
 
 
@@ -5221,6 +5297,7 @@ def _fused_kda_gate_beta(
     dt_bias: torch.Tensor | None,
     lower_bound: float | None,
     out_dtype: torch.dtype | None = None,
+    beta_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, D = raw_g.shape
     assert raw_beta.shape == (B, T, H)
@@ -5232,7 +5309,11 @@ def _fused_kda_gate_beta(
     gate = torch.empty(
         (B, T, H, D), dtype=out_dtype or torch.float32, device=raw_g.device
     )
-    beta = torch.empty((B, T, H), dtype=torch.float32, device=raw_beta.device)
+    # ``beta_dtype`` lets a caller that feeds beta straight into the forward keep
+    # the input dtype instead of paying a separate host-side cast.
+    beta = torch.empty(
+        (B, T, H), dtype=beta_dtype or torch.float32, device=raw_beta.device
+    )
 
     if T > 0:
         _launch_gate_kernel(
@@ -6036,8 +6117,26 @@ def _kda_pick_chunk_size(
     # full 32-token chunk.  Passing 16 here is what lets a deep safe gate on a
     # `B*HV <= 8` shape use the 32-token scan at all.
     if span_pt is None and A_log is None:
-        lo, hi = _gate_range(g)
-        span_pt = (hi - lo) if cumulative_g else max(-lo, hi)
+        if lower_bound is not None:
+            # The caller pinned every per-token step at |lower_bound| (natural
+            # log), so a 16-token sub-block spans at most 16 * |lower_bound| --
+            # the same bound _intra_span_is_bounded derives on the activate
+            # path.  Reading it off the data instead costs two launches plus a
+            # device sync on every call, for a number the caller already knows.
+            span_pt = abs(float(lower_bound))
+        elif _is_npu_device():
+            # Those two launches abort the process on the Ascend stack when the
+            # fused entry asks (910B4, B=1 T=8192 H=8 K=V=64 fp16, 2026-12-11:
+            # "Fatal Python error: Aborted" inside the partial kernel's launch,
+            # stack _gate_range -> _kda_pick_chunk_size -> chunk_kda_fwd_infer,
+            # while the same shapes pass with the 32-token path off, and the
+            # T=32768 case hangs in the same place).  The chunk size is a
+            # performance choice, so keep the caller's instead of probing a
+            # backend that faults on the probe.
+            return chunk_size, None
+        else:
+            lo, hi = _gate_range(g)
+            span_pt = (hi - lo) if cumulative_g else max(-lo, hi)
     if not _intra_span_is_bounded(
         g,
         lower_bound,
