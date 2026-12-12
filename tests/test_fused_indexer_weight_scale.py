@@ -18,6 +18,9 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.ops.fused_indexer_weight_scale import (
+    fused_indexer_weight_scale as generic_fused_indexer_weight_scale,
+)
 
 from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
 from .conftest import QUICK_MODE
@@ -373,7 +376,10 @@ def test_fused_indexer_weight_scale_unsupported(weights_shape, q_scale_shape):
     weights = torch.empty(weights_shape, device=flaggems_vllm.device)
     q_scale = torch.empty(q_scale_shape, device=flaggems_vllm.device)
     expected_error = (
-        ValueError if flaggems_vllm.vendor_name == "metax" else NotImplementedError
+        NotImplementedError
+        if flaggems_vllm.fused_indexer_weight_scale
+        is generic_fused_indexer_weight_scale
+        else ValueError
     )
     with pytest.raises(expected_error):
         flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.125)
@@ -384,7 +390,10 @@ def test_fused_indexer_weight_scale_unsupported_dtype():
     weights = torch.ones((4, 32), dtype=torch.float64, device=flaggems_vllm.device)
     q_scale = torch.ones((4, 32, 1), device=flaggems_vllm.device)
     expected_error = (
-        TypeError if flaggems_vllm.vendor_name == "metax" else NotImplementedError
+        NotImplementedError
+        if flaggems_vllm.fused_indexer_weight_scale
+        is generic_fused_indexer_weight_scale
+        else TypeError
     )
     with pytest.raises(expected_error):
         flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.125)
