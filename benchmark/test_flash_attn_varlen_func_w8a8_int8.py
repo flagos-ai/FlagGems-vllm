@@ -242,6 +242,26 @@ class FlashAttnVarlenInt8Benchmark(FlashAttnVarlenBenchmark):
             )
             yield bf16_args, int8_args
 
+            if vendor_name == "ascend" and (batch, bf16_args[3], bf16_args[5]) == (
+                64,
+                1,
+                4096,
+            ):
+                # Hold values fixed to isolate the cost of the per-block KV layout.
+                block_args = dict(
+                    int8_args[-1],
+                    k_descale=descales[1].contiguous(),
+                    v_descale=descales[2].contiguous(),
+                )
+                block_int8_args = (*int8_args[:-1], block_args)
+                block_bf16_args = (
+                    *bf16_args[:-1],
+                    dict(bf16_args[-1], kv_scale_layout="per_block"),
+                )
+                actual = _varlen_int8(block_bf16_args, block_int8_args)
+                gems_assert_close(actual, baseline, dtype=actual.dtype, atol=0.03)
+                yield block_bf16_args, block_int8_args
+
         for entry in self.captured_shapes:
             captured = build(entry, entry["index"], torch)
             dims = captured["d"]
