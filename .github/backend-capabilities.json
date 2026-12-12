@@ -46,7 +46,10 @@
       ]
     },
     "metax-maca3720": {
-      "auto_select": true
+      "auto_select": true,
+      "tests_allow": [
+        "tests/test_flash_attn_varlen_func_metax_fp32.py"
+      ]
     },
     "metax-maca3810": {
       "tests_allow": [
@@ -54,7 +57,8 @@
         "tests/test_fused_qk_rmsnorm_rope_gate.py",
         "tests/test_fused_qk_norm_rope.py",
         "tests/test_fused_mla_kv_concat.py",
-        "tests/test_fused_q_cutedsl.py"
+        "tests/test_fused_q_cutedsl.py",
+        "tests/test_flash_attn_varlen_func_metax_fp32.py"
       ],
       "benchmarks_enabled": true,
       "benchmarks_allow": [

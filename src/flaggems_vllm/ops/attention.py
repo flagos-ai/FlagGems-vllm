@@ -1443,6 +1443,13 @@ def flash_attn_varlen_func(
     will only attend to keys between
     [i + seqlen_k - seqlen_q - window_size[0], i + seqlen_k - seqlen_q + window_size[1]] inclusive.
 
+    MetaX FP32 supports forward-only FA2 with packed, non-paged Q/K/V and
+    head dimensions 16, 32, 64, 128 or 256. Full bidirectional attention,
+    MQA/GQA and optional softmax LSE are supported. With max_seqlen_q == 1
+    and no ALiBi, causal=True is equivalent to full attention. Other causal
+    masks, local windows, ALiBi, softcap, dropout, split-KV, seqused_k and
+    FA3/context-parallel extensions are unsupported for MetaX FP32.
+
     Arguments:
         q: (total_q, nheads, headdim), where total_q = total number of query tokens in the batch.
         k: (total_k, nheads_k, headdim), where total_k = total number of key tokens in the batch.
@@ -1591,6 +1598,8 @@ def flash_attn_varlen_func(
     if is_metax:
         if fa_version != 2:
             raise NotImplementedError("MetaX varlen attention supports fa_version=2")
+        if q.dtype == torch.float32 and any(x.requires_grad for x in (q, k, v)):
+            raise NotImplementedError("MetaX fp32 attention is forward-only")
         if dropout_p != 0:
             raise NotImplementedError("MetaX varlen attention supports dropout_p=0")
         if return_attn_probs:

@@ -257,11 +257,12 @@ def _copy_or_fill(
     source_offset = tl.full((BLOCK,), 0, tl.int64)
     destination_offset = tl.full((BLOCK,), 0, tl.int64)
     for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-        coordinate = remaining % SHAPE[axis]
-        remaining = remaining // SHAPE[axis]
-        destination_offset += coordinate * DESTINATION_STRIDES[axis]
+        # MetaX Triton 3.0 supports indexing the underlying compile-time tuple.
+        coordinate = remaining % SHAPE.value[axis]
+        remaining = remaining // SHAPE.value[axis]
+        destination_offset += coordinate * DESTINATION_STRIDES.value[axis]
         if not FILL:
-            source_offset += coordinate * SOURCE_STRIDES[axis]
+            source_offset += coordinate * SOURCE_STRIDES.value[axis]
     if FILL:
         value = tl.full((BLOCK,), VALUE, tl.float32)
     else:
