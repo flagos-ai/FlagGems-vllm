@@ -2736,6 +2736,18 @@ ops:
   - Attention
   stages:
   - beta: '3.0'
+- id: paged_kv_block_gather_packed
+  description: Gather a packed token window of BF16 indexer keys directly
+    from a paged KV cache on MetaX.
+  for:
+  - paged attention indexer prefill
+  labels:
+  - fused
+  - attention
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: paged_scatter_triton
   description: 'Scatters token rows into paged caches by slot index in a single kernel,
 
