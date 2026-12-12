@@ -114,6 +114,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.hc_down_silu import hc_down_silu
 from flaggems_vllm.runtime.backend._ascend.ops.hc_expand import hc_expand
 from flaggems_vllm.runtime.backend._ascend.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._ascend.ops.hc_silu import hc_silu
+from flaggems_vllm.runtime.backend._ascend.ops.hc_split_sinkhorn import (
+    hc_split_sinkhorn,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -306,6 +309,7 @@ __all__ = [
     "hc_expand",
     "hc_gate_mix",
     "hc_silu",
+    "hc_split_sinkhorn",
     "ihc_pre",
     "indexer_epilogue",
     "indexer_gemm_score",
