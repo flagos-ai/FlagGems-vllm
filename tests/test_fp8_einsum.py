@@ -181,9 +181,21 @@ def test_accuracy_fp8_einsum(config, block_shape):
         block_size=block_shape,
     )
 
-    ref = torch_fp8_block_einsum_reference(
-        x_data, x_scale, y_data, y_scale, block_shape
-    )
+    # MUSA's full-tensor reference can misaddress rows beyond INT32_MAX.
+    # Split only the independent batch dimension of the reference. The kernel
+    # above must still exercise the full address range in one launch.
+    if flaggems_vllm.vendor_name == "mthreads" and x_data.numel() > 2**31 - 1:
+        ref = torch.cat(
+            [
+                torch_fp8_block_einsum_reference(x, xs, y_data, y_scale, block_shape)
+                for x, xs in zip(x_data.split(2048), x_scale.split(2048))
+            ],
+            dim=0,
+        )
+    else:
+        ref = torch_fp8_block_einsum_reference(
+            x_data, x_scale, y_data, y_scale, block_shape
+        )
 
     torch.cuda.synchronize()
 

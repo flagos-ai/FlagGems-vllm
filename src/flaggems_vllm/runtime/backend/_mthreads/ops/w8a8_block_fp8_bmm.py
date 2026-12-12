@@ -808,8 +808,10 @@ def gemv_fp8(
 ):
     """BLOCK_N columns of one row and batch per program, K in spans of K_BLOCKS
     scale blocks."""
-    batch = tl.program_id(1)
-    row = tl.program_id(2)
+    # Interleaved FP8 inputs can span more than 2**31 elements. Widen before
+    # multiplying by the strides so the address calculation cannot wrap.
+    batch = tl.program_id(1).to(tl.int64)
+    row = tl.program_id(2).to(tl.int64)
     x += row * x_stride_m + batch * x_stride_b
     x_scale += row * x_scale_stride_m + batch * x_scale_stride_b
     y += batch * y_stride_b
