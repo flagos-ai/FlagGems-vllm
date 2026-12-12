@@ -192,7 +192,10 @@ class PrefillBenchmark(Benchmark):
             return reason
         if row.get("config") != config:
             return "offline workload configuration mismatch"
-        protocol = row.get("timing_protocol")
+        entry = data[self.op_name]
+        protocol = row.get("timing_protocol", entry.get("timing_protocol"))
+        if "timing_protocol" in entry and protocol != entry["timing_protocol"]:
+            return "conflicting offline timing protocols"
         if protocol != self.protocol and not (
             self.mode == consts.BenchMode.KERNEL
             and protocol
