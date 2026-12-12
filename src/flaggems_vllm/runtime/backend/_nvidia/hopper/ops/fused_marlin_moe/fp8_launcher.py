@@ -27,6 +27,11 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_asym_
     _hopper_fp8_gateup_silu_asym_kernel,
     _hopper_fp8_gateup_unfused_tma_asym_kernel,
 )
+from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_gluon_kernels import (
+    HAS_GLUON,
+    launch_gluon_fp8_g1,
+    launch_gluon_fp8_g2,
+)
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_kernels import (
     _direct_fp8_down_atomic_kernel,
     _direct_fp8_gateup_silu_kernel,
@@ -34,12 +39,15 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_kerne
     _hopper_fp8_down_kernel,
     _hopper_fp8_gateup_silu_kernel,
     _hopper_fp8_gateup_unfused_kernel,
+    _m1_fp8_down_flat_kernel,
+    _m1_fp8_gateup_silu_flat_kernel,
     _silu_mul_sorted_kernel,
 )
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_pack import (
     FP8_BLOCK_K,
     FP8_GROUP_SIZE,
     get_packed_fp8,
+    get_packed_fp8_gluon,
 )
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.launcher import (
     launch_hopper_moe_sum,
@@ -52,6 +60,8 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack impo
     MAX_WORK_BYTES,
     align256,
     get_current_stream_ptr,
+    get_scratch,
+    get_scratch_view,
     launch_kernel,
 )
 from flaggems_vllm.utils.shape_utils import plan_marlin_token_batch
@@ -167,10 +177,10 @@ def _pick_fp8_hopper_schedule(M: int, E: int, K: int, I: int, top_k: int):
         return 320, 64, True, True, True, False, False, (128, 1, 8, 4, None), (128, 1, 8, st2, None)
 
     # Low-expert medium-high batch (e.g. Mixtral M=256, rpe=64):
-    # Pre-gather A + TMA fused 64+16 avoids both weight re-reads and 2x padding waste.
+    # Pre-gather A + TMA fused 64+16 with evict_first weights and BN2=64 down tile.
     if E <= 32 and 44.0 < rpe <= 100.0:
         st2 = 4 if num_k2_tiles >= 8 else 3
-        return 80, 16, False, True, True, False, False, (64, 1, 4, 5, None), (128, 1, 8, st2, None)
+        return 80, 16, False, True, True, False, True, (64, 1, 4, 5, None), (64, 1, 4, st2, None)
 
     # Low-expert medium batch (e.g. Mixtral M=128, rpe=32): hoisted 32+16=48 super-block.
     if E <= 32 and M <= 512 and 22.0 < rpe <= 44.0:
@@ -223,8 +233,11 @@ def _pick_fp8_hopper_schedule(M: int, E: int, K: int, I: int, top_k: int):
             bn2, nw2, st2, mr2 = 128, 4, 3, 128
     elif block_m == 32:
         bn1, nw1, st1, mr1 = 64, 4, 3 if use_dp else 4, None
-        # Leaving maxnreg=None lets ptxas keep 64 regs instead of expanding to 96.
-        bn2, nw2, st2, mr2 = 128, 8, 3 if (use_dp or num_k2_tiles <= 4) else 4, None
+        if E < 32 and K % 256 == 0:
+            bn2, nw2, st2, mr2 = 256, 4, 3, None
+        else:
+            # Leaving maxnreg=None lets ptxas keep 64 regs instead of expanding to 96.
+            bn2, nw2, st2, mr2 = 128, 8, 3 if (use_dp or num_k2_tiles <= 4) else 4, None
     elif block_m == 64:
         bn1, nw1, st1, mr1 = 64, 4, 3 if use_dp else 4, None
         bn2, nw2, st2 = 128, 8, 3 if (use_dp or num_k2_tiles <= 4) else 4
@@ -433,7 +446,7 @@ def _run_hopper_fp8_chunk(
     else:
         grid1 = (triton.cdiv(EM, block_m) * triton.cdiv(I, bn1),)
         g1_tail = (
-            (False if use_tma else use_ev, False if use_tma else use_pdl_grp, use_tma)
+            (use_ev, False if use_tma else use_pdl_grp, use_tma)
             if is_asym
             else (use_dp, use_ev, use_pdl_grp)
         )
@@ -470,7 +483,7 @@ def _run_hopper_fp8_chunk(
         cache3 = torch.empty((M, top_k, K), dtype=dtype, device=dev)
 
     g2_tail = (
-        (False if use_tma else use_ev, False if use_tma else use_pdl_grp, use_tma)
+        (use_ev, False if use_tma else use_pdl_grp, use_tma)
         if is_asym
         else (use_dp, use_ev, use_pdl_grp)
     )
@@ -502,6 +515,291 @@ def _run_hopper_fp8_chunk(
     launch_hopper_moe_sum(
         cache3, out_hidden_states, M, K, top_k, dev_idx, dtype,
         256 if K <= 4096 else 512, 4, use_pdl_grp, stream_ptr,
+    )
+
+
+def _can_use_m1_flat_fp8(M: int, E: int, K: int, I: int, top_k: int) -> bool:
+    return (
+        M == 1
+        and E >= 64
+        and K <= 4096
+        and K % 512 == 0
+        and 1024 <= I <= 2048
+        and I % 1024 == 0
+        and top_k <= 16
+    )
+
+
+def _can_use_gluon_fp8(
+    m: int,
+    E: int,
+    K: int,
+    I: int,
+    top_k: int,
+    dtype: torch.dtype,
+    capturing: bool,
+    w2: torch.Tensor,
+) -> bool:
+    if not HAS_GLUON or dtype != torch.bfloat16 or capturing:
+        return False
+    rpe = (m * top_k) / max(E, 1)
+    return (
+        E <= 32
+        and rpe > 100.0
+        and m <= 4096
+        and K >= 256
+        and K % 128 == 0
+        and I >= 256
+        and I % 128 == 0
+        and w2.data_ptr() % 16 == 0
+        and _fp8_chunk_workspace_bytes(m, E, K, I, top_k, 288, False, True) <= MAX_WORK_BYTES
+    )
+
+
+def _run_m1_flat_fp8(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    out_hidden_states: torch.Tensor,
+    K: int,
+    I: int,
+    stream_ptr: int,
+    capturing: bool,
+) -> None:
+    """Run raw-FP8 K-contiguous M=1 GEMV (zero packing, zero atomics, PDL overlap)."""
+    top_k = topk_ids.size(1)
+    dev = hidden_states.device
+    dev_idx = dev.index
+    dtype = hidden_states.dtype
+    is_fp16 = dtype == torch.float16
+    ids_flat = topk_ids.reshape(-1)
+    wts_flat = topk_weights.reshape(-1)
+
+    inter_nbytes = top_k * I * 2
+    scratch = get_scratch(dev, stream_ptr, align256(inter_nbytes), capturing)
+    inter = get_scratch_view(
+        dev_idx, stream_ptr, scratch, 0, (top_k, I), dtype, inter_nbytes
+    )
+
+    bn1, bk1, nw1, st1 = 8, 512, 8, 3
+    bn2, bk2, nw2, st2 = 4, 1024, 4, 3
+    launch_kernel(
+        _m1_fp8_gateup_silu_flat_kernel,
+        (
+            "m1_fp8_flat_g1",
+            dev_idx,
+            is_fp16,
+            w1_scale.dtype,
+            ids_flat.dtype,
+            I,
+            K,
+            bn1,
+            bk1,
+            hidden_states.data_ptr() % 16 == 0,
+            w1.data_ptr() % 16 == 0,
+            w1_scale.data_ptr() % 16 == 0,
+            inter.data_ptr() % 16 == 0,
+            ids_flat.data_ptr() % 16 == 0,
+        ),
+        (top_k, triton.cdiv(I, bn1)),
+        (
+            hidden_states,
+            w1,
+            w1_scale,
+            inter,
+            ids_flat,
+            I,
+            K,
+            w1.stride(0),
+            w1.stride(1),
+            w1_scale.stride(0),
+            w1_scale.stride(1),
+            bn1,
+            bk1,
+            is_fp16,
+            True,
+        ),
+        stream_ptr=stream_ptr,
+        num_warps=nw1,
+        num_stages=st1,
+        launch_pdl=True,
+    )
+    launch_kernel(
+        _m1_fp8_down_flat_kernel,
+        (
+            "m1_fp8_flat_g2",
+            dev_idx,
+            is_fp16,
+            w2_scale.dtype,
+            ids_flat.dtype,
+            wts_flat.dtype,
+            K,
+            I,
+            top_k,
+            bn2,
+            bk2,
+            inter.data_ptr() % 16 == 0,
+            w2.data_ptr() % 16 == 0,
+            w2_scale.data_ptr() % 16 == 0,
+            out_hidden_states.data_ptr() % 16 == 0,
+            ids_flat.data_ptr() % 16 == 0,
+            wts_flat.data_ptr() % 16 == 0,
+        ),
+        (triton.cdiv(K, bn2),),
+        (
+            inter,
+            w2,
+            w2_scale,
+            out_hidden_states,
+            ids_flat,
+            wts_flat,
+            K,
+            I,
+            top_k,
+            w2.stride(0),
+            w2.stride(1),
+            w2_scale.stride(0),
+            w2_scale.stride(1),
+            bn2,
+            bk2,
+            is_fp16,
+            True,
+        ),
+        stream_ptr=stream_ptr,
+        num_warps=nw2,
+        num_stages=st2,
+        launch_pdl=True,
+    )
+
+
+def _run_hopper_fp8_gluon_chunk(
+    hidden_states: torch.Tensor,
+    w2: torch.Tensor,
+    gluon_packed,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    out_hidden_states: torch.Tensor,
+    E: int,
+    K: int,
+    I: int,
+    stream_ptr: int,
+    capturing: bool,
+) -> None:
+    """Run persistent warp-specialized Gluon SS 256+32 FP8 MoE for compute-bound batches."""
+    M = hidden_states.size(0)
+    top_k = topk_ids.size(1)
+    num_routes = M * top_k
+    dev = hidden_states.device
+    dev_idx = dev.index
+    dtype = hidden_states.dtype
+    w1_g8u8_u32, sc1_32, sc2_32 = gluon_packed
+    w2_u32 = w2.reshape(E * K, I).view(torch.uint8).view(torch.uint32)
+
+    ids_flat = topk_ids.reshape(-1)
+    weights_flat = topk_weights.reshape(-1)
+    x_s0 = hidden_states.stride(0)
+    x_al = hidden_states.data_ptr() % 16 == 0
+    ids_al = ids_flat.data_ptr() % 16 == 0
+
+    _ensure_tma_allocator()
+    exp_pow2 = triton.next_power_of_2(max(E, 16))
+    use_1cta_align = num_routes <= 2048 and exp_pow2 <= 1024
+    EM, sorted_token_ids, expert_ids, num_tokens_post_padded, inter, cache3 = (
+        prepare_hopper_routing_and_scratch(
+            dev,
+            dev_idx,
+            stream_ptr,
+            capturing,
+            ids_flat,
+            ids_al,
+            dtype,
+            M,
+            E,
+            K,
+            I,
+            top_k,
+            288,
+            inter_rows_is_em=True,
+            use_1cta_align=use_1cta_align,
+            use_pdl_grp=False,
+            stage_br=1024,
+        )
+    )
+
+    a_sorted = torch.empty((EM, K), dtype=dtype, device=dev)
+    bk_g = 1024 if K >= 1024 else 512
+    launch_kernel(
+        _gather_a_sorted_kernel,
+        ("fp8_gather_a", dev_idx, False, K, top_k, bk_g, x_al, x_s0 % 16 == 0),
+        (EM, triton.cdiv(K, bk_g)),
+        (
+            hidden_states,
+            sorted_token_ids,
+            num_tokens_post_padded,
+            a_sorted,
+            num_routes,
+            x_s0,
+            K,
+            top_k,
+            bk_g,
+            False,
+        ),
+        stream_ptr=stream_ptr,
+        num_warps=8,
+        num_stages=1,
+    )
+
+    launch_gluon_fp8_g1(
+        a_sorted,
+        w1_g8u8_u32,
+        sc1_32,
+        inter,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        EM,
+        num_routes,
+        E,
+        I,
+        K,
+        dev_idx,
+    )
+    del a_sorted
+    if cache3 is None:
+        cache3 = torch.empty((M, top_k, K), dtype=dtype, device=dev)
+
+    launch_gluon_fp8_g2(
+        inter,
+        w2_u32,
+        sc2_32,
+        cache3,
+        weights_flat,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        EM,
+        num_routes,
+        E,
+        K,
+        I,
+        dev_idx,
+    )
+    launch_hopper_moe_sum(
+        cache3,
+        out_hidden_states,
+        M,
+        K,
+        top_k,
+        dev_idx,
+        dtype,
+        256 if K <= 4096 else 512,
+        4,
+        False,
+        stream_ptr,
     )
 
 
@@ -555,9 +853,16 @@ def fused_marlin_moe_w8a16_fp8_hopper(
         )
         stream_ptr = get_current_stream_ptr(dev_idx)
         capturing = torch.cuda.is_current_stream_capturing()
-        packed = get_packed_fp8(
-            w1, w2, w1_scale, w2_scale, dtype, stream_ptr, capturing
-        )
+
+        if _can_use_m1_flat_fp8(M, E, K, I, top_k):
+            _run_m1_flat_fp8(
+                hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids,
+                out_buf, K, I, stream_ptr, capturing,
+            )
+            if need_copy and destination is not None:
+                destination.copy_(out_buf)
+                return destination
+            return out_buf
 
         if (M * top_k + E * 320) * (3 * I + K) * 2 <= MAX_WORK_BYTES - (64 << 20):
             max_chunk_m = M
@@ -576,6 +881,34 @@ def fused_marlin_moe_w8a16_fp8_hopper(
             max_chunk_m = plan_marlin_token_batch(
                 M, _fp8_workspace_bytes, MAX_WORK_BYTES, backend_name="NVIDIA Hopper W8A16 FP8"
             )
+
+        gluon_packed = (
+            get_packed_fp8_gluon(w1, w2, w1_scale, w2_scale, stream_ptr)
+            if _can_use_gluon_fp8(min(M, max_chunk_m), E, K, I, top_k, dtype, capturing, w2)
+            else None
+        )
+        if gluon_packed is not None:
+            if M <= max_chunk_m:
+                _run_hopper_fp8_gluon_chunk(
+                    hidden_states, w2, gluon_packed, topk_weights, topk_ids, out_buf,
+                    E, K, I, stream_ptr, capturing,
+                )
+            else:
+                for start in range(0, M, max_chunk_m):
+                    end = min(start + max_chunk_m, M)
+                    _run_hopper_fp8_gluon_chunk(
+                        hidden_states[start:end], w2, gluon_packed,
+                        topk_weights[start:end], topk_ids[start:end], out_buf[start:end],
+                        E, K, I, stream_ptr, capturing,
+                    )
+            if need_copy and destination is not None:
+                destination.copy_(out_buf)
+                return destination
+            return out_buf
+
+        packed = get_packed_fp8(
+            w1, w2, w1_scale, w2_scale, dtype, stream_ptr, capturing
+        )
         if M <= max_chunk_m:
             _run_hopper_fp8_chunk(
                 hidden_states, packed, topk_weights, topk_ids, out_buf,

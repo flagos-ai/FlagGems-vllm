@@ -800,3 +800,151 @@ def _hopper_fp8_down_kernel(
     )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+# ============================================================================
+# Raw-FP8 M=1 flat GEMV kernels (zero weight packing, zero atomics, PDL overlap)
+# ============================================================================
+@triton.jit
+def _m1_fp8_gateup_silu_flat_kernel(
+    x_ptr,
+    w1_ptr,
+    s1_ptr,
+    inter_ptr,
+    topk_ids_ptr,
+    I: tl.constexpr,
+    K: tl.constexpr,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    IS_FP16: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """M=1 raw-FP8 K-contiguous Gate/Up + SwiGLU GEMV with zero weight repacking."""
+    compute_type: tl.constexpr = tl.float16 if IS_FP16 else tl.bfloat16
+    pid_r = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    off_e = tl.load(topk_ids_ptr + pid_r).to(tl.int64)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    n_mask = offs_n < I
+    offs_k = tl.arange(0, BK)
+    GROUPS: tl.constexpr = BK // 128
+
+    wg_base = w1_ptr + off_e * stride_we + offs_n[:, None].to(tl.int64) * stride_wn
+    wu_base = wg_base + I * stride_wn
+    sg_base = s1_ptr + off_e * stride_se + offs_n[:, None].to(tl.int64) * stride_sn
+    su_base = sg_base + I * stride_sn
+
+    acc_g = tl.zeros((BN,), dtype=tl.float32)
+    acc_u = tl.zeros((BN,), dtype=tl.float32)
+    for g in range(0, K // BK):
+        k_off = g * BK + offs_k
+        xv3 = tl.reshape(
+            tl.load(x_ptr + k_off, eviction_policy="evict_last").to(tl.float32),
+            (1, GROUPS, 128),
+        )
+        wg3 = tl.reshape(
+            tl.load(
+                wg_base + k_off[None, :],
+                mask=n_mask[:, None],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32),
+            (BN, GROUPS, 128),
+        )
+        wu3 = tl.reshape(
+            tl.load(
+                wu_base + k_off[None, :],
+                mask=n_mask[:, None],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32),
+            (BN, GROUPS, 128),
+        )
+        offs_g = g * GROUPS + tl.arange(0, GROUPS)
+        sg = tl.load(sg_base + offs_g[None, :], mask=n_mask[:, None], other=0.0).to(
+            tl.float32
+        )
+        su = tl.load(su_base + offs_g[None, :], mask=n_mask[:, None], other=0.0).to(
+            tl.float32
+        )
+        acc_g += tl.sum(tl.sum(wg3 * xv3, axis=2) * sg, axis=1)
+        acc_u += tl.sum(tl.sum(wu3 * xv3, axis=2) * su, axis=1)
+
+    tl.store(
+        inter_ptr + pid_r.to(tl.int64) * I + offs_n,
+        _swiglu(acc_g, acc_u).to(compute_type),
+        mask=n_mask,
+    )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def _m1_fp8_down_flat_kernel(
+    inter_ptr,
+    w2_ptr,
+    s2_ptr,
+    out_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    K: tl.constexpr,
+    I: tl.constexpr,
+    TOP_K: tl.constexpr,
+    stride_we,
+    stride_wn,
+    stride_se,
+    stride_sn,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    IS_FP16: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """M=1 raw-FP8 K-contiguous Down GEMV summing all top-k routes without atomics."""
+    compute_type: tl.constexpr = tl.float16 if IS_FP16 else tl.bfloat16
+    pid_n = tl.program_id(0)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    n_mask = offs_n < K
+    offs_k = tl.arange(0, BK)
+    GROUPS: tl.constexpr = BK // 128
+    CHUNKS: tl.constexpr = I // BK
+    acc = tl.zeros((BN,), dtype=tl.float32)
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+
+    # Static unroll keeps off_e loop-invariant inside each route so Triton pipelines K-loads.
+    for r in tl.static_range(TOP_K):
+        off_e = tl.load(topk_ids_ptr + r).to(tl.int64)
+        rw = tl.load(topk_weights_ptr + r).to(tl.float32)
+        w_base = w2_ptr + off_e * stride_we + offs_n[:, None].to(tl.int64) * stride_wn
+        s_base = s2_ptr + off_e * stride_se + offs_n[:, None].to(tl.int64) * stride_sn
+        acc_r = tl.zeros((BN,), dtype=tl.float32)
+        for g in range(0, CHUNKS):
+            k_off = g * BK + offs_k
+            av3 = tl.reshape(
+                tl.load(inter_ptr + r * I + k_off, eviction_policy="evict_last").to(
+                    tl.float32
+                ),
+                (1, GROUPS, 128),
+            )
+            w3 = tl.reshape(
+                tl.load(
+                    w_base + k_off[None, :],
+                    mask=n_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32),
+                (BN, GROUPS, 128),
+            )
+            offs_g = g * GROUPS + tl.arange(0, GROUPS)
+            sc = tl.load(s_base + offs_g[None, :], mask=n_mask[:, None], other=0.0).to(
+                tl.float32
+            )
+            acc_r += tl.sum(tl.sum(w3 * av3, axis=2) * sc, axis=1)
+        acc += acc_r * rw
+
+    tl.store(out_ptr + offs_n, acc.to(compute_type), mask=n_mask)
