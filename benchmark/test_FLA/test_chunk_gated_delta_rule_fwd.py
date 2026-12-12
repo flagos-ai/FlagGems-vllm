@@ -14,6 +14,7 @@
 
 import os
 from contextlib import contextmanager
+from functools import partial
 
 import pytest
 import torch
@@ -113,4 +114,54 @@ def test_perf_chunk_gated_delta_rule_fwd():
         torch_op=_native_gdn_fwd,
     )
     bench.set_gems(_optimized_gdn_fwd)
+    bench.run()
+
+
+class MetaXChunkMetadataBenchmark(Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(256, 2), (2048, 4), (8192, 4)]
+        self.shape_desc = "tokens, requests"
+
+    def get_input_iter(self, dtype):
+        from flaggems_vllm.ops.FLA.index import (
+            prepare_chunk_indices,
+            prepare_chunk_offsets,
+        )
+
+        for tokens, n in self.shapes:
+            ends = [64 * i for i in range(n)] + [tokens]
+            cu = torch.tensor(ends, dtype=torch.int32, device=self.device)
+            indices = prepare_chunk_indices(cu, 64)
+            offsets = prepare_chunk_offsets(cu, 64)
+            q = torch.randn(1, tokens, 2, 128, device=self.device, dtype=dtype) * 0.05
+            k = torch.randn_like(q) * 0.05
+            v = torch.randn(1, tokens, 6, 128, device=self.device, dtype=dtype) * 0.05
+            g = -torch.rand(1, tokens, 6, device=self.device) * 0.1
+            beta = torch.rand_like(g, dtype=dtype)
+            state = torch.zeros(n, 6, 128, 128, device=self.device)
+            hint = 1 if n == 2 else 3
+            yield q, k, v, g, beta, 128**-0.5, state, True, cu, indices, offsets, hint
+
+
+@pytest.mark.chunk_gated_delta_rule_fwd
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX GDN metadata")
+def test_metax_gdn_metadata_benchmark():
+    """Compare legacy skew readback with the host hint using operator timing."""
+    from flaggems_vllm.runtime.backend._metax.ops.gdn_chunk import (
+        chunk_gated_delta_rule_fwd,
+    )
+
+    def run(*args, use_hint):
+        offsets, hint = args[-2:]
+        # A new view models a fresh scheduler step without allocating/copying.
+        return chunk_gated_delta_rule_fwd(
+            *args[:-2], offsets.view_as(offsets), hint if use_hint else None
+        )
+
+    bench = MetaXChunkMetadataBenchmark(
+        op_name="chunk_gated_delta_rule_fwd",
+        torch_op=partial(run, use_hint=False),
+        dtypes=[torch.bfloat16],
+    )
+    bench.set_gems(partial(run, use_hint=True))
     bench.run()
