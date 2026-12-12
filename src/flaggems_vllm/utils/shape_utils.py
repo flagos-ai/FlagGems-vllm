@@ -34,6 +34,14 @@ def bracket_next_power_of_2(N, lower, upper):
     return min(max(triton.next_power_of_2(N), lower), upper)
 
 
+def marlin_scale_shapes(experts, hidden, intermediate, group_size):
+    """Output-major gate/up and down scale banks; -1 means one scale per channel."""
+    return (
+        (experts, 2 * intermediate, 1 if group_size == -1 else hidden // group_size),
+        (experts, hidden, 1 if group_size == -1 else intermediate // group_size),
+    )
+
+
 def broadcast(s1: Shape, s2: Shape) -> Shape:
     _s1, _s2 = s1, s2
     r1 = len(s1)
