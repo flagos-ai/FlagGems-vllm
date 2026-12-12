@@ -74,6 +74,9 @@ from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._metax.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._metax.ops.mhc_pre_broadcast import mhc_pre_broadcast
+from flaggems_vllm.runtime.backend._metax.ops.moe_align_block_size import (
+    moe_align_block_size,
+)
 from flaggems_vllm.runtime.backend._metax.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._metax.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._metax.ops.per_token_group_quant_fp8 import (
@@ -145,6 +148,7 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "mhc_pre_broadcast",
+    "moe_align_block_size",
     "moe_permute",
     "moe_unpermute",
     "per_token_group_quant_fp8",
