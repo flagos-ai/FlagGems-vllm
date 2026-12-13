@@ -19,7 +19,7 @@ from __future__ import annotations
 import weakref
 from collections import OrderedDict, defaultdict
 from threading import RLock
-from typing import Dict, Optional, Tuple
+from typing import Dict, NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -51,6 +51,15 @@ _SCRATCH_VIEW_CACHE: Dict[Tuple[object, ...], torch.Tensor] = {}
 _BARRIER_CACHE: Dict[Tuple[int, int], torch.Tensor] = {}
 
 
+class PackedBank(NamedTuple):
+    sources: tuple
+    signature: tuple
+    packed: tuple
+    stream_ptr: int
+    ready: torch.cuda.Event
+    nbytes: int
+
+
 class PackCache:
     """Per-device LRU shared by all quantization formats. A larger bank lives alone."""
 
@@ -72,28 +81,30 @@ class PackCache:
         with self.lock:
             banks = self.banks[device]
             entry = banks.get(key)
-            if entry is not None:
-                refs, stamp, packed, owner, ready, _ = entry
-                if stamp == signature and all(
-                    ref() is t for ref, t in zip(refs, tensors)
-                ):
-                    banks.move_to_end(key)
-                    if owner != stream_ptr:
-                        stream = torch.cuda.current_stream(device)
-                        stream.wait_event(ready)
-                        # Eviction may happen on the producer before this consumer finishes.
-                        for buf in packed[:4]:
-                            if isinstance(buf, torch.Tensor):
-                                buf.record_stream(stream)
-                    return packed
-                del banks[key]
-                del packed, entry
+            if (
+                entry is not None
+                and entry.signature == signature
+                and all(ref() is t for ref, t in zip(entry.sources, tensors))
+            ):
+                banks.move_to_end(key)
+            else:
+                banks.pop(key, None)
+                entry = None
+                # Reserve space before packing, including expanded scale words.
+                required = sum(t.nbytes for t in tensors[:2]) + sum(
+                    4 * t.numel() for t in tensors[2:]
+                )
+                self.trim(banks, required)
 
-            # Bound peak allocation before packing, including expanded scale words.
-            required = sum(t.nbytes for t in tensors[:2]) + sum(
-                4 * t.numel() for t in tensors[2:]
-            )
-            self.trim(banks, required)
+        if entry is not None:
+            if entry.stream_ptr != stream_ptr:
+                stream = torch.cuda.current_stream(device)
+                stream.wait_event(entry.ready)
+                # Eviction on the producer must not recycle a consumer's buffers.
+                for buf in entry.packed[:4]:
+                    if isinstance(buf, torch.Tensor):
+                        buf.record_stream(stream)
+            return entry.packed
 
         packed = pack(False)
         if packed is None:
@@ -105,7 +116,7 @@ class PackCache:
         def release(ref):
             with self.lock:
                 current = banks.get(key)
-                if current is not None and any(r is ref for r in current[0]):
+                if current is not None and any(r is ref for r in current.sources):
                     del banks[key]
 
         refs = tuple(weakref.ref(t, release) for t in tensors)
@@ -113,16 +124,16 @@ class PackCache:
             # Other threads may have completed another pack while the kernels compiled.
             banks.pop(key, None)
             self.trim(banks, size)
-            banks[key] = (refs, signature, packed, stream_ptr, ready, size)
+            banks[key] = PackedBank(refs, signature, packed, stream_ptr, ready, size)
         return packed
 
     @staticmethod
     def trim(banks, required):
-        used = sum(entry[-1] for entry in banks.values())
+        used = sum(entry.nbytes for entry in banks.values())
         while banks and (
             len(banks) >= PACK_CACHE_ENTRIES or used + required > PACK_CACHE_BYTES
         ):
-            used -= banks.popitem(last=False)[1][-1]
+            used -= banks.popitem(last=False)[1].nbytes
 
 
 PACK_CACHE = PackCache()

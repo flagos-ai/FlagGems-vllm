@@ -1663,7 +1663,7 @@ def test_fused_marlin_moe_packed_bank_reuse(monkeypatch):
     assert packed(0) is first
     assert packed(1) is not second
     torch.cuda.current_stream().wait_stream(stream)
-    torch.testing.assert_close(copied, first, rtol=0, atol=0)
+    gems_assert_equal(copied, to_reference(first))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
