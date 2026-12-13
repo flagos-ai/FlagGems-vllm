@@ -232,10 +232,10 @@ class MatmulPersistentBenchmark(base.Benchmark):
 def test_matmul_persistent_benchmark():
     if gems.vendor_name == "ascend":
         assert torch.npu.is_available(), "Ascend NPU is unavailable"
-    elif gems.vendor_name in ("nvidia", "hygon"):
+    elif gems.vendor_name in ("nvidia", "hygon", "metax"):
         assert torch.cuda.is_available(), gems.vendor_name + " GPU is unavailable"
     else:
-        pytest.skip("NVIDIA CUDA, Ascend NPU or Hygon DCU required")
+        pytest.skip("NVIDIA CUDA, Ascend NPU, Hygon DCU or MetaX GPU required")
     bench = MatmulPersistentBenchmark(
         op_name=workload.OP_NAME,
         torch_op=_native_reference(),
