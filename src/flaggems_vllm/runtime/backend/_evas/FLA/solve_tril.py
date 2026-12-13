@@ -45,8 +45,8 @@ def _solve_tril_16x16_local(
     Ai,
     cu_seqlens,
     chunk_indices,
-    TOTAL_T: tl.constexpr,
-    B: tl.constexpr,
+    TOTAL_T,
+    B,
     H: tl.constexpr,
     BT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -54,7 +54,7 @@ def _solve_tril_16x16_local(
     i_t,
     i_bh,
 ):
-    CAPACITY: tl.constexpr = B * TOTAL_T if IS_VARLEN else TOTAL_T
+    CAPACITY = B * TOTAL_T if IS_VARLEN else TOTAL_T
     i_bh = tl.minimum(tl.maximum(i_bh, 0), B * H - 1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
@@ -71,9 +71,8 @@ def _solve_tril_16x16_local(
         T = eos - bos
     else:
         T = TOTAL_T
-        bos = i_b.to(tl.int64) * T
+        bos = i_b * T
         eos = bos + T
-    bos = bos.to(tl.int64)
     i_t = tl.minimum(tl.maximum(i_t, 0), tl.maximum(tl.cdiv(CAPACITY, BT) - 1, 0))
     o_i = tl.arange(0, 16)
     m_A = o_i[:, None] > o_i[None, :]
@@ -109,14 +108,14 @@ def _solve_tril_16x16_local(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["T", "B"])
 def solve_tril_16x16_kernel(
     A,
     Ai,
     cu_seqlens,
     chunk_indices,
-    T: tl.constexpr,
-    B: tl.constexpr,
+    T,
+    B,
     H: tl.constexpr,
     BT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -145,8 +144,8 @@ def _merge_16x16_to_32x32_inverse_local(
     Ai,
     cu_seqlens,
     chunk_indices,
-    TOTAL_T: tl.constexpr,
-    B: tl.constexpr,
+    TOTAL_T,
+    B,
     H: tl.constexpr,
     BT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -154,7 +153,7 @@ def _merge_16x16_to_32x32_inverse_local(
     i_t,
     i_bh,
 ):
-    CAPACITY: tl.constexpr = B * TOTAL_T if IS_VARLEN else TOTAL_T
+    CAPACITY = B * TOTAL_T if IS_VARLEN else TOTAL_T
     i_bh = tl.minimum(tl.maximum(i_bh, 0), B * H - 1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
@@ -171,10 +170,9 @@ def _merge_16x16_to_32x32_inverse_local(
         T = eos - bos
     else:
         T = TOTAL_T
-        bos = i_b.to(tl.int64) * T
+        bos = i_b * T
         eos = bos + T
 
-    bos = bos.to(tl.int64)
     i_t = tl.minimum(tl.maximum(i_t, 0), tl.maximum(tl.cdiv(CAPACITY, BT) - 1, 0))
     o_i = tl.arange(0, 16)
     m_A = o_i[:, None] > o_i[None, :]
@@ -249,14 +247,14 @@ def _merge_16x16_to_32x32_inverse_local(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["T", "B"])
 def merge_16x16_to_32x32_inverse_kernel(
     A,
     Ai,
     cu_seqlens,
     chunk_indices,
-    T: tl.constexpr,
-    B: tl.constexpr,
+    T,
+    B,
     H: tl.constexpr,
     BT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -285,8 +283,8 @@ def _merge_16x16_to_64x64_inverse_local(
     Ai,
     cu_seqlens,
     chunk_indices,
-    TOTAL_T: tl.constexpr,
-    B: tl.constexpr,
+    TOTAL_T,
+    B,
     H: tl.constexpr,
     BT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -294,7 +292,7 @@ def _merge_16x16_to_64x64_inverse_local(
     i_t,
     i_bh,
 ):
-    CAPACITY: tl.constexpr = B * TOTAL_T if IS_VARLEN else TOTAL_T
+    CAPACITY = B * TOTAL_T if IS_VARLEN else TOTAL_T
     i_bh = tl.minimum(tl.maximum(i_bh, 0), B * H - 1)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
@@ -311,10 +309,9 @@ def _merge_16x16_to_64x64_inverse_local(
         T = eos - bos
     else:
         T = TOTAL_T
-        bos = i_b.to(tl.int64) * T
+        bos = i_b * T
         eos = bos + T
 
-    bos = bos.to(tl.int64)
     i_t = tl.minimum(tl.maximum(i_t, 0), tl.maximum(tl.cdiv(CAPACITY, BT) - 1, 0))
     o_i = tl.arange(0, 16)
     m_A = o_i[:, None] > o_i[None, :]
@@ -528,14 +525,14 @@ def _merge_16x16_to_64x64_inverse_local(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["T", "B"])
 def merge_16x16_to_64x64_inverse_kernel(
     A,
     Ai,
     cu_seqlens,
     chunk_indices,
-    T: tl.constexpr,
-    B: tl.constexpr,
+    T,
+    B,
     H: tl.constexpr,
     BT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
@@ -563,6 +560,7 @@ def solve_tril(
     A: torch.Tensor,
     cu_seqlens: torch.Tensor | None = None,
     output_dtype: torch.dtype = torch.float,
+    chunk_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
     Compute the inverse of the matrix I + A
@@ -585,9 +583,8 @@ def solve_tril(
     output_dtype = A.dtype if output_dtype is None else output_dtype
 
     B, T, H, BT = A.shape
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
-    )
+    if cu_seqlens is not None and chunk_indices is None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = len(chunk_indices) if cu_seqlens is not None else triton.cdiv(T, BT)
 
     Ai = torch.zeros_like(A, dtype=output_dtype)

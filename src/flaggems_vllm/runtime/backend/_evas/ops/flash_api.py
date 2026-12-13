@@ -569,7 +569,11 @@ def _mha_varlan_fwd_evas(
             softmax_lse.fill_(float("-inf"))
 
         block_m = 16 if max_seqlen_q <= 16 else (32 if max_seqlen_q <= 32 else 64)
-        block_n = 64
+        block_n = (
+            min(64, max(16, triton.next_power_of_2(block_size)))
+            if (is_paged and block_size >= 16 and not is_dropout)
+            else 64
+        )
         block_k = triton.next_power_of_2(head_size)
         grid = (
             triton.cdiv(max_seqlen_q, block_m),
