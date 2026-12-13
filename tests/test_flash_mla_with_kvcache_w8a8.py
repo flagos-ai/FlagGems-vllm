@@ -182,10 +182,12 @@ def test_dense_decode(reference, seq_q, h_q, batch, seqlen, varlen):
     assert_dense_fp8_close(actual, expected)
 
 
-def quantize_mla_content(tensor):
+def quantize_mla_content(tensor, *, power_of_two=False):
     scale = (
         tensor[..., :512].float().abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127
     )
+    if power_of_two:
+        scale = torch.exp2(torch.ceil(torch.log2(scale)))
     content = (
         (tensor[..., :512].float() / scale).round().clamp(-127, 127).to(torch.int8)
     )
@@ -205,6 +207,7 @@ def make_dense_int8_inputs(
     extra_pages=0,
     queries=1,
     seed=42,
+    power_of_two=False,
 ):
     torch.manual_seed(seed)
     pages = max(1, math.ceil(length / 64)) + extra_pages
@@ -218,8 +221,8 @@ def make_dense_int8_inputs(
         torch.randn(batch * pages, 64, 576, dtype=dtype, device=query.device)
         * magnitude
     )
-    q, qr, qs = quantize_mla_content(query)
-    kv, kr, ks = quantize_mla_content(cache)
+    q, qr, qs = quantize_mla_content(query, power_of_two=power_of_two)
+    kv, kr, ks = quantize_mla_content(cache, power_of_two=power_of_two)
     table = (
         torch.arange(batch * pages, dtype=torch.int32, device=query.device)
         .reshape(batch, pages)
@@ -785,6 +788,48 @@ def test_flash_mla_int8_cuda_graph(queries, splits):
     expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
     gems_assert_close(out.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL)
     gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not PPU_MLA_SUPPORTED, reason="Requires PPU INT8 MLA")
+@pytest.mark.parametrize("splits", [1, 4])
+def test_dense_int8_correlated_rounding(splits):
+    # Odd/even keys map to 9.49 and 9.51 in P7 units. Opposite V signs
+    # make the two rounding errors add instead of cancelling.
+    tensors = make_dense_int8_inputs(1, 64, 128 * splits)
+    q, qr, kv, kr, qs, ks, _, _ = tensors
+    q.zero_()
+    q[..., :4] = 127
+    q[..., 4] = 1
+    qr.zero_()
+    kr.zero_()
+    qs.fill_(1 / 32)
+    ks.fill_(1 / 32)
+    keys = kv.zero_().view(splits, 128, 512)
+    keys[:, 0, :3] = 127
+    keys[:, 0, 3:5] = 120
+    keys[:, 1::2, -1] = -127
+    keys[:, 2::2, -1] = 127
+    keys[:, 2::2, 4] = 52
+    output, lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        *tensors, causal=True, num_splits=splits
+    )
+    expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
+    gems_assert_close(
+        output.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL, rtol=0.01
+    )
+    gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(not PPU_MLA_SUPPORTED, reason="Requires PPU INT8 MLA")
+def test_dense_int8_bf16_fixture_round_trip():
+    q, qr, kv, kr, qs, ks, _, _ = make_dense_int8_inputs(
+        2, 16, 65, magnitude=1.0, power_of_two=True
+    )
+    for content, rope, scale in ((q, qr, qs), (kv, kr, ks)):
+        fp32 = torch.cat((content.float(), rope.float()), -1) * scale
+        assert torch.equal(fp32, fp32.bfloat16().float())
 
 
 def make_bimodal_low_weight_int8_inputs(

@@ -39,7 +39,6 @@ from tests.test_flash_mla_with_kvcache_w8a8 import (
     PPU_MLA_SUPPORTED,
     SUPPORTED,
     dense_int8_mla_reference,
-    dense_mla_reference,
     make_dense_int8_inputs,
     quantize_dense_fp8,
 )
@@ -260,6 +259,9 @@ class DenseInt8MLABenchmark(base.Benchmark):
                 queries=queries,
                 magnitude=1.0,
                 seed=0,
+                # A binary scale makes the dequantized INT8 and RoPE values
+                # exactly representable by the native BF16 inputs.
+                power_of_two=True,
             )
             q, qr, kv, kr, qs, ks, table, gpu_lengths = tensors
             table = table.flip(1)
@@ -303,20 +305,15 @@ class DenseInt8MLABenchmark(base.Benchmark):
             reference, reference_lse = run_native_bf16_mla(inputs)
             output, lse = run_dense_int8_mla(inputs)
             expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
-            gems_assert_close(
-                output.float(),
-                expected,
-                torch.float32,
-                atol=INT8_OUTPUT_ATOL,
-                rtol=0.01,
-            )
-            gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
-            baseline_expected, baseline_lse = dense_mla_reference(
-                query, cache, table, gpu_lengths, causal=True
-            )
-            # Native BF16 PV rounds P before the dot, affecting short-row cancellation.
-            gems_assert_close(reference, baseline_expected, dtype, atol=0.004)
-            gems_assert_close(reference_lse, baseline_lse, torch.float32, atol=2e-4)
+            for values, logsum in ((output, lse), (reference, reference_lse)):
+                gems_assert_close(
+                    values.float(),
+                    expected,
+                    torch.float32,
+                    atol=INT8_OUTPUT_ATOL,
+                    rtol=0.01,
+                )
+                gems_assert_close(logsum, expected_lse, torch.float32, atol=2e-4)
             yield (inputs,)
 
     def record_shapes(self, inputs):

@@ -46,11 +46,9 @@ logger = logging.getLogger(__name__)
 
 # Leave headroom below 127.0 so round-to-nearest cannot overflow signed int8.
 P7_INV_MAX_QUANT = tl.constexpr(1.0 / 126.99)
-# Per-head P7 quantization error bound threshold triggering exact 15-bit P15 repair.
-# Kept strictly below the 0.15 W8A8 tolerance so low-weight tail truncation and
-# high-variance scale outliers always repair cleanly to 15-bit precision.
-P7_ERR_REPAIR_THRESHOLD = tl.constexpr(0.125)
-P7_TRUNC_TRANSITION_MULT = tl.constexpr(2.0)
+# Leave 0.01 of the absolute error budget for softmax and accumulation.
+P7_ERR_REPAIR_THRESHOLD = tl.constexpr(0.14)
+P7_GROUP_SIZE = tl.constexpr(16)
 MAX_GPU_SORT_BATCH = 2048
 
 
@@ -89,23 +87,12 @@ def quantize_mla_probabilities_p7(normalized_probabilities):
 
 
 @triton.jit
-def sum_sum_max(sum_a_left, sum_b_left, max_left, sum_a_right, sum_b_right, max_right):
-    return (
-        sum_a_left + sum_a_right,
-        sum_b_left + sum_b_right,
-        tl.maximum(max_left, max_right),
-    )
-
-
-@triton.jit
 def online_softmax_quantize(
     scores,
     ks_cur,
     maximum,
     denominator,
     err_acc,
-    active_rest_quarter,
-    BK: tl.constexpr,
     AXIS: tl.constexpr,
     SAFE_MAX: tl.constexpr,
     P15_REPAIR: tl.constexpr,
@@ -122,14 +109,14 @@ def online_softmax_quantize(
         probabilities = tl.exp2(scores - ref_maximum[:, None])
         scaled_probabilities = probabilities * ks_cur[None, :]
     rescale = tl.exp2(maximum - ref_maximum)
+    probability_sum, scaled_probability_max = tl.reduce(
+        (probabilities, scaled_probabilities), AXIS, sum_and_max
+    )
+    denominator = denominator * rescale + probability_sum
+    probability_scale = tl.maximum(
+        scaled_probability_max * P7_INV_MAX_QUANT, MIN_PROBABILITY_SCALE
+    )
     if P15_REPAIR:
-        probability_sum, scaled_probability_max = tl.reduce(
-            (probabilities, scaled_probabilities), AXIS, sum_and_max
-        )
-        denominator = denominator * rescale + probability_sum
-        probability_scale = tl.maximum(
-            scaled_probability_max * P7_INV_MAX_QUANT, MIN_PROBABILITY_SCALE
-        )
         inv_scale_256 = 256.0 / probability_scale
         if AXIS == 0:
             norm_256 = tl.trans(scaled_probabilities * inv_scale_256[None, :])
@@ -141,15 +128,6 @@ def online_softmax_quantize(
         p_q = ((encoded + 128) >> 8).to(tl.int8)
         out_scale = probability_scale * (1.0 / 256.0)
     else:
-        probability_sum, scaled_probability_sum, scaled_probability_max = tl.reduce(
-            (probabilities, scaled_probabilities, scaled_probabilities),
-            AXIS,
-            sum_sum_max,
-        )
-        denominator = denominator * rescale + probability_sum
-        probability_scale = tl.maximum(
-            scaled_probability_max * P7_INV_MAX_QUANT, MIN_PROBABILITY_SCALE
-        )
         inv_scale = 1.0 / probability_scale
         if AXIS == 0:
             norm_p = tl.trans(scaled_probabilities * inv_scale[None, :])
@@ -158,16 +136,18 @@ def online_softmax_quantize(
         p_q = quantize_mla_probabilities_p7(norm_p)
         p_lo = p_q
         out_scale = probability_scale
-        # Track per-head P7 error bound in one reduction barrier: exact 0.5*(N-1)
-        # worst-case in the low-weight truncation regime, transitioning smoothly
-        # toward 0.25*(N-1) in the dense symmetric-rounding regime.
-        trans_thresh: tl.constexpr = P7_TRUNC_TRANSITION_MULT * BK
-        s_rest = tl.maximum(scaled_probability_sum * inv_scale - 126.99, 0.0)
-        eff_cap = active_rest_quarter * (
-            1.0 + trans_thresh / tl.maximum(s_rest, trans_thresh)
+        # Opposite V signs can make opposite rounding errors add. Track
+        # absolute residuals in 16-key MMA groups to defer the cross-warp sum.
+        if AXIS == 0:
+            weights = tl.trans(scaled_probabilities)
+        else:
+            weights = scaled_probabilities
+        residual = tl.abs(weights - p_q.to(tl.float32) * probability_scale[:, None])
+        groups = tl.reshape(
+            residual,
+            (residual.shape[0], residual.shape[1] // P7_GROUP_SIZE, P7_GROUP_SIZE),
         )
-        tile_err = (127.0 * probability_scale) * (0.01 + tl.minimum(s_rest, eff_cap))
-        err_acc = err_acc * rescale + tile_err
+        err_acc = err_acc * rescale[:, None] + tl.sum(groups, 2)
     return new_maximum, denominator, err_acc, rescale, out_scale, p_q, p_lo
 
 
@@ -312,7 +292,6 @@ def tle_softmax_pv_left(
     maximum,
     denominator,
     err_acc,
-    active_rest_quarter,
     kv_buf,
     p_buf,
     p_lo_buf,
@@ -335,8 +314,6 @@ def tle_softmax_pv_left(
             maximum,
             denominator,
             err_acc,
-            active_rest_quarter,
-            BK,
             SOFTMAX_AXIS,
             SAFE_MAX,
             P15_REPAIR,
@@ -386,7 +363,7 @@ def triton_softmax_pv_p15(
 ):
     maximum, denominator, _, rescale, probability_scale, p_hi, p_lo = (
         online_softmax_quantize(
-            scores, ks_cur, maximum, denominator, 0.0, 0.0, 128, AXIS, SAFE_MAX, True
+            scores, ks_cur, maximum, denominator, 0.0, AXIS, SAFE_MAX, True
         )
     )
     pv_hi = tl.dot(p_hi, kv, out_dtype=tl.int32)
@@ -671,7 +648,6 @@ def dense_int8_mla_tle_kernel(
     SOFTMAX_AXIS: tl.constexpr = 0 if BK == 128 else 1
     USE_BARRIER: tl.constexpr = BK == 128
     P_MAX_PHASE: tl.constexpr = 8 if BK == 128 else 4
-    FULL_REST_QUARTER: tl.constexpr = 0.25 * (BK - 1)
 
     # Grid = (head_blocks, num_splits, batch) schedules longest requests first
     # while keeping head tiles of the same (split, batch) co-resident for L2 reuse.
@@ -810,7 +786,7 @@ def dense_int8_mla_tle_kernel(
     end_tok = tl.minimum(length, end_page * 64)
     maximum = tl.full([BH], -float("inf"), dtype=tl.float32)
     denominator = tl.zeros([BH], dtype=tl.float32)
-    err_acc = tl.zeros([BH], dtype=tl.float32)
+    err_acc = tl.zeros([BH, BK // P7_GROUP_SIZE], dtype=tl.float32)
     acc_l = tl.zeros([BH, 256], dtype=tl.float32)
     acc_r = tl.zeros([BH, 256], dtype=tl.float32)
 
@@ -885,7 +861,6 @@ def dense_int8_mla_tle_kernel(
                     maximum,
                     denominator,
                     err_acc,
-                    FULL_REST_QUARTER,
                     kv_buf,
                     p_buf,
                     p_lo_buf,
@@ -961,9 +936,6 @@ def dense_int8_mla_tle_kernel(
                 scores = qk * qs_log2[:, None] * ks_cur[None, :]
                 visible = tokens[None, :] < rem_cur
             scores = tl.where(visible, scores, -float("inf"))
-            tail_rest_quarter = 0.25 * tl.minimum(
-                tl.maximum(rem_cur - 1, 0), BK - 1
-            ).to(tl.float32)
             maximum, denominator, err_acc, acc_l, pq, pq_lo, rs_pv, cs_pv, kvr = (
                 tle_softmax_pv_left(
                     scores,
@@ -971,7 +943,6 @@ def dense_int8_mla_tle_kernel(
                     maximum,
                     denominator,
                     err_acc,
-                    tail_rest_quarter,
                     kv_buf,
                     p_buf,
                     p_lo_buf,
@@ -1034,9 +1005,6 @@ def dense_int8_mla_tle_kernel(
                 if nxt_page >= end_page - 1:
                     visible = (page_idx * 64 + tokens[None, :]) < query_limit[:, None]
                     scores = tl.where(visible, scores, -float("inf"))
-            tile_rest_quarter = 0.25 * tl.minimum(
-                tl.maximum(rem_cur - 1, 0), BK - 1
-            ).to(tl.float32)
             maximum, denominator, err_acc, acc_l, pq, pq_lo, rs_pv, cs_pv, kvr = (
                 tle_softmax_pv_left(
                     scores,
@@ -1044,7 +1012,6 @@ def dense_int8_mla_tle_kernel(
                     maximum,
                     denominator,
                     err_acc,
-                    tile_rest_quarter,
                     kv_buf,
                     p_buf,
                     p_lo_buf,
@@ -1079,6 +1046,9 @@ def dense_int8_mla_tle_kernel(
             acc_r = tle_pv_right(acc_r, pq, pq_lo, kvr, rs_pv, cs_pv, P15_REPAIR)
             p0, p1 = np0, np1
 
+    if not P15_REPAIR:
+        # Each signed INT8 value has magnitude at most 128, including -128.
+        err_acc = tl.sum(err_acc, 1) * 128.0
     store_split256_outputs(
         Out,
         Lse,
