@@ -142,13 +142,31 @@ def _hopper_w4a16_gateup_silu_asym_kernel(
                 other=0.0,
             )
             wg = _dequant_w4_k(
-                bg, scale_base_gate, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
-                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
+                bg,
+                scale_base_gate,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             acc_g0 = tl.dot(wg, a0, acc=acc_g0)
             wu = _dequant_w4_k(
-                bu, scale_base_up, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
-                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
+                bu,
+                scale_base_up,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             acc_u0 = tl.dot(wu, a0, acc=acc_u0)
             b_ptrs_gate += BLOCK_SIZE_K_PACK * stride_bk
@@ -179,27 +197,67 @@ def _hopper_w4a16_gateup_silu_asym_kernel(
                 other=0.0,
             )
             wg = _dequant_w4_k(
-                bg, scale_base_gate, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
-                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
+                bg,
+                scale_base_gate,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             acc_g0 = tl.dot(wg, a0, acc=acc_g0)
             acc_g1 = tl.dot(wg, a1, acc=acc_g1)
             wu = _dequant_w4_k(
-                bu, scale_base_up, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
-                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
+                bu,
+                scale_base_up,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             acc_u0 = tl.dot(wu, a0, acc=acc_u0)
             acc_u1 = tl.dot(wu, a1, acc=acc_u1)
             b_ptrs_gate += BLOCK_SIZE_K_PACK * stride_bk
             b_ptrs_up += BLOCK_SIZE_K_PACK * stride_bk
         _store_w4_gateup_tile(
-            c_ptr, acc_g1, acc_u1, offs_tok1, mask1, offs_cn, N, stride_cm, stride_cn,
-            topk_weights_ptr, APPLY_WEIGHT_BEFORE_SILU, APPLY_WEIGHT_AFTER_SILU, compute_type,
+            c_ptr,
+            acc_g1,
+            acc_u1,
+            offs_tok1,
+            mask1,
+            offs_cn,
+            N,
+            stride_cm,
+            stride_cn,
+            topk_weights_ptr,
+            APPLY_WEIGHT_BEFORE_SILU,
+            APPLY_WEIGHT_AFTER_SILU,
+            compute_type,
         )
 
     _store_w4_gateup_tile(
-        c_ptr, acc_g0, acc_u0, offs_tok0, mask0, offs_cn, N, stride_cm, stride_cn,
-        topk_weights_ptr, APPLY_WEIGHT_BEFORE_SILU, APPLY_WEIGHT_AFTER_SILU, compute_type,
+        c_ptr,
+        acc_g0,
+        acc_u0,
+        offs_tok0,
+        mask0,
+        offs_cn,
+        N,
+        stride_cm,
+        stride_cn,
+        topk_weights_ptr,
+        APPLY_WEIGHT_BEFORE_SILU,
+        APPLY_WEIGHT_AFTER_SILU,
+        compute_type,
     )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -300,8 +358,17 @@ def _hopper_w4a16_down_asym_kernel(
                 other=0.0,
             )
             w = _dequant_w4_k(
-                bp, scale_base, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
-                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
+                bp,
+                scale_base,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             acc0 = tl.dot(w, a0, acc=acc0)
             b_ptrs += BLOCK_SIZE_K_PACK * stride_bk
@@ -329,20 +396,47 @@ def _hopper_w4a16_down_asym_kernel(
                 other=0.0,
             )
             w = _dequant_w4_k(
-                bp, scale_base, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K,
-                GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE,
+                bp,
+                scale_base,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             acc0 = tl.dot(w, a0, acc=acc0)
             acc1 = tl.dot(w, a1, acc=acc1)
             b_ptrs += BLOCK_SIZE_K_PACK * stride_bk
         _store_down_tile(
-            c_ptr, acc1, offs_tok1, mask1, offs_cn, N, stride_cm, stride_cn,
-            topk_weights_ptr, MUL_ROUTED_WEIGHT, compute_type,
+            c_ptr,
+            acc1,
+            offs_tok1,
+            mask1,
+            offs_cn,
+            N,
+            stride_cm,
+            stride_cn,
+            topk_weights_ptr,
+            MUL_ROUTED_WEIGHT,
+            compute_type,
         )
 
     _store_down_tile(
-        c_ptr, acc0, offs_tok0, mask0, offs_cn, N, stride_cm, stride_cn,
-        topk_weights_ptr, MUL_ROUTED_WEIGHT, compute_type,
+        c_ptr,
+        acc0,
+        offs_tok0,
+        mask0,
+        offs_cn,
+        N,
+        stride_cm,
+        stride_cn,
+        topk_weights_ptr,
+        MUL_ROUTED_WEIGHT,
+        compute_type,
     )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()

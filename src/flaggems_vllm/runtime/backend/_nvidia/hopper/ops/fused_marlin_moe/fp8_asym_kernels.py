@@ -144,10 +144,24 @@ def _hopper_fp8_gateup_silu_asym_kernel(
 
         for k in range(0, K // 64):
             wg = _fp8_load_dequant_k64(
-                b_ptrs_gate, scale_base_gate, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs_gate,
+                scale_base_gate,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             wu = _fp8_load_dequant_k64(
-                b_ptrs_up, scale_base_up, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs_up,
+                scale_base_up,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             if USE_TMA:
                 a0 = tl.trans(a_desc.load([base_tid, k * 64]))
@@ -179,10 +193,24 @@ def _hopper_fp8_gateup_silu_asym_kernel(
     else:
         for k in range(0, K // 64):
             wg = _fp8_load_dequant_k64(
-                b_ptrs_gate, scale_base_gate, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs_gate,
+                scale_base_gate,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             wu = _fp8_load_dequant_k64(
-                b_ptrs_up, scale_base_up, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs_up,
+                scale_base_up,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             if USE_TMA:
                 a0 = tl.trans(a_desc.load([base_tid, k * 64]))
@@ -282,7 +310,14 @@ def _hopper_fp8_gateup_unfused_tma_asym_kernel(
 
         for k in range(0, K // 64):
             w = _fp8_load_dequant_k64(
-                b_ptrs, scale_base, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, False
+                b_ptrs,
+                scale_base,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                False,
             )
             a0 = tl.trans(a_desc.load([base_tid, k * 64]))
             a1 = tl.trans(a1_desc.load([base_tid + BM_MAIN, k * 64]))
@@ -298,7 +333,14 @@ def _hopper_fp8_gateup_unfused_tma_asym_kernel(
     else:
         for k in range(0, K // 64):
             w = _fp8_load_dequant_k64(
-                b_ptrs, scale_base, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, False
+                b_ptrs,
+                scale_base,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                False,
             )
             a0 = tl.trans(a_desc.load([base_tid, k * 64]))
             acc0 = tl.dot(w, a0, acc=acc0)
@@ -408,7 +450,14 @@ def _hopper_fp8_down_asym_kernel(
 
         for k in range(0, K // 64):
             w = _fp8_load_dequant_k64(
-                b_ptrs, scale_base, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs,
+                scale_base,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             if USE_TMA:
                 a0 = tl.trans(a_desc.load([base_tid, k * 64]))
@@ -437,7 +486,14 @@ def _hopper_fp8_down_asym_kernel(
     else:
         for k in range(0, K // 64):
             w = _fp8_load_dequant_k64(
-                b_ptrs, scale_base, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs,
+                scale_base,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             if USE_TMA:
                 a0 = tl.trans(a_desc.load([base_tid, k * 64]))

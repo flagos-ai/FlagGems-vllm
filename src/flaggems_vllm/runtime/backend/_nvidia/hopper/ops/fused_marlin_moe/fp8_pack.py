@@ -21,12 +21,11 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack import (
-    PackCache,
+    PACK_CACHE,
     build_pack_meta,
-    evict_peer_pack_banks,
+    can_fold_scales,
     launch_kernel,
     pack_scale_transpose,
-    register_pack_cache,
 )
 
 FP8_GROUP_SIZE = 128
@@ -35,9 +34,6 @@ FP8_BLOCK_K = 64
 # (max BF16 exponent is 127; 120 + 7 = 127). Larger scales or graph capture use the
 # unfolded path which multiplies by 2^120 in-kernel.
 _FP8_FOLD_MAX_SCALE = 128.0
-
-_PACK_CACHE_FP8 = register_pack_cache(PackCache())
-_PACK_CACHE_FP8_GLUON = register_pack_cache(PackCache())
 
 
 @triton.jit(do_not_specialize=["E", "N", "K4", "stride_ie", "stride_in"])
@@ -91,10 +87,7 @@ def _pack_fp8_b16_kernel(
 
     out_k = (pid_g * 16 + offs_kp).to(tl.int64)
     out_ptrs = (
-        w_out_ptr
-        + pid_e * K4 * N
-        + out_k[:, None] * N
-        + offs_n[None, :].to(tl.int64)
+        w_out_ptr + pid_e * K4 * N + out_k[:, None] * N + offs_n[None, :].to(tl.int64)
     )
     tl.store(out_ptrs, tl.trans(packed).to(tl.int32), mask=n_mask[None, :])
 
@@ -136,122 +129,66 @@ def get_packed_fp8(
     capturing: bool,
 ):
     """Return packed B=16 FP8 weights & scales; live & host-sync-free during capture."""
-    for_bf16_alu = compute_dtype == torch.bfloat16
-    if capturing:
-        # Graph capture cannot synchronize to inspect scale magnitude, and re-packs
-        # live so in-place weight/scale mutations remain visible across replays.
+
+    def pack(live):
+        bf16 = compute_dtype == torch.bfloat16
+        fold = (
+            bf16
+            and not live
+            and can_fold_scales(w1_scale, w2_scale, _FP8_FOLD_MAX_SCALE)
+        )
         return build_pack_meta(
-            _pack_fp8_w_b16(w1, for_bf16_alu, stream_ptr),
-            _pack_fp8_w_b16(w2, for_bf16_alu, stream_ptr),
-            pack_scale_transpose(w1_scale, compute_dtype, stream_ptr, cast_out=True),
-            pack_scale_transpose(w2_scale, compute_dtype, stream_ptr, cast_out=True),
-            False,
+            _pack_fp8_w_b16(w1, bf16, stream_ptr),
+            _pack_fp8_w_b16(w2, bf16, stream_ptr),
+            pack_scale_transpose(
+                w1_scale, compute_dtype, cast_out=True, fold_bf16_bias=fold
+            ),
+            pack_scale_transpose(
+                w2_scale, compute_dtype, cast_out=True, fold_bf16_bias=fold
+            ),
+            fold,
         )
 
-    dev_idx = w1.device.index
-    cached = _PACK_CACHE_FP8.get(
-        w1, w2, w1_scale, w2_scale, compute_dtype, dev_idx, stream_ptr
+    return PACK_CACHE.get_or_pack(
+        (w1, w2, w1_scale, w2_scale),
+        ("fp8", compute_dtype),
+        stream_ptr,
+        capturing,
+        pack,
     )
-    if cached is not None:
-        return cached
 
-    # Cold-miss-only range check so normal BF16 scales fold 2^120 into the scale tensor.
-    if for_bf16_alu:
-        s1_hi = float(w1_scale.max().item())  # ops-lint: ignore[NO_HOTPATH_SYNC]
-        s1_lo = float(w1_scale.min().item())  # ops-lint: ignore[NO_HOTPATH_SYNC]
-        s2_hi = float(w2_scale.max().item())  # ops-lint: ignore[NO_HOTPATH_SYNC]
-        s2_lo = float(w2_scale.min().item())  # ops-lint: ignore[NO_HOTPATH_SYNC]
-        fold_scale = (
-            abs(s1_hi) <= _FP8_FOLD_MAX_SCALE
-            and abs(s1_lo) <= _FP8_FOLD_MAX_SCALE
-            and abs(s2_hi) <= _FP8_FOLD_MAX_SCALE
-            and abs(s2_lo) <= _FP8_FOLD_MAX_SCALE
+
+def get_packed_fp8_gluon(w1, w2, w1_scale, w2_scale, stream_ptr):
+    """Gluon requires folded scales. Unversioned inputs use the live Triton path."""
+
+    def pack(live):
+        if live or not can_fold_scales(w1_scale, w2_scale, _FP8_FOLD_MAX_SCALE):
+            return None
+        experts, paired, hidden = w1.shape
+
+        # Pair gate/up rows in the same order as the WGMMA register tiles.
+        def interleave(t):
+            return (
+                t.view(experts, 2, paired // 16, 8, -1)
+                .permute(0, 2, 1, 3, 4)
+                .contiguous()
+                .view(experts, paired, -1)
+            )
+
+        w = (
+            interleave(w1)
+            .view(experts * paired, hidden)
+            .view(torch.uint8)
+            .view(torch.uint32)
         )
-    else:
-        fold_scale = False
+        scales = tuple(
+            pack_scale_transpose(
+                s, torch.bfloat16, cast_out=True, fold_bf16_bias=True, duplicate=True
+            )
+            for s in (interleave(w1_scale), w2_scale)
+        )
+        return w, *scales
 
-    evict_peer_pack_banks(w1, w2)
-    packed = build_pack_meta(
-        _pack_fp8_w_b16(w1, for_bf16_alu, stream_ptr),
-        _pack_fp8_w_b16(w2, for_bf16_alu, stream_ptr),
-        pack_scale_transpose(
-            w1_scale,
-            compute_dtype,
-            stream_ptr,
-            cast_out=True,
-            fold_bf16_bias=fold_scale,
-        ),
-        pack_scale_transpose(
-            w2_scale,
-            compute_dtype,
-            stream_ptr,
-            cast_out=True,
-            fold_bf16_bias=fold_scale,
-        ),
-        fold_scale,
-    )
-    return _PACK_CACHE_FP8.put(
-        w1, w2, w1_scale, w2_scale, compute_dtype, packed, dev_idx, stream_ptr
-    )
-
-
-def get_packed_fp8_gluon(
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    stream_ptr: int,
-):
-    """Return cached [g8,u8]-interleaved w1 and folded u32 scales for Gluon SS, or None."""
-    dev_idx = w1.device.index
-    cached = _PACK_CACHE_FP8_GLUON.get(
-        w1, w2, w1_scale, w2_scale, torch.bfloat16, dev_idx, stream_ptr
-    )
-    if cached is not None:
-        return cached
-
-    s1_hi = float(w1_scale.max().item())  # ops-lint: ignore[NO_HOTPATH_SYNC]
-    s1_lo = float(w1_scale.min().item())  # ops-lint: ignore[NO_HOTPATH_SYNC]
-    s2_hi = float(w2_scale.max().item())  # ops-lint: ignore[NO_HOTPATH_SYNC]
-    s2_lo = float(w2_scale.min().item())  # ops-lint: ignore[NO_HOTPATH_SYNC]
-    if not (
-        abs(s1_hi) <= _FP8_FOLD_MAX_SCALE
-        and abs(s1_lo) <= _FP8_FOLD_MAX_SCALE
-        and abs(s2_hi) <= _FP8_FOLD_MAX_SCALE
-        and abs(s2_lo) <= _FP8_FOLD_MAX_SCALE
-    ):
-        return None
-
-    evict_peer_pack_banks(w1, w2)
-    E, I2, K = w1.shape
-    I = I2 // 2
-
-    # Interleave 8-row gate/up blocks so WGMMA register tiles pair gate and up per thread.
-    w1_g8u8_u32 = (
-        w1.view(E, 2, I // 8, 8, K)
-        .permute(0, 2, 1, 3, 4)
-        .contiguous()
-        .view(E * I2, K)
-        .view(torch.uint8)
-        .view(torch.uint32)
-    )
-
-    num_groups = K // FP8_GROUP_SIZE
-    s1_f = (w1_scale.float() * (2.0**120)).to(torch.bfloat16)
-    s1_t = (
-        s1_f.view(E, 2, I // 8, 8, num_groups)
-        .permute(0, 4, 2, 1, 3)
-        .contiguous()
-        .view(E, num_groups, I2)
-    )
-    u1 = s1_t.view(torch.uint16).to(torch.int32)
-    sc1_32 = (u1 | (u1 << 16)).to(torch.uint32).contiguous()
-
-    s2_t = (w2_scale.float() * (2.0**120)).to(torch.bfloat16).transpose(1, 2).contiguous()
-    u2 = s2_t.view(torch.uint16).to(torch.int32)
-    sc2_32 = (u2 | (u2 << 16)).to(torch.uint32).contiguous()
-
-    packed = (w1_g8u8_u32, sc1_32, sc2_32)
-    return _PACK_CACHE_FP8_GLUON.put(
-        w1, w2, w1_scale, w2_scale, torch.bfloat16, packed, dev_idx, stream_ptr
+    return PACK_CACHE.get_or_pack(
+        (w1, w2, w1_scale, w2_scale), "gluon", stream_ptr, False, pack
     )

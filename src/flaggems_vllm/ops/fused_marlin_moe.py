@@ -83,10 +83,8 @@ from typing import Any, Callable, NamedTuple, Optional, Tuple
 import torch
 import triton
 import triton.language as tl
-from torch.utils.weak import WeakTensorKeyDictionary
 
 from flaggems_vllm import runtime
-from flaggems_vllm.runtime.common import vendors
 from flaggems_vllm.ops.fused_moe import (
     MoEActivation,
     _get_config_dtype_str,
@@ -103,6 +101,7 @@ from flaggems_vllm.ops.moe_align_block_size import (
 )
 from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.ops.silu_and_mul import silu_and_mul_out
+from flaggems_vllm.runtime.common import vendors
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
@@ -186,7 +185,8 @@ def _get_device_info(device: torch.device) -> _DeviceInfo:
     return _DeviceInfo(
         is_hopper=is_hopper,
         has_full_hopper_sm_count=(
-            is_hopper and props.multi_processor_count >= _FULL_HOPPER_MIN_SM_COUNT
+            props.major == 9
+            and props.multi_processor_count >= _FULL_HOPPER_MIN_SM_COUNT
         ),
     )
 
@@ -334,73 +334,6 @@ def _align_mxfp4_tokens(
 # fed to a magic-number SIMD INT4->bf16/fp16 dequant + tl.dot kernel. This is
 # the Hopper-gated short path taken by fused_marlin_moe for plain GPTQ uint4b8.
 # ============================================================================
-_W_PACK_CACHE: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-_SCALE_PACK_CACHE: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-_SCALE_PACK_CACHE_E8M0: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-# Separate cache for the folded (int32) scale, keyed like the plain E8M0 cache.
-_SCALE_PACK_CACHE_E8M0_FOLD: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-
-
-def _pack_w_interleave(w: torch.Tensor, block_size_k: int) -> torch.Tensor:
-    assert w.dtype == torch.uint8
-    assert w.ndim == 3
-    assert (
-        block_size_k % 8 == 0
-    ), f"BLOCK_SIZE_K={block_size_k} must be multiple of 8 (8 logical K per int32)"
-    E, N_out, K_half = w.shape
-    K = K_half * 2
-    B = block_size_k // 8
-    assert K % (8 * B) == 0, f"K={K} must be divisible by BLOCK_SIZE_K={block_size_k}"
-    num_groups = K // (8 * B)
-
-    _NIBBLE_PERM = (0, 4, 1, 5, 2, 6, 3, 7)
-    _BIT_SHIFTS = tuple(4 * p for p in _NIBBLE_PERM)
-    shifts = torch.tensor(_BIT_SHIFTS, dtype=torch.int32, device=w.device)
-    out = torch.empty(E, K // 8, N_out, dtype=torch.int32, device=w.device)
-
-    for e in range(E):
-        we = w[e]  # (N_out, K//2) uint8
-        low = (we & 0xF).to(torch.uint8)
-        high = ((we >> 4) & 0xF).to(torch.uint8)
-        unpacked = torch.stack([low, high], dim=-1).reshape(N_out, K)
-        tiled = unpacked.reshape(N_out, num_groups, 8, B).transpose(-1, -2)
-        # (N_out, num_groups, B, 8)
-        packed = (tiled.to(torch.int32) << shifts).sum(dim=-1, dtype=torch.int32)
-        # (N_out, num_groups, B) -> (N_out, K//8)
-        packed = packed.reshape(N_out, K // 8)
-        out[e].copy_(packed.transpose(0, 1))
-    return out  # (E, K//8, N_out)
-
-
-def _pack_scale_transpose(s: torch.Tensor) -> torch.Tensor:
-    assert s.ndim == 3
-    return s.transpose(-2, -1).contiguous()
-
-
-def _cached_pack_w(w: torch.Tensor, block_size_k: int, cached: bool) -> torch.Tensor:
-    if not cached:
-        return _pack_w_interleave(w, block_size_k)
-    per_w = _W_PACK_CACHE.get(w)
-    if per_w is None:
-        per_w = {}
-        _W_PACK_CACHE[w] = per_w
-    packed = per_w.get(block_size_k)
-    if packed is None:
-        packed = _pack_w_interleave(w, block_size_k)
-        per_w[block_size_k] = packed
-    return packed
-
-
-def _cached_pack_scale(s: torch.Tensor, cached: bool) -> torch.Tensor:
-    if not cached:
-        return _pack_scale_transpose(s)
-    packed = _SCALE_PACK_CACHE.get(s)
-    if packed is None:
-        packed = _pack_scale_transpose(s)
-        _SCALE_PACK_CACHE[s] = packed
-    return packed
-
-
 def w4a16_int4_pack(
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -415,82 +348,21 @@ def w4a16_int4_pack(
         raise NotImplementedError(
             f"pack_strategy={pack_strategy!r} not supported (only 'interleave')"
         )
-    w1_packed = _cached_pack_w(w1, block_size_k, cached=cached)
-    w2_packed = _cached_pack_w(w2, block_size_k, cached=cached)
-    w1_scale_packed = (
-        _cached_pack_scale(w1_scale, cached=cached) if w1_scale is not None else None
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack import (
+        get_current_stream_ptr,
+        get_packed_int4,
     )
-    w2_scale_packed = (
-        _cached_pack_scale(w2_scale, cached=cached) if w2_scale is not None else None
-    )
-    return w1_packed, w2_packed, w1_scale_packed, w2_scale_packed
 
-
-def _pack_scale_e8m0(s: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
-    # E8M0 (value = 2^(byte-127)) -> compute_dtype, transposed to (E, K/gs, N).
-    s_u8 = s.view(torch.uint8) if s.dtype != torch.uint8 else s
-    scale = torch.exp2((s_u8.to(torch.int32) - 127).to(torch.float32)).to(compute_dtype)
-    return scale.transpose(-2, -1).contiguous()
-
-
-def _cached_pack_scale_e8m0(s, compute_dtype, cached: bool) -> torch.Tensor:
-    if not cached:
-        return _pack_scale_e8m0(s, compute_dtype)
-    packed = _SCALE_PACK_CACHE_E8M0.get(s)
-    if packed is None:
-        packed = _pack_scale_e8m0(s, compute_dtype)
-        _SCALE_PACK_CACHE_E8M0[s] = packed
-    return packed
-
-
-# FP4 dequant bias applied before the scale (bf16 2^126, fp16 2^14; see _dequant_fp4_*).
-_FP4_BIAS_EXP = {torch.bfloat16: 126, torch.float16: 14}
-
-
-def _pack_scale_e8m0_fold(s: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
-    # E8M0 with the dequant bias folded in (combined = 2^(byte-127+bias_exp)), packed
-    # (cs,cs) int32 so the kernel scales with one mul.bf16x2/group. Exact only while
-    # combined is finite in compute_dtype -- callers must gate on _e8m0_fold_safe().
-    bias_exp = _FP4_BIAS_EXP[compute_dtype]
-    s_u8 = s.view(torch.uint8) if s.dtype != torch.uint8 else s
-    exp = s_u8.to(torch.int32) - 127 + bias_exp
-    combined = torch.exp2(exp.to(torch.float32)).to(compute_dtype)
-    combined = combined.transpose(-2, -1).contiguous()
-    bits = combined.view(torch.int16).to(torch.int32) & 0xFFFF
-    return ((bits << 16) | bits).contiguous()
-
-
-# Largest finite binary exponent per compute dtype (bf16 2^127, fp16 2^15).
-_COMPUTE_DTYPE_MAX_EXP = {torch.bfloat16: 127, torch.float16: 15}
-
-
-def _e8m0_fold_max_byte(compute_dtype: torch.dtype) -> int:
-    # byte - 127 + bias_exp <= max_exp  ->  byte <= max_exp + 127 - bias_exp
-    return _COMPUTE_DTYPE_MAX_EXP[compute_dtype] + 127 - _FP4_BIAS_EXP[compute_dtype]
-
-
-_E8M0_FOLD_SAFE_CACHE: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-
-
-def _e8m0_fold_safe(s: torch.Tensor, compute_dtype: torch.dtype) -> bool:
-    # True iff every E8M0 byte folds without overflowing compute_dtype (NaN byte 255 fails).
-    verdict = _E8M0_FOLD_SAFE_CACHE.get(s)
-    if verdict is None:
-        s_u8 = s.view(torch.uint8) if s.dtype != torch.uint8 else s
-        max_byte = int(s_u8.max().item())
-        verdict = max_byte <= _e8m0_fold_max_byte(compute_dtype)
-        _E8M0_FOLD_SAFE_CACHE[s] = verdict
-    return verdict
-
-
-def _cached_pack_scale_e8m0_fold(s, compute_dtype, cached: bool) -> torch.Tensor:
-    if not cached:
-        return _pack_scale_e8m0_fold(s, compute_dtype)
-    packed = _SCALE_PACK_CACHE_E8M0_FOLD.get(s)
-    if packed is None:
-        packed = _pack_scale_e8m0_fold(s, compute_dtype)
-        _SCALE_PACK_CACHE_E8M0_FOLD[s] = packed
-    return packed
+    with torch.cuda.device(w1.device):
+        return get_packed_int4(
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            get_current_stream_ptr(w1.device.index),
+            not cached or torch.cuda.is_current_stream_capturing(),
+            block_size_k,
+        )[:4]
 
 
 def w4a16_mxfp4_pack(
@@ -504,13 +376,25 @@ def w4a16_mxfp4_pack(
     block_size_k=128,
     fold_scale=False,
 ):
-    scale_pack = _cached_pack_scale_e8m0_fold if fold_scale else _cached_pack_scale_e8m0
-    return (
-        _cached_pack_w(w1, block_size_k, cached=cached),
-        _cached_pack_w(w2, block_size_k, cached=cached),
-        scale_pack(w1_scale, compute_dtype, cached=cached),
-        scale_pack(w2_scale, compute_dtype, cached=cached),
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack import (
+        get_current_stream_ptr,
+        get_packed_mxfp4,
     )
+
+    with torch.cuda.device(w1.device):
+        packed = get_packed_mxfp4(
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            compute_dtype,
+            get_current_stream_ptr(w1.device.index),
+            not cached or torch.cuda.is_current_stream_capturing(),
+            block_size_k=block_size_k,
+            compact=False,
+            fold_scale=fold_scale,
+        )
+    return packed[:4]
 
 
 @triton.jit
@@ -2071,13 +1955,6 @@ def fused_marlin_moe_w4a16_mxfp4(
 
     compute_type = tl.float16 if hidden_states.dtype == torch.float16 else tl.bfloat16
 
-    # Fold FP4 bias into scale (bf16 only); gated on _e8m0_fold_safe (safe domain).
-    fold_scale = (
-        hidden_states.dtype == torch.bfloat16
-        and _e8m0_fold_safe(w1_scale, hidden_states.dtype)
-        and _e8m0_fold_safe(w2_scale, hidden_states.dtype)
-    )
-
     w1_packed, w2_packed, w1_scale_packed, w2_scale_packed = w4a16_mxfp4_pack(
         w1,
         w2,
@@ -2085,10 +1962,11 @@ def fused_marlin_moe_w4a16_mxfp4(
         w2_scale,
         hidden_states.dtype,
         block_size_k=block_size_k,
-        cached=True,
-        fold_scale=fold_scale,
+        fold_scale=None,
     )
 
+    # The unfolded layout stores one activation-dtype scale, the folded layout a pair.
+    fold_scale = w1_scale_packed.dtype == torch.int32
     policy = _select_w4a16_mxfp4_kernel_policy(
         hidden_states.device,
         M,

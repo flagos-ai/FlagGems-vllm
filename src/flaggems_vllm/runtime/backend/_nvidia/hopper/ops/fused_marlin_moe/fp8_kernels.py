@@ -166,9 +166,7 @@ def _fp8_load_dequant_k64_sc(
 ):
     """Load one BK=64 packed FP8 tile with a preloaded scale and pack for WGMMA."""
     ev: tl.constexpr = "evict_first" if EVICT_W else ""
-    bs = _dequant_fp8_vals(
-        tl.load(b_ptrs, eviction_policy=ev), sc, IS_FP16, FOLD_SCALE
-    )
+    bs = _dequant_fp8_vals(tl.load(b_ptrs, eviction_policy=ev), sc, IS_FP16, FOLD_SCALE)
     return _concat_k64(bs, BLOCK_N)
 
 
@@ -185,9 +183,7 @@ def _fp8_load_dequant_k64(
 ):
     """Load one BK=64 packed FP8 tile + per-128 scale and pack for WGMMA."""
     sc = tl.load(scale_base + (k >> 1) * stride_bsg)[:, None]
-    return _fp8_load_dequant_k64_sc(
-        b_ptrs, sc, BLOCK_N, IS_FP16, FOLD_SCALE, EVICT_W
-    )
+    return _fp8_load_dequant_k64_sc(b_ptrs, sc, BLOCK_N, IS_FP16, FOLD_SCALE, EVICT_W)
 
 
 # ============================================================================
@@ -294,7 +290,11 @@ def _direct_fp8_gateup_silu_kernel(
     pid_k = 0 if SPLIT_K == 1 else tl.program_id(2)
 
     if ZERO_OUT_ELEMS > 0:
-        is_cta0 = (pid_r == 0) & (pid_n == 0) if SPLIT_K == 1 else (pid_r == 0) & (pid_n == 0) & (pid_k == 0)
+        is_cta0 = (
+            (pid_r == 0) & (pid_n == 0)
+            if SPLIT_K == 1
+            else (pid_r == 0) & (pid_n == 0) & (pid_k == 0)
+        )
         if is_cta0:
             _zero_out_cta0(out_zero_ptr, ZERO_OUT_ELEMS, compute_type)
 
@@ -354,7 +354,9 @@ def _direct_fp8_gateup_silu_kernel(
             + offs_cn[:, None]
             + tl.zeros((1, BM), dtype=tl.int64)
         )
-        tl.store(c_ptrs, acc.to(compute_type), mask=tmask[None, :] & (offs_cn[:, None] < I))
+        tl.store(
+            c_ptrs, acc.to(compute_type), mask=tmask[None, :] & (offs_cn[:, None] < I)
+        )
     else:
         NUM_N: tl.constexpr = (I + BN - 1) // BN
         g_vec = tl.sum(tl.where(tmask[None, :], acc_g, 0.0), axis=1)
@@ -575,10 +577,20 @@ def _hopper_fp8_gateup_silu_kernel(
             acc_gate = tl.dot(wg0, a0, acc=acc_gate)
             acc_up = tl.dot(wu0, a0, acc=acc_up)
             wg1 = _fp8_load_dequant_k64_sc(
-                b_ptrs_gate + 16 * stride_bk, sg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs_gate + 16 * stride_bk,
+                sg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             wu1 = _fp8_load_dequant_k64_sc(
-                b_ptrs_up + 16 * stride_bk, su, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs_up + 16 * stride_bk,
+                su,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             a1 = tl.load(
                 a_base + (g * 128 + 64 + offs_ak[:, None]) * stride_ak,
@@ -592,10 +604,24 @@ def _hopper_fp8_gateup_silu_kernel(
     else:
         for k in range(0, K // 64):
             wg = _fp8_load_dequant_k64(
-                b_ptrs_gate, scale_base_gate, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs_gate,
+                scale_base_gate,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             wu = _fp8_load_dequant_k64(
-                b_ptrs_up, scale_base_up, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs_up,
+                scale_base_up,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             a_tile = tl.load(
                 a_base + (k * 64 + offs_ak[:, None]) * stride_ak,
@@ -778,7 +804,14 @@ def _hopper_fp8_down_kernel(
     else:
         for k in range(0, K // 64):
             w = _fp8_load_dequant_k64(
-                b_ptrs, scale_base, k, stride_bsg, BLOCK_SIZE_N, IS_FP16, FOLD_SCALE, EVICT_W
+                b_ptrs,
+                scale_base,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                IS_FP16,
+                FOLD_SCALE,
+                EVICT_W,
             )
             a_tile = tl.load(a_base + (k * 64 + offs_ak[:, None]) * stride_ak)
             accumulator = tl.dot(w, a_tile, acc=accumulator)

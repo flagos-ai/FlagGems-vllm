@@ -17,19 +17,22 @@
 from __future__ import annotations
 
 import weakref
-from typing import Dict, List, Optional, Tuple
+from collections import OrderedDict, defaultdict
+from threading import RLock
+from typing import Dict, Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
-from torch.utils.weak import WeakTensorKeyDictionary
 
 INT4_GROUP_SIZE = 128
 MXFP4_GROUP_SIZE = 32
 BLOCK_K = 128
 MAX_SCRATCH_BYTES = 64 << 20
 MAX_WORK_BYTES = 1 << 30
-_LARGE_BANK_EVICT_BYTES = 512 << 20
+# Keep two 768 MiB expert banks resident without multiplying multi-GB model weights.
+PACK_CACHE_BYTES = 2 << 30
+PACK_CACHE_ENTRIES = 4
 _FP4_BIAS_EXP = {torch.bfloat16: 126, torch.float16: 14}
 _COMPUTE_DTYPE_MAX_EXP = {torch.bfloat16: 127, torch.float16: 15}
 
@@ -48,157 +51,81 @@ _SCRATCH_VIEW_CACHE: Dict[Tuple[object, ...], torch.Tensor] = {}
 _BARRIER_CACHE: Dict[Tuple[int, int], torch.Tensor] = {}
 
 
-class _PackEntry:
-    """Cached packed weight bank with a one-time CUDA event for cross-stream safety."""
-
-    __slots__ = ("r2", "rs1", "rs2", "key", "packed", "stream_ptr", "ready_event")
-
-    def __init__(
-        self,
-        r2,
-        rs1,
-        rs2,
-        key: Tuple[object, ...],
-        packed: Tuple[object, ...],
-        stream_ptr: int,
-        ready_event: Optional[torch.cuda.Event],
-    ):
-        self.r2 = r2
-        self.rs1 = rs1
-        self.rs2 = rs2
-        self.key = key
-        self.packed = packed
-        self.stream_ptr = stream_ptr
-        self.ready_event = ready_event
-
-
 class PackCache:
-    """Version-checked weak weight-bank cache with cross-stream event synchronization."""
+    """Per-device LRU shared by all quantization formats. A larger bank lives alone."""
 
-    def __init__(self, max_entries: int = 4):
-        self._max_entries = max_entries
-        self._cache: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
-        self._last: Optional[Tuple[object, _PackEntry]] = None
+    def __init__(self):
+        self.banks = defaultdict(OrderedDict)
+        self.lock = RLock()
 
-    def _clear_last(self, _ref=None) -> None:
-        self._last = None
+    def get_or_pack(self, tensors, layout, stream_ptr, live, pack):
+        # Inference tensors have no version counter. Capture must replay the reads.
+        if live or any(t.is_inference() for t in tensors):
+            return pack(True)
 
-    def clear(self) -> None:
-        self._cache.clear()
-        self._last = None
-
-    @staticmethod
-    def _ensure_stream_ready(entry: _PackEntry, dev_idx: int, stream_ptr: int) -> None:
-        # Fast path: same stream that launched the pack kernel needs no event or record_stream.
-        if stream_ptr == entry.stream_ptr:
-            return
-        cur_stream = torch.cuda.current_stream(dev_idx)
-        ev = entry.ready_event
-        if ev is not None:
-            if ev.query():
-                entry.ready_event = None
-            else:
-                cur_stream.wait_event(ev)
-        # Keep CUDACachingAllocator from recycling evicted packed tensors while cur_stream reads them.
-        for t in entry.packed[:4]:
-            t.record_stream(cur_stream)
-
-    def get(
-        self,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
-        w1_scale: torch.Tensor,
-        w2_scale: torch.Tensor,
-        extra_key: object,
-        dev_idx: int,
-        stream_ptr: int,
-    ) -> Optional[Tuple[object, ...]]:
-        key = (
-            w1._version,
-            w2._version,
-            w1_scale._version,
-            w2_scale._version,
-            extra_key,
+        device = tensors[0].device.index
+        key = (layout, tuple(id(t) for t in tensors))
+        # Rebinding .data can change storage or layout without incrementing _version.
+        signature = tuple(
+            (t._version, t.data_ptr(), t.shape, t.stride(), t.dtype) for t in tensors
         )
-        last = self._last
-        if last is not None:
-            r1, entry = last
-            if (
-                r1() is w1
-                and entry.r2() is w2
-                and entry.rs1() is w1_scale
-                and entry.rs2() is w2_scale
-                and entry.key == key
-            ):
-                self._ensure_stream_ready(entry, dev_idx, stream_ptr)
-                return entry.packed
+        with self.lock:
+            banks = self.banks[device]
+            entry = banks.get(key)
+            if entry is not None:
+                refs, stamp, packed, owner, ready, _ = entry
+                if stamp == signature and all(
+                    ref() is t for ref, t in zip(refs, tensors)
+                ):
+                    banks.move_to_end(key)
+                    if owner != stream_ptr:
+                        stream = torch.cuda.current_stream(device)
+                        stream.wait_event(ready)
+                        # Eviction may happen on the producer before this consumer finishes.
+                        for buf in packed[:4]:
+                            if isinstance(buf, torch.Tensor):
+                                buf.record_stream(stream)
+                    return packed
+                del banks[key]
+                del packed, entry
 
-        entry = self._cache.get(w1)
-        if (
-            entry is not None
-            and entry.r2() is w2
-            and entry.rs1() is w1_scale
-            and entry.rs2() is w2_scale
-            and entry.key == key
-        ):
-            self._ensure_stream_ready(entry, dev_idx, stream_ptr)
-            self._last = (weakref.ref(w1, self._clear_last), entry)
-            return entry.packed
-        return None
+            # Bound peak allocation before packing, including expanded scale words.
+            required = sum(t.nbytes for t in tensors[:2]) + sum(
+                4 * t.numel() for t in tensors[2:]
+            )
+            self.trim(banks, required)
 
-    def put(
-        self,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
-        w1_scale: torch.Tensor,
-        w2_scale: torch.Tensor,
-        extra_key: object,
-        packed: Tuple[object, ...],
-        dev_idx: int,
-        stream_ptr: int,
-    ) -> Tuple[object, ...]:
-        if len(self._cache) >= self._max_entries:
-            self._cache.clear()
-        ev = torch.cuda.Event()
-        ev.record(torch.cuda.current_stream(dev_idx))
-        key = (
-            w1._version,
-            w2._version,
-            w1_scale._version,
-            w2_scale._version,
-            extra_key,
-        )
-        entry = _PackEntry(
-            weakref.ref(w2),
-            weakref.ref(w1_scale),
-            weakref.ref(w2_scale),
-            key,
-            packed,
-            stream_ptr,
-            ev,
-        )
-        self._cache[w1] = entry
-        self._last = (weakref.ref(w1, self._clear_last), entry)
+        packed = pack(False)
+        if packed is None:
+            return None
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(device))
+        size = sum(t.nbytes for t in packed[:4] if isinstance(t, torch.Tensor))
+
+        def release(ref):
+            with self.lock:
+                current = banks.get(key)
+                if current is not None and any(r is ref for r in current[0]):
+                    del banks[key]
+
+        refs = tuple(weakref.ref(t, release) for t in tensors)
+        with self.lock:
+            # Other threads may have completed another pack while the kernels compiled.
+            banks.pop(key, None)
+            self.trim(banks, size)
+            banks[key] = (refs, signature, packed, stream_ptr, ready, size)
         return packed
 
-
-_ALL_PACK_CACHES: List[PackCache] = []
-
-
-def register_pack_cache(cache: PackCache) -> PackCache:
-    _ALL_PACK_CACHES.append(cache)
-    return cache
-
-
-def evict_peer_pack_banks(w1: torch.Tensor, w2: torch.Tensor) -> None:
-    """Release stale multi-GB packed banks symmetrically across all quant formats."""
-    if (w1.nbytes + w2.nbytes) >= _LARGE_BANK_EVICT_BYTES:
-        for cache in _ALL_PACK_CACHES:
-            cache.clear()
+    @staticmethod
+    def trim(banks, required):
+        used = sum(entry[-1] for entry in banks.values())
+        while banks and (
+            len(banks) >= PACK_CACHE_ENTRIES or used + required > PACK_CACHE_BYTES
+        ):
+            used -= banks.popitem(last=False)[1][-1]
 
 
-_PACK_CACHE_INT4 = register_pack_cache(PackCache())
-_PACK_CACHE_MXFP4 = register_pack_cache(PackCache())
+PACK_CACHE = PackCache()
 
 
 _TRITON_GET_STREAM = None
@@ -219,9 +146,7 @@ def get_current_stream_ptr(dev_idx: int) -> int:
 
 
 def _evict_scratch_views(dev_idx: int, stream_ptr: int):
-    stale = [
-        k for k in _SCRATCH_VIEW_CACHE if k[0] == dev_idx and k[1] == stream_ptr
-    ]
+    stale = [k for k in _SCRATCH_VIEW_CACHE if k[0] == dev_idx and k[1] == stream_ptr]
     for k in stale:
         del _SCRATCH_VIEW_CACHE[k]
 
@@ -233,7 +158,7 @@ def get_scratch(
     dev_idx = device.index
     skey = (dev_idx, stream_ptr)
     buf = _SCRATCH_CACHE.get(skey)
-    if buf is not None and buf.numel() >= nbytes:
+    if not capturing and buf is not None and buf.numel() >= nbytes:
         return buf
     if nbytes > MAX_SCRATCH_BYTES or capturing:
         return torch.empty((nbytes,), dtype=torch.uint8, device=device)
@@ -278,7 +203,7 @@ def get_barrier(
     dev_idx = device.index
     skey = (dev_idx, stream_ptr)
     buf = _BARRIER_CACHE.get(skey)
-    if buf is not None and buf.numel() >= num_tiles:
+    if not capturing and buf is not None and buf.numel() >= num_tiles:
         return buf
     if capturing:
         return torch.zeros((num_tiles,), dtype=torch.int32, device=device)
@@ -333,69 +258,45 @@ def launch_kernel(
 # ============================================================================
 # Fast Triton B=16 (BLOCK_K=128) weight & unified scale packing kernels
 # ============================================================================
-@triton.jit(do_not_specialize=["E", "N", "K8", "stride_ie", "stride_in"])
-def _pack_w_interleave_b16_kernel(
-    w_in_ptr,
-    w_out_ptr,
-    E,
-    N,
-    K8,
-    stride_ie,
-    stride_in,
-    BLOCK_N: tl.constexpr,
+@triton.jit
+def pack_w4_kernel(
+    src, dst, columns, words, stride_e, stride_n, stride_k, LANES: tl.constexpr
 ):
-    """Pack (E, N, K//2) uint8 nibbles -> (E, K//8, N) int32 with B=16 interleave."""
-    pid_n = tl.program_id(0)
-    pid_g = tl.program_id(1)
-    pid_e = tl.program_id(2).to(tl.int64)
-
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    n_mask = offs_n < N
-    offs_kp = tl.arange(0, 16)
-    byte_idx = offs_kp >> 1
-    is_odd = offs_kp & 1
-
-    base = (
-        w_in_ptr
-        + pid_e * stride_ie
-        + offs_n[:, None].to(tl.int64) * stride_in
-        + pid_g * 64
-    )
-    shift = (is_odd[None, :] * 4).to(tl.uint32)
-
-    q0 = (tl.load(base + 0 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
-    q1 = (tl.load(base + 8 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
-    q2 = (tl.load(base + 16 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
-    q3 = (tl.load(base + 24 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
-    q4 = (tl.load(base + 32 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
-    q5 = (tl.load(base + 40 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
-    q6 = (tl.load(base + 48 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
-    q7 = (tl.load(base + 56 + byte_idx[None, :], mask=n_mask[:, None], other=0).to(tl.uint32) >> shift) & 0xF
-
-    # Bit layout matches SM90 inline PTX SIMD bf16x2/f16x2 nibble extraction order.
-    packed = (
-        q0
-        | (q2 << 4)
-        | (q4 << 8)
-        | (q6 << 12)
-        | (q1 << 16)
-        | (q3 << 20)
-        | (q5 << 24)
-        | (q7 << 28)
-    )
-
-    out_k = (pid_g * 16 + offs_kp).to(tl.int64)
-    out_ptrs = (
-        w_out_ptr
-        + pid_e * K8 * N
-        + out_k[:, None] * N
-        + offs_n[None, :].to(tl.int64)
-    )
+    # Each word interleaves eight K positions with the even nibbles in the low half.
+    expert = tl.program_id(2).to(tl.int64)
+    n = tl.program_id(0) * 64 + tl.arange(0, 64)
+    word = tl.program_id(1) * 16 + tl.arange(0, 16)
+    valid = (n[:, None] < columns) & (word[None, :] < words)
+    base = src + expert * stride_e + n[:, None].to(tl.int64) * stride_n
+    start = word // LANES * (8 * LANES) + word % LANES
+    packed = tl.full((64, 16), 0, tl.uint32)
+    for i in tl.static_range(8):
+        k = start + i * LANES
+        byte = tl.load(base + (k[None, :] // 2) * stride_k, mask=valid, other=0)
+        nibble = (byte.to(tl.uint32) >> ((k[None, :] % 2) * 4)) & 15
+        packed = packed | (nibble << ((i % 2) * 16 + (i // 2) * 4))
+    offsets = (expert * words + word[:, None]) * columns + n[None, :]
     tl.store(
-        out_ptrs,
-        tl.trans(packed).to(tl.int32, bitcast=True),
-        mask=n_mask[None, :],
+        dst + offsets, tl.trans(packed).to(tl.int32, bitcast=True), mask=tl.trans(valid)
     )
+
+
+@triton.jit
+def check_scale_range_kernel(scales, invalid, count, limit: tl.constexpr):
+    index = tl.program_id(0) * 1024 + tl.arange(0, 1024)
+    scale = tl.load(scales + index, mask=index < count, other=0).to(tl.float32)
+    if tl.max(tl.where(tl.abs(scale) <= limit, 0, 1), axis=0) != 0:
+        tl.atomic_or(invalid, 1)
+
+
+def can_fold_scales(s1, s2, limit):
+    # One scalar decides the packed layout only on a cold miss, never during capture.
+    invalid = torch.zeros((), dtype=torch.int32, device=s1.device)
+    for scale in (s1, s2):
+        check_scale_range_kernel[(triton.cdiv(scale.numel(), 1024),)](
+            scale.contiguous(), invalid, scale.numel(), limit
+        )
+    return not invalid.item()  # ops-lint: ignore[NO_HOTPATH_SYNC]
 
 
 @triton.jit(do_not_specialize=["E", "N", "G", "stride_ie", "stride_in", "stride_ig"])
@@ -413,6 +314,7 @@ def _pack_scale_transpose_kernel(
     CAST_OUT: tl.constexpr,
     FOLD_BF16_BIAS: tl.constexpr,
     OUT_FP16: tl.constexpr,
+    DUPLICATE: tl.constexpr,
 ):
     """Transpose (E, N, G) -> (E, G, N), optionally casting and folding 2^120 for FP8 BF16."""
     pid_n = tl.program_id(0)
@@ -437,6 +339,9 @@ def _pack_scale_transpose_kernel(
             vals = vals * 1329227995784915872903807060280344576.0
         out_dtype: tl.constexpr = tl.float16 if OUT_FP16 else tl.bfloat16
         out_val = tl.trans(vals).to(out_dtype)
+        if DUPLICATE:
+            bits = out_val.to(tl.uint16, bitcast=True).to(tl.uint32)
+            out_val = bits | (bits << 16)
     else:
         out_val = tl.trans(s)
 
@@ -477,10 +382,18 @@ def _pack_scale_e8m0_u32_kernel(
 
     g_base = offs_g4[None, :].to(tl.int64) * 4
     base = s_in_ptr + pid_e * stride_ie + offs_n[:, None].to(tl.int64) * stride_in
-    f0 = tl.load(base + (g_base + 0) * stride_ig, mask=mask, other=0).to(tl.uint32) + 126
-    f1 = tl.load(base + (g_base + 1) * stride_ig, mask=mask, other=0).to(tl.uint32) + 126
-    f2 = tl.load(base + (g_base + 2) * stride_ig, mask=mask, other=0).to(tl.uint32) + 126
-    f3 = tl.load(base + (g_base + 3) * stride_ig, mask=mask, other=0).to(tl.uint32) + 126
+    f0 = (
+        tl.load(base + (g_base + 0) * stride_ig, mask=mask, other=0).to(tl.uint32) + 126
+    )
+    f1 = (
+        tl.load(base + (g_base + 1) * stride_ig, mask=mask, other=0).to(tl.uint32) + 126
+    )
+    f2 = (
+        tl.load(base + (g_base + 2) * stride_ig, mask=mask, other=0).to(tl.uint32) + 126
+    )
+    f3 = (
+        tl.load(base + (g_base + 3) * stride_ig, mask=mask, other=0).to(tl.uint32) + 126
+    )
     packed = f0 | (f1 << 8) | (f2 << 16) | (f3 << 24)
 
     out_ptrs = (
@@ -532,141 +445,96 @@ def _pack_scale_e8m0_fallback_kernel(
         + offs_n[None, :].to(tl.int64)
     )
     out_mask = tl.trans(mask)
-    if FOLD_SCALE and (not IS_BF16):
-        # Pack two identical fp16 folded scales (2^(u8 - 127 + 14)) per int32 for f16x2.
-        h16 = ((u8 - 127 + 15 + BIAS_EXP) << 10).to(tl.uint32) & 0xFFFF
-        h16 = tl.where(u8 == 0, 0, h16)
-        packed = (h16 | (h16 << 16)).to(tl.int32, bitcast=True)
-        tl.store(out_ptrs, tl.trans(packed), mask=out_mask)
-    elif IS_BF16:
-        # Unfolded bf16 scale 2^(u8 - 127) via exact bit construction.
-        f32 = tl.where(u8 == 0, 0.0, (u8 << 23).to(tl.float32, bitcast=True))
-        tl.store(out_ptrs, tl.trans(f32.to(tl.bfloat16)), mask=out_mask)
-    else:
-        f32 = tl.where(u8 == 0, 0.0, (u8 << 23).to(tl.float32, bitcast=True))
-        tl.store(out_ptrs, tl.trans(f32.to(tl.float16)), mask=out_mask)
+    exponent = u8 + BIAS_EXP if FOLD_SCALE else u8
+    value = (exponent << 23).to(tl.float32, bitcast=True)
+    if not FOLD_SCALE:
+        # Byte zero represents 2^-127. E8M0 reserves 255 for NaN.
+        value = tl.where(u8 == 0, 1 << 22, u8 << 23).to(tl.float32, bitcast=True)
+        value = tl.where(u8 == 255, float("nan"), value)
+    dtype: tl.constexpr = tl.bfloat16 if IS_BF16 else tl.float16
+    scale = value.to(dtype)
+    if FOLD_SCALE:
+        bits = scale.to(tl.uint16, bitcast=True).to(tl.uint32)
+        scale = (bits | (bits << 16)).to(tl.int32, bitcast=True)
+    tl.store(out_ptrs, tl.trans(scale), mask=out_mask)
 
 
 def pack_scale_transpose(
     s: torch.Tensor,
     out_dtype: torch.dtype,
-    stream_ptr: int,
     *,
     cast_out: bool = False,
     fold_bf16_bias: bool = False,
+    duplicate: bool = False,
 ) -> torch.Tensor:
     """Transpose (E, N, G) scales -> (E, G, N) with optional cast & BF16 bias fold."""
     E, N, G = s.shape
-    out = torch.empty((E, G, N), dtype=out_dtype, device=s.device)
+    out = torch.empty(
+        (E, G, N), dtype=torch.uint32 if duplicate else out_dtype, device=s.device
+    )
     bn, bg = 64, 32
     out_fp16 = out_dtype == torch.float16
     fold_bf16 = cast_out and fold_bf16_bias and (not out_fp16)
-    launch_kernel(
-        _pack_scale_transpose_kernel,
-        (
-            "pack_scale",
-            s.device.index,
-            s.dtype,
-            out_dtype,
-            s.data_ptr() % 16 == 0,
-            out.data_ptr() % 16 == 0,
-            cast_out,
-            fold_bf16,
-            out_fp16,
-            bn,
-            bg,
-        ),
-        (triton.cdiv(N, bn), triton.cdiv(G, bg), E),
-        (
-            s,
-            out,
-            E,
-            N,
-            G,
-            s.stride(0),
-            s.stride(1),
-            s.stride(2),
-            bn,
-            bg,
-            cast_out,
-            fold_bf16,
-            out_fp16,
-        ),
-        stream_ptr=stream_ptr,
+    _pack_scale_transpose_kernel[(triton.cdiv(N, bn), triton.cdiv(G, bg), E)](
+        s,
+        out,
+        E,
+        N,
+        G,
+        *s.stride(),
+        bn,
+        bg,
+        cast_out,
+        fold_bf16,
+        out_fp16,
+        duplicate,
         num_warps=4,
         num_stages=2 if not cast_out else 1,
     )
     return out
 
 
-def _pack_w_b16(w_u8: torch.Tensor, stream_ptr: int) -> torch.Tensor:
-    E, N, K2 = w_u8.shape
-    K8 = K2 // 4
-    w_out = torch.empty((E, K8, N), dtype=torch.int32, device=w_u8.device)
-    bn = 64
-    launch_kernel(
-        _pack_w_interleave_b16_kernel,
-        ("pack_w_b16", w_u8.device.index, w_u8.data_ptr() % 16 == 0, w_out.data_ptr() % 16 == 0, bn),
-        (triton.cdiv(N, bn), K2 // 64, E),
-        (w_u8, w_out, E, N, K8, w_u8.stride(0), w_u8.stride(1), bn),
-        stream_ptr=stream_ptr,
-        num_warps=4,
-        num_stages=2,
+def pack_w4(w, block_size_k):
+    experts, columns, half_k = w.shape
+    assert (
+        w.dtype == torch.uint8
+        and block_size_k % 8 == 0
+        and (half_k * 2) % block_size_k == 0
     )
-    return w_out
-
-
-def _pack_scale_e8m0_u32(s: torch.Tensor, stream_ptr: int) -> torch.Tensor:
-    s_u8 = s.view(torch.uint8) if s.dtype != torch.uint8 else s
-    E, N, G = s_u8.shape
-    G4 = G // 4
-    out = torch.empty((E, G4, N), dtype=torch.int32, device=s.device)
-    bn, bg4 = 64, 16
-    launch_kernel(
-        _pack_scale_e8m0_u32_kernel,
-        ("pack_s_u32", s.device.index, s_u8.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0, bn, bg4),
-        (triton.cdiv(N, bn), triton.cdiv(G4, bg4), E),
-        (s_u8, out, E, N, G4, s_u8.stride(0), s_u8.stride(1), s_u8.stride(2), bn, bg4),
-        stream_ptr=stream_ptr,
-        num_warps=4,
-        num_stages=2,
-    )
+    words = half_k // 4
+    out = torch.empty((experts, words, columns), dtype=torch.int32, device=w.device)
+    if out.numel():
+        pack_w4_kernel[(triton.cdiv(columns, 64), triton.cdiv(words, 16), experts)](
+            w, out, columns, words, *w.stride(), block_size_k // 8, num_warps=4
+        )
     return out
 
 
-def _pack_scale_e8m0_fallback(
-    s: torch.Tensor, compute_dtype: torch.dtype, fold: bool, stream_ptr: int
-) -> torch.Tensor:
-    s_u8 = s.view(torch.uint8) if s.dtype != torch.uint8 else s
-    E, N, G = s_u8.shape
-    is_bf16 = compute_dtype == torch.bfloat16
-    out_dtype = torch.int32 if (fold and not is_bf16) else compute_dtype
-    out = torch.empty((E, G, N), dtype=out_dtype, device=s.device)
-    bn, bg = 64, 32
-    bias_exp = _FP4_BIAS_EXP[compute_dtype]
-    launch_kernel(
-        _pack_scale_e8m0_fallback_kernel,
-        ("pack_s_fb", s.device.index, is_bf16, fold, s_u8.data_ptr() % 16 == 0, out.data_ptr() % 16 == 0, bn, bg),
-        (triton.cdiv(N, bn), triton.cdiv(G, bg), E),
-        (
-            s_u8,
-            out,
-            E,
-            N,
-            G,
-            s_u8.stride(0),
-            s_u8.stride(1),
-            s_u8.stride(2),
-            bias_exp,
-            is_bf16,
-            fold,
-            bn,
-            bg,
-        ),
-        stream_ptr=stream_ptr,
-        num_warps=4,
-        num_stages=2,
+def pack_e8m0(s, dtype, fold, compact):
+    experts, columns, groups = s.shape
+    if compact:
+        groups //= 4
+    out = torch.empty(
+        (experts, groups, columns),
+        dtype=torch.int32 if fold else dtype,
+        device=s.device,
     )
+    if out.numel():
+        args = (s, out, experts, columns, groups, *s.stride())
+        grid = (triton.cdiv(columns, 64), triton.cdiv(groups, 16), experts)
+        if compact:
+            _pack_scale_e8m0_u32_kernel[grid](*args, 64, 16, num_warps=4, num_stages=2)
+        else:
+            _pack_scale_e8m0_fallback_kernel[grid](
+                *args,
+                _FP4_BIAS_EXP[dtype],
+                dtype == torch.bfloat16,
+                fold,
+                64,
+                16,
+                num_warps=4,
+                num_stages=2,
+            )
     return out
 
 
@@ -704,99 +572,75 @@ def build_pack_meta(
 
 
 def get_packed_int4(
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    stream_ptr: int,
-    capturing: bool,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    stream_ptr,
+    capturing,
+    block_size_k=BLOCK_K,
 ):
-    """Return packed B=16 weights/scales; always re-pack live during CUDA Graph capture."""
-    if capturing:
-        return build_pack_meta(
-            _pack_w_b16(w1, stream_ptr),
-            _pack_w_b16(w2, stream_ptr),
-            pack_scale_transpose(w1_scale, w1_scale.dtype, stream_ptr),
-            pack_scale_transpose(w2_scale, w2_scale.dtype, stream_ptr),
-            False,
-            False,
+    def pack(live):
+        w1_p = pack_w4(w1, block_size_k)
+        w2_p = pack_w4(w2, block_size_k)
+        s1 = (
+            pack_scale_transpose(w1_scale, w1_scale.dtype)
+            if w1_scale is not None
+            else None
         )
+        s2 = (
+            pack_scale_transpose(w2_scale, w2_scale.dtype)
+            if w2_scale is not None
+            else None
+        )
+        if s1 is None or s2 is None:
+            return w1_p, w2_p, s1, s2
+        return build_pack_meta(w1_p, w2_p, s1, s2, False, False)
 
-    dev_idx = w1.device.index
-    cached = _PACK_CACHE_INT4.get(w1, w2, w1_scale, w2_scale, None, dev_idx, stream_ptr)
-    if cached is not None:
-        return cached
-
-    evict_peer_pack_banks(w1, w2)
-    packed = build_pack_meta(
-        _pack_w_b16(w1, stream_ptr),
-        _pack_w_b16(w2, stream_ptr),
-        pack_scale_transpose(w1_scale, w1_scale.dtype, stream_ptr),
-        pack_scale_transpose(w2_scale, w2_scale.dtype, stream_ptr),
-        False,
-        False,
-    )
-    return _PACK_CACHE_INT4.put(
-        w1, w2, w1_scale, w2_scale, None, packed, dev_idx, stream_ptr
-    )
+    sources = tuple(t for t in (w1, w2, w1_scale, w2_scale) if t is not None)
+    layout = ("int4", block_size_k, w1_scale is not None, w2_scale is not None)
+    return PACK_CACHE.get_or_pack(sources, layout, stream_ptr, capturing, pack)
 
 
 def get_packed_mxfp4(
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    compute_dtype: torch.dtype,
-    stream_ptr: int,
-    capturing: bool,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    compute_dtype,
+    stream_ptr,
+    capturing,
+    *,
+    block_size_k=BLOCK_K,
+    compact=True,
+    fold_scale=None,
 ):
-    """Return packed B=16 weights & E8M0 scales; live & host-sync-free during capture."""
-    if capturing:
-        # Graph capture cannot synchronize to inspect max E8M0 byte, and re-packs
-        # live so in-place scale/weight mutations remain visible across graph replays.
+    def pack(live):
+        s1 = w1_scale.view(torch.uint8)
+        s2 = w2_scale.view(torch.uint8)
+        fold = fold_scale
+        if fold is None:
+            limit = (
+                _COMPUTE_DTYPE_MAX_EXP[compute_dtype]
+                + 127
+                - _FP4_BIAS_EXP[compute_dtype]
+            )
+            fold = (
+                (compact or compute_dtype == torch.bfloat16)
+                and not live
+                and can_fold_scales(s1, s2, limit)
+            )
+        use_u32 = compact and fold and compute_dtype == torch.bfloat16
         return build_pack_meta(
-            _pack_w_b16(w1, stream_ptr),
-            _pack_w_b16(w2, stream_ptr),
-            _pack_scale_e8m0_fallback(w1_scale, compute_dtype, False, stream_ptr),
-            _pack_scale_e8m0_fallback(w2_scale, compute_dtype, False, stream_ptr),
-            False,
-            False,
+            pack_w4(w1, block_size_k),
+            pack_w4(w2, block_size_k),
+            pack_e8m0(s1, compute_dtype, fold, use_u32),
+            pack_e8m0(s2, compute_dtype, fold, use_u32),
+            fold,
+            use_u32,
         )
 
-    dev_idx = w1.device.index
-    cached = _PACK_CACHE_MXFP4.get(
-        w1, w2, w1_scale, w2_scale, compute_dtype, dev_idx, stream_ptr
-    )
-    if cached is not None:
-        return cached
-
-    max_byte_limit = (
-        _COMPUTE_DTYPE_MAX_EXP[compute_dtype] + 127 - _FP4_BIAS_EXP[compute_dtype]
-    )
-    s1_u8 = w1_scale.view(torch.uint8) if w1_scale.dtype != torch.uint8 else w1_scale
-    s2_u8 = w2_scale.view(torch.uint8) if w2_scale.dtype != torch.uint8 else w2_scale
-    # Cold-miss-only range check so normal E8M0 weights use 4x-compressed u32 scales.
-    fold_scale = (
-        int(s1_u8.max().item()) <= max_byte_limit  # ops-lint: ignore[NO_HOTPATH_SYNC]
-        and int(s2_u8.max().item()) <= max_byte_limit  # ops-lint: ignore[NO_HOTPATH_SYNC]
-    )
-    evict_peer_pack_banks(w1, w2)
-    use_u32 = fold_scale and (compute_dtype == torch.bfloat16)
-    if use_u32:
-        s1_p = _pack_scale_e8m0_u32(w1_scale, stream_ptr)
-        s2_p = _pack_scale_e8m0_u32(w2_scale, stream_ptr)
-    else:
-        s1_p = _pack_scale_e8m0_fallback(w1_scale, compute_dtype, fold_scale, stream_ptr)
-        s2_p = _pack_scale_e8m0_fallback(w2_scale, compute_dtype, fold_scale, stream_ptr)
-
-    packed = build_pack_meta(
-        _pack_w_b16(w1, stream_ptr),
-        _pack_w_b16(w2, stream_ptr),
-        s1_p,
-        s2_p,
-        fold_scale,
-        use_u32,
-    )
-    return _PACK_CACHE_MXFP4.put(
-        w1, w2, w1_scale, w2_scale, compute_dtype, packed, dev_idx, stream_ptr
+    layout = ("mxfp4", compute_dtype, block_size_k, compact, fold_scale)
+    return PACK_CACHE.get_or_pack(
+        (w1, w2, w1_scale, w2_scale), layout, stream_ptr, capturing, pack
     )

@@ -645,7 +645,11 @@ def _direct_gateup_silu_kernel(
     pid_s = 0 if SPLIT_K == 1 else tl.program_id(2)
 
     if ZERO_OUT_ELEMS > 0:
-        is_cta0 = (pid_r == 0) & (pid_n == 0) if SPLIT_K == 1 else (pid_r == 0) & (pid_n == 0) & (pid_s == 0)
+        is_cta0 = (
+            (pid_r == 0) & (pid_n == 0)
+            if SPLIT_K == 1
+            else (pid_r == 0) & (pid_n == 0) & (pid_s == 0)
+        )
         if is_cta0:
             _zero_out_cta0(out_zero_ptr, ZERO_OUT_ELEMS, compute_type)
 
@@ -688,10 +692,30 @@ def _direct_gateup_silu_kernel(
             k = k_start + ks
             klb = k * BK
             wg = _dequant_w4_k(
-                tl.load(bg_ptrs), sg_base, k, stride_bsg, BN, BK, GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE
+                tl.load(bg_ptrs),
+                sg_base,
+                k,
+                stride_bsg,
+                BN,
+                BK,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             wu = _dequant_w4_k(
-                tl.load(bu_ptrs), su_base, k, stride_bsg, BN, BK, GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE
+                tl.load(bu_ptrs),
+                su_base,
+                k,
+                stride_bsg,
+                BN,
+                BK,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             af = tl.load(
                 a_base + (klb + offs_ak[:, None]) * stride_ak,
@@ -707,10 +731,30 @@ def _direct_gateup_silu_kernel(
         for k in range(k_start, k_end):
             klb = k * BK
             wg = _dequant_w4_k(
-                tl.load(bg_ptrs), sg_base, k, stride_bsg, BN, BK, GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE
+                tl.load(bg_ptrs),
+                sg_base,
+                k,
+                stride_bsg,
+                BN,
+                BK,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             wu = _dequant_w4_k(
-                tl.load(bu_ptrs), su_base, k, stride_bsg, BN, BK, GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE
+                tl.load(bu_ptrs),
+                su_base,
+                k,
+                stride_bsg,
+                BN,
+                BK,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             af = tl.load(
                 a_base + (klb + offs_ak[:, None]) * stride_ak,
@@ -734,7 +778,9 @@ def _direct_gateup_silu_kernel(
             + offs_cn[:, None]
             + tl.zeros((1, BM), dtype=tl.int64)
         )
-        tl.store(c_ptrs, acc.to(compute_type), mask=tmask[None, :] & (offs_cn[:, None] < I))
+        tl.store(
+            c_ptrs, acc.to(compute_type), mask=tmask[None, :] & (offs_cn[:, None] < I)
+        )
     else:
         num_n: tl.constexpr = I // BN
         g_vec = tl.sum(tl.where(tmask[None, :], acc_g, 0.0), axis=1)
@@ -834,9 +880,21 @@ def _direct_down_atomic_kernel(
         for k in range(0, num_k_tiles):
             klb = k * BK
             w = _dequant_w4_k(
-                tl.load(b_ptrs), s_base, k, stride_bsg, BN, BK, GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE
+                tl.load(b_ptrs),
+                s_base,
+                k,
+                stride_bsg,
+                BN,
+                BK,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
-            af = tl.load(a_base + (klb + offs_ak[:, None]), mask=tmask[None, :], other=0.0)
+            af = tl.load(
+                a_base + (klb + offs_ak[:, None]), mask=tmask[None, :], other=0.0
+            )
             acc = tl.dot(w, af, acc=acc)
             b_ptrs += BK_PACK * stride_bk
     else:
@@ -852,9 +910,21 @@ def _direct_down_atomic_kernel(
         for k in range(k_start, k_end):
             klb = k * BK
             w = _dequant_w4_k(
-                tl.load(b_ptrs), s_base, k, stride_bsg, BN, BK, GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE
+                tl.load(b_ptrs),
+                s_base,
+                k,
+                stride_bsg,
+                BN,
+                BK,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
-            af = tl.load(a_base + (klb + offs_ak[:, None]), mask=tmask[None, :], other=0.0)
+            af = tl.load(
+                a_base + (klb + offs_ak[:, None]), mask=tmask[None, :], other=0.0
+            )
             acc = tl.dot(w, af, acc=acc)
             b_ptrs += BK_PACK * stride_bk
 
@@ -869,12 +939,16 @@ def _direct_down_atomic_kernel(
         + tl.zeros((1, BM), dtype=tl.int64)
     )
     if SPLIT_K == 1:
-        tl.atomic_add(out_ptrs, acc.to(compute_type), mask=tmask[None, :] & (offs_cn[:, None] < N))
+        tl.atomic_add(
+            out_ptrs, acc.to(compute_type), mask=tmask[None, :] & (offs_cn[:, None] < N)
+        )
     else:
         tps_check: tl.constexpr = (num_k_tiles + SPLIT_K - 1) // SPLIT_K
         if pid_s * tps_check < num_k_tiles:
             tl.atomic_add(
-                out_ptrs, acc.to(compute_type), mask=tmask[None, :] & (offs_cn[:, None] < N)
+                out_ptrs,
+                acc.to(compute_type),
+                mask=tmask[None, :] & (offs_cn[:, None] < N),
             )
 
 
@@ -927,7 +1001,9 @@ def _align_1cta_vectorized_kernel(
         tl.store(sorted_token_ids_ptr + p, numel, mask=p < total)
 
     for b_idx in range(0, max_b):
-        tl.store(expert_ids_ptr + blk_starts + b_idx, offs_e, mask=mask_e & (b_idx < n_blks))
+        tl.store(
+            expert_ids_ptr + blk_starts + b_idx, offs_e, mask=mask_e & (b_idx < n_blks)
+        )
     tl.debug_barrier()
 
     for base_s in range(0, numel, BLOCK_INIT):
@@ -978,7 +1054,9 @@ def _align_stage2_prefix_kernel(
     tl.store(counts_ptr + offs_e, 0, mask=mask_e)
     tl.store(num_tokens_post_pad_ptr, total)
     for b_idx in range(0, max_b):
-        tl.store(expert_ids_ptr + blk_starts + b_idx, offs_e, mask=mask_e & (b_idx < n_blks))
+        tl.store(
+            expert_ids_ptr + blk_starts + b_idx, offs_e, mask=mask_e & (b_idx < n_blks)
+        )
 
 
 @triton.jit(do_not_specialize=["numel"])
@@ -1160,10 +1238,30 @@ def _hopper_w4a16_gateup_silu_kernel(
             )
         else:
             wg = _dequant_w4_k(
-                b_packed_gate, scale_base_gate, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K, GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE
+                b_packed_gate,
+                scale_base_gate,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             wu = _dequant_w4_k(
-                b_packed_up, scale_base_up, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K, GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE
+                b_packed_up,
+                scale_base_up,
+                k,
+                stride_bsg,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                GROUP_SIZE_K,
+                IS_MXFP4,
+                IS_FP16,
+                FOLD_SCALE,
+                USE_U32_SCALE,
             )
             a_full = tl.load(
                 a_base + (k_logical_base + offs_ak[:, None]) * stride_ak,
@@ -1177,8 +1275,19 @@ def _hopper_w4a16_gateup_silu_kernel(
         b_ptrs_up += BLOCK_SIZE_K_PACK * stride_bk
 
     _store_w4_gateup_tile(
-        c_ptr, acc_gate, acc_up, offs_token, token_mask, offs_cn, N, stride_cm, stride_cn,
-        topk_weights_ptr, APPLY_WEIGHT_BEFORE_SILU, APPLY_WEIGHT_AFTER_SILU, compute_type,
+        c_ptr,
+        acc_gate,
+        acc_up,
+        offs_token,
+        token_mask,
+        offs_cn,
+        N,
+        stride_cm,
+        stride_cn,
+        topk_weights_ptr,
+        APPLY_WEIGHT_BEFORE_SILU,
+        APPLY_WEIGHT_AFTER_SILU,
+        compute_type,
     )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -1266,7 +1375,17 @@ def _hopper_w4a16_down_kernel(
     for k in range(0, K // BLOCK_SIZE_K):
         k_logical_base = k * BLOCK_SIZE_K
         w = _dequant_w4_k(
-            tl.load(b_ptrs), scale_base, k, stride_bsg, BLOCK_SIZE_N, BLOCK_SIZE_K, GROUP_SIZE_K, IS_MXFP4, IS_FP16, FOLD_SCALE, USE_U32_SCALE
+            tl.load(b_ptrs),
+            scale_base,
+            k,
+            stride_bsg,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            GROUP_SIZE_K,
+            IS_MXFP4,
+            IS_FP16,
+            FOLD_SCALE,
+            USE_U32_SCALE,
         )
         a_full = tl.load(
             a_base + (k_logical_base + offs_ak[:, None]) * stride_ak,
@@ -1277,8 +1396,17 @@ def _hopper_w4a16_down_kernel(
         b_ptrs += BLOCK_SIZE_K_PACK * stride_bk
 
     _store_down_tile(
-        c_ptr, accumulator, offs_token, token_mask, offs_cn, N, stride_cm, stride_cn,
-        topk_weights_ptr, MUL_ROUTED_WEIGHT, compute_type,
+        c_ptr,
+        accumulator,
+        offs_token,
+        token_mask,
+        offs_cn,
+        N,
+        stride_cm,
+        stride_cn,
+        topk_weights_ptr,
+        MUL_ROUTED_WEIGHT,
+        compute_type,
     )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()

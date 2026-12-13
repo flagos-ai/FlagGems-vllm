@@ -341,7 +341,9 @@ if HAS_GLUON:
                     hopper.mbarrier.arrive(
                         cons_empty_bar.index((step - 1) % NUM_STAGES), count=1
                     )
-                    acc1_out = gl.full([128, BM_TAIL], 0.0, gl.float32, layout=acc1_layout)
+                    acc1_out = gl.full(
+                        [128, BM_TAIL], 0.0, gl.float32, layout=acc1_layout
+                    )
 
                 # [g0..g7, u0..u7] row interleaving pairs gate and up in each thread's
                 # WGMMA registers so SwiGLU executes with zero shared-memory round-trips.
@@ -421,9 +423,7 @@ if HAS_GLUON:
         w_u32_smem = w_smem._reinterpret(
             gl.uint32, [NUM_STAGES, 128, BK // 2], w_smem_u32_layout
         )
-        w_fp8_smem = gl.allocate_shared_memory(
-            gl.uint32, [2, 128, BK // 4], w32_layout
-        )
+        w_fp8_smem = gl.allocate_shared_memory(gl.uint32, [2, 128, BK // 4], w32_layout)
 
         bar_layout: gl.constexpr = hopper.mbarrier.MBarrierLayout()
         a_full_bar = gl.allocate_shared_memory(gl.int64, [NUM_STAGES, 1], bar_layout)
@@ -789,7 +789,9 @@ if HAS_GLUON:
                     hopper.mbarrier.arrive(
                         cons_empty_bar.index((step - 1) % NUM_STAGES), count=1
                     )
-                    acc1_out = gl.full([128, BM_TAIL], 0.0, gl.float32, layout=acc1_layout)
+                    acc1_out = gl.full(
+                        [128, BM_TAIL], 0.0, gl.float32, layout=acc1_layout
+                    )
 
                 a0_lo, a0_hi = gl.split(
                     acc0_out.to(gl.bfloat16).reshape([128, 2, 128]).permute((0, 2, 1))
@@ -830,13 +832,15 @@ if HAS_GLUON:
                     )
                     y1 = c_smem.slice(0, BM_TAIL, dim=0).load(out_l).to(gl.float32)
                     tids_1 = (
-                        base_tid + BM_MAIN + gl.arange(0, BM_TAIL, layout=m_l).to(gl.int64)
+                        base_tid
+                        + BM_MAIN
+                        + gl.arange(0, BM_TAIL, layout=m_l).to(gl.int64)
                     )
                     toks_1 = gl.load(sorted_token_ids_ptr + tids_1).to(gl.int64)
                     msk_1 = toks_1 < num_valid_tokens
-                    tw_1 = gl.load(
-                        topk_weights_ptr + toks_1, mask=msk_1, other=0.0
-                    ).to(gl.float32)
+                    tw_1 = gl.load(topk_weights_ptr + toks_1, mask=msk_1, other=0.0).to(
+                        gl.float32
+                    )
                     gl.store(
                         c_ptr + toks_1[:, None] * stride_cm + offs_n[None, :],
                         (y1 * tw_1[:, None]).to(gl.bfloat16),
@@ -890,9 +894,7 @@ if HAS_GLUON:
         w_u32_smem = w_smem._reinterpret(
             gl.uint32, [NUM_STAGES, 128, BK // 2], w_smem_u32_layout
         )
-        w_fp8_smem = gl.allocate_shared_memory(
-            gl.uint32, [2, 128, BK // 4], w32_layout
-        )
+        w_fp8_smem = gl.allocate_shared_memory(gl.uint32, [2, 128, BK // 4], w32_layout)
 
         bar_layout: gl.constexpr = hopper.mbarrier.MBarrierLayout()
         a_full_bar = gl.allocate_shared_memory(gl.int64, [NUM_STAGES, 1], bar_layout)
@@ -1003,10 +1005,18 @@ def launch_gluon_fp8_g1(
     """Launch persistent Gluon SS FP8 Gate/Up + register SwiGLU kernel (256+32)."""
     num_sms = _get_num_sms(dev_idx)
     a0_d = TensorDescriptor(
-        a_sorted, shape=[em, K], strides=[K, 1], block_shape=[256, 64], layout=_SMEM_BF16_LAYOUT
+        a_sorted,
+        shape=[em, K],
+        strides=[K, 1],
+        block_shape=[256, 64],
+        layout=_SMEM_BF16_LAYOUT,
     )
     a1_d = TensorDescriptor(
-        a_sorted, shape=[em, K], strides=[K, 1], block_shape=[32, 64], layout=_SMEM_BF16_LAYOUT
+        a_sorted,
+        shape=[em, K],
+        strides=[K, 1],
+        block_shape=[32, 64],
+        layout=_SMEM_BF16_LAYOUT,
     )
     w1_d = TensorDescriptor(
         w1_g8u8_u32,
@@ -1016,10 +1026,18 @@ def launch_gluon_fp8_g1(
         layout=_SMEM_W32_LAYOUT,
     )
     c0_d = TensorDescriptor(
-        inter, shape=[em, I], strides=[I, 1], block_shape=[256, 64], layout=_SMEM_BF16_LAYOUT
+        inter,
+        shape=[em, I],
+        strides=[I, 1],
+        block_shape=[256, 64],
+        layout=_SMEM_BF16_LAYOUT,
     )
     c1_d = TensorDescriptor(
-        inter, shape=[em, I], strides=[I, 1], block_shape=[32, 64], layout=_SMEM_BF16_LAYOUT
+        inter,
+        shape=[em, I],
+        strides=[I, 1],
+        block_shape=[32, 64],
+        layout=_SMEM_BF16_LAYOUT,
     )
     _gluon_fp8_g1_pers_kernel[(num_sms,)](
         a0_d,
@@ -1065,10 +1083,18 @@ def launch_gluon_fp8_g2(
     """Launch persistent Gluon SS FP8 Down GEMM kernel (256+32)."""
     num_sms = _get_num_sms(dev_idx)
     a0_d = TensorDescriptor(
-        inter, shape=[em, I], strides=[I, 1], block_shape=[256, 64], layout=_SMEM_BF16_LAYOUT
+        inter,
+        shape=[em, I],
+        strides=[I, 1],
+        block_shape=[256, 64],
+        layout=_SMEM_BF16_LAYOUT,
     )
     a1_d = TensorDescriptor(
-        inter, shape=[em, I], strides=[I, 1], block_shape=[32, 64], layout=_SMEM_BF16_LAYOUT
+        inter,
+        shape=[em, I],
+        strides=[I, 1],
+        block_shape=[32, 64],
+        layout=_SMEM_BF16_LAYOUT,
     )
     w2_d = TensorDescriptor(
         w2_u32,

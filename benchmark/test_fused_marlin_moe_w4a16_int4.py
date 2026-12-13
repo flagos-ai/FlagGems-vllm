@@ -122,6 +122,13 @@ def _expert_bank(experts, out_dim, in_dim, dtype, encode):
     return banks
 
 
+# FlagOSTune f4f65a7d, DeepSeek-V4-Flash: top ten by merged count across four traces.
+MARLIN_TRACE_TOP10 = [
+    (tokens, 256, 4096, 256, 6)
+    for tokens in (16384, 496, 512, 1, 104, 112, 120, 128, 136, 144)
+]
+
+
 def nvidia_marlin_inputs(shapes, dtype, encode):
     """Keep one pair of packed projections for each consecutive expert geometry."""
     for (experts, hidden, intermediate), cases in groupby(shapes, key=lambda s: s[1:4]):
@@ -484,6 +491,8 @@ class FusedMarlinMoEW4A16INT4Benchmark(base.Benchmark):
             (128, 256, 4096, 2048, 6),
             (256, 256, 4096, 2048, 6),
         ]
+        if flaggems_vllm.vendor_name == "nvidia":
+            self.shapes.extend(MARLIN_TRACE_TOP10)
 
     def get_input_iter(self, cur_dtype):
         if flaggems_vllm.vendor_name == "nvidia":

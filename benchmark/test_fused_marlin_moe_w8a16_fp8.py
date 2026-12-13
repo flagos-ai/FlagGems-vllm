@@ -65,6 +65,7 @@ from flaggems_vllm.ops.fused_marlin_moe import QUANT_TYPE_FP8_E4M3, fused_marlin
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import base
+from .test_fused_marlin_moe_w4a16_int4 import MARLIN_TRACE_TOP10
 
 
 def is_supported_device():
@@ -348,6 +349,8 @@ class FusedMarlinMoEW8A16FP8Benchmark(base.Benchmark):
             return super().set_shapes(shape_file_path)
         self.shapes = self.DEFAULT_SHAPES.copy()
         self.shape_desc = self.DEFAULT_SHAPE_DESC
+        if flaggems_vllm.vendor_name == "nvidia":
+            self.shapes.extend(MARLIN_TRACE_TOP10)
 
     def get_input_iter(self, cur_dtype):
         if flaggems_vllm.vendor_name == "nvidia":

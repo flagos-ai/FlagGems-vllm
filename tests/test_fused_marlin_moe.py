@@ -78,6 +78,16 @@ _GATE_REASON = "requires Hopper or a vendor backend that overrides the operator"
 
 _GENERIC_GATE_REASON = "exercises the generic NVIDIA implementation"
 
+PRE_SM90 = (
+    flaggems_vllm.vendor_name == "nvidia"
+    and flaggems_vllm.device == "cuda"
+    and torch.cuda.get_device_capability()[0] < 9
+)
+NEEDS_NATIVE_FP8 = pytest.mark.skipif(
+    PRE_SM90, reason="NVIDIA FP8 W8A16 requires SM90+"
+)
+W8_PRECISIONS = ["int8", pytest.param("fp8", marks=NEEDS_NATIVE_FP8)]
+
 NO_INT8 = pytest.mark.skipif(
     flaggems_vllm.vendor_name in ("metax", "mthreads"),
     reason="MetaX and MThreads backends do not implement INT8 W8A16",
@@ -733,7 +743,7 @@ def _check_w4a16_int4(inputs, apply_router_weight_on_input):
                 reason="MetaX and MThreads backends do not implement INT8 W8A16",
             ),
         ),
-        "fp8",
+        pytest.param("fp8", marks=NEEDS_NATIVE_FP8),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -795,7 +805,7 @@ def test_fused_marlin_moe_w8a16_output(precision, dtype, output_mode, shape):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", W8_PRECISIONS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_tokens", [1, 16])
 def test_fused_marlin_moe_w8a16_precision_entry(precision, dtype, num_tokens):
@@ -839,7 +849,7 @@ def test_fused_marlin_moe_w8a16_int8_packed_dequant(dtype):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", W8_PRECISIONS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_marlin_moe_w8a16_shared_silu(monkeypatch, precision, dtype):
     module = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
@@ -1159,6 +1169,7 @@ def test_fused_marlin_moe_w8a16_tuning_cache(tmp_path, blocks):
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
+@NEEDS_NATIVE_FP8
 @pytest.mark.parametrize("num_tokens", [512, 513, 1024])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_fused_marlin_moe_w8a16_fp8_gateup_pipeline(num_tokens, dtype):
@@ -1206,6 +1217,10 @@ def test_fused_marlin_moe_w8a16_empty_and_invalid(precision):
         fused_marlin_moe(**dict(args, w2=w2.flatten()))
     with pytest.raises(ValueError, match="positive integer"):
         fused_marlin_moe(**dict(args, group_size=0))
+    if precision == "fp8" and PRE_SM90:
+        with pytest.raises(NotImplementedError, match="FP8 W8A16 requires NVIDIA SM90"):
+            fused_marlin_moe(**args)
+        return
     with pytest.raises(ValueError, match="Scales must have shape"):
         fused_marlin_moe(**dict(args, w1_scale=s1[..., :1]))
     with pytest.raises(ValueError, match="output must match"):
@@ -1309,7 +1324,13 @@ def test_fused_marlin_moe_w8a16_shared_routing(
 @pytest.mark.parametrize(
     "precision,t,group_size,zero_points",
     [
-        (precision, t, group_size, "none")
+        pytest.param(
+            precision,
+            t,
+            group_size,
+            "none",
+            marks=NEEDS_NATIVE_FP8 if precision == "fp8" else (),
+        )
         for precision in ("int8", "fp8")
         for t, group_size in ((1, 256), (16, 384), (64, 256), (1025, 128), (1025, 384))
     ]
@@ -1375,7 +1396,7 @@ def test_fused_marlin_moe_w8a16_group_alignment(
 
 
 @pytest.mark.skipif(not _runs_generic_impl(), reason=_GENERIC_GATE_REASON)
-@pytest.mark.parametrize("precision", ["int8", "fp8"])
+@pytest.mark.parametrize("precision", W8_PRECISIONS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_tokens", [1025, 4096, 32768])
 def test_fused_marlin_moe_w8a16_large_batch(precision, dtype, num_tokens):
@@ -1608,6 +1629,102 @@ def test_fused_marlin_moe_w8a16_fp8_ppu(
         group_size,
         apply_router_weight_on_input,
     )
+
+
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.skipif(not _is_hopper(), reason="Hopper Marlin packed weights")
+def test_fused_marlin_moe_packed_bank_reuse(monkeypatch):
+    from flaggems_vllm.ops.fused_marlin_moe import w4a16_int4_pack
+    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe import pack
+
+    # Use two small banks to exercise the same byte eviction boundary as real layers.
+    banks = [
+        tuple(
+            torch.randint(256, (2, 128, 64), dtype=torch.uint8, device="cuda")
+            for _ in range(2)
+        )
+        for _ in range(3)
+    ]
+    monkeypatch.setattr(pack, "PACK_CACHE", pack.PackCache())
+    monkeypatch.setattr(pack, "PACK_CACHE_BYTES", 4 * banks[0][0].nbytes)
+
+    def packed(index):
+        return w4a16_int4_pack(*banks[index], block_size_k=128)[0]
+
+    first = packed(0)
+    second = packed(1)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        reused = packed(0)
+        copied = reused.clone()
+    assert reused is first
+    packed(2)
+    assert packed(0) is first
+    assert packed(1) is not second
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.testing.assert_close(copied, first, rtol=0, atol=0)
+
+
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(not _is_hopper(), reason="Hopper Marlin FP8")
+@pytest.mark.parametrize("tokens", [1, 2])
+def test_fused_marlin_moe_fp8_live_scale(tokens):
+    hs, w1, w2, r1, r2, tw, ti, s1, s2 = _make_inputs_fp8_weight(
+        tokens, 64, 512, 256, 2, torch.bfloat16, flaggems_vllm.device
+    )
+    # A single inference tensor must prevent caching even if the weights have versions.
+    with torch.inference_mode():
+        scale = s2.clone()
+        args = (hs, w1, w2, None, None, s1, scale, tw, ti, QUANT_TYPE_FP8_E4M3)
+        ref = _reference_w8a16_grouped(hs, r1, r2, tw, ti)
+        assert compute_max_diff(fused_marlin_moe(*args).float(), ref) < 0.04
+        scale.zero_()
+        gems_assert_equal(fused_marlin_moe(*args), to_reference(torch.zeros_like(hs)))
+
+
+@pytest.mark.skipif(not _is_hopper(), reason="Hopper Marlin packed weights")
+@pytest.mark.parametrize(
+    "quant, tokens",
+    [
+        pytest.param(QUANT_TYPE_UINT4B8, 2, marks=pytest.mark.fused_marlin_moe_w4a16),
+        pytest.param(QUANT_TYPE_FP4_E2M1, 2, marks=pytest.mark.fused_marlin_moe_w4a16),
+        pytest.param(QUANT_TYPE_FP8_E4M3, 2, marks=pytest.mark.fused_marlin_moe_w8a16),
+        pytest.param(
+            QUANT_TYPE_FP8_E4M3, 512, marks=pytest.mark.fused_marlin_moe_w8a16
+        ),
+    ],
+)
+@pytest.mark.parametrize("inference", [False, True])
+def test_fused_marlin_moe_hopper_pack_updates(quant, tokens, inference):
+    make_inputs = {
+        QUANT_TYPE_UINT4B8: _make_inputs_w4a16_int4,
+        QUANT_TYPE_FP4_E2M1: _make_inputs_w4a16_mxfp4,
+        QUANT_TYPE_FP8_E4M3: _make_inputs_fp8_weight,
+    }[quant]
+    group = MXFP4_GROUP_SIZE if quant == QUANT_TYPE_FP4_E2M1 else GROUP_SIZE
+    with torch.inference_mode(inference):
+        hs, w1, w2, r1, r2, tw, ti, s1, s2 = make_inputs(
+            tokens, 4, 512, 256, 1, torch.bfloat16, flaggems_vllm.device
+        )
+
+        def run():
+            return fused_marlin_moe(
+                hs, w1, w2, None, None, s1, s2, tw, ti, quant, group_size=group
+            )
+
+        reference = _reference_w8a16_grouped(hs, r1, r2, tw, ti)
+        assert compute_max_diff(run().float(), reference) < 0.04
+        # Changing storage via .data does not advance the original tensor's version.
+        zero_code = 0x88 if quant == QUANT_TYPE_UINT4B8 else 0
+        replacement = torch.full_like(w2.view(torch.uint8), zero_code).view(w2.dtype)
+        original = w2.detach()
+        w2.data = replacement
+        gems_assert_equal(run(), to_reference(torch.zeros_like(hs)))
+        w2.data = original
+        assert compute_max_diff(run().float(), reference) < 0.04
+        w1.view(torch.uint8).fill_(zero_code)
+        gems_assert_equal(run(), to_reference(torch.zeros_like(hs)))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1985,8 +2102,8 @@ def test_fused_marlin_moe_w8a16_fp8_graph_scale_updates_ppu(
 
 @pytest.mark.fused_marlin_moe_w4a16
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("thead", "hygon"),
-    reason="T-Head or Hygon W4A16 scale updates",
+    not _is_hopper() and flaggems_vllm.vendor_name not in ("thead", "hygon"),
+    reason="Hopper, T-Head or Hygon W4A16 scale updates",
 )
 @pytest.mark.parametrize(
     "precision",
@@ -1995,7 +2112,8 @@ def test_fused_marlin_moe_w8a16_fp8_graph_scale_updates_ppu(
         pytest.param(
             "int4",
             marks=pytest.mark.skipif(
-                flaggems_vllm.vendor_name != "hygon", reason="Hygon INT4 scale updates"
+                not _is_hopper() and flaggems_vllm.vendor_name != "hygon",
+                reason="Hopper or Hygon INT4 scale updates",
             ),
         ),
     ],
