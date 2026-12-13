@@ -19,7 +19,7 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.kernels import (
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.kernels import (
     _concat_k64,
     _store_down_tile,
     _swiglu,

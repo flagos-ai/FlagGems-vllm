@@ -21,11 +21,16 @@ from typing import Optional, Tuple
 import torch
 import triton
 
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.asym_kernels import (
+from flaggems_vllm.ops.fused_marlin_moe import (
+    marlin_scale_shapes,
+    plan_marlin_token_batch,
+    tensors_overlap,
+)
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.asym_kernels import (
     _hopper_w4a16_down_asym_kernel,
     _hopper_w4a16_gateup_silu_asym_kernel,
 )
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.kernels import (
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.kernels import (
     _align_1cta_vectorized_kernel,
     _align_stage1_count_kernel,
     _align_stage2_prefix_kernel,
@@ -36,7 +41,7 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.kernels i
     _hopper_w4a16_down_kernel,
     _hopper_w4a16_gateup_silu_kernel,
 )
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack import (
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.pack import (
     BLOCK_K,
     INT4_GROUP_SIZE,
     MAX_SCRATCH_BYTES,
@@ -50,11 +55,6 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack impo
     get_scratch,
     get_scratch_view,
     launch_kernel,
-)
-from flaggems_vllm.utils.shape_utils import (
-    marlin_scale_shapes,
-    plan_marlin_token_batch,
-    tensors_overlap,
 )
 
 try:
@@ -1148,7 +1148,7 @@ def _run_hopper_w4a16(
     return out_buf
 
 
-def _dispatch_w4a16_hopper(
+def run_w4a16_hopper(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -1204,69 +1204,3 @@ def _dispatch_w4a16_hopper(
             inplace=inplace,
             output=output,
         )
-
-
-def fused_marlin_moe_w4a16_int4_hopper(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    *,
-    activation: str = "silu",
-    group_size: int = INT4_GROUP_SIZE,
-    apply_router_weight_on_input: bool = False,
-    inplace: bool = False,
-    output: Optional[torch.Tensor] = None,
-) -> Optional[torch.Tensor]:
-    """Hopper H800 fast path for GPTQ uint4b8 W4A16 MoE. Returns None to fall back."""
-    return _dispatch_w4a16_hopper(
-        hidden_states,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        is_mxfp4=False,
-        activation=activation,
-        group_size=group_size,
-        apply_router_weight_on_input=apply_router_weight_on_input,
-        inplace=inplace,
-        output=output,
-    )
-
-
-def fused_marlin_moe_w4a16_mxfp4_hopper(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    *,
-    activation: str = "silu",
-    group_size: int = MXFP4_GROUP_SIZE,
-    apply_router_weight_on_input: bool = False,
-    inplace: bool = False,
-    output: Optional[torch.Tensor] = None,
-) -> Optional[torch.Tensor]:
-    """Hopper H800 fast path for MXFP4 (FP4 E2M1 + per-32 E8M0) MoE. Returns None to fall back."""
-    return _dispatch_w4a16_hopper(
-        hidden_states,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        is_mxfp4=True,
-        activation=activation,
-        group_size=group_size,
-        apply_router_weight_on_input=apply_router_weight_on_input,
-        inplace=inplace,
-        output=output,
-    )

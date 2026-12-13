@@ -22,17 +22,18 @@ from typing import Optional
 import torch
 import triton
 
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_asym_kernels import (
+from flaggems_vllm.ops.fused_marlin_moe import plan_marlin_token_batch
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.fp8_asym_kernels import (
     _hopper_fp8_down_asym_kernel,
     _hopper_fp8_gateup_silu_asym_kernel,
     _hopper_fp8_gateup_unfused_tma_asym_kernel,
 )
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_gluon_kernels import (
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.fp8_gluon_kernels import (
     HAS_GLUON,
     launch_gluon_fp8_g1,
     launch_gluon_fp8_g2,
 )
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_kernels import (
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.fp8_kernels import (
     _direct_fp8_down_atomic_kernel,
     _direct_fp8_gateup_silu_kernel,
     _gather_a_sorted_kernel,
@@ -43,20 +44,20 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_kerne
     _m1_fp8_gateup_silu_flat_kernel,
     _silu_mul_sorted_kernel,
 )
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.fp8_pack import (
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.fp8_pack import (
     FP8_BLOCK_K,
     FP8_GROUP_SIZE,
     get_packed_fp8,
     get_packed_fp8_gluon,
 )
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.launcher import (
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.launcher import (
     launch_hopper_moe_sum,
     prepare_direct_2k_scratch,
     prepare_hopper_output,
     prepare_hopper_routing_and_scratch,
     validate_hopper_common,
 )
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack import (
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.pack import (
     MAX_WORK_BYTES,
     align256,
     get_current_stream_ptr,
@@ -64,7 +65,6 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack impo
     get_scratch_view,
     launch_kernel,
 )
-from flaggems_vllm.utils.shape_utils import plan_marlin_token_batch
 
 
 def _tma_allocator(size: int, alignment: int, stream: Optional[int]) -> torch.Tensor:
@@ -1178,7 +1178,7 @@ def _run_hopper_fp8_gluon_chunk(
     )
 
 
-def fused_marlin_moe_w8a16_fp8_hopper(
+def run_fp8_hopper(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,

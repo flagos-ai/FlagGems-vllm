@@ -69,8 +69,10 @@ from .test_fused_marlin_moe_w4a16_int4 import MARLIN_TRACE_TOP10
 
 
 def is_supported_device():
+    if flaggems_vllm.fused_marlin_moe is fused_marlin_moe:
+        return False
     if flaggems_vllm.vendor_name in ("hygon", "metax", "mthreads", "thead"):
-        return flaggems_vllm.fused_marlin_moe is not fused_marlin_moe
+        return True
     if flaggems_vllm.vendor_name != "nvidia" or flaggems_vllm.device != "cuda":
         return False
     return torch.cuda.get_device_capability()[0] == 9
@@ -226,7 +228,7 @@ def _make_hygon_weights(num_experts, hidden_size, intermediate_size, dtype):
 
 def _hygon_verify(op_name, config, inputs):
     """Check both implementations against the fp32 reference before timing."""
-    (hidden_states, w1_bf16, w2_bf16, _, _, _, _, _, _, topk_weights, topk_ids) = inputs
+    hidden_states, w1_bf16, w2_bf16, _, _, _, _, _, _, topk_weights, topk_ids = inputs
     expected = _hygon_reference(hidden_states, w1_bf16, w2_bf16, topk_weights, topk_ids)
     checks = [("flaggems", _gems_call_fp8(*inputs))]
     if HAS_REQUIRED_VLLM:

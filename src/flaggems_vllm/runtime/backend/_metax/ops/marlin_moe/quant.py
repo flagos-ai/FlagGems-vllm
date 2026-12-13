@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.utils.marlin_moe_kernels import decode_uint4b8_words
+from flaggems_vllm.ops.fused_marlin_moe import decode_uint4b8_words
 
 FP8_DECODE_SCALE = tl.constexpr(256.0)
 FP8_BF16_REBIAS = tl.constexpr(2.0**120)

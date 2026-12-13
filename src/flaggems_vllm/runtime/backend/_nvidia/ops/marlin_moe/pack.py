@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Hopper B=16 weight/scale packing, unified PackCache, workspace, and launcher utils."""
+"""NVIDIA weight and scale packing, stream-aware cache and launch workspaces."""
 
 from __future__ import annotations
 

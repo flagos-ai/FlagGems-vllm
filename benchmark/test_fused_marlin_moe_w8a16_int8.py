@@ -66,13 +66,13 @@ if (
 
 
 def is_supported_device():
+    if flaggems_vllm.fused_marlin_moe is fused_marlin_moe:
+        return False
     if flaggems_vllm.vendor_name == "hygon":
         return True
-    if flaggems_vllm.device != "cuda":
+    if flaggems_vllm.vendor_name != "nvidia" or flaggems_vllm.device != "cuda":
         return False
-    major, minor = torch.cuda.get_device_capability()
-    sm_version_num = major * 10 + minor
-    return sm_version_num >= 90 and sm_version_num < 100
+    return torch.cuda.get_device_capability()[0] == 9
 
 
 SUPPORTED_DEVICE = is_supported_device()
@@ -257,7 +257,7 @@ def _make_hygon_weights(num_experts, hidden_size, intermediate_size, dtype):
 
 def _hygon_verify(op_name, config, inputs, w1_ref, w2_ref):
     """Check both implementations against the fp32 reference before timing."""
-    (hidden_states, _, _, _, _, _, _, _, _, topk_weights, topk_ids) = inputs
+    hidden_states, _, _, _, _, _, _, _, _, topk_weights, topk_ids = inputs
     expected = _hygon_reference(hidden_states, w1_ref, w2_ref, topk_weights, topk_ids)
     checks = (
         ("flaggems", _gems_call_int8(*inputs)),
@@ -546,12 +546,7 @@ def _gems_call_int8(
     topk_ids,
 ):
     """FlagGems' Triton wna16 fused_marlin_moe W8A16."""
-    gems_op = (
-        flaggems_vllm.fused_marlin_moe
-        if flaggems_vllm.vendor_name == "hygon"
-        else fused_marlin_moe
-    )
-    return gems_op(
+    return flaggems_vllm.fused_marlin_moe(
         bias1=None,
         bias2=None,
         quant_type_id=QUANT_TYPE_UINT8B128,

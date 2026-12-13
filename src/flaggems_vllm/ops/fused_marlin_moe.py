@@ -77,7 +77,7 @@ MVP scope:
 
 import functools
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import Enum, IntEnum
 from typing import Any, Callable, NamedTuple, Optional, Tuple
 
 import torch
@@ -96,12 +96,12 @@ from flaggems_vllm.ops.fused_moe import (
 )
 from flaggems_vllm.ops.moe_align_block_size import (
     moe_align_block_size,
+    moe_align_block_size_no_tle,
     moe_align_block_size_singleton,
     moe_align_block_size_small_grouped,
 )
 from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.ops.silu_and_mul import silu_and_mul_out
-from flaggems_vllm.runtime.common import vendors
 from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.triton_version_utils import pipeline_options
 
@@ -124,6 +124,413 @@ _QUANT_TYPE_FP4 = {QUANT_TYPE_FP4_E2M1}
 _SUPPORTED_QUANT_TYPES = (
     _QUANT_TYPE_INT4 | _QUANT_TYPE_INT8 | _QUANT_TYPE_FP4 | {QUANT_TYPE_FP8_E4M3}
 )
+# Shared by the plain-layout backends. Vendor launch policies stay in the backend.
+# A nibble ORed into the mantissa of 2^7 (BF16) or 2^10 (FP16) gives that
+# power plus the nibble exactly; subtracting 136 / 1032 removes the UINT4B8 bias.
+INT4_BF16_MAGIC = tl.constexpr(0x43004300)
+INT4_FP16_MAGIC = tl.constexpr(0x64006400)
+
+
+@triton.jit
+def zero_workspace_kernel(x_ptr, numel, BLOCK: tl.constexpr):
+    """Zero a contiguous 1D workspace buffer with Triton."""
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(x_ptr + offsets, 0, mask=offsets < numel)
+
+
+@triton.jit
+def atomic_align_kernel(
+    topk_ids_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_pad_ptr,
+    counters_ptr,
+    NUM_EXPERTS: tl.constexpr,
+    NUM_ROUTES: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_EXPERTS: tl.constexpr,
+    BLOCK_ROUTES: tl.constexpr,
+    ZERO_EXTRA_FLAG: tl.constexpr = False,
+):
+    """Single-CTA histogram and atomic scatter route aligner for MoE GEMMs."""
+    route_offsets = tl.arange(0, BLOCK_ROUTES)
+    valid_route = route_offsets < NUM_ROUTES
+    ids = tl.load(topk_ids_ptr + route_offsets, mask=valid_route, other=0).to(tl.int32)
+    counts = tl.histogram(ids, BLOCK_EXPERTS, mask=valid_route)
+    padded_counts = tl.cdiv(counts, BLOCK_SIZE_M) * BLOCK_SIZE_M
+    padded_starts = tl.cumsum(padded_counts, 0) - padded_counts
+    tl.store(num_tokens_post_pad_ptr, tl.sum(padded_counts, 0))
+    if ZERO_EXTRA_FLAG:
+        # Element 1 doubles as a graph-safe auxiliary flag (e.g., FP8 NaN flag).
+        tl.store(num_tokens_post_pad_ptr + 1, 0)
+
+    expert_offsets = tl.arange(0, BLOCK_EXPERTS)
+    tl.store(counters_ptr + expert_offsets, 0, mask=expert_offsets < NUM_EXPERTS)
+    # Every thread must see the counter reset before assigning route ranks.
+    tl.debug_barrier()
+    ranks = tl.atomic_add(
+        counters_ptr + ids, 1, mask=valid_route, sem="relaxed", scope="cta"
+    )
+    destinations = tl.gather(padded_starts, ids, axis=0) + ranks
+    tl.store(sorted_token_ids_ptr + destinations, route_offsets, mask=valid_route)
+    tl.store(
+        expert_ids_ptr + destinations // BLOCK_SIZE_M,
+        ids,
+        mask=valid_route & (ranks % BLOCK_SIZE_M == 0),
+    )
+
+    # Atomic ranks occupy [0, counts); padding occupies [counts, padded_counts).
+    padding_offsets = tl.arange(0, BLOCK_SIZE_M)
+    padding_destinations = (
+        padded_starts[:, None] + counts[:, None] + padding_offsets[None, :]
+    )
+    tl.store(
+        sorted_token_ids_ptr + padding_destinations,
+        NUM_ROUTES,
+        mask=(expert_offsets[:, None] < NUM_EXPERTS)
+        & (padding_offsets[None, :] < (padded_counts - counts)[:, None]),
+    )
+
+
+@triton.jit
+def decode_uint4b8_words(
+    word, ROWS: tl.constexpr, COLS: tl.constexpr, compute_type: tl.constexpr
+):
+    """int32 words of eight K-consecutive UINT4B8 nibbles, low nibble first, to
+    [ROWS, COLS] values offset by 2^7 (BF16) or 2^10 (FP16)."""
+    magic = INT4_BF16_MAGIC if compute_type == tl.bfloat16 else INT4_FP16_MAGIC
+    # Pair j holds nibble j in its low half and nibble j + 4 in its high half.
+    pair0 = (word & 0x000F000F) | magic
+    pair1 = ((word >> 4) & 0x000F000F) | magic
+    pair2 = ((word >> 8) & 0x000F000F) | magic
+    pair3 = ((word >> 12) & 0x000F000F) | magic
+    low0 = pair0.to(tl.int16).to(compute_type, bitcast=True)
+    low1 = pair1.to(tl.int16).to(compute_type, bitcast=True)
+    low2 = pair2.to(tl.int16).to(compute_type, bitcast=True)
+    low3 = pair3.to(tl.int16).to(compute_type, bitcast=True)
+    high0 = (pair0 >> 16).to(tl.int16).to(compute_type, bitcast=True)
+    high1 = (pair1 >> 16).to(tl.int16).to(compute_type, bitcast=True)
+    high2 = (pair2 >> 16).to(tl.int16).to(compute_type, bitcast=True)
+    high3 = (pair3 >> 16).to(tl.int16).to(compute_type, bitcast=True)
+    even = tl.join(tl.join(low0, high0), tl.join(low2, high2))
+    odd = tl.join(tl.join(low1, high1), tl.join(low3, high3))
+    return tl.reshape(tl.join(even, odd), (ROWS, COLS))
+
+
+def align_marlin_routes_atomic(
+    ids,
+    block_m,
+    num_experts,
+    *,
+    block_experts,
+    block_routes,
+    num_warps,
+    zero_extra_flag=False,
+):
+    routes = ids.numel()
+    capacity = min(routes * block_m, routes + num_experts * (block_m - 1))
+    sorted_ids = ids.new_empty((capacity,), dtype=torch.int32)
+    expert_ids = ids.new_empty((triton.cdiv(capacity, block_m),), dtype=torch.int32)
+    num_tokens_post_pad = ids.new_empty(
+        (2 if zero_extra_flag else 1,), dtype=torch.int32
+    )
+    counters = ids.new_empty((num_experts,), dtype=torch.int32)
+    atomic_align_kernel[(1,)](
+        ids,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_pad,
+        counters,
+        NUM_EXPERTS=num_experts,
+        NUM_ROUTES=routes,
+        BLOCK_SIZE_M=block_m,
+        BLOCK_EXPERTS=block_experts,
+        BLOCK_ROUTES=block_routes,
+        ZERO_EXTRA_FLAG=zero_extra_flag,
+        num_warps=num_warps,
+    )
+    return sorted_ids, expert_ids, num_tokens_post_pad
+
+
+class MarlinMoEShape(NamedTuple):
+    tokens: int
+    hidden: int
+    intermediate: int
+    experts: int
+    top_k: int
+
+
+def marlin_scale_shapes(experts, hidden, intermediate, group_size):
+    """Output-major gate/up and down scale banks; -1 means one scale per channel."""
+    return (
+        (experts, 2 * intermediate, 1 if group_size == -1 else hidden // group_size),
+        (experts, hidden, 1 if group_size == -1 else intermediate // group_size),
+    )
+
+
+def tensors_overlap(target: torch.Tensor, tensor: torch.Tensor) -> bool:
+    """Return True if contiguous ``target`` overlaps ``tensor`` in device memory."""
+    if not target.numel() or not tensor.numel():
+        return False
+    start = target.data_ptr()
+    end = start + target.nbytes
+    first = tensor.data_ptr()
+    if end <= first:
+        return False
+    if tensor.is_contiguous():
+        return start < first + tensor.nbytes
+    item = tensor.element_size()
+    if tensor.ndim == 3 and (tensor.shape[-1] <= 1 or tensor.stride(-1) == 1):
+        # Strided 3D [experts, columns, groups] scales with contiguous group rows.
+        experts, columns, groups = tensor.shape
+        expert_step, column_step, _ = (stride * item for stride in tensor.stride())
+        width = groups * item
+        if (
+            start
+            >= first + (experts - 1) * expert_step + (columns - 1) * column_step + width
+        ):
+            return False
+        for expert in range(experts):
+            row = first + expert * expert_step
+            column = (
+                max(0, (start - row - width) // column_step + 1) if column_step else 0
+            )
+            row += column * column_step
+            if column < columns and row < end and start < row + width:
+                return True
+        return False
+    span = sum(
+        (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
+    )
+    return start < first + (span + 1) * item
+
+
+def plan_marlin_token_batch(
+    total_tokens: int,
+    workspace_bytes_fn: Callable[[int], int],
+    max_workspace_bytes: int,
+    *,
+    backend_name: str,
+) -> int:
+    """Return the largest token chunk <= total_tokens fitting within max_workspace_bytes."""
+    if workspace_bytes_fn(total_tokens) <= max_workspace_bytes:
+        return total_tokens
+    low, high = 0, total_tokens - 1
+    while low < high:
+        mid = (low + high + 1) // 2
+        if workspace_bytes_fn(mid) <= max_workspace_bytes:
+            low = mid
+        else:
+            high = mid - 1
+    if low < 1:
+        raise NotImplementedError(
+            f"{backend_name} MoE workspace exceeds its budget for a single token"
+        )
+    return low
+
+
+def align_marlin_routes_no_tle(
+    topk_ids: torch.Tensor,
+    block_m: int,
+    num_experts: int,
+    *,
+    pad_sorted_ids: bool = False,
+    zero_block: Optional[int] = None,
+):
+    """Allocate a zeroed int32 workspace and run moe_align_block_size_no_tle."""
+    from flag_gems import zeros
+
+    total_words = (num_experts + 1) ** 2
+    if zero_block is not None:
+        workspace = topk_ids.new_empty((total_words,), dtype=torch.int32)
+        zero_workspace_kernel[(triton.cdiv(total_words, zero_block),)](
+            workspace, total_words, BLOCK=zero_block
+        )
+    else:
+        workspace = zeros((total_words,), dtype=torch.int32, device=topk_ids.device)
+    cumsum, counts = workspace.split([num_experts + 1, num_experts * (num_experts + 1)])
+    alignment = moe_align_block_size_no_tle(
+        topk_ids,
+        block_m,
+        num_experts,
+        pad_sorted_ids=pad_sorted_ids,
+        workspace=(cumsum, counts),
+    )
+    return alignment, cumsum
+
+
+def validate_plain_marlin_moe_options(
+    backend_name: str,
+    w1: torch.Tensor,
+    *,
+    global_num_experts: int,
+    activation,
+    input_dtype,
+    is_k_full: bool,
+    inplace: bool,
+    output,
+    act_order_tensors,
+    unsupported_options,
+) -> None:
+    """Validate common wrapper options for plain-layout fused Marlin MoE backends."""
+    if isinstance(activation, Enum):
+        if (
+            activation.name.lower() != "silu"
+            and str(activation.value).lower() != "silu"
+        ):
+            raise NotImplementedError(
+                f"{backend_name} fused Marlin MoE supports only SiLU"
+            )
+    elif activation is not None and str(activation).lower() != "silu":
+        raise NotImplementedError(f"{backend_name} fused Marlin MoE supports only SiLU")
+    if any(value is not None for value in act_order_tensors):
+        raise NotImplementedError(
+            f"{backend_name} fused Marlin MoE does not support act_order"
+        )
+    if input_dtype is not None:
+        raise NotImplementedError(
+            f"{backend_name} fused Marlin MoE does not support FP8 input"
+        )
+    if any(value is not None for value in unsupported_options) or not is_k_full:
+        raise NotImplementedError(
+            f"Unsupported {backend_name} fused Marlin MoE option "
+            "(bias/map/scaling/workspace/activation)"
+        )
+    if global_num_experts != -1 and (w1.ndim != 3 or global_num_experts != w1.shape[0]):
+        raise NotImplementedError(
+            f"{backend_name} fused Marlin MoE requires local weights"
+        )
+    if inplace and output is not None:
+        raise ValueError("Cannot pass both inplace=True and output")
+
+
+def validate_plain_marlin_moe_inputs(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    output,
+    *,
+    inplace: bool,
+    group_size: int,
+    packing: int,
+    alignment: int,
+    weight_dtypes,
+    scale_dtypes,
+    backend_name: str,
+    allowed_group_sizes=None,
+    min_group_size=None,
+    allow_strided_scales: bool = False,
+    require_contiguous_weights: bool = True,
+    require_unit_group_stride: bool = True,
+    require_matching_scale_dtypes: bool = False,
+    require_4byte_weight_align: bool = False,
+    require_cuda_device: bool = False,
+    reject_requires_grad: bool = False,
+) -> MarlinMoEShape:
+    """Validate shapes, dtypes, alignment and memory overlap for plain-layout MoE."""
+    if inplace and output is not None:
+        raise ValueError("Cannot pass both inplace=True and output")
+    device = hidden_states.device
+    live_inputs = (w1, w2, w1_scale, w2_scale, topk_weights, topk_ids)
+    if (require_cuda_device and device.type != "cuda") or any(
+        t.device != device for t in live_inputs
+    ):
+        raise ValueError(f"All tensors must reside on the same {backend_name} device")
+    if hidden_states.dtype not in (torch.float16, torch.bfloat16):
+        raise NotImplementedError(
+            f"{backend_name} fused Marlin MoE requires FP16 or BF16"
+        )
+    if hidden_states.ndim != 2 or topk_ids.ndim != 2 or w1.ndim != 3 or w2.ndim != 3:
+        raise ValueError("Expected rank-2 activations/routing and rank-3 weights")
+    if reject_requires_grad and any(
+        t.requires_grad for t in (hidden_states, *live_inputs)
+    ):
+        raise NotImplementedError(f"{backend_name} fused Marlin MoE is inference-only")
+    if allowed_group_sizes is not None and group_size not in allowed_group_sizes:
+        raise NotImplementedError(f"Unsupported group_size={group_size}")
+    if min_group_size is not None and (
+        group_size < min_group_size or group_size % min_group_size
+    ):
+        raise NotImplementedError(f"group_size must be a multiple of {min_group_size}")
+
+    m, k = hidden_states.shape
+    e, n2, packed_k = w1.shape
+    n = n2 // 2
+    if min(k, n, e) <= 0 or n2 % 2:
+        raise ValueError("Positive K/N/E and paired gate/up weights required")
+    if k % alignment or n % alignment:
+        raise ValueError(
+            f"hidden_size and intermediate_size must be multiples of {alignment}"
+        )
+    if packed_k != k // packing or w2.shape != (e, k, n // packing):
+        raise ValueError("Quantized weight shapes do not match activations")
+
+    rows, top_k = topk_ids.shape
+    if rows != m or not 1 <= top_k <= e or topk_weights.shape != topk_ids.shape:
+        raise ValueError("Routing must have shape [M, topk], 1 <= topk <= E")
+    float_dtypes = (torch.float16, torch.bfloat16, torch.float32)
+    if (
+        topk_ids.dtype not in (torch.int32, torch.int64)
+        or topk_weights.dtype not in float_dtypes
+    ):
+        raise NotImplementedError("Unsupported routing dtype")
+    if not all(t.is_contiguous() for t in (hidden_states, topk_weights, topk_ids)):
+        raise ValueError("Activations and routing must be contiguous")
+    if output is not None and (
+        output.shape != hidden_states.shape
+        or output.dtype != hidden_states.dtype
+        or output.device != device
+        or not output.is_contiguous()
+        or (reject_requires_grad and output.requires_grad)
+    ):
+        raise ValueError(
+            "output must match hidden_states shape/dtype/device and be contiguous"
+        )
+
+    for weight in (w1, w2):
+        if weight.dtype not in weight_dtypes:
+            raise ValueError(f"weight dtype must be one of {weight_dtypes}")
+        if require_contiguous_weights and not weight.is_contiguous():
+            raise ValueError("Quantized weights must be contiguous")
+        if require_4byte_weight_align and (
+            weight.storage_offset() % 4 or weight.data_ptr() % 4
+        ):
+            raise ValueError("weight tensors must be 4-byte aligned")
+
+    for scale, expected_shape in zip(
+        (w1_scale, w2_scale), marlin_scale_shapes(e, k, n, group_size)
+    ):
+        if scale.shape != expected_shape:
+            raise ValueError("Scale shape does not match the selected group size")
+        if scale.dtype not in scale_dtypes:
+            raise ValueError(f"scale dtype must be one of {scale_dtypes}")
+        if allow_strided_scales:
+            if scale.layout != torch.strided or (
+                require_unit_group_stride
+                and expected_shape[-1] > 1
+                and scale.stride(-1) != 1
+            ):
+                raise NotImplementedError(
+                    "Expected strided scales with unit group stride"
+                )
+        elif not scale.is_contiguous():
+            raise ValueError("Scale tensors must be contiguous")
+    if require_matching_scale_dtypes and w1_scale.dtype != w2_scale.dtype:
+        raise ValueError("w1_scale and w2_scale must have the same dtype")
+
+    target = hidden_states if inplace else output
+    if target is not None and target.numel():
+        if any(tensors_overlap(target, tensor) for tensor in live_inputs):
+            raise ValueError(
+                "Output must not alias or overlap weights, scales or routing"
+            )
+    return MarlinMoEShape(m, k, n, e, top_k)
+
+
 _FULL_HOPPER_MIN_SM_COUNT = 100
 
 
@@ -348,7 +755,7 @@ def w4a16_int4_pack(
         raise NotImplementedError(
             f"pack_strategy={pack_strategy!r} not supported (only 'interleave')"
         )
-    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack import (
+    from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.pack import (
         get_current_stream_ptr,
         get_packed_int4,
     )
@@ -376,7 +783,7 @@ def w4a16_mxfp4_pack(
     block_size_k=128,
     fold_scale=False,
 ):
-    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack import (
+    from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.pack import (
         get_current_stream_ptr,
         get_packed_mxfp4,
     )
@@ -3881,6 +4288,7 @@ def _fused_marlin_moe_w8a16(
     w2_scale,
     use_fp8: bool,
     device_info: _DeviceInfo,
+    fp8_kernel=None,
     group_size=128,
     inplace=False,
     output=None,
@@ -3954,17 +4362,8 @@ def _fused_marlin_moe_w8a16(
         )
     if t == 0:
         return torch.empty_like(hidden_states) if destination is None else destination
-    if (
-        use_fp8
-        and runtime.device.vendor == vendors.NVIDIA
-        and device_info.has_full_hopper_sm_count
-        and group_size == 128
-        and w1_zeros is None
-        and w2_zeros is None
-        and h >= 512
-    ):
-        _, _, fp8_fn = _get_hopper_dispatch()
-        hopper_out = fp8_fn(
+    if use_fp8 and fp8_kernel is not None:
+        result = fp8_kernel(
             hidden_states=hidden_states,
             w1=w1,
             w2=w2,
@@ -3976,8 +4375,8 @@ def _fused_marlin_moe_w8a16(
             inplace=inplace,
             output=output,
         )
-        if hopper_out is not None:
-            return hopper_out
+        if result is not None:
+            return result
     # Accumulate separately even when output aliases the input. Clearing the input
     # before gate-up would destroy the activations needed by every expert.
     result = torch.empty_like(hidden_states)
@@ -4109,65 +4508,6 @@ def fused_marlin_moe_w8a16_int8(
 # ----------------------------------------------------------------------------
 # Public entry point: vLLM-aligned wrapper.
 # ----------------------------------------------------------------------------
-_HOPPER_DISPATCH = None
-
-
-def _get_hopper_dispatch():
-    global _HOPPER_DISPATCH
-    if _HOPPER_DISPATCH is None:
-        from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe import (
-            fused_marlin_moe_w4a16_int4_hopper,
-            fused_marlin_moe_w4a16_mxfp4_hopper,
-            fused_marlin_moe_w8a16_fp8_hopper,
-        )
-
-        _HOPPER_DISPATCH = (
-            fused_marlin_moe_w4a16_int4_hopper,
-            fused_marlin_moe_w4a16_mxfp4_hopper,
-            fused_marlin_moe_w8a16_fp8_hopper,
-        )
-    return _HOPPER_DISPATCH
-
-
-def _run_hopper_w4a16_if_eligible(
-    hidden_states,
-    w1,
-    w2,
-    w1_scale,
-    w2_scale,
-    topk_weights,
-    topk_ids,
-    activation_str,
-    group_size,
-    apply_router_weight_on_input,
-    inplace,
-    output,
-    *,
-    is_mxfp4: bool,
-):
-    if (
-        runtime.device.vendor == vendors.NVIDIA
-        and _get_device_info(hidden_states.device).has_full_hopper_sm_count
-    ):
-        int4_fn, mxfp4_fn, _ = _get_hopper_dispatch()
-        hopper_fn = mxfp4_fn if is_mxfp4 else int4_fn
-        return hopper_fn(
-            hidden_states=hidden_states,
-            w1=w1,
-            w2=w2,
-            w1_scale=w1_scale,
-            w2_scale=w2_scale,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=activation_str,
-            group_size=group_size,
-            apply_router_weight_on_input=apply_router_weight_on_input,
-            inplace=inplace,
-            output=output,
-        )
-    return None
-
-
 def fused_marlin_moe(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -4217,7 +4557,79 @@ def fused_marlin_moe(
     ``_mxfp4_*`` helpers in ``benchmark/test_fused_marlin_moe_*.py`` for how to
     produce the expected layout.
     """
-    # ---- MVP guardrails --------------------------------------------------
+    return dispatch_fused_marlin_moe(
+        hidden_states,
+        w1,
+        w2,
+        bias1,
+        bias2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        quant_type_id,
+        apply_router_weight_on_input,
+        global_num_experts,
+        activation,
+        activation_func,
+        moe_sum,
+        expert_map,
+        input_global_scale1,
+        input_global_scale2,
+        global_scale1,
+        global_scale2,
+        g_idx1,
+        g_idx2,
+        sort_indices1,
+        sort_indices2,
+        w1_zeros,
+        w2_zeros,
+        is_k_full,
+        output,
+        input_dtype,
+        inplace,
+        clamp_limit,
+        group_size,
+    )
+
+
+def dispatch_fused_marlin_moe(
+    hidden_states,
+    w1,
+    w2,
+    bias1,
+    bias2,
+    w1_scale,
+    w2_scale,
+    topk_weights,
+    topk_ids,
+    quant_type_id,
+    apply_router_weight_on_input,
+    global_num_experts,
+    activation,
+    activation_func,
+    moe_sum,
+    expert_map,
+    input_global_scale1,
+    input_global_scale2,
+    global_scale1,
+    global_scale2,
+    g_idx1,
+    g_idx2,
+    sort_indices1,
+    sort_indices2,
+    w1_zeros,
+    w2_zeros,
+    is_k_full,
+    output,
+    input_dtype,
+    inplace,
+    clamp_limit,
+    group_size,
+    *,
+    fast_path=None,
+):
+    """Run common validation before allowing a backend to select a faster kernel."""
     if quant_type_id not in _SUPPORTED_QUANT_TYPES:
         raise NotImplementedError(
             f"MVP supports quant_type_id in {_SUPPORTED_QUANT_TYPES}, "
@@ -4309,6 +4721,7 @@ def fused_marlin_moe(
             w2_scale=w2_scale,
             use_fp8=use_fp8_w8a16,
             device_info=device_info,
+            fp8_kernel=fast_path,
             group_size=group_size,
             inplace=inplace,
             output=output,
@@ -4323,10 +4736,10 @@ def fused_marlin_moe(
             "no bias/zero points/expert map, and output-side routing weights"
         )
 
-    elif (
-        # The magic-trick kernel's bf16 dequant uses sub.bf16x2/mul.bf16 PTX,
-        # which require sm_90+; on pre-Hopper fall back to the generic wna16 kernel.
-        use_int4_w4a16
+    # Packed BF16 dequantization uses SM90+ instructions. Only INT4 has a
+    # general WNA16 fallback when the packed kernel cannot handle these inputs.
+    if (
+        (use_int4_w4a16 or use_fp4_w4a16)
         and _is_hopper()
         and hidden_states.dtype in (torch.float16, torch.bfloat16)
         and w1.dtype == torch.uint8
@@ -4337,28 +4750,39 @@ def fused_marlin_moe(
         and w2_zeros is None
         and expert_map is None
         and (global_num_experts == -1 or global_num_experts == w1.size(0))
-        and group_size >= 128
-        and w1_scale.dtype == hidden_states.dtype
-        and w2_scale.dtype == hidden_states.dtype
-    ):
-        hopper_result = _run_hopper_w4a16_if_eligible(
-            hidden_states,
-            w1,
-            w2,
-            w1_scale,
-            w2_scale,
-            topk_weights,
-            topk_ids,
-            activation_str,
-            group_size,
-            apply_router_weight_on_input,
-            inplace,
-            output,
-            is_mxfp4=False,
+        and (
+            use_fp4_w4a16
+            or (
+                group_size >= 128
+                and w1_scale.dtype == hidden_states.dtype
+                and w2_scale.dtype == hidden_states.dtype
+            )
         )
-        if hopper_result is not None:
-            return hopper_result
-        result = fused_marlin_moe_w4a16_int4(
+    ):
+        if fast_path is not None:
+            result = fast_path(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_weights,
+                topk_ids,
+                is_mxfp4=use_fp4_w4a16,
+                activation=activation_str,
+                group_size=group_size,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+                inplace=inplace,
+                output=output,
+            )
+            if result is not None:
+                return result
+        w4_kernel = (
+            fused_marlin_moe_w4a16_mxfp4
+            if use_fp4_w4a16
+            else fused_marlin_moe_w4a16_int4
+        )
+        result = w4_kernel(
             hidden_states=hidden_states,
             w1=w1,
             w2=w2,
@@ -4376,58 +4800,11 @@ def fused_marlin_moe(
             return output
         return result
 
-    # MXFP4 fast path: FP4 (E2M1) weights + per-32 E8M0 scale.
-    elif use_fp4_w4a16:
-        if not (
-            _is_hopper()
-            and hidden_states.dtype in (torch.float16, torch.bfloat16)
-            and w1.dtype == torch.uint8
-            and w2.dtype == torch.uint8
-            and bias1 is None
-            and bias2 is None
-            and w1_zeros is None
-            and w2_zeros is None
-            and expert_map is None
-            and (global_num_experts == -1 or global_num_experts == w1.size(0))
-        ):
-            raise NotImplementedError(
-                "MXFP4 fast path requires Hopper, bf16/fp16 activations, uint8 "
-                "packed weights, no bias/zeros/expert_map."
-            )
-        hopper_result = _run_hopper_w4a16_if_eligible(
-            hidden_states,
-            w1,
-            w2,
-            w1_scale,
-            w2_scale,
-            topk_weights,
-            topk_ids,
-            activation_str,
-            group_size,
-            apply_router_weight_on_input,
-            inplace,
-            output,
-            is_mxfp4=True,
+    if use_fp4_w4a16:
+        raise NotImplementedError(
+            "MXFP4 fast path requires Hopper, bf16/fp16 activations, uint8 "
+            "packed weights, no bias/zeros/expert_map."
         )
-        if hopper_result is not None:
-            return hopper_result
-        result = fused_marlin_moe_w4a16_mxfp4(
-            hidden_states=hidden_states,
-            w1=w1,
-            w2=w2,
-            w1_scale=w1_scale,
-            w2_scale=w2_scale,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            activation=activation_str,
-            group_size=group_size,
-            apply_router_weight_on_input=apply_router_weight_on_input,
-            inplace=inplace,
-        )
-        if output is not None:
-            output.copy_(result)
-            return output
-        return result
 
     result = _fused_marlin_moe_impl(
         hidden_states=hidden_states,

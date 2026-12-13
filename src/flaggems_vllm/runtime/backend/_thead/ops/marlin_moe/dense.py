@@ -25,11 +25,12 @@ from flaggems_vllm.ops.fused_marlin_moe import (
     QUANT_TYPE_FP4_E2M1,
     QUANT_TYPE_FP8_E4M3,
     QUANT_TYPE_UINT4B8,
+    plan_marlin_token_batch,
 )
 from flaggems_vllm.ops.moe_align_block_size import _moe_align_block_size_triton_4stage
 from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.ops.silu_and_mul import silu_and_mul_out
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.primitives import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.primitives import (
     _TL_QUANT_TYPE_FP4_E2M1,
     _TL_QUANT_TYPE_FP8_E4M3,
     _TL_QUANT_TYPE_UINT4B8,
@@ -38,12 +39,11 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.primitives import
     e8m0_to_bf16_bits,
     multiply_bf16_pairs,
 )
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.sparse import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.sparse import (
     _PPU_DENSE_MIN_TOKENS,
     MarlinCall,
 )
 from flaggems_vllm.utils import libentry
-from flaggems_vllm.utils.shape_utils import plan_marlin_token_batch
 
 try:
     from triton.experimental.tle import language as tle_async

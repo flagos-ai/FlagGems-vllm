@@ -62,14 +62,12 @@ from flaggems_vllm.ops.fused_marlin_moe import (
     QUANT_TYPE_FP8_E4M3,
     QUANT_TYPE_UINT4B8,
     QUANT_TYPE_UINT8B128,
-)
-from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.shape_utils import (
     align_marlin_routes_no_tle,
     plan_marlin_token_batch,
     validate_plain_marlin_moe_inputs,
     validate_plain_marlin_moe_options,
 )
+from flaggems_vllm.utils import libentry, libtuner
 
 _SUPPORTED_QUANT_TYPES = {
     QUANT_TYPE_UINT4B8,

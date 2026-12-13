@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe.pack import (
+from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.pack import (
     PACK_CACHE,
     build_pack_meta,
     can_fold_scales,

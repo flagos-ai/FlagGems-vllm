@@ -27,16 +27,17 @@ from flaggems_vllm.ops.fused_marlin_moe import (
     QUANT_TYPE_FP8_E4M3,
     QUANT_TYPE_UINT4B8,
     QUANT_TYPE_UINT8B128,
+    MarlinMoEShape,
+    plan_marlin_token_batch,
+    validate_plain_marlin_moe_inputs,
+    validate_plain_marlin_moe_options,
 )
-from flaggems_vllm.ops.fused_marlin_moe import (
-    fused_marlin_moe as generic_fused_marlin_moe,
-)
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.dense import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.dense import (
     DENSE_WORKSPACE_HEADROOM_BYTES,
     eligible_for_dense,
     run_dense_batches,
 )
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.sparse import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.sparse import (
     MarlinCall,
     QuantizedStage,
     ScaleLayout,
@@ -50,12 +51,6 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.sparse import (
     run_mxfp4_simt_bm2,
     select_sparse_plan,
 )
-from flaggems_vllm.utils.shape_utils import (
-    MarlinMoEShape,
-    plan_marlin_token_batch,
-    validate_plain_marlin_moe_inputs,
-    validate_plain_marlin_moe_options,
-)
 
 try:
     import triton.experimental.tle as tle_api
@@ -68,7 +63,7 @@ except ImportError:
 _SCALE_CACHE = WeakTensorKeyDictionary()
 
 
-def validate_inputs(
+def _validate_inputs(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -168,7 +163,7 @@ _PPU_DENSE_DOWN_TILE = 1024
 
 _PPU_DENSE_MAX_WORKSPACE_BYTES = 1 << 30
 
-_PPU_QUANT_TYPES = (
+_SUPPORTED_QUANT_TYPES = (
     QUANT_TYPE_UINT4B8,
     QUANT_TYPE_UINT8B128,
     QUANT_TYPE_FP4_E2M1,
@@ -307,7 +302,7 @@ def dispatch_marlin_call(call: MarlinCall) -> None:
             _dispatch_bounded_sparse(call, _PPU_DENSE_MAX_WORKSPACE_BYTES)
 
 
-def run_marlin_moe(
+def _fused_marlin_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
@@ -328,7 +323,7 @@ def run_marlin_moe(
     E8M0 scales are decoded on every invocation without a persistent copy.
     Expert IDs must be in [0, E); expert parallel maps are not supported.
     """
-    shape = validate_inputs(
+    shape = _validate_inputs(
         hidden_states,
         w1,
         w2,
@@ -410,8 +405,8 @@ def fused_marlin_moe(
     """PPU override for INT4, MXFP4, INT8 and FP8 fused Marlin MoE."""
     if quant_type_id == _VLLM_QUANT_TYPE_FP8_E4M3:
         quant_type_id = QUANT_TYPE_FP8_E4M3
-    if quant_type_id not in _PPU_QUANT_TYPES:
-        return generic_fused_marlin_moe(**locals())
+    if quant_type_id not in _SUPPORTED_QUANT_TYPES:
+        raise NotImplementedError("Unsupported quant_type_id")
     validate_plain_marlin_moe_options(
         "PPU",
         w1,
@@ -440,7 +435,7 @@ def fused_marlin_moe(
             clamp_limit,
         ),
     )
-    return run_marlin_moe(
+    return _fused_marlin_moe_impl(
         hidden_states,
         w1,
         w2,

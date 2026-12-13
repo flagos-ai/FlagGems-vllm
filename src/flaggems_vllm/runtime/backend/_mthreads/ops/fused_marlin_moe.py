@@ -22,7 +22,7 @@ decode GEMV for sparse routing, and MTT-S5000 tuned grouped GEMM.
 Weights and scales are read live on every call, including graph replay.
 """
 
-import enum
+from enum import Enum
 from typing import Callable, NamedTuple, Optional, Union
 
 import torch
@@ -30,23 +30,23 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_singleton
-from flaggems_vllm.runtime import torch_device_fn
-from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum as _moe_sum
-from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.marlin_moe_kernels import (
-    atomic_align_kernel,
-    decode_uint4b8_words,
-    zero_workspace_kernel,
-)
-from flaggems_vllm.utils.shape_utils import (
+from flaggems_vllm.ops.fused_marlin_moe import (
+    QUANT_TYPE_FP8_E4M3,
+    QUANT_TYPE_UINT4B8,
+    align_marlin_routes_atomic,
     align_marlin_routes_no_tle,
+    decode_uint4b8_words,
     plan_marlin_token_batch,
     tensors_overlap,
     validate_plain_marlin_moe_inputs,
     validate_plain_marlin_moe_options,
 )
+from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_singleton
+from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._mthreads.ops.moe_sum import moe_sum as _moe_sum
+from flaggems_vllm.utils import libentry, libtuner
 
+_SUPPORTED_QUANT_TYPES = (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP8_E4M3)
 _ATOMIC_ALIGN_MAX_ROUTES = 4096
 _ATOMIC_ALIGN_MAX_EXPERTS = 1024
 _MAX_WORKSPACE_BYTES = 1 << 30
@@ -77,33 +77,20 @@ def _align_routes(ids, bm, experts):
     if ids.shape[0] == 1 and routes <= 16:
         return moe_align_block_size_singleton(ids, bm)
     if routes <= _ATOMIC_ALIGN_MAX_ROUTES and experts <= _ATOMIC_ALIGN_MAX_EXPERTS:
-        capacity = min(routes * bm, routes + experts * (bm - 1))
-        sorted_ids = ids.new_empty((capacity,), dtype=torch.int32)
-        expert_ids = ids.new_empty((triton.cdiv(capacity, bm),), dtype=torch.int32)
-        num_tokens_post_pad = ids.new_empty((1,), dtype=torch.int32)
-        counters = ids.new_empty((experts,), dtype=torch.int32)
         block_routes = triton.next_power_of_2(max(256, routes))
-        atomic_align_kernel[(1,)](
+        return align_marlin_routes_atomic(
             ids,
-            sorted_ids,
-            expert_ids,
-            num_tokens_post_pad,
-            counters,
-            NUM_EXPERTS=experts,
-            NUM_ROUTES=routes,
-            BLOCK_SIZE_M=bm,
-            BLOCK_EXPERTS=max(16, triton.next_power_of_2(experts)),
-            BLOCK_ROUTES=block_routes,
+            bm,
+            experts,
+            block_experts=max(16, triton.next_power_of_2(experts)),
+            block_routes=block_routes,
             num_warps=16 if block_routes >= 1024 else 4,
         )
-        return sorted_ids, expert_ids, num_tokens_post_pad
     alignment, _ = align_marlin_routes_no_tle(
         ids,
         bm,
         experts,
-        zero_fn=lambda ws: zero_workspace_kernel[(triton.cdiv(ws.numel(), 256),)](
-            ws, ws.numel(), BLOCK=256
-        ),
+        zero_block=256,
     )
     return alignment
 
@@ -306,7 +293,7 @@ def _int4_gemv(
 
 def _can_use_int4_word_path(w1, w2, s1, s2, k, n, group, quant):
     return (
-        quant == 0
+        quant == QUANT_TYPE_UINT4B8
         and group >= 64
         and group % 64 == 0
         and k % 64 == 0
@@ -599,7 +586,7 @@ def _fp8_gemm(
 
 def _can_use_fp8_fast_path(w1, w2, s1, s2, k, n, group, quant):
     return (
-        quant == 2
+        quant == QUANT_TYPE_FP8_E4M3
         and (group == -1 or (group >= 64 and group % 64 == 0))
         and k % 64 == 0
         and n % 64 == 0
@@ -1172,7 +1159,7 @@ def _run_fallback_chunk(
     # Direct vector reductions avoid padded matrix work for sparse routing.
     # FP16 INT4 vector conversion is not supported by this MUSA compiler.
     direct = hidden_states.dtype == torch.bfloat16 and (
-        m <= 4 or (quant_type_id == 2 and r <= e)
+        m <= 4 or (quant_type_id == QUANT_TYPE_FP8_E4M3 and r <= e)
     )
     if not direct:
         routes, experts, padded = _align_routes(topk_ids, bm, e)
@@ -1182,7 +1169,7 @@ def _run_fallback_chunk(
         (hidden_states, w1, w1_scale, intermediate, True, n, k),
         (intermediate, w2, w2_scale, result, False, k, n),
     ):
-        if quant_type_id == 2:
+        if quant_type_id == QUANT_TYPE_FP8_E4M3:
             w = w.view(torch.uint8)
         prefix = (a, w, s, topk_weights)
         suffix = (
@@ -1248,83 +1235,22 @@ def _run_chunked(
     return out
 
 
-def fused_marlin_moe(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    bias1: Optional[torch.Tensor],
-    bias2: Optional[torch.Tensor],
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    quant_type_id: int,
-    apply_router_weight_on_input: bool = False,
-    global_num_experts: int = -1,
-    activation: Optional[Union[str, enum.Enum]] = None,
-    activation_func: Optional[Callable] = None,
-    moe_sum: Optional[Callable] = None,
-    expert_map: Optional[torch.Tensor] = None,
-    input_global_scale1: Optional[torch.Tensor] = None,
-    input_global_scale2: Optional[torch.Tensor] = None,
-    global_scale1: Optional[torch.Tensor] = None,
-    global_scale2: Optional[torch.Tensor] = None,
-    g_idx1: Optional[torch.Tensor] = None,
-    g_idx2: Optional[torch.Tensor] = None,
-    sort_indices1: Optional[torch.Tensor] = None,
-    sort_indices2: Optional[torch.Tensor] = None,
-    w1_zeros: Optional[torch.Tensor] = None,
-    w2_zeros: Optional[torch.Tensor] = None,
-    workspace: Optional[torch.Tensor] = None,
-    intermediate_cache13: Optional[torch.Tensor] = None,
-    intermediate_cache2: Optional[torch.Tensor] = None,
-    is_k_full: bool = True,
-    output: Optional[torch.Tensor] = None,
-    input_dtype: Optional[torch.dtype] = None,
-    inplace: bool = False,
-    clamp_limit: Optional[float] = None,
-    group_size: int = 128,
-) -> torch.Tensor:
-    """Evaluate native INT4/FP8 SwiGLU MoE without quantizing activations."""
-    if quant_type_id not in (0, 2):
-        raise NotImplementedError("Unsupported quant_type_id: MUSA supports INT4/FP8")
-    validate_plain_marlin_moe_options(
-        "MUSA",
-        w1,
-        global_num_experts=global_num_experts,
-        activation=activation,
-        input_dtype=input_dtype,
-        is_k_full=is_k_full,
-        inplace=inplace,
-        output=output,
-        act_order_tensors=(g_idx1, g_idx2, sort_indices1, sort_indices2),
-        unsupported_options=(
-            bias1,
-            bias2,
-            activation_func,
-            moe_sum,
-            expert_map,
-            input_global_scale1,
-            input_global_scale2,
-            global_scale1,
-            global_scale2,
-            w1_zeros,
-            w2_zeros,
-            workspace,
-            intermediate_cache13,
-            intermediate_cache2,
-            clamp_limit,
-        ),
-    )
-    if hidden_states.device.type != "musa":
-        raise ValueError("All tensors must reside on the same MUSA device")
-    if (
-        not isinstance(group_size, int)
-        or isinstance(group_size, bool)
-        or (group_size <= 0 and not (quant_type_id == 2 and group_size == -1))
-    ):
-        raise NotImplementedError("Unsupported quantization group size")
-    shape = validate_plain_marlin_moe_inputs(
+def _fused_marlin_moe_impl(
+    hidden_states,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    topk_weights,
+    topk_ids,
+    *,
+    apply_router_weight_on_input,
+    inplace,
+    output,
+    group_size,
+    quant_type_id,
+):
+    m, k, n, e, topk = _validate_inputs(
         hidden_states,
         w1,
         w2,
@@ -1333,27 +1259,10 @@ def fused_marlin_moe(
         topk_weights,
         topk_ids,
         output,
-        inplace=inplace,
-        group_size=group_size,
-        packing=2 if quant_type_id == 0 else 1,
-        alignment=32,
-        weight_dtypes=(
-            (torch.uint8,) if quant_type_id == 0 else (torch.uint8, torch.float8_e4m3fn)
-        ),
-        scale_dtypes=(
-            (hidden_states.dtype,)
-            if quant_type_id == 0
-            else (torch.float16, torch.bfloat16, torch.float32)
-        ),
-        backend_name="MUSA",
-        allow_strided_scales=True,
-        require_contiguous_weights=False,
-        require_unit_group_stride=False,
-        reject_requires_grad=True,
+        inplace,
+        group_size,
+        quant_type_id,
     )
-    m, k, n, e, topk = shape
-    if group_size != -1 and (k % group_size or n % group_size):
-        raise ValueError("Input dimensions must be divisible by group_size")
     out = hidden_states if inplace else output
     if out is None:
         out = torch.empty_like(hidden_states)
@@ -1454,6 +1363,149 @@ def fused_marlin_moe(
         )
 
 
+def _validate_inputs(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    output: Optional[torch.Tensor],
+    inplace: bool,
+    group_size: int,
+    quant_type_id: int,
+):
+    is_int4 = quant_type_id == QUANT_TYPE_UINT4B8
+    if hidden_states.device.type != "musa":
+        raise ValueError("All tensors must reside on the same MUSA device")
+    if (
+        not isinstance(group_size, int)
+        or isinstance(group_size, bool)
+        or (
+            group_size <= 0
+            and not (quant_type_id == QUANT_TYPE_FP8_E4M3 and group_size == -1)
+        )
+    ):
+        raise NotImplementedError("Unsupported quantization group size")
+    shape = validate_plain_marlin_moe_inputs(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        output,
+        inplace=inplace,
+        group_size=group_size,
+        packing=2 if is_int4 else 1,
+        alignment=32,
+        weight_dtypes=(
+            (torch.uint8,) if is_int4 else (torch.uint8, torch.float8_e4m3fn)
+        ),
+        scale_dtypes=(
+            (hidden_states.dtype,)
+            if is_int4
+            else (torch.float16, torch.bfloat16, torch.float32)
+        ),
+        backend_name="MUSA",
+        allow_strided_scales=True,
+        require_contiguous_weights=False,
+        require_unit_group_stride=False,
+        reject_requires_grad=True,
+    )
+    if group_size != -1 and (
+        shape.hidden % group_size or shape.intermediate % group_size
+    ):
+        raise ValueError("Input dimensions must be divisible by group_size")
+    return shape
+
+
+def fused_marlin_moe(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    bias1: Optional[torch.Tensor],
+    bias2: Optional[torch.Tensor],
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    quant_type_id: int,
+    apply_router_weight_on_input: bool = False,
+    global_num_experts: int = -1,
+    activation: Optional[Union[str, Enum]] = None,
+    activation_func: Optional[Callable] = None,
+    moe_sum: Optional[Callable] = None,
+    expert_map: Optional[torch.Tensor] = None,
+    input_global_scale1: Optional[torch.Tensor] = None,
+    input_global_scale2: Optional[torch.Tensor] = None,
+    global_scale1: Optional[torch.Tensor] = None,
+    global_scale2: Optional[torch.Tensor] = None,
+    g_idx1: Optional[torch.Tensor] = None,
+    g_idx2: Optional[torch.Tensor] = None,
+    sort_indices1: Optional[torch.Tensor] = None,
+    sort_indices2: Optional[torch.Tensor] = None,
+    w1_zeros: Optional[torch.Tensor] = None,
+    w2_zeros: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
+    intermediate_cache13: Optional[torch.Tensor] = None,
+    intermediate_cache2: Optional[torch.Tensor] = None,
+    is_k_full: bool = True,
+    output: Optional[torch.Tensor] = None,
+    input_dtype: Optional[torch.dtype] = None,
+    inplace: bool = False,
+    clamp_limit: Optional[float] = None,
+    group_size: int = 128,
+) -> torch.Tensor:
+    """Evaluate native INT4/FP8 SwiGLU MoE without quantizing activations."""
+    if quant_type_id not in _SUPPORTED_QUANT_TYPES:
+        raise NotImplementedError("Unsupported quant_type_id: MUSA supports INT4/FP8")
+    validate_plain_marlin_moe_options(
+        "MUSA",
+        w1,
+        global_num_experts=global_num_experts,
+        activation=activation,
+        input_dtype=input_dtype,
+        is_k_full=is_k_full,
+        inplace=inplace,
+        output=output,
+        act_order_tensors=(g_idx1, g_idx2, sort_indices1, sort_indices2),
+        unsupported_options=(
+            bias1,
+            bias2,
+            activation_func,
+            moe_sum,
+            expert_map,
+            input_global_scale1,
+            input_global_scale2,
+            global_scale1,
+            global_scale2,
+            w1_zeros,
+            w2_zeros,
+            workspace,
+            intermediate_cache13,
+            intermediate_cache2,
+            clamp_limit,
+        ),
+    )
+    return _fused_marlin_moe_impl(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+        inplace=inplace,
+        output=output,
+        group_size=group_size,
+        quant_type_id=quant_type_id,
+    )
+
+
 def fused_marlin_moe_w4a16_int4(
     hidden_states,
     w1,
@@ -1484,7 +1536,7 @@ def fused_marlin_moe_w4a16_int4(
         w2_scale,
         topk_weights,
         topk_ids,
-        0,
+        QUANT_TYPE_UINT4B8,
         activation=activation,
         group_size=group_size,
         apply_router_weight_on_input=apply_router_weight_on_input,
@@ -1515,7 +1567,7 @@ def fused_marlin_moe_w8a16_fp8(
         w2_scale,
         topk_weights,
         topk_ids,
-        2,
+        QUANT_TYPE_FP8_E4M3,
         group_size=group_size,
         inplace=inplace,
         output=output,

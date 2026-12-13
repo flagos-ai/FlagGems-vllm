@@ -17,7 +17,7 @@
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.primitives import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.primitives import (
     EXPERT_ID_MASK,
     SHORT_TILE_FLAG,
     W8_HALF_TILE_BYTES,
@@ -39,7 +39,7 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.primitives import
     w8_slot_address,
     wait_w8_tile,
 )
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.raw_kernels import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.raw_kernels import (
     load_can_fold,
     smem_base_ptr,
     thread_tile_coords,

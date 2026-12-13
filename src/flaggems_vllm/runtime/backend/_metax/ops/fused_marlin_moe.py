@@ -27,12 +27,21 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.fused_marlin_moe import QUANT_TYPE_FP8_E4M3, QUANT_TYPE_UINT4B8
+from flaggems_vllm.ops.fused_marlin_moe import (
+    QUANT_TYPE_FP8_E4M3,
+    QUANT_TYPE_UINT4B8,
+    align_marlin_routes_atomic,
+    align_marlin_routes_no_tle,
+    plan_marlin_token_batch,
+    tensors_overlap,
+    validate_plain_marlin_moe_inputs,
+    validate_plain_marlin_moe_options,
+)
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_small_grouped
 from flaggems_vllm.ops.silu_and_mul import silu_and_mul_out
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops import fused_moe as metax_fused_moe
-from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.kernels import (
+from flaggems_vllm.runtime.backend._metax.ops.marlin_moe.kernels import (
     chunk_sum_kernel,
     combine_fp8_gemv_gate_up,
     dense_fp8_gate_up_chunk_kernel,
@@ -44,24 +53,14 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.kernels import (
     packed_sorted_down_kernel,
     strided_sum_routes_kernel,
 )
-from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.quant import (
+from flaggems_vllm.runtime.backend._metax.ops.marlin_moe.quant import (
     dequantize_fp8,
     launch_fp8_gemv_down_par,
     launch_fp8_mreuse,
 )
 from flaggems_vllm.runtime.backend._metax.ops.moe_sum import _qwen_moe_sum_kernel
-from flaggems_vllm.utils.marlin_moe_kernels import (
-    atomic_align_kernel,
-    zero_workspace_kernel,
-)
-from flaggems_vllm.utils.shape_utils import (
-    align_marlin_routes_no_tle,
-    plan_marlin_token_batch,
-    tensors_overlap,
-    validate_plain_marlin_moe_inputs,
-    validate_plain_marlin_moe_options,
-)
 
+_SUPPORTED_QUANT_TYPES = (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP8_E4M3)
 MIN_GROUP_SIZE = 128
 
 LARGE_EXPERT_MIN_COUNT = 128
@@ -229,7 +228,17 @@ def align_routes(
         and topk_ids.numel() <= FP8_ALIGN_MAX_ROUTES
         and num_experts <= MAX_GROUPED_ALIGN_EXPERTS
     ):
-        return atomic_align_routes(topk_ids, block_m, num_experts)
+        return align_marlin_routes_atomic(
+            topk_ids,
+            block_m,
+            num_experts,
+            block_experts=triton.next_power_of_2(num_experts),
+            block_routes=triton.next_power_of_2(
+                max(FP8_ALIGN_MIN_TILE, topk_ids.numel())
+            ),
+            zero_extra_flag=True,
+            num_warps=4,
+        )
     alignment, _ = align_routes_with_offsets(topk_ids, block_m, num_experts)
     return alignment
 
@@ -240,36 +249,8 @@ def align_routes_with_offsets(topk_ids, block_m, num_experts):
         topk_ids,
         block_m,
         num_experts,
-        zero_fn=lambda ws: zero_workspace_kernel[(triton.cdiv(ws.numel(), 1024),)](
-            ws, ws.numel(), BLOCK=1024
-        ),
+        zero_block=1024,
     )
-
-
-def atomic_align_routes(topk_ids: torch.Tensor, block_m: int, num_experts: int):
-    num_routes = topk_ids.numel()
-    capacity = min(num_routes * block_m, num_routes + num_experts * (block_m - 1))
-    sorted_ids = topk_ids.new_empty((capacity,), dtype=torch.int32)
-    expert_ids = topk_ids.new_empty(
-        (triton.cdiv(capacity, block_m),), dtype=torch.int32
-    )
-    num_tokens_post_pad = topk_ids.new_empty((2,), dtype=torch.int32)
-    counters = topk_ids.new_empty((num_experts,), dtype=torch.int32)
-    atomic_align_kernel[(1,)](
-        topk_ids,
-        sorted_ids,
-        expert_ids,
-        num_tokens_post_pad,
-        counters,
-        NUM_EXPERTS=num_experts,
-        NUM_ROUTES=num_routes,
-        BLOCK_SIZE_M=block_m,
-        BLOCK_EXPERTS=triton.next_power_of_2(num_experts),
-        BLOCK_ROUTES=triton.next_power_of_2(max(FP8_ALIGN_MIN_TILE, num_routes)),
-        ZERO_EXTRA_FLAG=True,
-        num_warps=4,
-    )
-    return sorted_ids, expert_ids, num_tokens_post_pad
 
 
 def launch_gemm(
@@ -1009,108 +990,22 @@ def run_quant_moe(hs, w1, w2, s1, s2, topk_weights, topk_ids, output, **options)
     return output
 
 
-def check_inputs(
-    hs, w1, w2, s1, s2, topk_weights, topk_ids, output, inplace, group_size, quant
+def _fused_marlin_moe_impl(
+    hidden_states,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    topk_weights,
+    topk_ids,
+    *,
+    apply_router_weight_on_input,
+    inplace,
+    output,
+    group_size,
+    quant_type_id,
 ):
-    pack = 2 if quant == QUANT_TYPE_UINT4B8 else 1
-    weight_dtypes = (torch.uint8,) if pack == 2 else (torch.float8_e4m3fn,)
-    scale_dtypes = (hs.dtype,) if pack == 2 else (hs.dtype, torch.float32)
-    validate_plain_marlin_moe_inputs(
-        hs,
-        w1,
-        w2,
-        s1,
-        s2,
-        topk_weights,
-        topk_ids,
-        output,
-        inplace=inplace,
-        group_size=group_size,
-        packing=pack,
-        alignment=group_size,
-        weight_dtypes=weight_dtypes,
-        scale_dtypes=scale_dtypes,
-        backend_name="MetaX",
-        min_group_size=MIN_GROUP_SIZE,
-        require_matching_scale_dtypes=True,
-        require_4byte_weight_align=True,
-    )
-
-
-def fused_marlin_moe(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    bias1: Optional[torch.Tensor],
-    bias2: Optional[torch.Tensor],
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    quant_type_id: int,
-    apply_router_weight_on_input: bool = False,
-    global_num_experts: int = -1,
-    activation: Optional[Union[str, Enum]] = None,
-    activation_func: Optional[Callable] = None,
-    moe_sum: Optional[Callable] = None,
-    expert_map: Optional[torch.Tensor] = None,
-    input_global_scale1: Optional[torch.Tensor] = None,
-    input_global_scale2: Optional[torch.Tensor] = None,
-    global_scale1: Optional[torch.Tensor] = None,
-    global_scale2: Optional[torch.Tensor] = None,
-    g_idx1: Optional[torch.Tensor] = None,
-    g_idx2: Optional[torch.Tensor] = None,
-    sort_indices1: Optional[torch.Tensor] = None,
-    sort_indices2: Optional[torch.Tensor] = None,
-    w1_zeros: Optional[torch.Tensor] = None,
-    w2_zeros: Optional[torch.Tensor] = None,
-    workspace: Optional[torch.Tensor] = None,
-    intermediate_cache13: Optional[torch.Tensor] = None,
-    intermediate_cache2: Optional[torch.Tensor] = None,
-    is_k_full: bool = True,
-    output: Optional[torch.Tensor] = None,
-    input_dtype: Optional[torch.dtype] = None,
-    inplace: bool = False,
-    clamp_limit: Optional[float] = None,
-    group_size: int = 128,
-) -> torch.Tensor:
-    """UINT4B8 or FP8 E4M3 SwiGLU MoE with A16 activations.
-
-    Weights use [E, N, K / pack] and scales use [E, N, K / group_size].
-    group_size is a positive multiple of 128 dividing both projection K sizes.
-    workspace, intermediate_cache13 and intermediate_cache2 are compatibility
-    arguments. This backend allocates its own temporary buffers.
-    """
-    if quant_type_id not in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP8_E4M3):
-        raise NotImplementedError(
-            f"MetaX does not support quant_type_id {quant_type_id}"
-        )
-    validate_plain_marlin_moe_options(
-        "MetaX",
-        w1,
-        global_num_experts=global_num_experts,
-        activation=activation,
-        input_dtype=input_dtype,
-        is_k_full=is_k_full,
-        inplace=inplace,
-        output=output,
-        act_order_tensors=(g_idx1, g_idx2, sort_indices1, sort_indices2),
-        unsupported_options=(
-            bias1,
-            bias2,
-            activation_func,
-            moe_sum,
-            expert_map,
-            input_global_scale1,
-            input_global_scale2,
-            global_scale1,
-            global_scale2,
-            w1_zeros,
-            w2_zeros,
-            clamp_limit,
-        ),
-    )
-    check_inputs(
+    shape = _validate_inputs(
         hidden_states,
         w1,
         w2,
@@ -1127,12 +1022,9 @@ def fused_marlin_moe(
         output = hidden_states
     if output is None:
         output = torch.empty_like(hidden_states)
-    if hidden_states.shape[0] == 0:
+    if shape.tokens == 0:
         return output
-    num_tokens, hidden_size = hidden_states.shape
-    num_experts, fused_intermediate, _ = w1.shape
-    intermediate_size = fused_intermediate // 2
-    top_k = topk_ids.shape[1]
+    num_tokens, hidden_size, intermediate_size, num_experts, top_k = shape
     elem_size = hidden_states.element_size()
     is_int4 = quant_type_id == QUANT_TYPE_UINT4B8
     dense_block_m = FP8_DENSE_GATE_UP["BLOCK_SIZE_M"]
@@ -1208,72 +1100,121 @@ def fused_marlin_moe(
         return output
 
 
-def fused_marlin_moe_w4a16_int4(
-    hidden_states,
-    w1,
-    w2,
-    w1_scale,
-    w2_scale,
-    topk_weights,
-    topk_ids,
-    *,
-    activation="silu",
-    group_size=128,
-    apply_router_weight_on_input=False,
-    inplace=False,
-    swap_ab=True,
+def _validate_inputs(
+    hs, w1, w2, s1, s2, topk_weights, topk_ids, output, inplace, group_size, quant
 ):
-    """Run INT4 MoE. MetaX chooses its layout internally and ignores swap_ab."""
-    return fused_marlin_moe(
-        hidden_states,
+    pack = 2 if quant == QUANT_TYPE_UINT4B8 else 1
+    weight_dtypes = (torch.uint8,) if pack == 2 else (torch.float8_e4m3fn,)
+    scale_dtypes = (hs.dtype,) if pack == 2 else (hs.dtype, torch.float32)
+    return validate_plain_marlin_moe_inputs(
+        hs,
         w1,
         w2,
-        None,
-        None,
-        w1_scale,
-        w2_scale,
+        s1,
+        s2,
         topk_weights,
         topk_ids,
-        QUANT_TYPE_UINT4B8,
-        activation=activation,
-        group_size=group_size,
-        apply_router_weight_on_input=apply_router_weight_on_input,
+        output,
         inplace=inplace,
+        group_size=group_size,
+        packing=pack,
+        alignment=group_size,
+        weight_dtypes=weight_dtypes,
+        scale_dtypes=scale_dtypes,
+        backend_name="MetaX",
+        min_group_size=MIN_GROUP_SIZE,
+        require_matching_scale_dtypes=True,
+        require_4byte_weight_align=True,
     )
 
 
-def fused_marlin_moe_w8a16_fp8(
-    hidden_states,
-    w1,
-    w2,
-    topk_weights,
-    topk_ids,
-    *,
-    w1_scale,
-    w2_scale,
-    group_size=128,
-    inplace=False,
-    output=None,
-):
-    return fused_marlin_moe(
-        hidden_states,
+def fused_marlin_moe(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    bias1: Optional[torch.Tensor],
+    bias2: Optional[torch.Tensor],
+    w1_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    quant_type_id: int,
+    apply_router_weight_on_input: bool = False,
+    global_num_experts: int = -1,
+    activation: Optional[Union[str, Enum]] = None,
+    activation_func: Optional[Callable] = None,
+    moe_sum: Optional[Callable] = None,
+    expert_map: Optional[torch.Tensor] = None,
+    input_global_scale1: Optional[torch.Tensor] = None,
+    input_global_scale2: Optional[torch.Tensor] = None,
+    global_scale1: Optional[torch.Tensor] = None,
+    global_scale2: Optional[torch.Tensor] = None,
+    g_idx1: Optional[torch.Tensor] = None,
+    g_idx2: Optional[torch.Tensor] = None,
+    sort_indices1: Optional[torch.Tensor] = None,
+    sort_indices2: Optional[torch.Tensor] = None,
+    w1_zeros: Optional[torch.Tensor] = None,
+    w2_zeros: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
+    intermediate_cache13: Optional[torch.Tensor] = None,
+    intermediate_cache2: Optional[torch.Tensor] = None,
+    is_k_full: bool = True,
+    output: Optional[torch.Tensor] = None,
+    input_dtype: Optional[torch.dtype] = None,
+    inplace: bool = False,
+    clamp_limit: Optional[float] = None,
+    group_size: int = 128,
+) -> torch.Tensor:
+    """UINT4B8 or FP8 E4M3 SwiGLU MoE with A16 activations.
+
+    Weights use [E, N, K / pack] and scales use [E, N, K / group_size].
+    group_size is a positive multiple of 128 dividing both projection K sizes.
+    workspace, intermediate_cache13 and intermediate_cache2 are compatibility
+    arguments. This backend allocates its own temporary buffers.
+    """
+    if quant_type_id not in _SUPPORTED_QUANT_TYPES:
+        raise NotImplementedError(
+            f"MetaX does not support quant_type_id {quant_type_id}"
+        )
+    validate_plain_marlin_moe_options(
+        "MetaX",
         w1,
-        w2,
-        None,
-        None,
-        w1_scale,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        QUANT_TYPE_FP8_E4M3,
-        group_size=group_size,
+        global_num_experts=global_num_experts,
+        activation=activation,
+        input_dtype=input_dtype,
+        is_k_full=is_k_full,
         inplace=inplace,
         output=output,
+        act_order_tensors=(g_idx1, g_idx2, sort_indices1, sort_indices2),
+        unsupported_options=(
+            bias1,
+            bias2,
+            activation_func,
+            moe_sum,
+            expert_map,
+            input_global_scale1,
+            input_global_scale2,
+            global_scale1,
+            global_scale2,
+            w1_zeros,
+            w2_zeros,
+            clamp_limit,
+        ),
+    )
+    return _fused_marlin_moe_impl(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        topk_weights,
+        topk_ids,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+        inplace=inplace,
+        output=output,
+        group_size=group_size,
+        quant_type_id=quant_type_id,
     )
 
 
-__all__ = [
-    "fused_marlin_moe",
-    "fused_marlin_moe_w4a16_int4",
-    "fused_marlin_moe_w8a16_fp8",
-]
+__all__ = ["fused_marlin_moe"]

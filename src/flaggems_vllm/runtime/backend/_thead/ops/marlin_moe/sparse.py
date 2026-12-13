@@ -25,6 +25,8 @@ from flaggems_vllm.ops.fused_marlin_moe import (
     QUANT_TYPE_FP8_E4M3,
     QUANT_TYPE_UINT4B8,
     QUANT_TYPE_UINT8B128,
+    MarlinMoEShape,
+    align_marlin_routes_no_tle,
 )
 from flaggems_vllm.ops.moe_align_block_size import (
     moe_align_block_size_singleton,
@@ -32,7 +34,7 @@ from flaggems_vllm.ops.moe_align_block_size import (
 )
 from flaggems_vllm.ops.moe_sum import moe_sum
 from flaggems_vllm.ops.silu_and_mul import silu_and_mul_out
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.direct_kernels import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.direct_kernels import (
     check_routed_fp8_scales,
     fp8_gemv_gate_up_silu_kernel,
     fp8_gemv_reg_kernel,
@@ -52,21 +54,20 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.direct_kernels im
     w8_one_cta_routes,
     w8_small_routes_kernel,
 )
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.mxfp4_kernels import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.mxfp4_kernels import (
     mxfp4_gemv_gate_up_silu_kernel,
     mxfp4_gemv_reg_kernel,
     mxfp4_simt_bm2_kernel,
     raw_mxfp4_bk256_kernel,
     raw_mxfp4_k256_ntile_kernel,
 )
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.raw_kernels import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.raw_kernels import (
     marlin_moe_gemm_grouped_narrow_kernel,
     marlin_moe_gemm_grouped_square_kernel,
     quantized_wide128_fp8_kernel,
     quantized_wide_grouped_kernel,
     raw_w4_square_kernel,
 )
-from flaggems_vllm.utils.shape_utils import MarlinMoEShape, align_marlin_routes_no_tle
 
 _PPU_DENSE_MIN_TOKENS = 4096
 

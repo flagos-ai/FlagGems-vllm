@@ -17,7 +17,8 @@
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.quant import (
+from flaggems_vllm.ops.fused_marlin_moe import decode_uint4b8_words
+from flaggems_vllm.runtime.backend._metax.ops.marlin_moe.quant import (
     FP8_DECODE_SCALE,
     INT4_BF16_BIAS,
     INT4_FP16_BIAS,
@@ -26,7 +27,6 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe.quant import (
     fold_fp8_nan_flags,
     fold_fp8_nan_words,
 )
-from flaggems_vllm.utils.marlin_moe_kernels import decode_uint4b8_words
 
 
 @triton.jit

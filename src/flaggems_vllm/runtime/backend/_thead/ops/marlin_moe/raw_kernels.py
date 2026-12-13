@@ -17,7 +17,7 @@
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe.primitives import (
+from flaggems_vllm.runtime.backend._thead.ops.marlin_moe.primitives import (
     _TL_QUANT_TYPE_FP4_E2M1,
     _TL_QUANT_TYPE_FP8_E4M3,
     _TL_QUANT_TYPE_UINT4B8,

@@ -61,17 +61,49 @@ def _is_hopper():
     return 90 <= sm < 100
 
 
-def _has_vendor_op():
-    """True when a vendor backend overrides the generic operator.
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("hygon", "metax", "mthreads", "nvidia", "thead"),
+    reason="requires a registered Marlin MoE implementation",
+)
+def test_fused_marlin_moe_backend_registration():
+    assert flaggems_vllm.fused_marlin_moe.__module__ == (
+        f"flaggems_vllm.runtime.backend._{flaggems_vllm.vendor_name}.ops.fused_marlin_moe"
+    )
 
-    Such a backend brings its own kernels, so the Hopper gate that protects the
-    generic fast path does not apply to it.
-    """
-    return flaggems_vllm.fused_marlin_moe is not fused_marlin_moe
+
+@pytest.mark.fused_marlin_moe_w4a16
+@pytest.mark.fused_marlin_moe_w8a16
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "nvidia", reason="NVIDIA dispatch")
+@pytest.mark.parametrize("major, sms", [(8, 108), (9, 78), (9, 100), (10, 132)])
+def test_fused_marlin_moe_nvidia_dispatch(monkeypatch, major, sms):
+    backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(major=major, multi_processor_count=sms),
+    )
+    monkeypatch.setattr(
+        backend, "_get_device_info", backend._get_device_info.__wrapped__
+    )
+    device = torch.device("cuda:0")
+    assert backend.select_marlin_kernel(device, QUANT_TYPE_UINT8B128) is None
+    for quant in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1, QUANT_TYPE_FP8_E4M3):
+        kernel = backend.select_marlin_kernel(device, quant)
+        if major == 9 and sms >= 100:
+            expected = (
+                "run_fp8_hopper" if quant == QUANT_TYPE_FP8_E4M3 else "run_w4a16_hopper"
+            )
+            assert kernel.__name__ == expected
+        else:
+            assert kernel is None
 
 
 def _runs_quantized_moe():
-    return _is_hopper() or _has_vendor_op()
+    if flaggems_vllm.fused_marlin_moe is fused_marlin_moe:
+        return False
+    return flaggems_vllm.vendor_name != "nvidia" or _is_hopper()
 
 
 _GATE_REASON = "requires Hopper or a vendor backend that overrides the operator"
@@ -95,7 +127,11 @@ NO_INT8 = pytest.mark.skipif(
 
 
 def _runs_generic_impl():
-    return not _has_vendor_op()
+    # The NVIDIA entry reuses the generic WNA16 implementation for fallbacks.
+    return (
+        flaggems_vllm.vendor_name == "nvidia"
+        or flaggems_vllm.fused_marlin_moe is fused_marlin_moe
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -1592,16 +1628,6 @@ def _check_w8a16_fp8(
 # -----------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "thead",
-    reason="T-Head dispatch is only available on T-Head devices",
-)
-def test_fused_marlin_moe_uses_thead_specialization():
-    assert flaggems_vllm.fused_marlin_moe.__module__ == (
-        "flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe"
-    )
-
-
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "thead",
@@ -1635,7 +1661,7 @@ def test_fused_marlin_moe_w8a16_fp8_ppu(
 @pytest.mark.skipif(not _is_hopper(), reason="Hopper Marlin packed weights")
 def test_fused_marlin_moe_packed_bank_reuse(monkeypatch):
     from flaggems_vllm.ops.fused_marlin_moe import w4a16_int4_pack
-    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.fused_marlin_moe import pack
+    from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe import pack
 
     # Use two small banks to exercise the same byte eviction boundary as real layers.
     banks = [
@@ -1678,9 +1704,13 @@ def test_fused_marlin_moe_fp8_live_scale(tokens):
         scale = s2.clone()
         args = (hs, w1, w2, None, None, s1, scale, tw, ti, QUANT_TYPE_FP8_E4M3)
         ref = _reference_w8a16_grouped(hs, r1, r2, tw, ti)
-        assert compute_max_diff(fused_marlin_moe(*args).float(), ref) < 0.04
+        assert (
+            compute_max_diff(flaggems_vllm.fused_marlin_moe(*args).float(), ref) < 0.04
+        )
         scale.zero_()
-        gems_assert_equal(fused_marlin_moe(*args), to_reference(torch.zeros_like(hs)))
+        gems_assert_equal(
+            flaggems_vllm.fused_marlin_moe(*args), to_reference(torch.zeros_like(hs))
+        )
 
 
 @pytest.mark.skipif(not _is_hopper(), reason="Hopper Marlin packed weights")
@@ -1709,7 +1739,7 @@ def test_fused_marlin_moe_hopper_pack_updates(quant, tokens, inference):
         )
 
         def run():
-            return fused_marlin_moe(
+            return flaggems_vllm.fused_marlin_moe(
                 hs, w1, w2, None, None, s1, s2, tw, ti, quant, group_size=group
             )
 
@@ -1906,7 +1936,8 @@ def test_fused_marlin_moe_w8a16_output_in_scale_padding_ppu():
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head FP8 dense")
 def test_fused_marlin_moe_fp8_dense_chunks_ppu(monkeypatch):
     backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
-    dense_mod = importlib.import_module(f"{backend.__name__}.dense")
+    from flaggems_vllm.runtime.backend._thead.ops.marlin_moe import dense as dense_mod
+
     hs, w1, w2, ref1, ref2, tw, ti, s1, s2 = _make_inputs_fp8_weight(
         24000, 128, 4096, 256, 6, torch.bfloat16, flaggems_vllm.device
     )
@@ -2382,16 +2413,6 @@ def test_fused_marlin_moe_w8a16_fp8_special_values_ppu(
 # -----------------------------------------------------------------------------
 # MetaX C550 regression tests
 # -----------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "metax",
-    reason="MetaX dispatch is only available on MetaX devices",
-)
-def test_fused_marlin_moe_uses_metax_specialization():
-    assert flaggems_vllm.fused_marlin_moe.__module__ == (
-        "flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe"
-    )
 
 
 @pytest.mark.fused_marlin_moe_w8a16
