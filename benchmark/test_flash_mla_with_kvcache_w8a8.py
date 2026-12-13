@@ -303,7 +303,13 @@ class DenseInt8MLABenchmark(base.Benchmark):
             reference, reference_lse = run_native_bf16_mla(inputs)
             output, lse = run_dense_int8_mla(inputs)
             expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
-            gems_assert_close(output, expected, dtype, atol=INT8_OUTPUT_ATOL)
+            gems_assert_close(
+                output.float(),
+                expected,
+                torch.float32,
+                atol=INT8_OUTPUT_ATOL,
+                rtol=0.01,
+            )
             gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
             baseline_expected, baseline_lse = dense_mla_reference(
                 query, cache, table, gpu_lengths, causal=True

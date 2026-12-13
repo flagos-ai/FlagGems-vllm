@@ -39,8 +39,9 @@ except ImportError:
     VLLM_AVAILABLE = False
 
 OUTPUT_ATOL = 2e-3
-# Single-pass 7-bit INT8 PV trades sub-percent output quantization noise for
-# half the PV MMA count while keeping softmax LSE exact within 2e-4.
+# Adaptive error-guarded P7 with unified 15-bit P15 repair (and unconditional
+# dual-limb P15 in the pure-Triton fallback) keeps output error well within 0.15
+# even on adversarial low-weight tails while keeping softmax LSE within 2e-4.
 INT8_OUTPUT_ATOL = 0.15
 SUPPORTED = (
     HAS_TLE and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
@@ -619,11 +620,15 @@ def test_flash_mla_int8_auto_splits(batch, varlen):
         handle, (output, lse) = importlib.import_module(
             PPU_MLA_MODULE
         ).prepare_flash_mla_with_kvcache_w8a8(*tensors, causal=True, num_splits=splits)
-        gems_assert_close(output, expected, torch.bfloat16, atol=INT8_OUTPUT_ATOL)
+        gems_assert_close(
+            output.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL, rtol=0.01
+        )
         gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
         assert splits is None or handle.splits == splits
         replay, replay_lse = handle()
-        gems_assert_close(replay, expected, torch.bfloat16, atol=INT8_OUTPUT_ATOL)
+        gems_assert_close(
+            replay.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL, rtol=0.01
+        )
         gems_assert_close(replay_lse, expected_lse, torch.float32, atol=2e-4)
 
 
@@ -779,4 +784,194 @@ def test_flash_mla_int8_cuda_graph(queries, splits):
     torch.cuda.synchronize()
     expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
     gems_assert_close(out.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL)
+    gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
+
+
+def make_bimodal_low_weight_int8_inputs(
+    batch,
+    heads,
+    length,
+    *,
+    queries=1,
+    tile_size=128,
+    tail_v=1.0,
+    delta_logit=5.666,
+    dtype=torch.bfloat16,
+):
+    """Build 1-spike + (tile_size-1) low-weight tail tokens per tile.
+
+    Each tail token sits at norm_p ~= 0.44 (< 0.5), causing naive single-pass P7
+    to truncate the entire tail to 0 (~0.307 max abs error at tail_v=1.0).
+    """
+    device = flaggems_vllm.device
+    pages = max(1, math.ceil(length / 64))
+    total_tokens = pages * 64
+    q_nope = torch.zeros((batch, queries, heads, 512), dtype=torch.int8, device=device)
+    q_rope = torch.zeros((batch, queries, heads, 64), dtype=dtype, device=device)
+    q_rope[..., 0] = 24.0
+    q_scale = torch.ones((batch, queries, heads, 1), dtype=torch.float32, device=device)
+
+    kv = torch.zeros((batch * pages, 64, 512), dtype=torch.int8, device=device)
+    kr = torch.zeros((batch * pages, 64, 64), dtype=dtype, device=device)
+    ks = torch.full(
+        (batch * pages, 64, 1),
+        max(abs(tail_v), 1.0) / 127.0,
+        dtype=torch.float32,
+        device=device,
+    )
+    kv_flat = kv.view(batch, total_tokens, 512)
+    kr_flat = kr.view(batch, total_tokens, 64)
+    ks_flat = ks.view(batch, total_tokens, 1)
+
+    token_idx = torch.arange(total_tokens, device=device)
+    is_spike = (token_idx % tile_size) == 0
+    tail_code = int(round(127.0 * tail_v / max(abs(tail_v), 1.0)))
+    # Score = (q_rope * k_rope * ks) / sqrt(576) = k_rope * ks, so set k_rope / ks.
+    kv_flat[:, ~is_spike, :] = tail_code
+    kr_flat[:, is_spike, 0] = 0.0
+    kr_flat[:, ~is_spike, 0] = (-delta_logit / ks_flat[:, ~is_spike, 0]).to(dtype)
+
+    table = (
+        torch.arange(batch * pages, dtype=torch.int32, device=device)
+        .reshape(batch, pages)
+        .flip(1)
+    )
+    lengths = torch.full((batch,), length, dtype=torch.int32, device=device)
+    return (q_nope, q_rope, kv, kr, q_scale, ks, table, lengths)
+
+
+def make_high_variance_kscale_int8_inputs(
+    batch, heads, length, *, queries=1, outlier_factor=12.0, seed=1734
+):
+    """Build cache tiles with one high-scale token compressing neighbors under P7."""
+    tensors = make_dense_int8_inputs(
+        batch, heads, length, queries=queries, magnitude=0.5, seed=seed
+    )
+    q, qr, kv, kr, qs, ks, table, lengths = tensors
+    pages = table.shape[1]
+    ks_flat = ks.view(batch, pages * 64, 1)
+    kr_flat = kr.view(batch, pages * 64, 64)
+    kv_flat = kv.view(batch, pages * 64, 512)
+    outlier_idx = torch.arange(0, pages * 64, 128, device=ks.device)
+    ks_flat[:, outlier_idx, :] *= outlier_factor
+    kr_flat[:, outlier_idx, :] /= outlier_factor
+    kv_flat.fill_(96)
+    return (q, qr, kv, kr, qs, ks, table, lengths)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not PPU_MLA_SUPPORTED, reason="backend has no matching INT8 MLA path"
+)
+@pytest.mark.parametrize(
+    "batch,heads,length,queries,splits,tile_size,tail_v,delta_logit",
+    [
+        (1, 16, 512, 1, 1, 64, 1.0, 5.666),
+        (1, 32, 512, 1, 1, 128, 0.45, 5.666),
+        (1, 32, 512, 1, 4, 128, 1.0, 5.666),
+        (1, 32, 2048, 1, 4, 128, 3.0, 5.666),
+        (1, 32, 512, 1, 1, 128, 3.0, 3.345),
+        (1, 32, 512, 2, 1, 128, 1.0, 5.666),
+        (1, 16, 512, 2, 4, 128, 1.0, 5.666),
+        (1, 17, 512, 2, 4, 128, 1.0, 5.666),
+    ],
+)
+def test_flash_mla_int8_low_weight_tail_accuracy(
+    batch, heads, length, queries, splits, tile_size, tail_v, delta_logit
+):
+    tensors = make_bimodal_low_weight_int8_inputs(
+        batch,
+        heads,
+        length,
+        queries=queries,
+        tile_size=tile_size,
+        tail_v=tail_v,
+        delta_logit=delta_logit,
+    )
+    output, lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        *tensors, causal=True, num_splits=splits
+    )
+    expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
+    gems_assert_close(
+        output.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL, rtol=0.01
+    )
+    max_abs = (output.float().cpu() - expected.cpu()).abs().max().item()
+    assert max_abs <= 0.05 * max(abs(tail_v), 1.0), f"tail max_abs={max_abs:.5f}"
+    gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not PPU_MLA_SUPPORTED, reason="backend has no matching INT8 MLA path"
+)
+@pytest.mark.parametrize("splits", [1, 4])
+def test_flash_mla_int8_high_variance_kscale_accuracy(splits):
+    tensors = make_high_variance_kscale_int8_inputs(1, 32, 512, outlier_factor=12.0)
+    output, lse = flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        *tensors, causal=True, num_splits=splits
+    )
+    expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
+    gems_assert_close(
+        output.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL, rtol=0.01
+    )
+    gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not PPU_MLA_SUPPORTED, reason="backend has no matching INT8 MLA path"
+)
+def test_flash_mla_int8_low_weight_tail_triton_fallback(monkeypatch):
+    vendor = importlib.import_module(PPU_MLA_MODULE)
+    monkeypatch.setattr(vendor, "is_ppu_tle_supported", lambda _primitives: False)
+    for queries, splits in ((1, 1), (1, 4), (2, 4)):
+        tensors = make_bimodal_low_weight_int8_inputs(
+            1, 32, 512, queries=queries, tile_size=128, tail_v=1.0
+        )
+        handle, (output, lse) = vendor.prepare_flash_mla_with_kvcache_w8a8(
+            *tensors, causal=True, num_splits=splits
+        )
+        assert not handle.use_tle
+        expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
+        gems_assert_close(
+            output.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL, rtol=0.01
+        )
+        max_abs = (output.float().cpu() - expected.cpu()).abs().max().item()
+        assert max_abs <= 0.02, f"triton fallback tail max_abs={max_abs:.5f}"
+        gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
+
+
+@pytest.mark.flash_mla_with_kvcache_w8a8
+@pytest.mark.skipif(
+    not PPU_MLA_SUPPORTED, reason="backend has no matching INT8 MLA path"
+)
+def test_flash_mla_int8_cuda_graph_adversarial_replay():
+    tensors = make_dense_int8_inputs(2, 32, 512, queries=1, seed=1734)
+    q, qr, kv, kr, qs, ks, table, lengths = tensors
+    out = torch.empty((2, 1, 32, 512), dtype=qr.dtype, device=q.device)
+    lse = torch.empty((2, 32, 1), dtype=torch.float32, device=q.device)
+
+    flaggems_vllm.flash_mla_with_kvcache_w8a8(
+        *tensors, num_splits=4, causal=True, out=out, lse=lse
+    )
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flaggems_vllm.flash_mla_with_kvcache_w8a8(
+            *tensors, num_splits=4, causal=True, out=out, lse=lse
+        )
+
+    # Mutate inputs in-place to low-weight adversarial tails and replay graph.
+    adv = make_bimodal_low_weight_int8_inputs(2, 32, 512, queries=1, tail_v=1.0)
+    for dst, src in zip(tensors, adv):
+        dst.copy_(src)
+    graph.replay()
+    torch.cuda.synchronize()
+    expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
+    gems_assert_close(
+        out.float(), expected, torch.float32, atol=INT8_OUTPUT_ATOL, rtol=0.01
+    )
+    max_abs = (out.float().cpu() - expected.cpu()).abs().max().item()
+    assert max_abs <= 0.02, f"cuda graph adversarial replay max_abs={max_abs:.5f}"
     gems_assert_close(lse, expected_lse, torch.float32, atol=2e-4)
