@@ -58,11 +58,14 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.fused_marlin_moe import (
+    MARLIN_GROUP_SIZES,
     QUANT_TYPE_FP4_E2M1,
     QUANT_TYPE_FP8_E4M3,
     QUANT_TYPE_UINT4B8,
     QUANT_TYPE_UINT8B128,
     align_marlin_routes_no_tle,
+    marlin_moe_output,
+    marlin_token_batches,
     plan_marlin_token_batch,
     validate_plain_marlin_moe_inputs,
     validate_plain_marlin_moe_options,
@@ -1044,7 +1047,7 @@ def _fused_marlin_moe_impl(
     group_size,
     quant_type_id,
 ):
-    m, k, n, e, topk = _validate_inputs(
+    shape = validate_plain_marlin_moe_inputs(
         hidden_states,
         w1,
         w2,
@@ -1053,15 +1056,22 @@ def _fused_marlin_moe_impl(
         topk_weights,
         topk_ids,
         output,
-        inplace,
-        group_size,
-        quant_type_id,
+        inplace=inplace,
+        group_size=group_size,
+        quant_type_id=quant_type_id,
+        alignment=32 if group_size == -1 else group_size,
+        backend_name="Hygon",
+        allowed_group_sizes=MARLIN_GROUP_SIZES[quant_type_id],
+        allow_strided_scales=True,
+        require_contiguous_weights=False,
+        require_unit_group_stride=False,
+        require_cuda_device=True,
+        reject_requires_grad=True,
     )
-    out = hidden_states if inplace else output
-    if out is None:
-        out = torch.empty_like(hidden_states)
-    if m == 0:
+    out = marlin_moe_output(hidden_states, output, inplace)
+    if shape.tokens == 0:
         return out
+    m, k, n, e, topk = shape
     if e > 1024:
         raise NotImplementedError("Hygon Marlin MoE supports at most 1024 experts")
 
@@ -1100,18 +1110,11 @@ def _fused_marlin_moe_impl(
         backend_name="Hygon",
     )
 
-    starts = range(0, m, batch_tokens)
-    # Preserve the output alias contract when a shifted output overlaps input.
-    if batch_tokens < m and (
-        0 < out.data_ptr() - hidden_states.data_ptr() < m * k * element_size
-    ):
-        starts = reversed(starts)
     intermediate = torch.empty(
         (batch_tokens * topk, n), dtype=out.dtype, device=out.device
     )
     result = torch.empty((batch_tokens * topk, k), dtype=out.dtype, device=out.device)
-    for start in starts:
-        batch = slice(start, start + batch_tokens)
+    for batch in marlin_token_batches(hidden_states, out, batch_tokens):
         _run_moe_batch(
             hidden_states[batch],
             w1,
@@ -1384,65 +1387,6 @@ def _run_moe_batch(
         _sum[(m, triton.cdiv(k, sum_block))](
             result, out, k, topk, sum_block, num_warps=sum_warps
         )
-
-
-def _validate_inputs(
-    a,
-    w1,
-    w2,
-    s1,
-    s2,
-    tw,
-    ids,
-    output,
-    inplace,
-    group_size,
-    quant_type_id,
-):
-    is_fp8 = quant_type_id == QUANT_TYPE_FP8_E4M3
-    is_mxfp4 = quant_type_id == QUANT_TYPE_FP4_E2M1
-    is_w4 = is_mxfp4 or quant_type_id == QUANT_TYPE_UINT4B8
-    allowed_groups = (-1, 32, 64, 128) if is_fp8 else ((32,) if is_mxfp4 else (128,))
-    alignment = 32 if group_size == -1 else group_size
-    if is_fp8:
-        try:
-            weight_dtypes = (torch.uint8, torch.float8_e4m3fn)
-        except AttributeError:
-            weight_dtypes = (torch.uint8,)
-    else:
-        weight_dtypes = (torch.uint8,)
-    if is_fp8:
-        scale_dtypes = (torch.float16, torch.bfloat16, torch.float32)
-    elif is_mxfp4:
-        try:
-            scale_dtypes = (torch.uint8, torch.float8_e8m0fnu)
-        except AttributeError:
-            scale_dtypes = (torch.uint8,)
-    else:
-        scale_dtypes = (a.dtype,)
-    return validate_plain_marlin_moe_inputs(
-        a,
-        w1,
-        w2,
-        s1,
-        s2,
-        tw,
-        ids,
-        output,
-        inplace=inplace,
-        group_size=group_size,
-        packing=2 if is_w4 else 1,
-        alignment=alignment,
-        weight_dtypes=weight_dtypes,
-        scale_dtypes=scale_dtypes,
-        backend_name="Hygon",
-        allowed_group_sizes=allowed_groups,
-        allow_strided_scales=True,
-        require_contiguous_weights=False,
-        require_unit_group_stride=False,
-        require_cuda_device=True,
-        reject_requires_grad=True,
-    )
 
 
 def fused_marlin_moe(

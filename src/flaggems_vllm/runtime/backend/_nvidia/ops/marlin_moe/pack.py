@@ -26,7 +26,6 @@ import triton
 import triton.language as tl
 
 INT4_GROUP_SIZE = 128
-MXFP4_GROUP_SIZE = 32
 BLOCK_K = 128
 MAX_SCRATCH_BYTES = 64 << 20
 MAX_WORK_BYTES = 1 << 30

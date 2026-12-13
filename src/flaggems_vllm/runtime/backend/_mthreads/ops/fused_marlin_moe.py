@@ -36,8 +36,9 @@ from flaggems_vllm.ops.fused_marlin_moe import (
     align_marlin_routes_atomic,
     align_marlin_routes_no_tle,
     decode_uint4b8_words,
+    marlin_moe_output,
+    marlin_token_batches,
     plan_marlin_token_batch,
-    tensors_overlap,
     validate_plain_marlin_moe_inputs,
     validate_plain_marlin_moe_options,
 )
@@ -1203,8 +1204,6 @@ def _run_chunked(
     topk_weights,
     topk_ids,
     out,
-    inplace,
-    output,
     bytes_per_token,
     chunk_fn,
 ):
@@ -1215,23 +1214,14 @@ def _run_chunked(
         _MAX_WORKSPACE_BYTES,
         backend_name="MUSA",
     )
-    shifted_overlap = (
-        not inplace
-        and output is not None
-        and output.data_ptr() != hidden_states.data_ptr()
-        and tensors_overlap(output, hidden_states)
-    )
-    target = torch.empty_like(out) if (chunk_m < m and shifted_overlap) else out
-    for start in range(0, m, chunk_m):
-        end = min(start + chunk_m, m)
+    # Each chunk finishes reading its gate inputs before writing any output.
+    for batch in marlin_token_batches(hidden_states, out, chunk_m):
         chunk_fn(
-            hidden_states[start:end],
-            topk_weights[start:end],
-            topk_ids[start:end],
-            target[start:end],
+            hidden_states[batch],
+            topk_weights[batch],
+            topk_ids[batch],
+            out[batch],
         )
-    if target is not out:
-        out.copy_(target)
     return out
 
 
@@ -1250,7 +1240,18 @@ def _fused_marlin_moe_impl(
     group_size,
     quant_type_id,
 ):
-    m, k, n, e, topk = _validate_inputs(
+    if hidden_states.device.type != "musa":
+        raise ValueError("All tensors must reside on the same MUSA device")
+    if (
+        not isinstance(group_size, int)
+        or isinstance(group_size, bool)
+        or (
+            group_size <= 0
+            and not (quant_type_id == QUANT_TYPE_FP8_E4M3 and group_size == -1)
+        )
+    ):
+        raise NotImplementedError("Unsupported quantization group size")
+    shape = validate_plain_marlin_moe_inputs(
         hidden_states,
         w1,
         w2,
@@ -1259,15 +1260,24 @@ def _fused_marlin_moe_impl(
         topk_weights,
         topk_ids,
         output,
-        inplace,
-        group_size,
-        quant_type_id,
+        inplace=inplace,
+        group_size=group_size,
+        quant_type_id=quant_type_id,
+        alignment=32,
+        backend_name="MUSA",
+        allow_strided_scales=True,
+        require_contiguous_weights=False,
+        require_unit_group_stride=False,
+        reject_requires_grad=True,
     )
-    out = hidden_states if inplace else output
-    if out is None:
-        out = torch.empty_like(hidden_states)
-    if m == 0:
+    if group_size != -1 and (
+        shape.hidden % group_size or shape.intermediate % group_size
+    ):
+        raise ValueError("Input dimensions must be divisible by group_size")
+    out = marlin_moe_output(hidden_states, output, inplace)
+    if shape.tokens == 0:
         return out
+    _, k, n, e, topk = shape
 
     with torch_device_fn.device(hidden_states.device):
         if _can_use_int4_word_path(
@@ -1280,8 +1290,6 @@ def _fused_marlin_moe_impl(
                 topk_weights,
                 topk_ids,
                 out,
-                inplace,
-                output,
                 topk * (n + k) * out.element_size(),
                 lambda hs_c, tw_c, ids_c, out_c: _run_int4_chunk(
                     hs_c,
@@ -1312,8 +1320,6 @@ def _fused_marlin_moe_impl(
                 topk_weights,
                 topk_ids,
                 out,
-                inplace,
-                output,
                 topk * (3 * n + k) * out.element_size(),
                 lambda hs_c, tw_c, ids_c, out_c: _run_fp8_chunk(
                     hs_c,
@@ -1340,8 +1346,6 @@ def _fused_marlin_moe_impl(
             topk_weights,
             topk_ids,
             out,
-            inplace,
-            output,
             topk * (n + k) * out.element_size(),
             lambda hs_c, tw_c, ids_c, out_c: _run_fallback_chunk(
                 hs_c,
@@ -1361,65 +1365,6 @@ def _fused_marlin_moe_impl(
                 apply_router_weight_on_input,
             ),
         )
-
-
-def _validate_inputs(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    output: Optional[torch.Tensor],
-    inplace: bool,
-    group_size: int,
-    quant_type_id: int,
-):
-    is_int4 = quant_type_id == QUANT_TYPE_UINT4B8
-    if hidden_states.device.type != "musa":
-        raise ValueError("All tensors must reside on the same MUSA device")
-    if (
-        not isinstance(group_size, int)
-        or isinstance(group_size, bool)
-        or (
-            group_size <= 0
-            and not (quant_type_id == QUANT_TYPE_FP8_E4M3 and group_size == -1)
-        )
-    ):
-        raise NotImplementedError("Unsupported quantization group size")
-    shape = validate_plain_marlin_moe_inputs(
-        hidden_states,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        output,
-        inplace=inplace,
-        group_size=group_size,
-        packing=2 if is_int4 else 1,
-        alignment=32,
-        weight_dtypes=(
-            (torch.uint8,) if is_int4 else (torch.uint8, torch.float8_e4m3fn)
-        ),
-        scale_dtypes=(
-            (hidden_states.dtype,)
-            if is_int4
-            else (torch.float16, torch.bfloat16, torch.float32)
-        ),
-        backend_name="MUSA",
-        allow_strided_scales=True,
-        require_contiguous_weights=False,
-        require_unit_group_stride=False,
-        reject_requires_grad=True,
-    )
-    if group_size != -1 and (
-        shape.hidden % group_size or shape.intermediate % group_size
-    ):
-        raise ValueError("Input dimensions must be divisible by group_size")
-    return shape
 
 
 def fused_marlin_moe(

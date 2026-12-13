@@ -25,6 +25,7 @@ from flaggems_vllm.ops.fused_marlin_moe import (
     QUANT_TYPE_FP4_E2M1,
     QUANT_TYPE_FP8_E4M3,
     QUANT_TYPE_UINT4B8,
+    marlin_token_batches,
     plan_marlin_token_batch,
 )
 from flaggems_vllm.ops.moe_align_block_size import _moe_align_block_size_triton_4stage
@@ -701,30 +702,25 @@ def run_dense_batches(
         workspace_limit - headroom,
         backend_name="PPU dense",
     )
-    if batch_tokens < call.shape.tokens and call.out is not call.hidden_states:
-        # Both views are contiguous with equal byte length after input validation.
-        distance = abs(call.out.data_ptr() - call.hidden_states.data_ptr())
-        if 0 < distance < call.hidden_states.nbytes:
-            raise ValueError(
-                "output must not partially overlap hidden_states in chunked dense MoE"
-            )
+    batches = marlin_token_batches(
+        call.hidden_states, call.out, batch_tokens, allow_partial_overlap=False
+    )
     sizes = workspace_words(batch_tokens)
     storage = call.hidden_states.new_empty(sum(sizes), dtype=torch.int32)
     banks, projections, middle, route_storage = storage.split(sizes)
     scratch = banks.view(torch.bfloat16)
     cache = projections.view(torch.bfloat16)
     activations = middle.view(torch.bfloat16)
-    for start in range(0, call.shape.tokens, batch_tokens):
-        end = min(start + batch_tokens, call.shape.tokens)
+    for batch in batches:
         run_dense_wna16(
-            call.hidden_states[start:end],
+            call.hidden_states[batch],
             call.w1,
             call.w2,
             call.w1_scale,
             call.w2_scale,
-            call.topk_weights[start:end],
-            call.out[start:end],
-            call.topk_ids[start:end],
+            call.topk_weights[batch],
+            call.out[batch],
+            call.topk_ids[batch],
             call.quant_type_id,
             call.apply_router_weight_on_input,
             gate_tile=gate_tile,

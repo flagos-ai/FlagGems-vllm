@@ -22,6 +22,9 @@ import torch
 import triton
 
 from flaggems_vllm.ops.fused_marlin_moe import (
+    MXFP4_GROUP_SIZE,
+    MXFP4_SCALE_DTYPES,
+    marlin_moe_output,
     marlin_scale_shapes,
     plan_marlin_token_batch,
     tensors_overlap,
@@ -46,7 +49,6 @@ from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.pack import (
     INT4_GROUP_SIZE,
     MAX_SCRATCH_BYTES,
     MAX_WORK_BYTES,
-    MXFP4_GROUP_SIZE,
     align256,
     get_barrier,
     get_current_stream_ptr,
@@ -56,11 +58,6 @@ from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.pack import (
     get_scratch_view,
     launch_kernel,
 )
-
-try:
-    _MXFP4_SCALE_DTYPES: Tuple[torch.dtype, ...] = (torch.uint8, torch.float8_e8m0fnu)
-except AttributeError:
-    _MXFP4_SCALE_DTYPES = (torch.uint8,)
 
 
 # ============================================================================
@@ -1065,10 +1062,7 @@ def _run_hopper_w4a16(
     dtype = hidden_states.dtype
 
     if M == 0:
-        destination = hidden_states if inplace else output
-        return (
-            destination if destination is not None else torch.empty_like(hidden_states)
-        )
+        return marlin_moe_output(hidden_states, output, inplace)
 
     destination, out_buf, need_copy = prepare_hopper_output(
         hidden_states,
@@ -1177,7 +1171,7 @@ def run_w4a16_hopper(
         group_size=group_size,
         expected_group_size=MXFP4_GROUP_SIZE if is_mxfp4 else INT4_GROUP_SIZE,
         weight_dtype=torch.uint8,
-        valid_scale_dtypes=_MXFP4_SCALE_DTYPES if is_mxfp4 else (hidden_states.dtype,),
+        valid_scale_dtypes=MXFP4_SCALE_DTYPES if is_mxfp4 else (hidden_states.dtype,),
         require_matching_scale_dtypes=False,
         pack_divisor=2,
         k_align=BLOCK_K,

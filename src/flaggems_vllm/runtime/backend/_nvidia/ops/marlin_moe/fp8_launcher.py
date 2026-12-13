@@ -22,7 +22,10 @@ from typing import Optional
 import torch
 import triton
 
-from flaggems_vllm.ops.fused_marlin_moe import plan_marlin_token_batch
+from flaggems_vllm.ops.fused_marlin_moe import (
+    marlin_moe_output,
+    plan_marlin_token_batch,
+)
 from flaggems_vllm.runtime.backend._nvidia.ops.marlin_moe.fp8_asym_kernels import (
     _hopper_fp8_down_asym_kernel,
     _hopper_fp8_gateup_silu_asym_kernel,
@@ -1232,10 +1235,7 @@ def run_fp8_hopper(
     dtype = hidden_states.dtype
 
     if M == 0:
-        destination = hidden_states if inplace else output
-        return (
-            destination if destination is not None else torch.empty_like(hidden_states)
-        )
+        return marlin_moe_output(hidden_states, output, inplace)
 
     with torch.cuda.device(dev):
         destination, out_buf, need_copy = prepare_hopper_output(

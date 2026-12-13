@@ -78,7 +78,7 @@ MVP scope:
 import functools
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import Any, Callable, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Iterable, NamedTuple, Optional, Tuple
 
 import torch
 import triton
@@ -124,7 +124,26 @@ _QUANT_TYPE_FP4 = {QUANT_TYPE_FP4_E2M1}
 _SUPPORTED_QUANT_TYPES = (
     _QUANT_TYPE_INT4 | _QUANT_TYPE_INT8 | _QUANT_TYPE_FP4 | {QUANT_TYPE_FP8_E4M3}
 )
-# Shared by the plain-layout backends. Vendor launch policies stay in the backend.
+
+# Grouped scales per projection. FP8 group size -1 selects channelwise scales.
+MARLIN_GROUP_SIZES = {
+    QUANT_TYPE_UINT4B8: (128,),
+    QUANT_TYPE_UINT8B128: (128,),
+    QUANT_TYPE_FP8_E4M3: (-1, 32, 64, 128),
+    QUANT_TYPE_FP4_E2M1: (MXFP4_GROUP_SIZE,),
+}
+
+# Some PyTorch builds only expose the byte representation of FP8 or E8M0.
+try:
+    MARLIN_FP8_WEIGHT_DTYPES = (torch.uint8, torch.float8_e4m3fn)
+except AttributeError:
+    MARLIN_FP8_WEIGHT_DTYPES = (torch.uint8,)
+try:
+    MXFP4_SCALE_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
+except AttributeError:
+    MXFP4_SCALE_DTYPES = (torch.uint8,)
+
+
 # A nibble ORed into the mantissa of 2^7 (BF16) or 2^10 (FP16) gives that
 # power plus the nibble exactly; subtracting 136 / 1032 removes the UINT4B8 bias.
 INT4_BF16_MAGIC = tl.constexpr(0x43004300)
@@ -329,6 +348,44 @@ def plan_marlin_token_batch(
     return low
 
 
+def marlin_moe_output(
+    hidden_states: torch.Tensor, output: Optional[torch.Tensor], inplace: bool
+) -> torch.Tensor:
+    if inplace:
+        return hidden_states
+    if output is not None:
+        return output
+    return torch.empty_like(hidden_states)
+
+
+def marlin_token_batches(
+    hidden_states: torch.Tensor,
+    output: torch.Tensor,
+    batch_tokens: int,
+    *,
+    allow_partial_overlap: bool = True,
+) -> Iterable[slice]:
+    """Yield token slices for validated, contiguous input and output tensors."""
+    tokens = hidden_states.shape[0]
+    if tokens == 0:
+        return ()
+    if batch_tokens >= tokens:
+        return (slice(0, tokens),)
+    starts = range(0, tokens, batch_tokens)
+    if output is not hidden_states:
+        # Both views span the same number of bytes. A positive shift would
+        # overwrite the next batch before the gate projection could read it.
+        shift = output.data_ptr() - hidden_states.data_ptr()
+        if 0 < abs(shift) < hidden_states.nbytes:
+            if not allow_partial_overlap:
+                raise ValueError(
+                    "output must not partially overlap hidden_states in chunked MoE"
+                )
+            if shift > 0:
+                starts = reversed(starts)
+    return (slice(start, min(start + batch_tokens, tokens)) for start in starts)
+
+
 def align_marlin_routes_no_tle(
     topk_ids: torch.Tensor,
     block_m: int,
@@ -416,11 +473,11 @@ def validate_plain_marlin_moe_inputs(
     *,
     inplace: bool,
     group_size: int,
-    packing: int,
+    quant_type_id: int,
     alignment: int,
-    weight_dtypes,
-    scale_dtypes,
     backend_name: str,
+    fp8_weight_dtypes=MARLIN_FP8_WEIGHT_DTYPES,
+    fp8_scale_dtypes=(torch.float16, torch.bfloat16, torch.float32),
     allowed_group_sizes=None,
     min_group_size=None,
     allow_strided_scales: bool = False,
@@ -466,6 +523,7 @@ def validate_plain_marlin_moe_inputs(
         raise ValueError(
             f"hidden_size and intermediate_size must be multiples of {alignment}"
         )
+    packing = 2 if quant_type_id in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1) else 1
     if packed_k != k // packing or w2.shape != (e, k, n // packing):
         raise ValueError("Quantized weight shapes do not match activations")
 
@@ -490,6 +548,16 @@ def validate_plain_marlin_moe_inputs(
         raise ValueError(
             "output must match hidden_states shape/dtype/device and be contiguous"
         )
+
+    if quant_type_id == QUANT_TYPE_FP8_E4M3:
+        weight_dtypes = fp8_weight_dtypes
+        scale_dtypes = fp8_scale_dtypes
+    elif quant_type_id == QUANT_TYPE_FP4_E2M1:
+        weight_dtypes = (torch.uint8,)
+        scale_dtypes = MXFP4_SCALE_DTYPES
+    else:
+        weight_dtypes = (torch.uint8,)
+        scale_dtypes = (hidden_states.dtype,)
 
     for weight in (w1, w2):
         if weight.dtype not in weight_dtypes:
@@ -4361,7 +4429,7 @@ def _fused_marlin_moe_w8a16(
             "output must match hidden_states shape, dtype, device, and contiguous layout"
         )
     if t == 0:
-        return torch.empty_like(hidden_states) if destination is None else destination
+        return marlin_moe_output(hidden_states, output, inplace)
     if use_fp8 and fp8_kernel is not None:
         result = fp8_kernel(
             hidden_states=hidden_states,

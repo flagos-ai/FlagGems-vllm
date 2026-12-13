@@ -23,11 +23,13 @@ import triton.language as tl
 from torch.utils.weak import WeakTensorKeyDictionary
 
 from flaggems_vllm.ops.fused_marlin_moe import (
+    MARLIN_GROUP_SIZES,
     QUANT_TYPE_FP4_E2M1,
     QUANT_TYPE_FP8_E4M3,
     QUANT_TYPE_UINT4B8,
     QUANT_TYPE_UINT8B128,
-    MarlinMoEShape,
+    marlin_moe_output,
+    marlin_token_batches,
     plan_marlin_token_batch,
     validate_plain_marlin_moe_inputs,
     validate_plain_marlin_moe_options,
@@ -61,57 +63,6 @@ except ImportError:
 
 # Host dispatch
 _SCALE_CACHE = WeakTensorKeyDictionary()
-
-
-def _validate_inputs(
-    hidden_states: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    output: Optional[torch.Tensor],
-    inplace: bool,
-    group_size: int,
-    quant_type_id: int,
-) -> MarlinMoEShape:
-    is_fp8 = quant_type_id == QUANT_TYPE_FP8_E4M3
-    is_mxfp4 = quant_type_id == QUANT_TYPE_FP4_E2M1
-    is_w4 = is_mxfp4 or quant_type_id == QUANT_TYPE_UINT4B8
-    allowed_groups = (-1, 32, 64, 128) if is_fp8 else ((32,) if is_mxfp4 else (128,))
-    alignment = 128 if is_w4 else (32 if group_size == -1 else group_size)
-    weight_dtypes = (torch.uint8, torch.float8_e4m3fn) if is_fp8 else (torch.uint8,)
-    if is_fp8:
-        scale_dtypes = (torch.float16, torch.bfloat16, torch.float32)
-    elif is_mxfp4:
-        try:
-            scale_dtypes = (torch.uint8, torch.float8_e8m0fnu)
-        except AttributeError:
-            scale_dtypes = (torch.uint8,)
-    else:
-        scale_dtypes = (hidden_states.dtype,)
-    return validate_plain_marlin_moe_inputs(
-        hidden_states,
-        w1,
-        w2,
-        w1_scale,
-        w2_scale,
-        topk_weights,
-        topk_ids,
-        output,
-        inplace=inplace,
-        group_size=group_size,
-        packing=2 if is_w4 else 1,
-        alignment=alignment,
-        weight_dtypes=weight_dtypes,
-        scale_dtypes=scale_dtypes,
-        backend_name="PPU",
-        allowed_group_sizes=allowed_groups,
-        allow_strided_scales=True,
-        require_cuda_device=True,
-        reject_requires_grad=True,
-    )
 
 
 def scale_layout(scale: torch.Tensor, is_mxfp4: bool) -> ScaleLayout:
@@ -231,35 +182,15 @@ def _dispatch_bounded_sparse(call: MarlinCall, workspace_limit: int) -> None:
         budget,
         backend_name="PPU sparse",
     )
-    if batch_tokens < call.shape.tokens and call.out is not call.hidden_states:
-        distance = abs(call.out.data_ptr() - call.hidden_states.data_ptr())
-        if 0 < distance < call.hidden_states.nbytes:
-            raise ValueError(
-                "output must not partially overlap hidden_states in chunked MoE"
-            )
-    for start in range(0, call.shape.tokens, batch_tokens):
-        end = min(start + batch_tokens, call.shape.tokens)
-        sub_shape = MarlinMoEShape(
-            end - start,
-            call.shape.hidden,
-            call.shape.intermediate,
-            call.shape.experts,
-            call.shape.top_k,
-        )
-        sub_call = MarlinCall(
-            sub_shape,
-            call.hidden_states[start:end],
-            call.w1,
-            call.w2,
-            call.w1_scale,
-            call.w2_scale,
-            call.topk_weights[start:end],
-            call.topk_ids[start:end],
-            call.out[start:end],
-            call.group_size,
-            call.quant_type_id,
-            call.apply_router_weight_on_input,
-            call.compute_type,
+    for batch in marlin_token_batches(
+        call.hidden_states, call.out, batch_tokens, allow_partial_overlap=False
+    ):
+        sub_call = call._replace(
+            shape=call.shape._replace(tokens=batch.stop - batch.start),
+            hidden_states=call.hidden_states[batch],
+            topk_weights=call.topk_weights[batch],
+            topk_ids=call.topk_ids[batch],
+            out=call.out[batch],
         )
         _run_sparse_call(sub_call, workspace_limit)
 
@@ -323,7 +254,9 @@ def _fused_marlin_moe_impl(
     E8M0 scales are decoded on every invocation without a persistent copy.
     Expert IDs must be in [0, E); expert parallel maps are not supported.
     """
-    shape = _validate_inputs(
+    is_w4 = quant_type_id in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1)
+    alignment = 128 if is_w4 else (32 if group_size == -1 else group_size)
+    shape = validate_plain_marlin_moe_inputs(
         hidden_states,
         w1,
         w2,
@@ -332,17 +265,21 @@ def _fused_marlin_moe_impl(
         topk_weights,
         topk_ids,
         output,
-        inplace,
-        group_size,
-        quant_type_id,
+        inplace=inplace,
+        group_size=group_size,
+        quant_type_id=quant_type_id,
+        alignment=alignment,
+        backend_name="PPU",
+        allowed_group_sizes=MARLIN_GROUP_SIZES[quant_type_id],
+        allow_strided_scales=True,
+        require_cuda_device=True,
+        reject_requires_grad=True,
     )
     if not supports_marlin_tle(hidden_states.device):
         raise NotImplementedError(
             "PPU fused Marlin MoE requires TLE load, gpu.alloc and gpu.local_ptr"
         )
-    out = hidden_states if inplace else output
-    if out is None:
-        out = torch.empty_like(hidden_states)
+    out = marlin_moe_output(hidden_states, output, inplace)
     if shape.tokens == 0:
         return out
     compute_type = tl.float16 if hidden_states.dtype == torch.float16 else tl.bfloat16

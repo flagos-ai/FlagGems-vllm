@@ -32,8 +32,9 @@ from flaggems_vllm.ops.fused_marlin_moe import (
     QUANT_TYPE_UINT4B8,
     align_marlin_routes_atomic,
     align_marlin_routes_no_tle,
+    marlin_moe_output,
+    marlin_token_batches,
     plan_marlin_token_batch,
-    tensors_overlap,
     validate_plain_marlin_moe_inputs,
     validate_plain_marlin_moe_options,
 )
@@ -1005,7 +1006,7 @@ def _fused_marlin_moe_impl(
     group_size,
     quant_type_id,
 ):
-    shape = _validate_inputs(
+    shape = validate_plain_marlin_moe_inputs(
         hidden_states,
         w1,
         w2,
@@ -1014,14 +1015,20 @@ def _fused_marlin_moe_impl(
         topk_weights,
         topk_ids,
         output,
-        inplace,
-        group_size,
-        quant_type_id,
+        inplace=inplace,
+        group_size=group_size,
+        quant_type_id=quant_type_id,
+        alignment=group_size,
+        backend_name="MetaX",
+        fp8_weight_dtypes=(
+            (torch.float8_e4m3fn,) if quant_type_id == QUANT_TYPE_FP8_E4M3 else None
+        ),
+        fp8_scale_dtypes=(hidden_states.dtype, torch.float32),
+        min_group_size=MIN_GROUP_SIZE,
+        require_matching_scale_dtypes=True,
+        require_4byte_weight_align=True,
     )
-    if inplace:
-        output = hidden_states
-    if output is None:
-        output = torch.empty_like(hidden_states)
+    output = marlin_moe_output(hidden_states, output, inplace)
     if shape.tokens == 0:
         return output
     num_tokens, hidden_size, intermediate_size, num_experts, top_k = shape
@@ -1076,56 +1083,20 @@ def _fused_marlin_moe_impl(
                 group_size=group_size,
                 apply_router_weight_on_input=apply_router_weight_on_input,
             )
-        starts = range(0, num_tokens, chunk_tokens)
-        if (
-            not inplace
-            and output.data_ptr() > hidden_states.data_ptr()
-            and tensors_overlap(output, hidden_states)
-        ):
-            starts = reversed(starts)
-        for start in starts:
-            stop = min(start + chunk_tokens, num_tokens)
+        for batch in marlin_token_batches(hidden_states, output, chunk_tokens):
             run_quant_moe(
-                hidden_states[start:stop],
+                hidden_states[batch],
                 w1,
                 w2,
                 w1_scale,
                 w2_scale,
-                topk_weights[start:stop],
-                topk_ids[start:stop],
-                output[start:stop],
+                topk_weights[batch],
+                topk_ids[batch],
+                output[batch],
                 group_size=group_size,
                 apply_router_weight_on_input=apply_router_weight_on_input,
             )
         return output
-
-
-def _validate_inputs(
-    hs, w1, w2, s1, s2, topk_weights, topk_ids, output, inplace, group_size, quant
-):
-    pack = 2 if quant == QUANT_TYPE_UINT4B8 else 1
-    weight_dtypes = (torch.uint8,) if pack == 2 else (torch.float8_e4m3fn,)
-    scale_dtypes = (hs.dtype,) if pack == 2 else (hs.dtype, torch.float32)
-    return validate_plain_marlin_moe_inputs(
-        hs,
-        w1,
-        w2,
-        s1,
-        s2,
-        topk_weights,
-        topk_ids,
-        output,
-        inplace=inplace,
-        group_size=group_size,
-        packing=pack,
-        alignment=group_size,
-        weight_dtypes=weight_dtypes,
-        scale_dtypes=scale_dtypes,
-        backend_name="MetaX",
-        min_group_size=MIN_GROUP_SIZE,
-        require_matching_scale_dtypes=True,
-        require_4byte_weight_align=True,
-    )
 
 
 def fused_marlin_moe(

@@ -1818,6 +1818,42 @@ def test_fused_marlin_moe_w8a16_inference_updates(
         gems_assert_equal(actual, to_reference(torch.zeros_like(hs)))
 
 
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in ("hygon", "metax", "mthreads"),
+    reason="requires a backend that supports shifted output across token batches",
+)
+@pytest.mark.parametrize("shift", [-1, 0, 1])
+@pytest.mark.parametrize(
+    "quant",
+    [
+        pytest.param(QUANT_TYPE_UINT4B8, marks=pytest.mark.fused_marlin_moe_w4a16),
+        pytest.param(QUANT_TYPE_FP8_E4M3, marks=pytest.mark.fused_marlin_moe_w8a16),
+    ],
+)
+def test_fused_marlin_moe_chunked_output_overlap(monkeypatch, shift, quant):
+    # A three-token batch leaves a one-token tail that a forward write can destroy.
+    backend = importlib.import_module(flaggems_vllm.fused_marlin_moe.__module__)
+    monkeypatch.setattr(backend, "plan_marlin_token_batch", lambda *args, **kwargs: 3)
+    make_inputs = (
+        _make_inputs_w4a16_int4
+        if quant == QUANT_TYPE_UINT4B8
+        else _make_inputs_fp8_weight
+    )
+    hs, w1, w2, ref1, ref2, tw, ti, s1, s2 = make_inputs(
+        7, 4, 256, 256, 2, torch.bfloat16, flaggems_vllm.device
+    )
+    expected = _reference_swiglu_moe(hs, ref1, ref2, tw, ti)
+    storage = hs.new_empty((9, 256))
+    inputs = storage[1:8]
+    inputs.copy_(hs)
+    output = storage[1 + shift : 8 + shift]
+    actual = flaggems_vllm.fused_marlin_moe(
+        inputs, w1, w2, None, None, s1, s2, tw, ti, quant, output=output
+    )
+    assert actual is output
+    assert compute_max_diff(actual.float(), expected) < 0.04
+
+
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="T-Head dense path")
 @pytest.mark.parametrize("precision", ["int8", "fp8"])
