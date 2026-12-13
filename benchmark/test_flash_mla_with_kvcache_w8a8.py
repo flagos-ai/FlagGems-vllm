@@ -167,7 +167,7 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
         yield inputs, tuple(lengths)
 
 
-# The unchanged PR851 upstream matrix includes both draft lengths and ragged caches.
+# Dense INT8 benchmark matrix covering single/draft queries and fixed/varlen caches.
 DENSE_INT8_SHAPES = [
     (batch, queries, length, heads, varlen)
     for batch in [128]
@@ -249,7 +249,9 @@ class DenseInt8MLABenchmark(base.Benchmark):
                     if tuple(upstream_shape) == tuple(shape):
                         break
                 else:
-                    raise ValueError("shape must belong to the PR851 matrix")
+                    raise ValueError(
+                        "Variable-length shape must belong to DENSE_INT8_SHAPES"
+                    )
             padded_length = math.ceil(max(lengths) / 256) * 256
             tensors = make_dense_int8_inputs(
                 batch,

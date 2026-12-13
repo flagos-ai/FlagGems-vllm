@@ -283,7 +283,7 @@ class PPUSparseBenchmark(FlashmlaSparseBenchmark):
             and Path(shape_file_path).resolve() != default_path
         ):
             return super().set_shapes(shape_file_path)
-        # Top 10 by call count from the DeepSeek-V4-Flash and GLM-5.2 traces in #997.
+        # Top 10 by call count from the DeepSeek-V4-Flash and GLM-5.2 production traces.
         self.shape_desc = "SQ, HQ, DQK, SKV, HKV, TOPK, DV"
         self.shapes = [
             (16, 64, 512, 1114624, 1, 640, 512),

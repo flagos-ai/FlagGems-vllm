@@ -217,7 +217,7 @@ def _sparse_decode(
         denom = denom * correction + psum
         unit = tl.maximum(pmax * (1.0 / 127.0), MIN_PROBABILITY_SCALE)
         norm = weights * (1.0 / unit)[None, :]
-        # Encode round(256 * norm) as 256 * hi + signed lo (#1241) in pure Triton.
+        # Encode round(256 * norm) as 256 * hi + signed lo in pure Triton.
         encoded = tl.floor(norm * 256.0 + 0.5).to(tl.int32)
         lo = encoded.to(tl.int8)
         hi = ((encoded + 128) >> 8).to(tl.int8)

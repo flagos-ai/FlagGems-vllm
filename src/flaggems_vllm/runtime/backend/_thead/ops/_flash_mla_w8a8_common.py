@@ -47,7 +47,6 @@ PPU_W8A8_SPARSE_TLE_PRIMITIVES = (
     "gpu.alloc",
     "gpu.local_ptr",
 )
-PPU_REQUIRED_FLAGTREE_PRS = "flagos-ai/FlagTree#1502, #1782, #1783"
 
 
 @functools.lru_cache(maxsize=8)
