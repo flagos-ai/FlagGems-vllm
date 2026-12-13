@@ -152,6 +152,9 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
-@pytest.mark.skipif(not SUPPORTED, reason="FP8 MLA requires NVIDIA Hopper and TLE")
+@pytest.mark.skipif(
+    not (SUPPORTED and HAS_CUDA_FP8_FLASHMLA),
+    reason="FP8 MLA benchmark requires NVIDIA Hopper, TLE, and flash_mla_fp8",
+)
 def test_flash_mla_with_kvcache_w8a8():
     FlashMLAWithKVCacheW8A8Benchmark().run()

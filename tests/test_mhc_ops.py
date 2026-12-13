@@ -23,6 +23,7 @@ from itertools import product
 
 import pytest
 import torch
+import triton
 
 import flaggems_vllm
 
@@ -666,6 +667,87 @@ def test_hc_head_fused_kernel_vs_ref(n, hidden_size, hc_mult):
     out_triton = hc_head_fused_kernel(**data)
     out_ref = hc_head_fused_kernel_ref(**data_ref)
     torch.testing.assert_close(out_triton, out_ref, rtol=2e-2, atol=2e-2)
+
+
+# The autotuner runs one candidate per (T bucket, H, HC), so the other candidates
+# are never checked by the tests above. A candidate that is wrong would only show
+# once a shape lands on it. Each one is launched here by name, bypassing the tuner,
+# and compared with the reference.
+def _hc_head_fused_module():
+    import importlib
+    import sys
+
+    importlib.import_module("flaggems_vllm.ops.mhc.hc_head_fused_kernel")
+    return sys.modules["flaggems_vllm.ops.mhc.hc_head_fused_kernel"]
+
+
+def _hc_head_fused_tuner(module):
+    tuner = module._hc_head_fused_kernel
+    while not hasattr(tuner, "configs"):
+        tuner = tuner.fn
+    return tuner
+
+
+def _hc_head_fused_jit(tuner):
+    jit_fn = tuner
+    while not isinstance(jit_fn, triton.runtime.JITFunction):
+        jit_fn = jit_fn.fn
+    return jit_fn
+
+
+def _hc_config_id(config):
+    kw = config.kwargs
+    return (
+        f"bh{kw['BLOCK_H']}_w{config.num_warps}_s{config.num_stages}"
+        f"_u{kw['LOOP_UNROLL']}{'r' if kw['REORDER'] else ''}"
+    )
+
+
+# The candidates belong to the generic Triton kernel. Other vendors dispatch to
+# their own kernel, so launching this one by path would not test what they run.
+_HC_CANDIDATES = (
+    _hc_head_fused_tuner(_hc_head_fused_module()).configs
+    if flaggems_vllm.vendor_name == "nvidia"
+    else []
+)
+
+
+@pytest.mark.hc_head_fused_kernel
+@pytest.mark.parametrize("config", _HC_CANDIDATES, ids=_hc_config_id)
+@pytest.mark.parametrize(
+    "n, hidden_size, hc_mult",
+    # Several blocks, a ragged last block, and fewer elements than one block, for both HC.
+    [(3, 1280, 4), (5, 2560, 2), (2, 3584, 4), (1, 640, 4), (7, 6144 + 200, 2)],
+    ids=lambda v: str(v),
+)
+def test_hc_head_fused_every_autotune_candidate(config, n, hidden_size, hc_mult):
+    jit_fn = _hc_head_fused_jit(_hc_head_fused_tuner(_hc_head_fused_module()))
+    data = generate_hc_head_fused_data(n, hidden_size, hc_mult, dtype=torch.bfloat16)
+    data_ref = generate_hc_head_fused_data(
+        n, hidden_size, hc_mult, dtype=torch.bfloat16
+    )
+    hs, fn, out = data["hs_flat"], data["fn"], data["out"]
+    # torch.empty may hand back the previous case's correct result (same seed, same
+    # size), which would hide a launch that writes nothing.
+    out.fill_(float("nan"))
+    jit_fn[(n,)](
+        hs,
+        fn,
+        data["hc_scale"],
+        data["hc_base"],
+        out,
+        n,
+        hidden_size,
+        data["rms_eps"],
+        data["hc_eps"],
+        hs.stride(0),
+        fn.stride(0),
+        out.stride(0),
+        HC=hc_mult,
+        **config.all_kwargs(),
+    )
+    ref = hc_head_fused_kernel_ref(**data_ref)
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
 def _hc_head_fused_kernel_ref(

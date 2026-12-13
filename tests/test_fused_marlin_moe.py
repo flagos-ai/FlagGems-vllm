@@ -46,7 +46,7 @@ from flaggems_vllm.ops.fused_marlin_moe import (
 from flaggems_vllm.runtime import torch_device_fn
 
 from . import conftest as cfg
-from .accuracy_utils import gems_assert_close, gems_assert_equal
+from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
 
 
 def _is_hopper():
@@ -252,7 +252,7 @@ def _quantize_moe_weight(w_fp, group_size):
     ), f"in_dim={in_dim} not divisible by group_size={group_size}"
 
     w_q = torch.empty(E, out_dim, in_dim // 2, device=w_fp.device, dtype=torch.uint8)
-    w_ref = torch.empty_like(w_fp)
+    w_ref = w_fp if flaggems_vllm.vendor_name == "nvidia" else torch.empty_like(w_fp)
     scales = torch.empty(
         E,
         out_dim,
@@ -290,7 +290,7 @@ def _quantize_moe_weight_int8(w_fp, group_size):
         in_dim % group_size == 0
     ), f"in_dim={in_dim} not divisible by group_size={group_size}"
     w_q = torch.empty(E, out_dim, in_dim, device=w_fp.device, dtype=torch.uint8)
-    w_ref = torch.empty_like(w_fp)
+    w_ref = w_fp if flaggems_vllm.vendor_name == "nvidia" else torch.empty_like(w_fp)
     scales = torch.empty(
         E,
         out_dim,
@@ -474,7 +474,7 @@ def _quantize_moe_weight_mxfp4(w_fp, group_size):
     """Per-expert MXFP4 in FlagGems layout (packed two nibbles/byte + E8M0 scale)."""
     E, out_dim, in_dim = w_fp.shape
     w_q = torch.empty(E, out_dim, in_dim // 2, device=w_fp.device, dtype=torch.uint8)
-    w_ref = torch.empty_like(w_fp)
+    w_ref = w_fp if flaggems_vllm.vendor_name == "nvidia" else torch.empty_like(w_fp)
     scales = torch.empty(
         E,
         out_dim,
@@ -538,7 +538,7 @@ def _quantize_moe_weight_fp8(w_fp, group_size):
     fp8_info = torch.finfo(fp8_dtype)
     num_groups = in_dim // group_size
     w_q = torch.empty(num_experts, out_dim, in_dim, device=w_fp.device, dtype=fp8_dtype)
-    w_ref = torch.empty_like(w_fp)
+    w_ref = w_fp if flaggems_vllm.vendor_name == "nvidia" else torch.empty_like(w_fp)
     scales = torch.empty(
         num_experts,
         out_dim,
@@ -649,17 +649,31 @@ def _reference_swiglu_moe(
     return out
 
 
+def _expert_routes(ids, num_experts):
+    if flaggems_vllm.vendor_name == "nvidia":
+        # One host read of the histogram serves all experts. torch.where per
+        # expert otherwise synchronizes hundreds of times per test case.
+        flat = ids.reshape(-1).long()
+        counts = torch.bincount(flat, minlength=num_experts).tolist()
+        order = flat.argsort(stable=True)
+        for expert, routes in enumerate(order.split(counts)):
+            if routes.numel():
+                yield expert, routes // ids.shape[1], routes % ids.shape[1]
+    else:
+        for expert in range(num_experts):
+            tokens, slots = torch.where(ids == expert)
+            if tokens.numel():
+                yield expert, tokens, slots
+
+
 def _reference_w8a16_grouped(
     hs, w1_ref, w2_ref, tw, ti, apply_router_weight_on_input=False
 ):
     """FP32 MoE reference with one weight conversion per active expert."""
     ref = torch.zeros_like(hs, dtype=torch.float32)
-    for expert in range(w1_ref.shape[0]):
-        tokens, slots = torch.where(ti == expert)
+    for expert, tokens, slots in _expert_routes(ti, w1_ref.shape[0]):
         if flaggems_vllm.vendor_name == "mthreads":
             tokens = tokens.contiguous()
-        if tokens.numel() == 0:
-            continue
         route_input = hs[tokens].float()
         route_weight = tw[tokens, slots, None].float()
         route_input = (
@@ -674,21 +688,9 @@ def _reference_w8a16_grouped(
     return ref
 
 
-def _check_w4a16_int4(config, dtype, apply_router_weight_on_input):
+def _check_w4a16_int4(inputs, apply_router_weight_on_input):
     """Compare fused_marlin_moe (packed INT4) against PyTorch reference (dequant)."""
-    num_tokens, num_experts, hidden_size, intermediate_size, topk = config
-    device = flaggems_vllm.device
-
-    hs, w1_q, w2_q, w1_ref, w2_ref, tw, ti, w1s, w2s = _make_inputs_w4a16_int4(
-        num_tokens,
-        num_experts,
-        hidden_size,
-        intermediate_size,
-        topk,
-        dtype,
-        device,
-    )
-
+    hs, w1_q, w2_q, w1_ref, w2_ref, tw, ti, w1s, w2s = inputs
     result = flaggems_vllm.fused_marlin_moe(
         hidden_states=hs,
         w1=w1_q,
@@ -702,7 +704,12 @@ def _check_w4a16_int4(config, dtype, apply_router_weight_on_input):
         quant_type_id=QUANT_TYPE_UINT4B8,
         apply_router_weight_on_input=apply_router_weight_on_input,
     )
-    ref = _reference_swiglu_moe(
+    reference = (
+        _reference_w8a16_grouped
+        if flaggems_vllm.vendor_name == "nvidia"
+        else _reference_swiglu_moe
+    )
+    ref = reference(
         hs,
         w1_ref,
         w2_ref,
@@ -1428,20 +1435,9 @@ def _check_w8a16_int8(config, dtype):
     assert max_diff < 0.04, f"max_diff={max_diff:.4f}"
 
 
-def _check_w4a16_mxfp4(config, dtype):
+def _check_w4a16_mxfp4(inputs):
     """Compare fused_marlin_moe (MXFP4) against PyTorch reference (dequant)."""
-    num_tokens, num_experts, hidden_size, intermediate_size, topk = config
-    device = flaggems_vllm.device
-
-    hs, w1_q, w2_q, w1_ref, w2_ref, tw, ti, w1s, w2s = _make_inputs_w4a16_mxfp4(
-        num_tokens,
-        num_experts,
-        hidden_size,
-        intermediate_size,
-        topk,
-        dtype,
-        device,
-    )
+    hs, w1_q, w2_q, w1_ref, w2_ref, tw, ti, w1s, w2s = inputs
     result = flaggems_vllm.fused_marlin_moe(
         hidden_states=hs,
         w1=w1_q,
@@ -1455,7 +1451,12 @@ def _check_w4a16_mxfp4(config, dtype):
         quant_type_id=QUANT_TYPE_FP4_E2M1,
         group_size=MXFP4_GROUP_SIZE,
     )
-    ref = _reference_swiglu_moe(hs, w1_ref, w2_ref, tw, ti)
+    reference = (
+        _reference_w8a16_grouped
+        if flaggems_vllm.vendor_name == "nvidia"
+        else _reference_swiglu_moe
+    )
+    ref = reference(hs, w1_ref, w2_ref, tw, ti)
     torch.cuda.synchronize()
 
     max_diff = compute_max_diff(result.float(), ref)
@@ -1571,7 +1572,7 @@ def _check_w8a16_fp8(
 )
 def test_fused_marlin_moe_uses_thead_specialization():
     assert flaggems_vllm.fused_marlin_moe.__module__ == (
-        "flaggems_vllm.runtime.backend._thead.fused.fused_marlin_moe"
+        "flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe"
     )
 
 
@@ -1658,7 +1659,7 @@ def test_fused_marlin_moe_w8a16_inference_updates(
         else:
             kwargs[updated_tensor].zero_()
         actual = flaggems_vllm.fused_marlin_moe(**kwargs)
-        gems_assert_equal(actual, torch.zeros_like(hs))
+        gems_assert_equal(actual, to_reference(torch.zeros_like(hs)))
 
 
 @pytest.mark.fused_marlin_moe_w8a16
@@ -1845,7 +1846,7 @@ def test_fused_marlin_moe_mxfp4_scale_updates_ppu(
         flaggems_vllm.fused_marlin_moe(**kwargs)
         if capture:
             backend = importlib.import_module(
-                "flaggems_vllm.runtime.backend._thead.fused.fused_marlin_moe"
+                "flaggems_vllm.runtime.backend._thead.ops.fused_marlin_moe"
             )
             version = scale._version
             cached = backend._SCALE_CACHE.get(scale)
@@ -2011,6 +2012,12 @@ def _cases(
 _W4A16_CASES = _cases("int4", FULL_CONFIGS, with_router_weight_on_input=True) + _cases(
     "mxfp4", FULL_CONFIGS, marks=_MTHREADS_NO_MXFP4
 )
+if flaggems_vllm.vendor_name == "nvidia":
+    # Keep both router-weight modes next to the cases using the same bank.
+    _W4A16_CASES.sort(
+        key=lambda case: (case.values[0], str(case.values[2]), case.values[1][1:4])
+    )
+
 _W4A16_CASES += _cases(
     "int4",
     [(32, 8, 128, 256, 2), (2, 8, 128, 256, 2)],
@@ -2056,17 +2063,135 @@ _W8A16_CASES += [
 ]
 
 
+def _nvidia_w4_projection(experts, out_dim, in_dim, precision, dtype, device):
+    """Sample the stored W4 representation and independently decode its BF16/FP16 oracle."""
+    packed = torch.randint(
+        256, (experts, out_dim, in_dim // 2), device=device, dtype=torch.uint8
+    )
+    mxfp4 = precision == "mxfp4"
+    group_size = MXFP4_GROUP_SIZE if mxfp4 else GROUP_SIZE
+    exponents = torch.randint(
+        121,
+        124,
+        (experts, out_dim, in_dim // group_size),
+        device=device,
+        dtype=torch.uint8,
+    )
+    scale_values = torch.exp2(exponents.float() - 127).to(dtype)
+    scales = exponents.view(_MXFP4_SCALE_DTYPE) if mxfp4 else scale_values
+    levels = (_E2M1_POS + [-v for v in _E2M1_POS]) if mxfp4 else range(-8, 8)
+    levels = torch.tensor(list(levels), device=device, dtype=dtype)
+    byte = torch.arange(256, device=device)
+    pairs = torch.stack((levels[byte & 15], levels[byte >> 4]), dim=1)
+    ref = torch.empty((experts, out_dim, in_dim), device=device, dtype=dtype)
+    # An int64 lookup index for an entire production-sized bank exceeds H800 memory.
+    for e in range(experts):
+        decoded = pairs[packed[e].long()].view(out_dim, -1, group_size)
+        ref[e].copy_((decoded * scale_values[e, :, :, None]).view(out_dim, in_dim))
+    return packed, ref, scales
+
+
+@pytest.fixture(scope="module")
+def w4_test_weights():
+    """Reuse immutable weight banks across token counts for the H800 shape sweep."""
+    return {}
+
+
+@pytest.fixture(scope="module")
+def w4_mxfp4_test_config():
+    """Pin NVIDIA MXFP4 accuracy tests to one existing candidate without tuning-DB writes."""
+    if flaggems_vllm.vendor_name != "nvidia":
+        yield
+        return
+    from flaggems_vllm import runtime
+
+    moe_mod = importlib.import_module("flaggems_vllm.ops.fused_marlin_moe")
+    saved = []
+    for kernel in (
+        moe_mod._w4a16_mxfp4_moe_gemm_kernel,
+        moe_mod._w4a16_mxfp4_moe_gemm_silu_kernel,
+    ):
+        tuner = kernel
+        while not hasattr(tuner, "configs"):
+            tuner = tuner.fn
+        if hasattr(tuner, "apply_flagtune"):
+            tuner.apply_flagtune()
+        if getattr(tuner, "_flagtune_mode", runtime.TuningMode.DEFAULT) is not (
+            runtime.TuningMode.DEFAULT
+        ):
+            continue
+        preferred = next(
+            (
+                cand
+                for cand in tuner.configs
+                if cand.kwargs.get("BLOCK_SIZE_N") == 64 and cand.num_warps == 4
+            ),
+            tuner.configs[0],
+        )
+        saved.append((kernel, tuner, tuner.configs))
+        # Length-1 configs skip SQLite cache reads/writes inside LibTuner.run.
+        tuner.configs = [preferred]
+        for cache in kernel.kernel_cache:
+            cache.clear()
+    try:
+        yield
+    finally:
+        for kernel, tuner, orig_configs in saved:
+            tuner.configs = orig_configs
+            for cache in kernel.kernel_cache:
+                cache.clear()
+
+
 @pytest.mark.fused_marlin_moe_w4a16
 @pytest.mark.skipif(not _runs_quantized_moe(), reason=_GATE_REASON)
 @pytest.mark.parametrize(
     "precision, config, dtype, apply_router_weight_on_input", _W4A16_CASES
 )
-def test_fused_marlin_moe_w4a16(precision, config, dtype, apply_router_weight_on_input):
-    """fused_marlin_moe W4A16: GPTQ INT4 and MXFP4 weights."""
-    if precision == "int4":
-        _check_w4a16_int4(config, dtype, apply_router_weight_on_input)
+def test_fused_marlin_moe_w4a16(
+    precision,
+    config,
+    dtype,
+    apply_router_weight_on_input,
+    w4_test_weights,
+    w4_mxfp4_test_config,
+):
+    make_inputs = (
+        _make_inputs_w4a16_int4 if precision == "int4" else _make_inputs_w4a16_mxfp4
+    )
+    device = flaggems_vllm.device
+    if flaggems_vllm.vendor_name == "nvidia" and config[2] >= 4096:
+        tokens, experts, hidden, intermediate, topk = config
+        key = (
+            precision,
+            experts,
+            hidden,
+            intermediate,
+            dtype,
+            torch.cuda.current_device(),
+        )
+        if key not in w4_test_weights:
+            w4_test_weights.clear()
+            torch.manual_seed(0)
+            w1, r1, s1 = _nvidia_w4_projection(
+                experts, intermediate * 2, hidden, precision, dtype, device
+            )
+            w2, r2, s2 = _nvidia_w4_projection(
+                experts, hidden, intermediate, precision, dtype, device
+            )
+            w4_test_weights[key] = w1, w2, r1, r2, s1, s2
+        w1, w2, r1, r2, s1, s2 = w4_test_weights[key]
+        torch.manual_seed(tokens)
+        hs = torch.randn(tokens, hidden, device=device, dtype=dtype).div_(10)
+        logits = torch.randn(tokens, experts, device=device, dtype=torch.float32)
+        tw, ti = torch.softmax(logits, dim=-1).topk(topk)
+        tw = (tw / tw.sum(-1, keepdim=True)).to(dtype)
+        inputs = hs, w1, w2, r1, r2, tw, ti, s1, s2
     else:
-        _check_w4a16_mxfp4(config, dtype)
+        inputs = make_inputs(*config, dtype, device)
+    if precision == "int4":
+        _check_w4a16_int4(inputs, apply_router_weight_on_input)
+    else:
+        _check_w4a16_mxfp4(inputs)
 
 
 @pytest.mark.fused_marlin_moe_w8a16

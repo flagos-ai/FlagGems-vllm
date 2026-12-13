@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import inspect
+import json
+import os
+import tempfile
 
 import pytest
 import torch
@@ -41,32 +45,361 @@ _INT8_UNSUPPORTED = {
     "mthreads",  # MUSA Triton has no tl.extra.cuda namespace
 }
 
-try:
-    from vllm.model_executor.layers.fused_moe.fused_moe import (
-        fused_experts_impl as vllm_fused_experts_impl,
+VENDOR = flaggems_vllm.vendor_name
+
+# The production INT8 W8A8 layer is shared by these vendors. Ascend and
+# MetaX are intentionally left out: vLLM 0.29 has no INT8 W8A8 FusedMoE
+# backend for MetaX, and Ascend uses a different vLLM API.
+_PRODUCTION_BASELINE_VENDORS = {"nvidia", "hygon", "thead"}
+
+_CACHE = {
+    "key": None,
+    "layer": None,
+    "experts": None,
+    "ctx": None,
+    "workspace_ready": False,
+}
+_HYGON_PRODUCTION_AVAILABLE = None
+
+
+def _make_int8_quant_config():
+    """Build the compressed-tensors W8A8 INT8 config for FusedMoE."""
+    from compressed_tensors.quantization import (
+        QuantizationArgs,
+        QuantizationStrategy,
+        QuantizationType,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
+        CompressedTensorsConfig,
     )
 
-    HAS_VLLM_FUSED_MOE = True
-except ImportError:
-    HAS_VLLM_FUSED_MOE = False
+    weight_quant = QuantizationArgs(
+        num_bits=8,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.CHANNEL,
+        symmetric=True,
+        dynamic=False,
+    )
+    input_quant = QuantizationArgs(
+        num_bits=8,
+        type=QuantizationType.INT,
+        strategy=QuantizationStrategy.TOKEN,
+        symmetric=True,
+        dynamic=True,
+    )
+    scheme = {
+        "weights": weight_quant,
+        "input_activations": input_quant,
+        "format": "pack-quantized",
+    }
+    return CompressedTensorsConfig(
+        target_scheme_map={"Linear": scheme, "RoutedExperts": scheme},
+        ignore=[],
+        quant_format="pack-quantized",
+    )
 
 
-def _supports_keyword(op, keyword):
+def _layer_classes():
     try:
-        parameters = inspect.signature(op).parameters
-    except (TypeError, ValueError):
-        return False
-    return keyword in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
+        from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    except ImportError:
+        FusedMoEFactory = None
+    if FusedMoEFactory is None:
+        from vllm.model_executor.layers.fused_moe.layer import FusedMoE
+    else:
+        FusedMoE = None
+    return FusedMoE, FusedMoEFactory
+
+
+def _init_workspace():
+    try:
+        from vllm.v1.worker.workspace import init_workspace_manager
+    except ImportError:
+        return
+    if not _CACHE["workspace_ready"]:
+        init_workspace_manager(torch.device("cuda"))
+        _CACHE["workspace_ready"] = True
+
+
+def _hygon_production_available():
+    """Return whether the vLLM-HCU production plugin can be imported."""
+    global _HYGON_PRODUCTION_AVAILABLE
+    if _HYGON_PRODUCTION_AVAILABLE is None:
+        os.environ.setdefault("VLLM_ROCM_USE_AITER", "1")
+        os.environ.setdefault("VLLM_ROCM_USE_AITER_MOE", "1")
+        try:
+            import vllm_hcu  # noqa: F401
+
+            _HYGON_PRODUCTION_AVAILABLE = True
+        except Exception:
+            _HYGON_PRODUCTION_AVAILABLE = False
+    return _HYGON_PRODUCTION_AVAILABLE
+
+
+def _hygon_make_vllm_config():
+    """Build a synthetic config for the HCU production FusedMoE layer."""
+    if "hygon_vllm_config" in _CACHE:
+        return _CACHE["hygon_vllm_config"]
+
+    from vllm.config import ModelConfig, VllmConfig
+
+    model_dir = tempfile.mkdtemp(prefix="flaggems-vllm-int8-hygon-")
+    with open(os.path.join(model_dir, "config.json"), "w") as config_file:
+        json.dump(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_attention_heads": 4,
+                "num_hidden_layers": 1,
+                "num_key_value_heads": 4,
+                "vocab_size": 128,
+                "max_position_embeddings": 128,
+                "rms_norm_eps": 1e-6,
+                "torch_dtype": "bfloat16",
+            },
+            config_file,
+        )
+    model_config = ModelConfig(
+        model=model_dir,
+        tokenizer=model_dir,
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        max_model_len=128,
+        trust_remote_code=True,
+    )
+    _CACHE["hygon_model_dir"] = model_dir
+    _CACHE["hygon_vllm_config"] = VllmConfig(model_config=model_config)
+    return _CACHE["hygon_vllm_config"]
+
+
+def _release_hygon_layer():
+    """Drop the previous synthetic layer from vLLM's layer registry."""
+    layer = _CACHE.get("layer")
+    ctx = _CACHE.get("ctx")
+    if layer is not None and ctx is not None:
+        compilation = getattr(ctx, "compilation_config", None)
+        name = getattr(layer, "layer_name", "")
+        if compilation is not None and name:
+            compilation.static_forward_context.pop(name, None)
+            try:
+                compilation.static_all_moe_layers.remove(name)
+            except ValueError:
+                pass
+    _CACHE["layer"] = None
+    _CACHE["experts"] = None
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def _build_int8_layer(
+    num_experts,
+    hidden_size,
+    intermediate_size,
+    topk,
+    dtype,
+    vendor,
+):
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    _init_workspace()
+    if vendor == "hygon":
+        ctx = _hygon_make_vllm_config()
+        if hasattr(ctx, "kernel_config"):
+            try:
+                ctx.kernel_config.moe_backend = "aiter"
+            except Exception:
+                pass
+        prefix = f"hygon_int8_moe_{_CACHE.get('hygon_layer_id', 0)}"
+        _CACHE["hygon_layer_id"] = _CACHE.get("hygon_layer_id", 0) + 1
+    else:
+        ctx = VllmConfig()
+        prefix = None
+
+    quant_config = _make_int8_quant_config()
+    FusedMoE, FusedMoEFactory = _layer_classes()
+    kwargs = {
+        "params_dtype": dtype,
+        "quant_config": quant_config,
+        "tp_size": 1,
+        "dp_size": 1,
+        "pcp_size": 1,
+    }
+    if prefix is not None:
+        kwargs["prefix"] = prefix
+    with torch.device("cuda"):
+        with set_current_vllm_config(ctx):
+            if FusedMoEFactory is not None:
+                layer = FusedMoEFactory(
+                    num_experts,
+                    topk,
+                    hidden_size,
+                    intermediate_size,
+                    **kwargs,
+                )
+            else:
+                layer = FusedMoE(
+                    num_experts,
+                    topk,
+                    hidden_size,
+                    intermediate_size,
+                    **kwargs,
+                )
+    _CACHE.update(
+        layer=layer,
+        experts=getattr(layer, "routed_experts", layer),
+        ctx=ctx,
     )
 
 
-# vLLM versions differ: newer ones require ``inplace`` (no default), older ones
-# do not accept the keyword at all.
-VLLM_FUSED_MOE_SUPPORTS_INPLACE = HAS_VLLM_FUSED_MOE and _supports_keyword(
-    vllm_fused_experts_impl, "inplace"
-)
+def _release_int8_layer(vendor):
+    if vendor == "hygon":
+        _release_hygon_layer()
+        return
+    _CACHE["layer"] = None
+    _CACHE["experts"] = None
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def _int8_layer_op(
+    hidden_states,
+    w1,
+    w2,
+    topk_weights,
+    topk_ids,
+    w1_scale,
+    w2_scale,
+    vendor,
+):
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+
+    num_experts = w1.shape[0]
+    hidden_size = w2.shape[1]
+    intermediate_size = w2.shape[2]
+    topk = topk_ids.shape[1]
+    key = (
+        vendor,
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        topk,
+        hidden_states.dtype,
+        w1.data_ptr(),
+        w2.data_ptr(),
+    )
+    if key != _CACHE["key"]:
+        _release_int8_layer(vendor)
+        _build_int8_layer(
+            num_experts,
+            hidden_size,
+            intermediate_size,
+            topk,
+            hidden_states.dtype,
+            vendor,
+        )
+        experts = _CACHE["experts"]
+        ctx = _CACHE["ctx"]
+        with torch.device(hidden_states.device):
+            with set_current_vllm_config(ctx):
+                experts.w13_weight.data.copy_(w1)
+                experts.w2_weight.data.copy_(w2)
+                experts.w13_weight_scale.data.copy_(w1_scale.unsqueeze(-1))
+                experts.w2_weight_scale.data.copy_(w2_scale.unsqueeze(-1))
+                experts.quant_method.process_weights_after_loading(experts)
+                if hasattr(experts, "ensure_moe_quant_config_init"):
+                    experts.ensure_moe_quant_config_init()
+        _CACHE["key"] = key
+
+    experts = _CACHE["experts"]
+    ctx = _CACHE["ctx"]
+    qm = experts.quant_method
+    params = inspect.signature(qm.apply).parameters
+    kwargs = {
+        "layer": experts,
+        "x": hidden_states,
+        "topk_weights": topk_weights,
+        "topk_ids": topk_ids,
+    }
+    if "shared_experts" in params:
+        kwargs["shared_experts"] = None
+    if "shared_experts_input" in params:
+        kwargs["shared_experts_input"] = None
+    with torch.device(hidden_states.device):
+        with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(
+            None, ctx
+        ):
+            return qm.apply(**kwargs)
+
+
+def nvidia_int8_moe_op(
+    hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
+):
+    """Run the production NVIDIA INT8 W8A8 FusedMoE layer."""
+    return _int8_layer_op(
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        "nvidia",
+    )
+
+
+def hygon_int8_moe_op(
+    hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
+):
+    """Run the production Hygon INT8 W8A8 FusedMoE layer."""
+    return _int8_layer_op(
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        "hygon",
+    )
+
+
+def thead_int8_moe_op(
+    hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
+):
+    """Run the production T-Head INT8 W8A8 FusedMoE layer."""
+    return _int8_layer_op(
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        "thead",
+    )
+
+
+PRODUCTION_MOE_VENDORS = {
+    "nvidia": nvidia_int8_moe_op,
+    "hygon": hygon_int8_moe_op,
+    "thead": thead_int8_moe_op,
+}
+
+
+def production_moe_op(vendor_name):
+    """Return the platform production INT8 MoE callable, or None."""
+    if vendor_name == "hygon" and not _hygon_production_available():
+        return None
+    return PRODUCTION_MOE_VENDORS.get(vendor_name)
+
+
+def _get_baseline_op():
+    if VENDOR in _PRODUCTION_BASELINE_VENDORS:
+        return production_moe_op(VENDOR)
+    return None
 
 
 def to_int8(tensor: torch.Tensor):
@@ -84,10 +417,20 @@ class FusedMoEINT8Benchmark(base.Benchmark):
     def __init__(self, op_name, torch_op, dtypes):
         super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
 
+    def init_user_config(self):
+        super().init_user_config()
+        if self.torch_op is None:
+            self.to_bench_metrics = [
+                metric
+                for metric in self.to_bench_metrics
+                if metric not in ("latency_base", "speedup")
+            ]
+
     def set_shapes(self, shape_file_path=None):
-        # (num_tokens, num_experts, hidden_size, intermediate_size, topk)
+        # Keep the shape set identical to benchmark/test_fused_moe.py and
+        # benchmark/test_fused_moe_fp8_blockwise.py.
         self.shapes = [
-            # Mixtral-like shapes
+            # Mixtral-like
             (1, 8, 4096, 14336, 2),
             (4, 8, 4096, 14336, 2),
             (16, 8, 4096, 14336, 2),
@@ -95,17 +438,27 @@ class FusedMoEINT8Benchmark(base.Benchmark):
             (128, 8, 4096, 14336, 2),
             (256, 8, 4096, 14336, 2),
             (512, 8, 4096, 14336, 2),
-            # MiniMax per-channel W8A8 shapes (TP=8 shard).
-            (64, 128, 6144, 384, 4),
-            (1024, 128, 6144, 384, 4),
-            (8192, 128, 6144, 384, 4),
-            # DeepSeek-V3-like shapes (TP=8 shard)
+            # DeepSeek-V3-like (TP=8 shard)
             (1, 256, 7168, 2048, 8),
             (4, 256, 7168, 2048, 8),
             (16, 256, 7168, 2048, 8),
             (64, 256, 7168, 2048, 8),
             (128, 256, 7168, 2048, 8),
             (256, 256, 7168, 2048, 8),
+            # Qwen3.6-35B-A3B, real prefill chunks from p1024/p4096/p32768.
+            (1036, 256, 2048, 128, 8),
+            (4435, 256, 2048, 128, 8),
+            (4108, 256, 2048, 128, 8),
+            (13422, 256, 2048, 128, 8),
+            (16384, 256, 2048, 128, 8),
+            (1036, 256, 2048, 512, 8),
+            (4435, 256, 2048, 512, 8),
+            (4108, 256, 2048, 512, 8),
+            (13422, 256, 2048, 512, 8),
+            (16384, 256, 2048, 512, 8),
+            # 285B profiling shapes from #1265: prefill M=8192, decode M=1.
+            (8192, 256, 4096, 4096, 8),
+            (1, 256, 4096, 4096, 8),
         ]
 
     def get_input_iter(self, cur_dtype):
@@ -189,26 +542,6 @@ class FusedMoEINT8Benchmark(base.Benchmark):
         )
 
 
-def _vllm_fused_moe_int8_wrapper(
-    hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
-):
-    """Wrapper to call vllm fused_experts_impl with INT8."""
-    kwargs = {"inplace": False} if VLLM_FUSED_MOE_SUPPORTS_INPLACE else {}
-    return vllm_fused_experts_impl(
-        hidden_states.clone(),
-        w1,
-        w2,
-        topk_weights,
-        topk_ids,
-        activation="silu",
-        use_int8_w8a8=True,
-        per_channel_quant=True,
-        w1_scale=w1_scale,
-        w2_scale=w2_scale,
-        **kwargs,
-    )
-
-
 def _gems_fused_moe_int8_wrapper(
     hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
 ):
@@ -228,18 +561,17 @@ def _gems_fused_moe_int8_wrapper(
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
-    not (HAS_VLLM_FUSED_MOE and _SUPPORTS_INT8)
-    or flaggems_vllm.vendor_name in _INT8_UNSUPPORTED,
-    reason="vLLM not installed, or no native INT8 support / known unsupported "
-    "on this vendor (per vendor documentation)",
+    not _SUPPORTS_INT8 or flaggems_vllm.vendor_name in _INT8_UNSUPPORTED,
+    reason="no native INT8 support / known unsupported on this vendor "
+    "(per vendor documentation)",
 )
 def test_fused_experts_impl_int8():
     """
-    Benchmark FlagGems vs vLLM fused_experts_impl with INT8 W8A8 quantization.
+    Benchmark FlagGems vs the production vLLM INT8 W8A8 FusedMoE layer.
     """
     bench = FusedMoEINT8Benchmark(
         op_name="fused_experts_impl",
-        torch_op=_vllm_fused_moe_int8_wrapper,
+        torch_op=_get_baseline_op(),
         dtypes=[torch.bfloat16],
     )
     bench.set_gems(_gems_fused_moe_int8_wrapper)

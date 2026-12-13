@@ -92,10 +92,6 @@ def _native_slot(*args):
     raise RuntimeError("the benchmark must resolve native before dispatch")
 
 
-def _positive(value):
-    return type(value) in (float, int) and math.isfinite(value) and value > 0
-
-
 class PrefillBenchmark(Benchmark):
     DEFAULT_SHAPES = workload.CASES
     DEFAULT_SHAPE_DESC = ", ".join(workload.FIELDS)
@@ -156,100 +152,12 @@ class PrefillBenchmark(Benchmark):
             minimum_samples=25,
         )
 
-    def _select_offline(self, config, dtype):
-        if "speedup" not in self.to_bench_metrics:
-            return "offline comparison disabled by --metrics"
-        if not self.offline_entry:
-            return "no offline baseline for this operator"
-        case = config["case"]
-        row = self.offline_entry.get("shapes", {}).get(case, {}).get(str(dtype))
-        if not isinstance(row, dict) or row.get("config") != config:
-            return "no offline record for this exact configuration and dtype"
-        if (
-            row.get("native_status") != "PASS"
-            or row.get("native_accuracy", "PASS") != "PASS"
-            or row.get("status") in ("unsupported", "FAIL")
-        ):
-            return (
-                row.get("reason") or "offline row lacks successful native qualification"
-            )
-        protocol = row.get("timing_protocol")
-        if isinstance(protocol, dict):
-            # The command-line budgets may differ across runs. The timer,
-            # sample floors, reduction and reset must describe the same work.
-            compatible = all(
-                protocol.get(k) == v
-                for k, v in self.protocol.items()
-                if k not in ("warmup_budget_ms", "sample_budget_ms")
-            )
-        else:
-            compatible = (
-                protocol
-                == "no-graph-device-event-reset-outside-5warmup-25sample-median"
-            )
-        if not compatible:
-            return "offline timing protocol is missing or incompatible"
-        latency = row.get("latency_ms")
-        if not _positive(latency):
-            return "offline latency missing or invalid"
-
-        data = self.offline
-        gpu = data.get("_environment", {}).get("hardware", {}).get("gpu", {})
-        qualified = data.get("_qualification", {}).get("chip")
-        source = gpu.get("name") or qualified
-        if not source or (gpu.get("vendor") and "nvidia" not in gpu["vendor"].lower()):
-            return "offline NVIDIA source chip is unidentified"
-        sf = data.get("_scaling_factors") or {}
-        reference = sf.get("reference_chip")
-        unit = row.get("bottle_neck_unit")
-        if qualified and not consts._chip_matches(qualified + " ", source + " "):
-            return "offline device and qualification identify different chips"
-        self.row.update(
-            base_latency_ms=latency, base_reference_chip=source, base_bottleneck=unit
-        )
-        # The shared lookup may fall back to a raw ratio or to a vendor's sole
-        # chip. Only expose scored rows with a compatible source and resource.
-        if not reference or not consts._chip_matches(reference + " ", source + " "):
-            return "scaling reference does not match the measured source chip"
-        if unit != "mem" and not (unit == "cuda" and self.binding["rope"]):
-            return "no compatible memory or FP32 vector bottleneck"
-        try:
-            device = torch_device_fn.get_device_name()
-        except (AttributeError, TypeError, RuntimeError):
-            device = consts._SELF_CHIP
-        targets = [
-            c
-            for c in sf.get("chips", [])
-            if c.get("vendor") == gems.vendor_name
-            and c.get("chip")
-            and consts._chip_matches(c["chip"] + " ", device + " ")
-        ]
-        if len(targets) != 1:
-            return "no unique scaling entry for measured target chip"
-        target = targets[0]["chip"]
-        if (
-            unit == "mem"
-            and f"{gems.vendor_name} {target}" in consts._ACHIEVABLE_BW_RATIO
-            and reference != "H800"
-        ):
-            return "shared bandwidth calibration references H800"
-        resource = (gems.vendor_name, unit, self.scaling_dtype)
-        factor = consts.lookup_scaling_factor(data, *resource)
-        selected = {"_scaling_factors": {"chips": targets}}
-        if not _positive(factor) or factor != consts.lookup_scaling_factor(
-            selected, *resource
-        ):
-            return "shared lookup lacks a positive factor for the measured target"
-        self.row.update(base_scaling_factor=factor, base_target_chip=target)
-        q_shape = str(config["inputs"]["q"]["shape"])
-        self.variants[self.base_variant] = {"shapes": {q_shape: {str(dtype): row}}}
-        return None
-
     def get_input_iter(self, dtype):
         for shape in self.shapes:
             self.binding = dict(zip(workload.FIELDS, shape))
             config = workload.config(self.binding, dtype)
-            self.base_variant = (config["case"], str(dtype))
+            report.Config.base_data = None
+            self.row_key = (config["case"], str(dtype))
             self.scaling_dtype = torch.float32 if self.binding["rope"] else dtype
             args, kwargs = workload.build_inputs(self.binding, dtype, self.device)
             self.expected = _expected(self.binding, dtype)
@@ -269,21 +177,80 @@ class PrefillBenchmark(Benchmark):
                 ),
                 timing_protocol=self.protocol,
             )
-            try:
-                self.row["offline_reason"] = self._select_offline(config, dtype)
-            except (AttributeError, TypeError, ValueError) as exc:
-                self.row["offline_reason"] = f"invalid offline metadata: {exc}"
-            self.rows[self.base_variant] = self.row
+            self.row["offline_reason"] = None
+            self.rows[self.row_key] = self.row
             yield (*args, kwargs)
+
+    def _select_offline(self, key, dtype, config, info):
+        data = self.offline
+        if not data or "speedup" not in self.to_bench_metrics:
+            return None
+        row, reason = consts.lookup_base_record_ex(
+            data, self.op_name, dtype, {"baseline_key": key}
+        )
+        if not row:
+            return reason
+        if row.get("config") != config:
+            return "offline workload configuration mismatch"
+        protocol = row.get("timing_protocol")
+        if protocol != self.protocol and not (
+            self.mode == consts.BenchMode.KERNEL
+            and protocol
+            == "no-graph-device-event-reset-outside-5warmup-25sample-median"
+        ):
+            return "offline timing protocol mismatch"
+        # Public collector rows may omit the local native qualification fields.
+        for field in (
+            "status",
+            "native_status",
+            "accuracy",
+            "native_accuracy",
+            "native_timing",
+        ):
+            if field in row and str(row[field]).lower() not in ("pass", "passed", "ok"):
+                return row.get("reason") or f"invalid offline {field}"
+        ms = row.get("latency_ms")
+        if (
+            row.get("error_msg")
+            or row.get("unsupported_reason")
+            or type(ms) not in (float, int)
+            or not math.isfinite(ms)
+            or ms <= 0
+        ):
+            return "invalid offline measurement"
+        # Benchmark.run otherwise reports an unscaled ratio for a missing factor.
+        factor = consts.lookup_scaling_factor(
+            data,
+            gems.vendor_name,
+            row.get("bottle_neck_unit"),
+            self.scaling_dtype or dtype,
+        )
+        if not factor or not math.isfinite(factor) or factor <= 0:
+            return "missing device scaling factor"
+        info.update(
+            base_latency_ms=ms,
+            base_scaling_factor=factor,
+            base_bottleneck=row.get("bottle_neck_unit"),
+        )
+        report.Config.base_data = data
+        return None
 
     def record_shapes(self, *args, **kwargs):
         return dict(
-            case=self.row["config"]["case"],
+            case=self.row_key[0],
+            baseline_key=self.row_key[0],
             inputs=super().record_shapes(*args, **kwargs),
         )
 
     def get_latency(self, op, *args, **kwargs):
         if op is not self.torch_op:
+            if self.row["native_status"] != "PASS":
+                try:
+                    self.row["offline_reason"] = self._select_offline(
+                        *self.row_key, self.row["config"], self.row
+                    )
+                except (AttributeError, TypeError, ValueError) as exc:
+                    self.row["offline_reason"] = f"invalid offline metadata: {exc}"
             latency, samples, warmups = _measure(op, args, self.snapshots)
             self.row.update(candidate_samples_ms=samples, candidate_warmups=warmups)
             if "base_latency_ms" in self.row:
@@ -318,13 +285,9 @@ class PrefillBenchmark(Benchmark):
 
     def run(self):
         with pytest.MonkeyPatch.context() as patch:
-            self.rows, self.variants = {}, {}
+            self.rows = {}
             self.offline = report.Config.base_data
-            self.offline_entry = (self.offline or {}).get(self.op_name)
-            if self.offline_entry is not None:
-                # Other operators and their scaling data stay visible. This
-                # operator's scoped variants include only qualified comparisons.
-                patch.setitem(self.offline, self.op_name, {"variants": self.variants})
+            patch.setattr(report.Config, "base_data", None)
             first = len(report.TEST_RESULTS.get(self.op_name, {}).get("details", []))
             super().run()
 

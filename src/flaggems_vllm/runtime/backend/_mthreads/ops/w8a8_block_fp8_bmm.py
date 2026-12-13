@@ -194,11 +194,12 @@ def _produce(
     ROW_SCALE_PAD: tl.constexpr,
     BATCH: tl.constexpr,
     X_BATCH_MAJOR: tl.constexpr,
+    BLOCK_SCALE_FMA: tl.constexpr,
 ):
     # y is read through its [B*N, K] view.  x (and its scales) through [B*M, K]
     # when batch-major, else through [M, B*K].  One warp issues the copies,
     # except WIDE: all four warps run and meet between consecutive copies.
-    WIDE: tl.constexpr = N_SLICES > 1
+    WIDE: tl.constexpr = N_SLICES > 1 and not BLOCK_SCALE_FMA
     if WIDE:
         active = tl.program_id(0) >= 0
     else:
@@ -312,10 +313,11 @@ def _consume(
     Z_STRIDE_B: tl.constexpr,
     PROMOTE: tl.constexpr,
     BATCH: tl.constexpr,
+    BLOCK_SCALE_FMA: tl.constexpr,
 ):
     squad = tid_x(tl.program_id(0)) // 128
     SLICE_N: tl.constexpr = BLOCK_N // N_SLICES
-    WIDE: tl.constexpr = N_SLICES > 1
+    WIDE: tl.constexpr = N_SLICES > 1 and not BLOCK_SCALE_FMA
     # Squads issue their SQMMA in a fixed order; the last one hands squad 0 its
     # first turn.
     ORDERED: tl.constexpr = not PROMOTE and NUM_SQUADS > 1
@@ -353,7 +355,67 @@ def _consume(
             )
             tle.gpu.barrier_wait(row_scales_full[0], phaseIdx=row_scales_phase)
 
-        if PROMOTE:
+        if BLOCK_SCALE_FMA:
+            # Multiply each 128-wide partial by its own scales before reusing
+            # its activation tile. This also preserves zero and signed scales.
+            # Fetch the next K block's scales before waiting for the current SQMMA.
+            row, weights = _block_scales(
+                batch_x_scale,
+                y_scale_ptrs,
+                staged_row_scales,
+                k_block0,
+                0,
+                row_scale_offsets,
+                x_scale_stride_k,
+                y_scale_stride_k,
+                N_SLICES,
+                STAGE_ROW_SCALES,
+            )
+            for it in tl.range(0, UNIT_K_BLOCKS // STAGES, num_stages=1):
+                for s in tl.static_range(0, STAGES):
+                    k_block = k_block0 + it * STAGES + s
+                    next_k = tl.minimum(k_block + 1, k_block0 + UNIT_K_BLOCKS - 1)
+                    next_row, next_weights = _block_scales(
+                        batch_x_scale,
+                        y_scale_ptrs,
+                        staged_row_scales,
+                        next_k,
+                        next_k - k_block0,
+                        row_scale_offsets,
+                        x_scale_stride_k,
+                        y_scale_stride_k,
+                        N_SLICES,
+                        STAGE_ROW_SCALES,
+                    )
+                    step = _pipe_step((group + it) * STAGES + s)
+                    stage = operands.wait(step)
+                    if ORDERED:
+                        tle.gpu.barrier_wait(issue_turn[squad], phaseIdx=k_block % 2)
+                    pending = ()
+                    for p in tl.static_range(N_SLICES):
+                        if p == 0:
+                            y_slot = stage.slot.y0
+                        else:
+                            y_slot = stage.slot.y1
+                        pending = pending + (
+                            tle.gpu.wgmma(stage.slot.x, y_slot, zero, trans_b=True),
+                        )
+                    if ORDERED:
+                        tle.gpu.barrier_arrive(
+                            issue_turn[(squad + 1) % NUM_SQUADS], phaseIdx=k_block % 2
+                        )
+                    new_accs = ()
+                    for p in tl.static_range(N_SLICES):
+                        block = tle.gpu.wgmma_wait(0, pending[p])
+                        new_accs = new_accs + (
+                            tl.fma(block, (row * weights[p])[:, None], accs[p]),
+                        )
+                    row = next_row
+                    weights = next_weights
+                    accs = new_accs
+                    operands.release(step)
+            results = accs
+        elif PROMOTE:
             acc = zero
             for it in tl.range(0, UNIT_K_BLOCKS // STAGES, num_stages=1):
                 prev = zero
@@ -564,6 +626,7 @@ def _ws_gemm_fp8(
     Z_STRIDE_M: tl.constexpr,
     Z_STRIDE_B: tl.constexpr,
     X_BATCH_MAJOR: tl.constexpr,
+    BLOCK_SCALE_FMA: tl.constexpr = False,
 ):
     tl.static_assert(
         STAGES == 2 or STAGES == 4 or STAGES == 8,
@@ -649,6 +712,7 @@ def _ws_gemm_fp8(
                     Z_STRIDE_B,
                     PROMOTE,
                     BATCH,
+                    BLOCK_SCALE_FMA,
                 ),
             ),
             (
@@ -678,6 +742,7 @@ def _ws_gemm_fp8(
                     ROW_SCALE_PAD,
                     BATCH,
                     X_BATCH_MAJOR,
+                    BLOCK_SCALE_FMA,
                 ),
             ),
         ],

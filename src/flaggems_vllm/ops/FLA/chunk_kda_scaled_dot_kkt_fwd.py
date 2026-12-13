@@ -67,6 +67,7 @@ def _kda_kkt_pairs(
     INDEXED: tl.constexpr,
     DIAGONAL: tl.constexpr,
     PAIRS: tl.constexpr,
+    PRUNE_UPPER: tl.constexpr = False,
 ):
     col = tl.program_id(0) * PAIRS + tl.arange(0, PAIRS)
     row = tl.program_id(1)
@@ -104,6 +105,16 @@ def _kda_kkt_pairs(
     valid_row = valid_row & (pos >= bos) & (pos < eos)
     if DIAGONAL:
         col += (local % BT // 16) * 16
+    if PRUNE_UPPER:
+        if not valid_row:
+            return
+        if tl.program_id(0) * PAIRS > local % BT:
+            # Indexed outputs are cleared before this launch for omitted chunks.
+            if not INDEXED:
+                out = (pos * H + head) * BT + col
+                tl.store(A + out, 0.0, col < BT)
+                tl.store(QK + out, 0.0, col < BT)
+            return
     peer = bos + (local // BT) * BT + col
     causal = valid_row & (col < BT) & (col <= local % BT) & (peer < eos)
     d = tl.arange(0, BK)
@@ -424,6 +435,23 @@ def chunk_kda_scaled_dot_kkt_fwd(
         # Fixed one-config fill: memory initialization has no tuning search.
         _kda_kkt_zero[(triton.cdiv(a.numel(), 256),)](a, aqk, a.numel(), 256)
         if indexed and chunk_indices.shape[0] == 0:
+            return a, aqk
+        if (
+            _ASCEND
+            and indexed
+            and chunk_size == 64
+            and 64 <= dk <= 128
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and gk.dtype == beta.dtype == output_dtype == torch.float32
+            and runtime.torch_device_fn.get_device_name(q.device).startswith(
+                "Ascend910B"
+            )
+        ):
+            from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_scaled_dot_kkt_fwd import (
+                launch_packed_kkt,
+            )
+
+            launch_packed_kkt(q, k, gk, beta, a, aqk, cu_seqlens, chunk_indices, scale)
             return a, aqk
     rows = chunk_size if indexed else t
     groups = chunk_indices.shape[0] * h if indexed else b * h
