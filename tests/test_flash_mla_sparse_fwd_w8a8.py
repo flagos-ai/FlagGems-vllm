@@ -868,6 +868,108 @@ def test_sparse_decode_ppu_cache_tokens(batch, topk, rope):
 
 @pytest.mark.flash_mla_sparse_fwd_w8a8
 @pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
+@pytest.mark.parametrize(
+    "batch,topk,rope,num_pages",
+    [
+        # _launch_native: splits=1 short_local (MODEL1 & V32, num_pages=1 & >1)
+        (16, 640, 0, 1),
+        (16, 640, 64, 1),
+        (16, 640, 0, 4),
+        # _launch_native: splits=1 global anchor (MODEL1 & V32, num_pages=1 & >1)
+        (64, 640, 0, 1),
+        (64, 2048, 64, 1),
+        (64, 2048, 64, 4),
+        # _launch_native: splits>1 (MODEL1 & V32, splits=2 & splits=5)
+        (16, 8320, 0, 1),
+        (4, 8320, 64, 1),
+        (9, 8320, 0, 2),
+        # _fixed_decode: splits>1 and splits=1 (num_pages=1 & >1)
+        (4, 640, 0, 1),
+        (4, 640, 0, 4),
+        (20, 640, 0, 1),
+        # _sparse_decode: splits=1 and splits>1 (MODEL1 & V32, num_pages=1 & >1)
+        (1, 128, 0, 1),
+        (16, 128, 0, 1),
+        (2, 64, 64, 1),
+        (2, 64, 64, 4),
+        (4, 640, 64, 1),
+    ],
+)
+def test_sparse_decode_ppu_cache_tokens_one(batch, topk, rope, num_pages):
+    """Regression test for cache_tokens=1 across all three PPU sparse fast paths."""
+    from tests.test_flash_mla_sparse_fwd import FlashmlaSparseTestKit
+
+    device = flaggems_vllm.device
+    torch.manual_seed(37)
+    h, cache_tokens, d = 64, 1, 512 + rope
+    padded_tokens = num_pages * 64
+    query = torch.randn((batch, 1, h, d), device=device, dtype=torch.bfloat16) * 0.1
+    cache = torch.randn((padded_tokens, d), device=device, dtype=torch.bfloat16) * 0.1
+    q, qr, qs = quantize_sparse_int8(query, power_of_two=True)
+    v, kr, ks = quantize_sparse_int8(cache.view(num_pages, 64, d), power_of_two=True)
+    ids = torch.zeros((batch, 1, topk), device=device, dtype=torch.int32)
+    ids[0, 0, 1::3] = -1
+    ids[0, 0, 2::3] = 1
+    if topk > 4:
+        ids[0, 0, 4] = padded_tokens + 1
+    if batch >= 2:
+        ids[1].fill_(-1)
+    if batch >= 3:
+        ids[2].fill_(1)
+    if batch >= 4:
+        # Force high-logit repair path on row 3 while row 0 tests the normal fast path.
+        qs[3] = 64.0
+    # Poison all slots >= cache_tokens=1 with NaN to verify strict bounds masking.
+    ks.view(-1)[cache_tokens:] = float("nan")
+    if rope:
+        kr.view(-1, rope)[cache_tokens:] = float("nan")
+    scale = 0.5 if not rope else d**-0.5
+    out, lse = flaggems_vllm.flash_mla_sparse_fwd_w8a8(
+        q, qr, v, kr, qs, ks, ids, scale, cache_tokens=cache_tokens
+    )
+    assert lse.is_contiguous()
+    assert torch.isfinite(out).all()
+    check = sorted(
+        {0, min(1, batch - 1), min(2, batch - 1), min(3, batch - 1), batch - 1}
+    )
+    clean_ks = ks.clone()
+    clean_ks.view(-1)[cache_tokens:] = 0.0
+    clean_kr = kr.clone()
+    if rope:
+        clean_kr.view(-1, rope)[cache_tokens:] = 0.0
+    clean_ids = torch.where((ids >= 0) & (ids < cache_tokens), ids, -1)
+    cpu_q = (
+        torch.cat((q[check, 0].float(), qr[check, 0].float()), -1) * qs[check, 0]
+    ).cpu()
+    cpu_k = (
+        (torch.cat((v.float(), clean_kr.float()), -1) * clean_ks)
+        .view(padded_tokens, 1, d)
+        .cpu()
+    )
+    expected, _, logsum = FlashmlaSparseTestKit.torch_flash_mla_sparse_fwd(
+        len(check),
+        padded_tokens,
+        h,
+        1,
+        d,
+        topk,
+        cpu_q,
+        cpu_k,
+        clean_ids[check].cpu(),
+        scale,
+        512,
+        None,
+        None,
+    )
+    gems_assert_close(out[check, 0].cpu(), expected, out.dtype, atol=0.002)
+    actual_lse = lse[check, :, 0].cpu()
+    gems_assert_equal(torch.isposinf(actual_lse), torch.isposinf(logsum))
+    finite = torch.isfinite(logsum)
+    gems_assert_close(actual_lse[finite], logsum[finite], torch.float32, atol=0.0002)
+
+
+@pytest.mark.flash_mla_sparse_fwd_w8a8
+@pytest.mark.skipif(not PPU_SPARSE_SUPPORTED, reason="Requires PPU INT8 sparse MLA")
 def test_sparse_decode_ppu_cache_tokens_and_scale_validation():
     inputs, _, _ = make_sparse_decode_inputs([128] * 4, 1, 64, 640, torch.bfloat16, 64)
     q, qr, kv, kr, qs, ks, ids = inputs

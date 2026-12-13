@@ -54,7 +54,7 @@ def _store_partition(
     tl.store(Stats + stat + H * ROWS, denom, heads < H)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _merge_sparse_partitions(
     Part,
     Stats,
@@ -134,7 +134,7 @@ def _merge_sparse_partitions(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _sparse_decode(
     Q,
     QR,
@@ -251,7 +251,7 @@ def _sparse_decode(
     tl.store(LSE + (row // SQ * H + heads) * SQ + row % SQ, logsum, heads < H)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _fixed_decode(
     Q,
     KV,
@@ -410,7 +410,7 @@ def _native_sparse_device(*args, _semantic=None):
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _native_sparse_kernel(
     Q,
     QR,
@@ -468,7 +468,7 @@ def _native_sparse_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _selected_scale_max(
     Q,
     QS,
@@ -562,7 +562,7 @@ def _merge_native_partitions(
     tl.store(Error + row * 64 + head, bound * inv)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tokens"])
 def _repair_probability_error(
     Q,
     QR,
