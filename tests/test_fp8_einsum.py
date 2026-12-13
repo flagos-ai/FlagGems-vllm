@@ -256,6 +256,7 @@ def test_fp8_einsum_splitk_repeated(dtype):
     "tokens,heads,k",
     [
         (1, 8, 4096),
+        (1, 16, 7168),
         (16, 8, 4096),
         (16, 16, 7168),
         (128, 8, 4096),
@@ -268,24 +269,32 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     """Inspect the actual launch and verify that a second call uses fresh buffers."""
     import importlib
 
-    bmm = importlib.import_module(
-        "flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm"
+    einsum = importlib.import_module(
+        "flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum"
     )
-    from flaggems_vllm.runtime.backend._mthreads.ops.dsv41_o_proj import (
-        _prefill_backend,
+    from flaggems_vllm.runtime.backend._mthreads.ops._block_fp8_bmm import (
+        _o_proj_bmm_kernel,
     )
 
     device = torch.musa.current_device()
-    if bmm._num_sms(device) != 60 or _prefill_backend(device) is None:
+    if einsum._num_sms(device) != 60 or einsum._device_capability(device) != (3, 1):
         pytest.skip("requires S5000 with TLE")
     launches = []
-    launch = bmm._launch_einsum
+    tails = []
 
-    def track(record, kernel, grid, args, options):
-        launches.append((kernel, grid, options))
-        launch(record, kernel, grid, args, options)
+    def track(launch, calls):
+        def wrapper(record, kernel, grid, args, options):
+            calls.append((kernel, grid, options))
+            launch(record, kernel, grid, args, options)
 
-    monkeypatch.setattr(bmm, "_launch_einsum", track)
+        return wrapper
+
+    monkeypatch.setattr(
+        einsum, "_launch_einsum", track(einsum._launch_einsum, launches)
+    )
+    monkeypatch.setattr(
+        einsum, "_launch_einsum_tail", track(einsum._launch_einsum_tail, tails)
+    )
     x, xs, y, ys = _make_fp8_einsum_inputs(tokens, heads, k, 1024, [128, 128], "musa")
     first = fp8_einsum("bhr,hdr->bhd", x, xs, y, ys)
     # Switch both scale and output addresses, including zero and signed scales.
@@ -295,19 +304,27 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     second = fp8_einsum("bhr,hdr->bhd", x, other, y, ys)
     assert len(launches) == 2
     kernel, grid, options = launches[0]
+    assert len(tails) == (2 if (tokens, heads) == (4096, 16) else 0)
     if tokens == 4096:
-        assert kernel is bmm._ws_gemm_fp8 and grid == (60,)
-        assert options["X_BATCH_MAJOR"] == 0 and options["STAGES"] == 2
-        assert options["STAGE_ROW_SCALES"] == 1
-        assert options["ROW_SCALE_PAD"] == (32 if k == 4096 else 64)
+        assert kernel is einsum._ws_einsum_prefill_256 and grid == (60,)
+        assert (options["BLOCK_M"], options["BLOCK_N"]) == (256, 256)
+        assert options["STAGES"] == 3
+        for tail, tail_grid, opts in tails:
+            assert tail is einsum._ws_einsum_tail_64 and tail_grid == (32,)
+            assert (opts["TAIL_BATCH"], opts["ROW_BASE"]) == (15, 3840)
     elif tokens == 128:
-        assert kernel is _prefill_backend(device)._prefill_kernel
-        assert options["INTERLEAVED"] and grid == (heads * 7,)
+        assert kernel is einsum._ws_einsum_128 and grid == (heads * 7,)
         assert (options["WIDTH"], options["SLICES"]) == (32, 5)
-    else:
-        assert kernel is bmm._o_proj_bmm_kernel
+    elif (tokens, heads) == (1, 16):
+        assert kernel is _o_proj_bmm_kernel
         assert (options["BLOCK_M"], options["BLOCK_N"]) == (16, 64)
         assert options["num_stages"] == 1
+    else:
+        assert kernel is einsum._ws_einsum_decode
+        assert grid == ((64,) if heads == 8 else (60,))
+        assert options["BLOCK_M"] == 16
+        assert options["BLOCK_N"] == (128 if heads == 8 else 64)
+        assert options["STAGES"] == (4 if heads == 8 else 8)
     expected = -first
     expected[::2] = 0
     torch.testing.assert_close(second, expected, rtol=0, atol=0)
@@ -319,7 +336,7 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
     # The descriptor specialization cannot write this padded output directly.
     padded = torch.empty((tokens, heads, 1040), device="musa", dtype=first.dtype)
     assert (
-        bmm._einsum_record(
+        einsum._einsum_record(
             x.transpose(0, 1),
             xs.transpose(0, 1),
             y,
@@ -328,6 +345,31 @@ def test_fp8_einsum_s5000_dispatch(monkeypatch, tokens, heads, k):
         )
         is None
     )
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA prefill")
+@pytest.mark.parametrize("b,h,r", [(1537, 1, 4096), (1537, 8, 4096), (4096, 16, 7168)])
+def test_fp8_einsum_zero_scale_blocks(b, h, r):
+    # A zero scale must discard a block even if its stored FP8 values are
+    # nonzero. Exercise both the partial last tile and the separate tail.
+    x = torch.ones((b, h, r), device="musa", dtype=torch.bfloat16).to(
+        torch.float8_e4m3fn
+    )
+    y = torch.ones((h, 1024, r), device="musa", dtype=torch.bfloat16).to(
+        torch.float8_e4m3fn
+    )
+    xs = torch.ones((h, b, r // 128), device="musa", dtype=torch.float32).transpose(
+        0, 1
+    )
+    ys = torch.ones((h, 8, r // 128), device="musa", dtype=torch.float32)
+    xs[::2, :, 1] = 0
+    ys[:, ::2, 3] = 0
+    result = fp8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    expected = torch.full_like(result, r)
+    expected[::2] -= 128
+    expected.view(b, h, 8, 128)[:, :, ::2] -= 128
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 @pytest.mark.fp8_einsum
