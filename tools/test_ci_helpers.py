@@ -101,6 +101,30 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
                 )
                 self.assertEqual(benchmarks, [])
 
+    def test_marlin_kernels_select_their_backend_entry_targets(self):
+        self.make_file("tests/test_fused_marlin_moe.py")
+        self.make_file("tests/test_unrelated.py")
+        for filename in select_tests.MARLIN_BENCHMARKS.values():
+            self.make_file(filename)
+        for backend, module, count in (
+            ("nvidia", "fp8_launcher", 3),
+            ("metax", "quant", 2),
+            ("thead", "dense", 4),
+        ):
+            with self.subTest(backend=backend):
+                root = f"src/flaggems_vllm/runtime/backend/_{backend}/ops"
+                targets = select_tests.select_targets(
+                    self.repo_root, [f"{root}/marlin_moe/{module}.py"]
+                )
+                self.assertEqual(
+                    targets,
+                    select_tests.select_targets(
+                        self.repo_root, [f"{root}/fused_marlin_moe.py"]
+                    ),
+                )
+                self.assertEqual(targets[1], ["tests/test_fused_marlin_moe.py"])
+                self.assertEqual(len(targets[2]), count)
+
     def test_benchmark_changes_keep_functional_tests_without_benchmarks(self):
         cases = (
             ("deep/nested/test_mul.py", "tests/deep/nested/test_mul.py"),
