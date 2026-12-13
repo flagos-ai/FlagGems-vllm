@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Functional tests for Hopper TLE MiniMax Lightning Attention kernels."""
+"""Functional tests for MiniMax Lightning Attention kernels."""
 
 import gc
 import json
 from dataclasses import dataclass
+from functools import partial
 
 import pytest
 import torch
@@ -232,6 +233,30 @@ def assert_relative(actual, expected, limit):
     ).item()
     assert error <= limit, f"relative L2 = {error:.7g}, limit={limit}"
     return error
+
+
+@pytest.fixture(autouse=True)
+def configure_metax_prefill(request, monkeypatch):
+    """Fit vLLM's reference kernels in the C550's 64 KiB shared memory."""
+    if flaggems_vllm.vendor_name != "metax" or "case" not in request.fixturenames:
+        return
+    if not isinstance(request.getfixturevalue("case"), PrefixCase):
+        return
+    native = pytest.importorskip("vllm.model_executor.layers.lightning_attn")
+    for kernel in (native._fwd_diag_kernel, native._fwd_kv_parallel):
+        monkeypatch.setattr(kernel, "run", partial(kernel.run, num_stages=1))
+
+    # vLLM already indexes output columns by program_id(2). Launch two
+    # 64-column tiles for E=128 without changing the reduction or the math.
+    project = native._fwd_none_diag_kernel.run
+
+    def project_tiled(*args, grid, E_FBLOCK, **kwargs):
+        if E_FBLOCK == 128:
+            grid = (*grid[:2], 2)
+            E_FBLOCK = 64
+        return project(*args, grid=grid, E_FBLOCK=E_FBLOCK, **kwargs)
+
+    monkeypatch.setattr(native._fwd_none_diag_kernel, "run", project_tiled)
 
 
 def test_matrix_contains_distinct_cases():
@@ -494,7 +519,10 @@ def test_graph_reads_current_slots_and_state():
     for mapping in ([3, -1, 0], [2, 1, 4]):
         slots.copy_(torch.tensor(mapping, device=device))
         expected = cache.clone()
-        ref = decode_reference(q, k, v, expected, s, slots)
+        # vLLM-MetaX enables reduced-precision FP32 matmul on import.
+        # Match the FP64 reference used by the multi-step cache tests.
+        dtype = torch.float64 if flaggems_vllm.vendor_name == "metax" else torch.float32
+        ref = decode_reference(q, k, v, expected, s, slots, dtype=dtype)
         graph.replay()
         assert_relative(y, ref, 2e-6)
         assert_relative(cache, expected, 2e-6)

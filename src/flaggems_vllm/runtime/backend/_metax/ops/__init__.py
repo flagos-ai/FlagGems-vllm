@@ -70,6 +70,10 @@ from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
 from flaggems_vllm.runtime.backend._metax.ops.int8_einsum import int8_einsum
+from flaggems_vllm.runtime.backend._metax.ops.lightning_attention import (
+    lightning_attention,
+    lightning_attention_decode,
+)
 from flaggems_vllm.runtime.backend._metax.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._metax.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._metax.ops.marlin_gemm import marlin_gemm
@@ -142,6 +146,8 @@ __all__ = [
     "hc_gate_mix",
     "hc_silu",
     "int8_einsum",
+    "lightning_attention",
+    "lightning_attention_decode",
     "mamba_mixer",
     "marlin_gemm",
     "mhc_pre_broadcast",

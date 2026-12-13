@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CUDA Graph benchmarks for Hopper TLE MiniMax Lightning Attention kernels."""
+"""CUDA Graph benchmarks for MiniMax Lightning Attention kernels."""
 
 import gc
 import json
@@ -23,6 +23,7 @@ import torch
 
 import flaggems_vllm
 from benchmark.conftest import update_result
+from tests.test_linear_attention import configure_metax_prefill  # noqa: F401
 from tests.test_linear_attention import (
     DECODE_CASES,
     PREFIX_CASES,
