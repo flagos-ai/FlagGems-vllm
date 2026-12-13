@@ -15,16 +15,12 @@
 import importlib
 import math
 import random
-from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from itertools import product
 from pathlib import Path
-from typing import NamedTuple
 
 import pytest
 import torch
-import yaml
 
 import flaggems_vllm
 from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
@@ -32,18 +28,18 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
     FlashMLAFp8PreparedHandle,
     prepare_flash_mla_with_kvcache_fwd_w8a8_fp8,
 )
-from tests.accuracy_utils import gems_assert_close
 from tests.test_flash_mla_with_kvcache_w8a8 import (
     INT8_OUTPUT_ATOL,
     PPU_MLA_MODULE,
     PPU_MLA_SUPPORTED,
     SUPPORTED,
-    dense_int8_mla_reference,
-    make_dense_int8_inputs,
+    assert_dense_fp8_close,
     quantize_dense_fp8,
+    quantize_dense_int8,
+    torch_reference,
 )
 
-from . import base, consts
+from . import base
 from .conftest import Config
 
 try:
@@ -67,7 +63,7 @@ class TestParam:
 
 
 def run_prepared(
-    handle: FlashMLAFp8PreparedHandle | FlashMLAFp8PackedHandle,
+    handle: FlashMLAFp8PreparedHandle | FlashMLAFp8PackedHandle | object,
     output: torch.Tensor,
     lse: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -77,33 +73,115 @@ def run_prepared(
 class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
     """Measure steady-state decode after both implementations are prepared."""
 
+    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
+
     def __init__(self):
-        if not HAS_CUDA_FP8_FLASHMLA:
-            raise RuntimeError("The native CUDA flash_mla_fp8 baseline is required")
-        super().__init__(
-            "flash_mla_with_kvcache_w8a8", cuda_flash_mla, [torch.bfloat16]
-        )
+        if PPU_MLA_SUPPORTED:
+            from vllm.plugins import load_general_plugins
+
+            load_general_plugins()
+            from vllm.v1.attention.ops.flashmla import (
+                flash_mla_with_kvcache,
+                get_mla_metadata,
+            )
+
+            self.get_mla_metadata = get_mla_metadata
+            torch_op = flash_mla_with_kvcache
+        else:
+            if not HAS_CUDA_FP8_FLASHMLA:
+                raise RuntimeError("The native CUDA flash_mla_fp8 baseline is required")
+            torch_op = cuda_flash_mla
+        super().__init__("flash_mla_with_kvcache_w8a8", torch_op, [torch.bfloat16])
         self.set_gems(run_prepared)
 
+    def set_more_shapes(self):
+        if (
+            PPU_MLA_SUPPORTED
+            and Path(Config.shape_file).resolve()
+            == Path(self.DEFAULT_SHAPE_FILES).resolve()
+        ):
+            return [
+                (128, queries, length, heads, varlen)
+                for length in (4096, 8192, 16384)
+                for heads in (16, 32, 64, 128)
+                for queries in (1, 2)
+                for varlen in (False, True)
+            ]
+        return []
+
     def get_input_iter(self, dtype):
+        prepare_fn = (
+            importlib.import_module(PPU_MLA_MODULE).prepare_flash_mla_with_kvcache_w8a8
+            if PPU_MLA_SUPPORTED
+            else prepare_flash_mla_with_kvcache_fwd_w8a8_fp8
+        )
         for shape in self.shapes:
-            for inputs, host_lengths in self.make_input(TestParam(*shape), dtype):
+            for item in self.make_input(
+                TestParam(*shape), dtype, return_native=PPU_MLA_SUPPORTED
+            ):
+                if PPU_MLA_SUPPORTED:
+                    inputs, host_lengths, (native_q, native_cache) = item
+                else:
+                    inputs, host_lengths = item
+                    native_q, native_cache = None, None
                 args, kwargs = self.unpack_to_args_kwargs(inputs)
                 # Match the native preplanned API: prepare both routes before timing decode.
-                metadata, splits = cuda_get_mla_metadata(
-                    args[7], args[0].shape[1] * args[0].shape[2], 1
-                )
-                cuda_input = (*args, metadata, splits, kwargs)
-                handle, (output, lse) = prepare_flash_mla_with_kvcache_fwd_w8a8_fp8(
+                handle, (output, lse) = prepare_fn(
                     *args,
                     **kwargs,
                     initial_cache_seqlens=host_lengths,
                     max_cache_seqlens=host_lengths,
                 )
-                self.torch_op(*args, metadata, splits, **kwargs)
-                self.gems_op(handle, output, lse)
+                if PPU_MLA_SUPPORTED:
+                    metadata, _ = self.get_mla_metadata()
+                    native_kwargs = {
+                        "softmax_scale": 576**-0.5,
+                        "causal": True,
+                        "out": torch.empty_like(output),
+                    }
+                    base_input = (
+                        native_q,
+                        native_cache,
+                        args[6],
+                        args[7],
+                        args[8],
+                        metadata,
+                        native_kwargs,
+                    )
+                    reference = self.torch_op(*base_input[:-1], **native_kwargs)
+                    actual = self.gems_op(handle, output, lse)
+                    expected = torch_reference(
+                        native_q,
+                        native_cache,
+                        args[6],
+                        args[7],
+                        args[8],
+                        causal=True,
+                        return_fp32=True,
+                    )
+                    for values in (actual, reference):
+                        assert_dense_fp8_close(
+                            values,
+                            expected,
+                            output_atol=INT8_OUTPUT_ATOL,
+                            output_rtol=0.01,
+                        )
+                    del expected
+                    self.current_shape = tuple(shape)
+                else:
+                    metadata, splits = cuda_get_mla_metadata(
+                        args[7], args[0].shape[1] * args[0].shape[2], 1
+                    )
+                    base_input = (*args, metadata, splits, kwargs)
+                    self.torch_op(*args, metadata, splits, **kwargs)
+                    self.gems_op(handle, output, lse)
                 self.gems_input = (handle, output, lse)
-                yield cuda_input
+                yield base_input
+
+    def unpack_to_args_kwargs(self, input_tuple):
+        if PPU_MLA_SUPPORTED and isinstance(input_tuple[-1], dict):
+            return list(input_tuple[:-1]), input_tuple[-1]
+        return super().unpack_to_args_kwargs(input_tuple)
 
     def get_latency(self, op, *args, **kwargs):
         if op is self.gems_op:
@@ -111,10 +189,12 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
         return super().get_latency(op, *args, **kwargs)
 
     def record_shapes(self, *args, **kwargs):
+        if PPU_MLA_SUPPORTED:
+            return self.current_shape
         return super().record_shapes(*args[:9], **kwargs)
 
     @staticmethod
-    def make_input(param: TestParam, dtype):
+    def make_input(param: TestParam, dtype, *, return_native=False):
         torch.manual_seed(0)
         lengths = [param.seqlen] * param.batch
         if param.varlen:
@@ -150,8 +230,27 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
         cache = torch.randn(table.numel(), 64, 1, 576, dtype=dtype, device=device)
         for row, length in enumerate(lengths):
             cache.view(param.batch, padded_length, 1, 576)[row, length:] = float("nan")
-        q_nope, q_rope, q_scale, _ = quantize_dense_fp8(query, dequantize=False)
-        k_nope, k_rope, k_scale, _ = quantize_dense_fp8(cache, dequantize=False)
+        if PPU_MLA_SUPPORTED:
+            # Power-of-two scales keep dequantized INT8 values exact in BF16.
+            q_nope, q_rope, q_scale, native_q = quantize_dense_int8(
+                query,
+                dequantize=return_native,
+                power_of_two=True,
+                native_dtype=dtype,
+            )
+            k_nope, k_rope, k_scale, native_cache = quantize_dense_int8(
+                cache,
+                dequantize=return_native,
+                power_of_two=True,
+                native_dtype=dtype,
+            )
+        else:
+            q_nope, q_rope, q_scale, native_q = quantize_dense_fp8(
+                query, dequantize=return_native
+            )
+            k_nope, k_rope, k_scale, native_cache = quantize_dense_fp8(
+                cache, dequantize=return_native
+            )
         inputs = (
             q_nope,
             q_rope,
@@ -164,162 +263,10 @@ class FlashMLAWithKVCacheW8A8Benchmark(base.Benchmark):
             512,
             {"causal": True},
         )
-        yield inputs, tuple(lengths)
-
-
-# Dense INT8 benchmark matrix covering single/draft queries and fixed/varlen caches.
-DENSE_INT8_SHAPES = [
-    (batch, queries, length, heads, varlen)
-    for batch in [128]
-    for length in [4096, 8192, 16384]
-    for heads in [16, 32, 64, 128]
-    for queries in [1, 2]
-    for varlen in [False, True]
-]
-
-
-class DenseInt8MLAInputs(NamedTuple):
-    handle: Callable[[], tuple[torch.Tensor, torch.Tensor]]
-    reference: Callable[[], tuple[torch.Tensor, torch.Tensor]]
-    shape: tuple[int, int, int, int, bool]
-
-
-def run_native_bf16_mla(inputs):
-    return inputs.reference()
-
-
-def run_dense_int8_mla(inputs):
-    return inputs.handle()
-
-
-class DenseInt8MLABenchmark(base.Benchmark):
-    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
-    DEFAULT_SHAPES = DENSE_INT8_SHAPES
-    DEFAULT_SHAPE_DESC = "batch, queries, length, heads, varlen"
-
-    def __init__(self):
-        super().__init__(
-            "flash_mla_with_kvcache_w8a8",
-            run_native_bf16_mla,
-            [torch.bfloat16],
-        )
-        self.set_gems(run_dense_int8_mla)
-
-    def set_shapes(self, shape_file_path=None):
-        with open(shape_file_path) as shape_file:
-            configs = yaml.safe_load(shape_file)
-        entry = configs[self.op_name]
-        self.shapes = [tuple(shape) for shape in entry["shapes"]]
-        self.shape_desc = entry.get("shape_desc", self.DEFAULT_SHAPE_DESC)
-        if (
-            Config.bench_level == consts.BenchLevel.COMPREHENSIVE
-            and not Config.query
-            and Path(shape_file_path).resolve()
-            == Path(self.DEFAULT_SHAPE_FILES).resolve()
-        ):
-            self.shapes = list(dict.fromkeys(self.shapes + DENSE_INT8_SHAPES))
-
-    def get_input_iter(self, dtype):
-        from vllm.plugins import load_general_plugins
-
-        load_general_plugins()
-        from vllm.v1.attention.ops.flashmla import (
-            flash_mla_with_kvcache,
-            get_mla_metadata,
-        )
-
-        for shape in self.shapes:
-            batch, queries, mean_length, heads, varlen = shape
-            lengths = [mean_length] * batch
-            if varlen:
-                generator = random.Random(0)
-                for upstream_shape in DENSE_INT8_SHAPES:
-                    source_batch, source_queries, source_mean, _, source_varlen = (
-                        upstream_shape
-                    )
-                    if not source_varlen:
-                        continue
-                    lengths = [
-                        max(
-                            int(generator.normalvariate(source_mean, source_mean / 2)),
-                            source_queries,
-                        )
-                        for _ in range(source_batch)
-                    ]
-                    if tuple(upstream_shape) == tuple(shape):
-                        break
-                else:
-                    raise ValueError(
-                        "Variable-length shape must belong to DENSE_INT8_SHAPES"
-                    )
-            padded_length = math.ceil(max(lengths) / 256) * 256
-            tensors = make_dense_int8_inputs(
-                batch,
-                heads,
-                padded_length,
-                dtype,
-                queries=queries,
-                magnitude=1.0,
-                seed=0,
-                # A binary scale makes the dequantized INT8 and RoPE values
-                # exactly representable by the native BF16 inputs.
-                power_of_two=True,
-            )
-            q, qr, kv, kr, qs, ks, table, gpu_lengths = tensors
-            table = table.flip(1)
-            gpu_lengths.copy_(torch.tensor(lengths, dtype=torch.int32, device=q.device))
-            # Poison unused cache positions as the upstream reference does.
-            for row, length in enumerate(lengths):
-                kr.view(batch, padded_length, 64)[row, length:] = float("nan")
-                ks.view(batch, padded_length, 1)[row, length:] = float("nan")
-            tensors = (q, qr, kv, kr, qs, ks, table, gpu_lengths)
-            query = (torch.cat((q.float(), qr.float()), -1) * qs).to(dtype)
-            cache = (
-                (torch.cat((kv.float(), kr.float()), -1) * ks).to(dtype).unsqueeze(2)
-            )
-            handle, _ = importlib.import_module(
-                PPU_MLA_MODULE
-            ).prepare_flash_mla_with_kvcache_w8a8(
-                *tensors,
-                causal=True,
-                initial_cache_seqlens=lengths,
-                max_cache_seqlens=lengths,
-            )
-            metadata, _ = get_mla_metadata()
-            inputs = DenseInt8MLAInputs(
-                handle,
-                partial(
-                    flash_mla_with_kvcache,
-                    query,
-                    cache,
-                    table,
-                    gpu_lengths,
-                    512,
-                    metadata,
-                    softmax_scale=576**-0.5,
-                    causal=True,
-                    out=torch.empty(
-                        (batch, queries, heads, 512), dtype=dtype, device=q.device
-                    ),
-                ),
-                tuple(shape),
-            )
-            reference, reference_lse = run_native_bf16_mla(inputs)
-            output, lse = run_dense_int8_mla(inputs)
-            expected, expected_lse = dense_int8_mla_reference(tensors, causal=True)
-            for values, logsum in ((output, lse), (reference, reference_lse)):
-                gems_assert_close(
-                    values.float(),
-                    expected,
-                    torch.float32,
-                    atol=INT8_OUTPUT_ATOL,
-                    rtol=0.01,
-                )
-                gems_assert_close(logsum, expected_lse, torch.float32, atol=2e-4)
-            yield (inputs,)
-
-    def record_shapes(self, inputs):
-        return inputs.shape
+        if return_native:
+            yield inputs, tuple(lengths), (native_q, native_cache)
+        else:
+            yield inputs, tuple(lengths)
 
 
 @pytest.mark.flash_mla_with_kvcache_w8a8
@@ -328,7 +275,4 @@ class DenseInt8MLABenchmark(base.Benchmark):
     reason="requires the PPU W8A8 backend or Hopper with TLE and flash_mla_fp8",
 )
 def test_flash_mla_with_kvcache_w8a8():
-    if PPU_MLA_SUPPORTED:
-        DenseInt8MLABenchmark().run()
-    else:
-        FlashMLAWithKVCacheW8A8Benchmark().run()
+    FlashMLAWithKVCacheW8A8Benchmark().run()
