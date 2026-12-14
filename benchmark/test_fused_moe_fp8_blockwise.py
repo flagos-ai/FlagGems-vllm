@@ -88,37 +88,12 @@ class FusedMoEFP8BlockwiseBenchmark(base.Benchmark):
         self.block_shape = DEFAULT_BLOCK_SHAPE
 
     def set_shapes(self, shape_file_path=None):
-        # (num_tokens, num_experts, hidden_size, intermediate_size, topk)
-        self.shapes = [
-            # Mixtral-like shapes
-            (1, 8, 4096, 14336, 2),
-            (4, 8, 4096, 14336, 2),
-            (16, 8, 4096, 14336, 2),
-            (64, 8, 4096, 14336, 2),
-            (128, 8, 4096, 14336, 2),
-            (256, 8, 4096, 14336, 2),
-            (512, 8, 4096, 14336, 2),
-            # DeepSeek-V3-like shapes (TP=8 shard)
-            (1, 256, 7168, 2048, 8),
-            (4, 256, 7168, 2048, 8),
-            (16, 256, 7168, 2048, 8),
-            (64, 256, 7168, 2048, 8),
-            (128, 256, 7168, 2048, 8),
-            (256, 256, 7168, 2048, 8),
-            # Qwen3.6-35B-A3B (real production shapes, representative subset)
-            (1, 256, 2048, 128, 8),
-            (16, 256, 2048, 128, 8),
-            (64, 256, 2048, 128, 8),
-            (512, 256, 2048, 128, 8),
-            (1035, 256, 2048, 128, 8),
-            # Qwen3.5-397B-A17B
-            (1, 512, 4096, 1024, 10),
-            (4, 512, 4096, 1024, 10),
-            (16, 512, 4096, 1024, 10),
-            (64, 512, 4096, 1024, 10),
-            (128, 512, 4096, 1024, 10),
-            (256, 512, 4096, 1024, 10),
-        ]
+        # Same shape list as benchmark/test_fused_moe.py: the quantized and
+        # non-quantized paths must report on identical shapes, so import the
+        # shared constant instead of copying it (the copies had drifted).
+        from .test_fused_moe import _SHAPES as _PRODUCTION_SHAPES
+
+        self.shapes = list(_PRODUCTION_SHAPES)
 
     def get_input_iter(self, cur_dtype):
         del cur_dtype
