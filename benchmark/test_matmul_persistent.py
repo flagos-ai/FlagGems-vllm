@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Non-Graph matmul benchmark for NVIDIA and Ascend."""
+"""Non-Graph matmul benchmark for NVIDIA, Ascend and Hygon."""
 
 import inspect
 import math
@@ -36,6 +36,9 @@ from .consts import lookup_base_record_ex
 
 
 def _native_reference():
+    # No independent Hygon batch-invariant matmul entry point is known.
+    if gems.vendor_name == "hygon":
+        return None
     try:
         from vllm.model_executor.determinism.batch_invariant import (
             matmul_batch_invariant as native,
@@ -90,6 +93,9 @@ class MatmulPersistentBenchmark(base.Benchmark):
         return workload.NATIVE_KIND
 
     def _python_baseline(self):
+        if gems.vendor_name == "hygon":
+            # The vendored vLLM snapshot is a correctness oracle on Hygon.
+            return None
         if gems.vendor_name == "ascend":
             return torch.matmul
         if not hasattr(self, "_baseline_op"):
