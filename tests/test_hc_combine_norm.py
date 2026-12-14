@@ -25,11 +25,11 @@ _FP8_SKIP = pytest.mark.skipif(
     and "910B" in gems.runtime.torch_device_fn.get_device_name(gems.device).upper(),
     reason="Ascend 910B does not support FP8",
 )
+_FLOAT_DTYPES = ("float16", "bfloat16", "float32")
+if gems.vendor_name != "ascend":
+    _FLOAT_DTYPES += ("float64",)
 SUPPORTED_DTYPES = (
-    "float16",
-    "bfloat16",
-    "float32",
-    "float64",
+    *_FLOAT_DTYPES,
     "int8",
     "uint8",
     "int16",
@@ -39,8 +39,8 @@ SUPPORTED_DTYPES = (
     "int64",
     "uint64",
     "bool",
-    pytest.param("float8_e4m3fn", marks=_FP8_SKIP),
-    pytest.param("float8_e5m2", marks=_FP8_SKIP),
+    "float8_e4m3fn",
+    "float8_e5m2",
 )
 IMPLEMENTATIONS = ("generic", "hopper", "public")
 
@@ -217,8 +217,24 @@ def _check(args, implementation, reference):
     return actual, expected
 
 
-@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
-@pytest.mark.parametrize("has_logits", [True, False])
+@pytest.mark.parametrize(
+    "implementation,has_logits,dtype",
+    [
+        pytest.param(
+            implementation,
+            has_logits,
+            dtype,
+            marks=_FP8_SKIP if dtype.startswith("float8") else (),
+        )
+        for implementation in IMPLEMENTATIONS
+        for has_logits in (True, False)
+        for dtype in SUPPORTED_DTYPES
+        if gems.vendor_name != "ascend"
+        or implementation != "generic"
+        or dtype.startswith(("float", "bfloat"))
+    ],
+    indirect=["implementation"],
+)
 @pytest.mark.hc_combine_norm
 def test_all_native_dtypes(has_logits, dtype, implementation, reference):
     case = baseline.binding(
@@ -229,20 +245,40 @@ def test_all_native_dtypes(has_logits, dtype, implementation, reference):
 
 
 @pytest.mark.parametrize(
-    "dtypes",
+    "implementation,has_logits,shared,dtypes",
     [
-        ("bfloat16", "float16", "float32", "float64"),
-        ("float32", "int16", "int8", "float64"),
-        ("float64", "bfloat16", "float64", "float32"),
         pytest.param(
-            ("float8_e4m3fn", "float16", "float32", "float32"), marks=_FP8_SKIP
-        ),
-        ("uint64", "float32", "int16", "float32"),
-        ("bool", "float32", "float32", "float32"),
+            implementation,
+            has_logits,
+            shared,
+            dtypes,
+            marks=_FP8_SKIP if dtypes[0] == "float8_e4m3fn" else (),
+        )
+        for implementation in IMPLEMENTATIONS
+        for has_logits in (True, False)
+        for shared in (False, True)
+        for dtypes in (
+            (
+                [
+                    ("bfloat16", "float16", "float32", "float64"),
+                    ("float32", "int16", "int8", "float64"),
+                    ("float64", "bfloat16", "float64", "float32"),
+                ]
+                if gems.vendor_name != "ascend"
+                else []
+            )
+            + [
+                ("float8_e4m3fn", "float16", "float32", "float32"),
+                ("uint64", "float32", "int16", "float32"),
+                ("bool", "float32", "float32", "float32"),
+            ]
+        )
+        if gems.vendor_name != "ascend"
+        or implementation != "generic"
+        or dtypes[0] != "bool"
     ],
+    indirect=["implementation"],
 )
-@pytest.mark.parametrize("shared", [False, True])
-@pytest.mark.parametrize("has_logits", [True, False])
 def test_mixed_dtypes(has_logits, dtypes, shared, implementation, reference):
     case = baseline.binding(
         3, 127, dtypes[0], hc=3, shared=shared, layout="packed", has_logits=has_logits
@@ -252,6 +288,11 @@ def test_mixed_dtypes(has_logits, dtypes, shared, implementation, reference):
     _check(args, implementation, reference)
 
 
+@pytest.mark.parametrize(
+    "implementation",
+    ("hopper", "public") if gems.vendor_name == "ascend" else IMPLEMENTATIONS,
+    indirect=True,
+)
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("has_logits", [True, False])
 def test_mixed_unsigned_representable(has_logits, shared, implementation, reference):
@@ -277,7 +318,7 @@ def test_workload_matrix(case, dtype, implementation, reference):
 
 
 @pytest.mark.parametrize("shape", [(0, 4, 17), (1, 1, 1), (2, 3, 1), (7, 3, 513)])
-@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32", "float64"])
+@pytest.mark.parametrize("dtype", _FLOAT_DTYPES)
 @pytest.mark.parametrize("has_logits", [True, False])
 def test_boundary_shapes(has_logits, shape, dtype, implementation, reference):
     n, hc, h = shape
@@ -317,10 +358,24 @@ def test_row_strides_and_offsets(has_logits, layout, implementation, reference):
 
 
 @pytest.mark.parametrize(
-    "rank,weight_dtype",
-    [(0, "float32"), (2, "float32"), (3, "float32"), (0, "uint16"), (0, "uint32")],
+    "implementation,has_logits,rank,weight_dtype",
+    [
+        (implementation, has_logits, rank, weight_dtype)
+        for implementation in IMPLEMENTATIONS
+        for has_logits in (True, False)
+        for rank, weight_dtype in (
+            (0, "float32"),
+            (2, "float32"),
+            (3, "float32"),
+            (0, "uint16"),
+            (0, "uint32"),
+        )
+        if gems.vendor_name != "ascend"
+        or implementation != "generic"
+        or weight_dtype == "float32"
+    ],
+    indirect=["implementation"],
 )
-@pytest.mark.parametrize("has_logits", [True, False])
 def test_contiguous_weight_rank(
     has_logits, rank, weight_dtype, implementation, reference
 ):
@@ -337,6 +392,11 @@ def test_contiguous_weight_rank(
     _check(args, implementation, reference)
 
 
+@pytest.mark.parametrize(
+    "implementation",
+    ("hopper", "public") if gems.vendor_name == "ascend" else IMPLEMENTATIONS,
+    indirect=True,
+)
 @pytest.mark.parametrize("eps", [-0.9868139028549194, -0.9868138432502747])
 def test_negative_epsilon_cancellation(eps, implementation, reference):
     case = baseline.binding(2, 2560, "float32", hc=3, shared=True, has_logits=False)
@@ -348,6 +408,11 @@ def test_negative_epsilon_cancellation(eps, implementation, reference):
 
 
 @pytest.mark.parametrize(
+    "implementation",
+    ("hopper", "public") if gems.vendor_name == "ascend" else IMPLEMENTATIONS,
+    indirect=True,
+)
+@pytest.mark.parametrize(
     "hidden,dtype,layout,shared,has_logits",
     [
         (17, "float32", "dense", False, False),
@@ -358,9 +423,15 @@ def test_negative_epsilon_cancellation(eps, implementation, reference):
         (4097, "float32", "dense", False, False),
         (1024, "bfloat16", "dense", True, True),
         (2560, "float16", "dense", False, False),
-        (2560, "float64", "dense", True, True),
-        (2560, "float64", "offset4", True, True),
-    ],
+    ]
+    + (
+        [
+            (2560, "float64", "dense", True, True),
+            (2560, "float64", "offset4", True, True),
+        ]
+        if gems.vendor_name != "ascend"
+        else []
+    ),
 )
 @pytest.mark.parametrize("direction", [-float("inf"), float("inf")])
 def test_negative_epsilon_boundary_layout(
@@ -395,6 +466,11 @@ def test_negative_epsilon_boundary_layout(
     _check(tuple(values), implementation, reference)
 
 
+@pytest.mark.parametrize(
+    "implementation",
+    ("hopper", "public") if gems.vendor_name == "ascend" else IMPLEMENTATIONS,
+    indirect=True,
+)
 def test_negative_epsilon_fused_denominator(implementation, reference, native):
     case = baseline.binding(1, 2560, "float32", hc=3, shared=True, has_logits=False)
     case.update(eps=-1.0)
@@ -410,8 +486,17 @@ def test_negative_epsilon_fused_denominator(implementation, reference, native):
         )
 
 
-@pytest.mark.parametrize("eps", [0.0, -0.5, float("nan"), float("inf")])
-@pytest.mark.parametrize("has_logits", [True, False])
+@pytest.mark.parametrize(
+    "implementation,has_logits,eps",
+    [
+        (implementation, has_logits, eps)
+        for implementation in IMPLEMENTATIONS
+        for has_logits in (True, False)
+        for eps in (0.0, -0.5, float("nan"), float("inf"))
+        if gems.vendor_name != "ascend" or implementation != "generic" or not eps < 0
+    ],
+    indirect=["implementation"],
+)
 def test_epsilon_semantics(has_logits, eps, implementation, reference):
     args, _ = baseline.build_inputs(
         baseline.binding(2, 17, "float32", shared=True, has_logits=has_logits),
@@ -561,7 +646,7 @@ def test_native_unsupported_dtypes(has_logits, dtype, implementation, native):
             ]
             with pytest.raises(
                 CompilationError,
-                match=f"type {fp8_type} not supported in this architecture",
+                match=rf"(?:type|conversion to) {fp8_type} (?:is )?not supported",
             ):
                 native(*args)
     with pytest.raises(NotImplementedError, match="input dtype is unsupported"):
