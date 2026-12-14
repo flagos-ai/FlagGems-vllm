@@ -191,20 +191,17 @@ def logical_ascend_cache(cache):
 class AscendCandidateWindow:
     """Same inputs and native cache layout as the frozen baseline."""
 
-    def __init__(self, inputs, *, capacity=None):
+    def __init__(self, inputs, *, capacity=None, runtime=None):
         from flaggems_vllm.runtime.backend._ascend.ops.megapreattention import (
+            MegaPreAttentionRuntime,
             MegaPreAttentionWorkspace,
         )
 
-        self.group = dist.new_group(
-            ranks=dist.get_process_group_ranks(inputs.group), backend="hccl"
+        self.runtime = runtime or MegaPreAttentionRuntime(
+            inputs.hidden, inputs.group, capacity=capacity
         )
         self.workspace = MegaPreAttentionWorkspace(
-            inputs.hidden,
-            inputs.weight.shape[0],
-            self.group,
-            capacity=capacity,
-            rotary_dim=inputs.config.rotary_dim,
+            self.runtime, inputs.weight.shape[0], rotary_dim=inputs.config.rotary_dim
         )
         self.cache = make_ascend_cache(inputs.cache)
 
@@ -220,7 +217,7 @@ class AscendCandidateWindow:
                 inputs.rope,
                 self.cache,
                 inputs.slots,
-                self.group,
+                inputs.group,
                 num_heads=c.num_q_heads * inputs.group.size(),
                 num_kv_heads=c.global_kv_heads,
                 head_dim=c.head_dim,
@@ -553,7 +550,8 @@ def worker_context(rank, tp, directory, tokens, mode, device):
             with set_forward_context(None, config, num_tokens=tokens):
                 _EXTRA_CTX.flash_comm_v1_enabled = True
                 _EXTRA_CTX.pad_size = 0
-                yield
+                with torch.npu.stream(torch.npu.Stream()):
+                    yield
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()
@@ -635,6 +633,12 @@ def _run_worker(
             inputs["megapreattention"], capacity=workspace_capacity
         )
         ascend_windows["megapreattention"] = candidate
+        runtime = candidate.runtime
+        if workspace_capacity is not None:
+            rows = min(workspace_capacity, 2 * runtime.cores * runtime.block_rows) * tp
+            assert runtime.gathered.numel() == rows * source.hidden.shape[1]
+            assert candidate.workspace.projected.shape[0] == rows
+            assert candidate.workspace.prepared.shape[0] == rows
 
     def logical_cache(name):
         return ascend_windows[name].logical_cache() if ascend else inputs[name].cache
@@ -694,7 +698,11 @@ def _run_worker(
         for name in names:
             dist.barrier()
             graph = device_api.NPUGraph() if ascend else device_api.CUDAGraph()
-            with device_api.graph(graph, capture_error_mode="global"):
+            with device_api.graph(
+                graph,
+                stream=device_api.current_stream() if ascend else None,
+                capture_error_mode="global",
+            ):
                 outputs[name] = functions[name](inputs[name])
             graphs[name] = graph
 
@@ -712,7 +720,7 @@ def _run_worker(
         oracle_cache.fill_(0.375)
         oracle = independent_reference(replace(source, cache=oracle_cache), rope)
         if ascend:
-            candidate.workspace.gathered.fill_(float("nan"))
+            candidate.runtime.gathered.fill_(float("nan"))
             # Poison every destination before peers can start writing.
             device_api.synchronize()
             dist.barrier()
@@ -812,7 +820,7 @@ def _run_worker(
     calls.clear()
     if ascend:
         candidate.workspace.close()
-        dist.destroy_process_group(candidate.group)
+        candidate.runtime.close()
     else:
         with device_api.device((rank + 1) % tp):
             impl.clear_megapreattention_cache()
@@ -1102,6 +1110,23 @@ def _ppu_worker(
         native_context.__exit__(None, None, None)
 
 
+def _join_workers(context):
+    deadline = time.monotonic() + 600
+    try:
+        while not context.join(timeout=1):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("megapreattention worker round exceeded 600s")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+        for process in context.processes:
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+
+
 def run_distributed(
     tp,
     tokens,
@@ -1167,25 +1192,8 @@ def run_distributed(
                 nprocs=tp,
                 join=False,
             )
-            deadline = time.monotonic() + 600
-            try:
-                while not context.join(timeout=1):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "megapreattention worker round exceeded 600s"
-                        )
-                reports.append(
-                    json.loads((Path(directory) / "report.json").read_text())
-                )
-            finally:
-                for process in context.processes:
-                    if process.is_alive():
-                        process.terminate()
-                for process in context.processes:
-                    process.join(timeout=5)
-                    if process.is_alive():
-                        process.kill()
-                        process.join(timeout=5)
+            _join_workers(context)
+            reports.append(json.loads((Path(directory) / "report.json").read_text()))
     summary = {}
     if not check_only:
         from benchmark.test_megapreattention import summarize_rounds
@@ -1426,7 +1434,7 @@ def test_megapreattention_large_cache_offsets():
     assert output.tolist() == [(1 << 32) + (head << 30) + 7 * 512 for head in range(4)]
 
 
-@pytest.mark.parametrize("tp,tokens", ((2, 518), (4, 10780)))
+@pytest.mark.parametrize("tp,tokens", ((2, 518), (4, 10780), (2, 16390)))
 def test_megapreattention_ascend_tail(tp, tokens):
     require_ascend(tp)
     result = run_distributed(
@@ -1446,7 +1454,7 @@ def test_megapreattention_ascend_workspace_capacity():
         warmup=3,
         edge=True,
         check_only=True,
-        workspace_capacity=4096,
+        workspace_capacity=32768,
         model_dims=(2080, 14, 2),
         head_dim=128,
         rotary_dim=32,
@@ -1454,3 +1462,54 @@ def test_megapreattention_ascend_workspace_capacity():
         eps=0,
     )
     assert result["correctness_passed"]
+
+
+def _ascend_subgroup_worker(rank, directory):
+    device = torch.device("npu", rank)
+    with worker_context(rank, 4, directory, 518, "cudagraph", device):
+        groups = [
+            dist.new_group(ranks=pair, backend="hccl") for pair in ([0, 2], [1, 3])
+        ]
+        group = groups[rank % 2]
+        inputs, rope = make_inputs(518, 2, group.rank(), device=device, edge=True)
+        inputs.group = group
+        inputs.hidden.mul_(rank + 1)
+        first = AscendCandidateWindow(inputs)
+        second = AscendCandidateWindow(inputs, runtime=first.runtime)
+        with pytest.raises(RuntimeError, match="workspaces"):
+            first.runtime.close()
+        with torch.npu.stream(torch.npu.Stream()), pytest.raises(
+            RuntimeError, match="stream"
+        ):
+            first(inputs)
+        first(inputs)
+        second(inputs)
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=first.runtime.stream):
+            outputs = first(inputs), second(inputs)
+        try:
+            inputs.hidden.neg_()
+            expected = independent_reference(inputs, rope)
+            graph.replay()
+            torch.npu.synchronize()
+            for layer, output in zip((first, second), outputs):
+                check_outputs(output, expected, layer.logical_cache(), inputs.cache)
+        finally:
+            graph.reset()
+        first.workspace.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            first(inputs)
+        check_outputs(second(inputs), expected, second.logical_cache(), inputs.cache)
+        second.workspace.close()
+        first.runtime.close()
+        dist.destroy_process_group(group)
+
+
+def test_megapreattention_ascend_tp_subgroups():
+    require_ascend(4)
+    with tempfile.TemporaryDirectory(prefix="megapreattention-tp-") as directory:
+        context = torch.multiprocessing.spawn(
+            _ascend_subgroup_worker, args=(directory,), nprocs=4, join=False
+        )
+        _join_workers(context)
