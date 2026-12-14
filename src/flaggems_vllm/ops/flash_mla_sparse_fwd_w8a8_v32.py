@@ -29,7 +29,6 @@ else:
     import triton.language as tl
     import triton.language.core as tlc
 
-    from flaggems_vllm import runtime
     from flaggems_vllm.ops.flash_mla import _get_num_sms as get_num_sms
     from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import tle_subslice
     from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
@@ -960,7 +959,18 @@ else:
 
     @libentry()
     @libtuner(
-        configs=runtime.get_tuned_config("sparse_fp8_warp_specialized"),
+        configs=[
+            triton.Config(
+                {
+                    "SMALL_REGS": 56,
+                    "SMALL_WARPS": 4,
+                    "LARGE_REGS": 32,
+                    "LARGE_WARPS": 8,
+                },
+                num_warps=4,
+                num_stages=1,
+            )
+        ],
         key=[
             "B_BUCKET",
             "H",
@@ -1204,7 +1214,13 @@ else:
 
     @libentry()
     @libtuner(
-        configs=runtime.get_tuned_config("sparse_fp8_repair"),
+        configs=[
+            triton.Config(
+                {"BLOCK_H": 64, "BLOCK_K": 64, "REPAIR_GROUP": 256},
+                num_warps=8,
+                num_stages=1,
+            )
+        ],
         key=["H", "TOPK", "HAS_ROPE"],
     )
     @triton.jit
