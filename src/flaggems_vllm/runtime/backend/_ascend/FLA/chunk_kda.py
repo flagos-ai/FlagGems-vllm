@@ -51,6 +51,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    _fused_kda_gate_beta as _fused_gate_beta_impl,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import _validate_chunk_kda_inputs
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda as _generic_chunk_kda
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
@@ -171,10 +174,25 @@ MAX_GRID_BLOCKS = 32768
 # rebasing at all.  Set FLAGGEMS_ASCEND_KDA_BT=64 on a part with a larger UB.
 _ASCEND_BT = 32
 _ASCEND_BT_ENV = "FLAGGEMS_ASCEND_KDA_BT"
+# The fused-gate entry is the only caller that opts into the wider 64-row tile
+# (accuracy-gated by the fused op's own test matrix). The flag is a context
+# switch around its internal forward call; every other caller keeps BT=32.
+_FUSED_BT_CTX: list[bool] = [False]
 
 
 def _ascend_chunk_width() -> int:
-    """Chunk width the Ascend KDA kernels tile with (override for tuning)."""
+    """Chunk width the Ascend KDA kernels tile with (override for tuning).
+
+    The fused-gate context (``_FUSED_BT_CTX``) widens this to 64 for K=V<=64:
+    the fused entry is the only caller whose accuracy gate covers the wider
+    tile (fused acc 12/12 at BT=64), and it is where the row time actually
+    matters (fused [1,8192,8,64] on this 910B4-1: 5.35 -> 3.30 ms fp16,
+    4.83 -> 2.97 ms bf16).  The plain forward serves callers with tight fp16
+    comparisons, where BT=64 drifts past the 5e-3 ratio (prod_tp16_4096_k64,
+    dense_512), so that path keeps the conservative 32.
+    """
+    if _FUSED_BT_CTX[0]:
+        return 64
     raw = os.environ.get(_ASCEND_BT_ENV)
     if not raw:
         return _ASCEND_BT
@@ -315,6 +333,36 @@ def _chunk_kda_backend() -> str:
         raise ValueError(
             f"invalid {_BACKEND_ENV}={value!r}; expected one of: {choices}"
         ) from exc
+
+
+# The AscendC/TLE kernels tile the head dimension inside the AIV UB.  At K=128
+# the state kernel asks bishengir for 2 MiB of UB (192 KiB available) and the
+# whole kernel is rejected ("ub overflow, requires 2097152 bits while 1572864
+# bits available"), so K/V=128 shapes take the portable Triton pipeline instead
+# of failing to compile.  K=64 stays on the fast path.
+# The state kernel itself has a per-shape BV policy that keeps K = V = 128
+# inside the 910B4 UB budget (it runs the wide tiles single-buffered and
+# measured 4.98 ms at (1, 8192, 8, 128, 128)), and the whole TLE pipeline
+# (intra + output kernels) compiles at that width.
+_TLE_MAX_HEAD_DIM = 64
+
+# K = V = 128 runs the TLE chain too once the token axis is long enough to
+# amortise its larger per-launch working set: the wide tiles are
+# single-buffered (``_pick_bv``) and at 512 tokens they lose to the portable
+# pipeline (0.83 ms vs 0.73 ms measured), while at 8192 they win by ~2x
+# (4.53 ms vs 8.70 ms fp16, 3.93 ms vs 8.70 ms bf16 on 910B4-1).  The
+# threshold keeps short rows on the portable path.
+_TLE_WIDE_HEAD_DIM = 128
+_TLE_WIDE_MIN_TOKENS = 2048
+
+
+def _tle_head_dims_ok(k: torch.Tensor, v: torch.Tensor, t: int | None = None) -> bool:
+    kd, vd = k.shape[-1], v.shape[-1]
+    if kd <= _TLE_MAX_HEAD_DIM and vd <= _TLE_MAX_HEAD_DIM:
+        return True
+    if kd > _TLE_WIDE_HEAD_DIM or vd > _TLE_WIDE_HEAD_DIM:
+        return False
+    return t is not None and t >= _TLE_WIDE_MIN_TOKENS
 
 
 @triton.jit
@@ -1624,7 +1672,11 @@ def chunk_kda(
             "(FlagTree triton on Ascend)"
         )
 
-    if backend in {"auto", "tle"} and HAS_TLE_KDA:
+    if (
+        backend in {"auto", "tle"}
+        and HAS_TLE_KDA
+        and _tle_head_dims_ok(k, v, q.shape[1])
+    ):
         return ascend_tle_chunk_kda_fwd_infer(
             q=q,
             k=k,
@@ -1707,7 +1759,11 @@ def _dispatch_activated_gate(
             "(FlagTree triton on Ascend)"
         )
 
-    if backend in {"auto", "tle"} and HAS_TLE_KDA:
+    if (
+        backend in {"auto", "tle"}
+        and HAS_TLE_KDA
+        and _tle_head_dims_ok(k, v, q.shape[1])
+    ):
         return ascend_tle_chunk_kda_fwd_infer(
             q=q,
             k=k,
@@ -1907,7 +1963,173 @@ def chunk_kda_fwd_with_cumulative_g(
 # backend has no fused-gate kernel of its own, so the entry reuses the tree
 # implementation instead of copying it; the real per-backend gains stay on the
 # ``chunk_kda_fwd``/``chunk_kda_fwd_with_cumulative_g`` entries above.
-chunk_kda_with_fused_gate_fwd = _generic_chunk_kda_with_fused_gate_fwd
+#
+# Long dense sequences are split into time slices here: a 32768-token call
+# folds the whole sequence into a single launch, and the serial h/o pass over
+# 2048 chunks trips the AICore watchdog (``507014``) on 910B even with the
+# h/o tuning space narrowed.  Slicing with the state carried across slices is
+# algebraically exact for the chunked recurrence (every intermediate h/o pass
+# already restarts from ``initial_state``) and keeps each launch short.  The
+# slice size is fixed at 8192 tokens.
+_FUSED_SLICE_T = 8192
+
+
+def _fused_gate_then_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None,
+    scale: float | None,
+    lower_bound: float | None,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+):
+    """Materialise the bounded gate, then run the specialised Ascend forward.
+
+    The portable entry materialises the gate and then calls the *shared* Triton
+    ``chunk_kda_fwd``; on Ascend that means the fused row pays the plain-Triton
+    forward even though ``chunk_kda_fwd`` has a TLE pipeline.  Only the public
+    ``chunk_kda_fwd`` dispatch reaches it, so the forward is called here (the
+    module-local name resolves to the Ascend entry).
+    """
+    gate, beta = _fused_gate_beta_impl(
+        raw_g, raw_beta, A_log, g_bias, lower_bound, out_dtype=q.dtype
+    )
+    beta = beta.to(q.dtype)
+    wide = (
+        os.environ.get(_ASCEND_BT_ENV) is None
+        and q.shape[-1] <= 64
+        and v.shape[-1] <= 64
+    )
+    _FUSED_BT_CTX[0] = wide
+    try:
+        return chunk_kda_fwd(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+    finally:
+        _FUSED_BT_CTX[0] = False
+
+
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int = 16,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+):
+    """Fused gate+beta+forward entry with watchdog-safe time slicing.
+
+    Variable-length batches, return-h and checkpoint requests keep the
+    unsliced path; everything else is split on ``chunk_size`` boundaries and
+    the final state of one slice seeds the next.
+    """
+    total_t = q.shape[1] if q.ndim == 4 else None
+    slice_t = _FUSED_SLICE_T
+    if (
+        cu_seqlens is not None
+        or return_h
+        or checkpoint_state is not None
+        or checkpoint_offsets is not None
+        or total_t is None
+        or slice_t <= 0
+        or not state_v_first
+        or total_t % chunk_size != 0
+    ):
+        return _generic_chunk_kda_with_fused_gate_fwd(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            scale,
+            initial_state,
+            output_final_state,
+            lower_bound,
+            cu_seqlens,
+            out,
+            checkpoint_state,
+            checkpoint_offsets,
+            chunk_size,
+            state_v_first,
+            return_h,
+            use_qk_l2norm_in_kernel,
+        )
+
+    if total_t <= slice_t:
+        o, state = _fused_gate_then_forward(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            scale,
+            lower_bound,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+        )
+        if out is not None:
+            out.copy_(o)
+            o = out
+        return o, (state if output_final_state else None)
+
+    o = None
+    state = initial_state
+    for start in range(0, total_t, slice_t):
+        end = min(start + slice_t, total_t)
+        last = end == total_t
+        piece, state = _fused_gate_then_forward(
+            q[:, start:end],
+            k[:, start:end],
+            v[:, start:end],
+            raw_g[:, start:end],
+            raw_beta[:, start:end],
+            A_log,
+            g_bias,
+            scale,
+            lower_bound,
+            state,
+            output_final_state or not last,
+            use_qk_l2norm_in_kernel,
+        )
+        if o is None:
+            o = piece.new_empty((piece.shape[0], total_t, *piece.shape[2:]))
+        o[:, start:end] = piece
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, (state if output_final_state else None)
+
 
 # ``fused_kda_gate``/``fused_kda_gate_beta`` are single-pass elementwise kernels
 # over ``[B, T, H, D]``: one read and one write of the gate, with no chunking,
