@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 # Only enable cached launchers for the backend ABIs with verified stream,
 # pointer-specialization and launch-hook behavior.
+_PPU_LAUNCHER = ("triton.backends.ppu.driver", "HggcLauncher")
 _vendor = runtime.device.vendor_name
 _triton_version = triton.__version__.split(".")[:2]
 _npu_launch = _vendor == "ascend" and _triton_version == ["3", "5"]
@@ -27,7 +28,9 @@ _hygon_launch = _vendor == "hygon"
 _hcu_within_2gb = None
 _launch_plans = {}
 _tensor_guards = None
-if _npu_launch or (_vendor in ("nvidia", "hygon") and _triton_version == ["3", "6"]):
+if _npu_launch or (
+    _vendor in ("nvidia", "hygon", "thead") and _triton_version == ["3", "6"]
+):
     from triton import knobs
 
     if _hygon_launch and hasattr(triton.backends, "hcu"):
@@ -465,8 +468,11 @@ def _cuda_launcher(kernel, programs):
     run = kernel.run
     launch_metadata = (kernel.function, kernel.packed_metadata, None, None, None)
     if (
-        type(run).__module__ == "triton.backends.nvidia.driver"
-        and type(run).__name__ == "CudaLauncher"
+        (type(run).__module__, type(run).__name__)
+        in (
+            ("triton.backends.nvidia.driver", "CudaLauncher"),
+            _PPU_LAUNCHER,
+        )
         and getattr(run, "global_scratch_size", -1) == 0
         and getattr(run, "profile_scratch_size", -1) == 0
         and not getattr(run, "launch_cooperative_grid", True)
@@ -474,7 +480,7 @@ def _cuda_launcher(kernel, programs):
         and getattr(getattr(run, "launch", None), "__module__", None)
         == "__triton_launcher"
     ):
-        # For a zero-scratch CUDA kernel this wrapper only forwards launch
+        # The CUDA and PPU zero-scratch wrappers only forward launch
         # flags, scratch placeholders and metadata to the C entry. Capture the
         # driver's actual prefix with a copy so concurrent launchers and hooks
         # remain untouched. Never retain tensors, addresses or the stream.
@@ -495,6 +501,10 @@ def _cuda_launcher(kernel, programs):
 
 
 def _remember_launch(kernel, programs, tensors, scalars, page, rope):
+    if _vendor == "thead":
+        launcher = type(kernel.run)
+        if (launcher.__module__, launcher.__name__) != _PPU_LAUNCHER:
+            return
     if not (_current_device and (_npu_launch or _current_stream)) or any(
         type(t) is not torch.Tensor or t.data_ptr() % _decode_kernel.divisibility
         for t in tensors
@@ -650,7 +660,7 @@ def fused_kimi_k3_mla_decode_q_concat_ds_mla_insert(
     head_tile = 1
     tile, minimum_heads = (8, 512) if vendor == "hygon" else (4, 4096)
     if (
-        vendor in ("nvidia", "hygon")
+        vendor in ("nvidia", "hygon", "thead")
         and heads % tile == 0
         and batch * heads >= minimum_heads
         and all(stride % 8 == 0 for stride in query_strides)

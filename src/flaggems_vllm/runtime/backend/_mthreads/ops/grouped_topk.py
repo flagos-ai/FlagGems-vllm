@@ -393,7 +393,7 @@ def triton_grouped_topk_fused_small_expert_count_kernel(
             score_sigmoid,
             mask=(rows[:, None, None] < row_len)
             & (groups[None, :, None] < num_groups)
-            & (group_experts[None, :, None] < num_experts_per_group),
+            & (group_experts[None, None, :] < num_experts_per_group),
         )
         bias_val = tl.load(
             routing_bias_ptr + bias_offs,
@@ -815,6 +815,31 @@ def grouped_topk(
 
     num_experts_per_group = num_experts // n_group
 
+    if num_tokens == 0:
+        shape = (0, topk)
+        return (
+            torch.empty(shape, device=scores.device, dtype=torch.float32),
+            torch.empty(shape, device=scores.device, dtype=torch.int32),
+        )
+
+    # The MThreads fused kernel assumes dense scores rows when addressing both
+    # the score matrix and its private scratch buffers. Reuse the shared Triton
+    # implementation for row-padded inputs, whose score and scratch strides
+    # differ, while retaining the vendor kernel for the common dense layout.
+    if scores.stride(0) != num_experts:
+        from flaggems_vllm.ops.grouped_topk import grouped_topk as generic_grouped_topk
+
+        return generic_grouped_topk(
+            scores,
+            n_group,
+            topk_group,
+            topk,
+            renormalize,
+            routed_scaling_factor,
+            bias,
+            scoring_func,
+        )
+
     if scores.dtype == torch.float32:
         INPUT_DTYPE = tl.float32
     elif scores.dtype == torch.float16:
@@ -838,6 +863,45 @@ def grouped_topk(
         & (topk <= 8)
         & (topk_group <= 4)
     )
+    if (
+        not (is_single_group or is_multi_group)
+        and 2 <= num_experts_per_group
+        and num_experts <= 1024
+        and 1 <= topk_group <= n_group
+        and 1 <= topk <= min(32, num_experts_per_group * topk_group)
+    ):
+        from flaggems_vllm.ops.grouped_topk import _grouped_topk_fused_select_kernel
+
+        shape = (num_tokens, topk)
+        values = torch.empty(shape, device=scores.device, dtype=torch.float32)
+        indices = torch.empty(shape, device=scores.device, dtype=torch.int32)
+        # Use the tuned kernel body directly. LibTuner's MThreads timing path
+        # adds roughly 1.9 ms per launch, which dominates this short kernel.
+        _grouped_topk_fused_select_kernel.fn[(num_tokens,)](
+            scores,
+            bias,
+            values,
+            indices,
+            None,
+            num_tokens,
+            num_experts,
+            n_group,
+            topk_group,
+            topk,
+            scores.stride(0),
+            scores.stride(1),
+            bias.stride(0),
+            routed_scaling_factor,
+            SCORING_FUNC=scoring_func,
+            RENORMALIZE=renormalize,
+            HAS_PADDING=False,
+            USE_SORT=False,
+            FAST_RANK=False,
+            num_warps=4,
+            num_stages=1,
+        )
+        return values, indices
+
     if is_single_group | is_multi_group:
         topk_values = torch.empty(
             (num_tokens, topk),

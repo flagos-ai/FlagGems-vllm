@@ -19,6 +19,7 @@ so the ``[V, K]`` accumulator is traversed twice per token instead of three
 times, and hoists ``A_log``/``dt_bias`` out of the loop.
 """
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -33,6 +34,8 @@ from flaggems_vllm.ops.FLA.fused_recurrent_kda import (
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 
+logger = logging.getLogger(__name__)
+
 # UB budget the dense-path BV cap is derived from: Ascend 910B exposes 192 KiB
 # of UB per AIV core. Kept below the hard limit so the per-token vectors and the
 # normalisation temporaries still fit alongside the state tile.
@@ -45,7 +48,7 @@ def _vector_core_count(device_index):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["pool", "blocks", "extra", "normalize"])
 def _ascend_recurrent_kda_kernel(
     Q,
     Kp,
@@ -62,44 +65,44 @@ def _ascend_recurrent_kda_kernel(
     Accepted,
     scale,
     lower_bound,
+    pool,
+    blocks,
+    extra,
+    normalize,
     META: tl.constexpr,
 ):
     T: tl.constexpr = META[0]
     H: tl.constexpr = META[1]
     K: tl.constexpr = META[2]
     V: tl.constexpr = META[3]
-    POOL: tl.constexpr = META[4]
-    QS: tl.constexpr = META[5]
-    KS: tl.constexpr = META[6]
-    VS: tl.constexpr = META[7]
-    GS: tl.constexpr = META[8]
-    BS: tl.constexpr = META[9]
-    SS: tl.constexpr = META[10]
-    IX: tl.constexpr = META[11]
-    WIDTH: tl.constexpr = META[12]
-    VARLEN: tl.constexpr = META[13]
-    INDEXED: tl.constexpr = META[14]
-    TABLE: tl.constexpr = META[15]
-    INPLACE: tl.constexpr = META[16]
-    VECTOR_BETA: tl.constexpr = META[17]
-    NORMALIZE: tl.constexpr = META[18]
-    BK: tl.constexpr = META[19]
-    BV: tl.constexpr = META[20]
-    TOTAL: tl.constexpr = META[21]
-    FAST: tl.constexpr = META[22]
+    QS: tl.constexpr = META[4]
+    KS: tl.constexpr = META[5]
+    VS: tl.constexpr = META[6]
+    GS: tl.constexpr = META[7]
+    BS: tl.constexpr = META[8]
+    SS: tl.constexpr = META[9]
+    IX: tl.constexpr = META[10]
+    WIDTH: tl.constexpr = META[11]
+    VARLEN: tl.constexpr = META[12]
+    INDEXED: tl.constexpr = META[13]
+    TABLE: tl.constexpr = META[14]
+    INPLACE: tl.constexpr = META[15]
+    VECTOR_BETA: tl.constexpr = META[16]
+    BK: tl.constexpr = META[17]
+    BV: tl.constexpr = META[18]
+    FAST: tl.constexpr = META[19]
     # Kimi K3 passes the raw gate projection and expects the bounded gate plus
     # beta's sigmoid to be fused, matching AscendC recurrent_kda's
     # use_gate_in_kernel / use_beta_sigmoid_in_kernel / safe_gate flags.
-    SAFE_GATE: tl.constexpr = META[23]
-    BETA_SIGMOID: tl.constexpr = META[24]
-    SPEC: tl.constexpr = META[25]
-    DENSE: tl.constexpr = META[26]
-    BTOK: tl.constexpr = META[27]
-    programs = tl.num_programs(0)
+    SAFE_GATE: tl.constexpr = META[20]
+    BETA_SIGMOID: tl.constexpr = META[21]
+    SPEC: tl.constexpr = META[22]
+    DENSE: tl.constexpr = META[23]
+    BTOK: tl.constexpr = META[24]
     core = tl.program_id(0)
-    blocks = TOTAL // programs
-    extra = TOTAL - blocks * programs
-    first = core * blocks + tl.minimum(core, extra)
+    WIDE: tl.constexpr = META[25]
+    core_offset = core.to(tl.int64) if WIDE else core
+    first = core_offset * blocks + tl.minimum(core, extra)
     last = first + blocks + (core.to(tl.float32) < extra).to(tl.int32)
     for pid in range(first, last):
         nv = tl.cdiv(V, BV)
@@ -111,22 +114,31 @@ def _ascend_recurrent_kda_kernel(
             end = tl.load(Cu + n + 1).to(tl.int64)
             batch = 0
         else:
-            start, end, batch = 0, T, n
+            if WIDE:
+                start = tl.full((), 0, tl.int64)
+                end = tl.full((), T, tl.int64)
+            else:
+                start, end = 0, T
+            batch = n
         # Unindexed native KDA state is token-major: the first token selects h0.
         slot = (batch * T + start).to(tl.int64)
-        valid = slot < POOL
+        valid = slot < pool
         if INDEXED:
             # Speculative decode seeds from the last accepted token's column
             # rather than column zero.
-            column = 0
+            # A masked scalar int64 load lowers to a faulting vector select on 910B.
             if SPEC:
                 column = tl.load(Accepted + n).to(tl.int64) - 1
-            inrange = (column >= 0) & (column < WIDTH)
-            slot = tl.load(Indices + n * IX[0] + column * IX[1], inrange, 0).to(
-                tl.int64
-            )
-            valid = inrange & (slot > 0) & (slot < POOL)
+                inrange = (column >= 0) & (column < WIDTH)
+                slot = tl.full((), 0, tl.int64)
+                if inrange:
+                    slot = tl.load(Indices + n * IX[0] + column * IX[1]).to(tl.int64)
+            else:
+                slot = tl.load(Indices + n * IX[0]).to(tl.int64)
+            valid = (slot > 0) & (slot < pool)
         rk = tl.arange(0, BK)
+        if WIDE:
+            rk = rk.to(tl.int64)
         rv = iv * BV + tl.arange(0, BV)
         if DENSE:
             # A dense [V, K] page addresses as a 2D tile, so the state never
@@ -140,6 +152,8 @@ def _ascend_recurrent_kda_kernel(
             ).to(tl.float32)
         else:
             linear = tl.arange(0, BV * BK)
+            if WIDE:
+                linear = linear.to(tl.int64)
             flat_v, flat_k = iv * BV + linear // BK, linear - (linear // BK) * BK
             if FAST:
                 # Expose a unit-stride 1D transfer directly to the NPU compiler.
@@ -225,7 +239,12 @@ def _ascend_recurrent_kda_kernel(
                 k = tl.load(
                     Kp + batch * KS[0] + t * KS[1] + h * KS[2] + rk * KS[3], key_mask, 0
                 ).to(tl.float32)
-            if NORMALIZE:
+            if FAST:
+                qn = q / tl.sqrt(tl.sum(q * q, 0) + 1.0e-6)
+                kn = k / tl.sqrt(tl.sum(k * k, 0) + 1.0e-6)
+                q = tl.where(normalize != 0, qn, q)
+                k = tl.where(normalize != 0, kn, k)
+            elif normalize != 0:
                 q /= tl.sqrt(tl.sum(q * q, 0) + 1.0e-6)
                 k /= tl.sqrt(tl.sum(k * k, 0) + 1.0e-6)
             q *= scale
@@ -288,12 +307,12 @@ def _ascend_recurrent_kda_kernel(
                     # ("Loop-carried variable column has initial type int32 but
                     # is re-assigned to int64 in loop").
                     token_column = (t - start).to(tl.int64)
-                    dest = tl.load(
-                        Indices + n * IX[0] + token_column * IX[1],
-                        token_column < WIDTH,
-                        0,
-                    ).to(tl.int64)
-                    store = store & (token_column < WIDTH) & (dest > 0) & (dest < POOL)
+                    dest = tl.full((), 0, tl.int64)
+                    if token_column < WIDTH:
+                        dest = tl.load(Indices + n * IX[0] + token_column * IX[1]).to(
+                            tl.int64
+                        )
+                    store = store & (dest > 0) & (dest < pool)
                 if DENSE:
                     tl.store(
                         Final + dest * SS[0] + state_offsets,
@@ -320,6 +339,171 @@ def _ascend_recurrent_kda_kernel(
                         tl.where(valid, acc.reshape((BV * BK,)), 0),
                         state_mask,
                     )
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=[
+        "scale",
+        "t_size",
+        "heads",
+        "keys",
+        "values",
+        "total",
+        "pool",
+        "q0",
+        "q1",
+        "q2",
+        "k0",
+        "k1",
+        "k2",
+        "v0",
+        "v1",
+        "v2",
+        "v3",
+        "g0",
+        "g1",
+        "g2",
+        "b0",
+        "b1",
+        "b2",
+        "b3",
+        "s0",
+        "s1",
+        "s2",
+        "i0",
+        "i1",
+        "width",
+        "inplace",
+        "norm",
+        "has_cu",
+        "has_slots",
+    ]
+)
+def _strided_recurrent_kda(
+    Q,
+    Kp,
+    Vp,
+    G,
+    Beta,
+    State,
+    Out,
+    Final,
+    Cu,
+    Indices,
+    scale,
+    t_size,
+    heads,
+    keys,
+    values,
+    total,
+    pool,
+    q0,
+    q1,
+    q2,
+    q3: tl.constexpr,
+    k0,
+    k1,
+    k2,
+    k3: tl.constexpr,
+    v0,
+    v1,
+    v2,
+    v3,
+    g0,
+    g1,
+    g2,
+    g3: tl.constexpr,
+    b0,
+    b1,
+    b2,
+    b3,
+    s0,
+    s1,
+    s2,
+    s3: tl.constexpr,
+    i0,
+    i1,
+    width,
+    inplace,
+    norm,
+    BK: tl.constexpr,
+    has_cu,
+    has_slots,
+    WIDE: tl.constexpr,
+):
+    rk = tl.arange(0, BK)
+    first = tl.program_id(0)
+    if WIDE:
+        rk = rk.to(tl.int64)
+        first = first.to(tl.int64)
+    key_mask = rk < keys
+    for pid in range(first, total, tl.num_programs(0)):
+        row = pid % values
+        nh = pid // values
+        n, h = nh // heads, nh % heads
+        if has_cu != 0:
+            start = tl.load(Cu + n).to(tl.int64)
+            end = tl.load(Cu + n + 1).to(tl.int64)
+            batch = tl.full((), 0, tl.int64)
+        else:
+            start = tl.full((), 0, tl.int64)
+            end = t_size.to(tl.int64)
+            batch = n.to(tl.int64)
+        if has_slots != 0:
+            slot = tl.load(Indices + n.to(tl.int64) * i0).to(tl.int64)
+            valid = (slot > 0) & (slot < pool)
+        else:
+            slot = batch * t_size + start
+            valid = slot < pool
+        state_offsets = h.to(tl.int64) * s1 + row.to(tl.int64) * s2 + rk * s3
+        acc = tl.load(State + slot * s0 + state_offsets, key_mask & valid, 0).to(
+            tl.float32
+        )
+        for t in range(start, end):
+            q = tl.load(Q + batch * q0 + t * q1 + h * q2 + rk * q3, key_mask, 0).to(
+                tl.float32
+            )
+            k = tl.load(Kp + batch * k0 + t * k1 + h * k2 + rk * k3, key_mask, 0).to(
+                tl.float32
+            )
+            if norm != 0:
+                q /= tl.sqrt(tl.sum(q * q, 0) + 1.0e-6)
+                k /= tl.sqrt(tl.sum(k * k, 0) + 1.0e-6)
+            q *= scale
+            gate = tl.load(G + batch * g0 + t * g1 + h * g2 + rk * g3, key_mask, 0).to(
+                tl.float32
+            )
+            value = tl.load(Vp + batch * v0 + t * v1 + h * v2 + row * v3).to(tl.float32)
+            beta = tl.load(Beta + batch * b0 + t * b1 + h * b2 + row * b3).to(
+                tl.float32
+            )
+            acc = acc * tl.exp(gate)
+            acc = acc + (value - tl.sum(acc * k, 0)) * beta * k
+            token = batch * t_size + t
+            out_index = (token * heads + h) * values + row
+            output = tl.sum(acc * q, 0)
+            tl.store(Out + out_index, tl.where(valid, output, 0))
+            if inplace != 0:
+                dest = slot
+                if i1 != 0:
+                    col = t - start
+                    dest = tl.full((), 0, tl.int64)
+                    if col < width:
+                        dest = tl.load(Indices + n.to(tl.int64) * i0 + col * i1).to(
+                            tl.int64
+                        )
+                store = valid & (dest > 0) & (dest < pool)
+                tl.store(Final + dest * s0 + state_offsets, acc, key_mask & store)
+            else:
+                tl.store(
+                    Final + out_index * keys + rk, tl.where(valid, acc, 0), key_mask
+                )
+
+
+def _input_strides(tensor, varlen):
+    strides = tensor.stride()
+    return (0, *strides[1:]) if varlen else strides
 
 
 def fused_recurrent_kda(
@@ -365,6 +549,7 @@ def fused_recurrent_kda(
 
     Omitting all four keeps the pre-activated-gate contract unchanged.
     """
+    logger.debug("GEMS_ASCEND FUSED_RECURRENT_KDA")
     scale = (
         q.shape[-1] ** -0.5
         if scale is None and q.ndim == 4 and q.shape[-1] > 0
@@ -428,8 +613,14 @@ def fused_recurrent_kda(
             ix, width = ssm_state_indices.stride(), ssm_state_indices.shape[1]
     # Tokens a single program walks: speculative requests carry `width`
     # candidate tokens per sequence, plain decode exactly one.
-    btok = triton.next_power_of_2(max(width, 1))
-    bs = beta.stride() if beta.ndim == 4 else (*beta.stride(), 0)
+    # Stage short, unit-stride feature rows. Stepped feature views need the
+    # per-token loads to preserve their physical strides on 910B.
+    stage_tokens = 1 < width <= 8 and all(x.stride(-1) == 1 for x in (q, k, v, g))
+    btok = triton.next_power_of_2(width) if stage_tokens else 1
+    varlen = cu_seqlens is not None
+    bs = _input_strides(beta, varlen)
+    if beta.ndim == 3:
+        bs = (*bs, 0)
     if safe_gate and (A_log is None or dt_bias is None):
         raise ValueError("The in-kernel safe gate needs both A_log and dt_bias")
     if safe_gate and (A_log.numel() != h or dt_bias.numel() != h * dk):
@@ -439,9 +630,70 @@ def fused_recurrent_kda(
             raise ValueError("Accepted-token counts require a 2D state table")
         if num_accepted_tokens.shape != (n,):
             raise ValueError("Accepted-token counts must be a [N] vector")
+        num_accepted_tokens = num_accepted_tokens.contiguous()
+    if safe_gate:
+        A_log = A_log.contiguous()
+        dt_bias = dt_bias.contiguous()
+    # Address terms are formed in elements. Bound their individual products by
+    # the backing allocation, including padded or offset views. Leave room for
+    # the final grid-stride increment near the signed 32-bit boundary.
+    tensors = (q, k, v, g, beta, initial_state, out, final, ssm_state_indices)
+    wide = max(n * h * dv, h * dk) >= 1 << 30 or any(
+        x.untyped_storage().nbytes() >= (1 << 31) * x.element_size()
+        for x in tensors
+        if x is not None
+    )
     with torch_device_fn.device(q.device):
+        if (not fast or dk < 64 or dk > 128) and not (
+            safe_gate or use_beta_sigmoid_in_kernel or num_accepted_tokens is not None
+        ):
+            tile_k = max(32, triton.next_power_of_2(dk))
+            total = n * h * dv
+            grid = (min(total, _vector_core_count(q.device.index)),)
+            _strided_recurrent_kda[grid](
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state,
+                out,
+                final,
+                cu_seqlens if varlen else triton.reinterpret(initial_state, tl.int32),
+                (
+                    ssm_state_indices
+                    if ssm_state_indices is not None
+                    else triton.reinterpret(initial_state, tl.int64)
+                ),
+                scale,
+                t,
+                h,
+                dk,
+                dv,
+                total,
+                initial_state.shape[0],
+                *q.stride(),
+                *k.stride(),
+                *v.stride(),
+                *g.stride(),
+                *bs,
+                *initial_state.stride(),
+                *ix,
+                width,
+                int(inplace_final_state),
+                int(use_qk_l2norm_in_kernel),
+                tile_k,
+                int(varlen),
+                int(ssm_state_indices is not None),
+                wide,
+                num_warps=warps,
+                num_stages=stages,
+                enable_fp_fusion=False,
+            )
+            return out, final
         total = n * h * triton.cdiv(dv, bv)
         grid = (min(total, _vector_core_count(q.device.index)),)
+        blocks, extra = divmod(total, grid[0])
         _ascend_recurrent_kda_kernel[grid](
             q,
             k,
@@ -458,16 +710,19 @@ def fused_recurrent_kda(
             num_accepted_tokens,
             scale,
             lower_bound,
+            initial_state.shape[0],
+            blocks,
+            extra,
+            int(use_qk_l2norm_in_kernel),
             (
-                t,
+                0 if cu_seqlens is not None else t,
                 h,
                 dk,
                 dv,
-                initial_state.shape[0],
-                q.stride(),
-                k.stride(),
-                v.stride(),
-                g.stride(),
+                _input_strides(q, varlen),
+                _input_strides(k, varlen),
+                _input_strides(v, varlen),
+                _input_strides(g, varlen),
                 bs,
                 initial_state.stride(),
                 ix,
@@ -477,16 +732,15 @@ def fused_recurrent_kda(
                 ssm_state_indices is not None and ssm_state_indices.ndim == 2,
                 inplace_final_state,
                 beta.ndim == 4,
-                use_qk_l2norm_in_kernel,
                 triton.next_power_of_2(dk),
                 bv,
-                total,
                 fast,
                 safe_gate,
                 use_beta_sigmoid_in_kernel,
                 num_accepted_tokens is not None,
                 dense,
                 btok,
+                wide,
             ),
             num_warps=warps,
             num_stages=stages,

@@ -541,7 +541,7 @@ def test_flash_mla_sparse_vendor_export_and_abi():
     op = flaggems_vllm.flash_mla_sparse_fwd
     assert inspect.signature(op) == inspect.signature(generic.flash_mla_sparse_fwd)
     if flaggems_vllm.vendor_name == "thead":
-        from flaggems_vllm.runtime.backend._thead.fused import flashmla_sparse
+        from flaggems_vllm.runtime.backend._thead.ops import flashmla_sparse
 
         assert op is flashmla_sparse.flash_mla_sparse_fwd
         # no query tokens: empty outputs, no launch
