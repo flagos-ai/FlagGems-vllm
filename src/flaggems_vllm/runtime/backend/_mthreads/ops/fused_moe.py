@@ -3320,7 +3320,10 @@ _FP8_PERSIST_MIN = int(os.environ.get("GEMS_FP8_DENSE_PERSIST_MIN", "8192"))
 # out-of-bounds codegen bug once the row count passes this threshold, so those
 # launches fall back to opt-level=0 per kernel (0 disables the split).
 _FP8_LLC_OPT0_MIN = int(os.environ.get("GEMS_FP8_DENSE_LLC_OPT0_MIN", "100000"))
-_FP8_M_MIN = int(os.environ.get("GEMS_FP8_DENSE_M", "1024"))
+# The dense path pads only the experts a token actually routes to, so it stays
+# cheap at tiny M; the generic blockwise kernel it replaces was 8-190x slower
+# on the low-M Mixtral shapes (M=4/16: 237 ms), hence the gate defaults open.
+_FP8_M_MIN = int(os.environ.get("GEMS_FP8_DENSE_M", "1"))
 _FP8_TWON = int(os.environ.get("GEMS_FP8_DENSE_TWON", "1"))
 _FP8_TWON_PERSIST = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST", "1"))
 _FP8_TWON_MAXN = int(os.environ.get("GEMS_FP8_DENSE_TWON_MAXN", "2048"))
