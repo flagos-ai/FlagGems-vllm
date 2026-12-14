@@ -129,7 +129,6 @@ def _install():
     _generic.HAS_TLE = True
     # Radix final select is slower on a C550, and wrong in prefill.
     _generic._final_select_radix = _final_select_rank
-    _generic.NUM_THREADS_PER_BLOCK_MERGE = _MAX_THREADS
     warp, maxt = _generic._launch_geometry()
     _generic._LAUNCH_GEOMETRY = (warp, min(maxt, _MAX_THREADS))
 
@@ -176,16 +175,26 @@ METAX_FINAL_ITEMS = 256
 def top_k_per_row_prefill(
     logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
 ):
+    block_size = None
+    num_final_items = None
     if ensure_tle():
-        # Read by the generic host dispatch on this very call.
-        _generic.NUM_FILNAL_ITEMS = METAX_FINAL_ITEMS
         vocab_size = logits.shape[1]
         if vocab_size >= WIDE_TILE_VOCAB:
-            _generic.NUM_THREADS_PER_BLOCK = 1024
+            block_size = 1024
         elif vocab_size >= MEDIUM_TILE_VOCAB:
-            _generic.NUM_THREADS_PER_BLOCK = 512
+            block_size = 512
         else:
-            _generic.NUM_THREADS_PER_BLOCK = 256
+            block_size = 256
+        num_final_items = METAX_FINAL_ITEMS
     return _generic.top_k_per_row_prefill(
-        logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+        logits,
+        row_starts,
+        row_ends,
+        indices,
+        num_rows,
+        stride0,
+        stride1,
+        top_k,
+        block_size=block_size,
+        num_final_items=num_final_items,
     )

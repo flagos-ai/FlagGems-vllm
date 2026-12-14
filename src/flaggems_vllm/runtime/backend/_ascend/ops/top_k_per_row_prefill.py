@@ -212,6 +212,18 @@ CHUNK_K = 2048
 FIXUP_NOSYNC_ROWS = 16384
 
 
+def _is_graph_capturing():
+    """Whether the active Ascend stream is being captured."""
+    npu = getattr(torch, "npu", None)
+    is_capturing = getattr(npu, "is_current_stream_capturing", None)
+    if is_capturing is None:
+        return False
+    try:
+        return bool(is_capturing())
+    except Exception:  # noqa: BLE001 - graph reuse must not break dispatch
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Raw custom-op path (CANN >= 9.1, TLE required).
 # ---------------------------------------------------------------------------
@@ -335,12 +347,15 @@ def _ascend_topk_pack_kernel(
     hi_ptr,  # [num_rows, 4] int32 chunk state (dummy when HI=0)
     REPACK: tl.constexpr = 0,  # 1: second pass, re-routed (route==3) rows only
     HI: tl.constexpr = 0,  # 1: chunked round, apply the lexicographic bound
+    ONLY_FIXUP: tl.constexpr = 0,  # 1: fused-sort fallback, route==2 rows only
 ):
     pid = tl.program_id(0)
     row_id = pid // C
     cid = pid % C
     if REPACK:
         skip = tl.load(totals_ptr + row_id * 8 + 3) != 3
+    elif ONLY_FIXUP:
+        skip = tl.load(totals_ptr + row_id * 8 + 3) != 2
     else:
         skip = tl.load(totals_ptr + row_id * 8) < 0  # short row
     if skip:
@@ -442,6 +457,7 @@ def _ascend_topk_pack_tail_dense_kernel(
     hi_ptr,  # [num_rows, 4] int32 chunk state (dummy when HI=0)
     REPACK: tl.constexpr = 0,
     HI: tl.constexpr = 0,
+    ONLY_FIXUP: tl.constexpr = 0,
 ):
     # Tail subtiles [n_full*PB, A) via a SHIFTED DENSE WINDOW [A-PB, A),
     # where A = row_len rounded down to SUB: every lane is a real element,
@@ -458,6 +474,8 @@ def _ascend_topk_pack_tail_dense_kernel(
     row_id = tl.program_id(0)
     if REPACK:
         skip = tl.load(totals_ptr + row_id * 8 + 3) != 3
+    elif ONLY_FIXUP:
+        skip = tl.load(totals_ptr + row_id * 8 + 3) != 2
     else:
         skip = tl.load(totals_ptr + row_id * 8) < 0  # short row
     if skip:
@@ -536,6 +554,7 @@ def _ascend_topk_pack_tail_sub_kernel(
     hi_ptr,  # [num_rows, 4] int32 chunk state (dummy when HI=0)
     REPACK: tl.constexpr = 0,
     HI: tl.constexpr = 0,
+    ONLY_FIXUP: tl.constexpr = 0,
 ):
     # Final partial subtile [A, row_len), A = row_len & ~(SUB-1): at most
     # SUB-1 elements, scalar form.  Kept in its own kernel: sharing one
@@ -543,6 +562,8 @@ def _ascend_topk_pack_tail_sub_kernel(
     row_id = tl.program_id(0)
     if REPACK:
         skip = tl.load(totals_ptr + row_id * 8 + 3) != 3
+    elif ONLY_FIXUP:
+        skip = tl.load(totals_ptr + row_id * 8 + 3) != 2
     else:
         skip = tl.load(totals_ptr + row_id * 8) < 0  # short row
     if skip:
@@ -615,6 +636,7 @@ def _ascend_topk_pack_tail_kernel(
     hi_ptr,  # [num_rows, 4] int32 chunk state (dummy when HI=0)
     REPACK: tl.constexpr = 0,
     HI: tl.constexpr = 0,
+    ONLY_FIXUP: tl.constexpr = 0,
 ):
     # Whole-tail scalar form, used only when stride0 < PB (tiny vocabs),
     # where the dense window cannot be guaranteed in-bounds.  One partial
@@ -624,6 +646,8 @@ def _ascend_topk_pack_tail_kernel(
     row_id = tl.program_id(0)
     if REPACK:
         skip = tl.load(totals_ptr + row_id * 8 + 3) != 3
+    elif ONLY_FIXUP:
+        skip = tl.load(totals_ptr + row_id * 8 + 3) != 2
     else:
         skip = tl.load(totals_ptr + row_id * 8) < 0  # short row
     if skip:
@@ -837,6 +861,7 @@ def _ascend_topk_reduce_seg_kernel(
     CAP: tl.constexpr,
     LOGW_SB: tl.constexpr,
     REPACK: tl.constexpr = 0,
+    ONLY_FIXUP: tl.constexpr = 0,
 ):
     # Per-row sums over the subtile counts -> L, the route decision (0:
     # survivor count inside [TOPK, CAP], 2: fixup) and the exclusive
@@ -849,6 +874,8 @@ def _ascend_topk_reduce_seg_kernel(
     totals_ptr += row_id * 8
     if REPACK:
         skip = tl.load(totals_ptr + 3) != 3
+    elif ONLY_FIXUP:
+        skip = (tl.load(totals_ptr + 7) != 1) | (tl.load(totals_ptr + 0) < 0)
     else:
         skip = tl.load(totals_ptr + 0) < 0  # short row
     if skip:
@@ -904,6 +931,7 @@ def _ascend_topk_threshold_kernel(
     KSAMP: tl.constexpr,  # sort output size (>= sample target count)
     TMP: tl.constexpr,  # sort workspace: SAMP * SCAN_BLOCK * 4 floats
     HI: tl.constexpr = 0,  # 1: chunked round, apply the lexicographic bound
+    ONLY_FIXUP: tl.constexpr = 0,  # 1: recompute only fused-sort failures
 ):
     # Sort-based threshold: one hardware sort over the sample replaces the
     # 16-pass bit descent (76us -> ~10us at rows=1, and the sort yields
@@ -920,6 +948,12 @@ def _ascend_topk_threshold_kernel(
     row_len = row_end - row_start
     base_ptr = logits_ptr + row_id * stride0 + row_start
     totals_row = totals_ptr + row_id * 8
+    if ONLY_FIXUP:
+        if tl.load(totals_row + 3) != 2:
+            tl.store(totals_row + 7, 0)
+            return
+        # Field 7 keeps only fused-sort failures live after reduce rewrites route.
+        tl.store(totals_row + 7, 1)
     rem = row_len - emit_off  # remaining pool size (== row_len unchunked)
     if HI:
         # Chunked round: rows the short kernel finished (row_len <= full
@@ -1087,7 +1121,10 @@ def _ascend_topk_threshold_kernel(
                 mask=tl.arange(0, 4) < 3,
             )
         tl.store(totals_row + 0, 0)
-        tl.store(totals_row + 3, 0)
+        if ONLY_FIXUP:
+            tl.store(totals_row + 3, 2)
+        else:
+            tl.store(totals_row + 3, 0)
 
 
 @triton.jit
@@ -1113,6 +1150,7 @@ def _ascend_topk_compact_seg_kernel(
     TOPK: tl.constexpr,
     CAP_SEG: tl.constexpr,  # == CAP; per-segment count <= L' <= CAP
     REPACK: tl.constexpr = 0,
+    ONLY_FIXUP: tl.constexpr = 0,
 ):
     # Per-COMPACT_SEG-segment candidate compaction. Two vreducev2 calls
     # (gather_mask_custom_pattern) compact the candidate values and their
@@ -1130,6 +1168,8 @@ def _ascend_topk_compact_seg_kernel(
     route = tl.load(totals_ptr + row_id * 8 + 3)
     if REPACK:
         ok = (L >= 0) & (route == 3)  # second pass: re-routed rows only
+    elif ONLY_FIXUP:
+        ok = (L >= 0) & (route == 0) & (tl.load(totals_ptr + row_id * 8 + 7) == 1)
     else:
         ok = (L >= 0) & (route != 2)  # live, non-fixup row
     row_start = tl.load(row_starts + row_id)
@@ -1243,6 +1283,7 @@ def _ascend_topk_sort_final_kernel(
     CAP: tl.constexpr,
     TMP: tl.constexpr,  # sort_1d_pack BASE workspace: CAP * 4 floats
     REPACK: tl.constexpr = 0,
+    ONLY_FIXUP: tl.constexpr = 0,
 ):
     # Exact selection over the L' <= CAP candidates: one hardware sort
     # (vbitsort + vmrgsort4 via the TLE custom ops).
@@ -1256,6 +1297,8 @@ def _ascend_topk_sort_final_kernel(
         return  # short row
     if REPACK:
         skip = tl.load(totals_ptr + 3) != 3  # second pass: re-routed only
+    elif ONLY_FIXUP:
+        skip = (tl.load(totals_ptr + 7) != 1) | (tl.load(totals_ptr + 3) == 2)
     else:
         skip = tl.load(totals_ptr + 3) == 2  # fixup row
     if skip:
@@ -1767,14 +1810,30 @@ def _ascend_topk_row_sort_pad_split_kernel(
     row_len = tl.load(row_ends + row_id) - row_start
     if cid * BLOCK >= row_len:
         return
-    base = tl.minimum(cid * BLOCK, row_len - BLOCK)
+    if row_len < BLOCK:
+        if cid != 0:
+            return
+        lane = tl.arange(0, BLOCK)
+        valid = lane < row_len
+        src_off = tl.where(valid, lane, 0)
+        x = _nan_as_inf(
+            tl.load(
+                logits_ptr + row_id * stride0 + row_start + src_off,
+                mask=valid,
+                other=float("-inf"),
+            )
+        )
+        tl.store(pad_ptr + slot * BUFW + lane, x, mask=valid)
+        return
+    block_start = cid * BLOCK
+    base = tl.minimum(block_start, row_len - BLOCK)
     lane = tl.arange(0, BLOCK)
     off = base + lane
     x = _nan_as_inf(tl.load(logits_ptr + row_id * stride0 + row_start + off))
     tl.store(
         pad_ptr + slot * BUFW + off,
         x,
-        mask=(off >= 0) & (off < BUFW),
+        mask=(off >= block_start) & (off < row_len),
     )
 
 
@@ -2538,8 +2597,11 @@ def _run_threshold_pipeline(
     out_off=0,  # this round's column offset into out_indices
     hi_state=None,  # [num_rows, 4] int32 chunk state (None unless chunked)
     allow_fused=True,
+    only_fixup=False,
+    totals=None,
 ):
     device = logits.device
+    capturing = _is_graph_capturing()
     if out_stride is None:
         out_stride = top_k
     hi = 1 if hi_state is not None else 0
@@ -2566,7 +2628,8 @@ def _run_threshold_pipeline(
     cnts = torch.empty((num_rows, sb), device=device, dtype=torch.int32)
     cand_logits = torch.empty((num_rows, cap), device=device, dtype=torch.float32)
     cand_idx = torch.empty((num_rows, cap), device=device, dtype=torch.int32)
-    totals = torch.empty((num_rows, 8), device=device, dtype=torch.int32)
+    if totals is None:
+        totals = torch.empty((num_rows, 8), device=device, dtype=torch.int32)
     fixup_flag = torch.empty((1,), device=device, dtype=torch.int32)
     hi_arg = hi_state if hi_state is not None else totals  # dummy when HI=0
     grid_rows = (num_rows,)
@@ -2604,6 +2667,7 @@ def _run_threshold_pipeline(
         KSAMP=SAMPLE_SORT_OUT,
         TMP=samp * SCAN_BLOCK * SORT_TMP_MUL,
         HI=hi,
+        ONLY_FIXUP=only_fixup,
         num_warps=THRESHOLD_NUM_WARPS,
         num_stages=THRESHOLD_NUM_STAGES,
     )
@@ -2656,7 +2720,25 @@ def _run_threshold_pipeline(
             num_warps=FUSED_SORT_NUM_WARPS,
             num_stages=FUSED_SORT_NUM_STAGES,
         )
-        if bool(fixup_flag.item()):
+        if capturing:
+            _run_threshold_pipeline(
+                logits,
+                row_starts,
+                row_ends,
+                indices,
+                num_rows,
+                stride0,
+                top_k,
+                vocab_size,
+                emit_off=emit_off,
+                out_stride=out_stride,
+                out_off=out_off,
+                hi_state=hi_state,
+                allow_fused=False,
+                only_fixup=True,
+                totals=totals,
+            )
+        elif bool(fixup_flag.item()):
             _run_threshold_pipeline(
                 logits,
                 row_starts,
@@ -2692,6 +2774,7 @@ def _run_threshold_pipeline(
         hi_ptr=hi_arg,
         REPACK=0,
         HI=hi,
+        ONLY_FIXUP=only_fixup,
     )
     if stride0 >= pack_block:
         _ascend_topk_pack_tail_dense_kernel[grid_rows](
@@ -2708,6 +2791,7 @@ def _run_threshold_pipeline(
             hi_ptr=hi_arg,
             REPACK=0,
             HI=hi,
+            ONLY_FIXUP=only_fixup,
         )
         _ascend_topk_pack_tail_sub_kernel[grid_rows](
             logits,
@@ -2723,6 +2807,7 @@ def _run_threshold_pipeline(
             hi_ptr=hi_arg,
             REPACK=0,
             HI=hi,
+            ONLY_FIXUP=only_fixup,
         )
     else:
         _ascend_topk_pack_tail_kernel[grid_rows](
@@ -2739,6 +2824,7 @@ def _run_threshold_pipeline(
             hi_ptr=hi_arg,
             REPACK=0,
             HI=hi,
+            ONLY_FIXUP=only_fixup,
         )
     _ascend_topk_reduce_seg_kernel[grid_rows](
         row_starts,
@@ -2754,8 +2840,9 @@ def _run_threshold_pipeline(
         CAP=cap,
         LOGW_SB=sb.bit_length() - 1,
         REPACK=0,
+        ONLY_FIXUP=only_fixup,
     )
-    need_fixup = num_rows >= FIXUP_NOSYNC_ROWS or bool(fixup_flag.item())
+    need_fixup = capturing or num_rows >= FIXUP_NOSYNC_ROWS or bool(fixup_flag.item())
     # The fixup kernel only runs for rows where BOTH threshold survivor
     # counts missed the [TOPK, CAP] window (degenerate distributions).
     # Small batches check fixup_flag on the host (one 4B D2H read; the
@@ -2794,6 +2881,7 @@ def _run_threshold_pipeline(
                 TOPK=top_k,
                 CAP_SEG=cap,
                 REPACK=repack,
+                ONLY_FIXUP=only_fixup,
             )
 
     _launch_compact(0)
@@ -2808,6 +2896,7 @@ def _run_threshold_pipeline(
         CAP=cap,
         TMP=cap * SORT_TMP_MUL,
         REPACK=0,
+        ONLY_FIXUP=only_fixup,
         num_warps=SORT_FINAL_NUM_WARPS,
         num_stages=SORT_FINAL_NUM_STAGES,
     )
@@ -2930,6 +3019,7 @@ def _run_threshold_pipeline(
             CAP=cap,
             TMP=cap * SORT_TMP_MUL,
             REPACK=1,
+            ONLY_FIXUP=only_fixup,
             num_warps=SORT_FINAL_NUM_WARPS,
             num_stages=SORT_FINAL_NUM_STAGES,
         )

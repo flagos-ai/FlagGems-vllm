@@ -491,7 +491,6 @@ def _install():
     _generic.HAS_TLE = True
     # Radix final select is slower on a C550, and wrong in prefill.
     _generic._final_select_radix = _final_select_rank
-    _generic.NUM_THREADS_PER_BLOCK_MERGE = _MAX_THREADS
     warp, maxt = _generic._launch_geometry()
     _generic._LAUNCH_GEOMETRY = (warp, min(maxt, _MAX_THREADS))
 
@@ -586,6 +585,11 @@ def _use_sample_path(logits, num_rows, stride1, top_k):
 def top_k_per_row_decode(
     logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
 ):
+    block_size = None
+    merge_block_size = None
+    blocks_per_row = None
+    num_stages = None
+    num_stages_merge = None
     if ensure_tle():
         if _use_sample_path(logits, num_rows, stride1, top_k):
             _sample_topk_decode[(num_rows,)](
@@ -620,11 +624,23 @@ def top_k_per_row_decode(
                 num_stages=1,
             )
             return None
-        # Read by the generic host dispatch on this very call.
-        _generic.MULTIPLE_BLOCKS_PER_ROW_CONFIG = _blocks_per_row(num_rows)
-        _generic.NUM_THREADS_PER_BLOCK = _threads_per_block(num_rows)
-        _generic.NUM_STAGES = _num_stages(num_rows)
-        _generic.NUM_STAGES_MERGE = _num_stages_merge(num_rows)
+        block_size = _threads_per_block(num_rows)
+        merge_block_size = _MAX_THREADS
+        blocks_per_row = _blocks_per_row(num_rows)
+        num_stages = _num_stages(num_rows)
+        num_stages_merge = _num_stages_merge(num_rows)
     return _generic.top_k_per_row_decode(
-        logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+        logits,
+        next_n,
+        seq_lens,
+        indices,
+        num_rows,
+        stride0,
+        stride1,
+        top_k,
+        block_size=block_size,
+        merge_block_size=merge_block_size,
+        blocks_per_row=blocks_per_row,
+        num_stages=num_stages,
+        num_stages_merge=num_stages_merge,
     )

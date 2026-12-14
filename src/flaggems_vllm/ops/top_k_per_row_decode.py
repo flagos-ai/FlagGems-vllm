@@ -1263,7 +1263,20 @@ def non_tle_top_k_per_row_decode(
 
 
 def top_k_per_row_decode(
-    logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+    logits,
+    next_n,
+    seq_lens,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    block_size=None,
+    merge_block_size=None,
+    blocks_per_row=None,
+    num_stages=None,
+    num_stages_merge=None,
 ):
     """Top-K per row for decode phase of DeepSeek V4.
 
@@ -1284,6 +1297,17 @@ def top_k_per_row_decode(
 
     assert num_rows == logits.shape[0]
     vocab_size = logits.shape[1]
+    block_size = NUM_THREADS_PER_BLOCK if block_size is None else block_size
+    merge_block_size = (
+        NUM_THREADS_PER_BLOCK_MERGE if merge_block_size is None else merge_block_size
+    )
+    blocks_per_row = (
+        MULTIPLE_BLOCKS_PER_ROW_CONFIG if blocks_per_row is None else blocks_per_row
+    )
+    num_stages = NUM_STAGES if num_stages is None else num_stages
+    num_stages_merge = (
+        NUM_STAGES_MERGE if num_stages_merge is None else num_stages_merge
+    )
     use_radix_final = vocab_size >= SORTING_ALGORITHM_THRESHOLD
     if HAS_TLE:
         topkp = triton.next_power_of_2(top_k)
@@ -1300,30 +1324,30 @@ def top_k_per_row_decode(
                 None,
                 TOPK=top_k,
                 TOPKP=topkp,
-                BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
+                BLOCK_SIZE=block_size,
                 USE_RADIX_FINAL=use_radix_final,
                 MULTIPLE_BLOCKS_PER_ROW=False,
                 MULTIPLE_BLOCKS_NUM=1,
                 MERGE_BLOCKS=False,
-                num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
-                **_stage_launch_kwargs(NUM_STAGES),
+                num_warps=_num_warps(block_size),
+                **_stage_launch_kwargs(num_stages),
             )
         else:
             device = logits.device
             out_indices_aux = torch.empty(
-                (num_rows, MULTIPLE_BLOCKS_PER_ROW_CONFIG, top_k),
+                (num_rows, blocks_per_row, top_k),
                 device=device,
                 dtype=torch.int32,
             )
             out_logits_aux = torch.empty(
-                (num_rows, MULTIPLE_BLOCKS_PER_ROW_CONFIG, top_k),
+                (num_rows, blocks_per_row, top_k),
                 device=device,
                 dtype=torch.float32,
             )
             tle_top_k_per_row_decode[
                 (
                     num_rows,
-                    MULTIPLE_BLOCKS_PER_ROW_CONFIG,
+                    blocks_per_row,
                 )
             ](
                 logits,
@@ -1337,33 +1361,33 @@ def top_k_per_row_decode(
                 None,
                 TOPK=top_k,
                 TOPKP=topkp,
-                BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
+                BLOCK_SIZE=block_size,
                 USE_RADIX_FINAL=use_radix_final,
                 MULTIPLE_BLOCKS_PER_ROW=True,
-                MULTIPLE_BLOCKS_NUM=MULTIPLE_BLOCKS_PER_ROW_CONFIG,
+                MULTIPLE_BLOCKS_NUM=blocks_per_row,
                 MERGE_BLOCKS=False,
-                num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
-                **_stage_launch_kwargs(NUM_STAGES),
+                num_warps=_num_warps(block_size),
+                **_stage_launch_kwargs(num_stages),
             )
             tle_top_k_per_row_decode[(num_rows,)](
                 out_logits_aux,
                 indices,
                 seq_lens,
                 next_n,
-                MULTIPLE_BLOCKS_PER_ROW_CONFIG * top_k,
+                blocks_per_row * top_k,
                 1,
-                MULTIPLE_BLOCKS_PER_ROW_CONFIG * top_k,
+                blocks_per_row * top_k,
                 None,
                 out_indices_aux,
                 TOPK=top_k,
                 TOPKP=topkp,
-                BLOCK_SIZE=NUM_THREADS_PER_BLOCK_MERGE,
+                BLOCK_SIZE=merge_block_size,
                 USE_RADIX_FINAL=use_radix_final,
                 MULTIPLE_BLOCKS_PER_ROW=False,
-                MULTIPLE_BLOCKS_NUM=MULTIPLE_BLOCKS_PER_ROW_CONFIG,
+                MULTIPLE_BLOCKS_NUM=blocks_per_row,
                 MERGE_BLOCKS=True,
-                num_warps=_num_warps(NUM_THREADS_PER_BLOCK_MERGE),
-                **_stage_launch_kwargs(NUM_STAGES_MERGE),
+                num_warps=_num_warps(merge_block_size),
+                **_stage_launch_kwargs(num_stages_merge),
             )
     else:
         # based on tle version
@@ -1399,7 +1423,7 @@ def top_k_per_row_decode(
             s_final_bin_size_ptr,
             s_found_topk_values_ptr,
             TOPK=top_k,
-            BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
-            num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
-            **_stage_launch_kwargs(NUM_STAGES),
+            BLOCK_SIZE=block_size,
+            num_warps=_num_warps(block_size),
+            **_stage_launch_kwargs(num_stages),
         )

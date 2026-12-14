@@ -104,13 +104,23 @@ def _prefill_vec():
     return 1 if runtime.device.name == "musa" else 4
 
 
-def _prefill_launch_config(num_rows):
+def _prefill_launch_config(
+    num_rows,
+    block_size=None,
+    many_rows_block_size=None,
+):
     """Use smaller CTAs for many rows to reduce block-wide serialization."""
-    block_size = (
+    block_size = NUM_THREADS_PER_BLOCK if block_size is None else block_size
+    many_rows_block_size = (
         NUM_THREADS_PER_BLOCK_MANY_ROWS
+        if many_rows_block_size is None
+        else many_rows_block_size
+    )
+    block_size = (
+        many_rows_block_size
         if runtime.device.vendor_name == "nvidia"
         and num_rows >= MULTIPLE_ROWS_LAUNCH_THRESHOLD
-        else NUM_THREADS_PER_BLOCK
+        else block_size
     )
     return block_size, _num_warps(block_size)
 
@@ -1254,7 +1264,18 @@ def non_tle_top_k_per_row_prefill(
 
 
 def top_k_per_row_prefill(
-    logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+    logits,
+    row_starts,
+    row_ends,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    block_size=None,
+    many_rows_block_size=None,
+    num_final_items=None,
 ):
     """Top-K per row for prefill phase of DeepSeek V4 sparse attention.
 
@@ -1276,10 +1297,15 @@ def top_k_per_row_prefill(
 
     vocab_size = logits.shape[1]
     assert num_rows == logits.shape[0]
+    num_final_items = NUM_FILNAL_ITEMS if num_final_items is None else num_final_items
     if HAS_TLE:
         topkp = triton.next_power_of_2(top_k)
         vec = _prefill_vec()
-        block_size, num_warps = _prefill_launch_config(num_rows)
+        block_size, num_warps = _prefill_launch_config(
+            num_rows,
+            block_size=block_size,
+            many_rows_block_size=many_rows_block_size,
+        )
         use_radix_final = _use_radix_final_for_prefill(vocab_size)
         num_insert_sort_blocks = (
             0 if use_radix_final else min(num_rows, SORTING_ALGORITHM_THRESHOLD)
@@ -1295,7 +1321,7 @@ def top_k_per_row_prefill(
                 vocab_size,
                 TOPK=top_k,
                 TOPKP=topkp,
-                NUM_FINAL_ITEMS=NUM_FILNAL_ITEMS,
+                NUM_FINAL_ITEMS=num_final_items,
                 BLOCK_SIZE=block_size,
                 USE_RADIX_FINAL=False,
                 ROW_OFFSET=0,
@@ -1314,7 +1340,7 @@ def top_k_per_row_prefill(
                 vocab_size,
                 TOPK=top_k,
                 TOPKP=topkp,
-                NUM_FINAL_ITEMS=NUM_FILNAL_ITEMS,
+                NUM_FINAL_ITEMS=num_final_items,
                 BLOCK_SIZE=block_size,
                 USE_RADIX_FINAL=True,
                 ROW_OFFSET=num_insert_sort_blocks,
@@ -1324,12 +1350,13 @@ def top_k_per_row_prefill(
     else:
         # based on tle version
         device = logits.device
+        block_size = NUM_THREADS_PER_BLOCK if block_size is None else block_size
         vec = _prefill_vec()
         s_histogram_ptr = torch.empty(
             (num_rows, NUM_BINS), device=device, dtype=torch.int32
         )
         s_final_logits_ptr = torch.empty(
-            (num_rows, NUM_FILNAL_ITEMS), device=device, dtype=torch.float32
+            (num_rows, num_final_items), device=device, dtype=torch.float32
         )
         s_final_cnt_ptr = torch.empty((num_rows,), device=device, dtype=torch.int32)
         s_threshold_bin_idx_ptr = torch.empty(
@@ -1356,9 +1383,9 @@ def top_k_per_row_prefill(
             s_final_bin_size_ptr,
             s_found_topk_values_ptr,
             TOPK=top_k,
-            NUM_FINAL_ITEMS=NUM_FILNAL_ITEMS,
-            BLOCK_SIZE=NUM_THREADS_PER_BLOCK,
+            NUM_FINAL_ITEMS=num_final_items,
+            BLOCK_SIZE=block_size,
             ROW_OFFSET=0,
             VEC=vec,
-            num_warps=_num_warps(NUM_THREADS_PER_BLOCK),
+            num_warps=_num_warps(block_size),
         )
