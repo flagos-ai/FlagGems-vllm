@@ -183,7 +183,6 @@ from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_int8_bmm import (
 from flaggems_vllm.runtime.backend._metax.ops.w8a8_block_matmul import w8a8_block_matmul
 
 __all__ = [
-    "megamoe",
     "bf16_paged_mqa_logits",
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gla_fwd_o_gk",
@@ -239,6 +238,7 @@ __all__ = [
     "mega_mhc",
     "mega_mhc_prepare",
     "megagate",
+    "megamoe",
     "megapreattention",
     "mhc_pre_broadcast",
     "mhc_shifted_post_pre",

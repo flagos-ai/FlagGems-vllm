@@ -884,6 +884,7 @@ if _MEGAMOE_BACKEND == "metax":
                 shmem,
                 True,
                 phase,
+                formula_reference=benchmark_module.formula_numerical_reference,
             )
 
         run()
