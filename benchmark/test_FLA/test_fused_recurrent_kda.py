@@ -6,7 +6,6 @@ import json
 import math
 import os
 import statistics
-from importlib import import_module
 from pathlib import Path
 
 import pytest
@@ -16,16 +15,9 @@ from baseline import fused_recurrent_kda as baseline
 from benchmark.base import Benchmark
 from benchmark.conftest import Config, update_result
 from benchmark.consts import BenchMode
+from flaggems_vllm.ops.FLA import fused_recurrent_kda as _gems_op
 from flaggems_vllm.runtime import torch_device_fn
 from tests.test_FLA.test_fused_recurrent_kda import assert_result, reference
-
-# Measure the vendor implementation, matching tests/test_FLA/test_fused_recurrent_kda.py.
-try:
-    _gems_op = import_module(
-        f"flaggems_vllm.runtime.backend._{gems.vendor_name}.FLA"
-    ).fused_recurrent_kda
-except (ModuleNotFoundError, AttributeError):
-    _gems_op = gems.fused_recurrent_kda
 
 
 def _measure(fn, data, state):

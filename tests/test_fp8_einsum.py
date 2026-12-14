@@ -315,17 +315,27 @@ def test_fp8_einsum_invalid_inputs(case):
         fp8_einsum(equation, x, xs, y, ys, **kwargs)
 
 
+def vllm_fp8_einsum_reference():
+    # Keep the JIT extension and its CUDA template headers from the same build.
+    try:
+        from vllm.third_party.deep_gemm import fp8_einsum as reference
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("vllm", "vllm.third_party", "vllm.third_party.deep_gemm"):
+            raise
+        deep_gemm = pytest.importorskip("vllm.utils.deep_gemm")
+        if not deep_gemm.is_deep_gemm_supported():
+            pytest.skip("vLLM DeepGEMM is unavailable")
+        reference = deep_gemm.fp8_einsum
+    return reference
+
+
 @pytest.mark.fp8_einsum
 def test_fp8_einsum_vllm_reference():
-    deep_gemm = pytest.importorskip("vllm.utils.deep_gemm")
-    if not deep_gemm.is_deep_gemm_supported():
-        pytest.skip("vLLM DeepGEMM is unavailable")
+    reference = vllm_fp8_einsum_reference()
     inputs = _make_fp8_einsum_inputs(3, 8, 4096, 1024, [128, 128], "cuda")
     x, xs, y, ys = inputs
     expected = torch.empty((3, 8, 1024), device="cuda", dtype=torch.bfloat16)
-    deep_gemm.fp8_einsum(
-        "bhr,hdr->bhd", (x, xs), (y, ys), expected, recipe=(1, 128, 128)
-    )
+    reference("bhr,hdr->bhd", (x, xs), (y, ys), expected, recipe=(1, 128, 128))
     result = fp8_einsum("bhr,hdr->bhd", *inputs)
     torch.testing.assert_close(result, expected, rtol=2e-2, atol=1.0)
 

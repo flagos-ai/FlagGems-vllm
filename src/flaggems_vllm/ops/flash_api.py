@@ -40,7 +40,7 @@ def CHECK_DEVICE(x):
     assert x.device.type == flaggems_vllm.device
 
 
-def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms):
+def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms, kv_iters):
     """Prefetch depth of the paged K/V loop of flash_varlen_fwd_kernel.
 
     Few resident CTAs per SM leave the loop latency-bound, so a deeper prefetch
@@ -49,10 +49,17 @@ def paged_kv_num_stages(num_stages, block_m, block_k, num_ctas, num_sms):
     head_dim of 128 counts once). Thresholds measured on H20 with the load
     merge in place over decode, chunked prefill and prefill shapes (head_dim
     64-256, page 16/64).
+
+    On the decode tiles (``block_m`` up to 32) the deep prefetch needs a loop
+    long enough to use it and room for its buffers: with fewer than 16 K/V
+    tiles (``kv_iters``, of the longest sequence) five stages are 3-16% behind
+    two, and with a head_dim above 128 they leave one CTA per SM, so past
+    ``load`` 2 the launch takes another wave (0.6-0.8x).
     """
     load = num_ctas * max(block_k, 64) / 128 / max(num_sms, 1)
     if block_m <= 32:
-        return 5 if load <= 2.5 else 2
+        deep = kv_iters >= 16 and load <= (2.0 if block_k > 128 else 2.5)
+        return 5 if deep else 2
     if block_k > 128:
         return num_stages
     if block_m == 64 or load <= 2.5:
@@ -309,6 +316,7 @@ def mha_varlan_fwd(
     num_splits=0,
 ):
     is_metax = runtime.device.vendor_name == "metax"
+    is_ascend = runtime.device.vendor_name == "ascend"
     if is_metax:
         if p_dropout != 0 or return_softmax:
             raise NotImplementedError(
@@ -322,6 +330,17 @@ def mha_varlan_fwd(
             fill_tensor,
             reshape_view_or_copy,
             view_tensor,
+        )
+    elif is_ascend:
+        if p_dropout != 0 or return_softmax:
+            raise NotImplementedError(
+                "Ascend varlen attention supports inference without dropout"
+            )
+        from flaggems_vllm.runtime.backend._ascend.ops.flash_attention import (
+            launch_attention as launch_ascend_attention,
+        )
+        from flaggems_vllm.runtime.backend._ascend.ops.flash_attention.common import (
+            fill_tensor,
         )
     elif num_splits > 0:
         raise RuntimeError("num_splits > 0 is not implemented in GEMS.")
@@ -341,8 +360,11 @@ def mha_varlan_fwd(
     assert cu_seqlens_q.dtype == torch.int32
     assert cu_seqlens_q.is_contiguous()
 
-    assert cu_seqlens_k.dtype == torch.int32
-    assert cu_seqlens_k.is_contiguous()
+    if not is_ascend or cu_seqlens_k is not None:
+        assert cu_seqlens_k.dtype == torch.int32
+        assert cu_seqlens_k.is_contiguous()
+    else:
+        assert seqused_k is not None
 
     is_paged = page_table is not None
     if not is_paged:
@@ -365,7 +387,8 @@ def mha_varlan_fwd(
 
     assert k.size() == v.size()
     assert cu_seqlens_q.size() == (batch_size + 1,)
-    assert cu_seqlens_k.size() == (batch_size + 1,)
+    if cu_seqlens_k is not None:
+        assert cu_seqlens_k.size() == (batch_size + 1,)
 
     # Check output shape
     if out is not None:
@@ -386,11 +409,22 @@ def mha_varlan_fwd(
     # check disable swa
     if window_size_left >= max_seqlen_k:
         window_size_left = -1
-    if window_size_right >= (max_seqlen_q if is_metax else max_seqlen_k):
-        window_size_right = -1
+    if is_ascend:
+        if window_size_right >= max_seqlen_q:
+            window_size_right = -1
+    else:
+        if window_size_right >= (max_seqlen_q if is_metax else max_seqlen_k):
+            window_size_right = -1
 
     is_local = window_size_left >= 0
     if is_metax:
+        is_local = is_local or (window_size_right >= 0 and not is_causal)
+        if is_local:
+            if window_size_left < 0:
+                window_size_left = max_seqlen_k
+            if window_size_right < 0:
+                window_size_right = max_seqlen_q
+    elif is_ascend:
         is_local = is_local or (window_size_right >= 0 and not is_causal)
         if is_local:
             if window_size_left < 0:
@@ -408,6 +442,8 @@ def mha_varlan_fwd(
         and window_size_right < 0
         and p_dropout == 0
     )
+    if is_ascend:
+        seqlenq_ngroups_swapped = False
     q_groups = num_heads // num_heads_k
     if seqlenq_ngroups_swapped:
         logger.debug("Swapping query groups and sequence dimensions")
@@ -517,7 +553,11 @@ def mha_varlan_fwd(
             )
         else:
             is_dropout = False
-            philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
+            philox_args = (
+                None
+                if is_ascend
+                else torch.empty((2,), dtype=torch.int64, device=q_device)
+            )
 
         p_dropout = 1 - p_dropout
         p_dropout_in_uint8_t = math.floor(p_dropout * 255.0)
@@ -530,10 +570,13 @@ def mha_varlan_fwd(
                 device=q_device,
             )
         else:
-            p = torch.empty((), device=q_device)
+            p = None if is_ascend else torch.empty((), device=q_device)
 
         if zero_tensors:
             if is_metax:
+                fill_tensor(out, 0.0)
+                fill_tensor(lse, float("-inf"))
+            elif is_ascend:
                 fill_tensor(out, 0.0)
                 fill_tensor(lse, float("-inf"))
             else:
@@ -610,6 +653,8 @@ def mha_varlan_fwd(
 
         if is_metax:
             launch_attention(params, num_splits=num_splits)
+        elif is_ascend:
+            launch_ascend_attention(params, num_splits=num_splits)
         else:
             if flaggems_vllm.vendor_name == "iluvatar":
                 params.k_ptr = k.view(k.shape[0], k.shape[1], -1)
@@ -661,6 +706,7 @@ def mha_varlan_fwd(
                     * batch_size
                     * num_heads,
                     num_sms,
+                    triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
                 )
             cfg_params.update(heuristic_pipeline_options(cfg, args))
 
@@ -702,7 +748,9 @@ def mha_varlan_fwd(
                     out = out.reshape(batch_size, num_heads_k * max_seqlen_q, head_size)
                 lse = lse.reshape(num_heads_k, batch_size, max_seqlen_q)
                 lse = lse.reshape(num_heads_k * max_seqlen_q, batch_size)
-        unused = torch.empty((), dtype=torch.int64, device=q_device)
+        unused = (
+            None if is_ascend else torch.empty((), dtype=torch.int64, device=q_device)
+        )
     return out, q, k, v, lse, philox_args, unused, p
 
 
@@ -1045,6 +1093,7 @@ def mha_varlan_fwd_opt(
                 * batch_size
                 * num_heads,
                 num_sms,
+                triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
             )
 
         cfg_params.update(heuristic_pipeline_options(cfg, args))
