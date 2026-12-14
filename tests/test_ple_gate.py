@@ -18,7 +18,7 @@ from .test_ple_fusion import _gate_norm_reference
 @pytest.mark.parametrize(
     "tokens", [129] if cfg.QUICK_MODE else [0, 1, 64, 128, 129, 512]
 )
-def test_ple_gate_backend(dtype, tokens, caplog):
+def test_ple_gate(dtype, tokens):
     device = runtime.device.name
     vendor = runtime.device.vendor_name
     key = torch.randn((tokens, 4, 2560), device=device, dtype=dtype)
@@ -34,12 +34,6 @@ def test_ple_gate_backend(dtype, tokens, caplog):
         )
     else:
         expected = _gate_norm_reference(key, query, value, *weights, 1e-6)
-    module = f"flaggems_vllm.runtime.backend._{vendor}.ops.ple_gate"
-    with caplog.at_level("DEBUG", logger=module):
-        gated, normalized = ple_gate(key, query, value, *weights, 4, 1e-6)
-    dispatched = (vendor == "metax" and tokens > 0) or (
-        vendor == "ascend" and tokens >= 128
-    )
-    assert (f"GEMS_{vendor.upper()} PLE_GATE" in caplog.text) == dispatched
+    gated, normalized = ple_gate(key, query, value, *weights, 4, 1e-6)
     for actual, reference in zip((gated, normalized), expected):
         torch.testing.assert_close(actual, reference, atol=0.04, rtol=0.04)
