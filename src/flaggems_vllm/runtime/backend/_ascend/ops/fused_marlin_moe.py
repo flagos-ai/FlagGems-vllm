@@ -115,12 +115,17 @@ def prepare_packed_kernel(
         ns = pn * BN + tl.arange(0, BN)
         kh = tl.arange(0, BYTES)
         v = tl.load(
-            W + (e * n64 + ns[:, None].to(tl.int64)) * k_pack64 + g * BYTES + kh[None, :],
+            W
+            + (e * n64 + ns[:, None].to(tl.int64)) * k_pack64
+            + g * BYTES
+            + kh[None, :],
             ns[:, None] < N,
             other=0,
         )
         tl.store(
-            Q + ((e * groups64 + g) * n64 + ns[:, None].to(tl.int64)) * BYTES + kh[None, :],
+            Q
+            + ((e * groups64 + g) * n64 + ns[:, None].to(tl.int64)) * BYTES
+            + kh[None, :],
             v ^ (0x88 if BITS == 4 else 0x80),
             ns[:, None] < N,
         )
@@ -1197,9 +1202,7 @@ def scatter_token_rows(X, Inv, PackedX, M, K: tl.constexpr, T):
 
 
 @triton.jit(do_not_specialize=["E"])
-def zero_expert_padding(
-    Counts, Offsets, PackedX, E, BM: tl.constexpr, K: tl.constexpr
-):
+def zero_expert_padding(Counts, Offsets, PackedX, E, BM: tl.constexpr, K: tl.constexpr):
     kk = tl.arange(0, K)
     zeros = tl.full((K,), 0, PackedX.dtype.element_ty)
     PAD_ROWS: tl.constexpr = 16
@@ -1466,11 +1469,7 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
     cores, vector_cores = get_device_core_counts(x.device)
     # Use native INT8xINT8 Cube for memory-bound & medium-density BF16 batches
     # (avg <= 36 routes/expert); dense compute-bound batches keep full-K L0C panels.
-    if (
-        bits == 8
-        and x.dtype == torch.bfloat16
-        and m * t <= e * 36
-    ):
+    if bits == 8 and x.dtype == torch.bfloat16 and m * t <= e * 36:
         from flaggems_vllm.runtime.backend._ascend._marlin_int8_cube import (
             native_int8_cube_available,
             run_int8_cube_moe_bf16,

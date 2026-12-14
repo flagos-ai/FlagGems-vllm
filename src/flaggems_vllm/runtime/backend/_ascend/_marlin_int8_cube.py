@@ -243,9 +243,9 @@ def _quantize_and_scatter_g128_kernel(
         tok = (task // n_chunks_g).to(tl.int64)
         g0 = (task % n_chunks_g) * GK
         g_idx = g0 + gk
-        vals = tl.load(
-            X + tok * k64 + g_idx[:, None] * 128 + k_offs[None, :]
-        ).to(tl.float32)
+        vals = tl.load(X + tok * k64 + g_idx[:, None] * 128 + k_offs[None, :]).to(
+            tl.float32
+        )
         amax = tl.max(tl.abs(vals), axis=1)
         scale = amax * (128.0 / 127.0)
         inv = tl.where(amax > 0.0, 127.0 / amax, 0.0)
@@ -342,9 +342,7 @@ def _swiglu_quant_shortk_kernel(
             tl.store(
                 AQ + row[:, None] * n64 + 128 + k_offs[None, :], q1, r_mask[:, None]
             )
-            tl.store(
-                AS_g + R_STRIDE + row, tl.where(r_mask, scale1, 0.0), pad_mask
-            )
+            tl.store(AS_g + R_STRIDE + row, tl.where(r_mask, scale1, 0.0), pad_mask)
 
 
 def swiglu_and_quantize_g128(h: torch.Tensor, group_major_pad: int = 0):
@@ -630,8 +628,12 @@ def _cube_mmad_chunk_deqf16(
 ):
     tile_elems: tl.constexpr = BM * BN
     for ks in tl.static_range(0, GROUPS_PER_CHUNK):
-        a = tle.dsa.subview(a_l1, [ks * 4, 0, 0, 0], [4, BM // 16, 16, 32], [1, 1, 1, 1])
-        b = tle.dsa.subview(b_l1, [ks * 4, 0, 0, 0], [4, BN // 16, 16, 32], [1, 1, 1, 1])
+        a = tle.dsa.subview(
+            a_l1, [ks * 4, 0, 0, 0], [4, BM // 16, 16, 32], [1, 1, 1, 1]
+        )
+        b = tle.dsa.subview(
+            b_l1, [ks * 4, 0, 0, 0], [4, BN // 16, 16, 32], [1, 1, 1, 1]
+        )
         if DB_L0C and ks % 2 == 1:
             acc = c_l0_1
         else:
@@ -699,12 +701,8 @@ def _split_cube_taskdb_kernel(
         a1 = tle.dsa.alloc([k_blocks, BM // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
         b0 = tle.dsa.alloc([k_blocks, BN // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
         b1 = tle.dsa.alloc([k_blocks, BN // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        c0 = tle.dsa.alloc(
-            [BN // 16, BM // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C
-        )
-        c1 = tle.dsa.alloc(
-            [BN // 16, BM // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C
-        )
+        c0 = tle.dsa.alloc([BN // 16, BM // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
+        c1 = tle.dsa.alloc([BN // 16, BM // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C)
         if my_tasks > 0:
             t0 = pid
             mt0 = t0 // ntiles_n
@@ -787,9 +785,13 @@ def _split_cube_taskdb_kernel(
                     tle.dsa.tile_wait_flag(TILE_PIPE_MTE2, TILE_PIPE_MTE1, bank)
                     p_tile = P_all + t_cur.to(tl.int64) * gpc * tile_elems
                     if bank == 0:
-                        _cube_mmad_chunk_deqf16(a0, b0, c0, c1, p_tile, BM, BN, gpc, True)
+                        _cube_mmad_chunk_deqf16(
+                            a0, b0, c0, c1, p_tile, BM, BN, gpc, True
+                        )
                     else:
-                        _cube_mmad_chunk_deqf16(a1, b1, c0, c1, p_tile, BM, BN, gpc, True)
+                        _cube_mmad_chunk_deqf16(
+                            a1, b1, c0, c1, p_tile, BM, BN, gpc, True
+                        )
                     tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, bank)
             if my_tasks % 2 == 1:
                 t_last = pid + (my_tasks - 1) * cores
@@ -837,7 +839,9 @@ def _split_vec_shortk_kernel(
         nc = work % N_CHUNKS
         e = tl.load(TileExpert + mt).to(tl.int64)
         row_start = (
-            mt.to(tl.int64) if DIRECT_ROUTES else tl.load(TileRowStart + mt).to(tl.int64)
+            mt.to(tl.int64)
+            if DIRECT_ROUTES
+            else tl.load(TileRowStart + mt).to(tl.int64)
         )
         rc = 1 if DIRECT_ROUTES else tl.load(TileRowCount + mt)
         xs0 = tl.load(AS_g + row_start + vm)
@@ -860,9 +864,9 @@ def _split_vec_shortk_kernel(
             acc = (p0 * xs0[:, None]) * ws0[None, :]
             if gpc == 2:
                 ws1 = tl.load(ws1_base + col + vn).to(tl.float32)
-                p1 = tl.load(
-                    p_tile + tile_elems + vm[:, None] * BN + vn[None, :]
-                ).to(tl.float32)
+                p1 = tl.load(p_tile + tile_elems + vm[:, None] * BN + vn[None, :]).to(
+                    tl.float32
+                )
                 acc = tl.fma(p1 * xs1[:, None], ws1[None, :], acc)
             tl.store(out_base + col + vn[None, :], acc.to(tl.bfloat16), rmask)
 
@@ -928,9 +932,7 @@ def _moe_cube_stage_even(
                 s = pair * 2 + bank
                 if s + 1 < total_steps:
                     if s >= 1:
-                        tle.dsa.tile_wait_flag(
-                            TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1 - bank
-                        )
+                        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1 - bank)
                     s_nxt = s + 1
                     idx_nxt = s_nxt // l1_chunks
                     ch_nxt = s_nxt % l1_chunks
@@ -1081,9 +1083,7 @@ def _moe_cube_stage_odd(
                 ch = pair * 2 + bank
                 if ch + 1 < l1_chunks:
                     if ch >= 1:
-                        tle.dsa.tile_wait_flag(
-                            TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1 - bank
-                        )
+                        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_MTE2, 1 - bank)
                     if 1 - bank == 0:
                         _copy_moe_chunk_to_l1(
                             AQ,
@@ -1387,9 +1387,7 @@ def _moe_vec_stage(
                             xs_c, [ks, 0], [1, vr_size], [1, 1]
                         ).reshape((vr_size,))
                     ws = tl.load(ws_expert + g * n64 + vn).to(tl.float32)
-                    acc = tl.fma(
-                        p_cur.to(tl.float32) * xs[:, None], ws[None, :], acc
-                    )
+                    acc = tl.fma(p_cur.to(tl.float32) * xs[:, None], ws[None, :], acc)
                     if ks + 1 < groups_per_chunk:
                         p_cur = p_nxt
                 al.sync_block_set(
@@ -1410,35 +1408,26 @@ def _moe_vec_stage(
                     in_mask[:, None],
                     other=0.0,
                 ).T
-            al.sync_block_wait(
-                "cube", "vector", 0, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2
-            )
+            al.sync_block_wait("cube", "vector", 0, al.PIPE.PIPE_FIX, al.PIPE.PIPE_MTE2)
             p_bank = p_core + sub * vr_size * BN
             p_cur = tl.load(p_bank + vm[:, None] * BN + vn[None, :])
             for ks in tl.static_range(groups_per_chunk):
                 g = g_base + ks
                 if ks + 1 < groups_per_chunk:
                     p_nxt = tl.load(
-                        p_bank
-                        + (ks + 1) * tile_elems
-                        + vm[:, None] * BN
-                        + vn[None, :]
+                        p_bank + (ks + 1) * tile_elems + vm[:, None] * BN + vn[None, :]
                     )
                 if groups_per_chunk == 1:
                     xs = xs_one
                 else:
-                    xs = al.extract_slice(
-                        xs_c, [ks, 0], [1, vr_size], [1, 1]
-                    ).reshape((vr_size,))
+                    xs = al.extract_slice(xs_c, [ks, 0], [1, vr_size], [1, 1]).reshape(
+                        (vr_size,)
+                    )
                 ws = tl.load(ws_expert + g * n64 + vn).to(tl.float32)
-                acc = tl.fma(
-                    p_cur.to(tl.float32) * xs[:, None], ws[None, :], acc
-                )
+                acc = tl.fma(p_cur.to(tl.float32) * xs[:, None], ws[None, :], acc)
                 if ks + 1 < groups_per_chunk:
                     p_cur = p_nxt
-            al.sync_block_set(
-                "vector", "cube", 2, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX
-            )
+            al.sync_block_set("vector", "cube", 2, al.PIPE.PIPE_MTE2, al.PIPE.PIPE_FIX)
         tl.store(
             Output + m_out[:, None] * n64 + col + vn[None, :],
             acc.to(tl.bfloat16),
