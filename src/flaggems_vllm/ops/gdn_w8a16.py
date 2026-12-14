@@ -14,8 +14,8 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import threading
+from collections import OrderedDict
 
 import torch
 import triton
@@ -301,27 +301,64 @@ def _convert_state_kernel(
 
 @triton.jit(do_not_specialize=["scale", "T_total"])
 def _gdn_decode_tle_w8a16_fp8_kernel(
-    q, k, v, g, beta, o, state_fp8, state_scale,
-    cu_seqlens, state_indices, num_accepted_tokens, scale, T_total,
-    stride_q_b: tl.constexpr, stride_q_t: tl.constexpr,
-    stride_q_h: tl.constexpr, stride_q_k: tl.constexpr,
-    stride_k_b: tl.constexpr, stride_k_t: tl.constexpr,
-    stride_k_h: tl.constexpr, stride_k_k: tl.constexpr,
-    stride_v_b: tl.constexpr, stride_v_t: tl.constexpr,
-    stride_v_h: tl.constexpr, stride_v_v: tl.constexpr,
-    stride_g_b: tl.constexpr, stride_g_t: tl.constexpr, stride_g_h: tl.constexpr,
-    stride_beta_b: tl.constexpr, stride_beta_t: tl.constexpr, stride_beta_h: tl.constexpr,
-    stride_o_b: tl.constexpr, stride_o_t: tl.constexpr,
-    stride_o_h: tl.constexpr, stride_o_v: tl.constexpr,
-    stride_state_s: tl.constexpr, stride_state_h: tl.constexpr,
-    stride_state_k: tl.constexpr, stride_state_v: tl.constexpr,
-    stride_scale_s: tl.constexpr, stride_scale_h: tl.constexpr, stride_scale_v: tl.constexpr,
-    stride_indices_seq: tl.constexpr, stride_indices_tok: tl.constexpr,
-    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, V: tl.constexpr,
-    BV: tl.constexpr, ENC2D: tl.constexpr, SK: tl.constexpr, SV: tl.constexpr,
-    USE_PACKED_INPUT: tl.constexpr, USE_STATE_INDICES: tl.constexpr,
-    USE_SPEC_DECODING: tl.constexpr, USE_QK_L2NORM: tl.constexpr,
-    USE_3D_GRID: tl.constexpr, USE_INT64_OFFSETS: tl.constexpr,
+    q,
+    k,
+    v,
+    g,
+    beta,
+    o,
+    state_fp8,
+    state_scale,
+    cu_seqlens,
+    state_indices,
+    num_accepted_tokens,
+    scale,
+    T_total,
+    stride_q_b: tl.constexpr,
+    stride_q_t: tl.constexpr,
+    stride_q_h: tl.constexpr,
+    stride_q_k: tl.constexpr,
+    stride_k_b: tl.constexpr,
+    stride_k_t: tl.constexpr,
+    stride_k_h: tl.constexpr,
+    stride_k_k: tl.constexpr,
+    stride_v_b: tl.constexpr,
+    stride_v_t: tl.constexpr,
+    stride_v_h: tl.constexpr,
+    stride_v_v: tl.constexpr,
+    stride_g_b: tl.constexpr,
+    stride_g_t: tl.constexpr,
+    stride_g_h: tl.constexpr,
+    stride_beta_b: tl.constexpr,
+    stride_beta_t: tl.constexpr,
+    stride_beta_h: tl.constexpr,
+    stride_o_b: tl.constexpr,
+    stride_o_t: tl.constexpr,
+    stride_o_h: tl.constexpr,
+    stride_o_v: tl.constexpr,
+    stride_state_s: tl.constexpr,
+    stride_state_h: tl.constexpr,
+    stride_state_k: tl.constexpr,
+    stride_state_v: tl.constexpr,
+    stride_scale_s: tl.constexpr,
+    stride_scale_h: tl.constexpr,
+    stride_scale_v: tl.constexpr,
+    stride_indices_seq: tl.constexpr,
+    stride_indices_tok: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    ENC2D: tl.constexpr,
+    SK: tl.constexpr,
+    SV: tl.constexpr,
+    USE_PACKED_INPUT: tl.constexpr,
+    USE_STATE_INDICES: tl.constexpr,
+    USE_SPEC_DECODING: tl.constexpr,
+    USE_QK_L2NORM: tl.constexpr,
+    USE_3D_GRID: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
     SINGLE_TOKEN: tl.constexpr = True,
 ):
     # Pure FlagTree TLE zero-barrier single-token decode for K=V=128:
@@ -369,9 +406,7 @@ def _gdn_decode_tle_w8a16_fp8_kernel(
     if (not has_tok) or neg_init:
         if has_tok:
             o_vz = i_v * BV + tl.arange(0, BV)
-            o_zero_base = (
-                i_b * stride_o_b + i_hv * stride_o_h + o_vz * stride_o_v
-            )
+            o_zero_base = i_b * stride_o_b + i_hv * stride_o_h + o_vz * stride_o_v
             zeros_o = tl.zeros([BV], dtype=o.dtype.element_ty)
             if SINGLE_TOKEN:
                 tl.store(o + o_zero_base + i_t * stride_o_t, zeros_o)
@@ -542,9 +577,13 @@ def _gdn_decode_fp16_state_w8a16_fp8_kernel(
     USE_PACKED_INPUT: tl.constexpr,
     USE_STATE_INDICES: tl.constexpr,
     USE_SPEC_DECODING: tl.constexpr,
-    USE_3D_GRID: tl.constexpr, USE_INT64_OFFSETS: tl.constexpr,
-    USE_CUDA_FAST: tl.constexpr = False, USE_ENC: tl.constexpr = False,
-    ENC2D: tl.constexpr = None, SK: tl.constexpr = None, SV: tl.constexpr = None,
+    USE_3D_GRID: tl.constexpr,
+    USE_INT64_OFFSETS: tl.constexpr,
+    USE_CUDA_FAST: tl.constexpr = False,
+    USE_ENC: tl.constexpr = False,
+    ENC2D: tl.constexpr = None,
+    SK: tl.constexpr = None,
+    SV: tl.constexpr = None,
 ):
     # Scale-normalized FP16 state decode for K=V=128 with QK L2 norm.
     # Keeping the updated state normalized by w_scale = max(eff_scale, |res|/256)
@@ -672,9 +711,7 @@ def _gdn_decode_fp16_state_w8a16_fp8_kernel(
         eff_scale = tl.where(zero_state_risk & (~has_nz), 0.0, eff_scale)
     else:
         if tl.max(zero_state_risk.to(tl.int32), axis=0) != 0:
-            eff_scale = tl.where(
-                tl.max(tl.abs(raw_f16), axis=0) > 0.0, eff_scale, 0.0
-            )
+            eff_scale = tl.where(tl.max(tl.abs(raw_f16), axis=0) > 0.0, eff_scale, 0.0)
 
     w_scale = tl.maximum(eff_scale, tl.abs(residual) * (1.0 / 256.0))
     # Guard against FP32 subnormals where 1 / w_scale overflows to Inf -> 0 * Inf = NaN.
@@ -700,9 +737,9 @@ def _gdn_decode_fp16_state_w8a16_fp8_kernel(
     # clamp pass (which would either fold NaNs or spill registers on BV=64),
     # while preserving exact reconstruction via new_scale = w_scale / inv_s.
     if USE_CUDA_FAST:
-        inv_s_f16 = tl.minimum(
-            _libdevice.fast_dividef(447.0, safe_amax_s), 32768.0
-        ).to(tl.float16)
+        inv_s_f16 = tl.minimum(_libdevice.fast_dividef(447.0, safe_amax_s), 32768.0).to(
+            tl.float16
+        )
         new_scale = tl.where(
             valid_a, _libdevice.fast_dividef(w_scale, inv_s_f16.to(tl.float32)), 1.0
         )
@@ -735,9 +772,7 @@ def _gdn_decode_fp16_state_w8a16_fp8_kernel(
             + o_v[None, :] * stride_state_v
         )
         out_scale_offs = (
-            safe_out_idx * stride_scale_s
-            + i_hv * stride_scale_h
-            + o_v * stride_scale_v
+            safe_out_idx * stride_scale_s + i_hv * stride_scale_h + o_v * stride_scale_v
         )
         tl.store(state_scale + out_scale_offs, new_scale, mask=output_state_valid)
         tl.store(state_fp8 + out_state_offs, q_fp8, mask=output_state_valid)
@@ -1747,16 +1782,47 @@ def gdn_w8a16(
             num_v_tiles = 128 // bv
             grid = (num_v_tiles, HV, N) if use_3d_grid else (num_v_tiles, N * HV, 1)
             constexprs = (
-                *dq_s, *dk_s, *dv_s, *dg_s, *db_s, *do_s, *st_s, *sc_s,
-                stride_indices_seq, stride_indices_tok, H, HV, 128, 128,
-                bv, enc2d, sk, sv,
-                use_packed_input, use_state_indices, use_spec_decoding,
-                use_qk_l2norm_in_kernel, use_3d_grid, use_int64, True,
+                *dq_s,
+                *dk_s,
+                *dv_s,
+                *dg_s,
+                *db_s,
+                *do_s,
+                *st_s,
+                *sc_s,
+                stride_indices_seq,
+                stride_indices_tok,
+                H,
+                HV,
+                128,
+                128,
+                bv,
+                enc2d,
+                sk,
+                sv,
+                use_packed_input,
+                use_state_indices,
+                use_spec_decoding,
+                use_qk_l2norm_in_kernel,
+                use_3d_grid,
+                use_int64,
+                True,
             )
             args = (
-                q, k, v, g, beta, o, state_fp8, state_scale,
-                cu_seqlens, ssm_state_indices, num_accepted_tokens,
-                float(scale), 1, *constexprs,
+                q,
+                k,
+                v,
+                g,
+                beta,
+                o,
+                state_fp8,
+                state_scale,
+                cu_seqlens,
+                ssm_state_indices,
+                num_accepted_tokens,
+                float(scale),
+                1,
+                *constexprs,
             )
             _launch_cached(
                 _gdn_decode_tle_w8a16_fp8_kernel,
@@ -1780,15 +1846,46 @@ def gdn_w8a16(
             num_v_tiles = 128 // bv
             grid = (num_v_tiles, HV, N) if use_3d_grid else (num_v_tiles, N * HV, 1)
             constexprs = (
-                *dq_s, *dk_s, *dv_s, *dg_s, *db_s, *do_s, *st_s, *sc_s,
-                stride_indices_seq, stride_indices_tok, H, HV, 128, 128, bv,
-                use_packed_input, use_state_indices, use_spec_decoding,
-                use_3d_grid, use_int64, use_cuda_fast, use_enc, enc2d, sk, sv,
+                *dq_s,
+                *dk_s,
+                *dv_s,
+                *dg_s,
+                *db_s,
+                *do_s,
+                *st_s,
+                *sc_s,
+                stride_indices_seq,
+                stride_indices_tok,
+                H,
+                HV,
+                128,
+                128,
+                bv,
+                use_packed_input,
+                use_state_indices,
+                use_spec_decoding,
+                use_3d_grid,
+                use_int64,
+                use_cuda_fast,
+                use_enc,
+                enc2d,
+                sk,
+                sv,
             )
             args = (
-                q, k, v, g, beta, o, state_fp8, state_scale,
-                cu_seqlens, ssm_state_indices, num_accepted_tokens,
-                float(scale), *constexprs,
+                q,
+                k,
+                v,
+                g,
+                beta,
+                o,
+                state_fp8,
+                state_scale,
+                cu_seqlens,
+                ssm_state_indices,
+                num_accepted_tokens,
+                float(scale),
+                *constexprs,
             )
             _launch_cached(
                 _gdn_decode_fp16_state_w8a16_fp8_kernel,
@@ -1810,15 +1907,43 @@ def gdn_w8a16(
         num_v_tiles = triton.cdiv(V, bv)
         grid = (num_v_tiles, HV, N) if use_3d_grid else (num_v_tiles, N * HV, 1)
         constexprs = (
-            *dq_s, *dk_s, *dv_s, *dg_s, *db_s, *do_s, *st_s, *sc_s,
-            stride_indices_seq, stride_indices_tok, H, HV, K, V, bk, bv,
-            use_packed_input, use_state_indices, use_spec_decoding,
-            use_qk_l2norm_in_kernel, use_3d_grid, use_int64,
+            *dq_s,
+            *dk_s,
+            *dv_s,
+            *dg_s,
+            *db_s,
+            *do_s,
+            *st_s,
+            *sc_s,
+            stride_indices_seq,
+            stride_indices_tok,
+            H,
+            HV,
+            K,
+            V,
+            bk,
+            bv,
+            use_packed_input,
+            use_state_indices,
+            use_spec_decoding,
+            use_qk_l2norm_in_kernel,
+            use_3d_grid,
+            use_int64,
         )
         args = (
-            q, k, v, g, beta, o, state_fp8, state_scale,
-            cu_seqlens, ssm_state_indices, num_accepted_tokens,
-            float(scale), *constexprs,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            o,
+            state_fp8,
+            state_scale,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            float(scale),
+            *constexprs,
         )
         _launch_cached(
             _gdn_decode_fp32_state_w8a16_fp8_kernel,
@@ -1859,16 +1984,51 @@ def gdn_w8a16(
         num_v_tiles = 128 // bv
         grid = (num_v_tiles, HV, N) if use_3d_grid else (num_v_tiles, N * HV, 1)
         constexprs = (
-            q_s[1], q_s[2], q_s[3], k_s[1], k_s[2], k_s[3],
-            v_s[1], v_s[2], v_s[3], g_s[1], g_s[2], beta_s[1], beta_s[2],
-            o_s[1], o_s[2], o_s[3], *st_s, *sc_s, stride_indices_seq,
-            H, HV, 128, 128, bt, bv,
-            use_packed_input, use_state_indices, use_qk_l2norm_in_kernel, use_3d_grid,
+            q_s[1],
+            q_s[2],
+            q_s[3],
+            k_s[1],
+            k_s[2],
+            k_s[3],
+            v_s[1],
+            v_s[2],
+            v_s[3],
+            g_s[1],
+            g_s[2],
+            beta_s[1],
+            beta_s[2],
+            o_s[1],
+            o_s[2],
+            o_s[3],
+            *st_s,
+            *sc_s,
+            stride_indices_seq,
+            H,
+            HV,
+            128,
+            128,
+            bt,
+            bv,
+            use_packed_input,
+            use_state_indices,
+            use_qk_l2norm_in_kernel,
+            use_3d_grid,
         )
         args = (
-            q, k, v, g, beta, o, state_fp8, state_scale,
-            cu_seqlens, ssm_state_indices, float(scale), T,
-            *batch_strides, *constexprs,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            o,
+            state_fp8,
+            state_scale,
+            cu_seqlens,
+            ssm_state_indices,
+            float(scale),
+            T,
+            *batch_strides,
+            *constexprs,
         )
         _launch_cached(
             _gdn_fused_chunk_w8a16_fp8_kernel,
@@ -1910,16 +2070,47 @@ def gdn_w8a16(
         num_v_tiles = 128 // bv
         grid = (num_v_tiles, HV, N) if use_3d_grid else (num_v_tiles, N * HV, 1)
         constexprs = (
-            *dq_s, *dk_s, *dv_s, *dg_s, *db_s, *do_s, *st_s, *sc_s,
-            stride_indices_seq, stride_indices_tok, H, HV, 128, 128,
-            bv, enc2d, sk, sv,
-            use_packed_input, use_state_indices, False,
-            use_qk_l2norm_in_kernel, use_3d_grid, use_int64, False,
+            *dq_s,
+            *dk_s,
+            *dv_s,
+            *dg_s,
+            *db_s,
+            *do_s,
+            *st_s,
+            *sc_s,
+            stride_indices_seq,
+            stride_indices_tok,
+            H,
+            HV,
+            128,
+            128,
+            bv,
+            enc2d,
+            sk,
+            sv,
+            use_packed_input,
+            use_state_indices,
+            False,
+            use_qk_l2norm_in_kernel,
+            use_3d_grid,
+            use_int64,
+            False,
         )
         args = (
-            q, k, v, g, beta, o, state_fp8, state_scale,
-            cu_seqlens, ssm_state_indices, num_accepted_tokens,
-            float(scale), T, *constexprs,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            o,
+            state_fp8,
+            state_scale,
+            cu_seqlens,
+            ssm_state_indices,
+            num_accepted_tokens,
+            float(scale),
+            T,
+            *constexprs,
         )
         _launch_cached(
             _gdn_decode_tle_w8a16_fp8_kernel,
@@ -1941,17 +2132,55 @@ def gdn_w8a16(
     num_v_tiles = triton.cdiv(V, bv)
     grid = (num_v_tiles, HV, N) if use_3d_grid else (num_v_tiles, N * HV, 1)
     constexprs = (
-        q_s[1], q_s[2], q_s[3], k_s[1], k_s[2], k_s[3],
-        v_s[1], v_s[2], v_s[3], g_s[1], g_s[2], beta_s[1], beta_s[2],
-        o_s[1], o_s[2], o_s[3], *st_s, *sc_s, stride_indices_seq, stride_indices_tok,
-        H, HV, K, V, bk, bv,
-        use_packed_input, use_state_indices, use_per_token_state_indices,
-        use_spec_decoding, use_qk_l2norm_in_kernel, use_3d_grid,
+        q_s[1],
+        q_s[2],
+        q_s[3],
+        k_s[1],
+        k_s[2],
+        k_s[3],
+        v_s[1],
+        v_s[2],
+        v_s[3],
+        g_s[1],
+        g_s[2],
+        beta_s[1],
+        beta_s[2],
+        o_s[1],
+        o_s[2],
+        o_s[3],
+        *st_s,
+        *sc_s,
+        stride_indices_seq,
+        stride_indices_tok,
+        H,
+        HV,
+        K,
+        V,
+        bk,
+        bv,
+        use_packed_input,
+        use_state_indices,
+        use_per_token_state_indices,
+        use_spec_decoding,
+        use_qk_l2norm_in_kernel,
+        use_3d_grid,
     )
     args = (
-        q, k, v, g, beta, o, state_fp8, state_scale,
-        cu_seqlens, ssm_state_indices, num_accepted_tokens,
-        float(scale), T, *batch_strides, *constexprs,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        o,
+        state_fp8,
+        state_scale,
+        cu_seqlens,
+        ssm_state_indices,
+        num_accepted_tokens,
+        float(scale),
+        T,
+        *batch_strides,
+        *constexprs,
     )
     _launch_cached(
         _gdn_sequence_w8a16_fp8_kernel,
