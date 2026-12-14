@@ -63,7 +63,10 @@ if has_triton_tle(3, 6, 0):
     try:
         import triton.experimental.tle as tle_api
 
-        HAS_TLE = bool(tle_api.is_tle_supported(TLE_TOP_K_PRIMITIVES))
+        HAS_TLE = bool(
+            tle_api.is_tle_supported(TLE_TOP_K_PRIMITIVES)
+            and runtime.device.vendor_name != "hygon"
+        )
         if HAS_TLE:
             import triton.experimental.tle.language as tle
         else:
@@ -1628,17 +1631,14 @@ def _sampled_top_k_per_row_kernel(
                     tl.atomic_add(
                         hist_ptr + digit,
                         one1,
-                        mask=radix_valid
-                        & ((radix_key & desired_mask) == desired),
+                        mask=radix_valid & ((radix_key & desired_mask) == desired),
                         sem="relaxed",
                         scope="cta",
                     )
                 tl.debug_barrier()
                 radix_counts = tl.load(hist_ptr + rbins)
                 radix_prefix = tl.cumsum(radix_counts, axis=0) - radix_counts
-                hit = (radix_prefix < k_left) & (
-                    radix_prefix + radix_counts >= k_left
-                )
+                hit = (radix_prefix < k_left) & (radix_prefix + radix_counts >= k_left)
                 radix_bin = tl.min(
                     tl.where(hit, rbins, RBINS),
                     axis=0,
@@ -1810,9 +1810,7 @@ def top_k_per_row_prefill(
     assert num_rows == logits.shape[0]
     num_final_items = NUM_FILNAL_ITEMS if num_final_items is None else num_final_items
     final_select_mode = (
-        FINAL_SELECT_RADIX
-        if final_select_mode is None
-        else final_select_mode
+        FINAL_SELECT_RADIX if final_select_mode is None else final_select_mode
     )
     if HAS_TLE:
         topkp = triton.next_power_of_2(top_k)
