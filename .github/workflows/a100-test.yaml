@@ -76,6 +76,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         shard_index: [0, 1, 2, 3, 4, 5, 6, 7]
     container:
@@ -95,6 +96,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
       - name: install FlagGems-vllm into NGC container
         id: setup-env
         env:
@@ -103,8 +107,9 @@ jobs:
           set -euo pipefail
           python3 --version
           # Keep the container's torch and vLLM, and install FlagGems, this repo,
-          # test dependencies, and the selected compiler.
-          bash tools/setup.sh --no-venv nvidia-cuda133
+          # test dependencies, and the selected compiler. Defer collection errors
+          # to run_a100_screen.py so one bad test file does not abort the shard.
+          bash tools/setup.sh --no-venv --skip-smoke nvidia-cuda133
 
       - name: prepare the TLE raw CUDA compiler
         if: inputs.compiler == 'flagtree'
@@ -175,6 +180,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         shard_index: [0, 1, 2, 3, 4, 5, 6, 7]
     container:
@@ -193,13 +199,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
       - name: install FlagGems-vllm into NGC container
         env:
           COMPILER: ${{ inputs.compiler }}
         run: |
           set -euo pipefail
           python3 --version
-          bash tools/setup.sh --no-venv nvidia-cuda133
+          bash tools/setup.sh --no-venv --skip-smoke nvidia-cuda133
 
       - name: prepare the TLE raw CUDA compiler
         if: inputs.compiler == 'flagtree'

@@ -70,16 +70,13 @@ def native_weight_scale():
                 _fused_indexer_weight_scale,
             )
         except ImportError as exc:
-            if flaggems_vllm.vendor_name == "metax":
-                raise RuntimeError(
-                    "The MetaX benchmark requires the official compiled vLLM "
-                    "indexer baseline. Install vLLM 0.33.0+empty in the vendor "
-                    "test environment following the PR's validation instructions."
-                ) from exc
-            # Where the installed vLLM has no glm5next entry (0.24+empty, as in
-            # the NVIDIA QA image), fall back to the same expression rather than
-            # failing the suite: compiled and eager differ in kernel count, not
-            # in the arithmetic, and the comparison here is atol=1e-6.
+            if (
+                flaggems_vllm.vendor_name == "metax"
+                and exc.name != "vllm.models.glm5next"
+            ):
+                raise
+            # Legacy QA images, including MetaX vLLM 0.24, lack this model.
+            # Use the same arithmetic as the reference for correctness tests.
             yield _reference_weight_scale
         else:
             yield _fused_indexer_weight_scale

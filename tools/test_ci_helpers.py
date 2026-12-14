@@ -101,6 +101,30 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
                 )
                 self.assertEqual(benchmarks, [])
 
+    def test_marlin_kernels_select_their_backend_entry_targets(self):
+        self.make_file("tests/test_fused_marlin_moe.py")
+        self.make_file("tests/test_unrelated.py")
+        for filename in select_tests.MARLIN_BENCHMARKS.values():
+            self.make_file(filename)
+        for backend, module, count in (
+            ("nvidia", "fp8_launcher", 3),
+            ("metax", "quant", 2),
+            ("thead", "dense", 4),
+        ):
+            with self.subTest(backend=backend):
+                root = f"src/flaggems_vllm/runtime/backend/_{backend}/ops"
+                targets = select_tests.select_targets(
+                    self.repo_root, [f"{root}/marlin_moe/{module}.py"]
+                )
+                self.assertEqual(
+                    targets,
+                    select_tests.select_targets(
+                        self.repo_root, [f"{root}/fused_marlin_moe.py"]
+                    ),
+                )
+                self.assertEqual(targets[1], ["tests/test_fused_marlin_moe.py"])
+                self.assertEqual(len(targets[2]), count)
+
     def test_benchmark_changes_keep_functional_tests_without_benchmarks(self):
         cases = (
             ("deep/nested/test_mul.py", "tests/deep/nested/test_mul.py"),
@@ -1337,6 +1361,73 @@ class ConftestDeviceProbeTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("2 passed", proc.stdout)
+
+
+class FlagGemsIndexProbeTest(unittest.TestCase):
+    def test_backends_yaml_flag_gems_indexes_end_with_slash(self):
+        import yaml
+
+        repo_root = Path(__file__).resolve().parents[1]
+        data = yaml.safe_load(
+            (repo_root / "src/flaggems_vllm/backends.yaml").read_text(encoding="utf-8")
+        )
+        for key in ("flag_gems_index", "flag_gems_fallback_index"):
+            url = data[key]
+            self.assertTrue(url.endswith("/"), f"{key} must end with '/': {url!r}")
+
+    def test_setup_sh_index_probe_handles_404_without_trailing_slash(self):
+        import http.server
+        import re
+        import threading
+
+        repo_root = Path(__file__).resolve().parents[1]
+        setup_sh = (repo_root / "tools/setup.sh").read_text(encoding="utf-8")
+        match = re.search(
+            r"flag_gems_indexes_reachable\(\)\s*\{.*?<<'PY'.*?\n(.*?)\nPY\n\}",
+            setup_sh,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(
+            match,
+            "flag_gems_indexes_reachable() Python probe not found in tools/setup.sh",
+        )
+        probe_script = match.group(1)
+
+        class NexusLikeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                status = 200 if self.path == "/simple/" else 404
+                self.send_response(status)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NexusLikeHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-", f"http://127.0.0.1:{port}/simple"],
+                input=probe_script,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        unreachable = subprocess.run(
+            [sys.executable, "-", f"http://127.0.0.1:{port}/simple"],
+            input=probe_script,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(unreachable.returncode, 0)
 
 
 if __name__ == "__main__":

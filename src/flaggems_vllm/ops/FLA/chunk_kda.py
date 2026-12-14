@@ -265,7 +265,9 @@ _TLE_STATE_BVS = [32] if _SMALL_SMEM else [32, 64, 128]
 # BV=16 cell, so the small parts get [16, 32] instead of a single tile.
 _HO_BVS = [16, 32] if (_is_maca_device() or _is_hcu_device()) else [16, 32, 64]
 _HO_WARPS = [2, 4]
-_HO_STAGES = [2, 3]
+# The C550 drops the 3-pipelined cells here as well; the note below records the
+# pinned-cell evidence.
+_HO_STAGES = [2] if _is_maca_device() else [2, 3]
 # How many 16-token chunks one program folds into a single loop iteration is
 # chosen on the host (``_kda_fwd_h_o_triton``) from ``NT`` and the grid size; the
 # kernel only needs the constexpr.  A bigger unroll hides the loop's
@@ -330,6 +332,17 @@ _INTRA_WARPS = _env_ints("FG_KDA_INTRA_WARPS", [1, 2, 4])
 # was verified; setting the ``FG_KDA_INTRA_*``/``FG_KDA_HO_*`` variables
 # explicitly still installs the requested space verbatim (that is how the sweep
 # above was produced).
+#
+# The stage dimension is the other half of the MACA miscompile: the h/o pass
+# drifts at ``num_stages=3`` for both warp counts.  Pinned to a single cell on
+# the cumulative-g entry, ``num_stages=2`` passed the whole suite 2/2 times at
+# ``warps`` 4 and 2 while ``num_stages=3`` failed 2/2 at both, and a space that
+# keeps only the 2-pipelined cells passed 4/4 suites (against 3/3 failures with
+# the old four-cell space, ratios 0.14/0.20/0.25 on the 5e-3 limit).  The
+# failure is either-or per pinned cell, so it is the pipelining of the stage
+# that is wrong, not a marginal tile: ``_HO_STAGES`` above therefore offers only
+# ``num_stages=2`` on this backend.  A 3-pipelined cell listed in
+# ``tune_configs.yaml`` is dropped by the same filter.
 _INTRA_UNFILTERED = any(
     os.environ.get(name)
     for name in (
@@ -431,6 +444,60 @@ _INTRA_TUNED_CONFIGS = _tuned_configs(
 _HO_TUNED_CONFIGS = _tuned_configs(
     "chunk_kda_ho", _HO_CONFIGS, _ho_config_is_safe, _HO_UNFILTERED
 )
+
+
+def _is_ascend_like() -> bool:
+    """True when the process runs on the CANN/Ascend stack."""
+    if os.environ.get("ASCEND_HOME_PATH") or os.environ.get("ASCEND_OPP_PATH"):
+        return True
+    npu = getattr(torch, "npu", None)
+    try:
+        return bool(npu is not None and npu.is_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _plain_intra_space() -> list:
+    """Autotune space for the two non-TLE intra-chunk kernels.
+
+    The 36-cell Cartesian product is right for NVIDIA, but on Ascend every cell
+    is its own BiSheng compile (about 8-9 s), so a single benchmark marker spent
+    close to ten minutes compiling before it measured anything. Ascend keeps a
+    two-cell space instead; ``FG_KDA_PLAIN_INTRA_CONFIGS="warps,stages,maxnreg;
+    ..."`` installs an explicit space for a sweep, and every other backend keeps
+    the historical product untouched.
+    """
+    raw = os.environ.get("FG_KDA_PLAIN_INTRA_CONFIGS", "").strip()
+    cells = []
+    if raw:
+        for spec in raw.split(";"):
+            parts = [part.strip() for part in spec.split(",")]
+            if len(parts) != 3:
+                continue
+            reg = parts[2].lower()
+            cells.append(
+                (
+                    int(parts[0]),
+                    int(parts[1]),
+                    None if reg in ("", "none") else int(reg),
+                )
+            )
+        if cells:
+            return [
+                triton.Config({}, num_warps=warps, num_stages=stages, maxnreg=reg)
+                for warps, stages, reg in cells
+            ]
+    if _is_ascend_like():
+        return [triton.Config({}, num_warps=warps, num_stages=2) for warps in (2, 4)]
+    return [
+        triton.Config({}, num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg)
+        for num_warps in [2, 4, 8]
+        for num_stages in [2, 4, 8]
+        for maxnreg in [None, 32, 64, 72]
+    ]
+
+
+_PLAIN_INTRA_CONFIGS = _plain_intra_space()
 
 # The intra-chunk weights are A[t, s] = exp2(g[t] - g[s]), and there are two
 # exact ways to evaluate them.  There is no run-time branch between them: the
@@ -617,15 +684,17 @@ _TLE_REQUIRED_PRIMITIVES = frozenset(
 
 def _tle_primitives_available() -> bool:
     try:
-        from triton._flagtree_backend import get_active_backend_name
-        from triton.experimental.tle import get_supported_primitives
+        import triton.experimental.tle as tle_api
     except ImportError:
-        return True
+        return False
+
+    is_tle_supported = getattr(tle_api, "is_tle_supported", None)
+    if not callable(is_tle_supported):
+        return False
     try:
-        supported = get_supported_primitives(get_active_backend_name())
-    except (ModuleNotFoundError, AttributeError, RuntimeError):
-        return True
-    return _TLE_REQUIRED_PRIMITIVES <= supported
+        return bool(is_tle_supported(tuple(_TLE_REQUIRED_PRIMITIVES)))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 if has_triton_tle(3, 6, 0):
@@ -726,14 +795,7 @@ if HAS_TLE_KDA:
         }
     )
     @triton.autotune(
-        configs=[
-            triton.Config(
-                {}, num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg
-            )
-            for num_warps in [2, 4, 8]
-            for num_stages in [2, 4, 8]
-            for maxnreg in [None, 32, 64, 72]
-        ],
+        configs=_PLAIN_INTRA_CONFIGS,
         key=["H", "HV", "K", "BT"],
     )
     @triton.jit(do_not_specialize=["T"])
@@ -1906,14 +1968,7 @@ if HAS_STRICT_TLE_KDA:
         }
     )
     @triton.autotune(
-        configs=[
-            triton.Config(
-                {}, num_warps=num_warps, num_stages=num_stages, maxnreg=maxnreg
-            )
-            for num_warps in [2, 4, 8]
-            for num_stages in [2, 4, 8]
-            for maxnreg in [None, 32, 64, 72]
-        ],
+        configs=_PLAIN_INTRA_CONFIGS,
         key=["H", "HV", "K", "BT", "IS_VARLEN"],
     )
     @triton.jit(do_not_specialize=["T"])
@@ -2726,10 +2781,173 @@ def _softplus(x):
     return tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
 
 
-_GATE_BT_DEFAULT = 64 if _is_maca_device() else 16
-_GATE_WARPS_DEFAULT = 2 if _is_maca_device() else 4
+# Tile per backend.  The kernel is launch bound at small T, so the tile only
+# moves the bandwidth bound shapes: 32 tokens per program with two warps beats
+# the historical 16/4 on the CUDA like backends (H100 1.01-1.08x, C550
+# 1.02-1.09x, MTT S5000 1.03-1.07x) and replaces the old 64/2 C550 default
+# there, while the Hygon and PPU backends lose ~6% at 32/2 and keep 16/4.
+_GATE_WIDE_TILE = _is_nvidia_device() or _is_maca_device() or _is_musa_device()
+_GATE_BT_DEFAULT = 32 if _GATE_WIDE_TILE else 16
+_GATE_WARPS_DEFAULT = 2 if _GATE_WIDE_TILE else 4
 _GATE_BT = int(os.environ.get("FG_KDA_GATE_BT", str(_GATE_BT_DEFAULT)))
 _GATE_WARPS = int(os.environ.get("FG_KDA_GATE_WARPS", str(_GATE_WARPS_DEFAULT)))
+
+
+# The row kernel's tile is BT x (H*D); on the NPU a 4-token tile (the older
+# 2048-column default at H*D=512) turns into thousands of tiny programs and
+# costs ~3x on Ascend, so the NPU default keeps BT=16 instead.
+_GATE_ROW_BLOCK = int(
+    os.environ.get(
+        "FG_KDA_GATE_ROW_BLOCK",
+        "16384" if _is_ascend_like() else ("4096" if _is_maca_device() else "2048"),
+    )
+)
+# Below this token count the per-program row tile is too small to pay for its
+# setup: the older (token-tile x head) kernel is measurably faster there.
+_GATE_ROW_MIN_T = int(os.environ.get("FG_KDA_GATE_ROW_MIN_T", "16384"))
+
+
+@triton.jit
+def _kda_gate_beta_row_kernel(
+    raw_g,
+    raw_beta,
+    A_log,
+    dt_bias,
+    gate,
+    beta_out,
+    lower_bound,
+    softplus_beta: tl.constexpr,
+    softplus_threshold: tl.constexpr,
+    T,
+    stride_g_batch: tl.constexpr,
+    stride_g_token: tl.constexpr,
+    stride_gate_batch: tl.constexpr,
+    stride_beta_batch: tl.constexpr,
+    stride_beta_token: tl.constexpr,
+    stride_beta_out_batch: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    HD: tl.constexpr,
+    HB: tl.constexpr,
+    BT: tl.constexpr,
+    HAS_DT_BIAS: tl.constexpr,
+    USE_LOWER_BOUND: tl.constexpr,
+):
+    """Whole-row variant: each program owns ``BT`` tokens x ``H*D`` columns.
+
+    ``g``/``gate`` are laid out ``(B, T, H, D)``, so the ``H*D`` columns of one
+    token are contiguous: the load is one contiguous ``H*D`` slice per token and
+    the store is a contiguous ``H*D*4`` byte slice per token.  The per-head
+    ``A_log``/``dt_bias`` values are reproduced from the column index instead of
+    indexing per (token, head) program, and the ``sigmoid(beta)`` pass rides in
+    the same program (one row of ``H`` betas per token), so a single launch does
+    the whole op.
+    """
+    i_t, i_b = tl.program_id(0), tl.program_id(1)
+    o_t = i_t * BT + tl.arange(0, BT)
+    o_c = tl.arange(0, HD)
+    m_t = o_t < T
+    m_tc = m_t[:, None]
+
+    p_g = raw_g + i_b * stride_g_batch + o_t[:, None] * stride_g_token + o_c[None, :]
+    b_g = tl.load(p_g, mask=m_tc, other=0.0).to(tl.float32)
+    if HAS_DT_BIAS:
+        b_g += tl.load(dt_bias + o_c).to(tl.float32)[None, :]
+
+    o_h = o_c // D
+    b_a = tl.exp(tl.load(A_log + o_h).to(tl.float32))
+    if USE_LOWER_BOUND:
+        b_gate = lower_bound * tl.sigmoid(b_a[None, :] * b_g)
+    else:
+        b_scaled = b_g * softplus_beta
+        b_softplus = tl.where(
+            b_scaled > softplus_threshold,
+            b_g,
+            tl.log(1.0 + tl.exp(b_scaled)) / softplus_beta,
+        )
+        b_gate = -b_a[None, :] * b_softplus
+
+    p_gate = gate + i_b * stride_gate_batch + o_t[:, None] * (H * D) + o_c[None, :]
+    tl.store(p_gate, b_gate, mask=m_tc)
+
+    o_b = tl.arange(0, HB)
+    m_b = m_tc & (o_b[None, :] < H)
+    b_beta = tl.load(
+        raw_beta
+        + i_b * stride_beta_batch
+        + o_t[:, None] * stride_beta_token
+        + o_b[None, :],
+        mask=m_b,
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        beta_out + i_b * stride_beta_out_batch + o_t[:, None] * H + o_b[None, :],
+        tl.sigmoid(b_beta),
+        mask=m_b,
+    )
+
+
+def _launch_gate_row(
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor | None,
+    gate: torch.Tensor,
+    beta_out: torch.Tensor,
+    lower_bound: float | None,
+    softplus_beta: float,
+    softplus_threshold: float,
+) -> bool:
+    """Fire the whole-row gate kernel when the layout allows it.
+
+    Returns False (leaving the caller's default kernel in charge) when ``H*D``
+    is not a power of two, the tensors are not contiguous along the last dims,
+    or the switch ``FG_KDA_GATE_ROW=0`` asks for the older tile kernel.
+    """
+    if os.environ.get("FG_KDA_GATE_ROW", "1").strip() == "0":
+        return False
+    B, T, H, D = raw_g.shape
+    hd = H * D
+    # PPU keeps its older token-tile kernel below the threshold: at T=8192 the
+    # row tile costs ~4% there while it wins everywhere else.
+    if (T < _GATE_ROW_MIN_T and _IS_PPU) or hd & (hd - 1):
+        return False
+    if raw_g.stride()[2:] != (D, 1) or raw_beta.stride(2) != 1:
+        return False
+    if gate.stride() != (T * H * D, H * D, D, 1):
+        return False
+    if beta_out.stride() != (T * H, H, 1):
+        return False
+    if A_log.numel() != H:
+        return False
+    bt = min(16, max(1, _GATE_ROW_BLOCK // hd))
+    _kda_gate_beta_row_kernel[(triton.cdiv(T, bt), B)](
+        raw_g,
+        raw_beta,
+        A_log,
+        dt_bias if dt_bias is not None else A_log,
+        gate,
+        beta_out,
+        float(lower_bound) if lower_bound is not None else 0.0,
+        softplus_beta,
+        softplus_threshold,
+        T,
+        raw_g.stride(0),
+        raw_g.stride(1),
+        gate.stride(0),
+        raw_beta.stride(0),
+        raw_beta.stride(1),
+        beta_out.stride(0),
+        H=H,
+        D=D,
+        HD=hd,
+        HB=triton.next_power_of_2(H),
+        BT=bt,
+        HAS_DT_BIAS=dt_bias is not None,
+        USE_LOWER_BOUND=lower_bound is not None,
+        num_warps=4,
+    )
+    return True
 
 
 def _launch_gate_kernel(
@@ -2744,6 +2962,18 @@ def _launch_gate_kernel(
     softplus_threshold: float,
 ) -> None:
     B, T, H, D = raw_g.shape
+    if _launch_gate_row(
+        raw_g,
+        raw_beta,
+        A_log,
+        dt_bias,
+        gate,
+        beta_out,
+        lower_bound,
+        softplus_beta,
+        softplus_threshold,
+    ):
+        return
     # 16 tokens per program measured best at every T on PPU (1.05x vs 0.91x at
     # BT=64, T=1024) and on H100 (1.04-1.09x vs 1.01-1.07x); BT>=128 with one
     # warp collapses to 0.1-0.4x, so keep the tile small and the grid wide.
@@ -4351,7 +4581,9 @@ def _is_npu_device() -> bool:
         return False
 
 
-def _inline_gate_preferred() -> bool:
+def _inline_gate_preferred(
+    gate_dtype: torch.dtype | None = None, head_dim: int | None = None
+) -> bool:
     """Whether to fuse the gate activation into the intra kernel by default.
 
     ``FG_KDA_FUSED_INLINE`` overrides this either way.  Fusing drops a launch
@@ -4376,6 +4608,16 @@ def _inline_gate_preferred() -> bool:
     raw = os.environ.get("FG_KDA_FUSED_INLINE", "").strip()
     if raw:
         return raw.lower() not in ("0", "false", "no")
+    if (
+        gate_dtype == torch.bfloat16
+        and (head_dim or 0) >= 128
+        and (_is_maca_device() or _is_musa_device())
+    ):
+        # The in-kernel gate widens the bf16 intra kernel's live registers; on
+        # the MACA/MUSA parts the hoisted gate is ~1.5x faster at D=128 bf16
+        # (measured on MTT S5000: 30.8 ms vs 46.1 ms at T=8192) while staying
+        # slower at D=64, so the split is per dtype and head dimension.
+        return False
     return not _is_npu_device()
 
 
@@ -4422,7 +4664,7 @@ def chunk_kda_with_fused_gate_fwd(
             "chunk_kda_with_fused_gate_fwd requires chunk_size=16, got " f"{chunk_size}"
         )
     safe_gate = lower_bound is not None
-    if state_v_first and not _inline_gate_preferred():
+    if state_v_first and not _inline_gate_preferred(raw_g.dtype, k.shape[-1]):
         # The gate activation is a pure elementwise pass, and doing it inside the
         # intra kernel costs ~5x what the dedicated kernel costs (measured on
         # PPU: 0.69 ms inline vs 0.14 ms standalone at T=8192, H=32, D=128),
@@ -4992,38 +5234,10 @@ def _fused_kda_gate_beta(
     )
     beta = torch.empty((B, T, H), dtype=torch.float32, device=raw_beta.device)
 
-    BT = 16
-    # dt_bias may be None, and Triton cannot bind None as a pointer: pass the
-    # A_log base pointer instead and let HAS_DT_BIAS switch the load off.
-    dt_bias_ptr = dt_bias if dt_bias is not None else A_log
-    _kda_gate_beta_fwd_kernel[(triton.cdiv(T, BT), H, B)](
-        raw_g=raw_g,
-        raw_beta=raw_beta,
-        A_log=A_log,
-        dt_bias=dt_bias_ptr,
-        gate=gate,
-        beta_out=beta,
-        # lower_bound=None cannot be bound; 0.0 is never read when USE_LOWER_BOUND is False
-        lower_bound=float(lower_bound) if lower_bound is not None else 0.0,
-        softplus_beta=1.0,
-        softplus_threshold=20.0,
-        T=T,
-        stride_g_batch=raw_g.stride(0),
-        stride_g_token=raw_g.stride(1),
-        stride_beta_batch=raw_beta.stride(0),
-        stride_beta_token=raw_beta.stride(1),
-        stride_gate_batch=gate.stride(0),
-        stride_beta_out_batch=beta.stride(0),
-        H=H,
-        D=D,
-        BT=BT,
-        BD=triton.next_power_of_2(D),
-        HAS_DT_BIAS=dt_bias is not None,
-        USE_LOWER_BOUND=lower_bound is not None,
-        num_warps=4,
-        # PDL is only a hint here; this module never imports vllm.platforms.
-        launch_pdl=False,
-    )
+    if T > 0:
+        _launch_gate_kernel(
+            raw_g, raw_beta, A_log, dt_bias, gate, beta, lower_bound, 1.0, 20.0
+        )
     return gate, beta
 
 
@@ -5854,19 +6068,25 @@ def _kda_pick_chunk_size(
         # 0.87-0.90x at 16 tokens to 1.04-1.14x at 32 on the 910B4
         # (2026-11-28, all four T=1024/2048/8192 x H=32/64 shapes, checks
         # unchanged).  bf16 stays on 16 - on that stack the 32-token bf16
-        # kernels trip an AICore timeout - and so does V>64, which was never
-        # measured with B*HV>8.
+        # kernels trip an AICore timeout - and so does V>64, whose 32-token
+        # kernel is not measured either.
+        #
+        # The npu limits apply to every grid size, not only to the full ones
+        # below: a (8192, 8, 128, 128) fp16 call at B*HV=8 took 144 s in the
+        # 32-token path (AICore timeout territory) where 16 tokens measured
+        # 16.9 ms, so the V>64/bf16 rejection must not depend on B*HV > 8.
         is_npu = q.device.type == "npu"
-        if is_npu:
-            if not (q.dtype == torch.float16 and v.shape[3] <= 64):
-                return chunk_size, span_pt
-        elif _is_nvidia_device() or not (v.shape[3] <= 64 and T >= 2048):
-            # NVIDIA parts keep the 16-token path once the grid is full: on the
-            # H100 the same shapes lost 8-13% with the wider step
-            # (1/8192/32/64: forward 1.338x -> 1.164x, cumulative_g 1.202x ->
-            # 1.017x, fused_gate 1.327x -> 1.159x), while the HCU and the PPU
-            # gain 1-2% there (Hygon 0.996x -> 1.014x / 0.883x -> 0.983x).
+        if is_npu and not (q.dtype == torch.float16 and v.shape[3] <= 64):
             return chunk_size, span_pt
+        if not _KDA_BT32_FORCE and q.shape[0] * v.shape[2] > 8:
+            if _is_nvidia_device() or not (v.shape[3] <= 64 and T >= 2048):
+                # NVIDIA parts keep the 16-token path once the grid is full: on
+                # the H100 the same shapes lost 8-13% with the wider step
+                # (1/8192/32/64: forward 1.338x -> 1.164x, cumulative_g 1.202x
+                # -> 1.017x, fused_gate 1.327x -> 1.159x), while the HCU and the
+                # PPU gain 1-2% there (Hygon 0.996x -> 1.014x / 0.883x ->
+                # 0.983x).
+                return chunk_size, span_pt
     return 32, span_pt
 
 

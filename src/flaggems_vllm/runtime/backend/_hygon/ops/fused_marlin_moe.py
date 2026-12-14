@@ -43,117 +43,45 @@ no ``scale_perm`` scale shuffle):
     MXFP4 scales E8M0 bytes (255 encodes NaN).
   - K = hidden_size, I = intermediate_size, E = num_experts.
 
-Decoding uses portable Triton arithmetic, with no PTX, PPU TLE instructions,
-or floating-point weight expansion. Expert IDs must be in [0, E). Nonfinite
-values follow floating point arithmetic; backward, expert parallelism, and
-Marlin int32 layouts are unsupported.
+GEMM tiles decode weights directly from the caller's quantized storage.
+Expert IDs must be in [0, E). Nonfinite values follow floating point
+arithmetic. Backward, expert parallelism, and Marlin int32 layouts are
+unsupported.
 """
 
-from typing import Any, Callable, Optional
+from enum import Enum
+from typing import Callable, Optional, Union
 
 import torch
 import triton
 import triton.language as tl
-from torch.utils.weak import WeakTensorKeyDictionary
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.fused_marlin_moe import (
+    MARLIN_GROUP_SIZES,
+    QUANT_TYPE_FP4_E2M1,
+    QUANT_TYPE_FP8_E4M3,
+    QUANT_TYPE_UINT4B8,
+    QUANT_TYPE_UINT8B128,
+    align_marlin_routes_no_tle,
+    marlin_moe_output,
+    marlin_token_batches,
+    plan_marlin_token_batch,
+    validate_plain_marlin_moe_inputs,
+    validate_plain_marlin_moe_options,
+)
 from flaggems_vllm.utils import libentry, libtuner
 
-QUANT_TYPE_UINT4B8 = 0
-QUANT_TYPE_UINT8B128 = 1
-QUANT_TYPE_FP8_E4M3 = 2
-QUANT_TYPE_FP4_E2M1 = 6
-_SUPPORTED_QUANT_TYPES = {0, 1, 2, 6}
-
-
-# Weak keys avoid retaining model weights. Values contain no reference to the
-# source tensor. A different stream repacks to avoid reading an unfinished copy.
-_TRANSPOSE_CACHE = WeakTensorKeyDictionary()
-
-
-@triton.jit
-def _transpose_kernel(
-    X,
-    Y,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    SE: tl.constexpr,
-    SN: tl.constexpr,
-    SK: tl.constexpr,
-    B: tl.constexpr,
-    TRANSFORM: tl.constexpr,
-):
-    e = tl.program_id(2).to(tl.int64)
-    n = (tl.program_id(0) * B + tl.arange(0, B)).to(tl.int64)
-    k = (tl.program_id(1) * B + tl.arange(0, B)).to(tl.int64)
-    values = tl.load(
-        X
-        + e * SE
-        + n[:, None] * SN
-        + (k[None, :] // 2 if TRANSFORM == 1 else k[None, :]) * SK,
-        (n[:, None] < N) & (k[None, :] < K),
-        other=0,
-    )
-    if TRANSFORM == 1:
-        code = (values.to(tl.int32) >> (4 * (k[None, :] % 2))) & 15
-        mag = code & 7
-        integer = tl.where(mag < 4, mag, (2 + (mag & 1)) << ((mag >> 1) - 1))
-        integer = tl.where(code < 8, integer, -integer)
-        values = tl.where(code == 8, 128, integer).to(tl.uint8)
-    elif TRANSFORM == 2:
-        sb = values.to(tl.uint32)
-        scale = (sb << 23).to(tl.float32, bitcast=True)
-        scale = tl.where(sb == 0, 5.877471754111438e-39, scale)
-        values = tl.where(sb == 255, float("nan"), scale * 0.5)
-    tl.store(
-        Y + e * N * K + k[None, :] * N + n[:, None],
-        values,
-        (n[:, None] < N) & (k[None, :] < K),
-    )
-
-
-def _cached_transpose(tensor, transform=0):
-    try:
-        version = tensor._version
-    except RuntimeError:
-        # Inference tensors have no version counter: never cache them.
-        version = None
-    stream = torch.cuda.current_stream(tensor.device).cuda_stream
-    key = (
-        transform,
-        version,
-        tensor.shape,
-        tensor.stride(),
-        tensor.dtype,
-        tensor.device,
-        tensor.data_ptr(),
-        stream,
-    )
-    if version is not None:
-        entry = _TRANSPOSE_CACHE.get(tensor)
-        if entry is not None and entry[0] == key:
-            return entry[1]
-    source = tensor
-    if tensor.dtype in (
-        getattr(torch, "float8_e4m3fn", None),
-        getattr(torch, "float8_e8m0fnu", None),
-    ):
-        source = tensor.view(torch.uint8)
-    e, n, k = source.shape
-    if transform == 1:
-        k *= 2
-    packed = torch.empty(
-        (e, k, n),
-        device=source.device,
-        dtype=torch.bfloat16 if transform == 2 else source.dtype,
-    )
-    _transpose_kernel[(triton.cdiv(n, 32), triton.cdiv(k, 32), e)](
-        source, packed, n, k, *source.stride(), 32, transform, num_warps=4
-    )
-    result = packed.transpose(1, 2)
-    if version is not None and not torch.cuda.is_current_stream_capturing():
-        _TRANSPOSE_CACHE[tensor] = (key, result)
-    return result
+_SUPPORTED_QUANT_TYPES = {
+    QUANT_TYPE_UINT4B8,
+    QUANT_TYPE_UINT8B128,
+    QUANT_TYPE_FP8_E4M3,
+    QUANT_TYPE_FP4_E2M1,
+}
+_SHARED_ROUTING_MIN_ROUTES = 1024
+_SHARED_ROUTING_MIN_ROUTES_PER_EXPERT = 4
+# Resident inputs and the caller-visible output are outside the scratch budget.
+_MAX_WORKSPACE_BYTES = 1 << 30
 
 
 @triton.jit
@@ -163,27 +91,30 @@ def _group_scale(
     n,
     g,
     valid,
-    SE: tl.constexpr,
-    SN: tl.constexpr,
-    SG: tl.constexpr,
+    SE,
+    SN,
+    SG,
     Q: tl.constexpr,
     EXACT: tl.constexpr = False,
 ):
-    """Load one scale per output column; the group is constant over the tile."""
+    """Load scales for the requested output columns and reduction groups."""
     expert = tl.cast(expert, tl.int64)
     n = tl.cast(n, tl.int64)
     address = S + expert * SE + n * SN + tl.cast(g, tl.int64) * SG
     if EXACT:
-        s = tl.load(address).to(tl.float32)
+        s = tl.load(address)
     else:
-        s = tl.load(address, valid, other=0).to(tl.float32)
+        s = tl.load(address, valid, other=0)
     if Q == 6:
         # E8M0 255 denotes NaN, including when the weight is zero.
         sb = s.to(tl.uint32)
         scale = (sb << 23).to(tl.float32, bitcast=True)
         scale = tl.where(sb == 0, 5.877471754111438e-39, scale)
         s = tl.where(sb == 255, float("nan"), scale)
-    return s
+    else:
+        # Canonicalize NaN once per scale group before broadcasting to weights.
+        s = tl.where(s == s, s, float("nan"))
+    return s.to(tl.float32)
 
 
 @triton.jit
@@ -193,14 +124,17 @@ def _decode_scaled(
     expert,
     n,
     k,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    WE: tl.constexpr,
-    WN: tl.constexpr,
-    WK: tl.constexpr,
+    N,
+    K,
+    WE,
+    WN,
+    WK,
     Q: tl.constexpr,
     DTYPE: tl.constexpr,
     EXACT: tl.constexpr = False,
+    SCALE_CANONICAL: tl.constexpr = False,
+    FOLD_SCALE: tl.constexpr = False,
+    FP8X4: tl.constexpr = False,
 ):
     """Decode a weight tile against an already loaded per-column scale."""
     # Cast before stride multiplication: multi-expert weights can exceed 2 GiB.
@@ -216,31 +150,105 @@ def _decode_scaled(
         ).to(tl.int32)
     if Q == 0 or Q == 6:
         q = (q >> (4 * (k % 2))) & 15
+    value = _scale_weight_codes(q, s, Q, DTYPE, SCALE_CANONICAL, FOLD_SCALE, FP8X4)
+    if not EXACT:
+        # A padded zero code can decode to NaN against an infinite scale.
+        value = tl.where((n < N) & (k < K), value, 0.0)
+    return value
+
+
+@triton.jit
+def _round_bfloat16(value):
+    # Callers preserve canonical NaNs or payloads originating from BF16.
+    bits = value.to(tl.uint32, bitcast=True)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+    return rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _scale_weight_codes(
+    q,
+    s,
+    Q: tl.constexpr,
+    DTYPE: tl.constexpr,
+    SCALE_CANONICAL: tl.constexpr = False,
+    FOLD_SCALE: tl.constexpr = False,
+    FP8X4: tl.constexpr = False,
+):
+    # Leave products visible so gfx936 retains paired FP32 multiplies.
+    if Q == 2 and DTYPE == tl.bfloat16 and SCALE_CANONICAL and FP8X4:
+        # The second result reserves scratch registers for the byte decode.
+        decoded, _ = tl.inline_asm_elementwise(
+            """
+            v_bfe_u32 $0, $6, 0, 7;
+            v_cmp_eq_u32_e32 vcc, 127, $0;
+            v_lshlrev_b32_e32 $0, 20, $0;
+            v_lshlrev_b32_e32 $4, 24, $6;
+            v_and_or_b32 $0, $4, $11, $0;
+            v_cndmask_b32_e32 $0, $0, $7, vcc;
+            v_bfe_u32 $1, $6, 8, 7;
+            v_cmp_eq_u32_e32 vcc, 127, $1;
+            v_lshlrev_b32_e32 $1, 20, $1;
+            v_lshlrev_b32_e32 $4, 16, $6;
+            v_and_or_b32 $1, $4, $11, $1;
+            v_cndmask_b32_e32 $1, $1, $8, vcc;
+            v_bfe_u32 $2, $6, 16, 7;
+            v_cmp_eq_u32_e32 vcc, 127, $2;
+            v_lshlrev_b32_e32 $2, 20, $2;
+            v_lshlrev_b32_e32 $4, 8, $6;
+            v_and_or_b32 $2, $4, $11, $2;
+            v_cndmask_b32_e32 $2, $2, $9, vcc;
+            v_bfe_u32 $3, $6, 24, 7;
+            v_cmp_eq_u32_e32 vcc, 127, $3;
+            v_lshlrev_b32_e32 $3, 20, $3;
+            v_and_or_b32 $3, $6, $11, $3;
+            v_cndmask_b32_e32 $3, $3, $10, vcc;
+            """,
+            constraints="=&v,=&v,=&v,=&v,=&v,=&v,v,v,v,v,v,s,s,s,s,~{vcc}",
+            args=[
+                q.to(tl.uint8),
+                tl.full((), 0x7FC00000, tl.uint32).to(tl.float32, bitcast=True),
+                tl.full((), 0x80000000, tl.uint32),
+            ],
+            dtype=(tl.float32, tl.bfloat16),
+            is_pure=True,
+            pack=4,
+        )
+        if FOLD_SCALE:
+            s = s * 1.329227995784916e36
+        else:
+            decoded = decoded * 1.329227995784916e36
+        return _round_bfloat16(decoded * s)
     if Q == 0:
         v = (q - 8).to(tl.float32)
     elif Q == 1:
-        v = (q - 128).to(tl.float32)
-    elif Q == 7:
-        signed = q.to(tl.int8).to(tl.float32)
-        v = tl.where(q == 128, 0x80000000, signed.to(tl.uint32, bitcast=True)).to(
-            tl.float32, bitcast=True
-        )
+        # Every uint8 code is exactly representable before subtracting the bias.
+        v = q.to(tl.uint8).to(tl.float32) - 128.0
     elif Q == 6:
-        mag = q & 7
-        bits = tl.where(
-            mag < 2, mag * (126 << 23), (((mag >> 1) + 126) << 23) | ((mag & 1) << 22)
-        )
-        v = (bits | ((q & 8) << 28)).to(tl.float32, bitcast=True)
+        # The FP16 exponent bias is 14 larger than E2M1's.
+        bits = ((q & 8) << 12) | ((q & 7) << 9)
+        v = bits.to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32) * 16384.0
     else:
         bits = ((q & 127) << 20) | ((q & 128) << 24)
-        v = bits.to(tl.float32, bitcast=True) * 1.329227995784916e36
+        v = bits.to(tl.float32, bitcast=True)
+        if not FOLD_SCALE:
+            v = v * 1.329227995784916e36
         v = tl.where((q & 127) == 127, float("nan"), v)
+    if Q == 2 and FOLD_SCALE:
+        s = s * 1.329227995784916e36
+    if DTYPE == tl.bfloat16 and Q == 6:
+        # E2M1 times an E8M0 scale is exact in BF16, including subnormals.
+        bits = (v * s).to(tl.uint32, bitcast=True)
+        return (bits >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+    if (Q == 0 or Q == 1 or Q == 2) and DTYPE == tl.bfloat16 and SCALE_CANONICAL:
+        # Canonical NaNs stay NaN under integer round-to-nearest-even.
+        return _round_bfloat16(v * s)
     value = (v * s).to(DTYPE)
-    if Q == 7 and DTYPE == tl.float16:
-        # Preserve cached E2M1 negative zero through the FP16 conversion.
-        value = (
-            value.to(tl.uint16, bitcast=True) | ((q == 128).to(tl.uint16) << 15)
-        ).to(DTYPE, bitcast=True)
+    if Q == 6 and DTYPE == tl.float16:
+        # Preserve E2M1 negative zero through the FP16 conversion.
+        value = (value.to(tl.uint16, bitcast=True) | ((q == 8).to(tl.uint16) << 15)).to(
+            DTYPE, bitcast=True
+        )
     return value
 
 
@@ -251,14 +259,14 @@ def _decode(
     expert,
     n,
     k,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    WE: tl.constexpr,
-    WN: tl.constexpr,
-    WK: tl.constexpr,
-    SE: tl.constexpr,
-    SN: tl.constexpr,
-    SG: tl.constexpr,
+    N,
+    K,
+    WE,
+    WN,
+    WK,
+    SE,
+    SN,
+    SG,
     Q: tl.constexpr,
     GROUP: tl.constexpr,
     DTYPE: tl.constexpr,
@@ -271,12 +279,146 @@ def _decode(
 
 
 @triton.jit
+def _load_gemm_weight(
+    W,
+    S,
+    expert,
+    n,
+    base,
+    N,
+    K,
+    WE,
+    WN,
+    WK,
+    SE,
+    SN,
+    SG,
+    Q: tl.constexpr,
+    GROUP: tl.constexpr,
+    DTYPE: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    EXACT: tl.constexpr,
+    WEIGHT_KN: tl.constexpr,
+    FOLD_SCALE: tl.constexpr = False,
+    USE_FP8X4: tl.constexpr = False,
+):
+    if WEIGHT_KN:
+        k = (base + tl.arange(0, BK))[:, None]
+        n = n[None, :]
+        if GROUP == -1 or BK <= GROUP:
+            group = 0 if GROUP == -1 else base // GROUP
+            scale = _group_scale(
+                S, expert, n, group, (n < N) & (base < K), SE, SN, SG, Q, EXACT
+            )
+            return _decode_scaled(
+                W,
+                scale,
+                expert,
+                n,
+                k,
+                N,
+                K,
+                WE,
+                WN,
+                WK,
+                Q,
+                DTYPE,
+                EXACT,
+                True,
+                FOLD_SCALE,
+                USE_FP8X4,
+            )
+        return _decode(
+            W,
+            S,
+            expert,
+            n,
+            k,
+            N,
+            K,
+            WE,
+            WN,
+            WK,
+            SE,
+            SN,
+            SG,
+            Q,
+            GROUP,
+            DTYPE,
+            EXACT,
+        )
+
+    else:
+        # Both operands use rows that are contiguous along K in the native layout.
+        expert = expert.to(tl.int64)
+        n = n.to(tl.int64)[:, None]
+        k = base + tl.arange(0, BK)
+        row = W + expert * WE + n * WN
+        if Q == 0 or Q == 6:
+            packed_k = (base // 2 + tl.arange(0, BK // 2)).to(tl.int64)
+            if EXACT:
+                packed = tl.load(row + packed_k[None, :] * WK)
+            else:
+                packed = tl.load(
+                    row + packed_k[None, :] * WK,
+                    (n < N) & (packed_k[None, :] < K // 2),
+                    other=0x88 if Q == 0 else 0,
+                )
+            packed = packed.to(tl.int32)
+            # Join on the innermost axis so every byte contributes even then odd K.
+            q = tl.reshape(tl.join(packed & 15, packed >> 4), (BN, BK))
+        else:
+            address = row + k[None, :].to(tl.int64) * WK
+            if EXACT:
+                q = tl.load(address).to(tl.int32)
+            else:
+                q = tl.load(
+                    address, (n < N) & (k[None, :] < K), other=128 if Q == 1 else 0
+                ).to(tl.int32)
+
+        # A tile inside one scale group uses one scale per output column.
+        if GROUP == -1 or BK <= GROUP:
+            g = 0 if GROUP == -1 else base // GROUP
+            scale = _group_scale(
+                S, expert, n, g, (n < N) & (base < K), SE, SN, SG, Q, EXACT
+            )
+            value = _scale_weight_codes(q, scale, Q, DTYPE, True, FOLD_SCALE, USE_FP8X4)
+            if not EXACT:
+                value = tl.where((n < N) & (k[None, :] < K), value, 0.0)
+            return value
+        else:
+            num_groups: tl.constexpr = BK // GROUP
+            groups = base // GROUP + tl.arange(0, num_groups)
+            scale = _group_scale(
+                S,
+                expert,
+                n,
+                groups[None, :],
+                (n < N) & (groups[None, :] < K // GROUP),
+                SE,
+                SN,
+                SG,
+                Q,
+                EXACT,
+            )
+            grouped_codes = tl.reshape(q, (BN, num_groups, GROUP))
+            value = _scale_weight_codes(
+                grouped_codes, scale[:, :, None], Q, DTYPE, True, FOLD_SCALE
+            )
+            value = tl.reshape(value, (BN, BK))
+            if not EXACT:
+                value = tl.where((n < N) & (k[None, :] < K), value, 0.0)
+            return value
+
+
+@triton.jit
 def _routes(
     Ids,
     Routes,
     Counts,
-    R: tl.constexpr,
-    CAP: tl.constexpr,
+    R,
+    CAP,
     BM: tl.constexpr,
     B: tl.constexpr,
 ):
@@ -292,7 +434,7 @@ def _routes(
 
 
 @triton.jit
-def _prefix(Counts, Starts, E: tl.constexpr, B: tl.constexpr):
+def _prefix(Counts, Starts, E, B: tl.constexpr):
     e = tl.arange(0, B)
     count = tl.load(Counts + e, e < E, other=0)
     end = tl.cumsum(count)
@@ -300,10 +442,205 @@ def _prefix(Counts, Starts, E: tl.constexpr, B: tl.constexpr):
     tl.store(Starts + E, tl.sum(count))
 
 
+def _prune_gemv_configs(configs, named_args, **kwargs):
+    if max(named_args["N"], named_args["K"]) <= 512:
+        return configs[:1]
+    return configs
+
+
+def _prune_gemm_configs(configs, named_args, **kwargs):
+    bm, q, first = named_args["BM"], named_args["Q"], named_args["FIRST"]
+    n, k, e, r = (named_args[key] for key in ("N", "K", "E", "R"))
+    if max(n, k) <= 512:
+        target = 64 if n >= 64 and k >= 64 else 32
+        picked = [
+            config
+            for config in configs
+            if config.kwargs.get("DOT_LAYOUT", 0) == 0
+            and config.kwargs["BN"] == target
+            and config.kwargs["BK"] == target
+            and config.num_warps == 4
+            and config.num_stages == 1
+        ]
+        return picked[:1] if picked else configs[:1]
+    w8 = q in (QUANT_TYPE_UINT8B128, QUANT_TYPE_FP8_E4M3)
+    packed_w4 = q in (QUANT_TYPE_UINT4B8, QUANT_TYPE_FP4_E2M1)
+    bf16 = named_args["A"].dtype == torch.bfloat16
+    single_k = bf16 and named_args["SPLIT_K"] == 1
+    mxfp4 = q == QUANT_TYPE_FP4_E2M1
+    narrow = e >= 128 and (n <= 512 and k >= 2048 if first else k == 256 and n >= 2048)
+    early_paired = narrow and r >= max(256, e)
+    wide = single_k and max(n, k) >= 8192
+    wide_w8 = wide and w8 and bm >= 32
+    wide_fp8 = wide_w8 and q == QUANT_TYPE_FP8_E4M3
+    wide_w4 = wide and packed_w4 and bm >= 32
+    split_w8 = bf16 and w8 and named_args["SPLIT_K"] > 1
+    short_down = (
+        single_k
+        and not first
+        and narrow
+        and (r >= 512 or (early_paired and q == QUANT_TYPE_UINT8B128))
+        and bm == 16
+    )
+    dense_narrow = single_k and narrow and bm >= 128
+    dense_fp8 = dense_narrow and q == QUANT_TYPE_FP8_E4M3
+    middle_fp8 = (
+        single_k
+        and narrow
+        and q == QUANT_TYPE_FP8_E4M3
+        and bm in (32, 64)
+        and not named_args["ROUTER_INPUT"]
+    )
+
+    dot_layouts = {0}
+    if (
+        single_k
+        and first
+        and bm == 16
+        and (r >= max(512, 2 * e) or early_paired)
+        and k >= 2048
+        and n % 32 == 0
+        and (q == QUANT_TYPE_UINT8B128 or (narrow and (w8 or mxfp4)))
+    ):
+        dot_layouts.add(1)
+    if (dense_fp8 or middle_fp8) and first:
+        dot_layouts.add(1)
+    if (
+        wide_w8
+        or wide_w4
+        or (single_k and q == QUANT_TYPE_FP8_E4M3 and bm >= 64)
+        or (dense_narrow and w8)
+        or (mxfp4 and not first and (short_down or dense_narrow))
+    ):
+        dot_layouts.add(2)
+    if wide_w4:
+        dot_layouts.discard(0)
+    if (
+        wide_w8
+        or split_w8
+        or (short_down and w8)
+        or ((dense_fp8 or middle_fp8) and not first)
+    ):
+        dot_layouts.add(3)
+    if (
+        q == QUANT_TYPE_FP8_E4M3
+        and bf16
+        and first
+        and bm == 16
+        and narrow
+        and k >= 4096
+        and (r <= 6 or 192 < r <= 256)
+        and not named_args["ROUTER_INPUT"]
+    ):
+        dot_layouts.add(1)
+    multi_stage = (
+        wide_fp8
+        or wide_w4
+        or (bf16 and r >= 8192 and (bm >= 128 or (bm >= 64 and packed_w4)))
+    )
+    return [
+        config
+        for config in configs
+        if config.kwargs.get("DOT_LAYOUT", 0) in dot_layouts
+        and (
+            kwargs.get("KPACK", 1) == 1
+            or (
+                config.kwargs.get("DOT_LAYOUT", 0) == (1 if first else 3)
+                and config.kwargs["BK"] == 64
+                and config.num_warps == 4
+                and config.num_stages == 1
+            )
+        )
+        and (
+            config.num_stages == 1
+            or (
+                multi_stage
+                and (not wide_fp8 or config.kwargs.get("DOT_LAYOUT", 0) == 2)
+            )
+        )
+        and (
+            config.kwargs["BN"] <= 128
+            or (
+                not first
+                and (
+                    dense_fp8 or middle_fp8 or (short_down and q == QUANT_TYPE_FP8_E4M3)
+                )
+            )
+        )
+        and (
+            config.kwargs.get("DOT_LAYOUT", 0) != 1
+            or config.kwargs["BN"] <= 32
+            or dense_fp8
+            or middle_fp8
+        )
+        and (
+            (
+                config.kwargs.get("DOT_LAYOUT", 0),
+                config.kwargs["BN"],
+                config.kwargs["BK"],
+                config.num_warps,
+                config.num_stages,
+            )
+            != (2, 128, 64, 8, 2)
+            or (q == QUANT_TYPE_FP8_E4M3 and dense_narrow)
+            or wide_w4
+        )
+        and (
+            (
+                config.kwargs.get("DOT_LAYOUT", 0),
+                config.kwargs["BK"],
+                config.num_stages,
+            )
+            != (2, 128, 1)
+            or ((wide_w4 or wide_w8) and (config.num_warps == 4 or wide_fp8))
+        )
+    ]
+
+
+@triton.jit
+def _accumulate_gemm(
+    a,
+    w,
+    acc,
+    STANDARD: tl.constexpr,
+    WEIGHT_KN: tl.constexpr,
+    FP16: tl.constexpr,
+):
+    if WEIGHT_KN:
+        lhs = a
+        rhs = w
+    elif STANDARD:
+        lhs = a
+        rhs = tl.trans(w)
+    else:
+        lhs = w
+        rhs = a
+    if FP16:
+        return tl.dot(
+            lhs.to(tl.float32), rhs.to(tl.float32), acc, input_precision="ieee"
+        )
+    else:
+        return tl.dot(lhs, rhs, acc)
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("hygon_marlin_gemm"),
-    key=["N", "K", "R", "E", "Q", "FIRST", "DIRECT", "SPLIT_K", "BM"],
+    key=[
+        "N",
+        "K",
+        "R",
+        "E",
+        "Q",
+        "GROUP",
+        "KPACK",
+        "FIRST",
+        "DIRECT",
+        "SHARED_ROUTING",
+        "SPLIT_K",
+        "BM",
+    ],
+    prune_configs_by={"early_config_prune": _prune_gemm_configs},
 )
 @triton.jit
 def _gemm(
@@ -311,39 +648,54 @@ def _gemm(
     W,
     S,
     Tw,
-    Ids,
+    ExpertIds,
     Routes,
-    Starts,
+    RouteMetadata,
     C,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    R: tl.constexpr,
-    E: tl.constexpr,
-    TOPK: tl.constexpr,
-    CAP: tl.constexpr,
-    WE: tl.constexpr,
-    WN: tl.constexpr,
-    WK: tl.constexpr,
-    SE: tl.constexpr,
-    SN: tl.constexpr,
-    SG: tl.constexpr,
+    N,
+    K,
+    R,
+    E,
+    TOPK,
+    CAP,
+    WE,
+    WN,
+    WK,
+    SE,
+    SN,
+    SG,
+    ROUTER_INPUT,
+    N_ALIGN: tl.constexpr,
+    K_ALIGN: tl.constexpr,
+    CAN_FOLD_GROUPS: tl.constexpr,
+    USE_FP8X4: tl.constexpr,
     Q: tl.constexpr,
     GROUP: tl.constexpr,
     FIRST: tl.constexpr,
-    ROUTER_INPUT: tl.constexpr,
     DIRECT: tl.constexpr,
+    SHARED_ROUTING: tl.constexpr,
     SPLIT_K: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    DOT_LAYOUT: tl.constexpr = 0,
+    KPACK: tl.constexpr = 1,
 ):
+    # The dot K fragment must hold every packed BF16 value.
+    tl.static_assert(BK >= 16 * KPACK)
     block = tl.program_id(1)
     n = tl.program_id(0) * BN + tl.arange(0, BN)
     if DIRECT:
-        expert = tl.load(Ids + block)
+        expert = tl.load(ExpertIds + block)
         route = tl.where(tl.arange(0, BM) == 0, block, R)
+    elif SHARED_ROUTING:
+        first_route = block * BM
+        if first_route >= tl.load(RouteMetadata):
+            return
+        expert = tl.load(ExpertIds + block)
+        route = tl.load(Routes + first_route + tl.arange(0, BM))
     else:
-        total = tl.load(Starts + E)
+        total = tl.load(RouteMetadata + E)
         if block >= total:
             return
         # Upper bound search also handles empty experts (repeated starts).
@@ -351,136 +703,101 @@ def _gemm(
         hi = E
         while lo < hi:
             mid = (lo + hi) // 2
-            start = tl.load(Starts + mid)
+            start = tl.load(RouteMetadata + mid)
             take = start <= block
             lo = tl.where(take, mid + 1, lo)
             hi = tl.where(take, hi, mid)
         expert = lo - 1
-        start = tl.load(Starts + expert)
+        start = tl.load(RouteMetadata + expert)
         row = (block - start) * BM + tl.arange(0, BM)
         route = tl.load(Routes + expert * CAP + row)
     route = route.to(tl.int64)
     valid = (route < R) & (expert >= 0) & (expert < E)
     dtype: tl.constexpr = A.dtype.element_ty
-    acc = tl.zeros((BM, BN), tl.float32)
-    if FIRST:
-        up = tl.zeros((BM, BN), tl.float32)
+    PAIRED: tl.constexpr = DOT_LAYOUT == 1
+    STANDARD: tl.constexpr = DOT_LAYOUT == 2
+    WEIGHT_KN: tl.constexpr = DOT_LAYOUT == 3
+    PAIRED_ROW_MAJOR: tl.constexpr = PAIRED and (Q == 2 or Q == 6)
+    ROW_MAJOR_ACC: tl.constexpr = STANDARD or WEIGHT_KN or PAIRED_ROW_MAJOR
+    if PAIRED:
+        weight_rows = tl.arange(0, 2 * BN)
+        weight_n = tl.program_id(0) * BN + weight_rows % BN + (weight_rows // BN) * N
+        weight_n_lim = 2 * N
+        WEIGHT_BN: tl.constexpr = 2 * BN
+    else:
+        weight_n = n
+        weight_n_lim = N
+        WEIGHT_BN: tl.constexpr = BN
+    ACC_M: tl.constexpr = BM if ROW_MAJOR_ACC else WEIGHT_BN
+    ACC_N: tl.constexpr = WEIGHT_BN if ROW_MAJOR_ACC else BM
+    acc_t = tl.zeros((ACC_M, ACC_N), tl.float32)
+    if FIRST and not PAIRED:
+        up_t = tl.zeros((ACC_M, ACC_N), tl.float32)
     split = tl.program_id(2)
     tiles = tl.cdiv(K, BK * SPLIT_K)
-    # A reduction tile inside one scale group needs a single scale per column,
-    # not one per weight element.
-    HOIST: tl.constexpr = GROUP == -1 or BK <= GROUP
-    # Tiles that divide the problem exactly need no per element bound test.
-    # Dropping it is a large gain while the row tile is small and a loss at
-    # BM=64, where the tile already amortizes the test over more rows.
-    EXACT: tl.constexpr = BM <= 32 and N % BN == 0 and K % (BK * SPLIT_K) == 0
-    columns: tl.constexpr = 2 * N if FIRST else N
-    for step in range(tiles):
-        base = (split * tiles + step) * BK
-        k = base + tl.arange(0, BK)
-        arow = route // TOPK if FIRST else route
-        a = tl.load(
-            A + arow[:, None] * K + k[None, :],
-            valid[:, None] if EXACT else valid[:, None] & (k[None, :] < K),
+    # Weight bounds depend on N and K, even when routing uses a wide M tile.
+    WEIGHT_EXACT: tl.constexpr = N_ALIGN >= BN and K_ALIGN >= BK * SPLIT_K
+    EXACT: tl.constexpr = BM <= 32 and WEIGHT_EXACT
+    LOAD_EXACT: tl.constexpr = WEIGHT_EXACT and (not WEIGHT_KN or Q == 2 or BM <= 32)
+    arow = route // TOPK if FIRST else route
+    unroll: tl.constexpr = (
+        (8 if FIRST else 4)
+        if Q == 2
+        and dtype == tl.bfloat16
+        and BM == 16
+        and (DOT_LAYOUT == 1 or DOT_LAYOUT == 3)
+        else 1
+    )
+    # Folding 2**120 into finite scales with abs(scale) <= 128 is exact.
+    # Check each tile once so the K loop keeps a single weight multiply.
+    CHECK_ROWS: tl.constexpr = 2 * BN if FIRST else BN
+    CAN_FOLD: tl.constexpr = (
+        CAN_FOLD_GROUPS > 0 and BK <= 128 and CHECK_ROWS * CAN_FOLD_GROUPS <= 8192
+    )
+    if CAN_FOLD:
+        rr = tl.arange(0, CHECK_ROWS)
+        cn = tl.program_id(0) * BN + rr % BN + (rr // BN) * N
+        gg = tl.arange(0, CAN_FOLD_GROUPS if CAN_FOLD else 1)
+        sv = tl.load(
+            S
+            + expert.to(tl.int64) * SE
+            + cn[:, None].to(tl.int64) * SN
+            + gg[None, :].to(tl.int64) * SG,
+            (tl.program_id(0) * BN + (rr % BN)[:, None] < N) & (gg[None, :] < K // 128),
             other=0,
         )
-        if HOIST:
-            g = 0 if GROUP == -1 else base // GROUP
-            sv = _group_scale(
-                S,
-                expert,
-                n[None, :],
-                g,
-                (n[None, :] < columns) & (base < K),
-                SE,
-                SN,
-                SG,
-                Q,
-                EXACT,
-            )
-            w = _decode_scaled(
-                W,
-                sv,
-                expert,
-                n[None, :],
-                k[:, None],
-                columns,
-                K,
-                WE,
-                WN,
-                WK,
-                Q,
-                dtype,
-                EXACT,
-            )
+        if S.dtype.element_ty == tl.float32:
+            magnitude = sv.to(tl.uint32, bitcast=True) & 0x7FFFFFFF
+            limit: tl.constexpr = 0x43000000
         else:
-            w = _decode(
-                W,
-                S,
-                expert,
-                n[None, :],
-                k[:, None],
-                columns,
-                K,
-                WE,
-                WN,
-                WK,
-                SE,
-                SN,
-                SG,
-                Q,
-                GROUP,
-                dtype,
-                EXACT,
+            magnitude = sv.to(tl.uint16, bitcast=True) & 0x7FFF
+            limit: tl.constexpr = (
+                0x4300 if S.dtype.element_ty == tl.bfloat16 else 0x5800
             )
-        # A partial final output tile must not read the up half as gate data.
-        if not EXACT:
-            w = tl.where(n[None, :] < N, w, 0)
-        if dtype == tl.float16:
-            acc = tl.dot(
-                a.to(tl.float32), w.to(tl.float32), acc, input_precision="ieee"
-            )
-        elif Q == 2:
-            acc = tl.trans(tl.dot(tl.trans(w), tl.trans(a), tl.trans(acc)))
-        else:
-            acc = tl.dot(a, w, acc)
-        if FIRST:
-            if HOIST:
-                svu = _group_scale(
-                    S,
-                    expert,
-                    n[None, :] + N,
-                    g,
-                    (n[None, :] + N < 2 * N) & (base < K),
-                    SE,
-                    SN,
-                    SG,
-                    Q,
-                    EXACT,
+        can_fold = tl.max(magnitude) <= limit
+    else:
+        can_fold = False
+    FP8X4_ACTIVE: tl.constexpr = USE_FP8X4 and Q == 2 and dtype == tl.bfloat16
+    for fold in tl.static_range(2):
+        if can_fold == (fold == 0):
+            for step in tl.range(tiles, loop_unroll_factor=unroll):
+                base = (split * tiles + step) * BK
+                k = base + tl.arange(0, BK)
+                a = tl.load(
+                    A + arow[:, None] * K + k[None, :],
+                    valid[:, None] if EXACT else valid[:, None] & (k[None, :] < K),
+                    other=0,
                 )
-                wu = _decode_scaled(
-                    W,
-                    svu,
-                    expert,
-                    n[None, :] + N,
-                    k[:, None],
-                    2 * N,
-                    K,
-                    WE,
-                    WN,
-                    WK,
-                    Q,
-                    dtype,
-                    EXACT,
-                )
-            else:
-                wu = _decode(
+                a_t = a if ROW_MAJOR_ACC else tl.trans(a)
+                if dtype == tl.float16:
+                    a_t = a_t.to(tl.float32)
+                w_t = _load_gemm_weight(
                     W,
                     S,
                     expert,
-                    n[None, :] + N,
-                    k[:, None],
-                    2 * N,
+                    weight_n,
+                    base,
+                    weight_n_lim,
                     K,
                     WE,
                     WN,
@@ -491,16 +808,54 @@ def _gemm(
                     Q,
                     GROUP,
                     dtype,
-                    EXACT,
+                    WEIGHT_BN,
+                    BK,
+                    LOAD_EXACT,
+                    WEIGHT_KN,
+                    fold == 0,
+                    FP8X4_ACTIVE,
                 )
-            if dtype == tl.float16:
-                up = tl.dot(
-                    a.to(tl.float32), wu.to(tl.float32), up, input_precision="ieee"
+                acc_t = _accumulate_gemm(
+                    a_t, w_t, acc_t, ROW_MAJOR_ACC, WEIGHT_KN, dtype == tl.float16
                 )
-            elif Q == 2:
-                up = tl.trans(tl.dot(tl.trans(wu), tl.trans(a), tl.trans(up)))
-            else:
-                up = tl.dot(a, wu, up)
+                if FIRST and not PAIRED:
+                    wu_t = _load_gemm_weight(
+                        W,
+                        S,
+                        expert,
+                        n + N,
+                        base,
+                        2 * N,
+                        K,
+                        WE,
+                        WN,
+                        WK,
+                        SE,
+                        SN,
+                        SG,
+                        Q,
+                        GROUP,
+                        dtype,
+                        BN,
+                        BK,
+                        LOAD_EXACT,
+                        WEIGHT_KN,
+                        fold == 0,
+                        FP8X4_ACTIVE,
+                    )
+                    up_t = _accumulate_gemm(
+                        a_t, wu_t, up_t, STANDARD, WEIGHT_KN, dtype == tl.float16
+                    )
+    if PAIRED:
+        # Keep gate/up in the caller's two separate weight banks and share the dot.
+        if PAIRED_ROW_MAJOR:
+            acc, up = tl.split(tl.permute(tl.reshape(acc_t, (BM, 2, BN)), (0, 2, 1)))
+        else:
+            acc, up = tl.split(tl.permute(tl.reshape(acc_t, (2, BN, BM)), (2, 1, 0)))
+    else:
+        acc = acc_t if ROW_MAJOR_ACC else tl.trans(acc_t)
+        if FIRST:
+            up = up_t if ROW_MAJOR_ACC else tl.trans(up_t)
     if SPLIT_K > 1:
         stride = 2 * N if FIRST else N
         offsets = (split * R + route[:, None]) * stride + n[None, :]
@@ -509,15 +864,24 @@ def _gemm(
         if FIRST:
             tl.store(C + offsets + N, up, keep)
     else:
-        if (FIRST and ROUTER_INPUT) or (not FIRST and not ROUTER_INPUT):
+        apply_rw = (ROUTER_INPUT != 0) if FIRST else (ROUTER_INPUT == 0)
+        if apply_rw:
             rw = tl.load(Tw + route, valid, other=0).to(tl.float32)
+            if Q == 2 and dtype == tl.bfloat16 and BM >= 32:
+                rw = tl.where(rw == rw, rw, float("nan"))
             acc *= rw[:, None]
             if FIRST:
                 up *= rw[:, None]
         if FIRST:
-            gate = acc.to(dtype).to(tl.float32)
-            up = up.to(dtype).to(tl.float32)
+            if Q == 2 and dtype == tl.bfloat16 and BM >= 32:
+                gate = _round_bfloat16(acc).to(tl.float32)
+                up = _round_bfloat16(up).to(tl.float32)
+            else:
+                gate = acc.to(dtype).to(tl.float32)
+                up = up.to(dtype).to(tl.float32)
             acc = gate / (1.0 + tl.exp(-gate)) * up
+        if Q == 2 and dtype == tl.bfloat16 and BM >= 32:
+            acc = _round_bfloat16(acc)
         tl.store(
             C + route[:, None] * N + n[None, :],
             acc,
@@ -529,6 +893,7 @@ def _gemm(
 @libtuner(
     configs=runtime.get_tuned_config("hygon_marlin_gemv"),
     key=["N", "K", "R", "Q", "FIRST", "GROUP"],
+    prune_configs_by={"early_config_prune": _prune_gemv_configs},
 )
 @triton.jit
 def _gemv(
@@ -538,20 +903,20 @@ def _gemv(
     Tw,
     Ids,
     C,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    R: tl.constexpr,
-    TOPK: tl.constexpr,
-    WE: tl.constexpr,
-    WN: tl.constexpr,
-    WK: tl.constexpr,
-    SE: tl.constexpr,
-    SN: tl.constexpr,
-    SG: tl.constexpr,
+    N,
+    K,
+    R,
+    TOPK,
+    WE,
+    WN,
+    WK,
+    SE,
+    SN,
+    SG,
+    ROUTER_INPUT,
     Q: tl.constexpr,
     GROUP: tl.constexpr,
     FIRST: tl.constexpr,
-    ROUTER_INPUT: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
@@ -610,7 +975,8 @@ def _gemv(
     acc = tl.sum(accum, 1)
     if FIRST:
         up = tl.sum(up_accum, 1)
-    if (FIRST and ROUTER_INPUT) or (not FIRST and not ROUTER_INPUT):
+    apply_rw = (ROUTER_INPUT != 0) if FIRST else (ROUTER_INPUT == 0)
+    if apply_rw:
         weight = tl.load(Tw + route).to(tl.float32)
         acc *= weight
         if FIRST:
@@ -627,11 +993,11 @@ def _finish_split(
     P,
     C,
     Tw,
-    N: tl.constexpr,
-    R: tl.constexpr,
+    N,
+    R,
+    ROUTER_INPUT,
     SPLIT_K: tl.constexpr,
     FIRST: tl.constexpr,
-    ROUTER_INPUT: tl.constexpr,
     B: tl.constexpr,
 ):
     route = tl.program_id(0).to(tl.int64)
@@ -642,7 +1008,8 @@ def _finish_split(
     acc = tl.sum(tl.load(P + offsets, n[None, :] < N, other=0), 0)
     if FIRST:
         up = tl.sum(tl.load(P + offsets + N, n[None, :] < N, other=0), 0)
-    if (FIRST and ROUTER_INPUT) or (not FIRST and not ROUTER_INPUT):
+    apply_rw = (ROUTER_INPUT != 0) if FIRST else (ROUTER_INPUT == 0)
+    if apply_rw:
         weight = tl.load(Tw + route).to(tl.float32)
         acc *= weight
         if FIRST:
@@ -656,7 +1023,7 @@ def _finish_split(
 
 
 @triton.jit
-def _sum(C, Out, K: tl.constexpr, TOPK: tl.constexpr, B: tl.constexpr):
+def _sum(C, Out, K, TOPK, B: tl.constexpr):
     m = tl.program_id(0).to(tl.int64)
     k = (tl.program_id(1) * B + tl.arange(0, B)).to(tl.int64)
     acc = tl.zeros((B,), tl.float32)
@@ -680,7 +1047,7 @@ def _fused_marlin_moe_impl(
     group_size,
     quant_type_id,
 ):
-    m, k, n, e, topk = _validate_inputs(
+    shape = validate_plain_marlin_moe_inputs(
         hidden_states,
         w1,
         w2,
@@ -689,44 +1056,196 @@ def _fused_marlin_moe_impl(
         topk_weights,
         topk_ids,
         output,
-        inplace,
-        group_size,
-        quant_type_id,
+        inplace=inplace,
+        group_size=group_size,
+        quant_type_id=quant_type_id,
+        alignment=32 if group_size == -1 else group_size,
+        backend_name="Hygon",
+        allowed_group_sizes=MARLIN_GROUP_SIZES[quant_type_id],
+        allow_strided_scales=True,
+        require_contiguous_weights=False,
+        require_unit_group_stride=False,
+        require_cuda_device=True,
+        reject_requires_grad=True,
     )
-    out = hidden_states if inplace else output
-    if out is None:
-        out = torch.empty_like(hidden_states)
-    if m == 0:
+    out = marlin_moe_output(hidden_states, output, inplace)
+    if shape.tokens == 0:
         return out
-    r = m * topk
-    # Route workspaces are O(E * R). Bound memory until a streaming aligner
-    # is provided; no hidden host synchronization or CPU routing is used.
-    if r > 16384 or e > 1024:
-        raise NotImplementedError(
-            "Hygon Marlin MoE supports at most 16384 routes and 1024 experts"
+    m, k, n, e, topk = shape
+    if e > 1024:
+        raise NotImplementedError("Hygon Marlin MoE supports at most 1024 experts")
+
+    element_size = hidden_states.element_size()
+    projection_bytes_per_token = topk * (n + k) * element_size
+
+    def auxiliary_workspace_bytes(tokens):
+        if tokens == 0:
+            return 0
+        r = tokens * topk
+        direct, bm, shared, gate_split, down_split = _batch_config(
+            r, e, k, n, quant_type_id, hidden_states.dtype, apply_router_weight_on_input
         )
+        if direct:
+            routing = 0
+        elif shared:
+            blocks = triton.cdiv(r + e * (bm - 1), bm)
+            routing = blocks * (bm + 1) + (e + 1) ** 2 + 1
+        else:
+            routing = e * triton.cdiv(r, bm) * bm + 2 * e + 1
+        # The two projection partials are allocated and released in order.
+        split = r * max(
+            gate_split * 2 * n if gate_split > 1 else 0,
+            down_split * k if down_split > 1 else 0,
+        )
+        return 4 * (routing + split)
+
+    batch_tokens = plan_marlin_token_batch(
+        m,
+        lambda tokens: tokens * projection_bytes_per_token
+        + max(
+            auxiliary_workspace_bytes(tokens),
+            auxiliary_workspace_bytes(m % tokens),
+        ),
+        _MAX_WORKSPACE_BYTES,
+        backend_name="Hygon",
+    )
+
+    intermediate = torch.empty(
+        (batch_tokens * topk, n), dtype=out.dtype, device=out.device
+    )
+    result = torch.empty((batch_tokens * topk, k), dtype=out.dtype, device=out.device)
+    for batch in marlin_token_batches(hidden_states, out, batch_tokens):
+        _run_moe_batch(
+            hidden_states[batch],
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_weights[batch],
+            topk_ids[batch],
+            out[batch],
+            intermediate,
+            result,
+            apply_router_weight_on_input,
+            group_size,
+            quant_type_id,
+        )
+    return out
+
+
+def _use_direct_int8_gemv(
+    direct, quant_type_id, dtype, k, n, apply_router_weight_on_input
+):
+    return (
+        direct
+        and quant_type_id == QUANT_TYPE_UINT8B128
+        and not (
+            dtype == torch.bfloat16
+            and max(k, n) >= 4096
+            and not apply_router_weight_on_input
+        )
+    )
+
+
+def _batch_config(r, e, k, n, quant_type_id, dtype, apply_router_weight_on_input):
     # Reuse expert weights when routes repeat; large banks make repeated
     # direct loads more expensive than the small route-alignment kernels.
     direct = r <= (2 if max(k, n) >= 4096 else 16)
+    small_quantized = (
+        dtype == torch.bfloat16
+        and quant_type_id in (QUANT_TYPE_FP8_E4M3, QUANT_TYPE_FP4_E2M1)
+        and e >= 128
+        and k >= 4096
+        and n == 256
+        and not apply_router_weight_on_input
+    )
+    sparse_decode = (
+        dtype == torch.bfloat16
+        and e >= 128
+        and r <= 12
+        and not apply_router_weight_on_input
+    )
+    direct = direct or sparse_decode or (small_quantized and r <= 24)
     bm = 64 if r >= 32 * e else 32 if r >= 16 * e else 16
-    cap = triton.cdiv(r, bm) * bm
+    # Dense BF16 batches can amortize each decoded weight tile over more routes.
+    if dtype == torch.bfloat16 and (
+        r >= max(8192, 80 * e) or (max(k, n) >= 8192 and r >= max(2048, 80 * e))
+    ):
+        bm = 128
+        if (
+            quant_type_id == QUANT_TYPE_FP4_E2M1
+            and n == 256
+            and k >= 2048
+            and e >= 128
+            and r >= 384 * e
+        ):
+            bm = 256
+    # The shared aligner has four stages and a quadratic expert-count buffer.
+    # Amortize that overhead on grouped batches with enough routes per expert.
+    shared_routing = r >= max(
+        _SHARED_ROUTING_MIN_ROUTES, _SHARED_ROUTING_MIN_ROUTES_PER_EXPERT * e
+    )
     # Keep the original accumulation order when routing weights precede
     # activation: rounding differences can be amplified by the gated product.
-    split_k = (
-        8 if max(k, n) >= 4096 and r <= 32 and not apply_router_weight_on_input else 1
+    use_gemv = _use_direct_int8_gemv(
+        direct, quant_type_id, dtype, k, n, apply_router_weight_on_input
     )
+    split_k = 8 if r <= 32 and not apply_router_weight_on_input and not use_gemv else 1
+    gate_split = split_k if k >= 4096 else 1
+    down_split = split_k if n >= 4096 else 1
+    # More gate CTAs help hide the long K reduction in sparse quantized batches.
+    if small_quantized and r <= 192:
+        gate_split = 16 if quant_type_id == QUANT_TYPE_FP4_E2M1 and r <= 6 else 8
+    # Sparse routes through a narrow gate tile leave too few CTAs to hide
+    # the long INT8 weight load. Partition the gate reduction only.
+    if (
+        dtype == torch.bfloat16
+        and quant_type_id == QUANT_TYPE_UINT8B128
+        and e >= 128
+        and k >= 4096
+        and n <= 512
+        and 32 < r <= 96
+        and not apply_router_weight_on_input
+    ):
+        gate_split = 8 if r <= 64 else 4
+    return direct, bm, shared_routing, gate_split, down_split
+
+
+def _run_moe_batch(
+    hidden_states,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    topk_weights,
+    topk_ids,
+    out,
+    intermediate,
+    result,
+    apply_router_weight_on_input,
+    group_size,
+    quant_type_id,
+):
+    m, k = hidden_states.shape
+    e, n2, _ = w1.shape
+    n = n2 // 2
+    topk = topk_ids.shape[1]
+    r = m * topk
+    direct, bm, shared_routing, gate_split, down_split = _batch_config(
+        r, e, k, n, quant_type_id, hidden_states.dtype, apply_router_weight_on_input
+    )
+    cap = triton.cdiv(r, bm) * bm
     with torch.cuda.device(hidden_states.device):
-        routes = (
-            torch.empty((e, cap), device=out.device, dtype=torch.int32)
-            if not direct
-            else topk_ids
-        )
-        starts = (
-            torch.empty((e + 1,), device=out.device, dtype=torch.int32)
-            if not direct
-            else topk_ids
-        )
-        if not direct:
+        expert_ids = topk_ids
+        if direct:
+            routes = route_metadata = topk_ids
+        elif shared_routing:
+            (routes, expert_ids, route_metadata), _ = align_marlin_routes_no_tle(
+                topk_ids, bm, e, pad_sorted_ids=True
+            )
+        else:
+            routes = torch.empty((e, cap), device=out.device, dtype=torch.int32)
+            route_metadata = torch.empty((e + 1,), device=out.device, dtype=torch.int32)
             counts = torch.empty((e,), device=out.device, dtype=torch.int32)
             _routes[(e,)](
                 topk_ids,
@@ -738,25 +1257,28 @@ def _fused_marlin_moe_impl(
                 triton.next_power_of_2(r),
                 num_warps=4,
             )
-            _prefix[(1,)](counts, starts, e, triton.next_power_of_2(e), num_warps=4)
-        intermediate = torch.empty((r, n), dtype=out.dtype, device=out.device)
-        result = torch.empty((r, k), dtype=out.dtype, device=out.device)
+            _prefix[(1,)](
+                counts, route_metadata, e, triton.next_power_of_2(e), num_warps=4
+            )
         blocks = r if direct else min(r, triton.cdiv(r, bm) + e - 1)
-        for a, w, s, c, first, nk, kk in (
-            (hidden_states, w1, w1_scale, intermediate, True, n, k),
-            (intermediate, w2, w2_scale, result, False, k, n),
+        use_gemv = _use_direct_int8_gemv(
+            direct,
+            quant_type_id,
+            hidden_states.dtype,
+            k,
+            n,
+            apply_router_weight_on_input,
+        )
+        router_input_flag = int(apply_router_weight_on_input)
+        for a, w, s, c, first, nk, kk, split_k in (
+            (hidden_states, w1, w1_scale, intermediate, True, n, k, gate_split),
+            (intermediate, w2, w2_scale, result, False, k, n, down_split),
         ):
-            kernel_q = quant_type_id
-            if quant_type_id == QUANT_TYPE_FP4_E2M1:
-                w = _cached_transpose(w, 1)
-                s = _cached_transpose(s, 2)
-                kernel_q = 7
-            if quant_type_id == QUANT_TYPE_UINT4B8:
-                w = _cached_transpose(w)
-                s = _cached_transpose(s)
             if quant_type_id == QUANT_TYPE_FP8_E4M3:
                 w = w.view(torch.uint8)
-            if direct and quant_type_id == QUANT_TYPE_UINT8B128:
+            elif quant_type_id == QUANT_TYPE_FP4_E2M1:
+                s = s.view(torch.uint8)
+            if use_gemv:
                 _gemv[lambda meta: (r, triton.cdiv(nk, meta["BN"]))](
                     a,
                     w,
@@ -770,10 +1292,10 @@ def _fused_marlin_moe_impl(
                     topk,
                     *w.stride(),
                     *s.stride(),
-                    kernel_q,
+                    router_input_flag,
+                    quant_type_id,
                     group_size,
                     first,
-                    apply_router_weight_on_input,
                 )
                 continue
             partial = (
@@ -785,14 +1307,44 @@ def _fused_marlin_moe_impl(
                 if split_k > 1
                 else c
             )
+            packed_k = (
+                4
+                if quant_type_id == QUANT_TYPE_FP8_E4M3
+                and hidden_states.dtype == torch.bfloat16
+                and not apply_router_weight_on_input
+                and e >= 128
+                and k >= 4096
+                and n == 256
+                and split_k == 1
+                and (bm >= 128 or (not first and bm >= 16 and r >= 512))
+                else 1
+            )
+            n_align = min(nk & -nk, 256)
+            k_align = min(kk & -kk, 2048)
+            wide_fp8_fold = max(nk, kk) >= 8192 and bm >= 32 and split_k == 1
+            can_fold_groups = (
+                triton.next_power_of_2(triton.cdiv(kk, 128))
+                if quant_type_id == QUANT_TYPE_FP8_E4M3
+                and hidden_states.dtype == torch.bfloat16
+                and group_size == 128
+                and kk % 128 == 0
+                and split_k == 1
+                and (r >= 256 or wide_fp8_fold)
+                else 0
+            )
+            use_fp8x4 = (
+                quant_type_id == QUANT_TYPE_FP8_E4M3
+                and hidden_states.dtype == torch.bfloat16
+                and not (e >= 128 and nk == 256 and first)
+            )
             _gemm[lambda meta: (triton.cdiv(nk, meta["BN"]), blocks, split_k)](
                 a,
                 w,
                 s,
                 topk_weights,
-                topk_ids,
+                expert_ids,
                 routes,
-                starts,
+                route_metadata,
                 partial,
                 nk,
                 kk,
@@ -802,13 +1354,20 @@ def _fused_marlin_moe_impl(
                 cap,
                 *w.stride(),
                 *s.stride(),
-                kernel_q,
+                router_input_flag,
+                n_align,
+                k_align,
+                can_fold_groups,
+                use_fp8x4,
+                quant_type_id,
                 group_size,
                 first,
-                apply_router_weight_on_input,
                 direct,
+                shared_routing,
                 split_k,
                 bm,
+                KPACK=packed_k,
+                kpack=packed_k,
             )
             if split_k > 1:
                 _finish_split[(r, triton.cdiv(nk, 256))](
@@ -817,139 +1376,17 @@ def _fused_marlin_moe_impl(
                     topk_weights,
                     nk,
                     r,
+                    router_input_flag,
                     split_k,
                     first,
-                    apply_router_weight_on_input,
                     256,
                     num_warps=4,
                 )
-        _sum[(m, triton.cdiv(k, 256))](result, out, k, topk, 256, num_warps=4)
-    return out
-
-
-def _validate_inputs(
-    a,
-    w1,
-    w2,
-    s1,
-    s2,
-    tw,
-    ids,
-    output,
-    inplace,
-    group_size,
-    quant_type_id,
-):
-    if a.ndim != 2 or w1.ndim != 3 or w2.ndim != 3 or ids.ndim != 2:
-        raise ValueError("Expected activations/routing rank 2 and weights rank 3")
-    m, k = a.shape
-    e, n2, _ = w1.shape
-    n = n2 // 2
-    if e <= 0 or n2 % 2 or min(k, n) <= 0 or k % 32 or n % 32:
-        raise ValueError(
-            "Positive K/N multiples of 32 and paired gate/up weights required"
+                del partial
+        sum_block, sum_warps = (1024, 8) if m >= 2048 and k >= 1024 else (256, 4)
+        _sum[(m, triton.cdiv(k, sum_block))](
+            result, out, k, topk, sum_block, num_warps=sum_warps
         )
-    if quant_type_id in (QUANT_TYPE_UINT8B128, QUANT_TYPE_FP8_E4M3):
-        if w1.shape != (e, 2 * n, k) or w2.shape != (e, k, n):
-            raise ValueError("8-bit weight shapes do not match activations")
-        allowed_group_sizes = (
-            (-1, 32, 64, 128) if quant_type_id == QUANT_TYPE_FP8_E4M3 else (128,)
-        )
-        if group_size not in allowed_group_sizes:
-            raise NotImplementedError(
-                f"quant_type_id={quant_type_id} does not support group_size="
-                f"{group_size}"
-            )
-        if group_size != -1 and (k % group_size or n % group_size):
-            raise ValueError("Input dimensions must be divisible by group_size")
-        g1 = 1 if group_size == -1 else k // group_size
-        g2 = 1 if group_size == -1 else n // group_size
-        if s1.shape != (e, 2 * n, g1) or s2.shape != (e, k, g2):
-            raise ValueError("8-bit scale shapes must match the selected group size")
-        if quant_type_id == QUANT_TYPE_FP8_E4M3:
-            fp8_dtype = getattr(torch, "float8_e4m3fn", torch.uint8)
-            if w1.dtype not in (torch.uint8, fp8_dtype) or w2.dtype not in (
-                torch.uint8,
-                fp8_dtype,
-            ):
-                raise NotImplementedError("Expected output-major E4M3FN weights")
-            if s1.dtype not in (torch.float16, torch.bfloat16, torch.float32) or (
-                s2.dtype not in (torch.float16, torch.bfloat16, torch.float32)
-            ):
-                raise NotImplementedError("FP8 scales must be FP16, BF16 or FP32")
-        elif w1.dtype != torch.uint8 or w2.dtype != torch.uint8:
-            raise NotImplementedError("INT8 weights must use output-major uint8")
-        elif s1.dtype != a.dtype or s2.dtype != a.dtype:
-            raise NotImplementedError("INT8 scales must match activation dtype")
-    else:
-        if w1.shape != (e, 2 * n, k // 2) or w2.shape != (e, k, n // 2):
-            raise ValueError("4-bit weight shapes do not match activations")
-        if w1.dtype != torch.uint8 or w2.dtype != torch.uint8:
-            raise NotImplementedError("Expected output-major packed uint8 weights")
-        expected_group_size = 128 if quant_type_id == QUANT_TYPE_UINT4B8 else 32
-        if group_size != expected_group_size:
-            raise NotImplementedError(
-                f"quant_type_id={quant_type_id} requires group_size="
-                f"{expected_group_size}"
-            )
-        if k % group_size or n % group_size:
-            raise ValueError("Input dimensions must be divisible by group_size")
-        if s1.shape != (e, 2 * n, k // group_size) or s2.shape != (
-            e,
-            k,
-            n // group_size,
-        ):
-            raise ValueError("4-bit scale shapes do not match the selected group size")
-        if quant_type_id == QUANT_TYPE_UINT4B8:
-            if s1.dtype != a.dtype or s2.dtype != a.dtype:
-                raise NotImplementedError("INT4 scales must match activation dtype")
-        else:
-            e8m0_dtype = getattr(torch, "float8_e8m0fnu", torch.uint8)
-            if s1.dtype not in (torch.uint8, e8m0_dtype) or s2.dtype not in (
-                torch.uint8,
-                e8m0_dtype,
-            ):
-                raise NotImplementedError("MXFP4 scales must use E8M0 bytes")
-    if tw.shape != ids.shape or ids.shape[0] != m or not 1 <= ids.shape[1] <= e:
-        raise ValueError("Routing must have shape [M, topk], 1 <= topk <= E")
-    if a.dtype not in (torch.float16, torch.bfloat16):
-        raise NotImplementedError("Hygon fused Marlin MoE requires FP16 or BF16")
-    if ids.dtype not in (torch.int32, torch.int64) or tw.dtype not in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
-    ):
-        raise NotImplementedError("Unsupported routing dtype")
-    tensors = (a, w1, w2, s1, s2, tw, ids)
-    if a.device.type != "cuda" or any(t.device != a.device for t in tensors):
-        raise ValueError("All tensors must reside on the same Hygon device")
-    if any(t.requires_grad for t in tensors):
-        raise NotImplementedError("Hygon fused Marlin MoE is inference-only")
-    if any(not t.is_contiguous() for t in (a, tw, ids)):
-        raise NotImplementedError("Activations and routing must be contiguous")
-    if inplace and output is not None:
-        raise ValueError("Cannot pass both inplace=True and output")
-    if output is not None:
-        if (
-            output.shape != a.shape
-            or output.dtype != a.dtype
-            or output.device != a.device
-        ):
-            raise ValueError("Output shape/dtype/device must match hidden_states")
-        if not output.is_contiguous() or output.requires_grad:
-            raise ValueError("Output must be contiguous and inference-only")
-    # All GEMM1 reads finish before writing the output. Aliasing activations
-    # is safe, but weights/scales/routing remain live during GEMM2.
-    target = a if inplace else output
-    if target is not None and target.numel():
-        for tensor in (w1, w2, s1, s2, tw, ids):
-            if (
-                tensor.numel()
-                and target.untyped_storage().data_ptr()
-                == tensor.untyped_storage().data_ptr()
-            ):
-                raise ValueError("Output must not alias weights, scales or routing")
-    return m, k, n, e, ids.shape[1]
 
 
 def fused_marlin_moe(
@@ -965,7 +1402,7 @@ def fused_marlin_moe(
     quant_type_id: int,
     apply_router_weight_on_input: bool = False,
     global_num_experts: int = -1,
-    activation: Any = None,
+    activation: Optional[Union[str, Enum]] = None,
     activation_func: Optional[Callable] = None,
     moe_sum: Optional[Callable] = None,
     expert_map: Optional[torch.Tensor] = None,
@@ -992,41 +1429,34 @@ def fused_marlin_moe(
     """Hygon override for INT4, MXFP4, INT8 and FP8 fused Marlin MoE."""
     if quant_type_id not in _SUPPORTED_QUANT_TYPES:
         raise NotImplementedError("Unsupported quant_type_id")
-    activation_str = getattr(
-        activation, "value", getattr(activation, "name", activation)
+    validate_plain_marlin_moe_options(
+        "Hygon",
+        w1,
+        global_num_experts=global_num_experts,
+        activation=activation,
+        input_dtype=input_dtype,
+        is_k_full=is_k_full,
+        inplace=inplace,
+        output=output,
+        act_order_tensors=(g_idx1, g_idx2, sort_indices1, sort_indices2),
+        unsupported_options=(
+            bias1,
+            bias2,
+            activation_func,
+            moe_sum,
+            expert_map,
+            input_global_scale1,
+            input_global_scale2,
+            global_scale1,
+            global_scale2,
+            w1_zeros,
+            w2_zeros,
+            workspace,
+            intermediate_cache13,
+            intermediate_cache2,
+            clamp_limit,
+        ),
     )
-    if activation_str is not None and str(activation_str).lower() != "silu":
-        raise NotImplementedError("Hygon fused Marlin MoE supports only SiLU")
-    if any(
-        value is not None for value in (g_idx1, g_idx2, sort_indices1, sort_indices2)
-    ):
-        raise NotImplementedError("Hygon fused Marlin MoE does not support act_order")
-    if input_dtype is not None:
-        raise NotImplementedError("Hygon fused Marlin MoE does not support FP8 input")
-    unsupported = (
-        bias1,
-        bias2,
-        activation_func,
-        moe_sum,
-        expert_map,
-        input_global_scale1,
-        input_global_scale2,
-        global_scale1,
-        global_scale2,
-        w1_zeros,
-        w2_zeros,
-        workspace,
-        intermediate_cache13,
-        intermediate_cache2,
-        clamp_limit,
-    )
-    if any(value is not None for value in unsupported) or not is_k_full:
-        raise NotImplementedError(
-            "Unsupported Hygon fused Marlin MoE option "
-            "(bias/map/scaling/workspace/activation)"
-        )
-    if w1.ndim != 3 or global_num_experts not in (-1, w1.shape[0]):
-        raise NotImplementedError("Hygon fused Marlin MoE requires local weights")
     return _fused_marlin_moe_impl(
         hidden_states,
         w1,

@@ -38,7 +38,7 @@ fused_experts_impl = flaggems_vllm.ops_experts_impl
 device = flaggems_vllm.device
 vendor_name = flaggems_vllm.vendor_name
 
-if vendor_name in ("thead", "metax", "mthreads", "hygon", "nvidia"):
+if vendor_name in ("thead", "metax", "mthreads", "hygon", "nvidia", "ascend"):
     # These vendors use the production FusedMoE path, not the stock function.
     from benchmark.test_fused_moe import production_moe_op
 

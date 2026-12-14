@@ -84,6 +84,34 @@ _MUSA_CUMULATIVE_G = "mthreads" in getattr(
 )
 
 
+# Every entry in this file is also a perf entry of the six-platform matrix
+# (NVIDIA, Ascend, Hygon, MetaX, MThreads, T-Head).  A backend with no tuned KDA
+# implementation runs the generic Triton fallback from ``flaggems_vllm.ops.FLA``;
+# that path still has to be correct (tests/test_FLA/test_chunk_kda.py covers
+# it), but timing the fallback against a vendor kernel or an H100 baseline
+# measures the fallback, not the platform, so the performance table is skipped
+# there instead of being scored.
+_PERF_TRACKED_VENDORS = frozenset(
+    {"nvidia", "ascend", "hygon", "metax", "mthreads", "thead"}
+)
+
+# Ascend pays a cold Triton/``bishengir`` compile per (shape, dtype) pair
+# (~100 s), and the full matrix is 7 shapes x 2 dtypes per entry -- far past the
+# CI step budget.  The CI default keeps a representative prefill tile;
+# FG_KDA_ASCEND_BENCH_FULL=1 restores the full sweep for local investigations.
+# Correctness still covers every row in tests/test_FLA/test_chunk_kda.py.
+_ASCEND_CORE_SHAPES = ((1, 8192, 8, 64, 64),)
+_ASCEND_GATE_SHAPES = ((1, 8192, 8, 64, 64),)
+
+
+def _ascend_full_bench():
+    return os.environ.get("FG_KDA_ASCEND_BENCH_FULL", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 def _fg_chunk(t_len: int) -> int:
     """Chunk width the FlagGems cumulative-g entry expects for this device."""
     if _MUSA_CUMULATIVE_G:
@@ -254,6 +282,18 @@ _BASELINE_SHAPE_SUBSTITUTES = {
 class _KdaBenchmark(base.Benchmark):
     """Rows come from the ``chunk_kda`` block of ``benchmark/core_shapes.yaml``."""
 
+    def run(self):
+        self._prepare_row_source()
+        return super().run()
+
+    def _prepare_row_source(self):
+        """Pick the reference row for this backend before any timing happens."""
+        if base.vendor_name not in _PERF_TRACKED_VENDORS:
+            pytest.skip(
+                f"{base.vendor_name} runs the generic Triton KDA implementation;"
+                " its performance is not tracked"
+            )
+
     def set_shapes(self, shape_file_path=None):
         super().set_shapes(shape_file_path)
         # A --shape_file without a ``chunk_kda`` block loads the generic default
@@ -274,6 +314,16 @@ class _KdaBenchmark(base.Benchmark):
         drops rows outright for a one-off rerun.
         """
         substitutes = _BASELINE_SHAPE_SUBSTITUTES.get(base.vendor_name, {})
+        if os.environ.get("FGV_BASELINE_SOURCE", "").strip().lower() in (
+            "nvidia",
+            "nv",
+            "h100",
+        ):
+            # The substitutions exist because the *vendor* baseline cannot run
+            # those rows (shared-memory limit, non-finite values); the H100 ruler
+            # has no such limitation, and the H100 baseline table carries no
+            # entries for the substituted tiles.  Keep the production tiles.
+            substitutes = {}
         resolved = []
         swapped = []
         for shape in shapes:
@@ -298,6 +348,14 @@ class _KdaBenchmark(base.Benchmark):
             )
         if dropped:
             print(f"chunk_kda benchmark: skipping {dropped} (FG_KDA_BENCH_SKIP_SHAPES)")
+        if base.vendor_name == "ascend" and not _ascend_full_bench():
+            reduced = [shape for shape in resolved if shape in _ASCEND_CORE_SHAPES]
+            if reduced and reduced != resolved:
+                print(
+                    "chunk_kda benchmark: Ascend CI keeps "
+                    f"{reduced} (FG_KDA_ASCEND_BENCH_FULL=1 for the full sweep)"
+                )
+                resolved = reduced
         if not resolved:
             pytest.skip("no KDA row has a runnable vLLM baseline on this device")
         return resolved
@@ -346,8 +404,12 @@ class _FusedGateBenchmark(_KdaBenchmark):
 class _GateBenchmark(_KdaBenchmark):
     def set_shapes(self, shape_file_path=None):
         # The gate kernel is elementwise over B*T*H*K; use the token count that
-        # makes the launch overhead negligible.
-        self.shapes = [(1, 32768, 8, 64, 64), (1, 8192, 8, 64, 64)]
+        # makes the launch overhead negligible.  Ascend pays a fresh compile per
+        # (shape, dtype) pair, so CI keeps the single long row.
+        if base.vendor_name == "ascend" and not _ascend_full_bench():
+            self.shapes = list(_ASCEND_GATE_SHAPES)
+        else:
+            self.shapes = [(1, 32768, 8, 64, 64), (1, 8192, 8, 64, 64)]
         self.shape_desc = "B,T,H,K,V"
 
     def get_input_iter(self, dtype):
@@ -455,13 +517,29 @@ def test_chunk_kda_with_fused_gate_fwd():
 @pytest.mark.fused_kda_gate_beta
 def test_fused_kda_gate_beta():
     kda = _vllm_kda()
-    beta_fn = getattr(kda, "_fused_kda_gate_beta", None)
-    if beta_fn is None:
-        pytest.skip("installed vLLM has no fused gate+beta kernel")
+    # ``getattr`` would trigger the namespace skip hook, which is exactly the
+    # "no data" behaviour this case is meant to avoid; ask the namespace for
+    # a plain lookup instead.
+    beta_fn = kda.get("_fused_kda_gate_beta")
+    torch_op = (
+        (lambda g4, raw_beta, a_log: beta_fn(g4, raw_beta, a_log, None, -5.0))
+        if beta_fn is not None
+        else None
+    )
+    if torch_op is None:
+        # The CI image ships vLLM 0.32, which has the fused gate+beta kernel;
+        # older images (0.24) do not.  Time and record the FlagGems row there
+        # anyway (no skip): without a vendor baseline the table reports the
+        # latency only, so drop the inherited base file for this benchmark.
+        print(
+            "chunk_kda benchmark: installed vLLM has no fused gate+beta"
+            " kernel; recording the FlagGems latency without a baseline"
+        )
+        base.Config.base_data = None
 
     bench = _GateBenchmark(
         op_name="fused_kda_gate_beta",
-        torch_op=lambda g4, raw_beta, a_log: beta_fn(g4, raw_beta, a_log, None, -5.0),
+        torch_op=torch_op,
         gems_op=lambda g4, raw_beta, a_log: gems.fused_kda_gate_beta(
             g4, raw_beta, a_log, None, -5.0
         ),
