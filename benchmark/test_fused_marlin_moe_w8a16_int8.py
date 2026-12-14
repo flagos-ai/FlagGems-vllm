@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+
 import pytest
 import torch
 
@@ -58,6 +60,15 @@ from .marlin_moe import (
     relative_errors,
     supports_marlin,
 )
+
+_VLLM_INT8_W8A16_QUANT_CONFIG = None
+if (
+    HAS_VLLM_FUSED_EXPERTS
+    and "quant_config" in inspect.signature(vllm_fused_experts).parameters
+):
+    from vllm.model_executor.layers.fused_moe.config import (
+        int8_w8a16_moe_quant_config as _VLLM_INT8_W8A16_QUANT_CONFIG,
+    )
 
 SUPPORTED_DEVICE = supports_marlin("hygon")
 if flaggems_vllm.vendor_name == "hygon":
@@ -191,6 +202,8 @@ class FusedMarlinMoEW8A16INT8Benchmark(MarlinBenchmark):
     Sister of FusedMarlinMoEW4A16INT4Benchmark (W4A16 INT4).
     """
 
+    DEFAULT_SHAPE_DESC = "M, E, K, N, topk"
+
     def __init__(self, op_name, torch_op, dtypes):
         super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
 
@@ -217,13 +230,6 @@ class FusedMarlinMoEW8A16INT8Benchmark(MarlinBenchmark):
         weights = None
         for config in self.shapes:
             num_tokens, num_experts, hidden_size, intermediate_size, top_k = config
-            if num_tokens * top_k > 16384:
-                # The Hygon kernel allocates route workspaces of O(E * routes).
-                print(
-                    f"Skipping {config}: Hygon fused Marlin MoE supports at "
-                    "most 16384 routes"
-                )
-                continue
             next_geometry = (num_experts, hidden_size, intermediate_size)
             if geometry != next_geometry:
                 # Drop the previous geometry's tensors before allocating the new
@@ -368,6 +374,18 @@ def _vllm_baseline_int8(
 ):
     """Use native INT8 MoE on NVIDIA and Hygon."""
     if flaggems_vllm.vendor_name == "hygon":
+        if _VLLM_INT8_W8A16_QUANT_CONFIG is not None:
+            return vllm_fused_experts(
+                hidden_states,
+                w1_q_marlin,
+                w2_q_marlin,
+                topk_weights,
+                topk_ids,
+                quant_config=_VLLM_INT8_W8A16_QUANT_CONFIG(
+                    w1_scale=w1_scale_marlin,
+                    w2_scale=w2_scale_marlin,
+                ),
+            )
         return vllm_fused_experts(
             hidden_states,
             w1_q_marlin,

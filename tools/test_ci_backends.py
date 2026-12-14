@@ -411,11 +411,13 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
         nvidia = by_platform["nvidia"]
         self.assertEqual(nvidia["runner_labels"], "nvidia-a100-1")
         self.assertEqual(nvidia["container_image"], "nvcr.io/nvidia/vllm:26.10-py3")
-        self.assertTrue(nvidia["install_with_setup_sh"])
-        # Vendor images already ship flag-gems; only the NGC image needs setup.sh.
+        # Base vendor images without preinstalled flag-gems use setup.sh --no-venv.
+        expected_setup_sh = {"nvidia", "hygon"}
         for name, entry in by_platform.items():
-            if name != "nvidia":
-                with self.subTest(platform=name):
+            with self.subTest(platform=name):
+                if name in expected_setup_sh:
+                    self.assertTrue(entry["install_with_setup_sh"])
+                else:
                     self.assertFalse(entry["install_with_setup_sh"])
 
 
