@@ -886,12 +886,12 @@ def _maybe_dequant(tile):
             asm="""
             {
             .reg .b32 rot, high;
-            shf.r.wrap.b32 rot, $2, $2, 1;
-            lop3.b32 high, $2, rot, 0x80808080, 0xE4;
-            prmt.b32 $0, rot, high, 0x5043;
-            prmt.b32 $1, rot, high, 0x7261;
-            and.b32 $0, $0, 0xBF80BF80;
-            and.b32 $1, $1, 0xBF80BF80;
+            ppu.shf.r.wrap.b32 rot, $2, $2, 1;
+            ppu.lop3.b32 high, $2, rot, 0x80808080, 0xE4;
+            ppu.prmt.b32 $0, rot, high, 0x5043;
+            ppu.prmt.b32 $1, rot, high, 0x7261;
+            ppu.and.b32 $0, $0, 0xBF80BF80;
+            ppu.and.b32 $1, $1, 0xBF80BF80;
             }
             """,
             constraints="=r,=r,r",

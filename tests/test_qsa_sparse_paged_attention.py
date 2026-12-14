@@ -21,6 +21,8 @@ Inputs use synthetic token indices directly, without indexer or block expansion.
 The baseline already applies the output gate.
 """
 
+from importlib import import_module
+
 import pytest
 import torch
 
@@ -166,6 +168,62 @@ def test_qsa_vendor_entry(rows, prefill, fp8):
         result = qsa_sparse_paged_attention(*args, out=backend_out, **kwargs)
         assert result is backend_out
         torch.testing.assert_close(backend_out, out, atol=0, rtol=0)
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(VENDOR != "mthreads", reason="Requires the MThreads backend")
+@torch.inference_mode()
+def test_qsa_mthreads_prefill_chunks(monkeypatch):
+    op = flaggems_vllm.qsa_sparse_paged_attention
+    args, kwargs = build_inputs(
+        (33, 8, 3, 0), torch.bfloat16, flaggems_vllm.device, prefill=True
+    )
+    q, _, _, indices, _, _ = args
+    indices[1::3, -1] = 11
+    indices[2::3, -1] = 0
+    kwargs["output_gate"] = kwargs["output_gate"].view(-1)
+    expected = op(*args, **kwargs)
+    bytes_per_row = q.shape[1] * (indices.shape[1] - 1) * 6
+    monkeypatch.setattr(
+        import_module(op.__module__), "_PREFILL_WORKSPACE_BYTES", 7 * bytes_per_row
+    )
+    out = q.new_empty((*q.shape[:2], q.shape[2] + 8))[..., : q.shape[2]]
+    assert op(*args, out=out, **kwargs) is out
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.qsa_sparse_paged_attention
+@pytest.mark.skipif(VENDOR != "thead", reason="Requires the T-Head backend")
+@torch.inference_mode()
+def test_qsa_thead_fp8_byte_decode():
+    device = flaggems_vllm.device
+    codes = torch.arange(256, dtype=torch.int16).to(torch.uint8)
+    cache = codes.to(device).view(1, 1, 1, 256).expand(1, 784, 1, 256).contiguous()
+    q = torch.zeros((1, 6, 256), device=device, dtype=torch.bfloat16)
+    indices = torch.full((1, 2052), -1, device=device, dtype=torch.int32)
+    indices[0, 0] = 0
+    indices[0, -1] = 1
+    table = torch.zeros((1, 88), device=device, dtype=torch.int32)
+    mapping = torch.zeros((1,), device=device, dtype=torch.int32)
+    actual = flaggems_vllm.qsa_sparse_paged_attention(
+        q,
+        cache,
+        cache,
+        indices,
+        table,
+        mapping,
+        False,
+        k_scale=1.0,
+        v_scale=1.0,
+        output_gate=None,
+    )
+    expected = codes.view(torch.float8_e4m3fn).float()
+    # These are the finite values used by the vLLM uint8 fallback.
+    expected[0x7F] = 480.0
+    expected[0xFF] = -480.0
+    torch.testing.assert_close(
+        actual.cpu(), expected.to(q.dtype).expand_as(q.cpu()), atol=0, rtol=0
+    )
 
 
 def _vendor_qsa_reference(args, kwargs, byte_fp8=False):
