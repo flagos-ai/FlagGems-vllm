@@ -54,7 +54,9 @@ def _observe_epoch(address, epoch):
     # A compare-and-swap with identical expected and desired values is a
     # coherent read on the peer mapping. A plain load can be cached or hoisted.
     seen = tl.atomic_cas(address, epoch, epoch, sem="relaxed", scope="sys")
-    while seen < epoch:
+    # The entry handshake keeps peers within one launch of each other.
+    # Compare modulo 2**32 so crossing INT_MAX cannot expose stale data.
+    while (seen.to(tl.uint32) - epoch.to(tl.uint32)).to(tl.int32) < 0:
         seen = tl.atomic_cas(address, epoch, epoch, sem="relaxed", scope="sys")
 
 
@@ -74,7 +76,8 @@ def _enter_transport_epoch(signal_ptrs, rank, lane, epoch, threads, TP: tl.const
     local_signals = tl.load(signal_ptrs + rank).to(tl.pointer_type(tl.int32))
     _release_system(threads)
     tl.debug_barrier()
-    tl.atomic_cas(local_signals + lane, epoch - 1, epoch, sem="release", scope="sys")
+    previous = (epoch.to(tl.uint32) - 1).to(tl.int32)
+    tl.atomic_cas(local_signals + lane, previous, epoch, sem="release", scope="sys")
     for step in tl.static_range(1, TP):
         peer = (rank + step) % TP
         remote_signals = tl.load(signal_ptrs + peer).to(tl.pointer_type(tl.int32))
@@ -100,7 +103,8 @@ def _publish_chunk(
         peer = (rank + step) % TP
         remote_signals = tl.load(signal_ptrs + peer).to(tl.pointer_type(tl.int32))
         ready = remote_signals + COMM + rank * CHUNKS + chunk
-        tl.atomic_cas(ready, epoch - 1, epoch, sem="release", scope="sys")
+        previous = (epoch.to(tl.uint32) - 1).to(tl.int32)
+        tl.atomic_cas(ready, previous, epoch, sem="release", scope="sys")
 
 
 @triton.jit

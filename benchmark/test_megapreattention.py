@@ -240,12 +240,10 @@ def distribution(samples):
     }
 
 
-def measure_window(
-    calls, names, iterations, *, device_api=torch.cuda, record_host_timestamps=False
+def measure_device_window(
+    calls, names, iterations, device_api, *, record_host_timestamps=False
 ):
-    from torch._dynamo.utils import counters as dynamo_counters
-    from triton.runtime.jit import JITFunction
-
+    """Time one complete call per sample, rotating the order on each iteration."""
     samples = {name: {"wall": [], "device": []} for name in names}
     timestamp_fields = (
         "before_start_ns",
@@ -257,6 +255,39 @@ def measure_window(
     if record_host_timestamps:
         for values in samples.values():
             values.update({field: [] for field in timestamp_fields})
+    for repeat in range(iterations):
+        shift = repeat % len(names)
+        for name in names[shift:] + names[:shift]:
+            start, end = device_api.Event(enable_timing=True), device_api.Event(
+                enable_timing=True
+            )
+            dist.barrier()
+            device_api.synchronize()
+            begin = time.perf_counter_ns()
+            start.record()
+            if record_host_timestamps:
+                before_replay = time.perf_counter_ns()
+            calls[name]()
+            if record_host_timestamps:
+                after_replay = time.perf_counter_ns()
+            end.record()
+            if record_host_timestamps:
+                after_end = time.perf_counter_ns()
+            device_api.synchronize()
+            after_sync = time.perf_counter_ns()
+            samples[name]["wall"].append((after_sync - begin) / 1.0e6)
+            samples[name]["device"].append(start.elapsed_time(end))
+            if record_host_timestamps:
+                stamps = (begin, before_replay, after_replay, after_end, after_sync)
+                for field, stamp in zip(timestamp_fields, stamps):
+                    samples[name][field].append(stamp)
+    return samples
+
+
+def measure_window(calls, names, iterations):
+    from torch._dynamo.utils import counters as dynamo_counters
+    from triton.runtime.jit import JITFunction
+
     compilations = []
     original_compile = JITFunction._do_compile
 
@@ -267,32 +298,7 @@ def measure_window(
     before_dynamo = dict(dynamo_counters["stats"])
     JITFunction._do_compile = track_compile
     try:
-        for repeat in range(iterations):
-            shift = repeat % len(names)
-            for name in names[shift:] + names[:shift]:
-                start, end = device_api.Event(enable_timing=True), device_api.Event(
-                    enable_timing=True
-                )
-                dist.barrier()
-                device_api.synchronize()
-                begin = time.perf_counter_ns()
-                start.record()
-                if record_host_timestamps:
-                    before_replay = time.perf_counter_ns()
-                calls[name]()
-                if record_host_timestamps:
-                    after_replay = time.perf_counter_ns()
-                end.record()
-                if record_host_timestamps:
-                    after_end = time.perf_counter_ns()
-                device_api.synchronize()
-                after_sync = time.perf_counter_ns()
-                samples[name]["wall"].append((after_sync - begin) / 1.0e6)
-                samples[name]["device"].append(start.elapsed_time(end))
-                if record_host_timestamps:
-                    stamps = (begin, before_replay, after_replay, after_end, after_sync)
-                    for field, stamp in zip(timestamp_fields, stamps):
-                        samples[name][field].append(stamp)
+        samples = measure_device_window(calls, names, iterations, torch.cuda)
     finally:
         JITFunction._do_compile = original_compile
     assert not compilations, "measurement triggered TLE/Triton JIT"

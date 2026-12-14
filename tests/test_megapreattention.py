@@ -17,13 +17,11 @@
 import ctypes
 import hashlib
 import json
-import os
 import tempfile
 import time
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -1257,26 +1255,22 @@ def musa_capture_node_types(device):
     return types
 
 
-def capture_musa_candidate(inputs):
-    from flaggems_vllm.runtime.backend._mthreads.ops import _mp31_megapreattention
-
+def capture_musa_candidate(inputs, **kwargs):
     graph = torch.musa.MUSAGraph()
-    with patch.object(
-        _mp31_megapreattention,
-        "launch_native",
-        wraps=_mp31_megapreattention.launch_native,
-    ) as native_launch:
-        with torch.musa.graph(graph):
-            before = musa_capture_node_types(inputs.hidden.device)
-            output = run_candidate(inputs)
-            after = musa_capture_node_types(inputs.hidden.device)
-    native_launch.assert_called_once()
+    with torch.musa.graph(graph):
+        before = musa_capture_node_types(inputs.hidden.device)
+        output = run_candidate(inputs, **kwargs)
+        after = musa_capture_node_types(inputs.hidden.device)
     assert before == [] and after == [0], (before, after)  # musaGraphNodeTypeKernel
     return graph, output
 
 
-def _musa_graph_worker(rank, tp, tokens, model_dims, backend, edge, rendezvous):
+def _musa_graph_worker(rank, tp, rendezvous, tokens, model_dims, backend, edge):
     import torch_musa  # noqa: F401
+
+    from flaggems_vllm.runtime.backend._mthreads.ops.megapreattention import (
+        release_workspace,
+    )
 
     torch.musa.set_device(rank)
     dist.init_process_group(
@@ -1286,7 +1280,6 @@ def _musa_graph_worker(rank, tp, tokens, model_dims, backend, edge, rendezvous):
         world_size=tp,
         timeout=timedelta(seconds=120),
     )
-    graph = None
     try:
         inputs, rope = make_inputs(
             tokens,
@@ -1335,10 +1328,96 @@ def _musa_graph_worker(rank, tp, tokens, model_dims, backend, edge, rendezvous):
             graph.replay()
             torch.musa.synchronize()
             check_outputs(actual, expected, inputs.cache, reference_cache)
+        graph.reset()
+        release_workspace(inputs.group, inputs.hidden.device)
     finally:
-        if graph is not None:
-            graph.reset()
         dist.destroy_process_group()
+
+
+def _musa_workspace_worker(rank, tp, rendezvous):
+    import torch_musa  # noqa: F401
+
+    from flaggems_vllm.runtime.backend._mthreads.ops.megapreattention import (
+        MegaPreAttentionWorkspace,
+    )
+
+    torch.musa.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=tp,
+        timeout=timedelta(seconds=120),
+    )
+    group = dist.group.WORLD
+    try:
+        small, large, oversized = [
+            make_inputs(n, tp, rank, device=f"musa:{rank}")[0]
+            for n in (4096, 8192, 16384)
+        ]
+        lane = MegaPreAttentionWorkspace(group, "musa", max_bytes=33 << 20)
+        with pytest.raises(RuntimeError, match="capacity"):
+            run_candidate(oversized, workspace=lane)
+        for inputs in (small, large):
+            run_candidate(inputs, workspace=lane)
+        torch.musa.synchronize()
+        # Exercise the signed 32-bit boundary without billions of launches.
+        # TP2 has identical local and remote queue lengths.
+        dist.barrier()
+        epoch = (1 << 31) - 1
+        for (send, _, compute, work, _), counters in lane._counters.items():
+            counters.ticket.fill_((send + compute) * epoch)
+            counters.signals.fill_(epoch)
+            counters.compute_queues.fill_(work * epoch)
+        torch.musa.synchronize()
+        dist.barrier()
+        # Both shapes fit in a single 32 MiB inbox plus their counters.
+        assert 32 << 20 < lane.allocated_bytes <= 33 << 20
+        graphs = [capture_musa_candidate(x, workspace=lane) for x in (small, large)]
+        with pytest.raises(RuntimeError, match="largest shape"):
+            run_candidate(oversized, workspace=lane)
+        other = MegaPreAttentionWorkspace(group, "musa")
+        stream = torch.musa.Stream()
+        with torch.musa.stream(stream):
+            with pytest.raises(RuntimeError, match="each execution stream"):
+                run_candidate(small, workspace=lane)
+            run_candidate(small, workspace=other)
+        torch.musa.synchronize()
+        for index in (0, 1, 0, 1):
+            inputs = (small, large)[index]
+            inputs.hidden.mul_(-0.75)
+            reference_cache = torch.full_like(inputs.cache, 0.375)
+            expected = independent_reference(
+                replace(inputs, cache=reference_cache), None, reference_group=group
+            )
+            inputs.cache.fill_(0.375)
+            graph, actual = graphs[index]
+            graph.replay()
+            torch.musa.synchronize()
+            check_outputs(actual, expected, inputs.cache, reference_cache)
+        for graph, _ in graphs:
+            graph.reset()
+        for owner in (lane, other):
+            owner.close()
+            assert owner.allocated_bytes == 0
+            with pytest.raises(RuntimeError, match="closed"):
+                run_candidate(small, workspace=owner)
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_musa_worker(worker, tp, *args):
+    if flaggems_vllm.vendor_name != "mthreads":
+        pytest.skip("requires Moore Threads accelerators")
+    pytest.importorskip("torch_musa")
+    if torch.musa.device_count() < tp or any(
+        torch.musa.get_device_capability(rank) != (3, 1) for rank in range(tp)
+    ):
+        pytest.skip(f"requires {tp} MP31 devices")
+    from torch import multiprocessing as mp
+
+    with tempfile.TemporaryDirectory() as directory:
+        mp.spawn(worker, nprocs=tp, args=(tp, f"file://{directory}/store", *args))
 
 
 @pytest.mark.parametrize(
@@ -1351,22 +1430,8 @@ def _musa_graph_worker(rank, tp, tokens, model_dims, backend, edge, rendezvous):
     ],
 )
 def test_megapreattention_musa_single_kernel(tp, tokens, model_dims, backend, edge):
-    if flaggems_vllm.vendor_name != "mthreads":
-        pytest.skip("requires Moore Threads accelerators")
-    pytest.importorskip("torch_musa")
-    if not os.environ.get("FLAGGEMS_MUSA_MEGA_NATIVE_DIR"):
-        pytest.skip("FLAGGEMS_MUSA_MEGA_NATIVE_DIR must point to built MP31 libraries")
-    if torch.musa.device_count() < tp or any(
-        torch.musa.get_device_capability(rank) != (3, 1)
-        or torch.musa.get_device_properties(rank).multi_processor_count != 60
-        for rank in range(tp)
-    ):
-        pytest.skip(f"requires {tp} MP31 devices with 60 multiprocessors")
-    from torch import multiprocessing as mp
+    _run_musa_worker(_musa_graph_worker, tp, tokens, model_dims, backend, edge)
 
-    with tempfile.TemporaryDirectory() as directory:
-        mp.spawn(
-            _musa_graph_worker,
-            nprocs=tp,
-            args=(tp, tokens, model_dims, backend, edge, f"file://{directory}/store"),
-        )
+
+def test_megapreattention_musa_workspace():
+    _run_musa_worker(_musa_workspace_worker, 2)
