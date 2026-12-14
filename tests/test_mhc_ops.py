@@ -23,6 +23,7 @@ from itertools import product
 
 import pytest
 import torch
+import triton
 
 import flaggems_vllm
 
@@ -465,14 +466,6 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 
 @pytest.mark.hc_split_sinkhorn
 @pytest.mark.hc_split_sinkhorn_forward
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "ascend",
-    reason=(
-        "hc_split_sinkhorn is not validated on Ascend: the hc_mult=4 kernel "
-        "with num_tokens > 16384 (BLOCK_N=256, num_warps=8) fails to compile "
-        "in BiShengIR (UB overflow), so the large-shape case cannot run there"
-    ),
-)
 @pytest.mark.parametrize(
     "batch, seqlen, hc_mult",
     MHC_SPLIT_SINKHORN_CONFIGS,
@@ -480,6 +473,11 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 )
 def test_mhc_split_sinkhorn(batch, seqlen, hc_mult):
     """Test FlagGems split+sinkhorn implementation against DV."""
+    if flaggems_vllm.vendor_name == "ascend" and hc_mult != 4:
+        # The _ascend override implements only hc_mult == 4 (the generic
+        # kernel's same-address comb store->load round-trip corrupts a few
+        # tokens on Ascend).
+        pytest.skip("hc_mult != 4 is unsupported on Ascend")
     data = generate_mhc_split_sinkhorn_data(batch, seqlen, hc_mult)
     pre_triton, post_triton, comb_triton = hc_split_sinkhorn(**data)
     pre_dv, post_dv, comb_dv = mhc_split_sinkhorn_torch_ref(**data)
@@ -666,6 +664,89 @@ def test_hc_head_fused_kernel_vs_ref(n, hidden_size, hc_mult):
     out_triton = hc_head_fused_kernel(**data)
     out_ref = hc_head_fused_kernel_ref(**data_ref)
     torch.testing.assert_close(out_triton, out_ref, rtol=2e-2, atol=2e-2)
+
+
+# The autotuner runs one candidate per (T bucket, H, HC), so the other candidates
+# are never checked by the tests above. A candidate that is wrong would only show
+# once a shape lands on it. Each one is launched here by name, bypassing the tuner,
+# and compared with the reference.
+def _hc_head_fused_module():
+    import importlib
+    import sys
+
+    importlib.import_module("flaggems_vllm.ops.mhc.hc_head_fused_kernel")
+    return sys.modules["flaggems_vllm.ops.mhc.hc_head_fused_kernel"]
+
+
+def _hc_head_fused_tuner(module):
+    tuner = module._hc_head_fused_kernel
+    while not hasattr(tuner, "configs"):
+        tuner = tuner.fn
+    return tuner
+
+
+def _hc_head_fused_jit(tuner):
+    jit_fn = tuner
+    while not isinstance(jit_fn, triton.runtime.JITFunction):
+        jit_fn = jit_fn.fn
+    return jit_fn
+
+
+def _hc_config_id(config):
+    kw = config.kwargs
+    return (
+        f"bh{kw['BLOCK_H']}_w{config.num_warps}_s{config.num_stages}"
+        f"_u{kw['LOOP_UNROLL']}{'r' if kw['REORDER'] else ''}"
+    )
+
+
+# The candidates belong to the generic Triton kernel. Other vendors dispatch to
+# their own kernel, so launching this one by path would not test what they run.
+_HC_CANDIDATES = (
+    _hc_head_fused_tuner(_hc_head_fused_module()).configs
+    if flaggems_vllm.vendor_name == "nvidia"
+    else []
+)
+
+
+@pytest.mark.hc_head_fused_kernel
+@pytest.mark.parametrize(
+    "config", _HC_CANDIDATES, ids=_hc_config_id if _HC_CANDIDATES else None
+)
+@pytest.mark.parametrize(
+    "n, hidden_size, hc_mult",
+    # Several blocks, a ragged last block, and fewer elements than one block, for both HC.
+    [(3, 1280, 4), (5, 2560, 2), (2, 3584, 4), (1, 640, 4), (7, 6144 + 200, 2)],
+    ids=lambda v: str(v),
+)
+def test_hc_head_fused_every_autotune_candidate(config, n, hidden_size, hc_mult):
+    jit_fn = _hc_head_fused_jit(_hc_head_fused_tuner(_hc_head_fused_module()))
+    data = generate_hc_head_fused_data(n, hidden_size, hc_mult, dtype=torch.bfloat16)
+    data_ref = generate_hc_head_fused_data(
+        n, hidden_size, hc_mult, dtype=torch.bfloat16
+    )
+    hs, fn, out = data["hs_flat"], data["fn"], data["out"]
+    # torch.empty may hand back the previous case's correct result (same seed, same
+    # size), which would hide a launch that writes nothing.
+    out.fill_(float("nan"))
+    jit_fn[(n,)](
+        hs,
+        fn,
+        data["hc_scale"],
+        data["hc_base"],
+        out,
+        n,
+        hidden_size,
+        data["rms_eps"],
+        data["hc_eps"],
+        hs.stride(0),
+        fn.stride(0),
+        out.stride(0),
+        HC=hc_mult,
+        **config.all_kwargs(),
+    )
+    ref = hc_head_fused_kernel_ref(**data_ref)
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
 def _hc_head_fused_kernel_ref(
