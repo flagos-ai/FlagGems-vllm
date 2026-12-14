@@ -3,6 +3,7 @@
 """Native-compatible paged KV writes, including software E4M3 storage."""
 
 import logging
+from threading import Lock
 
 import torch
 import triton
@@ -201,6 +202,19 @@ def _cache_flash(
         tl.store(VC + vi, vval, mask)
 
 
+# These Triton 3.6 backends pass constexprs to the compiled launcher.
+# Preserve autotune / pre-hook handling on paths that install launch hooks.
+_REUSE_LAUNCH = (
+    runtime.device.vendor_name in ("thead", "hygon", "nvidia")
+    and triton.__version__.split(".")[:2] == ["3", "6"]
+    and not _cache_flash._has_flagtune_tuner
+    and not getattr(_cache_flash.fn, "shared_config_pre_hook", None)
+    and all(config.pre_hook is None for config in _cache_flash.fn.configs)
+)
+_launches = {}
+_launch_lock = Lock()
+
+
 def triton_reshape_and_cache_flash(
     key,
     value,
@@ -228,6 +242,32 @@ def triton_reshape_and_cache_flash(
         raise TypeError("all tensor arguments, including scales, must be tensors")
     if key.device.type == "cpu" or any(t.device != key.device for t in tensors):
         raise ValueError("all tensors must be on the same accelerator device")
+    launch_key = None
+    if (
+        _REUSE_LAUNCH
+        and key.device.type == runtime.device.name
+        and type(kv_cache_dtype) is str
+        and (
+            runtime.device.vendor_name != "nvidia"
+            or torch_device_fn.get_device_capability(key.device)[0] == 9
+        )
+    ):
+        # Include both the API metadata and LibEntry's pointer specialization
+        # (alignment, plus the Hygon buffer range). Never retain caller tensors.
+        launch_key = (
+            key.device,
+            kv_cache_dtype,
+            tuple((t.shape, t.stride()) for t in tensors),
+            _cache_flash.key(tensors, (), []),
+        )
+        launch = _launches.get(launch_key)
+        if launch is not None:
+            run, spec, tile = launch
+            # The binary already has the pointer element types from the first
+            # launch. An FP8 tensor and its uint8 view have the same data_ptr.
+            with torch_device_fn.device(key.device):
+                run(*tensors, spec, 0, tile)
+            return None
     if key.ndim != 3 or value.shape != key.shape:
         raise ValueError("key/value must have equal [T,H,D] shapes")
     tokens, heads, dim = key.shape
@@ -330,6 +370,27 @@ def triton_reshape_and_cache_flash(
         else (1 if target == torch.float8_e4m3fn else 0)
     )
     k_bytes, v_bytes = key.dtype in _FP8, value.dtype in _FP8
+    spec = (
+        0 if _IS_ASCEND else slot_mapping.numel(),
+        heads,
+        dim,
+        block_size,
+        0 if _IS_ASCEND else blocks,
+        x,
+        head_major,
+        fmt,
+        quantize,
+        k_bytes,
+        v_bytes,
+        key.stride(0),
+        value.stride(0),
+        kb,
+        page_stride,
+        head_stride,
+        dim_k,
+        dim_v,
+        runtime.device.vendor_name == "mthreads",
+    )
     # CUDA-compatible index guards avoid repeated device-object normalization while
     # retaining correct launches when the caller's current device differs.
     guard = (
@@ -338,7 +399,7 @@ def triton_reshape_and_cache_flash(
         else torch_device_fn.device(key.device)
     )
     with guard:
-        _cache_flash[
+        result = _cache_flash[
             lambda meta: (slot_mapping.numel(), triton.cdiv(heads * dim, meta["TILE"]))
         ](
             key.view(torch.uint8) if k_bytes else key,
@@ -348,27 +409,15 @@ def triton_reshape_and_cache_flash(
             slot_mapping,
             k_scale,
             v_scale,
-            (
-                0 if _IS_ASCEND else slot_mapping.numel(),
-                heads,
-                dim,
-                block_size,
-                0 if _IS_ASCEND else blocks,
-                x,
-                head_major,
-                fmt,
-                quantize,
-                k_bytes,
-                v_bytes,
-                key.stride(0),
-                value.stride(0),
-                kb,
-                page_stride,
-                head_stride,
-                dim_k,
-                dim_v,
-                runtime.device.vendor_name == "mthreads",
-            ),
+            spec,
             blocks if _IS_ASCEND else 0,
         )
+        if launch_key is not None and result[0] is not None:
+            compiled, meta = result
+            tile = meta["TILE"]
+            grid = (slot_mapping.numel(), triton.cdiv(heads * dim, tile), 1)
+            with _launch_lock:
+                if len(_launches) >= 256:
+                    _launches.pop(next(iter(_launches)))
+                _launches[launch_key] = (compiled[grid], spec, tile)
     return None

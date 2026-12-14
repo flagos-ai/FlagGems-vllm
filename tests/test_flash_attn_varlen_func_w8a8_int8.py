@@ -133,14 +133,19 @@ def _run_case(
     metax_kwargs=None,
     page_size=16,
     return_lse=True,
+    v_scale_factor=1.7,
 ):
     q, qs, qr, cuq = _inputs(qlens, heads, dim, broadcast_scales, max_query_bound)
     k, ks, kr, cuk = _inputs(klens, kvheads, dim, broadcast_scales)
     v, vs, vr, _ = _inputs(klens, kvheads, dim, broadcast_scales)
     # Use different V data/scales to detect accidentally reusing K or its scale.
     v = -v
-    vs = (vs[:, :, :1] * 1.7).expand_as(vs) if broadcast_scales else vs * 1.7
-    vr = -vr * 1.7
+    vs = (
+        (vs[:, :, :1] * v_scale_factor).expand_as(vs)
+        if broadcast_scales
+        else vs * v_scale_factor
+    )
+    vr = -vr * v_scale_factor
     kwargs = dict(cu_seqlens_k=cuk)
     if paged:
         pages = (max(klens) + page_size - 1) // page_size
@@ -1190,26 +1195,43 @@ def test_metax_invalid_scheduler_metadata(kind):
 @pytest.mark.parametrize("heads,kvheads", [(4, 1), (16, 2)])
 @pytest.mark.parametrize("return_lse", [False, True])
 @pytest.mark.parametrize("splits", [1, 32])
+@pytest.mark.parametrize("layout", ["strided", "broadcast_scales"])
+@pytest.mark.parametrize(
+    "klens,window,v_scale_factor",
+    [([1, 32, 0, 0, 1], (0, 0), 1.7), ([1, 1025, 0, 513, 1], (-1, -1), 16.0)],
+)
 def test_metax_d256_single_key_mixed_lengths(
-    paged, dtype, heads, kvheads, return_lse, splits
+    paged,
+    dtype,
+    heads,
+    kvheads,
+    return_lse,
+    splits,
+    layout,
+    klens,
+    window,
+    v_scale_factor,
 ):
     # Exercise unit-weight requests beside empty and general attention requests.
     # Padded KV capacity and explicit splits exercise empty partials.
+    # Larger V scales require the residual PV term for long requests.
     _run_case(
         [1, 1, 0, 1, 1],
-        [1, 32, 0, 0, 1],
+        klens,
         dim=256,
         heads=heads,
         kvheads=kvheads,
         paged=paged,
         dtype=dtype,
-        strided=True,
+        strided=layout == "strided",
+        broadcast_scales=layout == "broadcast_scales",
         causal=True,
-        window=(0, 0),
+        window=window,
         cap=3.0,
         max_query_bound=1,
         max_key_bound=73728,
         return_lse=return_lse,
+        v_scale_factor=v_scale_factor,
         metax_kwargs={"num_splits": splits},
     )
 
