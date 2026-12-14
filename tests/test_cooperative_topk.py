@@ -87,6 +87,7 @@ def _check(logits, lengths, output, k, reference_on_cpu=False):
 
 
 @gpu
+@pytest.mark.op_timeout(4000)
 @pytest.mark.cooperative_topk
 @pytest.mark.parametrize("k", KS)
 @pytest.mark.parametrize("shape", SHAPES)
