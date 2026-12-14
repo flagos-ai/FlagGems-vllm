@@ -319,6 +319,23 @@ def pytest_addoption(parser):
         "--query", action="store_true", default=False, help="Enable query mode"
     )
 
+    try:
+        parser.addoption(
+            "--nproc",
+            action="store",
+            type=int,
+            default=None,
+            required=False,
+            help=(
+                "Number of NPUs for multi-rank benchmarks that spawn their own "
+                "torchrun workers (e.g. mega_gdr). Default: all devices, capped at 8."
+            ),
+        )
+    except ValueError:
+        # A mixed tests+benchmark run may already register --nproc in
+        # tests/conftest.py; reuse that option instead.
+        pass
+
     parser.addoption(
         "--metrics",
         action="append",
