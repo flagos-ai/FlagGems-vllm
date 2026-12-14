@@ -91,3 +91,19 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor_activation(
     assert scales.stride() == ref_scales.stride()
     torch.testing.assert_close(scales, ref_scales, rtol=1e-6, atol=0)
     assert torch.equal(output.view(torch.uint8), ref_output.view(torch.uint8))
+
+
+@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
+    reason="this backend has no validated fused FP8 implementation",
+)
+def test_silu_mul_per_token_group_quant_fp8_colmajor_defaults():
+    x = torch.randn((128, 256), dtype=torch.bfloat16, device=flaggems_vllm.device)
+    x[0, 0] = 1.0
+    x[0, 128] = -0.0
+    ref_output, ref_scales = vllm_silu_mul_quant(x)
+    output, scales = flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor(x)
+    assert output.dtype == ref_output.dtype
+    assert torch.equal(output.view(torch.uint8), ref_output.view(torch.uint8))
+    torch.testing.assert_close(scales, ref_scales, rtol=1e-6, atol=0)

@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused vLLM SiLU/multiply and per-token group-128 FP8 quantization."""
 
-import inspect
 import math
+import os
 from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, distribution
+from importlib.util import find_spec
 from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+from packaging.version import Version
 
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
@@ -17,26 +20,42 @@ from flaggems_vllm.utils import libentry, libtuner
 from flaggems_vllm.utils.device_info import kernel_supports_fp8_e4m3
 
 
-def _platform_fp8_dtype():
-    """Use the same platform FP8 dtype as the vLLM baseline."""
-    from vllm.platforms import current_platform
-
-    return current_platform.fp8_dtype()
-
-
 @lru_cache(maxsize=1)
-def _vllm_accepts_beta():
-    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-        silu_mul_per_token_group_quant_fp8_colmajor as reference,
-    )
+def _legacy_silu():
+    # Before 0.24 the up input was multiplied directly, preserving negative
+    # zero. Standalone installs use the configurable activation semantics.
+    try:
+        return Version(distribution("vllm").version).release[:2] < (0, 24)
+    except PackageNotFoundError:
+        return False
 
-    return "beta" in inspect.signature(reference).parameters
+
+@lru_cache(maxsize=None)
+def _default_ue8m0(device):
+    if runtime.device.vendor_name != "nvidia":
+        return False
+    capability = torch_device_fn.get_device_capability(device)
+    if capability != (9, 0) and capability[0] != 10:
+        return False
+    if not all(
+        int(os.getenv(key, "1"))
+        for key in ("VLLM_USE_DEEP_GEMM", "VLLM_USE_DEEP_GEMM_E8M0")
+    ):
+        return False
+    if find_spec("deep_gemm") is not None:
+        return True
+    # Some wheels bundle DeepGEMM instead of installing it separately.
+    try:
+        files = distribution("vllm").files or ()
+    except PackageNotFoundError:
+        return False
+    return any(path.parts[-2:] == ("deep_gemm", "__init__.py") for path in files)
 
 
 def _input_beta(beta):
     # The legacy SiLU kernel does not add +0 to the up input. Adding -0
     # also leaves the zero sign unchanged.
-    if beta == 0.0 and (math.copysign(1.0, beta) < 0 or not _vllm_accepts_beta()):
+    if beta == 0.0 and (math.copysign(1.0, beta) < 0 or _legacy_silu()):
         return None
     return beta
 
@@ -44,10 +63,6 @@ def _input_beta(beta):
 def _launch_platform_fp8(
     input, output, scales, ue, eps, clamp_limit, group_size, alpha, beta
 ):
-    from vllm.platforms import current_platform
-
-    fp8_dtype = current_platform.fp8_dtype()
-    fp8_max = 224.0 if current_platform.is_fp8_fnuz() else torch.finfo(fp8_dtype).max
     m, n = input.shape
     _silu_mul_quant_kernel[lambda meta: (m // meta["BLOCK_M"], n // (2 * group_size))](
         input,
@@ -60,7 +75,7 @@ def _launch_platform_fp8(
         str(input.dtype),
         ue,
         clamp_limit is not None,
-        FP8_MAX=fp8_max,
+        FP8_MAX=torch.finfo(torch.float8_e4m3fn).max,
         GROUP_SIZE=group_size,
         ALPHA=alpha,
         BETA=beta,
@@ -84,12 +99,11 @@ def _validate_and_allocate(input, output, use_ue8m0, group_size):
     if input.device.type == "cpu":
         raise NotImplementedError("FP8 quantization requires a supported accelerator")
     if use_ue8m0 is None:
-        from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
-
-        use_ue8m0 = is_deep_gemm_e8m0_used()
-    fp8_dtype = _platform_fp8_dtype()
+        use_ue8m0 = _default_ue8m0(input.device)
     if output is None:
-        output = torch.empty((m, n // 2), dtype=fp8_dtype, device=input.device)
+        output = torch.empty(
+            (m, n // 2), dtype=torch.float8_e4m3fn, device=input.device
+        )
     else:
         if output.shape != (m, n // 2):
             raise ValueError("output shape must be [M, N // 2]")
@@ -369,11 +383,10 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     """Quantize the gated product with per-token groups of ``group_size``.
 
     ``alpha`` scales the sigmoid argument and ``beta`` shifts the up input. Output
-    defaults to the vLLM platform FP8 dtype; a supplied output keeps its dtype.
-    Scales are FP32 with
-    vLLM's transposed allocation layout. UE8M0 mode
-    rounds scales up to powers of two but does not pack them into bytes.
-    ``use_ue8m0=None`` follows vLLM's ``is_deep_gemm_e8m0_used()``.
+    defaults to E4M3FN. A supplied output keeps its dtype. Scales are FP32
+    with column-major layout. UE8M0 rounds them up to powers of two.
+    With ``use_ue8m0=None``, infer the default from the device, DeepGEMM
+    installation and environment flags.
     Forward inference only; noncontiguous input/output is unsupported. This
     generic launch supports NVIDIA SM90+; other vendors need their override.
     """
