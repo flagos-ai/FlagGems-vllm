@@ -366,7 +366,7 @@ def mega_mhc(
                     multiprocessors,
                     memset,
                     packed_fn=packed_fn,
-                    bitcode=device_bitcode() if implementation == "auto" else None,
+                    use_native_post=implementation == "auto",
                 )
                 return new_residual.view(residual.shape), *outputs
 
@@ -456,7 +456,7 @@ def _launch_pipeline(
     memset,
     *,
     packed_fn=None,
-    bitcode=None,
+    use_native_post=False,
 ):
     from flaggems_vllm.runtime.backend._thead.ops.megamhc_tle import mega_mhc_pipeline
 
@@ -469,8 +469,8 @@ def _launch_pipeline(
     prepacked = packed_fn is not None
     split_packed = prepacked and packed_fn.ndim == 4
     aligned_prepacked = prepacked and hidden % bk == 0
-    async_post = (
-        bitcode is not None
+    use_native_post = (
+        use_native_post
         and prepacked
         and streams in (2, 4)
         and hidden % 256 == 0
@@ -478,6 +478,7 @@ def _launch_pipeline(
         and inputs[1].data_ptr() % 16 == 0
         and has_triton_tle_attrs(("gpu.alloc", "gpu.local_ptr"))
     )
+    bitcode = device_bitcode() if use_native_post else None
     # Long queues can amortize the drain between staggered stages.
     wave, lag = (8, 2) if groups >= 4 * multiprocessors else (min(groups, 32), 0)
     short_wave = max(1, multiprocessors // 4)
@@ -492,7 +493,7 @@ def _launch_pipeline(
         # A deep packing queue can dominate dispatch when there are only one
         # or two token waves. Combine packing jobs and stagger the compute.
         wave, lag = min(groups, short_wave), 1
-        pack_block = 8192 if groups <= short_wave else 4096
+        pack_block = 8192
     waves = triton.cdiv(groups, wave)
     compact_waves = (
         lag > 0
@@ -545,8 +546,7 @@ def _launch_pipeline(
         compact_waves,
         PREPACKED=prepacked,
         SPLIT_PACKED=split_packed,
-        ASYNC_POST=async_post,
-        NATIVE_WAIT=bitcode is not None,
+        ASYNC_POST=bitcode is not None,
         num_warps=2,
         num_stages=1,
         enable_fp_fusion=False,

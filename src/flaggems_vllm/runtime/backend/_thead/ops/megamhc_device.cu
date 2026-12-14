@@ -5,20 +5,6 @@
 #include <stdint.h>
 #include <type_traits>
 
-extern "C" __device__ int megamhc_wait(uint64_t address, uint64_t expected) {
-  if (threadIdx.x == 0) {
-    uint64_t observed;
-    do {
-      asm volatile("ppu.ld.global.gpu.acquire.b64 %0, [ %1 + 0 ];"
-                   : "=l"(observed)
-                   : "l"(address)
-                   : "memory");
-    } while (observed < expected);
-  }
-  __syncthreads();
-  return 0;
-}
-
 namespace {
 constexpr unsigned kColumns = 256;
 constexpr unsigned kLanes = 32;

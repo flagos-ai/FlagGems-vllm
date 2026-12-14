@@ -12,34 +12,13 @@ from flaggems_vllm.ops.mhc.mhc_pre import _mhc_recip
 from flaggems_vllm.runtime.backend._thead.ops.megamhc_kernel import _pack_weights
 
 
-@core.extern
-def _wait_native(address, expected, _semantic=None):
-    return core.extern_elementwise(
-        "megamhc",
-        "",
-        [address, expected],
-        {(tl.uint64, tl.uint64): ("megamhc_wait", tl.int32)},
-        is_pure=False,
-        _semantic=_semantic,
-    )
-
-
 @triton.jit
-def _wait(address, expected, NATIVE: tl.constexpr):
-    if NATIVE:
-        _wait_native(address.to(tl.uint64), tl.full((), expected, tl.uint64))
-    else:
-        # Poll with volatile loads before acquiring readiness. The acquire
-        # broadcasts through CTA shared memory, so only do it when ready.
-        ready = tl.full((), 0, tl.int64)
-        while ready < expected:
-            current = tl.load(address, volatile=True)
-            while current < expected:
-                current = tl.load(address, volatile=True)
-
-            ready = tl.atomic_add(address, 0, sem="acquire", scope="gpu")
-            # Finish reading the broadcast slot before it can be reused.
-            tl.debug_barrier()
+def _acquire_ready(address, expected):
+    # Producers only increment these counters until the kernel ends. PPU
+    # lowers scalar acquire-add zero to an acquire load.
+    while tl.load(address, volatile=True) < expected:
+        pass
+    tl.atomic_add(address, 0, sem="acquire", scope="gpu")
 
 
 @core.extern
@@ -554,7 +533,6 @@ def mega_mhc_pipeline(
     PREPACKED: tl.constexpr = False,
     SPLIT_PACKED: tl.constexpr = False,
     ASYNC_POST: tl.constexpr = False,
-    NATIVE_WAIT: tl.constexpr = False,
 ):
     GROUPS: tl.constexpr = triton.cdiv(T, M)
     K: tl.constexpr = R * H
@@ -650,9 +628,11 @@ def mega_mhc_pipeline(
             phase_slot = slot - WAVE * POSTS
             group = start - LAG * WAVE + phase_slot // SPLITS
             if group >= 0 and group < GROUPS:
-                _wait(ready + group * 2, POSTS, NATIVE_WAIT)
+                _acquire_ready(ready + group * 2, POSTS)
                 if not PREPACKED:
-                    _wait(packed_ready, PACK_JOBS, NATIVE_WAIT)
+                    _acquire_ready(packed_ready, PACK_JOBS)
+                # Publish both acquisitions before any consumer lane reads.
+                tl.debug_barrier()
                 part = phase_slot % SPLITS
                 # A narrow projection can use unmasked loads for complete
                 # K splits while keeping the bounds checks on its tail.
@@ -690,7 +670,8 @@ def mega_mhc_pipeline(
             phase_slot = slot - WAVE * (POSTS + SPLITS)
             group = start - 2 * LAG * WAVE + phase_slot // EPILOGUES
             if group >= 0 and group < GROUPS:
-                _wait(ready + group * 2 + 1, SPLITS, NATIVE_WAIT)
+                _acquire_ready(ready + group * 2 + 1, SPLITS)
+                tl.debug_barrier()
                 rows = (
                     group.to(tl.int64) * M
                     + (phase_slot % EPILOGUES) * ROWS_PER_JOB
