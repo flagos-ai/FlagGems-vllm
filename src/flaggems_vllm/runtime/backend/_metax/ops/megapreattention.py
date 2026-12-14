@@ -533,6 +533,7 @@ def _persistent(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     PANEL_GROUP: tl.constexpr,
+    RECV_ROWS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     epoch = tl.atomic_add(Epochs + pid, 1, sem="relaxed") + 1
@@ -569,15 +570,21 @@ def _persistent(
             send_slot = (pid + channel) % (WORLD - 1)
             dest = (RANK + WORLD - 1 - send_slot) % WORLD
             peer_ptr = tl.load(Peers + dest).to(Hidden.dtype)
-            destinations += (peer_ptr + send_slot.to(tl.int64) * LOCAL_T * H,)
+            destinations += (peer_ptr + send_slot.to(tl.int64) * RECV_ROWS * H,)
         for tile in range(pid, TILES, PRODUCERS):
             first = tile.to(tl.int64) * BLOCK_M * H
+            recv_offset = first
+            if PANEL_GROUP and LOCAL_T > RECV_ROWS:
+                # Each producer sends before staging all peers. Receiving round i
+                # confirms that every peer finished reading round i-1, so round
+                # i+1 can reuse its slot. Ready signals stay distinct per tile.
+                recv_offset = (tile % (2 * PRODUCERS)).to(tl.int64) * BLOCK_M * H
             for block in range(tl.cdiv(BLOCK_M * H, COPY)):
                 offset = block * COPY + tl.arange(0, COPY)
                 mask = (offset < BLOCK_M * H) & (first + offset < LOCAL_T * H)
                 values = tl.load(Hidden + first + offset, mask, other=0)
                 for channel in tl.static_range(WORLD - 1):
-                    tl.store(destinations[channel] + first + offset, values, mask)
+                    tl.store(destinations[channel] + recv_offset + offset, values, mask)
             # The complete tile is visible before its sole producer releases it.
             tl.debug_barrier()
             for peer in tl.static_range(WORLD):
@@ -595,7 +602,9 @@ def _persistent(
                     _wait_for_epoch(ready + sender * READY_STRIDE + tile, epoch)
                     recv_tile = slot * TILES + tile
                     start = slot * LOCAL_T * H + first
-                    inbound = Local.to(Hidden.dtype) + start
+                    inbound = (
+                        Local.to(Hidden.dtype) + slot * RECV_ROWS * H + recv_offset
+                    )
                     staged = Received + start + recv_tile.to(tl.int64) * RECV_PAD
                     for block in range(BLOCK_M * H // COPY):
                         offset = block * COPY + tl.arange(0, COPY)
@@ -797,6 +806,7 @@ _MAX_PRODUCERS = 8
 _MIN_TILE_ROWS = 32
 _SIGNAL_ALIGNMENT_WORDS = 32
 _workspaces = {}
+_graph_workspaces = {}
 
 
 @lru_cache(maxsize=None)
@@ -805,7 +815,9 @@ def _device_workers(device):
 
 
 class _Workspace:
-    def __init__(self, group, device, capacity, hidden_size, post_heads, dtype):
+    def __init__(
+        self, group, device, capacity, hidden_size, post_heads, dtype, recv_rows
+    ):
         self.capacity = capacity
         # Keep different ranks' polled flags and the rendezvous area on
         # separate 128-byte boundaries, including single-tile shards.
@@ -817,7 +829,7 @@ class _Workspace:
         world = group.size()
         remote_ranks = world - 1
         payload_words = triton.cdiv(
-            remote_ranks * capacity * hidden_size * dtype.itemsize, 4
+            remote_ranks * recv_rows * hidden_size * dtype.itemsize, 4
         )
         self.data_words = (
             triton.cdiv(payload_words, _SIGNAL_ALIGNMENT_WORDS)
@@ -858,29 +870,49 @@ class _Workspace:
         dist.barrier(group=group)
 
 
-def _get_workspace(group, device, local_tokens, hidden_size, post_heads, dtype):
-    generations = _workspaces.setdefault(
-        (group, device, hidden_size, post_heads, dtype), []
-    )
-    current = generations[-1] if generations else None
-    if current is not None and current.capacity >= local_tokens:
-        return current
+def _get_workspace(
+    group, device, local_tokens, hidden_size, post_heads, dtype, recv_rows, graph
+):
+    key = (group, device, hidden_size, post_heads, dtype)
+    current = _workspaces.get(key)
     if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("warm up MetaX MegaPreAttention before Graph capture")
-    capacity = max(local_tokens, current.capacity * 2) if current else local_tokens
-    workspace = _Workspace(group, device, capacity, hidden_size, post_heads, dtype)
-    # Old graphs retain their receive buffers across capacity growth.
-    generations.append(workspace)
-    return workspace
+        if current is None or current.capacity < local_tokens:
+            raise RuntimeError("warm up MetaX MegaPreAttention before Graph capture")
+        # A replay bypasses Python. Pin the entire mapping, including its peer
+        # pointers and epoch state, until all ranks release this graph.
+        pinned = _graph_workspaces.setdefault(graph, {}).setdefault(key, current)
+        if pinned.capacity < local_tokens:
+            raise RuntimeError(
+                "warm up the largest shape first or pass a distinct graph= for "
+                "each capture across workspace growth"
+            )
+        return pinned
+    if current is None or current.capacity < local_tokens:
+        # Construction synchronizes all peers before dropping the worker's
+        # previous reference. Only captured graphs can keep that mapping alive.
+        current = _Workspace(
+            group, device, local_tokens, hidden_size, post_heads, dtype, recv_rows
+        )
+        _workspaces[key] = current
+    return current
 
 
-def clear_megapreattention_cache():
-    """Release peer mappings after dependent Graphs are reset on every rank."""
-    for group, device, *_ in _workspaces:
+def clear_megapreattention_cache(graph=None):
+    """Collectively unpin a reset Graph, or clear the worker after all Graphs reset.
+
+    Call on all ranks in the same order before destroying the process group.
+    The worker retains the current allocation for reuse until growth or teardown.
+    """
+    keys = _workspaces if graph is None else _graph_workspaces.get(graph, {})
+    for group, device, *_ in keys:
         with torch.cuda.device(device):
             torch.cuda.synchronize(device)
             dist.barrier(group=group)
-    _workspaces.clear()
+    if graph is None:
+        _graph_workspaces.clear()
+        _workspaces.clear()
+    else:
+        _graph_workspaces.pop(graph, None)
 
 
 def megapreattention(
@@ -900,6 +932,7 @@ def megapreattention(
     rotary_dim,
     mrope_section,
     eps=1e-6,
+    graph=None,
 ):
     """Overlap peer tile transport and fused pre-attention in one kernel.
 
@@ -915,6 +948,11 @@ def megapreattention(
     Use uniform FP16, BF16 or FP32 inference with head_dim=256 and rotary_dim=64. Warm up before
     Graph capture. Calls sharing a workspace must be stream-ordered, with
     every rank invoking the operator in the same order.
+
+    Pass graph=g during capture. After g.reset() on all ranks, collectively
+    call clear_megapreattention_cache(g) to release the graph and superseded
+    mappings. Without graph=, warm up the largest shape first. Anonymous captures
+    share one capacity per configuration until clear_megapreattention_cache().
     """
     assert hidden.ndim == 2 and hidden.is_cuda and hidden.is_contiguous()
     local_tokens, hidden_size = hidden.shape
@@ -985,6 +1023,16 @@ def megapreattention(
     else:
         block_m, block_k, warps, stages = _MIN_TILE_ROWS, 32, 4, 2
     with torch.cuda.device(device):
+        producers = min(
+            producer_limit,
+            triton.cdiv(local_tokens, block_m),
+            workers - 1,
+        )
+        # Pack peer payloads for this launch. Signals always follow the full
+        # allocation, even when a shorter input reuses a larger workspace.
+        recv_rows = local_tokens
+        if panel_group:
+            recv_rows = min(local_tokens, 2 * producers * block_m)
         workspace = _get_workspace(
             group,
             device,
@@ -992,11 +1040,8 @@ def megapreattention(
             hidden_size,
             q_heads + kv_heads if panel_group else 0,
             hidden.dtype,
-        )
-        producers = min(
-            producer_limit,
-            triton.cdiv(local_tokens, block_m),
-            workers - 1,
+            recv_rows,
+            graph,
         )
         _persistent[(workers,)](
             hidden,
@@ -1042,6 +1087,7 @@ def megapreattention(
             BLOCK_M=block_m,
             BLOCK_K=block_k,
             PANEL_GROUP=panel_group,
+            RECV_ROWS=recv_rows,
             num_warps=warps,
             num_stages=stages,
             pipeline="cpasync" if panel_group else "basic",

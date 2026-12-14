@@ -18,6 +18,7 @@ import hashlib
 import json
 import tempfile
 import time
+import weakref
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import partial
@@ -384,6 +385,23 @@ def check_outputs(actual, expected, actual_cache, expected_cache):
 METAX_OP_MODULE = "flaggems_vllm.runtime.backend._metax.ops.megapreattention"
 
 
+def _check_metax_panel_workspace(workspace, hidden, tp):
+    rows, width = hidden.shape
+    assert workspace.capacity == rows and workspace.panel_state is not None
+    # TP2 uses four producers, TP4/8 use eight. A partial final slot only
+    # needs its valid rows. Panel row sizes are multiples of 128 bytes.
+    ring_rows = min(rows, 2 * (4 if tp == 2 else 8) * 128)
+    ring_bytes = (tp - 1) * ring_rows * width * hidden.element_size()
+    assert workspace.data_words * 4 == ring_bytes
+    payload = (tp - 1) * hidden.nbytes
+    allocated = sum(
+        t.nbytes for t in vars(workspace).values() if isinstance(t, torch.Tensor)
+    )
+    # Allow 1 MiB for padding, signals and metadata in the growth cases.
+    assert workspace.allocation.nbytes < ring_bytes + 1024**2
+    assert payload <= allocated < payload + ring_bytes + 1024**2
+
+
 @torch.inference_mode()
 def _metax_worker(
     rank,
@@ -399,6 +417,7 @@ def _metax_worker(
     kernel_config,
     *,
     baseline_only,
+    larger_tokens,
 ):
     from vllm.config import VllmConfig
     from vllm.config.vllm import set_current_vllm_config
@@ -464,11 +483,44 @@ def _metax_worker(
                     dist.barrier()
                     torch.cuda.synchronize()
                     graphs[name] = torch.cuda.CUDAGraph()
+                    kwargs = (
+                        {"graph": graphs[name]} if name == "megapreattention" else {}
+                    )
                     with torch.cuda.graph(graphs[name]):
-                        outputs[name] = call()
+                        outputs[name] = call(**kwargs)
                     calls[name] = graphs[name].replay
                 else:
                     calls[name] = call
+
+            if larger_tokens is not None:
+                # Force growth before replaying the original graph with new inputs.
+                old = weakref.ref(next(iter(impl._workspaces.values())))
+                _check_metax_panel_workspace(old(), source.hidden, tp)
+                larger, larger_rope = make_inputs(
+                    larger_tokens,
+                    tp,
+                    rank,
+                    edge=edge,
+                    model_dims=model_dims,
+                    **kernel_config,
+                )
+                reference = replace(larger, cache=larger.cache.clone())
+                check_outputs(
+                    run_candidate(larger),
+                    independent_reference(reference, larger_rope),
+                    larger.cache,
+                    reference.cache,
+                )
+                (current,) = impl._workspaces.values()
+                assert old() is not None and current is not old()
+                _check_metax_panel_workspace(current, larger.hidden, tp)
+                # Eager must use the larger mapping with the short peer stride.
+                # The captured call below still uses the original mapping.
+                for value in inputs.values():
+                    value.cache.fill_(0.375)
+                check({name: functions[name](inputs[name]) for name in names})
+                assert next(iter(impl._workspaces.values())) is current
+                del current
 
             for replay, scale in enumerate((-0.75, -1.25)):
                 source.hidden.mul_(scale)
@@ -492,6 +544,12 @@ def _metax_worker(
                 del results
 
             samples = {} if check_only else measure_window(calls, names, iterations)
+            if larger_tokens is not None:
+                graph = graphs.pop("megapreattention")
+                graph.reset()
+                impl.clear_megapreattention_cache(graph)
+                assert old() is None
+
             ranks = [None] * tp
             record = {
                 "rank": rank,
@@ -585,6 +643,28 @@ def test_megapreattention_metax(model_dims, tp, tokens, edge, dtype):
     )
     assert result["correctness_passed"]
     assert all(len(r["ranks"]) == tp for r in result["reports"])
+
+
+@pytest.mark.parametrize(
+    "tp,tokens,larger_tokens",
+    [
+        (2, 4096, 8192),
+        # Short peer stride, then a wrapped tail with a single valid row.
+        (4, 4132, 16388),
+    ],
+)
+def test_megapreattention_metax_workspace_growth(tp, tokens, larger_tokens):
+    if flaggems_vllm.vendor_name != "metax" or torch.cuda.device_count() < tp:
+        pytest.skip(f"requires {tp} MetaX GPUs")
+    run_distributed(
+        tp,
+        tokens,
+        "cudagraph",
+        rounds=1,
+        warmup=2,
+        check_only=True,
+        larger_tokens=larger_tokens,
+    )
 
 
 def check_unaligned_inputs(inputs, rope):
@@ -1142,7 +1222,11 @@ def run_distributed(
             larger_tokens=larger_tokens,
         )
     elif flaggems_vllm.vendor_name == "metax":
-        worker = partial(_metax_worker, baseline_only=baseline_only)
+        if larger_tokens is not None and (mode != "cudagraph" or baseline_only):
+            raise ValueError("workspace growth requires a candidate Graph")
+        worker = partial(
+            _metax_worker, baseline_only=baseline_only, larger_tokens=larger_tokens
+        )
         kernel_config["dtype"] = dtype
     elif baseline_only:
         raise ValueError("baseline-only execution is supported on MetaX")
