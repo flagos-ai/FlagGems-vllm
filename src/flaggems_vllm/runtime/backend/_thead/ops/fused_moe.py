@@ -1752,10 +1752,6 @@ def _run_grouped_int8(
         # Narrow experts: reading A through the routed ids beats materializing
         # the gathered copy (measured 2.19 ms vs 2.44 ms on Qwen I=128).
         cfg["DIRECT_A"] = True
-    elif tokens * top_k >= 100000:
-        # Large routed batches: the swizzled schedule keeps the narrower N tile
-        # resident in L2 (5.72 ms vs 5.81 ms at Qwen I=512 M=16384).
-        cfg["BLOCK_SIZE_N2"] = 128
     return run_int8_grouped(
         a_q,
         a_scale.view(-1),
