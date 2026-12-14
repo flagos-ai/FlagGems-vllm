@@ -26,6 +26,7 @@ from tests.test_flash_mla_sparse_fwd_w8a8 import (
     HYGON_INT8_MLA,
     METAX_INT8_MLA,
     MTHREADS_FP8_MLA,
+    _pack_sparse_int8_fixture,
     assert_mthreads_sparse_accuracy,
     assert_sparse_fixture_close,
     assert_sparse_int8_close,
@@ -36,7 +37,6 @@ from tests.test_flash_mla_sparse_fwd_w8a8 import (
     make_sparse_inputs,
     mthreads_sparse_reference,
     native_v4_inputs,
-    pack_hygon_fixture,
     pack_metax_fixture,
     prepare_flash_mla_sparse_fwd_w8a8,
     prepare_sparse_int8,
@@ -216,7 +216,9 @@ class FlashmlaSparseBenchmark(base.Benchmark):
                 ),
             )
             if HYGON_INT8_MLA:
-                packed = pack_hygon_fixture(*inputs)
+                # Power-of-two scales keep dequantized INT8 values exact in
+                # the BF16 baseline. Accuracy tests still cover arbitrary scales.
+                packed = _pack_sparse_int8_fixture(*inputs, power_of_two=True)
                 q, kv, indices, *options = dequantize_sparse_int8_fixture(
                     packed, inputs[1].shape[0], dtype
                 )
@@ -227,7 +229,7 @@ class FlashmlaSparseBenchmark(base.Benchmark):
                 reference, _, reference_lse = self.torch_op(*validation_inputs)
                 output, lse = self.gems_op(*packed)
                 assert_sparse_int8_close(
-                    output[:, 0], lse[:, :, 0], reference, reference_lse, lse_atol=2e-3
+                    output[:, 0], lse[:, :, 0], reference, reference_lse
                 )
                 yield inputs, packed, shape
                 continue
