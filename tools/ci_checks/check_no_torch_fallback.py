@@ -53,6 +53,13 @@ ALLOWED_TORCH_CALLS = {
     "ones_like",
     "arange",
     "from_numpy",
+    # sparse tensor constructors (FlagGems PR #10692)
+    "sparse_bsc_tensor",
+    "sparse_bsr_tensor",
+    "sparse_compressed_tensor",
+    "sparse_coo_tensor",
+    "sparse_csc_tensor",
+    "sparse_csr_tensor",
     "result_type",
     "promote_types",
     "is_grad_enabled",
@@ -138,6 +145,10 @@ ALLOWED_TORCH_NAMESPACES = {
     "gcu",
     "ixuca",
 }
+# torch.ops.aten.* calls that only read metadata and launch no kernel.
+ALLOWED_ATEN_CALLS = {
+    "torch.ops.aten.is_non_overlapping_and_dense",
+}
 PRAGMA = "allow-torch-compute"
 VENDOR_SUBDIRS = ("ops", "fused", "FLA")
 
@@ -181,6 +192,8 @@ def classify(name: str, aliases: set[str]) -> bool:
         return False
     if name.startswith("torch.nn.functional."):
         return True
+    if name in ALLOWED_ATEN_CALLS:
+        return False
     if name.startswith("torch.ops.aten."):
         return True
     if parts[1] in ALLOWED_TORCH_NAMESPACES or parts[1] in ALLOWED_TORCH_CALLS:
