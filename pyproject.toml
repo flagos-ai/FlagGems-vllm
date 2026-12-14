@@ -91,7 +91,7 @@ mthreads = [
     # torchada (the MUSA torch adapter) is baked into the MTT-S5000 vLLM image,
     # pulled transitively by vllm_musa (optest mthreads-mtt-s5000 Dockerfile).
     # Keep the image's apache-tvm-ffi and its NumPy 1.26 ABI.
-    "ml_dtypes==0.5.4",
+    "ml_dtypes==0.7.0",
     "mate==0.2.8.post2",
     "mate-mubin==0.2.8.post2",
     "flash-mla==0.2.8.post2+musa",
