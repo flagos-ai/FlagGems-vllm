@@ -17,10 +17,11 @@ import pytest
 import torch
 
 import flaggems_vllm
+from baseline.w8a8_block_matmul import torch_w8a8_block_matmul
 
 from . import accuracy_utils as utils
 
-IS_INT8 = flaggems_vllm.vendor_name == "thead"
+IS_INT8 = flaggems_vllm.vendor_name in ("thead", "metax", "hygon", "ascend")
 MNK_SHAPES = [
     (1, 65, 130),
     (7, 129, 257),
@@ -29,12 +30,12 @@ MNK_SHAPES = [
     (128, 256, 512),
     (64, 128, 128),
     (256, 256, 256),
-    (83, 7748, 3884),
-    (84, 7168, 3884),
 ]
+if flaggems_vllm.vendor_name == "ascend":
+    MNK_SHAPES += [(83, 7748, 3884), (84, 7168, 3884)]
 
 # Retain INT8 absolute tolerances without scaling them by K. The common
-# assertion supplies the relative tolerance for BF16 output.
+# assertion supplies the relative tolerance for FP16 output.
 INT8_ATOL = 2e-2
 
 
@@ -90,14 +91,24 @@ def _reference(a, b, a_scale, b_scale, block_n, block_k):
 
 @pytest.mark.w8a8_block_matmul
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name not in ("thead", "nvidia", "mthreads"),
+    flaggems_vllm.vendor_name
+    not in ("thead", "metax", "hygon", "nvidia", "mthreads", "ascend"),
     reason="No W8A8 block matmul backend",
 )
 @pytest.mark.parametrize("M,N,K", MNK_SHAPES)
 def test_w8a8_block_matmul(M, N, K):
-    output_dtype = torch.bfloat16
+    output_dtype = (
+        torch.bfloat16 if flaggems_vllm.vendor_name == "ascend" else torch.float16
+    )
     if not hasattr(flaggems_vllm, "w8a8_block_matmul"):
         pytest.skip("W8A8 block matmul is unavailable on this architecture")
+    try:
+        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+            w8a8_triton_block_scaled_mm,
+        )
+    except ImportError:
+        w8a8_triton_block_scaled_mm = None
+
     if IS_INT8:
         dtype = torch.int8
     elif flaggems_vllm.vendor_name == "mthreads":
@@ -121,15 +132,85 @@ def test_w8a8_block_matmul(M, N, K):
     A, B, As, Bs = _make_inputs(
         M, N, K, dtype, block_size, scale_offset=0.0 if IS_INT8 else 0.005
     )
-    ref_out = _reference(A, B, As, Bs, block_n, block_k).to(output_dtype)
+
+    if flaggems_vllm.vendor_name == "ascend" or w8a8_triton_block_scaled_mm is None:
+        ref_out = _reference(A, B, As, Bs, block_n, block_k).to(output_dtype)
+        if flaggems_vllm.vendor_name == "ascend":
+            baseline_out = torch_w8a8_block_matmul(
+                A, B, As, Bs, block_size, output_dtype
+            )
+            assert baseline_out.dtype == output_dtype
+            utils.gems_assert_close(
+                baseline_out.cpu(),
+                ref_out,
+                dtype=output_dtype,
+                reduce_dim=1,
+                atol=INT8_ATOL,
+            )
+    else:
+        ref_out = w8a8_triton_block_scaled_mm(
+            A, B, As, Bs, block_size, output_dtype=output_dtype
+        )
+    ref_out = utils.to_reference(ref_out)
     res_out = flaggems_vllm.w8a8_block_matmul(
         A, B, As, Bs, block_size, output_dtype=output_dtype
     )
     assert res_out.dtype == output_dtype
     utils.gems_assert_close(
-        res_out.cpu() if IS_INT8 else res_out,
+        res_out.to(ref_out.device),
         ref_out,
         dtype=output_dtype,
         reduce_dim=1 if IS_INT8 else K,
         atol=INT8_ATOL if IS_INT8 else 1e-4,
+    )
+
+
+@pytest.mark.w8a8_block_matmul
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend DSA test")
+@pytest.mark.parametrize("workspace", ["default", "direct", "fallback"])
+def test_ascend_w8a8_pipeline_workspace(monkeypatch, workspace):
+    from importlib import import_module
+
+    op = import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul"
+    )
+    if not op._has_ascend_dsa():
+        pytest.skip("Requires Ascend DSA lowering")
+    # Unaligned M with multiple persistent tasks and 2 Cube chunks per task.
+    M, N, K = 65, 3072, 2048
+    mp, groups, chunk, workers, bm = op._pipeline_geometry(M, N, K, True)
+    mandatory = 4 * (workers * 2 * chunk * bm * 128 + mp * groups)
+    if workspace == "direct":
+        monkeypatch.setattr(op, "_TLE_WORKSPACE_LIMIT", mandatory)
+        assert op._pipeline_layout(M, N, K, True) == (True, True)
+    elif workspace == "fallback":
+        monkeypatch.setattr(op, "_TLE_WORKSPACE_LIMIT", 0)
+        monkeypatch.setattr(op, "_GROUP_WORKSPACE_LIMIT", 0)
+        assert op._pipeline_layout(M, N, K, True) is None
+
+    inputs = _make_inputs(M, N, K, torch.int8)
+    out = flaggems_vllm.w8a8_block_matmul(*inputs, [128, 128], torch.bfloat16)
+    ref = _reference(*inputs, 128, 128).to(torch.bfloat16)
+    utils.gems_assert_close(
+        out.cpu(), ref, dtype=torch.bfloat16, reduce_dim=1, atol=INT8_ATOL
+    )
+
+
+@pytest.mark.w8a8_block_matmul
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend DSA test")
+def test_ascend_w8a8_pipeline_single_chunk():
+    from importlib import import_module
+
+    op = import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul"
+    )
+    if not op._has_ascend_dsa():
+        pytest.skip("Requires Ascend DSA lowering")
+    # One chunk per task: some workers consume only one slot before exiting.
+    M, N, K = 1024, 512, 512
+    inputs = _make_inputs(M, N, K, torch.int8)
+    out = flaggems_vllm.w8a8_block_matmul(*inputs, [128, 128], torch.bfloat16)
+    ref = _reference(*inputs, 128, 128).to(torch.bfloat16)
+    utils.gems_assert_close(
+        out.cpu(), ref, dtype=torch.bfloat16, reduce_dim=1, atol=INT8_ATOL
     )

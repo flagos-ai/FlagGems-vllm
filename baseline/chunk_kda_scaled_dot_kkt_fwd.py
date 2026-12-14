@@ -22,19 +22,27 @@ _SHAPES = [
 ]
 
 
-def native():
+def native(vendor="nvidia"):
     """Resolve the native vLLM KDA stage; return None when unavailable."""
     global NATIVE_UNAVAILABLE_REASON
-    try:
-        mod = importlib.import_module("vllm.model_executor.layers.fla.ops.kda")
-    except ImportError as exc:
-        NATIVE_UNAVAILABLE_REASON = repr(exc)
-        return None
-    op = getattr(mod, OP_NAME, None)
-    NATIVE_UNAVAILABLE_REASON = (
-        None if callable(op) else f"{mod.__name__}.{OP_NAME} absent"
-    )
-    return op if callable(op) else None
+    modules = ["vllm.model_executor.layers.fla.ops.kda"]
+    if vendor == "nvidia":
+        modules.append("vllm.third_party.flash_linear_attention.ops.kda")
+
+    misses = []
+    for name in modules:
+        try:
+            module = importlib.import_module(name)
+        except ImportError as error:
+            misses.append(f"{name}: {error!r}")
+            continue
+        op = getattr(module, OP_NAME, None)
+        if callable(op):
+            NATIVE_UNAVAILABLE_REASON = None
+            return op
+        misses.append(f"{name}.{OP_NAME} absent")
+    NATIVE_UNAVAILABLE_REASON = "; ".join(misses)
+    return None
 
 
 def grid():
