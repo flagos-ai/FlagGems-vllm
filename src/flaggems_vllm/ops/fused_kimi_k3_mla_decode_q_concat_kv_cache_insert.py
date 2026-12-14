@@ -20,7 +20,6 @@ _ASCEND = runtime.device.vendor_name == "ascend"
 _CACHE_LAUNCH = _NVIDIA and triton.__version__.split(".")[:2] == ["3", "6"]
 _launchers = {}
 _plans = {}
-_plans_by_numel = {}
 _TensorGuards = None
 if _CACHE_LAUNCH:
     from triton import knobs
@@ -122,68 +121,66 @@ def _decode_kernel(
             _write_pe(pe, dst + 512, POS, TABLE, token * POS_STRIDE, ROPE)
 
 
-if _CACHE_LAUNCH:
-
-    @libentry()
-    @libtuner(
-        configs=runtime.get_tuned_config(
-            "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert"
-        ),
-        key=["HEADS", "ROPE"],
-    )
-    @triton.jit
-    def _decode_four_heads_kernel(
-        QL,
-        QPE,
-        KV,
-        KPE,
-        Q,
-        CACHE,
-        SLOTS,
-        POS,
-        TABLE,
-        QS0,
-        QS1,
-        PS0,
-        PS1,
-        KS0,
-        CS0,
-        CS1,
-        SLOT_STRIDE,
-        POS_STRIDE,
-        HEADS: tl.constexpr,
-        PAGE_SIZE: tl.constexpr,
-        ROPE: tl.constexpr,
-    ):
-        token = tl.program_id(0).to(tl.int64)
-        group = tl.program_id(1)
-        if group == HEADS // 4:
-            slot = tl.load(SLOTS + token * SLOT_STRIDE)
-            if slot >= 0:
-                dst = CACHE + (slot // PAGE_SIZE) * CS0 + (slot % PAGE_SIZE) * CS1
-                _copy_bits(KV + token * 512, dst, tl.arange(0, 512))
-                _write_pe(
-                    KPE + token * KS0, dst + 512, POS, TABLE, token * POS_STRIDE, ROPE
-                )
-        else:
-            # Four complete, adjacent heads share one position and one cos/sin row.
-            heads = group.to(tl.int64) * 4 + tl.arange(0, 4)
-            latent = QL + token * QS0 + heads[:, None] * QS1
-            pe = QPE + token * PS0 + heads[:, None] * PS1
-            out = Q + (token * HEADS + heads[:, None]) * 576
-            cols = tl.arange(0, 512)[None, :]
-            lanes = tl.arange(0, 64)[None, :]
-            latent_values = tl.load(latent + cols)
-            values = tl.load(pe + lanes)
-            if ROPE:
-                pair = tl.arange(0, 32)
-                row = TABLE + tl.load(POS + token * POS_STRIDE) * 64
-                cos = tl.load(row + pair)[None, :]
-                sin = tl.load(row + 32 + pair)[None, :]
-                even, odd = tl.split(tl.reshape(values.to(tl.float32), (4, 32, 2)))
-                values = tl.interleave(even * cos - odd * sin, odd * cos + even * sin)
-            tl.store(out + cols, latent_values)
-            tl.store(out + 512 + lanes, values)
+@libentry()
+@libtuner(
+    configs=runtime.get_tuned_config(
+        "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert"
+    ),
+    key=["HEADS", "ROPE"],
+)
+@triton.jit
+def _decode_four_heads_kernel(
+    QL,
+    QPE,
+    KV,
+    KPE,
+    Q,
+    CACHE,
+    SLOTS,
+    POS,
+    TABLE,
+    QS0,
+    QS1,
+    PS0,
+    PS1,
+    KS0,
+    CS0,
+    CS1,
+    SLOT_STRIDE,
+    POS_STRIDE,
+    HEADS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    ROPE: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    if group == HEADS // 4:
+        slot = tl.load(SLOTS + token * SLOT_STRIDE)
+        if slot >= 0:
+            dst = CACHE + (slot // PAGE_SIZE) * CS0 + (slot % PAGE_SIZE) * CS1
+            _copy_bits(KV + token * 512, dst, tl.arange(0, 512))
+            _write_pe(
+                KPE + token * KS0, dst + 512, POS, TABLE, token * POS_STRIDE, ROPE
+            )
+    else:
+        # Four complete, adjacent heads share one position and one cos/sin row.
+        heads = group.to(tl.int64) * 4 + tl.arange(0, 4)
+        latent = QL + token * QS0 + heads[:, None] * QS1
+        pe = QPE + token * PS0 + heads[:, None] * PS1
+        out = Q + (token * HEADS + heads[:, None]) * 576
+        cols = tl.arange(0, 512)[None, :]
+        lanes = tl.arange(0, 64)[None, :]
+        latent_values = tl.load(latent + cols)
+        values = tl.load(pe + lanes)
+        if ROPE:
+            pair = tl.arange(0, 32)
+            row = TABLE + tl.load(POS + token * POS_STRIDE) * 64
+            cos = tl.load(row + pair)[None, :]
+            sin = tl.load(row + 32 + pair)[None, :]
+            even, odd = tl.split(tl.reshape(values.to(tl.float32), (4, 32, 2)))
+            values = tl.interleave(even * cos - odd * sin, odd * cos + even * sin)
+        tl.store(out + cols, latent_values)
+        tl.store(out + 512 + lanes, values)
 
 
 def _use_split(batch, heads):
@@ -192,8 +189,6 @@ def _use_split(batch, heads):
 
 
 class _CudaPlan(NamedTuple):
-    page_size: int
-    rope: bool
     check: Callable[..., bool]
     device: int
     kernel: object  # Owns the loaded CUDA module for the lifetime of the plan.
@@ -202,25 +197,15 @@ class _CudaPlan(NamedTuple):
     scalars: tuple
 
 
-def _plan_key(query, page_size, rope):
-    return (query.shape, query.stride(), query.dtype, page_size, rope)
-
-
 def _try_launch(tensors, page_size, rope):
-    # Numel is a cheap first lookup when decode batches alternate. Different
-    # shapes, strides or dtypes can share it; only the full guard authorizes use.
-    size = tensors[0].numel()
-    plan = _plans_by_numel.get(size)
-    if (
-        plan is None
-        or plan.page_size != page_size
-        or plan.rope != rope
-        or not plan.check(*tensors)
-    ):
-        other = _plans.get(_plan_key(tensors[0], page_size, rope))
-        if other is None or other is plan or not other.check(*tensors):
-            return False
-        plan = _plans_by_numel[size] = other
+    # Equal query shapes can accompany different PE, cache and slot strides.
+    # TensorGuards checks all tensor metadata inside this small candidate set.
+    key = (tensors[0].numel(), page_size, rope)
+    for plan in _plans.get(key, ()):
+        if plan.check(*tensors):
+            break
+    else:
+        return False
     if _current_device() != plan.device:
         return False
     hooks = knobs.runtime
@@ -239,6 +224,33 @@ def _try_launch(tensors, page_size, rope):
     # handles any active Triton hooks and constructs their launch metadata.
     plan.run(_current_stream(plan.device), *plan.metadata, *addresses, *plan.scalars)
     return True
+
+
+def _bind_cuda_launcher(compiled, grid, device):
+    launcher = compiled.run
+    metadata = (compiled.packed_metadata, None, None, None)
+    # On SM90 the plain Triton 3.6 CUDA launcher can skip its Python wrapper.
+    # Scratch allocation, tensor descriptors and FlagTree debug launches need it.
+    if (
+        torch_device_fn.get_device_capability(device) == (9, 0)
+        and callable(getattr(launcher, "launch", None))
+        and not getattr(compiled.metadata, "debug_enabled", False)
+        and not getattr(compiled.metadata, "debug_launch_hidden_arg", False)
+        and not getattr(compiled.metadata, "tensordesc_meta", None)
+        and getattr(launcher, "global_scratch_size", None) == 0
+        and getattr(launcher, "profile_scratch_size", None) == 0
+        and getattr(launcher, "launch_cooperative_grid", None) is False
+        and getattr(launcher, "launch_pdl", None) is False
+    ):
+        return partial(launcher.launch, *grid), (
+            compiled.function,
+            False,
+            False,
+            None,
+            None,
+            *metadata,
+        )
+    return partial(launcher, *grid), (compiled.function, *metadata)
 
 
 def _launch(grid, pointers, scalars, kernel=_decode_kernel):
@@ -269,6 +281,11 @@ def _launch(grid, pointers, scalars, kernel=_decode_kernel):
     tensors = pointers if rope else pointers[:7]
     if any(type(t) is not torch.Tensor for t in tensors):
         return
+    plan_key = (first.numel(), page_size, rope)
+    plans = _plans.get(plan_key, ())
+    if any(plan.check(*tensors) for plan in plans):
+        # A live launch hook or a different current device may have bypassed it.
+        return
     try:
         check = _TensorGuards(
             *tensors, dynamic_dims_sizes=None, dynamic_dims_strides=None
@@ -279,21 +296,11 @@ def _launch(grid, pointers, scalars, kernel=_decode_kernel):
     if not check(*tensors):
         # TensorGuards rejects duplicate objects; the public ABI permits them.
         return
-    if len(_plans) >= 128:
+    run, metadata = _bind_cuda_launcher(compiled, grid, first.device)
+    plan = _CudaPlan(check, first.device.index, compiled, run, metadata, scalars)
+    if sum(map(len, _plans.values())) >= 128:
         _plans.clear()
-        _plans_by_numel.clear()
-    plan = _CudaPlan(
-        page_size,
-        rope,
-        check,
-        first.device.index,
-        compiled,
-        partial(compiled.run, *grid),
-        (compiled.function, compiled.packed_metadata, None, None, None),
-        scalars,
-    )
-    _plans[_plan_key(first, page_size, rope)] = plan
-    _plans_by_numel[first.numel()] = plan
+    _plans[plan_key] = (plan, *_plans.get(plan_key, ()))
 
 
 def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
@@ -315,11 +322,7 @@ def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
     from the inputs. Negative slots suppress only their cache write.
     """
     logger.debug("GEMS FUSED_KIMI_K3_MLA_DECODE_Q_CONCAT_KV_CACHE_INSERT")
-    if (
-        _plans_by_numel
-        and type(ql_nope) is torch.Tensor
-        and type(cache_block_size) is int
-    ):
+    if _plans and type(ql_nope) is torch.Tensor and type(cache_block_size) is int:
         if (position_ids is None) == (cos_sin_cache is None):
             tensors = (ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache, slot_mapping)
             rope = position_ids is not None
@@ -327,6 +330,34 @@ def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
                 tensors = (*tensors, position_ids, cos_sin_cache)
             if _try_launch(tensors, cache_block_size, rope):
                 return
+    _decode_checked(
+        ql_nope,
+        q_pe,
+        kv_c_normed,
+        k_pe,
+        mqa_q,
+        k_cache,
+        slot_mapping,
+        cache_block_size,
+        position_ids,
+        cos_sin_cache,
+        _launch,
+    )
+
+
+def _decode_checked(
+    ql_nope,
+    q_pe,
+    kv_c_normed,
+    k_pe,
+    mqa_q,
+    k_cache,
+    slot_mapping,
+    cache_block_size,
+    position_ids,
+    cos_sin_cache,
+    launch,
+):
     payloads = (ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache)
     if any(not isinstance(x, torch.Tensor) for x in (*payloads, slot_mapping)):
         raise TypeError("expected tensor inputs and outputs")
@@ -420,7 +451,7 @@ def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
         if _ASCEND and total > 65535:
             for base in range(0, total, 65535):
                 count = min(total - base, 65535)
-                _launch((count, 1, 1), pointers, (*scalars, base, True))
+                launch((count, 1, 1), pointers, (*scalars, base, True))
         # Four-head tiles amortize position loads once enough heads are active.
         elif (
             _CACHE_LAUNCH
@@ -431,16 +462,16 @@ def fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
             and heads // 4 + 1 <= 65535
             and torch_device_fn.get_device_capability(device) == (9, 0)
         ):
-            _launch(
+            launch(
                 (batch, heads // 4 + 1, 1),
                 pointers,
                 scalars[:-1],
                 _decode_four_heads_kernel,
             )
         elif work_per_token > 65535:
-            _launch((total, 1, 1), pointers, (*scalars, 0, True))
+            launch((total, 1, 1), pointers, (*scalars, 0, True))
         else:
-            _launch((batch, work_per_token, 1), pointers, (*scalars, 0, False))
+            launch((batch, work_per_token, 1), pointers, (*scalars, 0, False))
 
 
 __all__ = ["fused_kimi_k3_mla_decode_q_concat_kv_cache_insert"]

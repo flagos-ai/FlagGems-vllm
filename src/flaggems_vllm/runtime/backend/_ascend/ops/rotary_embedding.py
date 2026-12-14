@@ -61,13 +61,9 @@ if HAS_TENSORVIEW:
         rows = tile * BLOCK_T + tl.arange(0, BLOCK_T)
         live = rows < tokens
         pos = tl.load(positions + rows, mask=live, other=0)
-        tl.device_assert(
-            tl.min(tl.where(live, pos, 0), axis=0) >= 0, "negative position id"
-        )
-        tl.device_assert(
-            tl.max(tl.where(live, pos, 0), axis=0) < MAX_POS,
-            "position id out of bound",
-        )
+        # No tl.device_assert here, and no debug=True at the launch below: on
+        # CANN 9.1.0 + triton 3.5.1 one raises device error 507035 even for a
+        # tautological condition. `safe_pos` clamps out-of-range ids anyway.
         columns = tl.arange(0, half)[None, :]
         safe_pos = tl.minimum(tl.maximum(pos, 0), MAX_POS - 1)
         c = tl.load(
@@ -173,7 +169,6 @@ if HAS_TENSORVIEW:
                 HEAD_DIM=head_dim,
                 MAX_POS=cos.shape[0],
                 BLOCK_T=block_t,
-                debug=True,
             )
         return q_out.view(q_shape), k_out.view(k_shape)
 

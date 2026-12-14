@@ -39909,7 +39909,1688 @@
       }
     }
   },
-  "mhc_shifted_post_pre": {
+ "matmul_persistent": {
+ "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+ "shapes": {
+  "[2, 32, 64, 2, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.007712,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       2,
+       32,
+       64,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 65536
+     }
+    },
+    "T_us": 7.712,
+    "F_cuda": 65536.0,
+    "F_tensor": 65536.0,
+    "B_mem": 7168,
+    "U_cuda": 0.012734789916384411,
+    "U_tensor": 0.0009476148077214135,
+    "U_mem": 0.028775869378107215,
+    "U_bottle_neck": 0.028775869378107215,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.007808,
+     "h800_same_run_speedup": 0.988
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.006624,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       2,
+       32,
+       64,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 65536
+     }
+    },
+    "T_us": 6.624,
+    "F_cuda": 65536.0,
+    "F_tensor": 65536.0,
+    "B_mem": 7168,
+    "U_cuda": 0.014826494540331612,
+    "U_tensor": 0.0010319610116261391,
+    "U_mem": 0.033502340676926756,
+    "U_bottle_neck": 0.033502340676926756,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.007232,
+     "h800_same_run_speedup": 0.916
+    }
+   }
+  },
+  "[2, 64, 16, 3, 4, 16, 32]": {
+   "torch.float16": {
+    "latency_ms": 0.006688,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        4,
+        16,
+        32
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        4,
+        64,
+        32
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       2,
+       64,
+       16,
+       3,
+       4,
+       16,
+       32
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 6.688000000000001,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 22528,
+    "U_cuda": 0.05873845683920848,
+    "U_tensor": 0.004370816625088242,
+    "U_mem": 0.10428548150562165,
+    "U_bottle_neck": 0.10428548150562165,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.007392,
+     "h800_same_run_speedup": 0.905
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.006496,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        4,
+        16,
+        32
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        4,
+        64,
+        32
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       2,
+       64,
+       16,
+       3,
+       4,
+       16,
+       32
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 6.496,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 22528,
+    "U_cuda": 0.06047456886401267,
+    "U_tensor": 0.00420918087500711,
+    "U_mem": 0.10736781100825084,
+    "U_bottle_neck": 0.10736781100825084,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.006528,
+     "h800_same_run_speedup": 0.995
+    }
+   }
+  },
+  "[3, 4, 32, 64, 2, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.007808,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        4,
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        4,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       3,
+       4,
+       32,
+       64,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 7.808,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 22528,
+    "U_cuda": 0.05031285852210891,
+    "U_tensor": 0.003743855223948535,
+    "U_mem": 0.08932649850276607,
+    "U_bottle_neck": 0.08932649850276607,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.008368,
+     "h800_same_run_speedup": 0.933
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.006784,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        4,
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        4,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       3,
+       4,
+       32,
+       64,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 6.784,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 22528,
+    "U_cuda": 0.05790725226129515,
+    "U_tensor": 0.004030489234086996,
+    "U_mem": 0.10280974355978735,
+    "U_bottle_neck": 0.10280974355978735,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.007328,
+     "h800_same_run_speedup": 0.926
+    }
+   }
+  },
+  "[4, 1, 4, 32, 64, 2, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.008352,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        4,
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        4,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       4,
+       1,
+       4,
+       32,
+       64,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 8.352,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 22528,
+    "U_cuda": 0.04703577578312097,
+    "U_tensor": 0.0035000025848407755,
+    "U_mem": 0.08350829745086176,
+    "U_bottle_neck": 0.08350829745086176,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.008432,
+     "h800_same_run_speedup": 0.991
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.006816,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        4,
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        4,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       4,
+       1,
+       4,
+       32,
+       64,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 6.816,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 22528,
+    "U_cuda": 0.057635387227204564,
+    "U_tensor": 0.004011566749419921,
+    "U_mem": 0.102327068707394,
+    "U_bottle_neck": 0.102327068707394,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.007264,
+     "h800_same_run_speedup": 0.938
+    }
+   }
+  },
+  "[3, 4, 32, 64, 3, 4, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.00736,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        4,
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        4,
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        4,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       3,
+       4,
+       32,
+       64,
+       3,
+       4,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 7.36,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 28672,
+    "U_cuda": 0.05337538034519379,
+    "U_tensor": 0.0039717420636671405,
+    "U_mem": 0.12060842643693631,
+    "U_bottle_neck": 0.12060842643693631,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.007376,
+     "h800_same_run_speedup": 0.998
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.005952,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        4,
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        4,
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        4,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       3,
+       4,
+       32,
+       64,
+       3,
+       4,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 5.952,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 28672,
+    "U_cuda": 0.06600181440534716,
+    "U_tensor": 0.004593890954980878,
+    "U_mem": 0.14913945204567397,
+    "U_bottle_neck": 0.14913945204567397,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.006016,
+     "h800_same_run_speedup": 0.989
+    }
+   }
+  },
+  "[3, 2, 32, 64, 4, 1, 2, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.007296,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        2,
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        1,
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       3,
+       2,
+       32,
+       64,
+       4,
+       1,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 131072
+     }
+    },
+    "T_us": 7.296,
+    "F_cuda": 131072.0,
+    "F_tensor": 131072.0,
+    "B_mem": 14336,
+    "U_cuda": 0.026921792717970554,
+    "U_tensor": 0.002003290953165444,
+    "U_mem": 0.06083319754494594,
+    "U_bottle_neck": 0.06083319754494594,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.006656,
+     "h800_same_run_speedup": 1.096
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.006432,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        2,
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        1,
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       3,
+       2,
+       32,
+       64,
+       4,
+       1,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 131072
+     }
+    },
+    "T_us": 6.432,
+    "F_cuda": 131072.0,
+    "F_tensor": 131072.0,
+    "B_mem": 14336,
+    "U_cuda": 0.030538152933817345,
+    "U_tensor": 0.002125531635886675,
+    "U_mem": 0.0690048210957596,
+    "U_bottle_neck": 0.0690048210957596,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.005824,
+     "h800_same_run_speedup": 1.104
+    }
+   }
+  },
+  "[4, 1, 2, 32, 64, 3, 2, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.006592,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        2,
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       4,
+       1,
+       2,
+       32,
+       64,
+       3,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 131072
+     }
+    },
+    "T_us": 6.592,
+    "F_cuda": 131072.0,
+    "F_tensor": 131072.0,
+    "B_mem": 14336,
+    "U_cuda": 0.029796935629598478,
+    "U_tensor": 0.0022172346471928217,
+    "U_mem": 0.06732994679731882,
+    "U_bottle_neck": 0.06732994679731882,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.007296,
+     "h800_same_run_speedup": 0.904
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.006272,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        2,
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       4,
+       1,
+       2,
+       32,
+       64,
+       3,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 131072
+     }
+    },
+    "T_us": 6.272,
+    "F_cuda": 131072.0,
+    "F_tensor": 131072.0,
+    "B_mem": 14336,
+    "U_cuda": 0.03131718744743514,
+    "U_tensor": 0.0021797543817001106,
+    "U_mem": 0.07076514816452897,
+    "U_bottle_neck": 0.07076514816452897,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.005824,
+     "h800_same_run_speedup": 1.077
+    }
+   }
+  },
+  "[4, 1, 2, 32, 64, 4, 4, 2, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.011584,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        2,
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        4,
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        4,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       4,
+       1,
+       2,
+       32,
+       64,
+       4,
+       4,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 524288
+     }
+    },
+    "T_us": 11.584000000000001,
+    "F_cuda": 524288.0,
+    "F_tensor": 524288.0,
+    "B_mem": 32768,
+    "U_cuda": 0.06782506894693136,
+    "U_tensor": 0.0050469650532786875,
+    "U_mem": 0.0875767579494723,
+    "U_bottle_neck": 0.0875767579494723,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.01168,
+     "h800_same_run_speedup": 0.992
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.01088,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        2,
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        4,
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        4,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       4,
+       1,
+       2,
+       32,
+       64,
+       4,
+       4,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 524288
+     }
+    },
+    "T_us": 10.88,
+    "F_cuda": 524288.0,
+    "F_tensor": 524288.0,
+    "B_mem": 32768,
+    "U_cuda": 0.07221374987879162,
+    "U_tensor": 0.00502625716250849,
+    "U_mem": 0.09324348934620287,
+    "U_bottle_neck": 0.09324348934620287,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.010976,
+     "h800_same_run_speedup": 0.991
+    }
+   }
+  },
+  "[2, 32, 64, 4, 1, 2, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.006816,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        1,
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       2,
+       32,
+       64,
+       4,
+       1,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 131072
+     }
+    },
+    "T_us": 6.816,
+    "F_cuda": 131072.0,
+    "F_tensor": 131072.0,
+    "B_mem": 10240,
+    "U_cuda": 0.028817693613602282,
+    "U_tensor": 0.0021443677808531516,
+    "U_mem": 0.04651230395790637,
+    "U_bottle_neck": 0.04651230395790637,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.006832,
+     "h800_same_run_speedup": 0.998
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.005952,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        1,
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       2,
+       32,
+       64,
+       4,
+       1,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 131072
+     }
+    },
+    "T_us": 5.952,
+    "F_cuda": 131072.0,
+    "F_tensor": 131072.0,
+    "B_mem": 10240,
+    "U_cuda": 0.03300090720267358,
+    "U_tensor": 0.002296945477490439,
+    "U_mem": 0.053264090016312125,
+    "U_bottle_neck": 0.053264090016312125,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.006464,
+     "h800_same_run_speedup": 0.921
+    }
+   }
+  },
+  "[2, 32, 64, 5, 1, 2, 2, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.006624,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        1,
+        2,
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       2,
+       32,
+       64,
+       5,
+       1,
+       2,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 6.624,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 16384,
+    "U_cuda": 0.05930597816132645,
+    "U_tensor": 0.004413046737407935,
+    "U_mem": 0.07657677869011831,
+    "U_bottle_neck": 0.07657677869011831,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.007232,
+     "h800_same_run_speedup": 0.916
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.005856,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        1,
+        2,
+        2,
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       2,
+       32,
+       64,
+       5,
+       1,
+       2,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 5.856,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 16384,
+    "U_cuda": 0.06708381136281187,
+    "U_tensor": 0.00466920064276745,
+    "U_mem": 0.08661963491177316,
+    "U_bottle_neck": 0.08661963491177316,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.005856,
+     "h800_same_run_speedup": 1.0
+    }
+   }
+  },
+  "[5, 1, 2, 2, 32, 64, 2, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.007776,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        2,
+        2,
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       5,
+       1,
+       2,
+       2,
+       32,
+       64,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 7.776,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 22528,
+    "U_cuda": 0.05051990732261141,
+    "U_tensor": 0.0037592620355697227,
+    "U_mem": 0.08969409726203673,
+    "U_bottle_neck": 0.08969409726203673,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.00832,
+     "h800_same_run_speedup": 0.935
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.007296,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        2,
+        2,
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        2,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       5,
+       1,
+       2,
+       2,
+       32,
+       64,
+       2,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 262144
+     }
+    },
+    "T_us": 7.296,
+    "F_cuda": 262144.0,
+    "F_tensor": 262144.0,
+    "B_mem": 22528,
+    "U_cuda": 0.05384358543594111,
+    "U_tensor": 0.003747647884326505,
+    "U_mem": 0.09559502471348649,
+    "U_bottle_neck": 0.09559502471348649,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.007392,
+     "h800_same_run_speedup": 0.987
+    }
+   }
+  },
+  "[5, 1, 2, 4, 32, 64, 5, 1, 2, 4, 64, 16]": {
+   "torch.float16": {
+    "latency_ms": 0.007328,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        2,
+        4,
+        32,
+        64
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        1,
+        2,
+        4,
+        64,
+        16
+       ],
+       "dtype": "torch.float16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        4,
+        32,
+        16
+       ],
+       "dtype": "torch.float16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       5,
+       1,
+       2,
+       4,
+       32,
+       64,
+       5,
+       1,
+       2,
+       4,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 524288
+     }
+    },
+    "T_us": 7.328,
+    "F_cuda": 524288.0,
+    "F_tensor": 524288.0,
+    "B_mem": 57344,
+    "U_cuda": 0.10721692121741984,
+    "U_tensor": 0.007978171830947097,
+    "U_mem": 0.24227020157637863,
+    "U_bottle_neck": 0.24227020157637863,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.006848,
+     "h800_same_run_speedup": 1.07
+    }
+   },
+   "torch.bfloat16": {
+    "latency_ms": 0.006624,
+    "config": {
+     "inputs": {
+      "a": {
+       "shape": [
+        1,
+        2,
+        4,
+        32,
+        64
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      },
+      "b": {
+       "shape": [
+        1,
+        2,
+        4,
+        64,
+        16
+       ],
+       "dtype": "torch.bfloat16",
+       "fill": "rand"
+      }
+     },
+     "outputs": {
+      "c": {
+       "shape": [
+        1,
+        2,
+        4,
+        32,
+        16
+       ],
+       "dtype": "torch.bfloat16"
+      }
+     },
+     "dims": {
+      "descriptor": [
+       5,
+       1,
+       2,
+       4,
+       32,
+       64,
+       5,
+       1,
+       2,
+       4,
+       64,
+       16
+      ],
+      "seed": 42,
+      "native_api": "vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant",
+      "shape_key_format": "[a.ndim, *a.shape, b.ndim, *b.shape]",
+      "theoretical_flops": 524288
+     }
+    },
+    "T_us": 6.624,
+    "F_cuda": 524288.0,
+    "F_tensor": 524288.0,
+    "B_mem": 57344,
+    "U_cuda": 0.1186119563226529,
+    "U_tensor": 0.008255688093009113,
+    "U_mem": 0.26801872541541405,
+    "U_bottle_neck": 0.26801872541541405,
+    "bottle_neck_unit": "mem",
+    "_provenance": {
+     "collected_on": "NVIDIA H800",
+     "metric": "analytic utilizations from shapes + H800 peaks (no NCU)",
+     "source": "H800-matmul_persistent.txt",
+     "h800_gems_ms": 0.006656,
+     "h800_same_run_speedup": 0.995
+    }
+   }
+  }
+ }
+},
+ "mhc_shifted_post_pre": {
     "native_api": "vllm.models.deepseek_v41.nvidia.ops.mhc.mhc_shifted_post_pre",
     "shapes": {
       "[1, 1280]": {

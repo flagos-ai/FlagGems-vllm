@@ -48,13 +48,25 @@ else:
 
 
 SAMPLER_SHAPES = [
-    (n, k, 1, "dense") for n in (1, 8, 32, 128, 512, 2048) for k in (1, 4, 8, 16)
+    (1, 1, 1, "dense"),
+    (1, 16, 1, "dense"),
+    (8, 4, 1, "dense"),
+    (8, 8, 1, "dense"),
+    (32, 1, 1, "dense"),
+    (32, 16, 1, "dense"),
+    (128, 4, 1, "dense"),
+    (128, 8, 1, "dense"),
+    (512, 1, 1, "dense"),
+    (512, 8, 1, "dense"),
+    (2048, 4, 1, "dense"),
+    (2048, 16, 1, "dense"),
 ]
+# Cover every batch/column pair, alternating K so both K values occur at
+# every batch size and column count without the full Cartesian product.
 LOGPROB_SHAPES = [
-    (n, k, c, "dense")
-    for n in (1, 32, 128, 512)
-    for k in (1, 8)
-    for c in (1, 6, 21, 65)
+    (n, (1, 8)[(n_idx + c_idx) % 2], c, "dense")
+    for n_idx, n in enumerate((1, 32, 128, 512))
+    for c_idx, c in enumerate((1, 6, 21, 65))
 ]
 EXTRA_SHAPES = [
     (31, 3, 7, "ragged"),
@@ -89,6 +101,15 @@ CORE_LOGPROB_SHAPES = [
     (128, 8, 21, "dense"),
     (512, 8, 65, "dense"),
 ] + EXTRA_SHAPES
+
+# NaN metadata is covered for each dtype at small/large batch sizes, a wide
+# row, and an irregular layout. Other shapes run without repeating this mode.
+NAN_SAMPLER_SHAPES = [
+    (1, 1, 1, "dense"),
+    (2048, 16, 1, "dense"),
+    (512, 65, 1, "dense"),
+    (31, 3, 7, "ragged"),
+]
 
 
 def make_case(
@@ -415,15 +436,15 @@ class BatchShardBenchmark(base.Benchmark):
         }
 
     def get_input_iter(self, dtype):
-        flags = (False, True) if "logprobs" not in self.kernel_name else (False,)
-        for with_nans in flags:
-            yield from self._iter_cases(dtype, with_nans)
+        yield from self._iter_cases(dtype, False, self.shapes)
+        if "logprobs" not in self.kernel_name:
+            yield from self._iter_cases(dtype, True, NAN_SAMPLER_SHAPES)
 
-    def _iter_cases(self, dtype, with_nans):
+    def _iter_cases(self, dtype, with_nans, shapes):
         # Check one dense configuration plus each edge scenario per dtype/NaN mode.
         # The remaining rows measure performance without building CPU oracles.
         checked_scenarios = set()
-        for n, k, c, scenario in self.shapes:
+        for n, k, c, scenario in shapes:
             validate = scenario not in checked_scenarios
             checked_scenarios.add(scenario)
             self._with_nans = with_nans

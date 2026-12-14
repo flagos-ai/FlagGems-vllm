@@ -70,16 +70,13 @@ def native_weight_scale():
                 _fused_indexer_weight_scale,
             )
         except ImportError as exc:
-            if flaggems_vllm.vendor_name == "metax":
-                raise RuntimeError(
-                    "The MetaX benchmark requires the official compiled vLLM "
-                    "indexer baseline. Install vLLM 0.33.0+empty in the vendor "
-                    "test environment following the PR's validation instructions."
-                ) from exc
-            # Where the installed vLLM has no glm5next entry (0.24+empty, as in
-            # the NVIDIA QA image), fall back to the same expression rather than
-            # failing the suite: compiled and eager differ in kernel count, not
-            # in the arithmetic, and the comparison here is atol=1e-6.
+            if (
+                flaggems_vllm.vendor_name == "metax"
+                and exc.name != "vllm.models.glm5next"
+            ):
+                raise
+            # Legacy QA images, including MetaX vLLM 0.24, lack this model.
+            # Use the same arithmetic as the reference for correctness tests.
             yield _reference_weight_scale
         else:
             yield _fused_indexer_weight_scale
@@ -108,7 +105,7 @@ def test_fused_indexer_weight_scale(
     weights, q_scale = make_inputs(tokens, heads, flaggems_vllm.device, is_strided)
     expected = native_weight_scale(weights, q_scale, scale)
     output = flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, scale)
-    gems_assert_close(output, expected, torch.float32, atol=1e-6)
+    gems_assert_close(output, to_reference(expected), torch.float32, atol=1e-6)
 
 
 @pytest.mark.fused_indexer_weight_scale
@@ -124,7 +121,7 @@ def test_fused_indexer_weight_scale_promotion(
     )
     expected = native_weight_scale(weights, q_scale, 0.015625)
     output = flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.015625)
-    gems_assert_close(output, expected, torch.float32, atol=1e-6)
+    gems_assert_close(output, to_reference(expected), torch.float32, atol=1e-6)
 
 
 @pytest.mark.fused_indexer_weight_scale
@@ -140,7 +137,7 @@ def test_fused_indexer_weight_scale_independent_strides(
         q_scale = q_scale.contiguous()
     expected = native_weight_scale(weights, q_scale, 0.037)
     output = flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.037)
-    gems_assert_close(output, expected, torch.float32, atol=1e-6)
+    gems_assert_close(output, to_reference(expected), torch.float32, atol=1e-6)
 
 
 @pytest.mark.fused_indexer_weight_scale
@@ -154,7 +151,9 @@ def test_fused_indexer_weight_scale_nonfinite(native_weight_scale, scale):
     )
     expected = native_weight_scale(weights, q_scale, scale)
     output = flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, scale)
-    gems_assert_close(output, expected, torch.float32, atol=1e-6, equal_nan=True)
+    gems_assert_close(
+        output, to_reference(expected), torch.float32, atol=1e-6, equal_nan=True
+    )
 
 
 @pytest.mark.fused_indexer_weight_scale
@@ -170,9 +169,9 @@ def test_fused_indexer_weight_scale_storage_offset(native_weight_scale, offset):
     query = query_base[offset:].view(35, 32, 1)
     expected = native_weight_scale(weights, query, 0.015625)
     output = flaggems_vllm.fused_indexer_weight_scale(weights, query, 0.015625)
-    gems_assert_close(output, expected, torch.float32, atol=1e-6)
-    gems_assert_equal(weights_base, weights_saved)
-    gems_assert_equal(query_base, query_saved)
+    gems_assert_close(output, to_reference(expected), torch.float32, atol=1e-6)
+    gems_assert_equal(weights_base, to_reference(weights_saved))
+    gems_assert_equal(query_base, to_reference(query_saved))
 
 
 def metax_reference_weight_scale(weights, q_scale, scale):
@@ -356,7 +355,7 @@ def test_fused_indexer_weight_scale_bitwise_matches_native(native_weight_scale):
         weights, q_scale = make_inputs(tokens, 32, flaggems_vllm.device)
         expected = native_weight_scale(weights, q_scale, scale)
         output = flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, scale)
-        gems_assert_equal(output, expected)
+        gems_assert_equal(output, to_reference(expected))
 
 
 @pytest.mark.fused_indexer_weight_scale

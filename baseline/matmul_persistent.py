@@ -1650,7 +1650,11 @@ def matmul_persistent(
         },
         torch.float32: {
             "BLOCK_SIZE_M": 128,
-            "BLOCK_SIZE_N": _fp32_block_size_n if N == 1 else 128,
+            # The wide tile does not fit in 64 KiB of shared memory, so
+            # small-shared-memory devices take the narrow N block for every N.
+            "BLOCK_SIZE_N": (
+                _fp32_block_size_n if (N == 1 or _SMALL_SHARED_MEMORY) else 128
+            ),
             "BLOCK_SIZE_K": 32,
             "GROUP_SIZE_M": 8,
             "num_stages": _fp32_num_stages if N == 1 else 3,
@@ -2350,6 +2354,11 @@ _fp32_block_size_n = 128
 _fp32_num_stages = 3
 
 
+# True when the device cannot hold the wide fp32 tile (Hygon DCU reports
+# 64 KiB per workgroup). Set by _resolve_block_sizes().
+_SMALL_SHARED_MEMORY = False
+
+
 _BLOCK_SIZES_RESOLVED = False
 
 
@@ -2364,10 +2373,13 @@ def _resolve_block_sizes():
     """
     global _fp16_block_size_n, _fp32_block_size_n, _fp32_num_stages
     global _BLOCK_SIZES_RESOLVED
+    global _SMALL_SHARED_MEMORY
     _BLOCK_SIZES_RESOLVED = True
     if not current_platform.is_cuda_alike():
         return
-    if get_max_shared_memory_bytes() > 106496:
+    shared_memory_bytes = get_max_shared_memory_bytes()
+    _SMALL_SHARED_MEMORY = shared_memory_bytes <= 65536
+    if shared_memory_bytes > 106496:
         _fp16_block_size_n = 256
         _fp32_block_size_n = 128
         _fp32_num_stages = 3
