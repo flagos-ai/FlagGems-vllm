@@ -3322,7 +3322,9 @@ _FP8_PERSIST_MIN = int(os.environ.get("GEMS_FP8_DENSE_PERSIST_MIN", "8192"))
 _FP8_LLC_OPT0_MIN = int(os.environ.get("GEMS_FP8_DENSE_LLC_OPT0_MIN", "100000"))
 # The dense path pads only the experts a token actually routes to, so it stays
 # cheap at tiny M; the generic blockwise kernel it replaces was 8-190x slower
-# on the low-M Mixtral shapes (M=4/16: 237 ms), hence the gate defaults open.
+# on the low-M Mixtral shapes (M=4/16: 237 ms).  The gate is open by default;
+# raise GEMS_FP8_DENSE_M to send small batches back to the generic kernel
+# when comparing the two paths.
 _FP8_M_MIN = int(os.environ.get("GEMS_FP8_DENSE_M", "1"))
 _FP8_TWON = int(os.environ.get("GEMS_FP8_DENSE_TWON", "1"))
 _FP8_TWON_PERSIST = int(os.environ.get("GEMS_FP8_DENSE_TWON_PERSIST", "1"))
