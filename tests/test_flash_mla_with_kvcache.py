@@ -258,10 +258,26 @@ def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
     )
 
 
+NVIDIA_HOPPER_SUPPORTED = flaggems_vllm.vendor_name != "nvidia" or (
+    CUDA_AVAILABLE and torch.cuda.get_device_capability()[0] == 9
+)
+
 pytestmark = pytest.mark.flash_mla_with_kvcache
 requires_cuda_reference = pytest.mark.skipif(
+    not (VLLM_AVAILABLE and CUDA_AVAILABLE and NVIDIA_HOPPER_SUPPORTED),
+    reason="vLLM FlashMLA and CUDA (Hopper SM90 on NVIDIA) are required",
+)
+requires_error_contract_env = pytest.mark.skipif(
     not (VLLM_AVAILABLE and CUDA_AVAILABLE),
     reason="vLLM FlashMLA and CUDA are required",
+)
+requires_fp8_kvcache_decoder = pytest.mark.skipif(
+    not (
+        CUDA_AVAILABLE
+        and NVIDIA_HOPPER_SUPPORTED
+        and flaggems_vllm.vendor_name in ("nvidia", "mthreads", "hygon", "metax")
+    ),
+    reason="Requires FP8 KV-cache FlashMLA decoder (Hopper SM90 on NVIDIA)",
 )
 
 
@@ -464,11 +480,7 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
     check_close(triton_lse, cuda_lse, "lse", cos_threshold=0.98)
 
 
-@pytest.mark.skipif(
-    not CUDA_AVAILABLE
-    or flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "hygon", "metax"),
-    reason="covers the MODEL1 decoders on available accelerator devices",
-)
+@requires_fp8_kvcache_decoder
 def test_model1_main_and_extra_cache_capacity():
     device = flaggems_vllm.device
     q = torch.zeros((1, 1, 64, 512), dtype=torch.bfloat16, device=device)
@@ -503,11 +515,7 @@ def test_model1_main_and_extra_cache_capacity():
     )
 
 
-@pytest.mark.skipif(
-    not CUDA_AVAILABLE
-    or flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "hygon", "metax"),
-    reason="exercises packed V32 decode on available accelerator devices",
-)
+@requires_fp8_kvcache_decoder
 def test_v32_padded_pages_and_empty_tiles():
     device = flaggems_vllm.device
     q = torch.zeros((2, 1, 64, 576), device=device, dtype=torch.bfloat16)
@@ -529,11 +537,7 @@ def test_v32_padded_pages_and_empty_tiles():
     gems_assert_equal(lse, ref_lse)
 
 
-@pytest.mark.skipif(
-    not CUDA_AVAILABLE
-    or flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "hygon", "metax"),
-    reason="exercises large and negative V32 FP8 scales on available accelerator devices",
-)
+@requires_fp8_kvcache_decoder
 def test_v32_large_and_negative_scales():
     device = flaggems_vllm.device
     q = torch.zeros((1, 1, 64, 576), device=device, dtype=torch.bfloat16)
@@ -560,11 +564,7 @@ def test_v32_large_and_negative_scales():
     )
 
 
-@pytest.mark.skipif(
-    not CUDA_AVAILABLE
-    or flaggems_vllm.vendor_name not in ("nvidia", "mthreads", "hygon", "metax"),
-    reason="exercises MODEL1 E8M0 zero exponent on available accelerator devices",
-)
+@requires_fp8_kvcache_decoder
 def test_model1_e8m0_zero_exponent():
     device = flaggems_vllm.device
     q = torch.zeros((1, 1, 64, 512), dtype=torch.bfloat16, device=device)
@@ -629,7 +629,7 @@ def test_dense_decode_seq_q1():
     check_close(triton_lse, cuda_lse, "lse")
 
 
-@requires_cuda_reference
+@requires_error_contract_env
 def test_error_v32_rejects_topk_length():
     q = torch.randn(1, 1, 64, 576, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = generate_v32_fp8_kv_cache(4, 64)
@@ -651,7 +651,7 @@ def test_error_v32_rejects_topk_length():
         )
 
 
-@requires_cuda_reference
+@requires_error_contract_env
 def test_error_model1_extra_cache_requires_extra_indices():
     q = torch.randn(1, 1, 64, 512, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = generate_model1_fp8_kv_cache(4, 64)
@@ -673,7 +673,7 @@ def test_error_model1_extra_cache_requires_extra_indices():
         )
 
 
-@requires_cuda_reference
+@requires_error_contract_env
 def test_error_dense_rejects_sparse_only_args():
     q = torch.randn(1, 1, 64, 576, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = torch.randn(4, 64, 1, 576, dtype=torch.bfloat16, device=DEVICE)
@@ -724,7 +724,7 @@ def _sched_meta(**overrides):
         ({"topk": 128}, "sched_meta.config.topk"),
     ],
 )
-@requires_cuda_reference
+@requires_error_contract_env
 def test_error_sched_meta_reuse_mismatch(overrides, message):
     q = torch.empty(1, 1, 64, 512, dtype=torch.bfloat16, device=DEVICE)
     kv_cache = torch.empty(4, 64, 1, 584, dtype=torch.uint8, device=DEVICE)
