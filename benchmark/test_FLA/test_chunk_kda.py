@@ -25,6 +25,7 @@ import torch.nn.functional as F
 import flaggems_vllm
 from benchmark.base import Benchmark
 from benchmark.conftest import Config
+from benchmark.consts import lookup_base_record_ex
 
 try:
     chunk_kda = import_module(
@@ -453,11 +454,46 @@ class ChunkKDABenchmark(Benchmark):
                 metric for metric in self.metrics if metric not in self.BASELINE_METRICS
             ]
             self.to_bench_metrics = self.metrics
-            # base.py still consults Config.base_data for the NV ruler even when
-            # no baseline metric was requested; without a matching row for the
-            # dev shapes it raises instead of reporting latency-only rows, so
-            # drop the inherited baseline file for this benchmark.
-            Config.base_data = None
+            # base.py consults Config.base_data for the NV ruler whenever
+            # torch_op is None, and fails the case when a row has no matching
+            # record.  Keep the file when it covers our shapes so base.py
+            # reports the scaled 'vs Base' speedup; only drop it when no row
+            # matches at all so uncovered dev shapes still time latency-only.
+            if not self._has_nv_baseline():
+                Config.base_data = None
+
+    def _baseline_shape_detail(self, seq_lens, H, D):
+        """Tensor shapes of ``_build_inputs`` without allocating device tensors."""
+        t_total = sum(seq_lens)
+        n = len(seq_lens)
+        args = [torch.Size((1, t_total, H, D))] * 4 + [torch.Size((1, t_total, H))]
+        kwargs = {
+            "scale": 1.0 / math.sqrt(D),
+            "initial_state": torch.Size((n, H, D, D)),
+            "lower_bound": LOWER_BOUND,
+            "A_log": torch.Size((H,)),
+            "dt_bias": torch.Size((H, D)),
+            "cu_seqlens": None if n == 1 else torch.Size((n + 1,)),
+            "chunk_size": 32 if VENDOR == "mthreads" else 16,
+        }
+        return args, kwargs
+
+    def _has_nv_baseline(self):
+        if Config.base_data is None:
+            return False
+        for dtype in self.to_bench_dtypes:
+            for shape in self.shapes:
+                *seq_lens, h, d = shape
+                rec, _ = lookup_base_record_ex(
+                    Config.base_data,
+                    self.op_name,
+                    dtype,
+                    self._baseline_shape_detail(seq_lens, h, d),
+                    self.base_variant,
+                )
+                if rec is not None and rec.get("latency_ms") is not None:
+                    return True
+        return False
 
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
@@ -616,6 +652,18 @@ class ChunkKDACumulativeGBenchmark(ChunkKDABenchmark):
     log2 gate and an already sigmoided beta, so the intra kernel does no gate
     work at all.
     """
+
+    def _baseline_shape_detail(self, seq_lens, H, D):
+        t_total = sum(seq_lens)
+        n = len(seq_lens)
+        args = [torch.Size((1, t_total, H, D))] * 4 + [torch.Size((1, t_total, H))]
+        kwargs = {
+            "scale": 1.0 / math.sqrt(D),
+            "initial_state": torch.Size((n, H, D, D)),
+            "cu_seqlens": None if n == 1 else torch.Size((n + 1,)),
+            "chunk_size": 32 if VENDOR == "mthreads" else 16,
+        }
+        return args, kwargs
 
     def _build_inputs(self, seq_lens, H, D, dtype):
         q, k, v, g, beta, kwargs = super()._build_inputs(seq_lens, H, D, dtype)
