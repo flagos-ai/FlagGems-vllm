@@ -30,16 +30,17 @@ from flaggems_vllm.ops.gemma4_fused_routing_kernel_triton import (
 )
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
-_HAS_LAYOUT = has_triton_tle_attrs(
-    ("gpu.set_layout", "gpu.BlockEncoding", "gpu.SlicedEncoding"), 3, 6, 0
+try:
+    import triton.experimental.tle as tle_api
+except ImportError:
+    tle_api = None
+
+_HAS_LAYOUT = callable(getattr(tle_api, "is_tle_supported", None)) and (
+    tle_api.is_tle_supported("gpu.set_layout")
 )
 if _HAS_LAYOUT:
     import triton.experimental.tle.language as tle
-    from triton._C.libtriton import ir
-
-    _HAS_LAYOUT = hasattr(ir.builder, "ensure_ttg_layout_attrs")
 else:
     tle = None
 
