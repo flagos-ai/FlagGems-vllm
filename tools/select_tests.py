@@ -95,8 +95,28 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 )
 
 
-# Some existing tests do not follow the source-stem naming convention, so keep
-# a small explicit map here to avoid missing those tests.
+MARLIN_BACKEND_SOURCES = {
+    vendor: f"src/flaggems_vllm/runtime/backend/_{vendor}/ops/fused_marlin_moe.py"
+    for vendor in ("hygon", "metax", "mthreads", "nvidia", "thead")
+}
+
+
+def marlin_source(path: str) -> str:
+    # The kernels and packers are tested through their vendor's registered op.
+    if (
+        path.startswith("src/flaggems_vllm/runtime/backend/_")
+        and "/ops/marlin_moe/" in path
+    ):
+        return path.split("/marlin_moe/", 1)[0] + "/fused_marlin_moe.py"
+    return path
+
+
+MARLIN_BENCHMARKS = {
+    precision: f"benchmark/test_fused_marlin_moe_{precision}.py"
+    for precision in ("w4a16_int4", "w4a16_mxfp4", "w8a16_int8", "w8a16_fp8")
+}
+
+# Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
@@ -304,6 +324,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
     ],
     "src/flaggems_vllm/ops/rotary_embedding.py": ["tests/test_apply_rotary_pos_emb.py"],
     "src/flaggems_vllm/ops/fused_moe.py": ["tests/test_fused_experts_impl.py"],
+    **{
+        path: ["tests/test_fused_marlin_moe.py"]
+        for path in MARLIN_BACKEND_SOURCES.values()
+    },
     "src/flaggems_vllm/ops/fused_marlin_moe.py": ["tests/test_fused_marlin_moe.py"],
     "src/flaggems_vllm/ops/sparse_attention.py": ["tests/test_flash_attention.py"],
     "src/flaggems_vllm/ops/quant.py": ["tests/test_quant.py"],
@@ -333,6 +357,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_q.py": [
         "tests/test_fused_q_hygon.py",
+        "tests/test_fused_q_contract.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/fused_q.py": [
+        "tests/test_fused_q_metax.py",
         "tests/test_fused_q_contract.py",
     ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
@@ -516,10 +544,14 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_fused_moe_int8_w8a16.py",
         "benchmark/test_fused_moe_w8a16.py",
     ],
-    "src/flaggems_vllm/ops/fused_marlin_moe.py": [
-        "benchmark/test_fused_marlin_moe_w8a16_fp8.py",
-        "benchmark/test_fused_marlin_moe_w8a16_int8.py",
-    ],
+    **{
+        path: list(MARLIN_BENCHMARKS.values())
+        for path in (
+            MARLIN_BACKEND_SOURCES["hygon"],
+            MARLIN_BACKEND_SOURCES["thead"],
+        )
+    },
+    "src/flaggems_vllm/ops/fused_marlin_moe.py": list(MARLIN_BENCHMARKS.values()),
     "src/flaggems_vllm/ops/sparse_attention.py": [
         "benchmark/test_sparse_attention.py",
     ],
@@ -553,6 +585,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_hygon/ops/fused_q.py": [
         "benchmark/test_fused_q.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/fused_q.py": [
+        "benchmark/test_fused_q.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/fused_q.py": [
         "benchmark/test_fused_q.py",
     ],
@@ -562,6 +597,21 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
+    ],
+    **{
+        path: [
+            MARLIN_BENCHMARKS["w4a16_int4"],
+            MARLIN_BENCHMARKS["w8a16_fp8"],
+        ]
+        for path in (
+            MARLIN_BACKEND_SOURCES["metax"],
+            MARLIN_BACKEND_SOURCES["mthreads"],
+        )
+    },
+    MARLIN_BACKEND_SOURCES["nvidia"]: [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w4a16_mxfp4"],
+        MARLIN_BENCHMARKS["w8a16_fp8"],
     ],
     "src/flaggems_vllm/runtime/backend/_thead/ops/fused_moe.py": [
         "benchmark/test_fused_moe.py",
@@ -632,11 +682,17 @@ def matching_targets_for_stem(stem: str, targets: set[str], root: str) -> list[s
 
 
 def tests_for_source(path: str, tests: set[str]) -> list[str]:
+    path = marlin_source(path)
     if path in EXPLICIT_SOURCE_TO_TESTS:
         return [test for test in EXPLICIT_SOURCE_TO_TESTS[path] if test in tests]
 
     if path.startswith("src/flaggems_vllm/ops/mhc/"):
         return ["tests/test_mhc_ops.py"] if "tests/test_mhc_ops.py" in tests else []
+
+    if path.startswith(
+        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megamhc/"
+    ):
+        return ["tests/test_megamhc.py"] if "tests/test_megamhc.py" in tests else []
 
     is_shared_operator = path.startswith("src/flaggems_vllm/ops/")
     is_backend_operator = path.startswith("src/flaggems_vllm/runtime/backend/_") and (
@@ -650,6 +706,7 @@ def tests_for_source(path: str, tests: set[str]) -> list[str]:
 
 
 def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
+    path = marlin_source(path)
     if path in EXPLICIT_SOURCE_TO_BENCHMARKS:
         return [
             benchmark
@@ -663,6 +720,15 @@ def benchmarks_for_source(path: str, benchmarks: set[str]) -> list[str]:
     if path.startswith("src/flaggems_vllm/ops/mhc/"):
         return (
             ["benchmark/test_mhc.py"] if "benchmark/test_mhc.py" in benchmarks else []
+        )
+
+    if path.startswith(
+        "src/flaggems_vllm/runtime/backend/_nvidia/hopper/mega/megamhc/"
+    ):
+        return (
+            ["benchmark/test_megamhc.py"]
+            if "benchmark/test_megamhc.py" in benchmarks
+            else []
         )
 
     is_shared_operator = path.startswith("src/flaggems_vllm/ops/")

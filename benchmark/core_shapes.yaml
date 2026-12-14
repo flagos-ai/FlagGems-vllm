@@ -899,6 +899,32 @@ flash_mla_sparse_fwd_w8a8:
     - [12, 64, 512, 1114624, 1, 640, 512, false, false, 17]
     - [12, 64, 512, 98816, 1, 8320, 512, false, false, 18]
     - [4112, 64, 512, 66048, 1, 128, 512, false, false, 19]
+qsa_compress_groups_with_ratio:
+  shapes:
+    # Qwen3.8-Flash-Next-FP8-p32768d1024 production captures as (rows, requests).
+    # Per-request query/history lengths are not specified, so rows is split
+    # evenly across requests and history is set to zero.
+    - [16384, 8]
+    - [162, 64]
+    - [16384, 6]
+    - [16384, 7]
+    - [208, 64]
+    - [231, 64]
+    - [16384, 1]
+    - [16384, 2]
+    - [16384, 3]
+    - [16384, 4]
+    - [16384, 62]
+    - [16384, 69]
+    - [16384, 101]
+    - [16384, 131]
+    - [16384, 159]
+    - [16384, 187]
+    - [16384, 216]
+    - [16384, 250]
+    - [3263, 256]
+    - [85, 63]
+  shape_desc: "rows, requests"
 ple_gate_norm:
   shape_desc: tokens,branches,hidden
   shapes:
