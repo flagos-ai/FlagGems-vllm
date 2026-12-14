@@ -26,6 +26,11 @@ import triton.language as tl
 from triton.language import core as tl_core
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from flaggems_vllm.runtime.backend._mthreads.ops._block_fp8_bmm import (
+    _o_proj_bmm_kernel,
+    _tile_config,
+)
+
 # ============================================================================
 # Constants
 # ============================================================================
@@ -229,11 +234,19 @@ def _produce(
                     tle.gpu.barrier_arrive(producer_sync[0], phaseIdx=sync_phase)
                     tle.gpu.barrier_wait(producer_sync[0], phaseIdx=sync_phase)
                     sync_phase = 1 - sync_phase
+                # Einsum's activation is token-major, but its scales are
+                # head-major. Generic BMM uses matching layouts for both.
+                if BLOCK_SCALE_FMA:
+                    scale_row = batch * m + m_tile * BLOCK_M
+                    scale_col = k_block0
+                else:
+                    scale_row = row0
+                    scale_col = x_k_block0
                 tle.gpu.copy(
                     x_scale_desc,
                     row_scales,
                     (BLOCK_M, ROW_SCALE_PAD),
-                    (row0, x_k_block0),
+                    (scale_row, scale_col),
                     barrier=row_scales_full[0],
                 )
                 row_scales_phase = 1 - row_scales_phase
@@ -358,35 +371,45 @@ def _consume(
         if BLOCK_SCALE_FMA:
             # Multiply each 128-wide partial by its own scales before reusing
             # its activation tile. This also preserves zero and signed scales.
-            # Fetch the next K block's scales before waiting for the current SQMMA.
-            row, weights = _block_scales(
-                batch_x_scale,
-                y_scale_ptrs,
-                staged_row_scales,
-                k_block0,
-                0,
-                row_scale_offsets,
-                x_scale_stride_k,
-                y_scale_stride_k,
-                N_SLICES,
-                STAGE_ROW_SCALES,
-            )
+            # Only global scale loads need a one-block lookahead. For staged
+            # rows, carrying two sets of scales increases register pressure.
+            if not STAGE_ROW_SCALES:
+                row, weights = _block_scales(
+                    batch_x_scale,
+                    y_scale_ptrs,
+                    staged_row_scales,
+                    k_block0,
+                    0,
+                    row_scale_offsets,
+                    x_scale_stride_k,
+                    y_scale_stride_k,
+                    N_SLICES,
+                    STAGE_ROW_SCALES,
+                )
             for it in tl.range(0, UNIT_K_BLOCKS // STAGES, num_stages=1):
                 for s in tl.static_range(0, STAGES):
                     k_block = k_block0 + it * STAGES + s
-                    next_k = tl.minimum(k_block + 1, k_block0 + UNIT_K_BLOCKS - 1)
-                    next_row, next_weights = _block_scales(
+                    load_k = (
+                        k_block
+                        if STAGE_ROW_SCALES
+                        else tl.minimum(k_block + 1, k_block0 + UNIT_K_BLOCKS - 1)
+                    )
+                    loaded_row, loaded_weights = _block_scales(
                         batch_x_scale,
                         y_scale_ptrs,
                         staged_row_scales,
-                        next_k,
-                        next_k - k_block0,
+                        load_k,
+                        load_k - k_block0,
                         row_scale_offsets,
                         x_scale_stride_k,
                         y_scale_stride_k,
                         N_SLICES,
                         STAGE_ROW_SCALES,
                     )
+                    if STAGE_ROW_SCALES:
+                        factors = ()
+                        for p in tl.static_range(N_SLICES):
+                            factors += (loaded_row * loaded_weights[p],)
                     step = _pipe_step((group + it) * STAGES + s)
                     stage = operands.wait(step)
                     if ORDERED:
@@ -407,11 +430,10 @@ def _consume(
                     new_accs = ()
                     for p in tl.static_range(N_SLICES):
                         block = tle.gpu.wgmma_wait(0, pending[p])
-                        new_accs = new_accs + (
-                            tl.fma(block, (row * weights[p])[:, None], accs[p]),
-                        )
-                    row = next_row
-                    weights = next_weights
+                        scale = factors[p] if STAGE_ROW_SCALES else row * weights[p]
+                        new_accs += (tl.fma(block, scale[:, None], accs[p]),)
+                    if not STAGE_ROW_SCALES:
+                        row, weights = loaded_row, loaded_weights
                     accs = new_accs
                     operands.release(step)
             results = accs
@@ -808,8 +830,10 @@ def gemv_fp8(
 ):
     """BLOCK_N columns of one row and batch per program, K in spans of K_BLOCKS
     scale blocks."""
-    batch = tl.program_id(1)
-    row = tl.program_id(2)
+    # Interleaved FP8 inputs can span more than 2**31 elements. Widen before
+    # multiplying by the strides so the address calculation cannot wrap.
+    batch = tl.program_id(1).to(tl.int64)
+    row = tl.program_id(2).to(tl.int64)
     x += row * x_stride_m + batch * x_stride_b
     x_scale += row * x_scale_stride_m + batch * x_scale_stride_b
     y += batch * y_stride_b
@@ -1191,13 +1215,66 @@ def _tme_ready(t):
     return t if t.is_contiguous() and t.data_ptr() % 16 == 0 else t.contiguous()
 
 
+@lru_cache(maxsize=128)
+def _einsum_launch(device, batch, m, k, strides):
+    # Only aligned E4M3/FP32/BF16 signatures reach here. Strides (including
+    # singleton dimensions) are scalar JIT arguments. Never retain tensors,
+    # descriptors or stream handles in the cache.
+    return {}
+
+
+def _einsum_record(x, xs, y, ys, z):
+    batch, m, k = x.shape
+    if (
+        not (1 <= m <= 16 or m in (128, 4096))
+        or (batch, k) not in ((8, 4096), (16, 7168))
+        or y.shape[1] != 1024
+        or z.dtype != torch.bfloat16
+        or x.dtype != torch.float8_e4m3fn
+        or y.dtype != torch.float8_e4m3fn
+        or xs.dtype != torch.float32
+        or ys.dtype != torch.float32
+    ):
+        return None
+
+    # Import lazily: the projection modules also use the kernels in this file.
+    from .dsv41_o_proj import _device_capability
+
+    device = x.device.index
+    if (
+        _device_capability(device) != (3, 1)
+        or _num_sms(device) != 60
+        or not x.transpose(0, 1).is_contiguous()
+        or not z.transpose(0, 1).is_contiguous()
+        or not xs.is_contiguous()
+        or not y.is_contiguous()
+        or not ys.is_contiguous()
+    ):
+        return None
+    tensors = (x, xs, y, ys, z)
+    if any(t.data_ptr() % 16 for t in tensors):
+        return None
+    return _einsum_launch(device, batch, m, k, tuple(t.stride() for t in tensors))
+
+
+def _launch_einsum(record, kernel, grid, args, options):
+    from .deep_gemm_fp8_o_proj import _current_stream, _dispatch, _launch_hooks_absent
+
+    # A profiler may have attached since the signature was first compiled.
+    if not _launch_hooks_absent():
+        kernel[grid](*args, **options)
+        return
+    _dispatch(kernel, grid, args, options, record, "einsum", _current_stream())
+
+
 def w8a8_block_fp8_bmm(
     x, y, xs, ys, block_size=[128, 128], z=None, output_dtype=torch.bfloat16
 ):
     """``z[B,M,N] = x[B,M,K] @ y[B,N,K]^T`` with 128x128 block scales
     ``xs[B,M,K/128]`` and ``ys[B,N/128,K/128]``.
 
-    The TME descriptors address y as [B*N, K], and x (with xs) either as
+    The tiled path reads strided inputs directly. On the TLE path,
+    TME descriptors address y as [B*N, K], and x (with xs) either as
     [B*M, K] when batch-major or as [M, B*K] when it is an [M,B,K] tensor seen
     through ``transpose(0, 1)``, as ``fp8_einsum`` passes it.  Any other layout
     is copied first.  ``z`` may be strided along B and M."""
@@ -1220,9 +1297,27 @@ def w8a8_block_fp8_bmm(
         return z
     if k == 0:
         return z.zero_()
+    if torch.musa.current_device() != x.device.index:
+        with torch.musa.device(x.device):
+            return w8a8_block_fp8_bmm(x, y, xs, ys, block_size, z, output_dtype)
     k_blocks = k // BLOCK_K.value
-    y = _tme_ready(y)
-    if m == 1 or not _has_tile_config(m, n, k_blocks, batch):
+    record = _einsum_record(x, xs, y, ys, z)
+    if record is not None and m in (128, 4096):
+        from .dsv41_o_proj import _prefill_backend
+
+        prefill = _prefill_backend(x.device.index)
+        if prefill is not None:
+            # Short batches use five narrow slices, long ones a persistent
+            # two-stage pipeline. Neither changes the generic TLE wave limit.
+            launch = prefill.prepare_prefill_bmm(
+                x, y, xs, ys, z.transpose(0, 1), interleaved=True
+            )
+            _launch_einsum(record, *launch)
+            return z
+        record = None
+    # On the measured S5000 decode shapes a 16x64 dot beats even cached GEMV.
+    if record is None and m == 1 and k <= 4096:
+        y = _tme_ready(y)
         x = x if x.stride(-1) == 1 else x.contiguous()
         xs = xs if xs.stride(-1) == 1 else xs.contiguous()
         gemv_fp8[(n // GEMV_BLOCK_N, batch, m)](
@@ -1247,6 +1342,46 @@ def w8a8_block_fp8_bmm(
             num_warps=8,
         )
         return z
+    # The TLE wave limit can reject every tile on long prefills. Keep
+    # matrix reuse in that case. Small batches also avoid TME descriptor
+    # setup, scale repacking and split-K workspace with this strided kernel.
+    if m <= 512 or not _has_tile_config(m, n, k_blocks, batch):
+        bm, bn, group_m, warps, stages = _tile_config(m, n)
+        # One 16-row tile along M is faster without software pipelining on
+        # the aligned S5000 decode shapes. Keep projection defaults intact.
+        if record is not None and m <= 16:
+            stages = 1
+        grid = (triton.cdiv(m, bm) * (n // bn), batch)
+        args = (
+            x,
+            xs,
+            y,
+            ys,
+            z,
+            m,
+            *x.stride(),
+            *xs.stride(),
+            *y.stride(),
+            *ys.stride(),
+            *z.stride(),
+        )
+        options = dict(
+            N=n,
+            K=k,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=BLOCK_K.value,
+            GROUP_M=group_m,
+            num_warps=warps,
+            num_stages=stages,
+        )
+        if record is None:
+            _o_proj_bmm_kernel[grid](*args, **options)
+        else:
+            _launch_einsum(record, _o_proj_bmm_kernel, grid, args, options)
+        return z
+
+    y = _tme_ready(y)
     interleaved = (
         batch > 1 and x.transpose(0, 1).is_contiguous() and x.data_ptr() % 16 == 0
     )
