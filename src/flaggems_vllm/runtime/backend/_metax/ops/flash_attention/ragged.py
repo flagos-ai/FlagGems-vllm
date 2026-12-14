@@ -320,7 +320,7 @@ def maybe_repack(
         params.block_size == 16
         and params.h_hk_ratio == 4
         and params.d == 256
-        and params.q_ptr.dtype == torch.bfloat16
+        and params.q_ptr.dtype in (torch.bfloat16, torch.float16)
         and max_seqlen_q >= 1024
         and total_q >= 8192
     ):

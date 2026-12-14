@@ -556,6 +556,28 @@ else:
 PY
 }
 
+# Check whether at least one configured FlagGems PEP 503 index is reachable.
+# Normalize trailing slashes because Nexus returns HTTP 404 on `/simple`
+# without a trailing `/` while `/simple/` and `/simple/<pkg>/` return 200.
+flag_gems_indexes_reachable() {
+  "${PYTHON_BIN}" - "${FLAG_GEMS_INDEX}" "${FLAG_GEMS_FALLBACK_INDEX}" <<'PY' >/dev/null 2>&1
+import sys
+import urllib.request
+
+urls = [u.strip() for u in sys.argv[1:] if u and u.strip()]
+for _attempt in range(2):
+    for raw_url in urls:
+        base = raw_url.rstrip("/")
+        for probe_url in (f"{base}/", f"{base}/flag-gems/"):
+            try:
+                urllib.request.urlopen(probe_url, timeout=5).close()
+                sys.exit(0)
+            except Exception:
+                pass
+sys.exit(1)
+PY
+}
+
 # Report whether the installed flagtree satisfies the pinned BACKEND_FLAGTREE.
 # Prints "ok|<version>" (installed, and not older than the pin), "old|<version>"
 # or "none|".
@@ -1204,22 +1226,8 @@ main() {
         "${fg_state#*|}" "${FLAG_GEMS_VERSION}"
     fi
     if [ "${NO_VENV}" = "1" ] && [ "${DRY_RUN}" != "1" ] \
-        && ! "${PYTHON_BIN}" - "${FLAG_GEMS_INDEX}" "${FLAG_GEMS_FALLBACK_INDEX}" <<'PY' >/dev/null 2>&1
-import sys, urllib.request
-
-for _attempt in range(2):
-    for url in sys.argv[1:]:
-        if not url:
-            continue
-        try:
-            urllib.request.urlopen(url, timeout=5).close()
-            sys.exit(0)
-        except Exception:
-            pass
-sys.exit(1)
-PY
-    then
-      warn "${FLAG_GEMS_INDEX} is unreachable; installing flag-gems from mirror (${MIRROR})"
+        && ! flag_gems_indexes_reachable; then
+      warn "FlagGems indexes (${FLAG_GEMS_INDEX}${FLAG_GEMS_FALLBACK_INDEX:+, ${FLAG_GEMS_FALLBACK_INDEX}}) are unreachable; installing flag-gems from mirror (${MIRROR})"
       install_packages --index-mode=mirror --no-deps \
         "flag-gems" \
         --constraint "${CONSTRAINTS_FILE}"
