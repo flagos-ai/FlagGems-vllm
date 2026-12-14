@@ -26,6 +26,7 @@ shorter sequences and the 32-head EP-sharded variant.
 """
 
 import importlib
+import inspect
 import os
 
 import pytest
@@ -447,8 +448,21 @@ def test_chunk_kda_fwd_with_cumulative_g():
 
 @pytest.mark.chunk_kda_with_fused_gate_fwd
 def test_chunk_kda_with_fused_gate_fwd():
+    kda = _vllm_kda()
+    # Only vendors whose signature accepts it get the bounded keyword:
+    # Ascend/Hygon do not expose ``lower_bound`` at all, and the MetaX vendor
+    # kernel trips ``maca.shfl.sync`` when it is forwarded.
+    _fused_kwargs = {}
+    if base.vendor_name != "metax":
+        try:
+            _params = inspect.signature(kda.chunk_kda_with_fused_gate_fwd).parameters
+        except (TypeError, ValueError):
+            _params = {}
+        if "lower_bound" in _params:
+            _fused_kwargs["lower_bound"] = -5.0
+
     def _official(q, k, v, raw_g, raw_beta, a_log, g_bias, scale, h0):
-        return _vllm_kda().chunk_kda_with_fused_gate_fwd(
+        return kda.chunk_kda_with_fused_gate_fwd(
             q,
             k,
             v,
@@ -459,7 +473,7 @@ def test_chunk_kda_with_fused_gate_fwd():
             scale,
             h0,
             False,
-            lower_bound=-5.0,
+            **_fused_kwargs,
         )
 
     def _gems(q, k, v, raw_g, raw_beta, a_log, g_bias, scale, h0):
