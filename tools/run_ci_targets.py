@@ -180,15 +180,19 @@ def main() -> int:
             print(
                 f"Not approved for {args.backend} ({kind}):",
                 json.dumps(dropped, ensure_ascii=False),
+                flush=True,
             )
 
     commands = build_commands(targets)
     if not commands:
-        print(f"No approved tests or benchmarks for backend {args.backend}.")
+        print(
+            f"No approved tests or benchmarks for backend {args.backend}.",
+            flush=True,
+        )
         return 0
 
     for command in commands:
-        print("Running:", json.dumps(command, ensure_ascii=False))
+        print("Running:", json.dumps(command, ensure_ascii=False), flush=True)
         if not args.dry_run:
             subprocess.run(command, cwd=args.repo_root, check=True)
     return 0

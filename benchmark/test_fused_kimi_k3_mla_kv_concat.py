@@ -61,7 +61,7 @@ class KVConcatBenchmark(Benchmark):
         self.native_op = None
         self.native_reason = "native timing disabled by --metrics"
         if "latency_base" in self.to_bench_metrics:
-            self.native_op = workload.native()
+            self.native_op = workload.native(self.device)
             self.native_reason = workload.NATIVE_UNAVAILABLE_REASON
         self.row_native_reason = None
 

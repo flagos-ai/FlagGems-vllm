@@ -16,7 +16,21 @@ import importlib
 
 import torch
 
-from flaggems_vllm.ops.mhc.mhc_pre_broadcast import derive_fn_broadcast
+
+def derive_fn_broadcast(fn: torch.Tensor, hc_mult: int) -> torch.Tensor:
+    """Local copy of flaggems_vllm.ops.mhc.mhc_pre_broadcast.derive_fn_broadcast.
+
+    baseline/ files must not import flaggems_vllm: the NV collection
+    container only has the baseline/ directory on its path, not the
+    installed flaggems_vllm package, so this import fails there
+    (ModuleNotFoundError: No module named 'flaggems_vllm') and the whole
+    module gets skipped. Keep this identical to the flaggems_vllm version
+    so baseline inputs still match the benchmark.
+    """
+    hc_mult3, hc_hidden_size = fn.shape
+    hidden_size = hc_hidden_size // hc_mult
+    return fn.view(hc_mult3, hc_mult, hidden_size).sum(dim=1).contiguous()
+
 
 OP_NAME = "mhc_pre_broadcast"
 DTYPES = [torch.bfloat16]
@@ -63,6 +77,44 @@ _NATIVE_MODULE = "vllm.model_executor.kernels.mhc.tilelang"
 _NATIVE_ATTR = "mhc_pre_broadcast_tilelang"
 
 
+def _wrap_vllm_native(op):
+    """vLLM's mhc_pre_broadcast_tilelang needs BOTH the full `fn` (passed
+    positionally -- used to derive hc_mult and for shape assertions) and
+    the broadcast-derived `fn_broadcast` (passed by keyword -- the actual
+    broadcast fast-path tensor). n_splits also sits before norm_weight
+    positionally, so norm_weight/fn_broadcast must both be keyword args.
+    See vllm/model_executor/kernels/mhc/tilelang.py."""
+
+    def _adapter(
+        residual,
+        fn_broadcast,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_weight,
+        fn,
+    ):
+        return op(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            norm_weight=norm_weight,
+            fn_broadcast=fn_broadcast,
+        )
+
+    return _adapter
+
+
 def native():
     """Resolve the NV-native mhc_pre_broadcast_tilelang kernel; None if
     unavailable. Unlike the pytest benchmark, this baseline does not fall
@@ -74,7 +126,7 @@ def native():
     except ImportError:
         return None
     op = getattr(mod, _NATIVE_ATTR, None)
-    return op if callable(op) else None
+    return _wrap_vllm_native(op) if callable(op) else None
 
 
 def grid():
@@ -106,6 +158,9 @@ def build_inputs(binding, dtype, device):
 
     # Same positional order as mhc_pre_broadcast / the pytest benchmark's
     # get_input_iter; a vendor-native callable must accept this same order.
+    # `fn` is passed only via kwargs (below) because flaggems_vllm's own
+    # mhc_pre_broadcast does not take it; _wrap_vllm_native's adapter picks
+    # it up positionally for the vLLM-native call.
     args = (
         residual,
         fn_broadcast,
@@ -118,7 +173,7 @@ def build_inputs(binding, dtype, device):
         _SINKHORN_REPEAT,
         norm_weight,
     )
-    return args, {}
+    return args, {"fn": fn}
 
 
 def key_shape(binding):
@@ -134,8 +189,14 @@ def config(binding, dtype):
     return {
         "inputs": {
             "residual": {"shape": [n, hidden_size], "dtype": dt},
-            "fn_broadcast": {
+            "fn": {
                 "shape": [hc_mult3, hc_mult * hidden_size],
+                "dtype": "torch.float32",
+                "note": "full (unbroadcast) fn; required positionally by "
+                "mhc_pre_broadcast_tilelang",
+            },
+            "fn_broadcast": {
+                "shape": [hc_mult3, hidden_size],
                 "dtype": "torch.float32",
                 "note": "derived from fn via derive_fn_broadcast(fn, hc_mult)",
             },
