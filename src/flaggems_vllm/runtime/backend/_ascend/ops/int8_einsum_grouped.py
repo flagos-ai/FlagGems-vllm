@@ -239,10 +239,18 @@ def _split_cube_kernel(
     k_groups: tl.constexpr = K_DIM // _SCALE_GROUP
     l1_chunks: tl.constexpr = K_DIM // _L1_CHUNK_K
     with al.scope(core_mode="cube"):
-        a_l1_0 = tle.dsa.alloc([_K_BLOCKS, BN // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        a_l1_1 = tle.dsa.alloc([_K_BLOCKS, BN // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        b_l1_0 = tle.dsa.alloc([_K_BLOCKS, BM // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
-        b_l1_1 = tle.dsa.alloc([_K_BLOCKS, BM // 16, 16, 32], tl.int8, tle.dsa.ascend.L1)
+        a_l1_0 = tle.dsa.alloc(
+            [_K_BLOCKS, BN // 16, 16, 32], tl.int8, tle.dsa.ascend.L1
+        )
+        a_l1_1 = tle.dsa.alloc(
+            [_K_BLOCKS, BN // 16, 16, 32], tl.int8, tle.dsa.ascend.L1
+        )
+        b_l1_0 = tle.dsa.alloc(
+            [_K_BLOCKS, BM // 16, 16, 32], tl.int8, tle.dsa.ascend.L1
+        )
+        b_l1_1 = tle.dsa.alloc(
+            [_K_BLOCKS, BM // 16, 16, 32], tl.int8, tle.dsa.ascend.L1
+        )
         c_l0_0 = tle.dsa.alloc(
             [BM // 16, BN // 16, 16, 16], tl.int32, tle.dsa.ascend.L0C
         )
@@ -676,10 +684,7 @@ def _mix_vec_transposed(
                 p_cur = tl.load(p_bank + vn[:, None] * BM + vm[None, :])
                 for ks in tl.static_range(3):
                     p_nxt = tl.load(
-                        p_bank
-                        + (ks + 1) * tile_elems
-                        + vn[:, None] * BM
-                        + vm[None, :]
+                        p_bank + (ks + 1) * tile_elems + vn[:, None] * BM + vm[None, :]
                     )
                     scale = al.extract_slice(scales, [g_base + ks, 0], [1, BM], [1, 1])
                     acc = tl.fma(p_cur.to(tl.float32), scale, acc)
