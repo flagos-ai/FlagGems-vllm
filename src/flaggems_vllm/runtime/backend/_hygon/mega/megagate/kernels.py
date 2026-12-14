@@ -299,6 +299,7 @@ def _project_grouped(
     SPLITS: tl.constexpr,
     ALIGNED: tl.constexpr,
     CLAMP_TAIL_ROWS: tl.constexpr = False,
+    PREFETCH_X: tl.constexpr = False,
 ):
     # Grouped GEMM addressing follows FlagGems' Hygon mm projection.
     if ALIGNED:
@@ -307,7 +308,7 @@ def _project_grouped(
     else:
         aligned_rows = rows
         aligned_experts = experts
-    if CLAMP_TAIL_ROWS:
+    if CLAMP_TAIL_ROWS or PREFETCH_X:
         # The output stores still mask the tail. Clamp the input rows once
         # to keep the GEMM loop's loads unmasked.
         aligned_rows = tl.minimum(rows, T - 1)
@@ -315,6 +316,17 @@ def _project_grouped(
     x_ptr = X + aligned_rows[:, None] * H + k[None, :]
     w_ptr = W + k[:, None] + aligned_experts[None, :] * H
     acc = tl.full((BM, BN), 0, tl.float32)
+    if PREFETCH_X:
+        # Carry the activation tile across iterations so its load can overlap
+        # the next weight load without adding a second shared-memory stage.
+        steps: tl.constexpr = H // (SPLITS * BK)
+        x = tl.load(x_ptr)
+        for step in tl.range(steps - 1, loop_unroll_factor=1):
+            w = tl.load(w_ptr + step * BK)
+            acc = tl.dot(x, w, acc, allow_tf32=False)
+            x = tl.load(x_ptr + (step + 1) * BK)
+        w = tl.load(w_ptr + (steps - 1) * BK)
+        return tl.dot(x, w, acc, allow_tf32=False)
     for step in tl.range(H // (SPLITS * BK), loop_unroll_factor=1):
         if CLAMP_TAIL_ROWS:
             x = tl.load(x_ptr + step * BK)
@@ -345,11 +357,38 @@ def _project_experts(
         # The Qwen 64x64 tile uses unmasked loads even for the last rows.
         clamp: tl.constexpr = BM == 64 and BN == 64 and GROUP_M == 2
         return _project_grouped(
-            X, W, rows, experts, T, 0, H, BM, BN, BK, 1, True, clamp
+            X,
+            W,
+            rows,
+            experts,
+            T,
+            0,
+            H,
+            BM,
+            BN,
+            BK,
+            1,
+            True,
+            clamp,
+            PREFETCH_X=ACTIVATION_ORDER == "prefetch_x",
         )
-    return _project_tile(
-        X, W, rows, experts, T, 0, H, 1, BM, BN, BK, TRANSPOSE, UNROLL, ACTIVATION_ORDER
-    )
+    else:
+        return _project_tile(
+            X,
+            W,
+            rows,
+            experts,
+            T,
+            0,
+            H,
+            1,
+            BM,
+            BN,
+            BK,
+            TRANSPOSE,
+            UNROLL,
+            ACTIVATION_ORDER,
+        )
 
 
 @triton.jit

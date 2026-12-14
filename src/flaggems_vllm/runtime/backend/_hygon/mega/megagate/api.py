@@ -142,7 +142,16 @@ def _select_long_qwen_tile(tokens, experts):
         # Group rows by expert tile to reuse the weights for medium batches.
         if tokens < 1536:
             return _grouped_tile(32, 128, 32)._replace(group_m=16)
-        return _Tile(64, 128, 1, 4, route_rows=64, prune=True, group_m=32)
+        return _Tile(
+            64,
+            128,
+            1,
+            4,
+            route_rows=64,
+            prune=True,
+            group_m=32,
+            activation_order="prefetch_x",
+        )
     if tokens <= 5120:
         return _Tile(
             128,
