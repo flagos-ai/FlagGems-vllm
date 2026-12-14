@@ -84,6 +84,23 @@ def get_device_capability() -> tuple[int, int]:
 # Verified per vendor: metax C550 / MACA 3.8.1 / triton 3.6.0+metax.
 _FP8_E4M3_KERNEL_VENDORS = frozenset({"metax"})
 
+# Vendors whose triton port lowers f32 MMA and f16 MMA with an f32
+# accumulator, but not ``tl.dot(..., out_dtype=float16)``.  On those backends
+# the explicit fp16 accumulator fails in ConvertTritonGPUToLLVM, so callers
+# fall back to an fp32 accumulation that is cast afterwards.
+# Verified per vendor: metax C550 / MACA 3.8.1 / triton 3.6.0+metax.
+_F16_ACC_DOT_UNSUPPORTED_VENDORS = frozenset({"metax"})
+
+
+@lru_cache(maxsize=1)
+def kernel_supports_f16_accum_dot() -> bool:
+    """Whether triton kernels can lower ``tl.dot(..., out_dtype=float16)``."""
+    if not torch_device_fn.is_available():
+        return True
+    from flaggems_vllm.runtime import device
+
+    return device.vendor_name not in _F16_ACC_DOT_UNSUPPORTED_VENDORS
+
 
 @lru_cache(maxsize=1)
 def kernel_supports_fp8_e4m3() -> bool:
