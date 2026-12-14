@@ -20,6 +20,7 @@ buffer-pointer specialization.
 """
 
 from contextlib import nullcontext
+from functools import lru_cache
 
 import torch
 import triton
@@ -99,6 +100,16 @@ def _silu_mul_quant_autotuned(
     )
 
 
+def _silu_grid(meta):
+    return (meta["M"] // meta["BR"], meta["N"] // (2 * meta["GROUP_SIZE"] * meta["BG"]))
+
+
+_launch_tuned_silu = _silu_mul_quant_autotuned.bind(
+    _silu_grid, tensor_arg_count=3, enable_fp_fusion=False
+)
+_device_name = lru_cache(maxsize=None)(torch_device_fn.get_device_name)
+
+
 def silu_mul_per_token_group_quant_fp8_colmajor(
     input: torch.Tensor,
     output: torch.Tensor | None = None,
@@ -137,9 +148,7 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
                 beta,
             )
             return output, scales
-        _silu_mul_quant_autotuned[
-            lambda meta: (m // meta["BR"], n // (2 * group_size * meta["BG"]))
-        ](
+        _launch_tuned_silu(
             input,
             output,
             scales,
@@ -150,11 +159,10 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
             clamp_limit is not None,
             use_ue8m0,
             str(input.dtype),
-            torch_device_fn.get_device_name(input.device),
+            _device_name(input.device),
             input.numel() >= 2**31,
             group_size,
             alpha,
             beta,
-            enable_fp_fusion=False,
         )
     return output, scales
