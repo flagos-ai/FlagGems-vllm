@@ -2275,12 +2275,27 @@ ops:
   stages:
   - alpha: '5.5'
 - id: matmul_persistent
-  description: vLLM batch-invariant matmul with NVIDIA small-matrix and Ascend implementations.
+  description: vLLM batch-invariant matmul for NVIDIA, Ascend, Hygon and Moore Threads accelerators.
   for:
     - vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant
   labels:
     - vLLM
     - KernelGen
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
+- id: megamhc
+  description: |
+    Single-kernel Hopper TLE implementation of the fused mHC post,
+    projection, pre-mix, Sinkhorn, and RMSNorm path for the exact
+    DeepSeek-V4-Flash Normal BF16 profile.
+  for:
+    - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
+  labels:
+    - fused
+    - TLE
+    - vLLM
   kind:
     - NeuralNetwork
   stages:
@@ -2829,6 +2844,19 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.4.0'
+- id: qsa_compress_groups_with_ratio
+  description: 'Pools QSA raw-key groups across the compressor-state ring and current
+
+    token rows, returning compressed keys and their packed first positions.'
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.qsa.qsa_compress_groups_with_ratio
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: qsa_prepare
   description: 'Horizontally-fused Qwen4Exp QSA prepare: Gemma RMSNorm and MRoPE for
     the
