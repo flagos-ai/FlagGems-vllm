@@ -1685,10 +1685,6 @@ def _grouped_int8_precheck(
     N,
 ):
     """Shape/dtype checks for the grouped INT8 path that skip routed ids."""
-    import os
-
-    if os.environ.get("FLAGGEMS_PPU_INT8_GROUPED", "0") not in ("1", "true", "True"):
-        return False
     if not use_int8_w8a8 or not per_channel_quant:
         return False
     if use_fp8_w8a8 or use_int8_w8a16 or use_int4_w4a16:
@@ -1920,9 +1916,7 @@ def _fused_experts_impl(
 
     direct_sum_supported = is_plain_half_config or is_fp8_blockwise
 
-    import os as _os
-
-    _FUSE_SILU_SMALL_M_TOKENS = int(_os.environ.get("FLAGGEMS_FUSE_SILU_TOKENS", "256"))
+    _FUSE_SILU_SMALL_M_TOKENS = 256
 
     # PPU: for large M, fused GEMM1 (dual accumulator) measures 11-20%
     # slower than the non-fused path (FUSE_SILU experiments, 2026-08-13),
