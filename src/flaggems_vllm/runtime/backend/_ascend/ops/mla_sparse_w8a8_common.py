@@ -279,9 +279,7 @@ def launch_sparse(
     runner = _RUNNERS.get(key)
     if runner is None:
         comp_key = (fn, dev_idx, align_mask, constexpr_key)
-        runner = _get_or_compile_sparse(
-            fn, cores, key, comp_key, tensors, scalars
-        )
+        runner = _get_or_compile_sparse(fn, cores, key, comp_key, tensors, scalars)
         if runner is None:
             return
     runner(*tensors, *scalars, stream=stream)

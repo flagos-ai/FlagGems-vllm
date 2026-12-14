@@ -279,9 +279,7 @@ def _launch_long_window_or_fallback(
     tasks = batch * (heads * queries // window_rows)
     cores = min(20, tasks)
     plan_stride = (
-        max(8, triton.next_power_of_2(triton.cdiv(tasks, cores)))
-        if batch <= 128
-        else 0
+        max(8, triton.next_power_of_2(triton.cdiv(tasks, cores))) if batch <= 128 else 0
     )
     words = cores * 2 * window_rows * g_tokens
     lse_tmp_words = batch * queries * heads if queries == 2 else 0

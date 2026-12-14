@@ -220,9 +220,7 @@ def _store_single_chunk_out(
     done_fast = tl.full((), False, dtype=tl.int1)
     if FAST_32:
         if lo_mask == 0:
-            pv0 = tl.load(
-                PV_h + pv_hi_base + offs_r[:, None] * 512 + offs_512[None, :]
-            )
+            pv0 = tl.load(PV_h + pv_hi_base + offs_r[:, None] * 512 + offs_512[None, :])
             pv1 = tl.load(
                 PV_h + pv_hi_base + (16 + offs_r)[:, None] * 512 + offs_512[None, :]
             )
@@ -240,7 +238,9 @@ def _store_single_chunk_out(
             ).to(tl.float16)
             e0 = l0 <= 0.0
             s0 = tl.where(e0, 0.0, m0 + tl.log(tl.maximum(l0, 1.0e-30)))
-            tl.store(Lse + row_base + offs_r, tl.where(e0, float("inf"), s0).reshape(16))
+            tl.store(
+                Lse + row_base + offs_r, tl.where(e0, float("inf"), s0).reshape(16)
+            )
             tl.store(
                 Out + (row_base + offs_r)[:, None] * 512 + offs_512[None, :],
                 tl.where(e0, 0.0, (pv0 * st0).to(tl.float32)).to(tl.bfloat16),
@@ -274,11 +274,15 @@ def _store_single_chunk_out(
             t_off = t * ROW_TILE
             has_lo = (lo_mask >> t) & 1
             m_t = tle.dsa.to_tensor(
-                tle.dsa.subview(m_buf, [slot * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]),
+                tle.dsa.subview(
+                    m_buf, [slot * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]
+                ),
                 writable=False,
             )
             l_t = tle.dsa.to_tensor(
-                tle.dsa.subview(l_buf, [slot * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]),
+                tle.dsa.subview(
+                    l_buf, [slot * SUB_M + t_off, 0], [ROW_TILE, 1], [1, 1]
+                ),
                 writable=False,
             )
             st_h = tle.dsa.to_tensor(
@@ -392,7 +396,9 @@ def _single_chunk_interleaved_softmax(
     SMALL_CACHE: tl.constexpr,
 ):
     """Overlap Gather(vi+2) with 32-row Softmax(vi) AND PV_h(vi-1) load with K_ws(vi+2) store."""
-    ks_inv_max = 127.0 / tl.maximum(ks_max_s, 1.0e-30, propagate_nan=tl.PropagateNan.ALL)
+    ks_inv_max = 127.0 / tl.maximum(
+        ks_max_s, 1.0e-30, propagate_nan=tl.PropagateNan.ALL
+    )
     ks_s0 = (ks_raw * ks_inv_max).to(tl.float16)
     qs_all = tle.dsa.to_tensor(qs_buf, writable=False)
 
@@ -1012,54 +1018,52 @@ def sparse_single_chunk_pipeline(
                         can_il,
                     )
                     if il_ok:
-                        sub_lo_mask, prev_out_done = (
-                            _single_chunk_interleaved_softmax(
-                                K,
-                                KR,
-                                KS,
-                                K_ws,
-                                KR_ws,
-                                KS_ws,
-                                C,
-                                R,
-                                P,
-                                PV_h,
-                                Flags,
-                                Out,
-                                Lse,
-                                qs_buf,
-                                m_buf,
-                                l_buf,
-                                step_buf,
-                                i_n2,
-                                ks_raw,
-                                ks_max_s,
-                                c_sub_base,
-                                p_hi_base,
-                                p_lo_base,
-                                v_f_off,
-                                v_slot,
-                                v_prev,
-                                v_k3_n2,
-                                vi,
-                                prev_lo_mask,
-                                core,
-                                sub,
-                                ws_off_n2,
-                                CORES,
-                                offs_8,
-                                offs_64,
-                                offs_128,
-                                offs_512,
-                                offs_r,
-                                offs_sub,
-                                H,
-                                M,
-                                SUB_M,
-                                HEAD_GROUPS,
-                                HAS_ROPE,
-                                SMALL_CACHE,
-                            )
+                        sub_lo_mask, prev_out_done = _single_chunk_interleaved_softmax(
+                            K,
+                            KR,
+                            KS,
+                            K_ws,
+                            KR_ws,
+                            KS_ws,
+                            C,
+                            R,
+                            P,
+                            PV_h,
+                            Flags,
+                            Out,
+                            Lse,
+                            qs_buf,
+                            m_buf,
+                            l_buf,
+                            step_buf,
+                            i_n2,
+                            ks_raw,
+                            ks_max_s,
+                            c_sub_base,
+                            p_hi_base,
+                            p_lo_base,
+                            v_f_off,
+                            v_slot,
+                            v_prev,
+                            v_k3_n2,
+                            vi,
+                            prev_lo_mask,
+                            core,
+                            sub,
+                            ws_off_n2,
+                            CORES,
+                            offs_8,
+                            offs_64,
+                            offs_128,
+                            offs_512,
+                            offs_r,
+                            offs_sub,
+                            H,
+                            M,
+                            SUB_M,
+                            HEAD_GROUPS,
+                            HAS_ROPE,
+                            SMALL_CACHE,
                         )
                         gathered_nxt2 = tl.full((), True, dtype=tl.int1)
                         softmax_done = tl.full((), True, dtype=tl.int1)
