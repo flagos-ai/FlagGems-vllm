@@ -455,12 +455,12 @@ def test_ascend_graph_capture_fused_chunk_path():
     )
 
     # Compile outside capture, then record the exact call used by replay.
-    flaggems_vllm.top_k_per_row_prefill(*args)
+    flaggems_vllm.top_k_per_row_prefill(*args, graph_safe=True)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     try:
         with torch.npu.graph(graph):
-            flaggems_vllm.top_k_per_row_prefill(*args)
+            flaggems_vllm.top_k_per_row_prefill(*args, graph_safe=True)
         graph.replay()
         torch.npu.synchronize()
     finally:

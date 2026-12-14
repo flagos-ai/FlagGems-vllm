@@ -203,12 +203,10 @@ SEGSORT_K2048_MIN_ROWS = 128
 # headroom on both sides.
 CHUNK_K = 2048
 
-# Very large batches launch the fixup/repack tail of the threshold pipeline
-# unconditionally (all of those kernels self-gate per row on the route
-# field).  Below it the host reads fixup_flag once and skips seven launches
-# when no row needs fixing.  The 8192-row benchmark saves ~0.27 ms with the
-# host check; the unconditional path only wins once the launch queue stall is
-# amortized over a substantially larger batch.
+# Large batches launch the fixup/repack tail unconditionally. Smaller eager
+# batches read the device flag once and skip those launches when no row needs
+# fixing. Graph-safe execution always launches the tail because it cannot
+# synchronize with the device.
 FIXUP_NOSYNC_ROWS = 16384
 
 
@@ -2351,7 +2349,16 @@ def _compact_chunks_per_row(num_rows):
 
 
 def top_k_per_row_prefill(
-    logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+    logits,
+    row_starts,
+    row_ends,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    *,
+    graph_safe=False,
 ):
     """Top-K per row for prefill phase of DeepSeek V4 sparse attention.
 
@@ -2359,15 +2366,35 @@ def top_k_per_row_prefill(
     extraction + register-resident exact candidate refinement). Selects top_k
     indices from each row of logits within [row_start, row_end); output
     indices are 0-based relative to row_starts[i], padded with -1.
+
+    ``graph_safe=True`` selects the fixed launch sequence used for ACL Graph
+    capture. Use it for both the eager warmup and the captured call so every
+    kernel variant is compiled before capture begins.
     """
     logger.debug("GEMS_ASCEND TOP_K_PER_ROW_PREFILL")
     _top_k_per_row_prefill(
-        logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+        logits,
+        row_starts,
+        row_ends,
+        indices,
+        num_rows,
+        stride0,
+        stride1,
+        top_k,
+        graph_safe=graph_safe,
     )
 
 
 def _top_k_per_row_prefill(
-    logits, row_starts, row_ends, indices, num_rows, stride0, stride1, top_k
+    logits,
+    row_starts,
+    row_ends,
+    indices,
+    num_rows,
+    stride0,
+    stride1,
+    top_k,
+    graph_safe=False,
 ):
     # Log-free body: decode forwards here after emitting its own log line.
     vocab_size = logits.shape[1]
@@ -2455,10 +2482,19 @@ def _top_k_per_row_prefill(
             stride0,
             top_k,
             vocab_size,
+            graph_safe=graph_safe,
         )
         return
     _run_threshold_pipeline(
-        logits, row_starts, row_ends, indices, num_rows, stride0, top_k, vocab_size
+        logits,
+        row_starts,
+        row_ends,
+        indices,
+        num_rows,
+        stride0,
+        top_k,
+        vocab_size,
+        graph_safe=graph_safe,
     )
 
 
@@ -2599,9 +2635,10 @@ def _run_threshold_pipeline(
     allow_fused=True,
     only_fixup=False,
     totals=None,
+    graph_safe=False,
 ):
     device = logits.device
-    capturing = _is_graph_capturing()
+    graph_mode = graph_safe or _is_graph_capturing()
     if out_stride is None:
         out_stride = top_k
     hi = 1 if hi_state is not None else 0
@@ -2676,7 +2713,13 @@ def _run_threshold_pipeline(
     chunks = triton.cdiv(vocab_size, fused_chunk)
     chunk_cap = fused_chunk_cap
     dense_chunk = chunks * chunk_cap == cap
-    if allow_fused and hi == 0 and top_k < SEGSORT_K2048 and dense_chunk:
+    if (
+        allow_fused
+        and not graph_mode
+        and hi == 0
+        and top_k < SEGSORT_K2048
+        and dense_chunk
+    ):
         chunk_vals = torch.empty(
             (num_rows * chunks, chunk_cap), device=device, dtype=torch.float32
         )
@@ -2720,25 +2763,7 @@ def _run_threshold_pipeline(
             num_warps=FUSED_SORT_NUM_WARPS,
             num_stages=FUSED_SORT_NUM_STAGES,
         )
-        if capturing:
-            _run_threshold_pipeline(
-                logits,
-                row_starts,
-                row_ends,
-                indices,
-                num_rows,
-                stride0,
-                top_k,
-                vocab_size,
-                emit_off=emit_off,
-                out_stride=out_stride,
-                out_off=out_off,
-                hi_state=hi_state,
-                allow_fused=False,
-                only_fixup=True,
-                totals=totals,
-            )
-        elif bool(fixup_flag.item()):
+        if bool(fixup_flag.item()):
             _run_threshold_pipeline(
                 logits,
                 row_starts,
@@ -2842,15 +2867,10 @@ def _run_threshold_pipeline(
         REPACK=0,
         ONLY_FIXUP=only_fixup,
     )
-    need_fixup = capturing or num_rows >= FIXUP_NOSYNC_ROWS or bool(fixup_flag.item())
-    # The fixup kernel only runs for rows where BOTH threshold survivor
-    # counts missed the [TOPK, CAP] window (degenerate distributions).
-    # Small batches check fixup_flag on the host (one 4B D2H read; the
-    # flag is pre-reduced on device by atomic_max in the reduce kernel)
-    # and skip the fixup/repack launches in the common case.  Large
-    # batches launch them unconditionally instead: the D2H read stalls
-    # the launch queue for a full round trip, while the self-gating
-    # kernels cost nothing for rows that need no fixing.
+    # Graph-safe execution cannot read the device flag on the host, so it
+    # launches the self-gated tail unconditionally. Eager small batches retain
+    # the flag check to avoid paying for unused launches.
+    need_fixup = graph_mode or num_rows >= FIXUP_NOSYNC_ROWS or bool(fixup_flag.item())
     # Raw custom-op path: vgather-based compaction + hardware sort.
     nseg = triton.cdiv(vocab_size, COMPACT_SEG)
 
@@ -3043,7 +3063,15 @@ def _run_threshold_pipeline(
 
 
 def _run_chunked_pipeline(
-    logits, row_starts, row_ends, indices, num_rows, stride0, top_k, vocab_size
+    logits,
+    row_starts,
+    row_ends,
+    indices,
+    num_rows,
+    stride0,
+    top_k,
+    vocab_size,
+    graph_safe=False,
 ):
     # top_k > CHUNK_K: ceil(top_k / CHUNK_K) consecutive rounds of the
     # threshold pipeline, each emitting up to CHUNK_K indices at its
@@ -3077,6 +3105,7 @@ def _run_chunked_pipeline(
             out_stride=top_k,
             out_off=out_off,
             hi_state=state,
+            graph_safe=graph_safe,
         )
         if r + 1 < n_rounds:
             _ascend_topk_chunk_boundary_kernel[(num_rows,)](
