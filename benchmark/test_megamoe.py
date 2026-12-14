@@ -1636,9 +1636,12 @@ if _MEGAMOE_BACKEND == "metax":
         block_n=128,
         block_k=None,
         stages=None,
+        workspace_budget_bytes=1536 << 20,
     ):
         """Test-owned allocation and residency planning; nothing runs in op timing.
 
+        workspace_budget_bytes caps per-rank logical allocations, including
+        symmetric requests and excluding allocator overhead. None is unbounded.
         ctas_per_sm is a configurable tuning budget, not a device or algorithm limit.
         workers overrides the requested total grid. The compiled occupancy may reduce
         it; all grid CTAs must reside simultaneously because the kernel spin-waits.
@@ -1656,6 +1659,7 @@ if _MEGAMOE_BACKEND == "metax":
         i = w2.shape[2]
         sms = torch.cuda.get_device_properties(w1.device).multi_processor_count
         from flaggems_vllm.runtime.backend._metax.mega.megamoe.kernel import (
+            plan_scratch,
             plan_workspace,
         )
 
@@ -1695,6 +1699,17 @@ if _MEGAMOE_BACKEND == "metax":
         roff = align(soff + capacity * 4)
         woff = align(roff + capacity * top_k * 4)
         layout = (align(woff + capacity * top_k * 4), xoff, soff, roff, woff)
+        pool_rows, partial_rows, window = plan_scratch(
+            selection,
+            capacity,
+            top_k,
+            world_size,
+            e,
+            h,
+            i,
+            layout[0],
+            workspace_budget_bytes,
+        )
         storage = []
 
         def empty(shape, dtype):
@@ -1715,7 +1730,8 @@ if _MEGAMOE_BACKEND == "metax":
 
         try:
             inputs = allocate_symmetric(layout[0] * world_size)
-            partials = allocate_symmetric(top_k * capacity * h * 2)
+            slots = world_size if rank_reduce else top_k
+            partials = allocate_symmetric(slots * capacity * h * 2)
             signals = allocate_symmetric(3 * world_size * 4)
             blocks = triton.cdiv(capacity * top_k * world_size, bm) + e
             rows = blocks * bm
@@ -1729,18 +1745,18 @@ if _MEGAMOE_BACKEND == "metax":
                 empty((e,), torch.int32),
                 empty((blocks, 2), torch.int32),
                 empty((rows, 3), torch.int32),
-                empty((rows, h), torch.int8),
+                empty((pool_rows, h), torch.int8),
                 empty((rows,), torch.float32),
                 empty((rows,), torch.float32),
-                empty((rows, i), torch.bfloat16),
-                empty((rows, i), torch.int8),
+            )
+            shared = empty((max(pool_rows * i, partial_rows * h),), torch.bfloat16)
+            buffers += (
+                shared[: pool_rows * i].view(pool_rows, i),
+                empty((pool_rows, i), torch.int8),
                 empty((rows,), torch.float32),
             )
             expert_partials = (
-                empty(
-                    ((blocks if rank_reduce else min(blocks, 4 * requested)) * bm, h),
-                    torch.bfloat16,
-                )
+                shared[: partial_rows * h].view(partial_rows, h)
                 if local_output
                 else partials
             )
@@ -1781,6 +1797,7 @@ if _MEGAMOE_BACKEND == "metax":
                 ),
                 buffers=buffers,
                 expert_partials=expert_partials,
+                window_tokens=window,
                 extern_libs=(
                     tuple(extern_libs)
                     if extern_libs is not None
@@ -4139,11 +4156,32 @@ if _MEGAMOE_BACKEND == "metax":
             inputs = tuple(values[k] for k in ("x", "xs", "weights", "routes"))
             out, ws = values["out"], values["ws"]
             device = out.device
+            tensors = (
+                *ws.buffers,
+                ws.inputs,
+                ws.partials,
+                ws.signals,
+                ws.route_rows,
+                ws.expert_partials,
+            )
+            stores = {
+                v.data_ptr(): v.untyped_storage().nbytes()
+                for v in tensors
+                if v is not None
+            }
+            slots = ws.world_size if ws.rank_reduce else ws.top_k
+            symmetric = (
+                ws.layout[0] + 12
+            ) * ws.world_size + slots * ws.capacity * out.shape[1] * 2
             audit = dict(
                 rank=rank,
                 world=ws.world_size,
                 tokens=tokens,
                 checks=[],
+                workspace_local_bytes=sum(stores.values()),
+                workspace_symmetric_bytes=symmetric,
+                workspace_rows=ws.buffers[8].shape[0],
+                window_tokens=ws.window_tokens,
                 capacity=ws.capacity,
                 workers=ws.workers,
                 block_m=ws.bm,

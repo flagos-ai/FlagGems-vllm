@@ -555,6 +555,65 @@ if _MEGAMOE_BACKEND == "metax":
             ).to(x.device)
             assert_moe_output(y, expected)
 
+    def test_workspace_budget_too_small(workspace):
+        x, xs, w1, w2, s1, s2, routes, weights = make_inputs(17, 128, 64, 4, 2)
+        with pytest.raises(ValueError, match="workspace budget"):
+            workspace(
+                x,
+                w1,
+                w2,
+                weights,
+                routes,
+                s1,
+                s2,
+                a1_scale=xs,
+                workspace_budget_bytes=1,
+            )
+
+    @pytest.mark.parametrize("rank_reduce", [False, True])
+    def test_workspace_budget_graph_replay(workspace, rank_reduce):
+        # A single rank owns all routes. Two active slots overflow the pool,
+        # while one slot fits. The odd token count leaves a partial final window.
+        x, xs, w1, w2, s1, s2, routes, weights = make_inputs(193, 640, 128, 4, 2)
+        args = (x, w1, w2, weights, routes, s1, s2)
+        ws = workspace(
+            *args,
+            a1_scale=xs,
+            workers=2,
+            local_output=True,
+            rank_reduce=rank_reduce,
+            block_m=16,
+            workspace_budget_bytes=1 << 20,
+        )
+        assert 0 < ws.window_tokens < len(x) and len(x) % ws.window_tokens
+        assert (
+            triton.cdiv(len(x), ws.bm) * ws.bm
+            <= ws.buffers[8].shape[0]
+            < routes.numel()
+        )
+        assert ws.buffers[11].data_ptr() == ws.expert_partials.data_ptr()
+
+        original = routes.clone()
+        out = torch.empty_like(x, dtype=torch.bfloat16)
+        megamoe(*args, workspace=ws, a1_scale=xs, out=out)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            megamoe(*args, workspace=ws, a1_scale=xs, out=out)
+        for active in (2, 1, 2, 0, 2):
+            routes.fill_(-1)
+            if active == 2:
+                routes.copy_(original)
+            elif active == 1:
+                routes[:, 0] = 0
+            x.neg_()
+            ws.expert_partials.fill_(float("nan"))
+            graph.replay()
+            expected = reference(x, xs, w1, w2, s1, s2, routes, weights)
+            assert_moe_output(out, expected)
+            if active < 2:
+                assert int(ws.buffers[0][1]) == active * triton.cdiv(len(x), ws.bm)
+
     def test_offset_peer_allocation(workspace):
         # Four-byte aligned peers are legal, but must not take the 32-byte IO path.
         storage = []
