@@ -347,10 +347,10 @@ def _build_operands(binding, dtype, device):
     qkv_width = 2 * (MAIN_QUERY_HEADS + MAIN_KV_HEADS) * MAIN_HEAD_DIM
     main_qkv = torch.randn(
         num_tokens,
-        qkv_width + (QUERY_HEADS + 1) * HEAD_DIM,
+        qkv_width,
         dtype=torch.bfloat16,
         device=device,
-    )[:, :qkv_width]
+    )
 
     query_out = torch.empty(
         num_tokens, QUERY_HEADS, HEAD_DIM, dtype=indexer_dtype, device=device
