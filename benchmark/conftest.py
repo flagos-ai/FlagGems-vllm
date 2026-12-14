@@ -147,6 +147,7 @@ H100_OPERATORS = (
     "moe_unpermute",
     "quantize_and_insert_k_cache",
     "run_kda_projection_overlap",
+    "silu_and_mul_quant",
 )
 
 
