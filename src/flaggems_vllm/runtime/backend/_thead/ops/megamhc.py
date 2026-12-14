@@ -14,7 +14,6 @@
 
 """PPU MegaMHC host dispatch, validation, and lazy SDK bindings."""
 
-import ctypes
 import functools
 import hashlib
 import math
@@ -31,23 +30,21 @@ from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.runtime.backend._thead.ops.megamhc_kernel import mega_mhc_kernel
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
+_PIPELINE_TLE_FEATURES = ("load",)
+_NATIVE_TLE_FEATURES = ("gpu.alloc", "gpu.local_ptr")
 
-@functools.lru_cache(maxsize=1)
-def counter_memset():
-    """Bind the stream-ordered PPU counter initialization."""
+
+@functools.lru_cache(maxsize=3)
+def _supports_tle(features):
+    """Check the primitives the installed PPU compiler can actually lower."""
     try:
-        memset = ctypes.CDLL("libhggc.so").hgMemsetD8Async
-    except (OSError, AttributeError):
-        return None
-    memset.argtypes = [
-        ctypes.c_uint64,
-        ctypes.c_ubyte,
-        ctypes.c_size_t,
-        ctypes.c_void_p,
-    ]
-    memset.restype = ctypes.c_int
+        import triton.experimental.tle as tle_api
 
-    return memset
+        return has_triton_tle_attrs(features) and tle_api.is_tle_supported(features)
+    except Exception:
+        # An unavailable or incompatible TLE installation leaves the basic
+        # Triton path usable.
+        return False
 
 
 @functools.lru_cache(maxsize=1)
@@ -106,20 +103,6 @@ def device_bitcode():
                 return None
             path = cache.put(bitcode.read_bytes(), name, binary=True)
     return path
-
-
-def clear_counters(counters, memset):
-    stream = torch.cuda.current_stream(counters.device)
-    status = memset(
-        counters.data_ptr(),
-        0,
-        counters.numel() * counters.element_size(),
-        stream.cuda_stream,
-    )
-    if status:
-        raise RuntimeError(
-            f"MegaMHC counter initialization failed with status {status}"
-        )
 
 
 _PROJECTION_BLOCK_K = 64
@@ -349,26 +332,23 @@ def mega_mhc(
             and tokens > 8 * multiprocessors
             and k >= 256
             and block_p <= 32
-            and has_triton_tle_attrs(("load",))
+            and _supports_tle(_PIPELINE_TLE_FEATURES)
         ):
-            memset = counter_memset()
-            if memset is not None:
-                new_residual = _launch_pipeline(
-                    inputs,
-                    outputs,
-                    scalars,
-                    tokens,
-                    streams,
-                    hidden,
-                    mixes,
-                    q,
-                    has_norm,
-                    multiprocessors,
-                    memset,
-                    packed_fn=packed_fn,
-                    use_native_post=implementation == "auto",
-                )
-                return new_residual.view(residual.shape), *outputs
+            new_residual = _launch_pipeline(
+                inputs,
+                outputs,
+                scalars,
+                tokens,
+                streams,
+                hidden,
+                mixes,
+                q,
+                has_norm,
+                multiprocessors,
+                packed_fn=packed_fn,
+                use_native_post=implementation == "auto",
+            )
+            return new_residual.view(residual.shape), *outputs
 
         new_residual = torch.empty_like(residual)
         # Reuse large FP32 weight matrices across a few rows. SIMD keeps
@@ -384,7 +364,7 @@ def mega_mhc(
             and sinkhorn_repeat < 2**32
             and norm.dtype == torch.bfloat16
             and all(t.data_ptr() % 16 == 0 for t in (x, residual, fn, norm))
-            and has_triton_tle_attrs(("gpu.alloc", "gpu.local_ptr"))
+            and _supports_tle(_NATIVE_TLE_FEATURES)
         )
         if native_simt:
             bitcode = device_bitcode()
@@ -453,7 +433,6 @@ def _launch_pipeline(
     q,
     has_norm,
     multiprocessors,
-    memset,
     *,
     packed_fn=None,
     use_native_post=False,
@@ -476,7 +455,7 @@ def _launch_pipeline(
         and hidden % 256 == 0
         and inputs[0].data_ptr() % 16 == 0
         and inputs[1].data_ptr() % 16 == 0
-        and has_triton_tle_attrs(("gpu.alloc", "gpu.local_ptr"))
+        and _supports_tle(_PIPELINE_TLE_FEATURES + _NATIVE_TLE_FEATURES)
     )
     bitcode = device_bitcode() if use_native_post else None
     # Long queues can amortize the drain between staggered stages.
@@ -515,12 +494,11 @@ def _launch_pipeline(
     partial_shape = (groups, splits, m, q) if long_queue else (splits, padded, q)
     partial = torch.empty(partial_shape, dtype=torch.float32, device=device)
     sum_sq = torch.empty((padded,), dtype=torch.float32, device=device)
-    # Ticket, optional packing counter and two counters per group. Allocation in the
-    # caller's stream gives eager invocations and captured graphs private storage.
-    counters = torch.empty(
+    # Clear the ticket, optional packing counter and two counters per group on
+    # the caller's stream, including on each graph replay.
+    counters = torch.zeros(
         (1 + int(not prepacked) + 2 * groups,), dtype=torch.int64, device=device
     )
-    clear_counters(counters, memset)
     mega_mhc_pipeline[(jobs,)](
         *inputs,
         residual,

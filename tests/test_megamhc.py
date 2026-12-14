@@ -1646,7 +1646,7 @@ def test_mega_mhc_without_native_helpers(
         unexpected_bitcode if implementation == "triton" else lambda: None,
     )
     if disable_tle:
-        monkeypatch.setattr(mod, "has_triton_tle_attrs", lambda attrs: False)
+        monkeypatch.setattr(mod, "_supports_tle", lambda features: False)
         original_import = builtins.__import__
 
         def no_tle_module(name, *args, **kwargs):
@@ -1661,6 +1661,52 @@ def test_mega_mhc_without_native_helpers(
         candidate(args, packed_fn=packed, implementation=implementation),
         reference(args),
     )
+
+
+@pytest.mark.parametrize(
+    "pipeline,unsupported",
+    [(True, "load"), (True, "gpu.alloc"), (False, "gpu.local_ptr")],
+)
+@requires_ppu
+def test_mega_mhc_checks_backend_tle_support(pipeline, unsupported, monkeypatch):
+    mod = importlib.import_module("flaggems_vllm.runtime.backend._thead.ops.megamhc")
+    tle_api = pytest.importorskip("triton.experimental.tle")
+    if not mod.has_triton_tle_attrs(("load", "gpu.alloc", "gpu.local_ptr")):
+        pytest.skip("requires the TLE Python primitives")
+    if pipeline and unsupported != "load" and not tle_api.is_tle_supported("load"):
+        pytest.skip("requires TLE load on the active backend")
+
+    queried = []
+
+    def supports(features):
+        queried.append(features)
+        return unsupported not in features
+
+    def unexpected_bitcode():
+        pytest.fail("an unsupported TLE primitive enabled native helpers")
+
+    launched_pipeline = False
+    launch_pipeline = mod._launch_pipeline
+
+    def record_pipeline(*args, **kwargs):
+        nonlocal launched_pipeline
+        launched_pipeline = True
+        return launch_pipeline(*args, **kwargs)
+
+    mod._supports_tle.cache_clear()
+    try:
+        monkeypatch.setattr(tle_api, "is_tle_supported", supports)
+        monkeypatch.setattr(mod, "device_bitcode", unexpected_bitcode)
+        monkeypatch.setattr(mod, "_launch_pipeline", record_pipeline)
+        properties = torch.cuda.get_device_properties(torch.cuda.current_device())
+        sms = properties.multi_processor_count
+        args = make_inputs(sms * 8 + 1 if pipeline else sms * 2 + 1, 4096, 4)
+        packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
+        verify(candidate(args, packed_fn=packed), reference(args))
+        assert any(unsupported in features for features in queried)
+        assert launched_pipeline == (pipeline and unsupported != "load")
+    finally:
+        mod._supports_tle.cache_clear()
 
 
 @pytest.mark.parametrize("implementation", ["auto", "triton"])
