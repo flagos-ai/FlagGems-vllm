@@ -26,6 +26,11 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.top_k_per_row_prefill import (
+    FINAL_SELECT_RADIX,
+    FINAL_SELECT_RANK,
+    _final_select_rank,
+)
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 _LAUNCH_GEOMETRY = None
@@ -901,6 +906,7 @@ def _top_k_per_row_job(
     HAS_TLE: tl.constexpr,
     MULTIPLE_BLOCKS_PER_ROW: tl.constexpr,
     MERGE_BLOCKS: tl.constexpr,
+    FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
 ):
     NUM_FINAL_ITEMS: tl.constexpr = 2048
 
@@ -985,17 +991,31 @@ def _top_k_per_row_job(
 
     if not continue_to_next_step:
         if USE_RADIX_FINAL and HAS_TLE:
-            _final_select_radix(
-                s_histogram_ptr,
-                s_final_logits_ptr,
-                s_final_cnt_ptr,
-                s_found_topk_values_ptr,
-                s_out_indices_ptr,
-                s_out_logits_ptr,
-                TOPK=TOPK,
-                BLOCK_SIZE=BLOCK_SIZE,
-                MULTIPLE_BLOCKS_PER_ROW=MULTIPLE_BLOCKS_PER_ROW,
-            )
+            if FINAL_SELECT_MODE == FINAL_SELECT_RADIX:
+                _final_select_radix(
+                    s_histogram_ptr,
+                    s_final_logits_ptr,
+                    s_final_cnt_ptr,
+                    s_found_topk_values_ptr,
+                    s_out_indices_ptr,
+                    s_out_logits_ptr,
+                    TOPK=TOPK,
+                    BLOCK_SIZE=BLOCK_SIZE,
+                    MULTIPLE_BLOCKS_PER_ROW=MULTIPLE_BLOCKS_PER_ROW,
+                )
+            else:
+                _final_select_rank(
+                    s_histogram_ptr,
+                    s_final_logits_ptr,
+                    s_final_cnt_ptr,
+                    s_found_topk_values_ptr,
+                    s_out_indices_ptr,
+                    s_out_logits_ptr,
+                    TOPK=TOPK,
+                    BLOCK_SIZE=BLOCK_SIZE,
+                    MULTIPLE_BLOCKS_PER_ROW=MULTIPLE_BLOCKS_PER_ROW,
+                    NUM_FINAL_ITEMS=NUM_FINAL_ITEMS,
+                )
         else:
             base_idx = tl.load(s_found_topk_values_ptr)
             # Guard against stale/oversized counts to avoid out-of-bounds accesses
@@ -1063,6 +1083,7 @@ def tle_top_k_per_row_decode(
     MULTIPLE_BLOCKS_PER_ROW: tl.constexpr,
     MULTIPLE_BLOCKS_NUM: tl.constexpr,
     MERGE_BLOCKS: tl.constexpr,
+    FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
 ):
     NUM_FILNAL_ITEMS: tl.constexpr = 2048
     NUM_BINS: tl.constexpr = 2048
@@ -1189,6 +1210,7 @@ def tle_top_k_per_row_decode(
         HAS_TLE=True,
         MULTIPLE_BLOCKS_PER_ROW=MULTIPLE_BLOCKS_PER_ROW,
         MERGE_BLOCKS=MERGE_BLOCKS,
+        FINAL_SELECT_MODE=FINAL_SELECT_MODE,
     )
 
 
@@ -1209,6 +1231,7 @@ def non_tle_top_k_per_row_decode(
     s_found_topk_values_ptr,
     TOPK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    FINAL_SELECT_MODE: tl.constexpr = FINAL_SELECT_RADIX,
 ):
     VEC: tl.constexpr = 4
     NUM_BINS: tl.constexpr = 2048
@@ -1259,6 +1282,7 @@ def non_tle_top_k_per_row_decode(
         HAS_TLE=False,
         MULTIPLE_BLOCKS_PER_ROW=False,
         MERGE_BLOCKS=False,
+        FINAL_SELECT_MODE=FINAL_SELECT_MODE,
     )
 
 
@@ -1277,6 +1301,7 @@ def top_k_per_row_decode(
     blocks_per_row=None,
     num_stages=None,
     num_stages_merge=None,
+    final_select_mode=None,
 ):
     """Top-K per row for decode phase of DeepSeek V4.
 
@@ -1308,6 +1333,11 @@ def top_k_per_row_decode(
     num_stages_merge = (
         NUM_STAGES_MERGE if num_stages_merge is None else num_stages_merge
     )
+    final_select_mode = (
+        FINAL_SELECT_RADIX
+        if final_select_mode is None
+        else final_select_mode
+    )
     use_radix_final = vocab_size >= SORTING_ALGORITHM_THRESHOLD
     if HAS_TLE:
         topkp = triton.next_power_of_2(top_k)
@@ -1329,6 +1359,7 @@ def top_k_per_row_decode(
                 MULTIPLE_BLOCKS_PER_ROW=False,
                 MULTIPLE_BLOCKS_NUM=1,
                 MERGE_BLOCKS=False,
+                FINAL_SELECT_MODE=final_select_mode,
                 num_warps=_num_warps(block_size),
                 **_stage_launch_kwargs(num_stages),
             )
@@ -1366,6 +1397,7 @@ def top_k_per_row_decode(
                 MULTIPLE_BLOCKS_PER_ROW=True,
                 MULTIPLE_BLOCKS_NUM=blocks_per_row,
                 MERGE_BLOCKS=False,
+                FINAL_SELECT_MODE=final_select_mode,
                 num_warps=_num_warps(block_size),
                 **_stage_launch_kwargs(num_stages),
             )
@@ -1386,6 +1418,7 @@ def top_k_per_row_decode(
                 MULTIPLE_BLOCKS_PER_ROW=False,
                 MULTIPLE_BLOCKS_NUM=blocks_per_row,
                 MERGE_BLOCKS=True,
+                FINAL_SELECT_MODE=final_select_mode,
                 num_warps=_num_warps(merge_block_size),
                 **_stage_launch_kwargs(num_stages_merge),
             )
@@ -1424,6 +1457,7 @@ def top_k_per_row_decode(
             s_found_topk_values_ptr,
             TOPK=top_k,
             BLOCK_SIZE=block_size,
+            FINAL_SELECT_MODE=final_select_mode,
             num_warps=_num_warps(block_size),
             **_stage_launch_kwargs(num_stages),
         )
