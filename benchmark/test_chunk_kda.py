@@ -26,6 +26,7 @@ shorter sequences and the 32-head EP-sharded variant.
 """
 
 import importlib
+import inspect
 import os
 
 import pytest
@@ -94,22 +95,6 @@ _MUSA_CUMULATIVE_G = "mthreads" in getattr(
 _PERF_TRACKED_VENDORS = frozenset(
     {"nvidia", "ascend", "hygon", "metax", "mthreads", "thead"}
 )
-
-# Ascend pays a cold Triton/``bishengir`` compile per (shape, dtype) pair
-# (~100 s), and the full matrix is 7 shapes x 2 dtypes per entry -- far past the
-# CI step budget.  The CI default keeps a representative prefill tile;
-# FG_KDA_ASCEND_BENCH_FULL=1 restores the full sweep for local investigations.
-# Correctness still covers every row in tests/test_FLA/test_chunk_kda.py.
-_ASCEND_CORE_SHAPES = ((1, 8192, 8, 64, 64),)
-_ASCEND_GATE_SHAPES = ((1, 8192, 8, 64, 64),)
-
-
-def _ascend_full_bench():
-    return os.environ.get("FG_KDA_ASCEND_BENCH_FULL", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
 
 
 def _fg_chunk(t_len: int) -> int:
@@ -348,14 +333,6 @@ class _KdaBenchmark(base.Benchmark):
             )
         if dropped:
             print(f"chunk_kda benchmark: skipping {dropped} (FG_KDA_BENCH_SKIP_SHAPES)")
-        if base.vendor_name == "ascend" and not _ascend_full_bench():
-            reduced = [shape for shape in resolved if shape in _ASCEND_CORE_SHAPES]
-            if reduced and reduced != resolved:
-                print(
-                    "chunk_kda benchmark: Ascend CI keeps "
-                    f"{reduced} (FG_KDA_ASCEND_BENCH_FULL=1 for the full sweep)"
-                )
-                resolved = reduced
         if not resolved:
             pytest.skip("no KDA row has a runnable vLLM baseline on this device")
         return resolved
@@ -404,12 +381,8 @@ class _FusedGateBenchmark(_KdaBenchmark):
 class _GateBenchmark(_KdaBenchmark):
     def set_shapes(self, shape_file_path=None):
         # The gate kernel is elementwise over B*T*H*K; use the token count that
-        # makes the launch overhead negligible.  Ascend pays a fresh compile per
-        # (shape, dtype) pair, so CI keeps the single long row.
-        if base.vendor_name == "ascend" and not _ascend_full_bench():
-            self.shapes = list(_ASCEND_GATE_SHAPES)
-        else:
-            self.shapes = [(1, 32768, 8, 64, 64), (1, 8192, 8, 64, 64)]
+        # makes the launch overhead negligible.
+        self.shapes = [(1, 32768, 8, 64, 64), (1, 8192, 8, 64, 64)]
         self.shape_desc = "B,T,H,K,V"
 
     def get_input_iter(self, dtype):
@@ -475,8 +448,21 @@ def test_chunk_kda_fwd_with_cumulative_g():
 
 @pytest.mark.chunk_kda_with_fused_gate_fwd
 def test_chunk_kda_with_fused_gate_fwd():
+    kda = _vllm_kda()
+    # Only vendors whose signature accepts it get the bounded keyword:
+    # Ascend/Hygon do not expose ``lower_bound`` at all, and the MetaX vendor
+    # kernel trips ``maca.shfl.sync`` when it is forwarded.
+    _fused_kwargs = {}
+    if base.vendor_name != "metax":
+        try:
+            _params = inspect.signature(kda.chunk_kda_with_fused_gate_fwd).parameters
+        except (TypeError, ValueError):
+            _params = {}
+        if "lower_bound" in _params:
+            _fused_kwargs["lower_bound"] = -5.0
+
     def _official(q, k, v, raw_g, raw_beta, a_log, g_bias, scale, h0):
-        return _vllm_kda().chunk_kda_with_fused_gate_fwd(
+        return kda.chunk_kda_with_fused_gate_fwd(
             q,
             k,
             v,
@@ -487,7 +473,7 @@ def test_chunk_kda_with_fused_gate_fwd():
             scale,
             h0,
             False,
-            lower_bound=-5.0,
+            **_fused_kwargs,
         )
 
     def _gems(q, k, v, raw_g, raw_beta, a_log, g_bias, scale, h0):
