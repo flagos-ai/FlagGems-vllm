@@ -102,7 +102,7 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     if clamp_limit is not None and (not math.isfinite(clamp_limit) or clamp_limit < 0):
         raise NotImplementedError("clamp_limit must be finite and nonnegative")
     output, scales, ue = _validate_and_allocate(
-        input, output, use_ue8m0, eps, clamp_limit
+        input, output, use_ue8m0, group_size=128
     )
     if output.dtype != torch.float8_e4m3fn:
         raise NotImplementedError("Ascend output must be float8_e4m3fn")

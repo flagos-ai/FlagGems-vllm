@@ -28,15 +28,13 @@ else:
         silu_mul_per_token_group_quant_fp8_colmajor as baseline_silu_mul_quant,
     )
 
-BASELINE_HAS_CLAMP = (
-    "clamp_limit" in inspect.signature(baseline_silu_mul_quant).parameters
-)
+BASELINE_PARAMETERS = inspect.signature(baseline_silu_mul_quant).parameters
+SUPPORTED_VENDORS = ("ascend", "nvidia", "metax", "thead", "mthreads", "hygon")
 
 
 @pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name
-    not in ("nvidia", "metax", "thead", "mthreads", "hygon", "ascend"),
+    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
     reason="this backend has no validated fused FP8 implementation",
 )
 @pytest.mark.parametrize(
@@ -49,8 +47,8 @@ BASELINE_HAS_CLAMP = (
 def test_silu_mul_per_token_group_quant_fp8_colmajor(
     shape, dtype, use_ue8m0, clamp_limit
 ):
-    if clamp_limit is not None and not BASELINE_HAS_CLAMP:
-        pytest.skip("selected baseline does not support clamp_limit")
+    if clamp_limit is not None and "clamp_limit" not in BASELINE_PARAMETERS:
+        pytest.skip("installed vLLM baseline does not support clamp_limit")
     torch.manual_seed(1337)
     x = torch.randn(shape, dtype=dtype, device=flaggems_vllm.device)
     # Exercise the sign of zero for positive and negative gates explicitly.
@@ -58,7 +56,7 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor(
     x[0, 1] = -1.0
     x[0, shape[1] // 2 : shape[1] // 2 + 2] = -0.0
     reference_kwargs = {"use_ue8m0": use_ue8m0}
-    if BASELINE_HAS_CLAMP:
+    if "clamp_limit" in BASELINE_PARAMETERS:
         reference_kwargs["clamp_limit"] = clamp_limit
     ref_output, ref_scales = baseline_silu_mul_quant(x, **reference_kwargs)
     output, scales = flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor(
@@ -66,3 +64,52 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor(
     )
     torch.testing.assert_close(scales, ref_scales, rtol=1e-6, atol=0)
     assert torch.equal(output.view(torch.uint8), ref_output.view(torch.uint8))
+
+
+@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
+    reason="this backend has no validated fused FP8 implementation",
+)
+@pytest.mark.parametrize(
+    "group_size, alpha, beta, dtype",
+    [(64, 1.702, 1.0, torch.float16), (256, 0.75, -0.25, torch.float32)],
+)
+def test_silu_mul_per_token_group_quant_fp8_colmajor_activation(
+    group_size, alpha, beta, dtype
+):
+    if "beta" not in BASELINE_PARAMETERS:
+        pytest.skip("installed vLLM baseline does not support alpha and beta")
+
+    torch.manual_seed(1337)
+    x = torch.randn(
+        (group_size, 4 * group_size), dtype=dtype, device=flaggems_vllm.device
+    )
+    kwargs = dict(
+        group_size=group_size, alpha=alpha, beta=beta, eps=1e-8, use_ue8m0=True
+    )
+    ref_output, ref_scales = baseline_silu_mul_quant(x, **kwargs)
+    out = torch.empty_like(ref_output)
+    output, scales = flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor(
+        x, out, **kwargs
+    )
+    assert output is out
+    assert scales.stride() == ref_scales.stride()
+    torch.testing.assert_close(scales, ref_scales, rtol=1e-6, atol=0)
+    assert torch.equal(output.view(torch.uint8), ref_output.view(torch.uint8))
+
+
+@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name not in SUPPORTED_VENDORS,
+    reason="this backend has no validated fused FP8 implementation",
+)
+def test_silu_mul_per_token_group_quant_fp8_colmajor_defaults():
+    x = torch.randn((128, 256), dtype=torch.bfloat16, device=flaggems_vllm.device)
+    x[0, 0] = 1.0
+    x[0, 128] = -0.0
+    ref_output, ref_scales = baseline_silu_mul_quant(x)
+    output, scales = flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor(x)
+    assert output.dtype == ref_output.dtype
+    assert torch.equal(output.view(torch.uint8), ref_output.view(torch.uint8))
+    torch.testing.assert_close(scales, ref_scales, rtol=1e-6, atol=0)

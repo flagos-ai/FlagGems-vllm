@@ -26,6 +26,7 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.silu_mul_per_token_group_quant_fp8_colmajor import (
+    _input_beta,
     _launch_platform_fp8,
     _needs_general_quantization,
     _prune_silu_tiles,
@@ -43,7 +44,16 @@ from flaggems_vllm.utils import libentry, libtuner
     ),
     flagtune_op_name="silu_mul_per_token_group_quant_fp8_colmajor",
     flagtune_expand_op_name="silu_mul_per_token_group_quant_fp8_tile_thead",
-    key=["M", "N", "DTYPE", "UE", "HAS_CLAMP", "DEVICE_NAME", "INDEX64"],
+    key=[
+        "M",
+        "N",
+        "DTYPE",
+        "UE",
+        "HAS_CLAMP",
+        "DEVICE_NAME",
+        "INDEX64",
+        "GROUP_SIZE",
+    ],
     prune_configs_by={"early_config_prune": _prune_silu_tiles},
     use_cuda_graph=True,
     rep=30,
@@ -62,11 +72,29 @@ def _silu_mul_quant_autotuned(
     DTYPE: tl.constexpr,
     DEVICE_NAME: tl.constexpr,
     INDEX64: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
     BR: tl.constexpr,
     BG: tl.constexpr,
 ):
     _silu_mul_quant_tile(
-        X, Q, S, M, N, EPS, CLAMP, HAS_CLAMP, UE, BR, BG, "thead", INDEX64
+        X,
+        Q,
+        S,
+        M,
+        N,
+        EPS,
+        CLAMP,
+        HAS_CLAMP,
+        UE,
+        BR,
+        BG,
+        "thead",
+        GROUP_SIZE,
+        ALPHA,
+        BETA,
+        INDEX64,
     )
 
 
@@ -76,15 +104,19 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     use_ue8m0: bool | None = None,
     eps: float = 1e-10,
     clamp_limit: float | None = None,
+    group_size: int = 128,
+    alpha: float = 1.0,
+    beta: float = 0.0,
 ):
-    """Return quantized activations and column-major FP32 group-128 scales."""
+    """Return quantized activations and column-major FP32 scales."""
     output, scales, use_ue8m0 = _validate_and_allocate(
-        input, output, use_ue8m0, eps, clamp_limit
+        input, output, use_ue8m0, group_size
     )
     m, n = input.shape
     if m == 0 or n == 0:
         return output, scales
 
+    beta = _input_beta(beta)
     guard = (
         nullcontext()
         if torch_device_fn.current_device() == input.device.index
@@ -92,10 +124,20 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     )
     with guard:
         if _needs_general_quantization(output, use_ue8m0, eps, clamp_limit):
-            _launch_platform_fp8(input, output, scales, use_ue8m0, eps, clamp_limit)
+            _launch_platform_fp8(
+                input,
+                output,
+                scales,
+                use_ue8m0,
+                eps,
+                clamp_limit,
+                group_size,
+                alpha,
+                beta,
+            )
             return output, scales
         _silu_mul_quant_autotuned[
-            lambda meta: (m // meta["BR"], n // (256 * meta["BG"]))
+            lambda meta: (m // meta["BR"], n // (2 * group_size * meta["BG"]))
         ](
             input,
             output.view(torch.uint8),
@@ -109,6 +151,9 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
             str(input.dtype),
             torch_device_fn.get_device_name(input.device),
             input.numel() >= 2**31,
+            group_size,
+            alpha,
+            beta,
             enable_fp_fusion=False,
         )
     return output, scales

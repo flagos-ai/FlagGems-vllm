@@ -48,18 +48,26 @@ def repository_module_names() -> set[str]:
     return names
 
 
+def package_depth_for(path: Path) -> int:
+    """Return the maximum relative-import level that stays within flaggems_vllm."""
+    return len(path.relative_to(PACKAGE_ROOT).parts)
+
+
 def non_absolute_internal_imports(
     source: str,
     internal_names: set[str],
+    *,
+    package_depth: int | None = None,
 ) -> list[tuple[int, str]]:
-    """Find relative imports and bare imports that match repository modules."""
+    """Find bare internal imports and relative imports escaping flaggems_vllm."""
     lines = source.splitlines()
     violations = []
     for node in ast.walk(ast.parse(source)):
         imported_modules: list[str]
         if isinstance(node, ast.ImportFrom):
             if node.level:
-                violations.append((node.lineno, lines[node.lineno - 1].strip()))
+                if package_depth is not None and node.level > package_depth:
+                    violations.append((node.lineno, lines[node.lineno - 1].strip()))
                 continue
             imported_modules = [node.module or ""]
         elif isinstance(node, ast.Import):
@@ -85,7 +93,9 @@ class AbsoluteOperatorImportTest(unittest.TestCase):
         for path in production_operator_files():
             source = path.read_text(encoding="utf-8")
             for line_number, statement in non_absolute_internal_imports(
-                source, internal_names
+                source,
+                internal_names,
+                package_depth=package_depth_for(path),
             ):
                 relative_path = path.relative_to(REPO_ROOT)
                 violations.append(f"{relative_path}:{line_number}: {statement}")
@@ -93,15 +103,17 @@ class AbsoluteOperatorImportTest(unittest.TestCase):
         self.assertEqual(
             violations,
             [],
-            "Production operators must use absolute 'flaggems_vllm.*' imports:\n"
-            + "\n".join(violations),
+            "Production operators must use package-qualified 'flaggems_vllm.*' "
+            "or in-package relative imports:\n" + "\n".join(violations),
         )
 
-    def test_scanner_rejects_relative_and_bare_repository_imports(self):
+    def test_scanner_allows_relative_and_rejects_bare_repository_imports(self):
         source = "\n".join(
             (
                 "from .scaled_int8_quant import scaled_int8_quant",
+                "from ..common import vendors",
                 "from backend_utils import VendorDescriptor",
+                "import backend_utils",
                 "import flaggems_vllm.ops",
                 "import torch",
             )
@@ -110,12 +122,42 @@ class AbsoluteOperatorImportTest(unittest.TestCase):
         self.assertEqual(
             non_absolute_internal_imports(
                 source,
-                {"backend_utils", "scaled_int8_quant"},
+                {"backend_utils", "scaled_int8_quant", "common"},
+                package_depth=2,
             ),
             [
-                (1, "from .scaled_int8_quant import scaled_int8_quant"),
-                (2, "from backend_utils import VendorDescriptor"),
+                (3, "from backend_utils import VendorDescriptor"),
+                (4, "import backend_utils"),
             ],
+        )
+
+    def test_scanner_rejects_relative_import_beyond_package_root(self):
+        source = "\n".join(
+            (
+                "from .helper import foo",
+                "from ..utils import bar",
+                "from ...outside import baz",
+            )
+        )
+
+        self.assertEqual(
+            non_absolute_internal_imports(
+                source,
+                {"helper", "utils"},
+                package_depth=2,
+            ),
+            [
+                (3, "from ...outside import baz"),
+            ],
+        )
+
+    def test_package_depth_for_paths_within_package(self):
+        self.assertEqual(package_depth_for(PACKAGE_ROOT / "ops_moe_mxq.py"), 1)
+        self.assertEqual(
+            package_depth_for(
+                BACKEND_ROOT / "_thead/ops/megapreattention.py",
+            ),
+            5,
         )
 
 

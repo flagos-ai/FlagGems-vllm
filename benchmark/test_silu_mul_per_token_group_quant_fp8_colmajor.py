@@ -14,8 +14,8 @@
 
 """Fused FP8 latency (framework milliseconds); speedup = baseline / Gems.
 
-Ascend uses a Torch composition with software E4M3FN encoding. Other backends
-use the fused baseline imported from the installed vLLM library.
+Ascend uses the Torch reference because 910B lacks native FP8 casts.
+Other backends use the installed vLLM implementation.
 Use ``--mode cudagraph`` to measure captured device work through graph replay.
 """
 

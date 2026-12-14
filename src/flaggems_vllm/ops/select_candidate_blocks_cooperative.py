@@ -129,6 +129,7 @@ def _block_scores_kernel(
     width,
     nblocks,
     BLOCK_SIZE: tl.constexpr,
+    BLOCK_POW2: tl.constexpr,
     K: tl.constexpr,
     TILE: tl.constexpr,
 ):
@@ -145,7 +146,7 @@ def _block_scores_kernel(
         for tile in range(0, K, TILE):
             slots = tile + tl.arange(0, TILE)
             tl.store(out + row * K + slots, -1, slots < K)
-    offsets = tl.arange(0, triton.next_power_of_2(BLOCK_SIZE))
+    offsets = tl.arange(0, BLOCK_POW2)
     cols = blocks[:, None] * BLOCK_SIZE + offsets[None, :]
     values = tl.load(
         logits + row * stride_row + cols * stride_col,
@@ -295,6 +296,7 @@ def select_candidate_blocks_cooperative(
         width,
         nblocks,
         BLOCK_SIZE=block_size,
+        BLOCK_POW2=triton.next_power_of_2(block_size),
         K=k,
         TILE=tile,
         num_warps=num_warps,
@@ -309,10 +311,22 @@ def select_candidate_blocks_cooperative(
         )
     # Rows of at most k blocks take all of them and pad with -1. nblocks bounds
     # every row's length (lengths <= nblocks by construction).
-    topk, needs_finalize = _resolve_block_topk()
-    topk(scores, lengths, out, workspace, k, nblocks)
+    import flaggems_vllm
 
-    if needs_finalize:
-        _finalize_candidates_kernel[(rows, triton.cdiv(k, _FINALIZE_TILE))](
-            out, scores, lengths, nblocks, k, _FINALIZE_TILE
+    if getattr(flaggems_vllm, "vendor_name", None) == "metax":
+        # MetaX: persistent_topk cooperative path needs TLE shared-memory atomics
+        # the metax FlagTree build cannot compile, so use the local pure-Triton
+        # radix select, which emits only valid ids + -1 padding (no finalize).
+        from flaggems_vllm.runtime.backend._metax.ops.select_candidate_block_topk import (
+            block_topk_metax,
         )
+
+        block_topk_metax(scores, lengths, out, k, workspace)
+    else:
+        topk, needs_finalize = _resolve_block_topk()
+        topk(scores, lengths, out, workspace, k, nblocks)
+
+        if needs_finalize:
+            _finalize_candidates_kernel[(rows, triton.cdiv(k, _FINALIZE_TILE))](
+                out, scores, lengths, nblocks, k, _FINALIZE_TILE
+            )
