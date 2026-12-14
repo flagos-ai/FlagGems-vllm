@@ -70,7 +70,8 @@ def _silu_mul_quant_kernel(
     up = tl.where(up == 0.0, 0.0, up).to(X.dtype.element_ty)
     gate = gate.to(tl.float32)
     glu = (gate / (1.0 + tl.exp(-gate))).to(X.dtype.element_ty)
-    values = (glu * up).to(X.dtype.element_ty).to(tl.float32)
+    # Match vLLM: widen the product directly, without another input cast.
+    values = (glu * up).to(tl.float32)
     amax = tl.maximum(tl.max(tl.abs(values), axis=1), EPS)
     scale = amax * (1.0 / 448.0)
     if UE:

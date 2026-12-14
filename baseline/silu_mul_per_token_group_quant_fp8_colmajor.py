@@ -29,8 +29,8 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
 ):
     """Torch composition with software FP8 encoding for devices without FP8 casts.
 
-    Keep vLLM/Triton's dtype rules: SiLU narrows to the input dtype, BF16
-    multiplication promotes to FP32, and FP16 multiplication narrows to FP16.
+    Match the vLLM 0.24 activation on 910B. SiLU narrows to the input dtype.
+    The BF16 path retains the FP32 product, while FP16 rounds before widening.
     Scales are FP32 with column-major layout; FP8 conversion uses round-to-nearest-even.
     """
     x = input
@@ -61,7 +61,7 @@ def silu_mul_per_token_group_quant_fp8_colmajor(
     up = up.float().add(0.0).to(x.dtype)
     gate = gate.float()
     silu = (gate / (1.0 + torch.exp(-gate))).to(x.dtype)
-    # Triton promotes BF16 arithmetic to FP32, unlike eager Torch BF16 mul.
+    # On 910B the vLLM BF16 product reaches absmax without BF16 rounding.
     y = silu.float() * up.float() if x.dtype == torch.bfloat16 else (silu * up).float()
     grouped = y.reshape(x.shape[0], -1, 128)
     scales = grouped.abs().amax(dim=-1).clamp_min(eps) * (1.0 / 448.0)

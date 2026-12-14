@@ -113,3 +113,22 @@ def test_silu_mul_per_token_group_quant_fp8_colmajor_defaults():
     assert output.dtype == ref_output.dtype
     assert torch.equal(output.view(torch.uint8), ref_output.view(torch.uint8))
     torch.testing.assert_close(scales, ref_scales, rtol=1e-6, atol=0)
+
+
+@pytest.mark.silu_mul_per_token_group_quant_fp8_colmajor
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend", reason="Ascend BF16 rounding"
+)
+def test_ascend_bf16_silu_product_precision():
+    # SiLU(1) rounds to 187/256 in BF16. Its product with 1.5 is exactly
+    # 561/512 in FP32, but would round to 1.09375 with another BF16 cast.
+    x = torch.ones((128, 256), dtype=torch.bfloat16, device=flaggems_vllm.device)
+    x[:, 128:] = 1.5
+    for op in (
+        baseline_silu_mul_quant,
+        flaggems_vllm.silu_mul_per_token_group_quant_fp8_colmajor,
+    ):
+        output, scales = op(x, use_ue8m0=False)
+        expected = torch.full_like(scales, (561 / 512) / 448)
+        torch.testing.assert_close(scales, expected, rtol=1e-6, atol=0)
+        assert torch.all(output.view(torch.uint8) == 0x7E)
