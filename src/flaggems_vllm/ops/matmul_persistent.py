@@ -1582,9 +1582,6 @@ def _device_policy(index):
     h20 = (props.major, props.minor) == (9, 0) and "H20" in props.name.split()
     return dict(
         h20=h20,
-        # Vendor ports gate their small-matrix fast path on this key name; the
-        # generic port only takes that path on H20, so mirror it here instead of
-        # leaving callers without the key.
         small_matrix=h20,
         sms=props.multi_processor_count,
         supported=props.major >= 8,

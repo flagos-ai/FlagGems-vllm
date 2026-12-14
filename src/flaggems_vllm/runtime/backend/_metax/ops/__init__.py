@@ -44,9 +44,13 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
+)
 from flaggems_vllm.runtime.backend._metax.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
     fused_kimi_k3_mla_key_concat_kv_cache_insert,
 )
+from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe import fused_marlin_moe
 from flaggems_vllm.runtime.backend._metax.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
@@ -124,7 +128,9 @@ __all__ = [
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
+    "fused_marlin_moe",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
