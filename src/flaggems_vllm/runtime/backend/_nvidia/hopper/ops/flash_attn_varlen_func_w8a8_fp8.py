@@ -234,9 +234,7 @@ def _safe_v_ratio(v_sc_prev, v_sc_eff):
 
 
 @triton.jit
-def _adjust_n_full_for_neg_descale(
-    n_full, q_sc, kd_base, kd_ks, BLOCK_N: tl.constexpr
-):
+def _adjust_n_full_for_neg_descale(n_full, q_sc, kd_base, kd_ks, BLOCK_N: tl.constexpr):
     # Phase 0 uses tl.max(qk) * s_qk (valid for s_qk >= 0); overlap this scan
     # with in-flight TMA prefetches and fall back to Phase 1 if any q/k scale < 0.
     if n_full > 0:
@@ -919,7 +917,9 @@ def _flash_attn_w8a8_hopper_direct_kernel(
         if v_skip:
             tl.store(
                 tle.gpu.set_layout(tle.gpu.local_ptr(sVt), vt_enc),
-                tle.gpu.set_layout(tl.zeros((HEAD_DIM, BLOCK_N), dtype=V_DTYPE), vt_enc),
+                tle.gpu.set_layout(
+                    tl.zeros((HEAD_DIM, BLOCK_N), dtype=V_DTYPE), vt_enc
+                ),
             )
         else:
             v_reg = tl.load(tle.gpu.set_layout(tle.gpu.local_ptr(sV.slot(cur)), v_enc))
@@ -1005,7 +1005,9 @@ def _flash_attn_w8a8_hopper_direct_kernel(
         if v_skip:
             tl.store(
                 tle.gpu.set_layout(tle.gpu.local_ptr(sVt), vt_enc),
-                tle.gpu.set_layout(tl.zeros((HEAD_DIM, BLOCK_N), dtype=V_DTYPE), vt_enc),
+                tle.gpu.set_layout(
+                    tl.zeros((HEAD_DIM, BLOCK_N), dtype=V_DTYPE), vt_enc
+                ),
             )
         else:
             v_reg = tl.load(tle.gpu.set_layout(tle.gpu.local_ptr(sV.slot(cur)), v_enc))
