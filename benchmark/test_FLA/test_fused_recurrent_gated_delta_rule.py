@@ -2,7 +2,6 @@
 # Copyright 2026 FlagOS Contributors
 """No-Graph, reset-outside-event recurrent GDN benchmark with independent oracle."""
 
-import importlib
 import importlib.util
 import inspect
 import json
@@ -101,6 +100,7 @@ class RecurrentGDNBenchmark(base.Benchmark):
 
     def record_shapes(self, *args, **kwargs):
         return dict(
+            baseline_key=workload.key_shape({"case": self._case}),
             case=self._case[0],
             entry=self._entry,
             native=self._native_result,
@@ -119,6 +119,36 @@ class RecurrentGDNBenchmark(base.Benchmark):
         case, dtype, entry = self._case, self._dtype, self._entry
         state0 = data["initial_state"].clone()
         expected = reference(data)
+        readonly = {
+            k: v.clone()
+            for k, v in data.items()
+            if isinstance(v, torch.Tensor) and k != "initial_state"
+        }
+        # All core cases update a state pool in place. Compute the mask from
+        # the oracle once, including the holes in ragged index tables.
+        original = state0.cpu()
+        untouched = (expected[1] == original).flatten(1).all(1)
+
+        def validate(fn):
+            data["initial_state"].copy_(state0)
+            result = fn(**data)
+            assert isinstance(result, tuple) and len(result) == 2
+            out, final = result
+            state = data["initial_state"]
+            assert out.device == data["v"].device and final.device == state.device
+            assert (
+                final.data_ptr() == state.data_ptr()
+                and final.stride() == state.stride()
+            )
+            assert_result(result, expected, dtype)
+            # Chunk the exact comparison to bound scratch space on decode256.
+            for start in range(0, len(state), 32):
+                rows = slice(start, start + 32)
+                mask = untouched[rows]
+                assert torch.equal(state[rows].cpu()[mask], original[rows][mask])
+            for k, value in readonly.items():
+                assert torch.equal(data[k], value), f"{k} was modified"
+
         candidate = self.gems_op
         row = dict(
             case=case[0],
@@ -147,10 +177,9 @@ class RecurrentGDNBenchmark(base.Benchmark):
         )
         functions = {"gems": candidate}
         try:
-            module = importlib.import_module(
-                "vllm.model_executor.layers.fla.ops.fused_recurrent"
-            )
-            native = module.fused_recurrent_gated_delta_rule
+            native = workload.native()
+            if native is None:
+                raise RuntimeError(workload.NATIVE_UNAVAILABLE_REASON)
             assert native is not candidate
             self._native_fn = native
             row["native_file"] = inspect.getfile(native)
@@ -183,11 +212,11 @@ class RecurrentGDNBenchmark(base.Benchmark):
             functions = dict(reversed(list(functions.items())))
         candidate_error = None
         for name, fn in functions.items():
-            data["initial_state"].copy_(state0)
+            for k, value in readonly.items():
+                data[k].copy_(value)
             key = "candidate_accuracy" if name == "gems" else name + "_accuracy"
             try:
-                result = fn(**data)
-                assert_result(result, expected, dtype)
+                validate(fn)
                 row[key] = "PASS"
             except Exception as exc:
                 row[key] = "FAIL"
@@ -199,8 +228,7 @@ class RecurrentGDNBenchmark(base.Benchmark):
             try:
                 # Only implementations passing the oracle are eligible for timing.
                 values = _measure(fn, data, state0)
-                data["initial_state"].copy_(state0)
-                assert_result(fn(**data), expected, dtype)
+                validate(fn)
                 row[name + "_samples_ms"] = values
                 row[name + "_ms"] = statistics.median(values)
                 if name == "native":
