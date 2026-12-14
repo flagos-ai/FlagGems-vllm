@@ -644,8 +644,9 @@ class ConfigLoader(object):
                         "HAS_CLAMP",
                         "DEVICE_NAME",
                         "INDEX64",
+                        "GROUP_SIZE",
                     ],
-                    "default_strategy": ["default"] * 7,
+                    "default_strategy": ["default"] * 8,
                     "expand_yaml_path": os.path.join(
                         os.path.dirname(__file__),
                         "backend",
@@ -657,8 +658,16 @@ class ConfigLoader(object):
             },
             "silu_mul_per_token_group_quant_fp8_tile": {
                 "yaml_op_name": "silu_mul_per_token_group_quant_fp8_tile",
-                "key": ["M", "N", "DTYPE", "UE", "HAS_CLAMP", "DEVICE_NAME"],
-                "default_strategy": ["default"] * 6,
+                "key": [
+                    "M",
+                    "N",
+                    "DTYPE",
+                    "UE",
+                    "HAS_CLAMP",
+                    "DEVICE_NAME",
+                    "GROUP_SIZE",
+                ],
+                "default_strategy": ["default"] * 7,
                 "expand_yaml_path": os.path.join(
                     os.path.dirname(__file__),
                     "backend",
