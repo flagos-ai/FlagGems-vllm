@@ -114,6 +114,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.hc_down_silu import hc_down_silu
 from flaggems_vllm.runtime.backend._ascend.ops.hc_expand import hc_expand
 from flaggems_vllm.runtime.backend._ascend.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.runtime.backend._ascend.ops.hc_silu import hc_silu
+from flaggems_vllm.runtime.backend._ascend.ops.hc_split_sinkhorn import (
+    hc_split_sinkhorn,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -170,6 +173,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.persistent_topk import persistent
 from flaggems_vllm.runtime.backend._ascend.ops.ple_conv import ple_conv
 from flaggems_vllm.runtime.backend._ascend.ops.ple_state import ple_state_scatter_
 from flaggems_vllm.runtime.backend._ascend.ops.qsa import qwen4_store_qsa_kv_rows
+from flaggems_vllm.runtime.backend._ascend.ops.qsa_compress_groups_with_ratio import (
+    qsa_compress_groups_with_ratio,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_mqa import qwen4_qsa_mqa_paged_dot
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode import (
@@ -306,6 +312,7 @@ __all__ = [
     "hc_expand",
     "hc_gate_mix",
     "hc_silu",
+    "hc_split_sinkhorn",
     "ihc_pre",
     "indexer_epilogue",
     "indexer_gemm_score",
@@ -332,6 +339,7 @@ __all__ = [
     "ple_conv",
     "ple_state_scatter_",
     "prepare_compressor_workspace",
+    "qsa_compress_groups_with_ratio",
     "qsa_prepare",
     "qsa_select_paged_decode",
     "quant_lightning_indexer",
