@@ -723,7 +723,11 @@ if HAS_TLE:
                 -1,
             )
             tl.store(tle.gpu.local_ptr(cached_indices), index_data)
-        query = tl.load(Q + batch * qb + heads[:, None] * qh + dims[None, :])
+        # The joint Q/RoPE copy can give an FP8 lane less than the four bytes
+        # required by cp.async. Load Q synchronously in the RoPE variant.
+        query = tl.load(
+            Q + batch * qb + heads[:, None] * qh + dims[None, :], volatile=HAS_ROPE
+        )
         if HAS_ROPE:
             query_rope = tl.load(
                 QR + batch * qrb + heads[:, None] * qrh + ropes[None, :]
@@ -824,6 +828,7 @@ if HAS_TLE:
                     KR + pages[:, None] * krp + slots[:, None] * krt + ropes[None, :],
                     valid[:, None],
                     0.0,
+                    volatile=True,
                 )
             if HAS_ROPE:
                 tl.store(tle.gpu.local_ptr(skr.slot(buf)), rope)

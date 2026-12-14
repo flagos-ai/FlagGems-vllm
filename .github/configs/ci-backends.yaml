@@ -84,7 +84,34 @@ platforms:
       --ulimit memlock=-1
       --ulimit stack=67108864
     container_volumes: []
+    # The vendor base vLLM image ships torch, Triton and vLLM without flag-gems.
+    install_with_setup_sh: true
     gpu_check_script: tools/gpu_check_hygon.sh
+
+  thead:
+    description: "T-Head PPU (ZW810E) on the vLLM-for-SAIL image"
+    # PR label that schedules this platform by hand.
+    label: vendor/THead
+    backend: thead
+    runner_labels: flagcicd-810e
+    container_image: >-
+      pkg.flytiger-eco.com/docker_release/llm:v2.1.1-pytorch2.11.0-ubuntu24.04-cuda13.0-vllm0.23.0-py312
+    # Device flags follow the vendor's recommended `docker run` arguments.
+    # NOTE: do not add --network=host. GitHub Actions attaches job containers
+    # to its own user-defined network, and Docker rejects combining it with
+    # host mode ("cannot attach both user-defined and non-user-defined
+    # network-modes").
+    container_options: >-
+      --privileged
+      --ipc=host
+      --device=/dev/alixpu_ctl
+      --device=/dev/alixpu
+      --ulimit memlock=-1
+      --ulimit stack=67108864
+      --init
+      --shm-size=8g
+    container_volumes: []
+    gpu_check_script: tools/gpu_check_thead.sh
 
   ascend:
     description: "Huawei Ascend 910C on the official vllm-ascend image"

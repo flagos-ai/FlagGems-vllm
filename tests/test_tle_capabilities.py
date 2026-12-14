@@ -194,3 +194,63 @@ def test_incomplete_tle_topk_matches_reference(load_topk_module):
         actual = logits[row, start + selected].sort(descending=True).values
         expected = logits[row, start:end].topk(top_k).values
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _fake_tle(monkeypatch, range_cls=None, supported=True):
+    """Replace ``triton.experimental.tle`` and ``.language`` for one test."""
+    experimental = import_module("triton.experimental")
+    package = ModuleType("triton.experimental.tle")
+    package.language = SimpleNamespace(range=range_cls or _RangeWithReorder)
+    package.is_tle_supported = lambda primitives: supported
+    monkeypatch.setattr(experimental, "tle", package, raising=False)
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, f"{package.__name__}.language", package.language)
+    return package
+
+
+class _RangeWithReorder:
+    def __init__(self, arg1, reorder=False):
+        pass
+
+
+class _RangeWithoutReorder:
+    def __init__(self, arg1):
+        pass
+
+
+def _uncached(name):
+    """The function behind its lru_cache, so each case sees its own TLE."""
+    return getattr(
+        import_module("flaggems_vllm.utils.triton_version_utils"), name
+    ).__wrapped__
+
+
+@pytest.mark.parametrize(
+    "range_cls,supported,expected",
+    [
+        (_RangeWithReorder, True, True),
+        # Plain Triton 3.6 ships tle.range without the hint.
+        (_RangeWithoutReorder, True, False),
+        # tle.range must be in the TLE whitelist of the backend the kernel routes to.
+        (_RangeWithReorder, False, False),
+    ],
+)
+def test_range_reorder_needs_the_keyword_and_the_whitelist(
+    monkeypatch, range_cls, supported, expected
+):
+    _fake_tle(monkeypatch, range_cls, supported)
+    assert _uncached("has_tle_range_reorder")(0, 0, 0) is expected
+
+
+def test_range_reorder_needs_the_minimum_version(monkeypatch):
+    _fake_tle(monkeypatch)
+    version_utils = import_module("flaggems_vllm.utils.triton_version_utils")
+    monkeypatch.setattr(version_utils.triton, "__version__", "3.5.0")
+    assert _uncached("has_tle_range_reorder")(3, 6, 0) is False
+    monkeypatch.setattr(version_utils.triton, "__version__", "3.6.0+flagtree")
+    assert _uncached("has_tle_range_reorder")(3, 6, 0) is True
+
+
+def test_range_reorder_without_the_tle_package_is_unsupported(monkeypatch):
+    monkeypatch.setitem(sys.modules, "triton.experimental.tle", None)
+    assert _uncached("has_tle_range_reorder")(0, 0, 0) is False

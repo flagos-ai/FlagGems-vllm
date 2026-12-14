@@ -49,6 +49,9 @@ def _mhc_fn_cache(fn: torch.Tensor) -> dict:
     """Store for the weight copies this op derives, validated by identity plus
     _version and data_ptr so that an in-place edit invalidates them.
     """
+    if fn.is_inference():
+        # Inference tensors do not track _version counters.
+        return {}
     key = id(fn)
     version = fn._version
     ptr = fn.data_ptr()
