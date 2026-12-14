@@ -29,8 +29,7 @@ median of 5 x 50 launches after 30 warmups):
   gate, while the difference form stays finite).  Measuring on the host is
   correct but taxes the rows below T=4096; reducing the tile in the kernel
   costs two cheap reductions, needs no round trip, and falls back to the
-  difference form for the deep tiles alone.  ``FG_KDA_INTRA_FORM=diff`` still
-  forces the general form for investigations.
+  difference form for the deep tiles alone.
 * the state stays V-first end to end, which is the layout the fused h/o pass
   wants (K-first forces a transposed 64 x BV tile inside the serial loop).
 

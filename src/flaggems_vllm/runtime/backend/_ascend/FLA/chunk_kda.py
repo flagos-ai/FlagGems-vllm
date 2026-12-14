@@ -342,11 +342,9 @@ def _chunk_kda_backend() -> str:
 # of failing to compile.  K=64 stays on the fast path.
 # The state kernel itself has a per-shape BV policy that keeps K = V = 128
 # inside the 910B4 UB budget (it runs the wide tiles single-buffered and
-# measured 4.98 ms at (1, 8192, 8, 128, 128)), but whether the whole pipeline
-# (intra + output kernels) compiles at that width was only probed for 64.
-# Keep 64 as the default and let an experiment widen it.
-_TLE_DIM_ENV = os.environ.get("FG_KDA_ASCEND_TLE_MAX_DIM", "").strip()
-_TLE_MAX_HEAD_DIM = int(_TLE_DIM_ENV or 64)
+# measured 4.98 ms at (1, 8192, 8, 128, 128)), and the whole TLE pipeline
+# (intra + output kernels) compiles at that width.
+_TLE_MAX_HEAD_DIM = 64
 
 # K = V = 128 runs the TLE chain too once the token axis is long enough to
 # amortise its larger per-launch working set: the wide tiles are
@@ -354,12 +352,8 @@ _TLE_MAX_HEAD_DIM = int(_TLE_DIM_ENV or 64)
 # pipeline (0.83 ms vs 0.73 ms measured), while at 8192 they win by ~2x
 # (4.53 ms vs 8.70 ms fp16, 3.93 ms vs 8.70 ms bf16 on 910B4-1).  The
 # threshold keeps short rows on the portable path.
-# An explicit ``FG_KDA_ASCEND_TLE_MAX_DIM=64`` keeps the old semantics (TLE
-# only up to 64 columns); leaving it unset keeps the wide row active.
-_TLE_WIDE_HEAD_DIM = 0 if (_TLE_DIM_ENV and _TLE_MAX_HEAD_DIM < 128) else 128
-_TLE_WIDE_MIN_TOKENS = int(
-    os.environ.get("FG_KDA_ASCEND_TLE_MIN_TOKENS", "2048").strip() or 2048
-)
+_TLE_WIDE_HEAD_DIM = 128
+_TLE_WIDE_MIN_TOKENS = 2048
 
 
 def _tle_head_dims_ok(k: torch.Tensor, v: torch.Tensor, t: int | None = None) -> bool:
@@ -1976,9 +1970,8 @@ def chunk_kda_fwd_with_cumulative_g(
 # h/o tuning space narrowed.  Slicing with the state carried across slices is
 # algebraically exact for the chunked recurrence (every intermediate h/o pass
 # already restarts from ``initial_state``) and keeps each launch short.  The
-# slice size can be overridden with ``FG_KDA_ASCEND_FUSED_SLICE``; ``0``
-# disables slicing.
-_FUSED_SLICE_T = int(os.environ.get("FG_KDA_ASCEND_FUSED_SLICE", "8192"))
+# slice size is fixed at 8192 tokens.
+_FUSED_SLICE_T = 8192
 
 
 def _fused_gate_then_forward(

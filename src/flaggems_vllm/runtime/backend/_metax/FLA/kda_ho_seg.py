@@ -7,8 +7,6 @@ other backends never import this file.
 
 from __future__ import annotations
 
-import os
-
 import torch
 import triton
 from triton import language as tl
@@ -918,16 +916,7 @@ def _seg_exact_compose(K, V) -> bool:
     The scan holds one ``[K, BV]`` tile of K rows per program, so the matmul needs
     every K row of the state in that tile: ``K == V`` and ``16 <= K <= 64``.  A
     wider K would need the K axis split across programs, which no path does.
-    ``FG_KDA_HO_SEG_MTX`` overrides the dtype of the transition buffer (``f32``
-    default, ``half``/``bf16`` to trade the compose's precision for bandwidth).
     """
-    if os.environ.get("FG_KDA_HO_SEG_EXACT", "1").strip().lower() in (
-        "0",
-        "false",
-        "no",
-        "off",
-    ):
-        return False
     return V == K and 16 <= K <= 64
 
 
@@ -965,11 +954,9 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K) -> int:
     the scan applies it as a matmul; the diagonal-only compose is what made the
     first version fail 13/25 accuracy cases (o ratio 5e-2..1.6e-1).
 
-    Auto is therefore on for the MACA backend only, where that matrix compose is
-    verified against the serial chain, and only when ``_seg_exact_compose`` says
-    one tile can hold the matrix.  ``FG_KDA_HO_SEG`` overrides on any backend:
-    ``off``/``0`` disables, an integer sets the count (rounded down to a divisor
-    of the chunk count).
+    The count is derived here from the device: auto is on for the MACA backend
+    only, where that matrix compose is verified against the serial chain, and
+    only when ``_seg_exact_compose`` says one tile can hold the matrix.
     """
     if cu_seqlens is not None or chunk_size != 16 or T % BT:
         return 1
@@ -979,47 +966,27 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K) -> int:
     # walk is cheaper (``T=1024`` at 2 segments measured 0.80x/0.75x).
     if n_chunks < 128:
         return 1
-    raw = os.environ.get("FG_KDA_HO_SEG", "").strip().lower()
-    if raw in ("off", "0", "false"):
+    # Every MACA row that can compose exactly is segmented: the state pass is a
+    # serial chain per program, so the walk is worth cutting on both the
+    # idle-grid (H=8: 32 CTAs over 104 SMs) and the full-grid rows (H=32: 128
+    # CTAs, still little more than one wave).  The count targets ~16 chunks per
+    # SM, which is where both measured optima landed.
+    if not _is_maca_device() or not _seg_exact_compose(K, V):
         return 1
-    if raw:
-        try:
-            n_seg = int(raw)
-        except ValueError:
-            return 1
+    sm = _sm_count()
+    grid = N * HV * triton.cdiv(V, 16)
+    if sm and grid > 2 * sm:
+        return 1
+    if sm:
+        n_seg = min(max(2, (16 * sm) // grid), 32, max(2, n_chunks // 4))
     else:
-        # Every MACA row that can compose exactly is segmented: the state pass
-        # is a serial chain per program, so the walk is worth cutting on both
-        # the idle-grid (H=8: 32 CTAs over 104 SMs) and the full-grid rows
-        # (H=32: 128 CTAs, still little more than one wave).  The count targets
-        # ~16 chunks per SM, which is where both measured optima landed.
-        if not _is_maca_device() or not _seg_exact_compose(K, V):
-            return 1
-        sm = _sm_count()
-        grid = N * HV * triton.cdiv(V, 16)
-        if sm and grid > 2 * sm:
-            return 1
-        if sm:
-            n_seg = min(max(2, (16 * sm) // grid), 32, max(2, n_chunks // 4))
-        else:
-            n_seg = min(16, 32, max(2, n_chunks // 4))
-        if n_seg < 2:
-            return 1
+        n_seg = min(16, 32, max(2, n_chunks // 4))
+    if n_seg < 2:
+        return 1
     for cand in range(min(n_seg, n_chunks), 1, -1):
         if n_chunks % cand == 0 and n_chunks // cand >= 4:
             return cand
     return 1
-
-
-def _seg_int(name: str, default: int) -> int:
-    """Read a segmented-pass launch knob; sweeps only, the defaults are the shipped cells."""
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return int(raw)
-    except ValueError:
-        return default
 
 
 def _kda_fwd_h_o_triton_metax(
@@ -1071,18 +1038,14 @@ def _kda_fwd_h_o_triton_metax(
     # state recurrence is sequential in the chunk index, so this is the only
     # knob that shortens the loop without touching the dependency chain, and it
     # has to divide ``NT = cdiv(T, BT)`` for the state to stay exact, so every
-    # branch below only picks a depth that divides ``NT`` (an
-    # ``FG_KDA_HO_UNROLL`` override has to obey the same rule).  Measured on H100
+    # branch below only picks a depth that divides ``NT``.  Measured on H100
     # at ``T=8192, H=8, K=V=128``: 4 -> 8 lifts cumulative 0.83x -> 0.90x and
     # fused 0.87x -> 0.92x, while at ``T=384`` (NT=24) the deeper unroll loses
     # 1.60x -> 0.83x, hence the ``NT >= 128`` floor and the ``N * HV <= 16``
     # grid condition.
     n_chunks = T // BT if cu_seqlens is None else 0
     n_seg = _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K)
-    _unroll_env = os.environ.get("FG_KDA_HO_UNROLL", "").strip()
-    if _unroll_env:
-        unroll = int(_unroll_env)
-    elif BT >= 64:
+    if BT >= 64:
         # every extra in-flight chunk keeps another whole state slice alive, and
         # at BT=64 the operands are already four times wider: 4 deep needs
         # 243200 B of shared memory against the 232448 B an H100 SM has
@@ -1152,18 +1115,12 @@ def _kda_fwd_h_o_triton_metax(
         hseg = torch.empty(n_seg, N * HV, K, V, device=kg.device, dtype=torch.float32)
         seg_state = torch.empty_like(hseg)
         seg_gsum = torch.ones(n_seg, N * HV, K, device=kg.device, dtype=torch.float32)
-        # The exact compose needs the segment's dense [K, K] transition as well.
-        # ``FG_KDA_HO_SEG_EXACT=0`` falls back to the diagonal gate product.
+        # The exact compose needs the segment's dense [K, K] transition as well;
+        # when the tile cannot hold it the scan keeps the diagonal gate product.
         exact = _seg_exact_compose(K, V)
         # The scan multiplies the transition into whole tiles, so its dtype is the
         # dot's dtype: the pipeline's own (fp16/bf16) is what the per-chunk walk
-        # above already rounds to, and ``FG_KDA_HO_SEG_MTX=f32`` pays a fp32 dot
-        # for experiments.
-        _mtx_f32 = os.environ.get("FG_KDA_HO_SEG_MTX", "").strip().lower() in (
-            "1",
-            "f32",
-            "fp32",
-        )
+        # above already rounds to.
         seg_mtx = (
             torch.empty(
                 n_seg,
@@ -1171,7 +1128,7 @@ def _kda_fwd_h_o_triton_metax(
                 K,
                 V,
                 device=kg.device,
-                dtype=torch.float32 if _mtx_f32 else u.dtype,
+                dtype=u.dtype,
             )
             if exact
             else hseg
@@ -1187,16 +1144,21 @@ def _kda_fwd_h_o_triton_metax(
         # 32 segments one stage measures 0.167 ms at V=64 and 0.451 at V=128
         # against 0.288 / 0.444 serial on ``1/8192/8``, so the split would lose
         # outright on the wide row, while two stages give 0.147 and 0.326.
-        _seg_stages_default = 1 if _is_maca_device() else 2
-        _seg_bv = _seg_int("FG_KDA_HO_SEG_BV", 32)
-        _seg_warps = _seg_int("FG_KDA_HO_SEG_WARPS", 2)
-        _seg_stages = _seg_int("FG_KDA_HO_SEG_STAGES", _seg_stages_default)
-        _seg_unroll = _seg_int("FG_KDA_HO_SEG_UNROLL", 1)
-        _scan_bv = _seg_int("FG_KDA_HO_SEG_SCAN_BV", 16)
-        _scan_warps = _seg_int("FG_KDA_HO_SEG_SCAN_WARPS", 4)
-        _scan_stages = _seg_int("FG_KDA_HO_SEG_SCAN_STAGES", 1)
-        # ``FG_KDA_HO_SEG_DUAL=0`` keeps the separate compose launch for A/B runs.
-        _dual = exact and os.environ.get("FG_KDA_HO_SEG_DUAL", "1").strip() != "0"
+        # The shipped cells, pinned rather than autotuned: one 32-wide tile per
+        # program and two warps measure 3.3% (fp16) and 4.5% (bf16) over the
+        # 16-wide default on the C550, one stage is the MACA-safe pipelining
+        # (two stages miscompile the segment start-state load), one chunk per
+        # iteration suits the short walks, and the scan stays 16-wide single
+        # stage.
+        _seg_bv = 32
+        _seg_warps = 2
+        _seg_stages = 1 if _is_maca_device() else 2
+        _seg_unroll = 1
+        _scan_bv = 16
+        _scan_warps = 4
+        _scan_stages = 1
+        # the exact compose is folded into pass 1 whenever it is available
+        _dual = exact
         _ho = _kda_fwd_h_o_triton_kernel.fn.fn
         _ho_kw = dict(
             **ho_kwargs,
@@ -1311,30 +1273,7 @@ def _kda_fwd_h_o_triton_metax(
                 )
             )
 
-        _cell_env = os.environ.get("FG_KDA_HO_CELL", "").strip()
-        _unroll_env = _seg_int("FG_KDA_HO_UNROLL", 0)
-        if _unroll_env:
-            ho_kwargs["UNROLL"] = _unroll_env
-        if _cell_env:
-            # ``FG_KDA_HO_CELL=bv,warps,stages`` pins the serial cell so the C550
-            # can be swept against the table the autotuner ships.
-            try:
-                _bv, _nw, _ns = (int(x) for x in _cell_env.split(","))
-            except ValueError as err:
-                raise ValueError("FG_KDA_HO_CELL must be 'bv,warps,stages'") from err
-            _ho = _kda_fwd_h_o_triton_kernel.fn.fn
-            _ho[(triton.cdiv(V, _bv), n_seg, N * HV)](
-                **dict(
-                    ho_kwargs,
-                    BV=_bv,
-                    IS_VARLEN=cu_seqlens is not None,
-                    USE_INITIAL_STATE=initial_state is not None,
-                    STORE_FINAL_STATE=final_state is not None,
-                    num_warps=_nw,
-                    num_stages=_ns,
-                )
-            )
-        elif _pin_key in _HO_PINNED_FALLBACK:
+        if _pin_key in _HO_PINNED_FALLBACK:
             _pinned_launch()
         else:
             try:

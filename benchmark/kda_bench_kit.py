@@ -103,23 +103,6 @@ _PERF_TRACKED_VENDORS = frozenset(
     {"nvidia", "ascend", "hygon", "metax", "mthreads", "thead"}
 )
 
-# Ascend pays a cold Triton/``bishengir`` compile per (shape, dtype) pair
-# (~100 s), so a lane that cannot afford the full matrix can opt into a single
-# representative prefill tile with FG_KDA_ASCEND_BENCH_CORE=1.  The default
-# keeps the full six-platform shape set so Ascend perf rows stay comparable
-# with every other backend.  Correctness covers every row in
-# tests/test_FLA/test_chunk_kda.py regardless of this switch.
-_ASCEND_CORE_SHAPES = ((1, 8192, 8, 64, 64),)
-_ASCEND_GATE_SHAPES = ((1, 8192, 8, 64, 64),)
-
-
-def _ascend_core_bench():
-    return os.environ.get("FG_KDA_ASCEND_BENCH_CORE", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-
 
 def _fg_chunk(t_len: int) -> int:
     """Chunk width the FlagGems cumulative-g entry expects for this device."""
@@ -388,14 +371,6 @@ class KdaBenchmark(base.Benchmark):
             )
         if dropped:
             print(f"chunk_kda benchmark: skipping {dropped} (FG_KDA_BENCH_SKIP_SHAPES)")
-        if base.vendor_name == "ascend" and _ascend_core_bench():
-            reduced = [shape for shape in resolved if shape in _ASCEND_CORE_SHAPES]
-            if reduced and reduced != resolved:
-                print(
-                    "chunk_kda benchmark: Ascend keeps "
-                    f"{reduced} (drop FG_KDA_ASCEND_BENCH_CORE for the full sweep)"
-                )
-                resolved = reduced
         if not resolved:
             pytest.skip("no KDA row has a runnable vLLM baseline on this device")
         return resolved
@@ -444,12 +419,8 @@ class FusedGateBenchmark(KdaBenchmark):
 class GateBenchmark(KdaBenchmark):
     def set_shapes(self, shape_file_path=None):
         # The gate kernel is elementwise over B*T*H*K; use the token count that
-        # makes the launch overhead negligible.  Ascend pays a fresh compile per
-        # (shape, dtype) pair; a budgeted lane can opt into the single long row.
-        if base.vendor_name == "ascend" and _ascend_core_bench():
-            self.shapes = list(_ASCEND_GATE_SHAPES)
-        else:
-            self.shapes = [(1, 32768, 8, 64, 64), (1, 8192, 8, 64, 64)]
+        # makes the launch overhead negligible.
+        self.shapes = [(1, 32768, 8, 64, 64), (1, 8192, 8, 64, 64)]
         self.shape_desc = "B,T,H,K,V"
 
     def get_input_iter(self, dtype):

@@ -6,8 +6,6 @@ which is what keeps C550's T>=4096 fp16 forward finite.
 
 from __future__ import annotations
 
-import os
-
 import torch
 import triton
 from triton import language as tl
@@ -32,10 +30,10 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
 # ``flaggems_vllm.ops.FLA.chunk_kda._intra_cell_is_safe`` (BV>=32,
 # num_stages>=2), so pinning it cannot reach one of the cells that
 # miscompile.
-_INTRA_BK = int(os.environ.get("FG_KDA_INTRA_BK", "64"))
-_INTRA_BV = int(os.environ.get("FG_KDA_INTRA_BV", "32"))
-_INTRA_WARPS = int(os.environ.get("FG_KDA_INTRA_WARPS", "4"))
-_INTRA_STAGES = int(os.environ.get("FG_KDA_INTRA_STAGES", "2"))
+_INTRA_BK = 64
+_INTRA_BV = 32
+_INTRA_WARPS = 4
+_INTRA_STAGES = 2
 _INTRA_TUNED_CONFIGS = [
     triton.Config(
         {"BK": _INTRA_BK, "BV": _INTRA_BV},
@@ -44,10 +42,8 @@ _INTRA_TUNED_CONFIGS = [
     )
 ]
 
-# "main" keeps the factorised form, whose per-tile guard falls back to the
-# difference form only where the gate span proves it necessary; "diff" forces
-# the difference form everywhere for investigations that suspect the fast one.
-_INTRA_FORM = os.environ.get("FG_KDA_INTRA_FORM", "main").strip().lower()
+# The factorised form keeps its per-tile guard: the kernel falls back to the
+# difference form only where the tile's gate span proves it necessary.
 
 
 @triton.jit
@@ -457,7 +453,7 @@ def _kda_fwd_intra_triton_metax(
         use_qk_l2norm=use_qk_l2norm,
         apply_beta_sigmoid=apply_beta_sigmoid,
         CUMULATIVE_G=cumulative_g,
-        BOUNDED_INTRA=_INTRA_FORM != "diff",
+        BOUNDED_INTRA=True,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         T=T_len,

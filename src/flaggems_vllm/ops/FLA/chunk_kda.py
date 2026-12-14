@@ -385,20 +385,10 @@ _HO_UNFILTERED = any(
 # it.  Cells are therefore dropped from the space by a footprint estimate
 # before they are offered; the estimate is a deliberately conservative proxy
 # for the compiler's accounting (one set of tiles per pipeline stage, then 4x
-# for the prologue and loop-carried copies), and ``FG_KDA_NPU_UB_BITS``
-# re-targets it for a part with a different budget.
-_NPU_UB_BITS_DEFAULT = 1_572_864
+# for the prologue and loop-carried copies).  1,572,864 bits is the 192 KiB UB
+# of the 910B4 under CANN 9.2.1.
+_NPU_UB_BITS = 1_572_864
 _NPU_UB_SAFETY = 0.85
-
-
-def _npu_ub_bits():
-    raw = os.environ.get("FG_KDA_NPU_UB_BITS", "").strip()
-    if raw:
-        try:
-            return int(raw)
-        except ValueError:
-            pass
-    return _NPU_UB_BITS_DEFAULT
 
 
 def _intra_cell_ub_bits(bk, bv, num_stages):
@@ -419,9 +409,7 @@ def _intra_cell_is_safe(bk, bv, num_warps, num_stages):
         # Ascend keeps the intra pass in the vector core's UB and BiSheng
         # refuses to spill: a cell over the on-chip budget fails the compile
         # instead of running slower.  See ``_intra_cell_ub_bits``.
-        return (
-            _intra_cell_ub_bits(bk, bv, num_stages) <= _npu_ub_bits() * _NPU_UB_SAFETY
-        )
+        return _intra_cell_ub_bits(bk, bv, num_stages) <= _NPU_UB_BITS * _NPU_UB_SAFETY
     if not _is_maca_device():
         return True
     # BV=16 also disagreed with the gated entry on the cumulative-g shape
