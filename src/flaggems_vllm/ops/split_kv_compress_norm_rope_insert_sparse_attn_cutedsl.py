@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 from functools import reduce
 from operator import or_
 
@@ -173,7 +174,6 @@ def _store_c128_kernel(
 # Warmup/rep select the non-graph timer across supported Triton versions.
 _OP = "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl"
 _NVIDIA = runtime.device.vendor_name == "nvidia"
-_ASCEND = runtime.device.vendor_name == "ascend"
 if _NVIDIA:
     _compress = libentry()(
         libtuner(
@@ -193,16 +193,6 @@ if _NVIDIA:
             use_cuda_graph=False,
         )(_store_c128_kernel)
     )
-elif _ASCEND:
-    from flaggems_vllm.runtime.backend._ascend.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
-        _MAX_GRID,
-        _compress_c128_strided,
-    )
-    from flaggems_vllm.runtime.backend._ascend.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
-        _store_c128_kernel as _store,
-    )
-
-    _compress = _compress_c128_kernel
 else:
     _compress = _compress_c128_kernel
     _store = _store_c128_kernel
@@ -269,78 +259,34 @@ class _CudaPlan:
         return True
 
 
-def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
-    state_cache: torch.Tensor,
-    token_to_req_indices: torch.Tensor,
-    positions: torch.Tensor,
-    slot_mapping: torch.Tensor,
-    block_table: torch.Tensor,
-    block_size: int,
-    compressed_kv: torch.Tensor,
-    rms_norm_weight: torch.Tensor,
-    rms_norm_eps: float,
-    cos_sin_cache: torch.Tensor,
-    k_cache: torch.Tensor,
-    kv_slot_mapping: torch.Tensor,
-    kv_cache_block_size: int,
-    kv_block_stride: int,
-    head_size: int = 512,
-    state_width: int = 512,
-    rope_head_dim: int = 64,
-    fp8_max: float = 448.0,
-    quant_block: int = 64,
-    token_stride: int = 576,
-    scale_dim: int = 8,
-    compress_ratio: int = 128,
-    overlap: bool = False,
-    store_full_kv: bool = False,
-    store_full_fp8: bool = False,
-    fp8_scale: torch.Tensor | None = None,
-) -> None:
-    """Write C128 boundary rows into the FP32 workspace and the paged K cache.
-
-    Each state row contains 512 values followed by their 512 scores. Packed
-    pages contain all token payloads followed by all scale rows. Full caches
-    use the physical token and page strides of the supplied tensor.
-    """
-    logger.debug("GEMS SPLIT_KV_COMPRESS_NORM_ROPE_INSERT_SPARSE_ATTN_CUTEDSL")
-    global _last_plan
-    if _guard_factory is not None:
-        inputs = (
-            state_cache,
-            token_to_req_indices,
-            positions,
-            slot_mapping,
-            block_table,
-            compressed_kv,
-            rms_norm_weight,
-            cos_sin_cache,
-            k_cache,
-            kv_slot_mapping,
-        )
-        if store_full_fp8 and fp8_scale is not None:
-            inputs += (fp8_scale,)
-        options = (
-            block_size,
-            rms_norm_eps,
-            kv_cache_block_size,
-            kv_block_stride,
-            head_size,
-            state_width,
-            rope_head_dim,
-            fp8_max,
-            quant_block,
-            token_stride,
-            scale_dim,
-            compress_ratio,
-            overlap,
-            store_full_kv,
-            store_full_fp8,
-            store_full_fp8 and fp8_scale is not None,
-        )
-        plan = _last_plan
-        if plan is not None and plan.try_launch(inputs, options):
-            return
+def _prepare_c128(
+    state_cache,
+    token_to_req_indices,
+    positions,
+    slot_mapping,
+    block_table,
+    block_size,
+    compressed_kv,
+    rms_norm_weight,
+    rms_norm_eps,
+    cos_sin_cache,
+    k_cache,
+    kv_slot_mapping,
+    kv_cache_block_size,
+    kv_block_stride,
+    head_size,
+    state_width,
+    rope_head_dim,
+    fp8_max,
+    quant_block,
+    token_stride,
+    scale_dim,
+    compress_ratio,
+    overlap,
+    store_full_kv,
+    store_full_fp8,
+    fp8_scale,
+):
     if (head_size, state_width, block_size, compress_ratio, overlap) != (
         512,
         512,
@@ -360,7 +306,7 @@ def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
             "k_cache must be 3D with a positive matching kv_cache_block_size"
         )
     if positions.numel() == 0:
-        return
+        return (), ()
     if (rope_head_dim, quant_block) != (64, 64):
         raise ValueError("rope_head_dim and quant_block must both be 64")
     if store_full_fp8 and not store_full_kv:
@@ -461,6 +407,390 @@ def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
     n = min(positions.numel(), slot_mapping.numel())
     n_compress = min(n, token_to_req_indices.numel())
     n_store = min(n, kv_slot_mapping.numel())
+    c_args = (
+        n_compress,
+        *block_table.shape,
+        state_cache.shape[0],
+        *state_cache.stride(),
+        token_to_req_indices.stride(0),
+        positions.stride(0),
+        slot_mapping.stride(0),
+        *block_table.stride(),
+        *compressed_kv.stride(),
+    )
+    s_args = (
+        rms_norm_eps,
+        n_store,
+        *compressed_kv.stride(),
+        positions.stride(0),
+        slot_mapping.stride(0),
+        rms_norm_weight.stride(0),
+        *cos_sin_cache.stride(),
+        cos_sin_cache.shape[0],
+        kv_slot_mapping.stride(0),
+        k_cache.shape[0],
+        kv_cache_block_size,
+        page_bytes,
+        row_bytes,
+        scale_dim,
+        store_full_kv,
+        store_full_fp8,
+        has_scale,
+        fp8_max,
+    )
+    return c_args, s_args
+
+
+def _c128_plan_inputs(
+    state_cache,
+    token_to_req_indices,
+    positions,
+    slot_mapping,
+    block_table,
+    block_size,
+    compressed_kv,
+    rms_norm_weight,
+    rms_norm_eps,
+    cos_sin_cache,
+    k_cache,
+    kv_slot_mapping,
+    kv_cache_block_size,
+    kv_block_stride,
+    head_size,
+    state_width,
+    rope_head_dim,
+    fp8_max,
+    quant_block,
+    token_stride,
+    scale_dim,
+    compress_ratio,
+    overlap,
+    store_full_kv,
+    store_full_fp8,
+    fp8_scale,
+):
+    inputs = (
+        state_cache,
+        token_to_req_indices,
+        positions,
+        slot_mapping,
+        block_table,
+        compressed_kv,
+        rms_norm_weight,
+        cos_sin_cache,
+        k_cache,
+        kv_slot_mapping,
+    )
+    if store_full_fp8 and fp8_scale is not None:
+        inputs += (fp8_scale,)
+    options = (
+        block_size,
+        rms_norm_eps,
+        kv_cache_block_size,
+        kv_block_stride,
+        head_size,
+        state_width,
+        rope_head_dim,
+        fp8_max,
+        quant_block,
+        token_stride,
+        scale_dim,
+        compress_ratio,
+        overlap,
+        store_full_kv,
+        store_full_fp8,
+        store_full_fp8 and fp8_scale is not None,
+    )
+    return inputs, options
+
+
+def _plain_device_launch(compress, store):
+    knobs = getattr(triton, "knobs", None)
+    hooks = getattr(knobs, "runtime", None)
+    prism = sys.modules.get("flagtree._flagprism")
+    return (
+        triton.__version__ == "3.6.0"
+        and not getattr(prism, "_components", None)
+        and not getattr(getattr(hooks, "launch_enter_hook", None), "calls", True)
+        and not getattr(getattr(hooks, "launch_exit_hook", None), "calls", True)
+        and not getattr(hooks, "debug", True)
+        and not getattr(hooks, "jit_cache_hook", True)
+        and not getattr(hooks, "jit_post_compile_hook", True)
+        and not getattr(hooks, "add_stages_inspection_hook", True)
+        and not getattr(
+            getattr(knobs, "compilation", None), "instrumentation_mode", True
+        )
+        and not compress.pre_run_hooks
+        and not store.pre_run_hooks
+        and not compress.debug
+        and not store.debug
+    )
+
+
+def _aligned_signature(compiled, jit):
+    if not _has_full_signature(compiled, jit):
+        return False
+    attrs = getattr(compiled.src, "attrs", None)
+    return isinstance(attrs, dict) and all(
+        tuple(attr) == ("tt.divisibility", 16)
+        for values in attrs.values()
+        for attr in values
+    )
+
+
+class _DevicePlan:
+    def __init__(
+        self, tensors, options, compress, store, guards, enabled, distinct_pointers
+    ):
+        self.check = guards(
+            *tensors,
+            dynamic_dims_sizes=[list(t.shape) for t in tensors],
+            dynamic_dims_strides=[list(t.stride()) for t in tensors],
+        ).check
+        self.options = options
+        self.device = tensors[0].device.index
+        self.enabled = enabled
+        self.distinct_pointers = distinct_pointers
+        self.compress, cg, self.c_args = compress
+        self.store, sg, self.s_args = store
+        self.launch_compress = self.compress[cg]
+        self.launch_store = self.store[sg]
+
+    def try_launch(self, tensors, options):
+        if (
+            self.options != options
+            or runtime.torch_device_fn.current_device() != self.device
+            or not self.enabled()
+            or not self.check(*tensors)
+        ):
+            return False
+        ptrs = tuple(map(torch.Tensor.data_ptr, tensors))
+        if reduce(or_, ptrs) % 16 or (
+            self.distinct_pointers and len(set(ptrs)) != len(ptrs)
+        ):
+            return False
+        state, req, pos, slot, table, work, weight, rotary, cache, dst = ptrs[:10]
+        scale = ptrs[10] if len(ptrs) == 11 else work
+        self.launch_compress(state, req, pos, slot, table, work, *self.c_args)
+        self.launch_store(
+            work, pos, slot, weight, rotary, cache, dst, scale, *self.s_args
+        )
+        return True
+
+
+class _C128DeviceRunner:
+    """Launch the shared C128 kernels with a backend's tuning and compiled launcher."""
+
+    def __init__(
+        self,
+        compress,
+        store,
+        *,
+        page_gather,
+        num_warps,
+        plan_factory=None,
+        plain_launch=None,
+        distinct_pointers=False,
+    ):
+        self.compress = compress
+        self.store = store
+        self.page_gather = page_gather
+        self.num_warps = num_warps
+        self.distinct_pointers = distinct_pointers
+        self.plan_factory = plan_factory
+        self.plain_launch = plain_launch
+        self.guards = getattr(
+            getattr(getattr(torch._C, "_dynamo", None), "guards", None),
+            "TensorGuards",
+            None,
+        )
+        self.plan = None
+
+    def _enabled(self):
+        return _plain_device_launch(self.compress, self.store) and (
+            self.plain_launch is None or self.plain_launch()
+        )
+
+    def run(self, *args):
+        tensors, options = _c128_plan_inputs(*args)
+        plan = self.plan
+        if plan is not None and plan.try_launch(tensors, options):
+            return
+        c_args, s_args = _prepare_c128(*args)
+        if not c_args:
+            return
+        state, req, pos, slot, table, work, weight, rotary, cache, dst = tensors[:10]
+        scale = tensors[10] if len(tensors) == 11 else work
+        n_compress, n_store = c_args[0], s_args[1]
+        compression = storage = None
+        cg, sg = (n_compress * 32, 1, 1), (n_store, 1, 1)
+        with runtime.torch_device_fn.device(state.device):
+            if n_compress and state.shape[0] and table.numel():
+                compression = self.compress[cg](
+                    state,
+                    req,
+                    pos,
+                    slot,
+                    table,
+                    work,
+                    *c_args,
+                    BLOCK_D=16,
+                    PAGE_GATHER=self.page_gather,
+                    num_warps=self.num_warps,
+                    num_stages=1,
+                )
+            if n_store and cache.shape[0] and rotary.shape[0]:
+                storage = self.store[sg](
+                    work,
+                    pos,
+                    slot,
+                    weight,
+                    rotary,
+                    cache.view(torch.uint8),
+                    dst,
+                    scale,
+                    *s_args,
+                    num_warps=4,
+                    num_stages=1,
+                )
+            if (
+                self.guards is None
+                or compression is None
+                or storage is None
+                or not self._enabled()
+                or not _aligned_signature(compression, self.compress)
+                or not _aligned_signature(storage, self.store)
+                or any(type(t) is not torch.Tensor for t in tensors)
+            ):
+                return
+            ptrs = tuple(map(torch.Tensor.data_ptr, tensors))
+            if reduce(or_, ptrs) % 16 or (
+                self.distinct_pointers and len(set(ptrs)) != len(ptrs)
+            ):
+                return
+            c = (compression, cg, (*c_args, 16, self.page_gather))
+            s = (storage, sg, s_args)
+            try:
+                if self.plan_factory is None:
+                    self.plan = _DevicePlan(
+                        tensors,
+                        options,
+                        c,
+                        s,
+                        self.guards,
+                        self._enabled,
+                        self.distinct_pointers,
+                    )
+                else:
+                    self.plan = self.plan_factory(
+                        tensors, options, c, s, self.guards, self._enabled
+                    )
+            except (AttributeError, TypeError, RuntimeError):
+                # The tensor-valued JIT calls above have already completed this invocation.
+                self.plan = None
+
+
+def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
+    state_cache: torch.Tensor,
+    token_to_req_indices: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    block_table: torch.Tensor,
+    block_size: int,
+    compressed_kv: torch.Tensor,
+    rms_norm_weight: torch.Tensor,
+    rms_norm_eps: float,
+    cos_sin_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    kv_slot_mapping: torch.Tensor,
+    kv_cache_block_size: int,
+    kv_block_stride: int,
+    head_size: int = 512,
+    state_width: int = 512,
+    rope_head_dim: int = 64,
+    fp8_max: float = 448.0,
+    quant_block: int = 64,
+    token_stride: int = 576,
+    scale_dim: int = 8,
+    compress_ratio: int = 128,
+    overlap: bool = False,
+    store_full_kv: bool = False,
+    store_full_fp8: bool = False,
+    fp8_scale: torch.Tensor | None = None,
+) -> None:
+    """Write C128 boundary rows into the FP32 workspace and the paged K cache.
+
+    Each state row contains 512 values followed by their 512 scores. Packed
+    pages contain all token payloads followed by all scale rows. Full caches
+    use the physical token and page strides of the supplied tensor.
+    """
+    logger.debug("GEMS SPLIT_KV_COMPRESS_NORM_ROPE_INSERT_SPARSE_ATTN_CUTEDSL")
+    global _last_plan
+    if _guard_factory is not None:
+        inputs, options = _c128_plan_inputs(
+            state_cache,
+            token_to_req_indices,
+            positions,
+            slot_mapping,
+            block_table,
+            block_size,
+            compressed_kv,
+            rms_norm_weight,
+            rms_norm_eps,
+            cos_sin_cache,
+            k_cache,
+            kv_slot_mapping,
+            kv_cache_block_size,
+            kv_block_stride,
+            head_size,
+            state_width,
+            rope_head_dim,
+            fp8_max,
+            quant_block,
+            token_stride,
+            scale_dim,
+            compress_ratio,
+            overlap,
+            store_full_kv,
+            store_full_fp8,
+            fp8_scale,
+        )
+        plan = _last_plan
+        if plan is not None and plan.try_launch(inputs, options):
+            return
+    c_args, s_args = _prepare_c128(
+        state_cache,
+        token_to_req_indices,
+        positions,
+        slot_mapping,
+        block_table,
+        block_size,
+        compressed_kv,
+        rms_norm_weight,
+        rms_norm_eps,
+        cos_sin_cache,
+        k_cache,
+        kv_slot_mapping,
+        kv_cache_block_size,
+        kv_block_stride,
+        head_size,
+        state_width,
+        rope_head_dim,
+        fp8_max,
+        quant_block,
+        token_stride,
+        scale_dim,
+        compress_ratio,
+        overlap,
+        store_full_kv,
+        store_full_fp8,
+        fp8_scale,
+    )
+    if not c_args:
+        return
+    n_compress, n_store = c_args[0], s_args[1]
+    has_scale = s_args[-2]
+    device = state_cache.device
     compression = None
     storage = None
     with runtime.torch_device_fn.device(device):
@@ -471,26 +801,7 @@ def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
 
             # 128 x 16 bounds the cross-backend reduction tile.
             opts = {} if _NVIDIA else {"BLOCK_D": 16, "num_warps": 4, "num_stages": 1}
-            c_args = (
-                n_compress,
-                *block_table.shape,
-                state_cache.shape[0],
-                *state_cache.stride(),
-                token_to_req_indices.stride(0),
-                positions.stride(0),
-                slot_mapping.stride(0),
-                *block_table.stride(),
-                *compressed_kv.stride(),
-            )
-            compress_kernel = _compress
-            compress_grid = grid
-            if _ASCEND:
-                tiles = 512 // opts["BLOCK_D"]
-                if n_compress * tiles > _MAX_GRID:
-                    compress_kernel = _compress_c128_strided
-                    opts["COMPRESS_KERNEL"] = _compress_c128_kernel
-                    compress_grid = ((_MAX_GRID // tiles) * tiles,)
-            compression = compress_kernel[compress_grid](
+            compression = _compress[grid](
                 state_cache,
                 token_to_req_indices,
                 positions,
@@ -503,28 +814,7 @@ def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
             )
         if n_store and k_cache.shape[0] and cos_sin_cache.shape[0]:
             opts = {} if _NVIDIA else {"num_warps": 4, "num_stages": 1}
-            s_args = (
-                rms_norm_eps,
-                n_store,
-                *compressed_kv.stride(),
-                positions.stride(0),
-                slot_mapping.stride(0),
-                rms_norm_weight.stride(0),
-                *cos_sin_cache.stride(),
-                cos_sin_cache.shape[0],
-                kv_slot_mapping.stride(0),
-                k_cache.shape[0],
-                kv_cache_block_size,
-                page_bytes,
-                row_bytes,
-                scale_dim,
-                store_full_kv,
-                store_full_fp8,
-                has_scale,
-                fp8_max,
-            )
-            store_grid = min(n_store * 8, _MAX_GRID) if _ASCEND else n_store
-            storage = _store[(store_grid,)](
+            storage = _store[(n_store,)](
                 compressed_kv,
                 positions,
                 slot_mapping,

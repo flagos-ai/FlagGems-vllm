@@ -117,6 +117,7 @@ __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -3164,6 +3165,141 @@ def chunk_kda_fwd_with_cumulative_g(
         chunk_indices=chunk_indices,
         chunk_size=chunk_size,
     )
+
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int | None = None,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused-gate KDA forward with the shared entry's signature/defaults.
+
+    ``raw_beta`` holds pre-sigmoid logits and ``raw_g`` the pre-activation gate;
+    the kernels apply the gate activation (bounded when ``lower_bound`` is not
+    None, softplus otherwise), the in-chunk cumsum and the ``RCP_LN2`` rescale
+    internally, mirroring vLLM's ``chunk_kda_with_fused_gate_fwd``.
+
+    ``chunk_size`` defaults to the same 32-when-divisible / otherwise 16 choice
+    as the other merged entries (``_musa_chunk_for``) and is forwarded to the
+    MUSA plain-Triton kernels.  An explicit 32 also enables the strict TLE path
+    when the bf16/K=V=128/no-GVA production constraints hold, while the auto
+    default stays on plain Triton to match ``chunk_kda_fwd``; 64 is accepted
+    because vLLM's ``FLA_CHUNK_SIZE`` uses it.
+    """
+    explicit_chunk = chunk_size is not None
+    chunk_size = _musa_chunk_for(q.shape[1], chunk_size, cu_seqlens)
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd does not materialise per-chunk states"
+        )
+    if chunk_size not in (16, 32, 64):
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd on MUSA supports chunk_size 16, 32 "
+            f"or 64, got {chunk_size}"
+        )
+    if A_log is None:
+        raise ValueError(
+            "chunk_kda_with_fused_gate_fwd requires A_log: the gate is "
+            "activated inside the kernel"
+        )
+
+    safe_gate = lower_bound is not None
+    backend = _chunk_kda_backend()
+    o = None
+    final_state = None
+    if (
+        explicit_chunk
+        and chunk_size == 32
+        and safe_gate
+        and state_v_first
+        and use_qk_l2norm_in_kernel
+        and backend in {"auto", "strict_tle"}
+    ):
+        strict_tle_reason = musa_strict_tle_input_error(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_g,
+            beta=raw_beta,
+            initial_state=initial_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            allow_neg_eigval=False,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            A_log=A_log,
+            dt_bias=g_bias,
+            chunk_size=chunk_size,
+        )
+        if strict_tle_reason is None:
+            o, final_state = musa_chunk_kda_fwd_infer_strict_tle(
+                q=q,
+                k=k,
+                v=v,
+                g=raw_g,
+                beta=raw_beta,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                state_v_first=state_v_first,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                safe_gate=safe_gate,
+                lower_bound=lower_bound,
+                A_log=A_log,
+                dt_bias=g_bias,
+            )
+
+    if o is None:
+        o, final_state = musa_chunk_kda_fwd_infer_triton(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_g,
+            beta=raw_beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound if safe_gate else None,
+            A_log=A_log,
+            dt_bias=g_bias,
+        )
 
     if out is not None:
         out.copy_(o)

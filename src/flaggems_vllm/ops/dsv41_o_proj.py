@@ -204,7 +204,9 @@ def _bf16_gemm_config(T, G):
     return 64, 64, 64, 4, 3
 
 
-def _bf16_o_proj(o, positions, cos_sin_cache, w3, z, nope_dim, rope_dim):
+def _bf16_o_proj(
+    o, positions, cos_sin_cache, w3, z, nope_dim, rope_dim, *, gemm_config=None
+):
     """vLLM's non-quantizing branch: BF16 inverse RoPE, then a grouped BF16 GEMM."""
     G, T, N = z.shape
     n_heads, head_dim = o.shape[1], o.shape[2]
@@ -227,7 +229,7 @@ def _bf16_o_proj(o, positions, cos_sin_cache, w3, z, nope_dim, rope_dim):
         BT=BT,
         num_warps=1 if T == 1 else 2,
     )
-    BM, BN, BK, num_warps, num_stages = _bf16_gemm_config(T, G)
+    BM, BN, BK, num_warps, num_stages = gemm_config or _bf16_gemm_config(T, G)
     if N % BN:
         BN = 64
     _bf16_grouped_gemm_kernel[(triton.cdiv(T, BM) * (N // BN), G)](

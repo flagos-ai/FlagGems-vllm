@@ -256,6 +256,7 @@ def _flash_int8_fwd(
     FOLD: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    CHECK_PV_BOUND: tl.constexpr = True,
 ):
     program_tile = tl.program_id(2) if REORDER_CAUSAL else tl.program_id(0)
     tile, batch, head = (
@@ -313,6 +314,7 @@ def _flash_int8_fwd(
         head_k_scale = tl.load(KS + batch * ks0 + kv_head * ks1, nk > 0, 0)
     if vs2 == 0 and HALF_PV:
         head_v_scale = tl.load(VS + batch * vs0 + kv_head * vs1, nk > 0, 0)
+    needs_compensation = tl.full((), True, tl.int1)
     if HALF_PV and vs2 == 0:
         v_scale = head_v_scale
         # A maximum probability is exactly 1, so its FP16 cast has no error.
@@ -334,10 +336,11 @@ def _flash_int8_fwd(
             )
         rounding_bound = 128.0 * tl.abs(v_scale) * probability_error
         needs_compensation = rounding_bound > PV_ROUNDING_BUDGET
-        if COMPENSATE_PV:
-            active &= needs_compensation
-        else:
-            active &= ~needs_compensation
+        if CHECK_PV_BOUND:
+            if COMPENSATE_PV:
+                active &= needs_compensation
+            else:
+                active &= ~needs_compensation
     # A single valid key has unit probability. Keep this in the existing
     # kernel so mixed/padded batches use their actual on-device lengths.
     # Large matrix tiles use the ordinary path to bound scalar LSE registers.
@@ -668,13 +671,15 @@ def _flash_int8_fwd(
                                     acc * alpha[:, None],
                                 )
                             if COMPENSATE_PV:
-                                acc = tl.dot(p_lo, v.to(tl.float16), acc)
+                                if CHECK_PV_BOUND or needs_compensation:
+                                    acc = tl.dot(p_lo, v.to(tl.float16), acc)
                         else:
                             partial = tl.dot(
                                 p_hi, v.to(tl.float16), out_dtype=tl.float32
                             )
                             if COMPENSATE_PV:
-                                partial = tl.dot(p_lo, v.to(tl.float16), partial)
+                                if CHECK_PV_BOUND or needs_compensation:
+                                    partial = tl.dot(p_lo, v.to(tl.float16), partial)
                             acc = acc * alpha[:, None] + partial * vs
                     else:
                         if PRECISE_PV:
@@ -1131,8 +1136,13 @@ def flash_attn_varlen_func_w8a8_int8(
             launch_grid = (grid[2], grid[1], grid[0]) if reorder_phase else grid
             # Uniform head scales admit a cheap error bound before either loop.
             # The launches have complementary guards, so each CTA writes only once.
+            # Single-query decode cannot amortize two complementary launches.
+            # Reuse the error bound inside that launch for actual long KV.
+            check_pv_bound = not (dim == 256 and max_seqlen_q == 1)
             pv_passes = (
-                (False, True) if half_pv and v_descale.stride(2) == 0 else (True,)
+                (False, True)
+                if half_pv and v_descale.stride(2) == 0 and check_pv_bound
+                else (True,)
             )
             # Keep narrow index arithmetic only when every non-page offset fits.
             # Physical page IDs and nonpaged token bases always use int64.
@@ -1242,6 +1252,7 @@ def flash_attn_varlen_func_w8a8_int8(
                     FOLD=fold,
                     BM=block_m,
                     BN=block_n,
+                    CHECK_PV_BOUND=check_pv_bound,
                     num_warps=num_warps,
                     num_stages=num_stages,
                 )
