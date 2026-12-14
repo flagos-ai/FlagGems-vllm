@@ -29,7 +29,8 @@ class MegaMoEContext:
     The caller initializes the transport, collectively allocates and zeroes the
     symmetric buffers, and builds contiguous device int64 peer-pointer tables.
     With C=capacity, K=top_k, H=hidden_size and R=world_size, each rank needs
-    layout[0]*R input bytes, K*C*H*2 partial bytes and 3*R*4 signal bytes.
+    layout[0]*R input bytes, (R if rank_reduce else K)*C*H*2 partial bytes
+    and 3*R*4 signal bytes.
     layout is (rank_stride, input_offset, scale_offset, route_offset, weight_offset)
     in bytes; each input region starts with a token-count header.
 
@@ -38,18 +39,24 @@ class MegaMoEContext:
     BF16 activations, INT8 activations and activation scales, in that order.
     For B=ceil(C*K*R/bm)+E and L=B*bm, these contiguous tensors have shapes:
     (32,), (1,), (R*ceil(C*K/64)*E,) twice, (E*R,), (E,), (B,2),
-    (L,3), (L,H), (L,), (L,), (L,I), (L,I), (L,).
+    (L,3), (Q,H), (L,), (L,), (Q,I), (Q,I), (L,).
+    Q is the row budget (a multiple of bm). With window_tokens=0, Q >= L.
+    Otherwise Q >= (ceil(window_tokens*K*R/bm)+E)*bm. The kernel first
+    tries the actual full routing plan, then windows only overflowing ranks.
+    Input and return addresses always use full-capacity token IDs.
     State and epoch start at zero. Counts/metadata are int32, gathered/quantized
     data int8, activations BF16, and all scales/route weights FP32.
-    local_output uses BF16 expert_partials with at least min(B,4*workers)*bm*H
+    local_output uses BF16 expert_partials with at least min(Q,4*workers*bm)*H
     elements; otherwise expert_partials aliases the partial peer-pointer table.
 
-    rank_reduce optionally stores full (L,H) expert_partials and requires int32
+    rank_reduce stores (Q,H) expert_partials and requires int32
     route_rows with R*C*K+ceil(H/bn) elements. It reduces each producer's expert partials
     in FP32 slot order, rounds to BF16, and sends one rank contribution per token.
     Output sums the R BF16 contributions in FP32 rank order then rounds to BF16.
-    This mode requires local_output and R<=K; the partial peer allocation is
-    unchanged. The default preserves the original slot-order output protocol.
+    This mode requires local_output and R<=K. All ranks must agree on the
+    return protocol. Older K-slot allocations remain valid for rank_reduce.
+    Only BF16 activation and expert_partials may share storage at the same
+    base address. Quantization consumes the former before GEMM2 writes.
 
     Every CTA must be concurrently resident: the caller validates workers against
     the compiled specialization's occupancy before launching or capturing a graph.
@@ -95,6 +102,7 @@ class MegaMoEContext:
     peer_alignment: int = 1
     rank_reduce: bool = False
     route_rows: Optional[torch.Tensor] = None
+    window_tokens: int = 0
 
 
 def megamoe(

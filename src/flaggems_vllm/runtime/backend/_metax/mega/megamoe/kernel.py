@@ -53,7 +53,7 @@ def _symmetric_int8(x):
 # Fixed caller-owned state ABI (32 int32 words); do not renumber slots.
 # Words0..4 are epoch/block-count/control mailboxes;5..7 and28..31 are reserved.
 # Counters8..23 are grid-phase barriers;24..25 ready and26..27 free track
-# the two local-output scratch buffers. Counter reset occurs once per replay.
+# the two local-output scratch buffers. Reset before each replay or slot reuse.
 _STATE_EPOCH = tl.constexpr(0)
 _STATE_BLOCKS = tl.constexpr(1)
 _STATE_INPUT_READY = tl.constexpr(2)
@@ -266,11 +266,14 @@ def _histogram(
     ROFF: tl.constexpr,
     MAPPED: tl.constexpr,
     task,
+    begin,
+    end,
 ):
     source = task // CHUNKS
     chunk = task % CHUNKS
     count = tl.load(_input_pointer(inputs, source, RANK, STRIDE, 0, tl.int32))
-    rid = chunk * CHUNK + tl.arange(0, CHUNK)
+    count = tl.minimum(count, end)
+    rid = begin * TOPK + chunk * CHUNK + tl.arange(0, CHUNK)
     expert = tl.load(
         _input_pointer(inputs, source, RANK, STRIDE, ROFF, tl.int32) + rid,
         mask=rid < count * TOPK,
@@ -379,11 +382,14 @@ def _payload(
     CAPACITY: tl.constexpr,
     RANK_REDUCE: tl.constexpr,
     task,
+    begin,
+    end,
 ):
     source, chunk = task // CHUNKS, task % CHUNKS
     lanes = tl.arange(0, CHUNK)
-    rid = chunk * CHUNK + lanes
+    rid = begin * TOPK + chunk * CHUNK + lanes
     count = tl.load(_input_pointer(inputs, source, RANK, STRIDE, 0, tl.int32))
+    count = tl.minimum(count, end)
     expert = tl.load(
         _input_pointer(inputs, source, RANK, STRIDE, ROFF, tl.int32) + rid,
         mask=rid < count * TOPK,
@@ -691,11 +697,13 @@ def _reduce_rank_partials(
     TOPK: tl.constexpr,
     STRIDE: tl.constexpr,
     ALIGNED: tl.constexpr,
+    begin,
+    end,
 ):
     source = task // CAPACITY
     token = task % CAPACITY
     count = tl.load(_input_pointer(inputs, source, RANK, STRIDE, 0, tl.int32))
-    if token < count:
+    if (token >= begin) & (token < tl.minimum(count, end)):
         cols = tl.arange(0, triton.next_power_of_2(H))
         result = tl.full((triton.next_power_of_2(H),), 0, tl.float32)
         for slot in tl.static_range(TOPK):
@@ -730,12 +738,16 @@ def _reduce_rank_tile(
     STRIDE: tl.constexpr,
     BN: tl.constexpr,
     ALIGNED: tl.constexpr,
+    begin,
+    end,
 ):
     rows = task * 16 + tl.arange(0, 16)
     source = tl.minimum(rows // CAPACITY, WORLD - 1)
     token = rows % CAPACITY
     count = tl.load(_input_pointer(inputs, source, RANK, STRIDE, 0, tl.int32))
-    valid = (rows < WORLD * CAPACITY) & (token < count)
+    valid = (
+        (rows < WORLD * CAPACITY) & (token >= begin) & (token < tl.minimum(count, end))
+    )
     cols = tile * BN + tl.arange(0, 4 * BN)
     result = tl.full((16, 4 * BN), 0, tl.float32)
     for slot in tl.static_range(TOPK):
@@ -752,6 +764,69 @@ def _reduce_rank_tile(
         result.to(tl.bfloat16),
         mask=valid[:, None] & (cols[None, :] < H),
     )
+
+
+@triton.jit
+def _route_plan(
+    WORKERS: tl.constexpr,
+    inputs,
+    expert_map,
+    chunk_counts,
+    chunk_offsets,
+    counts,
+    expert_base,
+    state,
+    RANK: tl.constexpr,
+    WORLD: tl.constexpr,
+    E: tl.constexpr,
+    EPAD: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    CHUNK: tl.constexpr,
+    TOPK: tl.constexpr,
+    STRIDE: tl.constexpr,
+    ROFF: tl.constexpr,
+    MAPPED: tl.constexpr,
+    BM: tl.constexpr,
+    worker,
+    begin,
+    end,
+    phase,
+):
+    for task in tl.range(worker, WORLD * CHUNKS, WORKERS):
+        _histogram(
+            inputs,
+            expert_map,
+            chunk_counts,
+            RANK,
+            E,
+            EPAD,
+            CHUNKS,
+            CHUNK,
+            TOPK,
+            STRIDE,
+            ROFF,
+            MAPPED,
+            task,
+            begin,
+            end,
+        )
+    _barrier(state, 1, WORKERS, phase)  # histogram ready
+    for task in tl.range(worker, WORLD * E, WORKERS):
+        _prefix(
+            chunk_counts,
+            chunk_offsets,
+            counts,
+            E,
+            WORLD,
+            CHUNKS,
+            triton.next_power_of_2(CHUNKS),
+            task,
+        )
+    _barrier(state, 2, WORKERS, phase)  # prefix ready
+    if worker == 0:
+        _plan(counts, expert_base, state, E, EPAD, WORLD, BM)
+    _barrier(state, 3, WORKERS, phase)  # plan ready
+    return tl.load(state + _STATE_BLOCKS)
 
 
 @triton.jit(do_not_specialize=["tokens"])
@@ -834,6 +909,8 @@ def _megamoe(
     PIPELINE_RANK: tl.constexpr,
     STRIPE_RETURN: tl.constexpr,
     JOIN_RETURN_TAIL: tl.constexpr,
+    WINDOW: tl.constexpr,
+    POOL_BLOCKS: tl.constexpr,
 ):
     worker = tl.program_id(0)
     epoch = _acquire(epoch_counter) + 1
@@ -906,208 +983,241 @@ def _megamoe(
     CHUNK: tl.constexpr = 64
     CHUNKS: tl.constexpr = triton.cdiv(CAPACITY * TOPK, CHUNK)
     EPAD: tl.constexpr = triton.next_power_of_2(E)
-    for task in tl.range(worker, WORLD * CHUNKS, WORKERS):
-        _histogram(
-            inputs,
-            expert_map,
-            chunk_counts,
-            RANK,
-            E,
-            EPAD,
-            CHUNKS,
-            CHUNK,
-            TOPK,
-            STRIDE,
-            ROFF,
-            MAPPED,
-            task,
-        )
-    _barrier(state, 1, WORKERS)  # histogram ready
-    for task in tl.range(worker, WORLD * E, WORKERS):
-        _prefix(
-            chunk_counts,
-            chunk_offsets,
-            counts,
-            E,
-            WORLD,
-            CHUNKS,
-            triton.next_power_of_2(CHUNKS),
-            task,
-        )
-    _barrier(state, 2, WORKERS)  # prefix ready
-    if worker == 0:
-        _plan(counts, expert_base, state, E, EPAD, WORLD, BM)
-    _barrier(state, 3, WORKERS)  # plan ready
-    blocks = tl.load(state + _STATE_BLOCKS)
-    for block in tl.range(worker, blocks, WORKERS):
-        _block_metadata(plan, counts, expert_base, block, E, EPAD, WORLD, BM)
-    for task in tl.range(worker, WORLD * CHUNKS, WORKERS):
-        _payload(
-            inputs,
-            expert_map,
-            counts,
-            chunk_offsets,
-            expert_base,
-            row_meta,
-            pool_scale,
-            pool_weight,
-            route_rows,
-            RANK,
-            WORLD,
-            E,
-            CHUNKS,
-            CHUNK,
-            TOPK,
-            STRIDE,
-            ROFF,
-            SOFF,
-            WOFF,
-            BM,
-            MAPPED,
-            CAPACITY,
-            RANK_REDUCE,
-            task,
-        )
-    _barrier(state, 4, WORKERS)  # payload ready
-    for task in tl.range(worker, blocks * (BM // COPY_ROWS), WORKERS):
-        _copy_tokens(
-            inputs,
-            row_meta,
-            plan,
-            pool,
-            task,
-            RANK,
-            STRIDE,
-            XOFF,
-            H,
-            triton.next_power_of_2(H),
-            BM,
-            COPY_ROWS,
-            PEER_ALIGNED,
-        )
-    _barrier(state, 5, WORKERS)  # input gathered
-    for task in tl.range(worker, blocks * triton.cdiv(I, BN // 2), WORKERS):
-        _gemm1(
-            plan,
-            pool,
-            pool_scale,
-            w1,
-            w1_scale,
-            activation,
-            H,
-            I,
-            BM,
-            BN,
-            BK,
-            STAGES,
-            W1E,
-            W1N,
-            W1K,
-            S1E,
-            S1N,
-            task,
-            UNROLL,
-        )
-    _barrier(state, 6, WORKERS)  # gemm1 ready
-    for task in tl.range(worker, blocks * (BM // 8), WORKERS):
-        _quantize(
-            plan,
-            activation,
-            quantized,
-            act_scale,
-            task,
-            BM,
-            I,
-            triton.next_power_of_2(I),
-        )
-    _barrier(state, 7, WORKERS)  # quantized
-    if RANK_REDUCE:
-        LAST_RETURN_TILE: tl.constexpr = (triton.cdiv(H, BN) - 1) // 4 * 4
-        G2_SPLIT: tl.constexpr = BM // G2M
-        if PIPELINE_RANK:
-            COMM_REDUCE: tl.constexpr = max(1, WORKERS // 6)
-            COMPUTE_REDUCE: tl.constexpr = WORKERS - COMM_REDUCE
-            if worker < COMPUTE_REDUCE:
-                for tile in tl.range(triton.cdiv(H, BN)):
-                    for block in tl.range(worker, blocks * G2_SPLIT, COMPUTE_REDUCE):
-                        _gemm2(
-                            plan,
-                            pool_weight,
-                            quantized,
-                            act_scale,
-                            w2,
-                            w2_scale,
-                            row_meta,
-                            expert_partials,
-                            block * triton.cdiv(H, BN) + tile,
+    blocks = _route_plan(
+        WORKERS,
+        inputs,
+        expert_map,
+        chunk_counts,
+        chunk_offsets,
+        counts,
+        expert_base,
+        state,
+        RANK,
+        WORLD,
+        E,
+        EPAD,
+        CHUNKS,
+        CHUNK,
+        TOPK,
+        STRIDE,
+        ROFF,
+        MAPPED,
+        BM,
+        worker,
+        0,
+        CAPACITY,
+        1,
+    )
+    # Decide using the actual per-expert padding before writing bounded scratch.
+    # Only local CTAs participate in windows. Peers keep absolute token addresses
+    # and meet once at the end, so different ranks may need different pass counts.
+    if WINDOW:
+        split = blocks > POOL_BLOCKS
+        passes = tl.where(split, triton.cdiv(CAPACITY, WINDOW), 1)
+    else:
+        passes = 1
+    for index in tl.range(0, passes):
+        if WINDOW:
+            begin = index * WINDOW
+            end = tl.where(split, begin + WINDOW, CAPACITY)
+            if split:
+                if index > 0:
+                    # All consumers finished before reusing the local arena.
+                    _barrier(state, 13, WORKERS, index)
+                    if worker == 0:
+                        counters = tl.arange(0, _STATE_WORDS)
+                        tl.store(
+                            state + counters,
                             0,
-                            H,
-                            I,
-                            CAPACITY,
-                            BM,
-                            BN,
-                            BK,
-                            STAGES,
-                            W2E,
-                            W2N,
-                            W2K,
-                            S2E,
-                            S2N,
-                            True,
-                            PEER_ALIGNED,
-                            G2M,
-                            UNROLL,
+                            mask=(
+                                (counters >= _STATE_BARRIER_BASE + 10)
+                                & (counters < _STATE_BARRIER_BASE + 13)
+                            )
+                            | (
+                                (counters >= _STATE_BUFFER_READY)
+                                & (counters < _STATE_LOCAL_END)
+                            ),
                         )
-                    tl.debug_barrier()
-                    # Each producer publishes after all its M work for this N tile.
-                    # Acquiring the last tile of a group also covers earlier tiles.
-                    tl.atomic_add(
-                        route_rows + WORLD * CAPACITY * TOPK + tile, 1, sem="acq_rel"
-                    )
-                if JOIN_RETURN_TAIL:
-                    while (
-                        _acquire(
-                            route_rows
-                            + WORLD * CAPACITY * TOPK
-                            + triton.cdiv(H, BN)
-                            - 1
+                        if RANK_REDUCE:
+                            tiles = tl.arange(
+                                0, triton.next_power_of_2(triton.cdiv(H, BN))
+                            )
+                            tl.store(
+                                route_rows + WORLD * CAPACITY * TOPK + tiles,
+                                0,
+                                mask=tiles < triton.cdiv(H, BN),
+                            )
+                blocks = _route_plan(
+                    WORKERS,
+                    inputs,
+                    expert_map,
+                    chunk_counts,
+                    chunk_offsets,
+                    counts,
+                    expert_base,
+                    state,
+                    RANK,
+                    WORLD,
+                    E,
+                    EPAD,
+                    CHUNKS,
+                    CHUNK,
+                    TOPK,
+                    STRIDE,
+                    ROFF,
+                    MAPPED,
+                    BM,
+                    worker,
+                    begin,
+                    end,
+                    index + 2,
+                )
+        else:
+            begin = 0
+            end = CAPACITY
+        for block in tl.range(worker, blocks, WORKERS):
+            _block_metadata(plan, counts, expert_base, block, E, EPAD, WORLD, BM)
+        for task in tl.range(worker, WORLD * CHUNKS, WORKERS):
+            _payload(
+                inputs,
+                expert_map,
+                counts,
+                chunk_offsets,
+                expert_base,
+                row_meta,
+                pool_scale,
+                pool_weight,
+                route_rows,
+                RANK,
+                WORLD,
+                E,
+                CHUNKS,
+                CHUNK,
+                TOPK,
+                STRIDE,
+                ROFF,
+                SOFF,
+                WOFF,
+                BM,
+                MAPPED,
+                CAPACITY,
+                RANK_REDUCE,
+                task,
+                begin,
+                end,
+            )
+        _barrier(state, 4, WORKERS, index + 1)  # payload ready
+        for task in tl.range(worker, blocks * (BM // COPY_ROWS), WORKERS):
+            _copy_tokens(
+                inputs,
+                row_meta,
+                plan,
+                pool,
+                task,
+                RANK,
+                STRIDE,
+                XOFF,
+                H,
+                triton.next_power_of_2(H),
+                BM,
+                COPY_ROWS,
+                PEER_ALIGNED,
+            )
+        _barrier(state, 5, WORKERS, index + 1)  # input gathered
+        for task in tl.range(worker, blocks * triton.cdiv(I, BN // 2), WORKERS):
+            _gemm1(
+                plan,
+                pool,
+                pool_scale,
+                w1,
+                w1_scale,
+                activation,
+                H,
+                I,
+                BM,
+                BN,
+                BK,
+                STAGES,
+                W1E,
+                W1N,
+                W1K,
+                S1E,
+                S1N,
+                task,
+                UNROLL,
+            )
+        _barrier(state, 6, WORKERS, index + 1)  # gemm1 ready
+        for task in tl.range(worker, blocks * (BM // 8), WORKERS):
+            _quantize(
+                plan,
+                activation,
+                quantized,
+                act_scale,
+                task,
+                BM,
+                I,
+                triton.next_power_of_2(I),
+            )
+        _barrier(state, 7, WORKERS, index + 1)  # quantized
+        if RANK_REDUCE:
+            LAST_RETURN_TILE: tl.constexpr = (triton.cdiv(H, BN) - 1) // 4 * 4
+            G2_SPLIT: tl.constexpr = BM // G2M
+            if PIPELINE_RANK:
+                COMM_REDUCE: tl.constexpr = max(1, WORKERS // 6)
+                COMPUTE_REDUCE: tl.constexpr = WORKERS - COMM_REDUCE
+                if worker < COMPUTE_REDUCE:
+                    for tile in tl.range(triton.cdiv(H, BN)):
+                        for block in tl.range(
+                            worker, blocks * G2_SPLIT, COMPUTE_REDUCE
+                        ):
+                            _gemm2(
+                                plan,
+                                pool_weight,
+                                quantized,
+                                act_scale,
+                                w2,
+                                w2_scale,
+                                row_meta,
+                                expert_partials,
+                                block * triton.cdiv(H, BN) + tile,
+                                0,
+                                H,
+                                I,
+                                CAPACITY,
+                                BM,
+                                BN,
+                                BK,
+                                STAGES,
+                                W2E,
+                                W2N,
+                                W2K,
+                                S2E,
+                                S2N,
+                                True,
+                                PEER_ALIGNED,
+                                G2M,
+                                UNROLL,
+                            )
+                        tl.debug_barrier()
+                        # Each producer publishes after all its M work for this N tile.
+                        # Acquiring the last tile of a group also covers earlier tiles.
+                        tl.atomic_add(
+                            route_rows + WORLD * CAPACITY * TOPK + tile,
+                            1,
+                            sem="acq_rel",
                         )
-                        < COMPUTE_REDUCE
-                    ):
-                        pass
-                    tl.debug_barrier()
-                    for task in tl.range(
-                        worker, triton.cdiv(WORLD * CAPACITY, 16), WORKERS
-                    ):
-                        _reduce_rank_tile(
-                            inputs,
-                            route_rows,
-                            expert_partials,
-                            partials,
-                            (_return_packet(task, WORLD, CAPACITY, STRIPE_RETURN)),
-                            LAST_RETURN_TILE,
-                            RANK,
-                            WORLD,
-                            CAPACITY,
-                            H,
-                            TOPK,
-                            STRIDE,
-                            BN,
-                            PEER_ALIGNED,
-                        )
-            else:
-                for tile in tl.range(0, triton.cdiv(H, BN), 4):
-                    while (
-                        _acquire(
-                            route_rows
-                            + WORLD * CAPACITY * TOPK
-                            + tl.minimum(tile + 3, triton.cdiv(H, BN) - 1)
-                        )
-                        < COMPUTE_REDUCE
-                    ):
-                        pass
-                    tl.debug_barrier()
-                    if JOIN_RETURN_TAIL and tile == LAST_RETURN_TILE:
+                    if JOIN_RETURN_TAIL:
+                        while (
+                            _acquire(
+                                route_rows
+                                + WORLD * CAPACITY * TOPK
+                                + triton.cdiv(H, BN)
+                                - 1
+                            )
+                            < COMPUTE_REDUCE
+                        ):
+                            pass
+                        tl.debug_barrier()
                         for task in tl.range(
                             worker, triton.cdiv(WORLD * CAPACITY, 16), WORKERS
                         ):
@@ -1117,7 +1227,7 @@ def _megamoe(
                                 expert_partials,
                                 partials,
                                 (_return_packet(task, WORLD, CAPACITY, STRIPE_RETURN)),
-                                tile,
+                                LAST_RETURN_TILE,
                                 RANK,
                                 WORLD,
                                 CAPACITY,
@@ -1126,98 +1236,79 @@ def _megamoe(
                                 STRIDE,
                                 BN,
                                 PEER_ALIGNED,
+                                begin,
+                                end,
                             )
-                    else:
-                        for task in tl.range(
-                            worker - COMPUTE_REDUCE,
-                            triton.cdiv(WORLD * CAPACITY, 16),
-                            COMM_REDUCE,
+                else:
+                    for tile in tl.range(0, triton.cdiv(H, BN), 4):
+                        while (
+                            _acquire(
+                                route_rows
+                                + WORLD * CAPACITY * TOPK
+                                + tl.minimum(tile + 3, triton.cdiv(H, BN) - 1)
+                            )
+                            < COMPUTE_REDUCE
                         ):
-                            _reduce_rank_tile(
-                                inputs,
-                                route_rows,
-                                expert_partials,
-                                partials,
-                                (_return_packet(task, WORLD, CAPACITY, STRIPE_RETURN)),
-                                tile,
-                                RANK,
-                                WORLD,
-                                CAPACITY,
-                                H,
-                                TOPK,
-                                STRIDE,
-                                BN,
-                                PEER_ALIGNED,
-                            )
-        else:
-            for task in tl.range(
-                worker, blocks * G2_SPLIT * triton.cdiv(H, BN), WORKERS
-            ):
-                _gemm2(
-                    plan,
-                    pool_weight,
-                    quantized,
-                    act_scale,
-                    w2,
-                    w2_scale,
-                    row_meta,
-                    expert_partials,
-                    task,
-                    0,
-                    H,
-                    I,
-                    CAPACITY,
-                    BM,
-                    BN,
-                    BK,
-                    STAGES,
-                    W2E,
-                    W2N,
-                    W2K,
-                    S2E,
-                    S2N,
-                    True,
-                    PEER_ALIGNED,
-                    G2M,
-                    UNROLL,
-                )
-            _barrier(state, 12, WORKERS)  # rank gemm2 ready
-            for task in tl.range(worker, WORLD * CAPACITY, WORKERS):
-                _reduce_rank_partials(
-                    inputs,
-                    route_rows,
-                    expert_partials,
-                    partials,
-                    task,
-                    RANK,
-                    CAPACITY,
-                    H,
-                    TOPK,
-                    STRIDE,
-                    PEER_ALIGNED,
-                )
-    elif LOCAL_OUTPUT and WORKERS > 1 and blocks > 2 * WORKERS:
-        # Compute CTAs produce two bounded buffers; transport CTAs consume them.
-        # Each slot has monotonic ready/free counts, reset once per invocation.
-        COMM: tl.constexpr = max(1, WORKERS // 6)
-        COMPUTE: tl.constexpr = WORKERS - COMM
-        BATCH: tl.constexpr = 2 * WORKERS
-        # For batch b: slot=b%2, generation=b//2. Producers wait until all
-        # COMM consumers free the previous generation, then publish one ready
-        # arrival each. Consumers acquire COMPUTE*(generation+1) ready arrivals
-        # before reading, then each publishes one free arrival. Both counters
-        # are monotonic within a replay and reset to0 before the next replay.
-        for first in tl.range(0, blocks, BATCH):
-            batch = first // BATCH
-            slot = batch % 2
-            generation = batch // 2
-            active = tl.minimum(BATCH, blocks - first)
-            base_row = (first - slot * BATCH) * BM
-            if worker < COMPUTE:
-                while _acquire(state + _STATE_BUFFER_FREE + slot) < COMM * generation:
-                    pass
-                tl.debug_barrier()
-                for task in tl.range(worker, active * triton.cdiv(H, BN), COMPUTE):
+                            pass
+                        tl.debug_barrier()
+                        if JOIN_RETURN_TAIL and tile == LAST_RETURN_TILE:
+                            for task in tl.range(
+                                worker, triton.cdiv(WORLD * CAPACITY, 16), WORKERS
+                            ):
+                                _reduce_rank_tile(
+                                    inputs,
+                                    route_rows,
+                                    expert_partials,
+                                    partials,
+                                    (
+                                        _return_packet(
+                                            task, WORLD, CAPACITY, STRIPE_RETURN
+                                        )
+                                    ),
+                                    tile,
+                                    RANK,
+                                    WORLD,
+                                    CAPACITY,
+                                    H,
+                                    TOPK,
+                                    STRIDE,
+                                    BN,
+                                    PEER_ALIGNED,
+                                    begin,
+                                    end,
+                                )
+                        else:
+                            for task in tl.range(
+                                worker - COMPUTE_REDUCE,
+                                triton.cdiv(WORLD * CAPACITY, 16),
+                                COMM_REDUCE,
+                            ):
+                                _reduce_rank_tile(
+                                    inputs,
+                                    route_rows,
+                                    expert_partials,
+                                    partials,
+                                    (
+                                        _return_packet(
+                                            task, WORLD, CAPACITY, STRIPE_RETURN
+                                        )
+                                    ),
+                                    tile,
+                                    RANK,
+                                    WORLD,
+                                    CAPACITY,
+                                    H,
+                                    TOPK,
+                                    STRIDE,
+                                    BN,
+                                    PEER_ALIGNED,
+                                    begin,
+                                    end,
+                                )
+            else:
+                for task in tl.range(
+                    worker, blocks * G2_SPLIT * triton.cdiv(H, BN), WORKERS
+                ):
                     _gemm2(
                         plan,
                         pool_weight,
@@ -1227,8 +1318,8 @@ def _megamoe(
                         w2_scale,
                         row_meta,
                         expert_partials,
-                        task + first * triton.cdiv(H, BN),
-                        base_row,
+                        task,
+                        0,
                         H,
                         I,
                         CAPACITY,
@@ -1243,86 +1334,155 @@ def _megamoe(
                         S2N,
                         True,
                         PEER_ALIGNED,
+                        G2M,
+                        UNROLL,
                     )
-                tl.debug_barrier()
-                tl.atomic_add(state + _STATE_BUFFER_READY + slot, 1, sem="acq_rel")
-            else:
-                while _acquire(state + _STATE_BUFFER_READY + slot) < COMPUTE * (
-                    generation + 1
-                ):
-                    pass
-                tl.debug_barrier()
-                for task in tl.range(worker - COMPUTE, active * (BM // 8), COMM):
-                    _scatter_partials(
-                        plan,
-                        row_meta,
+                _barrier(state, 12, WORKERS)  # rank gemm2 ready
+                for task in tl.range(worker, WORLD * CAPACITY, WORKERS):
+                    _reduce_rank_partials(
+                        inputs,
+                        route_rows,
                         expert_partials,
                         partials,
-                        task + first * (BM // 8),
-                        base_row,
+                        task,
+                        RANK,
                         CAPACITY,
                         H,
-                        triton.next_power_of_2(H),
-                        BM,
-                        8,
+                        TOPK,
+                        STRIDE,
                         PEER_ALIGNED,
+                        begin,
+                        end,
                     )
-                tl.debug_barrier()
-                tl.atomic_add(state + _STATE_BUFFER_FREE + slot, 1, sem="acq_rel")
-    else:
-        SERIAL_BATCH: tl.constexpr = (
-            4 * WORKERS
-            if LOCAL_OUTPUT
-            else triton.cdiv(CAPACITY * TOPK * WORLD, BM) + E
-        )
-        for first in tl.range(0, blocks, SERIAL_BATCH):
-            active = tl.minimum(SERIAL_BATCH, blocks - first)
-            for task in tl.range(worker, active * triton.cdiv(H, BN), WORKERS):
-                _gemm2(
-                    plan,
-                    pool_weight,
-                    quantized,
-                    act_scale,
-                    w2,
-                    w2_scale,
-                    row_meta,
-                    expert_partials,
-                    task + first * triton.cdiv(H, BN),
-                    first * BM,
-                    H,
-                    I,
-                    CAPACITY,
-                    BM,
-                    BN,
-                    BK,
-                    STAGES,
-                    W2E,
-                    W2N,
-                    W2K,
-                    S2E,
-                    S2N,
-                    LOCAL_OUTPUT,
-                    PEER_ALIGNED,
-                )
-            if LOCAL_OUTPUT:
-                rounds = first // SERIAL_BATCH + 1
-                _barrier(state, 10, WORKERS, rounds)  # serial gemm2 ready
-                for task in tl.range(worker, active * (BM // 8), WORKERS):
-                    _scatter_partials(
+        elif LOCAL_OUTPUT and WORKERS > 1 and blocks > 2 * WORKERS:
+            # Compute CTAs produce two bounded buffers; transport CTAs consume them.
+            # Each slot has monotonic ready/free counts, reset once per invocation.
+            COMM: tl.constexpr = max(1, WORKERS // 6)
+            COMPUTE: tl.constexpr = WORKERS - COMM
+            BATCH: tl.constexpr = 2 * WORKERS
+            # For batch b: slot=b%2, generation=b//2. Producers wait until all
+            # COMM consumers free the previous generation, then publish one ready
+            # arrival each. Consumers acquire COMPUTE*(generation+1) ready arrivals
+            # before reading, then each publishes one free arrival. Both counters
+            # are monotonic within a replay and reset to0 before the next replay.
+            for first in tl.range(0, blocks, BATCH):
+                batch = first // BATCH
+                slot = batch % 2
+                generation = batch // 2
+                active = tl.minimum(BATCH, blocks - first)
+                base_row = (first - slot * BATCH) * BM
+                if worker < COMPUTE:
+                    while (
+                        _acquire(state + _STATE_BUFFER_FREE + slot) < COMM * generation
+                    ):
+                        pass
+                    tl.debug_barrier()
+                    for task in tl.range(worker, active * triton.cdiv(H, BN), COMPUTE):
+                        _gemm2(
+                            plan,
+                            pool_weight,
+                            quantized,
+                            act_scale,
+                            w2,
+                            w2_scale,
+                            row_meta,
+                            expert_partials,
+                            task + first * triton.cdiv(H, BN),
+                            base_row,
+                            H,
+                            I,
+                            CAPACITY,
+                            BM,
+                            BN,
+                            BK,
+                            STAGES,
+                            W2E,
+                            W2N,
+                            W2K,
+                            S2E,
+                            S2N,
+                            True,
+                            PEER_ALIGNED,
+                        )
+                    tl.debug_barrier()
+                    tl.atomic_add(state + _STATE_BUFFER_READY + slot, 1, sem="acq_rel")
+                else:
+                    while _acquire(state + _STATE_BUFFER_READY + slot) < COMPUTE * (
+                        generation + 1
+                    ):
+                        pass
+                    tl.debug_barrier()
+                    for task in tl.range(worker - COMPUTE, active * (BM // 8), COMM):
+                        _scatter_partials(
+                            plan,
+                            row_meta,
+                            expert_partials,
+                            partials,
+                            task + first * (BM // 8),
+                            base_row,
+                            CAPACITY,
+                            H,
+                            triton.next_power_of_2(H),
+                            BM,
+                            8,
+                            PEER_ALIGNED,
+                        )
+                    tl.debug_barrier()
+                    tl.atomic_add(state + _STATE_BUFFER_FREE + slot, 1, sem="acq_rel")
+        else:
+            SERIAL_BATCH: tl.constexpr = (
+                4 * WORKERS
+                if LOCAL_OUTPUT
+                else triton.cdiv(CAPACITY * TOPK * WORLD, BM) + E
+            )
+            for first in tl.range(0, blocks, SERIAL_BATCH):
+                active = tl.minimum(SERIAL_BATCH, blocks - first)
+                for task in tl.range(worker, active * triton.cdiv(H, BN), WORKERS):
+                    _gemm2(
                         plan,
+                        pool_weight,
+                        quantized,
+                        act_scale,
+                        w2,
+                        w2_scale,
                         row_meta,
                         expert_partials,
-                        partials,
-                        task + first * (BM // 8),
+                        task + first * triton.cdiv(H, BN),
                         first * BM,
-                        CAPACITY,
                         H,
-                        triton.next_power_of_2(H),
+                        I,
+                        CAPACITY,
                         BM,
-                        8,
+                        BN,
+                        BK,
+                        STAGES,
+                        W2E,
+                        W2N,
+                        W2K,
+                        S2E,
+                        S2N,
+                        LOCAL_OUTPUT,
                         PEER_ALIGNED,
                     )
-                _barrier(state, 11, WORKERS, rounds)  # serial scatter done
+                if LOCAL_OUTPUT:
+                    rounds = first // SERIAL_BATCH + 1
+                    _barrier(state, 10, WORKERS, rounds)  # serial gemm2 ready
+                    for task in tl.range(worker, active * (BM // 8), WORKERS):
+                        _scatter_partials(
+                            plan,
+                            row_meta,
+                            expert_partials,
+                            partials,
+                            task + first * (BM // 8),
+                            first * BM,
+                            CAPACITY,
+                            H,
+                            triton.next_power_of_2(H),
+                            BM,
+                            8,
+                            PEER_ALIGNED,
+                        )
+                    _barrier(state, 11, WORKERS, rounds)  # serial scatter done
     fence_sys()
     _barrier(state, 8, WORKERS)  # return drained
     if worker == 0:
@@ -1474,6 +1634,55 @@ def plan_workspace(
     )
 
 
+def plan_scratch(
+    plan, capacity, top_k, world, experts, hidden, intermediate, stride, budget
+):
+    """Bound the local data buffers. All byte counts are per rank, before allocator rounding."""
+    bm = plan.bm
+    routes = capacity * top_k * world
+    blocks = _cdiv(routes, bm) + experts
+    chunks = _cdiv(capacity * top_k, 64)
+    slots = world if plan.rank_reduce else top_k
+    # Symmetric allocations and peer tables, then the fixed local metadata.
+    fixed = stride * world + 2 * slots * capacity * hidden + 36 * world
+    fixed += 4 * (33 + 2 * world * chunks * experts + (world + 1) * experts)
+    fixed += blocks * (8 + 24 * bm)
+    if plan.rank_reduce:
+        fixed += 4 * (routes + _cdiv(hidden, plan.bn))
+
+    def partial_rows(rows):
+        if not plan.local_output:
+            return 0
+        return rows if plan.rank_reduce else min(rows, 4 * plan.workers * bm)
+
+    def required(count):
+        rows = count * bm
+        # BF16 activation dies at the quantization barrier.
+        shared = max(rows * intermediate, partial_rows(rows) * hidden)
+        return fixed + rows * (hidden + intermediate) + 2 * shared
+
+    limit, window = blocks, 0
+    if budget is not None and required(blocks) > budget:
+        minimum = experts + _cdiv(world * top_k, bm)
+        if budget < required(minimum):
+            raise ValueError(
+                f"workspace budget must be at least {required(minimum)} bytes"
+            )
+        # Monotone even when local outputs switch to bounded double buffering.
+        limit, high = minimum, blocks
+        while high - limit > 1:
+            mid = (limit + high) // 2
+            if required(mid) <= budget:
+                limit = mid
+            else:
+                high = mid
+        window = (limit - experts) * bm // (world * top_k)
+        if window >= 16:
+            window = window // 16 * 16
+    rows = limit * bm
+    return rows, partial_rows(rows), window
+
+
 def kernel_schedule(
     *,
     capacity,
@@ -1562,6 +1771,21 @@ def _launch_args(
         rank_reduce=ws.rank_reduce,
         local_output=ws.local_output,
     )
+    window = ws.window_tokens or ws.capacity
+    minimum = (_cdiv(window * ws.top_k * ws.world_size, ws.bm) + e) * ws.bm
+    rows = ws.buffers[8].shape[0]
+    if (
+        not 0 < window <= ws.capacity
+        or rows < minimum
+        or rows % ws.bm
+        or ws.buffers[11].numel() < rows * i
+        or ws.buffers[12].numel() < rows * i
+    ):
+        raise ValueError("invalid workspace window or pool capacity")
+    if ws.local_output:
+        output_rows = rows if ws.rank_reduce else min(rows, 4 * ws.workers * ws.bm)
+        if ws.expert_partials.numel() < output_rows * h:
+            raise ValueError("insufficient expert partial capacity")
     if tokens > ws.capacity:
         raise ValueError("input exceeds the workspace token capacity")
     if topk_ids.shape != (tokens, ws.top_k) or topk_weights.shape != topk_ids.shape:
@@ -1637,6 +1861,8 @@ def _launch_args(
         PIPELINE_RANK=schedule.pipeline_rank,
         STRIPE_RETURN=schedule.stripe_return,
         JOIN_RETURN_TAIL=schedule.join_return_tail,
+        WINDOW=ws.window_tokens,
+        POOL_BLOCKS=ws.buffers[8].shape[0] // ws.bm,
         num_warps=4,
         num_stages=ws.stages,
         launch_cooperative_grid=True,
