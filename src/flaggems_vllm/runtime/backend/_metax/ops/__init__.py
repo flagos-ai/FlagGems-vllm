@@ -144,7 +144,6 @@ from flaggems_vllm.runtime.backend._metax.ops.split_kv_compress_norm_rope_insert
 )
 
 __all__ = [
-    "megamoe",
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
     "cooperative_topk",
@@ -187,6 +186,7 @@ __all__ = [
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
+    "megamoe",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",

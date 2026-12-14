@@ -327,96 +327,6 @@ def make_inputs(t, h, i, experts, top_k, device="cuda"):
     return tuple(z.to(device) for z in (x, xs, w1, w2, s1, s2, routes, weights))
 
 
-def formula_numerical_reference(
-    l1_tok, l1_sf, l1_w, w1_q, w1_sf, w2_q, w2_sf, block_expert_tab, MAX_BLOCKS, BLOCK_M
-):
-    import torch
-    import triton.language as tl
-
-    EPR, _, K = w1_q.shape
-    INTER = w2_q.shape[-1]
-    POOL_TOKENS = MAX_BLOCKS * BLOCK_M
-    dev = l1_tok.device
-    from vllm.model_executor.layers.fused_moe import fused_moe as vf
-
-    ref_weights_l1 = (
-        w1_q.reshape(EPR, INTER // 8, 2, 8, K)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(EPR, 2 * INTER, K)
-        .contiguous()
-    )
-    ref_scales_l1 = (
-        w1_sf[:, 0]
-        .reshape(EPR, INTER // 8, 2, 8)
-        .permute(0, 2, 1, 3)
-        .reshape(EPR, 2 * INTER, 1)
-        .contiguous()
-    )
-    order = torch.arange(POOL_TOKENS, device=dev, dtype=torch.int32)
-    expert_ids = block_expert_tab
-    padded = torch.tensor([MAX_BLOCKS * BLOCK_M], device=dev, dtype=torch.int32)
-    cfg = dict(
-        BLOCK_SIZE_M=BLOCK_M,
-        BLOCK_SIZE_N=128,
-        BLOCK_SIZE_K=128,
-        GROUP_SIZE_M=16,
-        num_warps=4,
-        num_stages=1,
-    )
-    ref_gu = torch.zeros((POOL_TOKENS, 1, 2 * INTER), device=dev, dtype=torch.bfloat16)
-    vf.invoke_fused_moe_triton_kernel(
-        l1_tok[:POOL_TOKENS],
-        ref_weights_l1,
-        ref_gu,
-        l1_sf[:POOL_TOKENS].view(-1, 1),
-        ref_scales_l1,
-        None,
-        order,
-        expert_ids,
-        padded,
-        False,
-        1,
-        cfg,
-        tl.bfloat16,
-        False,
-        True,
-        False,
-        False,
-        True,
-    )
-    ref_act = torch.empty((POOL_TOKENS, INTER), device=dev, dtype=torch.bfloat16)
-    torch.ops._C.silu_and_mul(ref_act, ref_gu.view(POOL_TOKENS, 2 * INTER))
-    # Independent CPU IEEE FP32 formula; do not call the vendor quantizer.
-    cpu = ref_act.float().cpu()
-    amax = cpu.abs().amax(dim=-1, keepdim=True)
-    cpu_sf = torch.where(amax > 0, torch.div(amax, torch.tensor(127.0)), 1.0)
-    cpu_q = torch.div(cpu, cpu_sf).round().clamp(-127, 127).to(torch.int8)
-    ref_q = cpu_q.to(dev)
-    ref_sf = cpu_sf.to(dev)
-    ref_out = torch.zeros((POOL_TOKENS, 1, K), device=dev, dtype=torch.bfloat16)
-    vf.invoke_fused_moe_triton_kernel(
-        ref_q,
-        w2_q,
-        ref_out,
-        ref_sf,
-        w2_sf[:, 0].unsqueeze(-1).contiguous(),
-        l1_w.view(-1, 1),
-        order,
-        expert_ids,
-        padded,
-        True,
-        1,
-        cfg,
-        tl.bfloat16,
-        False,
-        True,
-        False,
-        False,
-        True,
-    )
-    return ref_q, ref_sf, ref_out[:, 0], ref_act, ref_gu[:, 0]
-
-
 @triton.jit(do_not_specialize=["tokens"])
 def read_local_partials(
     table,
@@ -452,7 +362,7 @@ def snapshot_partials(ws, tokens):
     return snapshot.cpu()
 
 
-def check_formula(ws, w1, w2, s1, s2, local, lib):
+def check_formula(ws, w1, w2, s1, s2, local, lib, formula_reference):
     diagnostics = {}
     try:
 
@@ -466,7 +376,7 @@ def check_formula(ws, w1, w2, s1, s2, local, lib):
         gate_s = s1[:, :i].reshape(e, i // 8, 8)
         up_s = s1[:, i:].reshape(e, i // 8, 8)
         packed_s1 = torch.stack((gate_s, up_s), 2).reshape(e, 1, 2 * i)
-        rq, rs, rp, _, _ = formula_numerical_reference(
+        rq, rs, rp, _, _ = formula_reference(
             pool,
             sf,
             weights,
@@ -682,7 +592,22 @@ def check_dispatch(ws, shared, tokens):
     return diagnostics
 
 
-def validate(ws, w1, w2, s1, s2, output, routes, fixture, shared, lib, formula, phase):
+def validate(
+    ws,
+    w1,
+    w2,
+    s1,
+    s2,
+    output,
+    routes,
+    fixture,
+    shared,
+    lib,
+    formula,
+    phase,
+    *,
+    formula_reference,
+):
     diagnostics = dict(
         kind="correctness",
         correctness_phase=phase,
@@ -714,7 +639,9 @@ def validate(ws, w1, w2, s1, s2, output, routes, fixture, shared, lib, formula, 
         )
     )
     if formula and snapshots_ready:
-        diagnostics.update(check_formula(ws, w1, w2, s1, s2, local, lib))
+        diagnostics.update(
+            check_formula(ws, w1, w2, s1, s2, local, lib, formula_reference)
+        )
     elif formula:
         diagnostics["formula_exact"] = False
     passed = bool(
@@ -741,7 +668,6 @@ __all__ = [
     "assert_moe_output",
     "reference",
     "make_inputs",
-    "formula_numerical_reference",
     "read_local_partials",
     "snapshot_partials",
     "check_formula",
