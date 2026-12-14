@@ -13,7 +13,13 @@
 # limitations under the License.
 
 
-"""Eager MUSA MegaGate operator timing with a paired vLLM MUSA baseline."""
+"""Compare MegaGate with vLLM GateLinear and the model's MUSA router.
+
+Use --mode cudagraph for one operator per MUSA graph replay. Both modes time
+the same 50 trace shapes with identical weights and inputs. GateLinear produces
+BF16 logits on MUSA, including for DeepSeek V4 Flash. The latter's MegaGate
+accuracy tests use the separate FP32 projection reference.
+"""
 
 import json
 import os
@@ -26,6 +32,8 @@ import flaggems_vllm
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._mthreads.ops.megagate import PROFILES
 
+from . import conftest, consts
+
 pytestmark = [
     pytest.mark.megagate,
     pytest.mark.skipif(
@@ -35,6 +43,44 @@ pytestmark = [
         reason="requires MUSA MP31",
     ),
 ]
+
+
+@pytest.fixture(scope="module")
+def gate_linear(tmp_path_factory):
+    gate = pytest.importorskip(
+        "vllm.model_executor.layers.fused_moe.router.gate_linear"
+    )
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.distributed import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+        model_parallel_is_initialized,
+    )
+
+    if model_parallel_is_initialized():
+        yield gate.GateLinear
+        return
+
+    # Even a replicated GateLinear reads the tensor-parallel rank at construction.
+    if torch.distributed.is_initialized():
+        pytest.skip("GateLinear requires a vLLM model-parallel group")
+    store = tmp_path_factory.mktemp("megagate") / "store"
+    with set_current_vllm_config(VllmConfig()):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            local_rank=torch_device_fn.current_device(),
+            distributed_init_method=store.as_uri(),
+            backend="gloo",
+        )
+        try:
+            initialize_model_parallel(backend="gloo")
+            yield gate.GateLinear
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
 
 
 def _event_sample(fn):
@@ -48,6 +94,36 @@ def _event_sample(fn):
     return start.elapsed_time(end) * 10  # ms per 100 calls -> us per call
 
 
+def _measure(arms):
+    samples = ([], [])
+    for order in ((0, 1, 1, 0), (1, 0, 0, 1), (0, 1, 1, 0), (1, 0, 0, 1), (0, 1, 1, 0)):
+        for arm in order:
+            samples[arm].append(_event_sample(arms[arm]))
+    return tuple(map(statistics.median, samples))
+
+
+def _measure_graphs(arms):
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
+    graphs = []
+    outputs = []
+    with torch_device_fn.stream(stream):
+        for arm in arms:
+            for _ in range(5):
+                expected = arm()
+            stream.synchronize()
+            graph = torch_device_fn.MUSAGraph()
+            with torch_device_fn.graph(graph, stream=stream):
+                outputs.append(arm())
+            graph.replay()
+            torch.testing.assert_close(outputs[-1], expected, rtol=0, atol=0)
+            graphs.append(graph)
+        for _ in range(25):
+            for graph in graphs:
+                graph.replay()
+        return _measure([graph.replay for graph in graphs])
+
+
 _CASES = [
     (name, tokens)
     for name, profile in PROFILES.items()
@@ -56,7 +132,8 @@ _CASES = [
 
 
 @pytest.mark.parametrize(("profile", "tokens"), _CASES)
-def test_megagate_mthreads(profile, tokens):
+@torch.inference_mode()
+def test_megagate_mthreads(profile, tokens, gate_linear):
     grouped = profile == "dsv32"
     softplus = profile == "dsv4_flash"
     if grouped:
@@ -90,18 +167,30 @@ def test_megagate_mthreads(profile, tokens):
         if spec.uses_correction_bias
         else None
     )
+    with torch.device(x.device):
+        gate = gate_linear(
+            spec.hidden,
+            spec.experts,
+            bias=False,
+            params_dtype=x.dtype,
+            out_dtype=None,
+            return_bias=False,
+            prefix=f"{profile}.gate",
+        )
+    gate.weight.copy_(weight)
+    weight = gate.weight
     context.prepare(x, weight, bias)
     # Time both paths with the addresses used after prepare.
     x = x.clone()
 
     def baseline():
+        logits = gate(x)
         if softplus:
-            logits = torch.mm(x, weight.T, out_dtype=torch.float32)
             return softplus_router.sqrtsoftplus_topk(
                 logits, bias, spec.topk, True, spec.routed_scaling_factor
             )[:2]
-        logits = x @ weight.T
         if grouped:
+            # Match the MegaGate output scale at the routing boundary.
             return grouped_router.grouped_topk(
                 x,
                 logits,
@@ -115,7 +204,7 @@ def test_megagate_mthreads(profile, tokens):
             )
         weights = torch.empty((tokens, spec.topk), device=x.device, dtype=torch.float32)
         ids = torch.empty((tokens, spec.topk), device=x.device, dtype=torch.int32)
-        softmax_router._topk_softmax_impl(weights, ids, logits, renormalize=True)
+        softmax_router.topk_softmax(weights, ids, logits, renormalize=True)
         return weights, ids
 
     def candidate():
@@ -126,17 +215,15 @@ def test_megagate_mthreads(profile, tokens):
         for arm in arms:
             arm()
 
-    samples = ([], [])
-    for order in ((0, 1, 1, 0), (1, 0, 0, 1), (0, 1, 1, 0), (1, 0, 0, 1), (0, 1, 1, 0)):
-        for arm in order:
-            samples[arm].append(_event_sample(arms[arm]))
-    baseline_us, candidate_us = map(statistics.median, samples)
+    graph_mode = conftest.Config.mode == consts.BenchMode.CUDAGRAPH
+    baseline_us, candidate_us = _measure_graphs(arms) if graph_mode else _measure(arms)
     print(
         json.dumps(
             {
                 "profile": profile,
                 "tokens": tokens,
                 "seed": seed,
+                "mode": "graph" if graph_mode else "eager",
                 "baseline_us": baseline_us,
                 "candidate_us": candidate_us,
                 "speedup": baseline_us / candidate_us,
