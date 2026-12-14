@@ -72,10 +72,16 @@ def _single_prefill_gather(
     PAGE_SIZE: tl.constexpr = 32,
     K_HEAD_STRIDE: tl.constexpr = 0,
     V_HEAD_STRIDE: tl.constexpr = 0,
+    BATCHED_HEADS: tl.constexpr = 0,
 ):
-    bid = tl.load(DESC)
-    if bid < 0:
-        return
+    if BATCHED_HEADS:
+        bid = tl.program_id(2)
+        KC += bid * BATCHED_HEADS * PAD * 256
+        VC += bid * BATCHED_HEADS * PAD * 256
+    else:
+        bid = tl.load(DESC)
+        if bid < 0:
+            return
     length = tl.load(USED + bid)
     kv_head = tl.program_id(1)
     K += kv_head * K_HEAD_STRIDE
@@ -86,7 +92,15 @@ def _single_prefill_gather(
     n = x // 256
     d = x % 256
     valid = (n < length) & (n < PAD)
-    p = tl.load(T + bid * TS + n // PAGE_SIZE, valid, other=0).to(tl.int64)
+    if BATCHED_HEADS and PAGE_SIZE % (BLOCK // 256) == 0:
+        first_row = tl.program_id(0) * (BLOCK // 256)
+        p = tl.load(
+            T + bid * TS + first_row // PAGE_SIZE,
+            (first_row < length) & (first_row < PAD),
+            other=0,
+        ).to(tl.int64)
+    else:
+        p = tl.load(T + bid * TS + n // PAGE_SIZE, valid, other=0).to(tl.int64)
     k = tl.load(K + p * KP + n % PAGE_SIZE * KR + d, valid, other=0)
     v = tl.load(V + p * VP + n % PAGE_SIZE * VR + d, valid, other=0)
     tl.store(KC + d // 64 * PAD * 64 + n * 64 + d % 64, k, n < PAD)
@@ -104,12 +118,17 @@ def _single_prefill_gather_q(
     PAD_Q: tl.constexpr,
     BLOCK: tl.constexpr,
     HEADS: tl.constexpr = 8,
+    TOTAL_Q: tl.constexpr = 0,
 ):
-    bid = tl.load(DESC)
-    if bid < 0:
-        return
-    qbos = tl.load(CU + bid).to(tl.int64)
-    qlen = tl.load(CU + bid + 1).to(tl.int64) - qbos
+    if TOTAL_Q:
+        qbos = 0
+        qlen = TOTAL_Q
+    else:
+        bid = tl.load(DESC)
+        if bid < 0:
+            return
+        qbos = tl.load(CU + bid).to(tl.int64)
+        qlen = tl.load(CU + bid + 1).to(tl.int64) - qbos
     x = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     fragment = x // (PAD_Q * HEADS * 64)
     row_head = x // 64 % (PAD_Q * HEADS)
@@ -247,12 +266,13 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
     FULL_Q: tl.constexpr = False,
     PAD_K: tl.constexpr = 0,
     PAD_Q: tl.constexpr = 0,
+    RAW_Q: tl.constexpr = False,
+    STAGED_SINGLE: tl.constexpr = False,
 ):
     tl.static_assert(
         BLOCK_K == 128 and QK_BLOCK_K == 64 and (BLOCK_N == 128),
         ("D256 TN requires QK BK64, PV D128, BN128"),
     )
-    tl.static_assert(not COMPACT_WORKLIST, "Fast attention requires a rectangular grid")
     if GRID_ORDER == 1:
         head_pid = tl.program_id(0)
         task_pid = tl.program_id(2)
@@ -265,9 +285,12 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
         else:
             task_pid = tl.num_programs(0) - 1 - task_pid
     hid = head_pid
-    if COMPACT_WORKLIST:
+    if STAGED_SINGLE:
+        bid = 0
+        m_block = task_pid
+    elif COMPACT_WORKLIST:
         descriptor_offset = task_pid * 2
-        bid = tl.load(DESC)
+        bid = tl.load(worklist_ptr + descriptor_offset).to(tl.int32)
         if bid < 0:
             return
         m_block = tl.load(worklist_ptr + descriptor_offset + 1).to(tl.int32)
@@ -285,6 +308,8 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
     packed_row = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
     packed_row = tl.max_contiguous(tl.multiple_of(packed_row, BLOCK_M), BLOCK_M)
     row_idx = packed_row // PACK_GROUP
+    clamp_q: tl.constexpr = RAW_Q and PAGE_SIZE == 16
+    q_row = tl.minimum(row_idx, q_len - 1) if clamp_q else row_idx
     query_head = hid * PACK_GROUP + packed_row % PACK_GROUP
     kv_head = hid // (HEAD_RATIO // PACK_GROUP)
     q_block_end = tl.cdiv((m_block + 1) * BLOCK_M, PACK_GROUP)
@@ -292,8 +317,17 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
     n_block_max = min(
         tl.cdiv(k_len, BLOCK_N), tl.cdiv(q_block_end + k_len - q_len, BLOCK_N)
     )
-    n_masking_steps = min(n_block_max - n_block_min, 2)
+    if COMPACT_WORKLIST and (RAW_Q or PAGE_SIZE == 32):
+        first_visible = m_block * (BLOCK_M // PACK_GROUP) + k_len - q_len + 1
+        n_masking_steps = n_block_max - max(first_visible // BLOCK_N, 0)
+    else:
+        n_masking_steps = min(n_block_max - n_block_min, 2)
     q_base = q_ptr
+    if COMPACT_WORKLIST:
+        q_base += q_bos * (q_row_stride if RAW_Q else NUM_HEADS * QK_BLOCK_K)
+        kv_batch_offset = bid * (NUM_HEADS // HEAD_RATIO) * PAD_K * 256
+        k_ptr += kv_batch_offset
+        v_ptr += kv_batch_offset
     o_base = o_ptr + q_bos * o_row_stride
     k_base = k_ptr + kv_head * k_head_stride
     v_base = v_ptr + kv_head * v_head_stride
@@ -316,22 +350,27 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
             scores_t = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
             q_tile_ptr = (
                 q_base
-                + (row_idx[None, :] * NUM_HEADS + query_head[None, :]) * QK_BLOCK_K
+                + q_row[None, :] * (q_row_stride if RAW_Q else NUM_HEADS * QK_BLOCK_K)
+                + query_head[None, :] * (q_head_stride if RAW_Q else QK_BLOCK_K)
                 + qk_d_idx[:, None]
             )
             k_tile_ptr = k_base + qk_d_idx[None, :] + k_cache_offset[:, None]
             for _d_block in tl.range(0, 256 // QK_BLOCK_K):
                 k_tile = tl.load(k_tile_ptr)
-                q_tile = tl.load(q_tile_ptr)
+                q_tile = (
+                    tl.load(q_tile_ptr, row_idx[None, :] < q_len, other=0)
+                    if RAW_Q and not clamp_q
+                    else tl.load(q_tile_ptr)
+                )
                 scores_t = tl.dot(k_tile, q_tile, scores_t)
-                q_tile_ptr += PAD_Q * NUM_HEADS * QK_BLOCK_K
+                q_tile_ptr += QK_BLOCK_K if RAW_Q else PAD_Q * NUM_HEADS * QK_BLOCK_K
                 k_tile_ptr += PAD_K * QK_BLOCK_K
             causal_end = tl.minimum(k_len - 1, row_idx + k_len - q_len)
             scores_t = tl.where(
                 col_idx[:, None] > causal_end[None, :], float("-inf"), scores_t
             )
             v_cache_offset = col_idx * 128
-            if PAGE_SIZE == 16 or MASK_K_TAIL:
+            if not RAW_Q and (PAGE_SIZE == 16 or MASK_K_TAIL):
                 v0 = tl.load(
                     v_base + v_cache_offset[:, None] + d_idx[None, :],
                     mask=col_idx[:, None] < k_len,
@@ -355,7 +394,7 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
                 acc0 = tl.dot(tl.trans(v0), probabilities, acc0)
             if not mask_step == 0:
                 acc1 = acc1 * acc_scale[None, :]
-            if PAGE_SIZE == 16 or MASK_K_TAIL:
+            if not RAW_Q and (PAGE_SIZE == 16 or MASK_K_TAIL):
                 v1 = tl.load(
                     v_base
                     + v_cache_offset[:, None]
@@ -386,15 +425,20 @@ def flash_varlen_fwd_d256_tn_single_prefill_kernel(
         scores_t = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
         q_tile_ptr = (
             q_base
-            + (row_idx[None, :] * NUM_HEADS + query_head[None, :]) * QK_BLOCK_K
+            + q_row[None, :] * (q_row_stride if RAW_Q else NUM_HEADS * QK_BLOCK_K)
+            + query_head[None, :] * (q_head_stride if RAW_Q else QK_BLOCK_K)
             + qk_d_idx[:, None]
         )
         k_tile_ptr = k_base + qk_d_idx[None, :] + k_cache_offset[:, None]
         for _d_block in tl.range(0, 256 // QK_BLOCK_K):
             k_tile = tl.load(k_tile_ptr)
-            q_tile = tl.load(q_tile_ptr)
+            q_tile = (
+                tl.load(q_tile_ptr, row_idx[None, :] < q_len, other=0)
+                if RAW_Q and not clamp_q
+                else tl.load(q_tile_ptr)
+            )
             scores_t = tl.dot(k_tile, q_tile, scores_t)
-            q_tile_ptr += PAD_Q * NUM_HEADS * QK_BLOCK_K
+            q_tile_ptr += QK_BLOCK_K if RAW_Q else PAD_Q * NUM_HEADS * QK_BLOCK_K
             k_tile_ptr += PAD_K * QK_BLOCK_K
         if not split_pv:
             v_cache_offset = col_idx * 128
@@ -480,6 +524,17 @@ def _single_prefill_min_query(params):
     return 4096 if params.h == 4 else 4108
 
 
+def _can_group_tp14_long_mixed(params):
+    return (
+        params.h in (4, 16)
+        and params.q_ptr.dtype == torch.bfloat16
+        and 3 <= params.b <= 64
+        and params.seqlen_q >= 8192
+        and params.seqlen_k >= 32768
+        and max(5, params.b) <= params.total_q - params.seqlen_q <= 132
+    )
+
+
 def can_use_tp2_single_prefill(params, num_splits):
     return (
         num_splits == 0
@@ -488,6 +543,7 @@ def can_use_tp2_single_prefill(params, num_splits):
             (
                 params.h == 16
                 and 1024 < params.seqlen_q <= 16384
+                and (params.b != 1 or params.seqlen_q > 2048)
                 and 1024 <= params.seqlen_k <= 67584
             )
             or (
@@ -504,6 +560,7 @@ def can_use_tp2_single_prefill(params, num_splits):
         and (
             params.total_q == params.seqlen_q + params.b - 1
             or (params.b == 2 and 2 <= params.total_q - params.seqlen_q <= 16)
+            or _can_group_tp14_long_mixed(params)
             or (
                 params.h == 8
                 and params.block_size == 32
@@ -1003,6 +1060,10 @@ def _launch_tp2_short_query_group(params, *, num_splits, fallback):
 
 
 def launch_tp2_single_prefill(params, *, num_splits, fallback):
+    if _can_group_tp14_long_mixed(params):
+        return _launch_tp2_mixed_query_group(
+            params, num_splits=num_splits, fallback=fallback
+        )
     if (
         params.h == 8
         and params.block_size == 32
@@ -1040,8 +1101,9 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         params.seqlen_k,
     )
     short_total = total - max_q
-    # Admission caps Q/K. Fixed pitches avoid specializing on each length.
-    pad = 67584
+    tp14 = heads in (4, 16)
+    pad = triton.cdiv(min(max_k, max_q + 2048), 128) * 128 if tp14 else 67584
+    group = min(head_ratio, 4) if tp14 else head_ratio
     desc = torch.empty((1,), dtype=torch.int32, device=q.device)
     dcu = torch.empty((b + 1,), dtype=torch.int32, device=q.device)
     fcu = torch.empty_like(dcu)
@@ -1066,6 +1128,7 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         short_total,
         max_q,
         MIN_Q=_single_prefill_min_query(params),
+        PREFILL_K_CAP=pad if tp14 else 0,
         num_warps=1,
     )
     _single_prefill_gather[triton.cdiv(pad * 256, 1024), kv_heads](
@@ -1161,7 +1224,7 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
     )
     scenario = tn_compile_scenario(q, kc, vc, out, lse, cu, used, table, desc)
     kernel = flash_varlen_fwd_d256_tn_single_prefill_kernel
-    result = kernel[triton.cdiv(max_q * head_ratio, 64), 1, kv_heads](
+    result = kernel[triton.cdiv(max_q * group, 64), 1, heads // group](
         desc,
         qc,
         kc,
@@ -1202,7 +1265,7 @@ def _launch_tp2_mixed_query_group(params, *, num_splits, fallback):
         QK_BLOCK_K=64,
         num_warps=4,
         num_stages=4,
-        PACK_GROUP=head_ratio,
+        PACK_GROUP=group,
         TN_SCENARIO=scenario,
         TP2_FIRST_TILE=False,
         PAGE_SIZE=params.block_size,
@@ -1307,6 +1370,7 @@ def _select_mixed_prefill(
     HOST_SHORT,
     HOST_Q,
     MIN_Q: tl.constexpr = 4108,
+    PREFILL_K_CAP: tl.constexpr = 0,
 ):
     b = tl.arange(0, R)
     start = tl.load(CU + b, b <= B, other=0)
@@ -1322,10 +1386,164 @@ def _select_mixed_prefill(
         (count == 1) & (other == 0) & (short_total == HOST_SHORT) & (big_q == HOST_Q)
     )
     bid = tl.max(tl.where(large, b, -1), 0)
-    tl.store(DESC, tl.where(valid, bid, -1))
     used = tl.load(USED + b, b < B, other=0)
+    if PREFILL_K_CAP:
+        big_k = tl.max(tl.where(large, used, 0), 0)
+        valid = valid & (big_k <= PREFILL_K_CAP)
+    tl.store(DESC, tl.where(valid, bid, -1))
     tl.store(DU + b, tl.where(short & valid, used, 0), b < B)
     length = tl.where(valid, tl.where(short, q, 0), tl.where(b == 0, HOST_SHORT, 0))
     prefix = tl.cumsum(length, 0) - length
     tl.store(DCU + b, prefix, b <= B)
     tl.store(FCU + b, tl.where(valid, 0, start), b <= B)
+
+
+def launch_staged_worklist(params, *, block_m=64, pack_group=None):
+    from flaggems_vllm.runtime.backend._metax.ops.flash_attention.ragged import (
+        build_compact_worklist_kernel,
+    )
+
+    q, k, v, out = params.q_ptr, params.k_ptr, params.v_ptr, params.o_ptr
+    cu, used, table = (
+        params.cu_seqlens_q_ptr,
+        params.seqused_k_ptr,
+        params.page_table_ptr,
+    )
+    heads, kv_heads = params.h, params.hk
+    group = pack_group or params.h_hk_ratio
+    batch, total = params.b, params.total_q
+    raw_q = batch > 1 or params.block_size == 16
+    scenario = tn_compile_scenario(q, out, params.softmax_lse_ptr)
+    if "noaddropt" in scenario:
+        return None
+    pad_k = triton.cdiv(params.seqlen_k, 128) * 128
+    pad_q = triton.cdiv(total + block_m // group - 1, 128) * 128
+    tile_q = block_m // group
+    tiles = triton.cdiv(total, tile_q) + batch - 1
+    q_elements = 0 if raw_q else heads * pad_q
+    staged_elements = (2 * batch * kv_heads * pad_k + q_elements) * params.d
+    medium_bf16 = q.dtype == torch.bfloat16 and 4096 <= params.seqlen_q <= 4608
+    workspace_mib = 272 * kv_heads if medium_bf16 else 256
+    if staged_elements * q.element_size() + tiles * 8 > workspace_mib * 1024 * 1024:
+        return None
+    kc = torch.empty((batch, kv_heads, pad_k, 256), dtype=k.dtype, device=q.device)
+    vc = torch.empty_like(kc)
+    qc = (
+        q
+        if raw_q
+        else torch.empty((4, pad_q * heads, 64), dtype=q.dtype, device=q.device)
+    )
+    if batch == 1:
+        worklist = table
+    else:
+        worklist = torch.empty((tiles, 2), dtype=torch.int32, device=q.device)
+        cost_order = params.block_size == 16 and batch <= 64 and medium_bf16
+        build_compact_worklist_kernel[(tiles,)](
+            cu,
+            worklist,
+            batch,
+            BLOCK_M=tile_q,
+            PRIORITIZE_LEADING_DECODE=params.block_size == 16
+            and batch <= 64
+            and not cost_order,
+            seqused_k_ptr=used if cost_order else None,
+            COST_ORDER=cost_order,
+            num_warps=1,
+            num_stages=1,
+        )
+    kv_gather_tile = 1024 if batch == 1 else 4096
+    if params.block_size == 16 and medium_bf16:
+        kv_gather_tile = 8192
+    q_gather_tile = 1024
+    _single_prefill_gather[(triton.cdiv(pad_k * 256, kv_gather_tile), kv_heads, batch)](
+        k,
+        v,
+        kc,
+        vc,
+        table,
+        used,
+        table,
+        k.stride(0),
+        v.stride(0),
+        k.stride(1),
+        v.stride(1),
+        table.stride(0),
+        pad_k,
+        kv_gather_tile,
+        num_warps=4,
+        num_stages=1,
+        PAGE_SIZE=params.block_size,
+        K_HEAD_STRIDE=k.stride(2),
+        V_HEAD_STRIDE=v.stride(2),
+        BATCHED_HEADS=kv_heads,
+    )
+    if not raw_q:
+        _single_prefill_gather_q[(triton.cdiv(pad_q * heads * 256, q_gather_tile),)](
+            q,
+            qc,
+            cu,
+            table,
+            q.stride(0),
+            q.stride(1),
+            pad_q,
+            q_gather_tile,
+            num_warps=4,
+            num_stages=1,
+            HEADS=heads,
+            TOTAL_Q=total,
+        )
+    lse = params.softmax_lse_ptr
+    return flash_varlen_fwd_d256_tn_single_prefill_kernel[(tiles, 1, heads // group)](
+        table,
+        qc,
+        kc,
+        vc,
+        out,
+        lse,
+        q.stride(0),
+        256,
+        256,
+        q.stride(1),
+        pad_k * 256,
+        pad_k * 256,
+        out.stride(0),
+        out.stride(1),
+        params.scale_softmax,
+        params.scale_softmax_log2,
+        cu,
+        None,
+        used,
+        False,
+        True,
+        heads,
+        params.h_hk_ratio,
+        total,
+        params.seqlen_q,
+        params.seqlen_k,
+        table,
+        table.stride(0),
+        0,
+        0,
+        worklist,
+        COMPACT_WORKLIST=True,
+        GRID_ORDER=0,
+        REVERSE_Q_TILES=True,
+        BLOCK_M=block_m,
+        BLOCK_N=128,
+        BLOCK_K=128,
+        QK_BLOCK_K=64,
+        num_warps=4,
+        num_stages=4,
+        PACK_GROUP=group,
+        TN_SCENARIO=scenario,
+        PAGE_SIZE=params.block_size,
+        MASK_K_TAIL=False,
+        RAW_Q=raw_q,
+        STAGED_SINGLE=batch == 1,
+        PAD_K=pad_k,
+        PAD_Q=pad_q,
+        pipeline="cpasync",
+        scenario=scenario,
+        inner_stages=(0, 0),
+        pipeline_load_num=-1,
+    )
