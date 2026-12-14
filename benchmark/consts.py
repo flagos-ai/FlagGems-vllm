@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import itertools
+import math
 import os
 from dataclasses import asdict, dataclass, fields
 from enum import Enum
@@ -126,6 +127,10 @@ class BenchmarkMetrics:
     # Why the baseline comparison was skipped (op/shape/dtype missing).
     # None means "matched" or "--base-data not enabled". Excluded from metrics.
     base_miss_reason: Optional[str] = None
+    # Set when the reference baseline itself recorded this shape as out of
+    # scope (e.g. the NV native skips RoPE for padded rows). Such a shape is
+    # reported as SKIPPED and is not scored. Excluded from metrics.
+    unsupported_reason: Optional[str] = None
     # GPU time share from model profiling YAML (--model-profile).
     # Format: {"prefill": {"pct": 1.44, "calls": 3240}, "decode": {...}}
     # None when --model-profile is not provided.
@@ -139,6 +144,7 @@ ALL_AVAILABLE_METRICS = set(map(lambda x: x.name, fields(BenchmarkMetrics))) - {
     "shape_detail",
     "base_miss_reason",
     "time_share",
+    "unsupported_reason",
 }
 
 DEFAULT_METRICS = [
@@ -417,6 +423,13 @@ def _match_by_signature(base_data, op_name, dtype, shape_detail, variant=None):
     return None, None
 
 
+def _unsupported_baseline_reason(rec):
+    """Return the recorded reason when a baseline row is explicitly unsupported."""
+    if isinstance(rec, dict) and rec.get("status") == "unsupported":
+        return rec.get("reason") or "no reason recorded"
+    return None
+
+
 def lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant=None):
     """Look up the NVIDIA baseline record, three levels deep:
     op_name -> shape -> dtype. Returns a (record, miss_reason) tuple:
@@ -467,6 +480,9 @@ def lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant=None)
         if per_dtype:
             rec = per_dtype.get(str(dtype))
             if rec is not None:
+                reason = _unsupported_baseline_reason(rec)
+                if reason:
+                    return None, f"baseline row is marked unsupported: {reason}"
                 return rec, None
         # 直查未命中：多数复杂算子的 baseline key_shape 是语义复合键（如
         # flash_mla 的 [B,S_q,H_q,D,seqlen]）或字符串键（如 t1_e8_h4096...），
@@ -476,6 +492,9 @@ def lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant=None)
             base_data, op_name, dtype, shape_detail, variant
         )
         if rec is not None:
+            reason = _unsupported_baseline_reason(rec)
+            if reason:
+                return None, f"baseline row is marked unsupported: {reason}"
             return rec, None
         # 仍未命中：区分「该 shape 签名在 baseline 不存在」与「shape 在但 dtype
         # 缺」两种原因，给出精确诊断。
@@ -586,6 +605,35 @@ def chip_scaling_factor(chip, bottle_neck_unit, dtype):
         if val:
             return val
     return None
+
+
+def collector_relative_scaling_factor(factors, target, collector, bottleneck, dtype):
+    """Return target / latency collector when the table uses a different reference."""
+
+    def valid(value):
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+    factor = chip_scaling_factor(target, bottleneck, dtype)
+    if not valid(factor):
+        raise ValueError("Target hardware factor must be present, positive and finite")
+    if collector != factors["reference_chip"]:
+        source = next(
+            (
+                chip
+                for chip in factors["chips"]
+                if chip.get("vendor") == "nvidia" and chip.get("chip") == collector
+            ),
+            {},
+        )
+        divisor = chip_scaling_factor(source, bottleneck, dtype)
+        if not valid(divisor):
+            raise ValueError(
+                f"Missing valid {collector} hardware factor for {bottleneck} and {dtype}"
+            )
+        factor /= divisor
+        if not valid(factor):
+            raise ValueError("Relative hardware factor must be positive and finite")
+    return factor
 
 
 def lookup_scaling_factor(base_data, vendor, bottle_neck_unit, dtype, self_chip=None):
@@ -712,7 +760,13 @@ class BenchmarkResult:
         shape_detail_str = (
             metrics.shape_detail if metrics.shape_detail is not None else "N/A"
         )
-        status = "SUCCESS" if metrics.error_msg is None else "FAILED"
+        if metrics.error_msg is not None:
+            status = "FAILED"
+        elif metrics.unsupported_reason is not None:
+            # Baseline marked this shape out of scope -> not scored, not failed.
+            status = "SKIPPED"
+        else:
+            status = "SUCCESS"
         data_line = (
             f"{status:<10}"
             f"{latency_base_str:>20}"

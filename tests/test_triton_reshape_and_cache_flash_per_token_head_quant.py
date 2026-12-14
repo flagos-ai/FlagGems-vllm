@@ -111,7 +111,8 @@ def test_vllm_packed_scale_views(cache, layout, abi):
     # Retain untouched pages before and after the view to check storage offsets.
     physical_dims = (heads, page_size) if layout == "HND" else (page_size, heads)
     expected = torch.full((4, *physical_dims, 2 * (width + 4)), 0x55, dtype=torch.uint8)
-    actual = expected.to(device)
+    # Copy raw bytes before forming a 4-D view so the packed byte axis stays dense.
+    actual = expected.view(-1).to(device).view_as(expected)
     buffers = _packed_views(actual[1:-1], cache_dtype, layout)
     key_ref, value_ref, k_scale_ref, v_scale_ref = _packed_views(
         expected[1:-1], torch.uint8, layout

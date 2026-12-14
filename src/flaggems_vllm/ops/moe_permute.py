@@ -23,6 +23,7 @@ from flaggems_vllm.utils import libentry, libtuner
 
 _TRITON_SCRATCH_VENDORS = ("mthreads", "thead", "metax", "hygon", "ascend")
 _IS_ASCEND = runtime.device.vendor_name == "ascend"
+_THEAD = tl.constexpr(runtime.device.vendor_name == "thead")
 _DEVICE_TYPES = ("npu",) if _IS_ASCEND else ("cuda", "musa")
 
 
@@ -400,7 +401,12 @@ def _fused(
     p = tl.program_id(0)
     r = tl.arange(0, BR)
     keys = _route(IDS, MAP, r, R, E, EP)
-    if p <= L:
+    if _THEAD:
+        # Older PPU compilers can hoist the scalar store out of an if after
+        # the reduction. Keep its bounds in an explicit memory-access mask.
+        offset = tl.sum(((r < R) & (keys < p)).to(tl.int32))
+        tl.store(OFF + p, offset.to(tl.int64), p <= L)
+    elif p <= L:
         offset = tl.sum(((r < R) & (keys < p)).to(tl.int32))
         tl.store(OFF + p, offset.to(tl.int64))
     if p < R:

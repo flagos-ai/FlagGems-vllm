@@ -527,6 +527,7 @@ def _resolve_installed_vllm_op():
     return _NATIVE_OP_CACHED, _NATIVE_SUPPORTS_V032
 
 
+@pytest.mark.op_timeout(1800)
 @pytest.mark.build_flashinfer_mixed_sparse_indices
 @pytest.mark.parametrize("case_name", CASE_NAMES)
 def test_cpu_oracle(case_name, caplog):

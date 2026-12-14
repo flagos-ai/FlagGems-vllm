@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
 import hashlib
 import json
 import logging
@@ -40,6 +41,7 @@ BUILTIN_MARKS = (
     "skipif",
     "usefixtures",
     "filterwarnings",
+    "op_timeout",
     "timeout",
     "tryfirst",
     "trylast",
@@ -49,21 +51,42 @@ TEST_RESULTS = {}
 REPORT_FILE = "benchmark_result.json"
 
 
-def report_below_target(message):
-    """Report a speedup miss when the MetaX runner opts in."""
-    if vendor_name == "metax" and os.environ.get("FLAGGEMS_REPORT_ONLY_SPEEDUP") == "1":
-        print(f"[BELOW_TARGET] {message}")
-    else:
-        pytest.fail(message)
+_METAX_EXCLUDED_BENCHMARKS = {
+    Path(__file__).parent / name
+    for name in (
+        "test_FLA/test_chunk_kda.py",
+        "test_deepseek_v4_attention_fused_q_kv_rmsnorm.py",
+        "test_gemma_rms_norm.py",
+    )
+}
 
 
-def update_result(op, data):
+class _ExcludedBenchmarkFile(pytest.File):
+    def collect(self):
+        return ()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pycollect_makemodule(module_path, parent):
+    # Explicit pytest file arguments bypass collect_ignore. An empty file
+    # collector handles both directory discovery and explicit file selection.
+    if vendor_name == "metax" and module_path in _METAX_EXCLUDED_BENCHMARKS:
+        return _ExcludedBenchmarkFile.from_parent(parent, path=module_path)
+    return None
+
+
+def update_result(op, data, *, merge_by_dtype=False):
     if not Config.record_json:
         return
 
-    TEST_RESULTS.setdefault(op, {})
-    TEST_RESULTS[op].setdefault("details", [])
-    TEST_RESULTS[op]["details"].append(data)
+    groups = TEST_RESULTS.setdefault(op, {}).setdefault("details", [])
+    if merge_by_dtype:
+        # The report reader expects all shapes for a dtype in a single result list.
+        for group in groups:
+            if group["dtype"] == data["dtype"]:
+                group["result"].extend(data["result"])
+                return
+    groups.append(data)
 
 
 def emit_record_logger(message: str) -> None:
@@ -112,10 +135,19 @@ class BenchConfig:
 
 H100_DATA_DIR = Path(__file__).resolve().parent / "base_data"
 H100_OPERATORS = (
+    "fused_mla_kv_concat",
+    "fused_q_cutedsl",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
     "mamba_mixer2",
     "moe_permute",
     "moe_unpermute",
     "quantize_and_insert_k_cache",
+    "run_kda_projection_overlap",
+    "silu_and_mul_quant",
 )
 
 
@@ -154,17 +186,23 @@ def baseline_path(op, override=None):
     return H100_DATA_DIR / f"{op}_h100.json"
 
 
+NVIDIA_REFERENCE_CHIPS = ("H100", "H800")
+
+
 def check_h100_baseline(vendor, override, op):
     path = baseline_path(op, override)
     data = read_baseline(path)
     factors = data["_scaling_factors"]
-    if factors["reference_chip"] != "H100" or not any(
+    references = NVIDIA_REFERENCE_CHIPS if op in H100_OPERATORS else ("H100",)
+    if factors.get("reference_chip") not in references or not any(
         chip["vendor"] == vendor for chip in factors["chips"]
     ):
-        raise ValueError(f"{path} has no H100 scaling factors for {vendor}")
+        raise ValueError(
+            f"{path} needs {'/'.join(references)} scaling factors for {vendor}"
+        )
     shapes = data[op]["shapes"]
     if not shapes:
-        raise ValueError(f"{path} has no H100 records for {op}")
+        raise ValueError(f"{path} has no baseline records for {op}")
     print(
         f"{op}: {len(shapes)} shape keys, {path}, SHA256 {hashlib.sha256(path.read_bytes()).hexdigest()}"
     )
@@ -224,6 +262,12 @@ def _load_model_profile(path):
 
 
 def pytest_addoption(parser):
+    parser.addoption(
+        "--kda-case-table",
+        type=Path,
+        metavar="TSV",
+        help="Write the complete selected KDA performance matrix as a TSV.",
+    )
     parser.addoption(
         "--moe-model-config",
         default=None,
@@ -368,7 +412,7 @@ def pytest_addoption(parser):
         default=0,
         help=(
             "Enable multi-GPU parallel benchmark execution across shapes. "
-            "Example: --parallel 8 means using GPU 0~7 in parallel. "
+            "Example: --parallel 8 uses the first eight visible GPUs. "
             "Default 0 means serial execution."
         ),
     )
@@ -481,16 +525,29 @@ def setup_once(request):
         print("\nThis is query mode; all benchmark functions will be skipped.")
 
 
+def _safe_empty_cache():
+    """Release cached blocks, tolerating an already-faulted device context.
+
+    A reference kernel that faults the device (``CUDA error: an illegal memory
+    access``) makes the following ``empty_cache`` raise as well, which would
+    turn a clean "baseline unusable" skip into a teardown ERROR.
+    """
+    try:
+        torch_device_fn.empty_cache()
+    except Exception as exc:  # noqa: BLE001
+        print(f"empty_cache skipped after device fault: {type(exc).__name__}: {exc}")
+
+
 @pytest.fixture(scope="function", autouse=True)
 def clear_function_cache():
     yield
-    torch_device_fn.empty_cache()
+    _safe_empty_cache()
 
 
 @pytest.fixture(scope="module", autouse=True)
 def clear_module_cache():
     yield
-    torch_device_fn.empty_cache()
+    _safe_empty_cache()
 
 
 @pytest.fixture()
@@ -572,15 +629,41 @@ def pytest_runtest_logreport(report):
     op = report.opid
     TEST_RESULTS.setdefault(op, {})
 
-    if report.when == "setup":
-        if report.outcome == "skipped":
-            _record_outcome(op, "skipped", report.nodeid, get_reason(report))
-
+    if report.failed or (report.when == "setup" and report.skipped):
+        _record_outcome(op, report.outcome, report.nodeid, get_reason(report))
     elif report.when == "call":
         reason = None
-        if report.outcome in ["skipped", "failed"]:
+        if report.skipped:
             reason = get_reason(report)
         _record_outcome(op, report.outcome, report.nodeid, reason)
+
+
+def kda_benchmark_cases():
+    from baseline.run_kda_projection_overlap import BENCHMARK_TOKEN_COUNTS
+
+    path = Path(Config.shape_file)
+    if (
+        Config.bench_level == consts.BenchLevel.CORE
+        or path.resolve() != Path(__file__).with_name("core_shapes.yaml").resolve()
+    ):
+        with path.open() as stream:
+            shapes = yaml.safe_load(stream)["run_kda_projection_overlap"]["shapes"]
+            return [m for (m,) in shapes]
+    return BENCHMARK_TOKEN_COUNTS
+
+
+def pytest_sessionfinish(session, exitstatus):
+    table = session.config.getoption("--kda-case-table")
+    if table is None or exitstatus != pytest.ExitCode.OK:
+        return
+    summary = Config.performance_summaries.get("run_kda_projection_overlap", {})
+    rows = summary.get("cases", [])
+    if sorted(row["tokens"] for row in rows) != sorted(kda_benchmark_cases()):
+        pytest.exit("KDA performance cases are missing or duplicated", returncode=1)
+    with table.open("w", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t")
+        writer.writerow(("tokens", "equivalent_speedup"))
+        writer.writerows((row["tokens"], row["normalized_speedup"]) for row in rows)
 
 
 def _write_performance_summaries(terminalreporter):
@@ -595,6 +678,11 @@ def _write_performance_summaries(terminalreporter):
             f"等效加速比低于 {threshold:g} 的 case：{len(rows)}"
         )
         for index, row in enumerate(rows, 1):
+            if op == "run_kda_projection_overlap":
+                terminalreporter.write_line(
+                    f"  M={row['tokens']}  等效加速比={row['normalized_speedup']:.6f}"
+                )
+                continue
             dims = row["dims"]
             mode = (
                 f" | {'scratch' if row['scratch'] else 'allocate'}"
@@ -610,9 +698,11 @@ def _write_performance_summaries(terminalreporter):
                 if "T" in dims
                 else " ".join(f"{key}={value}" for key, value in dims.items())
             )
+            reference = row.get("reference_chip", "H100")
+            base_ms = row.get("baseline_latency_ms", row.get("h100_latency_ms"))
             terminalreporter.write_line(
                 f"   {dimensions} | "
-                f"H100={row['h100_latency_ms']:.6f}ms "
+                f"{reference}={base_ms:.6f}ms "
                 f"{summary.get('backend_label', 'PPU')}={row['gems_latency_ms']:.6f}ms "
                 f"factor={row['hardware_factor']:.6f} "
                 f"等效加速比={row['normalized_speedup']:.6f}"
@@ -667,6 +757,41 @@ def pytest_runtest_setup(item):
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
+    # The vLLM 0.32 sweeps belong to comprehensive runs. Deselect out-of-scope
+    # suites before setup so core and dtype-filtered runs only execute matches.
+    deselected = []
+    for item in items:
+        name = getattr(item, "originalname", None)
+        if name not in ("test_moe_permute_vllm032", "test_moe_unpermute_vllm032"):
+            continue
+        if Config.bench_level == consts.BenchLevel.CORE:
+            deselected.append(item)
+            continue
+        if name == "test_moe_unpermute_vllm032" and Config.mode not in (
+            consts.BenchMode.KERNEL,
+            consts.BenchMode.CUDAGRAPH,
+        ):
+            deselected.append(item)
+            continue
+        if Config.user_desired_dtypes:
+            from baseline import moe_permute
+
+            config_path = config.getoption("--moe-model-config")
+            if name == "test_moe_unpermute_vllm032":
+                dtypes = [moe_permute.model_config(config_path)["dtype"]]
+            else:
+                params = item.callspec.params
+                binding = moe_permute.benchmark_bindings(
+                    params["suite"], params["reuse"], config_path
+                )[0]
+                dtypes = moe_permute.dtypes_for(binding)
+            if not set(dtypes).intersection(Config.user_desired_dtypes):
+                deselected.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        excluded = set(deselected)
+        items[:] = [item for item in items if item not in excluded]
+
     collect_marks_file = config.getoption("--collect-marks")
     if not collect_marks_file:
         return

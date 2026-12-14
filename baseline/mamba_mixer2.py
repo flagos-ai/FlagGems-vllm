@@ -4844,9 +4844,9 @@ def _check_musa_accuracy(data, directory):
 
 def _compare_musa_case(case, mode, directory, worker, candidate):
     if case.unsupported_reason:
-        return "SKIPPED", case.unsupported_reason
+        raise ValueError(case.unsupported_reason)
     if case.parameters.get("cache_mode") == "all":
-        return "SKIPPED", "vLLM 0.32 requires the align checkpoint protocol"
+        raise ValueError("vLLM 0.32 requires the align checkpoint protocol")
 
     data = build(
         case.nd, case.lengths, dtype=case.dtype, device="musa", **case.parameters
@@ -4856,10 +4856,7 @@ def _compare_musa_case(case, mode, directory, worker, candidate):
     )
     label = f"vllm_backend={backend}"
     _save_musa_inputs(directory / "inputs.pt", data)
-    try:
-        native = _musa_request(worker, "mixer")
-    except NotImplementedError as exc:
-        return "SKIPPED", f"{label} | {exc}"
+    native = _musa_request(worker, "mixer")
     if mode == "accuracy":
         candidate(**data)
         torch.musa.synchronize()
@@ -4886,7 +4883,7 @@ def _compare_musa_cases(args, cases):
         from benchmark.utils import TIMING_PROTOCOL
 
         print(f"Timing: {TIMING_PROTOCOL}", flush=True)
-    counts = {"PASSED": 0, "SKIPPED": 0, "FAILED": 0}
+    counts = {"PASSED": 0, "FAILED": 0}
     with musa_reference_session(args.mode, args.native_python) as (worker, directory):
         for case in cases:
             try:

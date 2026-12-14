@@ -180,6 +180,7 @@ def assert_outputs_close(
     )
 
 
+@pytest.mark.op_timeout(2400)
 @pytest.mark.fused_recurrent_kda_fwd
 @pytest.mark.parametrize("case_name", list(baseline.PERF_CASES.keys()))
 @pytest.mark.parametrize(

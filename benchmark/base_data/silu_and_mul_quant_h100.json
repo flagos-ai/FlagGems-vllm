@@ -1,0 +1,606 @@
+{
+ "_environment": {
+  "baseline_notes": {
+   "reason": "vLLM 0.32.0 ships silu_and_mul_quant in its stable-ABI extension (vllm._C_stable_libtorch); the kernel is the CUDA fp8 reference for the fused silu_and_mul + per-tensor fp8 quantize operator",
+   "unsupported_rows": 0
+  },
+  "environment_variables": {
+   "CUDA_DEVICE_ORDER": null,
+   "CUDA_VISIBLE_DEVICES": "0"
+  },
+  "hardware": {
+   "cpu_architecture": "x86_64",
+   "cpu_model": "Intel(R) Xeon(R) Platinum 8468",
+   "cpu_socket_count": 2,
+   "cpu_threads_per_core": 2,
+   "gpu": {
+    "compute_capability": "9.0",
+    "cuda_device_index": 0,
+    "driver_version": "535.161.08",
+    "multiprocessor_count": 132,
+    "name": "NVIDIA H100 80GB HBM3",
+    "total_memory_bytes": 84942979072,
+    "total_memory_gib": 79.11,
+    "uuid": "2cd99251-cc6f-0c3d-f740-be0891037487"
+   },
+   "hypervisor_vendor": null,
+   "logical_cpu_count": 192,
+   "numa_node_count": 2,
+   "physical_cpu_core_count": 96,
+   "process_cpu_affinity_count": 192
+  },
+  "run": {
+   "device": "0",
+   "latency_rep_ms": 100,
+   "latency_warmup_ms": 25,
+   "ncu_warmup_calls": 3,
+   "only": [
+    "silu_and_mul_quant"
+   ],
+   "op_timeout_seconds": 1800,
+   "reference_chip": "H800",
+   "native_api": "torch.ops._C.silu_and_mul_quant"
+  },
+  "software": {
+   "machine": "x86_64",
+   "ncu_version": "NVIDIA (R) Nsight Compute Command Line Profiler\nCopyright (c) 2018-2026 NVIDIA Corporation\nVersion 2026.2.1.0 (build 38283040) (public-release)",
+   "nvcc_version": null,
+   "os": "Linux",
+   "os_release": "5.15.0-105-generic",
+   "packages": {
+    "sglang": null,
+    "torch": "2.11.0+cu130",
+    "triton": "3.6.0",
+    "vllm": "0.24.0"
+   },
+   "python": "3.12.13",
+   "torch_cuda_version": "13.0"
+  },
+  "collected_at": "2026-11-24",
+  "vllm_version": "0.32.0 (op1-op3), 0.24.0 (op4 records reused)"
+ },
+ "_scaling_factors": {
+  "reference_chip": "H100",
+  "source_specs": "hardware_specs.json",
+  "chips": [
+   {
+    "vendor": "nvidia",
+    "chip": "H800",
+    "measured": {
+     "bandwidth_gbps": 1.0,
+     "tensor": {
+      "bf16": 1.0,
+      "fp16": 0.95861,
+      "fp32": 1.0,
+      "tf32": 1.037078,
+      "int8": 1.012001,
+      "fp64": 0.016979,
+      "fp8": 0.953978
+     },
+     "vector": {
+      "bf16": 1.00015,
+      "fp16": 1.00015,
+      "fp32": 1.007437,
+      "int8": 0.9997,
+      "fp64": 0.034124,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "nvidia",
+    "chip": "H100",
+    "measured": {
+     "bandwidth_gbps": 1.0,
+     "tensor": {
+      "bf16": 1.0,
+      "fp16": 1.0,
+      "fp32": 1.0,
+      "tf32": 1.0,
+      "int8": 1.0,
+      "fp64": 1.0,
+      "fp8": 1.0
+     },
+     "vector": {
+      "bf16": 1.0,
+      "fp16": 1.0,
+      "fp32": 1.0,
+      "int8": 1.0,
+      "fp64": 1.0,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "thead",
+    "chip": "PPU-ZW810E",
+    "measured": {
+     "bandwidth_gbps": 0.66226,
+     "tensor": {
+      "bf16": 0.133197,
+      "fp16": 0.136763,
+      "fp32": 0.561111,
+      "tf32": 0.124446,
+      "int8": 0.114325,
+      "fp64": 0.112063,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.818645,
+      "fp16": 0.829287,
+      "fp32": 0.420094,
+      "int8": 0.198592,
+      "fp64": 0.208645,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "enflame",
+    "chip": "S60",
+    "measured": {
+     "bandwidth_gbps": 0.150341,
+     "tensor": {
+      "bf16": 0.135387,
+      "fp16": 0.138772,
+      "fp32": 0.672634,
+      "tf32": null,
+      "int8": 0.136002,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.026229,
+      "fp16": 0.026229,
+      "fp32": 0.029747,
+      "int8": 0.013334,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "ascend",
+    "chip": "Ascend910B4",
+    "measured": {
+     "bandwidth_gbps": 0.389412,
+     "tensor": {
+      "bf16": 0.035172,
+      "fp16": 0.035917,
+      "fp32": 0.416872,
+      "tf32": null,
+      "int8": 0.035266,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.02488,
+      "fp16": 0.031175,
+      "fp32": 0.025194,
+      "int8": 0.004719,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "metax",
+    "chip": "C550",
+    "measured": {
+     "bandwidth_gbps": 0.472539,
+     "tensor": {
+      "bf16": 0.285784,
+      "fp16": 0.285786,
+      "fp32": 0.816461,
+      "tf32": 0.275671,
+      "int8": 0.294509,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.041667,
+      "fp16": 0.136091,
+      "fp32": 0.546062,
+      "int8": 0.06802,
+      "fp64": 0.073448,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "kunlunxin",
+    "chip": "P800",
+    "measured": {
+     "bandwidth_gbps": 0.206687,
+     "tensor": {
+      "bf16": 0.032282,
+      "fp16": 0.033095,
+      "fp32": null,
+      "tf32": 0.064397,
+      "int8": null,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.017536,
+      "fp16": 0.036571,
+      "fp32": 0.038549,
+      "int8": 0.000899,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "mthreads",
+    "chip": "MTT-S5000",
+    "measured": {
+     "bandwidth_gbps": 0.42387,
+     "tensor": {
+      "bf16": 0.46863,
+      "fp16": 0.479161,
+      "fp32": 0.585391,
+      "tf32": 0.46622,
+      "int8": 0.469014,
+      "fp64": 0.229787,
+      "fp8": 0.481298
+     },
+     "vector": {
+      "bf16": 0.285072,
+      "fp16": 0.284922,
+      "fp32": 0.257247,
+      "int8": 0.094988,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "hygon",
+    "chip": "BW1000",
+    "measured": {
+     "bandwidth_gbps": 0.473529,
+     "tensor": {
+      "bf16": 0.494279,
+      "fp16": 0.504655,
+      "fp32": 1.253704,
+      "tf32": 0.492998,
+      "int8": 0.496474,
+      "fp64": 0.492561,
+      "fp8": 0.256008
+     },
+     "vector": {
+      "bf16": 0.110012,
+      "fp16": 0.454736,
+      "fp32": 0.230536,
+      "int8": 0.114091,
+      "fp64": 0.492038,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "iluvatar",
+    "chip": "BI-V150",
+    "measured": {
+     "bandwidth_gbps": 0.356378,
+     "tensor": {
+      "bf16": 0.220302,
+      "fp16": 0.224962,
+      "fp32": 0.940123,
+      "tf32": null,
+      "int8": 0.395769,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.461331,
+      "fp16": 0.469424,
+      "fp32": 0.232509,
+      "int8": 0.119859,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   }
+  ]
+ },
+ "silu_and_mul_quant": {
+  "native_api": "torch.ops._C.silu_and_mul_quant",
+  "shapes": {
+   "[4096, 4096]": {
+    "torch.float16": {
+     "latency_ms": 0.030109,
+     "T_us": 30.109,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.194282,
+     "achieved_gbs": 1393.0,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.037034,
+     "T_us": 37.034,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.194681,
+     "achieved_gbs": 1132.6,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[32768, 512]": {
+    "torch.float16": {
+     "latency_ms": 0.047712,
+     "T_us": 47.711999999999996,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.193989,
+     "achieved_gbs": 879.1,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.053585,
+     "T_us": 53.585,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.195288,
+     "achieved_gbs": 782.7,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[1024, 16384]": {
+    "torch.float16": {
+     "latency_ms": 0.025919,
+     "T_us": 25.919,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.194502,
+     "achieved_gbs": 1618.3,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.033508,
+     "T_us": 33.508,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.194296,
+     "achieved_gbs": 1251.7,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[2048, 16384]": {
+    "torch.float16": {
+     "latency_ms": 0.049901,
+     "T_us": 49.901,
+     "B_mem": 83886080,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.377418,
+     "achieved_gbs": 1681.1,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.064151,
+     "T_us": 64.151,
+     "B_mem": 83886080,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.378713,
+     "achieved_gbs": 1307.6,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[4096, 16384]": {
+    "torch.float16": {
+     "latency_ms": 0.094685,
+     "T_us": 94.685,
+     "B_mem": 167772160,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.728509,
+     "achieved_gbs": 1771.9,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.118076,
+     "T_us": 118.076,
+     "B_mem": 167772160,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.730729,
+     "achieved_gbs": 1420.9,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[4096, 28672]": {
+    "torch.float16": {
+     "latency_ms": 0.15974,
+     "T_us": 159.73999999999998,
+     "B_mem": 293601280,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 1.251747,
+     "achieved_gbs": 1838.0,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.199091,
+     "T_us": 199.09099999999998,
+     "B_mem": 293601280,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 1.254628,
+     "achieved_gbs": 1474.7,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   }
+  }
+ },
+ "silu_and_mul_quant_out": {
+  "native_api": "torch.ops._C.silu_and_mul_quant",
+  "shapes": {
+   "[4096, 4096]": {
+    "torch.float16": {
+     "latency_ms": 0.030109,
+     "T_us": 30.109,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.194282,
+     "achieved_gbs": 1393.0,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.037034,
+     "T_us": 37.034,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.194681,
+     "achieved_gbs": 1132.6,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[32768, 512]": {
+    "torch.float16": {
+     "latency_ms": 0.047712,
+     "T_us": 47.711999999999996,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.193989,
+     "achieved_gbs": 879.1,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.053585,
+     "T_us": 53.585,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.195288,
+     "achieved_gbs": 782.7,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[1024, 16384]": {
+    "torch.float16": {
+     "latency_ms": 0.025919,
+     "T_us": 25.919,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.194502,
+     "achieved_gbs": 1618.3,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.033508,
+     "T_us": 33.508,
+     "B_mem": 41943040,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.194296,
+     "achieved_gbs": 1251.7,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[2048, 16384]": {
+    "torch.float16": {
+     "latency_ms": 0.049901,
+     "T_us": 49.901,
+     "B_mem": 83886080,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.377418,
+     "achieved_gbs": 1681.1,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.064151,
+     "T_us": 64.151,
+     "B_mem": 83886080,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.378713,
+     "achieved_gbs": 1307.6,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[4096, 16384]": {
+    "torch.float16": {
+     "latency_ms": 0.094685,
+     "T_us": 94.685,
+     "B_mem": 167772160,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.728509,
+     "achieved_gbs": 1771.9,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.118076,
+     "T_us": 118.076,
+     "B_mem": 167772160,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 0.730729,
+     "achieved_gbs": 1420.9,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   },
+   "[4096, 28672]": {
+    "torch.float16": {
+     "latency_ms": 0.15974,
+     "T_us": 159.73999999999998,
+     "B_mem": 293601280,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 1.251747,
+     "achieved_gbs": 1838.0,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    },
+    "torch.bfloat16": {
+     "latency_ms": 0.199091,
+     "T_us": 199.09099999999998,
+     "B_mem": 293601280,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "native_api": "torch.ops._C.silu_and_mul_quant",
+     "dense_torch_ms": 1.254628,
+     "achieved_gbs": 1474.7,
+     "timing_protocol": "cuda-event-10warmup-50iter-5round-min"
+    }
+   }
+  }
+ }
+}
