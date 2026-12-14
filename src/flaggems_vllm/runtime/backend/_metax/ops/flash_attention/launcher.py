@@ -43,6 +43,7 @@ from flaggems_vllm.runtime.backend._metax.ops.flash_attention.scheduling import 
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.splitkv import (
     launch_d256_tn_splitkv,
     launch_page16_decode,
+    launch_page32_gqa8_decode,
     launch_splitkv,
 )
 from flaggems_vllm.runtime.backend._metax.ops.flash_attention.tn_direct import (
@@ -72,6 +73,7 @@ def launch_metax_attention(
     head_size,
     is_paged,
     _skip_selection_desc=None,
+    packed_short_decode=False,
 ):
     """Validate a plan and dispatch through the selected family adapter."""
     validate_metax_attention_plan(plan)
@@ -99,7 +101,7 @@ def launch_metax_attention(
         )
         use_d256_tn_splitkv = (
             is_paged
-            and params.q_ptr.dtype == torch.bfloat16
+            and params.q_ptr.dtype in (torch.bfloat16, torch.float16)
             and (head_size == 256)
             and (
                 params.block_size == 32
@@ -169,6 +171,7 @@ def launch_metax_attention(
             block_m=plan.split_kv_block_m,
             block_n=plan.split_kv_block_n,
             q_tiles=plan.split_kv_q_tiles,
+            packed_short_decode=packed_short_decode,
         )
     if plan.family is MetaXKernelFamily.LEGACY:
         return launch_direct(
@@ -273,8 +276,33 @@ def launch_attention(
         return launch_tp2_single_prefill(
             params, num_splits=num_splits, fallback=launch_attention
         )
+    packed_short_decode = (
+        num_splits == 0
+        and params.is_paged
+        and params.seqlenq_ngroups_swapped
+        and params.is_seqused_k
+        and params.d == 256
+        and params.block_size == 32
+        and params.h == params.hk == 2
+        and not params.is_cu_seqlens_q
+        and params.seqlen_q == 8
+        and params.total_q == params.b * 8
+        and params.b >= 48
+        and params.q_ptr.dtype == torch.bfloat16
+        and not (
+            params.is_causal
+            or params.is_local
+            or params.is_dropout
+            or params.is_alibi
+            or params.is_softcap
+        )
+        and params.k_ptr.stride(0) == params.v_ptr.stride(0)
+        and params.k_ptr.stride(1) == params.v_ptr.stride(1)
+        and params.k_ptr.stride(2) == params.v_ptr.stride(2)
+    )
     plan = MetaXAttentionScheduler.build(
         is_bfloat16=params.q_ptr.dtype is torch.bfloat16,
+        is_float16=params.q_ptr.dtype is torch.float16,
         is_paged=params.is_paged,
         block_size=params.block_size,
         is_cu_seqlens_q=params.is_cu_seqlens_q,
@@ -294,6 +322,8 @@ def launch_attention(
         seqlenq_ngroups_swapped=params.seqlenq_ngroups_swapped,
         num_splits=num_splits,
     )
+    if packed_short_decode and plan.family is not MetaXKernelFamily.SPLIT_KV:
+        return launch_page32_gqa8_decode(params)
     return launch_metax_attention(
         plan,
         params,
@@ -306,6 +336,7 @@ def launch_attention(
         head_size=params.d,
         is_paged=params.is_paged,
         _skip_selection_desc=_skip_selection_desc,
+        packed_short_decode=packed_short_decode,
     )
 
 

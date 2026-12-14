@@ -14,6 +14,7 @@ import torch
 import triton.testing
 
 import flaggems_vllm
+from baseline import chunk_kda_with_fused_gate as workload
 from benchmark.base import Benchmark
 from benchmark.conftest import Config, update_result
 from benchmark.consts import BenchMode
@@ -79,21 +80,9 @@ def _latency(fn, args, kwargs, original):
 
 
 def _resolve_native():
-    if flaggems_vllm.vendor_name == "metax":
-        # vLLM moved its fused-gate entry into third_party in newer releases.
-        from baseline import native_api
-
-        native, _ = native_api.chunk_kda()
-        if native is None:
-            raise ImportError("No installed vLLM FLA chunk_kda_with_fused_gate entry")
-        return native
-
-    from vllm.model_executor.layers.fla.ops.kda import (
-        chunk_kda_with_fused_gate as native,
-    )
-
-    if not callable(native):
-        raise AttributeError("installed vLLM export is not callable")
+    native = workload.native()
+    if native is None:
+        raise ImportError(workload.NATIVE_UNAVAILABLE_REASON)
     return native
 
 
@@ -214,8 +203,13 @@ def _measure(shape, dtype, gems, args, kwargs, measure_native):
             with _native_tuning_scope(native, shape, dtype):
                 args[2].copy_(saved)
                 native_result = native(*args, **kwargs)
-                check(native_result[0], expected[0], dtype)
-                check(native_result[1], expected[1], dtype)
+                out, final_state = native_result
+                if out.data_ptr() != args[2].data_ptr() or out.dtype != dtype:
+                    raise ValueError("native output must overwrite the value input")
+                if final_state.dtype != torch.float32:
+                    raise ValueError("native final state must be float32")
+                check(out, expected[0], dtype)
+                check(final_state, expected[1], dtype)
                 for actual, candidate in zip(native_result, gems_expected, strict=True):
                     check(actual, candidate, dtype)
                 native_samples = _latency(native, args, kwargs, saved)
@@ -300,7 +294,13 @@ class ChunkKDAFusedGateBenchmark(Benchmark):
             )
 
     def record_shapes(self, *args, **kwargs):
-        return dict(case=self.case, inputs=super().record_shapes(*args, **kwargs))
+        # Packed inputs with the same token and sequence counts can have
+        # different boundaries. Match the collector's complete case key.
+        return dict(
+            case=self.case,
+            baseline_key=str(self.case),
+            inputs=super().record_shapes(*args, **kwargs),
+        )
 
     def get_latency(self, op, *args, **kwargs):
         # Use one oracle and snapshot for both providers and keep the aliased
