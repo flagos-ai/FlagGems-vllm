@@ -114,6 +114,14 @@ def _prune_quant_configs(configs, named_args, **kwargs):
         # Short rows fit within a warp and do not benefit from CTA-wide reduction.
         if block_n <= 128 and config.num_warps > block_m:
             continue
+        # Hygon's HIP reduction stalls when a half-K row is spread across a
+        # full CTA; one or two warps already saturate BLOCK_N <= 512.
+        if (
+            runtime.device.vendor_name == "hygon"
+            and block_n <= 512
+            and config.num_warps > 2
+        ):
+            continue
         tile_size = block_m * block_n
         if config.num_warps * warp_size > max(tile_size, warp_size):
             continue
