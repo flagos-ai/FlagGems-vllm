@@ -20,7 +20,7 @@ _EXPERTS = 384
 _LOCAL_EXPERTS = _EXPERTS // _WORLD
 _TOP_K = 6
 _MAX_TOKENS = 1024
-_MAX_SPINS = 2_000_000
+_MAX_SPINS = 64_000_000
 _HIP_DEVICE_MALLOC_FINEGRAINED = 1
 _HIP_IPC_LAZY_ENABLE_PEER_ACCESS = 1
 
@@ -2067,7 +2067,7 @@ def _p1020_fp8_megamoe(
     else:
         decision = tl.full((), 0, tl.int32)
         spins = 0
-        while (tl.abs(decision) < epoch) & (spins < LIMIT):
+        while (tl.abs(decision) < epoch) & (spins < 4 * LIMIT):
             decision = _cta_atomic_load_sys(rank_released)
             spins += 1
         if tl.abs(decision) < epoch:
