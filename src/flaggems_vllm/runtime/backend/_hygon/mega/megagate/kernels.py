@@ -3,31 +3,9 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple
-
-import torch
 import triton
 import triton.language as tl
 from triton.language.standard import bitonic_merge
-
-
-class _Profile(NamedTuple):
-    hidden: int
-    experts: int
-    topk: int
-    scale: float
-    route: int
-
-
-_SQRT_SOFTPLUS = 0
-_GROUPED_SIGMOID = 1
-_SOFTMAX = 2
-_PROFILES = {
-    "dsv4_flash": _Profile(4096, 256, 6, 1.5, _SQRT_SOFTPLUS),
-    "dsv32": _Profile(7168, 256, 8, 2.5, _GROUPED_SIGMOID),
-    "qwen_h2048_e256_k8": _Profile(2048, 256, 8, 1.0, _SOFTMAX),
-    "qwen_h4096_e512_k10": _Profile(4096, 512, 10, 1.0, _SOFTMAX),
-}
 
 
 @triton.jit
@@ -216,6 +194,23 @@ def _publish_partial(counter, WORKGROUPS: tl.constexpr, WARPS: tl.constexpr):
 
 
 @triton.jit
+def _tile_coords(T, BM: tl.constexpr, BLOCKS: tl.constexpr, GROUP_M: tl.constexpr):
+    pid = tl.program_id(0)
+    if GROUP_M:
+        first = pid // (GROUP_M * BLOCKS) * GROUP_M
+        span = tl.minimum(tl.cdiv(T, BM) - first, GROUP_M)
+        inner = pid % (GROUP_M * BLOCKS)
+        return first + inner % span, inner // span
+    return pid // BLOCKS, pid % BLOCKS
+
+
+@triton.jit
+def _finish_tile(counter):
+    tl.debug_barrier()
+    tl.atomic_xchg(counter, 0, sem="release", scope="gpu")
+
+
+@triton.jit
 def _tiled_megagate(
     X,
     W,
@@ -242,8 +237,7 @@ def _tiled_megagate(
     WARPS: tl.constexpr,
 ):
     n_blocks: tl.constexpr = E // BN
-    pid = tl.program_id(0)
-    tile, expert_tile = pid // n_blocks, pid % n_blocks
+    tile, expert_tile = _tile_coords(T, ACTIVE_ROWS, n_blocks, 0)
     split = tl.program_id(1)
     local_rows = tl.arange(0, BM)
     rows = tile * ACTIVE_ROWS + tl.minimum(local_rows, ACTIVE_ROWS - 1)
@@ -288,8 +282,7 @@ def _tiled_megagate(
             _route_epilogue(
                 logits, Bias, Weights, Indices, t, T, E, TOPK, SCALE, KIND, ROWS
             )
-        tl.debug_barrier()
-        tl.atomic_xchg(Arrivals + tile, 0, sem="release", scope="gpu")
+        _finish_tile(Arrivals + tile)
 
 
 @triton.jit
@@ -334,6 +327,33 @@ def _project_grouped(
 
 
 @triton.jit
+def _project_experts(
+    X,
+    W,
+    rows,
+    experts,
+    T,
+    H: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    TRANSPOSE: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    UNROLL: tl.constexpr = None,
+    ACTIVATION_ORDER: tl.constexpr = None,
+):
+    if GROUP_M:
+        # The Qwen 64x64 tile uses unmasked loads even for the last rows.
+        clamp: tl.constexpr = BM == 64 and BN == 64 and GROUP_M == 2
+        return _project_grouped(
+            X, W, rows, experts, T, 0, H, BM, BN, BK, 1, True, clamp
+        )
+    return _project_tile(
+        X, W, rows, experts, T, 0, H, 1, BM, BN, BK, TRANSPOSE, UNROLL, ACTIVATION_ORDER
+    )
+
+
+@triton.jit
 def _store_qwen_local_topk(
     Partial,
     accum,
@@ -357,6 +377,14 @@ def _split_qwen_rows(accum, M: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
+def _row_quarters(accum, M: tl.constexpr, N: tl.constexpr):
+    first, second = _split_qwen_rows(accum, M, N)
+    a, b = _split_qwen_rows(first, M // 2, N)
+    c, d = _split_qwen_rows(second, M // 2, N)
+    return a, b, c, d
+
+
+@triton.jit
 def _store_qwen_topk_quarters(
     Partial,
     accum,
@@ -369,22 +397,25 @@ def _store_qwen_topk_quarters(
     PAD: tl.constexpr,
     WIDTH: tl.constexpr,
 ):
-    first, second = _split_qwen_rows(accum, BM, BN)
-    a0, a1 = _split_qwen_rows(first, BM // 2, BN)
-    a2, a3 = _split_qwen_rows(second, BM // 2, BN)
+    parts = _row_quarters(accum, BM, BN)
     chunk: tl.constexpr = BM // 4
-    _store_qwen_local_topk(
-        Partial, a0, experts, base, T, expert_tile, PAD, WIDTH, chunk
-    )
-    _store_qwen_local_topk(
-        Partial, a1, experts, base + chunk, T, expert_tile, PAD, WIDTH, chunk
-    )
-    _store_qwen_local_topk(
-        Partial, a2, experts, base + 2 * chunk, T, expert_tile, PAD, WIDTH, chunk
-    )
-    _store_qwen_local_topk(
-        Partial, a3, experts, base + 3 * chunk, T, expert_tile, PAD, WIDTH, chunk
-    )
+    for i in tl.static_range(4):
+        _store_qwen_local_topk(
+            Partial,
+            parts[i],
+            experts,
+            base + i * chunk,
+            T,
+            expert_tile,
+            PAD,
+            WIDTH,
+            chunk,
+        )
+
+
+@triton.jit
+def _merge_qwen_sorted(first, second):
+    return bitonic_merge(tl.maximum(first, tl.flip(second, -1)), descending=True)
 
 
 @triton.jit
@@ -395,7 +426,7 @@ def _merge_qwen_topk_pairs(
     # pairs each low-ranked key with a high-ranked key from the other tile.
     lists = tl.reshape(staged, (ROWS, PAIRS, 2, PAD))
     first, second = tl.split(tl.permute(lists, (0, 1, 3, 2)))
-    return bitonic_merge(tl.maximum(first, tl.flip(second, -1)), descending=True)
+    return _merge_qwen_sorted(first, second)
 
 
 @triton.jit
@@ -445,11 +476,6 @@ def _project_qwen_expert_pair(
 
 
 @triton.jit
-def _merge_qwen_sorted(first, second):
-    return bitonic_merge(tl.maximum(first, tl.flip(second, -1)), descending=True)
-
-
-@triton.jit
 def _store_qwen_expert_pair(
     Partial,
     left,
@@ -482,93 +508,6 @@ def _store_qwen_expert_pair(
 
 
 @triton.jit
-def _store_qwen_expert_pair_quarters(
-    Partial,
-    left,
-    right,
-    experts,
-    extra,
-    base,
-    T,
-    expert_tile,
-    has_extra,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    EXTRA_N: tl.constexpr,
-    GROUPS: tl.constexpr,
-    WIDTH: tl.constexpr,
-    PAD: tl.constexpr,
-):
-    l0, l1 = _split_qwen_rows(left, BM, BN)
-    r0, r1 = _split_qwen_rows(right, BM, EXTRA_N)
-    l00, l01 = _split_qwen_rows(l0, BM // 2, BN)
-    l10, l11 = _split_qwen_rows(l1, BM // 2, BN)
-    r00, r01 = _split_qwen_rows(r0, BM // 2, EXTRA_N)
-    r10, r11 = _split_qwen_rows(r1, BM // 2, EXTRA_N)
-    chunk: tl.constexpr = BM // 4
-    _store_qwen_expert_pair(
-        Partial,
-        l00,
-        r00,
-        experts,
-        extra,
-        base,
-        T,
-        expert_tile,
-        has_extra,
-        GROUPS,
-        WIDTH,
-        PAD,
-        chunk,
-    )
-    _store_qwen_expert_pair(
-        Partial,
-        l01,
-        r01,
-        experts,
-        extra,
-        base + chunk,
-        T,
-        expert_tile,
-        has_extra,
-        GROUPS,
-        WIDTH,
-        PAD,
-        chunk,
-    )
-    _store_qwen_expert_pair(
-        Partial,
-        l10,
-        r10,
-        experts,
-        extra,
-        base + 2 * chunk,
-        T,
-        expert_tile,
-        has_extra,
-        GROUPS,
-        WIDTH,
-        PAD,
-        chunk,
-    )
-    _store_qwen_expert_pair(
-        Partial,
-        l11,
-        r11,
-        experts,
-        extra,
-        base + 3 * chunk,
-        T,
-        expert_tile,
-        has_extra,
-        GROUPS,
-        WIDTH,
-        PAD,
-        chunk,
-    )
-
-
-@triton.jit
 def _qwen_pruned_megagate(
     X,
     W,
@@ -598,14 +537,7 @@ def _qwen_pruned_megagate(
     pad: tl.constexpr = triton.next_power_of_2(TOPK)
     width: tl.constexpr = n_blocks * pad
     workgroups: tl.constexpr = EXPERT_GROUPS or n_blocks
-    pid = tl.program_id(0)
-    if GROUP_M:
-        first = pid // (GROUP_M * n_blocks) * GROUP_M
-        span = tl.minimum(tl.cdiv(T, BM) - first, GROUP_M)
-        inner = pid % (GROUP_M * n_blocks)
-        tile, expert_tile = first + inner % span, inner // span
-    else:
-        tile, expert_tile = pid // workgroups, pid % workgroups
+    tile, expert_tile = _tile_coords(T, BM, workgroups, GROUP_M)
     rows = tile * BM + tl.arange(0, BM)
     if EXPERT_GROUPS:
         # Two workgroups each cover 256 experts. Three cover 192, 192, and 128.
@@ -617,78 +549,59 @@ def _qwen_pruned_megagate(
         left, right = _project_qwen_expert_pair(
             X, W, rows, experts, extra, T, has_extra, H, BM, BN, extra_n, BK, UNROLL
         )
-        _store_qwen_expert_pair_quarters(
-            Partial,
-            left,
-            right,
-            experts,
-            extra,
-            tile * BM,
-            T,
-            expert_tile,
-            has_extra,
-            BM,
-            BN,
-            extra_n,
-            EXPERT_GROUPS,
-            width,
-            pad,
-        )
+        left_parts = _row_quarters(left, BM, BN)
+        right_parts = _row_quarters(right, BM, extra_n)
+        chunk: tl.constexpr = BM // 4
+        for i in tl.static_range(4):
+            _store_qwen_expert_pair(
+                Partial,
+                left_parts[i],
+                right_parts[i],
+                experts,
+                extra,
+                tile * BM + i * chunk,
+                T,
+                expert_tile,
+                has_extra,
+                EXPERT_GROUPS,
+                width,
+                pad,
+                chunk,
+            )
     else:
         experts = expert_tile * BN + tl.arange(0, BN)
-        if GROUP_M:
-            clamp_tail_rows: tl.constexpr = (
-                E == 512 and BM == 64 and BN == 64 and GROUP_M == 2
-            )
-            accum = _project_grouped(
-                X, W, rows, experts, T, 0, H, BM, BN, BK, 1, True, clamp_tail_rows
-            )
-        else:
-            accum = _project_tile(
-                X,
-                W,
-                rows,
-                experts,
-                T,
-                0,
-                H,
-                1,
-                BM,
-                BN,
-                BK,
-                TRANSPOSE,
-                UNROLL,
-                ACTIVATION_ORDER,
-            )
-
+        accum = _project_experts(
+            X,
+            W,
+            rows,
+            experts,
+            T,
+            H,
+            BM,
+            BN,
+            BK,
+            TRANSPOSE,
+            GROUP_M,
+            UNROLL,
+            ACTIVATION_ORDER,
+        )
         # An expert below its tile's top-k cannot enter the global top-k.
         if SPLIT_PRUNE_ROWS:
             if BM == 256:
-                first, second = _split_qwen_rows(accum, BM, BN)
-                _store_qwen_topk_quarters(
-                    Partial,
-                    first,
-                    experts,
-                    tile * BM,
-                    T,
-                    expert_tile,
-                    BM // 2,
-                    BN,
-                    pad,
-                    width,
-                )
-                _store_qwen_topk_quarters(
-                    Partial,
-                    second,
-                    experts,
-                    tile * BM + BM // 2,
-                    T,
-                    expert_tile,
-                    BM // 2,
-                    BN,
-                    pad,
-                    width,
-                )
+                halves = _split_qwen_rows(accum, BM, BN)
+                for i in tl.static_range(2):
+                    _store_qwen_topk_quarters(
+                        Partial,
+                        halves[i],
+                        experts,
+                        tile * BM + i * (BM // 2),
+                        T,
+                        expert_tile,
+                        BM // 2,
+                        BN,
+                        pad,
+                        width,
+                    )
             else:
                 _store_qwen_topk_quarters(
                     Partial,
@@ -703,14 +616,8 @@ def _qwen_pruned_megagate(
                     width,
                 )
         else:
-            local_keys = tl.topk(_softmax_keys(accum, experts), pad)
-            offset = (
-                rows[:, None] * width + expert_tile * pad + tl.arange(0, pad)[None, :]
-            )
-            tl.store(
-                Partial + offset,
-                local_keys.to(tl.int32, bitcast=True),
-                rows[:, None] < T,
+            _store_qwen_local_topk(
+                Partial, accum, experts, tile * BM, T, expert_tile, pad, width, BM
             )
     if _publish_partial(Arrivals + tile, workgroups, WARPS):
         valid_rows = tl.minimum(T - tile * BM, BM)
@@ -743,8 +650,7 @@ def _qwen_pruned_megagate(
             _store_routes(
                 _softmax_logits(keys), keys, Weights, Indices, t, T, TOPK, SCALE, True
             )
-        tl.debug_barrier()
-        tl.atomic_xchg(Arrivals + tile, 0, sem="release", scope="gpu")
+        _finish_tile(Arrivals + tile)
 
 
 @triton.jit
@@ -778,21 +684,10 @@ def _biased_pruned_megagate(
     groups_per_tile: tl.constexpr = BN // group_width
     width: tl.constexpr = (E // group_width) * pad
     tl.static_assert(pad <= 16)
-
-    pid = tl.program_id(0)
-    if GROUP_M:
-        first = pid // (GROUP_M * n_blocks) * GROUP_M
-        span = tl.minimum(tl.cdiv(T, BM) - first, GROUP_M)
-        inner = pid % (GROUP_M * n_blocks)
-        tile, expert_tile = first + inner % span, inner // span
-    else:
-        tile, expert_tile = pid // n_blocks, pid % n_blocks
+    tile, expert_tile = _tile_coords(T, BM, n_blocks, GROUP_M)
     rows = tile * BM + tl.arange(0, BM)
     experts = expert_tile * BN + tl.arange(0, BN)
-    if GROUP_M:
-        logits = _project_grouped(X, W, rows, experts, T, 0, H, BM, BN, BK, 1, True)
-    else:
-        logits = _project_tile(X, W, rows, experts, T, 0, H, 1, BM, BN, BK, TRANSPOSE)
+    logits = _project_experts(X, W, rows, experts, T, H, BM, BN, BK, TRANSPOSE, GROUP_M)
     bias = tl.load(Bias + experts)[None, :]
     if GROUPED:
         tl.static_assert(E == 256)
@@ -890,445 +785,4 @@ def _biased_pruned_megagate(
             _store_routes(
                 weights, expert_keys, Weights, Indices, t, T, TOPK, SCALE, False
             )
-        tl.debug_barrier()
-        tl.atomic_xchg(Arrivals + tile, 0, sem="release", scope="gpu")
-
-
-@triton.jit
-def _init_arrivals(Arrivals, Count, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    tl.store(Arrivals + i, 0, i < Count)
-
-
-class _Tile(NamedTuple):
-    m: int
-    n: int
-    splits: int
-    warps: int
-    transpose: bool = False
-    route_rows: int = 4
-    prune: bool = False
-    reduce_splits: bool = False
-    active_rows: int | None = None
-    block_k: int = 128
-    stages: int = 1
-    group_m: int = 0
-    split_prune_rows: bool = False
-    merge_sorted: bool = False
-    projection_unroll: int | None = None
-    expert_groups: int = 0
-    activation_order: str | None = None
-
-    @property
-    def rows_per_tile(self) -> int:
-        return self.active_rows or self.m
-
-
-def _grouped_tile(m, n, route_rows=16, *, block_k=64):
-    return _Tile(
-        m,
-        n,
-        1,
-        4,
-        route_rows=route_rows,
-        prune=True,
-        block_k=block_k,
-        stages=2,
-        group_m=8,
-    )
-
-
-def _qwen_split_tile(n, splits, rows):
-    return _Tile(
-        16,
-        n,
-        splits,
-        4,
-        route_rows=rows,
-        reduce_splits=True,
-        active_rows=rows,
-        block_k=64,
-        stages=2,
-        group_m=1,
-    )
-
-
-def _select_short_qwen_tile(tokens, experts):
-    if experts == 512:
-        if tokens <= 24:
-            return _qwen_split_tile(128, 8, 2 if tokens <= 8 else 4)
-        if tokens <= 48:
-            return _qwen_split_tile(128, 4, 4)
-        if tokens < 88:
-            return _qwen_split_tile(128, 4, 8)
-        block_m = 16 if tokens < 144 else 32
-        return _grouped_tile(block_m, 64, block_m, block_k=128)
-
-    if tokens <= 24:
-        return _qwen_split_tile(64, 8, 4)
-    if tokens <= 64:
-        return _qwen_split_tile(64, 8 if tokens <= 32 else 4, 8)
-    if tokens <= 128:
-        return _qwen_split_tile(128, 8 if tokens <= 112 else 4, 8)
-    block_m = 16 if tokens < 320 else 32
-    return _grouped_tile(block_m, 64, block_m, block_k=128)
-
-
-def _select_long_qwen_tile(tokens):
-    if tokens <= 1280:
-        # Four expert blocks per token tile fit in one wave of workgroups here.
-        return _Tile(
-            64,
-            128,
-            1,
-            4,
-            True,
-            16,
-            prune=True,
-            block_k=64,
-            stages=2,
-            split_prune_rows=True,
-            merge_sorted=True,
-            projection_unroll=2,
-            activation_order="activation_first",
-        )
-    if tokens < 1536:
-        return _grouped_tile(32, 128, 32)._replace(group_m=16, merge_sorted=True)
-    if 3072 <= tokens < 4096:
-        return _grouped_tile(64, 64, 32)._replace(group_m=2)
-    if tokens <= 16384:
-        block_m, warps = (64, 4) if tokens < 3072 else (128, 8)
-        # Fewer expert workgroups avoid the measured occupancy cliffs.
-        expert_groups = 0
-        if 5120 < tokens <= 6784:
-            expert_groups = 3
-        elif 7680 < tokens <= 10240 or 15360 < tokens <= 16384:
-            expert_groups = 2
-        elif 12800 < tokens <= 15360:
-            block_m = 256
-        activation_order = None
-        if 1920 <= tokens <= 2496:
-            activation_order = "activation_first"
-        elif 4096 <= tokens <= 5120 or block_m == 256:
-            activation_order = "weight_first"
-        return _Tile(
-            block_m,
-            128,
-            1,
-            warps,
-            True,
-            min(block_m // 4, 32),
-            prune=True,
-            block_k=32,
-            stages=2,
-            split_prune_rows=True,
-            projection_unroll=(
-                2
-                if expert_groups != 2 and (block_m == 128 or 1920 <= tokens <= 2496)
-                else None
-            ),
-            expert_groups=expert_groups,
-            activation_order=activation_order,
-        )
-    return _grouped_tile(64, 128, 32)
-
-
-def _select_tile(tokens, profile):
-    if profile.route == _SQRT_SOFTPLUS:
-        if 32 <= tokens < 64:
-            return _Tile(16, 64, 8, 4, True, 8, reduce_splits=True, active_rows=8)
-        if 112 <= tokens <= 128:
-            return _Tile(
-                16,
-                128,
-                4,
-                4,
-                route_rows=8,
-                reduce_splits=True,
-                active_rows=8,
-                block_k=64,
-                stages=2,
-                group_m=1,
-            )
-        if 64 <= tokens < 112:
-            return _Tile(16, 128, 4, 4, True, 8, reduce_splits=True, active_rows=8)
-        if tokens >= 8192:
-            return _grouped_tile(64, 64, 64)._replace(group_m=4)
-        if tokens >= 4096:
-            return _grouped_tile(128, 64, 32)
-        if tokens >= 3072:
-            return _grouped_tile(64, 64, 64)
-        if tokens >= 1536:
-            return _grouped_tile(64, 64, 32)
-        if tokens >= 768:
-            return _grouped_tile(32, 64, block_k=128)
-        if tokens >= 256:
-            return _Tile(32, 64, 1, 4, True, 16, prune=True)
-    if (
-        profile.route == _SOFTMAX
-        and tokens < 768
-        and (tokens > 8 or profile.experts == 512)
-    ):
-        return _select_short_qwen_tile(tokens, profile.experts)
-    if tokens <= 128:
-        splits = 8 if profile.route == _GROUPED_SIGMOID else 16
-        return _Tile(16, 32, splits, 2)
-    if profile.route == _SOFTMAX:
-        if profile.experts == 256:
-            route_rows = 32 if 3072 <= tokens <= 6144 else 64
-            return _grouped_tile(64, 64, route_rows)._replace(merge_sorted=True)
-        return _select_long_qwen_tile(tokens)
-    if profile.route == _GROUPED_SIGMOID:
-        if tokens >= 7680:
-            return _grouped_tile(64, 128, 64)
-        if tokens >= 4096:
-            return _Tile(64, 64, 1, 4, True, 16, prune=True)
-        if tokens >= 1920:
-            return _grouped_tile(64, 64, 64)
-        if tokens >= 768:
-            return _grouped_tile(32, 64)
-        return _Tile(32, 128, 2, 4, True, 16)
-    return _Tile(16, 128, 2, 4, True)
-
-
-class MegaGateContext:
-    """Reusable workspace for one device and shape.
-
-    Prepare and warm up before graph capture. Use a separate context for each
-    overlapping stream or graph. Replays that share a context must be serialized.
-    Keep the context alive until all graphs captured with it are destroyed.
-    """
-
-    def __init__(self, profile: str = "dsv4_flash"):
-        if profile not in _PROFILES:
-            raise NotImplementedError(f"Unsupported Hygon MegaGate profile: {profile}")
-        self._profile = profile
-        self._workspace = None
-
-    @property
-    def profile(self) -> str:
-        return self._profile
-
-    def prepare(self, x: torch.Tensor) -> None:
-        """Allocate the workspace before graph capture."""
-        if self._workspace is not None:
-            raise RuntimeError(
-                "Use a new MegaGate context for a different shape or graph"
-            )
-        config = _PROFILES[self.profile]
-        if x.ndim != 2 or x.shape[1] != config.hidden or x.device.type != "cuda":
-            raise ValueError(
-                "Prepare MegaGate with the input shape and destination device"
-            )
-        tokens = x.shape[0]
-        tile = _select_tile(tokens, config)
-        ntiles = triton.cdiv(tokens, tile.rows_per_tile)
-        scores = None
-        group_scores = None
-        if tile.prune:
-            grouped = config.route == _GROUPED_SIGMOID
-            group_width = 32 if grouped else tile.n
-            width = config.experts // group_width * triton.next_power_of_2(config.topk)
-            dtype = torch.int32 if config.route == _SOFTMAX else torch.int64
-            partial = torch.empty((1, tokens, width), dtype=dtype, device=x.device)
-            if config.route == _SQRT_SOFTPLUS:
-                scores = torch.empty(
-                    (tokens, width), dtype=torch.float32, device=x.device
-                )
-            if grouped:
-                group_scores = torch.empty(
-                    (tokens, 8), dtype=torch.float32, device=x.device
-                )
-        else:
-            dtype = (
-                torch.bfloat16
-                if tile.splits == 1 and config.route != _SQRT_SOFTPLUS
-                else torch.float32
-            )
-            partial = torch.empty(
-                (tile.splits, tokens, config.experts), dtype=dtype, device=x.device
-            )
-        arrivals = torch.empty((ntiles,), dtype=torch.int32, device=x.device)
-        if ntiles:
-            _init_arrivals[(triton.cdiv(ntiles, 128),)](arrivals, ntiles, 128)
-        self._workspace = (tile, partial, arrivals, scores, group_scores)
-
-
-def _launch(x, weight, bias, config, scale, context):
-    tokens = x.shape[0]
-    shape = (tokens, config.topk)
-    weights = torch.empty(shape, dtype=torch.float32, device=x.device)
-    index_dtype = torch.int64 if config.route == _SQRT_SOFTPLUS else torch.int32
-    indices = torch.empty(shape, dtype=index_dtype, device=x.device)
-    if not tokens:
-        return weights, indices
-
-    launch_options = dict(num_stages=1, matrix_instr_nonkdim=16, kpack=2)
-    if context is None:
-        bm = 16
-        _direct_megagate[(triton.cdiv(tokens, bm),)](
-            x,
-            weight,
-            bias,
-            weights,
-            indices,
-            tokens,
-            config.hidden,
-            config.experts,
-            config.topk,
-            scale,
-            config.route,
-            bm,
-            num_warps=4,
-            **launch_options,
-        )
-    else:
-        if context._workspace is None:
-            raise ValueError("Prepare the MegaGate context before calling megagate")
-        tile, partial, arrivals, scores, group_scores = context._workspace
-        if partial.shape[1] != tokens or partial.device != x.device:
-            raise ValueError("MegaGate context must match the input shape and device")
-        grid = (
-            triton.cdiv(tokens, tile.rows_per_tile)
-            * (tile.expert_groups or config.experts // tile.n),
-            tile.splits,
-        )
-        if scores is not None or group_scores is not None:
-            _biased_pruned_megagate[(grid[0],)](
-                x,
-                weight,
-                bias,
-                partial,
-                scores,
-                group_scores,
-                arrivals,
-                weights,
-                indices,
-                tokens,
-                config.hidden,
-                config.experts,
-                config.topk,
-                scale,
-                tile.m,
-                tile.n,
-                tile.transpose,
-                tile.route_rows,
-                config.route == _GROUPED_SIGMOID,
-                tile.block_k,
-                tile.group_m,
-                tile.warps,
-                num_warps=tile.warps,
-                **dict(launch_options, num_stages=tile.stages, num_ldmatrixes=0),
-            )
-            return weights, indices
-        if tile.prune:
-            _qwen_pruned_megagate[(grid[0],)](
-                x,
-                weight,
-                partial,
-                arrivals,
-                weights,
-                indices,
-                tokens,
-                config.hidden,
-                config.experts,
-                config.topk,
-                scale,
-                tile.m,
-                tile.n,
-                tile.transpose,
-                tile.route_rows,
-                tile.block_k,
-                tile.group_m,
-                tile.warps,
-                tile.split_prune_rows,
-                tile.merge_sorted,
-                tile.projection_unroll,
-                tile.expert_groups,
-                tile.activation_order,
-                num_warps=tile.warps,
-                **dict(launch_options, num_stages=tile.stages, num_ldmatrixes=0),
-            )
-            return weights, indices
-        _tiled_megagate[grid](
-            x,
-            weight,
-            bias,
-            partial,
-            arrivals,
-            weights,
-            indices,
-            tokens,
-            config.hidden,
-            config.experts,
-            config.topk,
-            scale,
-            config.route,
-            tile.m,
-            tile.n,
-            tile.splits,
-            tile.transpose,
-            tile.route_rows,
-            tile.reduce_splits,
-            tile.rows_per_tile,
-            tile.block_k,
-            bool(tile.group_m),
-            tile.warps,
-            num_warps=tile.warps,
-            **dict(launch_options, num_stages=tile.stages, num_ldmatrixes=0),
-        )
-    return weights, indices
-
-
-def megagate(
-    x: torch.Tensor,
-    gate_weight: torch.Tensor,
-    correction_bias: torch.Tensor | None = None,
-    *,
-    profile: str = "dsv4_flash",
-    routed_scaling_factor: float | None = None,
-    context: MegaGateContext | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the normalized MoE weights and expert indices for one Hygon profile.
-
-    Activations and gate weights are contiguous BF16 tensors. One Triton
-    kernel runs on the current stream. A prepared context enables tiled
-    cooperative execution and can be captured after warmup.
-    """
-    if profile not in _PROFILES:
-        raise NotImplementedError(f"Unsupported Hygon MegaGate profile: {profile}")
-    config = _PROFILES[profile]
-    if (
-        not torch.version.hip
-        or x.device.type != "cuda"
-        or x.device != gate_weight.device
-        or x.dtype != torch.bfloat16
-        or gate_weight.dtype != torch.bfloat16
-        or x.ndim != 2
-        or x.shape[1] != config.hidden
-        or gate_weight.shape != (config.experts, config.hidden)
-        or not x.is_contiguous()
-        or not gate_weight.is_contiguous()
-    ):
-        raise ValueError(
-            "Expected contiguous BF16 gate tensors on the same Hygon device"
-        )
-    if config.route == _SOFTMAX:
-        if correction_bias is not None:
-            raise ValueError("The Qwen MegaGate profiles do not take correction bias")
-    elif (
-        correction_bias is None
-        or correction_bias.device != x.device
-        or correction_bias.dtype != torch.float32
-        or correction_bias.shape != (config.experts,)
-        or not correction_bias.is_contiguous()
-    ):
-        raise ValueError("Expected contiguous FP32 correction bias on the gate device")
-    if x.numel() >= 2**31:
-        raise ValueError("MegaGate input exceeds the 32-bit index range")
-    scale = config.scale if routed_scaling_factor is None else routed_scaling_factor
-    if context is not None and context.profile != profile:
-        raise ValueError(
-            "MegaGate context profile does not match the requested profile"
-        )
-    return _launch(x, gate_weight, correction_bias, config, scale, context)
+        _finish_tile(Arrivals + tile)

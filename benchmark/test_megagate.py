@@ -137,46 +137,42 @@ def _timed_graph(graph, calls):
     return start.elapsed_time(end) / calls
 
 
-def _compare_graphs(baseline, candidate, calls):
-    samples = [[], []]
-    for round_id in range(5):
-        order = (0, 1, 1, 0) if round_id % 2 == 0 else (1, 0, 0, 1)
-        for index in order:
-            graph = (baseline, candidate)[index]
-            samples[index].append(_timed_graph(graph, calls))
-    return tuple(statistics.median(values) for values in samples)
+class _HygonGraphBenchmark:
+    """Keep each pair of graphs, their inputs and their contexts alive together."""
+
+    def __init__(self, build_baseline, calls=40):
+        self.build_baseline = build_baseline
+        self.calls = calls
+
+    def run(self, profile, tokens):
+        inputs = make_hygon_inputs(profile, tokens)
+        runners = (
+            self.build_baseline(profile, *inputs),
+            prepare_hygon_megagate(profile, *inputs),
+        )
+        captures = [capture_hygon_graph(fn, self.calls) for fn in runners]
+        samples = [[], []]
+        for round_id in range(5):
+            order = (0, 1, 1, 0) if round_id % 2 == 0 else (1, 0, 0, 1)
+            for index in order:
+                graph, _ = captures[index]
+                samples[index].append(_timed_graph(graph, self.calls))
+        native, fused = (statistics.median(values) for values in samples)
+        return BenchmarkMetrics(
+            shape_detail=(tokens, profile.hidden, profile.experts, profile.topk),
+            latency_base=native,
+            latency=fused,
+            speedup=native / fused,
+        )
 
 
 @pytest.mark.megagate
 @pytest.mark.skipif(not HYGON_MEGAGATE_AVAILABLE, reason="Requires Hygon gfx936")
 @torch.inference_mode()
 def test_megagate_hygon(monkeypatch, tmp_path):
-    calls = 40
-    metrics = []
     with _hygon_vllm_baseline(monkeypatch, tmp_path / "rendezvous") as build_baseline:
-        for profile, tokens in HYGON_CASES:
-            x, weight, bias = make_hygon_inputs(profile, tokens)
-            run_vllm = build_baseline(profile, x, weight, bias)
-            run_megagate = prepare_hygon_megagate(profile, x, weight, bias)
-
-            baseline_graph, _ = capture_hygon_graph(run_vllm, calls)
-            candidate_graph, _ = capture_hygon_graph(run_megagate, calls)
-            base_ms, megagate_ms = _compare_graphs(
-                baseline_graph, candidate_graph, calls
-            )
-            metrics.append(
-                BenchmarkMetrics(
-                    shape_detail=(
-                        tokens,
-                        profile.hidden,
-                        profile.experts,
-                        profile.topk,
-                    ),
-                    latency_base=base_ms,
-                    latency=megagate_ms,
-                    speedup=base_ms / megagate_ms,
-                )
-            )
+        benchmark = _HygonGraphBenchmark(build_baseline)
+        metrics = [benchmark.run(profile, tokens) for profile, tokens in HYGON_CASES]
 
     result = BenchmarkResult(
         level="comprehensive",

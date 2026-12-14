@@ -294,3 +294,80 @@ def test_megagate_hygon(profile, tokens):
     _check_hygon_megagate(
         profile, _hygon_project(profile, x, weight), x, weight, bias, result
     )
+
+
+@pytest.mark.megagate
+@pytest.mark.skipif(not HYGON_MEGAGATE_AVAILABLE, reason="Requires Hygon gfx936")
+class TestHygonMegaGateContext:
+    @pytest.mark.parametrize("profile", HYGON_PROFILES, ids=lambda p: p.name)
+    @torch.inference_mode()
+    def test_short_and_direct(self, profile):
+        x, weight, bias = make_hygon_inputs(profile, 17)
+        run = prepare_hygon_megagate(profile, x, weight, bias)
+        logits = _hygon_project(profile, x, weight)
+        graph, result = capture_hygon_graph(run, 1)
+        assert _count_hygon_kernel_nodes(graph) == 1
+        _check_hygon_megagate(profile, logits, x, weight, bias, result)
+        direct = flaggems_vllm.megagate(x, weight, bias, profile=profile.name)
+        _check_hygon_megagate(profile, logits, x, weight, bias, direct)
+
+    @torch.inference_mode()
+    def test_stream_and_graph_ownership(self):
+        profile = HYGON_PROFILES[1]
+        x, weight, bias = make_hygon_inputs(profile, 1028)
+        other = x.neg()
+        first = prepare_hygon_megagate(profile, x, weight, bias)
+        second = prepare_hygon_megagate(profile, other, weight, bias)
+        first()
+        second()
+        streams = [torch.cuda.Stream() for _ in range(2)]
+        with torch.cuda.stream(streams[0]), pytest.raises(
+            RuntimeError, match="eager stream"
+        ):
+            first()
+
+        # Capture twice on the same stream. Stream identity alone cannot
+        # distinguish these two graphs when they are replayed concurrently.
+        graphs = [torch.cuda.CUDAGraph(keep_graph=True) for _ in range(2)]
+        with torch.cuda.graph(graphs[0], stream=streams[0]):
+            a = first()
+        with torch.cuda.graph(graphs[1], stream=streams[0]):
+            with pytest.raises(RuntimeError, match="graph capture"):
+                first()
+            b = second()
+        for graph in graphs:
+            assert _count_hygon_kernel_nodes(graph) == 1
+
+        for _ in range(4):
+            for stream, graph in zip(streams, graphs):
+                with torch.cuda.stream(stream):
+                    graph.replay()
+            # The eager stream has separate counters, even for a captured plan.
+            eager = first()
+        torch.cuda.synchronize()
+        for inp, result in ((x, a), (other, b), (x, eager)):
+            _check_hygon_megagate(
+                profile, _hygon_project(profile, inp, weight), inp, weight, bias, result
+            )
+
+    @torch.inference_mode()
+    def test_serial_graph_pool(self):
+        profile = HYGON_PROFILES[-1]
+        pool = torch.cuda.graph_pool_handle()
+        captures = []
+        for tokens in (5240, 2048):
+            x, weight, bias = make_hygon_inputs(profile, tokens)
+            run = prepare_hygon_megagate(profile, x, weight, bias)
+            run()
+            graph = torch.cuda.CUDAGraph(keep_graph=True)
+            with torch.cuda.graph(graph, pool=pool):
+                result = run()
+            captures.append((run, graph, result))
+        for _ in range(2):
+            for run, graph, result in captures:
+                x, weight, bias = run.args
+                x.neg_()
+                graph.replay()
+                _check_hygon_megagate(
+                    profile, _hygon_project(profile, x, weight), x, weight, bias, result
+                )
