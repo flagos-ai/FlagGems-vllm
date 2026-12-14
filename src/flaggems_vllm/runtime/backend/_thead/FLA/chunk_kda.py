@@ -54,6 +54,8 @@ _tree = import_module("flaggems_vllm.ops.FLA.chunk_kda")
 __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -264,12 +266,107 @@ def chunk_kda_fwd(
     )
 
 
+def chunk_kda_fwd_with_cumulative_g(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    scale=None,
+    initial_state=None,
+    output_final_state=False,
+    cu_seqlens=None,
+    chunk_indices=None,
+    chunk_size=16,
+    safe_gate=False,
+    out=None,
+    checkpoint_state=None,
+    checkpoint_offsets=None,
+    state_v_first=False,
+    return_h=False,
+    use_qk_l2norm_in_kernel=True,
+):
+    """T-Head cumulative-gate forward: chunk-local log2 ``g``, activated beta.
+
+    ``safe_gate`` is accepted for signature parity: with a cumulative ``g`` the
+    activation already happened, so it cannot change the result.
+    """
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size != 16:
+        raise ValueError(
+            "chunk_kda_fwd_with_cumulative_g requires chunk_size=16, "
+            f"got {chunk_size}"
+        )
+    if _forced_generic():
+        o, final_state = _tree.chunk_kda_fwd_with_cumulative_g(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            out=out,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=checkpoint_offsets,
+            state_v_first=state_v_first,
+            return_h=return_h,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        return o, final_state
+    o, final_state = _thead_fwd(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        chunk_indices,
+        use_qk_l2norm_in_kernel,
+        True,
+        state_v_first,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
 # The raw-gate entry takes the gate plus ``A_log``/``dt_bias`` and activates it
 # itself; handing it the pre-activated contract of the entries above would
 # activate twice, so it keeps the shared tree implementation.  It is re-exported
 # here only so ``from ..._thead.FLA import chunk_kda`` keeps resolving to the
 # same callable as before this module was added.
 chunk_kda = _tree.chunk_kda
+
+# ``chunk_kda_with_fused_gate_fwd`` is the one-shot fused-gate entry: gate
+# activation, in-chunk cumsum and forward are folded into one call.  This
+# backend has no fused-gate kernel of its own, so the entry reuses the tree
+# implementation instead of copying it; the real per-backend gains stay on the
+# ``chunk_kda_fwd``/``chunk_kda_fwd_with_cumulative_g`` entries above.
+chunk_kda_with_fused_gate_fwd = _tree.chunk_kda_with_fused_gate_fwd
 
 # Both gate entries are a single elementwise launch with no chunking, layout or
 # measurement decision to make, so there is nothing for a platform to

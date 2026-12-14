@@ -50,6 +50,7 @@ CAPABILITY = nvidia_capability()
 HOPPER = CAPABILITY is not None and CAPABILITY[0] == 9
 FP8_GPU = CAPABILITY is not None and CAPABILITY >= (8, 9)
 HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
+METAX = flaggems_vllm.vendor_name == "metax" and torch.cuda.is_available()
 MTHREADS = flaggems_vllm.vendor_name == "mthreads" and torch.musa.is_available()
 # Hopper runs the tuned kernels, any other NVIDIA GPU with FP8 tensor cores the
 # portable path; both are tested here, and tests of the Hopper-only kernels say so.
@@ -58,21 +59,24 @@ requires_hopper = pytest.mark.skipif(not HOPPER, reason="requires NVIDIA Hopper 
 pytestmark = [
     pytest.mark.dsv41_o_proj,
     pytest.mark.skipif(
-        not (FP8_GPU or HYGON or MTHREADS),
+        not (FP8_GPU or HYGON or METAX or MTHREADS),
         reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
-        "8.9+), Hygon DCU or MThreads GPU",
+        "8.9+), Hygon DCU, MetaX or MThreads GPU",
     ),
 ]
 
 
 @pytest.fixture(autouse=True)
 def _backend_gate(request):
-    # Hygon tests exercise its INT8 transport; other backends share the public API tests.
-    if "_hygon_" in request.node.name:
+    # Hygon and MetaX tests exercise their respective INT8 transports.
+    if "_metax_" in request.node.name:
+        if not METAX:
+            pytest.skip("requires MetaX")
+    elif "_hygon_" in request.node.name:
         if not HYGON:
             pytest.skip("requires Hygon DCU")
-    elif HYGON:
-        pytest.skip("covered by Hygon-specific tests")
+    elif HYGON or METAX:
+        pytest.skip("covered by backend-specific tests")
 
 
 # --------------------------------------------------------------------------
@@ -1068,3 +1072,91 @@ def test_dsv41_o_proj_hygon_alignment_and_bad_inputs_after_caching():
     with pytest.raises(ValueError):  # non-contiguous weight
         call_gems(attn_out, pos, csc, w.t().contiguous().t(), ws, n_groups, hpg, rank)
     assert torch.equal(call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank), ref)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 16, 33, 128, 512])
+@pytest.mark.parametrize("n_groups, hpg, rank", [(1, 8, 1024), (8, 8, 1024)])
+@pytest.mark.parametrize("weight_dtype", ["fp8", "bf16"])
+def test_dsv41_o_proj_metax_accuracy(num_tokens, n_groups, hpg, rank, weight_dtype):
+    attn, pos, cache, weight, scale = make_inputs(
+        num_tokens, n_groups, hpg, rank, pad_heads=4
+    )
+    if weight_dtype == "bf16":
+        weight = _as_bf16_weight(weight, scale, n_groups, rank)
+        scale = None
+        ref = ref_dsv41_o_proj_bf16(attn, pos, cache, weight, n_groups, hpg, rank)
+    else:
+        ref = ref_dsv41_o_proj(
+            attn,
+            pos,
+            cache,
+            weight.view(n_groups, rank, -1),
+            scale.view(n_groups, rank // QUANT_BLOCK, -1),
+            n_groups,
+            hpg,
+            rank,
+        )
+    out = torch.empty_like(ref, dtype=torch.bfloat16)
+    result = call_gems(
+        attn,
+        pos,
+        cache,
+        weight,
+        scale,
+        n_groups,
+        hpg,
+        rank,
+        out=out,
+        wo_b_proj=lambda z: (z, z[:, :1]),
+    )
+    assert result[0] is out
+    assert torch.equal(result[1], out[:, :1])
+    assert_relative_close(
+        out, ref, n_groups, rank, max_rel=0.025 if scale is not None else 0.005
+    )
+
+
+def test_dsv41_o_proj_metax_cache_updates_and_empty():
+    from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
+
+    assert flaggems_vllm.dsv41_o_proj is dsv41_o_proj
+    groups, hpg, rank = 1, 8, 128
+    attn, pos, cache, weight, scale = make_inputs(2, groups, hpg, rank)
+    weight = weight.view(groups, rank, -1)
+    scale = scale.view(groups, rank // QUANT_BLOCK, -1)
+    args = (attn, pos, cache, weight, scale, groups, hpg, rank)
+    original = call_gems(*args)
+    torch.testing.assert_close(call_gems(*args), original, rtol=0, atol=0)
+    scale.mul_(2)
+    torch.testing.assert_close(call_gems(*args), original * 2, rtol=0, atol=0)
+    out = torch.empty((0, groups * rank), dtype=torch.bfloat16, device=attn.device)
+    empty_args = (attn[:0], pos[:0], *args[2:])
+    assert call_gems(*empty_args, out=out, wo_b_proj=lambda z: (z,))[0] is out
+
+
+@pytest.mark.parametrize("num_tokens, groups", [(512, 8), (1024, 16)])
+def test_dsv41_o_proj_metax_bf16_prefill(num_tokens, groups):
+    hpg, rank = 8, 1024
+    device = flaggems_vllm.device
+    generator = torch.Generator(device=device).manual_seed(0)
+    attn = torch.randn(
+        num_tokens,
+        groups * hpg + 4,
+        HEAD_DIM,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    pos = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    cache = make_cos_sin_cache(MAX_POSITION, ROPE_DIM, device=device)
+    weight = torch.randn(
+        groups,
+        rank,
+        hpg * HEAD_DIM,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    expected = ref_dsv41_o_proj_bf16(attn, pos, cache, weight, groups, hpg, rank)
+    actual = call_gems(attn, pos, cache, weight, None, groups, hpg, rank)
+    assert_relative_close(actual, expected, groups, rank, max_rel=0.005)

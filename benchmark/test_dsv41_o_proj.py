@@ -84,8 +84,9 @@ def is_fp8_nvidia():
 HOPPER = is_hopper()
 FP8_GPU = is_fp8_nvidia()
 HYGON = VENDOR == "hygon" and torch.cuda.is_available()
+METAX = VENDOR == "metax" and torch.cuda.is_available()
 MTHREADS = VENDOR == "mthreads" and torch.musa.is_available()
-SUPPORTED = FP8_GPU or HYGON or MTHREADS
+SUPPORTED = FP8_GPU or HYGON or METAX or MTHREADS
 
 
 def _deep_gemm_jit_available():
@@ -124,7 +125,7 @@ def _per_block_cast_to_fp8(w):
     return q, scale.view(n // QUANT_BLOCK, k // QUANT_BLOCK)
 
 
-def _make_inputs(num_tokens, n_groups, hpg, rank, device, seed=0):
+def _make_inputs(num_tokens, n_groups, hpg, rank, device, seed=0, *, bf16_weight=False):
     torch.manual_seed(seed)
     k = hpg * HEAD_DIM
     attn_out = torch.randn(
@@ -132,9 +133,16 @@ def _make_inputs(num_tokens, n_groups, hpg, rank, device, seed=0):
     )
     pos = torch.randint(0, MAX_POSITION, (num_tokens,), device=device)
     csc = _make_cos_sin_cache(device)
-    w, ws = _per_block_cast_to_fp8(
-        torch.randn(n_groups * rank, k, device=device) / math.sqrt(k)
-    )
+    weight = torch.randn(n_groups * rank, k, device=device) / math.sqrt(k)
+    if bf16_weight:
+        return (
+            attn_out,
+            pos,
+            csc,
+            weight.to(torch.bfloat16).view(n_groups, rank, k),
+            None,
+        )
+    w, ws = _per_block_cast_to_fp8(weight)
     return (
         attn_out,
         pos,
@@ -187,7 +195,7 @@ def _get_baseline_op():
     here means "no usable native baseline", and the harness falls back to the
     recorded H800 baseline from ``--base-data``.
     """
-    if not HAS_VLLM:
+    if METAX or not HAS_VLLM:
         return None
     try:
         # Probe with the smallest benchmarked shape: tokens=1, (8, 8, 1024).
@@ -255,8 +263,11 @@ class Dsv41OProjBenchmark(base.Benchmark):
     BASELINE_METRICS = ("latency_base", "speedup")
     DEFAULT_METRICS = base.consts.DEFAULT_METRICS[:] + ["tflops"]
 
-    def __init__(self):
-        super().__init__(OP_NAME, _get_baseline_op(), [torch.bfloat16])
+    def __init__(self, *, bf16_weight=False):
+        self.bf16_weight = bf16_weight
+        super().__init__(
+            OP_NAME, None if bf16_weight else _get_baseline_op(), [torch.bfloat16]
+        )
         if self.torch_op is None:
             # No usable native baseline: report the FlagGems latency only;
             # --base-data still adds the normalized vs-base speedup.
@@ -266,7 +277,9 @@ class Dsv41OProjBenchmark(base.Benchmark):
             self.to_bench_metrics = self.metrics
         # Hygon's BW1000 has no FP8 compute: an FP8 wo_a runs in INT8 there, so
         # tensor-bound vs-base points are normalized by the INT8 peak, not BF16.
-        self.scaling_dtype = torch.int8 if HYGON else None
+        self.scaling_dtype = (
+            torch.int8 if (HYGON or METAX) and not bf16_weight else None
+        )
         if MTHREADS:
             self.scaling_dtype = torch.float8_e4m3fn
         self.set_gems(_gems_wrapper)
@@ -280,7 +293,7 @@ class Dsv41OProjBenchmark(base.Benchmark):
         del cur_dtype
         device = flaggems_vllm.device
         for t, g, h, r in self.shapes:
-            inputs = _make_inputs(t, g, h, r, device)
+            inputs = _make_inputs(t, g, h, r, device, bf16_weight=self.bf16_weight)
             # Compile / tune outside the timed region. On Hygon the gems call
             # also builds the cached INT8 weight.
             if self.torch_op is not None:
@@ -299,7 +312,7 @@ class Dsv41OProjBenchmark(base.Benchmark):
 @pytest.mark.skipif(
     not SUPPORTED,
     reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
-    "8.9+), Hygon DCU or MThreads GPU",
+    "8.9+), Hygon DCU, MetaX or MThreads GPU",
 )
 def test_perf_dsv41_o_proj(monkeypatch):
     if HAS_VLLM:
@@ -308,3 +321,9 @@ def test_perf_dsv41_o_proj(monkeypatch):
         _default_vllm_launch_pdl(monkeypatch)
     bench = Dsv41OProjBenchmark()
     bench.run()
+
+
+@pytest.mark.dsv41_o_proj
+@pytest.mark.skipif(not METAX, reason="requires MetaX")
+def test_perf_dsv41_o_proj_metax_bf16():
+    Dsv41OProjBenchmark(bf16_weight=True).run()

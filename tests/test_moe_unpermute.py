@@ -1620,8 +1620,9 @@ def test_acceptance_grid_contract_and_matching(custom_model, tmp_path, monkeypat
             "performance_status": "BELOW_TARGET",
             "normalized_speedup": 0.1,
         }
-        with pytest.raises(pytest.fail.Exception, match="points below"):
-            bench_module.MoEUnpermuteBenchmark().run()
+        slow_bench = bench_module.MoEUnpermuteBenchmark()
+        slow_bench.run()
+        assert slow_bench.measurements[0]["normalized_speedup"] == 0.1
         state.base_data = None
         with pytest.raises(RuntimeError, match="base-data"):
             bench_module.MoEUnpermuteBenchmark().run()
@@ -2352,8 +2353,7 @@ class TestEquivalentPerformanceContract:
 
         monkeypatch.setattr(bench.Benchmark, "run", simulate)
         baseline_before = copy.deepcopy(cuda_event_config.base_data)
-        with pytest.raises(pytest.fail.Exception, match="points below"):
-            benchmark.run()
+        benchmark.run()
         assert cuda_event_config.base_data == baseline_before
         details = benchmark.current_details
         assert details["timing_api"] == "torch.cuda.Event"

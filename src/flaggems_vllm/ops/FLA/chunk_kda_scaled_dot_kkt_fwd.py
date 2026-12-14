@@ -436,6 +436,23 @@ def chunk_kda_scaled_dot_kkt_fwd(
         _kda_kkt_zero[(triton.cdiv(a.numel(), 256),)](a, aqk, a.numel(), 256)
         if indexed and chunk_indices.shape[0] == 0:
             return a, aqk
+        if (
+            _ASCEND
+            and indexed
+            and chunk_size == 64
+            and 64 <= dk <= 128
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and gk.dtype == beta.dtype == output_dtype == torch.float32
+            and runtime.torch_device_fn.get_device_name(q.device).startswith(
+                "Ascend910B"
+            )
+        ):
+            from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_scaled_dot_kkt_fwd import (
+                launch_packed_kkt,
+            )
+
+            launch_packed_kkt(q, k, gk, beta, a, aqk, cu_seqlens, chunk_indices, scale)
+            return a, aqk
     rows = chunk_size if indexed else t
     groups = chunk_indices.shape[0] * h if indexed else b * h
     if matrix:
