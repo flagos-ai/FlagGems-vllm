@@ -39,9 +39,8 @@ _SUPPORTS_FP8, _SUPPORTS_INT8 = _OFFICIAL_PRECISION.get(
 )
 
 # Vendor has native FP8, but this vLLM build lacks the block-wise quant op.
-_FP8_BLOCKWISE_UNSUPPORTED = {
-    "mthreads",  # no _C.per_token_group_fp8_quant
-}
+# The MUSA build does provide _C.per_token_group_fp8_quant, so mthreads runs.
+_FP8_BLOCKWISE_UNSUPPORTED: set[str] = set()
 
 
 try:
