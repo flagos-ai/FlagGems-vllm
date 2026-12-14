@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 
+from flaggems_vllm.runtime.flash_attention import split_workspace_bytes
+
 
 class MetaXKernelFamily(str, Enum):
     LEGACY = "legacy"
@@ -150,6 +152,7 @@ class MetaXAttentionScheduler:
     def build(
         *,
         is_bfloat16: bool = False,
+        is_float16: bool = False,
         is_paged: bool = False,
         block_size: int = 0,
         is_cu_seqlens_q: bool = False,
@@ -176,8 +179,19 @@ class MetaXAttentionScheduler:
             )
         if num_splits < 0 or num_splits > MetaXAttentionScheduler.SPLIT_KV_MAX_SPLITS:
             raise ValueError(f"num_splits must be in [0, 32], got {num_splits}")
+        d256_fp16 = (
+            is_float16
+            and head_size == 256
+            and is_seqused_k
+            and not seqlenq_ngroups_swapped
+            and num_splits <= 1
+            and (
+                (block_size == 32 and (num_heads, num_heads_k) in ((8, 1), (16, 2)))
+                or (block_size == 16 and (num_heads, num_heads_k) == (4, 1))
+            )
+        )
         head_first_eligible = (
-            is_bfloat16
+            (is_bfloat16 or d256_fp16)
             and is_paged
             and is_cu_seqlens_q
             and (max_seqlen_q >= 128)
@@ -232,7 +246,7 @@ class MetaXAttentionScheduler:
             )
         )
         d256_tn_eligible = (
-            is_bfloat16
+            (is_bfloat16 or d256_fp16)
             and is_paged
             and (
                 block_size == 32
@@ -255,7 +269,7 @@ class MetaXAttentionScheduler:
             and (not seqlenq_ngroups_swapped)
             and (num_splits <= 1)
         )
-        split_workspace_per_split = total_q * num_heads * (head_size + 1) * 4
+        split_workspace_per_split = split_workspace_bytes(total_q, num_heads, head_size)
         workspace_split_cap = (
             MetaXAttentionScheduler.SPLIT_KV_MAX_WORKSPACE_BYTES
             // split_workspace_per_split
@@ -283,7 +297,7 @@ class MetaXAttentionScheduler:
             and max_seqlen_k > 16
         )
         split_kv_capable = (
-            is_bfloat16
+            (is_bfloat16 or d256_fp16)
             and is_paged
             and (is_cu_seqlens_q or seqlenq_ngroups_swapped)
             and (

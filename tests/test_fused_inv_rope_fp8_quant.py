@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import math
 
 import pytest
@@ -877,3 +878,86 @@ def test_prefill_head_tail_and_strides():
     assert relative_error.mean().item() < 0.15
     padded_scale = scale.as_strided((132, 2, scale.shape[-1]), scale.stride())
     assert torch.count_nonzero(padded_scale[129:]).item() == 0
+
+
+def _generic_module():
+    return importlib.import_module("flaggems_vllm.ops.fused_inv_rope_fp8_quant")
+
+
+@pytest.mark.fused_inv_rope_fp8_quant
+@pytest.mark.parametrize("num_heads", [1, 3, 6, 30, 64, 100, 128])
+@pytest.mark.parametrize("num_tokens", [1, 512, 4096, 65536])
+def test_launch_config_divides_heads(num_tokens, num_heads):
+    module = _generic_module()
+    heads_per_program, distance = module._launch_config(num_tokens, num_heads)
+    assert heads_per_program >= 1
+    assert num_heads % heads_per_program == 0
+    # The prefetch distance is bounded by the other heads of the program.
+    assert 0 <= distance < max(heads_per_program, 1)
+    if heads_per_program == 1:
+        assert distance == 0
+
+
+@pytest.mark.fused_inv_rope_fp8_quant
+@pytest.mark.skipif(
+    not HAS_FP8_QUANT, reason="requires float8_e4m3fn quantization support"
+)
+@pytest.mark.parametrize("tma_aligned_scales", [True, False])
+@pytest.mark.parametrize(
+    "num_tokens,num_heads,n_groups",
+    [
+        (131, 64, 8),  # 4 heads/program, padding tokens (131 -> 132)
+        (513, 64, 8),  # 8 heads/program, plain unrolled loop
+        (70, 40, 5),  # 40 heads: 4 per program
+        (101, 30, 6),  # 30 heads: falls back to 2 per program, one group per 5 heads
+        (257, 36, 4),  # 36 heads: 4 per program
+        (2048, 32, 4),  # large N
+    ],
+)
+def test_multi_head_programs_match_single_head(
+    num_tokens, num_heads, n_groups, tma_aligned_scales, monkeypatch
+):
+    module = _generic_module()
+    if not module._HAS_REORDER_LOOP_LOADS:
+        pytest.skip("needs a FlagTree that honors tle.range(..., reorder=...)")
+    heads_per_program, _ = module._launch_config(num_tokens, num_heads)
+    assert heads_per_program > 1, "case must take the multi-head kernel"
+
+    heads_per_group = num_heads // n_groups
+    device = flaggems_vllm.device
+    torch.manual_seed(0)
+    o = torch.randn(
+        num_tokens, num_heads, HEAD_DIM, dtype=torch.bfloat16, device=device
+    )
+    positions = torch.randint(0, 4096, (num_tokens,), dtype=torch.long, device=device)
+    cache = _make_cos_sin_cache(4096, ROPE_DIM, torch.device(device))
+
+    def run():
+        return module.fused_inv_rope_fp8_quant(
+            o,
+            positions,
+            cache,
+            n_groups,
+            heads_per_group,
+            dtype=torch.float8_e4m3fn,
+            tma_aligned_scales=tma_aligned_scales,
+        )
+
+    out, scale = run()
+    monkeypatch.setattr(module, "_launch_config", lambda *_: (1, 0))
+    ref_out, ref_scale = run()
+
+    # Same arithmetic per head, so the result is bit-identical, padding included.
+    assert torch.equal(out.view(torch.uint8), ref_out.view(torch.uint8))
+    padded = (_get_aligned(num_tokens), *scale.shape[1:])
+    assert torch.equal(
+        scale.as_strided(padded, scale.stride()),
+        ref_scale.as_strided(padded, ref_scale.stride()),
+    )
+    assert (
+        torch.count_nonzero(scale.as_strided(padded, scale.stride())[num_tokens:]) == 0
+    )
+
+
+def _get_aligned(num_tokens):
+    return (num_tokens + 3) // 4 * 4

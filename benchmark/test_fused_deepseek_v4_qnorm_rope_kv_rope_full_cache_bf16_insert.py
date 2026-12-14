@@ -14,9 +14,9 @@ import torch
 import flaggems_vllm
 from baseline import fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert as work
 from benchmark import conftest as report
+from benchmark import consts
 from benchmark.base import Benchmark
-from benchmark.consts import BenchLevel, BenchMode, lookup_scaling_factor
-from benchmark.gumbel_baseline import canonical_chip
+from benchmark.consts import BenchLevel, BenchMode
 from flaggems_vllm.runtime import torch_device_fn
 from tests.test_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert import (
     assert_cache,
@@ -26,10 +26,6 @@ from tests.test_fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert impo
 # Benchmark.run requests this slot for each row, including rows with no native.
 _NATIVE_SLOT = object()
 _NATIVE_API = f"torch.ops._C.{work.OP_NAME}"
-
-
-def _positive(value):
-    return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
 class FullCacheBF16Benchmark(Benchmark):
@@ -96,115 +92,64 @@ class FullCacheBF16Benchmark(Benchmark):
             for row in detail.get("result", []):
                 row.update(self.offline[row["shape_detail"]["case"]])
 
-    def _offline_row(self, dtype, config):
-        record = self.archive[self.op_name]["shapes"][self.case_key][str(dtype)]
-        if (
-            record.get("config") != config
-            or record.get("timing_protocol") != self.protocol
-        ):
-            raise ValueError(
-                "offline workload configuration or timing protocol differs"
-            )
-        entry = record.get("native_api", self.archive[self.op_name].get("native_api"))
-        if entry != _NATIVE_API:
-            raise ValueError(
-                "offline source is not the registered vLLM native operator"
-            )
-        status = record.get("native_status")
-        if (
-            str(record.get("status", "PASS")).lower() not in ("ok", "pass", "passed")
-            or status not in (None, "PASS")
-            or record.get("native_accuracy", status) != "PASS"
-            or record.get("native_timing", status) != "PASS"
-            or not _positive(record.get("latency_ms"))
-        ):
-            raise ValueError("offline native accuracy or latency is unqualified")
-        bottleneck = record.get("bottle_neck_unit")
-        if bottleneck not in ("mem", "cuda"):
-            raise ValueError(
-                "missing or incompatible native memory/FP32-vector bottleneck"
-            )
-
-        env = self.archive["_environment"]
-        gpu = env["hardware"]["gpu"]
-        reference = self.archive["_scaling_factors"]["reference_chip"]
-        source = gpu["name"]
-        if not (source.lower().startswith("nvidia ") or gpu.get("vendor") == "nvidia"):
-            raise ValueError("offline latency lacks a measured NVIDIA source device")
-        if not canonical_chip(reference) or any(
-            canonical_chip(name) != canonical_chip(reference)
-            for name in (source, env.get("reference_chip", reference))
-        ):
-            raise ValueError(
-                "scaling factor reference differs from the measured NVIDIA SKU"
-            )
-
-        vendor = flaggems_vllm.vendor_name
-        target = canonical_chip(torch_device_fn.get_device_name(0))
-        matches = [
-            t
-            for t in self.archive["_scaling_factors"]["chips"]
-            if t.get("vendor") == vendor
-            and target
-            and canonical_chip(t.get("chip")) == target
-        ]
-        if len(matches) != 1:
-            raise ValueError("missing or ambiguous exact target vendor/SKU")
-        chip = matches[0]
-        measured = chip["measured"]
-        factor = (
-            measured.get("bandwidth_gbps")
-            if bottleneck == "mem"
-            else measured.get("vector", {}).get("fp32")
+    def _select_offline(self, key, dtype, config, info):
+        data = self.archive
+        if not data or "speedup" not in self.to_bench_metrics:
+            return None
+        row, reason = consts.lookup_base_record_ex(
+            data, self.op_name, dtype, {"baseline_key": key}
         )
-        if not _positive(factor):
-            raise ValueError(
-                "missing positive measured factor for the native bottleneck"
-            )
-        if canonical_chip(reference) == target and vendor == "nvidia" and factor != 1.0:
-            raise ValueError("measured same-chip factor must be one")
-        # Use only the exact measured entry. Reject a built-in achievable factor
-        # if its value differs from the factor for this archive's denominator.
-        data = {
-            self.op_name: {
-                "shapes": {str(config["inputs"]["q"]["shape"]): {str(dtype): record}}
-            },
-            "_scaling_factors": {
-                "reference_chip": reference,
-                "chips": [
-                    {"vendor": vendor, "chip": chip["chip"], "measured": measured}
-                ],
-            },
-        }
-        if (
-            lookup_scaling_factor(data, vendor, bottleneck, self.scaling_dtype)
-            != factor
+        if not row:
+            return reason
+        if row.get("config") != config:
+            return "offline workload configuration mismatch"
+        protocol = row.get("timing_protocol")
+        if protocol != self.protocol and not (
+            self.mode == consts.BenchMode.KERNEL
+            and protocol
+            == "no-graph-device-event-reset-outside-5warmup-25sample-median"
         ):
-            raise ValueError(
-                "framework factor differs from the measured archive factor"
-            )
-        return data, {
-            "base_data_source": _NATIVE_API,
-            "base_source_chip": source,
-            "base_target_chip": chip["chip"],
-            "base_bottleneck": bottleneck,
-            "base_scaling_factor": factor,
-            "base_latency_ms": record["latency_ms"],
-        }
-
-    def _select_offline(self, dtype, config):
-        report.Config.base_data = None
-        if self.archive is None:
-            return {}
-        try:
-            report.Config.base_data, info = self._offline_row(dtype, config)
-        except (KeyError, TypeError, AttributeError, ValueError, RuntimeError) as exc:
-            return {"base_miss_reason": f"offline NVIDIA baseline: {exc}"}
-        return info
+            return "offline timing protocol mismatch"
+        # Public collector rows may omit the local native qualification fields.
+        for field in (
+            "status",
+            "native_status",
+            "accuracy",
+            "native_accuracy",
+            "native_timing",
+        ):
+            if field in row and str(row[field]).lower() not in ("pass", "passed", "ok"):
+                return row.get("reason") or f"invalid offline {field}"
+        ms = row.get("latency_ms")
+        if (
+            row.get("error_msg")
+            or row.get("unsupported_reason")
+            or type(ms) not in (float, int)
+            or not math.isfinite(ms)
+            or ms <= 0
+        ):
+            return "invalid offline measurement"
+        # Benchmark.run otherwise reports an unscaled ratio for a missing factor.
+        factor = consts.lookup_scaling_factor(
+            data,
+            flaggems_vllm.vendor_name,
+            row.get("bottle_neck_unit"),
+            self.scaling_dtype or dtype,
+        )
+        if not factor or not math.isfinite(factor) or factor <= 0:
+            return "missing device scaling factor"
+        info.update(
+            base_latency_ms=ms,
+            base_scaling_factor=factor,
+            base_bottleneck=row.get("bottle_neck_unit"),
+        )
+        report.Config.base_data = data
+        return None
 
     def record_shapes(self, *args, **kwargs):
         return {
             "case": self.case_key,
+            "baseline_key": self.case_key,
             "arguments": super().record_shapes(*args, **kwargs),
         }
 
@@ -219,7 +164,9 @@ class FullCacheBF16Benchmark(Benchmark):
             self.native_accuracy = "NOT_RUN"
             self.native_status = "NOT_RUN"
             config = work.config(self.binding, dtype)
-            self.offline[self.case_key] = self._select_offline(dtype, config)
+            self.offline[self.case_key] = {}
+            report.Config.base_data = None
+            self.case_config = config
             args, kwargs = work.build_inputs(self.binding, dtype, self.device)
             self.expected = reference(*args, **kwargs)
             self.samples = {}
@@ -313,6 +260,13 @@ class FullCacheBF16Benchmark(Benchmark):
             op = self.native_op
             # Isolate even read-only arguments from a defective native kernel.
             args, kwargs = work.build_inputs(self.binding, args[0].dtype, self.device)
+        elif self.native_status != "PASS" and "speedup" in self.to_bench_metrics:
+            info = self.offline[self.case_key]
+            reason = self._select_offline(
+                self.case_key, args[0].dtype, self.case_config, info
+            )
+            if reason:
+                info["base_miss_reason"] = reason
         q = args[0]
         backing = work.cache_backing(args[2])
         q0, backing0 = q.clone(), backing.clone()

@@ -22,7 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
 
 _LINEAR_CONFIGS = [
@@ -119,7 +119,6 @@ def _mamba_conv1d_varlen_kernel(
     CONV_OUT,
     total_tokens,
     intermediate_size,
-    num_sequences,
     stride_w_i,
     stride_w_k,
     stride_state_slot,
@@ -241,6 +240,133 @@ def _mamba_conv1d_varlen_kernel(
                 )
 
 
+@triton.jit
+def _mamba_conv1d_tiled_prefill_kernel(
+    PROJ,
+    WEIGHT,
+    BIAS,
+    CONV_STATE,
+    QUERY_START_LOC,
+    CACHE_INDICES,
+    HAS_INITIAL_STATE,
+    CONV_OUT,
+    total_tokens,
+    intermediate_size,
+    stride_w_i,
+    stride_w_k,
+    stride_state_slot,
+    stride_state_i,
+    stride_state_k,
+    HAS_BIAS: tl.constexpr,
+    HAS_CONV_STATE: tl.constexpr,
+    HAS_QUERY_START_LOC: tl.constexpr,
+    HAS_CACHE_INDICES: tl.constexpr,
+    HAS_INITIAL_STATE_PTR: tl.constexpr,
+    APPLY_SILU: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    NUM_SEQUENCES: tl.constexpr,
+    BLOCK_SEQ: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Convolve independent token tiles; the first tile owns the cache."""
+    global_tile = tl.program_id(0)
+    seq = 0
+    if HAS_QUERY_START_LOC:
+        if NUM_SEQUENCES > 1:
+            # floor(start / BLOCK_T) + seq leaves room for every partial tile
+            # before the next sequence starts, even if two offsets are equal.
+            seq_ids = tl.arange(0, BLOCK_SEQ)
+            starts = tl.load(QUERY_START_LOC + seq_ids, seq_ids < NUM_SEQUENCES, 0)
+            first_tiles = starts // BLOCK_T + seq_ids
+            seq = tl.max(
+                tl.where(
+                    (seq_ids < NUM_SEQUENCES) & (first_tiles <= global_tile),
+                    seq_ids,
+                    0,
+                ),
+                0,
+            )
+        start = tl.load(QUERY_START_LOC + seq)
+        end = tl.load(QUERY_START_LOC + seq + 1)
+    else:
+        start = 0
+        end = total_tokens
+    tile = global_tile - (start // BLOCK_T + seq)
+    first_token = start + tile * BLOCK_T
+    if first_token >= end:
+        return
+
+    token = first_token + tl.arange(0, BLOCK_T)
+    channel = tl.program_id(1) * BLOCK_I + tl.arange(0, BLOCK_I)
+    channel_mask = channel < intermediate_size
+    mask = (token[:, None] < end) & channel_mask[None, :]
+    if HAS_CONV_STATE:
+        slot = seq
+        if HAS_CACHE_INDICES:
+            slot = tl.load(CACHE_INDICES + seq)
+        slot_valid = (slot != NULL_BLOCK_ID) & (slot >= 0)
+        cache = CONV_STATE + slot * stride_state_slot + channel * stride_state_i
+        if HAS_INITIAL_STATE_PTR:
+            read_cache = slot_valid & tl.load(HAS_INITIAL_STATE + seq)
+
+    acc = tl.full((BLOCK_T, BLOCK_I), 0, tl.float32)
+    if HAS_BIAS:
+        acc += tl.load(BIAS + channel, channel_mask, 0).to(tl.float32)[None, :]
+    for tap in tl.static_range(KERNEL_SIZE):
+        source = token + tap - (KERNEL_SIZE - 1)
+        value = tl.load(
+            PROJ + source[:, None] * (2 * intermediate_size) + channel[None, :],
+            mask & (source[:, None] >= start),
+            0,
+        ).to(tl.float32)
+        if HAS_CONV_STATE and HAS_INITIAL_STATE_PTR:
+            if tile == 0:
+                history = source - start + KERNEL_SIZE - 1
+                prior = tl.load(
+                    cache[None, :] + history[:, None] * stride_state_k,
+                    mask & read_cache & (source[:, None] < start),
+                    0,
+                ).to(tl.float32)
+                value = tl.where(source[:, None] < start, prior, value)
+        weight = tl.load(
+            WEIGHT + channel * stride_w_i + tap * stride_w_k, channel_mask, 0
+        ).to(tl.float32)
+        acc += value * weight[None, :]
+
+    if APPLY_SILU:
+        acc /= 1.0 + tl.exp(-acc)
+    tl.store(
+        CONV_OUT + token[:, None] * intermediate_size + channel[None, :],
+        acc,
+        mask,
+    )
+
+    # With BLOCK_T >= KERNEL_SIZE - 1, only tile 0 can read the old
+    # history. It owns the writeback too, so other CTAs never race its stores.
+    if HAS_CONV_STATE:
+        if tile == 0 and slot_valid:
+            for tap in tl.static_range(KERNEL_SIZE - 1):
+                tail_token = end + tap - (KERNEL_SIZE - 1)
+                tail_value = tl.load(
+                    PROJ + tail_token * (2 * intermediate_size) + channel,
+                    channel_mask & (tail_token >= start),
+                    0,
+                ).to(tl.float32)
+                if HAS_INITIAL_STATE_PTR:
+                    if tail_token < start:
+                        # The original entry is strictly later than this
+                        # writeback position, even for a one-token sequence.
+                        old = tail_token - start + KERNEL_SIZE - 1
+                        tail_value = tl.load(
+                            cache + old * stride_state_k,
+                            channel_mask & read_cache,
+                            0,
+                        ).to(tl.float32)
+                tl.store(cache + tap * stride_state_k, tail_value, channel_mask)
+
+
 @libentry()
 @triton.jit
 def _mamba_rms_norm_kernel(
@@ -286,7 +412,6 @@ def _mamba_selective_scan_varlen_kernel(
     SCAN_OUT,
     total_tokens,
     intermediate_size,
-    num_sequences,
     time_step_rank,
     params_width,
     stride_a_i,
@@ -405,6 +530,130 @@ def _mamba_selective_scan_varlen_kernel(
                 state.to(SSM_STATE.dtype.element_ty),
                 mask=channel_mask[:, None] & state_mask[None, :],
             )
+
+
+@triton.jit
+def _mamba_compose_affine(left_a, left_b, right_a, right_b):
+    return right_a * left_a, right_a * left_b + right_b
+
+
+@triton.jit
+def _mamba_chunked_prefill_scan_kernel(
+    PROJ,
+    CONV_OUT,
+    SSM_PARAMS,
+    DT,
+    A,
+    D,
+    DT_BIAS,
+    SSM_STATE,
+    QUERY_START_LOC,
+    CACHE_INDICES,
+    HAS_INITIAL_STATE,
+    SCAN_OUT,
+    total_tokens,
+    intermediate_size,
+    time_step_rank,
+    params_width,
+    stride_a_i,
+    stride_a_s,
+    stride_state_slot,
+    stride_state_i,
+    stride_state_s,
+    HAS_DT_BIAS: tl.constexpr,
+    HAS_SSM_STATE: tl.constexpr,
+    HAS_QUERY_START_LOC: tl.constexpr,
+    HAS_CACHE_INDICES: tl.constexpr,
+    HAS_INITIAL_STATE_PTR: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    STATE_SIZE: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    """Scan affine updates in time tiles and carry FP32 state between tiles."""
+    seq = tl.program_id(0)
+    if HAS_QUERY_START_LOC:
+        start = tl.load(QUERY_START_LOC + seq)
+        end = tl.load(QUERY_START_LOC + seq + 1)
+    else:
+        start = 0
+        end = total_tokens
+    if end <= start:
+        return
+
+    channel = tl.program_id(1) * BLOCK_I + tl.arange(0, BLOCK_I)
+    state_idx = tl.arange(0, BLOCK_S)
+    channel_mask = channel < intermediate_size
+    state_mask = state_idx < STATE_SIZE
+    cs_mask = channel_mask[:, None] & state_mask[None, :]
+    state = tl.full((BLOCK_I, BLOCK_S), 0, tl.float32)
+    if HAS_SSM_STATE:
+        slot = seq
+        if HAS_CACHE_INDICES:
+            slot = tl.load(CACHE_INDICES + seq)
+        slot_valid = (slot != NULL_BLOCK_ID) & (slot >= 0)
+        state_ptr = (
+            SSM_STATE
+            + slot * stride_state_slot
+            + channel[:, None] * stride_state_i
+            + state_idx[None, :] * stride_state_s
+        )
+        if HAS_INITIAL_STATE_PTR:
+            init_state = tl.load(HAS_INITIAL_STATE + seq)
+            state = tl.load(state_ptr, cs_mask & slot_valid & init_state, 0).to(
+                tl.float32
+            )
+
+    a = tl.load(
+        A + channel[:, None] * stride_a_i + state_idx[None, :] * stride_a_s,
+        cs_mask,
+        0,
+    )
+    d = tl.load(D + channel, channel_mask, 0)
+    if HAS_DT_BIAS:
+        dt_bias = tl.load(DT_BIAS + channel, channel_mask, 0)
+
+    t = tl.arange(0, BLOCK_T)
+    for base in range(start, end, BLOCK_T):
+        token = base + t
+        valid = token < end
+        tc_mask = valid[:, None] & channel_mask[None, :]
+        ts_mask = valid[:, None] & state_mask[None, :]
+        tc = token[:, None] * intermediate_size + channel[None, :]
+        u = tl.load(CONV_OUT + tc, tc_mask, 0).to(tl.float32)
+        dt = tl.load(DT + tc, tc_mask, 0).to(tl.float32)
+        if HAS_DT_BIAS:
+            dt += dt_bias[None, :]
+        dt = tl.where(dt <= 20.0, tl.log(1.0 + tl.exp(dt)), dt)
+        dt = tl.where(valid[:, None], dt, 0.0)
+        bc = token[:, None] * params_width + time_step_rank + state_idx[None, :]
+        b = tl.load(SSM_PARAMS + bc, ts_mask, 0).to(tl.float32)
+        c = tl.load(SSM_PARAMS + bc + STATE_SIZE, ts_mask, 0).to(tl.float32)
+
+        # Each token maps the previous state to alpha * state + beta.
+        # Identity transforms in the tail let the final lane carry the state.
+        alpha = tl.where(
+            valid[:, None, None], tl.exp(dt[:, :, None] * a[None, :, :]), 1.0
+        )
+        beta = dt[:, :, None] * b[:, None, :] * u[:, :, None]
+        alpha, beta = tl.associative_scan((alpha, beta), 0, _mamba_compose_affine)
+        states = alpha * state[None, :, :] + beta
+        y = tl.sum(states * c[:, None, :], axis=2) + d[None, :] * u
+        gate = tl.load(
+            PROJ
+            + token[:, None] * (2 * intermediate_size)
+            + intermediate_size
+            + channel[None, :],
+            tc_mask,
+            0,
+        ).to(tl.float32)
+        y *= gate / (1.0 + tl.exp(-gate))
+        tl.store(SCAN_OUT + tc, y, tc_mask)
+        state = tl.sum(tl.where(t[:, None, None] == BLOCK_T - 1, states, 0), 0)
+
+    if HAS_SSM_STATE:
+        tl.store(state_ptr, state, cs_mask & slot_valid)
 
 
 def _check_contiguous(name: str, tensor: torch.Tensor | None) -> None:
@@ -809,11 +1058,13 @@ def mamba_mixer(
     with torch_device_fn.device(hidden_states.device):
         _linear(hidden_states, in_proj_weight, in_proj_bias, projected)
 
-        conv_grid = (
-            num_sequences,
-            triton.cdiv(intermediate_size, _CONV_BLOCK_I),
+        use_hopper_prefill = (
+            not is_decode
+            and total_tokens >= 32 * num_sequences
+            and device.vendor_name == "nvidia"
+            and torch_device_fn.get_device_capability(hidden_states.device) == (9, 0)
         )
-        _mamba_conv1d_varlen_kernel[conv_grid](
+        conv_args = (
             projected,
             conv1d_weight,
             conv1d_bias,
@@ -824,24 +1075,47 @@ def mamba_mixer(
             conv_out,
             total_tokens,
             intermediate_size,
-            num_sequences,
             conv_w_stride_i,
             conv_w_stride_k,
             conv_state.stride(0) if has_cache else 0,
             conv_state.stride(1) if has_cache else 0,
             conv_state.stride(2) if has_cache else 0,
+        )
+        conv_options = dict(
             HAS_BIAS=conv1d_bias is not None,
             HAS_CONV_STATE=has_cache,
             HAS_QUERY_START_LOC=has_qsl,
             HAS_CACHE_INDICES=has_cache_indices,
             HAS_INITIAL_STATE_PTR=has_init_ptr,
-            INIT_ALL_TRUE=init_all_true,
-            IS_DECODE=is_decode,
             APPLY_SILU=apply_silu,
             NULL_BLOCK_ID=null_block_id,
             KERNEL_SIZE=kernel_size,
-            BLOCK_I=_CONV_BLOCK_I,
         )
+        if use_hopper_prefill and num_sequences <= 16:
+            # Fixed H800 geometry. The kernel mutates the caller's cache.
+            block_t, block_i = 16, 128
+            conv_grid = (
+                triton.cdiv(total_tokens, block_t) + num_sequences - 1,
+                triton.cdiv(intermediate_size, block_i),
+            )
+            _mamba_conv1d_tiled_prefill_kernel[conv_grid](
+                *conv_args,
+                **conv_options,
+                NUM_SEQUENCES=num_sequences,
+                BLOCK_SEQ=triton.next_power_of_2(num_sequences),
+                BLOCK_I=block_i,
+                BLOCK_T=block_t,
+                num_warps=4,
+            )
+        else:
+            conv_grid = (num_sequences, triton.cdiv(intermediate_size, _CONV_BLOCK_I))
+            _mamba_conv1d_varlen_kernel[conv_grid](
+                *conv_args,
+                **conv_options,
+                INIT_ALL_TRUE=init_all_true,
+                IS_DECODE=is_decode,
+                BLOCK_I=_CONV_BLOCK_I,
+            )
 
         _linear(conv_out, x_proj_weight, None, ssm_params)
 
@@ -886,11 +1160,7 @@ def mamba_mixer(
         dt_lowrank = ssm_params[:, :time_step_rank]
         _linear(dt_lowrank, dt_proj_weight, None, dt)
 
-        scan_grid = (
-            num_sequences,
-            triton.cdiv(intermediate_size, _SCAN_BLOCK_I),
-        )
-        _mamba_selective_scan_varlen_kernel[scan_grid](
+        scan_args = (
             projected,
             conv_out,
             ssm_params,
@@ -905,7 +1175,6 @@ def mamba_mixer(
             scan_out,
             total_tokens,
             intermediate_size,
-            num_sequences,
             time_step_rank,
             params_width,
             A.stride(0),
@@ -913,18 +1182,30 @@ def mamba_mixer(
             ssm_state.stride(0) if has_cache else 0,
             ssm_state.stride(1) if has_cache else 0,
             ssm_state.stride(2) if has_cache else 0,
+        )
+        scan_options = dict(
             HAS_DT_BIAS=dt_proj_bias is not None,
             HAS_SSM_STATE=has_cache,
             HAS_QUERY_START_LOC=has_qsl,
             HAS_CACHE_INDICES=has_cache_indices,
             HAS_INITIAL_STATE_PTR=has_init_ptr,
-            INIT_ALL_TRUE=init_all_true,
-            IS_DECODE=is_decode,
             NULL_BLOCK_ID=null_block_id,
             STATE_SIZE=state_size,
             BLOCK_S=block_s,
             BLOCK_I=_SCAN_BLOCK_I,
         )
+        scan_grid = (num_sequences, triton.cdiv(intermediate_size, _SCAN_BLOCK_I))
+        if use_hopper_prefill and state_size <= 16:
+            _mamba_chunked_prefill_scan_kernel[scan_grid](
+                *scan_args, **scan_options, BLOCK_T=32, num_warps=4
+            )
+        else:
+            _mamba_selective_scan_varlen_kernel[scan_grid](
+                *scan_args,
+                **scan_options,
+                INIT_ALL_TRUE=init_all_true,
+                IS_DECODE=is_decode,
+            )
 
         _linear(scan_out, out_proj_weight, out_proj_bias, output)
 

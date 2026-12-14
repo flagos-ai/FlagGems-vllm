@@ -403,6 +403,10 @@ def get_active_wgmma_n_candidates(
     """
 
     compact_n = max_active_wgmma_n_for_1p2c(head_dim)
+    # tle.gpu.alloc requires power-of-2 shared-memory shapes; a non-power-of-2
+    # compact N (D256 -> 80) aborts the compiler, so keep only legal extents.
+    if compact_n & (compact_n - 1):
+        return (PERSISTENT_LEGACY_ACTIVE_WGMMA_N,)
     if compact_n == PERSISTENT_MAX_ACTIVE_WGMMA_N:
         return (PERSISTENT_MAX_ACTIVE_WGMMA_N, PERSISTENT_LEGACY_ACTIVE_WGMMA_N)
     if tiled_extent_eligible and compact_n > PERSISTENT_LEGACY_ACTIVE_WGMMA_N:
