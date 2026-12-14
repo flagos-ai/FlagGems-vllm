@@ -435,7 +435,7 @@ jobs:
         shell: bash --login -e -o pipefail {0}
         env:
           INSTALL_WITH_SETUP_SH: ${{ matrix.install_with_setup_sh }}
-          COMPILER: ${{ matrix.platform == 'nvidia' && 'triton' || 'keep' }}
+          COMPILER: ${{ matrix.platform == 'nvidia' && 'triton' || matrix.platform == 'iluvatar' && 'keep' || 'flagtree' }}
           SKIP_BACKEND_TEST_DEPS: "1"
         run: |
           python3 --version
