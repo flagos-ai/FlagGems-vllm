@@ -385,7 +385,9 @@ def test_mathematical_reference_and_roundtrip(request):
     # Decode independently when testing the insertion kernel on these devices.
     gather = (
         _torch_reference_dequantize_and_gather_k_cache
-        if gems.vendor_name == "thead" or _CPU_FP8_REFERENCE
+        if gems.vendor_name == "thead"
+        or _CPU_FP8_REFERENCE
+        or (gems.vendor_name == "nvidia" and not _USE_NATIVE_REFERENCE)
         else gems.dequantize_and_gather_k_cache
     )
     gather(
