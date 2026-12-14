@@ -15,7 +15,7 @@
 import math
 import os
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from threading import Lock
 from weakref import WeakKeyDictionary, ref
 
@@ -40,6 +40,11 @@ except ImportError:
     tle = None
 
 try:
+    from triton.tools.tensor_descriptor import TensorDescriptor
+except ImportError:
+    TensorDescriptor = None
+
+try:
     from triton.experimental.tle import is_tle_supported
 except ImportError:
     is_tle_supported = None
@@ -58,6 +63,11 @@ _TLE_PRIMITIVES = (
     "gpu.wgmma",
     "gpu.wgmma_wait",
 )
+
+
+@lru_cache(maxsize=16)
+def _device_capability(index):
+    return torch_device_fn.get_device_capability(index)
 
 
 def _supports_tle():
@@ -91,19 +101,21 @@ def _store_output(
     gate,
     Q_HEADS: tl.constexpr,
     KV_HEADS: tl.constexpr,
-    POS_AXIS,
-    POS_TOKEN,
-    ROPE_ROW,
-    SLOT_TOKEN,
-    CACHE_BLOCK,
-    CACHE_HEAD,
-    CACHE_TOKEN,
-    CACHE_DIM,
+    POS_AXIS: tl.constexpr,
+    POS_TOKEN: tl.constexpr,
+    ROPE_ROW: tl.constexpr,
+    SLOT_TOKEN: tl.constexpr,
+    CACHE_BLOCK: tl.constexpr,
+    CACHE_HEAD: tl.constexpr,
+    CACHE_TOKEN: tl.constexpr,
+    CACHE_DIM: tl.constexpr,
     CACHE_BLOCK_SIZE: tl.constexpr,
     SECTION_Y: tl.constexpr,
     SECTION_Z: tl.constexpr,
     EPS: tl.constexpr,
     BM: tl.constexpr,
+    NARROW_ROPE: tl.constexpr,
+    RAW_ONLY: tl.constexpr,
 ):
     dims = tl.arange(0, 256)
     raw = acc.to(tl.bfloat16)
@@ -120,7 +132,7 @@ def _store_output(
     else:
         is_key = (packed_head >= 2 * Q_HEADS) & (packed_head < 2 * Q_HEADS + KV_HEADS)
         is_value = packed_head >= 2 * Q_HEADS + KV_HEADS
-        if is_value:
+        if RAW_ONLY or is_value:
             result = raw
         else:
             # Match the BF16 projection and RMSNorm rounding boundaries.
@@ -146,11 +158,15 @@ def _store_output(
                 1,
                 tl.where((frequency % 3 == 2) & (frequency < 3 * SECTION_Z), 2, 0),
             )
+            if 2 * POS_AXIS >= 1 << 31:
+                axis = axis.to(tl.int64)
             pos = tl.load(
                 positions + axis[None, :] * POS_AXIS + rows[:, None] * POS_TOKEN,
                 mask=valid[:, None],
                 other=0,
             )
+            if NARROW_ROPE:
+                pos = pos.to(tl.int32)
             rope_offset = pos * ROPE_ROW + frequency[None, :]
             cos = tl.load(rope + rope_offset).to(tl.float32)
             sin = tl.load(rope + rope_offset + 32).to(tl.float32)
@@ -174,14 +190,24 @@ def _store_output(
                 mask=valid[:, None],
             )
             slot = tl.load(slots + rows * SLOT_TOKEN, mask=valid, other=-1)
+            if (KV_HEADS - 1) * CACHE_HEAD >= 1 << 31:
+                head = head.to(tl.int64)
+            # Select the base separately so a large V offset is never
+            # folded into a 32-bit vector multiply by the MP31 backend.
+            if 511 * CACHE_DIM >= 1 << 31:
+                cache_base = tl.where(is_value, cache + 256 * CACHE_DIM, cache)
+                col_offset = dims.to(tl.int64) * CACHE_DIM
+            else:
+                cache_base = cache
+                col_offset = (dims + tl.where(is_value, 256, 0)) * CACHE_DIM
             cache_offset = (
                 (slot // CACHE_BLOCK_SIZE)[:, None] * CACHE_BLOCK
                 + head * CACHE_HEAD
                 + (slot % CACHE_BLOCK_SIZE)[:, None] * CACHE_TOKEN
-                + (dims[None, :] + tl.where(is_value, 256, 0)) * CACHE_DIM
+                + col_offset[None, :]
             )
             tl.store(
-                cache + cache_offset, result, mask=((valid) & (slot >= 0))[:, None]
+                cache_base + cache_offset, result, mask=((valid) & (slot >= 0))[:, None]
             )
         else:
             tl.store(
@@ -196,6 +222,9 @@ def _store_output(
 
 @triton.jit(do_not_specialize=["rank"])
 def _single_kernel(
+    hidden_desc,
+    inbox_desc,
+    weight_desc,
     hidden,
     weight,
     inbox,
@@ -220,14 +249,14 @@ def _single_kernel(
     H: tl.constexpr,
     Q_HEADS: tl.constexpr,
     KV_HEADS: tl.constexpr,
-    POS_AXIS,
-    POS_TOKEN,
-    ROPE_ROW,
-    SLOT_TOKEN,
-    CACHE_BLOCK,
-    CACHE_HEAD,
-    CACHE_TOKEN,
-    CACHE_DIM,
+    POS_AXIS: tl.constexpr,
+    POS_TOKEN: tl.constexpr,
+    ROPE_ROW: tl.constexpr,
+    SLOT_TOKEN: tl.constexpr,
+    CACHE_BLOCK: tl.constexpr,
+    CACHE_HEAD: tl.constexpr,
+    CACHE_TOKEN: tl.constexpr,
+    CACHE_DIM: tl.constexpr,
     CACHE_BLOCK_SIZE: tl.constexpr,
     SECTION_Y: tl.constexpr,
     SECTION_Z: tl.constexpr,
@@ -241,39 +270,41 @@ def _single_kernel(
     USE_TLE: tl.constexpr,
     HEADS_PER_TILE: tl.constexpr,
     DYNAMIC_COMPUTE: tl.constexpr,
+    STAGES: tl.constexpr,
 ):
+    tl.static_assert(STAGES == 1 or (STAGES == 2 and HEADS_PER_TILE == 2))
     tl.static_assert(CHUNK_ROWS % BM == 0)
     tl.static_assert(not USE_TLE or (L % BM == 0 and H % BK == 0))
     tl.static_assert(HEADS_PER_TILE == 1 or (DYNAMIC_COMPUTE and USE_TLE))
     if USE_TLE:
         a_slots = tle.gpu.alloc(
-            (1, BM, BK),
+            (STAGES, BM, BK),
             tl.bfloat16,
             scope=tle.gpu.smem,
             nv_mma_shared_layout=True,
         )
         b_slots = tle.gpu.alloc(
-            (1, 256, BK),
+            (STAGES, 256, BK),
             tl.bfloat16,
             scope=tle.gpu.smem,
             nv_mma_shared_layout=True,
         )
         if HEADS_PER_TILE == 2:
             b_next = tle.gpu.alloc(
-                (1, 256, BK),
+                (STAGES, 256, BK),
                 tl.bfloat16,
                 scope=tle.gpu.smem,
                 nv_mma_shared_layout=True,
             )
             pipe = tle.pipe(
-                capacity=1,
+                capacity=STAGES,
                 scope="cta",
                 a=a_slots,
                 b=b_slots,
                 next_b=b_next,
             )
         else:
-            pipe = tle.pipe(capacity=1, scope="cta", a=a_slots, b=b_slots)
+            pipe = tle.pipe(capacity=STAGES, scope="cta", a=a_slots, b=b_slots)
         writer = pipe.writer()
         reader = pipe.reader()
     GRID: tl.constexpr = COMM + COMPUTE
@@ -287,6 +318,16 @@ def _single_kernel(
     PADDED_L: tl.constexpr = M_TILES * BM
     CHUNKS: tl.constexpr = tl.cdiv(PADDED_L, CHUNK_ROWS)
     PACKED_HEADS: tl.constexpr = 2 * (Q_HEADS + KV_HEADS)
+    # Pair Q with gate and K with V so one accumulator can be stored
+    # before the norm. Short TP2 shards prefer adjacent weight reads.
+    PAIR_KV: tl.constexpr = STAGES == 2 and (TP == 4 or L >= 8192)
+    NARROW_ROWS: tl.constexpr = (
+        PAIR_KV
+        and TP * L * Q_HEADS * 256 < 1 << 31
+        and TP * L * KV_HEADS * 256 < 1 << 31
+        and TP * L * POS_TOKEN + 2 * POS_AXIS < 1 << 31
+        and TP * L * SLOT_TOKEN < 1 << 31
+    )
     if lane < COMM:
         _send_shards(
             hidden,
@@ -338,8 +379,17 @@ def _single_kernel(
                 # Adjacent CTAs share a weight tile across rows.
                 shard_row = (task % M_TILES) * BM
                 packed_head = task // M_TILES * HEADS_PER_TILE
+                if PAIR_KV:
+                    pair = packed_head // 2
+                    packed_head = tl.where(pair < Q_HEADS, packed_head, Q_HEADS + pair)
+                    second_head = packed_head + tl.where(pair < Q_HEADS, 1, KV_HEADS)
+                else:
+                    second_head = packed_head + 1
                 shard_rows = shard_row + tl.arange(0, BM)
-                rows = owner.to(tl.int64) * L + shard_rows
+                if NARROW_ROWS:
+                    rows = owner * L + shard_rows
+                else:
+                    rows = owner.to(tl.int64) * L + shard_rows
                 valid = shard_rows < L
                 if owner != rank:
                     _wait_chunk(
@@ -359,46 +409,83 @@ def _single_kernel(
                 if HEADS_PER_TILE == 2:
                     next_acc = tl.full((BM, 256), 0, tl.float32)
                 if USE_TLE:
-                    # Keep a single live shared slot per persistent CTA. MP31
-                    # must retire SQMMA reads before reusing this tile.
-                    for step in tl.range(0, k_tiles, num_stages=1):
-                        slot = writer.acquire(phase + step)
-                        inner = step * BK + tl.arange(0, BK)
-                        tle.gpu.copy(
-                            source
-                            + shard_rows.to(tl.int64)[:, None] * H
-                            + inner[None, :],
-                            slot.a,
-                            (BM, BK),
-                        )
-                        tle.gpu.copy(
-                            weight + cols[:, None] * H + inner[None, :],
-                            slot.b,
-                            (256, BK),
-                        )
-                        if HEADS_PER_TILE == 2:
-                            tle.gpu.copy(
-                                weight + (cols[:, None] + 256) * H + inner[None, :],
-                                slot.next_b,
-                                (256, BK),
+                    # Issue both weight transfers first, then pull the activation
+                    # from the local shard or the ready peer inbox.
+                    lead: tl.constexpr = STAGES - 1
+                    for step in tl.range(0, k_tiles + lead, num_stages=1):
+                        if STAGES == 1 or step < k_tiles:
+                            slot = writer.acquire(phase + step)
+                            inner = step * BK + tl.arange(0, BK)
+                            if STAGES == 2:
+                                tle.gpu.copy(
+                                    weight_desc,
+                                    slot.b,
+                                    (256, BK),
+                                    (packed_head * 256, step * BK),
+                                )
+                                tle.gpu.copy(
+                                    weight_desc,
+                                    slot.next_b,
+                                    (256, BK),
+                                    (second_head * 256, step * BK),
+                                )
+                                if owner == rank:
+                                    tle.gpu.copy(
+                                        hidden_desc,
+                                        slot.a,
+                                        (BM, BK),
+                                        (shard_row, step * BK),
+                                    )
+                                else:
+                                    tle.gpu.copy(
+                                        inbox_desc,
+                                        slot.a,
+                                        (BM, BK),
+                                        (owner * PADDED_L + shard_row, step * BK),
+                                    )
+                            else:
+                                tle.gpu.copy(
+                                    source
+                                    + shard_rows.to(tl.int64)[:, None] * H
+                                    + inner[None, :],
+                                    slot.a,
+                                    (BM, BK),
+                                )
+                                tle.gpu.copy(
+                                    weight + cols[:, None] * H + inner[None, :],
+                                    slot.b,
+                                    (256, BK),
+                                )
+                                if HEADS_PER_TILE == 2:
+                                    tle.gpu.copy(
+                                        weight
+                                        + (cols[:, None] + 256) * H
+                                        + inner[None, :],
+                                        slot.next_b,
+                                        (256, BK),
+                                    )
+                            writer.commit(phase + step)
+                        if STAGES == 1 or step >= lead:
+                            read_step = phase + step - lead
+                            ready = reader.wait(read_step)
+                            acc = tle.gpu.wgmma(
+                                ready.slot.a, ready.slot.b, acc, trans_b=True
                             )
-                        writer.commit(phase + step)
-                        read_step = phase + step
-                        ready = reader.wait(read_step)
-                        acc = tle.gpu.wgmma(
-                            ready.slot.a, ready.slot.b, acc, trans_b=True
-                        )
-                        if HEADS_PER_TILE == 2:
-                            next_acc = tle.gpu.wgmma(
-                                ready.slot.a,
-                                ready.slot.next_b,
-                                next_acc,
-                                trans_b=True,
-                            )
-                        acc = tle.gpu.wgmma_wait(0, acc)
-                        if HEADS_PER_TILE == 2:
-                            next_acc = tle.gpu.wgmma_wait(0, next_acc)
-                        reader.release(read_step)
+                            if HEADS_PER_TILE == 2:
+                                next_acc = tle.gpu.wgmma(
+                                    ready.slot.a,
+                                    ready.slot.next_b,
+                                    next_acc,
+                                    trans_b=True,
+                                )
+                            acc = tle.gpu.wgmma_wait(0, acc)
+                            if HEADS_PER_TILE == 2:
+                                next_acc = tle.gpu.wgmma_wait(0, next_acc)
+                            if STAGES == 2:
+                                # TME can overwrite a stage before other warps finish
+                                # consuming its SQMMA inputs. Retire the full CTA first.
+                                tl.debug_barrier()
+                            reader.release(read_step)
                     phase += k_tiles
                 else:
                     for k_tile in range(k_tiles):
@@ -416,16 +503,21 @@ def _single_kernel(
                             other=0,
                         )
                         acc = tl.dot(a, b, acc)
-                if HEADS_PER_TILE == 2:
+                if PAIR_KV:
+                    head_tiles = (next_acc, acc)
+                    heads = (second_head, packed_head)
+                elif HEADS_PER_TILE == 2:
                     head_tiles = (acc, next_acc)
+                    heads = (packed_head, second_head)
                 else:
                     head_tiles = (acc,)
+                    heads = (packed_head,)
                 for index in tl.static_range(0, HEADS_PER_TILE):
                     _store_output(
                         head_tiles[index],
                         rows,
                         valid,
-                        packed_head + index,
+                        heads[index],
                         positions,
                         q_norm,
                         k_norm,
@@ -451,6 +543,8 @@ def _single_kernel(
                         SECTION_Z,
                         EPS,
                         BM,
+                        STAGES == 2,
+                        PAIR_KV and index == 0,
                     )
                 if DYNAMIC_COMPUTE:
                     position = (
@@ -477,16 +571,20 @@ class _Plan:
     dynamic_compute: bool
     local_work: int
 
-    @property
+    @cached_property
     def geometry(self):
         chunks = triton.cdiv(self.padded_rows, self.chunk_rows)
         return self.comm, chunks, self.compute, self.local_work, self.dynamic_compute
 
 
 def _plan(hidden, weight, tp, packed_heads):
-    local_tokens, hidden_size = hidden.shape
+    aligned = (hidden.data_ptr() | weight.data_ptr()) % 16 == 0
+    return _plan_for_shape(*hidden.shape, tp, packed_heads, aligned, _supports_tle())
+
+
+@lru_cache(maxsize=128)
+def _plan_for_shape(local_tokens, hidden_size, tp, packed_heads, aligned, has_tle):
     tokens = local_tokens * tp
-    has_tle = _supports_tle()
 
     # Fix the workspace geometry from group-wide shapes. Rank-local
     # alignment only selects the load implementation inside the launch.
@@ -497,25 +595,21 @@ def _plan(hidden, weight, tp, packed_heads):
     programs = 60
     if dynamic_compute:
         block_m, block_k, warps = 128, 64, 8
-        chunk_rows, comm_limit = 128, 8 if tp == 2 else 16
+        # Four senders leave more MPs for short projections. Long TP4
+        # shards need more fan-out bandwidth to feed the remote queue.
+        chunk_rows, comm_limit = 128, 16 if tp == 4 and local_tokens >= 4096 else 4
     elif large_tile:
         block_m, block_k, warps = 64, 128, 8
         chunk_rows, comm_limit, compute_limit = 128, 16, 104
     else:
         block_m, block_k, warps = 32 if tokens >= 512 else 16, 64, 4
         chunk_rows, comm_limit, compute_limit = 4 * block_m, 24, 96
-    use_tle = (
-        has_tle
-        and tokens >= 512
-        and local_tokens % block_m == 0
-        and hidden.data_ptr() % 16 == 0
-        and weight.data_ptr() % 16 == 0
-    )
+    use_tle = has_tle and tokens >= 512 and local_tokens % block_m == 0 and aligned
     m_tiles = triton.cdiv(local_tokens, block_m)
     local_work = m_tiles * packed_heads
-    # Share each activation tile between two heads only if the local shard
-    # still has enough independent tasks for the whole persistent grid.
-    pair_heads = dynamic_compute and use_tle and local_work >= 2 * programs
+    # Each pair shares an activation tile. With at least one head per
+    # program, even a partial first wave can overlap with remote work.
+    pair_heads = dynamic_compute and use_tle and local_work >= programs
     heads_per_tile = 2 if pair_heads else 1
     if pair_heads:
         warps = 16
@@ -606,7 +700,7 @@ class MegaPreAttentionWorkspace:
                 "MegaPreAttention workspace is closed or belongs to another group/device"
             )
         capturing = torch_device_fn.is_current_stream_capturing()
-        stream = torch_device_fn.current_stream(device)
+        stream = torch_device_fn.current_stream(device.index)
         if not capturing and self._stream is not None and self._stream != stream:
             raise RuntimeError(
                 "use a separate MegaPreAttention workspace for each execution stream"
@@ -653,7 +747,7 @@ class MegaPreAttentionWorkspace:
             self._captured = True
         # Each sender waits for peer entry into this invocation before its
         # first store. Ordered streams retire all reads of the previous shape.
-        return self._inbox[:elements].view(-1, width), counters
+        return self._inbox, counters, stream
 
     def close(self):
         """Collectively release this lane after its last replay and graph reset."""
@@ -684,6 +778,89 @@ def release_workspace(group, device):
     if lanes and device in lanes:
         lanes[device].close()
         del lanes[device]
+
+
+def _descriptor(tensors, index, plan, tp):
+    # The kernel takes local hidden, gathered inbox and packed weight in order.
+    source = tensors[(0, 2, 1)[index]]
+    if index == 1:
+        width = tensors[0].shape[1]
+        source = source[: tp * plan.padded_rows * width].view(-1, width)
+    rows = 256 if index == 2 else plan.block_m
+    return TensorDescriptor.from_tensor(source, [rows, plan.block_k])
+
+
+def _descriptors(tensors, plan, tp, pipelined):
+    if not pipelined:
+        return tensors[0], tensors[2], tensors[1]
+    return tuple(_descriptor(tensors, i, plan, tp) for i in range(3))
+
+
+def _cached_runner(compiled, grid, plan, tp, pipelined):
+    run = compiled[grid]
+    launcher = getattr(compiled, "run", None)
+    # FlagTree's generic launcher expands the full signature on every call.
+    # Specialize only its flat MUSA TME ABI with no scratch or debugger args.
+    signature = getattr(launcher, "_signature_types", ()) or ()
+    fast = (
+        pipelined
+        and len(signature) >= 3
+        and all(str(t).startswith("tensordesc<") for t in signature[:3])
+        and hasattr(launcher, "_expand_tensordesc_arg")
+        and not getattr(launcher, "_debug_enabled", True)
+        and not getattr(launcher, "_has_structured_args", True)
+        and getattr(launcher, "global_scratch_size", None) == 0
+        and hasattr(launcher, "launch")
+        and hasattr(getattr(triton, "knobs", None), "runtime")
+    )
+    cached = (None, None)
+
+    def submit(tensors, pointers, params, stream):
+        nonlocal cached
+        if (
+            not fast
+            or not hasattr(stream, "musa_stream")
+            or getattr(_single_kernel, "launch_metadata", None)
+        ):
+            return run(*_descriptors(tensors, plan, tp, pipelined), *tensors, *params)
+        # Shape, type and dense strides are fixed by the validated plan.
+        # Retain only the encoded host descriptors, never their input tensors.
+        addresses, values = cached
+        if addresses != pointers[:3]:
+            encoded = []
+            for i, index in enumerate((0, 2, 1)):
+                if addresses is not None and addresses[index] == pointers[index]:
+                    encoded.extend(values[5 * i : 5 * i + 5])
+                    continue
+                desc = _descriptor(tensors, i, plan, tp)
+                args, owner = launcher._expand_tensordesc_arg(desc, signature[i], i)
+                if (
+                    len(args) != 5
+                    or args[0] is not owner
+                    or not hasattr(owner, "tme_desc_cpu_ptr")
+                ):
+                    return run(
+                        *_descriptors(tensors, plan, tp, pipelined), *tensors, *params
+                    )
+                encoded.extend(args)
+            values = tuple(encoded)
+            cached = (pointers[:3], values)
+        runtime = triton.knobs.runtime
+        handle = stream.musa_stream
+        return launcher.launch(
+            *grid,
+            handle,
+            compiled.function,
+            compiled.packed_metadata,
+            compiled.launch_metadata(grid, handle),
+            runtime.launch_enter_hook,
+            runtime.launch_exit_hook,
+            *values,
+            *pointers,
+            *params,
+        )
+
+    return submit
 
 
 def megapreattention(
@@ -807,9 +984,9 @@ def megapreattention(
             "kv_cache must have shape [blocks, local_kv_heads, block_size, 2 * head_dim]"
         )
 
-    with torch_device_fn.device(device):
+    with torch_device_fn.device(device.index):
         if (
-            torch_device_fn.get_device_capability(device) < (3, 1)
+            _device_capability(device.index) < (3, 1)
             or symm.get_backend(device) != "MUSA"
         ):
             raise NotImplementedError(
@@ -823,7 +1000,7 @@ def megapreattention(
             if device not in lanes:
                 lanes.setdefault(device, MegaPreAttentionWorkspace(group, device))
             workspace = lanes[device]
-        inbox, counters = workspace._prepare(
+        inbox, counters, stream = workspace._prepare(
             group,
             device,
             plan.padded_rows,
@@ -835,6 +1012,16 @@ def megapreattention(
         key = hidden.new_empty((tokens, kv_heads * head_dim))
         value = torch.empty_like(key)
         gate = hidden.new_empty((tokens, q_heads, head_dim))
+        # Keep pointer loads and 64-bit RoPE offsets for large/strided
+        # tables. Narrow offsets avoid an MP31 address-codegen issue with
+        # two live weight tiles. Check the actual span, including padding.
+        pipelined = (
+            TensorDescriptor is not None
+            and plan.heads_per_tile == 2
+            and max(weight.shape[0], hidden_size, tp * plan.padded_rows) <= 1 << 20
+            and (cos_sin_cache.shape[0] - 1) * cos_sin_cache.stride(0) + rotary_dim
+            <= 1 << 31
+        )
         tensors = (
             hidden,
             weight,
@@ -879,6 +1066,7 @@ def megapreattention(
             use_tle,
             plan.heads_per_tile,
             plan.dynamic_compute,
+            2 if pipelined else 1,
         )
         # MP31 specializes on pointer alignment and aliases. Cache one runner
         # per workspace for the common aligned, non-aliasing signature. It
@@ -893,16 +1081,21 @@ def megapreattention(
         )
         previous, run = workspace._last_launch
         if cacheable and previous == params:
-            run(*tensors, *params)
+            run(tensors, pointers, params, stream)
         else:
             grid = (plan.comm + plan.compute, 1, 1)
             compiled = _single_kernel[grid](
+                *_descriptors(tensors, plan, tp, pipelined),
                 *tensors,
                 *params,
                 num_warps=warps,
                 num_stages=1,
                 extern_libs=TRANSPORT_EXTERN_LIBS,
+                # MP31 LLC optimizations can miscompile multi-stage TLE pipes.
+                **({"enable_llc_opt": False} if pipelined else {}),
             )
             if cacheable and compiled is not None:
-                workspace._last_launch = params, compiled[grid]
+                workspace._last_launch = params, _cached_runner(
+                    compiled, grid, plan, tp, pipelined
+                )
     return query, key, value, gate

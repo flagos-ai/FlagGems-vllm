@@ -150,11 +150,13 @@ def _send_shards(
             for step in tl.static_range(1, TP):
                 peer = (rank + step) % TP
                 inbox_address = tl.load(inbox_ptrs + peer)
-                # Each peer mapping starts on a page boundary.
-                inbox_address = tl.multiple_of(inbox_address, 16)
-                inbox = inbox_address.to(tl.pointer_type(tl.bfloat16))
+                # Annotate the pointer after the integer cast to keep vector
+                # stores. Peer pages, shard and block offsets are 8-aligned.
+                inbox = tl.multiple_of(
+                    inbox_address.to(tl.pointer_type(tl.bfloat16)), 16
+                )
                 tl.store(
-                    inbox + dst_elements,
+                    tl.max_contiguous(tl.multiple_of(inbox + dst_elements, 8), 8),
                     payload,
                     mask=in_chunk & (local_elements < PADDED_L * H),
                 )

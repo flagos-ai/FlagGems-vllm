@@ -327,7 +327,7 @@ def independent_reference(inputs, rope, reference_group=None):
     return _reference_postprocess(inputs, rope, qkv)
 
 
-def _reference_postprocess(inputs, rope, qkv):
+def _reference_postprocess(inputs, rope, qkv, *, round_norm=True):
     c, t = inputs.config, inputs.positions.shape[1]
     qgate, key, value = qkv.split((2 * c.q_size, c.kv_size, c.kv_size), dim=-1)
     query, gate = qgate.view(t, c.num_q_heads, 2 * c.head_dim).chunk(2, dim=-1)
@@ -335,7 +335,9 @@ def _reference_postprocess(inputs, rope, qkv):
     def normalize(x, weight):
         x = x.float()
         x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + c.eps)
-        return (x * (weight.float() + 1)).to(torch.bfloat16)
+        x = x * (weight.float() + 1)
+        # The MUSA vLLM fused norm + MRoPE baseline keeps FP32 until rotary.
+        return x.to(torch.bfloat16) if round_norm else x
 
     query = normalize(query, inputs.q_norm).reshape(t, c.q_size)
     key = normalize(key.view(t, c.num_kv_heads, c.head_dim), inputs.k_norm)
