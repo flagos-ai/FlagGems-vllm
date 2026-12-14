@@ -1,0 +1,3272 @@
+{
+ "_environment": {
+  "hardware": {
+   "gpu": {
+    "name": "NVIDIA H100 80GB HBM3",
+    "uuid": "05960b9f-89b5-be58-4252-07efd88797ae",
+    "total_memory_bytes": 84942979072,
+    "total_memory_gib": 79.11,
+    "compute_capability": "9.0",
+    "multiprocessor_count": 132,
+    "cuda_device_index": 0,
+    "driver_version": "535.161.08"
+   },
+   "cpu_model": "Intel(R) Xeon(R) Platinum 8468",
+   "cpu_architecture": "x86_64",
+   "cpu_socket_count": 2,
+   "physical_cpu_core_count": 96,
+   "logical_cpu_count": 192,
+   "cpu_threads_per_core": 2,
+   "numa_node_count": 2,
+   "process_cpu_affinity_count": 192,
+   "hypervisor_vendor": null
+  },
+  "software": {
+   "os": "Linux",
+   "os_release": "5.15.0-105-generic",
+   "machine": "x86_64",
+   "python": "3.12.13",
+   "packages": {
+    "torch": "2.13.0",
+    "triton": "3.7.1",
+    "vllm": "0.32.0",
+    "sglang": null
+   },
+   "torch_cuda_version": "13.0",
+   "nvcc_version": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Aug_20_01:58:59_PM_PDT_2025\nCuda compilation tools, release 13.0, V13.0.88\nBuild cuda_13.0.r13.0/compiler.36424714_0",
+   "ncu_version": "NVIDIA (R) Nsight Compute Command Line Profiler\nCopyright (c) 2018-2026 NVIDIA Corporation\nVersion 2026.3.1.0 (build 38829034) (public-release)"
+  },
+  "environment_variables": {
+   "CUDA_VISIBLE_DEVICES": "0",
+   "CUDA_DEVICE_ORDER": null
+  },
+  "reference_chip": "H100"
+ },
+ "_scaling_factors": {
+  "reference_chip": "H100",
+  "source_specs": "hardware_specs.json",
+  "chips": [
+   {
+    "vendor": "nvidia",
+    "chip": "H800",
+    "measured": {
+     "bandwidth_gbps": 1.0,
+     "tensor": {
+      "bf16": 1.0,
+      "fp16": 0.95861,
+      "fp32": 1.0,
+      "tf32": 1.037078,
+      "int8": 1.012001,
+      "fp64": 0.016979,
+      "fp8": 0.953978
+     },
+     "vector": {
+      "bf16": 1.00015,
+      "fp16": 1.00015,
+      "fp32": 1.007437,
+      "int8": 0.9997,
+      "fp64": 0.034124,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "nvidia",
+    "chip": "H100",
+    "measured": {
+     "bandwidth_gbps": 1.0,
+     "tensor": {
+      "bf16": 1.0,
+      "fp16": 1.0,
+      "fp32": 1.0,
+      "tf32": 1.0,
+      "int8": 1.0,
+      "fp64": 1.0,
+      "fp8": 1.0
+     },
+     "vector": {
+      "bf16": 1.0,
+      "fp16": 1.0,
+      "fp32": 1.0,
+      "int8": 1.0,
+      "fp64": 1.0,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "thead",
+    "chip": "PPU-ZW810E",
+    "measured": {
+     "bandwidth_gbps": 0.66226,
+     "tensor": {
+      "bf16": 0.133197,
+      "fp16": 0.136763,
+      "fp32": 0.561111,
+      "tf32": 0.124446,
+      "int8": 0.114325,
+      "fp64": 0.112063,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.818645,
+      "fp16": 0.829287,
+      "fp32": 0.420094,
+      "int8": 0.198592,
+      "fp64": 0.208645,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "enflame",
+    "chip": "S60",
+    "measured": {
+     "bandwidth_gbps": 0.150341,
+     "tensor": {
+      "bf16": 0.135387,
+      "fp16": 0.138772,
+      "fp32": 0.672634,
+      "tf32": null,
+      "int8": 0.136002,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.026229,
+      "fp16": 0.026229,
+      "fp32": 0.029747,
+      "int8": 0.013334,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "ascend",
+    "chip": "Ascend910B4",
+    "measured": {
+     "bandwidth_gbps": 0.389412,
+     "tensor": {
+      "bf16": 0.035172,
+      "fp16": 0.035917,
+      "fp32": 0.416872,
+      "tf32": null,
+      "int8": 0.035266,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.02488,
+      "fp16": 0.031175,
+      "fp32": 0.025194,
+      "int8": 0.004719,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "metax",
+    "chip": "C550",
+    "measured": {
+     "bandwidth_gbps": 0.472539,
+     "tensor": {
+      "bf16": 0.285784,
+      "fp16": 0.285786,
+      "fp32": 0.816461,
+      "tf32": 0.275671,
+      "int8": 0.294509,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.041667,
+      "fp16": 0.136091,
+      "fp32": 0.546062,
+      "int8": 0.06802,
+      "fp64": 0.073448,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "kunlunxin",
+    "chip": "P800",
+    "measured": {
+     "bandwidth_gbps": 0.206687,
+     "tensor": {
+      "bf16": 0.032282,
+      "fp16": 0.033095,
+      "fp32": null,
+      "tf32": 0.064397,
+      "int8": null,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.017536,
+      "fp16": 0.036571,
+      "fp32": 0.038549,
+      "int8": 0.000899,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "mthreads",
+    "chip": "MTT-S5000",
+    "measured": {
+     "bandwidth_gbps": 0.42387,
+     "tensor": {
+      "bf16": 0.46863,
+      "fp16": 0.479161,
+      "fp32": 0.585391,
+      "tf32": 0.46622,
+      "int8": 0.469014,
+      "fp64": 0.229787,
+      "fp8": 0.481298
+     },
+     "vector": {
+      "bf16": 0.285072,
+      "fp16": 0.284922,
+      "fp32": 0.257247,
+      "int8": 0.094988,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "hygon",
+    "chip": "BW1000",
+    "measured": {
+     "bandwidth_gbps": 0.473529,
+     "tensor": {
+      "bf16": 0.494279,
+      "fp16": 0.504655,
+      "fp32": 1.253704,
+      "tf32": 0.492998,
+      "int8": 0.496474,
+      "fp64": 0.492561,
+      "fp8": 0.256008
+     },
+     "vector": {
+      "bf16": 0.110012,
+      "fp16": 0.454736,
+      "fp32": 0.230536,
+      "int8": 0.114091,
+      "fp64": 0.492038,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "iluvatar",
+    "chip": "BI-V150",
+    "measured": {
+     "bandwidth_gbps": 0.356378,
+     "tensor": {
+      "bf16": 0.220302,
+      "fp16": 0.224962,
+      "fp32": 0.940123,
+      "tf32": null,
+      "int8": 0.395769,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.461331,
+      "fp16": 0.469424,
+      "fp32": 0.232509,
+      "int8": 0.119859,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   }
+  ]
+ },
+ "run_kda_projection_overlap": {
+  "label": {
+   "vllm": "0.32.0"
+  },
+  "native_api": "vllm.models.kimi_k3.nvidia.low_latency_gemm.run_kda_projection_overlap",
+  "_collection": {
+   "reference_chip": "H100",
+   "native_api": "vllm.models.kimi_k3.nvidia.low_latency_gemm.run_kda_projection_overlap",
+   "seed": 42,
+   "graph": false,
+   "warmup_calls": 10,
+   "timed_calls": 50,
+   "timing_device": "CUDA Event",
+   "aggregation": "mean",
+   "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+   "aux_stream": true,
+   "source_sha256": {
+    "native_source_sha256": "18e90078407b02dbb94a8f7a4034e14d66cdc2b0edec0bbf0f3943919debbdaf",
+    "fixture_sha256": "22a96ef7b3550a4ed4fd69b5c460b1a01555a24ecd7116378e0b409b1d8cb23e"
+   },
+   "ncu_report_sha256": "c65555fbdce278d613e087da7eea27eeecdfe3943bc43b8e21e91b9590874a49",
+   "event_samples_sha256": "eba621eb1846034214d130041599e27c19d895ceebf5ad9f08333117e9693bf3",
+   "bottleneck_rule": "argmax(U_cuda,U_tensor,U_mem), each the arithmetic mean over all kernels in one native call, following tools/collect_baseline_nvidia.py."
+  },
+  "shapes": {
+   "[1, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         1,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         1,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         1,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         1,
+         12
+        ],
+        "stride": [
+         140,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 1,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 97.78303921222687,
+     "latency_ms": 0.09778303921222686,
+     "F_cuda": 92530516.0,
+     "F_tensor": 3145728.0,
+     "B_mem": 92471808.0,
+     "U_cuda": 3.3832780000000002,
+     "U_tensor": 0.07053766666666667,
+     "U_mem": 29.990075,
+     "U_bottle_neck": 29.990075,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "kernel_cutlass_kernel_vllmmodel_executorkernelslinearcute_dsl_skinny_gemmCuteSkinnyGemm_object_at__tensorptrbf16gmemalign16o1div512i64div81_tensorptrbf16gmemalign16odiv4div512i64div81_ten_0",
+       "grid_size": "(1536, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M1:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.128,
+       "F_cuda": 90255360.0,
+       "F_tensor": 0.0,
+       "B_mem": 90042112.0,
+       "U_cuda": 7.550601,
+       "U_tensor": 0.020325,
+       "U_mem": 74.467945,
+       "T_us": 78.24029147455998
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodel_executorkernelslinearcute_dsl_skinny_gemmCuteSkinnyGemm_object_at__tensorptrbf16gmemalign16o1div1792i64div81_tensorptrbf16gmemalign16odiv1792i64div81_tenso_0",
+       "grid_size": "(140, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M1:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.832,
+       "F_cuda": 2227540.0,
+       "F_tensor": 0.0,
+       "B_mem": 2027264.0000000002,
+       "U_cuda": 2.192315,
+       "U_tensor": 0.048718,
+       "U_mem": 12.622737,
+       "T_us": 10.4643791077578
+      },
+      {
+       "name": "void fused_a_gemm_kernel<1, 1536, 128, 16, 8, 128, 1>(__nv_bfloat16 *, const __nv_bfloat16 *, const __nv_bfloat16 *, int, int)",
+       "grid_size": "(96, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M1:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.192,
+       "F_cuda": 47616.0,
+       "F_tensor": 3145728.0,
+       "B_mem": 402432.0,
+       "U_cuda": 0.406918,
+       "U_tensor": 0.14257,
+       "U_mem": 2.879543,
+       "T_us": 9.078368629909086
+      }
+     ],
+     "ncu_time_us": 45.152,
+     "bandwidth_gbps": 2048.0113394755494,
+     "cuda_tflops": 2.0493115698086464,
+     "tensor_tflops": 0.06966973777462793,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[2, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         2,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         2,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         2,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         2,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 2,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 91.38815969228745,
+     "latency_ms": 0.09138815969228745,
+     "F_cuda": 186402752.0,
+     "F_tensor": 0.0,
+     "B_mem": 92648192.0,
+     "U_cuda": 5.510960333333333,
+     "U_tensor": 0.019172333333333333,
+     "U_mem": 31.727092333333335,
+     "U_bottle_neck": 31.727092333333335,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "kernel_cutlass_kernel_vllmmodel_executorkernelslinearcute_dsl_skinny_gemmCuteSkinnyGemm_object_at__tensorptrbf16gmemalign16o2div512i64div81_tensorptrbf16gmemalign16odiv3div512i64div81_ten_0",
+       "grid_size": "(2048, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M2:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 34.08,
+       "F_cuda": 180641792.0,
+       "F_tensor": 0.0,
+       "B_mem": 90151168.0,
+       "U_cuda": 12.740013,
+       "U_tensor": 0.057517,
+       "U_mem": 79.045979,
+       "T_us": 73.01454619076229
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o2716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16gm_0",
+       "grid_size": "(144, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M2:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.928,
+       "F_cuda": 4777920.0,
+       "F_tensor": 0.0,
+       "B_mem": 2098688.0,
+       "U_cuda": 2.822206,
+       "U_tensor": 0.0,
+       "U_mem": 12.809375,
+       "T_us": 10.557971937443561
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o21281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmema_0",
+       "grid_size": "(192, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M2:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 3.648,
+       "F_cuda": 983040.0,
+       "F_tensor": 0.0,
+       "B_mem": 398336.0,
+       "U_cuda": 0.970662,
+       "U_tensor": 0.0,
+       "U_mem": 3.325923,
+       "T_us": 7.815641564081597
+      }
+     ],
+     "ncu_time_us": 42.656,
+     "bandwidth_gbps": 2171.984996249062,
+     "cuda_tflops": 4.369906976744186,
+     "tensor_tflops": 0.0,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[3, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         3,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         3,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         3,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         3,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 3,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 91.58079996705055,
+     "latency_ms": 0.09158079996705056,
+     "F_cuda": 8641440.0,
+     "F_tensor": 704643072.0,
+     "B_mem": 93296640.0,
+     "U_cuda": 1.4255510000000002,
+     "U_tensor": 0.8422406666666666,
+     "U_mem": 30.444112,
+     "U_bottle_neck": 30.444112,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M3:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 35.488,
+       "F_cuda": 0.0,
+       "F_tensor": 704643072.0,
+       "B_mem": 90781184.0,
+       "U_cuda": 0.024323,
+       "U_tensor": 2.526722,
+       "U_mem": 76.362235,
+       "T_us": 72.85732221195056
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o3716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16gm_0",
+       "grid_size": "(72, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M3:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 5.376,
+       "F_cuda": 7166880.0,
+       "F_tensor": 0.0,
+       "B_mem": 2116096.0,
+       "U_cuda": 2.997942,
+       "U_tensor": 0.0,
+       "U_mem": 11.762864,
+       "T_us": 11.036997413532635
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o31281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmema_0",
+       "grid_size": "(96, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M3:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 3.744,
+       "F_cuda": 1474560.0,
+       "F_tensor": 0.0,
+       "B_mem": 399360.0,
+       "U_cuda": 1.254388,
+       "U_tensor": 0.0,
+       "U_mem": 3.207237,
+       "T_us": 7.686480341567371
+      }
+     ],
+     "ncu_time_us": 44.608,
+     "bandwidth_gbps": 2091.477761836442,
+     "cuda_tflops": 0.19371951219512196,
+     "tensor_tflops": 15.796338593974175,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[4, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         4,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         4,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         4,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         4,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 4,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 104.93503987789154,
+     "latency_ms": 0.10493503987789154,
+     "F_cuda": 11521920.0,
+     "F_tensor": 704643072.0,
+     "B_mem": 93244672.0,
+     "U_cuda": 1.606191,
+     "U_tensor": 0.8085346666666666,
+     "U_mem": 28.869266999999997,
+     "U_bottle_neck": 28.869266999999997,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M4:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.896,
+       "F_cuda": 0.0,
+       "F_tensor": 704643072.0,
+       "B_mem": 90710784.0,
+       "U_cuda": 0.023349,
+       "U_tensor": 2.425604,
+       "U_mem": 73.409532,
+       "T_us": 82.08283648521639
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o4716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16gm_0",
+       "grid_size": "(48, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M4:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 6.272,
+       "F_cuda": 9555840.0,
+       "F_tensor": 0.0,
+       "B_mem": 2133504.0,
+       "U_cuda": 3.336979,
+       "U_tensor": 0.0,
+       "U_mem": 10.181294,
+       "T_us": 13.953370295839038
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o41281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmema_0",
+       "grid_size": "(96, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M4:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.0,
+       "F_cuda": 1966080.0,
+       "F_tensor": 0.0,
+       "B_mem": 400384.0,
+       "U_cuda": 1.458245,
+       "U_tensor": 0.0,
+       "U_mem": 3.016975,
+       "T_us": 8.898833096836121
+      }
+     ],
+     "ncu_time_us": 47.168,
+     "bandwidth_gbps": 1976.8629579375847,
+     "cuda_tflops": 0.2442740841248304,
+     "tensor_tflops": 14.939006784260515,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[5, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         5,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         5,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         5,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         5,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 5,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 91.79391965270042,
+     "latency_ms": 0.09179391965270042,
+     "F_cuda": 14402400.0,
+     "F_tensor": 704643072.0,
+     "B_mem": 93352448.0,
+     "U_cuda": 1.8652546666666667,
+     "U_tensor": 0.8276896666666667,
+     "U_mem": 29.164035,
+     "U_bottle_neck": 29.164035,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M5:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.128,
+       "F_cuda": 0.0,
+       "F_tensor": 704643072.0,
+       "B_mem": 90801408.0,
+       "U_cuda": 0.023902,
+       "U_tensor": 2.483069,
+       "U_mem": 75.029826,
+       "T_us": 70.6925888730551
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o5716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16gm_0",
+       "grid_size": "(48, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M5:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 6.88,
+       "F_cuda": 11944800.0,
+       "F_tensor": 0.0,
+       "B_mem": 2149888.0,
+       "U_cuda": 3.772833,
+       "U_tensor": 0.0,
+       "U_mem": 9.372768,
+       "T_us": 13.462273346064523
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o51281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmema_0",
+       "grid_size": "(64, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M5:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 3.904,
+       "F_cuda": 2457600.0,
+       "F_tensor": 0.0,
+       "B_mem": 401152.0,
+       "U_cuda": 1.799029,
+       "U_tensor": 0.0,
+       "U_mem": 3.089511,
+       "T_us": 7.639057433580799
+      }
+     ],
+     "ncu_time_us": 46.912,
+     "bandwidth_gbps": 1989.9481582537517,
+     "cuda_tflops": 0.30700886766712143,
+     "tensor_tflops": 15.020529331514325,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[6, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         6,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         6,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         6,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         6,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 6,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 90.47615990042686,
+     "latency_ms": 0.09047615990042686,
+     "F_cuda": 17282880.0,
+     "F_tensor": 704643072.0,
+     "B_mem": 93396224.0,
+     "U_cuda": 2.0935913333333334,
+     "U_tensor": 0.8074246666666666,
+     "U_mem": 28.367919999999998,
+     "U_bottle_neck": 28.367919999999998,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M6:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 37.056,
+       "F_cuda": 0.0,
+       "F_tensor": 704643072.0,
+       "B_mem": 90829056.0,
+       "U_cuda": 0.023317,
+       "U_tensor": 2.422274,
+       "U_mem": 73.226109,
+       "T_us": 69.20171279041897
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o6716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16gm_0",
+       "grid_size": "(48, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M6:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 7.296,
+       "F_cuda": 14333760.0,
+       "F_tensor": 0.0,
+       "B_mem": 2165504.0,
+       "U_cuda": 4.277593,
+       "U_tensor": 0.0,
+       "U_mem": 8.927516,
+       "T_us": 13.625207699667982
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o61281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmema_0",
+       "grid_size": "(64, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M6:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.096,
+       "F_cuda": 2949120.0,
+       "F_tensor": 0.0,
+       "B_mem": 401664.0,
+       "U_cuda": 1.979864,
+       "U_tensor": 0.0,
+       "U_mem": 2.950135,
+       "T_us": 7.64923941033992
+      }
+     ],
+     "ncu_time_us": 48.448,
+     "bandwidth_gbps": 1927.762219286658,
+     "cuda_tflops": 0.3567305151915456,
+     "tensor_tflops": 14.544317040951123,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[7, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         7,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         7,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         7,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         7,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 7,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 90.57280004024506,
+     "latency_ms": 0.09057280004024505,
+     "F_cuda": 20163360.0,
+     "F_tensor": 704643072.0,
+     "B_mem": 93264384.0,
+     "U_cuda": 2.34057,
+     "U_tensor": 0.8243663333333333,
+     "U_mem": 28.713042333333334,
+     "U_bottle_neck": 28.713042333333334,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M7:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.256,
+       "F_cuda": 0.0,
+       "F_tensor": 704643072.0,
+       "B_mem": 90680064.0,
+       "U_cuda": 0.023806,
+       "U_tensor": 2.473099,
+       "U_mem": 74.646596,
+       "T_us": 68.36707691245681
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o7716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16gm_0",
+       "grid_size": "(48, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M7:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 7.616,
+       "F_cuda": 16722720.0,
+       "F_tensor": 0.0,
+       "B_mem": 2181888.0,
+       "U_cuda": 4.750187,
+       "U_tensor": 0.0,
+       "U_mem": 8.591734,
+       "T_us": 14.361310066341321
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o71281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmema_0",
+       "grid_size": "(64, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M7:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.16,
+       "F_cuda": 3440640.0,
+       "F_tensor": 0.0,
+       "B_mem": 402432.0,
+       "U_cuda": 2.247717,
+       "U_tensor": 0.0,
+       "U_mem": 2.900797,
+       "T_us": 7.844413061446941
+      }
+     ],
+     "ncu_time_us": 48.032,
+     "bandwidth_gbps": 1941.713524317122,
+     "cuda_tflops": 0.41979013990672887,
+     "tensor_tflops": 14.670283810792805,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[8, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         8,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         8,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         8,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         8,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 8,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 91.06688022613525,
+     "latency_ms": 0.09106688022613525,
+     "F_cuda": 23043840.0,
+     "F_tensor": 704643072.0,
+     "B_mem": 93273600.0,
+     "U_cuda": 2.5253093333333334,
+     "U_tensor": 0.8091426666666667,
+     "U_mem": 28.154937000000004,
+     "U_bottle_neck": 28.154937000000004,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x8_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M8:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.832,
+       "F_cuda": 0.0,
+       "F_tensor": 704643072.0,
+       "B_mem": 90672384.0,
+       "U_cuda": 0.023367,
+       "U_tensor": 2.427428,
+       "U_mem": 73.485634,
+       "T_us": 68.19647309061918
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o8716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16gm_0",
+       "grid_size": "(48, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M8:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 8.064,
+       "F_cuda": 19111680.0,
+       "F_tensor": 0.0,
+       "B_mem": 2197760.0,
+       "U_cuda": 5.117659,
+       "U_tensor": 0.0,
+       "U_mem": 8.151967,
+       "T_us": 14.93093937344573
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o81281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmema_0",
+       "grid_size": "(64, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M8:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.288,
+       "F_cuda": 3932160.0,
+       "F_tensor": 0.0,
+       "B_mem": 403456.0,
+       "U_cuda": 2.434902,
+       "U_tensor": 0.0,
+       "U_mem": 2.82721,
+       "T_us": 7.939467762070349
+      }
+     ],
+     "ncu_time_us": 49.184,
+     "bandwidth_gbps": 1896.4216005204944,
+     "cuda_tflops": 0.468523096942095,
+     "tensor_tflops": 14.326672739102147,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[9, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         9,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         9,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         9,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         9,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 9,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 92.5152000784874,
+     "latency_ms": 0.0925152000784874,
+     "F_cuda": 25924320.0,
+     "F_tensor": 1409286144.0,
+     "B_mem": 93286912.0,
+     "U_cuda": 3.004885,
+     "U_tensor": 1.6346196666666666,
+     "U_mem": 28.552406333333334,
+     "U_bottle_neck": 28.552406333333334,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x16_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M9:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.608,
+       "F_cuda": 0.0,
+       "F_tensor": 1409286144.0,
+       "B_mem": 90672896.0,
+       "U_cuda": 0.023603,
+       "U_tensor": 4.903859,
+       "U_mem": 73.996983,
+       "T_us": 70.04459886815988
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o9716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16gm_0",
+       "grid_size": "(72, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M9:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 7.488,
+       "F_cuda": 21500640.0,
+       "F_tensor": 0.0,
+       "B_mem": 2209792.0,
+       "U_cuda": 6.236477,
+       "U_tensor": 0.0,
+       "U_mem": 8.821125,
+       "T_us": 14.327304313941795
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o91281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmema_0",
+       "grid_size": "(128, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M9:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.256,
+       "F_cuda": 4423680.0,
+       "F_tensor": 0.0,
+       "B_mem": 404224.0,
+       "U_cuda": 2.754575,
+       "U_tensor": 0.0,
+       "U_mem": 2.839111,
+       "T_us": 8.143296896385722
+      }
+     ],
+     "ncu_time_us": 48.352,
+     "bandwidth_gbps": 1929.3289212442091,
+     "cuda_tflops": 0.5361581733951026,
+     "tensor_tflops": 29.14638782263402,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[10, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         10,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         10,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         10,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         10,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 10,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 91.4847993850708,
+     "latency_ms": 0.0914847993850708,
+     "F_cuda": 28804800.0,
+     "F_tensor": 1409286144.0,
+     "B_mem": 93477888.0,
+     "U_cuda": 3.1038673333333335,
+     "U_tensor": 1.6774153333333333,
+     "U_mem": 28.936666666666667,
+     "U_bottle_neck": 28.936666666666667,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x16_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M10:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 35.744,
+       "F_cuda": 0.0,
+       "F_tensor": 1409286144.0,
+       "B_mem": 90848000.0,
+       "U_cuda": 0.02422,
+       "U_tensor": 5.032246,
+       "U_mem": 75.89026,
+       "T_us": 67.67451716100932
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o10716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16g_0",
+       "grid_size": "(72, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M10:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 8.288,
+       "F_cuda": 23889600.0,
+       "F_tensor": 0.0,
+       "B_mem": 2224896.0,
+       "U_cuda": 6.303833,
+       "U_tensor": 0.0,
+       "U_mem": 8.071137,
+       "T_us": 15.69176360313466
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o101281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmem_0",
+       "grid_size": "(96, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M10:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.288,
+       "F_cuda": 4915200.0,
+       "F_tensor": 0.0,
+       "B_mem": 404992.0,
+       "U_cuda": 2.983549,
+       "U_tensor": 0.0,
+       "U_mem": 2.848603,
+       "T_us": 8.118518620926812
+      }
+     ],
+     "ncu_time_us": 48.32,
+     "bandwidth_gbps": 1934.558940397351,
+     "cuda_tflops": 0.5961258278145696,
+     "tensor_tflops": 29.165690066225167,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[11, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         11,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         11,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         11,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         11,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 11,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 91.42719984054565,
+     "latency_ms": 0.09142719984054565,
+     "F_cuda": 31685280.0,
+     "F_tensor": 1409286144.0,
+     "B_mem": 93381888.0,
+     "U_cuda": 3.5022526666666667,
+     "U_tensor": 1.6515876666666667,
+     "U_mem": 28.69305233333333,
+     "U_bottle_neck": 28.69305233333333,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x16_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M11:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.256,
+       "F_cuda": 0.0,
+       "F_tensor": 1409286144.0,
+       "B_mem": 90735872.0,
+       "U_cuda": 0.023848,
+       "U_tensor": 4.954763,
+       "U_mem": 74.727812,
+       "T_us": 68.46465130161153
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o11716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16g_0",
+       "grid_size": "(72, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M11:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 7.968,
+       "F_cuda": 26278560.0,
+       "F_tensor": 0.0,
+       "B_mem": 2240512.0,
+       "U_cuda": 7.137769,
+       "U_tensor": 0.0,
+       "U_mem": 8.436151,
+       "T_us": 15.04651206893316
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o111281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmem_0",
+       "grid_size": "(96, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M11:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.192,
+       "F_cuda": 5406720.0,
+       "F_tensor": 0.0,
+       "B_mem": 405504.0,
+       "U_cuda": 3.345141,
+       "U_tensor": 0.0,
+       "U_mem": 2.915194,
+       "T_us": 7.9160364700009795
+      }
+     ],
+     "ncu_time_us": 48.416,
+     "bandwidth_gbps": 1928.7402511566424,
+     "cuda_tflops": 0.654438202247191,
+     "tensor_tflops": 29.107859881031064,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[12, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         12,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         12,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         12,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         12,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 12,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 91.8323202431202,
+     "latency_ms": 0.0918323202431202,
+     "F_cuda": 34565760.0,
+     "F_tensor": 1409286144.0,
+     "B_mem": 93381632.0,
+     "U_cuda": 3.642193333333333,
+     "U_tensor": 1.6808323333333333,
+     "U_mem": 28.76623833333333,
+     "U_bottle_neck": 28.76623833333333,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x16_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M12:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 35.904,
+       "F_cuda": 0.0,
+       "F_tensor": 1409286144.0,
+       "B_mem": 90719232.0,
+       "U_cuda": 0.02427,
+       "U_tensor": 5.042497,
+       "U_mem": 75.385466,
+       "T_us": 67.83137808609668
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o12716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16g_0",
+       "grid_size": "(72, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M12:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 8.384,
+       "F_cuda": 28667520.0,
+       "F_tensor": 0.0,
+       "B_mem": 2256128.0,
+       "U_cuda": 7.421434,
+       "U_tensor": 0.0,
+       "U_mem": 8.095422,
+       "T_us": 15.839412708161614
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o121281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmem_0",
+       "grid_size": "(128, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M12:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.32,
+       "F_cuda": 5898240.0,
+       "F_tensor": 0.0,
+       "B_mem": 406272.0,
+       "U_cuda": 3.480876,
+       "U_tensor": 0.0,
+       "U_mem": 2.817827,
+       "T_us": 8.1615294488619
+      }
+     ],
+     "ncu_time_us": 48.608000000000004,
+     "bandwidth_gbps": 1921.116524028966,
+     "cuda_tflops": 0.7111125740618827,
+     "tensor_tflops": 28.992884792626725,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[13, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         13,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         13,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         13,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         13,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 13,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 91.48992046713829,
+     "latency_ms": 0.09148992046713829,
+     "F_cuda": 37446240.0,
+     "F_tensor": 1409286144.0,
+     "B_mem": 93437952.0,
+     "U_cuda": 3.9090896666666666,
+     "U_tensor": 1.655727,
+     "U_mem": 28.680073333333336,
+     "U_bottle_neck": 28.680073333333336,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x16_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M13:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.064,
+       "F_cuda": 0.0,
+       "F_tensor": 1409286144.0,
+       "B_mem": 90758912.0,
+       "U_cuda": 0.023907,
+       "U_tensor": 4.967181,
+       "U_mem": 75.134575,
+       "T_us": 67.61255105997697
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o13716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16g_0",
+       "grid_size": "(72, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M13:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 8.352,
+       "F_cuda": 31056480.0,
+       "F_tensor": 0.0,
+       "B_mem": 2272000.0,
+       "U_cuda": 7.983832,
+       "U_tensor": 0.0,
+       "U_mem": 8.114212,
+       "T_us": 15.658274912736456
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o131281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmem_0",
+       "grid_size": "(192, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M13:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.384,
+       "F_cuda": 6389760.0,
+       "F_tensor": 0.0,
+       "B_mem": 407040.0,
+       "U_cuda": 3.71953,
+       "U_tensor": 0.0,
+       "U_mem": 2.791433,
+       "T_us": 8.219094494424883
+      }
+     ],
+     "ncu_time_us": 48.8,
+     "bandwidth_gbps": 1914.712131147541,
+     "cuda_tflops": 0.7673409836065573,
+     "tensor_tflops": 28.878814426229507,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[14, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         14,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         14,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         14,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         14,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 14,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 91.71136021614075,
+     "latency_ms": 0.09171136021614075,
+     "F_cuda": 40326720.0,
+     "F_tensor": 1409286144.0,
+     "B_mem": 93444608.0,
+     "U_cuda": 3.603581333333333,
+     "U_tensor": 1.6701073333333334,
+     "U_mem": 28.071219,
+     "U_bottle_neck": 28.071219,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 3,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x16_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M14:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 35.872,
+       "F_cuda": 0.0,
+       "F_tensor": 1409286144.0,
+       "B_mem": 90755584.0,
+       "U_cuda": 0.024115,
+       "U_tensor": 5.010322,
+       "U_mem": 75.528787,
+       "T_us": 63.54044178139294
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyNGemm_object_at__tensorptrbf16gmemalign32o14716871681_tensorptrbf16gmemalign32o144716871681_tensorptrbf16g_0",
+       "grid_size": "(144, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M14:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 11.328,
+       "F_cuda": 33445440.0,
+       "F_tensor": 0.0,
+       "B_mem": 2280960.0,
+       "U_cuda": 7.016457,
+       "U_tensor": 0.0,
+       "U_mem": 6.026786,
+       "T_us": 20.065402667808296
+      },
+      {
+       "name": "kernel_cutlass_kernel_vllmmodelskimi_k3nvidiaopscute_dslkda_skinny_gemm_KdaSkinnyKGemm_object_at__tensorptrbf16gmemalign32o141281441_tensorptrbf16gmemalign32o15361281281_tensorptrbf16gmem_0",
+       "grid_size": "(192, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M14:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.576,
+       "F_cuda": 6881280.0,
+       "F_tensor": 0.0,
+       "B_mem": 408064.0,
+       "U_cuda": 3.770172,
+       "U_tensor": 0.0,
+       "U_mem": 2.658084,
+       "T_us": 8.10551576693951
+      }
+     ],
+     "ncu_time_us": 51.775999999999996,
+     "bandwidth_gbps": 1804.786155747837,
+     "cuda_tflops": 0.7788689740420273,
+     "tensor_tflops": 27.218907292954267,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[15, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         15,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         15,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         15,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         15,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 15,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 87.637759745121,
+     "latency_ms": 0.087637759745121,
+     "F_cuda": 17280.0,
+     "F_tensor": 1475870720.0,
+     "B_mem": 93550336.0,
+     "U_cuda": 0.05192125,
+     "U_tensor": 1.5485140000000002,
+     "U_mem": 21.954546,
+     "U_bottle_neck": 21.954546,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 4,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x16_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M15:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.064,
+       "F_cuda": 0.0,
+       "F_tensor": 1409286144.0,
+       "B_mem": 90788352.0,
+       "U_cuda": 0.024003,
+       "U_tensor": 4.987046,
+       "U_mem": 75.2074,
+       "T_us": 60.668154319871846
+      },
+      {
+       "name": "nvjet_sm90_tst_64x8_64x16_4x2_h_bz_splitK_TNT",
+       "grid_size": "(8, 5, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M15:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 7.264,
+       "F_cuda": 0.0,
+       "F_tensor": 60293120.0,
+       "B_mem": 2295040.0,
+       "U_cuda": 0.032903,
+       "U_tensor": 1.030493,
+       "U_mem": 9.490388,
+       "T_us": 12.219761340382352
+      },
+      {
+       "name": "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, 0, float, __nv_bfloat16, __nv_bfloat16, 1, 0, 0, 0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+       "grid_size": "(5, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M15:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.256,
+       "F_cuda": 17280.0,
+       "F_tensor": 0.0,
+       "B_mem": 53248.0,
+       "U_cuda": 0.057927,
+       "U_tensor": 0.00427,
+       "U_mem": 0.375831,
+       "T_us": 7.159595851413448
+      },
+      {
+       "name": "nvjet_sm90_tst_64x8_64x16_4x2_h_bz_TNT",
+       "grid_size": "(8, 6, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M15:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.512,
+       "F_cuda": 0.0,
+       "F_tensor": 6291456.0,
+       "B_mem": 413696.0,
+       "U_cuda": 0.092852,
+       "U_tensor": 0.172247,
+       "U_mem": 2.744565,
+       "T_us": 7.5902482334533525
+      }
+     ],
+     "ncu_time_us": 52.096000000000004,
+     "bandwidth_gbps": 1795.7297297297298,
+     "cuda_tflops": 0.0003316953316953317,
+     "tensor_tflops": 28.32982800982801,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[16, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         16,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         16,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         16,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         16,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 16,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 86.3635203242302,
+     "latency_ms": 0.0863635203242302,
+     "F_cuda": 18432.0,
+     "F_tensor": 1596456960.0,
+     "B_mem": 93558784.0,
+     "U_cuda": 0.05773625,
+     "U_tensor": 2.107288,
+     "U_mem": 22.0219785,
+     "U_bottle_neck": 22.0219785,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 4,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x16_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M16:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.096,
+       "F_cuda": 0.0,
+       "F_tensor": 1409286144.0,
+       "B_mem": 90778624.0,
+       "U_cuda": 0.02388,
+       "U_tensor": 4.961582,
+       "U_mem": 75.077066,
+       "T_us": 60.09750211334463
+      },
+      {
+       "name": "nvjet_sm90_tst_16x64_64x16_4x1_v_bz_splitK_TNN",
+       "grid_size": "(4, 15, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M16:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 7.008,
+       "F_cuda": 0.0,
+       "F_tensor": 180879360.0,
+       "B_mem": 2309632.0,
+       "U_cuda": 0.052532,
+       "U_tensor": 3.290537,
+       "U_mem": 9.861403,
+       "T_us": 11.667866101792976
+      },
+      {
+       "name": "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, 0, float, __nv_bfloat16, __nv_bfloat16, 1, 0, 0, 0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+       "grid_size": "(5, 1, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M16:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.224,
+       "F_cuda": 18432.0,
+       "F_tensor": 0.0,
+       "B_mem": 57088.0,
+       "U_cuda": 0.061559,
+       "U_tensor": 0.00456,
+       "U_mem": 0.406578,
+       "T_us": 7.032686417519054
+      },
+      {
+       "name": "nvjet_sm90_tst_64x8_64x16_4x2_h_bz_TNT",
+       "grid_size": "(8, 6, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M16:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.544,
+       "F_cuda": 0.0,
+       "F_tensor": 6291456.0,
+       "B_mem": 413440.0,
+       "U_cuda": 0.092974,
+       "U_tensor": 0.172473,
+       "U_mem": 2.742867,
+       "T_us": 7.565465691573527
+      }
+     ],
+     "ncu_time_us": 51.872,
+     "bandwidth_gbps": 1803.6471314003702,
+     "cuda_tflops": 0.0003553362122146823,
+     "tensor_tflops": 30.77685379395435,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[32, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         32,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         32,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         32,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         32,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 32,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 86.17216020822525,
+     "latency_ms": 0.08617216020822525,
+     "F_cuda": 36864.0,
+     "F_tensor": 3012034560.0,
+     "B_mem": 94250752.0,
+     "U_cuda": 0.07057625,
+     "U_tensor": 3.3474885,
+     "U_mem": 22.085783,
+     "U_bottle_neck": 22.085783,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 4,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x32_64x16_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M32:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 36.544,
+       "F_cuda": 0.0,
+       "F_tensor": 2818572288.0,
+       "B_mem": 91192832.0,
+       "U_cuda": 0.023726,
+       "U_tensor": 9.859081,
+       "U_mem": 74.421296,
+       "T_us": 59.60545545596198
+      },
+      {
+       "name": "nvjet_sm90_tst_16x64_64x16_4x1_v_bz_splitK_TNN",
+       "grid_size": "(4, 15, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M32:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 7.264,
+       "F_cuda": 0.0,
+       "F_tensor": 180879360.0,
+       "B_mem": 2539008.0,
+       "U_cuda": 0.050733,
+       "U_tensor": 3.177847,
+       "U_mem": 10.4744,
+       "T_us": 11.848019604643934
+      },
+      {
+       "name": "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, 0, float, __nv_bfloat16, __nv_bfloat16, 1, 0, 0, 0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+       "grid_size": "(5, 2, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M32:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.512,
+       "F_cuda": 36864.0,
+       "F_tensor": 0.0,
+       "B_mem": 100864.0,
+       "U_cuda": 0.11499,
+       "U_tensor": 0.008518,
+       "U_mem": 0.670981,
+       "T_us": 7.359342573809667
+      },
+      {
+       "name": "nvjet_sm90_tst_64x16_64x16_4x2_h_bz_TNT",
+       "grid_size": "(8, 6, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M32:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.512,
+       "F_cuda": 0.0,
+       "F_tensor": 12582912.0,
+       "B_mem": 418048.0,
+       "U_cuda": 0.092856,
+       "U_tensor": 0.344508,
+       "U_mem": 2.776455,
+       "T_us": 7.359342573809667
+      }
+     ],
+     "ncu_time_us": 52.831999999999994,
+     "bandwidth_gbps": 1783.9709267110845,
+     "cuda_tflops": 0.0006977589339794065,
+     "tensor_tflops": 57.01155663234404,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[64, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         64,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         64,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         64,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         64,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 64,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 86.2169598042965,
+     "latency_ms": 0.0862169598042965,
+     "F_cuda": 73728.0,
+     "F_tensor": 5843189760.0,
+     "B_mem": 95273728.0,
+     "U_cuda": 0.104264,
+     "U_tensor": 6.0427859999999995,
+     "U_mem": 23.265563999999998,
+     "U_bottle_neck": 23.265563999999998,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 4,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_64x64_64x13_4x1_v_bz_TNT",
+       "grid_size": "(4, 24, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M64:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 35.872,
+       "F_cuda": 0.0,
+       "F_tensor": 5637144576.0,
+       "B_mem": 91654912.0,
+       "U_cuda": 0.024276,
+       "U_tensor": 20.174932,
+       "U_mem": 76.28763,
+       "T_us": 59.293995055592866
+      },
+      {
+       "name": "nvjet_sm90_tst_16x64_64x16_4x1_v_bz_splitK_TNN",
+       "grid_size": "(4, 15, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M64:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 7.04,
+       "F_cuda": 0.0,
+       "F_tensor": 180879360.0,
+       "B_mem": 2997504.0,
+       "U_cuda": 0.052438,
+       "U_tensor": 3.284649,
+       "U_mem": 12.727174,
+       "T_us": 11.63664488156149
+      },
+      {
+       "name": "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, 0, float, __nv_bfloat16, __nv_bfloat16, 1, 0, 0, 0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+       "grid_size": "(5, 4, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M64:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.672,
+       "F_cuda": 73728.0,
+       "F_tensor": 0.0,
+       "B_mem": 193792.0,
+       "U_cuda": 0.222687,
+       "U_tensor": 0.016495,
+       "U_mem": 1.247693,
+       "T_us": 7.72250069412717
+      },
+      {
+       "name": "nvjet_sm90_tst_24x64_64x16_4x1_v_bz_TNN",
+       "grid_size": "(4, 16, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M64:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.576,
+       "F_cuda": 0.0,
+       "F_tensor": 25165824.0,
+       "B_mem": 427520.0,
+       "U_cuda": 0.117655,
+       "U_tensor": 0.695068,
+       "U_mem": 2.799759,
+       "T_us": 7.563819173014968
+      }
+     ],
+     "ncu_time_us": 52.16,
+     "bandwidth_gbps": 1826.5668711656442,
+     "cuda_tflops": 0.0014134969325153375,
+     "tensor_tflops": 112.02434355828221,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   },
+   "[128, 7168]": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "hidden_states": {
+        "shape": [
+         128,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "packed_weight": {
+        "shape": [
+         6288,
+         7168
+        ],
+        "stride": [
+         7168,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "f_b_weight": {
+        "shape": [
+         1536,
+         128
+        ],
+        "stride": [
+         128,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       }
+      },
+      "outputs": {
+       "qkvg": {
+        "shape": [
+         128,
+         6144
+        ],
+        "stride": [
+         6144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "g1": {
+        "shape": [
+         128,
+         1536
+        ],
+        "stride": [
+         1536,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 0
+       },
+       "beta": {
+        "shape": [
+         128,
+         12
+        ],
+        "stride": [
+         144,
+         1
+        ],
+        "dtype": "torch.bfloat16",
+        "storage_offset": 128
+       }
+      },
+      "dims": {
+       "tokens": 128,
+       "hidden_size": 7168
+      },
+      "dtype": "torch.bfloat16",
+      "layout": "contiguous inputs",
+      "aux_stream": true
+     },
+     "T_us": 86.62079989910126,
+     "latency_ms": 0.08662079989910126,
+     "F_cuda": 129024.0,
+     "F_tensor": 11679039488.0,
+     "B_mem": 97048832.0,
+     "U_cuda": 0.1701735,
+     "U_tensor": 12.0604155,
+     "U_mem": 24.288698999999998,
+     "U_bottle_neck": 24.288698999999998,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 4,
+     "per_kernel": [
+      {
+       "name": "nvjet_sm90_tst_96x64_64x10_1x2_h_bz_TNN",
+       "grid_size": "(2, 64, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M128:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 35.456,
+       "F_cuda": 0.0,
+       "F_tensor": 11274289152.0,
+       "B_mem": 92383232.0,
+       "U_cuda": 0.031225,
+       "U_tensor": 41.321142,
+       "U_mem": 77.75805,
+       "T_us": 58.34397950650711
+      },
+      {
+       "name": "nvjet_sm90_tst_16x64_64x16_4x2_h_bz_splitK_TNN",
+       "grid_size": "(8, 12, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M128:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 8.128,
+       "F_cuda": 0.0,
+       "F_tensor": 352321536.0,
+       "B_mem": 3915008.0,
+       "U_cuda": 0.072344,
+       "U_tensor": 5.516633,
+       "U_mem": 14.455724,
+       "T_us": 13.374883388675817
+      },
+      {
+       "name": "void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, 0, float, __nv_bfloat16, __nv_bfloat16, 1, 0, 0, 0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)",
+       "grid_size": "(5, 8, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M128:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.224,
+       "F_cuda": 129024.0,
+       "F_tensor": 0.0,
+       "B_mem": 304384.0,
+       "U_cuda": 0.439545,
+       "U_tensor": 0.036629,
+       "U_mem": 2.169075,
+       "T_us": 6.950726800414205
+      },
+      {
+       "name": "nvjet_sm90_tst_40x64_64x16_4x2_h_bz_TNN",
+       "grid_size": "(8, 10, 1)",
+       "nvtx_range": "1433083  \"<default domain>:kda_M128:none:none:none:none:none:none\"  \"<default domain>:kiro_target:none:none:none:none:none:none\" ",
+       "ncu_time_us": 4.832,
+       "F_cuda": 0.0,
+       "F_tensor": 52428800.0,
+       "B_mem": 446208.0,
+       "U_cuda": 0.13758,
+       "U_tensor": 1.367258,
+       "U_mem": 2.771947,
+       "T_us": 7.951210203504128
+      }
+     ],
+     "ncu_time_us": 52.64,
+     "bandwidth_gbps": 1843.6328267477204,
+     "cuda_tflops": 0.002451063829787234,
+     "tensor_tflops": 221.86625167173253,
+     "status": "success",
+     "timing_protocol": "no-graph-device-event-reset-outside-10warmup-50sample-mean",
+     "graph": false,
+     "timing_device": "CUDA Event",
+     "warmup_calls": 10,
+     "timed_calls": 50,
+     "aggregation": "mean"
+    }
+   }
+  }
+ },
+ "_note": "Single H100, BF16 TP8 local projections. T_us and latency_ms are native vLLM eager CUDA Event latency including the auxiliary-stream join. NCU counters were collected in a separate run; ncu_time_us sums kernel durations and per_kernel.T_us allocates end-to-end latency by duration share. Neither is a measurement of concurrent-stream wall time."
+}

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Bounded-grid contiguous head padding for Ascend."""
+"""Bounded-grid head padding for Ascend."""
 
+import logging
 import math
 import operator
 from contextlib import nullcontext
@@ -18,6 +19,8 @@ from flaggems_vllm.ops.pad_indexer_heads import (
 )
 from flaggems_vllm.utils import libentry
 
+logger = logging.getLogger(__name__)
+
 
 @lru_cache(maxsize=None)
 def _vector_cores(device_index):
@@ -33,16 +36,26 @@ def _vector_cores(device_index):
     return cores
 
 
-@libentry()
-@triton.jit(do_not_specialize=["T", "TILES"])
-def _pad_indexer_heads_contiguous(
+@triton.jit(
+    do_not_specialize=[
+        "T",
+        "TILES",
+        "IN_WIDTH",
+        "OUT_WIDTH",
+        "TILES_PER_ROW",
+        "ROW_STRIDE",
+    ]
+)
+def _copy_rows(
     X,
     Y,
     T,
     TILES,
-    IN_WIDTH: tl.constexpr,
-    OUT_WIDTH: tl.constexpr,
-    TILES_PER_ROW: tl.constexpr,
+    IN_WIDTH,
+    OUT_WIDTH,
+    TILES_PER_ROW,
+    ROW_STRIDE,
+    HAS_INPUT: tl.constexpr,
     ROWS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -56,9 +69,9 @@ def _pad_indexer_heads_contiguous(
     ):
         row = (tile // TILES_PER_ROW).to(tl.int32) * ROWS + row_lane
         col = (tile % TILES_PER_ROW).to(tl.int32) * BLOCK + lane
-        if IN_WIDTH:
+        if HAS_INPUT:
             value = tl.load(
-                X + row[:, None] * IN_WIDTH + col[None, :],
+                X + row[:, None] * ROW_STRIDE + col[None, :],
                 (row[:, None] < T) & (col[None, :] < IN_WIDTH),
                 other=0,
             )
@@ -72,7 +85,41 @@ def _pad_indexer_heads_contiguous(
         )
 
 
+_pad_ragged_rows = libentry()(_copy_rows)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["T", "TILES"])
+def _pad_regular_rows(
+    X,
+    Y,
+    T,
+    TILES,
+    IN_WIDTH: tl.constexpr,
+    OUT_WIDTH: tl.constexpr,
+    TILES_PER_ROW: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    HAS_INPUT: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    _copy_rows(
+        X,
+        Y,
+        T,
+        TILES,
+        IN_WIDTH,
+        OUT_WIDTH,
+        TILES_PER_ROW,
+        ROW_STRIDE,
+        HAS_INPUT,
+        ROWS,
+        BLOCK,
+    )
+
+
 def pad_indexer_heads(x, pad):
+    logger.debug("GEMS_ASCEND PAD_INDEXER_HEADS")
     out, pad = _prepare_pad_indexer_heads(x, pad)
     itemsize = x.element_size()
     unit_size = min(itemsize, 8)
@@ -90,28 +137,51 @@ def pad_indexer_heads(x, pad):
         cores = _vector_cores(device.index)
         width = math.prod(x.shape[2:]) * units
         output_width = out.shape[1] * width
-        # Offline policy: batch short rows without starving the device grid.
-        block = min(4096, triton.next_power_of_2(output_width))
-        tile_units = min(16384, 65536 // unit_size)
-        rows = min(
-            128,
-            tile_units // block,
-            triton.next_power_of_2(triton.cdiv(x.shape[0], cores)),
+        input_width = x.shape[1] * width
+        contiguous = x.is_contiguous()
+        # The fresh output gives the packed strides for the shared head/tail axes.
+        if not contiguous and x.stride()[1:] != out.stride()[1:]:
+            return _launch_pad_indexer_heads(x, out, pad, grid_limit=cores)
+        row_stride = input_width if contiguous else x.stride(0) * units
+        # Full and half-full power-of-two rows have a regular copy/zero split.
+        # Keep their vector addressing static. Other widths share a masked tile.
+        regular = (
+            contiguous
+            and (output_width & (output_width - 1)) == 0
+            and output_width
+            in (
+                input_width,
+                2 * input_width,
+            )
         )
+        if regular:
+            kernel = _pad_regular_rows
+            block = min(4096, output_width)
+            tile_units = min(16384, 65536 // unit_size)
+            rows = min(
+                128,
+                tile_units // block,
+                triton.next_power_of_2(triton.cdiv(x.shape[0], cores)),
+            )
+        else:
+            kernel = _pad_ragged_rows
+            block, rows = 256, 2
         # Include masked rows and columns in the signed-index range proof.
-        max_index = count + (rows - 1) * output_width + block - 1
-        if not x.is_contiguous() or max_index >= 2**31:
+        max_index = (x.shape[0] + rows - 1) * max(output_width, row_stride) + block - 1
+        if max_index >= 2**31:
             return _launch_pad_indexer_heads(x, out, pad, grid_limit=cores)
         tiles_per_row = triton.cdiv(output_width, block)
         tiles = triton.cdiv(x.shape[0], rows) * tiles_per_row
-        _pad_indexer_heads_contiguous[(min(cores, tiles),)](
+        kernel[(min(cores, tiles),)](
             triton.reinterpret(x, _STORAGE_TYPES[unit_size]),
             triton.reinterpret(out, _STORAGE_TYPES[unit_size]),
             x.shape[0],
             tiles,
-            x.shape[1] * width,
+            input_width,
             output_width,
             tiles_per_row,
+            row_stride,
+            x.shape[1] != 0,
             ROWS=rows,
             BLOCK=block,
             num_warps=4,

@@ -28,10 +28,20 @@ from benchmark.base import Benchmark  # noqa: E402
 
 vendor = flaggems_vllm.vendor_name
 try:
-    if vendor == "nvidia" or vendor == "thead":
+    if vendor == "nvidia":
 
         os.environ["FLASHINFER_DISABLE_VERSION_CHECK"] = "1"
         from flashinfer.norm import gemma_rmsnorm as baseline_op
+
+    elif vendor == "thead":
+
+        os.environ["FLASHINFER_DISABLE_VERSION_CHECK"] = "1"
+        from flashinfer.norm import get_norm_module
+
+        def baseline_op(x, w, eps=1e-5):
+            out = torch.empty_like(x)
+            get_norm_module().gemma_rmsnorm(out, x, w, eps, False)
+            return out
 
     elif vendor == "hygon":
 
@@ -50,10 +60,24 @@ try:
 
         from vllm_musa.jit_kernel.csrc import gemma_rmsnorm
 
-        def baseline_op(x, w, eps=1e-5):
+        def _musa_gemma_rmsnorm(x, w, eps=1e-5):
             out = torch.empty_like(x)
             gemma_rmsnorm(x, w, eps, out, True)
             return out
+
+        # Probe with a tiny call; on failure leave baseline_op as
+        # None so the harness measures only the FlagGems latency and still
+        # reports the normalized speedup from the recorded baseline
+        # (--base-data), the same fallback used when a vendor ships no
+        # native op at all.
+        try:
+            dev = flaggems_vllm.runtime.device.name
+            _x = torch.randn((1, 128), dtype=torch.float16, device=dev)
+            _w = torch.randn((128,), dtype=torch.float16, device=dev)
+            _musa_gemma_rmsnorm(_x, _w)
+            baseline_op = _musa_gemma_rmsnorm
+        except Exception:
+            baseline_op = None
 
     elif vendor == "iluvatar":
 
@@ -78,37 +102,8 @@ try:
             return (1 + w) * x * rrms
 
 except Exception as e:
-    # Fall back to vllm.model_executor.layers.layernorm.GemmaRMSNorm when
-    # the vendor-specific library (flashinfer, lightop, etc.) is absent.
-    try:
-        from vllm.model_executor.layers.layernorm import (
-            GemmaRMSNorm as _VllmGemmaRMSNorm,
-        )
-
-        def baseline_op(x, w, eps=1e-5):
-            # vLLM's CustomOp must be instantiated inside a vLLM config
-            # context; newer vLLM raises "Current vLLM config is not set"
-            # otherwise. CustomOp dispatch only reads .compilation_config,
-            # and constructing a full VllmConfig() lazily imports
-            # vllm.v1.executor -> ... -> xgrammar, which breaks on
-            # environments with a mismatched tvm-ffi/xgrammar pair, so use
-            # a minimal stand-in carrying only a CompilationConfig.
-            from types import SimpleNamespace
-
-            from vllm.config import CompilationConfig, set_current_vllm_config
-
-            N = x.shape[-1]
-            minimal_config = SimpleNamespace(compilation_config=CompilationConfig())
-            with set_current_vllm_config(minimal_config):
-                norm = _VllmGemmaRMSNorm(hidden_size=N, eps=eps)
-            norm.weight = torch.nn.Parameter(w.float())
-            norm = norm.to(x.device)
-            with torch.inference_mode():
-                return norm(x)
-
-    except ImportError:
-        print(e)
-        baseline_op = None
+    print(e)
+    baseline_op = None
 
 if baseline_op is None:
     warnings.warn(
