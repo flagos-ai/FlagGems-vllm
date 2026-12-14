@@ -383,14 +383,22 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             with self.subTest(platform=entry["platform"]):
                 self.assertNotIn(" ", entry["container_image"])
 
-    def test_no_platform_declares_container_volumes(self):
-        # The ARC `k8s-novolume` hook backing these runners cannot bind-mount
-        # host paths; it mkdirs each mount point and fails when the target
-        # exists as a file. Run 42145278734 failed on exactly the platforms
-        # that declared a volume.
+    def test_k8s_novolume_platforms_declare_no_container_volumes(self):
+        # ARC `k8s-novolume` runners cannot bind-mount host paths; they mkdir
+        # each mount point and fail when the target exists as a file.
+        # `ascend` runs on Docker `flagcicd-910c` hosts and mounts host NPU
+        # driver/npu-smi paths explicitly.
+        expected_docker_volume_platforms = {"ascend"}
         for name, entry in self.platforms.items():
             with self.subTest(platform=name):
-                self.assertEqual(entry.get("container_volumes") or [], [])
+                volumes = entry.get("container_volumes") or []
+                if name in expected_docker_volume_platforms:
+                    self.assertIn(
+                        "/usr/local/bin/npu-smi:/usr/local/bin/npu-smi",
+                        volumes,
+                    )
+                else:
+                    self.assertEqual(volumes, [])
 
     def test_gpu_check_scripts_exist(self):
         for name, entry in self.platforms.items():
