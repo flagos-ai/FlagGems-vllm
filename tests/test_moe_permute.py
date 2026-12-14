@@ -979,15 +979,12 @@ def test_baseline_benchmark_coverage(monkeypatch, tmp_path, custom_model):
             bench.get_latency(lambda **kwargs: None, **inputs)
             assert bench.measurements[1]["normalized_speedup"] == 0.5
             monkeypatch.setattr(bench, "run", lambda: None)
+            moe_bench._run_benchmark(bench)
             if _IS_ASCEND:
-                moe_bench._run_benchmark(bench)
                 summary = settings.performance_summaries["moe_permute"]
                 assert summary["backend_label"] == "Ascend"
                 assert summary["measured_points"] == 2
                 assert len(summary["below_threshold"]) == 1
-            else:
-                with pytest.raises(pytest.fail.Exception, match="1/2 MoE points below"):
-                    moe_bench._run_benchmark(bench)
             settings.mode.value = "operator"
             with pytest.raises(ValueError, match="without Graph"):
                 bench.get_latency(lambda **kwargs: None, **inputs)

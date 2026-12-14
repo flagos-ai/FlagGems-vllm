@@ -21,6 +21,13 @@
     "enabled": true
   },
   {
+    "backend": "evas-epoch100",
+    "runner_label": "evas",
+    "label": "vendor/EVAS",
+    "gpu_check": "tools/gpu_check_evas.sh",
+    "enabled": false
+  },
+  {
     "backend": "kunlunxin",
     "runner_label": "kunlunxin",
     "label": "vendor/Kunlunxin",
@@ -60,13 +67,6 @@
     "runner_label": "sunrise",
     "label": "vendor/Sunrise",
     "gpu_check": "",
-    "enabled": true
-  },
-  {
-    "backend": "thead",
-    "runner_label": "thead",
-    "label": "vendor/THead",
-    "gpu_check": "tools/gpu_check_thead.sh",
     "enabled": true
   },
   {

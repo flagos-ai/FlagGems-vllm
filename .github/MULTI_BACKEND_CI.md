@@ -131,10 +131,10 @@ to `.github/backends.json`, and a `tools/gpu_check_<vendor>.sh` health script.
 
 Container platforms are chosen from the change itself, as on the bare-runner
 lane. A pull request that touches `src/flaggems_vllm/runtime/backend/_<vendor>/`
-runs that vendor's platform (`_hygon`, `_ascend`, `_iluvatar`, `_metax`,
-`_mthreads`). To run a platform without touching its directory, add its
+runs that vendor's platform (`_hygon`, `_thead`, `_ascend`, `_iluvatar`,
+`_metax`, `_mthreads`). To run a platform without touching its directory, add its
 `vendor/*` label by hand (the `label` field in `ci-backends.yaml`:
-`vendor/Hygon`, `vendor/Ascend`, `vendor/Iluvatar`, `vendor/MetaX`,
+`vendor/Hygon`, `vendor/THead`, `vendor/Ascend`, `vendor/Iluvatar`, `vendor/MetaX`,
 `vendor/MooreThreads`, `vendor/NVIDIA`). `ci/all-vendors` and the
 `run_non_nvidia` dispatch input select every platform except NVIDIA. A
 platform with `run_by_default: true` (the A100 `nvidia` platform) also runs
@@ -157,7 +157,7 @@ Three config sets now coexist, and they are deliberately not merged:
 | `.github/configs/ci-backends.yaml` | `vendor-container-tests` | specific runners, vendor and NGC vLLM images |
 | `.github/configs/backends/*.yaml` | `ops-test.yaml` (periodic full suite) | `*-flaggems-weekly` runners, internal harbor images |
 
-A backend that has a platform in `ci-backends.yaml` (hygon, ascend-cann900,
+A backend that has a platform in `ci-backends.yaml` (hygon, thead, ascend-cann900,
 iluvatar, metax-maca3810, mthreads-musa520) is deprecated on the bare-runner
 lane and has been removed from `backends.json`; `tools/test_ci_helpers.py`
 fails if one reappears in both. Those backends are no longer path-routed

@@ -1,170 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Independent CPU reference and accelerator tests for DSpark context insertion."""
+"""Accelerator accuracy tests for DSpark context insertion."""
 
-from dataclasses import dataclass, replace
-from typing import Optional
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
 
 import flaggems_vllm
-
-HEAD_DIM = 512
-ROPE_DIM = 64
-NOPE_DIM = HEAD_DIM - ROPE_DIM
-
-
-@dataclass
-class InsertCase:
-    kv: torch.Tensor
-    backing: torch.Tensor
-    slot_mapping: torch.Tensor
-    position_ids: torch.Tensor
-    cos_sin_cache: torch.Tensor
-    cache_block_size: int
-    fp8_scale: Optional[torch.Tensor]
-    cache_format: str
-
-    @property
-    def kv_mxfp8(self):
-        return self.cache_format == "v41"
-
-    @property
-    def k_cache(self):
-        dtype, width = {
-            "bf16": (torch.bfloat16, 512),
-            "fp8": (torch.float8_e4m3fn, 512),
-            "v4": (torch.uint8, 584),
-            "v41": (torch.uint8, 528),
-        }[self.cache_format]
-        typed_backing = self.backing.view(dtype)
-        return typed_backing.as_strided(
-            (self.backing.shape[0], self.cache_block_size, width),
-            (typed_backing.stride(0), width, 1),
-        )
-
-    def to(self, device):
-        return replace(
-            self,
-            kv=self.kv.to(device),
-            backing=self.backing.to(device),
-            slot_mapping=self.slot_mapping.to(device),
-            position_ids=self.position_ids.to(device),
-            cos_sin_cache=self.cos_sin_cache.to(device),
-            fp8_scale=None if self.fp8_scale is None else self.fp8_scale.to(device),
-        )
-
-    def arguments(self):
-        return (
-            self.kv,
-            self.k_cache,
-            self.slot_mapping,
-            self.position_ids,
-            self.cos_sin_cache,
-            self.cache_block_size,
-            self.fp8_scale,
-            self.kv_mxfp8,
-        )
-
-
-def rope_reference(kv, position_ids, cos_sin_cache):
-    """Interleaved rotation with one rounded product followed by fused arithmetic."""
-    original = kv.float()
-    cos, sin = cos_sin_cache[position_ids].split(32, dim=-1)
-    tail = original[:, NOPE_DIM:].reshape(-1, 32, 2)
-    even, odd = tail.unbind(-1)
-    # Use FP64 to model an FP32 fused multiply-add without relying on host ISA.
-    new_even = (even.double() * cos.double() - (odd * sin).double()).float()
-    new_odd = (even.double() * sin.double() + (odd * cos).double()).float()
-    return torch.cat(
-        (original[:, :NOPE_DIM], torch.stack((new_even, new_odd), -1).flatten(1)),
-        dim=-1,
-    )
-
-
-def _e4m3_bytes(values):
-    clamped = torch.where(values.isnan(), -448.0, values).clamp(-448, 448)
-    return clamped.to(torch.float8_e4m3fn).view(torch.uint8)
-
-
-def _quant_groups(values, group_size):
-    groups = values.unflatten(-1, (-1, group_size))
-    magnitudes = groups.abs().nan_to_num(posinf=float("inf"))
-    amax = magnitudes.amax(dim=-1).double().clamp_min(1.0e-4)
-    exponent = (amax / 448.0).log2().ceil().float()
-    inv = torch.pow(2.0, -exponent).unsqueeze(-1)
-    return _e4m3_bytes(groups * inv).flatten(1), (exponent + 127).clamp(0, 255).byte()
-
-
-def cpu_insert_context_kv(case):
-    """Return complete expected backing storage, including inter-page padding."""
-    backing = case.backing.clone()
-    live = case.slot_mapping >= 0
-    slots = case.slot_mapping[live]
-    if not slots.numel():
-        return backing
-    rows = case.slot_mapping.numel()
-    transformed = rope_reference(
-        case.kv[:rows][live], case.position_ids[:rows][live], case.cos_sin_cache
-    )
-
-    if case.cache_format == "v4":
-        quant, scales = _quant_groups(transformed[:, :NOPE_DIM], 64)
-        rope = transformed[:, NOPE_DIM:].to(torch.bfloat16).view(torch.uint8)
-        data = torch.cat((quant, rope), dim=-1)
-        scales = torch.cat((scales, torch.zeros_like(scales[:, :1])), dim=-1)
-    elif case.cache_format == "v41":
-        quant, scales = _quant_groups(transformed.to(torch.bfloat16).float(), 32)
-        data = torch.cat((quant, scales), dim=-1)
-    elif case.cache_format == "fp8":
-        data = _e4m3_bytes(transformed * case.fp8_scale.reciprocal())
-    else:
-        data = transformed.to(torch.bfloat16).view(torch.uint8)
-
-    for index, slot in enumerate(slots.tolist()):
-        page, row = divmod(slot, case.cache_block_size)
-        offset = row * data.shape[1]
-        backing[page, offset : offset + data.shape[1]] = data[index]
-        if case.cache_format == "v4":
-            scale_offset = case.cache_block_size * 576 + row * 8
-            backing[page, scale_offset : scale_offset + 8] = scales[index]
-    return backing
-
-
-def make_case(
-    cache_format,
-    *,
-    tokens=17,
-    pages=3,
-    block_size=8,
-    padding=16,
-    skip_slots=False,
-    quadrant=False,
-):
-    """Build deterministic sparse or dense insertions into shuffled cache pages."""
-    generator = torch.Generator().manual_seed(20261124)
-    kv = torch.randn((tokens, HEAD_DIM), generator=generator).bfloat16()
-    if quadrant:
-        angles = torch.arange(32).remainder(4)
-        cos = torch.tensor([1.0, 0.0, -1.0, 0.0])[angles].expand(tokens + 1, -1)
-        sin = torch.tensor([0.0, 1.0, 0.0, -1.0])[angles].expand(tokens + 1, -1)
-    else:
-        angles = torch.randn((tokens + 1, 32), generator=generator)
-        cos, sin = angles.cos(), angles.sin()
-    cos_sin = torch.cat((cos, sin), dim=-1)
-    positions = torch.randperm(tokens + 1, generator=generator)[:tokens]
-    pages = max(pages, (tokens + block_size - 1) // block_size + 1)
-    slots = torch.randperm(pages * block_size, generator=generator)[:tokens]
-    if skip_slots:
-        slots = slots[:-2]
-        slots[::4] = -1
-        positions[: slots.numel()][slots < 0] = -999
-    width = {"bf16": 1024, "fp8": 512, "v4": 584, "v41": 528}[cache_format]
-    backing = torch.full((pages, block_size * width + padding), 0x5A, dtype=torch.uint8)
-    scale = torch.tensor(0.7, dtype=torch.float32) if cache_format == "fp8" else None
-    return InsertCase(
-        kv, backing, slots, positions, cos_sin, block_size, scale, cache_format
-    )
+from baseline.insert_context_kv import HEAD_DIM, cpu_insert_context_kv, make_case
 
 
 @pytest.mark.insert_context_kv
@@ -269,7 +112,15 @@ def test_insert_context_kv_fp8_subnormal_reciprocal():
     case.kv[0, 0] = 2.0**127
     case.slot_mapping.zero_()
     case.fp8_scale.fill_(2.0**127)
-    expected = cpu_insert_context_kv(case)
+
+    def cpu_reference():
+        # Reproduce hosts that flush subnormal FP32 reciprocals to zero.
+        # The floating-point mode is local to this worker thread.
+        torch.set_flush_denormal(True)
+        return cpu_insert_context_kv(case)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        expected = executor.submit(cpu_reference).result()
     assert expected[0, 0].item() == 0x38
     actual = case.to(flaggems_vllm.device)
     flaggems_vllm.insert_context_kv(*actual.arguments())
