@@ -28,6 +28,7 @@ from flaggems_vllm.ops.qwen4.ple_conv import NULL_BLOCK_ID, ple_conv, ple_short_
 from flaggems_vllm.ops.qwen4.ple_fusion import (
     can_use_ple_gate_norm_triton,
     can_use_ple_prefill_conv_triton,
+    ple_gate,
     ple_gate_norm,
     ple_gate_norm_,
     ple_prefill_short_conv_,
@@ -68,6 +69,7 @@ __all__ = [
     "ple_short_conv_",
     "qwen4_hc_combine_norm",
     "ple_gate_norm_",
+    "ple_gate",
     "ple_gate_norm",
     "ple_prefill_short_conv_",
     "qsa_mqa_paged",

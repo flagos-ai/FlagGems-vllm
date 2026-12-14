@@ -2830,7 +2830,7 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
-- id: ple_gate_norm
+- id: ple_gate
   description: Fuses grouped RMS normalization and PLE gating for Qwen4Exp inference.
     Returns the gated value and its grouped RMS-normalized result.
   for:

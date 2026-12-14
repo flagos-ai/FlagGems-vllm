@@ -465,6 +465,24 @@ def ple_gate_norm_(
     )
 
 
+def ple_gate(
+    key: torch.Tensor,
+    query: torch.Tensor,
+    value: torch.Tensor,
+    key_weight: torch.Tensor,
+    query_weight: torch.Tensor,
+    conv_weight: torch.Tensor,
+    hc_count: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run the Qwen4Exp PLE gate and return the gated and normalized outputs."""
+    from flaggems_vllm import ple_gate_norm
+
+    return ple_gate_norm(
+        key, query, value, key_weight, query_weight, conv_weight, hc_count, eps
+    )
+
+
 def ple_gate_norm(
     key: torch.Tensor,
     query: torch.Tensor,
@@ -683,6 +701,7 @@ __all__ = [
     "can_use_ple_gate_norm_triton",
     "can_use_ple_prefill_conv_triton",
     "ple_gate_norm_",
+    "ple_gate",
     "ple_gate_norm",
     "ple_prefill_short_conv_",
 ]

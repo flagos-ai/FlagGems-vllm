@@ -246,7 +246,10 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_qsa_attention.py",
     ],
     "src/flaggems_vllm/ops/qwen4/qsa_attention.py": ["tests/test_qsa_attention.py"],
-    "src/flaggems_vllm/ops/qwen4/ple_fusion.py": ["tests/test_ple_fusion.py"],
+    "src/flaggems_vllm/ops/qwen4/ple_fusion.py": [
+        "tests/test_ple_fusion.py",
+        "tests/test_ple_gate.py",
+    ],
     "src/flaggems_vllm/ops/kda_bounded.py": [
         "tests/test_kda_bounded.py",
         "tests/test_glm5_numerics.py",
@@ -477,7 +480,10 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_qsa_attention.py",
     ],
     "src/flaggems_vllm/ops/qwen4/qsa_attention.py": ["benchmark/test_qsa_attention.py"],
-    "src/flaggems_vllm/ops/qwen4/ple_fusion.py": ["benchmark/test_ple_fusion.py"],
+    "src/flaggems_vllm/ops/qwen4/ple_fusion.py": [
+        "benchmark/test_ple_fusion.py",
+        "benchmark/test_ple_gate.py",
+    ],
     "src/flaggems_vllm/ops/kda_bounded.py": ["benchmark/test_kda_bounded_perf.py"],
     "src/flaggems_vllm/ops/kda64.py": ["benchmark/test_kda_bounded_perf.py"],
     "src/flaggems_vllm/ops/causal_conv1d.py": ["benchmark/test_glm5_ops_perf.py"],
