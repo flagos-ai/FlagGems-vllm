@@ -474,23 +474,24 @@ jobs:
             bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
           else
             # The image already ships a vendor-patched torch/triton/vLLM stack
-            # (and normally flag-gems). Install this repository without touching
-            # torch or vLLM, plus only missing pure-Python runtime/test deps so
+            # (and normally flag-gems). Install the pinned wheel, this repo,
+            # and only missing pure-Python runtime/test deps without touching
+            # torch or vLLM, so
             # we do not spend minutes upgrading preinstalled wheels like scipy.
             pip_flags=(--disable-pip-version-check --no-build-isolation)
             if [[ -n "${best_index}" ]]; then
               pip_flags+=(--extra-index-url "${best_index}")
             fi
+            system_pip_flags=()
             if [ "$(python3 -c 'import os, sys, sysconfig; print(int(sys.prefix == getattr(sys, "base_prefix", sys.prefix) and os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))')" = "1" ]; then
-              pip_flags+=(--break-system-packages)
+              system_pip_flags=(--break-system-packages)
             fi
+            pip_flags+=("${system_pip_flags[@]}")
             if ! python3 -c 'import setuptools.build_meta as m; assert hasattr(m, "build_editable")' >/dev/null 2>&1; then
               python3 -m pip install "${pip_flags[@]}" "setuptools>=64,<82" wheel packaging
             fi
+            bash tools/install_flag_gems.sh pip python3 "${system_pip_flags[@]}"
             python3 -m pip install "${pip_flags[@]}" --no-deps -e .
-            if ! python3 -c 'import flag_gems' >/dev/null 2>&1; then
-              python3 -m pip install "${pip_flags[@]}" --no-deps flag-gems
-            fi
             missing_deps=()
             while IFS= read -r pkg; do
               [ -n "$pkg" ] && missing_deps+=("$pkg")
