@@ -1,0 +1,293 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+import torch
+
+import flaggems_vllm
+
+from . import accuracy_utils as utils
+
+
+def _scan_seq(state, uf, df, Af, Bf, Cf, Df, bf, softplus, st, en):
+    """Run the recurrence over tokens st..en of a (dim, T) layout.
+
+    Returns (out, state): out has shape (dim, en - st) in float32.
+    """
+    dim, dstate = state.shape
+    out = torch.zeros(dim, en - st, device=state.device, dtype=torch.float32)
+    for i, t in enumerate(range(st, en)):
+        dt = df[:, t] + (bf if bf is not None else 0.0)
+        if softplus:
+            dt = torch.where(dt <= 20.0, torch.log1p(torch.exp(dt)), dt)
+        u_t = uf[:, t]
+        b_t = Bf[0, :, t]
+        c_t = Cf[0, :, t]
+        state = (
+            state * torch.exp(dt[:, None] * Af)
+            + (dt[:, None] * b_t[None, :]) * u_t[:, None]
+        )
+        y = (state * c_t[None, :]).sum(-1)
+        if Df is not None:
+            y = y + Df * u_t
+        out[:, i] = y
+    return out, state
+
+
+def _reference_scan(u, delta, A, B, C, D, z, delta_bias, delta_softplus, qsl):
+    """Reference for the uncached varlen (qsl given) / batched paths."""
+    is_varlen = qsl is not None
+    uf, df = u.float(), delta.float()
+    Bf, Cf = B.float(), C.float()
+    Af = A.float()
+    Df = D.float() if D is not None else None
+    bf = delta_bias.float() if delta_bias is not None else None
+    zf = z.float() if z is not None else None
+    out = torch.zeros_like(df)
+    dstate = A.shape[1]
+
+    if is_varlen:
+        dim = u.shape[0]
+        for s in range(qsl.numel() - 1):
+            st, en = int(qsl[s]), int(qsl[s + 1])
+            state = torch.zeros(dim, dstate, device=u.device, dtype=torch.float32)
+            o, _ = _scan_seq(state, uf, df, Af, Bf, Cf, Df, bf, delta_softplus, st, en)
+            if zf is not None:
+                o = o * torch.nn.functional.silu(zf[:, st:en])
+            out[:, st:en] = o
+    else:
+        batch, dim, seqlen = u.shape
+        for b in range(batch):
+            state = torch.zeros(dim, dstate, device=u.device, dtype=torch.float32)
+            o, _ = _scan_seq(
+                state,
+                uf[b],
+                df[b],
+                Af,
+                Bf[b],
+                Cf[b],
+                Df,
+                bf,
+                delta_softplus,
+                0,
+                seqlen,
+            )
+            if zf is not None:
+                o = o * torch.nn.functional.silu(zf[b])
+            out[b] = o
+    return out
+
+
+def _tol(dtype):
+    return (1e-4, 1e-4) if dtype == torch.float32 else (2e-2, 2e-2)
+
+
+def _make_inputs(device, dtype, batch, dim, dstate, seqlen, has_z):
+    torch.manual_seed(0)
+    u = torch.randn(batch, dim, seqlen, device=device, dtype=dtype)
+    delta = torch.randn(batch, dim, seqlen, device=device, dtype=dtype) * 0.05
+    A = -torch.rand(dim, dstate, device=device, dtype=torch.float32) * 0.5 - 0.05
+    B = torch.randn(batch, 1, dstate, seqlen, device=device, dtype=dtype)
+    C = torch.randn(batch, 1, dstate, seqlen, device=device, dtype=dtype)
+    D = torch.randn(dim, device=device, dtype=dtype)
+    z = torch.randn(batch, dim, seqlen, device=device, dtype=dtype) if has_z else None
+    bias = torch.randn(dim, device=device, dtype=dtype) * 0.05
+    return u, delta, A, B, C, D, z, bias
+
+
+@pytest.mark.selective_scan_fwd
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("has_z", [False, True])
+@pytest.mark.parametrize("softplus", [False, True])
+def test_selective_scan_fwd_varlen(dtype, has_z, softplus):
+    device = torch.device("cuda:0")
+    torch.manual_seed(0)
+    dim, dstate, total = 256, 16, 64
+    qsl = torch.tensor([0, 16, 40, 64], dtype=torch.int32, device=device)
+    u = torch.randn(dim, total, device=device, dtype=dtype)
+    delta = torch.randn(dim, total, device=device, dtype=dtype) * 0.05
+    A = -torch.rand(dim, dstate, device=device, dtype=torch.float32) * 0.5 - 0.05
+    B = torch.randn(1, dstate, total, device=device, dtype=dtype)
+    C = torch.randn(1, dstate, total, device=device, dtype=dtype)
+    D = torch.randn(dim, device=device, dtype=dtype)
+    z = torch.randn(dim, total, device=device, dtype=dtype) if has_z else None
+    bias = torch.randn(dim, device=device, dtype=dtype) * 0.05
+    ref = _reference_scan(u, delta, A, B, C, D, z, bias, softplus, qsl)
+
+    delta_w = delta.clone()
+    z_w = z.clone() if z is not None else None
+    flaggems_vllm.selective_scan_fwd(u, delta_w, A, B, C, D, z_w, bias, softplus, qsl)
+    got = z_w if has_z else delta_w
+    atol, rtol = _tol(dtype)
+    utils.gems_assert_close(got.float(), ref, torch.float32, atol=atol, rtol=rtol)
+
+
+@pytest.mark.selective_scan_fwd
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("has_z", [False, True])
+def test_selective_scan_fwd_batched(dtype, has_z):
+    device = torch.device("cuda:0")
+    batch, dim, dstate, seqlen = 2, 128, 16, 32
+    u, delta, A, B, C, D, z, bias = _make_inputs(
+        device, dtype, batch, dim, dstate, seqlen, has_z
+    )
+    ref = _reference_scan(u, delta, A, B, C, D, z, bias, True, None)
+    delta_w = delta.clone()
+    z_w = z.clone() if z is not None else None
+    flaggems_vllm.selective_scan_fwd(u, delta_w, A, B, C, D, z_w, bias, True, None)
+    got = z_w if has_z else delta_w
+    atol, rtol = _tol(dtype)
+    utils.gems_assert_close(got.float(), ref, torch.float32, atol=atol, rtol=rtol)
+
+
+@pytest.mark.selective_scan_fwd
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_selective_scan_fwd_paged_state(dtype):
+    """cache_indices + ssm_states: initial state read, final state written back."""
+    device = torch.device("cuda:0")
+    batch, dim, dstate, seqlen = 2, 64, 8, 16
+    null_block = 0
+    u, delta, A, B, C, D, z, bias = _make_inputs(
+        device, dtype, batch, dim, dstate, seqlen, False
+    )
+    cache_indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
+    ssm_states = torch.zeros(batch + 1, dim, dstate, device=device, dtype=torch.float32)
+    ssm_states[1] = torch.randn(dim, dstate, device=device) * 0.1
+    ssm_before = ssm_states.clone()
+    init = torch.tensor([True, False], device=device)
+
+    uf, df = u.float(), delta.float()
+    Af, Bf, Cf = A.float(), B.float(), C.float()
+    Df, bf = D.float(), bias.float()
+    ref_out = torch.zeros_like(df)
+    ref_state = ssm_before.clone()
+    for b in range(batch):
+        slot = int(cache_indices[b])
+        state = (
+            ssm_before[slot].clone()
+            if bool(init[b])
+            else torch.zeros(dim, dstate, device=device, dtype=torch.float32)
+        )
+        o, state = _scan_seq(
+            state, uf[b], df[b], Af, Bf[b], Cf[b], Df, bf, True, 0, seqlen
+        )
+        ref_out[b] = o
+        ref_state[slot] = state
+
+    delta_w = delta.clone()
+    flaggems_vllm.selective_scan_fwd(
+        u,
+        delta_w,
+        A,
+        B,
+        C,
+        D,
+        None,
+        bias,
+        True,
+        None,
+        cache_indices=cache_indices,
+        has_initial_state=init,
+        ssm_states=ssm_states,
+        null_block_id=null_block,
+    )
+    atol, rtol = _tol(dtype)
+    utils.gems_assert_close(
+        delta_w.float(), ref_out, torch.float32, atol=atol, rtol=rtol
+    )
+    assert torch.allclose(
+        ssm_states[1:], ref_state[1:], atol=2e-2, rtol=2e-2
+    ), "ssm_states were not updated in place"
+    assert torch.equal(
+        ssm_states[null_block], ssm_before[null_block]
+    ), "null block state must not be touched"
+
+
+@pytest.mark.selective_scan_fwd
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_selective_scan_fwd_apc_chunked(dtype):
+    """APC mode: chunked sequence writes one state per block boundary."""
+    device = torch.device("cuda:0")
+    dim, dstate = 32, 8
+    block_size = 4
+    total = 7
+    cu_chunk_seqlen = torch.tensor([0, 4, 7], dtype=torch.int32, device=device)
+    last_chunk_indices = torch.tensor([1], dtype=torch.int32, device=device)
+    block_idx_first = torch.tensor([1], dtype=torch.int32, device=device)
+    block_idx_last = torch.tensor([2], dtype=torch.int32, device=device)
+    initial_state_idx = torch.tensor([0], dtype=torch.int32, device=device)
+    cache_indices = torch.tensor([[1, 2, 3]], dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, total], dtype=torch.int32, device=device)
+
+    u = torch.randn(dim, total, device=device, dtype=dtype)
+    delta = torch.randn(dim, total, device=device, dtype=dtype) * 0.05
+    A = -torch.rand(dim, dstate, device=device, dtype=torch.float32) * 0.5 - 0.05
+    B = torch.randn(1, dstate, total, device=device, dtype=dtype)
+    C = torch.randn(1, dstate, total, device=device, dtype=dtype)
+    bias = torch.randn(dim, device=device, dtype=dtype) * 0.05
+    ssm_states = torch.zeros(4, dim, dstate, device=device, dtype=torch.float32)
+    ssm_states[1] = torch.randn(dim, dstate, device=device) * 0.1
+    init = torch.tensor([True], device=device)
+
+    uf, df = u.float(), delta.float()
+    Af, Bf, Cf, bf = A.float(), B.float(), C.float(), bias.float()
+    state = ssm_states[1].clone()
+    ref_out = torch.zeros(dim, total, device=device)
+    ref_state = ssm_states.clone()
+    pos = 0
+    for chunk_tokens, slot in ((4, 2), (3, 3)):
+        o, state = _scan_seq(
+            state, uf, df, Af, Bf, Cf, None, bf, True, pos, pos + chunk_tokens
+        )
+        ref_out[:, pos : pos + chunk_tokens] = o
+        pos += chunk_tokens
+        ref_state[slot] = state.clone()
+
+    delta_w = delta.clone()
+    flaggems_vllm.selective_scan_fwd(
+        u,
+        delta_w,
+        A,
+        B,
+        C,
+        None,
+        None,
+        bias,
+        True,
+        qsl,
+        cache_indices=cache_indices,
+        has_initial_state=init,
+        ssm_states=ssm_states,
+        null_block_id=0,
+        block_size=block_size,
+        block_idx_first_scheduled_token=block_idx_first,
+        block_idx_last_scheduled_token=block_idx_last,
+        initial_state_idx=initial_state_idx,
+        cu_chunk_seqlen=cu_chunk_seqlen,
+        last_chunk_indices=last_chunk_indices,
+    )
+    atol, rtol = _tol(dtype)
+    utils.gems_assert_close(
+        delta_w.float(), ref_out, torch.float32, atol=atol, rtol=rtol
+    )
+    assert torch.allclose(
+        ssm_states[2], ref_state[2], atol=2e-2, rtol=2e-2
+    ), "chunk 0 state not written to block 2"
+    assert torch.allclose(
+        ssm_states[3], ref_state[3], atol=2e-2, rtol=2e-2
+    ), "chunk 1 state not written to block 3"
