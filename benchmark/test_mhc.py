@@ -534,6 +534,8 @@ class MHCPreBenchmark(base.Benchmark):
             (8192, 2560),
             (8192, 4096),
         ]
+        if VENDOR == "mthreads":
+            self.shapes.extend((n, 3584) for n in (1, 4, 10, 16, 20, 30, 40, 48, 64))
 
     def get_input_iter(self, dtype):
         for n, hidden_size in self.shapes:
