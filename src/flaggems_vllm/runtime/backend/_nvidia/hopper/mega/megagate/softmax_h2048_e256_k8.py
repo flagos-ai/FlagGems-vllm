@@ -42,13 +42,13 @@ from .context import (
     validate_prepare_inputs,
     validate_runtime_inputs,
 )
+from .dispatch_types import KernelPlan
 from .errors import MegaGateContextError, UnpreparedShapeError
 from .kernels.preallocated_scratch_runtime import (
     ExactGridUnboundPreallocatedScratchCompiledRunner,
 )
 from .kernels.runtime import ExactGridUnboundCompiledRunner
 from .registry import get_module_dispatch
-from .types import KernelPlan
 
 PROFILE: Final = "qwen_h2048_e256_k8"
 TOKEN_TO_LEAF: Final = get_module_dispatch(__name__)

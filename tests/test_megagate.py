@@ -49,6 +49,7 @@ from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate.api import (
 from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate.capabilities import (
     _has_module_wide_named_barrier_support,
     is_megagate_available,
+    require_megagate_tle,
     supports_megagate_tle,
     supports_module_wide_named_barriers,
 )
@@ -143,6 +144,23 @@ def test_megagate_tle_capability_is_operator_local() -> None:
             assert not supports_megagate_tle(language), name
             assert vars(namespace) == before
             setattr(namespace, name, value)
+
+
+def test_megagate_handles_missing_tle_shared_library(monkeypatch) -> None:
+    original_import = __import__
+
+    def import_without_cuda_runtime(name, *args, **kwargs):
+        if name.startswith("triton.experimental.tle.language"):
+            raise OSError("libcudart.so.12: cannot open shared object file")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", import_without_cuda_runtime)
+    assert not is_megagate_available()
+    # Probe without changing the cached result used by the other Hopper tests.
+    assert not supports_module_wide_named_barriers.__wrapped__()
+    with pytest.raises(RuntimeError, match="requires Triton TLE support") as exc:
+        require_megagate_tle()
+    assert isinstance(exc.value.__cause__, OSError)
 
 
 def test_megagate_named_barrier_capability_requires_fixed_contract() -> None:

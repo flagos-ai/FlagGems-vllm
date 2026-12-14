@@ -17,6 +17,9 @@
 from functools import lru_cache
 from inspect import Parameter, signature
 
+# FlagTree can raise OSError while loading a missing CUDA shared library.
+_TLE_IMPORT_ERRORS = (ImportError, OSError, RuntimeError)
+
 
 def supports_megagate_tle(language) -> bool:
     """Whether ``language`` exposes every TLE primitive used by MegaGate."""
@@ -78,7 +81,7 @@ def supports_module_wide_named_barriers() -> bool:
     try:
         from triton._C import libtriton
         from triton.experimental.tle.language.gpu import core
-    except (ImportError, RuntimeError):
+    except _TLE_IMPORT_ERRORS:
         return False
     return _has_module_wide_named_barrier_support(core, libtriton)
 
@@ -88,7 +91,7 @@ def is_megagate_available() -> bool:
 
     try:
         import triton.experimental.tle.language as language
-    except (ImportError, RuntimeError):
+    except _TLE_IMPORT_ERRORS:
         return False
     return supports_megagate_tle(language) and supports_module_wide_named_barriers()
 
@@ -98,7 +101,7 @@ def require_megagate_tle() -> None:
 
     try:
         import triton.experimental.tle.language as language
-    except (ImportError, RuntimeError) as error:
+    except _TLE_IMPORT_ERRORS as error:
         raise RuntimeError("MegaGate requires Triton TLE support") from error
     if not supports_megagate_tle(language):
         raise RuntimeError(

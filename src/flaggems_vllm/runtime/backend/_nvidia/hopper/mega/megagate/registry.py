@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Mapping
 
-from .types import KernelPlan, RoutingMode, ShapeKey
+from .dispatch_types import KernelPlan, RoutingMode, ShapeKey
 
 
 @dataclass(frozen=True)

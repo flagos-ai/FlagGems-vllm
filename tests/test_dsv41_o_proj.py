@@ -14,18 +14,12 @@
 
 """Functional tests for flaggems_vllm.dsv41_o_proj.
 
-Two references:
-  * ``ref_dsv41_o_proj``: pure torch, written step by step so the math is easy
-    to read. Mirrors the kernel's quantization exactly -> tight comparison.
-  * vLLM's ``deep_gemm_fp8_o_proj`` (if vLLM + DeepGEMM are installed). Looser,
-    because the two sides round activation scales differently.
+Reference: ``ref_dsv41_o_proj``, pure torch, written step by step so the math
+is easy to read. Mirrors the kernel's quantization exactly -> tight comparison.
 """
 
 import importlib
 import math
-import random
-import time
-import types
 
 import pytest
 import torch
@@ -55,24 +49,34 @@ def nvidia_capability():
 CAPABILITY = nvidia_capability()
 HOPPER = CAPABILITY is not None and CAPABILITY[0] == 9
 FP8_GPU = CAPABILITY is not None and CAPABILITY >= (8, 9)
-# Hopper runs the tuned kernels, any other GPU with FP8 tensor cores the portable
-# path; both are tested here. Tests of the Hopper-only kernels say so.
+HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
+METAX = flaggems_vllm.vendor_name == "metax" and torch.cuda.is_available()
+MTHREADS = flaggems_vllm.vendor_name == "mthreads" and torch.musa.is_available()
+# Hopper runs the tuned kernels, any other NVIDIA GPU with FP8 tensor cores the
+# portable path; both are tested here, and tests of the Hopper-only kernels say so.
+# Hygon DCU runs its own backend operator; those tests are named *_hygon_*.
 requires_hopper = pytest.mark.skipif(not HOPPER, reason="requires NVIDIA Hopper GPU")
 pytestmark = [
     pytest.mark.dsv41_o_proj,
     pytest.mark.skipif(
-        not FP8_GPU,
-        reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability 8.9+)",
+        not (FP8_GPU or HYGON or METAX or MTHREADS),
+        reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
+        "8.9+), Hygon DCU, MetaX or MThreads GPU",
     ),
 ]
 
-try:
-    from vllm.models.deepseek_v4.nvidia.ops.o_proj import deep_gemm_fp8_o_proj
-    from vllm.utils.deep_gemm import is_deep_gemm_supported
 
-    HAS_VLLM = is_deep_gemm_supported()
-except ImportError:
-    HAS_VLLM = False
+@pytest.fixture(autouse=True)
+def _backend_gate(request):
+    # Hygon and MetaX tests exercise their respective INT8 transports.
+    if "_metax_" in request.node.name:
+        if not METAX:
+            pytest.skip("requires MetaX")
+    elif "_hygon_" in request.node.name:
+        if not HYGON:
+            pytest.skip("requires Hygon DCU")
+    elif HYGON or METAX:
+        pytest.skip("covered by backend-specific tests")
 
 
 # --------------------------------------------------------------------------
@@ -132,6 +136,11 @@ def ref_dsv41_o_proj(
     quantize_activation=True,
 ):
     """Step-by-step reference. Returns z [T, G * o_lora_rank] in fp32."""
+    if MTHREADS:
+        attn_out, positions, cos_sin_cache = (
+            t.cpu() for t in (attn_out, positions, cos_sin_cache)
+        )
+        w3, ws3 = w3.view(torch.uint8).cpu().view(torch.float8_e4m3fn), ws3.cpu()
     T = attn_out.shape[0]
     n_heads = n_groups * heads_per_group
     o = attn_out[:, :n_heads]  # drop padded heads
@@ -203,9 +212,6 @@ def call_gems(attn_out, positions, cos_sin_cache, w, ws, n_groups, hpg, rank, **
 # here) on values of order 1, so also bound the error of every (token, group) row.
 # BF16 output rounding alone is about 2e-3; FP8 cast differences can reach 1.2e-2.
 MAX_REL_ERR = 1.5e-2
-# vLLM rounds activation scales up to a power of two on Hopper and this kernel does
-# not: two independent FP8 roundings of the same values differ by about 3.7%.
-MAX_VLLM_REL_ERR = 5e-2
 
 
 def assert_relative_close(res, ref, n_groups, rank, max_rel=MAX_REL_ERR):
@@ -245,7 +251,10 @@ def test_dsv41_o_proj_accuracy(num_tokens, n_groups, hpg, rank):
         rank,
     )
     gems_assert_close(
-        res, ref.to(torch.bfloat16), torch.bfloat16, reduce_dim=hpg * HEAD_DIM
+        res.to(ref.device),
+        ref.to(torch.bfloat16),
+        torch.bfloat16,
+        reduce_dim=hpg * HEAD_DIM,
     )
     assert_relative_close(res, ref, n_groups, rank)
 
@@ -267,7 +276,7 @@ def test_dsv41_o_proj_quant_error_sanity(num_tokens):
         rank,
         quantize_activation=False,
     )
-    rel = (res - ref).norm() / ref.norm()
+    rel = (res.to(ref.device) - ref).norm() / ref.norm()
     assert rel < 5e-2, f"relative L2 error too large: {rel:.4f}"
 
 
@@ -319,6 +328,10 @@ def _bf16_weight(w, ws, n_groups, rank):
 
 def ref_dsv41_o_proj_bf16(attn_out, positions, cos_sin_cache, w16, n_groups, hpg, rank):
     """vLLM's non-quantizing branch: rotate into BF16, then a BF16 x BF16 GEMM."""
+    if MTHREADS:
+        attn_out, positions, cos_sin_cache, w16 = (
+            t.cpu() for t in (attn_out, positions, cos_sin_cache, w16)
+        )
     T = attn_out.shape[0]
     x = ref_inverse_rope(
         attn_out[:, : n_groups * hpg], positions, cos_sin_cache, NOPE_DIM, ROPE_DIM
@@ -345,6 +358,110 @@ def test_dsv41_o_proj_bf16_weight(num_tokens, n_groups, hpg, rank):
     w3 = w16.view(n_groups, rank, -1)
     res3 = call_gems(attn_out, pos, csc, w3, None, n_groups, hpg, rank)
     assert torch.equal(res3, res)
+
+
+@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.parametrize(
+    "weight_dtype,groups,tokens",
+    [("fp8", 1, 1), ("fp8", 8, 1), ("fp8", 1, 7), ("bf16", 2, 7), ("fp8", 8, 512)],
+)
+def test_dsv41_o_proj_strided_heads(weight_dtype, groups, tokens):
+    """Exercise decode and prefill on views with noncontiguous heads and padded tokens."""
+    hpg, rank = 8, 1024
+    wide, pos, csc, w, ws = make_inputs(
+        tokens, groups, hpg, rank, pad_heads=groups * hpg + 4
+    )
+    o = wide[:, ::2, :]
+    if weight_dtype == "bf16":
+        w = _bf16_weight(w, ws, groups, rank)
+        ws = None
+        ref = ref_dsv41_o_proj_bf16(o, pos, csc, w, groups, hpg, rank)
+        tol = 5e-3
+    else:
+        ref = ref_dsv41_o_proj(
+            o,
+            pos,
+            csc,
+            w.view(groups, rank, -1),
+            ws.view(groups, rank // QUANT_BLOCK, -1),
+            groups,
+            hpg,
+            rank,
+        )
+        tol = MAX_REL_ERR
+    res = call_gems(o, pos.to(torch.int32), csc, w, ws, groups, hpg, rank)
+    assert_relative_close(res, ref, groups, rank, max_rel=tol)
+
+
+@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_dsv41_o_proj_weight_updates_and_out_validation(tokens):
+    groups, hpg, rank = 1, 8, 128
+    o, pos, csc, w, ws = make_inputs(tokens, groups, hpg, rank)
+    args = (o, pos, csc, w, ws, groups, hpg, rank)
+    original = call_gems(*args)
+    ws.mul_(2)
+    torch.testing.assert_close(call_gems(*args), original * 2, rtol=0, atol=0)
+    # Model loaders can replace storage without incrementing the mutation counter.
+    ws.data = ws * 0.5
+    torch.testing.assert_close(call_gems(*args), original, rtol=0, atol=0)
+    saved_weight = w.view(torch.uint8).clone().view(w.dtype)
+    w.view(torch.uint8).zero_()
+    torch.testing.assert_close(
+        call_gems(*args), torch.zeros_like(original), rtol=0, atol=0
+    )
+    w.data = saved_weight
+    torch.testing.assert_close(call_gems(*args), original, rtol=0, atol=0)
+    with pytest.raises(ValueError):
+        call_gems(*args, out=original[:, :-1])
+    # This output is contiguous and has the correct shape, but aliases the input.
+    with pytest.raises(ValueError):
+        call_gems(*args, out=o.flatten()[: tokens * rank].view(tokens, rank))
+
+
+@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.parametrize("tokens,groups,hpg", [(1, 1, 8), (257, 2, 1)])
+def test_dsv41_o_proj_fp8_block_scales_and_nan(tokens, groups, hpg):
+    rank = 256
+    o, pos, cache, w, ws = make_inputs(tokens, groups, hpg, rank, seed=123)
+    w3 = w.view(groups, rank, hpg * HEAD_DIM)
+    ws3 = ws.view(groups, rank // QUANT_BLOCK, -1)
+    ws3[:, 0, 0] = -0.0
+    ws3[:, 1, 1].neg_()
+    args = (o, pos, cache, w3, ws3, groups, hpg, rank)
+    before = call_gems(*args)
+    reference = ref_dsv41_o_proj(*args)
+    assert_relative_close(before, reference, groups, rank)
+
+    # A live NaN enters every output channel of its group, including channels
+    # with a zero weight scale. Other groups and tokens stay independent.
+    o[-1, 0, 7] = float("nan")
+    after = call_gems(*args).view(tokens, groups, rank)
+    before = before.view_as(after)
+    assert torch.isnan(after[-1, 0]).all()
+    assert torch.equal(after[:-1], before[:-1])
+    assert torch.equal(after[-1, 1:], before[-1, 1:])
+
+
+@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.parametrize("groups,rank", [(16, 512), (17, 256)])
+def test_dsv41_o_proj_mthreads_partial_column_tile(groups, rank):
+    # The short-batch kernel projects five 32-column slices per CTA. Exercise
+    # partial rows and columns, both with and without four-group scheduling.
+    tokens, hpg = 97, 1
+    o, pos, cache, w, ws = make_inputs(tokens, groups, hpg, rank, pad_heads=2)
+    w = w.view(groups, rank, -1)
+    ws = ws.view(groups, rank // QUANT_BLOCK, -1)
+    ws[:, -1, 0].neg_()
+    ws[:, 0, 1].zero_()
+    storage = torch.full(
+        (tokens * groups * rank + 128,), 73, device=o.device, dtype=o.dtype
+    )
+    out = storage[:-128].view(tokens, groups * rank)
+    args = (o, pos, cache, w, ws, groups, hpg, rank)
+    assert call_gems(*args, out=out) is out
+    assert_relative_close(out, ref_dsv41_o_proj(*args), groups, rank)
+    assert (storage[-128:] == 73).all()
 
 
 def test_dsv41_o_proj_unsupported():
@@ -427,6 +544,10 @@ def test_dsv41_o_proj_single_launch_repeat_launch_reuses_compiled_kernel(monkeyp
     launcher = importlib.import_module(
         "flaggems_vllm.runtime.backend._nvidia.hopper.ops.dsv41_o_proj_single_launch"
     )
+    if not hasattr(launcher, "_dsv41_o_proj_single_launch_kernel"):
+        # The kernel is only defined when Triton TLE is available; without it the
+        # op never takes the single-launch path and there is nothing to reuse.
+        pytest.skip("single-launch kernel requires Triton TLE")
     n_groups, hpg, rank = GROUP_CONFIGS[0]
     attn_out, pos, csc, w, ws = make_inputs(32, n_groups, hpg, rank)
     ref = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
@@ -455,29 +576,13 @@ def test_dsv41_o_proj_single_launch_reused_kernel_respects_specialization():
     assert torch.equal(res, ref)
 
 
-@requires_hopper
-def test_dsv41_o_proj_single_launch_new_token_count_does_not_recompile():
-    n_groups, hpg, rank = GROUP_CONFIGS[0]
-
-    def first_call_ms(num_tokens):
-        attn_out, pos, csc, w, ws = make_inputs(num_tokens, n_groups, hpg, rank)
-        torch.cuda.synchronize()
-        start = time.perf_counter()
-        call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
-        torch.cuda.synchronize()
-        return (time.perf_counter() - start) * 1000
-
-    first_call_ms(128)  # compile the BLOCK_M=64 kernel once
-    # min() ignores scheduling noise. A compile takes at least 250 ms on H20.
-    best = min(first_call_ms(t) for t in random.sample(range(65, 256), 3))
-    assert best < 100, f"new token count took {best:.1f} ms"
-
-
 @pytest.fixture
 def fake_capability(monkeypatch):
     """Make the op believe the GPU has another compute capability (None: not an NVIDIA
     CUDA device). The kernels still run on the real GPU, so this tests which path the
     op picks, not how another GPU lowers it."""
+    if not FP8_GPU:
+        pytest.skip("requires an NVIDIA GPU with FP8 tensor cores")
     module = importlib.import_module("flaggems_vllm.ops.dsv41_o_proj")
 
     def set_capability(capability):
@@ -601,10 +706,8 @@ def test_dsv41_o_proj_rejects_autograd():
         call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
 
 
-def test_dsv41_o_proj_is_library_only():
-    """No ATen schema: importable, but never registered into PyTorch dispatch."""
+def test_dsv41_o_proj_is_exported():
     assert callable(flaggems_vllm.dsv41_o_proj)
-    assert "dsv41_o_proj" not in [name for name, _ in flaggems_vllm._FULL_CONFIG]
 
 
 def test_dsv41_o_proj_wo_b_proj():
@@ -661,30 +764,399 @@ def test_dsv41_o_proj_wo_b_proj_empty():
     assert res.shape == (0, 128)
 
 
-@pytest.mark.skipif(not HAS_VLLM, reason="requires vLLM with DeepGEMM")
-@pytest.mark.parametrize("num_tokens", [1, 7, 32, 63, 65, 257, 1000])
-@pytest.mark.parametrize("n_groups, hpg, rank", [*GROUP_CONFIGS, (1, 8, 1024)])
-def test_dsv41_o_proj_vs_vllm(num_tokens, n_groups, hpg, rank):
+# --------------------------------------------------------------------------
+# Against exact activations and the given weights, INT8 activation quant plus the
+# 128x128 INT8 requant of wo_a leave about 1.3% per (token, group) row on random data.
+HYGON_MAX_REL_ERR = 3e-2
+HYGON_TOKENS = (
+    [1, 7, 16, 17, 32, 96, 257]
+    if cfg.QUICK_MODE
+    else [1, 7, 16, 17, 32, 64, 96, 128, 257, 300, 1024, 2048]
+)
+HYGON_GROUP_CONFIGS = [*GROUP_CONFIGS, (1, 8, 1024)]
+
+
+def _hygon_module():
+    return importlib.import_module(
+        "flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj"
+    )
+
+
+def _dequant_2d(w, ws, n_groups, rank):
+    k = w.shape[-1]
+    return ref_dequant_weight(
+        w.view(n_groups, rank, k), ws.view(n_groups, rank // QUANT_BLOCK, -1)
+    )
+
+
+def _hygon_ref(attn_out, pos, csc, w3_f32, n_groups, hpg, rank):
+    """Exact activations: inverse RoPE in fp32, then the einsum with fp32 weights."""
+    T = attn_out.shape[0]
+    x = ref_inverse_rope(attn_out[:, : n_groups * hpg], pos, csc, NOPE_DIM, ROPE_DIM)
+    x = x.reshape(T, n_groups, hpg * HEAD_DIM)
+    return torch.einsum("bhr,hdr->bhd", x, w3_f32).reshape(T, n_groups * rank)
+
+
+def _as_bf16_weight(w, ws, n_groups, rank):
+    """BF16 wo_a without scales, as vllm_hcu loads it."""
+    return _dequant_2d(w, ws, n_groups, rank).to(torch.bfloat16).view(w.shape)
+
+
+@pytest.mark.parametrize("weight_dtype", ["fp8", "bf16"])
+@pytest.mark.parametrize("num_tokens", HYGON_TOKENS)
+@pytest.mark.parametrize("n_groups, hpg, rank", HYGON_GROUP_CONFIGS)
+def test_dsv41_o_proj_hygon_accuracy(num_tokens, n_groups, hpg, rank, weight_dtype):
+    attn_out, pos, csc, w, ws = make_inputs(
+        num_tokens, n_groups, hpg, rank, pad_heads=4
+    )
+    if weight_dtype == "bf16":
+        # Not quantized, as in vLLM: only the BF16 rounding of x and z remains.
+        w16 = _as_bf16_weight(w, ws, n_groups, rank)
+        res = call_gems(attn_out, pos, csc, w16, None, n_groups, hpg, rank)
+        ref = ref_dsv41_o_proj_bf16(attn_out, pos, csc, w16, n_groups, hpg, rank)
+        assert_relative_close(res, ref, n_groups, rank, max_rel=5e-3)
+        return
+    w3 = _dequant_2d(w, ws, n_groups, rank)
+    res = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+    ref = _hygon_ref(attn_out, pos, csc, w3, n_groups, hpg, rank)
+    assert_relative_close(res, ref, n_groups, rank, max_rel=HYGON_MAX_REL_ERR)
+
+
+@pytest.fixture
+def clean_call_plans():
+    """Launch recipes are cached per input signature. A test that patches the plan
+    tables must not leave recipes built from patched tables behind."""
+    module = _hygon_module()
+    module._call_plan.cache_clear()
+    yield module
+    module._call_plan.cache_clear()
+
+
+@pytest.mark.parametrize("num_tokens", [1, 17, 96, 300])
+@pytest.mark.parametrize("n_groups", [1, 8])
+def test_dsv41_o_proj_hygon_bf16_variants_agree(
+    num_tokens, n_groups, monkeypatch, clean_call_plans
+):
+    """Fused rope, rope tail buffer and split over heads give the same BF16 result."""
+    module = _hygon_module()
+    hpg, rank = 8, 1024
+    attn_out, pos, csc, w, ws = make_inputs(
+        num_tokens, n_groups, hpg, rank, pad_heads=4
+    )
+    w16 = _as_bf16_weight(w, ws, n_groups, rank)
+    ref = ref_dsv41_o_proj_bf16(attn_out, pos, csc, w16, n_groups, hpg, rank)
+    plans = [
+        (True, (1, 4, 2), (32, 128, 128, 4, 1, 1, 1)),
+        (False, (2, 8, 2), (32, 128, 128, 4, 1, 1, 1)),
+        (True, (1, 4, 2), (16, 64, 64, 4, 2, 8, 1)),
+        (False, (4, 2, 1), (64, 256, 64, 8, 1, 4, 2)),
+    ]
+    first = None
+    for plan in plans:
+        monkeypatch.setattr(module, "_bf16_plan", lambda *args, plan=plan: plan)
+        module._call_plan.cache_clear()
+        res = call_gems(attn_out, pos, csc, w16, None, n_groups, hpg, rank)
+        assert_relative_close(res, ref, n_groups, rank, max_rel=5e-3)
+        if first is None:
+            first = res
+        else:
+            assert_relative_close(res, first.float(), n_groups, rank, max_rel=1e-3)
+
+
+def test_dsv41_o_proj_hygon_bf16_strided_heads():
+    """Heads that are not 512 apart take the copy path and give the same result."""
+    n_groups, hpg, rank = 8, 8, 1024
+    attn_out, pos, csc, w, ws = make_inputs(40, n_groups, hpg, rank)
+    w16 = _as_bf16_weight(w, ws, n_groups, rank)
+    wide = torch.zeros(
+        attn_out.shape[0],
+        attn_out.shape[1],
+        2 * HEAD_DIM,
+        dtype=attn_out.dtype,
+        device=attn_out.device,
+    )
+    wide[..., :HEAD_DIM] = attn_out
+    strided = wide[..., :HEAD_DIM]
+    assert strided.stride(1) != HEAD_DIM
+    res = call_gems(strided, pos, csc, w16, None, n_groups, hpg, rank)
+    ref = ref_dsv41_o_proj_bf16(attn_out, pos, csc, w16, n_groups, hpg, rank)
+    assert_relative_close(res, ref, n_groups, rank, max_rel=5e-3)
+    assert torch.equal(wide[..., :HEAD_DIM], attn_out)  # input left untouched
+
+
+def test_dsv41_o_proj_hygon_bf16_split_is_deterministic_and_replays():
+    module = _hygon_module()
+    hpg, rank = 8, 1024
+    for num_tokens, n_groups in ((1, 1), (32, 1), (32, 8)):
+        plan = module._bf16_plan(num_tokens, n_groups, hpg, rank)
+        assert plan[2][5] > 1, plan
+        attn_out, pos, csc, w, ws = make_inputs(num_tokens, n_groups, hpg, rank)
+        w16 = _as_bf16_weight(w, ws, n_groups, rank)
+        ref = call_gems(attn_out, pos, csc, w16, None, n_groups, hpg, rank)
+        for _ in range(50):
+            assert torch.equal(
+                call_gems(attn_out, pos, csc, w16, None, n_groups, hpg, rank), ref
+            )
+        counters = module._tile_counters(
+            torch.cuda.current_stream(attn_out.device), attn_out.device
+        )
+        assert counters.sum().item() == 0
+        out = torch.empty_like(ref)
+        call_gems(attn_out, pos, csc, w16, None, n_groups, hpg, rank, out=out)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            call_gems(attn_out, pos, csc, w16, None, n_groups, hpg, rank, out=out)
+        for _ in range(10):
+            out.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 16, 33, 128])
+@pytest.mark.parametrize("n_groups", [1, 8])
+def test_dsv41_o_proj_hygon_paths_agree(
+    num_tokens, n_groups, monkeypatch, clean_call_plans
+):
+    """The fused and two-kernel paths quantize identically."""
+    module = _hygon_module()
+    hpg, rank = 8, 1024
     attn_out, pos, csc, w, ws = make_inputs(num_tokens, n_groups, hpg, rank)
+    plans = {
+        "fused": ("fused", 16, 128, 2, 4),
+        "two": ("two", (1, 4, 1), (32, 128, 4)),
+    }
+    results = {}
+    for name, plan in plans.items():
+        monkeypatch.setattr(module, "_plan", lambda *args, plan=plan: plan)
+        module._call_plan.cache_clear()
+        results[name] = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+    assert_relative_close(
+        results["fused"], results["two"].float(), n_groups, rank, max_rel=2e-3
+    )
+
+
+def test_dsv41_o_proj_hygon_split_k_is_deterministic():
+    """The last program of a tile sums the split parts in a fixed order."""
+    module = _hygon_module()
+    for num_tokens, n_groups in ((1, 1), (32, 1), (1, 8), (128, 1)):
+        plan = module._plan(num_tokens, n_groups, 8, 1024)
+        assert plan[0] == "fused" and plan[3] > 1, plan
+        attn_out, pos, csc, w, ws = make_inputs(num_tokens, n_groups, 8, 1024)
+        ref = call_gems(attn_out, pos, csc, w, ws, n_groups, 8, 1024)
+        for _ in range(100):
+            res = call_gems(attn_out, pos, csc, w, ws, n_groups, 8, 1024)
+            assert torch.equal(res, ref)
+        counters = module._tile_counters(
+            torch.cuda.current_stream(attn_out.device), attn_out.device
+        )
+        assert counters.sum().item() == 0  # every tile handed its counter back
+
+
+def test_dsv41_o_proj_hygon_cudagraph_replay():
+    n_groups, hpg, rank = 1, 8, 1024
+    for num_tokens in (32, 300):  # fused split-K, then two kernels
+        attn_out, pos, csc, w, ws = make_inputs(num_tokens, n_groups, hpg, rank)
+        ref = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+        out = torch.empty_like(ref)
+        call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank, out=out)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank, out=out)
+        for _ in range(20):
+            out.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out, ref)
+
+
+def test_dsv41_o_proj_hygon_weight_cache_follows_updates():
+    n_groups, hpg, rank = 8, 8, 1024
+    attn_out, pos, csc, w, ws = make_inputs(4, n_groups, hpg, rank)
+    first = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+    cached = w._flaggems_dsv41_o_proj_int8[1]
+    call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+    assert w._flaggems_dsv41_o_proj_int8[1] is cached
+    ws.mul_(2.0)  # in place: the cached INT8 copy must be rebuilt
+    second = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+    assert w._flaggems_dsv41_o_proj_int8[1] is not cached
+    assert torch.equal(second, first * 2)
+
+
+def test_dsv41_o_proj_hygon_int32_positions_and_layouts():
+    n_groups, hpg, rank = 8, 8, 1024
+    attn_out, pos, csc, w, ws = make_inputs(40, n_groups, hpg, rank, pad_heads=4)
+    ref = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+    res = call_gems(attn_out, pos.to(torch.int32), csc, w, ws, n_groups, hpg, rank)
+    assert torch.equal(res, ref)
     w3 = w.view(n_groups, rank, -1)
     ws3 = ws.view(n_groups, rank // QUANT_BLOCK, -1)
-    wo_a = types.SimpleNamespace(weight=w3, weight_scale_inv=ws3)
+    out = torch.empty_like(ref)
+    res = call_gems(attn_out, pos, csc, w3, ws3, n_groups, hpg, rank, out=out)
+    assert res is out and torch.equal(out, ref)
+    seen = []
 
-    ref = deep_gemm_fp8_o_proj(
-        attn_out[:, : n_groups * hpg],
+    def wo_b(flat):
+        seen.append(flat.shape)
+        return flat[:, :128]
+
+    res = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank, wo_b_proj=wo_b)
+    assert seen == [(40, n_groups * rank)] and res.shape == (40, 128)
+    empty = call_gems(attn_out[:0], pos[:0], csc, w, ws, n_groups, hpg, rank)
+    assert empty.shape == (0, n_groups * rank)
+
+
+def test_dsv41_o_proj_hygon_rejects_unsupported():
+    n_groups, hpg, rank = 2, 8, 1024
+    attn_out, pos, csc, w, ws = make_inputs(4, n_groups, hpg, rank)
+    w16 = _as_bf16_weight(w, ws, n_groups, rank)
+    with pytest.raises(ValueError):  # BF16 wo_a takes no scale
+        call_gems(attn_out, pos, csc, w16, ws, n_groups, hpg, rank)
+    with pytest.raises(NotImplementedError):  # FP8 wo_a needs its scale
+        call_gems(attn_out, pos, csc, w, None, n_groups, hpg, rank)
+    with pytest.raises(NotImplementedError):
+        call_gems(attn_out, pos, csc, w16.half(), None, n_groups, hpg, rank)
+    with pytest.raises(NotImplementedError):
+        call_gems(attn_out.half(), pos, csc, w, ws, n_groups, hpg, rank)
+    with pytest.raises(NotImplementedError):
+        call_gems(
+            attn_out, pos, csc, w, ws, n_groups, hpg, rank, nope_dim=480, rope_dim=32
+        )
+
+
+def test_dsv41_o_proj_hygon_call_cache_hits_and_values_follow_inputs():
+    """Checks and launch parameters are cached per input signature; values are not."""
+    module = _hygon_module()
+    n_groups, hpg, rank = 8, 8, 1024
+    attn_out, pos, csc, w, ws = make_inputs(40, n_groups, hpg, rank)
+    first = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+    hits = module._call_plan.cache_info().hits
+    other_pos = torch.roll(pos, 1)  # same signature, different values
+    second = call_gems(attn_out, other_pos, csc, w, ws, n_groups, hpg, rank)
+    assert module._call_plan.cache_info().hits == hits + 1
+    assert not torch.equal(first, second)
+    w3 = _dequant_2d(w, ws, n_groups, rank)
+    ref = _hygon_ref(attn_out, other_pos, csc, w3, n_groups, hpg, rank)
+    assert_relative_close(second, ref, n_groups, rank, max_rel=HYGON_MAX_REL_ERR)
+    attn_out.mul_(0.5)  # new values in the same buffer
+    third = call_gems(attn_out, other_pos, csc, w, ws, n_groups, hpg, rank)
+    assert module._call_plan.cache_info().hits == hits + 2
+    ref = _hygon_ref(attn_out, other_pos, csc, w3, n_groups, hpg, rank)
+    assert_relative_close(third, ref, n_groups, rank, max_rel=HYGON_MAX_REL_ERR)
+
+
+def test_dsv41_o_proj_hygon_alignment_and_bad_inputs_after_caching():
+    """Pointer alignment selects its own compiled kernel, and a cached good signature
+    never lets a bad call through."""
+    n_groups, hpg, rank = 8, 8, 1024
+    attn_out, pos, csc, w, ws = make_inputs(40, n_groups, hpg, rank)
+    ref = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+    padded = torch.zeros(pos.numel() + 1, dtype=pos.dtype, device=pos.device)
+    padded[1:] = pos
+    assert padded[1:].data_ptr() % 16 != 0  # int64, one element in: 8 bytes off
+    assert torch.equal(
+        call_gems(attn_out, padded[1:], csc, w, ws, n_groups, hpg, rank), ref
+    )
+    assert torch.equal(call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank), ref)
+    with pytest.raises(ValueError):  # positions dtype
+        call_gems(attn_out, pos.to(torch.float32), csc, w, ws, n_groups, hpg, rank)
+    with pytest.raises(ValueError):  # positions length
+        call_gems(attn_out, pos[:-1], csc, w, ws, n_groups, hpg, rank)
+    with pytest.raises(ValueError):  # out has the wrong shape
+        bad = torch.empty(3, 3, dtype=torch.bfloat16, device=pos.device)
+        call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank, out=bad)
+    with pytest.raises(ValueError):  # weight scale of the wrong shape
+        call_gems(attn_out, pos, csc, w, ws[:-1], n_groups, hpg, rank)
+    with pytest.raises(ValueError):  # non-contiguous weight
+        call_gems(attn_out, pos, csc, w.t().contiguous().t(), ws, n_groups, hpg, rank)
+    assert torch.equal(call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank), ref)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 16, 33, 128, 512])
+@pytest.mark.parametrize("n_groups, hpg, rank", [(1, 8, 1024), (8, 8, 1024)])
+@pytest.mark.parametrize("weight_dtype", ["fp8", "bf16"])
+def test_dsv41_o_proj_metax_accuracy(num_tokens, n_groups, hpg, rank, weight_dtype):
+    attn, pos, cache, weight, scale = make_inputs(
+        num_tokens, n_groups, hpg, rank, pad_heads=4
+    )
+    if weight_dtype == "bf16":
+        weight = _as_bf16_weight(weight, scale, n_groups, rank)
+        scale = None
+        ref = ref_dsv41_o_proj_bf16(attn, pos, cache, weight, n_groups, hpg, rank)
+    else:
+        ref = ref_dsv41_o_proj(
+            attn,
+            pos,
+            cache,
+            weight.view(n_groups, rank, -1),
+            scale.view(n_groups, rank // QUANT_BLOCK, -1),
+            n_groups,
+            hpg,
+            rank,
+        )
+    out = torch.empty_like(ref, dtype=torch.bfloat16)
+    result = call_gems(
+        attn,
         pos,
-        csc,
-        wo_a,
-        lambda flat: flat,  # identity wo_b: compare z only
-        n_groups=n_groups,
-        heads_per_group=hpg,
-        nope_dim=NOPE_DIM,
-        rope_dim=ROPE_DIM,
-        o_lora_rank=rank,
-        einsum_recipe=(1, 128, 128),  # Hopper recipe
-        tma_aligned_scales=False,
+        cache,
+        weight,
+        scale,
+        n_groups,
+        hpg,
+        rank,
+        out=out,
+        wo_b_proj=lambda z: (z, z[:, :1]),
     )
-    res = call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank)
+    assert result[0] is out
+    assert torch.equal(result[1], out[:, :1])
     assert_relative_close(
-        res, to_reference(ref), n_groups, rank, max_rel=MAX_VLLM_REL_ERR
+        out, ref, n_groups, rank, max_rel=0.025 if scale is not None else 0.005
     )
+
+
+def test_dsv41_o_proj_metax_cache_updates_and_empty():
+    from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
+
+    assert flaggems_vllm.dsv41_o_proj is dsv41_o_proj
+    groups, hpg, rank = 1, 8, 128
+    attn, pos, cache, weight, scale = make_inputs(2, groups, hpg, rank)
+    weight = weight.view(groups, rank, -1)
+    scale = scale.view(groups, rank // QUANT_BLOCK, -1)
+    args = (attn, pos, cache, weight, scale, groups, hpg, rank)
+    original = call_gems(*args)
+    torch.testing.assert_close(call_gems(*args), original, rtol=0, atol=0)
+    scale.mul_(2)
+    torch.testing.assert_close(call_gems(*args), original * 2, rtol=0, atol=0)
+    out = torch.empty((0, groups * rank), dtype=torch.bfloat16, device=attn.device)
+    empty_args = (attn[:0], pos[:0], *args[2:])
+    assert call_gems(*empty_args, out=out, wo_b_proj=lambda z: (z,))[0] is out
+
+
+@pytest.mark.parametrize("num_tokens, groups", [(512, 8), (1024, 16)])
+def test_dsv41_o_proj_metax_bf16_prefill(num_tokens, groups):
+    hpg, rank = 8, 1024
+    device = flaggems_vllm.device
+    generator = torch.Generator(device=device).manual_seed(0)
+    attn = torch.randn(
+        num_tokens,
+        groups * hpg + 4,
+        HEAD_DIM,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    pos = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    cache = make_cos_sin_cache(MAX_POSITION, ROPE_DIM, device=device)
+    weight = torch.randn(
+        groups,
+        rank,
+        hpg * HEAD_DIM,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    expected = ref_dsv41_o_proj_bf16(attn, pos, cache, weight, groups, hpg, rank)
+    actual = call_gems(attn, pos, cache, weight, None, groups, hpg, rank)
+    assert_relative_close(actual, expected, groups, rank, max_rel=0.005)

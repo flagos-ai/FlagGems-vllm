@@ -43,10 +43,10 @@ from .context import (
     validate_prepare_inputs,
     validate_runtime_inputs,
 )
+from .dispatch_types import KernelPlan
 from .errors import MegaGateContextError, UnpreparedShapeError
 from .kernels.runtime import ExactGridUnboundCompiledRunner
 from .registry import get_module_dispatch
-from .types import KernelPlan
 
 PROFILE: Final = "qwen_h4096_e512_k10"
 TOKEN_TO_LEAF: Final = get_module_dispatch(__name__)

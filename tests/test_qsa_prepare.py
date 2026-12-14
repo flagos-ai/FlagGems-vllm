@@ -19,7 +19,9 @@ from __future__ import annotations
 import pytest
 import torch
 
+import flaggems_vllm
 from flaggems_vllm import qsa_prepare
+from tests.qsa_prepare_reference import vendor_reference
 
 # ------------------------------------------------------------------ constants
 HEAD_DIM = 128
@@ -76,7 +78,7 @@ DECODE_BATCH = ([512] * 16, [1] * 16, [8] * 16)
 DECODE_DEEP = ([512] * 512, [1] * 512, [8] * 512)
 DECODE_MAX = ([512] * 1024, [1] * 1024, [8] * 1024)
 # The ceilings the benchmark's last rows carry: 1010 + 14 = 1024 sequences, which
-# is max_num_seqs, holding 8178 tokens — as close to the 8192 serving token budget
+# is max_num_seqs, holding 8178 tokens - as close to the 8192 serving token budget
 # as max_num_seqs allows.
 MIXED_DEEP = (
     [512] * 1024,
@@ -110,9 +112,19 @@ CASES = [
     pytest.param(True, True, True, 4, LONG_BATCH, id="long"),
 ]
 
+HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
+    flaggems_vllm.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+)
+
 DTYPES = [
     pytest.param(torch.bfloat16, id="bf16"),
-    pytest.param(torch.float8_e4m3fn, id="fp8"),
+    pytest.param(
+        torch.float8_e4m3fn,
+        id="fp8",
+        marks=pytest.mark.skipif(
+            not HAS_NATIVE_FP8, reason="requires native float8_e4m3fn support"
+        ),
+    ),
 ]
 
 
@@ -316,9 +328,9 @@ class QsaPrepareCase:
         is_2d_positions: bool = True,
         cache_rope_positions: bool = True,
         indexer_dtype: torch.dtype = torch.bfloat16,
-        device: str = "cuda",
+        device: str | None = None,
     ) -> None:
-        self.device = device
+        self.device = device or flaggems_vllm.device
         self.state_size = state_size
         self.mrope = mrope
         self.is_2d_positions = is_2d_positions
@@ -563,7 +575,7 @@ class QsaPrepareCase:
             rope_pos_offset=HEAD_DIM if self.cache_rope_positions else None,
             **self.main,
         )
-        torch.cuda.synchronize()
+        flaggems_vllm.runtime.torch_device_fn.synchronize()
         return (*outputs, main_q_out, main_gate_out, self.main["main_kv_cache"])
 
     def _launch_args(self, outputs):
@@ -732,7 +744,15 @@ def _assert_fp8_within_one_ulp(
     assert bool(ok.all()), f"{tag}: fp8 differs by more than one ulp"
 
 
-def _assert_matches(actual, expected) -> None:
+def _assert_matches(actual, expected, atol: float = ATOL) -> None:
+    """Compare one launch against a reference.
+
+    ``atol`` defaults to one bf16 ulp.  The Ascend vendor cross-check passes two
+    ulps: the fused vendor kernel rounds bf16 intermediates before subtracting,
+    while this implementation rotates in fp32 and rounds once, so the two paths
+    can differ by 1.5 ulp on rare inputs.  The torch-reference comparison keeps
+    the strict one-ulp tolerance.
+    """
     (
         query_out,
         raw_cache,
@@ -756,7 +776,7 @@ def _assert_matches(actual, expected) -> None:
         # match is not expected; the unfused rope differs by up to one code step.
         _assert_fp8_within_one_ulp(query_out, expected_query, "query output")
     else:
-        torch.testing.assert_close(query_out, expected_query, rtol=RTOL, atol=ATOL)
+        torch.testing.assert_close(query_out, expected_query, rtol=RTOL, atol=atol)
     # The ring commit is a pure copy, so it must agree bit for bit.
     assert torch.equal(
         raw_cache.view(torch.int16), expected_raw.view(torch.int16)
@@ -767,17 +787,17 @@ def _assert_matches(actual, expected) -> None:
         )
     else:
         torch.testing.assert_close(
-            compressed_cache, expected_compressed, rtol=RTOL, atol=ATOL
+            compressed_cache, expected_compressed, rtol=RTOL, atol=atol
         )
     # The main Q/gate pair is always bf16, whatever the indexer dtype is.
-    torch.testing.assert_close(main_q_out, expected_main_q, rtol=RTOL, atol=ATOL)
+    torch.testing.assert_close(main_q_out, expected_main_q, rtol=RTOL, atol=atol)
     # The gate is copied, not computed, so it must agree exactly.
     assert torch.equal(main_gate_out, expected_main_gate), "main gate mismatch"
     if main_kv_cache.dtype == torch.float8_e4m3fn:
         _assert_fp8_within_one_ulp(main_kv_cache, expected_main_cache, "main kv cache")
     else:
         torch.testing.assert_close(
-            main_kv_cache, expected_main_cache, rtol=RTOL, atol=ATOL
+            main_kv_cache, expected_main_cache, rtol=RTOL, atol=atol
         )
 
 
@@ -816,24 +836,38 @@ def test_qsa_prepare_matches_torch_reference(
 def test_qsa_prepare_matches_vllm(
     mrope, is_2d_positions, cache_rope_positions, state_size, batch, dtype
 ) -> None:
-    """Cross-check the port against vLLM's own operator, when it is importable."""
+    """Cross-check the port against the vendor implementation for this backend.
 
-    vllm_op = pytest.importorskip(
-        "vllm.models.qwen4_exp.nvidia.ops.qsa_prepare",
-        reason="vLLM is required for the cross-check",
-    ).qsa_prepare
+    CUDA builds use vLLM's native fused operator; Ascend builds use the
+    vllm-ascend operator composition, because the native kernel is CUDA-only.
+    """
+
+    reference = vendor_reference()
+    if reference is None:
+        pytest.skip("no vendor reference is available on this backend")
 
     case = _case(mrope, is_2d_positions, cache_rope_positions, state_size, batch, dtype)
+    # The vendor path writes the main K/V cache in place; give the reference its
+    # own buffer so the comparison is not between two aliases of one tensor.
+    reference_main = dict(case.main)
+    reference_main["main_kv_cache"] = case.main["main_kv_cache"].clone()
     actual = case.run_kernel()
 
     outputs = case.outputs()
-    main_q_out, main_gate_out = vllm_op(
+    main_q_out, main_gate_out = reference(
         *case._launch_args(outputs),
         compress_ratio=COMPRESS_RATIO,
         mrope_section=MROPE_SECTION if case.mrope else None,
         rope_pos_offset=HEAD_DIM if case.cache_rope_positions else None,
-        **case.main,
+        **reference_main,
     )
-    torch.cuda.synchronize()
-    expected = (*outputs, main_q_out, main_gate_out, case.main["main_kv_cache"])
-    _assert_matches(actual, expected)
+    flaggems_vllm.runtime.torch_device_fn.synchronize()
+    expected = (
+        *outputs,
+        main_q_out,
+        main_gate_out,
+        reference_main["main_kv_cache"],
+    )
+    # Two ulps: the vendor fused kernel rounds bf16 intermediates before
+    # subtracting, this implementation rounds once after the fp32 rotation.
+    _assert_matches(actual, expected, atol=2.0 * ATOL)

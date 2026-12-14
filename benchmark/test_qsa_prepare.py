@@ -14,17 +14,28 @@
 
 """Performance of the QSA fused prepare operator.
 
-The baseline is the upstream vLLM operator, driven with identical inputs.
+On CUDA builds the baseline is the upstream vLLM operator, driven with identical
+inputs. Ascend has no equivalent fused operator, so the Ascend baseline composes
+the vllm-ascend operators covering the same work: the main split/norm/rope
+kernel, the fused indexer norm+RoPE (``triton_qsa_rmsnorm_mrope``), the group
+compressor and ``qsa_store_cache_rows`` for every cache store (main K/V per
+head, raw ring and its rope tail). Only metadata preparation and the
+``.contiguous()`` the vendor kernels require stay on torch. Set
+``QSA_ASCEND_BASELINE_IO=torch`` to write those stores with torch indexing
+instead (the older, slower form). The reported speedup uses that composition as
+the denominator and is labelled ``baseline=composed``.
 """
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
-from vllm.models.qwen4_exp.nvidia.ops.qsa_prepare import qsa_prepare as vllm_qsa_prepare
 
 import flaggems_vllm
 from flaggems_vllm import qsa_prepare
+from tests.qsa_prepare_reference import build_ascend_baseline
 from tests.test_qsa_prepare import (
     COMPRESS_RATIO,
     HEAD_DIM,
@@ -34,6 +45,39 @@ from tests.test_qsa_prepare import (
 
 from . import base
 
+VENDOR = flaggems_vllm.vendor_name
+# Only the NVIDIA build ships an upstream qwen4_exp implementation today.
+VLLM_NATIVE_VENDORS = {"nvidia"}
+
+_BASELINE_IO = os.environ.get("QSA_ASCEND_BASELINE_IO", "vendor").strip().lower()
+
+
+def _get_baseline_op():
+    """Return the vendor-native implementation, or None when there is none."""
+
+    if VENDOR == "ascend":
+        # vllm-ascend has no single fused operator: compose the operators that
+        # cover the same work. A vendor build missing any piece yields None, and
+        # the run then reports absolute latency instead of a ratio.
+        return build_ascend_baseline(_BASELINE_IO != "torch")
+    if VENDOR in VLLM_NATIVE_VENDORS:
+        module = base.import_vllm_benchmark_baseline(
+            "vllm.models.qwen4_exp.nvidia.ops.qsa_prepare"
+        )
+        return module.qsa_prepare
+    return None
+
+
+def _baseline_kind(op):
+    """Label the denominator printed with each result row."""
+
+    if op is None:
+        return "none"
+    if VENDOR == "ascend":
+        return "composed" if _BASELINE_IO != "torch" else "composed-torch"
+    return "native"
+
+
 # Each entry is a batch scenario, not a tensor size: _input_fn expands one entry
 # into about two dozen operands whose shapes are unrelated to each other, from
 # (128,) norm weights up to a (32768, 64) rope table. The head counts, head dims,
@@ -42,6 +86,13 @@ from . import base
 # path (state_size and the indexer dtype).
 
 FP8 = torch.float8_e4m3fn
+VENDOR = flaggems_vllm.vendor_name
+
+# Buffers with a float8 indexer dtype cannot even be zero-initialised on a
+# backend without native float8 support, so those shapes are dropped there.
+HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
+    flaggems_vllm.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+)
 
 
 def _single(tokens, **overrides):
@@ -89,6 +140,9 @@ SHAPES = [
     _single(4097, indexer_dtype=FP8),
 ]
 
+if not HAS_NATIVE_FP8:
+    SHAPES = [shape for shape in SHAPES if shape[3].get("indexer_dtype") is not FP8]
+
 
 class QsaPrepareBenchmark(base.GenericBenchmark):
     """Use the common runner with the QSA prepare batch layouts."""
@@ -109,6 +163,7 @@ class QsaPrepareBenchmark(base.GenericBenchmark):
             "tokens": int(query.shape[0]),
             "query": list(query.shape),
             "main_qkv": list(kwargs["main_qkv"].shape),
+            "baseline": _baseline_kind(self.torch_op),
         }
         if int(state_cache.shape[1]) != 4:
             reported["state_size"] = int(state_cache.shape[1])
@@ -142,12 +197,12 @@ def _input_fn(shape, dtype, device):
 
 @pytest.mark.qsa_prepare
 def test_qsa_prepare():
-    """The shipped kernel against the upstream implementation."""
+    """The shipped kernel against the vendor operator or its composition."""
 
     bench = QsaPrepareBenchmark(
         input_fn=_input_fn,
         op_name="qsa_prepare",
-        torch_op=vllm_qsa_prepare,
+        torch_op=_get_baseline_op(),
         gems_op=qsa_prepare,
         dtypes=[torch.bfloat16],
     )
@@ -155,6 +210,6 @@ def test_qsa_prepare():
 
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.device == "cpu" or not torch.cuda.is_available(),
+    flaggems_vllm.device == "cpu",
     reason="QSA prepare benchmark requires an accelerator",
 )

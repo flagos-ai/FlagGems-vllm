@@ -1,0 +1,2210 @@
+{
+ "_environment": {
+  "baseline_notes": {
+   "reason": "native skips RoPE for padded rows (slot_mapping < 0); the operator rotates all tokens, so this binding is not a like-for-like baseline",
+   "unsupported_rows": 2
+  },
+  "environment_variables": {
+   "CUDA_DEVICE_ORDER": null,
+   "CUDA_VISIBLE_DEVICES": "0"
+  },
+  "hardware": {
+   "cpu_architecture": "x86_64",
+   "cpu_model": "Intel(R) Xeon(R) Platinum 8468",
+   "cpu_socket_count": 2,
+   "cpu_threads_per_core": 2,
+   "gpu": {
+    "compute_capability": "9.0",
+    "cuda_device_index": 0,
+    "driver_version": "535.161.08",
+    "multiprocessor_count": 132,
+    "name": "NVIDIA H100 80GB HBM3",
+    "total_memory_bytes": 84942979072,
+    "total_memory_gib": 79.11,
+    "uuid": "2cd99251-cc6f-0c3d-f740-be0891037487"
+   },
+   "hypervisor_vendor": null,
+   "logical_cpu_count": 192,
+   "numa_node_count": 2,
+   "physical_cpu_core_count": 96,
+   "process_cpu_affinity_count": 192
+  },
+  "run": {
+   "device": "0",
+   "latency_rep_ms": 100,
+   "latency_warmup_ms": 25,
+   "ncu_warmup_calls": 3,
+   "only": [
+    "fused_mla_kv_concat",
+    "fused_qk_norm_rope",
+    "fused_qk_rmsnorm_rope_gate"
+   ],
+   "op_timeout_seconds": 1800,
+   "reference_chip": "H800"
+  },
+  "software": {
+   "machine": "x86_64",
+   "ncu_version": "NVIDIA (R) Nsight Compute Command Line Profiler\nCopyright (c) 2018-2026 NVIDIA Corporation\nVersion 2026.2.1.0 (build 38283040) (public-release)",
+   "nvcc_version": null,
+   "os": "Linux",
+   "os_release": "5.15.0-105-generic",
+   "packages": {
+    "sglang": null,
+    "torch": "2.11.0+cu130",
+    "triton": "3.6.0",
+    "vllm": "0.24.0"
+   },
+   "python": "3.12.13",
+   "torch_cuda_version": "13.0"
+  },
+  "collected_at": "2026-11-24",
+  "vllm_version": "0.32.0 (op1-op3), 0.24.0 (op4 records reused)"
+ },
+ "_scaling_factors": {
+  "reference_chip": "H100",
+  "source_specs": "hardware_specs.json",
+  "chips": [
+   {
+    "vendor": "nvidia",
+    "chip": "H800",
+    "measured": {
+     "bandwidth_gbps": 1.0,
+     "tensor": {
+      "bf16": 1.0,
+      "fp16": 0.95861,
+      "fp32": 1.0,
+      "tf32": 1.037078,
+      "int8": 1.012001,
+      "fp64": 0.016979,
+      "fp8": 0.953978
+     },
+     "vector": {
+      "bf16": 1.00015,
+      "fp16": 1.00015,
+      "fp32": 1.007437,
+      "int8": 0.9997,
+      "fp64": 0.034124,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "nvidia",
+    "chip": "H100",
+    "measured": {
+     "bandwidth_gbps": 1.0,
+     "tensor": {
+      "bf16": 1.0,
+      "fp16": 1.0,
+      "fp32": 1.0,
+      "tf32": 1.0,
+      "int8": 1.0,
+      "fp64": 1.0,
+      "fp8": 1.0
+     },
+     "vector": {
+      "bf16": 1.0,
+      "fp16": 1.0,
+      "fp32": 1.0,
+      "int8": 1.0,
+      "fp64": 1.0,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "thead",
+    "chip": "PPU-ZW810E",
+    "measured": {
+     "bandwidth_gbps": 0.66226,
+     "tensor": {
+      "bf16": 0.133197,
+      "fp16": 0.136763,
+      "fp32": 0.561111,
+      "tf32": 0.124446,
+      "int8": 0.114325,
+      "fp64": 0.112063,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.818645,
+      "fp16": 0.829287,
+      "fp32": 0.420094,
+      "int8": 0.198592,
+      "fp64": 0.208645,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "enflame",
+    "chip": "S60",
+    "measured": {
+     "bandwidth_gbps": 0.150341,
+     "tensor": {
+      "bf16": 0.135387,
+      "fp16": 0.138772,
+      "fp32": 0.672634,
+      "tf32": null,
+      "int8": 0.136002,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.026229,
+      "fp16": 0.026229,
+      "fp32": 0.029747,
+      "int8": 0.013334,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "ascend",
+    "chip": "Ascend910B4",
+    "measured": {
+     "bandwidth_gbps": 0.389412,
+     "tensor": {
+      "bf16": 0.035172,
+      "fp16": 0.035917,
+      "fp32": 0.416872,
+      "tf32": null,
+      "int8": 0.035266,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.02488,
+      "fp16": 0.031175,
+      "fp32": 0.025194,
+      "int8": 0.004719,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "metax",
+    "chip": "C550",
+    "measured": {
+     "bandwidth_gbps": 0.472539,
+     "tensor": {
+      "bf16": 0.285784,
+      "fp16": 0.285786,
+      "fp32": 0.816461,
+      "tf32": 0.275671,
+      "int8": 0.294509,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.041667,
+      "fp16": 0.136091,
+      "fp32": 0.546062,
+      "int8": 0.06802,
+      "fp64": 0.073448,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "kunlunxin",
+    "chip": "P800",
+    "measured": {
+     "bandwidth_gbps": 0.206687,
+     "tensor": {
+      "bf16": 0.032282,
+      "fp16": 0.033095,
+      "fp32": null,
+      "tf32": 0.064397,
+      "int8": null,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.017536,
+      "fp16": 0.036571,
+      "fp32": 0.038549,
+      "int8": 0.000899,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "mthreads",
+    "chip": "MTT-S5000",
+    "measured": {
+     "bandwidth_gbps": 0.42387,
+     "tensor": {
+      "bf16": 0.46863,
+      "fp16": 0.479161,
+      "fp32": 0.585391,
+      "tf32": 0.46622,
+      "int8": 0.469014,
+      "fp64": 0.229787,
+      "fp8": 0.481298
+     },
+     "vector": {
+      "bf16": 0.285072,
+      "fp16": 0.284922,
+      "fp32": 0.257247,
+      "int8": 0.094988,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "hygon",
+    "chip": "BW1000",
+    "measured": {
+     "bandwidth_gbps": 0.473529,
+     "tensor": {
+      "bf16": 0.494279,
+      "fp16": 0.504655,
+      "fp32": 1.253704,
+      "tf32": 0.492998,
+      "int8": 0.496474,
+      "fp64": 0.492561,
+      "fp8": 0.256008
+     },
+     "vector": {
+      "bf16": 0.110012,
+      "fp16": 0.454736,
+      "fp32": 0.230536,
+      "int8": 0.114091,
+      "fp64": 0.492038,
+      "fp8": null
+     }
+    }
+   },
+   {
+    "vendor": "iluvatar",
+    "chip": "BI-V150",
+    "measured": {
+     "bandwidth_gbps": 0.356378,
+     "tensor": {
+      "bf16": 0.220302,
+      "fp16": 0.224962,
+      "fp32": 0.940123,
+      "tf32": null,
+      "int8": 0.395769,
+      "fp64": null,
+      "fp8": null
+     },
+     "vector": {
+      "bf16": 0.461331,
+      "fp16": 0.469424,
+      "fp32": 0.232509,
+      "int8": 0.119859,
+      "fp64": null,
+      "fp8": null
+     }
+    }
+   }
+  ]
+ },
+ "fused_qk_rmsnorm_rope_gate": {
+  "native_api": "ops.fused_qk_rmsnorm_rope_gate",
+  "shapes": {
+   "{\"eps\":1e-06,\"head_dim\":256,\"layout\":\"contiguous\",\"mrope_section\":null,\"num_kv_heads\":4,\"num_q_heads\":24,\"positions_dtype\":\"int64\",\"rotary_dim\":64,\"seed\":20261106,\"tokens\":1}": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         1,
+         12288
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         12288,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         1,
+         1024
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         1024,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         1
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 24
+       },
+       "num_kv_heads": {
+        "scalar": 4
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         1,
+         6144
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         1,
+         1024
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         1024,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         1,
+         6144
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 1,
+       "num_q_heads": 24,
+       "num_kv_heads": 4,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": null,
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 6.688000168651342,
+     "latency_ms": 0.006688000168651342,
+     "F_cuda": 107520.0,
+     "F_tensor": 0.0,
+     "B_mem": 33024.0,
+     "U_cuda": 0.154603,
+     "U_tensor": 0.0,
+     "U_mem": 0.21250700000000003,
+     "U_bottle_neck": 0.21250700000000003,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 107520.0,
+       "F_tensor": 0.0,
+       "B_mem": 33024.0,
+       "U_cuda": 0.154603,
+       "U_tensor": 0.0,
+       "U_mem": 0.212507,
+       "T_us": 6.688000168651342
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    },
+    "torch.float16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         1,
+         12288
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         12288,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         1,
+         1024
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         1024,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         1
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 24
+       },
+       "num_kv_heads": {
+        "scalar": 4
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         1,
+         6144
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         1,
+         1024
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         1024,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         1,
+         6144
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 1,
+       "num_q_heads": 24,
+       "num_kv_heads": 4,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": null,
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 6.688000168651342,
+     "latency_ms": 0.006688000168651342,
+     "F_cuda": 157696.0,
+     "F_tensor": 0.0,
+     "B_mem": 32768.0,
+     "U_cuda": 0.178805,
+     "U_tensor": 0.006017,
+     "U_mem": 0.220507,
+     "U_bottle_neck": 0.220507,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 157696.0,
+       "F_tensor": 0.0,
+       "B_mem": 32768.0,
+       "U_cuda": 0.178805,
+       "U_tensor": 0.006017,
+       "U_mem": 0.220507,
+       "T_us": 6.688000168651342
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    }
+   },
+   "{\"eps\":1e-06,\"head_dim\":256,\"layout\":\"contiguous\",\"mrope_section\":null,\"num_kv_heads\":4,\"num_q_heads\":24,\"positions_dtype\":\"int64\",\"rotary_dim\":64,\"seed\":20261106,\"tokens\":4}": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         4,
+         12288
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         12288,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         4,
+         1024
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         1024,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         4
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 24
+       },
+       "num_kv_heads": {
+        "scalar": 4
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         4,
+         6144
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         4,
+         1024
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         1024,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         4,
+         6144
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 4,
+       "num_q_heads": 24,
+       "num_kv_heads": 4,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": null,
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 6.87999976798892,
+     "latency_ms": 0.00687999976798892,
+     "F_cuda": 430080.0,
+     "F_tensor": 0.0,
+     "B_mem": 112896.0,
+     "U_cuda": 0.624419,
+     "U_tensor": 0.0,
+     "U_mem": 0.733045,
+     "U_bottle_neck": 0.733045,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 430080.0,
+       "F_tensor": 0.0,
+       "B_mem": 112896.0,
+       "U_cuda": 0.624419,
+       "U_tensor": 0.0,
+       "U_mem": 0.733045,
+       "T_us": 6.87999976798892
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    },
+    "torch.float16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         4,
+         12288
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         12288,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         4,
+         1024
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         1024,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         4
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 24
+       },
+       "num_kv_heads": {
+        "scalar": 4
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         4,
+         6144
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         4,
+         1024
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         1024,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         4,
+         6144
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 4,
+       "num_q_heads": 24,
+       "num_kv_heads": 4,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": null,
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 6.783999968320131,
+     "latency_ms": 0.006783999968320131,
+     "F_cuda": 630784.0,
+     "F_tensor": 0.0,
+     "B_mem": 113152.0,
+     "U_cuda": 0.659803,
+     "U_tensor": 0.022205,
+     "U_mem": 0.700431,
+     "U_bottle_neck": 0.700431,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 630784.0,
+       "F_tensor": 0.0,
+       "B_mem": 113152.0,
+       "U_cuda": 0.659803,
+       "U_tensor": 0.022205,
+       "U_mem": 0.700431,
+       "T_us": 6.783999968320131
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    }
+   },
+   "{\"eps\":1e-06,\"head_dim\":256,\"layout\":\"contiguous\",\"mrope_section\":null,\"num_kv_heads\":4,\"num_q_heads\":24,\"positions_dtype\":\"int64\",\"rotary_dim\":64,\"seed\":20261106,\"tokens\":37}": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         37,
+         12288
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         12288,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         37,
+         1024
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         1024,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         37
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 24
+       },
+       "num_kv_heads": {
+        "scalar": 4
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         37,
+         6144
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         37,
+         1024
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         1024,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         37,
+         6144
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 37,
+       "num_q_heads": 24,
+       "num_kv_heads": 4,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": null,
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 7.519999984651804,
+     "latency_ms": 0.007519999984651804,
+     "F_cuda": 3978240.0,
+     "F_tensor": 0.0,
+     "B_mem": 995584.0,
+     "U_cuda": 5.485794,
+     "U_tensor": 0.0,
+     "U_mem": 6.100966,
+     "U_bottle_neck": 6.100966,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 3978240.0,
+       "F_tensor": 0.0,
+       "B_mem": 995584.0,
+       "U_cuda": 5.485794,
+       "U_tensor": 0.0,
+       "U_mem": 6.100966,
+       "T_us": 7.519999984651804
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    },
+    "torch.float16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         37,
+         12288
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         12288,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         37,
+         1024
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         1024,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         37
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 24
+       },
+       "num_kv_heads": {
+        "scalar": 4
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         37,
+         6144
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         37,
+         1024
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         1024,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         37,
+         6144
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         6144,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 37,
+       "num_q_heads": 24,
+       "num_kv_heads": 4,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": null,
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 7.488000206649303,
+     "latency_ms": 0.0074880002066493034,
+     "F_cuda": 5834752.0,
+     "F_tensor": 0.0,
+     "B_mem": 996096.0,
+     "U_cuda": 5.803309,
+     "U_tensor": 0.195304,
+     "U_mem": 5.85994,
+     "U_bottle_neck": 5.85994,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 5834752.0,
+       "F_tensor": 0.0,
+       "B_mem": 996096.0,
+       "U_cuda": 5.803309,
+       "U_tensor": 0.195304,
+       "U_mem": 5.85994,
+       "T_us": 7.488000206649303
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    }
+   },
+   "{\"eps\":1e-06,\"head_dim\":256,\"layout\":\"contiguous\",\"mrope_section\":[11,11,10],\"num_kv_heads\":2,\"num_q_heads\":16,\"positions_dtype\":\"int64\",\"rotary_dim\":64,\"seed\":20261106,\"tokens\":1}": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         1,
+         8192
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         8192,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         1,
+         512
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         512,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         3,
+         1
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 16
+       },
+       "num_kv_heads": {
+        "scalar": 2
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       },
+       "mrope_section": {
+        "scalar": [
+         11,
+         11,
+         10
+        ]
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         1,
+         4096
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         1,
+         512
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         512,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         1,
+         4096
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 1,
+       "num_q_heads": 16,
+       "num_kv_heads": 2,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": [
+        11,
+        11,
+        10
+       ],
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 6.912000011652708,
+     "latency_ms": 0.006912000011652708,
+     "F_cuda": 73728.0,
+     "F_tensor": 0.0,
+     "B_mem": 24064.0,
+     "U_cuda": 0.108417,
+     "U_tensor": 0.003581,
+     "U_mem": 0.149911,
+     "U_bottle_neck": 0.149911,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 73728.0,
+       "F_tensor": 0.0,
+       "B_mem": 24064.0,
+       "U_cuda": 0.108417,
+       "U_tensor": 0.003581,
+       "U_mem": 0.149911,
+       "T_us": 6.912000011652708
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    },
+    "torch.float16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         1,
+         8192
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         8192,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         1,
+         512
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         512,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         3,
+         1
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 16
+       },
+       "num_kv_heads": {
+        "scalar": 2
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       },
+       "mrope_section": {
+        "scalar": [
+         11,
+         11,
+         10
+        ]
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         1,
+         4096
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         1,
+         512
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         512,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         1,
+         4096
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 1,
+       "num_q_heads": 16,
+       "num_kv_heads": 2,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": [
+        11,
+        11,
+        10
+       ],
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 6.783999968320131,
+     "latency_ms": 0.006783999968320131,
+     "F_cuda": 101376.0,
+     "F_tensor": 0.0,
+     "B_mem": 24320.0,
+     "U_cuda": 0.12048099999999999,
+     "U_tensor": 0.003805,
+     "U_mem": 0.161082,
+     "U_bottle_neck": 0.161082,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 101376.0,
+       "F_tensor": 0.0,
+       "B_mem": 24320.0,
+       "U_cuda": 0.120481,
+       "U_tensor": 0.003805,
+       "U_mem": 0.161082,
+       "T_us": 6.783999968320131
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    }
+   },
+   "{\"eps\":1e-06,\"head_dim\":256,\"layout\":\"contiguous\",\"mrope_section\":[11,11,10],\"num_kv_heads\":2,\"num_q_heads\":16,\"positions_dtype\":\"int64\",\"rotary_dim\":64,\"seed\":20261106,\"tokens\":4}": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         4,
+         8192
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         8192,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         4,
+         512
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         512,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         3,
+         4
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 16
+       },
+       "num_kv_heads": {
+        "scalar": 2
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       },
+       "mrope_section": {
+        "scalar": [
+         11,
+         11,
+         10
+        ]
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         4,
+         4096
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         4,
+         512
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         512,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         4,
+         4096
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 4,
+       "num_q_heads": 16,
+       "num_kv_heads": 2,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": [
+        11,
+        11,
+        10
+       ],
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 7.040000054985285,
+     "latency_ms": 0.007040000054985285,
+     "F_cuda": 294912.0,
+     "F_tensor": 0.0,
+     "B_mem": 77312.0,
+     "U_cuda": 0.445668,
+     "U_tensor": 0.014249,
+     "U_mem": 0.478818,
+     "U_bottle_neck": 0.478818,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 294912.0,
+       "F_tensor": 0.0,
+       "B_mem": 77312.0,
+       "U_cuda": 0.445668,
+       "U_tensor": 0.014249,
+       "U_mem": 0.478818,
+       "T_us": 7.040000054985285
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    },
+    "torch.float16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         4,
+         8192
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         8192,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         4,
+         512
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         512,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         3,
+         4
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 16
+       },
+       "num_kv_heads": {
+        "scalar": 2
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       },
+       "mrope_section": {
+        "scalar": [
+         11,
+         11,
+         10
+        ]
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         4,
+         4096
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         4,
+         512
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         512,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         4,
+         4096
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 4,
+       "num_q_heads": 16,
+       "num_kv_heads": 2,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": [
+        11,
+        11,
+        10
+       ],
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 7.007999811321497,
+     "latency_ms": 0.007007999811321497,
+     "F_cuda": 387072.0,
+     "F_tensor": 0.0,
+     "B_mem": 77312.0,
+     "U_cuda": 0.4517999999999999,
+     "U_tensor": 0.0,
+     "U_mem": 0.47093300000000005,
+     "U_bottle_neck": 0.47093300000000005,
+     "bottle_neck_unit": "mem",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 387072.0,
+       "F_tensor": 0.0,
+       "B_mem": 77312.0,
+       "U_cuda": 0.4518,
+       "U_tensor": 0.0,
+       "U_mem": 0.470933,
+       "T_us": 7.007999811321497
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    }
+   },
+   "{\"eps\":1e-06,\"head_dim\":256,\"layout\":\"contiguous\",\"mrope_section\":[11,11,10],\"num_kv_heads\":2,\"num_q_heads\":16,\"positions_dtype\":\"int64\",\"rotary_dim\":64,\"seed\":20261106,\"tokens\":37}": {
+    "torch.bfloat16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         37,
+         8192
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         8192,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         37,
+         512
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         512,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.bfloat16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         3,
+         37
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 16
+       },
+       "num_kv_heads": {
+        "scalar": 2
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       },
+       "mrope_section": {
+        "scalar": [
+         11,
+         11,
+         10
+        ]
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         37,
+         4096
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         37,
+         512
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         512,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         37,
+         4096
+        ],
+        "dtype": "torch.bfloat16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 37,
+       "num_q_heads": 16,
+       "num_kv_heads": 2,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": [
+        11,
+        11,
+        10
+       ],
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 7.455999962985516,
+     "latency_ms": 0.007455999962985516,
+     "F_cuda": 2727936.0,
+     "F_tensor": 0.0,
+     "B_mem": 665856.0,
+     "U_cuda": 3.9847429999999995,
+     "U_tensor": 0.127399,
+     "U_mem": 3.9843749999999996,
+     "U_bottle_neck": 3.9847429999999995,
+     "bottle_neck_unit": "cuda",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 2727936.0,
+       "F_tensor": 0.0,
+       "B_mem": 665856.0,
+       "U_cuda": 3.984743,
+       "U_tensor": 0.127399,
+       "U_mem": 3.984375,
+       "T_us": 7.455999962985516
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    },
+    "torch.float16": {
+     "config": {
+      "inputs": {
+       "q_gate": {
+        "shape": [
+         37,
+         8192
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         8192,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "k": {
+        "shape": [
+         37,
+         512
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         512,
+         1
+        ],
+        "layout": "contiguous"
+       },
+       "q_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "k_weight": {
+        "shape": [
+         256
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "cos_sin_cache": {
+        "shape": [
+         4096,
+         64
+        ],
+        "dtype": "torch.float16",
+        "layout": "contiguous"
+       },
+       "positions": {
+        "shape": [
+         3,
+         37
+        ],
+        "dtype": "torch.int64",
+        "layout": "contiguous"
+       },
+       "eps": {
+        "scalar": 1e-06
+       },
+       "num_q_heads": {
+        "scalar": 16
+       },
+       "num_kv_heads": {
+        "scalar": 2
+       },
+       "head_dim": {
+        "scalar": 256
+       },
+       "rotary_dim": {
+        "scalar": 64
+       },
+       "mrope_section": {
+        "scalar": [
+         11,
+         11,
+         10
+        ]
+       }
+      },
+      "outputs": {
+       "q_out": {
+        "shape": [
+         37,
+         4096
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "k_out": {
+        "shape": [
+         37,
+         512
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         512,
+         1
+        ],
+        "alias": "fresh; no input alias"
+       },
+       "gate_out": {
+        "shape": [
+         37,
+         4096
+        ],
+        "dtype": "torch.float16",
+        "stride": [
+         4096,
+         1
+        ],
+        "alias": "fresh; verbatim copy of the q_gate gate chunk"
+       }
+      },
+      "compute_dtype": "torch.float32",
+      "semantics": "GemmaRMSNorm(effective weight) then NeoX partial RoPE; one rounding to the storage dtype before rotation",
+      "mutated_inputs": [],
+      "binding": {
+       "tokens": 37,
+       "num_q_heads": 16,
+       "num_kv_heads": 2,
+       "head_dim": 256,
+       "rotary_dim": 64,
+       "mrope_section": [
+        11,
+        11,
+        10
+       ],
+       "positions_dtype": "int64",
+       "layout": "contiguous",
+       "eps": 1e-06,
+       "seed": 20261106
+      }
+     },
+     "T_us": 7.455999962985516,
+     "latency_ms": 0.007455999962985516,
+     "F_cuda": 3580416.0,
+     "F_tensor": 0.0,
+     "B_mem": 665600.0,
+     "U_cuda": 4.157996,
+     "U_tensor": 0.0,
+     "U_mem": 4.025266,
+     "U_bottle_neck": 4.157996,
+     "bottle_neck_unit": "cuda",
+     "num_kernels": 1,
+     "per_kernel": [
+      {
+       "name": "_fused_qk_rmsnorm_rope_gate_kernel",
+       "F_cuda": 3580416.0,
+       "F_tensor": 0.0,
+       "B_mem": 665600.0,
+       "U_cuda": 4.157996,
+       "U_tensor": 0.0,
+       "U_mem": 4.025266,
+       "T_us": 7.455999962985516
+      }
+     ],
+     "timing_protocol": "triton-do-bench-no-graph-25ms-warmup-100ms-median"
+    }
+   }
+  }
+ }
+}
