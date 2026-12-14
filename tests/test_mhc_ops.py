@@ -466,14 +466,6 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 
 @pytest.mark.hc_split_sinkhorn
 @pytest.mark.hc_split_sinkhorn_forward
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "ascend",
-    reason=(
-        "hc_split_sinkhorn is not validated on Ascend: the hc_mult=4 kernel "
-        "with num_tokens > 16384 (BLOCK_N=256, num_warps=8) fails to compile "
-        "in BiShengIR (UB overflow), so the large-shape case cannot run there"
-    ),
-)
 @pytest.mark.parametrize(
     "batch, seqlen, hc_mult",
     MHC_SPLIT_SINKHORN_CONFIGS,
@@ -481,6 +473,11 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 )
 def test_mhc_split_sinkhorn(batch, seqlen, hc_mult):
     """Test FlagGems split+sinkhorn implementation against DV."""
+    if flaggems_vllm.vendor_name == "ascend" and hc_mult != 4:
+        # The _ascend override implements only hc_mult == 4 (the generic
+        # kernel's same-address comb store->load round-trip corrupts a few
+        # tokens on Ascend).
+        pytest.skip("hc_mult != 4 is unsupported on Ascend")
     data = generate_mhc_split_sinkhorn_data(batch, seqlen, hc_mult)
     pre_triton, post_triton, comb_triton = hc_split_sinkhorn(**data)
     pre_dv, post_dv, comb_dv = mhc_split_sinkhorn_torch_ref(**data)
@@ -713,7 +710,9 @@ _HC_CANDIDATES = (
 
 
 @pytest.mark.hc_head_fused_kernel
-@pytest.mark.parametrize("config", _HC_CANDIDATES, ids=_hc_config_id)
+@pytest.mark.parametrize(
+    "config", _HC_CANDIDATES, ids=_hc_config_id if _HC_CANDIDATES else None
+)
 @pytest.mark.parametrize(
     "n, hidden_size, hc_mult",
     # Several blocks, a ragged last block, and fewer elements than one block, for both HC.
