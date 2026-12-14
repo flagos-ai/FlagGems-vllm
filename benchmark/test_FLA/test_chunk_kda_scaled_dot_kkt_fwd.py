@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+"""NVIDIA vLLM uses FP32 dots for the gated products. Launch pytest with
+TRITON_F32_DEFAULT=ieee to compare both legs at full FP32 precision.
+"""
+
+import functools
 import importlib.util
+import inspect
 import math
 import sys
 from contextlib import contextmanager
@@ -11,6 +17,7 @@ import torch
 import flaggems_vllm as gems
 from benchmark.base import Benchmark
 from benchmark.conftest import Config, update_result
+from tests.test_FLA.test_chunk_kda_scaled_dot_kkt_fwd import reference
 
 spec = importlib.util.spec_from_file_location(
     "kda_kkt_workload",
@@ -18,6 +25,34 @@ spec = importlib.util.spec_from_file_location(
 )
 workload = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(workload)
+
+
+def _adapt_native_op(op):
+    """Adapt the resolved native vLLM op to the workload's calling convention.
+
+    The new-stack vLLM wrapper derives chunk indices from ``cu_seqlens``
+    internally and dropped the explicit ``chunk_indices`` parameter that the
+    flaggems op still accepts (the workload passes it for varlen shapes).
+    Keep only kwargs the native signature still declares so the baseline leg
+    stays measurable; on stacks that still accept them nothing is dropped.
+    """
+    native_params = set(inspect.signature(op).parameters)
+
+    @functools.wraps(op)
+    def wrapper(*args, **kwargs):
+        dropped = [name for name in kwargs if name not in native_params]
+        if dropped:
+            print(
+                f"[native-adapt] {workload.OP_NAME}: dropping kwargs {dropped} "
+                "absent from the native signature"
+            )
+            kwargs = {
+                name: value for name, value in kwargs.items() if name in native_params
+            }
+        return op(*args, **kwargs)
+
+    return wrapper
+
 
 # Only these measured bindings use the bounded native search. Custom and
 # comprehensive-only shapes retain the provider's original configuration list.
@@ -107,7 +142,7 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
         )
         if not gems_only:
             try:
-                self.native_op = workload.native()
+                self.native_op = workload.native(gems.vendor_name)
                 self.native_reason = workload.NATIVE_UNAVAILABLE_REASON
                 if self.native_op is self.gems_op:
                     self.native_op = None
@@ -124,6 +159,17 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
         for b, t, h, k, bt, *lengths in self.shapes:
             binding = dict(B=b, T=t, H=h, K=k, BT=bt, lengths=lengths or None)
             args, kwargs = workload.build_inputs(binding, dtype, self.device)
+            if gems.vendor_name == "nvidia":
+                # Qualify both implementations against the same CPU FP64 oracle.
+                # Candidate failures must propagate even when both baselines miss.
+                self.row_reference = tuple(
+                    x.to(device=args[0].device, dtype=kwargs["output_dtype"])
+                    for x in reference(*args, kwargs["scale"], bt, lengths or None)
+                )
+                actual = self.gems_op(*args, **kwargs)
+                torch.testing.assert_close(
+                    actual, self.row_reference, rtol=2e-5, atol=2e-5
+                )
             self.row_native_reason = self.native_reason
             self.row_native_tuning = (
                 b,
@@ -159,7 +205,11 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
         if self.native_op is None:
             return None
 
-        expected = self.gems_op(*args, **kwargs)
+        expected = (
+            self.row_reference
+            if gems.vendor_name == "nvidia"
+            else self.gems_op(*args, **kwargs)
+        )
         try:
             with _native_tuning_scope(self.native_op, self.row_native_tuning):
                 actual = self.native_op(*args, **kwargs)
@@ -176,9 +226,28 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
 
 @pytest.mark.chunk_kda_scaled_dot_kkt_fwd
 def test_chunk_kda_scaled_dot_kkt_fwd_perf():
+    # enflame-only gate (calibrated 2026-11-20): the vLLM import chain
+    # (vllm.config -> transformers.audio_utils -> torchaudio) can raise OSError
+    # from a broken torchaudio/torch c10 ABI pairing in addition to ImportError,
+    # neither of which is an op defect. Degrade to latency-only metrics
+    # (torch_op=None) instead of failing the whole benchmark run. When the
+    # native op does resolve, adapt its signature (see _adapt_native_op).
+    if gems.vendor_name == "enflame":
+        try:
+            torch_op = workload.native(gems.vendor_name)
+        except (ImportError, OSError) as exc:
+            workload.NATIVE_UNAVAILABLE_REASON = repr(exc)
+            torch_op = None
+        if torch_op is not None:
+            torch_op = _adapt_native_op(torch_op)
+    elif gems.vendor_name in ("thead", "nvidia"):
+        # get_latency qualifies native per row and keeps Gems timing on a miss.
+        torch_op = _native_slot
+    else:
+        torch_op = workload.native(gems.vendor_name)
     bench = ChunkKDAScaledDotKKTFwdBenchmark(
         op_name=workload.OP_NAME,
-        torch_op=_native_slot,
+        torch_op=torch_op,
     )
     bench.set_gems(gems.chunk_kda_scaled_dot_kkt_fwd)
     bench.run()

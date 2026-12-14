@@ -23,8 +23,10 @@ from flaggems_vllm.utils.device_info import get_device_capability
 OP_NAME = "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert"
 VENDOR = flaggems_vllm.vendor_name
 DEVICE = flaggems_vllm.device
-SUPPORTED_VENDORS = frozenset({"nvidia", "mthreads", "hygon", "metax", "thead"})
-UINT8_CONTAINER_VENDORS = frozenset({"hygon", "metax", "thead"})
+SUPPORTED_VENDORS = frozenset(
+    {"nvidia", "mthreads", "hygon", "metax", "thead", "ascend"}
+)
+UINT8_CONTAINER_VENDORS = frozenset({"hygon", "metax", "thead", "ascend"})
 FP8_STORE_DTYPE = getattr(torch, "float8_e4m3fn", None)
 HEAD_DIM = 512
 ROPE_DIM = 64
@@ -49,7 +51,7 @@ def _resolve_gems_op():
     global _GEMS_OP_ERROR
     try:
         module = importlib.import_module(
-            f"flaggems_vllm.runtime.backend._{VENDOR}.fused.{OP_NAME}"
+            f"flaggems_vllm.runtime.backend._{VENDOR}.ops.{OP_NAME}"
         )
     except ModuleNotFoundError:
         try:
@@ -74,6 +76,14 @@ def fp8_ulp_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.where(u >= 0x80, 0xFF - u, u + 0x80)
 
     return (key(a) - key(b)).abs()
+
+
+def _max_fp8_ulp(a: torch.Tensor, b: torch.Tensor) -> int:
+    """Maximum E4M3 ULP distance without MUSA's unsupported int16 reduce."""
+    distance = fp8_ulp_distance(a, b)
+    if distance.device.type == "musa":
+        distance = distance.cpu()
+    return int(distance.max().item())
 
 
 def _to_e4m3_uint8(x: torch.Tensor) -> torch.Tensor:
@@ -282,11 +292,7 @@ def _run_and_compare(
     )
 
     if n_heads > 0:
-        q_max_ulp = int(
-            fp8_ulp_distance(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
-            .max()
-            .item()
-        )
+        q_max_ulp = _max_fp8_ulp(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
         assert q_max_ulp <= 1, f"Q FP8 differs by {q_max_ulp} ULP (>1)"
 
     cache_fused_u8 = cache_fused.view(torch.uint8)
@@ -299,10 +305,8 @@ def _run_and_compare(
         rtol=0,
         atol=0,
     )
-    k_max_ulp = int(
-        fp8_ulp_distance(cache_fused_u8[..., NOPE_DIM:], cache_ref_u8[..., NOPE_DIM:])
-        .max()
-        .item()
+    k_max_ulp = _max_fp8_ulp(
+        cache_fused_u8[..., NOPE_DIM:], cache_ref_u8[..., NOPE_DIM:]
     )
     assert k_max_ulp <= 1, f"K-cache RoPE FP8 differs by {k_max_ulp} ULP (>1)"
 
@@ -380,3 +384,89 @@ def test_dp_padding_negative_slots_and_nonpow2_cache_block():
 @pytest.mark.parametrize("data_scale", [0.01, 300.0], ids=["subnormal", "saturate"])
 def test_e4m3_subnormal_and_saturation(data_scale):
     _run_and_compare(4, 16, apply_q_norm=False, data_scale=data_scale)
+
+
+@pytest.mark.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("apply_q_norm", [True, False], ids=["qnorm", "rope_only"])
+@pytest.mark.parametrize("split", [False, True], ids=["merged", "split"])
+def test_nope_signed_zero_preservation(monkeypatch, dtype, apply_q_norm, split):
+    """NoPE `+0.0`/`-0.0` must keep their exact E4M3 sign byte (`0x00`/`0x80`)."""
+    if split:
+        monkeypatch.setenv("DSV4_SPLIT_MIN_Q_ROWS", "1")
+    num_tokens, n_heads, block_size = 4, 8, 64
+    eps = 1e-6
+    positions = torch.arange(num_tokens, dtype=torch.int64, device=DEVICE)
+    cos_sin_cache = make_cos_sin_cache(64, ROPE_DIM, torch.float32, DEVICE)
+
+    # Cycle +0.0, -0.0, tiny +/- (round to signed zero), and normal +/- values.
+    pattern = torch.tensor(
+        [0.0, -0.0, 1e-6, -1e-6, 1.5, -1.5, 0.0, -0.0],
+        dtype=torch.float32,
+    ).repeat(HEAD_DIM // 8)
+    kv = pattern.to(device=DEVICE, dtype=dtype).unsqueeze(0).repeat(num_tokens, 1)
+    q = (
+        pattern.to(device=DEVICE, dtype=dtype)
+        .view(1, 1, HEAD_DIM)
+        .repeat(num_tokens, n_heads, 1)
+    )
+    assert torch.signbit(kv[0, 1].cpu()).item()
+    assert torch.signbit(q[0, 0, 1].cpu()).item()
+
+    slot_mapping = torch.arange(num_tokens, dtype=torch.int64, device=DEVICE)
+    fp8_scale = torch.tensor([0.7], dtype=torch.float32, device=DEVICE)
+    q_fp8_scale_inv = torch.tensor([1.3], dtype=torch.float32, device=DEVICE)
+    q_fp8 = torch.empty(
+        num_tokens, n_heads, HEAD_DIM, dtype=FP8_STORE_DTYPE, device=DEVICE
+    )
+    q_ref = torch.empty_like(q_fp8)
+    k_cache = torch.full(
+        (2, block_size, HEAD_DIM), 0x5A, dtype=torch.uint8, device=DEVICE
+    ).view(FP8_STORE_DTYPE)
+    cache_ref = k_cache.clone()
+
+    _reference(
+        q,
+        kv,
+        q_ref,
+        cache_ref,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        fp8_scale,
+        q_fp8_scale_inv,
+        eps,
+        block_size,
+        apply_q_norm,
+    )
+    _call(
+        q,
+        kv,
+        q_fp8,
+        k_cache,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        fp8_scale,
+        q_fp8_scale_inv,
+        eps,
+        block_size,
+        apply_q_norm,
+    )
+
+    torch.testing.assert_close(
+        q_fp8.view(torch.uint8)[..., :NOPE_DIM],
+        q_ref.view(torch.uint8)[..., :NOPE_DIM],
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        k_cache.view(torch.uint8)[..., :NOPE_DIM],
+        cache_ref.view(torch.uint8)[..., :NOPE_DIM],
+        rtol=0,
+        atol=0,
+    )
+    # Explicitly check the negative-zero lanes wrote `0x80`, not `0x00`.
+    neg_zero_cols = torch.arange(1, NOPE_DIM, 8, device=DEVICE)
+    assert (k_cache.view(torch.uint8)[0, 0, neg_zero_cols] == 0x80).all().item()
+    assert (q_fp8.view(torch.uint8)[0, 0, neg_zero_cols] == 0x80).all().item()

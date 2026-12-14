@@ -36,9 +36,12 @@ def _post_from_coeffs(x, r0, r1, r2, r3, coeff):
 
 
 @triton.jit
-def _post_value(x, r0, r1, r2, r3, Post, Comb, stream):
-    return _post_from_coeffs(
-        x, r0, r1, r2, r3, _load_post_coefficients(Post, Comb, stream)
+def _post_coefficients(Post, Comb):
+    return (
+        _load_post_coefficients(Post, Comb, 0),
+        _load_post_coefficients(Post, Comb, 1),
+        _load_post_coefficients(Post, Comb, 2),
+        _load_post_coefficients(Post, Comb, 3),
     )
 
 
@@ -53,40 +56,65 @@ def _load_inputs(X, Residual, h, H: tl.constexpr, valid):
 
 
 @triton.jit
-def _sinkhorn(logits, BLOCK_M: tl.constexpr, EPS: tl.constexpr, ROUNDS: tl.constexpr):
-    logits = tl.reshape(logits, (BLOCK_M, 4, 4))
-    comb = tl.exp(logits - tl.max(logits, 2)[:, :, None])
-    comb = comb * _sinkhorn_reciprocal(tl.sum(comb, 2))[:, :, None] + EPS
-    comb = comb * _sinkhorn_reciprocal(tl.sum(comb, 1) + EPS)[:, None, :]
-    for _ in range(ROUNDS - 1):
-        comb = comb * _sinkhorn_reciprocal(tl.sum(comb, 2) + EPS)[:, :, None]
-        comb = comb * _sinkhorn_reciprocal(tl.sum(comb, 1) + EPS)[:, None, :]
-    return tl.reshape(comb, (BLOCK_M, 16))
+def _sinkhorn_step(comb, EPS: tl.constexpr):
+    comb = comb * _sinkhorn_reciprocal(tl.sum(comb, 2) + EPS)[:, :, None]
+    return comb * _sinkhorn_reciprocal(tl.sum(comb, 1) + EPS)[:, None, :]
 
 
 @triton.jit
-def _decode_sinkhorn(
-    logits,
+def _projection_rms(square_sum, H: tl.constexpr, EPS: tl.constexpr):
+    return tl.rsqrt(square_sum / (4 * H) + EPS)
+
+
+@triton.jit
+def _gates(
+    acc,
+    rms,
+    Scale,
+    Base,
+    B: tl.constexpr,
+    PRE_EPS: tl.constexpr,
+    POST_SCALE: tl.constexpr,
+):
+    streams = tl.broadcast_to(tl.arange(0, 4)[None, :], (B, 4))
+    pre = tl.gather(acc, streams, axis=1) * rms[:, None]
+    pre = tl.fma(pre, tl.load(Scale), tl.load(Base + streams))
+    post = tl.gather(acc, streams + 4, axis=1) * rms[:, None]
+    post = tl.fma(post, tl.load(Scale + 1), tl.load(Base + streams + 4))
+    return tl.sigmoid(pre) + PRE_EPS, tl.sigmoid(post) * POST_SCALE
+
+
+@triton.jit
+def _combination(
+    acc,
+    rms,
+    Scale,
+    Base,
+    B: tl.constexpr,
     EPS: tl.constexpr,
     ROUNDS: tl.constexpr,
-    CHECK_EVERY: tl.constexpr,
-    UNROLL: tl.constexpr,
+    CHECK_EVERY: tl.constexpr = 0,
+    UNROLL: tl.constexpr = 1,
 ):
-    logits = tl.reshape(logits, (1, 4, 4))
+    pairs = tl.arange(0, 16)[None, :]
+    logits = tl.fma(acc * rms[:, None], tl.load(Scale + 2), tl.load(Base + pairs + 8))
+    logits = tl.reshape(logits, (B, 4, 4))
     comb = tl.exp(logits - tl.max(logits, 2)[:, :, None])
     comb = comb * _sinkhorn_reciprocal(tl.sum(comb, 2))[:, :, None] + EPS
     comb = comb * _sinkhorn_reciprocal(tl.sum(comb, 1) + EPS)[:, None, :]
-    fixed = False
-    for i in tl.range(ROUNDS - 1, loop_unroll_factor=UNROLL):
-        if not fixed:
-            previous = comb
-            comb = comb * _sinkhorn_reciprocal(tl.sum(comb, 2) + EPS)[:, :, None]
-            comb = comb * _sinkhorn_reciprocal(tl.sum(comb, 1) + EPS)[:, None, :]
-            # A full iteration reproduced these FP32 values. All further
-            # deterministic iterations would return the same matrix.
-            if i % CHECK_EVERY == CHECK_EVERY - 1:
-                fixed = tl.sum((previous != comb).to(tl.int32)) == 0
-    return tl.reshape(comb, (1, 16))
+    if CHECK_EVERY:
+        # Decode may skip iterations only after an exact FP32 fixed point.
+        fixed = False
+        for i in tl.range(ROUNDS - 1, loop_unroll_factor=UNROLL):
+            if not fixed:
+                previous = comb
+                comb = _sinkhorn_step(comb, EPS)
+                if i % CHECK_EVERY == CHECK_EVERY - 1:
+                    fixed = tl.sum((previous != comb).to(tl.int32)) == 0
+    else:
+        for _ in range(ROUNDS - 1):
+            comb = _sinkhorn_step(comb, EPS)
+    return tl.reshape(comb, (B, 16))
 
 
 @triton.jit
@@ -103,34 +131,14 @@ def _mix(
     POST_SCALE: tl.constexpr,
     SINKHORN_ROUNDS: tl.constexpr,
 ):
-    rms = tl.rsqrt(square_sum / (4 * H) + RMS_EPS)
-    streams = tl.arange(0, 4)
-    streams = tl.broadcast_to(streams[None, :], (BLOCK_M, 4))
-    pre = tl.gather(acc, streams, axis=1) * rms[:, None]
-    pre = tl.fma(pre, tl.load(Scale), tl.load(Base + streams))
-    pre = tl.sigmoid(pre) + PRE_EPS
-    post = tl.gather(acc, streams + 4, axis=1) * rms[:, None]
-    post = tl.fma(post, tl.load(Scale + 1), tl.load(Base + streams + 4))
-    post = tl.sigmoid(post) * POST_SCALE
-
-    pairs = tl.arange(0, 16)
-    pairs = tl.broadcast_to(pairs[None, :], (BLOCK_M, 16))
-    logits = tl.gather(acc, pairs + 8, axis=1) * rms[:, None]
-    logits = tl.fma(logits, tl.load(Scale + 2), tl.load(Base + pairs + 8))
-    return pre, post, _sinkhorn(logits, BLOCK_M, SINKHORN_EPS, SINKHORN_ROUNDS)
-
-
-@triton.jit
-def _collapse(
-    Updated, h, valid, pre, H: tl.constexpr, BLOCK_M: tl.constexpr, CHUNK: tl.constexpr
-):
-    collapsed = tl.full((BLOCK_M, CHUNK), 0, tl.float32)
-    for stream in tl.static_range(4):
-        idx = tl.full((BLOCK_M, 1), stream, tl.int32)
-        mix = tl.gather(pre, idx, axis=1)
-        residual = tl.load(Updated + stream * H + h, valid, other=0).to(tl.float32)
-        collapsed = tl.fma(mix, residual, collapsed)
-    return collapsed.to(tl.bfloat16).to(tl.float32)
+    rms = _projection_rms(square_sum, H, RMS_EPS)
+    pre, post = _gates(acc, rms, Scale, Base, BLOCK_M, PRE_EPS, POST_SCALE)
+    pairs = tl.broadcast_to(tl.arange(0, 16)[None, :], (BLOCK_M, 16))
+    projected = tl.gather(acc, pairs + 8, axis=1)
+    comb = _combination(
+        projected, rms, Scale, Base, BLOCK_M, SINKHORN_EPS, SINKHORN_ROUNDS
+    )
+    return pre, post, comb
 
 
 @triton.jit
@@ -145,17 +153,33 @@ def _normalize_rows(
     BLOCK_M: tl.constexpr,
     NORM_ROWS: tl.constexpr,
     NORM_EPS: tl.constexpr,
+    CROSS_CTA: tl.constexpr = False,
 ):
     h = tl.arange(0, H)[None, :]
     weight = tl.load(Norm + h).to(tl.float32)
     for group in range(BLOCK_M // NORM_ROWS):
         local = group * NORM_ROWS + tl.arange(0, NORM_ROWS)
         rows = tile * BLOCK_M + local
-        indices = tl.broadcast_to(local[:, None], (NORM_ROWS, 4))
-        mix = tl.gather(pre, indices, axis=0)
-        active = rows[:, None] < Tokens
+        if BLOCK_M == 1:
+            active = True
+            mix = pre
+        else:
+            active = rows[:, None] < Tokens
+            indices = tl.broadcast_to(local[:, None], (NORM_ROWS, 4))
+            mix = tl.gather(pre, indices, axis=0)
         residual = Updated + rows[:, None] * (4 * H)
-        value = _collapse(residual, h, active, mix, H, NORM_ROWS, H)
+        value = tl.full((NORM_ROWS, H), 0, tl.float32)
+        for stream in tl.static_range(4):
+            idx = tl.full((NORM_ROWS, 1), stream, tl.int32)
+            coeff = tl.gather(mix, idx, axis=1)
+            ptr = residual + stream * H + h
+            if CROSS_CTA:
+                v = tl.load(ptr, cache_modifier=".cg")
+            else:
+                v = tl.load(ptr, active, other=0)
+            value = tl.fma(coeff, v.to(tl.float32), value)
+        # Match the BF16 layer input consumed by vLLM's weighted RMSNorm.
+        value = value.to(tl.bfloat16).to(tl.float32)
         rms = tl.rsqrt(tl.sum(value * value, 1) / H + NORM_EPS)
         tl.store(Y + rows[:, None] * H + h, value * rms[:, None] * weight, active)
 
@@ -198,12 +222,7 @@ def mega_mhc_tile_kernel(
     safe_rows = tl.minimum(rows[:, None], Tokens - 1)
     post_ptr = Post + safe_rows * 4
     comb_ptr = Comb + safe_rows * 16
-    coeff = (
-        _load_post_coefficients(post_ptr, comb_ptr, 0),
-        _load_post_coefficients(post_ptr, comb_ptr, 1),
-        _load_post_coefficients(post_ptr, comb_ptr, 2),
-        _load_post_coefficients(post_ptr, comb_ptr, 3),
-    )
+    coeff = _post_coefficients(post_ptr, comb_ptr)
     heads = tl.arange(0, 32)
     k = tl.arange(0, BLOCK_K)
     h = tl.arange(0, POST_CHUNK)[None, :]
@@ -326,9 +345,9 @@ def _project_group(
             True,
         )
         for stream in tl.static_range(4):
-            value = _post_value(
-                x, r0, r1, r2, r3, Post + row * 4, Comb + row * 16, stream
-            )
+            # Keep only one stream's coefficients live in the unrolled row loop.
+            coeff = _load_post_coefficients(Post + row * 4, Comb + row * 16, stream)
+            value = _post_from_coeffs(x, r0, r1, r2, r3, coeff)
             if FIRST_HEAD == 0:
                 tl.store(Updated + (row * 4 + stream) * H + h[None, :], value)
             f32 = value.to(tl.float32)
@@ -380,19 +399,11 @@ def mega_mhc_row_kernel(
             0,
             8,
         )
-        rms = tl.rsqrt(square_sum / (4 * H) + RMS_EPS)
-        streams = tl.arange(0, 4)[None, :]
-        pre = tl.gather(acc, streams, axis=1) * rms[:, None]
-        pre = tl.sigmoid(tl.fma(pre, tl.load(Scale), tl.load(Base + streams))) + PRE_EPS
-        post = tl.gather(acc, streams + 4, axis=1) * rms[:, None]
-        post = tl.fma(post, tl.load(Scale + 1), tl.load(Base + streams + 4))
-        tl.store(NextPost + row * 4 + streams, tl.sigmoid(post) * POST_SCALE)
+        rms = _projection_rms(square_sum, H, RMS_EPS)
+        pre, post = _gates(acc, rms, Scale, Base, 1, PRE_EPS, POST_SCALE)
+        tl.store(NextPost + row * 4 + tl.arange(0, 4)[None, :], post)
         tl.debug_barrier()
-        h = tl.arange(0, H)[None, :]
-        value = _collapse(Updated + row * 4 * H, h, True, pre, H, 1, H)
-        norm = tl.rsqrt(tl.sum(value * value, 1) / H + NORM_EPS)
-        weight = tl.load(Norm + h).to(tl.float32)
-        tl.store(Y + row * H + h, value * norm[:, None] * weight)
+        _normalize_rows(Updated, Y, Norm, pre, row, None, H, 1, 1, NORM_EPS)
     else:
         comb_acc, square_sum = _project_group(
             X,
@@ -408,13 +419,11 @@ def mega_mhc_row_kernel(
             8,
             16,
         )
-        rms = tl.rsqrt(square_sum / (4 * H) + RMS_EPS)
-        pairs = tl.arange(0, 16)[None, :]
-        logits = tl.fma(
-            comb_acc * rms[:, None], tl.load(Scale + 2), tl.load(Base + pairs + 8)
+        rms = _projection_rms(square_sum, H, RMS_EPS)
+        comb = _combination(
+            comb_acc, rms, Scale, Base, 1, SINKHORN_EPS, SINKHORN_ROUNDS
         )
-        comb = _sinkhorn(logits, 1, SINKHORN_EPS, SINKHORN_ROUNDS)
-        tl.store(NextComb + row * 16 + pairs, comb)
+        tl.store(NextComb + row * 16 + tl.arange(0, 16)[None, :], comb)
 
 
 @triton.jit
@@ -439,12 +448,7 @@ def _accumulate_group(
     acc = tl.full((HEADS, B, K), 0, tl.float32)
     p = Post + rows[:, None] * 4
     c = Comb + rows[:, None] * 16
-    coeffs = (
-        _load_post_coefficients(p, c, 0),
-        _load_post_coefficients(p, c, 1),
-        _load_post_coefficients(p, c, 2),
-        _load_post_coefficients(p, c, 3),
-    )
+    coeffs = _post_coefficients(p, c)
     x_ptr = X + rows[:, None] * H
     r_ptr = Residual + rows[:, None] * (4 * H)
     u_ptr = Updated + rows[:, None] * (4 * H)
@@ -509,15 +513,9 @@ def mega_mhc_batch_kernel(
             0,
             8,
         )
-        rms = tl.rsqrt(sq / (4 * H) + RMS_EPS)
-        p = tl.broadcast_to(tl.arange(0, 4)[None, :], (B, 4))
-        pre = tl.gather(gate, p, axis=1) * rms[:, None]
-        pre = tl.sigmoid(tl.fma(pre, tl.load(Scale), tl.load(Base + p))) + PRE_EPS
-        post = tl.gather(gate, p + 4, axis=1) * rms[:, None]
-        post = tl.fma(post, tl.load(Scale + 1), tl.load(Base + p + 4))
-        tl.store(
-            NextPost + rows[:, None] * 4 + p, tl.sigmoid(post) * POST_SCALE, active
-        )
+        rms = _projection_rms(sq, H, RMS_EPS)
+        pre, post = _gates(gate, rms, Scale, Base, B, PRE_EPS, POST_SCALE)
+        tl.store(NextPost + rows[:, None] * 4 + tl.arange(0, 4)[None, :], post, active)
         tl.debug_barrier()
         _normalize_rows(Updated, Y, Norm, pre, tile, Tokens, H, B, NORM_ROWS, NORM_EPS)
     else:
@@ -536,22 +534,18 @@ def mega_mhc_batch_kernel(
             8,
             16,
         )
-        scale = tl.rsqrt(sq / (4 * H) + RMS_EPS)
-        pairs = tl.arange(0, 16)[None, :]
-        logits = tl.fma(
-            mix * scale[:, None], tl.load(Scale + 2), tl.load(Base + pairs + 8)
+        rms = _projection_rms(sq, H, RMS_EPS)
+        comb = _combination(mix, rms, Scale, Base, B, SINKHORN_EPS, SINKHORN_ROUNDS)
+        tl.store(
+            NextComb + rows[:, None] * 16 + tl.arange(0, 16)[None, :], comb, active
         )
-        comb = _sinkhorn(logits, B, SINKHORN_EPS, SINKHORN_ROUNDS)
-        tl.store(NextComb + rows[:, None] * 16 + pairs, comb, active)
 
 
 @triton.jit
 def _pack_mhc_weights(
     Weight,
     Packed,
-    Arrivals,
     K: tl.constexpr,
-    ARRIVALS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -561,8 +555,6 @@ def _pack_mhc_weights(
     low = (weight - high.to(tl.float32)).to(tl.bfloat16)
     tl.store(Packed + 2 * offsets, high)
     tl.store(Packed + 2 * offsets + 1, low)
-    if ARRIVALS:
-        tl.store(Arrivals + offsets, 0, offsets < ARRIVALS)
 
 
 @triton.jit
@@ -612,10 +604,7 @@ def mega_mhc_packed_kernel(
     safe_rows = tl.minimum(rows[:, None], Tokens - 1)
     post_ptr = Post + safe_rows * 4
     comb_ptr = Comb + safe_rows * 16
-    c0 = _load_post_coefficients(post_ptr, comb_ptr, 0)
-    c1 = _load_post_coefficients(post_ptr, comb_ptr, 1)
-    c2 = _load_post_coefficients(post_ptr, comb_ptr, 2)
-    c3 = _load_post_coefficients(post_ptr, comb_ptr, 3)
+    c0, c1, c2, c3 = _post_coefficients(post_ptr, comb_ptr)
 
     PARTS_PER_STREAM: tl.constexpr = K_PARTITIONS // 4
     PANEL: tl.constexpr = PARTS_PER_STREAM * BLOCK_K
@@ -659,31 +648,23 @@ def mega_mhc_packed_kernel(
     acc = tl.sum(acc, 0)
     sum_square = tl.sum(squares, 1)
     if SPLIT_HEADS:
-        rms = tl.rsqrt(sum_square / (4 * H) + RMS_EPS)[:, None]
+        rms = _projection_rms(sum_square, H, RMS_EPS)
         if gate:
-            streams = tl.broadcast_to(tl.arange(0, 4)[None, :], (BLOCK_M, 4))
-            pre = tl.gather(acc, streams, axis=1) * rms
-            pre = (
-                tl.sigmoid(tl.fma(pre, tl.load(Scale), tl.load(Base + streams)))
-                + PRE_EPS
+            pre, post = _gates(acc, rms, Scale, Base, BLOCK_M, PRE_EPS, POST_SCALE)
+            tl.store(
+                NextPost + rows[:, None] * 4 + tl.arange(0, 4)[None, :], post, valid
             )
-            post = tl.gather(acc, streams + 4, axis=1) * rms
-            post = (
-                tl.sigmoid(
-                    tl.fma(post, tl.load(Scale + 1), tl.load(Base + streams + 4))
-                )
-                * POST_SCALE
-            )
-            tl.store(NextPost + rows[:, None] * 4 + streams, post, valid)
             tl.debug_barrier()
             _normalize_rows(
                 Updated, Y, Norm, pre, tile, Tokens, H, BLOCK_M, 2, NORM_EPS
             )
         else:
-            pairs = tl.arange(0, 16)[None, :]
-            logits = tl.fma(acc * rms, tl.load(Scale + 2), tl.load(Base + pairs + 8))
-            comb = _sinkhorn(logits, BLOCK_M, SINKHORN_EPS, SINKHORN_ROUNDS)
-            tl.store(NextComb + rows[:, None] * 16 + pairs, comb, valid)
+            comb = _combination(
+                acc, rms, Scale, Base, BLOCK_M, SINKHORN_EPS, SINKHORN_ROUNDS
+            )
+            tl.store(
+                NextComb + rows[:, None] * 16 + tl.arange(0, 16)[None, :], comb, valid
+            )
     else:
         pre, post, comb = _mix(
             acc,
@@ -728,18 +709,19 @@ def _decode_split_group(
     HEADS: tl.constexpr,
     SINGLE_TOKEN: tl.constexpr,
     INTERLEAVE_GROUPS: tl.constexpr,
+    RMS_EPS: tl.constexpr,
+    PRE_EPS: tl.constexpr,
+    SINKHORN_EPS: tl.constexpr,
+    POST_SCALE: tl.constexpr,
+    SINKHORN_ROUNDS: tl.constexpr,
+    NORM_EPS: tl.constexpr,
 ):
     K: tl.constexpr = H // SPLITS
     columns = tl.arange(0, K)
     heads = FIRST + tl.arange(0, HEADS)
     sq = tl.full((K,), 0, tl.float32)
     acc = tl.full((HEADS, K), 0, tl.float32)
-    coeffs = (
-        _load_post_coefficients(Post + row * 4, Comb + row * 16, 0),
-        _load_post_coefficients(Post + row * 4, Comb + row * 16, 1),
-        _load_post_coefficients(Post + row * 4, Comb + row * 16, 2),
-        _load_post_coefficients(Post + row * 4, Comb + row * 16, 3),
-    )
+    coeffs = _post_coefficients(Post + row * 4, Comb + row * 16)
     # Bound the split coordinate so FlagTree can infer the segment alignment.
     h = (split % SPLITS) * K + columns
     x, r0, r1, r2, r3 = _load_inputs(X + row * H, R + row * 4 * H, h, H, True)
@@ -769,42 +751,26 @@ def _decode_split_group(
         local_proj = tl.load(
             stats + parts[:, None] * 32 + local_heads[None, :], cache_modifier=".cg"
         )
-        rms = tl.rsqrt(tl.sum(local_sum, 0) / (4 * H) + 1e-6)
-        projected = tl.sum(local_proj, 0) * rms
+        rms = _projection_rms(tl.sum(local_sum[None, :], 1), H, RMS_EPS)
+        projected = tl.sum(local_proj, 0)[None, :]
         if FIRST == 0:
-            lanes = tl.arange(0, 4)
-            pre = tl.gather(projected, lanes, axis=0)
-            pre = tl.sigmoid(tl.fma(pre, tl.load(Scale), tl.load(Base + lanes))) + 1e-6
-            post = tl.gather(projected, lanes + 4, axis=0)
-            post = (
-                tl.sigmoid(tl.fma(post, tl.load(Scale + 1), tl.load(Base + lanes + 4)))
-                * 2.0
-            )
-            tl.store(NextPost + row * 4 + lanes, post)
-            norm_col = tl.arange(0, H)
-            value = tl.full((H,), 0, tl.float32)
-            for stream in tl.static_range(4):
-                weight = tl.sum(tl.where(lanes == stream, pre, 0.0), 0)
-                value_bf16 = tl.load(
-                    Updated + (row * 4 + stream) * H + norm_col, cache_modifier=".cg"
-                ).to(tl.float32)
-                value = tl.fma(value_bf16, weight, value)
-            value = value.to(tl.bfloat16).to(tl.float32)
-            norm = tl.rsqrt(tl.sum(value * value, 0) / H + 1e-6)
-            gamma = tl.load(Norm + norm_col).to(tl.float32)
-            tl.store(Y + row * H + norm_col, value * norm * gamma)
+            pre, post = _gates(projected, rms, Scale, Base, 1, PRE_EPS, POST_SCALE)
+            tl.store(NextPost + row * 4 + tl.arange(0, 4)[None, :], post)
+            # Read residual segments published by other CTAs through L2.
+            _normalize_rows(Updated, Y, Norm, pre, row, None, H, 1, 1, NORM_EPS, True)
         else:
-            logits = tl.fma(
-                projected, tl.load(Scale + 2), tl.load(Base + local_heads + 8)
-            )
-            normalized_comb = _decode_sinkhorn(
-                logits[None, :],
-                1e-6,
-                20,
+            comb = _combination(
+                projected,
+                rms,
+                Scale,
+                Base,
+                1,
+                SINKHORN_EPS,
+                SINKHORN_ROUNDS,
                 3 if SINGLE_TOKEN else 8 if INTERLEAVE_GROUPS else 6,
                 1 if SINGLE_TOKEN else 4,
             )
-            tl.store(NextComb + row * 16 + local_heads[None, :], normalized_comb)
+            tl.store(NextComb + row * 16 + local_heads[None, :], comb)
         # The workspace is reused by the next ordered invocation or replay.
         tl.atomic_xchg(count, 0, sem="release", scope="gpu")
 
@@ -829,6 +795,12 @@ def mega_mhc_decode_kernel(
     SPLITS: tl.constexpr,
     SINGLE_TOKEN: tl.constexpr,
     INTERLEAVE_GROUPS: tl.constexpr,
+    RMS_EPS: tl.constexpr,
+    PRE_EPS: tl.constexpr,
+    SINKHORN_EPS: tl.constexpr,
+    POST_SCALE: tl.constexpr,
+    SINKHORN_ROUNDS: tl.constexpr,
+    NORM_EPS: tl.constexpr,
 ):
     row = tl.program_id(0)
     split = tl.program_id(2 if INTERLEAVE_GROUPS else 1)
@@ -856,6 +828,12 @@ def mega_mhc_decode_kernel(
             8,
             SINGLE_TOKEN,
             INTERLEAVE_GROUPS,
+            RMS_EPS,
+            PRE_EPS,
+            SINKHORN_EPS,
+            POST_SCALE,
+            SINKHORN_ROUNDS,
+            NORM_EPS,
         )
     else:
         _decode_split_group(
@@ -881,4 +859,10 @@ def mega_mhc_decode_kernel(
             16,
             SINGLE_TOKEN,
             INTERLEAVE_GROUPS,
+            RMS_EPS,
+            PRE_EPS,
+            SINKHORN_EPS,
+            POST_SCALE,
+            SINKHORN_ROUNDS,
+            NORM_EPS,
         )

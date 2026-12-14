@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4-Flash Normal BF16 MegaMHC on the Hygon backend."""
 
-from typing import NamedTuple, Optional
+import ctypes
+from functools import lru_cache
+from typing import NamedTuple
 
 import torch
 import triton
@@ -16,31 +18,94 @@ from .kernels import (
 )
 
 HIDDEN_SIZE = 4096
-
-
 _MIN_PACKED_TOKENS = 416
 _MAX_PACKED_TOKENS = 4096
 _MAX_DECODE_TOKENS = 128
 _DECODE_SPLITS = 16
+_CURRENT_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
 class _PreparedMegaMHC(NamedTuple):
     fn: torch.Tensor
     packed: torch.Tensor
-    partials: Optional[torch.Tensor]
-    arrivals: Optional[torch.Tensor]
 
 
-def mega_mhc_prepare(fn, *, max_decode_tokens=None, out=None):
-    """Prepare projection weights and optional decode workspace before capture.
+@lru_cache(maxsize=1)
+def _capture_info():
+    # PyTorch exposes capture status, but two graphs can be captured on the
+    # same stream. Use the capture ID from the Hygon runtime to distinguish them.
+    query = ctypes.CDLL("libamdhip64.so").hipStreamGetCaptureInfo
+    query.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulonglong),
+    )
+    query.restype = ctypes.c_int
+    return query
 
-    Pass max_decode_tokens to reserve Split-K workspace for up to 128 tokens. Calls and
-    graph replays sharing a decode workspace must be ordered. Give each
-    concurrently executing stream or graph a separate prepared object.
 
-    Keep the returned object alive through graph replay. Refresh it in place
-    with ``out=prepared`` after updating fn and before any subsequent call or
-    replay. Order the refresh after all calls that are using the old weights.
+class _DecodeWorkspace:
+    def __init__(self, capacity):
+        self.stream = torch.cuda.current_stream()
+        device = self.stream.device
+        self.partials = torch.empty(
+            (capacity, 2, _DECODE_SPLITS, 32), device=device, dtype=torch.float32
+        )
+        self.arrivals = torch.zeros((capacity, 2), device=device, dtype=torch.int32)
+        self.capture_id = None
+
+    def check_owner(self, device):
+        # Avoid constructing a Stream object on every eager decode step.
+        handle = (
+            _CURRENT_STREAM(device.index)
+            if _CURRENT_STREAM is not None
+            else torch.cuda.current_stream(device).cuda_stream
+        )
+        if device != self.stream.device or handle != self.stream.cuda_stream:
+            raise RuntimeError("MegaMHC workspace belongs to a different stream")
+        if not torch.cuda.is_current_stream_capturing():
+            if self.capture_id is not None:
+                raise RuntimeError("MegaMHC workspace belongs to a captured graph")
+            return
+
+        status = ctypes.c_int()
+        capture_id = ctypes.c_ulonglong()
+        error = _capture_info()(handle, ctypes.byref(status), ctypes.byref(capture_id))
+        if error or status.value != 1:
+            raise RuntimeError("Cannot identify the active MegaMHC graph capture")
+        if self.capture_id is None:
+            self.capture_id = capture_id.value
+        elif self.capture_id != capture_id.value:
+            raise RuntimeError("MegaMHC workspace belongs to a different graph")
+
+
+def create_mega_mhc_workspace(device, *, max_decode_tokens=_MAX_DECODE_TOKENS):
+    """Allocate Split-K scratch on the current stream before warmup and capture.
+
+    The vLLM runner owns one workspace per eager stream or captured graph.
+    Ordered layers on that stream may reuse it. The first capture dedicates
+    it to that graph, including all replays. Keep it alive until the last
+    replay finishes. Use a fresh workspace for recapture or another graph,
+    even on the same stream. Never overlap replays of the same graph.
+    """
+    if (
+        type(max_decode_tokens) is not int
+        or not 1 <= max_decode_tokens <= _MAX_DECODE_TOKENS
+    ):
+        raise ValueError(f"MegaMHC decode capacity must be 1 to {_MAX_DECODE_TOKENS}")
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Allocate MegaMHC workspace outside graph capture")
+        return _DecodeWorkspace(max_decode_tokens)
+
+
+def mega_mhc_prepare(fn, *, out=None):
+    """Pack layer weights once before capture. No mutable decode state is stored.
+
+    The layer owns fn and the returned weights. Share them across streams and
+    graphs after packing completes. Keep both alive through the last replay.
+    To update weights, finish all consumers, update fn in place and call
+    mega_mhc_prepare(fn, out=prepared) before resuming calls or replays.
     """
     k = 4 * HIDDEN_SIZE
     if (
@@ -55,42 +120,14 @@ def mega_mhc_prepare(fn, *, max_decode_tokens=None, out=None):
     if out is not None and (not isinstance(out, _PreparedMegaMHC) or out.fn is not fn):
         raise ValueError("Refresh requires the same MegaMHC weights")
 
-    if max_decode_tokens is not None and (
-        type(max_decode_tokens) is not int
-        or not 0 <= max_decode_tokens <= _MAX_DECODE_TOKENS
-    ):
-        raise ValueError(
-            f"MegaMHC decode capacity must be an integer from 0 to {_MAX_DECODE_TOKENS}"
-        )
-
     with torch.cuda.device(fn.device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Prepare MegaMHC outside CUDA Graph capture")
         if out is None:
             packed = torch.empty((32, 2 * k), device=fn.device, dtype=torch.bfloat16)
-            partials = arrivals = None
-            if max_decode_tokens:
-                partials = torch.empty(
-                    (max_decode_tokens, 2, _DECODE_SPLITS, 32),
-                    device=fn.device,
-                    dtype=torch.float32,
-                )
-                arrivals = torch.empty(
-                    (max_decode_tokens, 2), device=fn.device, dtype=torch.int32
-                )
-            out = _PreparedMegaMHC(fn, packed, partials, arrivals)
-        elif max_decode_tokens is not None:
-            capacity = 0 if out.arrivals is None else out.arrivals.shape[0]
-            if max_decode_tokens != capacity:
-                raise ValueError("Refresh requires the same MegaMHC decode capacity")
+            out = _PreparedMegaMHC(fn, packed)
         _pack_mhc_weights[(triton.cdiv(32 * k, 256),)](
-            fn,
-            out.packed,
-            out.arrivals,
-            k,
-            out.arrivals.numel() if out.arrivals is not None else 0,
-            256,
-            num_warps=4,
+            fn, out.packed, k, 256, num_warps=4
         )
     return out
 
@@ -114,12 +151,15 @@ def mega_mhc(
     norm_eps=1e-6,
     *,
     prepared=None,
+    workspace=None,
 ):
     """Apply Normal BF16 mHC post, projection, and normalized pre in one GPU launch.
 
     Returns updated residual, post mix, combination mix, and BF16 layer input.
-    See ``mega_mhc_prepare`` for prepacked weights and the optional decode workspace.
-    Warm up before graph capture to compile the Triton specializations.
+    Pass layer-owned ``prepared=mega_mhc_prepare(fn)`` for packed projection
+    and runner-owned ``workspace=create_mega_mhc_workspace(x.device)`` for
+    Split-K decode. Both are optional and independent. Decode reads fn directly.
+    Allocate once outside capture, then warm up on the capture stream.
     """
     if x.ndim != 2 or x.shape[1] != HIDDEN_SIZE or x.device.type != "cuda":
         raise NotImplementedError("MegaMHC requires HCU x with shape [T, 4096]")
@@ -171,6 +211,9 @@ def mega_mhc(
     ):
         raise ValueError("MegaMHC prepared weights must match fn")
 
+    if workspace is not None and not isinstance(workspace, _DecodeWorkspace):
+        raise TypeError("Expected a MegaMHC decode workspace")
+
     def empty(shape, dtype):
         return torch.empty(shape, device=x.device, dtype=dtype)
 
@@ -181,11 +224,7 @@ def mega_mhc(
     if tokens == 0:
         return updated, post, comb, y
 
-    use_decode = (
-        prepared is not None
-        and prepared.arrivals is not None
-        and tokens <= prepared.arrivals.shape[0]
-    )
+    use_decode = workspace is not None and tokens <= workspace.arrivals.shape[0]
     use_packed = (
         prepared is not None and _MIN_PACKED_TOKENS <= tokens <= _MAX_PACKED_TOKENS
     )
@@ -215,17 +254,19 @@ def mega_mhc(
     use_eight_partitions = 1024 <= tokens < 1040
     with torch.cuda.device(x.device):
         if use_decode:
+            workspace.check_owner(x.device)
             interleave_groups = 16 <= tokens <= 32
             splits = 8 if interleave_groups else _DECODE_SPLITS
             grid = (tokens, 2, splits) if interleave_groups else (tokens, splits, 2)
             mega_mhc_decode_kernel[grid](
                 *buffers,
-                prepared.partials,
-                prepared.arrivals,
+                workspace.partials,
+                workspace.arrivals,
                 hidden,
                 splits,
                 tokens == 1,
                 interleave_groups,
+                *constants,
                 num_warps=4 if tokens <= 32 else 2,
             )
         elif use_packed:
