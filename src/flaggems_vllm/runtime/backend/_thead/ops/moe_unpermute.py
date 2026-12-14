@@ -17,6 +17,7 @@ from flaggems_vllm.ops.moe_unpermute import (
     _SUPPORTED_DTYPES,
     _available,
     _check_storage,
+    _encode_fp8,
     _native_cast,
     _snapshot_if_overlap,
 )
@@ -44,28 +45,6 @@ def _decode_e5m2(bits):
     value = tl.where(magnitude < 4, subnormal.to(tl.uint32, bitcast=True), normal)
     value = tl.where(magnitude >= 124, 0x7F800000 | ((magnitude & 3) << 21), value)
     return (value | ((bits & 128) << 24)).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _encode_fp8(value, E4M3: tl.constexpr):
-    """Round to nearest even, saturate finite, and preserve signed NaNs."""
-    max_bits: tl.constexpr = 0x43E00000 if E4M3 else 0x47600000
-    bias_bits: tl.constexpr = 0x3C000000 if E4M3 else 0x38000000
-    min_normal_bits: tl.constexpr = 0x3C800000 if E4M3 else 0x38800000
-    shift: tl.constexpr = 20 if E4M3 else 21
-    subnormal_scale: tl.constexpr = 512.0 if E4M3 else 65536.0
-    bits = value.to(tl.uint32, bitcast=True)
-    magnitude = bits & 0x7FFFFFFF
-    clipped = tl.minimum(magnitude, max_bits)
-    normal = clipped - bias_bits
-    normal += ((1 << (shift - 1)) - 1) + ((normal >> shift) & 1)
-    normal >>= shift
-    subnormal = (clipped.to(tl.float32, bitcast=True) * subnormal_scale + 8388608.0).to(
-        tl.uint32, bitcast=True
-    ) - 0x4B000000
-    encoded = tl.where(clipped >= min_normal_bits, normal, subnormal)
-    encoded = tl.where(magnitude > 0x7F800000, 127, encoded)
-    return (encoded | ((bits >> 24) & 128)).to(tl.uint8)
 
 
 @triton.jit
