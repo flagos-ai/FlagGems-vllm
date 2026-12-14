@@ -125,9 +125,18 @@ def _store_output(
         else:
             # Match the BF16 projection and RMSNorm rounding boundaries.
             x = raw.to(tl.float32)
-            # Accumulate lane-local squares before the 32-lane reduction.
+            # Accumulate groups of eight in FP32 and combine their
+            # sums in FP64 for wide tiles. Rounding before rsqrt can move
+            # a value across a BF16 midpoint before the rotary transform.
             squares = (x * x).reshape(BM, 8, 32)
-            scale = tl.rsqrt(tl.sum(tl.sum(squares, 1), 1) / 256.0 + EPS)
+            partial = tl.sum(squares, 1)
+            if BM >= 64:
+                mean_square = (tl.sum(partial, 1, dtype=tl.float64) / 256.0).to(
+                    tl.float32
+                )
+            else:
+                mean_square = tl.sum(partial, 1) / 256.0
+            scale = tl.rsqrt(mean_square + EPS)
             norm = tl.load(tl.where(is_key, k_norm, q_norm) + dims).to(tl.float32)
             normalized = (x * scale[:, None] * (norm[None, :] + 1)).to(tl.bfloat16)
 

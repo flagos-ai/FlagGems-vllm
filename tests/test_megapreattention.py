@@ -1321,8 +1321,10 @@ def _musa_graph_worker(rank, tp, rendezvous, tokens, model_dims, backend, edge):
                 run_candidate(replace(inputs, hidden=shifted))
             else:
                 run_candidate(inputs)
-            inputs.hidden = inputs.hidden.clone().mul_(-0.5)
-            inputs.weight = inputs.weight.clone()
+            # Include a BF16 rounding boundary in the 16K TP4 Q rotation.
+            inputs.hidden = inputs.hidden.clone().mul_(-0.875)
+            inputs.weight = inputs.weight.clone().mul_(-0.625)
+            inputs.positions.add_(1)
             torch.musa.synchronize()
             dist.barrier()
         graph, actual = capture_musa_candidate(inputs)
@@ -1442,6 +1444,7 @@ def _run_musa_worker(worker, tp, *args):
         (2, 8192, (5120, 24, 4), "gloo", False),
         (2, 16384, (2048, 16, 2), "gloo", True),
         (4, 8192, (2048, 16, 2), "mccl", False),
+        (4, 16384, (2048, 16, 2), "gloo", False),
         (4, 16384, (5120, 24, 4), "gloo", True),
     ],
 )
