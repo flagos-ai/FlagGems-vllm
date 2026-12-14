@@ -2285,6 +2285,21 @@ ops:
     - NeuralNetwork
   stages:
     - alpha: '5.4'
+- id: megamhc
+  description: |
+    Single-kernel Hopper TLE implementation of the fused mHC post,
+    projection, pre-mix, Sinkhorn, and RMSNorm path for the exact
+    DeepSeek-V4-Flash Normal BF16 profile.
+  for:
+    - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
+  labels:
+    - fused
+    - TLE
+    - vLLM
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
 - id: megamoe_int8
   description: 'Fused multi-rank expert-parallel W8A8 MegaMoE for Hygon accelerators,
 
@@ -2815,6 +2830,19 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: qsa_compress_groups_with_ratio
+  description: 'Pools QSA raw-key groups across the compressor-state ring and current
+
+    token rows, returning compressed keys and their packed first positions.'
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.qsa.qsa_compress_groups_with_ratio
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: ple_gate_norm
   description: Fuses grouped RMS normalization and PLE gating for Qwen4Exp inference.
     Returns the gated value and its grouped RMS-normalized result.
