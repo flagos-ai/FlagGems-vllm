@@ -129,9 +129,6 @@ if VLLM_CHUNK_KDA is not None and flaggems_vllm.vendor_name == "nvidia":
     REF_SOURCES.append("vllm")
 
 
-pytestmark = pytest.mark.chunk_kda
-
-
 def _naive_kda_lowerbound_gate(
     g: torch.Tensor,
     A_log: torch.Tensor,
