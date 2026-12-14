@@ -4,11 +4,16 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 import torch
 import triton
 import triton.language as tl
+
+from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 HAS_TRITON = True
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -389,6 +394,7 @@ def ple_gate_norm_(
 ) -> None:
     """Mutating custom-op implementation used by compiled model forward."""
 
+    logger.debug("GEMS PLE_GATE_NORM")
     if not can_use_ple_gate_norm_triton(
         key,
         query,
@@ -411,6 +417,32 @@ def ple_gate_norm_(
         raise ValueError("PLE gate/norm output buffers must match key device")
     if not key.numel():
         return
+
+    if key.shape[1:] == (4, 2560) and key.dtype in (torch.bfloat16, torch.float16):
+        vendor = runtime.device.vendor_name
+        if vendor == "ascend" and key.device.type == "npu" and key.shape[0] >= 128:
+            from flaggems_vllm.runtime.backend._ascend.ops.qwen4.ple_fusion import (
+                launch_ple_gate_norm,
+            )
+        elif vendor == "metax" and key.device.type == runtime.device.name:
+            from flaggems_vllm.runtime.backend._metax.ops.qwen4.ple_fusion import (
+                launch_ple_gate_norm,
+            )
+        else:
+            launch_ple_gate_norm = None
+        if launch_ple_gate_norm is not None:
+            launch_ple_gate_norm(
+                key,
+                query,
+                value,
+                key_weight,
+                query_weight,
+                conv_weight,
+                gated,
+                normalized,
+                eps,
+            )
+            return
 
     hidden_size = key.shape[-1]
     block_h = triton.next_power_of_2(hidden_size)

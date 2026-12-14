@@ -37,51 +37,67 @@ def _cpu_single_thread():
         torch.set_num_threads(previous)
 
 
-def native():
-    """Resolve the registered _C op, never the allocating Python wrapper."""
+def native(device="cuda"):
+    """Resolve the three-tensor dispatcher overload for the requested device."""
     global NATIVE_UNAVAILABLE_REASON, NATIVE_PROVENANCE
+    name = f"_C::{OP_NAME}"
+    dispatch_key = torch._C._dispatch_key_for_device(torch.device(device).type)
+    attempts = []
     NATIVE_UNAVAILABLE_REASON = None
-    NATIVE_PROVENANCE = {"requested_ref": NATIVE_REF, "installed_ref_verified": False}
-    import_reason = None
-    try:
-        extension = importlib.import_module("vllm._C")
-        NATIVE_PROVENANCE["extension"] = extension.__file__
-    except (ImportError, OSError) as error:
-        import_reason = f"vllm._C import: {error!r}"
-        NATIVE_PROVENANCE["import_error"] = import_reason
-    try:
-        schema = torch._C._dispatch_find_schema_or_throw(f"_C::{OP_NAME}", "").schema()
-        NATIVE_PROVENANCE["schema"] = str(schema)
-    except RuntimeError as error:
-        NATIVE_UNAVAILABLE_REASON = f"_C schema missing: {error!r}"
-        if import_reason:
-            NATIVE_UNAVAILABLE_REASON = import_reason + "; " + NATIVE_UNAVAILABLE_REASON
-        NATIVE_PROVENANCE["schema_error"] = repr(error)
-        return None
-    if (
-        len(schema.arguments) != 3
-        or len(schema.returns) != 0
-        or schema.arguments[2].alias_info is None
-        or not schema.arguments[2].alias_info.is_write
-    ):
-        raise RuntimeError(f"unexpected native schema: {schema}")
-    if not torch._C._dispatch_has_kernel_for_dispatch_key(f"_C::{OP_NAME}", "CUDA"):
-        NATIVE_UNAVAILABLE_REASON = "registered schema has no CUDA device kernel"
-        return None
-    op = getattr(torch.ops._C, OP_NAME).default
-    if not callable(op):
-        NATIVE_UNAVAILABLE_REASON = "registered native overload is not callable"
-        return None
-    NATIVE_PROVENANCE.update(
-        {
-            "schema": str(schema),
-            "dispatch": torch._C._dispatch_dump_table(f"_C::{OP_NAME}"),
-            "requested_ref": NATIVE_REF,
-            "installed_ref_verified": False,
-            "entry": f"torch.ops._C.{OP_NAME}",
-        }
-    )
-    return op
+    NATIVE_PROVENANCE = {
+        "requested_ref": NATIVE_REF,
+        "installed_ref_verified": False,
+        "dispatch_key": dispatch_key,
+        "attempts": attempts,
+    }
+    # Some vendor packages register the kernel before the benchmark starts.
+    # Only load another extension while the requested registration is missing.
+    for module in (None, "vllm._C_stable_libtorch", "vllm._C", "vllm.platforms"):
+        attempt = {"source": module or "already registered"}
+        attempts.append(attempt)
+        if module:
+            try:
+                extension = importlib.import_module(module)
+                attempt["path"] = getattr(extension, "__file__", None)
+                if module == "vllm.platforms":
+                    # Empty-target wheels can provide a shim and register
+                    # their device implementation through the platform hook.
+                    platform = extension.current_platform
+                    attempt["platform"] = type(platform).__module__
+                    platform.import_kernels()
+            except (AttributeError, ImportError, OSError, RuntimeError) as error:
+                attempt["import_error"] = repr(error)
+        try:
+            schema = torch._C._dispatch_find_schema_or_throw(name, "").schema()
+        except RuntimeError as error:
+            attempt["schema_error"] = str(error)
+            continue
+        attempt["schema"] = str(schema)
+        args = schema.arguments
+        if (
+            [arg.name for arg in args] != ["k_nope", "k_pe", "k_out"]
+            or any(str(arg.type) != "Tensor" or arg.kwarg_only for arg in args)
+            or any(arg.alias_info and arg.alias_info.is_write for arg in args[:2])
+            or not (args[2].alias_info and args[2].alias_info.is_write)
+            or schema.returns
+        ):
+            NATIVE_UNAVAILABLE_REASON = f"unexpected native schema: {schema}"
+            return None
+        attempt["has_device_kernel"] = torch._C._dispatch_has_kernel_for_dispatch_key(
+            name, dispatch_key
+        )
+        if attempt["has_device_kernel"]:
+            NATIVE_PROVENANCE.update(
+                schema=str(schema),
+                dispatch=torch._C._dispatch_dump_table(name),
+                entry=f"torch.ops._C.{OP_NAME}.default",
+            )
+            return getattr(torch.ops._C, OP_NAME).default
+    if any("schema" in attempt for attempt in attempts):
+        NATIVE_UNAVAILABLE_REASON = f"{name} has no {dispatch_key} device kernel"
+    else:
+        NATIVE_UNAVAILABLE_REASON = f"{name} schema missing: {attempts}"
+    return None
 
 
 def grid():
@@ -239,7 +255,9 @@ def config(binding, dtype):
 
 
 def unsupported_reason(binding, dtype):
-    if binding["T"] and binding["layout"] == "padded":
+    if binding["T"] == 0:
+        return "empty output: no device launch to time"
+    if binding["layout"] == "padded":
         return (
             "NOT_RUN: pinned native writeFullKeyPack dereferences uint4; "
             "this padded case has unaligned source addresses/strides"
