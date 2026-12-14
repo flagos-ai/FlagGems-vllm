@@ -51,10 +51,7 @@ class _Tile(NamedTuple):
     block_k: int = 128
     stages: int = 1
     group_m: int = 0
-    split_prune_rows: bool = False
-    merge_sorted: bool = False
     projection_unroll: int | None = None
-    expert_groups: int = 0
     activation_order: str | None = None
 
     @property
@@ -112,63 +109,80 @@ def _select_short_qwen_tile(tokens, experts):
     return _grouped_tile(block_m, 64, block_m, block_k=128)
 
 
-def _select_long_qwen_tile(tokens):
+def _select_long_qwen_tile(tokens, experts):
+    # Most tiles use a single stage and a wider K block on gfx936. This
+    # reduces the number of shared-memory barriers in the projection loop.
+    if experts == 256:
+        if tokens <= 1280:
+            return _grouped_tile(32, 64, 32, block_k=128)._replace(group_m=32)
+        if tokens < 1536:
+            return _Tile(32, 64, 1, 2, route_rows=32, prune=True, group_m=16)
+        if 2560 <= tokens < 4096:
+            return _Tile(64, 64, 1, 4, route_rows=64, prune=True, group_m=32)
+        block_k = 256 if tokens < 2560 else (128 if tokens < 12288 else 64)
+        return _Tile(
+            64, 64, 1, 4, route_rows=32, prune=True, block_k=block_k, group_m=2
+        )
+
     if tokens <= 1280:
-        # Four expert blocks per token tile fit in one wave of workgroups here.
         return _Tile(
             64,
             128,
             1,
-            4,
+            8,
             True,
-            16,
+            64,
             prune=True,
             block_k=64,
             stages=2,
-            split_prune_rows=True,
-            merge_sorted=True,
             projection_unroll=2,
             activation_order="activation_first",
         )
-    if tokens < 1536:
-        return _grouped_tile(32, 128, 32)._replace(group_m=16, merge_sorted=True)
-    if 3072 <= tokens < 4096:
-        return _grouped_tile(64, 64, 32)._replace(group_m=2)
-    if tokens <= 16384:
-        block_m, warps = (64, 4) if tokens < 3072 else (128, 8)
-        # Fewer expert workgroups avoid the measured occupancy cliffs.
-        expert_groups = 0
-        if 5120 < tokens <= 6784:
-            expert_groups = 3
-        elif 7680 < tokens <= 10240 or 15360 < tokens <= 16384:
-            expert_groups = 2
-        elif 12800 < tokens <= 15360:
-            block_m = 256
-        activation_order = None
-        if 1920 <= tokens <= 2496:
-            activation_order = "activation_first"
-        elif 4096 <= tokens <= 5120 or block_m == 256:
-            activation_order = "weight_first"
+    if tokens < 4096:
+        # Group rows by expert tile to reuse the weights for medium batches.
+        if tokens < 1536:
+            return _grouped_tile(32, 128, 32)._replace(group_m=16)
+        return _Tile(64, 128, 1, 4, route_rows=64, prune=True, group_m=32)
+    if tokens <= 5120:
         return _Tile(
-            block_m,
+            128,
+            128,
+            1,
+            8,
+            True,
+            64,
+            prune=True,
+            projection_unroll=1,
+            activation_order="weight_first",
+        )
+    if tokens <= 5760 or 12800 < tokens <= 14400:
+        # Four expert blocks share each token tile. Extending 128 rows to
+        # 144 evens out work across the 80 CUs near these tile boundaries.
+        warps = 8 if tokens <= 5760 else 4
+        return _Tile(
+            128,
             128,
             1,
             warps,
             True,
-            min(block_m // 4, 32),
+            8 * warps,
             prune=True,
-            block_k=32,
-            stages=2,
-            split_prune_rows=True,
-            projection_unroll=(
-                2
-                if expert_groups != 2 and (block_m == 128 or 1920 <= tokens <= 2496)
-                else None
-            ),
-            expert_groups=expert_groups,
-            activation_order=activation_order,
+            active_rows=144,
+            block_k=64,
+            projection_unroll=warps,
         )
-    return _grouped_tile(64, 128, 32)
+    block_m = 64 if tokens <= 7168 else 256
+    return _Tile(
+        block_m,
+        128,
+        1,
+        8,
+        True,
+        block_m // 2,
+        prune=True,
+        block_k=64,
+        activation_order="activation_first",
+    )
 
 
 def _select_tile(tokens, profile):
@@ -212,10 +226,7 @@ def _select_tile(tokens, profile):
         splits = 8 if profile.route == _GROUPED_SIGMOID else 16
         return _Tile(16, 32, splits, 2)
     if profile.route == _SOFTMAX:
-        if profile.experts == 256:
-            route_rows = 32 if 3072 <= tokens <= 6144 else 64
-            return _grouped_tile(64, 64, route_rows)._replace(merge_sorted=True)
-        return _select_long_qwen_tile(tokens)
+        return _select_long_qwen_tile(tokens, profile.experts)
     if profile.route == _GROUPED_SIGMOID:
         if tokens >= 7680:
             return _grouped_tile(64, 128, 64)
@@ -372,7 +383,7 @@ def _launch(x, weight, bias, config, scale, context):
 
     tile, arrivals = context._bind(x)
     partial, scores, group_scores = _scratch(tokens, config, tile, x.device)
-    blocks = tile.expert_groups or config.experts // tile.n
+    blocks = config.experts // tile.n
     grid = triton.cdiv(tokens, tile.rows_per_tile) * blocks
     options.update(num_stages=tile.stages, num_warps=tile.warps, num_ldmatrixes=0)
     if not tile.prune:
@@ -410,10 +421,8 @@ def _launch(x, weight, bias, config, scale, context):
             tile.block_k,
             tile.group_m,
             tile.warps,
-            tile.split_prune_rows,
-            tile.merge_sorted,
+            tile.rows_per_tile,
             tile.projection_unroll,
-            tile.expert_groups,
             tile.activation_order,
             **options,
         )

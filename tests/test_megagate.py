@@ -311,6 +311,30 @@ class TestHygonMegaGateContext:
         direct = flaggems_vllm.megagate(x, weight, bias, profile=profile.name)
         _check_hygon_megagate(profile, logits, x, weight, bias, direct)
 
+    @pytest.mark.parametrize("profile", HYGON_PROFILES[2:], ids=lambda p: p.name)
+    @torch.inference_mode()
+    def test_qwen_topk_ties(self, profile):
+        # Leave a single valid row in the last 16-row extension on Qwen 397B.
+        tokens = 35 * 144 + 129 if profile.experts == 512 else 1025
+        x, weight, bias = make_hygon_inputs(profile, tokens)
+        # Sixteen equal winners span all four expert blocks. A tie at the
+        # cutoff favors lower expert IDs.
+        stride = profile.experts // 16
+        weight.zero_()
+        weight[::stride, 0] = 1
+        x[:, 0] = 1
+        run = prepare_hygon_megagate(profile, x, weight, bias)
+        graph, (weights, indices) = capture_hygon_graph(run, 1)
+        assert _count_hygon_kernel_nodes(graph) == 1
+        expected = torch.arange(profile.topk, device=x.device, dtype=indices.dtype)
+        assert torch.equal(indices, (expected * stride).expand_as(indices))
+        torch.testing.assert_close(weights, torch.full_like(weights, 1 / profile.topk))
+
+        x[:, 0] = -1
+        graph.replay()
+        assert torch.equal(indices, (expected + 1).expand_as(indices))
+        torch.testing.assert_close(weights, torch.full_like(weights, 1 / profile.topk))
+
     @torch.inference_mode()
     def test_stream_and_graph_ownership(self):
         profile = HYGON_PROFILES[1]

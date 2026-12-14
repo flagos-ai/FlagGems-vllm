@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import triton
 import triton.language as tl
-from triton.language.standard import bitonic_merge
 
 
 @triton.jit
@@ -354,6 +353,44 @@ def _project_experts(
 
 
 @triton.jit
+def _qwen_compare(
+    keys, STRIDE: tl.constexpr, REVERSE: tl.constexpr, PRUNE: tl.constexpr
+):
+    rows: tl.constexpr = keys.shape[0]
+    width: tl.constexpr = keys.shape[1]
+    pairs = tl.reshape(keys, (rows * width // (2 * STRIDE), 2, STRIDE))
+    left, right = tl.split(tl.permute(pairs, (0, 2, 1)))
+    if REVERSE and STRIDE > 1:
+        right = tl.flip(right, -1)
+    high = tl.maximum(left, right)
+    if PRUNE:
+        return tl.reshape(high, (rows, width // 2))
+    else:
+        low = tl.minimum(left, right)
+        both = tl.permute(tl.join(high, low), (0, 2, 1))
+        return tl.reshape(both, (rows, width))
+
+
+@triton.jit
+def _qwen_topk(keys, PAD: tl.constexpr, SORTED: tl.constexpr = False):
+    # Sort adjacent lists of 8 or 16 packed keys using min/max pairs.
+    tl.static_assert(PAD == 8 or PAD == 16)
+    levels: tl.constexpr = 3 if PAD == 8 else 4
+    lists: tl.constexpr = keys.shape[1] // PAD
+    tl.static_assert(lists == 4 or lists == 8)
+    for stage in tl.static_range(0 if SORTED else levels):
+        for step in tl.static_range(stage + 1):
+            keys = _qwen_compare(keys, 1 << (stage - step), step == 0, False)
+    # The high half of each bitonic pair contains every possible winner.
+    # Re-sort only that half before combining it with the next list.
+    for _ in tl.static_range(2 if lists == 4 else 3):
+        keys = _qwen_compare(keys, PAD, True, True)
+        for step in tl.static_range(levels):
+            keys = _qwen_compare(keys, 1 << (levels - step - 1), False, False)
+    return keys
+
+
+@triton.jit
 def _store_qwen_local_topk(
     Partial,
     accum,
@@ -366,7 +403,7 @@ def _store_qwen_local_topk(
     ROWS: tl.constexpr,
 ):
     rows = base + tl.arange(0, ROWS)
-    keys = tl.topk(_softmax_keys(accum, experts), PAD)
+    keys = _qwen_topk(_softmax_keys(accum, experts), PAD)
     offsets = rows[:, None] * WIDTH + expert_tile * PAD + tl.arange(0, PAD)[None, :]
     tl.store(Partial + offsets, keys.to(tl.int32, bitcast=True), rows[:, None] < T)
 
@@ -377,134 +414,37 @@ def _split_qwen_rows(accum, M: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
-def _row_quarters(accum, M: tl.constexpr, N: tl.constexpr):
-    first, second = _split_qwen_rows(accum, M, N)
-    a, b = _split_qwen_rows(first, M // 2, N)
-    c, d = _split_qwen_rows(second, M // 2, N)
-    return a, b, c, d
-
-
-@triton.jit
-def _store_qwen_topk_quarters(
-    Partial,
-    accum,
-    experts,
-    base,
-    T,
-    expert_tile,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    PAD: tl.constexpr,
-    WIDTH: tl.constexpr,
-):
-    parts = _row_quarters(accum, BM, BN)
-    chunk: tl.constexpr = BM // 4
-    for i in tl.static_range(4):
-        _store_qwen_local_topk(
-            Partial,
-            parts[i],
-            experts,
-            base + i * chunk,
-            T,
-            expert_tile,
-            PAD,
-            WIDTH,
-            chunk,
-        )
-
-
-@triton.jit
-def _merge_qwen_sorted(first, second):
-    return bitonic_merge(tl.maximum(first, tl.flip(second, -1)), descending=True)
-
-
-@triton.jit
-def _merge_qwen_topk_pairs(
-    staged, ROWS: tl.constexpr, PAIRS: tl.constexpr, PAD: tl.constexpr
-):
-    # Each local list is already descending. Reversing the second list
-    # pairs each low-ranked key with a high-ranked key from the other tile.
-    lists = tl.reshape(staged, (ROWS, PAIRS, 2, PAD))
-    first, second = tl.split(tl.permute(lists, (0, 1, 3, 2)))
-    return _merge_qwen_sorted(first, second)
-
-
-@triton.jit
-def _project_qwen_expert_pair(
+def _project_qwen_rows(
     X,
     W,
     rows,
     experts,
-    extra,
+    base,
     T,
-    has_extra,
     H: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
-    EXTRA_N: tl.constexpr,
     BK: tl.constexpr,
+    EXTRA: tl.constexpr,
     UNROLL: tl.constexpr,
 ):
+    # Share each weight load across two dot products for a non-power-of-two tile.
+    extra_rows = base + BM + tl.arange(0, EXTRA)
     k = tl.arange(0, BK)
-    input_rows = tl.minimum(rows, T - 1)
-    if EXTRA_N == BN:
-        # Lay out the activation loads in the right-hand dot operand's order.
-        x_ptr = X + k[:, None] + input_rows[None, :] * H
-    else:
-        x_ptr = X + input_rows[:, None] * H + k[None, :]
+    x_ptr = X + k[:, None] + tl.minimum(rows, T - 1)[None, :] * H
+    extra_ptr = X + k[:, None] + tl.minimum(extra_rows, T - 1)[None, :] * H
     w_ptr = W + experts[:, None] * H + k[None, :]
-    extra_ptr = W + extra[:, None] * H + k[None, :]
-    left = tl.full((BN, BM), 0, tl.float32)
-    right = tl.full((EXTRA_N, BM), 0, tl.float32)
+    main = tl.full((BN, BM), 0, tl.float32)
+    extra = tl.full((BN, EXTRA), 0, tl.float32)
     for _ in tl.range(H // BK, loop_unroll_factor=UNROLL):
-        if EXTRA_N < BN:
-            c = tl.load(extra_ptr, has_extra, 0)
-            a = tl.trans(tl.load(x_ptr))
-            b = tl.load(w_ptr)
-            right = tl.dot(c, a, right)
-            left = tl.dot(b, a, left)
-        else:
-            a = tl.load(x_ptr)
-            b = tl.load(w_ptr)
-            left = tl.dot(b, a, left)
-            c = tl.load(extra_ptr)
-            right = tl.dot(c, a, right)
+        tail = tl.load(extra_ptr)
+        weight = tl.load(w_ptr)
+        extra = tl.dot(weight, tail, extra)
+        main = tl.dot(weight, tl.load(x_ptr), main)
         x_ptr += BK
-        w_ptr += BK
         extra_ptr += BK
-    return tl.trans(left), tl.trans(right)
-
-
-@triton.jit
-def _store_qwen_expert_pair(
-    Partial,
-    left,
-    right,
-    experts,
-    extra,
-    base,
-    T,
-    expert_tile,
-    has_extra,
-    GROUPS: tl.constexpr,
-    WIDTH: tl.constexpr,
-    PAD: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    if GROUPS == 2:
-        _store_qwen_local_topk(
-            Partial, left, experts, base, T, 2 * expert_tile, PAD, WIDTH, ROWS
-        )
-        _store_qwen_local_topk(
-            Partial, right, extra, base, T, 2 * expert_tile + 1, PAD, WIDTH, ROWS
-        )
-    else:
-        first = tl.topk(_softmax_keys(left, experts), PAD)
-        second = tl.topk(_softmax_keys(right, extra), PAD)
-        keys = _merge_qwen_sorted(first, tl.where(has_extra, second, 0))
-        rows = base + tl.arange(0, ROWS)
-        offset = rows[:, None] * WIDTH + expert_tile * PAD + tl.arange(0, PAD)[None, :]
-        tl.store(Partial + offset, keys.to(tl.int32, bitcast=True), rows[:, None] < T)
+        w_ptr += BK
+    return tl.trans(main), tl.trans(extra)
 
 
 @triton.jit
@@ -527,49 +467,22 @@ def _qwen_pruned_megagate(
     BK: tl.constexpr,
     GROUP_M: tl.constexpr,
     WARPS: tl.constexpr,
-    SPLIT_PRUNE_ROWS: tl.constexpr,
-    MERGE_SORTED: tl.constexpr,
+    TOKEN_ROWS: tl.constexpr,
     UNROLL: tl.constexpr,
-    EXPERT_GROUPS: tl.constexpr,
     ACTIVATION_ORDER: tl.constexpr,
 ):
     n_blocks: tl.constexpr = E // BN
     pad: tl.constexpr = triton.next_power_of_2(TOPK)
     width: tl.constexpr = n_blocks * pad
-    workgroups: tl.constexpr = EXPERT_GROUPS or n_blocks
-    tile, expert_tile = _tile_coords(T, BM, workgroups, GROUP_M)
-    rows = tile * BM + tl.arange(0, BM)
-    if EXPERT_GROUPS:
-        # Two workgroups each cover 256 experts. Three cover 192, 192, and 128.
-        extra_n: tl.constexpr = BN if EXPERT_GROUPS == 2 else BN // 2
-        expert_base = expert_tile * (BN + extra_n)
-        experts = expert_base + tl.arange(0, BN)
-        has_extra = expert_tile < 2
-        extra = tl.where(has_extra, expert_base + BN, 0) + tl.arange(0, extra_n)
-        left, right = _project_qwen_expert_pair(
-            X, W, rows, experts, extra, T, has_extra, H, BM, BN, extra_n, BK, UNROLL
+    tile, expert_tile = _tile_coords(T, TOKEN_ROWS, n_blocks, GROUP_M)
+    base = tile * TOKEN_ROWS
+    rows = base + tl.arange(0, BM)
+    experts = expert_tile * BN + tl.arange(0, BN)
+    if TOKEN_ROWS > BM:
+        accum, extra = _project_qwen_rows(
+            X, W, rows, experts, base, T, H, BM, BN, BK, TOKEN_ROWS - BM, UNROLL
         )
-        left_parts = _row_quarters(left, BM, BN)
-        right_parts = _row_quarters(right, BM, extra_n)
-        chunk: tl.constexpr = BM // 4
-        for i in tl.static_range(4):
-            _store_qwen_expert_pair(
-                Partial,
-                left_parts[i],
-                right_parts[i],
-                experts,
-                extra,
-                tile * BM + i * chunk,
-                T,
-                expert_tile,
-                has_extra,
-                EXPERT_GROUPS,
-                width,
-                pad,
-                chunk,
-            )
     else:
-        experts = expert_tile * BN + tl.arange(0, BN)
         accum = _project_experts(
             X,
             W,
@@ -585,68 +498,47 @@ def _qwen_pruned_megagate(
             UNROLL,
             ACTIVATION_ORDER,
         )
-        # An expert below its tile's top-k cannot enter the global top-k.
-        if SPLIT_PRUNE_ROWS:
-            if BM == 256:
-                halves = _split_qwen_rows(accum, BM, BN)
-                for i in tl.static_range(2):
-                    _store_qwen_topk_quarters(
-                        Partial,
-                        halves[i],
-                        experts,
-                        tile * BM + i * (BM // 2),
-                        T,
-                        expert_tile,
-                        BM // 2,
-                        BN,
-                        pad,
-                        width,
-                    )
-            else:
-                _store_qwen_topk_quarters(
-                    Partial,
-                    accum,
-                    experts,
-                    tile * BM,
-                    T,
-                    expert_tile,
-                    BM,
-                    BN,
-                    pad,
-                    width,
-                )
-        else:
-            _store_qwen_local_topk(
-                Partial, accum, experts, tile * BM, T, expert_tile, pad, width, BM
-            )
-    if _publish_partial(Arrivals + tile, workgroups, WARPS):
-        valid_rows = tl.minimum(T - tile * BM, BM)
-        for start in range(tl.cdiv(valid_rows, ROWS)):
-            t = tile * BM + start * ROWS + tl.arange(0, ROWS)
-            if EXPERT_GROUPS == 3:
-                offsets = t[:, None] * width + tl.arange(0, pad)[None, :]
-                valid = t[:, None] < T
-                first = tl.load(Partial + offsets, valid, 0).to(tl.uint32, bitcast=True)
-                second = tl.load(Partial + offsets + pad, valid, 0).to(
-                    tl.uint32, bitcast=True
-                )
-                third = tl.load(Partial + offsets + 2 * pad, valid, 0).to(
-                    tl.uint32, bitcast=True
-                )
-                keys = _merge_qwen_sorted(_merge_qwen_sorted(first, second), third)
-            else:
-                load_offset = t[:, None] * width + tl.arange(0, width)[None, :]
-                staged = tl.load(Partial + load_offset, t[:, None] < T, other=0)
-                ranked = staged.to(tl.uint32, bitcast=True)
-                if n_blocks == 4 and (
-                    SPLIT_PRUNE_ROWS or MERGE_SORTED or EXPERT_GROUPS
-                ):
-                    pairs = _merge_qwen_topk_pairs(ranked, ROWS, 2, pad)
-                    keys = tl.reshape(
-                        _merge_qwen_topk_pairs(pairs, ROWS, 1, pad), (ROWS, pad)
-                    )
-                else:
-                    keys = tl.topk(ranked, pad)
+    # The grouped 128-column projection can select all rows at once.
+    # Splitting other tiles bounds the number of live keys during selection.
+    if GROUP_M and BN == 128:
+        parts = (accum,)
+    else:
+        parts = _split_qwen_rows(accum, BM, BN)
+    chunk: tl.constexpr = BM // len(parts)
+    for i in tl.static_range(len(parts)):
+        _store_qwen_local_topk(
+            Partial,
+            parts[i],
+            experts,
+            base + i * chunk,
+            T,
+            expert_tile,
+            pad,
+            width,
+            chunk,
+        )
+    if TOKEN_ROWS > BM:
+        _store_qwen_local_topk(
+            Partial,
+            extra,
+            experts,
+            base + BM,
+            T,
+            expert_tile,
+            pad,
+            width,
+            TOKEN_ROWS - BM,
+        )
+    if _publish_partial(Arrivals + tile, n_blocks, WARPS):
+        batches = (
+            1 if ROWS == TOKEN_ROWS else tl.cdiv(tl.minimum(T - base, TOKEN_ROWS), ROWS)
+        )
+        for start in range(batches):
+            t = base + start * ROWS + tl.arange(0, ROWS)
+            load_offset = t[:, None] * width + tl.arange(0, width)[None, :]
+            staged = tl.load(Partial + load_offset, t[:, None] < T, other=0)
+            ranked = staged.to(tl.uint32, bitcast=True)
+            keys = _qwen_topk(ranked, pad, SORTED=True)
             _store_routes(
                 _softmax_logits(keys), keys, Weights, Indices, t, T, TOPK, SCALE, True
             )
