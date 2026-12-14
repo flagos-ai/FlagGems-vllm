@@ -21,7 +21,11 @@ requiring an Ascend device.
 
 import pytest
 
-from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
+# The Ascend ops package imports ``triton.language.extra.cann``, which only the
+# Ascend Triton ships. Skip instead of failing collection on other backends.
+pytest.importorskip("triton.language.extra.cann")
+
+from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (  # noqa: E402
     _MAX_BLOCK_T,
     _half_pad,
     _pick_block_t,
