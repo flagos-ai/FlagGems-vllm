@@ -306,7 +306,7 @@ def test_special_values(dtype, gpu):
 @pytest.mark.parametrize("dtype", workload.DTYPES)
 def test_no_copy_launch_storage(dtype, gpu, monkeypatch):
     policy = impl._device_policy(gpu.index)
-    if not policy.get("small_matrix", policy.get("h20", False)):
+    if not policy.get("small_matrix", policy.get("h20")):
         pytest.skip("small-matrix path not enabled")
     original = impl._broadcast_bmm
     calls = []
