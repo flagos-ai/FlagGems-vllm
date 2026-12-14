@@ -45,13 +45,7 @@ logger = logging.getLogger(__name__)
 __all__ = ["chunk_kda_fwd_intra_token_parallel"]
 
 
-@libentry()
-@libtuner(
-    configs=runtime.get_tuned_config("chunk_kda_fwd_intra_token_parallel"),
-    key=["H", "HV", "K", "BT", "BC", "IS_VARLEN"],
-    use_cuda_graph=False,
-)
-@triton.jit(do_not_specialize=["T", "N"])
+@triton.jit(do_not_specialize=["T", "N", "tile_base"])
 def _chunk_kda_intra_token_parallel_kernel(
     Q,
     K_ptr,
@@ -71,9 +65,17 @@ def _chunk_kda_intra_token_parallel_kernel(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     BH: tl.constexpr,
+    tile_base=None,
 ):
     token = tl.program_id(0).to(tl.int64)
-    heads = tl.program_id(1).to(tl.int64) * BH + tl.arange(0, BH)
+    head_tile = tl.program_id(1).to(tl.int64)
+    if tile_base is not None:
+        # Ascend paginates oversized grids in flattened token/head-tile order.
+        tile = tile_base + token
+        head_tiles = tl.cdiv(HV, BH)
+        token = tile // head_tiles
+        head_tile = tile % head_tiles
+    heads = head_tile * BH + tl.arange(0, BH)
     if IS_VARLEN:
         # Upper-bound search also handles empty sequences between real tokens.
         if token >= tl.load(Cu + N).to(tl.int64):
@@ -115,6 +117,31 @@ def _chunk_kda_intra_token_parallel_kernel(
         kk = tl.sum(k_beta * weighted_key, axis=1) * tl.where(j < local_t, 1.0, 0.0)
         tl.store(Aqk + (token * HV + heads) * BT + j % BT, qk, heads < HV)
         tl.store(Akk + (token * HV + heads) * BC + j - sub_begin, kk, heads < HV)
+
+
+def _tune_intra_kernel(configs, key):
+    tuner = libtuner(
+        configs=configs,
+        key=key,
+        use_cuda_graph=False,
+    )
+    return libentry()(tuner(_chunk_kda_intra_token_parallel_kernel))
+
+
+_tune_keys = ["H", "HV", "K", "BT", "BC", "IS_VARLEN"]
+_configs = runtime.get_tuned_config("chunk_kda_fwd_intra_token_parallel")
+_vendor = runtime.device.vendor_name
+_metax_short_dense_kernel = None
+if _vendor == "metax":
+    # Distinct tuner and launch caches keep a short dense choice from leaking
+    # into long or packed workloads that share the same JIT signature.
+    _short_dense_configs = runtime.get_tuned_config(
+        "chunk_kda_fwd_intra_token_parallel_short_dense"
+    )
+    _metax_short_dense_kernel = _tune_intra_kernel(
+        _configs + _short_dense_configs, [*_tune_keys, "T"]
+    )
+_intra_kernel = _tune_intra_kernel(_configs, _tune_keys)
 
 
 def chunk_kda_fwd_intra_token_parallel(
@@ -239,8 +266,27 @@ def chunk_kda_fwd_intra_token_parallel(
     def grid(meta):
         return (B * T, triton.cdiv(HV, meta["BH"]))
 
+    kernel = _intra_kernel
+    if (
+        _metax_short_dense_kernel is not None
+        and cu_seqlens is None
+        and B * T <= 256
+        and HV >= 16
+        and K <= 128
+    ):
+        kernel = _metax_short_dense_kernel
     with torch_device_fn.device(q.device):
-        _chunk_kda_intra_token_parallel_kernel[grid](
+        if _vendor == "ascend":
+            from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_intra_token_parallel import (
+                get_intra_launch,
+            )
+
+            launch = get_intra_launch(
+                kernel, B * T, triton.cdiv(HV, _configs[0].kwargs["BH"])
+            )
+        else:
+            launch = kernel[grid]
+        launch(
             q,
             k,
             gk,

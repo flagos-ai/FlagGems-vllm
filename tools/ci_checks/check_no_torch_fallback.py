@@ -53,10 +53,76 @@ ALLOWED_TORCH_CALLS = {
     "ones_like",
     "arange",
     "from_numpy",
+    # sparse tensor constructors (FlagGems PR #10692)
+    "sparse_bsc_tensor",
+    "sparse_bsr_tensor",
+    "sparse_compressed_tensor",
+    "sparse_coo_tensor",
+    "sparse_csc_tensor",
+    "sparse_csr_tensor",
     "result_type",
     "promote_types",
     "is_grad_enabled",
     "set_grad_enabled",
+    # view ops: return aliases of the input storage, no kernel launch
+    "adjoint",
+    "broadcast_to",
+    "chunk",
+    "detach",
+    "diagonal",
+    "dsplit",
+    "hsplit",
+    "vsplit",
+    "imag",
+    "real",
+    "moveaxis",
+    "movedim",
+    "narrow",
+    "permute",
+    "select",
+    "split",
+    "split_with_sizes",
+    "squeeze",
+    "swapaxes",
+    "swapdims",
+    "t",
+    "tensor_split",
+    "transpose",
+    "unbind",
+    "unflatten",
+    "unsqueeze",
+    "view_as_complex",
+    "view_as_real",
+    # may return a view or, for non-contiguous input, a copy (launching a copy
+    # kernel). Allowed on purpose: the copy is layout-only, not tensor compute.
+    "reshape",
+    "flatten",
+    "ravel",
+    "conj",
+    # memory management / allocation, no compute
+    "empty_permuted",
+    "empty_quantized",
+    "as_tensor",
+    "asarray",
+    "scalar_tensor",
+    "manual_seed",
+    "get_rng_state",
+    "set_rng_state",
+    "Generator",
+    # metadata / type queries, no kernel
+    "numel",
+    "is_complex",
+    "is_conj",
+    "is_inference",
+    "is_signed",
+    "is_same_size",
+    "is_storage",
+    "can_cast",
+    "broadcast_shapes",
+    "get_default_device",
+    "set_default_dtype",
+    "set_default_device",
+    "typename",
 }
 # torch sub-namespaces that are runtime/infra rather than tensor compute.
 ALLOWED_TORCH_NAMESPACES = {
@@ -79,8 +145,17 @@ ALLOWED_TORCH_NAMESPACES = {
     "gcu",
     "ixuca",
 }
+# torch.ops.aten.* calls that only read metadata and launch no kernel.
+ALLOWED_ATEN_CALLS = {
+    "torch.ops.aten.is_non_overlapping_and_dense",
+}
 PRAGMA = "allow-torch-compute"
 VENDOR_SUBDIRS = ("ops", "fused", "FLA")
+
+# Per-file exemptions for torch compute calls that dispatch to a vendor-native
+# kernel rather than falling back to CPU/CUDA.  Key: path suffix (posix);
+# value: set of fully-qualified call names that are allowed in that file.
+FILE_ALLOWLIST: dict[str, set[str]] = {}
 
 
 def dotted(node: ast.AST) -> str | None:
@@ -117,6 +192,8 @@ def classify(name: str, aliases: set[str]) -> bool:
         return False
     if name.startswith("torch.nn.functional."):
         return True
+    if name in ALLOWED_ATEN_CALLS:
+        return False
     if name.startswith("torch.ops.aten."):
         return True
     if parts[1] in ALLOWED_TORCH_NAMESPACES or parts[1] in ALLOWED_TORCH_CALLS:
@@ -136,12 +213,18 @@ def check_file(path: Path) -> list[str]:
         return [f"{path}:{exc.lineno}: cannot parse ({exc.msg})"]
     lines = source.splitlines()
     aliases = functional_aliases(tree)
+    posix = path.as_posix()
+    file_allowed = next(
+        (v for k, v in FILE_ALLOWLIST.items() if posix.endswith(k)), set()
+    )
     found = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         name = dotted(node.func)
         if not name or not classify(name, aliases):
+            continue
+        if name in file_allowed:
             continue
         if PRAGMA in lines[node.lineno - 1]:
             continue

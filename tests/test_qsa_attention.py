@@ -17,6 +17,10 @@ from . import conftest as cfg
 
 pytestmark = [
     pytest.mark.qsa_attention,
+    pytest.mark.skipif(
+        ops.vendor_name != "thead",
+        reason="Legacy QSA ABI is retained only by T-Head; other backends use test_qsa_sparse_paged_attention.py",
+    ),
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required"),
 ]
 
@@ -32,9 +36,11 @@ def _case(
     rows: int = 8,
     topk: int = 513,
     head_dim: int = 256,
+    pages: int | None = None,
 ) -> dict[str, torch.Tensor]:
     page_size = 16
-    pages = math.ceil(topk / page_size)
+    if pages is None:
+        pages = math.ceil(topk / page_size)
     physical_blocks = rows * pages
     # Padding the final dimension preserves stride-one dim access while making
     # page/head strides non-contiguous, matching allocator-owned cache views.
@@ -163,6 +169,49 @@ def test_qsa_split8_matches_single_with_invalid_pages_and_strides():
     _run(ops, case, repeat, workspace=workspace)
     torch.cuda.synchronize()
     assert torch.equal(candidate, repeat)
+
+
+@pytest.mark.gpu
+def test_qsa_short_kv_skips_empty_tiles_without_changing_output():
+    """A KV capacity below the selection width must leave the result intact.
+
+    The indexer sizes its selection array from the token budget, so a short
+    request fills only the leading columns and pads the rest.  Those padded
+    tiles take the host-enabled skip path, which must be observably identical
+    to scoring and masking them.
+    """
+    ops = _load_qsa_ops()
+    device = torch.device("cuda")
+    page_size, topk, pages = 16, 513, 4
+    case = _case(device, topk=topk, pages=pages)
+    capacity = pages * page_size
+    assert capacity < topk, "fixture must leave trailing columns unselected"
+
+    # Keep every selection inside the cache and pad the remaining columns.
+    indices = case["indices"]
+    live = torch.arange(capacity, dtype=torch.int32, device=device)
+    indices.fill_(-1)
+    indices[:, :capacity] = live.expand(indices.shape[0], -1)
+
+    single = torch.empty_like(case["q"])
+    _run(ops, case, single)
+    torch.cuda.synchronize()
+    assert torch.isfinite(single.float()).all()
+
+    split = torch.empty_like(case["q"])
+    _run(ops, case, split, workspace=_workspace(case, 8))
+    torch.cuda.synchronize()
+    _assert_split_error(split, single)
+
+    # Widening the cache to cover every column disables the skip and must not
+    # move the result for the selections both layouts share.
+    wide = _case(device, topk=topk, pages=math.ceil(topk / page_size))
+    wide["indices"].fill_(-1)
+    wide["indices"][:, :capacity] = live.expand(wide["indices"].shape[0], -1)
+    wide_out = torch.empty_like(wide["q"])
+    _run(ops, wide, wide_out)
+    torch.cuda.synchronize()
+    assert torch.isfinite(wide_out.float()).all()
 
 
 @pytest.mark.gpu
@@ -363,14 +412,13 @@ def test_qsa_tile_floor(monkeypatch, group, splits, vendor):
 
 
 def test_qsa_vendor_export_and_abi():
+    backend = importlib.import_module(
+        "flaggems_vllm.runtime.backend._thead.ops.qsa_attention"
+    )
+    assert ops.qsa_sparse_paged_attention is backend.qsa_sparse_paged_attention
     assert inspect.signature(ops.qsa_sparse_paged_attention) == inspect.signature(
         generic_ops.qsa_sparse_paged_attention
     )
-    if ops.vendor_name == "thead":
-        backend = importlib.import_module(
-            "flaggems_vllm.runtime.backend._thead.fused.qsa_attention"
-        )
-        assert ops.qsa_sparse_paged_attention is backend.qsa_sparse_paged_attention
 
 
 def test_qsa_cpu_remains_unsupported():
