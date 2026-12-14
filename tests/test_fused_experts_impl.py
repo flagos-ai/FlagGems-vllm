@@ -106,9 +106,10 @@ RUN_LARGE_MOE_TESTS = not QUICK_MODE and os.environ.get(
 ).lower() in {"1", "true", "yes", "on"}
 
 FUSED_MOE_CONFIGS = [
-    # Qwen3.6 production shape (TP=8). The dense grouped path, and with it the
-    # TLE (SQMMA + TME) GEMMs, only engages from 4096 tokens on, so these two
-    # are the smallest cases that cover it.
+    # Qwen3.6 production shape (TP=8): the plain (bf16) dense grouped path, and
+    # with it the TLE GEMMs, only engages from 4096 tokens on, so these two
+    # are the smallest plain-config cases that cover it.  (The blockwise FP8
+    # dense path has no such floor -- see GEMS_FP8_DENSE_M.)
     (4096, 256, 2048, 512, 8),
     (16384, 256, 2048, 512, 8),
     # (num_tokens, num_experts, hidden_size, intermediate_size, topk)
