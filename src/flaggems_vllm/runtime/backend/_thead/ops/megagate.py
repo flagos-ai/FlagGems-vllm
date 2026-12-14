@@ -1,9 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-import ctypes
 import math
-from functools import lru_cache
 
 import torch
 import triton
@@ -424,22 +422,6 @@ def _megagate_route(
     )
 
 
-@lru_cache(maxsize=1)
-def _load_memset():
-    try:
-        memset = ctypes.CDLL("libhggc.so").hgMemsetD8Async
-    except (AttributeError, OSError):
-        return None
-    memset.argtypes = (
-        ctypes.c_uint64,
-        ctypes.c_ubyte,
-        ctypes.c_size_t,
-        ctypes.c_void_p,
-    )
-    memset.restype = ctypes.c_int
-    return memset
-
-
 def _projection_config(tokens, hidden, experts, multiprocessors, async_load, fused):
     if fused:
         bm, bn, bk, warps, stages = 16, 32, 64, 4, 2
@@ -593,16 +575,15 @@ def megagate(
     # Keep the last-CTA epilogue small. Wide, batched decode fills more
     # projection tiles and benefits from independently scheduled routing.
     fused = tokens <= 32 and tokens * triton.next_power_of_2(experts) <= 4096
-    memset = _load_memset() if fused else None
     bm, bn, bk, warps, stages, splits = _projection_config(
-        tokens, hidden, experts, multiprocessors, async_load, memset is not None
+        tokens, hidden, experts, multiprocessors, async_load, fused
     )
     bm_tiles = triton.cdiv(tokens, bm)
     bn_tiles = triton.cdiv(experts, bn)
     partial_dtype = router_logits_dtype if splits == 1 else torch.float32
     partial = torch.empty((splits, tokens, experts), device=device, dtype=partial_dtype)
     arrivals = None
-    route_rows = min(4, triton.next_power_of_2(tokens)) if memset is not None else 1
+    route_rows = min(4, triton.next_power_of_2(tokens)) if fused else 1
     router_ptrs = (
         bias,
         image_bias,
@@ -622,19 +603,8 @@ def megagate(
         0 if unmapped_topk_idx is None else unmapped_topk_idx.stride(0),
     )
     with torch_device_fn.device(device):
-        if memset is not None:
-            arrivals = torch.empty((bm_tiles,), device=device, dtype=torch.int32)
-            stream = torch_device_fn.current_stream(device)
-            status = memset(
-                arrivals.data_ptr(),
-                0,
-                bm_tiles * arrivals.element_size(),
-                stream.cuda_stream,
-            )
-            if status:
-                raise RuntimeError(
-                    f"MegaGate counter initialization failed with status {status}"
-                )
+        if fused:
+            arrivals = torch.zeros((bm_tiles,), device=device, dtype=torch.int32)
             grid = (bm_tiles * bn_tiles * splits,)
         else:
             grid = (bm_tiles, bn_tiles, splits)

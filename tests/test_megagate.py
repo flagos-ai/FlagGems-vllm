@@ -232,13 +232,13 @@ def test_megagate_fixed_rows_and_nonfinite_padding():
 
 
 @pytest.mark.megagate
-def test_megagate_portable_projection(monkeypatch):
+@pytest.mark.parametrize("tokens", [7, 33])
+def test_megagate_portable_projection(monkeypatch, tokens):
     from importlib import import_module
 
     impl = import_module("flaggems_vllm.runtime.backend._thead.ops.megagate")
     monkeypatch.setattr(impl, "_HAS_ASYNC_LOAD", False)
-    monkeypatch.setattr(impl, "_load_memset", lambda: None)
-    args, kwargs = generate_gate_inputs(GATE_PROFILES["dsv4-flash"], 7, "cuda")
+    args, kwargs = generate_gate_inputs(GATE_PROFILES["dsv4-flash"], tokens, "cuda")
     _assert_routes(
         flaggems_vllm.megagate(*args, **kwargs), torch_megagate(*args, **kwargs)
     )
