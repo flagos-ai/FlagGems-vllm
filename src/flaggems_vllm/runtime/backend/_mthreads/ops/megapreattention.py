@@ -30,12 +30,18 @@ from flaggems_vllm.runtime.backend._mthreads.ops._megapreattention_transport imp
     _wait_chunk,
 )
 
+# Older FlagTree builds resolve language symbols while scanning even
+# constexpr-disabled branches, before checking whether TME will be used.
+try:
+    from triton.experimental.tle import language as tle
+except ImportError:
+    tle = None
+
 try:
     from triton.experimental.tle import is_tle_supported
-    from triton.experimental.tle import language as tle
     from triton.tools.tensor_descriptor import TensorDescriptor
 except ImportError:
-    is_tle_supported = tle = TensorDescriptor = None
+    is_tle_supported = TensorDescriptor = None
 
 
 _TLE_PRIMITIVES = (
@@ -54,7 +60,11 @@ _TLE_PRIMITIVES = (
 
 
 def _supports_tle():
-    return is_tle_supported is not None and is_tle_supported(_TLE_PRIMITIVES)
+    return (
+        tle is not None
+        and is_tle_supported is not None
+        and is_tle_supported(_TLE_PRIMITIVES)
+    )
 
 
 @triton.jit
