@@ -779,15 +779,25 @@ def _load_canonical(
     return manifest, shared, local
 
 
-def _make_weights(local: dict[str, torch.Tensor], device):
+def _make_weights(local: dict[str, torch.Tensor], device, block_k=128):
     from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import MegaMoEWeights
+
+    def pack(w):
+        # One conversion per weight at model load, outside the forward timer.
+        e, n, k = w.shape
+        return (
+            w.reshape(e, n, k // block_k, block_k)
+            .transpose(1, 2)
+            .contiguous()
+            .to(device)
+        )
 
     w13 = local["l1_weight_int8"]
     w13_scale = local["l1_weight_scale"].reshape(w13.shape[0], 2 * MODEL_INTERMEDIATE)
     return MegaMoEWeights(
-        w1_gate_t=w13[:, :MODEL_INTERMEDIATE].transpose(1, 2).contiguous().to(device),
-        w1_up_t=w13[:, MODEL_INTERMEDIATE:].transpose(1, 2).contiguous().to(device),
-        w2_t=local["l2_weight_int8"].transpose(1, 2).contiguous().to(device),
+        w1_gate_t=pack(w13[:, :MODEL_INTERMEDIATE]),
+        w1_up_t=pack(w13[:, MODEL_INTERMEDIATE:]),
+        w2_t=pack(local["l2_weight_int8"]),
         w1_gate_scale=w13_scale[:, :MODEL_INTERMEDIATE].contiguous().to(device),
         w1_up_scale=w13_scale[:, MODEL_INTERMEDIATE:].contiguous().to(device),
         w2_scale=local["l2_weight_scale"]
@@ -944,8 +954,10 @@ def _cpu_reference(
 
 
 def _correctness(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, Any]:
-    actual = actual.float().cpu()
-    expected = expected.float().cpu()
+    # Long FP32 reductions can produce a cosine above one. The oracle runs
+    # outside the timer, so use CPU FP64 for both norms and the dot product.
+    actual = actual.cpu().double()
+    expected = expected.cpu().double()
     delta = actual - expected
     expected_norm = float(torch.linalg.vector_norm(expected))
     actual_norm = float(torch.linalg.vector_norm(actual))
