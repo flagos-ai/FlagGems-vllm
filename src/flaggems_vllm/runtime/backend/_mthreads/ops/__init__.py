@@ -49,6 +49,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_inv_rope_fp8_quant import
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
     fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
+    fused_kimi_k3_mla_key_concat_ds_mla_insert,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
     fused_kimi_k3_mla_key_concat_kv_cache_insert,
 )
@@ -82,6 +85,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._mthreads.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._mthreads.ops.matmul_persistent import (
+    matmul_persistent,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
@@ -138,6 +144,7 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
+    "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
     "fused_mla_kv_concat",
     "fused_norm_rope",
@@ -156,6 +163,7 @@ __all__ = [
     "hc_silu",
     "ihc_pre",
     "mamba_mixer",
+    "matmul_persistent",
     "mhc_pre_broadcast",
     "moe_permute",
     "moe_unpermute",
