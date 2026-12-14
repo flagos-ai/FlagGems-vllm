@@ -25,7 +25,6 @@ from flaggems_vllm.runtime.backend._mthreads.ops.deep_gemm_fp8_o_proj import (
 from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm import (
     LLC_OPTIONS,
     _num_sms,
-    _row_scale_pad,
     _ws_gemm_fp8,
     sqmma_layout,
     tid_x,
@@ -179,7 +178,7 @@ def _prefill_kernel(
     WIDTH: tl.constexpr,
     SLICES: tl.constexpr,
     SQUADS: tl.constexpr,
-    INTERLEAVED: tl.constexpr,
+    INTERLEAVED: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     num_m = tl.cdiv(T, 128)
@@ -258,42 +257,27 @@ def prepare_prefill_bmm(
     """Build the TME descriptors and launch arguments for the grouped projection."""
     groups, tokens, k = activation.shape
     rank = weight.shape[1]
-    # Short multi-group batches use narrower weight slices and two consumer squads.
-    narrow = tokens <= 128 and (interleaved or groups >= 16)
-    width, slices, warps = (32, 5, 8) if narrow else (128, 2, 16)
-    # Both callers pass [groups, tokens, K]. Einsum stores heads side by
-    # side in each token. Its producer offsets K instead of the row index.
     if interleaved:
+        # Einsum stores [token, group, K] but keeps scales group-major.
+        assert tokens == 128
         x_view = activation.transpose(0, 1).view(tokens, groups * k)
     else:
         x_view = activation.view(groups * tokens, k)
+    short = tokens <= 128 and (interleaved or groups >= 16)
+    width, slices, warps = (32, 5, 8) if short else (128, 2, 16)
     x = TensorDescriptor.from_tensor(x_view, block_shape=[128, 128])
     w = TensorDescriptor.from_tensor(
         weight.view(groups * rank, k), block_shape=[width, 128]
     )
     tiles = groups * triton.cdiv(tokens, 128) * triton.cdiv(rank, width * slices)
-    persistent = (
-        tokens >= 512
-        and groups in (8, 16)
-        and rank == 1024
-        and (k == 4096 or interleaved)
-    )
+    persistent = tokens >= 512 and groups in (8, 16) and rank == 1024 and k == 4096
     grid = min(tiles, _num_sms(activation.device.index)) if persistent else tiles
     common = dict(num_warps=warps, llc_options=LLC_OPTIONS, extern_libs=_extern_libs())
     layout = sqmma_layout(128, width, 128, warps)
     row_layout = tle.gpu.SlicedEncoding(1, layout)
     if persistent:
-        # Einsum trades two operand stages for one TME load of all row
-        # scales per tile. The 56-column scale box is zero-padded to 64 by
-        # the descriptor, without changing the input stride or copying it.
-        k_blocks = k // 128
-        scale_pad = _row_scale_pad(k_blocks)
-        scale_desc = x
-        if interleaved:
-            scale_desc = TensorDescriptor.from_tensor(
-                act_scale.view(groups * tokens, k_blocks),
-                block_shape=[128, scale_pad],
-            )
+        # Four TME stages occupy one MP. Each resident CTA walks its share
+        # of the output tiles with the two 128-column SQMMA accumulators.
         args = dict(
             BATCH=groups,
             BLOCK_M=128,
@@ -303,25 +287,28 @@ def prepare_prefill_bmm(
             PROMOTE=0,
             BLOCK_SCALE_FMA=True,
             NUM_N_TILES=rank // 256,
-            UNIT_K_BLOCKS=k_blocks,
+            UNIT_K_BLOCKS=k // 128,
             GROUP_M=4,
             NUM_CTAS=grid,
-            STAGES=2 if interleaved else 4,
+            STAGES=4,
             MMA_LAYOUT=layout,
             ROW_LAYOUT=row_layout,
             N_SLICES=2,
-            STAGE_ROW_SCALES=int(interleaved),
-            ROW_SCALE_PAD=scale_pad,
+            STAGE_ROW_SCALES=0,
+            ROW_SCALE_PAD=k // 128,
             Z_STRIDE_M=groups * rank,
             Z_STRIDE_B=rank,
-            X_BATCH_MAJOR=int(not interleaved),
+            X_BATCH_MAJOR=1,
             **common,
         )
+        k_blocks = k // 128
         num_m = triton.cdiv(tokens, 128)
+        # The scale TME descriptor and split-K partial pointer are unused in
+        # this specialization. Their formal arguments share existing buffers.
         call_args = (
             x,
             w,
-            scale_desc,
+            x,
             act_scale,
             weight_scale,
             output,
@@ -352,7 +339,12 @@ def prepare_prefill_bmm(
         WIDTH=width,
         SLICES=slices,
         SQUADS=warps // 4,
-        INTERLEAVED=interleaved,
         **common,
     )
+    if interleaved:
+        args.update(
+            INTERLEAVED=True,
+            enable_backend_opt=True,
+            sqmma_descriptor_abi="native_mp31_sg16",
+        )
     return _prefill_kernel, (grid,), (x, w, act_scale, weight_scale, output), args
