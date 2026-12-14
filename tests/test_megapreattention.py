@@ -1310,6 +1310,21 @@ def _musa_graph_worker(rank, tp, rendezvous, tokens, model_dims, backend, edge):
             run_candidate(inputs)
         torch.musa.synchronize()
         dist.barrier()
+        if not edge:
+            # Rebind the warmed signature to new storage before capture.
+            # On one rank, also alternate paired and single-head launches
+            # on the same queues without changing the group geometry.
+            if rank == 0:
+                storage = inputs.hidden.new_empty(inputs.hidden.numel() + 1)
+                shifted = storage[1:].view_as(inputs.hidden)
+                shifted.copy_(inputs.hidden)
+                run_candidate(replace(inputs, hidden=shifted))
+            else:
+                run_candidate(inputs)
+            inputs.hidden = inputs.hidden.clone().mul_(-0.5)
+            inputs.weight = inputs.weight.clone()
+            torch.musa.synchronize()
+            dist.barrier()
         graph, actual = capture_musa_candidate(inputs)
         for index, scale in enumerate((1.0, -0.75, -1.25)):
             if index:
@@ -1424,6 +1439,7 @@ def _run_musa_worker(worker, tp, *args):
     "tp,tokens,model_dims,backend,edge",
     [
         (2, 4096, (2048, 16, 2), "mccl", False),
+        (2, 8192, (5120, 24, 4), "gloo", False),
         (2, 16384, (2048, 16, 2), "gloo", True),
         (4, 8192, (2048, 16, 2), "mccl", False),
         (4, 16384, (5120, 24, 4), "gloo", True),

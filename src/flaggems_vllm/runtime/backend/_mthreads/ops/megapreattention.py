@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import math
+import os
 from dataclasses import dataclass
+from functools import lru_cache
 from threading import Lock
 from weakref import WeakKeyDictionary, ref
 
@@ -31,7 +33,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops._megapreattention_transport imp
 )
 
 # Older FlagTree builds resolve language symbols while scanning even
-# constexpr-disabled branches, before checking whether TME will be used.
+# constexpr-disabled branches, before checking whether TLE will be used.
 try:
     from triton.experimental.tle import language as tle
 except ImportError:
@@ -39,9 +41,8 @@ except ImportError:
 
 try:
     from triton.experimental.tle import is_tle_supported
-    from triton.tools.tensor_descriptor import TensorDescriptor
 except ImportError:
-    is_tle_supported = TensorDescriptor = None
+    is_tle_supported = None
 
 
 _TLE_PRIMITIVES = (
@@ -60,6 +61,11 @@ _TLE_PRIMITIVES = (
 
 
 def _supports_tle():
+    return _device_supports_tle(torch_device_fn.current_device())
+
+
+@lru_cache(maxsize=16)
+def _device_supports_tle(device_index):
     return (
         tle is not None
         and is_tle_supported is not None
@@ -179,31 +185,11 @@ def _store_output(
             )
 
 
-@triton.jit
-def _claim_compute(counter, stop, STEP: tl.constexpr):
-    """Claim STEP single-head units, leaving the counter unchanged at stop."""
-    next_task = tl.atomic_cas(counter, stop, stop, sem="relaxed", scope="gpu")
-    assigned = stop
-    while next_task < stop:
-        seen = tl.atomic_cas(
-            counter, next_task, next_task + STEP, sem="relaxed", scope="gpu"
-        )
-        if seen == next_task:
-            assigned = next_task
-            next_task = stop
-        else:
-            next_task = seen
-    return assigned
-
-
 @triton.jit(do_not_specialize=["rank"])
 def _single_kernel(
     hidden,
     weight,
     inbox,
-    hidden_desc,
-    weight_desc,
-    inbox_desc,
     inbox_ptrs,
     signal_ptrs,
     signals,
@@ -243,16 +229,14 @@ def _single_kernel(
     COMM: tl.constexpr,
     COMPUTE: tl.constexpr,
     WARPS: tl.constexpr,
-    USE_TME: tl.constexpr,
-    LOCAL_TME: tl.constexpr,
+    USE_TLE: tl.constexpr,
     HEADS_PER_TILE: tl.constexpr,
     DYNAMIC_COMPUTE: tl.constexpr,
 ):
-    tl.static_assert(
-        HEADS_PER_TILE == 1
-        or (DYNAMIC_COMPUTE and USE_TME and LOCAL_TME and L % BM == 0)
-    )
-    if USE_TME:
+    tl.static_assert(CHUNK_ROWS % BM == 0)
+    tl.static_assert(not USE_TLE or (L % BM == 0 and H % BK == 0))
+    tl.static_assert(HEADS_PER_TILE == 1 or (DYNAMIC_COMPUTE and USE_TLE))
+    if USE_TLE:
         a_slots = tle.gpu.alloc(
             (1, BM, BK),
             tl.bfloat16,
@@ -325,7 +309,10 @@ def _single_kernel(
                 begin = generation * work
                 stop = begin + work
                 counter = compute_queues + stage
-                position = _claim_compute(counter, stop, HEADS_PER_TILE)
+                # Assign the first wave by lane. Each completed tile performs
+                # exactly one fetch-add, including the last tile of each CTA.
+                # Thus the counter advances by work even for paired heads.
+                position = begin + lane * HEADS_PER_TILE
             else:
                 stop = local_work
                 position = lane - COMM
@@ -355,43 +342,36 @@ def _single_kernel(
                         WARPS,
                     )
 
+                source = tl.where(
+                    owner == rank, hidden, inbox + owner.to(tl.int64) * PADDED_L * H
+                )
+                cols = (packed_head * 256 + tl.arange(0, 256)).to(tl.int64)
                 acc = tl.full((BM, 256), 0, tl.float32)
                 if HEADS_PER_TILE == 2:
                     next_acc = tl.full((BM, 256), 0, tl.float32)
-                use_tme = (owner != rank) | (
-                    LOCAL_TME & ((L % BM == 0) | (shard_row + BM <= L))
-                )
-                if USE_TME and use_tme:
+                if USE_TLE:
                     # Keep a single live shared slot per persistent CTA. MP31
                     # must retire SQMMA reads before reusing this tile.
                     for step in tl.range(0, k_tiles, num_stages=1):
                         slot = writer.acquire(phase + step)
-                        if LOCAL_TME and owner == rank:
-                            tle.gpu.copy(
-                                hidden_desc,
-                                slot.a,
-                                (BM, BK),
-                                (shard_row, step * BK),
-                            )
-                        else:
-                            tle.gpu.copy(
-                                inbox_desc,
-                                slot.a,
-                                (BM, BK),
-                                (owner * PADDED_L + shard_row, step * BK),
-                            )
+                        inner = step * BK + tl.arange(0, BK)
                         tle.gpu.copy(
-                            weight_desc,
+                            source
+                            + shard_rows.to(tl.int64)[:, None] * H
+                            + inner[None, :],
+                            slot.a,
+                            (BM, BK),
+                        )
+                        tle.gpu.copy(
+                            weight + cols[:, None] * H + inner[None, :],
                             slot.b,
                             (256, BK),
-                            (packed_head * 256, step * BK),
                         )
                         if HEADS_PER_TILE == 2:
                             tle.gpu.copy(
-                                weight_desc,
+                                weight + (cols[:, None] + 256) * H + inner[None, :],
                                 slot.next_b,
                                 (256, BK),
-                                ((packed_head + 1) * 256, step * BK),
                             )
                         writer.commit(phase + step)
                         read_step = phase + step
@@ -412,10 +392,6 @@ def _single_kernel(
                         reader.release(read_step)
                     phase += k_tiles
                 else:
-                    source = tl.where(
-                        owner == rank, hidden, inbox + owner.to(tl.int64) * PADDED_L * H
-                    )
-                    cols = (packed_head * 256 + tl.arange(0, 256)).to(tl.int64)
                     for k_tile in range(k_tiles):
                         inner = k_tile * BK + tl.arange(0, BK)
                         a = tl.load(
@@ -468,7 +444,12 @@ def _single_kernel(
                         BM,
                     )
                 if DYNAMIC_COMPUTE:
-                    position = _claim_compute(counter, stop, HEADS_PER_TILE)
+                    position = (
+                        tl.atomic_add(
+                            counter, HEADS_PER_TILE, sem="relaxed", scope="gpu"
+                        )
+                        + GRID * HEADS_PER_TILE
+                    )
                 else:
                     position += COMPUTE
 
@@ -478,8 +459,7 @@ class _Plan:
     block_m: int
     block_k: int
     warps: int
-    use_tme: bool
-    local_tme: bool
+    use_tle: bool
     heads_per_tile: int
     chunk_rows: int
     padded_rows: int
@@ -494,7 +474,7 @@ class _Plan:
         return self.comm, chunks, self.compute, self.local_work, self.dynamic_compute
 
 
-def _plan(hidden, weight, tp, num_heads, num_kv_heads, packed_heads):
+def _plan(hidden, weight, tp, packed_heads):
     local_tokens, hidden_size = hidden.shape
     tokens = local_tokens * tp
     has_tle = _supports_tle()
@@ -505,106 +485,47 @@ def _plan(hidden, weight, tp, num_heads, num_kv_heads, packed_heads):
     dynamic_compute = (
         has_tle and large_tile and tp in (2, 4) and local_tokens % 128 == 0
     )
-    long_tp4_35b = (
-        dynamic_compute
-        and tp == 4
-        and hidden_size == 2048
-        and tokens in (16384, 32768)
-        and num_heads == 16
-        and num_kv_heads == 2
-    )
-    tuned_27b = (
-        dynamic_compute
-        and tp == 4
-        and hidden_size == 5120
-        and num_heads == 24
-        and num_kv_heads == 4
-        and tokens == 8192
-    )
+    programs = 60
     if dynamic_compute:
         block_m, block_k, warps = 128, 64, 8
         chunk_rows, comm_limit = 128, 8 if tp == 2 else 16
-        if long_tp4_35b:
-            comm_limit = 24
-        if (
-            tp == 2
-            and hidden_size == 5120
-            and tokens == 4096
-            and num_heads == 24
-            and num_kv_heads == 4
-        ):
-            # Use the narrower row tile for the wide BF16 projection.
-            block_m = 64
-        # Avoid the MP31 BF16 mismatch observed with BM128/BK64 on
-        # long TP2 queues. Narrow K for smaller projections and narrow M
-        # for wider projections, where the narrower K tile costs more.
-        if tp == 2 and (local_tokens // block_m) * packed_heads > 576:
-            if hidden_size <= 2048:
-                block_k = 32
-                if hidden_size == 2048 and tokens >= 16384:
-                    # Four send CTAs leave more MPs for local projection.
-                    comm_limit = 4
-            else:
-                block_m = 64
     elif large_tile:
         block_m, block_k, warps = 64, 128, 8
         chunk_rows, comm_limit, compute_limit = 128, 16, 104
     else:
         block_m, block_k, warps = 32 if tokens >= 512 else 16, 64, 4
         chunk_rows, comm_limit, compute_limit = 4 * block_m, 24, 96
-    aligned_hidden = hidden.data_ptr() % 16 == 0
-    use_tme = (
+    use_tle = (
         has_tle
         and tokens >= 512
+        and local_tokens % block_m == 0
+        and hidden.data_ptr() % 16 == 0
         and weight.data_ptr() % 16 == 0
-        and (not large_tile or aligned_hidden)
     )
-    local_tme = use_tme and aligned_hidden
-    pair_heads = tuned_27b and local_tme
+    m_tiles = triton.cdiv(local_tokens, block_m)
+    local_work = m_tiles * packed_heads
+    # Share each activation tile between two heads only if the local shard
+    # still has enough independent tasks for the whole persistent grid.
+    pair_heads = dynamic_compute and use_tle and local_work >= 2 * programs
     heads_per_tile = 2 if pair_heads else 1
     if pair_heads:
-        # SQMMA reuses A for two B tiles. The ordinary projection and
-        # transport remain valid on ranks without aligned TME inputs.
         warps = 16
-    if (
-        use_tme
-        and dynamic_compute
-        and tp == 2
-        and hidden_size == 2048
-        and block_k == 32
-    ):
-        # Keep the same shared-memory footprint while halving the number
-        # of K steps. Reuse the tile only after its SQMMA has completed.
-        block_k, warps = 64, 16
-    m_tiles = triton.cdiv(local_tokens, block_m)
     padded_rows = m_tiles * block_m
     chunks = triton.cdiv(padded_rows, chunk_rows)
     comm = min(chunks, comm_limit)
-    # Keep more projection tiles in flight on the tuned long sequences.
-    programs = (
-        80
-        if long_tp4_35b
-        or (tp == 2 and hidden_size == 5120 and tokens >= 16384 and block_m == 64)
-        else 60
-    )
-    compute = (
-        programs - comm
-        if dynamic_compute
-        else min(m_tiles * packed_heads, compute_limit)
-    )
+    compute = programs - comm if dynamic_compute else min(local_work, compute_limit)
     return _Plan(
         block_m,
         block_k,
         warps,
-        use_tme,
-        local_tme,
+        use_tle,
         heads_per_tile,
         chunk_rows,
         padded_rows,
         comm,
         compute,
         dynamic_compute,
-        m_tiles * packed_heads,
+        local_work,
     )
 
 
@@ -633,6 +554,7 @@ def _device_with_index(device):
 class MegaPreAttentionWorkspace:
     """One ordered execution lane on one TP group and device.
 
+    All ranks must use the same FlagTree capabilities and launch order.
     Warm all shapes on the execution stream, largest first, before capture.
     Capture may use a separate, ordered stream. Replay on the execution stream
     in the same order across ranks. If a worker runs eager warmup on a
@@ -653,6 +575,7 @@ class MegaPreAttentionWorkspace:
         self._captured = False
         self._closed = False
         self._counters = {}
+        self._last_launch = (None, None)
         self._counter_bytes = 0
         self._inbox = self._handle = self.inbox_ptrs = None
 
@@ -736,6 +659,7 @@ class MegaPreAttentionWorkspace:
             if group is not None:
                 dist.barrier(group=group)
         self._counters.clear()
+        self._last_launch = (None, None)
         self._inbox = self._handle = self.inbox_ptrs = None
         self._counter_bytes = 0
         self._closed = True
@@ -882,9 +806,9 @@ def megapreattention(
             raise NotImplementedError(
                 "single-kernel MegaPreAttention requires MUSA SymmetricMemory on MP31"
             )
-        plan = _plan(hidden, weight, tp, num_heads, num_kv_heads, packed_heads)
+        plan = _plan(hidden, weight, tp, packed_heads)
         block_m, block_k, warps = plan.block_m, plan.block_k, plan.warps
-        use_tme, local_tme = plan.use_tme, plan.local_tme
+        use_tle = plan.use_tle
         if workspace is None:
             lanes = _default_workspaces.setdefault(group, {})
             if device not in lanes:
@@ -902,19 +826,10 @@ def megapreattention(
         key = hidden.new_empty((tokens, kv_heads * head_dim))
         value = torch.empty_like(key)
         gate = hidden.new_empty((tokens, q_heads, head_dim))
-        hidden_desc, weight_desc, inbox_desc = hidden, weight, inbox
-        if use_tme:
-            weight_desc = TensorDescriptor.from_tensor(weight, [head_dim, block_k])
-            inbox_desc = TensorDescriptor.from_tensor(inbox, [block_m, block_k])
-            if local_tme:
-                hidden_desc = TensorDescriptor.from_tensor(hidden, [block_m, block_k])
-        _single_kernel[(plan.comm + plan.compute,)](
+        tensors = (
             hidden,
             weight,
             inbox,
-            hidden_desc,
-            weight_desc,
-            inbox_desc,
             workspace.inbox_ptrs,
             counters.signal_ptrs,
             counters.signals,
@@ -930,6 +845,8 @@ def megapreattention(
             key,
             value,
             gate,
+        )
+        params = (
             group.rank(),
             tp,
             local_tokens,
@@ -950,12 +867,33 @@ def megapreattention(
             plan.comm,
             plan.compute,
             warps,
-            use_tme,
-            local_tme,
+            use_tle,
             plan.heads_per_tile,
             plan.dynamic_compute,
-            num_warps=warps,
-            num_stages=1,
-            extern_libs=TRANSPORT_EXTERN_LIBS,
         )
+        # MP31 specializes on pointer alignment and aliases. Cache one runner
+        # per workspace for the common aligned, non-aliasing signature. It
+        # accepts fresh tensors and resolves the current stream on each call.
+        pointers = tuple(x.data_ptr() for x in tensors)
+        cacheable = (
+            use_tle
+            and all(ptr % 16 == 0 for ptr in pointers)
+            and len(set(pointers)) == len(pointers)
+            and not getattr(_single_kernel, "pre_run_hooks", None)
+            and not os.getenv("FLAGTREE_LITE_DIST")
+        )
+        previous, run = workspace._last_launch
+        if cacheable and previous == params:
+            run(*tensors, *params)
+        else:
+            grid = (plan.comm + plan.compute, 1, 1)
+            compiled = _single_kernel[grid](
+                *tensors,
+                *params,
+                num_warps=warps,
+                num_stages=1,
+                extern_libs=TRANSPORT_EXTERN_LIBS,
+            )
+            if cacheable and compiled is not None:
+                workspace._last_launch = params, compiled[grid]
     return query, key, value, gate

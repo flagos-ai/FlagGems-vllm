@@ -150,9 +150,8 @@ def _send_shards(
             for step in tl.static_range(1, TP):
                 peer = (rank + step) % TP
                 inbox_address = tl.load(inbox_ptrs + peer)
-                if SMALL_COPY:
-                    # Symmetric memory maps each peer's allocation at a page boundary.
-                    inbox_address = tl.multiple_of(inbox_address, 16)
+                # Each peer mapping starts on a page boundary.
+                inbox_address = tl.multiple_of(inbox_address, 16)
                 inbox = inbox_address.to(tl.pointer_type(tl.bfloat16))
                 tl.store(
                     inbox + dst_elements,
