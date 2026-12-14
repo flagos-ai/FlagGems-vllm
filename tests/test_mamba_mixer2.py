@@ -3,11 +3,12 @@
 """One Mamba2 case matrix for NVIDIA, MThreads, T-Head, MetaX, Hygon and Ascend 910B.
 
 Accuracy cases use representative combinations of the upstream shapes and dtypes.
-NVIDIA uses native vLLM. Other vendors use the independent PyTorch convolution
-and SSM reference below.
+NVIDIA uses native vLLM where supported. Other environments use the
+independent PyTorch convolution and SSM reference below.
 """
 
 import copy
+import importlib.metadata
 import os
 import sys
 from contextlib import contextmanager
@@ -32,7 +33,12 @@ if gems.vendor_name == "thead":
 else:
     from flaggems_vllm.ops.mamba_mixer2 import convolution
 
-_IS_NVIDIA = gems.vendor_name == "nvidia"
+# NGC vLLM 0.31 lacks the 0.32 state protocol. Use the same
+# independent reference as other backends while exercising the CUDA candidate.
+_USE_NATIVE_REFERENCE = (
+    gems.vendor_name == "nvidia"
+    and importlib.metadata.version("vllm").split("+")[0] != "0.31.0"
+)
 _TEST_DEVICE = gems.device
 _device_fn = gems.runtime.torch_device_fn
 _MUSA_NATIVE_REFERENCE = None
@@ -70,9 +76,7 @@ def _musa_expected(data):
 
 
 def require_vllm_032():
-    import importlib.metadata
-
-    if not _IS_NVIDIA:
+    if not _USE_NATIVE_REFERENCE:
         return
     if importlib.metadata.version("vllm") != "0.32.0":
         pytest.fail("vLLM 0.32.0 state protocol required")
@@ -80,7 +84,7 @@ def require_vllm_032():
 
 def check_modern_native(data, context_entry=False):
     """Compare every persistent state using the backend's reference provider."""
-    if not _IS_NVIDIA:
+    if not _USE_NATIVE_REFERENCE:
         expected = (
             _musa_expected(data)
             if _MUSA_NATIVE_REFERENCE is not None
@@ -279,7 +283,7 @@ def test_mamba_mixer2_032_prefill_resets_ring_trackers():
 
 def native_expected(data):
     """Keep NVIDIA native parity; use an independent oracle elsewhere."""
-    if not _IS_NVIDIA:
+    if not _USE_NATIVE_REFERENCE:
         expected = (
             _musa_expected(data)
             if _MUSA_NATIVE_REFERENCE is not None
@@ -833,7 +837,7 @@ def test_mamba_mixer2_upstream_convolution(case, layout):
                 _MUSA_NATIVE_REFERENCE, *args, **kwargs
             )
 
-    elif _IS_NVIDIA:
+    elif _USE_NATIVE_REFERENCE:
         from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
     else:
         causal_conv1d_fn = _torch_causal_conv1d_fn
@@ -1484,8 +1488,6 @@ def test_mamba_mixer2_large_decode_cuda_graph():
 
 
 def test_mamba_mixer2_frozen_workloads_without_checkout(monkeypatch):
-    import importlib.metadata
-
     monkeypatch.setenv("MAMBA2_VLLM_SOURCE", "/nonexistent/vllm-checkout")
     workload._fixture.cache_clear()
     workload.perf_cases.cache_clear()
@@ -1516,7 +1518,7 @@ def test_mamba_mixer2_frozen_workloads_without_checkout(monkeypatch):
     workload._load_native.cache_clear()
     native = _reference_op()
     assert native is not None, workload.NATIVE_UNAVAILABLE_REASON
-    if _IS_NVIDIA:
+    if _USE_NATIVE_REFERENCE:
         assert native.native_api == (
             "vllm.model_executor.layers.mamba.mamba_mixer2.mamba_mixer2"
         )
@@ -2073,18 +2075,20 @@ def _assert_torch_reference_result(data, expected):
 
 
 def _build_inputs(*args, **kwargs):
-    if _IS_NVIDIA:
+    if _USE_NATIVE_REFERENCE:
         return workload.build(*args, **kwargs)
     kwargs.setdefault("device", _TEST_DEVICE)
     return _torch_reference_inputs(*args, **kwargs)
 
 
 def _unsupported_reason(binding, dtype):
-    return workload.unsupported_reason(binding, dtype, require_native=_IS_NVIDIA)
+    return workload.unsupported_reason(
+        binding, dtype, require_native=_USE_NATIVE_REFERENCE
+    )
 
 
 def _build_collector_inputs(binding, dtype, device):
-    if _IS_NVIDIA:
+    if _USE_NATIVE_REFERENCE:
         return workload.build_inputs(binding, dtype, device)
     case = workload._collection_cases()[binding["case"]]
     reason = _unsupported_reason(binding, dtype)
@@ -2121,7 +2125,7 @@ def _override_reference_context(context):
 
 
 def _reference_op():
-    return workload.native() if _IS_NVIDIA else _TorchMixerReference()
+    return workload.native() if _USE_NATIVE_REFERENCE else _TorchMixerReference()
 
 
 class _TorchMixerReference:
@@ -2246,9 +2250,9 @@ def _platform_test_adapters(monkeypatch):
 
     The tensor and context entries still execute the real Triton implementation.
     No shim supplies any expected mathematics; that comes from the oracle above.
-    NVIDIA imports and its native reference path are left untouched.
+    Compatible NVIDIA environments use their installed vLLM directly.
     """
-    if _IS_NVIDIA:
+    if _USE_NATIVE_REFERENCE:
         yield
         return
     import importlib
