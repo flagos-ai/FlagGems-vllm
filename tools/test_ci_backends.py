@@ -411,8 +411,9 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
         nvidia = by_platform["nvidia"]
         self.assertEqual(nvidia["runner_labels"], "nvidia-a100-1")
         self.assertEqual(nvidia["container_image"], "nvcr.io/nvidia/vllm:26.10-py3")
-        # Base vendor images without preinstalled flag-gems use setup.sh --no-venv.
-        expected_setup_sh = {"nvidia", "hygon"}
+        # Platforms that install through setup.sh --no-venv (FlagTree or Triton);
+        # iluvatar keeps the image's compiler and only gets an editable install.
+        expected_setup_sh = {"nvidia", "hygon", "thead", "ascend", "metax", "mthreads"}
         for name, entry in by_platform.items():
             with self.subTest(platform=name):
                 if name in expected_setup_sh:
