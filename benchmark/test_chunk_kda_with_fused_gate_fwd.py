@@ -43,15 +43,14 @@ def test_chunk_kda_with_fused_gate_fwd():
         )
     kda = _vllm_kda()
 
-    # Vendor baselines are measured with the vendor entry's own defaults: the
-    # MetaX C550 vLLM rejects ``lower_bound`` (the bounded-gate variant trips
-    # ``maca.shfl.sync`` in its own intra kernel), and Hygon's KDA does not even
-    # expose the keyword.  Passing it unconditionally used to turn those rows
-    # into a signature mismatch / dead kernel and drop every fused baseline back
-    # to the H100 ruler.  ``FG_KDA_VENDOR_LOWER_BOUND=1`` restores the kwarg for
-    # a one-off semantic A/B.
-    _fused_kwargs = {}
-    if os.environ.get("FG_KDA_VENDOR_LOWER_BOUND", "") == "1" and kda is not None:
+    # The MetaX C550 entry is special-cased: its bounded-gate variant trips
+    # ``maca.shfl.sync`` inside the vendor's own intra kernel, so the keyword is
+    # never forwarded there.  Hygon and Ascend do not expose the keyword at all,
+    # which the signature check below covers.  The remaining vendors (thead,
+    # mthreads, ...) accept it and are measured with the same bounded semantics
+    # as our ``_gems`` call, so no environment switch is needed in CI.
+    _fused_kwargs: dict[str, object] = {}
+    if kda is not None and base.vendor_name != "metax":
         try:
             _params = inspect.signature(kda.chunk_kda_with_fused_gate_fwd).parameters
         except (TypeError, ValueError):
