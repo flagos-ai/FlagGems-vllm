@@ -27,20 +27,16 @@ benchmark merely because FlagGems can create its vendor environment.
   deliberate maintainer-approved validation run.
 - Pull requests run correctness tests only. Selected core benchmarks run on
   `main` pushes or when `run_benchmarks` is selected in `workflow_dispatch`.
-- `ci/nvidia` opts a fork pull request into the persistent H20 nvidia lane.
-  Only repository collaborators with write access can add the label; treat it
-  as an explicit maintainer trust decision before running fork-controlled
-  code on H20. Same-repository pull requests do not need this label.
+- Fork pull requests enter both `python-op` (H20) and selected non-NVIDIA
+  self-hosted jobs automatically when tests are selected (subject to
+  repository-level GitHub Actions fork-approval settings). Dependabot pull
+  requests remain excluded.
 - `workflow_dispatch` can select all non-NVIDIA backends with
   `run_non_nvidia`; it also runs the H20 preflight/baseline so the result has
   a known reference lane.
 - During backend bring-up, a `main` push does not automatically select every
   non-NVIDIA backend. Enable that fan-out only after every production runner
   has passed its individual validation.
-- Fork pull requests may enter selected non-NVIDIA self-hosted jobs without a
-  per-run maintainer gate. H20 remains restricted to same-repository pull
-  requests by default, or to fork pull requests labeled `ci/nvidia`.
-  Dependabot pull requests remain excluded.
 - Treat every file in a fork checkout as arbitrary code, including workflow
   files, local actions, package build hooks, setup scripts, and tests. Every
   non-NVIDIA runner exposed to this public repository must therefore be a
@@ -421,9 +417,9 @@ head repository) which lanes were expected to run. `python-op` and
 `backend-tests` must be `success` when expected and `skipped` otherwise, so a
 broken `if:` that skips a lane by mistake fails the gate instead of passing it.
 For a fork pull request that selects a non-NVIDIA backend, `backend-tests` must
-succeed while `python-op` is expected to skip unless a maintainer added
-`ci/nvidia`. `vendor-container-tests` is not part of the gate while it is in
-its observation period (`continue-on-error: true`).
+succeed, and `python-op` must succeed when `should_run` is `true` (only
+`dependabot[bot]` PRs are excluded). `vendor-container-tests` is not part of the
+gate while it is in its observation period (`continue-on-error: true`).
 
 If the repository enables merge queue, add and validate a `merge_group`
 trigger before requiring this check for the queue. The current workflow does
@@ -547,5 +543,5 @@ The runner is an ARC pod on a K8s node (`k8s-novolume` hook), so the platform
 declares no container volumes and GPU access comes from the pod. It follows the
 rest of the container lane: it runs by default whenever tests are selected
 (`run_by_default: true`; `vendor/NVIDIA` is only needed to force a run), observation
-period, not part of `unittest-required`, and no `ci/nvidia` fork gate. This config stays
+period, and not part of `unittest-required`. This config stays
 separate from `.github/configs/backends/*.yaml`, which drives `ops-test.yaml`.

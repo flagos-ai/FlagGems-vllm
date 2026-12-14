@@ -1027,7 +1027,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         self.assertIn("inputs.run_non_nvidia == true", all_enabled)
         self.assertIn("'ci/all-vendors'", all_enabled)
 
-    def test_forks_are_allowed_only_on_the_non_nvidia_lane(self):
+    def test_forks_are_allowed_on_nvidia_and_non_nvidia_lanes(self):
         repo_root = Path(__file__).resolve().parents[1]
         workflow = (repo_root / ".github/workflows/unittest.yaml").read_text(
             encoding="utf-8"
@@ -1036,22 +1036,23 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         repository_guard = (
             "github.event.pull_request.head.repo.full_name == github.repository"
         )
-        nvidia_label_opt_in = (
-            "contains(fromJSON(needs.preprocess.outputs.labels), 'ci/nvidia')"
-        )
         nvidia_job = workflow.split("  python-op:", maxsplit=1)[1].split(
             "  backend-tests:", maxsplit=1
         )[0]
         non_nvidia_job = workflow.split("  backend-tests:", maxsplit=1)[1].split(
             "  vendor-container-tests:", maxsplit=1
         )[0]
+        gate_job = workflow.split("  unittest-required:", maxsplit=1)[1]
 
-        self.assertIn(repository_guard, nvidia_job)
-        self.assertIn(nvidia_label_opt_in, nvidia_job)
+        self.assertNotIn(repository_guard, nvidia_job)
+        self.assertNotIn("ci/nvidia", nvidia_job)
         self.assertNotIn(repository_guard, non_nvidia_job)
         self.assertNotIn("ci/nvidia", non_nvidia_job)
+        self.assertNotIn(repository_guard, gate_job)
+        self.assertNotIn("ci/nvidia", gate_job)
         self.assertIn(author_guard, nvidia_job)
         self.assertIn(author_guard, non_nvidia_job)
+        self.assertIn(author_guard, gate_job)
         self.assertNotIn("github.actor != 'dependabot[bot]'", workflow)
 
     def test_labels_come_from_the_api_after_triage(self):
@@ -1117,11 +1118,11 @@ class CiSummaryTest(unittest.TestCase):
                 "EVENT_NAME": "pull_request",
                 "NON_NVIDIA_RESULT": "success",
             },
-            "untrusted_fork": {
+            "fork_pr": {
                 "SHOULD_RUN": "true",
                 "HAS_NON_NVIDIA_BACKENDS": "true",
                 "EVENT_NAME": "pull_request",
-                "NVIDIA_RUN_ALLOWED": "false",
+                "NVIDIA_RESULT": "success",
                 "NON_NVIDIA_RESULT": "success",
             },
             "dependabot_fork": {
