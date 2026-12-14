@@ -10,11 +10,13 @@ import triton.language as tl
 from flaggems_vllm.runtime import torch_device_fn
 
 try:
+    import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
-except ImportError:
-    tle = None
 
-_HAS_ASYNC_LOAD = callable(getattr(tle, "load", None))
+    _HAS_ASYNC_LOAD = tle_api.is_tle_supported(tle.load)
+except (ImportError, AttributeError, ValueError):
+    tle = None
+    _HAS_ASYNC_LOAD = False
 
 
 @triton.jit
