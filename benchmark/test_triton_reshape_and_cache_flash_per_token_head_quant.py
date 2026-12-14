@@ -194,11 +194,9 @@ class PerTokenHeadQuantBenchmark(base.Benchmark):
 
     def get_latency(self, op, *args, **kwargs):
         if op is self.gems_op:
-            if (
-                self._row["native_status"] != "PASS"
-                and self.offline
-                and "speedup" in self.to_bench_metrics
-            ):
+            # The shared runner selects native by default and can request the
+            # NVIDIA reference explicitly even when same-device native passed.
+            if self.offline and "speedup" in self.to_bench_metrics:
                 try:
                     self._row["offline_reason"] = self._select_offline(
                         workload.key_shape(self._binding),

@@ -46,6 +46,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_indexer_weight_scale impo
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_inv_rope_fp8_quant import (
     fused_inv_rope_fp8_quant,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_key_concat_kv_cache_insert,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
@@ -100,6 +103,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap impo
 from flaggems_vllm.runtime.backend._mthreads.ops.scaled_int8_quant import (
     scaled_int8_quant,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
@@ -125,6 +131,7 @@ __all__ = [
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
+    "fused_kimi_k3_mla_key_concat_kv_cache_insert",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
@@ -157,6 +164,7 @@ __all__ = [
     "qwen4_store_qsa_kv_rows",
     "run_kda_projection_overlap",
     "scaled_int8_quant",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
