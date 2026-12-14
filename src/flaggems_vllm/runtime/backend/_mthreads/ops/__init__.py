@@ -37,7 +37,6 @@ from flaggems_vllm.runtime.backend._mthreads.ops.flash_attn_varlen_func_w8a8_fp8
 from flaggems_vllm.runtime.backend._mthreads.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
-from flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum import fp8_einsum
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert,
 )
@@ -46,6 +45,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.fused_indexer_weight_scale impo
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_inv_rope_fp8_quant import (
     fused_inv_rope_fp8_quant,
+)
+from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
     fused_kimi_k3_mla_key_concat_kv_cache_insert,
@@ -128,11 +130,11 @@ __all__ = [
     "dsv41_o_proj",
     "flash_attn_varlen_func_w8a8_fp8",
     "flash_mla_sparse_fwd_w8a8",
-    "fp8_einsum",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
     "fused_inv_rope_fp8_quant",
+    "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
     "fused_mla_kv_concat",
     "fused_norm_rope",

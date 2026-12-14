@@ -813,8 +813,6 @@ def grouped_topk(
             f"bias length ({len(bias)}) must match num_experts ({num_experts})"
         )
 
-    scores = scores.contiguous()
-    bias = bias.contiguous()
     num_experts_per_group = num_experts // n_group
 
     if num_tokens == 0:
