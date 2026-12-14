@@ -112,7 +112,7 @@ def _load_library(source_name):
         source = Path(__file__).with_name(source_name)
         build_dir = TemporaryDirectory(prefix="flaggems-megagate-")
         target = Path(build_dir.name) / "megagate.so"
-        if source_name in ("_megagate_dsv32.mu", "_megagate_qwen2048.mu"):
+        if source_name == "_megagate_qwen2048.mu":
             options = ("-O3",)
         else:
             options = (
@@ -164,7 +164,7 @@ class Prepared:
         self._device = x.device
         self._lock = Lock()
         self._plan = None
-        self._config = None
+        self._bind_bias_to_plan = False
         ptr = ctypes.c_void_p
         if bias is None:
             self._ids_dtype = torch.int32
@@ -177,10 +177,10 @@ class Prepared:
             self._close = getattr(lib, f"{symbol}_destroy")
         elif topk == 8:
             self._ids_dtype = torch.int32
-            self._config = 0 if tokens < 2048 else 1 if tokens <= 3805 else 5
+            self._bind_bias_to_plan = True
             lib = _load_library("_megagate_dsv32.mu")
             self._prepare = lib.dsv32_create
-            self._prepare.argtypes = (ctypes.c_int, ptr, ptr, ptr, ctypes.c_int)
+            self._prepare.argtypes = (ptr, ptr, ptr, ctypes.c_int)
             self._launch = lib.dsv32_launch
             self._launch.argtypes = (ptr,) * 4
             self._close = lib.dsv32_destroy
@@ -202,12 +202,12 @@ class Prepared:
         pointers = (
             x.data_ptr(),
             weight.data_ptr(),
-            bias.data_ptr() if self._config is not None else None,
+            bias.data_ptr() if self._bind_bias_to_plan else None,
         )
         if self._plan and self._pointers == pointers:
             return
-        if self._config is not None:
-            plan = self._prepare(self._config, *pointers, self._shape[0])
+        if self._bind_bias_to_plan:
+            plan = self._prepare(*pointers, self._shape[0])
         else:
             plan = self._prepare(*pointers[:2], self._shape[0])
         if not plan:

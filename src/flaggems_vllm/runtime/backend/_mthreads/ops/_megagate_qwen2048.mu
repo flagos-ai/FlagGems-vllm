@@ -12,17 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "_megagate_projection.h"
+
 #include <musa_bf16.h>
-#include <musa_runtime.h>
-#include <mute/tensor.hpp>
-#include <mutlass/device_kernel.h>
-#include <mutlass/gemm/collective/collective_builder.hpp>
 #include <mutlass/gemm/kernel/gemm_universal.hpp>
 
 #include <cstdint>
 #include <stdexcept>
 
 namespace {
+struct Plan {
+    virtual ~Plan() = default;
+    virtual int launch(musaStream_t, float*, int32_t*) = 0;
+};
+
+namespace short_gate {
 using namespace mute;
 using Data = mutlass::bfloat16_t;
 using Problem = Shape<int, int, int>;
@@ -169,7 +173,7 @@ struct RouteEpilogue {
     }
 };
 
-struct Gate {
+struct Gate final : Plan {
     using Tile = Shape<Int<block_m>, Int<experts>, _64>;
     using Mainloop = typename mutlass::gemm::collective::CollectiveBuilder<
         mutlass::arch::Mp31, mutlass::arch::OpClassTensorOp,
@@ -198,7 +202,7 @@ struct Gate {
         }
     }
 
-    int launch(musaStream_t stream, float* weights, int32_t* ids) {
+    int launch(musaStream_t stream, float* weights, int32_t* ids) override {
         auto args = params;
         args.epilogue.weights = weights;
         args.epilogue.ids = ids;
@@ -207,23 +211,205 @@ struct Gate {
         return musaPeekAtLastError();
     }
 };
+}  // namespace short_gate
+
+namespace transposed {
+using namespace mute;
+
+constexpr int warp_size = 32;
+constexpr int route_lanes = 16;
+
+__device__ __forceinline__ unsigned route_mask() {
+    return 0xffffu << (threadIdx.x & 16);
+}
+constexpr int experts = 256;
+constexpr int topk = 8;
+constexpr int hidden = 2048;
+
+__device__ __forceinline__ unsigned ordered_key(unsigned bits, unsigned expert) {
+    if ((bits & 0x7fffu) == 0) {
+        bits = 0;
+    }
+    const unsigned order = bits ^ ((bits & 0x8000u) != 0 ? 0xffffu : 0x8000u);
+    return (order << 8) | (experts - 1u - expert);
 }
 
-extern "C" void* qwen2048_create(const void* x, const void* weight,
-                                 int tokens) noexcept {
+__device__ __forceinline__ float decode_score(unsigned key) {
+    const unsigned order = key >> 8;
+    const unsigned bf16 = order ^ (order & 0x8000u ? 0x8000u : 0xffffu);
+    return __uint_as_float(bf16 << 16);
+}
+
+struct RoutingOutput {
+    float* weights;
+    int32_t* ids;
+};
+
+__device__ __forceinline__ int shared_col(int row, int col) {
+    return col ^ ((row & 7) * 8);
+}
+
+__device__ __forceinline__ unsigned maximum_key(unsigned key) {
+#pragma unroll
+    for (int offset = route_lanes / 2; offset > 0; offset /= 2) {
+        key = max(key, __shfl_xor_sync(route_mask(), key, offset, route_lanes));
+    }
+    return key;
+}
+
+__device__ __forceinline__ void route_row(const __mt_bfloat16* logits, const RoutingOutput& out,
+                                           int local_row, int row, int lane) {
+    unsigned head = 0;
+    unsigned next = 0;
+    unsigned reserve = 0;
+    const auto* words = reinterpret_cast<const uint32_t*>(logits);
+#pragma unroll
+    for (int v = 0; v < experts / (2 * route_lanes); ++v) {
+        const int col = 2 * (lane + v * route_lanes);
+        const unsigned pair = words[shared_col(local_row, col) / 2];
+        const unsigned first = ordered_key(pair & 0xffffu, col);
+        const unsigned second = ordered_key(pair >> 16, col + 1);
+        const unsigned lo = min(first, second);
+        const unsigned hi = max(first, second);
+        const unsigned lower = min(head, hi);
+        head = max(head, hi);
+        const unsigned third = min(next, lower);
+        next = max(next, lower);
+        reserve = max(reserve, third);
+        const unsigned second_lower = min(next, lo);
+        next = max(next, lo);
+        reserve = max(reserve, second_lower);
+    }
+    unsigned own = 0;
+#pragma unroll 1
+    for (int slot = 0; slot < topk; ++slot) {
+        const unsigned winner = maximum_key(head);
+        if (head == winner) {
+            if (next != 0) {
+                head = next;
+                next = reserve;
+                reserve = 0;
+            } else if (slot + 1 < topk) {
+                // Only the winning lane advances. If its cache is empty, find
+                // the next smaller stable key from the same logits.
+                head = 0;
+#pragma unroll
+                for (int v = 0; v < experts / (2 * route_lanes); ++v) {
+                    const int col = 2 * (lane + v * route_lanes);
+                    const unsigned pair = words[shared_col(local_row, col) / 2];
+                    const unsigned first = ordered_key(pair & 0xffffu, col);
+                    const unsigned second = ordered_key(pair >> 16, col + 1);
+                    head = max(head, first < winner ? first : 0u);
+                    head = max(head, second < winner ? second : 0u);
+                }
+            }
+        }
+        if (lane == slot) {
+            own = winner;
+        }
+    }
+    const float peak = decode_score(__shfl_sync(route_mask(), own, 0, route_lanes));
+    const float score = lane < topk ? __expf(decode_score(own) - peak) : 0.0f;
+    float sum = score;
+#pragma unroll
+    for (int offset = route_lanes / 2; offset > 0; offset /= 2) {
+        sum += __shfl_xor_sync(route_mask(), sum, offset, route_lanes);
+    }
+    if (lane < topk) {
+        out.weights[row * topk + lane] = score / sum;
+        out.ids[row * topk + lane] = experts - 1 - (own & (experts - 1));
+    }
+}
+
+template <int TokenTile>
+struct Schedule {
+    using Projection = megagate::Projection<experts, hidden, TokenTile, 32, 3, 2>;
+    static constexpr int block_threads = Projection::projection_warps * warp_size;
+    static constexpr int mainloop_bytes = Projection::mainloop_bytes;
+    static constexpr int route_bytes = TokenTile * experts * sizeof(__mt_bfloat16);
+    static constexpr int shared_bytes = mainloop_bytes > route_bytes ? mainloop_bytes : route_bytes;
+
+    struct Args {
+        typename Projection::Params input;
+        RoutingOutput output;
+        int tokens;
+    };
+};
+
+template <int TokenTile>
+__global__ __launch_bounds__(Schedule<TokenTile>::block_threads, 1)
+void kernel(MUTLASS_GRID_CONSTANT typename Schedule<TokenTile>::Args const args) {
+    using Config = Schedule<TokenTile>;
+    using Projection = typename Config::Projection;
+    extern __shared__ char shared[] __attribute__((aligned(256)));
+    const int tid = threadIdx.x;
+    const int first_token = blockIdx.x * TokenTile;
+    const auto accumulator = Projection::project(args.input, args.tokens, shared);
+    auto* logits = reinterpret_cast<__mt_bfloat16*>(shared);
+    if (Projection::is_consumer()) {
+        const auto coords = Projection::coordinates();
+        MUTE_STATIC_ASSERT_V(size(coords) == size(accumulator));
+        MUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size(accumulator); ++i) {
+            const auto position = coords(i);
+            const int row = get<1>(position);
+            const int expert = get<0>(position);
+            logits[row * experts + shared_col(row, expert)] = __float2bfloat16_rn(accumulator(i));
+        }
+    }
+    __syncthreads();
+
+    const int lane = tid % route_lanes;
+    for (int row = tid / route_lanes; row < TokenTile && first_token + row < args.tokens;
+         row += Config::block_threads / route_lanes) {
+        route_row(logits + row * experts, args.output, row, first_token + row, lane);
+    }
+}
+
+template <int TokenTile>
+struct Prepared final : Plan {
+    using Config = Schedule<TokenTile>;
+    using Projection = typename Config::Projection;
+    typename Projection::Params input;
+    int tokens;
+
+    Prepared(const void* x, const void* weight, int count)
+        : input(Projection::descriptors(x, weight, count)), tokens(count) {
+        if (musaFuncSetAttribute(
+                kernel<TokenTile>, musaFuncAttributeMaxDynamicSharedMemorySize,
+                Config::shared_bytes) != musaSuccess) {
+            throw std::runtime_error("could not configure Qwen H2048 shared memory");
+        }
+    }
+
+    int launch(musaStream_t stream, float* weights, int32_t* ids) override {
+        const int blocks = (tokens + TokenTile - 1) / TokenTile;
+        kernel<TokenTile><<<blocks, Config::block_threads, Config::shared_bytes, stream>>>(
+            typename Config::Args{input, {weights, ids}, tokens});
+        return musaPeekAtLastError();
+    }
+};
+}  // namespace transposed
+}  // namespace
+
+extern "C" void* qwen2048_create(const void* x, const void* weight, int tokens) noexcept {
     try {
-        return new Gate(x, weight, tokens);
+        if (tokens < 2048) {
+            return new short_gate::Gate(x, weight, tokens);
+        }
+        if (tokens <= 3104) {
+            return new transposed::Prepared<32>(x, weight, tokens);
+        }
+        return new transposed::Prepared<96>(x, weight, tokens);
     } catch (...) {
         return nullptr;
     }
 }
 
-extern "C" int qwen2048_launch(void* owner, void* stream, float* weights,
-                               int32_t* ids) noexcept {
-    return static_cast<Gate*>(owner)->launch(reinterpret_cast<musaStream_t>(stream),
-                                             weights, ids);
+extern "C" int qwen2048_launch(void* plan, void* stream, float* weights, int32_t* ids) noexcept {
+    return static_cast<Plan*>(plan)->launch(static_cast<musaStream_t>(stream), weights, ids);
 }
 
-extern "C" void qwen2048_destroy(void* owner) noexcept {
-    delete static_cast<Gate*>(owner);
+extern "C" void qwen2048_destroy(void* plan) noexcept {
+    delete static_cast<Plan*>(plan);
 }

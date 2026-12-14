@@ -89,6 +89,7 @@ __device__ int select_experts(uint32_t (&keys)[experts_per_lane], int first_expe
     return own;
 }
 
+template <bool UseBallot>
 __device__ void route_one_row(const __mt_bfloat16* logits, const float* bias,
                               float* weights, int32_t* indices, int row) {
     const int lane = threadIdx.x % warp_size;
@@ -144,7 +145,10 @@ __device__ void route_one_row(const __mt_bfloat16* logits, const float* bias,
         packed[i] = fits ? ((ranking[i] - floor + 1) << 8) | reverse_id : 0;
         available += static_cast<int>(fits);
     }
-    const bool use_packed = warp_sum(available) >= topk;
+    // Each set bit accounts for at least one eligible expert.
+    const bool use_packed = UseBallot
+        ? __popc(__ballot_sync(full_warp, available > 0)) >= topk
+        : warp_sum(available) >= topk;
     // Select IDs before computing final weights to keep scores out of the top-k loop.
     const int own = use_packed
         ? select_experts<true>(packed, first_expert, lane)

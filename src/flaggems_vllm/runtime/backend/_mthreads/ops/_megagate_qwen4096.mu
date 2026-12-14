@@ -17,23 +17,10 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include <musa_runtime.h>
-#include <mute/tensor.hpp>
-#include <mutlass/arch/barrier.hpp>
-#include <mutlass/device_kernel.h>
-#include <mutlass/gemm/collective/collective_builder.hpp>
-#include <mutlass/util/packed_stride.hpp>
+#include "_megagate_projection.h"
 
 namespace {
 using namespace mute;
-
-using Data = mutlass::bfloat16_t;
-using InputA = mutlass::layout::RowMajor;
-using InputB = mutlass::layout::ColumnMajor;
-using Problem = Shape<int, int, int>;
-constexpr int k_tile = 64;
-constexpr int stages = 2;
-constexpr int mma_squads = 4;
 
 constexpr unsigned full_warp = 0xffffffffu;
 constexpr int warp_size = 32;
@@ -128,104 +115,36 @@ __device__ __forceinline__ void route_row(const __mt_bfloat16* logits, const Rou
 
 template <int TokenTile>
 struct Schedule {
-    // W·Xᵀ lays experts on M and tokens on N. Four squads partition experts;
-    // each handles all token slices of its SQMMA atom.
-    using Tile = Shape<Int<experts>, Int<TokenTile>, Int<k_tile>>;
-    using Builder = mutlass::gemm::collective::CollectiveBuilder<
-        mutlass::arch::Mp31, mutlass::arch::OpClassTensorOp,
-        Data, InputA, 8, Data, InputB, 8, float, Tile, Shape<_1, _1, _1>,
-        mutlass::gemm::collective::StageCount<stages>,
-        mutlass::gemm::KernelTmeWarpSpecialized>;
-    using TiledMma = decltype(make_tiled_mma(
-        typename Builder::SqmmaOp{}, Layout<Shape<Int<mma_squads>, _1, _1>>{}));
-    using Mainloop = mutlass::gemm::collective::CollectiveMma<
-        typename Builder::DispatchPolicy, Tile,
-        Data, mutlass::gemm::TagToStrideA_t<InputA>,
-        Data, mutlass::gemm::TagToStrideB_t<InputB>, TiledMma,
-        typename Builder::GmemTiledCopyA, typename Builder::SmemLayoutAtomA, void, mute::identity,
-        typename Builder::GmemTiledCopyB, typename Builder::SmemLayoutAtomB, void, mute::identity>;
-
-    static constexpr int consumer_warps = Mainloop::NumTCEWarps;
-    static constexpr int block_warps = consumer_warps + mutlass::NumWarpsPerWarpSquad;
+    using Projection = megagate::Projection<experts, hidden, TokenTile, 32, 4, 4>;
+    // Additional warps help route the 512 experts once the projection drains.
+    // The larger accumulator at 128 rows limits the number of resident warps.
+    static constexpr int block_warps = TokenTile == 128 ? 24 : 32;
+    static_assert(block_warps >= Projection::projection_warps);
     static constexpr int block_threads = block_warps * warp_size;
-    static constexpr int mainloop_bytes = sizeof(typename Mainloop::SharedStorage);
+    static constexpr int mainloop_bytes = Projection::mainloop_bytes;
     static constexpr int route_bytes = TokenTile * experts * sizeof(__mt_bfloat16);
     static constexpr int shared_bytes = mainloop_bytes > route_bytes ? mainloop_bytes : route_bytes;
 
     struct Args {
-        typename Mainloop::Params input;
+        typename Projection::Params input;
         RoutingOutput output;
         int tokens;
     };
 };
 
-template <typename State>
-__device__ auto producer_start_state(int)
-    -> decltype(State{0, 0, State::InitialProducerPhase}) {
-    return {0, 0, State::InitialProducerPhase};
-}
-
-template <typename State>
-__device__ State producer_start_state(long) {
-    // Older MP31 pipeline states store stage, phase, and iteration count.
-    return {0, 1, 0};
-}
-
 template <int TokenTile>
 __global__ __launch_bounds__(Schedule<TokenTile>::block_threads, 1)
 void kernel(MUTLASS_GRID_CONSTANT typename Schedule<TokenTile>::Args const args) {
     using Config = Schedule<TokenTile>;
-    using Mainloop = typename Config::Mainloop;
-    using Tile = typename Config::Tile;
+    using Projection = typename Config::Projection;
     extern __shared__ char shared[] __attribute__((aligned(256)));
     const int tid = threadIdx.x;
     const int warp = mutlass::canonical_warp_idx();
-    const int squad = mutlass::canonical_warp_squad_idx();
-    const bool producer = squad == 0;
-    const int token_tile = blockIdx.x;
-    const int first_token = token_tile * TokenTile;
-
-    mutlass::arch::allocate_async_barriers(Mainloop::NumBarriers);
-    Mainloop mainloop;
-    const auto shape = make_shape(experts, args.tokens, hidden, Int<1>{});
-    const auto inputs = mainloop.load_init(shape, args.input);
-    const auto m_coord = idx2crd(0, mute::shape<2>(get<0>(inputs)));
-    const auto n_coord = idx2crd(token_tile, mute::shape<2>(get<1>(inputs)));
-    const auto l_coord = idx2crd(0, mute::shape<4>(get<1>(inputs)));
-    const auto coord = make_coord(m_coord, n_coord, _, l_coord);
-
-    typename Mainloop::PipelineDataParams data_config;
-    data_config.transaction_bytes = Mainloop::TmeTransactionBytesMK + Mainloop::TmeTransactionBytesNK;
-    data_config.num_consumers = Config::consumer_warps;
-    data_config.num_producers = 1;
-    typename Mainloop::MainloopPipelineData pipeline(data_config);
-    typename Mainloop::PipelineSequenceParams sequence_config;
-    sequence_config.group_size = mutlass::NumWarpsPerWarpSquad;
-    sequence_config.group_id = squad - 1;
-    typename Mainloop::MainloopPipelineSequence sequence(
-        sequence_config, Mainloop::MainloopPipelineData::NumBarriers);
-    typename Mainloop::PipelineState read_state;
-    auto write_state = producer_start_state<typename Mainloop::PipelineState>(0);
-    __syncthreads();
-
-    typename Mainloop::TiledMma tiled_mma;
-    auto accumulator = partition_fragment_C(tiled_mma, take<0, 2>(Tile{}));
-    constexpr int k_tiles = hidden / k_tile;
-    if (producer) {
-        const auto g_b = get<1>(inputs)(_, _, n_coord, _, l_coord);
-        const auto k_iter = make_coord_iterator(mute::shape<2>(g_b));
-        mainloop.load(inputs, coord, k_iter, k_tiles, shared, args.input, pipeline, write_state);
-    } else {
-        mainloop.mma(inputs, coord, accumulator, k_tiles, tid, shared,
-                     pipeline, sequence, read_state);
-    }
-    __syncthreads();
-
-    // Reuse the drained TME staging buffer for the transposed BF16 scores.
+    const int first_token = blockIdx.x * TokenTile;
+    const auto accumulator = Projection::project(args.input, args.tokens, shared);
     auto* logits = reinterpret_cast<__mt_bfloat16*>(shared);
-    if (!producer) {
-        const auto identity = make_identity_tensor(Shape<Int<experts>, Int<TokenTile>>{});
-        const auto coords = tiled_mma.get_thread_slice(tid).partition_C(identity);
+    if (Projection::is_consumer()) {
+        const auto coords = Projection::coordinates();
         MUTE_STATIC_ASSERT_V(size(coords) == size(accumulator));
         MUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < size(accumulator); ++i) {
@@ -251,28 +170,17 @@ struct Plan {
 template <int TokenTile>
 struct Prepared final : Plan {
     using Config = Schedule<TokenTile>;
-    using Mainloop = typename Config::Mainloop;
-    typename Mainloop::Params input;
+    using Projection = typename Config::Projection;
+    typename Projection::Params input;
     int tokens;
 
     Prepared(const void* x, const void* weight, int count)
-        : input(descriptors(x, weight, count)), tokens(count) {
+        : input(Projection::descriptors(x, weight, count)), tokens(count) {
         if (musaFuncSetAttribute(
                 kernel<TokenTile>, musaFuncAttributeMaxDynamicSharedMemorySize,
                 Config::shared_bytes) != musaSuccess) {
             throw std::runtime_error("could not configure Qwen H4096 shared memory");
         }
-    }
-
-    static typename Mainloop::Params descriptors(const void* x, const void* weight, int tokens) {
-        const auto weight_stride = mutlass::make_mute_packed_stride(
-            typename Mainloop::StrideA{}, {experts, hidden, 1});
-        const auto x_stride = mutlass::make_mute_packed_stride(
-            typename Mainloop::StrideB{}, {tokens, hidden, 1});
-        return Mainloop::to_underlying_arguments(
-            Problem{experts, tokens, hidden},
-            {static_cast<const Data*>(weight), weight_stride,
-             static_cast<const Data*>(x), x_stride}, nullptr);
     }
 
     int launch(musaStream_t stream, float* weights, int32_t* ids) override {

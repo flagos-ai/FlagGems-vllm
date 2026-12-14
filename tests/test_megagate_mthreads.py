@@ -260,6 +260,36 @@ def test_megagate_mthreads_reference_matrix(name, tokens):
     torch.testing.assert_close(actual_weights, expected_weights, atol=5e-5, rtol=5e-4)
 
 
+@pytest.mark.parametrize(("name", "tokens"), _REFERENCE_CASES)
+def test_megagate_mthreads_graph_replay(name, tokens):
+    profile = PROFILES[name]
+    x, weight, bias = _random_inputs(profile, tokens)
+    context = flaggems_vllm.create_megagate_context(profile=name)
+    context.prepare(x, weight, bias)
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
+    with torch_device_fn.stream(stream):
+        expected = flaggems_vllm.megagate(x, weight, bias, context=context)
+        stream.synchronize()
+        graph = torch_device_fn.MUSAGraph()
+        with torch_device_fn.graph(graph, stream=stream):
+            weights, ids = flaggems_vllm.megagate(x, weight, bias, context=context)
+        graph.replay()
+        torch.testing.assert_close((weights, ids), expected, rtol=0, atol=0)
+
+        # Replay the same descriptors with all experts tied, including the
+        # last partial token tile. Stable routing must prefer smaller IDs.
+        x.zero_()
+        if bias is not None:
+            bias.zero_()
+        graph.replay()
+        tied_ids = torch.arange(profile.topk, device=x.device, dtype=ids.dtype)
+        torch.testing.assert_close(ids, tied_ids.expand_as(ids))
+        tied_weight = profile.routed_scaling_factor / profile.topk
+        torch.testing.assert_close(weights, torch.full_like(weights, tied_weight))
+    context.close()
+
+
 @pytest.mark.parametrize(
     "name", ("dsv4_flash", "qwen_h2048_e256_k8", "qwen_h4096_e512_k10")
 )

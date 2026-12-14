@@ -24,7 +24,7 @@ import torch
 
 from flaggems_vllm.runtime import torch_device_fn
 
-from . import _megagate_native, _megagate_qwen
+from . import _megagate_native
 
 
 class UnpreparedShapeError(RuntimeError):
@@ -226,14 +226,9 @@ class MegaGateContext:
             if torch_device_fn.get_device_capability(device) != (3, 1):
                 raise NotImplementedError("MUSA MegaGate requires MP31")
             with torch_device_fn.device(device):
-                if self._profile_spec is _QWEN_H2048 and tokens >= 2048:
-                    runner = _megagate_qwen.Prepared(
-                        x, gate_weight, self._profile_spec.topk
-                    )
-                else:
-                    runner = _megagate_native.Prepared(
-                        x, gate_weight, correction_bias, self._profile_spec.topk
-                    )
+                runner = _megagate_native.Prepared(
+                    x, gate_weight, correction_bias, self._profile_spec.topk
+                )
             self._prepared[key] = runner
 
     def clear_cached_descriptors(self) -> None:

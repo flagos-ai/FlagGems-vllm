@@ -12,145 +12,130 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include <musa_runtime.h>
-#include <mute/tensor.hpp>
-#include <mutlass/device_kernel.h>
-#include <mutlass/gemm/collective/collective_builder.hpp>
-#include <mutlass/gemm/kernel/gemm_universal.hpp>
 #include <stdexcept>
 
+#include "_megagate_projection.h"
 #include "_megagate_dsv32_route.h"
 
 namespace {
-using namespace mute;
+constexpr int hidden = 7168;
+constexpr int experts = groups * experts_per_group;
 
-using Data = mutlass::bfloat16_t;
-using Problem = Shape<int, int, int>;
-using InStride = Stride<int64_t, _1, _0>;
-using OutStride = Stride<int64_t, _1, _0>;
-
-template <int BM>
-struct RouteEpilogue {
-    using ElementC = Data;
-    using ElementD = Data;
-    using StrideC = OutStride;
-    using StrideD = OutStride;
-    static constexpr int NumBarriers = 0;
-
-    struct SharedStorage {
-        alignas(256) __mt_bfloat16 logits[BM * 256];
-    };
-
-    struct Arguments {
-        const float* bias;
-        float* weights;
-        int32_t* indices;
-    };
-    using Params = Arguments;
-    Params params;
-
-    template<class Shape>
-    static Params to_underlying_arguments(const Shape&, const Arguments& args, void*) {
-        return args;
-    }
-
-    template<class Shape>
-    static bool can_implement(const Shape&, const Arguments&) {
-        return true;
-    }
-
-    template<class ProblemShape, class BlockShape, class Coord,
-             class Accumulators, class MMA, class Residue>
-    MUTLASS_DEVICE void operator()(const ProblemShape& shape, const BlockShape& block,
-                                    const Coord& coord, const Accumulators& acc,
-                                    MMA tiled_mma, const Residue&, int tid, char* shared) {
-        const int first_row = get<0>(coord) * BM;
-        const int tokens = get<0>(shape);
-        const auto identity = make_identity_tensor(take<0, 2>(block));
-        const auto coords = tiled_mma.get_thread_slice(tid).partition_C(identity);
-        auto& tile = *reinterpret_cast<SharedStorage*>(shared);
-
-        __syncthreads();
-        MUTE_UNROLL
-        for (int index = 0; index < size(acc); ++index) {
-            auto mn = coords(index);
-            tile.logits[get<0>(mn) * 256 + shared_column(get<1>(mn))] = __float2bfloat16_rn(acc(index));
-        }
-        __syncthreads();
-
-        const int warp = tid / warp_size;
-        const int warp_count = blockDim.x / warp_size;
-        for (int i = warp; i < BM && first_row + i < tokens; i += warp_count) {
-            route_one_row(tile.logits + i * 256, params.bias, params.weights,
-                          params.indices, first_row + i);
-        }
-    }
+struct RoutingOutput {
+    const float* bias;
+    float* weights;
+    int32_t* ids;
 };
 
-struct GateBase {
-    virtual ~GateBase() = default;
-    virtual int launch(musaStream_t, float*, int32_t*) = 0;
+template <int TokenTile, int Stages, int ExpertSquads, bool ExtraRoutingSquad>
+struct Schedule {
+    static constexpr int max_atom_n = ExpertSquads == 4 ? 32 : 128;
+    using Projection = megagate::Projection<
+        experts, hidden, TokenTile, 32, Stages, ExpertSquads, max_atom_n>;
+    static constexpr int token_tile = TokenTile;
+    static constexpr bool use_ballot = ExtraRoutingSquad;
+    static constexpr int block_warps = Projection::projection_warps
+        + (ExtraRoutingSquad ? mutlass::NumWarpsPerWarpSquad : 0);
+    static constexpr int block_threads = block_warps * warp_size;
+    static constexpr int route_bytes = TokenTile * experts * sizeof(__mt_bfloat16);
+    static constexpr int mainloop_bytes = Projection::mainloop_bytes;
+    static constexpr int shared_bytes = mainloop_bytes > route_bytes ? mainloop_bytes : route_bytes;
+
+    struct Args {
+        typename Projection::Params input;
+        RoutingOutput output;
+        int tokens;
+    };
 };
 
-template<int BM, int BK, int Stages>
-struct Gate : GateBase {
-    using Tile = Shape<Int<BM>, Int<256>, Int<BK>>;
-    using Mainloop = typename mutlass::gemm::collective::CollectiveBuilder<
-        mutlass::arch::Mp31, mutlass::arch::OpClassTensorOp,
-        Data, InStride, 8, Data, InStride, 8,
-        float, Tile, Shape<_1, _1, _1>, Int<Stages>,
-        mutlass::gemm::KernelTme>::CollectiveOp;
-    using Kernel = mutlass::gemm::kernel::GemmUniversal<
-        Problem, Mainloop, RouteEpilogue<BM>>;
-    typename Kernel::Params params;
+template <typename Config>
+__global__ __launch_bounds__(Config::block_threads, 1)
+void kernel(MUTLASS_GRID_CONSTANT typename Config::Args const args) {
+    using Projection = typename Config::Projection;
+    extern __shared__ char shared[] __attribute__((aligned(256)));
+    const int first = blockIdx.x * Config::token_tile;
+    const auto accumulator = Projection::project(args.input, args.tokens, shared);
+    auto* logits = reinterpret_cast<__mt_bfloat16*>(shared);
+    if (Projection::is_consumer()) {
+        const auto coords = Projection::coordinates();
+        MUTE_STATIC_ASSERT_V(size(coords) == size(accumulator));
+        MUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size(accumulator); ++i) {
+            const auto position = coords(i);
+            const int expert = mute::get<0>(position);
+            const int row = mute::get<1>(position);
+            logits[row * experts + shared_column(expert)] = __float2bfloat16_rn(accumulator(i));
+        }
+    }
+    __syncthreads();
 
-    Gate(const void* x, const void* w, const float* b, int tokens)
-      : params(Kernel::to_underlying_arguments({
-            mutlass::gemm::GemmUniversalMode::kGemm,
-            make_shape(tokens, 256, 7168),
-            {static_cast<const Data*>(x), InStride{7168, _1{}, _0{}},
-             static_cast<const Data*>(w), InStride{7168, _1{}, _0{}}},
-            {b, nullptr, nullptr},
-        }, nullptr)) {
-        constexpr int smem = Kernel::SharedStorageSize;
-        if constexpr (smem >= 48 * 1024) {
-            if (musaFuncSetAttribute(
-                    reinterpret_cast<const void*>(mutlass::device_kernel<Kernel>),
-                    musaFuncAttributeMaxDynamicSharedMemorySize, smem) != musaSuccess) {
-                throw std::runtime_error("could not configure DSV3.2 shared memory");
-            }
+    const int warp = mutlass::canonical_warp_idx();
+    for (int row = warp; row < Config::token_tile && first + row < args.tokens;
+         row += Config::block_warps) {
+        route_one_row<Config::use_ballot>(logits + row * experts, args.output.bias,
+                                        args.output.weights, args.output.ids, first + row);
+    }
+}
+
+struct Plan {
+    virtual ~Plan() = default;
+    virtual int launch(musaStream_t, float*, int32_t*) const = 0;
+};
+
+template <typename Config>
+struct Prepared final : Plan {
+    using Projection = typename Config::Projection;
+    typename Projection::Params input;
+    const float* bias;
+    int tokens;
+
+    Prepared(const void* x, const void* weight, const float* b, int count)
+        : input(Projection::descriptors(x, weight, count)), bias(b), tokens(count) {
+        if (musaFuncSetAttribute(
+                kernel<Config>, musaFuncAttributeMaxDynamicSharedMemorySize,
+                Config::shared_bytes) != musaSuccess) {
+            throw std::runtime_error("could not configure DeepSeek V3.2 shared memory");
         }
     }
 
-    int launch(musaStream_t stream, float* weights, int32_t* ids) override {
-        auto args = params;
-        args.epilogue.weights = weights;
-        args.epilogue.indices = ids;
-        mutlass::device_kernel<Kernel><<<Kernel::get_grid_shape(args), Kernel::get_block_shape(),
-                                        Kernel::SharedStorageSize, stream>>>(args);
+    int launch(musaStream_t stream, float* weights, int32_t* ids) const override {
+        const int blocks = (tokens + Config::token_tile - 1) / Config::token_tile;
+        kernel<Config><<<blocks, Config::block_threads, Config::shared_bytes, stream>>>(
+            typename Config::Args{input, {bias, weights, ids}, tokens});
         return musaPeekAtLastError();
     }
 };
 }  // namespace
 
-extern "C" void* dsv32_create(int config, const void* x, const void* weight,
+extern "C" void* dsv32_create(const void* x, const void* weight,
                               const float* bias, int tokens) noexcept {
     try {
-        switch (config) {
-            case 0: return new Gate<32, 64, 3>(x, weight, bias, tokens);
-            case 1: return new Gate<64, 64, 3>(x, weight, bias, tokens);
-            case 5: return new Gate<32, 32, 2>(x, weight, bias, tokens);
+        switch (tokens) {
+            case 1028:
+            case 1756:
+                return new Prepared<Schedule<32, 4, 2, true>>(x, weight, bias, tokens);
+            case 2048:
+            case 3076:
+            case 3805:
+                return new Prepared<Schedule<64, 3, 2, true>>(x, weight, bias, tokens);
+            case 8276:
+                return new Prepared<Schedule<96, 3, 2, false>>(x, weight, bias, tokens);
+            case 12292:
+            case 12372:
+            case 14305:
+                return new Prepared<Schedule<128, 2, 4, false>>(x, weight, bias, tokens);
+            case 16384:
+                return new Prepared<Schedule<160, 2, 4, false>>(x, weight, bias, tokens);
         }
     } catch (...) {
     }
     return nullptr;
 }
 
-extern "C" int dsv32_launch(void* op, void* stream, float* weights, int32_t* ids) noexcept {
-    return static_cast<GateBase*>(op)->launch(reinterpret_cast<musaStream_t>(stream),
-                                               weights, ids);
+extern "C" int dsv32_launch(const void* plan, void* stream, float* weights, int32_t* ids) noexcept {
+    return static_cast<const Plan*>(plan)->launch(static_cast<musaStream_t>(stream), weights, ids);
 }
 
-extern "C" void dsv32_destroy(void* op) noexcept {
-    delete static_cast<GateBase*>(op);
+extern "C" void dsv32_destroy(void* plan) noexcept {
+    delete static_cast<Plan*>(plan);
 }
