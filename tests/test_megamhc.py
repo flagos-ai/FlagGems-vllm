@@ -337,6 +337,29 @@ def test_megamhc_musa_matrix(tokens, pytestconfig):
             _assert_gpu_outputs(actual, changed_expected)
 
 
+def test_megamhc_musa_graph_queue_wraparound():
+    device = _require_mp31()
+    stream = torch.musa.Stream(device=device)
+    with torch.musa.stream(stream):
+        # Include a partial tile and alternate both queues across replays.
+        inputs = _make_inputs(136, device)
+        context = flaggems_vllm.create_mega_mhc_context(*inputs.values())
+        graph, actual = _capture_musa_graph(
+            lambda: _run_gpu_case(inputs, context), stream, calls=3
+        )
+        partials, state = context._scratch
+        splits = partials.shape[2]
+        for boundary in (2**31, 0):
+            # Start two invocations before a signed or unsigned wrap.
+            state.zero_()
+            state[:, 0].fill_(boundary - 2 * splits)
+            for _ in range(3):
+                inputs["fn"].neg_()
+                inputs["residual"].neg_()
+                graph.replay()
+                _assert_gpu_outputs(actual, _reference(inputs))
+
+
 def _assert_single_kernel(call, stream, activity):
     annotation = "megamhc_public_call"
     for _ in range(2):

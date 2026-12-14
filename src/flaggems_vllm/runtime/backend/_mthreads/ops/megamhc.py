@@ -44,7 +44,55 @@ def _sinkhorn(cm):
 
 
 @triton.jit
-def _finish(
+def _routing(
+    comb_out,
+    scale,
+    bias,
+    rows,
+    base,
+    rms,
+    tokens,
+    M: tl.constexpr,
+):
+    cols = tl.arange(0, 16)
+    logits = tl.sum(tl.load(base[:, :, None] + 8 + cols[None, None, :]), 1)
+    logits = (
+        logits * rms[:, None] * tl.load(scale + 2) + tl.load(bias + 8 + cols)[None, :]
+    )
+    comb = _sinkhorn(tl.reshape(logits, (M, 4, 4)))
+    tl.store(
+        comb_out + rows[:, None] * 16 + cols[None, :],
+        tl.reshape(comb, (M, 16)),
+        mask=rows[:, None] < tokens,
+    )
+
+
+@triton.jit
+def _norm_row(
+    res_out, post_out, y_out, scale, bias, norm, part, t, SPLITS: tl.constexpr
+):
+    # One CTA keeps the rounded BF16 row live until RMSNorm completes.
+    off = part + (t * SPLITS + tl.arange(0, SPLITS)) * 32
+    idx = tl.arange(0, 4)
+    rms = tl.rsqrt(tl.sum(tl.load(off + 24), 0) * (1.0 / 16384) + 1e-6)
+    post = tl.sum(tl.load(off[:, None] + 4 + idx[None, :]), 0)
+    post = tl.sigmoid(post * rms * tl.load(scale + 1) + tl.load(bias + 4 + idx))
+    tl.store(post_out + t * 4 + idx, post * 2)
+    pre = ()
+    for j in tl.static_range(4):
+        z = tl.sum(tl.load(off + j), 0)
+        pre += (tl.sigmoid(z * rms * tl.load(scale) + tl.load(bias + j)) + 1e-6,)
+    h = tl.arange(0, 4096)
+    layer = tl.full((4096,), 0, tl.float32)
+    for j in tl.static_range(4):
+        layer += tl.load(res_out + t * 16384 + j * 4096 + h).to(tl.float32) * pre[j]
+    y = layer.to(tl.bfloat16).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(y * y, 0) / 4096.0 + 1e-6)
+    tl.store(y_out + t * 4096 + h, y * inv * tl.load(norm + h).to(tl.float32))
+
+
+@triton.jit
+def _finish_eager(
     res_out,
     post_out,
     comb_out,
@@ -80,17 +128,7 @@ def _finish(
     tl.store(
         post_out + rows[:, None] * 4 + idx[None, :], post, mask=rows[:, None] < tokens
     )
-    cols = tl.arange(0, 16)
-    logits = tl.sum(tl.load(base[:, :, None] + 8 + cols[None, None, :]), 1)
-    logits = (
-        logits * rms[:, None] * tl.load(scale + 2) + tl.load(bias + 8 + cols)[None, :]
-    )
-    comb = _sinkhorn(tl.reshape(logits, (M, 4, 4)))
-    tl.store(
-        comb_out + rows[:, None] * 16 + cols[None, :],
-        tl.reshape(comb, (M, 16)),
-        mask=rows[:, None] < tokens,
-    )
+    _routing(comb_out, scale, bias, rows, base, rms, tokens, M)
     p02, p13 = tl.split(tl.reshape(pre, (M, 2, 2)))
     p0, p2 = tl.split(p02)
     p1, p3 = tl.split(p13)
@@ -143,18 +181,26 @@ def _megamhc_kernel(
     M: tl.constexpr,
     K: tl.constexpr,
     ROWS: tl.constexpr,
+    FULL: tl.constexpr,
 ):
     pid = tl.program_id(0)
     tile = pid // SPLITS
     split = pid % SPLITS
     rows = tile * M + tl.arange(0, M)
-    src = tl.minimum(rows, tokens - 1)
+    src = rows if FULL else tl.minimum(rows, tokens - 1)
     heads = tl.arange(0, 32)
     acc = tl.full((M, 32), 0, tl.float32)
     sq = tl.full((M, K), 0, tl.float32)
     # Each program owns disjoint columns of all four streams. Round
     # before both the projection and the norm. The unused eight columns
     # of the 32-wide SQMMA operand alias valid weights and are discarded.
+    # Load the 4 post and 16 combination coefficients once per tile slice.
+    post_weights = ()
+    mix_weights = ()
+    for j in tl.static_range(4):
+        post_weights += (tl.load(post + src * 4 + j),)
+        for k in tl.static_range(4):
+            mix_weights += (tl.load(comb + src * 16 + k * 4 + j),)
     for i in range(4096 // SPLITS // K):
         h = (i * SPLITS + split) * K + tl.arange(0, K)
         xv = tl.load(x + src[:, None] * 4096 + h[None, :]).to(tl.float32)
@@ -164,18 +210,15 @@ def _megamhc_kernel(
         c = tl.load(r + 8192).to(tl.float32)
         d = tl.load(r + 12288).to(tl.float32)
         for dest in tl.static_range(4):
-            weights = comb + src * 16 + dest
-            v = xv * tl.load(post + src * 4 + dest)[:, None]
-            v += a * tl.load(weights)[:, None]
-            v += b * tl.load(weights + 4)[:, None]
-            v += c * tl.load(weights + 8)[:, None]
-            v += d * tl.load(weights + 12)[:, None]
+            v = xv * post_weights[dest][:, None]
+            for k in tl.static_range(4):
+                v += (a, b, c, d)[k] * mix_weights[dest * 4 + k][:, None]
             q = v.to(tl.bfloat16)
-            tl.store(
-                res_out + rows[:, None] * 16384 + dest * 4096 + h[None, :],
-                q,
-                mask=rows[:, None] < tokens,
-            )
+            out = res_out + rows[:, None] * 16384 + dest * 4096 + h[None, :]
+            if FULL:
+                tl.store(out, q)
+            else:
+                tl.store(out, q, mask=rows[:, None] < tokens)
             qf = q.to(tl.float32)
             sq += qf * qf
             w = tl.load(fn + (heads % 24)[:, None] * 16384 + dest * 4096 + h[None, :])
@@ -184,42 +227,68 @@ def _megamhc_kernel(
     tl.store(ptr[:, None] + heads[None, :], acc, mask=heads[None, :] < 24)
     tl.store(ptr + 24, tl.sum(sq, 1))
     tl.debug_barrier()
-    # Arrival publishes all post stores and partials for one K slice.
-    # Give early arrivals a bounded opportunity to help. If a peer has
-    # not been scheduled, they retire and release their MP. The final
-    # arrival always sees a complete tile and can drain the work alone.
-    state = count + tile * 3
-    ready = tl.atomic_add(state, 1, sem="acq_rel", scope="gpu") + 1
+    # The low bits count arrivals for this tile. The next bit selects a
+    # queue, so the first arrival can clear the previous queue without
+    # waiting for this launch to finish. Contexts are stream-local.
+    tl.static_assert((SPLITS & (SPLITS - 1)) == 0)
+    # Space out tile counters and keep the two queues eight words apart.
+    state = count + tile * 32
+    ticket = tl.atomic_add(state, 1, sem="acq_rel", scope="gpu")
+    rank = ticket & (SPLITS - 1)
+    phase = (ticket & SPLITS) // SPLITS
+    queue = state + 1 + phase * 8
+    if rank == 0:
+        tl.store(state + 1 + (1 - phase) * 8, 0)
+
+    # Bound polling so unscheduled peers can make progress. The final
+    # arrival can always finish all outstanding jobs on its own.
+    ready = rank == SPLITS - 1
     n = 0
-    while (ready != SPLITS) & (n < 16):
-        ready = tl.atomic_add(state, 0, sem="acquire", scope="gpu")
+    while (ready == 0) & (n < 16):
+        ready = (
+            tl.atomic_add(state, 0, sem="acquire", scope="gpu") & (SPLITS - 1)
+        ) == 0
         n += 1
-    if ready == SPLITS:
+    if ready:
         tl.debug_barrier()
-        offset = tl.atomic_add(state + 1, ROWS, sem="relaxed", scope="gpu")
-        while offset < tl.minimum(M, tokens - tile * M):
-            _finish(
-                res_out,
-                post_out,
-                comb_out,
-                y_out,
-                scale,
-                bias,
-                norm,
-                part,
-                tile * M + offset,
-                tokens,
-                SPLITS,
-                ROWS,
-                2048 // ROWS,
-            )
-            offset = tl.atomic_add(state + 1, ROWS, sem="relaxed", scope="gpu")
-    # Reset only after all peers have finished polling and claiming rows.
-    retired = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
-    if retired == SPLITS - 1:
-        tl.store(state, 0)
-        tl.store(state + 1, 0)
-        tl.store(state + 2, 0)
+        size = M if FULL else tl.minimum(M, tokens - tile * M)
+        job = tl.atomic_add(queue, 1, sem="relaxed", scope="gpu")
+        if SPLITS >= 16:
+            # Graph buckets have a multiple of eight rows. Run independent
+            # routing and RMSNorm jobs in parallel after the projection.
+            while job < size + size // ROWS:
+                if job < size // ROWS:
+                    tokens_idx = tile * M + job * ROWS + tl.arange(0, ROWS)
+                    offsets = (
+                        tokens_idx[:, None] * SPLITS + tl.arange(0, SPLITS)[None, :]
+                    )
+                    base = part + offsets * 32
+                    rms = tl.rsqrt(tl.sum(tl.load(base + 24), 1) * (1.0 / 16384) + 1e-6)
+                    _routing(comb_out, scale, bias, tokens_idx, base, rms, tokens, ROWS)
+                else:
+                    t = tile * M + job - size // ROWS
+                    _norm_row(
+                        res_out, post_out, y_out, scale, bias, norm, part, t, SPLITS
+                    )
+                job = tl.atomic_add(queue, 1, sem="relaxed", scope="gpu")
+        else:
+            while job * ROWS < size:
+                _finish_eager(
+                    res_out,
+                    post_out,
+                    comb_out,
+                    y_out,
+                    scale,
+                    bias,
+                    norm,
+                    part,
+                    tile * M + job * ROWS,
+                    tokens,
+                    SPLITS,
+                    ROWS,
+                    2048 // ROWS,
+                )
+                job = tl.atomic_add(queue, 1, sem="relaxed", scope="gpu")
 
 
 @triton.jit
@@ -246,7 +315,7 @@ def _small_kernel(
     s = tl.program_id(0)
     t = tl.program_id(1)
     # Put the longer Sinkhorn branch first in the launch order.
-    g = 24 // HEADS - 1 - tl.program_id(2)
+    g = (tl.program_id(2) + 8 // HEADS) % (24 // HEADS)
     K: tl.constexpr = 4096 // SPLITS
     h = s * K + tl.arange(0, K)
     n = g * HEADS + tl.arange(0, HEADS)
@@ -287,10 +356,10 @@ def _small_kernel(
         tl.debug_barrier()
         # The context is stream-local, so the next use follows kernel completion.
         tl.store(counter, 0)
-        off = tl.arange(0, SPLITS) * 32
-        rms = tl.rsqrt(tl.sum(tl.load(scratch + off + 24 + group), 0) / 16384.0 + 1e-6)
-        i = tl.arange(0, 4)
         if routing:
+            off = tl.arange(0, SPLITS) * 32
+            rms = tl.rsqrt(tl.sum(tl.load(scratch + off + 25), 0) / 16384.0 + 1e-6)
+            i = tl.arange(0, 4)
             pos = i[:, None] * 4 + i[None, :]
             cm = tl.zeros((4, 4), tl.float32)
             for k in tl.static_range(SPLITS):
@@ -299,18 +368,7 @@ def _small_kernel(
             cm = tl.reshape(_sinkhorn(tl.reshape(cm, (1, 4, 4))), (4, 4))
             tl.store(OutComb + t * 16 + pos, cm)
         else:
-            post = tl.sum(tl.load(scratch + off[:, None] + 4 + i[None, :]), 0)
-            post = tl.sigmoid(post * rms * tl.load(Scale + 1) + tl.load(Base + 4 + i))
-            tl.store(OutPost + t * 4 + i, post * 2)
-            col = tl.arange(0, 4096)
-            layer = tl.zeros((4096,), tl.float32)
-            for j in tl.static_range(4):
-                z = tl.sum(tl.load(scratch + off + j), 0)
-                pre = tl.sigmoid(z * rms * tl.load(Scale) + tl.load(Base + j)) + 1e-6
-                layer += pre * tl.load(Q + t * 16384 + j * 4096 + col).to(tl.float32)
-            y = layer.to(tl.bfloat16).to(tl.float32)
-            inv = tl.rsqrt(tl.sum(y * y, 0) / 4096.0 + 1e-6)
-            tl.store(Y + t * 4096 + col, y * inv * tl.load(Norm + col).to(tl.float32))
+            _norm_row(Q, OutPost, Y, Scale, Base, Norm, Partial, t, SPLITS)
 
 
 TensorTuple = Tuple[torch.Tensor, ...]
@@ -416,13 +474,9 @@ def create_mega_mhc_context(
         stream = torch.musa.current_stream(device).musa_stream
         # MP31 schedules measured offline. Split count determines scratch shape and
         # synchronization, so freeze it before capture and skip runtime tuning.
-        if tokens <= 32:
-            if tokens <= 2:
-                splits, heads, warps = 4, 2, 32
-            elif tokens <= 16:
-                splits, heads, warps = 1, 4, 32
-            else:
-                splits, heads, warps = 4, 8, 8
+        if tokens <= 8:
+            warps = 32
+            splits, heads = (2, 1) if tokens <= 2 else (1, tokens // 2)
             scratch = (
                 torch.empty((tokens, splits, 32), dtype=torch.float32, device=device),
                 torch.zeros((tokens, 2), dtype=torch.int32, device=device),
@@ -432,29 +486,39 @@ def create_mega_mhc_context(
             args = (splits, heads)
         else:
             tiles = triton.cdiv(tokens, 32)
-            if tokens <= 64:
-                splits = 64
-            elif tokens <= 192:
-                splits = 32
+            # Keep enough projection CTAs resident to share a tile's tail.
+            # Beyond 128 tokens, grouping two routing rows reduces pressure.
+            if tokens <= 32:
+                splits, rows = 128, 1
+            elif tokens <= 128:
+                splits, rows = 64, 1
+            elif tokens <= 160:
+                splits, rows = 64, 2
+            elif tokens <= 352:
+                splits, rows = 32, 2
             elif tokens <= 512:
-                splits = 16
+                splits, rows = 16, 2
             elif tokens == 1028:
-                splits = 8
+                splits, rows = 8, 4
             elif tokens <= 4100:
-                splits = 4
+                splits, rows = 4, 4
             else:
-                splits = 2
-            rows = 2 if splits >= 16 else 4
+                splits, rows = 2, 4
             scratch = (
                 torch.empty(
                     (tiles, 32, splits, 32), dtype=torch.float32, device=device
                 ),
-                torch.zeros((tiles, 3), dtype=torch.int32, device=device),
+                torch.zeros((tiles, 32), dtype=torch.int32, device=device),
             )
             grid = (tiles * splits,)
             kernel = _megamhc_kernel
-            args = (tokens, splits, 32, 32, rows)
+            args = (tokens, splits, 32, 32, rows, tokens % 32 == 0)
             warps = 4
+        # Override the MHC module's global LLC setting locally. Enabling
+        # it increases latency for these short MP31 graph kernels.
+        options = dict(num_warps=warps, num_stages=1)
+        if tokens <= 512:
+            options["enable_llc_opt"] = False
         # Specialize with the validated output dtypes/alignment without launching.
         templates = (residual, post_layer_mix, comb_res_mix, x)
         kernel.warmup(
@@ -463,12 +527,11 @@ def create_mega_mhc_context(
             *scratch,
             *args,
             grid=grid,
-            num_warps=warps,
-            num_stages=1,
+            **options,
         )
 
     def launch(values, outputs):
-        kernel[grid](*values, *outputs, *scratch, *args, num_warps=warps, num_stages=1)
+        kernel[grid](*values, *outputs, *scratch, *args, **options)
 
     return MegaMHCContext(
         tokens,
