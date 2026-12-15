@@ -200,7 +200,9 @@ def test_padded_activation_rows_are_served():
     out = OP(x, weight)
 
     assert out is not None
-    ref = x.float() @ weight.float().t()
+    ref = (
+        utils.to_reference(x, upcast=True) @ utils.to_reference(weight, upcast=True).t()
+    )
     utils.gems_assert_close(out, ref, torch.bfloat16, reduce_dim=K)
 
 
