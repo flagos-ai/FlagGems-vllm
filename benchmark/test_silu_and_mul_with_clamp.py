@@ -21,7 +21,6 @@ import pytest
 import torch
 
 import flaggems_vllm
-from flaggems_vllm.testing.silu_and_mul_with_clamp import ascend_clamp_baseline
 
 try:
     importlib.import_module("vllm._custom_ops")
@@ -99,9 +98,12 @@ def _vllm_custom_op_config():
 
 @pytest.fixture(scope="module")
 def vllm_silu_and_mul_with_clamp():
-    ascend_op = ascend_clamp_baseline(SWIGLU_LIMIT)
-    if ascend_op is not None:
-        return ascend_op
+    if flaggems_vllm.vendor_name == "ascend":
+        from flaggems_vllm.testing.silu_and_mul_with_clamp import ascend_clamp_baseline
+
+        ascend_op = ascend_clamp_baseline(limit=SWIGLU_LIMIT)
+        if ascend_op is not None:
+            return ascend_op
     if not HAS_VLLM_BASELINE:
         pytest.skip("vLLM SiluAndMulWithClamp baseline is unavailable")
     with _vllm_custom_op_config():

@@ -14,13 +14,9 @@
 
 from functools import partial
 
-import flaggems_vllm
 
-
-def ascend_clamp_baseline(limit):
-    """Use the fused vLLM-Ascend SwiGLU backend when available."""
-    if flaggems_vllm.vendor_name != "ascend":
-        return None
+def ascend_clamp_baseline(*, limit=None):
+    """Bind vLLM-Ascend's fused SwiGLU parameters for tests and benchmarks."""
     import torch_npu
 
     op = getattr(torch_npu, "npu_clipped_swiglu", None)
