@@ -163,8 +163,14 @@ def _reference(residual, block_output, injection_logits, norm_weight, eps, hc_co
 
 
 @pytest.fixture(scope="module")
-def native():
+def workload_native():
     return baseline.native()
+
+
+@pytest.fixture(scope="module")
+def native(workload_native):
+    # vLLM-Ascend differs from the NVIDIA contract for casts and reduction order.
+    return None if gems.vendor_name == "ascend" else workload_native
 
 
 @pytest.fixture(scope="module")
@@ -311,10 +317,10 @@ def test_mixed_unsigned_representable(has_logits, shared, implementation, refere
 @pytest.mark.parametrize(
     "case", baseline.grid(core=cfg.QUICK_MODE), ids=baseline.case_id
 )
-def test_workload_matrix(case, dtype, implementation, reference):
+def test_workload_matrix(case, dtype, implementation, workload_native):
     # Main workload matrix; the remaining tests cover interface edge cases.
     args, _ = baseline.build_inputs(case, dtype, device=gems.device)
-    _check(args, implementation, reference)
+    _check(args, implementation, workload_native or _reference)
 
 
 @pytest.mark.parametrize("shape", [(0, 4, 17), (1, 1, 1), (2, 3, 1), (7, 3, 513)])

@@ -79,8 +79,14 @@ def _reference(x, hc_count):
 
 
 @pytest.fixture(scope="module")
-def native():
+def workload_native():
     return baseline.native()
+
+
+@pytest.fixture(scope="module")
+def native(workload_native):
+    # vLLM-Ascend differs from the NVIDIA contract for unsigned casts and hc_count.
+    return None if gems.vendor_name == "ascend" else workload_native
 
 
 @pytest.fixture(scope="module")
@@ -148,9 +154,9 @@ def test_native_dtypes(dtype, implementation, reference):
 @pytest.mark.parametrize(
     "case", baseline.grid(core=cfg.QUICK_MODE), ids=baseline.case_id
 )
-def test_workloads(case, dtype, implementation, reference):
+def test_workloads(case, dtype, implementation, workload_native):
     args, _ = baseline.build_inputs(case, dtype, device=gems.device)
-    _check(args, implementation, reference)
+    _check(args, implementation, workload_native or _reference)
 
 
 @pytest.mark.parametrize("shape", [(0, 0), (0, 17), (3, 0), (1, 1), (7, 513)])
