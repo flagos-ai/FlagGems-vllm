@@ -36,6 +36,9 @@ from .consts import lookup_base_record_ex
 
 
 def _native_reference():
+    # On PPU the frozen vLLM implementation is used for accuracy checks.
+    if gems.vendor_name == "thead":
+        return None
     try:
         from vllm.model_executor.determinism.batch_invariant import (
             matmul_batch_invariant as native,
@@ -90,6 +93,8 @@ class MatmulPersistentBenchmark(base.Benchmark):
         return workload.NATIVE_KIND
 
     def _python_baseline(self):
+        if gems.vendor_name == "thead":
+            return None
         if gems.vendor_name == "ascend":
             return torch.matmul
         if not hasattr(self, "_baseline_op"):
