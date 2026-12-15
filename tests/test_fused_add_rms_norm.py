@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+import os
 import warnings
 
 import pytest
@@ -29,29 +31,37 @@ else:
 
 
 def _detect_vllm_fused_add_rms_norm():
-    """Return vllm._custom_ops if its fused_add_rms_norm is really callable.
+    """Find the optional native reference without running a kernel."""
+    if flaggems_vllm.vendor_name == "nvidia":
+        # The wrapper also imports optional MoE kernels. RMSNorm only needs
+        # the stable extension (or _C on older vLLM versions).
+        ops = torch.ops._C
+        for module in ("vllm._C_stable_libtorch", "vllm._C"):
+            try:
+                importlib.import_module(module)
+            except (ImportError, OSError):
+                continue
+            if callable(getattr(ops, "fused_add_rms_norm", None)):
+                break
+        else:
+            return None
+    else:
+        try:
+            from vllm import _custom_ops as ops
+        except Exception:
+            return None
 
-    1. vllm._custom_ops must import and expose the Python wrapper.
-    2. vllm._C (compiled extension) must be importable.
-    3. On CUDA devices the dispatcher must have a CUDA kernel registered.
-    No kernel is executed and no device is touched at import time.
-    """
-    try:
-        from vllm import _custom_ops as ops
-    except Exception:
-        return None
+        if not callable(getattr(ops, "fused_add_rms_norm", None)):
+            return None
 
-    if not callable(getattr(ops, "fused_add_rms_norm", None)):
-        return None
-
-    try:
-        import vllm._C  # noqa: F401
-    except Exception as e:
-        warnings.warn(
-            f"vllm._C is unavailable ({type(e).__name__}: {e}); "
-            "using the torch reference instead of vLLM native."
-        )
-        return None
+        try:
+            import vllm._C  # noqa: F401
+        except Exception as e:
+            warnings.warn(
+                f"vllm._C is unavailable ({type(e).__name__}: {e}); "
+                "using the torch reference instead of vLLM native."
+            )
+            return None
 
     try:
         dev_type = torch.device(flaggems_vllm.device).type
@@ -75,7 +85,7 @@ def _detect_vllm_fused_add_rms_norm():
     return ops
 
 
-_vllm_ops = _detect_vllm_fused_add_rms_norm()
+_vllm_ops = None if cfg.TO_CPU else _detect_vllm_fused_add_rms_norm()
 _HAS_VLLM_FUSED_ADD_RMS_NORM = _vllm_ops is not None
 
 
@@ -98,23 +108,21 @@ def test_fused_add_rms_norm(shape, dtype):
     weight = torch.randn(layer_shape, dtype=dtype, device=flaggems_vllm.device)
     eps = 1e-5
 
-    # Prefer vLLM's native fused_add_rms_norm as the reference when available;
-    # fall back to the torch composition otherwise.
+    # CPU reference mode uses the independent torch formula below.
     if _HAS_VLLM_FUSED_ADD_RMS_NORM:
         ref_inp = inp.clone()
         ref_res = residual.clone()
         ref_out, ref_new_residual = _vllm_fused_add_rms_norm_ref(
             ref_inp, ref_res, weight, eps
         )
-        # The vLLM baseline runs on-device (CUDA/MUSA/etc.) and leaves its
-        # outputs there, unlike the torch-reference branch below, whose
-        # inputs are already normalized to the reference device/dtype via
-        # utils.to_reference() *before* the computation. Without this step,
-        # gems_assert_close -> accuracy_utils.to_cpu()'s device assertion
-        # fails on any vendor where TO_CPU is set (e.g. MThreads/MUSA).
         ref_out = utils.to_reference(ref_out, True)
         ref_new_residual = utils.to_reference(ref_new_residual, True)
     else:
+        if not cfg.TO_CPU and os.environ.get("BACKEND") == "nvidia-cuda133":
+            pytest.fail(
+                "NVIDIA CI requires the native _C::fused_add_rms_norm reference; "
+                "the torch formula would otherwise be used."
+            )
         ref_inp = utils.to_reference(inp, True)
         ref_residual = utils.to_reference(residual, True)
         ref_weight = utils.to_reference(weight, True)
@@ -132,7 +140,7 @@ def test_fused_add_rms_norm(shape, dtype):
             eps=eps,
         )
 
-    res_out, res_new_residual = flaggems_vllm.ops.fused_add_rms_norm(
+    res_out, res_new_residual = flaggems_vllm.fused_add_rms_norm(
         inp, residual, list(layer_shape), weight=weight, eps=eps
     )
 
