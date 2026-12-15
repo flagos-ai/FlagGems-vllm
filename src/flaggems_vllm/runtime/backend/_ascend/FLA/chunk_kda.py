@@ -180,30 +180,33 @@ _ASCEND_BT_ENV = "FLAGGEMS_ASCEND_KDA_BT"
 _FUSED_BT_CTX: list[bool] = [False]
 
 
-def _ascend_chunk_width() -> int:
+def _ascend_chunk_width(k: int | None = None, v: int | None = None) -> int:
     """Chunk width the Ascend KDA kernels tile with (override for tuning).
 
-    The fused-gate context (``_FUSED_BT_CTX``) widens this to 64 for K=V<=64:
-    the fused entry is the only caller whose accuracy gate covers the wider
-    tile (fused acc 12/12 at BT=64), and it is where the row time actually
-    matters (fused [1,8192,8,64] on this 910B4-1: 5.35 -> 3.30 ms fp16,
-    4.83 -> 2.97 ms bf16).  The plain forward serves callers with tight fp16
-    comparisons, where BT=64 drifts past the 5e-3 ratio (prod_tp16_4096_k64,
-    dense_512), so that path keeps the conservative 32.
+    K=V<=64 defaults to BT=64: the Gram kernel's cross-band exponent is now
+    folded into one ``exp2(anchor1 - g_c)`` so it no longer underflows at
+    BT=64 for saturated gates (the fp16 dense_512 / prod_tp16_4096_k64 drift
+    was a fp32 underflow in the old ``exp2(a1-a0)`` factor, not bf16 dot
+    rounding).  On the 910B4-1 this takes [1,8192,8,64] fp16 from 5.32 ms to
+    3.32 ms for both plain and cumulative-gate forward while the full 910B
+    accuracy matrix passes.  K or V > 64 keeps 32 because the prepare kernel's
+    live tiles at BT=64/K=128 overflow the 192 KiB UB of the 910B AIV.
     """
     if _FUSED_BT_CTX[0]:
         return 64
     raw = os.environ.get(_ASCEND_BT_ENV)
-    if not raw:
-        return _ASCEND_BT
-    try:
-        val = int(raw)
-    except ValueError:
-        return _ASCEND_BT
-    # The intra kernel evaluates the Gram matrices in two BT//2 sub-blocks;
-    # sub-blocks below 16 rows cannot feed tl.dot, so 16 is no longer a valid
-    # internal width (it maps back to the default).
-    return val if val in (32, 64) else _ASCEND_BT
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            val = _ASCEND_BT
+        # The intra kernel evaluates the Gram matrices in two BT//2 sub-blocks;
+        # sub-blocks below 16 rows cannot feed tl.dot, so 16 is no longer a
+        # valid internal width (it maps back to the default).
+        return val if val in (32, 64) else _ASCEND_BT
+    if k is not None and v is not None and k <= 64 and v <= 64:
+        return 64
+    return _ASCEND_BT
 
 
 # Neumann truncation order for (I+L)^-1 in _ascend_kda_fwd_intra_kernel.
@@ -680,13 +683,15 @@ if HAS_TLE_KDA:
 
                     b_reb0 = b_gc - b_anchor0
                     b_reb1 = b_gc - b_anchor1
-                    b_cross_corr = exp2(b_anchor1 - b_anchor0)
                     b_gq0 = tl.where(m_c[:, None] & in_sb0, exp2(b_reb0), 0.0)
                     b_gk0 = tl.where(m_c[:, None] & in_sb0, exp2(-b_reb0), 0.0)
                     b_gq1 = tl.where(m_c[:, None] & in_sb1, exp2(b_reb1), 0.0)
                     b_gk1 = tl.where(m_c[:, None] & in_sb1, exp2(-b_reb1), 0.0)
+                    # Fold the band-1 -> band-0 anchor shift into the exponent.
+                    # Multiplying by exp2(a1 - a0) underflows to zero at BT=64
+                    # for saturated gates (~230 log2), dropping the cross band.
                     b_gk0_corr = tl.where(
-                        m_c[:, None] & in_sb0, b_gk0 * b_cross_corr, 0.0
+                        m_c[:, None] & in_sb0, exp2(b_anchor1 - b_gc), 0.0
                     )
 
                     b_qg0_t = (b_qf * b_gq0).to(tl.bfloat16)
@@ -877,14 +882,12 @@ if HAS_TLE_KDA:
                 # exp2(+/-x) and cheaper than seven independent exp2 panels.
                 b_e0 = exp2(b_gc0 - b_a0)
                 b_e1 = exp2(b_gc1 - b_a1)
-                b_cross = exp2(b_a1 - b_a0)
                 b_qP0 = (b_q0 * b_e0).to(tl.bfloat16)
                 b_qP1 = (b_q1 * b_e1).to(tl.bfloat16)
                 b_kP0 = (b_k0 * b_e0).to(tl.bfloat16)
                 b_kP1 = (b_k1 * b_e1).to(tl.bfloat16)
-                b_kM0f = b_k0 / b_e0
-                b_kM0 = b_kM0f.to(tl.bfloat16)
-                b_kM10 = (b_kM0f * b_cross).to(tl.bfloat16)
+                b_kM0 = (b_k0 / b_e0).to(tl.bfloat16)
+                b_kM10 = (b_k0 * exp2(b_a1 - b_gc0)).to(tl.bfloat16)
                 b_kM11 = (b_k1 / b_e1).to(tl.bfloat16)
 
                 b_r0q = tl.dot(b_qP0, tl.trans(b_kM0), out_dtype=tl.float32)
@@ -1341,6 +1344,7 @@ if HAS_TLE_KDA:
         scale,
         T,
         NC,
+        NCHUNK,
         HV: tl.constexpr,
         K: tl.constexpr,
         V: tl.constexpr,
@@ -1349,66 +1353,69 @@ if HAS_TLE_KDA:
         IS_VARLEN: tl.constexpr,
     ):
         i_v = tl.program_id(0)
-        i_tc = tl.program_id(1)
         i_nh = tl.program_id(2)
-
-        if IS_VARLEN:
-            i_n = tl.load(chunk_indices + i_tc * 2).to(tl.int32)
-            i_t = tl.load(chunk_indices + i_tc * 2 + 1).to(tl.int32)
-            bos = tl.load(cu_seqlens + i_n).to(tl.int32)
-            eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
-            T = eos - bos
-            gid = i_tc
-        else:
-            i_n = i_nh // HV
-            bos = i_n * T
-            i_t = i_tc
-            gid = i_n * NC + i_t
         i_h = i_nh % HV
-
         o_t = tl.arange(0, BT)
         o_k = tl.arange(0, K)
         o_v = tl.arange(0, BV)
-        m_c = i_t * BT + o_t < T
         m_v = i_v * BV + o_v < V
+        i_tc = tl.program_id(1)
+        while i_tc < NCHUNK:
+            if IS_VARLEN:
+                i_n = tl.load(chunk_indices + i_tc * 2).to(tl.int32)
+                i_t = tl.load(chunk_indices + i_tc * 2 + 1).to(tl.int32)
+                bos = tl.load(cu_seqlens + i_n).to(tl.int32)
+                eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+                T_i = eos - bos
+                gid = i_tc
+            else:
+                i_n = i_nh // HV
+                bos = i_n * T
+                i_t = i_tc
+                T_i = T
+                gid = i_n * NC + i_tc
+            m_c = i_t * BT + o_t < T_i
 
-        p_ws = qg_ws + (gid.to(tl.int64) * HV + i_h) * BT * 3 * K
-        b_qg = tl.load(p_ws + o_t[:, None] * (3 * K) + o_k[None, :] + 2 * K)
-        b_v_new = tl.load(
-            v_new
-            + ((gid.to(tl.int64) * HV + i_h) * BT) * V
-            + o_t[:, None] * V
-            + (i_v * BV + o_v)[None, :],
-            mask=m_c[:, None] & m_v[None, :],
-            other=0.0,
-        )
-        b_Aqk = tl.load(
-            Aqk
-            + ((gid.to(tl.int64) * HV + i_h) * BT * BT)
-            + o_t[:, None] * BT
-            + o_t[None, :]
-        )
-        b_h = tl.load(
-            h_buf
-            + ((gid.to(tl.int64) * HV + i_h) * K + o_k[:, None]) * V
-            + (i_v * BV + o_v)[None, :],
-            mask=m_v[None, :],
-            other=0.0,
-        )
+            p_ws = qg_ws + (gid.to(tl.int64) * HV + i_h) * BT * 3 * K
+            b_qg = tl.load(p_ws + o_t[:, None] * (3 * K) + o_k[None, :] + 2 * K)
+            b_v_new = tl.load(
+                v_new
+                + ((gid.to(tl.int64) * HV + i_h) * BT) * V
+                + o_t[:, None] * V
+                + (i_v * BV + o_v)[None, :],
+                mask=m_c[:, None] & m_v[None, :],
+                other=0.0,
+            )
+            b_Aqk = tl.load(
+                Aqk
+                + ((gid.to(tl.int64) * HV + i_h) * BT * BT)
+                + o_t[:, None] * BT
+                + o_t[None, :]
+            )
+            b_h = tl.load(
+                h_buf
+                + ((gid.to(tl.int64) * HV + i_h) * K + o_k[:, None]) * V
+                + (i_v * BV + o_v)[None, :],
+                mask=m_v[None, :],
+                other=0.0,
+            )
 
-        b_qh = tl.dot(b_qg.to(tl.bfloat16), b_h.to(tl.bfloat16), out_dtype=tl.float32)
-        b_o = scale * b_qh + tl.dot(
-            b_Aqk.to(tl.bfloat16),
-            b_v_new.to(tl.bfloat16),
-            out_dtype=tl.float32,
-        )
+            b_qh = tl.dot(
+                b_qg.to(tl.bfloat16), b_h.to(tl.bfloat16), out_dtype=tl.float32
+            )
+            b_o = scale * b_qh + tl.dot(
+                b_Aqk.to(tl.bfloat16),
+                b_v_new.to(tl.bfloat16),
+                out_dtype=tl.float32,
+            )
 
-        o += ((bos + i_t * BT) * HV + i_h).to(tl.int64) * V
-        tl.store(
-            o + o_t[:, None] * (HV * V) + (i_v * BV + o_v)[None, :],
-            b_o.to(o.dtype.element_ty),
-            mask=m_c[:, None] & m_v[None, :],
-        )
+            o_ptr = o + ((bos + i_t * BT) * HV + i_h).to(tl.int64) * V
+            tl.store(
+                o_ptr + o_t[:, None] * (HV * V) + (i_v * BV + o_v)[None, :],
+                b_o.to(o.dtype.element_ty),
+                mask=m_c[:, None] & m_v[None, :],
+            )
+            i_tc += tl.num_programs(1)
 
     def _ascend_kda_fwd_output(
         ws,
@@ -1428,10 +1435,14 @@ if HAS_TLE_KDA:
         K = ws.shape[3] // 3
         bv = _pick_bv(K, V)
         o = torch.empty(v.shape[0], v.shape[1], HV, V, device=v.device, dtype=v.dtype)
+        n_v = triton.cdiv(V, bv)
+        total_chunks = NC if cu_seqlens is None else NC_global
+        n_bh = v.shape[0] * HV if cu_seqlens is None else HV
+        grid_tc = min(total_chunks, max(1, 65535 // max(1, n_v * n_bh)))
         if cu_seqlens is None:
-            grid = (triton.cdiv(V, bv), NC, v.shape[0] * HV)
+            grid = (n_v, grid_tc, n_bh)
         else:
-            grid = (triton.cdiv(V, bv), NC_global, HV)
+            grid = (n_v, grid_tc, HV)
         _ascend_kda_fwd_output_kernel[grid](
             qg_ws=ws,
             v_new=v_new,
@@ -1443,6 +1454,7 @@ if HAS_TLE_KDA:
             scale=scale,
             T=v.shape[1],
             NC=NC,
+            NCHUNK=total_chunks,
             HV=HV,
             K=K,
             V=V,
@@ -1480,7 +1492,7 @@ if HAS_TLE_KDA:
         # BT (only fp accumulation order changes), so a wider tile shortens the
         # serial scan without altering the contract. Any chunk_indices built
         # for the caller's width no longer describes our tiling, so rebuild it.
-        bt = _ascend_chunk_width()
+        bt = _ascend_chunk_width(q.shape[-1], v.shape[-1])
         if bt != chunk_size:
             chunk_indices = (
                 _prepare_chunk_indices(cu_seqlens, bt)
