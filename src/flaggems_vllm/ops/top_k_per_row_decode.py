@@ -28,7 +28,6 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.top_k_per_row_prefill import (
     FINAL_SELECT_RADIX,
-    FINAL_SELECT_RANK,
     _final_select_rank,
 )
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
@@ -1334,9 +1333,7 @@ def top_k_per_row_decode(
         NUM_STAGES_MERGE if num_stages_merge is None else num_stages_merge
     )
     final_select_mode = (
-        FINAL_SELECT_RADIX
-        if final_select_mode is None
-        else final_select_mode
+        FINAL_SELECT_RADIX if final_select_mode is None else final_select_mode
     )
     use_radix_final = vocab_size >= SORTING_ALGORITHM_THRESHOLD
     if HAS_TLE:

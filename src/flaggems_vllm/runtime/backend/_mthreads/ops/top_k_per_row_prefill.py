@@ -19,16 +19,16 @@ import triton
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.top_k_per_row_prefill import (
-    SamplingPolicy,
     NUM_BINS,
     NUM_FILNAL_ITEMS,
     NUM_THREADS_PER_BLOCK,
+    SamplingPolicy,
     _num_warps,
     _use_radix_final_for_prefill,
     candidate_capacity,
     should_sample,
-    top_k_per_row_sampled,
     tle_top_k_per_row_prefill,
+    top_k_per_row_sampled,
 )
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 

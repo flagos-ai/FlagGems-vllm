@@ -14,11 +14,9 @@
 
 from importlib import import_module
 
+from flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_decode import ensure_tle
+
 _generic = import_module("flaggems_vllm.ops.top_k_per_row_prefill")
-from flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_decode import (
-    ensure_tle,
-    status,
-)
 
 # Logical tile sizing is keyed to the vocabulary width on C550.  Narrow rows
 # favor fewer lanes (less synchronization and lower latency), while wide rows
