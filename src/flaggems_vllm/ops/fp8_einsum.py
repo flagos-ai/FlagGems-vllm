@@ -102,9 +102,9 @@ def fp8_einsum(
         return out
 
     if on_musa:
-        from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm import (
-            w8a8_block_fp8_bmm,
-        )
+        from flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum import _einsum_bmm
+
+        return _einsum_bmm(x, xs, y, ys, out)
     else:
         from flaggems_vllm.runtime.backend._nvidia.hopper.ops.w8a8_block_fp8_bmm import (
             w8a8_block_fp8_bmm,

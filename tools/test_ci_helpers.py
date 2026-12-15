@@ -59,12 +59,12 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
         self.assertEqual(benchmarks, [])
 
     def test_flaggems_environment_helper_triggers_preflight(self):
-        self.assertEqual(
-            select_tests.select_targets(
-                self.repo_root, ["tools/prepare-flaggems-ci-env.sh"]
-            ),
-            ("smoke", [], []),
-        )
+        for path in ("tools/install_flag_gems.sh", "tools/prepare-flaggems-ci-env.sh"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]),
+                    ("smoke", [], []),
+                )
 
     def test_unknown_operator_change_selects_all_tests(self):
         self.make_file("tests/test_first.py")
@@ -1363,71 +1363,59 @@ class ConftestDeviceProbeTest(unittest.TestCase):
             self.assertIn("2 passed", proc.stdout)
 
 
-class FlagGemsIndexProbeTest(unittest.TestCase):
-    def test_backends_yaml_flag_gems_indexes_end_with_slash(self):
+class InstallFlagGemsTest(TemporaryRepositoryTestCase):
+    def test_installers_use_only_daily_and_propagate_failure(self):
         import yaml
 
-        repo_root = Path(__file__).resolve().parents[1]
-        data = yaml.safe_load(
-            (repo_root / "src/flaggems_vllm/backends.yaml").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parents[1]
+        registry = yaml.safe_load(
+            (root / "src/flaggems_vllm/backends.yaml").read_text(encoding="utf-8")
         )
-        for key in ("flag_gems_index", "flag_gems_fallback_index"):
-            url = data[key]
-            self.assertTrue(url.endswith("/"), f"{key} must end with '/': {url!r}")
-
-    def test_setup_sh_index_probe_handles_404_without_trailing_slash(self):
-        import http.server
-        import re
-        import threading
-
-        repo_root = Path(__file__).resolve().parents[1]
-        setup_sh = (repo_root / "tools/setup.sh").read_text(encoding="utf-8")
-        match = re.search(
-            r"flag_gems_indexes_reachable\(\)\s*\{.*?<<'PY'.*?\n(.*?)\nPY\n\}",
-            setup_sh,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(
-            match,
-            "flag_gems_indexes_reachable() Python probe not found in tools/setup.sh",
-        )
-        probe_script = match.group(1)
-
-        class NexusLikeHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                status = 200 if self.path == "/simple/" else 404
-                self.send_response(status)
-                self.end_headers()
-
-            def log_message(self, format, *args):
-                return
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NexusLikeHandler)
-        port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            proc = subprocess.run(
-                [sys.executable, "-", f"http://127.0.0.1:{port}/simple"],
-                input=probe_script,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
-
-        unreachable = subprocess.run(
-            [sys.executable, "-", f"http://127.0.0.1:{port}/simple"],
-            input=probe_script,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertNotEqual(unreachable.returncode, 0)
+        daily = "https://resource.flagos.net/repository/flagos-pypi-daily/simple/"
+        for mode, index_arg, env_vars in (
+            (
+                "pip",
+                "--index-url",
+                ("PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "PIP_NO_INDEX"),
+            ),
+            ("uv", "--default-index", ("UV_INDEX", "UV_FIND_LINKS", "UV_NO_INDEX")),
+        ):
+            with self.subTest(mode=mode):
+                fake_installer = self.repo_root / mode
+                fake_installer.write_text(
+                    '#!/bin/bash\nprintf "%s\\n" "$@"\n'
+                    + "env | grep -E '^({})=' || true\n".format("|".join(env_vars))
+                    + "exit 42\n",
+                    encoding="utf-8",
+                )
+                fake_installer.chmod(0o755)
+                env = {
+                    **os.environ,
+                    **dict.fromkeys(env_vars, "https://mirror.invalid/simple"),
+                    "BASH_ENV": os.devnull,
+                    "PATH": str(self.repo_root) + os.pathsep + os.environ["PATH"],
+                    "DRY_RUN": "0",
+                    "FLAG_GEMS_VERSION": "",
+                }
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(root / "tools/install_flag_gems.sh"),
+                        mode,
+                        str(fake_installer),
+                    ],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 42, proc.stderr)
+                args = proc.stdout.splitlines()
+                self.assertEqual(args.count("install"), 1)
+                self.assertEqual(args[args.index(index_arg) + 1], daily)
+                self.assertIn("--no-deps", args)
+                self.assertIn(f"flag-gems=={registry['flag_gems_version']}", args)
+                self.assertNotIn("mirror.invalid", proc.stdout)
 
 
 if __name__ == "__main__":
