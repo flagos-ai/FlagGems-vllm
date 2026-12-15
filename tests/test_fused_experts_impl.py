@@ -274,7 +274,9 @@ def test_mthreads_small_batch_bf16_tiles(tokens, down):
     args = (a, b, c, 1 if down else 4, down)
     assert use_small_batch_bf16_tiles(*args, config, "MTT_S5000") == (1 <= tokens <= 30)
     assert not use_small_batch_bf16_tiles(*args, config, "MTT_S4000")
-    assert not use_small_batch_bf16_tiles(*args, dict(config, num_stages=3), "MTT_S5000")
+    assert not use_small_batch_bf16_tiles(
+        *args, dict(config, num_stages=3), "MTT_S5000"
+    )
     assert not use_small_batch_bf16_tiles(
         a, b[:32], c, 1 if down else 4, down, config, "MTT_S5000"
     )
