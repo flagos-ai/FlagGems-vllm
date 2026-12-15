@@ -37,6 +37,7 @@ def _prefill_copy(
     w_desc,
     writer,
     x_row,
+    x_col,
     w_row,
     cols_left,
     K_BLOCKS: tl.constexpr,
@@ -49,7 +50,7 @@ def _prefill_copy(
             for s in tl.static_range(2):
                 k = i * 2 + s
                 slot = writer.acquire(k)
-                tle.gpu.copy(x_desc, slot.x, (128, 128), (x_row, k * 128))
+                tle.gpu.copy(x_desc, slot.x, (128, 128), (x_row, x_col + k * 128))
                 for p in tl.static_range(SLICES):
                     if p == 0:
                         target = slot.w0
@@ -177,6 +178,7 @@ def _prefill_kernel(
     WIDTH: tl.constexpr,
     SLICES: tl.constexpr,
     SQUADS: tl.constexpr,
+    INTERLEAVED: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     num_m = tl.cdiv(T, 128)
@@ -234,7 +236,8 @@ def _prefill_kernel(
                     x_desc,
                     w_desc,
                     operands.writer(),
-                    group * T + m_tile * 128,
+                    m_tile * 128 if INTERLEAVED else group * T + m_tile * 128,
+                    group * K_BLOCKS * 128 if INTERLEAVED else 0,
                     group * N + n_tile * (WIDTH * SLICES),
                     N - n_tile * (WIDTH * SLICES),
                     K_BLOCKS,
@@ -248,17 +251,21 @@ def _prefill_kernel(
     )
 
 
-def prepare_prefill_bmm(activation, weight, act_scale, weight_scale, output):
+def prepare_prefill_bmm(
+    activation, weight, act_scale, weight_scale, output, *, interleaved=False
+):
     """Build the TME descriptors and launch arguments for the grouped projection."""
     groups, tokens, k = activation.shape
     rank = weight.shape[1]
-    # Short multi-group batches use narrower weight slices and two consumer squads.
-    width, slices, warps = (
-        (32, 5, 8) if tokens <= 128 and groups >= 16 else (128, 2, 16)
-    )
-    x = TensorDescriptor.from_tensor(
-        activation.view(groups * tokens, k), block_shape=[128, 128]
-    )
+    if interleaved:
+        # Einsum stores [token, group, K] but keeps scales group-major.
+        assert tokens == 128
+        x_view = activation.transpose(0, 1).view(tokens, groups * k)
+    else:
+        x_view = activation.view(groups * tokens, k)
+    short = tokens <= 128 and (interleaved or groups >= 16)
+    width, slices, warps = (32, 5, 8) if short else (128, 2, 16)
+    x = TensorDescriptor.from_tensor(x_view, block_shape=[128, 128])
     w = TensorDescriptor.from_tensor(
         weight.view(groups * rank, k), block_shape=[width, 128]
     )
@@ -334,4 +341,10 @@ def prepare_prefill_bmm(activation, weight, act_scale, weight_scale, output):
         SQUADS=warps // 4,
         **common,
     )
+    if interleaved:
+        args.update(
+            INTERLEAVED=True,
+            enable_backend_opt=True,
+            sqmma_descriptor_abi="native_mp31_sg16",
+        )
     return _prefill_kernel, (grid,), (x, w, act_scale, weight_scale, output), args

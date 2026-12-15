@@ -37,9 +37,10 @@ _MHC_PRE_MIX_PAD = tl.constexpr(32)
 _VENDOR = _device.vendor_name
 
 
-if _VENDOR == "mthreads":
-    # Has to be set before this module's kernels are first compiled.
-    os.environ.setdefault("TRITON_MUSA_ENABLE_LLC_OPT", "1")
+if _VENDOR == "mthreads" and os.environ.get("TRITON_MUSA_ENABLE_LLC_OPT") != "0":
+    _LLC_OPT = {"enable_llc_opt": True}
+else:
+    _LLC_OPT = {}
 
 
 _MHC_FN_CACHE: dict[int, tuple[weakref.ref, int, int, dict]] = {}
@@ -165,6 +166,7 @@ def _mhc_project(x_flat, fn, num_tokens, hc_hidden_size, hc_mult3, device):
         bt.stride(1),
         HC_MULT3=hc_mult3,
         BLOCK_N=block_n,
+        **_LLC_OPT,
     )
     return out
 
@@ -1963,6 +1965,7 @@ def mhc_pre(
                 hc_hidden_size,
                 K_SPLIT_LEN=hc_hidden_size // s4,
                 BLOCK_N=32,
+                **_LLC_OPT,
             )
             mhc_pre_sinkhorn_fuse_kernel[(num_tokens,)](
                 d_p,
@@ -1989,6 +1992,7 @@ def mhc_pre(
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
                 N_SPLITS=s4,
+                **_LLC_OPT,
             )
         elif variant == _MhcVariant.SPLIT_PASS:
 
@@ -2168,6 +2172,7 @@ def mhc_pre(
                 hc_post_mult_value=hc_post_mult_value,
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
+                **_LLC_OPT,
             )
         else:
 
@@ -2197,6 +2202,7 @@ def mhc_pre(
                 hc_post_mult_value=hc_post_mult_value,
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
+                **_LLC_OPT,
             )
 
     if hc_mult != 4:
@@ -2226,6 +2232,7 @@ def mhc_pre(
             hc_post_mult_value=hc_post_mult_value,
             sinkhorn_repeat=sinkhorn_repeat,
             HC=hc_mult,
+            **_LLC_OPT,
         )
 
     else:
