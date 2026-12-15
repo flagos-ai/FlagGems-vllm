@@ -16,7 +16,12 @@ import torch
 import flaggems_vllm as gems
 from baseline import quantize_and_insert_k_cache as workload
 
-_IS_NVIDIA = gems.vendor_name == "nvidia"
+# The vLLM Triton writer and reader use native FP8 casts unavailable on SM80.
+_USE_NATIVE_REFERENCE = (
+    gems.vendor_name == "nvidia"
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() >= (8, 9)
+)
 _VLLM_MUSA_REFERENCE = os.getenv(workload.MUSA_REFERENCE_ENV) == "vllm-musa"
 _CPU_FP8_REFERENCE = gems.vendor_name in ("metax", "hygon", "ascend")
 _TEST_DEVICE = gems.device
@@ -69,6 +74,10 @@ def _torch_reference_quantize_groups(values):
     amax = torch.fmax(amax, torch.tensor(1e-4))
     exponent = torch.ceil(torch.log2(amax / 448.0))
     scaled = values / torch.exp2(exponent)[..., None]
+    # NVIDIA Triton lowers clamp to min followed by max. NaN (including
+    # inf / inf) becomes +448, verified against the native CUDA writer.
+    if gems.vendor_name == "nvidia":
+        scaled = torch.nan_to_num(scaled, nan=448.0)
     # fmin/fmax implement the native non-propagating clamp semantics.
     quantized = torch.fmin(
         torch.fmax(scaled, torch.tensor(-448.0)), torch.tensor(448.0)
@@ -209,12 +218,12 @@ def _reference_threads():
     # Small CPU reference reductions/scatters suffer from large thread pools.
     # Scope the change to this module and restore it for unrelated tests.
     previous = torch.get_num_threads()
-    if not _IS_NVIDIA:
+    if not _USE_NATIVE_REFERENCE:
         torch.set_num_threads(1)
     try:
         yield
     finally:
-        if not _IS_NVIDIA:
+        if not _USE_NATIVE_REFERENCE:
             torch.set_num_threads(previous)
 
 
@@ -229,7 +238,7 @@ def native():
 
     op = (
         workload.native()
-        if _IS_NVIDIA
+        if _USE_NATIVE_REFERENCE
         else _torch_reference_quantize_and_insert_k_cache
     )
     if op is None:
@@ -376,7 +385,9 @@ def test_mathematical_reference_and_roundtrip(request):
     # Decode independently when testing the insertion kernel on these devices.
     gather = (
         _torch_reference_dequantize_and_gather_k_cache
-        if gems.vendor_name == "thead" or _CPU_FP8_REFERENCE
+        if gems.vendor_name == "thead"
+        or _CPU_FP8_REFERENCE
+        or (gems.vendor_name == "nvidia" and not _USE_NATIVE_REFERENCE)
         else gems.dequantize_and_gather_k_cache
     )
     gather(
@@ -746,7 +757,7 @@ VLLM032_REFERENCE_CASES = {
 
 
 def _upstream_gather(*args, **kwargs):
-    if not _IS_NVIDIA:
+    if not _USE_NATIVE_REFERENCE:
         return _torch_reference_dequantize_and_gather_k_cache(*args, **kwargs)
     # Keep vLLM imports lazy so accelerator availability can be checked first.
     from vllm.models.deepseek_v4.common.ops import dequantize_and_gather_k_cache
