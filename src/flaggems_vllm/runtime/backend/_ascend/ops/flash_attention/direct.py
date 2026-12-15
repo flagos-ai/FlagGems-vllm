@@ -32,6 +32,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.flash_attention.scheduling import
     effective_kv_splits,
     merge_request_list,
 )
+from flaggems_vllm.utils import tl_extra_shim
 
 # ---- body_task_queue ----
 
@@ -816,6 +817,9 @@ def _attention_task_direct(
     SM_N: tl.constexpr = 0,
     D: tl.constexpr = 256,
     BD: tl.constexpr = 256,
+    ALIBI=None,
+    ALIBI_BATCH_STRIDE: tl.constexpr = 0,
+    SOFTCAP_SCALE: tl.constexpr = None,
 ):
     SM_WIDTH: tl.constexpr = SM_N if SM_N else BS
     worker = worker.to(tl.int64)
@@ -849,6 +853,8 @@ def _attention_task_direct(
     headlocal = headstart + rr // qs
     head = kh * group + headlocal
     validq = (rr < qs * head_rows) & (headlocal < group) & (row < qlen)
+    if ALIBI is not None:
+        slopes = tl.load(ALIBI + batch * ALIBI_BATCH_STRIDE + head, validq, 0.0)
     dd = tl.arange(0, BD)
     if D == BD:
         q = tl.load(
@@ -920,12 +926,19 @@ def _attention_task_direct(
         sync_block_set("cube", "vector", 12, PIPE.PIPE_FIX, PIPE.PIPE_S)
         sync_block_wait("cube", "vector", 12, PIPE.PIPE_FIX, PIPE.PIPE_S)
         cols = begin + tl.arange(0, SM_WIDTH)
-        score = (
-            tl.load(
-                scratch + sm_offsets, cols[None, :] < begin + stack, 0, volatile=True
-            )
-            * SCALE
+        score = tl.load(
+            scratch + sm_offsets, cols[None, :] < begin + stack, 0, volatile=True
         )
+        # With softcap, the shared API supplies scale / cap and cap separately.
+        if SOFTCAP_SCALE is not None:
+            score = tl_extra_shim.tanh(score * SOFTCAP_SCALE)
+        score *= SCALE
+        if ALIBI is not None:
+            if CAUSAL:
+                score += slopes[:, None] * (cols - klen + 1)[None, :].to(tl.float32)
+            else:
+                distance = tl.abs(row[:, None] + klen - qlen - cols[None, :])
+                score -= slopes[:, None] * distance.to(tl.float32)
         keep = validq[:, None] & (cols[None, :] < begin + stack)
         if CAUSAL:
             keep &= cols[None, :] <= row[:, None] + klen - qlen
@@ -1052,6 +1065,9 @@ def ascend_attention_persistent(
     REQUEST_LIST: tl.constexpr = False,
     D: tl.constexpr = 256,
     BD: tl.constexpr = 256,
+    ALIBI=None,
+    ALIBI_BATCH_STRIDE: tl.constexpr = 0,
+    SOFTCAP_SCALE: tl.constexpr = None,
 ):
     worker = tl.program_id(0)
     workers = tl.num_programs(0)
@@ -1126,6 +1142,9 @@ def ascend_attention_persistent(
                     CONTIG_K,
                     D=D,
                     BD=BD,
+                    ALIBI=ALIBI,
+                    ALIBI_BATCH_STRIDE=ALIBI_BATCH_STRIDE,
+                    SOFTCAP_SCALE=SOFTCAP_SCALE,
                 )
             cursor = (cursor + ntiles) % workers
 

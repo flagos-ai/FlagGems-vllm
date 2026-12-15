@@ -1096,6 +1096,13 @@ def mha_varlan_fwd_opt(
                 triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"]),
             )
 
+        # D192 also pads to 256. A 64-row tile exceeds the 910B unified buffer.
+        if (
+            flaggems_vllm.vendor_name == "ascend"
+            and is_paged
+            and head_size in (192, 256)
+        ):
+            cfg_params["BLOCK_M"] = min(cfg_params["BLOCK_M"], 32)
         cfg_params.update(heuristic_pipeline_options(cfg, args))
 
         logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
