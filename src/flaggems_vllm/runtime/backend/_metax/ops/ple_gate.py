@@ -15,7 +15,7 @@ def _sum2_combine(ak, aq, bk, bq):
 
 
 @triton.jit
-def _ple_gate_norm_kernel(
+def _ple_gate_kernel(
     key_ptr,
     value_ptr,
     hidden_ptr,
@@ -114,12 +114,12 @@ def _ple_gate_norm_kernel(
         tl.store(normed_ptr + o1, normed1)
 
 
-def launch_ple_gate_norm(
+def launch_ple_gate(
     key, query, value, key_weight, query_weight, conv_weight, gated, normalized, eps
 ):
-    logger.debug("GEMS_METAX PLE_GATE_NORM")
+    logger.debug("GEMS_METAX PLE_GATE")
     tokens, branches, hidden = key.shape
-    _ple_gate_norm_kernel[(tokens, branches)](
+    _ple_gate_kernel[(tokens, branches)](
         key,
         value,
         query,

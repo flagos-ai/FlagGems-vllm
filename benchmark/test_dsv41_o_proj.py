@@ -24,7 +24,7 @@ large ones two; see ``dsv41_o_proj``.
 
 Hygon: no matching native path. vllm_hcu (HYGON-AI/vllm-plugin-das) runs this
 projection in BF16 without quantization, and its FP8 branch is unreachable on
-the ROCm-type HCU platform. MThreads compares the timed
+the ROCm-type HCU platform. Ascend and MThreads compare the timed
 per-128 FP8 weight workload to the H800 record supplied with ``--base-data``.
 Use ``--mode kernel --warmup 25 --iter 100`` for its no-graph median protocol.
 
@@ -83,10 +83,11 @@ def is_fp8_nvidia():
 
 HOPPER = is_hopper()
 FP8_GPU = is_fp8_nvidia()
+ASCEND = VENDOR == "ascend" and torch.npu.is_available()
 HYGON = VENDOR == "hygon" and torch.cuda.is_available()
 METAX = VENDOR == "metax" and torch.cuda.is_available()
 MTHREADS = VENDOR == "mthreads" and torch.musa.is_available()
-SUPPORTED = FP8_GPU or HYGON or METAX or MTHREADS
+SUPPORTED = FP8_GPU or ASCEND or HYGON or METAX or MTHREADS
 
 
 def _deep_gemm_jit_available():
@@ -133,7 +134,8 @@ def _make_inputs(num_tokens, n_groups, hpg, rank, device, seed=0, *, bf16_weight
     )
     pos = torch.randint(0, MAX_POSITION, (num_tokens,), device=device)
     csc = _make_cos_sin_cache(device)
-    weight = torch.randn(n_groups * rank, k, device=device) / math.sqrt(k)
+    weight_device = "cpu" if ASCEND and not bf16_weight else device
+    weight = torch.randn(n_groups * rank, k, device=weight_device) / math.sqrt(k)
     if bf16_weight:
         return (
             attn_out,
@@ -143,6 +145,10 @@ def _make_inputs(num_tokens, n_groups, hpg, rank, device, seed=0, *, bf16_weight
             None,
         )
     w, ws = _per_block_cast_to_fp8(weight)
+    if ASCEND:
+        # The 910B cannot cast to E4M3. Transfer the encoded payload as bytes.
+        w = w.view(torch.uint8).to(device).view(torch.float8_e4m3fn)
+        ws = ws.to(device)
     return (
         attn_out,
         pos,
@@ -280,7 +286,9 @@ class Dsv41OProjBenchmark(base.Benchmark):
         self.scaling_dtype = (
             torch.int8 if (HYGON or METAX) and not bf16_weight else None
         )
-        if MTHREADS:
+        if ASCEND:
+            self.scaling_dtype = torch.bfloat16
+        elif MTHREADS:
             self.scaling_dtype = torch.float8_e4m3fn
         self.set_gems(_gems_wrapper)
 
@@ -302,6 +310,18 @@ class Dsv41OProjBenchmark(base.Benchmark):
             flaggems_vllm.runtime.torch_device_fn.synchronize()
             yield inputs
 
+    def get_latency(self, op, *args, **kwargs):
+        if ASCEND and base.Config.mode == base.consts.BenchMode.KERNEL:
+            # The H800 record measures elapsed device time. The two prefill
+            # streams overlap, so summing individual kernel durations overcounts.
+            return triton.testing.do_bench(
+                lambda: op(*args, **kwargs),
+                warmup=base.Config.warm_up,
+                rep=base.Config.repetition,
+                return_mode="median",
+            )
+        return super().get_latency(op, *args, **kwargs)
+
     def get_tflops(self, op, *args, **kwargs):
         attn_out, _, _, w3, _ = args
         g, n, k = w3.shape
@@ -312,7 +332,7 @@ class Dsv41OProjBenchmark(base.Benchmark):
 @pytest.mark.skipif(
     not SUPPORTED,
     reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
-    "8.9+), Hygon DCU, MetaX or MThreads GPU",
+    "8.9+), Ascend NPU, Hygon DCU, MetaX or MThreads GPU",
 )
 def test_perf_dsv41_o_proj(monkeypatch):
     if HAS_VLLM:
