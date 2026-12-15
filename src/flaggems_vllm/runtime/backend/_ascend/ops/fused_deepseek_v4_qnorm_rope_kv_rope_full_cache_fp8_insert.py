@@ -311,6 +311,7 @@ def ascend_fused_deepseek_v4_kv_rope_full_cache_fp8_insert_kernel_kv(
     fp8_scale,
     cache_block_size: tl.constexpr,
     k_cache_stride0,
+    k_cache_stride1,
     pid_offset,
     total_programs,
 ):
@@ -330,7 +331,7 @@ def ascend_fused_deepseek_v4_kv_rope_full_cache_fp8_insert_kernel_kv(
             kv_block = kv_slot // cache_block_size
             kv_in_block = kv_slot % cache_block_size
             kv_cache_token = (
-                k_cache + kv_block * k_cache_stride0 + kv_in_block * HEAD_DIM
+                k_cache + kv_block * k_cache_stride0 + kv_in_block * k_cache_stride1
             )
             kv_scale = 1.0 / tl.load(fp8_scale).to(tl.float32)
 
@@ -379,14 +380,31 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
     apply_q_norm: bool = True,
 ):
     """Apply Q norm/RoPE and KV RoPE, then store external-scale E4M3 bytes."""
+    named_tensors = (
+        ("q", q),
+        ("kv", kv),
+        ("q_fp8", q_fp8),
+        ("k_cache", k_cache),
+        ("slot_mapping", slot_mapping),
+        ("position_ids", position_ids),
+        ("cos_sin_cache", cos_sin_cache),
+        ("fp8_scale", fp8_scale),
+        ("q_fp8_scale_inv", q_fp8_scale_inv),
+    )
+    for name, tensor in named_tensors:
+        assert isinstance(tensor, torch.Tensor), f"{name} must be a torch.Tensor"
+        assert tensor.device.type == "npu", f"{name} must be an NPU tensor"
+        assert tensor.device == q.device, f"{name} must be on the same device as q"
+
     assert q.dim() == 3 and q.shape[2] == 512
     num_tokens, num_heads, _ = q.shape
     assert q.is_contiguous() and kv.is_contiguous() and q_fp8.is_contiguous()
     assert q.dtype == kv.dtype and q.dtype in (torch.float16, torch.bfloat16)
     assert kv.shape == (num_tokens, 512) and q_fp8.shape == q.shape
     assert q_fp8.dtype == k_cache.dtype == torch.uint8
-    assert k_cache.is_contiguous() and k_cache.dim() == 3
+    assert k_cache.dim() == 3 and k_cache.stride(2) == 1
     assert k_cache.shape[1:] == (cache_block_size, 512)
+    assert isinstance(cache_block_size, int) and cache_block_size > 0
     assert slot_mapping.dim() == 1 and slot_mapping.is_contiguous()
     assert slot_mapping.dtype == torch.int64
     assert slot_mapping.numel() <= num_tokens
@@ -441,6 +459,7 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
             fp8_scale,
             cache_block_size,
             k_cache.stride(0),
+            k_cache.stride(1),
             pid_offset,
             num_tokens_insert,
             num_stages=1,
