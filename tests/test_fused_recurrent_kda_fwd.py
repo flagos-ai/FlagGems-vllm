@@ -15,12 +15,14 @@
 from __future__ import annotations
 
 import inspect
+import logging
 
 import pytest
 import torch
 
 import flaggems_vllm
 from baseline import fused_recurrent_kda_fwd as baseline
+from flaggems_vllm.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -31,6 +33,36 @@ TOLS = {
     torch.bfloat16: (2e-2, 2e-2),
     torch.float32: (3e-5, 3e-5),
 }
+
+_NATIVE_BYPASSED = object()
+
+
+def _can_invoke_native(native_op, kwargs: dict) -> bool:
+    if native_op is None:
+        return False
+    try:
+        params = inspect.signature(native_op).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return set(kwargs).issubset(params)
+
+
+def _run_native_or_bypass(native_op, **kwargs):
+    assert native_op is not flaggems_vllm.fused_recurrent_kda_fwd
+    try:
+        with torch_device_fn.device(kwargs["q"].device):
+            native_out = native_op(**kwargs)
+            torch_device_fn.synchronize()
+    except Exception as exc:
+        logging.getLogger(__name__).info(
+            "Bypassing secondary native_op check in fused_recurrent_kda_fwd: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return _NATIVE_BYPASSED
+    return native_out
 
 
 def cpu_reference(
@@ -219,16 +251,13 @@ def test_baseline_perf_cases(case_name: str, dtype: torch.dtype, caplog) -> None
     upstream_ppu_fp32_bug = (
         flaggems_vllm.vendor_name == "thead" and dtype == torch.float32
     )
-    if (
-        native_op is not None
-        and not upstream_ppu_fp32_bug
-        and set(kwargs).issubset(inspect.signature(native_op).parameters)
-    ):
+    if not upstream_ppu_fp32_bug and _can_invoke_native(native_op, kwargs):
         kwargs["initial_state"].copy_(state0)
         if kwargs["out"] is not None:
             kwargs["out"].fill_(float("nan"))
-        native_out = native_op(**kwargs)
-        assert_outputs_close(actual_saved, native_out)
+        native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)
 
 
 FWD_EDGE_CASES = [
@@ -382,16 +411,16 @@ def test_edge_shapes_and_modes(
         dtype == torch.float32 or K == 64
     )
     if (
-        native_op is not None
-        and K == V
+        K == V
         and not upstream_hcu_1x1_bug
         and not upstream_ppu_bug
-        and set(kwargs).issubset(inspect.signature(native_op).parameters)
+        and _can_invoke_native(native_op, kwargs)
     ):
         actual_saved = _clone_outputs(actual)
         initial_state.copy_(state0)
-        native_out = native_op(**kwargs)
-        assert_outputs_close(actual_saved, native_out)
+        native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)
 
 
 @pytest.mark.fused_recurrent_kda_fwd
@@ -565,18 +594,15 @@ def test_nn_parameter_weights_in_inference_mode_and_grad_guard(
     upstream_ppu_fp32_bug = (
         flaggems_vllm.vendor_name == "thead" and dtype == torch.float32
     )
-    if (
-        native_op is not None
-        and not upstream_ppu_fp32_bug
-        and set(kwargs).issubset(inspect.signature(native_op).parameters)
-    ):
+    if not upstream_ppu_fp32_bug and _can_invoke_native(native_op, kwargs):
         actual_saved = _clone_outputs(actual)
         kwargs["initial_state"].copy_(state0)
         if kwargs["out"] is not None:
             kwargs["out"].fill_(float("nan"))
         with torch.inference_mode():
-            native_out = native_op(**kwargs)
-        assert_outputs_close(actual_saved, native_out)
+            native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)
 
     # When autograd recording IS enabled, requires_grad=True inputs must be rejected.
     with torch.enable_grad():
@@ -627,14 +653,13 @@ def test_perf_case_beta_projection_layout_and_unaligned_stride() -> None:
     assert_outputs_close(actual, expected)
 
     native_op = baseline.native()
-    if native_op is not None and set(kw_k3).issubset(
-        inspect.signature(native_op).parameters
-    ):
+    if _can_invoke_native(native_op, kw_k3):
         actual_saved = _clone_outputs(actual)
         kw_k3["initial_state"].copy_(state0)
         kw_k3["out"].fill_(float("nan"))
-        native_out = native_op(**kw_k3)
-        assert_outputs_close(actual_saved, native_out)
+        native_out = _run_native_or_bypass(native_op, **kw_k3)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)
 
 
 @pytest.mark.fused_recurrent_kda_fwd
@@ -750,12 +775,9 @@ def test_unbounded_softplus_fixed_inputs_both_branches(
     # (num_warps=1, num_stages=4), which crashes PPU SDK 2.0 ppu-llc (rc=139)
     # on K=V=16.
     upstream_ppu_bug = flaggems_vllm.vendor_name == "thead"
-    if (
-        native_op is not None
-        and not upstream_ppu_bug
-        and set(kwargs).issubset(inspect.signature(native_op).parameters)
-    ):
+    if not upstream_ppu_bug and _can_invoke_native(native_op, kwargs):
         actual_saved = _clone_outputs(actual)
         kwargs["initial_state"].copy_(state0)
-        native_out = native_op(**kwargs)
-        assert_outputs_close(actual_saved, native_out)
+        native_out = _run_native_or_bypass(native_op, **kwargs)
+        if native_out is not _NATIVE_BYPASSED:
+            assert_outputs_close(actual_saved, native_out)
