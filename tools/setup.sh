@@ -582,7 +582,8 @@ probe_flagos_index() {
   if [ "${DRY_RUN}" = "1" ] || [ "${NO_VENV}" != "1" ] || [ -z "${probe_url}" ]; then
     return 0
   fi
-  "${PYTHON_BIN}" - "${probe_url}" <<'PY' || die "cannot reach FlagOS package index: ${probe_url}"
+  local probe_out=""
+  probe_out="$("${PYTHON_BIN}" - "${probe_url}" <<'PY'
 import os
 import socket
 import sys
@@ -615,13 +616,33 @@ for _attempt in range(2):
     except Exception as exc:
         last_error = exc
 
+direct_error = None
+if active_proxies and host:
+    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with direct_opener.open(url, timeout=10) as resp:
+            _ = resp.status
+        print(f"BYPASS_PROXY:{host}")
+        sys.exit(0)
+    except Exception as exc:
+        direct_error = exc
+
 print(
     f"FlagOS index probe failed for {url} "
-    f"(resolved={ips}, active_proxy_vars={active_proxies}, error={last_error})",
+    f"(resolved={ips}, active_proxy_vars={active_proxies}, error={last_error}"
+    + (f", direct_error={direct_error}" if direct_error is not None else "")
+    + ")",
     file=sys.stderr,
 )
 sys.exit(1)
 PY
+)" || die "cannot reach FlagOS package index: ${probe_url}"
+  if [[ "${probe_out}" == BYPASS_PROXY:* ]]; then
+    local bypass_host="${probe_out#BYPASS_PROXY:}"
+    warn "${bypass_host} is unreachable via HTTP(S) proxy; bypassing proxy via no_proxy/NO_PROXY"
+    export no_proxy="${no_proxy:+${no_proxy},}${bypass_host}"
+    export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${bypass_host}"
+  fi
 }
 
 # In --no-venv mode inside vendor images, keep preinstalled packages (for
