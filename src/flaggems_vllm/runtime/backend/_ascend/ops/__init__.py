@@ -246,6 +246,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.trace_replay import apply_trace_tokens
+from flaggems_vllm.runtime.backend._ascend.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.try_low_latency_gemm import (
     try_low_latency_gemm,
 )
@@ -374,6 +377,7 @@ __all__ = [
     "top_k_top_p",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
+    "triton_reshape_and_cache_flash",
     "try_low_latency_gemm",
     "unpack_seq_triton",
     "v2_apply_penalties",
