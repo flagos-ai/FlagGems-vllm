@@ -468,9 +468,9 @@ jobs:
             export PIP_INDEX_URL="${best_index}"
           fi
           if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
-            # The image has no flag-gems. --no-venv keeps its torch, Triton
-            # and vLLM and only adds flag-gems, this repository and the test
-            # dependencies.
+            # --no-venv keeps the image's torch and vLLM, uninstalls any old
+            # compiler/flag-gems first, installs only flag-gems, FlagTree (or
+            # Triton on NVIDIA), this repo, and missing lightweight helpers.
             bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
           else
             # The image already ships a vendor-patched torch/triton/vLLM stack
@@ -502,7 +502,7 @@ jobs:
               ("packaging", "packaging"),
               ("pybind11", "pybind11"),
               ("yaml", "PyYAML>=6.0"),
-              ("sqlalchemy", "sqlalchemy"),
+              ("sqlalchemy", "sqlalchemy>=1.4.31,<2.1"),
               ("pytest", "pytest>=7.1.0"),
               ("scipy", "scipy>=1.14,<1.18.0"),
               ("einops", "einops>=0.6"),
