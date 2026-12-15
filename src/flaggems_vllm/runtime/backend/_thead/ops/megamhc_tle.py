@@ -21,45 +21,6 @@ def _acquire_ready(address, expected):
 
 
 @triton.jit
-def _post_async(
-    x,
-    residual,
-    weights,
-    comb,
-    output,
-    squares,
-    row,
-    comb_stride_token,
-    comb_stride_src,
-    comb_stride_dst,
-    shared_buffer,
-    H: tl.constexpr,
-    ROWS: tl.constexpr,
-    RAW_POST: tl.constexpr,
-):
-    address = tle.gpu.local_ptr(shared_buffer, (0,)).to(tl.uint64).to(tl.uint32)
-    tle.raw.call(
-        RAW_POST.value,
-        [
-            x.to(tl.uint64),
-            residual.to(tl.uint64),
-            weights.to(tl.uint64),
-            comb.to(tl.uint64),
-            output.to(tl.uint64),
-            squares.to(tl.uint64),
-            row.to(tl.uint64),
-            tl.cast(comb_stride_token, tl.uint64),
-            tl.cast(comb_stride_src, tl.uint64),
-            tl.cast(comb_stride_dst, tl.uint64),
-            address,
-            tl.full((), H, tl.uint32),
-            tl.full((), ROWS, tl.uint32),
-        ],
-        output_indices=[],
-    )
-
-
-@triton.jit
 def _post(
     X,
     Residual,
@@ -541,21 +502,31 @@ def mega_mhc_pipeline(
                         scope=tle.gpu.smem,
                         layout=None,
                     )
-                    _post_async(
-                        X,
-                        Residual,
-                        Post,
-                        Comb,
-                        NewResidual,
-                        SumSq,
-                        row_start,
-                        comb_stride_token,
-                        comb_stride_src,
-                        comb_stride_dst,
-                        shared_buffer,
-                        H,
-                        ROWS_PER_JOB,
-                        RAW_POST,
+                    # Keep the Raw region in the CTA entry function so its
+                    # memory pipeline is visible to the kernel optimizer.
+                    address = (
+                        tle.gpu.local_ptr(shared_buffer, (0,))
+                        .to(tl.uint64)
+                        .to(tl.uint32)
+                    )
+                    tle.raw.call(
+                        RAW_POST.value,
+                        [
+                            X.to(tl.uint64),
+                            Residual.to(tl.uint64),
+                            Post.to(tl.uint64),
+                            Comb.to(tl.uint64),
+                            NewResidual.to(tl.uint64),
+                            SumSq.to(tl.uint64),
+                            row_start.to(tl.uint64),
+                            tl.cast(comb_stride_token, tl.uint64),
+                            tl.cast(comb_stride_src, tl.uint64),
+                            tl.cast(comb_stride_dst, tl.uint64),
+                            address,
+                            tl.full((), H, tl.uint32),
+                            tl.full((), ROWS_PER_JOB, tl.uint32),
+                        ],
+                        output_indices=[],
                     )
                 else:
                     for step in tl.range(
