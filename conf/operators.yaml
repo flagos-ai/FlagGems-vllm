@@ -3048,7 +3048,7 @@ ops:
   cpp: '4.0'
 - id: reshape_and_cache_flash_strided
   description: Write unquantized keys and values into independently strided paged
-    cache views on Sunrise PTPU.
+    cache views, including combined K/V storage views.
   for:
   - reshape_and_cache_flash_strided
   labels:

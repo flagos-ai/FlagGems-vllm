@@ -118,6 +118,14 @@ MARLIN_BENCHMARKS = {
 
 # Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
+    "src/flaggems_vllm/ops/reshape_and_cache_flash.py": [
+        "tests/test_reshape_and_cache_flash.py",
+        "tests/test_reshape_and_cache_flash_layouts.py",
+    ],
+    "src/flaggems_vllm/ops/reshape_and_cache_flash_strided.py": [
+        "tests/test_reshape_and_cache_flash_strided.py",
+        "tests/test_reshape_and_cache_flash_layouts.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
