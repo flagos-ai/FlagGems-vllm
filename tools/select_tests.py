@@ -54,6 +54,7 @@ ENV_SMOKE_TRIGGER_FILES = {
     "tools/select_backends.py",
     "tools/select_ci_backends.py",
     "tools/select_tests.py",
+    "tools/install_flag_gems.sh",
     "tools/setup.sh",
     "tools/source_env_bash.sh",
 }

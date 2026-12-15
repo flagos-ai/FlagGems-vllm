@@ -19,46 +19,28 @@ policy of the pair-split fast path; these tests pin their invariants without
 requiring an Ascend device.
 """
 
-import importlib.util
-import sys
-from pathlib import Path
-
 import pytest
 
-import flaggems_vllm
-
-
-def _load_rotary_module():
-    """Load the Ascend rotary module without its ``ops`` package.
-
-    ``_ascend/ops/__init__.py`` imports every Ascend op, and several of them
-    need ``triton.language.extra.cann``. Loading the file directly keeps these
-    pure-Python checks running on every backend.
-    """
-    name = "flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = (
-        Path(flaggems_vllm.__file__).parent
-        / "runtime"
-        / "backend"
-        / "_ascend"
-        / "ops"
-        / "rotary_embedding.py"
+# The Ascend ops package imports ``triton.language.extra.cann``, which only the
+# Ascend Triton ships. Mark the tests skipped instead of failing collection on
+# other backends. A module-level skip would leave no collected items, and
+# pytest then exits with status 5, which fails the CI target.
+try:
+    from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
+        _MAX_BLOCK_T,
+        _half_pad,
+        _pick_block_t,
+        _pick_head_group,
     )
-    spec = importlib.util.spec_from_file_location(
-        "_flaggems_vllm_ascend_rotary_embedding", path
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
+    _ASCEND_OPS_AVAILABLE = True
+except ImportError:
+    _ASCEND_OPS_AVAILABLE = False
 
-_rotary = _load_rotary_module()
-_MAX_BLOCK_T = _rotary._MAX_BLOCK_T
-_half_pad = _rotary._half_pad
-_pick_block_t = _rotary._pick_block_t
-_pick_head_group = _rotary._pick_head_group
+pytestmark = pytest.mark.skipif(
+    not _ASCEND_OPS_AVAILABLE,
+    reason="Ascend ops need triton.language.extra.cann",
+)
 
 HEAD_DIMS = [64, 96, 128, 256, 512, 1024]
 TOKENS = [1, 2, 8, 128, 4096, 262144, 1048576]
