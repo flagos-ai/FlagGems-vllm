@@ -38,7 +38,12 @@ try:
 except ImportError:
     tle = None
 import yaml
+from triton.language.extra import libdevice
 
+from flaggems_vllm.ops.fused_moe import (
+    _int8_quantize_per_token_triton,
+    _round_to_int8_even,
+)
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.runtime.backend._metax.ops.moe_sum import moe_sum
@@ -952,8 +957,9 @@ def _metax_pair_fused_moe_kernel(
     PAIR_GATE_UP_DOT: tl.constexpr,
     FUSE_SILU: tl.constexpr,
     WARP_SPECIALIZE: tl.constexpr = False,
+    INT8_ACCUMULATOR: tl.constexpr = False,
 ):
-    """MC550 plain-half GEMM1 kernel for paired gate/up projection."""
+    """MC550 GEMM1 kernel for paired gate/up projection."""
     pid = tl.program_id(axis=0)
     N_out = N // 2
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
@@ -1009,7 +1015,10 @@ def _metax_pair_fused_moe_kernel(
         + offs_k[:, None] * stride_bk
         + offs_pair_bn[None, :] * stride_bn
     )
-    pair_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N * 2), dtype=tl.float32)
+    pair_acc = tl.zeros(
+        (BLOCK_SIZE_M, BLOCK_SIZE_N * 2),
+        dtype=tl.int32 if INT8_ACCUMULATOR else tl.float32,
+    )
     for k in tl.range(0, tl.cdiv(K, BLOCK_SIZE_K), warp_specialize=WARP_SPECIALIZE):
         if K_DIVISIBLE_BY_BLOCK_K:
             a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
@@ -1036,6 +1045,19 @@ def _metax_pair_fused_moe_kernel(
         pair_acc += tl.dot(a, b_pair)
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_pair_ptrs += BLOCK_SIZE_K * stride_bk
+
+    if use_int8_w8a8:
+        a_scale = tl.load(
+            a_scale_ptr + (offs_token // top_k) * stride_asm,
+            mask=token_mask,
+            other=0.0,
+        )
+        b_scale_pair = tl.load(
+            b_scale_ptr + off_experts * stride_bse + offs_pair_bn * stride_bsn,
+            mask=offs_pair_bn < N,
+            other=0.0,
+        )
+        pair_acc = pair_acc * a_scale[:, None] * b_scale_pair[None, :]
 
     if HAS_BIAS:
         pair_bias_ptrs = (
@@ -2043,6 +2065,95 @@ def get_moe_wna16_block_config(
         return {"BLOCK_SIZE_N": block_size_n, "BLOCK_SIZE_K": block_size_k}
 
 
+# Measured C550 INT8 W8A8 stage configs: M, E, N, K, topk, GEMM stage.
+_METAX_INT8_CONFIGS = {
+    (1036, 256, 256, 2048, 8, "gemm1"): (128, 128, 4, 4, 4, "cpasync", False),
+    (1036, 256, 2048, 128, 8, "gemm2"): (128, 64, 4, 4, 4, "cpasync", False),
+    (4108, 256, 256, 2048, 8, "gemm1"): (128, 256, 4, 4, 4, "cpasync", False),
+    (4108, 256, 2048, 128, 8, "gemm2"): (128, 64, 4, 4, 4, "cpasync", False),
+    (4435, 256, 256, 2048, 8, "gemm1"): (128, 128, 1, 4, 4, "cpasync", False),
+    (4435, 256, 2048, 128, 8, "gemm2"): (128, 64, 4, 4, 4, "cpasync", False),
+    (13422, 256, 256, 2048, 8, "gemm1"): (128, 128, 1, 4, 4, "cpasync", False),
+    (13422, 256, 2048, 128, 8, "gemm2"): (128, 64, 4, 4, 4, "cpasync", False),
+    (16384, 256, 256, 2048, 8, "gemm1"): (128, 256, 4, 4, 4, "cpasync", False),
+    (16384, 256, 2048, 128, 8, "gemm2"): (128, 64, 8, 4, 4, "cpasync", False),
+    (1036, 256, 1024, 2048, 8, "gemm1"): (128, 128, 1, 4, 4, "cpasync", False),
+    (1036, 256, 2048, 512, 8, "gemm2"): (128, 128, 4, 4, 4, "cpasync", False),
+    (4108, 256, 1024, 2048, 8, "gemm1"): (128, 256, 4, 4, 4, "cpasync", False),
+    (4108, 256, 2048, 512, 8, "gemm2"): (128, 128, 4, 4, 4, "cpasync", False),
+    (4435, 256, 1024, 2048, 8, "gemm1"): (128, 256, 4, 4, 4, "cpasync", False),
+    (4435, 256, 2048, 512, 8, "gemm2"): (128, 128, 4, 4, 4, "cpasync", False),
+    (13422, 256, 1024, 2048, 8, "gemm1"): (128, 256, 4, 4, 4, "cpasync", False),
+    (13422, 256, 2048, 512, 8, "gemm2"): (128, 128, 4, 4, 4, "cpasync", False),
+    (16384, 256, 1024, 2048, 8, "gemm1"): (128, 256, 4, 4, 4, "cpasync", False),
+    (16384, 256, 2048, 512, 8, "gemm2"): (128, 128, 4, 4, 4, "cpasync", False),
+    (4, 8, 28672, 4096, 2, "gemm1"): (64, 128, 1, 4, 4, "cpasync", False),
+    (4, 8, 4096, 14336, 2, "gemm2"): (64, 128, 1, 4, 4, "cpasync", False),
+    (16, 8, 28672, 4096, 2, "gemm1"): (64, 128, 1, 4, 4, "cpasync", False),
+    (16, 8, 4096, 14336, 2, "gemm2"): (64, 128, 1, 4, 4, "cpasync", False),
+    (128, 8, 28672, 4096, 2, "gemm1"): (128, 128, 1, 4, 4, "cpasync", False),
+    (128, 8, 4096, 14336, 2, "gemm2"): (64, 128, 4, 4, 4, "cpasync", False),
+    (256, 8, 28672, 4096, 2, "gemm1"): (128, 128, 1, 4, 4, "cpasync", False),
+    (256, 8, 4096, 14336, 2, "gemm2"): (128, 128, 4, 4, 4, "cpasync", False),
+    (512, 8, 28672, 4096, 2, "gemm1"): (128, 128, 1, 4, 4, "cpasync", False),
+    (512, 8, 4096, 14336, 2, "gemm2"): (128, 128, 1, 8, 2, "basic", False),
+    (64, 8, 28672, 4096, 2, "gemm1"): (128, 128, 4, 4, 4, "cpasync", False),
+    (64, 8, 4096, 14336, 2, "gemm2"): (64, 128, 8, 4, 4, "cpasync", False),
+    (16, 256, 4096, 7168, 8, "gemm1"): (64, 128, 1, 4, 4, "basic", False),
+    (16, 256, 7168, 2048, 8, "gemm2"): (64, 128, 1, 4, 2, "cpasync", False),
+    (64, 256, 4096, 7168, 8, "gemm1"): (64, 128, 1, 4, 4, "basic", False),
+    (64, 256, 7168, 2048, 8, "gemm2"): (64, 128, 1, 4, 2, "cpasync", False),
+    (128, 256, 4096, 7168, 8, "gemm1"): (64, 128, 1, 4, 4, "basic", False),
+    (128, 256, 7168, 2048, 8, "gemm2"): (64, 128, 1, 4, 2, "cpasync", False),
+    (256, 256, 4096, 7168, 8, "gemm1"): (64, 128, 1, 4, 4, "basic", False),
+    (256, 256, 7168, 2048, 8, "gemm2"): (64, 128, 1, 4, 2, "cpasync", False),
+    (8192, 256, 8192, 4096, 8, "gemm1"): (128, 128, 8, 8, 2, "basic", False),
+    (8192, 256, 4096, 4096, 8, "gemm2"): (128, 256, 8, 4, 4, "cpasync", False),
+}
+
+
+def _get_metax_int8_config(M, E, N, K, topk, gemm_stage):
+    key = (M, E, N, K, topk, gemm_stage)
+    selection = _METAX_INT8_CONFIGS.get(key)
+    if selection is None:
+        return {}
+    block_n, block_k, group_m, warps, stages, pipeline, pair = selection
+    config = {
+        "BLOCK_SIZE_N": block_n,
+        "BLOCK_SIZE_K": block_k,
+        "GROUP_SIZE_M": group_m,
+        "num_warps": warps,
+        "num_stages": stages,
+        "pipeline": pipeline,
+        "PAIR_GATE_UP_DOT": pair,
+    }
+    if key in (
+        (16, 256, 7168, 2048, 8, "gemm2"),
+        (64, 256, 7168, 2048, 8, "gemm2"),
+        (128, 256, 7168, 2048, 8, "gemm2"),
+        (256, 256, 7168, 2048, 8, "gemm2"),
+    ):
+        config["SWAP_AB"] = True
+    if key in (
+        (16, 256, 7168, 2048, 8, "gemm2"),
+        (64, 256, 7168, 2048, 8, "gemm2"),
+        (128, 256, 7168, 2048, 8, "gemm2"),
+        (256, 256, 7168, 2048, 8, "gemm2"),
+    ):
+        config["scenario"] = "unroll"
+    elif key in (
+        (4435, 256, 2048, 128, 8, "gemm2"),
+        (512, 8, 28672, 4096, 2, "gemm1"),
+        (512, 8, 4096, 14336, 2, "gemm2"),
+        (16, 256, 4096, 7168, 8, "gemm1"),
+        (64, 256, 4096, 7168, 8, "gemm1"),
+        (128, 256, 4096, 7168, 8, "gemm1"),
+        (256, 256, 4096, 7168, 8, "gemm1"),
+    ):
+        config["scenario"] = "storeCoalesce"
+    return config
+
+
 def _generic_get_default_config(
     M: int,
     E: int,
@@ -2219,6 +2330,8 @@ def _generic_get_default_config(
             "num_warps": num_warps,
             "num_stages": num_stages,
         }
+    if dtype == "int8_w8a8":
+        config.update(_get_metax_int8_config(M, E, N, K, topk, gemm_stage))
     return config
 
 
@@ -2226,6 +2339,7 @@ def _get_config_dtype_str(
     dtype: Optional[torch.dtype] = None,
     use_fp8_w8a8: bool = False,
     use_fp8_w8a16: bool = False,
+    use_int8_w8a8: bool = False,
     use_int8_w8a16: bool = False,
     use_int4_w4a16: bool = False,
     ocp_mx_scheme: str | None = None,
@@ -2235,6 +2349,8 @@ def _get_config_dtype_str(
         return "fp8_w8a8"
     elif use_fp8_w8a16:
         return "fp8_w8a16"
+    elif use_int8_w8a8:
+        return "int8_w8a8"
     elif use_int8_w8a16:
         return "int8_w8a16"
     elif use_int4_w4a16:
@@ -2415,6 +2531,77 @@ def _fp8_quantize(
             return A_q, scale.view(1)
 
 
+@triton.jit
+def _metax_int8_quantize_rows_kernel(
+    input_ptr,
+    output_ptr,
+    scale_ptr,
+    M,
+    K: tl.constexpr,
+    stride_im: tl.constexpr,
+    stride_ik: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rows = (pid * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    cols = tl.arange(0, BLOCK_K).to(tl.int64)
+    row_mask = rows < M
+    x = tl.load(
+        input_ptr + rows[:, None] * stride_im + cols[None, :] * stride_ik,
+        mask=row_mask[:, None] & (cols[None, :] < K),
+        other=0.0,
+    ).to(tl.float32)
+    valid = row_mask[:, None] & (cols[None, :] < K)
+    eps = tl.full((), 1e-10, tl.float32).to(input_ptr.dtype.element_ty).to(tl.float32)
+    if input_ptr.dtype.element_ty == tl.bfloat16:
+        # Nonnegative FP32 bit patterns sort numerically, with NaNs above
+        # infinity. One integer max therefore propagates NaNs without a
+        # second reduction. Masked lanes were already loaded as zero.
+        bits = tl.max(tl.abs(x).to(tl.int32, bitcast=True), axis=1)
+        peak = bits.to(tl.float32, bitcast=True)
+        scale = tl.where(peak < eps, eps, peak) * (1.0 / 127.0)
+        quotient = tl.div_rn(x, scale[:, None])
+        # The row scale bounds finite quotients to [-127, 127].
+        q = libdevice.rint(tl.where(quotient == quotient, quotient, 0.0)).to(tl.int8)
+    else:
+        amax = tl.max(tl.where(valid, tl.abs(x), 0.0), axis=1)
+        nan_term = tl.sum(tl.where(valid & (x != x), x, 0.0), axis=1)
+        amax = tl.maximum(amax, eps) + nan_term
+        scale = amax * tl.full((), 1.0 / 127.0, tl.float32)
+        q = _round_to_int8_even(tl.div_rn(x, scale[:, None]))
+    tl.store(
+        output_ptr + rows[:, None] * K + cols[None, :],
+        q,
+        mask=valid,
+    )
+    tl.store(scale_ptr + rows, scale, mask=row_mask)
+
+
+def _metax_int8_quantize_rows(A: torch.Tensor):
+    M, K = A.shape
+    A_q = torch.empty((M, K), device=A.device, dtype=torch.int8)
+    scale = torch.empty((M, 1), device=A.device, dtype=torch.float32)
+    block_k = triton.next_power_of_2(K)
+    block_m = max(1, 2048 // block_k)
+    warps = 4
+    if A.dtype == torch.bfloat16:
+        warps = max(2, block_k // 1024)
+    _metax_int8_quantize_rows_kernel[(triton.cdiv(M, block_m),)](
+        A,
+        A_q,
+        scale,
+        M,
+        K,
+        A.stride(0),
+        A.stride(1),
+        BLOCK_K=block_k,
+        BLOCK_M=block_m,
+        num_warps=warps,
+    )
+    return A_q, scale
+
+
 def _int8_quantize(
     A: torch.Tensor,
     A_scale: Optional[torch.Tensor],
@@ -2449,12 +2636,15 @@ def _int8_quantize(
 
     elif per_act_token:
         A_flat = A.reshape(-1, A.size(-1))
-        amax = A_flat.abs().amax(dim=-1, keepdim=True).clamp(min=eps).to(torch.float32)
-        scale = amax / int8_max
-        A_q = (A_flat.float() / scale).round().clamp(int8_min, int8_max).to(torch.int8)
-        A_q = A_q.reshape(A.shape)
-        scale = scale.reshape(A.shape[:-1] + (1,))
-        return A_q, scale
+        if A_flat.size(1) <= 512 or (
+            A_flat.dtype == torch.bfloat16
+            and A_flat.size(0) >= 1024
+            and A_flat.size(1) in (2048, 4096)
+        ):
+            A_q, scale = _metax_int8_quantize_rows(A_flat)
+        else:
+            A_q, scale = _int8_quantize_per_token_triton(A_flat)
+        return A_q.reshape(A.shape), scale.reshape(A.shape[:-1] + (1,))
 
     else:
         assert A_scale is not None, "int8 per-tensor requires A_scale"
@@ -2560,8 +2750,8 @@ def fused_moe_kernel_gptq_awq(
     expert_ids_ptr,
     num_tokens_post_padded_ptr,
     # Matrix dimensions
-    N: tl.constexpr,
-    K: tl.constexpr,
+    N,
+    K,
     EM,
     num_valid_tokens,
     # The stride variables represent how much to increase the ptr by when
@@ -2900,9 +3090,20 @@ def fused_moe_kernel(
     PAIR_GATE_UP_DOT: tl.constexpr,
     FUSE_SILU: tl.constexpr,
     WARP_SPECIALIZE: tl.constexpr = False,
+    INT8_ACCUMULATOR: tl.constexpr = False,
+    QWEN_GATE_UP: tl.constexpr = False,
 ):
     """Fused MoE kernel: token × expert GEMM with quantization support and optional SiLU fusion."""
-    # Map pid to C block (grouped ordering for L2 reuse)
+    # Static strides let the C550 mixed pipeline specialize the two K loops.
+    # The launcher verifies the packed Qwen layout before enabling this.
+    if QWEN_GATE_UP:
+        N = 1024
+        K = 2048
+        stride_am = 2048
+        stride_bn = 2048
+        stride_be = 1024 * 2048
+        stride_cm = 512
+        stride_bse = 1024
     pid = tl.program_id(axis=0)
     # Adjust N for FUSE_SILU. If fused, the actual output dimension is N // 2
     N_out = N // 2 if FUSE_SILU else N
@@ -3070,8 +3271,10 @@ def fused_moe_kernel(
 
         # Pass 1: Sequential execution of gate projection to minimize peak register pressure.
         a_ptrs = a_base + offs_k[None, :] * stride_ak
-        acc_gate = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-
+        acc_gate = tl.zeros(
+            (BLOCK_SIZE_M, BLOCK_SIZE_N),
+            dtype=tl.int32 if INT8_ACCUMULATOR else tl.float32,
+        )
         for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
             # Eliminate masking overhead when K is perfectly aligned with BLOCK_SIZE_K.
             if K_DIVISIBLE_BY_BLOCK_K:
@@ -3124,8 +3327,10 @@ def fused_moe_kernel(
 
         # Pass 2: Sequential up projection; operand A is reloaded with high L1 hit rate.
         a_ptrs = a_base + offs_k[None, :] * stride_ak
-        acc_up = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-
+        acc_up = tl.zeros(
+            (BLOCK_SIZE_M, BLOCK_SIZE_N),
+            dtype=tl.int32 if INT8_ACCUMULATOR else tl.float32,
+        )
         for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
             # Apply mask elimination during the up projection stage.
             if K_DIVISIBLE_BY_BLOCK_K:
@@ -3234,10 +3439,16 @@ def fused_moe_kernel(
             bias_ptrs = b_bias_ptr + off_experts * stride_bbe + offs_bn * stride_bbn
             bias = tl.load(bias_ptrs, mask=(offs_bn < N_out), other=0.0)
 
-        # Accumulate C block in fp32
-        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        # Accumulate C block in the native dot accumulator type.
+        accumulator = tl.zeros(
+            (BLOCK_SIZE_M, BLOCK_SIZE_N),
+            dtype=tl.int32 if INT8_ACCUMULATOR else tl.float32,
+        )
         if SWAP_AB:
-            accumulator_nm = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
+            accumulator_nm = tl.zeros(
+                (BLOCK_SIZE_N, BLOCK_SIZE_M),
+                dtype=tl.int32 if INT8_ACCUMULATOR else tl.float32,
+            )
 
         for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
             # Eliminate masking overhead when K is perfectly aligned with BLOCK_SIZE_K.
@@ -3330,6 +3541,456 @@ def fused_moe_kernel(
     if not N_DIVISIBLE_BY_BLOCK_N:
         c_mask = c_mask & (offs_cn[None, :] < N_out)
     tl.store(c_ptrs, accumulator, mask=c_mask)
+
+
+@triton.jit
+def _metax_int8_adaptive_tile_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    a_scale_ptr,
+    b_scale_ptr,
+    topk_weights_ptr,
+    sorted_token_ids_ptr,
+    pid_m,
+    pid_n,
+    expert,
+    N,
+    K,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    stride_asm,
+    stride_bse,
+    stride_bsn,
+    ALIGN_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+    top_k: tl.constexpr,
+    compute_type: tl.constexpr,
+    K_DIVISIBLE_BY_BLOCK_K: tl.constexpr,
+    N_DIVISIBLE_BY_BLOCK_N: tl.constexpr,
+    FUSE_SILU: tl.constexpr,
+):
+    N_out = N // 2 if FUSE_SILU else N
+    offs_m = tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + pid_m * ALIGN_SIZE_M + offs_m).to(
+        tl.int64
+    )
+    token_mask = offs_token < num_valid_tokens
+    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+    n_mask = offs_n < N_out
+    if expert == -1:
+        value = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    else:
+        offs_k = tl.arange(0, BLOCK_SIZE_K)
+        a_ptrs = (
+            a_ptr
+            + (offs_token[:, None] // top_k) * stride_am
+            + offs_k[None, :] * stride_ak
+        )
+        b_base = b_ptr + expert * stride_be
+        b_gate_ptrs = b_base + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        if FUSE_SILU:
+            b_up_ptrs = (
+                b_base
+                + offs_k[:, None] * stride_bk
+                + (offs_n[None, :] + N_out) * stride_bn
+            )
+        acc_gate = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.int32)
+        if FUSE_SILU:
+            acc_up = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.int32)
+        for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+            k_remaining = K - k * BLOCK_SIZE_K
+            if K_DIVISIBLE_BY_BLOCK_K:
+                a = tl.load(a_ptrs, mask=token_mask[:, None], other=0)
+                b_gate = tl.load(b_gate_ptrs, mask=n_mask[None, :], other=0)
+                if FUSE_SILU:
+                    b_up = tl.load(b_up_ptrs, mask=n_mask[None, :], other=0)
+            else:
+                a = tl.load(
+                    a_ptrs,
+                    mask=token_mask[:, None] & (offs_k[None, :] < k_remaining),
+                    other=0,
+                )
+                b_gate = tl.load(
+                    b_gate_ptrs,
+                    mask=(offs_k[:, None] < k_remaining) & n_mask[None, :],
+                    other=0,
+                )
+                if FUSE_SILU:
+                    b_up = tl.load(
+                        b_up_ptrs,
+                        mask=(offs_k[:, None] < k_remaining) & n_mask[None, :],
+                        other=0,
+                    )
+            acc_gate = tl.dot(a, b_gate, acc_gate, out_dtype=tl.int32)
+            if FUSE_SILU:
+                acc_up = tl.dot(a, b_up, acc_up, out_dtype=tl.int32)
+            a_ptrs += BLOCK_SIZE_K * stride_ak
+            b_gate_ptrs += BLOCK_SIZE_K * stride_bk
+            if FUSE_SILU:
+                b_up_ptrs += BLOCK_SIZE_K * stride_bk
+
+        a_scale = tl.load(
+            a_scale_ptr + (offs_token // top_k) * stride_asm,
+            mask=token_mask,
+            other=0.0,
+        )
+        b_scale_gate = tl.load(
+            b_scale_ptr + expert * stride_bse + offs_n * stride_bsn,
+            mask=n_mask,
+            other=0.0,
+        )
+        gate = acc_gate.to(tl.float32) * a_scale[:, None] * b_scale_gate[None, :]
+        if FUSE_SILU:
+            b_scale_up = tl.load(
+                b_scale_ptr + expert * stride_bse + (offs_n + N_out) * stride_bsn,
+                mask=n_mask,
+                other=0.0,
+            )
+            up = acc_up.to(tl.float32) * a_scale[:, None] * b_scale_up[None, :]
+            value = gate * tl.sigmoid(gate) * up
+        else:
+            value = gate
+        if MUL_ROUTED_WEIGHT:
+            moe_weight = tl.load(
+                topk_weights_ptr + offs_token, mask=token_mask, other=0.0
+            )
+            value *= moe_weight[:, None]
+    c_ptrs = c_ptr + offs_token[:, None] * stride_cm + offs_n[None, :] * stride_cn
+    tl.store(c_ptrs, value.to(compute_type), mask=token_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit
+def _metax_int8_adaptive_moe_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    a_scale_ptr,
+    b_scale_ptr,
+    topk_weights_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    stride_asm,
+    stride_bse,
+    stride_bsn,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+    top_k: tl.constexpr,
+    compute_type: tl.constexpr,
+    K_DIVISIBLE_BY_BLOCK_K: tl.constexpr,
+    N_DIVISIBLE_BY_BLOCK_N: tl.constexpr,
+    FUSE_SILU: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    N_out = N // 2 if FUSE_SILU else N
+    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(N_out, BLOCK_SIZE_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+        return
+
+    offs_m = tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_SIZE_M + offs_m).to(
+        tl.int64
+    )
+    valid_count = tl.sum((offs_token < num_valid_tokens).to(tl.int32), axis=0)
+    expert = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    if BLOCK_SIZE_M > 32 and valid_count <= 32:
+        if valid_count <= 16:
+            _metax_int8_adaptive_tile_kernel(
+                a_ptr,
+                b_ptr,
+                c_ptr,
+                a_scale_ptr,
+                b_scale_ptr,
+                topk_weights_ptr,
+                sorted_token_ids_ptr,
+                pid_m,
+                pid_n,
+                expert,
+                N,
+                K,
+                num_valid_tokens,
+                stride_am,
+                stride_ak,
+                stride_be,
+                stride_bk,
+                stride_bn,
+                stride_cm,
+                stride_cn,
+                stride_asm,
+                stride_bse,
+                stride_bsn,
+                BLOCK_SIZE_M,
+                16,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                MUL_ROUTED_WEIGHT,
+                top_k,
+                compute_type,
+                K_DIVISIBLE_BY_BLOCK_K,
+                N_DIVISIBLE_BY_BLOCK_N,
+                FUSE_SILU,
+            )
+        else:
+            _metax_int8_adaptive_tile_kernel(
+                a_ptr,
+                b_ptr,
+                c_ptr,
+                a_scale_ptr,
+                b_scale_ptr,
+                topk_weights_ptr,
+                sorted_token_ids_ptr,
+                pid_m,
+                pid_n,
+                expert,
+                N,
+                K,
+                num_valid_tokens,
+                stride_am,
+                stride_ak,
+                stride_be,
+                stride_bk,
+                stride_bn,
+                stride_cm,
+                stride_cn,
+                stride_asm,
+                stride_bse,
+                stride_bsn,
+                BLOCK_SIZE_M,
+                32,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+                MUL_ROUTED_WEIGHT,
+                top_k,
+                compute_type,
+                K_DIVISIBLE_BY_BLOCK_K,
+                N_DIVISIBLE_BY_BLOCK_N,
+                FUSE_SILU,
+            )
+    elif BLOCK_SIZE_M > 64 and valid_count <= 64:
+        _metax_int8_adaptive_tile_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            a_scale_ptr,
+            b_scale_ptr,
+            topk_weights_ptr,
+            sorted_token_ids_ptr,
+            pid_m,
+            pid_n,
+            expert,
+            N,
+            K,
+            num_valid_tokens,
+            stride_am,
+            stride_ak,
+            stride_be,
+            stride_bk,
+            stride_bn,
+            stride_cm,
+            stride_cn,
+            stride_asm,
+            stride_bse,
+            stride_bsn,
+            BLOCK_SIZE_M,
+            64,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            MUL_ROUTED_WEIGHT,
+            top_k,
+            compute_type,
+            K_DIVISIBLE_BY_BLOCK_K,
+            N_DIVISIBLE_BY_BLOCK_N,
+            FUSE_SILU,
+        )
+    else:
+        _metax_int8_adaptive_tile_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            a_scale_ptr,
+            b_scale_ptr,
+            topk_weights_ptr,
+            sorted_token_ids_ptr,
+            pid_m,
+            pid_n,
+            expert,
+            N,
+            K,
+            num_valid_tokens,
+            stride_am,
+            stride_ak,
+            stride_be,
+            stride_bk,
+            stride_bn,
+            stride_cm,
+            stride_cn,
+            stride_asm,
+            stride_bse,
+            stride_bsn,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+            MUL_ROUTED_WEIGHT,
+            top_k,
+            compute_type,
+            K_DIVISIBLE_BY_BLOCK_K,
+            N_DIVISIBLE_BY_BLOCK_N,
+            FUSE_SILU,
+        )
+
+
+@triton.jit
+def _metax_int8_routed_gemv_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    a_scale_ptr,
+    b_scale_ptr,
+    topk_weights_ptr,
+    expert_ids_ptr,
+    N,
+    K,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    stride_asm,
+    stride_bse,
+    stride_bsn,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+    top_k: tl.constexpr,
+    compute_type: tl.constexpr,
+    K_DIVISIBLE_BY_BLOCK_K: tl.constexpr,
+    N_DIVISIBLE_BY_BLOCK_N: tl.constexpr,
+    FUSE_SILU: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    N_out = N // 2 if FUSE_SILU else N
+    num_pid_n = tl.cdiv(N_out, BLOCK_SIZE_N)
+    token = pid // num_pid_n
+    pid_n = pid % num_pid_n
+    if token >= num_valid_tokens:
+        return
+
+    expert = tl.load(expert_ids_ptr + token).to(tl.int64)
+    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+    n_mask = offs_n < N_out
+    if expert == -1:
+        c_ptrs = c_ptr + token * stride_cm + offs_n * stride_cn
+        tl.store(
+            c_ptrs,
+            tl.zeros((BLOCK_SIZE_N,), dtype=compute_type),
+            mask=n_mask,
+        )
+        return
+
+    a_row = token // top_k
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_ptrs = a_ptr + a_row * stride_am + offs_k * stride_ak
+    b_base = b_ptr + expert * stride_be
+    acc_gate = tl.zeros((BLOCK_SIZE_N,), dtype=tl.int32)
+    if FUSE_SILU:
+        acc_up = tl.zeros((BLOCK_SIZE_N,), dtype=tl.int32)
+
+    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        k_remaining = K - k * BLOCK_SIZE_K
+        if K_DIVISIBLE_BY_BLOCK_K:
+            a = tl.load(a_ptrs).to(tl.int32)
+            b_gate = tl.load(
+                b_base + offs_n[:, None] * stride_bn + offs_k[None, :] * stride_bk,
+                mask=n_mask[:, None],
+                other=0,
+            ).to(tl.int32)
+            if FUSE_SILU:
+                b_up = tl.load(
+                    b_base
+                    + (offs_n[:, None] + N_out) * stride_bn
+                    + offs_k[None, :] * stride_bk,
+                    mask=n_mask[:, None],
+                    other=0,
+                ).to(tl.int32)
+        else:
+            a = tl.load(a_ptrs, mask=offs_k < k_remaining, other=0).to(tl.int32)
+            b_gate = tl.load(
+                b_base + offs_n[:, None] * stride_bn + offs_k[None, :] * stride_bk,
+                mask=n_mask[:, None] & (offs_k[None, :] < k_remaining),
+                other=0,
+            ).to(tl.int32)
+            if FUSE_SILU:
+                b_up = tl.load(
+                    b_base
+                    + (offs_n[:, None] + N_out) * stride_bn
+                    + offs_k[None, :] * stride_bk,
+                    mask=n_mask[:, None] & (offs_k[None, :] < k_remaining),
+                    other=0,
+                ).to(tl.int32)
+        acc_gate += tl.sum(a[None, :] * b_gate, axis=1)
+        if FUSE_SILU:
+            acc_up += tl.sum(a[None, :] * b_up, axis=1)
+        a_ptrs += BLOCK_SIZE_K * stride_ak
+        b_base += BLOCK_SIZE_K * stride_bk
+
+    a_scale = tl.load(a_scale_ptr + a_row * stride_asm)
+    b_scale_gate = tl.load(
+        b_scale_ptr + expert * stride_bse + offs_n * stride_bsn,
+        mask=n_mask,
+        other=0.0,
+    )
+    gate = acc_gate.to(tl.float32) * a_scale * b_scale_gate
+    if FUSE_SILU:
+        b_scale_up = tl.load(
+            b_scale_ptr + expert * stride_bse + (offs_n + N_out) * stride_bsn,
+            mask=n_mask,
+            other=0.0,
+        )
+        up = acc_up.to(tl.float32) * a_scale * b_scale_up
+        value = gate * tl.sigmoid(gate) * up
+    else:
+        value = gate
+    if MUL_ROUTED_WEIGHT:
+        value *= tl.load(topk_weights_ptr + token)
+
+    c_ptrs = c_ptr + token * stride_cm + offs_n * stride_cn
+    tl.store(c_ptrs, value.to(compute_type), mask=n_mask)
 
 
 def invoke_fused_moe_wna16_triton_kernel(
@@ -3501,7 +4162,11 @@ def invoke_fused_moe_triton_kernel(
         BLOCK_SIZE_K = min(BLOCK_SIZE_K, min(block_shape[0], block_shape[1]))
 
     swap_AB = config.pop("SWAP_AB", False)
-    pair_gate_up_dot = config.pop("PAIR_GATE_UP_DOT", False)
+    pair_gate_up_dot = config.pop("PAIR_GATE_UP_DOT", False) and FUSE_SILU
+    if use_int8_w8a8:
+        pair_gate_up_dot = (
+            pair_gate_up_dot and per_channel_quant and block_shape is None
+        )
     layout_tune = config.pop("LAYOUT_TUNE", False)
     config["WARP_SPECIALIZE"] = config.get("WARP_SPECIALIZE", False)
     # Force disable SWAP_AB in fusion mode
@@ -3657,7 +4322,131 @@ def invoke_fused_moe_triton_kernel(
         N_DIVISIBLE_BY_BLOCK_N=(actual_N % config["BLOCK_SIZE_N"] == 0),
         PAIR_GATE_UP_DOT=pair_gate_up_dot,
         FUSE_SILU=FUSE_SILU,
+        INT8_ACCUMULATOR=(
+            use_int8_w8a8
+            and per_channel_quant
+            and block_shape is None
+            and B.size(2) * 128 * 128 <= 2**31 - 1
+        ),
         **config,
+    )
+
+
+def invoke_metax_int8_adaptive_moe_kernel(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    A_scale: torch.Tensor,
+    B_scale: torch.Tensor,
+    topk_weights: Optional[torch.Tensor],
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    mul_routed_weight: bool,
+    top_k: int,
+    config: dict[str, Any],
+    compute_type: tl.dtype,
+    FUSE_SILU: bool,
+) -> None:
+    block_m = config["BLOCK_SIZE_M"]
+    block_n = config["BLOCK_SIZE_N"]
+    block_k = config["BLOCK_SIZE_K"]
+    actual_N = B.size(1) // 2 if FUSE_SILU else B.size(1)
+    EM = sorted_token_ids.size(0)
+    if A.size(0) < block_m:
+        EM = min(EM, A.size(0) * top_k * block_m)
+    grid = (triton.cdiv(EM, block_m) * triton.cdiv(actual_N, block_n),)
+    _metax_int8_adaptive_moe_kernel[grid](
+        A,
+        B,
+        C,
+        A_scale,
+        B_scale,
+        topk_weights,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        B.size(1),
+        B.size(2),
+        EM,
+        A.size(0) * top_k,
+        A.stride(0),
+        A.stride(1),
+        B.stride(0),
+        B.stride(2),
+        B.stride(1),
+        C.stride(1),
+        C.stride(2),
+        A_scale.stride(0),
+        B_scale.stride(0),
+        B_scale.stride(1),
+        BLOCK_SIZE_M=block_m,
+        BLOCK_SIZE_N=block_n,
+        BLOCK_SIZE_K=block_k,
+        GROUP_SIZE_M=config["GROUP_SIZE_M"],
+        MUL_ROUTED_WEIGHT=mul_routed_weight,
+        top_k=top_k,
+        compute_type=compute_type,
+        K_DIVISIBLE_BY_BLOCK_K=(B.size(2) % block_k == 0),
+        N_DIVISIBLE_BY_BLOCK_N=(actual_N % block_n == 0),
+        FUSE_SILU=FUSE_SILU,
+        num_warps=config["num_warps"],
+        num_stages=config["num_stages"],
+        pipeline=config.get("pipeline", "basic"),
+        scenario=config.get("scenario", ""),
+    )
+
+
+def invoke_metax_int8_routed_gemv_kernel(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    A_scale: torch.Tensor,
+    B_scale: torch.Tensor,
+    topk_weights: Optional[torch.Tensor],
+    expert_ids: torch.Tensor,
+    mul_routed_weight: bool,
+    top_k: int,
+    compute_type: tl.dtype,
+    FUSE_SILU: bool,
+) -> None:
+    N, K = B.size(1), B.size(2)
+    actual_N = N // 2 if FUSE_SILU else N
+    block_n = 64
+    block_k = 128
+    grid = (A.size(0) * top_k * triton.cdiv(actual_N, block_n),)
+    _metax_int8_routed_gemv_kernel[grid](
+        A,
+        B,
+        C,
+        A_scale,
+        B_scale,
+        topk_weights,
+        expert_ids,
+        N,
+        K,
+        A.size(0) * top_k,
+        A.stride(0),
+        A.stride(1),
+        B.stride(0),
+        B.stride(2),
+        B.stride(1),
+        C.stride(1),
+        C.stride(2),
+        A_scale.stride(0),
+        B_scale.stride(0),
+        B_scale.stride(1),
+        BLOCK_SIZE_N=block_n,
+        BLOCK_SIZE_K=block_k,
+        MUL_ROUTED_WEIGHT=mul_routed_weight,
+        top_k=top_k,
+        compute_type=compute_type,
+        K_DIVISIBLE_BY_BLOCK_K=(K % block_k == 0),
+        N_DIVISIBLE_BY_BLOCK_N=(actual_N % block_n == 0),
+        FUSE_SILU=FUSE_SILU,
+        num_warps=4,
+        num_stages=2,
+        pipeline="cpasync",
     )
 
 
@@ -3712,6 +4501,60 @@ def dispatch_fused_moe_kernel(
             use_int4_w4a16,
             block_shape,
         )
+    elif (
+        use_int8_w8a8
+        and per_channel_quant
+        and block_shape is None
+        and B_bias is None
+        and not direct_sum
+        and sorted_token_ids is not None
+        and config["BLOCK_SIZE_M"] > 16
+        and not (B.size(0) == 8 and A.size(0) == 64)
+        and A.size(0) * top_k <= 16 * B.size(0)
+        and not config.get("SWAP_AB", False)
+        and B.size(2) * 128 * 128 <= 2**31 - 1
+    ):
+        invoke_metax_int8_adaptive_moe_kernel(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config,
+            compute_type,
+            FUSE_SILU,
+        )
+    elif (
+        use_int8_w8a8
+        and per_channel_quant
+        and block_shape is None
+        and B_bias is None
+        and not direct_sum
+        and sorted_token_ids is None
+        and B.size(0) == 256
+        and A.size(0) <= 4
+        and (B.size(1), B.size(2)) in ((4096, 7168), (7168, 2048))
+        and B.size(2) * 128 * 128 <= 2**31 - 1
+    ):
+        invoke_metax_int8_routed_gemv_kernel(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            topk_weights,
+            expert_ids,
+            mul_routed_weight,
+            top_k,
+            compute_type,
+            FUSE_SILU,
+        )
     else:
         invoke_fused_moe_triton_kernel(
             A,
@@ -3736,6 +4579,150 @@ def dispatch_fused_moe_kernel(
             B_bias,
             FUSE_SILU=FUSE_SILU,
         )
+
+
+@triton.jit
+def _metax_qwen_int8_down_kernel(
+    a,
+    b,
+    c,
+    a_scale,
+    b_scale,
+    sorted_ids,
+    expert_ids,
+    padded,
+    routes,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    K: tl.constexpr = 128
+    # The grid is rounded to whole groups. The padded count bounds the
+    # active tiles even when the last group contains fewer than GROUP_M.
+    pid = tl.program_id(0)
+    tiles_n: tl.constexpr = 2048 // BLOCK_N
+    tile_m = pid // (tiles_n * GROUP_M) * GROUP_M + pid % GROUP_M
+    if tile_m * BLOCK_M >= tl.load(padded):
+        return
+    tile_n = pid // GROUP_M % tiles_n
+    cols = tile_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    ks = tl.arange(0, K)
+    expert = tl.load(expert_ids + tile_m)
+    rows = tl.load(sorted_ids + tile_m * BLOCK_M + tl.arange(0, BLOCK_M))
+    valid = rows < routes
+    # With 256 local experts, K = 128 and at most 32768 tokens,
+    # all three contiguous tensor offsets fit in signed 32 bits.
+    ap = a + rows[:, None] * K + ks[None, :]
+    bp = b + expert * 2048 * K + cols[:, None] * K + ks[None, :]
+    x = tl.load(ap, mask=valid[:, None], other=0)
+    w = tl.load(bp)
+    acc = tl.dot(x, tl.trans(w), out_dtype=tl.int32)
+    scale = tl.load(a_scale + rows, mask=valid, other=0.0)
+    channels = tl.load(b_scale + expert * 2048 + cols)
+    result = acc.to(tl.float32) * scale[:, None] * channels[None, :]
+    dst = c + rows[:, None] * 2048 + cols[None, :]
+    tl.store(dst, result, mask=valid[:, None])
+
+
+@triton.jit
+def _metax_int8_decode_kernel(
+    a,
+    b,
+    c,
+    a_scale,
+    b_scale,
+    expert_ids,
+    router_weights,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    # One routed row per program. Broadcast the activation in registers to
+    # use the minimum matrix instruction tile without reading padded rows.
+    route = tl.program_id(1)
+    expert = tl.load(expert_ids + route).to(tl.int64)
+    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    if expert == -1:
+        tl.store(c + route * N + cols, tl.zeros((BLOCK_N,), tl.float32))
+        return
+    offsets = tl.arange(0, BLOCK_K)
+    row = route // TOP_K
+    a_ptrs = a + row * K + offsets
+    b_ptrs = b + expert * N * K + cols[:, None] * K + offsets[None, :]
+    acc = tl.zeros((16, BLOCK_N), tl.int32)
+    for _ in range(K // BLOCK_K):
+        x = tl.load(a_ptrs)
+        w = tl.load(b_ptrs)
+        tile = tl.broadcast_to(x[None, :], (16, BLOCK_K))
+        acc = tl.dot(tile, tl.trans(w), acc, out_dtype=tl.int32)
+        a_ptrs += BLOCK_K
+        b_ptrs += BLOCK_K
+
+    scale = tl.load(a_scale + row)
+    channels = tl.load(b_scale + expert * N + cols)
+    result = acc.to(tl.float32) * scale * channels[None, :]
+    if router_weights is not None:
+        result *= tl.load(router_weights + route)
+    rows = tl.arange(0, 16)
+    dst = c + route * N + cols[None, :] + rows[:, None] * N
+    tl.store(dst, result, mask=rows[:, None] == 0)
+
+
+def _metax_int8_decode(x, w1, w2, weights, ids, w1_scale, w2_scale):
+    """Contiguous per-channel W8A8 decode without sorting or padding."""
+    tokens, hidden = x.shape
+    intermediate = w2.size(2)
+    routes = ids.numel()
+    topk = ids.size(1)
+    # Projections have disjoint lifetimes. Keep the same BF16 rounding
+    # boundaries as the unfused single-token path.
+    buf = x.new_empty((routes * max(2 * intermediate, hidden),))
+    gate_up = buf[: routes * 2 * intermediate].view(routes, 2 * intermediate)
+    projected = buf[: routes * hidden].view(tokens, topk, hidden)
+    act = x.new_empty((routes, intermediate))
+    out = torch.empty_like(x)
+    block_n, block_k = 32, 256
+    q, scale = _int8_quantize_per_token_triton(x)
+    _metax_int8_decode_kernel[(2 * intermediate // block_n, routes)](
+        q,
+        w1,
+        gate_up,
+        scale,
+        w1_scale,
+        ids,
+        None,
+        2 * intermediate,
+        hidden,
+        topk,
+        block_n,
+        block_k,
+        num_warps=2,
+        num_stages=2,
+        pipeline="basic",
+    )
+    apply_moe_activation(MoEActivation.SILU, act, gate_up)
+    q, scale = _int8_quantize_per_token_triton(act)
+    _metax_int8_decode_kernel[(hidden // block_n, routes)](
+        q,
+        w2,
+        projected,
+        scale,
+        w2_scale,
+        ids,
+        weights,
+        hidden,
+        intermediate,
+        1,
+        block_n,
+        block_k,
+        num_warps=2,
+        num_stages=2,
+        pipeline="basic",
+    )
+    moe_sum(projected, out)
+    return out
 
 
 def _fused_experts_impl(
@@ -3822,11 +4809,52 @@ def _fused_experts_impl(
     ):
         raise ValueError("out, workspace13 and workspace2 must be provided together")
 
+    if (
+        use_int8_w8a8
+        and num_tokens == 1
+        and per_channel_quant
+        and not supplied_workspaces
+        and not apply_router_weight_on_input
+        and not (use_fp8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+        and block_shape is None
+        and ocp_mx_scheme is None
+        and w1_bias is None
+        and w2_bias is None
+        and expert_map is None
+        and global_num_experts == E
+        and top_k_num in (2, 8)
+        and 4 * top_k_num <= E
+        and hidden_states.dtype == torch.bfloat16
+        and w1.dtype == w2.dtype == torch.int8
+        and w1_scale is not None
+        and w2_scale is not None
+        and w1_scale.dtype == w2_scale.dtype == topk_weights.dtype == torch.float32
+        and topk_ids.dtype in (torch.int32, torch.int64)
+        and topk_ids.shape == (1, top_k_num)
+        and K == w1.size(2) == hidden_states.size(1)
+        and w2.shape == (E, K, N // 2)
+        and 2048 <= K <= 16384
+        and 2048 <= N // 2 <= 16384
+        and K % 256 == 0
+        and N % 512 == 0
+        and w1_scale.shape in ((E, N), (E, N, 1))
+        and w2_scale.shape in ((E, K), (E, K, 1))
+        and all(
+            t.is_contiguous() and t.device == hidden_states.device
+            for t in (w1, w2, w1_scale, w2_scale, topk_ids, topk_weights)
+        )
+        and _get_device_name() == "MetaX_C550"
+    ):
+        return _metax_int8_decode(
+            hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
+        )
+
     CHUNK_SIZE: int = max(num_tokens, 1) if supplied_workspaces else 32 * 1024
     M = min(num_tokens, CHUNK_SIZE)
 
     config_dtype = _get_config_dtype_str(
         use_fp8_w8a8=use_fp8_w8a8,
+        use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
         use_int4_w4a16=use_int4_w4a16,
         ocp_mx_scheme=ocp_mx_scheme,
@@ -3849,11 +4877,36 @@ def _fused_experts_impl(
         block_shape=block_shape,
         E=E,
         return_is_embedded=True,
-        # The config dtype key alone does not distinguish INT8 W8A8 from half.
         use_int8_w8a8=use_int8_w8a8,
     )
 
     base_config, is_embedded_config = get_moe_config(M)
+    use_int8_bm64 = (
+        use_int8_w8a8
+        and _get_device_name() == "MetaX_C550"
+        and per_channel_quant
+        and block_shape is None
+        and w1_bias is None
+        and w2_bias is None
+        and expert_map is None
+        and E == 256
+        and top_k_num == 8
+        and N in (256, 1024)
+        and w1.size(2) == 2048
+    )
+    use_int8_mixtral64 = (
+        use_int8_w8a8
+        and per_channel_quant
+        and block_shape is None
+        and w1_bias is None
+        and w2_bias is None
+        and expert_map is None
+        and (E, M, N, w1.size(2), top_k_num) == (8, 64, 28672, 4096, 2)
+    )
+    if use_int8_bm64:
+        base_config["BLOCK_SIZE_M"] = 64
+    elif use_int8_mixtral64:
+        base_config["BLOCK_SIZE_M"] = 32
 
     activation_out_dim = MoEActivation.adjust_N_for_activation(N, activation_enum)
 
@@ -4021,15 +5074,48 @@ def _fused_experts_impl(
         do_fuse_silu = can_use_fused_silu and (
             not naive_block_assignment or use_small_m_gemv
         )
-        use_half_gemm_fast_paths = not is_embedded_config and is_plain_half_config
+        use_stage_gemm_configs = not is_embedded_config and (
+            is_plain_half_config or use_int8_w8a8
+        )
 
         gemm1_config = base_config
-        if do_fuse_silu and use_half_gemm_fast_paths:
+        if do_fuse_silu and use_stage_gemm_configs:
             gemm1_config, _ = get_moe_config(
                 tokens_in_chunk,
                 gemm_stage="gemm1",
                 enable_gemm_fast_path=True,
             )
+            if use_int8_bm64:
+                gemm1_config["BLOCK_SIZE_M"] = 64
+            elif use_int8_mixtral64:
+                gemm1_config["BLOCK_SIZE_M"] = 32
+            if (
+                use_int8_bm64
+                and N == 1024
+                and 8192 <= tokens_in_chunk <= 32768
+                and not apply_router_weight_on_input
+                and hidden_states.dtype == torch.bfloat16
+                and w1.dtype == torch.int8
+                and qcurr_hidden_states.shape == (tokens_in_chunk, 2048)
+                and qcurr_hidden_states.is_contiguous()
+                and w1.is_contiguous()
+                and w1_scale is not None
+                and w1_scale.dtype == torch.float32
+                and w1_scale.is_contiguous()
+                and w1_scale.shape in ((256, 1024), (256, 1024, 1))
+                and intermediate_cache2.is_contiguous()
+                and not gemm1_config.get("UNFUSE_SILU")
+                and not gemm1_config.get("PAIR_GATE_UP_DOT")
+            ):
+                gemm1_config.update(
+                    QWEN_GATE_UP=True,
+                    BLOCK_SIZE_N=128,
+                    BLOCK_SIZE_K=128,
+                    GROUP_SIZE_M=4,
+                    num_warps=4,
+                    num_stages=4,
+                    pipeline="cpasync-mixed",
+                )
             # A tuned config may ask to give the fusion back to widen BK.
             if gemm1_config.pop("UNFUSE_SILU", False):
                 do_fuse_silu = False
@@ -4107,14 +5193,68 @@ def _fused_experts_impl(
         if expert_map is not None:
             intermediate_cache3.zero_()
 
+        # Qwen down projection with the existing FP32 weighted reduction.
+        # Skip general GEMM2 configuration only for locally sorted routes.
+        if (
+            use_int8_bm64
+            and N == 256
+            and defer_router_weight
+            and 1024 <= tokens_in_chunk <= 32768
+            and global_num_experts == E
+            and base_config["BLOCK_SIZE_M"] == 64
+            and sorted_token_ids is not None
+            and hidden_states.dtype == torch.bfloat16
+            and w2.dtype == torch.int8
+            and w2.shape == (256, 2048, 128)
+            and w2.is_contiguous()
+            and w2_scale is not None
+            and w2_scale.dtype == torch.float32
+            and w2_scale.shape in ((256, 2048), (256, 2048, 1))
+            and w2_scale.is_contiguous()
+            and qintermediate_cache2.dtype == torch.int8
+            and qintermediate_cache2.is_contiguous()
+            and a2q_scale.is_contiguous()
+            and intermediate_cache3.is_contiguous()
+        ):
+            block_m, block_n, group_m = 64, 128, 4
+            groups = triton.cdiv(sorted_token_ids.numel(), block_m * group_m)
+            grid = (groups * group_m * (2048 // block_n),)
+            _metax_qwen_int8_down_kernel[grid](
+                qintermediate_cache2,
+                w2,
+                intermediate_cache3,
+                a2q_scale,
+                w2_scale,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                tokens_in_chunk * top_k_num,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                GROUP_M=group_m,
+                num_warps=4,
+                num_stages=4,
+                pipeline="cpasync",
+            )
+            moe_sum(
+                intermediate_cache3,
+                out_hidden_states[begin_chunk_idx:end_chunk_idx],
+                curr_topk_weights,
+            )
+            continue
+
         # 6. Select GEMM2 config and output buffer/reduction path
         gemm2_config = base_config
-        if use_half_gemm_fast_paths:
+        if use_stage_gemm_configs:
             gemm2_config, _ = get_moe_config(
                 tokens_in_chunk,
                 gemm_stage="gemm2",
                 enable_gemm_fast_path=True,
             )
+        if use_int8_bm64:
+            gemm2_config["BLOCK_SIZE_M"] = 64
+        elif use_int8_mixtral64:
+            gemm2_config["BLOCK_SIZE_M"] = 32
         if use_small_m_gemv:
             gemm2_config = dict(gemm2_config)
             gemm2_config["METAX_DECODE_GEMV"] = True

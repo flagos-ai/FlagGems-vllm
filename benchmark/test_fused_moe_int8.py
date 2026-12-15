@@ -47,10 +47,9 @@ _INT8_UNSUPPORTED = {
 
 VENDOR = flaggems_vllm.vendor_name
 
-# The production INT8 W8A8 layer is shared by these vendors. Ascend and
-# MetaX are intentionally left out: vLLM 0.29 has no INT8 W8A8 FusedMoE
-# backend for MetaX, and Ascend uses a different vLLM API.
-_PRODUCTION_BASELINE_VENDORS = {"nvidia", "hygon", "thead"}
+# The production INT8 W8A8 layer is shared by these vendors. Ascend is
+# intentionally left out because it uses a different vLLM API.
+_PRODUCTION_BASELINE_VENDORS = {"nvidia", "hygon", "metax", "thead"}
 
 _CACHE = {
     "key": None,
@@ -63,7 +62,7 @@ _CACHE = {
 _HYGON_PRODUCTION_AVAILABLE = None
 
 
-def _make_int8_quant_config():
+def _make_int8_quant_config(vendor=None):
     """Build the compressed-tensors W8A8 INT8 config for FusedMoE."""
     from compressed_tensors.quantization import (
         QuantizationArgs,
@@ -73,6 +72,14 @@ def _make_int8_quant_config():
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (
         CompressedTensorsConfig,
     )
+
+    config_cls = CompressedTensorsConfig
+    if vendor == "metax":
+        from vllm_metax.registry.quant_config.compressed_tensors import (
+            MacaCompressedTensorsConfig,
+        )
+
+        config_cls = MacaCompressedTensorsConfig
 
     weight_quant = QuantizationArgs(
         num_bits=8,
@@ -93,7 +100,7 @@ def _make_int8_quant_config():
         "input_activations": input_quant,
         "format": "pack-quantized",
     }
-    return CompressedTensorsConfig(
+    return config_cls(
         target_scheme_map={"Linear": scheme, "RoutedExperts": scheme},
         ignore=[],
         quant_format="pack-quantized",
@@ -239,7 +246,7 @@ def _build_int8_layer(
         ctx = VllmConfig()
         prefix = None
 
-    quant_config = _make_int8_quant_config()
+    quant_config = _make_int8_quant_config(vendor)
     FusedMoE, FusedMoEFactory = _layer_classes()
     kwargs = {
         "params_dtype": dtype,
@@ -404,9 +411,32 @@ def thead_int8_moe_op(
     )
 
 
+def metax_int8_moe_op(
+    hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
+):
+    """Run the production MetaX INT8 W8A8 FusedMoE layer."""
+    if not _CACHE.get("metax_registered"):
+        import vllm_metax
+        import vllm_metax.patch.enhancement.utils  # noqa: F401
+
+        vllm_metax.register_out_of_tree()
+        _CACHE["metax_registered"] = True
+    return _int8_layer_op(
+        hidden_states,
+        w1,
+        w2,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+        "metax",
+    )
+
+
 PRODUCTION_MOE_VENDORS = {
     "nvidia": nvidia_int8_moe_op,
     "hygon": hygon_int8_moe_op,
+    "metax": metax_int8_moe_op,
     "thead": thead_int8_moe_op,
 }
 
@@ -551,7 +581,10 @@ class FusedMoEINT8Benchmark(base.Benchmark):
         )
         topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-        topk_weights = topk_weights.to(dtype)
+        if VENDOR == "metax":
+            topk_ids = topk_ids.to(torch.int32)
+        else:
+            topk_weights = topk_weights.to(dtype)
 
         yield (
             hidden_states,

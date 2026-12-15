@@ -957,6 +957,135 @@ def test_fused_moe_int8(config):
     assert_moe_close(result, ref, "int8")
 
 
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX INT8 decode")
+@pytest.mark.parametrize("topk", [2, 8])
+def test_metax_int8_decode(topk, monkeypatch):
+    from importlib import import_module
+
+    moe = import_module("flaggems_vllm.runtime.backend._metax.ops.fused_moe")
+    if moe._get_device_name() != "MetaX_C550":
+        pytest.skip("C550-specific decode path")
+    torch.manual_seed(91)
+    experts, hidden, intermediate = 4 * topk, 2048, 2048
+    x = torch.randn(1, hidden, device=device, dtype=torch.bfloat16)
+    w1 = torch.randint(
+        -128, 128, (experts, intermediate * 2, hidden), device=device, dtype=torch.int8
+    )
+    w2 = torch.randint(
+        -128, 128, (experts, hidden, intermediate), device=device, dtype=torch.int8
+    )
+    ids = torch.arange(experts - 1, experts - topk - 1, -1, device=device)[None, :]
+    weights = torch.softmax(torch.randn(1, topk, device=device), dim=1)
+    scales = torch.rand(experts, 2 * intermediate, 2, device=device) * 0.01
+    s2 = torch.rand(experts, hidden, 1, device=device) * 0.01
+
+    def run(s1):
+        return fused_experts_impl(
+            x,
+            w1,
+            w2,
+            weights,
+            ids,
+            use_int8_w8a8=True,
+            per_channel_quant=True,
+            w1_scale=s1,
+            w2_scale=s2,
+        )
+
+    # A strided scale selects the general path with identical input values.
+    ref = run(scales[..., 0])
+    original = moe._metax_int8_decode
+    calls = []
+
+    def capture(*args):
+        calls.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(moe, "_metax_int8_decode", capture)
+    actual = run(scales[..., 0].contiguous())
+    assert calls == [True]
+    torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX INT8 row quantization")
+@pytest.mark.parametrize("width", [127, 128, 512, 2048, 4096])
+def test_metax_int8_quantize_rows(width):
+    from flaggems_vllm.ops.fused_moe import _int8_quantize_per_token_triton
+    from flaggems_vllm.runtime.backend._metax.ops.fused_moe import _int8_quantize
+
+    torch.manual_seed(92)
+    x = torch.randn(1025, width * 2, dtype=torch.bfloat16, device=device)[:, ::2]
+    x[0] = 0
+    x[1, 0] = float("nan")
+    x[2, 1] = float("inf")
+    x[3, :5] = torch.tensor([127, 0.5, -1.5, 2.5, -3.5], device=device)
+    expected = _int8_quantize_per_token_triton(x)
+    actual = _int8_quantize(x, None, True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX INT8 regression")
+@pytest.mark.parametrize("num_tokens,intermediate_size", [(4108, 128), (13422, 512)])
+def test_fused_moe_int8_metax_qwen(num_tokens, intermediate_size):
+    from benchmark.test_fused_moe_int8 import metax_int8_moe_op
+
+    num_experts, hidden_size, topk = 256, 2048, 8
+    device = flaggems_vllm.device
+    torch.manual_seed(0)
+    hidden_states = torch.randn(
+        num_tokens, hidden_size, device=device, dtype=torch.bfloat16
+    )
+    w1_int8 = torch.randint(
+        -127,
+        128,
+        (num_experts, intermediate_size * 2, hidden_size),
+        device=device,
+        dtype=torch.int8,
+    )
+    w2_int8 = torch.randint(
+        -127,
+        128,
+        (num_experts, hidden_size, intermediate_size),
+        device=device,
+        dtype=torch.int8,
+    )
+    w1_scale = (
+        torch.rand(num_experts, intermediate_size * 2, device=device) * 0.5 + 0.5
+    ) / (127.0 * hidden_size**0.5)
+    w2_scale = (torch.rand(num_experts, hidden_size, device=device) * 0.5 + 0.5) / (
+        127.0 * intermediate_size**0.5
+    )
+    gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = make_topk_routing(gating, topk, torch.bfloat16)
+
+    ref = metax_int8_moe_op(
+        hidden_states,
+        w1_int8,
+        w2_int8,
+        topk_weights,
+        topk_ids,
+        w1_scale,
+        w2_scale,
+    )
+    result = fused_experts_impl(
+        hidden_states,
+        w1_int8,
+        w2_int8,
+        topk_weights,
+        topk_ids,
+        use_int8_w8a8=True,
+        per_channel_quant=True,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+    )
+
+    torch_device_fn.synchronize()
+    assert_moe_close(result, ref, "int8")
+
+
 def torch_fused_moe_weight_only_reference(
     hidden_states: torch.Tensor,
     w1_int: torch.Tensor,
