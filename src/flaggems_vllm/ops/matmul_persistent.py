@@ -1579,8 +1579,10 @@ def _device_policy(index):
     family = {9: "hopper", 10: "blackwell", 12: "sm120"}.get(props.major)
     if (props.major, props.minor) == (8, 9):
         family = "ada"
+    h20 = (props.major, props.minor) == (9, 0) and "H20" in props.name.split()
     return dict(
-        h20=(props.major, props.minor) == (9, 0) and "H20" in props.name.split(),
+        h20=h20,
+        small_matrix=h20,
         sms=props.multi_processor_count,
         supported=props.major >= 8,
         fp16_n=256 if shared > 106496 else 128,
