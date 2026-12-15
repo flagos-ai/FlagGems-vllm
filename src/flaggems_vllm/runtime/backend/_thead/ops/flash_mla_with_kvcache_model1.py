@@ -399,7 +399,9 @@ def _attention(
                 EXTRA_TOPK,
             )
             tl.store(kv_shared, _dequant(raw, rope, scales))
-            s = tl.dot(tl.load(q_shared), tl.trans(tl.load(kv_shared))) * scale_log2
+            # Read K first so the shared-memory barrier precedes the Q load.
+            k = tl.load(kv_shared)
+            s = tl.dot(tl.load(q_shared), tl.trans(k)) * scale_log2
             s = tl.where(valid[None, :], s, float("-inf"))
             m_new = tl.maximum(m_i, tl.max(s, 1))
             m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)

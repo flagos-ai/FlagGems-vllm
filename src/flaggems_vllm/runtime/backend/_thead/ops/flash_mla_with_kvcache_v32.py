@@ -253,8 +253,8 @@ def _tile_step(
     scales,
     krope,
     valid,
-    q_a,
-    qr_a,
+    q_shared,
+    qr_shared,
     m_i,
     l_i,
     acc,
@@ -268,8 +268,10 @@ def _tile_step(
     halves, online softmax, then O += P V with V the same tile."""
     tl.store(kv_shared, _dequant(raw, scales, POW2_SCALES))
     tl.store(kr_shared, krope)
-    s = tl.dot(q_a, tl.trans(tl.load(kv_shared)))
-    s = tl.dot(qr_a, tl.trans(tl.load(kr_shared)), acc=s)
+    # Read K first so the shared-memory barrier precedes both Q loads.
+    k = tl.load(kv_shared)
+    s = tl.dot(tl.load(q_shared), tl.trans(k))
+    s = tl.dot(tl.load(qr_shared), tl.trans(tl.load(kr_shared)), acc=s)
     # S is the cheap place to apply the softmax scale: the dot folds it into
     # its epilogue, while folding it into Q once per request is a real
     # [64, 576] multiply plus BF16 rounding and measures 2% slower.
@@ -404,8 +406,8 @@ def _attention(
                 scales,
                 krope,
                 valid,
-                tl.load(q_shared),
-                tl.load(qr_shared),
+                q_shared,
+                qr_shared,
                 m_i,
                 l_i,
                 acc,
