@@ -1416,6 +1416,57 @@ class InstallFlagGemsTest(TemporaryRepositoryTestCase):
                 self.assertIn("--no-deps", args)
                 self.assertIn(f"flag-gems=={registry['flag_gems_version']}", args)
                 self.assertNotIn("mirror.invalid", proc.stdout)
+                if mode == "pip":
+                    self.assertIn("--timeout", args)
+                    self.assertIn("--retries", args)
+
+
+class VendorContainerSetupContractTest(unittest.TestCase):
+    def test_runtime_deps_keep_sqlalchemy_compatible_with_flag_gems(self):
+        import yaml
+
+        root = Path(__file__).resolve().parents[1]
+        registry = yaml.safe_load(
+            (root / "src/flaggems_vllm/backends.yaml").read_text(encoding="utf-8")
+        )
+        runtime_deps = registry["runtime_deps"]
+        self.assertIn("sqlalchemy>=1.4.31,<2.1", runtime_deps)
+
+    def test_setup_sh_no_venv_compiler_install_uninstalls_vendor_packages_and_uses_no_deps(
+        self,
+    ):
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "uninstall_packages flagtree triton triton-ascend triton-gcu", setup_sh
+        )
+        self.assertIn("--no-deps --only-binary=:all:", setup_sh)
+        self.assertIn("probe_flagos_index", setup_sh)
+
+    def test_filter_missing_no_venv_deps_skips_preinstalled_modules(self):
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        match = re.search(
+            r"filter_missing_no_venv_deps\(\)\s*\{.*?<<'PY'.*?\n(.*?)\nPY\n\}",
+            setup_sh,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-",
+                "PyYAML>=6.0",
+                "definitely-missing-pkg-xyz>=1.0",
+            ],
+            input=match.group(1),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.splitlines(), ["definitely-missing-pkg-xyz>=1.0"])
 
 
 if __name__ == "__main__":
