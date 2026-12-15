@@ -32,6 +32,11 @@ import flag_gems
 import torch
 import triton
 import triton.language as tl
+
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle = None
 import yaml
 
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size_no_tle
@@ -40,6 +45,859 @@ from flaggems_vllm.runtime.backend._metax.ops.moe_sum import moe_sum
 from flaggems_vllm.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=1)
+def _metax_layout_tune_available() -> bool:
+    if not hasattr(triton, "layout_tune"):
+        return False
+    try:
+        from triton._common_ir import ENABLED
+    except ImportError:
+        return False
+    return bool(ENABLED)
+
+
+@functools.lru_cache(maxsize=None)
+def _metax_layout_tuned_kernel(kernel):
+    return triton.layout_tune()(kernel)
+
+
+@functools.lru_cache(maxsize=1)
+def fused_moe_tle_available() -> bool:
+    if not hasattr(triton, "layout_tune"):
+        return False
+    try:
+        from triton._common_ir import ENABLED
+    except ImportError:
+        return False
+    return bool(
+        tle is not None
+        and ENABLED
+        and hasattr(tle.gpu.metax, "async_copy_global_to_local")
+        and hasattr(tle.gpu.metax, "gvm_arrive")
+        and hasattr(tle.gpu.metax, "barrier_shared")
+    )
+
+
+@triton.jit
+def _metax_tle_gemm2(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    topk_weights_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_be,
+    stride_bn,
+    stride_cm,
+    expert_begin,
+    expert_end,
+    GROUP_SIZE_M: tl.constexpr,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+    FILTER_EXPERTS: tl.constexpr,
+):
+    BLOCK_M: tl.constexpr = 128
+    BLOCK_N: tl.constexpr = 128
+    BLOCK_K: tl.constexpr = 128
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(EM, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * BLOCK_M >= num_tokens_post_padded:
+        return
+    offs_m = tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + offs_m).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+    load_token = tl.minimum(offs_token, num_valid_tokens - 1)
+    off_expert = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    if FILTER_EXPERTS:
+        if off_expert >= 0:
+            if off_expert < expert_begin or off_expert >= expert_end:
+                return
+            off_expert -= expert_begin
+    if off_expert == -1:
+        offs_zero = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        zero_ptrs = c_ptr + offs_token[:, None] * stride_cm + offs_zero[None, :]
+        tl.store(
+            zero_ptrs,
+            tl.zeros((BLOCK_M, BLOCK_N), dtype=c_ptr.dtype.element_ty),
+            mask=token_mask[:, None],
+        )
+        return
+    offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_K)
+
+    a_offsets = (load_token[:, None] * stride_am) + offs_k[None, :]
+    b_offsets = off_expert * stride_be + offs_k[:, None] + offs_n[None, :] * stride_bn
+    a_ptrs = a_ptr + a_offsets
+    b_ptrs = b_ptr + b_offsets
+    a_smem = tle.gpu.alloc((4, 32, BLOCK_K), a_ptr.dtype.element_ty)
+    b_smem = tle.gpu.alloc((4, BLOCK_K, 32), b_ptr.dtype.element_ty)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    a_ptrs0 = tle.extract_tile(a_ptrs, (0, 0), [32, BLOCK_K])
+    tle.gpu.metax.async_copy_global_to_local(a_ptrs0, a_smem.slot(0))
+    b_ptrs0 = tle.extract_tile(b_ptrs, (0, 0), [BLOCK_K, 32])
+    tle.gpu.metax.async_copy_global_to_local(b_ptrs0, b_smem.slot(0))
+    a_ptrs1 = tle.extract_tile(a_ptrs, (1, 0), [32, BLOCK_K])
+    tle.gpu.metax.async_copy_global_to_local(a_ptrs1, a_smem.slot(1))
+    b_ptrs1 = tle.extract_tile(b_ptrs, (0, 1), [BLOCK_K, 32])
+    tle.gpu.metax.async_copy_global_to_local(b_ptrs1, b_smem.slot(1))
+    a_ptrs2 = tle.extract_tile(a_ptrs, (2, 0), [32, BLOCK_K])
+    tle.gpu.metax.async_copy_global_to_local(a_ptrs2, a_smem.slot(2))
+    b_ptrs2 = tle.extract_tile(b_ptrs, (0, 2), [BLOCK_K, 32])
+    tle.gpu.metax.async_copy_global_to_local(b_ptrs2, b_smem.slot(2))
+    a_ptrs3 = tle.extract_tile(a_ptrs, (3, 0), [32, BLOCK_K])
+    tle.gpu.metax.async_copy_global_to_local(a_ptrs3, a_smem.slot(3))
+    b_ptrs3 = tle.extract_tile(b_ptrs, (0, 3), [BLOCK_K, 32])
+    tle.gpu.metax.async_copy_global_to_local(b_ptrs3, b_smem.slot(3))
+    tle.gpu.metax.gvm_arrive(12)
+    tle.gpu.metax.barrier()
+
+    a_step = tl.full((BLOCK_M, BLOCK_K), BLOCK_K, tl.int32)
+    b_step = tl.full((BLOCK_K, BLOCK_N), BLOCK_K, tl.int32)
+    a0 = a_smem.slot(0).load()
+    b0 = b_smem.slot(0).load()
+    tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+    tle.gpu.metax.barrier_shared()
+    a1 = a_smem.slot(1).load()
+    b1 = b_smem.slot(1).load()
+
+    num_k_tiles = tl.cdiv(K, BLOCK_K)
+    a_next_offsets = a_offsets + a_step
+    b_next_offsets = b_offsets + b_step
+    has_second = 1 < num_k_tiles
+    first_next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_second, tl.int1)
+    a_next_ptrs0 = tle.extract_tile(a_ptr + a_next_offsets, (0, 0), [32, BLOCK_K])
+    a_next_mask0 = tle.extract_tile(first_next_a_mask, (0, 0), [32, BLOCK_K])
+    tle.gpu.metax.async_copy_global_to_local(
+        a_next_ptrs0, a_smem.slot(0), mask=a_next_mask0
+    )
+
+    loop_acc = acc
+    loop_a0 = a0
+    loop_b0 = b0
+    loop_a1 = a1
+    loop_b1 = b1
+    loop_a_next_offsets = a_next_offsets
+    loop_b_next_offsets = b_next_offsets
+    loop_counter = 0
+    for _ in range(0, num_k_tiles):
+        next_k = loop_counter + 1
+        has_next = next_k < num_k_tiles
+        c00 = tle.extract_tile(loop_acc, (0, 0), [32, 32])
+        c01 = tle.extract_tile(loop_acc, (0, 1), [32, 32])
+        c02 = tle.extract_tile(loop_acc, (0, 2), [32, 32])
+        c03 = tle.extract_tile(loop_acc, (0, 3), [32, 32])
+        c10 = tle.extract_tile(loop_acc, (1, 0), [32, 32])
+        c11 = tle.extract_tile(loop_acc, (1, 1), [32, 32])
+        c12 = tle.extract_tile(loop_acc, (1, 2), [32, 32])
+        c13 = tle.extract_tile(loop_acc, (1, 3), [32, 32])
+        if BLOCK_M == 128:
+            c20 = tle.extract_tile(loop_acc, (2, 0), [32, 32])
+            c21 = tle.extract_tile(loop_acc, (2, 1), [32, 32])
+            c22 = tle.extract_tile(loop_acc, (2, 2), [32, 32])
+            c23 = tle.extract_tile(loop_acc, (2, 3), [32, 32])
+            c30 = tle.extract_tile(loop_acc, (3, 0), [32, 32])
+            c31 = tle.extract_tile(loop_acc, (3, 1), [32, 32])
+            c32 = tle.extract_tile(loop_acc, (3, 2), [32, 32])
+            c33 = tle.extract_tile(loop_acc, (3, 3), [32, 32])
+
+        a_next_ptrs = a_ptr + loop_a_next_offsets
+        b_next_ptrs = b_ptr + loop_b_next_offsets
+        a_next_next_offsets = loop_a_next_offsets + a_step
+        b_next_next_offsets = loop_b_next_offsets + b_step
+        next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_next, tl.int1)
+        next_b_mask = tl.full((BLOCK_K, BLOCK_N), has_next, tl.int1)
+        b_next_ptrs0 = tle.extract_tile(b_next_ptrs, (0, 0), [BLOCK_K, 32])
+        b_next_mask0 = tle.extract_tile(next_b_mask, (0, 0), [BLOCK_K, 32])
+        tle.gpu.metax.async_copy_global_to_local(
+            b_next_ptrs0, b_smem.slot(0), mask=b_next_mask0
+        )
+
+        c00 = tl.dot(loop_a0, loop_b0, c00, input_precision="tf32")
+        tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=2)
+        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.metax.barrier_shared()
+        b2 = b_smem.slot(2).load()
+        if BLOCK_M == 128:
+            a2 = a_smem.slot(2).load()
+
+        a_next_ptrs1 = tle.extract_tile(a_next_ptrs, (1, 0), [32, BLOCK_K])
+        a_next_mask1 = tle.extract_tile(next_a_mask, (1, 0), [32, BLOCK_K])
+        tle.gpu.metax.async_copy_global_to_local(
+            a_next_ptrs1, a_smem.slot(1), mask=a_next_mask1
+        )
+        b_next_ptrs1 = tle.extract_tile(b_next_ptrs, (0, 1), [BLOCK_K, 32])
+        b_next_mask1 = tle.extract_tile(next_b_mask, (0, 1), [BLOCK_K, 32])
+        tle.gpu.metax.async_copy_global_to_local(
+            b_next_ptrs1, b_smem.slot(1), mask=b_next_mask1
+        )
+
+        c10 = tl.dot(loop_a1, loop_b0, c10, input_precision="tf32")
+        c01 = tl.dot(loop_a0, loop_b1, c01, input_precision="tf32")
+        c11 = tl.dot(loop_a1, loop_b1, c11, input_precision="tf32")
+        tle.gpu.metax.iglp(config_0=2, config_2=2, config_5=1, config_6=7, config_7=8)
+        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.metax.barrier_shared()
+        if BLOCK_M == 128:
+            a3 = a_smem.slot(3).load()
+        b3 = b_smem.slot(3).load()
+
+        if BLOCK_M == 128:
+            a_next_ptrs2 = tle.extract_tile(a_next_ptrs, (2, 0), [32, BLOCK_K])
+            a_next_mask2 = tle.extract_tile(next_a_mask, (2, 0), [32, BLOCK_K])
+            tle.gpu.metax.async_copy_global_to_local(
+                a_next_ptrs2, a_smem.slot(2), mask=a_next_mask2
+            )
+        b_next_ptrs2 = tle.extract_tile(b_next_ptrs, (0, 2), [BLOCK_K, 32])
+        b_next_mask2 = tle.extract_tile(next_b_mask, (0, 2), [BLOCK_K, 32])
+        tle.gpu.metax.async_copy_global_to_local(
+            b_next_ptrs2, b_smem.slot(2), mask=b_next_mask2
+        )
+
+        if BLOCK_M == 128:
+            c20 = tl.dot(a2, loop_b0, c20, input_precision="tf32")
+            c21 = tl.dot(a2, loop_b1, c21, input_precision="tf32")
+        c02 = tl.dot(loop_a0, b2, c02, input_precision="tf32")
+        c12 = tl.dot(loop_a1, b2, c12, input_precision="tf32")
+        if BLOCK_M == 128:
+            c22 = tl.dot(a2, b2, c22, input_precision="tf32")
+        tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
+        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.metax.barrier_shared()
+        tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
+
+        if BLOCK_M == 128:
+            a_next_ptrs3 = tle.extract_tile(a_next_ptrs, (3, 0), [32, BLOCK_K])
+            a_next_mask3 = tle.extract_tile(next_a_mask, (3, 0), [32, BLOCK_K])
+            tle.gpu.metax.async_copy_global_to_local(
+                a_next_ptrs3, a_smem.slot(3), mask=a_next_mask3
+            )
+        b_next_ptrs3 = tle.extract_tile(b_next_ptrs, (0, 3), [BLOCK_K, 32])
+
+        if BLOCK_M == 128:
+            c30 = tl.dot(a3, loop_b0, c30, input_precision="tf32")
+        c03 = tl.dot(loop_a0, b3, c03, input_precision="tf32")
+        tle.gpu.metax.sched_bound()
+        a0_next = a_smem.slot(0).load()
+        b0_next = b_smem.slot(0).load()
+        if BLOCK_M == 128:
+            c31 = tl.dot(a3, loop_b1, c31, input_precision="tf32")
+        c13 = tl.dot(loop_a1, b3, c13, input_precision="tf32")
+        tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
+        b_next_mask3 = tle.extract_tile(next_b_mask, (0, 3), [BLOCK_K, 32])
+        tle.gpu.metax.async_copy_global_to_local(
+            b_next_ptrs3, b_smem.slot(3), mask=b_next_mask3
+        )
+
+        if BLOCK_M == 128:
+            c32 = tl.dot(a3, b2, c32, input_precision="tf32")
+        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.metax.barrier_shared()
+        a1_next = a_smem.slot(1).load()
+        b1_next = b_smem.slot(1).load()
+
+        next_next_k = loop_counter + 2
+        has_next_next = next_next_k < num_k_tiles
+        next_next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_next_next, tl.int1)
+        a_next_next_ptrs0 = tle.extract_tile(
+            a_ptr + a_next_next_offsets, (0, 0), [32, BLOCK_K]
+        )
+        a_next_next_mask0 = tle.extract_tile(next_next_a_mask, (0, 0), [32, BLOCK_K])
+        tle.gpu.metax.async_copy_global_to_local(
+            a_next_next_ptrs0, a_smem.slot(0), mask=a_next_next_mask0
+        )
+
+        if BLOCK_M == 128:
+            c23 = tl.dot(a2, b3, c23, input_precision="tf32")
+        tle.gpu.metax.iglp(config_0=2, config_2=2, config_5=1, config_6=5, config_7=0)
+        if BLOCK_M == 128:
+            c33 = tl.dot(a3, b3, c33, input_precision="tf32")
+
+        loop_acc = tle.insert_tile(loop_acc, c00, (0, 0))
+        loop_acc = tle.insert_tile(loop_acc, c01, (0, 1))
+        loop_acc = tle.insert_tile(loop_acc, c02, (0, 2))
+        loop_acc = tle.insert_tile(loop_acc, c03, (0, 3))
+        loop_acc = tle.insert_tile(loop_acc, c10, (1, 0))
+        loop_acc = tle.insert_tile(loop_acc, c11, (1, 1))
+        loop_acc = tle.insert_tile(loop_acc, c12, (1, 2))
+        loop_acc = tle.insert_tile(loop_acc, c13, (1, 3))
+        if BLOCK_M == 128:
+            loop_acc = tle.insert_tile(loop_acc, c20, (2, 0))
+            loop_acc = tle.insert_tile(loop_acc, c21, (2, 1))
+            loop_acc = tle.insert_tile(loop_acc, c22, (2, 2))
+            loop_acc = tle.insert_tile(loop_acc, c23, (2, 3))
+            loop_acc = tle.insert_tile(loop_acc, c30, (3, 0))
+            loop_acc = tle.insert_tile(loop_acc, c31, (3, 1))
+            loop_acc = tle.insert_tile(loop_acc, c32, (3, 2))
+            loop_acc = tle.insert_tile(loop_acc, c33, (3, 3))
+        loop_a0 = a0_next
+        loop_b0 = b0_next
+        loop_a1 = a1_next
+        loop_b1 = b1_next
+        loop_a_next_offsets = a_next_next_offsets
+        loop_b_next_offsets = b_next_next_offsets
+        loop_counter = next_k
+    acc = loop_acc
+    tle.gpu.metax.gvm_arrive(0)
+    tle.gpu.metax.barrier_shared()
+
+    if MUL_ROUTED_WEIGHT:
+        moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0)
+        acc *= moe_weight[:, None]
+    c_ptrs = c_ptr + offs_token[:, None] * stride_cm + offs_n[None, :]
+    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=token_mask[:, None])
+
+
+@functools.lru_cache(maxsize=1)
+def _tuned_gemm2():
+    return triton.layout_tune()(_metax_tle_gemm2)
+
+
+def launch_metax_tle_gemm2(
+    a,
+    b,
+    c,
+    topk_weights,
+    sorted_token_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    mul_routed_weight,
+    group_m,
+    expert_chunk_size=None,
+):
+    grid = (triton.cdiv(sorted_token_ids.numel(), 128) * triton.cdiv(b.size(1), 128),)
+    if expert_chunk_size is not None:
+        _prewarm_large_tensor_layout(
+            2,
+            128,
+            group_m,
+            mul_routed_weight,
+            c.size(1),
+            4,
+            4,
+            "cpasync",
+            expert_chunk_size,
+            sorted_token_ids.numel(),
+            topk_weights is not None,
+        )
+    chunks = (
+        ((0, b.size(0)),)
+        if expert_chunk_size is None
+        else tuple(
+            (begin, min(begin + expert_chunk_size, b.size(0)))
+            for begin in range(0, b.size(0), expert_chunk_size)
+        )
+    )
+    for expert_begin, expert_end in chunks:
+        b_chunk = b if expert_chunk_size is None else b[expert_begin:expert_end]
+        _tuned_gemm2()[grid](
+            a,
+            b_chunk,
+            c,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            b.size(1),
+            b.size(2),
+            sorted_token_ids.numel(),
+            a.size(0),
+            a.stride(0),
+            b.stride(0),
+            b.stride(1),
+            c.stride(1),
+            expert_begin,
+            expert_end,
+            GROUP_SIZE_M=group_m,
+            MUL_ROUTED_WEIGHT=mul_routed_weight,
+            FILTER_EXPERTS=expert_chunk_size is not None,
+            num_warps=4,
+            num_stages=4,
+            pipeline="cpasync",
+        )
+
+
+@triton.jit
+def _metax_tle_gemm1(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    topk_weights_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_be,
+    stride_bn,
+    stride_cm,
+    expert_begin,
+    expert_end,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+    top_k: tl.constexpr,
+    FILTER_EXPERTS: tl.constexpr,
+):
+    BLOCK_N: tl.constexpr = 64
+    pid = tl.program_id(axis=0)
+    N_out = N // 2
+    num_pid_m = tl.cdiv(EM, BLOCK_M)
+    num_pid_n = tl.cdiv(N_out, BLOCK_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * BLOCK_M >= num_tokens_post_padded:
+        return
+    offs_m = tl.arange(0, BLOCK_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + pid_m * BLOCK_M + offs_m).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+    load_token = tl.minimum(offs_token, num_valid_tokens - 1)
+    off_expert = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    if FILTER_EXPERTS:
+        if off_expert >= 0:
+            if off_expert < expert_begin or off_expert >= expert_end:
+                return
+            off_expert -= expert_begin
+    if off_expert == -1:
+        offs_zero = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        zero_ptrs = c_ptr + offs_token[:, None] * stride_cm + offs_zero[None, :]
+        tl.store(
+            zero_ptrs,
+            tl.zeros((BLOCK_M, BLOCK_N), dtype=c_ptr.dtype.element_ty),
+            mask=token_mask[:, None],
+        )
+        return
+
+    offs_pair = tl.arange(0, BLOCK_N * 2).to(tl.int64)
+    offs_pair_bn = tl.where(
+        offs_pair < BLOCK_N,
+        pid_n * BLOCK_N + offs_pair,
+        N_out + pid_n * BLOCK_N + offs_pair - BLOCK_N,
+    )
+    offs_k = tl.arange(0, BLOCK_K)
+    a_offsets = (load_token[:, None] // top_k * stride_am) + offs_k[None, :]
+    b_offsets = (
+        off_expert * stride_be + offs_k[:, None] + offs_pair_bn[None, :] * stride_bn
+    )
+    a_ptrs = a_ptr + a_offsets
+    b_ptrs = b_ptr + b_offsets
+    a_smem = tle.gpu.alloc((BLOCK_M // 32, 32, BLOCK_K), a_ptr.dtype.element_ty)
+    b_smem = tle.gpu.alloc((4, BLOCK_K, 32), b_ptr.dtype.element_ty)
+    acc = tl.zeros((BLOCK_M, BLOCK_N * 2), dtype=tl.float32)
+
+    a_ptrs0 = tle.extract_tile(a_ptrs, (0, 0), [32, BLOCK_K])
+    tle.gpu.metax.async_copy_global_to_local(a_ptrs0, a_smem.slot(0))
+    b_ptrs0 = tle.extract_tile(b_ptrs, (0, 0), [BLOCK_K, 32])
+    tle.gpu.metax.async_copy_global_to_local(b_ptrs0, b_smem.slot(0))
+    a_ptrs1 = tle.extract_tile(a_ptrs, (1, 0), [32, BLOCK_K])
+    tle.gpu.metax.async_copy_global_to_local(a_ptrs1, a_smem.slot(1))
+    b_ptrs1 = tle.extract_tile(b_ptrs, (0, 1), [BLOCK_K, 32])
+    tle.gpu.metax.async_copy_global_to_local(b_ptrs1, b_smem.slot(1))
+    if BLOCK_M == 128:
+        a_ptrs2 = tle.extract_tile(a_ptrs, (2, 0), [32, BLOCK_K])
+        tle.gpu.metax.async_copy_global_to_local(a_ptrs2, a_smem.slot(2))
+    b_ptrs2 = tle.extract_tile(b_ptrs, (0, 2), [BLOCK_K, 32])
+    tle.gpu.metax.async_copy_global_to_local(b_ptrs2, b_smem.slot(2))
+    if BLOCK_M == 128:
+        a_ptrs3 = tle.extract_tile(a_ptrs, (3, 0), [32, BLOCK_K])
+        tle.gpu.metax.async_copy_global_to_local(a_ptrs3, a_smem.slot(3))
+    b_ptrs3 = tle.extract_tile(b_ptrs, (0, 3), [BLOCK_K, 32])
+    tle.gpu.metax.async_copy_global_to_local(b_ptrs3, b_smem.slot(3))
+    tle.gpu.metax.gvm_arrive(12 if BLOCK_M == 128 else 0)
+    tle.gpu.metax.barrier()
+
+    a_step = tl.full((BLOCK_M, BLOCK_K), BLOCK_K, tl.int32)
+    b_step = tl.full((BLOCK_K, BLOCK_N * 2), BLOCK_K, tl.int32)
+    a0 = a_smem.slot(0).load()
+    b0 = b_smem.slot(0).load()
+    tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+    tle.gpu.metax.barrier_shared()
+    a1 = a_smem.slot(1).load()
+    b1 = b_smem.slot(1).load()
+
+    num_k_tiles = tl.cdiv(K, BLOCK_K)
+    a_next_offsets = a_offsets + a_step
+    b_next_offsets = b_offsets + b_step
+    has_second = 1 < num_k_tiles
+    first_next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_second, tl.int1)
+    a_next_ptrs0 = tle.extract_tile(a_ptr + a_next_offsets, (0, 0), [32, BLOCK_K])
+    a_next_mask0 = tle.extract_tile(first_next_a_mask, (0, 0), [32, BLOCK_K])
+    tle.gpu.metax.async_copy_global_to_local(
+        a_next_ptrs0, a_smem.slot(0), mask=a_next_mask0
+    )
+
+    loop_acc = acc
+    loop_a0 = a0
+    loop_b0 = b0
+    loop_a1 = a1
+    loop_b1 = b1
+    loop_a_next_offsets = a_next_offsets
+    loop_b_next_offsets = b_next_offsets
+    loop_counter = 0
+    for _ in range(0, num_k_tiles):
+        next_k = loop_counter + 1
+        has_next = next_k < num_k_tiles
+        c00 = tle.extract_tile(loop_acc, (0, 0), [32, 32])
+        c01 = tle.extract_tile(loop_acc, (0, 1), [32, 32])
+        c02 = tle.extract_tile(loop_acc, (0, 2), [32, 32])
+        c03 = tle.extract_tile(loop_acc, (0, 3), [32, 32])
+        c10 = tle.extract_tile(loop_acc, (1, 0), [32, 32])
+        c11 = tle.extract_tile(loop_acc, (1, 1), [32, 32])
+        c12 = tle.extract_tile(loop_acc, (1, 2), [32, 32])
+        c13 = tle.extract_tile(loop_acc, (1, 3), [32, 32])
+        if BLOCK_M == 128:
+            c20 = tle.extract_tile(loop_acc, (2, 0), [32, 32])
+            c21 = tle.extract_tile(loop_acc, (2, 1), [32, 32])
+            c22 = tle.extract_tile(loop_acc, (2, 2), [32, 32])
+            c23 = tle.extract_tile(loop_acc, (2, 3), [32, 32])
+            c30 = tle.extract_tile(loop_acc, (3, 0), [32, 32])
+            c31 = tle.extract_tile(loop_acc, (3, 1), [32, 32])
+            c32 = tle.extract_tile(loop_acc, (3, 2), [32, 32])
+            c33 = tle.extract_tile(loop_acc, (3, 3), [32, 32])
+
+        a_next_ptrs = a_ptr + loop_a_next_offsets
+        b_next_ptrs = b_ptr + loop_b_next_offsets
+        a_next_next_offsets = loop_a_next_offsets + a_step
+        b_next_next_offsets = loop_b_next_offsets + b_step
+        next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_next, tl.int1)
+        next_b_mask = tl.full((BLOCK_K, BLOCK_N * 2), has_next, tl.int1)
+        b_next_ptrs0 = tle.extract_tile(b_next_ptrs, (0, 0), [BLOCK_K, 32])
+        b_next_mask0 = tle.extract_tile(next_b_mask, (0, 0), [BLOCK_K, 32])
+        tle.gpu.metax.async_copy_global_to_local(
+            b_next_ptrs0, b_smem.slot(0), mask=b_next_mask0
+        )
+
+        c00 = tl.dot(loop_a0, loop_b0, c00, input_precision="tf32")
+        tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=2)
+        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.metax.barrier_shared()
+        b2 = b_smem.slot(2).load()
+        if BLOCK_M == 128:
+            a2 = a_smem.slot(2).load()
+
+        a_next_ptrs1 = tle.extract_tile(a_next_ptrs, (1, 0), [32, BLOCK_K])
+        a_next_mask1 = tle.extract_tile(next_a_mask, (1, 0), [32, BLOCK_K])
+        tle.gpu.metax.async_copy_global_to_local(
+            a_next_ptrs1, a_smem.slot(1), mask=a_next_mask1
+        )
+        b_next_ptrs1 = tle.extract_tile(b_next_ptrs, (0, 1), [BLOCK_K, 32])
+        b_next_mask1 = tle.extract_tile(next_b_mask, (0, 1), [BLOCK_K, 32])
+        tle.gpu.metax.async_copy_global_to_local(
+            b_next_ptrs1, b_smem.slot(1), mask=b_next_mask1
+        )
+
+        c10 = tl.dot(loop_a1, loop_b0, c10, input_precision="tf32")
+        c01 = tl.dot(loop_a0, loop_b1, c01, input_precision="tf32")
+        c11 = tl.dot(loop_a1, loop_b1, c11, input_precision="tf32")
+        tle.gpu.metax.iglp(config_0=2, config_2=2, config_5=1, config_6=7, config_7=8)
+        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.metax.barrier_shared()
+        if BLOCK_M == 128:
+            a3 = a_smem.slot(3).load()
+        b3 = b_smem.slot(3).load()
+
+        if BLOCK_M == 128:
+            a_next_ptrs2 = tle.extract_tile(a_next_ptrs, (2, 0), [32, BLOCK_K])
+            a_next_mask2 = tle.extract_tile(next_a_mask, (2, 0), [32, BLOCK_K])
+            tle.gpu.metax.async_copy_global_to_local(
+                a_next_ptrs2, a_smem.slot(2), mask=a_next_mask2
+            )
+        b_next_ptrs2 = tle.extract_tile(b_next_ptrs, (0, 2), [BLOCK_K, 32])
+        b_next_mask2 = tle.extract_tile(next_b_mask, (0, 2), [BLOCK_K, 32])
+        tle.gpu.metax.async_copy_global_to_local(
+            b_next_ptrs2, b_smem.slot(2), mask=b_next_mask2
+        )
+
+        if BLOCK_M == 128:
+            c20 = tl.dot(a2, loop_b0, c20, input_precision="tf32")
+            c21 = tl.dot(a2, loop_b1, c21, input_precision="tf32")
+        c02 = tl.dot(loop_a0, b2, c02, input_precision="tf32")
+        c12 = tl.dot(loop_a1, b2, c12, input_precision="tf32")
+        if BLOCK_M == 128:
+            c22 = tl.dot(a2, b2, c22, input_precision="tf32")
+        tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
+        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.metax.barrier_shared()
+        tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
+
+        if BLOCK_M == 128:
+            a_next_ptrs3 = tle.extract_tile(a_next_ptrs, (3, 0), [32, BLOCK_K])
+            a_next_mask3 = tle.extract_tile(next_a_mask, (3, 0), [32, BLOCK_K])
+            tle.gpu.metax.async_copy_global_to_local(
+                a_next_ptrs3, a_smem.slot(3), mask=a_next_mask3
+            )
+        b_next_ptrs3 = tle.extract_tile(b_next_ptrs, (0, 3), [BLOCK_K, 32])
+
+        if BLOCK_M == 128:
+            c30 = tl.dot(a3, loop_b0, c30, input_precision="tf32")
+        c03 = tl.dot(loop_a0, b3, c03, input_precision="tf32")
+        tle.gpu.metax.sched_bound()
+        a0_next = a_smem.slot(0).load()
+        b0_next = b_smem.slot(0).load()
+        if BLOCK_M == 128:
+            c31 = tl.dot(a3, loop_b1, c31, input_precision="tf32")
+        c13 = tl.dot(loop_a1, b3, c13, input_precision="tf32")
+        tle.gpu.metax.iglp(config_2=2, config_5=1, config_6=5)
+        b_next_mask3 = tle.extract_tile(next_b_mask, (0, 3), [BLOCK_K, 32])
+        tle.gpu.metax.async_copy_global_to_local(
+            b_next_ptrs3, b_smem.slot(3), mask=b_next_mask3
+        )
+
+        if BLOCK_M == 128:
+            c32 = tl.dot(a3, b2, c32, input_precision="tf32")
+        tle.gpu.metax.gvm_arrive(8 if BLOCK_M == 128 else 0)
+        tle.gpu.metax.barrier_shared()
+        a1_next = a_smem.slot(1).load()
+        b1_next = b_smem.slot(1).load()
+
+        next_next_k = loop_counter + 2
+        has_next_next = next_next_k < num_k_tiles
+        next_next_a_mask = tl.full((BLOCK_M, BLOCK_K), has_next_next, tl.int1)
+        a_next_next_ptrs0 = tle.extract_tile(
+            a_ptr + a_next_next_offsets, (0, 0), [32, BLOCK_K]
+        )
+        a_next_next_mask0 = tle.extract_tile(next_next_a_mask, (0, 0), [32, BLOCK_K])
+        tle.gpu.metax.async_copy_global_to_local(
+            a_next_next_ptrs0, a_smem.slot(0), mask=a_next_next_mask0
+        )
+
+        if BLOCK_M == 128:
+            c23 = tl.dot(a2, b3, c23, input_precision="tf32")
+        tle.gpu.metax.iglp(config_0=2, config_2=2, config_5=1, config_6=5, config_7=0)
+        if BLOCK_M == 128:
+            c33 = tl.dot(a3, b3, c33, input_precision="tf32")
+
+        loop_acc = tle.insert_tile(loop_acc, c00, (0, 0))
+        loop_acc = tle.insert_tile(loop_acc, c01, (0, 1))
+        loop_acc = tle.insert_tile(loop_acc, c02, (0, 2))
+        loop_acc = tle.insert_tile(loop_acc, c03, (0, 3))
+        loop_acc = tle.insert_tile(loop_acc, c10, (1, 0))
+        loop_acc = tle.insert_tile(loop_acc, c11, (1, 1))
+        loop_acc = tle.insert_tile(loop_acc, c12, (1, 2))
+        loop_acc = tle.insert_tile(loop_acc, c13, (1, 3))
+        if BLOCK_M == 128:
+            loop_acc = tle.insert_tile(loop_acc, c20, (2, 0))
+            loop_acc = tle.insert_tile(loop_acc, c21, (2, 1))
+            loop_acc = tle.insert_tile(loop_acc, c22, (2, 2))
+            loop_acc = tle.insert_tile(loop_acc, c23, (2, 3))
+            loop_acc = tle.insert_tile(loop_acc, c30, (3, 0))
+            loop_acc = tle.insert_tile(loop_acc, c31, (3, 1))
+            loop_acc = tle.insert_tile(loop_acc, c32, (3, 2))
+            loop_acc = tle.insert_tile(loop_acc, c33, (3, 3))
+        loop_a0 = a0_next
+        loop_b0 = b0_next
+        loop_a1 = a1_next
+        loop_b1 = b1_next
+        loop_a_next_offsets = a_next_next_offsets
+        loop_b_next_offsets = b_next_next_offsets
+        loop_counter = next_k
+    acc = loop_acc
+    tle.gpu.metax.gvm_arrive(0)
+    tle.gpu.metax.barrier_shared()
+
+    gate_up = tl.trans(tl.reshape(acc, (BLOCK_M, 2, BLOCK_N)), 0, 2, 1)
+    gate, up = tl.split(gate_up)
+    gate_sig = tl.sigmoid(gate)
+    output = gate * gate_sig * up
+    if MUL_ROUTED_WEIGHT:
+        moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0)
+        output *= moe_weight[:, None]
+    offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    c_ptrs = c_ptr + offs_token[:, None] * stride_cm + offs_cn[None, :]
+    tl.store(c_ptrs, output.to(c_ptr.dtype.element_ty), mask=token_mask[:, None])
+
+
+@functools.lru_cache(maxsize=1)
+def _tuned_gemm1():
+    return triton.layout_tune()(_metax_tle_gemm1)
+
+
+@functools.lru_cache(maxsize=None)
+def _prewarm_large_tensor_layout(
+    gemm_stage,
+    block_m,
+    group_m,
+    mul_routed_weight,
+    top_k,
+    num_warps,
+    num_stages,
+    pipeline,
+    expert_chunk_size,
+    em,
+    has_topk_weights,
+):
+    device = torch.cuda.current_device()
+    a_rows = 128 if gemm_stage == 1 else 1024
+    a = torch.empty(a_rows, 128, dtype=torch.bfloat16, device=device)
+    b = torch.empty(expert_chunk_size, 128, 128, dtype=torch.bfloat16, device=device)
+    c = torch.empty(
+        128,
+        top_k,
+        64 if gemm_stage == 1 else 128,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    topk_weights = (
+        torch.zeros(128, top_k, dtype=torch.float32, device=device)
+        if has_topk_weights
+        else None
+    )
+    sorted_token_ids = torch.empty(128, dtype=torch.int32, device=device)
+    sorted_token_ids.fill_(1024)
+    sorted_token_ids[0] = 0
+    expert_ids = torch.zeros(1, dtype=torch.int32, device=device)
+    num_tokens_post_padded = torch.empty(1, dtype=torch.int32, device=device)
+    num_tokens_post_padded.fill_(128)
+    common = (
+        num_tokens_post_padded,
+        128,
+        128,
+        em,
+        1024,
+        a.stride(0),
+        b.stride(0),
+        b.stride(1),
+        c.stride(1),
+        0,
+        expert_chunk_size,
+    )
+    options = dict(
+        GROUP_SIZE_M=group_m,
+        MUL_ROUTED_WEIGHT=mul_routed_weight,
+        FILTER_EXPERTS=True,
+        num_warps=num_warps,
+        num_stages=num_stages,
+        pipeline=pipeline,
+    )
+    if gemm_stage == 1:
+        _tuned_gemm1()[(1,)](
+            a,
+            b,
+            c,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            *common,
+            BLOCK_M=block_m,
+            BLOCK_K=128,
+            top_k=top_k,
+            **options,
+        )
+    else:
+        _tuned_gemm2()[(1,)](
+            a,
+            b,
+            c,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            *common,
+            **options,
+        )
+
+
+def launch_metax_tle_gemm1(
+    a,
+    b,
+    c,
+    topk_weights,
+    sorted_token_ids,
+    expert_ids,
+    num_tokens_post_padded,
+    mul_routed_weight,
+    top_k,
+    group_m,
+    block_m=128,
+    block_k=128,
+    num_warps=4,
+    num_stages=4,
+    pipeline="cpasync",
+    layout_tune=True,
+    expert_chunk_size=None,
+):
+    grid = (
+        triton.cdiv(sorted_token_ids.numel(), block_m)
+        * triton.cdiv(b.size(1) // 2, 64),
+    )
+    kernel = _tuned_gemm1() if layout_tune else _metax_tle_gemm1
+    if expert_chunk_size is not None and layout_tune:
+        _prewarm_large_tensor_layout(
+            1,
+            block_m,
+            group_m,
+            mul_routed_weight,
+            c.size(1),
+            num_warps,
+            num_stages,
+            pipeline,
+            expert_chunk_size,
+            sorted_token_ids.numel(),
+            topk_weights is not None,
+        )
+    chunks = (
+        ((0, b.size(0)),)
+        if expert_chunk_size is None
+        else tuple(
+            (begin, min(begin + expert_chunk_size, b.size(0)))
+            for begin in range(0, b.size(0), expert_chunk_size)
+        )
+    )
+    for expert_begin, expert_end in chunks:
+        b_chunk = b if expert_chunk_size is None else b[expert_begin:expert_end]
+        kernel[grid](
+            a,
+            b_chunk,
+            c,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            b.size(1),
+            b.size(2),
+            sorted_token_ids.numel(),
+            a.size(0) * top_k,
+            a.stride(0),
+            b.stride(0),
+            b.stride(1),
+            c.stride(1),
+            expert_begin,
+            expert_end,
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            GROUP_SIZE_M=group_m,
+            MUL_ROUTED_WEIGHT=mul_routed_weight,
+            top_k=top_k,
+            FILTER_EXPERTS=expert_chunk_size is not None,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            pipeline=pipeline,
+        )
 
 
 @triton.jit
@@ -92,9 +950,8 @@ def _metax_pair_fused_moe_kernel(
     K_DIVISIBLE_BY_BLOCK_K: tl.constexpr,
     N_DIVISIBLE_BY_BLOCK_N: tl.constexpr,
     PAIR_GATE_UP_DOT: tl.constexpr,
-    DIRECT_SUM: tl.constexpr,
-    OUT_TOP_K: tl.constexpr,
     FUSE_SILU: tl.constexpr,
+    WARP_SPECIALIZE: tl.constexpr = False,
 ):
     """MC550 plain-half GEMM1 kernel for paired gate/up projection."""
     pid = tl.program_id(axis=0)
@@ -153,7 +1010,7 @@ def _metax_pair_fused_moe_kernel(
         + offs_pair_bn[None, :] * stride_bn
     )
     pair_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N * 2), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+    for k in tl.range(0, tl.cdiv(K, BLOCK_SIZE_K), warp_specialize=WARP_SPECIALIZE):
         if K_DIVISIBLE_BY_BLOCK_K:
             a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
             if N_DIVISIBLE_BY_BLOCK_N:
@@ -210,18 +1067,11 @@ def _metax_pair_fused_moe_kernel(
     accumulator = accumulator.to(compute_type)
 
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    if DIRECT_SUM:
-        offs_c = offs_token // OUT_TOP_K
-    else:
-        offs_c = offs_token
-    c_ptrs = c_ptr + stride_cm * offs_c[:, None] + stride_cn * offs_cn[None, :]
+    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
     c_mask = token_mask[:, None]
     if not N_DIVISIBLE_BY_BLOCK_N:
         c_mask = c_mask & (offs_cn[None, :] < N_out)
-    if DIRECT_SUM:
-        tl.atomic_add(c_ptrs, accumulator, sem="relaxed", mask=c_mask)
-    else:
-        tl.store(c_ptrs, accumulator, mask=c_mask)
+    tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
 def _is_qwen_tp2_moe_shape(
@@ -400,6 +1250,223 @@ def _qwenvl_tp2_config(M: int, gemm_stage: str) -> dict[str, Any]:
     }
 
 
+def _apply_metax_measured_config(
+    config: dict[str, Any],
+    M: int,
+    E: int,
+    N: int,
+    K: int,
+    topk: int,
+    dtype: str | None,
+) -> dict[str, Any]:
+    if (
+        dtype == "bf16"
+        and (E, N, K, topk) == (256, 2048, 128, 8)
+        and M in (1036, 4108, 4435, 13422, 16384)
+        and _get_device_name() == "MetaX_C550"
+        and fused_moe_tle_available()
+    ):
+        # Match the GEMM1 route tile height. For K=128, a fixed transposed
+        # layout with four async stages beats the layout-tuned basic pipeline.
+        config.pop("pipeline_load_num", None)
+        config.update(
+            BLOCK_SIZE_M=64 if M == 1036 else 128,
+            BLOCK_SIZE_N=128,
+            BLOCK_SIZE_K=64,
+            GROUP_SIZE_M=4,
+            num_warps=4,
+            num_stages=4,
+            pipeline="cpasync",
+            SWAP_AB=True,
+        )
+        return config
+
+    # Pure-Triton stage configs measured on MC550 in November 2026.
+    selection = None
+    if dtype == "bf16":
+        if E == 8 and topk == 2 and (N, K) in ((28672, 4096), (4096, 14336)):
+            if M == 1:
+                selection = (16, 64, 128, 4, 1)
+            elif 2 <= M <= 16:
+                selection = (16, 64, 64, 4, 1)
+            elif 64 <= M <= 128:
+                selection = (64, 64, 64, 4, 2)
+            elif 256 <= M < 512:
+                selection = (128, 128, 64, 8, 2)
+            elif M == 512:
+                if (N, K) == (28672, 4096):
+                    selection = (64, 64, 64, 4, 2)
+                else:
+                    selection = (64, 128, 64, 8, 2)
+        elif E == 256 and topk == 8:
+            if (N, K) in ((4096, 7168), (7168, 2048)):
+                if M == 1 or 16 <= M <= 64:
+                    selection = (16, 64, 64, 4, 1)
+                elif M == 4 or M == 256:
+                    selection = (32, 64, 64, 4, 1)
+            elif (N, K) in (
+                (256, 2048),
+                (2048, 128),
+                (1024, 2048),
+                (2048, 512),
+            ):
+                if 1025 <= M <= 2048:
+                    selection = (64, 64, 64, 4, 2)
+                elif (N, K) in ((256, 2048), (2048, 128)):
+                    if M == 4435:
+                        if (N, K) == (256, 2048):
+                            selection = (128, 64, 64, 4, 2)
+                        else:
+                            selection = (128, 128, 64, 8, 1)
+                    elif M == 4108:
+                        if (N, K) == (256, 2048):
+                            selection = (128, 64, 64, 4, 2)
+                        else:
+                            selection = (128, 128, 64, 8, 1)
+                    elif 4097 <= M <= 8191:
+                        selection = (64, 64, 64, 4, 2)
+                elif M == 4108:
+                    selection = (
+                        128,
+                        config["BLOCK_SIZE_N"],
+                        config["BLOCK_SIZE_K"],
+                        config["num_warps"],
+                        config["num_stages"],
+                    )
+            elif (N, K) in ((8192, 4096), (4096, 4096)):
+                if M == 1:
+                    selection = (32, 64, 64, 4, 1)
+                elif M == 8192:
+                    selection = (128, 128, 64, 8, 2)
+
+    if selection is not None:
+        block_m, block_n, block_k, num_warps, num_stages = selection
+        config.update(
+            BLOCK_SIZE_M=block_m,
+            BLOCK_SIZE_N=block_n,
+            BLOCK_SIZE_K=block_k,
+            GROUP_SIZE_M=1,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        if (
+            dtype == "bf16"
+            and E == 256
+            and topk == 8
+            and (N, K) == (2048, 128)
+            and M in (4108, 4435)
+        ):
+            config["pipeline"] = "basic"
+            config["pipeline_load_num"] = 1
+    if dtype == "bf16" and E == 256 and topk == 8:
+        if M == 1036 and (N, K) == (2048, 512):
+            config["SWAP_AB"] = True
+        elif M in (4108, 4435) and (N, K) == (1024, 2048):
+            config.update(
+                BLOCK_SIZE_M=128,
+                BLOCK_SIZE_N=128,
+                BLOCK_SIZE_K=64,
+                GROUP_SIZE_M=1,
+                num_warps=8,
+                num_stages=2,
+                PAIR_GATE_UP_DOT=False,
+            )
+        elif M in (4108, 4435) and (N, K) == (2048, 512):
+            config.update(
+                BLOCK_SIZE_M=128,
+                BLOCK_SIZE_N=128,
+                BLOCK_SIZE_K=64,
+                GROUP_SIZE_M=1,
+                num_warps=4,
+                num_stages=2,
+            )
+    if (
+        dtype == "bf16"
+        and E == 256
+        and topk == 8
+        and M in (1036, 4108, 4435, 13422, 16384)
+        and (
+            (N, K) in ((256, 2048), (2048, 128))
+            or ((N, K) == (2048, 512) and M == 1036)
+        )
+        and _metax_layout_tune_available()
+    ):
+        config["LAYOUT_TUNE"] = True
+        if (N, K) == (2048, 128):
+            config["SWAP_AB"] = True
+    if (
+        dtype == "bf16"
+        and E == 256
+        and topk == 8
+        and M in (1036, 4108, 4435, 13422, 16384)
+        and (N, K) in ((256, 2048), (2048, 128), (1024, 2048), (2048, 512))
+    ):
+        if fused_moe_tle_available():
+            if (N, K) in ((256, 2048), (1024, 2048)):
+                config.update(
+                    BLOCK_SIZE_M=(64 if M == 1036 and (N, K) == (256, 2048) else 128),
+                    BLOCK_SIZE_N=64,
+                    BLOCK_SIZE_K=128,
+                    GROUP_SIZE_M=1,
+                    num_warps=4,
+                    num_stages=4,
+                    pipeline="cpasync",
+                    PAIR_GATE_UP_DOT=True,
+                    METAX_TLE_GEMM1=True,
+                )
+            if (N, K) == (2048, 512) and M != 1036:
+                config["BLOCK_SIZE_M"] = 128
+                config["METAX_TLE_GEMM2"] = True
+            if (N, K) == (256, 2048) and M == 13422:
+                config["GROUP_SIZE_M"] = 8
+            elif (N, K) == (2048, 128) and M in (13422, 16384):
+                config["GROUP_SIZE_M"] = 4
+    if dtype == "bf16" and E == 8 and topk == 2:
+        is_mixtral_gemm1 = (N, K) == (28672, 4096) and M in (64, 128, 256, 512)
+        is_mixtral_gemm2 = (N, K) == (4096, 14336) and M in (4, 64, 128, 256, 512)
+        if is_mixtral_gemm1 or is_mixtral_gemm2:
+            if fused_moe_tle_available():
+                config.update(
+                    BLOCK_SIZE_M=128,
+                    BLOCK_SIZE_N=64,
+                    BLOCK_SIZE_K=128,
+                    GROUP_SIZE_M=1,
+                    num_warps=4,
+                    num_stages=4,
+                    pipeline="cpasync",
+                )
+                if is_mixtral_gemm1:
+                    config["PAIR_GATE_UP_DOT"] = True
+                    config["METAX_TLE_GEMM1"] = True
+                else:
+                    config["METAX_TLE_GEMM2"] = True
+    if (
+        dtype == "bf16"
+        and E == 256
+        and topk == 8
+        and M == 8192
+        and (N, K) in ((8192, 4096), (4096, 4096))
+    ):
+        if fused_moe_tle_available():
+            config.update(
+                BLOCK_SIZE_M=128,
+                BLOCK_SIZE_N=64,
+                BLOCK_SIZE_K=128,
+                GROUP_SIZE_M=1,
+                num_warps=4,
+                num_stages=4,
+                pipeline="cpasync",
+            )
+            if (N, K) == (8192, 4096):
+                config["PAIR_GATE_UP_DOT"] = True
+                config["METAX_TLE_GEMM1"] = True
+                config["METAX_EXPERT_CHUNK_SIZE"] = 64
+            else:
+                config["METAX_TLE_GEMM2"] = True
+                config["METAX_EXPERT_CHUNK_SIZE"] = 128
+    return config
+
+
 def get_default_config(
     M: int,
     E: int,
@@ -428,7 +1495,7 @@ def get_default_config(
         return _qwen_tp2_config(M, gemm_stage, enable_gemm_fast_path)
 
     if not _is_qwen_moe_shape(E, N, K, topk, dtype, gemm_stage):
-        return _generic_get_default_config(
+        config = _generic_get_default_config(
             M,
             E,
             N,
@@ -439,6 +1506,7 @@ def get_default_config(
             gemm_stage,
             enable_gemm_fast_path,
         )
+        return _apply_metax_measured_config(config, M, E, N, K, topk, dtype)
 
     if M <= 1024:
         block_m, block_n, block_k = 16, 128, 64
@@ -637,7 +1705,7 @@ def get_default_config(
             config["num_stages"] = 2
             config["SWAP_AB"] = True
 
-    return config
+    return _apply_metax_measured_config(config, M, E, N, K, topk, dtype)
 
 
 def _is_qwen_plain_half_shape(hidden_states, w1, w2, topk_ids) -> bool:
@@ -657,8 +1725,8 @@ def _is_qwen_plain_half_shape(hidden_states, w1, w2, topk_ids) -> bool:
 def _should_defer_router_weight(
     w1, num_tokens, apply_router_weight_on_input, is_qwen_half
 ) -> bool:
-    """MC550 range selector for the backend-only fused GEMM2+reduction path."""
-    if not is_qwen_half or apply_router_weight_on_input:
+    """Select when router weighting is deferred from GEMM2 to moe_sum."""
+    if not is_qwen_half or apply_router_weight_on_input or w1.dtype == torch.float16:
         return False
     w1_shape = tuple(w1.shape)
     if w1_shape == (512, 2048, 4096):
@@ -671,11 +1739,9 @@ def _should_defer_router_weight(
 # OCP MX quantization helpers (requires amd-quark)
 
 OCP_MX_BLOCK_SIZE = 32
-# H100/Qwen-style MoE tuning thresholds. GEMM tile changes become reliably
-# positive from 4096 tokens; direct_sum is kept separate because it is a
-# reduction-layout decision even though it currently shares the same cutoff.
+# H100/Qwen-style MoE tuning threshold. GEMM tile changes become reliably
+# positive from 4096 tokens.
 MOE_GEMM_TUNING_MIN_TOKENS = 4096
-MOE_DIRECT_SUM_MIN_TOKENS = 1 << 60
 _HALF_GEMM_TILE_M = 128
 _HALF_GEMM_TILE_K = 64
 _HALF_GEMM2_TILE_N = 256
@@ -1453,21 +2519,6 @@ def _resize_workspace(x: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
     return x.view(-1)[:size].view(*shape)
 
 
-def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Whether two contiguous tensors occupy any of the same bytes.
-
-    Storage pointers alone are not enough: disjoint views of one allocation
-    report the same storage.
-    """
-    if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
-        return False
-    a_begin = a.data_ptr()
-    b_begin = b.data_ptr()
-    a_end = a_begin + a.numel() * a.element_size()
-    b_end = b_begin + b.numel() * b.element_size()
-    return a_begin < b_end and b_begin < a_end
-
-
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _silu_and_mul_kernel(x, y):
@@ -1689,6 +2740,111 @@ def fused_moe_kernel_gptq_awq(
 
 
 @triton.jit
+def _metax_fused_moe_gemv_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    topk_weights_ptr,
+    expert_ids_ptr,
+    num_valid_tokens,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    MUL_ROUTED_WEIGHT: tl.constexpr,
+    FUSE_SILU: tl.constexpr,
+    top_k: tl.constexpr,
+    compute_type: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    K_DIVISIBLE_BY_BLOCK_K: tl.constexpr,
+    N_DIVISIBLE_BY_BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    N_out = N // 2 if FUSE_SILU else N
+    num_pid_n = tl.cdiv(N_out, BLOCK_N)
+    pid_m = pid // num_pid_n
+    pid_n = pid % num_pid_n
+    if pid_m >= num_valid_tokens:
+        return
+    off_expert = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+    token = pid_m // top_k
+    offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_bn_m = offs_bn < N_out
+    if not N_DIVISIBLE_BY_BLOCK_N:
+        offs_bn = offs_bn % N_out
+
+    if off_expert < 0:
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        tl.store(
+            c_ptr + pid_m * stride_cm + offs_bn * stride_cn,
+            acc.to(compute_type),
+            mask=offs_bn_m,
+        )
+        return
+
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    if FUSE_SILU:
+        acc_up = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    a_ptrs = a_ptr + token * stride_am + tl.arange(0, BLOCK_K) * stride_ak
+    b_ptrs = (
+        b_ptr
+        + off_expert * stride_be
+        + tl.arange(0, BLOCK_K)[:, None] * stride_bk
+        + offs_bn[None, :] * stride_bn
+    )
+    if FUSE_SILU:
+        b_up_ptrs = b_ptrs + N_out * stride_bn
+    for _ in range(0, tl.cdiv(K, BLOCK_K)):
+        if K_DIVISIBLE_BY_BLOCK_K:
+            a = tl.load(a_ptrs)
+            if N_DIVISIBLE_BY_BLOCK_N:
+                b = tl.load(b_ptrs)
+                if FUSE_SILU:
+                    b_up = tl.load(b_up_ptrs)
+            else:
+                b = tl.load(b_ptrs, mask=offs_bn_m[None, :], other=0.0)
+                if FUSE_SILU:
+                    b_up = tl.load(b_up_ptrs, mask=offs_bn_m[None, :], other=0.0)
+        else:
+            offs_k = tl.arange(0, BLOCK_K) + _ * BLOCK_K
+            a = tl.load(a_ptrs, mask=offs_k < K, other=0.0)
+            b = tl.load(
+                b_ptrs,
+                mask=(offs_k[:, None] < K) & offs_bn_m[None, :],
+                other=0.0,
+            )
+            if FUSE_SILU:
+                b_up = tl.load(
+                    b_up_ptrs,
+                    mask=(offs_k[:, None] < K) & offs_bn_m[None, :],
+                    other=0.0,
+                )
+        acc += tl.sum(a.to(tl.float32)[:, None] * b.to(tl.float32), axis=0)
+        if FUSE_SILU:
+            acc_up += tl.sum(a.to(tl.float32)[:, None] * b_up.to(tl.float32), axis=0)
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+        if FUSE_SILU:
+            b_up_ptrs += BLOCK_K * stride_bk
+
+    if FUSE_SILU:
+        acc = acc * tl.sigmoid(acc) * acc_up
+    if MUL_ROUTED_WEIGHT:
+        acc *= tl.load(topk_weights_ptr + pid_m)
+    tl.store(
+        c_ptr + pid_m * stride_cm + offs_bn * stride_cn,
+        acc.to(compute_type),
+        mask=offs_bn_m,
+    )
+
+
+@triton.jit
 def fused_moe_kernel(
     # Pointers to matrices
     a_ptr,
@@ -1742,9 +2898,8 @@ def fused_moe_kernel(
     K_DIVISIBLE_BY_BLOCK_K: tl.constexpr,
     N_DIVISIBLE_BY_BLOCK_N: tl.constexpr,
     PAIR_GATE_UP_DOT: tl.constexpr,
-    DIRECT_SUM: tl.constexpr,
-    OUT_TOP_K: tl.constexpr,
     FUSE_SILU: tl.constexpr,
+    WARP_SPECIALIZE: tl.constexpr = False,
 ):
     """Fused MoE kernel: token × expert GEMM with quantization support and optional SiLU fusion."""
     # Map pid to C block (grouped ordering for L2 reuse)
@@ -1815,7 +2970,7 @@ def fused_moe_kernel(
             + (offs_k[:, None] * stride_bk + offs_pair_bn[None, :] * stride_bn)
         )
         pair_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N * 2), dtype=tl.float32)
-        for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+        for k in tl.range(0, tl.cdiv(K, BLOCK_SIZE_K), warp_specialize=WARP_SPECIALIZE):
             if K_DIVISIBLE_BY_BLOCK_K:
                 a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
                 if N_DIVISIBLE_BY_BLOCK_N:
@@ -2170,19 +3325,11 @@ def fused_moe_kernel(
 
     # Write back output
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    if DIRECT_SUM:
-        offs_c = offs_token // OUT_TOP_K
-    else:
-        offs_c = offs_token
-    c_ptrs = c_ptr + stride_cm * offs_c[:, None] + stride_cn * offs_cn[None, :]
+    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
     c_mask = token_mask[:, None]
     if not N_DIVISIBLE_BY_BLOCK_N:
         c_mask = c_mask & (offs_cn[None, :] < N_out)
-    if DIRECT_SUM:
-        # Kernel completion provides the only ordering needed here.
-        tl.atomic_add(c_ptrs, accumulator, sem="relaxed", mask=c_mask)
-    else:
-        tl.store(c_ptrs, accumulator, mask=c_mask)
+    tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
 def invoke_fused_moe_wna16_triton_kernel(
@@ -2297,8 +3444,6 @@ def invoke_fused_moe_triton_kernel(
     block_shape: Optional[list[int]] = None,
     B_bias: torch.Tensor | None = None,
     FUSE_SILU: bool = False,
-    direct_sum: bool = False,
-    out_top_k: int = 1,
 ) -> None:
     """Launch the fused_moe_kernel Triton kernel."""
     assert topk_weights is not None or not mul_routed_weight
@@ -2333,27 +3478,139 @@ def invoke_fused_moe_triton_kernel(
 
     #  FUSE_SILU means B.size(1) contains both Gate and Up. N is halved.
     actual_N = B.size(1) // 2 if FUSE_SILU else B.size(1)
+    HAS_BIAS = B_bias is not None
     grid = lambda META: (
         triton.cdiv(EM, META["BLOCK_SIZE_M"])
         * triton.cdiv(actual_N, META["BLOCK_SIZE_N"]),
     )
-    HAS_BIAS = B_bias is not None
 
     config = config.copy()
     config["SPLIT_K"] = 1
+    tle_gemm1 = (
+        config.pop("METAX_TLE_GEMM1", False)
+        and FUSE_SILU
+        and B_bias is None
+        and sorted_token_ids is not None
+        and not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+    )
+    tle_gemm2 = config.pop("METAX_TLE_GEMM2", False) and sorted_token_ids is not None
+    decode_gemv = config.pop("METAX_DECODE_GEMV", False)
+    expert_chunk_size = config.pop("METAX_EXPERT_CHUNK_SIZE", None)
     BLOCK_SIZE_K = config.pop("BLOCK_SIZE_K")
     if block_shape is not None:
         BLOCK_SIZE_K = min(BLOCK_SIZE_K, min(block_shape[0], block_shape[1]))
 
     swap_AB = config.pop("SWAP_AB", False)
     pair_gate_up_dot = config.pop("PAIR_GATE_UP_DOT", False)
+    layout_tune = config.pop("LAYOUT_TUNE", False)
+    config["WARP_SPECIALIZE"] = config.get("WARP_SPECIALIZE", False)
     # Force disable SWAP_AB in fusion mode
     if FUSE_SILU:
         swap_AB = False
 
+    if tle_gemm1:
+        launch_metax_tle_gemm1(
+            A,
+            B,
+            C,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            top_k,
+            config.get("GROUP_SIZE_M", 1),
+            config["BLOCK_SIZE_M"],
+            BLOCK_SIZE_K,
+            config["num_warps"],
+            config["num_stages"],
+            config.get("pipeline", "cpasync"),
+            expert_chunk_size=expert_chunk_size,
+        )
+        return
+
+    if tle_gemm2:
+        launch_metax_tle_gemm2(
+            A,
+            B,
+            C,
+            topk_weights,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            mul_routed_weight,
+            config.get("GROUP_SIZE_M", 1),
+            expert_chunk_size=expert_chunk_size,
+        )
+        return
+
+    if (
+        decode_gemv
+        and actual_N >= 1024
+        and sorted_token_ids is None
+        and B_bias is None
+        and A_scale is None
+        and B_scale is None
+        and not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+    ):
+        # C550 BF16 decode. Narrower output tiles leave more independent
+        # programs in flight, especially for the down projection.
+        if (
+            A.dtype == B.dtype == torch.bfloat16
+            and _get_device_name() == "MetaX_C550"
+            and (
+                (num_tokens == 2 and B.shape in ((8, 28672, 4096), (8, 4096, 14336)))
+                or (
+                    num_tokens in (8, 32)
+                    and B.shape in ((256, 4096, 7168), (256, 7168, 2048))
+                )
+                or (
+                    num_tokens == 8
+                    and B.shape in ((256, 8192, 4096), (256, 4096, 4096))
+                )
+            )
+        ):
+            if FUSE_SILU and num_tokens <= 8:
+                config.update(BLOCK_SIZE_N=32, num_warps=4, num_stages=1)
+                BLOCK_SIZE_K = 128
+            else:
+                config.update(BLOCK_SIZE_N=8, num_warps=2, num_stages=1)
+                BLOCK_SIZE_K = 256
+        grid_gemv = (num_tokens * triton.cdiv(actual_N, config["BLOCK_SIZE_N"]),)
+        _metax_fused_moe_gemv_kernel[grid_gemv](
+            A,
+            B,
+            C,
+            topk_weights,
+            expert_ids,
+            num_tokens,
+            B.size(1),
+            B.size(2),
+            A.stride(0),
+            A.stride(1),
+            B.stride(0),
+            B.stride(2),
+            B.stride(1),
+            C.stride(1),
+            C.stride(2),
+            MUL_ROUTED_WEIGHT=mul_routed_weight,
+            FUSE_SILU=FUSE_SILU,
+            top_k=top_k,
+            compute_type=compute_type,
+            BLOCK_N=config["BLOCK_SIZE_N"],
+            BLOCK_K=BLOCK_SIZE_K,
+            K_DIVISIBLE_BY_BLOCK_K=(B.size(2) % BLOCK_SIZE_K == 0),
+            N_DIVISIBLE_BY_BLOCK_N=(actual_N % config["BLOCK_SIZE_N"] == 0),
+            num_warps=config["num_warps"],
+            num_stages=config["num_stages"],
+        )
+        return
+
     _selected_kernel = (
         _metax_pair_fused_moe_kernel if pair_gate_up_dot else fused_moe_kernel
     )
+    if layout_tune and not pair_gate_up_dot:
+        _selected_kernel = _metax_layout_tuned_kernel(_selected_kernel)
     _selected_kernel[grid](
         A,
         B,
@@ -2399,8 +3656,6 @@ def invoke_fused_moe_triton_kernel(
         K_DIVISIBLE_BY_BLOCK_K=(B.size(2) % BLOCK_SIZE_K == 0),
         N_DIVISIBLE_BY_BLOCK_N=(actual_N % config["BLOCK_SIZE_N"] == 0),
         PAIR_GATE_UP_DOT=pair_gate_up_dot,
-        DIRECT_SUM=direct_sum,
-        OUT_TOP_K=out_top_k,
         FUSE_SILU=FUSE_SILU,
         **config,
     )
@@ -2429,24 +3684,12 @@ def dispatch_fused_moe_kernel(
     block_shape: Optional[list[int]] = None,
     B_bias: Optional[torch.Tensor] = None,
     FUSE_SILU: bool = False,
-    direct_sum: bool = False,
-    out_top_k: int = 1,
 ) -> None:
     """Dispatch to the appropriate fused MoE kernel based on quantization flags."""
     assert topk_weights is not None or not mul_routed_weight
     assert topk_weights is None or topk_weights.stride(1) == 1
     assert sorted_token_ids is None or sorted_token_ids.stride(0) == 1
 
-    # M = A.size(0)
-    # num_tokens = M * top_k
-
-    if False:
-        # TODO: Other precision-specific implementations
-        # use_fp8_w8a8,
-        # use_int8_w8a8,
-        # use_int8_w8a16,
-        # use_int4_w4a16,
-        pass
     if (use_int8_w8a16 or use_int4_w4a16) and (
         block_shape is not None and block_shape[1] > 0
     ):
@@ -2492,8 +3735,6 @@ def dispatch_fused_moe_kernel(
             block_shape,
             B_bias,
             FUSE_SILU=FUSE_SILU,
-            direct_sum=direct_sum,
-            out_top_k=out_top_k,
         )
 
 
@@ -2592,7 +3833,6 @@ def _fused_experts_impl(
         dtype=hidden_states.dtype,
     )
     is_plain_half_config = config_dtype in _PLAIN_HALF_CONFIG_DTYPES
-    is_fp8_blockwise = config_dtype == "fp8_w8a8" and block_shape is not None
 
     quant_dtype = _get_config_quant_dtype(
         use_fp8_w8a8=use_fp8_w8a8,
@@ -2665,10 +3905,6 @@ def _fused_experts_impl(
     else:
         out_hidden_states = torch.empty_like(hidden_states)
 
-    # direct_sum accumulates GEMM2 into the output, unsafe if the caller aliased
-    # it onto bytes cache2 is still being read from.
-    out_overlaps_cache2 = _overlaps(out_hidden_states, intermediate_cache2)
-
     if ocp_mx_scheme is not None:
         # Dequantize OCP MX weights (TODO: skip on platforms with native MX)
         if ocp_mx_scheme.startswith("w_mxfp4"):
@@ -2705,8 +3941,6 @@ def _fused_experts_impl(
         w2_scale = None
         use_int8_w8a16 = False
         use_int4_w4a16 = False
-
-    direct_sum_supported = is_plain_half_config or is_fp8_blockwise
 
     # Check if we can safely fuse the activation with the first GEMM pass
     can_use_fused_silu = (
@@ -2747,6 +3981,12 @@ def _fused_experts_impl(
         )
 
         SPARSITY_FACTOR = 4
+        small_m_gemv_candidate = (
+            tokens_in_chunk <= 4
+            and is_plain_half_config
+            and quant_dtype is None
+            and activation_out_dim >= 1024
+        )
         naive_block_assignment = (
             expert_map is None
             and tokens_in_chunk * top_k_num * SPARSITY_FACTOR <= global_num_experts
@@ -2756,6 +3996,7 @@ def _fused_experts_impl(
                 and block_shape[1] > 0
             )
         )
+        use_small_m_gemv = small_m_gemv_candidate and naive_block_assignment
 
         if not naive_block_assignment:
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
@@ -2777,7 +4018,9 @@ def _fused_experts_impl(
             sorted_token_ids = None
 
         # 1. Extract a unified boolean flag for GEMM1 fusion and select config
-        do_fuse_silu = can_use_fused_silu and not naive_block_assignment
+        do_fuse_silu = can_use_fused_silu and (
+            not naive_block_assignment or use_small_m_gemv
+        )
         use_half_gemm_fast_paths = not is_embedded_config and is_plain_half_config
 
         gemm1_config = base_config
@@ -2798,6 +4041,10 @@ def _fused_experts_impl(
                     f"{base_config['BLOCK_SIZE_M']}: both read the same token sort"
                 )
 
+        if use_small_m_gemv:
+            gemm1_config = dict(gemm1_config)
+            gemm1_config["METAX_DECODE_GEMV"] = True
+
         # 2. Dynamically determine the differing parameters based on the fusion flag
         if do_fuse_silu:
             # Output goes directly to cache 2 with adjusted dimensions
@@ -2815,15 +4062,15 @@ def _fused_experts_impl(
             # Standard path always passes the weights
             weights_arg = curr_topk_weights
 
-        # 3. Unified GEMM1 dispatch call to eliminate redundant code blocks
+        # 3. Dispatch GEMM1
         dispatch_fused_moe_kernel(
             qcurr_hidden_states,
             w1,
-            out_cache,  # Dynamically assigned output buffer
+            out_cache,
             a1q_scale,
             w1_scale,
             w1_zp,
-            weights_arg,  # Dynamically assigned weights argument
+            weights_arg,
             sorted_token_ids,
             expert_ids,
             num_tokens_post_padded,
@@ -2838,7 +4085,7 @@ def _fused_experts_impl(
             per_channel_quant=per_channel_quant,
             block_shape=block_shape,
             B_bias=w1_bias,
-            FUSE_SILU=do_fuse_silu,  # Master switch for the kernel
+            FUSE_SILU=do_fuse_silu,
         )
 
         # 4. Apply activation separately if the fused path was not taken
@@ -2868,22 +4115,30 @@ def _fused_experts_impl(
                 gemm_stage="gemm2",
                 enable_gemm_fast_path=True,
             )
-        use_direct_sum = (
-            not is_embedded_config
-            and direct_sum_supported
-            and tokens_in_chunk >= MOE_DIRECT_SUM_MIN_TOKENS
-            and expert_map is None
-            and not apply_router_weight_on_input
-            # GEMM2 would accumulate into the output while still reading cache2.
-            and not out_overlaps_cache2
-        )
-        if use_direct_sum:
-            gemm2_output = out_hidden_states[begin_chunk_idx:end_chunk_idx].view(
-                tokens_in_chunk, 1, K
+        if use_small_m_gemv:
+            gemm2_config = dict(gemm2_config)
+            gemm2_config["METAX_DECODE_GEMV"] = True
+        defer_router_weight_for_sum = defer_router_weight
+        gemm2_output = intermediate_cache3
+
+        gemm2_sorted_token_ids = sorted_token_ids
+        gemm2_expert_ids = expert_ids
+        gemm2_num_tokens_post_padded = num_tokens_post_padded
+        if (
+            sorted_token_ids is not None
+            and gemm2_config["BLOCK_SIZE_M"] != base_config["BLOCK_SIZE_M"]
+        ):
+            # Preserve each GEMM's tile choice when they need different sorts.
+            (
+                gemm2_sorted_token_ids,
+                gemm2_expert_ids,
+                gemm2_num_tokens_post_padded,
+            ) = moe_align_block_size_no_tle(
+                curr_topk_ids,
+                gemm2_config["BLOCK_SIZE_M"],
+                global_num_experts,
+                expert_map,
             )
-            gemm2_output.zero_()
-        else:
-            gemm2_output = intermediate_cache3
 
         # 7. Dispatch GEMM2
         dispatch_fused_moe_kernel(
@@ -2894,10 +4149,10 @@ def _fused_experts_impl(
             w2_scale,
             w2_zp,
             curr_topk_weights,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            not apply_router_weight_on_input and not defer_router_weight,
+            gemm2_sorted_token_ids,
+            gemm2_expert_ids,
+            gemm2_num_tokens_post_padded,
+            not apply_router_weight_on_input and not defer_router_weight_for_sum,
             1,
             gemm2_config,
             compute_type=compute_type,
@@ -2909,17 +4164,14 @@ def _fused_experts_impl(
             block_shape=block_shape,
             B_bias=w2_bias,
             FUSE_SILU=False,
-            direct_sum=use_direct_sum,
-            out_top_k=top_k_num,
         )
 
-        # 8. Reduce GEMM2 top-k outputs unless direct_sum wrote final output directly
-        if not use_direct_sum:
-            moe_sum(
-                intermediate_cache3.view(*intermediate_cache3.size()),
-                out_hidden_states[begin_chunk_idx:end_chunk_idx],
-                curr_topk_weights if defer_router_weight else None,
-            )
+        # 8. Reduce GEMM2 top-k outputs
+        moe_sum(
+            intermediate_cache3.view(*intermediate_cache3.size()),
+            out_hidden_states[begin_chunk_idx:end_chunk_idx],
+            curr_topk_weights if defer_router_weight_for_sum else None,
+        )
 
     return out_hidden_states
 

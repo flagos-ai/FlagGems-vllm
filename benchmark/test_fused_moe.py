@@ -66,10 +66,14 @@ _SHAPES = [
     (1, 256, 4096, 4096, 8),
 ]
 
+if VENDOR != "metax":
+    # Keep the existing Qwen-only benchmark scope on other backends.
+    _SHAPES = _SHAPES[13:23]
+
 
 def _get_supported_dtypes():
-    if VENDOR == "thead":
-        # The PPU DeepGEMM expert path only accepts bfloat16 weights.
+    if VENDOR in ("thead", "metax"):
+        # The PPU DeepGEMM path and the validated MetaX Triton/TLE path use BF16.
         return [torch.bfloat16]
     if VENDOR == "mthreads":
         return [torch.bfloat16]
@@ -139,12 +143,25 @@ def _input_fn(shape, dtype, device):
     assert topk_weights.dtype == torch.float32
     assert topk_ids.dtype == torch.int32
     yield hidden_states, w1, w2, topk_weights, topk_ids
+    del hidden_states, w1, w2, gating, topk_weights, topk_ids
 
 
 # Production baseline used by this benchmark and by the accuracy tests.
 # Kept in the benchmark module so the vLLM entry point being measured is
 # visible here instead of hidden in a library testing helper.
 _CACHE = {"key": None, "layer": None, "workspace_ready": False}
+
+
+def _release_metax_layer():
+    _CACHE.update(
+        layer=None,
+        experts=None,
+        ctx=None,
+        metax_struct=None,
+        metax_weight_key=None,
+    )
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def _build_layer(num_experts, hidden_size, intermediate_size, topk, dtype):
@@ -238,7 +255,10 @@ def _build_metax_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
         init_workspace_manager(torch.device("cuda"))
         _CACHE["workspace_ready"] = True
     ctx = VllmConfig()
-    with torch.device("cuda"):
+    previous = torch.get_default_device()
+    use_meta = hidden_size == 4096 and intermediate_size == 4096
+    torch.set_default_device("meta" if use_meta else "cuda")
+    try:
         with set_current_vllm_config(ctx):
             runner = FusedMoEFactory(
                 num_experts,
@@ -251,6 +271,8 @@ def _build_metax_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
                 dp_size=1,
                 pcp_size=1,
             )
+    finally:
+        torch.set_default_device(previous)
     _CACHE.update(layer=runner, experts=runner.routed_experts, ctx=ctx)
 
 
@@ -343,24 +365,29 @@ def metax_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
         topk,
         hidden_states.dtype,
     )
-    # Reuse the layer for every token count sharing the same expert geometry;
-    # rebuilding it per shape retains too much vLLM workspace on 64 GiB C550s.
+    # Reuse the layer while measuring the current shape. The benchmark releases
+    # it before allocating the next shape's weights to bound peak memory.
     if struct_key != _CACHE.get("metax_struct"):
-        _CACHE["layer"] = None
-        torch.cuda.empty_cache()
+        _release_metax_layer()
         _build_metax_layer(
             num_experts, hidden_size, intermediate_size, topk, hidden_states.dtype
         )
         _CACHE["metax_struct"] = struct_key
-        _CACHE["metax_weight_key"] = None
 
     experts = _CACHE["experts"]
     weight_key = (w1.data_ptr(), w2.data_ptr(), hidden_states.dtype)
     if weight_key != _CACHE.get("metax_weight_key"):
         with torch.device(hidden_states.device):
             with set_current_vllm_config(_CACHE["ctx"]):
-                experts.w13_weight.data = w1
-                experts.w2_weight.data = w2
+                for name, weight in (("w13_weight", w1), ("w2_weight", w2)):
+                    parameter = getattr(experts, name)
+                    if parameter.is_meta:
+                        attrs = parameter.__dict__.copy()
+                        parameter = torch.nn.Parameter(weight, requires_grad=False)
+                        parameter.__dict__.update(attrs)
+                        setattr(experts, name, parameter)
+                    else:
+                        parameter.data = weight
                 experts.quant_method.process_weights_after_loading(experts)
                 experts._ensure_moe_quant_config_init()
         _CACHE["metax_weight_key"] = weight_key
@@ -738,6 +765,12 @@ class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
                 for metric in self.to_bench_metrics
                 if metric not in ("latency_base", "speedup")
             ]
+
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            if VENDOR == "metax":
+                _release_metax_layer()
+            yield from self.input_fn(shape, dtype, self.device)
 
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path

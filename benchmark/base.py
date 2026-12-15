@@ -961,6 +961,10 @@ class Benchmark:
                     pytest.fail(str(e))  # raise exception again
                 finally:
                     metrics.append(metric)
+                    # Release the current shape before the iterator allocates the next one.
+                    args = None
+                    kwargs = None
+                    input = None
                     gc.collect()
 
             result = BenchmarkResult(
