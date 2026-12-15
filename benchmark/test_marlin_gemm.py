@@ -37,6 +37,10 @@ from flaggems_vllm.ops.marlin_gemm import UINT4B8_ID  # noqa: E402
 
 marlin_gemm = flaggems_vllm.marlin_gemm
 _marlin_gemm = sys.modules[marlin_gemm.__module__]._marlin_gemm
+_HAS_DEVICE = (
+    flaggems_vllm.device != "cpu"
+    and flaggems_vllm.runtime.torch_device_fn.is_available()
+)
 
 NATIVE_INT4_SHAPES = [
     (1, 512, 512),
@@ -104,8 +108,13 @@ baseline_op = _vllm_baseline_op if HAS_BASELINE_OP else None
 def make_workspace(device):
     if _marlin_make_workspace_new is not None:
         return _marlin_make_workspace_new(torch.device(device), 4)
-    sms = torch.cuda.get_device_properties(device).multi_processor_count
-    return torch.zeros(sms * 4, dtype=torch.int32, device=device)
+    props = flaggems_vllm.runtime.torch_device_fn.get_device_properties(device)
+    cores = (
+        getattr(props, "multi_processor_count", None)
+        or getattr(props, "cube_core_num", None)
+        or 64
+    )
+    return torch.zeros(cores * 4, dtype=torch.int32, device=device)
 
 
 def _marlin_quantize_compat(helpers, w, quant_type, group_size):
@@ -204,7 +213,7 @@ class NativeMarlinInt4Benchmark(Benchmark):
         return details
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 @pytest.mark.marlin_gemm
 @pytest.mark.parametrize("scheme", ["legacy", "gptq", "awq"])
 def test_marlin_gemm(scheme):

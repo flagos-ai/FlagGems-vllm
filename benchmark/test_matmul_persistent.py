@@ -36,8 +36,8 @@ from .consts import lookup_base_record_ex
 
 
 def _native_reference():
-    if gems.vendor_name == "mthreads":
-        # The frozen CUDA implementation is an accuracy oracle on MUSA.
+    if gems.vendor_name in ("metax", "mthreads"):
+        # The vendored vLLM snapshot is an accuracy oracle on both backends.
         # Performance comparisons use chip-scaled H800 records.
         return None
     try:
@@ -94,7 +94,7 @@ class MatmulPersistentBenchmark(base.Benchmark):
         return workload.NATIVE_KIND
 
     def _python_baseline(self):
-        if gems.vendor_name == "mthreads":
+        if gems.vendor_name in ("metax", "mthreads"):
             return None
         if gems.vendor_name == "ascend":
             return torch.matmul
@@ -240,7 +240,7 @@ def test_matmul_persistent_benchmark():
         assert torch.npu.is_available(), "Ascend NPU is unavailable"
     elif gems.vendor_name == "mthreads":
         assert torch.musa.is_available(), "MUSA GPU is unavailable"
-    elif gems.vendor_name in ("nvidia", "hygon"):
+    elif gems.vendor_name in ("nvidia", "hygon", "metax"):
         assert torch.cuda.is_available(), gems.vendor_name + " GPU is unavailable"
     else:
         pytest.skip("Unsupported matmul_persistent benchmark backend")

@@ -56,6 +56,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.deepseek_v4_attention_fused_q_kv_
 from flaggems_vllm.runtime.backend._ascend.ops.dequantize_and_gather_k_cache import (
     dequantize_and_gather_k_cache,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._ascend.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -148,6 +149,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._ascend.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
@@ -285,6 +287,7 @@ __all__ = [
     "dequantize_and_gather_k_cache",
     "dispatch_fused_moe_kernel",
     "draft_watermarking_mask",
+    "dsv41_o_proj",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
@@ -326,6 +329,7 @@ __all__ = [
     "kv_rmsnorm_rope_cache",
     "lightning_indexer",
     "mamba_mixer",
+    "marlin_gemm",
     "matmul_persistent",
     "mega_gate",
     "mhc_post",
