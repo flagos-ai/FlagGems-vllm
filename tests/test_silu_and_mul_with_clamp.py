@@ -70,6 +70,14 @@ def _vllm_custom_op_config():
         yield
 
 
+def _vllm_forward_reference(vllm_op, packed):
+    # MetaX vLLM 0.30 produces width-dependent FP16 rounding errors.
+    # Keep the fused reference and round only the final output to the input dtype.
+    if flaggems_vllm.vendor_name == "metax" and packed.dtype == torch.float16:
+        return vllm_op.forward_cuda(packed.float()).to(packed.dtype)
+    return vllm_op.forward_cuda(packed)
+
+
 @pytest.fixture(scope="module")
 def vllm_silu_and_mul_with_clamp_cls():
     if not HAS_VLLM_BASELINE:
@@ -98,7 +106,7 @@ def test_silu_and_mul_with_clamp(shape, dtype, limit, vllm_silu_and_mul_with_cla
         # OOT platforms may dispatch __call__ to forward_native. Explicitly
         # select the fused baseline, including platforms using PrivateUse1.
         vllm_op.op = torch.ops._C.silu_and_mul_with_clamp
-        vllm_out = utils.to_reference(vllm_op.forward_cuda(packed.detach()))
+        vllm_out = utils.to_reference(_vllm_forward_reference(vllm_op, packed.detach()))
     # Use vLLM's differentiable reference for backward, not its fused kernel.
     ref_out = vllm_op.forward_native(torch.cat((ref_inp1, ref_inp2), dim=-1))
     res_out = flaggems_vllm.silu_and_mul_with_clamp(inp1, inp2, limit)
@@ -134,7 +142,7 @@ def test_silu_and_mul_with_clamp_out(
             flaggems_vllm.device
         )
         vllm_op.op = torch.ops._C.silu_and_mul_with_clamp
-        vllm_out = utils.to_reference(vllm_op.forward_cuda(packed))
+        vllm_out = utils.to_reference(_vllm_forward_reference(vllm_op, packed))
 
     out = torch.empty_like(inp1)
     ret = flaggems_vllm.silu_and_mul_with_clamp_out(inp1, inp2, out, limit)
