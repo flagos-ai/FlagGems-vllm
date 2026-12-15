@@ -23,6 +23,7 @@ from benchmark.test_int8_einsum import (
     _make_block_einsum_inputs,
 )
 
+from .accuracy_utils import gems_assert_equal, to_reference
 from .conftest import QUICK_MODE
 
 _EINSUM_BATCHES = (1, 4, 8, 16, 32, 64, 128)
@@ -188,3 +189,29 @@ def test_int8_einsum_validation_and_extremes():
         flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, None, y, ys)
     with pytest.raises(TypeError, match="matching"):
         flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y.float(), ys)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon" or not _einsum_low_precision_available(),
+    reason="Hygon single-head projection",
+)
+@pytest.mark.parametrize("batch", [8, 128, 184, 248, 288, 496, 4100])
+def test_int8_einsum_single_head(batch: int) -> None:
+    torch.manual_seed(0)
+    device = flaggems_vllm.device
+    x = torch.randint(-4, 5, (batch, 1, 4096), dtype=torch.int8, device=device)
+    y = torch.randint(-4, 5, (1, 1024, 4096), dtype=torch.int8, device=device)
+    xs = torch.full((batch, 1, 32), 0.25, device=device)
+    ys = torch.full((1, 8, 32), 0.5, device=device)
+    xs[:, :, 1::2] = 0.5
+    # Exercise both reductions with exactly representable products.
+    if batch > 16:
+        xs[-1, :, 0] = 0.75
+    ref = torch.einsum(
+        "bhr,hdr->bhd",
+        to_reference(x, upcast=True) * to_reference(xs).repeat_interleave(128, dim=2),
+        to_reference(y, upcast=True) * 0.5,
+    )
+    out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    gems_assert_equal(out, ref.bfloat16())
