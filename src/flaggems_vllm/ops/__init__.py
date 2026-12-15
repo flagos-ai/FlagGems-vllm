@@ -196,6 +196,7 @@ from flaggems_vllm.ops.mhc import (
     mhc_shifted_post_pre,
 )
 from flaggems_vllm.ops.min_p import apply_min_p
+from flaggems_vllm.ops.ple_gate import ple_gate
 from flaggems_vllm.ops.qwen4 import (
     NULL_BLOCK_ID,
     grouped_gemma_rmsnorm,
@@ -559,6 +560,7 @@ __all__ = [
     "permute_copy",
     "persistent_topk",
     "ple_conv",
+    "ple_gate",
     "ple_gate_norm",
     "ple_gate_norm_",
     "ple_prefill_short_conv_",
