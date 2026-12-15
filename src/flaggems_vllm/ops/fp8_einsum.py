@@ -128,20 +128,9 @@ def fp8_einsum(
         return out
 
     if on_musa:
-        from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm import (
-            w8a8_block_fp8_bmm,
-        )
+        from flaggems_vllm.runtime.backend._mthreads.ops.fp8_einsum import _einsum_bmm
 
-        w8a8_block_fp8_bmm(
-            x.permute(1, 0, 2),
-            y,
-            xs.permute(1, 0, 2),
-            ys,
-            block_size=block_size,
-            z=out.permute(1, 0, 2),
-            output_dtype=output_dtype,
-        )
-        return out
+        return _einsum_bmm(x, xs, y, ys, out)
 
     _get_hopper_bmm_bhr()(x, y, xs, ys, out, output_dtype)
     return out
