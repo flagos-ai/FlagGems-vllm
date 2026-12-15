@@ -174,9 +174,9 @@ def _tile_bytes(
         is_main, page_stride, extra_page_stride
     )
     data = row + slot * TOKEN_BYTES
-    raw = tl.load(
-        data[:, None] + d[None, :], valid[:, None] & (d[None, :] < NOPE_DIM), other=0
-    )
+    # Each valid token spans 576 bytes (448 NoPE + 128 RoPE), so reading 512
+    # bytes stays in-bounds; columns [448, 512) are overwritten by RoPE below.
+    raw = tl.load(data[:, None] + d[None, :], valid[:, None], other=0)
     # BF16 pointer plus element offsets (not byte offsets) so the loads vectorize.
     rope = tl.load(
         (data + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))[:, None]
@@ -212,21 +212,15 @@ def _dequant(raw, rope, scales):
     # target (capability 8.0), and the e4m3x2 cvt instruction is rejected on ppu1.0.
     value = tl.inline_asm_elementwise(
         """{
-        .reg .b32 m0, m1, e0, e1, x, y, s0, s1, two, eps, t;
+        .reg .b32 t0, t1, x, y, s0, s1, two, eps, t;
         ppu.mov.b32 two, 0x40004000;
         ppu.mov.b32 eps, 0xBC80BC80;
-        ppu.and.b32 m0, $2, 0x00070007;
-        ppu.and.b32 m1, $2, 0x07000700;
-        ppu.shl.b32 x, m0, 4;
-        ppu.shr.b32 y, m1, 4;
-        ppu.and.b32 e0, $2, 0x00780078;
-        ppu.and.b32 e1, $2, 0x78007800;
-        ppu.shl.b32 e0, e0, 4;
-        ppu.shr.b32 e1, e1, 4;
-        ppu.add.u32 e0, e0, 0x3C003C00;
-        ppu.add.u32 e1, e1, 0x3C003C00;
-        ppu.or.b32 x, x, e0;
-        ppu.or.b32 y, y, e1;
+        ppu.and.b32 t0, $2, 0x007F007F;
+        ppu.and.b32 t1, $2, 0x7F007F00;
+        ppu.shl.b32 x, t0, 4;
+        ppu.shr.b32 y, t1, 4;
+        ppu.add.u32 x, x, 0x3C003C00;
+        ppu.add.u32 y, y, 0x3C003C00;
         ppu.fma.rn.bf16x2 t, x, two, eps;
         ppu.min.bf16x2 x, t, x;
         ppu.fma.rn.bf16x2 t, y, two, eps;

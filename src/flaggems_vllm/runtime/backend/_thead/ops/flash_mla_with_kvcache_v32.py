@@ -266,12 +266,13 @@ def _tile_step(
 ):
     """One tile: dequantize into the shared NoPE tile, S = Q K^T over both
     halves, online softmax, then O += P V with V the same tile."""
-    tl.store(kv_shared, _dequant(raw, scales, POW2_SCALES))
     tl.store(kr_shared, krope)
-    # Read K first so the shared-memory barrier precedes both Q loads.
+    tl.store(kv_shared, _dequant(raw, scales, POW2_SCALES))
+    # Read K before Q so the shared-memory barrier precedes both Q loads.
     k = tl.load(kv_shared)
     s = tl.dot(tl.load(q_shared), tl.trans(k))
-    s = tl.dot(tl.load(qr_shared), tl.trans(tl.load(kr_shared)), acc=s)
+    kr = tl.load(kr_shared)
+    s = tl.dot(tl.load(qr_shared), tl.trans(kr), acc=s)
     # S is the cheap place to apply the softmax scale: the dot folds it into
     # its epilogue, while folding it into Q once per request is a real
     # [64, 576] multiply plus BF16 rounding and measures 2% slower.
