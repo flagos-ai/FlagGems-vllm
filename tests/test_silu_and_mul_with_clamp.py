@@ -20,6 +20,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.testing.silu_and_mul_with_clamp import ascend_clamp_baseline
 
 from . import accuracy_utils as utils
 
@@ -70,18 +71,25 @@ def _vllm_custom_op_config():
         yield
 
 
-@pytest.fixture(scope="module")
-def vllm_silu_and_mul_with_clamp_cls():
-    if not HAS_VLLM_BASELINE:
+@pytest.fixture
+def clamp_reference(limit):
+    fused = ascend_clamp_baseline(limit)
+    if SiluAndMulWithClamp is None or (fused is None and not HAS_VLLM_BASELINE):
         pytest.skip("vLLM SiluAndMulWithClamp baseline is unavailable")
-    return SiluAndMulWithClamp
+    with _vllm_custom_op_config():
+        op = SiluAndMulWithClamp(swiglu_limit=limit).to(flaggems_vllm.device)
+    if fused is None:
+        # Bypass OOT dispatch to forward_native for the fused reference.
+        op.op = torch.ops._C.silu_and_mul_with_clamp
+        fused = op.forward_cuda
+    return fused, op.forward_native
 
 
 @pytest.mark.silu_and_mul_with_clamp
 @pytest.mark.parametrize("shape", SILU_AND_MUL_WITH_CLAMP_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("limit", SILU_AND_MUL_WITH_CLAMP_LIMITS)
-def test_silu_and_mul_with_clamp(shape, dtype, limit, vllm_silu_and_mul_with_clamp_cls):
+def test_silu_and_mul_with_clamp(shape, dtype, limit, clamp_reference):
     packed = torch.randn(
         shape, dtype=dtype, device=flaggems_vllm.device, requires_grad=True
     )
@@ -91,16 +99,10 @@ def test_silu_and_mul_with_clamp(shape, dtype, limit, vllm_silu_and_mul_with_cla
     ref_inp1 = utils.to_reference(inp1, True)
     ref_inp2 = utils.to_reference(inp2, True)
 
-    with _vllm_custom_op_config():
-        vllm_op = vllm_silu_and_mul_with_clamp_cls(swiglu_limit=limit).to(
-            flaggems_vllm.device
-        )
-        # OOT platforms may dispatch __call__ to forward_native. Explicitly
-        # select the fused baseline, including platforms using PrivateUse1.
-        vllm_op.op = torch.ops._C.silu_and_mul_with_clamp
-        vllm_out = utils.to_reference(vllm_op.forward_cuda(packed.detach()))
+    fused, native = clamp_reference
+    vllm_out = utils.to_reference(fused(packed.detach()))
     # Use vLLM's differentiable reference for backward, not its fused kernel.
-    ref_out = vllm_op.forward_native(torch.cat((ref_inp1, ref_inp2), dim=-1))
+    ref_out = native(torch.cat((ref_inp1, ref_inp2), dim=-1))
     res_out = flaggems_vllm.silu_and_mul_with_clamp(inp1, inp2, limit)
 
     out_grad = torch.randn_like(res_out)
@@ -121,20 +123,14 @@ def test_silu_and_mul_with_clamp(shape, dtype, limit, vllm_silu_and_mul_with_cla
 @pytest.mark.parametrize("shape", SILU_AND_MUL_WITH_CLAMP_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("limit", SILU_AND_MUL_WITH_CLAMP_LIMITS)
-def test_silu_and_mul_with_clamp_out(
-    shape, dtype, limit, vllm_silu_and_mul_with_clamp_cls
-):
+def test_silu_and_mul_with_clamp_out(shape, dtype, limit, clamp_reference):
     packed = torch.randn(shape, dtype=dtype, device=flaggems_vllm.device)
     d = packed.shape[-1] // 2
     inp1 = packed[..., :d]
     inp2 = packed[..., d:]
 
-    with _vllm_custom_op_config():
-        vllm_op = vllm_silu_and_mul_with_clamp_cls(swiglu_limit=limit).to(
-            flaggems_vllm.device
-        )
-        vllm_op.op = torch.ops._C.silu_and_mul_with_clamp
-        vllm_out = utils.to_reference(vllm_op.forward_cuda(packed))
+    fused, _ = clamp_reference
+    vllm_out = utils.to_reference(fused(packed))
 
     out = torch.empty_like(inp1)
     ret = flaggems_vllm.silu_and_mul_with_clamp_out(inp1, inp2, out, limit)
