@@ -33,6 +33,12 @@ from flaggems_vllm.utils.type_utils import (
 logger = logging.getLogger(__name__)
 
 
+# PyTorch 2.14 changed the input gradient at scalar clamp bounds from 1 to 0
+# (pytorch/pytorch#191142). Compare major/minor to include nightly builds.
+_CLAMP_GRAD_INCLUDES_BOUNDS = tuple(map(int, torch.__version__.split(".")[:2])) < (
+    2,
+    14,
+)
 _FULL_LINEAR_MIN_ELEMENTS = 1 << 20
 _LINEAR_BLOCK_SIZES = (128, 256, 512, 1024, 2048, 4096)
 
@@ -117,15 +123,6 @@ def _silu_clamp_value(x, y, limit):
     gate = _fmin_nan_propagating(x, limit)
     up = _fmin_nan_propagating(_fmax_nan_propagating(y, -limit), limit)
     return tl.fdiv(gate, 1.0 + tl.exp(-gate)) * up
-
-
-@lru_cache(maxsize=1)
-def _clamp_grad_includes_bounds():
-    # PyTorch builds differ at equality. Probe once on CPU without syncing the GPU.
-    with torch.enable_grad():
-        x = torch.tensor(1.0, device="cpu", requires_grad=True)
-        (grad,) = torch.autograd.grad(torch.clamp(x, max=1.0), x)
-    return bool(grad.item())
 
 
 @triton.jit
@@ -480,7 +477,7 @@ def _launch_backward(x, y, grad, dx, dy, limit, shape, strides, linear):
     else:
         kernel = silu_and_mul_with_clamp_backward_nd_kernel
         args += (shape, *strides)
-    args += (dx is not None, dy is not None, _clamp_grad_includes_bounds())
+    args += (dx is not None, dy is not None, _CLAMP_GRAD_INCLUDES_BOUNDS)
     with torch_device_fn.device(x.device):
         kernel[lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)](*args)
 
