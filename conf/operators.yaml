@@ -3226,7 +3226,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - beta: '0.3'
+  - beta: '5.5'
 - id: silu_and_mul
   description: A custom operator in vLLM as activation function for SwiGLU.
   for:
