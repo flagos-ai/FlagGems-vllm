@@ -90,7 +90,7 @@ def _hc_combine_norm_kernel(
     squared = values[0] * values[0]
     if EPS < 0:
         sum_sq = _native_square_sum(
-            tl.reshape(values[0], (C0 // 512, 512)), H, NATIVE_VEC
+            tl.reshape(values[0], (C0 // 512, 512)), H, NATIVE_VEC, USE_SPLIT=True
         )
     elif C1:
         partial = tl.sum(tl.reshape(squared, (C1, C0 // C1)), axis=1)

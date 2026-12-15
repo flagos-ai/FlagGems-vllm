@@ -21,11 +21,25 @@ requiring an Ascend device.
 
 import pytest
 
-from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
-    _MAX_BLOCK_T,
-    _half_pad,
-    _pick_block_t,
-    _pick_head_group,
+# The Ascend ops package imports ``triton.language.extra.cann``, which only the
+# Ascend Triton ships. Mark the tests skipped instead of failing collection on
+# other backends. A module-level skip would leave no collected items, and
+# pytest then exits with status 5, which fails the CI target.
+try:
+    from flaggems_vllm.runtime.backend._ascend.ops.rotary_embedding import (
+        _MAX_BLOCK_T,
+        _half_pad,
+        _pick_block_t,
+        _pick_head_group,
+    )
+
+    _ASCEND_OPS_AVAILABLE = True
+except ImportError:
+    _ASCEND_OPS_AVAILABLE = False
+
+pytestmark = pytest.mark.skipif(
+    not _ASCEND_OPS_AVAILABLE,
+    reason="Ascend ops need triton.language.extra.cann",
 )
 
 HEAD_DIMS = [64, 96, 128, 256, 512, 1024]
