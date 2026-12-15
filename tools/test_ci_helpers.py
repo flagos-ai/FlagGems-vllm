@@ -1291,15 +1291,18 @@ class ConftestDeviceProbeTest(unittest.TestCase):
             pkg = tmp / "flaggems_vllm"
             pkg.mkdir()
             (pkg / "__init__.py").write_text(
-                textwrap.dedent("""\
+                textwrap.dedent(
+                    """\
                     from types import SimpleNamespace
                     from flaggems_vllm import runtime
                     device = "cuda"
-                    """),
+                    """
+                ),
                 encoding="utf-8",
             )
             (pkg / "runtime.py").write_text(
-                textwrap.dedent("""\
+                textwrap.dedent(
+                    """\
                     from types import SimpleNamespace
                     device = SimpleNamespace(name="cuda", vendor_name="nvidia")
                     class _Dev:
@@ -1310,7 +1313,8 @@ class ConftestDeviceProbeTest(unittest.TestCase):
                         def synchronize():
                             return None
                     torch_device_fn = _Dev()
-                    """),
+                    """
+                ),
                 encoding="utf-8",
             )
             (tmp / "fcntl.py").write_text(
@@ -1324,7 +1328,8 @@ class ConftestDeviceProbeTest(unittest.TestCase):
                 encoding="utf-8",
             )
             (tests_dir / "test_regression.py").write_text(
-                textwrap.dedent("""\
+                textwrap.dedent(
+                    """\
                     import sys
                     from types import ModuleType
                     import flaggems_vllm
@@ -1337,7 +1342,8 @@ class ConftestDeviceProbeTest(unittest.TestCase):
 
                     def test_subsequent_test_runs_cleanly():
                         assert hasattr(flaggems_vllm.runtime, "torch_device_fn")
-                    """),
+                    """
+                ),
                 encoding="utf-8",
             )
             env = {
