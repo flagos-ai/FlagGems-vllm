@@ -82,8 +82,13 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
+    mamba_mixer2,
+    mamba_mixer2_forward,
+)
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
+from flaggems_vllm.runtime.backend._thead.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
@@ -103,6 +108,9 @@ from flaggems_vllm.runtime.backend._thead.ops.split_kv_compress_norm_rope_insert
 )
 from flaggems_vllm.runtime.backend._thead.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
+)
+from flaggems_vllm.runtime.backend._thead.ops.try_low_latency_gemm import (
+    try_low_latency_gemm,
 )
 from flaggems_vllm.runtime.backend._thead.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
@@ -142,8 +150,11 @@ __all__ = [
     "indexer_k_quant_and_cache",
     "int8_einsum",
     "mamba_mixer",
+    "mamba_mixer2",
+    "mamba_mixer2_forward",
     "megapreattention",
     "mhc_pre_broadcast",
+    "moe_permute",
     "moe_unpermute",
     "per_token_group_quant_fp8",
     "persistent_topk",
@@ -158,6 +169,7 @@ __all__ = [
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
+    "try_low_latency_gemm",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]
