@@ -54,12 +54,11 @@
 # image instead of only `pip install --no-deps -e .`. Use it for images that do
 # not already ship flag-gems (the vendor FlagOS images do).
 #
-# Keep `container_volumes` empty. These runners are ephemeral ARC pods driven
-# by the `k8s-novolume` container hook, which cannot bind-mount host paths: it
-# creates each mount point with mkdir, so a mount fails outright when the
-# target already exists as a file. Run 42145278734 showed every platform with
-# a volume failing and every platform without one passing. Anything a test
-# needs must be baked into the image.
+# Keep `container_volumes` empty on ARC runners using the `k8s-novolume`
+# container hook: it creates each mount point with mkdir, so a mount fails
+# when the target already exists as a file (run 42145278734). The Ascend
+# `flagcicd-910c` runner uses Docker and mounts its host driver and npu-smi;
+# run 49428839513 confirmed Docker container creation on that runner.
 
 platforms:
 
@@ -126,15 +125,39 @@ platforms:
     runner_labels: flagcicd-910c
     container_image: m.daocloud.io/quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
     container_options: >-
+      --hostname vllm-plugin-fl
       --ipc=host
       --privileged
+      --env VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
+      --device=/dev/davinci0
+      --device=/dev/davinci1
+      --device=/dev/davinci2
+      --device=/dev/davinci3
+      --device=/dev/davinci4
+      --device=/dev/davinci5
+      --device=/dev/davinci6
+      --device=/dev/davinci7
+      --device=/dev/davinci8
+      --device=/dev/davinci9
+      --device=/dev/davinci10
+      --device=/dev/davinci11
+      --device=/dev/davinci12
+      --device=/dev/davinci13
+      --device=/dev/davinci14
+      --device=/dev/davinci15
       --device=/dev/davinci_manager
       --device=/dev/devmm_svm
       --device=/dev/hisi_hdc
-    # No volumes: see the mthreads note below. The ARC `k8s-novolume` hook
-    # cannot bind-mount host paths, so the CANN driver and add-ons have to
-    # come from the image.
-    container_volumes: []
+    # Host driver and management tools must be visible in the job container.
+    container_volumes:
+      - /usr/local/dcmi:/usr/local/dcmi
+      - /usr/local/bin/npu-smi:/usr/local/bin/npu-smi
+      - /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/
+      - /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info
+      - /usr/local/Ascend/driver:/usr/local/Ascend/driver
+      - /usr/local/sbin:/usr/local/sbin
+      - /etc/ascend_install.info:/etc/ascend_install.info
+      - /data:/data
     # setup.sh installs the backend's pinned FlagTree (COMPILER=flagtree, see
     # unittest.yaml) and keeps the image's torch and vLLM.
     install_with_setup_sh: true
