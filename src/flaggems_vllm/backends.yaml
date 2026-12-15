@@ -87,7 +87,7 @@ runtime_deps:
   - "packaging"
   - "pybind11"
   - "PyYAML>=6.0"
-  - "sqlalchemy"
+  - "sqlalchemy>=1.4.31,<2.1"
 
 # Short vendor names accepted on the command line (setup.sh <alias>).
 aliases:

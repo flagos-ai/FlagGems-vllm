@@ -19,6 +19,7 @@ is easy to read. Mirrors the kernel's quantization exactly -> tight comparison.
 """
 
 import importlib
+import io
 import math
 
 import pytest
@@ -49,6 +50,7 @@ def nvidia_capability():
 CAPABILITY = nvidia_capability()
 HOPPER = CAPABILITY is not None and CAPABILITY[0] == 9
 FP8_GPU = CAPABILITY is not None and CAPABILITY >= (8, 9)
+ASCEND = flaggems_vllm.vendor_name == "ascend" and torch.npu.is_available()
 HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
 METAX = flaggems_vllm.vendor_name == "metax" and torch.cuda.is_available()
 MTHREADS = flaggems_vllm.vendor_name == "mthreads" and torch.musa.is_available()
@@ -59,9 +61,9 @@ requires_hopper = pytest.mark.skipif(not HOPPER, reason="requires NVIDIA Hopper 
 pytestmark = [
     pytest.mark.dsv41_o_proj,
     pytest.mark.skipif(
-        not (FP8_GPU or HYGON or METAX or MTHREADS),
+        not (FP8_GPU or ASCEND or HYGON or METAX or MTHREADS),
         reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
-        "8.9+), Hygon DCU, MetaX or MThreads GPU",
+        "8.9+), Ascend NPU, Hygon DCU, MetaX or MThreads GPU",
     ),
 ]
 
@@ -136,7 +138,7 @@ def ref_dsv41_o_proj(
     quantize_activation=True,
 ):
     """Step-by-step reference. Returns z [T, G * o_lora_rank] in fp32."""
-    if MTHREADS:
+    if ASCEND or MTHREADS:
         attn_out, positions, cos_sin_cache = (
             t.cpu() for t in (attn_out, positions, cos_sin_cache)
         )
@@ -189,8 +191,12 @@ def make_inputs(
         0, MAX_POSITION, (num_tokens,), dtype=torch.int64, device=device
     )
     cos_sin_cache = make_cos_sin_cache(MAX_POSITION, ROPE_DIM, device=device)
-    w = torch.randn(n_groups * o_lora_rank, k, device=device) / math.sqrt(k)
+    weight_device = "cpu" if ASCEND else device
+    w = torch.randn(n_groups * o_lora_rank, k, device=weight_device) / math.sqrt(k)
     w_fp8, w_scale = per_block_cast_to_fp8(w)  # 2D, as loaded by vLLM
+    if ASCEND:
+        w_fp8 = w_fp8.view(torch.uint8).to(device).view(torch.float8_e4m3fn)
+        w_scale = w_scale.to(device)
     return attn_out, positions, cos_sin_cache, w_fp8, w_scale
 
 
@@ -320,15 +326,18 @@ def test_dsv41_o_proj_empty():
 
 def _bf16_weight(w, ws, n_groups, rank):
     """BF16 wo_a without scales, the layout vLLM keeps for an unquantized wo_a."""
+    device = w.device
+    if ASCEND:
+        w, ws = w.view(torch.uint8).cpu().view(torch.float8_e4m3fn), ws.cpu()
     w3 = ref_dequant_weight(
         w.view(n_groups, rank, -1), ws.view(n_groups, rank // QUANT_BLOCK, -1)
     )
-    return w3.to(torch.bfloat16).view(w.shape)
+    return w3.to(device=device, dtype=torch.bfloat16).view(w.shape)
 
 
 def ref_dsv41_o_proj_bf16(attn_out, positions, cos_sin_cache, w16, n_groups, hpg, rank):
     """vLLM's non-quantizing branch: rotate into BF16, then a BF16 x BF16 GEMM."""
-    if MTHREADS:
+    if ASCEND or MTHREADS:
         attn_out, positions, cos_sin_cache, w16 = (
             t.cpu() for t in (attn_out, positions, cos_sin_cache, w16)
         )
@@ -360,7 +369,7 @@ def test_dsv41_o_proj_bf16_weight(num_tokens, n_groups, hpg, rank):
     assert torch.equal(res3, res)
 
 
-@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.skipif(not (ASCEND or MTHREADS), reason="requires Ascend or MThreads")
 @pytest.mark.parametrize(
     "weight_dtype,groups,tokens",
     [("fp8", 1, 1), ("fp8", 8, 1), ("fp8", 1, 7), ("bf16", 2, 7), ("fp8", 8, 512)],
@@ -393,7 +402,7 @@ def test_dsv41_o_proj_strided_heads(weight_dtype, groups, tokens):
     assert_relative_close(res, ref, groups, rank, max_rel=tol)
 
 
-@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.skipif(not (ASCEND or MTHREADS), reason="requires Ascend or MThreads")
 @pytest.mark.parametrize("tokens", [1, 4])
 def test_dsv41_o_proj_weight_updates_and_out_validation(tokens):
     groups, hpg, rank = 1, 8, 128
@@ -419,7 +428,7 @@ def test_dsv41_o_proj_weight_updates_and_out_validation(tokens):
         call_gems(*args, out=o.flatten()[: tokens * rank].view(tokens, rank))
 
 
-@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.skipif(not (ASCEND or MTHREADS), reason="requires Ascend or MThreads")
 @pytest.mark.parametrize("tokens,groups,hpg", [(1, 1, 8), (257, 2, 1)])
 def test_dsv41_o_proj_fp8_block_scales_and_nan(tokens, groups, hpg):
     rank = 256
@@ -462,6 +471,89 @@ def test_dsv41_o_proj_mthreads_partial_column_tile(groups, rank):
     assert call_gems(*args, out=out) is out
     assert_relative_close(out, ref_dsv41_o_proj(*args), groups, rank)
     assert (storage[-128:] == 73).all()
+
+
+@pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
+@pytest.mark.parametrize("groups,pad_heads", [(8, 1), (9, 1), (16, 0)])
+def test_dsv41_o_proj_ascend_prefill_chunk_boundaries(groups, pad_heads):
+    tokens, hpg, rank = 4096, 8, 256
+    x, pos, cache, w, ws = make_inputs(tokens, groups, hpg, rank, pad_heads=pad_heads)
+    out = torch.empty((tokens, groups * rank), device=x.device, dtype=x.dtype)
+    assert call_gems(x, pos, cache, w, ws, groups, hpg, rank, out=out) is out
+    # Check every output group on the caller stream, including the token
+    # boundaries used when the group count cannot be split evenly.
+    idx = torch.tensor(
+        [i for n in range(0, tokens + 1, 512) for i in (n - 1, n) if 0 <= i < tokens],
+        device=x.device,
+    )
+    ref = ref_dsv41_o_proj(
+        x[idx],
+        pos[idx],
+        cache,
+        w.view(groups, rank, -1),
+        ws.view(groups, rank // QUANT_BLOCK, -1),
+        groups,
+        hpg,
+        rank,
+    )
+    assert_relative_close(out[idx], ref, groups, rank)
+
+
+@pytest.mark.skipif(
+    not ASCEND or not hasattr(getattr(torch, "npu", None), "NPUGraph"),
+    reason="requires Ascend graph capture",
+)
+def test_dsv41_o_proj_ascend_graph_replays_current_weights():
+    groups, hpg, rank = 1, 8, 128
+    args = make_inputs(1, groups, hpg, rank)
+    out = torch.empty((1, rank), device=args[0].device, dtype=torch.bfloat16)
+    original = call_gems(*args, groups, hpg, rank, out=out).clone()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        call_gems(*args, groups, hpg, rank, out=out)
+    args[-1].mul_(2)
+    graph.replay()
+    torch.testing.assert_close(out, original * 2, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
+def test_dsv41_o_proj_ascend_reuses_weight_across_streams():
+    groups, hpg, rank = 2, 1, 128
+    x, pos, table, w, ws = make_inputs(33, groups, hpg, rank)
+    w = w.view(groups, rank, -1)
+    ws = ws.view(groups, rank // QUANT_BLOCK, -1)
+    # Isolate the rotated features so a stale positions buffer changes the result.
+    x[..., :NOPE_DIM].zero_()
+    inputs = [(x * (i + 1), torch.full_like(pos, 37 * i)) for i in range(4)]
+    caller, other = torch.npu.current_stream(), torch.npu.Stream()
+    other.wait_stream(caller)
+    outputs = []
+    for i, stream in enumerate((caller, other)):
+        with torch.npu.stream(stream):
+            for activation, positions in inputs[2 * i : 2 * i + 2]:
+                outputs.append(
+                    call_gems(activation, positions, table, w, ws, groups, hpg, rank)
+                )
+    caller.wait_stream(other)
+    assert len({out.data_ptr() for out in outputs}) == len(outputs)
+    for (activation, positions), out in zip(inputs, outputs):
+        ref = ref_dsv41_o_proj(activation, positions, table, w, ws, groups, hpg, rank)
+        assert_relative_close(out, ref, groups, rank)
+
+
+@pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
+def test_dsv41_o_proj_ascend_weight_serialization():
+    groups, hpg, rank = 1, 8, 128
+    o, pos, cache, weight, scale = make_inputs(1, groups, hpg, rank)
+    weight = torch.nn.Parameter(weight, requires_grad=False)
+    call_gems(o, pos, cache, weight, scale, groups, hpg, rank)
+
+    buffer = io.BytesIO()
+    torch.save(weight, buffer)
+    buffer.seek(0)
+    restored = torch.load(buffer, map_location="cpu", weights_only=True)
+    assert restored.dtype == weight.dtype
+    assert torch.equal(restored.view(torch.uint8), weight.view(torch.uint8).cpu())
 
 
 def test_dsv41_o_proj_unsupported():
