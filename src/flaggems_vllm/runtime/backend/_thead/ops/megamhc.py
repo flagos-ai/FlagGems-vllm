@@ -15,23 +15,19 @@
 """PPU MegaMHC host dispatch, validation, and lazy SDK bindings."""
 
 import functools
-import hashlib
 import math
 import os
-import subprocess
-import tempfile
 from pathlib import Path
 
 import torch
 import triton
-from triton.runtime.cache import get_cache_manager
 
 from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.runtime.backend._thead.ops.megamhc_kernel import mega_mhc_kernel
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
 _PIPELINE_TLE_FEATURES = ("load",)
-_NATIVE_TLE_FEATURES = ("gpu.alloc", "gpu.local_ptr")
+_RAW_TLE_FEATURES = ("gpu.alloc", "gpu.local_ptr", "raw.call")
 
 
 @functools.lru_cache(maxsize=3)
@@ -48,61 +44,18 @@ def _supports_tle(features):
 
 
 @functools.lru_cache(maxsize=1)
-def device_bitcode():
-    """Compile the optional PPU device helpers for the fused pipeline."""
+def _raw_sdk():
+    """Return the SDK root only when eager PPU Raw compilation is available."""
     sdk = Path(os.environ.get("PPU_SDK", "/usr/local/PPU_SDK"))
-    compiler = sdk / "bin" / "clang++"
-    headers = sdk / "CUDA_SDK" / "include"
-    if not compiler.is_file() or not (headers / "hggc_runtime.h").is_file():
+    if not all((sdk / "bin" / tool).is_file() for tool in ("clang++", "opt")):
         return None
-    source = Path(__file__).with_name("megamhc_device.cu")
-    compiler_stat = compiler.stat()
-    digest = hashlib.sha256(
-        source.read_bytes()
-        + f"{compiler.resolve()}:{compiler_stat.st_size}:{compiler_stat.st_mtime_ns}".encode()
-    )
-    version_file = sdk / "VERSION.txt"
-    if version_file.is_file():
-        digest.update(version_file.read_bytes())
-    cache = get_cache_manager(digest.hexdigest())
-    name = "megamhc-ppu001.bc"
-    path = cache.get_file(name)
-    if path is None:
-        with tempfile.TemporaryDirectory(dir=cache.cache_dir) as temporary:
-            bitcode = Path(temporary) / name
-            try:
-                subprocess.run(
-                    [
-                        str(compiler),
-                        "-x",
-                        "hggc",
-                        "--hggc-device-only",
-                        "--cuda-gpu-arch=ppu001",
-                        "-std=c++17",
-                        "-O2",
-                        "-ffp-contract=off",
-                        "-fgpu-rdc",
-                        "-emit-llvm",
-                        "-c",
-                        "-I",
-                        str(sdk / "include"),
-                        "-I",
-                        str(headers),
-                        "-Xclang",
-                        "-fno-cuda-host-device-constexpr",
-                        "-D___HGGC_CG_HELPER_H___",
-                        "-D__CUDACC_RDC__",
-                        str(source),
-                        "-o",
-                        str(bitcode),
-                    ],
-                    check=True,
-                    capture_output=True,
-                )
-            except (OSError, subprocess.CalledProcessError):
-                return None
-            path = cache.put(bitcode.read_bytes(), name, binary=True)
-    return path
+    if not (sdk / "CUDA_SDK" / "include" / "hggc_runtime.h").is_file():
+        return None
+    try:
+        from flaggems_vllm.runtime.backend._thead.ops import megamhc_raw  # noqa: F401
+    except ImportError:
+        return None
+    return sdk
 
 
 _PROJECTION_BLOCK_K = 64
@@ -346,14 +299,14 @@ def mega_mhc(
                 has_norm,
                 multiprocessors,
                 packed_fn=packed_fn,
-                use_native_post=implementation == "auto",
+                use_raw_post=implementation == "auto",
             )
             return new_residual.view(residual.shape), *outputs
 
         new_residual = torch.empty_like(residual)
         # Reuse large FP32 weight matrices across a few rows. SIMD keeps
         # small queues on the full compute grid without the MMA mode limit.
-        native_simt = (
+        use_raw_simt = (
             implementation == "auto"
             and (properties.major, properties.minor) == (8, 0)
             and multiprocessors < tokens <= 8 * multiprocessors
@@ -364,36 +317,49 @@ def mega_mhc(
             and sinkhorn_repeat < 2**32
             and norm.dtype == torch.bfloat16
             and all(t.data_ptr() % 16 == 0 for t in (x, residual, fn, norm))
-            and _supports_tle(_NATIVE_TLE_FEATURES)
+            and _supports_tle(_RAW_TLE_FEATURES)
         )
-        if native_simt:
-            bitcode = device_bitcode()
-            if bitcode is not None:
-                from flaggems_vllm.runtime.backend._thead.ops.megamhc_tle import (
-                    mega_mhc_simt_kernel,
-                )
+        sdk = _raw_sdk() if use_raw_simt else None
+        if sdk is not None:
+            from flaggems_vllm.runtime.backend._thead.ops.megamhc_raw import raw_simt
+            from flaggems_vllm.runtime.backend._thead.ops.megamhc_tle import (
+                mega_mhc_simt_kernel,
+            )
 
-                rows, warps, blocks, large_blocks = _simt_launch_config(
-                    tokens, hidden, mixes, multiprocessors
-                )
-                mega_mhc_simt_kernel[(blocks,)](
-                    *inputs,
-                    new_residual,
-                    *outputs,
-                    *scalars,
-                    tokens,
-                    hidden,
-                    streams,
-                    has_norm,
-                    rows,
-                    warps,
-                    LARGE_BLOCKS=large_blocks,
-                    num_warps=warps,
-                    num_stages=1,
-                    enable_fp_fusion=False,
-                    extern_libs={"megamhc": bitcode},
-                )
-                return new_residual, *outputs
+            rows, warps, blocks, large_blocks = _simt_launch_config(
+                tokens, hidden, mixes, multiprocessors
+            )
+            raw_full = raw_simt(sdk, warps, streams, rows, hidden, has_norm)
+            raw_half = (
+                raw_simt(sdk, warps, streams, rows // 2, hidden, has_norm)
+                if large_blocks
+                else None
+            )
+            raw_single = (
+                raw_simt(sdk, warps, streams, 1, hidden, has_norm)
+                if tokens % rows
+                else None
+            )
+            mega_mhc_simt_kernel[(blocks,)](
+                *inputs,
+                new_residual,
+                *outputs,
+                *scalars,
+                tokens,
+                hidden,
+                streams,
+                has_norm,
+                rows,
+                warps,
+                raw_full,
+                raw_half,
+                raw_single,
+                LARGE_BLOCKS=large_blocks,
+                num_warps=warps,
+                num_stages=1,
+                enable_fp_fusion=False,
+            )
+            return new_residual, *outputs
 
         # With only one CTA per token, use a wider K tile at low occupancy.
         # More waves favor fewer registers per CTA. Bound the accumulator for
@@ -435,7 +401,7 @@ def _launch_pipeline(
     multiprocessors,
     *,
     packed_fn=None,
-    use_native_post=False,
+    use_raw_post=False,
 ):
     from flaggems_vllm.runtime.backend._thead.ops.megamhc_tle import mega_mhc_pipeline
 
@@ -448,16 +414,21 @@ def _launch_pipeline(
     prepacked = packed_fn is not None
     split_packed = prepacked and packed_fn.ndim == 4
     aligned_prepacked = prepacked and hidden % bk == 0
-    use_native_post = (
-        use_native_post
+    use_raw_post = (
+        use_raw_post
         and prepacked
         and streams in (2, 4)
         and hidden % 256 == 0
         and inputs[0].data_ptr() % 16 == 0
         and inputs[1].data_ptr() % 16 == 0
-        and _supports_tle(_PIPELINE_TLE_FEATURES + _NATIVE_TLE_FEATURES)
+        and _supports_tle(_PIPELINE_TLE_FEATURES + _RAW_TLE_FEATURES)
     )
-    bitcode = device_bitcode() if use_native_post else None
+    sdk = _raw_sdk() if use_raw_post else None
+    raw_post_fn = None
+    if sdk is not None:
+        from flaggems_vllm.runtime.backend._thead.ops.megamhc_raw import raw_post
+
+        raw_post_fn = raw_post(sdk, streams)
     # Long queues can amortize the drain between staggered stages.
     wave, lag = (8, 2) if groups >= 4 * multiprocessors else (min(groups, 32), 0)
     short_wave = max(1, multiprocessors // 4)
@@ -524,10 +495,9 @@ def _launch_pipeline(
         compact_waves,
         PREPACKED=prepacked,
         SPLIT_PACKED=split_packed,
-        ASYNC_POST=bitcode is not None,
+        RAW_POST=raw_post_fn,
         num_warps=2,
         num_stages=1,
         enable_fp_fusion=False,
-        extern_libs={"megamhc": bitcode} if bitcode is not None else {},
     )
     return residual[:tokens]

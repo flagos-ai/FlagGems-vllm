@@ -1,12 +1,11 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""PPU TLE kernels and native bindings for AIU and SIMD fusion."""
+"""PPU TLE kernels and Raw calls for AIU and SIMD fusion."""
 
 import triton
 import triton.language as tl
 from triton.experimental.tle import language as tle
-from triton.language import core
 
 from flaggems_vllm.ops.mhc.mhc_pre import _mhc_recip
 from flaggems_vllm.runtime.backend._thead.ops.megamhc_kernel import _pack_weights
@@ -19,49 +18,6 @@ def _acquire_ready(address, expected):
     while tl.load(address, volatile=True) < expected:
         pass
     tl.atomic_add(address, 0, sem="acquire", scope="gpu")
-
-
-@core.extern
-def _post_async_call(
-    x,
-    residual,
-    weights,
-    comb,
-    output,
-    squares,
-    row,
-    comb_stride_token,
-    comb_stride_src,
-    comb_stride_dst,
-    shared,
-    hidden,
-    rows,
-    R: tl.constexpr,
-    _semantic=None,
-):
-    name = "megamhc_post_2" if R == 2 else "megamhc_post_4"
-    return core.extern_elementwise(
-        "megamhc",
-        "",
-        [
-            x,
-            residual,
-            weights,
-            comb,
-            output,
-            squares,
-            row,
-            comb_stride_token,
-            comb_stride_src,
-            comb_stride_dst,
-            shared,
-            hidden,
-            rows,
-        ],
-        {(tl.uint64,) * 10 + (tl.uint32,) * 3: (name, tl.int32)},
-        is_pure=False,
-        _semantic=_semantic,
-    )
 
 
 @triton.jit
@@ -78,25 +34,28 @@ def _post_async(
     comb_stride_dst,
     shared_buffer,
     H: tl.constexpr,
-    R: tl.constexpr,
     ROWS: tl.constexpr,
+    RAW_POST: tl.constexpr,
 ):
     address = tle.gpu.local_ptr(shared_buffer, (0,)).to(tl.uint64).to(tl.uint32)
-    _post_async_call(
-        x.to(tl.uint64),
-        residual.to(tl.uint64),
-        weights.to(tl.uint64),
-        comb.to(tl.uint64),
-        output.to(tl.uint64),
-        squares.to(tl.uint64),
-        row.to(tl.uint64),
-        tl.cast(comb_stride_token, tl.uint64),
-        tl.cast(comb_stride_src, tl.uint64),
-        tl.cast(comb_stride_dst, tl.uint64),
-        address,
-        tl.full((), H, tl.uint32),
-        tl.full((), ROWS, tl.uint32),
-        R,
+    tle.raw.call(
+        RAW_POST.value,
+        [
+            x.to(tl.uint64),
+            residual.to(tl.uint64),
+            weights.to(tl.uint64),
+            comb.to(tl.uint64),
+            output.to(tl.uint64),
+            squares.to(tl.uint64),
+            row.to(tl.uint64),
+            tl.cast(comb_stride_token, tl.uint64),
+            tl.cast(comb_stride_src, tl.uint64),
+            tl.cast(comb_stride_dst, tl.uint64),
+            address,
+            tl.full((), H, tl.uint32),
+            tl.full((), ROWS, tl.uint32),
+        ],
+        output_indices=[],
     )
 
 
@@ -532,7 +491,7 @@ def mega_mhc_pipeline(
     COMPACT_WAVES: tl.constexpr,
     PREPACKED: tl.constexpr = False,
     SPLIT_PACKED: tl.constexpr = False,
-    ASYNC_POST: tl.constexpr = False,
+    RAW_POST: tl.constexpr = None,
 ):
     GROUPS: tl.constexpr = triton.cdiv(T, M)
     K: tl.constexpr = R * H
@@ -574,7 +533,7 @@ def mega_mhc_pipeline(
             group = start + slot // POSTS
             if group < GROUPS:
                 row_start = group.to(tl.int64) * M + (slot % POSTS) * ROWS_PER_JOB
-                if ASYNC_POST and (ALIGN_T or row_start + ROWS_PER_JOB <= T):
+                if RAW_POST is not None and (ALIGN_T or row_start + ROWS_PER_JOB <= T):
                     # Two copies of X and the residual streams for this row tile.
                     shared_buffer = tle.gpu.alloc(
                         [triton.next_power_of_2(2 * POST_ROWS * 256 * (R + 1))],
@@ -595,8 +554,8 @@ def mega_mhc_pipeline(
                         comb_stride_dst,
                         shared_buffer,
                         H,
-                        R,
                         ROWS_PER_JOB,
+                        RAW_POST,
                     )
                 else:
                     for step in tl.range(
@@ -729,43 +688,6 @@ def mega_mhc_pipeline(
                     )
 
 
-@core.extern
-def _simt_tile(*args, W, R, N, _semantic=None):
-    w, r, n = W.value, R.value, N.value
-    return core.extern_elementwise(
-        "megamhc",
-        "",
-        list(args),
-        {
-            (tl.uint64,) * 16
-            + (tl.uint32,) * 3
-            + (tl.float32,) * 5
-            + (tl.uint32,): (f"megamhc_simt_{w}_{r}_{n}", tl.int32)
-        },
-        is_pure=False,
-        _semantic=_semantic,
-    )
-
-
-@triton.jit
-def _simt_rows(
-    pointers,
-    scalars,
-    first,
-    T: tl.constexpr,
-    W: tl.constexpr,
-    R: tl.constexpr,
-    N: tl.constexpr,
-):
-    if T % N == 0 or first + N <= T:
-        _simt_tile(*pointers, first, *scalars, W=W, R=R, N=N)
-    else:
-        for row in range(N):
-            token = first + row
-            if token < T:
-                _simt_tile(*pointers, token, *scalars, W=W, R=R, N=1)
-
-
 @triton.jit
 def mega_mhc_simt_kernel(
     X,
@@ -795,6 +717,9 @@ def mega_mhc_simt_kernel(
     HAS_NORM: tl.constexpr,
     ROWS: tl.constexpr,
     WARPS: tl.constexpr,
+    RAW_FULL: tl.constexpr,
+    RAW_HALF: tl.constexpr,
+    RAW_SINGLE: tl.constexpr,
     LARGE_BLOCKS: tl.constexpr = 0,
 ):
     shared = tle.gpu.alloc(
@@ -833,11 +758,35 @@ def mega_mhc_simt_kernel(
         tl.full((), int(HAS_NORM), tl.uint32),
     )
     pid = tl.program_id(0).to(tl.uint64)
-    if LARGE_BLOCKS:
-        if pid < LARGE_BLOCKS:
-            _simt_rows(pointers, scalars, pid * ROWS, T, WARPS, R, ROWS)
+    # Keep Raw calls in the kernel. FlagTree leaves Raw calls in a Triton
+    # helper out of line, which raises register pressure in these tiles.
+    if LARGE_BLOCKS and pid >= LARGE_BLOCKS:
+        first = LARGE_BLOCKS * ROWS + (pid - LARGE_BLOCKS) * (ROWS // 2)
+        if T % (ROWS // 2) == 0 or first + ROWS // 2 <= T:
+            tle.raw.call(
+                RAW_HALF.value, pointers + (first,) + scalars, output_indices=[]
+            )
         else:
-            first = LARGE_BLOCKS * ROWS + (pid - LARGE_BLOCKS) * (ROWS // 2)
-            _simt_rows(pointers, scalars, first, T, WARPS, R, ROWS // 2)
+            for row in range(ROWS // 2):
+                token = first + row
+                if token < T:
+                    tle.raw.call(
+                        RAW_SINGLE.value,
+                        pointers + (token,) + scalars,
+                        output_indices=[],
+                    )
     else:
-        _simt_rows(pointers, scalars, pid * ROWS, T, WARPS, R, ROWS)
+        first = pid * ROWS
+        if T % ROWS == 0 or first + ROWS <= T:
+            tle.raw.call(
+                RAW_FULL.value, pointers + (first,) + scalars, output_indices=[]
+            )
+        else:
+            for row in range(ROWS):
+                token = first + row
+                if token < T:
+                    tle.raw.call(
+                        RAW_SINGLE.value,
+                        pointers + (token,) + scalars,
+                        output_indices=[],
+                    )

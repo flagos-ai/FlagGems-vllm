@@ -6,8 +6,12 @@
 #include <type_traits>
 
 namespace {
-constexpr unsigned kColumns = 256;
 constexpr unsigned kLanes = 32;
+}
+
+#ifdef MEGAMHC_POST_STREAMS
+namespace {
+constexpr unsigned kColumns = 256;
 constexpr unsigned kValues = kColumns / kLanes;
 constexpr unsigned kRows = 2;
 
@@ -182,9 +186,12 @@ post(uint64_t x, uint64_t residual, uint64_t post_weights,
                    comb_t, comb_s, comb_d, smem, hidden, rows);                \
   }
 
+#if MEGAMHC_POST_STREAMS == 2
 DEFINE_MHC_POST(2)
+#elif MEGAMHC_POST_STREAMS == 4
 DEFINE_MHC_POST(4)
-
+#endif
+#else
 // Multi-row SIMD projection reuses the FP32 weights without MMA mode.
 namespace megamhc_simt {
 // Eight packed vectors cap the normalization cache at 32 registers per lane.
@@ -722,7 +729,7 @@ epilogue(uint64_t residual, uint64_t fnp, uint64_t np, uint64_t nc, uint64_t yp,
 
 } // namespace megamhc_simt
 
-#define MHC_SIMT(W, R, N)                                                      \
+#define MHC_SIMT_IMPL(W, R, N)                                                      \
   extern "C" __device__ __attribute__((always_inline)) int                     \
   megamhc_simt_##W##_##R##_##N(                                                \
       uint64_t x, uint64_t residual, uint64_t post, uint64_t comb,             \
@@ -732,23 +739,14 @@ epilogue(uint64_t residual, uint64_t fnp, uint64_t np, uint64_t nc, uint64_t yp,
       unsigned shared, unsigned repeat, float rms_eps, float pre_eps,          \
       float sink_eps, float mult, float norm_eps, unsigned has_norm) {         \
     megamhc_simt::project<W, R, N>(x, residual, post, comb, fn, output, token, \
-                                   s0, s1, s2, hidden, shared, rms_eps);       \
+                                   s0, s1, s2, MEGAMHC_SIMT_HIDDEN, shared, rms_eps);       \
     if constexpr (megamhc_simt::kCtaRetry<W, R, N>)                            \
-      megamhc_simt::retry_projection<W, R, N>(output, fn, token, hidden,       \
+      megamhc_simt::retry_projection<W, R, N>(output, fn, token, MEGAMHC_SIMT_HIDDEN,       \
                                               shared);                         \
     return megamhc_simt::epilogue<W, R, N>(                                    \
-        output, fn, new_post, new_comb, y, scale, base, norm, token, hidden,   \
-        shared, repeat, pre_eps, sink_eps, mult, norm_eps, has_norm);          \
+        output, fn, new_post, new_comb, y, scale, base, norm, token, MEGAMHC_SIMT_HIDDEN,   \
+        shared, repeat, pre_eps, sink_eps, mult, norm_eps, MEGAMHC_SIMT_HAS_NORM);          \
   }
-#define MHC_SIMT_STREAMS(R)                                                    \
-  MHC_SIMT(8, R, 1)                                                            \
-  MHC_SIMT(8, R, 2)                                                            \
-  MHC_SIMT(8, R, 4)
-MHC_SIMT_STREAMS(1)
-MHC_SIMT_STREAMS(2)
-MHC_SIMT_STREAMS(4)
-// Only the 24-head projection selects wider CTAs; narrow mixes use 8 warps.
-MHC_SIMT(16, 4, 1)
-MHC_SIMT(16, 4, 2)
-MHC_SIMT(32, 4, 1)
-MHC_SIMT(32, 4, 2)
+#define MHC_SIMT(W, R, N) MHC_SIMT_IMPL(W, R, N)
+MHC_SIMT(MEGAMHC_SIMT_WARPS, MEGAMHC_SIMT_STREAMS, MEGAMHC_SIMT_ROWS)
+#endif

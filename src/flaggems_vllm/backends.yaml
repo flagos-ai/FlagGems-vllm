@@ -478,7 +478,7 @@ backends:
     vendor: thead
     python: "3.12"
     triton: triton==3.6.0+v0.2.0.ppu2.1.1
-    flagtree: flagtree==0.7.0+ppu3.6
+    flagtree: flagtree==0.7.1+ppu3.6
     vllm:
       - vllm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/vllm/0.23.0+v0.2.0.ppu2.2.0/vllm-0.23.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
       - scikit-learn>=1.5

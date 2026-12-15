@@ -1424,10 +1424,10 @@ def test_mega_mhc_prepacked_graph_replay(
             "flaggems_vllm.runtime.backend._thead.ops.megamhc"
         )
 
-        def unexpected_bitcode():
-            pytest.fail("Triton implementation requested device bitcode")
+        def unexpected_raw_sdk():
+            pytest.fail("Triton implementation requested the Raw SDK")
 
-        monkeypatch.setattr(mod, "device_bitcode", unexpected_bitcode)
+        monkeypatch.setattr(mod, "_raw_sdk", unexpected_raw_sdk)
     packed = flaggems_vllm.pack_mega_mhc_weights(args[4])
     # Keep the original weights for the reference and change the input
     # weights after capture to verify the graph reads the packed snapshot.
@@ -1637,13 +1637,13 @@ def test_mega_mhc_without_native_helpers(
 ):
     mod = importlib.import_module("flaggems_vllm.runtime.backend._thead.ops.megamhc")
 
-    def unexpected_bitcode():
-        pytest.fail("Triton implementation requested device bitcode")
+    def unexpected_raw_sdk():
+        pytest.fail("Triton implementation requested the Raw SDK")
 
     monkeypatch.setattr(
         mod,
-        "device_bitcode",
-        unexpected_bitcode if implementation == "triton" else lambda: None,
+        "_raw_sdk",
+        unexpected_raw_sdk if implementation == "triton" else lambda: None,
     )
     if disable_tle:
         monkeypatch.setattr(mod, "_supports_tle", lambda features: False)
@@ -1665,14 +1665,22 @@ def test_mega_mhc_without_native_helpers(
 
 @pytest.mark.parametrize(
     "pipeline,unsupported",
-    [(True, "load"), (True, "gpu.alloc"), (False, "gpu.local_ptr")],
+    [
+        (True, "load"),
+        (True, "gpu.alloc"),
+        (True, "raw.call"),
+        (False, "raw.call"),
+        (False, "gpu.local_ptr"),
+    ],
 )
 @requires_ppu
 def test_mega_mhc_checks_backend_tle_support(pipeline, unsupported, monkeypatch):
     mod = importlib.import_module("flaggems_vllm.runtime.backend._thead.ops.megamhc")
     tle_api = pytest.importorskip("triton.experimental.tle")
-    if not mod.has_triton_tle_attrs(("load", "gpu.alloc", "gpu.local_ptr")):
+    if not mod.has_triton_tle_attrs(("load", "gpu.alloc", "gpu.local_ptr", "raw.call")):
         pytest.skip("requires the TLE Python primitives")
+    if not callable(getattr(tle_api, "is_tle_supported", None)):
+        pytest.skip("requires the backend TLE capability query")
     if pipeline and unsupported != "load" and not tle_api.is_tle_supported("load"):
         pytest.skip("requires TLE load on the active backend")
 
@@ -1682,8 +1690,8 @@ def test_mega_mhc_checks_backend_tle_support(pipeline, unsupported, monkeypatch)
         queried.append(features)
         return unsupported not in features
 
-    def unexpected_bitcode():
-        pytest.fail("an unsupported TLE primitive enabled native helpers")
+    def unexpected_raw_sdk():
+        pytest.fail("an unsupported TLE primitive enabled Raw bindings")
 
     launched_pipeline = False
     launch_pipeline = mod._launch_pipeline
@@ -1696,7 +1704,7 @@ def test_mega_mhc_checks_backend_tle_support(pipeline, unsupported, monkeypatch)
     mod._supports_tle.cache_clear()
     try:
         monkeypatch.setattr(tle_api, "is_tle_supported", supports)
-        monkeypatch.setattr(mod, "device_bitcode", unexpected_bitcode)
+        monkeypatch.setattr(mod, "_raw_sdk", unexpected_raw_sdk)
         monkeypatch.setattr(mod, "_launch_pipeline", record_pipeline)
         properties = torch.cuda.get_device_properties(torch.cuda.current_device())
         sms = properties.multi_processor_count
