@@ -703,3 +703,9 @@ elif _runtime.device.vendor_name == "ascend":
     flash_attn_varlen_func = ascend_attention.flash_attn_varlen_func  # noqa: F811
     flash_attn_varlen_func_w8a8 = ascend_attention.flash_attn_varlen_func_w8a8
     __all__.append("flash_attn_varlen_func_w8a8")
+
+    from flaggems_vllm.runtime.backend._ascend.ops.mega_mla import (  # noqa: F401
+        mega_mla,
+    )
+
+    __all__.append("mega_mla")
