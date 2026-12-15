@@ -34,6 +34,7 @@ from .consts import (
     BenchmarkMetrics,
     BenchmarkResult,
     OperationAttribute,
+    bundled_base_data,
     check_metric_dependencies,
     lookup_base_record_ex,
     lookup_scaling_factor,
@@ -732,9 +733,9 @@ class Benchmark:
             ]
         return args, kwargs
 
-    def get_baseline_scaling_factor(self, record, dtype):
+    def get_baseline_scaling_factor(self, record, dtype, base_data=None):
         return lookup_scaling_factor(
-            Config.base_data,
+            base_data if base_data is not None else Config.base_data,
             vendor_name,
             record.get("bottle_neck_unit"),
             self.scaling_dtype or dtype,
@@ -879,6 +880,30 @@ class Benchmark:
                             self.base_variant,
                         )
                         base_ms = base_rec.get("latency_ms") if base_rec else None
+                        # The environment's --base-data may predate this
+                        # operator: the per-operator collectors emit one file
+                        # each (benchmark/base_data/<op>_h100.json), and a vendor
+                        # whose vLLM lacks the surface has no on-machine reference
+                        # either.  Fall back to the shipped ruler so the entry
+                        # stays measurable instead of failing the whole file.
+                        base_scale_data = Config.base_data
+                        base_source = "nv-baseline"
+                        if base_ms is None:
+                            bundled = bundled_base_data(self.op_name)
+                            if bundled is not None:
+                                bundled_rec, _ = lookup_base_record_ex(
+                                    bundled,
+                                    self.op_name,
+                                    dtype,
+                                    metric.shape_detail,
+                                    self.base_variant,
+                                )
+                                if bundled_rec is not None:
+                                    base_rec = bundled_rec
+                                    base_ms = base_rec.get("latency_ms")
+                                    base_scale_data = bundled
+                                    base_source = "bundled-h100"
+                                    miss_reason = None
                         if base_ms is not None:
                             # Both baseline (latency_ms) and metric.latency are in
                             # ms, so the raw ratio is dimensionless. Divide by this
@@ -889,7 +914,9 @@ class Benchmark:
                             # away the hardware peak gap; missing factor -> raw
                             # ratio.
                             speedup = base_ms / metric.latency
-                            factor = self.get_baseline_scaling_factor(base_rec, dtype)
+                            factor = self.get_baseline_scaling_factor(
+                                base_rec, dtype, base_scale_data
+                            )
                             if factor:
                                 speedup /= factor
                             metric.compared_speedup = speedup
@@ -897,7 +924,7 @@ class Benchmark:
                                 f"[vs Base] {self.op_name} shape={metric.shape_detail} "
                                 f"base={base_ms:.6f}ms gems={metric.latency:.6f}ms "
                                 f"factor={factor} vs_base={speedup:.3f} "
-                                f"source=nv-baseline"
+                                f"source={base_source}"
                             )
                         else:
                             # No baseline match: record and print the precise
