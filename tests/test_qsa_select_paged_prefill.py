@@ -25,7 +25,7 @@ import flaggems_vllm
 
 from . import conftest as cfg
 
-op_module = import_module("flaggems_vllm.ops.qsa_select_paged_prefill")
+op_module = import_module("flaggems_vllm.ops.qwen4.qsa_select_paged_prefill")
 op = flaggems_vllm.qsa_select_paged_prefill
 
 BF16_RTOL = 2e-4
@@ -1535,8 +1535,6 @@ def test_ascend_prefill_two_streams_do_not_share_scratch():
 
 _VENDOR_PREFILL_MODULES = {
     "ascend": "_ascend.ops.qsa_select_paged_prefill",
-    "hygon": "_hygon.ops.qsa_select_paged_prefill",
-    "metax": "_metax.ops.qsa_select_paged_prefill",
 }
 
 

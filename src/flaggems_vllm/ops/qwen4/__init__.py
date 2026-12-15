@@ -50,6 +50,7 @@ from flaggems_vllm.ops.qwen4.qsa_compress_groups_with_ratio import (
 )
 from flaggems_vllm.ops.qwen4.qsa_prepare import qsa_prepare
 from flaggems_vllm.ops.qwen4.qsa_select_paged_decode import qsa_select_paged_decode
+from flaggems_vllm.ops.qwen4.qsa_select_paged_prefill import qsa_select_paged_prefill
 from flaggems_vllm.ops.qwen4.qsa_sparse_paged_attention import (
     qsa_sparse_paged_attention,
 )
@@ -94,4 +95,5 @@ __all__ = [
     "qwen4_vendor_store_qsa_rows",
     "qsa_prepare",
     "qsa_select_paged_decode",
+    "qsa_select_paged_prefill",
 ]
