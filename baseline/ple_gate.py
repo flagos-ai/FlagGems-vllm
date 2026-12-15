@@ -5,7 +5,7 @@ from importlib import import_module
 
 import torch
 
-OP_NAME = "ple_gate_norm"
+OP_NAME = "ple_gate"
 DTYPES = [torch.bfloat16, torch.float16]
 IS_INPLACE = False
 TOKENS = (64, 128, 512, 1000, 2048, 4096, 5000, 8191, 8192)

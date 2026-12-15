@@ -71,9 +71,6 @@ PYTHON_BIN="${PYTHON:-python3}"
 PYTHON_VERSION="${PYTHON_VERSION:-}"
 VENV_DIR="${VENV_DIR:-.venv}"
 PIP_INDEX_URL="${PIP_INDEX_URL:-}"
-FLAG_GEMS_VERSION="${FLAG_GEMS_VERSION:-}"
-FLAG_GEMS_INDEX="${FLAG_GEMS_INDEX:-}"
-FLAG_GEMS_FALLBACK_INDEX="${FLAG_GEMS_FALLBACK_INDEX:-}"
 # Extra pip flags for --no-venv, filled in by detect_pip_system_flags.
 PIP_INSTALL_FLAGS=()
 PIP_UNINSTALL_FLAGS=()
@@ -172,10 +169,6 @@ Environment:
                         Primary package index.
   FLAG_GEMS_VERSION=${FLAG_GEMS_VERSION:-<from registry>}
                         Pin flag-gems; empty uses the registry default.
-  FLAG_GEMS_INDEX=${FLAG_GEMS_INDEX:-<from registry>}
-                        Index that publishes flag-gems.
-  FLAG_GEMS_FALLBACK_INDEX=${FLAG_GEMS_FALLBACK_INDEX:-<from registry>}
-                        Searched when FLAG_GEMS_INDEX lacks the pinned release.
   VLLM_VERSION=${VLLM_VERSION:-<from backend>}
                         Override the backend's 'vllm==...' pin.
   VLLM_PACKAGE=${VLLM_PACKAGE:-<from backend>}
@@ -392,7 +385,7 @@ create_venv() {
 #
 # `--index-mode=flagos` prefers the per-vendor FlagOS index and falls back to
 # the mirror. It is used for the vendor torch stack and the compiler. All other
-# installs (build tools, flag-gems, vLLM, this repository) use the mirror only:
+# calls to install_packages use the mirror for build tools, vLLM and this repo:
 # the FlagOS nvidia index publishes vLLM variants that can shadow the plain
 # PyPI release and make the request unsatisfiable.
 install_packages() {
@@ -402,7 +395,6 @@ install_packages() {
     case "${arg}" in
       --reinstall) force=1 ;;
       --index-mode=flagos) index_mode="flagos" ;;
-      --index-mode=flag-gems) index_mode="flag-gems" ;;
       --index-mode=mirror) index_mode="mirror" ;;
       *) args+=("${arg}") ;;
     esac
@@ -424,12 +416,6 @@ install_packages() {
     local -a index_args=(--index-url "${MIRROR}")
     if [ "${index_mode}" = "flagos" ]; then
       index_args=(--index-url "${FLAGOS_PYPI}" --extra-index-url "${MIRROR}")
-    elif [ "${index_mode}" = "flag-gems" ]; then
-      index_args=(--index-url "${FLAG_GEMS_INDEX}")
-      if [ -n "${FLAG_GEMS_FALLBACK_INDEX}" ]; then
-        index_args+=(--extra-index-url "${FLAG_GEMS_FALLBACK_INDEX}")
-      fi
-      index_args+=(--extra-index-url "${MIRROR}")
     fi
     "${PYTHON_BIN}" -m pip install --disable-pip-version-check \
       "${PIP_INSTALL_FLAGS[@]+"${PIP_INSTALL_FLAGS[@]}"}" \
@@ -451,12 +437,6 @@ install_packages() {
         --index "${FLAGOS_PYPI}"
         --default-index "${MIRROR}"
       )
-    elif [ "${index_mode}" = "flag-gems" ]; then
-      index_args=(--index "${FLAG_GEMS_INDEX}")
-      if [ -n "${FLAG_GEMS_FALLBACK_INDEX}" ]; then
-        index_args+=(--index "${FLAG_GEMS_FALLBACK_INDEX}")
-      fi
-      index_args+=(--default-index "${MIRROR}")
     fi
     uv pip install --python "${PYTHON_BIN}" --no-config \
       "${index_args[@]}" \
@@ -522,60 +502,6 @@ PY
     printf "pip: %s (externally managed or read-only Python)\n" \
       "${PIP_INSTALL_FLAGS[*]}"
   fi
-}
-
-# Report whether the installed flag_gems satisfies the pinned FLAG_GEMS_VERSION.
-# Prints "ok|<version>" (installed, and not older than the pin), "old|<version>"
-# or "none|".
-flag_gems_state() {
-  "${PYTHON_BIN}" - "${FLAG_GEMS_VERSION}" <<'PY' 2>/dev/null || echo "none|"
-import importlib.metadata as md
-import re
-import sys
-
-pin = sys.argv[1] if len(sys.argv) > 1 else ""
-
-
-def parse(version):
-    return tuple(int(n) for n in re.findall(r"\d+", version.split("+")[0])[:4])
-
-
-installed = ""
-for name in ("flag-gems", "flag_gems"):
-    try:
-        installed = md.version(name)
-        break
-    except md.PackageNotFoundError:
-        continue
-if not installed:
-    print("none|")
-elif pin and parse(installed) < parse(pin):
-    print(f"old|{installed}")
-else:
-    print(f"ok|{installed}")
-PY
-}
-
-# Check whether at least one configured FlagGems PEP 503 index is reachable.
-# Normalize trailing slashes because Nexus returns HTTP 404 on `/simple`
-# without a trailing `/` while `/simple/` and `/simple/<pkg>/` return 200.
-flag_gems_indexes_reachable() {
-  "${PYTHON_BIN}" - "${FLAG_GEMS_INDEX}" "${FLAG_GEMS_FALLBACK_INDEX}" <<'PY' >/dev/null 2>&1
-import sys
-import urllib.request
-
-urls = [u.strip() for u in sys.argv[1:] if u and u.strip()]
-for _attempt in range(2):
-    for raw_url in urls:
-        base = raw_url.rstrip("/")
-        for probe_url in (f"{base}/", f"{base}/flag-gems/"):
-            try:
-                urllib.request.urlopen(probe_url, timeout=5).close()
-                sys.exit(0)
-            except Exception:
-                pass
-sys.exit(1)
-PY
 }
 
 # Report whether the installed flagtree satisfies the pinned BACKEND_FLAGTREE.
@@ -1134,17 +1060,6 @@ main() {
     [ -n "${PYTHON_VERSION}" ] || PYTHON_VERSION="$(global_value python)"
     [ -n "${PYTHON_VERSION}" ] || PYTHON_VERSION="3.12"
   fi
-  if [ -z "${FLAG_GEMS_VERSION}" ]; then
-    FLAG_GEMS_VERSION="$(global_value flag_gems_version)"
-  fi
-  if [ -z "${FLAG_GEMS_INDEX}" ]; then
-    FLAG_GEMS_INDEX="$(global_value flag_gems_index)"
-  fi
-  [ -n "${FLAG_GEMS_INDEX}" ] || FLAG_GEMS_INDEX="${FLAGOS_PYPI}"
-  if [ -z "${FLAG_GEMS_FALLBACK_INDEX}" ]; then
-    FLAG_GEMS_FALLBACK_INDEX="$(global_value flag_gems_fallback_index)"
-  fi
-
   printf "Backend: ${CYAN}%s${NC} (vendor: %s, python: %s)" \
     "${BACKEND}" "${BACKEND_VENDOR}" "${PYTHON_VERSION}"
   ok
@@ -1211,38 +1126,20 @@ main() {
     ok
   fi
 
-  local fg_state="none|"
-  if [ "${NO_VENV}" = "1" ] && [ "${SKIP_FLAGGEMS}" != "1" ]; then
-    fg_state="$(flag_gems_state)"
-  fi
   if [ "${SKIP_FLAGGEMS}" = "1" ]; then
     warn "skipping flag-gems installation (SKIP_FLAGGEMS=1)"
-  elif [ "${fg_state%%|*}" = "ok" ]; then
-    printf "flag_gems %s already installed" "${fg_state#*|}"
-    ok
   else
-    if [ "${fg_state%%|*}" = "old" ]; then
-      printf "flag_gems %s is older than the required %s; upgrading\n" \
-        "${fg_state#*|}" "${FLAG_GEMS_VERSION}"
-    fi
-    if [ "${NO_VENV}" = "1" ] && [ "${DRY_RUN}" != "1" ] \
-        && ! flag_gems_indexes_reachable; then
-      warn "FlagGems indexes (${FLAG_GEMS_INDEX}${FLAG_GEMS_FALLBACK_INDEX:+, ${FLAG_GEMS_FALLBACK_INDEX}}) are unreachable; installing flag-gems from mirror (${MIRROR})"
-      install_packages --index-mode=mirror --no-deps \
-        "flag-gems" \
+    printf "Installing FlagGems from the FlagOS daily index ...\n"
+    if [ "${NO_VENV}" = "1" ]; then
+      DRY_RUN="${DRY_RUN}" bash "${SCRIPT_DIR}/install_flag_gems.sh" pip "${PYTHON_BIN}" \
+        "${PIP_INSTALL_FLAGS[@]+"${PIP_INSTALL_FLAGS[@]}"}" \
         --constraint "${CONSTRAINTS_FILE}"
-      ok
     else
-      printf "Installing FlagGems%s ..." \
-        "${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}"
-      # --no-deps keeps flag-gems' strict transitive pins (numpy, packaging,
-      # sqlalchemy) from replacing the vendor stack. The runtime dependencies we
-      # actually need are installed explicitly below.
-      install_packages --index-mode=flag-gems --no-deps \
-        "flag-gems${FLAG_GEMS_VERSION:+==${FLAG_GEMS_VERSION}}" \
+      DRY_RUN="${DRY_RUN}" bash "${SCRIPT_DIR}/install_flag_gems.sh" uv "${PYTHON_BIN}" \
+        "${UV_REFRESH_FLAG[@]+"${UV_REFRESH_FLAG[@]}"}" \
         --constraint "${CONSTRAINTS_FILE}"
-      ok
     fi
+    ok
   fi
 
   if [ "${#PROJECT_RUNTIME_DEPS[@]}" -gt 0 ]; then
