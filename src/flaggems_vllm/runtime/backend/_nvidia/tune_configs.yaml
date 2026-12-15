@@ -2904,3 +2904,30 @@ hc_silu:
   - META: {BLOCK_SIZE: 2048}
     num_warps: 8
     num_stages: 1
+
+from_logits:
+  # One program scans one output row; BLOCK_SIZE is the vocabulary tile.
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 16
+    num_stages: 1
