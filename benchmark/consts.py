@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import itertools
+import json
 import math
 import os
 from dataclasses import asdict, dataclass, fields
@@ -353,6 +354,37 @@ def _base_scalars_from_config(cfg):
 # 每个 (base_data, op_name) 的「张量签名 -> shape key」索引，按 base_data 的 id
 # 缓存，避免每个采集点都重建。值为 {dtype: {tensor_sig: [shape_key,...]}}。
 _SIG_INDEX_CACHE = {}
+
+
+_BUNDLED_BASE_DATA_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "base_data"
+)
+_BUNDLED_BASE_CACHE = {}
+
+
+def bundled_base_data(op_name):
+    """Return the bundled NVIDIA ruler for ``op_name``, or None when absent.
+
+    ``benchmark/base_data/<op>_h100.json`` holds the reference-chip rows the
+    per-operator collectors emit.  A run whose ``--base-data`` predates the
+    operator has no row for it, and the vendor vLLM may not implement the
+    surface on the current chip either; in that case falling back to the
+    shipped ruler keeps the perf entry measurable (through the usual chip
+    scaling factor) instead of failing the whole benchmark file.  Loaded once
+    per operator; a malformed file reads as absent.
+    """
+    if op_name in _BUNDLED_BASE_CACHE:
+        return _BUNDLED_BASE_CACHE[op_name]
+    path = os.path.join(_BUNDLED_BASE_DATA_DIR, f"{op_name}_h100.json")
+    data = None
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            data = None
+    _BUNDLED_BASE_CACHE[op_name] = data
+    return data
 
 
 def _resolve_op_entry(base_data, op_name, variant=None):

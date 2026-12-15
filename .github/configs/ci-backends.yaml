@@ -111,6 +111,9 @@ platforms:
       --init
       --shm-size=8g
     container_volumes: []
+    # setup.sh installs the backend's pinned FlagTree (COMPILER=flagtree, see
+    # unittest.yaml) and keeps the image's torch and vLLM.
+    install_with_setup_sh: true
     gpu_check_script: tools/gpu_check_thead.sh
 
   ascend:
@@ -132,6 +135,9 @@ platforms:
     # cannot bind-mount host paths, so the CANN driver and add-ons have to
     # come from the image.
     container_volumes: []
+    # setup.sh installs the backend's pinned FlagTree (COMPILER=flagtree, see
+    # unittest.yaml) and keeps the image's torch and vLLM.
+    install_with_setup_sh: true
     gpu_check_script: tools/gpu_check_ascend.sh
 
   iluvatar:
@@ -167,6 +173,9 @@ platforms:
       --device /dev/dri
       --group-add video
     container_volumes: []
+    # setup.sh installs the backend's pinned FlagTree (COMPILER=flagtree, see
+    # unittest.yaml) and keeps the image's torch and vLLM.
+    install_with_setup_sh: true
     test_env:
       FLAGTREE_BACKEND: metax
     gpu_check_script: tools/gpu_check_metax.sh
@@ -177,8 +186,7 @@ platforms:
     label: vendor/MooreThreads
     backend: mthreads-musa520
     runner_labels: mthreads-s5000-1
-    # v0.32.0 is not pullable from this registry; stay on v0.28.0.
-    container_image: registry.mthreads.com/mcconline/inference/vllm/vllm-openai:v0.28.0
+    container_image: registry.mthreads.com/mcconline/inference/vllm/vllm-openai:v0.32.0
     # Device flags follow the FlagOS `mthreads-musa520` container profile.
     container_options: >-
       --device /dev/mtgpu.0
@@ -199,6 +207,9 @@ platforms:
     # exists"). gpu_check_mthreads.sh therefore needs `mthreads-gmi` to be
     # present in the image itself.
     container_volumes: []
+    # The image's Triton predates `triton.knobs`; setup.sh installs the
+    # backend's pinned FlagTree (COMPILER=flagtree, see unittest.yaml).
+    install_with_setup_sh: true
     test_env:
       FLAGTREE_BACKEND: mthreads
     gpu_check_script: tools/gpu_check_mthreads.sh
