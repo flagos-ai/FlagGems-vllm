@@ -1796,7 +1796,13 @@ ops:
 
     routing. The aclnn cumsum dispatch has no AI_CORE path for integer
 
-    dtypes on Ascend, so this runs it as a single vector-core program.
+    dtypes on Ascend, so this runs it as a single vector-core program. Also
+
+    served on Hygon by flaggems_vllm.group_list_cumsum, with plain Triton
+
+    CDNA DPP / two-phase scan (v0) and HCU TLE layout/shared-memory bridge
+
+    scan (v1), selected by GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -1805,6 +1811,7 @@ ops:
   - fused
   - MoE
   - Reduction
+  - TLE
   kind:
   - Reduction
   stages:
