@@ -25,6 +25,18 @@ _FP8_SKIP = pytest.mark.skipif(
     and "910B" in gems.runtime.torch_device_fn.get_device_name(gems.device).upper(),
     reason="Ascend 910B does not support FP8",
 )
+_FP8_MARKS = {
+    "float8_e4m3fn": (
+        _FP8_SKIP,
+        pytest.mark.skipif(
+            gems.vendor_name == "nvidia"
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() < (8, 9),
+            reason="Triton float8_e4m3fn requires SM89+ on NVIDIA",
+        ),
+    ),
+    "float8_e5m2": (_FP8_SKIP,),
+}
 _FLOAT_DTYPES = ("float16", "bfloat16", "float32")
 if gems.vendor_name != "ascend":
     _FLOAT_DTYPES += ("float64",)
@@ -230,7 +242,7 @@ def _check(args, implementation, reference):
             implementation,
             has_logits,
             dtype,
-            marks=_FP8_SKIP if dtype.startswith("float8") else (),
+            marks=_FP8_MARKS.get(dtype, ()),
         )
         for implementation in IMPLEMENTATIONS
         for has_logits in (True, False)
@@ -258,7 +270,7 @@ def test_all_native_dtypes(has_logits, dtype, implementation, reference):
             has_logits,
             shared,
             dtypes,
-            marks=_FP8_SKIP if dtypes[0] == "float8_e4m3fn" else (),
+            marks=_FP8_MARKS.get(dtypes[0], ()),
         )
         for implementation in IMPLEMENTATIONS
         for has_logits in (True, False)

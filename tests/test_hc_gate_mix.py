@@ -22,6 +22,18 @@ _FP8_SKIP = pytest.mark.skipif(
     and "910B" in gems.runtime.torch_device_fn.get_device_name(gems.device).upper(),
     reason="Ascend 910B does not support FP8",
 )
+_FP8_MARKS = {
+    "float8_e4m3fn": (
+        _FP8_SKIP,
+        pytest.mark.skipif(
+            gems.vendor_name == "nvidia"
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() < (8, 9),
+            reason="Triton float8_e4m3fn requires SM89+ on NVIDIA",
+        ),
+    ),
+    "float8_e5m2": (_FP8_SKIP,),
+}
 _FLOAT_DTYPES = ("float16", "bfloat16", "float32")
 if gems.vendor_name != "ascend":
     _FLOAT_DTYPES += ("float64",)
@@ -151,7 +163,7 @@ def test_workload_matrix(case, dtype, implementation, workload_native):
         pytest.param(
             implementation,
             dtype,
-            marks=_FP8_SKIP if dtype.startswith("float8") else (),
+            marks=_FP8_MARKS.get(dtype, ()),
         )
         for implementation in _IMPLEMENTATIONS
         for dtype in _DTYPES
@@ -176,11 +188,7 @@ def test_native_dtypes(dtype, implementation, reference):
             implementation,
             x_dtype,
             gate_dtype,
-            marks=(
-                _FP8_SKIP
-                if x_dtype.startswith("float8") or gate_dtype.startswith("float8")
-                else ()
-            ),
+            marks=_FP8_MARKS.get(x_dtype, ()) + _FP8_MARKS.get(gate_dtype, ()),
         )
         for implementation in _IMPLEMENTATIONS
         for x_dtype, gate_dtype in [
