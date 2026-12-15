@@ -3713,3 +3713,22 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: zero_block_ids
+  description: 'Clears the KV cache pages of the requested block IDs for every layer,
+    head group and virtual block split in one launch. The host precomputes a segment
+    table of absolute addresses, block strides and page sizes, so padded blocks,
+    blocks split into several physical kernel blocks and segments with different
+    page sizes all share one 3-D (block, segment, chunk) grid. Pages are zeroed as
+    raw 4-byte words, which is layout independent and needs only 4-byte alignment:
+    FP8/INT8, FP16/BF16 and FP32 caches are covered.
+
+    '
+  for:
+  - vllm.v1.worker.utils.KVBlockZeroer.zero_block_ids
+  labels:
+  - vLLM
+  - Attention
+  kind:
+  - DataMovement
+  stages:
+  - alpha: '0.4'
