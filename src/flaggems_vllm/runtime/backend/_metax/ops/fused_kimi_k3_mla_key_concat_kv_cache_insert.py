@@ -3,7 +3,7 @@
 
 import logging
 import operator
-from functools import reduce
+from functools import partial, reduce
 from threading import local
 from typing import Callable, NamedTuple, Optional
 
@@ -30,7 +30,9 @@ class _Launch(NamedTuple):
     rope: bool
     matches: Callable
     device: int
-    run: Callable
+    compiled: object
+    launch: Callable
+    prefix: tuple
     constants: tuple
 
 
@@ -82,8 +84,33 @@ def _prepare(tensors, page, rope):
             for index, attributes in attrs.items()
         ):
             return None
+        # The plain MACA launcher takes two null scratch slots and no hidden
+        # debug argument. Keep the compiled module alive for the launch handle.
+        launcher = compiled.run
+        if (
+            type(launcher).__module__ == "triton.backends.metax.driver"
+            and type(launcher).__name__ == "MacaLauncher"
+            and triton.__version__ == "3.6.0"
+            and getattr(launcher, "_debug_enabled", None) is False
+            and getattr(launcher, "num_ctas", None) == 1
+            and getattr(launcher, "global_scratch_size", None) == 0
+            and getattr(launcher, "profile_scratch_size", None) == 0
+            and callable(getattr(launcher, "launch", None))
+        ):
+            launch = partial(launcher.launch, *grid)
+            prefix = (
+                compiled.function,
+                None,
+                None,
+                compiled.packed_metadata,
+                None,
+                None,
+                None,
+            )
+        else:
+            launch, prefix = compiled[grid], ()
         return _Launch(
-            page, rope, guard.check, q.get_device(), compiled[grid], constants
+            page, rope, guard.check, q.get_device(), compiled, launch, prefix, constants
         )
 
 
@@ -122,7 +149,11 @@ def fused_kimi_k3_mla_key_concat_kv_cache_insert(
         if reduce(operator.or_, addresses) % 16 == 0:
             if not rope:
                 addresses += (addresses[6], addresses[2])
-            plan.run(*addresses, *plan.constants, stream=_get_stream(plan.device))
+            stream = _get_stream(plan.device)
+            if plan.prefix:
+                plan.launch(stream, *plan.prefix, *addresses, *plan.constants)
+            else:
+                plan.launch(*addresses, *plan.constants, stream=stream)
             return
     _checked_prefill(*tensors[:7], cache_block_size, position_ids, cos_sin_cache)
     if type(cache_block_size) is int and _can_reuse(_fixed_kernel):
