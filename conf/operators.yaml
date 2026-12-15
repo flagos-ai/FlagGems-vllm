@@ -766,6 +766,10 @@ ops:
     rounds activations to E4M3 in blocks of 128 and decodes the weights to BF16
     for grouped projection.
 
+    T-Head PPU-ZW810E implements E4M3 rounding in Triton and widens the
+    operands for grouped projection with FP32 accumulation. It also supports
+    unquantized BF16 weights.
+
     '
   for:
   - vllm.models.deepseek_v41.nvidia.ops.o_proj.dsv41_o_proj
