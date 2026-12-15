@@ -148,6 +148,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.lightning_indexer import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._ascend.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._ascend.ops.matmul_persistent import (
     matmul_persistent,
 )
@@ -229,9 +230,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.slot_mappings import (
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv import (
     sparse_attn_sharedkv,
 )
-from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
-    sparse_flash_attention,
-)
 from flaggems_vllm.runtime.backend._ascend.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
@@ -247,6 +245,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.trace_replay import apply_trace_tokens
+from flaggems_vllm.runtime.backend._ascend.ops.try_low_latency_gemm import (
+    try_low_latency_gemm,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.unpack_seq import unpack_seq_triton
 from flaggems_vllm.runtime.backend._ascend.ops.v2_apply_penalties import (
     v2_apply_penalties,
@@ -258,6 +259,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.w8a8_block_int8_matmul import (
     w8a8_block_int8_matmul,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.watermark import draft_watermarking_mask
+from flaggems_vllm.utils import triton_version_utils
 
 w8a8_block_matmul = w8a8_block_int8_matmul
 
@@ -325,6 +327,7 @@ __all__ = [
     "kv_rmsnorm_rope_cache",
     "lightning_indexer",
     "mamba_mixer",
+    "marlin_gemm",
     "matmul_persistent",
     "mega_gate",
     "mhc_post",
@@ -361,7 +364,6 @@ __all__ = [
     "silu_and_mul_with_clamp_out",
     "skip_layer_norm",
     "sparse_attn_sharedkv",
-    "sparse_flash_attention",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "swiglu",
@@ -370,6 +372,7 @@ __all__ = [
     "top_k_top_p",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
+    "try_low_latency_gemm",
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",
@@ -403,3 +406,11 @@ __all__ += [
     "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2",
     "moe_sum",
 ]
+
+# Sparse attention binds the Ascend PIPE enum at import time.
+if triton_version_utils.has_triton_tle_attrs(("dsa.ascend.PIPE",)):
+    from flaggems_vllm.runtime.backend._ascend.ops.sparse_flash_attention import (
+        sparse_flash_attention,
+    )
+
+    __all__ += ["sparse_flash_attention"]

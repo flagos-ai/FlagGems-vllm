@@ -12,9 +12,32 @@ import triton.language as tl
 from triton import knobs as triton_knobs
 
 from flaggems_vllm import runtime
+from flaggems_vllm.ops.fp8_storage import decode_e4m3fn
 from flaggems_vllm.utils import libentry, libtuner
 
 _HYGON = tl.constexpr(runtime.device.vendor_name == "hygon")
+
+
+@triton.jit
+def _encode_fp8(value, E4M3: tl.constexpr):
+    """Round to nearest even, saturate finite, and preserve signed NaNs."""
+    max_bits: tl.constexpr = 0x43E00000 if E4M3 else 0x47600000
+    bias_bits: tl.constexpr = 0x3C000000 if E4M3 else 0x38000000
+    min_normal_bits: tl.constexpr = 0x3C800000 if E4M3 else 0x38800000
+    shift: tl.constexpr = 20 if E4M3 else 21
+    subnormal_scale: tl.constexpr = 512.0 if E4M3 else 65536.0
+    bits = value.to(tl.uint32, bitcast=True)
+    magnitude = bits & 0x7FFFFFFF
+    clipped = tl.minimum(magnitude, max_bits)
+    normal = clipped - bias_bits
+    normal += ((1 << (shift - 1)) - 1) + ((normal >> shift) & 1)
+    normal >>= shift
+    subnormal = (clipped.to(tl.float32, bitcast=True) * subnormal_scale + 8388608.0).to(
+        tl.uint32, bitcast=True
+    ) - 0x4B000000
+    encoded = tl.where(clipped >= min_normal_bits, normal, subnormal)
+    encoded = tl.where(magnitude > 0x7F800000, 127, encoded)
+    return (encoded | ((bits >> 24) & 128)).to(tl.uint8)
 
 
 @triton.jit
@@ -106,9 +129,14 @@ def _unpermute(
     L: tl.constexpr,
     EP: tl.constexpr,
     ROWS: tl.constexpr,
-    USE_PTX: tl.constexpr,
+    CAST_MODE: tl.constexpr,
     B: tl.constexpr,
 ):
+    # Portable backends pass False. Ampere uses byte storage for E4M3
+    # and supports E5M2 loads, but lacks both packed PTX conversions.
+    USE_PTX: tl.constexpr = CAST_MODE != 0
+    SOFT_FP8: tl.constexpr = CAST_MODE == 2
+    E4M3: tl.constexpr = SOFT_FP8 and OUT.dtype.element_ty == tl.uint8
     token = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * B + tl.arange(0, B)
     width: tl.constexpr = (
@@ -127,7 +155,10 @@ def _unpermute(
         valid = (row >= 0) & (row < valid_rows) & (row < ROWS)
         weight = tl.load(W + index, valid, other=0)
         value = tl.load(Y + row * width + h, valid & (h < width), other=0.0)
-        value32 = value.to(tl.float32)
+        if E4M3:
+            value32 = decode_e4m3fn(value)
+        else:
+            value32 = value.to(tl.float32)
         if not USE_PTX and (
             OUT.dtype.element_ty == tl.float8e4nv or OUT.dtype.element_ty == tl.float8e5
         ):
@@ -151,11 +182,17 @@ def _unpermute(
             )
         # Native skips the whole FMA on remote routes, including signed zeros.
         acc = tl.where(valid, updated, acc)
-    tl.store(
-        OUT + token * H + h,
-        _native_cast(acc, OUT.dtype.element_ty, USE_PTX),
-        h < width,
-    )
+    if SOFT_FP8:
+        # CUDA FMA canonicalizes NaNs regardless of the incoming FP8 sign.
+        bits = tl.where(acc != acc, 0x7F, _encode_fp8(acc, E4M3))
+        result = bits.to(tl.uint8).to(OUT.dtype.element_ty, bitcast=True)
+        tl.store(OUT + token * H + h, result, h < width)
+    else:
+        tl.store(
+            OUT + token * H + h,
+            _native_cast(acc, OUT.dtype.element_ty, USE_PTX),
+            h < width,
+        )
 
 
 def _available(tensor):
@@ -352,7 +389,15 @@ def _prepare_nvidia_launcher(
                     inv = triton.reinterpret(inv, tl.int32)
                 if ep and off.dtype != torch.int64:
                     off = triton.reinterpret(off, tl.int64)
-                constants = (n, h, k, local, ep, rows, True)
+                cast_mode = 1
+                if out.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and (
+                    torch.cuda.get_device_capability(out.device) < (8, 9)
+                ):
+                    cast_mode = 2
+                    if out.dtype == torch.float8_e4m3fn:
+                        y = triton.reinterpret(y, tl.uint8)
+                        out = triton.reinterpret(out, tl.uint8)
+                constants = (n, h, k, local, ep, rows, cast_mode)
                 grid_fn = lambda meta: (n, triton.cdiv(h, meta["B"]), 1)
                 compiled, meta = _unpermute.run(
                     y,
