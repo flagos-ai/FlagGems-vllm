@@ -1884,9 +1884,9 @@ def _staged_dense_meta(
         return cached
     nt = t // chunk_size
     cu = torch.tensor([0, t], dtype=torch.int32, device=device)
-    zeros = torch.zeros(nt, dtype=torch.int32, device=device)
-    chunks = torch.arange(nt, dtype=torch.int32, device=device)
-    chunk_indices = torch.stack((zeros, chunks), dim=1).contiguous()
+    chunk_indices = torch.tensor(
+        [[0, i] for i in range(nt)], dtype=torch.int32, device=device
+    )
     if len(_STAGED_DENSE_META) >= 16:
         _STAGED_DENSE_META.clear()
     _STAGED_DENSE_META[key] = (cu, chunk_indices)
