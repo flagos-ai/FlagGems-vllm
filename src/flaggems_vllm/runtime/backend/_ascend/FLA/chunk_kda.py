@@ -51,10 +51,15 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.FLA.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+from flaggems_vllm.ops.FLA.chunk_gla import chunk_gla_fwd_o_gk
 from flaggems_vllm.ops.FLA.chunk_kda import (
     _fused_kda_gate_beta as _fused_gate_beta_impl,
 )
-from flaggems_vllm.ops.FLA.chunk_kda import _validate_chunk_kda_inputs
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    _kda_gate_chunk_cumsum_kernel,
+    _validate_chunk_kda_inputs,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda as _generic_chunk_kda
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
 from flaggems_vllm.ops.FLA.chunk_kda import (
@@ -67,14 +72,11 @@ from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda
 from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
 )
-from flaggems_vllm.ops.FLA.chunk_delta_h import chunk_gated_delta_rule_fwd_h
-from flaggems_vllm.ops.FLA.chunk_gla import chunk_gla_fwd_o_gk
 from flaggems_vllm.ops.FLA.chunk_kda_scaled_dot_kkt_fwd import (
     chunk_kda_scaled_dot_kkt_fwd,
 )
 from flaggems_vllm.ops.FLA.solve_tril import solve_tril
 from flaggems_vllm.ops.FLA.utils import tensor_cache
-from flaggems_vllm.ops.FLA.chunk_kda import _kda_gate_chunk_cumsum_kernel
 from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_with_fused_gate import (
     _ckfg_norm_ascend,
 )
