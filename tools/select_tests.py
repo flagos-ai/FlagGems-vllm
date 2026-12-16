@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
+import subprocess
 from pathlib import Path
 
 NON_TEST_PREFIXES = ("docs/",)
@@ -43,7 +45,9 @@ ENV_SMOKE_TRIGGER_FILES = {
     ".github/workflows/backend-test.yaml",
     ".github/workflows/unittest.yaml",
     "benchmark/conftest.py",
+    "src/flaggems_vllm/__init__.py",
     "src/flaggems_vllm/backends.yaml",
+    "src/flaggems_vllm/ops/__init__.py",
     "pyproject.toml",
     "pytest.ini",
     "tests/conftest.py",
@@ -54,6 +58,7 @@ ENV_SMOKE_TRIGGER_FILES = {
     "tools/select_backends.py",
     "tools/select_ci_backends.py",
     "tools/select_tests.py",
+    "tools/install_flag_gems.sh",
     "tools/setup.sh",
     "tools/source_env_bash.sh",
 }
@@ -70,9 +75,7 @@ ENV_SMOKE_TRIGGER_PREFIXES = (
 ENV_SMOKE_TESTS: list[str] = []
 
 FULL_TEST_TRIGGER_FILES = {
-    "src/flaggems_vllm/__init__.py",
     "src/flaggems_vllm/config.py",
-    "src/flaggems_vllm/ops/__init__.py",
     "tests/accuracy_utils.py",
     "tests/conftest.py",
 }
@@ -118,6 +121,13 @@ MARLIN_BENCHMARKS = {
 
 # Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
+        "tests/test_dsv41_o_proj.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/deep_gemm_fp8_o_proj.py": [
+        "tests/test_deep_gemm_fp8_o_proj.py",
+        "tests/test_dsv41_o_proj.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
@@ -272,6 +282,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_mhc_ops.py",
         "tests/test_mhc_with_norm.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/hc_split_sinkhorn.py": [
+        "tests/test_mhc_ops.py",
+    ],
     "src/flaggems_vllm/ops/mhc/mhc_pre_broadcast.py": [
         "tests/test_mhc_pre_broadcast.py",
     ],
@@ -381,6 +394,16 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
+        "benchmark/test_dsv41_o_proj.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/deep_gemm_fp8_o_proj.py": [
+        "benchmark/test_deep_gemm_fp8_o_proj.py",
+        "benchmark/test_dsv41_o_proj.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/hc_split_sinkhorn.py": [
+        "benchmark/test_mhc.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_mthreads/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],
@@ -787,8 +810,330 @@ def _is_operator_implementation(path: str) -> bool:
     return False
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_TOP_LEVEL_YAML_KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+):\s*(?:#.*)?$")
+_OPS_IMPORT_RE = re.compile(
+    r"^\s*from\s+flaggems_vllm\.ops\.([A-Za-z0-9_.]+)\s+import\b"
+)
+_ALL_STRING_ENTRY_RE = re.compile(r'^\s*["\']([A-Za-z0-9_]+)["\']\s*,?\s*(?:#.*)?$')
+
+
+def _git_diff_text(repo_root: Path, diff_range: str, path: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "diff", "--unified=0", "--no-color", diff_range, "--", path],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _resolve_diff_base_rev(repo_root: Path, diff_range: str) -> str | None:
+    if "..." in diff_range:
+        base, head = diff_range.split("...", 1)
+        proc = subprocess.run(
+            ["git", "merge-base", base, head],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return (
+            proc.stdout.strip()
+            if proc.returncode == 0 and proc.stdout.strip()
+            else None
+        )
+    if ".." in diff_range:
+        return diff_range.split("..", 1)[0] or None
+    return None
+
+
+def _git_show_text(repo_root: Path, rev: str, path: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "show", f"{rev}:{path}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _top_level_keys_by_line(text: str) -> dict[int, str]:
+    line_to_key: dict[int, str] = {}
+    current_key: str | None = None
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        match = _TOP_LEVEL_YAML_KEY_RE.match(line)
+        if match:
+            current_key = match.group(1)
+        if current_key is not None:
+            line_to_key[lineno] = current_key
+    return line_to_key
+
+
+def _parse_diff_hunks(diff_text: str) -> list[tuple[int, list[str], int, list[str]]]:
+    hunks: list[tuple[int, list[str], int, list[str]]] = []
+    old_start = 0
+    new_start = 0
+    old_lines: list[str] | None = None
+    new_lines: list[str] | None = None
+
+    for line in diff_text.splitlines():
+        if line.startswith("@@ "):
+            match = _HUNK_HEADER_RE.match(line)
+            if not match:
+                continue
+            if old_lines is not None and new_lines is not None:
+                hunks.append((old_start, old_lines, new_start, new_lines))
+            old_start = int(match.group(1))
+            new_start = int(match.group(3))
+            old_lines = []
+            new_lines = []
+        elif old_lines is not None and new_lines is not None:
+            if line.startswith("diff --git "):
+                break
+            if line.startswith("-"):
+                old_lines.append(line[1:])
+            elif line.startswith("+"):
+                new_lines.append(line[1:])
+
+    if old_lines is not None and new_lines is not None:
+        hunks.append((old_start, old_lines, new_start, new_lines))
+    return hunks
+
+
+def _is_ignorable_yaml_line(line: str) -> bool:
+    stripped = line.strip()
+    return not stripped or stripped.startswith("#")
+
+
+def _changed_tuning_keys(
+    repo_root: Path, path: str, diff_range: str | None
+) -> tuple[bool, set[str]]:
+    if not diff_range:
+        return False, set()
+    diff_text = _git_diff_text(repo_root, diff_range, path)
+    if diff_text is None:
+        return False, set()
+    if not diff_text.strip():
+        return True, set()
+
+    new_file = repo_root / path
+    new_line_to_key = (
+        _top_level_keys_by_line(new_file.read_text(encoding="utf-8"))
+        if new_file.is_file()
+        else {}
+    )
+    old_line_to_key: dict[int, str] | None = None
+    keys: set[str] = set()
+
+    for old_start, old_lines, new_start, new_lines in _parse_diff_hunks(diff_text):
+        for offset, content in enumerate(new_lines):
+            if _is_ignorable_yaml_line(content):
+                continue
+            key_match = _TOP_LEVEL_YAML_KEY_RE.match(content)
+            if key_match:
+                keys.add(key_match.group(1))
+                continue
+            owner = new_line_to_key.get(new_start + offset)
+            if owner is None:
+                return False, set()
+            keys.add(owner)
+
+        for offset, content in enumerate(old_lines):
+            if _is_ignorable_yaml_line(content):
+                continue
+            key_match = _TOP_LEVEL_YAML_KEY_RE.match(content)
+            if key_match:
+                keys.add(key_match.group(1))
+                continue
+            if old_line_to_key is None:
+                base_rev = _resolve_diff_base_rev(repo_root, diff_range)
+                old_text = (
+                    _git_show_text(repo_root, base_rev, path) if base_rev else None
+                )
+                if old_text is None:
+                    return False, set()
+                old_line_to_key = _top_level_keys_by_line(old_text)
+            owner = old_line_to_key.get(old_start + offset)
+            if owner is None:
+                return False, set()
+            keys.add(owner)
+
+    return True, keys
+
+
+def _tuning_source_texts(repo_root: Path) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for root_rel in (
+        "src/flaggems_vllm/ops",
+        "src/flaggems_vllm/runtime/backend/_nvidia",
+    ):
+        root = repo_root / root_rel
+        if not root.is_dir():
+            continue
+        for py_path in sorted(root.rglob("*.py")):
+            if py_path.is_file():
+                entries.append(
+                    (
+                        py_path.relative_to(repo_root).as_posix(),
+                        py_path.read_text(encoding="utf-8", errors="ignore"),
+                    )
+                )
+    return entries
+
+
+def _longest_prefix_targets(key: str, targets: set[str], root: str) -> list[str]:
+    best_len = 0
+    best_matches: list[str] = []
+    for target in targets:
+        if not target.startswith(f"{root}/"):
+            continue
+        stem = Path(target).stem
+        if not stem.startswith("test_"):
+            continue
+        name = stem.removeprefix("test_")
+        if key == name or key.startswith(f"{name}_"):
+            if len(name) > best_len:
+                best_len = len(name)
+                best_matches = [target]
+            elif len(name) == best_len:
+                best_matches.append(target)
+    return sorted(set(best_matches))
+
+
+def _targets_for_tuning_keys(
+    repo_root: Path,
+    keys: set[str],
+    tests: set[str],
+    benchmarks: set[str],
+) -> tuple[set[str], set[str], set[str]]:
+    source_texts = _tuning_source_texts(repo_root)
+    matched_tests: set[str] = set()
+    matched_benchmarks: set[str] = set()
+    unresolved_keys: set[str] = set()
+
+    for key in sorted(keys):
+        key_tests: set[str] = set()
+        key_benchmarks: set[str] = set()
+        quoted_pattern = re.compile(rf"""['"]{re.escape(key)}['"]""")
+
+        for source_path, text in source_texts:
+            if quoted_pattern.search(text):
+                key_tests.update(tests_for_source(source_path, tests))
+                key_benchmarks.update(benchmarks_for_source(source_path, benchmarks))
+
+        if not key_tests:
+            key_tests.update(_longest_prefix_targets(key, tests, "tests"))
+        if not key_benchmarks:
+            key_benchmarks.update(_longest_prefix_targets(key, benchmarks, "benchmark"))
+
+        if not key_tests:
+            unresolved_keys.add(key)
+        else:
+            matched_tests.update(key_tests)
+            matched_benchmarks.update(key_benchmarks)
+
+    return matched_tests, matched_benchmarks, unresolved_keys
+
+
+def _targets_for_ops_init_diff(
+    repo_root: Path,
+    diff_range: str | None,
+    tests: set[str],
+    benchmarks: set[str],
+) -> tuple[set[str], set[str]]:
+    if not diff_range:
+        return set(), set()
+    diff_text = _git_diff_text(
+        repo_root, diff_range, "src/flaggems_vllm/ops/__init__.py"
+    )
+    if not diff_text:
+        return set(), set()
+
+    matched_tests: set[str] = set()
+    matched_benchmarks: set[str] = set()
+    for _, old_lines, _, new_lines in _parse_diff_hunks(diff_text):
+        for content in (*old_lines, *new_lines):
+            match = _OPS_IMPORT_RE.match(content)
+            if not match:
+                continue
+            submodule = match.group(1).replace(".", "/")
+            source_path = f"src/flaggems_vllm/ops/{submodule}.py"
+            matched_tests.update(tests_for_source(source_path, tests))
+            matched_benchmarks.update(benchmarks_for_source(source_path, benchmarks))
+    return matched_tests, matched_benchmarks
+
+
+def _analyze_top_level_init_diff(
+    repo_root: Path,
+    diff_range: str | None,
+    tests: set[str],
+) -> tuple[bool, set[str]]:
+    """Return (requires_full_tests, export_matched_tests) for package __init__.py."""
+    path = "src/flaggems_vllm/__init__.py"
+    if not diff_range:
+        return False, set()
+    diff_text = _git_diff_text(repo_root, diff_range, path)
+    if diff_text is None:
+        return True, set()
+    if not diff_text.strip():
+        return False, set()
+
+    init_file = repo_root / path
+    all_lines: set[int] = set()
+    if init_file.is_file():
+        in_all = False
+        for lineno, line in enumerate(
+            init_file.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            if re.match(r"^\s*__all__\s*=\s*\[", line):
+                in_all = True
+                all_lines.add(lineno)
+                if "]" in line:
+                    in_all = False
+            elif in_all:
+                all_lines.add(lineno)
+                if "]" in line:
+                    in_all = False
+
+    matched_tests: set[str] = set()
+    for _, old_lines, new_start, new_lines in _parse_diff_hunks(diff_text):
+        for offset, content in enumerate(new_lines):
+            stripped = content.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if (new_start + offset) not in all_lines:
+                return True, set()
+            entry_match = _ALL_STRING_ENTRY_RE.match(content)
+            if entry_match:
+                matched_tests.update(
+                    matching_targets_for_stem(entry_match.group(1), tests, "tests")
+                )
+        for content in old_lines:
+            stripped = content.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            entry_match = _ALL_STRING_ENTRY_RE.match(content)
+            if not entry_match:
+                return True, set()
+            matched_tests.update(
+                matching_targets_for_stem(entry_match.group(1), tests, "tests")
+            )
+
+    return False, matched_tests
+
+
 def select_targets(
-    repo_root: Path, changed_files: list[str]
+    repo_root: Path,
+    changed_files: list[str],
+    *,
+    diff_range: str | None = None,
 ) -> tuple[str, list[str], list[str]]:
     tests = set(existing_tests(repo_root))
     benchmarks = set(existing_benchmarks(repo_root))
@@ -802,20 +1147,52 @@ def select_targets(
     smoke_required = any(
         triggers_env_smoke_tests(path) for path in normalized_changed_files
     )
-    # Tuning tables change generated kernels, so environment smoke is insufficient.
     full_tests_required = any(
-        path in FULL_TEST_TRIGGER_FILES
-        or (
-            path.startswith("src/flaggems_vllm/runtime/backend/_nvidia/")
-            and Path(path).name == "tune_configs.yaml"
-        )
-        for path in normalized_changed_files
+        path in FULL_TEST_TRIGGER_FILES for path in normalized_changed_files
     )
     full_benchmarks_required = any(
         path in FULL_BENCHMARK_TRIGGER_FILES for path in normalized_changed_files
     )
 
     for path in normalized_changed_files:
+        if path == "src/flaggems_vllm/ops/__init__.py":
+            init_tests, init_benchmarks = _targets_for_ops_init_diff(
+                repo_root, diff_range, tests, benchmarks
+            )
+            test_targets.update(init_tests)
+            benchmark_targets.update(init_benchmarks)
+            continue
+
+        if path == "src/flaggems_vllm/__init__.py":
+            needs_full, init_tests = _analyze_top_level_init_diff(
+                repo_root, diff_range, tests
+            )
+            if needs_full:
+                full_tests_required = True
+            test_targets.update(init_tests)
+            continue
+
+        if (
+            path.startswith("src/flaggems_vllm/runtime/backend/_nvidia/")
+            and Path(path).name == "tune_configs.yaml"
+        ):
+            resolved_ok, changed_keys = _changed_tuning_keys(
+                repo_root, path, diff_range
+            )
+            if not resolved_ok:
+                full_tests_required = True
+                continue
+            if changed_keys:
+                key_tests, key_benchmarks, unresolved = _targets_for_tuning_keys(
+                    repo_root, changed_keys, tests, benchmarks
+                )
+                if unresolved:
+                    full_tests_required = True
+                else:
+                    test_targets.update(key_tests)
+                    benchmark_targets.update(key_benchmarks)
+            continue
+
         if path.startswith("tests/") and Path(path).name.startswith("test_"):
             add_target(test_targets, path, tests)
 
@@ -923,6 +1300,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repo-root", default=".", help="repository root")
     parser.add_argument("--changed-files", help="file containing changed file paths")
     parser.add_argument(
+        "--diff-range",
+        help="git diff range (e.g. base...head) for tuning and export inspection",
+    )
+    parser.add_argument(
         "--format",
         choices=("github", "json", "list", "shell"),
         default="list",
@@ -986,6 +1367,7 @@ def main() -> int:
         mode, tests, benchmarks = select_targets(
             repo_root,
             read_changed_files(args.changed_files),
+            diff_range=args.diff_range,
         )
 
     if args.no_benchmarks:
