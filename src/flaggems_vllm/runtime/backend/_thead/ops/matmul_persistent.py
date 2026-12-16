@@ -26,6 +26,8 @@ PPU differences from the generic implementation:
   measurements on ZW810E confirm bitwise equality against the frozen baseline.
 * Tiles are chosen from (dtype, M, N, K) only. BLOCK_K and the K order never
   depend on batch size, which keeps row/batch invariance.
+* Only the bounded small-matrix path specializes M, N and K. General
+  matmuls keep runtime dimensions to limit the number of compiled kernels.
 * Batched inputs that cannot be flattened without a copy use the broadcast
   kernel on expanded views, so broadcast batches never materialize operands.
 * ``num_stages`` is capped at 2: the benchmark shapes have one or two K tiles,
@@ -278,14 +280,66 @@ def _bmm_kernel(
 
 
 @triton.jit
+def _small_bmm_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    B,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_ab,
+    stride_am,
+    stride_ak,
+    stride_bb,
+    stride_bk,
+    stride_bn,
+    stride_cb,
+    stride_cm,
+    stride_cn,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    A_LARGE: tl.constexpr,
+    B_LARGE: tl.constexpr,
+    C_LARGE: tl.constexpr,
+):
+    # Inline the shared implementation with constant tile counts and masks.
+    _bmm_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        B,
+        M,
+        N,
+        K,
+        stride_ab,
+        stride_am,
+        stride_ak,
+        stride_bb,
+        stride_bk,
+        stride_bn,
+        stride_cb,
+        stride_cm,
+        stride_cn,
+        BLOCK_SIZE_M,
+        BLOCK_SIZE_N,
+        BLOCK_SIZE_K,
+        A_LARGE,
+        B_LARGE,
+        C_LARGE,
+    )
+
+
+@triton.jit
 def _bmm_broadcast_kernel(
     a_ptr,
     b_ptr,
     c_ptr,
     B,
-    M,
-    N,
-    K,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
     stride_am,
     stride_ak,
     stride_bk,
@@ -464,7 +518,7 @@ def _mm(a, b, policy):
             1,
             triton.cdiv(M, cfg["BLOCK_SIZE_M"]) * triton.cdiv(N, cfg["BLOCK_SIZE_N"]),
         )
-        _bmm_kernel[grid](
+        _small_bmm_kernel[grid](
             a,
             b,
             c,
@@ -514,14 +568,14 @@ def _bmm(a, b, policy):
     B, M, K = a.shape
     N = b.shape[-1]
     c = torch.empty((B, M, N), device=a.device, dtype=a.dtype)
-    cfg = _tile_config(
-        a.dtype, M, N, K, small=_small_scope(a.dtype, M, N, K), batched=True
-    )
+    small = _small_scope(a.dtype, M, N, K)
+    cfg = _tile_config(a.dtype, M, N, K, small=small, batched=True)
     grid = (
         B,
         triton.cdiv(M, cfg["BLOCK_SIZE_M"]) * triton.cdiv(N, cfg["BLOCK_SIZE_N"]),
     )
-    _bmm_kernel[grid](
+    kernel = _small_bmm_kernel if small else _bmm_kernel
+    kernel[grid](
         a,
         b,
         c,
