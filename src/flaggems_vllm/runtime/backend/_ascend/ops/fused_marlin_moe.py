@@ -65,7 +65,7 @@ def supports_cann91_pipeline():
         from torch_npu.npu.utils import get_cann_version
 
         version = get_cann_version()
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError, AttributeError, OSError):
         return False
     if not version:
         return False

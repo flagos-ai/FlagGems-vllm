@@ -267,8 +267,10 @@ def dot_weight_pairs(
             )
         for half in tl.static_range(2):
             if PANEL_N and BM >= 96:
+                # Only mark A: annotating the transposed B result keeps a dead
+                # vtranspose alive on CANN 9.2+, causing CVPipelining to split
+                # the Cube K-loop and drop explicit sync_block barriers.
                 al.compile_hint(left[half], "dot_pad_only_k")
-                al.compile_hint(right[half], "dot_pad_only_k")
             acc = tl.dot(left[half], right[half], acc)
         iteration += 2
     if K % 256:
@@ -278,7 +280,6 @@ def dot_weight_pairs(
         )
         if PANEL_N and BM >= 96:
             al.compile_hint(a0, "dot_pad_only_k")
-            al.compile_hint(b0, "dot_pad_only_k")
         acc = tl.dot(a0, b0, acc)
         iteration += 1
     return acc, iteration

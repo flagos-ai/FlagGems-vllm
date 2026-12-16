@@ -47,7 +47,7 @@ _L0C_DB_MAX_ELEMS = 16384
 _SPLIT_MAX_PARTIAL_BYTES = 256 << 20
 _REQUIRED_TLE_FEATURES = (
     "dsa.alloc",
-    "dsa.subview",
+    "dsa.hint",
     "dsa.to_buffer",
     "dsa.to_tensor",
     "dsa.tile_set_flag",
