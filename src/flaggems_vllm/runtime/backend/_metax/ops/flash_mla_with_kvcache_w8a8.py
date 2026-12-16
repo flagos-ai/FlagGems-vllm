@@ -30,28 +30,41 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
     validate_dense_outputs,
 )
 from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime.backend._metax.ops._flash_mla_dense_tle_kernels import (
+    _get_dense_u32_16_w4_layout,
+    build_dense_persistent_plan_kernel,
+    dense_fused_32kb_w4_kernel,
+    dense_fused_32kb_w4_persistent_kernel,
+    dense_scores_1x_i8_tle_kernel,
+    dense_values_1x_i8_tle_kernel,
+    merge_dense_1x_probs_kernel,
+    merge_dense_persistent_fused_kernel,
+)
 from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
     LOG2E,
     MAX_WORKSPACE_BYTES,
     BaseFlashMLAInt8Handle,
-    TLEStagedWorkspace,
+    _capture_tle_launch,
+    _fast_launch_allowed,
     device_index_of,
-    estimate_tle_staged_workspace_bytes,
     get_metax_tle_layouts,
     has_metax_commonir_tle,
     is_supported_metax_device,
     launch_batch_order,
     merge_int8_partials,
     merge_tle_fused_1w_kernel,
+    merge_tle_v_1w_unperm_kernel,
     online_int8_mla_pv_step,
+    replay_tle_launch_plan,
     select_balanced_batch_chunk,
+    sort_batches_by_length,
     store_int8_mla_epilogue,
 )
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
-# Keep large varlen staged batches (up to 256 heads at 32K+ capacity) in one chunk.
-STAGED_CHUNK_WORKSPACE_BYTES = 2400 * 1024 * 1024
+# 1-byte ScoresI8 fits 32K+ varlen dense batches (256 heads) within 1200 MiB.
+STAGED_CHUNK_WORKSPACE_BYTES = 1200 * 1024 * 1024
 
 
 @libentry()
@@ -266,396 +279,9 @@ class FlashMLAInt8PreparedHandle(BaseFlashMLAInt8Handle):
         return self.output, self.lse
 
 
-@libentry()
-@triton.jit
-def dense_fused_32kb_w4_kernel(
-    Q,
-    QR,
-    KV,
-    KR,
-    QS,
-    KS,
-    Table,
-    Lengths,
-    BatchOrder,
-    Output,
-    LSE,
-    Partial,
-    SplitStats,
-    TABLE_STRIDE: tl.constexpr,
-    B: tl.constexpr,
-    H: tl.constexpr,
-    SQ: tl.constexpr,
-    SPLITS: tl.constexpr,
-    SCALE_LOG2: tl.constexpr,
-    BH: tl.constexpr,
-    CAUSAL: tl.constexpr,
-    HAS_BATCH_ORDER: tl.constexpr,
-    DEFER_DEN: tl.constexpr,
-    USE_IGLP: tl.constexpr,
-    QK_MMA: tl.constexpr,
-    PV_MMA: tl.constexpr,
-    ROPE_MMA: tl.constexpr,
-    QT_COPY: tl.constexpr,
-    QRT_COPY: tl.constexpr,
-    K_SHARED: tl.constexpr,
-    R_SHARED: tl.constexpr,
-    P_SHARED: tl.constexpr,
-    V_LDS: tl.constexpr,
-):
-    """32 KB auto-aliased pure-TLE dense fused kernel (zero-spill BH=16/32)."""
-    head_tile = tl.program_id(0)
-    split = tl.program_id(1)
-    raw_b = tl.program_id(2)
-    batch = tl.load(BatchOrder + raw_b) if HAS_BATCH_ORDER else raw_b
-    merged: tl.constexpr = H * SQ
-    heads = head_tile * BH + tl.arange(0, BH)
-    q_row0 = batch.to(tl.int64) * merged + heads
-    d128 = tl.arange(0, 128)
-    d64 = tl.arange(0, 64)
-    tokens = tl.arange(0, 64)
-    WM_PV: tl.constexpr = 4
-    MT_PV: tl.constexpr = 2
-    QK_OP_A: tl.constexpr = tle.gpu.metax.DotOperandEncoding(0, QK_MMA)
-    QK_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, QK_MMA)
-    PV_OP_A: tl.constexpr = tle.gpu.metax.DotOperandEncoding(0, PV_MMA)
-    PV_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, PV_MMA)
-    ROPE_OP_A: tl.constexpr = tle.gpu.metax.DotOperandEncoding(0, ROPE_MMA)
-    ROPE_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, ROPE_MMA)
-
-    qt0 = tle.gpu.set_layout(
-        tl.load(
-            tle.gpu.set_layout(Q + q_row0[None, :] * 512 + 0 + d128[:, None], QT_COPY)
-        ),
-        QK_OP_B,
-    )
-    qt1 = tle.gpu.set_layout(
-        tl.load(
-            tle.gpu.set_layout(Q + q_row0[None, :] * 512 + 128 + d128[:, None], QT_COPY)
-        ),
-        QK_OP_B,
-    )
-    qt2 = tle.gpu.set_layout(
-        tl.load(
-            tle.gpu.set_layout(Q + q_row0[None, :] * 512 + 256 + d128[:, None], QT_COPY)
-        ),
-        QK_OP_B,
-    )
-    qt3 = tle.gpu.set_layout(
-        tl.load(
-            tle.gpu.set_layout(Q + q_row0[None, :] * 512 + 384 + d128[:, None], QT_COPY)
-        ),
-        QK_OP_B,
-    )
-    qrt = tle.gpu.set_layout(
-        tl.load(tle.gpu.set_layout(QR + q_row0[None, :] * 64 + d64[:, None], QRT_COPY)),
-        ROPE_OP_B,
-    )
-    qs = tl.load(QS + q_row0) * SCALE_LOG2
-    length = tl.load(Lengths + batch)
-    pages = tl.cdiv(length, 64)
-    begin = pages * split // SPLITS
-    end = pages * (split + 1) // SPLITS
-
-    acc0 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
-    acc1 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
-    acc2 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
-    acc3 = tle.gpu.set_layout(tl.zeros((128, BH), tl.float32), PV_MMA)
-    if DEFER_DEN:
-        # Deferring the BH=16 denominator reduction to the epilogue avoids a
-        # per-page cross-warp SMEM reduction while staying at zero spills.
-        den_acc = tle.gpu.set_layout(tl.zeros((64, BH), tl.float32), QK_MMA)
-    else:
-        rden = tl.zeros((BH,), tl.float32)
-    rmax = tl.full((BH,), -float("inf"), tl.float32)
-
-    for page_idx in range(begin, end):
-        k_sm0 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
-        k_sm1 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
-        k_sm2 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
-        k_sm3 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
-        pg = tl.load(Table + batch.to(tl.int64) * TABLE_STRIDE + page_idx).to(tl.int64)
-        valid = page_idx * 64 + tokens < length
-        row_off = (pg * 64 + tokens) * 512
-        ks = tl.load(KS + pg * 64 + tokens, mask=valid, other=0.0)
-        tle.gpu.copy(
-            KV + row_off[:, None] + 0 + d128[None, :],
-            k_sm0,
-            (64, 128),
-            mask=valid[:, None],
-            is_async=True,
-        )
-        tle.gpu.copy(
-            KV + row_off[:, None] + 128 + d128[None, :],
-            k_sm1,
-            (64, 128),
-            mask=valid[:, None],
-            is_async=True,
-        )
-        tle.gpu.async_commit_group()
-        tle.gpu.copy(
-            KV + row_off[:, None] + 256 + d128[None, :],
-            k_sm2,
-            (64, 128),
-            mask=valid[:, None],
-            is_async=True,
-        )
-        tle.gpu.copy(
-            KV + row_off[:, None] + 384 + d128[None, :],
-            k_sm3,
-            (64, 128),
-            mask=valid[:, None],
-            is_async=True,
-        )
-        tle.gpu.async_commit_group()
-        tle.gpu.async_wait_group(1)
-        tle.gpu.metax.barrier()
-        qk = tle.gpu.set_layout(
-            tl.dot(
-                tle.gpu.set_layout(k_sm0.load(), QK_OP_A),
-                qt0,
-                tl.zeros((64, BH), tl.int32),
-                out_dtype=tl.int32,
-            ),
-            QK_MMA,
-        )
-        vt0 = tle.gpu.set_layout(
-            tle.gpu.set_layout(k_sm0.load(), V_LDS)
-            .reshape(64, WM_PV, 16, MT_PV)
-            .permute(3, 1, 2, 0)
-            .reshape(128, 64),
-            PV_OP_A,
-        )
-        tle.gpu.metax.barrier_shared()
-        r_sm = tle.gpu.alloc((64, 64), QR.dtype.element_ty, layout=R_SHARED)
-        tle.gpu.copy(
-            KR + (pg * 64 + tokens[:, None]) * 64 + d64[None, :],
-            r_sm,
-            (64, 64),
-            mask=valid[:, None],
-            is_async=True,
-        )
-        tle.gpu.async_commit_group()
-        qk = tle.gpu.set_layout(
-            tl.dot(
-                tle.gpu.set_layout(k_sm1.load(), QK_OP_A),
-                qt1,
-                qk,
-                out_dtype=tl.int32,
-            ),
-            QK_MMA,
-        )
-        tle.gpu.async_wait_group(1)
-        tle.gpu.metax.barrier()
-        qk = tle.gpu.set_layout(
-            tl.dot(
-                tle.gpu.set_layout(k_sm2.load(), QK_OP_A),
-                qt2,
-                qk,
-                out_dtype=tl.int32,
-            ),
-            QK_MMA,
-        )
-        qk = tle.gpu.set_layout(
-            tl.dot(
-                tle.gpu.set_layout(k_sm3.load(), QK_OP_A),
-                qt3,
-                qk,
-                out_dtype=tl.int32,
-            ),
-            QK_MMA,
-        )
-        tle.gpu.async_wait_group(0)
-        tle.gpu.metax.barrier()
-        rope_s = tle.gpu.set_layout(
-            tl.dot(
-                tle.gpu.set_layout(r_sm.load(), ROPE_OP_A),
-                qrt,
-                tl.zeros((64, BH), tl.float32),
-            ),
-            ROPE_MMA,
-        )
-        score_f = qk.to(tl.float32) + rope_s
-        scores = tl.where(
-            valid[:, None], score_f * qs[None, :] * ks[:, None], -float("inf")
-        )
-        if CAUSAL:
-            # Uniform scalar guard skips per-query causal masking on interior
-            # pages and keeps BH=32 register pressure low under cpasync.
-            if page_idx * 64 + 64 > length - SQ + 1:
-                q_off = (head_tile * BH + tl.arange(0, BH)) // H
-                bound = tl.maximum(length - SQ + q_off + 1, 0)
-                attend = (page_idx * 64 + tokens[:, None]) < bound[None, :]
-                scores = tl.where(attend, scores, -float("inf"))
-        pmax = tl.max(scores, axis=0)
-        nmax = tl.maximum(rmax, pmax)
-        safe = tl.where(nmax == -float("inf"), 0.0, nmax)
-        probs = tl.exp2(scores - safe[None, :])
-        alpha = tl.exp2(rmax - safe)
-        if DEFER_DEN:
-            den_acc = den_acc * alpha[None, :] + probs
-        else:
-            rden = rden * alpha + tl.sum(probs, axis=0)
-        rmax = nmax
-        weighted = probs * ks[:, None]
-        ppeak = tl.max(weighted, axis=0)
-        bits = ppeak.to(tl.uint32, bitcast=True)
-        exp_i = tl.maximum(
-            ((bits >> 23).to(tl.int32) - 127 - 14)
-            + (((bits & 0x7FFFFF) > 0x7E0000).to(tl.int32)),
-            -100,
-        )
-        pscale = (((exp_i + 127).to(tl.uint32)) << 23).to(tl.float32, bitcast=True)
-        inv_ps = (((127 - exp_i).to(tl.uint32)) << 23).to(tl.float32, bitcast=True)
-        q_bias = (weighted * inv_ps[None, :] + 128.5).to(tl.int32)
-        tle.gpu.metax.barrier_shared()
-        p_hi_sm = tle.gpu.alloc((BH, 64), tl.int8, layout=P_SHARED)
-        p_lo_sm = tle.gpu.alloc((BH, 64), tl.int8, layout=P_SHARED)
-        p_hi_sm.store(tl.trans((q_bias >> 8).to(tl.int8)))
-        p_lo_sm.store(tl.trans(((q_bias & 255) - 128).to(tl.int8)))
-        tle.gpu.metax.barrier_shared()
-        pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
-        pt_lo = tle.gpu.set_layout(tl.trans(p_lo_sm.load()), PV_OP_B)
-        if USE_IGLP:
-            tle.gpu.metax.iglp(0)
-        h0 = tle.gpu.set_layout(
-            tl.dot(vt0, pt_hi, tl.zeros((128, BH), tl.int32), out_dtype=tl.int32),
-            PV_MMA,
-        )
-        acc0 = (
-            acc0 * alpha[None, :]
-            + tle.gpu.set_layout(
-                tl.dot(vt0, pt_lo, h0 * 256, out_dtype=tl.int32), PV_MMA
-            ).to(tl.float32)
-            * pscale[None, :]
-        )
-        vt1 = tle.gpu.set_layout(
-            tle.gpu.set_layout(k_sm1.load(), V_LDS)
-            .reshape(64, WM_PV, 16, MT_PV)
-            .permute(3, 1, 2, 0)
-            .reshape(128, 64),
-            PV_OP_A,
-        )
-        if USE_IGLP:
-            tle.gpu.metax.iglp(0)
-        h1 = tle.gpu.set_layout(
-            tl.dot(vt1, pt_hi, tl.zeros((128, BH), tl.int32), out_dtype=tl.int32),
-            PV_MMA,
-        )
-        acc1 = (
-            acc1 * alpha[None, :]
-            + tle.gpu.set_layout(
-                tl.dot(vt1, pt_lo, h1 * 256, out_dtype=tl.int32), PV_MMA
-            ).to(tl.float32)
-            * pscale[None, :]
-        )
-        vt2 = tle.gpu.set_layout(
-            tle.gpu.set_layout(k_sm2.load(), V_LDS)
-            .reshape(64, WM_PV, 16, MT_PV)
-            .permute(3, 1, 2, 0)
-            .reshape(128, 64),
-            PV_OP_A,
-        )
-        if USE_IGLP:
-            tle.gpu.metax.iglp(0)
-        h2 = tle.gpu.set_layout(
-            tl.dot(vt2, pt_hi, tl.zeros((128, BH), tl.int32), out_dtype=tl.int32),
-            PV_MMA,
-        )
-        acc2 = (
-            acc2 * alpha[None, :]
-            + tle.gpu.set_layout(
-                tl.dot(vt2, pt_lo, h2 * 256, out_dtype=tl.int32), PV_MMA
-            ).to(tl.float32)
-            * pscale[None, :]
-        )
-        vt3 = tle.gpu.set_layout(
-            tle.gpu.set_layout(k_sm3.load(), V_LDS)
-            .reshape(64, WM_PV, 16, MT_PV)
-            .permute(3, 1, 2, 0)
-            .reshape(128, 64),
-            PV_OP_A,
-        )
-        if USE_IGLP:
-            tle.gpu.metax.iglp(0)
-        h3 = tle.gpu.set_layout(
-            tl.dot(vt3, pt_hi, tl.zeros((128, BH), tl.int32), out_dtype=tl.int32),
-            PV_MMA,
-        )
-        acc3 = (
-            acc3 * alpha[None, :]
-            + tle.gpu.set_layout(
-                tl.dot(vt3, pt_lo, h3 * 256, out_dtype=tl.int32), PV_MMA
-            ).to(tl.float32)
-            * pscale[None, :]
-        )
-        tle.gpu.metax.barrier_shared()
-
-    if DEFER_DEN:
-        rden = tl.sum(den_acc, axis=0)
-    q_row = batch.to(tl.int64) * merged + heads
-    if SPLITS == 1:
-        inv_den = 1.0 / tl.where(rden > 0.0, rden, 1.0)
-        tl.store(
-            Output + q_row[None, :] * 512 + 0 + d128[:, None],
-            (acc0 * inv_den[None, :])
-            .to(Output.dtype.element_ty)
-            .reshape(MT_PV, WM_PV, 16, BH)
-            .permute(1, 2, 0, 3)
-            .reshape(128, BH),
-        )
-        tl.store(
-            Output + q_row[None, :] * 512 + 128 + d128[:, None],
-            (acc1 * inv_den[None, :])
-            .to(Output.dtype.element_ty)
-            .reshape(MT_PV, WM_PV, 16, BH)
-            .permute(1, 2, 0, 3)
-            .reshape(128, BH),
-        )
-        tl.store(
-            Output + q_row[None, :] * 512 + 256 + d128[:, None],
-            (acc2 * inv_den[None, :])
-            .to(Output.dtype.element_ty)
-            .reshape(MT_PV, WM_PV, 16, BH)
-            .permute(1, 2, 0, 3)
-            .reshape(128, BH),
-        )
-        tl.store(
-            Output + q_row[None, :] * 512 + 384 + d128[:, None],
-            (acc3 * inv_den[None, :])
-            .to(Output.dtype.element_ty)
-            .reshape(MT_PV, WM_PV, 16, BH)
-            .permute(1, 2, 0, 3)
-            .reshape(128, BH),
-        )
-        tl.store(
-            LSE + (batch.to(tl.int64) * H + heads % H) * SQ + heads // H,
-            tl.where(
-                rden > 0.0,
-                rmax * 0.6931471805599453 + tl.log(rden),
-                float("inf"),
-            ),
-        )
-    else:
-        p_base = (split.to(tl.int64) * B * merged + q_row[None, :]) * 512
-        tl.store(
-            Partial + p_base + 0 + d128[:, None],
-            acc0.reshape(MT_PV, WM_PV, 16, BH).permute(1, 2, 0, 3).reshape(128, BH),
-        )
-        tl.store(
-            Partial + p_base + 128 + d128[:, None],
-            acc1.reshape(MT_PV, WM_PV, 16, BH).permute(1, 2, 0, 3).reshape(128, BH),
-        )
-        tl.store(
-            Partial + p_base + 256 + d128[:, None],
-            acc2.reshape(MT_PV, WM_PV, 16, BH).permute(1, 2, 0, 3).reshape(128, BH),
-        )
-        tl.store(
-            Partial + p_base + 384 + d128[:, None],
-            acc3.reshape(MT_PV, WM_PV, 16, BH).permute(1, 2, 0, 3).reshape(128, BH),
-        )
-        tl.store(SplitStats + (split.to(tl.int64) * 2 + 0) * B * merged + q_row, rmax)
-        tl.store(SplitStats + (split.to(tl.int64) * 2 + 1) * B * merged + q_row, rden)
+# ---------------------------------------------------------------------------
+# Scheduling & Prepared Handles
+# ---------------------------------------------------------------------------
 
 
 def _dense_fused_splits(
@@ -669,6 +295,29 @@ def _dense_fused_splits(
     if batch <= 64:
         base = max(base, (2 * num_sms) // batch)
     return max(1, min(16, max_pages, base))
+
+
+def _estimate_dense_staged_1x_bytes(
+    b_chunk: int,
+    merged_heads: int,
+    capacity: int,
+    score_splits: int,
+    value_splits: int,
+    fold_sc_splits: int,
+    use_direct_exp: bool,
+) -> int:
+    max_pages = capacity // 64
+    head_tiles = merged_heads // 64
+    rows = b_chunk * merged_heads
+    return (
+        rows * capacity
+        + rows * max_pages * 4
+        + (rows * score_splits * 2 * 4 if score_splits > 1 else 0)
+        + (rows * 4 if fold_sc_splits == 0 else 0)
+        + rows * 4
+        + (rows * value_splits * 512 * 4 if value_splits > 1 else 0)
+        + (4 * score_splits * b_chunk * head_tiles if use_direct_exp else 0)
+    )
 
 
 def _dense_staged_schedule(
@@ -693,17 +342,17 @@ def _dense_staged_schedule(
     else:
         head_tiles = merged_heads // 64
         fold = 0
+        # 1x-INT8 Values (24 KB SMEM, occ=2) beats vdim=512 (occ=1) across all capacities.
+        vdim = 256
         if merged_heads == 64:
             if batch >= 64 and capacity <= 4096:
                 sc_sp = max(1, min(max_pages, 4))
-                vdim = 256
                 v_sp = max(1, min(max_pages, 2))
                 fold = sc_sp if (sc_sp > 1 and v_sp > 1) else 0
             else:
                 sc_sp = max(
                     1, min(max_pages, 32, max(8, slots // max(1, batch * head_tiles)))
                 )
-                vdim = 256
                 min_v_sp = 4 if (batch >= 64 and capacity >= 16384) else 2
                 v_sp = max(
                     1,
@@ -717,32 +366,26 @@ def _dense_staged_schedule(
             sc_sp = max(
                 1, min(max_pages, 32, max(4, slots // max(1, batch * head_tiles)))
             )
-            vdim = 256 if capacity <= 12288 else 512
-            if vdim == 256 and batch * head_tiles * 2 >= num_sms:
+            if batch * head_tiles * 2 >= num_sms:
                 v_sp = 1
-            elif batch >= 64:
-                v_sp = max(1, min(max_pages, 2))
             else:
                 v_sp = max(
                     1,
-                    min(
-                        max_pages,
-                        16,
-                        slots // max(1, batch * head_tiles * (512 // vdim)),
-                    ),
+                    min(max_pages, 16, slots // max(1, batch * head_tiles * 2)),
                 )
         else:
             min_sc = 2 if (batch * head_tiles >= slots and capacity <= 12288) else 4
             sc_sp = max(
                 1, min(max_pages, 32, max(min_sc, slots // max(1, batch * head_tiles)))
             )
-            vdim = 512
-            if batch * head_tiles >= slots:
+            if batch * head_tiles * 2 >= num_sms:
                 v_sp = 1
             else:
-                v_sp = max(1, min(max_pages, 16, slots // max(1, batch * head_tiles)))
+                v_sp = max(
+                    1, min(max_pages, 16, slots // max(1, batch * head_tiles * 2))
+                )
         use_batch_order = 1 < batch <= 256
-    per_batch_bytes = estimate_tle_staged_workspace_bytes(
+    per_batch_bytes = _estimate_dense_staged_1x_bytes(
         1, merged_heads, capacity, sc_sp, v_sp, fold, batch >= 64
     )
     b_chunk = select_balanced_batch_chunk(
@@ -761,7 +404,7 @@ def _has_metax_iglp() -> bool:
 
 
 class TLEFusedDenseHandle(FlashMLAInt8PreparedHandle):
-    """Pure FlagTree#1834 TLE 32 KB auto-aliased fused dense handle (BH=16/32)."""
+    """Pure FlagTree#1834 TLE 32 KB auto-aliased 1x-INT8 fused handle (BH=16/32)."""
 
     def __init__(
         self,
@@ -770,9 +413,11 @@ class TLEFusedDenseHandle(FlashMLAInt8PreparedHandle):
         causal: bool,
         splits: int,
         head_tile: int,
+        num_sms: int,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
     ):
+        self.use_persistent = head_tile == 16 and 16 <= tensors[0].shape[0] <= 256
         super().__init__(
             tensors,
             splits,
@@ -780,85 +425,264 @@ class TLEFusedDenseHandle(FlashMLAInt8PreparedHandle):
             causal,
             out=out,
             lse=lse,
-            allocate_split_workspace=splits > 1,
+            allocate_split_workspace=(not self.use_persistent) and splits > 1,
         )
+        device = tensors[0].device
         self.head_tile = head_tile
         self.capacity = tensors[6].shape[1] * 64
         self.layouts = get_metax_tle_layouts()
         self.use_iglp = head_tile == 16 and _has_metax_iglp()
-        if 1 < self.batch <= 256:
+        self._device_index = device_index_of(tensors[0])
+        self._fast_key = None
+        self._fast_plan: Optional[list] = None
+        merged = self.queries * self.heads
+        if self.use_persistent:
+            self.workers = 2 * num_sms
+            max_slots = min(2 * self.workers, self.workers + self.batch)
+            self.cum_pages = torch.empty(
+                (self.batch + 1,), dtype=torch.int32, device=device
+            )
+            self.batch_first_w = torch.empty(
+                (self.batch,), dtype=torch.int32, device=device
+            )
+            self.batch_slot_start = torch.empty(
+                (self.batch,), dtype=torch.int32, device=device
+            )
+            self.batch_num_splits = torch.empty(
+                (self.batch,), dtype=torch.int32, device=device
+            )
+            self.partial = torch.empty(
+                (max_slots, merged, 512), dtype=torch.float32, device=device
+            )
+            self.stats = torch.empty(
+                (max_slots, 2, merged), dtype=torch.float32, device=device
+            )
+        elif 1 < self.batch <= 256:
             self.batch_order = torch.empty(
-                (self.batch,), dtype=torch.int32, device=tensors[0].device
+                (self.batch,), dtype=torch.int32, device=device
             )
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.batch == 0 or self.heads == 0:
             return self.output, self.lse
         q, qr, kv, kr, qs, ks, table, lengths = self.tensors
-        merged = self.queries * self.heads
-        is_bh32 = self.head_tile == 32
-        lay = self.layouts
+        key = (
+            q.data_ptr(),
+            qr.data_ptr(),
+            kv.data_ptr(),
+            kr.data_ptr(),
+            qs.data_ptr(),
+            ks.data_ptr(),
+            table.data_ptr(),
+            lengths.data_ptr(),
+            self.output.data_ptr(),
+            self.lse.data_ptr(),
+        )
+        allow_fast = _fast_launch_allowed()
         with torch_device_fn.device(q.device):
-            self._prepare_batch_order()
-            dense_fused_32kb_w4_kernel[
-                (merged // self.head_tile, self.splits, self.batch)
-            ](
-                q,
-                qr,
-                kv,
-                kr,
-                qs,
-                ks,
-                table,
-                lengths,
-                self.batch_order,
-                self.output if self.splits == 1 else None,
-                self.lse if self.splits == 1 else None,
-                self.partial if self.splits > 1 else None,
-                self.stats if self.splits > 1 else None,
-                table.stride(0),
-                self.batch,
-                self.heads,
-                self.queries,
-                self.splits,
-                self.scale * LOG2E,
-                self.head_tile,
-                self.causal and self.queries > 1,
-                self.batch_order is not None,
-                not is_bh32,
-                self.use_iglp,
-                lay["qk_2x2"] if is_bh32 else lay["qk_4x1"],
-                lay["pv_4x1"],
-                lay["rope_2x2"] if is_bh32 else lay["rope_4x1"],
-                lay["qt_128_2x2"] if is_bh32 else lay["qt_128_4x1"],
-                lay["qrt_2x2"] if is_bh32 else lay["qrt_4x1"],
-                lay["k_sh"],
-                lay["r_sh"],
-                lay["p_sh"],
-                lay["v_lds_128_4x1"],
-                num_warps=4,
-                num_stages=1,
-                pipeline="cpasync",
-                scenario="",
-            )
-            if self.splits > 1:
-                merge_tle_fused_1w_kernel[(self.batch, merged)](
-                    self.partial,
-                    self.stats,
+            if allow_fast and self._fast_plan is not None and self._fast_key == key:
+                replay_tle_launch_plan(self._fast_plan, self._device_index)
+                return self.output, self.lse
+            plan: Optional[list] = [] if allow_fast else None
+            ok = allow_fast
+            merged = self.queries * self.heads
+            lay = self.layouts
+            if self.use_persistent:
+                blk = triton.next_power_of_2(max(self.batch, 16))
+                plan_args = (
+                    lengths,
+                    self.cum_pages,
+                    self.batch_first_w,
+                    self.batch_slot_start,
+                    self.batch_num_splits,
+                    self.batch,
+                    self.workers,
+                    blk,
+                )
+                ok = (
+                    _capture_tle_launch(
+                        build_dense_persistent_plan_kernel,
+                        (1,),
+                        plan_args,
+                        {"num_warps": 4, "num_stages": 1},
+                        plan if ok else None,
+                    )
+                    and ok
+                )
+                pers_args = (
+                    q,
+                    qr,
+                    kv,
+                    kr,
+                    qs,
+                    ks,
+                    table,
+                    lengths,
+                    self.cum_pages,
+                    self.batch_first_w,
+                    self.batch_slot_start,
+                    self.batch_num_splits,
                     self.output,
                     self.lse,
+                    self.partial,
+                    self.stats,
+                    table.stride(0),
+                    self.batch,
+                    self.heads,
+                    self.queries,
+                    self.workers,
+                    self.scale * LOG2E,
+                    self.head_tile,
+                    self.causal and self.queries > 1,
+                    self.use_iglp,
+                    lay["qk_4x1"],
+                    lay["pv_4x1"],
+                    lay["rope_4x1"],
+                    lay["qt_128_4x1"],
+                    lay["qrt_4x1"],
+                    lay["k_sh"],
+                    lay["r_sh"],
+                    lay["p_sh"],
+                    lay["v_lds_128_4x1"],
+                )
+                ok = (
+                    _capture_tle_launch(
+                        dense_fused_32kb_w4_persistent_kernel,
+                        (merged // self.head_tile, self.workers),
+                        pers_args,
+                        {
+                            "num_warps": 4,
+                            "num_stages": 1,
+                            "pipeline": "cpasync",
+                            "scenario": "",
+                        },
+                        plan if ok else None,
+                    )
+                    and ok
+                )
+                merge_args = (
+                    self.partial,
+                    self.stats,
+                    self.batch_slot_start,
+                    self.batch_num_splits,
+                    self.output,
+                    self.lse,
+                    self.heads,
+                    self.queries,
+                )
+                ok = (
+                    _capture_tle_launch(
+                        merge_dense_persistent_fused_kernel,
+                        (self.batch, merged),
+                        merge_args,
+                        {"num_warps": 1, "num_stages": 1},
+                        plan if ok else None,
+                    )
+                    and ok
+                )
+            else:
+                if self.batch_order is not None:
+                    sort_args = (
+                        lengths,
+                        self.batch_order,
+                        lengths.stride(0),
+                        self.batch,
+                        triton.next_power_of_2(self.batch),
+                    )
+                    ok = (
+                        _capture_tle_launch(
+                            sort_batches_by_length,
+                            (1,),
+                            sort_args,
+                            {"num_warps": 4, "num_stages": 1},
+                            plan if ok else None,
+                        )
+                        and ok
+                    )
+                is_bh32 = self.head_tile == 32
+                fused_args = (
+                    q,
+                    qr,
+                    kv,
+                    kr,
+                    qs,
+                    ks,
+                    table,
+                    lengths,
+                    self.batch_order,
+                    self.output if self.splits == 1 else None,
+                    self.lse if self.splits == 1 else None,
+                    self.partial if self.splits > 1 else None,
+                    self.stats if self.splits > 1 else None,
+                    table.stride(0),
                     self.batch,
                     self.heads,
                     self.queries,
                     self.splits,
-                    num_warps=1,
-                    num_stages=1,
+                    self.scale * LOG2E,
+                    self.head_tile,
+                    self.causal and self.queries > 1,
+                    self.batch_order is not None,
+                    not is_bh32,
+                    self.use_iglp,
+                    lay["qk_2x2"] if is_bh32 else lay["qk_4x1"],
+                    lay["pv_4x1"],
+                    lay["rope_2x2"] if is_bh32 else lay["rope_4x1"],
+                    lay["qt_128_2x2"] if is_bh32 else lay["qt_128_4x1"],
+                    lay["qrt_2x2"] if is_bh32 else lay["qrt_4x1"],
+                    lay["k_sh"],
+                    lay["r_sh"],
+                    lay["p_sh"],
+                    lay["v_lds_128_4x1"],
                 )
+                ok = (
+                    _capture_tle_launch(
+                        dense_fused_32kb_w4_kernel,
+                        (merged // self.head_tile, self.splits, self.batch),
+                        fused_args,
+                        {
+                            "num_warps": 4,
+                            "num_stages": 1,
+                            "pipeline": "cpasync",
+                            "scenario": "",
+                        },
+                        plan if ok else None,
+                    )
+                    and ok
+                )
+                if self.splits > 1:
+                    merge_args = (
+                        self.partial,
+                        self.stats,
+                        self.output,
+                        self.lse,
+                        self.batch,
+                        self.heads,
+                        self.queries,
+                        self.splits,
+                        512,
+                    )
+                    ok = (
+                        _capture_tle_launch(
+                            merge_tle_fused_1w_kernel,
+                            (self.batch, merged),
+                            merge_args,
+                            {"num_warps": 1, "num_stages": 1},
+                            plan if ok else None,
+                        )
+                        and ok
+                    )
+            if ok and plan:
+                self._fast_key = key
+                self._fast_plan = plan
+            else:
+                self._fast_key = None
+                self._fast_plan = None
         return self.output, self.lse
 
 
 class TLEStagedDenseHandle(FlashMLAInt8PreparedHandle):
-    """Pure FlagTree#1834 TLE batch-chunked staged Scores+Values dense handle (BH=64)."""
+    """Pure FlagTree#1834 TLE batch-chunked 1x-INT8 staged dense handle (BH=64)."""
 
     def __init__(
         self,
@@ -887,53 +711,288 @@ class TLEStagedDenseHandle(FlashMLAInt8PreparedHandle):
         device = tensors[0].device
         self.capacity = tensors[6].shape[1] * 64
         self.head_tile = 64
+        self.head_tiles = merged // 64
         self.b_chunk = b_chunk
+        self.score_splits = score_splits
+        self.value_splits = value_splits
+        self.vdim = vdim
+        self.fold_sc_splits = fold_sc_splits
+        self.use_direct_exp = self.batch >= 64
+        self.layouts = get_metax_tle_layouts()
+        self.u32_16_w4 = _get_dense_u32_16_w4_layout()
+        self._device_index = device_index_of(tensors[0])
+        self._fast_key = None
+        self._fast_plan: Optional[list] = None
         if use_batch_order and self.batch > 1:
             self.batch_order = torch.empty(
                 (self.batch,), dtype=torch.int32, device=device
             )
-        self.staged = TLEStagedWorkspace(
-            b_chunk=b_chunk,
-            merged_heads=merged,
-            capacity=self.capacity,
-            score_splits=score_splits,
-            value_splits=value_splits,
-            vdim=vdim,
-            fold_sc_splits=fold_sc_splits,
-            use_direct_exp=self.batch >= 64,
-            device=device,
+        max_pages = self.capacity // 64
+        self.scores = torch.empty(
+            (b_chunk, max_pages, merged, 64), dtype=torch.int8, device=device
+        )
+        self.scores_u32 = self.scores.view(torch.uint32)
+        self.page_log_scale = torch.empty(
+            (b_chunk, max_pages, merged), dtype=torch.float32, device=device
+        )
+        self.split_stats = (
+            torch.empty(
+                (b_chunk, score_splits, 2, merged), dtype=torch.float32, device=device
+            )
+            if score_splits > 1
+            else None
+        )
+        self.global_max = (
+            None
+            if fold_sc_splits > 0
+            else torch.empty((b_chunk, merged), dtype=torch.float32, device=device)
+        )
+        self.global_inv_den = torch.empty(
+            (b_chunk, merged), dtype=torch.float32, device=device
+        )
+        self.row_bad = (
+            torch.zeros(
+                (score_splits * b_chunk * self.head_tiles,),
+                dtype=torch.int32,
+                device=device,
+            )
+            if self.use_direct_exp
+            else None
+        )
+        self.partial = (
+            torch.empty(
+                (value_splits, b_chunk, merged, 512), dtype=torch.float32, device=device
+            )
+            if value_splits > 1
+            else None
         )
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.batch == 0 or self.heads == 0:
             return self.output, self.lse
         q, qr, kv, kr, qs, ks, table, lengths = self.tensors
+        key = (
+            q.data_ptr(),
+            qr.data_ptr(),
+            kv.data_ptr(),
+            kr.data_ptr(),
+            qs.data_ptr(),
+            ks.data_ptr(),
+            table.data_ptr(),
+            lengths.data_ptr(),
+            0 if self.batch_order is None else self.batch_order.data_ptr(),
+            self.output.data_ptr(),
+            self.lse.data_ptr(),
+        )
+        allow_fast = _fast_launch_allowed()
         with torch_device_fn.device(q.device):
-            self._prepare_batch_order()
-            self.staged.launch(
-                q=q,
-                qr=qr,
-                kv=kv,
-                kr=kr,
-                qs=qs,
-                ks=ks,
-                selected_scales=None,
-                table=table,
-                lengths=lengths,
-                batch_order=self.batch_order,
-                output=self.output,
-                lse=self.lse,
-                total_batch=self.batch,
-                table_stride=table.stride(0),
-                heads=self.heads,
-                queries=self.queries,
-                cache_tokens=0,
-                scale=self.scale,
-                is_sparse=False,
-                uses_raw_indices=False,
-                has_rope=True,
-                causal=self.causal and self.queries > 1,
+            if allow_fast and self._fast_plan is not None and self._fast_key == key:
+                replay_tle_launch_plan(self._fast_plan, self._device_index)
+                return self.output, self.lse
+
+            plan: Optional[list] = [] if allow_fast else None
+            ok = allow_fast
+            has_order = self.batch_order is not None
+            if has_order:
+                sort_args = (
+                    lengths,
+                    self.batch_order,
+                    lengths.stride(0),
+                    self.batch,
+                    triton.next_power_of_2(self.batch),
+                )
+                ok = (
+                    _capture_tle_launch(
+                        sort_batches_by_length,
+                        (1,),
+                        sort_args,
+                        {"num_warps": 4, "num_stages": 1},
+                        plan if ok else None,
+                    )
+                    and ok
+                )
+
+            merged = self.queries * self.heads
+            lay = self.layouts
+            scale_log2 = self.scale * LOG2E
+            causal = self.causal and self.queries > 1
+            i32_kv = kv.numel() < 2**31
+            i32_sc = (
+                kr.numel() < 2**31
+                and q.numel() < 2**31
+                and qr.numel() < 2**31
+                and self.batch * table.stride(0) < 2**31
+                and self.b_chunk * self.capacity * merged < 2**31
             )
+            scores_kwargs = {
+                "num_warps": 4,
+                "num_stages": 2,
+                "pipeline": "basic",
+                "scenario": "mla",
+            }
+            values_kwargs = {
+                "num_warps": 4,
+                "num_stages": 1,
+                "pipeline": "cpasync",
+                "scenario": "",
+            }
+            for b0 in range(0, self.batch, self.b_chunk):
+                bc = min(self.b_chunk, self.batch - b0)
+                sc_args = (
+                    q,
+                    qr,
+                    kv,
+                    kr,
+                    qs,
+                    ks,
+                    table,
+                    lengths,
+                    self.batch_order,
+                    self.scores,
+                    self.page_log_scale,
+                    self.split_stats,
+                    self.global_max if self.score_splits == 1 else None,
+                    self.global_inv_den if self.score_splits == 1 else None,
+                    self.lse if self.score_splits == 1 else None,
+                    self.row_bad,
+                    b0,
+                    table.stride(0),
+                    self.heads,
+                    self.queries,
+                    self.capacity,
+                    self.score_splits,
+                    scale_log2,
+                    causal,
+                    self.use_direct_exp,
+                    False,
+                    has_order,
+                    lay["qk_1x4"],
+                    lay["rope_1x4"],
+                    lay["qt_128_1x4"],
+                    lay["qrt_1x4"],
+                    lay["k_sh"],
+                    lay["r_sh"],
+                    lay["mma_1x4_lin"],
+                    lay["pe_lin_1x4"],
+                    i32_kv,
+                    i32_sc,
+                )
+                ok = (
+                    _capture_tle_launch(
+                        dense_scores_1x_i8_tle_kernel,
+                        (self.score_splits, self.head_tiles, bc),
+                        sc_args,
+                        scores_kwargs,
+                        plan if ok else None,
+                    )
+                    and ok
+                )
+                if self.use_direct_exp:
+                    rep_args = (*sc_args[:24], False, True, *sc_args[26:])
+                    ok = (
+                        _capture_tle_launch(
+                            dense_scores_1x_i8_tle_kernel,
+                            (self.score_splits, self.head_tiles, bc),
+                            rep_args,
+                            scores_kwargs,
+                            plan if ok else None,
+                        )
+                        and ok
+                    )
+                if self.score_splits > 1 and self.fold_sc_splits == 0:
+                    mp_args = (
+                        self.split_stats,
+                        self.global_max,
+                        self.global_inv_den,
+                        self.lse,
+                        self.batch_order,
+                        b0,
+                        bc,
+                        self.heads,
+                        self.queries,
+                        self.score_splits,
+                        has_order,
+                    )
+                    ok = (
+                        _capture_tle_launch(
+                            merge_dense_1x_probs_kernel,
+                            (triton.cdiv(bc * merged, 64),),
+                            mp_args,
+                            {"num_warps": 4, "num_stages": 1},
+                            plan if ok else None,
+                        )
+                        and ok
+                    )
+                v_args = (
+                    kv,
+                    table,
+                    lengths,
+                    self.batch_order,
+                    self.scores_u32,
+                    self.page_log_scale,
+                    self.split_stats if self.fold_sc_splits > 0 else None,
+                    self.global_max,
+                    self.global_inv_den,
+                    self.output if self.value_splits == 1 else None,
+                    self.lse if self.fold_sc_splits > 0 else None,
+                    self.partial,
+                    b0,
+                    bc,
+                    table.stride(0),
+                    self.heads,
+                    self.queries,
+                    self.capacity,
+                    self.value_splits,
+                    self.vdim,
+                    has_order,
+                    self.fold_sc_splits,
+                    lay["pv_4x1"],
+                    lay["k_sh"],
+                    lay["v_lds_256"],
+                    lay["p_sh"],
+                    self.u32_16_w4,
+                    i32_kv,
+                    i32_sc,
+                )
+                ok = (
+                    _capture_tle_launch(
+                        dense_values_1x_i8_tle_kernel,
+                        (512 // self.vdim, self.head_tiles, bc * self.value_splits),
+                        v_args,
+                        values_kwargs,
+                        plan if ok else None,
+                    )
+                    and ok
+                )
+                if self.value_splits > 1:
+                    mv_args = (
+                        self.partial,
+                        self.global_inv_den,
+                        self.output,
+                        self.batch_order,
+                        b0,
+                        bc,
+                        merged,
+                        self.value_splits,
+                        self.vdim,
+                        has_order,
+                    )
+                    ok = (
+                        _capture_tle_launch(
+                            merge_tle_v_1w_unperm_kernel,
+                            (bc, merged * (512 // self.vdim)),
+                            mv_args,
+                            {"num_warps": 1, "num_stages": 1},
+                            plan if ok else None,
+                        )
+                        and ok
+                    )
+            if ok and plan:
+                self._fast_key = key
+                self._fast_plan = plan
+            else:
+                self._fast_key = None
+                self._fast_plan = None
         return self.output, self.lse
 
 
@@ -1029,10 +1088,17 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
     if fast_path and use_tle_fused:
         fused_splits = _dense_fused_splits(batch, merged_heads, capacity, num_sms)
         workspace_bytes = output_bytes + rows * 4
-        if fused_splits > 1:
-            workspace_bytes += fused_splits * rows * (512 + 2) * 4
-        if 1 < batch <= 256:
-            workspace_bytes += 4 * batch
+        if merged_heads == 16 and 16 <= batch <= 256:
+            workers = 2 * num_sms
+            max_slots = min(2 * workers, workers + batch)
+            workspace_bytes += (
+                max_slots * merged_heads * (512 + 2) * 4 + (4 * batch + 1) * 4
+            )
+        else:
+            if fused_splits > 1:
+                workspace_bytes += fused_splits * rows * (512 + 2) * 4
+            if 1 < batch <= 256:
+                workspace_bytes += 4 * batch
     elif fast_path:
         sc_sp, v_sp, vdim, fold_sc_splits, use_batch_order, b_chunk = (
             _dense_staged_schedule(batch, merged_heads, capacity, num_sms)
@@ -1040,7 +1106,7 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
         workspace_bytes = (
             output_bytes
             + rows * 4
-            + estimate_tle_staged_workspace_bytes(
+            + _estimate_dense_staged_1x_bytes(
                 b_chunk,
                 merged_heads,
                 capacity,
@@ -1068,6 +1134,7 @@ def prepare_flash_mla_with_kvcache_fwd_w8a8_int8(
                 causal,
                 fused_splits,
                 merged_heads,
+                num_sms,
                 out=out,
                 lse=lse,
             )
