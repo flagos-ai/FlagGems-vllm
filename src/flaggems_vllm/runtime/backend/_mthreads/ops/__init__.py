@@ -88,6 +88,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.hyperconnection import (
 from flaggems_vllm.runtime.backend._mthreads.ops.ihc_pre import ihc_pre, triton_ihc_pre
 from flaggems_vllm.runtime.backend._mthreads.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._mthreads.ops.mamba_mixer import mamba_mixer
+from flaggems_vllm.runtime.backend._mthreads.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._mthreads.ops.matmul_persistent import (
     matmul_persistent,
 )
@@ -167,6 +168,7 @@ __all__ = [
     "hc_silu",
     "ihc_pre",
     "mamba_mixer",
+    "marlin_gemm",
     "matmul_persistent",
     "mhc_pre_broadcast",
     "moe_permute",
