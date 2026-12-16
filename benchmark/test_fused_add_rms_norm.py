@@ -81,9 +81,9 @@ try:
         from vllm import _custom_ops as vendor_ops
 
     elif VENDOR == "hygon":
-        # Importing vllm_hcu.ops.rms_norm registers
-        # torch.ops.vllm.hcu_fused_add_rms_norm.
-        import vllm_hcu.ops.rms_norm  # noqa: F401
+        # Importing hcu_vllm_das.rms_norm registers
+        # torch.ops.vllm.hcu_fused_add_rms_norm_lightop.
+        import hcu_vllm_das.rms_norm  # noqa: F401
 
     elif VENDOR == "mthreads":
         from vllm_musa import _custom_ops as vendor_ops
@@ -297,31 +297,32 @@ def _iluvatar_vllm_op(x, residual, layer_shape, weight, eps):
 
 
 def _hcu_native_usable():
-    """True only if vllm_hcu registers its fused_add_rms_norm custom op."""
+    """True only if hcu_vllm_das registers its fused_add_rms_norm custom op."""
     try:
-        importlib.import_module("vllm_hcu.ops.rms_norm")
+        importlib.import_module("hcu_vllm_das.rms_norm")
 
-        op = getattr(torch.ops.vllm, "hcu_fused_add_rms_norm", None)
+        op = getattr(torch.ops.vllm, "hcu_fused_add_rms_norm_lightop", None)
     except Exception as exc:
         warnings.warn(
-            f"vllm_hcu fused_add_rms_norm unavailable: {type(exc).__name__}: {exc}"
+            f"hcu_vllm_das fused_add_rms_norm unavailable: "
+            f"{type(exc).__name__}: {exc}"
         )
         return False
     return callable(op)
 
 
 def _hygon_vllm_op(x, residual, layer_shape, weight, eps):
-    """vLLM-HCU fused_add_rms_norm baseline (vllm_hcu custom op)."""
+    """vLLM-HCU fused_add_rms_norm baseline (hcu_vllm_das custom op)."""
     del layer_shape
 
-    torch.ops.vllm.hcu_fused_add_rms_norm(
+    torch.ops.vllm.hcu_fused_add_rms_norm_lightop(
         x,
         residual,
         weight,
         eps,
     )
 
-    # The vllm_hcu op updates x/residual in-place.
+    # The hcu_vllm_das op updates x/residual in-place.
     return x
 
 
@@ -372,7 +373,7 @@ class FusedAddRmsNormBenchmark(base.GenericBenchmarkExcluse1D):
         vLLM native vs FlagGems-vllm
 
     Hygon:
-        vLLM-HCU (vllm_hcu) vs FlagGems-vllm
+        vLLM-HCU (hcu_vllm_das) vs FlagGems-vllm
 
     T-Head:
         vLLM native PPU kernel vs FlagGems-vllm
