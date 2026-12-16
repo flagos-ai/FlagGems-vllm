@@ -120,7 +120,7 @@ class LoraExpandBenchmark(Benchmark):
             self.binding = BINDINGS[shape]
             self.dtype = dtype
             self.reason = self.import_error or workload.unsupported_reason(
-                self.binding, dtype
+                self.binding, dtype, device_timing=False
             )
             if "latency_base" not in self.to_bench_metrics:
                 self.reason = "native timing disabled by --metrics"
