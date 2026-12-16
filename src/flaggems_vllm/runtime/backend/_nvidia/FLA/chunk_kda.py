@@ -350,7 +350,7 @@ def chunk_kda_with_fused_gate_fwd(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused-gate KDA forward; hoist the gate on NVIDIA's weak regimes.
 
-    Short wide-head rows (T<1024, K=V=128) and long K=V=64 rows use the
+    Short wide-head rows (T<1024, K=V=128) and long K<=128 rows use the
     analytic-bound NVIDIA forward instead of the shared inline path.  The
     latter picks the 32-token intra path for under-filled grids, which skips
     the exact segmented h/o compose; hoisting lets those long rows reuse the
@@ -369,7 +369,7 @@ def chunk_kda_with_fused_gate_fwd(
         raise NotImplementedError(
             f"chunk_kda_with_fused_gate_fwd requires chunk_size=16, got {chunk_size}"
         )
-    long_small_head = q.shape[1] >= 1024 and k.shape[-1] <= 64
+    long_small_head = q.shape[1] >= 1024 and k.shape[-1] <= 128
     short_wide_head = q.shape[1] < 1024 and k.shape[-1] >= 128
     if not _forced_generic() and state_v_first and (long_small_head or short_wide_head):
         safe_gate = lower_bound is not None

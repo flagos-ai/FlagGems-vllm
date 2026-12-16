@@ -1110,7 +1110,7 @@ def _ho_segment_count(
     already 16-grain cumulative there, so the pass can run at the 16-token
     grain the segmented kernels are built for (the pre-activated forward
     passes a per-step bound and keeps its 32-token tile), and the row it
-    repairs is the cumulative-g row.  ``T < 2048``, wider heads and multi-row
+    repairs is the cumulative-g row.  ``T < 4096``, wider heads and multi-row
     batches keep the serial scan: the walk is short enough there for the
     segment machinery (four launches) to lose.
 
@@ -1134,14 +1134,15 @@ def _ho_segment_count(
         return 1
     # The segmented pass1/scan/pass2 compose is exact for K=V=64 now, so enable
     # 16 segments automatically for the long under-filled cumulative-g rows
-    # (T>=8192).  Shorter chains stay serial; an explicit FG_KDA_HO_SEG still
+    # (T>=4096; at T=4096 this cuts the cumulative-g step from 0.73 ms to
+    # 0.61 ms).  Shorter chains stay serial; an explicit FG_KDA_HO_SEG still
     # pins a segment count for A/B experiments.
     if raw.isdigit():
         wanted = int(raw)
     elif raw:
         return 1
     else:
-        if n_chunks < 512:
+        if n_chunks < 256:
             return 1
         wanted = 16
     if wanted <= 1:
@@ -1762,6 +1763,8 @@ def _hoist_fused_gate(num_heads: int, head_dim: int) -> bool:
     raw = os.environ.get(_HOIST_FUSED_GATE_ENV, "").strip()
     if raw:
         return raw.lower() not in ("0", "false", "no")
+    if not HAS_TLE_KDA:
+        return False
     return num_heads * head_dim >= _HOIST_FUSED_GATE_MIN_STATE
 
 

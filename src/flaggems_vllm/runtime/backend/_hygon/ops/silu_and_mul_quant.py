@@ -31,8 +31,9 @@ _TILES = (
     # A single warp per block keeps the fp32 pipeline of one lane busy and
     # still leaves enough blocks (7 per row) to fill the CUs.
     (12288, 2048, 1, 3),
-    # hidden >= 4096: (4096, 8192) 178 us with a 4096 wide block vs 181 us.
-    (4096, 4096, 2, 3),
+    # hidden >= 4096: (4096, 8192) 174.7 us with a 4096 wide block and one
+    # warp vs 196.5 us with two warps (measured on a BW1000, fp16/bf16).
+    (4096, 4096, 1, 3),
     # hidden >= 2048: (4096, 2048) 73.6 us vs 75.4 us.
     (2048, 1024, 4, 3),
 )

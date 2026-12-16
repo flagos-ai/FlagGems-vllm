@@ -2871,9 +2871,10 @@ def _softplus(x):
 # there, while the Hygon and PPU backends lose ~6% at 32/2 and keep 16/4.
 _GATE_WIDE_TILE = _is_nvidia_device() or _is_maca_device() or _is_musa_device()
 _GATE_BT_DEFAULT = 32 if _GATE_WIDE_TILE else 16
-_GATE_WARPS_DEFAULT = 2 if _GATE_WIDE_TILE else 4
+_GATE_WARPS_DEFAULT = 8 if _IS_PPU else (2 if _GATE_WIDE_TILE else 4)
 _GATE_BT = int(os.environ.get("FG_KDA_GATE_BT", str(_GATE_BT_DEFAULT)))
-_GATE_WARPS = int(os.environ.get("FG_KDA_GATE_WARPS", str(_GATE_WARPS_DEFAULT)))
+_GATE_WARPS_ENV = os.environ.get("FG_KDA_GATE_WARPS")
+_GATE_WARPS = int(_GATE_WARPS_ENV or str(_GATE_WARPS_DEFAULT))
 
 
 # The row kernel's tile is BT x (H*D); on the NPU a 4-token tile (the older
@@ -3089,6 +3090,9 @@ def _launch_gate_kernel(
     # BT=64 with two warps gives bf16 gate 1.072x where BT=16 gives 1.011x and
     # fp16 is unchanged (1.077x vs 1.075x), so the C550 default is 64/2.
     BT = _GATE_BT if T >= 128 else min(_GATE_BT, 16)
+    warps = _GATE_WARPS
+    if _IS_PPU and warps == 8 and _GATE_WARPS_ENV is None and T >= 16384:
+        warps = 4
     _kda_gate_beta_fwd_kernel[(triton.cdiv(T, BT), H, B)](
         raw_g,
         raw_beta,
@@ -3113,7 +3117,7 @@ def _launch_gate_kernel(
         dt_bias is not None,
         lower_bound is not None,
         _pdl_enabled(),
-        num_warps=_GATE_WARPS,
+        num_warps=warps,
     )
 
 
@@ -4352,6 +4356,193 @@ def _kda_ho_seg_scan_kernel(
     """
     i_nh, i_v = tl.program_id(0), tl.program_id(1)
     nhv = tl.num_programs(0)
+    if EXACT and K > 64:
+        # K == 128 is the only exact shape above one 64-wide K block.  The
+        # segment transition is a full K x K map: every output block needs both
+        # old K blocks.  The single-block legacy loop below only loads the
+        # top-left 64x64 block per K slice, which drops the cross-block terms.
+        if STATE_V_FIRST:
+            b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
+            if K > 64:
+                b_h2 = tl.zeros([BV, 64], dtype=tl.float32)
+        else:
+            b_h1 = tl.zeros([64, BV], dtype=tl.float32)
+            if K > 64:
+                b_h2 = tl.zeros([64, BV], dtype=tl.float32)
+        if USE_INITIAL_STATE:
+            if STATE_V_FIRST:
+                p_h0_1 = tl.make_block_ptr(
+                    h0 + i_nh * K * V,
+                    (V, K),
+                    (K, 1),
+                    (i_v * BV, 0),
+                    (BV, 64),
+                    (1, 0),
+                )
+                b_h1 += tl.load(p_h0_1, boundary_check=(0, 1)).to(tl.float32)
+                if K > 64:
+                    p_h0_2 = tl.make_block_ptr(
+                        h0 + i_nh * K * V,
+                        (V, K),
+                        (K, 1),
+                        (i_v * BV, 64),
+                        (BV, 64),
+                        (1, 0),
+                    )
+                    b_h2 += tl.load(p_h0_2, boundary_check=(0, 1)).to(tl.float32)
+            else:
+                p_h0_1 = tl.make_block_ptr(
+                    h0 + i_nh * K * V,
+                    (K, V),
+                    (V, 1),
+                    (0, i_v * BV),
+                    (64, BV),
+                    (1, 0),
+                )
+                b_h1 += tl.load(p_h0_1, boundary_check=(0, 1)).to(tl.float32)
+                if K > 64:
+                    p_h0_2 = tl.make_block_ptr(
+                        h0 + i_nh * K * V,
+                        (K, V),
+                        (V, 1),
+                        (64, i_v * BV),
+                        (64, BV),
+                        (1, 0),
+                    )
+                    b_h2 += tl.load(p_h0_2, boundary_check=(0, 1)).to(tl.float32)
+        if STATE_V_FIRST:
+            p_hs1 = tl.make_block_ptr(
+                hseg + i_nh * K * V,
+                (V, K),
+                (K, 1),
+                (i_v * BV, 0),
+                (BV, 64),
+                (1, 0),
+            )
+            tl.store(p_hs1, b_h1, boundary_check=(0, 1))
+            if K > 64:
+                p_hs2 = tl.make_block_ptr(
+                    hseg + i_nh * K * V,
+                    (V, K),
+                    (K, 1),
+                    (i_v * BV, 64),
+                    (BV, 64),
+                    (1, 0),
+                )
+                tl.store(p_hs2, b_h2, boundary_check=(0, 1))
+        else:
+            p_hs1 = tl.make_block_ptr(
+                hseg + i_nh * K * V,
+                (K, V),
+                (V, 1),
+                (0, i_v * BV),
+                (64, BV),
+                (1, 0),
+            )
+            tl.store(p_hs1, b_h1, boundary_check=(0, 1))
+            if K > 64:
+                p_hs2 = tl.make_block_ptr(
+                    hseg + i_nh * K * V,
+                    (K, V),
+                    (V, 1),
+                    (64, i_v * BV),
+                    (64, BV),
+                    (1, 0),
+                )
+                tl.store(p_hs2, b_h2, boundary_check=(0, 1))
+        for i_s in range(0, NSEG - 1):
+            p_mbase = seg_mtx + (i_s * nhv + i_nh) * K * V
+            p_Bbase = seg_state + (i_s * nhv + i_nh) * K * V
+            p_Sbase = hseg + ((i_s + 1) * nhv + i_nh) * K * V
+            if STATE_V_FIRST:
+                p_m11 = tl.make_block_ptr(
+                    p_mbase, (V, K), (K, 1), (0, 0), (64, 64), (1, 0)
+                )
+                b_m11 = tl.load(p_m11, boundary_check=(0, 1))
+                b_new1 = tl.dot(b_h1.to(b_m11.dtype), b_m11)
+                if K > 64:
+                    p_m21 = tl.make_block_ptr(
+                        p_mbase, (V, K), (K, 1), (64, 0), (64, 64), (1, 0)
+                    )
+                    b_m21 = tl.load(p_m21, boundary_check=(0, 1))
+                    b_new1 += tl.dot(b_h2.to(b_m21.dtype), b_m21)
+                p_bs1 = tl.make_block_ptr(
+                    p_Bbase, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
+                )
+                b_new1 += tl.load(p_bs1, boundary_check=(0, 1)).to(tl.float32)
+                if K > 64:
+                    p_m12 = tl.make_block_ptr(
+                        p_mbase, (V, K), (K, 1), (0, 64), (64, 64), (1, 0)
+                    )
+                    b_m12 = tl.load(p_m12, boundary_check=(0, 1))
+                    p_m22 = tl.make_block_ptr(
+                        p_mbase, (V, K), (K, 1), (64, 64), (64, 64), (1, 0)
+                    )
+                    b_m22 = tl.load(p_m22, boundary_check=(0, 1))
+                    b_new2 = tl.dot(b_h1.to(b_m12.dtype), b_m12) + tl.dot(
+                        b_h2.to(b_m22.dtype), b_m22
+                    )
+                    p_bs2 = tl.make_block_ptr(
+                        p_Bbase, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
+                    )
+                    b_new2 += tl.load(p_bs2, boundary_check=(0, 1)).to(tl.float32)
+                p_ns1 = tl.make_block_ptr(
+                    p_Sbase, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
+                )
+                tl.store(p_ns1, b_new1, boundary_check=(0, 1))
+                if K > 64:
+                    p_ns2 = tl.make_block_ptr(
+                        p_Sbase, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
+                    )
+                    tl.store(p_ns2, b_new2, boundary_check=(0, 1))
+                b_h1 = b_new1
+                if K > 64:
+                    b_h2 = b_new2
+            else:
+                p_m11 = tl.make_block_ptr(
+                    p_mbase, (K, V), (V, 1), (0, 0), (64, 64), (1, 0)
+                )
+                b_m11 = tl.load(p_m11, boundary_check=(0, 1))
+                b_new1 = tl.dot(b_m11, b_h1.to(b_m11.dtype))
+                if K > 64:
+                    p_m12 = tl.make_block_ptr(
+                        p_mbase, (K, V), (V, 1), (0, 64), (64, 64), (1, 0)
+                    )
+                    b_m12 = tl.load(p_m12, boundary_check=(0, 1))
+                    b_new1 += tl.dot(b_m12, b_h2.to(b_m12.dtype))
+                p_bs1 = tl.make_block_ptr(
+                    p_Bbase, (K, V), (V, 1), (0, i_v * BV), (64, BV), (1, 0)
+                )
+                b_new1 += tl.load(p_bs1, boundary_check=(0, 1)).to(tl.float32)
+                if K > 64:
+                    p_m21 = tl.make_block_ptr(
+                        p_mbase, (K, V), (V, 1), (64, 0), (64, 64), (1, 0)
+                    )
+                    b_m21 = tl.load(p_m21, boundary_check=(0, 1))
+                    p_m22 = tl.make_block_ptr(
+                        p_mbase, (K, V), (V, 1), (64, 64), (64, 64), (1, 0)
+                    )
+                    b_m22 = tl.load(p_m22, boundary_check=(0, 1))
+                    b_new2 = tl.dot(b_m21, b_h1.to(b_m21.dtype)) + tl.dot(
+                        b_m22, b_h2.to(b_m22.dtype)
+                    )
+                    p_bs2 = tl.make_block_ptr(
+                        p_Bbase, (K, V), (V, 1), (64, i_v * BV), (64, BV), (1, 0)
+                    )
+                    b_new2 += tl.load(p_bs2, boundary_check=(0, 1)).to(tl.float32)
+                p_ns1 = tl.make_block_ptr(
+                    p_Sbase, (K, V), (V, 1), (0, i_v * BV), (64, BV), (1, 0)
+                )
+                tl.store(p_ns1, b_new1, boundary_check=(0, 1))
+                if K > 64:
+                    p_ns2 = tl.make_block_ptr(
+                        p_Sbase, (K, V), (V, 1), (64, i_v * BV), (64, BV), (1, 0)
+                    )
+                    tl.store(p_ns2, b_new2, boundary_check=(0, 1))
+                b_h1 = b_new1
+                if K > 64:
+                    b_h2 = b_new2
+        return
     for i_k0 in tl.static_range(0, K, 64):
         o_k = i_k0 + tl.arange(0, 64)
         m_k = o_k < K
@@ -4509,7 +4700,7 @@ def _sm_count() -> int:
     return _SM_COUNT
 
 
-def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K=None) -> int:
+def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K=None, seg_hint=None) -> int:
     """How many segments the h/o scan should be split into (1 = plain serial scan).
 
     On the C550 the pass costs 2.3 us per 16-token chunk of the serial chain and
@@ -4556,19 +4747,30 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K=None) -> int:
             n_seg = int(raw)
         except ValueError:
             return 1
+    elif seg_hint is not None:
+        # Backend-specific target from the T-Head PPU path; the shape/chain
+        # guards above still apply and the divisor loop below clamps it.
+        n_seg = int(seg_hint)
     else:
         # Exact segmented compose is available when K=V and 16<=K<=128
         # (checked above).  Enable it for NVIDIA under-filled grids once the
         # segment count is large enough to pay the two extra launches.
+        # K=128 scans peak at 8 segments (measured on H100 at T=8192: 4/16/32
+        # are slower), while K<=64 keeps 16.
+        # Short chains stay serial: at T=512 K=128 (32 chunks, 4 per segment)
+        # the extra launches cost ~40% on chunk_kda_fwd and the fused/cumg
+        # entries; require at least 64 chunks for the K=128 compose.
+        if K is not None and K > 64 and n_chunks < 64:
+            return 1
         if not (
             _is_nvidia_device()
             and chunk_size == 16
             and K is not None
-            and K <= 64
+            and K <= 128
             and N * HV <= 16
         ):
             return 1
-        n_seg = 16
+        n_seg = 8 if K > 64 else 16
     for cand in range(min(n_seg, n_chunks), 1, -1):
         if n_chunks % cand == 0 and n_chunks // cand >= 4:
             return cand
@@ -4589,6 +4791,7 @@ def _kda_fwd_h_o_triton(
     cu_seqlens=None,
     chunk_indices=None,
     chunk_size=16,
+    seg_hint=None,
 ):
     """Fused state propagation + output."""
     B, T, HV, K = kg.shape
@@ -4631,7 +4834,7 @@ def _kda_fwd_h_o_triton(
     # 1.60x -> 0.83x, hence the ``NT >= 128`` floor and the ``N * HV <= 16``
     # grid condition.
     n_chunks = T // BT if cu_seqlens is None else 0
-    n_seg = _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K=K)
+    n_seg = _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K=K, seg_hint=seg_hint)
     _unroll_env = os.environ.get("FG_KDA_HO_UNROLL", "").strip()
     if _unroll_env:
         unroll = int(_unroll_env)
@@ -5052,6 +5255,15 @@ def chunk_kda_with_fused_gate_fwd(
         # forward chunk-size picker below still honours the fused-call BT32 cap.
         prev_cap = _FUSED_BT32_ACTIVE[0]
         _FUSED_BT32_ACTIVE[0] = _FUSED_BT32_HCU_CAP
+        seg_hint = None
+        if (
+            _is_ppu_device()
+            and k.shape[-1] == 64
+            and v.shape[-1] == 64
+            and q.shape[1] >= 4096
+            and q.shape[0] * v.shape[2] <= 8
+        ):
+            seg_hint = 8
         try:
             o, final_state = chunk_kda_fwd_infer_triton(
                 q=q,
@@ -5072,6 +5284,7 @@ def chunk_kda_with_fused_gate_fwd(
                 lower_bound=lower_bound if safe_gate else None,
                 A_log=A_log,
                 dt_bias=g_bias,
+                ho_seg_hint=seg_hint,
             )
         finally:
             _FUSED_BT32_ACTIVE[0] = prev_cap
@@ -5102,6 +5315,7 @@ def chunk_kda_fwd_infer_triton(
     A_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
     cumulative_g: bool = False,
+    ho_seg_hint: int | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Plain-Triton inference forward for chunk KDA (TLE-free fallback)."""
@@ -5171,6 +5385,7 @@ def chunk_kda_fwd_infer_triton(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_size=BT,
+        seg_hint=ho_seg_hint,
     )
 
     if _nvidia and final_state is not None and not state_v_first:

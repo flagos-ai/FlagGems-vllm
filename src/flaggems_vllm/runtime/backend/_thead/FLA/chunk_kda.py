@@ -201,6 +201,16 @@ def _thead_fwd(
     if v_first and initial_state is not None and not state_v_first:
         initial_state = initial_state.transpose(-1, -2).contiguous()
 
+    seg_hint = None
+    if (
+        _tree._is_ppu_device()
+        and q.shape[-1] == 64
+        and v.shape[-1] == 64
+        and q.shape[1] >= 4096
+        and q.shape[0] * v.shape[2] <= 8
+    ):
+        seg_hint = 4 if cumulative_g else 8
+
     o, final_state = _tree._kda_fwd_h_o_triton(
         kg=kg,
         w=w,
@@ -215,6 +225,7 @@ def _thead_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
         chunk_size=bt,
+        seg_hint=seg_hint,
     )
 
     if v_first and final_state is not None and not state_v_first:
