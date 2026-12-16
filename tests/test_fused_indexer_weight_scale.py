@@ -71,15 +71,20 @@ def native_weight_scale():
             )
         except ImportError as exc:
             if (
-                flaggems_vllm.vendor_name == "metax"
-                and exc.name != "vllm.models.glm5next"
+                flaggems_vllm.vendor_name != "metax"
+                or exc.name == "vllm.models.glm5next"
             ):
+                # Legacy QA images, including MetaX vLLM 0.24, lack this model.
+                yield _reference_weight_scale
+                return
+            if exc.name != "vllm.models.glm5next.common":
                 raise
-            # Legacy QA images, including MetaX vLLM 0.24, lack this model.
-            # Use the same arithmetic as the reference for correctness tests.
-            yield _reference_weight_scale
-        else:
-            yield _fused_indexer_weight_scale
+            # vLLM 0.30 shipped the same leaf under nvidia before it moved to common.
+            from vllm.models.glm5next.nvidia.attention import (
+                _fused_indexer_weight_scale,
+            )
+
+        yield _fused_indexer_weight_scale
 
 
 def make_inputs(tokens, heads, device, is_strided=False, dtype=torch.float32):
@@ -373,7 +378,9 @@ def test_fused_indexer_weight_scale_unsupported(weights_shape, q_scale_shape):
     weights = torch.empty(weights_shape, device=flaggems_vllm.device)
     q_scale = torch.empty(q_scale_shape, device=flaggems_vllm.device)
     expected_error = (
-        ValueError if flaggems_vllm.vendor_name == "metax" else NotImplementedError
+        ValueError
+        if flaggems_vllm.vendor_name in ("metax", "mthreads")
+        else NotImplementedError
     )
     with pytest.raises(expected_error):
         flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.125)
@@ -384,7 +391,9 @@ def test_fused_indexer_weight_scale_unsupported_dtype():
     weights = torch.ones((4, 32), dtype=torch.float64, device=flaggems_vllm.device)
     q_scale = torch.ones((4, 32, 1), device=flaggems_vllm.device)
     expected_error = (
-        TypeError if flaggems_vllm.vendor_name == "metax" else NotImplementedError
+        TypeError
+        if flaggems_vllm.vendor_name in ("metax", "mthreads")
+        else NotImplementedError
     )
     with pytest.raises(expected_error):
         flaggems_vllm.fused_indexer_weight_scale(weights, q_scale, 0.125)
