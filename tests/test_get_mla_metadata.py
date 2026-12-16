@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import flaggems_vllm
 import pytest
 import torch
+
+import flaggems_vllm
 from flaggems_vllm.runtime import torch_device_fn
 
 device = flaggems_vllm.device
