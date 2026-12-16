@@ -28,10 +28,13 @@ from . import accuracy_utils as utils  # noqa: E402
 from . import conftest as cfg  # noqa: E402
 
 try:
+    from vllm.config import VllmConfig
     from vllm.model_executor.layers.layernorm import GemmaRMSNorm as _VllmGemmaRMSNorm
 
+    VllmConfig()
+
     _HAS_VLLM_GEMMA = True
-except ImportError:
+except Exception:
     _HAS_VLLM_GEMMA = False
 
 

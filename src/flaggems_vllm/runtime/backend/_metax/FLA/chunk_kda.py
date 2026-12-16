@@ -19,16 +19,17 @@ median of 5 x 50 launches after 30 warmups):
 * ``BT`` is pinned to 16.  ``_is_maca_device()`` pins it anyway, and 32-token
   intra chunks need 106 KB of shared memory at K=128 (over the 64 KB limit) and
   measured 0.81x forward / 0.78x cumulative-g at K=V=64.
-* the intra form comes from the gate's analytic bound instead of a per-call
-  measurement.  The two forms are not close: the factorised form measures
-  0.756 ms, the general form 1.12 ms, and measuring the span first costs a
-  further 0.17 ms (0.926 ms) -- the reduction is 30 us of GPU time but the
-  device sync it needs stalls the launch stream.  ``_intra_span_is_bounded``
-  only wants ``max(-lo, hi)`` of the per-token gate, and a KDA gate produced by
-  the reference activation ``lower_bound * sigmoid(...)`` is bounded by
-  ``|lower_bound|`` by construction, so that number is known without touching
-  the tensor.  ``FG_KDA_INTRA_FORM=fact`` (or ``=diff``) still overrides the
-  choice, and ``diff`` is the general form for gates that break the bound.
+* the intra pass proves the gate span of every tile itself and only then takes
+  the fast factorised form.  An analytic bound is tempting (the factorised form
+  measures 0.756 ms, the general form 1.12 ms, and one host-side span reduction
+  costs 0.17 ms of sync), but the raw/cumulative entries hand in a user gate
+  with no metadata: a gate that deepens past the assumed per-step bound
+  overflows ``exp2(-g)`` in f32 and turns the whole row into NaN
+  (``_repro/probe_intra_form.py`` on a C550: 4.19 M NaNs at 1.25x the stress
+  gate, while the difference form stays finite).  Measuring on the host is
+  correct but taxes the rows below T=4096; reducing the tile in the kernel
+  costs two cheap reductions, needs no round trip, and falls back to the
+  difference form for the deep tiles alone.
 * the state stays V-first end to end, which is the layout the fused h/o pass
   wants (K-first forces a transposed 64 x BV tile inside the serial loop).
 
@@ -39,18 +40,34 @@ compared in place.
 
 import os
 
-from flaggems_vllm.ops.FLA.chunk_kda import _kda_fwd_h_o_triton, _kda_fwd_intra_triton
+import torch
+
+from flaggems_vllm.ops.FLA.chunk_kda import _fused_kda_gate_beta
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda as _generic_chunk_kda
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_fwd_with_cumulative_g as _generic_cumulative_g_fwd,
+)
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_with_fused_gate_fwd as _generic_chunk_kda_with_fused_gate_fwd,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
 )
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices
+from flaggems_vllm.runtime.backend._metax.FLA.kda_ho_seg import (
+    _kda_fwd_h_o_triton_metax,
+)
+from flaggems_vllm.runtime.backend._metax.FLA.kda_intra import (
+    _kda_fwd_intra_triton_metax,
+)
 
 __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -59,11 +76,6 @@ __all__ = [
 # keys with 32-token chunks, which does not fit the C550's 64 KB.
 _METAX_BT = 16
 
-# The reference KDA gate activation is ``lower_bound * sigmoid(...)`` with
-# ``lower_bound = -5`` (see chunk_kda's default), so one step of the per-token
-# log gate never leaves ``[-5, 0]``.  That is the whole bound the intra form
-# needs, and it is available without reading the tensor.
-_GATE_STEP_BOUND = 5.0
 _BACKEND_ENV = "FG_KDA_BACKEND"
 _LEGACY_BACKEND_ENV = "FLAGGEMS_CHUNK_KDA_BACKEND"
 _GENERIC_ALIASES = frozenset({"triton", "triton_fuse", "generic"})
@@ -98,14 +110,18 @@ def _metax_fwd(
     use_qk_l2norm_in_kernel,
     cumulative_g,
     state_v_first,
-    gate_bound,
 ):
-    """The intra + h/o passes on 16-token chunks, with the analytic gate bound."""
+    """The intra + h/o passes on 16-token chunks.
+
+    The intra pass proves the gate span of every tile itself, so no gate
+    metadata is needed from the entry points; the fused entry's
+    ``lower_bound`` only shapes the gate itself.
+    """
     if scale is None:
         scale = q.shape[-1] ** -0.5
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, _METAX_BT)
-    w, u, qg, kg, Aqk, Akk, g_cumsum = _kda_fwd_intra_triton(
+    w, u, qg, kg, Aqk, Akk, g_cumsum = _kda_fwd_intra_triton_metax(
         q=q,
         k=k,
         v=v,
@@ -122,9 +138,8 @@ def _metax_fwd(
         apply_beta_sigmoid=False,
         cumulative_g=cumulative_g,
         rebase_g=False,
-        span_pt=gate_bound,
     )
-    return _kda_fwd_h_o_triton(
+    return _kda_fwd_h_o_triton_metax(
         kg=kg,
         w=w,
         u=u,
@@ -187,8 +202,101 @@ def chunk_kda_fwd(
         use_qk_l2norm_in_kernel,
         False,
         True,
-        _GATE_STEP_BOUND,
     )
+
+
+def chunk_kda_fwd_with_cumulative_g(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    scale=None,
+    initial_state=None,
+    output_final_state=False,
+    cu_seqlens=None,
+    chunk_indices=None,
+    chunk_size=16,
+    safe_gate=False,
+    out=None,
+    checkpoint_state=None,
+    checkpoint_offsets=None,
+    state_v_first=False,
+    return_h=False,
+    use_qk_l2norm_in_kernel=True,
+):
+    """MetaX cumulative-gate forward: chunk-local log2 ``g``, activated beta.
+
+    ``safe_gate`` is accepted for signature parity: with a cumulative ``g`` the
+    activation already happened, so it cannot change the result.
+    """
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size != _METAX_BT:
+        raise ValueError(
+            "chunk_kda_fwd_with_cumulative_g requires chunk_size=16, "
+            f"got {chunk_size}"
+        )
+    if _forced_generic():
+        o, final_state = _generic_cumulative_g_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            out=out,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=checkpoint_offsets,
+            state_v_first=state_v_first,
+            return_h=return_h,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        return o, final_state
+    # Feed the chunk-local cumulative log2 gate straight to the intra pass.
+    # With the pinned single-cell intra space on C550 all 13 cumulative-g
+    # accuracy cases (fp16/bf16, dense/varlen/GQA/state layouts) match the
+    # reference, and skipping the raw-gate recovery kernel removes an extra
+    # pass over [B, T, H, K] on every call (0.822x -> 0.847x on the smallest
+    # T=1024 bf16 row).
+    o, final_state = _metax_fwd(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        None,
+        use_qk_l2norm_in_kernel,
+        True,
+        state_v_first,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
 
 
 # The old raw-gate entry is unchanged on MetaX: it takes the raw gate plus
@@ -199,6 +307,102 @@ def chunk_kda_fwd(
 # resolving to a callable on this backend, exactly as before this module was
 # added.
 chunk_kda = _generic_chunk_kda
+
+
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int = 16,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+):
+    """MetaX fused-gate forward: materialise the gate, then the tuned forward.
+
+    The tree entry materialises the gate and then calls the shared
+    ``chunk_kda_fwd``; on C550 that generic forward is ~1.4x slower than the
+    ``_metax_fwd`` pipeline on the same tile (fp16 8192/8/64: 1.96 ms fused vs
+    1.39 ms would-be), so the one thing this backend has to add is routing the
+    composed call through its own forward.  Everything else (validation, the
+    generic escape hatch, ``out`` handling) mirrors the tree entry.
+    """
+    if _forced_generic():
+        return _generic_chunk_kda_with_fused_gate_fwd(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            scale,
+            initial_state,
+            output_final_state,
+            lower_bound,
+            cu_seqlens,
+            out,
+            checkpoint_state,
+            checkpoint_offsets,
+            chunk_size,
+            state_v_first,
+            return_h,
+            use_qk_l2norm_in_kernel,
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd does not materialise per-chunk states"
+        )
+    if chunk_size != _METAX_BT:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd requires chunk_size=16, got " f"{chunk_size}"
+        )
+    gate, beta = _fused_kda_gate_beta(
+        raw_g,
+        raw_beta,
+        A_log,
+        g_bias,
+        lower_bound,
+        out_dtype=q.dtype,
+        beta_dtype=q.dtype,
+    )
+    o, final_state = _metax_fwd(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        cu_seqlens,
+        None,
+        use_qk_l2norm_in_kernel,
+        False,
+        state_v_first,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
 
 # Both gate entries are a single elementwise launch with no chunking, layout or
 # measurement decision to make, so there is nothing for a platform to

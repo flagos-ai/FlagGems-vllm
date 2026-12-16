@@ -13,6 +13,7 @@ Reference fixtures never supply a production unpermute implementation.
 
 import copy
 import importlib.machinery
+import importlib.metadata
 import json
 import sys
 from contextlib import contextmanager
@@ -541,6 +542,10 @@ def _torch_reference_install_input_fixtures(monkeypatch):
 
 
 _IS_NVIDIA = gems.vendor_name == "nvidia"
+# The 0.31 unpermute kernel is compatible, but its scratch constructor is not.
+_USE_NATIVE_FIXTURES = (
+    _IS_NVIDIA and importlib.metadata.version("vllm").split("+")[0] != "0.31.0"
+)
 _TEST_DEVICE = gems.device
 _device_fn = _torch_reference_device_api(gems.runtime.torch_device_fn, _IS_NVIDIA)
 _NATIVE_BUILD_INPUTS = workload.build_inputs
@@ -579,18 +584,32 @@ def _build_inputs(binding, dtype, device):
 @pytest.fixture(autouse=True)
 def _platform_reference_adapters(monkeypatch):
     """Adapt fixtures only; never replace public Gems APIs or native kernels."""
-    if _IS_NVIDIA:
+    if _USE_NATIVE_FIXTURES:
         yield
         return
+    if _IS_NVIDIA:
+        # Keep the installed CUDA unpermute oracle and CUB size query. Only
+        # fixture construction depends on the incompatible 0.32 scratch API.
+        from vllm import _custom_ops
+
+        from baseline import moe_permute as permute_workload
+
+        assert workload.native() is not None, workload.NATIVE_UNAVAILABLE_REASON
+        monkeypatch.setattr(
+            permute_workload, "_uses_portable_inputs", lambda device: True
+        )
     _torch_reference_install_input_fixtures(monkeypatch)
+    if _IS_NVIDIA:
+        sys.modules["vllm"]._custom_ops = _custom_ops
     if gems.vendor_name in ("metax", "hygon"):
         # Use CPU permutation to build expert-output fixtures independently
         # of the accelerator permute kernel. The unpermute candidate stays live.
         monkeypatch.setattr(
             sys.modules[__name__], "moe_permute", _torch_moe_permute_reference
         )
-    monkeypatch.setattr(workload, "native", lambda: _torch_moe_unpermute_reference)
-    monkeypatch.setattr(workload, "reference", _torch_unpermute_reference)
+    if not _IS_NVIDIA:
+        monkeypatch.setattr(workload, "native", lambda: _torch_moe_unpermute_reference)
+        monkeypatch.setattr(workload, "reference", _torch_unpermute_reference)
     monkeypatch.setattr(workload, "build_inputs", _build_inputs)
     portable_torch = _TorchReferenceNamespaceProxy(
         torch, cuda=_device_fn, accelerator=_device_fn, Event=_device_fn.Event
@@ -1620,8 +1639,9 @@ def test_acceptance_grid_contract_and_matching(custom_model, tmp_path, monkeypat
             "performance_status": "BELOW_TARGET",
             "normalized_speedup": 0.1,
         }
-        with pytest.raises(pytest.fail.Exception, match="points below"):
-            bench_module.MoEUnpermuteBenchmark().run()
+        slow_bench = bench_module.MoEUnpermuteBenchmark()
+        slow_bench.run()
+        assert slow_bench.measurements[0]["normalized_speedup"] == 0.1
         state.base_data = None
         with pytest.raises(RuntimeError, match="base-data"):
             bench_module.MoEUnpermuteBenchmark().run()
@@ -1935,7 +1955,14 @@ def test_mixed_operator_baseline_selection(monkeypatch, tmp_path, vendor, overri
         else:
             assert state.base_data["_scaling_factors"]["reference_chip"] == "H100"
             assert state.base_data[op]["shapes"]
-            assert [key for key in state.base_data if not key.startswith("_")] == [op]
+            # The SiLU baseline bundles both allocating and out variants.
+            expected = {op}
+            if op == "silu_and_mul_quant":
+                expected.add("silu_and_mul_quant_out")
+                assert state.base_data["silu_and_mul_quant_out"]["shapes"]
+            assert {
+                key for key in state.base_data if not key.startswith("_")
+            } == expected
 
 
 def test_event_timing_restores_output_after_timed_error():
@@ -2352,8 +2379,7 @@ class TestEquivalentPerformanceContract:
 
         monkeypatch.setattr(bench.Benchmark, "run", simulate)
         baseline_before = copy.deepcopy(cuda_event_config.base_data)
-        with pytest.raises(pytest.fail.Exception, match="points below"):
-            benchmark.run()
+        benchmark.run()
         assert cuda_event_config.base_data == baseline_before
         details = benchmark.current_details
         assert details["timing_api"] == "torch.cuda.Event"

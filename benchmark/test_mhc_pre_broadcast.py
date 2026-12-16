@@ -8,7 +8,6 @@ import torch
 
 import flaggems_vllm
 from flaggems_vllm.ops.mhc.mhc_pre_broadcast import derive_fn_broadcast
-from tests.test_mhc_pre_broadcast import mhc_pre_broadcast_ref
 
 from . import base
 
@@ -91,10 +90,14 @@ def _drop_fn_kwarg(op):
 
 
 def _get_baseline_mhc_pre_broadcast_op():
-    """Vendor-native mhc_pre_broadcast if available, else the PyTorch
-    reference implementation already shipped alongside the Triton kernel
-    (mirrors how hc_split_sinkhorn / mhc_bwd fall back to their own
-    torch_ref / _ref when no vendor-native kernel exists)."""
+    """Vendor-native mhc_pre_broadcast if available, else None.
+
+    Mirrors moe_sum's _get_baseline_op: when no vendor-native kernel
+    exists on this machine, there is no meaningful performance baseline.
+    The PyTorch reference implementation in tests/ exists only to check
+    correctness and was never optimized for performance, so timing it
+    would produce a misleading speedup number. The caller then runs
+    latency-only (optionally compared against --base-data)."""
     entry = _NATIVE_MHC_PRE_BROADCAST.get(VENDOR)
     if entry is not None:
         module_name, attr = entry
@@ -106,20 +109,28 @@ def _get_baseline_mhc_pre_broadcast_op():
             warnings.warn(
                 f"mhc_pre_broadcast benchmark: {VENDOR} declares a native "
                 f"baseline at {module_name}.{attr} but it could not be "
-                f"loaded ({exc!r}); falling back to the PyTorch reference.",
+                f"loaded ({exc!r}); no performance baseline available.",
                 RuntimeWarning,
                 stacklevel=2,
             )
-    return _drop_fn_kwarg(mhc_pre_broadcast_ref)
+    return None
 
 
 class MHCPreBroadcastBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = "N, hidden_size"
+    # Metrics that require a real baseline op to be produced. Without one,
+    # drop them instead of reporting a misleading number (mirrors moe_sum).
+    BASELINE_METRICS = ("latency_base", "speedup")
 
     def __init__(self, *args, hc_mult=4, sinkhorn_repeat=10, **kwargs):
         self.hc_mult = hc_mult
         self.sinkhorn_repeat = sinkhorn_repeat
         super().__init__(*args, **kwargs)
+        if self.torch_op is None:
+            self.metrics = [
+                metric for metric in self.metrics if metric not in self.BASELINE_METRICS
+            ]
+            self.to_bench_metrics = self.metrics
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = [
@@ -179,9 +190,17 @@ class MHCPreBroadcastBenchmark(base.Benchmark):
 
 @pytest.mark.mhc_pre_broadcast
 def test_mhc_pre_broadcast():
+    baseline_op = _get_baseline_mhc_pre_broadcast_op()
+    if baseline_op is None:
+        print(
+            f"[mhc_pre_broadcast] vendor {VENDOR!r} has no native baseline on "
+            "this machine; measuring FlagGems latency only. Pass --base-data "
+            "to also report a scaled comparison ('vs Base')."
+        )
+
     bench = MHCPreBroadcastBenchmark(
         op_name="mhc_pre_broadcast",
-        torch_op=_get_baseline_mhc_pre_broadcast_op(),
+        torch_op=baseline_op,
         gems_op=_drop_fn_kwarg(mhc_pre_broadcast),
         dtypes=[torch.bfloat16],
     )

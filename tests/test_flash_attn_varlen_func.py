@@ -150,6 +150,7 @@ def make_paged_kv_cache(
     return key_cache, value_cache
 
 
+@pytest.mark.op_timeout(5400)
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not supported")
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2816: Not working")

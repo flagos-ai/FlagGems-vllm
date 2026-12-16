@@ -12,6 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+fused_deepseek_v4_kv_rope_insert:
+  - META: {BLOCK_TOKENS: 1}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 2}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 4}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 4}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 8}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_TOKENS: 16}
+    num_warps: 4
+    num_stages: 1
+
 moe_sum_pair:
   - META:
       BLOCK_SIZE: 128
@@ -174,35 +194,161 @@ bmm:
 # The host selects BM consistently for routing and GEMM; BM is an autotune key.
 hygon_marlin_gemm:
   - META:
-      BN: 32
-      BK: 32
-    num_warps: 4
-    num_stages: 1
-  - META:
-      BN: 64
-      BK: 32
-    num_warps: 4
-    num_stages: 1
-  - META:
       BN: 64
       BK: 64
+      DOT_LAYOUT: 1
     num_warps: 4
-    num_stages: 1
-  - META:
-      BN: 64
-      BK: 64
-    num_warps: 8
     num_stages: 1
   - META:
       BN: 128
       BK: 64
+      DOT_LAYOUT: 1
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 256
+      BK: 64
+      DOT_LAYOUT: 3
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 128
+      BK: 64
+      DOT_LAYOUT: 2
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BN: 64
+      BK: 64
+      DOT_LAYOUT: 3
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 128
+      BK: 64
+      DOT_LAYOUT: 3
     num_warps: 4
     num_stages: 1
   - META:
       BN: 64
       BK: 128
+      DOT_LAYOUT: 3
     num_warps: 4
     num_stages: 1
+  - META:
+      BN: 64
+      BK: 64
+      DOT_LAYOUT: 2
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 64
+      BK: 64
+      DOT_LAYOUT: 2
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BN: 128
+      BK: 64
+      DOT_LAYOUT: 2
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 128
+      BK: 64
+      DOT_LAYOUT: 2
+    num_warps: 8
+    num_stages: 1
+  - META:
+      BN: 128
+      BK: 32
+      DOT_LAYOUT: 2
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BN: 128
+      BK: 128
+      DOT_LAYOUT: 2
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BN: 64
+      BK: 128
+      DOT_LAYOUT: 2
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 64
+      BK: 128
+      DOT_LAYOUT: 2
+    num_warps: 8
+    num_stages: 1
+  - META:
+      BN: 128
+      BK: 128
+      DOT_LAYOUT: 2
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 32
+      BK: 128
+      DOT_LAYOUT: 1
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 32
+      BK: 32
+      DOT_LAYOUT: 0
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 64
+      BK: 32
+      DOT_LAYOUT: 0
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 64
+      BK: 64
+      DOT_LAYOUT: 0
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 64
+      BK: 64
+      DOT_LAYOUT: 0
+    num_warps: 8
+    num_stages: 1
+  - META:
+      BN: 128
+      BK: 64
+      DOT_LAYOUT: 0
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 64
+      BK: 128
+      DOT_LAYOUT: 0
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BN: 128
+      BK: 64
+      DOT_LAYOUT: 0
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BN: 128
+      BK: 32
+      DOT_LAYOUT: 0
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BN: 64
+      BK: 64
+      DOT_LAYOUT: 0
+    num_warps: 4
+    num_stages: 2
 
 hygon_marlin_gemv:
   - META:
@@ -822,6 +968,145 @@ chunk_kda_fwd_intra_token_parallel:
     stages:
       - 1
 
+hygon_attention_direct:
+  - gen: true
+    param_map:
+      META: tiles
+      num_warps: [4, 8]
+      num_stages: [1, 2]
+    tiles:
+      - {BM: 16, BN: 32}
+      - {BM: 16, BN: 64}
+      - {BM: 16, BN: 128}
+      - {BM: 32, BN: 32}
+      - {BM: 32, BN: 64}
+      - {BM: 32, BN: 128}
+      - {BM: 64, BN: 32}
+      - {BM: 64, BN: 64}
+
+hygon_attention_paged:
+  - gen: true
+    param_map:
+      META:
+        BM: [32, 64]
+        BN: [32, 64]
+        ORDER: [0]
+        REVERSE: [false]
+        kpack: [1]
+        sched_latency: ["none"]
+      num_warps: [4, 8]
+      num_stages: [1]
+  - gen: true
+    param_map:
+      META:
+        BM: [32, 64]
+        BN: [32, 64]
+        ORDER: [1]
+        REVERSE: [false]
+        kpack: [1]
+        sched_latency: ["none"]
+      num_warps: [4, 8]
+      num_stages: [1]
+  - gen: true
+    param_map:
+      META:
+        BM: [32, 64]
+        BN: [32, 64]
+        ORDER: [0]
+        REVERSE: [true]
+        kpack: [1]
+        sched_latency: ["none"]
+      num_warps: [4, 8]
+      num_stages: [1]
+  - gen: true
+    param_map:
+      META:
+        BM: [32, 64]
+        BN: [32, 64]
+        ORDER: [0]
+        REVERSE: [false]
+        kpack: [2]
+        sched_latency: ["none"]
+      num_warps: [4, 8]
+      num_stages: [1]
+  - gen: true
+    param_map:
+      META:
+        BM: [64]
+        BN: [64]
+        ORDER: [1]
+        REVERSE: [true]
+        kpack: [1]
+        sched_latency: ["none"]
+      num_warps: [4, 8]
+      num_stages: [1]
+  - gen: true
+    param_map:
+      META:
+        BM: [64]
+        BN: [64]
+        ORDER: [1]
+        REVERSE: [false]
+        kpack: [2]
+        sched_latency: ["none"]
+      num_warps: [4, 8]
+      num_stages: [1]
+
+hygon_attention_prefill:
+  - gen: true
+    param_map:
+      META:
+        BM: [32, 64]
+        BN: [32, 64]
+        ORDER: [0]
+        REVERSE: [false]
+        kpack: [1]
+        sched_latency: ["none"]
+      num_warps: [4, 8]
+      num_stages: [1]
+  - gen: true
+    param_map:
+      META:
+        BM: [32, 64]
+        BN: [32, 64]
+        ORDER: [1]
+        REVERSE: [false]
+        kpack: [1]
+        sched_latency: ["none"]
+      num_warps: [4, 8]
+      num_stages: [1]
+  - gen: true
+    param_map:
+      META:
+        BM: [32, 64]
+        BN: [32, 64]
+        ORDER: [1]
+        REVERSE: [true]
+        kpack: [2]
+        sched_latency: ["none"]
+      num_warps: [4, 8]
+      num_stages: [1]
+  - gen: true
+    param_map:
+      META:
+        BM: [32, 64]
+        BN: [32, 64]
+        ORDER: [1]
+        REVERSE: [true]
+        kpack: [2]
+        sched_latency: ["mmac5-ds6"]
+      num_warps: [4, 8]
+      num_stages: [1]
+
+hygon_attention_decode:
+  - gen: true
+    param_map:
+      META:
+        BM: [16, 32, 64]
+        BN: [32, 64]
+      num_warps: [4, 8]
+      num_stages: [1]
+
 fused_kimi_k3_mla_kv_concat:
   - META: {BLOCK: 1, ROW_LAYOUT: false}
     num_warps: 4
@@ -1151,9 +1436,9 @@ chunk_kda_intra:
         BV: bv
       num_warps: warps
       num_stages: stages
-    bk: [32, 64]
+    bk: [64]
     bv: [32]
-    warps: [2, 4]
+    warps: [4]
     stages: [2]
 
 chunk_kda_ho:
@@ -1164,8 +1449,8 @@ chunk_kda_ho:
       num_warps: warps
       num_stages: stages
     bv: [16]
-    warps: [1, 2]
-    stages: [2, 3]
+    warps: [1]
+    stages: [2]
 
 fused_norm_rope_hygon:
   - META: {}
@@ -1226,4 +1511,74 @@ fused_recurrent_kda_packed_decode_wide_half:
       BV: 32
       UNROLL_V: 1
     num_warps: 1
+    num_stages: 2
+
+hc_combine_norm_hygon:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+  - META: {}
+    num_warps: 2
+    num_stages: 1
+  - META: {}
+    num_warps: 4
+    num_stages: 1
+  - META: {}
+    num_warps: 8
+    num_stages: 1
+
+hc_gate_mix_hygon:
+  - META: {BLOCK_M: 1, BLOCK_H: 256}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_M: 1, BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 1, BLOCK_H: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 2, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 2, BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_M: 4, BLOCK_H: 256}
+    num_warps: 4
+    num_stages: 1
+
+hc_silu_hygon:
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 1
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 2
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+
+# Qwen3.6-35B-A3B W16A16 prefill tiling measured on gfx936.
+hygon_fused_moe_qwen_small:
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 64
+      GROUP_SIZE_M: 1
+    num_warps: 8
+    num_stages: 2
+
+hygon_fused_moe_qwen_large:
+  - META:
+      BLOCK_SIZE_M: 128
+      BLOCK_SIZE_N: 128
+      BLOCK_SIZE_K: 64
+      GROUP_SIZE_M: 1
+    num_warps: 8
     num_stages: 2

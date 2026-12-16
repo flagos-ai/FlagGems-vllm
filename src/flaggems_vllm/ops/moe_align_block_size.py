@@ -200,9 +200,12 @@ def moe_align_block_size_tle_atomic_fused_coop(
     for base in range(pid * BLOCK_TOKENS, numel, NUM_BLOCKS * BLOCK_TOKENS):
         offs = base + token_offsets
         mask = offs < numel
-        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
-        count_ptrs = tle.gpu.local_ptr(local_counts, (expert_id,))
-        tl.atomic_add(count_ptrs, 1, mask=mask, sem="relaxed", scope="cta")
+        # Padding routes carry expert_id == -1; ignore out-of-range ids.
+        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+        safe_expert = tl.where(valid, expert_id, 0)
+        count_ptrs = tle.gpu.local_ptr(local_counts, (safe_expert,))
+        tl.atomic_add(count_ptrs, 1, mask=valid, sem="relaxed", scope="cta")
 
     local_counts_vals = tl.load(local_counts_ptrs, mask=expert_mask, other=0)
     prefix_before = tl.atomic_add(
@@ -260,16 +263,19 @@ def moe_align_block_size_tle_atomic_fused_coop(
     for base in range(pid * BLOCK_TOKENS, numel, NUM_BLOCKS * BLOCK_TOKENS):
         offs = base + token_offsets
         mask = offs < numel
-        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
-        count_ptrs = tle.gpu.local_ptr(local_counts, (expert_id,))
+        # Scatter only routes with a valid expert id.
+        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+        safe_expert = tl.where(valid, expert_id, 0)
+        count_ptrs = tle.gpu.local_ptr(local_counts, (safe_expert,))
         rank_with_prefix = tl.atomic_add(
-            count_ptrs, 1, mask=mask, sem="relaxed", scope="cta"
+            count_ptrs, 1, mask=valid, sem="relaxed", scope="cta"
         )
         rank_base = tl.load(
-            tle.gpu.local_ptr(expert_starts_local, (expert_id,)), mask=mask, other=0
+            tle.gpu.local_ptr(expert_starts_local, (safe_expert,)), mask=valid, other=0
         )
         rank_post_pad = rank_with_prefix + rank_base
-        tl.store(sorted_token_ids_ptr + rank_post_pad, offs, mask=mask)
+        tl.store(sorted_token_ids_ptr + rank_post_pad, offs, mask=valid)
 
 
 @libentry()
@@ -340,9 +346,12 @@ def moe_align_block_size_tle_cluster_fused(
     for base in range(cluster_rank * BLOCK_TOKENS, numel, CLUSTER_SIZE * BLOCK_TOKENS):
         offs = base + init_offsets
         mask = offs < numel
-        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
-        count_ptrs = tle.gpu.local_ptr(local_counts, (expert_id,))
-        tl.atomic_add(count_ptrs, 1, mask=mask, sem="relaxed", scope="cta")
+        # Padding routes carry expert_id == -1; ignore out-of-range ids.
+        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+        safe_expert = tl.where(valid, expert_id, 0)
+        count_ptrs = tle.gpu.local_ptr(local_counts, (safe_expert,))
+        tl.atomic_add(count_ptrs, 1, mask=valid, sem="relaxed", scope="cta")
 
     local_counts_vals = tl.load(local_counts_ptrs, mask=expert_mask, other=0)
     rank0_cumsum_remote = tle.remote(cumsum_local, 0, scope=mesh)
@@ -400,15 +409,18 @@ def moe_align_block_size_tle_cluster_fused(
     for base in range(cluster_rank * BLOCK_TOKENS, numel, CLUSTER_SIZE * BLOCK_TOKENS):
         offs = base + init_offsets
         mask = offs < numel
-        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int32)
-        count_ptrs = tle.gpu.local_ptr(local_counts, (expert_id,))
+        # Scatter only routes with a valid expert id.
+        expert_id = tl.load(topk_ids_ptr + offs, mask=mask, other=-1).to(tl.int32)
+        valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+        safe_expert = tl.where(valid, expert_id, 0)
+        count_ptrs = tle.gpu.local_ptr(local_counts, (safe_expert,))
         rank_with_prefix = tl.atomic_add(
-            count_ptrs, 1, mask=mask, sem="relaxed", scope="cta"
+            count_ptrs, 1, mask=valid, sem="relaxed", scope="cta"
         )
-        base_ptrs = tle.gpu.local_ptr(cumsum_local, (expert_id,))
-        rank_base = tl.load(base_ptrs, mask=mask, other=0)
+        base_ptrs = tle.gpu.local_ptr(cumsum_local, (safe_expert,))
+        rank_base = tl.load(base_ptrs, mask=valid, other=0)
         rank_post_pad = rank_with_prefix + rank_base
-        tl.store(sorted_token_ids_ptr + rank_post_pad, offs, mask=mask)
+        tl.store(sorted_token_ids_ptr + rank_post_pad, offs, mask=valid)
 
 
 @triton.jit(do_not_specialize=["numel"])
@@ -424,6 +436,7 @@ def moe_align_block_size_stage1(
     numel_expert_ids: tl.constexpr,
     block_size_sorted: tl.constexpr,
     block_size_expert: tl.constexpr,
+    SUPPORT_ATOMIC_MASK: tl.constexpr,
 ):
     pid = tl.program_id(0)
 
@@ -441,8 +454,14 @@ def moe_align_block_size_stage1(
 
     offsets = start_idx + tl.arange(0, tokens_per_thread)
     mask = offsets < numel
-    expert_id = tl.load(topk_ids_ptr + offsets, mask=mask, other=0)
-    tl.atomic_add(tokens_cnts_ptr + off_c + expert_id, 1, mask=mask)
+    # Padding routes carry expert_id == -1; ignore out-of-range ids.
+    expert_id = tl.load(topk_ids_ptr + offsets, mask=mask, other=-1)
+    valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+    safe_expert = tl.where(valid, expert_id, 0)
+    if not SUPPORT_ATOMIC_MASK:
+        tl.atomic_add(tokens_cnts_ptr + off_c + safe_expert, valid.to(tl.int32))
+    else:
+        tl.atomic_add(tokens_cnts_ptr + off_c + safe_expert, 1, mask=valid)
 
 
 @triton.jit
@@ -506,6 +525,7 @@ def moe_align_block_size_stage4(
     block_size: tl.constexpr,
     numel,
     tokens_per_thread: tl.constexpr,
+    SUPPORT_ATOMIC_MASK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     start_idx = tl.load(cumsum_ptr + pid)
@@ -519,12 +539,22 @@ def moe_align_block_size_stage4(
 
     offset = tl.arange(0, tokens_per_thread) + start_idx
     mask = offset < numel
-    expert_id = tl.load(topk_ids_ptr + offset, mask=mask)
-    token_idx_in_expert = tl.atomic_add(
-        tokens_cnts_ptr + off_t + expert_id, 1, mask=mask
+    # Skip padding/invalid routes before touching counts, cumsum or sorted ids.
+    expert_id = tl.load(topk_ids_ptr + offset, mask=mask, other=-1)
+    valid = mask & (expert_id >= 0) & (expert_id < num_experts)
+    safe_expert = tl.where(valid, expert_id, 0)
+    if not SUPPORT_ATOMIC_MASK:
+        token_idx_in_expert = tl.atomic_add(
+            tokens_cnts_ptr + off_t + safe_expert, valid.to(tl.int32)
+        )
+    else:
+        token_idx_in_expert = tl.atomic_add(
+            tokens_cnts_ptr + off_t + safe_expert, 1, mask=valid
+        )
+    rank_post_pad = token_idx_in_expert + tl.load(
+        cumsum_ptr + safe_expert, mask=valid, other=0
     )
-    rank_post_pad = token_idx_in_expert + tl.load(cumsum_ptr + expert_id, mask=mask)
-    tl.store(sorted_token_ids_ptr + rank_post_pad, offset, mask=mask)
+    tl.store(sorted_token_ids_ptr + rank_post_pad, offset, mask=valid)
 
 
 def _moe_align_block_size_triton_4stage(
@@ -535,6 +565,7 @@ def _moe_align_block_size_triton_4stage(
     expert_ids: torch.Tensor,
     num_tokens_post_pad: torch.Tensor,
     workspace=None,
+    SUPPORT_ATOMIC_MASK: bool = True,
 ) -> None:
     """Non-TLE 4-stage pipeline.
 
@@ -578,6 +609,7 @@ def _moe_align_block_size_triton_4stage(
         numel_expert_ids,
         block_size_sorted,
         block_size_expert,
+        SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
     )
     if num_experts == num_experts_next_power_of_2:
         moe_align_block_size_stage2_vec[grid](tokens_cnts, num_experts)
@@ -601,6 +633,7 @@ def _moe_align_block_size_triton_4stage(
         block_size,
         numel,
         tokens_per_thread,
+        SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
     )
 
 
@@ -611,6 +644,7 @@ def moe_align_block_size_triton(
     sorted_token_ids: torch.Tensor,
     expert_ids: torch.Tensor,
     num_tokens_post_pad: torch.Tensor,
+    SUPPORT_ATOMIC_MASK: bool = True,
 ) -> None:
     logger.debug("GEMS MOE ALIGN BLOCK SIZE")
     numel = topk_ids.numel()
@@ -715,6 +749,7 @@ def moe_align_block_size_triton(
         sorted_token_ids,
         expert_ids,
         num_tokens_post_pad,
+        SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
     )
 
 
@@ -778,7 +813,9 @@ def _moe_align_block_size_small_grouped_kernel(
     for route_idx in tl.static_range(0, BLOCK_ROUTES):
         if route_idx < NUM_ROUTES:
             expert_id = tl.load(topk_ids_ptr + route_idx).to(tl.int32)
-            counts += tl.where(expert_offsets == expert_id, 1, 0)
+            # Padding/invalid routes do not belong to any expert.
+            valid_expert = (expert_id >= 0) & (expert_id < NUM_EXPERTS)
+            counts += tl.where(valid_expert & (expert_offsets == expert_id), 1, 0)
 
     aligned_counts = tl.cdiv(counts, BLOCK_SIZE_M) * BLOCK_SIZE_M
     starts = tl.cumsum(aligned_counts, 0) - aligned_counts
@@ -806,10 +843,15 @@ def _moe_align_block_size_small_grouped_kernel(
     for route_idx in tl.static_range(0, BLOCK_ROUTES):
         if route_idx < NUM_ROUTES:
             expert_id = tl.load(topk_ids_ptr + route_idx).to(tl.int32)
-            is_expert = expert_offsets == expert_id
+            valid_expert = (expert_id >= 0) & (expert_id < NUM_EXPERTS)
+            is_expert = valid_expert & (expert_offsets == expert_id)
             rank = tl.sum(tl.where(is_expert, ranks, 0), 0)
             start = tl.sum(tl.where(is_expert, starts, 0), 0)
-            tl.store(sorted_token_ids_ptr + start + rank, route_idx)
+            tl.store(
+                sorted_token_ids_ptr + start + rank,
+                route_idx,
+                mask=valid_expert,
+            )
             ranks += tl.where(is_expert, 1, 0)
 
 
@@ -899,6 +941,7 @@ def moe_align_block_size(
     num_experts: int,
     expert_map: Optional[torch.Tensor] = None,
     pad_sorted_ids: bool = False,
+    SUPPORT_ATOMIC_MASK: bool = True,
 ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
     max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
     if pad_sorted_ids:
@@ -919,6 +962,7 @@ def moe_align_block_size(
         sorted_ids,
         expert_ids,
         num_tokens_post_pad,
+        SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
     )
 
     if expert_map is not None:
