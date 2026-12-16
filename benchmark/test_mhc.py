@@ -610,6 +610,11 @@ class MHCSplitSinkhornBenchmark(base.Benchmark):
             # reliable on Ascend), so the hc_mult == 2 shapes have no
             # implementation to benchmark there.
             shapes = [s for s in shapes if s[2] == 4]
+        elif (
+            flaggems_vllm.vendor_name == "metax"
+            and "C588" in torch.cuda.get_device_name()
+        ):
+            shapes[:0] = [(1, tokens, 4) for tokens in (1, 4, 17, 32, 64, 129)]
         self.shapes = shapes
 
     def get_input_iter(self, dtype):
