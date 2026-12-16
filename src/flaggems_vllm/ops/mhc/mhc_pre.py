@@ -31,6 +31,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.runtime import device as _device
+from flaggems_vllm.utils.triton_version_utils import metax_flagtree_pipeline
 
 _MHC_PRE_MIX_PAD = tl.constexpr(32)
 
@@ -2006,6 +2007,7 @@ def mhc_pre(
                 HC_MULT3=hc_mult3,
                 N_SPLITS=s4,
                 **_LLC_OPT,
+                **metax_flagtree_pipeline(),
             )
         elif variant == _MhcVariant.SPLIT_PASS:
 
@@ -2186,6 +2188,7 @@ def mhc_pre(
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
                 **_LLC_OPT,
+                **metax_flagtree_pipeline(),
             )
         else:
 
@@ -2216,6 +2219,7 @@ def mhc_pre(
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
                 **_LLC_OPT,
+                **metax_flagtree_pipeline(),
             )
 
     if hc_mult != 4:
