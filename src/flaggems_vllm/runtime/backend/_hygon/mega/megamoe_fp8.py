@@ -359,7 +359,7 @@ class _PersistentSyncState:
 class HygonFP8MegaMoEWorkspace:
     """Lock-free single-kernel persistent FP8 workspace for one EP8 token bucket on gfx938.
 
-    Uses ordinary HIP launches with dynamic CTA role claiming, Weave per-token
+    Uses ordinary HIP launches with dynamic CTA role claiming, per-token
     arrival-driven combine, and GC-MoE even/odd parity double buffering, so the
     same workspace supports both eager execution and HIP Graph capture/replay
     without cooperative launch or multi-stream serialization glue.
@@ -897,7 +897,7 @@ class HygonFP8MegaMoEWorkspace:
                 raise ValueError("FP8 MegaMoE requires 16-byte-aligned bases")
             prep_constants = dict(HAS_PLACEMENT=key[1], ADVANCE_EPOCH=True)
             if self._mask_words:
-                prep_kernel = _bw_prepare_bitmaps
+                prep_kernel = _prepare_bitmap_dispatch
                 prep_constants.update(
                     PE=self.rank,
                     ROWS=self.tokens,
@@ -912,7 +912,7 @@ class HygonFP8MegaMoEWorkspace:
                     1,
                 )
             else:
-                prep_kernel = _bw_prepare_routed
+                prep_kernel = _prepare_routed_dispatch
                 prep_constants.update(
                     ROWS=self.tokens,
                     PE=self.rank,
@@ -948,7 +948,7 @@ class HygonFP8MegaMoEWorkspace:
             prep = prep_kernel.warmup(
                 *args_prep, grid=prep_grid, num_warps=4, **prep_constants
             )
-            main = _p1020_fp8_megamoe.warmup(
+            main = _persistent_fp8_megamoe.warmup(
                 *args_main,
                 grid=main_grid,
                 num_warps=4,
@@ -971,7 +971,7 @@ class HygonFP8MegaMoEWorkspace:
                 ),
                 tuple(
                     main_constants[name]
-                    for name in _p1020_fp8_megamoe.arg_names[len(args_main) :]
+                    for name in _persistent_fp8_megamoe.arg_names[len(args_main) :]
                 ),
             )
         except Exception as exc:
@@ -1152,7 +1152,7 @@ def _cta_atomic_load_gpu(ptr):
 
 
 @triton.jit
-def _bw_prepare_routed(
+def _prepare_routed_dispatch(
     hidden,
     topk_ids,
     topk_weights,
@@ -1271,7 +1271,7 @@ def _bw_prepare_routed(
 
 
 @triton.jit
-def _bw_prepare_bitmaps(
+def _prepare_bitmap_dispatch(
     hidden,
     topk_ids,
     topk_weights,
@@ -1388,7 +1388,7 @@ def _bw_prepare_bitmaps(
 
 
 @triton.jit
-def _bw_popc(x):
+def _popc_u32(x):
     return tl.inline_asm_elementwise(
         "v_bcnt_u32_b32 $0,$1,0",
         "=v,v",
@@ -1466,12 +1466,12 @@ def _expert_tile(
 
 
 @triton.jit
-def _p1020_peer_i32(table, pe):
+def _peer_i32_ptr(table, pe):
     return tl.load(table + pe).to(tl.pointer_type(tl.int32))
 
 
 @triton.jit
-def _p1020_publish_epoch(released, epoch, proposed):
+def _publish_epoch(released, epoch, proposed):
     """Publish one immutable success/abort decision for an epoch."""
 
     observed = _cta_atomic_load_sys(released)
@@ -1490,7 +1490,7 @@ def _p1020_publish_epoch(released, epoch, proposed):
 
 
 @triton.jit
-def _weave_combine_1d(
+def _arrival_combine_1d(
     local_token_arrived,
     cur_parity,
     combine_ticket,
@@ -1653,9 +1653,7 @@ def _weave_combine_1d(
 
 
 @triton.jit
-def _p1020_poison_output(
-    output, TOKENS: tl.constexpr, H: tl.constexpr, N: tl.constexpr
-):
+def _fill_output_nan(output, TOKENS: tl.constexpr, H: tl.constexpr, N: tl.constexpr):
     tiles: tl.constexpr = (H + N - 1) // N
     for job in range(tl.program_id(0), TOKENS * tiles, tl.num_programs(0)):
         row, tile = job // tiles, job % tiles
@@ -1664,7 +1662,7 @@ def _p1020_poison_output(
 
 
 @triton.jit
-def _compact_acquire_all(flags, block, epoch, status, LIMIT: tl.constexpr):
+def _acquire_route_groups(flags, block, epoch, status, LIMIT: tl.constexpr):
     groups = tl.arange(0, 32)
     live = groups < 18
     ptr = flags + block * 18 + groups
@@ -1859,7 +1857,7 @@ def _role_w1_panel(
     ws_up = tl.load(scale + expert * (2 * I) + I + cols)
     gate = tl.minimum(gate * xs[:, None] * ws_gate[None, :], 10.0)
     up = tl.minimum(10.0, tl.maximum(-10.0, up * xs[:, None] * ws_up[None, :]))
-    # The public fast-math epilogue forms the numerator before its reciprocal multiply.
+    # Fast-math SwiGLU epilogue: form numerator before reciprocal multiply.
     denominator = 1.0 + tl.exp(-gate)
     reciprocal = tl.inline_asm_elementwise(
         "v_rcp_f32 $0, $1",
@@ -1874,7 +1872,7 @@ def _role_w1_panel(
 
 
 @triton.jit
-def _public_reciprocal(x):
+def _fast_rcp_f32(x):
     return tl.inline_asm_elementwise(
         "v_rcp_f32 $0, $1",
         constraints="=v,v",
@@ -1886,7 +1884,7 @@ def _public_reciprocal(x):
 
 
 @triton.jit
-def _p1020_fp8_megamoe(
+def _persistent_fp8_megamoe(
     w1,
     s1,
     w2,
@@ -1966,7 +1964,7 @@ def _p1020_fp8_megamoe(
     epoch = tl.load(epoch_ptr)
     if (epoch <= 0) | (tl.load(status) != 0):
         tl.atomic_xchg(status, 1, sem="release", scope="sys")
-        _p1020_poison_output(output, TOKENS, H, 512)
+        _fill_output_nan(output, TOKENS, H, 512)
         return
 
     # Dynamic role claim: the earliest CTAs scheduled onto CUs claim leader,
@@ -1975,9 +1973,9 @@ def _p1020_fp8_megamoe(
     role_id = _cta_atomic_add(tickets + 4, 1)
     cur_parity = epoch & 1
     prev_parity = cur_parity ^ 1
-    local_token_arrived = _p1020_peer_i32(token_arrived_peers, PE)
+    local_token_arrived = _peer_i32_ptr(token_arrived_peers, PE)
     if role_id == 0:
-        local_flags = _p1020_peer_i32(peer_flags, PE)
+        local_flags = _peer_i32_ptr(peer_flags, PE)
         peers = tl.arange(0, WORLD_POW2)
         live = peers < WORLD
         observed = tl.atomic_add(
@@ -2051,9 +2049,9 @@ def _p1020_fp8_megamoe(
         else:
             tl.atomic_xchg(status, 1, sem="release", scope="sys")
             for peer in tl.static_range(0, WORLD):
-                remote_flags = _p1020_peer_i32(peer_flags, peer)
+                remote_flags = _peer_i32_ptr(peer_flags, peer)
                 tl.atomic_xchg(remote_flags + PE, -epoch, sem="release", scope="sys")
-        decision = _p1020_publish_epoch(
+        decision = _publish_epoch(
             rank_released,
             epoch,
             tl.where(peers_ready, epoch, -epoch),
@@ -2062,7 +2060,7 @@ def _p1020_fp8_megamoe(
         if not ok:
             tl.atomic_xchg(status, 1, sem="release", scope="sys")
             for peer in tl.static_range(0, WORLD):
-                remote_flags = _p1020_peer_i32(peer_flags, peer)
+                remote_flags = _peer_i32_ptr(peer_flags, peer)
                 tl.atomic_xchg(remote_flags + PE, -epoch, sem="release", scope="sys")
     else:
         decision = tl.full((), 0, tl.int32)
@@ -2071,13 +2069,13 @@ def _p1020_fp8_megamoe(
             decision = _cta_atomic_load_sys(rank_released)
             spins += 1
         if tl.abs(decision) < epoch:
-            decision = _p1020_publish_epoch(rank_released, epoch, -epoch)
+            decision = _publish_epoch(rank_released, epoch, -epoch)
         ok = decision == epoch
         if not ok:
             tl.atomic_xchg(status, 1, sem="release", scope="sys")
     tl.debug_barrier()
     if not ok:
-        _p1020_poison_output(output, TOKENS, H, 512)
+        _fill_output_nan(output, TOKENS, H, 512)
         return
 
     if COMPACT:
@@ -2103,10 +2101,10 @@ def _p1020_fp8_megamoe(
                     windex < words,
                     0,
                 )
-                counts_word = _bw_popc(route_mask)
+                counts_word = _popc_u32(route_mask)
                 route_prefix = tl.cumsum(counts_word, 0) - counts_word
                 route_hit = (route_mask[:, None] & route_flag[None, :]) != 0
-                route_prior = _bw_popc(route_mask[:, None] & (route_flag[None, :] - 1))
+                route_prior = _popc_u32(route_mask[:, None] & (route_flag[None, :] - 1))
                 route_pos = (
                     src[:, None] * RANK_SLOTS
                     + windex[:, None] * 32
@@ -2132,20 +2130,20 @@ def _p1020_fp8_megamoe(
                     eprefix = tl.cumsum(tl.cdiv(load, M), 0)
                     tl.store(ends + ex, eprefix, ex < E)
                     tl.debug_barrier()
-                    _p1020_publish_epoch(released + 3, epoch, epoch)
+                    _publish_epoch(released + 3, epoch, epoch)
         decision = tl.full((), 0, tl.int32)
         spins = 0
         while (tl.abs(decision) < epoch) & (spins < LIMIT):
             decision = _cta_atomic_load_sys(released + 3)
             spins += 1
         if tl.abs(decision) < epoch:
-            decision = _p1020_publish_epoch(released + 3, epoch, -epoch)
+            decision = _publish_epoch(released + 3, epoch, -epoch)
         ok = decision == epoch
         if not ok:
             tl.atomic_xchg(status, 1, sem="release", scope="sys")
         tl.debug_barrier()
         if not ok:
-            _p1020_poison_output(output, TOKENS, H, 512)
+            _fill_output_nan(output, TOKENS, H, 512)
             return
 
     blocks = tl.load(ends + E - 1)
@@ -2334,7 +2332,7 @@ def _p1020_fp8_megamoe(
                                         0.0,
                                     )
                                     peak = tl.maximum(peak, p)
-                            inv = _public_reciprocal(peak[:, None])
+                            inv = _fast_rcp_f32(peak[:, None])
                             self_cols = self_panel * 128 + tl.arange(0, 128)
                             v_self = tl.where(
                                 valid[:, None],
@@ -2392,7 +2390,7 @@ def _p1020_fp8_megamoe(
                         rows = block * M + tl.arange(0, M)
                         cols = group * 128 + tl.arange(0, 128)
                         value = tl.where(valid[:, None], value, 0.0)
-                        quantized = (value * 448.0) * _public_reciprocal(peak[:, None])
+                        quantized = (value * 448.0) * _fast_rcp_f32(peak[:, None])
                         tl.store(
                             a2 + rows[:, None] * I + cols[None, :],
                             tl.minimum(448.0, tl.maximum(-448.0, quantized)).to(
@@ -2442,7 +2440,7 @@ def _p1020_fp8_megamoe(
                                     gg[None, :] < GROUPS,
                                     1.0,
                                 )
-                                ratio = previous_sf * _public_reciprocal(current_sf)
+                                ratio = previous_sf * _fast_rcp_f32(current_sf)
                                 if GROUP == 128:
                                     last_sf = tl.load(ss + GROUPS - 1)
                                     address = (
@@ -2497,7 +2495,7 @@ def _p1020_fp8_megamoe(
                 block = c_base + c_off % c_len
                 panel = c_off // c_len
             if M == 16 and GROUP == 128 and RANK_SLOTS <= 256:
-                running = _compact_acquire_all(
+                running = _acquire_route_groups(
                     w1_piece_mask, block, epoch, status, LIMIT
                 )
             else:
@@ -2506,7 +2504,7 @@ def _p1020_fp8_megamoe(
                 local_begin = (block - first) * M
                 live_rows = tl.load(counts + expert) - local_begin
                 if live_rows <= 32:
-                    _p1020_w2_tail_tile(
+                    _w2_return_tile(
                         expert,
                         panel,
                         local_begin,
@@ -2529,7 +2527,7 @@ def _p1020_fp8_megamoe(
                         8 if GROUP == 384 else 4,
                     )
                 else:
-                    _p1020_w2_tail_tile(
+                    _w2_return_tile(
                         expert,
                         panel,
                         local_begin,
@@ -2590,11 +2588,11 @@ def _p1020_fp8_megamoe(
                     )
 
     if not running:
-        _p1020_poison_output(output, TOKENS, H, 512)
+        _fill_output_nan(output, TOKENS, H, 512)
         return
-    # Weave per-token arrival-driven combine: NO tail tag-2 all-rank barrier and
-    # NO full-grid barrier. Any free CTA slices arrived tokens along H dynamically.
-    _weave_combine_1d(
+    # Per-token arrival-driven combine without a full-grid barrier:
+    # any free CTA dynamically claims arrived tokens and slices along H.
+    _arrival_combine_1d(
         local_token_arrived,
         cur_parity,
         tickets + 3,
@@ -2615,7 +2613,7 @@ def _p1020_fp8_megamoe(
 
 
 @triton.jit
-def _p1020_w2_tail_tile(
+def _w2_return_tile(
     expert,
     tile,
     local_begin,
@@ -2660,8 +2658,8 @@ def _p1020_w2_tail_tile(
             sf0 = tl.load(row_scales + batch * 2)
             sf1 = tl.load(row_scales + batch * 2 + 1)
             previous = tl.load(row_scales + tl.maximum(batch * 2 - 1, 0))
-            r0 = previous * _public_reciprocal(sf0)
-            r1 = sf0 * _public_reciprocal(sf1)
+            r0 = previous * _fast_rcp_f32(sf0)
+            r1 = sf0 * _fast_rcp_f32(sf1)
         else:
             if GROUP == 128:
                 rp = (
