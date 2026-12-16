@@ -52,11 +52,14 @@ def _adapt_native_op(op):
     return wrapper
 
 
+_QUALIFY_NATIVE = ("ascend", "hygon", "metax", "mthreads", "thead")
+
+
 def _native_slot(*args, **kwargs):
     raise RuntimeError("native slot must be resolved by get_latency")
 
 
-def _check_ascend_call(op, args, kwargs, expected):
+def _check_call(op, args, kwargs, expected):
     # Isolate the probe so a rejected provider cannot corrupt the timed inputs.
     probe = tuple(x.clone() for x in args)
     options = {
@@ -107,7 +110,7 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
         self.native_reason = (
             "native timing disabled by --metrics" if gems_only else None
         )
-        if not gems_only and not (gems.vendor_name == "ascend" and Config.query):
+        if not gems_only and not Config.query:
             try:
                 self.native_op = workload.native(gems.vendor_name)
                 self.native_reason = workload.NATIVE_UNAVAILABLE_REASON
@@ -126,12 +129,12 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
         for b, t, h, k, bt, *lengths in self.shapes:
             binding = dict(B=b, T=t, H=h, K=k, BT=bt, lengths=lengths or None)
             args, kwargs = workload.build_inputs(binding, dtype, self.device)
-            if gems.vendor_name == "ascend":
+            if gems.vendor_name in _QUALIFY_NATIVE:
                 self.row_reference = tuple(
                     x.float().to(args[0].device)
                     for x in reference(*args, kwargs["scale"], bt, lengths or None)
                 )
-                self.row_gems = _check_ascend_call(
+                self.row_gems = _check_call(
                     self.gems_op, args, kwargs, self.row_reference
                 )
             elif gems.vendor_name == "nvidia":
@@ -174,12 +177,12 @@ class ChunkKDAScaledDotKKTFwdBenchmark(Benchmark):
 
         expected = (
             self.row_reference
-            if gems.vendor_name in ("nvidia", "ascend")
+            if gems.vendor_name == "nvidia" or gems.vendor_name in _QUALIFY_NATIVE
             else self.gems_op(*args, **kwargs)
         )
         try:
-            if gems.vendor_name == "ascend":
-                actual = _check_ascend_call(self.native_op, args, kwargs, expected)
+            if gems.vendor_name in _QUALIFY_NATIVE:
+                actual = _check_call(self.native_op, args, kwargs, expected)
                 torch.testing.assert_close(actual, self.row_gems, rtol=2e-5, atol=2e-5)
             else:
                 actual = self.native_op(*args, **kwargs)
@@ -210,7 +213,7 @@ def test_chunk_kda_scaled_dot_kkt_fwd_perf():
             torch_op = None
         if torch_op is not None:
             torch_op = _adapt_native_op(torch_op)
-    elif gems.vendor_name in ("thead", "nvidia", "ascend"):
+    elif gems.vendor_name == "nvidia" or gems.vendor_name in _QUALIFY_NATIVE:
         # get_latency qualifies native per row and keeps Gems timing on a miss.
         torch_op = _native_slot
     else:

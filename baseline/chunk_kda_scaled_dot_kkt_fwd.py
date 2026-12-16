@@ -29,7 +29,7 @@ def native(vendor="nvidia"):
     modules = ["vllm.model_executor.layers.fla.ops.kda"]
     if vendor == "ascend":
         modules.insert(0, "vllm_ascend.ops.triton.kda.kda")
-    if vendor in ("nvidia", "ascend"):
+    if vendor in ("nvidia", "ascend", "hygon", "metax", "mthreads", "thead"):
         modules.append("vllm.third_party.flash_linear_attention.ops.kda")
 
     misses = []
@@ -37,13 +37,22 @@ def native(vendor="nvidia"):
         try:
             module = importlib.import_module(name)
             op = getattr(module, OP_NAME, None)
-            if vendor == "ascend" and callable(op):
+            if callable(op):
                 source = getattr(inspect.unwrap(op), "__module__", "")
-                if not source.startswith(("vllm_ascend.", "vllm.")):
+                providers = (
+                    ("vllm.", "vllm_ascend.") if vendor == "ascend" else ("vllm.",)
+                )
+                if not source.startswith(providers):
                     misses.append(f"{name}.{OP_NAME} redirected to {source}")
                     continue
         except Exception as error:
-            if vendor != "ascend" and not isinstance(error, ImportError):
+            if vendor not in (
+                "ascend",
+                "hygon",
+                "metax",
+                "mthreads",
+                "thead",
+            ) and not isinstance(error, ImportError):
                 raise
             misses.append(f"{name}: {error!r}")
             continue
