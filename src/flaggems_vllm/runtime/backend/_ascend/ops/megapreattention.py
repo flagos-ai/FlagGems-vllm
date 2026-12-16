@@ -314,6 +314,7 @@ def _megapreattention_kernel(
     # Unaligned single-window shards can share a post tile across ranks.
     PAIRED: tl.constexpr = PIPELINED and WINDOW % BM == 0
     SUB_JOBS: tl.constexpr = (BM // BT // 2) * GROUPS
+    WAVE_JOBS: tl.constexpr = CORES * 2 * SUB_JOBS
     T: tl.constexpr = LOCAL_T * TP
     for window in range(tl.cdiv(LOCAL_T, WINDOW)):
         if WINDOW == LOCAL_T:
@@ -489,8 +490,13 @@ def _megapreattention_kernel(
                         acc,
                         valid[:, None],
                     )
+                    if phase == 1 and PAIRED:
+                        # The first HEADS jobs on this Cube write the next
+                        # rank's block in wave zero. Never signal a split tail.
+                        if (rows >= BM * CORES) & (job == pid + (HEADS - 1) * CORES):
+                            tle_api.dsa.ascend.sync_block_set("cube", "vector", 5)
                 if phase == 0 and PAIRED:
-                    # One FIX -> MTE2 event per pair, consumed before ALL 10.
+                    # One local event per pair, consumed before ALL 10.
                     tle_api.dsa.ascend.sync_block_set("cube", "vector", 4)
 
             if phase == 1:
@@ -503,8 +509,12 @@ def _megapreattention_kernel(
                     post_worker = pid * 2 + sub
                     if PAIRED:
                         # Only whole waves of BM valid rows have one owner per block.
-                        local_begin = Rank * tl.cdiv(rows, BT) * GROUPS
-                        early_jobs = rows // (BM * CORES) * CORES * 2 * SUB_JOBS
+                        rank_jobs = tl.cdiv(rows, BT) * GROUPS
+                        local_begin = Rank * rank_jobs
+                        peer_begin = ((Rank + 1) % TP) * rank_jobs
+                        local_jobs = rows // (BM * CORES) * WAVE_JOBS
+                        peer_jobs = tl.minimum(local_jobs, WAVE_JOBS)
+                        early_jobs = local_jobs + peer_jobs
                     if phase == 0:
                         # All sends and independent RoPE writes precede either wait.
                         tle_api.dsa.ascend.sync_block_all("all_vector", 6)
@@ -521,21 +531,39 @@ def _megapreattention_kernel(
                         post_count = post_tiles * GROUPS
                         if PAIRED:
                             post_count -= early_jobs
+                            # Peer prefix in the list with the local prefix removed.
+                            peer_start = tl.where(
+                                peer_begin > local_begin,
+                                peer_begin - local_jobs,
+                                peer_begin,
+                            )
 
                     for post_job in range(post_worker, post_count, CORES * 2):
                         if phase == 0:
+                            # Each subcore encounters the peer boundary once
+                            # iff the Cube issued event 5 for a complete wave.
+                            if post_job == local_jobs + post_worker:
+                                tle_api.dsa.ascend.sync_block_wait("cube", "vector", 5)
+                            base_job = tl.where(
+                                post_job < local_jobs,
+                                local_begin,
+                                peer_begin - local_jobs,
+                            )
                             # Each subcore owns half of its Cube's rows per wave.
                             stripe = post_job // (CORES * 2)
                             block = stripe // SUB_JOBS * CORES + pid
                             post_task = (
-                                local_begin
+                                base_job
                                 + (block * 2 + sub) * SUB_JOBS
                                 + stripe % SUB_JOBS
                             )
                         elif PAIRED:
-                            # Skip the contiguous local prefix already consumed.
+                            # Undo compaction in reverse order, including peer wraparound.
+                            rest = tl.where(
+                                post_job < peer_start, post_job, post_job + peer_jobs
+                            )
                             post_task = tl.where(
-                                post_job < local_begin, post_job, post_job + early_jobs
+                                rest < local_begin, rest, rest + local_jobs
                             )
                         else:
                             post_task = post_job
