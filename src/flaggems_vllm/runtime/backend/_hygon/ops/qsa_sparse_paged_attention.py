@@ -21,6 +21,7 @@ This Hygon specialization does not modify any generic operator implementation.
 """
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -29,6 +30,8 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
+
+logger = logging.getLogger(__name__)
 
 _TARGET_SHAPE = (1, 2_051, 256)
 
@@ -1679,6 +1682,7 @@ def qsa_sparse_paged_attention_vllm(
     Count conversion, native attention and sigmoid gate are all part of this
     entry. Complete-entry HCU correctness/performance remain unmeasured.
     """
+    logger.debug("GEMS_HYGON QSA_SPARSE_PAGED_ATTENTION")
     return _with_native_backend(
         q,
         k_cache,
