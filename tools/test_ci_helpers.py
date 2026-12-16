@@ -101,6 +101,121 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
                 )
                 self.assertEqual(benchmarks, [])
 
+    def test_new_operator_with_init_and_tuning_selects_only_target_test(self):
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", *args], cwd=self.repo_root, text=True
+            ).strip()
+
+        def write(rel: str, content: str) -> None:
+            target = self.repo_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        git("init")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        write("tests/test_unrelated.py", "def test_ok(): pass\n")
+        write("tests/test_min_p.py", "def test_min_p(): pass\n")
+        write(
+            "src/flaggems_vllm/ops/min_p.py",
+            'def f(): return get_tuned_config("min_p_single_tile")\n',
+        )
+        write(
+            "src/flaggems_vllm/ops/__init__.py",
+            'from flaggems_vllm.ops.min_p import min_p\n__all__ = ["min_p"]\n',
+        )
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {}\n__all__ = [\n    "min_p",\n]\n',
+        )
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 2}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "base")
+        base_sha = git("rev-parse", "HEAD")
+
+        # Simulate adding a brand-new operator (like PR #1808).
+        write(
+            "src/flaggems_vllm/ops/apply_grammar_bitmask.py",
+            'def op(): return get_tuned_config("apply_grammar_bitmask")\n',
+        )
+        write("tests/test_apply_grammar_bitmask.py", "def test_new(): pass\n")
+        write(
+            "src/flaggems_vllm/ops/__init__.py",
+            "from flaggems_vllm.ops.apply_grammar_bitmask import apply_grammar_bitmask\n"
+            "from flaggems_vllm.ops.min_p import min_p\n"
+            '__all__ = ["apply_grammar_bitmask", "min_p"]\n',
+        )
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {}\n__all__ = [\n    "apply_grammar_bitmask",\n    "min_p",\n]\n',
+        )
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 2}\n"
+            "apply_grammar_bitmask:\n  - META: {BLOCK_SIZE: 128}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "add op")
+        head_sha = git("rev-parse", "HEAD")
+
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            [
+                "src/flaggems_vllm/__init__.py",
+                "src/flaggems_vllm/ops/__init__.py",
+                "src/flaggems_vllm/ops/apply_grammar_bitmask.py",
+                "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+                "tests/test_apply_grammar_bitmask.py",
+            ],
+            diff_range=f"{base_sha}...{head_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(tests, ["tests/test_apply_grammar_bitmask.py"])
+
+        # Tuning-only edit selects only the op using that tuning key.
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 4}\n"
+            "apply_grammar_bitmask:\n  - META: {BLOCK_SIZE: 128}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "tune min_p")
+        tune_sha = git("rev-parse", "HEAD")
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            ["src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml"],
+            diff_range=f"{head_sha}...{tune_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(tests, ["tests/test_min_p.py"])
+
+        # Core init logic change outside __all__ still fails closed.
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {"x": "y"}\n__all__ = [\n    "apply_grammar_bitmask",\n    "min_p",\n]\n',
+        )
+        git("add", ".")
+        git("commit", "-m", "edit init alias")
+        alias_sha = git("rev-parse", "HEAD")
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            ["src/flaggems_vllm/__init__.py"],
+            diff_range=f"{tune_sha}...{alias_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(
+            tests,
+            [
+                "tests/test_apply_grammar_bitmask.py",
+                "tests/test_min_p.py",
+                "tests/test_unrelated.py",
+            ],
+        )
+
     def test_marlin_kernels_select_their_backend_entry_targets(self):
         self.make_file("tests/test_fused_marlin_moe.py")
         self.make_file("tests/test_unrelated.py")
