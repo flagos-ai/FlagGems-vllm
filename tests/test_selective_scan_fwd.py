@@ -209,12 +209,10 @@ def test_selective_scan_fwd_paged_state(dtype):
     utils.gems_assert_close(
         delta_w.float(), ref_out, torch.float32, atol=atol, rtol=rtol
     )
-    assert torch.allclose(
-        ssm_states[1:], ref_state[1:], atol=2e-2, rtol=2e-2
-    ), "ssm_states were not updated in place"
-    assert torch.equal(
-        ssm_states[null_block], ssm_before[null_block]
-    ), "null block state must not be touched"
+    utils.gems_assert_close(
+        ssm_states[1:].float(), ref_state[1:], torch.float32, atol=2e-2, rtol=2e-2
+    )
+    utils.gems_assert_equal(ssm_states[null_block], ssm_before[null_block])
 
 
 @pytest.mark.selective_scan_fwd
@@ -285,9 +283,34 @@ def test_selective_scan_fwd_apc_chunked(dtype):
     utils.gems_assert_close(
         delta_w.float(), ref_out, torch.float32, atol=atol, rtol=rtol
     )
-    assert torch.allclose(
-        ssm_states[2], ref_state[2], atol=2e-2, rtol=2e-2
-    ), "chunk 0 state not written to block 2"
-    assert torch.allclose(
-        ssm_states[3], ref_state[3], atol=2e-2, rtol=2e-2
-    ), "chunk 1 state not written to block 3"
+    utils.gems_assert_close(
+        ssm_states[2].float(), ref_state[2], torch.float32, atol=2e-2, rtol=2e-2
+    )
+    utils.gems_assert_close(
+        ssm_states[3].float(), ref_state[3], torch.float32, atol=2e-2, rtol=2e-2
+    )
+
+
+_LARGE_SHAPES = [
+    (1, 4096, 16, 1024),
+    (4, 2048, 16, 1024),
+    (8, 2048, 16, 2048),
+]
+
+
+@pytest.mark.selective_scan_fwd
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("batch,dim,dstate,seqlen", _LARGE_SHAPES)
+def test_selective_scan_fwd_large(batch, dim, dstate, seqlen, dtype):
+    """Large shapes matching the benchmark grid."""
+    device = torch.device("cuda:0")
+    u, delta, A, B, C, D, z, bias = _make_inputs(
+        device, dtype, batch, dim, dstate, seqlen, True
+    )
+    ref = _reference_scan(u, delta, A, B, C, D, z, bias, True, None)
+    delta_w = delta.clone()
+    z_w = z.clone()
+    flaggems_vllm.selective_scan_fwd(u, delta_w, A, B, C, D, z_w, bias, True, None)
+    atol, rtol = _tol(dtype)
+    utils.gems_assert_close(z_w.float(), ref, torch.float32, atol=atol, rtol=rtol)
