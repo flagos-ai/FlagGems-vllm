@@ -34,6 +34,7 @@ from flaggems_vllm.runtime.backend._thead.ops.deep_gemm_fp8_o_proj import (
 from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_rmsnorm import (
     fused_q_kv_rmsnorm,
 )
+from flaggems_vllm.runtime.backend._thead.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
 )
@@ -86,6 +87,7 @@ from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
     mamba_mixer2,
     mamba_mixer2_forward,
 )
+from flaggems_vllm.runtime.backend._thead.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
@@ -123,6 +125,7 @@ __all__ = [
     "chunk_gated_delta_rule_w8a16_int8",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
+    "dsv41_o_proj",
     "flash_mla_with_kvcache",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
@@ -153,6 +156,7 @@ __all__ = [
     "mamba_mixer",
     "mamba_mixer2",
     "mamba_mixer2_forward",
+    "marlin_gemm",
     "matmul_persistent",
     "megapreattention",
     "mhc_pre_broadcast",
