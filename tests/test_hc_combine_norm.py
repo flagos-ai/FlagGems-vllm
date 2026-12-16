@@ -25,6 +25,18 @@ _FP8_SKIP = pytest.mark.skipif(
     and "910B" in gems.runtime.torch_device_fn.get_device_name(gems.device).upper(),
     reason="Ascend 910B does not support FP8",
 )
+_FP8_MARKS = {
+    "float8_e4m3fn": (
+        _FP8_SKIP,
+        pytest.mark.skipif(
+            gems.vendor_name == "nvidia"
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() < (8, 9),
+            reason="Triton float8_e4m3fn requires SM89+ on NVIDIA",
+        ),
+    ),
+    "float8_e5m2": (_FP8_SKIP,),
+}
 _FLOAT_DTYPES = ("float16", "bfloat16", "float32")
 if gems.vendor_name != "ascend":
     _FLOAT_DTYPES += ("float64",)
@@ -163,8 +175,14 @@ def _reference(residual, block_output, injection_logits, norm_weight, eps, hc_co
 
 
 @pytest.fixture(scope="module")
-def native():
+def workload_native():
     return baseline.native()
+
+
+@pytest.fixture(scope="module")
+def native(workload_native):
+    # vLLM-Ascend differs from the NVIDIA contract for casts and reduction order.
+    return None if gems.vendor_name == "ascend" else workload_native
 
 
 @pytest.fixture(scope="module")
@@ -224,7 +242,7 @@ def _check(args, implementation, reference):
             implementation,
             has_logits,
             dtype,
-            marks=_FP8_SKIP if dtype.startswith("float8") else (),
+            marks=_FP8_MARKS.get(dtype, ()),
         )
         for implementation in IMPLEMENTATIONS
         for has_logits in (True, False)
@@ -252,7 +270,7 @@ def test_all_native_dtypes(has_logits, dtype, implementation, reference):
             has_logits,
             shared,
             dtypes,
-            marks=_FP8_SKIP if dtypes[0] == "float8_e4m3fn" else (),
+            marks=_FP8_MARKS.get(dtypes[0], ()),
         )
         for implementation in IMPLEMENTATIONS
         for has_logits in (True, False)
@@ -311,10 +329,10 @@ def test_mixed_unsigned_representable(has_logits, shared, implementation, refere
 @pytest.mark.parametrize(
     "case", baseline.grid(core=cfg.QUICK_MODE), ids=baseline.case_id
 )
-def test_workload_matrix(case, dtype, implementation, reference):
+def test_workload_matrix(case, dtype, implementation, workload_native):
     # Main workload matrix; the remaining tests cover interface edge cases.
     args, _ = baseline.build_inputs(case, dtype, device=gems.device)
-    _check(args, implementation, reference)
+    _check(args, implementation, workload_native or _reference)
 
 
 @pytest.mark.parametrize("shape", [(0, 4, 17), (1, 1, 1), (2, 3, 1), (7, 3, 513)])
