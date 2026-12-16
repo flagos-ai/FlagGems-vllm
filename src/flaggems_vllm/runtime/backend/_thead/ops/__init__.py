@@ -49,6 +49,9 @@ from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_decode_q_concat_
 from flaggems_vllm.runtime.backend._thead.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     fused_kimi_k3_mla_key_concat_ds_mla_insert,
 )
+from flaggems_vllm.runtime.backend._thead.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
 from flaggems_vllm.runtime.backend._thead.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
 )
@@ -79,9 +82,16 @@ from flaggems_vllm.runtime.backend._thead.ops.input_batch import (
 )
 from flaggems_vllm.runtime.backend._thead.ops.int8_einsum import int8_einsum
 from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer import mamba_mixer
-from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import matmul_persistent
+from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
+    mamba_mixer2,
+    mamba_mixer2_forward,
+)
+from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import (
+    matmul_persistent,
+)
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
+from flaggems_vllm.runtime.backend._thead.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._thead.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.runtime.backend._thead.ops.per_token_group_quant_fp8 import (
     SUPPORTED_FP8_DTYPE,
@@ -96,8 +106,14 @@ from flaggems_vllm.runtime.backend._thead.ops.quantize_and_insert_k_cache import
 from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import (
     run_kda_projection_overlap,
 )
+from flaggems_vllm.runtime.backend._thead.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
 from flaggems_vllm.runtime.backend._thead.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
+)
+from flaggems_vllm.runtime.backend._thead.ops.try_low_latency_gemm import (
+    try_low_latency_gemm,
 )
 from flaggems_vllm.runtime.backend._thead.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
@@ -115,6 +131,7 @@ __all__ = [
     "fused_indexer_weight_scale",
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
+    "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
@@ -136,9 +153,12 @@ __all__ = [
     "indexer_k_quant_and_cache",
     "int8_einsum",
     "mamba_mixer",
+    "mamba_mixer2",
+    "mamba_mixer2_forward",
     "matmul_persistent",
     "megapreattention",
     "mhc_pre_broadcast",
+    "moe_permute",
     "moe_unpermute",
     "per_token_group_quant_fp8",
     "persistent_topk",
@@ -150,8 +170,10 @@ __all__ = [
     "run_kda_projection_overlap",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
     "topk_softplus_sqrt",
+    "try_low_latency_gemm",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]

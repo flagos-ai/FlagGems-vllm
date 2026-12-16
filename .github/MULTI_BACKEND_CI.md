@@ -149,6 +149,12 @@ vendor-published vLLM images. Its runner/image data lives in
 `.github/configs/ci-backends.yaml` and is resolved by
 `tools/select_ci_backends.py`.
 
+The Ascend `flagcicd-910c` runner uses Docker. Its container mounts the host's
+driver, DCMI libraries and `npu-smi`, and exposes `/dev/davinci0` through
+`/dev/davinci15` plus the management devices. Keep these mounts in the Ascend
+platform entry; the empty-volume restriction for ARC runners using the
+`k8s-novolume` hook does not apply to this runner.
+
 Three config sets now coexist, and they are deliberately not merged:
 
 | File | Drives | Runners / images |
@@ -540,8 +546,10 @@ builds that ship with that image.
 The NGC image does not ship flag-gems, so the platform sets
 `install_with_setup_sh: true`: the job runs `tools/setup.sh --no-venv
 nvidia-cuda133`, which keeps the image's torch, Triton and vLLM and adds only
-flag-gems, this repository and the test dependencies. Vendor images that
-already ship flag-gems leave the flag unset and only get an editable install.
+flag-gems, this repository and the test dependencies. Other vendor images
+can leave the flag unset and install the project directly. Both paths use the
+same installer for the pinned flag-gems wheel from the FlagOS daily index,
+even when the image ships a preinstalled version.
 
 The runner is an ARC pod on a K8s node (`k8s-novolume` hook), so the platform
 declares no container volumes and GPU access comes from the pod. It follows the
