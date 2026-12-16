@@ -274,6 +274,12 @@ def mega_mhc(
         tail_k = 128
     padded = (tokens + block_m - 1) // block_m * block_m
     n_rb = padded // block_m
+    # The first last-arrival bucket on C550 leaves only 16 CTAs in the
+    # fifth wave. Use 28 row blocks to stabilize latency and share the
+    # next bucket's workspace. The public outputs are sliced back to T.
+    if block_m == 16 and splits == 16 and n_rb == 27:
+        n_rb += 1
+        padded += block_m
     updated = torch.empty(
         (padded, STREAMS, hidden), device=device, dtype=torch.bfloat16
     )
