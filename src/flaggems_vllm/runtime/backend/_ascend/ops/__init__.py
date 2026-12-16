@@ -57,6 +57,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.dequantize_and_gather_k_cache imp
     dequantize_and_gather_k_cache,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._ascend.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -289,6 +290,7 @@ __all__ = [
     "dispatch_fused_moe_kernel",
     "draft_watermarking_mask",
     "dsv41_o_proj",
+    "flash_mla",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",

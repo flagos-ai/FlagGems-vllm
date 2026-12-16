@@ -14,16 +14,17 @@
 
 """Performance of the QSA fused prepare operator.
 
-On CUDA builds the baseline is the upstream vLLM operator, driven with identical
-inputs. Ascend has no equivalent fused operator, so the Ascend baseline composes
-the vllm-ascend operators covering the same work: the main split/norm/rope
-kernel, the fused indexer norm+RoPE (``triton_qsa_rmsnorm_mrope``), the group
-compressor and ``qsa_store_cache_rows`` for every cache store (main K/V per
-head, raw ring and its rope tail). Only metadata preparation and the
-``.contiguous()`` the vendor kernels require stay on torch. Set
-``QSA_ASCEND_BASELINE_IO=torch`` to write those stores with torch indexing
-instead (the older, slower form). The reported speedup uses that composition as
-the denominator and is labelled ``baseline=composed``.
+On NVIDIA, MThreads and T-Head the baseline is the upstream vLLM operator, driven
+with identical inputs. Ascend has no equivalent fused operator, so its baseline
+composes the vllm-ascend operators covering the same work: the main
+split/norm/rope kernel, the fused indexer norm+RoPE
+(``triton_qsa_rmsnorm_mrope``), the group compressor and
+``qsa_store_cache_rows`` for every cache store (main K/V per head, raw ring and
+its rope tail). Only metadata preparation and the ``.contiguous()`` the vendor
+kernels require stay on torch. Set ``QSA_ASCEND_BASELINE_IO=torch`` to write
+those stores with torch indexing instead (the older, slower form). The reported
+speedup uses that composition as the denominator and is labelled
+``baseline=composed``.
 """
 
 from __future__ import annotations
@@ -46,8 +47,7 @@ from tests.test_qsa_prepare import (
 from . import base
 
 VENDOR = flaggems_vllm.vendor_name
-# Only the NVIDIA build ships an upstream qwen4_exp implementation today.
-VLLM_NATIVE_VENDORS = {"nvidia"}
+VLLM_NATIVE_VENDORS = {"nvidia", "mthreads", "thead"}
 
 _BASELINE_IO = os.environ.get("QSA_ASCEND_BASELINE_IO", "vendor").strip().lower()
 

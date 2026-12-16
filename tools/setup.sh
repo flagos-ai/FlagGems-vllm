@@ -863,6 +863,7 @@ parse_backend() {
   fi
 
   BACKEND_DEPS=()
+  BACKEND_RUNTIME_DEPS=()
   BACKEND_VLLM=()
   BACKEND_TRITON_POST=()
   BACKEND_ENV_SOURCE=()
@@ -905,6 +906,7 @@ emit_value("BACKEND_TRITON", entry.get("triton", ""))
 emit_value("BACKEND_FLAGTREE", entry.get("flagtree", ""))
 emit_value("BACKEND_VLLM_NOTE", entry.get("vllm_note", ""))
 emit_array("BACKEND_DEPS", entry.get("deps"))
+emit_array("BACKEND_RUNTIME_DEPS", entry.get("runtime_deps"))
 emit_array("BACKEND_VLLM", entry.get("vllm"))
 emit_array("BACKEND_TRITON_POST", entry.get("triton_post_install"))
 
@@ -920,7 +922,7 @@ emit_array("BACKEND_ENV_VALS", list(env.values()))
 # Vendor torch/accelerator pins become constraints so that installing vLLM,
 # FlagGems or this repository cannot silently replace the vendor stack.
 constraints = ["setuptools>=64,<82", "cmake>=3.20,<4"]
-for dep in entry.get("deps") or []:
+for dep in [*(entry.get("deps") or []), *(entry.get("runtime_deps") or [])]:
     dep = str(dep).strip()
     # Skip editable paths, local files and options; registry deps are PEP 508
     # requirement strings or direct URLs.
@@ -1274,6 +1276,19 @@ main() {
   else
     printf "Installing vendor dependencies for ${BACKEND} ...\n"
     install_packages --index-mode=flagos "${BACKEND_DEPS[@]}" \
+      --constraint "${CONSTRAINTS_FILE}"
+    ok
+  fi
+
+  # Compiler runtime helpers must also be installed in vendor images, where
+  # the torch stack is preserved and FlagTree is installed with --no-deps.
+  if [ "${#BACKEND_RUNTIME_DEPS[@]}" -gt 0 ]; then
+    printf "Installing backend runtime dependencies ...\n"
+    local -a backend_runtime_args=(--index-mode=flagos)
+    if [ "${NO_VENV}" = "1" ]; then
+      backend_runtime_args+=(--no-deps)
+    fi
+    install_packages "${backend_runtime_args[@]}" "${BACKEND_RUNTIME_DEPS[@]}" \
       --constraint "${CONSTRAINTS_FILE}"
     ok
   fi
