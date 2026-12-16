@@ -17,6 +17,9 @@ from flaggems_vllm.ops.concat_and_cache_mla import concat_and_cache_mla
 from flaggems_vllm.runtime.backend._kunlunxin.ops.bf16_paged_mqa_logits import (
     bf16_paged_mqa_logits,
 )
+from flaggems_vllm.runtime.backend._kunlunxin.ops.get_mla_metadata import (
+    get_mla_metadata,
+)
 from flaggems_vllm.runtime.backend._kunlunxin.ops.mhc_pre import mhc_pre
 from flaggems_vllm.runtime.backend._kunlunxin.ops.scaled_int8_quant import (
     scaled_int8_quant,
@@ -25,6 +28,7 @@ from flaggems_vllm.runtime.backend._kunlunxin.ops.scaled_int8_quant import (
 __all__ = [
     "bf16_paged_mqa_logits",
     "concat_and_cache_mla",
+    "get_mla_metadata",
     "mhc_pre",
     "scaled_int8_quant",
 ]
