@@ -139,16 +139,17 @@ class FusedIndexerKNormBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         for binding in workload.grid(self.shapes):
-            self._binding = binding
             args, _ = workload.build_inputs(binding, dtype, self.device)
             gc.collect()
             yield args
 
     def record_shapes(self, *args, **kwargs):
         x = args[0]
+        rows, dim = x.shape
+        binding = {"M": rows, "D": dim, "row_gap": x.stride(0) - dim}
         return {
-            **self._binding,
-            "baseline_key": workload.key_shape(self._binding),
+            **binding,
+            "baseline_key": workload.key_shape(binding),
             "dtype": str(x.dtype),
             "x_stride": list(x.stride()),
             "out_mode": "out_provided" if self._use_out_provided else "default",
