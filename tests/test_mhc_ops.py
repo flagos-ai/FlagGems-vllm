@@ -577,6 +577,28 @@ def test_mhc_pre_mthreads_split_projection(monkeypatch, n, layout, use_split):
 
 
 @pytest.mark.mhc_pre
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+def test_mhc_pre_mthreads_split_projection_on_noncurrent_device():
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as backend
+
+    if torch.musa.device_count() < 2 or not backend._is_s5000(1):
+        pytest.skip("Requires two MUSA devices with an S5000 on device 1")
+
+    with torch.musa.device(0):
+        data = generate_mhc_pre_data(4, 4, 3584, device="musa:1")
+        assert torch.musa.current_device() == 0
+        actual = mhc_pre(**data)
+        assert torch.musa.current_device() == 0
+
+    expected = mhc_pre_ref(
+        **{k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in data.items()}
+    )
+    for result, ref in zip(actual, expected):
+        assert result.device == data["residual"].device
+        torch.testing.assert_close(result.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.mhc_pre
 @pytest.mark.parametrize(
     "n, hidden_size, hc_mult",
     MHC_PRE_CONFIGS,

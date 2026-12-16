@@ -141,23 +141,24 @@ def mhc_pre_split(
     post = torch.empty((m, 4, 1), **opts)
     comb = torch.empty((m, 4, 4), **opts)
     out = torch.empty((m, h), dtype=residual.dtype, device=residual.device)
-    _project[(m, 25, parts)](residual, fn, partial, k, parts, block)
-    _mix[(m,)](
-        partial,
-        hc_scale,
-        hc_base,
-        pre,
-        post,
-        comb,
-        k,
-        parts,
-        triton.next_power_of_2(parts),
-        rms_eps,
-        hc_pre_eps,
-        hc_sinkhorn_eps,
-        hc_post_mult_value,
-        sinkhorn_repeat,
-        num_warps=1,
-    )
-    _aggregate[(m, triton.cdiv(h, 256))](residual, pre, out, h, 256)
+    with torch_device_fn.device(residual.device):
+        _project[(m, 25, parts)](residual, fn, partial, k, parts, block)
+        _mix[(m,)](
+            partial,
+            hc_scale,
+            hc_base,
+            pre,
+            post,
+            comb,
+            k,
+            parts,
+            triton.next_power_of_2(parts),
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+            num_warps=1,
+        )
+        _aggregate[(m, triton.cdiv(h, 256))](residual, pre, out, h, 256)
     return post, comb, out
