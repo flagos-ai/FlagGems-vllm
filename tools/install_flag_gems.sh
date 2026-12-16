@@ -20,6 +20,7 @@ case "${mode}" in
     command=(env -u PIP_EXTRA_INDEX_URL -u PIP_FIND_LINKS -u PIP_NO_INDEX
       -u PIP_CONSTRAINT -u PIP_REQUIREMENT -u PIP_EDITABLE PIP_CONFIG_FILE=/dev/null
       "${python_bin}" -m pip install --disable-pip-version-check --force-reinstall
+      --timeout "${PIP_HTTP_TIMEOUT:-120}" --retries "${PIP_RETRIES:-5}"
       --index-url "${index}")
     ;;
   uv)

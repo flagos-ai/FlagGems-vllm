@@ -149,6 +149,12 @@ vendor-published vLLM images. Its runner/image data lives in
 `.github/configs/ci-backends.yaml` and is resolved by
 `tools/select_ci_backends.py`.
 
+The Ascend `flagcicd-910c` runner uses Docker. Its container mounts the host's
+driver, DCMI libraries and `npu-smi`, and exposes `/dev/davinci0` through
+`/dev/davinci15` plus the management devices. Keep these mounts in the Ascend
+platform entry; the empty-volume restriction for ARC runners using the
+`k8s-novolume` hook does not apply to this runner.
+
 Three config sets now coexist, and they are deliberately not merged:
 
 | File | Drives | Runners / images |
