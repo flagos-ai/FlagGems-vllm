@@ -86,9 +86,7 @@ from flaggems_vllm.runtime.backend._thead.ops.mamba_mixer2 import (
     mamba_mixer2,
     mamba_mixer2_forward,
 )
-from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import (
-    matmul_persistent,
-)
+from flaggems_vllm.runtime.backend._thead.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.runtime.backend._thead.ops.megapreattention import megapreattention
 from flaggems_vllm.runtime.backend._thead.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._thead.ops.moe_permute import moe_permute
