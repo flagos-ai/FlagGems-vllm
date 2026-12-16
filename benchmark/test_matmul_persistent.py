@@ -36,6 +36,9 @@ from .consts import lookup_base_record_ex
 
 
 def _native_reference():
+    # On PPU the frozen vLLM implementation is used for accuracy checks.
+    if gems.vendor_name == "thead":
+        return None
     if gems.vendor_name in ("hygon", "metax", "mthreads"):
         # The vendored vLLM snapshot is an accuracy oracle on these backends.
         # Performance comparisons use chip-scaled H800 records.
@@ -94,6 +97,8 @@ class MatmulPersistentBenchmark(base.Benchmark):
         return workload.NATIVE_KIND
 
     def _python_baseline(self):
+        if gems.vendor_name == "thead":
+            return None
         if gems.vendor_name in ("hygon", "metax", "mthreads"):
             return None
         if gems.vendor_name == "ascend":
@@ -240,7 +245,7 @@ def test_matmul_persistent_benchmark():
         assert torch.npu.is_available(), "Ascend NPU is unavailable"
     elif gems.vendor_name == "mthreads":
         assert torch.musa.is_available(), "MUSA GPU is unavailable"
-    elif gems.vendor_name in ("nvidia", "hygon", "metax"):
+    elif gems.vendor_name in ("nvidia", "hygon", "metax", "thead"):
         assert torch.cuda.is_available(), gems.vendor_name + " GPU is unavailable"
     else:
         pytest.skip("Unsupported matmul_persistent benchmark backend")

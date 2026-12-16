@@ -2283,7 +2283,7 @@ ops:
   stages:
   - alpha: '5.5'
 - id: matmul_persistent
-  description: vLLM batch-invariant matmul for NVIDIA, Ascend, Hygon and Moore Threads accelerators.
+  description: vLLM batch-invariant matmul with NVIDIA small-matrix, Ascend, Hygon, Moore Threads and T-Head PPU implementations.
   for:
     - vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant
   labels:
