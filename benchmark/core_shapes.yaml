@@ -925,7 +925,7 @@ qsa_compress_groups_with_ratio:
     - [3263, 256]
     - [85, 63]
   shape_desc: "rows, requests"
-ple_gate_norm:
+ple_gate:
   shape_desc: tokens,branches,hidden
   shapes:
     - [64, 4, 2560]

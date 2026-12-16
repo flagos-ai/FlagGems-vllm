@@ -383,12 +383,13 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             with self.subTest(platform=entry["platform"]):
                 self.assertNotIn(" ", entry["container_image"])
 
-    def test_no_platform_declares_container_volumes(self):
-        # The ARC `k8s-novolume` hook backing these runners cannot bind-mount
-        # host paths; it mkdirs each mount point and fails when the target
-        # exists as a file. Run 42145278734 failed on exactly the platforms
-        # that declared a volume.
+    def test_arc_platforms_do_not_declare_container_volumes(self):
+        # The ARC `k8s-novolume` hook cannot bind-mount host paths. Ascend's
+        # flagcicd-910c runner uses Docker and needs host driver/tool mounts
+        # (run 49428839513), so the ARC restriction does not apply to it.
         for name, entry in self.platforms.items():
+            if name == "ascend":
+                continue
             with self.subTest(platform=name):
                 self.assertEqual(entry.get("container_volumes") or [], [])
 
