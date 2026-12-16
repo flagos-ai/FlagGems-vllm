@@ -15,6 +15,7 @@
 """Correctness tests and shared inference fixtures for QSA paged prefill."""
 
 import math
+import warnings
 from importlib import import_module
 from unittest.mock import patch
 
@@ -811,6 +812,10 @@ def _case(settings, dtype, monkeypatch) -> QsaPrefillCase:
 @pytest.mark.qsa_select_paged_prefill
 @pytest.mark.parametrize("settings", CASES)
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.skipif(
+    flaggems_vllm.device == "npu",
+    reason="CUDA/MUSA/MACA/PPU prefill cases; the Ascend suite is below",
+)
 def test_qsa_select_paged_prefill_matches_torch_reference(
     accelerator, monkeypatch, settings, dtype, _ppu_caps
 ) -> None:
@@ -832,6 +837,10 @@ def test_qsa_select_paged_prefill_matches_torch_reference(
 )
 @pytest.mark.parametrize("settings", CASES)
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.skipif(
+    flaggems_vllm.device == "npu",
+    reason="CUDA/MUSA/MACA/PPU prefill cases; the Ascend suite is below",
+)
 def test_qsa_select_paged_prefill_matches_vllm(
     accelerator, monkeypatch, settings, dtype, _ppu_caps
 ) -> None:
@@ -890,6 +899,10 @@ def test_qsa_select_paged_prefill_matches_vllm(
         "grad",
         "overlap",
     ],
+)
+@pytest.mark.skipif(
+    flaggems_vllm.device == "npu",
+    reason="CUDA/MUSA/MACA/PPU prefill cases; the Ascend suite is below",
 )
 def test_qsa_select_paged_prefill_invalid_contract(accelerator, case) -> None:
     inputs = QsaPrefillCase(query_lengths=(8,), compressed_lengths=(1025,))
@@ -963,8 +976,8 @@ def _ppu_caps():
 # scores with a page-tiled cube kernel: ``query_start_loc`` gives the request
 # boundaries, every row selects from ``[0, visible_blocks[row])`` compressed
 # columns, and the output is int32 with ``-1`` padding.  These cases cover the
-# two score-kernel block sizes (``width < 4096`` falls back to BLOCK_N=32, the
-# 910B fast path needs ``4096 <= width <= 25600``), multi-token requests,
+# two score-kernel block sizes (``width < 192`` falls back to BLOCK_N=32, the
+# 910B fast path needs ``192 <= width <= 32768``), multi-token requests,
 # underfilled rows and the other block Top-K values.
 # ---------------------------------------------------------------------------
 
@@ -987,6 +1000,7 @@ def ascend_make_inputs(
     contexts,
     *,
     dql=1,
+    dqls=None,
     visible=None,
     num_heads=_ASCEND_NUM_HEADS,
     int8=False,
@@ -996,10 +1010,14 @@ def ascend_make_inputs(
 ):
     """Synthetic Ascend prefill batch; returns the 10 args and the capacity.
 
-    ``contexts[r]`` is the number of compressed columns request ``r`` uses.
+    ``contexts[r]`` is the number of compressed columns request ``r`` uses;
+    ``dqls[r]`` overrides the uniform ``dql`` for a ragged batch.
     """
     g = torch.Generator(device=_ASCEND_DEVICE).manual_seed(seed)
-    rows = len(contexts) * dql
+    if dqls is None:
+        dqls = [dql] * len(contexts)
+    assert len(dqls) == len(contexts)
+    rows = sum(dqls)
     if max_pages is None:
         max_pages = max(2, max(contexts) // _ASCEND_PAGE_SIZE + 2)
     capacity = max_pages * _ASCEND_PAGE_SIZE
@@ -1029,15 +1047,18 @@ def ascend_make_inputs(
         k_cache = (k_cache * 32).round().clamp(-127, 127).to(torch.int8)
     perm = torch.randperm(num_blocks, generator=g, device=_ASCEND_DEVICE)
     page_table = perm.view(len(contexts), max_pages).to(torch.int32).contiguous()
-    starts = (
-        torch.arange(len(contexts) + 1, device=_ASCEND_DEVICE, dtype=torch.int32) * dql
-    )
+    starts_list = [0]
+    for length in dqls:
+        starts_list.append(starts_list[-1] + length)
+    starts = torch.tensor(starts_list, device=_ASCEND_DEVICE, dtype=torch.int32)
     vis = torch.tensor(
         [min(c, capacity) for c in contexts] if visible is None else visible,
         device=_ASCEND_DEVICE,
         dtype=torch.int32,
     )
-    vis = vis.repeat_interleave(dql).contiguous()
+    vis = vis.repeat_interleave(
+        torch.tensor(dqls, device=_ASCEND_DEVICE, dtype=torch.int64)
+    ).contiguous()
     out = torch.full(
         (rows, _ASCEND_BLOCK_TOPK), -1, device=_ASCEND_DEVICE, dtype=torch.int32
     )
@@ -1049,7 +1070,7 @@ def ascend_make_inputs(
         vis,
         _ASCEND_TOKEN_TOPK,
         _ASCEND_COMPRESS_RATIO,
-        dql,
+        max(dqls),
         out,
         max(contexts) * _ASCEND_COMPRESS_RATIO,
     )
@@ -1138,7 +1159,7 @@ def test_ascend_prefill_narrow_width(contexts):
 @pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
 def test_ascend_prefill_910b_fast_path_width(int8):
-    # 4096 <= width <= 25600 exercises the page-aligned BLOCK_N=256 kernel on 910B.
+    # 192 <= width <= 32768 exercises the page-aligned BLOCK_N=192 kernel on 910B.
     args, capacity = ascend_make_inputs((4608, 4096), int8=int8, seed=5)
     op(*args)
     assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
@@ -1215,13 +1236,434 @@ def test_ascend_prefill_grouped_rows_nonzero_start():
 @pytest.mark.qsa_select_paged_prefill
 @pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
 def test_ascend_prefill_radix_topk_workspace(monkeypatch):
-    # persistent_topk's radix route batches rows by workspace capacity and does
-    # not offset later batches, so one call's workspace must hold every row.
+    # Exercise persistent_topk's radix route for real: the QSA direct seg-sort
+    # would otherwise serve this shape and the shared route would never run.
+    # A 1 MiB workspace holds ~42 radix rows, so the 80-row call is batched.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
     monkeypatch.setenv("FLAGGEMS_ASCEND_PTK_PATH", "radix")
+    monkeypatch.setattr(mod, "_TLE_TOPK_OK", False)
+    monkeypatch.setattr(
+        mod,
+        "_get_topk_workspace",
+        lambda device, rows, protect=(): torch.empty(
+            1024 * 1024, dtype=torch.uint8, device=device
+        ),
+    )
+    calls = []
+    shared = mod.persistent_topk
+
+    def counting(*a, **k):
+        calls.append(1)
+        return shared(*a, **k)
+
+    monkeypatch.setattr(mod, "persistent_topk", counting)
     args, capacity = ascend_make_inputs((8192,) * 40, dql=2, seed=43)
     assert args[0].shape[0] > 64  # wide enough to leave the TLE segsort window
     assert op(*args) is None
+    assert calls, "the shared radix route was never reached"
     assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_dispatch_plan_is_shared(monkeypatch):
+    # One owner decision for both stages: whichever way the plan goes, owners are
+    # built exactly once (by the operator when the per-row kernel runs, never
+    # when the packed tile does) and _score never has to rebuild them.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    builds = []
+    original_build = mod._build_owners
+
+    def counting(*a, **k):
+        builds.append(1)
+        return original_build(*a, **k)
+
+    owners_seen = []
+    original_score = mod._score
+
+    def spy(*a, **k):
+        owners_seen.append(k.get("owners") is not None)
+        return original_score(*a, **k)
+
+    monkeypatch.setattr(mod, "_build_owners", counting)
+    monkeypatch.setattr(mod, "_score", spy)
+    args, capacity = ascend_make_inputs([1024] * 16, dql=80, seed=91)
+    assert op(*args) is None
+    assert not builds, "uniform short batch must take the packed tile"
+    assert owners_seen, "_score never ran"
+    assert not any(owners_seen), "the packed path must not build owners"
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+@pytest.mark.parametrize("dql", [512, 600], ids=["32_groups", "37_groups_tail"])
+def test_ascend_prefill_int8_packed_lanes_exceed_groups(monkeypatch, dql):
+    # One request gives grid = (1, 40).  At these row counts the packed kernel
+    # uses the small-chunk 16-row tile: 512 rows is 32 groups (8 lanes idle in
+    # the group phase) and 600 is 37 groups plus an 8-row tail, whose page tiles
+    # the idle lanes still split.  Both are above the int8 min-rows gate, so
+    # this pins the real packed route.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    plans = []
+    original_plan = mod._would_group
+
+    def spy(*a, **k):
+        packed = original_plan(*a, **k)
+        plans.append(packed)
+        return packed
+
+    monkeypatch.setattr(mod, "_would_group", spy)
+    args, capacity = ascend_make_inputs([1024], dql=dql, int8=True, seed=101)
+    assert op(*args) is None
+    assert mod._SCORE_MAX_PROGRAMS == 40  # the 40 lanes the case describes
+    assert plans and all(plans), plans  # operator + _score both say packed
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_int8_uniform_short_batch_packs(monkeypatch):
+    # Uniform short requests now take the packed tile (only skewed batches fall
+    # back): 16 x 96 rows, G=64, so each request is one group plus a 32-row tail.
+    # Pin both the route and int8 exactness on that path.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    plans = []
+    original_plan = mod._would_group
+
+    def spy(*a, **k):
+        packed = original_plan(*a, **k)
+        plans.append(packed)
+        return packed
+
+    monkeypatch.setattr(mod, "_would_group", spy)
+    args, capacity = ascend_make_inputs([1024] * 16, dql=96, int8=True, seed=105)
+    assert op(*args) is None
+    assert plans and all(plans), plans
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_skewed_batch_routes_per_row(monkeypatch):
+    # Ragged batch: one 1025-row request next to eight 16-row ones gives avg
+    # 128 and max 1025, i.e. one row above 8*avg, so the skewed fallback arm
+    # actually runs through op(): owners are built once and the per-row kernel
+    # must still produce the contract selection.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    plans = []
+    original_plan = mod._would_group
+
+    def plan_spy(*a, **k):
+        packed = original_plan(*a, **k)
+        plans.append(packed)
+        return packed
+
+    builds = []
+    original_build = mod._build_owners
+
+    def build_spy(*a, **k):
+        builds.append(1)
+        return original_build(*a, **k)
+
+    monkeypatch.setattr(mod, "_would_group", plan_spy)
+    monkeypatch.setattr(mod, "_build_owners", build_spy)
+    args, capacity = ascend_make_inputs(
+        [1025] * 9, dqls=[1025] + [16] * 8, int8=True, seed=107
+    )
+    assert op(*args) is None
+    assert plans and not any(plans), plans
+    assert len(builds) == 1, builds
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+@pytest.mark.parametrize(
+    "dqls, packed",
+    [([300, 0, 300], True), ([300, 0, 100], False)],
+    ids=["packed", "per_row"],
+)
+def test_ascend_prefill_zero_length_request(monkeypatch, dqls, packed):
+    # query_start_loc may repeat (an empty request).  Inside a chunk that gives
+    # 0 < lo == hi < ROWS: it must write nothing and must not leak the next
+    # request's rows into the selection.  The 600-row mix takes the packed tile;
+    # the 400-row mix goes per-row, which also checks that owners map an empty
+    # request without skipping or duplicating the next one's rows.  The spy
+    # keeps each id honest if the routing thresholds ever move.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    plans = []
+    original_plan = mod._would_group
+
+    def spy(*a, **k):
+        route = original_plan(*a, **k)
+        plans.append(route)
+        return route
+
+    monkeypatch.setattr(mod, "_would_group", spy)
+    args, capacity = ascend_make_inputs([1024] * 3, dqls=dqls, int8=True, seed=109)
+    assert op(*args) is None
+    assert plans and all(route == packed for route in plans), plans
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_int8_dispatch_plan_is_shared(monkeypatch):
+    # int8 tile size is dtype-fixed (64 rows), so the operator and _score must
+    # take it from the same helper: 2 requests x 32 rows is one short chunk the
+    # operator used to believe would pack (32-row tile) while _score re-chose
+    # the per-row kernel, leaving the owners build to the inner stage.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    builds = []
+    original_build = mod._build_owners
+
+    def counting(*a, **k):
+        builds.append(1)
+        return original_build(*a, **k)
+
+    owners_seen = []
+    original_score = mod._score
+
+    def spy(*a, **k):
+        owners_seen.append(k.get("owners") is not None)
+        return original_score(*a, **k)
+
+    monkeypatch.setattr(mod, "_build_owners", counting)
+    monkeypatch.setattr(mod, "_score", spy)
+    args, capacity = ascend_make_inputs([1024, 1024], dql=32, int8=True, seed=93)
+    assert op(*args) is None
+    assert len(builds) == 1, "owners must be built exactly once"
+    assert owners_seen and all(owners_seen), "_score had to rebuild owners"
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+@pytest.mark.parametrize(
+    "contexts, chunk_rows, dql",
+    [
+        ((1000, 1000), 256, 300),
+        ((1281, 1281), 195, 300),
+        ((1024, 1024, 1024), 256, 256),
+    ],
+    ids=["chunk256", "chunk195", "aligned256"],
+)
+def test_ascend_prefill_int8_unaligned_chunk_routing(
+    monkeypatch, contexts, chunk_rows, dql
+):
+    # 300-row int8 requests (256 rows in the aligned case), a 1 MiB logits
+    # budget.  The chunk size is
+    # budget / (logits width * 4) where the width is round_up(max_seq_len, 64):
+    # 1000 columns -> 1024 wide -> 256 rows per chunk (aligned), 1281 columns ->
+    # 1344 wide -> 195 rows (not a multiple of 64, and the last chunk is 15
+    # rows).  The first two leave a chunk boundary inside a request and one
+    # chunk that carries a request tail plus the next request's head, and 256
+    # also covers a chunk that is exactly one request's remaining rows.  The
+    # aligned case makes every chunk exactly one request, so a neighbour hits
+    # both the ``end < OFFSET`` (hi < 0) and ``start == OFFSET + ROWS``
+    # (lo == ROWS) boundaries.  In chunk 0 the
+    # starts array still lists request 1 (start=300) even though the chunk ends
+    # at 256, so the packed kernel sees hi < lo and must yield zero groups;
+    # before the clamp that relied on integer division truncating toward zero.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    plans = []
+    original_plan = mod._would_group
+
+    def plan_spy(*a, **k):
+        packed = original_plan(*a, **k)
+        plans.append(packed)
+        return packed
+
+    chunks = []
+    original_score = mod._score
+
+    def score_spy(*a, **k):
+        out = k.get("output", a[5])
+        chunks.append((int(k.get("offset", 0)), int(out.shape[0])))
+        return original_score(*a, **k)
+
+    monkeypatch.setattr(mod, "_would_group", plan_spy)
+    monkeypatch.setattr(mod, "_score", score_spy)
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
+    args, capacity = ascend_make_inputs(list(contexts), dql=dql, int8=True, seed=97)
+    assert op(*args) is None
+
+    # The recorded geometry is the contract: contiguous chunks of chunk_rows
+    # that cover every row exactly once.
+    assert [c[0] for c in chunks] == [
+        sum(c[1] for c in chunks[:i]) for i in range(len(chunks))
+    ], chunks
+    assert sum(c[1] for c in chunks) == args[0].shape[0] and len(chunks) > 1
+    assert chunks[0][1] == chunk_rows, chunks
+    assert any(plans), "no chunk took the packed int8 tile"
+    if chunk_rows % 64:
+        assert not all(plans), "the short tail chunk should take the per-row kernel"
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+    # Same batch, one chunk: the chunked result must agree.
+    monkeypatch.delenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB")
+    single = list(args)
+    single[8] = torch.empty_like(args[8]).fill_(-1)
+    assert op(*single) is None
+    assert_ascend_selection(
+        ascend_reference_scores(tuple(single), capacity), single[4], single[8]
+    )
+    assert torch.equal(single[8], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_logits_bucket_is_linear():
+    # Row buckets advance by the scratch granularity, not to the next power of
+    # two: long100k's 4510-row chunk used to round to 8192 (930 MiB of logits).
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    assert mod._scratch_rows(4510) == 4544
+    buf = mod._get_logits(4510, 2, torch.device(_ASCEND_DEVICE), 0)
+    assert buf.numel() == mod._scratch_rows(4510) * 2
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not _IS_ASCEND, reason="imports the Ascend implementation")
+def test_ascend_prefill_logits_cache_stats(monkeypatch):
+    # Counters must distinguish a hit, an allocation, a trim with a victim, and
+    # an entry too large for the budget (which is never cached and has nothing
+    # to evict).  Pure host test: _get_logits only allocates a CPU tensor.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    monkeypatch.setattr(mod, "_stream_key", lambda: ("cpu",))
+    monkeypatch.setattr(mod, "_LOGITS_CACHE_OK", True)
+    monkeypatch.setattr(mod, "_LOGITS_BUDGET", 1 << 20)
+    monkeypatch.setattr(mod, "_LOGITS_CACHE", {})
+    monkeypatch.setattr(
+        mod, "_LOGITS_STATS", {"hit": 0, "new": 0, "evict_all": 0, "uncached": 0}
+    )
+    dev = torch.device("cpu")
+
+    first = mod._get_logits(64, 16, dev, 0)
+    assert mod._get_logits(64, 16, dev, 0) is first
+    assert mod._logits_stats() == {
+        "hit": 1,
+        "new": 1,
+        "evict_all": 0,
+        "uncached": 0,
+    }
+
+    # A smaller entry that fits the budget but not next to the first: trim this
+    # stream's victim, then cache the new entry.
+    monkeypatch.setattr(mod, "_LOGITS_BUDGET", first.numel() + 511)
+    mod._get_logits(64, 8, dev, 0)  # 512 elements: fits alone, not with first
+    st = mod._logits_stats()
+    assert (st["hit"], st["new"], st["evict_all"], st["uncached"]) == (1, 2, 1, 0)
+    assert len(mod._LOGITS_CACHE) == 1
+
+    # Oversized entry: allocated uncached WITHOUT trimming the usable entry.
+    mod._get_logits(128, 16, dev, 0)  # 2048 > budget
+    st = mod._logits_stats()
+    assert (st["hit"], st["new"], st["evict_all"], st["uncached"]) == (1, 3, 1, 1)
+    assert len(mod._LOGITS_CACHE) == 1
+
+    # Oversized with no victim of this stream: still no eviction recorded.
+    mod._LOGITS_CACHE.clear()
+    mod._get_logits(1 << 20, 4, dev, 0)
+    st = mod._logits_stats()
+    assert (st["new"], st["evict_all"], st["uncached"]) == (4, 1, 2)
+
+    # Disabled cache: every allocation is uncached, none is a hit.
+    monkeypatch.setattr(mod, "_LOGITS_CACHE_OK", False)
+    mod._get_logits(8, 8, dev, 0)
+    st = mod._logits_stats()
+    assert (st["hit"], st["new"], st["evict_all"], st["uncached"]) == (1, 5, 1, 3)
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+@pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
+def test_ascend_prefill_pipeline_matches_serial(monkeypatch, int8):
+    # The two-stream chunk pipeline rotates two logits slots and two scratch
+    # sets; its per-chunk result must be identical to the serial loop.  One
+    # megabyte of logits budget gives 256-row chunks, so 4096 rows is 16 chunks
+    # and rows > _PIPE_CHUNK_ROWS keeps the pipeline engaged.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
+    args, _capacity = ascend_make_inputs([1024] * 8, dql=512, int8=int8, seed=73)
+    out = args[8]
+
+    monkeypatch.setattr(mod, "_PIPE_ENABLED", False)
+    out.fill_(-1)
+    assert op(*args) is None
+    serial = out.clone()
+
+    streams = []
+    shared_topk = mod._chunk_topk
+
+    def recording(*a, **k):
+        streams.append(torch.npu.current_stream().stream_id)
+        return shared_topk(*a, **k)
+
+    monkeypatch.setattr(mod, "_chunk_topk", recording)
+    monkeypatch.setattr(mod, "_PIPE_ENABLED", True)
+    out.fill_(-1)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert op(*args) is None
+
+    # A raising pipeline falls back to the serial loop and still returns the
+    # right answer: assert the path itself ran (no fallback warning, one top-k
+    # launch per chunk, and at least one launch on the pipeline side stream).
+    assert not [
+        w for w in caught if "chunk pipeline failed" in str(w.message)
+    ], "chunk pipeline fell back to the serial loop"
+    assert torch.equal(out, serial), "pipeline and serial chunks disagree"
+    assert (out >= 0).sum(dim=1).eq(_ASCEND_BLOCK_TOPK).all()
+    chunks = (4096 + 255) // 256  # rows / chunk_rows at a 1 MiB logits budget
+    assert len(streams) == chunks, f"{len(streams)} top-k launches for {chunks} chunks"
+    assert any(
+        sid != torch.npu.current_stream().stream_id for sid in streams
+    ), "top-k never ran on the pipeline side stream"
 
 
 @pytest.mark.qsa_select_paged_prefill
@@ -1407,6 +1849,34 @@ def test_ascend_prefill_int8(contexts, dql):
 
 @pytest.mark.qsa_select_paged_prefill
 @pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_int8_grouped_chunks(monkeypatch):
+    # Long int8 requests use the packed tile, which addresses q by packed
+    # (absolute) row: a chunked call must re-base every per-chunk view, or the
+    # chunks past the first read the wrong rows.
+    args, capacity = ascend_make_inputs([1024] * 8, dql=1024, int8=True, seed=71)
+    assert op(*args) is None
+    expected = args[8].clone()
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], expected)
+
+    monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "1")
+    args = list(args)
+    args[8].fill_(-1)
+    assert op(*args) is None
+    scores = ascend_reference_scores(tuple(args), capacity)
+    assert_ascend_selection(scores, args[4], args[8])
+    # int8 scores tie exactly, so chunks may pick a different (equally optimal)
+    # index set; the captured score mass is the contract.
+    assert (args[8] >= 0).sum(dim=1).equal((expected >= 0).sum(dim=1))
+    for row in range(args[8].shape[0]):
+        got = scores[row][args[8][row][args[8][row] >= 0].long()]
+        want = scores[row][expected[row][expected[row] >= 0].long()]
+        assert abs(float(got.sum()) - float(want.sum())) <= max(
+            1e-6, 1e-5 * float(want.sum())
+        ), row
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
 def test_ascend_prefill_int8_underfilled():
     # Mixed short rows: visible <= block_topk selects everything, 0 selects
     # nothing, and the scale path must keep both.
@@ -1498,7 +1968,11 @@ def test_ascend_prefill_scratch_cache_bounded(monkeypatch):
             module._get_row_starts(_ASCEND_DEVICE, rows)
         stats = module._scratch_stats()
         assert stats["bytes"] <= budget
-        assert stats["entries"] <= 8
+        assert stats["entries"] <= 12
+        capped = module._get_topk_workspace(_ASCEND_DEVICE, 2048)
+        assert (
+            capped.numel() == module._TOPK_WS_MAX_ROWS * module._TOPK_WS_BYTES_PER_ROW
+        )
         a = module._get_topk_workspace(_ASCEND_DEVICE, 100)
         b = module._get_topk_workspace(_ASCEND_DEVICE, 120)
         assert a.data_ptr() == b.data_ptr()
@@ -1549,3 +2023,495 @@ def test_top_level_export():
     assert "qsa_select_paged_prefill" not in dict(
         getattr(flaggems_vllm, "_FULL_CONFIG", {})
     )
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_int8_exact_dot_cancellation():
+    # Ranking inversion guard for the int8 contract (`int32 dot -> fp32
+    # scale`).  Head 0 sees q = [127, 126]; one candidate column has
+    # k = [-126, 127] (dot exactly 0) and another k = [1, -1] (dot 1, so
+    # 0.01 after scaling).  A path that folds q_scale into fp16 q rounds
+    # 127*0.01 to 1.2705 / 1.261 and the "zero" candidate scores 0.0303,
+    # overtaking the 0.01 one and displacing it at the k=512 boundary.
+    # Eight long requests keep the packed (grouped) score tile in play, which
+    # is exactly the path a pre-dequantised fp16 variant would use.
+    args, capacity = ascend_make_inputs([1025] * 8, dql=300, int8=True, seed=63)
+    q, k_cache, table = args[0], args[1], args[2]
+    q_scale, k_scale = args[10], args[11]
+    page_size = k_cache.shape[1]
+
+    def column(col: int, k0: int, k1: int, scale: float) -> None:
+        page = int(table[0, col // page_size])
+        k_cache[page, col % page_size, 0, :] = 0
+        k_cache[page, col % page_size, 0, 0] = k0
+        k_cache[page, col % page_size, 0, 1] = k1
+        k_scale[page, col % page_size, 0] = scale
+
+    q.fill_(0)
+    q_scale.fill_(0)
+    q[0, 0, 0], q[0, 0, 1] = 127, 126
+    q_scale[0, 0] = 0.01
+    for col in range(511):  # well above the boundary
+        column(col, 2, -2, 1.0)
+    column(511, -126, 127, 1.0)  # exact score 0
+    column(512, 1, -1, 1.0)  # exact score 0.01
+    for col in range(513, 1025):  # strictly between 0 and 0.01
+        column(col, 1, -1, 0.5)
+
+    out = args[8]
+    out.fill_(-1)
+    assert op(*args) is None
+    got = set(out[0][out[0] >= 0].tolist())
+    assert len(got) == _ASCEND_BLOCK_TOPK
+    # By construction the top-512 is the 511 high columns plus B; A (exact 0)
+    # only enters if the score of the cancelling dot is perturbed.
+    assert set(range(511)) <= got
+    assert 512 in got and 511 not in got  # B (0.01) must beat A (0)
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_int8_extreme_scales():
+    # The int8 contract is an exact int32 dot followed by an fp32 dequant, so
+    # the scales themselves are fp16 but their *products with q* may leave the
+    # fp16 range: 127 * 1024 = 130048 > 65504 turns inf in fp16, and 127 * 1e-4
+    # collapses to subnormals.  A pre-dequantised fp16 path loses those rows.
+    args, capacity = ascend_make_inputs((4096, 2048), dql=8, int8=True, seed=61)
+    q_scale, k_scale = args[10], args[11]
+    heads = q_scale.shape[1]
+    q_scale[0, :] = torch.tensor(
+        [1024.0, 1e-4, 1.0, 0.5][:heads], dtype=q_scale.dtype, device=q_scale.device
+    )
+    k_scale[0, :, :] = 1e-3
+    assert op(*args) is None
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not _IS_ASCEND, reason="imports the Ascend implementation")
+def test_ascend_prefill_skew_guard_boundaries(monkeypatch):
+    # The short-request fallback fires only for a *skewed* batch: requests >= 8,
+    # avg < 4*group_rows, and max_query_len > 8*avg.  Check the strict edges on
+    # the host (the predicate's only device touch is `_score_block_n`; the q
+    # values are never read).
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    monkeypatch.setattr(mod, "_score_block_n", lambda *a: 192)
+    monkeypatch.setattr(mod, "_SCORE_GROUP_OK", True)
+
+    def route(rows, requests, max_query_len, group_rows, dtype=torch.bfloat16):
+        q = torch.empty((rows, 4, 128), dtype=dtype)
+        cache = torch.empty((1, 192, 1, 128), dtype=dtype)
+        table = torch.empty((requests, 1), dtype=torch.int32)
+        return mod._would_group(
+            q,
+            cache,
+            table,
+            2048,
+            rows,
+            max_query_len,
+            False,
+            group_rows,
+            requests=requests,
+        )
+
+    g = 64
+    # avg == 4*g exactly is not "fewer", so the batch still packs.
+    assert route(8 * 256, 8, 256, g)
+    # Fewer than eight requests never takes the fallback.
+    assert route(7 * 255, 7, 255, g)
+    # max == 8*avg exactly is not "dominates", so it packs...
+    assert route(8 * 255, 8, 2040, g)
+    # ...one row above does not.
+    assert not route(8 * 255, 8, 2041, g)
+    # Integer division floors the average: 511 // 8 = 63, 8*63 = 504 < 511.
+    assert not route(8 * 64 - 1, 8, 511, g)
+    # The compact trace mix: 3200 rows next to 52 x 96 (53 requests, 154 avg).
+    assert not route(3200 + 96 * 52, 53, 3200, g)
+    # Uniform 96-row requests pack.
+    assert route(96 * 16, 16, 96, g)
+    # The tile floor is dtype-specific: 32 rows is one bf16 tile but shorter
+    # than the fixed 64-row int8 tile, so only bf16 packs here.
+    assert mod._group_rows_for_dtype(torch.int8, 32) == 64
+    assert mod._group_rows_for_dtype(torch.bfloat16, 32) == 32
+    assert route(16 * 32, 16, 32, 32, torch.bfloat16)
+    assert not route(16 * 32, 16, 32, 64, torch.int8)
+    # int8 also needs 512 rows (eight tiles) to amortise the packed tile.
+    assert not route(8 * 63, 8, 63, g, torch.int8)
+    assert route(8 * 64, 8, 64, g, torch.int8)
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not _IS_ASCEND, reason="imports the Ascend implementation")
+def test_ascend_prefill_logits_budget_alignment(monkeypatch):
+    # Default chunk rows are derived from the logits budget in elements and
+    # aligned down to the 64-row bucket, so every default width hits the cache;
+    # an oversized request must not evict a usable entry; two pipeline slots
+    # both fit the budget.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    monkeypatch.setattr(mod, "_stream_key", lambda: ("cpu",))
+    monkeypatch.setattr(mod, "_LOGITS_CACHE", {})
+    monkeypatch.setattr(
+        mod, "_LOGITS_STATS", {"hit": 0, "new": 0, "evict_all": 0, "uncached": 0}
+    )
+    dev = torch.device("cpu")
+    for width in (16896, 8512, 29696, 32768):
+        mod._LOGITS_CACHE.clear()
+        mod._LOGITS_STATS.update(hit=0, new=0, evict_all=0, uncached=0)
+        max_rows = mod._LOGITS_BUDGET // width
+        rows = max(1, (max_rows // 64) * 64)
+        first = mod._get_logits(rows, width, dev, 0)
+        assert mod._get_logits(rows, width, dev, 0) is first
+        st = mod._logits_stats()
+        assert st["hit"] == 1 and st["uncached"] == 0, (width, st)
+        assert mod._scratch_rows(rows) * width <= mod._LOGITS_BUDGET
+
+    mod._LOGITS_CACHE.clear()
+    mod._LOGITS_STATS.update(hit=0, new=0, evict_all=0, uncached=0)
+    mod._get_logits(100, 8192, dev, 0)
+    assert len(mod._LOGITS_CACHE) == 1
+    mod._get_logits(1400, 16896, dev, 0)  # > budget: uncached, no trim
+    st = mod._logits_stats()
+    assert len(mod._LOGITS_CACHE) == 1 and st["evict_all"] == 0 and st["uncached"] == 1
+
+    mod._LOGITS_CACHE.clear()
+    mod._LOGITS_STATS.update(hit=0, new=0, evict_all=0, uncached=0)
+    half = ((mod._LOGITS_BUDGET // 2) // 16896 // 64) * 64
+    mod._get_logits(half, 16896, dev, 0, 0)
+    mod._get_logits(half, 16896, dev, 0, 1)
+    st = mod._logits_stats()
+    assert len(mod._LOGITS_CACHE) == 2
+    assert st["evict_all"] == 0 and st["uncached"] == 0
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not _IS_ASCEND, reason="imports the Ascend implementation")
+def test_ascend_prefill_workspace_caps(monkeypatch):
+    # persistent_topk batches rows past Bmax=1638 (row_offset), so the QSA
+    # workspace is capped there; the seg-sort gate shares the props pool budget.
+    import importlib
+    from collections import OrderedDict
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    monkeypatch.setattr(mod, "_stream_key", lambda: ("cpu",))
+    monkeypatch.setattr(mod, "_SCRATCH", OrderedDict())
+    monkeypatch.setattr(mod, "_SCRATCH_BYTES", 0)
+    ws = mod._get_topk_workspace(torch.device("cpu"), 4300)
+    assert ws.numel() == mod._TOPK_WS_MAX_ROWS * mod._TOPK_WS_BYTES_PER_ROW
+    assert mod._TOPK_WS_MAX_ROWS == 1638
+    assert mod._QSA_SEGSORT_BYTES == mod._PROPS_BUDGET
+    assert not mod._qsa_can_direct(8192, 16896, 512)
+    assert mod._qsa_can_direct(1303, 16896, 512)
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_default_chunk_buckets_fit(monkeypatch):
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    seen = []
+    original_score = mod._score
+
+    def spy(*a, **k):
+        out = k.get("output", a[5])
+        seen.append((int(out.shape[0]), int(out.shape[1])))
+        return original_score(*a, **k)
+
+    monkeypatch.setattr(mod, "_score", spy)
+    args, _ = ascend_make_inputs([16896], dql=1303, seed=111)
+    assert op(*args) is None
+    assert seen and seen[0][0] % 64 == 0
+    assert seen[0][0] * seen[0][1] <= mod._LOGITS_BUDGET
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+@pytest.mark.parametrize("width", [16384, 20480, 24576, 28672, 29696, 32768])
+def test_ascend_prefill_segsort_wide_segments(width):
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_prefill"
+    )
+    rows = 70
+    g = torch.Generator(device=_ASCEND_DEVICE).manual_seed(1)
+    logits = torch.randn((rows, width), generator=g, device=_ASCEND_DEVICE)
+    lengths = torch.tensor(
+        [100, 512, 513, 4096, 4097, width] + [width - 37] * (rows - 6),
+        dtype=torch.int32,
+        device=_ASCEND_DEVICE,
+    )
+    lengths = torch.clamp(lengths, max=width)
+    starts = torch.zeros(rows, dtype=torch.int32, device=_ASCEND_DEVICE)
+    out = torch.full((rows, 512), -1, dtype=torch.int32, device=_ASCEND_DEVICE)
+    mod._run_segsort_route(logits, starts, lengths, out, rows, width, 512, width)
+    for i in range(rows):
+        n = int(lengths[i])
+        if n <= 512:
+            expected = torch.arange(n, dtype=torch.int32, device=_ASCEND_DEVICE)
+            assert torch.equal(out[i, :n], expected)
+            assert bool((out[i, n:] == -1).all())
+        else:
+            ref = torch.topk(logits[i, :n], 512).indices.to(torch.int32)
+            assert torch.equal(torch.sort(out[i]).values, torch.sort(ref).values)
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_radix_batches_rows_above_workspace():
+    # width=1024 is below the seg-sort range -> persistent_topk; 1700 rows
+    # exceeds the 1638-row radix batch, so the shared op must loop with the
+    # row_offset phase and a capped workspace.
+    args, capacity = ascend_make_inputs([1024], dql=1700, seed=113)
+    assert op(*args) is None
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_select_all_above_grid_limit():
+    # width <= block_topk takes the select-all fast path; >65535 rows used to
+    # exceed Ascend's coreDim limit.  The kernel strides rows with a capped grid.
+    args, capacity = ascend_make_inputs([256], dql=65536, seed=115)
+    assert op(*args) is None
+    out = args[8]
+    n = min(256, capacity)
+    cols = torch.arange(512, dtype=torch.int32, device=_ASCEND_DEVICE)
+    expected = torch.where(cols < n, cols, torch.full_like(cols, -1))
+    assert bool((out == expected[None, :]).all())
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+@pytest.mark.parametrize("width", [16896, 8512, 29696])
+def test_ascend_prefill_default_logits_cache_hits(monkeypatch, width):
+    # The default chunk is aligned down to the 64-row bucket, so consecutive
+    # calls on the same width hit the logits cache instead of allocating an
+    # oversized uncached buffer every time.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    monkeypatch.setattr(mod, "_LOGITS_CACHE", {})
+    monkeypatch.setattr(
+        mod, "_LOGITS_STATS", {"hit": 0, "new": 0, "evict_all": 0, "uncached": 0}
+    )
+    chunk = max(1, (mod._LOGITS_BUDGET // width // 64) * 64)
+    args, _ = ascend_make_inputs([width], dql=min(chunk + 1, 2600), seed=117)
+    assert op(*args) is None
+    assert op(*args) is None
+    st = mod._logits_stats()
+    assert st["hit"] >= 1 and st["uncached"] == 0, (width, st)
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_radix_trivial_grid_limit():
+    # Rows above 65535 used to exceed Ascend's coreDim in the trivial-row
+    # fill kernel; it now strides rows with a capped grid.
+    import importlib
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.persistent_topk"
+    )
+    rows = 65536
+    lengths = torch.full((rows,), 100, dtype=torch.int32, device=_ASCEND_DEVICE)
+    out = torch.full((rows, 512), -7, dtype=torch.int32, device=_ASCEND_DEVICE)
+    mod._radix_hist_trivial_all[(min(rows, 65535),)](
+        lengths, out, rows, 512, 1, TOPK=512, BLOCK=mod._BLOCK
+    )
+    torch.npu.synchronize()
+    cols = torch.arange(512, dtype=torch.int32, device=_ASCEND_DEVICE)
+    expected = torch.where(cols < 100, cols, torch.full_like(cols, -1))
+    assert bool((out == expected[None, :]).all())
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_decode_reuse_warns_once(monkeypatch):
+    # The branch may ship without the decode op; the import is attempted once
+    # and disables the reuse instead of warning on every call.
+    import importlib
+    import sys
+
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_decode",
+        None,
+    )
+    monkeypatch.setattr(mod, "_QSA_REUSE_DECODE", True)
+    monkeypatch.setattr(mod, "_DECODE_OP", None)
+    monkeypatch.setattr(mod, "_DECODE_IMPORT_TRIED", False)
+    rows = 8
+    q = torch.randn((rows, 4, 128), device=_ASCEND_DEVICE, dtype=torch.bfloat16)
+    table = torch.arange(rows * 80, device=_ASCEND_DEVICE, dtype=torch.int32).view(
+        rows, 80
+    )
+    starts = torch.arange(rows + 1, device=_ASCEND_DEVICE, dtype=torch.int32)
+    vis = torch.full((rows,), 15360, dtype=torch.int32, device=_ASCEND_DEVICE)
+    out = torch.empty((rows, 512), dtype=torch.int32, device=_ASCEND_DEVICE)
+    k_cache = torch.randn(
+        (rows * 80, 192, 1, 128), device=_ASCEND_DEVICE, dtype=torch.bfloat16
+    )
+    counts = []
+    for _ in range(2):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert (
+                op(q, k_cache, table, starts, vis, 2048, 4, 1, out, 15360 * 4) is None
+            )
+            counts.append(sum("decode-grouped reuse" in str(w.message) for w in caught))
+    assert counts == [1, 0], counts
+    assert not mod._QSA_REUSE_DECODE
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not _IS_ASCEND, reason="imports the Ascend implementation")
+def test_ascend_prefill_invalid_env_falls_back():
+    # A malformed workspace/group env must not break importing the package.
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    env["FLAGGEMS_QSA_WORKSPACE_MB"] = "invalid"
+    env["FLAGGEMS_QSA_GROUP_ROWS"] = "invalid"
+    env["PYTHONPATH"] = str(root / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    code = (
+        "import flaggems_vllm, importlib; "
+        "m = importlib.import_module("
+        "'flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill'); "
+        "print(m._WORKSPACE_MB, m._SCORE_GROUP_ROWS)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+    assert result.stdout.strip().splitlines()[-1] == "168 64", result.stdout
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not _IS_ASCEND, reason="imports the Ascend implementation")
+def test_ascend_prefill_props_pool_evicts_same_stream(monkeypatch):
+    import importlib
+    from collections import OrderedDict
+
+    tk = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_prefill"
+    )
+    monkeypatch.setattr(tk, "_PROPS_CACHE", OrderedDict())
+    monkeypatch.setattr(tk, "_PROPS_BYTES", 0)
+    monkeypatch.setattr(tk, "_PROPS_BUDGET", 6 * 1024 * 1024)
+    stream = ["s1"]
+    monkeypatch.setattr(
+        tk.torch.npu, "current_stream", lambda: stream[0], raising=False
+    )
+    dev = torch.device("cpu")
+    tk._props_buffer(1024, 1, 512, dev)  # 4 MiB
+    assert tk._PROPS_BYTES == 4 * 1024 * 1024
+    tk._props_buffer(1280, 1, 512, dev)  # 5 MiB: evicts the same-stream entry
+    assert tk._PROPS_BYTES == 5 * 1024 * 1024
+    assert len(tk._PROPS_CACHE) == 1
+    stream[0] = "s2"
+    tk._props_buffer(1280, 1, 512, dev)  # 5 MiB: s1 is untouched -> uncached
+    assert tk._PROPS_BYTES == 5 * 1024 * 1024
+    assert len(tk._PROPS_CACHE) == 1
+
+    # An oversized request must not evict anything.
+    tk._PROPS_CACHE.clear()
+    tk._PROPS_BYTES = 0
+    stream[0] = "s1"
+    tk._props_buffer(1024, 1, 512, dev)  # 4 MiB
+    tk._props_buffer(2048, 1, 512, dev)  # 8 MiB > 6 MiB budget: uncached
+    assert tk._PROPS_BYTES == 4 * 1024 * 1024
+    assert len(tk._PROPS_CACHE) == 1
+
+    # Another stream's occupancy can make a same-stream eviction futile; the
+    # existing entries must stay put.
+    tk._PROPS_CACHE.clear()
+    tk._PROPS_BYTES = 0
+    stream[0] = "s1"
+    tk._props_buffer(768, 1, 512, dev)  # 3 MiB on s1
+    stream[0] = "s2"
+    tk._props_buffer(768, 1, 512, dev)  # 3 MiB on s2 (budget now full)
+    stream[0] = "s1"
+    tk._props_buffer(1024, 1, 512, dev)  # 4 MiB: other=3, 3+4 > 6 -> uncached
+    assert tk._PROPS_BYTES == 6 * 1024 * 1024
+    assert len(tk._PROPS_CACHE) == 2
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+@pytest.mark.parametrize("int8", [False, True], ids=["bf16", "int8"])
+def test_ascend_prefill_single_request_g32_tile(int8):
+    # requests=1, rows=4096, width=1024 exercises the single-request large
+    # chunk path: _SINGLE_PACKED_GROUP_ROWS=32 with 20 CTAs.
+    args, capacity = ascend_make_inputs([1024], dql=4096, int8=int8, seed=123)
+    assert op(*args) is None
+    assert_ascend_selection(ascend_reference_scores(args, capacity), args[4], args[8])
+
+
+@pytest.mark.qsa_select_paged_prefill
+@pytest.mark.skipif(not (_HAS_DEVICE and _IS_ASCEND), reason="Ascend NPU required")
+def test_ascend_prefill_large_row_topk_routes(monkeypatch):
+    # >65535 rows: the top-k prefill entry splits rows, persistent_topk sends
+    # the legacy segmerge case to the batched radix route, and the seg-sort
+    # kernels stride their (row, segment) work in a second grid round.
+    import importlib
+
+    tk = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.top_k_per_row_prefill"
+    )
+    ptk = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.persistent_topk"
+    )
+    mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.qsa_select_paged_prefill"
+    )
+    rows, width, k = 65536, 1024, 512
+    g = torch.Generator(device=_ASCEND_DEVICE).manual_seed(3)
+    logits = torch.randn((rows, width), generator=g, device=_ASCEND_DEVICE)
+    starts = torch.zeros(rows, dtype=torch.int32, device=_ASCEND_DEVICE)
+    ends = torch.full((rows,), width, dtype=torch.int32, device=_ASCEND_DEVICE)
+    probe_rows = (0, 1, 65534, 65535)
+
+    def check(out):
+        for i in probe_rows:
+            ref = torch.topk(logits[i], k).indices.to(torch.int32)
+            assert torch.equal(torch.sort(out[i]).values, torch.sort(ref).values), i
+
+    out = torch.empty((rows, k), dtype=torch.int32, device=_ASCEND_DEVICE)
+    tk.top_k_per_row_prefill(logits, starts, ends, out, rows, width, 1, k)
+    check(out)
+
+    out.fill_(-1)
+    ws = mod._get_topk_workspace(_ASCEND_DEVICE, rows)
+    ptk.persistent_topk(logits, ends, out, ws, k=k, max_seq_len=width)
+    check(out)
+
+    out.fill_(-1)
+    tk._run_segsort_route(logits, starts, ends, out, rows, width, k, width)
+    check(out)

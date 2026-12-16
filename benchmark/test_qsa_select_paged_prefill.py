@@ -123,7 +123,7 @@ def _to_dtype(value, dtype):
     return value.to(dtype)
 
 
-def make_inputs(scenario, dtype, device, seed=20261121):
+def make_inputs(scenario, dtype, device, seed=20261121, page_size=PAGE_SIZE):
     _, query_lengths, max_seq_len, physical_pages, table_columns = scenario
     generator = torch.Generator(device=device).manual_seed(seed)
     rows = sum(query_lengths)
@@ -131,7 +131,7 @@ def make_inputs(scenario, dtype, device, seed=20261121):
         (max_seq_len + COMPRESS_RATIO - 1) // COMPRESS_RATIO for _ in query_lengths
     ]
     pages_per_request = [
-        (length + PAGE_SIZE - 1) // PAGE_SIZE for length in compressed_lengths
+        (length + page_size - 1) // page_size for length in compressed_lengths
     ]
     if physical_pages is None:
         physical_pages = sum(pages_per_request)
@@ -148,15 +148,32 @@ def make_inputs(scenario, dtype, device, seed=20261121):
     )
     k_cache = torch.randn(
         physical_pages,
-        PAGE_SIZE,
+        page_size,
         1,
         HEAD_DIM,
         generator=generator,
         device=device,
         dtype=torch.bfloat16,
     )
-    q = _to_dtype(q, dtype)
-    k_cache = _to_dtype(k_cache, dtype)
+    if dtype == torch.int8:
+        # Ascend int8 variant: quantized q/k plus the per-token-head and
+        # per-column dequant scales the operator contract requires.
+        q = (q * 32).round().clamp(-127, 127).to(torch.int8)
+        k_cache = (k_cache * 32).round().clamp(-127, 127).to(torch.int8)
+        q_scale = (
+            torch.rand(rows, NUM_HEADS, generator=generator, device=device) * 0.01
+            + 0.001
+        ).to(torch.float16)
+        k_scale = (
+            torch.rand(physical_pages, page_size, 1, generator=generator, device=device)
+            * 0.01
+            + 0.001
+        ).to(torch.float16)
+        scales = (q_scale, k_scale)
+    else:
+        q = _to_dtype(q, dtype)
+        k_cache = _to_dtype(k_cache, dtype)
+        scales = ()
 
     page_order = torch.randperm(physical_pages, generator=generator, device=device)
     page_table = torch.full(
@@ -195,27 +212,35 @@ def make_inputs(scenario, dtype, device, seed=20261121):
         max(query_lengths),
         block_indices,
         max_seq_len,
+        *scales,
     )
 
 
 class QsaSelectPagedPrefillBenchmark(base.Benchmark):
+    #: Cache page width; the Ascend subclass overrides it with 192.
+    page_size = PAGE_SIZE
+
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
         self.shapes = QSA_PREFILL_SCENARIOS
         self.shape_desc = (
             "name, query lengths, maximum sequence length, physical pages, "
-            "table columns (H=4, D=128, page=196, block_topk=512)"
+            f"table columns (H=4, D=128, page={self.page_size}, block_topk=512)"
         )
 
     def get_input_iter(self, dtype):
         for scenario in self.shapes:
-            yield make_inputs(scenario, dtype, self.device)
+            yield make_inputs(scenario, dtype, self.device, page_size=self.page_size)
 
 
 @pytest.mark.qsa_select_paged_prefill
 @pytest.mark.skipif(
     not _HAS_VENDOR,
     reason=f"requires the vendor vLLM baseline: {_VENDOR_ERROR}".rstrip(": "),
+)
+@pytest.mark.skipif(
+    flaggems_vllm.device == "npu",
+    reason="CUDA/MUSA/MACA/PPU benchmark scenarios; the Ascend cases are below",
 )
 def test_qsa_select_paged_prefill_perf_bf16():
     bench = QsaSelectPagedPrefillBenchmark(
@@ -231,6 +256,10 @@ def test_qsa_select_paged_prefill_perf_bf16():
 @pytest.mark.skipif(
     not _HAS_VENDOR,
     reason=f"requires the vendor vLLM baseline: {_VENDOR_ERROR}".rstrip(": "),
+)
+@pytest.mark.skipif(
+    flaggems_vllm.device == "npu",
+    reason="CUDA/MUSA/MACA/PPU benchmark scenarios; the Ascend cases are below",
 )
 def test_qsa_select_paged_prefill_perf_fp8():
     bench = QsaSelectPagedPrefillBenchmark(
@@ -504,14 +533,25 @@ def _ascend_inputs(config, dtype, device):
     )
 
 
-class QSAPrefillAscendBenchmark(base.Benchmark):
+class QSAPrefillAscendBenchmark(QsaSelectPagedPrefillBenchmark):
+    page_size = ASCEND_PAGE_SIZE
+
     def set_shapes(self, shape_file_path=None):
-        self.shapes = ASCEND_CASES
-        self.shape_desc = "(num_requests, decode_query_len, compressed_columns)"
+        # The trace scenarios the other backends run, unchanged (page 192),
+        # followed by the packed-request / shared-pool cases that exercise the
+        # 16-row tile at small request lengths.
+        self.shapes = list(QSA_PREFILL_SCENARIOS) + list(ASCEND_CASES)
+        self.shape_desc = (
+            "trace scenarios (name, query lengths, max seq len, pages, table "
+            f"columns) + packed cases (requests, dql, columns), page={self.page_size}"
+        )
 
     def get_input_iter(self, dtype):
         for config in self.shapes:
-            yield _ascend_inputs(config, dtype, self.device)
+            if len(config) == 5:  # shared trace scenario
+                yield make_inputs(config, dtype, self.device, page_size=self.page_size)
+            else:  # (num_requests, decode_query_len, compressed_columns)
+                yield _ascend_inputs(config, dtype, self.device)
 
 
 @pytest.mark.qsa_select_paged_prefill
