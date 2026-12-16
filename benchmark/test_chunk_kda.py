@@ -26,6 +26,7 @@ shorter sequences and the 32-head EP-sharded variant.
 """
 
 import importlib
+import inspect
 import os
 
 import pytest
@@ -81,6 +82,18 @@ RCP_LN2 = 1.4426950408889634
 # layout, so only follow the wide-chunk rule when this build resolves to MUSA.
 _MUSA_CUMULATIVE_G = "mthreads" in getattr(
     gems.chunk_kda_fwd_with_cumulative_g, "__module__", ""
+)
+
+
+# Every entry in this file is also a perf entry of the six-platform matrix
+# (NVIDIA, Ascend, Hygon, MetaX, MThreads, T-Head).  A backend with no tuned KDA
+# implementation runs the generic Triton fallback from ``flaggems_vllm.ops.FLA``;
+# that path still has to be correct (tests/test_FLA/test_chunk_kda.py covers
+# it), but timing the fallback against a vendor kernel or an H100 baseline
+# measures the fallback, not the platform, so the performance table is skipped
+# there instead of being scored.
+_PERF_TRACKED_VENDORS = frozenset(
+    {"nvidia", "ascend", "hygon", "metax", "mthreads", "thead"}
 )
 
 
@@ -254,6 +267,18 @@ _BASELINE_SHAPE_SUBSTITUTES = {
 class _KdaBenchmark(base.Benchmark):
     """Rows come from the ``chunk_kda`` block of ``benchmark/core_shapes.yaml``."""
 
+    def run(self):
+        self._prepare_row_source()
+        return super().run()
+
+    def _prepare_row_source(self):
+        """Pick the reference row for this backend before any timing happens."""
+        if base.vendor_name not in _PERF_TRACKED_VENDORS:
+            pytest.skip(
+                f"{base.vendor_name} runs the generic Triton KDA implementation;"
+                " its performance is not tracked"
+            )
+
     def set_shapes(self, shape_file_path=None):
         super().set_shapes(shape_file_path)
         # A --shape_file without a ``chunk_kda`` block loads the generic default
@@ -274,6 +299,16 @@ class _KdaBenchmark(base.Benchmark):
         drops rows outright for a one-off rerun.
         """
         substitutes = _BASELINE_SHAPE_SUBSTITUTES.get(base.vendor_name, {})
+        if os.environ.get("FGV_BASELINE_SOURCE", "").strip().lower() in (
+            "nvidia",
+            "nv",
+            "h100",
+        ):
+            # The substitutions exist because the *vendor* baseline cannot run
+            # those rows (shared-memory limit, non-finite values); the H100 ruler
+            # has no such limitation, and the H100 baseline table carries no
+            # entries for the substituted tiles.  Keep the production tiles.
+            substitutes = {}
         resolved = []
         swapped = []
         for shape in shapes:
@@ -413,8 +448,21 @@ def test_chunk_kda_fwd_with_cumulative_g():
 
 @pytest.mark.chunk_kda_with_fused_gate_fwd
 def test_chunk_kda_with_fused_gate_fwd():
+    kda = _vllm_kda()
+    # Only vendors whose signature accepts it get the bounded keyword:
+    # Ascend/Hygon do not expose ``lower_bound`` at all, and the MetaX vendor
+    # kernel trips ``maca.shfl.sync`` when it is forwarded.
+    _fused_kwargs = {}
+    if base.vendor_name != "metax":
+        try:
+            _params = inspect.signature(kda.chunk_kda_with_fused_gate_fwd).parameters
+        except (TypeError, ValueError):
+            _params = {}
+        if "lower_bound" in _params:
+            _fused_kwargs["lower_bound"] = -5.0
+
     def _official(q, k, v, raw_g, raw_beta, a_log, g_bias, scale, h0):
-        return _vllm_kda().chunk_kda_with_fused_gate_fwd(
+        return kda.chunk_kda_with_fused_gate_fwd(
             q,
             k,
             v,
@@ -425,7 +473,7 @@ def test_chunk_kda_with_fused_gate_fwd():
             scale,
             h0,
             False,
-            lower_bound=-5.0,
+            **_fused_kwargs,
         )
 
     def _gems(q, k, v, raw_g, raw_beta, a_log, g_bias, scale, h0):
@@ -455,13 +503,29 @@ def test_chunk_kda_with_fused_gate_fwd():
 @pytest.mark.fused_kda_gate_beta
 def test_fused_kda_gate_beta():
     kda = _vllm_kda()
-    beta_fn = getattr(kda, "_fused_kda_gate_beta", None)
-    if beta_fn is None:
-        pytest.skip("installed vLLM has no fused gate+beta kernel")
+    # ``getattr`` would trigger the namespace skip hook, which is exactly the
+    # "no data" behaviour this case is meant to avoid; ask the namespace for
+    # a plain lookup instead.
+    beta_fn = kda.get("_fused_kda_gate_beta")
+    torch_op = (
+        (lambda g4, raw_beta, a_log: beta_fn(g4, raw_beta, a_log, None, -5.0))
+        if beta_fn is not None
+        else None
+    )
+    if torch_op is None:
+        # The CI image ships vLLM 0.32, which has the fused gate+beta kernel;
+        # older images (0.24) do not.  Time and record the FlagGems row there
+        # anyway (no skip): without a vendor baseline the table reports the
+        # latency only, so drop the inherited base file for this benchmark.
+        print(
+            "chunk_kda benchmark: installed vLLM has no fused gate+beta"
+            " kernel; recording the FlagGems latency without a baseline"
+        )
+        base.Config.base_data = None
 
     bench = _GateBenchmark(
         op_name="fused_kda_gate_beta",
-        torch_op=lambda g4, raw_beta, a_log: beta_fn(g4, raw_beta, a_log, None, -5.0),
+        torch_op=torch_op,
         gems_op=lambda g4, raw_beta, a_log: gems.fused_kda_gate_beta(
             g4, raw_beta, a_log, None, -5.0
         ),

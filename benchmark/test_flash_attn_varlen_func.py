@@ -489,18 +489,18 @@ def flash_attn_varlen_thead(*args, **kwargs):
         max_kv_len,
         cu_seqlens_k,
         seqused_k,
-        _,
+        q_v,
         dropout_p,
         scale,
         causal,
         window_size,
         soft_cap,
         alibi_slopes,
-        _,
+        deterministic,
         return_attn_probs,
         block_tables,
         return_softmax_lse,
-        _,
+        out,
         *_,
     ) = args
 
@@ -511,23 +511,31 @@ def flash_attn_varlen_thead(*args, **kwargs):
             "PPU native benchmark requires inference without ALiBi"
         )
 
-    from flash_attn_interface import flash_attn_with_kvcache
+    from vllm_sail.attention.flash_attn.flash_attn_interface import (
+        flash_attn_varlen_func,
+    )
 
-    return flash_attn_with_kvcache(
+    kwargs["fa_version"] = 3
+    kwargs["num_splits"] = 0
+    return flash_attn_varlen_func(
         query,
         key_cache,
         value_cache,
-        cache_seqlens=seqused_k,
-        page_table=block_tables,
+        seqused_k=seqused_k,
+        block_table=block_tables,
         cu_seqlens_q=cu_query_lens,
+        cu_seqlens_k=cu_seqlens_k,
         max_seqlen_q=max_query_len,
         max_seqlen_k=max_kv_len,
+        q_v=q_v,
         softmax_scale=scale,
         causal=causal,
         window_size=tuple(window_size),
         softcap=soft_cap,
-        num_splits=0,
+        deterministic=deterministic,
         return_softmax_lse=return_softmax_lse,
+        out=out,
+        **kwargs,
     )
 
 
@@ -598,12 +606,12 @@ def flash_attn_varlen_mthreads(*args, **kwargs):
         cu_seqlens_k,
         seqused_k,
         q_v,
-        _,
+        dropout_p,
         scale,
         causal,
         window_size,
         soft_cap,
-        _,
+        alibi_slopes,
         deterministic,
         return_attn_probs,
         block_tables,
@@ -612,9 +620,15 @@ def flash_attn_varlen_mthreads(*args, **kwargs):
         *_,
     ) = args
 
-    from flash_attn_interface import flash_attn_varlen_func
+    if dropout_p or return_attn_probs or alibi_slopes is not None:
+        raise NotImplementedError(
+            "MATE native benchmark requires inference without ALiBi"
+        )
+
+    from mate.mha_interface import flash_attn_varlen_func
 
     kwargs.pop("fa_version", None)
+    kwargs["learnable_sink"] = kwargs.pop("s_aux", None)
     return flash_attn_varlen_func(
         query,
         key_cache,
@@ -630,8 +644,7 @@ def flash_attn_varlen_mthreads(*args, **kwargs):
         window_size=window_size,
         softcap=soft_cap,
         deterministic=deterministic,
-        return_attn_probs=return_attn_probs,
-        block_table=block_tables,
+        page_table=block_tables,
         return_softmax_lse=return_softmax_lse,
         out=out,
         **kwargs,
