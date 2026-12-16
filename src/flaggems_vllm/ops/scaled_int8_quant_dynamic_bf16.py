@@ -21,6 +21,10 @@ def scaled_int8_quant_dynamic_bf16(
     inverse scale overflows. A zero row has zero scale. FP32 scales may
     differ from correctly rounded division by the reciprocal approximation.
 
+    Callers must ensure all input values are finite. The operator does
+    not scan for NaN or infinity to avoid synchronizing the device.
+    Results for non-finite inputs are undefined.
+
     This opt-in operator requires the Triton MACA target.
     """
     if runtime.device.vendor_name != "metax":

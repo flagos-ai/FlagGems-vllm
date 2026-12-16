@@ -67,6 +67,25 @@ def test_scaled_int8_quant_dynamic_bf16(rows, width, strided):
 
 @pytest.mark.scaled_int8_quant_dynamic_bf16
 @pytest.mark.skipif(not _METAX, reason="requires a MetaX GPU")
+def test_scaled_int8_quant_dynamic_bf16_large_finite_rows():
+    # Above 2**126 the reciprocal of the row maximum is subnormal in FP32.
+    peaks = torch.tensor(
+        [1e37, 2.0**126, 1e38, 3e38, torch.finfo(torch.bfloat16).max],
+        dtype=torch.bfloat16,
+    )[:, None]
+    # Round each signed half-code threshold to BF16, including the exact
+    # half-peak tie at +/-63.5. Divide first to avoid overflowing FP32.
+    fractions = (torch.arange(127, dtype=torch.float32) + 0.5) / 127.0
+    near_ties = (peaks.float() * fractions).bfloat16()
+    values = torch.cat((peaks, -peaks, near_ties, -near_ties), dim=1)
+    assert torch.isfinite(values).all()
+    values = values.cuda()
+    codes, scales = flaggems_vllm.scaled_int8_quant_dynamic_bf16(values)
+    _check_native(values, codes, scales)
+
+
+@pytest.mark.scaled_int8_quant_dynamic_bf16
+@pytest.mark.skipif(not _METAX, reason="requires a MetaX GPU")
 def test_scaled_int8_quant_dynamic_bf16_graph_replay_and_tiny_rows():
     values = _test_input(129, 256, 42)
     quantize = flaggems_vllm.scaled_int8_quant_dynamic_bf16
@@ -95,6 +114,8 @@ def test_scaled_int8_quant_dynamic_bf16_empty_and_invalid():
     assert codes.shape == (0, 256) and scales.shape == (0, 1)
     with pytest.raises(ValueError, match="width"):
         quantize(empty[:, :0])
+    with pytest.raises(ValueError, match="width"):
+        quantize(empty.new_empty((0, 16385)))
     with pytest.raises(ValueError, match="matrix"):
         quantize(empty.reshape(0))
     with pytest.raises(ValueError, match="BF16"):
