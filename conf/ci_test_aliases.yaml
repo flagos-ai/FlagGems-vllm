@@ -65,5 +65,3 @@ fused_marlin_moe_w8a16: test_fused_marlin_moe
 pad_trailing_draft_slots: test_speculator
 
 paged_scatter_triton: test_paged_scatter
-
-supports_deterministic_ragged_topk: deterministic_ragged_topk

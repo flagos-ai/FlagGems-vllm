@@ -78,250 +78,6 @@ def _radix_topk(
         tl.store(O + row * K + q, idx.to(tl.int32), mask=q < K)
 
 
-def radix_ragged_topk(logits, lengths, output, k):
-    """Internal MetaX implementation after shared host-contract validation.
-
-    Fixed MetaX configurations selected by full-call measurements. NVIDIA
-    autotuning is inapplicable to this vendor-only implementation.
-    """
-    logger.debug("GEMS_METAX DETERMINISTIC_RAGGED_TOPK TLE_RADIX")
-    if output.numel() == 0:
-        return None
-    if k == 512 and (
-        logits.shape[0] <= 64
-        and logits.shape[1] >= 4096
-        and (
-            logits.shape[1] <= 8192 or logits.shape[0] <= 8 or logits.shape[1] == 12672
-        )
-    ):
-        fixed = logits.shape[1] <= 8192 or (
-            logits.shape[0] <= 8
-            and (
-                logits.shape[1] <= 12672
-                or (logits.shape[0] == 1 and logits.shape[1] <= 16896)
-            )
-        )
-        sample = 1024 if logits.shape[1] == 8192 else 512
-        wide = logits.shape[1] > 16896
-        aligned = (
-            logits.shape[1] == 32768
-            and logits.stride(0) == 32768
-            and all((t.data_ptr() % 16 == 0 for t in (logits, lengths, output)))
-        )
-        warps = 16 if wide and (not aligned) else 8
-        return fused_stream_topk(
-            logits,
-            lengths,
-            output,
-            k,
-            tile=4096 if fixed else 8192,
-            cap=1024 if fixed else 2048,
-            warps=warps,
-            sample=sample,
-            partial=logits.shape[1] == 12672 and logits.shape[0] > 8,
-        )
-    if (
-        k == 512
-        and logits.shape[0] <= 128
-        and (
-            logits.shape[1] > 8192
-            or (logits.shape[1] == 8192 and 8 <= logits.shape[0] <= 64)
-        )
-    ):
-        return stream_topk(
-            logits,
-            lengths,
-            output,
-            k,
-            sample=(
-                1024
-                if logits.shape[1] == 32768 and 16 <= logits.shape[0] <= 64
-                else 512
-            ),
-        )
-    _radix_topk[logits.shape[0],](
-        logits,
-        lengths,
-        output,
-        logits.stride(0),
-        logits.shape[1],
-        k,
-        triton.next_power_of_2(max(logits.shape[1], k)),
-        8,
-        1024,
-        num_warps=4 if logits.shape[1] <= 8192 else 16,
-    )
-    return None
-
-
-@triton.jit
-def _stream_candidates(
-    X,
-    L,
-    T,
-    C,
-    S: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    TILE: tl.constexpr,
-    CAP: tl.constexpr,
-    SAMPLE: tl.constexpr,
-    COFF: tl.constexpr = 0,
-):
-    row = tl.program_id(0).to(tl.int64)
-    length = tl.minimum(tl.maximum(tl.load(L + row), 0), N)
-    count = tl.full((), 0, tl.int32)
-    if length > K:
-        sj = tl.arange(0, SAMPLE)
-        sid = sj * length // SAMPLE
-        sv = tl.load(X + row * S + sid)
-        sv = tl.where(sv == 0.0, 0.0, sv)
-        sv = tl.where(sv != sv, float("nan"), sv)
-        sk = (_pack_val_idx_fp32(sv, sid) >> 32).to(tl.uint32)
-        sk = tl.sort(sk, descending=True)
-        target = (K + CAP) // 2
-        rank = tl.minimum(target * SAMPLE // length, SAMPLE - 1)
-        pivot = tl.sum(tl.where(sj == rank, sk, 0), 0)
-        j = tl.arange(0, TILE)
-        attempt = 0
-        running = True
-        while (attempt < 3) & running:
-            count = tl.full((), 0, tl.int32)
-            stop = tl.where(length == N, N // TILE, tl.cdiv(length, TILE))
-            for start in range(stop):
-                idx = start * TILE + j
-                v = tl.load(X + row * S + idx, mask=idx < length, other=0.0)
-                v = tl.where(v == 0.0, 0.0, v)
-                v = tl.where(v != v, float("nan"), v)
-                score = (_pack_val_idx_fp32(v, idx) >> 32).to(tl.uint32)
-                take = (idx < length) & (score >= pivot)
-                local = tl.cumsum(take.to(tl.int32), 0) - 1
-                tile_count = tl.sum(take.to(tl.int32), 0)
-                pos = count + local
-                tl.store(T + row * CAP + pos, idx, mask=take & (pos < CAP))
-                count += tile_count
-            if N % TILE != 0:
-                if length == N:
-                    tail_j = tl.arange(0, triton.next_power_of_2(N % TILE))
-                    tail_idx = N // TILE * TILE + tail_j
-                    tail_v = tl.load(
-                        X + row * S + tail_idx, mask=tail_idx < length, other=0.0
-                    )
-                    tail_v = tl.where(tail_v == 0.0, 0.0, tail_v)
-                    tail_v = tl.where(tail_v != tail_v, float("nan"), tail_v)
-                    tail_score = (_pack_val_idx_fp32(tail_v, tail_idx) >> 32).to(
-                        tl.uint32
-                    )
-                    tail_take = (tail_idx < length) & (tail_score >= pivot)
-                    tail_local = tl.cumsum(tail_take.to(tl.int32), 0) - 1
-                    tail_tile_count = tl.sum(tail_take.to(tl.int32), 0)
-                    tail_pos = count + tail_local
-                    tl.store(
-                        T + row * CAP + tail_pos,
-                        tail_idx,
-                        mask=tail_take & (tail_pos < CAP),
-                    )
-                    count += tail_tile_count
-            accepted = (count >= K) & (count <= CAP)
-            delta = (target - count) * SAMPLE // length
-            delta = tl.where(delta == 0, tl.where(count < K, 1, -1), delta)
-            rank = tl.minimum(tl.maximum(rank + delta, 0), SAMPLE - 1)
-            new_pivot = tl.sum(tl.where(sj == rank, sk, 0), 0)
-            running = ~accepted & (new_pivot != pivot)
-            pivot = new_pivot
-            attempt += 1
-    tl.store(C + COFF + row, count)
-
-
-@triton.jit
-def _finish(
-    X,
-    L,
-    T,
-    C,
-    O,
-    S: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    CAP: tl.constexpr,
-    B: tl.constexpr,
-    COFF: tl.constexpr = 0,
-):
-    row = tl.program_id(0).to(tl.int64)
-    length = tl.minimum(tl.maximum(tl.load(L + row), 0), N)
-    q = tl.arange(0, CAP)
-    if length <= K:
-        tl.store(O + row * K + q, tl.where(q < length, q, -1), mask=q < K)
-    else:
-        count = tl.load(C + COFF + row)
-        if (count >= K) & (count <= CAP):
-            index_buffer = tle.gpu.alloc((CAP,), tl.int32, nv_mma_shared_layout=False)
-            tle.gpu.copy(
-                T + row * CAP + q, index_buffer, (CAP,), mask=q < count, other=0
-            )
-            tl.debug_barrier()
-            idx = tl.load(tle.gpu.local_ptr(index_buffer, (q,)))
-            v = tl.load(X + row * S + idx, mask=q < count, other=0.0)
-            v = tl.where(v == 0.0, 0.0, v)
-            v = tl.where(v != v, float("nan"), v)
-            keys = _pack_val_idx_fp32(v, idx)
-            keys = tl.where(q < count, keys, tl.full((CAP,), 0, tl.uint64))
-            keys = tl.sort(keys, descending=True)
-            _, ids = _unpack_val_idx_fp32(keys)
-            tl.store(O + row * K + q, ids.to(tl.int32), mask=q < K)
-        else:
-            _radix_topk(X, L, O, S, N, K, B, 8, 1024)
-
-
-def stream_topk(
-    logits,
-    lengths,
-    output,
-    k,
-    *,
-    tile=8192,
-    warps=8,
-    cap=2048,
-    sample=512,
-    finish_warps=8,
-):
-    finish_warps = 16 if logits.shape[1] > 16896 else finish_warps
-    tmp = torch.empty(
-        (logits.shape[0] * (cap + 1),), device=logits.device, dtype=torch.int32
-    )
-    counts = tmp
-    coff = logits.shape[0] * cap
-    _stream_candidates[logits.shape[0],](
-        logits,
-        lengths,
-        tmp,
-        counts,
-        logits.stride(0),
-        logits.shape[1],
-        k,
-        tile,
-        cap,
-        sample,
-        COFF=coff,
-        num_warps=warps,
-    )
-    _finish[logits.shape[0],](
-        logits,
-        lengths,
-        tmp,
-        counts,
-        output,
-        logits.stride(0),
-        logits.shape[1],
-        k,
-        cap,
-        triton.next_power_of_2(max(logits.shape[1], k)),
-        COFF=coff,
-        num_warps=finish_warps,
-    )
-    return None
-
-
 @triton.jit
 def _score_key32(v, idx):
     v = tl.where(v == 0.0, 0.0, v)
@@ -472,26 +228,6 @@ def _fused_stream_topk(
             _radix_topk(X, L, O, S, N, K, B, 8, 1024)
 
 
-def fused_stream_topk(
-    x, lengths, output, k, *, tile=8192, cap=2048, sample=512, warps=8, partial=False
-):
-    _fused_stream_topk[x.shape[0],](
-        x,
-        lengths,
-        output,
-        x.stride(0),
-        x.shape[1],
-        k,
-        tile,
-        cap,
-        sample,
-        triton.next_power_of_2(max(x.shape[1], k)),
-        num_warps=warps,
-        PARTIAL=partial,
-    )
-    return None
-
-
 @triton.jit
 def _wide_topk_tiles(
     X,
@@ -604,10 +340,10 @@ def wide_ragged_topk(logits, lengths, output, k):
     rows, columns = logits.shape
     if not rows:
         return None
-    # A C20 graph can contain both short and genuinely long requests.
-    # Dispatch on-device so short rows keep the established narrow TLE path
-    # and longer rows keep exact 32-bit index merging.
-    short_limit = 12672 if rows == 20 else 0
+    # Each graph can contain both short and genuinely long requests.
+    # Short rows use one bounded exact selector, independently of batch size.
+    # Longer rows retain exact 32-bit index merging, selected on the device.
+    short_limit = 8192
     if short_limit:
         _fused_stream_topk[(rows,)](
             logits,
@@ -616,11 +352,11 @@ def wide_ragged_topk(logits, lengths, output, k):
             logits.stride(0),
             short_limit,
             k,
+            4096,
+            1024,
+            1024,
             8192,
-            2048,
-            512,
-            16384,
-            PARTIAL=True,
+            PARTIAL=False,
             ONLY_WITHIN_WIDTH=True,
             num_warps=8,
         )

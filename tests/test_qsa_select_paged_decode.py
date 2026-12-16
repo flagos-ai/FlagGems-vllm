@@ -228,7 +228,7 @@ def make_inputs(
 @torch.no_grad()
 def reference_scores(args):
     """Return fp32 scores, including dequantization for scaled int8 inputs."""
-    (q, k_cache, page_table, visible_blocks, _, _, decode_query_len, _) = args[:8]
+    q, k_cache, page_table, visible_blocks, _, _, decode_query_len, _ = args[:8]
     q_scale = args[8] if len(args) > 8 else None
     k_scale = args[9] if len(args) > 8 else None
     rows, _, head_dim = q.shape
@@ -1615,3 +1615,165 @@ def test_ascend_decode_grouped_fp32_keeps_near_tie_order(monkeypatch, manual_syn
             assert torch.equal(sel.sort().values, expected), row
     finally:
         mod._scratch_reset()
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax", reason="MetaX QSA exact selection"
+)
+@pytest.mark.parametrize(
+    "rows,width,short", [(1, 262944, False), (8, 262944, True), (20, 262944, False)]
+)
+def test_metax_internal_exact_topk_entry_graph(rows, width, short, monkeypatch):
+    import importlib
+    import math
+
+    internal = importlib.import_module(
+        "flaggems_vllm.runtime.backend._metax.ops._qsa_topk"
+    )
+    calls = []
+    original = internal._select
+
+    def traced(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(internal, "_select", traced)
+    torch.manual_seed(382)
+    q = torch.randn(rows, 4, 128, device=device, dtype=torch.bfloat16) * 0.1
+    cache = torch.randn(96, 264, 1, 128, device=device, dtype=torch.bfloat16) * 0.1
+    table = torch.full(
+        (rows, (width + 263) // 264), -1, device=device, dtype=torch.int32
+    )
+    table[:, :96] = torch.arange(96, device=device, dtype=torch.int32)
+    lengths = torch.full(
+        (rows,), 313 if short else 7680, device=device, dtype=torch.int32
+    )
+    out = torch.empty(rows, 512, device=device, dtype=torch.int32)
+
+    def run():
+        qsa_select_paged_decode(q, cache, table, lengths, 2048, 4, 1, out)
+
+    score_mod = importlib.import_module(
+        "flaggems_vllm.ops.qwen4.qsa_select_paged_decode"
+    )
+    workspace = score_mod._get_logits(rows, table.shape[1] * 264, q.device)
+    workspace.fill_(float("nan"))
+
+    def check():
+        max_visible = int(lengths.max().item())
+        actual_scores = workspace[:, :max_visible].cpu()
+        fp64 = torch.einsum(
+            "rhd,nd->rhn",
+            q.cpu().double(),
+            cache.cpu().reshape(-1, 128).double(),
+        ).clamp_min(0).sum(1) / math.sqrt(128)
+        expected = torch.full((rows, 512), -1, dtype=torch.int32)
+        for row, length in enumerate(lengths.cpu().tolist()):
+            torch.testing.assert_close(
+                actual_scores[row, :length],
+                fp64[row, :length].float(),
+                atol=2e-6,
+                rtol=2e-5,
+            )
+            if length <= 512:
+                expected[row, :length] = torch.arange(length, dtype=torch.int32)
+            else:
+                expected[row] = torch.argsort(
+                    actual_scores[row, :length], descending=True, stable=True
+                )[:512].int()
+        assert torch.equal(out.cpu(), expected)
+
+    run()
+    assert calls, "public QSA entry did not reach the internal selector"
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for phase in range(2):
+        q.normal_(std=0.1)
+        lengths.copy_(
+            torch.tensor(
+                [
+                    (
+                        [0, 511, 512, 513, 8191, 8192, 8193, 12672, 12673, 20517][
+                            (r + phase) % 10
+                        ]
+                    )
+                    for r in range(rows)
+                ],
+                device=device,
+                dtype=torch.int32,
+            )
+        )
+        workspace.fill_(float("nan"))
+        graph.replay()
+        check()
+    # Complete ties: ascending ID; values remain unchanged across replay.
+    q.zero_()
+    lengths.fill_(7680)
+    graph.replay()
+    if not short:
+        assert torch.equal(
+            out, torch.arange(512, device=device, dtype=torch.int32).expand(rows, -1)
+        )
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX QSA dispatch")
+@pytest.mark.parametrize("mode", ["narrow", "no_tle", "k1024"])
+def test_metax_qsa_existing_legacy_dispatch(mode, monkeypatch):
+    import importlib
+
+    mod = importlib.import_module("flaggems_vllm.ops.qwen4.qsa_select_paged_decode")
+    cap = importlib.import_module("flaggems_vllm.runtime.backend._metax.ops._qsa_topk")
+    if mode == "no_tle":
+        monkeypatch.setattr(cap, "has_triton_tle_attrs", lambda attrs: False)
+    calls = []
+    legacy = mod._persistent_topk_impl
+
+    def traced(*args):
+        calls.append(1)
+        return legacy(*args)
+
+    monkeypatch.setattr(mod, "_persistent_topk_impl", traced)
+    k = 1024 if mode == "k1024" else 512
+    width = 32 if mode == "narrow" else 996
+    q = torch.randn(2, 4, 128, device=device, dtype=torch.bfloat16)
+    cache = torch.randn(4, 264, 1, 128, device=device, dtype=torch.bfloat16)
+    table = torch.zeros(2, width, device=device, dtype=torch.int32)
+    lengths = torch.full((2,), 313, device=device, dtype=torch.int32)
+    out = torch.empty(2, k, device=device, dtype=torch.int32)
+    qsa_select_paged_decode(q, cache, table, lengths, k * 4, 4, 1, out)
+    assert calls, "existing non-target provider was not selected"
+    assert torch.equal(
+        out[:, :313].sort(1).values,
+        torch.arange(313, device=device, dtype=torch.int32).expand(2, -1),
+    )
+    assert torch.equal(out[:, 313:], torch.full_like(out[:, 313:], -1))
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX QSA dispatch")
+def test_metax_qsa_existing_execution_error_no_retry(monkeypatch):
+    import importlib
+
+    mod = importlib.import_module("flaggems_vllm.ops.qwen4.qsa_select_paged_decode")
+    internal = importlib.import_module(
+        "flaggems_vllm.runtime.backend._metax.ops._qsa_topk"
+    )
+
+    def failed(logits, lengths, output, k):
+        output.fill_(-23)
+        raise RuntimeError("selection execution failed")
+
+    def forbidden(*args):
+        raise AssertionError("retry after execution")
+
+    monkeypatch.setattr(internal, "_select", failed)
+    monkeypatch.setattr(mod, "_persistent_topk_impl", forbidden)
+    q = torch.zeros(1, 4, 128, device=device, dtype=torch.bfloat16)
+    cache = torch.zeros(1, 264, 1, 128, device=device, dtype=torch.bfloat16)
+    table = torch.zeros(1, 996, device=device, dtype=torch.int32)
+    lengths = torch.tensor([200], device=device, dtype=torch.int32)
+    out = torch.empty(1, 512, device=device, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="selection execution failed"):
+        qsa_select_paged_decode(q, cache, table, lengths, 2048, 4, 1, out)
+    assert torch.equal(out, torch.full_like(out, -23))

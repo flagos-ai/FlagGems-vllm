@@ -128,7 +128,6 @@ from flaggems_vllm.runtime.backend._metax.ops.split_kv_compress_norm_rope_insert
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
 
-from .deterministic_ragged_topk import deterministic_ragged_topk
 from .qsa_sparse_paged_attention import qsa_sparse_paged_attention
 
 __all__ = [
@@ -137,7 +136,6 @@ __all__ = [
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
-    "deterministic_ragged_topk",
     "dsv41_o_proj",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",

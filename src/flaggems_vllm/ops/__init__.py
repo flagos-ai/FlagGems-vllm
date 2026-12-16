@@ -13,10 +13,6 @@
 # limitations under the License.
 
 # isort: off
-from flaggems_vllm.ops.deterministic_ragged_topk import (
-    deterministic_ragged_topk,
-    supports_deterministic_ragged_topk,
-)
 from flaggems_vllm.ops.moe_unpermute import moe_unpermute
 from flaggems_vllm.ops.mamba_mixer2 import mamba_mixer2, mamba_mixer2_forward
 from flaggems_vllm.ops.moe_permute import (
@@ -230,7 +226,6 @@ from flaggems_vllm.ops.qwen4 import (
     qwen4_vendor_qsa_mqa_paged,
     qwen4_vendor_store_qsa_rows,
     qsa_prepare,
-    qsa_prefill_logits,
     qsa_select_paged_decode,
 )
 from flaggems_vllm.ops.lora_shrink import lora_shrink
@@ -424,7 +419,6 @@ __all__ = [
     "cutlass_scaled_mm",
     "deep_gemm_fp8_o_proj",
     "dequantize_and_gather_k_cache",
-    "deterministic_ragged_topk",
     "dgeglu",
     "dispatch_fused_moe_kernel",
     "draft_watermarking_mask",
@@ -576,7 +570,6 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_compress_norm_mrope_store_groups",
     "qsa_mqa_paged",
-    "qsa_prefill_logits",
     "qsa_prepare",
     "qsa_select_paged_decode",
     "qsa_sparse_paged_attention",
@@ -621,7 +614,6 @@ __all__ = [
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "stage_deepseek_v4_mega_moe_inputs",
     "SUPPORTED_FP8_DTYPE",
-    "supports_deterministic_ragged_topk",
     "swiglu",
     "top_k_per_row_decode",
     "top_k_per_row_prefill",

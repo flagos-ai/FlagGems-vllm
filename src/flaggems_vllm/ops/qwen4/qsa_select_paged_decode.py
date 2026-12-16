@@ -187,6 +187,19 @@ def _persistent_topk_impl(logits, visible_blocks, block_indices, block_topk):
         )
 
 
+def _metax_topk_impl(logits, visible_blocks, block_indices, block_topk):
+    from flaggems_vllm.runtime.backend._metax.ops._qsa_topk import _select, _supports
+
+    with torch_device_fn.device(logits.device):
+        if logits.shape[1] > 32768 and _supports(
+            logits, visible_blocks, block_indices, block_topk
+        ):
+            return _select(logits, visible_blocks, block_indices, block_topk)
+        # Select before launch; errors from either execution path propagate.
+        _check_persistent_topk()
+        return _persistent_topk_impl(logits, visible_blocks, block_indices, block_topk)
+
+
 def _thead_topk(logits, visible_blocks, block_indices, block_topk):
     rows = logits.shape[0]
     columns = logits.shape[1]
@@ -281,10 +294,24 @@ def _score_impl(spec, q, k_cache, page_table, visible_blocks, decode_query_len):
 
     with torch_device_fn.device(q.device):
         if spec.score_kind == "ew":
-            tiles = triton.cdiv(columns, _SCORE_BLOCK_N)
+            logical_tiles = triton.cdiv(columns, _SCORE_BLOCK_N)
+            # A wide 1M-capacity table need not launch a CTA for every hidden
+            # column. Each MetaX CTA scans visible tiles at a fixed stride.
+            persistent_tiles = spec.name == "MetaX" and columns > 32768
+            tiles = min(logical_tiles, 32) if persistent_tiles else logical_tiles
             row_progs = min(rows, max(1, 32768 // tiles))
             score_divisor = float(q.shape[2] ** 0.5) if spec.scale_scores else 1.0
-            _qsa_mqa_paged_score_ew_kernel[(row_progs * tiles,)](
+            score_kernel = (
+                _qsa_mqa_paged_score_ew_visible_kernel
+                if persistent_tiles
+                else _qsa_mqa_paged_score_ew_kernel
+            )
+            extra = (
+                {"PERSISTENT_TILES": True, "LOGICAL_TILES": logical_tiles}
+                if persistent_tiles
+                else {}
+            )
+            score_kernel[(row_progs * tiles,)](
                 q,
                 k_cache,
                 page_table,
@@ -310,6 +337,7 @@ def _score_impl(spec, q, k_cache, page_table, visible_blocks, decode_query_len):
                 NUM_TILES=tiles,
                 ROW_PROGS=row_progs,
                 num_warps=_SCORE_NUM_WARPS,
+                **extra,
             )
             return logits
 
@@ -441,6 +469,169 @@ def _qsa_mqa_paged_score_ew_kernel(
                 mask=cols < columns,
             )
         else:
+            tl.store(
+                logits_ptr + row * stride_logits_row + cols,
+                tl.full((BLOCK_N,), -float("inf"), dtype=tl.float32),
+                mask=cols < columns,
+            )
+
+
+@triton.jit
+def _qsa_ew_score_tile(
+    q_ptr,
+    k_cache_ptr,
+    page_table_ptr,
+    logits_ptr,
+    row,
+    cols,
+    visible,
+    columns,
+    num_pages,
+    decode_query_len,
+    score_divisor,
+    stride_q_row,
+    stride_q_head,
+    stride_cache_block,
+    stride_cache_token,
+    stride_table_req,
+    stride_logits_row,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    dims = tl.arange(0, BLOCK_D)
+    request = row // decode_query_len
+    live = (cols < columns) & (cols < visible)
+    safe_page, page_offset, live = _paged_page_lookup(
+        page_table_ptr,
+        cols,
+        request,
+        live,
+        stride_table_req,
+        1,
+        num_pages,
+        PAGE_SIZE,
+        PAGE_TABLE_WIDTH,
+        True,
+    )
+    keys = tl.load(
+        k_cache_ptr
+        + safe_page[:, None] * stride_cache_block
+        + page_offset[:, None] * stride_cache_token
+        + dims[None, :],
+        mask=live[:, None] & (dims[None, :] < HEAD_DIM),
+        other=0.0,
+    ).to(tl.float32)
+    score = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for head in tl.static_range(0, NUM_HEADS):
+        query = tl.load(
+            q_ptr + row * stride_q_row + head * stride_q_head + dims,
+            mask=dims < HEAD_DIM,
+            other=0.0,
+        ).to(tl.float32)
+        dot = tl.sum(keys * query[None, :], axis=1)
+        score += tl.maximum(dot, 0.0)
+    tl.store(
+        logits_ptr + row * stride_logits_row + cols,
+        tl.where(live, score / score_divisor, -float("inf")),
+        mask=cols < columns,
+    )
+
+
+@triton.jit
+def _qsa_mqa_paged_score_ew_visible_kernel(
+    q_ptr,
+    k_cache_ptr,
+    page_table_ptr,
+    visible_blocks_ptr,
+    logits_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_cache_block,
+    stride_cache_token,
+    stride_table_req,
+    stride_logits_row,
+    columns,
+    num_rows,
+    num_pages,
+    decode_query_len,
+    score_divisor,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    NUM_TILES: tl.constexpr,
+    ROW_PROGS: tl.constexpr,
+    PERSISTENT_TILES: tl.constexpr = False,
+    LOGICAL_TILES: tl.constexpr = 0,
+) -> None:
+    pid = tl.program_id(0)
+    tile = pid % NUM_TILES
+    for row in range(pid // NUM_TILES, num_rows, ROW_PROGS):
+        visible = tl.load(visible_blocks_ptr + row)
+        if PERSISTENT_TILES:
+            end = tl.minimum(tl.cdiv(tl.maximum(visible, 0), BLOCK_N), LOGICAL_TILES)
+            for current in range(tile, end, NUM_TILES):
+                cols = current * BLOCK_N + tl.arange(0, BLOCK_N)
+                _qsa_ew_score_tile(
+                    q_ptr,
+                    k_cache_ptr,
+                    page_table_ptr,
+                    logits_ptr,
+                    row,
+                    cols,
+                    visible,
+                    columns,
+                    num_pages,
+                    decode_query_len,
+                    score_divisor,
+                    stride_q_row,
+                    stride_q_head,
+                    stride_cache_block,
+                    stride_cache_token,
+                    stride_table_req,
+                    stride_logits_row,
+                    PAGE_SIZE,
+                    PAGE_TABLE_WIDTH,
+                    NUM_HEADS,
+                    HEAD_DIM,
+                    BLOCK_N,
+                    BLOCK_D,
+                )
+        elif tile * BLOCK_N < visible:
+            cols = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+            _qsa_ew_score_tile(
+                q_ptr,
+                k_cache_ptr,
+                page_table_ptr,
+                logits_ptr,
+                row,
+                cols,
+                visible,
+                columns,
+                num_pages,
+                decode_query_len,
+                score_divisor,
+                stride_q_row,
+                stride_q_head,
+                stride_cache_block,
+                stride_cache_token,
+                stride_table_req,
+                stride_logits_row,
+                PAGE_SIZE,
+                PAGE_TABLE_WIDTH,
+                NUM_HEADS,
+                HEAD_DIM,
+                BLOCK_N,
+                BLOCK_D,
+            )
+        else:
+            cols = tile * BLOCK_N + tl.arange(0, BLOCK_N)
             tl.store(
                 logits_ptr + row * stride_logits_row + cols,
                 tl.full((BLOCK_N,), -float("inf"), dtype=tl.float32),
@@ -718,7 +909,10 @@ def _qsa_select_paged_decode(
     )
     if q.shape[0] == 0:
         return
-    spec.check_backend()
+    # MetaX chooses the narrow internal exact route or the existing provider
+    # after inspecting the actual logits metadata, before any TopK writes.
+    if spec.name != "MetaX":
+        spec.check_backend()
     logits = _score_impl(spec, q, k_cache, page_table, visible_blocks, decode_query_len)
     spec.topk(logits, visible_blocks, block_indices, block_topk)
 
@@ -735,7 +929,7 @@ _GENERIC_SPEC = _LaunchSpec(name="NVIDIA")
 _HYGON_SPEC = _LaunchSpec(name="Hygon", score_kind="ew", scale_scores=True)
 _METAX_SPEC = _LaunchSpec(
     name="MetaX",
-    topk=_persistent_topk_impl,
+    topk=_metax_topk_impl,
     check_backend=_check_persistent_topk,
     score_kind="ew",
     scale_scores=True,

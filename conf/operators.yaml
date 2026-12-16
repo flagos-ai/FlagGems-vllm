@@ -669,17 +669,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-- id: deterministic_ragged_topk
-  description: QSA ragged FP32 deterministic TopK with natural-order short prefixes.
-  for:
-  - None
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - Attention
-  stages:
-  - alpha: '5.5'
 - id: dgeglu
   description: 'Gaussian Error Gated Linear Unit with GELU activation instead of sigmoid
     function.
@@ -2872,17 +2861,6 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
-- id: qsa_prefill_logits
-  description: Unscaled paged QSA Prefill scoring into caller-owned chunk workspace.
-  for:
-  - vllm.models.qwen4_exp.nvidia.ops.qsa_indexer._prefill_logits
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - Attention
-  stages:
-  - alpha: '5.5'
 - id: qsa_prepare
   description: 'Horizontally-fused Qwen4Exp QSA prepare: Gemma RMSNorm and MRoPE for
     the
@@ -3425,17 +3403,6 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
-- id: supports_deterministic_ragged_topk
-  description: Host metadata capability query for the QSA deterministic ragged selector.
-  for:
-  - None
-  labels:
-  - metadata
-  - vLLM
-  kind:
-  - Utility
-  stages:
-  - alpha: '5.5'
 - id: swiglu
   description: Swish-Gated Linear Unit, a variant of GLU with the Swish activation
     function.
