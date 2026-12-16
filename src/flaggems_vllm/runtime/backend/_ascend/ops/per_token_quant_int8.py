@@ -70,7 +70,6 @@ def _quantize_rows_kernel(
     M: tl.constexpr,
     N: tl.constexpr,
     ROWS: tl.constexpr,
-    COLS: tl.constexpr,
     PERSISTENT: tl.constexpr,
     PACKED_HALF: tl.constexpr,
 ):
@@ -84,23 +83,12 @@ def _quantize_rows_kernel(
         first = pid
         last = pid + 1
 
-    # Non-power-of-two rows remain contiguous. Reduce aligned segments in
-    # parallel, then finish each row's max in the scalar scale loop.
-    if N < COLS and ROWS > 1:
-        CHUNK: tl.constexpr = N & -N
-    elif COLS > 8192 and PERSISTENT:
-        CHUNK: tl.constexpr = 4096
-    else:
-        CHUNK: tl.constexpr = COLS
-    PIECES: tl.constexpr = triton.cdiv(N, CHUNK)
-    offsets = tl.arange(0, ROWS * COLS)
+    offsets = tl.arange(0, ROWS * N)
     for tile in range(first, last):
         row = tile * ROWS
         base = row * N
         if M % ROWS:
             mask = offsets < tl.minimum(ROWS, M - row) * N
-        elif N < COLS:
-            mask = offsets < ROWS * N
         else:
             mask = True
 
@@ -108,33 +96,30 @@ def _quantize_rows_kernel(
         if values.dtype != tl.float16:
             values = values.to(tl.float32)
         values = tl.where(values == values, values, 0.0)
-        magnitudes = tl.abs(tl.reshape(values, (ROWS * COLS // CHUNK, CHUNK)))
+        magnitudes = tl.abs(tl.reshape(values, (ROWS, N)))
         # Keep the FP16 reduction in its input dtype. The maximum is one
         # of the input magnitudes, so no precision is lost.
         if values.dtype == tl.float16:
-            partials = tl.reduce(magnitudes, 1, _max_pair).to(tl.float32)
+            maxima = tl.reduce(magnitudes, 1, _max_pair).to(tl.float32)
         else:
-            partials = tl.max(magnitudes, 1)
-        q = dsa.to_tensor(
-            dsa.alloc([ROWS * COLS], tl.int8, mem_addr_space=dsa.ascend.UB)
-        )
+            maxima = tl.max(magnitudes, 1)
+        q = dsa.to_tensor(dsa.alloc([ROWS * N], tl.int8, mem_addr_space=dsa.ascend.UB))
         scale = dsa.to_tensor(
             dsa.alloc([ROWS], tl.float32, mem_addr_space=dsa.ascend.UB)
         )
         width = tl.full((), N, tl.int32)
-        pieces = tl.full((), PIECES, tl.int32)
         if PACKED_HALF:
             q, scale = tle_raw.call(
                 _quantize_half_tile,
-                [partials, width, pieces, values, q, scale],
-                output_indices=[4, 5],
+                [maxima, width, values, q, scale],
+                output_indices=[3, 4],
             )
         else:
             # Reuse the FP32 tile as scratch after the row reduction.
             q, scale, _ = tle_raw.call(
                 _quantize_tile,
-                [partials, width, pieces, q, scale, values.to(tl.float32)],
-                output_indices=[3, 4, 5],
+                [maxima, width, q, scale, values.to(tl.float32)],
+                output_indices=[2, 3, 4],
             )
         tl.store(q_ptr + base + offsets, q, mask)
         rows = row + tl.arange(0, ROWS)
@@ -262,7 +247,6 @@ def per_token_quant_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
                 m,
                 n,
                 ROWS=rows,
-                COLS=block,
                 PERSISTENT=tiles > cores,
                 PACKED_HALF=packed_half,
                 num_warps=1,

@@ -11,16 +11,10 @@ template <typename T> struct VectorView {
 };
 
 [aicore] __attribute__((always_inline)) float
-write_scale(VectorView<__ubuf__ float> *partials,
-            VectorView<__ubuf__ float> *scales, int64_t row, int32_t pieces) {
-  float maximum = 1e-10f;
-  for (int32_t piece = 0; piece < pieces; ++piece) {
-    const float partial =
-        partials->aligned[partials->offset +
-                          (row * pieces + piece) * partials->strides[0]];
-    if (partial > maximum)
-      maximum = partial;
-  }
+write_scale(VectorView<__ubuf__ float> *maxima,
+            VectorView<__ubuf__ float> *scales, int64_t row) {
+  const float value = maxima->aligned[maxima->offset + row * maxima->strides[0]];
+  const float maximum = value > 1e-10f ? value : 1e-10f;
   // Both divisions use scalar FP32 to keep the reference rounding.
   scales->aligned[scales->offset + row * scales->strides[0]] = maximum / 127.0f;
   return 127.0f / maximum;
@@ -50,7 +44,7 @@ narrow_span(__ubuf__ int8_t *output, __ubuf__ half *rounded,
 
 extern "C" [aicore]
 __attribute__((always_inline)) void _mlir_ciface_per_token_quant_tile(
-    VectorView<__ubuf__ float> *partials, int32_t columns, int32_t pieces,
+    VectorView<__ubuf__ float> *maxima, int32_t columns,
     VectorView<__ubuf__ int8_t> *output, VectorView<__ubuf__ float> *scales,
     VectorView<__ubuf__ float> *source, VectorView<__ubuf__ half> *work) {
   __ubuf__ float *scratch = source->aligned + source->offset;
@@ -61,7 +55,7 @@ __attribute__((always_inline)) void _mlir_ciface_per_token_quant_tile(
   constexpr int64_t kFp32Span = 255 * 64;
   pipe_barrier(PIPE_ALL);
   for (int64_t row = 0; row < rows; ++row) {
-    const float inverse = write_scale(partials, scales, row, pieces);
+    const float inverse = write_scale(maxima, scales, row);
     for (int64_t offset = 0; offset < columns; offset += kFp32Span) {
       const int64_t count =
           columns - offset < kFp32Span ? columns - offset : kFp32Span;
@@ -86,7 +80,7 @@ __attribute__((always_inline)) void _mlir_ciface_per_token_quant_tile(
 
 extern "C" [aicore]
 __attribute__((always_inline)) void _mlir_ciface_per_token_quant_half_tile(
-    VectorView<__ubuf__ float> *partials, int32_t columns, int32_t pieces,
+    VectorView<__ubuf__ float> *maxima, int32_t columns,
     VectorView<__ubuf__ half> *source, VectorView<__ubuf__ int8_t> *output,
     VectorView<__ubuf__ float> *scales, VectorView<__ubuf__ float> *work,
     VectorView<__ubuf__ half> *cast_work) {
@@ -109,7 +103,7 @@ __attribute__((always_inline)) void _mlir_ciface_per_token_quant_half_tile(
                   4);
     pipe_barrier(PIPE_V);
     for (int64_t row = 0; row < batch; ++row) {
-      const float inverse = write_scale(partials, scales, first + row, pieces);
+      const float inverse = write_scale(maxima, scales, first + row);
       multiply_span(scratch + row * columns, columns, inverse);
     }
     pipe_barrier(PIPE_V);
