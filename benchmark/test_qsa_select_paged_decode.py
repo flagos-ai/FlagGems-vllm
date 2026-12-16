@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
 import torch
+import triton
 
 import flaggems_vllm
 
@@ -495,3 +498,51 @@ def test_qsa_select_paged_decode_ascend_perf_int8():
     )
     bench.set_gems(flaggems_vllm.qsa_select_paged_decode)
     bench.run()
+
+
+def _c550_decode_inputs(shape, dtype, device):
+    rows, width = shape
+    q = torch.randn(rows, 4, 128, device=device, dtype=dtype) * 0.1
+    k = torch.randn(32, 264, 1, 128, device=device, dtype=dtype) * 0.1
+    pt = torch.full(
+        (rows, triton.cdiv(width, 264)), -1, device=device, dtype=torch.int32
+    )
+    pt[:, :30] = torch.arange(30, device=device, dtype=torch.int32)
+    lengths = torch.full((rows,), 7680, device=device, dtype=torch.int32)
+    out = torch.empty(rows, 512, device=device, dtype=torch.int32)
+    yield q, k, pt, lengths, 2048, 4, 1, out
+
+
+def _original_c550_decode(q, k, pt, lengths, topk, ratio, query_len, out):
+    mod = importlib.import_module("flaggems_vllm.ops.qwen4.qsa_select_paged_decode")
+    block_topk = mod._validate_inputs(
+        mod._METAX_SPEC, q, k, pt, lengths, topk, ratio, query_len, out
+    )
+    mod._check_persistent_topk()
+    logits = mod._score_impl(
+        replace(mod._METAX_SPEC, name="MetaX-original"), q, k, pt, lengths, query_len
+    )
+    mod._persistent_topk_impl(logits, lengths, out, block_topk)
+
+
+class _C550DecodeEntryBenchmark(QsaSelectPagedDecodeBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1, 8192), (8, 8192), (20, 8192), (20, 262944)]
+        self.shape_desc = "rows, compressed score capacity"
+
+    def qsa_input_fn(self, config, dtype, device):
+        return next(_c550_decode_inputs(config, dtype, device))
+
+
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax" or "C550" not in torch.cuda.get_device_name(),
+    reason="C550 production QSA layout",
+)
+@pytest.mark.qsa_select_paged_decode
+def test_qsa_select_paged_decode_c550_entry():
+    _C550DecodeEntryBenchmark(
+        op_name="qsa_select_paged_decode",
+        torch_op=_original_c550_decode,
+        gems_op=flaggems_vllm.qsa_select_paged_decode,
+        dtypes=[torch.bfloat16],
+    ).run()
