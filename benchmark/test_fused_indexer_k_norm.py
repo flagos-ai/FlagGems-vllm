@@ -16,23 +16,39 @@ Run with::
 """
 
 import gc
+import importlib
+import inspect
+import math
 
 import pytest
 import torch
-import torch.nn.functional as F
 
 import flaggems_vllm
 from benchmark import base, consts
 from benchmark.conftest import TEST_RESULTS, Config
+from tests.test_fused_indexer_k_norm import (
+    _assert_close,
+    _assert_fresh_contiguous,
+    cpu_fp64_oracle,
+)
 
-try:
-    from vllm.models.glm5next.common.attention import (
-        _fused_indexer_k_norm as _vllm_fused_indexer_k_norm,
-    )
 
-    _HAS_VLLM_INDEXER_K_NORM = True
-except ImportError:
-    _HAS_VLLM_INDEXER_K_NORM = False
+def _resolve_native():
+    errors = []
+    for namespace in ("common", "nvidia"):
+        module = f"vllm.models.glm5next.{namespace}.attention"
+        try:
+            op = importlib.import_module(module)._fused_indexer_k_norm
+            if not callable(op) or inspect.unwrap(op).__module__ != module:
+                raise TypeError("not the original vLLM callable")
+            return op, None
+        except Exception as exc:
+            errors.append(f"{module}: {exc!r}")
+    return None, "; ".join(errors)
+
+
+def _native_slot(*args, **kwargs):
+    raise RuntimeError("native slot must be resolved by get_latency")
 
 
 class FusedIndexerKNormBenchmark(base.Benchmark):
@@ -66,7 +82,7 @@ class FusedIndexerKNormBenchmark(base.Benchmark):
             _gems = _gems_op
         super().__init__(
             op_name="fused_indexer_k_norm",
-            torch_op=self._torch_op,
+            torch_op=_native_slot,
             gems_op=_gems,
             **kwargs,
         )
@@ -79,6 +95,11 @@ class FusedIndexerKNormBenchmark(base.Benchmark):
                 "without CUDA Graph."
             )
         super().init_user_config()
+        self._native = None
+        self._native_error = None
+        self._misses = {}
+        if "latency_base" in self.to_bench_metrics:
+            self._native, self._native_error = _resolve_native()
 
     def run(self):
         super().run()
@@ -96,11 +117,41 @@ class FusedIndexerKNormBenchmark(base.Benchmark):
             else:
                 merged[key] = record
         records[:] = merged.values()
+        for record in records:
+            misses = self._misses.get(record["dtype"])
+            if misses:
+                record.setdefault("native_baseline_misses", []).extend(misses)
+                record["native_baseline_skip_reason"] = "; ".join(
+                    dict.fromkeys(m["reason"] for m in record["native_baseline_misses"])
+                )
 
-    def _torch_op(self, x, weight, bias, dim, eps):
-        if _HAS_VLLM_INDEXER_K_NORM:
-            return _vllm_fused_indexer_k_norm(x, weight, bias, dim, eps)
-        return F.layer_norm(x.float(), (dim,), weight, bias, eps).type_as(x)
+    def get_latency(self, op, *args, **kwargs):
+        if op is not _native_slot:
+            return super().get_latency(op, *args, **kwargs)
+        x, weight, bias, dim, eps = args
+        reason = self._native_error
+        if self._native is not None:
+            expected = cpu_fp64_oracle(x, weight, bias, eps)
+            # Preserve the padded input stride and isolate candidate storage.
+            probe = torch.empty_strided(
+                x.shape, x.stride(), dtype=x.dtype, device=x.device
+            )
+            inputs = (probe.copy_(x), weight.clone(), bias.clone())
+            try:
+                result = self._native(*inputs, dim, eps)
+                _assert_fresh_contiguous(result, *inputs)
+                _assert_close(result, expected, x.dtype)
+                torch.testing.assert_close(inputs, args[:3], rtol=0, atol=0)
+                latency = super().get_latency(self._native, *inputs, dim, eps)
+                if not math.isfinite(latency) or latency <= 0:
+                    raise ValueError(f"invalid native latency: {latency}")
+                return latency
+            except Exception as exc:
+                reason = f"native qualification or timing: {exc!r}"
+        self._misses.setdefault(str(x.dtype), []).append(
+            {"shape": self.record_shapes(*args), "reason": reason}
+        )
+        return None
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
