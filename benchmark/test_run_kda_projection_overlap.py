@@ -3,13 +3,14 @@
 
 """TP8 projection timings on NVIDIA, T-Head, MThreads, MetaX, Hygon and Ascend.
 
-Hardware-normalized timings cover the public operator, including allocation,
-dispatch and stream dependencies. The reference runs outside the timed region.
+Timings exercise the public operator. Ascend measures device kernel time with
+do_bench_npu. The reference runs outside the timed region.
 """
 
 import hashlib
 import math
 import os
+from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
 from statistics import fmean
@@ -27,7 +28,12 @@ from benchmark.conftest import (
     kda_benchmark_cases,
     update_result,
 )
-from benchmark.consts import _chip_matches, collector_relative_scaling_factor
+from benchmark.consts import (
+    BenchmarkMetrics,
+    BenchmarkResult,
+    _chip_matches,
+    collector_relative_scaling_factor,
+)
 from benchmark.utils import TIMED_CALLS, TIMING_PROTOCOL, WARMUP_CALLS, event_samples
 
 EQUIVALENT_VENDORS = {
@@ -76,7 +82,7 @@ def _spec(tensor):
 
 
 def _equivalent_baseline(m, args):
-    # event_samples uses fixed call counts, independent of pytest's duration budgets.
+    # The operator benchmark uses fixed warmup and measurement counts.
     if Config.mode.value != "kernel" or Config.parallel:
         raise ValueError(
             "KDA equivalent timing requires serial --mode kernel, no Graph"
@@ -129,7 +135,7 @@ def _equivalent_baseline(m, args):
         )
         if any(source.get(key) != value for key, value in expected.items()):
             raise ValueError(
-                "KDA NVIDIA baseline must use matching no-Graph Event mean timing"
+                "KDA NVIDIA baseline must use the no-Graph CUDA Event mean protocol"
             )
     config = record.get("config", {})
     inputs = dict(
@@ -175,7 +181,29 @@ def _report_speedup(details):
     speedup = details["normalized_speedup"]
     if not _positive(speedup):
         raise ValueError(f"Invalid KDA equivalent speedup: {speedup}")
-    update_result(OP_NAME, details)
+    if Config.record_json:
+        live = "native_ms" in details
+        metric = BenchmarkMetrics(
+            shape_detail={"dims": {"tokens": details["tokens"], "hidden_size": 7168}},
+            latency_base=(
+                details["native_ms"] if live else details["baseline_latency_ms"]
+            ),
+            latency=details["gems_ms"] if live else details["gems_latency_ms"],
+            speedup=speedup if live else None,
+            compared_speedup=None if live else speedup,
+        )
+        group = asdict(
+            BenchmarkResult(
+                op_name=OP_NAME,
+                dtype=str(torch.bfloat16),
+                mode=Config.mode.value,
+                level=Config.bench_level.value,
+                result=[metric],
+            )
+        )
+        # Keep timing, scaling and provenance outside the stable per-shape key.
+        group["result"][0]["kda_measurement"] = details
+        update_result(OP_NAME, group, merge_by_dtype=True)
     summary = Config.performance_summaries.setdefault(
         OP_NAME,
         dict(
@@ -191,6 +219,38 @@ def _report_speedup(details):
     if speedup < REPORT_BELOW_SPEEDUP:
         summary["below_threshold"].append(case)
     print(f"M={details['tokens']}  等效加速比={speedup:.6f}")
+
+
+def _measure_projection(args):
+    def run():
+        return gems.run_kda_projection_overlap(*args)
+
+    if gems.vendor_name == "ascend":
+        from triton.backends.ascend.testing import do_bench_npu
+
+        def run_on_npu():
+            outputs = run()
+            # Each measured call starts with the auxiliary stream idle. MSPTI
+            # can otherwise enqueue the next call while this one is in flight.
+            DEVICE_FN.synchronize()
+            return outputs
+
+        latency = do_bench_npu(run_on_npu, warmup=WARMUP_CALLS, active=TIMED_CALLS)
+        if not _positive(latency):
+            raise ValueError(f"do_bench_npu returned an invalid KDA latency: {latency}")
+        return latency, {}
+
+    label = EQUIVALENT_VENDORS[gems.vendor_name]
+    samples = event_samples(run, DEVICE_FN)
+    if len(samples) != TIMED_CALLS or not all(map(_positive, samples)):
+        raise ValueError(
+            f"KDA requires {TIMED_CALLS} positive finite {label} Event samples"
+        )
+    return fmean(samples), dict(
+        timing_protocol=TIMING_PROTOCOL,
+        timing_device=f"{label} Event (torch.{gems.device}.Event)",
+        event_samples_ms=samples,
+    )
 
 
 def _equivalent_run(m, args, baseline_file):
@@ -212,13 +272,7 @@ def _equivalent_run(m, args, baseline_file):
             rtol=0.012,
             atol=max(0.01, 0.015 * expected.abs().max().item()),
         )
-    label = EQUIVALENT_VENDORS[gems.vendor_name]
-    samples = event_samples(lambda: gems.run_kda_projection_overlap(*args), DEVICE_FN)
-    if len(samples) != TIMED_CALLS or not all(map(_positive, samples)):
-        raise ValueError(
-            f"KDA requires {TIMED_CALLS} positive finite {label} Event samples"
-        )
-    latency = fmean(samples)
+    latency, timing = _measure_projection(args)
     raw = record["latency_ms"] / latency
     normalized = raw / factor
     repo = Path(__file__).resolve().parents[1]
@@ -250,6 +304,11 @@ def _equivalent_run(m, args, baseline_file):
         runtime_versions = dict(
             torch_npu=version("torch-npu"), cann=getattr(torch.version, "cann", None)
         )
+        collection = {
+            key: value
+            for key, value in collection.items()
+            if key not in ("timing_device", "timing_protocol", "event_samples_sha256")
+        }
     details = dict(
         tokens=m,
         dims=dict(tokens=m, hidden_size=7168),
@@ -270,12 +329,10 @@ def _equivalent_run(m, args, baseline_file):
         speedup=normalized,
         baseline_bottleneck=record["bottle_neck_unit"],
         baseline_collection=collection,
-        timing_protocol=TIMING_PROTOCOL,
-        timing_device=f"{label} Event (torch.{gems.device}.Event)",
+        **timing,
         warmup_calls=WARMUP_CALLS,
         timed_calls=TIMED_CALLS,
         aggregation="mean",
-        event_samples_ms=samples,
         config=record["config"],
         baseline_file=str(baseline_file),
         baseline_sha256=hashlib.sha256(baseline_file.read_bytes()).hexdigest(),
@@ -298,32 +355,32 @@ def _equivalent_run(m, args, baseline_file):
         op = gems.run_kda_projection_overlap
         details["dispatch"] = dict(path=f"{op.__module__}.{op.__name__}")
         if gems.vendor_name == "ascend":
-            from flaggems_vllm.runtime.backend._ascend.ops.run_kda_projection_overlap import (
-                tp8_host,
-            )
-
-            host = tp8_host(args[0].device.index)
-            details["dispatch"]["implementation"] = (
-                "cann_triton_tp8"
-                if host is not None and host.used_tp8()
-                else "ascend_general"
-            )
+            details["dispatch"]["implementation"] = "ascend_triton"
     elif m >= 15:
         from flaggems_vllm.runtime.backend._thead.ops.run_kda_projection_overlap import (
-            _decode_host,
+            _decode_schedule,
         )
 
+        bm, bn, bk, gm, gn, mode, runtime, stages = _decode_schedule(m)
         details["dispatch"] = dict(
-            path="ppu_blaslt_triton_fused" if m >= 128 else "ppu_blas_host",
-            configurations=_decode_host().configurations(),
+            path="triton_fused_projection",
+            block_m=bm,
+            block_n=bn,
+            block_k=bk,
+            gate_rows=gm,
+            gate_cols=gn,
+            gate_splits=56,
+            async_load_mode=mode,
+            runtime_loop=runtime,
+            num_stages=stages,
         )
     else:
         details["dispatch"] = dict(
             path="triton_fused_decode",
-            block_m=16 if m <= 8 else 32,
+            block_m=16,
             block_n=64,
             block_k=64 if m <= 8 else 128,
-            gate_rows=min(1 << (m - 1).bit_length(), 8),
+            gate_rows=min(1 << (m - 1).bit_length(), 8) if m <= 8 else 4,
         )
     _report_speedup(details)
 

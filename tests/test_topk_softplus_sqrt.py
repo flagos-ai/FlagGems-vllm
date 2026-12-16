@@ -227,6 +227,7 @@ def _run_topk(
     return weights, ids, tei
 
 
+@pytest.mark.op_timeout(3000)
 @pytest.mark.topk_softplus_sqrt
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS_LIST)
 @pytest.mark.parametrize("num_experts", NUM_EXPERTS_LIST)
@@ -270,6 +271,7 @@ def test_topk_softplus_sqrt(
     _check_topk_results(res_weights, res_ids, ref_weights, ref_ids)
 
 
+@pytest.mark.op_timeout(3000)
 @pytest.mark.topk_softplus_sqrt
 @pytest.mark.skipif(
     not HAS_TLE,
@@ -316,6 +318,7 @@ def test_topk_softplus_sqrt_tle(
     _check_topk_results(res_weights, res_ids, ref_weights, ref_ids)
 
 
+@pytest.mark.op_timeout(3000)
 @pytest.mark.topk_softplus_sqrt
 @pytest.mark.parametrize("num_tokens", HASH_NUM_TOKENS_LIST)
 @pytest.mark.parametrize("num_experts", HASH_NUM_EXPERTS_LIST)
@@ -362,6 +365,7 @@ def test_topk_softplus_sqrt_hash(
     _check_topk_results(res_weights, res_ids, ref_weights, ref_ids)
 
 
+@pytest.mark.op_timeout(3000)
 @pytest.mark.topk_softplus_sqrt
 @pytest.mark.skipif(
     not HAS_TLE_HASH,
@@ -414,6 +418,7 @@ def test_topk_softplus_sqrt_tle_hash(
     _check_topk_results(res_weights, res_ids, ref_weights, ref_ids)
 
 
+@pytest.mark.op_timeout(3000)
 @pytest.mark.topk_softplus_sqrt
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.skipif(

@@ -59,12 +59,12 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
         self.assertEqual(benchmarks, [])
 
     def test_flaggems_environment_helper_triggers_preflight(self):
-        self.assertEqual(
-            select_tests.select_targets(
-                self.repo_root, ["tools/prepare-flaggems-ci-env.sh"]
-            ),
-            ("smoke", [], []),
-        )
+        for path in ("tools/install_flag_gems.sh", "tools/prepare-flaggems-ci-env.sh"):
+            with self.subTest(path=path):
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [path]),
+                    ("smoke", [], []),
+                )
 
     def test_unknown_operator_change_selects_all_tests(self):
         self.make_file("tests/test_first.py")
@@ -100,6 +100,145 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
                     ["tests/deep/nested/test_second.py", "tests/test_first.py"],
                 )
                 self.assertEqual(benchmarks, [])
+
+    def test_new_operator_with_init_and_tuning_selects_only_target_test(self):
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", *args], cwd=self.repo_root, text=True
+            ).strip()
+
+        def write(rel: str, content: str) -> None:
+            target = self.repo_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        git("init")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        write("tests/test_unrelated.py", "def test_ok(): pass\n")
+        write("tests/test_min_p.py", "def test_min_p(): pass\n")
+        write(
+            "src/flaggems_vllm/ops/min_p.py",
+            'def f(): return get_tuned_config("min_p_single_tile")\n',
+        )
+        write(
+            "src/flaggems_vllm/ops/__init__.py",
+            'from flaggems_vllm.ops.min_p import min_p\n__all__ = ["min_p"]\n',
+        )
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {}\n__all__ = [\n    "min_p",\n]\n',
+        )
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 2}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "base")
+        base_sha = git("rev-parse", "HEAD")
+
+        # Simulate adding a brand-new operator (like PR #1808).
+        write(
+            "src/flaggems_vllm/ops/apply_grammar_bitmask.py",
+            'def op(): return get_tuned_config("apply_grammar_bitmask")\n',
+        )
+        write("tests/test_apply_grammar_bitmask.py", "def test_new(): pass\n")
+        write(
+            "src/flaggems_vllm/ops/__init__.py",
+            "from flaggems_vllm.ops.apply_grammar_bitmask import apply_grammar_bitmask\n"
+            "from flaggems_vllm.ops.min_p import min_p\n"
+            '__all__ = ["apply_grammar_bitmask", "min_p"]\n',
+        )
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {}\n__all__ = [\n    "apply_grammar_bitmask",\n    "min_p",\n]\n',
+        )
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 2}\n"
+            "apply_grammar_bitmask:\n  - META: {BLOCK_SIZE: 128}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "add op")
+        head_sha = git("rev-parse", "HEAD")
+
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            [
+                "src/flaggems_vllm/__init__.py",
+                "src/flaggems_vllm/ops/__init__.py",
+                "src/flaggems_vllm/ops/apply_grammar_bitmask.py",
+                "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+                "tests/test_apply_grammar_bitmask.py",
+            ],
+            diff_range=f"{base_sha}...{head_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(tests, ["tests/test_apply_grammar_bitmask.py"])
+
+        # Tuning-only edit selects only the op using that tuning key.
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 4}\n"
+            "apply_grammar_bitmask:\n  - META: {BLOCK_SIZE: 128}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "tune min_p")
+        tune_sha = git("rev-parse", "HEAD")
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            ["src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml"],
+            diff_range=f"{head_sha}...{tune_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(tests, ["tests/test_min_p.py"])
+
+        # Core init logic change outside __all__ still fails closed.
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {"x": "y"}\n__all__ = [\n    "apply_grammar_bitmask",\n    "min_p",\n]\n',
+        )
+        git("add", ".")
+        git("commit", "-m", "edit init alias")
+        alias_sha = git("rev-parse", "HEAD")
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            ["src/flaggems_vllm/__init__.py"],
+            diff_range=f"{tune_sha}...{alias_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(
+            tests,
+            [
+                "tests/test_apply_grammar_bitmask.py",
+                "tests/test_min_p.py",
+                "tests/test_unrelated.py",
+            ],
+        )
+
+    def test_marlin_kernels_select_their_backend_entry_targets(self):
+        self.make_file("tests/test_fused_marlin_moe.py")
+        self.make_file("tests/test_unrelated.py")
+        for filename in select_tests.MARLIN_BENCHMARKS.values():
+            self.make_file(filename)
+        for backend, module, count in (
+            ("nvidia", "fp8_launcher", 3),
+            ("metax", "quant", 2),
+            ("thead", "dense", 4),
+        ):
+            with self.subTest(backend=backend):
+                root = f"src/flaggems_vllm/runtime/backend/_{backend}/ops"
+                targets = select_tests.select_targets(
+                    self.repo_root, [f"{root}/marlin_moe/{module}.py"]
+                )
+                self.assertEqual(
+                    targets,
+                    select_tests.select_targets(
+                        self.repo_root, [f"{root}/fused_marlin_moe.py"]
+                    ),
+                )
+                self.assertEqual(targets[1], ["tests/test_fused_marlin_moe.py"])
+                self.assertEqual(len(targets[2]), count)
 
     def test_benchmark_changes_keep_functional_tests_without_benchmarks(self):
         cases = (
@@ -1337,6 +1476,112 @@ class ConftestDeviceProbeTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("2 passed", proc.stdout)
+
+
+class InstallFlagGemsTest(TemporaryRepositoryTestCase):
+    def test_installers_use_only_daily_and_propagate_failure(self):
+        import yaml
+
+        root = Path(__file__).resolve().parents[1]
+        registry = yaml.safe_load(
+            (root / "src/flaggems_vllm/backends.yaml").read_text(encoding="utf-8")
+        )
+        daily = "https://resource.flagos.net/repository/flagos-pypi-daily/simple/"
+        for mode, index_arg, env_vars in (
+            (
+                "pip",
+                "--index-url",
+                ("PIP_EXTRA_INDEX_URL", "PIP_FIND_LINKS", "PIP_NO_INDEX"),
+            ),
+            ("uv", "--default-index", ("UV_INDEX", "UV_FIND_LINKS", "UV_NO_INDEX")),
+        ):
+            with self.subTest(mode=mode):
+                fake_installer = self.repo_root / mode
+                fake_installer.write_text(
+                    '#!/bin/bash\nprintf "%s\\n" "$@"\n'
+                    + "env | grep -E '^({})=' || true\n".format("|".join(env_vars))
+                    + "exit 42\n",
+                    encoding="utf-8",
+                )
+                fake_installer.chmod(0o755)
+                env = {
+                    **os.environ,
+                    **dict.fromkeys(env_vars, "https://mirror.invalid/simple"),
+                    "BASH_ENV": os.devnull,
+                    "PATH": str(self.repo_root) + os.pathsep + os.environ["PATH"],
+                    "DRY_RUN": "0",
+                    "FLAG_GEMS_VERSION": "",
+                }
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(root / "tools/install_flag_gems.sh"),
+                        mode,
+                        str(fake_installer),
+                    ],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 42, proc.stderr)
+                args = proc.stdout.splitlines()
+                self.assertEqual(args.count("install"), 1)
+                self.assertEqual(args[args.index(index_arg) + 1], daily)
+                self.assertIn("--no-deps", args)
+                self.assertIn(f"flag-gems=={registry['flag_gems_version']}", args)
+                self.assertNotIn("mirror.invalid", proc.stdout)
+                if mode == "pip":
+                    self.assertIn("--timeout", args)
+                    self.assertIn("--retries", args)
+
+
+class VendorContainerSetupContractTest(unittest.TestCase):
+    def test_runtime_deps_keep_sqlalchemy_compatible_with_flag_gems(self):
+        import yaml
+
+        root = Path(__file__).resolve().parents[1]
+        registry = yaml.safe_load(
+            (root / "src/flaggems_vllm/backends.yaml").read_text(encoding="utf-8")
+        )
+        runtime_deps = registry["runtime_deps"]
+        self.assertIn("sqlalchemy>=1.4.31,<2.1", runtime_deps)
+
+    def test_setup_sh_no_venv_compiler_install_uninstalls_vendor_packages_and_uses_no_deps(
+        self,
+    ):
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "uninstall_packages flagtree triton triton-ascend triton-gcu", setup_sh
+        )
+        self.assertIn("--no-deps --only-binary=:all:", setup_sh)
+        self.assertIn("probe_flagos_index", setup_sh)
+
+    def test_filter_missing_no_venv_deps_skips_preinstalled_modules(self):
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        match = re.search(
+            r"filter_missing_no_venv_deps\(\)\s*\{.*?<<'PY'.*?\n(.*?)\nPY\n\}",
+            setup_sh,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-",
+                "PyYAML>=6.0",
+                "definitely-missing-pkg-xyz>=1.0",
+            ],
+            input=match.group(1),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.splitlines(), ["definitely-missing-pkg-xyz>=1.0"])
 
 
 if __name__ == "__main__":

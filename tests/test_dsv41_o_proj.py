@@ -19,6 +19,7 @@ is easy to read. Mirrors the kernel's quantization exactly -> tight comparison.
 """
 
 import importlib
+import io
 import math
 
 import pytest
@@ -49,8 +50,12 @@ def nvidia_capability():
 CAPABILITY = nvidia_capability()
 HOPPER = CAPABILITY is not None and CAPABILITY[0] == 9
 FP8_GPU = CAPABILITY is not None and CAPABILITY >= (8, 9)
+ASCEND = flaggems_vllm.vendor_name == "ascend" and torch.npu.is_available()
 HYGON = flaggems_vllm.vendor_name == "hygon" and torch.cuda.is_available()
+METAX = flaggems_vllm.vendor_name == "metax" and torch.cuda.is_available()
 MTHREADS = flaggems_vllm.vendor_name == "mthreads" and torch.musa.is_available()
+THEAD = flaggems_vllm.vendor_name == "thead" and torch.cuda.is_available()
+requires_thead = pytest.mark.skipif(not THEAD, reason="requires T-Head PPU")
 # Hopper runs the tuned kernels, any other NVIDIA GPU with FP8 tensor cores the
 # portable path; both are tested here, and tests of the Hopper-only kernels say so.
 # Hygon DCU runs its own backend operator; those tests are named *_hygon_*.
@@ -58,21 +63,24 @@ requires_hopper = pytest.mark.skipif(not HOPPER, reason="requires NVIDIA Hopper 
 pytestmark = [
     pytest.mark.dsv41_o_proj,
     pytest.mark.skipif(
-        not (FP8_GPU or HYGON or MTHREADS),
+        not (FP8_GPU or ASCEND or HYGON or METAX or MTHREADS or THEAD),
         reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
-        "8.9+), Hygon DCU or MThreads GPU",
+        "8.9+), Ascend NPU, Hygon DCU, MetaX, MThreads GPU or T-Head PPU",
     ),
 ]
 
 
 @pytest.fixture(autouse=True)
 def _backend_gate(request):
-    # Hygon tests exercise its INT8 transport; other backends share the public API tests.
-    if "_hygon_" in request.node.name:
+    # Hygon and MetaX tests exercise their respective INT8 transports.
+    if "_metax_" in request.node.name:
+        if not METAX:
+            pytest.skip("requires MetaX")
+    elif "_hygon_" in request.node.name:
         if not HYGON:
             pytest.skip("requires Hygon DCU")
-    elif HYGON:
-        pytest.skip("covered by Hygon-specific tests")
+    elif HYGON or METAX:
+        pytest.skip("covered by backend-specific tests")
 
 
 # --------------------------------------------------------------------------
@@ -132,7 +140,9 @@ def ref_dsv41_o_proj(
     quantize_activation=True,
 ):
     """Step-by-step reference. Returns z [T, G * o_lora_rank] in fp32."""
-    if MTHREADS:
+    # PPU Torch can lower division by 448 to reciprocal multiplication.
+    # A one-ulp scale error moves exact E4M3 midpoints off their tie.
+    if ASCEND or MTHREADS or THEAD:
         attn_out, positions, cos_sin_cache = (
             t.cpu() for t in (attn_out, positions, cos_sin_cache)
         )
@@ -185,8 +195,12 @@ def make_inputs(
         0, MAX_POSITION, (num_tokens,), dtype=torch.int64, device=device
     )
     cos_sin_cache = make_cos_sin_cache(MAX_POSITION, ROPE_DIM, device=device)
-    w = torch.randn(n_groups * o_lora_rank, k, device=device) / math.sqrt(k)
+    weight_device = "cpu" if ASCEND else device
+    w = torch.randn(n_groups * o_lora_rank, k, device=weight_device) / math.sqrt(k)
     w_fp8, w_scale = per_block_cast_to_fp8(w)  # 2D, as loaded by vLLM
+    if ASCEND:
+        w_fp8 = w_fp8.view(torch.uint8).to(device).view(torch.float8_e4m3fn)
+        w_scale = w_scale.to(device)
     return attn_out, positions, cos_sin_cache, w_fp8, w_scale
 
 
@@ -316,15 +330,18 @@ def test_dsv41_o_proj_empty():
 
 def _bf16_weight(w, ws, n_groups, rank):
     """BF16 wo_a without scales, the layout vLLM keeps for an unquantized wo_a."""
+    device = w.device
+    if ASCEND:
+        w, ws = w.view(torch.uint8).cpu().view(torch.float8_e4m3fn), ws.cpu()
     w3 = ref_dequant_weight(
         w.view(n_groups, rank, -1), ws.view(n_groups, rank // QUANT_BLOCK, -1)
     )
-    return w3.to(torch.bfloat16).view(w.shape)
+    return w3.to(device=device, dtype=torch.bfloat16).view(w.shape)
 
 
 def ref_dsv41_o_proj_bf16(attn_out, positions, cos_sin_cache, w16, n_groups, hpg, rank):
     """vLLM's non-quantizing branch: rotate into BF16, then a BF16 x BF16 GEMM."""
-    if MTHREADS:
+    if ASCEND or MTHREADS:
         attn_out, positions, cos_sin_cache, w16 = (
             t.cpu() for t in (attn_out, positions, cos_sin_cache, w16)
         )
@@ -356,7 +373,9 @@ def test_dsv41_o_proj_bf16_weight(num_tokens, n_groups, hpg, rank):
     assert torch.equal(res3, res)
 
 
-@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.skipif(
+    not (ASCEND or MTHREADS or THEAD), reason="requires Ascend, MThreads or T-Head"
+)
 @pytest.mark.parametrize(
     "weight_dtype,groups,tokens",
     [("fp8", 1, 1), ("fp8", 8, 1), ("fp8", 1, 7), ("bf16", 2, 7), ("fp8", 8, 512)],
@@ -389,7 +408,9 @@ def test_dsv41_o_proj_strided_heads(weight_dtype, groups, tokens):
     assert_relative_close(res, ref, groups, rank, max_rel=tol)
 
 
-@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.skipif(
+    not (ASCEND or MTHREADS or THEAD), reason="requires Ascend, MThreads or T-Head"
+)
 @pytest.mark.parametrize("tokens", [1, 4])
 def test_dsv41_o_proj_weight_updates_and_out_validation(tokens):
     groups, hpg, rank = 1, 8, 128
@@ -415,7 +436,9 @@ def test_dsv41_o_proj_weight_updates_and_out_validation(tokens):
         call_gems(*args, out=o.flatten()[: tokens * rank].view(tokens, rank))
 
 
-@pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
+@pytest.mark.skipif(
+    not (ASCEND or MTHREADS or THEAD), reason="requires Ascend, MThreads or T-Head"
+)
 @pytest.mark.parametrize("tokens,groups,hpg", [(1, 1, 8), (257, 2, 1)])
 def test_dsv41_o_proj_fp8_block_scales_and_nan(tokens, groups, hpg):
     rank = 256
@@ -439,6 +462,131 @@ def test_dsv41_o_proj_fp8_block_scales_and_nan(tokens, groups, hpg):
     assert torch.equal(after[-1, 1:], before[-1, 1:])
 
 
+@requires_thead
+@pytest.mark.parametrize("tokens,groups", [(1, 1), (31, 4), (7, 16), (64, 4), (257, 1)])
+def test_dsv41_o_proj_thead_e4m3(tokens, groups):
+    # Select a single input with unit scale. This covers both sign bits,
+    # subnormals and the two NaN encodings without cancellation or tolerances.
+    rank = 1024 if groups == 16 else 256
+    x, pos, cache, w, ws = make_inputs(tokens, groups, 8, rank)
+    x.zero_()
+    x[:, ::8, 0] = 1
+    x[:, ::8, 1] = FP8_MAX
+    ws.fill_(1)
+    payload = torch.arange(256, dtype=torch.uint8).repeat(groups * (rank // 256))
+    w.view(torch.uint8).zero_()[:, 0] = payload.to(w.device)
+    y = call_gems(x, pos, cache, w, ws, groups, 8, rank)
+    expected = payload.view(torch.float8_e4m3fn).to(torch.bfloat16)
+    torch.testing.assert_close(
+        y.cpu(), expected.expand(tokens, -1), rtol=0, atol=0, equal_nan=True
+    )
+
+    # 3.0625 / 448 = 7 / 1024. The first element lands exactly halfway
+    # between 88 and 96. Round-to-nearest-even must choose 96.
+    x[:, ::8, 0] = 0.62890625
+    x[:, ::8, 1] = 3.0625
+    w.view(torch.uint8)[:, 0] = 0x38  # E4M3 +1
+    y = call_gems(x, pos, cache, w, ws, groups, 8, rank)
+    assert (y == 96 * 7 / 1024).all()
+
+
+@requires_thead
+def test_dsv41_o_proj_thead_weight_cache(monkeypatch):
+    module = importlib.import_module(
+        "flaggems_vllm.runtime.backend._thead.ops.dsv41_o_proj"
+    )
+    assert flaggems_vllm.dsv41_o_proj is module.dsv41_o_proj
+    x, pos, cache, w, ws = make_inputs(33, 2, 8, 256)
+    launches = []
+    unpack = module._unpack_weight.run
+
+    def record(*args, **kwargs):
+        launches.append(torch.cuda.current_stream())
+        return unpack(*args, **kwargs)
+
+    monkeypatch.setattr(module._unpack_weight, "run", record)
+
+    def run(weight, scale):
+        return call_gems(x, pos, cache, weight, scale, 2, 8, 256)
+
+    first = run(w, ws)
+    x.neg_()
+    second = run(w, ws)
+    assert first.data_ptr() != second.data_ptr()
+    assert torch.equal(second, -first)
+    assert len(launches) == 1
+    # New tensor identities sharing storage and version must also miss.
+    alias = ws.detach()
+    assert torch.equal(run(w, alias), second)
+    assert len(launches) == 2
+    w_alias = w.detach()
+    assert torch.equal(run(w_alias, alias), second)
+    assert len(launches) == 3
+    alias.mul_(2)
+    assert torch.equal(run(w_alias, alias), second * 2)
+    assert len(launches) == 4
+    w_alias.view(torch.uint8).zero_()
+    assert torch.count_nonzero(run(w_alias, alias)) == 0
+    assert len(launches) == 5
+
+
+@requires_thead
+@pytest.mark.parametrize(
+    "inference_weight,inference_scale", [(True, True), (True, False), (False, True)]
+)
+def test_dsv41_o_proj_thead_inference_updates(inference_weight, inference_scale):
+    x, p, c, w, ws = make_inputs(96, 2, 8, 256)
+    with torch.inference_mode():
+        if inference_weight:
+            w = w.view(torch.uint8).clone().view(w.dtype)
+        if inference_scale:
+            ws = ws.clone()
+        assert (
+            w.is_inference() == inference_weight
+            and ws.is_inference() == inference_scale
+        )
+        args = (x, p, c, w, ws, 2, 8, 256)
+        y = call_gems(*args)
+        ws.mul_(2)
+        assert torch.equal(call_gems(*args), y * 2)
+        w.view(torch.uint8).zero_()
+        assert torch.count_nonzero(call_gems(*args)) == 0
+
+
+@requires_thead
+def test_dsv41_o_proj_thead_cache_layout_switch():
+    # A model can alternate between a transposed panel, a direct read and
+    # the usual grouped prefill layout using the very same scale and weight.
+    x, p, c, w, ws = make_inputs(257, 4, 1, 384)
+    ref = ref_dsv41_o_proj(x, p, c, w.view(4, 384, -1), ws.view(4, 3, -1), 4, 1, 384)
+    for t in (64, 7, 257, 97):
+        actual = call_gems(x[:t], p[:t], c, w, ws, 4, 1, 384)
+        assert_relative_close(actual, ref[:t], 4, 384)
+
+
+@requires_thead
+def test_dsv41_o_proj_thead_stream_and_graph():
+    x, p, c, w, ws = make_inputs(96, 2, 8, 256)
+    args = (x, p, c, w, ws, 2, 8, 256)
+    expected = call_gems(*args)
+    other = torch.cuda.Stream()
+    other.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(other):
+        actual = call_gems(*args)
+    torch.cuda.current_stream().wait_stream(other)
+    assert torch.equal(actual, expected)
+    # A capture must include the unpack even when an eager cache entry exists.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=other):
+        captured = call_gems(*args)
+    ws.mul_(2)
+    graph.replay()
+    assert torch.equal(captured, expected * 2)
+    w.view(torch.uint8).zero_()
+    graph.replay()
+    assert torch.count_nonzero(captured) == 0
+
+
 @pytest.mark.skipif(not MTHREADS, reason="requires MThreads GPU")
 @pytest.mark.parametrize("groups,rank", [(16, 512), (17, 256)])
 def test_dsv41_o_proj_mthreads_partial_column_tile(groups, rank):
@@ -458,6 +606,89 @@ def test_dsv41_o_proj_mthreads_partial_column_tile(groups, rank):
     assert call_gems(*args, out=out) is out
     assert_relative_close(out, ref_dsv41_o_proj(*args), groups, rank)
     assert (storage[-128:] == 73).all()
+
+
+@pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
+@pytest.mark.parametrize("groups,pad_heads", [(8, 1), (9, 1), (16, 0)])
+def test_dsv41_o_proj_ascend_prefill_chunk_boundaries(groups, pad_heads):
+    tokens, hpg, rank = 4096, 8, 256
+    x, pos, cache, w, ws = make_inputs(tokens, groups, hpg, rank, pad_heads=pad_heads)
+    out = torch.empty((tokens, groups * rank), device=x.device, dtype=x.dtype)
+    assert call_gems(x, pos, cache, w, ws, groups, hpg, rank, out=out) is out
+    # Check every output group on the caller stream, including the token
+    # boundaries used when the group count cannot be split evenly.
+    idx = torch.tensor(
+        [i for n in range(0, tokens + 1, 512) for i in (n - 1, n) if 0 <= i < tokens],
+        device=x.device,
+    )
+    ref = ref_dsv41_o_proj(
+        x[idx],
+        pos[idx],
+        cache,
+        w.view(groups, rank, -1),
+        ws.view(groups, rank // QUANT_BLOCK, -1),
+        groups,
+        hpg,
+        rank,
+    )
+    assert_relative_close(out[idx], ref, groups, rank)
+
+
+@pytest.mark.skipif(
+    not ASCEND or not hasattr(getattr(torch, "npu", None), "NPUGraph"),
+    reason="requires Ascend graph capture",
+)
+def test_dsv41_o_proj_ascend_graph_replays_current_weights():
+    groups, hpg, rank = 1, 8, 128
+    args = make_inputs(1, groups, hpg, rank)
+    out = torch.empty((1, rank), device=args[0].device, dtype=torch.bfloat16)
+    original = call_gems(*args, groups, hpg, rank, out=out).clone()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        call_gems(*args, groups, hpg, rank, out=out)
+    args[-1].mul_(2)
+    graph.replay()
+    torch.testing.assert_close(out, original * 2, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
+def test_dsv41_o_proj_ascend_reuses_weight_across_streams():
+    groups, hpg, rank = 2, 1, 128
+    x, pos, table, w, ws = make_inputs(33, groups, hpg, rank)
+    w = w.view(groups, rank, -1)
+    ws = ws.view(groups, rank // QUANT_BLOCK, -1)
+    # Isolate the rotated features so a stale positions buffer changes the result.
+    x[..., :NOPE_DIM].zero_()
+    inputs = [(x * (i + 1), torch.full_like(pos, 37 * i)) for i in range(4)]
+    caller, other = torch.npu.current_stream(), torch.npu.Stream()
+    other.wait_stream(caller)
+    outputs = []
+    for i, stream in enumerate((caller, other)):
+        with torch.npu.stream(stream):
+            for activation, positions in inputs[2 * i : 2 * i + 2]:
+                outputs.append(
+                    call_gems(activation, positions, table, w, ws, groups, hpg, rank)
+                )
+    caller.wait_stream(other)
+    assert len({out.data_ptr() for out in outputs}) == len(outputs)
+    for (activation, positions), out in zip(inputs, outputs):
+        ref = ref_dsv41_o_proj(activation, positions, table, w, ws, groups, hpg, rank)
+        assert_relative_close(out, ref, groups, rank)
+
+
+@pytest.mark.skipif(not ASCEND, reason="requires Ascend NPU")
+def test_dsv41_o_proj_ascend_weight_serialization():
+    groups, hpg, rank = 1, 8, 128
+    o, pos, cache, weight, scale = make_inputs(1, groups, hpg, rank)
+    weight = torch.nn.Parameter(weight, requires_grad=False)
+    call_gems(o, pos, cache, weight, scale, groups, hpg, rank)
+
+    buffer = io.BytesIO()
+    torch.save(weight, buffer)
+    buffer.seek(0)
+    restored = torch.load(buffer, map_location="cpu", weights_only=True)
+    assert restored.dtype == weight.dtype
+    assert torch.equal(restored.view(torch.uint8), weight.view(torch.uint8).cpu())
 
 
 def test_dsv41_o_proj_unsupported():
@@ -1068,3 +1299,91 @@ def test_dsv41_o_proj_hygon_alignment_and_bad_inputs_after_caching():
     with pytest.raises(ValueError):  # non-contiguous weight
         call_gems(attn_out, pos, csc, w.t().contiguous().t(), ws, n_groups, hpg, rank)
     assert torch.equal(call_gems(attn_out, pos, csc, w, ws, n_groups, hpg, rank), ref)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 16, 33, 128, 512])
+@pytest.mark.parametrize("n_groups, hpg, rank", [(1, 8, 1024), (8, 8, 1024)])
+@pytest.mark.parametrize("weight_dtype", ["fp8", "bf16"])
+def test_dsv41_o_proj_metax_accuracy(num_tokens, n_groups, hpg, rank, weight_dtype):
+    attn, pos, cache, weight, scale = make_inputs(
+        num_tokens, n_groups, hpg, rank, pad_heads=4
+    )
+    if weight_dtype == "bf16":
+        weight = _as_bf16_weight(weight, scale, n_groups, rank)
+        scale = None
+        ref = ref_dsv41_o_proj_bf16(attn, pos, cache, weight, n_groups, hpg, rank)
+    else:
+        ref = ref_dsv41_o_proj(
+            attn,
+            pos,
+            cache,
+            weight.view(n_groups, rank, -1),
+            scale.view(n_groups, rank // QUANT_BLOCK, -1),
+            n_groups,
+            hpg,
+            rank,
+        )
+    out = torch.empty_like(ref, dtype=torch.bfloat16)
+    result = call_gems(
+        attn,
+        pos,
+        cache,
+        weight,
+        scale,
+        n_groups,
+        hpg,
+        rank,
+        out=out,
+        wo_b_proj=lambda z: (z, z[:, :1]),
+    )
+    assert result[0] is out
+    assert torch.equal(result[1], out[:, :1])
+    assert_relative_close(
+        out, ref, n_groups, rank, max_rel=0.025 if scale is not None else 0.005
+    )
+
+
+def test_dsv41_o_proj_metax_cache_updates_and_empty():
+    from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
+
+    assert flaggems_vllm.dsv41_o_proj is dsv41_o_proj
+    groups, hpg, rank = 1, 8, 128
+    attn, pos, cache, weight, scale = make_inputs(2, groups, hpg, rank)
+    weight = weight.view(groups, rank, -1)
+    scale = scale.view(groups, rank // QUANT_BLOCK, -1)
+    args = (attn, pos, cache, weight, scale, groups, hpg, rank)
+    original = call_gems(*args)
+    torch.testing.assert_close(call_gems(*args), original, rtol=0, atol=0)
+    scale.mul_(2)
+    torch.testing.assert_close(call_gems(*args), original * 2, rtol=0, atol=0)
+    out = torch.empty((0, groups * rank), dtype=torch.bfloat16, device=attn.device)
+    empty_args = (attn[:0], pos[:0], *args[2:])
+    assert call_gems(*empty_args, out=out, wo_b_proj=lambda z: (z,))[0] is out
+
+
+@pytest.mark.parametrize("num_tokens, groups", [(512, 8), (1024, 16)])
+def test_dsv41_o_proj_metax_bf16_prefill(num_tokens, groups):
+    hpg, rank = 8, 1024
+    device = flaggems_vllm.device
+    generator = torch.Generator(device=device).manual_seed(0)
+    attn = torch.randn(
+        num_tokens,
+        groups * hpg + 4,
+        HEAD_DIM,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    pos = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    cache = make_cos_sin_cache(MAX_POSITION, ROPE_DIM, device=device)
+    weight = torch.randn(
+        groups,
+        rank,
+        hpg * HEAD_DIM,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    expected = ref_dsv41_o_proj_bf16(attn, pos, cache, weight, groups, hpg, rank)
+    actual = call_gems(attn, pos, cache, weight, None, groups, hpg, rank)
+    assert_relative_close(actual, expected, groups, rank, max_rel=0.005)
