@@ -2,6 +2,8 @@
 # Copyright 2026 FlagOS Contributors
 """GLM5Next native import and shared no-Graph benchmark workloads."""
 
+import importlib
+import inspect
 import math
 
 import torch
@@ -17,17 +19,21 @@ def native():
     """Import the installed vLLM entry, or report why it is unavailable."""
     global NATIVE_UNAVAILABLE_REASON, _RESOLVED_NATIVE
     _RESOLVED_NATIVE = None
-    try:
-        from vllm.models.glm5next.common.attention import _pad_indexer_heads
-    except ImportError as exc:
-        NATIVE_UNAVAILABLE_REASON = repr(exc)
-        return None
-    if not callable(_pad_indexer_heads):
-        NATIVE_UNAVAILABLE_REASON = "vLLM _pad_indexer_heads is not callable"
-        return None
-    NATIVE_UNAVAILABLE_REASON = None
-    _RESOLVED_NATIVE = _pad_indexer_heads
-    return _pad_indexer_heads
+    errors = []
+    for namespace in ("common", "nvidia"):
+        module = f"vllm.models.glm5next.{namespace}.attention"
+        try:
+            op = importlib.import_module(module)._pad_indexer_heads
+            if not callable(op) or inspect.unwrap(op).__module__ != module:
+                raise TypeError("not the original vLLM callable")
+        except (ImportError, AttributeError, TypeError, ValueError, OSError) as exc:
+            errors.append(f"{module}: {exc!r}")
+            continue
+        NATIVE_UNAVAILABLE_REASON = None
+        _RESOLVED_NATIVE = op
+        return op
+    NATIVE_UNAVAILABLE_REASON = "; ".join(errors)
+    return None
 
 
 def grid():
