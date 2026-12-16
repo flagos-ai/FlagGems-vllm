@@ -36,6 +36,9 @@ from .consts import lookup_base_record_ex
 
 
 def _native_reference():
+    # On PPU the frozen vLLM implementation is used for accuracy checks.
+    if gems.vendor_name == "thead":
+        return None
     if gems.vendor_name in ("hygon", "metax", "mthreads"):
         # The vendored vLLM snapshot is an accuracy oracle on these backends.
         # Performance comparisons use chip-scaled H800 records.
@@ -94,6 +97,8 @@ class MatmulPersistentBenchmark(base.Benchmark):
         return workload.NATIVE_KIND
 
     def _python_baseline(self):
+        if gems.vendor_name == "thead":
+            return None
         if gems.vendor_name in ("hygon", "metax", "mthreads"):
             return None
         if gems.vendor_name == "ascend":
