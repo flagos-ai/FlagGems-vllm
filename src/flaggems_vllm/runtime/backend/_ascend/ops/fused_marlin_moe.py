@@ -43,7 +43,7 @@ MAX_EXPERTS = 512
 MAX_HIDDEN_SIZE = 7168
 MAX_INTERMEDIATE_SIZE = 14336
 # Temporary tensor payloads per grouped batch, excluding inputs, output and allocator rounding.
-GROUPED_WORKSPACE_BYTES = 2 << 30
+GROUPED_WORKSPACE_BYTES = 1 << 30
 
 
 @contextmanager
@@ -60,14 +60,22 @@ def disable_all_blocks_parallel():
 
 @lru_cache(maxsize=1)
 def supports_cann91_pipeline():
-    """The expert-panel and split narrow projection schedules are validated on CANN 9.1."""
+    """The expert-panel and split narrow projection schedules require CANN 9.1+."""
     try:
         from torch_npu.npu.utils import get_cann_version
 
         version = get_cann_version()
     except (ImportError, RuntimeError):
         return False
-    return bool(version) and version.split(".")[:2] == ["9", "1"]
+    if not version:
+        return False
+    parts = []
+    for part in str(version).split(".")[:2]:
+        digits = "".join(ch for ch in part if ch.isdigit())
+        if not digits:
+            return False
+        parts.append(int(digits))
+    return len(parts) == 2 and tuple(parts) >= (9, 1)
 
 
 def use_expert_panel(bits, dtype, k, n, bm, r, e, cores) -> bool:
@@ -1469,7 +1477,10 @@ def run_quantized_moe(x, w1, w2, s1, s2, topk_weights, topk_ids, bits):
     cores, vector_cores = get_device_core_counts(x.device)
     # Use native INT8xINT8 Cube for memory-bound & medium-density BF16 batches
     # (avg <= 36 routes/expert); dense compute-bound batches keep full-K L0C panels.
-    if bits == 8 and x.dtype == torch.bfloat16 and m * t <= e * 36:
+    # On CANN 9.2.1 the mixed Cube/Vector kernel can stall when an unpaired
+    # K128 group follows a full pair, so keep the weight-only path for those.
+    paired = all(dim == GROUP_SIZE or dim % (2 * GROUP_SIZE) == 0 for dim in (k, n))
+    if bits == 8 and x.dtype == torch.bfloat16 and m * t <= e * 36 and paired:
         from flaggems_vllm.runtime.backend._ascend._marlin_int8_cube import (
             native_int8_cube_available,
             run_int8_cube_moe_bf16,

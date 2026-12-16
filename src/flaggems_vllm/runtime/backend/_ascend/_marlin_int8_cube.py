@@ -2,32 +2,39 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native Ascend INT8xINT8 Cube-Vector pipeline for group128 W8A16 BF16 MoE.
 
-Uses FlagTree #1805 (`tle.dsa.ascend.mmad_l1`) and #1920 (`data_copy_gm2l1_nd2nz`,
-`fixpipe_l0c2gm` with `QUANT_MODE_DEQF16`) so INT8 weights stream directly from
-GM into Cube L1 without AIV weight dequantization, while BF16 activations are
-dynamically quantized per-token per-K128 group to signed INT8.
+INT8 weights move from GM through L1 to L0B. BF16 activations are quantized
+per token and K128 group. Two L0 operand banks overlap LoadData with MMAD.
+Fixpipe writes the rescaled INT32 partial products as FP16.
 """
 
-import importlib
-import importlib.util
 import weakref
 from functools import lru_cache
 
 import torch
 import triton
-import triton.experimental.tle as tle
-import triton.experimental.tle.language.raw as tle_raw
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 from torch.utils.weak import WeakTensorKeyDictionary
 
+try:
+    import triton.experimental.tle as tle
+except (AttributeError, ImportError, RuntimeError):
+    tle = None
+
+try:
+    import triton.experimental.tle.language.raw as tle_raw
+except (AttributeError, ImportError, RuntimeError):
+    tle_raw = None
+
 from flaggems_vllm.runtime.backend._ascend._marlin_gemm import weight_cache_offset
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
 from flaggems_vllm.runtime.backend._ascend.ops.fused_moe import silu_mul
+from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
 GROUP_SIZE = 128
 
-# CommonIR tile.Pipe IDs for L1 reads (MTE1) and GM-to-L1 transfers (MTE2).
+# CommonIR tile.Pipe IDs for MMAD, L1 reads and GM-to-L1 transfers.
+TILE_PIPE_M = tl.constexpr(0)
 TILE_PIPE_MTE1 = tl.constexpr(2)
 TILE_PIPE_MTE2 = tl.constexpr(3)
 
@@ -38,10 +45,19 @@ _DEQ_SCALE_INV128 = tl.constexpr(0x3C000000)
 _QUANT_MODE_DEQF16 = tl.constexpr(11)
 _L0C_DB_MAX_ELEMS = 16384
 _SPLIT_MAX_PARTIAL_BYTES = 256 << 20
-_REQUIRED_NATIVE_CUBE_OPS = (
-    "QUANT_MODE_DEQF16",
-    "data_copy_gm2l1_nd2nz",
-    "fixpipe_l0c2gm",
+_REQUIRED_TLE_FEATURES = (
+    "dsa.alloc",
+    "dsa.subview",
+    "dsa.to_buffer",
+    "dsa.to_tensor",
+    "dsa.tile_set_flag",
+    "dsa.tile_wait_flag",
+    "raw.call",
+)
+_REQUIRED_TLE_ATTRS = (
+    *_REQUIRED_TLE_FEATURES,
+    "dsa.ascend.L1",
+    "dsa.ascend.L0C",
 )
 
 _CUBE_WEIGHT_CACHE: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
@@ -49,27 +65,31 @@ _CUBE_WEIGHT_CACHE: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
 
 @lru_cache(maxsize=1)
 def native_int8_cube_available() -> bool:
-    for module_name in (
-        "triton.experimental",
-        "triton.experimental.tle",
-        "triton.experimental.tle.language",
-        "triton.experimental.tle.language.raw",
-        "triton.experimental.tle.language.dsa",
-        "triton.experimental.tle.language.dsa.ascend",
-        "triton.experimental.tle.language.dsa.ascend.custom_ops",
-    ):
-        if importlib.util.find_spec(module_name) is None:
+    if tle is None or tle_raw is None:
+        return False
+    try:
+        if not tle.is_tle_supported(_REQUIRED_TLE_FEATURES):
             return False
-    ascend_ops = importlib.import_module(
-        "triton.experimental.tle.language.dsa.ascend.custom_ops"
-    )
-    dsa = importlib.import_module("triton.experimental.tle.language.dsa")
-    if not {"tile_set_flag", "tile_wait_flag"}.issubset(vars(dsa)):
+    except AttributeError:
+        pass
+    if not has_triton_tle_attrs(_REQUIRED_TLE_ATTRS):
         return False
-    if "mmad_l1" not in vars(dsa.ascend):
+    try:
+        from triton.experimental.tle.language.dsa.ascend import (
+            custom_ops as ascend_ops,
+        )
+
+        required = (
+            ascend_ops.QUANT_MODE_DEQF16,
+            ascend_ops.data_copy_gm2l1_nd2nz,
+            ascend_ops.fixpipe_l0c2gm,
+            ascend_ops.load_data_l12l0a,
+            ascend_ops.load_data_l12l0b,
+            ascend_ops.mmad_s8,
+        )
+    except (ImportError, AttributeError, RuntimeError):
         return False
-    exported = vars(ascend_ops)
-    return all(name in exported for name in _REQUIRED_NATIVE_CUBE_OPS)
+    return all(op is not None for op in required)
 
 
 @triton.jit(do_not_specialize=["TOTAL_BYTES"])
@@ -128,6 +148,8 @@ def _transpose_scales_kernel(
 
 def prepare_int8_cube_weights(weight: torch.Tensor, scale: torch.Tensor):
     """Prepare contiguous signed (E, N, K) int8 weights and (E, K//128, N) scales."""
+    # Inference tensors do not track _version and may be mutated in place, so
+    # skip cross-call caching when version counters are unavailable.
     try:
         w_version = weight._version
         s_version = scale._version
@@ -627,27 +649,68 @@ def _cube_mmad_chunk_deqf16(
     DB_L0C: tl.constexpr,
 ):
     tile_elems: tl.constexpr = BM * BN
+    tl.static_assert(BM * 128 <= 32768 and BN * 128 <= 32768)
+    # Two 32 KiB operand banks let MTE1 stage the next group while Cube
+    # consumes the current one. Each K128 group spans four NZ blocks.
+    a = tle.dsa.to_tensor(a_l1, writable=False)
+    b = tle.dsa.to_tensor(b_l1, writable=False)
     for ks in tl.static_range(0, GROUPS_PER_CHUNK):
-        a = tle.dsa.subview(
-            a_l1, [ks * 4, 0, 0, 0], [4, BM // 16, 16, 32], [1, 1, 1, 1]
+        bank = ks & 1
+        offset = bank * (32 * 1024)
+        if ks >= 2:
+            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
+        for row in tl.static_range(0, BM // 16):
+            tle_raw.call(
+                "ascend_load_data_l12l0a",
+                offset + row * 16 * 128,
+                a,
+                ks * 4 * (BM // 16) + row,
+                0,
+                BM // 16,
+                False,
+                4,
+                0,
+                0,
+            )
+        tle_raw.call(
+            "ascend_load_data_l12l0b",
+            offset,
+            b,
+            ks * 4 * (BN // 16),
+            0,
+            1,
+            False,
+            4 * (BN // 16),
+            0,
+            0,
         )
-        b = tle.dsa.subview(
-            b_l1, [ks * 4, 0, 0, 0], [4, BN // 16, 16, 32], [1, 1, 1, 1]
-        )
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
         if DB_L0C and ks % 2 == 1:
             acc = c_l0_1
         else:
             acc = c_l0_0
-        res = tle.dsa.ascend.mmad_l1(
-            tle.dsa.to_tensor(a, writable=False),
-            tle.dsa.to_tensor(b, writable=False),
-            tle.dsa.to_tensor(acc, writable=True),
-            init=True,
-            transpose_b=True,
-            keep_l0c=True,
+        res = tle_raw.call(
+            "ascend_mmad_s8",
+            offset,
+            offset,
+            BM,
+            BN,
+            128,
+            False,
+            0,
+            False,
+            False,
+            False,
+            0,
+            False,
+            False,
+            True,
+            out=tle.dsa.to_tensor(acc, writable=True),
         )
         tle.dsa.to_buffer(res, bind_buffer=acc)
-        c_fix = tl.reshape(tle.dsa.to_tensor(acc, writable=False), (BN // 16, BM, 16))
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
+        c_fix = tle.dsa.to_tensor(acc, writable=False)
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
             p_ptr + ks * tile_elems,
@@ -665,6 +728,9 @@ def _cube_mmad_chunk_deqf16(
             0,
             False,
         )
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
+    if GROUPS_PER_CHUNK > 1:
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
 
 
 @triton.jit(do_not_specialize=["weight_offset_u64", "n_dim"])
@@ -1703,9 +1769,9 @@ def run_int8_cube_moe_bf16(
         combine_expert_outputs(z, topk_weights, out, None)
         return out
 
-    # Chunk large batches only if temporary buffers would exceed 2 GiB.
+    # Chunk large batches so temporary buffers stay within 1 GiB.
     max_r_bytes = k + n + 2 * k + 4 * n + 64
-    max_batch = max(1, ((2 << 30) - (64 << 20)) // (t * max_r_bytes))
+    max_batch = max(1, ((1 << 30) - (64 << 20)) // (t * max_r_bytes))
     start = 0
     while start < m:
         end = min(m, start + max_batch)

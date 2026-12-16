@@ -3,7 +3,6 @@
 """Cube/Vector pipelines for group128 Marlin expert projections on Ascend."""
 
 import ctypes
-import inspect
 from functools import lru_cache
 from operator import attrgetter
 
@@ -30,15 +29,7 @@ try:
 except (ImportError, AttributeError, RuntimeError):
     is_tle_supported = None
 
-try:
-    from triton.experimental.tle.language.raw import call as raw_call
-except (ImportError, AttributeError, RuntimeError):
-    raw_call = None
-
 tle = tle_api
-USE_TLE_RAW_CALL = tl.constexpr(
-    raw_call is not None and "out" in inspect.signature(raw_call).parameters
-)
 
 # Stagger wide FP16 workspaces by one 4 KiB page per Cube/Vector pair.
 CORE_WORKSPACE_PADDING = 2048  # FP16 elements
@@ -64,7 +55,7 @@ def check_tle_support(bits: int) -> None:
         raise NotImplementedError("Ascend fused_marlin_moe requires Triton TLE support")
     features = TLE_COMMON_FEATURES
     if bits == 4:
-        features += ("raw.call" if USE_TLE_RAW_CALL.value else "dsa.ascend.raw",)
+        features += ("raw.call",)
     if is_tle_supported is not None and not is_tle_supported(features):
         raise NotImplementedError(
             f"Ascend Marlin MoE requires TLE primitives {features}"
@@ -86,8 +77,6 @@ def check_tle_support(bits: int) -> None:
 @lru_cache(maxsize=32)
 def weight_cache_offset(device_index: int) -> int:
     """Return the device's non-allocating GM alias for streaming packed weights."""
-    if not torch.npu.get_device_name(device_index).startswith("Ascend910B"):
-        return 0
     try:
         query = ctypes.CDLL("libruntime.so").rtGetL2CacheOffset
     except (OSError, AttributeError):
@@ -944,11 +933,7 @@ def load_weight_tile(
     scales = tl.load(S + base + tl.arange(0, RB))
     if BITS == 4:
         h = tl.full((RB * 128,), 0, tl.float16)
-        if USE_TLE_RAW_CALL:
-            h = tle_raw.call("ascend_cast_int4_to_fp16", q, 0, RB * 128, out=h)
-        else:
-            # FlagTree 0.7 exposes registered Ascend bitcode only through this ABI.
-            h = tle.dsa.ascend.raw("cast_int4_to_fp16", q, 0, RB * 128, out=h)
+        h = tle_raw.call("ascend_cast_int4_to_fp16", q, 0, RB * 128, out=h)
     else:
         h = q.to(tl.int8, bitcast=True).to(tl.float16)
     values_h = tl.reshape(h, (RB, 128))

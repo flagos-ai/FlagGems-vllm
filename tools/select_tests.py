@@ -100,7 +100,7 @@ THEAD_MEGAPREATTENTION_SOURCES = (
 
 MARLIN_BACKEND_SOURCES = {
     vendor: f"src/flaggems_vllm/runtime/backend/_{vendor}/ops/fused_marlin_moe.py"
-    for vendor in ("hygon", "metax", "mthreads", "nvidia", "thead")
+    for vendor in ("ascend", "hygon", "metax", "mthreads", "nvidia", "thead")
 }
 
 
@@ -213,10 +213,13 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/runtime/backend/_ascend/_marlin_gemm.py": [
         "tests/test_fused_marlin_moe.py",
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe.py": [
+    "src/flaggems_vllm/runtime/backend/_ascend/_marlin_int8_cube.py": [
         "tests/test_fused_marlin_moe.py",
     ],
     "benchmark/ascend_marlin_moe.py": [
+        "tests/test_fused_marlin_moe.py",
+    ],
+    "benchmark/marlin_moe.py": [
         "tests/test_fused_marlin_moe.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
@@ -477,16 +480,24 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_megamoe.py",
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/_marlin_gemm.py": [
-        "benchmark/test_fused_marlin_moe_w4a16_int4.py",
-        "benchmark/test_fused_marlin_moe_w8a16_int8.py",
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
     ],
-    "src/flaggems_vllm/runtime/backend/_ascend/ops/fused_marlin_moe.py": [
-        "benchmark/test_fused_marlin_moe_w4a16_int4.py",
-        "benchmark/test_fused_marlin_moe_w8a16_int8.py",
+    "src/flaggems_vllm/runtime/backend/_ascend/_marlin_int8_cube.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    MARLIN_BACKEND_SOURCES["ascend"]: [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
     ],
     "benchmark/ascend_marlin_moe.py": [
-        "benchmark/test_fused_marlin_moe_w4a16_int4.py",
-        "benchmark/test_fused_marlin_moe_w8a16_int8.py",
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
+    ],
+    "benchmark/marlin_moe.py": [
+        MARLIN_BENCHMARKS["w4a16_int4"],
+        MARLIN_BENCHMARKS["w8a16_int8"],
     ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/attention.py": [
         "benchmark/test_flash_attn_varlen_func_w8a8_int8.py",
