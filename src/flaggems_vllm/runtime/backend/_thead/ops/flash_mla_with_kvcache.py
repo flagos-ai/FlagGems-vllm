@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""flash_mla_with_kvcache for T-Head PPU: sparse decode with an FP8 KV cache.
+"""flash_mla_with_kvcache for T-Head PPU: FP8 and BF16 sparse decode.
 
 This is the backend's registered flash_mla_with_kvcache. It serves the two
 sparse FP8 cache layouts with their own kernels and hands everything else --
@@ -24,13 +24,20 @@ The two layouts are different enough to be separate kernels and the caller does
 not say which one it has, so this picks by ``head_dim_k``:
 ``flash_mla_with_kvcache_model1`` for 512 (584 bytes per token) and
 ``flash_mla_with_kvcache_v32`` for 576 (656 bytes per token, the V3.2 layout).
+BF16 V32 uses its own guarded implementation: 576 BF16 values per token,
+without FP8 scales or dequantization. Other backends keep the generic entry.
 """
 import functools
+import math
 
+import torch
 import triton.experimental.tle as tle_api
 import triton.experimental.tle.language as tle
 
-from flaggems_vllm.ops.flash_mla_with_kvcache import _sparse_decode_dispatch
+from flaggems_vllm.ops.flash_mla_with_kvcache import (
+    FlashMLASchedMeta,
+    _sparse_decode_dispatch,
+)
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache as flash_mla_with_kvcache_generic,
 )
@@ -42,6 +49,10 @@ from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_model1 impo
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_v32 import (
     can_use_v32_thead,
     sparse_decode_v32_thead,
+)
+from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache_v32_bf16 import (
+    can_use_v32_bf16_thead,
+    sparse_decode_v32_bf16_thead,
 )
 
 _PRIMITIVES = (tle.gpu.alloc, tle.gpu.local_ptr)
@@ -92,7 +103,67 @@ def flash_mla_with_kvcache(
     multiply per tile; any other value, None included, takes the path that
     reads the scales as written. MODEL1 does not look at it: its scales are
     ue8m0 exponent bytes by layout and never anything else.
+    BF16 sparse decode ignores scale_fmt and preserves the cache in BF16.
     """
+    bf16_sparse = indices is not None and (
+        is_fp8_kvcache is False
+        or (isinstance(k_cache, torch.Tensor) and k_cache.dtype == torch.bfloat16)
+    )
+    if bf16_sparse:
+        # The common sparse validator describes FP8 packed caches. Validate
+        # BF16 separately before allocating outputs or initializing metadata.
+        if (
+            not _usable()
+            or is_fp8_kvcache is not False
+            or causal is not False
+            or head_dim_v != 512
+            or num_splits is not None
+            or not isinstance(tile_scheduler_metadata, FlashMLASchedMeta)
+            or any(
+                value is not None
+                for value in (
+                    topk_length,
+                    extra_k_cache,
+                    extra_indices_in_kvcache,
+                    extra_topk_length,
+                )
+            )
+        ):
+            raise NotImplementedError("Unsupported PPU BF16 sparse MLA arguments")
+        if not can_use_v32_bf16_thead(
+            q, k_cache, indices, out, None, attn_sink=attn_sink
+        ):
+            raise NotImplementedError("Unsupported PPU V32 BF16 shape, dtype or layout")
+        if softmax_scale is not None and (
+            type(softmax_scale) not in (int, float) or not math.isfinite(softmax_scale)
+        ):
+            raise NotImplementedError("BF16 softmax scale must be a finite host number")
+        out, lse, softmax_scale, _ = prepare_call(
+            q,
+            k_cache,
+            head_dim_v,
+            tile_scheduler_metadata,
+            num_splits,
+            softmax_scale,
+            causal,
+            is_fp8_kvcache,
+            indices,
+            extra_k_cache,
+            extra_indices_in_kvcache,
+            out,
+        )
+        sparse_decode_v32_bf16_thead(
+            q,
+            k_cache,
+            indices,
+            attn_sink=attn_sink,
+            out=out,
+            lse=lse,
+            sm_scale=softmax_scale,
+            sched_meta=tile_scheduler_metadata,
+        )
+        return out, lse
+
     if indices is None or not _usable():
         return flash_mla_with_kvcache_generic(
             q,
