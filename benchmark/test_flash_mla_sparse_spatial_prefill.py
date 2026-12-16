@@ -134,6 +134,8 @@ class SpatialSparsePrefillBenchmark(base.Benchmark):
             attn_sink=self.padded_sink,
             topk_length=lengths,
         )
+        # Native latency includes copying all three H8 slices into the caller's
+        # buffers. The spatial kernel writes those buffers directly.
         out[0].copy_(y[:, :8])
         out[1].copy_(high[:, :8])
         out[2].copy_(lse[:, :8])

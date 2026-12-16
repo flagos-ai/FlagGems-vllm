@@ -12,10 +12,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _inputs(width):
+def _device():
     device = flaggems_vllm.device
     if "c550" not in torch.cuda.get_device_name(device).lower():
         pytest.skip("MetaX C550 required")
+    return device
+
+
+def _inputs(width):
+    device = _device()
     rng = torch.Generator(device).manual_seed(933)
     q = torch.randn((7, 8, 576), device=device, dtype=torch.bfloat16, generator=rng)
     cache = torch.randn((20, 64, 1, 576), device=device, dtype=q.dtype, generator=rng)
@@ -148,6 +153,35 @@ def test_flash_mla_sparse_spatial_prefill(width, sink_on):
         _check(actual, _reference(*args, width, sink))
     for tensor in (output, maximum, lse):
         torch.testing.assert_close(tensor[:2], torch.full_like(tensor[:2], 4))
+
+
+@pytest.mark.flash_mla_sparse_spatial_prefill
+@pytest.mark.parametrize("hits", [127, 1023])
+def test_flash_mla_sparse_spatial_prefill_multiplicity(hits):
+    device = _device()
+    width = 2560
+    q = torch.zeros((1, 8, 576), dtype=torch.bfloat16, device=device)
+    kv = torch.zeros((2, 64, 576), dtype=q.dtype, device=device)
+    # Token 0 anchors the softmax at zero. The two repeated tokens have
+    # equal logits but opposite values, so BF16 weight rounding is visible.
+    q[:, :, 512] = 1
+    kv[0, 1, 512] = -9.25
+    kv[1, 0, 512] = -9.25
+    kv[0, 1, :512] = 4
+    kv[1, 0, :512] = -4
+    table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+    requests = torch.tensor([0], dtype=torch.int32, device=device)
+    queries = torch.tensor([[0, -1, -1, -1]], dtype=torch.int32, device=device)
+    indices = torch.full((1, 2048), -1, dtype=torch.int32, device=device)
+    indices[0, 0] = 0
+    indices[0, 1 : hits + 1] = 1
+    indices[0, hits + 1 : 2 * hits + 2] = 64
+
+    args = q, kv, table, requests, queries, indices
+    actual = flaggems_vllm.flash_mla_sparse_spatial_prefill(
+        *args, 0.0625, context_bound=width
+    )
+    _check(actual, _reference(*args, width, None))
 
 
 @pytest.mark.flash_mla_sparse_spatial_prefill

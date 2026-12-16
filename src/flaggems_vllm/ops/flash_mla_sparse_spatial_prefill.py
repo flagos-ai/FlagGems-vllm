@@ -246,7 +246,10 @@ def flash_mla_sparse_spatial_prefill(
     activations. The int32 block table maps each request's logical pages
     to physical pages. Int32 pack_request_ids[packs] names one request
     per pack and int32 pack_query_rows[packs, 4] lists its query rows.
-    Each query row must appear once, with -1 for padding in a pack.
+    The caller must ensure that removing -1 padding leaves a permutation
+    of range(rows) across all packs. This is unchecked to avoid a device
+    sync. Violations have undefined behavior. Duplicate rows can race,
+    and missing rows leave their output and statistics uninitialized or stale.
 
     Int32 topk_indices[rows, 2048] contains ordered causal logical slots.
     Each row consumes its original prefix of length equal to the count of
@@ -258,6 +261,12 @@ def flash_mla_sparse_spatial_prefill(
     Returns BF16 output[rows, 8, 512] and natural-scale FP32 maximum and
     LSE[rows, 8]. Invalid requests and empty attention rows yield zero,
     -inf maximum and +inf LSE. The optional FP32 sink[8] changes output only.
+
+    The denominator uses FP32 weights. The value product rounds each
+    exp(score - anchor) * multiplicity to BF16. For normal weights rounded
+    to nearest, this cast alone contributes at most 2**-8 times the
+    attention-weighted mean absolute value per output component.
+    Cancellation can make the relative output error larger.
 
     out may supply three output buffers. Optional workspace is a tuple of
     flat int32 words and counts and FP32 scores, sized for at least one
