@@ -35,11 +35,15 @@ def _string_list(value: Any, field: str) -> list[str]:
     return value
 
 
-def load_targets(value: str) -> dict[str, list[str]]:
+def load_targets(value: str) -> dict[str, Any]:
     payload = json.loads(value)
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
         raise ValueError("targets must be a schema_version 1 JSON object")
+    mode = payload.get("mode", "")
+    if not isinstance(mode, str):
+        raise ValueError("mode must be a string")
     return {
+        "mode": mode,
         "tests": _string_list(payload.get("tests"), "tests"),
         "benchmarks": _string_list(payload.get("benchmarks"), "benchmarks"),
     }
@@ -74,6 +78,7 @@ def load_policy(path: Path, backend: str) -> dict[str, Any]:
         raise ValueError(f"capabilities for {backend!r} must be an object")
     policy = {**defaults, **override}
     policy["tests_allow"] = _string_list(policy.get("tests_allow"), "tests_allow")
+    policy["smoke_tests"] = _string_list(policy.get("smoke_tests", []), "smoke_tests")
     policy["benchmarks_allow"] = _string_list(
         policy.get("benchmarks_allow"), "benchmarks_allow"
     )
@@ -88,14 +93,20 @@ def load_policy(path: Path, backend: str) -> dict[str, Any]:
 
 
 def apply_policy(
-    targets: dict[str, list[str]], policy: dict[str, Any]
+    targets: dict[str, Any], policy: dict[str, Any]
 ) -> dict[str, list[str]]:
-    allowed_tests = set(policy["tests_allow"])
-    tests = (
-        targets["tests"]
-        if policy["allow_all_tests"]
-        else [target for target in targets["tests"] if target in allowed_tests]
-    )
+    requested_tests = targets["tests"]
+    if requested_tests:
+        allowed_tests = set(policy["tests_allow"])
+        tests = (
+            requested_tests
+            if policy["allow_all_tests"]
+            else [target for target in requested_tests if target in allowed_tests]
+        )
+    elif targets.get("mode") == "smoke":
+        tests = list(policy.get("smoke_tests") or [])
+    else:
+        tests = []
 
     benchmarks: list[str] = []
     if policy["benchmarks_enabled"]:
@@ -165,14 +176,18 @@ def main() -> int:
         raise ValueError(f"environment variable {args.targets_env!r} is not set")
 
     requested_targets = load_targets(raw_targets)
-    for kind, values in requested_targets.items():
+    for kind in ("tests", "benchmarks"):
         requested_targets[kind] = [
-            validate_target(args.repo_root, target, kind) for target in values
+            validate_target(args.repo_root, target, kind)
+            for target in requested_targets[kind]
         ]
 
     policy = load_policy(args.capabilities, args.backend)
     targets = apply_policy(requested_targets, policy)
     for kind in ("tests", "benchmarks"):
+        targets[kind] = [
+            validate_target(args.repo_root, target, kind) for target in targets[kind]
+        ]
         dropped = [
             target for target in requested_targets[kind] if target not in targets[kind]
         ]
