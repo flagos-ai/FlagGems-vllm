@@ -632,13 +632,16 @@ def flash_varlen_int8_fwd_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     DECODE_FASTPATH: tl.constexpr = False,
+    REVERSE_Q: tl.constexpr = False,
 ):
-    program_tile = tl.program_id(0)
-    (tile, batch, head) = (
-        program_tile // KV_SPLITS,
-        tl.program_id(1),
-        tl.program_id(2),
-    )
+    batch = tl.program_id(1)
+    if REVERSE_Q:
+        head = tl.program_id(0)
+        program_tile = tl.num_programs(2) - 1 - tl.program_id(2)
+    else:
+        head = tl.program_id(2)
+        program_tile = tl.program_id(0)
+    tile = program_tile // KV_SPLITS
     split_id = program_tile % KV_SPLITS
     kv_head = head if FOLD else head // GROUP
     query_tile: tl.constexpr = BM // GROUP if FOLD else BM
