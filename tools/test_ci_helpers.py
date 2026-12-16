@@ -1537,6 +1537,56 @@ class InstallFlagGemsTest(TemporaryRepositoryTestCase):
 
 
 class VendorContainerSetupContractTest(unittest.TestCase):
+    def test_setup_installs_ascend_shmem_before_compiler_in_both_modes(self):
+        root = Path(__file__).resolve().parents[1]
+        for backend, no_venv, skip_backend_deps in (
+            ("ascend-cann900", "1", ""),
+            ("ascend-cann900", "0", "0"),
+            ("ascend-cann900", "0", "1"),
+            ("ascend-cann850", "1", ""),
+            ("nvidia-cuda128", "1", ""),
+        ):
+            with self.subTest(
+                backend=backend, no_venv=no_venv, skip_backend_deps=skip_backend_deps
+            ):
+                proc = subprocess.run(
+                    ["bash", str(root / "tools/setup.sh"), backend, "--dry-run"],
+                    env={
+                        **os.environ,
+                        "BASH_ENV": os.devnull,
+                        "PYTHON": sys.executable,
+                        "NO_VENV": no_venv,
+                        "SKIP_BACKEND_DEPS": skip_backend_deps,
+                        "SKIP_FLAGGEMS": "1",
+                        "SKIP_PROJECT": "1",
+                        "SKIP_VLLM": "1",
+                        "SKIP_SMOKE": "1",
+                        "SKIP_COMPILER": "0",
+                        "COMPILER": "flagtree",
+                        "STRICT_TRITON_IMPORT": "0",
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                installs = [
+                    line for line in proc.stdout.splitlines() if "cann-shmem" in line
+                ]
+                if backend != "ascend-cann900":
+                    self.assertEqual(installs, [])
+                    continue
+                self.assertEqual(len(installs), 1)
+                self.assertIn("install (flagos index)", installs[0])
+                self.assertIn("cann-shmem==1.6.0", installs[0])
+                self.assertEqual("--no-deps" in installs[0], no_venv == "1")
+                self.assertNotIn("torch", installs[0])
+                self.assertLess(
+                    proc.stdout.index("cann-shmem==1.6.0"),
+                    proc.stdout.index("Installing FlagTree"),
+                )
+
     def test_runtime_deps_keep_sqlalchemy_compatible_with_flag_gems(self):
         import yaml
 
