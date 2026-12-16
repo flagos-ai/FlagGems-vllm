@@ -128,6 +128,9 @@ from flaggems_vllm.runtime.backend._metax.ops.split_kv_compress_norm_rope_insert
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
 
+from .deterministic_ragged_topk import deterministic_ragged_topk
+from .qsa_sparse_paged_attention import qsa_sparse_paged_attention
+
 __all__ = [
     "build_flashinfer_mixed_sparse_indices",
     "compute_topk_scores",
@@ -225,6 +228,3 @@ __all__ += [
     "top_k_per_row_decode",
     "top_k_per_row_prefill",
 ]
-
-from .deterministic_ragged_topk import deterministic_ragged_topk
-from .qsa_sparse_paged_attention import qsa_sparse_paged_attention

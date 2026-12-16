@@ -75,4 +75,4 @@ HEURISTICS_CONFIGS = {
     },
 }
 
-HEURISTICS_CONFIGS["qsa_prefill_logits"] = {"LAUNCH_CONFIG": lambda args: (16,1,4)}
+HEURISTICS_CONFIGS["qsa_prefill_logits"] = {"LAUNCH_CONFIG": lambda args: (16, 1, 4)}
