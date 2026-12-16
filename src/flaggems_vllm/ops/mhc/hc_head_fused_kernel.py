@@ -178,6 +178,7 @@ def _hc_weighted_store(
     configs=_hc_configs(),
     key=["T", "H", "HC"],
     strategy=["log", "default", "default"],
+    use_cuda_graph=True,
 )
 @triton.jit
 def _hc_head_fused_kernel(

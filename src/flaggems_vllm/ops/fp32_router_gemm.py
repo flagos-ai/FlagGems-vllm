@@ -6,6 +6,8 @@ to FP32 on load; router weights and returned logits stay FP32. No bias is
 applied here. Unsupported dimensions or larger batches are explicitly rejected.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -195,7 +197,29 @@ def _launch(
     return output
 
 
-def _loop_schedule(m, dtype):
+def _is_nvidia_h800(device_index: int | None) -> bool:
+    """Whether the active device is a non-MIG NVIDIA H800.
+
+    H20 and H800 are both SM90, so compute capability alone cannot distinguish
+    them. Cache by device index because a node can mix GPU models.
+    """
+    if device_index is None:
+        device_index = torch_device_fn.current_device()
+    return _is_nvidia_h800_by_index(device_index)
+
+
+@functools.lru_cache(maxsize=None)
+def _is_nvidia_h800_by_index(device_index: int) -> bool:
+    props = torch.cuda.get_device_properties(device_index)
+    name_tokens = props.name.replace("_", " ").replace("-", " ").upper().split()
+    return (
+        (props.major, props.minor) == (9, 0)
+        and "H800" in name_tokens
+        and "MIG" not in name_tokens
+    )
+
+
+def _loop_schedule(m, dtype, *, is_h800: bool = False):
     """(loop_unroll, prefetch distance) for the K loop of the (m, dtype) launch bucket.
 
     The K loop has 6 iterations at block_k=1024 (12 at 512), so unroll 6 is a full
@@ -204,19 +228,28 @@ def _loop_schedule(m, dtype):
     unrolling gains 4-30% over the plain loop for most M; for bf16 M=2..4 the prefetch
     (reorder=1) adds up to 8 points on top. Buckets whose best gain is under 3%, or that
     the unroll slows down (fp32 M=17..18), keep the plain loop. Without the FlagTree
-    hint the plain loop is used everywhere, as on upstream Triton.
+    hint the plain loop is used everywhere, as on upstream Triton. H800 also
+    overrides the H20 schedule for bf16 M=5..12, bf16 M=16, fp32 M=1, and fp32
+    M>24. In particular, unroll=3 increases register and instruction pressure
+    for fp32 M>24 and is consistently slower than the original implementation.
     """
     if not _HAS_REORDER_LOOP_LOADS:
         return 1, 0
     if dtype == torch.bfloat16:
         if 2 <= m <= 4:
             return 6, 1
-        if 5 <= m <= 12 or m >= 17:
-            return 6, 0
+        if 5 <= m <= 12:
+            return (6, 1) if is_h800 else (6, 0)
         if m == 16:
-            return 2, 0
+            return (6, 0) if is_h800 else (2, 0)
+        if m >= 17:
+            return 6, 0
         return 1, 0
-    if m == 1 or 17 <= m <= 18:
+    if m == 1:
+        return (3, 0) if is_h800 else (1, 0)
+    if 17 <= m <= 18:
+        return 1, 0
+    if is_h800 and m > 24:
         return 1, 0
     if m <= 11 or 19 <= m <= 24:
         return 6, 0
@@ -246,7 +279,9 @@ def _fp32_router_gemm_op(
         block_m, block_k = 8, 1024
     else:
         block_m, block_k = 16, 512
-    loop_unroll, reorder = _loop_schedule(m, input.dtype)
+    loop_unroll, reorder = _loop_schedule(
+        m, input.dtype, is_h800=_is_nvidia_h800(input.device.index)
+    )
     return _launch(
         input,
         router_weight,
