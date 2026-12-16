@@ -18,7 +18,9 @@ def vendor_native(vendor):
             op = getattr(DeepseekV41DecoderLayer, "hc_collapse", None)
             return op if callable(op) else None
         if vendor == "metax":
-            from vllm_metax.model_executor.kernels.mhc.torch import mhc_pre_apply_mix_ref
+            from vllm_metax.model_executor.kernels.mhc.torch import (
+                mhc_pre_apply_mix_ref,
+            )
 
             def run(x, pre_mix):
                 return mhc_pre_apply_mix_ref(x, pre_mix.unsqueeze(-1))

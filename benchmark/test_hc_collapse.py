@@ -55,7 +55,9 @@ def test_hc_collapse():
         native = vendor_native(flaggems_vllm.vendor_name)
         if native is None:
             if flaggems_vllm.vendor_name == "nvidia":
-                pytest.skip(f"NVIDIA vLLM baseline: {workload.NATIVE_UNAVAILABLE_REASON}")
+                pytest.skip(
+                    f"NVIDIA vLLM baseline: {workload.NATIVE_UNAVAILABLE_REASON}"
+                )
             print(
                 "Installed native HC API unavailable; timing the model source reference."
             )

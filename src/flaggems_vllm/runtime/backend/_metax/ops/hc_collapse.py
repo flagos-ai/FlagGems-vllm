@@ -89,10 +89,7 @@ def _hc_collapse_metax_kernel(
             other=0.0,
         ).to(tl.float32)
         x = tl.load(
-            X
-            + t[:, None, None] * ST
-            + cc[None, :, None] * SC
-            + h[None, None, :] * SH,
+            X + t[:, None, None] * ST + cc[None, :, None] * SC + h[None, None, :] * SH,
             mask=(t[:, None, None] < T)
             & (cc[None, :, None] < HC)
             & (h[None, None, :] < H),
@@ -142,9 +139,7 @@ def _launch(x, pre_mix, *, block_t_override=None, wave64=False):
 
     if t * h >= 2**31:
         raise NotImplementedError("hc_collapse output exceeds int32 indexing")
-    max_x_offset = sum(
-        (size - 1) * stride for size, stride in zip(x.shape, x.stride())
-    )
+    max_x_offset = sum((size - 1) * stride for size, stride in zip(x.shape, x.stride()))
     max_p_offset = sum(
         (size - 1) * stride for size, stride in zip(pre_mix.shape, pre_mix.stride())
     )

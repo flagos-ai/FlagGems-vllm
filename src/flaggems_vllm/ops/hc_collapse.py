@@ -94,7 +94,9 @@ def hc_collapse(x, pre_mix):
         return metax_hc_collapse(x, pre_mix)
     validate_inputs(x, pre_mix)
     if x.device.type != "cuda" or runtime.device.vendor_name != "nvidia":
-        raise NotImplementedError("hc_collapse requires NVIDIA, Ascend or MetaX tensors")
+        raise NotImplementedError(
+            "hc_collapse requires NVIDIA, Ascend or MetaX tensors"
+        )
     t, hc, h = x.shape
     if not t or not h:
         return x.new_empty((t, h))
