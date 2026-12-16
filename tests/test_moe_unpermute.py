@@ -2003,6 +2003,8 @@ def test_mixed_operator_baseline_selection(monkeypatch, tmp_path, vendor, overri
             ("hygon", "quantize_and_insert_k_cache"),
             ("mthreads", "mamba_mixer2"),
             ("mthreads", "quantize_and_insert_k_cache"),
+            ("thead", "mamba_mixer2"),
+            ("thead", "quantize_and_insert_k_cache"),
         ):
             assert state.base_data is None
         elif op == "other":
