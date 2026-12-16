@@ -15,6 +15,7 @@
 import importlib
 import inspect
 from types import FunctionType
+from typing import Optional
 
 import pytest
 import torch
@@ -26,6 +27,7 @@ from flaggems_vllm.ops import fused_inv_rope_fp8_quant as generic_inv_rope_fp8_q
 from flaggems_vllm.utils.device_info import get_device_capability
 
 from . import base
+from . import conftest as report
 
 pytestmark = (
     pytest.mark.skip(reason="inverse-RoPE uses INT8 on this backend")
@@ -193,17 +195,45 @@ def _prepare_vllm_baseline_pdl(monkeypatch):
     print("vLLM baseline: default launch_pdl=False")
 
 
-def _validate_baseline(device):
-    """Verify the selected baseline's output contract before measuring it."""
+def _scale_mode(out: torch.Tensor, scale: torch.Tensor, packed: bool) -> str:
+    """Identify the quantization rule on a unit input at position zero."""
+    if out.shape != (1, 1, HEAD_DIM) or out.dtype != torch.float8_e4m3fn:
+        raise RuntimeError("Expected one head of E4M3FN output")
+    out_float = out.float()
+    if packed:
+        # 2**-8 has UE8M0 exponent byte 119 in each of the four blocks.
+        if (
+            scale.shape == (1, 1, 1)
+            and scale.dtype == torch.int32
+            and torch.equal(scale, torch.full_like(scale, 0x77777777))
+            and torch.equal(out_float, torch.full_like(out_float, 256.0))
+        ):
+            return "packed UE8M0"
+        raise RuntimeError("Expected power-of-two packed UE8M0 scales")
+
+    if (
+        scale.shape != (1, 1, HEAD_DIM // QUANT_GROUP_SIZE)
+        or scale.dtype != torch.float32
+    ):
+        raise RuntimeError("Expected one FP32 scale per quantization block")
+    # Some vLLM versions round to powers of two even with FP32 storage.
+    for value, mode in ((448.0, "continuous FP32"), (256.0, "power-of-two FP32")):
+        if torch.equal(out_float, torch.full_like(out_float, value)) and torch.allclose(
+            scale, torch.full_like(scale, 1.0 / value), rtol=1e-6, atol=0
+        ):
+            return mode
+    raise RuntimeError("Unexpected FP32 scales or quantized values for unit input")
+
+
+def _baseline_mismatch(device, packed: bool) -> Optional[str]:
+    """Probe both implementations once per requested scale format, outside timing."""
     source = vllm_fused_inv_rope_fp8_quant.__module__
     if source.startswith("flaggems_vllm"):
         raise RuntimeError("The vLLM baseline was redirected to FlagGems-vllm")
-    print(f"vLLM baseline: {source}.fused_inv_rope_fp8_quant (packed UE8M0 scales)")
-
     o = torch.ones(1, 1, HEAD_DIM, dtype=torch.bfloat16, device=device)
     positions = torch.zeros(1, dtype=torch.int64, device=device)
     cache = _make_cos_sin_cache(1, ROPE_DIM, torch.device(device))
-    out, scale = _vllm_fused_inv_rope_fp8_quant(
+    args = (
         o,
         positions,
         cache,
@@ -212,25 +242,20 @@ def _validate_baseline(device):
         NOPE_DIM,
         ROPE_DIM,
         QUANT_GROUP_SIZE,
-        True,
+        packed,
     )
-
-    # A unit input gives scale 2**-8, whose UE8M0 exponent byte is 119.
-    out_float = out.float()
-    valid = (
-        out.shape == (1, 1, HEAD_DIM)
-        and out.dtype == torch.float8_e4m3fn
-        and scale.shape == (1, 1, 1)
-        and scale.dtype == torch.int32
-        and torch.equal(scale, torch.full_like(scale, 0x77777777))
-        and torch.equal(out_float, torch.full_like(out_float, 256.0))
+    baseline = _scale_mode(*_vllm_fused_inv_rope_fp8_quant(*args), packed)
+    candidate = _scale_mode(*_gems_fused_inv_rope_fp8_quant(*args), packed)
+    print(
+        f"vLLM baseline: {source}.fused_inv_rope_fp8_quant ({baseline}), "
+        f"FlagGems-vllm: {candidate}"
     )
-    if not valid:
-        raise RuntimeError(
-            f"Baseline {source} has incompatible packed quantization semantics. "
-            "FlagGems requires power-of-two UE8M0 scales. "
-            "This baseline is not an equivalent comparison."
+    if baseline != candidate:
+        return (
+            f"Scale rules differ (vLLM: {baseline}, FlagGems-vllm: {candidate}). "
+            "Diagnostic latencies only."
         )
+    return None
 
 
 class FusedInvRopeFP8QuantBenchmark(base.GenericBenchmark):
@@ -255,15 +280,45 @@ class FusedInvRopeFP8QuantBenchmark(base.GenericBenchmark):
         super().init_user_config()
         if any(len(shape) != 4 for shape in self.shapes):
             raise ValueError(f"Invalid fused_inv_rope_fp8_quant shapes: {self.shapes}")
-        if any(shape[3] is not True for shape in self.shapes):
-            raise ValueError(
-                "fused_inv_rope_fp8_quant benchmarks require "
-                "tma_aligned_scales=True (packed scales)"
-            )
+        if any(not isinstance(shape[3], bool) for shape in self.shapes):
+            raise ValueError("tma_aligned_scales must be a boolean")
+
+    def run(self):
+        self.diagnostics = {}
+        first = len(report.TEST_RESULTS.get(self.op_name, {}).get("details", []))
+        super().run()
+        # Keep diagnostic timings out of the fields used for scoring.
+        details = report.TEST_RESULTS.get(self.op_name, {}).get("details", [])
+        for detail in details[first:]:
+            for index, row in enumerate(detail["result"]):
+                row.update(self.diagnostics.get((detail["dtype"], index), {}))
 
     def get_input_iter(self, dtype):
-        _validate_baseline(self.device)
-        yield from super().get_input_iter(dtype)
+        mismatches = {
+            packed: _baseline_mismatch(self.device, packed)
+            for packed in {shape[3] for shape in self.shapes}
+        }
+        for index, inputs in enumerate(super().get_input_iter(dtype)):
+            reason = mismatches[inputs[-1]]
+            if reason is None:
+                yield inputs
+                continue
+            diagnostic = {"base_miss_reason": reason}
+            self.diagnostics[str(dtype), index] = diagnostic
+            if "latency" not in self.to_bench_metrics:
+                yield inputs
+                continue
+            if "latency_base" in self.to_bench_metrics:
+                diagnostic["diagnostic_latency_base_ms"] = self.get_latency(
+                    self.torch_op, *inputs
+                )
+            print(f"{self.op_name} {self.shapes[index]}: {diagnostic}")
+            # The shared runner also scores against offline data without a live
+            # baseline. Suppress both comparisons only for the incompatible row.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(self, "to_bench_metrics", ["latency"])
+                patch.setattr(report.Config, "base_data", None)
+                yield inputs
 
 
 @pytest.mark.skipif(
