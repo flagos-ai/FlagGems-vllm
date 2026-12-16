@@ -32,6 +32,8 @@ def _require_tle():
         and callable(getattr(tle_api, "scope", None))
         and callable(getattr(ascend, "sub_vec_id", None))
         and callable(getattr(ascend, "sync_block_all", None))
+        and callable(getattr(ascend, "sync_block_set", None))
+        and callable(getattr(ascend, "sync_block_wait", None))
     ):
         raise NotImplementedError("MegaPreAttention requires Ascend TLE and SHMEM")
 
@@ -309,6 +311,9 @@ def _megapreattention_kernel(
     INDEX: tl.constexpr = tl.int64 if WIDE_OFFSETS else tl.int32
     rank_row = tl.cast(Rank, INDEX) * WINDOW
 
+    # Unaligned single-window shards can share a post tile across ranks.
+    PAIRED: tl.constexpr = PIPELINED and WINDOW % BM == 0
+    SUB_JOBS: tl.constexpr = (BM // BT // 2) * GROUPS
     T: tl.constexpr = LOCAL_T * TP
     for window in range(tl.cdiv(LOCAL_T, WINDOW)):
         if WINDOW == LOCAL_T:
@@ -484,55 +489,92 @@ def _megapreattention_kernel(
                         acc,
                         valid[:, None],
                     )
-        # The tail splits a row across Cubes and RoPE has separate Vector
-        # producers. A paired Cube-to-Vector event cannot join those dependencies.
-        tle_api.dsa.ascend.sync_block_all("all", 10)
+                if phase == 0 and PAIRED:
+                    # One FIX -> MTE2 event per pair, consumed before ALL 10.
+                    tle_api.dsa.ascend.sync_block_set("cube", "vector", 4)
 
-        with tle_api.scope(core_mode="vector"):
-            post_worker = pid * 2 + tle_api.dsa.ascend.sub_vec_id().to(tl.int32)
-            if PIPELINED:
-                # ALL 10 joins every reader, including Cubes sharing tail
-                # tiles. Clear each local receive row once, including padding.
-                for received in range(post_worker, tiles, CORES * 2):
-                    offsets = received * TILE_STRIDE + tl.arange(0, TILE_STRIDE)
-                    tl.store(Signals + offsets, 0)
-            for post_task in range(post_worker, post_tiles * GROUPS, CORES * 2):
-                tile, delta, limit = _window_tile(
-                    (post_task // GROUPS).to(INDEX),
-                    start,
-                    rows,
-                    LOCAL_T,
-                    WINDOW,
-                    TP,
-                    BT,
-                )
-                _finish_tile(
-                    Projected,
-                    QNorm,
-                    KNorm,
-                    Prepared,
-                    Slots,
-                    Q,
-                    K,
-                    V,
-                    Gate,
-                    Cache,
-                    tile,
-                    post_task % GROUPS,
-                    delta,
-                    limit,
-                    QH,
-                    KH,
-                    SS,
-                    PLANE,
-                    CACHE_SLOTS,
-                    D,
-                    R,
-                    EPS,
-                    BT,
-                    BQ,
-                    BKV,
-                )
+            if phase == 1:
+                # Join remote projections and tail rows shared by several Cubes.
+                tle_api.dsa.ascend.sync_block_all("all", 10)
+
+            if phase == 1 or PAIRED:
+                with tle_api.scope(core_mode="vector"):
+                    sub = tle_api.dsa.ascend.sub_vec_id().to(tl.int32)
+                    post_worker = pid * 2 + sub
+                    if PAIRED:
+                        # Only whole waves of BM valid rows have one owner per block.
+                        local_begin = Rank * tl.cdiv(rows, BT) * GROUPS
+                        early_jobs = rows // (BM * CORES) * CORES * 2 * SUB_JOBS
+                    if phase == 0:
+                        # All sends and independent RoPE writes precede either wait.
+                        tle_api.dsa.ascend.sync_block_all("all_vector", 6)
+                        tle_api.dsa.ascend.sync_block_wait("cube", "vector", 4)
+                        post_count = early_jobs
+                    else:
+                        if PIPELINED:
+                            # ALL 10 joins every signal reader, including tail Cubes.
+                            for received in range(post_worker, tiles, CORES * 2):
+                                offsets = received * TILE_STRIDE + tl.arange(
+                                    0, TILE_STRIDE
+                                )
+                                tl.store(Signals + offsets, 0)
+                        post_count = post_tiles * GROUPS
+                        if PAIRED:
+                            post_count -= early_jobs
+
+                    for post_job in range(post_worker, post_count, CORES * 2):
+                        if phase == 0:
+                            # Each subcore owns half of its Cube's rows per wave.
+                            stripe = post_job // (CORES * 2)
+                            block = stripe // SUB_JOBS * CORES + pid
+                            post_task = (
+                                local_begin
+                                + (block * 2 + sub) * SUB_JOBS
+                                + stripe % SUB_JOBS
+                            )
+                        elif PAIRED:
+                            # Skip the contiguous local prefix already consumed.
+                            post_task = tl.where(
+                                post_job < local_begin, post_job, post_job + early_jobs
+                            )
+                        else:
+                            post_task = post_job
+                        tile, delta, limit = _window_tile(
+                            (post_task // GROUPS).to(INDEX),
+                            start,
+                            rows,
+                            LOCAL_T,
+                            WINDOW,
+                            TP,
+                            BT,
+                        )
+                        _finish_tile(
+                            Projected,
+                            QNorm,
+                            KNorm,
+                            Prepared,
+                            Slots,
+                            Q,
+                            K,
+                            V,
+                            Gate,
+                            Cache,
+                            tile,
+                            post_task % GROUPS,
+                            delta,
+                            limit,
+                            QH,
+                            KH,
+                            SS,
+                            PLANE,
+                            CACHE_SLOTS,
+                            D,
+                            R,
+                            EPS,
+                            BT,
+                            BQ,
+                            BKV,
+                        )
 
         # Complete local resets before the group barrier lets any sender
         # reuse the same slots in the next window, layer or graph replay.
@@ -772,9 +814,9 @@ class MegaPreAttentionWorkspace:
         groups = max(triton.cdiv(qh, bq), triton.cdiv(kh, bkv))
         # A second row tile per Cube makes rank-striped GEMM worthwhile.
         pipelined = triton.cdiv(local_t, runtime.block_rows) > runtime.cores
-        # BiShengIR's automatic C/V pipeline drops explicit barriers inside
-        # the window loop. Keep synchronization manual across multiple windows.
-        manual_sync = True if local_t > runtime.window else None
+        # Keep paired events and loop barriers under explicit C/V control.
+        window = min(local_t, runtime.window)
+        manual_sync = True if pipelined and window % runtime.block_rows == 0 else None
         # Widen before multiplying the row index when any linear offset needs it.
         wide_offsets = (
             max(
@@ -807,7 +849,7 @@ class MegaPreAttentionWorkspace:
                 runtime.signals,
                 runtime.rank,
                 local_t,
-                min(local_t, runtime.window),
+                window,
                 self.tp,
                 width,
                 qh,
