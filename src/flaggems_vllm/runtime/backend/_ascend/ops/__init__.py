@@ -95,6 +95,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_qk_rmsnorm_rope_gate import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
     fused_save_compress_norm,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
 )
@@ -128,9 +129,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import (
     indexer_k_quant_and_cache,
-)
-from flaggems_vllm.runtime.backend._ascend.ops.insert_context_kv import (
-    insert_context_kv,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.kda_gate_cumsum import (
     kda_gate_cumsum_triton,
@@ -246,6 +244,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.trace_replay import apply_trace_tokens
+from flaggems_vllm.runtime.backend._ascend.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.try_low_latency_gemm import (
     try_low_latency_gemm,
 )
@@ -303,6 +304,7 @@ __all__ = [
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_save_compress_norm",
+    "gate_sigmoid_mul",
     "gather_conv_state",
     "gather_kda_state",
     "gather_sampler_output",
@@ -321,7 +323,6 @@ __all__ = [
     "indexer_epilogue",
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",
-    "insert_context_kv",
     "invoke_fused_moe_triton_kernel",
     "kda_gate_cumsum_triton",
     "kda_recoverssm_verify",
@@ -374,6 +375,7 @@ __all__ = [
     "top_k_top_p",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
+    "triton_reshape_and_cache_flash",
     "try_low_latency_gemm",
     "unpack_seq_triton",
     "v2_apply_penalties",
