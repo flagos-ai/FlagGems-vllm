@@ -2888,7 +2888,10 @@ _GATE_ROW_BLOCK_DEFAULT = (
 # 8192 row at 33.3 us; 8192 columns reaches 94.9 us and 30.6 us, i.e. 1.015x /
 # 1.090x against the vendor op (cell 0.961 -> 1.015, mean 0.970 -> 1.053).
 if _is_hcu_device():
-    _GATE_ROW_BLOCK_DEFAULT = "8192"
+    # 4096 columns per program measured on BW1000: the 32768 row stays ~1.58x
+    # and the 8192 row rises from 0.94-0.98x to 1.07-1.15x, while 2048 loses
+    # that row again (0.96/0.90) and disabling the row kernel gives ~1.00x.
+    _GATE_ROW_BLOCK_DEFAULT = "4096"
 _GATE_ROW_BLOCK = int(os.environ.get("FG_KDA_GATE_ROW_BLOCK", _GATE_ROW_BLOCK_DEFAULT))
 
 
@@ -3731,6 +3734,7 @@ def _kda_fwd_h_o_triton_kernel(
     hseg,
     seg_state,
     seg_gsum,
+    seg_mtx,
     cu_seqlens,
     chunk_offsets,
     scale,
@@ -3749,6 +3753,7 @@ def _kda_fwd_h_o_triton_kernel(
     PASS1: tl.constexpr,
     SEG_CHUNKS: tl.constexpr,
     DTYPE_ID: tl.constexpr,
+    DUAL: tl.constexpr = False,
 ):
     # ``NSEG > 1`` runs the two-pass segmented scan: the program id on axis 1 is
     # the segment, so the grid is ``(V / BV, NSEG, N * HV)`` and each program only
@@ -3803,6 +3808,36 @@ def _kda_fwd_h_o_triton_kernel(
             b_h3 = tl.zeros([64, BV], dtype=tl.float32)
         if K > 192:
             b_h4 = tl.zeros([64, BV], dtype=tl.float32)
+
+    if DUAL:
+        # The map walk rides along in pass 1: same body with ``u = 0`` and
+        # ``h0 = I``, which leaves exactly the transition the segment applies to
+        # the state it inherits.  Sharing the ``w``/``kg`` loads of pass 1 is the
+        # whole point -- a separate compose launch reads them again.
+        o_v = i_v * BV + tl.arange(0, BV)
+        o_k1 = tl.arange(0, 64)
+        if STATE_V_FIRST:
+            b_m1 = tl.where(o_v[:, None] == o_k1[None, :], 1.0, 0.0)
+        else:
+            b_m1 = tl.where(o_k1[:, None] == o_v[None, :], 1.0, 0.0)
+        if K > 64:
+            o_k2 = 64 + o_k1
+            if STATE_V_FIRST:
+                b_m2 = tl.where(o_v[:, None] == o_k2[None, :], 1.0, 0.0)
+            else:
+                b_m2 = tl.where(o_k2[:, None] == o_v[None, :], 1.0, 0.0)
+        if K > 128:
+            o_k3 = 128 + o_k1
+            if STATE_V_FIRST:
+                b_m3 = tl.where(o_v[:, None] == o_k3[None, :], 1.0, 0.0)
+            else:
+                b_m3 = tl.where(o_k3[:, None] == o_v[None, :], 1.0, 0.0)
+        if K > 192:
+            o_k4 = 192 + o_k1
+            if STATE_V_FIRST:
+                b_m4 = tl.where(o_v[:, None] == o_k4[None, :], 1.0, 0.0)
+            else:
+                b_m4 = tl.where(o_k4[:, None] == o_v[None, :], 1.0, 0.0)
 
     if PASS1:
         # the segment's end state (stored below) and the log2 decay it hands to a
@@ -3906,14 +3941,20 @@ def _kda_fwd_h_o_triton_kernel(
         for _u in tl.static_range(UNROLL):
             i_t = i_t0 + _u
             # v_new = u - w @ h
+            if DUAL:
+                b_v2 = tl.zeros([BT, BV], dtype=tl.float32)
             p_w = tl.make_block_ptr(
                 w, (T, K), (HV * K, 1), (i_t * BT, 0), (BT, 64), (1, 0)
             )
             b_w = tl.load(p_w, boundary_check=(0, 1))
             if STATE_V_FIRST:
                 b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
+                if DUAL:
+                    b_v2 += tl.dot(b_w, tl.trans(b_m1).to(b_w.dtype))
             else:
                 b_v = tl.dot(b_w, b_h1.to(b_w.dtype))
+                if DUAL:
+                    b_v2 += tl.dot(b_w, b_m1.to(b_w.dtype))
             if K > 64:
                 p_w = tl.make_block_ptr(
                     w, (T, K), (HV * K, 1), (i_t * BT, 64), (BT, 64), (1, 0)
@@ -3921,8 +3962,12 @@ def _kda_fwd_h_o_triton_kernel(
                 b_w = tl.load(p_w, boundary_check=(0, 1))
                 if STATE_V_FIRST:
                     b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
+                    if DUAL:
+                        b_v2 += tl.dot(b_w, tl.trans(b_m2).to(b_w.dtype))
                 else:
                     b_v += tl.dot(b_w, b_h2.to(b_w.dtype))
+                    if DUAL:
+                        b_v2 += tl.dot(b_w, b_m2.to(b_w.dtype))
             if K > 128:
                 p_w = tl.make_block_ptr(
                     w, (T, K), (HV * K, 1), (i_t * BT, 128), (BT, 64), (1, 0)
@@ -3930,8 +3975,12 @@ def _kda_fwd_h_o_triton_kernel(
                 b_w = tl.load(p_w, boundary_check=(0, 1))
                 if STATE_V_FIRST:
                     b_v += tl.dot(b_w, tl.trans(b_h3).to(b_w.dtype))
+                    if DUAL:
+                        b_v2 += tl.dot(b_w, tl.trans(b_m3).to(b_w.dtype))
                 else:
                     b_v += tl.dot(b_w, b_h3.to(b_w.dtype))
+                    if DUAL:
+                        b_v2 += tl.dot(b_w, b_m3.to(b_w.dtype))
             if K > 192:
                 p_w = tl.make_block_ptr(
                     w, (T, K), (HV * K, 1), (i_t * BT, 192), (BT, 64), (1, 0)
@@ -3939,12 +3988,19 @@ def _kda_fwd_h_o_triton_kernel(
                 b_w = tl.load(p_w, boundary_check=(0, 1))
                 if STATE_V_FIRST:
                     b_v += tl.dot(b_w, tl.trans(b_h4).to(b_w.dtype))
+                    if DUAL:
+                        b_v2 += tl.dot(b_w, tl.trans(b_m4).to(b_w.dtype))
                 else:
                     b_v += tl.dot(b_w, b_h4.to(b_w.dtype))
+                    if DUAL:
+                        b_v2 += tl.dot(b_w, b_m4.to(b_w.dtype))
             p_u = tl.make_block_ptr(
                 u, (T, V), (HV * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0)
             )
             b_v = tl.load(p_u, boundary_check=(0, 1)) - b_v
+            if DUAL:
+                # ``u = 0`` for the map walk
+                b_v2 = -b_v2
 
             if not PASS1:
                 # output = scale * qg @ h + Aqk @ v_new
@@ -4002,37 +4058,57 @@ def _kda_fwd_h_o_triton_kernel(
             b_gk_last1 = tl.load(
                 gk + last_idx * HV * K + o_k1, mask=(o_k1 < K), other=0.0
             ).to(tl.float32)
+            b_d1 = tl.math.exp2(tl.maximum(b_gk_last1, -120.0))
             if STATE_V_FIRST:
-                b_h1 *= tl.math.exp2(tl.maximum(b_gk_last1, -120.0))[None, :]
+                b_h1 *= b_d1[None, :]
+                if DUAL:
+                    b_m1 *= b_d1[None, :]
             else:
-                b_h1 *= tl.math.exp2(tl.maximum(b_gk_last1, -120.0))[:, None]
+                b_h1 *= b_d1[:, None]
+                if DUAL:
+                    b_m1 *= b_d1[:, None]
             if K > 64:
                 o_k2 = 64 + o_k1
                 b_gk_last2 = tl.load(
                     gk + last_idx * HV * K + o_k2, mask=(o_k2 < K), other=0.0
                 ).to(tl.float32)
+                b_d2 = tl.math.exp2(tl.maximum(b_gk_last2, -120.0))
                 if STATE_V_FIRST:
-                    b_h2 *= tl.math.exp2(tl.maximum(b_gk_last2, -120.0))[None, :]
+                    b_h2 *= b_d2[None, :]
+                    if DUAL:
+                        b_m2 *= b_d2[None, :]
                 else:
-                    b_h2 *= tl.math.exp2(tl.maximum(b_gk_last2, -120.0))[:, None]
+                    b_h2 *= b_d2[:, None]
+                    if DUAL:
+                        b_m2 *= b_d2[:, None]
             if K > 128:
                 o_k3 = 128 + o_k1
                 b_gk_last3 = tl.load(
                     gk + last_idx * HV * K + o_k3, mask=(o_k3 < K), other=0.0
                 ).to(tl.float32)
+                b_d3 = tl.math.exp2(tl.maximum(b_gk_last3, -120.0))
                 if STATE_V_FIRST:
-                    b_h3 *= tl.math.exp2(tl.maximum(b_gk_last3, -120.0))[None, :]
+                    b_h3 *= b_d3[None, :]
+                    if DUAL:
+                        b_m3 *= b_d3[None, :]
                 else:
-                    b_h3 *= tl.math.exp2(tl.maximum(b_gk_last3, -120.0))[:, None]
+                    b_h3 *= b_d3[:, None]
+                    if DUAL:
+                        b_m3 *= b_d3[:, None]
             if K > 192:
                 o_k4 = 192 + o_k1
                 b_gk_last4 = tl.load(
                     gk + last_idx * HV * K + o_k4, mask=(o_k4 < K), other=0.0
                 ).to(tl.float32)
+                b_d4 = tl.math.exp2(tl.maximum(b_gk_last4, -120.0))
                 if STATE_V_FIRST:
-                    b_h4 *= tl.math.exp2(tl.maximum(b_gk_last4, -120.0))[None, :]
+                    b_h4 *= b_d4[None, :]
+                    if DUAL:
+                        b_m4 *= b_d4[None, :]
                 else:
-                    b_h4 *= tl.math.exp2(tl.maximum(b_gk_last4, -120.0))[:, None]
+                    b_h4 *= b_d4[:, None]
+                    if DUAL:
+                        b_m4 *= b_d4[:, None]
 
             if PASS1:
                 # the segment's total log2 decay, applied by the scan kernel to the
@@ -4047,14 +4123,20 @@ def _kda_fwd_h_o_triton_kernel(
 
             # state update: h += kg^T @ v_new
             b_v = b_v.to(kg.dtype.element_ty)
+            if DUAL:
+                b_v2 = b_v2.to(kg.dtype.element_ty)
             p_kg = tl.make_block_ptr(
                 kg, (K, T), (1, HV * K), (0, i_t * BT), (64, BT), (0, 1)
             )
             b_kg = tl.load(p_kg, boundary_check=(0, 1))
             if STATE_V_FIRST:
                 b_h1 += tl.trans(tl.dot(b_kg, b_v))
+                if DUAL:
+                    b_m1 += tl.trans(tl.dot(b_kg, b_v2))
             else:
                 b_h1 += tl.dot(b_kg, b_v)
+                if DUAL:
+                    b_m1 += tl.dot(b_kg, b_v2)
             if K > 64:
                 p_kg = tl.make_block_ptr(
                     kg, (K, T), (1, HV * K), (64, i_t * BT), (64, BT), (0, 1)
@@ -4062,8 +4144,12 @@ def _kda_fwd_h_o_triton_kernel(
                 b_kg = tl.load(p_kg, boundary_check=(0, 1))
                 if STATE_V_FIRST:
                     b_h2 += tl.trans(tl.dot(b_kg, b_v))
+                    if DUAL:
+                        b_m2 += tl.trans(tl.dot(b_kg, b_v2))
                 else:
                     b_h2 += tl.dot(b_kg, b_v)
+                    if DUAL:
+                        b_m2 += tl.dot(b_kg, b_v2)
             if K > 128:
                 p_kg = tl.make_block_ptr(
                     kg, (K, T), (1, HV * K), (128, i_t * BT), (64, BT), (0, 1)
@@ -4071,8 +4157,12 @@ def _kda_fwd_h_o_triton_kernel(
                 b_kg = tl.load(p_kg, boundary_check=(0, 1))
                 if STATE_V_FIRST:
                     b_h3 += tl.trans(tl.dot(b_kg, b_v))
+                    if DUAL:
+                        b_m3 += tl.trans(tl.dot(b_kg, b_v2))
                 else:
                     b_h3 += tl.dot(b_kg, b_v)
+                    if DUAL:
+                        b_m3 += tl.dot(b_kg, b_v2)
             if K > 192:
                 p_kg = tl.make_block_ptr(
                     kg, (K, T), (1, HV * K), (192, i_t * BT), (64, BT), (0, 1)
@@ -4080,8 +4170,12 @@ def _kda_fwd_h_o_triton_kernel(
                 b_kg = tl.load(p_kg, boundary_check=(0, 1))
                 if STATE_V_FIRST:
                     b_h4 += tl.trans(tl.dot(b_kg, b_v))
+                    if DUAL:
+                        b_m4 += tl.trans(tl.dot(b_kg, b_v2))
                 else:
                     b_h4 += tl.dot(b_kg, b_v)
+                    if DUAL:
+                        b_m4 += tl.dot(b_kg, b_v2)
 
     if PASS1:
         # the state the segment ends in, and the log2 decay it applies on the way;
@@ -4128,6 +4222,53 @@ def _kda_fwd_h_o_triton_kernel(
                     p_bs, (K, V), (V, 1), (192, i_v * BV), (64, BV), (1, 0)
                 )
             tl.store(p_bs_4, b_h4.to(seg_state.dtype.element_ty), boundary_check=(0, 1))
+        if DUAL:
+            p_bm = seg_mtx + i_s * K * V
+            if STATE_V_FIRST:
+                p_bm_1 = tl.make_block_ptr(
+                    p_bm, (V, K), (K, 1), (i_v * BV, 0), (BV, 64), (1, 0)
+                )
+            else:
+                p_bm_1 = tl.make_block_ptr(
+                    p_bm, (K, V), (V, 1), (0, i_v * BV), (64, BV), (1, 0)
+                )
+            tl.store(p_bm_1, b_m1.to(seg_mtx.dtype.element_ty), boundary_check=(0, 1))
+            if K > 64:
+                if STATE_V_FIRST:
+                    p_bm_2 = tl.make_block_ptr(
+                        p_bm, (V, K), (K, 1), (i_v * BV, 64), (BV, 64), (1, 0)
+                    )
+                else:
+                    p_bm_2 = tl.make_block_ptr(
+                        p_bm, (K, V), (V, 1), (64, i_v * BV), (64, BV), (1, 0)
+                    )
+                tl.store(
+                    p_bm_2, b_m2.to(seg_mtx.dtype.element_ty), boundary_check=(0, 1)
+                )
+            if K > 128:
+                if STATE_V_FIRST:
+                    p_bm_3 = tl.make_block_ptr(
+                        p_bm, (V, K), (K, 1), (i_v * BV, 128), (BV, 64), (1, 0)
+                    )
+                else:
+                    p_bm_3 = tl.make_block_ptr(
+                        p_bm, (K, V), (V, 1), (128, i_v * BV), (64, BV), (1, 0)
+                    )
+                tl.store(
+                    p_bm_3, b_m3.to(seg_mtx.dtype.element_ty), boundary_check=(0, 1)
+                )
+            if K > 192:
+                if STATE_V_FIRST:
+                    p_bm_4 = tl.make_block_ptr(
+                        p_bm, (V, K), (K, 1), (i_v * BV, 192), (BV, 64), (1, 0)
+                    )
+                else:
+                    p_bm_4 = tl.make_block_ptr(
+                        p_bm, (K, V), (V, 1), (192, i_v * BV), (64, BV), (1, 0)
+                    )
+                tl.store(
+                    p_bm_4, b_m4.to(seg_mtx.dtype.element_ty), boundary_check=(0, 1)
+                )
         o_kg = tl.arange(0, 64)
         p_gs = seg_gsum + i_s * K
         tl.store(p_gs + o_kg, b_gs1, mask=o_kg < K)
@@ -4195,6 +4336,8 @@ def _kda_ho_seg_scan_kernel(
     NSEG: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
+    seg_mtx=None,
+    EXACT: tl.constexpr = False,
 ):
     """Serialise the per-segment affine maps ``h_end = A_s * h_start + B_s``.
 
@@ -4256,8 +4399,6 @@ def _kda_ho_seg_scan_kernel(
             )
         tl.store(p_hs, b_h, boundary_check=(0, 1))
         for i_s in range(0, NSEG - 1):
-            b_g = tl.load(seg_gsum + (i_s * nhv + i_nh) * K + o_k, mask=m_k, other=0.0)
-            b_decay = tl.math.exp2(tl.maximum(b_g.to(tl.float32), -120.0))
             if STATE_V_FIRST:
                 p_bs = tl.make_block_ptr(
                     seg_state + (i_s * nhv + i_nh) * K * V,
@@ -4267,9 +4408,6 @@ def _kda_ho_seg_scan_kernel(
                     (BV, 64),
                     (1, 0),
                 )
-                b_h = b_h * b_decay[None, :] + tl.load(p_bs, boundary_check=(0, 1)).to(
-                    tl.float32
-                )
                 p_hs = tl.make_block_ptr(
                     hseg + ((i_s + 1) * nhv + i_nh) * K * V,
                     (V, K),
@@ -4278,6 +4416,31 @@ def _kda_ho_seg_scan_kernel(
                     (BV, 64),
                     (1, 0),
                 )
+                if EXACT:
+                    p_mt = tl.make_block_ptr(
+                        seg_mtx + (i_s * nhv + i_nh) * K * V,
+                        (V, K),
+                        (K, 1),
+                        (0, 0),
+                        (64, 64),
+                        (1, 0),
+                    )
+                    b_mt = tl.load(p_mt, boundary_check=(0, 1))
+                    b_h = tl.dot(b_h.to(b_mt.dtype), b_mt) + tl.load(
+                        p_bs, boundary_check=(0, 1)
+                    ).to(tl.float32)
+                else:
+                    b_g = tl.load(
+                        seg_gsum + (i_s * nhv + i_nh) * K + o_k,
+                        mask=m_k,
+                        other=0.0,
+                    )
+                    b_decay = tl.math.exp2(
+                        tl.maximum(b_g.to(tl.float32), -120.0)
+                    )
+                    b_h = b_h * b_decay[None, :] + tl.load(
+                        p_bs, boundary_check=(0, 1)
+                    ).to(tl.float32)
             else:
                 p_bs = tl.make_block_ptr(
                     seg_state + (i_s * nhv + i_nh) * K * V,
@@ -4287,9 +4450,6 @@ def _kda_ho_seg_scan_kernel(
                     (64, BV),
                     (1, 0),
                 )
-                b_h = b_h * b_decay[:, None] + tl.load(p_bs, boundary_check=(0, 1)).to(
-                    tl.float32
-                )
                 p_hs = tl.make_block_ptr(
                     hseg + ((i_s + 1) * nhv + i_nh) * K * V,
                     (K, V),
@@ -4298,6 +4458,31 @@ def _kda_ho_seg_scan_kernel(
                     (64, BV),
                     (1, 0),
                 )
+                if EXACT:
+                    p_mt = tl.make_block_ptr(
+                        seg_mtx + (i_s * nhv + i_nh) * K * V,
+                        (K, V),
+                        (V, 1),
+                        (0, 0),
+                        (64, 64),
+                        (1, 0),
+                    )
+                    b_mt = tl.load(p_mt, boundary_check=(0, 1))
+                    b_h = tl.dot(b_mt, b_h.to(b_mt.dtype)) + tl.load(
+                        p_bs, boundary_check=(0, 1)
+                    ).to(tl.float32)
+                else:
+                    b_g = tl.load(
+                        seg_gsum + (i_s * nhv + i_nh) * K + o_k,
+                        mask=m_k,
+                        other=0.0,
+                    )
+                    b_decay = tl.math.exp2(
+                        tl.maximum(b_g.to(tl.float32), -120.0)
+                    )
+                    b_h = b_h * b_decay[:, None] + tl.load(
+                        p_bs, boundary_check=(0, 1)
+                    ).to(tl.float32)
             tl.store(p_hs, b_h, boundary_check=(0, 1))
 
 
@@ -4324,7 +4509,7 @@ def _sm_count() -> int:
     return _SM_COUNT
 
 
-def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size) -> int:
+def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K=None) -> int:
     """How many segments the h/o scan should be split into (1 = plain serial scan).
 
     On the C550 the pass costs 2.3 us per 16-token chunk of the serial chain and
@@ -4350,14 +4535,18 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size) -> int:
     segments.  (Row timings above are the repo's do_bench harness, 5 warm-up and
     10 repetitions, the same protocol as the benchmark table.)
 
-    Auto is disabled on every backend (the segmented compose is numerically
-    wrong, see below); ``FG_KDA_HO_SEG`` overrides: ``off``/``0`` disables, an
-    integer sets the count (rounded down to a divisor of the chunk count).
+    Auto segmentation is opt-in per backend (the segmented compose is only
+    exact for square K=V heads, and the original diagonal-only compose was
+    numerically wrong, see below); NVIDIA under-filled grids enable the exact
+    compose automatically.  ``FG_KDA_HO_SEG`` overrides: ``off``/``0`` disables,
+    an integer sets the count (rounded down to a divisor of the chunk count).
     """
-    if cu_seqlens is not None or chunk_size != 16 or T % BT:
+    if cu_seqlens is not None or chunk_size not in (16, 32) or T % BT:
         return 1
     n_chunks = T // BT
     if n_chunks < 32:
+        return 1
+    if K is not None and not (V == K and 16 <= K <= 128):
         return 1
     raw = os.environ.get("FG_KDA_HO_SEG", "").strip().lower()
     if raw in ("off", "0", "false"):
@@ -4368,14 +4557,18 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size) -> int:
         except ValueError:
             return 1
     else:
-        # Auto segmentation is off: the segmented compose is numerically wrong.
-        # Measured on H100 (cumg T=8192 H=8 K=V=64 bf16, same inputs): error
-        # 0.0045 serial -> 0.0188 at 4 segments -> 0.0727 at 16 -> 0.151 at 32,
-        # and the first token of a segment is already 15% off before any state is
-        # carried in, while fp32 and a manual unroll reproduce it, so this is the
-        # compose itself, not rounding.  Opt in with ``FG_KDA_HO_SEG=<n>`` while
-        # the scan is being fixed.
-        return 1
+        # Exact segmented compose is available when K=V and 16<=K<=128
+        # (checked above).  Enable it for NVIDIA under-filled grids once the
+        # segment count is large enough to pay the two extra launches.
+        if not (
+            _is_nvidia_device()
+            and chunk_size == 16
+            and K is not None
+            and K <= 64
+            and N * HV <= 16
+        ):
+            return 1
+        n_seg = 16
     for cand in range(min(n_seg, n_chunks), 1, -1):
         if n_chunks % cand == 0 and n_chunks // cand >= 4:
             return cand
@@ -4438,7 +4631,7 @@ def _kda_fwd_h_o_triton(
     # 1.60x -> 0.83x, hence the ``NT >= 128`` floor and the ``N * HV <= 16``
     # grid condition.
     n_chunks = T // BT if cu_seqlens is None else 0
-    n_seg = _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size)
+    n_seg = _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K=K)
     _unroll_env = os.environ.get("FG_KDA_HO_UNROLL", "").strip()
     if _unroll_env:
         unroll = int(_unroll_env)
@@ -4474,6 +4667,7 @@ def _kda_fwd_h_o_triton(
         hseg=None,
         seg_state=None,
         seg_gsum=None,
+        seg_mtx=None,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
         scale=scale,
@@ -4513,6 +4707,19 @@ def _kda_fwd_h_o_triton(
         hseg = torch.empty(n_seg, N * HV, K, V, device=kg.device, dtype=torch.float32)
         seg_state = torch.empty_like(hseg)
         seg_gsum = torch.empty(n_seg, N * HV, K, device=kg.device, dtype=torch.float32)
+        exact = K == V and 16 <= K <= 128
+        seg_mtx = (
+            torch.empty(
+                n_seg,
+                N * HV,
+                K,
+                V,
+                device=kg.device,
+                dtype=u.dtype,
+            )
+            if exact
+            else None
+        )
         # Both passes below bypass the autotuner and pin (BV=16, 2 warps, 1
         # stage).  The MACA backend miscompiles this kernel once the pipeliner
         # touches the segment start-state load: at num_stages >= 2 a non
@@ -4544,10 +4751,12 @@ def _kda_fwd_h_o_triton(
                 ht=None,
                 seg_state=seg_state,
                 seg_gsum=seg_gsum,
+                seg_mtx=seg_mtx,
                 PASS1=True,
                 SEG_CHUNKS=seg_chunks,
                 UNROLL=1,
                 STORE_FINAL_STATE=False,
+                DUAL=exact,
             )
         )
         # the per-segment affine maps, serialised: h_start(s+1) = exp2(sum_s) * h_start(s) + B_s
@@ -4562,6 +4771,8 @@ def _kda_fwd_h_o_triton(
             NSEG=n_seg,
             USE_INITIAL_STATE=initial_state is not None,
             STATE_V_FIRST=state_v_first,
+            seg_mtx=seg_mtx,
+            EXACT=exact,
             num_warps=4,
             num_stages=1,
         )

@@ -1298,12 +1298,107 @@ def chunk_kda(
     )
 
 
-# ``chunk_kda_with_fused_gate_fwd`` is the one-shot fused-gate entry: gate
-# activation, in-chunk cumsum and forward are folded into one call.  This
-# backend has no fused-gate kernel of its own, so the entry reuses the tree
-# implementation instead of copying it; the real per-backend gains stay on the
-# ``chunk_kda_fwd``/``chunk_kda_fwd_with_cumulative_g`` entries above.
-chunk_kda_with_fused_gate_fwd = _tree.chunk_kda_with_fused_gate_fwd
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int = 16,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused-gate KDA forward; short wide-bf16 rows hoist the gate on PPU.
+
+    For short sequences with a wide bf16 head, keeping the gate activation in
+    the intra kernel costs much more than the standalone elementwise pass:
+    at T=512, K=V=128, B=H=8, bf16 the inline entry measured 0.24-0.32 ms,
+    while the pre-activated PPU forward alone (with its analytic gate bound,
+    factorised intra form) measures 0.079 ms.  Hoist the gate for that regime
+    and reuse ``_thead_fwd`` here; elsewhere keep the shared inline entry,
+    which is the tuned path for long sequences.
+    """
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd does not materialise per-chunk states"
+        )
+    if chunk_size != 16:
+        raise NotImplementedError(
+            f"chunk_kda_with_fused_gate_fwd requires chunk_size=16, got {chunk_size}"
+        )
+    if (
+        not _forced_generic()
+        and state_v_first
+        and q.shape[1] < 1024
+        and q.dtype == torch.bfloat16
+        and k.shape[-1] >= 128
+    ):
+        safe_gate = lower_bound is not None
+        gate, beta = _tree._fused_kda_gate_beta(
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            lower_bound if safe_gate else None,
+            out_dtype=q.dtype,
+            beta_dtype=q.dtype,
+        )
+        o, final_state = _thead_fwd(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens,
+            None,
+            use_qk_l2norm_in_kernel,
+            False,
+            state_v_first,
+        )
+        if out is not None:
+            out.copy_(o)
+            o = out
+        return o, final_state
+    return _tree.chunk_kda_with_fused_gate_fwd(
+        q,
+        k,
+        v,
+        raw_g,
+        raw_beta,
+        A_log,
+        g_bias,
+        scale,
+        initial_state,
+        output_final_state,
+        lower_bound,
+        cu_seqlens,
+        out,
+        checkpoint_state,
+        checkpoint_offsets,
+        chunk_size,
+        state_v_first,
+        return_h,
+        use_qk_l2norm_in_kernel,
+    )
 
 # Both gate entries are a single elementwise launch with no chunking, layout or
 # measurement decision to make, so there is nothing for a platform to

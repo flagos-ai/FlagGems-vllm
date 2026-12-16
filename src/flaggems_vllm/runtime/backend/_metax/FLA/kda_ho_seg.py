@@ -963,10 +963,10 @@ def _ho_seg_count(T, BT, HV, V, N, cu_seqlens, chunk_size, K) -> int:
     if cu_seqlens is not None or chunk_size != 16 or T % BT:
         return 1
     n_chunks = T // BT
-    # 128 chunks is the shortest chain that still reaches 8 segments, i.e. the
-    # point where the two extra launches pay for themselves; below it the serial
-    # walk is cheaper (``T=1024`` at 2 segments measured 0.80x/0.75x).
-    if n_chunks < 128:
+    # 64 chunks reaches 16 segments on the C550 (a full-grid wave of 32 CTAs
+    # over ~104 SMs); the two extra launches then pay for themselves (T=1024,
+    # K=V=64 measured 1.73x/1.65x at 16 segments, vs 0.80x/0.75x at 2).
+    if n_chunks < 64:
         return 1
     # Every MACA row that can compose exactly is segmented: the state pass is a
     # serial chain per program, so the walk is worth cutting on both the

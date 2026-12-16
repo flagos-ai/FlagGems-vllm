@@ -1132,16 +1132,18 @@ def _ho_segment_count(
     n_chunks = q.shape[1] // chunk_size
     if n_chunks < 128:
         return 1
-    # Automatic splitting is off: the segmented pass1/scan/pass2 compose is not
-    # numerically sound yet on this part.  With the split on, the cumulative-g
-    # row drifts from T>=4096 (BW1000, K=V=64, fp16: the first bad row is 2052,
-    # o ratio 0.24 at T=4096 and 0.15 at T=8192); pinning FG_KDA_HO_SEG=off
-    # makes every one of those rows pass, so the serial scan is the correct
-    # baseline here.  An explicit integer still pins a segment count for
-    # benchmarking experiments.
-    if not raw.isdigit():
+    # The segmented pass1/scan/pass2 compose is exact for K=V=64 now, so enable
+    # 16 segments automatically for the long under-filled cumulative-g rows
+    # (T>=8192).  Shorter chains stay serial; an explicit FG_KDA_HO_SEG still
+    # pins a segment count for A/B experiments.
+    if raw.isdigit():
+        wanted = int(raw)
+    elif raw:
         return 1
-    wanted = int(raw)
+    else:
+        if n_chunks < 512:
+            return 1
+        wanted = 16
     if wanted <= 1:
         return 1
     # Every segment has to hold a whole number of chunks and enough of them for
@@ -1212,6 +1214,12 @@ def _hygon_fwd_h_o_segments(
     hseg = torch.empty(n_seg, n * HV, K, V, device=kg.device, dtype=torch.float32)
     seg_state = torch.empty_like(hseg)
     seg_gsum = torch.empty(n_seg, n * HV, K, device=kg.device, dtype=torch.float32)
+    exact = K == V and 16 <= K <= 64
+    seg_mtx = (
+        torch.empty(n_seg, n * HV, K, V, device=kg.device, dtype=u.dtype)
+        if exact
+        else None
+    )
     ho = _kda_fwd_h_o_triton_kernel.fn.fn
     kw = dict(
         kg=kg,
@@ -1226,6 +1234,7 @@ def _hygon_fwd_h_o_segments(
         hseg=None,
         seg_state=None,
         seg_gsum=None,
+        seg_mtx=None,
         cu_seqlens=None,
         chunk_offsets=None,
         scale=scale,
@@ -1255,7 +1264,9 @@ def _hygon_fwd_h_o_segments(
             kw,
             seg_state=seg_state,
             seg_gsum=seg_gsum,
+            seg_mtx=seg_mtx,
             PASS1=True,
+            DUAL=exact,
             STORE_FINAL_STATE=False,
         )
     )
@@ -1271,6 +1282,8 @@ def _hygon_fwd_h_o_segments(
         NSEG=n_seg,
         USE_INITIAL_STATE=initial_state is not None,
         STATE_V_FIRST=state_v_first,
+        seg_mtx=seg_mtx,
+        EXACT=exact,
         num_warps=4,
         num_stages=1,
     )
