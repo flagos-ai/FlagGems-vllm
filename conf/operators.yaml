@@ -762,6 +762,10 @@ ops:
 
     unquantized BF16 weights.
 
+    Ascend 910B4 supports BF16 and block-scaled FP8 weights. The FP8 path
+    rounds activations to E4M3 in blocks of 128 and decodes the weights to BF16
+    for grouped projection.
+
     '
   for:
   - vllm.models.deepseek_v41.nvidia.ops.o_proj.dsv41_o_proj
@@ -1000,6 +1004,26 @@ ops:
   stages:
   - stable: '2.0'
   cpp: '4.0'
+- id: fused_deepseek_v4_kv_rope_insert
+  description: |
+    DeepSeekV4 KV-only GPT-J RoPE and paged cache insertion.
+    Triton implementation matching the native vLLM CUDA semantics.
+    Supports BF16, per-tensor FP8, packed V4 and MXFP8 cache interfaces.
+    Ascend backend uses software E4M3 encoding and a core-bound launch.
+    MetaX backend tunes multi-token tiles and uses Triton E4M3 conversion.
+    THead backend tunes multi-token tiles and encodes E4M3 bytes in Triton.
+    MThreads backend tunes multi-token tiles with native MUSA E4M3 conversion.
+    Hygon backend tunes wave64 token tiles and matches LightOp cosine-FMA RoPE.
+  for:
+    - torch.ops._C.fused_deepseek_v4_kv_rope_insert
+  labels:
+    - fused
+    - vLLM
+    - DeepSeekV4
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.5'
 - id: fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert
   description: Apply optional per-head RMSNorm and GPT-J RoPE to DeepSeek V4 queries
     and insert rotated KV rows into a paged BF16 full cache.
@@ -1381,6 +1405,8 @@ ops:
     Includes an Ascend specialization for the full BF16 workload, validated on 910B4-1.
     Includes a Moore Threads MUSA specialization for the BF16 workload.
     Includes a T-Head PPU specialization with software E4M3FN encoding.
+    Includes a Hygon specialization for the BF16 workload, validated on BW1000.
+    Includes a MetaX specialization for the BF16 workload, validated on C550.
   for:
     - vllm.models.deepseek_v32.common.kernels.fused_q
   labels:
@@ -1540,6 +1566,21 @@ ops:
   - vLLM
   kind:
   - Attention
+  stages:
+  - alpha: '5.5'
+- id: fused_save_compress_norm
+  description: |
+    DeepSeek V4.1 compressed-KV state saving, learned softmax pooling and
+    RMSNorm. CR2 maintains one ring state block per request so token groups
+    can span packed inference chunks.
+  for:
+  - vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache.fused_save_compress_norm
+  labels:
+  - fused
+  - vLLM
+  - DeepSeekV4
+  kind:
+  - NeuralNetwork
   stages:
   - alpha: '5.5'
 - id: fused_sigmoid_gating_delta_rule_update
@@ -2043,6 +2084,23 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: kda_recoverssm_verify
+  description: 'Verify one Kimi-K3 KDA speculative window per request against
+    its checkpointed SSM state without modifying the checkpoint, and write
+    per-token verify records (FP32 delta-rule correction u_t and the raw
+    key/gate pair) for the post-sampling state commit. Request b reads slot
+    state_indices[b] of the checkpoint pool (read-only; slots <=
+    NULL_BLOCK_ID produce zero outputs) and writes row b of the records.
+    Interface and semantics match the vLLM kernel.'
+  for:
+  - vllm.models.kimi_k3.nvidia.ops.recoverssm.kda_recoverssm_verify
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Attention
+  stages:
+  - beta: '0.4'
 - id: kpool_state_compress
   description: 'Fused fast path for the GLM5 Next A3 indexer pre-compress sequence:
 
@@ -2221,12 +2279,27 @@ ops:
   stages:
   - alpha: '5.5'
 - id: matmul_persistent
-  description: vLLM batch-invariant matmul with NVIDIA small-matrix and Ascend implementations.
+  description: vLLM batch-invariant matmul for NVIDIA, Ascend, Hygon and Moore Threads accelerators.
   for:
     - vllm.model_executor.determinism.batch_invariant.matmul_batch_invariant
   labels:
     - vLLM
     - KernelGen
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.4'
+- id: megamhc
+  description: |
+    Single-kernel Hopper TLE implementation of the fused mHC post,
+    projection, pre-mix, Sinkhorn, and RMSNorm path for the exact
+    DeepSeek-V4-Flash Normal BF16 profile.
+  for:
+    - vllm.model_executor.kernels.mhc.mhc_fused_post_pre_tilelang
+  labels:
+    - fused
+    - TLE
+    - vLLM
   kind:
     - NeuralNetwork
   stages:
@@ -2399,6 +2472,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: moe_align_block_size
+  description: Aligns token distribution across experts to the requested block size.
+  for:
+  - moe_align_block_size
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - MoE
+  stages:
+  - beta: '0.4'
 - id: moe_align_block_size_triton
   description: 'Aligns the token distribution across experts to be compatible with
     block size
@@ -2764,6 +2848,33 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: ple_gate
+  description: Fuses grouped RMS normalization and PLE gating for Qwen4Exp inference.
+    Returns the gated value and its grouped RMS-normalized result.
+  for:
+  - vllm.models.qwen4_exp.common.ops.ple.ple_gate
+  labels:
+  - fused
+  - vLLM
+  - Qwen4Exp
+  - NoCPU
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '0.4.0'
+- id: qsa_compress_groups_with_ratio
+  description: 'Pools QSA raw-key groups across the compressor-state ring and current
+
+    token rows, returning compressed keys and their packed first positions.'
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.qsa.qsa_compress_groups_with_ratio
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: qsa_prepare
   description: 'Horizontally-fused Qwen4Exp QSA prepare: Gemma RMSNorm and MRoPE for
     the
@@ -2782,6 +2893,24 @@ ops:
   - Attention
   stages:
   - beta: '5.3'
+- id: qsa_select_paged_decode
+  description: 'QSA (Qwen4Exp / Qwen3.8-Flash-Next sparse attention) indexer decode-step
+
+    block selection: scores the visible compressed blocks of each request''s paged
+
+    key cache with sum_h relu(K . q) and writes the top-k block indices.
+
+    '
+  for:
+  - vllm.models.qwen4_exp.nvidia.ops.qsa_indexer.qsa_select_paged_decode
+  labels:
+  - fused
+  - Attention
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: qsa_sparse_paged_attention
   description: 'Computes sparse grouped-query attention over paged BF16 or FP8 KV
     caches
@@ -2869,6 +2998,21 @@ ops:
   kind: [NeuralNetwork]
   stages:
     - alpha: '5.4'
+- id: recompute_w_u_fwd
+  description: |
+    Recomputes chunked WY representation outputs (w, u) and chunk-end gated
+    keys (kg) for Kimi Delta Attention (KDA) linear attention forward pass.
+  for:
+    - vllm.model_executor.layers.fla.ops.kda.recompute_w_u_fwd
+    - vllm.models.glm5next.nvidia.ops.third_party.kda.kernels.recompute_w_u_fwd
+  labels:
+    - fused
+    - FLA
+    - vLLM
+  kind:
+    - Attention
+  stages:
+    - beta: '0.4'
 - id: reglu
   description: 'Rectified Gated Linear Unit is a variant of GLU that uses ReLU instead
     of the sigmoid function for gating.
@@ -3110,6 +3254,31 @@ ops:
   - Activation
   stages:
   - stable: '2.0'
+- id: silu_and_mul_quant
+  description: A fused operator that applies SiLU-and-multiply and quantizes the result to FP8 in one pass, or to INT8 on back ends without FP8 storage support (e.g. Ascend 910B), where the same per-tensor scaled value is stored with the vLLM-Ascend encoding (rounded onto the fp16 grid, truncated toward zero, saturated to [-128, 127]) or, on builds without a saturating cast, the exact round-half-to-even one.
+  for:
+  - silu_and_mul_quant
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - beta: '5.3'
+- id: silu_and_mul_quant_out
+  description: A variant of `silu_and_mul_quant` with an extra `out` argument; the output dtype picks FP8 storage, or INT8 where the back end has no FP8 storage support.
+  for:
+  - silu_and_mul_quant.out
+  labels:
+  - fused
+  - pointwise
+  - vLLM
+  kind:
+  - Activation
+  stages:
+  - beta: '5.3'
+
 - id: silu_and_mul_with_clamp
   description: A custom operator in vLLM as activation function for SwiGLU.
   for:
@@ -3447,6 +3616,29 @@ ops:
   - Attention
   stages:
   - beta: '0.3'
+- id: try_low_latency_gemm
+  description: Shape-selected low-latency BF16 GEMM for Kimi-K3 decode projections
+    (x[M, K] @ weight[N, K].T with M <= 16). Dispatch is by local (N, K) and token
+    count, and shapes outside the table return None so callers fall back to F.linear.
+    Mirrors vLLM 0.32's try_low_latency_gemm; the Hopper backend runs per-shape
+    tile and split-K configs measured on H100, the Hygon BW1000 backend runs
+    measured streaming kernels for M <= 8 plus tile/split-K configs above that,
+    the MetaX backend runs C550 configs (streaming dot-product for M=1, split-K
+    tl.dot above it), the T-Head PPU backend runs measured stream/dot configs
+    with a cached launcher, and the MThreads backend runs a streaming M=1
+    dot-product kernel plus per-shape MMA/row-loop configs measured on the MTT
+    S5000, and the Ascend 910B backend runs one measured tl.dot tile per
+    projection.
+  for:
+  - vllm.models.kimi_k3.nvidia.low_latency_gemm.try_low_latency_gemm
+  labels:
+  - fused
+  - vLLM
+  - KimiK3
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
 - id: unpack_seq_triton
   description: Unpack a packed sequence tensor back to its original variable-length
     form.

@@ -1930,6 +1930,26 @@ def invoke_fused_moe_triton_kernel(
     HAS_BIAS = B_bias is not None
 
     config = config.copy()
+    if (
+        A.device.type == "musa"
+        and os.getenv("FLAGGEMS_MUSA_MOE_TUNING") == "1"
+        and compute_type == tl.bfloat16
+        and A_scale is None
+        and B_scale is None
+        and block_shape is None
+        and not (HAS_BIAS or FUSE_SILU or direct_sum or per_channel_quant)
+        and out_top_k == 1
+        and not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+    ):
+        from flaggems_vllm.runtime.backend._mthreads.moe_tuning import (
+            use_small_batch_bf16_tiles,
+        )
+
+        if use_small_batch_bf16_tiles(
+            A, B, C, top_k, mul_routed_weight, config, _get_device_name(A.device.index)
+        ):
+            config.update(BLOCK_SIZE_K=64, num_stages=1)
+
     config["SPLIT_K"] = 1
     BLOCK_SIZE_K = config.pop("BLOCK_SIZE_K")
     config.update(get_moe_pipeline_config(B.size(2), BLOCK_SIZE_K))

@@ -38,7 +38,7 @@ fused_experts_impl = flaggems_vllm.ops_experts_impl
 device = flaggems_vllm.device
 vendor_name = flaggems_vllm.vendor_name
 
-if vendor_name in ("thead", "metax", "mthreads", "hygon", "nvidia"):
+if vendor_name in ("thead", "metax", "mthreads", "hygon", "nvidia", "ascend"):
     # These vendors use the production FusedMoE path, not the stock function.
     from benchmark.test_fused_moe import production_moe_op
 
@@ -246,6 +246,40 @@ def torch_fused_moe_reference(
 
     output = (r * flat_weights[:, None]).view(M, topk, K).sum(dim=1)
     return output.to(hidden_states.dtype)
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.parametrize("tokens", [0, 1, 16, 30, 31])
+@pytest.mark.parametrize("down", [False, True])
+def test_mthreads_small_batch_bf16_tiles(tokens, down):
+    from flaggems_vllm.runtime.backend._mthreads.moe_tuning import (
+        use_small_batch_bf16_tiles,
+    )
+
+    # Only shape, layout and dtype are needed to check the selection boundary.
+    n, k = (3584, 512) if down else (1024, 3584)
+    kwargs = {"device": "meta", "dtype": torch.bfloat16}
+    a = torch.empty((tokens * 4 if down else tokens, k), **kwargs)
+    b = torch.empty((64, n, k), **kwargs)
+    c = torch.empty((tokens, 4, n), **kwargs)
+    config = {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 128,
+        "GROUP_SIZE_M": 1,
+        "SPLIT_K": 1,
+        "num_warps": 4,
+        "num_stages": 4,
+    }
+    args = (a, b, c, 1 if down else 4, down)
+    assert use_small_batch_bf16_tiles(*args, config, "MTT_S5000") == (1 <= tokens <= 30)
+    assert not use_small_batch_bf16_tiles(*args, config, "MTT_S4000")
+    assert not use_small_batch_bf16_tiles(
+        *args, dict(config, num_stages=3), "MTT_S5000"
+    )
+    assert not use_small_batch_bf16_tiles(
+        a, b[:32], c, 1 if down else 4, down, config, "MTT_S5000"
+    )
 
 
 @pytest.mark.fused_experts_impl
