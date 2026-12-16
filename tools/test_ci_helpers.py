@@ -186,6 +186,51 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
         self.assertEqual(tests, ["tests/test_mul.py"])
         self.assertEqual(benchmarks, [])
 
+    def test_mthreads_tuning_modules_select_their_operator_tests(self):
+        self.make_file("tests/test_fused_experts_impl.py")
+        self.make_file("tests/test_silu_and_mul_quant.py")
+        self.make_file("tests/test_unrelated.py")
+
+        cases = (
+            (
+                "src/flaggems_vllm/runtime/backend/_mthreads/moe_tuning.py",
+                ["tests/test_fused_experts_impl.py"],
+            ),
+            (
+                "src/flaggems_vllm/runtime/backend/_mthreads/silu_quant_tuning.py",
+                ["tests/test_silu_and_mul_quant.py"],
+            ),
+        )
+        for source, expected in cases:
+            with self.subTest(source=source):
+                mode, tests, benchmarks = select_tests.select_targets(
+                    self.repo_root, [source]
+                )
+                self.assertEqual(mode, "smoke")
+                self.assertEqual(tests, expected)
+                self.assertEqual(benchmarks, [])
+
+    def test_unmapped_vendor_root_module_fails_closed_while_infra_stays_smoke(self):
+        self.make_file("tests/test_first.py")
+        self.make_file("tests/test_second.py")
+
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            ["src/flaggems_vllm/runtime/backend/_mthreads/unmapped_tuning.py"],
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(tests, ["tests/test_first.py", "tests/test_second.py"])
+
+        for infra in (
+            "src/flaggems_vllm/runtime/backend/_ascend/device.py",
+            "src/flaggems_vllm/runtime/backend/_mthreads/heuristics_config_utils.py",
+        ):
+            with self.subTest(infra=infra):
+                self.assertEqual(
+                    select_tests.select_targets(self.repo_root, [infra]),
+                    ("smoke", [], []),
+                )
+
     def test_documentation_change_is_skipped(self):
         self.assertEqual(
             select_tests.select_targets(self.repo_root, ["docs/guide.md"]),
@@ -593,6 +638,103 @@ class RunCiTargetsTest(TemporaryRepositoryTestCase):
             run_ci_targets.validate_target(
                 self.repo_root, "tests/../secrets.py", "tests"
             )
+
+    def test_mthreads_policy_approves_moe_and_silu_quant_tests(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        policy = run_ci_targets.load_policy(
+            repo_root / ".github/backend-capabilities.json", "mthreads-musa520"
+        )
+        targets = {
+            "tests": [
+                "tests/test_fused_experts_impl.py",
+                "tests/test_silu_and_mul_quant.py",
+            ],
+            "benchmarks": [],
+        }
+
+        self.assertEqual(
+            run_ci_targets.apply_policy(targets, policy),
+            targets,
+        )
+
+    def test_require_approved_tests_fails_when_all_requested_tests_dropped(self):
+        self.make_file("tests/test_unapproved.py")
+        caps_path = self.repo_root / "capabilities.json"
+        caps_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "defaults": {
+                        "auto_select": False,
+                        "allow_all_tests": False,
+                        "tests_allow": [],
+                        "benchmarks_enabled": False,
+                        "allow_all_benchmarks": False,
+                        "benchmarks_allow": [],
+                    },
+                    "backends": {"mthreads-musa520": {"tests_allow": []}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            **os.environ,
+            "CI_TARGETS_JSON": json.dumps(
+                {
+                    "schema_version": 1,
+                    "mode": "smoke",
+                    "tests": ["tests/test_unapproved.py"],
+                    "benchmarks": [],
+                }
+            ),
+        }
+        script = str(Path(run_ci_targets.__file__).resolve())
+        base_cmd = [
+            sys.executable,
+            script,
+            "--backend",
+            "mthreads-musa520",
+            "--repo-root",
+            str(self.repo_root),
+            "--capabilities",
+            str(caps_path),
+            "--dry-run",
+        ]
+
+        allowed_empty = subprocess.run(
+            base_cmd, env=env, text=True, capture_output=True, check=False
+        )
+        self.assertEqual(allowed_empty.returncode, 0, allowed_empty.stderr)
+
+        rejected = subprocess.run(
+            [*base_cmd, "--require-approved-tests"],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("tests/test_unapproved.py", rejected.stderr)
+
+        empty_request_env = {
+            **os.environ,
+            "CI_TARGETS_JSON": json.dumps(
+                {
+                    "schema_version": 1,
+                    "mode": "smoke",
+                    "tests": [],
+                    "benchmarks": [],
+                }
+            ),
+        }
+        empty_request = subprocess.run(
+            [*base_cmd, "--require-approved-tests"],
+            env=empty_request_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(empty_request.returncode, 0, empty_request.stderr)
 
 
 class IluvatarForkSelectionIntegrationTest(TemporaryRepositoryTestCase):
@@ -1027,7 +1169,7 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         self.assertIn("inputs.run_non_nvidia == true", all_enabled)
         self.assertIn("'ci/all-vendors'", all_enabled)
 
-    def test_forks_are_allowed_only_on_the_non_nvidia_lane(self):
+    def test_forks_are_allowed_on_nvidia_and_non_nvidia_lanes(self):
         repo_root = Path(__file__).resolve().parents[1]
         workflow = (repo_root / ".github/workflows/unittest.yaml").read_text(
             encoding="utf-8"
@@ -1036,22 +1178,23 @@ class CiWorkflowPolicyTest(unittest.TestCase):
         repository_guard = (
             "github.event.pull_request.head.repo.full_name == github.repository"
         )
-        nvidia_label_opt_in = (
-            "contains(fromJSON(needs.preprocess.outputs.labels), 'ci/nvidia')"
-        )
         nvidia_job = workflow.split("  python-op:", maxsplit=1)[1].split(
             "  backend-tests:", maxsplit=1
         )[0]
         non_nvidia_job = workflow.split("  backend-tests:", maxsplit=1)[1].split(
             "  vendor-container-tests:", maxsplit=1
         )[0]
+        gate_job = workflow.split("  unittest-required:", maxsplit=1)[1]
 
-        self.assertIn(repository_guard, nvidia_job)
-        self.assertIn(nvidia_label_opt_in, nvidia_job)
+        self.assertNotIn(repository_guard, nvidia_job)
+        self.assertNotIn("ci/nvidia", nvidia_job)
         self.assertNotIn(repository_guard, non_nvidia_job)
         self.assertNotIn("ci/nvidia", non_nvidia_job)
+        self.assertNotIn(repository_guard, gate_job)
+        self.assertNotIn("ci/nvidia", gate_job)
         self.assertIn(author_guard, nvidia_job)
         self.assertIn(author_guard, non_nvidia_job)
+        self.assertIn(author_guard, gate_job)
         self.assertNotIn("github.actor != 'dependabot[bot]'", workflow)
 
     def test_labels_come_from_the_api_after_triage(self):
@@ -1117,11 +1260,11 @@ class CiSummaryTest(unittest.TestCase):
                 "EVENT_NAME": "pull_request",
                 "NON_NVIDIA_RESULT": "success",
             },
-            "untrusted_fork": {
+            "fork_pr": {
                 "SHOULD_RUN": "true",
                 "HAS_NON_NVIDIA_BACKENDS": "true",
                 "EVENT_NAME": "pull_request",
-                "NVIDIA_RUN_ALLOWED": "false",
+                "NVIDIA_RESULT": "success",
                 "NON_NVIDIA_RESULT": "success",
             },
             "dependabot_fork": {

@@ -154,6 +154,11 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path(".github/backend-capabilities.json"),
     )
+    parser.add_argument(
+        "--require-approved-tests",
+        action="store_true",
+        help="fail when requested tests exist but all are excluded by capabilities",
+    )
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 
@@ -182,6 +187,22 @@ def main() -> int:
                 json.dumps(dropped, ensure_ascii=False),
                 flush=True,
             )
+
+    if (
+        args.require_approved_tests
+        and requested_targets["tests"]
+        and not targets["tests"]
+    ):
+        print(
+            f"Error: all requested tests for {args.backend} were excluded by "
+            f"{args.capabilities}: "
+            f"{json.dumps(requested_targets['tests'], ensure_ascii=False)}. "
+            "Add the relevant test(s) to tests_allow so changes to this "
+            "backend are actually tested.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
 
     commands = build_commands(targets)
     if not commands:

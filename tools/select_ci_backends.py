@@ -121,6 +121,7 @@ def select_platforms(
         if only:
             if name not in only:
                 continue
+            require_tests = False
         else:
             if not entry.get("enabled", True):
                 continue
@@ -131,6 +132,7 @@ def select_platforms(
             by_default = include_defaults and entry.get("run_by_default", False)
             if not (by_label or by_all or by_path or by_default):
                 continue
+            require_tests = by_label or by_path
 
         selected.append(
             {
@@ -151,6 +153,7 @@ def select_platforms(
                 ),
                 "gpu_check_script": entry["gpu_check_script"],
                 "install_with_setup_sh": entry.get("install_with_setup_sh", False),
+                "require_tests": require_tests,
             }
         )
     return selected
