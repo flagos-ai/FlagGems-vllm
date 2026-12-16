@@ -119,6 +119,13 @@ MARLIN_BENCHMARKS = {
 
 # Some existing tests do not follow the source-stem naming convention.
 EXPLICIT_SOURCE_TO_TESTS = {
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_deterministic_ragged_topk_tle.py": [
+        "tests/test_deterministic_ragged_topk.py"
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/qsa_sparse_paged_attention.py": [
+        "tests/test_qsa_sparse_paged_attention.py",
+        "tests/test_qsa_sparse_paged_attention_metax.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "tests/test_dsv41_o_proj.py",
     ],
@@ -392,6 +399,21 @@ EXPLICIT_SOURCE_TO_TESTS = {
 
 # Same for benchmarks: keep explicit entries only for non-standard names that cannot be inferred from the source stem.
 EXPLICIT_SOURCE_TO_BENCHMARKS = {
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_deterministic_ragged_topk_tle.py": [
+        "benchmark/test_qsa_metax.py"
+    ],
+    "src/flaggems_vllm/ops/qwen4/qsa_prefill_logits.py": [
+        "benchmark/test_qsa_metax.py"
+    ],
+    "src/flaggems_vllm/ops/deterministic_ragged_topk.py": [
+        "benchmark/test_qsa_metax.py"
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/deterministic_ragged_topk.py": [
+        "benchmark/test_qsa_metax.py"
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/qsa_sparse_paged_attention.py": [
+        "benchmark/test_qsa_metax.py"
+    ],
     "src/flaggems_vllm/runtime/backend/_ascend/ops/_dsv41_o_proj_prefill.py": [
         "benchmark/test_dsv41_o_proj.py",
     ],

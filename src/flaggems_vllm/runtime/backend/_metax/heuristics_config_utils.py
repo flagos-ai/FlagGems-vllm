@@ -74,3 +74,5 @@ HEURISTICS_CONFIGS = {
         "num_stages": lambda args: 3,
     },
 }
+
+HEURISTICS_CONFIGS["qsa_prefill_logits"] = {"LAUNCH_CONFIG": lambda args: (16,1,4)}

@@ -134,6 +134,7 @@ __all__ = [
     "cooperative_topk",
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
+    "deterministic_ragged_topk",
     "dsv41_o_proj",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
@@ -173,6 +174,7 @@ __all__ = [
     "ple_conv",
     "ple_state_scatter_",
     "qsa_prepare",
+    "qsa_sparse_paged_attention",
     "qwen4_compress_norm_mrope_store_groups",
     "qwen4_hc_inject_combine",
     "qwen4_qsa_mqa_paged_dot",
@@ -223,3 +225,6 @@ __all__ += [
     "top_k_per_row_decode",
     "top_k_per_row_prefill",
 ]
+
+from .deterministic_ragged_topk import deterministic_ragged_topk
+from .qsa_sparse_paged_attention import qsa_sparse_paged_attention

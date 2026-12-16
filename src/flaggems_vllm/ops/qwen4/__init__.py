@@ -48,6 +48,7 @@ from flaggems_vllm.ops.qwen4.qsa import (
 from flaggems_vllm.ops.qwen4.qsa_compress_groups_with_ratio import (
     qsa_compress_groups_with_ratio,
 )
+from flaggems_vllm.ops.qwen4.qsa_prefill_logits import qsa_prefill_logits
 from flaggems_vllm.ops.qwen4.qsa_prepare import qsa_prepare
 from flaggems_vllm.ops.qwen4.qsa_select_paged_decode import qsa_select_paged_decode
 from flaggems_vllm.ops.qwen4.qsa_sparse_paged_attention import (
@@ -71,6 +72,7 @@ __all__ = [
     "ple_gate_norm",
     "ple_prefill_short_conv_",
     "qsa_mqa_paged",
+    "qsa_prefill_logits",
     "qsa_store_cache_rows",
     "qsa_store_kv_cache_rows",
     "qsa_compress_groups_with_ratio",
