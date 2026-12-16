@@ -257,14 +257,16 @@ jobs:
         env: ${{ fromJSON(matrix.test_env) }}
         shell: bash --login -e -o pipefail {0}
         run: |
-          if [ "${{ matrix.vendor }}" == "Nvidia" ]; then
-            pip config set global.index-url https://pypi.org/simple
+          vendor="${{ matrix.vendor }}"
+          if [ "${vendor}" == "Nvidia" ]; then
+            export PIP_INDEX_URL=https://pypi.org/simple
           else
-            pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+            export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
             pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/ https://mirrors.163.com/pypi/simple/"
             pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com mirrors.163.com"
           fi
-          pip install .[test]
+          SKIP_BACKEND_DEPS=1 SKIP_BACKEND_TEST_DEPS=1 \
+            bash tools/setup.sh --no-venv --skip-vllm --skip-compiler --skip-smoke "${vendor,,}"
 
       - name: Check GPU availability
         shell: bash --login -e -o pipefail {0}

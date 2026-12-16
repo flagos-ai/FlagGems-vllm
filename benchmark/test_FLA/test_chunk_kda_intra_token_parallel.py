@@ -46,8 +46,11 @@ class ChunkKDAIntraTokenBenchmark(Benchmark):
         return self.DEFAULT_SHAPES
 
     def record_shapes(self, *args, **kwargs):
-        # Preserve the existing eager-mode key in the recorded baseline shape.
-        return super().record_shapes(*args, **kwargs, use_graph=False)
+        # cu_seqlens.size() alone cannot distinguish different packed boundaries.
+        return {
+            "inputs": super().record_shapes(*args, **kwargs, use_graph=False),
+            "baseline_key": self.baseline_key,
+        }
 
     def run(self):
         gems_only = Config.user_desired_metrics == ["latency"]
@@ -76,6 +79,7 @@ class ChunkKDAIntraTokenBenchmark(Benchmark):
                 B=batch, H=heads, HV=heads, K=128, BT=64, BC=16, lengths=lengths
             )
             args, kwargs = workload.build_inputs(binding, dtype, self.device)
+            self.baseline_key = workload.key_shape(binding)
             self.row_native_reason = self.native_reason
             yield (*args, kwargs)
             if self.row_native_reason:
