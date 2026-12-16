@@ -75,14 +75,13 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
 from flaggems_vllm.ops.FLA.chunk_kda_scaled_dot_kkt_fwd import (
     chunk_kda_scaled_dot_kkt_fwd,
 )
+from flaggems_vllm.ops.FLA.chunk_kda_with_fused_gate import _norm_rows
 from flaggems_vllm.ops.FLA.solve_tril import solve_tril
 from flaggems_vllm.ops.FLA.utils import tensor_cache
-from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_with_fused_gate import (
-    _ckfg_norm_ascend,
-)
 from flaggems_vllm.runtime.backend._ascend.FLA.recompute_w_u_fwd import (
     recompute_w_u_fwd as _staged_recompute_w_u_fwd,
 )
+from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 # The kernels below need exactly two slice primitives. FlagTree provides them
@@ -1875,6 +1874,12 @@ _STAGED_LN2 = 0.6931471805599453
 _STAGED_DENSE_META: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
+@libentry()
+@triton.jit(do_not_specialize=["N", "K"])
+def _staged_norm_ascend(X, Y, N, K, BLOCK: tl.constexpr, ROWS: tl.constexpr):
+    _norm_rows(X, Y, N, K, BLOCK, ROWS)
+
+
 def _staged_dense_meta(
     device: torch.device, t: int, chunk_size: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1963,7 +1968,7 @@ def _ascend_staged_activated_fwd(
     rows = 32
     key_tile = max(64 if t <= 256 else 1, triton.next_power_of_2(dk))
     for x, y in ((q, qn), (k, kn)):
-        _ckfg_norm_ascend[(triton.cdiv(n_rows, rows),)](
+        _staged_norm_ascend[(triton.cdiv(n_rows, rows),)](
             x,
             y,
             n_rows,
