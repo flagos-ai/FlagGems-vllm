@@ -382,43 +382,6 @@ def apply_rotary_pos_emb_inplace_kernel(
         )
 
 
-@triton.jit
-def _musa_rotate_pairs(src, dst, offsets, out_offsets, cos, sin, HEADS: tl.constexpr):
-    x = tl.load(src + offsets)
-    even, odd = tl.split(tl.reshape(x, (HEADS, 32, 2)))
-    a = _rope_multiply_add(even, cos, -odd, sin)
-    b = _rope_multiply_add(odd, cos, even, sin)
-    tl.store(dst + out_offsets, tl.reshape(tl.join(a, b), (HEADS, 64)))
-
-
-@libentry()
-@triton.jit
-def _musa_interleaved_kernel(
-    Q, K, C, S, P, OQ, OK, qs, qh, ks, cs, ss, limit, HEADS: tl.constexpr
-):
-    # Split the 16 query heads across programs. Only tile zero owns K.
-    tile = ext.program_id(0)
-    row = ext.program_id(1)
-    pos = tl.load(P + row)
-    tl.device_assert(pos < limit, "position id out of bound")
-    idx = tl.arange(0, 32)[None, :]
-    cos = tl.load(C + pos * cs + idx).to(tl.float32)
-    sin = tl.load(S + pos * ss + idx).to(tl.float32)
-    heads = tile * HEADS + tl.arange(0, HEADS)[:, None]
-    cols = tl.arange(0, 64)[None, :]
-    _musa_rotate_pairs(
-        Q,
-        OQ,
-        row * qs + heads * qh + cols,
-        (row * 16 + heads) * 64 + cols,
-        cos,
-        sin,
-        HEADS,
-    )
-    if tile == 0:
-        _musa_rotate_pairs(K, OK, row * ks + cols, row * 64 + cols, cos, sin, 1)
-
-
 def apply_rotary_pos_emb(
     q,
     k,
@@ -525,41 +488,6 @@ def apply_rotary_pos_emb(
     else:
         q_embed = torch.empty_like(q)
         k_embed = torch.empty_like(k)
-        # Parallelize the short interleaved head loop. For longer inputs
-        # the token grid already provides enough parallelism.
-        if (
-            _IS_MTHREADS.value
-            and rotary_interleaved
-            and 0 < n_tokens <= 256
-            and (q_heads, k.shape[1], head_dim) == (16, 1, 64)
-            and q.dtype == k.dtype == cos.dtype == sin.dtype == torch.bfloat16
-            and position_ids is not None
-            and position_ids.dtype in (torch.int32, torch.int64)
-            and position_ids.is_contiguous()
-            and q.stride(2) == k.stride(2) == 1
-            and q_embed.is_contiguous()
-            and k_embed.is_contiguous()
-        ):
-            with torch_device_fn.device(q.device):
-                _musa_interleaved_kernel[(4, n_tokens)](
-                    q,
-                    k,
-                    cos,
-                    sin,
-                    position_ids,
-                    q_embed,
-                    k_embed,
-                    q.stride(0),
-                    q.stride(1),
-                    k.stride(0),
-                    cos.stride(0),
-                    sin.stride(0),
-                    cos.shape[0],
-                    HEADS=4,
-                    num_warps=4,
-                    num_stages=1,
-                )
-            return q_embed.view(q_shape), k_embed.view(k_shape)
 
         grid = (n_tokens,)
         with torch_device_fn.device(q_embed.device):

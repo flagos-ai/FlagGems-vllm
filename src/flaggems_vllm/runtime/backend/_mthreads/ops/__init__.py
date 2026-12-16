@@ -109,6 +109,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.qsa_prepare import qsa_prepare
 from flaggems_vllm.runtime.backend._mthreads.ops.quantize_and_insert_k_cache import (
     quantize_and_insert_k_cache,
 )
+from flaggems_vllm.runtime.backend._mthreads.ops.rotary_embedding import (
+    apply_rotary_pos_emb,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.run_kda_projection_overlap import (
     run_kda_projection_overlap,
 )
@@ -132,6 +135,7 @@ from flaggems_vllm.runtime.backend._mthreads.ops.watermark import (
 )
 
 __all__ = [
+    "apply_rotary_pos_emb",
     "build_flashinfer_mixed_sparse_indices",
     "chunk_gated_delta_rule_w8a16_fp8",
     "compute_topk_scores",
