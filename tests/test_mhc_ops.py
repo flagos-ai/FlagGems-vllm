@@ -537,6 +537,68 @@ def generate_mhc_pre_data(
 
 
 @pytest.mark.mhc_pre
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+@pytest.mark.parametrize(
+    "n, layout, use_split",
+    [
+        (0, "dense", False),
+        (1, "dense", True),
+        (17, "dense", True),
+        (64, "dense", True),
+        (65, "dense", False),
+        (4, "strided", False),
+    ],
+)
+def test_mhc_pre_mthreads_split_projection(monkeypatch, n, layout, use_split):
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as backend
+
+    data = generate_mhc_pre_data(n, 4, 3584, hc_post_mult_value=2.0, sinkhorn_repeat=20)
+    # Exercise the FP32 projection with nontrivial mixing logits.
+    data["fn"].mul_(200)
+    if layout == "strided":
+        data["residual"] = data["residual"].transpose(1, 2).contiguous().transpose(1, 2)
+
+    calls = []
+    split = backend.mhc_pre_split
+
+    def record_split(*args):
+        calls.append(True)
+        return split(*args)
+
+    monkeypatch.setattr(backend, "mhc_pre_split", record_split)
+    actual = mhc_pre(**data)
+    is_s5000 = "S5000" in torch.musa.get_device_name(data["residual"].device).split()
+    assert len(calls) == int(use_split and is_s5000)
+    expected = mhc_pre_ref(
+        **{k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in data.items()}
+    )
+    for result, ref in zip(actual, expected):
+        torch.testing.assert_close(result.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.mhc_pre
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+def test_mhc_pre_mthreads_split_projection_on_noncurrent_device():
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as backend
+
+    if torch.musa.device_count() < 2 or not backend._is_s5000(1):
+        pytest.skip("Requires two MUSA devices with an S5000 on device 1")
+
+    with torch.musa.device(0):
+        data = generate_mhc_pre_data(4, 4, 3584, device="musa:1")
+        assert torch.musa.current_device() == 0
+        actual = mhc_pre(**data)
+        assert torch.musa.current_device() == 0
+
+    expected = mhc_pre_ref(
+        **{k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in data.items()}
+    )
+    for result, ref in zip(actual, expected):
+        assert result.device == data["residual"].device
+        torch.testing.assert_close(result.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.mhc_pre
 @pytest.mark.parametrize(
     "n, hidden_size, hc_mult",
     MHC_PRE_CONFIGS,
