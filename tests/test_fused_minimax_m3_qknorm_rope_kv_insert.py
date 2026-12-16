@@ -278,7 +278,5 @@ def test_metax_dual_q_norm_only(nq, gather):
     expected_k = literal_norm_rope(
         original[:, nq : nq + nkv], w, cs, pos, 64
     ).bfloat16()
-    torch.testing.assert_close(
-        x[:, nq : nq + nkv], expected_k, atol=0.016, rtol=0.008
-    )
+    torch.testing.assert_close(x[:, nq : nq + nkv], expected_k, atol=0.016, rtol=0.008)
     assert torch.equal(x[:, nq + nkv :], original[:, nq + nkv :])

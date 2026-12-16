@@ -113,7 +113,9 @@ def test_perf_minimax_qknorm_rope_cache():
         if not Config.query:
             reference = ascend_native()
             if reference is None:
-                print("Installed vLLM-Ascend MiniMax unavailable; candidate-only timing.")
+                print(
+                    "Installed vLLM-Ascend MiniMax unavailable; candidate-only timing."
+                )
     else:
         pytest.skip("MiniMax requires NVIDIA CUDA or Ascend 910B")
     if not Config.query and Config.mode != BenchMode.KERNEL:

@@ -157,6 +157,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre import npu_mhc_pre_clamp_
 from flaggems_vllm.runtime.backend._ascend.ops.mhc_pre_broadcast import (
     mhc_pre_broadcast,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
+    minimax_qknorm_rope_cache,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.pack_seq import pack_seq_triton
 from flaggems_vllm.runtime.backend._ascend.ops.pad_indexer_heads import (
     pad_indexer_heads,
@@ -399,9 +402,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_r
 from flaggems_vllm.runtime.backend._ascend.ops.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (  # noqa: E402
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
     fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_v2,
-)
-from flaggems_vllm.runtime.backend._ascend.ops.minimax_qknorm_rope_cache import (
-    minimax_qknorm_rope_cache,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.moe_sum import moe_sum  # noqa: E402
 

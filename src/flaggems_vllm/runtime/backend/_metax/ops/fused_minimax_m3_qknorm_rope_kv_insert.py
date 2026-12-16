@@ -150,12 +150,8 @@ def _fused_minimax_m3_kernel(
             partner_d = tl.where(d < ROT, d ^ (ROT // 2), d)
             # Use loads for the rotary partner on MACA, where indexed
             # gather can lower to a shuffle rejected by some SDK versions.
-            partner_x = tl.load(src_base + partner_d, d < ROT, other=0).to(
-                tl.float32
-            )
-            partner_w = tl.load(weight_ptr + partner_d, d < ROT, other=0).to(
-                tl.float32
-            )
+            partner_x = tl.load(src_base + partner_d, d < ROT, other=0).to(tl.float32)
+            partner_w = tl.load(weight_ptr + partner_d, d < ROT, other=0).to(tl.float32)
             partner = (partner_x * rms) * (1.0 + partner_w)
             result = _apply_neox_rope(
                 normalized, partner, cos_sin, positions, token, d, ROT

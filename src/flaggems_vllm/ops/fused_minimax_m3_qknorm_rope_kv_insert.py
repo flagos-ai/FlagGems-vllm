@@ -259,9 +259,7 @@ def _fused_minimax_m3_op(
         )
 
         group_q = use_dual_q(num_heads, fp8_kv)
-        logger.debug(
-            "GEMS_METAX MINIMAX_M3 %s", "DUAL_Q" if group_q else "SINGLE_Q"
-        )
+        logger.debug("GEMS_METAX MINIMAX_M3 %s", "DUAL_Q" if group_q else "SINGLE_Q")
         kernel = metax_kernel
         head_programs -= num_heads // 2 if group_q else 0
         extra_meta = (group_q,)

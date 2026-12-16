@@ -60,9 +60,9 @@ def separate_inputs(binding, dtype, device):
     ]
     cache_shape = (blocks, block_size, 1, 128)
     return dict(
-        packed=torch.randn(
-            tokens, (heads + 4) * 128, generator=gen, dtype=dtype
-        ).to(device),
+        packed=torch.randn(tokens, (heads + 4) * 128, generator=gen, dtype=dtype).to(
+            device
+        ),
         cos_sin_cache=table.to(device),
         positions=positions.to(device),
         q_weight=weights[0],
@@ -71,9 +71,7 @@ def separate_inputs(binding, dtype, device):
         index_k_weight=weights[3],
         key_cache=torch.zeros(cache_shape, dtype=dtype, device=device),
         value_cache=torch.zeros(cache_shape, dtype=dtype, device=device),
-        index_cache=torch.zeros(
-            (blocks, block_size, 128), dtype=dtype, device=device
-        ),
+        index_cache=torch.zeros((blocks, block_size, 128), dtype=dtype, device=device),
         slot_mapping=slots.to(device),
         index_slot_mapping=slots.roll(1).to(device),
         num_actual_tokens=tokens,
