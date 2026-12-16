@@ -46,7 +46,10 @@ import triton.language as tl
 
 from flaggems_vllm import runtime as _runtime
 from flaggems_vllm.ops.FLA.chunk_kda import _HO_TUNED_CONFIGS as _FILTERED_HO_CONFIGS
-from flaggems_vllm.ops.FLA.chunk_kda import _INTRA_TUNED_CONFIGS
+from flaggems_vllm.ops.FLA.chunk_kda import _INTRA_TUNED_CONFIGS, _kda_fwd_intra_triton
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_fwd_with_cumulative_g as _generic_cumulative_g_fwd,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
@@ -112,6 +115,9 @@ else:
 
 __all__ = [
     "chunk_kda",
+    "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -2991,6 +2997,314 @@ def chunk_kda(
 # =============================================================================
 # Public entry adapters for the shared (merged) KDA forward names
 # =============================================================================
+
+
+def chunk_kda_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor,
+    output_final_state: bool,
+    cu_seqlens: torch.Tensor | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """FLA-compatible forward with an already-activated gate and beta.
+
+    Same contract as ``flaggems_vllm.ops.FLA.chunk_kda.chunk_kda_fwd``: ``g``
+    is a per-token natural-log gate (the kernel cumsums it and applies
+    ``RCP_LN2``) and ``beta`` is already sigmoid-activated, so the intra kernel
+    skips both activation passes. ``initial_state``/``ht`` stay V-first
+    (``[N, H, V, K]``).
+
+    The TLE paths cannot serve this entry: they activate the gate internally,
+    which would square an already-activated gate. The MUSA plain-Triton
+    kernels keep the MUSA autotune configs, so this remains faster than
+    falling through to the generic backend implementation.
+    """
+    return musa_chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        state_v_first=True,
+        cu_seqlens=cu_seqlens,
+        chunk_size=_musa_chunk_for(q.shape[1], cu_seqlens=cu_seqlens),
+    )
+
+
+def chunk_kda_fwd_with_cumulative_g(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_size: int | None = None,
+    safe_gate: bool = False,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    state_v_first: bool = False,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Cumulative-gate forward with an already-activated gate and beta.
+
+    ``g`` is the chunk-local cumulative gate already scaled by ``RCP_LN2`` and
+    ``beta`` is already sigmoid-activated, the contract of vLLM's
+    ``_chunk_kda_fwd_with_cumulative_g``.  ``state_v_first=False`` keeps the
+    K-first state layout that entry uses.  ``chunk_size`` defaults to the widest
+    chunk the token axis allows (32 when it divides evenly, else 16) and must
+    match the chunk width ``g`` was cumsummed with.
+
+    The MUSA intra kernel applies the gate activation itself, so it cannot
+    express this contract; the intra pass therefore runs the tree kernel-level
+    ``_kda_fwd_intra_triton`` with ``cumulative_g=True`` and the analytic
+    chunk-size span.  The state/output pass stays on the MUSA h/o kernel, which
+    is where the MUSA-specific tiling lives.  No ``*_infer_*`` wrapper is
+    involved.
+
+    ``safe_gate`` is accepted for signature parity: with a cumulative ``g`` the
+    activation already happened, so it cannot change the result.
+    """
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size is None:
+        chunk_size = _musa_chunk_for(q.shape[1], cu_seqlens=cu_seqlens)
+    if chunk_size not in (16, 32):
+        raise ValueError(
+            "chunk_kda_fwd_with_cumulative_g on MUSA requires chunk_size in "
+            f"{{16, 32}}, got {chunk_size}"
+        )
+    if _forced_generic():
+        return _generic_cumulative_g_fwd(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            out=out,
+            checkpoint_state=checkpoint_state,
+            checkpoint_offsets=checkpoint_offsets,
+            state_v_first=state_v_first,
+            return_h=return_h,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+
+    w, u, qg, kg, Aqk, Akk, g_cumsum = _kda_fwd_intra_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=chunk_size,
+        lower_bound=None,
+        A_log=None,
+        dt_bias=None,
+        use_qk_l2norm=use_qk_l2norm_in_kernel,
+        apply_beta_sigmoid=False,
+        cumulative_g=True,
+        rebase_g=False,
+        span_pt=chunk_size * RCP_LN2 * 5.0,
+    )
+
+    o, final_state = _musa_kda_fwd_h_o_triton(
+        kg=kg,
+        w=w,
+        u=u,
+        gk=g_cumsum,
+        qg=qg,
+        Aqk=Aqk,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=chunk_size,
+    )
+
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int | None = None,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused-gate KDA forward with the shared entry's signature/defaults.
+
+    ``raw_beta`` holds pre-sigmoid logits and ``raw_g`` the pre-activation gate;
+    the kernels apply the gate activation (bounded when ``lower_bound`` is not
+    None, softplus otherwise), the in-chunk cumsum and the ``RCP_LN2`` rescale
+    internally, mirroring vLLM's ``chunk_kda_with_fused_gate_fwd``.
+
+    ``chunk_size`` defaults to the same 32-when-divisible / otherwise 16 choice
+    as the other merged entries (``_musa_chunk_for``) and is forwarded to the
+    MUSA plain-Triton kernels.  An explicit 32 also enables the strict TLE path
+    when the bf16/K=V=128/no-GVA production constraints hold, while the auto
+    default stays on plain Triton to match ``chunk_kda_fwd``; 64 is accepted
+    because vLLM's ``FLA_CHUNK_SIZE`` uses it.
+    """
+    explicit_chunk = chunk_size is not None
+    chunk_size = _musa_chunk_for(q.shape[1], chunk_size, cu_seqlens)
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd does not materialise per-chunk states"
+        )
+    if chunk_size not in (16, 32, 64):
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd on MUSA supports chunk_size 16, 32 "
+            f"or 64, got {chunk_size}"
+        )
+    if A_log is None:
+        raise ValueError(
+            "chunk_kda_with_fused_gate_fwd requires A_log: the gate is "
+            "activated inside the kernel"
+        )
+
+    safe_gate = lower_bound is not None
+    backend = _chunk_kda_backend()
+    o = None
+    final_state = None
+    if (
+        explicit_chunk
+        and chunk_size == 32
+        and safe_gate
+        and state_v_first
+        and use_qk_l2norm_in_kernel
+        and backend in {"auto", "strict_tle"}
+    ):
+        strict_tle_reason = musa_strict_tle_input_error(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_g,
+            beta=raw_beta,
+            initial_state=initial_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            allow_neg_eigval=False,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            A_log=A_log,
+            dt_bias=g_bias,
+            chunk_size=chunk_size,
+        )
+        if strict_tle_reason is None:
+            o, final_state = musa_chunk_kda_fwd_infer_strict_tle(
+                q=q,
+                k=k,
+                v=v,
+                g=raw_g,
+                beta=raw_beta,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                state_v_first=state_v_first,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                safe_gate=safe_gate,
+                lower_bound=lower_bound,
+                A_log=A_log,
+                dt_bias=g_bias,
+            )
+
+    if o is None:
+        o, final_state = musa_chunk_kda_fwd_infer_triton(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_g,
+            beta=raw_beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound if safe_gate else None,
+            A_log=A_log,
+            dt_bias=g_bias,
+        )
+
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
 
 
 # Both gate entries are single elementwise launches with no chunking, layout or

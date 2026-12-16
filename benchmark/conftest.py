@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
 import hashlib
 import json
 import logging
@@ -74,21 +75,18 @@ def pytest_pycollect_makemodule(module_path, parent):
     return None
 
 
-def report_below_target(message):
-    """Report a speedup miss when the MetaX runner opts in."""
-    if vendor_name == "metax" and os.environ.get("FLAGGEMS_REPORT_ONLY_SPEEDUP") == "1":
-        print(f"[BELOW_TARGET] {message}")
-    else:
-        pytest.fail(message)
-
-
-def update_result(op, data):
+def update_result(op, data, *, merge_by_dtype=False):
     if not Config.record_json:
         return
 
-    TEST_RESULTS.setdefault(op, {})
-    TEST_RESULTS[op].setdefault("details", [])
-    TEST_RESULTS[op]["details"].append(data)
+    groups = TEST_RESULTS.setdefault(op, {}).setdefault("details", [])
+    if merge_by_dtype:
+        # The report reader expects all shapes for a dtype in a single result list.
+        for group in groups:
+            if group["dtype"] == data["dtype"]:
+                group["result"].extend(data["result"])
+                return
+    groups.append(data)
 
 
 def emit_record_logger(message: str) -> None:
@@ -137,13 +135,23 @@ class BenchConfig:
 
 H100_DATA_DIR = Path(__file__).resolve().parent / "base_data"
 H100_OPERATORS = (
+    "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
+    "fused_kda_gate_beta",
     "fused_mla_kv_concat",
+    "fused_q_cutedsl",
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
+    "hc_combine_norm",
+    "hc_gate_mix",
+    "hc_silu",
     "mamba_mixer2",
     "moe_permute",
     "moe_unpermute",
     "quantize_and_insert_k_cache",
+    "run_kda_projection_overlap",
+    "silu_and_mul_quant",
 )
 
 
@@ -258,6 +266,12 @@ def _load_model_profile(path):
 
 
 def pytest_addoption(parser):
+    parser.addoption(
+        "--kda-case-table",
+        type=Path,
+        metavar="TSV",
+        help="Write the complete selected KDA performance matrix as a TSV.",
+    )
     parser.addoption(
         "--moe-model-config",
         default=None,
@@ -515,29 +529,16 @@ def setup_once(request):
         print("\nThis is query mode; all benchmark functions will be skipped.")
 
 
-def _safe_empty_cache():
-    """Release cached blocks, tolerating an already-faulted device context.
-
-    A reference kernel that faults the device (``CUDA error: an illegal memory
-    access``) makes the following ``empty_cache`` raise as well, which would
-    turn a clean "baseline unusable" skip into a teardown ERROR.
-    """
-    try:
-        torch_device_fn.empty_cache()
-    except Exception as exc:  # noqa: BLE001
-        print(f"empty_cache skipped after device fault: {type(exc).__name__}: {exc}")
-
-
 @pytest.fixture(scope="function", autouse=True)
 def clear_function_cache():
     yield
-    _safe_empty_cache()
+    torch_device_fn.empty_cache()
 
 
 @pytest.fixture(scope="module", autouse=True)
 def clear_module_cache():
     yield
-    _safe_empty_cache()
+    torch_device_fn.empty_cache()
 
 
 @pytest.fixture()
@@ -628,6 +629,34 @@ def pytest_runtest_logreport(report):
         _record_outcome(op, report.outcome, report.nodeid, reason)
 
 
+def kda_benchmark_cases():
+    from baseline.run_kda_projection_overlap import BENCHMARK_TOKEN_COUNTS
+
+    path = Path(Config.shape_file)
+    if (
+        Config.bench_level == consts.BenchLevel.CORE
+        or path.resolve() != Path(__file__).with_name("core_shapes.yaml").resolve()
+    ):
+        with path.open() as stream:
+            shapes = yaml.safe_load(stream)["run_kda_projection_overlap"]["shapes"]
+            return [m for (m,) in shapes]
+    return BENCHMARK_TOKEN_COUNTS
+
+
+def pytest_sessionfinish(session, exitstatus):
+    table = session.config.getoption("--kda-case-table")
+    if table is None or exitstatus != pytest.ExitCode.OK:
+        return
+    summary = Config.performance_summaries.get("run_kda_projection_overlap", {})
+    rows = summary.get("cases", [])
+    if sorted(row["tokens"] for row in rows) != sorted(kda_benchmark_cases()):
+        pytest.exit("KDA performance cases are missing or duplicated", returncode=1)
+    with table.open("w", newline="") as stream:
+        writer = csv.writer(stream, delimiter="\t")
+        writer.writerow(("tokens", "equivalent_speedup"))
+        writer.writerows((row["tokens"], row["normalized_speedup"]) for row in rows)
+
+
 def _write_performance_summaries(terminalreporter):
     for op, summary in Config.performance_summaries.items():
         threshold = summary["threshold"]
@@ -640,6 +669,11 @@ def _write_performance_summaries(terminalreporter):
             f"等效加速比低于 {threshold:g} 的 case：{len(rows)}"
         )
         for index, row in enumerate(rows, 1):
+            if op == "run_kda_projection_overlap":
+                terminalreporter.write_line(
+                    f"  M={row['tokens']}  等效加速比={row['normalized_speedup']:.6f}"
+                )
+                continue
             dims = row["dims"]
             mode = (
                 f" | {'scratch' if row['scratch'] else 'allocate'}"

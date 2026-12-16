@@ -56,10 +56,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard_index: [0, 1, 2, 3]
+        shard_index: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       FLAGGEMS_VENDOR: nvidia
       PYTHONPATH: ${{ github.workspace }}/src
+      PYTHONUNBUFFERED: "1"
       VENV_DIR: ${{ github.workspace }}/.venv
       VIRTUAL_ENV: ${{ github.workspace }}/.venv
       UV_REFRESH: "1"
@@ -94,6 +95,13 @@ jobs:
             echo "USE_FLAGCX=${USE_FLAGCX}" >> "$GITHUB_ENV"
           fi
 
+      - name: prepare the TLE raw CUDA compiler
+        run: |
+          set -euo pipefail
+          compiler="$(bash "${GITHUB_WORKSPACE:?}/tools/setup-tle-clang.sh" \
+            "${RUNNER_TEMP:?}/flaggems-tle-clang")"
+          printf 'CLANG=%s\n' "${compiler}" >> "${GITHUB_ENV:?}"
+
       - name: run portable backend preflight
         id: preflight
         run: |
@@ -114,7 +122,7 @@ jobs:
             --all-tests \
             --blacklist tools/daily-python-op-blacklist.txt \
             --shard-index "${{ matrix.shard_index }}" \
-            --total-shards 4 \
+            --total-shards 8 \
             --format github >> "$GITHUB_OUTPUT"
 
       - name: report setup failure
@@ -230,6 +238,7 @@ jobs:
     env:
       FLAGGEMS_VENDOR: nvidia
       PYTHONPATH: ${{ github.workspace }}/src
+      PYTHONUNBUFFERED: "1"
       VENV_DIR: ${{ github.workspace }}/.venv
       VIRTUAL_ENV: ${{ github.workspace }}/.venv
       UV_REFRESH: "1"
@@ -264,6 +273,13 @@ jobs:
             echo "USE_FLAGCX=${USE_FLAGCX}" >> "$GITHUB_ENV"
           fi
 
+      - name: prepare the TLE raw CUDA compiler
+        run: |
+          set -euo pipefail
+          compiler="$(bash "${GITHUB_WORKSPACE:?}/tools/setup-tle-clang.sh" \
+            "${RUNNER_TEMP:?}/flaggems-tle-clang")"
+          printf 'CLANG=%s\n' "${compiler}" >> "${GITHUB_ENV:?}"
+
       - name: run portable backend preflight
         id: preflight
         run: |
@@ -276,6 +292,7 @@ jobs:
           source "${VENV_DIR}/bin/activate"
           python tools/select_tests.py \
             --all-benchmarks \
+            --blacklist tools/daily-python-op-blacklist.txt \
             --shard-index "${{ matrix.shard_index }}" \
             --total-shards 12 \
             --format github >> "$GITHUB_OUTPUT"

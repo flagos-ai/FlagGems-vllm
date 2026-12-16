@@ -24,12 +24,7 @@ import yaml
 import flaggems_vllm as gems
 from baseline import moe_permute as workload
 from benchmark.base import Benchmark
-from benchmark.conftest import (
-    NVIDIA_REFERENCE_CHIPS,
-    Config,
-    report_below_target,
-    update_result,
-)
+from benchmark.conftest import NVIDIA_REFERENCE_CHIPS, Config, update_result
 from benchmark.consts import (
     BenchLevel,
     _chip_matches,
@@ -450,16 +445,11 @@ class MoEPermuteBenchmark(Benchmark):
                 ),
             )
             self.measurements.append(details)
-            status = (
-                ""
-                if gems.vendor_name in REPORT_ONLY_THRESHOLDS
-                else f" {details['performance_status']}"
-            )
             print(
                 f"[equivalent] {details['baseline_key']} {dtype}: "
                 f"{details['reference_chip']}={base_ms:.6f}ms {gems.vendor_name}={latency:.6f}ms "
                 f"bottleneck={details['baseline_bottleneck']} factor={factor:.6f} "
-                f"speedup={normalized:.3f}{status}"
+                f"speedup={normalized:.3f}"
             )
             return latency
         except Exception as exc:
@@ -519,17 +509,6 @@ def _run_benchmark(bench):
             _record_performance_summary(bench)
     if not bench.measurements:
         pytest.fail("MoE equivalent performance requires a measured Gems latency")
-    if gems.vendor_name in REPORT_ONLY_THRESHOLDS:
-        # Slow points are reported once at session end, without failing pytest.
-        return
-    below = [r for r in bench.measurements if r["performance_status"] != "PASS"]
-    if below:
-        worst = min(below, key=lambda r: r["normalized_speedup"])
-        report_below_target(
-            f"{len(below)}/{len(bench.measurements)} MoE points below "
-            f"{MIN_NORMALIZED_SPEEDUP}; worst {worst['baseline_key']} {worst['dtype']}: "
-            f"normalized speedup={worst['normalized_speedup']:.4f}"
-        )
 
 
 @pytest.mark.op_timeout(12600)

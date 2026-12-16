@@ -3916,7 +3916,9 @@ def mamba_mixer2(projected_states, output, layer_name):
     return _capture_entry()(projected_states, output, layer_name)
 
 
-def _mamba_mixer2(projected_states, output, layer_name):
+def _mamba_mixer2(
+    projected_states, output, layer_name, *, forward=mamba_mixer2_forward
+):
     """vLLM custom-op compatible entry; reads context, writes output and caches.
 
     This function does not register/replace torch.ops.vllm. The caller/plugin
@@ -3963,7 +3965,7 @@ def _mamba_mixer2(projected_states, output, layer_name):
     conv = layer.kv_cache[0]
     if not is_conv_state_dim_first():
         conv = conv.transpose(-1, -2)
-    return mamba_mixer2_forward(
+    return forward(
         projected_states,
         output,
         conv_weight=layer.conv_weights,

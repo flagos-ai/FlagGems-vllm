@@ -579,7 +579,7 @@ def _launch(
     Ascend / TRITON_ALL_BLOCKS_PARALLEL note
     ----------------------------------------
     ``flag_gems`` exports ``TRITON_ALL_BLOCKS_PARALLEL=1`` when it is imported
-    (``flag_gems.runtime.backend._ascend.fused.sparse_attention``), and the
+    (``flag_gems.runtime.backend._ascend.ops.sparse_attention``), and the
     production ``vllm-plugin-fl`` path always imports it, so Ascend runs keep
     that variable set.  Under it, an in-place kernel that reads and writes the
     same buffer across a large grid (96+ programs) leaves token 0's q rows
