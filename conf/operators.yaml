@@ -766,6 +766,10 @@ ops:
     rounds activations to E4M3 in blocks of 128 and decodes the weights to BF16
     for grouped projection.
 
+    T-Head PPU-ZW810E implements E4M3 rounding in Triton and widens the
+    operands for grouped projection with FP32 accumulation. It also supports
+    unquantized BF16 weights.
+
     '
   for:
   - vllm.models.deepseek_v41.nvidia.ops.o_proj.dsv41_o_proj
@@ -2039,10 +2043,10 @@ ops:
   stages:
   - beta: '5.3'
 - id: insert_context_kv
-  description: Apply GPT-J RoPE to normalized DeepSeek DSpark KV and write the
-    requested rows into the paged sliding-window cache in place.
+  description: Insert normalized DeepSeek V4 context KV into BF16, full FP8 or
+    quantized paged caches through the existing fused query/KV operators.
   for:
-  - vllm.models.deepseek_v41.nvidia.dspark._insert_context_kv
+  - vllm.models.deepseek_v4.nvidia.dspark._insert_context_kv
   labels:
   - fused
   - vLLM
