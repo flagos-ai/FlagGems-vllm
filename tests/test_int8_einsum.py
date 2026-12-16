@@ -196,7 +196,80 @@ def test_int8_einsum_validation_and_extremes():
     flaggems_vllm.vendor_name != "hygon" or not _einsum_low_precision_available(),
     reason="Hygon single-head projection",
 )
-@pytest.mark.parametrize("batch", [8, 128, 184, 248, 288, 496, 4100])
+@pytest.mark.parametrize(
+    "batch",
+    [
+        1,
+        2,
+        3,
+        4,
+        8,
+        16,
+        17,
+        24,
+        32,
+        33,
+        40,
+        48,
+        49,
+        56,
+        64,
+        65,
+        72,
+        80,
+        81,
+        88,
+        96,
+        97,
+        104,
+        112,
+        120,
+        128,
+        136,
+        160,
+        161,
+        184,
+        192,
+        193,
+        200,
+        224,
+        225,
+        232,
+        248,
+        256,
+        257,
+        272,
+        288,
+        304,
+        320,
+        321,
+        336,
+        384,
+        385,
+        400,
+        448,
+        449,
+        464,
+        480,
+        481,
+        496,
+        511,
+        512,
+        513,
+        640,
+        1024,
+        1280,
+        2047,
+        2048,
+        2049,
+        4096,
+        4100,
+        4224,
+        4351,
+        13021,
+        16384,
+    ],
+)
 def test_int8_einsum_single_head(batch: int) -> None:
     torch.manual_seed(0)
     device = flaggems_vllm.device
@@ -205,13 +278,23 @@ def test_int8_einsum_single_head(batch: int) -> None:
     xs = torch.full((batch, 1, 32), 0.25, device=device)
     ys = torch.full((1, 8, 32), 0.5, device=device)
     xs[:, :, 1::2] = 0.5
+    # Distinct boundary shifts catch a swapped or misaligned packed scale word.
+    xs[:, :, 16:] *= 2
+    xs[:, :, 16] = 1.0
+    xs[:, :, 31] = 0.25
     # Exercise both reductions with exactly representable products.
     if batch > 16:
         xs[-1, :, 0] = 0.75
+    else:
+        # Neighboring weight tiles take the packed dot and FP32 paths.
+        ys[:, 1::2, 0] = 0.75
+    expanded_ys = (
+        to_reference(ys).repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
+    )
     ref = torch.einsum(
         "bhr,hdr->bhd",
         to_reference(x, upcast=True) * to_reference(xs).repeat_interleave(128, dim=2),
-        to_reference(y, upcast=True) * 0.5,
+        to_reference(y, upcast=True) * expanded_ys,
     )
     out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
     gems_assert_equal(out, ref.bfloat16())
