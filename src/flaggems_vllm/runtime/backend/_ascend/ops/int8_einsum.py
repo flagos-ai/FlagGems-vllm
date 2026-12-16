@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib
-import importlib.util
 from functools import lru_cache
 
 import torch
@@ -23,37 +21,51 @@ import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._ascend.device import get_device_core_counts
+from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 
-_REQUIRED_NATIVE_CUBE_OPS = (
-    "QUANT_MODE_NO_QUANT",
-    "data_copy_gm2l1_nd2nz",
-    "fixpipe_l0c2gm",
+_REQUIRED_TLE_FEATURES = (
+    "dsa.alloc",
+    "dsa.subview",
+    "dsa.to_buffer",
+    "dsa.to_tensor",
+    "dsa.tile_set_flag",
+    "dsa.tile_wait_flag",
+    "dsa.ascend.mmad_l1",
+    "raw.call",
+)
+_REQUIRED_TLE_ATTRS = (
+    *_REQUIRED_TLE_FEATURES,
+    "dsa.ascend.L1",
+    "dsa.ascend.L0C",
 )
 
 
 @lru_cache(maxsize=1)
 def _native_cube_ops_available() -> bool:
-    for module_name in (
-        "triton.experimental",
-        "triton.experimental.tle",
-        "triton.experimental.tle.language",
-        "triton.experimental.tle.language.raw",
-        "triton.experimental.tle.language.dsa",
-        "triton.experimental.tle.language.dsa.ascend",
-        "triton.experimental.tle.language.dsa.ascend.custom_ops",
-    ):
-        if importlib.util.find_spec(module_name) is None:
+    try:
+        import triton.experimental.tle as tle_api
+    except (ImportError, AttributeError, RuntimeError):
+        return False
+    try:
+        if not tle_api.is_tle_supported(_REQUIRED_TLE_FEATURES):
             return False
-    ascend_ops = importlib.import_module(
-        "triton.experimental.tle.language.dsa.ascend.custom_ops"
-    )
-    dsa = importlib.import_module("triton.experimental.tle.language.dsa")
-    if not {"tile_set_flag", "tile_wait_flag"}.issubset(vars(dsa)):
+    except AttributeError:
+        pass
+    if not has_triton_tle_attrs(_REQUIRED_TLE_ATTRS):
         return False
-    if "mmad_l1" not in vars(dsa.ascend):
+    try:
+        from triton.experimental.tle.language.dsa.ascend import (
+            custom_ops as ascend_ops,
+        )
+
+        required = (
+            ascend_ops.QUANT_MODE_NO_QUANT,
+            ascend_ops.data_copy_gm2l1_nd2nz,
+            ascend_ops.fixpipe_l0c2gm,
+        )
+    except (ImportError, AttributeError, RuntimeError):
         return False
-    exported = vars(ascend_ops)
-    return all(name in exported for name in _REQUIRED_NATIVE_CUBE_OPS)
+    return all(op is not None for op in required)
 
 
 @triton.jit
@@ -83,12 +95,12 @@ def _ascend_float_einsum_kernel(
         x = tl.load(
             X + m[:, None] * SX[0] + h * SX[1] + r[None, :] * SX[2],
             (m[:, None] < B) & (r[None, :] < R),
-            other=0,
+            other=0.0,
         )
         y = tl.load(
             Y + h * SY[0] + n[None, :] * SY[1] + r[:, None] * SY[2],
             (n[None, :] < D) & (r[:, None] < R),
-            other=0,
+            other=0.0,
         )
         acc = tl.dot(x, y, acc, allow_tf32=False)
     tl.store(
@@ -497,7 +509,7 @@ def int8_einsum(
             and sn == 128
             and xs.dtype == ys.dtype == torch.float32
             and xs.stride(2) == ys.stride(2) == 1
-            and 32 < b < 128
+            and 32 < b <= 64
             and (b & (b - 1)) != 0
             and x.stride(2) == y.stride(2) == 1
             and max(
@@ -526,7 +538,9 @@ def int8_einsum(
             )
             return out
         bm = (
-            max(16, min(256 if b >= 256 else 128, triton.next_power_of_2(b)))
+            # The generic strided path needs two FP32 tiles plus conversion
+            # scratch. 128 rows can exceed the 192 KiB UB on CANN 9.2.1.
+            max(16, min(64, triton.next_power_of_2(b)))
             if is_int8
             else (16 if b < 32 else 32)
         )
@@ -543,9 +557,7 @@ def int8_einsum(
         # Keep the captured single-head workload within the 192 KiB UB budget.
         cache_scales = is_int8 and h == 1 and r == 4096 and sn >= 128
         if cache_scales:
-            bm, bn = min(bm, 128), 128
-            # Large strided scale loads need additional UB scratch space.
-            cache_scales = bm <= 64 or xs.stride(2) == ys.stride(2) == 1
+            bn = 128
         nn = triton.cdiv(d, bn)
         if nn * h > 32768:
             raise NotImplementedError("too many head/column tiles for an Ascend launch")
@@ -562,11 +574,7 @@ def int8_einsum(
                 xsc = xs[start:end]
                 aligned = (end - start) % bm == 0 and d % bn == 0 and r % 128 == 0
                 options = {}
-                if (
-                    aligned
-                    and bn == 128
-                    and (bm == 256 or (cache_scales and end - start <= bm))
-                ):
+                if aligned and bn == 128 and cache_scales and end - start <= bm:
                     options["unit_flag"] = True
                 _ascend_block_int8_einsum_kernel[grid](
                     xc,
@@ -588,7 +596,7 @@ def int8_einsum(
                     ALIGNED=aligned,
                     CACHE_SCALES=cache_scales,
                     num_warps=4,
-                    num_stages=2 if cache_scales or bm >= 128 or aligned else 1,
+                    num_stages=2 if cache_scales or aligned else 1,
                     **options,
                 )
             else:

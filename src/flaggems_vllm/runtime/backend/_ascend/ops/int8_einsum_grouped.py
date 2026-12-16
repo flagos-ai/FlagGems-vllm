@@ -200,7 +200,7 @@ def _cube_mmad_chunk4(
             keep_l0c=True,
         )
         tle.dsa.to_buffer(result, bind_buffer=acc)
-        c_fix = tl.reshape(tle.dsa.to_tensor(acc, writable=False), (N // 16, M, 16))
+        c_fix = tle.dsa.to_tensor(acc, writable=False)
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
             p_ptr + ks * tile_elems,

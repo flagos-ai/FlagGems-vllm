@@ -311,6 +311,12 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd.py",
         "tests/test_glm_state_rows.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
+        "tests/test_int8_einsum.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum_grouped.py": [
+        "tests/test_int8_einsum.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/w8a8_block_fp8_bmm.py": [
         "tests/test_fp8_einsum.py",
     ],
@@ -525,6 +531,12 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     ],
     "src/flaggems_vllm/runtime/backend/_hygon/ops/mhc_shifted_post_pre.py": [
         "benchmark/test_mhc_shifted_post_pre.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum.py": [
+        "benchmark/test_int8_einsum.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_ascend/ops/int8_einsum_grouped.py": [
+        "benchmark/test_int8_einsum.py",
     ],
     "src/flaggems_vllm/runtime/backend/_nvidia/hopper/ops/w8a8_block_fp8_bmm.py": [
         "benchmark/test_fp8_einsum.py",

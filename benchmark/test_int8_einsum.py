@@ -193,6 +193,7 @@ class INT8EinsumBenchmark(base.Benchmark):
                 x_bf16 = _dequantize_einsum_activation(x, xs)
                 y_bf16 = _dequantize_einsum_weight(y, ys, self.block_shape)
                 y_bf16 = y_bf16.transpose(1, 2).contiguous()
+                _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16)
             yield x, xs, y, ys, x_bf16, y_bf16
 
     def get_tflops(self, op, *args, **kwargs):
@@ -291,6 +292,31 @@ def _vllm_einsum_bf16_predequantized_wrapper(x, xs, y, ys, x_bf16, y_bf16):
         perm_y=(1, 0, 2),
         batch_split_factor=1,
     )
+
+
+def _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16):
+    """Independently check candidate and BF16 baseline against an FP32 reference."""
+    b, _, r = x.shape
+    d = y.shape[1]
+    rows = torch.linspace(0, b - 1, min(b, 32), device=x.device).long()
+    cols = torch.linspace(0, d - 1, min(d, 32), device=x.device).long()
+    kk = torch.arange(r) // 128
+    xd = x[rows].cpu().float() * xs[rows].cpu()[:, :, kk]
+    yd = y[:, cols].cpu().float() * ys[:, cols // 128, :].cpu()[:, :, kk]
+    ref = torch.einsum("bhr,hdr->bhd", xd, yd)
+    ref_rms = ref.square().mean().sqrt().clamp_min(1e-12)
+    for label, fn in (
+        ("candidate", _gems_einsum_precision_wrapper),
+        ("baseline", _vllm_einsum_bf16_predequantized_wrapper),
+    ):
+        out = fn(x, xs, y, ys, x_bf16, y_bf16)
+        assert torch.isfinite(out).all(), (
+            f"Ascend int8_einsum {label} produced non-finite output"
+        )
+        sample = out[rows][:, :, cols].cpu().float()
+        nrms = ((sample - ref).square().mean().sqrt() / ref_rms).item()
+        del out
+        assert nrms < 0.02, f"Ascend int8_einsum {label} NRMS {nrms:.4f} >= 0.02"
 
 
 @pytest.mark.parametrize(
