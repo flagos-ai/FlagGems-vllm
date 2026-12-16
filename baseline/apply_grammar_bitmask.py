@@ -19,8 +19,10 @@ vLLM's native path is ``StructuredOutputsWorker.apply_grammar_bitmask`` in
 bitmask-row -> (request, position) mapping, stages the mapping and the packed
 bitmask asynchronously, and launches ``_apply_grammar_bitmask_kernel``.
 ``native()`` resolves and invokes that worker method directly. If the method is
-unavailable, ``native()`` returns ``None`` with ``NATIVE_UNAVAILABLE_REASON``
-set; no local copy of the host path or direct kernel fallback is used.
+unavailable or the installed vLLM's worker does not use the vLLM master API
+(``StructuredOutputsWorker(vocab_size, mask_stride)``), ``native()`` returns
+``None`` with ``NATIVE_UNAVAILABLE_REASON`` set; no local copy of the host path
+or direct kernel fallback is used.
 
 This module also owns the workload definitions and input constructors shared
 by the functional tests and benchmark:
@@ -30,6 +32,7 @@ by the functional tests and benchmark:
 """
 
 import importlib
+import inspect
 from functools import lru_cache
 from importlib import metadata
 from types import SimpleNamespace
@@ -251,6 +254,22 @@ def native():
         NATIVE_UNAVAILABLE_REASON = (
             f"{NATIVE_MODULE}: StructuredOutputsWorker.apply_grammar_bitmask "
             "is not callable"
+        )
+        return None
+
+    try:
+        worker_signature = inspect.signature(worker_cls)
+    except (TypeError, ValueError) as exc:
+        NATIVE_UNAVAILABLE_REASON = (
+            f"{NATIVE_MODULE}.StructuredOutputsWorker signature unavailable: {exc}"
+        )
+        return None
+    try:
+        worker_signature.bind(vocab_size=1, mask_stride=1)
+    except TypeError as exc:
+        NATIVE_UNAVAILABLE_REASON = (
+            f"{NATIVE_MODULE}.StructuredOutputsWorker{worker_signature} is "
+            f"incompatible with the vLLM master worker API: {exc}"
         )
         return None
 
