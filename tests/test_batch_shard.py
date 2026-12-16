@@ -140,7 +140,8 @@ def test_logprob_special_values():
         # NPU signbit reports False for a stored IEEE-754 negative zero.
         signed_zeros = signed_zeros.cpu()
     assert torch.equal(
-        torch.signbit(signed_zeros), torch.tensor([False, True], device=signed_zeros.device)
+        torch.signbit(signed_zeros),
+        torch.tensor([False, True], device=signed_zeros.device),
     )
 
     _check_reference(case)

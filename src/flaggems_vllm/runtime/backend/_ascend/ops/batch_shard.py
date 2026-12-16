@@ -1475,8 +1475,18 @@ def _dense_wide_rows(offsets, cap, local_reqs, k):
 
 
 def _launch_pack_logprobs(
-    send_ids, send_scores, ids, scores, ranks, cu, local_reqs, k, c,
-    *, offsets=None, fill_unused=True,
+    send_ids,
+    send_scores,
+    ids,
+    scores,
+    ranks,
+    cu,
+    local_reqs,
+    k,
+    c,
+    *,
+    offsets=None,
+    fill_unused=True,
 ):
     """Pack into existing buffers with their actual row strides."""
     cap = send_ids.shape[0] // k if fill_unused else local_reqs
@@ -1503,8 +1513,10 @@ def _launch_pack_logprobs(
         score_pairs, half_words, half_count = _packed_lp_views(
             score_words, send_ids.stride(0), scores, c, src_cols, k, score16
         )
-    whole_request = fill_unused and not score16 and _lp_pack_whole_request(
-        ids, score_pairs, c, src_cols, k
+    whole_request = (
+        fill_unused
+        and not score16
+        and _lp_pack_whole_request(ids, score_pairs, c, src_cols, k)
     )
     grid = (cap,) if whole_request else (cap, k, max(1, c // tile))
     _pack_logprobs_ascend[grid](
@@ -1565,9 +1577,15 @@ def _gather_logprobs(
                 lp.selected_token_ranks,
             )
         _launch_pack_logprobs(
-            send_ids, send_scores, ids, scores, ranks,
+            send_ids,
+            send_scores,
+            ids,
+            scores,
+            ranks,
             local_batch.cu_num_logits if lp is not None else None,
-            metadata.num_local_reqs, k, c,
+            metadata.num_local_reqs,
+            k,
+            c,
             offsets=getattr(local_batch, "cu_num_logits_np", None),
         )
     gathered_ids = all_gather(send_ids, dim=0)

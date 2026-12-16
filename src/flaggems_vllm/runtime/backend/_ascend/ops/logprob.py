@@ -367,9 +367,7 @@ def compute_topk_scores(
         num_cols = max(num_logprobs, max_per_req_token_ids)
         logprob_token_ids = sampled_token_ids.new_empty((batch_size, 1 + num_cols))
         valid_mask = torch.empty_like(logprob_token_ids, dtype=torch.bool)
-        _tuned_fill_ids_kernel(triton.next_power_of_2(num_cols))[
-            (batch_size,)
-        ](
+        _tuned_fill_ids_kernel(triton.next_power_of_2(num_cols))[(batch_size,)](
             logprob_token_ids,
             logprob_token_ids.stride(0),
             valid_mask,

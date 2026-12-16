@@ -495,7 +495,8 @@ def test_cu_num_logits_output_fields(candidate_logprob, device, cu_num_logits_ki
 
 @pytest.mark.compute_topk_scores
 @pytest.mark.skipif(
-    flaggems_vllm.runtime.device.vendor_name != "ascend", reason="Ascend strided input handling"
+    flaggems_vllm.runtime.device.vendor_name != "ascend",
+    reason="Ascend strided input handling",
 )
 @pytest.mark.parametrize("vocab", [4096, 4099])
 @pytest.mark.parametrize("logits_mode", [False, True])

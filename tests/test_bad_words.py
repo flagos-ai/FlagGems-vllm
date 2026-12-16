@@ -128,8 +128,17 @@ def test_apply_bad_words_multiple_requests_and_word_counts():
     offsets = torch.arange(capacity + 1, dtype=torch.int32, device=device)
     zeros = torch.zeros_like(requests)
     flaggems_vllm.apply_bad_words(
-        logits, requests, words.repeat(rows, 1), offsets.repeat(rows, 1),
-        counts, zeros[:, None], zeros, zeros, zeros, zeros, capacity,
+        logits,
+        requests,
+        words.repeat(rows, 1),
+        offsets.repeat(rows, 1),
+        counts,
+        zeros[:, None],
+        zeros,
+        zeros,
+        zeros,
+        zeros,
+        capacity,
     )
     expected = torch.zeros((rows, 128))
     for row in range(rows):

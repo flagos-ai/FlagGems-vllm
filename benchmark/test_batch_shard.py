@@ -405,7 +405,9 @@ class BatchShardBenchmark(base.Benchmark):
         # under the operator mark so optest does not overwrite sibling kernels.
         for record in TEST_RESULTS.get(self.op_name, {}).get("details", [])[previous:]:
             if record["dtype"] in self._missing_reference:
-                record["native_baseline_skip_reason"] = self._missing_reference[record["dtype"]]
+                record["native_baseline_skip_reason"] = self._missing_reference[
+                    record["dtype"]
+                ]
             elif self.torch_op is None:
                 record["native_baseline_skip_reason"] = (
                     VLLM_REFERENCE_UNAVAILABLE_REASON
