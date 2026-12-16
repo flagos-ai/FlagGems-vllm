@@ -20,7 +20,7 @@ import triton
 
 try:
     import triton.experimental.tle.language as tle
-except ImportError:
+except ModuleNotFoundError:
     # TLE (Triton experimental language extensions) ships with FlagTree but
     # not with stock Triton. All `tle.*` references in this module occur
     # inside @triton.jit-traced function bodies, so the name only needs to
