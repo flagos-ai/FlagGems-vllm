@@ -164,6 +164,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_flash_mla_sparse_fwd_w8a8.py",
         "tests/test_flash_mla_with_kvcache_w8a8.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_sparse_tle_kernels.py": [
+        "tests/test_flash_mla_sparse_fwd_w8a8.py",
+    ],
     "conftest.py": ["tests/test_fused_matmul_reduce_scatter.py"],
     "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [
         "tests/test_fused_matmul_reduce_scatter.py"
@@ -459,6 +462,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
     "src/flaggems_vllm/runtime/backend/_metax/ops/flash_mla_int8_tle_kernels.py": [
         "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
         "benchmark/test_flash_mla_with_kvcache_w8a8.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_sparse_tle_kernels.py": [
+        "benchmark/test_flash_mla_sparse_fwd_w8a8.py",
     ],
     "conftest.py": ["benchmark/test_fused_matmul_reduce_scatter.py"],
     "src/flaggems_vllm/testing/fused_matmul_reduce_scatter.py": [

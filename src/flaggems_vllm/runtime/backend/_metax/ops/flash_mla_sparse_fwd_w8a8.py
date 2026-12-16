@@ -30,7 +30,6 @@ from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
     STAGED_CHUNK_WORKSPACE_BYTES,
     TLEStagedWorkspace,
     _capture_tle_launch,
-    _fast_launch_allowed,
     device_index_of,
     estimate_tle_staged_workspace_bytes,
     get_metax_tle_layouts,
@@ -43,11 +42,40 @@ from flaggems_vllm.runtime.backend._metax.ops._flash_mla_int8_common import (
     replay_tle_launch_plan,
     store_int8_mla_epilogue,
 )
+from flaggems_vllm.runtime.backend._metax.ops._flash_mla_sparse_tle_kernels import (
+    get_metax_sparse_tle_layouts,
+    has_metax_sparse_direct_tle,
+    sparse_bh32_1x_exact_tle_kernel,
+    sparse_bh32_repair_tle_kernel,
+    sparse_fused_bh64_d576_direct_tle_kernel,
+    sparse_fused_bh64_s256_direct_tle_kernel,
+    sparse_merge_direct_bf16_tle_kernel,
+)
 from flaggems_vllm.utils import libentry
 
 MAX_SPARSE_ROWS = 16384
 LENGTH_BLOCK = 256
 COMPACT_BLOCK = 1024
+
+
+def _hook_is_empty(hook: object) -> bool:
+    if hook is None:
+        return True
+    try:
+        return len(hook.calls) == 0
+    except AttributeError:
+        return False
+
+
+def _fast_launch_allowed() -> bool:
+    """Return True when no Triton launch enter/exit hooks are active."""
+    try:
+        runtime = triton.knobs.runtime
+        return _hook_is_empty(runtime.launch_enter_hook) and _hook_is_empty(
+            runtime.launch_exit_hook
+        )
+    except AttributeError:
+        return True
 
 
 @dataclass(frozen=True)
@@ -77,8 +105,8 @@ def gather_sparse_scales(
     Indices,
     Scales,
     Selected,
-    ELEMENTS: tl.constexpr,
-    TOKENS: tl.constexpr,
+    ELEMENTS,
+    TOKENS,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -269,6 +297,46 @@ def sparse_int8_mla_fallback_kernel(
     )
 
 
+def _use_sparse_tle_direct_bh64(
+    rows: int, heads: int, capacity: int, uses_raw_indices: bool
+) -> bool:
+    """Return True when the single-pass BH=64 direct+repair TLE kernel applies."""
+    return (
+        has_metax_sparse_direct_tle()
+        and uses_raw_indices
+        and heads == 64
+        and rows > 0
+        and capacity >= 64
+    )
+
+
+def _sparse_direct_bh64_schedule(
+    rows: int, capacity: int, cache_tokens: int, num_sms: int, has_rope: bool = False
+) -> tuple[int, bool]:
+    """Return (splits, use_sel) for the single-pass BH=64 direct TLE runner."""
+    pages = max(1, capacity // 64)
+    if pages <= 2:
+        # Split-2 with N_PAGES_C=1 lifts SM utilization on small/mid K=128 batches.
+        splits = 2 if (not has_rope and pages == 2 and 8 <= rows <= num_sms // 2) else 1
+    elif rows >= num_sms:
+        # Split-2 eliminates severe wave quantization on rows in (num_sms, 1.5*num_sms].
+        splits = 2 if (pages >= 10 and rows <= (num_sms * 3) // 2) else 1
+    elif rows * 2 > num_sms:
+        max_sp = min(pages, (2 * num_sms) // rows)
+        min_pps = triton.cdiv(pages, max(1, max_sp))
+        splits = triton.cdiv(pages, min_pps)
+    else:
+        max_sp = min(32, pages, num_sms // rows)
+        min_pps = triton.cdiv(pages, max(1, max_sp))
+        splits = triton.cdiv(pages, min_pps)
+    if has_rope and cache_tokens <= 524_288:
+        # L2-resident KS + early KV+KR launch eliminates gather_sparse_scales on D=576.
+        use_sel = False
+    else:
+        use_sel = rows * capacity >= 200_000
+    return splits, use_sel
+
+
 def _use_sparse_tle_fused(rows: int, heads: int, capacity: int, has_rope: bool) -> bool:
     """Return True when the 32 KB fused TLE kernel beats staged Scores+Values."""
     if heads <= 32:
@@ -454,6 +522,306 @@ class _SparseFallbackRunner:
                 NORMALIZED=False,
                 num_warps=4,
             )
+        return self.output, self.lse
+
+
+class _TLEDirectFusedSparseRunner:
+    """Single-pass BH=64 pure-TLE direct-exp sparse runner with RowBad repair."""
+
+    def __init__(
+        self,
+        tensors: SparseMLATensors,
+        scale: float,
+        capacity: int,
+        cache_tokens: int,
+        selected_scales: Optional[torch.Tensor],
+        splits: int,
+        output: torch.Tensor,
+        lse: torch.Tensor,
+    ):
+        self.tensors = tensors
+        self.scale = scale
+        self.capacity = capacity
+        self.cache_tokens = cache_tokens
+        self.selected_scales = selected_scales
+        self.splits = splits
+        self.output = output
+        self.lse = lse
+        self.rows = tensors.query_nope.shape[0]
+        self.heads = tensors.query_nope.shape[2]
+        self.has_rope = tensors.query_rope.shape[-1] > 0
+        self.layouts = get_metax_sparse_tle_layouts()
+        self.use_bh32_exact = (
+            splits == 1 and not self.has_rope and self.rows <= 32 and capacity <= 128
+        )
+        device = tensors.query_nope.device
+        self.row_bad = (
+            torch.zeros((self.rows,), dtype=torch.int32, device=device)
+            if (splits == 1 and not self.use_bh32_exact)
+            else None
+        )
+        if splits > 1:
+            self.partial = torch.empty(
+                (splits, self.rows, self.heads, 512),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            self.den = torch.empty(
+                (splits, self.rows, self.heads), dtype=torch.float32, device=device
+            )
+        else:
+            self.partial = None
+            self.den = None
+        self._device_index = device_index_of(tensors.query_nope)
+        self._num_sms = _get_num_sms(device)
+        self._fast_plan: Optional[list] = None
+
+    def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
+        allow_fast = _fast_launch_allowed()
+        if allow_fast and self._fast_plan is not None:
+            replay_tle_launch_plan(self._fast_plan, self._device_index)
+            return self.output, self.lse
+        t = self.tensors
+        lay = self.layouts
+        use_sel = self.selected_scales is not None
+        scale_log2 = self.scale * LOG2E
+        n_pages = self.capacity // 64
+        i32_addr = (
+            t.kv_nope.numel() < 2**31
+            and (not self.has_rope or t.kv_rope.numel() < 2**31)
+            and t.query_nope.numel() < 2**31
+            and (not self.has_rope or t.query_rope.numel() < 2**31)
+            and self.cache_tokens * 512 < 2**31
+            and self.rows * self.capacity < 2**31
+            and self.splits * self.rows * self.heads * 512 < 2**31
+        )
+        grid = (self.rows,) if self.splits == 1 else (self.splits, self.rows)
+        plan: Optional[list] = [] if allow_fast else None
+        ok = allow_fast
+        launch_kwargs = {
+            "num_warps": 8,
+            "num_stages": 1,
+            "pipeline": "cpasync",
+            "scenario": "",
+        }
+        is_split = self.splits > 1
+        if self.use_bh32_exact:
+            exact_args = (
+                t.query_nope,
+                t.kv_nope,
+                t.query_scale,
+                t.kv_scale,
+                t.page_table,
+                self.output,
+                self.lse,
+                n_pages,
+                self.capacity,
+                self.cache_tokens,
+                scale_log2,
+                self.heads,
+                lay["qk_2x2"],
+                lay["pv_4x1"],
+                lay["qt_128_2x2"],
+                lay["k_sh"],
+                lay["p_sh"],
+                lay["v_lds_128_4x1"],
+            )
+            ok = (
+                _capture_tle_launch(
+                    sparse_bh32_1x_exact_tle_kernel,
+                    (self.heads // 32, self.rows),
+                    exact_args,
+                    {
+                        "num_warps": 4,
+                        "num_stages": 1,
+                        "pipeline": "cpasync",
+                        "scenario": "",
+                    },
+                    plan if ok else None,
+                )
+                and ok
+            )
+            self._fast_plan = plan if ok and plan else None
+            return self.output, self.lse
+        if not self.has_rope:
+            accp_hide = self.capacity >= 2048
+            smem_epi = is_split or (self.output.element_size() == 2)
+            n_pages_c = (
+                n_pages // self.splits
+                if (n_pages % self.splits == 0 and n_pages // self.splits in (1, 2))
+                else 0
+            )
+            direct_args = (
+                t.query_nope,
+                t.kv_nope,
+                t.query_scale,
+                t.kv_scale,
+                self.selected_scales,
+                t.page_table,
+                self.partial,
+                self.den,
+                self.output if self.splits == 1 else None,
+                self.lse if self.splits == 1 else None,
+                self.row_bad,
+                n_pages,
+                self.capacity,
+                self.rows,
+                self.cache_tokens,
+                self.splits,
+                scale_log2,
+                self.heads,
+                is_split,
+                2048.0,
+                use_sel,
+                i32_addr,
+                accp_hide,
+                smem_epi,
+                n_pages_c,
+                lay["qk_4x2"],
+                lay["pv_8x1"],
+                lay["k_sh_256"],
+                lay["p_sh"],
+                lay["v_lds_256_8x1"],
+                lay["out_sh_256"],
+            )
+            ok = (
+                _capture_tle_launch(
+                    sparse_fused_bh64_s256_direct_tle_kernel,
+                    grid,
+                    direct_args,
+                    launch_kwargs,
+                    plan if ok else None,
+                )
+                and ok
+            )
+        else:
+            direct_args = (
+                t.query_nope,
+                t.query_rope,
+                t.kv_nope,
+                t.kv_rope,
+                t.query_scale,
+                t.kv_scale,
+                self.selected_scales,
+                t.page_table,
+                self.partial,
+                self.den,
+                self.output if self.splits == 1 else None,
+                self.lse if self.splits == 1 else None,
+                self.row_bad,
+                n_pages,
+                self.capacity,
+                self.rows,
+                self.cache_tokens,
+                self.splits,
+                scale_log2,
+                self.heads,
+                is_split,
+                2048.0,
+                use_sel,
+                i32_addr,
+                lay["qk_4x2"],
+                lay["pv_8x1"],
+                lay["rope_4x2"],
+                lay["k_sh"],
+                lay["r_sh"],
+                lay["p_sh"],
+                lay["v_lds_512"],
+            )
+            ok = (
+                _capture_tle_launch(
+                    sparse_fused_bh64_d576_direct_tle_kernel,
+                    grid,
+                    direct_args,
+                    launch_kwargs,
+                    plan if ok else None,
+                )
+                and ok
+            )
+        if is_split:
+            bh_m = 2 if self.rows <= 4 else 4
+            merge_args = (
+                self.partial,
+                self.den,
+                t.query_nope,
+                t.query_rope if self.has_rope else None,
+                t.kv_nope,
+                t.kv_rope if self.has_rope else None,
+                t.query_scale,
+                t.kv_scale,
+                self.selected_scales,
+                t.page_table,
+                self.output,
+                self.lse,
+                self.rows,
+                self.splits,
+                self.capacity,
+                n_pages,
+                self.cache_tokens,
+                scale_log2,
+                self.heads,
+                self.has_rope,
+                use_sel,
+                bh_m,
+            )
+            ok = (
+                _capture_tle_launch(
+                    sparse_merge_direct_bf16_tle_kernel,
+                    (self.heads // bh_m, self.rows),
+                    merge_args,
+                    {"num_warps": 4, "num_stages": 1},
+                    plan if ok else None,
+                )
+                and ok
+            )
+        else:
+            repair_ctas = min(triton.cdiv(self.rows, 64), self._num_sms)
+            repair_args = (
+                t.query_nope,
+                t.query_rope if self.has_rope else None,
+                t.kv_nope,
+                t.kv_rope if self.has_rope else None,
+                t.query_scale,
+                t.kv_scale,
+                self.selected_scales,
+                t.page_table,
+                self.output,
+                self.lse,
+                self.row_bad,
+                self.rows,
+                self.capacity,
+                n_pages,
+                self.cache_tokens,
+                scale_log2,
+                self.heads,
+                self.has_rope,
+                use_sel,
+                lay["qk_2x2"],
+                lay["pv_4x1"],
+                lay["rope_2x2"],
+                lay["qt_128_2x2"],
+                lay["qrt_2x2"],
+                lay["k_sh"],
+                lay["r_sh"],
+                lay["p_sh"],
+                lay["v_lds_128_4x1"],
+            )
+            ok = (
+                _capture_tle_launch(
+                    sparse_bh32_repair_tle_kernel,
+                    (repair_ctas,),
+                    repair_args,
+                    {
+                        "num_warps": 4,
+                        "num_stages": 1,
+                        "pipeline": "cpasync",
+                        "scenario": "",
+                    },
+                    plan if ok else None,
+                )
+                and ok
+            )
+        self._fast_plan = plan if ok and plan else None
         return self.output, self.lse
 
 
@@ -654,27 +1022,39 @@ class SparseMLAInt8PreparedHandle:
             )
         has_rope = qr.shape[-1] > 0
         has_tle = has_metax_commonir_tle()
-        use_fused = has_tle and _use_sparse_tle_fused(
-            rows, self.heads, self.capacity, has_rope
-        )
-        staged_cfg = None
-        if (
+        use_direct_bh64 = (
             rows > 0
             and self.heads > 0
             and not self.empty_topk
-            and has_tle
-            and not use_fused
-        ):
-            num_sms = _get_num_sms(q.device)
-            staged_cfg = _sparse_staged_schedule(
-                rows, self.heads, self.capacity, has_rope, num_sms
+            and _use_sparse_tle_direct_bh64(
+                rows, self.heads, self.capacity, self.uses_raw_indices
             )
+        )
+        direct_cfg = None
+        use_fused = False
+        staged_cfg = None
+        if rows > 0 and self.heads > 0 and not self.empty_topk and has_tle:
+            num_sms = _get_num_sms(q.device)
+            if use_direct_bh64:
+                direct_cfg = _sparse_direct_bh64_schedule(
+                    rows, self.capacity, self.tokens, num_sms, has_rope
+                )
+            elif _use_sparse_tle_fused(rows, self.heads, self.capacity, has_rope):
+                use_fused = True
+            else:
+                staged_cfg = _sparse_staged_schedule(
+                    rows, self.heads, self.capacity, has_rope, num_sms
+                )
         needs_sel = (
             self.uses_raw_indices
             and rows > 0
             and self.heads > 0
             and not self.empty_topk
-            and (not has_tle or (staged_cfg is not None and staged_cfg[5]))
+            and (
+                not has_tle
+                or (direct_cfg is not None and direct_cfg[1])
+                or (staged_cfg is not None and staged_cfg[5])
+            )
         )
         self.selected_scales = (
             torch.empty((rows, self.capacity), dtype=torch.float32, device=q.device)
@@ -685,6 +1065,8 @@ class SparseMLAInt8PreparedHandle:
         self.needs_epilogue = False
         self._device_index = device_index_of(q)
         self._gather_plan: Optional[list] = None
+        self._fast_direct_plan: Optional[list] = None
+        self._fast_result: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         if rows > 0 and self.heads > 0 and not self.empty_topk:
             direct_out = out is not None and sink is None and out.data_ptr() % 16 == 0
             self.needs_epilogue = sink is not None or (
@@ -719,6 +1101,18 @@ class SparseMLAInt8PreparedHandle:
                     self.capacity,
                     self.uses_raw_indices,
                     self.selected_scales,
+                    native_out,
+                    native_lse,
+                )
+            elif use_direct_bh64:
+                direct_splits, _ = direct_cfg
+                self.native = _TLEDirectFusedSparseRunner(
+                    native_tensors,
+                    scale,
+                    self.capacity,
+                    self.tokens,
+                    self.selected_scales,
+                    direct_splits,
                     native_out,
                     native_lse,
                 )
@@ -782,6 +1176,13 @@ class SparseMLAInt8PreparedHandle:
             )
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self._fast_direct_plan is not None
+            and _fast_launch_allowed()
+            and torch_device_fn.current_device() == self._device_index
+        ):
+            replay_tle_launch_plan(self._fast_direct_plan, self._device_index)
+            return self._fast_result
         if self.rows == 0 or self.heads == 0:
             return self.output, self.lse
         if self.empty_topk:
@@ -840,6 +1241,18 @@ class SparseMLAInt8PreparedHandle:
                     self.sink is not None,
                     num_warps=4,
                 )
+            elif (
+                self.uses_raw_indices
+                and isinstance(self.native, _TLEDirectFusedSparseRunner)
+                and self.native._fast_plan is not None
+                and (self.selected_scales is None or self._gather_plan is not None)
+            ):
+                combined = []
+                if self._gather_plan is not None:
+                    combined.extend(self._gather_plan)
+                combined.extend(self.native._fast_plan)
+                self._fast_direct_plan = combined
+                self._fast_result = (self.output, self.lse)
         return self.output, self.lse
 
 
@@ -917,6 +1330,22 @@ def prepare_flash_mla_sparse_fwd_w8a8(
                 )
             )
             extra = fb_splits * rows * heads * (512 * 4 + 8) if fb_splits > 1 else 0
+            fits = base_workspace + extra <= MAX_WORKSPACE_BYTES
+        elif _use_sparse_tle_direct_bh64(
+            rows,
+            heads,
+            capacity,
+            indices.shape[-1] > 0
+            and indices.shape[-1] % 64 == 0
+            and topk_length is None
+            and tokens > 0,
+        ):
+            direct_splits, _ = _sparse_direct_bh64_schedule(
+                rows, capacity, tokens, num_sms, q_rope.shape[-1] > 0
+            )
+            extra = rows * 4 + (
+                direct_splits * rows * heads * (512 * 2 + 4) if direct_splits > 1 else 0
+            )
             fits = base_workspace + extra <= MAX_WORKSPACE_BYTES
         elif _use_sparse_tle_fused(rows, heads, capacity, q_rope.shape[-1] > 0):
             _, fused_splits = _sparse_fused_splits(rows, heads, capacity, num_sms)
