@@ -457,7 +457,10 @@ def _hcu_sparse_mla_lds_fwd(
     cad = RESCALE_PERIOD - 1 if RESCALE_PERIOD > 0 else 0
     again = True
     while again:
-        for ck in range(lo, hi):
+        # Unrolling the key-block loop twice is worth 0.9-2.9% (measured
+        # 1112->1101, 1129->1097, 1123->1107 us at SKV 86k/32k/180k). It costs
+        # three spill slots against the extra addressing the roll-up keeps live.
+        for ck in tl.range(lo, hi, loop_unroll_factor=2):
             t_offs = ck * BK + offs_t
             ids = tl.load(t_base + t_offs, mask=t_offs < topk_len, other=-1)
             valid = (ids >= 0) & (ids < SKV)
@@ -473,10 +476,20 @@ def _hcu_sparse_mla_lds_fwd(
             tle.gpu.async_commit_group()
             tle.gpu.async_wait_group(0)
             tl.debug_barrier()
-            s = tl.zeros([BH, BK], dtype=tl.float32)
+            # Two independent key chains over the column chunks, summed after the
+            # loop. Chaining every chunk's dot onto one accumulator makes the QK
+            # mmacs a single serial dependency along K, and that costs 5.1-5.3%:
+            # measured 1157->1101, 1153->1097 and 1164->1106 us at SKV 86k/32k/180k.
+            # Four chains are 14% worse and three are 17% worse, so two it is.
+            s0 = tl.zeros([BH, BK], dtype=tl.float32)
+            s1 = tl.zeros([BH, BK], dtype=tl.float32)
             for c in tl.static_range(NBD):
                 k = tl.trans(tl.load(tle.gpu.local_ptr(bufs[c])))
-                s = tl.dot(qs[c], k, s)
+                if c % 2 == 0:
+                    s0 = tl.dot(qs[c], k, s0)
+                else:
+                    s1 = tl.dot(qs[c], k, s1)
+            s = s0 + s1
             s = tl.where(valid[None, :], s * sm_scale_log2, float("-inf"))
             blk_max = tl.max(s, axis=1)
             m_i = tl.maximum(m_i, blk_max)
@@ -1025,11 +1038,13 @@ def flash_mla_sparse_fwd(
                 num_warps=_NUM_WARPS,
                 num_stages=_NUM_STAGES,
                 waves_per_eu=1,
-                # Tuned for this kernel: ds32 beats ds80 by 0.5% and ds2-4 by 2.5%.
+                # Tuned over the whole KV range, not just one band: ds80 is 0.4%
+                # over ds64 and 0.8% over ds96/ds120, with the ranking the same
+                # at SKV 86k and 180k.
                 **dict(
                     lds_options,
                     lds_dot_operands=True,
-                    sched_latency="mmac5-ds32",
+                    sched_latency="mmac5-ds80",
                 ),
             )
         return _FWD_KERNEL[(SQ * nsplit * (HQ // BLOCK_H),)](
