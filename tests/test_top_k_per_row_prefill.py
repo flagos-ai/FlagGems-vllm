@@ -424,3 +424,46 @@ def test_backend_override_matches_reference(num_rows):
     assert check_topk_values_match(
         logits, indices_test, indices_ref, row_starts, top_k
     ), f"FAIL: override, num_rows={num_rows}"
+
+
+@pytest.mark.top_k_per_row_prefill
+@pytest.mark.skipif(
+    device != "npu" or not _OVERRIDE_ACTIVE,
+    reason="Ascend NPU backend override and graph capture required",
+)
+def test_ascend_graph_capture_fused_chunk_path():
+    """The fused-chunk path must not synchronize or branch on host data."""
+    torch.manual_seed(1644)
+    num_rows = 4
+    vocab_size = 131072
+    top_k = 512
+
+    logits = torch.randn(num_rows, vocab_size, device=device, dtype=torch.float32)
+    row_starts = torch.zeros(num_rows, dtype=torch.int32, device=device)
+    row_ends = torch.full((num_rows,), vocab_size, dtype=torch.int32, device=device)
+    indices_ref = reference_top_k_per_row(logits.clone(), row_starts, row_ends, top_k)
+    indices = torch.empty((num_rows, top_k), dtype=torch.int32, device=device)
+    args = (
+        logits,
+        row_starts,
+        row_ends,
+        indices,
+        num_rows,
+        logits.stride(0),
+        logits.stride(1),
+        top_k,
+    )
+
+    # Compile outside capture, then record the exact call used by replay.
+    flaggems_vllm.top_k_per_row_prefill(*args, graph_safe=True)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            flaggems_vllm.top_k_per_row_prefill(*args, graph_safe=True)
+        graph.replay()
+        torch.npu.synchronize()
+    finally:
+        graph.reset()
+
+    assert check_topk_values_match(logits, indices, indices_ref, row_starts, top_k)

@@ -19,12 +19,18 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.runtime import torch_device_fn
+from flaggems_vllm.runtime import device, torch_device_fn
 from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils import triton_lang_extension as ext
 from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
 
 logger = logging.getLogger(__name__)
+
+_IS_MTHREADS = tl.constexpr(device.vendor_name == "mthreads")
+if _IS_MTHREADS.value:
+    from triton.language.extra.musa import libdevice as musa_libdevice
+else:
+    musa_libdevice = None
 
 # FlagTree reorder-loop-loads: `tle.range(..., loop_unroll_factor=8, reorder=True)`
 # issues the loads of eight heads before the first head's compute. The head loop
@@ -57,6 +63,16 @@ def _head_loop_warps(n_tokens, padded_head_dim):
 
 
 @triton.jit
+def _rope_multiply_add(x, cos, rotated_x, sin):
+    if _IS_MTHREADS and (x.dtype == tl.float16 or x.dtype == tl.bfloat16):
+        # The two RoPE layouts can pick different FP32 rounding on MUSA.
+        return musa_libdevice.fma_rn(
+            x.to(tl.float32), cos, rotated_x.to(tl.float32) * sin
+        )
+    return x * cos + rotated_x * sin
+
+
+@triton.jit
 def _rope_head(
     src_ptr,
     dst_ptr,
@@ -75,7 +91,7 @@ def _rope_head(
     rotated_cols = off_h * src_stride_h + (rotated_block * src_stride_d)
     x = tl.load(src_ptr + ordered_cols, mask=mask, other=0.0)
     rotated_x = tl.load(src_ptr + rotated_cols, mask=mask, other=0.0)
-    y = x * cos + rotated_x * sin
+    y = _rope_multiply_add(x, cos, rotated_x, sin)
     tl.store(
         dst_ptr + off_h * dst_stride_h + (ordered_block * dst_stride_d), y, mask=mask
     )
@@ -172,7 +188,7 @@ def apply_rotary_pos_emb_kernel(
 
             q = tl.load(q_ptr + ordered_cols, mask=mask, other=0.0)
             rotated_q = tl.load(q_ptr + rotated_cols, mask=mask, other=0.0)
-            y = q * cos + rotated_q * sin
+            y = _rope_multiply_add(q, cos, rotated_q, sin)
             tl.store(oq_ptr + output_offs, y, mask=mask)
 
     ok_ptr += s_id * ok_stride_s
@@ -202,7 +218,7 @@ def apply_rotary_pos_emb_kernel(
 
             k = tl.load(k_ptr + ordered_cols, mask=mask, other=0.0)
             rotated_k = tl.load(k_ptr + rotated_cols, mask=mask, other=0.0)
-            y = k * cos + rotated_k * sin
+            y = _rope_multiply_add(k, cos, rotated_k, sin)
             tl.store(ok_ptr + output_offs, y, mask=mask)
 
 
@@ -211,8 +227,8 @@ def _rope_pair_inplace(first_ptr, second_ptr, mask, cos, sin):
     # Each lane loads both original elements of a pair before writing either.
     x = tl.load(first_ptr, mask=mask, other=0.0)
     y = tl.load(second_ptr, mask=mask, other=0.0)
-    first_out = x * cos + y * (-sin)
-    second_out = y * cos + x * sin
+    first_out = _rope_multiply_add(x, cos, y, -sin)
+    second_out = _rope_multiply_add(y, cos, x, sin)
     tl.store(first_ptr, first_out, mask=mask)
     tl.store(second_ptr, second_out, mask=mask)
 
@@ -253,8 +269,8 @@ def _rope_head_tiles_inplace(
             mask = head_mask & (cols[None, :] < HEAD_DIM)
             values = tl.load(ptrs, mask=mask, other=0.0)
             x, y = tl.split(values.reshape((HEADS_PER_TILE, PADDED_HEAD_DIM // 2, 2)))
-            first_out = x * cos[None, :] + y * (-sin[None, :])
-            second_out = y * cos[None, :] + x * sin[None, :]
+            first_out = _rope_multiply_add(x, cos[None, :], y, -sin[None, :])
+            second_out = _rope_multiply_add(y, cos[None, :], x, sin[None, :])
             tl.store(ptrs, tl.interleave(first_out, second_out), mask=mask)
         else:
             _rope_pair_inplace(
