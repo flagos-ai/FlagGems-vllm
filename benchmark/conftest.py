@@ -724,7 +724,11 @@ def _configure_baseline(config, item_path):
     path = Path(item_path)
     op = path.stem[5:] if path.name.startswith("test_") else None
     is_benchmark = path.parent == Path(__file__).resolve().parent
-    if is_benchmark and vendor_name == "nvidia" and op == "moe_unpermute":
+    if (
+        is_benchmark
+        and vendor_name == "nvidia"
+        and op in ("moe_unpermute", "run_kda_projection_overlap")
+    ):
         Config.base_data = None
         return
 
