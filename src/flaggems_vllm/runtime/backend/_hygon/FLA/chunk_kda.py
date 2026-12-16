@@ -1801,6 +1801,44 @@ def chunk_kda_with_fused_gate_fwd(
         and checkpoint_offsets is None
         and not return_h
         and chunk_size == 16
+        and use_qk_l2norm_in_kernel
+        and lower_bound is not None
+        and g_bias is not None
+        and HAS_TLE_KDA
+        and _hoist_fused_gate(raw_g.shape[2], k.shape[-1])
+        and not _prefer_generic_long_single_row(
+            k.shape[-1], v.shape[-1], q.shape[1], q.shape[0] * q.shape[2]
+        )
+    ):
+        o, final_state = hygon_chunk_kda_fwd_infer(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_g,
+            beta=raw_beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            state_v_first=state_v_first,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            safe_gate=True,
+            lower_bound=lower_bound,
+            A_log=A_log,
+            dt_bias=g_bias,
+            preact_gate=False,
+            preact_beta=False,
+        )
+        if out is not None:
+            out.copy_(o)
+            o = out
+        return o, final_state
+    if (
+        state_v_first
+        and checkpoint_state is None
+        and checkpoint_offsets is None
+        and not return_h
+        and chunk_size == 16
         and _hoist_fused_gate(raw_g.shape[2], k.shape[-1])
     ):
         gate, beta = _fused_kda_gate_beta(
