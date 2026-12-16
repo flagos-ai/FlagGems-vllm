@@ -364,6 +364,7 @@ from flaggems_vllm.ops.mhc_with_norm import (
     mhc_pre_with_norm,
     mhc_rms_norm,
 )
+from flaggems_vllm.ops.mla_prefill import mla_prefill
 from flaggems_vllm.ops.pad_indexer_heads import pad_indexer_heads
 from flaggems_vllm.ops.paged_mqa import paged_mqa_logits
 from flaggems_vllm.ops.topk_sigmoid import topk_sigmoid
@@ -535,6 +536,7 @@ __all__ = [
     "minimax_m3_sparse_attn",
     "minimax_m3_sparse_attn_decode",
     "MixLayout",
+    "mla_prefill",
     "moe_align_block_size",
     "moe_align_block_size_no_tle",
     "moe_align_block_size_triton",
