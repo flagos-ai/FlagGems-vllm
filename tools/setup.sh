@@ -65,6 +65,8 @@ is_sourced() { [ "${BASH_SOURCE[0]}" != "${0}" ]; }
 # of relying on that probe. These exports make uv installs deterministic.
 export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
 export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-120}"
+export PIP_HTTP_TIMEOUT="${PIP_HTTP_TIMEOUT:-120}"
+export PIP_RETRIES="${PIP_RETRIES:-5}"
 
 # ── Defaults (all overridable through the environment) ──────────────────────
 PYTHON_BIN="${PYTHON:-python3}"
@@ -413,15 +415,45 @@ install_packages() {
     if [ "${force}" = "1" ]; then
       extra+=(--force-reinstall)
     fi
-    local -a index_args=(--index-url "${MIRROR}")
+    local -a pip_base=(
+      --disable-pip-version-check
+      --timeout "${PIP_HTTP_TIMEOUT}"
+      --retries "${PIP_RETRIES}"
+      "${PIP_INSTALL_FLAGS[@]+"${PIP_INSTALL_FLAGS[@]}"}"
+    )
     if [ "${index_mode}" = "flagos" ]; then
-      index_args=(--index-url "${FLAGOS_PYPI}" --extra-index-url "${MIRROR}")
+      "${PYTHON_BIN}" -m pip install "${pip_base[@]}" \
+        --index-url "${FLAGOS_PYPI}" --extra-index-url "${MIRROR}" \
+        "${extra[@]+"${extra[@]}"}" \
+        "${args[@]}"
+    else
+      local -a mirror_candidates=("${MIRROR}")
+      local candidate existing seen
+      for candidate in "https://mirrors.aliyun.com/pypi/simple/" "https://pypi.org/simple"; do
+        seen=0
+        for existing in "${mirror_candidates[@]}"; do
+          if [ "${existing%/}" = "${candidate%/}" ]; then
+            seen=1
+            break
+          fi
+        done
+        [ "${seen}" = "1" ] || mirror_candidates+=("${candidate}")
+      done
+      local idx rc=1
+      for idx in "${!mirror_candidates[@]}"; do
+        if "${PYTHON_BIN}" -m pip install "${pip_base[@]}" \
+            --index-url "${mirror_candidates[$idx]}" \
+            "${extra[@]+"${extra[@]}"}" \
+            "${args[@]}"; then
+          rc=0
+          break
+        fi
+        if [ "$((idx + 1))" -lt "${#mirror_candidates[@]}" ]; then
+          warn "pip install from ${mirror_candidates[$idx]} failed; retrying with ${mirror_candidates[$((idx + 1))]}"
+        fi
+      done
+      return "${rc}"
     fi
-    "${PYTHON_BIN}" -m pip install --disable-pip-version-check \
-      "${PIP_INSTALL_FLAGS[@]+"${PIP_INSTALL_FLAGS[@]}"}" \
-      "${index_args[@]}" \
-      "${extra[@]+"${extra[@]}"}" \
-      "${args[@]}"
   else
     local -a extra=("${UV_REFRESH_FLAG[@]+"${UV_REFRESH_FLAG[@]}"}")
     if [ "${force}" = "1" ]; then
@@ -541,6 +573,126 @@ else:
     else:
         print(f"ok|{installed}")
 PY
+}
+
+# Verify reachability of a FlagOS PyPI index before uninstalling or waiting on
+# pip retries, printing DNS/proxy diagnostics on failure.
+probe_flagos_index() {
+  local probe_url="$1"
+  if [ "${DRY_RUN}" = "1" ] || [ "${NO_VENV}" != "1" ] || [ -z "${probe_url}" ]; then
+    return 0
+  fi
+  local probe_out=""
+  probe_out="$("${PYTHON_BIN}" - "${probe_url}" <<'PY'
+import os
+import socket
+import sys
+import urllib.parse
+import urllib.request
+
+url = sys.argv[1]
+parsed = urllib.parse.urlparse(url)
+host = parsed.hostname or ""
+port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+ips = []
+if host:
+    try:
+        ips = sorted({info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)})
+    except Exception as exc:
+        ips = [f"DNS_ERROR:{exc}"]
+
+active_proxies = [
+    k for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+    if os.environ.get(k)
+]
+
+last_error = None
+for _attempt in range(2):
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            _ = resp.status
+        sys.exit(0)
+    except Exception as exc:
+        last_error = exc
+
+direct_error = None
+if active_proxies and host:
+    direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with direct_opener.open(url, timeout=10) as resp:
+            _ = resp.status
+        print(f"BYPASS_PROXY:{host}")
+        sys.exit(0)
+    except Exception as exc:
+        direct_error = exc
+
+print(
+    f"FlagOS index probe failed for {url} "
+    f"(resolved={ips}, active_proxy_vars={active_proxies}, error={last_error}"
+    + (f", direct_error={direct_error}" if direct_error is not None else "")
+    + ")",
+    file=sys.stderr,
+)
+sys.exit(1)
+PY
+)" || die "cannot reach FlagOS package index: ${probe_url}"
+  if [[ "${probe_out}" == BYPASS_PROXY:* ]]; then
+    local bypass_host="${probe_out#BYPASS_PROXY:}"
+    warn "${bypass_host} is unreachable via HTTP(S) proxy; bypassing proxy via no_proxy/NO_PROXY"
+    export no_proxy="${no_proxy:+${no_proxy},}${bypass_host}"
+    export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${bypass_host}"
+  fi
+}
+
+# In --no-venv mode inside vendor images, keep preinstalled packages (for
+# example scipy) and install only missing lightweight helper packages.
+filter_missing_no_venv_deps() {
+  "${PYTHON_BIN}" - "$@" <<'PY'
+import importlib.util
+import re
+import sys
+
+MODULE_BY_PKG = {
+    "packaging": "packaging",
+    "pybind11": "pybind11",
+    "pyyaml": "yaml",
+    "sqlalchemy": "sqlalchemy",
+    "pytest": "pytest",
+    "scipy": "scipy",
+    "einops": "einops",
+    "distro": "distro",
+}
+
+for spec in sys.argv[1:]:
+    pkg = re.split(r"[<>=!~;\[\s]", spec, maxsplit=1)[0].strip().lower().replace("_", "-")
+    mod = MODULE_BY_PKG.get(pkg, pkg.replace("-", "_"))
+    if importlib.util.find_spec(mod) is None:
+        print(spec)
+PY
+}
+
+install_dep_group() {
+  local label="$1"
+  shift
+  [ "$#" -gt 0 ] || return 0
+  if [ "${NO_VENV}" = "1" ] && [ "${DRY_RUN}" != "1" ]; then
+    local -a missing=()
+    local dep
+    while IFS= read -r dep; do
+      [ -z "${dep}" ] || missing+=("${dep}")
+    done < <(filter_missing_no_venv_deps "$@")
+    if [ "${#missing[@]}" -gt 0 ]; then
+      printf "Installing missing %s ..." "${label}"
+      install_packages "${missing[@]}"
+    else
+      printf "%s already present" "${label}"
+    fi
+  else
+    printf "Installing %s ..." "${label}"
+    install_packages "$@" --constraint "${CONSTRAINTS_FILE}"
+  fi
+  ok
 }
 
 # True when FlagTree is already installed in the target Python environment.
@@ -1131,9 +1283,12 @@ main() {
   else
     printf "Installing FlagGems from the FlagOS daily index ...\n"
     if [ "${NO_VENV}" = "1" ]; then
+      local fg_index
+      fg_index="$(global_value flag_gems_index)"
+      [ -z "${fg_index}" ] || probe_flagos_index "${fg_index%/}/flag-gems/"
+      uninstall_packages flag-gems
       DRY_RUN="${DRY_RUN}" bash "${SCRIPT_DIR}/install_flag_gems.sh" pip "${PYTHON_BIN}" \
-        "${PIP_INSTALL_FLAGS[@]+"${PIP_INSTALL_FLAGS[@]}"}" \
-        --constraint "${CONSTRAINTS_FILE}"
+        "${PIP_INSTALL_FLAGS[@]+"${PIP_INSTALL_FLAGS[@]}"}"
     else
       DRY_RUN="${DRY_RUN}" bash "${SCRIPT_DIR}/install_flag_gems.sh" uv "${PYTHON_BIN}" \
         "${UV_REFRESH_FLAG[@]+"${UV_REFRESH_FLAG[@]}"}" \
@@ -1143,10 +1298,7 @@ main() {
   fi
 
   if [ "${#PROJECT_RUNTIME_DEPS[@]}" -gt 0 ]; then
-    printf "Installing pure-Python runtime dependencies ..."
-    install_packages "${PROJECT_RUNTIME_DEPS[@]}" \
-      --constraint "${CONSTRAINTS_FILE}"
-    ok
+    install_dep_group "pure-Python runtime dependencies" "${PROJECT_RUNTIME_DEPS[@]}"
   fi
 
   if [ "${SKIP_VLLM}" = "1" ] || { [ "${NO_VENV}" = "1" ] && [ -z "${VLLM_PACKAGE}" ]; }; then
@@ -1201,11 +1353,7 @@ main() {
       test_deps+=("${BACKEND_TEST_DEPS[@]+"${BACKEND_TEST_DEPS[@]}"}")
     fi
     if [ "${#test_deps[@]}" -gt 0 ]; then
-      printf "Installing test dependencies ..."
-      install_packages \
-        "${test_deps[@]}" \
-        --constraint "${CONSTRAINTS_FILE}"
-      ok
+      install_dep_group "test dependencies" "${test_deps[@]}"
     fi
   fi
 
@@ -1257,10 +1405,16 @@ main() {
       [ -n "${flagtree_pkgs}" ] \
         || die "COMPILER=flagtree but ${BACKEND} has no flagtree package"
       printf "Installing FlagTree (%s) ...\n" "${flagtree_pkgs}"
-      uninstall_packages triton
+      probe_flagos_index "${FLAGOS_PYPI%/}/flagtree/"
+      uninstall_packages flagtree triton triton-ascend triton-gcu
+      local -a flagtree_install_args=(--index-mode=flagos --reinstall)
+      if [ "${NO_VENV}" = "1" ]; then
+        flagtree_install_args+=(--no-deps --only-binary=:all: "${flagtree_pkgs}")
+      else
+        flagtree_install_args+=("${flagtree_pkgs}" --constraint "${CONSTRAINTS_FILE}")
+      fi
       for attempt in 1 2 3; do
-        if install_packages --index-mode=flagos --reinstall "${flagtree_pkgs}" \
-             --constraint "${CONSTRAINTS_FILE}" \
+        if install_packages "${flagtree_install_args[@]}" \
            && verify_triton_install; then
           ok
           break
@@ -1280,16 +1434,21 @@ main() {
       [ -n "${triton_pkgs}" ] \
         || die "COMPILER=triton but ${BACKEND} has no triton package"
       printf "Installing Triton (%s) ...\n" "${triton_pkgs}"
-      uninstall_packages flagtree
+      uninstall_packages flagtree triton triton-ascend triton-gcu
+      local -a triton_install_args=(--index-mode=flagos --reinstall)
+      if [ "${NO_VENV}" = "1" ]; then
+        triton_install_args+=(--no-deps --only-binary=:all: "${triton_pkgs}")
+      else
+        triton_install_args+=("${triton_pkgs}" --constraint "${CONSTRAINTS_FILE}")
+      fi
       for attempt in 1 2 3; do
-        if install_packages --index-mode=flagos --reinstall "${triton_pkgs}" \
-             --constraint "${CONSTRAINTS_FILE}" \
+        if install_packages "${triton_install_args[@]}" \
            && verify_triton_install; then
           ok
           break
         fi
         printf " ${RED}[incomplete]${NC}, cleaning cache and retrying ...\n"
-        uninstall_packages triton
+        uninstall_packages triton triton-ascend triton-gcu
         [ "${NO_VENV}" = "1" ] || uv cache clean triton >/dev/null 2>&1 || true
         if [ -n "${site_packages}" ]; then
           rm -rf "${site_packages}/triton"
