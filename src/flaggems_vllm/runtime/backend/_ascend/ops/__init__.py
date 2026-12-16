@@ -95,6 +95,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_qk_rmsnorm_rope_gate import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
     fused_save_compress_norm,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
 )
@@ -303,6 +304,7 @@ __all__ = [
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_save_compress_norm",
+    "gate_sigmoid_mul",
     "gather_conv_state",
     "gather_kda_state",
     "gather_sampler_output",
