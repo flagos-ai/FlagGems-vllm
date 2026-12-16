@@ -22,6 +22,42 @@ WARMUP_CALLS = 10
 TIMED_CALLS = 50
 TIMING_PROTOCOL = "no-graph-device-event-reset-outside-10warmup-50sample-mean"
 
+ASCEND_PROFILER_API = "triton.backends.ascend.testing.do_bench_npu"
+ASCEND_WARMUP_CALLS = 5
+ASCEND_TIMED_CALLS = 30
+ASCEND_PROFILER_PROTOCOL = "no-graph-npu-profiler-5warmup-30active-kernel-mean"
+ASCEND_PROFILER_TIMING = dict(
+    timing_device="Ascend NPU profiler",
+    timing_api=ASCEND_PROFILER_API,
+    timing_protocol=ASCEND_PROFILER_PROTOCOL,
+    warmup_calls=ASCEND_WARMUP_CALLS,
+    timed_calls=ASCEND_TIMED_CALLS,
+    aggregation="mean",
+    clear_l2_cache=False,
+    timing_scope="sum of device-kernel durations per operator call",
+    sample_count=ASCEND_TIMED_CALLS,
+    samples_available=False,
+)
+
+
+def ascend_profiler_latency(fn):
+    """Return the mean device-kernel time per call in milliseconds."""
+    from triton.backends.ascend.testing import do_bench_npu
+
+    latency = float(
+        do_bench_npu(
+            fn,
+            warmup=ASCEND_WARMUP_CALLS,
+            active=ASCEND_TIMED_CALLS,
+            clear_l2_cache=False,
+        )
+    )
+    if not math.isfinite(latency) or latency <= 0:
+        raise ValueError(
+            f"Ascend do_bench_npu returned an invalid kernel latency: {latency}"
+        )
+    return latency
+
 
 def event_samples(fn, device_fn, reset=None):
     """Return 50 Event samples in ms after 10 warmups, excluding state resets.
