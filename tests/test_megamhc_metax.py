@@ -166,6 +166,57 @@ def test_megamhc_empty(megamhc_op):
     ]
 
 
+@torch.inference_mode()
+@pytest.mark.megamhc
+def test_megamhc_coop_counter_crosses_int32_boundary(megamhc_op, monkeypatch):
+    from flaggems_vllm.runtime.backend._metax.mega.megamhc import api
+
+    inputs = make_inputs(1)
+    block_m, splits, _, _ = api._plan(1)
+    device = inputs[0].device
+    capacity = torch.cuda.get_device_properties(device).multi_processor_count
+    if not api.COOP_ENV or not 1 < splits <= capacity:
+        pytest.skip("the active MetaX device does not select the cooperative path")
+
+    # Keep captured workspaces intact even if an assertion fails.
+    monkeypatch.setattr(api, "_WORKSPACE_CACHE", {})
+    ready, flag = api._workspace(device, 1, block_m, splits, True)[-2:]
+    assert ready.dtype == flag.dtype == torch.int64
+    expected = reference(inputs)
+    # Each call has two phases with S arrivals each. Cross the old signed
+    # limit independently for the arrival counter and the published phase.
+    for phase in ((1 << 31) // splits - 2, (1 << 31) - 2):
+        ready.fill_(phase * splits)
+        flag.fill_(phase)
+        for _ in range(2):
+            verify(invoke(megamhc_op, inputs), expected)
+            phase += 2
+            assert ready.item() == phase * splits
+            assert flag.item() == phase
+
+
+@pytest.mark.parametrize("splits, cooperative", [(1, False), (8, False), (8, True)])
+@torch.inference_mode()
+@pytest.mark.megamhc
+def test_megamhc_rounds_before_rmsnorm(megamhc_op, monkeypatch, splits, cooperative):
+    from flaggems_vllm.runtime.backend._metax.mega.megamhc import api
+
+    monkeypatch.setattr(api, "_plan", lambda _: (16, splits, 128, 4))
+    monkeypatch.setattr(api, "COOP_ENV", cooperative)
+    inputs = make_inputs(1)
+    _, residual, _, comb, _, _, _, norm = inputs
+    for tensor in inputs:
+        tensor.zero_()
+    comb[0].fill_diagonal_(1.0)
+    residual[:, 0].fill_(1.0)
+    residual[:, 1].fill_(3.0 / 1024)
+    norm.fill_(1.0)
+    # (0.5 + EPS) * (1 + 3 / 1024) rounds to 0.5 in BF16. Using the
+    # unrounded square sum would give 0.99609375 instead of 1.0.
+    y = invoke(megamhc_op, inputs)[-1]
+    torch.testing.assert_close(y, torch.ones_like(y), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("invalid", ("dtype", "layout", "gradient", "parameters"))
 @pytest.mark.megamhc
 def test_megamhc_unsupported(megamhc_op, invalid):
@@ -185,7 +236,26 @@ def test_megamhc_unsupported(megamhc_op, invalid):
 
 
 @pytest.mark.parametrize(
-    "tokens", (1, 24, 32, 33, 64, 127, 128, 129, 512, 1028, 2048, 3076, 16384)
+    "tokens",
+    (
+        1,
+        24,
+        32,
+        33,
+        64,
+        127,
+        128,
+        129,
+        208,
+        209,
+        416,
+        417,
+        512,
+        1028,
+        2048,
+        3076,
+        16384,
+    ),
 )
 @torch.inference_mode()
 @pytest.mark.megamhc

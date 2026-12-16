@@ -30,61 +30,35 @@ _WORKSPACE_CACHE = {}
 COOP_ENV = os.environ.get("MEGAMHC_COOP", "1") != "0"
 
 
-def _pow2(x):
-    """Largest power of two <= max(x, 1); splits must divide 4096 evenly."""
-    x = max(int(x), 1)
-    p = 1
-    while p * 2 <= x:
-        p *= 2
-    return p
-
-
 def _plan(tokens):
-    """Pick (block_m, splits, block_k) for this token count.
+    """Pick (block_m, splits, block_k, num_warps) for this token count.
 
-    Small batches use a one-wave cooperative tail; medium batches select a
-    split count that balances MMA throughput and tail parallelism. Large
-    batches use eight BK=64 splits on C550.
+    On C550 small and medium batches use a one-wave cooperative tail.
+    Larger batches use a non-spinning last-arrival reduction.
     """
     if _BLOCK_M_ENV:
         bm = _BLOCK_M_ENV
         s = _SPLIT_ENV or 1
         bk = _BLOCK_K_ENV or min(128, HIDDEN // s)
         return bm, s, bk, _NUM_WARPS
-    if tokens > 1028:
-        # Eight 64-wide chunks improve the large split-K path and avoid the
-        # single-split tail bottleneck across the tested prefill buckets.
-        return 32, 8, 64, 4
-    if tokens in (40, 48):
-        return 16, 32, 128, 4
-    if 72 <= tokens <= 96:
-        return 16, 16, 64, 4
-    if 104 <= tokens <= 128:
-        return 32, 16, 64, 4
-    if 128 < tokens <= 208:
-        return 16, 8, 128, 4
-    if 304 < tokens <= 416:
-        return 16, 4, 128, 4
-    if 32 < tokens <= 64 or tokens > 128:
-        # S=16 is fast with BK=64 (four K chunks per CTA), whereas BK=128
-        # creates the slow two-chunk specialization. Medium batches use the
-        # non-spinning last-arrival tail; T<=64 fits the cooperative grid.
-        return 16, 16, 64, 4
-    if tokens == 1:
+    # Keep the cooperative grid within one C550 wave (104 CTAs). The host
+    # checks the actual device capacity before selecting a spinning kernel.
+    if tokens <= 2:
         return 16, 64, 64, 2
-    if tokens == 2:
-        return 16, 32, 64, 2
-    if tokens <= 16:
+    if tokens <= 48:
         return 16, 32, 128, 4
-    n_rb = (tokens + 15) // 16
-    coop_splits = _pow2(64 // n_rb)
-    if coop_splits == 16:
-        # Two K chunks are a slow MACA specialization; use four chunks.
-        coop_splits = 8
-    if coop_splits >= 4:
-        return 16, coop_splits, min(128, HIDDEN // coop_splits), (2 if n_rb == 1 else 4)
-    splits = 8
-    return 16, splits, min(128, HIDDEN // splits), 4
+    if tokens <= 96:
+        return 16, 16, 64, 4
+    if tokens <= 128:
+        return 32, 16, 64, 4
+    if tokens <= 208:
+        return 16, 8, 128, 4
+    if tokens <= 416:
+        # Wider blocks keep 13 row blocks x 8 splits resident at T=416.
+        return 32, 8, 128, 4
+    if tokens <= 1028:
+        return 16, 16, 64, 4
+    return 32, 8, 64, 4
 
 
 def _workspace(device, n_rb, block_m, splits, cooperative):
@@ -103,18 +77,17 @@ def _workspace(device, n_rb, block_m, splits, cooperative):
             return torch.empty(shape, device=device, dtype=dtype)
 
         mix = empty((padded, PADDED_PROJ))
-        part_acc = part_sq = part_g = pre = rstd = ready = flag = None
+        part_acc = part_sq = pre = rstd = ready = flag = None
         if splits > 1:
             slots = n_rb * splits
             part_acc = empty((slots, block_m, PADDED_PROJ))
             part_sq = empty((slots, block_m))
-            ready = torch.zeros(n_rb, device=device, dtype=torch.int32)
+            ready = torch.zeros(n_rb, device=device, dtype=torch.int64)
             if cooperative:
-                part_g = empty((slots, 10, block_m))
                 pre = empty((padded, 4))
                 rstd = empty((padded,))
-                flag = torch.zeros(n_rb, device=device, dtype=torch.int32)
-        workspace = (mix, part_acc, part_sq, part_g, pre, rstd, ready, flag)
+                flag = torch.zeros(n_rb, device=device, dtype=torch.int64)
+        workspace = (mix, part_acc, part_sq, pre, rstd, ready, flag)
         _WORKSPACE_CACHE[key] = workspace
     return workspace
 
@@ -288,9 +261,17 @@ def mega_mhc(
         while tr < tokens:
             tr *= 2
         tail_rows = tr
-    # The two streaming tail loops hold `4 x [BM, BKT]` tiles; 512 columns fits
-    # 16-row blocks, 32-row blocks need 128 to stay out of register spills.
-    tail_k = _TAIL_K or (512 if block_m <= 16 else 128)
+    # Keep a whole split in registers when it fits. Larger splits stream
+    # through the padded output to limit register pressure.
+    if _TAIL_K:
+        tail_k = _TAIL_K
+    elif block_m <= 16:
+        tail_k = 512
+    elif block_m == 32 and splits == 8 and block_k == 64:
+        # The prefill projection leaves room for a wider last-arrival tile.
+        tail_k = 256
+    else:
+        tail_k = 128
     padded = (tokens + block_m - 1) // block_m * block_m
     n_rb = padded // block_m
     updated = torch.empty(
@@ -303,7 +284,7 @@ def mega_mhc(
     y = torch.empty((padded, hidden), device=device, dtype=torch.bfloat16)
     coop_capacity = torch.cuda.get_device_properties(device).multi_processor_count
     cooperative = COOP_ENV and splits > 1 and n_rb * splits <= coop_capacity
-    mix, part_acc, part_sq, part_g, pre_mix, rstd_buf, ready, flag = _workspace(
+    mix, part_acc, part_sq, pre_mix, rstd_buf, ready, flag = _workspace(
         device, n_rb, block_m, splits, cooperative
     )
 
@@ -331,7 +312,6 @@ def mega_mhc(
                 block_m,
                 block_k,
                 tail_k,
-                (tokens % block_m) != 0,
                 prepared is not None,
                 _STAGES,
                 rms_eps,
@@ -363,7 +343,6 @@ def mega_mhc(
                 rstd_buf,
                 part_acc,
                 part_sq,
-                part_g,
                 ready,
                 flag,
                 tokens,
@@ -375,7 +354,6 @@ def mega_mhc(
                 HIDDEN // splits,
                 splits,
                 coop_tail,
-                (tokens % block_m) != 0,
                 prepared is not None,
                 _STAGES,
                 rms_eps,
@@ -413,7 +391,6 @@ def mega_mhc(
                 HIDDEN // splits,
                 splits,
                 tail_k,
-                (tokens % block_m) != 0,
                 prepared is not None,
                 _STAGES,
                 rms_eps,
