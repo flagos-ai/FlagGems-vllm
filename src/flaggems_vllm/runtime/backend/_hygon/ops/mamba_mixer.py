@@ -241,6 +241,11 @@ def _hygon_gemm_kernel(
     )
 
 
+def _stride_spec(s: int) -> int:
+    """Bucket a stride into Triton specialization classes (1, %16, other)."""
+    return 1 if s == 1 else (16 if (s & 15) == 0 else 0)
+
+
 def _linear_hygon(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -256,6 +261,10 @@ def _linear_hygon(
     sx_m, sx_k = x.stride(0), x.stride(1)
     sw_n, sw_k = weight.stride(0), weight.stride(1)
     sy_m, sy_n = out.stride(0), out.stride(1)
+    y_align = (out.data_ptr() & 15) == 0
+    spec_k = (_stride_spec(sx_k), _stride_spec(sw_k))
+    spec_yn = _stride_spec(sy_n)
+    spec = (*spec_k, spec_yn)
 
     if m <= 4:
         if n <= 256 and k >= 512:
@@ -263,7 +272,7 @@ def _linear_hygon(
             bn, bk = 16, 128
             y_part = torch.empty((split_k, m, n), device=x.device, dtype=torch.float32)
             grid1 = ((n + bn - 1) // bn, split_k, m)
-            key1 = ("gemv_sk", dev_idx, dtype, x_align, split_k, bn, bk)
+            key1 = ("gemv_sk", dev_idx, dtype, x_align, split_k, bn, bk, spec_k)
             comp1 = _COMPILED.get(key1)
             if comp1 is None:
                 comp1 = _hygon_gemv_splitk_kernel[grid1](
@@ -291,7 +300,16 @@ def _linear_hygon(
 
             red_bn = 64
             grid2 = (m, (n + red_bn - 1) // red_bn, 1)
-            key2 = ("red_sk", dev_idx, dtype, has_bias, split_k, red_bn)
+            key2 = (
+                "red_sk",
+                dev_idx,
+                dtype,
+                y_align,
+                has_bias,
+                split_k,
+                red_bn,
+                spec_yn,
+            )
             comp2 = _COMPILED.get(key2)
             if comp2 is None:
                 comp2 = _hygon_reduce_splitk_kernel[grid2](
@@ -317,7 +335,7 @@ def _linear_hygon(
 
         bn, bk = (64, 64) if k <= 128 else (16, 128)
         grid = ((n + bn - 1) // bn, m, 1)
-        key = ("gemv", dev_idx, dtype, x_align, has_bias, bn, bk)
+        key = ("gemv", dev_idx, dtype, x_align, y_align, has_bias, bn, bk, spec)
         comp = _COMPILED.get(key)
         if comp is None:
             comp = _hygon_gemv_kernel[grid](
@@ -374,7 +392,7 @@ def _linear_hygon(
         bm, bn, bk, nw = 128, 128, 32, 8
 
     grid = (((m + bm - 1) // bm) * ((n + bn - 1) // bn), 1, 1)
-    key = ("gemm", dev_idx, dtype, x_align, has_bias, bm, bn, bk, nw)
+    key = ("gemm", dev_idx, dtype, x_align, y_align, has_bias, bm, bn, bk, nw, spec)
     comp = _COMPILED.get(key)
     if comp is None:
         comp = _hygon_gemm_kernel[grid](

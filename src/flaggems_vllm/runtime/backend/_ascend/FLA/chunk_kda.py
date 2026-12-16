@@ -51,14 +51,37 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.ops.FLA.chunk_kda import _validate_chunk_kda_inputs
+from flaggems_vllm.ops.FLA.chunk_delta_h import chunk_gated_delta_rule_fwd_h
+from flaggems_vllm.ops.FLA.chunk_gla import chunk_gla_fwd_o_gk
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    _fused_kda_gate_beta as _fused_gate_beta_impl,
+)
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    _kda_gate_chunk_cumsum_kernel,
+    _validate_chunk_kda_inputs,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda as _generic_chunk_kda
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_fwd_with_cumulative_g as _generic_chunk_kda_fwd_with_cumulative_g,
+)
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_with_fused_gate_fwd as _generic_chunk_kda_with_fused_gate_fwd,
+)
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
     fused_kda_gate_beta as _generic_fused_kda_gate_beta,
 )
+from flaggems_vllm.ops.FLA.chunk_kda_scaled_dot_kkt_fwd import (
+    chunk_kda_scaled_dot_kkt_fwd,
+)
+from flaggems_vllm.ops.FLA.chunk_kda_with_fused_gate import _norm_rows
+from flaggems_vllm.ops.FLA.solve_tril import solve_tril
 from flaggems_vllm.ops.FLA.utils import tensor_cache
+from flaggems_vllm.runtime.backend._ascend.FLA.recompute_w_u_fwd import (
+    recompute_w_u_fwd as _staged_recompute_w_u_fwd,
+)
+from flaggems_vllm.utils import libentry
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 
 # The kernels below need exactly two slice primitives. FlagTree provides them
@@ -99,6 +122,8 @@ HAS_TLE_KDA = _extract_slice is not None
 __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
@@ -163,21 +188,39 @@ MAX_GRID_BLOCKS = 32768
 # rebasing at all.  Set FLAGGEMS_ASCEND_KDA_BT=64 on a part with a larger UB.
 _ASCEND_BT = 32
 _ASCEND_BT_ENV = "FLAGGEMS_ASCEND_KDA_BT"
+# The fused-gate entry is the only caller that opts into the wider 64-row tile
+# (accuracy-gated by the fused op's own test matrix). The flag is a context
+# switch around its internal forward call; every other caller keeps BT=32.
+_FUSED_BT_CTX: list[bool] = [False]
 
 
-def _ascend_chunk_width() -> int:
-    """Chunk width the Ascend KDA kernels tile with (override for tuning)."""
+def _ascend_chunk_width(k: int | None = None, v: int | None = None) -> int:
+    """Chunk width the Ascend KDA kernels tile with (override for tuning).
+
+    K=V<=64 defaults to BT=64: the Gram kernel's cross-band exponent is now
+    folded into one ``exp2(anchor1 - g_c)`` so it no longer underflows at
+    BT=64 for saturated gates (the fp16 dense_512 / prod_tp16_4096_k64 drift
+    was a fp32 underflow in the old ``exp2(a1-a0)`` factor, not bf16 dot
+    rounding).  On the 910B4-1 this takes [1,8192,8,64] fp16 from 5.32 ms to
+    3.32 ms for both plain and cumulative-gate forward while the full 910B
+    accuracy matrix passes.  K or V > 64 keeps 32 because the prepare kernel's
+    live tiles at BT=64/K=128 overflow the 192 KiB UB of the 910B AIV.
+    """
+    if _FUSED_BT_CTX[0]:
+        return 64
     raw = os.environ.get(_ASCEND_BT_ENV)
-    if not raw:
-        return _ASCEND_BT
-    try:
-        val = int(raw)
-    except ValueError:
-        return _ASCEND_BT
-    # The intra kernel evaluates the Gram matrices in two BT//2 sub-blocks;
-    # sub-blocks below 16 rows cannot feed tl.dot, so 16 is no longer a valid
-    # internal width (it maps back to the default).
-    return val if val in (32, 64) else _ASCEND_BT
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            val = _ASCEND_BT
+        # The intra kernel evaluates the Gram matrices in two BT//2 sub-blocks;
+        # sub-blocks below 16 rows cannot feed tl.dot, so 16 is no longer a
+        # valid internal width (it maps back to the default).
+        return val if val in (32, 64) else _ASCEND_BT
+    if k is not None and v is not None and k <= 64 and v <= 64:
+        return 64
+    return _ASCEND_BT
 
 
 # Neumann truncation order for (I+L)^-1 in _ascend_kda_fwd_intra_kernel.
@@ -307,6 +350,36 @@ def _chunk_kda_backend() -> str:
         raise ValueError(
             f"invalid {_BACKEND_ENV}={value!r}; expected one of: {choices}"
         ) from exc
+
+
+# The AscendC/TLE kernels tile the head dimension inside the AIV UB.  At K=128
+# the state kernel asks bishengir for 2 MiB of UB (192 KiB available) and the
+# whole kernel is rejected ("ub overflow, requires 2097152 bits while 1572864
+# bits available"), so K/V=128 shapes take the portable Triton pipeline instead
+# of failing to compile.  K=64 stays on the fast path.
+# The state kernel itself has a per-shape BV policy that keeps K = V = 128
+# inside the 910B4 UB budget (it runs the wide tiles single-buffered and
+# measured 4.98 ms at (1, 8192, 8, 128, 128)), and the whole TLE pipeline
+# (intra + output kernels) compiles at that width.
+_TLE_MAX_HEAD_DIM = 64
+
+# K = V = 128 runs the TLE chain too once the token axis is long enough to
+# amortise its larger per-launch working set: the wide tiles are
+# single-buffered (``_pick_bv``) and at 512 tokens they lose to the portable
+# pipeline (0.83 ms vs 0.73 ms measured), while at 8192 they win by ~2x
+# (4.53 ms vs 8.70 ms fp16, 3.93 ms vs 8.70 ms bf16 on 910B4-1).  The
+# threshold keeps short rows on the portable path.
+_TLE_WIDE_HEAD_DIM = 128
+_TLE_WIDE_MIN_TOKENS = 2048
+
+
+def _tle_head_dims_ok(k: torch.Tensor, v: torch.Tensor, t: int | None = None) -> bool:
+    kd, vd = k.shape[-1], v.shape[-1]
+    if kd <= _TLE_MAX_HEAD_DIM and vd <= _TLE_MAX_HEAD_DIM:
+        return True
+    if kd > _TLE_WIDE_HEAD_DIM or vd > _TLE_WIDE_HEAD_DIM:
+        return False
+    return t is not None and t >= _TLE_WIDE_MIN_TOKENS
 
 
 @triton.jit
@@ -624,13 +697,15 @@ if HAS_TLE_KDA:
 
                     b_reb0 = b_gc - b_anchor0
                     b_reb1 = b_gc - b_anchor1
-                    b_cross_corr = exp2(b_anchor1 - b_anchor0)
                     b_gq0 = tl.where(m_c[:, None] & in_sb0, exp2(b_reb0), 0.0)
                     b_gk0 = tl.where(m_c[:, None] & in_sb0, exp2(-b_reb0), 0.0)
                     b_gq1 = tl.where(m_c[:, None] & in_sb1, exp2(b_reb1), 0.0)
                     b_gk1 = tl.where(m_c[:, None] & in_sb1, exp2(-b_reb1), 0.0)
+                    # Fold the band-1 -> band-0 anchor shift into the exponent.
+                    # Multiplying by exp2(a1 - a0) underflows to zero at BT=64
+                    # for saturated gates (~230 log2), dropping the cross band.
                     b_gk0_corr = tl.where(
-                        m_c[:, None] & in_sb0, b_gk0 * b_cross_corr, 0.0
+                        m_c[:, None] & in_sb0, exp2(b_anchor1 - b_gc), 0.0
                     )
 
                     b_qg0_t = (b_qf * b_gq0).to(tl.bfloat16)
@@ -821,14 +896,12 @@ if HAS_TLE_KDA:
                 # exp2(+/-x) and cheaper than seven independent exp2 panels.
                 b_e0 = exp2(b_gc0 - b_a0)
                 b_e1 = exp2(b_gc1 - b_a1)
-                b_cross = exp2(b_a1 - b_a0)
                 b_qP0 = (b_q0 * b_e0).to(tl.bfloat16)
                 b_qP1 = (b_q1 * b_e1).to(tl.bfloat16)
                 b_kP0 = (b_k0 * b_e0).to(tl.bfloat16)
                 b_kP1 = (b_k1 * b_e1).to(tl.bfloat16)
-                b_kM0f = b_k0 / b_e0
-                b_kM0 = b_kM0f.to(tl.bfloat16)
-                b_kM10 = (b_kM0f * b_cross).to(tl.bfloat16)
+                b_kM0 = (b_k0 / b_e0).to(tl.bfloat16)
+                b_kM10 = (b_k0 * exp2(b_a1 - b_gc0)).to(tl.bfloat16)
                 b_kM11 = (b_k1 / b_e1).to(tl.bfloat16)
 
                 b_r0q = tl.dot(b_qP0, tl.trans(b_kM0), out_dtype=tl.float32)
@@ -1285,6 +1358,7 @@ if HAS_TLE_KDA:
         scale,
         T,
         NC,
+        NCHUNK,
         HV: tl.constexpr,
         K: tl.constexpr,
         V: tl.constexpr,
@@ -1293,66 +1367,69 @@ if HAS_TLE_KDA:
         IS_VARLEN: tl.constexpr,
     ):
         i_v = tl.program_id(0)
-        i_tc = tl.program_id(1)
         i_nh = tl.program_id(2)
-
-        if IS_VARLEN:
-            i_n = tl.load(chunk_indices + i_tc * 2).to(tl.int32)
-            i_t = tl.load(chunk_indices + i_tc * 2 + 1).to(tl.int32)
-            bos = tl.load(cu_seqlens + i_n).to(tl.int32)
-            eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
-            T = eos - bos
-            gid = i_tc
-        else:
-            i_n = i_nh // HV
-            bos = i_n * T
-            i_t = i_tc
-            gid = i_n * NC + i_t
         i_h = i_nh % HV
-
         o_t = tl.arange(0, BT)
         o_k = tl.arange(0, K)
         o_v = tl.arange(0, BV)
-        m_c = i_t * BT + o_t < T
         m_v = i_v * BV + o_v < V
+        i_tc = tl.program_id(1)
+        while i_tc < NCHUNK:
+            if IS_VARLEN:
+                i_n = tl.load(chunk_indices + i_tc * 2).to(tl.int32)
+                i_t = tl.load(chunk_indices + i_tc * 2 + 1).to(tl.int32)
+                bos = tl.load(cu_seqlens + i_n).to(tl.int32)
+                eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+                T_i = eos - bos
+                gid = i_tc
+            else:
+                i_n = i_nh // HV
+                bos = i_n * T
+                i_t = i_tc
+                T_i = T
+                gid = i_n * NC + i_tc
+            m_c = i_t * BT + o_t < T_i
 
-        p_ws = qg_ws + (gid.to(tl.int64) * HV + i_h) * BT * 3 * K
-        b_qg = tl.load(p_ws + o_t[:, None] * (3 * K) + o_k[None, :] + 2 * K)
-        b_v_new = tl.load(
-            v_new
-            + ((gid.to(tl.int64) * HV + i_h) * BT) * V
-            + o_t[:, None] * V
-            + (i_v * BV + o_v)[None, :],
-            mask=m_c[:, None] & m_v[None, :],
-            other=0.0,
-        )
-        b_Aqk = tl.load(
-            Aqk
-            + ((gid.to(tl.int64) * HV + i_h) * BT * BT)
-            + o_t[:, None] * BT
-            + o_t[None, :]
-        )
-        b_h = tl.load(
-            h_buf
-            + ((gid.to(tl.int64) * HV + i_h) * K + o_k[:, None]) * V
-            + (i_v * BV + o_v)[None, :],
-            mask=m_v[None, :],
-            other=0.0,
-        )
+            p_ws = qg_ws + (gid.to(tl.int64) * HV + i_h) * BT * 3 * K
+            b_qg = tl.load(p_ws + o_t[:, None] * (3 * K) + o_k[None, :] + 2 * K)
+            b_v_new = tl.load(
+                v_new
+                + ((gid.to(tl.int64) * HV + i_h) * BT) * V
+                + o_t[:, None] * V
+                + (i_v * BV + o_v)[None, :],
+                mask=m_c[:, None] & m_v[None, :],
+                other=0.0,
+            )
+            b_Aqk = tl.load(
+                Aqk
+                + ((gid.to(tl.int64) * HV + i_h) * BT * BT)
+                + o_t[:, None] * BT
+                + o_t[None, :]
+            )
+            b_h = tl.load(
+                h_buf
+                + ((gid.to(tl.int64) * HV + i_h) * K + o_k[:, None]) * V
+                + (i_v * BV + o_v)[None, :],
+                mask=m_v[None, :],
+                other=0.0,
+            )
 
-        b_qh = tl.dot(b_qg.to(tl.bfloat16), b_h.to(tl.bfloat16), out_dtype=tl.float32)
-        b_o = scale * b_qh + tl.dot(
-            b_Aqk.to(tl.bfloat16),
-            b_v_new.to(tl.bfloat16),
-            out_dtype=tl.float32,
-        )
+            b_qh = tl.dot(
+                b_qg.to(tl.bfloat16), b_h.to(tl.bfloat16), out_dtype=tl.float32
+            )
+            b_o = scale * b_qh + tl.dot(
+                b_Aqk.to(tl.bfloat16),
+                b_v_new.to(tl.bfloat16),
+                out_dtype=tl.float32,
+            )
 
-        o += ((bos + i_t * BT) * HV + i_h).to(tl.int64) * V
-        tl.store(
-            o + o_t[:, None] * (HV * V) + (i_v * BV + o_v)[None, :],
-            b_o.to(o.dtype.element_ty),
-            mask=m_c[:, None] & m_v[None, :],
-        )
+            o_ptr = o + ((bos + i_t * BT) * HV + i_h).to(tl.int64) * V
+            tl.store(
+                o_ptr + o_t[:, None] * (HV * V) + (i_v * BV + o_v)[None, :],
+                b_o.to(o.dtype.element_ty),
+                mask=m_c[:, None] & m_v[None, :],
+            )
+            i_tc += tl.num_programs(1)
 
     def _ascend_kda_fwd_output(
         ws,
@@ -1372,10 +1449,14 @@ if HAS_TLE_KDA:
         K = ws.shape[3] // 3
         bv = _pick_bv(K, V)
         o = torch.empty(v.shape[0], v.shape[1], HV, V, device=v.device, dtype=v.dtype)
+        n_v = triton.cdiv(V, bv)
+        total_chunks = NC if cu_seqlens is None else NC_global
+        n_bh = v.shape[0] * HV if cu_seqlens is None else HV
+        grid_tc = min(total_chunks, max(1, 65535 // max(1, n_v * n_bh)))
         if cu_seqlens is None:
-            grid = (triton.cdiv(V, bv), NC, v.shape[0] * HV)
+            grid = (n_v, grid_tc, n_bh)
         else:
-            grid = (triton.cdiv(V, bv), NC_global, HV)
+            grid = (n_v, grid_tc, HV)
         _ascend_kda_fwd_output_kernel[grid](
             qg_ws=ws,
             v_new=v_new,
@@ -1387,6 +1468,7 @@ if HAS_TLE_KDA:
             scale=scale,
             T=v.shape[1],
             NC=NC,
+            NCHUNK=total_chunks,
             HV=HV,
             K=K,
             V=V,
@@ -1424,7 +1506,7 @@ if HAS_TLE_KDA:
         # BT (only fp accumulation order changes), so a wider tile shortens the
         # serial scan without altering the contract. Any chunk_indices built
         # for the caller's width no longer describes our tiling, so rebuild it.
-        bt = _ascend_chunk_width()
+        bt = _ascend_chunk_width(q.shape[-1], v.shape[-1])
         if bt != chunk_size:
             chunk_indices = (
                 _prepare_chunk_indices(cu_seqlens, bt)
@@ -1452,6 +1534,20 @@ if HAS_TLE_KDA:
             # matching public entry instead of re-deriving the activation here.
             # q/k are always L2-normalised on this path: the TLE pipeline
             # normalises them in its prep kernel and ignores the caller flag.
+            if gate_mode == 2:
+                return _generic_chunk_kda_fwd_with_cumulative_g(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    scale=scale,
+                    initial_state=initial_state,
+                    output_final_state=output_final_state,
+                    cu_seqlens=cu_seqlens,
+                    state_v_first=state_v_first,
+                    use_qk_l2norm_in_kernel=True,
+                )
             if gate_mode == 1:
                 return _generic_chunk_kda_fwd(
                     q=q,
@@ -1602,7 +1698,11 @@ def chunk_kda(
             "(FlagTree triton on Ascend)"
         )
 
-    if backend in {"auto", "tle"} and HAS_TLE_KDA:
+    if (
+        backend in {"auto", "tle"}
+        and HAS_TLE_KDA
+        and _tle_head_dims_ok(k, v, q.shape[1])
+    ):
         return ascend_tle_chunk_kda_fwd_infer(
             q=q,
             k=k,
@@ -1685,7 +1785,11 @@ def _dispatch_activated_gate(
             "(FlagTree triton on Ascend)"
         )
 
-    if backend in {"auto", "tle"} and HAS_TLE_KDA:
+    if (
+        backend in {"auto", "tle"}
+        and HAS_TLE_KDA
+        and _tle_head_dims_ok(k, v, q.shape[1])
+    ):
         return ascend_tle_chunk_kda_fwd_infer(
             q=q,
             k=k,
@@ -1702,6 +1806,43 @@ def _dispatch_activated_gate(
             pre_sigmoid_beta=True,
         )
 
+    if backend != "triton" and _staged_activated_ok(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state,
+        cu_seqlens,
+        use_qk_l2norm_in_kernel,
+    ):
+        return _ascend_staged_activated_fwd(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            state_v_first=state_v_first,
+            gate_mode=gate_mode,
+        )
+
+    if gate_mode == 2:
+        return _generic_chunk_kda_fwd_with_cumulative_g(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            state_v_first=state_v_first,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
     return _generic_chunk_kda_fwd(
         q=q,
         k=k,
@@ -1714,6 +1855,211 @@ def _dispatch_activated_gate(
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
     )
+
+
+# =============================================================================
+# Staged BT=64 path for dense wide-head short sequences
+# =============================================================================
+#
+# The monolithic KDA kernel keeps BT=32 for K/V=128 because its prepare tile
+# would overflow the 192 KiB UB budget on 910B, while the TLE pipeline only
+# takes over at T>=2048.  The K=128/T=512 benchmark therefore falls to the
+# generic Triton path.  Reuse the existing FLA staged kernels at BT=64 (KKT ->
+# triangular inverse -> w/u -> state recurrence -> output) keeps each tile
+# small enough for 910B and avoids the UB overflow of the old BT=64 prepare
+# kernel.  Metadata for the dense B=1 case is synthesized once per (device, T)
+# so the KKT kernel can take its Ascend packed-910B specialization.
+
+_STAGED_LN2 = 0.6931471805599453
+_STAGED_DENSE_META: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+@libentry()
+@triton.jit(do_not_specialize=["N", "K"])
+def _staged_norm_ascend(X, Y, N, K, BLOCK: tl.constexpr, ROWS: tl.constexpr):
+    _norm_rows(X, Y, N, K, BLOCK, ROWS)
+
+
+def _staged_dense_meta(
+    device: torch.device, t: int, chunk_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (str(device), t, chunk_size)
+    cached = _STAGED_DENSE_META.get(key)
+    if cached is not None:
+        return cached
+    nt = t // chunk_size
+    cu = torch.tensor([0, t], dtype=torch.int32, device=device)
+    chunk_indices = torch.tensor(
+        [[0, i] for i in range(nt)], dtype=torch.int32, device=device
+    )
+    if len(_STAGED_DENSE_META) >= 16:
+        _STAGED_DENSE_META.clear()
+    _STAGED_DENSE_META[key] = (cu, chunk_indices)
+    return cu, chunk_indices
+
+
+def _staged_activated_ok(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    cu_seqlens: torch.LongTensor | None,
+    use_qk_l2norm_in_kernel: bool,
+) -> bool:
+    if q.ndim != 4:
+        return False
+    b, t, h, dk = q.shape
+    if (
+        b != 1
+        or t <= 0
+        or t > 1024
+        or t % 64 != 0
+        or dk != 128
+        or k.shape != q.shape
+        or v.shape != (b, t, h, 128)
+        or beta.shape != (b, t, h)
+        or g.shape != q.shape
+    ):
+        return False
+    if q.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if k.dtype != q.dtype or v.dtype != q.dtype:
+        return False
+    if g.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    if beta.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    if not use_qk_l2norm_in_kernel or cu_seqlens is not None:
+        return False
+    if not (
+        q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and g.is_contiguous()
+        and beta.is_contiguous()
+    ):
+        return False
+    if initial_state is not None and not initial_state.is_contiguous():
+        return False
+    return True
+
+
+def _ascend_staged_activated_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    *,
+    state_v_first: bool,
+    gate_mode: int,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    b, t, h, dk = q.shape
+    scale = dk**-0.5 if scale is None else float(scale)
+
+    qn = torch.empty_like(q)
+    kn = torch.empty_like(k)
+    n_rows = b * t * h
+    rows = 32
+    key_tile = max(64 if t <= 256 else 1, triton.next_power_of_2(dk))
+    for x, y in ((q, qn), (k, kn)):
+        _staged_norm_ascend[(triton.cdiv(n_rows, rows),)](
+            x,
+            y,
+            n_rows,
+            dk,
+            key_tile,
+            rows,
+            num_warps=4,
+            num_stages=2,
+        )
+
+    if gate_mode == 1:
+        gate_log2 = torch.empty((b, t, h, dk), dtype=torch.float32, device=q.device)
+        gate_bd = min(triton.next_power_of_2(dk), 64)
+        _kda_gate_chunk_cumsum_kernel[(triton.cdiv(t, 64), h, b)](
+            g,
+            gate_log2,
+            t,
+            g.stride(0),
+            g.stride(1),
+            gate_log2.stride(0),
+            gate_log2.stride(1),
+            h,
+            dk,
+            64,
+            64,
+            gate_bd,
+            RCP_LN2,
+            num_warps=4,
+        )
+    else:
+        gv = g.float().view(b, t // 64, 4, 16, h, dk)
+        ends = gv[:, :, :, 15, :, :]
+        prefix = ends.cumsum(dim=2) - ends
+        gate_log2 = (gv + prefix.unsqueeze(3)).reshape(b, t, h, dk).contiguous()
+
+    beta32 = beta.to(torch.float32)
+    cu, chunk_indices = _staged_dense_meta(q.device, t, 64)
+    a, aqk = chunk_kda_scaled_dot_kkt_fwd(
+        qn,
+        kn,
+        gk=gate_log2,
+        beta=beta32,
+        scale=scale,
+        cu_seqlens=cu,
+        chunk_indices=chunk_indices,
+        chunk_size=64,
+        output_dtype=torch.float32,
+    )
+    a_inv = solve_tril(a, cu_seqlens=None, output_dtype=q.dtype)
+    w, u, _, kg = _staged_recompute_w_u_fwd(
+        k=kn,
+        v=v,
+        beta=beta32,
+        A=a_inv,
+        q=None,
+        gk=gate_log2,
+        cu_seqlens=None,
+        chunk_indices=None,
+    )
+
+    h0 = initial_state
+    if h0 is not None and state_v_first:
+        h0 = h0.transpose(-1, -2).contiguous()
+    h_buf, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+        k=kg,
+        w=w,
+        u=u,
+        gk=gate_log2 * _STAGED_LN2,
+        initial_state=h0,
+        output_final_state=output_final_state,
+        chunk_size=64,
+        save_new_value=True,
+        cu_seqlens=None,
+    )
+    if state_v_first:
+        h_buf = h_buf.transpose(-1, -2).contiguous()
+        if final_state is not None:
+            final_state = final_state.transpose(-1, -2).contiguous()
+    o = chunk_gla_fwd_o_gk(
+        q=qn,
+        v=v_new,
+        g=gate_log2,
+        A=aqk,
+        h=h_buf,
+        scale=scale,
+        state_v_first=state_v_first,
+        cu_seqlens=None,
+        chunk_size=64,
+        chunk_indices=None,
+    )
+    return o, final_state
 
 
 def chunk_kda_fwd(
@@ -1772,6 +2118,271 @@ def chunk_kda_fwd(
         gate_mode=1,
         use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
     )
+
+
+def chunk_kda_fwd_with_cumulative_g(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_size: int = 16,
+    safe_gate: bool = False,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    state_v_first: bool = False,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Inference KDA over a cumulative gate (vLLM ``chunk_kda_fwd_with_cumulative_g``).
+
+    ``g`` must already be cumulated inside each 16-token chunk and scaled so
+    that ``exp2(g)`` reproduces the decay -- the FlagGems/FLA convention
+    ``chunk_local_cumsum(x, 16) * RCP_LN2``. The Ascend kernels tile the
+    sequence at a wider internal width, so the prep kernel re-bases the
+    16-token blocks into the internal tiles (``GATE_MODE=2``) instead of
+    re-cumulating them, which keeps the caller's 16-token grain. Training-mode
+    inputs, per-chunk state materialisation and ``checkpoint_*`` are rejected
+    exactly like the portable entry; ``chunk_indices`` is accepted for signature
+    compatibility and rebuilt at the internal tiling width.
+    """
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: "
+            "chunk_kda_fwd_with_cumulative_g is an inference-only entry"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size != 16:
+        raise ValueError(
+            f"chunk_kda_fwd_with_cumulative_g requires chunk_size=16, "
+            f"got {chunk_size}"
+        )
+    _validate_chunk_kda_inputs(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        cu_seqlens=cu_seqlens,
+        A_log=None,
+        dt_bias=None,
+        chunk_size=chunk_size,
+        state_v_first=state_v_first,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        allow_neg_eigval=False,
+        safe_gate=safe_gate,
+        lower_bound=None,
+        pre_activated=True,
+    )
+    o, final_state = _dispatch_activated_gate(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        scale,
+        initial_state,
+        output_final_state,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        gate_mode=2,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
+# ``chunk_kda_with_fused_gate_fwd`` is the one-shot fused-gate entry: gate
+# activation, in-chunk cumsum and forward are folded into one call.  This
+# backend has no fused-gate kernel of its own, so the entry reuses the tree
+# implementation instead of copying it; the real per-backend gains stay on the
+# ``chunk_kda_fwd``/``chunk_kda_fwd_with_cumulative_g`` entries above.
+#
+# Long dense sequences are split into time slices here: a 32768-token call
+# folds the whole sequence into a single launch, and the serial h/o pass over
+# 2048 chunks trips the AICore watchdog (``507014``) on 910B even with the
+# h/o tuning space narrowed.  Slicing with the state carried across slices is
+# algebraically exact for the chunked recurrence (every intermediate h/o pass
+# already restarts from ``initial_state``) and keeps each launch short.  The
+# slice size is fixed at 8192 tokens.
+_FUSED_SLICE_T = 8192
+
+
+def _fused_gate_then_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None,
+    scale: float | None,
+    lower_bound: float | None,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    use_qk_l2norm_in_kernel: bool,
+):
+    """Materialise the bounded gate, then run the specialised Ascend forward.
+
+    The portable entry materialises the gate and then calls the *shared* Triton
+    ``chunk_kda_fwd``; on Ascend that means the fused row pays the plain-Triton
+    forward even though ``chunk_kda_fwd`` has a TLE pipeline.  Only the public
+    ``chunk_kda_fwd`` dispatch reaches it, so the forward is called here (the
+    module-local name resolves to the Ascend entry).
+    """
+    gate, beta = _fused_gate_beta_impl(
+        raw_g, raw_beta, A_log, g_bias, lower_bound, out_dtype=q.dtype
+    )
+    beta = beta.to(q.dtype)
+    wide = (
+        os.environ.get(_ASCEND_BT_ENV) is None
+        and q.shape[-1] <= 64
+        and v.shape[-1] <= 64
+    )
+    _FUSED_BT_CTX[0] = wide
+    try:
+        return chunk_kda_fwd(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+    finally:
+        _FUSED_BT_CTX[0] = False
+
+
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int = 16,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+):
+    """Fused gate+beta+forward entry with watchdog-safe time slicing.
+
+    Variable-length batches, return-h and checkpoint requests keep the
+    unsliced path; everything else is split on ``chunk_size`` boundaries and
+    the final state of one slice seeds the next.
+    """
+    total_t = q.shape[1] if q.ndim == 4 else None
+    slice_t = _FUSED_SLICE_T
+    if (
+        cu_seqlens is not None
+        or return_h
+        or checkpoint_state is not None
+        or checkpoint_offsets is not None
+        or total_t is None
+        or slice_t <= 0
+        or not state_v_first
+        or total_t % chunk_size != 0
+    ):
+        return _generic_chunk_kda_with_fused_gate_fwd(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            scale,
+            initial_state,
+            output_final_state,
+            lower_bound,
+            cu_seqlens,
+            out,
+            checkpoint_state,
+            checkpoint_offsets,
+            chunk_size,
+            state_v_first,
+            return_h,
+            use_qk_l2norm_in_kernel,
+        )
+
+    if total_t <= slice_t:
+        o, state = _fused_gate_then_forward(
+            q,
+            k,
+            v,
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            scale,
+            lower_bound,
+            initial_state,
+            output_final_state,
+            use_qk_l2norm_in_kernel,
+        )
+        if out is not None:
+            out.copy_(o)
+            o = out
+        return o, (state if output_final_state else None)
+
+    o = None
+    state = initial_state
+    for start in range(0, total_t, slice_t):
+        end = min(start + slice_t, total_t)
+        last = end == total_t
+        piece, state = _fused_gate_then_forward(
+            q[:, start:end],
+            k[:, start:end],
+            v[:, start:end],
+            raw_g[:, start:end],
+            raw_beta[:, start:end],
+            A_log,
+            g_bias,
+            scale,
+            lower_bound,
+            state,
+            output_final_state or not last,
+            use_qk_l2norm_in_kernel,
+        )
+        if o is None:
+            o = piece.new_empty((piece.shape[0], total_t, *piece.shape[2:]))
+        o[:, start:end] = piece
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, (state if output_final_state else None)
 
 
 # ``fused_kda_gate``/``fused_kda_gate_beta`` are single-pass elementwise kernels
