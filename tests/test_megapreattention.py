@@ -483,11 +483,8 @@ def _metax_worker(
                     dist.barrier()
                     torch.cuda.synchronize()
                     graphs[name] = torch.cuda.CUDAGraph()
-                    kwargs = (
-                        {"graph": graphs[name]} if name == "megapreattention" else {}
-                    )
                     with torch.cuda.graph(graphs[name]):
-                        outputs[name] = call(**kwargs)
+                        outputs[name] = call()
                     calls[name] = graphs[name].replay
                 else:
                     calls[name] = call
@@ -520,6 +517,7 @@ def _metax_worker(
                     value.cache.fill_(0.375)
                 check({name: functions[name](inputs[name]) for name in names})
                 assert next(iter(impl._workspaces.values())) is current
+                grown = weakref.ref(current)
                 del current
 
             for replay, scale in enumerate((-0.75, -1.25)):
@@ -545,10 +543,17 @@ def _metax_worker(
 
             samples = {} if check_only else measure_window(calls, names, iterations)
             if larger_tokens is not None:
-                graph = graphs.pop("megapreattention")
-                graph.reset()
-                impl.clear_megapreattention_cache(graph)
-                assert old() is None
+                for graph in graphs.values():
+                    graph.reset()
+                graphs.clear()
+                impl.clear_megapreattention_cache()
+                assert old() is None and grown() is None
+
+                # Without capture, growth releases the old mapping immediately.
+                run_candidate(source)
+                eager = weakref.ref(next(iter(impl._workspaces.values())))
+                run_candidate(larger)
+                assert eager() is None
 
             ranks = [None] * tp
             record = {

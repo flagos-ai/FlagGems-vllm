@@ -806,7 +806,7 @@ _MAX_PRODUCERS = 8
 _MIN_TILE_ROWS = 32
 _SIGNAL_ALIGNMENT_WORDS = 32
 _workspaces = {}
-_graph_workspaces = {}
+_retired = []
 
 
 @lru_cache(maxsize=None)
@@ -819,6 +819,7 @@ class _Workspace:
         self, group, device, capacity, hidden_size, post_heads, dtype, recv_rows
     ):
         self.capacity = capacity
+        self.captured = False
         # Keep different ranks' polled flags and the rendezvous area on
         # separate 128-byte boundaries, including single-tile shards.
         tiles = triton.cdiv(capacity, _MIN_TILE_ROWS)
@@ -871,48 +872,35 @@ class _Workspace:
 
 
 def _get_workspace(
-    group, device, local_tokens, hidden_size, post_heads, dtype, recv_rows, graph
+    group, device, local_tokens, hidden_size, post_heads, dtype, recv_rows
 ):
     key = (group, device, hidden_size, post_heads, dtype)
     current = _workspaces.get(key)
-    if torch.cuda.is_current_stream_capturing():
-        if current is None or current.capacity < local_tokens:
-            raise RuntimeError("warm up MetaX MegaPreAttention before Graph capture")
-        # A replay bypasses Python. Pin the entire mapping, including its peer
-        # pointers and epoch state, until all ranks release this graph.
-        pinned = _graph_workspaces.setdefault(graph, {}).setdefault(key, current)
-        if pinned.capacity < local_tokens:
-            raise RuntimeError(
-                "warm up the largest shape first or pass a distinct graph= for "
-                "each capture across workspace growth"
-            )
-        return pinned
-    if current is None or current.capacity < local_tokens:
-        # Construction synchronizes all peers before dropping the worker's
-        # previous reference. Only captured graphs can keep that mapping alive.
-        current = _Workspace(
-            group, device, local_tokens, hidden_size, post_heads, dtype, recv_rows
-        )
-        _workspaces[key] = current
-    return current
+    capturing = torch.cuda.is_current_stream_capturing()
+    if current is not None and current.capacity >= local_tokens:
+        current.captured |= capturing
+        return current
+    if capturing:
+        raise RuntimeError("warm up MetaX MegaPreAttention before Graph capture")
+
+    # Construction synchronizes all peers before the old mapping can be freed.
+    replacement = _Workspace(
+        group, device, local_tokens, hidden_size, post_heads, dtype, recv_rows
+    )
+    if current is not None and current.captured:
+        _retired.append(current)
+    _workspaces[key] = replacement
+    return replacement
 
 
-def clear_megapreattention_cache(graph=None):
-    """Collectively unpin a reset Graph, or clear the worker after all Graphs reset.
-
-    Call on all ranks in the same order before destroying the process group.
-    The worker retains the current allocation for reuse until growth or teardown.
-    """
-    keys = _workspaces if graph is None else _graph_workspaces.get(graph, {})
-    for group, device, *_ in keys:
+def clear_megapreattention_cache():
+    """Reset all dependent Graphs first, then call on every rank before teardown."""
+    for group, device, *_ in _workspaces:
         with torch.cuda.device(device):
             torch.cuda.synchronize(device)
             dist.barrier(group=group)
-    if graph is None:
-        _graph_workspaces.clear()
-        _workspaces.clear()
-    else:
-        _graph_workspaces.pop(graph, None)
+    _retired.clear()
+    _workspaces.clear()
 
 
 def megapreattention(
@@ -932,7 +920,6 @@ def megapreattention(
     rotary_dim,
     mrope_section,
     eps=1e-6,
-    graph=None,
 ):
     """Overlap peer tile transport and fused pre-attention in one kernel.
 
@@ -949,10 +936,8 @@ def megapreattention(
     Graph capture. Calls sharing a workspace must be stream-ordered, with
     every rank invoking the operator in the same order.
 
-    Pass graph=g during capture. After g.reset() on all ranks, collectively
-    call clear_megapreattention_cache(g) to release the graph and superseded
-    mappings. Without graph=, warm up the largest shape first. Anonymous captures
-    share one capacity per configuration until clear_megapreattention_cache().
+    Captured workspaces survive capacity growth. Reset all dependent Graphs
+    and call clear_megapreattention_cache() on every rank to release them.
     """
     assert hidden.ndim == 2 and hidden.is_cuda and hidden.is_contiguous()
     local_tokens, hidden_size = hidden.shape
@@ -1041,7 +1026,6 @@ def megapreattention(
             q_heads + kv_heads if panel_group else 0,
             hidden.dtype,
             recv_rows,
-            graph,
         )
         _persistent[(workers,)](
             hidden,
