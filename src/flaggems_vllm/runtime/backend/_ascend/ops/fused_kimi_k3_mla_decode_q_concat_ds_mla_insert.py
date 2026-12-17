@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm.ops.fused_kimi_k3_mla_decode_q_concat_ds_mla_insert import (
+    _ascend_fma,
     _decode_checked,
     _launch_decode,
 )
@@ -24,6 +25,17 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_key_concat_ds_m
 from flaggems_vllm.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _checked_fma(x, a, c):
+    # The prefill helper expects its caller to check the operand range.
+    outside = _outside(x) | _outside(a) | _outside(c)
+    if tl.max(outside, 0) != 0:
+        result = _ascend_fma(x, a, c)
+    else:
+        result = _bounded_fma(x, a, c)
+    return result
 
 
 @triton.jit
@@ -60,11 +72,11 @@ def _rotate_heads(values, pos, table, TILE: tl.constexpr, CACHE: tl.constexpr):
             data_bad = raw >= 0x7C00
         compensate = tl.max(data_bad.to(tl.int32), 0)
     if compensate != 0:
-        first = _bounded_fma(x, cos, neg)
+        first = _checked_fma(x, cos, neg)
         if CACHE:
-            second = _bounded_fma(y, cos, x * sin)
+            second = _checked_fma(y, cos, x * sin)
         else:
-            second = _bounded_fma(x, sin, y * cos)
+            second = _checked_fma(x, sin, y * cos)
     else:
         first = x * cos + neg
         second = y * cos + x * sin
