@@ -37,11 +37,11 @@ pytestmark = [
 
 
 @pytest.fixture(autouse=True)
-def full_precision_reference():
-    # Collection of other test modules can enable TF32 after this module loads.
+def _full_precision_reference():
+    # Other test modules can change the matmul mode during pytest collection.
     previous = torch.get_float32_matmul_precision()
-    torch.set_float32_matmul_precision("highest")
     try:
+        torch.set_float32_matmul_precision("highest")
         yield
     finally:
         torch.set_float32_matmul_precision(previous)
@@ -232,6 +232,12 @@ def _run_case(
     )
     result, lse = actual if return_lse else (actual, None)
     ref, ref_lse = _reference(qr, kr, vr, qlens, klens, causal, window, cap, alibi)
+    # A single visible key gives V exactly. Its final BF16 store alone can
+    # round by more than the absolute tolerance for large V scales.
+    if dtype == torch.bfloat16 and 1 in klens:
+        for rows, nk in zip(ref.split(qlens), klens):
+            if nk == 1:
+                rows.copy_(rows.to(dtype))
     assert result is out
     gems_assert_close(
         result.float(), ref, dtype=torch.float32, atol=0.025, rtol=OUTPUT_RTOL
