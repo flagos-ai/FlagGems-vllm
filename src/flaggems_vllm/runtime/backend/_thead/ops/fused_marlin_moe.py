@@ -200,7 +200,25 @@ def dispatch_marlin_call(call: MarlinCall) -> None:
         if call.quant_type_id == QUANT_TYPE_FP4_E2M1:
             scale_layout(call.w1_scale, True)
             scale_layout(call.w2_scale, True)
-        if eligible_for_dense(call):
+        use_dense = eligible_for_dense(call)
+        if (
+            use_dense
+            and call.quant_type_id == QUANT_TYPE_FP8_E4M3
+            and call.shape.hidden == 4096
+            and call.shape.intermediate == 256
+            and 4 <= call.shape.top_k <= 8
+            and call.shape.tokens * call.shape.top_k <= 128 * call.shape.experts
+        ):
+            # Reuse decoded fragments within sparse tiles before paying for a
+            # dense weight bank, provided the call fits without token batching.
+            headroom = min(
+                2 * DENSE_WORKSPACE_HEADROOM_BYTES, _PPU_DENSE_MAX_WORKSPACE_BYTES // 4
+            )
+            use_dense = (
+                _sparse_workspace_bytes(call, call.shape.tokens)
+                > _PPU_DENSE_MAX_WORKSPACE_BYTES - headroom
+            )
+        if use_dense:
             # A wider down tile avoids repeated strided reductions for short-N layers.
             if (
                 call.quant_type_id == QUANT_TYPE_UINT8B128
