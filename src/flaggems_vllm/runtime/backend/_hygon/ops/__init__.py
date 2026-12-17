@@ -104,7 +104,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
-from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
+from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
+    megamoe_int8,
+    prepare_megamoe_int8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
@@ -202,6 +205,7 @@ __all__ = [
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
+    "prepare_megamoe_int8",
     "qsa_prepare",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
@@ -219,8 +223,8 @@ __all__ = [
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "triton_scaled_mm",
-    "try_swiglu_with_activation_rounding_",
     "try_low_latency_gemm",
+    "try_swiglu_with_activation_rounding_",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]
