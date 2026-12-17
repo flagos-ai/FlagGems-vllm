@@ -1,11 +1,10 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 """Weight packing and input preparation helpers."""
+
 import triton
 import triton.experimental.tle.language.raw as raw
 import triton.language as tl
-
-from . import bindings
 
 
 @triton.jit
@@ -21,23 +20,6 @@ def _zero(X, N: tl.constexpr):
 
 
 @triton.jit
-def _pack_gated_weights(
-    Input,
-    Output,
-    N: tl.constexpr,
-    INTERMEDIATE: tl.constexpr,
-    BN: tl.constexpr,
-):
-    for block in range(tl.program_id(0), tl.cdiv(N, 4096), tl.num_programs(0)):
-        offset = block.to(tl.int64) * 4096 + tl.arange(0, 4096)
-        h = offset // (2 * INTERMEDIATE)
-        col = offset % (2 * INTERMEDIATE)
-        original = col // (2 * BN) * BN + col % BN + col % (2 * BN) // BN * INTERMEDIATE
-        value = tl.load(Input + h * (2 * INTERMEDIATE) + original, offset < N, 0)
-        tl.store(Output + offset, value, offset < N)
-
-
-@triton.jit
 def _begin_counted(
     Epoch,
     Flags,
@@ -47,7 +29,7 @@ def _begin_counted(
     ERROR_WORDS: tl.constexpr,
     COUNT_WORDS: tl.constexpr,
 ):
-    raw.call(bindings.begin, [Epoch, Flags + 2 * WORLD * 16, WORLD], output_indices=[])
+    raw.call("ascend_megamoe_begin", Epoch, Flags + 2 * WORLD * 16, WORLD)
     e = tl.arange(0, triton.next_power_of_2(ERROR_WORDS))
     tl.store(Errors + e, 0, e < ERROR_WORDS)
     c = tl.arange(0, triton.next_power_of_2(COUNT_WORDS))
@@ -78,9 +60,10 @@ def _copy_matrix(
         pos = block * 4096 + chunk * BLOCK + tl.arange(0, BLOCK)
         row, col = pos // PAD_COLS, pos % PAD_COLS
         if GATED:
-            half = PAD_COLS // 2
-            original_col = col % half + (col // half) * (COLS // 2)
-            valid_col = col % half < COLS // 2
+            # One [gate128, up128] layout for all GEMM1 tile widths.
+            feature = col // 256 * 128 + col % 128
+            original_col = feature + (col // 128 % 2) * (COLS // 2)
+            valid_col = feature < COLS // 2
         else:
             original_col = col
             valid_col = col < COLS
@@ -112,7 +95,7 @@ def _prepare_strided_input(
             or (T - 1) * X0 + (LOGICAL_H - 1) * X1 >= 2**31
         )
         B: tl.constexpr = 256 if WIDE else 512
-        for block in range(actor, tl.cdiv(T * H, B), actors):
+        for block in range(actor, triton.cdiv(T * H, B), actors):
             base = block.to(tl.int64) if WIDE else block
             copy_pos = base * B + tl.arange(0, B)
             copy_row, copy_col = copy_pos // H, copy_pos % H
@@ -128,7 +111,6 @@ def _prepare_strided_input(
 def _prepare_routes(
     Ids,
     Probs,
-    Tokens,
     Experts,
     Weights,
     Packets,
@@ -152,11 +134,11 @@ def _prepare_routes(
 ):
     if T > 0:
         # Bound routing temporaries while retaining wide top-k support.
-        blocks: tl.constexpr = tl.cdiv(T, ROWS)
+        blocks: tl.constexpr = triton.cdiv(T, ROWS)
         for work in range(actor, WORLD * blocks, actors):
             destination = work // blocks
             route_row = (work % blocks).to(tl.int64) * ROWS + tl.arange(0, ROWS)
-            slot = tl.arange(0, KP)
+            slot = tl.arange(0, KP).to(tl.int64)
             valid = (route_row < T)[:, None] & (slot < K)[None, :]
             ids = tl.load(Ids + route_row[:, None] * I0 + slot[None, :] * I1, valid, -1)
             hit = valid & (ids >= destination * E) & (ids < (destination + 1) * E)
@@ -168,39 +150,35 @@ def _prepare_routes(
                 else:
                     # Flatten the strided gather before restoring the route layout. The A2
                     # lowering of a transposed 2-D FP32 gather can silently read wrong values.
-                    flat = tl.arange(0, ROWS * KP)
+                    flat = tl.arange(0, ROWS * KP).to(tl.int64)
                     prob_row = (work % blocks).to(tl.int64) * ROWS + flat // KP
                     offset = prob_row * P0 + (flat % KP) * P1
                     mask = tl.reshape(hit, (ROWS * KP,))
                     probs = tl.reshape(tl.load(Probs + offset, mask, 0), (ROWS, KP))
-            hits = tl.sum(hit.to(tl.int32), 1)
             if RETURN_BLOCK:
                 chunk = (work % blocks) * ROWS // RETURN_BLOCK
                 tl.atomic_add(
                     ChunkCounts + destination * RETURN_CHUNKS + chunk,
-                    tl.sum(hits, 0),
+                    tl.sum(hit.to(tl.int32)),
                     sem="relaxed",
                 )
-            needed = hits > 0
-            tl.store(
-                Tokens + destination.to(tl.int64) * C + route_row,
-                tl.where(needed, route_row, -1),
-                route_row < T,
-            )
             dst = (destination.to(tl.int64) * C + route_row[:, None]) * KP + slot[
                 None, :
             ]
-            tl.store(Experts + dst, tl.where(hit, ids, -1), (route_row < T)[:, None])
+            # A packet keeps its input row. Only the local expert and weight
+            # are needed by the receiver, with -1 marking a missing route.
+            local = tl.where(hit, ids - destination * E, -1).to(tl.int32)
+            tl.store(Experts + dst, local, (route_row < T)[:, None])
             if Probs.dtype.element_ty != tl.int16:
                 tl.store(Weights + dst, probs, (route_row < T)[:, None])
             if work % blocks == 0:
                 tl.store(Packets + destination * 16, T)
             bins: tl.constexpr = triton.next_power_of_2(E + 1)
-            values = tl.reshape(tl.where(hit, ids - destination * E, E), (ROWS * KP,))
-            histogram = tl.histogram(values.to(tl.int32), bins)
+            values = tl.reshape(tl.where(hit, local, E), (ROWS * KP,))
+            histogram = tl.histogram(values, bins)
             expert = tl.arange(0, bins)
             tl.atomic_add(
-                ExpertCounts + destination * (tl.cdiv(E, 8) * 8) + expert,
+                ExpertCounts + destination * (triton.cdiv(E, 8) * 8) + expert,
                 histogram,
                 expert < E,
                 sem="relaxed",
@@ -222,7 +200,7 @@ def _reset_progress(
     RESET_WORDS: tl.constexpr = (
         PROGRESS_WORDS if PROGRESS_WORDS > REQUEST_WORDS else REQUEST_WORDS
     )
-    for block in range(actor, tl.cdiv(RESET_WORDS, 256), actors):
+    for block in range(actor, triton.cdiv(RESET_WORDS, 256), actors):
         reset_pos = block * 256 + tl.arange(0, 256)
         tl.store(Progress + reset_pos, 0, reset_pos < PROGRESS_WORDS)
         tl.store(Requests + reset_pos, 0, reset_pos < REQUEST_WORDS)

@@ -13,7 +13,7 @@ import torch.distributed as dist
 
 
 class SymmetricArena:
-    _active = None
+    _standalone = False
 
     def __init__(self, *, group, rendezvous, heap_bytes):
         self.rank = dist.get_rank(group)
@@ -26,6 +26,19 @@ class SymmetricArena:
         self.allocations = []
         self.closed = True
         dist.barrier(group=group)
+        if SymmetricArena._standalone:
+            raise RuntimeError("close the standalone workspace before reusing SHMEM")
+        self.owns_runtime = rendezvous is not None
+        status = shmem.aclshmemx_init_status()
+        if not self.owns_runtime:
+            if status != shmem.InitStatus.INITIALIZED:
+                raise RuntimeError("initialize SHMEM before borrowing the worker heap")
+            if (shmem.my_pe(), shmem.pe_count()) != (self.rank, self.world):
+                raise ValueError("SHMEM rank and size must match the EP group")
+            self.closed = False
+            return
+        if status != shmem.InitStatus.NOT_INITIALIZED:
+            raise RuntimeError("SHMEM already active; pass rendezvous=None")
         shmem.set_conf_store_tls(False, "")
         attr = shmem.InitAttr()
         attr.my_rank, attr.n_ranks = self.rank, self.world
@@ -36,25 +49,22 @@ class SymmetricArena:
         if status != 0:
             raise RuntimeError(f"SHMEM initialization failed: {status}")
         self.closed = False
-        SymmetricArena._active = self
+        SymmetricArena._standalone = True
 
     def allocate(self, shape, dtype):
         if self.closed:
             raise RuntimeError("SHMEM arena is closed")
         if any(type(n) is not int or n < 1 for n in shape):
             raise ValueError("positive allocation dimensions required")
-        width = {torch.bfloat16: 2, torch.float32: 4, torch.int32: 4, torch.int64: 8}[
-            dtype
-        ]
-        size = math.prod(shape) * width
+        size = math.prod(shape) * dtype.itemsize
         padded = (size + 511) // 512 * 512
         if self.used + padded > self.heap_bytes:
             raise ValueError("SHMEM allocation exceeds prepared heap budget")
         local = self.runtime.aclshmem_create_tensor(
             list(shape), dtype=dtype, device_id=self.device
         )
+        self.allocations.append(local)
         peers = []
-        self.allocations.append((local, peers))
         self.used += padded
         for rank in range(self.world):
             address = self.runtime.aclshmem_ptr(local.data_ptr(), rank)
@@ -70,13 +80,17 @@ class SymmetricArena:
     def close(self):
         if self.closed:
             return
-        # Caller must destroy captured graphs before collectively closing.
+        if (
+            torch.npu.is_current_stream_capturing()
+            or torch.npu.current_device() != self.device
+        ):
+            raise RuntimeError("close the workspace on its NPU outside graph capture")
         torch.npu.synchronize()
         dist.barrier(group=self.group)
-        for local, peers in reversed(self.allocations):
-            peers.clear()
+        for local in reversed(self.allocations):
             self.runtime.aclshmem_free_tensor(local)
         self.allocations.clear()
-        self.runtime.aclshmem_finalize()
+        if self.owns_runtime:
+            self.runtime.aclshmem_finalize()
+            SymmetricArena._standalone = False
         self.closed = True
-        SymmetricArena._active = None

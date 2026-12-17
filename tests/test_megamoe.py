@@ -775,9 +775,7 @@ def test_megamoe_is_exported():
 
     assert fg.megamoe is megamoe
     assert fg.prepare_megamoe is prepare_megamoe
-    assert {"megamoe", "prepare_megamoe"}.isdisjoint(
-        name for name, _ in fg._FULL_CONFIG
-    )
+    assert {"megamoe", "prepare_megamoe"}.isdisjoint(fg.ops.__all__)
 
 
 @pytest.mark.skipif(not _IS_ASCEND, reason="requires Ascend")
@@ -822,6 +820,76 @@ def _strided(value):
     view = backing[::2, ::2].t()
     view.copy_(value)
     return view
+
+
+def _check_ascend_layers(fg, group, rank, ep):
+    """The worker owns SHMEM, each layer owns weights, one workspace runs both."""
+    from contextlib import closing
+
+    import shmem
+
+    shape = (64 if ep == 2 else 7, 512, 512, 2 * ep, 2, ep)
+    x, ids, probs, w1, w2 = make_ascend_inputs(shape, 0, rank)
+    attr = shmem.InitAttr()
+    attr.my_rank, attr.n_ranks = rank, ep
+    attr.local_mem_size = 128 << 20
+    attr.ip_port = shmem_rendezvous()
+    attr.option_attr.data_op_engine_type = shmem.OpEngineType.MTE
+    shmem.set_conf_store_tls(False, "")
+    status = shmem.aclshmem_init(attr)
+    assert status == 0
+    try:
+        opts = dict(group=group, capacity_tokens=4096, topk=shape[4], rendezvous=None)
+        with closing(fg.prepare_megamoe(w1, w2, **opts)) as ws:
+            # Another arena on the same worker must not finalize our heap.
+            with closing(fg.prepare_megamoe(w1, w2, **opts)) as other:
+                assert other.returned.data_ptr() != ws.returned.data_ptr()
+            small = x[:1], ids[:1], probs[:1]
+            ws.compile(*small)
+            assert ws.local_slots.numel() == ep * shape[4] * shape[1]
+            assert ws.merged_packed.shape == (64, shape[1])
+            assert ws.merged_headers.shape == (64, 8)
+
+            def scratch_ptrs():
+                return (
+                    ws.merged_packed.data_ptr(),
+                    ws.merged_headers.data_ptr(),
+                    ws.local_slots.data_ptr(),
+                )
+
+            inputs = (*small, w1[::-1], w2[::-1])
+            layer = ws.pack_weights(*inputs[3:])
+            graph = torch.npu.NPUGraph()
+            try:
+                with torch.npu.graph(graph):
+                    captured = fg.megamoe(*small, ws, weights=layer)
+                # Grow past the atomic threshold and route every token to rank 0.
+                ws.compile(x, ids, probs)
+                assert ws.local_slots.numel() == ep * opts["capacity_tokens"] * shape[1]
+                assert ws.merged_packed.shape[0] == ws._max_pool_rows > ws.pool_rows
+                assert ws.merged_headers.shape == (ws._max_pool_rows, 8)
+                grown = scratch_ptrs()
+                ws.compile(x, ids, probs)
+                assert scratch_ptrs() == grown
+                ids.copy_(torch.arange(shape[4], device=ids.device, dtype=ids.dtype))
+                reference = (x, ids, probs, w1, w2)
+                check_ascend_output(
+                    fg.megamoe(x, ids, probs, ws),
+                    ascend_reference(reference, shape, rank),
+                    reference,
+                )
+                x.mul_(0.5)
+                ids.add_(shape[4])
+                graph.replay()
+                torch.npu.synchronize()
+                check_ascend_output(
+                    captured, ascend_reference(inputs, (1, *shape[1:]), rank), inputs
+                )
+            finally:
+                graph.reset()
+        assert shmem.aclshmemx_init_status() == shmem.InitStatus.INITIALIZED
+    finally:
+        shmem.aclshmem_finalize()
 
 
 def _run_ascend_accuracy_worker(directory):
@@ -911,6 +979,7 @@ def _run_ascend_accuracy_worker(directory):
                     entry(x.flatten(), ids, probs, ws)
             finally:
                 ws.close()
+        _check_ascend_layers(fg, dist.group.WORLD, rank, ep)
         Path(directory).mkdir(parents=True, exist_ok=True)
         (Path(directory) / f"rank{rank}.json").write_text(json.dumps(records, indent=2))
     finally:

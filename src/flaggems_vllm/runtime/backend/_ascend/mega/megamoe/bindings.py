@@ -1,58 +1,105 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""CANN raw bindings, grouped by hardware core rather than optimization history."""
+"""Register the two c220 bitcode modules for FlagTree's named Ascend Raw API."""
+
 import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+from functools import lru_cache
 from pathlib import Path
 
-from triton.experimental.tle.raw import dialect
+import triton.language.extra.cann.extension as cann
+from triton.runtime.cache import get_cache_manager
 
-VECTOR_SOURCE = Path(__file__).with_name("vector.cpp")
-CUBE_SOURCE = Path(__file__).with_name("cube.cpp")
-# Include C++ changes in the Triton cache key; this is not a pinned version.
+_SOURCES = {
+    "vec": Path(__file__).with_name("vector.cpp"),
+    "cube": Path(__file__).with_name("cube.cpp"),
+}
 REVISION = hashlib.sha256(
-    VECTOR_SOURCE.read_bytes() + CUBE_SOURCE.read_bytes() + Path(__file__).read_bytes()
+    Path(__file__).read_bytes()
+    + Path(__file__).with_name("memref.h").read_bytes()
+    + b"".join(p.read_bytes() for p in _SOURCES.values())
 ).hexdigest()
 
 
-def _bind(name, symbol, core, pipe):
-    def implementation(*args, **kwargs):
-        pass
+@lru_cache(maxsize=2)
+def _bitcode(core):
+    # Ascend 3.6 accepts registered bitcode, not a C++ source as a raw.call
+    # target. Match FlagTree's custom_ops build for both plain and mixed cores.
+    compiler = os.getenv("CCEC") or shutil.which("ccec")
+    if not compiler:
+        raise RuntimeError("source the CANN environment or set CCEC")
+    compiler = Path(compiler).resolve()
+    linker = os.getenv("LLVM_LINK") or compiler.with_name("llvm-link")
+    version = subprocess.check_output([compiler, "--version"])
+    key = hashlib.sha256(f"{REVISION}:{core}:{compiler}".encode() + version).hexdigest()
+    cache = get_cache_manager(key)
+    filename = "megamoe.bc"
+    cached = cache.get_file(filename)
+    if cached:
+        return cached
+    flags = [
+        compiler,
+        "-O2",
+        "-x",
+        "cce",
+        "--cce-auto-sync=off",
+        "--cce-aicore-only",
+        "--cce-generic-addrspace=off",
+        "-mllvm",
+        "-disable-llvm-optzns",
+        f"--cce-aicore-arch=dav-c220-{core}",
+        "--cce-enable-print",
+        "--cce-enable-sanitizer",
+        "-std=c++17",
+        "-emit-llvm",
+        "-c",
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        plain, mixed, linked = (
+            Path(directory) / name for name in ("plain.bc", "mixed.bc", filename)
+        )
+        mix = ["-cce-enable-mix", "-mllvm", "-enable-mix=true"]
+        for options, output in (([], plain), (mix, mixed)):
+            subprocess.run([*flags, *options, _SOURCES[core], "-o", output], check=True)
+        subprocess.run([linker, plain, mixed, "-o", linked], check=True)
+        return cache.put(linked.read_bytes(), filename)
 
-    implementation.__name__ = name
-    return dialect(
-        name="cann",
-        file=CUBE_SOURCE if core == "cube" else VECTOR_SOURCE,
-        extern_func_name=symbol,
-        pipeline={"core": core, "pipe": pipe},
-    )(implementation)
+
+def _register(symbol_name, pipeline=cann.PIPE.PIPE_S, *, cube=False):
+    # An empty signature preserves the positional C ABI. GM pointers are
+    # inputs (including side effects), trailing UB results are passed via out=.
+    @cann.register_custom_op
+    class Primitive:
+        name = "megamoe_" + symbol_name.removeprefix("moe_")
+        symbol = symbol_name
+        core = cann.CORE.CUBE if cube else cann.CORE.VECTOR
+        pipe = pipeline
+        mode = cann.MODE.SIMD
+
+        @property
+        def bitcode(self):
+            return _bitcode("cube" if cube else "vec")
 
 
-scatter_rows = _bind("scatter_rows", "moe_scatter_rows", "vector", "PIPE_MTE3")
-read_epoch = _bind("read_epoch", "moe_read_epoch", "vector", "PIPE_S")
-begin = _bind("begin", "moe_begin", "vector", "PIPE_S")
-wait_many = _bind("wait_many", "moe_wait_many", "vector", "PIPE_S")
-signal = _bind("signal", "moe_signal", "vector", "PIPE_S")
-wait_epoch = _bind("wait_epoch", "moe_wait", "vector", "PIPE_S")
-dispatch_inputs = _bind("dispatch_inputs", "direct_dispatch", "vector", "PIPE_V")
-plan_experts = _bind("plan_experts", "scalar_plan_dma", "vector", "PIPE_S")
-schedule_ready = _bind("schedule_ready", "queue_schedule", "vector", "PIPE_S")
-acquire_vector = _bind("acquire_vector", "queue_acquire_vector", "vector", "PIPE_S")
-schedule_output = _bind("schedule_output", "stream_dispatch_output", "vector", "PIPE_S")
-wait_output_task = _bind(
-    "wait_output_task", "stream_wait_assignment", "vector", "PIPE_S"
-)
-cube_read_epoch = _bind("cube_read_epoch", "moe_cube_read_epoch", "cube", "PIPE_S")
-wait_cube = _bind("wait_cube", "ready_wait_cube", "cube", "PIPE_S")
-acquire_cube = _bind("acquire_cube", "queue_acquire_cube", "cube", "PIPE_S")
-
-prepare_memory = _bind("prepare_memory", "moe_prepare_memory", "vector", "PIPE_MTE3")
-prepare_weights16 = _bind(
-    "prepare_weights16", "moe_prepare_weights16", "vector", "PIPE_MTE3"
-)
-
-advance_return_chunk = _bind(
-    "advance_return_chunk", "stream_advance_chunk", "vector", "PIPE_S"
-)
-wait_chunk_complete = _bind(
-    "wait_chunk_complete", "stream_wait_chunk", "vector", "PIPE_S"
-)
+_register("moe_cube_read_epoch", cube=True)
+_register("ready_wait_cube", cube=True)
+_register("queue_acquire_cube", cube=True)
+_register("moe_scatter_rows", cann.PIPE.PIPE_MTE3)
+_register("moe_prepare_memory", cann.PIPE.PIPE_MTE3)
+_register("moe_prepare_weights16", cann.PIPE.PIPE_MTE3)
+_register("direct_dispatch", cann.PIPE.PIPE_V)
+_register("moe_read_epoch")
+_register("moe_begin")
+_register("moe_wait_many")
+_register("moe_signal")
+_register("moe_wait")
+_register("publish_plan")
+_register("queue_schedule")
+_register("queue_acquire_vector")
+_register("stream_dispatch_output")
+_register("stream_wait_assignment")
+_register("stream_advance_chunk")
+_register("stream_wait_chunk")
