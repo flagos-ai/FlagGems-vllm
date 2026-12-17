@@ -23,16 +23,19 @@ import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-pytest.importorskip("torch_npu")
+import flaggems_vllm  # noqa: E402
+
+if flaggems_vllm.vendor_name != "enflame":
+    pytest.importorskip("torch_npu")
 import torch.nn.functional as F  # noqa: E402
 
-import flaggems_vllm  # noqa: E402
 from baseline import native_api  # noqa: E402
 
 from . import base  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available(),
+    flaggems_vllm.vendor_name != "enflame"
+    and (flaggems_vllm.vendor_name != "ascend" or not torch.npu.is_available()),
     reason="causal_conv1d_update requires an Ascend NPU",
 )
 
@@ -104,6 +107,11 @@ def _causal_conv1d_update_gems(
     x, conv_states, weight, bias, cache_indices, state_indices, activation="silu"
 ):
     _ = state_indices
+    pad_kwarg = (
+        {"null_block_id": PAD_SLOT_ID}
+        if flaggems_vllm.vendor_name == "enflame"
+        else {"pad_slot_id": PAD_SLOT_ID}
+    )
     return flaggems_vllm.causal_conv1d_update(
         x,
         conv_states,
@@ -111,7 +119,7 @@ def _causal_conv1d_update_gems(
         bias,
         activation=activation,
         conv_state_indices=cache_indices,
-        pad_slot_id=PAD_SLOT_ID,
+        **pad_kwarg,
     )
 
 

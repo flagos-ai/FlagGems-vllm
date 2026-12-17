@@ -190,11 +190,18 @@ def hc_head_fused_kernel_ref(
     if hs_flat.shape[0] == 0:
         return out
     x = hs_flat.reshape(hs_flat.shape[0], hc_mult * hidden_size).to(torch.float32)
-    mixes = torch.matmul(x, fn.t())
+    mixes = torch.matmul(x, fn.t())  # allow-torch-compute
     sqrsum = x.square().sum(dim=-1, keepdim=True)
-    rsqrt = torch.rsqrt(sqrsum / (hc_mult * hidden_size) + rms_eps)
-    pre_mix = torch.sigmoid(mixes * rsqrt * hc_scale[0] + hc_base) + hc_eps
-    result = torch.sum(pre_mix.unsqueeze(-1) * hs_flat.to(torch.float32), dim=1).to(
+    rsqrt = torch.rsqrt(  # allow-torch-compute
+        sqrsum / (hc_mult * hidden_size) + rms_eps
+    )  # allow-torch-compute
+    pre_mix = (
+        torch.sigmoid(mixes * rsqrt * hc_scale[0] + hc_base)  # allow-torch-compute
+        + hc_eps  # allow-torch-compute
+    )  # allow-torch-compute
+    result = torch.sum(  # allow-torch-compute
+        pre_mix.unsqueeze(-1) * hs_flat.to(torch.float32), dim=1
+    ).to(  # allow-torch-compute
         out.dtype
     )
     out.copy_(result)
@@ -230,10 +237,8 @@ def hc_head_fused_kernel(
     assert out.shape == (num_tokens, hidden_size)
     assert out.dtype == hs_flat.dtype
 
-    if hs_flat.device.type != "cuda":
-        return hc_head_fused_kernel_ref(
-            hs_flat, fn, hc_scale, hc_base, out, hidden_size, rms_eps, hc_eps, hc_mult
-        )
+    if hs_flat.device.type in ("cpu", "meta"):
+        raise NotImplementedError("hc_head_fused_kernel requires accelerator inputs")
 
     H = hidden_size
 

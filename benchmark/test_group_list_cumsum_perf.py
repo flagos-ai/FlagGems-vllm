@@ -21,7 +21,9 @@ import flaggems_vllm
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+torch_npu = (
+    None if flaggems_vllm.vendor_name == "enflame" else pytest.importorskip("torch_npu")
+)
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -70,7 +72,7 @@ def _official(x):
 
 @pytest.mark.group_list_cumsum
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized group-list cumsum targets Ascend",
 )
 def test_group_list_cumsum_perf():

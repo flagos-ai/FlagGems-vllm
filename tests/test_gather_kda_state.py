@@ -19,7 +19,11 @@ import flaggems_vllm
 
 from .conftest import QUICK_MODE
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
+
+_DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+_SYNC_MOD = torch.gcu if flaggems_vllm.vendor_name == "enflame" else torch.npu
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -49,7 +53,7 @@ FULL_CASES = (
 CASES = (FULL_CASES[0], FULL_CASES[1]) if QUICK_MODE else FULL_CASES
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized KDA state gather targets Ascend",
 )
 
@@ -72,10 +76,10 @@ def _ref_gather(cache, state_indices, has_initial_state):
 def test_gather_kda_state_accuracy(case, dtype):
     S, N, H, V, K = case
     torch.manual_seed(0)
-    cache = torch.randn(S, H, V, K, dtype=torch.float32, device="npu").to(dtype)
-    state_indices = torch.randperm(S, device="cpu")[:N].to("npu")
-    has = (torch.rand(N) > 0.3).to(torch.int32).to("npu")
+    cache = torch.randn(S, H, V, K, dtype=torch.float32, device=_DEVICE).to(dtype)
+    state_indices = torch.randperm(S, device="cpu")[:N].to(_DEVICE)
+    has = (torch.rand(N) > 0.3).to(torch.int32).to(_DEVICE)
     expected = _ref_gather(cache, state_indices, has)
     actual = flaggems_vllm.gather_kda_state(cache, state_indices, has)
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

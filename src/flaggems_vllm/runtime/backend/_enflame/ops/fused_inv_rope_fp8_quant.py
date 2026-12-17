@@ -57,7 +57,9 @@ def _gcu_int64_words_are_values() -> bool:
         probe = torch.tensor([1, 2], dtype=torch.int64, device="gcu")
         words = probe.view(-1).view(torch.int32)
         _GCU_I64_WORDS_ARE_VALUES = bool(
-            torch.equal(words[: probe.numel()].to(torch.int64).cpu(), probe.cpu())
+            torch.equal(  # allow-torch-compute
+                words[: probe.numel()].to(torch.int64).cpu(), probe.cpu()
+            )  # allow-torch-compute
         )
     return _GCU_I64_WORDS_ARE_VALUES
 
@@ -167,7 +169,8 @@ def _fused_inv_rope_fp8_quant_per_head(
     x = tl.where(is_rope, rotated, x)
 
     x_2d = tl.reshape(tl.abs(x), (CHUNKS_PER_HEAD, QUANT_GROUP_SIZE))
-    block_absmax = tl.maximum(tl.max(x_2d, axis=1), eps)
+    peak = tl.max(x_2d.to(tl.int32, bitcast=True), axis=1).to(tl.float32, bitcast=True)
+    block_absmax = tl.where(peak < eps, eps, peak)
     scales = block_absmax * (1.0 / fp8_max)
     if TMA_ALIGNED_SCALES:
         scales = tl.math.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(scales), 1e-10))))
@@ -290,7 +293,11 @@ def _fused_inv_rope_fp8_quant_group_pair(
         x = tl.where(is_rope, rotated, x)
 
         x_3d = tl.reshape(tl.abs(x), x3_shape)
-        block_absmax = tl.maximum(tl.max(x_3d, axis=2), eps)
+        # Integer abs-bit max keeps NaN above every finite peak; tl.max drops it.
+        peak = tl.max(x_3d.to(tl.int32, bitcast=True), axis=2).to(
+            tl.float32, bitcast=True
+        )
+        block_absmax = tl.where(peak < eps, eps, peak)
         s_raw = block_absmax * (1.0 / fp8_max)
         if TMA_ALIGNED_SCALES:
             # UE8M0 scales are exact powers of two: quantizing with the
@@ -444,7 +451,9 @@ def fused_inv_rope_fp8_quant(
     # the device filled, so keep the reference layout there.  Odd
     # heads_per_group also falls back to the per-head kernel.
     use_pair = (
-        heads_per_group % 2 == 0 and num_tokens * n_groups >= _PAIR_KERNEL_MIN_WORK
+        heads_per_group % 2 == 0
+        and num_tokens * n_groups >= _PAIR_KERNEL_MIN_WORK
+        and o.stride(1) == head_dim
     )
     if use_pair:
         grid = (tma_aligned_t, n_groups)
@@ -509,11 +518,11 @@ def _install_gcu_exp2_pow2_overlay() -> None:
             return y
         if torch.is_grad_enabled() and x.requires_grad:
             return y
-        exponent = torch.floor(x)
+        exponent = torch.floor(x)  # allow-torch-compute
         is_pow2_exponent = (x == exponent) & (exponent >= -126.0) & (exponent <= 127.0)
         code = (exponent.to(torch.int32) + 127) << 23
         exact = code.contiguous().view(torch.float32)
-        result = torch.where(is_pow2_exponent, exact, y)
+        result = torch.where(is_pow2_exponent, exact, y)  # allow-torch-compute
         if out is not None:
             return out.copy_(result)
         return result

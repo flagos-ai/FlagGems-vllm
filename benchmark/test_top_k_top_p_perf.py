@@ -32,10 +32,13 @@ import flaggems_vllm
 
 from . import base
 
-if flaggems_vllm.vendor_name != "ascend":
+if flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame":
     pytest.skip("top_k_top_p requires Ascend", allow_module_level=True)
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name == "enflame":
+    torch_npu = None
+else:
+    torch_npu = pytest.importorskip("torch_npu")
 
 VOCAB_SIZE = 129280
 BATCHES = (1, 4, 16, 24, 50, 64, 128)
@@ -81,7 +84,10 @@ class TopKTopPBenchmark(base.Benchmark):
 
 @pytest.mark.top_k_top_p
 def test_top_k_top_p_perf():
-    from flaggems_vllm.runtime.backend._ascend.ops.top_k_top_p import top_k_top_p
+    if flaggems_vllm.vendor_name == "enflame":
+        from flaggems_vllm.runtime.backend._enflame.ops.top_k_top_p import top_k_top_p
+    else:
+        from flaggems_vllm.runtime.backend._ascend.ops.top_k_top_p import top_k_top_p
 
     def gems_op(logits, p, k, **kwargs):
         return top_k_top_p(logits, p=p, k=k, **kwargs)
@@ -94,10 +100,18 @@ def test_top_k_top_p_perf():
         # extension-free environments: torch-chain reference instead
         from tests.test_top_k_top_p import top_k_top_p_ref
 
-        def torch_op(logits, p, k, **_):
-            return top_k_top_p_ref(logits, p=p, k=k)
+        if flaggems_vllm.vendor_name == "enflame":
 
-        op_name = "top_k_top_p_vs_torch_ref"
+            def torch_op(logits, p, k, **_):
+                return top_k_top_p_ref(logits.clone(), p=p, k=k)
+
+            op_name = "top_k_top_p"
+        else:
+
+            def torch_op(logits, p, k, **_):
+                return top_k_top_p_ref(logits, p=p, k=k)
+
+            op_name = "top_k_top_p_vs_torch_ref"
 
     benchmark = TopKTopPBenchmark(
         op_name=op_name,

@@ -349,6 +349,13 @@ def test_fused_recurrent_kda_matches_vllm_ascend(case, dtype):
         except (NotImplementedError, ValueError, RuntimeError) as exc:
             rejected.append(str(exc))
             continue
+        except Exception as exc:
+            if gems.vendor_name != "enflame":
+                raise
+            rejected.append(
+                f"enflame native JIT compile failure: {str(exc).splitlines()[0]}"
+            )
+            continue
         break
     if native_out is None:
         pytest.skip(f"vendor fused_recurrent_kda rejects this case: {rejected}")

@@ -15,6 +15,7 @@
 """Check compute_topk_scores against a PyTorch oracle."""
 
 import importlib
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -137,7 +138,13 @@ def test_topk_value_and_score_semantics(
 ):
     """Tied IDs may differ, but selected values and score alignment must agree."""
     _require_supported_dtype(dtype)
-    generator = torch.Generator(device=device).manual_seed(2026)
+    generator_device = device
+    if (
+        flaggems_vllm.vendor_name == "enflame"
+        and "fallback_cpu=all_ops" in os.environ.get("ENFLAME_PT_OP_DEBUG_CONFIG", "")
+    ):
+        generator_device = torch.device("cpu")
+    generator = torch.Generator(device=generator_device).manual_seed(2026)
     if scenario == "distinct":
         logits = torch.randperm(vocab_size, device=device).float()[None, :]
     elif scenario == "ties":

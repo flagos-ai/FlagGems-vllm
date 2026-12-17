@@ -28,11 +28,16 @@ from baseline.fused_save_compress_norm import (
 from flaggems_vllm.runtime import torch_device_fn
 
 DEVICE = flaggems_vllm.device
-GRAPH_TYPE = getattr(
-    torch_device_fn,
-    {"cuda": "CUDAGraph", "musa": "MUSAGraph", "npu": "NPUGraph"}.get(DEVICE),
-    None,
-)
+if flaggems_vllm.vendor_name == "enflame" and DEVICE not in ("cuda", "musa", "npu"):
+    GRAPH_TYPE = None
+elif flaggems_vllm.vendor_name == "enflame":
+    GRAPH_TYPE = getattr(torch_device_fn, "GCUGraph", None)
+else:
+    GRAPH_TYPE = getattr(
+        torch_device_fn,
+        {"cuda": "CUDAGraph", "musa": "MUSAGraph", "npu": "NPUGraph"}.get(DEVICE),
+        None,
+    )
 GRAPH_SUPPORTED = (
     GRAPH_TYPE is not None
     and hasattr(torch_device_fn, "Stream")

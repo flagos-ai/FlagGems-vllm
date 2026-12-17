@@ -1731,6 +1731,8 @@ def flash_varlen_fwd_kernel(
                 BLOCK_N=BLOCK_N,
             )
 
+        # gcu.matmul can read a derived cast before it lands; fence it.
+        tl.debug_barrier()
         acc_ = tl.dot(P, bV, acc_)
         n_block -= 1
 
@@ -1837,6 +1839,8 @@ def flash_varlen_fwd_kernel(
                 BLOCK_M=BLOCK_M,
                 BLOCK_N=BLOCK_N,
             )
+        # gcu.matmul can read a derived cast before it lands; fence it.
+        tl.debug_barrier()
         acc_ = tl.dot(P, bV, acc_)
 
     # LSE

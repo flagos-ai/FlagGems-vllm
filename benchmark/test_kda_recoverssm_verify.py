@@ -51,6 +51,9 @@ class KDARecoverSSMVerifyBenchmark(Benchmark):
     def get_input_iter(self, dtype):
         cases = {case.name: case for case in baseline.PERF_CASES}
         for (name,) in self.shapes:
+            # enflame GCU grid.y limit 255: vLLM native launches batch rows on grid.y.
+            if gems.vendor_name == "enflame" and name == "k3_tp8_mtp1_bs256":
+                continue
             self.case = cases[name]
             self.base_variant = baseline.key_shape({"case": self.case})
             self.dtype = dtype

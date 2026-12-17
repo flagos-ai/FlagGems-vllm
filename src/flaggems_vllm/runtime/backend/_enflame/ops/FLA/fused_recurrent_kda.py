@@ -49,6 +49,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.runtime import device as _runtime_device
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry
 
@@ -576,7 +577,17 @@ def _install_vllm_kda_overlay():
 
 
 # Patch vLLM's kda module now if it was imported before this package.
-# _install_vllm_kda_overlay()  # DISABLED 2026-11-09: private GCUIR shim regressed; see commit b333be6
+# _install_vllm_kda_overlay()  # DISABLED 2026-11-09: private GCUIR shim regressed in testing, see commit b333be6
+
+
+if _runtime_device.vendor_name == "enflame":
+    # Tests and benchmarks import this op through flaggems_vllm.ops.FLA when
+    # the vendor FLA package path is absent, so alias the generic name.
+    import flaggems_vllm.ops as _generic_ops_pkg
+    import flaggems_vllm.ops.FLA as _generic_fla_pkg
+
+    _generic_ops_pkg.fused_recurrent_kda = fused_recurrent_kda
+    _generic_fla_pkg.fused_recurrent_kda = fused_recurrent_kda
 
 
 __all__ = ["fused_recurrent_kda"]

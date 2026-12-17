@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import os
 import random
 import sys
 import types
@@ -348,8 +349,13 @@ class _TorchMarlinHelpers:
         gs = size_k if group_size == -1 else group_size
         grouped = w.reshape(-1, gs, size_n).permute(1, 0, 2).reshape(gs, -1)
 
-        max_val = grouped.max(dim=0, keepdim=True).values
-        min_val = grouped.min(dim=0, keepdim=True).values
+        if flaggems_vllm.vendor_name == "enflame":
+            # torch_gcu max/min dim aborts for fp16/bf16 with int64 indices.
+            max_val = torch.amax(grouped, dim=0, keepdim=True)
+            min_val = torch.amin(grouped, dim=0, keepdim=True)
+        else:
+            max_val = grouped.max(dim=0, keepdim=True).values
+            min_val = grouped.min(dim=0, keepdim=True).values
         if zero_points:
             w_s = (max_val - min_val).clamp(min=1e-5) / 15.0
             w_zp = torch.round((min_val / w_s).abs()).clamp(0, 15).int()
@@ -550,7 +556,13 @@ def test_marlin_gemm_vllm_gptq_partial_groups(vllm_marlin_helpers, dtype):
     m, n, k = 3, 256, 256
     full_k, group_size = 384, 128
     device = flaggems_vllm.device
-    generator = torch.Generator(device=device).manual_seed(0)
+    generator_device = device
+    if (
+        flaggems_vllm.vendor_name == "enflame"
+        and "fallback_cpu=all_ops" in os.environ.get("ENFLAME_PT_OP_DEBUG_CONFIG", "")
+    ):
+        generator_device = torch.device("cpu")
+    generator = torch.Generator(device=generator_device).manual_seed(0)
     a = torch.randn((m, k), device=device, dtype=dtype, generator=generator)
     w = torch.randn((full_k, n), device=a.device, dtype=dtype, generator=generator)
     quant_type = scalar_types.uint4b8

@@ -362,6 +362,12 @@ def run_candidate(case, config=None, use_layout=None):
 
     def grid(meta):
         dims = (triton.cdiv(case.n, meta["BLOCK_ROWS"]),)
+        if (
+            runtime.device.vendor_name == "enflame"
+            and "logprobs" in case.name
+            and case.k > 255
+        ):
+            return (dims[0] * case.k,)
         return dims + ((case.k,) if "logprobs" in case.name else ())
 
     extra = (
@@ -521,6 +527,10 @@ def test_gather_sampler_output_perf(kernel_name):
         ],
         "_unpack_logprobs_kernel": [torch.float32],
     }
+    if runtime.device.vendor_name == "enflame":
+        dtypes["_pack_logprobs_kernel"] = [
+            dtype for dtype in dtypes["_pack_logprobs_kernel"] if dtype != torch.float64
+        ]
     bench = BatchShardBenchmark(
         op_name=kernel_name,
         torch_op=run_reference if REFERENCE_KERNELS else None,

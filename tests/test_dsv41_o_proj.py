@@ -63,7 +63,15 @@ requires_hopper = pytest.mark.skipif(not HOPPER, reason="requires NVIDIA Hopper 
 pytestmark = [
     pytest.mark.dsv41_o_proj,
     pytest.mark.skipif(
-        not (FP8_GPU or ASCEND or HYGON or METAX or MTHREADS or THEAD),
+        not (
+            FP8_GPU
+            or ASCEND
+            or HYGON
+            or METAX
+            or MTHREADS
+            or THEAD
+            or flaggems_vllm.vendor_name == "enflame"
+        ),
         reason="requires an NVIDIA GPU with FP8 tensor cores (compute capability "
         "8.9+), Ascend NPU, Hygon DCU, MetaX, MThreads GPU or T-Head PPU",
     ),
@@ -374,7 +382,8 @@ def test_dsv41_o_proj_bf16_weight(num_tokens, n_groups, hpg, rank):
 
 
 @pytest.mark.skipif(
-    not (ASCEND or MTHREADS or THEAD), reason="requires Ascend, MThreads or T-Head"
+    not (ASCEND or MTHREADS or THEAD or flaggems_vllm.vendor_name == "enflame"),
+    reason="requires Ascend, MThreads or T-Head",
 )
 @pytest.mark.parametrize(
     "weight_dtype,groups,tokens",
@@ -409,7 +418,8 @@ def test_dsv41_o_proj_strided_heads(weight_dtype, groups, tokens):
 
 
 @pytest.mark.skipif(
-    not (ASCEND or MTHREADS or THEAD), reason="requires Ascend, MThreads or T-Head"
+    not (ASCEND or MTHREADS or THEAD or flaggems_vllm.vendor_name == "enflame"),
+    reason="requires Ascend, MThreads or T-Head",
 )
 @pytest.mark.parametrize("tokens", [1, 4])
 def test_dsv41_o_proj_weight_updates_and_out_validation(tokens):
@@ -437,7 +447,8 @@ def test_dsv41_o_proj_weight_updates_and_out_validation(tokens):
 
 
 @pytest.mark.skipif(
-    not (ASCEND or MTHREADS or THEAD), reason="requires Ascend, MThreads or T-Head"
+    not (ASCEND or MTHREADS or THEAD or flaggems_vllm.vendor_name == "enflame"),
+    reason="requires Ascend, MThreads or T-Head",
 )
 @pytest.mark.parametrize("tokens,groups,hpg", [(1, 1, 8), (257, 2, 1)])
 def test_dsv41_o_proj_fp8_block_scales_and_nan(tokens, groups, hpg):

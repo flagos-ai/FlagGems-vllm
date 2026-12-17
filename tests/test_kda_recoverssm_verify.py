@@ -126,6 +126,11 @@ def assert_records_match(case, inputs, records, ref_corr, written):
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
 def test_native_against_torch_oracle(case, dtype, state_dtype):
+    if gems.vendor_name == "enflame" and case.name == "k3_tp8_mtp1_bs256":
+        pytest.skip(
+            "enflame GCU grid.y hardware limit 255: vLLM native "
+            "kda_recoverssm_verify launches batch rows on grid.y"
+        )
     inputs = build(case, dtype, gems.device, state_dtype, for_native=True)
     checkpoint_before = inputs["checkpoint_state"].clone()
 
@@ -149,6 +154,11 @@ def test_native_against_torch_oracle(case, dtype, state_dtype):
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
 def test_gems_matches_native(case, dtype, state_dtype):
+    if gems.vendor_name == "enflame" and case.name == "k3_tp8_mtp1_bs256":
+        pytest.skip(
+            "enflame GCU grid.y hardware limit 255: vLLM native "
+            "kda_recoverssm_verify launches batch rows on grid.y"
+        )
     gems_inputs = build(case, dtype, gems.device, state_dtype, for_native=True)
     native_inputs = baseline.native_inputs(gems_inputs)
     checkpoint_before = gems_inputs["checkpoint_state"].clone()

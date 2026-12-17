@@ -18,14 +18,26 @@ from math import ceil
 
 import pytest
 import torch
-from vllm.model_executor.layers.fused_moe.fused_moe import (
-    fused_experts_impl as vllm_fused_experts_impl,
-)
 
 import flaggems_vllm
 from flaggems_vllm.runtime import torch_device_fn
 
-from .conftest import QUICK_MODE
+if flaggems_vllm.vendor_name == "enflame":
+    pytest.importorskip("zmq", reason="enflame: vllm runtime requires pyzmq")
+
+try:
+    from vllm.model_executor.layers.fused_moe.fused_moe import (  # noqa: E402
+        fused_experts_impl as vllm_fused_experts_impl,
+    )
+except ImportError as exc:
+    if flaggems_vllm.vendor_name != "enflame":
+        raise
+    pytest.skip(
+        f"enflame: vllm fused_moe import unavailable ({exc})",
+        allow_module_level=True,
+    )
+
+from .conftest import QUICK_MODE  # noqa: E402
 
 random.seed(42)
 

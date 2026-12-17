@@ -68,7 +68,7 @@ def gpu():
         if os.environ.get("MATMUL_PERSISTENT_REQUIRE_CUDA") == "1":
             pytest.fail("A GPU device is required for acceptance")
         pytest.skip("GPU unavailable")
-    if torch.cuda.get_device_capability()[0] < 8:
+    if gems.vendor_name != "enflame" and torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("SM80 or newer required")
     return torch.device("cuda", torch.cuda.current_device())
 
@@ -337,7 +337,10 @@ def test_cuda_graph(dtype, batched, gpu):
         for _ in range(3):
             gems.matmul_persistent(a, b)
     device_api.current_stream(gpu).wait_stream(side)
-    graph = device_api.MUSAGraph() if gpu.type == "musa" else device_api.CUDAGraph()
+    if gems.vendor_name == "enflame":
+        graph = device_api.GCUGraph()
+    else:
+        graph = device_api.MUSAGraph() if gpu.type == "musa" else device_api.CUDAGraph()
     with device_api.graph(graph):
         result = gems.matmul_persistent(a, b)
     graph.replay()

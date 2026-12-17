@@ -38,6 +38,7 @@ EQUIVALENT_VENDORS = {
     "metax": "MetaX",
     "hygon": "Hygon",
     "ascend": "Ascend NPU",
+    "enflame": "GCU",
 }
 IS_MUSA = gems.vendor_name == "mthreads"
 DEVICE_FN = gems.runtime.torch_device_fn
@@ -154,7 +155,8 @@ def _equivalent_baseline(m, args):
     chips = [
         c
         for c in factors.get("chips", [])
-        if c.get("vendor") == gems.vendor_name and _chip_matches(c.get("chip"), gpu)
+        if c.get("vendor") == gems.vendor_name
+        and (gems.vendor_name == "enflame" or _chip_matches(c.get("chip"), gpu))
     ]
     if len(chips) != 1:
         raise ValueError(f"Expected one exact hardware factor for {gpu}")

@@ -41,3 +41,13 @@ chunk_kda_ho:
     bv: [16]
     warps: [1, 2]
     stages: [2, 3]
+
+hc_silu:
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 2
+
+kda_recoverssm_verify:
+  - META: {BV: 32}
+    num_warps: 4
+    num_stages: 2

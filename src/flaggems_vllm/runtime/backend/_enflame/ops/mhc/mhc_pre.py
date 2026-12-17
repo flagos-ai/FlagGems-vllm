@@ -2265,7 +2265,9 @@ def _mhc_pre_setup():
         _VENDOR = flaggems_vllm.vendor_name
     except Exception:  # noqa: BLE001 - stay generic, retry on the next call
         return
-    if _VENDOR == "thead":
+    if _VENDOR == "mthreads":
+        os.environ.setdefault("TRITON_MUSA_ENABLE_LLC_OPT", "1")
+    elif _VENDOR == "thead":
         if _mhc_fast_div is not None:
             _mhc_recip = _mhc_recip_fast
     elif _VENDOR == "hygon":
@@ -2682,7 +2684,7 @@ def mhc_pre_ref(
     mixes = (
         residual_flat @ fn.T * (sqrsum.unsqueeze(-1) / fn.shape[-1] + rms_eps).rsqrt()
     )
-    hc_scale_expanded = torch.cat(
+    hc_scale_expanded = torch.cat(  # allow-torch-compute
         [
             hc_scale[0].expand(hc_mult),
             hc_scale[1].expand(hc_mult),

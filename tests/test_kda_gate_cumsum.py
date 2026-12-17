@@ -21,7 +21,11 @@ import flaggems_vllm
 
 from .conftest import QUICK_MODE
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
+
+_DEVICE = "gcu" if flaggems_vllm.vendor_name == "enflame" else "npu"
+_SYNC_MOD = torch.gcu if flaggems_vllm.vendor_name == "enflame" else torch.npu
 
 CHUNK = 64
 # H=4 is the production per-rank head count ([1,T,4,128] with A_log[4] /
@@ -58,7 +62,7 @@ FULL_CASES = (
 CASES = (FULL_CASES[0], FULL_CASES[1], FULL_CASES[4]) if QUICK_MODE else FULL_CASES
 
 pytestmark = pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized KDA gate cumsum targets Ascend",
 )
 
@@ -96,11 +100,11 @@ def _make_inputs(lens, dtype=torch.bfloat16, H=4):
     cu_host = [0]
     for n in lens:
         cu_host.append(cu_host[-1] + n)
-    cu_dev = torch.tensor(cu_host, dtype=torch.int64, device="npu")
-    chunk_indices = _chunk_indices_host(cu_host, CHUNK).to("npu")
-    g = (torch.rand(1, T, H, D, dtype=torch.float32, device="npu") * 6 - 3).to(dtype)
-    A_log = torch.rand(H, dtype=torch.float32, device="npu") - 2.0
-    dt_bias = torch.rand(H * D, dtype=torch.float32, device="npu") * 0.4 - 0.2
+    cu_dev = torch.tensor(cu_host, dtype=torch.int64, device=_DEVICE)
+    chunk_indices = _chunk_indices_host(cu_host, CHUNK).to(_DEVICE)
+    g = (torch.rand(1, T, H, D, dtype=torch.float32, device=_DEVICE) * 6 - 3).to(dtype)
+    A_log = torch.rand(H, dtype=torch.float32, device=_DEVICE) - 2.0
+    dt_bias = torch.rand(H * D, dtype=torch.float32, device=_DEVICE) * 0.4 - 0.2
     return g, A_log, dt_bias, cu_dev, chunk_indices, cu_host
 
 
@@ -162,7 +166,7 @@ def test_kda_gate_cumsum_accuracy(lens, H, dtype):
     actual = flaggems_vllm.kda_gate_cumsum_triton(
         g, A_log, dt_bias, cu_dev, chunk_indices, LOWER_BOUND, CHUNK
     )
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
 
 
@@ -186,5 +190,5 @@ def test_kda_gate_cumsum_matches_ascendc(lens, H):
     actual = flaggems_vllm.kda_gate_cumsum_triton(
         g, A_log, dt_bias, cu_dev, chunk_indices, LOWER_BOUND, CHUNK
     )
-    torch.npu.synchronize()
+    _SYNC_MOD.synchronize()
     torch.testing.assert_close(actual, ref, rtol=1e-4, atol=1e-5)

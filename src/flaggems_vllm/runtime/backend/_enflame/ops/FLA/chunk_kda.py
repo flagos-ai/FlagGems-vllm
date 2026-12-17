@@ -138,9 +138,9 @@ def _install_gcuir_matmul_segment_compat():
     toolkit.gcu_compiler_opt = gcu_compiler_opt_compat
 
 
-# _install_gcuir_matmul_segment_compat()  # DISABLED 2026-11-09: private GCUIR shim regressed (downgrade-retry path
-# broke a valid kernel, same as the conftest shim incident); see commits b333be6/e1acdf6 and
-# compiler_issues/vllm_memref_slice_pad_start.md. Revisit after the compiler is fixed.
+# _install_gcuir_matmul_segment_compat()  # DISABLED 2026-11-09: private GCUIR shim regressed (downgrade retry path
+# breaks valid kernels, same as the conftest shim incident); see commits b333be6/e1acdf6 and
+# compiler_issues/vllm_memref_slice_pad_start.md. Revisit after the compiler fix.
 
 
 def _ensure_i32(tensor):
@@ -171,17 +171,15 @@ _TLE_REQUIRED_PRIMITIVES = frozenset(
 
 def _tle_primitives_available() -> bool:
     try:
-        import triton.experimental.tle as tle_api
+        from triton._flagtree_backend import get_active_backend_name
+        from triton.experimental.tle import get_supported_primitives
     except ImportError:
-        return False
-
-    is_tle_supported = getattr(tle_api, "is_tle_supported", None)
-    if not callable(is_tle_supported):
-        return False
+        return True
     try:
-        return bool(is_tle_supported(tuple(_TLE_REQUIRED_PRIMITIVES)))
-    except Exception:  # noqa: BLE001
-        return False
+        supported = get_supported_primitives(get_active_backend_name())
+    except (ModuleNotFoundError, AttributeError, RuntimeError):
+        return True
+    return _TLE_REQUIRED_PRIMITIVES <= supported
 
 
 if has_triton_tle(3, 6, 0):
@@ -205,7 +203,11 @@ if _runtime_device.vendor_name == "enflame":
     # a TLE backend fails fast with the availability reason.
     HAS_TLE_KDA = False
 
-__all__ = ["chunk_kda"]
+__all__ = [
+    "chunk_kda",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
+]
 
 # =============================================================================
 # Shared helpers
@@ -3070,6 +3072,68 @@ def chunk_kda_fwd_infer_triton(
     )
 
 
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int = 16,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused-gate KDA forward (vLLM ``chunk_kda_with_fused_gate_fwd`` shape)."""
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd does not materialise per-chunk states"
+        )
+    if chunk_size != 16:
+        raise NotImplementedError(
+            "chunk_kda_with_fused_gate_fwd requires chunk_size=16, got " f"{chunk_size}"
+        )
+    safe_gate = lower_bound is not None
+    o, final_state = chunk_kda_fwd_infer_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=raw_g,
+        beta=raw_beta,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_size=chunk_size,
+        safe_gate=safe_gate,
+        lower_bound=lower_bound if safe_gate else None,
+        A_log=A_log,
+        dt_bias=g_bias,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
 # =============================================================================
 # Input validation (shared by both paths)
 # =============================================================================
@@ -3323,6 +3387,108 @@ def chunk_kda(
     )
 
 
+def chunk_kda_fwd_with_cumulative_g(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    cu_seqlens: torch.LongTensor | None = None,
+    chunk_indices: torch.LongTensor | None = None,
+    chunk_size: int = 16,
+    safe_gate: bool = False,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    state_v_first: bool = False,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """GCU cumulative-gate KDA forward (vLLM ``chunk_kda_fwd_with_cumulative_g``).
+
+    ``g`` is the chunk-local cumulative gate in log2 space and ``beta`` is
+    already activated. The 16-token Triton path keeps the intra grid inside
+    the GCU axis limits; the gate-range partial launches are chunked under
+    grid.x as well.
+    """
+    if any(
+        t is not None and t.requires_grad for t in (q, k, v, g, beta, initial_state)
+    ):
+        raise RuntimeError(
+            "chunk_kda_fwd_with_cumulative_g only supports inference/no-grad mode"
+        )
+    if checkpoint_state is not None or checkpoint_offsets is not None:
+        raise NotImplementedError(
+            "checkpoint_state/checkpoint_offsets are not supported: FlagGems "
+            "does not materialise per-segment states"
+        )
+    if return_h:
+        raise NotImplementedError(
+            "chunk_kda_fwd_with_cumulative_g does not materialise per-chunk states"
+        )
+    if chunk_size != 16:
+        raise ValueError(
+            "chunk_kda_fwd_with_cumulative_g requires chunk_size=16, got "
+            f"{chunk_size}"
+        )
+
+    from importlib import import_module
+
+    generic = import_module("flaggems_vllm.ops.FLA.chunk_kda")
+    BT = chunk_size
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = generic.prepare_chunk_indices(cu_seqlens, BT)
+    cu_seqlens = _ensure_i32(cu_seqlens)
+    chunk_indices = _ensure_i32(chunk_indices)
+
+    # Unbounded span selects the difference intra form; gate-range reduction exceeds grid.x on GCU.
+    span_pt = float("inf")
+
+    w, u, qg, kg, Aqk, Akk, g_cumsum = generic._kda_fwd_intra_triton(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=BT,
+        lower_bound=None,
+        A_log=None,
+        dt_bias=None,
+        use_qk_l2norm=use_qk_l2norm_in_kernel,
+        apply_beta_sigmoid=False,
+        cumulative_g=True,
+        rebase_g=False,
+        span_pt=span_pt,
+    )
+    o, final_state = generic._kda_fwd_h_o_triton(
+        kg=kg,
+        w=w,
+        u=u,
+        gk=g_cumsum,
+        qg=qg,
+        Aqk=Aqk,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        state_v_first=state_v_first,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_size=BT,
+    )
+    if out is not None:
+        out.copy_(o)
+        o = out
+    return o, final_state
+
+
 if _runtime_device.vendor_name == "enflame":
     # The generic sources are the upstream reference and must stay untouched.
     # Tests and benchmarks fall back to the generic module path when the
@@ -3337,3 +3503,7 @@ if _runtime_device.vendor_name == "enflame":
 
     _generic_ops_pkg.chunk_kda = chunk_kda
     _generic_fla_pkg.chunk_kda = chunk_kda
+    _generic_ops_pkg.chunk_kda_fwd_with_cumulative_g = chunk_kda_fwd_with_cumulative_g
+    _generic_fla_pkg.chunk_kda_fwd_with_cumulative_g = chunk_kda_fwd_with_cumulative_g
+    _generic_ops_pkg.chunk_kda_with_fused_gate_fwd = chunk_kda_with_fused_gate_fwd
+    _generic_fla_pkg.chunk_kda_with_fused_gate_fwd = chunk_kda_with_fused_gate_fwd

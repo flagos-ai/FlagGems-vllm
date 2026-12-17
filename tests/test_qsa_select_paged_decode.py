@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -54,6 +55,14 @@ except Exception as exc:
     vllm_qsa_select_paged_decode = None
     _HAS_VLLM_QSA = False
     _VLLM_QSA_ERROR = f"{type(exc).__name__}: {exc}"
+
+if flaggems_vllm.vendor_name == "enflame":
+    vllm_qsa_select_paged_decode = None
+    _HAS_VLLM_QSA = False
+    _VLLM_QSA_ERROR = (
+        "the NVIDIA vLLM QSA baseline needs CUDA-only grid shapes and "
+        "native torch.ops._C.persistent_topk, unavailable on enflame GCU"
+    )
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -145,7 +154,13 @@ def make_inputs(
     With DQL>1, later query rows intentionally see one extra compressed column,
     exercising speculative/per-row visibility rather than shared-KV decode.
     """
-    g = torch.Generator(device=device).manual_seed(seed)
+    generator_device = device
+    if (
+        flaggems_vllm.vendor_name == "enflame"
+        and "fallback_cpu=all_ops" in os.environ.get("ENFLAME_PT_OP_DEBUG_CONFIG", "")
+    ):
+        generator_device = torch.device("cpu")
+    g = torch.Generator(device=generator_device).manual_seed(seed)
     rows = num_requests * decode_query_len
     block_topk = token_topk // compress_ratio
     columns = max_pages * page_size
@@ -187,7 +202,10 @@ def make_inputs(
         q = _to_dtype(q, dtype)
         k_cache = _to_dtype(k_cache, dtype)
 
-    perm = torch.randperm(num_blocks, generator=g, device=device)
+    if flaggems_vllm.vendor_name == "enflame":
+        perm = torch.randperm(num_blocks, generator=g, device=device, dtype=torch.int32)
+    else:
+        perm = torch.randperm(num_blocks, generator=g, device=device)
     entry_ids = torch.arange(num_requests * max_pages, device=device)
     page_table = (
         perm[entry_ids % num_blocks].view(num_requests, max_pages).to(torch.int32)
@@ -228,7 +246,7 @@ def make_inputs(
 @torch.no_grad()
 def reference_scores(args):
     """Return fp32 scores, including dequantization for scaled int8 inputs."""
-    (q, k_cache, page_table, visible_blocks, _, _, decode_query_len, _) = args[:8]
+    q, k_cache, page_table, visible_blocks, _, _, decode_query_len, _ = args[:8]
     q_scale = args[8] if len(args) > 8 else None
     k_scale = args[9] if len(args) > 8 else None
     rows, _, head_dim = q.shape

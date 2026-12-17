@@ -552,6 +552,8 @@ def _workspace():
 def _new_graph():
     if _IS_ASCEND:
         return _device_fn.NPUGraph()
+    if gems.vendor_name == "enflame":
+        return _device_fn.GCUGraph()
     return _device_fn.MUSAGraph() if _TEST_DEVICE == "musa" else _device_fn.CUDAGraph()
 
 
@@ -1491,6 +1493,11 @@ SCALE_DTYPES = [
     + [(torch.uint8, 1031), (torch.complex128, 1031), (torch.bfloat16, 5001)],
 )
 def test_scale_dtype_native_matrix(dtype, tokens):
+    if gems.vendor_name == "enflame" and dtype in (torch.float64, torch.complex128):
+        pytest.skip(
+            "enflame GCU has no native FP64/ComplexDouble storage; the raw "
+            "byte oracle cannot hold full-width elements on this backend"
+        )
     _, data = _build_inputs(
         {"case": ("scale", tokens, 16, 8, 2, 2, "uniform", 0)},
         torch.bfloat16,
@@ -1507,6 +1514,11 @@ def test_scale_dtype_native_matrix(dtype, tokens):
     "layout", ["transpose", "slice", "broadcast", "conjugate", "negative", "extra_rows"]
 )
 def test_scale_layouts(layout):
+    if gems.vendor_name == "enflame" and layout == "conjugate":
+        pytest.skip(
+            "enflame GCU replaces complex128 storage with complex64; the "
+            "raw-storage oracle output exceeds its backing allocation"
+        )
     _, data = _build_inputs({"case": workload.CASES[0]}, torch.bfloat16, _TEST_DEVICE)
     # Use T=3 so every route visits multiple source rows.
     data["hidden_states"] = torch.randn(
@@ -1575,6 +1587,11 @@ def test_passthrough_scale_cpu_and_strides(shape):
     ],
 )
 def test_native_raw_storage_layouts(layout):
+    if gems.vendor_name == "enflame" and layout == "output_dtype":
+        pytest.skip(
+            "enflame GCU replaces float64 storage with float32; contiguous "
+            "comparison of the float64 output slice is not byte-stable"
+        )
     device = _TEST_DEVICE
     x = torch.arange(3 * 16, device=device, dtype=torch.float32).view(3, 16)
     ids = torch.tensor([[0, 1], [1, 0], [0, 1]], device=device)
@@ -1925,6 +1942,11 @@ def test_identity_alias_native():
     ],
 )
 def test_additional_route_dtypes(dtype):
+    if gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU replaces float64 route storage with float32; CPU "
+            "raw-storage cast semantics are unreachable"
+        )
     if (_IS_METAX and dtype in (torch.uint16, torch.uint32, torch.uint64)) or (
         _IS_ASCEND and dtype in (torch.float64, torch.float8_e4m3fn, torch.float8_e5m2)
     ):

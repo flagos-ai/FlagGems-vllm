@@ -75,6 +75,15 @@ def test_pack_unpack(name, n, k, c, scenario):
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
 )
 def test_integer_and_float_types(name, id_dtype, index_dtype, dtype):
+    if (
+        runtime.device.vendor_name == "enflame"
+        and dtype == torch.float64
+        and name == "_pack_logprobs_kernel"
+    ):
+        pytest.skip(
+            "enflame GCU has no native FP64 support; the FP64 logprobs "
+            "pack path cannot compile on this backend"
+        )
     case = make_case(
         name,
         17,

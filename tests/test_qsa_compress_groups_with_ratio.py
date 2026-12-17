@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from dataclasses import dataclass
 
 import pytest
@@ -171,7 +172,13 @@ SCENARIOS = MODEL_SCENARIOS + VLLM_SCENARIOS + PROD_SCENARIOS
 
 
 def make_scenario_inputs(scenario, dtype, seed=20261119):
-    generator = torch.Generator(device=device).manual_seed(seed)
+    generator_device = device
+    if (
+        flaggems_vllm.vendor_name == "enflame"
+        and "fallback_cpu=all_ops" in os.environ.get("ENFLAME_PT_OP_DEBUG_CONFIG", "")
+    ):
+        generator_device = "cpu"
+    generator = torch.Generator(device=generator_device).manual_seed(seed)
     rows = scenario.rows
     num_requests = len(scenario.query_lens)
     raw_keys = torch.randn(
@@ -179,7 +186,7 @@ def make_scenario_inputs(scenario, dtype, seed=20261119):
         1,
         scenario.head_dim,
         generator=generator,
-        device=device,
+        device=generator_device,
         dtype=dtype,
     )
     state_cache = torch.randn(
@@ -188,9 +195,12 @@ def make_scenario_inputs(scenario, dtype, seed=20261119):
         1,
         scenario.head_dim,
         generator=generator,
-        device=device,
+        device=generator_device,
         dtype=dtype,
     )
+    if generator_device != device:
+        raw_keys = raw_keys.to(device)
+        state_cache = state_cache.to(device)
     if rows:
         logical_positions = torch.cat(
             [
@@ -280,6 +290,13 @@ def make_inputs(
 
 
 def torch_reference(args):
+    ref_device = device
+    if flaggems_vllm.vendor_name == "enflame":
+        # GCU aten::index aborts on broadcast advanced indexing in this reference.
+        ref_device = torch.device("cpu")
+        args = tuple(
+            value.to(ref_device) if torch.is_tensor(value) else value for value in args
+        )
     (
         raw_keys,
         raw_positions,
@@ -294,10 +311,10 @@ def torch_reference(args):
     ) = args
     rows = token_to_req.numel()
     requests = token_to_req.long()
-    row_ids = torch.arange(rows, dtype=torch.int64, device=device)
+    row_ids = torch.arange(rows, dtype=torch.int64, device=ref_device)
     query_starts = query_start_loc[requests].long()
     chunk_starts = logical_positions - (row_ids - query_starts)
-    group_offsets = torch.arange(compress_ratio, dtype=torch.int64, device=device)
+    group_offsets = torch.arange(compress_ratio, dtype=torch.int64, device=ref_device)
     positions = (
         logical_positions[:, None] - (compress_ratio - 1 - group_offsets)[None, :]
     )
@@ -360,7 +377,14 @@ def check_scenario_accuracy(scenario, dtype):
 
 
 def check_inputs(args):
-    expected = torch_reference(args)
+    if flaggems_vllm.vendor_name == "enflame":
+        expected = torch_reference(args)
+        expected = tuple(
+            value.to(args[0].device) if torch.is_tensor(value) else value
+            for value in expected
+        )
+    else:
+        expected = torch_reference(args)
     actual = flaggems_vllm.qsa_compress_groups_with_ratio(*args)
     assert_outputs(actual, expected)
     if vendor_qsa is not None:

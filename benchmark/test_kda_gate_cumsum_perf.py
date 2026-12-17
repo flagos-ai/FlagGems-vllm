@@ -23,7 +23,8 @@ from tests.test_kda_gate_cumsum import HAS_ASCENDC, _ascendc
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
 
 CHUNK = 64
 H, D = 4, 128  # production per-rank shape [1,T,4,128] (TP16-sharded heads)
@@ -114,7 +115,7 @@ class KdaGateCumsumBenchmark(base.Benchmark):
 
 @pytest.mark.kda_gate_cumsum_triton
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name != "ascend",
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
     reason="the optimized KDA gate cumsum targets Ascend",
 )
 def test_kda_gate_cumsum_perf():

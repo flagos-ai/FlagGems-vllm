@@ -23,7 +23,7 @@ from tests.test_indexer_gemm_score import build_inputs
 
 from . import base
 
-if flaggems_vllm.vendor_name != "ascend":
+if flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame":
     pytest.skip("indexer_gemm_score requires Ascend", allow_module_level=True)
 
 try:
@@ -33,12 +33,26 @@ try:
 except (ImportError, AttributeError):
     _NPU_AVAILABLE = False
 
-if not _NPU_AVAILABLE:
+if not _NPU_AVAILABLE and flaggems_vllm.vendor_name != "enflame":
     pytest.skip("indexer_gemm_score requires an Ascend NPU", allow_module_level=True)
 
-_mod = importlib.import_module(
-    "flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score"
-)
+if flaggems_vllm.vendor_name == "enflame":
+    import importlib.util
+    from pathlib import Path
+
+    _mod_path = (
+        Path(__file__).resolve().parents[1]
+        / "src/flaggems_vllm/runtime/backend/_ascend/ops/indexer_gemm_score.py"
+    )
+    _spec = importlib.util.spec_from_file_location(
+        "_enflame_ref_indexer_gemm_score", _mod_path
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+else:
+    _mod = importlib.import_module(
+        "flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score"
+    )
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:

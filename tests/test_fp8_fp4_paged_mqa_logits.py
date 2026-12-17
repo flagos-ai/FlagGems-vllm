@@ -18,6 +18,7 @@ import torch
 import flaggems_vllm
 from flaggems_vllm.ops import fp8_fp4_paged_mqa_logits
 
+from . import conftest as cfg
 from .accuracy_utils import gems_assert_close
 from .test_fp8_fp4_mqa_logits import quantize_to_mxfp4, reference_fp4_mqa_logits
 
@@ -216,7 +217,15 @@ def test_fp8_fp4_paged_mqa_logits(batch_size, next_n, avg_kv, use_fp4):
             phys_pages = block_table[b_idx, logical_pages]
             flat_indices = phys_pages * BLOCK_KV + page_offsets
 
-            k_flat = kv_data[flat_indices].contiguous().view(torch.float8_e4m3fn)
+            # torch_gcu P21 defect: aten::index (t[idx]) on uint8 wide rows
+            # silently reads wrong rows for some index counts (560/772 hit in
+            # this suite); torch.index_select is the semantically identical
+            # 1-D gather and dispatches to a correct kernel on every vendor.
+            k_flat = (
+                torch.index_select(kv_data, 0, flat_indices)
+                .contiguous()
+                .view(torch.float8_e4m3fn)
+            )
             k_scale_flat = kv_scales[flat_indices]
 
             # Reference output using the dense reference
@@ -230,9 +239,13 @@ def test_fp8_fp4_paged_mqa_logits(batch_size, next_n, avg_kv, use_fp4):
                 torch.tensor([ctx], dtype=torch.int32, device=device),
             )
 
+            triton_row = triton_out[row, :ctx].unsqueeze(0)
+            if flaggems_vllm.vendor_name == "enflame" and cfg.TO_CPU:
+                # gems_assert_close under --ref cpu requires its ref argument on CPU.
+                triton_row = triton_row.cpu()
             gems_assert_close(
                 ref_row,
-                triton_out[row, :ctx].unsqueeze(0),
+                triton_row,
                 torch.float32,
                 equal_nan=True,
                 atol=0.15,

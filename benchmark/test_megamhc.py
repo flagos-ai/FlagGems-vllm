@@ -179,6 +179,16 @@ def test_megamhc():
 
     if Config.mode is not BenchMode.KERNEL:
         raise ValueError("MegaMHC benchmark requires --mode kernel")
+    if flaggems_vllm.vendor_name == "enflame":
+        # No vLLM tilelang baseline exists on GCU; measure the enflame Triton latency only.
+        benchmark = MegaMHCBenchmark(
+            op_name="megamhc",
+            torch_op=None,
+            gems_op=_candidate,
+            dtypes=[torch.bfloat16],
+        )
+        benchmark.run()
+        return
     if flaggems_vllm.vendor_name != "nvidia":
         pytest.skip("MegaMHC is currently implemented for NVIDIA Hopper")
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:

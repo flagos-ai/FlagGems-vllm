@@ -22,7 +22,8 @@ from tests.test_kpool_state_compress import _make_case, _reference
 
 from . import base
 
-torch_npu = pytest.importorskip("torch_npu")
+if flaggems_vllm.vendor_name != "enflame":
+    torch_npu = pytest.importorskip("torch_npu")
 
 # Production context: GLM-5.3-Flash-W8A8 serving profile (random 16k-in /
 # 1k-out @ 4-way concurrency, TP16 + EP16, MTP spec=3).  Shape source:
@@ -70,7 +71,13 @@ class KpoolStateCompressBenchmark(base.Benchmark):
 # Round-1 triton version) is 952 -> ~900us (3-5%, the batching change).
 def _run_ref(*args):
     sc, ic = args[0].clone(), args[1].clone()
-    _reference(sc, ic, *args[2:])
+    if flaggems_vllm.vendor_name == "enflame":
+        ref_args = [
+            t.cpu() if isinstance(t, torch.Tensor) else t for t in (sc, ic) + args[2:]
+        ]
+        _reference(*ref_args)
+    else:
+        _reference(sc, ic, *args[2:])
 
 
 def _run_gems(*args):
@@ -79,7 +86,10 @@ def _run_gems(*args):
 
 
 @pytest.mark.kpool_state_compress
-@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="targets Ascend")
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "ascend" and flaggems_vllm.vendor_name != "enflame",
+    reason="targets Ascend",
+)
 def test_kpool_state_compress_perf():
     KpoolStateCompressBenchmark(
         op_name="kpool_state_compress",

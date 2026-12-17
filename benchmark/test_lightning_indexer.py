@@ -84,7 +84,10 @@ class LightningIndexerBenchmark(base.Benchmark):
 
 
 @pytest.mark.lightning_indexer
-@pytest.mark.skipif(not _IS_ASCEND, reason="requires an Ascend NPU")
+@pytest.mark.skipif(
+    not _IS_ASCEND and flaggems_vllm.vendor_name != "enflame",
+    reason="requires an Ascend NPU",
+)
 def test_lightning_indexer_benchmark():
     assert callable(_LIGHTNING_INDEXER)
     LightningIndexerBenchmark().run()

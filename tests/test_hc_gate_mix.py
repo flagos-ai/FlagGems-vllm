@@ -174,6 +174,8 @@ def test_workload_matrix(case, dtype, implementation, workload_native):
     indirect=["implementation"],
 )
 def test_native_dtypes(dtype, implementation, reference):
+    if gems.vendor_name == "enflame" and dtype == "float64":
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     args, _ = baseline.build_inputs(
         baseline.binding(3, 17, dtype, hc=3, layout="packed"), device=gems.device
     )
@@ -212,6 +214,8 @@ def test_native_dtypes(dtype, implementation, reference):
     indirect=["implementation"],
 )
 def test_mixed_dtypes(x_dtype, gate_dtype, implementation, reference):
+    if gems.vendor_name == "enflame" and "float64" in (x_dtype, gate_dtype):
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     args, _ = baseline.build_inputs(
         baseline.binding(3, 127, x_dtype, hc=3, layout="packed", gate_dtype=gate_dtype),
         device=gems.device,
@@ -225,6 +229,8 @@ def test_mixed_dtypes(x_dtype, gate_dtype, implementation, reference):
 )
 @pytest.mark.parametrize("dtype", _FLOAT_DTYPES)
 def test_boundary_shapes(shape, dtype, implementation, reference):
+    if gems.vendor_name == "enflame" and dtype == "float64":
+        pytest.skip("enflame GCU has no native FP64 arithmetic")
     n, hc, h = shape
     args, _ = baseline.build_inputs(
         baseline.binding(n, h, dtype, hc=hc), device=gems.device

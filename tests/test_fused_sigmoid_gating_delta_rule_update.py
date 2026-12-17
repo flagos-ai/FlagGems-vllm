@@ -69,6 +69,14 @@ def _is_thead_fp32_missing_native_kernel(exc: RuntimeError, kwargs: dict) -> boo
     )
 
 
+def _is_enflame_native_grid_z_limit(exc: Exception) -> bool:
+    return (
+        _current_vendor() == "enflame"
+        and type(exc).__name__ == "OutOfResources"
+        and getattr(exc, "name", None) == "grid.z"
+    )
+
+
 def _run_native_or_bypass(native_op, **kwargs):
     assert native_op is not flaggems_vllm.fused_sigmoid_gating_delta_rule_update
     try:
@@ -78,6 +86,15 @@ def _run_native_or_bypass(native_op, **kwargs):
             raise
         logging.getLogger(__name__).info(
             "Bypassing secondary native_op check on thead FP32: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return _NATIVE_BYPASSED
+    except Exception as exc:
+        if not _is_enflame_native_grid_z_limit(exc):
+            raise
+        logging.getLogger(__name__).info(
+            "Bypassing secondary native_op check on enflame: %s: %s",
             type(exc).__name__,
             exc,
         )

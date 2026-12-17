@@ -139,7 +139,7 @@ def sparse_attn_triton(
     b, m, h, d = q.shape
     topk = topk_idxs.shape[-1]
     o = torch.empty_like(q)
-    BLOCK = 64
+    BLOCK = 32
     h_padded = max(16, triton.next_power_of_2(h))
 
     grid = (m, b)  # each program handles ALL h heads

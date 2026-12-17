@@ -274,6 +274,11 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
     and scale_fmt is passed along, so a backend that dequantizes a power of two
     differently is checked against the same reference.
     """
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend cannot run the CUDA FlashMLA reference: "
+            "vllm._flashmla_C is unavailable"
+        )
     print("\n=== test_sparse_decode_v32_fp8 ===")
     seq_q, d_qk = 1, 576
     head_dim_v = 512
@@ -331,6 +336,11 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
 @requires_cuda_reference("sparse")
 def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_size):
     """MODEL1: 584-byte cache, dynamic topk_length, attn_sink, out, extra cache."""
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend cannot run the CUDA FlashMLA reference: "
+            "vllm._flashmla_C is unavailable"
+        )
     print("\n=== test_sparse_decode_model1 ===")
     seq_q, d_qk = 1, 512
     head_dim_v = 512
@@ -519,6 +529,11 @@ def test_model1_e8m0_zero_exponent():
 @requires_cuda_reference("dense")
 def test_dense_decode_seq_q1():
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
+    if flaggems_vllm.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend cannot run the CUDA FlashMLA reference: "
+            "vllm._flashmla_C is unavailable"
+        )
     print("\n=== test_dense_decode_seq_q1 ===")
     batch, seq_q, h_q, d_qk = 4, 1, 128, 576
     h_k = 1

@@ -273,7 +273,9 @@ class _KdaBenchmark(base.Benchmark):
 
     def _prepare_row_source(self):
         """Pick the reference row for this backend before any timing happens."""
-        if base.vendor_name not in _PERF_TRACKED_VENDORS:
+        if base.vendor_name not in _PERF_TRACKED_VENDORS and not getattr(
+            self, "_enflame_kda_gate_bench", False
+        ):
             pytest.skip(
                 f"{base.vendor_name} runs the generic Triton KDA implementation;"
                 " its performance is not tracked"
@@ -502,6 +504,43 @@ def test_chunk_kda_with_fused_gate_fwd():
 
 @pytest.mark.fused_kda_gate_beta
 def test_fused_kda_gate_beta():
+    if getattr(base.Config, "enflame_kda_gate_route", False):
+        gate_fn = None
+        for name in _VLLM_KDA_MODULES:
+            for candidate in (name,) + tuple(
+                f"{name}.{sub}" for sub in _VLLM_KDA_SUBMODULES
+            ):
+                try:
+                    module = importlib.import_module(candidate)
+                except Exception:  # noqa: BLE001
+                    continue
+                gate_fn = getattr(module, "fused_kda_gate", None)
+                if gate_fn is not None:
+                    break
+            if gate_fn is not None:
+                break
+        torch_op = (
+            (
+                lambda g4, raw_beta, a_log: gate_fn(
+                    g4, a_log, g4.shape[-1], lower_bound=-5.0
+                )
+            )
+            if gate_fn is not None
+            else None
+        )
+        if torch_op is None:
+            base.Config.base_data = None
+        bench = _GateBenchmark(
+            op_name="fused_kda_gate",
+            torch_op=torch_op,
+            gems_op=lambda g4, raw_beta, a_log: gems.fused_kda_gate(
+                g4, a_log, g4.shape[-1], lower_bound=-5.0
+            ),
+            dtypes=[torch.float16, torch.bfloat16],
+        )
+        bench._enflame_kda_gate_bench = True
+        bench.run()
+        return
     kda = _vllm_kda()
     # ``getattr`` would trigger the namespace skip hook, which is exactly the
     # "no data" behaviour this case is meant to avoid; ask the namespace for

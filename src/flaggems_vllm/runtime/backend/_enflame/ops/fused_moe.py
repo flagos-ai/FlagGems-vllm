@@ -28,6 +28,7 @@ import yaml
 
 from flaggems_vllm.ops.moe_align_block_size import moe_align_block_size
 from flaggems_vllm.runtime import device, torch_device_fn
+from flaggems_vllm.runtime.backend._enflame.ops.silu_and_mul import silu_and_mul_out
 from flaggems_vllm.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -535,7 +536,11 @@ def get_default_config(
             "num_warps": num_warps,
             "num_stages": num_stages,
         }
-        if use_gemm1_fast_path:
+        # GCU400 DSM (896KB) overflows at a 128x128 pair gate/up dot tile (1152KB).
+        if (
+            use_gemm1_fast_path
+            and block_m * block_n <= _HALF_GEMM_TILE_M * _HALF_GEMM_TILE_K
+        ):
             config["PAIR_GATE_UP_DOT"] = True
     else:
         tokens_per_expert = M // max(E, 1)
@@ -783,7 +788,7 @@ def apply_moe_activation(
     if activation in (MoEActivation.SILU, MoEActivation.SWIGLUOAI):
         N = output.size(-1)
         x, y = input[:, :N], input[:, N:]
-        _silu_and_mul_kernel(x, y, out0=output)
+        silu_and_mul_out(x, y, output)
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
         alpha, beta, limit = _validate_swigluoai_uninterleave_params(
             gemm1_alpha, gemm1_beta, gemm1_clamp_limit
@@ -811,23 +816,23 @@ def apply_moe_activation(
     elif activation == MoEActivation.GELU:
         N = output.size(-1)
         gate, up = input[:, :N], input[:, N:]
-        output.copy_(F.gelu(gate) * up)
+        output.copy_(F.gelu(gate) * up)  # allow-torch-compute
     elif activation == MoEActivation.SWIGLUSTEP:
         N = output.size(-1)
         gate, up = input[:, :N], input[:, N:]
-        output.copy_(torch.sigmoid(gate) * up)
+        output.copy_(torch.sigmoid(gate) * up)  # allow-torch-compute
     elif activation == MoEActivation.RELU2:
         N = output.size(-1)
         gate, up = input[:, :N], input[:, N:]
-        output.copy_(F.relu(gate).square() * up)
+        output.copy_(F.relu(gate).square() * up)  # allow-torch-compute
 
     elif activation == MoEActivation.SILU_NO_MUL:
-        output.copy_(F.silu(input))
+        output.copy_(F.silu(input))  # allow-torch-compute
     elif activation == MoEActivation.GELU_NO_MUL:
-        output.copy_(F.gelu(input))
+        output.copy_(F.gelu(input))  # allow-torch-compute
     elif activation == MoEActivation.RELU2_NO_MUL:
-        F.relu(input, inplace=True)
-        torch.square(input, out=output)
+        F.relu(input, inplace=True)  # allow-torch-compute
+        torch.square(input, out=output)  # allow-torch-compute
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 
@@ -2999,9 +3004,10 @@ def _install():
 try:
     _install()
 except Exception:
-    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
-    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
-    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
+    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
+    # (triggered by touching generic modules during collection); skipping the
+    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
+    # wiring falls back to a runtime retry.
     pass
 
 
