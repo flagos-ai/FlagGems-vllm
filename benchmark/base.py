@@ -261,10 +261,10 @@ def do_bench_npu_per_call(fn, warmup=5, active=30):
     measurements and the alternatives (per-call ``torch.npu.Event``,
     wallclock) are in ``ascend/reports/20261130-timing.md``.
     """
+    import csv
     import shutil
     import tempfile
 
-    import pandas as pd
     import torch_npu
 
     prof_dir = tempfile.mkdtemp(prefix="flaggems_ascend_bench_")
@@ -299,16 +299,21 @@ def do_bench_npu_per_call(fn, warmup=5, active=30):
                     break
         if details is None:
             raise RuntimeError("profiler produced no kernel_details.csv")
-        rows = pd.read_csv(details)
-        if "Type" in rows.columns:
-            # L2-clearing ReduceSum rows only appear with clear_l2_cache=True.
-            rows = rows[
-                ~rows["Type"]
-                .astype(str)
-                .str.contains(r"^ReduceSum$", case=False, na=False)
-            ]
-        duration = pd.to_numeric(rows["Duration(us)"], errors="coerce").fillna(0.0)
-        return float(duration.sum()) / active / 1e3
+        total_us = 0.0
+        with open(details, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            if not reader.fieldnames or "Duration(us)" not in reader.fieldnames:
+                raise KeyError("Duration(us)")
+            has_type = "Type" in reader.fieldnames
+            for row in reader:
+                if has_type and (row.get("Type") or "").strip().lower() == "reducesum":
+                    # L2-clearing ReduceSum rows only appear with clear_l2_cache=True.
+                    continue
+                try:
+                    total_us += float(row.get("Duration(us)") or 0.0)
+                except ValueError:
+                    pass
+        return total_us / active / 1e3
     finally:
         shutil.rmtree(prof_dir, ignore_errors=True)
 

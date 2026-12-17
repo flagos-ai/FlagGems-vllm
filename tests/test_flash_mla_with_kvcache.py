@@ -46,6 +46,8 @@ def _native_api():
     elif flaggems_vllm.vendor_name in ("metax", "hygon"):
         from flash_mla import flash_mla_with_kvcache, get_mla_metadata
     else:
+        if not torch.cuda.is_available():
+            raise ImportError("CUDA is required for vLLM FlashMLA")
         from vllm.plugins import load_general_plugins
 
         # Bind the platform's native provider before importing the vLLM wrapper.

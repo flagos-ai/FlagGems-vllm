@@ -676,36 +676,53 @@ def _ascend_gdn_baseline_l2norm(x, eps=1e-6):
 
 @lru_cache(maxsize=1)
 def ascend_gdn_native_runtime():
-    """Load the standalone latest kernels without the 0.26 model worker."""
-    if os.environ.get("VLLM_PLUGINS") != "":
-        raise RuntimeError(
-            "The standalone GDN baseline requires VLLM_PLUGINS='' before Python starts"
-        )
+    """Load Ascend's native GDN kernels (CANN torch_npu ops, or standalone fla_npu)."""
     import torch_npu
-    from fla_npu.ops.ascendc import (
-        chunk_gated_delta_rule_fwd,
-        recurrent_gated_delta_rule,
-    )
-    from vllm_ascend.ops.gdn_attn_builder import (
-        _build_non_spec_chunked_prefill_metadata,
-    )
     from vllm_ascend.ops.triton.fused_gdn_gating import fused_gdn_gating_patch
     from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 
     torch_npu.npu.set_compile_mode(jit_compile=False)
     init_device_properties_triton()
+    if os.environ.get("VLLM_PLUGINS") == "":
+        try:
+            from fla_npu.ops.ascendc import (
+                chunk_gated_delta_rule_fwd,
+                recurrent_gated_delta_rule,
+            )
+            from vllm_ascend.ops.gdn_attn_builder import (
+                _build_non_spec_chunked_prefill_metadata,
+            )
+
+            return (
+                "fla_npu",
+                chunk_gated_delta_rule_fwd,
+                _ascend_gdn_baseline_l2norm,
+                fused_gdn_gating_patch,
+                _build_non_spec_chunked_prefill_metadata,
+                recurrent_gated_delta_rule,
+            )
+        except ImportError:
+            pass
+    try:
+        chunk_op = torch_npu.npu_chunk_gated_delta_rule
+        recurrent_op = torch_npu.npu_recurrent_gated_delta_rule
+    except AttributeError as exc:
+        raise RuntimeError(
+            "Ascend GDN baseline requires torch_npu native GDN ops or fla_npu"
+        ) from exc
     return (
-        chunk_gated_delta_rule_fwd,
+        "torch_npu",
+        chunk_op,
         _ascend_gdn_baseline_l2norm,
         fused_gdn_gating_patch,
-        _build_non_spec_chunked_prefill_metadata,
-        recurrent_gated_delta_rule,
+        None,
+        recurrent_op,
     )
 
 
 def prepare_ascend_gdn_decode_baseline(reference):
     """Native Ascend BF16 activations / FP32 state, including gating and QK norm."""
-    _, normalize_qk, gating, _, recurrent = ascend_gdn_native_runtime()
+    _, _, normalize_qk, gating, _, recurrent = ascend_gdn_native_runtime()
     mixed, a, b, a_log, bias, scale, state, out, indices, normalize = reference
     a, b = (tensor.to(torch.bfloat16) for tensor in (a, b))
     is_packed = not isinstance(mixed, tuple)
@@ -757,11 +774,37 @@ def prepare_ascend_gdn_decode_baseline(reference):
 
 def prepare_ascend_gdn_prefill_baseline(reference):
     """Native chunk metadata is constructed outside the timed public call."""
-    prefill, normalize_qk, _, build_metadata, _ = ascend_gdn_native_runtime()
+    backend, prefill, normalize_qk, _, build_metadata, _ = ascend_gdn_native_runtime()
     q, k, v, beta = (
         reference[name].to(torch.bfloat16) for name in ("q", "k", "v", "beta")
     )
     state = reference["initial_state"]
+    if backend == "torch_npu":
+        q_c = q.contiguous()
+        k_c = k.contiguous()
+        v_tnd = v.squeeze(0).contiguous()
+        g_tnd = reference["g"].squeeze(0).to(torch.float32).contiguous()
+        beta_tnd = beta.squeeze(0).to(v.dtype).contiguous()
+        actual_seq_lengths = torch.diff(reference["cu_seqlens"]).to(torch.int32)
+
+        def _run_torch_npu():
+            q_norm = normalize_qk(q_c).squeeze(0)
+            k_norm = normalize_qk(k_c).squeeze(0)
+            initial = state.to(torch.bfloat16)
+            output, final = prefill(
+                q_norm,
+                k_norm,
+                v_tnd,
+                beta=beta_tnd,
+                initial_state=initial,
+                actual_seq_lengths=actual_seq_lengths,
+                scale=q.shape[-1] ** -0.5,
+                g=g_tnd,
+            )
+            state.copy_(final.to(state.dtype))
+            return output.unsqueeze(0), state
+
+        return _run_torch_npu, (state,)
     boundaries = torch.tensor(reference["raw_cu_seqlens"], dtype=torch.int32)
     builder = SimpleNamespace(
         vllm_config=SimpleNamespace(
