@@ -31,6 +31,7 @@ NATIVE_UNAVAILABLE_REASON = None
 NATIVE_PROVENANCE = {}
 NATIVE_REASONS = {}
 _NATIVE_OPS = {}
+_NATIVE_ABI = {}
 _QUALIFICATION = {}
 _RESOLVED_DEVICE = None
 
@@ -288,6 +289,7 @@ def _resolve_native(device="cuda"):
     _RESOLVED_DEVICE = device_type
     _QUALIFICATION.clear()
     _NATIVE_OPS.clear()
+    _NATIVE_ABI.clear()
     NATIVE_REASONS.clear()
     NATIVE_PROVENANCE.clear()
     dispatch_key = torch._C._dispatch_key_for_device(device_type)
@@ -324,18 +326,38 @@ def _resolve_native(device="cuda"):
             op = getattr(torch.ops._C, name).default
             schema = op._schema
             names = [arg.name for arg in schema.arguments]
-            # vLLM 0.32 names the quantized ABI input q_in; older full-cache
-            # ABIs use q. Accept only this confirmed positional naming alias.
+            # The V4 native operator has two positional ABIs in supported
+            # vLLM releases. The legacy ABI omits q_head_padded, while the
+            # newer ABI includes it and may call the first input q_in.
             first_q = "q_in" if fmt == "v4" and names[:1] == ["q_in"] else "q"
             expected = [first_q, "kv"]
             if fmt == "fp8":
                 expected += ["q_fp8"]
             expected += ["k_cache", "slot_mapping", "position_ids", "cos_sin_cache"]
-            expected += {
-                "bf16": ["eps", "cache_block_size"],
-                "fp8": ["fp8_scale", "q_fp8_scale_inv", "eps", "cache_block_size"],
-                "v4": ["q_head_padded", "eps", "cache_block_size"],
-            }[fmt]
+            if fmt == "v4":
+                v4_tail = ["q_head_padded", "eps", "cache_block_size"]
+                legacy_v4_tail = ["eps", "cache_block_size"]
+                if names[: len(expected) + len(v4_tail)] == expected + v4_tail:
+                    expected += v4_tail
+                    _NATIVE_ABI[fmt] = "q_head_padded"
+                elif (
+                    names[: len(expected) + len(legacy_v4_tail)]
+                    == expected + legacy_v4_tail
+                ):
+                    expected += legacy_v4_tail
+                    _NATIVE_ABI[fmt] = "legacy"
+                else:
+                    raise ValueError(f"unexpected native schema: {schema}")
+            else:
+                expected += {
+                    "bf16": ["eps", "cache_block_size"],
+                    "fp8": [
+                        "fp8_scale",
+                        "q_fp8_scale_inv",
+                        "eps",
+                        "cache_block_size",
+                    ],
+                }[fmt]
             if names[: len(expected)] != expected:
                 raise ValueError(f"unexpected native schema: {schema}")
             extras = schema.arguments[len(expected) :]
@@ -374,6 +396,7 @@ def _resolve_native(device="cuda"):
             identity.update(
                 version=version("vllm"),
                 schema=str(schema),
+                abi=_NATIVE_ABI.get(fmt, "current"),
                 registration=registration,
                 binaries=extensions,
             )
@@ -409,17 +432,18 @@ def _native_composition(attn, kv, positions, slot_mapping, *, cache_backing=None
     )
     table = attn.rotary_emb.cos_sin_cache
     if fmt == "v4":
-        op(
+        args = [
             q,
             kv,
             cache.view(cache.shape[0], -1),
             slot_mapping,
             positions,
             table,
-            attn.padded_heads,
-            attn.eps,
-            block,
-        )
+        ]
+        if _NATIVE_ABI[fmt] == "q_head_padded":
+            args.append(attn.padded_heads)
+        args.extend((attn.eps, block))
+        op(*args)
     elif fmt == "bf16":
         op(
             q,
