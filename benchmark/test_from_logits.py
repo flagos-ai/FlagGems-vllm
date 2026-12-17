@@ -21,6 +21,7 @@ import flaggems_vllm
 from baseline import from_logits as baseline
 
 from . import base
+from .conftest import Config
 
 
 def _flaggems_from_logits(logits, cu_num_logits, num_sampled, max_num_kept, rows):
@@ -44,10 +45,16 @@ def _flaggems_from_logits(logits, cu_num_logits, num_sampled, max_num_kept, rows
 
 class FromLogitsBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = (
-        "scenario, workload, num_reqs, rows_per_request, active_slots, "
-        "active_reqs, max_num_kept, vocab, finite_ratio"
+        "logits, cu_num_logits, num_sampled_tokens, max_num_kept, rows_per_request"
     )
     DEFAULT_SHAPES = [workload.name for workload in baseline.WORKLOADS]
+    PARAM_NAMES = (
+        "logits",
+        "cu_num_logits",
+        "num_sampled_tokens",
+        "max_num_kept",
+        "rows_per_request",
+    )
 
     def __init__(self, torch_op):
         super().__init__(
@@ -109,18 +116,17 @@ class FromLogitsBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         for workload_name in self.shapes:
-            workload = baseline.PERF_CASES[workload_name]
+            self._workload_name = workload_name
             args, kwargs = baseline.build_inputs(
                 {"case": workload_name}, dtype, flaggems_vllm.device
             )
-            self._case = baseline.shape_detail(workload)
             yield (*args, kwargs)
 
     def record_shapes(self, *args, **kwargs):
-        return {
-            **self._case,
-            "inputs": super().record_shapes(*args, **kwargs),
-        }
+        detail = dict(zip(self.PARAM_NAMES, super().record_shapes(*args, **kwargs)))
+        if Config.base_data is not None:
+            detail["baseline_key"] = baseline.key_shape({"case": self._workload_name})
+        return detail
 
 
 @pytest.mark.from_logits
