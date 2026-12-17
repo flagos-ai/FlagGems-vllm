@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit(do_not_specialize=["num_tokens", "num_groups", "num_token_groups"])
-def _ple_gate_norm_kernel(
+def _ple_gate_kernel(
     key_ptr,
     value_ptr,
     hidden_ptr,
@@ -104,16 +104,16 @@ def _ple_gate_norm_kernel(
         tl.store(normed_ptr + out_offs, normed, mask=lmask)
 
 
-def launch_ple_gate_norm(
+def launch_ple_gate(
     key, query, value, key_weight, query_weight, conv_weight, gated, normalized, eps
 ):
-    logger.debug("GEMS_ASCEND PLE_GATE_NORM")
+    logger.debug("GEMS_ASCEND PLE_GATE")
     tokens, branches, hidden = key.shape
     block_t = 2
     # Match the measured 910C launch budget.
     token_groups = triton.cdiv(tokens, block_t)
     groups = min(48 // branches, token_groups)
-    _ple_gate_norm_kernel[(groups, branches)](
+    _ple_gate_kernel[(groups, branches)](
         key,
         value,
         query,

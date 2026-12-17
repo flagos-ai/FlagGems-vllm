@@ -1,18 +1,43 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import logging
 
 import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
 logger = logging.getLogger(__name__)
+
+# tle.range with loop_vectorize_factor needs Triton/FlagTree >= 3.6; the
+# Ascend 3.5.x toolchain ships a tle module without range, so the vectorized
+# loop is gated and falls back to a plain tl.range loop there.
+_HAS_TLE_RANGE = has_triton_tle_attrs(("range",), 3, 6, 0)
+if _HAS_TLE_RANGE:
+    import triton.experimental.tle.language as tle
+else:
+    tle = None
 
 
 # Widest N handled by the single-pass chunked kernel (chunks fit the 192KB
 # per-core unified buffer); wider rows use the two-pass loop kernel.
 _CHUNKED_N_MAX = 10240
 
-# Widest N handled by the 2-row block kernel (2 * N * 4B fp32 live values).
-_BM2_N_MAX = 6144
+# Widest N handled by the VF=2 row loop (2 * N * 4B fp32 live values).
+_ROW_VF2_N_MAX = 6144
 
 # Above this row count the grid is split finer (2x the vector cores) which
 # wins for very large batches.
@@ -69,6 +94,8 @@ def _gemma_rms_norm_kernel(
     C1: tl.constexpr,
     C2: tl.constexpr,
     EXACT0: tl.constexpr,
+    ROW_VF: tl.constexpr,
+    USE_TLE_RANGE: tl.constexpr,
 ):
     # One row per iteration; chunks C0(+C1)(+C2) tile the row exactly when
     # EXACT0, otherwise chunk 0 is next_pow2(N) and masked. Padded chunks
@@ -95,127 +122,64 @@ def _gemma_rms_norm_kernel(
     if C2 > 1:
         w2 = (1.0 + tl.load(w_ptr + o2, mask=m2, other=0.0).to(tl.float32)) * 1.0
 
-    for row_off in tl.range(0, rows, 1):
-        b = row_off * N
-        if EXACT0:
-            x0 = tl.load(x_ptr + b + o0).to(tl.float32)
-        else:
-            x0 = tl.load(x_ptr + b + o0, mask=m0, other=0.0).to(tl.float32)
-        ssq = tl.sum(x0 * x0)
-        if C1 > 1:
-            x1 = tl.load(x_ptr + b + o1, mask=m1, other=0.0).to(tl.float32)
-            ssq += tl.sum(x1 * x1)
-        if C2 > 1:
-            x2 = tl.load(x_ptr + b + o2, mask=m2, other=0.0).to(tl.float32)
-            ssq += tl.sum(x2 * x2)
-        rrms = tl.rsqrt(ssq / N + eps)
-        if EXACT0:
-            tl.store(y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty))
-        else:
-            tl.store(
-                y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty), mask=m0
-            )
-        if C1 > 1:
-            tl.store(
-                y_ptr + b + o1, (x1 * rrms * w1).to(y_ptr.dtype.element_ty), mask=m1
-            )
-        if C2 > 1:
-            tl.store(
-                y_ptr + b + o2, (x2 * rrms * w2).to(y_ptr.dtype.element_ty), mask=m2
-            )
-
-
-@triton.jit(do_not_specialize=["eps"])
-def _gemma_rms_norm_bm2_kernel(
-    y_ptr,
-    x_ptr,
-    w_ptr,
-    MAX_ROWS,
-    eps,
-    N_ROWS,
-    N,
-    C0: tl.constexpr,
-    C1: tl.constexpr,
-    C2: tl.constexpr,
-    EXACT0: tl.constexpr,
-):
-    # Two rows per iteration as a 2D block: doubles the outstanding loads and
-    # hides the cross-lane reduction latency; wins for large row counts.
-    pid = tl.program_id(0)
-    y_ptr += pid * N * N_ROWS
-    x_ptr += pid * N * N_ROWS
-    base_row = pid * N_ROWS
-    rows = min(base_row + N_ROWS, MAX_ROWS) - base_row
-
-    r = tl.arange(0, 2)
-    o0 = tl.arange(0, C0)
-    o1 = C0 + tl.arange(0, C1)
-    o2 = C0 + C1 + tl.arange(0, C2)
-    m0 = o0 < N
-    m1 = o1 < N
-    m2 = o2 < N
-    if EXACT0:
-        w0 = (1.0 + tl.load(w_ptr + o0).to(tl.float32)) * 1.0
+    if USE_TLE_RANGE:
+        for row_off in tle.range(0, rows, 1, loop_vectorize_factor=ROW_VF):
+            b = row_off * N
+            if EXACT0:
+                x0 = tl.load(x_ptr + b + o0).to(tl.float32)
+            else:
+                x0 = tl.load(x_ptr + b + o0, mask=m0, other=0.0).to(tl.float32)
+            ssq = tl.sum(x0 * x0)
+            if C1 > 1:
+                x1 = tl.load(x_ptr + b + o1, mask=m1, other=0.0).to(tl.float32)
+                ssq += tl.sum(x1 * x1)
+            if C2 > 1:
+                x2 = tl.load(x_ptr + b + o2, mask=m2, other=0.0).to(tl.float32)
+                ssq += tl.sum(x2 * x2)
+            rrms = tl.rsqrt(ssq / N + eps)
+            if EXACT0:
+                tl.store(y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty))
+            else:
+                tl.store(
+                    y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty), mask=m0
+                )
+            if C1 > 1:
+                tl.store(
+                    y_ptr + b + o1, (x1 * rrms * w1).to(y_ptr.dtype.element_ty), mask=m1
+                )
+            if C2 > 1:
+                tl.store(
+                    y_ptr + b + o2, (x2 * rrms * w2).to(y_ptr.dtype.element_ty), mask=m2
+                )
     else:
-        w0 = (1.0 + tl.load(w_ptr + o0, mask=m0, other=0.0).to(tl.float32)) * 1.0
-    if C1 > 1:
-        w1 = (1.0 + tl.load(w_ptr + o1, mask=m1, other=0.0).to(tl.float32)) * 1.0
-    if C2 > 1:
-        w2 = (1.0 + tl.load(w_ptr + o2, mask=m2, other=0.0).to(tl.float32)) * 1.0
-
-    for row_off in tl.range(0, rows, 2):
-        rb = row_off + r
-        rm = rb < rows
-        if EXACT0:
-            x0 = tl.load(
-                x_ptr + rb[:, None] * N + o0[None, :], mask=rm[:, None], other=0.0
-            ).to(tl.float32)
-        else:
-            x0 = tl.load(
-                x_ptr + rb[:, None] * N + o0[None, :],
-                mask=rm[:, None] & m0[None, :],
-                other=0.0,
-            ).to(tl.float32)
-        ssq = tl.sum(x0 * x0, axis=1)
-        if C1 > 1:
-            x1 = tl.load(
-                x_ptr + rb[:, None] * N + o1[None, :],
-                mask=rm[:, None] & m1[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            ssq += tl.sum(x1 * x1, axis=1)
-        if C2 > 1:
-            x2 = tl.load(
-                x_ptr + rb[:, None] * N + o2[None, :],
-                mask=rm[:, None] & m2[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            ssq += tl.sum(x2 * x2, axis=1)
-        rrms = tl.rsqrt(ssq / N + eps)
-        if EXACT0:
-            tl.store(
-                y_ptr + rb[:, None] * N + o0[None, :],
-                (x0 * rrms[:, None] * w0[None, :]).to(y_ptr.dtype.element_ty),
-                mask=rm[:, None],
-            )
-        else:
-            tl.store(
-                y_ptr + rb[:, None] * N + o0[None, :],
-                (x0 * rrms[:, None] * w0[None, :]).to(y_ptr.dtype.element_ty),
-                mask=rm[:, None] & m0[None, :],
-            )
-        if C1 > 1:
-            tl.store(
-                y_ptr + rb[:, None] * N + o1[None, :],
-                (x1 * rrms[:, None] * w1[None, :]).to(y_ptr.dtype.element_ty),
-                mask=rm[:, None] & m1[None, :],
-            )
-        if C2 > 1:
-            tl.store(
-                y_ptr + rb[:, None] * N + o2[None, :],
-                (x2 * rrms[:, None] * w2[None, :]).to(y_ptr.dtype.element_ty),
-                mask=rm[:, None] & m2[None, :],
-            )
+        for row_off in tl.range(0, rows, 1):
+            b = row_off * N
+            if EXACT0:
+                x0 = tl.load(x_ptr + b + o0).to(tl.float32)
+            else:
+                x0 = tl.load(x_ptr + b + o0, mask=m0, other=0.0).to(tl.float32)
+            ssq = tl.sum(x0 * x0)
+            if C1 > 1:
+                x1 = tl.load(x_ptr + b + o1, mask=m1, other=0.0).to(tl.float32)
+                ssq += tl.sum(x1 * x1)
+            if C2 > 1:
+                x2 = tl.load(x_ptr + b + o2, mask=m2, other=0.0).to(tl.float32)
+                ssq += tl.sum(x2 * x2)
+            rrms = tl.rsqrt(ssq / N + eps)
+            if EXACT0:
+                tl.store(y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty))
+            else:
+                tl.store(
+                    y_ptr + b + o0, (x0 * rrms * w0).to(y_ptr.dtype.element_ty), mask=m0
+                )
+            if C1 > 1:
+                tl.store(
+                    y_ptr + b + o1, (x1 * rrms * w1).to(y_ptr.dtype.element_ty), mask=m1
+                )
+            if C2 > 1:
+                tl.store(
+                    y_ptr + b + o2, (x2 * rrms * w2).to(y_ptr.dtype.element_ty), mask=m2
+                )
 
 
 @triton.jit(do_not_specialize=["eps"])
@@ -280,18 +244,18 @@ def gemma_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor
         if M <= CORES:
             # one program per row: no weight reuse to amortize
             grid, n_rows, num_warps = M, 1, 8
-            kernel = _gemma_rms_norm_kernel
+            row_vf = 1
         else:
             target = 2 * CORES if M >= _FINE_GRID_M else CORES
             n_rows = triton.cdiv(M, target)
             grid = triton.cdiv(M, n_rows)
-            if exact and N <= _BM2_N_MAX:
-                kernel = _gemma_rms_norm_bm2_kernel
+            if exact and N <= _ROW_VF2_N_MAX:
+                row_vf = 2
                 num_warps = 8
             else:
-                kernel = _gemma_rms_norm_kernel
+                row_vf = 1
                 num_warps = 4
-        kernel[(grid,)](
+        _gemma_rms_norm_kernel[(grid,)](
             out,
             x,
             w,
@@ -303,6 +267,8 @@ def gemma_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor
             C1=C1,
             C2=C2,
             EXACT0=exact,
+            ROW_VF=row_vf,
+            USE_TLE_RANGE=_HAS_TLE_RANGE,
             num_warps=num_warps,
             multibuffer=True,
             limit_auto_multi_buffer_only_for_local_buffer=False,

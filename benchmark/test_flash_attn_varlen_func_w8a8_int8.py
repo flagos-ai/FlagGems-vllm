@@ -364,10 +364,10 @@ def _varlen_bf16_baseline(bf16_args, int8_args):
 
         return flash_attn_varlen_func(
             *bf16_args[:3],
-            bf16_args[4],
-            bf16_args[6],
-            bf16_args[3],
-            bf16_args[5],
+            cu_seqlens_q=bf16_args[4],
+            cu_seqlens_k=bf16_args[6],
+            max_seqlen_q=bf16_args[3],
+            max_seqlen_k=bf16_args[5],
             dropout_p=bf16_args[9],
             softmax_scale=bf16_args[10],
             causal=bf16_args[11],
