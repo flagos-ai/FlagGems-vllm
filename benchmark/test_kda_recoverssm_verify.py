@@ -35,7 +35,7 @@ VLLM_NATIVE_VENDORS = {
 def _get_baseline_op():
     if VENDOR not in VLLM_NATIVE_VENDORS:
         return None
-    return native()
+    return _vllm_native_op()
 
 
 def _get_supported_dtypes():
@@ -91,7 +91,7 @@ def _native_module():
         return importlib.import_module("vllm.models.kimi_k3.nvidia.ops.recoverssm")
 
 
-def native():
+def _vllm_native_op():
     """Resolve the vendor-native callable, or return None if unavailable."""
 
     try:
@@ -104,7 +104,7 @@ def native():
 
 
 def _uses_block_cache():
-    op = native()
+    op = _vllm_native_op()
     if op is None:
         return False
     params = inspect.signature(op).parameters
@@ -120,7 +120,7 @@ def _record_kwargs(inputs, *, for_native):
     heads, key_dim = k.shape[2:]
     batch = inputs["state_indices"].numel()
     window = inputs["spec_query_len"]
-    native_op = native() if for_native else None
+    native_op = _vllm_native_op() if for_native else None
     if native_op is not None and _uses_block_cache():
         rows = inputs["checkpoint_state"].shape[0]
         shape = (rows, heads, window)
@@ -141,7 +141,7 @@ def _record_kwargs(inputs, *, for_native):
     return dict(records=records)
 
 
-def native_inputs(inputs):
+def _native_inputs(inputs):
     """Share read-only workload tensors and allocate independent native records."""
     kwargs = inputs.copy()
     for name in ("records", "correction_cache", "kg_cache", "out"):
@@ -186,7 +186,7 @@ EDGE_CASES = [
 PERF_CASES = PRODUCTION_CASES + EDGE_CASES
 
 
-def key_shape(binding):
+def _key_shape(binding):
     case = Case(*binding["case"])
     lb = "none" if case.lower_bound is None else f"{case.lower_bound:g}"
     return (
@@ -195,7 +195,7 @@ def key_shape(binding):
     )
 
 
-def build(
+def _build_inputs(
     case, dtype, device, state_dtype=torch.float32, *, vendor=None, for_native=False
 ):
     case = Case(*case)
@@ -284,7 +284,7 @@ class KDARecoverSSMVerifyBenchmark(base.GenericBenchmarkExcluse1D):
     def _input_fn(self, shape, dtype, device):
         case = self._cases[shape[0]]
         self.case = case
-        inputs = build(
+        inputs = _build_inputs(
             case,
             dtype,
             device,
@@ -296,7 +296,7 @@ class KDARecoverSSMVerifyBenchmark(base.GenericBenchmarkExcluse1D):
 
     def record_shapes(self, *args, **kwargs):
         return dict(
-            baseline_key=key_shape({"case": tuple(self.case)}),
+            baseline_key=_key_shape({"case": tuple(self.case)}),
             case=self.case.name,
             inputs=super().record_shapes(*args, **kwargs),
         )

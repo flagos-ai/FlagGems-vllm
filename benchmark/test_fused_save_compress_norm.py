@@ -274,7 +274,7 @@ class _VllmAscendFusedSaveCompressNorm:
         self._publish(latent_out, normalized, plan)
 
 
-def _resolve_ascend_baseline():
+def _ascend_vllm_op():
     try:
         from vllm.config import VllmConfig, set_current_vllm_config
         from vllm.model_executor.layers.layernorm import RMSNorm
@@ -293,7 +293,7 @@ def _resolve_ascend_baseline():
     )
 
 
-def _resolve_vllm_baseline():
+def _vllm_native_op():
     try:
         from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
             fused_save_compress_norm,
@@ -307,9 +307,9 @@ def _resolve_vllm_baseline():
 
 def _get_baseline_op():
     if VENDOR == "ascend":
-        return _resolve_ascend_baseline()
+        return _ascend_vllm_op()
     if VENDOR in VLLM_NATIVE_VENDORS:
-        return _resolve_vllm_baseline()
+        return _vllm_native_op()
     return None
 
 

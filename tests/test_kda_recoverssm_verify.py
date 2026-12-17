@@ -61,7 +61,7 @@ pytestmark = pytest.mark.skipif(
     not torch_device_fn.is_available(), reason="Accelerator required"
 )
 
-build = partial(bench_module.build, vendor=gems.vendor_name)
+build = partial(bench_module._build_inputs, vendor=gems.vendor_name)
 DTYPES = [torch.float16, torch.bfloat16]
 PRECISIONS = [
     pytest.param(torch.bfloat16, torch.float32, id="bf16_activation_fp32_state"),
@@ -159,7 +159,7 @@ def assert_records_match(case, inputs, records, ref_corr, written):
 
 
 def _native_op_or_skip():
-    op = bench_module.native()
+    op = bench_module._vllm_native_op()
     if op is None:
         pytest.skip("native baseline unavailable")
     return op
@@ -193,7 +193,7 @@ def test_native_against_torch_oracle(case, dtype, state_dtype):
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
 def test_gems_matches_native(case, dtype, state_dtype):
     gems_inputs = build(case, dtype, gems.device, state_dtype, for_native=True)
-    native_inputs = bench_module.native_inputs(gems_inputs)
+    native_inputs = bench_module._native_inputs(gems_inputs)
     checkpoint_before = gems_inputs["checkpoint_state"].clone()
 
     native_out = _native_op_or_skip()(**native_inputs)
