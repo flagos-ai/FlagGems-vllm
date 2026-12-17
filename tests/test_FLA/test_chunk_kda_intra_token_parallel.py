@@ -1,7 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-import importlib
 import itertools
 
 import pytest
@@ -354,20 +353,28 @@ def test_chunk_kda_intra_token_parallel_invalid(invalid):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.chunk_kda_fwd_intra_token_parallel
-def test_chunk_kda_intra_token_parallel_fla_reference(dtype, packed):
-    # Optional external cross-check; the independent oracle above is mandatory.
-    pytest.importorskip("fla")
-    native = importlib.import_module(
-        "fla.ops.kda.chunk_intra_token_parallel"
-    ).chunk_kda_fwd_intra_token_parallel
+def test_chunk_kda_intra_token_parallel_grouped_heads(dtype, packed):
     case = ((1, 17, 35) if packed else (65,), packed, 2, 6, 33, 64, 16)
-    args, cu, _ = _inputs(case, dtype)
-    q, k, g, beta, a, b = args
-    na, nb = a.clone(), b.clone()
-    native(q, k, g, beta, na, nb, 0.5, cu_seqlens=cu, use_graph=False)
-    op(*args, 0.5, cu_seqlens=cu)
-    for actual, expected in ((a, na), (b, nb)):
-        rtol, atol = TOLERANCES[actual.dtype]
-        torch.testing.assert_close(
-            actual, expected, rtol=rtol, atol=atol, equal_nan=True
-        )
+    _check(case, dtype, scale=0.5)
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "ascend", reason="Ascend grid limit")
+@pytest.mark.chunk_kda_fwd_intra_token_parallel
+def test_chunk_kda_intra_token_parallel_large_ascend_grid():
+    # One logical program per token exceeds the 16-bit physical launch limit.
+    tokens = 65536
+    q = torch.ones((1, tokens, 1, 1), device=flaggems_vllm.device)
+    g = torch.zeros_like(q)
+    beta = q.view(1, tokens, 1)
+    cu = torch.tensor([0, tokens // 2, tokens], device=q.device, dtype=torch.int32)
+    aqk = q.new_full((1, tokens, 1, 2), SENTINEL)
+    akk = q.new_full(q.shape, SENTINEL)
+    a, b = op(q, q, g, beta, aqk, akk, 0.5, cu, chunk_size=2, sub_chunk_size=1)
+    assert a is aqk and b is akk
+    expected = torch.full(a.shape, SENTINEL, dtype=a.dtype)
+    expected[:, ::2, :, 0] = 0.5
+    expected[:, 1::2, :, 1] = 0.5
+    torch.testing.assert_close(a.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        b.cpu(), torch.zeros(b.shape, dtype=b.dtype), rtol=0, atol=0
+    )

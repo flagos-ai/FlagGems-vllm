@@ -8,6 +8,8 @@ from consuming its own previous output.
 """
 
 import logging
+from functools import lru_cache
+from operator import itemgetter
 
 import torch
 import triton
@@ -19,14 +21,17 @@ from flaggems_vllm.ops.FLA.chunk_kda_with_fused_gate import (
     _CHUNK,
     _RCP_LN2,
     _SUBCHUNK,
+    _chunk_layout_args,
     _ckfg_gate,
     _ckfg_inter,
     _ckfg_intra,
     _ckfg_inverse,
     _ckfg_output,
     _ckfg_recompute,
-    _metadata,
-    _norm_kernel,
+    _gate_bias_args,
+    _metadata_expand,
+    _metadata_init,
+    _norm_rows,
     _stage_bench,
     _validate,
 )
@@ -35,21 +40,102 @@ from flaggems_vllm.utils import libentry, libtuner
 logger = logging.getLogger(__name__)
 
 
+@lru_cache(maxsize=128)
+def _stage_launchers(device, shape, n, dtypes, scale, norm, final):
+    # The cache stores compiled runners only, never tensors or stream handles.
+    return {}
+
+
+def _launch(stages, kernel, grid, **args):
+    if stages is None:
+        kernel[grid](**args)
+        return
+    cache, stream = stages
+    entry = cache.get(kernel)
+    if entry is None:
+        compiled, meta = kernel[grid](**args)
+        dims = grid(meta) if callable(grid) else grid
+        cache[kernel] = (
+            compiled[(dims + (1, 1))[:3]],
+            itemgetter(*kernel.arg_names),
+            meta,
+        )
+        return
+    run, ordered, meta = entry
+    run(*ordered({**args, **meta}), stream=stream)
+
+
+def _packed_chunks(stages, cu, t, n):
+    # Only the launch grid is reusable. Rebuild offsets and indices on device
+    # for every call, even if the same cu_seqlens tensor was passed previously.
+    chunks = triton.cdiv(t, _CHUNK)
+    nt = chunks + n
+    indices = cu.new_empty((nt, 2))
+    offsets = cu.new_empty((n + 1,))
+    _launch(
+        stages,
+        _metadata_init,
+        (1,),
+        CU=cu,
+        OFF=offsets,
+        IDX=indices,
+        N=n,
+        NT=nt,
+        SENTINEL=chunks + 1,
+        BN=triton.next_power_of_2(n),
+        BT=triton.next_power_of_2(nt),
+        num_warps=4,
+    )
+    _launch(
+        stages, _metadata_expand, (n,), CU=cu, OFF=offsets, IDX=indices, num_warps=1
+    )
+    return indices, offsets
+
+
 @libentry()
-@triton.heuristics(
-    {
-        "VARLEN": lambda a: a["cu_seqlens"] is not None,
-        "INITIAL": lambda a: a["h0"] is not None,
-        "FINAL": lambda a: a["ht"] is not None,
-    }
-)
+@triton.jit(do_not_specialize=["N"])
+def _ckfg_zero_matrices_ascend(Akk, Aqk, Ai, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < N
+    tl.store(Akk + i, 0, mask)
+    tl.store(Aqk + i, 0, mask)
+    tl.store(Ai + i, 0, mask)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["N", "K"])
+def _ckfg_prepare_ascend(
+    Q,
+    Keys,
+    QN,
+    KN,
+    Akk,
+    Aqk,
+    Ai,
+    N,
+    K,
+    BLOCK: tl.constexpr,
+    ROWS: tl.constexpr,
+    BT: tl.constexpr,
+):
+    _norm_rows(Q, QN, N, K, BLOCK, ROWS)
+    _norm_rows(Keys, KN, N, K, BLOCK, ROWS)
+    # Matrix rows follow the same flattened B/T/H order as Q and K.
+    i = tl.program_id(0) * ROWS * BT + tl.arange(0, ROWS * BT)
+    mask = i < N * BT
+    tl.store(Akk + i, 0, mask)
+    tl.store(Aqk + i, 0, mask)
+    tl.store(Ai + i, 0, mask)
+
+
+@libentry()
 @libtuner(
     configs=runtime.get_tuned_config("ckfg_state_ascend"),
     key=["T", "H", "K", "V", "BT"],
     use_cuda_graph=False,
     do_bench=_stage_bench,
 )
-@triton.jit(do_not_specialize=["chunk"])
+@triton.jit(do_not_specialize=["chunk", "T", "K", "V", "INITIAL", "FINAL"])
 def _ckfg_state_ascend(
     k,
     v,
@@ -63,17 +149,17 @@ def _ckfg_state_ascend(
     cu_seqlens,
     chunk_offsets,
     chunk,
-    T: tl.constexpr,
+    T,
     H: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
+    K,
+    V,
+    INITIAL,
+    FINAL,
     BT: tl.constexpr,
     CHUNKS: tl.constexpr,
     BV: tl.constexpr,
     BK: tl.constexpr,
-    VARLEN: tl.constexpr,
-    INITIAL: tl.constexpr,
-    FINAL: tl.constexpr,
+    VARLEN,
 ):
     iv, nh = tl.program_id(0), tl.program_id(1)
     seq, head = nh // H, nh % H
@@ -190,28 +276,80 @@ def chunk_kda_with_fused_gate(
             else:
                 copy_to(contiguous_copy(state, dtype=torch.float32), final)
         return (v, final)
-    if use_qk_l2norm_in_kernel:
-        qn, kn = (torch.empty_like(q), torch.empty_like(k))
-        for x, y in ((q, qn), (k, kn)):
-            _norm_kernel[lambda meta: (triton.cdiv(b * t * h, meta["ROWS"]),)](
-                x, y, b * t * h, dk, triton.next_power_of_2(dk)
-            )
-        q, k = (qn, kn)
     cu = contiguous_copy(cu_seqlens) if cu_seqlens is not None else None
+    stages = None
+    # FlagTree 3.5 runners accept the complete signature, including constexprs.
+    # A single state group keeps each stage's pointer types and grid invariant.
+    if (
+        t <= 8 * _CHUNK
+        and triton.__version__.startswith("3.5.")
+        and type(scale) is float
+        and type(use_qk_l2norm_in_kernel) is bool
+        and type(output_final_state) is bool
+    ):
+        inputs = (q, k, v, raw_g, beta, a, bias, state, cu)
+        if all(x is None or x.data_ptr() % 16 == 0 for x in inputs):
+            cache = _stage_launchers(
+                q.device,
+                (b, t, h, dk, dv),
+                n,
+                tuple(x.dtype if x is not None else None for x in inputs),
+                scale,
+                use_qk_l2norm_in_kernel,
+                output_final_state,
+            )
+            # Resolve the active stream once per call, including on cache hits.
+            driver = triton.runtime.driver.active
+            stages = cache, driver.get_current_stream(q.device.index)
+    matrix_shape = (b, t, h, _CHUNK)
+    akk = torch.empty(matrix_shape, dtype=torch.float32, device=q.device)
+    aqk = torch.empty_like(akk)
+    inverse = torch.empty(matrix_shape, dtype=k.dtype, device=q.device)
+    key_tile = max(64 if t <= 256 else 16, triton.next_power_of_2(dk))
+    if use_qk_l2norm_in_kernel:
+        qn, kn = torch.empty_like(q), torch.empty_like(k)
+        rows = 32
+        _launch(
+            stages,
+            _ckfg_prepare_ascend,
+            (triton.cdiv(b * t * h, rows),),
+            Q=q,
+            Keys=k,
+            QN=qn,
+            KN=kn,
+            Akk=akk,
+            Aqk=aqk,
+            Ai=inverse,
+            N=b * t * h,
+            K=dk,
+            BLOCK=key_tile,
+            ROWS=rows,
+            BT=_CHUNK,
+            num_warps=4,
+            num_stages=2,
+        )
+        q, k = qn, kn
+    else:
+        _ckfg_zero_matrices_ascend[(triton.cdiv(akk.numel(), 512),)](
+            akk, aqk, inverse, akk.numel(), 512, num_warps=4, num_stages=2
+        )
     if cu is None:
         indices, offsets = (None, None)
         nt = triton.cdiv(t, _CHUNK)
     else:
-        indices, offsets = _metadata(cu, t, q.device)
+        indices, offsets = _packed_chunks(stages, cu, t, n)
         nt = indices.shape[0]
+    packing = _chunk_layout_args(cu, indices, q.device)
     gate = torch.empty(q.shape, dtype=torch.float32, device=q.device)
-    _ckfg_gate[lambda meta: (triton.cdiv(dk, meta["BD"]), nt, b * h)](
+    _launch(
+        stages,
+        _ckfg_gate,
+        lambda meta: (triton.cdiv(dk, meta["BD"]), nt, b * h),
         g=raw_g,
         A=a,
         y=gate,
-        g_bias=bias,
-        cu_seqlens=cu,
-        chunk_indices=indices,
+        **_gate_bias_args(bias, a),
+        **packing,
         cumsum_scale=_RCP_LN2,
         beta=1.0,
         threshold=20.0,
@@ -220,9 +358,6 @@ def chunk_kda_with_fused_gate(
         D=dk,
         BT=_CHUNK,
     )
-    matrix_shape = (b, t, h, _CHUNK)
-    akk = fill(torch.empty(matrix_shape, dtype=torch.float32, device=q.device), 0)
-    aqk = fill(torch.empty_like(akk), 0)
     common = dict(
         q=q,
         k=k,
@@ -231,22 +366,28 @@ def chunk_kda_with_fused_gate(
         A=akk,
         Aqk=aqk,
         scale=scale,
-        cu_seqlens=cu,
-        chunk_indices=indices,
+        **packing,
         T=t,
         H=h,
         K=dk,
         BT=_CHUNK,
         BC=_SUBCHUNK,
     )
-    _ckfg_inter[nt, 16, b * h](**common, NC=4)
-    _ckfg_intra[nt, 4, b * h](**common, BK=max(triton.next_power_of_2(dk), 16))
-    inverse = fill(torch.empty(matrix_shape, dtype=k.dtype, device=q.device), 0)
-    _ckfg_inverse[nt, b * h](
+    _launch(stages, _ckfg_inter, (nt, 16, b * h), **common, NC=4)
+    _launch(
+        stages,
+        _ckfg_intra,
+        (nt, 4, b * h),
+        **common,
+        BK=key_tile,
+    )
+    _launch(
+        stages,
+        _ckfg_inverse,
+        (nt, b * h),
         A=akk,
         Ai=inverse,
-        cu_seqlens=cu,
-        chunk_indices=indices,
+        **packing,
         T=t,
         H=h,
         BT=_CHUNK,
@@ -254,7 +395,10 @@ def chunk_kda_with_fused_gate(
         DOT_PRECISION="ieee",
     )
     w, u, kg = (torch.empty_like(k), torch.empty_like(v), torch.empty_like(k))
-    _ckfg_recompute[nt, b * h](
+    _launch(
+        stages,
+        _ckfg_recompute,
+        (nt, b * h),
         q=None,
         k=k,
         qg=None,
@@ -265,8 +409,7 @@ def chunk_kda_with_fused_gate(
         u=u,
         A=inverse,
         gk=gate,
-        cu_seqlens=cu,
-        chunk_indices=indices,
+        **packing,
         T=t,
         H=h,
         K=dk,
@@ -285,10 +428,9 @@ def chunk_kda_with_fused_gate(
         v_new=v_new,
         gk=gate,
         h=history,
-        h0=state,
-        ht=final,
-        cu_seqlens=cu,
-        chunk_offsets=offsets,
+        cu_seqlens=packing["cu_seqlens"],
+        chunk_offsets=packing["chunk_indices"] if offsets is None else offsets,
+        VARLEN=cu is not None,
         T=t,
         H=h,
         K=dk,
@@ -296,32 +438,49 @@ def chunk_kda_with_fused_gate(
         BT=_CHUNK,
     )
     state_grid = lambda meta: (triton.cdiv(dv, meta["BV"]), n * h)
-    buffers = tuple(
-        (
+    total_chunks = triton.cdiv(t, _CHUNK)
+    # Reuse static unrolls across adjacent chunk counts. The kernel masks the tail.
+    state_chunks = min(8, max(2, triton.next_power_of_2(total_chunks)))
+    # A single group owns the complete sequence. Its FP32 carry can be
+    # written directly to final without allocating ping-pong buffers.
+    single_group = total_chunks <= state_chunks
+    if single_group and final is not None:
+        buffers = (final,)
+    else:
+        buffers = tuple(
             torch.empty((n, h, dv, dk), dtype=torch.float32, device=q.device)
-            for _ in range(2)
+            for _ in range(1 if single_group else 2)
         )
-    )
-    state_chunks = min(8, triton.cdiv(t, _CHUNK))
-    for chunk in range(0, triton.cdiv(t, _CHUNK), state_chunks):
+    for chunk in range(0, total_chunks, state_chunks):
         group = chunk // state_chunks
-        state_args["h0"] = state if group == 0 else buffers[(group - 1) % 2]
-        _ckfg_state_ascend[state_grid](
+        current = buffers[group % 2]
+        previous = state if group == 0 else buffers[(group - 1) % 2]
+        _launch(
+            stages,
+            _ckfg_state_ascend,
+            state_grid,
             **state_args,
-            S=buffers[group % 2],
+            # These pointers are only dereferenced under their respective flags.
+            h0=current if previous is None else previous,
+            ht=current if final is None else final,
+            S=current,
+            INITIAL=previous is not None,
+            FINAL=not single_group and final is not None,
             chunk=chunk,
             CHUNKS=state_chunks,
-            BK=max(16, triton.next_power_of_2(dk)),
+            BK=key_tile,
         )
-    _ckfg_output[lambda meta: (triton.cdiv(dv, meta["BV"]), nt, b * h)](
+    _launch(
+        stages,
+        _ckfg_output,
+        lambda meta: (triton.cdiv(dv, meta["BV"]), nt, b * h),
         q=q,
         v=v_new,
         g=gate,
         h=history,
         o=v,
         A=aqk,
-        cu_seqlens=cu,
-        chunk_indices=indices,
+        **packing,
         scale=scale,
         T=t,
         H=h,

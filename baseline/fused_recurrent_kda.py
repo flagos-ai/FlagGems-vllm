@@ -3,6 +3,7 @@
 """Native vLLM KDA decode workloads and full state/reset signatures."""
 
 import math
+from importlib import import_module
 from typing import NamedTuple
 
 import torch
@@ -40,19 +41,60 @@ PERF_CASES = [
 ]
 
 
+# Which implementation ``native()`` resolved: "ascendc", a module name, or None.
+_NATIVE_KIND = None
+# AscendC recurrent_kda is compiled for bfloat16 only on Ascend 910B (see the
+# shipped kernel/ascend910b/recurrent_kda variants); fp16/fp32 launches fail at
+# tiling time with 161002.
+_ASCENDC_DTYPES = (torch.bfloat16,)
+
+
+def _resolve_native():
+    if __package__:
+        from . import native_api
+
+        return native_api.fused_recurrent_kda()
+
+    # The NVIDIA collector imports this file by stem without the Gems package.
+    for module in (
+        "vllm.model_executor.layers.fla.ops.kda",
+        "vllm.third_party.flash_linear_attention.ops.kda",
+    ):
+        try:
+            fn = getattr(import_module(module), OP_NAME)
+        except (ImportError, AttributeError):
+            continue
+        if callable(fn) and not getattr(fn, "__module__", "").startswith(
+            "flaggems_vllm"
+        ):
+            return fn, module
+    return None, None
+
+
 def native():
-    global NATIVE_UNAVAILABLE_REASON
-    try:
-        from vllm.model_executor.layers.fla.ops.kda import fused_recurrent_kda
-    except (ImportError, AttributeError) as exc:
-        NATIVE_UNAVAILABLE_REASON = repr(exc)
+    global NATIVE_UNAVAILABLE_REASON, _NATIVE_KIND
+    fn, source = _resolve_native()
+    if fn is None:
+        NATIVE_UNAVAILABLE_REASON = "no native fused_recurrent_kda for this platform"
+        _NATIVE_KIND = None
         return None
     NATIVE_UNAVAILABLE_REASON = None
-    return fused_recurrent_kda
+    if source != "fla_npu.ops.ascendc":
+        _NATIVE_KIND = source
+        return fn
+    # The AscendC kernel needs the seq-first layout and reports the state as
+    # [.., V, K], which is the layout this benchmark's inputs already use.
+    _NATIVE_KIND = "ascendc"
+
+    def _ascendc_native(**kwargs):
+        return fn(**kwargs, layout="BSND", state_v_first=True, output_final_state=True)
+
+    return _ascendc_native
 
 
 def grid():
-    return [{"case": case} for case in PERF_CASES]
+    # The collector embeds repr(binding) in a fresh script without a Case import.
+    return [{"case": tuple(case)} for case in PERF_CASES]
 
 
 def key_shape(binding):
@@ -65,6 +107,11 @@ def build_inputs(binding, dtype, device):
 
 def unsupported_reason(binding, dtype):
     case = Case(*binding["case"])
+    if _NATIVE_KIND == "ascendc" and dtype not in _ASCENDC_DTYPES:
+        return (
+            "AscendC recurrent_kda ships bfloat16 kernels only on this part, "
+            f"so {dtype} cannot launch (aclnn returns 161002)"
+        )
     if case.key_dim != case.value_dim:
         return "Native vLLM 0.24.0 allocates output as empty_like(k), requiring K=V"
     if case.key_dim & (case.key_dim - 1):

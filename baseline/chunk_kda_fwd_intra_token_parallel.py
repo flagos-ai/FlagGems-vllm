@@ -37,19 +37,35 @@ _WORKLOADS = (
 )
 
 
+def _load_native(module_name):
+    op = getattr(importlib.import_module(module_name), OP_NAME)
+    if not callable(op):
+        raise TypeError(f"{module_name}.{OP_NAME} is not callable")
+    return op
+
+
 def native():
-    """Return the exact upstream FLA suboperator, or None if unavailable."""
+    """Prefer external FLA, then its vLLM Kimi K3 port on NVIDIA."""
     global NATIVE_UNAVAILABLE_REASON
+    NATIVE_UNAVAILABLE_REASON = None
     try:
-        module = importlib.import_module("fla.ops.kda.chunk_intra_token_parallel")
-    except ImportError as exc:
-        NATIVE_UNAVAILABLE_REASON = repr(exc)
-        return None
-    op = getattr(module, OP_NAME, None)
-    NATIVE_UNAVAILABLE_REASON = (
-        None if callable(op) else f"{module.__name__}.{OP_NAME} absent"
-    )
-    return op if callable(op) else None
+        return _load_native("fla.ops.kda.chunk_intra_token_parallel")
+    except (ImportError, AttributeError, TypeError) as exc:
+        fla_reason = repr(exc)
+
+    try:
+        from triton.runtime import driver
+
+        backend = driver.active.get_current_target().backend
+        if backend == "cuda":
+            return _load_native(
+                "vllm.models.kimi_k3.nvidia.ops.third_party.kda.chunk_intra_token_parallel"
+            )
+        kimi_reason = f"requires NVIDIA CUDA (Triton backend={backend})"
+    except (ImportError, AttributeError, TypeError, RuntimeError) as exc:
+        kimi_reason = repr(exc)
+    NATIVE_UNAVAILABLE_REASON = f"FLA: {fla_reason}; vLLM Kimi K3: {kimi_reason}"
+    return None
 
 
 def grid():
@@ -103,6 +119,8 @@ def build_inputs(binding, dtype, device):
         for length in lengths:
             boundaries.append(boundaries[-1] + length)
         cu = torch.tensor(boundaries, device=device, dtype=torch.int64)
+    # Both implementations default to eager execution. Older FLA builds do
+    # not expose a use_graph keyword.
     return (
         q.to(dtype).contiguous(),
         k.to(dtype).contiguous(),
@@ -111,7 +129,7 @@ def build_inputs(binding, dtype, device):
         aqk,
         akk,
         128**-0.5,
-    ), {"cu_seqlens": cu, "chunk_size": 64, "sub_chunk_size": 16, "use_graph": False}
+    ), {"cu_seqlens": cu, "chunk_size": 64, "sub_chunk_size": 16}
 
 
 def key_shape(binding):

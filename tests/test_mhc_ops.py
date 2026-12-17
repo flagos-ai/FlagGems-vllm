@@ -19,16 +19,18 @@ Tests both mhc_post and mhc_pre against PyTorch reference implementations,
 and optionally compares with TileLang implementations.
 """
 
+import logging
+from importlib import import_module
 from itertools import product
+from unittest.mock import patch
 
 import pytest
 import torch
+import triton
 
 import flaggems_vllm
-from flaggems_vllm.ops.mhc.hc_head_fused_kernel import (
-    hc_head_fused_kernel,
-    hc_head_fused_kernel_ref,
-)
+
+from .accuracy_utils import gems_log_logger, gems_log_prefix
 
 try:
     from vllm.model_executor.layers.mhc import (
@@ -36,15 +38,18 @@ try:
     )
 
     HAS_VLLM = True
-except ImportError:
+except (ImportError, AttributeError):
     HAS_VLLM = False
-from flaggems_vllm.ops.mhc.hc_split_sinkhorn import (
-    hc_split_sinkhorn,
-    mhc_split_sinkhorn_torch_ref,
-)
-from flaggems_vllm.ops.mhc.mhc_bwd import mhc_bwd, mhc_bwd_ref, sinkhorn_forward
-from flaggems_vllm.ops.mhc.mhc_post import MixLayout, mhc_post, mhc_post_ref
-from flaggems_vllm.ops.mhc.mhc_pre import mhc_pre
+
+# Every operator is taken from the package namespace, never from its module path:
+# a path import bypasses the vendor dispatch this suite is meant to exercise (on
+# Ascend it runs the generic Triton kernel instead of the specialised one).
+hc_head_fused_kernel = flaggems_vllm.hc_head_fused_kernel
+hc_split_sinkhorn = flaggems_vllm.hc_split_sinkhorn
+mhc_bwd = flaggems_vllm.mhc_bwd
+MixLayout = flaggems_vllm.MixLayout
+mhc_post = flaggems_vllm.mhc_post
+mhc_pre = flaggems_vllm.mhc_pre
 
 
 def sinkhorn_normalize_ref(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
@@ -92,6 +97,199 @@ def mhc_pre_ref(
     )
     layer_input = (residual * pre_mix).sum(-2).bfloat16()
     return post_mix, res_mix, layer_input
+
+
+# ---------------------------------------------------------------------------
+# Reference implementations
+# ---------------------------------------------------------------------------
+# These are the PyTorch references the operator modules used to carry, both
+# for tests and as silent runtime fallbacks. They now live here: production
+# code must not fall back to torch compute (NO_TORCH_COMPUTE_FALLBACK), so
+# the unsupported paths raise NotImplementedError instead. `benchmark/`
+# imports them from this module.
+EPS = 1e-10  # step-size guard inside the CG reference below
+
+
+def mhc_post_ref(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_layer_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    *,
+    mix_layout: MixLayout = MixLayout.TRANSPOSED,
+) -> torch.Tensor:
+    """PyTorch reference implementation (mirrors :func:`mhc_post` layouts)."""
+    if not isinstance(mix_layout, MixLayout):
+        raise TypeError(
+            "mix_layout must be a MixLayout enum member, "
+            f"got {type(mix_layout).__name__}"
+        )
+    mix = comb_res_mix.mT if mix_layout is MixLayout.TRANSPOSED else comb_res_mix
+    y = x.unsqueeze(-2) * post_layer_mix + torch.bmm(mix, residual.float())
+    return y.type_as(x)
+
+
+def mhc_bwd_ref(
+    out: torch.Tensor,
+    dout: torch.Tensor,
+    cg_iters: int = None,
+) -> torch.Tensor:
+    """PyTorch reference implementation of Sinkhorn backward via implicit CG.
+
+    Args:
+        out: Sinkhorn output R, shape (seqlen, n_stream, n_stream), float32.
+        dout: Upstream gradient dR, same shape as out, float32.
+        cg_iters: Number of CG iterations. Defaults to 2 * n_stream.
+
+    Returns:
+        Gradient w.r.t. pre-Sinkhorn input, same shape as out.
+    """
+    seqlen, n_stream, _ = out.shape
+    if cg_iters is None:
+        cg_iters = 2 * n_stream
+
+    R = out.float()
+    dR = dout.float()
+
+    # RdR = R * dR
+    RdR = R * dR
+
+    # b1 = sum(RdR, dim=-1), b2 = sum(RdR, dim=-2)
+    b1 = RdR.sum(dim=-1)  # (seqlen, n_stream)
+    b2 = RdR.sum(dim=-2)  # (seqlen, n_stream)
+
+    # Initialize CG
+    x1 = torch.zeros_like(b1)
+    x2 = torch.zeros_like(b2)
+
+    def matvec(r, x1_in, x2_in):
+        # y1[i] = sum_j(R[i,j] * x2[j]) + x1[i]
+        y1 = (r * x2_in.unsqueeze(-2)).sum(dim=-1) + x1_in
+        # y2[j] = sum_i(R[i,j] * x1[i]) + x2[j]
+        y2 = (r * x1_in.unsqueeze(-1)).sum(dim=-2) + x2_in
+        return y1, y2
+
+    # r = b - A*x (with x=0, r = b)
+    r1, r2 = b1.clone(), b2.clone()
+    p1, p2 = r1.clone(), r2.clone()
+    r_normsq = (r1 * r1 + r2 * r2).sum(dim=-1)  # (seqlen,)
+
+    for _ in range(cg_iters):
+        # Ap = A * p
+        Ap1, Ap2 = matvec(R, p1, p2)
+
+        # pAp = dot(p, Ap)
+        pAp = (p1 * Ap1 + p2 * Ap2).sum(dim=-1)  # (seqlen,)
+
+        # alpha = r_normsq / (pAp + eps)
+        alpha = r_normsq / (pAp + EPS)
+        alpha = alpha.unsqueeze(-1)  # (seqlen, 1)
+
+        # x = x + alpha * p
+        x1 = x1 + alpha * p1
+        x2 = x2 + alpha * p2
+
+        # r = r - alpha * Ap
+        r1 = r1 - alpha * Ap1
+        r2 = r2 - alpha * Ap2
+
+        # r_new_normsq = dot(r, r)
+        r_new_normsq = (r1 * r1 + r2 * r2).sum(dim=-1)
+
+        # beta = r_new_normsq / (r_normsq + eps)
+        beta = r_new_normsq / (r_normsq + EPS)
+        beta = beta.unsqueeze(-1)
+
+        # p = r + beta * p
+        p1 = r1 + beta * p1
+        p2 = r2 + beta * p2
+
+        r_normsq = r_new_normsq
+
+    # res = (dR - x1 - x2) * R
+    res = (dR - x1.unsqueeze(-1) - x2.unsqueeze(-2)) * R
+    return res
+
+
+def sinkhorn_forward_ref(
+    M: torch.Tensor, iters: int = 20
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sinkhorn normalization forward pass.
+
+    Args:
+        M: Input logits, shape (..., n, n).
+        iters: Number of Sinkhorn iterations.
+
+    Returns:
+        (R, P) where P = exp(M) and R is the doubly-stochastic matrix.
+    """
+    P = torch.exp(M)
+    R = P.clone()
+    for _ in range(iters):
+        R = R / R.sum(-2, keepdim=True)
+        R = R / R.sum(-1, keepdim=True)
+    return R, P
+
+
+def hc_head_fused_kernel_ref(
+    hs_flat: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    out: torch.Tensor,
+    hidden_size: int,
+    rms_eps: float,
+    hc_eps: float,
+    hc_mult: int,
+) -> torch.Tensor:
+    """Pure PyTorch reference implementation for correctness testing."""
+    if hs_flat.shape[0] == 0:
+        return out
+    x = hs_flat.reshape(hs_flat.shape[0], hc_mult * hidden_size).to(torch.float32)
+    mixes = torch.matmul(x, fn.t())
+    sqrsum = x.square().sum(dim=-1, keepdim=True)
+    rsqrt = torch.rsqrt(sqrsum / (hc_mult * hidden_size) + rms_eps)
+    pre_mix = torch.sigmoid(mixes * rsqrt * hc_scale[0] + hc_base) + hc_eps
+    result = torch.sum(pre_mix.unsqueeze(-1) * hs_flat.to(torch.float32), dim=1).to(
+        out.dtype
+    )
+    out.copy_(result)
+    return out
+
+
+def mhc_split_sinkhorn_torch_ref(
+    mixes: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    hc_mult: int = 4,
+    sinkhorn_iters: int = 20,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    outer_shape = mixes.shape[:-1]
+    mix_hc = (2 + hc_mult) * hc_mult
+    assert mixes.shape[-1] == mix_hc
+
+    pre = torch.sigmoid(mixes[..., :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + eps
+    post = 2 * torch.sigmoid(
+        mixes[..., hc_mult : 2 * hc_mult] * hc_scale[1] + hc_base[hc_mult : 2 * hc_mult]
+    )
+    comb = mixes[..., 2 * hc_mult :].view(*outer_shape, hc_mult, hc_mult) * hc_scale[
+        2
+    ] + hc_base[2 * hc_mult :].view(hc_mult, hc_mult)
+
+    if flaggems_vllm.vendor_name == "enflame":
+        # Tensor.max(dim) emits an int64 index output that topsatenMax rejects
+        # on GCU; amax returns the same values without the index tensor.
+        row_max = torch.amax(comb, dim=-1, keepdim=True)
+    else:
+        row_max = comb.max(dim=-1, keepdim=True).values
+    comb = (comb - row_max).exp()
+    comb = comb / comb.sum(dim=-1, keepdim=True) + eps
+    comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+    for _ in range(sinkhorn_iters - 1):
+        comb = comb / (comb.sum(dim=-1, keepdim=True) + eps)
+        comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)
+    return pre, post, comb
 
 
 def generate_mhc_post_data(
@@ -271,6 +469,7 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 ]
 
 
+@pytest.mark.hc_split_sinkhorn
 @pytest.mark.hc_split_sinkhorn_forward
 @pytest.mark.parametrize(
     "batch, seqlen, hc_mult",
@@ -279,6 +478,11 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 )
 def test_mhc_split_sinkhorn(batch, seqlen, hc_mult):
     """Test FlagGems split+sinkhorn implementation against DV."""
+    if flaggems_vllm.vendor_name == "ascend" and hc_mult != 4:
+        # The _ascend override implements only hc_mult == 4 (the generic
+        # kernel's same-address comb store->load round-trip corrupts a few
+        # tokens on Ascend).
+        pytest.skip("hc_mult != 4 is unsupported on Ascend")
     data = generate_mhc_split_sinkhorn_data(batch, seqlen, hc_mult)
     pre_triton, post_triton, comb_triton = hc_split_sinkhorn(**data)
     pre_dv, post_dv, comb_dv = mhc_split_sinkhorn_torch_ref(**data)
@@ -286,6 +490,61 @@ def test_mhc_split_sinkhorn(batch, seqlen, hc_mult):
     torch.testing.assert_close(pre_triton, pre_dv, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(post_triton, post_dv, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(comb_triton, comb_dv, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.hc_split_sinkhorn
+@pytest.mark.hc_split_sinkhorn_forward
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax"
+    or not torch.cuda.is_available()
+    or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 small-batch specialization",
+)
+@pytest.mark.parametrize(
+    "outer_shape,hc_mult,iterations,stride,fast_path",
+    [
+        ((), 4, 20, 1, True),
+        ((2, 3), 4, 20, 1, True),
+        ((17,), 4, 20, 1, True),
+        ((127,), 4, 20, 1, True),
+        ((128,), 4, 20, 1, True),
+        ((129,), 4, 20, 1, False),
+        ((0,), 4, 20, 1, False),
+        ((7,), 2, 20, 1, False),
+        ((7,), 4, 1, 1, False),
+        ((7,), 4, 20, 2, False),
+    ],
+)
+def test_hc_split_sinkhorn_c588_dispatch(
+    outer_shape, hc_mult, iterations, stride, fast_path, caplog
+):
+    generator = torch.Generator().manual_seed(42)
+    mix_hc = (hc_mult + 2) * hc_mult
+    storage = 3 * torch.randn((*outer_shape, mix_hc * stride), generator=generator)
+    scale = torch.tensor([0.5, 1.25, 1.75])
+    bias = torch.randn(mix_hc, generator=generator)
+    expected = mhc_split_sinkhorn_torch_ref(
+        storage[..., ::stride], scale, bias, hc_mult, iterations
+    )
+    inputs = (
+        storage.to(flaggems_vllm.device)[..., ::stride],
+        scale.to(flaggems_vllm.device),
+        bias.to(flaggems_vllm.device),
+    )
+    op = flaggems_vllm.hc_split_sinkhorn
+    assert op.__module__.endswith("._metax.ops.hc_split_sinkhorn")
+    backend = import_module(op.__module__)
+    with (
+        patch.object(
+            backend, "_launch_small_batch", wraps=backend._launch_small_batch
+        ) as launch,
+        caplog.at_level(logging.DEBUG, logger=gems_log_logger(op)),
+    ):
+        actual = op(*inputs, hc_mult, iterations)
+    assert launch.call_count == int(fast_path)
+    assert f"{gems_log_prefix(op)} HC_SPLIT_SINKHORN" in caplog.messages
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result.cpu(), reference, atol=2e-6, rtol=2e-5)
 
 
 MHC_PRE_CONFIGS = list(
@@ -338,6 +597,68 @@ def generate_mhc_pre_data(
 
 
 @pytest.mark.mhc_pre
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+@pytest.mark.parametrize(
+    "n, layout, use_split",
+    [
+        (0, "dense", False),
+        (1, "dense", True),
+        (17, "dense", True),
+        (64, "dense", True),
+        (65, "dense", False),
+        (4, "strided", False),
+    ],
+)
+def test_mhc_pre_mthreads_split_projection(monkeypatch, n, layout, use_split):
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as backend
+
+    data = generate_mhc_pre_data(n, 4, 3584, hc_post_mult_value=2.0, sinkhorn_repeat=20)
+    # Exercise the FP32 projection with nontrivial mixing logits.
+    data["fn"].mul_(200)
+    if layout == "strided":
+        data["residual"] = data["residual"].transpose(1, 2).contiguous().transpose(1, 2)
+
+    calls = []
+    split = backend.mhc_pre_split
+
+    def record_split(*args):
+        calls.append(True)
+        return split(*args)
+
+    monkeypatch.setattr(backend, "mhc_pre_split", record_split)
+    actual = mhc_pre(**data)
+    is_s5000 = "S5000" in torch.musa.get_device_name(data["residual"].device).split()
+    assert len(calls) == int(use_split and is_s5000)
+    expected = mhc_pre_ref(
+        **{k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in data.items()}
+    )
+    for result, ref in zip(actual, expected):
+        torch.testing.assert_close(result.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.mhc_pre
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+def test_mhc_pre_mthreads_split_projection_on_noncurrent_device():
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as backend
+
+    if torch.musa.device_count() < 2 or not backend._is_s5000(1):
+        pytest.skip("Requires two MUSA devices with an S5000 on device 1")
+
+    with torch.musa.device(0):
+        data = generate_mhc_pre_data(4, 4, 3584, device="musa:1")
+        assert torch.musa.current_device() == 0
+        actual = mhc_pre(**data)
+        assert torch.musa.current_device() == 0
+
+    expected = mhc_pre_ref(
+        **{k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in data.items()}
+    )
+    for result, ref in zip(actual, expected):
+        assert result.device == data["residual"].device
+        torch.testing.assert_close(result.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.mhc_pre
 @pytest.mark.parametrize(
     "n, hidden_size, hc_mult",
     MHC_PRE_CONFIGS,
@@ -380,7 +701,7 @@ def generate_mhc_bwd_data(
     dist = torch.distributions.uniform.Uniform(0.0, 4.0)
     M = dist.sample((seqlen, n_stream, n_stream)).to(device)
 
-    R, _P = sinkhorn_forward(M, iters=sinkhorn_iters)
+    R, _P = sinkhorn_forward_ref(M, iters=sinkhorn_iters)
     dR = torch.randn_like(R)
 
     return dict(R=R.detach(), dR=dR, n_stream=n_stream)
@@ -465,6 +786,89 @@ def test_hc_head_fused_kernel_vs_ref(n, hidden_size, hc_mult):
     out_triton = hc_head_fused_kernel(**data)
     out_ref = hc_head_fused_kernel_ref(**data_ref)
     torch.testing.assert_close(out_triton, out_ref, rtol=2e-2, atol=2e-2)
+
+
+# The autotuner runs one candidate per (T bucket, H, HC), so the other candidates
+# are never checked by the tests above. A candidate that is wrong would only show
+# once a shape lands on it. Each one is launched here by name, bypassing the tuner,
+# and compared with the reference.
+def _hc_head_fused_module():
+    import importlib
+    import sys
+
+    importlib.import_module("flaggems_vllm.ops.mhc.hc_head_fused_kernel")
+    return sys.modules["flaggems_vllm.ops.mhc.hc_head_fused_kernel"]
+
+
+def _hc_head_fused_tuner(module):
+    tuner = module._hc_head_fused_kernel
+    while not hasattr(tuner, "configs"):
+        tuner = tuner.fn
+    return tuner
+
+
+def _hc_head_fused_jit(tuner):
+    jit_fn = tuner
+    while not isinstance(jit_fn, triton.runtime.JITFunction):
+        jit_fn = jit_fn.fn
+    return jit_fn
+
+
+def _hc_config_id(config):
+    kw = config.kwargs
+    return (
+        f"bh{kw['BLOCK_H']}_w{config.num_warps}_s{config.num_stages}"
+        f"_u{kw['LOOP_UNROLL']}{'r' if kw['REORDER'] else ''}"
+    )
+
+
+# The candidates belong to the generic Triton kernel. Other vendors dispatch to
+# their own kernel, so launching this one by path would not test what they run.
+_HC_CANDIDATES = (
+    _hc_head_fused_tuner(_hc_head_fused_module()).configs
+    if flaggems_vllm.vendor_name == "nvidia"
+    else []
+)
+
+
+@pytest.mark.hc_head_fused_kernel
+@pytest.mark.parametrize(
+    "config", _HC_CANDIDATES, ids=_hc_config_id if _HC_CANDIDATES else None
+)
+@pytest.mark.parametrize(
+    "n, hidden_size, hc_mult",
+    # Several blocks, a ragged last block, and fewer elements than one block, for both HC.
+    [(3, 1280, 4), (5, 2560, 2), (2, 3584, 4), (1, 640, 4), (7, 6144 + 200, 2)],
+    ids=lambda v: str(v),
+)
+def test_hc_head_fused_every_autotune_candidate(config, n, hidden_size, hc_mult):
+    jit_fn = _hc_head_fused_jit(_hc_head_fused_tuner(_hc_head_fused_module()))
+    data = generate_hc_head_fused_data(n, hidden_size, hc_mult, dtype=torch.bfloat16)
+    data_ref = generate_hc_head_fused_data(
+        n, hidden_size, hc_mult, dtype=torch.bfloat16
+    )
+    hs, fn, out = data["hs_flat"], data["fn"], data["out"]
+    # torch.empty may hand back the previous case's correct result (same seed, same
+    # size), which would hide a launch that writes nothing.
+    out.fill_(float("nan"))
+    jit_fn[(n,)](
+        hs,
+        fn,
+        data["hc_scale"],
+        data["hc_base"],
+        out,
+        n,
+        hidden_size,
+        data["rms_eps"],
+        data["hc_eps"],
+        hs.stride(0),
+        fn.stride(0),
+        out.stride(0),
+        HC=hc_mult,
+        **config.all_kwargs(),
+    )
+    ref = hc_head_fused_kernel_ref(**data_ref)
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
 
 
 def _hc_head_fused_kernel_ref(

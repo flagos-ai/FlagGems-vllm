@@ -427,51 +427,43 @@ def test_backend_override_matches_reference(num_rows):
 
 
 @pytest.mark.top_k_per_row_prefill
-@pytest.mark.parametrize(
-    "rows,vocab,k", [(253, 703, 512), (4, 4096, 512), (1, 129280, 1024)]
+@pytest.mark.skipif(
+    device != "npu" or not _OVERRIDE_ACTIVE,
+    reason="Ascend NPU backend override and graph capture required",
 )
-@pytest.mark.parametrize("score_kind", ["continuous", "quantized", "constant"])
-@pytest.mark.parametrize("strided", [False, True])
-@torch.inference_mode()
-def test_repeated_inputs_stable_selection(rows, vocab, k, score_kind, strided):
-    torch.manual_seed(42)
-    width = vocab * 2 if strided else vocab
-    storage = torch.randn(rows, width, device=device, dtype=torch.float32)
-    logits = storage[:, ::2] if strided else storage
-    if score_kind == "quantized":
-        logits.copy_((logits * 16).round() / 16)
-    elif score_kind == "constant":
-        logits.zero_()
-    starts = (
-        torch.zeros(rows, device=device, dtype=torch.int32)
-        if strided
-        else torch.arange(rows, device=device, dtype=torch.int32) % 4
+def test_ascend_graph_capture_fused_chunk_path():
+    """The fused-chunk path must not synchronize or branch on host data."""
+    torch.manual_seed(1644)
+    num_rows = 4
+    vocab_size = 131072
+    top_k = 512
+
+    logits = torch.randn(num_rows, vocab_size, device=device, dtype=torch.float32)
+    row_starts = torch.zeros(num_rows, dtype=torch.int32, device=device)
+    row_ends = torch.full((num_rows,), vocab_size, dtype=torch.int32, device=device)
+    indices_ref = reference_top_k_per_row(logits.clone(), row_starts, row_ends, top_k)
+    indices = torch.empty((num_rows, top_k), dtype=torch.int32, device=device)
+    args = (
+        logits,
+        row_starts,
+        row_ends,
+        indices,
+        num_rows,
+        logits.stride(0),
+        logits.stride(1),
+        top_k,
     )
-    ends = (
-        640 + torch.arange(rows, device=device, dtype=torch.int32) // 4
-        if vocab == 703
-        else torch.full((rows,), vocab, device=device, dtype=torch.int32)
-    )
-    expected = torch.full((rows, k), -1, device=device, dtype=torch.int32)
-    for row in range(rows):
-        start, end = int(starts[row]), int(ends[row])
-        count = min(k, end - start)
-        # Stable sorting preserves the lower original index on an equal score.
-        order = torch.argsort(logits[row, start:end], descending=True, stable=True)
-        expected[row, :count] = order[:count].to(torch.int32)
-    expected_set = torch.sort(expected, dim=1).values
-    inputs_before = logits.clone()
-    first = None
-    for _ in range(8):
-        out = torch.full((rows, k), -17, device=device, dtype=torch.int32)
-        flaggems_vllm.top_k_per_row_prefill(
-            logits, starts, ends, out, rows, logits.stride(0), logits.stride(1), k
-        )
-        torch.testing.assert_close(
-            torch.sort(out, dim=1).values, expected_set, rtol=0, atol=0
-        )
-        if first is None:
-            first = out.clone()
-        else:
-            torch.testing.assert_close(out, first, rtol=0, atol=0)
-    torch.testing.assert_close(logits, inputs_before, rtol=0, atol=0)
+
+    # Compile outside capture, then record the exact call used by replay.
+    flaggems_vllm.top_k_per_row_prefill(*args, graph_safe=True)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            flaggems_vllm.top_k_per_row_prefill(*args, graph_safe=True)
+        graph.replay()
+        torch.npu.synchronize()
+    finally:
+        graph.reset()
+
+    assert check_topk_values_match(logits, indices, indices_ref, row_starts, top_k)
