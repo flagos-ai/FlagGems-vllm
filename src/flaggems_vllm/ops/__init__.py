@@ -236,6 +236,7 @@ from flaggems_vllm.ops.minimax_m3_sparse_attn import (
     minimax_m3_sparse_attn,
     minimax_m3_sparse_attn_decode,
 )
+from flaggems_vllm.ops.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
 from flaggems_vllm.ops.moe_align_block_size import (
     moe_align_block_size,
     moe_align_block_size_no_tle,
@@ -308,8 +309,10 @@ from flaggems_vllm.ops.triton_unified_attention import triton_unified_attention
 from flaggems_vllm.ops.try_low_latency_gemm import try_low_latency_gemm
 from flaggems_vllm.ops.unpack_seq import unpack_seq_triton
 from flaggems_vllm.ops import v2_gumbel_rng
+from flaggems_vllm.ops.v2_apply_grammar_bitmask import v2_apply_grammar_bitmask
 from flaggems_vllm.ops.v2_apply_penalties import v2_apply_penalties
 from flaggems_vllm.ops.v2_apply_temperature import v2_apply_temperature
+from flaggems_vllm.ops.v2_penalty_bincount import v2_penalty_bincount
 from flaggems_vllm.ops.weightnorm import (
     weight_norm_interface,
     weight_norm_interface_backward,
@@ -342,6 +345,7 @@ from flaggems_vllm.ops.fused_q_cutedsl import (
 )
 from flaggems_vllm.ops.fused_qk_norm_rope import fused_qk_norm_rope
 from flaggems_vllm.ops.fused_qk_rmsnorm_rope_gate import fused_qk_rmsnorm_rope_gate
+from flaggems_vllm.ops.hc_collapse import hc_collapse
 from flaggems_vllm.ops.hc_combine_norm import hc_combine_norm
 from flaggems_vllm.ops.hc_gate_mix import hc_gate_mix
 from flaggems_vllm.ops.hc_silu import hc_silu
@@ -501,6 +505,7 @@ __all__ = [
     "grouped_topk",
     "gumbel_sample",
     "hadamard128",
+    "hc_collapse",
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu",
@@ -540,6 +545,7 @@ __all__ = [
     "mhc_shifted_post_pre",
     "minimax_m3_sparse_attn",
     "minimax_m3_sparse_attn_decode",
+    "minimax_qknorm_rope_cache",
     "MixLayout",
     "moe_align_block_size",
     "moe_align_block_size_no_tle",
@@ -635,9 +641,11 @@ __all__ = [
     "triton_unified_attention",
     "try_low_latency_gemm",
     "unpack_seq_triton",
+    "v2_apply_grammar_bitmask",
     "v2_apply_penalties",
     "v2_apply_temperature",
     "v2_gumbel_rng",
+    "v2_penalty_bincount",
     "vision_flash_attn_varlen",
     "vit_flash_attn_wrapper",
     "weight_norm",

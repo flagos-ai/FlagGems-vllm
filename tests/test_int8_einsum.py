@@ -23,7 +23,13 @@ from benchmark.test_int8_einsum import (
     _make_block_einsum_inputs,
 )
 
-from .accuracy_utils import gems_assert_close, gems_log_logger, gems_log_prefix
+from .accuracy_utils import (
+    gems_assert_close,
+    gems_assert_equal,
+    gems_log_logger,
+    gems_log_prefix,
+    to_reference,
+)
 from .conftest import QUICK_MODE
 
 pytestmark = pytest.mark.skipif(
@@ -262,6 +268,43 @@ def test_int8_einsum_validation_and_extremes():
         flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, None, y, ys)
     with pytest.raises(TypeError, match="matching"):
         flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y.float(), ys)
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon" or not _einsum_low_precision_available(),
+    reason="Hygon single-head projection",
+)
+# Cover the vector path, each split-K count, and both unsplit tail layouts.
+@pytest.mark.parametrize("batch", [1, 3, 97, 193, 257, 385, 513, 4351])
+def test_int8_einsum_single_head(batch: int) -> None:
+    torch.manual_seed(0)
+    device = flaggems_vllm.device
+    x = torch.randint(-4, 5, (batch, 1, 4096), dtype=torch.int8, device=device)
+    y = torch.randint(-4, 5, (1, 1024, 4096), dtype=torch.int8, device=device)
+    xs = torch.full((batch, 1, 32), 0.25, device=device)
+    ys = torch.full((1, 8, 32), 0.5, device=device)
+    xs[:, :, 1::2] = 0.5
+    # Distinct boundary shifts catch a swapped or misaligned packed scale word.
+    xs[:, :, 16:] *= 2
+    xs[:, :, 16] = 1.0
+    xs[:, :, 31] = 0.25
+    # Exercise both reductions with exactly representable products.
+    if batch > 16:
+        xs[-1, :, 0] = 0.75
+    else:
+        # Neighboring weight tiles take the packed dot and FP32 paths.
+        ys[:, 1::2, 0] = 0.75
+    expanded_ys = (
+        to_reference(ys).repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
+    )
+    ref = torch.einsum(
+        "bhr,hdr->bhd",
+        to_reference(x, upcast=True) * to_reference(xs).repeat_interleave(128, dim=2),
+        to_reference(y, upcast=True) * expanded_ys,
+    )
+    out = flaggems_vllm.int8_einsum("bhr,hdr->bhd", x, xs, y, ys)
+    gems_assert_equal(out, ref.bfloat16())
 
 
 @pytest.mark.fp8_einsum

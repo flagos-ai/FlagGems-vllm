@@ -221,6 +221,9 @@ EXPLICIT_SOURCE_TO_TESTS = {
     "src/flaggems_vllm/ops/flash_mla_with_kvcache_v32.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_with_kvcache_model1.py": [
+        "tests/test_flash_mla_with_kvcache.py",
+    ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_fp8_common.py": [
         "tests/test_flash_mla_with_kvcache.py",
     ],
@@ -537,6 +540,9 @@ EXPLICIT_SOURCE_TO_BENCHMARKS = {
         "benchmark/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/ops/flash_mla_with_kvcache_v32.py": [
+        "benchmark/test_flash_mla_with_kvcache.py",
+    ],
+    "src/flaggems_vllm/runtime/backend/_hygon/ops/flash_mla_with_kvcache_model1.py": [
         "benchmark/test_flash_mla_with_kvcache.py",
     ],
     "src/flaggems_vllm/runtime/backend/_metax/ops/_flash_mla_fp8_common.py": [
