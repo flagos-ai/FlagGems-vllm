@@ -48,6 +48,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: apply_grammar_bitmask
+  description: |
+    Apply packed grammar bitmasks in place to the logits rows selected by a
+    per-row request/position mapping, masking forbidden tokens with -inf
+    (saturating to the finite minimum for float8 logits, matching vLLM).
+  for:
+  - apply_grammar_bitmask
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: apply_logit_bias
   description: |
     Apply allowed-token filtering, per-token logit biases, and minimum-length
