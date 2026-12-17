@@ -436,6 +436,8 @@ def moe_align_block_size_stage1(
     numel_expert_ids: tl.constexpr,
     block_size_sorted: tl.constexpr,
     block_size_expert: tl.constexpr,
+    expert_map,
+    HAS_EXPERT_MAP: tl.constexpr,
     SUPPORT_ATOMIC_MASK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -458,6 +460,10 @@ def moe_align_block_size_stage1(
     expert_id = tl.load(topk_ids_ptr + offsets, mask=mask, other=-1)
     valid = mask & (expert_id >= 0) & (expert_id < num_experts)
     safe_expert = tl.where(valid, expert_id, 0)
+    if HAS_EXPERT_MAP:
+        local_id = tl.load(expert_map + safe_expert, mask=valid, other=-1)
+        valid = valid & (local_id >= 0) & (local_id < num_experts)
+        safe_expert = tl.where(valid, local_id, 0)
     if not SUPPORT_ATOMIC_MASK:
         tl.atomic_add(tokens_cnts_ptr + off_c + safe_expert, valid.to(tl.int32))
     else:
@@ -525,6 +531,10 @@ def moe_align_block_size_stage4(
     block_size: tl.constexpr,
     numel,
     tokens_per_thread: tl.constexpr,
+    expert_map,
+    scatter_idx,
+    HAS_EXPERT_MAP: tl.constexpr,
+    HAS_SCATTER: tl.constexpr,
     SUPPORT_ATOMIC_MASK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -543,6 +553,12 @@ def moe_align_block_size_stage4(
     expert_id = tl.load(topk_ids_ptr + offset, mask=mask, other=-1)
     valid = mask & (expert_id >= 0) & (expert_id < num_experts)
     safe_expert = tl.where(valid, expert_id, 0)
+    if HAS_EXPERT_MAP:
+        local_id = tl.load(expert_map + safe_expert, mask=valid, other=-1)
+        valid = valid & (local_id >= 0) & (local_id < num_experts)
+        safe_expert = tl.where(valid, local_id, 0)
+    if HAS_SCATTER:
+        tl.store(scatter_idx + offset, tl.where(valid, offset, -1), mask=mask)
     if not SUPPORT_ATOMIC_MASK:
         token_idx_in_expert = tl.atomic_add(
             tokens_cnts_ptr + off_t + safe_expert, valid.to(tl.int32)
@@ -566,6 +582,9 @@ def _moe_align_block_size_triton_4stage(
     num_tokens_post_pad: torch.Tensor,
     workspace=None,
     SUPPORT_ATOMIC_MASK: bool = True,
+    *,
+    expert_map: Optional[torch.Tensor] = None,
+    scatter_idx: Optional[torch.Tensor] = None,
 ) -> None:
     """Non-TLE 4-stage pipeline.
 
@@ -609,6 +628,8 @@ def _moe_align_block_size_triton_4stage(
         numel_expert_ids,
         block_size_sorted,
         block_size_expert,
+        expert_map=expert_map,
+        HAS_EXPERT_MAP=expert_map is not None,
         SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
     )
     if num_experts == num_experts_next_power_of_2:
@@ -633,7 +654,84 @@ def _moe_align_block_size_triton_4stage(
         block_size,
         numel,
         tokens_per_thread,
+        expert_map=expert_map,
+        scatter_idx=scatter_idx,
+        HAS_EXPERT_MAP=expert_map is not None,
+        HAS_SCATTER=scatter_idx is not None,
         SUPPORT_ATOMIC_MASK=SUPPORT_ATOMIC_MASK,
+    )
+
+
+def moe_align_block_size_ep(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    block_size: int,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_pad: torch.Tensor,
+    expert_map: Optional[torch.Tensor] = None,
+    scatter_idx: Optional[torch.Tensor] = None,
+) -> None:
+    """Align local routes in place using vLLM's padded route and scatter IDs.
+
+    Reserve space for the worst-case padded route count before filtering.
+    The map is indexed by global expert ID and stores local IDs or -1.
+    Without it, routes are grouped by their original expert IDs. The optional
+    scatter output contains the original flat route index or -1 for a drop.
+    """
+    if num_experts <= 0 or block_size <= 0:
+        raise ValueError("MoE alignment requires positive expert and block counts")
+    if topk_ids.ndim != 2 or topk_ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("MoE alignment requires 2D int32/int64 route IDs")
+    if not topk_ids.is_contiguous():
+        raise ValueError("MoE alignment requires contiguous route IDs")
+    buffers = (
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_pad,
+        expert_map,
+        scatter_idx,
+    )
+    if any(
+        tensor is not None
+        and (
+            tensor.dtype != torch.int32
+            or tensor.device != topk_ids.device
+            or not tensor.is_contiguous()
+        )
+        for tensor in buffers
+    ):
+        raise ValueError(
+            "MoE alignment buffers must be contiguous int32 on the route device"
+        )
+    if expert_map is not None and expert_map.shape != (num_experts,):
+        raise ValueError("MoE alignment requires one local index per global expert")
+    if scatter_idx is not None and scatter_idx.numel() != topk_ids.numel():
+        raise ValueError("MoE alignment requires one scatter index per routed slot")
+    # Each occupied expert needs one route for its first block and another
+    # block_size routes per additional block. The maximum occurs with as
+    # many occupied experts as possible. Do not read routes or maps on host.
+    routes = topk_ids.numel()
+    active = min(routes, num_experts)
+    max_blocks = active + (routes - active) // block_size
+    max_padded = max_blocks * block_size
+    if max_padded > torch.iinfo(torch.int32).max:
+        raise ValueError("MoE alignment requires int32 padded route offsets")
+    if sorted_token_ids.numel() < max_padded:
+        raise ValueError("MoE alignment sorted_token_ids capacity is too small")
+    if num_tokens_post_pad.numel() != 1 or expert_ids.numel() < ceil_div(
+        sorted_token_ids.numel(), block_size
+    ):
+        raise ValueError("MoE alignment output buffers have incompatible sizes")
+    _moe_align_block_size_triton_4stage(
+        topk_ids,
+        num_experts,
+        block_size,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_pad,
+        expert_map=expert_map,
+        scatter_idx=scatter_idx,
     )
 
 
