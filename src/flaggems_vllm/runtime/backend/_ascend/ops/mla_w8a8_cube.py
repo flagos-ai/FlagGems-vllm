@@ -21,7 +21,11 @@ from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa:
     DEQ_BITS_FP16,
     DEQ_INV_SCALE_FP16,
     DEQ_SCALE_FP16,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
     HAS_DENSE_MLA_OPS as HAS_PAGED_INT8_OPS,
+)
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
     QUANT_MODE_DEQF16,
     QUANT_MODE_NO_QUANT,
     TILE_PIPE_M,

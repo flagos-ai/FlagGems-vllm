@@ -61,9 +61,7 @@ if IS_ASCEND_SPARSE_MODULE:
         has_sparse_mla_ops,
     )
 
-    ASCEND_INT8_SPARSE = (
-        flaggems_vllm.vendor_name == "ascend" and has_sparse_mla_ops()
-    )
+    ASCEND_INT8_SPARSE = flaggems_vllm.vendor_name == "ascend" and has_sparse_mla_ops()
 else:
     ASCEND_INT8_SPARSE = False
 ASCEND_OUTPUT_ATOL = 1e-2

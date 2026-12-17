@@ -89,9 +89,7 @@ class PackedKVBenchmark(base.Benchmark):
                     elif len(row) == 4:
                         batch, kv_len, cmp_ratio, topk = row
                         mode = (
-                            "SWA"
-                            if cmp_ratio <= 1
-                            else ("SCFA" if topk > 0 else "CFA")
+                            "SWA" if cmp_ratio <= 1 else ("SCFA" if topk > 0 else "CFA")
                         )
                         parsed.append(
                             Fp8DecodeCase(

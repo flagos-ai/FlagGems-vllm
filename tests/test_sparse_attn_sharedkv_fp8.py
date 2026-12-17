@@ -264,7 +264,11 @@ def test_sparse_attn_sharedkv_fp8_accuracy(case):
     actual, lse = flaggems_vllm.sparse_attn_sharedkv(**inputs)
     torch.npu.synchronize()
     gems_assert_close(
-        actual.float().cpu(), expected.float().cpu(), torch.float32, atol=ATOL, rtol=RTOL
+        actual.float().cpu(),
+        expected.float().cpu(),
+        torch.float32,
+        atol=ATOL,
+        rtol=RTOL,
     )
     assert lse.numel() == 0 and lse.dtype == torch.float32
     assert actual.shape == inputs["q"].shape and actual.dtype == torch.bfloat16
@@ -388,7 +392,11 @@ def test_sparse_attn_sharedkv_fp8_scfa_invalid_indices(batch):
     actual, _ = flaggems_vllm.sparse_attn_sharedkv(**inputs)
     torch.npu.synchronize()
     gems_assert_close(
-        actual.float().cpu(), expected.float().cpu(), torch.float32, atol=ATOL, rtol=RTOL
+        actual.float().cpu(),
+        expected.float().cpu(),
+        torch.float32,
+        atol=ATOL,
+        rtol=RTOL,
     )
 
 
@@ -425,7 +433,11 @@ def test_sparse_attn_sharedkv_fp8_softmax_stability(case):
     torch.npu.synchronize()
     assert torch.isfinite(actual).all()
     gems_assert_close(
-        actual.float().cpu(), expected.float().cpu(), torch.float32, atol=ATOL, rtol=RTOL
+        actual.float().cpu(),
+        expected.float().cpu(),
+        torch.float32,
+        atol=ATOL,
+        rtol=RTOL,
     )
 
 
@@ -466,7 +478,9 @@ def test_sparse_attn_sharedkv_fp8_schedule_reuse_across_layers(case):
 
     # Layer 1 shares the same schedule & seqused_kv, but swaps block tables and SCFA indices.
     inputs_layer1 = dict(inputs)
-    inputs_layer1["ori_block_table"] = inputs["ori_block_table"].roll(1, dims=0).contiguous()
+    inputs_layer1["ori_block_table"] = (
+        inputs["ori_block_table"].roll(1, dims=0).contiguous()
+    )
     if inputs["cmp_block_table"] is not None:
         inputs_layer1["cmp_block_table"] = (
             inputs["cmp_block_table"].roll(1, dims=0).contiguous()

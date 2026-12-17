@@ -51,9 +51,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8_kernels 
     HEADS,
     PAGE,
     PAGE_STRIDE,
-    SCALE_BLOCK,
-    SUB_HEADS,
-    TOKEN_RECORD,
     _sharedkv_fp8_merge_partitions_kernel,
     _sharedkv_fp8_requests_kernel,
     _sharedkv_fp8_window_kernel,
@@ -308,9 +305,7 @@ def _window_programs(batch):
     return min(batch, -(-batch // waves))
 
 
-def _alloc_program_scratch(
-    schedule, programs, need_partial, need_acc=False, banks=2
-):
+def _alloc_program_scratch(schedule, programs, need_partial, need_acc=False, banks=2):
     dev = schedule.device
     tile_n = schedule.tile_n
     schedule.programs = programs
@@ -748,11 +743,11 @@ def sparse_attn_sharedkv_fp8(
     if sinks.dtype != torch.float32 or sinks.shape != (HEADS,):
         raise TypeError(f"sinks must be float32 [{HEADS}].")
     if batch == 0:
-        return torch.empty_like(q), torch.empty((0,), dtype=torch.float32, device=q.device)
+        return torch.empty_like(q), torch.empty(
+            (0,), dtype=torch.float32, device=q.device
+        )
     scale = (
-        DEFAULT_SOFTMAX_SCALE
-        if softmax_scale in (0, None)
-        else float(softmax_scale)
+        DEFAULT_SOFTMAX_SCALE if softmax_scale in (0, None) else float(softmax_scale)
     )
     if cmp_ratio > 1 and cmp_sparse_indices is not None:
         if cmp_sparse_indices.dtype != torch.int32:

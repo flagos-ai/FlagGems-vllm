@@ -965,7 +965,6 @@ def quantize_ascend_dense_int8(x, *, power_of_two=False):
     return integers, rope, scale
 
 
-
 def assert_lse_close(actual_lse, expected_lse, atol=2e-4):
     expected_inf = to_reference(
         expected_lse.masked_fill(torch.isneginf(expected_lse), torch.inf)
@@ -982,7 +981,6 @@ def assert_lse_close(actual_lse, expected_lse, atol=2e-4):
             torch.float32,
             atol=atol,
         )
-
 
 
 ASCEND_WINDOW_CASES = (

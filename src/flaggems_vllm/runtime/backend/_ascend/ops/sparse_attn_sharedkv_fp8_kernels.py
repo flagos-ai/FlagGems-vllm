@@ -296,7 +296,9 @@ def _cube_pv_bf16_bounded(
 def _sync_vc(bank, BASE_ID: tl.constexpr, WAIT: tl.constexpr):
     if bank == 0:
         if WAIT:
-            al.sync_block_wait("vector", "cube", BASE_ID, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
+            al.sync_block_wait(
+                "vector", "cube", BASE_ID, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2
+            )
         else:
             al.sync_block_set("vector", "cube", BASE_ID, PIPE.PIPE_MTE3, PIPE.PIPE_MTE2)
     else:
@@ -662,9 +664,7 @@ def _window_cube_step_sb(
     count = tl.load(Count + req)
     _cube_nd2nz_bf16(Q + req.to(tl.int64) * 64 * 512, q_l1, 64, 512)
     _sync_vc(bank, 0, True)
-    _cube_nd2nz_bf16(
-        Tile + slot.to(tl.int64) * TILE_N * 512, kv_l1_0, TILE_N, 512
-    )
+    _cube_nd2nz_bf16(Tile + slot.to(tl.int64) * TILE_N * 512, kv_l1_0, TILE_N, 512)
     if step + 2 < steps:
         _sync_cv(bank, 6, False, True)
     _cube_qk_bf16(
@@ -672,9 +672,7 @@ def _window_cube_step_sb(
     )
     _sync_cv(bank, 2, False, False)
     _sync_vc(bank, 4, True)
-    _cube_nd2nz_bf16(
-        Weights + slot.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N
-    )
+    _cube_nd2nz_bf16(Weights + slot.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N)
     _cube_pv_bf16_bounded(
         p_l1, kv_l1_0, cc_l0, Out + req.to(tl.int64) * 64 * 512, count, TILE_N, True
     )
@@ -933,9 +931,7 @@ def _sharedkv_fp8_window_kernel(
             )
             _sync_cv(0, 2, False, False)
             _sync_vc(0, 4, True)
-            _cube_nd2nz_bf16(
-                Weights + pid.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N
-            )
+            _cube_nd2nz_bf16(Weights + pid.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N)
             _cube_pv_bf16_bounded(
                 p_l1,
                 kv_l1_0,
@@ -1905,5 +1901,3 @@ def _sharedkv_fp8_merge_partitions_kernel(
         + col[None, :],
         value.to(tl.bfloat16),
     )
-
-

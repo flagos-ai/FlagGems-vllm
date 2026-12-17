@@ -14,10 +14,10 @@
 
 """Shared capability detection, scratch/runner caching, and constants for Ascend FlashMLA."""
 
-from collections import OrderedDict
 import functools
 import importlib.util
 import struct
+from collections import OrderedDict
 from threading import RLock
 
 import torch
@@ -227,7 +227,9 @@ def get_scratch_backing(
         return backing
 
 
-def lru_put(cache: OrderedDict, key: tuple[object, ...], val: object, limit: int) -> None:
+def lru_put(
+    cache: OrderedDict, key: tuple[object, ...], val: object, limit: int
+) -> None:
     cache[key] = val
     cache.move_to_end(key)
     if len(cache) > limit:

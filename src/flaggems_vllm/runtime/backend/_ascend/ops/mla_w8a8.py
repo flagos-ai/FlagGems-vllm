@@ -231,7 +231,9 @@ def launch(fn, cores, tensors, scalars):
                 compiled = fn[grid](*tensors, *scalars, **options)
                 if compiled is None:
                     return
-                lru_put(compiled_runners, key, compiled[(cores, 1, 1)], MAX_COMPILED_RUNNERS)
+                lru_put(
+                    compiled_runners, key, compiled[(cores, 1, 1)], MAX_COMPILED_RUNNERS
+                )
                 return
     else:
         with compile_lock:

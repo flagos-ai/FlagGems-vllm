@@ -97,9 +97,7 @@ def flash_mla_with_kvcache_w8a8(
     if device.type != "npu":
         raise ValueError("Ascend dense MLA requires NPU tensors")
     if not ascend_mla_available():
-        raise NotImplementedError(
-            "Ascend dense W8A8 MLA requires FlagTree on Ascend"
-        )
+        raise NotImplementedError("Ascend dense W8A8 MLA requires FlagTree on Ascend")
     for tensor, shape, dtype in tensors:
         if tensor.device != device or tensor.shape != shape or tensor.dtype != dtype:
             raise ValueError(f"Expected {shape}, {dtype} on {device}")

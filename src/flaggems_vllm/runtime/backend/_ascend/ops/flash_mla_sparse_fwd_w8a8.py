@@ -162,9 +162,7 @@ def flash_mla_sparse_fwd_w8a8(
     if device.type != "npu":
         raise ValueError("Ascend sparse MLA requires NPU tensors")
     if not ascend_mla_available():
-        raise NotImplementedError(
-            "Ascend sparse W8A8 MLA requires FlagTree on Ascend"
-        )
+        raise NotImplementedError("Ascend sparse W8A8 MLA requires FlagTree on Ascend")
 
     if (
         q_rope.device != device
