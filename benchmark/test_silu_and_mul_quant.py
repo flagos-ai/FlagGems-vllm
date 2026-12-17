@@ -48,8 +48,15 @@ def torch_silu_and_mul_quant(x, scale):
     INT8 storage uses the encoding the backend selected: the vLLM-Ascend contract
     (round onto the fp16 grid, truncate, saturate) or the exact ``round`` one.
     """
-    module = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
-    out_dtype = module.fp8_dtype(x.device)
+    # The vendor op defines its own fp8 storage format (PPU's vLLM supports
+    # float8_e4m3fn, while FlagGems uses float8_e4m3fnuz on that device).
+    try:
+        from vllm.platforms import current_platform
+
+        out_dtype = current_platform.fp8_dtype()
+    except Exception:  # noqa: BLE001 - older vLLM platforms may lack fp8_dtype
+        module = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
+        out_dtype = module.fp8_dtype(x.device)
     d = x.shape[-1] // 2
     act = torch.nn.functional.silu(x[..., :d].float())
     gate = x[..., d:].float()
@@ -86,11 +93,15 @@ def _vendor_fused_op():
     if _VENDOR_FUSED is None:
         op = getattr(torch.ops._C, "silu_and_mul_quant", None)
         if op is None:
-            for module in ("vllm._C_stable_libtorch", "vllm._C"):
+            for module in (
+                "vllm._C_stable_libtorch",
+                "vllm._C",
+                "vllm._custom_ops",
+            ):
                 try:
                     importlib.import_module(module)
                 except Exception:  # noqa: BLE001 - no private library is normal
-                    continue
+                    pass
                 op = getattr(torch.ops._C, "silu_and_mul_quant", None)
                 if op is not None:
                     break
@@ -112,8 +123,15 @@ def vendor_silu_and_mul_quant(x, scale):
             "this vendor stack ships no fused silu_and_mul_quant, so the case "
             "is compared against the H100 baseline"
         )
-    module = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
-    out_dtype = module.fp8_dtype(x.device)
+    # The vendor kernel defines its own fp8 storage format (PPU only supports
+    # float8_e4m3fn, while FlagGems uses float8_e4m3fnuz there).
+    try:
+        from vllm.platforms import current_platform
+
+        out_dtype = current_platform.fp8_dtype()
+    except Exception:  # noqa: BLE001 - older vLLM platforms may lack fp8_dtype
+        module = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
+        out_dtype = module.fp8_dtype(x.device)
     d = x.shape[-1] // 2
     out = torch.empty(x.shape[:-1] + (d,), dtype=out_dtype, device=x.device)
     try:

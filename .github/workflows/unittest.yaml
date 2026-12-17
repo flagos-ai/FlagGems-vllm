@@ -206,6 +206,10 @@ jobs:
         name: select tests and benchmarks
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+          BEFORE_SHA: ${{ github.event.before }}
           RUN_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.run_all == true }}
           FORCE_SMOKE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_non_nvidia == true }}
           RUN_BENCHMARKS: >-
@@ -217,6 +221,11 @@ jobs:
             --changed-files changed_files.bin
             --format github
           )
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            args+=(--diff-range "${PR_TARGET_BASE}...${PR_HEAD_SHA}")
+          elif [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+            args+=(--diff-range "${BEFORE_SHA}..${GITHUB_SHA}")
+          fi
           if [[ "${RUN_ALL}" == "true" ]]; then
             args+=(--all-tests)
           fi
@@ -468,9 +477,9 @@ jobs:
             export PIP_INDEX_URL="${best_index}"
           fi
           if [[ "${INSTALL_WITH_SETUP_SH}" == "true" ]]; then
-            # The image has no flag-gems. --no-venv keeps its torch, Triton
-            # and vLLM and only adds flag-gems, this repository and the test
-            # dependencies.
+            # --no-venv keeps the image's torch and vLLM, uninstalls any old
+            # compiler/flag-gems first, installs only flag-gems, FlagTree (or
+            # Triton on NVIDIA), this repo, and missing lightweight helpers.
             bash tools/setup.sh --no-venv --skip-smoke "${BACKEND}"
           else
             # The image already ships a vendor-patched torch/triton/vLLM stack
@@ -502,7 +511,7 @@ jobs:
               ("packaging", "packaging"),
               ("pybind11", "pybind11"),
               ("yaml", "PyYAML>=6.0"),
-              ("sqlalchemy", "sqlalchemy"),
+              ("sqlalchemy", "sqlalchemy>=1.4.31,<2.1"),
               ("pytest", "pytest>=7.1.0"),
               ("scipy", "scipy>=1.14,<1.18.0"),
               ("einops", "einops>=0.6"),
