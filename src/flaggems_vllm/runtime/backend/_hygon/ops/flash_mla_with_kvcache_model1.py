@@ -37,477 +37,21 @@ import torch
 import triton
 import triton.language as tl
 
+from flaggems_vllm.ops.flash_mla_with_kvcache_common import (
+    LOG2E,
+    combine,
+    schedule_model1,
+)
+
+from .flash_mla_with_kvcache import _aligned_pages, _attention_model1
+
 try:
     import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
 except ImportError:
     tle_api = tle = None
 
-HEADS = tl.constexpr(64)
-HEAD_DIM = tl.constexpr(512)
-NOPE_DIM = tl.constexpr(448)
-TOKEN_BYTES = tl.constexpr(576)
-SCALE_BYTES = tl.constexpr(8)
-LN2 = tl.constexpr(0.6931471805599453)
-LOG2E = 1.4426950408889634
 _BW1101_TLE_PRIMITIVES = ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr")
-
-
-@triton.jit
-def _request_tiles(
-    lengths, extra_lengths, b, HAS_EXTRA: tl.constexpr, BLOCK_N: tl.constexpr
-):
-    """Tiles of request b: its main tiles (at least one), then its extra tiles."""
-    tiles = (tl.maximum(tl.load(lengths + b), 1) + BLOCK_N - 1) // BLOCK_N
-    if HAS_EXTRA:
-        tiles += (tl.maximum(tl.load(extra_lengths + b), 0) + BLOCK_N - 1) // BLOCK_N
-    return tiles
-
-
-@triton.jit
-def _schedule(
-    lengths,
-    extra_lengths,
-    metadata,
-    split_prefix,
-    batch,
-    PARTS: tl.constexpr,
-    HAS_EXTRA: tl.constexpr,
-    OVERHEAD: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """One program fills the partitions greedily: each request costs its tiles
-    plus OVERHEAD, and each partition takes up to an even share of the total.
-    Per partition it records the first request, its first tile, the last
-    request, its end tile (exclusive), and which split of the first request
-    the partition holds; split_prefix numbers every request's splits."""
-    total = 0
-    for b in range(batch):
-        total += (
-            _request_tiles(lengths, extra_lengths, b, HAS_EXTRA, BLOCK_N) + OVERHEAD
-        )
-    payload = (total + PARTS - 1) // PARTS + OVERHEAD
-    tl.store(split_prefix, 0)
-    now_idx = 0
-    now_block = 0
-    now_split = 0
-    splits = 0
-    for part in range(PARTS):
-        base = metadata + part * 8
-        tl.store(base, now_idx)
-        tl.store(base + 1, now_block)
-        tl.store(base + 4, now_split)
-        remain = payload
-        going = now_idx < batch
-        while going:
-            rest = (
-                _request_tiles(lengths, extra_lengths, now_idx, HAS_EXTRA, BLOCK_N)
-                - now_block
-            )
-            if remain >= rest + OVERHEAD:
-                splits += now_split + 1
-                tl.store(split_prefix + now_idx + 1, splits)
-                remain -= rest + OVERHEAD
-                now_idx += 1
-                now_block = 0
-                now_split = 0
-                going = now_idx < batch
-            else:
-                if remain > OVERHEAD:
-                    now_block += remain - OVERHEAD
-                    now_split += 1
-                going = False
-        if now_block > 0:
-            tl.store(base + 2, now_idx)
-            tl.store(base + 3, now_block)
-        else:
-            tl.store(base + 2, now_idx - 1)
-            tl.store(
-                base + 3,
-                _request_tiles(
-                    lengths,
-                    extra_lengths,
-                    tl.maximum(now_idx - 1, 0),
-                    HAS_EXTRA,
-                    BLOCK_N,
-                ),
-            )
-
-
-@triton.jit
-def _tile_tokens(
-    t,
-    main_tiles,
-    main_indices,
-    extra_indices,
-    length,
-    extra_length,
-    CACHE_CAPACITY: tl.constexpr,
-    EXTRA_CACHE_CAPACITY: tl.constexpr,
-    TOPK: tl.constexpr,
-    EXTRA_TOPK: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    """Token ids of tile t (main tiles first, then extra tiles) and which are valid."""
-    is_main = t < main_tiles
-    position = tl.where(is_main, t, t - main_tiles) * BLOCK_N + tl.arange(0, BLOCK_N)
-    token = tl.load(
-        tl.where(is_main, main_indices, extra_indices) + position,
-        position < tl.where(is_main, TOPK, EXTRA_TOPK),
-        other=-1,
-    )
-    capacity = tl.where(is_main, CACHE_CAPACITY, EXTRA_CACHE_CAPACITY).to(tl.uint32)
-    valid = (position < tl.where(is_main, length, extra_length)) & (
-        token.to(tl.uint32) < capacity
-    )
-    return token, valid
-
-
-@triton.jit
-def _tile_bytes(
-    t,
-    token,
-    valid,
-    main_tiles,
-    cache,
-    page_stride,
-    extra_cache,
-    extra_page_stride,
-    PAGE_SHIFT: tl.constexpr,
-    EXTRA_PAGE_SHIFT: tl.constexpr,
-    PACK_WIDE: tl.constexpr = False,
-    BYTE_LOADS: tl.constexpr = False,
-):
-    """Tile t's packed bytes: the NoPE values as e4m3, the RoPE values as BF16,
-    and the eight scale bytes as one int64."""
-    d = tl.arange(0, HEAD_DIM)
-    is_main = t < main_tiles
-    # A select between constant page sizes keeps the divisibility of the
-    # addresses visible to the compiler, so the loads stay vectorized.
-    page_size = tl.where(is_main, 1 << PAGE_SHIFT, 1 << EXTRA_PAGE_SHIFT)
-    page = (token >> tl.where(is_main, PAGE_SHIFT, EXTRA_PAGE_SHIFT)).to(tl.int64)
-    slot = token & (page_size - 1)
-    row = tl.where(is_main, cache, extra_cache) + page * tl.where(
-        is_main, page_stride, extra_page_stride
-    )
-    data = row + slot * TOKEN_BYTES
-    if PACK_WIDE:
-        dword = tl.arange(0, 128)
-        raw_packed = tl.load(
-            data.to(tl.pointer_type(tl.uint32))[:, None] + dword[None, :],
-            valid[:, None] & (dword[None, :] < NOPE_DIM // 4),
-            other=0,
-        )
-        even_raw = tl.join(raw_packed.to(tl.uint8), (raw_packed >> 16).to(tl.uint8))
-        odd_raw = tl.join(
-            (raw_packed >> 8).to(tl.uint8), (raw_packed >> 24).to(tl.uint8)
-        )
-        raw = tl.reshape(tl.join(even_raw, odd_raw), (token.shape[0], HEAD_DIM)).to(
-            tl.float8e4nv, bitcast=True
-        )
-        packed = tl.load(
-            (data + NOPE_DIM).to(tl.pointer_type(tl.uint64))[:, None]
-            + tl.arange(0, 16)[None, :],
-            valid[:, None],
-            other=0,
-        )
-        even = tl.join(packed.to(tl.uint16), (packed >> 32).to(tl.uint16))
-        odd = tl.join((packed >> 16).to(tl.uint16), (packed >> 48).to(tl.uint16))
-        rope = tl.reshape(tl.join(even, odd), (token.shape[0], 64)).to(
-            tl.bfloat16, bitcast=True
-        )
-    else:
-        raw = tl.load(
-            data.to(tl.pointer_type(tl.float8e4nv))[:, None] + d[None, :],
-            valid[:, None] & (d[None, :] < NOPE_DIM),
-            other=0.0,
-        )
-        if BYTE_LOADS:
-            # Even a BF16 load can be misaligned on an odd page or storage offset.
-            ptr = (data + NOPE_DIM)[:, None] + 2 * tl.arange(0, 64)[None, :]
-            lo = tl.load(ptr, valid[:, None], other=0).to(tl.uint16)
-            hi = tl.load(ptr + 1, valid[:, None], other=0).to(tl.uint16)
-            rope = (lo | (hi << 8)).to(tl.uint16).to(tl.bfloat16, bitcast=True)
-        else:
-            rope = tl.load(
-                (data + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))[:, None]
-                + tl.arange(0, 64)[None, :],
-                valid[:, None],
-                other=0.0,
-            )
-    # An invalid lane loads raw == 0, which dequantizes to 0 under any scale;
-    # 0x0808... just keeps that scale a normal number.
-    scale_ptr = row + TOKEN_BYTES * page_size + slot * SCALE_BYTES
-    if BYTE_LOADS:
-        byte = tl.arange(0, SCALE_BYTES)
-        exponent = tl.load(scale_ptr[:, None] + byte[None, :], valid[:, None], other=8)
-        scales = tl.sum(exponent.to(tl.int64) << (8 * byte[None, :]).to(tl.int64), 1)
-    else:
-        scales = tl.load(
-            scale_ptr.to(tl.pointer_type(tl.int64)), valid, other=0x0808080808080808
-        )
-    return raw, rope, scales
-
-
-@triton.jit
-def _dequant(
-    raw, rope, scales, BLOCK_N: tl.constexpr, DEQUANT_F32: tl.constexpr = False
-):
-    """[BLOCK_N, HEAD_DIM] BF16 tile from one tile's packed bytes."""
-    d = tl.arange(0, HEAD_DIM)
-    g = tl.arange(0, 8)
-    exponent = ((scales[:, None] >> (8 * g[None, :]).to(tl.int64)) & 255).to(tl.int32)
-    exponent = tl.reshape(
-        tl.broadcast_to(exponent[:, :, None], (BLOCK_N, 8, 64)), (BLOCK_N, HEAD_DIM)
-    )
-    # UE8M0 zero denotes 2**-127, a subnormal in FP32 and BF16.
-    scale_bits = tl.where(exponent == 0, 0x00400000, exponent << 23)
-    scale = scale_bits.to(tl.float32, bitcast=True)
-    if DEQUANT_F32:
-        value = (raw.to(tl.float32) * scale).to(tl.bfloat16)
-    else:
-        value = raw.to(tl.bfloat16) * scale.to(tl.bfloat16)
-    # Broadcasting RoPE over the eight groups puts its 64 values exactly in the
-    # last group, which is where the NoPE part ends.
-    rope = tl.reshape(
-        tl.broadcast_to(rope[:, None, :], (BLOCK_N, 8, 64)), (BLOCK_N, HEAD_DIM)
-    )
-    return tl.where(d[None, :] < NOPE_DIM, value, rope)
-
-
-@triton.jit
-def _sink_factor(sink, h, lse):
-    """exp(lse) / (exp(lse) + exp(sink)), including sink = +-inf and lse = +inf."""
-    sink_value = tl.load(sink + h)
-    return tl.where(
-        sink_value == float("inf"), 0.0, 1.0 / (1.0 + tl.exp(sink_value - lse))
-    )
-
-
-@triton.jit
-def _attention(
-    q,
-    cache,
-    page_stride,
-    CACHE_CAPACITY: tl.constexpr,
-    indices,
-    lengths,
-    extra_cache,
-    extra_page_stride,
-    EXTRA_CACHE_CAPACITY: tl.constexpr,
-    extra_indices,
-    extra_lengths,
-    metadata,
-    split_prefix,
-    partial,
-    partial_lse,
-    out,
-    lse,
-    sink,
-    scale_log2,
-    batch,
-    TOPK: tl.constexpr,
-    PAGE_SHIFT: tl.constexpr,
-    HAS_EXTRA: tl.constexpr,
-    EXTRA_TOPK: tl.constexpr,
-    EXTRA_PAGE_SHIFT: tl.constexpr,
-    HAS_SINK: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    DEQUANT_F32: tl.constexpr = False,
-    MAX_SHAPE: tl.constexpr = False,
-    PACK_WIDE: tl.constexpr = False,
-    BYTE_LOADS: tl.constexpr = False,
-):
-    """One partition: for each request in its range, an online softmax over the
-    partition's tiles, with Q, the KV tile and the accumulator in registers."""
-    part = tl.program_id(0)
-    first = tl.load(metadata + part * 8)
-    if first >= batch:
-        return
-    first_tile = tl.load(metadata + part * 8 + 1)
-    last = tl.load(metadata + part * 8 + 2)
-    last_tile = tl.load(metadata + part * 8 + 3)
-    first_split = tl.load(metadata + part * 8 + 4)
-    h = tl.arange(0, HEADS)
-    d = tl.arange(0, HEAD_DIM)
-    rows = h[:, None] * HEAD_DIM + d[None, :]
-    for b in range(first, last + 1):
-        length = tl.load(lengths + b)
-        if MAX_SHAPE:
-            main_tiles = tl.cdiv(TOPK, BLOCK_N)
-        else:
-            main_tiles = (tl.maximum(length, 1) + BLOCK_N - 1) // BLOCK_N
-        tiles = main_tiles
-        extra_length = 0
-        if HAS_EXTRA:
-            extra_length = tl.load(extra_lengths + b)
-            if MAX_SHAPE:
-                tiles += tl.cdiv(EXTRA_TOPK, BLOCK_N)
-            else:
-                tiles += (tl.maximum(extra_length, 0) + BLOCK_N - 1) // BLOCK_N
-        lo = tl.where(b == first, first_tile, 0)
-        hi = tl.where(b == last, last_tile, tiles)
-        main_ids = indices + b * TOPK
-        extra_ids = extra_indices + b * EXTRA_TOPK
-        m_i = tl.full((HEADS,), float("-inf"), tl.float32)
-        l_i = tl.zeros((HEADS,), tl.float32)
-        # O is accumulated transposed, see the P V dot below.
-        acc_t = tl.zeros((HEAD_DIM, HEADS), tl.float32)
-        for t in range(lo, hi):
-            token, valid = _tile_tokens(
-                t,
-                main_tiles,
-                main_ids,
-                extra_ids,
-                length,
-                extra_length,
-                CACHE_CAPACITY,
-                EXTRA_CACHE_CAPACITY,
-                TOPK,
-                EXTRA_TOPK,
-                BLOCK_N,
-            )
-            raw, rope, scales = _tile_bytes(
-                t,
-                token,
-                valid,
-                main_tiles,
-                cache,
-                page_stride,
-                extra_cache,
-                extra_page_stride,
-                PAGE_SHIFT,
-                EXTRA_PAGE_SHIFT,
-                PACK_WIDE,
-                BYTE_LOADS,
-            )
-            kv = _dequant(raw, rope, scales, BLOCK_N, DEQUANT_F32)
-            # The transposed tile is both QK's B operand and P V's A operand,
-            # so it is the only thing the compiler has to stage for the dots.
-            kv_t = tl.trans(kv)
-            # Q is read here rather than held across the loop; the compiler
-            # hoists the load and its dot-operand staging out of it.
-            q_tile = tl.load(q + b * HEADS * HEAD_DIM + rows)
-            # S itself is not transposed, which keeps the softmax reduction
-            # along axis 1: MFMA's output layout holds a row's columns within
-            # a lane, so reducing over the KV axis stays lane-local.
-            s = tl.dot(q_tile, kv_t) * scale_log2
-            s = tl.where(valid[None, :], s, float("-inf"))
-            m_new = tl.maximum(m_i, tl.max(s, 1))
-            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-            p = tl.exp2(s - m_safe[:, None])
-            alpha = tl.exp2(m_i - m_safe)
-            l_i = l_i * alpha + tl.sum(p, 1)
-            # Rescaling first lets the MFMA accumulate straight into acc_t,
-            # instead of producing a second [HEAD_DIM, HEADS] FP32 tile to add.
-            # O^T = V^T P^T also spreads the dot over the warps evenly, which
-            # O = P V does not: its M is only HEADS.
-            acc_t *= alpha[None, :]
-            acc_t = tl.dot(kv_t, tl.trans(p).to(tl.bfloat16), acc_t)
-            m_i = m_new
-        nonempty = (l_i != 0) if DEQUANT_F32 else (l_i > 0)
-        factor = tl.where(nonempty, 1.0 / l_i, 0.0)
-        log2_sum = tl.where(nonempty, m_i + tl.log2(l_i), float("-inf"))
-        # Native FlashMLA reports +inf LSE for an empty or NaN denominator,
-        # while the PV accumulator/output still propagates NaN cache values.
-        natural = tl.where(l_i > 0, log2_sum * LN2, float("inf"))
-        if MAX_SHAPE:
-            whole_request = (
-                tl.load(split_prefix + b + 1) - tl.load(split_prefix + b) == 1
-            )
-        else:
-            whole_request = (lo == 0) & (hi == tiles)
-        if HAS_SINK:
-            # Folding the sink into the per-head factor keeps it off the
-            # [HEAD_DIM, HEADS] tile. It only applies when this partition owns
-            # the whole request; otherwise _combine applies it after merging.
-            factor = tl.where(
-                whole_request, factor * _sink_factor(sink, h, natural), factor
-            )
-        # Transposed indices write acc_t out without transposing it back.
-        result_t = acc_t * factor[None, :]
-        columns = h[None, :] * HEAD_DIM + d[:, None]
-        if whole_request:
-            tl.store(out + b * HEADS * HEAD_DIM + columns, result_t.to(tl.bfloat16))
-            tl.store(lse + b * HEADS + h, natural)
-        else:
-            split = tl.load(split_prefix + b) + tl.where(b == first, first_split, 0)
-            tl.store(partial + split * HEADS * HEAD_DIM + columns, result_t)
-            tl.store(partial_lse + split * HEADS + h, log2_sum)
-
-
-@triton.jit
-def _combine(
-    partial,
-    partial_lse,
-    split_prefix,
-    sink,
-    out,
-    lse,
-    HAS_SINK: tl.constexpr,
-    GROUP: tl.constexpr,
-    PRESERVE_NAN: tl.constexpr = False,
-    PREFETCH_PAIR: tl.constexpr = False,
-):
-    """Merge a request's splits (GROUP heads per program), then apply the sink."""
-    b = tl.program_id(0)
-    first = tl.load(split_prefix + b)
-    end = tl.load(split_prefix + b + 1)
-    if end - first > 1:
-        h = tl.program_id(1) * GROUP + tl.arange(0, GROUP)
-        rows = h[:, None] * HEAD_DIM + tl.arange(0, HEAD_DIM)[None, :]
-        maximum = tl.full((GROUP,), float("-inf"), tl.float32)
-        denominator = tl.zeros((GROUP,), tl.float32)
-        result = tl.zeros((GROUP, HEAD_DIM), tl.float32)
-        if PREFETCH_PAIR:
-            value0 = tl.load(partial_lse + first * HEADS + h)
-            value1 = tl.load(partial_lse + (first + 1) * HEADS + h)
-            result0 = tl.load(partial + first * HEADS * HEAD_DIM + rows)
-            result1 = tl.load(partial + (first + 1) * HEADS * HEAD_DIM + rows)
-            maximum = tl.maximum(maximum, value0)
-            safe = tl.where(maximum == float("-inf"), 0.0, maximum)
-            alpha = tl.exp2(float("-inf") - safe)
-            weight = tl.exp2(value0 - safe)
-            result = result * alpha[:, None] + result0 * weight[:, None]
-            denominator = denominator * alpha + weight
-            new_maximum = tl.maximum(maximum, value1)
-            safe = tl.where(new_maximum == float("-inf"), 0.0, new_maximum)
-            alpha = tl.exp2(maximum - safe)
-            weight = tl.exp2(value1 - safe)
-            result = result * alpha[:, None] + result1 * weight[:, None]
-            denominator = denominator * alpha + weight
-            maximum = new_maximum
-            first = first + 2
-        for split in range(first, end):
-            value = tl.load(partial_lse + split * HEADS + h)
-            new_maximum = tl.maximum(maximum, value)
-            safe = tl.where(new_maximum == float("-inf"), 0.0, new_maximum)
-            alpha = tl.exp2(maximum - safe)
-            weight = tl.exp2(value - safe)
-            result = (
-                result * alpha[:, None]
-                + tl.load(partial + split * HEADS * HEAD_DIM + rows) * weight[:, None]
-            )
-            denominator = denominator * alpha + weight
-            maximum = new_maximum
-        valid = (denominator != 0) if PRESERVE_NAN else (denominator > 0)
-        natural = tl.where(
-            denominator > 0, (tl.log2(denominator) + maximum) * LN2, float("inf")
-        )
-        factor = tl.where(valid, 1.0 / denominator, 0.0)
-        if HAS_SINK:
-            factor *= _sink_factor(sink, h, natural)
-        tl.store(
-            out + b * HEADS * HEAD_DIM + rows,
-            (result * factor[:, None]).to(tl.bfloat16),
-        )
-        tl.store(lse + b * HEADS + h, natural)
-
-
-def _aligned_pages(cache):
-    # MODEL1 pages may have trailing padding. The 576-byte token pitch,
-    # 448-byte RoPE offset and 8-byte scale pitch preserve uint64 alignment.
-    return cache.data_ptr() % 8 == 0 and cache.stride(0) % 8 == 0
 
 
 def _cache_token_capacity(cache):
@@ -649,7 +193,7 @@ def schedule_if_changed(
         changed |= tl.sum((extra != old_extra).to(tl.int32), 0) != 0
     initialized = tl.load(previous)
     if (initialized == 0) | changed:
-        _schedule(
+        schedule_model1(
             lengths,
             extra_lengths,
             metadata,
@@ -709,8 +253,9 @@ def dequant_matrix_pairs(raw, rope0, rope1, scales, dw, START: tl.constexpr):
     e0 = (scales >> 8 * (START // 64) & 255).to(tl.uint32)
     e1 = (scales >> 8 * (START // 64 + 1) & 255).to(tl.uint32)
     e = tl.where(dw < 16, e0, e1)
-    # Replicate the BF16 scale across both lanes of v_pk_mul_bf16.
-    factor = tl.where(e == 0, 0x00400040, (e << 23) | (e << 7))
+    # Both BF16 lanes have the same exponent. Only the zero encoding is
+    # below the packed representation of 2**-127.
+    factor = tl.maximum((e << 23) | (e << 7), 0x00400040)
     p0 = packed_scaled_pair(raw, factor)
     p1 = packed_scaled_pair(raw, factor, True)
     if START == 384:
@@ -897,12 +442,10 @@ def attention_raw_resident(
     q,
     cache,
     stride,
-    CACHE_CAPACITY: tl.constexpr,
     indices,
     lengths,
     extra_cache,
     extra_stride,
-    EXTRA_CACHE_CAPACITY: tl.constexpr,
     extra_indices,
     extra_lengths,
     meta,
@@ -914,6 +457,8 @@ def attention_raw_resident(
     sink,
     scale_log2,
     batch,
+    CACHE_CAPACITY: tl.constexpr,
+    EXTRA_CACHE_CAPACITY: tl.constexpr,
     TOPK: tl.constexpr,
     PAGE: tl.constexpr,
     HAS_EXTRA: tl.constexpr,
@@ -1591,9 +1136,9 @@ def sparse_decode_native_flow(
     fixed_tiles = 2 if unsplit else 0
     fixed_splits = 1 if unsplit else 0
     if not use_tle:
-        kernel = _attention
+        kernel = _attention_model1
         grid = (parts,)
-        tail = (True, max_shape, packed_kv, not packed_kv)
+        tail = (packed_kv, not packed_kv)
         warps = 8
         options = {"mmac_layout_force": 1}
         geometry = (64, 512, bk, warps)
@@ -1645,12 +1190,10 @@ def sparse_decode_native_flow(
         q,
         cache,
         cache.stride(0),
-        _cache_token_capacity(cache),
         indices,
         topk_length,
         extra_cache,
         extra_cache.stride(0),
-        _cache_token_capacity(extra_cache),
         extra_ids,
         extra_lengths,
         schedule,
@@ -1662,6 +1205,8 @@ def sparse_decode_native_flow(
         sink,
         sm_scale * LOG2E,
         batch,
+        _cache_token_capacity(cache),
+        _cache_token_capacity(extra_cache),
         topk,
         cache.shape[1].bit_length() - 1,
         extra,
@@ -1680,7 +1225,7 @@ def sparse_decode_native_flow(
         large_merge = extra and batch >= 24
         merge_heads = 8 if large_merge else 4
         merge_warps = 2 if large_merge else 4
-        _combine[(batch, 64 // merge_heads)](
+        combine[(batch, 64 // merge_heads)](
             partial,
             partial_lse,
             prefix,
@@ -1689,7 +1234,5 @@ def sparse_decode_native_flow(
             lse,
             attn_sink is not None,
             merge_heads,
-            True,
-            batch == 8,
             num_warps=merge_warps,
         )

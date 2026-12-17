@@ -88,7 +88,68 @@ def _tile_tokens_m1(
 
 
 @triton.jit
-def _dequant_m1(raw, rope, scales, BLOCK_N: tl.constexpr):
+def _load_m1(data, scale_ptr, valid, PACK_WIDE: tl.constexpr, BYTE_LOADS: tl.constexpr):
+    """Load one MODEL1 tile using aligned vectors, ordinary loads or safe bytes."""
+    d = tl.arange(0, HEAD_DIM)
+    if PACK_WIDE:
+        dword = tl.arange(0, 128)
+        raw_packed = tl.load(
+            data.to(tl.pointer_type(tl.uint32))[:, None] + dword[None, :],
+            valid[:, None] & (dword[None, :] < NOPE_DIM_M1 // 4),
+            other=0,
+        )
+        even_raw = tl.join(raw_packed.to(tl.uint8), (raw_packed >> 16).to(tl.uint8))
+        odd_raw = tl.join(
+            (raw_packed >> 8).to(tl.uint8), (raw_packed >> 24).to(tl.uint8)
+        )
+        raw = tl.reshape(tl.join(even_raw, odd_raw), (data.shape[0], HEAD_DIM)).to(
+            tl.float8e4nv, bitcast=True
+        )
+        packed = tl.load(
+            (data + NOPE_DIM_M1).to(tl.pointer_type(tl.uint64))[:, None]
+            + tl.arange(0, 16)[None, :],
+            valid[:, None],
+            other=0,
+        )
+        even = tl.join(packed.to(tl.uint16), (packed >> 32).to(tl.uint16))
+        odd = tl.join((packed >> 16).to(tl.uint16), (packed >> 48).to(tl.uint16))
+        rope = tl.reshape(tl.join(even, odd), (data.shape[0], 64)).to(
+            tl.bfloat16, bitcast=True
+        )
+    else:
+        raw = tl.load(
+            data.to(tl.pointer_type(tl.float8e4nv))[:, None] + d[None, :],
+            valid[:, None] & (d[None, :] < NOPE_DIM_M1),
+            other=0.0,
+        )
+        if BYTE_LOADS:
+            # Even a BF16 load can be misaligned on an odd page or storage offset.
+            ptr = (data + NOPE_DIM_M1)[:, None] + 2 * tl.arange(0, 64)[None, :]
+            lo = tl.load(ptr, valid[:, None], other=0).to(tl.uint16)
+            hi = tl.load(ptr + 1, valid[:, None], other=0).to(tl.uint16)
+            rope = (lo | (hi << 8)).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        else:
+            rope = tl.load(
+                (data + NOPE_DIM_M1).to(tl.pointer_type(tl.bfloat16))[:, None]
+                + tl.arange(0, 64)[None, :],
+                valid[:, None],
+                other=0.0,
+            )
+    # An invalid lane loads raw == 0, which dequantizes to 0 under any scale;
+    # 0x0808... just keeps that scale a normal number.
+    if BYTE_LOADS:
+        byte = tl.arange(0, SCALE_BYTES_M1)
+        exponent = tl.load(scale_ptr[:, None] + byte[None, :], valid[:, None], other=8)
+        scales = tl.sum(exponent.to(tl.int64) << (8 * byte[None, :]).to(tl.int64), 1)
+    else:
+        scales = tl.load(
+            scale_ptr.to(tl.pointer_type(tl.int64)), valid, other=0x0808080808080808
+        )
+    return raw, rope, scales
+
+
+@triton.jit
+def _dequant_m1(raw, rope, scales, BLOCK_N: tl.constexpr, DEQUANT_F32: tl.constexpr):
     d = tl.arange(0, HEAD_DIM)
     g = tl.arange(0, 8)
     exponent = ((scales[:, None] >> (8 * g[None, :]).to(tl.int64)) & 255).to(tl.int32)
@@ -96,8 +157,11 @@ def _dequant_m1(raw, rope, scales, BLOCK_N: tl.constexpr):
         tl.broadcast_to(exponent[:, :, None], (BLOCK_N, 8, 64)), (BLOCK_N, HEAD_DIM)
     )
     scale_bits = tl.where(exponent == 0, 0x00400000, exponent << 23)
-    scale = scale_bits.to(tl.float32, bitcast=True).to(tl.bfloat16)
-    value = raw.to(tl.bfloat16) * scale
+    scale = scale_bits.to(tl.float32, bitcast=True)
+    if DEQUANT_F32:
+        value = (raw.to(tl.float32) * scale).to(tl.bfloat16)
+    else:
+        value = raw.to(tl.bfloat16) * scale.to(tl.bfloat16)
     rope = tl.reshape(
         tl.broadcast_to(rope[:, None, :], (BLOCK_N, 8, 64)), (BLOCK_N, HEAD_DIM)
     )
@@ -155,7 +219,8 @@ def _store_request_result(
         tl.store(out + b * HEADS * HEAD_DIM + columns, result_t.to(tl.bfloat16))
         tl.store(lse + b * HEADS + h, natural)
     else:
-        tl.store(partial + slot * HEADS * HEAD_DIM + columns, result_t.to(tl.bfloat16))
+        # The partial buffer selects the storage precision. Accumulation stays FP32.
+        tl.store(partial + slot * HEADS * HEAD_DIM + columns, result_t)
         tl.store(partial_lse + slot * HEADS + h, log2_sum)
 
 
@@ -189,6 +254,8 @@ def _attention_model1(
     EXTRA_PAGE_SHIFT: tl.constexpr,
     HAS_SINK: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    PACK_WIDE: tl.constexpr = False,
+    BYTE_LOADS: tl.constexpr = False,
 ):
     part = tl.program_id(0)
     first = tl.load(metadata + part * 8)
@@ -239,25 +306,11 @@ def _attention_model1(
                 is_main, page_stride, extra_page_stride
             )
             data = row + slot * TOKEN_BYTES_M1
-            raw = tl.load(
-                data.to(tl.pointer_type(tl.float8e4nv))[:, None] + d[None, :],
-                valid[:, None] & (d[None, :] < NOPE_DIM_M1),
-                other=0.0,
+            scales_at = row + TOKEN_BYTES_M1 * page_size + slot * SCALE_BYTES_M1
+            raw, rope, scales = _load_m1(data, scales_at, valid, PACK_WIDE, BYTE_LOADS)
+            kv_t = tl.trans(
+                _dequant_m1(raw, rope, scales, BLOCK_N, PACK_WIDE or BYTE_LOADS)
             )
-            rope = tl.load(
-                (data + NOPE_DIM_M1).to(tl.pointer_type(tl.bfloat16))[:, None]
-                + tl.arange(0, ROPE_DIM)[None, :],
-                valid[:, None],
-                other=0.0,
-            )
-            scales = tl.load(
-                (row + TOKEN_BYTES_M1 * page_size + slot * SCALE_BYTES_M1).to(
-                    tl.pointer_type(tl.int64)
-                ),
-                valid,
-                other=0x0808080808080808,
-            )
-            kv_t = tl.trans(_dequant_m1(raw, rope, scales, BLOCK_N))
             q_tile = tl.load(q + b * HEADS * HEAD_DIM + rows)
             s = tl.dot(q_tile, kv_t) * scale_log2
             m_i, l_i, acc_t = _softmax_and_pv(s, valid, kv_t, m_i, l_i, acc_t)
@@ -406,14 +459,22 @@ def _partition_count_m1(batch, tiles, has_extra):
     return queue
 
 
+def _aligned_pages(cache):
+    # The packed token pitch (576), RoPE offset (448) and scale pitch (8)
+    # preserve uint64 alignment within each page.
+    return cache.data_ptr() % 8 == 0 and cache.stride(0) % 8 == 0
+
+
 def _use_gfx938_model1(q, indices, extra_indices):
     # BW1100 and BW1101 share gfx938. Check the query device, not the
     # default device or a fixed CU count. BW1000 (gfx936) keeps its kernel.
-    if indices.shape[-1] != 128 or (
-        extra_indices is not None and extra_indices.shape[-1] != 512
+    if (
+        indices is None
+        or indices.shape[-1] != 128
+        or (extra_indices is not None and extra_indices.shape[-1] != 512)
     ):
         return False
-    arch = torch.cuda.get_device_properties(q.device).gcnArchName
+    arch = getattr(torch.cuda.get_device_properties(q.device), "gcnArchName", "")
     return arch.partition(":")[0] == "gfx938"
 
 
@@ -451,8 +512,8 @@ def can_use_model1(
         extra_indices,
         topk_length,
         extra_topk_length,
-        # Only the gfx938 specialization has byte loads for unaligned pages.
-        alignment=1 if _use_gfx938_model1(q, indices, extra_indices) else 8,
+        # Both MODEL1 paths have byte loads for unaligned pages.
+        alignment=1,
     )
 
 
@@ -564,6 +625,8 @@ def sparse_decode_model1(
         extra_cache.shape[1].bit_length() - 1,
         attn_sink is not None,
         block_n,
+        False,
+        not (_aligned_pages(kv) and _aligned_pages(extra_cache)),
         num_warps=ATTENTION_WARPS,
         num_stages=ATTENTION_STAGES,
     )
