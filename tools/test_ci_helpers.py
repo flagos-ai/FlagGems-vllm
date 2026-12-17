@@ -101,6 +101,121 @@ class SelectTestsTest(TemporaryRepositoryTestCase):
                 )
                 self.assertEqual(benchmarks, [])
 
+    def test_new_operator_with_init_and_tuning_selects_only_target_test(self):
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", *args], cwd=self.repo_root, text=True
+            ).strip()
+
+        def write(rel: str, content: str) -> None:
+            target = self.repo_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+        git("init")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        write("tests/test_unrelated.py", "def test_ok(): pass\n")
+        write("tests/test_min_p.py", "def test_min_p(): pass\n")
+        write(
+            "src/flaggems_vllm/ops/min_p.py",
+            'def f(): return get_tuned_config("min_p_single_tile")\n',
+        )
+        write(
+            "src/flaggems_vllm/ops/__init__.py",
+            'from flaggems_vllm.ops.min_p import min_p\n__all__ = ["min_p"]\n',
+        )
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {}\n__all__ = [\n    "min_p",\n]\n',
+        )
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 2}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "base")
+        base_sha = git("rev-parse", "HEAD")
+
+        # Simulate adding a brand-new operator (like PR #1808).
+        write(
+            "src/flaggems_vllm/ops/apply_grammar_bitmask.py",
+            'def op(): return get_tuned_config("apply_grammar_bitmask")\n',
+        )
+        write("tests/test_apply_grammar_bitmask.py", "def test_new(): pass\n")
+        write(
+            "src/flaggems_vllm/ops/__init__.py",
+            "from flaggems_vllm.ops.apply_grammar_bitmask import apply_grammar_bitmask\n"
+            "from flaggems_vllm.ops.min_p import min_p\n"
+            '__all__ = ["apply_grammar_bitmask", "min_p"]\n',
+        )
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {}\n__all__ = [\n    "apply_grammar_bitmask",\n    "min_p",\n]\n',
+        )
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 2}\n"
+            "apply_grammar_bitmask:\n  - META: {BLOCK_SIZE: 128}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "add op")
+        head_sha = git("rev-parse", "HEAD")
+
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            [
+                "src/flaggems_vllm/__init__.py",
+                "src/flaggems_vllm/ops/__init__.py",
+                "src/flaggems_vllm/ops/apply_grammar_bitmask.py",
+                "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+                "tests/test_apply_grammar_bitmask.py",
+            ],
+            diff_range=f"{base_sha}...{head_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(tests, ["tests/test_apply_grammar_bitmask.py"])
+
+        # Tuning-only edit selects only the op using that tuning key.
+        write(
+            "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
+            "min_p_single_tile:\n  - META: {WARPS: 4}\n"
+            "apply_grammar_bitmask:\n  - META: {BLOCK_SIZE: 128}\n",
+        )
+        git("add", ".")
+        git("commit", "-m", "tune min_p")
+        tune_sha = git("rev-parse", "HEAD")
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            ["src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml"],
+            diff_range=f"{head_sha}...{tune_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(tests, ["tests/test_min_p.py"])
+
+        # Core init logic change outside __all__ still fails closed.
+        write(
+            "src/flaggems_vllm/__init__.py",
+            '_COMPAT_OP_ALIASES = {"x": "y"}\n__all__ = [\n    "apply_grammar_bitmask",\n    "min_p",\n]\n',
+        )
+        git("add", ".")
+        git("commit", "-m", "edit init alias")
+        alias_sha = git("rev-parse", "HEAD")
+        mode, tests, _ = select_tests.select_targets(
+            self.repo_root,
+            ["src/flaggems_vllm/__init__.py"],
+            diff_range=f"{tune_sha}...{alias_sha}",
+        )
+        self.assertEqual(mode, "smoke")
+        self.assertEqual(
+            tests,
+            [
+                "tests/test_apply_grammar_bitmask.py",
+                "tests/test_min_p.py",
+                "tests/test_unrelated.py",
+            ],
+        )
+
     def test_marlin_kernels_select_their_backend_entry_targets(self):
         self.make_file("tests/test_fused_marlin_moe.py")
         self.make_file("tests/test_unrelated.py")
@@ -1422,6 +1537,56 @@ class InstallFlagGemsTest(TemporaryRepositoryTestCase):
 
 
 class VendorContainerSetupContractTest(unittest.TestCase):
+    def test_setup_installs_ascend_shmem_before_compiler_in_both_modes(self):
+        root = Path(__file__).resolve().parents[1]
+        for backend, no_venv, skip_backend_deps in (
+            ("ascend-cann900", "1", ""),
+            ("ascend-cann900", "0", "0"),
+            ("ascend-cann900", "0", "1"),
+            ("ascend-cann850", "1", ""),
+            ("nvidia-cuda128", "1", ""),
+        ):
+            with self.subTest(
+                backend=backend, no_venv=no_venv, skip_backend_deps=skip_backend_deps
+            ):
+                proc = subprocess.run(
+                    ["bash", str(root / "tools/setup.sh"), backend, "--dry-run"],
+                    env={
+                        **os.environ,
+                        "BASH_ENV": os.devnull,
+                        "PYTHON": sys.executable,
+                        "NO_VENV": no_venv,
+                        "SKIP_BACKEND_DEPS": skip_backend_deps,
+                        "SKIP_FLAGGEMS": "1",
+                        "SKIP_PROJECT": "1",
+                        "SKIP_VLLM": "1",
+                        "SKIP_SMOKE": "1",
+                        "SKIP_COMPILER": "0",
+                        "COMPILER": "flagtree",
+                        "STRICT_TRITON_IMPORT": "0",
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                installs = [
+                    line for line in proc.stdout.splitlines() if "cann-shmem" in line
+                ]
+                if backend != "ascend-cann900":
+                    self.assertEqual(installs, [])
+                    continue
+                self.assertEqual(len(installs), 1)
+                self.assertIn("install (flagos index)", installs[0])
+                self.assertIn("cann-shmem==1.6.0", installs[0])
+                self.assertEqual("--no-deps" in installs[0], no_venv == "1")
+                self.assertNotIn("torch", installs[0])
+                self.assertLess(
+                    proc.stdout.index("cann-shmem==1.6.0"),
+                    proc.stdout.index("Installing FlagTree"),
+                )
+
     def test_runtime_deps_keep_sqlalchemy_compatible_with_flag_gems(self):
         import yaml
 
@@ -1467,6 +1632,100 @@ class VendorContainerSetupContractTest(unittest.TestCase):
             check=True,
         )
         self.assertEqual(proc.stdout.splitlines(), ["definitely-missing-pkg-xyz>=1.0"])
+
+    def test_setup_sh_probes_flagos_index_before_backend_runtime_deps(self):
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        probe_idx = setup_sh.index('probe_flagos_index "${FLAGOS_PYPI%/}/"')
+        install_idx = setup_sh.index(
+            'install_packages "${backend_runtime_args[@]}" "${BACKEND_RUNTIME_DEPS[@]}"'
+        )
+        self.assertLess(probe_idx, install_idx)
+
+    def test_verify_ascend_tle_install_behavior(self):
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        match = re.search(
+            r"verify_ascend_tle_install\(\)\s*\{.*?\n\}",
+            setup_sh,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        fn_def = match.group(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "torch.py").write_text("", encoding="utf-8")
+            (tmp / "triton").mkdir()
+            (tmp / "triton/__init__.py").write_text("", encoding="utf-8")
+            (tmp / "triton/experimental").mkdir()
+            (tmp / "triton/experimental/__init__.py").write_text("", encoding="utf-8")
+
+            def _run(compiler: str, vendor: str, with_tle: bool, with_shmem: bool):
+                tle_dir = tmp / "triton/experimental/tle"
+                if tle_dir.exists():
+                    for p in sorted(tle_dir.rglob("*"), reverse=True):
+                        p.unlink() if p.is_file() else p.rmdir()
+                    tle_dir.rmdir()
+                shmem_file = tmp / "shmem.py"
+                if shmem_file.exists():
+                    shmem_file.unlink()
+                if with_tle:
+                    (tle_dir / "language").mkdir(parents=True)
+                    (tle_dir / "__init__.py").write_text(
+                        "import shmem\n", encoding="utf-8"
+                    )
+                    (tle_dir / "language/__init__.py").write_text("", encoding="utf-8")
+                if with_shmem:
+                    shmem_file.write_text("", encoding="utf-8")
+
+                script = textwrap.dedent(
+                    f"""\
+                    ok() {{ echo "OK"; }}
+                    die() {{ echo "$*" >&2; exit 1; }}
+                    DRY_RUN=0
+                    COMPILER={compiler}
+                    BACKEND_VENDOR={vendor}
+                    PYTHON_BIN="{sys.executable}"
+                    {fn_def}
+                    verify_ascend_tle_install
+                    """
+                )
+                return subprocess.run(
+                    ["bash", "-e"],
+                    input=script,
+                    env={
+                        **os.environ,
+                        "BASH_ENV": os.devnull,
+                        "PYTHONPATH": str(tmp),
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+
+            missing_shmem = _run("flagtree", "ascend", with_tle=True, with_shmem=False)
+            self.assertNotEqual(missing_shmem.returncode, 0)
+            self.assertIn("Ascend FlagTree TLE import failed", missing_shmem.stderr)
+
+            ready = _run("flagtree", "ascend", with_tle=True, with_shmem=True)
+            self.assertEqual(ready.returncode, 0, ready.stdout + ready.stderr)
+
+            no_tle = _run("flagtree", "ascend", with_tle=False, with_shmem=False)
+            self.assertEqual(no_tle.returncode, 0, no_tle.stdout + no_tle.stderr)
+
+            non_ascend = _run("flagtree", "nvidia", with_tle=True, with_shmem=False)
+            self.assertEqual(
+                non_ascend.returncode, 0, non_ascend.stdout + non_ascend.stderr
+            )
+
+            stock_triton = _run("triton", "ascend", with_tle=True, with_shmem=False)
+            self.assertEqual(
+                stock_triton.returncode, 0, stock_triton.stdout + stock_triton.stderr
+            )
 
 
 if __name__ == "__main__":

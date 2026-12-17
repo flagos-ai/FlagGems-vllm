@@ -14,6 +14,7 @@
 
 
 from flaggems_vllm.runtime.backend._ascend.ops.add_rms_norm import add_rms_norm
+from flaggems_vllm.runtime.backend._ascend.ops.bad_words import apply_bad_words
 from flaggems_vllm.runtime.backend._ascend.ops.batch_shard import gather_sampler_output
 from flaggems_vllm.runtime.backend._ascend.ops.build_flashinfer_mixed_sparse_indices import (
     build_flashinfer_mixed_sparse_indices,
@@ -57,6 +58,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.dequantize_and_gather_k_cache imp
     dequantize_and_gather_k_cache,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._ascend.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
@@ -101,6 +103,7 @@ from flaggems_vllm.runtime.backend._ascend.ops.fused_qk_rmsnorm_rope_gate import
 from flaggems_vllm.runtime.backend._ascend.ops.fused_save_compress_norm import (
     fused_save_compress_norm,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.gate_sigmoid_mul import gate_sigmoid_mul
 from flaggems_vllm.runtime.backend._ascend.ops.gather_conv_state import (
     gather_conv_state,
 )
@@ -134,9 +137,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.indexer_gemm_score import (
 )
 from flaggems_vllm.runtime.backend._ascend.ops.indexer_k_quant_and_cache import (
     indexer_k_quant_and_cache,
-)
-from flaggems_vllm.runtime.backend._ascend.ops.insert_context_kv import (
-    insert_context_kv,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.kda_gate_cumsum import (
     kda_gate_cumsum_triton,
@@ -252,6 +252,9 @@ from flaggems_vllm.runtime.backend._ascend.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.trace_replay import apply_trace_tokens
+from flaggems_vllm.runtime.backend._ascend.ops.triton_reshape_and_cache_flash import (
+    triton_reshape_and_cache_flash,
+)
 from flaggems_vllm.runtime.backend._ascend.ops.try_low_latency_gemm import (
     try_low_latency_gemm,
 )
@@ -272,6 +275,7 @@ w8a8_block_matmul = w8a8_block_int8_matmul
 
 __all__ = [
     "add_rms_norm",
+    "apply_bad_words",
     "apply_rotary_pos_emb",
     "apply_trace_tokens",
     "build_compressor_metadata",
@@ -294,6 +298,7 @@ __all__ = [
     "dispatch_fused_moe_kernel",
     "draft_watermarking_mask",
     "dsv41_o_proj",
+    "flash_mla",
     "flash_mla_sparse_fwd_w8a8",
     "flash_mla_with_kvcache_w8a8",
     "fused_add_rms_norm",
@@ -311,6 +316,7 @@ __all__ = [
     "fused_qk_norm_rope",
     "fused_qk_rmsnorm_rope_gate",
     "fused_save_compress_norm",
+    "gate_sigmoid_mul",
     "gather_conv_state",
     "gather_kda_state",
     "gather_sampler_output",
@@ -329,7 +335,6 @@ __all__ = [
     "indexer_epilogue",
     "indexer_gemm_score",
     "indexer_k_quant_and_cache",
-    "insert_context_kv",
     "invoke_fused_moe_triton_kernel",
     "kda_gate_cumsum_triton",
     "kda_recoverssm_verify",
@@ -382,6 +387,7 @@ __all__ = [
     "top_k_top_p",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
+    "triton_reshape_and_cache_flash",
     "try_low_latency_gemm",
     "unpack_seq_triton",
     "v2_apply_penalties",

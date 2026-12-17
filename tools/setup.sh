@@ -853,6 +853,33 @@ print("triton install verified OK")
 PY
 }
 
+# Verify Ascend FlagTree TLE bindings load cleanly (catching missing runtime
+# dependencies such as cann-shmem inside setup.sh rather than later in pytest).
+verify_ascend_tle_install() {
+  if [ "${DRY_RUN}" = "1" ] || [ "${COMPILER}" != "flagtree" ] || [ "${BACKEND_VENDOR}" != "ascend" ]; then
+    return 0
+  fi
+  printf "Verifying Ascend FlagTree TLE import ..."
+  "${PYTHON_BIN}" - <<'PY' || die "Ascend FlagTree TLE import failed (check runtime_deps such as cann-shmem)"
+import importlib.util
+import sys
+
+# Older Ascend FlagTree builds (for example ascend-cann850) do not ship TLE.
+if importlib.util.find_spec("triton.experimental.tle") is None:
+    sys.exit(0)
+
+import torch  # noqa: F401
+
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    pass
+
+import triton.experimental.tle.language  # noqa: F401
+PY
+  ok
+}
+
 # ── Backend configuration ───────────────────────────────────────────────────
 parse_backend() {
   local yaml_python
@@ -863,6 +890,7 @@ parse_backend() {
   fi
 
   BACKEND_DEPS=()
+  BACKEND_RUNTIME_DEPS=()
   BACKEND_VLLM=()
   BACKEND_TRITON_POST=()
   BACKEND_ENV_SOURCE=()
@@ -905,6 +933,7 @@ emit_value("BACKEND_TRITON", entry.get("triton", ""))
 emit_value("BACKEND_FLAGTREE", entry.get("flagtree", ""))
 emit_value("BACKEND_VLLM_NOTE", entry.get("vllm_note", ""))
 emit_array("BACKEND_DEPS", entry.get("deps"))
+emit_array("BACKEND_RUNTIME_DEPS", entry.get("runtime_deps"))
 emit_array("BACKEND_VLLM", entry.get("vllm"))
 emit_array("BACKEND_TRITON_POST", entry.get("triton_post_install"))
 
@@ -920,7 +949,7 @@ emit_array("BACKEND_ENV_VALS", list(env.values()))
 # Vendor torch/accelerator pins become constraints so that installing vLLM,
 # FlagGems or this repository cannot silently replace the vendor stack.
 constraints = ["setuptools>=64,<82", "cmake>=3.20,<4"]
-for dep in entry.get("deps") or []:
+for dep in [*(entry.get("deps") or []), *(entry.get("runtime_deps") or [])]:
     dep = str(dep).strip()
     # Skip editable paths, local files and options; registry deps are PEP 508
     # requirement strings or direct URLs.
@@ -1278,6 +1307,20 @@ main() {
     ok
   fi
 
+  # Compiler runtime helpers must also be installed in vendor images, where
+  # the torch stack is preserved and FlagTree is installed with --no-deps.
+  if [ "${#BACKEND_RUNTIME_DEPS[@]}" -gt 0 ]; then
+    printf "Installing backend runtime dependencies ...\n"
+    probe_flagos_index "${FLAGOS_PYPI%/}/"
+    local -a backend_runtime_args=(--index-mode=flagos)
+    if [ "${NO_VENV}" = "1" ]; then
+      backend_runtime_args+=(--no-deps)
+    fi
+    install_packages "${backend_runtime_args[@]}" "${BACKEND_RUNTIME_DEPS[@]}" \
+      --constraint "${CONSTRAINTS_FILE}"
+    ok
+  fi
+
   if [ "${SKIP_FLAGGEMS}" = "1" ]; then
     warn "skipping flag-gems installation (SKIP_FLAGGEMS=1)"
   else
@@ -1467,6 +1510,8 @@ main() {
       die "unknown COMPILER='${COMPILER}' (expected flagtree, triton or keep)"
       ;;
   esac
+
+  verify_ascend_tle_install
 
   if [ "${STRICT_TRITON_IMPORT}" = "1" ] && [ "${COMPILER}" != "keep" ]; then
     printf "Strictly checking Triton import ..."

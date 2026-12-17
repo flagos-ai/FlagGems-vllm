@@ -1898,6 +1898,19 @@ def mhc_pre(
     assert fn.shape == (hc_mult3, hc_hidden_size)
     assert hc_base.numel() == hc_mult3, f"hc_base must hold {hc_mult3} values"
 
+    if _VENDOR == "mthreads" and _MTHREADS.supports_split_projection(residual, fn):
+        return _MTHREADS.mhc_pre_split(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+        )
+
     outer_shape = residual.shape[:-2]
     if residual.dim() == 3 and residual.is_contiguous():
 
@@ -2254,6 +2267,8 @@ if _VENDOR == "ascend":
         mhc_pre_ascend_proj_kernel,
         mhc_pre_ascend_reduce_kernel,
     )
+elif _VENDOR == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as _MTHREADS
 elif _VENDOR == "hygon":
     from flaggems_vllm.runtime.backend._hygon.ops import mhc_pre as _HYGON
 
