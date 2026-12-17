@@ -33,6 +33,7 @@ from flaggems_vllm.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.ops.trace_replay import apply_trace_tokens
 from flaggems_vllm.ops.attn_res import attn_res
 from flaggems_vllm.ops.bad_words import apply_bad_words
+from flaggems_vllm.ops.apply_grammar_bitmask import apply_grammar_bitmask
 from flaggems_vllm.ops.beam_search_score import beam_search_score, beam_search_score_
 from flaggems_vllm.ops.bf16_paged_mqa_logits import bf16_paged_mqa_logits
 from flaggems_vllm.ops.bincount import bincount
@@ -196,6 +197,7 @@ from flaggems_vllm.ops.mhc import (
     mhc_shifted_post_pre,
 )
 from flaggems_vllm.ops.min_p import apply_min_p
+from flaggems_vllm.ops.ple_gate import ple_gate
 from flaggems_vllm.ops.qwen4 import (
     NULL_BLOCK_ID,
     grouped_gemma_rmsnorm,
@@ -302,6 +304,7 @@ from flaggems_vllm.ops.topk_softmax import topk_softmax
 from flaggems_vllm.ops.topk_softplus_sqrt import topk_softplus_sqrt
 from flaggems_vllm.ops.triton_scaled_mm import triton_scaled_mm
 from flaggems_vllm.ops.triton_unified_attention import triton_unified_attention
+from flaggems_vllm.ops.try_low_latency_gemm import try_low_latency_gemm
 from flaggems_vllm.ops.unpack_seq import unpack_seq_triton
 from flaggems_vllm.ops import v2_gumbel_rng
 from flaggems_vllm.ops.v2_apply_penalties import v2_apply_penalties
@@ -375,6 +378,7 @@ __all__ = [
     "act_quant_triton",
     "add_rms_norm",
     "apply_bad_words",
+    "apply_grammar_bitmask",
     "apply_logit_bias",
     "apply_min_p",
     "apply_repetition_penalties",
@@ -560,6 +564,7 @@ __all__ = [
     "permute_copy",
     "persistent_topk",
     "ple_conv",
+    "ple_gate",
     "ple_gate_norm",
     "ple_gate_norm_",
     "ple_prefill_short_conv_",
@@ -626,6 +631,7 @@ __all__ = [
     "triton_reshape_and_cache_flash_per_token_head_quant",
     "triton_scaled_mm",
     "triton_unified_attention",
+    "try_low_latency_gemm",
     "unpack_seq_triton",
     "v2_apply_penalties",
     "v2_apply_temperature",

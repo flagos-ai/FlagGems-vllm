@@ -163,6 +163,7 @@ elif _runtime.device.vendor_name == "thead":
         fused_sigmoid_gating_delta_rule_update,
     )
     from flaggems_vllm.runtime.backend._thead.FLA.chunk_kda import (  # noqa: F811
+        chunk_kda,
         chunk_kda_fwd,
         chunk_kda_fwd_with_cumulative_g,
         chunk_kda_with_fused_gate_fwd,

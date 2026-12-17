@@ -14,7 +14,6 @@ import triton.language as tl
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.moe_permute import (
-    _copy,
     _int32_ids,
     _raw_pointer,
     _reserve_native_fields,
@@ -60,9 +59,8 @@ def _compact_plan(
         tl.store(OFF + expert, base.to(tl.int64))
 
 
-@libentry()
 @triton.jit
-def _compact_copy(
+def _copy_no_scale_kernel(
     X, PERM, Y, R: tl.constexpr, H: tl.constexpr, K: tl.constexpr, B: tl.constexpr
 ):
     row = tl.program_id(0)
@@ -71,6 +69,23 @@ def _compact_copy(
     mask = (src < R) & (col < H)
     val = tl.load(X + (src // K) * H + col, mask, other=0)
     tl.store(Y + row * H + col, val, mask)
+
+
+# Keep the compact path's fixed BF16/FP8 tiles. For other unscaled gathers,
+# tune a kernel with no scale loads: FlagTree AABS otherwise ties B to the
+# unused scale width S=0 and reduces every candidate to one element.
+_compact_copy = libentry()(_copy_no_scale_kernel)
+_tuned_copy_no_scale = libentry()(
+    libtuner(configs=runtime.get_tuned_config("moe_permute_copy"), key=["R", "H", "K"])(
+        _copy_no_scale_kernel
+    )
+)
+
+
+def _copy_no_scale(x, perm, output, rows, hidden, topk):
+    _tuned_copy_no_scale[lambda meta: (rows, triton.cdiv(hidden, meta["B"]))](
+        x, perm, output, rows, hidden, topk
+    )
 
 
 @libentry()
@@ -478,7 +493,5 @@ def moe_permute(
                 x, forward, offsets, output, rows, hidden, topk, local
             )
         else:
-            _copy[lambda meta: (rows, triton.cdiv(hidden, meta["B"]))](
-                x, None, forward, output, None, rows, hidden, topk, 0
-            )
+            _copy_no_scale(x, forward, output, rows, hidden, topk)
     return output, None, offsets, inverse, forward
