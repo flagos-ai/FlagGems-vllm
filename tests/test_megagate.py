@@ -692,6 +692,40 @@ def test_megagate_generalized_rank_window_boundary(experts, normalize):
     torch.testing.assert_close(captured[1], expected.expand_as(captured[1]))
 
 
+def test_megagate_native_launcher_include_paths(tmp_path, monkeypatch):
+    import subprocess
+
+    from torch.utils import cpp_extension
+
+    from flaggems_vllm.runtime.backend._metax.mega.megagate import kernels
+
+    sdk = tmp_path / "maca"
+    (sdk / "lib").mkdir(parents=True)
+    (sdk / "lib/libmcruntime.so").touch()
+    includes = [str(tmp_path / "torch include")]
+    monkeypatch.setenv("MACA_PATH", str(sdk))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(cpp_extension, "include_paths", lambda: includes)
+    monkeypatch.setattr(cpp_extension, "library_paths", lambda: [])
+    commands = []
+
+    def check_compile(command, **kwargs):
+        commands.append(command)
+        expected = [
+            kernels.sysconfig.get_path("include"),
+            *includes,
+            sdk / "include",
+            sdk / "tools/cu-bridge/include",
+        ]
+        assert all(f"-I{directory}" in command for directory in expected)
+        # Exercise the supported compiler-failure fallback without building.
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(kernels.subprocess, "run", check_compile)
+    assert kernels._native_launcher.__wrapped__() is None
+    assert len(commands) == 1
+
+
 def test_megagate_ci_source_selection():
     import importlib.util
     from pathlib import Path

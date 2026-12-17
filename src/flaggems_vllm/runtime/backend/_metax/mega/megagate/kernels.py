@@ -1789,7 +1789,7 @@ def _native_launcher():
                             "-O2",
                             "-DUSE_MACA",
                             f"-D_GLIBCXX_USE_CXX11_ABI={abi}",
-                            *(f"-Ids{directory}" for directory in includes),
+                            *(f"-I{directory}" for directory in includes),
                             str(source),
                             "-o",
                             str(output),
