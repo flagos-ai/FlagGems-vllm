@@ -14,11 +14,10 @@
 
 """
 Tests for flash_mla_with_kvcache Triton implementation.
-Uses the CUDA FlashMLA implementation from vLLM as ground truth.
+Uses the platform native FlashMLA provider as ground truth.
 """
 
 import math
-from functools import partial
 
 import pytest
 import torch
@@ -26,7 +25,9 @@ import torch
 import flaggems_vllm
 from benchmark.base import do_bench_cudagraph
 from benchmark.test_flash_mla_with_kvcache import (
+    HAS_CUDA_FLASHMLA,
     _native_available,
+    _prepare_native,
     bw1101_model1_params,
     make_bw1101_model1_input,
 )
@@ -46,89 +47,6 @@ triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
 DEVICE = flaggems_vllm.device
 CUDA_AVAILABLE = flaggems_vllm.runtime.torch_device_fn.is_available()
 FP8_MAX = 448.0
-
-
-def _native_api():
-    if flaggems_vllm.vendor_name == "mthreads":
-        from mate.flashmla import flash_mla_with_kvcache, get_mla_metadata
-    elif flaggems_vllm.vendor_name in ("metax", "hygon"):
-        from flash_mla import flash_mla_with_kvcache, get_mla_metadata
-    else:
-        from vllm.v1.attention.ops.flashmla import (
-            flash_mla_with_kvcache,
-            get_mla_metadata,
-        )
-    return flash_mla_with_kvcache, get_mla_metadata
-
-
-try:
-    _native_api()
-    VLLM_AVAILABLE = True
-except ImportError:
-    VLLM_AVAILABLE = False
-
-
-def _decode_fp8_cache(cache, dim):
-    """Build the equivalent BF16 input for native implementations that require it."""
-    pages, tokens = cache.shape[:2]
-    raw = cache.view(torch.uint8)
-    if dim == 512:
-        paged = raw.reshape(pages, -1)
-        data = paged[:, : tokens * 576].reshape(pages, tokens, 576)
-        exponents = paged[:, tokens * 576 :].reshape(pages, tokens, 8)[..., :7]
-        scales = torch.exp2(exponents.float() - 127)
-        nope_dim, group, rope_offset = 448, 64, 448
-    else:
-        data = raw[:, :, 0, :]
-        scales = data[..., 512:528].contiguous().view(torch.float32)
-        nope_dim, group, rope_offset = 512, 128, 528
-    nope = data[..., :nope_dim].contiguous().view(torch.float8_e4m3fn)
-    nope = (nope.float().reshape(pages, tokens, -1, group) * scales[..., None]).flatten(
-        -2
-    )
-    rope = data[..., rope_offset : rope_offset + 128].contiguous().view(torch.bfloat16)
-    return torch.cat((nope.to(torch.bfloat16), rope), dim=-1).unsqueeze(2)
-
-
-def _prepare_native(q, cache, block_table, lengths, head_dim_v, **kwargs):
-    """Return the native call with equivalent inputs and metadata ready."""
-    native, metadata = _native_api()
-    vendor = flaggems_vllm.vendor_name
-    indices = kwargs.get("indices")
-    if vendor == "metax" and indices is not None and kwargs.get("is_fp8_kvcache"):
-        # C550 native sparse decode accepts a BF16 cache.
-        cache = _decode_fp8_cache(cache, q.shape[-1])
-        if kwargs.get("extra_k_cache") is not None:
-            kwargs["extra_k_cache"] = _decode_fp8_cache(
-                kwargs["extra_k_cache"], q.shape[-1]
-            )
-        kwargs["is_fp8_kvcache"] = False
-    if vendor == "mthreads":
-        if indices is None:
-            meta, splits = metadata(lengths, q.shape[1] * q.shape[2], cache.shape[2])
-        else:
-            extra = kwargs.get("extra_indices_in_kvcache")
-            meta, splits = metadata(
-                None,
-                q.shape[1] * q.shape[2] // cache.shape[2],
-                cache.shape[2],
-                num_heads_q=q.shape[2],
-                is_fp8_kvcache=True,
-                topk=indices.shape[-1],
-                extra_topk=extra.shape[-1] if extra is not None else None,
-                q=q,
-                bs=q.shape[0],
-                topk_length=kwargs.get("topk_length"),
-                extra_topk_length=kwargs.get("extra_topk_length"),
-            )
-        kwargs.pop("out", None)
-    else:
-        meta, splits = metadata()
-        if vendor == "hygon":
-            kwargs.pop("out", None)
-    return partial(
-        native, q, cache, block_table, lengths, head_dim_v, meta, splits, **kwargs
-    )
 
 
 def generate_v32_fp8_kv_cache(
@@ -277,7 +195,7 @@ def requires_cuda_reference(mode):
 
 
 requires_error_contract_env = pytest.mark.skipif(
-    not (VLLM_AVAILABLE and CUDA_AVAILABLE),
+    not (HAS_CUDA_FLASHMLA and CUDA_AVAILABLE),
     reason="vLLM FlashMLA and CUDA are required",
 )
 requires_fp8_kvcache_decoder = pytest.mark.skipif(
@@ -761,13 +679,13 @@ def test_error_sched_meta_reuse_mismatch(overrides, message):
     bw1101_model1_params(core=cfg.QUICK_MODE),
     ids=lambda p: f"batch{p.batch}-extra-page{p.extra_page_block_size}",
 )
+@requires_cuda_reference("sparse")
 def test_sparse_decode_model1_bw1101(param, monkeypatch):
     """Full captured capacities, out buffers and live lengths during Graph replay."""
     import triton
 
     if triton.runtime.driver.active.get_current_target().arch != "gfx938":
         pytest.skip("Requires Hygon BW1101/gfx938")
-    native = pytest.importorskip("flash_mla.flash_mla_interface")
     q, cache, block_table, cache_seqlens, d_v, kwargs = make_bw1101_model1_input(param)
     assert cache.shape == (param.num_pages, param.page_block_size, 1, 584)
     assert cache.stride() == (param.page_stride, 584, 584, 1)
@@ -781,9 +699,9 @@ def test_sparse_decode_model1_bw1101(param, monkeypatch):
         )
         assert extra.stride() == (param.extra_page_stride, 584, 584, 1)
     args = (q, cache, block_table, cache_seqlens, d_v)
-    native_meta = native.get_mla_metadata()[0]
+    prepared = _prepare_native(*args, **kwargs)
     meta = triton_get_mla_metadata()[0]
-    expected, expected_lse = native.flash_mla_with_kvcache(*args, native_meta, **kwargs)
+    expected, expected_lse = prepared()
     out_buffer = torch.empty_like(q)
     allocations = []
     empty = torch.empty
@@ -809,21 +727,26 @@ def test_sparse_decode_model1_bw1101(param, monkeypatch):
         for state in meta._gfx938_schedules.values()
         for buf in state
     )
-    if not param.extra_topk and param.batch in (16, 24, 32):
+    if schedule.shape[0] != 64:
+        assert allocations == [
+            (param.batch + len(schedule), 64, 512),
+            (param.batch + len(schedule), 64),
+        ]
+    elif not param.extra_topk and param.batch in (16, 24, 32):
         assert meta._bw1101_combine == "single_partition"
         assert not allocations
     else:
         assert meta._bw1101_combine == "launched"
         slots = {8: 40, 16: 48, 24: 52, 32: 96}[param.batch] if param.extra_topk else 16
         assert allocations == [(slots, 64, 512), (slots, 64)]
-    if param.batch == 32 and param.extra_topk:
+    if len(schedule) == 64 and param.batch == 32 and param.extra_topk:
         assert meta._bw1101_cta_order == "head_then_longest_segment"
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
     torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
     assert torch.count_nonzero(actual[:, :, 1]).item() == 0
 
     # Repeat both normal entry points with the same metadata and output storage.
-    expected, expected_lse = native.flash_mla_with_kvcache(*args, native_meta, **kwargs)
+    expected, expected_lse = prepared()
     actual, lse = triton_flash_mla(*args, meta, out=out_buffer, **kwargs)
     assert meta.tile_scheduler_metadata is schedule
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
@@ -862,9 +785,7 @@ def test_sparse_decode_model1_bw1101(param, monkeypatch):
             else:
                 extra_lengths.fill_(0 if kind == "empty" else 512)
         # Native metadata is rebuilt for each changed length set, as in inference.
-        reference = native.flash_mla_with_kvcache(
-            *args, native.get_mla_metadata()[0], **kwargs
-        )
+        reference = _run_cuda(*args, **kwargs)
         values = [x.clone() for x in inputs]
         cases.extend([(values, reference)] * 2)
     _check_bw1101_replays(
@@ -878,6 +799,7 @@ def test_sparse_decode_model1_bw1101(param, monkeypatch):
 )
 @pytest.mark.parametrize("batch", [41, 64] if cfg.QUICK_MODE else [41, 64, 81, 127])
 @pytest.mark.parametrize("extra_page", [0, 256] if cfg.QUICK_MODE else [0, 128, 256])
+@requires_cuda_reference("sparse")
 def test_sparse_decode_model1_bw1101_prefill_rows(batch, extra_page):
     """Short chat prefill has more query rows than concurrent requests.
 
@@ -889,7 +811,6 @@ def test_sparse_decode_model1_bw1101_prefill_rows(batch, extra_page):
 
     if triton.runtime.driver.active.get_current_target().arch != "gfx938":
         pytest.skip("Requires Hygon BW1101/gfx938")
-    native = pytest.importorskip("flash_mla.flash_mla_interface")
 
     def packed_cache(page):
         stride = math.ceil(page * 584 / 576) * 576
@@ -932,9 +853,7 @@ def test_sparse_decode_model1_bw1101_prefill_rows(batch, extra_page):
         )
     args = (q, cache, None, None, 512)
     meta = triton_get_mla_metadata()[0]
-    expected, expected_lse = native.flash_mla_with_kvcache(
-        *args, native.get_mla_metadata()[0], **kwargs
-    )
+    expected, expected_lse = _run_cuda(*args, **kwargs)
     out = torch.empty_like(q)
     actual, lse = triton_flash_mla(*args, meta, out=out, **kwargs)
     assert actual.data_ptr() == out.data_ptr()
@@ -945,9 +864,7 @@ def test_sparse_decode_model1_bw1101_prefill_rows(batch, extra_page):
     cases = []
     for length in (16, 64, 0, 32):
         lengths.fill_(length)
-        reference = native.flash_mla_with_kvcache(
-            *args, native.get_mla_metadata()[0], **kwargs
-        )
+        reference = _run_cuda(*args, **kwargs)
         cases.append(([lengths.clone()], reference))
     _check_bw1101_replays(
         lambda: triton_flash_mla(*args, meta, **kwargs), [lengths], cases, calls=4
@@ -958,18 +875,15 @@ def test_sparse_decode_model1_bw1101_prefill_rows(batch, extra_page):
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
 )
+@requires_cuda_reference("sparse")
 def test_bw1101_model1_runs_with_stock_tle(monkeypatch):
-    native = pytest.importorskip("flash_mla.flash_mla_interface")
     args = _bw1101_prefill_case(8)
     import triton.experimental.tle.language as tle
 
     monkeypatch.delattr(tle.gpu, "HcuMmaEncoding", raising=False)
     meta = triton_get_mla_metadata()[0]
-    native_meta = native.get_mla_metadata()[0]
     actual = triton_flash_mla(**args, tile_scheduler_metadata=meta)
-    expected = native.flash_mla_with_kvcache(
-        **args, tile_scheduler_metadata=native_meta
-    )
+    expected = _run_cuda(**args)
     assert meta._bw1101_pipeline == "native_flow"
     _bw1101_prefill_compare(actual, expected)
 
@@ -979,6 +893,7 @@ def test_bw1101_model1_runs_with_stock_tle(monkeypatch):
     flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
 )
 @pytest.mark.parametrize("batch", [8, 33], ids=["tle-decode", "triton-prefill"])
+@requires_cuda_reference("sparse")
 def test_bw1101_model1_tle_capability_check(batch, monkeypatch):
     from triton.experimental import tle as tle_api
 
@@ -996,10 +911,7 @@ def test_bw1101_model1_tle_capability_check(batch, monkeypatch):
         [("gpu.set_layout", "gpu.alloc", "gpu.local_ptr")] if batch == 8 else []
     )
     assert meta._bw1101_config[0] == 64
-    native = pytest.importorskip("flash_mla.flash_mla_interface")
-    expected = native.flash_mla_with_kvcache(
-        **args, tile_scheduler_metadata=native.get_mla_metadata()[0]
-    )
+    expected = _run_cuda(**args)
     _bw1101_prefill_compare(actual, expected)
 
 
@@ -1225,8 +1137,8 @@ def test_bw1101_model1_masks_out_of_range_kv_indices(batch, main_topk, has_extra
     "batch",
     [32, 33, 257] if cfg.QUICK_MODE else [32, 33, 35, 41, 52, 133, 179, 256, 257],
 )
+@requires_cuda_reference("sparse")
 def test_bw1101_model1_prefill_row_boundaries_match_native(batch):
-    native = pytest.importorskip("flash_mla.flash_mla_interface")
     args = _bw1101_prefill_case(batch)
     pattern = torch.arange(batch, dtype=torch.int32, device="cuda") % 8
     args["topk_length"].copy_(
@@ -1240,9 +1152,8 @@ def test_bw1101_model1_prefill_row_boundaries_match_native(batch):
         )[pattern]
     )
     (cm, _) = triton_get_mla_metadata()
-    (nm, _) = native.get_mla_metadata()
     actual = flaggems_vllm.flash_mla_with_kvcache(**args, tile_scheduler_metadata=cm)
-    expected = native.flash_mla_with_kvcache(**args, tile_scheduler_metadata=nm)
+    expected = _run_cuda(**args)
     _bw1101_prefill_compare(actual, expected)
     assert cm._bw1101_config[0] == (16 if batch <= 32 else 64)
 
@@ -1253,10 +1164,10 @@ def test_bw1101_model1_prefill_row_boundaries_match_native(batch):
 )
 @pytest.mark.parametrize("batch", [33, 257] if cfg.QUICK_MODE else [33, 256, 257])
 @pytest.mark.parametrize("start_empty", [False, True])
+@requires_cuda_reference("sparse")
 def test_bw1101_model1_prefill_graph_dynamic_lengths_and_poisoned_outputs(
     batch, start_empty
 ):
-    native = pytest.importorskip("flash_mla.flash_mla_interface")
     args = _bw1101_prefill_case(batch, start_empty)
     (cm, _) = triton_get_mla_metadata()
     inputs = [args["topk_length"], args["extra_topk_length"]]
@@ -1280,8 +1191,7 @@ def test_bw1101_model1_prefill_graph_dynamic_lengths_and_poisoned_outputs(
                     dtype=torch.int32,
                 )[row]
             )
-        (nm, _) = native.get_mla_metadata()
-        expected = native.flash_mla_with_kvcache(**args, tile_scheduler_metadata=nm)
+        expected = _run_cuda(**args)
         cases.append(([x.clone() for x in inputs], expected))
     for dst, src in zip(inputs, initial):
         dst.copy_(src)
@@ -1357,6 +1267,7 @@ def test_gfx938_model1_e8m0_zero_exponent(batch, extra):
 
 @pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon")
 @pytest.mark.parametrize("batch, slots", [(8, 40), (16, 48), (24, 52)])
+@requires_cuda_reference("sparse")
 def test_gfx938_model1_peak_splits(batch, slots):
     # Full lengths are not the worst case: 9 tiles for B8, 7 for B16,
     # and four 9-tile plus twenty 5-tile requests for B24.
@@ -1368,10 +1279,7 @@ def test_gfx938_model1_peak_splits(batch, slots):
     if batch == 24:
         extra[:4].fill_(7 * 64)
     meta = triton_get_mla_metadata()[0]
-    native = pytest.importorskip("flash_mla.flash_mla_interface")
-    expected = native.flash_mla_with_kvcache(
-        **args, tile_scheduler_metadata=native.get_mla_metadata()[0]
-    )
+    expected = _run_cuda(**args)
     actual = triton_flash_mla(**args, tile_scheduler_metadata=meta)
     assert meta.num_splits[-1].item() == slots
     _bw1101_prefill_compare(actual, expected)

@@ -49,8 +49,7 @@ def _native_api():
 
 
 try:
-    _native_api()
-    HAS_CUDA_FLASHMLA = True
+    HAS_CUDA_FLASHMLA = all(callable(fn) for fn in _native_api())
 except ImportError:
     HAS_CUDA_FLASHMLA = False
 
@@ -274,7 +273,8 @@ def _triton_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs
 
 
 class FlashMLAWithKVCacheBenchmark(base.Benchmark):
-    def __init__(self):
+    def __init__(self, params=None):
+        self.params = params
         super().__init__(
             "flash_mla_with_kvcache",
             _cuda_wrapper,
@@ -297,7 +297,10 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         _ = dtype
-        for param in self.get_performance_test_params():
+        params = (
+            self.get_performance_test_params() if self.params is None else self.params
+        )
+        for param in params:
             if _native_available("sparse" if param.topk else "dense"):
                 yield from self.make_input(param)
 
@@ -455,6 +458,9 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
     @staticmethod
     def make_input(param: TestParam):
         global _counter
+        if param.page_stride is not None:
+            yield make_bw1101_model1_input(param)
+            return
         _init_seed(_counter)
         _counter += 1
 
@@ -686,35 +692,6 @@ def make_bw1101_model1_input(param):
     return q, cache, None, None, 512, kwargs
 
 
-class BW1101Model1Benchmark(FlashMLAWithKVCacheBenchmark):
-    def __init__(self, native):
-        super().__init__()
-        self.native = native
-        self.torch_op = self._native_call
-        self.set_gems(self._gems_call)
-
-    @staticmethod
-    def get_performance_test_params():
-        core = base.Config.bench_level == consts.BenchLevel.CORE
-        params = bw1101_model1_params(core=core)
-        return params if core else params + bw1101_model1_prefill_params()
-
-    def get_input_iter(self, dtype):
-        for param in self.get_performance_test_params():
-            # The captured inference reuses metadata across calls at one layout.
-            self._native_metadata = self.native.get_mla_metadata()[0]
-            self._candidate_metadata = triton_get_mla_metadata()[0]
-            yield make_bw1101_model1_input(param)
-
-    def _native_call(self, *args, **kwargs):
-        return self.native.flash_mla_with_kvcache(
-            *args, self._native_metadata, **kwargs
-        )
-
-    def _gems_call(self, *args, **kwargs):
-        return triton_flash_mla(*args, self._candidate_metadata, **kwargs)
-
-
 @pytest.mark.flash_mla_with_kvcache
 @pytest.mark.skipif(
     flaggems_vllm.vendor_name != "hygon" or not torch.cuda.is_available(),
@@ -725,5 +702,10 @@ def test_flash_mla_with_kvcache_bw1101():
 
     if triton.runtime.driver.active.get_current_target().arch != "gfx938":
         pytest.skip("Requires Hygon BW1101/gfx938")
-    native = pytest.importorskip("flash_mla.flash_mla_interface")
-    BW1101Model1Benchmark(native).run()
+    if not _native_available("sparse"):
+        pytest.skip("Requires Hygon FlashMLA")
+    core = Config.bench_level == consts.BenchLevel.CORE
+    params = bw1101_model1_params(core=core)
+    if not core:
+        params.extend(bw1101_model1_prefill_params())
+    FlashMLAWithKVCacheBenchmark(params).run()
