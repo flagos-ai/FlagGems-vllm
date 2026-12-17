@@ -31,9 +31,7 @@ from benchmark.test_flash_mla_with_kvcache import (
     bw1101_model1_params,
     make_bw1101_model1_input,
 )
-from flaggems_vllm.ops.flash_mla_with_kvcache import (
-    FlashMLASchedMeta,
-)
+from flaggems_vllm.ops.flash_mla_with_kvcache import FlashMLASchedMeta
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     get_mla_metadata as triton_get_mla_metadata,
 )
