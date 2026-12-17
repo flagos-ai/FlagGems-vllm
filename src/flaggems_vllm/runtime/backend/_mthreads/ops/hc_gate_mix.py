@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from flaggems_vllm import runtime
-from flaggems_vllm.ops.hc_gate_mix import _prepare_hc_gate_mix
+from flaggems_vllm.ops.hc_gate_mix import _launch_hc_gate_mix, _prepare_hc_gate_mix
 from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -40,8 +40,7 @@ def _hc_gate_mix_mthreads_kernel(
         offsets = stream * H + columns[None, :]
         gate = tl.load(G + rows[:, None] * SG + offsets, mask, other=0.0).to(tl.float32)
         x = tl.load(X + rows[:, None] * SX + offsets, mask, other=0.0).to(tl.float32)
-        weight = tl.sigmoid(gate)
-        acc = tl.fma(weight, x, acc)
+        acc += tl.sigmoid(gate) * x
     acc /= HC
     tl.store(Y + rows[:, None] * H + columns[None, :], acc, mask)
 
@@ -49,6 +48,9 @@ def _hc_gate_mix_mthreads_kernel(
 def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
     logger.debug("GEMS_MTHREADS HC_GATE_MIX")
     output, spec = _prepare_hc_gate_mix(x, gate, hc_count)
+    # Only BF16 inputs preserve vLLM's signed zeros with the tiled kernel.
+    if x.dtype != torch.bfloat16 or gate.dtype != torch.bfloat16:
+        return _launch_hc_gate_mix(x, gate, output, spec)
     if output.numel() == 0:
         return output
     with runtime.torch_device_fn.device(x.device):

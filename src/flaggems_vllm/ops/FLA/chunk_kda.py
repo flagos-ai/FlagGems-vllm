@@ -2922,6 +2922,7 @@ def _kda_gate_beta_row_kernel(
     BT: tl.constexpr,
     HAS_DT_BIAS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    USE_EXP2: tl.constexpr,
 ):
     """Whole-row variant: each program owns ``BT`` tokens x ``H*D`` columns.
 
@@ -2947,7 +2948,12 @@ def _kda_gate_beta_row_kernel(
     o_h = o_c // D
     b_a = tl.exp(tl.load(A_log + o_h).to(tl.float32))
     if USE_LOWER_BOUND:
-        b_gate = lower_bound * tl.sigmoid(b_a[None, :] * b_g)
+        if USE_EXP2:
+            b_gate = lower_bound * (
+                1.0 / (1.0 + tl.exp2(-b_a[None, :] * b_g * 1.4426950408889634))
+            )
+        else:
+            b_gate = lower_bound * tl.sigmoid(b_a[None, :] * b_g)
     else:
         b_scaled = b_g * softplus_beta
         b_softplus = tl.where(
@@ -3043,6 +3049,7 @@ def _launch_gate_row(
         BT=bt,
         HAS_DT_BIAS=dt_bias is not None,
         USE_LOWER_BOUND=lower_bound is not None,
+        USE_EXP2=_is_hcu_device(),
         num_warps=4,
     )
     return True
@@ -3299,7 +3306,11 @@ def fused_kda_gate_chunk_cumsum(
 )
 @triton.autotune(
     configs=_INTRA_TUNED_CONFIGS,
-    key=["H", "HV", "K", "V", "BT", "BOUNDED_INTRA"],
+    # The winning intra tile is shape-dependent: PPU T=512 K=V=128 picks
+    # BK=16 (~14% faster than BK=32/64), while long rows stay on wider tiles.
+    # DTYPE_ID splits fp16 and bf16: H100 fused bf16 T=512 was ~3x slower when
+    # it reused the fp16 winner of the same shape.
+    key=["H", "HV", "K", "V", "BT", "BOUNDED_INTRA", "T", "DTYPE_ID"],
 )
 @triton.jit(do_not_specialize=["T"])
 def _kda_fwd_intra_triton_kernel(
@@ -3343,6 +3354,7 @@ def _kda_fwd_intra_triton_kernel(
     HAS_DT_BIAS: tl.constexpr,
     CUMULATIVE_G: tl.constexpr,
     BOUNDED_INTRA: tl.constexpr,
+    DTYPE_ID: tl.constexpr,
 ):
     i_t, i_bh = tl.program_id(0), tl.program_id(1)
     i_b, i_hv = i_bh // HV, i_bh % HV
@@ -3677,6 +3689,9 @@ def _kda_fwd_intra_triton(
         K=K,
         V=V,
         BT=BT,
+        DTYPE_ID=(
+            0 if q.dtype == torch.float16 else (1 if q.dtype == torch.bfloat16 else 2)
+        ),
     )
     return w, u, qg, kg, Aqk, Akk, g_out
 
@@ -3697,7 +3712,10 @@ def _kda_fwd_intra_triton(
 # process had already run ``1/2048/8/64/64``).
 @triton.autotune(
     configs=_HO_TUNED_CONFIGS,
-    key=["HV", "K", "V", "BT", "UNROLL"],
+    # Same T-split for state/output: H100 fused bf16 T=512 K=V=128 dropped
+    # from 0.310 ms to 0.213 ms once it stopped reusing the T=8192 config.
+    # DTYPE_ID splits fp16 and bf16, whose winning cells differ at small T.
+    key=["HV", "K", "V", "BT", "UNROLL", "T", "DTYPE_ID"],
 )
 @triton.jit(do_not_specialize=["T"])
 def _kda_fwd_h_o_triton_kernel(
@@ -3730,6 +3748,7 @@ def _kda_fwd_h_o_triton_kernel(
     NSEG: tl.constexpr,
     PASS1: tl.constexpr,
     SEG_CHUNKS: tl.constexpr,
+    DTYPE_ID: tl.constexpr,
 ):
     # ``NSEG > 1`` runs the two-pass segmented scan: the program id on axis 1 is
     # the segment, so the grid is ``(V / BV, NSEG, N * HV)`` and each program only
@@ -4468,6 +4487,9 @@ def _kda_fwd_h_o_triton(
         NSEG=n_seg,
         PASS1=False,
         SEG_CHUNKS=0,
+        DTYPE_ID=(
+            0 if kg.dtype == torch.float16 else (1 if kg.dtype == torch.bfloat16 else 2)
+        ),
     )
     if BT == 64:
         # The autotune space was tuned at BT=16; several of its cells need more

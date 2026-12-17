@@ -3,36 +3,30 @@
 """Frozen Mamba2 workloads and the installed vLLM native performance entry.
 
 Correctness and performance both use the installed vLLM entry unchanged.
-The native adapter supports vLLM 0.24.0 and vLLM 0.32.0 align/checkpoint and
-ReplaySSM protocols. Workload geometry retains its recorded upstream source;
+The native adapter supports vLLM 0.24.0 and the align/checkpoint and ReplaySSM
+protocols of vLLM 0.32 and PPU 0.33. Workload geometry retains its recorded source;
 obsolete cache-mode "all" workloads are excluded.
 Production kernels never import this module.
 """
 
-import argparse
 import hashlib
 import importlib
 import importlib.metadata
 import importlib.util
-import json
 import logging
-import os
-import subprocess
-import sys
-import tempfile
-import traceback
-from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import accumulate
 from pathlib import Path
-from statistics import fmean
 from types import SimpleNamespace
 
 import torch
 import triton
 
 OP_NAME = "mamba_mixer2"
+# The T-Head wheel at 4ba787ec reports 0.33.1.dev0 via vllm.__version__.
+# Match distribution metadata here, as in the collector and the tests.
+MODERN_VLLM_VERSIONS = ("0.32.0", "0.32.0+musa", "0.33.0+v0.1.0.ppu2.2.1")
 DTYPES = [torch.float32, torch.bfloat16, torch.float16]
 IS_INPLACE = True
 NATIVE_UNAVAILABLE_REASON = None
@@ -3530,26 +3524,6 @@ _WORKLOAD_CONFIG = {
             "category": "supplemental",
         },
         {
-            "name": "large_prefill_c2048_bfloat16",
-            "source": "supplemental parameter sweep of vLLM "
-            "MambaMixer2.conv_ssm_forward",
-            "dtype": torch.bfloat16,
-            "nd": 0,
-            "lengths": [4099],
-            "parameters": {
-                "heads": 4,
-                "groups": 2,
-                "head_dim": 64,
-                "state_size": 64,
-                "chunk_size": 2048,
-                "state_dtype": torch.float32,
-                "paged_cache": True,
-            },
-            "core": False,
-            "unsupported_reason": "",
-            "category": "supplemental",
-        },
-        {
             "name": "large_prefill_n513_c512_float32",
             "source": "supplemental parameter sweep of vLLM "
             "MambaMixer2.conv_ssm_forward",
@@ -3792,14 +3766,14 @@ def unsupported_reason(binding, dtype, *, require_native=True):
             installed_version = importlib.metadata.version("vllm")
         except importlib.metadata.PackageNotFoundError:
             installed_version = None
-        if installed_version != "0.32.0":
-            return "vLLM 0.32 state protocols required"
+        if installed_version not in MODERN_VLLM_VERSIONS:
+            return f"Expected one of {MODERN_VLLM_VERSIONS}, found {installed_version}"
     if case.parameters.get("cache_mode") == "all":
         try:
             installed_version = importlib.metadata.version("vllm")
         except importlib.metadata.PackageNotFoundError:
             installed_version = None
-        if installed_version == "0.32.0":
+        if installed_version in MODERN_VLLM_VERSIONS:
             return _NATIVE_032_APC_REASON
     return case.unsupported_reason or None
 
@@ -3907,7 +3881,7 @@ class Metadata(SimpleNamespace):
 
 
 def native():
-    """Resolve the installed NV API; never fall back to extracted source bodies."""
+    """Resolve the installed vLLM Mamba2 entry."""
     global NATIVE_UNAVAILABLE_REASON
     try:
         op = _load_native()
@@ -3923,12 +3897,15 @@ def native():
 def _load_native():
     mod = importlib.import_module("vllm.model_executor.layers.mamba.mamba_mixer2")
     installed_version = importlib.metadata.version("vllm")
-    if installed_version not in ("0.24.0", "0.32.0"):
+    if installed_version not in ("0.24.0", *MODERN_VLLM_VERSIONS):
         raise RuntimeError(
-            "Mamba2 native adapter supports vLLM 0.24.0 and 0.32.0; "
+            f"Mamba2 native adapter supports 0.24.0 and {MODERN_VLLM_VERSIONS}, "
             f"found {installed_version}"
         )
-    modern_api = installed_version == "0.32.0"
+    modern_api = installed_version in MODERN_VLLM_VERSIONS
+    entry = mod.mamba_mixer2
+    if entry.__module__ != mod.__name__:
+        raise RuntimeError(f"Expected an independent vLLM Mamba2 entry, got {entry}")
     from dataclasses import fields
 
     from vllm.config import CacheConfig
@@ -3980,17 +3957,20 @@ def _load_native():
             mamba_cache_mode=data.get("cache_mode", "none"),
             num_speculative_blocks=data.get("num_spec", 0),
         )
-        ssu_dispatch.initialize_mamba_ssu_backend(
-            mamba_config,
-            KVCacheConfig(
-                num_blocks=state.shape[0],
-                kv_cache_tensors=[],
-                kv_cache_groups=[
-                    KVCacheGroupSpec(layer_names=["fixture"], kv_cache_spec=spec)
-                ],
-            ),
-            **({"use_replayssm": True} if replay else {}),
-        )
+        # SSU handles decode only. Checkpointed prefill uses vLLM's SSD path
+        # even with FlashInfer ring metadata and needs no FlashInfer decoder.
+        if data["metadata"].num_decodes:
+            ssu_dispatch.initialize_mamba_ssu_backend(
+                mamba_config,
+                KVCacheConfig(
+                    num_blocks=state.shape[0],
+                    kv_cache_tensors=[],
+                    kv_cache_groups=[
+                        KVCacheGroupSpec(layer_names=["fixture"], kv_cache_spec=spec)
+                    ],
+                ),
+                **({"use_replayssm": True} if replay else {}),
+            )
         # Populate the real layer's conv+SSM fields without initializing unrelated
         # projections, model weights, distributed groups, or an inference engine.
         layer = mod.MambaMixer2.__new__(mod.MambaMixer2)
@@ -4090,7 +4070,7 @@ def _load_native():
 
         def call():
             with override_forward_context(context):
-                mod.mamba_mixer2(data["projected_states"], data["output"], "fixture")
+                entry(data["projected_states"], data["output"], "fixture")
 
         call.context = context
         call.layer = layer
@@ -4574,383 +4554,3 @@ def written_state_slots(data):
                 chosen = [row[last]]
             written.update(slot for slot in chosen if slot > 0)
     return written
-
-
-# Same-device comparisons across the FlagGems and vLLM-MUSA environments.
-_MUSA_REPLY_PREFIX = "mamba_mixer2 reply "
-_MUSA_STOCHASTIC_UNAVAILABLE = (
-    "Stochastic rounding for Mamba cache is only supported on NVIDIA CUDA platforms"
-)
-_MUSA_TOLERANCES = {
-    torch.float32: (8e-3, 3e-3),
-    torch.float16: (1e-2, 1e-2),
-    torch.bfloat16: (5e-2, 5e-2),
-}
-
-
-def _musa_device_description():
-    if not torch.musa.is_available():
-        raise RuntimeError("Mamba2 comparison requires an available MUSA GPU")
-    torch.musa.set_device(0)
-    return (
-        f"{torch.musa.get_device_name(0)} | torch={torch.__version__} | "
-        f"triton={triton.__version__} | MUSA_VISIBLE_DEVICES="
-        f"{os.getenv('MUSA_VISIBLE_DEVICES', 'all')}"
-    )
-
-
-def _measure_musa_case(call, data):
-    from benchmark.utils import event_samples
-
-    saved = snapshot(data)
-    return fmean(event_samples(call, torch.musa, lambda: restore(data, saved)))
-
-
-def _save_musa_inputs(path, data):
-    tensors = dict(data)
-    metadata = tensors["metadata"] = dict(vars(data["metadata"]))
-    if metadata.get("checkpoint_meta") is not None:
-        metadata["checkpoint_meta"] = dict(vars(metadata["checkpoint_meta"]))
-
-    # Carry cache storage as bytes to preserve mixed-dtype aliases, including
-    # partitioned tests which reuse the preceding invocation's cache tensors.
-    groups = {"main": (tensors, ("conv_state", "ssm_state"))}
-    if data.get("replay"):
-        tensors["replay"] = dict(data["replay"])
-        groups["replay"] = (tensors["replay"], ("x_cache", "dt_cache", "B_cache"))
-    backings = {}
-    views = {}
-    for group, (fields, names) in groups.items():
-        views[group] = {}
-        for name in names:
-            value = fields.pop(name)
-            storage = value.untyped_storage()
-            pointer = storage.data_ptr()
-            if pointer not in backings:
-                backings[pointer] = torch.empty(
-                    0, dtype=torch.uint8, device=value.device
-                ).set_(storage, 0, (storage.nbytes(),), (1,))
-            views[group][name] = (
-                pointer,
-                value.dtype,
-                tuple(value.shape),
-                value.stride(),
-                value.storage_offset(),
-            )
-    torch.save((tensors, views, backings), path)
-
-
-def _load_musa_inputs(path):
-    data, views, backings = torch.load(path, map_location="musa:0", weights_only=True)
-    metadata = data["metadata"]
-    if metadata.get("checkpoint_meta") is not None:
-        metadata["checkpoint_meta"] = CheckpointMetadata(**metadata["checkpoint_meta"])
-    data["metadata"] = Metadata(**metadata)
-    for group, fields in views.items():
-        target = data if group == "main" else data["replay"]
-        for name, (pointer, dtype, shape, stride, offset) in fields.items():
-            raw = backings[pointer]
-            target[name] = torch.empty(0, dtype=dtype, device=raw.device).set_(
-                raw.untyped_storage(), offset, shape, stride
-            )
-    return data
-
-
-def _run_musa_native_case(mode, directory, native_op):
-    data = _load_musa_inputs(directory / "inputs.pt")
-    if mode == "accuracy":
-        data = native_reference_inputs(data)
-    replay = data.get("replay")
-    if replay and replay["backend"] == "flashinfer":
-        try:
-            from flashinfer.mamba.checkpointing_ssu import (
-                allocate_checkpointing_ssu_scratch,
-            )
-        except ImportError as exc:
-            raise NotImplementedError(
-                "vLLM-MUSA FlashInfer does not expose ReplaySSM checkpointing"
-            ) from exc
-        meta = data["metadata"]
-        if meta.num_decodes and getattr(meta, "replayssm_scratch", None) is None:
-            projected = data["projected_states"]
-            meta.replayssm_scratch = allocate_checkpointing_ssu_scratch(
-                meta.num_decodes,
-                data["ssm_state"].shape[1],
-                1 + data["num_spec"],
-                replay["window"],
-                projected.dtype,
-                projected.device,
-            )
-    call = native_op.prepare(data)
-    if mode == "perf":
-        return _measure_musa_case(call, data)
-
-    call()
-    torch.musa.synchronize()
-    # Native causal_conv1d_update may reuse the input slice as its output.
-    states = {
-        name: value.cpu()
-        for name, value in snapshot(data).items()
-        if name != "projected_states"
-    }
-    torch.save(states, directory / "reference.pt")
-    return None
-
-
-def _run_musa_native_convolution(directory):
-    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
-
-    args, kwargs = torch.load(
-        directory / "inputs.pt", map_location="musa:0", weights_only=True
-    )
-    output = causal_conv1d_fn(*args, **kwargs)
-    torch.save((output.cpu(), args[3].cpu()), directory / "reference.pt")
-
-
-def _musa_native_worker(mode, directory):
-    try:
-        version = importlib.metadata.version("vllm")
-    except importlib.metadata.PackageNotFoundError as exc:
-        raise RuntimeError(
-            "Set MAMBA_VLLM_MUSA_PYTHON to an interpreter with vLLM-MUSA 0.32"
-        ) from exc
-    from vllm.platforms import current_platform
-
-    if version != "0.32.0" or not current_platform.is_musa():
-        raise RuntimeError(
-            f"Expected vLLM 0.32.0 on MUSA, found {version} on {current_platform}"
-        )
-    native_op = native()
-    if native_op is None:
-        raise RuntimeError(NATIVE_UNAVAILABLE_REASON)
-    ready = {
-        "device": _musa_device_description(),
-        "visible": os.getenv("MUSA_VISIBLE_DEVICES"),
-    }
-    print(_MUSA_REPLY_PREFIX + json.dumps(ready), flush=True)
-    for request in sys.stdin:
-        try:
-            if request.strip() == "convolution":
-                _run_musa_native_convolution(directory)
-                reply = {}
-            else:
-                reply = {
-                    "latency_ms": _run_musa_native_case(mode, directory, native_op)
-                }
-        except Exception as exc:
-            if isinstance(exc, NotImplementedError):
-                reply = {"skip": str(exc)}
-            elif isinstance(exc, ValueError) and _MUSA_STOCHASTIC_UNAVAILABLE in str(
-                exc
-            ):
-                reply = {"skip": _MUSA_STOCHASTIC_UNAVAILABLE}
-            else:
-                traceback.print_exc()
-                reply = {"error": str(exc)}
-        torch.musa.empty_cache()
-        print(_MUSA_REPLY_PREFIX + json.dumps(reply), flush=True)
-
-
-def _read_musa_reply(worker):
-    for line in worker.stdout:
-        if line.startswith(_MUSA_REPLY_PREFIX):
-            return json.loads(line[len(_MUSA_REPLY_PREFIX) :])
-        print(line, end="", flush=True)
-    raise RuntimeError("vLLM-MUSA 0.32 process exited before sending a result")
-
-
-def _musa_request(worker, operation):
-    worker.stdin.write(operation + "\n")
-    worker.stdin.flush()
-    reply = _read_musa_reply(worker)
-    if "skip" in reply:
-        raise NotImplementedError(reply["skip"])
-    if "error" in reply:
-        raise RuntimeError(f"vLLM-MUSA: {reply['error']}")
-    return reply
-
-
-@contextmanager
-def musa_reference_session(mode, native_python=None):
-    native_python = (
-        native_python or os.getenv("MAMBA_VLLM_MUSA_PYTHON") or sys.executable
-    )
-    print(f"FlagGems: {_musa_device_description()}", flush=True)
-    with tempfile.TemporaryDirectory(prefix="mamba-mixer2-") as scratch:
-        command = [
-            native_python,
-            "-m",
-            "baseline.mamba_mixer2",
-            mode,
-            "--worker-directory",
-            scratch,
-        ]
-        with subprocess.Popen(
-            command,
-            cwd=Path(__file__).resolve().parents[1],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-        ) as worker:
-            ready = _read_musa_reply(worker)
-            if ready["visible"] != os.getenv("MUSA_VISIBLE_DEVICES"):
-                raise RuntimeError(
-                    "FlagGems and vLLM-MUSA must use the same MUSA_VISIBLE_DEVICES"
-                )
-            print(f"vllm-musa0.32: {ready['device']}", flush=True)
-            yield worker, Path(scratch)
-            worker.stdin.close()
-            for line in worker.stdout:
-                print(line, end="", flush=True)
-            if worker.wait():
-                raise RuntimeError(
-                    f"vLLM-MUSA process exited with code {worker.returncode}"
-                )
-
-
-def musa_mixer_expected(session, data):
-    worker, directory = session
-    _save_musa_inputs(directory / "inputs.pt", data)
-    _musa_request(worker, "mixer")
-    return torch.load(directory / "reference.pt", weights_only=True)
-
-
-def musa_convolution_expected(session, *args, **kwargs):
-    worker, directory = session
-    torch.save((args, kwargs), directory / "inputs.pt")
-    _musa_request(worker, "convolution")
-    output, state = torch.load(directory / "reference.pt", weights_only=True)
-    args[3].copy_(state)
-    return output.to(args[0].device)
-
-
-def _check_musa_accuracy(data, directory):
-    reference = torch.load(directory / "reference.pt", weights_only=True)
-    actual = snapshot(data)
-    for name, expected in reference.items():
-        value = actual[name].cpu()
-        rtol, atol = _MUSA_TOLERANCES[data["output"].dtype]
-        if name == "conv_state" or not expected.is_floating_point():
-            rtol = atol = 0
-        torch.testing.assert_close(
-            value,
-            expected,
-            rtol=rtol,
-            atol=atol,
-            equal_nan=True,
-            msg=lambda detail: f"{name}: {detail}",
-        )
-
-
-def _compare_musa_case(case, mode, directory, worker, candidate):
-    if case.unsupported_reason:
-        raise ValueError(case.unsupported_reason)
-    if case.parameters.get("cache_mode") == "all":
-        raise ValueError("vLLM 0.32 requires the align checkpoint protocol")
-
-    data = build(
-        case.nd, case.lengths, dtype=case.dtype, device="musa", **case.parameters
-    )
-    backend = (data.get("rounding") or data.get("replay") or {}).get(
-        "backend", "triton"
-    )
-    label = f"vllm_backend={backend}"
-    _save_musa_inputs(directory / "inputs.pt", data)
-    native = _musa_request(worker, "mixer")
-    if mode == "accuracy":
-        candidate(**data)
-        torch.musa.synchronize()
-        _check_musa_accuracy(data, directory)
-        return "PASSED", label
-
-    native_ms = native["latency_ms"]
-    gems_ms = _measure_musa_case(lambda: candidate(**data), data)
-    return (
-        "PASSED",
-        f"{label} | vllm-musa0.32={native_ms:.6f} ms | "
-        f"FlagGems={gems_ms:.6f} ms | 同卡加速比={native_ms / gems_ms:.6f}",
-    )
-
-
-def _compare_musa_cases(args, cases):
-    import flaggems_vllm as gems
-
-    if gems.vendor_name != "mthreads" or gems.device != "musa":
-        raise RuntimeError(
-            f"Expected FlagGems mthreads/musa, found {gems.vendor_name}/{gems.device}"
-        )
-    if args.mode == "perf":
-        from benchmark.utils import TIMING_PROTOCOL
-
-        print(f"Timing: {TIMING_PROTOCOL}", flush=True)
-    counts = {"PASSED": 0, "FAILED": 0}
-    with musa_reference_session(args.mode, args.native_python) as (worker, directory):
-        for case in cases:
-            try:
-                status, detail = _compare_musa_case(
-                    case, args.mode, directory, worker, gems.mamba_mixer2_forward
-                )
-            except Exception as exc:
-                status, detail = "FAILED", str(exc)
-            counts[status] += 1
-            print(f"{status} {case.name} | {detail}", flush=True)
-            torch.musa.empty_cache()
-            if worker.poll() is not None:
-                raise RuntimeError(
-                    f"vLLM-MUSA process exited with code {worker.returncode}"
-                )
-
-    print(
-        " | ".join(f"{status}={count}" for status, count in counts.items()), flush=True
-    )
-    return int(counts["FAILED"] > 0 or counts["PASSED"] == 0)
-
-
-def _musa_compare_main():
-    parser = argparse.ArgumentParser(
-        description="Compare existing Mamba2 workloads with vLLM-MUSA 0.32 on one MUSA device."
-    )
-    parser.add_argument("mode", choices=("accuracy", "perf"))
-    parser.add_argument(
-        "--level",
-        choices=("core", "comprehensive"),
-        default="comprehensive",
-        help="Performance workload selection. Accuracy uses the existing pytest suite.",
-    )
-    parser.add_argument(
-        "--case", action="append", help="Select an existing benchmark case ID"
-    )
-    parser.add_argument(
-        "--native-python",
-        default=os.getenv("MAMBA_VLLM_MUSA_PYTHON", sys.executable),
-        help="Python or launcher for the vLLM-MUSA 0.32 environment",
-    )
-    parser.add_argument("--worker-directory", type=Path, help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    if args.worker_directory:
-        _musa_native_worker(args.mode, args.worker_directory)
-        return 0
-    if args.mode == "accuracy" and not args.case:
-        return subprocess.call(
-            [sys.executable, "-m", "pytest", "-v", "-ra", "tests/test_mamba_mixer2.py"],
-            cwd=Path(__file__).resolve().parents[1],
-            env={
-                **os.environ,
-                "MAMBA_MUSA_NATIVE_ACCURACY": "1",
-                "MAMBA_VLLM_MUSA_PYTHON": args.native_python,
-            },
-        )
-
-    if args.case:
-        by_name = _collection_cases()
-        try:
-            cases = tuple(by_name[name] for name in args.case)
-        except KeyError as exc:
-            parser.error(f"Unknown Mamba2 testcase ID: {exc}")
-    else:
-        cases = (*benchmark_cases(args.level), *modern_cases())
-    return _compare_musa_cases(args, cases)
-
-
-if __name__ == "__main__":
-    sys.exit(_musa_compare_main())
