@@ -514,9 +514,12 @@ def attention_raw_resident(
         split0 = 0
     elif ANALYTIC_B:
         bi = tl.arange(0, ANALYTIC_B)
-        lens = tl.load(lengths + bi, bi < batch, other=0)
+        # The partial allocation is bounded by the two index widths.
+        lens = tl.minimum(tl.load(lengths + bi, bi < batch, other=0), TOPK)
         if HAS_EXTRA:
-            extra_lens = tl.load(extra_lengths + bi, bi < batch, other=0)
+            extra_lens = tl.minimum(
+                tl.load(extra_lengths + bi, bi < batch, other=0), EXTRA_TOPK
+            )
         if ANALYTIC_B == 32 and HAS_EXTRA and TOPK == 128 and EXTRA_TOPK == 512:
             incomplete = (lens != TOPK) | (extra_lens != EXTRA_TOPK)
             uniform_full = (batch == 24) & (
@@ -591,6 +594,8 @@ def attention_raw_resident(
     for request in range(request_count):
         b = first + request
         length = tl.load(lengths + b)
+        if ANALYTIC_B:
+            length = tl.minimum(length, TOPK)
         if FIXED_SPLITS == 1 and not B16_MAIN:
             if tl.program_id(0) == 0:
                 tl.store(meta + part * 8 + 3, tl.cdiv(tl.maximum(length, 1), BK))
@@ -601,6 +606,8 @@ def attention_raw_resident(
         extra_length = 0
         if HAS_EXTRA:
             extra_length = tl.load(extra_lengths + b)
+            if ANALYTIC_B:
+                extra_length = tl.minimum(extra_length, EXTRA_TOPK)
         if MAX_SHAPE:
             tiles = main_tiles + (tl.cdiv(EXTRA_TOPK, BK) if HAS_EXTRA else 0)
         else:
@@ -976,6 +983,22 @@ def attention_raw_resident(
             tl.store(partial_lse + split * 64 + base_h + h, logs)
 
 
+def _analytic_partial_slots(batch, parts, max_tiles):
+    """Bound all live lengths without reading GPU data or synchronizing.
+
+    For a tile budget c, a request uses ceil(tiles / c) slots. Its first
+    slot costs at least one tile plus 5 overhead; each additional slot
+    needs c more tiles. Total cost cannot exceed c * parts.
+    """
+    return max(
+        min(batch * ((max_tiles + c - 1) // c), batch + (parts * c - 6 * batch) // c)
+        for c in range(
+            (6 * batch + parts - 1) // parts,
+            ((max_tiles + 5) * batch + parts - 1) // parts + 1,
+        )
+    )
+
+
 def sparse_decode_native_flow(
     q,
     kv,
@@ -1063,32 +1086,22 @@ def sparse_decode_native_flow(
     )
     # Same-shape views can switch paths. Keep both schedules alive for graphs
     # captured on a previously used layout.
-    workspaces = getattr(sched_meta, "_native_flow_workspaces", None)
-    workspace = workspaces.get(key) if workspaces is not None else None
-    if workspace is None:
-        partial = partial_lse = None
-        if not unsplit:
-            partial = torch.empty(
-                (segment_slots, 64, 512), dtype=torch.float32, device=q.device
-            )
-            partial_lse = torch.empty(
-                (segment_slots, 64), dtype=torch.float32, device=q.device
-            )
-        workspace = (
+    schedules = getattr(sched_meta, "_gfx938_schedules", None)
+    cached = schedules.get(key) if schedules is not None else None
+    if cached is None:
+        cached = (
             torch.empty((parts, 8), dtype=torch.int32, device=q.device),
             torch.empty(batch + 1, dtype=torch.int32, device=q.device),
-            partial,
-            partial_lse,
             (
-                torch.empty(0, dtype=torch.int32, device=q.device)
-                if max_shape
+                None
+                if max_shape or analytic
                 else torch.zeros(state_size, dtype=torch.int32, device=q.device)
             ),
         )
         if max_shape:
             schedule_max_shape[(1,)](
-                workspace[0],
-                workspace[1],
+                cached[0],
+                cached[1],
                 batch,
                 parts,
                 topk,
@@ -1099,21 +1112,34 @@ def sparse_decode_native_flow(
                 num_warps=1,
             )
         if sched_meta is not None:
-            if workspaces is None:
-                workspaces = sched_meta._native_flow_workspaces = {}
-            workspaces[key] = workspace
+            if schedules is None:
+                schedules = sched_meta._gfx938_schedules = {}
+            schedules[key] = cached
     if sched_meta is not None:
-        sched_meta._native_flow_workspace = workspace
-        sched_meta._native_flow_key = key
         sched_meta._bw1101_pipeline = "native_flow"
-        sched_meta.tile_scheduler_metadata = workspace[0]
-        sched_meta.num_splits = workspace[1]
+        sched_meta.tile_scheduler_metadata = cached[0]
+        sched_meta.num_splits = cached[1]
         sched_meta._bw1101_schedule = (
             "direct_lengths"
             if max_shape
             else ("analytic_lengths" if analytic else "dynamic_lengths")
         )
-    schedule, prefix, partial, partial_lse, previous_lengths = workspace
+    schedule, prefix, previous_lengths = cached
+
+    # Scratch belongs to this call (or the graph pool during capture).
+    # Rounding normalized splits to BF16 before combine loses accuracy.
+    partial = partial_lse = None
+    if not unsplit:
+        slots = (
+            _analytic_partial_slots(
+                batch, parts, (topk + (extra_topk if extra else 0)) // bk
+            )
+            if analytic
+            else segment_slots
+        )
+        partial = torch.empty((slots, 64, 512), dtype=torch.float32, device=q.device)
+        partial_lse = torch.empty((slots, 64), dtype=torch.float32, device=q.device)
+
     if not max_shape and not analytic:
         schedule_if_changed[(1,)](
             topk_length,

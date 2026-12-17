@@ -761,7 +761,7 @@ def test_error_sched_meta_reuse_mismatch(overrides, message):
     bw1101_model1_params(core=cfg.QUICK_MODE),
     ids=lambda p: f"batch{p.batch}-extra-page{p.extra_page_block_size}",
 )
-def test_sparse_decode_model1_bw1101(param):
+def test_sparse_decode_model1_bw1101(param, monkeypatch):
     """Full captured capacities, out buffers and live lengths during Graph replay."""
     import triton
 
@@ -785,24 +785,37 @@ def test_sparse_decode_model1_bw1101(param):
     meta = triton_get_mla_metadata()[0]
     expected, expected_lse = native.flash_mla_with_kvcache(*args, native_meta, **kwargs)
     out_buffer = torch.empty_like(q)
-    actual, lse = triton_flash_mla(*args, meta, out=out_buffer, **kwargs)
+    allocations = []
+    empty = torch.empty
+
+    def record_empty(*args, **kwargs):
+        buf = empty(*args, **kwargs)
+        if buf.dtype == torch.float32 and tuple(buf.shape[1:]) in ((64, 512), (64,)):
+            allocations.append(tuple(buf.shape))
+        return buf
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", record_empty)
+        actual, lse = triton_flash_mla(*args, meta, out=out_buffer, **kwargs)
     assert actual.data_ptr() == out_buffer.data_ptr()
     assert actual.shape == (param.batch, 1, 64, 512)
     assert actual.dtype == torch.bfloat16
     assert lse.shape == (param.batch, 64, 1)
     assert lse.dtype == torch.float32
     assert meta._bw1101_pipeline == "native_flow"
-    workspace = meta._native_flow_workspace
-    partial, partial_lse = workspace[2:4]
+    schedule = meta.tile_scheduler_metadata
+    assert all(
+        buf is None or buf.dtype == torch.int32
+        for state in meta._gfx938_schedules.values()
+        for buf in state
+    )
     if not param.extra_topk and param.batch in (16, 24, 32):
         assert meta._bw1101_combine == "single_partition"
-        assert partial is None and partial_lse is None
+        assert not allocations
     else:
         assert meta._bw1101_combine == "launched"
-        slots = param.batch + meta.tile_scheduler_metadata.shape[0]
-        assert partial.shape == (slots, 64, 512)
-        assert partial_lse.shape == (slots, 64)
-        assert partial.dtype == partial_lse.dtype == torch.float32
+        slots = {8: 40, 16: 48, 24: 52, 32: 96}[param.batch] if param.extra_topk else 16
+        assert allocations == [(slots, 64, 512), (slots, 64)]
     if param.batch == 32 and param.extra_topk:
         assert meta._bw1101_cta_order == "head_then_longest_segment"
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
@@ -812,7 +825,7 @@ def test_sparse_decode_model1_bw1101(param):
     # Repeat both normal entry points with the same metadata and output storage.
     expected, expected_lse = native.flash_mla_with_kvcache(*args, native_meta, **kwargs)
     actual, lse = triton_flash_mla(*args, meta, out=out_buffer, **kwargs)
-    assert meta._native_flow_workspace is workspace
+    assert meta.tile_scheduler_metadata is schedule
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
     torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
 
@@ -1096,7 +1109,7 @@ def test_bw1101_model1_packed_layout(batch, key, offset, padding):
         )
     meta = triton_get_mla_metadata()[0]
     expected = triton_flash_mla(**args, tile_scheduler_metadata=meta)
-    workspace = meta._native_flow_workspace
+    schedule = meta.tile_scheduler_metadata
     # Keep the logical input unchanged, varying only the address or page pitch.
     original = args[key]
     stride = (original.stride(0) + padding, *original.stride()[1:])
@@ -1111,7 +1124,7 @@ def test_bw1101_model1_packed_layout(batch, key, offset, padding):
     _bw1101_prefill_compare(actual, expected)
     args[key] = original
     restored = triton_flash_mla(**args, tile_scheduler_metadata=meta)
-    assert meta._native_flow_workspace is workspace
+    assert meta.tile_scheduler_metadata is schedule
     assert meta._bw1101_config[0] == (64 if batch > 32 else 16)
     _bw1101_prefill_compare(restored, expected)
 
@@ -1340,6 +1353,32 @@ def test_gfx938_model1_e8m0_zero_exponent(batch, extra):
     ref[..., 128:192] = 448.0
     gems_assert_equal(out, ref)
     gems_assert_equal(lse, torch.zeros_like(to_reference(lse)))
+
+
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon")
+@pytest.mark.parametrize("batch, slots", [(8, 40), (16, 48), (24, 52)])
+def test_gfx938_model1_peak_splits(batch, slots):
+    # Full lengths are not the worst case: 9 tiles for B8, 7 for B16,
+    # and four 9-tile plus twenty 5-tile requests for B24.
+    args = _bw1101_prefill_case(batch)
+    if torch.cuda.get_device_properties(args["q"].device).multi_processor_count != 64:
+        pytest.skip("Requires 64-partition analytic scheduling")
+    extra = args["extra_topk_length"]
+    extra.fill_({8: 7, 16: 5, 24: 3}[batch] * 64)
+    if batch == 24:
+        extra[:4].fill_(7 * 64)
+    meta = triton_get_mla_metadata()[0]
+    native = pytest.importorskip("flash_mla.flash_mla_interface")
+    expected = native.flash_mla_with_kvcache(
+        **args, tile_scheduler_metadata=native.get_mla_metadata()[0]
+    )
+    actual = triton_flash_mla(**args, tile_scheduler_metadata=meta)
+    assert meta.num_splits[-1].item() == slots
+    _bw1101_prefill_compare(actual, expected)
+    args["topk_length"].fill_(129)
+    _bw1101_prefill_compare(
+        triton_flash_mla(**args, tile_scheduler_metadata=meta), actual
+    )
 
 
 if __name__ == "__main__":
