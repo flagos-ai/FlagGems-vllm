@@ -24,6 +24,7 @@ import torch
 
 # Triton implementation under test
 import flaggems_vllm
+from benchmark.base import do_bench_cudagraph
 from benchmark.test_flash_mla_with_kvcache import (
     DENSE_UNAVAILABLE_REASON,
     SPARSE_UNAVAILABLE_REASON,
@@ -595,9 +596,10 @@ def test_sparse_decode_model1_bw1101(param):
     torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
 
     query = q.clone()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        results = [triton_flash_mla(*args, meta, **kwargs) for _ in range(16)]
+    inputs = [q, kwargs["topk_length"], kwargs["indices"]]
+    if param.extra_topk:
+        inputs.extend([kwargs["extra_topk_length"], kwargs["extra_indices_in_kvcache"]])
+    cases = []
     for scale, kind in ((1.0, "full"), (10.0, "mixed"), (0.5, "empty"), (1.25, "full")):
         q.copy_(query * scale)
         lengths = kwargs["topk_length"]
@@ -626,20 +628,14 @@ def test_sparse_decode_model1_bw1101(param):
             else:
                 extra_lengths.fill_(0 if kind == "empty" else 512)
         # Native metadata is rebuilt for each changed length set, as in inference.
-        expected, expected_lse = native.flash_mla_with_kvcache(
+        reference = native.flash_mla_with_kvcache(
             *args, native.get_mla_metadata()[0], **kwargs
         )
-        for _ in range(2):
-            for output, output_lse in results:
-                output.fill_(float("nan"))
-                output_lse.fill_(float("nan"))
-            graph.replay()
-            for output, output_lse in results:
-                torch.testing.assert_close(output, expected, rtol=0.02, atol=0.002)
-                torch.testing.assert_close(
-                    output_lse, expected_lse, rtol=5e-4, atol=5e-4
-                )
-    graph.reset()
+        values = [x.clone() for x in inputs]
+        cases.extend([(values, reference)] * 2)
+    _check_bw1101_replays(
+        lambda: triton_flash_mla(*args, meta, **kwargs), inputs, cases, calls=16
+    )
 
 
 @pytest.mark.skipif(
@@ -712,19 +708,16 @@ def test_sparse_decode_model1_bw1101_prefill_rows(batch, extra_page):
     torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
     assert meta._bw1101_pipeline == "native_flow"
 
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        outputs = [triton_flash_mla(*args, meta, **kwargs) for _ in range(4)]
+    cases = []
     for length in (16, 64, 0, 32):
         lengths.fill_(length)
-        expected, expected_lse = native.flash_mla_with_kvcache(
+        reference = native.flash_mla_with_kvcache(
             *args, native.get_mla_metadata()[0], **kwargs
         )
-        graph.replay()
-        for actual, lse in outputs:
-            torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.002)
-            torch.testing.assert_close(lse, expected_lse, rtol=5e-4, atol=5e-4)
-    graph.reset()
+        cases.append(([lengths.clone()], reference))
+    _check_bw1101_replays(
+        lambda: triton_flash_mla(*args, meta, **kwargs), [lengths], cases, calls=4
+    )
 
 
 if __name__ == "__main__":
@@ -819,6 +812,41 @@ def _bw1101_prefill_case(batch, empty=False):
         ),
         attn_sink=sink,
     )
+
+
+def _check_bw1101_replays(run, inputs, cases, *, calls):
+    """Check each (O, LSE) pair and return the last pair for case-specific checks."""
+    # do_bench_cudagraph owns the graph and returns only latency. A device
+    # index selects the live input values and saves each replay for comparison.
+    step = torch.zeros(1, device=DEVICE, dtype=torch.long)
+    values, references = zip(*cases)
+    updates = [torch.stack(column) for column in zip(*values)]
+    out_log, lse_log = (
+        t.new_full((calls, len(cases), *t.shape), float("nan")) for t in references[0]
+    )
+
+    def run_step():
+        if not torch.cuda.is_current_stream_capturing():
+            return run()  # Eager warmup must not advance the replay inputs.
+        for dst, src in zip(inputs, updates):
+            dst.copy_(src.index_select(0, step)[0])
+        outputs = [run() for _ in range(calls)]
+        for i, (out, lse) in enumerate(outputs):
+            out_log[i].index_copy_(0, step, out.unsqueeze(0))
+            lse_log[i].index_copy_(0, step, lse.unsqueeze(0))
+            # A stale buffer must fail even if the next inputs are identical.
+            out.fill_(float("nan"))
+            lse.fill_(float("nan"))
+        step.add_(1)
+        return outputs
+
+    # Ignore the timing result because the graph includes test-only copies.
+    do_bench_cudagraph(run_step, replay_count=len(cases), return_mode="mean")
+    assert step.item() == len(cases)
+    for out, lse in zip(out_log, lse_log):
+        for i, expected in enumerate(references):
+            _bw1101_prefill_compare((out[i], lse[i]), expected)
+    return out_log[-1, -1], lse_log[-1, -1]
 
 
 def _bw1101_prefill_compare(outputs, expected):
@@ -946,14 +974,12 @@ def test_bw1101_model1_masks_out_of_range_kv_indices(batch, main_topk, has_extra
 
     (meta, _) = triton_get_mla_metadata()
     expected = triton_flash_mla(**args, tile_scheduler_metadata=meta)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        actual = triton_flash_mla(**args, tile_scheduler_metadata=meta)
-    for name, ids in out_of_range.items():
-        args[name].copy_(ids)
-    graph.replay()
-
-    _bw1101_prefill_compare(actual, expected)
+    actual = _check_bw1101_replays(
+        lambda: triton_flash_mla(**args, tile_scheduler_metadata=meta),
+        [args[name] for name in out_of_range],
+        [(list(out_of_range.values()), expected)],
+        calls=1,
+    )
     assert torch.count_nonzero(actual[0][0]).item() == 0
     assert torch.isposinf(actual[1][0]).all().item()
     torch.testing.assert_close(
@@ -962,7 +988,6 @@ def test_bw1101_model1_masks_out_of_range_kv_indices(batch, main_topk, has_extra
         rtol=5e-4,
         atol=5e-4,
     )
-    graph.reset()
 
 
 @pytest.mark.flash_mla_with_kvcache
@@ -1007,13 +1032,9 @@ def test_bw1101_model1_prefill_graph_dynamic_lengths_and_poisoned_outputs(
     native = pytest.importorskip("flash_mla.flash_mla_interface")
     args = _bw1101_prefill_case(batch, start_empty)
     (cm, _) = triton_get_mla_metadata()
-    flaggems_vllm.flash_mla_with_kvcache(**args, tile_scheduler_metadata=cm)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        outputs = [
-            flaggems_vllm.flash_mla_with_kvcache(**args, tile_scheduler_metadata=cm)
-            for _ in range(16)
-        ]
+    inputs = [args["topk_length"], args["extra_topk_length"]]
+    initial = [x.clone() for x in inputs]
+    cases = []
     for empty, variant in ((False, 0), (False, 1), (True, 0), (False, 2)):
         if empty:
             args["topk_length"].zero_()
@@ -1032,12 +1053,14 @@ def test_bw1101_model1_prefill_graph_dynamic_lengths_and_poisoned_outputs(
                     dtype=torch.int32,
                 )[row]
             )
-        for o, lse in outputs:
-            o.fill_(float("nan"))
-            lse.fill_(float("nan"))
-        graph.replay()
         (nm, _) = native.get_mla_metadata()
         expected = native.flash_mla_with_kvcache(**args, tile_scheduler_metadata=nm)
-        for output in outputs:
-            _bw1101_prefill_compare(output, expected)
-    graph.reset()
+        cases.append(([x.clone() for x in inputs], expected))
+    for dst, src in zip(inputs, initial):
+        dst.copy_(src)
+    _check_bw1101_replays(
+        lambda: triton_flash_mla(**args, tile_scheduler_metadata=cm),
+        inputs,
+        cases,
+        calls=16,
+    )
