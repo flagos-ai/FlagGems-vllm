@@ -70,6 +70,7 @@ __all__ = [
     "MoEPermuteScratch",
     "paged_causal_attention",
     "paged_prefix_window_attention",
+    "ple_gate",
     "quantize_and_insert_k_cache",
     "run_kda_projection_overlap",
     "SUPPORTED_FP8_DTYPE",
