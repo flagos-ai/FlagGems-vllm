@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import importlib
-import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +26,45 @@ from flaggems_vllm.ops.moe_align_block_size import (
 )
 
 from . import accuracy_utils as utils
+
+
+@pytest.mark.moe_align_block_size_ep
+@pytest.mark.parametrize(
+    "routes,experts,block,slots,blocks,error",
+    [
+        (0, 8, 4, 0, 0, None),
+        (2, 8, 4, 8, 2, None),
+        (6, 2, 4, 12, 3, None),
+        (7, 2, 4, 12, 3, None),
+        (7, 2, 4, 13, 4, None),
+        (7, 2, 1, 7, 7, None),
+        (6, 2, 4, 11, 3, "sorted_token_ids"),
+        (6, 2, 4, 12, 2, "output buffers"),
+    ],
+)
+def test_moe_align_ep_preflight(
+    monkeypatch, routes, experts, block, slots, blocks, error
+):
+    """Check host metadata before workspace allocation or kernel submission."""
+    module = importlib.import_module("flaggems_vllm.ops.moe_align_block_size")
+    launches = []
+
+    def record(*args, **kwargs):
+        launches.append((args, kwargs))
+
+    monkeypatch.setattr(module, "_moe_align_block_size_triton_4stage", record)
+    ids = torch.zeros((routes, 1), dtype=torch.int32, device="cpu")
+    sorted_ids = torch.empty(slots, dtype=torch.int32, device="cpu")
+    block_ids = torch.empty(blocks, dtype=torch.int32, device="cpu")
+    count = torch.empty(1, dtype=torch.int32, device="cpu")
+    args = (ids, experts, block, sorted_ids, block_ids, count)
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            module.moe_align_block_size_ep(*args)
+        assert not launches
+    else:
+        module.moe_align_block_size_ep(*args)
+        assert len(launches) == 1
 
 
 @pytest.mark.moe_align_block_size_triton
@@ -309,13 +347,12 @@ def test_moe_align_nonzero_launch_extents(
 ):
     """Empty compact buffers must not produce arange(0, 0) launch constants."""
     module = importlib.import_module("flaggems_vllm.ops.moe_align_block_size")
-    kernel_signature = inspect.signature(module.moe_align_block_size_stage1.fn)
     calls = []
 
     class Kernel:
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
-                calls.append((args, kwargs))
+                calls.append(args)
 
             return launch
 
@@ -331,12 +368,7 @@ def test_moe_align_nonzero_launch_extents(
         workspace=(None, None),
     )
     assert len(calls) == 4
-    stage1_args, stage1_kwargs = calls[0]
-    launch = kernel_signature.bind(*stage1_args, **stage1_kwargs).arguments
-    extents = [
-        launch[field]
-        for field in ("tokens_per_thread", "block_size_sorted", "block_size_expert")
-    ]
+    extents = [calls[0][4], calls[0][-2], calls[0][-1]]
     expected = [
         1 << (max(1, (n + num_experts - 1) // num_experts) - 1).bit_length()
         for n in [num_routes, num_sorted, num_blocks]

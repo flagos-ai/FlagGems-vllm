@@ -331,8 +331,10 @@ def _cooperative_topk_impl(
     ``max_seq_len`` is ignored, as in vLLM. NaNs
     outrank +inf; tie indices and output order are unspecified. Forward only.
     """
-    if logits.device.type not in ("cuda", "npu"):
-        raise NotImplementedError("cooperative_topk requires a CUDA or NPU device")
+    if logits.device.type not in ("cuda", "musa", "npu"):
+        raise NotImplementedError(
+            "cooperative_topk requires a CUDA, MUSA or NPU device"
+        )
     if logits.dtype != torch.float32:
         raise NotImplementedError("cooperative_topk supports only float32 logits")
     if logits.layout != torch.strided:
@@ -386,6 +388,8 @@ def _cooperative_topk_impl(
                 raise ValueError(f"{name} must not overlap {other}")
     if rows == 0:
         return
+    if logits.device.type == "npu" and width > 1048577:
+        raise NotImplementedError("Ascend cooperative_topk supports width <= 1048577")
 
     with runtime.torch_device_fn.device(logits.device):
         # Keep the default tile bound at 8192; vendor limits can extend the
