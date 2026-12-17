@@ -202,10 +202,10 @@ def _cache_flash(
         tl.store(VC + vi, vval, mask)
 
 
-# These two Triton 3.6 backends pass constexprs to CompiledKernel's launcher.
+# These Triton 3.6 backends pass constexprs to the compiled launcher.
 # Preserve autotune / pre-hook handling on paths that install launch hooks.
 _REUSE_LAUNCH = (
-    runtime.device.vendor_name in ("thead", "hygon")
+    runtime.device.vendor_name in ("thead", "hygon", "nvidia")
     and triton.__version__.split(".")[:2] == ["3", "6"]
     and not _cache_flash._has_flagtune_tuner
     and not getattr(_cache_flash.fn, "shared_config_pre_hook", None)
@@ -247,6 +247,10 @@ def triton_reshape_and_cache_flash(
         _REUSE_LAUNCH
         and key.device.type == runtime.device.name
         and type(kv_cache_dtype) is str
+        and (
+            runtime.device.vendor_name != "nvidia"
+            or torch_device_fn.get_device_capability(key.device)[0] == 9
+        )
     ):
         # Include both the API metadata and LibEntry's pointer specialization
         # (alignment, plus the Hygon buffer range). Never retain caller tensors.

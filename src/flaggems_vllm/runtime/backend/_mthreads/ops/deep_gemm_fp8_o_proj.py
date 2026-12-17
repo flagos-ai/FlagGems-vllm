@@ -65,17 +65,19 @@ from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.runtime.backend._mthreads.ops.per_token_group_quant_fp8 import (
     _quant_groups,
 )
-from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm import (
-    LLC_OPTIONS,
-    _derived_values,
-    extern_libs_thread_index,
-    ws_gemm_fp8,
-)
 
-try:  # TMA descriptors are only needed by the TLE path.
+try:  # Only the SQMMA path needs experimental TLE and tensor descriptors.
     from triton.tools.tensor_descriptor import TensorDescriptor
-except ImportError:  # pragma: no cover - older FlagTree builds
+
+    from flaggems_vllm.runtime.backend._mthreads.ops.w8a8_block_fp8_bmm import (
+        LLC_OPTIONS,
+        _derived_values,
+        extern_libs_thread_index,
+        ws_gemm_fp8,
+    )
+except (ImportError, OSError):  # pragma: no cover - older FlagTree builds
     TensorDescriptor = None
+
 
 logger = logging.getLogger(__name__)
 
@@ -227,8 +229,9 @@ def _o_proj_bmm_kernel(
     pid_m = first_m + (pid % rows_in_group)
     pid_n = (pid % tiles_per_group) // rows_in_group
 
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    # Token-major einsum views can span more than 2**31 elements.
+    offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
     mask_m = offs_m < num_tokens
 
@@ -608,6 +611,7 @@ def _tle_bmm(
             "CONSUMER_WARPS": warps,
             "SPLIT_K": split_k,
             "PROMOTE": promote,
+            "BLOCK_SCALE_FMA": False,
             "NUM_N_TILES": derived["NUM_N_TILES"],
             "UNIT_K_BLOCKS": derived["UNIT_K_BLOCKS"],
             "GROUP_M": derived["GROUP_M"],

@@ -67,6 +67,7 @@ def _kda_kkt_pairs(
     INDEXED: tl.constexpr,
     DIAGONAL: tl.constexpr,
     PAIRS: tl.constexpr,
+    PRUNE_UPPER: tl.constexpr = False,
 ):
     col = tl.program_id(0) * PAIRS + tl.arange(0, PAIRS)
     row = tl.program_id(1)
@@ -104,6 +105,16 @@ def _kda_kkt_pairs(
     valid_row = valid_row & (pos >= bos) & (pos < eos)
     if DIAGONAL:
         col += (local % BT // 16) * 16
+    if PRUNE_UPPER:
+        if not valid_row:
+            return
+        if tl.program_id(0) * PAIRS > local % BT:
+            # Indexed outputs are cleared before this launch for omitted chunks.
+            if not INDEXED:
+                out = (pos * H + head) * BT + col
+                tl.store(A + out, 0.0, col < BT)
+                tl.store(QK + out, 0.0, col < BT)
+            return
     peer = bos + (local // BT) * BT + col
     causal = valid_row & (col < BT) & (col <= local % BT) & (peer < eos)
     d = tl.arange(0, BK)
@@ -316,27 +327,9 @@ def _kda_kkt_diag(
         tl.store(QK + out, tl.where(causal, aqk, 0.0), rows < eos)
 
 
-def chunk_kda_scaled_dot_kkt_fwd(
-    q,
-    k,
-    gk=None,
-    beta=None,
-    scale=None,
-    cu_seqlens=None,
-    chunk_indices=None,
-    chunk_size=64,
-    output_dtype=torch.float32,
+def _validate_inputs(
+    q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size, output_dtype
 ):
-    """Return strict-lower beta*KKT and lower-inclusive scaled QKT.
-
-    q/k/gk have contiguous [B,T,H,K] layout; beta is [B,T,H]. gk
-    contains chunk-local cumulative log2 gates, without activation here.
-    Packed inputs use B=1 and monotonic cu_seqlens spanning [0,T]. Supplied
-    chunk_indices contains unique (sequence, chunk) pairs; omitted chunks
-    produce zeros. Without indices, all chunks are computed on the device.
-    Inputs are not modified. Backward and non-contiguous inputs are unsupported.
-    """
-    logger.debug("GEMS CHUNK_KDA_SCALED_DOT_KKT_FWD")
     floats = (torch.float16, torch.bfloat16, torch.float32)
     if gk is None or beta is None:
         raise NotImplementedError("explicit cumulative gk and beta are required")
@@ -388,6 +381,34 @@ def chunk_kda_scaled_dot_kkt_fwd(
             raise ValueError(
                 "chunk_indices must be contiguous device int32/int64 [N,2]"
             )
+    return nseq
+
+
+def chunk_kda_scaled_dot_kkt_fwd(
+    q,
+    k,
+    gk=None,
+    beta=None,
+    scale=None,
+    cu_seqlens=None,
+    chunk_indices=None,
+    chunk_size=64,
+    output_dtype=torch.float32,
+):
+    """Return strict-lower beta*KKT and lower-inclusive scaled QKT.
+
+    q/k/gk have contiguous [B,T,H,K] layout; beta is [B,T,H]. gk
+    contains chunk-local cumulative log2 gates, without activation here.
+    Packed inputs use B=1 and monotonic cu_seqlens spanning [0,T]. Supplied
+    chunk_indices contains unique (sequence, chunk) pairs; omitted chunks
+    produce zeros. Without indices, all chunks are computed on the device.
+    Inputs are not modified. Backward and non-contiguous inputs are unsupported.
+    """
+    logger.debug("GEMS CHUNK_KDA_SCALED_DOT_KKT_FWD")
+    nseq = _validate_inputs(
+        q, k, gk, beta, scale, cu_seqlens, chunk_indices, chunk_size, output_dtype
+    )
+    b, t, h, dk = q.shape
     scale = dk**-0.5 if scale is None else float(scale)
     a = torch.empty((b, t, h, chunk_size), device=q.device, dtype=output_dtype)
     aqk = torch.empty_like(a)

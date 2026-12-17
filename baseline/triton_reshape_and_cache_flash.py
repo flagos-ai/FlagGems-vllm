@@ -66,7 +66,8 @@ def native():
         "signature": str(inspect.signature(op)),
         "fp8_dtype": str(module.current_platform.fp8_dtype()),
     }
-    if tuple(inspect.signature(op).parameters) != (
+    parameters = inspect.signature(op).parameters
+    ordinary_args = (
         "key",
         "value",
         "key_cache",
@@ -75,8 +76,14 @@ def native():
         "kv_cache_dtype",
         "k_scale",
         "v_scale",
+    )
+    # vLLM 0.33 adds an optional interleaved V layout. Its zero default
+    # writes the same standard V layout as the eight-argument entry point.
+    if tuple(parameters) != ordinary_args and not (
+        tuple(parameters) == (*ordinary_args, "interleaved_v_pack_factor")
+        and parameters["interleaved_v_pack_factor"].default == 0
     ):
-        raise RuntimeError("native signature drift: diff before benchmarking")
+        raise RuntimeError(f"unsupported native signature: {inspect.signature(op)}")
     platform = module.current_platform
     # The audited native launch has ROCm/XPU branches and otherwise queries
     # torch.cuda.get_device_capability, including for ordinary (non-FP8) caches.
@@ -103,9 +110,8 @@ def grid():
 
 def fp8_dtype(vendor=None):
     if vendor is None:
-        import flaggems_vllm
-
-        vendor = flaggems_vllm.vendor_name
+        # The standalone NVIDIA collector imports this file without Gems.
+        return torch.float8_e4m3fnuz if torch.version.hip else torch.float8_e4m3fn
     return torch.float8_e4m3fnuz if vendor in ("hygon", "amd") else torch.float8_e4m3fn
 
 
@@ -295,7 +301,14 @@ def reference(args):
 
 
 def key_shape(binding):
-    return "_".join(f"{key}={value}" for key, value in sorted(binding.items()))
+    key = "_".join(f"{key}={value}" for key, value in sorted(binding.items()))
+    # Keep existing NVIDIA keys. FNUZ cache bytes encode different values,
+    # even when the public cache tensor is uint8 and the source is float16.
+    if "format" not in binding and binding.get("cache") in ("fp8", "uint8"):
+        fmt = fp8_dtype()
+        if fmt == torch.float8_e4m3fnuz:
+            return f"{key}_format={fmt}"
+    return key
 
 
 def config(binding, dtype):
@@ -367,7 +380,7 @@ def config(binding, dtype):
         "independent_allocations": True,
         "graph": False,
         "poison": "0x55 bytes for FP8/uint8, -113.25 for ordinary dtype",
-        "timing": "restore both full cache allocations outside every warmup/event interval",
+        "timing": "restore both caches outside every warmup/event interval",
     }
 
 
