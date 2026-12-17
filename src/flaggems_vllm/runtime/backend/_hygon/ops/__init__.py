@@ -134,6 +134,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
 from flaggems_vllm.runtime.backend._hygon.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.swiglu import (
+    swiglu,
+    try_swiglu_with_activation_rounding_,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
 )
@@ -211,9 +215,11 @@ __all__ = [
     "silu_and_mul_quant_out",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
+    "swiglu",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "triton_scaled_mm",
+    "try_swiglu_with_activation_rounding_",
     "try_low_latency_gemm",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
