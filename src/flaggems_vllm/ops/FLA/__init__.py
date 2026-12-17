@@ -113,6 +113,7 @@ if _runtime.device.vendor_name == "ascend":
         )
 elif _runtime.device.vendor_name == "hygon":
     from flaggems_vllm.runtime.backend._hygon.FLA import (  # noqa: F811
+        chunk_kda_fwd_intra_token_parallel,
         fused_recurrent_kda,
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
@@ -144,6 +145,7 @@ elif _runtime.device.vendor_name == "metax":
 
 elif _runtime.device.vendor_name == "mthreads":
     from flaggems_vllm.runtime.backend._mthreads.FLA import (  # noqa: F811
+        chunk_kda_fwd_intra_token_parallel,
         fused_recurrent_kda_fwd,
         fused_recurrent_kda_packed_decode,
         fused_sigmoid_gating_delta_rule_update,
