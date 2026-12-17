@@ -29,6 +29,8 @@
 #                suffix under `src/flaggems_vllm/runtime/backend/_<vendor>`).
 # deps:          Vendor torch stack and accelerator libraries. Installed from
 #                `pypi_base` before FlagGems / vLLM so the vendor build wins.
+# runtime_deps:  Backend runtime helpers installed even when vendor stack
+#                installation is skipped (including `--no-venv`).
 # triton:        Vendor Triton package (used when COMPILER=triton).
 # flagtree:      FlagTree package (used when COMPILER=flagtree). Preferred
 #                whenever the backend publishes one.
@@ -181,8 +183,9 @@ backends:
       - vllm-ascend==0.24.0rc1
     env_source:
       - /usr/local/Ascend/cann/set_env.sh
-    deps:
+    runtime_deps:
       - cann-shmem==1.6.0
+    deps:
       - torch==2.10.0+cpu
       - torch-npu==2.10.0
       - decorator==5.2.1

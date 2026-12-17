@@ -28,15 +28,20 @@ from . import accuracy_utils as utils
 from . import conftest as cfg
 
 IS_NVIDIA = flaggems_vllm.vendor_name == "nvidia"
+IS_THEAD = flaggems_vllm.vendor_name == "thead"
 
 marlin_gemm = flaggems_vllm.marlin_gemm
 _marlin_gemm = sys.modules[marlin_gemm.__module__]._marlin_gemm
-_HAS_DEVICE = (
-    flaggems_vllm.device != "cpu"
-    and flaggems_vllm.runtime.torch_device_fn.is_available()
-)
-
 GROUP_SIZE = 128
+
+
+@pytest.fixture(autouse=True)
+def require_accelerator():
+    if (
+        flaggems_vllm.device == "cpu"
+        or not flaggems_vllm.runtime.torch_device_fn.is_available()
+    ):
+        pytest.skip("requires accelerator")
 
 
 def _pack_marlin_int4(codes, out_dim, in_dim):
@@ -148,7 +153,6 @@ if cfg.QUICK_MODE:
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 @pytest.mark.parametrize("shape", _marlin_gemm_shapes)
 @pytest.mark.parametrize("dtype,atol", [(torch.float16, 5e-3), (torch.bfloat16, 5e-2)])
 def test_marlin_gemm(shape, dtype, atol):
@@ -166,7 +170,6 @@ def test_marlin_gemm(shape, dtype, atol):
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_with_bias():
     device = flaggems_vllm.device
     a, b_q_weight, b_scales, b_bias, ref = _make_inputs(
@@ -180,7 +183,6 @@ def test_marlin_gemm_with_bias():
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_out_buffer():
     device = flaggems_vllm.device
     a, b_q_weight, b_scales, _, ref = _make_inputs(16, 256, 256, torch.float16, device)
@@ -194,7 +196,6 @@ def test_marlin_gemm_out_buffer():
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_unsupported_quant_type():
     device = flaggems_vllm.device
     a, b_q_weight, b_scales, _, _ = _make_inputs(16, 256, 256, torch.float16, device)
@@ -203,7 +204,6 @@ def test_marlin_gemm_unsupported_quant_type():
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_unsupported_act_order():
     device = flaggems_vllm.device
     a, b_q_weight, b_scales, _, _ = _make_inputs(16, 256, 256, torch.float16, device)
@@ -213,7 +213,6 @@ def test_marlin_gemm_unsupported_act_order():
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 @pytest.mark.parametrize("shape", [(1, 320, 896), (3, 192, 640), (33, 192, 384)])
 @pytest.mark.parametrize("dtype,atol", [(torch.float16, 5e-3), (torch.bfloat16, 5e-2)])
 def test_marlin_gemm_odd_group_count_with_bias_and_out(shape, dtype, atol):
@@ -233,7 +232,15 @@ def test_marlin_gemm_odd_group_count_with_bias_and_out(shape, dtype, atol):
     utils.gems_assert_close(out, ref, dtype, atol=atol)
 
 
+def _has_marlin_cuda_kernel(name):
+    return hasattr(
+        torch.ops._C, name
+    ) and torch._C._dispatch_has_kernel_for_dispatch_key(f"_C::{name}", "CUDA")
+
+
 def _marlin_quantize_compat(helpers, w, quant_type, group_size):
+    if IS_NVIDIA and not _has_marlin_cuda_kernel("gptq_marlin_repack"):
+        pytest.skip("vLLM GPTQ Marlin repack CUDA kernel unavailable")
     params = inspect.signature(helpers.marlin_quantize).parameters
     if "act_order" in params:
         return helpers.marlin_quantize(w, quant_type, group_size, False)
@@ -410,7 +417,7 @@ def vllm_marlin_helpers():
         from baseline.marlin_gemm import native
 
         native_op = native()
-        if native_op is None or not hasattr(torch.ops._C, "marlin_gemm"):
+        if not _has_marlin_cuda_kernel("marlin_gemm"):
             native_op = None
         return native_op, marlin_utils, marlin_utils_test, quant_utils, scalar_types
 
@@ -441,7 +448,6 @@ def _make_gptq_inputs(
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "scheme,group_size,shape,act_order,is_k_full",
@@ -456,10 +462,19 @@ def _make_gptq_inputs(
         ("awq", 128, (1, 256, 384), False, True),
         ("gptq", 128, (17, 512, 1024), True, True),
         ("awq", 128, (17, 512, 1024), False, True),
+        *(
+            [
+                ("gptq", -1, (1, 64, 48), False, True),
+                ("gptq", 128, (16, 2048, 2048), False, True),
+                ("gptq", 128, (128, 2048, 2048), False, True),
+            ]
+            if IS_THEAD
+            else []
+        ),
     ],
 )
 def test_marlin_gemm_vllm_int4(
-    vllm_marlin_helpers, dtype, scheme, group_size, shape, act_order, is_k_full
+    vllm_marlin_helpers, dtype, scheme, group_size, shape, act_order, is_k_full, caplog
 ):
     native, marlin_utils, fixtures, quant_utils, scalar_types = vllm_marlin_helpers
     m, n, k = shape
@@ -474,6 +489,8 @@ def test_marlin_gemm_vllm_int4(
         )
         zeros = None
     else:
+        if IS_NVIDIA and not _has_marlin_cuda_kernel("awq_marlin_repack"):
+            pytest.skip("vLLM AWQ Marlin repack CUDA kernel unavailable")
         quant_type = scalar_types.uint4
         w_ref, weights, scales, zeros = fixtures.awq_marlin_quantize(
             w, quant_type, group_size
@@ -500,8 +517,12 @@ def test_marlin_gemm_vllm_int4(
     native_a = a[:, perm.long()].contiguous() if act_order else a
     native_kwargs = dict(kwargs, a=native_a)
     # A native caller passes the same kwargs, with no layout switch.
-    actual = flaggems_vllm.marlin_gemm(c=out, **native_kwargs)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(marlin_gemm)):
+        actual = marlin_gemm(c=out, **native_kwargs)
     assert actual is out
+    if IS_THEAD:
+        assert "_thead" in marlin_gemm.__module__.split(".")
+        assert f"{utils.gems_log_prefix(marlin_gemm)} MARLIN_GEMM" in caplog.text
     dense_ref = a @ w_ref + bias
     comparisons = [(actual, dense_ref)]
     if native is not None:
@@ -523,7 +544,6 @@ def test_marlin_gemm_vllm_int4(
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_marlin_gemm_vllm_gptq_partial_groups(vllm_marlin_helpers, dtype):
     _, marlin_utils, fixtures, quant_utils, scalar_types = vllm_marlin_helpers
@@ -571,7 +591,6 @@ def test_marlin_gemm_vllm_gptq_partial_groups(vllm_marlin_helpers, dtype):
 
 
 @pytest.mark.marlin_gemm
-@pytest.mark.skipif(not _HAS_DEVICE, reason="requires accelerator")
 def test_marlin_gemm_vllm_positional_api(vllm_marlin_helpers):
     native, marlin_utils, fixtures, _, scalar_types = vllm_marlin_helpers
     if native is not None:
@@ -602,6 +621,8 @@ def test_marlin_gemm_vllm_positional_api(vllm_marlin_helpers):
     empty = a[:0]
     output = flaggems_vllm.marlin_gemm(empty, None, *args, 0, n, k, *options)
     assert output.shape == (0, n) and output.dtype == a.dtype
+    if IS_THEAD:
+        assert marlin_gemm(empty, output, *args, 0, n, k, *options) is output
 
     with pytest.raises(ValueError, match="output must not share storage"):
         flaggems_vllm.marlin_gemm(a, a, *args, 1, n, k, *options)
