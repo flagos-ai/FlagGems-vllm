@@ -66,10 +66,25 @@ def _flaggems_gather_block_tables(
 
 class GatherBlockTablesBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = (
-        "scenario, workload, groups, max_reqs, max_blocks, num_reqs, "
-        "num_reqs_padded, active_blocks, block_size, sliding_groups, reach"
+        "idx_mapping, src_block_table_ptrs, dst_block_table_ptrs, "
+        "block_table_strides, num_blocks, num_reqs_padded, "
+        "sliding_window_reach, block_sizes, num_computed_tokens, "
+        "max_num_blocks_hint, keepalive"
     )
     DEFAULT_SHAPES = [workload.name for workload in baseline.WORKLOADS]
+    PARAM_NAMES = (
+        "idx_mapping",
+        "src_block_table_ptrs",
+        "dst_block_table_ptrs",
+        "block_table_strides",
+        "num_blocks",
+        "num_reqs_padded",
+        "sliding_window_reach",
+        "block_sizes",
+        "num_computed_tokens",
+        "max_num_blocks_hint",
+        "keepalive",
+    )
 
     def __init__(self, torch_op):
         super().__init__(
@@ -112,6 +127,8 @@ class GatherBlockTablesBenchmark(base.Benchmark):
             entry = config.get(self.op_name)
             if entry is None:
                 for cls in type(self).__mro__:
+                    if cls is base.Benchmark:
+                        break
                     if cls.__name__ in config:
                         entry = config[cls.__name__]
                         break
@@ -140,18 +157,17 @@ class GatherBlockTablesBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         for workload_name in self.shapes:
-            workload = baseline.PERF_CASES[workload_name]
+            self._workload_name = workload_name
             args, kwargs = baseline.build_inputs(
                 {"case": workload_name}, dtype, flaggems_vllm.device
             )
-            self._case = baseline.shape_detail(workload)
             yield (*args, kwargs)
 
     def record_shapes(self, *args, **kwargs):
-        return {
-            **self._case,
-            "inputs": super().record_shapes(*args, **kwargs),
-        }
+        detail = dict(zip(self.PARAM_NAMES, super().record_shapes(*args, **kwargs)))
+        if Config.base_data is not None:
+            detail["baseline_key"] = baseline.key_shape({"case": self._workload_name})
+        return detail
 
     def get_latency(self, op, *args, **kwargs):
         """Match the baseline's in-place timing protocol.

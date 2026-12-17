@@ -54,7 +54,6 @@ __all__ = [
     "enable_symm_mem",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
-    "gather_block_tables",
     "get_moe_permute_scratch",
     "gumbel_sample",
     "hc_combine_norm",
