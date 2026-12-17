@@ -58,11 +58,24 @@ from flaggems_vllm.extensions._registry import (
     resolve,
 )
 
+hy4_flash_engram_gate = make_dispatcher("hy4_flash_engram_gate")
+hy4_flash_engram_lookup_norm = make_dispatcher("hy4_flash_engram_lookup_norm")
+hy4_flash_engram_residual = make_dispatcher("hy4_flash_engram_residual")
+hy4_flash_gather_groups = make_dispatcher("hy4_flash_gather_groups")
+hy4_flash_write_pool = make_dispatcher("hy4_flash_write_pool")
+hy4_flash_write_tails = make_dispatcher("hy4_flash_write_tails")
+
 __all__ = [
     "EXTENSION_REGISTRY",
     "ExtensionEntry",
     "current_arch",
     "current_vendor",
+    "hy4_flash_engram_gate",
+    "hy4_flash_engram_lookup_norm",
+    "hy4_flash_engram_residual",
+    "hy4_flash_gather_groups",
+    "hy4_flash_write_pool",
+    "hy4_flash_write_tails",
     "list_extensions",
     "make_dispatcher",
     "register_backend_impl",

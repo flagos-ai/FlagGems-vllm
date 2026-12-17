@@ -2022,6 +2022,116 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: hy4_flash_engram_gate
+  description: Compute the Engram key-query gate on normalized rows.
+  for:
+  - None
+  labels:
+  - extension
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: hy4_flash_engram_lookup_norm
+  description: Dequantize and normalize Engram lookup rows with invalid-hash masking.
+  for:
+  - None
+  labels:
+  - extension
+  - fused
+  kind:
+  - Quantization
+  stages:
+  - alpha: '5.5'
+- id: hy4_flash_engram_residual
+  description: Normalize the Engram value signal and accumulate the gated residual.
+  for:
+  - None
+  labels:
+  - extension
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: hy4_flash_fwht_quant_fp8
+  description: Hadamard-transform 128-channel rows and quantize with FP32 power-of-two scales.
+  for:
+  - vllm.models.hy_v4_flash.amd.indexpool_ops.fwht_quantize
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - Quantization
+  stages:
+  - alpha: '5.5'
+- id: hy4_flash_gated_pool
+  description: Pool IndexPool rows with per-channel softmax weights and FP32 RMS normalization.
+  for:
+  - vllm.models.hy_v4_flash.amd.indexpool_ops.gated_pool
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: hy4_flash_gather_groups
+  description: Gather group members from prepared source rows in key and tail buffers.
+  for:
+  - None
+  labels:
+  - extension
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: hy4_flash_rotate_indexer
+  description: Apply RoPE to the trailing dimensions of 128-channel IndexPool rows.
+  for:
+  - vllm.models.hy_v4_flash.amd.indexpool_ops.rotate_indexer
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: hy4_flash_select_groups
+  description: Select the highest-scoring live IndexPool groups and return ascending group IDs.
+  for:
+  - vllm.models.hy_v4_flash.amd.indexpool_ops.select_groups
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: hy4_flash_write_pool
+  description: Write active E4M3FN rows and FP32 scales into paged IndexPool cache storage.
+  for:
+  - None
+  labels:
+  - extension
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: hy4_flash_write_tails
+  description: Write key and rotary-position rows into prepared tail cache slots.
+  for:
+  - None
+  labels:
+  - extension
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: indexer_epilogue
   description: 'Fused post-topk epilogue for the GLM lightning indexer: expands the
 
