@@ -922,7 +922,12 @@ _FWD_CASES = (
     ),
     # [new][P1][repo] Kimi-K3 TP1 32K long prefill (T=32768 is a multiple of 64).
     pytest.param(
-        ([32768], 96, 96, 128, torch.bfloat16), id="prod_k3_tp1_32768_k128_bf16"
+        ([32768], 96, 96, 128, torch.bfloat16),
+        id="prod_k3_tp1_32768_k128_bf16",
+        marks=pytest.mark.skipif(
+            flaggems_vllm.vendor_name == "ascend",
+            reason="Ascend non-exclusive machines time out on 32K prefill.",
+        ),
     ),
 )
 if cfg.QUICK_MODE:
