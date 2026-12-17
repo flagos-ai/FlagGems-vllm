@@ -38,6 +38,15 @@ def _positive_finite(value):
     )
 
 
+def _ascend_scatter(
+    key, value, key_cache, value_cache, slot_mapping, kv_cache_dtype, k_scale, v_scale
+):
+    # Same Norm-mode operation as vllm_ascend's BaseDeviceAdaptor.
+    return torch.ops.npu.npu_scatter_pa_kv_cache.default(
+        key, value, key_cache, value_cache, slot_mapping, cache_mode="Norm"
+    )
+
+
 class CacheFlashBenchmark(base.Benchmark):
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
     DEFAULT_SHAPE_DESC = ",".join(_SHAPE_FIELDS)
@@ -196,9 +205,31 @@ class CacheFlashBenchmark(base.Benchmark):
         # The common timer has no reset hook outside the measured interval.
         candidate = op is self.gems_op
         if op is _NATIVE_SLOT:
-            if self._native is None:
-                return None
             op = self._native
+            if op is None and args[0].device.type == "npu":
+                key, value, kc, vc, slots = args
+                if (
+                    kwargs["kv_cache_dtype"] != "auto"
+                    or key.dtype not in (torch.float16, torch.bfloat16)
+                    or key.dtype != value.dtype
+                    or kc.dtype != key.dtype
+                    or vc.dtype != key.dtype
+                    or kc.ndim != 4
+                    or slots.numel() != key.shape[0]
+                    or not all(t.is_contiguous() for t in args)
+                ):
+                    self._row_metadata["native_reason"] = (
+                        "NPU Norm scatter requires dense ordinary 4D FP16/BF16 caches"
+                    )
+                    return None
+                op = _ascend_scatter
+                self._row_metadata["native_provenance"] = {
+                    "module": "torch.ops.npu",
+                    "op": "npu_scatter_pa_kv_cache.default",
+                    "cache_mode": "Norm",
+                }
+            if op is None:
+                return None
         phase = "qualification"
         try:
             if not candidate:

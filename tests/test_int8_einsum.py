@@ -23,6 +23,7 @@ from benchmark.test_int8_einsum import (
     _make_block_einsum_inputs,
 )
 
+from .accuracy_utils import gems_assert_close, gems_log_logger, gems_log_prefix
 from .conftest import QUICK_MODE
 
 _EINSUM_BATCHES = (1, 4, 8, 16, 32, 64, 128)
@@ -101,7 +102,20 @@ def test_einsum_precision_route(shape, dtype):
     reason="Hygon, MetaX or PPU INT8",
 )
 @pytest.mark.parametrize("layout", ["contiguous", "offset", "padded", "broadcast"])
-@pytest.mark.parametrize("shape", [(16, 2, 64, 32), (32, 2, 128, 128), (3, 2, 129, 33)])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (16, 2, 64, 32),
+        (32, 2, 128, 128),
+        (3, 2, 129, 33),
+        pytest.param(
+            (3, 16, 7168, 1024),
+            marks=pytest.mark.skipif(
+                flaggems_vllm.vendor_name != "thead", reason="PPU INT8 dispatch"
+            ),
+        ),
+    ],
+)
 def test_int8_einsum_layouts(shape, layout):
     torch.manual_seed(0)
     b, h, r, d = shape
@@ -132,6 +146,40 @@ def test_int8_einsum_layouts(shape, layout):
     )
     nrms = ((out.float() - ref).square().mean() / ref.square().mean()).sqrt()
     assert torch.isfinite(out).all() and nrms.item() < 0.10
+
+
+@pytest.mark.fp8_einsum
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "thead", reason="PPU INT8 dispatch")
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 8, 4096, 1024), (3, 16, 7168, 1024), (16, 16, 7168, 1024)],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_int8_einsum_small_batch_outputs(shape, dtype, caplog):
+    torch.manual_seed(0)
+    b, h, r, d = shape
+    x = torch.randint(
+        -128, 128, (b, h, r), dtype=torch.int8, device=flaggems_vllm.device
+    )
+    y = torch.randint(-128, 128, (h, d, r), dtype=torch.int8, device=x.device)
+    xs = torch.rand((b, h, r // 128), device=x.device) * 0.01
+    ys = torch.rand((h, d // 128, r // 128), device=x.device) * 0.01
+    entry = flaggems_vllm.int8_einsum
+    with caplog.at_level("DEBUG", logger=gems_log_logger(entry)):
+        out = entry("bhr,hdr->bhd", x, xs, y, ys, output_dtype=dtype)
+    assert f"{gems_log_prefix(entry)} INT8_EINSUM" in caplog.text
+    assert out.shape == (b, h, d) and out.dtype == dtype and out.is_contiguous()
+    # Independent integer block sums also cover non-power-of-two scales and
+    # columns on either side of a weight-scale boundary, without TF32 rounding.
+    rows, heads, cols = sorted({0, b - 1}), [0, h - 1], [0, 127, 128, d - 1]
+    a = x.cpu()[rows][:, heads].to(torch.int64).reshape(len(rows), 2, r // 128, 128)
+    w = y.cpu()[heads][:, cols].to(torch.int64).reshape(2, 4, r // 128, 128)
+    partial = (a[:, :, None] * w[None]).sum(-1).float()
+    sa = xs.cpu()[rows][:, heads]
+    sw = ys.cpu()[heads][:, [col // 128 for col in cols]]
+    ref = (partial * sa[:, :, None] * sw[None]).sum(-1)
+    sampled = out.cpu()[rows][:, heads][:, :, cols]
+    gems_assert_close(sampled, ref.to(dtype), dtype=dtype, atol=1e-4)
 
 
 @pytest.mark.fp8_einsum
