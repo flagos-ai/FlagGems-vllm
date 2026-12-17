@@ -655,18 +655,35 @@ def config(binding, dtype):
             "shape": [block_nums, binding.get("capacity", 8), 1024],
             "dtype": "torch.float32",
         }
-    return {
-        "inputs": {
-            "kv_score": {
-                "shape": [num_tokens, 512 * compress_ratio],
-                "dtype": str(dtype),
-            },
-            "positions": {"shape": [num_tokens], "dtype": "torch.int64"},
-            "slot_mapping": {"shape": [num_tokens], "dtype": "torch.int64"},
-            "rms_norm_weight": {"shape": [512], "dtype": "torch.bfloat16"},
-            "rms_norm_eps": {"scalar": 1e-20},
-            "compress_ratio": {"scalar": compress_ratio},
+
+    inputs = {
+        "kv_score": {
+            "shape": [num_tokens, 512 * compress_ratio],
+            "dtype": str(dtype),
         },
+        "positions": {"shape": [num_tokens], "dtype": "torch.int64"},
+        "slot_mapping": {"shape": [num_tokens], "dtype": "torch.int64"},
+        "rms_norm_weight": {"shape": [512], "dtype": "torch.bfloat16"},
+        "rms_norm_eps": {"scalar": 1e-20},
+        "compress_ratio": {"scalar": compress_ratio},
+        "latent_out": dict(outputs["latent_out"]),
+    }
+    if compress_ratio == 2:
+        inputs.update(
+            {
+                "state_cache": dict(outputs["state_cache"]),
+                "query_start_loc": {
+                    "shape": [num_reqs + 1],
+                    "dtype": "torch.int32",
+                },
+                "token_to_req_indices": {
+                    "shape": [num_tokens],
+                    "dtype": "torch.int32",
+                },
+            }
+        )
+    return {
+        "inputs": inputs,
         "outputs": outputs,
         "dims": dict(binding),
     }

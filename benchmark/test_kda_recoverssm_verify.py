@@ -7,8 +7,6 @@ import torch
 
 import flaggems_vllm as gems
 from baseline import kda_recoverssm_verify as baseline
-from benchmark import base
-from benchmark.base import Benchmark
 from flaggems_vllm.runtime import torch_device_fn
 from tests.test_kda_recoverssm_verify import (
     OUT_TOL,
@@ -17,53 +15,89 @@ from tests.test_kda_recoverssm_verify import (
     reference,
 )
 
+from . import base
 
-class KDARecoverSSMVerifyBenchmark(Benchmark):
-    DEFAULT_DTYPES = [torch.bfloat16]
-    DEFAULT_SHAPES = [(case.name,) for case in baseline.PRODUCTION_CASES]
-    DEFAULT_SHAPE_DESC = "case (baseline.PRODUCTION_CASES)"
+VENDOR = gems.vendor_name
 
-    def run(self):
-        data = base.Config.base_data
-        if not data or self.op_name not in data:
-            return super().run()
+# Vendors whose native implementation can be resolved by the baseline module.
+VLLM_NATIVE_VENDORS = {
+    "nvidia",
+    "hygon",
+    "metax",
+    "mthreads",
+    "thead",
+    "ascend",
+}
 
-        # The shared lookup accepts variants and indexes each by first tensor shape.
-        # Select the exact collector workload before matching Q and dtype: different
-        # batch/window combinations can have the same flattened Q shape.
-        rows = data[self.op_name].get("shapes", {})
-        variants = {}
-        for case in baseline.PERF_CASES:
-            key = baseline.key_shape({"case": case})
-            if key in rows:
-                q_shape = [1, sum(case.lengths), case.heads, case.head_dim]
-                variants[key] = {"shapes": {str(q_shape): rows[key]}}
 
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(
-                base.Config, "base_data", {**data, self.op_name: {"variants": variants}}
-            )
-            return super().run()
+def _get_supported_dtypes():
+    return list(baseline.DTYPES)
+
+
+def _get_baseline_op():
+    if VENDOR not in VLLM_NATIVE_VENDORS:
+        return None
+    try:
+        op = baseline.native()
+    except Exception:
+        return None
+    return op if callable(op) else None
+
+
+class KDARecoverSSMVerifyBenchmark(base.GenericBenchmarkExcluse1D):
+    DEFAULT_DTYPES = list(baseline.DTYPES)
+    DEFAULT_SHAPES = [(case.name,) for case in baseline.PERF_CASES]
+    DEFAULT_SHAPE_DESC = "case (baseline.PERF_CASES)"
+    BASELINE_METRICS = ("latency_base", "speedup")
+
+    def __init__(self):
+        self._cases = {case.name: case for case in baseline.PERF_CASES}
+        self.case = None
+        self.reference_data = None
+        self.dtype = None
+        self.base_variant = None
+        super().__init__(
+            input_fn=self._input_fn,
+            op_name=baseline.OP_NAME,
+            torch_op=_get_baseline_op(),
+            gems_op=gems.kda_recoverssm_verify,
+            dtypes=_get_supported_dtypes(),
+            is_inplace=baseline.IS_INPLACE,
+        )
+
+    def init_user_config(self):
+        super().init_user_config()
+        if self.torch_op is None:
+            self.to_bench_metrics = [
+                metric
+                for metric in self.to_bench_metrics
+                if metric not in self.BASELINE_METRICS
+            ]
 
     def set_shapes(self, shape_file_path=None):
-        self.shapes = self.DEFAULT_SHAPES
+        _ = shape_file_path
+        self.shapes = list(self.DEFAULT_SHAPES)
 
-    def get_input_iter(self, dtype):
-        cases = {case.name: case for case in baseline.PERF_CASES}
-        for (name,) in self.shapes:
-            self.case = cases[name]
-            self.base_variant = baseline.key_shape({"case": self.case})
-            self.dtype = dtype
-            self.reference_data = None
-            inputs = baseline.build(
-                self.case, dtype, self.device, vendor=gems.vendor_name, for_native=True
-            )
-            yield (inputs,)
+    def _input_fn(self, shape, dtype, device):
+        case = self._cases[shape[0]]
+        self.case = case
+        self.base_variant = baseline.key_shape({"case": tuple(case)})
+        self.dtype = dtype
+        self.reference_data = None
+        inputs = baseline.build(
+            case,
+            dtype,
+            device,
+            vendor=VENDOR,
+            for_native=self.torch_op is not None,
+        )
+        inputs["out"] = torch.empty_like(inputs["v"])
+        yield (inputs,)
 
     def record_shapes(self, *args, **kwargs):
         return dict(
+            baseline_key=baseline.key_shape({"case": tuple(self.case)}),
             case=self.case.name,
-            baseline_shape_key=self.base_variant,
             inputs=super().record_shapes(*args, **kwargs),
         )
 
@@ -93,9 +127,4 @@ def test_kda_recoverssm_verify():
     with pytest.MonkeyPatch.context() as patch:
         if gems.vendor_name == "ascend":
             patch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
-        KDARecoverSSMVerifyBenchmark(
-            op_name=baseline.OP_NAME,
-            torch_op=baseline.native(),
-            gems_op=gems.kda_recoverssm_verify,
-            is_inplace=baseline.IS_INPLACE,
-        ).run()
+        KDARecoverSSMVerifyBenchmark().run()

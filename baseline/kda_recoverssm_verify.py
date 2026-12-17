@@ -27,6 +27,7 @@ DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = False
 INPUT_SEED = 20261118
 NULL_BLOCK_ID = 0  # vLLM's reserved block for requests without a checkpoint.
+NATIVE_UNAVAILABLE_REASON = None
 
 
 @lru_cache(maxsize=1)
@@ -72,11 +73,26 @@ def _native_module():
 
 
 def native():
-    return _native_module().kda_recoverssm_verify
+    """Resolve the vendor-native callable, or return None with the reason kept."""
+    global NATIVE_UNAVAILABLE_REASON
+
+    try:
+        op = _native_module().kda_recoverssm_verify
+    except Exception as exc:
+        NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
+        return None
+    if not callable(op):
+        NATIVE_UNAVAILABLE_REASON = "native kda_recoverssm_verify is not callable"
+        return None
+    NATIVE_UNAVAILABLE_REASON = None
+    return op
 
 
 def _uses_block_cache():
-    params = inspect.signature(native()).parameters
+    op = native()
+    if op is None:
+        return False
+    params = inspect.signature(op).parameters
     if "records" in params:
         return False
     if {"correction_cache", "kg_cache"} <= params.keys():
@@ -89,14 +105,15 @@ def _record_kwargs(inputs, *, for_native):
     heads, key_dim = k.shape[2:]
     batch = inputs["state_indices"].numel()
     window = inputs["spec_query_len"]
-    if for_native and _uses_block_cache():
+    native_op = native() if for_native else None
+    if native_op is not None and _uses_block_cache():
         rows = inputs["checkpoint_state"].shape[0]
         shape = (rows, heads, window)
         return dict(
             correction_cache=v.new_empty((*shape, v.shape[-1]), dtype=torch.float32),
             kg_cache=k.new_empty((*shape, 2 * key_dim)),
         )
-    if for_native:
+    if native_op is not None:
         records = _native_module().KDARecoverSSMRecords.allocate(
             batch, heads, window, key_dim, k.dtype, k.device
         )
