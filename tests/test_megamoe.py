@@ -362,6 +362,75 @@ def test_megamoe_fp8_accuracy(monkeypatch):
 
 
 @pytest.mark.megamoe_int8
+def test_megamoe_int8_rejects_isolated_error():
+    from benchmark.test_megamoe import _correctness
+
+    expected = torch.ones((2, 2048), dtype=torch.bfloat16)
+    actual = expected.clone()
+    actual[1, 17] = 1.0625
+    report = _correctness(actual, expected)
+    assert report["relative_l2"] <= 0.005
+    assert report["cosine_similarity"] >= 0.999
+    assert not report["passed"]
+    assert report["mismatched_elements"] == report["mismatched_tokens"] == 1
+    assert report["worst_mismatch"]["token"] == 1
+    assert report["worst_mismatch"]["channel"] == 17
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_rejects_global_drift():
+    from benchmark.test_megamoe import _correctness
+
+    expected = torch.ones((2, 2048), dtype=torch.bfloat16)
+    report = _correctness(expected + 2**-7, expected)
+    assert report["mismatched_elements"] == 0
+    assert report["relative_l2"] > 0.005
+    assert not report["passed"]
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_elementwise_tolerances():
+    from benchmark.test_megamoe import _VLLM_ATOL, _W8A8_RTOL, _correctness
+
+    expected = torch.ones((2, 2048), dtype=torch.float64)
+    expected[0, :2] = torch.tensor([0.0, -1.0])
+    actual = expected.clone()
+    actual[0, 0] = _VLLM_ATOL
+    actual[0, 1] -= _VLLM_ATOL + _W8A8_RTOL
+    assert _correctness(actual, expected)["passed"]
+    assert not _correctness(actual, expected, atol=0.0)["passed"]
+    actual[0, :2] *= 1.0001
+    report = _correctness(actual, expected)
+    assert not report["passed"]
+    assert report["mismatched_elements"] == 2
+    assert report["mismatched_tokens"] == 1
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_finite_and_shape_checks():
+    from benchmark.test_megamoe import _correctness
+
+    zeros = torch.zeros((2, 16))
+    assert _correctness(zeros, zeros)["passed"]
+    tiny = torch.full_like(zeros, 1e-8)
+    assert _correctness(tiny, tiny)["passed"]
+    assert not _correctness(zeros, tiny)["passed"]
+    assert not _correctness(zeros[:1], zeros)["passed"]
+    for value in (float("inf"), float("nan")):
+        invalid = zeros.clone()
+        invalid[0, 0] = value
+        for actual, expected in (
+            (invalid, zeros),
+            (zeros, invalid),
+            (invalid, invalid),
+        ):
+            report = _correctness(actual, expected)
+            assert not report["finite"]
+            assert not report["passed"]
+            assert report["mismatched_elements"] == 1
+
+
+@pytest.mark.megamoe_int8
 @pytest.mark.skipif(not _is_hygon_gfx936(), reason="requires Hygon gfx936")
 def test_megamoe_int8_accuracy():
     """Reuse the shared distributed-test launcher with the W8A8 reference."""
