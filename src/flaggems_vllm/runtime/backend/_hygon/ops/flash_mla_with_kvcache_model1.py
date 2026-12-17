@@ -1248,9 +1248,14 @@ def sparse_decode_native_flow(
     if sched_meta is not None:
         sched_meta._bw1101_combine = "single_partition" if unsplit else "launched"
     if not unsplit:
-        large_merge = extra and batch >= 24
-        merge_heads = 8 if large_merge else 4
-        merge_warps = 2 if large_merge else 4
+        # With only eight requests the shared merge benefits from one
+        # wave per head. Longer extra-cache merges use two waves per tile.
+        if batch == 8:
+            merge_heads, merge_warps = 8, 8
+        elif extra and batch >= 24:
+            merge_heads, merge_warps = 8, 2
+        else:
+            merge_heads, merge_warps = 4, 4
         combine[(batch, 64 // merge_heads)](
             partial,
             partial_lse,
