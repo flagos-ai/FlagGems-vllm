@@ -219,8 +219,8 @@ __all__ = [
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "triton_scaled_mm",
-    "try_swiglu_with_activation_rounding_",
     "try_low_latency_gemm",
+    "try_swiglu_with_activation_rounding_",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]
