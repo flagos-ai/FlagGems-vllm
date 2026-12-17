@@ -26,29 +26,59 @@ import torch
 import triton
 import triton.language as tl
 
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle
+from flaggems_vllm.ops.flash_mla_with_kvcache_v32 import sparse_decode_v32
 
-if has_triton_tle(3, 6, 0):
-    try:
-        import triton.experimental.tle.language as tle
+try:
+    import triton.experimental.tle as tle_api
+    import triton.experimental.tle.language as tle
 
-        HAS_TLE = hasattr(tle.gpu, "alloc_barriers")
-    except ImportError:
-        tle = None
-        HAS_TLE = False
-else:
+    HAS_TLE = tle_api.is_tle_supported(
+        ("pipe", "gpu.alloc", "gpu.copy", "gpu.local_ptr", "gpu.warp_specialize")
+    )
+except (ImportError, AttributeError, OSError, RuntimeError, TypeError):
+    tle_api = None
     tle = None
     HAS_TLE = False
 
-if HAS_TLE:
+if not HAS_TLE:
+    tle = None
+
+if tle_api is not None:
     try:
+        from triton.experimental.tle.language.gpu import (
+            BlockEncoding as _tle_block_encoding,
+        )
+        from triton.experimental.tle.language.gpu import (
+            async_commit_group as _tle_async_commit_group,
+        )
+        from triton.experimental.tle.language.gpu import (
+            async_wait_group as _tle_async_wait_group,
+        )
+
         from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import (
             can_use_model1_tle,
             sparse_decode_model1_tle,
         )
 
-        HAS_TLE_MODEL1 = True
-    except ImportError:
+        _ = (
+            _tle_block_encoding,
+            _tle_async_commit_group,
+            _tle_async_wait_group,
+        )
+        HAS_TLE_MODEL1 = tle_api.is_tle_supported(
+            (
+                "gpu.alloc",
+                "gpu.alloc_barriers",
+                "gpu.barrier_arrive",
+                "gpu.barrier_wait",
+                "gpu.copy",
+                "gpu.set_layout",
+                "gpu.warp_specialize",
+                "gpu.wgmma",
+                "gpu.wgmma_wait",
+            )
+        )
+    except (ImportError, AttributeError, OSError, RuntimeError, TypeError):
         HAS_TLE_MODEL1 = False
 else:
     HAS_TLE_MODEL1 = False
@@ -105,229 +135,6 @@ def get_mla_metadata(*args, **kwargs) -> Tuple[FlashMLASchedMeta, None]:
 
 
 # ============================================================================
-# Sparse decode kernel (FP8 KV cache + topk indices)
-#
-# KV cache layout per token (656 bytes total):
-#   [0:512]   - NoPE part: 512 float8_e4m3 values
-#   [512:528] - Scale factors: 4 float32 values (each for 128 FP8 values)
-#   [528:656] - RoPE part: 64 bfloat16 values
-#
-# The NoPE part (after dequantization) serves as BOTH K and V for MLA.
-# ============================================================================
-
-
-@triton.autotune(
-    configs=[
-        triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=2),
-        triton.Config({"BK": 64, "BH": 64}, num_warps=8, num_stages=4),
-    ],
-    key=["HQ", "DQK", "TOPK", "HAVE_ATTN_SINK", "HAVE_TOPK_LENGTH", "IS_FP8"],
-)
-@triton.jit
-def _sparse_decode_kernel(
-    q,
-    kv,
-    kv_scales,
-    kv_rope,
-    indices,
-    attn_sink,
-    topk_length,
-    sm_scale: tl.constexpr,
-    output,
-    lse,
-    stride_qb,
-    stride_qsq,
-    stride_qh,
-    stride_kvn,
-    stride_scales_n,
-    stride_rope_n,
-    stride_ib,
-    stride_isq,
-    stride_ob,
-    stride_osq,
-    stride_oh,
-    stride_lseb,
-    stride_lseh,
-    SQ,
-    HQ: tl.constexpr,
-    DQK: tl.constexpr,
-    SKV,
-    TOPK: tl.constexpr,
-    HAVE_ATTN_SINK: tl.constexpr,
-    HAVE_TOPK_LENGTH: tl.constexpr,
-    IS_FP8: tl.constexpr,
-    BK: tl.constexpr,
-    BH: tl.constexpr,
-):
-    """
-    Sparse decode kernel with online softmax.
-    Grid: (batch_size * seq_q * ceil(HQ / BH),)
-    Each program handles BH heads for one (batch, seq_q) position.
-
-    For FP8 mode:
-      - kv: [num_tokens, 512] float8_e4m3fn (NoPE part)
-      - kv_scales: [num_tokens, 4] float32 (per-128-element scales)
-      - kv_rope: [num_tokens, 64] bfloat16 (RoPE part)
-    For BF16 mode:
-      - kv: [num_tokens, DQK] bfloat16 (full KV)
-      - kv_scales, kv_rope: unused
-    """
-    num_head_blocks: tl.constexpr = (HQ + BH - 1) // BH
-    pid = tl.program_id(0)
-    i_b = pid // (SQ * num_head_blocks)
-    remainder = pid % (SQ * num_head_blocks)
-    i_sq = remainder // num_head_blocks
-    i_sq = i_sq.to(tl.int64)
-    i_gbh = remainder % num_head_blocks
-    gbh_base = i_gbh * BH
-
-    DP: tl.constexpr = 512
-    BDP: tl.constexpr = 256
-
-    # Base pointers
-    q_base = q + i_b * stride_qb + i_sq * stride_qsq + gbh_base * stride_qh
-    kv_base = kv
-    t_base = indices + i_b * stride_ib + i_sq * stride_isq
-    attn_sink_ptr = attn_sink + gbh_base if HAVE_ATTN_SINK else 0
-    topk_length_ptr = topk_length + i_b if HAVE_TOPK_LENGTH else 0
-    o_base = output + i_b * stride_ob + i_sq * stride_osq + gbh_base * stride_oh
-    l_base = lse + i_b * stride_lseb + gbh_base * stride_lseh + i_sq
-
-    offs_h = tl.arange(0, BH)
-    offs_d = tl.arange(0, BDP)
-    if DQK == 576:
-        offs_td = tl.arange(0, 64)
-    offs_t = tl.arange(0, BK)
-
-    # Load Q in two halves [BH, 256] x 2
-    q_ptr = q_base + offs_h[:, None] * stride_qh + offs_d[None, :]
-    q_blk0 = tl.load(q_ptr, eviction_policy="evict_first")
-    q_blk1 = tl.load(q_ptr + BDP, eviction_policy="evict_first")
-    if DQK == 576:
-        tq_ptr = q_base + DP + offs_h[:, None] * stride_qh + offs_td[None, :]
-        tq_blk = tl.load(tq_ptr, eviction_policy="evict_first")
-
-    # Online softmax accumulators
-    max_log = tl.full([BH], float("-inf"), dtype=tl.float32)
-    sum_exp = tl.full([BH], 0.0, dtype=tl.float32)
-    acc0 = tl.zeros([BH, BDP], dtype=tl.float32)
-    acc1 = tl.zeros([BH, BDP], dtype=tl.float32)
-
-    topk_len = tl.load(topk_length_ptr) if HAVE_TOPK_LENGTH else TOPK
-    NK = tl.cdiv(topk_len, BK)
-    for ck in range(NK):
-        # Load indices
-        t_ptr = BK * ck + offs_t
-        t_msk = t_ptr < topk_len
-        t_ptr += t_base
-        kv_ids = tl.load(t_ptr, t_msk, other=-1)
-        mask_ids = (kv_ids < SKV) & (kv_ids >= 0)
-        kv_ids = tl.where(mask_ids, kv_ids, 0)
-        # int64, or the byte offsets below wrap once the cache passes 2**31
-        # elements -- 4.19M tokens, which a long-context batch reaches -- and
-        # the kernel reads the wrong tokens or faults.
-        kv_ids = kv_ids.to(tl.int64)
-
-        if IS_FP8:
-            # FP8 mode: load FP8 values and dequantize with per-128-element scales
-            # Load NoPE FP8 data: [BDP, BK] for each half
-            kv_ptr = kv_base + offs_d[:, None] + kv_ids[None, :] * stride_kvn
-            kv_fp8_0 = tl.load(kv_ptr, cache_modifier=".cg")  # [256, BK] float8
-            kv_fp8_1 = tl.load(kv_ptr + BDP, cache_modifier=".cg")  # [256, BK] float8
-
-            # Load 4 scales per token separately
-            # Scale layout: [num_tokens, 4] float32
-            scale0 = tl.load(kv_scales + kv_ids * stride_scales_n + 0)  # [BK]
-            scale1 = tl.load(kv_scales + kv_ids * stride_scales_n + 1)  # [BK]
-            scale2 = tl.load(kv_scales + kv_ids * stride_scales_n + 2)  # [BK]
-            scale3 = tl.load(kv_scales + kv_ids * stride_scales_n + 3)  # [BK]
-
-            # Dequantize first half [256, BK]:
-            #   elements [0:128] use scale0, elements [128:256] use scale1
-            mask_lo = offs_d[:, None] < 128
-            kv_blk0 = tl.where(
-                mask_lo,
-                kv_fp8_0.to(tl.float32) * scale0[None, :],
-                kv_fp8_0.to(tl.float32) * scale1[None, :],
-            ).to(tl.bfloat16)
-
-            # Dequantize second half [256, BK]:
-            #   elements [0:128] use scale2, elements [128:256] use scale3
-            kv_blk1 = tl.where(
-                mask_lo,
-                kv_fp8_1.to(tl.float32) * scale2[None, :],
-                kv_fp8_1.to(tl.float32) * scale3[None, :],
-            ).to(tl.bfloat16)
-        else:
-            # BF16 mode: load directly
-            kv_ptr = kv_base + offs_d[:, None] + kv_ids[None, :] * stride_kvn
-            kv_blk0 = tl.load(kv_ptr, cache_modifier=".cg")  # [BDP, BK]
-            kv_blk1 = tl.load(kv_ptr + BDP, cache_modifier=".cg")  # [BDP, BK]
-
-        # Compute QK^T
-        qk = tl.dot(q_blk0, kv_blk0, out_dtype=tl.float32)
-        qk = tl.dot(q_blk1, kv_blk1, qk, out_dtype=tl.float32)
-        if DQK == 576:
-            if IS_FP8:
-                # RoPE part from separate tensor
-                rope_ptr = kv_rope + offs_td[:, None] + kv_ids[None, :] * stride_rope_n
-                tkv_blk = tl.load(rope_ptr, cache_modifier=".cg")
-            else:
-                tkv_ptr = kv_base + DP + offs_td[:, None] + kv_ids[None, :] * stride_kvn
-                tkv_blk = tl.load(tkv_ptr, cache_modifier=".cg")
-            qk = tl.dot(tq_blk, tkv_blk, qk, out_dtype=tl.float32)
-        qk *= sm_scale
-
-        # Mask invalid tokens
-        qk = tl.where(mask_ids[None, :], qk, float("-inf"))
-
-        # Online softmax
-        new_max = tl.maximum(max_log, tl.max(qk, axis=1))
-        exp_qk = tl.math.exp(qk - new_max[:, None])
-        sum_qk = tl.sum(exp_qk, axis=1)
-        alpha = tl.math.exp(max_log - new_max)
-        sum_exp = sum_exp * alpha + sum_qk
-
-        # Accumulate P @ V (V = K NoPE for MLA)
-        acc0 = tl.dot(
-            exp_qk.to(tl.bfloat16),
-            kv_blk0.trans(),
-            acc0 * alpha[:, None],
-            out_dtype=tl.float32,
-        )
-        acc1 = tl.dot(
-            exp_qk.to(tl.bfloat16),
-            kv_blk1.trans(),
-            acc1 * alpha[:, None],
-            out_dtype=tl.float32,
-        )
-        max_log = new_max
-
-    # Finalize output
-    valid_mask = max_log != float("-inf")
-    max_log = tl.where(valid_mask, max_log, float("-inf"))
-
-    orig_lse = max_log + tl.math.log(sum_exp)
-    lse_out = tl.where(valid_mask, orig_lse, float("inf"))
-    tl.store(l_base + offs_h * stride_lseh, lse_out)
-
-    if HAVE_ATTN_SINK:
-        sink = tl.load(attn_sink_ptr + offs_h)
-        sum_exp_new_lse = tl.math.exp(orig_lse) + tl.math.exp(sink)
-        factor = tl.math.exp(max_log) / sum_exp_new_lse
-    else:
-        factor = 1.0 / sum_exp
-
-    out_vals0 = tl.where(valid_mask[:, None], acc0 * factor[:, None], 0.0)
-    out_vals1 = tl.where(valid_mask[:, None], acc1 * factor[:, None], 0.0)
-
-    # Store output
-    o_ptr = o_base + offs_h[:, None] * stride_oh + offs_d[None, :]
-    tl.store(o_ptr, out_vals0.to(tl.bfloat16))
-    tl.store(o_ptr + BDP, out_vals1.to(tl.bfloat16))
-
-
-# ============================================================================
 # Sparse decode kernel for FlashMLA MODEL1 layout
 #
 # MODEL1 is FlashMLA's internal name for the d_qk=512 / 584-byte layout.
@@ -344,6 +151,7 @@ def _sparse_decode_kernel(
 
 @triton.autotune(
     configs=[
+        triton.Config({"BK": 16, "BH": 16}, num_warps=4, num_stages=1),
         triton.Config({"BK": 32, "BH": 64}, num_warps=4, num_stages=1),
         triton.Config({"BK": 32, "BH": 64}, num_warps=8, num_stages=1),
     ],
@@ -490,13 +298,21 @@ def _sparse_decode_model1_kernel(
         scale5_u8 = tl.load(scale_base + 5, mask=valid_ids, other=127)
         scale6_u8 = tl.load(scale_base + 6, mask=valid_ids, other=127)
 
-        scale0 = (scale0_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale1 = (scale1_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale2 = (scale2_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale3 = (scale3_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale4 = (scale4_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale5 = (scale5_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-        scale6 = (scale6_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+        scale0_bits = tl.where(scale0_u8 == 0, 1, scale0_u8.to(tl.int32)) << 23
+        scale1_bits = tl.where(scale1_u8 == 0, 1, scale1_u8.to(tl.int32)) << 23
+        scale2_bits = tl.where(scale2_u8 == 0, 1, scale2_u8.to(tl.int32)) << 23
+        scale3_bits = tl.where(scale3_u8 == 0, 1, scale3_u8.to(tl.int32)) << 23
+        scale4_bits = tl.where(scale4_u8 == 0, 1, scale4_u8.to(tl.int32)) << 23
+        scale5_bits = tl.where(scale5_u8 == 0, 1, scale5_u8.to(tl.int32)) << 23
+        scale6_bits = tl.where(scale6_u8 == 0, 1, scale6_u8.to(tl.int32)) << 23
+
+        scale0 = scale0_bits.to(tl.float32, bitcast=True)
+        scale1 = scale1_bits.to(tl.float32, bitcast=True)
+        scale2 = scale2_bits.to(tl.float32, bitcast=True)
+        scale3 = scale3_bits.to(tl.float32, bitcast=True)
+        scale4 = scale4_bits.to(tl.float32, bitcast=True)
+        scale5 = scale5_bits.to(tl.float32, bitcast=True)
+        scale6 = scale6_bits.to(tl.float32, bitcast=True)
 
         kv_fp8_0 = kv_fp8_0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale_0 = tl.where(
@@ -508,7 +324,20 @@ def _sparse_decode_model1_kernel(
                 tl.where(offs_d[:, None] < 192, scale2[None, :], scale3[None, :]),
             ),
         )
-        kv_blk0 = (kv_fp8_0 * scale_0).to(tl.bfloat16)
+        zero_0 = tl.where(
+            offs_d[:, None] < 64,
+            (scale0_u8 == 0)[None, :],
+            tl.where(
+                offs_d[:, None] < 128,
+                (scale1_u8 == 0)[None, :],
+                tl.where(
+                    offs_d[:, None] < 192,
+                    (scale2_u8 == 0)[None, :],
+                    (scale3_u8 == 0)[None, :],
+                ),
+            ),
+        )
+        kv_blk0 = (kv_fp8_0 * scale_0 * tl.where(zero_0, 0.5, 1.0)).to(tl.bfloat16)
 
         kv_fp8_1 = kv_fp8_1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale_1 = tl.where(
@@ -516,7 +345,16 @@ def _sparse_decode_model1_kernel(
             scale4[None, :],
             tl.where(offs_d[:, None] < 128, scale5[None, :], scale6[None, :]),
         )
-        nope_tail = (kv_fp8_1 * scale_1).to(tl.bfloat16)
+        zero_1 = tl.where(
+            offs_d[:, None] < 64,
+            (scale4_u8 == 0)[None, :],
+            tl.where(
+                offs_d[:, None] < 128,
+                (scale5_u8 == 0)[None, :],
+                (scale6_u8 == 0)[None, :],
+            ),
+        )
+        nope_tail = (kv_fp8_1 * scale_1 * tl.where(zero_1, 0.5, 1.0)).to(tl.bfloat16)
 
         rope_ptr = (token_base + NOPE).to(tl.pointer_type(tl.bfloat16))
         rope_blk = tl.load(
@@ -610,13 +448,21 @@ def _sparse_decode_model1_kernel(
             scale5_u8 = tl.load(scale_base + 5, mask=valid_ids, other=127)
             scale6_u8 = tl.load(scale_base + 6, mask=valid_ids, other=127)
 
-            scale0 = (scale0_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale1 = (scale1_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale2 = (scale2_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale3 = (scale3_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale4 = (scale4_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale5 = (scale5_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-            scale6 = (scale6_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+            scale0_bits = tl.where(scale0_u8 == 0, 1, scale0_u8.to(tl.int32)) << 23
+            scale1_bits = tl.where(scale1_u8 == 0, 1, scale1_u8.to(tl.int32)) << 23
+            scale2_bits = tl.where(scale2_u8 == 0, 1, scale2_u8.to(tl.int32)) << 23
+            scale3_bits = tl.where(scale3_u8 == 0, 1, scale3_u8.to(tl.int32)) << 23
+            scale4_bits = tl.where(scale4_u8 == 0, 1, scale4_u8.to(tl.int32)) << 23
+            scale5_bits = tl.where(scale5_u8 == 0, 1, scale5_u8.to(tl.int32)) << 23
+            scale6_bits = tl.where(scale6_u8 == 0, 1, scale6_u8.to(tl.int32)) << 23
+
+            scale0 = scale0_bits.to(tl.float32, bitcast=True)
+            scale1 = scale1_bits.to(tl.float32, bitcast=True)
+            scale2 = scale2_bits.to(tl.float32, bitcast=True)
+            scale3 = scale3_bits.to(tl.float32, bitcast=True)
+            scale4 = scale4_bits.to(tl.float32, bitcast=True)
+            scale5 = scale5_bits.to(tl.float32, bitcast=True)
+            scale6 = scale6_bits.to(tl.float32, bitcast=True)
 
             kv_fp8_0 = kv_fp8_0_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
             scale_0 = tl.where(
@@ -628,7 +474,20 @@ def _sparse_decode_model1_kernel(
                     tl.where(offs_d[:, None] < 192, scale2[None, :], scale3[None, :]),
                 ),
             )
-            kv_blk0 = (kv_fp8_0 * scale_0).to(tl.bfloat16)
+            zero_0 = tl.where(
+                offs_d[:, None] < 64,
+                (scale0_u8 == 0)[None, :],
+                tl.where(
+                    offs_d[:, None] < 128,
+                    (scale1_u8 == 0)[None, :],
+                    tl.where(
+                        offs_d[:, None] < 192,
+                        (scale2_u8 == 0)[None, :],
+                        (scale3_u8 == 0)[None, :],
+                    ),
+                ),
+            )
+            kv_blk0 = (kv_fp8_0 * scale_0 * tl.where(zero_0, 0.5, 1.0)).to(tl.bfloat16)
 
             kv_fp8_1 = kv_fp8_1_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
             scale_1 = tl.where(
@@ -636,7 +495,18 @@ def _sparse_decode_model1_kernel(
                 scale4[None, :],
                 tl.where(offs_d[:, None] < 128, scale5[None, :], scale6[None, :]),
             )
-            nope_tail = (kv_fp8_1 * scale_1).to(tl.bfloat16)
+            zero_1 = tl.where(
+                offs_d[:, None] < 64,
+                (scale4_u8 == 0)[None, :],
+                tl.where(
+                    offs_d[:, None] < 128,
+                    (scale5_u8 == 0)[None, :],
+                    (scale6_u8 == 0)[None, :],
+                ),
+            )
+            nope_tail = (kv_fp8_1 * scale_1 * tl.where(zero_1, 0.5, 1.0)).to(
+                tl.bfloat16
+            )
 
             rope_ptr = (token_base + NOPE).to(tl.pointer_type(tl.bfloat16))
             rope_blk = tl.load(
@@ -707,6 +577,7 @@ def _sparse_decode_model1_kernel(
 
 @triton.autotune(
     configs=[
+        triton.Config({"BLOCK_H": 16, "BLOCK_N": 16}, num_warps=4, num_stages=1),
         triton.Config({"BLOCK_H": 64, "BLOCK_N": 64}, num_warps=8, num_stages=2),
         triton.Config({"BLOCK_H": 64, "BLOCK_N": 64}, num_warps=8, num_stages=3),
     ],
@@ -1242,17 +1113,15 @@ def _sparse_decode_dispatch(
     sched_meta=None,
 ):
     """Launch sparse decode kernel."""
-    BH = 64
-    num_head_blocks = (num_heads_q + BH - 1) // BH
-    grid = (batch_size * seq_q * num_head_blocks,)
-
-    skv = kv.shape[0] * page_block_size
+    grid = lambda meta: (batch_size * seq_q * triton.cdiv(num_heads_q, meta["BH"]),)
 
     if head_dim_k == 512:
         # Warp-specialized MODEL1 fast path (FlagTree TLE, sm90). Falls back
         # to the portable kernel below when the layout is unsupported.
-        if HAS_TLE_MODEL1 and can_use_model1_tle(
-            q, kv, indices, out, lse, extra_kv, extra_indices
+        if (
+            HAS_TLE_MODEL1
+            and triton.runtime.driver.active.get_current_target().backend == "cuda"
+            and can_use_model1_tle(q, kv, indices, out, lse, extra_kv, extra_indices)
         ):
             sparse_decode_model1_tle(
                 q,
@@ -1266,6 +1135,7 @@ def _sparse_decode_dispatch(
                 out=out,
                 lse=lse,
                 sm_scale=softmax_scale,
+                sched_meta=sched_meta,
             )
             return
 
@@ -1315,91 +1185,7 @@ def _sparse_decode_dispatch(
         )
         return
 
-    if is_fp8_kvcache:
-        # FP8 mode: kv has shape [num_blocks, page_block_size, 1, 656]
-        # Layout per token (656 bytes):
-        #   [0:512]   - 512 float8_e4m3fn values (NoPE)
-        #   [512:528] - 4 float32 scales (16 bytes)
-        #   [528:656] - 64 bfloat16 values (RoPE, 128 bytes)
-        kv_bytes = kv.reshape(-1, 656).contiguous()  # [num_tokens, 656] uint8
-
-        # NoPE FP8 part: first 512 bytes as float8_e4m3fn
-        kv_nope = (
-            kv_bytes[:, :512].contiguous().view(torch.float8_e4m3fn)
-        )  # [num_tokens, 512]
-        stride_kvn = kv_nope.stride(0)
-
-        # Scales: bytes [512:528] as 4 float32 values
-        kv_scales = (
-            kv_bytes[:, 512:528].contiguous().view(torch.float32)
-        )  # [num_tokens, 4]
-        stride_scales_n = kv_scales.stride(0)
-
-        # RoPE BF16 part: bytes [528:656] as 64 bfloat16 values
-        kv_rope = (
-            kv_bytes[:, 528:656].contiguous().view(torch.bfloat16)
-        )  # [num_tokens, 64]
-        stride_rope_n = kv_rope.stride(0)
-    else:
-        # BF16 mode: kv has shape [num_blocks, page_block_size, 1, head_dim_k]
-        kv_nope = kv.reshape(-1, kv.shape[-1]).contiguous()
-        stride_kvn = kv_nope.stride(0)
-        kv_scales = kv_nope  # unused, pass same tensor
-        stride_scales_n = 0
-        kv_rope = kv_nope  # unused, pass same tensor
-        stride_rope_n = 0
-
-    # # TLE warp specialization path TODO
-    # if _can_use_tle_sparse_decode(q, indices, head_dim_v, head_dim_k, is_fp8_kvcache):
-    #     _tle_sparse_decode_launch(
-    #         q, kv_nope, kv_scales, kv_rope, indices, out, lse,
-    #         attn_sink, topk_length,
-    #         batch_size, seq_q, num_heads_q,
-    #         head_dim_k, head_dim_v, topk, skv,
-    #         softmax_scale, is_fp8_kvcache,
-    #         stride_kvn, stride_scales_n, stride_rope_n,
-    #     )
-    #     return
-
-    _sparse_decode_kernel[grid](
-        q,
-        kv_nope,
-        kv_scales,
-        kv_rope,
-        indices,
-        attn_sink if attn_sink is not None else None,
-        topk_length if topk_length is not None else None,
-        softmax_scale,
-        out,
-        lse,
-        # Q strides
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        # KV strides
-        stride_kvn,
-        stride_scales_n,
-        stride_rope_n,
-        # Indices strides
-        indices.stride(0),
-        indices.stride(1),
-        # Output strides
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        # LSE strides
-        lse.stride(0),
-        lse.stride(1),
-        # Scalar args
-        seq_q,
-        num_heads_q,
-        head_dim_k,
-        skv,
-        topk,
-        attn_sink is not None,
-        topk_length is not None,
-        is_fp8_kvcache,
-    )
+    sparse_decode_v32(q, kv, indices, out, lse, attn_sink, softmax_scale)
 
 
 def _dense_decode_dispatch(
@@ -1419,8 +1205,6 @@ def _dense_decode_dispatch(
     causal,
 ):
     """Launch dense decode kernel."""
-    BLOCK_H = 64
-    num_head_blocks = (num_heads_q + BLOCK_H - 1) // BLOCK_H
 
     # KV cache: [num_blocks, page_block_size, num_heads_k, head_dim_k]
     # Flatten to [num_tokens_total, head_dim_k] for paged access
@@ -1447,7 +1231,7 @@ def _dense_decode_dispatch(
         )
         return
 
-    grid = (num_head_blocks, batch_size * seq_q)
+    grid = lambda meta: (triton.cdiv(num_heads_q, meta["BLOCK_H"]), batch_size * seq_q)
 
     _dense_decode_kernel[grid](
         q,
@@ -1517,7 +1301,10 @@ def _can_use_tle_dense_decode(
 ) -> bool:
     if not (HAS_TLE and _tle_decode_enabled()):
         return False
-    if q.device.type != "cuda":
+    if (
+        q.device.type != "cuda"
+        or triton.runtime.driver.active.get_current_target().backend != "cuda"
+    ):
         return False
     batch_size, seq_q, num_heads_q, d_qk = q.shape
     return (
@@ -2406,6 +2193,9 @@ if HAS_TLE:
         sM_smem = tle.gpu.alloc(
             [1, BH], dtype=tl.float32, layout=None, scope=tle.gpu.smem
         )
+        sM_wg1_smem = tle.gpu.alloc(
+            [1, BH], dtype=tl.float32, layout=None, scope=tle.gpu.smem
+        )
         sL_smem = tle.gpu.alloc(
             [2, BH], dtype=tl.float32, layout=None, scope=tle.gpu.smem
         )
@@ -2470,7 +2260,7 @@ if HAS_TLE:
             capacity=1, scope="cta", name="decode_wg0_max", sM=sM_smem
         )
         sM_wg1_pipe = tle.pipe(
-            capacity=1, scope="cta", name="decode_wg1_max", sM=sM_smem
+            capacity=1, scope="cta", name="decode_wg1_max", sM=sM_wg1_smem
         )
         sS0_pipe = tle.pipe(capacity=1, scope="cta", name="decode_sS0", sS0=sS0_smem)
         sS1_pipe = tle.pipe(capacity=1, scope="cta", name="decode_sS1", sS1=sS1_smem)
@@ -2528,7 +2318,7 @@ if HAS_TLE:
                         q_pipe.reader("wg1"),
                         k1_r_pipe.reader(),
                         k1_l_pipe.reader("qk"),
-                        k0_r_pipe.reader("remote", fields=("sK",)),
+                        k0_r_pipe.reader("remote"),
                         is_kv_valid_pipe.reader("wg1"),
                         sM_wg1_pipe.writer(),
                         sM_wg0_pipe.reader(),
@@ -3463,7 +3253,7 @@ if HAS_TLE:
                         q_pipe.reader("wg1"),
                         k1_r_pipe.reader(),
                         k1_l_pipe.reader("qk"),
-                        k0_r_pipe.reader("remote", fields=("sK",)),
+                        k0_r_pipe.reader("remote"),
                         is_kv_valid_pipe.reader("wg1"),
                         sM_wg1_pipe.writer(),
                         sM_wg0_pipe.reader(),
