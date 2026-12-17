@@ -55,7 +55,9 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -63,6 +65,7 @@ from typing import Any, Callable
 # FlagTree's raw CUDA cache must be private to each worker process. Establish
 # this before importing Triton through the benchmark harness or MegaMoE module.
 _IS_WORKER = "--worker" in sys.argv
+_IS_FP8_HYGON_WORKER = "--fp8-hygon-worker" in sys.argv
 if _IS_WORKER:
     _local_rank = os.environ.get("LOCAL_RANK", "0")
     _cache_root = Path(
@@ -71,7 +74,7 @@ if _IS_WORKER:
     os.environ["TRITON_CACHE_DIR"] = str(
         _cache_root.parent / f"{_cache_root.name}-megamoe-rank-{_local_rank}"
     )
-elif "LOCAL_RANK" in os.environ:
+elif "LOCAL_RANK" in os.environ and not _IS_FP8_HYGON_WORKER:
     _cache_root = os.environ.get(
         "FLAGGEMS_MEGAMOE_CACHE_ROOT",
         "/tmp/flaggems-vllm-megamoe-cache",
@@ -86,6 +89,8 @@ import torch.distributed as dist  # noqa: E402
 
 if _IS_WORKER:
     torch.cuda.set_device(int(_local_rank))
+elif _IS_FP8_HYGON_WORKER:
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 
 import pytest  # noqa: E402
 
@@ -479,11 +484,14 @@ def _hygon_arch() -> str:
 
 def _active_benchmark():
     if flaggems_vllm.vendor_name == "hygon":
+        if _hygon_arch() == "gfx938":
+            return HygonFP8MegaMoEBenchmark()
         return HygonMegaMoEBenchmark()
     return MegaMoEBenchmark()
 
 
 @pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
 def test_megamoe():
     if Config.query:
         _active_benchmark().run()
@@ -492,8 +500,18 @@ def test_megamoe():
         pytest.skip("requires CUDA")
     if flaggems_vllm.vendor_name == "hygon":
         architecture = _hygon_arch()
+        if architecture == "gfx938":
+            from triton import knobs
+
+            if torch.cuda.device_count() < NUM_RANKS:
+                pytest.skip("requires 8 visible gfx938 GPUs")
+            if knobs.hcu.use_buffer_ops:
+                pytest.skip("requires AMDGCN_USE_BUFFER_OPS=0")
+            pytest.importorskip("deepgemm.mega.mega_moe")
+            HygonFP8MegaMoEBenchmark().run()
+            return
         if architecture != "gfx936":
-            pytest.skip(f"requires gfx936, got {architecture or 'unknown'}")
+            pytest.skip(f"requires gfx936 or gfx938, got {architecture or 'unknown'}")
         if torch.cuda.device_count() < max(SUPPORTED_WORLD_SIZES):
             pytest.skip("requires 8 visible Hygon GPUs")
         if not (DEFAULT_DATA_DIR / "manifest.json").is_file():
@@ -1753,28 +1771,428 @@ def test_megamoe_fp8_hygon_preprocess():
     HygonFP8InputPreparationBenchmark(native_preprocess).run()
 
 
-@pytest.mark.megamoe
-@pytest.mark.megamoe_fp8_hygon
-def test_megamoe_fp8_hygon_ep8(request, tmp_path):
-    if _hygon_arch() != "gfx938":
-        pytest.skip("requires gfx938")
-    pytest.importorskip("deepgemm.mega.mega_moe")
-    from tests.test_megamoe import launch_hygon_fp8_ep8
+# Real-inference EP8 shape suite on BW1101 (gfx938):
+# 6 Decode Graph buckets + 38 Prefill Eager buckets = 44 shapes total.
+_HYGON_FP8_DECODE_SHAPES = (
+    ("decode8", 8, 1, "graph"),
+    ("decode8c4", 8, 4, "graph"),
+    ("decode8c8", 8, 8, "graph"),
+    ("decode16", 16, 16, "graph"),
+    ("decode24", 24, 24, "graph"),
+    ("decode32", 32, 32, "graph"),
+)
+_HYGON_FP8_PREFILL_TOKENS = (
+    16,
+    32,
+    120,
+    128,
+    232,
+    240,
+    248,
+    256,
+    296,
+    304,
+    312,
+    344,
+    352,
+    376,
+    384,
+    432,
+    488,
+    496,
+    504,
+    512,
+    560,
+    632,
+    640,
+    664,
+    672,
+    680,
+    688,
+    696,
+    744,
+    752,
+    760,
+    768,
+    888,
+    896,
+    1000,
+    1008,
+    1016,
+    1024,
+)
+_HYGON_FP8_PREFILL_SHAPES = tuple(
+    (f"prefill{tokens}", tokens, tokens, "eager")
+    for tokens in _HYGON_FP8_PREFILL_TOKENS
+)
+_HYGON_FP8_INFERENCE_SHAPES = _HYGON_FP8_DECODE_SHAPES + _HYGON_FP8_PREFILL_SHAPES
+_HYGON_FP8_CORE_CASE_IDS = frozenset(
+    {
+        "decode8",
+        "decode16",
+        "decode24",
+        "decode32",
+        "prefill120",
+        "prefill256",
+        "prefill304",
+        "prefill512",
+        "prefill768",
+        "prefill1024",
+    }
+)
 
-    core = request.config.getoption("--level") == "core"
-    tokens = (8, 48, 304, 1024) if core else (8, 16, 24, 32, 48, 120, 304, 1024)
-    launch_hygon_fp8_ep8(tmp_path, tokens, benchmark=True, shared_pool=True)
-    for token in tokens:
-        reports = [
-            json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
-            for rank in range(8)
+
+def _hygon_fp8_bench_inputs(rows, seed, active_rows):
+    generator = torch.Generator().manual_seed(seed)
+    hidden = torch.randn((rows, 5120), dtype=torch.bfloat16, generator=generator)
+    ids = torch.rand((rows, 384), generator=generator).topk(6).indices
+    weights = torch.randn((rows, 6), generator=generator).softmax(dim=1)
+    if active_rows < rows:
+        hidden[active_rows:].zero_()
+        ids[active_rows:] = -1
+        weights[active_rows:].zero_()
+    return hidden.cuda(), ids.cuda(), weights.cuda()
+
+
+def _hygon_fp8_bench_weights(device, seed):
+    generator = torch.Generator(device=device).manual_seed(seed)
+    out = []
+    for n, k in ((4608, 5120), (5120, 2304)):
+        w = torch.empty((48, n, k), dtype=torch.float8_e4m3fn, device=device)
+        for expert in range(48):
+            values = torch.randn(
+                (n, k), device=device, generator=generator, dtype=torch.bfloat16
+            )
+            w[expert].copy_((values * 24).to(torch.float8_e4m3fn))
+        scale = torch.rand((48, n), device=device, generator=generator) * 0.0004 + 0.0003
+        out.extend((w, scale))
+    return tuple(out)
+
+
+def _hygon_fp8_pair_graphs(candidate, incumbent, pairs, repeats):
+    graphs = []
+    for call in (candidate, incumbent):
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for _ in range(repeats):
+                call()
+        graph.replay()
+        torch.cuda.synchronize()
+        graphs.append(graph)
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+    measurements = []
+    for pair in range(pairs):
+        elapsed = [0.0, 0.0]
+        for index in (0, 1) if pair % 2 == 0 else (1, 0):
+            dist.barrier()
+            events[0].record()
+            graphs[index].replay()
+            events[1].record()
+            events[1].synchronize()
+            elapsed[index] = events[0].elapsed_time(events[1]) / repeats
+        critical = torch.tensor(elapsed, dtype=torch.float64)
+        dist.all_reduce(critical, op=dist.ReduceOp.MAX)
+        measurements.append(critical.tolist())
+    for graph in graphs:
+        graph.reset()
+    return {
+        "candidate_ms": statistics.median(pair[0] for pair in measurements),
+        "deepgemm_ms": statistics.median(pair[1] for pair in measurements),
+        "speedup": statistics.median(
+            reference / result for result, reference in measurements
+        ),
+    }
+
+
+def _hygon_fp8_pair_eager(candidate, incumbent, pairs, repeats):
+    calls = (candidate, incumbent)
+    for call in calls:
+        for _ in range(2):
+            call()
+        torch.cuda.synchronize()
+        dist.barrier()
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+    measurements = []
+    for pair in range(pairs):
+        elapsed = [0.0, 0.0]
+        for index in (0, 1) if pair % 2 == 0 else (1, 0):
+            dist.barrier()
+            events[0].record()
+            for _ in range(repeats):
+                calls[index]()
+            events[1].record()
+            events[1].synchronize()
+            elapsed[index] = events[0].elapsed_time(events[1]) / repeats
+        critical = torch.tensor(elapsed, dtype=torch.float64)
+        dist.all_reduce(critical, op=dist.ReduceOp.MAX)
+        measurements.append(critical.tolist())
+    return {
+        "candidate_ms": statistics.median(pair[0] for pair in measurements),
+        "deepgemm_ms": statistics.median(pair[1] for pair in measurements),
+        "speedup": statistics.median(
+            reference / result for result, reference in measurements
+        ),
+    }
+
+
+def _run_hygon_fp8_bench_worker(args):
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(rank)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    dist.init_process_group("gloo", timeout=timedelta(seconds=300))
+    try:
+        from deepgemm.mega import mega_moe as native
+
+        from flaggems_vllm.runtime.backend._hygon.mega import (
+            megamoe as _hygon_fp8_backend,
+        )
+
+        device = torch.device("cuda", rank)
+        weights = _hygon_fp8_bench_weights(device, 387223 + rank)
+        w1, s1, w2, s2 = weights
+        native_w1, native_w2 = native.transform_weights_for_mega_moe((w1, s1), (w2, s2))
+        symm = native.get_symm_buffer_for_mega_moe(
+            dist.group.WORLD,
+            384,
+            1024,
+            6,
+            5120,
+            2304,
+            cuda_graph_max_tokens_per_rank=1024,
+        )
+        try:
+            local_pool = _hygon_fp8_backend.HygonFP8MegaMoELocalScratchPool(
+                1024, device=device
+            )
+            w1_in = w1.clone()
+            w2_in = w2.clone()
+            with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                8, local_scratch_pool=local_pool
+            ) as pack_ws:
+                packed = pack_ws.prepare_weights_in_place(w1_in, s1, w2_in, s2)
+
+            cases = (
+                tuple(
+                    case
+                    for case in _HYGON_FP8_INFERENCE_SHAPES
+                    if case[0] in _HYGON_FP8_CORE_CASE_IDS
+                )
+                if args.level == "core"
+                else _HYGON_FP8_INFERENCE_SHAPES
+            )
+            results = {}
+            for idx, (case_id, tokens, active_rows, mode) in enumerate(cases):
+                inputs = _hygon_fp8_bench_inputs(
+                    tokens, 10037 + idx * 97 + rank, active_rows
+                )
+                native_out = torch.empty_like(inputs[0])
+
+                def incumbent():
+                    native.mega_moe_preprocess(*inputs, symm, tokens)
+                    native.fp8_mega_moe(
+                        native_out,
+                        native_w1,
+                        native_w2,
+                        symm,
+                        activation_clamp=10.0,
+                        tokens_all_ranks=8 * tokens,
+                    )
+                    return native_out
+
+                with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                    tokens, local_scratch_pool=local_pool
+                ) as workspace:
+                    workspace.warmup(*inputs, packed)
+
+                    def candidate():
+                        return flaggems_vllm.megamoe_fp8(*inputs, packed, workspace)
+
+                    cand_out = candidate().clone()
+                    ref_out = incumbent().clone()
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    if mode == "graph":
+                        timing = _hygon_fp8_pair_graphs(
+                            candidate, incumbent, args.pairs, args.repeats
+                        )
+                    else:
+                        timing = _hygon_fp8_pair_eager(
+                            candidate, incumbent, args.pairs, args.repeats
+                        )
+                    corr = _correctness(cand_out, ref_out)
+                    local_ok = (
+                        int(workspace.sync_status.item()) == 0
+                        and corr["finite"]
+                        and bool(torch.isfinite(ref_out).all())
+                        and corr["relative_l2"] <= 0.035
+                        and corr["cosine_similarity"] >= 0.999
+                    )
+                    all_ok = [False] * NUM_RANKS
+                    dist.all_gather_object(all_ok, local_ok)
+                    if not all(all_ok):
+                        raise RuntimeError(
+                            f"EP8 sanity check failed on {case_id}: {all_ok} {corr}"
+                        )
+                    if rank == 0:
+                        results[case_id] = {
+                            "case_id": case_id,
+                            "tokens": tokens,
+                            "active_rows": active_rows,
+                            "mode": mode,
+                            "relative_l2": corr["relative_l2"],
+                            "cosine_similarity": corr["cosine_similarity"],
+                            **timing,
+                        }
+                    torch.cuda.synchronize()
+                    dist.barrier()
+            if rank == 0:
+                (args.output / "results.json").write_text(
+                    json.dumps(results, indent=2) + "\n"
+                )
+        finally:
+            torch.cuda.synchronize()
+            dist.barrier()
+            symm.destroy()
+    finally:
+        dist.destroy_process_group()
+
+
+class HygonFP8MegaMoEBenchmark(base.Benchmark):
+    DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
+    DEFAULT_DTYPES = [torch.bfloat16]
+    DEFAULT_SHAPE_DESC = (
+        "tokens, active_rows, hidden, intermediate, num_experts, topk, num_ranks"
+    )
+
+    def __init__(self):
+        self._results: dict[str, dict[str, Any]] | None = None
+        super().__init__(
+            op_name="megamoe_fp8",
+            torch_op=self._baseline_latency,
+            gems_op=self._candidate_latency,
+            dtypes=self.DEFAULT_DTYPES,
+        )
+
+    def set_shapes(self, shape_file_path=None):
+        cases = (
+            _HYGON_FP8_INFERENCE_SHAPES
+            if Config.bench_level is BenchLevel.COMPREHENSIVE
+            else tuple(
+                case
+                for case in _HYGON_FP8_INFERENCE_SHAPES
+                if case[0] in _HYGON_FP8_CORE_CASE_IDS
+            )
+        )
+        self.shapes = [
+            (tokens, active_rows, 5120, 2304, 384, 6, NUM_RANKS, case_id, mode)
+            for case_id, tokens, active_rows, mode in cases
         ]
-        assert all(report["sync_status"] == 0 for report in reports)
-        print(json.dumps(reports[0]), flush=True)
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
+
+    def get_input_iter(self, dtype):
+        for (
+            tokens,
+            active_rows,
+            hidden,
+            intermediate,
+            num_experts,
+            topk,
+            num_ranks,
+            case_id,
+            mode,
+        ) in self.shapes:
+            yield (
+                tokens,
+                active_rows,
+                hidden,
+                intermediate,
+                num_experts,
+                topk,
+                num_ranks,
+                {"case_id": case_id, "mode": mode},
+            )
+
+    def _ensure_measured(self) -> dict[str, dict[str, Any]]:
+        if self._results is not None:
+            return self._results
+        level = (
+            "comprehensive"
+            if Config.bench_level is BenchLevel.COMPREHENSIVE
+            else "core"
+        )
+        with tempfile.TemporaryDirectory(prefix="megamoe_fp8_bench_") as tmpdir:
+            out_dir = Path(tmpdir)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind(("127.0.0.1", 0))
+                master_port = listener.getsockname()[1]
+            command = [
+                sys.executable,
+                "-m",
+                "torch.distributed.run",
+                "--master-addr",
+                "127.0.0.1",
+                "--master-port",
+                str(master_port),
+                "--nproc-per-node",
+                str(NUM_RANKS),
+                "--module",
+                "benchmark.test_megamoe",
+                "--fp8-hygon-worker",
+                "--level",
+                level,
+                "--output",
+                str(out_dir),
+                "--pairs",
+                "8",
+                "--repeats",
+                "4",
+            ]
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=DEFAULT_TIMEOUT_S,
+            )
+            if completed.returncode:
+                raise RuntimeError(completed.stdout + completed.stderr)
+            self._results = json.loads((out_dir / "results.json").read_text())
+        return self._results
+
+    def _baseline_latency(self, case_id):
+        return float(self._ensure_measured()[case_id]["deepgemm_ms"])
+
+    def _candidate_latency(self, case_id):
+        return float(self._ensure_measured()[case_id]["candidate_ms"])
+
+    def get_latency(
+        self,
+        op,
+        tokens,
+        active_rows,
+        hidden,
+        intermediate,
+        num_experts,
+        topk,
+        num_ranks,
+        *,
+        case_id,
+        mode,
+    ):
+        return op(case_id)
 
 
 if __name__ == "__main__":
     if _IS_WORKER:
         _run_worker(_parse_worker_config())
+    elif _IS_FP8_HYGON_WORKER:
+        cli = argparse.ArgumentParser(description=__doc__)
+        cli.add_argument("--fp8-hygon-worker", action="store_true", required=True)
+        cli.add_argument("--level", choices=("core", "comprehensive"), required=True)
+        cli.add_argument("--output", type=Path, required=True)
+        cli.add_argument("--pairs", type=int, default=8)
+        cli.add_argument("--repeats", type=int, default=4)
+        _run_hygon_fp8_bench_worker(cli.parse_args())
     else:
         _main(sys.argv[1:])
