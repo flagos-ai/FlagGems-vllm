@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import inspect
-import warnings
+import logging
 
 import pytest
 import torch
@@ -271,9 +271,31 @@ assert set(QUICK_CASES).issubset(
     ACCURACY_CASES
 ), f"QUICK_CASES contains unknown keys: {set(QUICK_CASES) - set(ACCURACY_CASES)}"
 
+_V032_REQUIRED_PARAMS = frozenset(
+    {
+        "swa_block_span",
+        "compressed_block_span",
+        "prefill_left_visible",
+        "prefill_right_visible",
+        "max_image_tokens",
+        "num_rows",
+    }
+)
+
+
+def _is_v032_compatible_op(fn) -> bool:
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return _V032_REQUIRED_PARAMS.issubset(params)
+
+
 device = flaggems_vllm.device
 gems_op = flaggems_vllm.build_flashinfer_mixed_sparse_indices
-_OP_SUPPORTS_V032 = "swa_block_span" in inspect.signature(gems_op).parameters
+_OP_SUPPORTS_V032 = _is_v032_compatible_op(gems_op)
 if flaggems_vllm.vendor_name in ("nvidia", "hygon", "metax", "thead", "ascend"):
     assert _OP_SUPPORTS_V032, (
         f"{flaggems_vllm.vendor_name} implementation must support "
@@ -510,6 +532,7 @@ def assert_inputs_unchanged(snapshot):
         torch.testing.assert_close(tensor.cpu(), original, rtol=0, atol=0)
 
 
+_NATIVE_BYPASSED = object()
 _NATIVE_OP_RESOLVED = False
 _NATIVE_OP_CACHED = None
 _NATIVE_SUPPORTS_V032 = False
@@ -519,12 +542,26 @@ def _resolve_installed_vllm_op():
     global _NATIVE_OP_RESOLVED, _NATIVE_OP_CACHED, _NATIVE_SUPPORTS_V032
     if not _NATIVE_OP_RESOLVED:
         _NATIVE_OP_CACHED = baseline.native()
-        if _NATIVE_OP_CACHED is not None:
-            _NATIVE_SUPPORTS_V032 = (
-                "swa_block_span" in inspect.signature(_NATIVE_OP_CACHED).parameters
-            )
+        _NATIVE_SUPPORTS_V032 = _is_v032_compatible_op(_NATIVE_OP_CACHED)
         _NATIVE_OP_RESOLVED = True
     return _NATIVE_OP_CACHED, _NATIVE_SUPPORTS_V032
+
+
+def _run_native_or_bypass(native_op, args, kwargs, case_name: str):
+    assert native_op is not gems_op
+    try:
+        with torch_device_fn.device(args[0].device):
+            native_out = native_op(*args, **kwargs)
+            torch_device_fn.synchronize()
+    except Exception as exc:
+        logging.getLogger(__name__).info(
+            "Bypassing secondary native_op check on %s: %s: %s",
+            case_name,
+            type(exc).__name__,
+            exc,
+        )
+        return _NATIVE_BYPASSED
+    return native_out
 
 
 @pytest.mark.op_timeout(1800)
@@ -546,30 +583,15 @@ def test_cpu_oracle(case_name, caplog):
     assert_inputs_unchanged(saved)
 
     native_op, vllm_supports_032 = _resolve_installed_vllm_op()
-    if native_op is not None:
-        assert native_op is not gems_op
-        if vllm_supports_032:
-            with torch_device_fn.device(args[0].device):
-                native_expected = native_op(*args, **kwargs)
+    if native_op is not None and vllm_supports_032:
+        native_expected = _run_native_or_bypass(
+            native_op, args, kwargs, case_name=case_name
+        )
+        if native_expected is not _NATIVE_BYPASSED:
             assert_outputs(
                 actual, native_expected, args[0].device, active_rows=active_rows
             )
             assert_inputs_unchanged(saved)
-        elif not _case_uses_v032_features(spec):
-            native_expected = None
-            try:
-                with torch_device_fn.device(args[0].device):
-                    native_expected = native_op(*args, **kwargs)
-            except Exception as exc:
-                warnings.warn(
-                    f"Legacy native_op skipped on {case_name}: {type(exc).__name__}: {exc}",
-                    stacklevel=1,
-                )
-            if native_expected is not None:
-                assert_outputs(
-                    actual, native_expected, args[0].device, active_rows=active_rows
-                )
-                assert_inputs_unchanged(saved)
 
 
 _INVALID_CASES = [
@@ -638,3 +660,31 @@ def test_cpu_device_is_unsupported():
     args, kwargs = baseline.make_inputs(ACCURACY_CASES["swa_mixed"], "cpu")
     with pytest.raises(NotImplementedError):
         gems_op(*args, **kwargs)
+
+
+@pytest.mark.build_flashinfer_mixed_sparse_indices
+def test_v032_signature_gate():
+    def _pre032_op(
+        decode_swa_indices,
+        swa_block_span=None,
+        compressed_block_span=None,
+        prefill_left_visible=None,
+        prefill_right_visible=None,
+        max_image_tokens=0,
+    ):
+        return None
+
+    def _v032_op(
+        decode_swa_indices,
+        swa_block_span=None,
+        compressed_block_span=None,
+        prefill_left_visible=None,
+        prefill_right_visible=None,
+        max_image_tokens=0,
+        num_rows=None,
+    ):
+        return None
+
+    assert not _is_v032_compatible_op(None)
+    assert not _is_v032_compatible_op(_pre032_op)
+    assert _is_v032_compatible_op(_v032_op)

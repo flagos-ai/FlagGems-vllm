@@ -2929,5 +2929,5 @@
    }
   }
  },
- "_note": "Native vLLM 0.32.0 H100 baseline from h100_native_baseline.json. latency_ms and T_us report the mean of 50 device Event samples after 10 warmup calls, with CUDA Graphs disabled. Bottleneck and per-kernel profiling data are from the archived Nsight Compute collection. Hardware scaling factors are relative to H100."
+ "_note": "Native vLLM 0.32.0 H100 baseline. The 20 records are from h100_native_baseline.json and its archived Nsight Compute collection. latency_ms and T_us report the mean of 50 device Event samples after 10 warmup calls, with CUDA Graphs disabled. Hardware scaling factors are relative to H100."
 }
