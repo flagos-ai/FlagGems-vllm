@@ -174,6 +174,7 @@ EDGE_CASES = [
 ]
 
 PERF_CASES = PRODUCTION_CASES + EDGE_CASES
+_CASES_BY_NAME = {case.name: case for case in PERF_CASES}
 
 
 def _key_shape(binding):
@@ -182,6 +183,16 @@ def _key_shape(binding):
     return (
         f"req{len(case.lengths)}x{case.window}_h{case.heads}_d{case.head_dim}"
         f"_lb{lb}"
+    )
+
+
+def _key_shape_from_inputs(inputs):
+    bound = inputs["lower_bound"]
+    lb = "none" if bound is None else f"{bound:g}"
+    q = inputs["q"]
+    return (
+        f"req{inputs['state_indices'].numel()}x{inputs['spec_query_len']}"
+        f"_h{q.shape[2]}_d{q.shape[3]}_lb{lb}"
     )
 
 
@@ -240,6 +251,19 @@ def _build_inputs(
     return inputs
 
 
+def _input_fn(shape, dtype, device):
+    case = _CASES_BY_NAME[shape[0]]
+    inputs = _build_inputs(
+        case,
+        dtype,
+        device,
+        vendor=VENDOR,
+        for_native=True,
+    )
+    inputs["out"] = torch.empty_like(inputs["v"])
+    yield (inputs,)
+
+
 def _get_supported_dtypes():
     return list(DTYPES)
 
@@ -257,18 +281,6 @@ class KDARecoverSSMVerifyBenchmark(base.GenericBenchmarkExcluse1D):
     DEFAULT_SHAPE_DESC = "case (PERF_CASES)"
     BASELINE_METRICS = ("latency_base", "speedup")
 
-    def __init__(self, torch_op):
-        self._cases = {case.name: case for case in PERF_CASES}
-        self.case = None
-        super().__init__(
-            input_fn=self._input_fn,
-            op_name=OP_NAME,
-            torch_op=torch_op,
-            gems_op=gems.kda_recoverssm_verify,
-            dtypes=_get_supported_dtypes(),
-            is_inplace=IS_INPLACE,
-        )
-
     def init_user_config(self):
         super().init_user_config()
         if self.torch_op is None:
@@ -282,23 +294,9 @@ class KDARecoverSSMVerifyBenchmark(base.GenericBenchmarkExcluse1D):
         _ = shape_file_path
         self.shapes = list(self.DEFAULT_SHAPES)
 
-    def _input_fn(self, shape, dtype, device):
-        case = self._cases[shape[0]]
-        self.case = case
-        inputs = _build_inputs(
-            case,
-            dtype,
-            device,
-            vendor=VENDOR,
-            for_native=self.torch_op is not None,
-        )
-        inputs["out"] = torch.empty_like(inputs["v"])
-        yield (inputs,)
-
     def record_shapes(self, *args, **kwargs):
         return dict(
-            baseline_key=_key_shape({"case": tuple(self.case)}),
-            case=self.case.name,
+            baseline_key=_key_shape_from_inputs(kwargs),
             inputs=super().record_shapes(*args, **kwargs),
         )
 
@@ -310,4 +308,12 @@ def test_kda_recoverssm_verify():
     with pytest.MonkeyPatch.context() as patch:
         if gems.vendor_name == "ascend":
             patch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
-        KDARecoverSSMVerifyBenchmark(torch_op=baseline_op).run()
+        bench = KDARecoverSSMVerifyBenchmark(
+            input_fn=_input_fn,
+            op_name=OP_NAME,
+            torch_op=baseline_op,
+            gems_op=gems.kda_recoverssm_verify,
+            dtypes=_get_supported_dtypes(),
+            is_inplace=IS_INPLACE,
+        )
+        bench.run()
