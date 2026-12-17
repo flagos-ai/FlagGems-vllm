@@ -589,10 +589,8 @@ static bool matches(const Layout &layout, const at::Tensor &tensor) {
 }
 
 struct Plan {
-    const py::str compile_only{"compile_only"}, register_tensor{"enable_msprof_register_tensor"},
-        metadata_key{"metadata"}, debug_enabled{"debug_enabled"},
-        registered{"TRITON_PROFILER_REGISTERED"};
-    py::object owner, runner, metadata, options, profiler_state;
+    const py::str registered{"TRITON_PROFILER_REGISTERED"};
+    py::object owner, options, profiler_state;
     Layouts layouts;
     bool typed_cache = false;
     const void *function = nullptr;
@@ -634,14 +632,6 @@ static PyObject *attempt(PyObject *capsule, PyObject *const *args, Py_ssize_t ar
             tls.included_ != layouts.tls.included_ || tls.excluded_ != layouts.tls.excluded_ ||
             at::GradMode::is_enabled() != layouts.grad_mode)
             Py_RETURN_FALSE;
-        if (plan->runner.attr(plan->compile_only).ptr() != Py_False ||
-            plan->runner.attr(plan->register_tensor).ptr() != Py_False ||
-            plan->runner.attr(plan->metadata_key).ptr() != plan->metadata.ptr())
-            Py_RETURN_FALSE;
-        py::object debug = py::getattr(plan->metadata, plan->debug_enabled, py::handle(Py_False));
-        const int debugging = PyObject_IsTrue(debug.ptr());
-        if (debugging < 0) return nullptr;
-        if (debugging) Py_RETURN_FALSE;
         auto registered =
             PyDict_GetItemWithError(plan->profiler_state.ptr(), plan->registered.ptr());
         if (!registered && PyErr_Occurred()) return nullptr;
@@ -731,8 +721,6 @@ static PyObject *bind(PyObject *module, PyObject *args) {
         if (!name || !PyUnicode_CheckExact(name)) Py_RETURN_NONE;
         auto p = std::make_unique<Plan>();
         p->owner = owner;
-        p->runner = runner;
-        p->metadata = runner.attr("metadata");
         p->options = options;
         p->profiler_state = prof;
         p->typed_cache = (typed.ptr() == Py_True);
@@ -784,6 +772,16 @@ static PyObject *bind(PyObject *module, PyObject *args) {
     return nullptr;
 }
 } // namespace c4_bound
+"""
+
+
+_C4_QUEUE_ABI_213 = r"""
+#include <functional>
+#include <type_traits>
+using C4Submit = void (*)(const std::string&, const std::function<int()>&,
+                          bool, c10_npu::NPUStream*);
+static_assert(std::is_same_v<decltype(&at_npu::native::OpCommand::RunOpApiV3), C4Submit>);
+static_assert(std::is_same_v<decltype(c10_npu::getCurrentNPUStream().stream(false)), rtStream_t>);
 """
 
 
@@ -882,7 +880,14 @@ def _owned_initializer():
             return None
         import torch_npu
 
-        if torch_npu.__version__.split("+")[0] != "2.10.0":
+        version = torch_npu.__version__.split("+")[0]
+        if version == "2.13.0":
+            if (
+                torch.__version__.split("+")[0] != version
+                or triton.__version__ != "3.5.1"
+            ):
+                return None
+        elif version != "2.10.0":
             return None
         from triton.backends.ascend import driver as npu_driver
         from triton.compiler.compiler import CompiledKernel
@@ -903,6 +908,27 @@ def _owned_initializer():
                 "152027ef45acc9fe4aedbf072a5623cfc760707c07459144cdd272d2723ab616",
             ),
         )
+        if version == "2.13.0":
+            # The bound entry also depends on how FlagTree constructs the C++
+            # wrapper, compiles it and updates the profiler state after launch.
+            known += (
+                (
+                    npu_driver.NPULauncher.__call__,
+                    "53845f80a699dff583fdbd6adf2a6a97aa2ecdf4c89a684b4a33a55c964f8a95",
+                ),
+                (
+                    npu_driver.make_launcher,
+                    "29484c033078df2eb4aef5af2c7913b555ec8b0fb9a31c4ecd380f44acfd1ea8",
+                ),
+                (
+                    npu_driver.make_npu_launcher_stub,
+                    "64c855ad57308da43685c74f3e451f341dbd1709dafa1fc40e0ce449427c2153",
+                ),
+                (
+                    npu_driver._build_npu_ext,
+                    "6352b1821afbbff4e9d85082e8bde834803ce3d3d73409eba4c329d79a2a18a6",
+                ),
+            )
         if (
             driver.active.launcher_cls is not npu_driver.NPULauncher
             or type(_c4_kernel) is not JITFunction
@@ -926,6 +952,10 @@ def _owned_initializer():
                 else None
             )
             if modified is not None:
+                # FlagTree keys the shared object by wrapper text alone. Do not
+                # reuse an extension built against a different torch_npu ABI.
+                if version == "2.13.0":
+                    modified += _C4_QUEUE_ABI_213
                 try:
                     # Use an independent host stub cache key; leave the device IR,
                     # global toolchain, runtime, and all other operators alone.
@@ -1132,7 +1162,7 @@ def _bind_owned_plan(compiled, tensors, grid, options, spec, device):
         return None
     from triton.backends.ascend import utils
 
-    return binder(
+    submit = binder(
         compiled,
         grid,
         spec[0],
@@ -1142,6 +1172,9 @@ def _bind_owned_plan(compiled, tensors, grid, options, spec, device):
         vars(utils),
         src.signature["Cache"] == "*bf16",
     )
+    if submit is None:
+        return None
+    return submit, compiled, runner, runner.launch, runner.metadata
 
 
 class _AscendCache(_C4LaunchCache):
@@ -1259,33 +1292,44 @@ def fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
 
     plan = _cache.plan
     if plan is not None and _cache.enabled():
-        host = _cache.host_plan
-        if host is not None:
-            if host(
-                state_cache,
-                token_to_req_indices,
-                positions,
-                slot_mapping,
-                block_table,
-                rms_norm_weight,
-                cos_sin_cache,
-                k_cache,
-                kv_slot_mapping,
-                fp8_scale,
-                block_size,
-                rms_norm_eps,
-                kv_cache_block_size,
-                head_size,
-                state_width,
-                rope_head_dim,
-                fp8_max,
-                quant_block,
-                token_stride,
-                scale_dim,
-                compress_ratio,
-                overlap,
-                store_full_kv,
-                store_full_fp8,
+        bound = _cache.host_plan
+        if bound is not None:
+            # Check live launcher attributes in Python, where attribute loads
+            # specialize. The capsule owns the kernel and validates each tensor.
+            host, compiled, runner, launcher, metadata = bound
+            if (
+                compiled.run is runner
+                and runner.launch is launcher
+                and runner.compile_only is False
+                and runner.enable_msprof_register_tensor is False
+                and runner.metadata is metadata
+                and not getattr(metadata, "debug_enabled", False)
+                and host(
+                    state_cache,
+                    token_to_req_indices,
+                    positions,
+                    slot_mapping,
+                    block_table,
+                    rms_norm_weight,
+                    cos_sin_cache,
+                    k_cache,
+                    kv_slot_mapping,
+                    fp8_scale,
+                    block_size,
+                    rms_norm_eps,
+                    kv_cache_block_size,
+                    head_size,
+                    state_width,
+                    rope_head_dim,
+                    fp8_max,
+                    quant_block,
+                    token_stride,
+                    scale_dim,
+                    compress_ratio,
+                    overlap,
+                    store_full_kv,
+                    store_full_fp8,
+                )
             ):
                 return
         else:
