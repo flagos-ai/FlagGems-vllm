@@ -35,6 +35,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.deepseek_v4_attention_fused_q_kv_r
     fused_q_kv_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache import (
+    flash_mla_with_kvcache,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -44,8 +47,17 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_kv_rope_insert i
 from flaggems_vllm.runtime.backend._hygon.ops.fused_indexer_weight_scale import (
     fused_indexer_weight_scale,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_decode_q_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_decode_q_concat_kv_cache_insert,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_key_concat_ds_mla_insert import (
     fused_kimi_k3_mla_key_concat_ds_mla_insert,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
+    fused_kimi_k3_mla_key_concat_kv_cache_insert,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.fused_mla_kv_concat import (
     fused_mla_kv_concat,
@@ -92,7 +104,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
-from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
+from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
+    megamoe_int8,
+    prepare_megamoe_int8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
@@ -119,6 +134,13 @@ from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
     silu_and_mul_quant,
     silu_and_mul_quant_out,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.swiglu import (
+    swiglu,
+    try_swiglu_with_activation_rounding_,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
 )
@@ -126,6 +148,9 @@ from flaggems_vllm.runtime.backend._hygon.ops.topk_softplus_sqrt import (
     topk_softplus_sqrt,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.triton_scaled_mm import triton_scaled_mm
+from flaggems_vllm.runtime.backend._hygon.ops.try_low_latency_gemm import (
+    try_low_latency_gemm,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.w8a8_block_int8_bmm import (
     w8a8_block_int8_bmm,
 )
@@ -140,11 +165,15 @@ __all__ = [
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
+    "flash_mla_with_kvcache",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",
+    "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
+    "fused_kimi_k3_mla_key_concat_kv_cache_insert",
+    "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_mla_kv_concat",
     "fused_norm_rope",
     "fused_q",
@@ -176,6 +205,7 @@ __all__ = [
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
+    "prepare_megamoe_int8",
     "qsa_prepare",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
@@ -187,10 +217,14 @@ __all__ = [
     "scaled_int8_quant",
     "silu_and_mul_quant",
     "silu_and_mul_quant_out",
+    "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
+    "swiglu",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "triton_scaled_mm",
+    "try_low_latency_gemm",
+    "try_swiglu_with_activation_rounding_",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]

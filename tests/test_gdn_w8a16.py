@@ -194,6 +194,37 @@ def test_gdn_w8a16_nonzero_state(dtype, packed, n, t):
     torch.testing.assert_close(restored, expected_state, atol=2e-2, rtol=0.25)
 
 
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MP31 prefill")
+@pytest.mark.parametrize(
+    "n,t,hv", [(2, 192, 6), (16, 128, 4), (16, 97, 4), (2, 135, 6)]
+)
+@requires_fp8
+def test_gdn_w8a16_contiguous_prefill_state(n, t, hv):
+    torch.manual_seed(143)
+    q, k, v, g, beta, cu, indices = make_inputs(n, t, 2, hv, torch.bfloat16)
+    initial = 0.02 * torch.randn(n, hv, 128, 128, device=q.device, dtype=torch.float32)
+    fp8, scales = quantize_gdn_state_fp8(initial)
+    initial = dequantize_gdn_state_fp8(fp8, scales)
+    expected, state = reference(q, k, v, g, beta, initial, n, t)
+    actual, _, _ = flaggems_vllm.gdn_w8a16(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        128**-0.5,
+        fp8,
+        scales,
+        cu_seqlens=cu,
+        ssm_state_indices=indices,
+        use_qk_l2norm_in_kernel=True,
+        max_sequence_length=t,
+    )
+    torch.testing.assert_close(actual.float(), expected.float(), atol=2e-3, rtol=5e-2)
+    restored = dequantize_gdn_state_fp8(fp8, scales)
+    torch.testing.assert_close(restored, state, atol=2e-2, rtol=0.25)
+
+
 @pytest.mark.parametrize("n,t", [(4, 1), (32, 1), (3, 3)])
 @requires_fp8
 def test_gdn_w8a16_speculative(n, t):

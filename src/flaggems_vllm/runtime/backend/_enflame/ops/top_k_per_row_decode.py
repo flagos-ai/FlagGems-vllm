@@ -454,10 +454,9 @@ def top_k_per_row_decode(
 
     Args:
         logits: [num_rows, vocab_size] float32 tensor.
-        next_n: number of next tokens (MTP); rows belong to batch
-            ``row // next_n`` with valid prefix ``seq_lens[b] - next_n +
-            (row % next_n) + 1``.
-        seq_lens: [B,] int32 valid prefix lengths.
+        next_n: number of consecutive query rows per request.
+        seq_lens: int32 exclusive ends per query row, or last-query ends
+            per request as in the generic decode operator.
         indices: [num_rows, top_k] int32 output buffer.
         num_rows: must equal logits.shape[0].
         stride0: logits.stride(0).

@@ -14,7 +14,8 @@
 
 """Ascend-specialized top_k_per_row_decode (DeepSeek V4 sparse attention).
 
-Decode row i selects from the prefix [0, seq_len[i//next_n] - next_n +
+After normalizing per-row ends to next_n=1, row i selects from
+the prefix [0, seq_len[i//next_n] - next_n +
 i%next_n + 1) — exactly the prefill op with row_starts == 0 and per-row
 ends derived from seq_lens.  This module therefore only materializes those
 ranges (one tiny kernel) and forwards to the prefill pipeline, whose

@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Accuracy tests for top_k_per_row_decode (DeepSeek V4 decode-phase top-K).
-
-Tests the Triton radix-select kernel against vLLM's own kernel.
-Uses value-based comparison (sorted selected values must match) to handle
-non-deterministic tie-breaking between implementations.
-"""
+"""Decode top-K against independent references and optional native vLLM."""
 
 import pytest
 import torch
@@ -356,7 +351,7 @@ def test_decode_length_contract_graph(impl, length_dtype, contract, layout):
     output = output_storage[1:-1]
     args = (logits, next_n, lengths, output, rows, *logits.stride(), k)
 
-    def check():
+    def check(descending=False):
         # Independent CPU oracle: these logits are strictly monotonic. No
         # ordering between selected indices is required by the public API.
         ends = lengths.cpu().reshape(-1).tolist()
@@ -367,9 +362,8 @@ def test_decode_length_contract_graph(impl, length_dtype, contract, layout):
                 if len(ends) == rows
                 else max(0, ends[row // next_n] - next_n + row % next_n + 1)
             )
-            assert sorted(i for i in selected if i >= 0) == list(
-                range(max(0, end - k), end)
-            )
+            expected = range(min(end, k)) if descending else range(max(0, end - k), end)
+            assert sorted(i for i in selected if i >= 0) == list(expected)
             assert selected[min(end, k) :] == [-1] * max(0, k - end)
         assert bool((output_storage[0] == -12345).all())
         assert bool((output_storage[-1] == -12345).all())
@@ -388,14 +382,15 @@ def test_decode_length_contract_graph(impl, length_dtype, contract, layout):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         impl(*args)
-    for updated in (values.flip(0), values):
+    for updated, descending in ((values.flip(0), True), (values, False)):
         lengths.copy_(updated)
+        logits.neg_()
         old_logits = logits.clone()
         old_lengths = lengths.clone()
         old_storage = storage.clone() if storage is not None else None
         output.fill_(-12345)
         graph.replay()
-        check()
+        check(descending=descending)
         assert torch.equal(logits, old_logits)
         assert torch.equal(lengths, old_lengths)
         if storage is not None:
@@ -444,7 +439,9 @@ def test_decode_empty_rows(next_n):
 
 
 @pytest.mark.top_k_per_row_decode
-@pytest.mark.parametrize("rows,width", [(128, 1536), (8, 65536), (8, 262144)])
+@pytest.mark.parametrize(
+    "rows,width", [(128, 1536), (8, 65536), (8, 262144), (96, 131072)]
+)
 def test_decode_per_row_batched_widths(rows, width):
     next_n, k = 2, 512
     logits = (
@@ -463,3 +460,60 @@ def test_decode_per_row_batched_widths(rows, width):
             range(max(0, end - k), end)
         )
         assert selected[min(end, k) :] == [-1] * max(0, k - end)
+
+
+@pytest.mark.top_k_per_row_decode
+def test_decode_mixed_mtp_compressed_pools():
+    """A padded step mixes single-token, verify and inactive requests."""
+    next_n, width, k = 2, 1536, 512
+    # Row lengths are already compressed. Two adjacent tokens may complete
+    # the same number of pools, and a padded slot may have no valid prefix.
+    tokens = [[2028, 2029], [1084, 0], [1347, 1348], [2400, 2401], [0, 0]]
+    ends = torch.tensor(tokens, dtype=torch.int32) // 4
+    rows = ends.numel()
+    length_storage = torch.full((len(tokens), 5), -1, dtype=torch.int32, device=device)
+    lengths = length_storage[:, 1::2]
+    lengths.copy_(ends)
+    scores = torch.arange(rows * width * 2, dtype=torch.float32, device=device)
+    logits = scores.view(rows, -1)[:, ::2]
+    output = torch.full((rows, k), -99, dtype=torch.int32, device=device)
+    flaggems_vllm.top_k_per_row_decode(
+        logits, next_n, lengths, output, rows, *logits.stride(), k
+    )
+    for end, selected in zip(ends.flatten().tolist(), output.cpu().tolist()):
+        assert sorted(selected[: min(k, end)]) == list(range(max(0, end - k), end))
+        assert selected[min(k, end) :] == [-1] * max(0, k - end)
+
+
+@pytest.mark.top_k_per_row_decode
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "metax", reason="MetaX dispatch")
+@pytest.mark.parametrize("per_row", [True, False])
+def test_metax_sampled_decode_lengths(monkeypatch, per_row):
+    """Check the sampled launch arguments even on builds without TLE."""
+    from importlib import import_module
+
+    metax = import_module(
+        "flaggems_vllm.runtime.backend._metax.ops.top_k_per_row_decode"
+    )
+    rows, width, k = 96, 131072, 512
+    logits = torch.empty(rows, width, device=device)
+    output = torch.empty(rows, k, dtype=torch.int32, device=device)
+    count = rows if per_row else rows // 2
+    ends = torch.arange(count * 2, device=device, dtype=torch.int32)[::2]
+    lengths = ends.view(rows // 2, -1)
+    calls = []
+
+    def sampled(scores, indices, top_k, **kwargs):
+        assert scores is logits and indices is output and top_k == k
+        assert kwargs["policy"] is metax.METAX_DECODE_POLICY
+        assert kwargs["next_n"] == (1 if per_row else 2)
+        assert kwargs["seq_lens"].is_contiguous()
+        assert torch.equal(kwargs["seq_lens"], ends)
+        calls.append(True)
+
+    monkeypatch.setattr(metax, "ensure_tle", lambda: True)
+    monkeypatch.setattr(metax._prefill_generic, "top_k_per_row_sampled", sampled)
+    flaggems_vllm.top_k_per_row_decode(
+        logits, 2, lengths, output, rows, *logits.stride(), k
+    )
+    assert calls == [True]
