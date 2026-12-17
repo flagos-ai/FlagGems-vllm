@@ -2127,7 +2127,11 @@ ops:
 
     in-chunk cumulative sums with one program per (chunk, head) tile
 
-    instead of one serial block per sequence.
+    instead of one serial block per sequence. Also served on Hygon by
+
+    flaggems_vllm.kda_gate_cumsum_triton, as plain Triton (v0) or through
+
+    TLE explicit layout encoding (v1), selected by GET_FLAGGEMS_VERSION.
 
     '
   for:
@@ -2135,6 +2139,7 @@ ops:
   labels:
   - fused
   - FLA
+  - TLE
   kind:
   - Attention
   stages:
