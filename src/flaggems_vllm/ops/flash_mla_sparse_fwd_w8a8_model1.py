@@ -43,9 +43,6 @@ else:
         sparse_named_barriers,
         v32_sparse_attention,
     )
-    from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import (
-        _cache_views as cache_views,
-    )
     from flaggems_vllm.ops.flash_mla_with_kvcache_model1 import tle_subslice
     from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
         fence_proxy_async_shared,
@@ -120,12 +117,12 @@ else:
     .reg .b16 xlo,xhi;
     .reg .b64 address,ptr,src,pg;
     mov.u32 tid,%tid.x;
-    and.b32 tid,tid,{warps*32-1};
+    and.b32 tid,tid,{warps * 32 - 1};
     shr.u32 warp,tid,5;
     and.b32 lane,tid,31;
-    shr.u32 row,lane,{lanes.bit_length()-1};
+    shr.u32 row,lane,{lanes.bit_length() - 1};
     mad.lo.u32 row,warp,{rows},row;
-    and.b32 chunk,lane,{lanes-1};
+    and.b32 chunk,lane,{lanes - 1};
     add.u32 pos,$8,row;
     setp.lt.u32 ok,pos,$9;
     mov.u32 id,-1;
@@ -169,7 +166,7 @@ else:
                 adr = g * 64 + seg * lanes * 16
                 if g < 7:
                     group_copy += f"xor.b32 kdst,kbase,{column_offset};\n"
-                    group_copy += f"cp.async.cg.shared.global [kdst+{(g//2)*panel_rows*128}],[src+{adr}],16,sz;\n"
+                    group_copy += f"cp.async.cg.shared.global [kdst+{(g // 2) * panel_rows * 128}],[src+{adr}],16,sz;\n"
                 else:
                     column_offset = (g - 7) * 64 + seg * lanes * 16
                     group_copy += (
@@ -221,9 +218,9 @@ else:
     xor.b32 kdst,kbase,tmp;
     shr.u32 tmp,group,1;
     """
-        asm += f"mad.lo.u32 kdst,tmp,{panel_rows*128},kdst;\n"
+        asm += f"mad.lo.u32 kdst,tmp,{panel_rows * 128},kdst;\n"
         for seg in range(4 // lanes):
-            asm += f"xor.b32 rdst,kdst,{seg*lanes*16};\nld.shared.v4.b32 {{a,b,c,d}},[rdst];\n"
+            asm += f"xor.b32 rdst,kdst,{seg * lanes * 16};\nld.shared.v4.b32 {{a,b,c,d}},[rdst];\n"
             asm += rescale_fp8_registers()
             asm += "st.shared.v4.b32 [rdst],{a,b,c,d};\n"
         return (
@@ -1143,9 +1140,11 @@ else:
 
         work = batch * (heads // 64)
         q, q_rope, q_scale = q[:, 0], q_rope[:, 0], q_scale[:, 0]
-        fp8_keys, exponent_words, bf16_keys, page_stride, _, _ = cache_views(
-            packed_cache
-        )
+        # The validated V4 pages already store scale bytes in place. Keep
+        # their padded byte stride and reinterpret the same base for each load.
+        page_stride = packed_cache.stride(0)
+        fp8_keys = packed_cache.view(torch.float8_e4m3fn)
+        bf16_keys = packed_cache.view(torch.bfloat16)
         if topk >= 512 and tokens == pages * 64 and batch * topk >= 8 * tokens:
             # Amortize the conversion over repeated cache visits in this call.
             query = q.new_empty((batch, 1, heads, 512))
@@ -1259,7 +1258,6 @@ else:
             stats = lse if splits == 1 else lse.new_empty((batch, splits, heads))
         repair_flags = torch.zeros(batch + 1, dtype=torch.int32, device=q.device)
         flags, repair_state = repair_flags[1:], repair_flags[:1]
-        exponent_bytes = exponent_words.view(torch.uint8)
         if splits > 1 and topk > 640:
             query = torch.empty_like(q)
             query_magnitude = q_scale.new_empty((batch, heads))
@@ -1272,7 +1270,7 @@ else:
             query,
             q_rope,
             query_magnitude,
-            exponent_bytes,
+            packed_cache,
             indices,
             part,
             stats,
@@ -1321,7 +1319,7 @@ else:
             q_rope,
             q_scale,
             fp8_keys,
-            exponent_bytes,
+            packed_cache,
             bf16_keys,
             indices,
             out,
