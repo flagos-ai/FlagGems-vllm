@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import warnings
 
 import pytest
@@ -27,7 +28,6 @@ VENDOR = flaggems_vllm.vendor_name
 # vLLM custom ops.
 VLLM_NATIVE_VENDORS = {
     "nvidia",
-    "hygon",
     "thead",
 }
 
@@ -79,6 +79,11 @@ iluvatar_fused_add_rms_norm_perf = None
 try:
     if VENDOR in VLLM_NATIVE_VENDORS:
         from vllm import _custom_ops as vendor_ops
+
+    elif VENDOR == "hygon":
+        # Importing hcu_vllm_das.rms_norm registers
+        # torch.ops.vllm.hcu_fused_add_rms_norm_lightop.
+        import hcu_vllm_das.rms_norm  # noqa: F401
 
     elif VENDOR == "mthreads":
         from vllm_musa import _custom_ops as vendor_ops
@@ -202,7 +207,7 @@ def _torch_reference_op(x, residual, layer_shape, weight, eps):
 def _vllm_native_op(x, residual, layer_shape, weight, eps):
     """vLLM native fused_add_rms_norm baseline.
 
-    Used by NVIDIA, Hygon, and T-Head.
+    Used by NVIDIA and T-Head.
     """
     del layer_shape
 
@@ -291,6 +296,36 @@ def _iluvatar_vllm_op(x, residual, layer_shape, weight, eps):
     return x
 
 
+def _hcu_native_usable():
+    """True only if hcu_vllm_das registers its fused_add_rms_norm custom op."""
+    try:
+        importlib.import_module("hcu_vllm_das.rms_norm")
+
+        op = getattr(torch.ops.vllm, "hcu_fused_add_rms_norm_lightop", None)
+    except Exception as exc:
+        warnings.warn(
+            f"hcu_vllm_das fused_add_rms_norm unavailable: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return False
+    return callable(op)
+
+
+def _hygon_vllm_op(x, residual, layer_shape, weight, eps):
+    """vLLM-HCU fused_add_rms_norm baseline (hcu_vllm_das custom op)."""
+    del layer_shape
+
+    torch.ops.vllm.hcu_fused_add_rms_norm_lightop(
+        x,
+        residual,
+        weight,
+        eps,
+    )
+
+    # The hcu_vllm_das op updates x/residual in-place.
+    return x
+
+
 def _get_baseline_op():
     """Select the baseline implementation for the current vendor.
 
@@ -298,6 +333,11 @@ def _get_baseline_op():
     the benchmark runs FlagGems-only (`N/A` baseline columns) and the
     "vs Base" comparison still works via --base-data.
     """
+    if VENDOR == "hygon":
+        if _hcu_native_usable():
+            return _hygon_vllm_op
+        return None
+
     if VENDOR in VLLM_NATIVE_VENDORS:
         if _vllm_native_usable(vendor_ops):
             return _vllm_native_op
@@ -333,7 +373,7 @@ class FusedAddRmsNormBenchmark(base.GenericBenchmarkExcluse1D):
         vLLM native vs FlagGems-vllm
 
     Hygon:
-        vLLM native vs FlagGems-vllm
+        vLLM-HCU (hcu_vllm_das) vs FlagGems-vllm
 
     T-Head:
         vLLM native PPU kernel vs FlagGems-vllm

@@ -1013,6 +1013,9 @@ ops:
     DeepSeekV4 KV-only GPT-J RoPE and paged cache insertion.
     Triton implementation matching the native vLLM CUDA semantics.
     Supports BF16, per-tensor FP8, packed V4 and MXFP8 cache interfaces.
+    Packed V4 stores scales at the end of each page. For MXFP8, THead and
+    Hygon use vLLM 0.33 records with 512 payload bytes and 16 inline scale
+    bytes per token. NVIDIA, Ascend, MetaX and MThreads keep page-tail scales.
     Ascend backend uses software E4M3 encoding and a core-bound launch.
     MetaX backend tunes multi-token tiles and uses Triton E4M3 conversion.
     THead backend tunes multi-token tiles and encodes E4M3 bytes in Triton.
