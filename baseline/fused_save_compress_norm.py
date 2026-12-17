@@ -19,7 +19,6 @@ import torch
 OP_NAME = "fused_save_compress_norm"
 DTYPES = [torch.float32]
 IS_INPLACE = True
-NATIVE_UNAVAILABLE_REASON = None
 
 BASE_SHAPES = [
     (1, 1),
@@ -44,19 +43,15 @@ SHAPE_IDS = [
 
 
 def native():
-    """Resolve the NV vLLM native callable, or return None with the reason."""
-    global NATIVE_UNAVAILABLE_REASON
+    """Resolve the NV vLLM native callable, or return None if unavailable."""
     try:
         from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
             fused_save_compress_norm,
         )
-    except Exception as exc:
-        NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
+    except Exception:
         return None
     if not callable(fused_save_compress_norm):
-        NATIVE_UNAVAILABLE_REASON = "vllm fused_save_compress_norm is not callable"
         return None
-    NATIVE_UNAVAILABLE_REASON = None
     return fused_save_compress_norm
 
 

@@ -161,9 +161,7 @@ def assert_records_match(case, inputs, records, ref_corr, written):
 def _native_op_or_skip():
     op = bench_module.native()
     if op is None:
-        pytest.skip(
-            "native baseline unavailable: " f"{bench_module.NATIVE_UNAVAILABLE_REASON}"
-        )
+        pytest.skip("native baseline unavailable")
     return op
 
 

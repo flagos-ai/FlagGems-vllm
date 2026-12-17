@@ -58,11 +58,7 @@ ASCEND_BASELINE = VLLM_NATIVE if flaggems_vllm.vendor_name == "ascend" else None
 ASCEND_BASELINE_UNAVAILABLE = (
     flaggems_vllm.vendor_name == "ascend" and ASCEND_BASELINE is None
 )
-ASCEND_BASELINE_SKIP_REASON = "Ascend composite baseline unavailable" + (
-    f": {_benchmark.NATIVE_UNAVAILABLE_REASON}"
-    if _benchmark.NATIVE_UNAVAILABLE_REASON
-    else ""
-)
+ASCEND_BASELINE_SKIP_REASON = "Ascend composite baseline unavailable"
 
 pytestmark = [
     pytest.mark.fused_save_compress_norm,
@@ -104,9 +100,7 @@ def _ascend_reference(
     if _ASCEND_REFERENCE is None:
         _ASCEND_REFERENCE = _benchmark._get_baseline_op()
     if _ASCEND_REFERENCE is None:
-        raise RuntimeError(
-            "Ascend reference unavailable: " f"{_benchmark.NATIVE_UNAVAILABLE_REASON}"
-        )
+        raise RuntimeError("Ascend composite baseline unavailable")
 
     reference_args = list(
         value.clone() if isinstance(value, torch.Tensor) else value

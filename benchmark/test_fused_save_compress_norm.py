@@ -35,7 +35,6 @@ ASCEND_STATE_BLOCK = 32
 OP_NAME = "fused_save_compress_norm"
 DTYPES = [torch.float32]
 IS_INPLACE = True
-NATIVE_UNAVAILABLE_REASON = None
 
 BASE_SHAPES = [
     (1, 1),
@@ -276,8 +275,6 @@ class _VllmAscendFusedSaveCompressNorm:
 
 
 def _resolve_ascend_baseline():
-    global NATIVE_UNAVAILABLE_REASON
-
     try:
         from vllm.config import VllmConfig, set_current_vllm_config
         from vllm.model_executor.layers.layernorm import RMSNorm
@@ -285,10 +282,8 @@ def _resolve_ascend_baseline():
             _cube_core_num,
             compressor_from_projected,
         )
-    except Exception as exc:
-        NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
+    except Exception:
         return None
-    NATIVE_UNAVAILABLE_REASON = None
     return _VllmAscendFusedSaveCompressNorm(
         compressor_from_projected,
         RMSNorm,
@@ -299,19 +294,14 @@ def _resolve_ascend_baseline():
 
 
 def _resolve_vllm_baseline():
-    global NATIVE_UNAVAILABLE_REASON
-
     try:
         from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
             fused_save_compress_norm,
         )
-    except Exception as exc:
-        NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
+    except Exception:
         return None
     if not callable(fused_save_compress_norm):
-        NATIVE_UNAVAILABLE_REASON = "vllm fused_save_compress_norm is not callable"
         return None
-    NATIVE_UNAVAILABLE_REASON = None
     return fused_save_compress_norm
 
 

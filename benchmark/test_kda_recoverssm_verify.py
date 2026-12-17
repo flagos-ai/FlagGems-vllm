@@ -47,7 +47,6 @@ DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = False
 INPUT_SEED = 20261118
 NULL_BLOCK_ID = 0  # vLLM's reserved block for requests without a checkpoint.
-NATIVE_UNAVAILABLE_REASON = None
 
 
 @lru_cache(maxsize=1)
@@ -93,18 +92,14 @@ def _native_module():
 
 
 def native():
-    """Resolve the vendor-native callable, or return None with the reason kept."""
-    global NATIVE_UNAVAILABLE_REASON
+    """Resolve the vendor-native callable, or return None if unavailable."""
 
     try:
         op = _native_module().kda_recoverssm_verify
-    except Exception as exc:
-        NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
+    except Exception:
         return None
     if not callable(op):
-        NATIVE_UNAVAILABLE_REASON = "native kda_recoverssm_verify is not callable"
         return None
-    NATIVE_UNAVAILABLE_REASON = None
     return op
 
 
