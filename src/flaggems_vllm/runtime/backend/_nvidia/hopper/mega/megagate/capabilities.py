@@ -20,38 +20,42 @@ from inspect import Parameter, signature
 # FlagTree can raise OSError while loading a missing CUDA shared library.
 _TLE_IMPORT_ERRORS = (ImportError, OSError, RuntimeError)
 
+# Query the whole kernel family together so FlagTree checks one backend route.
+_TLE_PRIMITIVES = (
+    "device_mesh",
+    "distributed_barrier",
+    "shard_id",
+    "pipe",
+    "pipe.reader",
+    "pipe.reader.wait",
+    "pipe.reader.release",
+    "pipe.writer",
+    "pipe.writer.acquire",
+    "pipe.writer.commit",
+    "gpu.alloc",
+    "gpu.alloc_barrier",
+    "gpu.barrier_wait",
+    "gpu.buffered_tensor.subslice",
+    "gpu.copy",
+    "gpu.local_ptr",
+    "gpu.warp_specialize",
+    "gpu.wgmma",
+    "gpu.wgmma_wait",
+)
 
-def supports_megagate_tle(language) -> bool:
-    """Whether ``language`` exposes every TLE primitive used by MegaGate."""
 
-    gpu = getattr(language, "gpu", None)
-    return (
-        all(
-            callable(getattr(language, name, None))
-            for name in (
-                "pipe",
-                "device_mesh",
-                "MeshConfig",
-                "distributed_barrier",
-                "shard_id",
-            )
+def supports_megagate_tle(tle_api) -> bool:
+    """Whether the selected backend supports MegaGate's TLE primitives."""
+
+    try:
+        return (
+            bool(tle_api.is_tle_supported(_TLE_PRIMITIVES))
+            # These two language symbols have no primitive registry entries.
+            and callable(tle_api.language.MeshConfig)
+            and tle_api.language.gpu.smem is not None
         )
-        and gpu is not None
-        and hasattr(gpu, "smem")
-        and all(
-            callable(getattr(gpu, name, None))
-            for name in (
-                "alloc",
-                "local_ptr",
-                "copy",
-                "warp_specialize",
-                "alloc_barrier",
-                "barrier_wait",
-                "wgmma",
-                "wgmma_wait",
-            )
-        )
-    )
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return False
 
 
 def _has_module_wide_named_barrier_support(core, libtriton) -> bool:
@@ -90,20 +94,20 @@ def is_megagate_available() -> bool:
     """Whether this process can import and compile Hopper MegaGate kernels."""
 
     try:
-        import triton.experimental.tle.language as language
-    except _TLE_IMPORT_ERRORS:
+        require_megagate_tle()
+    except RuntimeError:
         return False
-    return supports_megagate_tle(language) and supports_module_wide_named_barriers()
+    return True
 
 
 def require_megagate_tle() -> None:
     """Raise a stable setup error when MegaGate's TLE contract is unavailable."""
 
     try:
-        import triton.experimental.tle.language as language
+        import triton.experimental.tle as tle_api
     except _TLE_IMPORT_ERRORS as error:
         raise RuntimeError("MegaGate requires Triton TLE support") from error
-    if not supports_megagate_tle(language):
+    if not supports_megagate_tle(tle_api):
         raise RuntimeError(
             "MegaGate requires TLE pipe, warp-specialization, barrier, "
             "TMA, WGMMA, and cluster APIs"

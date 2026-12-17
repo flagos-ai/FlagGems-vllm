@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -27,6 +29,9 @@ import flaggems_vllm
 from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import MegaGateContext
 from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
     api as megagate_api,
+)
+from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
+    capabilities as megagate_capabilities,
 )
 from flaggems_vllm.runtime.backend._nvidia.hopper.mega.megagate import (
     create_megagate_context,
@@ -109,48 +114,70 @@ def _has_hopper_megagate() -> bool:
 HOPPER_MEGAGATE_AVAILABLE = _has_hopper_megagate()
 
 
-def test_megagate_tle_capability_is_operator_local() -> None:
-    def api(*args, **kwargs):
-        raise AssertionError("capability probe executed a TLE primitive")
-
-    language = SimpleNamespace(
-        pipe=api,
-        device_mesh=api,
-        MeshConfig=api,
-        distributed_barrier=api,
-        shard_id=api,
-        gpu=SimpleNamespace(
-            alloc=api,
-            local_ptr=api,
-            copy=api,
-            warp_specialize=api,
-            alloc_barrier=api,
-            barrier_wait=api,
-            wgmma=api,
-            wgmma_wait=api,
-            smem=object(),
-        ),
+def test_megagate_queries_backend_for_all_tle_primitives(monkeypatch) -> None:
+    query = Mock(return_value=True)
+    tle_api = SimpleNamespace(
+        is_tle_supported=query,
+        language=SimpleNamespace(MeshConfig=object, gpu=SimpleNamespace(smem=object())),
+    )
+    experimental = importlib.import_module("triton.experimental")
+    monkeypatch.setattr(experimental, "tle", tle_api, raising=False)
+    monkeypatch.setitem(sys.modules, "triton.experimental.tle", tle_api)
+    monkeypatch.setattr(
+        megagate_capabilities, "supports_module_wide_named_barriers", lambda: True
     )
 
-    assert supports_megagate_tle(language)
-    assert not supports_megagate_tle(None)
-    for namespace in (language, language.gpu):
-        for name, value in vars(namespace).copy().items():
-            if callable(value):
-                setattr(namespace, name, object())
-                assert not supports_megagate_tle(language), name
-            delattr(namespace, name)
-            before = vars(namespace).copy()
-            assert not supports_megagate_tle(language), name
-            assert vars(namespace) == before
-            setattr(namespace, name, value)
+    assert is_megagate_available()
+    query.assert_called_once()
+    assert set(query.call_args.args[0]) == {
+        "device_mesh",
+        "distributed_barrier",
+        "shard_id",
+        "pipe",
+        "pipe.reader",
+        "pipe.reader.wait",
+        "pipe.reader.release",
+        "pipe.writer",
+        "pipe.writer.acquire",
+        "pipe.writer.commit",
+        "gpu.alloc",
+        "gpu.alloc_barrier",
+        "gpu.barrier_wait",
+        "gpu.buffered_tensor.subslice",
+        "gpu.copy",
+        "gpu.local_ptr",
+        "gpu.warp_specialize",
+        "gpu.wgmma",
+        "gpu.wgmma_wait",
+    }
+
+    query.return_value = False
+    assert not is_megagate_available()
+    with pytest.raises(RuntimeError, match="requires TLE"):
+        require_megagate_tle()
+
+    query.side_effect = RuntimeError("backend unavailable")
+    assert not is_megagate_available()
+    del tle_api.is_tle_supported
+    assert not is_megagate_available()
+
+
+def test_megagate_checks_unregistered_tle_language_symbols() -> None:
+    language = SimpleNamespace(MeshConfig=object, gpu=SimpleNamespace(smem=object()))
+    tle_api = SimpleNamespace(is_tle_supported=lambda _: True, language=language)
+    assert supports_megagate_tle(tle_api)
+    language.MeshConfig = None
+    assert not supports_megagate_tle(tle_api)
+    language.MeshConfig = object
+    del language.gpu.smem
+    assert not supports_megagate_tle(tle_api)
 
 
 def test_megagate_handles_missing_tle_shared_library(monkeypatch) -> None:
     original_import = __import__
 
     def import_without_cuda_runtime(name, *args, **kwargs):
-        if name.startswith("triton.experimental.tle.language"):
+        if name.startswith("triton.experimental.tle"):
             raise OSError("libcudart.so.12: cannot open shared object file")
         return original_import(name, *args, **kwargs)
 
