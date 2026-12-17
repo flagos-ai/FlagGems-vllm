@@ -249,7 +249,7 @@ def torch_fused_moe_reference(
 
 
 @pytest.mark.fused_experts_impl
-@pytest.mark.parametrize("tokens", [0, 1, 16, 30, 31])
+@pytest.mark.parametrize("tokens", [0, 1, 3, 4, 16, 30, 31, 32, 33, 40, 64, 65])
 @pytest.mark.parametrize("down", [False, True])
 def test_mthreads_small_batch_bf16_tiles(tokens, down):
     from flaggems_vllm.runtime.backend._mthreads.moe_tuning import (
@@ -263,23 +263,89 @@ def test_mthreads_small_batch_bf16_tiles(tokens, down):
     b = torch.empty((64, n, k), **kwargs)
     c = torch.empty((tokens, 4, n), **kwargs)
     config = {
-        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_M": 16 if tokens <= 32 else 32,
         "BLOCK_SIZE_N": 64,
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
         "SPLIT_K": 1,
         "num_warps": 4,
-        "num_stages": 4,
+        "num_stages": 4 if tokens <= 32 else 3,
     }
     args = (a, b, c, 1 if down else 4, down)
-    assert use_small_batch_bf16_tiles(*args, config, "MTT_S5000") == (1 <= tokens <= 30)
+    assert use_small_batch_bf16_tiles(*args, config, "MTT_S5000") == (1 <= tokens <= 64)
     assert not use_small_batch_bf16_tiles(*args, config, "MTT_S4000")
     assert not use_small_batch_bf16_tiles(
-        *args, dict(config, num_stages=3), "MTT_S5000"
+        *args, dict(config, num_stages=2), "MTT_S5000"
     )
     assert not use_small_batch_bf16_tiles(
         a, b[:32], c, 1 if down else 4, down, config, "MTT_S5000"
     )
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "mthreads", reason="MUSA launch selection")
+@pytest.mark.parametrize("tokens", [1, 3, 4, 30, 31, 32, 33, 64, 65])
+@pytest.mark.parametrize("down", [False, True])
+def test_mthreads_decode_launch(monkeypatch, tokens, down):
+    import importlib
+
+    import triton.language as tl
+
+    moe = importlib.import_module("flaggems_vllm.ops.fused_moe")
+    monkeypatch.setattr(moe, "_get_device_name", lambda index: "MTT_S5000")
+    monkeypatch.setenv("FLAGGEMS_MUSA_MOE_TUNING", "1")
+    launched = {}
+
+    class Capture:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launched.update(kwargs)
+
+    monkeypatch.setattr(moe, "fused_moe_kernel", Capture())
+    n, k = (3584, 512) if down else (1024, 3584)
+    opts = dict(device=device, dtype=torch.bfloat16)
+    a = torch.empty((tokens * 4 if down else tokens, k), **opts)
+    b = torch.empty((64, n, k), **opts)
+    c = torch.empty((tokens, 4, n), **opts)
+    weights = torch.empty((tokens, 4), device=device) if down else None
+    config = dict(
+        BLOCK_SIZE_M=16 if tokens <= 32 else 32,
+        BLOCK_SIZE_N=64,
+        BLOCK_SIZE_K=128,
+        GROUP_SIZE_M=1,
+        SPLIT_K=1,
+        num_warps=4,
+        num_stages=4 if tokens <= 32 else 3,
+    )
+
+    def launch(cfg):
+        original = cfg.copy()
+        flaggems_vllm.invoke_fused_moe_triton_kernel(
+            a,
+            b,
+            c,
+            None,
+            None,
+            weights,
+            None,
+            None,
+            None,
+            down,
+            1 if down else 4,
+            cfg,
+            tl.bfloat16,
+        )
+        assert cfg == original
+        return {key: launched[key] for key in (*cfg, "SWAP_AB")}
+
+    expected = dict(config, SWAP_AB=False)
+    if tokens <= 64:
+        expected.update(BLOCK_SIZE_K=64, num_stages=1)
+        expected["SWAP_AB"] = down or tokens >= 4
+    assert launch(config) == expected
+    custom = dict(config, num_stages=2)
+    assert launch(custom) == dict(custom, SWAP_AB=False)
+    monkeypatch.delenv("FLAGGEMS_MUSA_MOE_TUNING")
+    assert launch(config) == dict(config, SWAP_AB=False)
 
 
 @pytest.mark.fused_experts_impl
