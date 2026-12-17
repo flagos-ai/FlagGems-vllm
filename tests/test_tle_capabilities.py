@@ -75,11 +75,18 @@ def load_topk_module(request, monkeypatch):
     version_utils = import_module("flaggems_vllm.utils.triton_version_utils")
     experimental = import_module("triton.experimental")
     monkeypatch.setattr(version_utils, "has_triton_tle", lambda *args: True)
-    monkeypatch.setenv("FLAGGEMS_FORCE_TLE", "1")
 
-    def load(language):
+    def load(language, supported=True, query=None, include_api=True):
         package = ModuleType("triton.experimental.tle")
         package.language = language
+        if include_api:
+
+            def is_tle_supported(primitives):
+                if query is not None:
+                    query.append(primitives)
+                return supported
+
+            package.is_tle_supported = is_tle_supported
         spec = util.spec_from_file_location(
             f"{original.__name__}_test", original.__file__
         )
@@ -97,40 +104,33 @@ def load_topk_module(request, monkeypatch):
     return request.param, load
 
 
-@pytest.mark.parametrize(
-    "missing,non_callable",
-    [
-        (name, False)
-        for name in ("cumsum", "gpu", "gpu.alloc", "gpu.local_ptr", "gpu.smem")
-    ]
-    + [(name, True) for name in ("cumsum", "gpu.alloc", "gpu.local_ptr")],
-)
-def test_incomplete_tle_does_not_break_non_tle_cache_key(
-    load_topk_module, missing, non_callable
-):
+def test_unsupported_tle_primitives_use_non_tle_cache_key(load_topk_module):
     phase, load = load_topk_module
     language = _language()
-    owner, _, attr = missing.rpartition(".")
-    target = language.gpu if owner else language
-    if non_callable:
-        setattr(target, attr, None)
-    else:
-        delattr(target, attr)
-    before = vars(target).copy()
-    module = load(language)
+    queries = []
+    module = load(language, supported=False, query=queries)
     assert module.HAS_TLE is False
+    assert queries == [("cumsum", "gpu.alloc", "gpu.local_ptr")]
     # Exercise Triton's real dependency walk, including disabled constexpr branches.
     assert getattr(module, f"non_tle_top_k_per_row_{phase}").cache_key
     assert module.tle is None
-    assert vars(target) == before
 
 
 def test_complete_tle_remains_enabled(load_topk_module):
     _, load = load_topk_module
     language = _language()
-    module = load(language)
+    queries = []
+    module = load(language, query=queries)
     assert module.HAS_TLE is True
     assert module.tle is language
+    assert queries == [("cumsum", "gpu.alloc", "gpu.local_ptr")]
+
+
+def test_missing_root_tle_query_disables_tle(load_topk_module):
+    _, load = load_topk_module
+    module = load(_language(), include_api=False)
+    assert module.HAS_TLE is False
+    assert module.tle is None
 
 
 def test_attn_res_missing_tle_load_uses_non_tle_cache_key(monkeypatch):
@@ -157,11 +157,10 @@ def test_attn_res_missing_tle_load_uses_non_tle_cache_key(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_incomplete_tle_topk_matches_reference(load_topk_module):
+def test_unsupported_tle_topk_matches_reference(load_topk_module):
     phase, load = load_topk_module
     language = _language()
-    del language.gpu.alloc
-    module = load(language)
+    module = load(language, supported=False)
     rows, vocab, top_k = 2, 4096, 32
     logits = torch.randn(rows, vocab, device="cuda")
     indices = torch.full((rows, top_k), -1, device="cuda", dtype=torch.int32)
@@ -194,3 +193,63 @@ def test_incomplete_tle_topk_matches_reference(load_topk_module):
         actual = logits[row, start + selected].sort(descending=True).values
         expected = logits[row, start:end].topk(top_k).values
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _fake_tle(monkeypatch, range_cls=None, supported=True):
+    """Replace ``triton.experimental.tle`` and ``.language`` for one test."""
+    experimental = import_module("triton.experimental")
+    package = ModuleType("triton.experimental.tle")
+    package.language = SimpleNamespace(range=range_cls or _RangeWithReorder)
+    package.is_tle_supported = lambda primitives: supported
+    monkeypatch.setattr(experimental, "tle", package, raising=False)
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    monkeypatch.setitem(sys.modules, f"{package.__name__}.language", package.language)
+    return package
+
+
+class _RangeWithReorder:
+    def __init__(self, arg1, reorder=False):
+        pass
+
+
+class _RangeWithoutReorder:
+    def __init__(self, arg1):
+        pass
+
+
+def _uncached(name):
+    """The function behind its lru_cache, so each case sees its own TLE."""
+    return getattr(
+        import_module("flaggems_vllm.utils.triton_version_utils"), name
+    ).__wrapped__
+
+
+@pytest.mark.parametrize(
+    "range_cls,supported,expected",
+    [
+        (_RangeWithReorder, True, True),
+        # Plain Triton 3.6 ships tle.range without the hint.
+        (_RangeWithoutReorder, True, False),
+        # tle.range must be in the TLE whitelist of the backend the kernel routes to.
+        (_RangeWithReorder, False, False),
+    ],
+)
+def test_range_reorder_needs_the_keyword_and_the_whitelist(
+    monkeypatch, range_cls, supported, expected
+):
+    _fake_tle(monkeypatch, range_cls, supported)
+    assert _uncached("has_tle_range_reorder")(0, 0, 0) is expected
+
+
+def test_range_reorder_needs_the_minimum_version(monkeypatch):
+    _fake_tle(monkeypatch)
+    version_utils = import_module("flaggems_vllm.utils.triton_version_utils")
+    monkeypatch.setattr(version_utils.triton, "__version__", "3.5.0")
+    assert _uncached("has_tle_range_reorder")(3, 6, 0) is False
+    monkeypatch.setattr(version_utils.triton, "__version__", "3.6.0+flagtree")
+    assert _uncached("has_tle_range_reorder")(3, 6, 0) is True
+
+
+def test_range_reorder_without_the_tle_package_is_unsupported(monkeypatch):
+    monkeypatch.setitem(sys.modules, "triton.experimental.tle", None)
+    assert _uncached("has_tle_range_reorder")(0, 0, 0) is False

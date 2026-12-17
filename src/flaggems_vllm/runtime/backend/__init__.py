@@ -57,7 +57,6 @@ class BackendState:
         self.torch_device_fn_device = None
         self.tl_extra_backend_module = None
         self.ops_module = None
-        self.fused_module = None
         self.heuristic_config_module = None
         self.vendor_extra_lib_imported = False
         self.device_fn_cache = {}
@@ -81,7 +80,6 @@ torch_device_object = None
 torch_device_fn_device = None
 tl_extra_backend_module = None
 ops_module = None
-fused_module = None
 heuristic_config_module = None
 customized_ops = None
 
@@ -110,7 +108,7 @@ class TritonVersionEvent(BackendEventBase):
         dir_name = f"triton_{self.version}"
         backend_path = Path(path or _state.vendor_module.__path__[0])
         backend_path = backend_path.parent if backend_path.is_file() else backend_path
-        excluded = ("ops", "fused")
+        excluded = ("ops",)
         return {
             p.name: str(p)
             for p in backend_path.iterdir()
@@ -217,7 +215,7 @@ class BackendArchEvent(BackendEventBase):
     def _get_supported_archs(self, path=None):
         path = Path(path or _state.vendor_module.__path__[0])
         path = path.parent if path.is_file() else path
-        excluded = ("ops", "fused")
+        excluded = ("ops",)
         return {
             p.name: str(p)
             for p in path.iterdir()
@@ -300,9 +298,6 @@ def import_vendor_extra_lib(vendor_name=None):
     _state.ops_module = _import_module_safe(
         f"{vendor_module_name}.ops", vendor_name, "common"
     )
-    _state.fused_module = _import_module_safe(
-        f"{vendor_module_name}.fused", vendor_name, "fused"
-    )
     _state.vendor_extra_lib_imported = True
 
 
@@ -346,7 +341,7 @@ def set_torch_backend_device_fn(vendor_name=None):
     _state.device_name = _state.device_name or get_vendor_info(vendor_name).device_name
     device_name = _state.device_name
     module_str = f"torch.backends.{_state.device_name}"
-    if _state.device_name in ("musa", "aipu", "npu", "txda", "ptpu", "gcu"):
+    if _state.device_name in ("musa", "aipu", "npu", "txda", "ptpu", "gcu", "lpu"):
         _state.torch_device_fn_device = None
     else:
         _state.torch_device_fn_device = importlib.import_module(module_str)
@@ -425,7 +420,7 @@ def get_vendor_infos():
 
 
 def get_customized_ops(vendor_name=None):
-    global ops_module, fused_module, customized_ops
+    global ops_module, customized_ops
     import_vendor_extra_lib(vendor_name)
     if _state.customized_ops is not None:
         return _state.customized_ops
@@ -433,11 +428,7 @@ def get_customized_ops(vendor_name=None):
     if _state.ops_module is not None:
         ops = inspect.getmembers(_state.ops_module, inspect.isfunction)
         _state.customized_ops += ops
-    if _state.fused_module is not None:
-        fused_ops = inspect.getmembers(_state.fused_module, inspect.isfunction)
-        _state.customized_ops += fused_ops
     ops_module = _state.ops_module
-    fused_module = _state.fused_module
     customized_ops = _state.customized_ops
     return _state.customized_ops
 

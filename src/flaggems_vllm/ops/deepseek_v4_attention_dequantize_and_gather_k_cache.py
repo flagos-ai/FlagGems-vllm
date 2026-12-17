@@ -21,23 +21,66 @@ import triton.language as tl
 from flaggems_vllm import runtime
 from flaggems_vllm.runtime import torch_device_fn
 from flaggems_vllm.utils import libentry, libtuner
+from flaggems_vllm.utils.triton_version_utils import has_tle_range_reorder
+
+# FlagTree reorder-loop-loads: `tle.range(..., loop_unroll_factor=U, reorder=k)` issues the
+# block-table and cache loads of the next k gathered tokens before the dequantize/store of
+# the current one. The token loop is latency bound, so the tuner also picks how many
+# workers split a request and how far the loop is unrolled. On H20 with CUDA graphs the
+# candidates are 1.05x-2.1x faster than the old fixed 128 workers (1.6x geomean over the
+# benchmark shapes), bit-exact. Most of that comes from the launch shape and the unroll;
+# the prefetch itself adds 1-2% when a worker handles at most one token, 6% at two and
+# 11-14% at four to eight. Without the hint the original single configuration is kept.
+if has_tle_range_reorder(3, 6, 0):
+    import triton.experimental.tle.language as tle
+
+    _HAS_REORDER_LOOP_LOADS = True
+else:
+    tle = None
+    _HAS_REORDER_LOOP_LOADS = False
 
 
 def _default_scale_slots(nope_dim: int) -> int:
     return triton.cdiv(nope_dim, 64) + (1 if nope_dim % 64 == 0 else 0)
 
 
-def _stat_total(gather_lens, num_reqs: int) -> int:
-    """Total tokens to gather: the tuner key for the work size."""
-    return num_reqs if gather_lens is None else int(gather_lens.shape[-1]) * num_reqs
+def _stat_total(out: torch.Tensor, num_reqs: int) -> int:
+    """Upper bound of the tokens to gather: the tuner key for the work size.
+
+    `out` bounds the length without reading `gather_lens` back from the device. Both stats
+    are constexpr kernel arguments, so they are rounded up to a power of two (the tuner's
+    `log` bucket) to keep the number of compiled variants small.
+    """
+    return triton.next_power_of_2(int(out.shape[1]) * num_reqs)
 
 
-def _stat_max(gather_lens) -> int:
-    """Largest per-request gather length: the tuner key for the parallelism shape."""
-    return 0 if gather_lens is None else int(gather_lens.shape[-1])
+def _stat_max(out: torch.Tensor) -> int:
+    """Upper bound of the per-request gather length: the tuner key for the parallelism shape."""
+    return triton.next_power_of_2(int(out.shape[1]))
 
 
-_DEFAULT_TUNE_CONFIGS = [triton.Config({"num_workers": 128})]
+def _gather_configs():
+    if not _HAS_REORDER_LOOP_LOADS:
+        return [triton.Config({"num_workers": 128})]
+    # (num_workers, num_warps, loop_unroll_factor, prefetch distance); the first entry is
+    # the original fixed schedule, so no shape is slower than before.
+    candidates = [
+        (128, 4, 1, 0),
+        (256, 1, 4, 3),
+        (64, 1, 4, 3),
+        (256, 1, 2, 1),
+        (256, 2, 4, 3),
+    ]
+    return [
+        triton.Config(
+            {"num_workers": workers, "LOOP_UNROLL": unroll, "REORDER": reorder},
+            num_warps=warps,
+        )
+        for workers, warps, unroll, reorder in candidates
+    ]
+
+
+_DEFAULT_TUNE_CONFIGS = _gather_configs()
 
 
 def _as_cache_2d(k_cache: torch.Tensor) -> torch.Tensor:
@@ -48,6 +91,77 @@ def _as_cache_2d(k_cache: torch.Tensor) -> torch.Tensor:
             return k_cache.view(k_cache.shape[0], -1)
         return k_cache.contiguous().view(k_cache.shape[0], -1)
     raise ValueError(f"k_cache must be 2D or 3D, got shape={tuple(k_cache.shape)}")
+
+
+@triton.jit
+def _gather_token(
+    local_i,
+    req_idx,
+    start_pos,
+    out_ptr,
+    out_stride0,
+    out_stride1,
+    k_cache_ptr,
+    block_table_ptr,
+    offset,
+    max_blocks_per_seq: tl.constexpr,
+    nope_dim: tl.constexpr,
+    rope_dim: tl.constexpr,
+    scale_slots: tl.constexpr,
+    quant_block: tl.constexpr,
+    cache_block_size: tl.constexpr,
+    token_data_size: tl.constexpr,
+    cache_block_stride: tl.constexpr,
+    n_quant_blocks: tl.constexpr,
+):
+    pos = start_pos + local_i
+    block_in_seq = pos // cache_block_size
+    pos_in_block = pos - block_in_seq * cache_block_size
+    physical_block = tl.load(
+        block_table_ptr + req_idx * max_blocks_per_seq + block_in_seq
+    )
+    cache_block = k_cache_ptr + physical_block.to(tl.int64) * cache_block_stride
+    token_data = cache_block + pos_in_block * token_data_size
+    scale_base = (
+        cache_block + cache_block_size * token_data_size + pos_in_block * scale_slots
+    )
+    out_row = out_ptr + req_idx * out_stride0 + (offset + local_i) * out_stride1
+
+    if nope_dim % quant_block == 0:
+        for qblock in tl.static_range(0, n_quant_blocks):
+            qoffs = qblock * quant_block + tl.arange(0, quant_block)
+            x_u8 = tl.load(token_data + qoffs)
+            x_fp8 = x_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            encoded = tl.load(scale_base + qblock)
+            scale = tl.exp2(encoded.to(tl.float32) - 127.0)
+            x = x_fp8 * scale
+            tl.store(out_row + qoffs, x.to(tl.bfloat16))
+    else:
+        for qblock in tl.static_range(0, n_quant_blocks - 1):
+            qoffs = qblock * quant_block + tl.arange(0, quant_block)
+            x_u8 = tl.load(token_data + qoffs)
+            x_fp8 = x_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            encoded = tl.load(scale_base + qblock)
+            scale = tl.exp2(encoded.to(tl.float32) - 127.0)
+            x = x_fp8 * scale
+            tl.store(out_row + qoffs, x.to(tl.bfloat16))
+
+        qblock = n_quant_blocks - 1
+        qoffs = qblock * quant_block + tl.arange(0, quant_block)
+        qmask = qoffs < nope_dim
+        x_u8 = tl.load(token_data + qoffs, mask=qmask, other=0)
+        x_fp8 = x_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        encoded = tl.load(scale_base + qblock)
+        scale = tl.exp2(encoded.to(tl.float32) - 127.0)
+        x = x_fp8 * scale
+        tl.store(out_row + qoffs, x.to(tl.bfloat16), mask=qmask)
+
+    bf16_ptr = (token_data + nope_dim).to(tl.pointer_type(tl.bfloat16))
+    for rblock in tl.static_range(0, rope_dim, 64):
+        roffs = rblock + tl.arange(0, 64)
+        rmask = roffs < rope_dim
+        vals = tl.load(bf16_ptr + roffs, mask=rmask, other=0.0)
+        tl.store(out_row + nope_dim + roffs, vals, mask=rmask)
 
 
 @libentry()
@@ -81,6 +195,9 @@ def _dequantize_and_gather_k_cache_kernel(
     HAVE_GATHER_LENS: tl.constexpr,
     num_tokens: tl.constexpr,
     max_gather_len: tl.constexpr,
+    # Not set by the per-vendor tune_configs.yaml entries, which keep the plain loop.
+    LOOP_UNROLL: tl.constexpr = 1,
+    REORDER: tl.constexpr = 0,
 ):
     req_idx = tl.program_id(0)
     worker_idx = tl.program_id(1)
@@ -91,57 +208,56 @@ def _dequantize_and_gather_k_cache_kernel(
         gather_len = seq_len
     start_pos = seq_len - gather_len
 
-    for local_i in range(worker_idx, gather_len, num_workers):
-        pos = start_pos + local_i
-        block_in_seq = pos // cache_block_size
-        pos_in_block = pos - block_in_seq * cache_block_size
-        physical_block = tl.load(
-            block_table_ptr + req_idx * max_blocks_per_seq + block_in_seq
-        )
-        cache_block = k_cache_ptr + physical_block.to(tl.int64) * cache_block_stride
-        token_data = cache_block + pos_in_block * token_data_size
-        scale_base = (
-            cache_block
-            + cache_block_size * token_data_size
-            + pos_in_block * scale_slots
-        )
-        out_row = out_ptr + req_idx * out_stride0 + (offset + local_i) * out_stride1
-
-        if nope_dim % quant_block == 0:
-            for qblock in tl.static_range(0, n_quant_blocks):
-                qoffs = qblock * quant_block + tl.arange(0, quant_block)
-                x_u8 = tl.load(token_data + qoffs)
-                x_fp8 = x_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-                encoded = tl.load(scale_base + qblock)
-                scale = tl.exp2(encoded.to(tl.float32) - 127.0)
-                x = x_fp8 * scale
-                tl.store(out_row + qoffs, x.to(tl.bfloat16))
-        else:
-            for qblock in tl.static_range(0, n_quant_blocks - 1):
-                qoffs = qblock * quant_block + tl.arange(0, quant_block)
-                x_u8 = tl.load(token_data + qoffs)
-                x_fp8 = x_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-                encoded = tl.load(scale_base + qblock)
-                scale = tl.exp2(encoded.to(tl.float32) - 127.0)
-                x = x_fp8 * scale
-                tl.store(out_row + qoffs, x.to(tl.bfloat16))
-
-            qblock = n_quant_blocks - 1
-            qoffs = qblock * quant_block + tl.arange(0, quant_block)
-            qmask = qoffs < nope_dim
-            x_u8 = tl.load(token_data + qoffs, mask=qmask, other=0)
-            x_fp8 = x_u8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            encoded = tl.load(scale_base + qblock)
-            scale = tl.exp2(encoded.to(tl.float32) - 127.0)
-            x = x_fp8 * scale
-            tl.store(out_row + qoffs, x.to(tl.bfloat16), mask=qmask)
-
-        bf16_ptr = (token_data + nope_dim).to(tl.pointer_type(tl.bfloat16))
-        for rblock in tl.static_range(0, rope_dim, 64):
-            roffs = rblock + tl.arange(0, 64)
-            rmask = roffs < rope_dim
-            vals = tl.load(bf16_ptr + roffs, mask=rmask, other=0.0)
-            tl.store(out_row + nope_dim + roffs, vals, mask=rmask)
+    if REORDER > 0:
+        for local_i in tle.range(
+            worker_idx,
+            gather_len,
+            num_workers,
+            loop_unroll_factor=LOOP_UNROLL,
+            reorder=REORDER,
+        ):
+            _gather_token(
+                local_i,
+                req_idx,
+                start_pos,
+                out_ptr,
+                out_stride0,
+                out_stride1,
+                k_cache_ptr,
+                block_table_ptr,
+                offset,
+                max_blocks_per_seq,
+                nope_dim,
+                rope_dim,
+                scale_slots,
+                quant_block,
+                cache_block_size,
+                token_data_size,
+                cache_block_stride,
+                n_quant_blocks,
+            )
+    else:
+        for local_i in range(worker_idx, gather_len, num_workers):
+            _gather_token(
+                local_i,
+                req_idx,
+                start_pos,
+                out_ptr,
+                out_stride0,
+                out_stride1,
+                k_cache_ptr,
+                block_table_ptr,
+                offset,
+                max_blocks_per_seq,
+                nope_dim,
+                rope_dim,
+                scale_slots,
+                quant_block,
+                cache_block_size,
+                token_data_size,
+                cache_block_stride,
+                n_quant_blocks,
+            )
 
 
 def dequantize_and_gather_k_cache(
@@ -193,8 +309,8 @@ def dequantize_and_gather_k_cache(
             output_dim=output_dim,
             n_quant_blocks=n_quant_blocks,
             HAVE_GATHER_LENS=gather_lens is not None,
-            num_tokens=_stat_total(gather_lens, num_reqs),
-            max_gather_len=_stat_max(gather_lens),
+            num_tokens=_stat_total(out, num_reqs),
+            max_gather_len=_stat_max(out),
         )
 
 

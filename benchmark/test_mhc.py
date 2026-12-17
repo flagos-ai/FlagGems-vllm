@@ -29,7 +29,7 @@ try:
     )
 
     HAS_VLLM = True
-except ImportError:
+except (ImportError, AttributeError):
     HAS_VLLM = False
 
 # Operators come from the package namespace, never from their module paths: a
@@ -198,6 +198,14 @@ def _get_baseline_mhc_post_op():
     if VENDOR == "ascend":
         # npu_mhc_post(residual, h_res, h_out, h_post): mix first, (N, 4) post.
         return lambda x, r, p, m: native(r, m, x, p.squeeze(-1))
+    if VENDOR == "hygon":
+        # aiter mhc_post writes into an out tensor and returns None.
+        def _aiter_mhc_post(x, r, p, m):
+            out = torch.empty_like(r)
+            native(out, x, r, p.reshape(r.shape[0], r.shape[1]), m)
+            return out
+
+        return _aiter_mhc_post
     return native
 
 
@@ -526,6 +534,8 @@ class MHCPreBenchmark(base.Benchmark):
             (8192, 2560),
             (8192, 4096),
         ]
+        if VENDOR == "mthreads":
+            self.shapes.extend((n, 3584) for n in (1, 4, 10, 16, 20, 30, 40, 48, 64))
 
     def get_input_iter(self, dtype):
         for n, hidden_size in self.shapes:
@@ -584,7 +594,7 @@ class MHCSplitSinkhornBenchmark(base.Benchmark):
         super().__init__(*args, **kwargs)
 
     def set_shapes(self, shape_file_path=None):
-        self.shapes = [
+        shapes = [
             (8, 16, 4),
             (32, 64, 4),
             (128, 128, 4),
@@ -594,6 +604,18 @@ class MHCSplitSinkhornBenchmark(base.Benchmark):
             (128, 128, 2),
             (256, 256, 2),
         ]
+        if flaggems_vllm.vendor_name == "ascend":
+            # The _ascend override implements only hc_mult == 4 (the generic
+            # kernel's same-address comb store->load round-trip is not
+            # reliable on Ascend), so the hc_mult == 2 shapes have no
+            # implementation to benchmark there.
+            shapes = [s for s in shapes if s[2] == 4]
+        elif (
+            flaggems_vllm.vendor_name == "metax"
+            and "C588" in torch.cuda.get_device_name()
+        ):
+            shapes[:0] = [(1, tokens, 4) for tokens in (1, 4, 17, 32, 64, 129)]
+        self.shapes = shapes
 
     def get_input_iter(self, dtype):
         for batch, seqlen, hc_mult in self.shapes:

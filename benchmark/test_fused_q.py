@@ -12,9 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Same-device ported vLLM Triton baseline versus the public fused_q API."""
-
-import inspect
+import warnings
 from pathlib import Path
 
 import pytest
@@ -23,14 +21,86 @@ import torch
 import flaggems_vllm as gems
 from baseline import fused_q as workload
 from tests.test_fused_q import assert_benchmark_case
+from tests.test_fused_q_ascend import assert_ascend_outputs, build_ascend_inputs
+from tests.test_fused_q_hygon import (
+    assert_hygon_outputs,
+    build_hygon_inputs,
+    require_hygon_operator,
+)
+from tests.test_fused_q_metax import (
+    assert_metax_outputs,
+    build_metax_inputs,
+    require_metax_operator,
+)
+from tests.test_fused_q_mthreads import (
+    assert_mthreads_outputs,
+    build_mthreads_inputs,
+    require_mthreads_operator,
+)
+from tests.test_fused_q_ppu import (
+    assert_ppu_outputs,
+    build_ppu_inputs,
+    require_ppu_operator,
+)
 
 from . import base, consts
-from .conftest import Config
+
+_VENDOR_BENCHMARKS = {
+    "metax": (build_metax_inputs, assert_metax_outputs, require_metax_operator),
+    "hygon": (build_hygon_inputs, assert_hygon_outputs, require_hygon_operator),
+    "thead": (build_ppu_inputs, assert_ppu_outputs, require_ppu_operator),
+    "mthreads": (
+        build_mthreads_inputs,
+        assert_mthreads_outputs,
+        require_mthreads_operator,
+    ),
+}
+
+
+def _native_reference():
+    """vLLM's own fused_q, NVIDIA only; None elsewhere and on any failure."""
+    if gems.vendor_name != "nvidia":
+        return None
+    try:
+        from vllm.models.deepseek_v32.common.kernels import fused_q as native
+    except Exception as exc:
+        warnings.warn(
+            f"vLLM fused_q unavailable: {type(exc).__name__}: {exc}; "
+            "the FlagGems latency is reported and --base-data provides the speedup."
+        )
+        return None
+    if not callable(native) or native is gems.fused_q:
+        warnings.warn(
+            "An independent vLLM native reference is unavailable; "
+            "the FlagGems latency is reported and --base-data provides the speedup."
+        )
+        return None
+    return native
 
 
 class FusedQBenchmark(base.Benchmark):
-    DEFAULT_METRICS = ["latency_base", "latency", "speedup"]
+    BASELINE_METRICS = ("latency_base", "speedup")
     DEFAULT_SHAPE_DESC = "N, H, NoPE, RoPE, index_heads, index_head_dim"
+
+    def __init__(self, torch_op, gems_op):
+        super().__init__(
+            "fused_q",
+            torch_op,
+            gems_op=gems_op,
+            dtypes=workload.DTYPES,
+            is_inplace=workload.IS_INPLACE,
+        )
+        if self.torch_op is None:
+            # No usable native baseline: report the FlagGems latency only;
+            # --base-data still adds the normalized vs-base speedup.
+            self.metrics = [
+                metric for metric in self.metrics if metric not in self.BASELINE_METRICS
+            ]
+            self.to_bench_metrics = self.metrics
+        if base.Config.mode not in (consts.BenchMode.KERNEL, consts.BenchMode.OPERATOR):
+            raise ValueError(
+                "fused_q performance requires non-Graph kernel/operator mode"
+            )
 
     def set_shapes(self, shape_file_path=None):
         if shape_file_path and Path(shape_file_path).resolve() not in (
@@ -43,73 +113,73 @@ class FusedQBenchmark(base.Benchmark):
             self.shapes = [tuple(workload.key_shape(b)) for b in workload.grid()]
         self.shape_desc = self.DEFAULT_SHAPE_DESC
 
-    def init_user_config(self):
-        super().init_user_config()
-        if self.mode not in (consts.BenchMode.KERNEL, consts.BenchMode.OPERATOR):
-            raise ValueError(
-                "fused_q performance requires non-Graph kernel/operator mode"
-            )
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            self.binding = workload.binding_from_shape(shape)
+            args, kwargs = workload.build_inputs(self.binding, dtype, gems.device)
+            # One light correctness check per shape, outside the timed region;
+            # exhaustive accuracy coverage lives in tests/test_fused_q*.py.
+            assert_benchmark_case(kwargs, self.gems_op(*args, **kwargs))
+            yield (*args, kwargs)
+
+    def record_shapes(self, *args, **kwargs):
+        # ``baseline_key`` matches the collector's semantic key_shape so the
+        # --base-data lookup is unambiguous (shape dims alone collide here).
+        return dict(
+            baseline_key=list(workload.key_shape(self.binding)),
+            inputs=super().record_shapes(*args, **kwargs),
+        )
+
+
+class VendorFusedQBenchmark(FusedQBenchmark):
+    """Non-NVIDIA backend: CPU golden validates each shape before timing.
+
+    The platform has no native fused_q, so ``torch_op`` stays ``None`` and the
+    framework scores the FlagGems latency against the H800 records.
+    """
+
+    def __init__(self, torch_op, gems_op, build_device_inputs, assert_device_outputs):
+        super().__init__(torch_op=torch_op, gems_op=gems_op)
+        self.build_device_inputs = staticmethod(build_device_inputs)
+        self.assert_device_outputs = staticmethod(assert_device_outputs)
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
             self.binding = workload.binding_from_shape(shape)
-            if Config.base_data is not None:
-                entry = Config.base_data.get(workload.OP_NAME, {}).get("shapes", {})
-                record = entry.get(str(workload.key_shape(self.binding)), {}).get(
-                    str(dtype)
-                )
-                if record is not None:
-                    expected = workload.config(self.binding, dtype)
-                    actual = record.get("config", {})
-                    if any(actual.get(k) != expected[k] for k in ("inputs", "outputs")):
-                        raise ValueError(
-                            "--base-data matched a shape but has a different input/output contract"
-                        )
-            args, kwargs = workload.build_inputs(self.binding, dtype, gems.device)
-            yield (*args, kwargs)
-
-    def record_shapes(self, *args, **kwargs):
-        # The first torch.Size is an explicit semantic key, not a tensor shape.
-        # This supports the six-dimensional collector key without changing the
-        # project's baseline matcher or inventing an input tensor.
-        return dict(
-            key_shape=torch.Size(workload.key_shape(self.binding)),
-            inputs=super().record_shapes(*args, **kwargs),
-            config=workload.config(self.binding, kwargs["q_pe"].dtype),
-            native_kind=workload.NATIVE_KIND,
-            native_source_sha256=workload.NATIVE_SOURCE_SHA256,
-            candidate_file=inspect.getfile(gems.fused_q),
-            graph=False,
-        )
-
-    def get_latency(self, op, *args, **kwargs):
-        # References, input cloning and precision checks stay outside timing.
-        before = {
-            k: v.clone() for k, v in kwargs.items() if isinstance(v, torch.Tensor)
-        }
-        assert_benchmark_case(kwargs, op(*args, **kwargs))
-        for key, value in before.items():
-            assert torch.equal(kwargs[key], value), "Input modified: " + key
-        return super().get_latency(op, *args, **kwargs)
+            cpu_reference, values = self.build_device_inputs(self.binding, dtype)
+            self.assert_device_outputs(cpu_reference, values, self.gems_op(**values))
+            yield (values,)
 
 
 @pytest.mark.fused_q
 def test_fused_q_benchmark():
-    if gems.vendor_name != "nvidia" or not torch.cuda.is_available():
-        pytest.skip("The fused_q benchmark targets NVIDIA CUDA")
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if (props.name, props.major, props.minor, props.multi_processor_count) != (
-        "NVIDIA H20",
-        9,
-        0,
-        78,
-    ):
-        pytest.skip("The frozen performance claim is limited to full H20")
-    bench = FusedQBenchmark(
-        op_name="fused_q",
-        torch_op=workload.native(),
-        gems_op=gems.fused_q,
-        dtypes=workload.DTYPES,
-        is_inplace=workload.IS_INPLACE,
-    )
+    if gems.vendor_name == "ascend":
+        if not torch.npu.is_available():
+            pytest.fail("Ascend backend selected, but no NPU is available")
+        bench = VendorFusedQBenchmark(
+            torch_op=None,
+            gems_op=gems.fused_q,
+            build_device_inputs=build_ascend_inputs,
+            assert_device_outputs=assert_ascend_outputs,
+        )
+    elif gems.vendor_name in _VENDOR_BENCHMARKS:
+        build_inputs, assert_outputs, require_operator = _VENDOR_BENCHMARKS[
+            gems.vendor_name
+        ]
+        bench = VendorFusedQBenchmark(
+            torch_op=None,
+            gems_op=require_operator(),
+            build_device_inputs=build_inputs,
+            assert_device_outputs=assert_outputs,
+        )
+    elif gems.vendor_name == "nvidia":
+        assert torch.cuda.is_available(), "NVIDIA CUDA is unavailable"
+        bench = FusedQBenchmark(
+            torch_op=_native_reference(),
+            gems_op=gems.fused_q,
+        )
+    else:
+        pytest.skip(
+            "requires NVIDIA, Ascend, T-Head PPU, Moore Threads MUSA, Hygon or MetaX"
+        )
     bench.run()

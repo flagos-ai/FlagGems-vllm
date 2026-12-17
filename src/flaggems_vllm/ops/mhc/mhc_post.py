@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import enum
 import logging
+from functools import lru_cache
 
 import torch
 import triton
@@ -293,6 +294,18 @@ class MixLayout(enum.Enum):
     TRANSPOSED = "transposed"
 
 
+@lru_cache(maxsize=1)
+def _is_ppu_backend() -> bool:
+    # Standard Triton does not ship FlagTree's backend marker.
+    try:
+        from triton._flagtree_backend import FLAGTREE_BACKEND
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton._flagtree_backend":
+            raise
+        return False
+    return FLAGTREE_BACKEND == "ppu"
+
+
 def mhc_post(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -382,12 +395,20 @@ def mhc_post(
         # configs the sustained sweep showed to be fastest. Our configs are
         # validated through the raw JIT path (no aabs), so disable the
         # rewrite for this launch only and restore it afterwards.
-        _aabs = triton.knobs.autotuning.adjust_block_size
-        triton.knobs.autotuning.adjust_block_size = False
+        #
+        # The knob only exists on FlagTree builds that ship aabs.  Older /
+        # vendor FlagTree builds (e.g. the Ascend 3.5 backend) do not have it,
+        # and reading the attribute unconditionally used to raise AttributeError
+        # before reaching the kernel.
+        _autotuning = getattr(getattr(triton, "knobs", None), "autotuning", None)
+        _has_aabs = _autotuning is not None and hasattr(
+            _autotuning, "adjust_block_size"
+        )
+        _aabs = _autotuning.adjust_block_size if _has_aabs else None
+        if _has_aabs:
+            _autotuning.adjust_block_size = False
         try:
-            from triton._flagtree_backend import FLAGTREE_BACKEND
-
-            if FLAGTREE_BACKEND == "ppu":
+            if _is_ppu_backend():
                 # PPU: same ABI, vendor-shaped launch (one CTA per token).
                 from flaggems_vllm.runtime.backend._thead.ops.mhc_post import (
                     mhc_post_hc4_tokloop,
@@ -399,7 +420,8 @@ def mhc_post(
                     a, b, c, d, out, a_sn, a_sj, a_si, H=H
                 )
         finally:
-            triton.knobs.autotuning.adjust_block_size = _aabs
+            if _has_aabs:
+                _autotuning.adjust_block_size = _aabs
     else:
 
         def grid_generic(META):

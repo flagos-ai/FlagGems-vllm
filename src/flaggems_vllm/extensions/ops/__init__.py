@@ -19,4 +19,22 @@ compiler, so it runs on any backend. Vendor specializations belong under
 ``extensions/backends/_<vendor>[/<arch>]/ops/`` instead.
 """
 
-__all__ = []
+from flaggems_vllm.extensions.ops.hy4_flash_engram_gate import hy4_flash_engram_gate
+from flaggems_vllm.extensions.ops.hy4_flash_engram_lookup_norm import (
+    hy4_flash_engram_lookup_norm,
+)
+from flaggems_vllm.extensions.ops.hy4_flash_engram_residual import (
+    hy4_flash_engram_residual,
+)
+from flaggems_vllm.extensions.ops.hy4_flash_gather_groups import hy4_flash_gather_groups
+from flaggems_vllm.extensions.ops.hy4_flash_write_pool import hy4_flash_write_pool
+from flaggems_vllm.extensions.ops.hy4_flash_write_tails import hy4_flash_write_tails
+
+__all__ = [
+    "hy4_flash_engram_gate",
+    "hy4_flash_engram_lookup_norm",
+    "hy4_flash_engram_residual",
+    "hy4_flash_gather_groups",
+    "hy4_flash_write_pool",
+    "hy4_flash_write_tails",
+]
