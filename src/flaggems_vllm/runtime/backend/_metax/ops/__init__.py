@@ -41,6 +41,9 @@ from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
 from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd_w8a8 import (
     flash_mla_sparse_fwd_w8a8,
 )
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache import (
+    flash_mla_with_kvcache,
+)
 from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache_w8a8 import (
     flash_mla_with_kvcache_fwd_w8a8_int8,
     flash_mla_with_kvcache_w8a8,
@@ -59,6 +62,9 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_kimi_k3_mla_key_concat_ds_ml
 )
 from flaggems_vllm.runtime.backend._metax.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (
     fused_kimi_k3_mla_key_concat_kv_cache_insert,
+)
+from flaggems_vllm.runtime.backend._metax.ops.fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
+    fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
 from flaggems_vllm.runtime.backend._metax.ops.fused_marlin_moe import fused_marlin_moe
 from flaggems_vllm.runtime.backend._metax.ops.fused_mla_kv_concat import (
@@ -80,6 +86,7 @@ from flaggems_vllm.runtime.backend._metax.ops.fused_recurrent import (
 from flaggems_vllm.runtime.backend._metax.ops.gdn_w8a16 import gdn_w8a16
 from flaggems_vllm.runtime.backend._metax.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._metax.ops.hc_down_silu import hc_down_silu
+from flaggems_vllm.runtime.backend._metax.ops.hc_split_sinkhorn import hc_split_sinkhorn
 from flaggems_vllm.runtime.backend._metax.ops.hyperconnection import (
     qwen4_hc_inject_combine,
 )
@@ -139,6 +146,7 @@ __all__ = [
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
     "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache",
     "flash_mla_with_kvcache_fwd_w8a8_int8",
     "flash_mla_with_kvcache_w8a8",
     "fused_deepseek_v4_kv_rope_insert",
@@ -147,6 +155,7 @@ __all__ = [
     "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert",
     "fused_kimi_k3_mla_key_concat_ds_mla_insert",
     "fused_kimi_k3_mla_key_concat_kv_cache_insert",
+    "fused_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "fused_marlin_moe",
     "fused_mla_kv_concat",
     "fused_norm_rope",
@@ -165,6 +174,7 @@ __all__ = [
     "hc_down_silu",
     "hc_gate_mix",
     "hc_silu",
+    "hc_split_sinkhorn",
     "int8_einsum",
     "mamba_mixer",
     "marlin_gemm",

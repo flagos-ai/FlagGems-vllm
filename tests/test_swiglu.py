@@ -58,3 +58,50 @@ def test_swiglu(shape: tuple[int, ...], dtype: torch.dtype):
     fg_forward = flaggems_vllm.swiglu(input_tensor, quantizer=None)
 
     utils.gems_assert_close(fg_forward, te_forward, dtype)
+
+
+@pytest.mark.swiglu
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon SwiGLU")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_hygon_swiglu_strided(dtype):
+    x = torch.randn((3, 258, 9), dtype=dtype, device=flaggems_vllm.device)
+    x = x.transpose(-2, -1)
+    gate, up = x.float().chunk(2, dim=-1)
+    expected = torch.nn.functional.silu(gate) * up
+
+    assert "._hygon." in flaggems_vllm.swiglu.__module__
+    output = flaggems_vllm.swiglu(x)
+    assert output.dtype == x.dtype
+    assert output.is_contiguous()
+    utils.gems_assert_close(output, expected, dtype)
+
+
+@pytest.mark.swiglu
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon SwiGLU")
+def test_hygon_swiglu_empty():
+    x = torch.empty((3, 0), dtype=torch.bfloat16, device=flaggems_vllm.device)
+    output = flaggems_vllm.swiglu(x)
+    assert output.shape == x.shape
+    assert output.dtype == x.dtype
+    assert output.device == x.device
+
+
+@pytest.mark.swiglu
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Hygon SwiGLU")
+@pytest.mark.parametrize("shape", ((258,), (2, 7, 1026)))
+@torch.no_grad()
+def test_hygon_swiglu_activation_rounding_inplace(shape):
+    torch.manual_seed(42)
+    x = torch.randn(shape, dtype=torch.bfloat16, device=flaggems_vllm.device)
+    gate, up = x.chunk(2, dim=-1)
+    expected = torch.nn.functional.silu(gate) * up
+    original_up = up.clone()
+    version = x._version
+
+    output = flaggems_vllm.try_swiglu_with_activation_rounding_(x)
+
+    assert output.data_ptr() == gate.data_ptr()
+    assert output.stride() == gate.stride()
+    assert x._version == version + 1
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    torch.testing.assert_close(up, original_up, rtol=0, atol=0)
