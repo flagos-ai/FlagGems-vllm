@@ -451,7 +451,7 @@ def select_sparse_plan(call: MarlinCall, workspace_limit: int) -> SparsePlan:
         and call.group_size == 128
         and hidden % 128 == 0
         and intermediate % 128 == 0
-        and intermediate >= 512
+        and (intermediate >= 512 or wide_gate_shape)
         and routes >= 64 * experts
     )
     # A 64-row tile reuses each decoded weight fragment across up to four MMAs;
@@ -470,7 +470,6 @@ def select_sparse_plan(call: MarlinCall, workspace_limit: int) -> SparsePlan:
             and hidden % 128 == 0
             and intermediate % 128 == 0
             and routes >= 16 * experts
-            and not (wide_gate_shape and routes <= 32 * experts)
         )
     )
     raw_w8, raw_w4 = raw_tile_modes(call, use_wide_tile or raw_mx_bk256)

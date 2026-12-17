@@ -8,8 +8,8 @@ usage() {
     printf 'Usage: %s [all|mamba_mixer2|moe_permute|moe_unpermute|quantize_and_insert_k_cache] [log_file]\n' "$0"
     printf '%s\n' \
         'Defaults: all, LEVEL=comprehensive, MUSA_VISIBLE_DEVICES=0.' \
-        'Set PYTHON and BASE_DATA to override the interpreter and NVIDIA baseline.' \
-        'Set MAMBA_VLLM_MUSA_PYTHON or VLLM_MUSA_PYTHON for the vLLM-MUSA 0.32 launchers.'
+        'Mamba2 and K-cache use vLLM 0.32.0+musa on the same GPU.' \
+        'Set PYTHON to override the interpreter. BASE_DATA applies only to MoE.'
 }
 
 operators=(mamba_mixer2 moe_permute moe_unpermute quantize_and_insert_k_cache)
@@ -40,7 +40,6 @@ export MUSA_VISIBLE_DEVICES="${MUSA_VISIBLE_DEVICES:-0}"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=1
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="$repo_dir/src:/opt/flagtree${PYTHONPATH:+:$PYTHONPATH}"
-export MAMBA_VLLM_MUSA_PYTHON="${MAMBA_VLLM_MUSA_PYTHON:-/tmp/vllm-mamba032.ATvuLH3t/python-vllm-musa}"
 export MUSA_INSTALL_PATH="${MUSA_INSTALL_PATH:-${MUSA_HOME:-/usr/local/musa}}"
 export PATH="$MUSA_INSTALL_PATH/bin:$PATH"
 export LD_LIBRARY_PATH="$MUSA_INSTALL_PATH/lib:$MUSA_INSTALL_PATH/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -73,27 +72,29 @@ run_step() {
     return "$step_rc"
 }
 
-run_equivalent() {
+run_performance() {
     local op="$1"
     shift
-    "$python_bin" -m pytest -v -s -ra "benchmark/test_$op.py" \
-        --mode kernel --level "$level" --warmup 10 --iter 50 --base-data "$base_data" "$@"
-}
-
-run_native_performance() {
-    "$python_bin" -m "baseline.$1" perf --level "$level" | tee -- "$2"
+    local target="benchmark/test_$op.py"
+    if [[ "$op" == quantize_and_insert_k_cache ]]; then
+        # The module also contains simulated cross-platform collector tests.
+        target+="::test_$op"
+    fi
+    "$python_bin" -m pytest -v -s -ra "$target" \
+        --mode kernel --level "$level" --warmup 10 --iter 50 "$@"
 }
 
 summarize_performance() {
     "$python_bin" - "$@" <<'PY'
 import json
 import math
-import re
 import sys
 from pathlib import Path
 from statistics import fmean
 
-op, report_file, *native_logs = sys.argv[1:]
+op, report_file, comparison = sys.argv[1:]
+native = comparison == "同卡"
+ratio_key = "raw_speedup" if native else "normalized_speedup"
 
 
 def add_measurement(points, key, ratio):
@@ -107,96 +108,84 @@ def add_measurement(points, key, ratio):
     points[key] = ratio
 
 
-def equivalent_points(path):
+def measured_points(path):
     report = json.loads(Path(path).read_text(encoding="utf-8"))[op]
     points = {}
+    failures = []
     for entry in report["details"]:
         if entry.get("performance_status") == "ERROR":
-            raise ValueError(entry["error_msg"])
+            if not native:
+                raise ValueError(entry["error_msg"])
+            failures.append(entry)
+            continue
         for metric in entry["result"]:
             row = metric["shape_detail"]
             key = (row["baseline_key"], row["dtype"])
             if metric.get("error_msg") or row["backend"] != "mthreads":
                 raise ValueError(f"invalid measurement: {key}")
-            add_measurement(points, key, row["normalized_speedup"])
+            if native:
+                if row["vllm_version"] != "0.32.0+musa" or not row["accuracy"].startswith("PASS"):
+                    raise ValueError(f"invalid native comparison: {key}")
+                print(
+                    f"{key[0]} | {key[1]} | vLLM={row['baseline_latency_ms']:.6f}ms "
+                    f"FlagGems={row['gems_latency_ms']:.6f}ms 同卡加速比={row[ratio_key]:.6f}×"
+                )
+            add_measurement(points, key, row[ratio_key])
     measured = report.get("performance_summary", {}).get("measured_points")
     if measured is not None and measured != len(points):
         raise ValueError(f"expected {measured} measurements, found {len(points)}")
-    return points
+    return points, failures
 
 
-def native_points(path):
-    log = Path(path).read_text(encoding="utf-8")
-    points = {}
-    for case, ratio in re.findall(
-        r"^PASSED (\S+) \| [^\n]* \| 同卡加速比=(\S+)$", log, re.MULTILINE
-    ):
-        add_measurement(points, case, float(ratio))
-    count = re.search(
-        r"^PASSED=(\d+) (?:\| SKIPPED=\d+ )?\| FAILED=\d+$", log, re.MULTILINE
-    )
-    if count is None or int(count[1]) != len(points):
-        raise ValueError("same-card measurement count does not match")
-    return points
-
-
-def average(load, path):
-    try:
-        points = load(path)
-        if not points:
-            raise ValueError("no measured cases")
-        return f"{fmean(points.values()):.6f}×（{len(points)} 个 case）", 0
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        return f"测量数据不完整（{exc}）", 1
-
-
-equivalent, result = average(equivalent_points, report_file)
-summary = f"平均等效加速比：{equivalent}"
-if native_logs:
-    same_card, native_result = average(native_points, native_logs[0])
-    summary += f" | 与 vLLM-MUSA 0.32 {op} 的平均加速比：{same_card}"
-    result |= native_result
-print(summary)
-sys.exit(result)
+try:
+    points, failures = measured_points(report_file)
+    for entry in failures:
+        key = entry.get("baseline_key", entry.get("case", op))
+        print(f"{key} | 对比失败，未计入加速比 | {entry['error_msg']}")
+    if not points:
+        raise ValueError("no measured cases")
+    counts = f"{len(points)} 个 case"
+    if failures:
+        counts += f" 有效，{len(failures)} 个失败"
+    print(f"平均{comparison}加速比：{fmean(points.values()):.6f}×（{counts}）")
+    if failures:
+        sys.exit(1)
+except (OSError, KeyError, TypeError, ValueError) as exc:
+    print(f"平均{comparison}加速比：测量数据不完整（{exc}）")
+    sys.exit(1)
 PY
 }
 
 run_operator() {
     local op="$1" result=0
     local report_file="$report_dir/$op.json"
-    local summary_args=("$op" "$report_file")
-
-    if [[ "$op" == mamba_mixer2 ]]; then
-        run_step "$op PyTorch 拼接算子正确性对比" env MAMBA_MUSA_NATIVE_ACCURACY=0 \
-            "$python_bin" -m pytest -v -ra "tests/test_$op.py" || result=1
-        run_step "$op vllm-musa0.32 正确性对比" env MAMBA_MUSA_NATIVE_ACCURACY=1 \
-            "$python_bin" -m pytest -v -ra "tests/test_$op.py" || result=1
-    else
-        run_step "$op PyTorch 拼接算子正确性对比" \
-            "$python_bin" -m pytest -v -ra "tests/test_$op.py" || result=1
-    fi
-    if [[ "$op" == quantize_and_insert_k_cache ]]; then
-        run_step "$op vllm-musa0.32 正确性对比" \
-            "$python_bin" -m "baseline.$op" accuracy --level "$level" || result=1
-    fi
-
-    run_step "$op 等效性能" run_equivalent "$op" \
-        --record json --output "$report_file" || result=1
+    local reference comparison
+    local -a baseline_args=()
     case "$op" in
         mamba_mixer2|quantize_and_insert_k_cache)
-            local native_log="$report_dir/$op.native.log"
-            run_step "$op vllm-musa0.32 性能" run_native_performance "$op" "$native_log" || result=1
-            summary_args+=("$native_log")
+            reference="vLLM 0.32.0+musa 原生算子"
+            comparison="同卡"
+            ;;
+        moe_permute|moe_unpermute)
+            reference="PyTorch 拼接算子"
+            comparison="等效"
+            baseline_args=(--base-data "$base_data")
+            printf 'NVIDIA baseline: %s\n' "${base_data:-$repo_dir/benchmark/base_data/}"
             ;;
     esac
-    run_step "$op 性能汇总" summarize_performance "${summary_args[@]}" || result=1
+
+    run_step "$op ${reference}正确性对比" \
+        "$python_bin" -m pytest -v -ra "tests/test_$op.py" || result=1
+    run_step "$op ${comparison}性能" run_performance "$op" \
+        "${baseline_args[@]}" --record json --output "$report_file" || result=1
+    run_step "$op 性能汇总" summarize_performance "$op" "$report_file" "$comparison" || result=1
     return "$result"
 }
 
 run_all() {
     local result=0 op
-    printf 'Repository: %s\nLog: %s\nBenchmark level: %s\nNVIDIA baseline: %s\n' \
-        "$repo_dir" "$log_file" "$level" "${base_data:-$repo_dir/benchmark/base_data/}"
+    printf 'Repository: %s\nLog: %s\nBenchmark level: %s\n' \
+        "$repo_dir" "$log_file" "$level"
     if [[ "$level" != core && "$level" != comprehensive ]]; then
         printf 'Invalid LEVEL: %s (expected core or comprehensive)\n' "$level"
         return 1

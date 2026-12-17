@@ -37,9 +37,10 @@ _MHC_PRE_MIX_PAD = tl.constexpr(32)
 _VENDOR = _device.vendor_name
 
 
-if _VENDOR == "mthreads":
-    # Has to be set before this module's kernels are first compiled.
-    os.environ.setdefault("TRITON_MUSA_ENABLE_LLC_OPT", "1")
+if _VENDOR == "mthreads" and os.environ.get("TRITON_MUSA_ENABLE_LLC_OPT") != "0":
+    _LLC_OPT = {"enable_llc_opt": True}
+else:
+    _LLC_OPT = {}
 
 
 _MHC_FN_CACHE: dict[int, tuple[weakref.ref, int, int, dict]] = {}
@@ -165,6 +166,7 @@ def _mhc_project(x_flat, fn, num_tokens, hc_hidden_size, hc_mult3, device):
         bt.stride(1),
         HC_MULT3=hc_mult3,
         BLOCK_N=block_n,
+        **_LLC_OPT,
     )
     return out
 
@@ -1896,6 +1898,19 @@ def mhc_pre(
     assert fn.shape == (hc_mult3, hc_hidden_size)
     assert hc_base.numel() == hc_mult3, f"hc_base must hold {hc_mult3} values"
 
+    if _VENDOR == "mthreads" and _MTHREADS.supports_split_projection(residual, fn):
+        return _MTHREADS.mhc_pre_split(
+            residual,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_sinkhorn_eps,
+            hc_post_mult_value,
+            sinkhorn_repeat,
+        )
+
     outer_shape = residual.shape[:-2]
     if residual.dim() == 3 and residual.is_contiguous():
 
@@ -1963,6 +1978,7 @@ def mhc_pre(
                 hc_hidden_size,
                 K_SPLIT_LEN=hc_hidden_size // s4,
                 BLOCK_N=32,
+                **_LLC_OPT,
             )
             mhc_pre_sinkhorn_fuse_kernel[(num_tokens,)](
                 d_p,
@@ -1989,6 +2005,7 @@ def mhc_pre(
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
                 N_SPLITS=s4,
+                **_LLC_OPT,
             )
         elif variant == _MhcVariant.SPLIT_PASS:
 
@@ -2168,6 +2185,7 @@ def mhc_pre(
                 hc_post_mult_value=hc_post_mult_value,
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
+                **_LLC_OPT,
             )
         else:
 
@@ -2197,6 +2215,7 @@ def mhc_pre(
                 hc_post_mult_value=hc_post_mult_value,
                 sinkhorn_repeat=sinkhorn_repeat,
                 HC_MULT3=hc_mult3,
+                **_LLC_OPT,
             )
 
     if hc_mult != 4:
@@ -2226,6 +2245,7 @@ def mhc_pre(
             hc_post_mult_value=hc_post_mult_value,
             sinkhorn_repeat=sinkhorn_repeat,
             HC=hc_mult,
+            **_LLC_OPT,
         )
 
     else:
@@ -2247,6 +2267,8 @@ if _VENDOR == "ascend":
         mhc_pre_ascend_proj_kernel,
         mhc_pre_ascend_reduce_kernel,
     )
+elif _VENDOR == "mthreads":
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as _MTHREADS
 elif _VENDOR == "hygon":
     from flaggems_vllm.runtime.backend._hygon.ops import mhc_pre as _HYGON
 

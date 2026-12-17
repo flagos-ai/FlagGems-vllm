@@ -7,6 +7,7 @@
 #        bash tools/test_thead_mamba2_moe_perm_unperm_kcache_quant.sh
 # Results: logs/thead_four_ops_<Shanghai timestamp>_<pid>/
 # Correctness always uses the full matrix; LEVEL only affects performance.
+# BASE_DATA applies only to MoE. Mamba2 and K-cache require native PPU vLLM.
 set -uo pipefail
 
 if (( $# != 0 )); then
@@ -19,7 +20,9 @@ cd "$repo_dir" || exit 1
 python_bin="${PYTHON:-python}"
 level="${LEVEL:-comprehensive}"
 base_data="${BASE_DATA:-}"
-ops=(mamba_mixer2 moe_permute moe_unpermute quantize_and_insert_k_cache)
+native_ops=(mamba_mixer2 quantize_and_insert_k_cache)
+moe_ops=(moe_permute moe_unpermute)
+ops=("${native_ops[@]}" "${moe_ops[@]}")
 
 if [[ "$level" != comprehensive && "$level" != core ]]; then
     printf 'Invalid LEVEL: %s (expected comprehensive or core)\n' "$level" >&2
@@ -73,12 +76,25 @@ run_step() {
     return "$rc"
 }
 
+run_performance() {
+    local op="$1"
+    shift
+    run_step "performance_$op" "$python_bin" -m pytest \
+        -o addopts= -o "cache_dir=$run_dir/.pytest_cache" \
+        -v -s -ra --tb=long --maxfail=0 "benchmark/test_$op.py" \
+        --mode kernel --level "$level" --warmup 10 --iter 50 "$@" \
+        --record json --output "$run_dir/performance_$op.json" \
+        --junitxml "$run_dir/performance_$op.xml"
+}
+
 run_all() {
     local result=0 op
-    printf 'Repository: %s\nResults: %s\nPerformance level: %s\nNVIDIA baseline: %s\n' \
+    printf 'Repository: %s\nResults: %s\nPerformance level: %s\nMoE NVIDIA baseline: %s\n' \
         "$repo_dir" "$run_dir" "$level" "${base_data:-$repo_dir/benchmark/base_data/}"
-    printf 'Timing: no Graph; 10 warmup calls; mean of 50 device Event samples.\n'
-    printf 'Performance JSON/logs include hardware-normalized NVIDIA baseline comparisons.\n'
+    printf 'All four operators use 10 warmup calls and 50 device Event samples without Graph.\n'
+    printf 'moe_unpermute uses the PPU median against the recorded NVIDIA mean. The other three use the mean.\n'
+    printf 'Mamba2 and K-cache use native vLLM on the same PPU for accuracy and timing.\n'
+    printf 'MoE uses PyTorch for accuracy and hardware-normalized NVIDIA timings.\n'
     printf 'Below-target points are reported by the benchmarks; exit codes describe test execution.\n'
 
     if ! run_step environment "$python_bin" - <<'PY'
@@ -92,7 +108,7 @@ import triton
 import flaggems_vllm as gems
 
 print("Python:", sys.executable)
-for package in ("torch", "triton", "flagtree", "vllm", "pytest"):
+for package in ("torch", "triton", "flagtree", "vllm", "vllm-sail", "pytest"):
     try:
         print(package + ":", metadata.version(package))
     except metadata.PackageNotFoundError:
@@ -111,8 +127,7 @@ for name in ("mamba_mixer2", "moe_permute", "moe_unpermute", "quantize_and_inser
     op = getattr(gems, name)
     assert callable(op), name
     print(name + ":", op.__module__)
-    if name in ("moe_unpermute", "quantize_and_insert_k_cache"):
-        assert op.__module__ == "flaggems_vllm.runtime.backend._thead.ops." + name
+    assert op.__module__ == "flaggems_vllm.runtime.backend._thead.ops." + name
 PY
     then
         printf 'Environment check failed; activate the PPU environment/container and retry.\n'
@@ -130,7 +145,11 @@ PY
         fi
     done
 
-    if run_step baseline "$python_bin" - "$base_data" "${ops[@]}" <<'PYBASE'
+    for op in "${native_ops[@]}"; do
+        run_performance "$op" || result=1
+    done
+
+    if run_step baseline "$python_bin" - "$base_data" "${moe_ops[@]}" <<'PYBASE'
 import sys
 from benchmark.conftest import check_h100_baseline
 
@@ -138,21 +157,13 @@ for op in sys.argv[2:]:
     check_h100_baseline("thead", sys.argv[1], op)
 PYBASE
     then
-        for op in "${ops[@]}"; do
-            if ! run_step "performance_$op" "$python_bin" -m pytest \
-                -o addopts= -o "cache_dir=$run_dir/.pytest_cache" \
-                -v -s -ra --tb=long --maxfail=0 "benchmark/test_$op.py" \
-                --mode kernel --level "$level" --warmup 10 --iter 50 \
-                --base-data "$base_data" \
-                --record json --output "$run_dir/performance_$op.json" \
-                --junitxml "$run_dir/performance_$op.xml"; then
-                result=1
-            fi
+        for op in "${moe_ops[@]}"; do
+            run_performance "$op" --base-data "$base_data" || result=1
         done
     else
         result=1
-        printf 'Performance tests NOT RUN: NVIDIA baseline check failed.\n'
-        for op in "${ops[@]}"; do
+        printf 'MoE performance tests NOT RUN: NVIDIA baseline check failed.\n'
+        for op in "${moe_ops[@]}"; do
             printf 'performance_%s\tNOT_RUN\t0\tbaseline.log\n' "$op" >> "$summary"
         done
     fi
