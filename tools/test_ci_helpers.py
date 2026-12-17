@@ -1769,5 +1769,126 @@ class VendorContainerSetupContractTest(unittest.TestCase):
             self.assertIn("flagtree install verified OK", ft_ok.stdout)
 
 
+class RandomTestWorkflowTest(unittest.TestCase):
+    def test_resolve_random_test_targets_container_and_bare_runners(self):
+        import resolve_random_test
+
+        root = Path(__file__).resolve().parents[1]
+        ci_backends = root / ".github/configs/ci-backends.yaml"
+        bare_registry = root / ".github/backends.json"
+
+        cases = [
+            ("h20", "bare", "h20", "nvidia-cuda133"),
+            ("a100", "container", "nvidia-a100-1", "nvidia-cuda133"),
+            ("ascend", "container", "flagcicd-910c", "ascend-cann900"),
+            ("cann9", "container", "flagcicd-910c", "ascend-cann900"),
+            ("metax", "container", "metax-mxc550-1", "metax-maca3810"),
+            ("hygon", "container", "hygon-bw1000-1", "hygon"),
+            ("mthreads", "container", "mthreads-s5000-1", "mthreads-musa520"),
+            ("thead", "container", "flagcicd-810e", "thead"),
+            ("iluvatar", "container", "iluvatar-bi-v150-1", "iluvatar"),
+            ("kunlunxin", "bare", "kunlunxin", "kunlunxin"),
+            ("custom-gpu-box", "bare", "custom-gpu-box", "custom-gpu-box"),
+        ]
+        for runner, mode, expected_label, expected_backend in cases:
+            with self.subTest(runner=runner):
+                resolved = resolve_random_test.resolve_target(
+                    runner,
+                    ci_backends_path=ci_backends,
+                    bare_registry_path=bare_registry,
+                )
+                self.assertEqual(resolved["mode"], mode)
+                self.assertEqual(resolved["runner_label"], expected_label)
+                self.assertEqual(resolved["backend"], expected_backend)
+                if mode == "container":
+                    self.assertTrue(resolved["container_image"])
+
+    def test_resolve_random_test_normalizes_csv_and_base_ref(self):
+        root = Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(root / "tools/resolve_random_test.py"),
+                "--runner",
+                "h20",
+                "--operators",
+                " grouped_topk , moe_align_block_size ",
+                "--gpus",
+                " 0, 1 ",
+                "--base-ref",
+                " main ",
+                "--format",
+                "json",
+            ],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["ops"], "grouped_topk,moe_align_block_size")
+        self.assertEqual(payload["gpus"], "0,1")
+        self.assertEqual(payload["base_ref"], "main")
+        self.assertEqual(payload["fetch_depth"], "0")
+
+    def test_generate_summary_supports_single_compare_and_multi_op(self):
+        import run_random_test
+
+        root = Path(__file__).resolve().parents[1]
+        sample = {
+            "timestamp": "2026-12-17 13:00:00",
+            "env": {"architecture": "x86_64", "python": "3.12"},
+            "result": {
+                "grouped_topk": {
+                    "accuracy": {
+                        "status": "Passed",
+                        "duration": 1.0,
+                        "total": 2,
+                        "passed": 2,
+                        "skipped": 0,
+                        "failed": 0,
+                    },
+                    "performance": {
+                        "status": "OK",
+                        "duration": 2.0,
+                        "data": {
+                            "fp16": {
+                                "speedup": 1.25,
+                                "details": {
+                                    "(4,8)": {
+                                        "speedup": 1.25,
+                                        "base": 10.0,
+                                        "gems": 8.0,
+                                    }
+                                },
+                            }
+                        },
+                    },
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            results_dir = Path(tmpdir)
+            for sub in ("before", "after"):
+                (results_dir / sub).mkdir()
+                (results_dir / sub / "summary.json").write_text(
+                    json.dumps(sample), encoding="utf-8"
+                )
+            single_cmp = run_random_test.generate_summary(
+                root, results_dir=results_dir, ops="grouped_topk", compare=True
+            )
+            self.assertIn("Before", single_cmp)
+            self.assertIn("After", single_cmp)
+
+            multi_cmp = run_random_test.generate_summary(
+                root,
+                results_dir=results_dir,
+                ops="grouped_topk,moe_align_block_size",
+                compare=True,
+            )
+            self.assertIn("### Before", multi_cmp)
+            self.assertIn("### After", multi_cmp)
+
+
 if __name__ == "__main__":
     unittest.main()
