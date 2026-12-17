@@ -15,6 +15,7 @@
 """Native benchmark inputs and Torch correctness reference."""
 
 import importlib
+from functools import partial
 
 import torch
 
@@ -25,6 +26,7 @@ MUTATED_INPUTS = (1,)
 
 # Input KV is always BF16; cache format is an independent collection dimension.
 CACHE_FORMATS = ("bf16", "fp8", "packed_v4", "mxfp8")
+INLINE_MXFP8_VENDORS = ("thead", "hygon")
 
 # FlagOSTune covers concurrency 1/2/4/8/64/100, up to 2048 sequences and
 # 16384 batched tokens. vLLM uses 32-token pages for this SWA cache.
@@ -42,8 +44,18 @@ BENCHMARK_SHAPES = [
 ]
 
 
-def native(device=None):
+def accepted_cache_formats(vendor):
+    """Formats with a documented vendor benchmark baseline."""
+    if vendor in ("hygon", "mthreads"):
+        return ("packed_v4",)
+    return CACHE_FORMATS
+
+
+def native(device=None, *, vendor=None, cache_format=None):
     if device is not None and torch.device(device).type != "cuda":
+        return None
+    # These vendors use their dedicated packed baseline adapters.
+    if vendor in ("hygon", "mthreads"):
         return None
     try:
         importlib.import_module("vllm._custom_ops")
@@ -103,6 +115,49 @@ def mthreads_native():
     return packed_insert
 
 
+def hygon_native():
+    """Return the installed LightOp V4 packed writer with zero Q heads."""
+    try:
+        from lightop import op
+
+        insert = op.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert
+    except (ImportError, AttributeError, OSError):
+        return None
+
+    def packed_insert(
+        kv,
+        k_cache,
+        slot_mapping,
+        position_ids,
+        cos_sin_cache,
+        cache_block_size,
+        fp8_scale=None,
+        kv_mxfp8=False,
+    ):
+        count = slot_mapping.numel()
+        if count == 0 or cos_sin_cache.shape[0] == 0:
+            return
+        # LightOp may read RoPE angles even for a skipped slot.
+        positions = torch.where(slot_mapping >= 0, position_ids[:count], 0)
+        q = torch.empty((count, 0, 512), dtype=kv.dtype, device=kv.device)
+        pages = k_cache.as_strided(
+            (k_cache.shape[0], cache_block_size * k_cache.shape[-1]),
+            (k_cache.stride(0), 1),
+        )
+        insert(
+            q,
+            kv[:count],
+            pages,
+            slot_mapping,
+            positions,
+            cos_sin_cache,
+            1e-6,
+            cache_block_size,
+        )
+
+    return packed_insert
+
+
 def _integer_power_of_two(exponent):
     """Exact normal FP32 powers for the finite FP8 quantization exponent range.
 
@@ -152,8 +207,10 @@ def torch_reference(
     fp8_scale=None,
     kv_mxfp8=False,
     *,
+    inline_mxfp8_scale=False,
     _rope_fma_on_cos=False,
     _rope_fma_on_even=False,
+    _rope_unfused=False,
 ):
     """Torch reference for RoPE, quantization, and paged cache writes."""
     if slot_mapping.numel() == 0:
@@ -169,7 +226,7 @@ def torch_reference(
     rotated = values.clone()
     if _rope_fma_on_even:
         if kv.device.type != "cpu":
-            raise RuntimeError("the MUSA FMA oracle must run on the CPU")
+            raise RuntimeError("the RoPE FMA oracle must run on the CPU")
         even, odd = pairs[:, :, 0], pairs[:, :, 1]
         # BF16 x FP32 fits in FP64: round only once for each explicit FP32
         # FMA. The other product is rounded to FP32 before the addition.
@@ -191,9 +248,11 @@ def torch_reference(
         ).float()
     else:
         rotated[:, 448::2] = pairs[:, :, 0] * cosine - pairs[:, :, 1] * sine
-        rotated[:, 449::2] = torch.addcmul(
-            pairs[:, :, 1] * cosine, pairs[:, :, 0], sine
-        )
+        odd_cosine = pairs[:, :, 1] * cosine
+        if _rope_unfused:
+            rotated[:, 449::2] = pairs[:, :, 0] * sine + odd_cosine
+        else:
+            rotated[:, 449::2] = torch.addcmul(odd_cosine, pairs[:, :, 0], sine)
     block = slots // cache_block_size
     offset = slots % cache_block_size
 
@@ -215,6 +274,9 @@ def torch_reference(
         if kv_mxfp8:
             data_bytes, scale_bytes = 512, 16
             payload, scales = _quantize_reference(rounded.float(), 32)
+            if inline_mxfp8_scale:
+                k_cache[block, offset] = torch.cat((payload, scales), dim=-1)
+                return
         else:
             data_bytes, scale_bytes = 576, 8
             quantized, codes = _quantize_reference(rounded[:, :448].float(), 64)
@@ -230,7 +292,7 @@ def torch_reference(
         scale_view[block, offset] = scales
 
 
-def mthreads_cpu_reference(
+def _cpu_reference(
     kv,
     k_cache,
     slot_mapping,
@@ -239,47 +301,41 @@ def mthreads_cpu_reference(
     cache_block_size,
     fp8_scale=None,
     kv_mxfp8=False,
+    **rope_options,
 ):
     """CPU-only numerical oracle, copied back solely for functional tests."""
-    cpu_cache = k_cache.cpu()
+    # Some backends cannot copy noncontiguous E4M3 tensors to the CPU.
+    # Copy their storage bytes without invoking a low-precision conversion.
+    device_cache = (
+        k_cache.view(torch.uint8) if k_cache.dtype == torch.float8_e4m3fn else k_cache
+    )
+    cpu_cache = device_cache.cpu()
     torch_reference(
         kv.cpu(),
-        cpu_cache,
+        cpu_cache.view(k_cache.dtype),
         slot_mapping.cpu(),
         position_ids.cpu(),
         cos_sin_cache.cpu(),
         cache_block_size,
         fp8_scale.cpu() if fp8_scale is not None else None,
         kv_mxfp8,
-        _rope_fma_on_even=True,
+        **rope_options,
     )
-    k_cache.copy_(cpu_cache)
+    device_cache.copy_(cpu_cache)
 
 
-def cpu_cos_fma_reference(
-    kv,
-    k_cache,
-    slot_mapping,
-    position_ids,
-    cos_sin_cache,
-    cache_block_size,
-    fp8_scale=None,
-    kv_mxfp8=False,
-):
-    """CPU reference for backends that fuse the cosine product in RoPE."""
-    cpu_cache = k_cache.cpu()
-    torch_reference(
-        kv.cpu(),
-        cpu_cache,
-        slot_mapping.cpu(),
-        position_ids.cpu(),
-        cos_sin_cache.cpu(),
-        cache_block_size,
-        fp8_scale.cpu() if fp8_scale is not None else None,
-        kv_mxfp8,
-        _rope_fma_on_cos=True,
-    )
-    k_cache.copy_(cpu_cache)
+cpu_even_fma_reference = partial(_cpu_reference, _rope_fma_on_even=True)
+cpu_cos_fma_reference = partial(_cpu_reference, _rope_fma_on_cos=True)
+
+
+def cpu_reference_for_vendor(vendor):
+    if vendor == "ascend":
+        return partial(_cpu_reference, _rope_unfused=True)
+    if vendor in INLINE_MXFP8_VENDORS:
+        return partial(cpu_cos_fma_reference, inline_mxfp8_scale=True)
+    if vendor == "metax":
+        return cpu_cos_fma_reference
+    return cpu_even_fma_reference
 
 
 def grid():

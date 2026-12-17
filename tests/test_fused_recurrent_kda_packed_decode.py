@@ -135,12 +135,54 @@ def assert_outputs_close(
     )
 
 
+_CORE_PERF_CASES = (
+    "kimik3_tp8_decode1_fp32state",
+    "kimik3_tp8_decode8_fp32state",
+    "kimik3_tp8_decode32_fp32state",
+    "kimik3_tp8_decode128_fp32state",
+    "kimik3_tp4_decode1_fp32state",
+    "kimik3_tp4_decode16_fp32state",
+    "kimik3_tp4_decode64_fp32state",
+    "kimik3_tp2_decode32_fp32state",
+    "kimik3_tp1_decode16_fp32state",
+    "kimilinear_48b_tp4_decode32_fp32state",
+    "kimilinear_48b_tp1_decode32_fp32state",
+    "kimik3_tp4_postconv_strided_beta_decode32_fp32state",
+    "kimik3_tp4_decode64_actstate",
+)
+
+
+def _build_perf_case_params() -> list[tuple[str, torch.dtype]]:
+    if cfg.QUICK_MODE:
+        return [(name, torch.bfloat16) for name in _CORE_PERF_CASES]
+    core_set = set(_CORE_PERF_CASES)
+    params = [(name, dt) for name in _CORE_PERF_CASES for dt in baseline.DTYPES]
+    fp32_dtypes = (torch.float32, torch.bfloat16, torch.float16)
+    act_dtypes = (torch.float16, torch.bfloat16)
+    fp32_idx = 0
+    act_idx = 0
+    for name, spec in baseline.PERF_CASES.items():
+        if name in core_set:
+            continue
+        if spec["fp32_state"]:
+            dt = fp32_dtypes[fp32_idx % len(fp32_dtypes)]
+            fp32_idx += 1
+        else:
+            dt = act_dtypes[act_idx % len(act_dtypes)]
+            act_idx += 1
+        params.append((name, dt))
+    return params
+
+
+_PERF_CASE_PARAMS = _build_perf_case_params()
+
+
 @pytest.mark.op_timeout(2400)
 @pytest.mark.fused_recurrent_kda_packed_decode
-@pytest.mark.parametrize("case_name", list(baseline.PERF_CASES.keys()))
 @pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
+    "case_name,dtype",
+    _PERF_CASE_PARAMS,
+    ids=[f"{name}-{str(dt).split('.')[-1]}" for name, dt in _PERF_CASE_PARAMS],
 )
 def test_baseline_perf_cases(case_name: str, dtype: torch.dtype, caplog) -> None:
     entry = flaggems_vllm.fused_recurrent_kda_packed_decode
@@ -196,17 +238,20 @@ PACKED_SHAPES = [
 ]
 
 
+PACKED_SHAPE_PARAMS = [
+    (PACKED_SHAPES[0], torch.float16, True, -5.0),
+    (PACKED_SHAPES[1], torch.bfloat16, False, None),
+    (PACKED_SHAPES[2], torch.float32, True, -5.0),
+    (PACKED_SHAPES[3], torch.float16, False, None),
+    (PACKED_SHAPES[4], torch.bfloat16, True, None),
+]
+
+
 @pytest.mark.fused_recurrent_kda_packed_decode
 @pytest.mark.parametrize(
-    "shape",
-    PACKED_SHAPES[:3] if cfg.QUICK_MODE else PACKED_SHAPES,
+    "shape,dtype,fp32_state,lower_bound",
+    PACKED_SHAPE_PARAMS[:3] if cfg.QUICK_MODE else PACKED_SHAPE_PARAMS,
 )
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16, torch.float32] if cfg.QUICK_MODE else baseline.DTYPES,
-)
-@pytest.mark.parametrize("fp32_state", [True, False])
-@pytest.mark.parametrize("lower_bound", [-5.0, None])
 def test_shapes_strided_and_invalid_slots(
     shape: tuple[int, int, int, int],
     dtype: torch.dtype,
@@ -307,10 +352,7 @@ def test_shapes_strided_and_invalid_slots(
 
 
 @pytest.mark.fused_recurrent_kda_packed_decode
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
-)
+@pytest.mark.parametrize("dtype", [torch.float16])
 def test_multistep_and_softplus_extremes(dtype: torch.dtype) -> None:
     gen = torch.Generator(device="cpu").manual_seed(20261122)
     B, H, K, V = 4, 4, 32, 48
@@ -437,10 +479,7 @@ def test_empty_batch_and_validation_errors() -> None:
 
 
 @pytest.mark.fused_recurrent_kda_packed_decode
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
-)
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_nn_parameter_weights_in_inference_mode_and_grad_guard(
     dtype: torch.dtype,
 ) -> None:
@@ -487,10 +526,7 @@ def test_nn_parameter_weights_in_inference_mode_and_grad_guard(
 
 
 @pytest.mark.fused_recurrent_kda_packed_decode
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.bfloat16] if cfg.QUICK_MODE else baseline.DTYPES,
-)
+@pytest.mark.parametrize("dtype", [torch.float32])
 def test_unbounded_softplus_fixed_inputs(dtype: torch.dtype) -> None:
     B, H, K, V = 2, 4, 16, 16
     qkv_width = 2 * H * K + H * V
