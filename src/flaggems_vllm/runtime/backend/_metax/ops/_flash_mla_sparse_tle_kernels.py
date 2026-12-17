@@ -38,7 +38,7 @@ def has_metax_sparse_direct_tle() -> bool:
     if not has_metax_commonir_tle() or tle is None:
         return False
     try:
-        _ = tle.gpu.metax.sched_bound
+        _ = (tle.gpu.metax.sched_bound, tle.gpu.metax.iglp)
         return True
     except AttributeError:
         return False
@@ -92,6 +92,8 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
     ACCP_HIDE: tl.constexpr,
     SMEM_EPI: tl.constexpr,
     N_PAGES_C: tl.constexpr,
+    SINGLE_LOOP: tl.constexpr,
+    IGLP_MODE: tl.constexpr,
     QK_MMA: tl.constexpr,
     PV_MMA: tl.constexpr,
     K_SHARED: tl.constexpr,
@@ -186,10 +188,15 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
         acc0 = tle.gpu.set_layout(tl.zeros((256, 64), tl.int32), PV_MMA)
         acc1 = tle.gpu.set_layout(tl.zeros((256, 64), tl.int32), PV_MMA)
         acc_p = tle.gpu.set_layout(tl.zeros((64, 64), tl.float32), QK_MMA)
-        for step in tl.range(0, n_pages - 1, loop_unroll_factor=1):
-            p_next = begin + step + 1
+        loop_iters = n_pages if SINGLE_LOOP else (n_pages - 1)
+        for step in tl.range(0, loop_iters, loop_unroll_factor=1):
+            p_next = begin + (
+                tl.minimum(step + 1, n_pages - 1) if SINGLE_LOOP else (step + 1)
+            )
             tle.gpu.async_wait_group(1)
             tle.gpu.metax.barrier()
+            if IGLP_MODE >= 0:
+                tle.gpu.metax.iglp(IGLP_MODE)
             qk = tle.gpu.set_layout(
                 tl.dot(
                     tle.gpu.set_layout(k_lo.load(), QK_OP_A),
@@ -242,7 +249,7 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
             )
             s_raw = qk.to(tl.float32) * qs[None, :] * ks_c[:, None]
             # Floor valid scores at -100 (preserving NaN) so non-empty underflow yields
-            # 0 < rden <= 0.25 while truly empty rows keep rden == 0.0 identically.
+            # 0 < rden <= 24 * n_pages while truly empty rows keep rden == 0.0 identically.
             s_raw = tl.where(s_raw < -100.0, -100.0, s_raw)
             scores = tl.where(valid_c[:, None], s_raw, -float("inf"))
             vt1 = tle.gpu.set_layout(
@@ -252,7 +259,7 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
                 .reshape(256, 64),
                 PV_OP_A,
             )
-            ks_cur = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c)
+            ks_pmul = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c) * P_MUL
             valid_c, ks_c = valid_n, ks_n
 
             tle.gpu.metax.barrier_shared()
@@ -265,14 +272,14 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
             tle.gpu.async_commit_group()
 
             probs = tl.exp2(scores)
-            w_scaled = probs * ks_cur[:, None] * P_MUL
+            w_rnd = probs * ks_pmul[:, None] + 0.5
             if ACCP_HIDE:
-                p_hi_sm.store(tl.trans((w_scaled + 0.5).to(tl.int32).to(tl.int8)))
-                acc_p = acc_p + tl.where(w_scaled <= 126.5, probs, float("nan"))
+                p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+                acc_p = acc_p + tl.where(w_rnd <= 127.0, probs, float("nan"))
             else:
                 acc_p = acc_p + probs
-                p_hi_sm.store(tl.trans((w_scaled + 0.5).to(tl.int32).to(tl.int8)))
-                acc_p = tl.where(w_scaled <= 126.5, acc_p, float("nan"))
+                p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+                acc_p = tl.where(w_rnd <= 127.0, acc_p, float("nan"))
             tle.gpu.metax.barrier_shared()
             pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
             tle.gpu.metax.sched_bound()
@@ -282,6 +289,9 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
             acc1 = tle.gpu.set_layout(
                 tl.dot(vt1, pt_hi, acc1, out_dtype=tl.int32), PV_MMA
             )
+        if SINGLE_LOOP:
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
     elif N_PAGES_C == 2:
         # Unrolled 2-page path eliminates loop counter, branches, and loop-carried phis.
         tle.gpu.async_wait_group(1)
@@ -313,7 +323,6 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
         else:
             valid_n = (tok_n >= 0) & (tok_n < CACHE_TOKENS)
             safe_n = tl.where(valid_n, tok_n, 0)
-            ks_n = tl.load(KS + safe_n, mask=valid_n, other=0.0)
         rn = (safe_n if I32_ADDR else safe_n.to(tl.int64)) * 512
 
         tle.gpu.metax.barrier_shared()
@@ -346,8 +355,7 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
             .reshape(256, 64),
             PV_OP_A,
         )
-        ks_cur = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c)
-        valid_c, ks_c = valid_n, ks_n
+        ks_pmul = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c) * P_MUL
 
         tle.gpu.metax.barrier_shared()
         tle.gpu.copy(
@@ -357,11 +365,15 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
             is_async=True,
         )
         tle.gpu.async_commit_group()
+        if not USE_SEL:
+            # Issue KS after copy(k_hi) so wait_group(1) never drains KS on vmcnt.
+            ks_n = tl.load(KS + safe_n, mask=valid_n, other=0.0)
+        valid_c, ks_c = valid_n, ks_n
 
         probs = tl.exp2(scores)
-        w_scaled = probs * ks_cur[:, None] * P_MUL
-        p_hi_sm.store(tl.trans((w_scaled + 0.5).to(tl.int32).to(tl.int8)))
-        acc_p = tl.where(w_scaled <= 126.5, probs, float("nan"))
+        w_rnd = probs * ks_pmul[:, None] + 0.5
+        p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+        acc_p = tl.where(w_rnd <= 127.0, probs, float("nan"))
         tle.gpu.metax.barrier_shared()
         pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
         tle.gpu.metax.sched_bound()
@@ -374,73 +386,78 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
             PV_MMA,
         )
 
-    # Final page
-    tle.gpu.async_wait_group(1)
-    tle.gpu.metax.barrier()
-    qk = tle.gpu.set_layout(
-        tl.dot(
-            tle.gpu.set_layout(k_lo.load(), QK_OP_A),
-            qt_lo,
-            tl.zeros((64, 64), tl.int32),
-            out_dtype=tl.int32,
-        ),
-        QK_MMA,
-    )
-    vt0 = tle.gpu.set_layout(
-        tle.gpu.set_layout(k_lo.load(), V_LDS256)
-        .reshape(64, 8, 16, 2)
-        .permute(3, 1, 2, 0)
-        .reshape(256, 64),
-        PV_OP_A,
-    )
-    tle.gpu.async_wait_group(0)
-    tle.gpu.metax.barrier()
-    qk = tle.gpu.set_layout(
-        tl.dot(
-            tle.gpu.set_layout(k_hi.load(), QK_OP_A),
-            qt_hi,
-            qk,
-            out_dtype=tl.int32,
-        ),
-        QK_MMA,
-    )
-    s_raw = qk.to(tl.float32) * qs[None, :] * ks_c[:, None]
-    s_raw = tl.where(s_raw < -100.0, -100.0, s_raw)
-    scores = tl.where(valid_c[:, None], s_raw, -float("inf"))
-    vt1 = tle.gpu.set_layout(
-        tle.gpu.set_layout(k_hi.load(), V_LDS256)
-        .reshape(64, 8, 16, 2)
-        .permute(3, 1, 2, 0)
-        .reshape(256, 64),
-        PV_OP_A,
-    )
-    ks_cur = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c)
-    probs = tl.exp2(scores)
-    w_scaled = probs * ks_cur[:, None] * P_MUL
-    if N_PAGES_C == 1:
-        p_hi_sm.store(tl.trans((w_scaled + 0.5).to(tl.int32).to(tl.int8)))
-        acc_p = tl.where(w_scaled <= 126.5, probs, float("nan"))
-    elif ACCP_HIDE:
-        p_hi_sm.store(tl.trans((w_scaled + 0.5).to(tl.int32).to(tl.int8)))
-        acc_p = acc_p + tl.where(w_scaled <= 126.5, probs, float("nan"))
-    else:
-        acc_p = acc_p + probs
-        p_hi_sm.store(tl.trans((w_scaled + 0.5).to(tl.int32).to(tl.int8)))
-        acc_p = tl.where(w_scaled <= 126.5, acc_p, float("nan"))
-    tle.gpu.metax.barrier_shared()
-    pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
-    if N_PAGES_C == 1:
-        acc0 = tle.gpu.set_layout(
-            tl.dot(vt0, pt_hi, tl.zeros((256, 64), tl.int32), out_dtype=tl.int32),
-            PV_MMA,
+    if (not SINGLE_LOOP) or (N_PAGES_C != 0):
+        # Final page
+        tle.gpu.async_wait_group(1)
+        tle.gpu.metax.barrier()
+        qk = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(k_lo.load(), QK_OP_A),
+                qt_lo,
+                tl.zeros((64, 64), tl.int32),
+                out_dtype=tl.int32,
+            ),
+            QK_MMA,
         )
-        acc1 = tle.gpu.set_layout(
-            tl.dot(vt1, pt_hi, tl.zeros((256, 64), tl.int32), out_dtype=tl.int32),
-            PV_MMA,
+        vt0 = tle.gpu.set_layout(
+            tle.gpu.set_layout(k_lo.load(), V_LDS256)
+            .reshape(64, 8, 16, 2)
+            .permute(3, 1, 2, 0)
+            .reshape(256, 64),
+            PV_OP_A,
         )
-    else:
-        acc0 = tle.gpu.set_layout(tl.dot(vt0, pt_hi, acc0, out_dtype=tl.int32), PV_MMA)
-        acc1 = tle.gpu.set_layout(tl.dot(vt1, pt_hi, acc1, out_dtype=tl.int32), PV_MMA)
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        qk = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(k_hi.load(), QK_OP_A),
+                qt_hi,
+                qk,
+                out_dtype=tl.int32,
+            ),
+            QK_MMA,
+        )
+        s_raw = qk.to(tl.float32) * qs[None, :] * ks_c[:, None]
+        s_raw = tl.where(s_raw < -100.0, -100.0, s_raw)
+        scores = tl.where(valid_c[:, None], s_raw, -float("inf"))
+        vt1 = tle.gpu.set_layout(
+            tle.gpu.set_layout(k_hi.load(), V_LDS256)
+            .reshape(64, 8, 16, 2)
+            .permute(3, 1, 2, 0)
+            .reshape(256, 64),
+            PV_OP_A,
+        )
+        ks_pmul = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c) * P_MUL
+        probs = tl.exp2(scores)
+        w_rnd = probs * ks_pmul[:, None] + 0.5
+        if N_PAGES_C == 1:
+            p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+            acc_p = tl.where(w_rnd <= 127.0, probs, float("nan"))
+        elif ACCP_HIDE:
+            p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+            acc_p = acc_p + tl.where(w_rnd <= 127.0, probs, float("nan"))
+        else:
+            acc_p = acc_p + probs
+            p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+            acc_p = tl.where(w_rnd <= 127.0, acc_p, float("nan"))
+        tle.gpu.metax.barrier_shared()
+        pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
+        if N_PAGES_C == 1:
+            acc0 = tle.gpu.set_layout(
+                tl.dot(vt0, pt_hi, tl.zeros((256, 64), tl.int32), out_dtype=tl.int32),
+                PV_MMA,
+            )
+            acc1 = tle.gpu.set_layout(
+                tl.dot(vt1, pt_hi, tl.zeros((256, 64), tl.int32), out_dtype=tl.int32),
+                PV_MMA,
+            )
+        else:
+            acc0 = tle.gpu.set_layout(
+                tl.dot(vt0, pt_hi, acc0, out_dtype=tl.int32), PV_MMA
+            )
+            acc1 = tle.gpu.set_layout(
+                tl.dot(vt1, pt_hi, acc1, out_dtype=tl.int32), PV_MMA
+            )
 
     rden = tl.sum(acc_p, axis=0)
     q_row64 = batch.to(tl.int64) * H + heads
@@ -549,6 +566,243 @@ def sparse_fused_bh64_s256_direct_tle_kernel(
 
 @libentry()
 @triton.jit
+def sparse_fused_bh64_d512_w1_direct_tle_kernel(
+    Q,
+    KV,
+    QS,
+    KS,
+    Table,
+    Partial,
+    Den,
+    Output,
+    LSE,
+    RowBad,
+    N_PAGES_RT,
+    TABLE_STRIDE,
+    SQ,
+    CACHE_TOKENS,
+    SPLITS_RT,
+    SCALE_LOG2,
+    H: tl.constexpr,
+    IS_SPLIT: tl.constexpr,
+    P_MUL: tl.constexpr,
+    I32_ADDR: tl.constexpr,
+    IGLP_MODE: tl.constexpr,
+    SMEM_EPI: tl.constexpr,
+    HOIST_TBL: tl.constexpr,
+    MASK_LAST: tl.constexpr,
+    QK_MMA: tl.constexpr,
+    PV_MMA: tl.constexpr,
+    K_SHARED: tl.constexpr,
+    P_SHARED: tl.constexpr,
+    V_LDS: tl.constexpr,
+    OUT_SHARED: tl.constexpr,
+):
+    """Single-pass D=512 BH=64 W1 pure-TLE kernel (v4i8 LDS, zero gather, 0 spills)."""
+    if not IS_SPLIT:
+        batch = tl.program_id(0)
+        split = 0
+    else:
+        split = tl.program_id(0)
+        batch = tl.program_id(1)
+    heads = tl.arange(0, 64)
+    batch_i = batch if I32_ADDR else batch.to(tl.int64)
+    q_row = batch_i * H + heads
+    d512 = tl.arange(0, 512)
+    tokens = tl.arange(0, 64)
+    QK_OP_A: tl.constexpr = tle.gpu.metax.DotOperandEncoding(0, QK_MMA)
+    QK_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, QK_MMA)
+    PV_OP_A: tl.constexpr = tle.gpu.metax.DotOperandEncoding(0, PV_MMA)
+    PV_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, PV_MMA)
+    MIN_KS: tl.constexpr = 1.0 / P_MUL
+
+    if not IS_SPLIT:
+        begin = 0
+        end = N_PAGES_RT
+    else:
+        begin = N_PAGES_RT * split // SPLITS_RT
+        end = N_PAGES_RT * (split + 1) // SPLITS_RT
+    n_pages = end - begin
+
+    k_sm = tle.gpu.alloc((64, 512), tl.int8, layout=K_SHARED)
+    p_hi_sm = tle.gpu.alloc((64, 64), tl.int8, layout=P_SHARED)
+
+    tle.gpu.copy(
+        Q + q_row[:, None] * 512 + d512[None, :], k_sm, (64, 512), is_async=True
+    )
+    tle.gpu.async_commit_group()
+
+    qs = tl.load(QS + q_row) * SCALE_LOG2
+    tbl0 = batch_i * TABLE_STRIDE + begin * 64 + tokens
+    tok_c = tl.load(Table + tbl0)
+    valid_c = (tok_c >= 0) & (tok_c < CACHE_TOKENS)
+    safe_c = tl.where(valid_c, tok_c, 0)
+    ks_c = tl.load(KS + safe_c, mask=valid_c, other=0.0)
+    r0 = (safe_c if I32_ADDR else safe_c.to(tl.int64)) * 512
+
+    tle.gpu.async_wait_group(0)
+    tle.gpu.metax.barrier()
+    qt = tle.gpu.set_layout(tl.trans(k_sm.load()), QK_OP_B)
+    tle.gpu.metax.barrier_shared()
+    tle.gpu.copy(KV + r0[:, None] + d512[None, :], k_sm, (64, 512), is_async=True)
+    tle.gpu.async_commit_group()
+
+    acc_hi = tle.gpu.set_layout(tl.zeros((512, 64), tl.int32), PV_MMA)
+    acc_p = tle.gpu.set_layout(tl.zeros((64, 64), tl.float32), QK_MMA)
+
+    for step in tl.range(0, n_pages, loop_unroll_factor=1):
+        p_next = begin + tl.minimum(step + 1, n_pages - 1)
+        has_next = (step + 1) < n_pages
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        if IGLP_MODE >= 0:
+            tle.gpu.metax.iglp(IGLP_MODE)
+        if HOIST_TBL:
+            tbl_n = batch_i * TABLE_STRIDE + p_next * 64 + tokens
+            tok_n = tl.load(Table + tbl_n)
+        qk = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(k_sm.load(), QK_OP_A),
+                qt,
+                tl.zeros((64, 64), tl.int32),
+                out_dtype=tl.int32,
+            ),
+            QK_MMA,
+        )
+        vt = tle.gpu.set_layout(
+            tle.gpu.set_layout(k_sm.load(), V_LDS)
+            .reshape(64, 8, 16, 4)
+            .permute(3, 1, 2, 0)
+            .reshape(512, 64),
+            PV_OP_A,
+        )
+        if not HOIST_TBL:
+            tbl_n = batch_i * TABLE_STRIDE + p_next * 64 + tokens
+            tok_n = tl.load(Table + tbl_n)
+        valid_n = (tok_n >= 0) & (tok_n < CACHE_TOKENS)
+        safe_n = tl.where(valid_n, tok_n, 0)
+        ks_n = tl.load(KS + safe_n, mask=valid_n, other=0.0)
+        rn = (safe_n if I32_ADDR else safe_n.to(tl.int64)) * 512
+
+        tle.gpu.metax.barrier_shared()
+        if MASK_LAST:
+            m_next = tl.full((64, 1), 1, tl.int1) & has_next
+            tle.gpu.copy(
+                KV + rn[:, None] + d512[None, :],
+                k_sm,
+                (64, 512),
+                mask=m_next,
+                is_async=True,
+            )
+        else:
+            tle.gpu.copy(
+                KV + rn[:, None] + d512[None, :], k_sm, (64, 512), is_async=True
+            )
+        tle.gpu.async_commit_group()
+
+        s_raw = qk.to(tl.float32) * qs[None, :] * ks_c[:, None]
+        s_raw = tl.where(s_raw < -100.0, -100.0, s_raw)
+        scores = tl.where(valid_c[:, None], s_raw, -float("inf"))
+        ks_pmul = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c) * P_MUL
+        valid_c, ks_c = valid_n, ks_n
+
+        probs = tl.exp2(scores)
+        w_rnd = probs * ks_pmul[:, None] + 0.5
+        p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+        acc_p = acc_p + tl.where(w_rnd <= 127.0, probs, float("nan"))
+        tle.gpu.metax.barrier_shared()
+        pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
+        tle.gpu.metax.sched_bound()
+        acc_hi = tle.gpu.set_layout(
+            tl.dot(vt, pt_hi, acc_hi, out_dtype=tl.int32), PV_MMA
+        )
+
+    tle.gpu.async_wait_group(0)
+    tle.gpu.metax.barrier()
+    rden = tl.sum(acc_p, axis=0)
+    q_row64 = batch.to(tl.int64) * H + heads
+    if not IS_SPLIT:
+        min_rden = N_PAGES_RT * 24.0
+        bad_head = (rden != rden) | (rden >= 1e14) | ((rden > 0.0) & (rden <= min_rden))
+        tl.store(
+            RowBad + batch + tl.zeros((64,), tl.int32),
+            tl.full((64,), 1, tl.int32),
+            mask=bad_head,
+        )
+        osc = (1.0 / P_MUL) / tl.where(rden > 0.0, rden, 1.0)
+        tl.store(LSE + q_row64, tl.where(rden > 0.0, tl.log(rden), float("inf")))
+        if not SMEM_EPI:
+            tl.store(
+                Output + q_row64[None, :] * 512 + d512[:, None],
+                (acc_hi.to(tl.float32) * osc[None, :])
+                .to(Output.dtype.element_ty)
+                .reshape(4, 8, 16, 64)
+                .permute(1, 2, 0, 3)
+                .reshape(512, 64),
+            )
+        else:
+            # Auto-aliases dead k_sm (32 KB) for coalesced 128-bit bf16/fp16 stores.
+            h32 = tl.arange(0, 32)
+            o_lo, o_hi = tl.split(
+                (acc_hi.to(tl.float32) * osc[None, :])
+                .to(Output.dtype.element_ty)
+                .reshape(4, 8, 16, 2, 32)
+                .permute(1, 2, 0, 4, 3)
+                .reshape(512, 32, 2)
+            )
+            o_sm = tle.gpu.alloc((32, 512), Output.dtype.element_ty, layout=OUT_SHARED)
+            o_sm.store(tl.trans(o_lo))
+            tle.gpu.metax.barrier_shared()
+            r_base = batch.to(tl.int64) * H
+            tl.store(
+                Output + (r_base + h32)[:, None] * 512 + d512[None, :], o_sm.load()
+            )
+            tle.gpu.metax.barrier_shared()
+            o_sm.store(tl.trans(o_hi))
+            tle.gpu.metax.barrier_shared()
+            tl.store(
+                Output + (r_base + 32 + h32)[:, None] * 512 + d512[None, :],
+                o_sm.load(),
+            )
+    else:
+        s_off = split.to(tl.int64) * SQ * H + q_row64
+        tl.store(Den + s_off, rden)
+        if not SMEM_EPI:
+            tl.store(
+                Partial + s_off[None, :] * 512 + d512[:, None],
+                (acc_hi.to(tl.float32) * (1.0 / P_MUL))
+                .to(Partial.dtype.element_ty)
+                .reshape(4, 8, 16, 64)
+                .permute(1, 2, 0, 3)
+                .reshape(512, 64),
+            )
+        else:
+            h32 = tl.arange(0, 32)
+            o_lo, o_hi = tl.split(
+                (acc_hi.to(tl.float32) * (1.0 / P_MUL))
+                .to(Partial.dtype.element_ty)
+                .reshape(4, 8, 16, 2, 32)
+                .permute(1, 2, 0, 4, 3)
+                .reshape(512, 32, 2)
+            )
+            o_sm = tle.gpu.alloc((32, 512), Partial.dtype.element_ty, layout=OUT_SHARED)
+            o_sm.store(tl.trans(o_lo))
+            tle.gpu.metax.barrier_shared()
+            s_base = split.to(tl.int64) * SQ * H + batch.to(tl.int64) * H
+            tl.store(
+                Partial + (s_base + h32)[:, None] * 512 + d512[None, :], o_sm.load()
+            )
+            tle.gpu.metax.barrier_shared()
+            o_sm.store(tl.trans(o_hi))
+            tle.gpu.metax.barrier_shared()
+            tl.store(
+                Partial + (s_base + 32 + h32)[:, None] * 512 + d512[None, :],
+                o_sm.load(),
+            )
+
+
+@libentry()
+@triton.jit
 def sparse_fused_bh64_d576_direct_tle_kernel(
     Q,
     QR,
@@ -574,6 +828,8 @@ def sparse_fused_bh64_d576_direct_tle_kernel(
     P_MUL: tl.constexpr,
     USE_SEL: tl.constexpr,
     I32_ADDR: tl.constexpr,
+    SINGLE_LOOP: tl.constexpr,
+    IGLP_MODE: tl.constexpr,
     QK_MMA: tl.constexpr,
     PV_MMA: tl.constexpr,
     ROPE_MMA: tl.constexpr,
@@ -659,12 +915,18 @@ def sparse_fused_bh64_d576_direct_tle_kernel(
     tle.gpu.async_commit_group()
 
     acc_hi = tle.gpu.set_layout(tl.zeros((512, 64), tl.int32), PV_MMA)
-    acc_p = tle.gpu.set_layout(tl.zeros((64, 64), tl.float32), QK_MMA)
+    acc_p = tle.gpu.set_layout(tl.zeros((64, 64), tl.float32), ROPE_MMA)
 
-    for step in tl.range(0, n_pages - 1, loop_unroll_factor=1):
-        p_next = begin + step + 1
+    loop_iters = n_pages if SINGLE_LOOP else (n_pages - 1)
+    for step in tl.range(0, loop_iters, loop_unroll_factor=1):
+        p_next = begin + (
+            tl.minimum(step + 1, n_pages - 1) if SINGLE_LOOP else (step + 1)
+        )
+        has_next = (step + 1) < n_pages
         tle.gpu.async_wait_group(0)
         tle.gpu.metax.barrier()
+        if IGLP_MODE >= 0:
+            tle.gpu.metax.iglp(IGLP_MODE)
         qk = tle.gpu.set_layout(
             tl.dot(
                 tle.gpu.set_layout(k_sm.load(), QK_OP_A),
@@ -687,7 +949,7 @@ def sparse_fused_bh64_d576_direct_tle_kernel(
             s_raw = score_f * qs[None, :] * ks_c[:, None]
             s_raw = tl.where(s_raw < -100.0, -100.0, s_raw)
             scores = tl.where(valid_c[:, None], s_raw, -float("inf"))
-            ks_cur = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c)
+            ks_pmul = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c) * P_MUL
         # Load vt after ROPE_dot so r_sm/qrt_c die before vt (16 VGPRs) is live.
         vt = tle.gpu.set_layout(
             tle.gpu.set_layout(k_sm.load(), V_LDS)
@@ -712,18 +974,35 @@ def sparse_fused_bh64_d576_direct_tle_kernel(
         rn = safe_n_i * 512
 
         tle.gpu.metax.barrier_shared()
-        tle.gpu.copy(
-            KV + rn[:, None] + d512[None, :],
-            k_sm,
-            (64, 512),
-            is_async=True,
-        )
-        tle.gpu.copy(
-            KR + safe_n_i[:, None] * 64 + d64[None, :],
-            r_sm,
-            (64, 64),
-            is_async=True,
-        )
+        if SINGLE_LOOP:
+            m_next = tl.full((64, 1), 1, tl.int1) & has_next
+            tle.gpu.copy(
+                KV + rn[:, None] + d512[None, :],
+                k_sm,
+                (64, 512),
+                mask=m_next,
+                is_async=True,
+            )
+            tle.gpu.copy(
+                KR + safe_n_i[:, None] * 64 + d64[None, :],
+                r_sm,
+                (64, 64),
+                mask=m_next,
+                is_async=True,
+            )
+        else:
+            tle.gpu.copy(
+                KV + rn[:, None] + d512[None, :],
+                k_sm,
+                (64, 512),
+                is_async=True,
+            )
+            tle.gpu.copy(
+                KR + safe_n_i[:, None] * 64 + d64[None, :],
+                r_sm,
+                (64, 64),
+                is_async=True,
+            )
         tle.gpu.async_commit_group()
 
         if not USE_SEL:
@@ -731,18 +1010,18 @@ def sparse_fused_bh64_d576_direct_tle_kernel(
             s_raw = score_f * qs[None, :] * ks_c[:, None]
             s_raw = tl.where(s_raw < -100.0, -100.0, s_raw)
             scores = tl.where(valid_c[:, None], s_raw, -float("inf"))
-            ks_cur = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c)
+            ks_pmul = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c) * P_MUL
         valid_c, ks_c = valid_n, ks_n
 
         probs = tl.exp2(scores)
-        w_scaled = probs * ks_cur[:, None] * P_MUL
+        w_rnd = probs * ks_pmul[:, None] + 0.5
         if not USE_SEL:
-            p_hi_sm.store(tl.trans((w_scaled + 0.5).to(tl.int32).to(tl.int8)))
-            acc_p = acc_p + tl.where(w_scaled <= 126.5, probs, float("nan"))
+            p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+            acc_p = acc_p + tl.where(w_rnd <= 127.0, probs, float("nan"))
         else:
             acc_p = acc_p + probs
-            p_hi_sm.store(tl.trans((w_scaled + 0.5).to(tl.int32).to(tl.int8)))
-            acc_p = tl.where(w_scaled <= 126.5, acc_p, float("nan"))
+            p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+            acc_p = tl.where(w_rnd <= 127.0, acc_p, float("nan"))
         tle.gpu.metax.barrier_shared()
         pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
         tle.gpu.metax.sched_bound()
@@ -750,46 +1029,51 @@ def sparse_fused_bh64_d576_direct_tle_kernel(
             tl.dot(vt, pt_hi, acc_hi, out_dtype=tl.int32), PV_MMA
         )
 
-    # Final page
-    tle.gpu.async_wait_group(0)
-    tle.gpu.metax.barrier()
-    qk = tle.gpu.set_layout(
-        tl.dot(
-            tle.gpu.set_layout(k_sm.load(), QK_OP_A),
-            qt,
-            tl.zeros((64, 64), tl.int32),
-            out_dtype=tl.int32,
-        ),
-        QK_MMA,
-    )
-    qrt_c = tle.gpu.set_layout(tl.trans(qr_sm.load()), ROPE_OP_B)
-    score_f = tle.gpu.set_layout(
-        tl.dot(
-            tle.gpu.set_layout(r_sm.load(), ROPE_OP_A),
-            qrt_c,
-            tle.gpu.set_layout(qk.to(tl.float32), ROPE_MMA),
-        ),
-        ROPE_MMA,
-    )
-    s_raw = score_f * qs[None, :] * ks_c[:, None]
-    s_raw = tl.where(s_raw < -100.0, -100.0, s_raw)
-    scores = tl.where(valid_c[:, None], s_raw, -float("inf"))
-    ks_cur = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c)
-    vt = tle.gpu.set_layout(
-        tle.gpu.set_layout(k_sm.load(), V_LDS)
-        .reshape(64, 8, 16, 4)
-        .permute(3, 1, 2, 0)
-        .reshape(512, 64),
-        PV_OP_A,
-    )
-    probs = tl.exp2(scores)
-    acc_p = acc_p + probs
-    w_scaled = probs * ks_cur[:, None] * P_MUL
-    p_hi_sm.store(tl.trans((w_scaled + 0.5).to(tl.int32).to(tl.int8)))
-    acc_p = tl.where(w_scaled <= 126.5, acc_p, float("nan"))
-    tle.gpu.metax.barrier_shared()
-    pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
-    acc_hi = tle.gpu.set_layout(tl.dot(vt, pt_hi, acc_hi, out_dtype=tl.int32), PV_MMA)
+    if SINGLE_LOOP:
+        tle.gpu.async_wait_group(0)
+    else:
+        # Final page
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        qk = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(k_sm.load(), QK_OP_A),
+                qt,
+                tl.zeros((64, 64), tl.int32),
+                out_dtype=tl.int32,
+            ),
+            QK_MMA,
+        )
+        qrt_c = tle.gpu.set_layout(tl.trans(qr_sm.load()), ROPE_OP_B)
+        score_f = tle.gpu.set_layout(
+            tl.dot(
+                tle.gpu.set_layout(r_sm.load(), ROPE_OP_A),
+                qrt_c,
+                tle.gpu.set_layout(qk.to(tl.float32), ROPE_MMA),
+            ),
+            ROPE_MMA,
+        )
+        s_raw = score_f * qs[None, :] * ks_c[:, None]
+        s_raw = tl.where(s_raw < -100.0, -100.0, s_raw)
+        scores = tl.where(valid_c[:, None], s_raw, -float("inf"))
+        ks_pmul = tl.where(valid_c & ~(ks_c >= MIN_KS), float("nan"), ks_c) * P_MUL
+        vt = tle.gpu.set_layout(
+            tle.gpu.set_layout(k_sm.load(), V_LDS)
+            .reshape(64, 8, 16, 4)
+            .permute(3, 1, 2, 0)
+            .reshape(512, 64),
+            PV_OP_A,
+        )
+        probs = tl.exp2(scores)
+        acc_p = acc_p + probs
+        w_rnd = probs * ks_pmul[:, None] + 0.5
+        p_hi_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+        acc_p = tl.where(w_rnd <= 127.0, acc_p, float("nan"))
+        tle.gpu.metax.barrier_shared()
+        pt_hi = tle.gpu.set_layout(tl.trans(p_hi_sm.load()), PV_OP_B)
+        acc_hi = tle.gpu.set_layout(
+            tl.dot(vt, pt_hi, acc_hi, out_dtype=tl.int32), PV_MMA
+        )
 
     rden = tl.sum(acc_p, axis=0)
     q_row64 = batch.to(tl.int64) * H + heads
@@ -949,7 +1233,7 @@ def sparse_bh32_1x_exact_tle_kernel(
     P_SHARED: tl.constexpr,
     V_LDS: tl.constexpr,
 ):
-    """Single-launch BH=32 4-warp 32KB exact online-softmax kernel for tiny K."""
+    """Single-launch BH=32 4-warp direct-exp kernel with inline exact repair."""
     head_tile = tl.program_id(0)
     batch = tl.program_id(1)
     batch64 = batch.to(tl.int64)
@@ -961,6 +1245,8 @@ def sparse_bh32_1x_exact_tle_kernel(
     QK_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, QK_MMA)
     PV_OP_A: tl.constexpr = tle.gpu.metax.DotOperandEncoding(0, PV_MMA)
     PV_OP_B: tl.constexpr = tle.gpu.metax.DotOperandEncoding(1, PV_MMA)
+    P_MUL: tl.constexpr = 2048.0
+    MIN_KS: tl.constexpr = 1.0 / P_MUL
 
     qt0 = tle.gpu.set_layout(
         tl.load(
@@ -988,18 +1274,19 @@ def sparse_bh32_1x_exact_tle_kernel(
     )
     qs = tl.load(QS + q_row) * SCALE_LOG2
 
-    acc0 = tle.gpu.set_layout(tl.zeros((128, 32), tl.float32), PV_MMA)
-    acc1 = tle.gpu.set_layout(tl.zeros((128, 32), tl.float32), PV_MMA)
-    acc2 = tle.gpu.set_layout(tl.zeros((128, 32), tl.float32), PV_MMA)
-    acc3 = tle.gpu.set_layout(tl.zeros((128, 32), tl.float32), PV_MMA)
-    den_acc = tle.gpu.set_layout(tl.zeros((64, 32), tl.float32), QK_MMA)
-    rmax = tl.full((32,), -float("inf"), tl.float32)
+    k_sm0 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
+    k_sm1 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
+    k_sm2 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
+    k_sm3 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
+    p_sm = tle.gpu.alloc((32, 64), tl.int8, layout=P_SHARED)
+
+    acc0 = tle.gpu.set_layout(tl.zeros((128, 32), tl.int32), PV_MMA)
+    acc1 = tle.gpu.set_layout(tl.zeros((128, 32), tl.int32), PV_MMA)
+    acc2 = tle.gpu.set_layout(tl.zeros((128, 32), tl.int32), PV_MMA)
+    acc3 = tle.gpu.set_layout(tl.zeros((128, 32), tl.int32), PV_MMA)
+    acc_p = tle.gpu.set_layout(tl.zeros((64, 32), tl.float32), QK_MMA)
 
     for page_idx in tl.range(0, N_PAGES_RT, loop_unroll_factor=1):
-        k_sm0 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
-        k_sm1 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
-        k_sm2 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
-        k_sm3 = tle.gpu.alloc((64, 128), tl.int8, layout=K_SHARED)
         tbl_off = batch64 * TABLE_STRIDE + page_idx * 64 + tokens
         tok = tl.load(Table + tbl_off)
         valid = (tok >= 0) & (tok < CACHE_TOKENS)
@@ -1009,7 +1296,6 @@ def sparse_bh32_1x_exact_tle_kernel(
         tle.gpu.copy(
             KV + row_off[:, None] + 0 + d128[None, :], k_sm0, (64, 128), is_async=True
         )
-        tle.gpu.async_commit_group()
         tle.gpu.copy(
             KV + row_off[:, None] + 128 + d128[None, :], k_sm1, (64, 128), is_async=True
         )
@@ -1022,7 +1308,7 @@ def sparse_bh32_1x_exact_tle_kernel(
         )
         tle.gpu.async_commit_group()
 
-        tle.gpu.async_wait_group(2)
+        tle.gpu.async_wait_group(1)
         tle.gpu.metax.barrier()
         qk = tle.gpu.set_layout(
             tl.dot(
@@ -1040,8 +1326,6 @@ def sparse_bh32_1x_exact_tle_kernel(
             .reshape(128, 64),
             PV_OP_A,
         )
-        tle.gpu.async_wait_group(1)
-        tle.gpu.metax.barrier()
         qk = tle.gpu.set_layout(
             tl.dot(
                 tle.gpu.set_layout(k_sm1.load(), QK_OP_A),
@@ -1050,6 +1334,13 @@ def sparse_bh32_1x_exact_tle_kernel(
                 out_dtype=tl.int32,
             ),
             QK_MMA,
+        )
+        vt1 = tle.gpu.set_layout(
+            tle.gpu.set_layout(k_sm1.load(), V_LDS)
+            .reshape(64, 4, 16, 2)
+            .permute(3, 1, 2, 0)
+            .reshape(128, 64),
+            PV_OP_A,
         )
         tle.gpu.async_wait_group(0)
         tle.gpu.metax.barrier()
@@ -1071,62 +1362,20 @@ def sparse_bh32_1x_exact_tle_kernel(
             ),
             QK_MMA,
         )
-        scores = tl.where(
-            valid[:, None], qk.to(tl.float32) * qs[None, :] * ks[:, None], -float("inf")
-        )
-        pmax = tl.max(scores, axis=0)
-        nmax = tl.maximum(rmax, pmax)
-        safe_m = tl.where(nmax == -float("inf"), 0.0, nmax)
-        probs = tl.exp2(scores - safe_m[None, :])
-        alpha = tl.exp2(rmax - safe_m)
-        den_acc = den_acc * alpha[None, :] + probs
-        rmax = nmax
-        weighted = probs * ks[:, None]
-        ppeak = tl.max(weighted, axis=0)
-        pscale = tl.maximum(ppeak * (1.0 / 127.0), 1e-30)
-        q_i8 = (weighted * (1.0 / pscale[None, :]) + 0.5).to(tl.int32).to(tl.int8)
-        tle.gpu.metax.barrier_shared()
-        p_sm = tle.gpu.alloc((32, 64), tl.int8, layout=P_SHARED)
-        p_sm.store(tl.trans(q_i8))
-        tle.gpu.metax.barrier_shared()
-        pt = tle.gpu.set_layout(tl.trans(p_sm.load()), PV_OP_B)
-        acc0 = (
-            acc0 * alpha[None, :]
-            + tle.gpu.set_layout(
-                tl.dot(vt0, pt, tl.zeros((128, 32), tl.int32), out_dtype=tl.int32),
-                PV_MMA,
-            ).to(tl.float32)
-            * pscale[None, :]
-        )
-        vt1 = tle.gpu.set_layout(
-            tle.gpu.set_layout(k_sm1.load(), V_LDS)
-            .reshape(64, 4, 16, 2)
-            .permute(3, 1, 2, 0)
-            .reshape(128, 64),
-            PV_OP_A,
-        )
-        acc1 = (
-            acc1 * alpha[None, :]
-            + tle.gpu.set_layout(
-                tl.dot(vt1, pt, tl.zeros((128, 32), tl.int32), out_dtype=tl.int32),
-                PV_MMA,
-            ).to(tl.float32)
-            * pscale[None, :]
-        )
+        s_raw = qk.to(tl.float32) * qs[None, :] * ks[:, None]
+        s_raw = tl.where(s_raw < -100.0, -100.0, s_raw)
+        scores = tl.where(valid[:, None], s_raw, -float("inf"))
+        ks_pmul = tl.where(valid & ~(ks >= MIN_KS), float("nan"), ks) * P_MUL
+        probs = tl.exp2(scores)
+        w_rnd = probs * ks_pmul[:, None] + 0.5
+        p_sm.store(tl.trans(w_rnd.to(tl.int32).to(tl.int8)))
+        acc_p = acc_p + tl.where(w_rnd <= 127.0, probs, float("nan"))
         vt2 = tle.gpu.set_layout(
             tle.gpu.set_layout(k_sm2.load(), V_LDS)
             .reshape(64, 4, 16, 2)
             .permute(3, 1, 2, 0)
             .reshape(128, 64),
             PV_OP_A,
-        )
-        acc2 = (
-            acc2 * alpha[None, :]
-            + tle.gpu.set_layout(
-                tl.dot(vt2, pt, tl.zeros((128, 32), tl.int32), out_dtype=tl.int32),
-                PV_MMA,
-            ).to(tl.float32)
-            * pscale[None, :]
         )
         vt3 = tle.gpu.set_layout(
             tle.gpu.set_layout(k_sm3.load(), V_LDS)
@@ -1135,54 +1384,90 @@ def sparse_bh32_1x_exact_tle_kernel(
             .reshape(128, 64),
             PV_OP_A,
         )
-        acc3 = (
-            acc3 * alpha[None, :]
-            + tle.gpu.set_layout(
-                tl.dot(vt3, pt, tl.zeros((128, 32), tl.int32), out_dtype=tl.int32),
-                PV_MMA,
-            ).to(tl.float32)
-            * pscale[None, :]
-        )
+        tle.gpu.metax.barrier_shared()
+        pt = tle.gpu.set_layout(tl.trans(p_sm.load()), PV_OP_B)
+        acc0 = tle.gpu.set_layout(tl.dot(vt0, pt, acc0, out_dtype=tl.int32), PV_MMA)
+        acc1 = tle.gpu.set_layout(tl.dot(vt1, pt, acc1, out_dtype=tl.int32), PV_MMA)
+        acc2 = tle.gpu.set_layout(tl.dot(vt2, pt, acc2, out_dtype=tl.int32), PV_MMA)
+        acc3 = tle.gpu.set_layout(tl.dot(vt3, pt, acc3, out_dtype=tl.int32), PV_MMA)
         tle.gpu.metax.barrier_shared()
 
-    rden = tl.sum(den_acc, axis=0)
-    inv_den = 1.0 / tl.where(rden > 0.0, rden, 1.0)
-    tl.store(
-        LSE + q_row,
-        tl.where(rden > 0.0, rmax * 0.6931471805599453 + tl.log(rden), float("inf")),
-    )
-    tl.store(
-        Output + q_row[None, :] * 512 + 0 + d128[:, None],
-        (acc0 * inv_den[None, :])
-        .to(Output.dtype.element_ty)
-        .reshape(2, 4, 16, 32)
-        .permute(1, 2, 0, 3)
-        .reshape(128, 32),
-    )
-    tl.store(
-        Output + q_row[None, :] * 512 + 128 + d128[:, None],
-        (acc1 * inv_den[None, :])
-        .to(Output.dtype.element_ty)
-        .reshape(2, 4, 16, 32)
-        .permute(1, 2, 0, 3)
-        .reshape(128, 32),
-    )
-    tl.store(
-        Output + q_row[None, :] * 512 + 256 + d128[:, None],
-        (acc2 * inv_den[None, :])
-        .to(Output.dtype.element_ty)
-        .reshape(2, 4, 16, 32)
-        .permute(1, 2, 0, 3)
-        .reshape(128, 32),
-    )
-    tl.store(
-        Output + q_row[None, :] * 512 + 384 + d128[:, None],
-        (acc3 * inv_den[None, :])
-        .to(Output.dtype.element_ty)
-        .reshape(2, 4, 16, 32)
-        .permute(1, 2, 0, 3)
-        .reshape(128, 32),
-    )
+    rden = tl.sum(acc_p, axis=0)
+    min_rden = N_PAGES_RT * 24.0
+    bad_head = (rden != rden) | (rden >= 1e14) | ((rden > 0.0) & (rden <= min_rden))
+    if tl.max(bad_head.to(tl.int32), axis=0) == 0:
+        osc = (1.0 / P_MUL) / tl.where(rden > 0.0, rden, 1.0)
+        tl.store(LSE + q_row, tl.where(rden > 0.0, tl.log(rden), float("inf")))
+        tl.store(
+            Output + q_row[None, :] * 512 + 0 + d128[:, None],
+            (acc0.to(tl.float32) * osc[None, :])
+            .to(Output.dtype.element_ty)
+            .reshape(2, 4, 16, 32)
+            .permute(1, 2, 0, 3)
+            .reshape(128, 32),
+        )
+        tl.store(
+            Output + q_row[None, :] * 512 + 128 + d128[:, None],
+            (acc1.to(tl.float32) * osc[None, :])
+            .to(Output.dtype.element_ty)
+            .reshape(2, 4, 16, 32)
+            .permute(1, 2, 0, 3)
+            .reshape(128, 32),
+        )
+        tl.store(
+            Output + q_row[None, :] * 512 + 256 + d128[:, None],
+            (acc2.to(tl.float32) * osc[None, :])
+            .to(Output.dtype.element_ty)
+            .reshape(2, 4, 16, 32)
+            .permute(1, 2, 0, 3)
+            .reshape(128, 32),
+        )
+        tl.store(
+            Output + q_row[None, :] * 512 + 384 + d128[:, None],
+            (acc3.to(tl.float32) * osc[None, :])
+            .to(Output.dtype.element_ty)
+            .reshape(2, 4, 16, 32)
+            .permute(1, 2, 0, 3)
+            .reshape(128, 32),
+        )
+        return
+
+    # Rare inline exact FP32 online-softmax repair (zero 2nd launch).
+    d512 = tl.arange(0, 512)
+    total_tokens = N_PAGES_RT * 64
+    for hi in range(0, 32):
+        h_idx = head_tile * 32 + hi
+        qr_i = batch64 * H + h_idx
+        qf = tl.load(Q + qr_i * 512 + d512).to(tl.float32)
+        qs_s = tl.load(QS + qr_i) * SCALE_LOG2
+        rmax = -float("inf")
+        rd = 0.0
+        acc_1d = tl.zeros((512,), tl.float32)
+        for t_idx in range(0, total_tokens):
+            tok_i = tl.load(Table + batch64 * TABLE_STRIDE + t_idx)
+            val_i = (tok_i >= 0) & (tok_i < CACHE_TOKENS)
+            safe_i = tl.where(val_i, tok_i, 0).to(tl.int64)
+            ks_s = tl.load(KS + safe_i, mask=val_i, other=0.0)
+            if val_i:
+                kf = tl.load(KV + safe_i * 512 + d512).to(tl.float32)
+                sc = tl.sum(qf * kf, axis=0) * qs_s * ks_s
+                nmax = tl.maximum(rmax, sc)
+                safe_m = tl.where(nmax == -float("inf"), 0.0, nmax)
+                alpha = tl.exp2(rmax - safe_m)
+                p = tl.exp2(sc - safe_m)
+                rd = rd * alpha + p
+                acc_1d = acc_1d * alpha + (p * ks_s) * kf
+                rmax = nmax
+        inv = 1.0 / tl.where(rd > 0.0, rd, 1.0)
+        tl.store(Output + qr_i * 512 + d512, (acc_1d * inv).to(Output.dtype.element_ty))
+        tl.store(
+            LSE + qr_i,
+            tl.where(
+                rd > 0.0,
+                rmax * 0.6931471805599453 + tl.log(rd),
+                float("inf"),
+            ),
+        )
 
 
 @libentry()
