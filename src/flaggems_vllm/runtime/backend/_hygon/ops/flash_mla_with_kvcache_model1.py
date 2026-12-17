@@ -260,8 +260,9 @@ def _dequant(
     exponent = tl.reshape(
         tl.broadcast_to(exponent[:, :, None], (BLOCK_N, 8, 64)), (BLOCK_N, HEAD_DIM)
     )
-    # A ue8m0 scale is a power of two, so its byte is already an FP32 exponent.
-    scale = (exponent << 23).to(tl.float32, bitcast=True)
+    # UE8M0 zero denotes 2**-127, a subnormal in FP32 and BF16.
+    scale_bits = tl.where(exponent == 0, 0x00400000, exponent << 23)
+    scale = scale_bits.to(tl.float32, bitcast=True)
     if DEQUANT_F32:
         value = (raw.to(tl.float32) * scale).to(tl.bfloat16)
     else:
@@ -708,7 +709,8 @@ def dequant_matrix_pairs(raw, rope0, rope1, scales, dw, START: tl.constexpr):
     e0 = (scales >> 8 * (START // 64) & 255).to(tl.uint32)
     e1 = (scales >> 8 * (START // 64 + 1) & 255).to(tl.uint32)
     e = tl.where(dw < 16, e0, e1)
-    factor = e << 23 | e << 7
+    # Replicate the BF16 scale across both lanes of v_pk_mul_bf16.
+    factor = tl.where(e == 0, 0x00400040, (e << 23) | (e << 7))
     p0 = packed_scaled_pair(raw, factor)
     p1 = packed_scaled_pair(raw, factor, True)
     if START == 384:

@@ -1312,6 +1312,36 @@ def test_hygon_model1_arch_dispatch(monkeypatch, arch, specialized):
     assert not _use_gfx938_model1(q, ids, ids)
 
 
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon")
+@pytest.mark.parametrize("batch", [8, 33], ids=["packed", "triton"])
+@pytest.mark.parametrize("extra", [False, True], ids=["main", "extra"])
+def test_gfx938_model1_e8m0_zero_exponent(batch, extra):
+    # One live token, so PV must reproduce it exactly. An absolute tolerance
+    # would also accept zero for every tiny nonzero result in this fixture.
+    args = _bw1101_prefill_case(batch)
+    args["q"].zero_()
+    args.pop("attn_sink")
+    args["indices"].zero_()
+    args["extra_indices_in_kvcache"].zero_()
+    args["topk_length"].fill_(int(not extra))
+    args["extra_topk_length"].fill_(int(extra))
+    cache = args["extra_k_cache" if extra else "k_cache"]
+    cache.zero_()
+    cache[0, 0, 0, :448] = 0x7E  # E4M3 448
+    scales = cache[0].view(-1)[cache.shape[1] * 576 :]
+    scales[1] = 1
+    scales[2] = 127
+    meta = triton_get_mla_metadata()[0]
+    out, lse = triton_flash_mla(**args, tile_scheduler_metadata=meta)
+    assert meta._bw1101_config[0] == (16 if batch == 8 else 64)
+    ref = torch.zeros_like(to_reference(out))
+    ref[..., :448] = 448.0 * 2.0**-127
+    ref[..., 64:128] = 448.0 * 2.0**-126
+    ref[..., 128:192] = 448.0
+    gems_assert_equal(out, ref)
+    gems_assert_equal(lse, torch.zeros_like(to_reference(lse)))
+
+
 if __name__ == "__main__":
     for shape in V32_SHAPES:
         test_sparse_decode_v32_fp8(*shape)
