@@ -740,6 +740,9 @@ class Benchmark:
             self.scaling_dtype or dtype,
         )
 
+    def record_result(self, data):
+        update_result(self.op_name, data)
+
     def run(self):
         if Config.query:
             self.init_default_config()
@@ -960,7 +963,7 @@ class Benchmark:
                 result=metrics,
             )
             print(result)
-            update_result(self.op_name, asdict(result))
+            self.record_result(asdict(result))
             emit_record_logger(result.to_json())
 
 
