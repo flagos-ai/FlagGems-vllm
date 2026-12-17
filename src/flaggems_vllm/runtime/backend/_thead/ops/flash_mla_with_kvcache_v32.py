@@ -66,7 +66,7 @@ SCHEDULE_OVERHEAD = 1
 @triton.jit
 def _schedule(
     metadata,
-    split_prefix,
+    split_table,
     batch,
     PARTS: tl.constexpr,
     TILES: tl.constexpr,
@@ -74,27 +74,38 @@ def _schedule(
 ):
     """One program fills the partitions greedily: each request costs its tiles
     plus OVERHEAD, and each partition takes up to an even share of the total.
-    Per partition it records the first request, its first tile, the last
-    request, its end tile (exclusive), and which split of the first request
-    the partition holds; split_prefix numbers every request's splits."""
+    Per partition it records first request, first tile, last request, end tile
+    (exclusive), and compact partial slot ids for split boundary requests;
+    split_table records only requests actually split across partitions."""
     payload = (batch * (TILES + OVERHEAD) + PARTS - 1) // PARTS + OVERHEAD
-    tl.store(split_prefix, 0)
+    for s in range(PARTS):
+        tl.store(split_table + s * 3, -1)
     now_idx = 0
     now_block = 0
     now_split = 0
-    splits = 0
+    req_slot_start = 0
+    next_slot = 0
+    num_split_reqs = 0
     for part in range(PARTS):
         base = metadata + part * 8
         tl.store(base, now_idx)
         tl.store(base + 1, now_block)
-        tl.store(base + 4, now_split)
+        first_idx = now_idx
+        first_slot = -1
+        last_slot = -1
         remain = payload
         going = now_idx < batch
         while going:
             rest = TILES - now_block
             if remain >= rest + OVERHEAD:
-                splits += now_split + 1
-                tl.store(split_prefix + now_idx + 1, splits)
+                if now_split > 0:
+                    first_slot = next_slot
+                    next_slot += 1
+                    st = split_table + num_split_reqs * 3
+                    tl.store(st, now_idx)
+                    tl.store(st + 1, req_slot_start)
+                    tl.store(st + 2, next_slot)
+                    num_split_reqs += 1
                 remain -= rest + OVERHEAD
                 now_idx += 1
                 now_block = 0
@@ -102,6 +113,13 @@ def _schedule(
                 going = now_idx < batch
             else:
                 if remain > OVERHEAD:
+                    if now_split == 0:
+                        req_slot_start = next_slot
+                    if now_idx == first_idx:
+                        first_slot = next_slot
+                    else:
+                        last_slot = next_slot
+                    next_slot += 1
                     now_block += remain - OVERHEAD
                     now_split += 1
                 going = False
@@ -111,6 +129,8 @@ def _schedule(
         else:
             tl.store(base + 2, now_idx - 1)
             tl.store(base + 3, TILES)
+        tl.store(base + 4, first_slot)
+        tl.store(base + 5, last_slot)
 
 
 @triton.jit
@@ -296,7 +316,6 @@ def _attention(
     page_stride,
     indices,
     metadata,
-    split_prefix,
     partial,
     partial_lse,
     out,
@@ -304,6 +323,8 @@ def _attention(
     sink,
     scale_log2,
     batch,
+    TOTAL_HEADS: tl.constexpr,
+    HEAD_GROUPS: tl.constexpr,
     TOPK: tl.constexpr,
     TILES: tl.constexpr,
     PAGE_SHIFT: tl.constexpr,
@@ -311,21 +332,24 @@ def _attention(
     WHOLE_REQUESTS: tl.constexpr,
     POW2_SCALES: tl.constexpr,
 ):
-    """One partition: for each request in its range, Q goes to shared memory;
-    per tile the dequantized NoPE tile and the raw RoPE tile go to shared
-    memory (row-major), then S = Q_nope K_nope^T + Q_rope K_rope^T, online
-    softmax, P through shared memory, O += P V with V the NoPE tile. Tile t+1's
-    bytes and tile t+2's token ids are loaded before tile t is computed, so
-    those loads are in flight meanwhile."""
-    part = tl.program_id(0)
+    """One partition and 64-head group: for each request in its range, Q goes
+    to shared memory; per tile the dequantized NoPE tile and raw RoPE tile go
+    to shared memory (row-major), then S = Q_nope K_nope^T + Q_rope K_rope^T,
+    online softmax, P through shared memory, O += P V with V the NoPE tile.
+    Tile t+1's bytes and tile t+2's token ids are loaded before tile t is
+    computed, so those loads are in flight meanwhile."""
+    pid = tl.program_id(0)
+    part = pid // HEAD_GROUPS
+    hg = pid % HEAD_GROUPS
     first = tl.load(metadata + part * 8)
     if first >= batch:
         return
     first_tile = tl.load(metadata + part * 8 + 1)
     last = tl.load(metadata + part * 8 + 2)
     last_tile = tl.load(metadata + part * 8 + 3)
-    first_split = tl.load(metadata + part * 8 + 4)
-    h = tl.arange(0, HEADS)
+    first_slot = tl.load(metadata + part * 8 + 4)
+    last_slot = tl.load(metadata + part * 8 + 5)
+    h = hg * HEADS + tl.arange(0, HEADS)
     nope = tl.arange(0, NOPE_DIM)
     rope = tl.arange(0, ROPE_DIM)
     dqk = NOPE_DIM + ROPE_DIM
@@ -380,14 +404,15 @@ def _attention(
         token, valid = _tile_tokens(lo, True, ids, TOPK)
         next_token, next_valid = _tile_tokens(lo + 1, lo + 1 < hi, ids, TOPK)
         raw, scales, krope = _tile_bytes(token, valid, cache, page_stride, PAGE_SHIFT)
-        # Q is one contiguous [64, 576] block: NoPE and RoPE go to their tiles.
+        # Q is one contiguous [TOTAL_HEADS, 576] block: NoPE and RoPE go to their tiles.
+        q_row = (b * TOTAL_HEADS + h[:, None]) * dqk
         tl.store(
             q_shared,
-            tl.load(q + b * HEADS * dqk + h[:, None] * dqk + nope[None, :]),
+            tl.load(q + q_row + nope[None, :]),
         )
         tl.store(
             qr_shared,
-            tl.load(q + b * HEADS * dqk + h[:, None] * dqk + NOPE_DIM + rope[None, :]),
+            tl.load(q + q_row + NOPE_DIM + rope[None, :]),
         )
         m_i = tl.full((HEADS,), float("-inf"), tl.float32)
         l_i = tl.zeros((HEADS,), tl.float32)
@@ -433,12 +458,12 @@ def _attention(
             natural = tl.where(nonempty, log2_sum * LN2, float("inf"))
             if HAS_SINK:
                 result *= sink_factor(sink, h, natural)[:, None]
-            tl.store(out + b * HEADS * NOPE_DIM + rows, result.to(tl.bfloat16))
-            tl.store(lse + b * HEADS + h, natural)
+            tl.store(out + b * TOTAL_HEADS * NOPE_DIM + rows, result.to(tl.bfloat16))
+            tl.store(lse + b * TOTAL_HEADS + h, natural)
         elif not WHOLE_REQUESTS:
-            split = tl.load(split_prefix + b) + tl.where(b == first, first_split, 0)
-            tl.store(partial + split * HEADS * NOPE_DIM + rows, result)
-            tl.store(partial_lse + split * HEADS + h, log2_sum)
+            slot = tl.where(b == first, first_slot, last_slot)
+            tl.store(partial + slot * TOTAL_HEADS * NOPE_DIM + rows, result)
+            tl.store(partial_lse + slot * TOTAL_HEADS + h, log2_sum)
 
 
 def can_use_v32_thead(q, kv, indices, out, lse, topk_length=None):
@@ -447,7 +472,11 @@ def can_use_v32_thead(q, kv, indices, out, lse, topk_length=None):
     if (
         q.dtype != torch.bfloat16
         or q.ndim != 4
-        or tuple(q.shape[1:]) != (1, 64, 576)
+        or q.shape[0] <= 0
+        or q.shape[1] != 1
+        or q.shape[2] < HEADS.value
+        or q.shape[2] % HEADS.value != 0
+        or q.shape[3] != 576
         or not q.is_contiguous()
     ):
         return False
@@ -510,20 +539,22 @@ def sparse_decode_v32_thead(
     them pinned for the life of a sched_meta by its Config.
     """
     batch = q.shape[0]
+    total_heads = q.shape[2]
+    head_groups = total_heads // HEADS.value
     topk = indices.shape[-1]
     tiles = topk // BLOCK_N.value
     kv = kv.view(torch.uint8)
     if sched_meta is not None and sched_meta.tile_scheduler_metadata is not None:
-        metadata, split_prefix = (
+        metadata, split_table = (
             sched_meta.tile_scheduler_metadata,
             sched_meta.num_splits,
         )
     else:
         metadata = torch.empty((PARTS, 8), dtype=torch.int32, device=q.device)
-        split_prefix = torch.empty((batch + 1,), dtype=torch.int32, device=q.device)
+        split_table = torch.empty((PARTS, 3), dtype=torch.int32, device=q.device)
         _schedule[(1,)](
             metadata,
-            split_prefix,
+            split_table,
             batch,
             PARTS,
             tiles,
@@ -533,16 +564,15 @@ def sparse_decode_v32_thead(
         if sched_meta is not None:
             sched_meta.tile_scheduler_metadata, sched_meta.num_splits = (
                 metadata,
-                split_prefix,
+                split_table,
             )
     # Every request is the same number of tiles here, so _schedule charges each
     # one the same tiles + OVERHEAD units and hands each partition
     # ceil(batch * (tiles + OVERHEAD) / PARTS) + OVERHEAD of them. If PARTS
     # divides batch that is exactly batch / PARTS whole requests with OVERHEAD
     # units to spare, and starting one more needs OVERHEAD + 1, so no request
-    # is ever split. Worth telling the kernel: the partial write-back and its
-    # split_prefix load compile away, and combine, whose programs would each
-    # load a split count and return, need not be launched at all.
+    # is ever split. Worth telling the kernel: the partial write-back compiles
+    # away, and combine need not be launched at all.
     whole_requests = batch % PARTS == 0
     if whole_requests:
         # Nothing is written to the partial buffers and nothing reads them, so
@@ -550,21 +580,20 @@ def sparse_decode_v32_thead(
         # pointers for the arguments it compiles away, and lse serves as both.
         partial = partial_lse = lse
     else:
-        # Every partition adds at most one split beyond one per request.
+        # Each partition writes at most two split boundary requests (first/last).
         partial = torch.empty(
-            (batch + PARTS, 64, 512), dtype=torch.float32, device=q.device
+            (2 * PARTS, total_heads, 512), dtype=torch.float32, device=q.device
         )
         partial_lse = torch.empty(
-            (batch + PARTS, 64), dtype=torch.float32, device=q.device
+            (2 * PARTS, total_heads), dtype=torch.float32, device=q.device
         )
     sink = attn_sink if attn_sink is not None else lse
-    _attention[(PARTS,)](
+    _attention[(PARTS * head_groups,)](
         q,
         kv,
         kv.stride(0),
         indices,
         metadata,
-        split_prefix,
         partial,
         partial_lse,
         out,
@@ -572,6 +601,8 @@ def sparse_decode_v32_thead(
         sink,
         sm_scale * LOG2E,
         batch,
+        total_heads,
+        head_groups,
         topk,
         tiles,
         kv.shape[1].bit_length() - 1,
@@ -581,13 +612,14 @@ def sparse_decode_v32_thead(
         num_warps=16,
     )
     if not whole_requests:
-        combine[(batch, 64 // COMBINE_HEADS)](
+        combine[(PARTS, total_heads // COMBINE_HEADS)](
             partial,
             partial_lse,
-            split_prefix,
+            split_table,
             sink,
             out,
             lse,
+            total_heads,
             attn_sink is not None,
             COMBINE_HEADS,
             num_warps=COMBINE_WARPS,

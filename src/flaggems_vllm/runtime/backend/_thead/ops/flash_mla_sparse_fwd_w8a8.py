@@ -357,15 +357,13 @@ def _sdk_clang():
 @lru_cache(maxsize=None)
 def _native_library(rope, splits, refine_last=False, short_local=False):
     compiler, version = _sdk_clang()
-    # LLVM IR size affects the register schedule produced by the PPU backend.
-    opt_level = "-O1" if refine_last else "-Os"
     flags = (
         "-target",
         "nvptx64-nvidia-cuda",
         "-x",
         "c++",
         "-std=c++17",
-        opt_level,
+        "-Os",
         "-ffreestanding",
         "-nostdinc",
         "-S",
@@ -1029,7 +1027,7 @@ NATIVE_SPARSE_SOURCE = rb"""// Copyright 2026 FlagOS Contributors
 
 // Each warp computes 16x16 score fragments. Queries stay in registers while
 // asynchronous copies alternate between two KV tiles in shared memory.
-constexpr int BH = 64, BN = 128, W = 16, CUBE = REFINE_LAST ? 512 : 256;
+constexpr int BH = 64, BN = 128, W = 16, CUBE = 256;
 constexpr int GROUP = (ROPE || PARTS > 1) ? 32 : 16;
 constexpr bool LOCAL = SHORT_LOCAL && PARTS == 1;
 constexpr float FACTOR = 224.0f;
@@ -1131,9 +1129,8 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
                 NF = 512 / 16 / WN;
   static_assert(BN >= 16 * WN && NF > 0, "tile");
   unsigned tid = tid_x(), lane = tid & 31, warp = tid >> 5;
-  unsigned score_warp = ROPE          ? (warp % WM) * WN + warp / WM
-                        : REFINE_LAST ? (warp * 5) % W
-                                      : warp ^ (warp / WN);
+  unsigned score_warp =
+      ROPE ? (warp % WM) * WN + warp / WM : warp ^ (warp / WN);
   unsigned hm = score_warp / WN, wn = score_warp % WN;
   unsigned lr = lane >> 2, quad = lane & 3;
   int head = hm * 16 + lr;
@@ -1300,23 +1297,23 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
   };
   copy(0, 0, index_for(0));
   int ahead = index_for(BN);
-  for (int src = 0; src < K; src += BN) {
-    int slot = (src / BN) % 2;
-    wait0(0);
-    sync();
-    S<i8> *sv = tiles + slot * BN * 512;
-    u32 smbase = shared + slot * BN * 512;
-    S<float> *scales = allscales + slot * BN;
-    if (src + BN < K)
+  if constexpr (REFINE_LAST) {
+    // Peel the final tile out of the main loop so earlier tiles carry no
+    // refinement branches or residual registers.
+    int last_src = K > 0 ? ((K - 1) / BN) * BN : 0;
+    for (int src = 0; src < last_src; src += BN) {
+      int slot = (src / BN) % 2;
+      wait0(0);
+      sync();
+      S<i8> *sv = tiles + slot * BN * 512;
+      u32 smbase = shared + slot * BN * 512;
+      S<float> *scales = allscales + slot * BN;
       copy(src + BN, 1 - slot, ahead);
-    ahead = index_for(src + 2 * BN);
-    constexpr int score_tiles = ROPE ? NT : 1;
-    UNROLL for (int base_tile = 0; base_tile < NT; base_tile += score_tiles) {
-      C scores[score_tiles] = {};
-      UNROLL for (int k = 0; k < 16; ++k) {
-        UNROLL for (int j = 0; j < score_tiles; ++j) {
-          int t =
-              (wn + (base_tile + j) * WN) * 16 + (lane & 7) + (lane & 16) / 2;
+      ahead = index_for(src + 2 * BN);
+      UNROLL for (int base_tile = 0; base_tile < NT; base_tile += 1) {
+        C scores[1] = {};
+        UNROLL for (int k = 0; k < 16; ++k) {
+          int t = (wn + base_tile * WN) * 16 + (lane & 7) + (lane & 16) / 2;
           int col = k * 32 + (lane & 8) * 2;
           u32 addr = smbase + sw(t, col);
           F b;
@@ -1325,52 +1322,94 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
               : "=r"(b.f[0]), "=r"(b.f[1]), "=r"(b.f[2]), "=r"(b.f[3])
               : "r"(addr)
               : "memory");
-          mma(scores[j], qfrag[k], b);
+          mma(scores[0], qfrag[k], b);
+        }
+        int nt = wn + base_tile * WN;
+        UNROLL for (int rr = 0; rr < 2; ++rr) {
+          u32 z[4];
+          UNROLL for (int i = 0; i < 4; ++i) {
+            int t = nt * 16 + quad + i * 4;
+            float ksc = scales[t];
+            float p = ksc > 0.f
+                          ? ex2((float)scores[0].c[rr * 4 + i] * qs[rr] * ksc *
+                                scale)
+                          : 0.f;
+            den[rr][i % lanes_per_sum] += p;
+            float norm = p * (ksc * factor);
+            z[i] = round_nearest(norm < 255.f ? norm : 255.f);
+            float residual = __builtin_fabsf(norm - (float)z[i]);
+            bool unsafe = ksc > 0.f && !(p > 1.e-16f && p < 1.e16f);
+            err[rr][i % lanes_per_sum] += unsafe ? __builtin_inff() : residual;
+          }
+          u32 high_word = pack_probabilities(z);
+          int peer = (lane & 16) | (quad << 2) | (lr & 3);
+          int offset =
+              (hm * (BN / 32) + nt / 2) * 128 + (rr * 2 + (nt & 1)) * 32 + peer;
+          packed[offset] = trans8(shfl(-1, high_word, peer, 31));
         }
       }
-      UNROLL for (int j = 0; j < score_tiles; ++j) {
-        int nt = wn + (base_tile + j) * WN;
-        FC rrscore = {};
-        if constexpr (ROPE) {
-          UNROLL for (int k = 0; k < 4; ++k) {
-            int tt = nt * 16 + (lane & 7) + (lane & 16) / 2;
-            int col = k * 32 + (lane & 8) * 2;
-            u32 addr = shared + 2 * BN * 512 + slot * BN * 128 + tt * 128 +
-                       (col ^ ((tt & 7) * 16));
-            F f;
-            asm("ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, "
-                "[%4];"
-                : "=r"(f.f[0]), "=r"(f.f[1]), "=r"(f.f[2]), "=r"(f.f[3])
-                : "r"(addr)
-                : "memory");
-            fmma(rrscore, qrfrag[k], f);
-          }
+      sync();
+      UNROLL for (int k = 0; k < BN / 32; ++k) {
+        F ah[head_tiles];
+        UNROLL for (int m = 0; m < head_tiles; ++m)
+            UNROLL for (int i = 0; i < 4; ++i) {
+          int off = ((pv_head + m * pv_head_warps) * (BN / 32) + k) * 128 +
+                    i * 32 + lane;
+          ah[m].f[i] = packed[off];
         }
-
+        UNROLL for (int j = 0; j < feature_tiles; ++j) {
+          int t = k * 32 + quad * 4 + (lr & 3);
+          int col = 16 * (pv_feature + j * pv_feature_warps) + (lane >> 4) * 4;
+          F b = {{trans8(word(sv, t, col)), trans8(word(sv, t + 16, col)),
+                  trans8(word(sv, t, col + 8)),
+                  trans8(word(sv, t + 16, col + 8))}};
+          UNROLL for (int m = 0; m < head_tiles; ++m)
+            umma(value_acc[m][j], ah[m], b);
+        }
+      }
+    }
+    if (K > 0) {
+      int slot = (last_src / BN) % 2;
+      wait0(0);
+      sync();
+      S<i8> *sv = tiles + slot * BN * 512;
+      u32 smbase = shared + slot * BN * 512;
+      S<float> *scales = allscales + slot * BN;
+      UNROLL for (int base_tile = 0; base_tile < NT; base_tile += 1) {
+        C scores[1] = {};
+        UNROLL for (int k = 0; k < 16; ++k) {
+          int t = (wn + base_tile * WN) * 16 + (lane & 7) + (lane & 16) / 2;
+          int col = k * 32 + (lane & 8) * 2;
+          u32 addr = smbase + sw(t, col);
+          F b;
+          asm("ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, "
+              "[%4];"
+              : "=r"(b.f[0]), "=r"(b.f[1]), "=r"(b.f[2]), "=r"(b.f[3])
+              : "r"(addr)
+              : "memory");
+          mma(scores[0], qfrag[k], b);
+        }
+        int nt = wn + base_tile * WN;
         UNROLL for (int rr = 0; rr < 2; ++rr) {
           u32 z[4], low[4];
           UNROLL for (int i = 0; i < 4; ++i) {
             int t = nt * 16 + quad + i * 4;
             float ksc = scales[t];
-            float score =
-                (float)scores[j].c[rr * 4 + i] + rrscore.c[rr * 4 + i];
-            float log2_weight = score * qs[rr] * ksc * scale;
-            float p = ksc > 0.f ? ex2(log2_weight) : 0.f;
+            float p = ksc > 0.f
+                          ? ex2((float)scores[0].c[rr * 4 + i] * qs[rr] * ksc *
+                                scale)
+                          : 0.f;
             den[rr][i % lanes_per_sum] += p;
             float norm = p * (ksc * factor);
             z[i] = round_nearest(norm < 255.f ? norm : 255.f);
             float delta = norm - (float)z[i];
-            if constexpr (REFINE_LAST) {
-              if (src + BN >= K) {
-                // Reuse the resident V tile for a second, signed INT8 product.
-                float extra = delta * residual_radix;
-                float clipped =
-                    extra < 127.f ? (extra > -128.f ? extra : -128.f) : 127.f;
-                int code = round_nearest(clipped);
-                low[i] = (u32)code;
-                delta -= (float)code / residual_radix;
-              }
-            }
+            // Reuse the resident V tile for a second, signed INT8 product.
+            float extra = delta * residual_radix;
+            float clipped =
+                extra < 127.f ? (extra > -128.f ? extra : -128.f) : 127.f;
+            int code = round_nearest(clipped);
+            low[i] = (u32)code;
+            delta -= (float)code / residual_radix;
             float residual = __builtin_fabsf(delta);
             bool unsafe = ksc > 0.f && !(p > 1.e-16f && p < 1.e16f);
             err[rr][i % lanes_per_sum] += unsafe ? __builtin_inff() : residual;
@@ -1380,34 +1419,18 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
           int offset =
               (hm * (BN / 32) + nt / 2) * 128 + (rr * 2 + (nt & 1)) * 32 + peer;
           packed[offset] = trans8(shfl(-1, high_word, peer, 31));
-          if constexpr (REFINE_LAST) {
-            if (src + BN >= K)
-              low_packed[offset] =
-                  trans8(shfl(-1, pack_probabilities(low), peer, 31));
-          }
+          low_packed[offset] =
+              trans8(shfl(-1, pack_probabilities(low), peer, 31));
         }
       }
-    }
-    sync();
-    const int passes = REFINE_LAST && src + BN >= K ? 2 : 1;
-    UNROLL for (int pass = 0; pass < (REFINE_LAST ? 2 : 1); ++pass) {
-      if (pass >= passes)
-        continue;
-      if (pass == 1) {
-        UNROLL for (int m = 0; m < head_tiles; ++m) {
-          UNROLL for (int j = 0; j < feature_tiles; ++j) {
-            UNROLL for (int e = 0; e < 8; ++e) value_acc[m][j].c[e] *=
-                residual_radix;
-          }
-        }
-      }
+      sync();
       UNROLL for (int k = 0; k < BN / 32; ++k) {
         F ah[head_tiles];
         UNROLL for (int m = 0; m < head_tiles; ++m)
             UNROLL for (int i = 0; i < 4; ++i) {
           int off = ((pv_head + m * pv_head_warps) * (BN / 32) + k) * 128 +
                     i * 32 + lane;
-          ah[m].f[i] = (pass == 0 ? packed : low_packed)[off];
+          ah[m].f[i] = packed[off];
         }
         UNROLL for (int j = 0; j < feature_tiles; ++j) {
           int t = k * 32 + quad * 4 + (lr & 3);
@@ -1415,12 +1438,123 @@ extern "C" u32 ppu_sparse_mla(u64 qp, u64 qrp, u64 vp, u64 krp, u64 qsp,
           F b = {{trans8(word(sv, t, col)), trans8(word(sv, t + 16, col)),
                   trans8(word(sv, t, col + 8)),
                   trans8(word(sv, t + 16, col + 8))}};
-          UNROLL for (int m = 0; m < head_tiles; ++m) {
-            if (pass == 0)
-              umma(value_acc[m][j], ah[m], b);
-            else
-              mma(value_acc[m][j], ah[m], b);
+          UNROLL for (int m = 0; m < head_tiles; ++m)
+            umma(value_acc[m][j], ah[m], b);
+        }
+      }
+      UNROLL for (int m = 0; m < head_tiles; ++m)
+          UNROLL for (int j = 0; j < feature_tiles; ++j)
+              UNROLL for (int e = 0; e < 8; ++e) value_acc[m][j].c[e] *=
+                  residual_radix;
+      UNROLL for (int k = 0; k < BN / 32; ++k) {
+        F ah[head_tiles];
+        UNROLL for (int m = 0; m < head_tiles; ++m)
+            UNROLL for (int i = 0; i < 4; ++i) {
+          int off = ((pv_head + m * pv_head_warps) * (BN / 32) + k) * 128 +
+                    i * 32 + lane;
+          ah[m].f[i] = low_packed[off];
+        }
+        UNROLL for (int j = 0; j < feature_tiles; ++j) {
+          int t = k * 32 + quad * 4 + (lr & 3);
+          int col = 16 * (pv_feature + j * pv_feature_warps) + (lane >> 4) * 4;
+          F b = {{trans8(word(sv, t, col)), trans8(word(sv, t + 16, col)),
+                  trans8(word(sv, t, col + 8)),
+                  trans8(word(sv, t + 16, col + 8))}};
+          UNROLL for (int m = 0; m < head_tiles; ++m)
+            mma(value_acc[m][j], ah[m], b);
+        }
+      }
+    }
+  } else {
+    for (int src = 0; src < K; src += BN) {
+      int slot = (src / BN) % 2;
+      wait0(0);
+      sync();
+      S<i8> *sv = tiles + slot * BN * 512;
+      u32 smbase = shared + slot * BN * 512;
+      S<float> *scales = allscales + slot * BN;
+      if (src + BN < K)
+        copy(src + BN, 1 - slot, ahead);
+      ahead = index_for(src + 2 * BN);
+      constexpr int score_tiles = ROPE ? NT : 1;
+      UNROLL for (int base_tile = 0; base_tile < NT;
+                  base_tile += score_tiles) {
+        C scores[score_tiles] = {};
+        UNROLL for (int k = 0; k < 16; ++k) {
+          UNROLL for (int j = 0; j < score_tiles; ++j) {
+            int t = (wn + (base_tile + j) * WN) * 16 + (lane & 7) +
+                    (lane & 16) / 2;
+            int col = k * 32 + (lane & 8) * 2;
+            u32 addr = smbase + sw(t, col);
+            F b;
+            asm("ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, "
+                "[%4];"
+                : "=r"(b.f[0]), "=r"(b.f[1]), "=r"(b.f[2]), "=r"(b.f[3])
+                : "r"(addr)
+                : "memory");
+            mma(scores[j], qfrag[k], b);
           }
+        }
+        UNROLL for (int j = 0; j < score_tiles; ++j) {
+          int nt = wn + (base_tile + j) * WN;
+          FC rrscore = {};
+          if constexpr (ROPE) {
+            UNROLL for (int k = 0; k < 4; ++k) {
+              int tt = nt * 16 + (lane & 7) + (lane & 16) / 2;
+              int col = k * 32 + (lane & 8) * 2;
+              u32 addr = shared + 2 * BN * 512 + slot * BN * 128 + tt * 128 +
+                         (col ^ ((tt & 7) * 16));
+              F f;
+              asm("ppu.ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, "
+                  "[%4];"
+                  : "=r"(f.f[0]), "=r"(f.f[1]), "=r"(f.f[2]), "=r"(f.f[3])
+                  : "r"(addr)
+                  : "memory");
+              fmma(rrscore, qrfrag[k], f);
+            }
+          }
+          UNROLL for (int rr = 0; rr < 2; ++rr) {
+            u32 z[4];
+            UNROLL for (int i = 0; i < 4; ++i) {
+              int t = nt * 16 + quad + i * 4;
+              float ksc = scales[t];
+              float score =
+                  (float)scores[j].c[rr * 4 + i] + rrscore.c[rr * 4 + i];
+              float log2_weight = score * qs[rr] * ksc * scale;
+              float p = ksc > 0.f ? ex2(log2_weight) : 0.f;
+              den[rr][i % lanes_per_sum] += p;
+              float norm = p * (ksc * factor);
+              z[i] = round_nearest(norm < 255.f ? norm : 255.f);
+              float residual = __builtin_fabsf(norm - (float)z[i]);
+              bool unsafe = ksc > 0.f && !(p > 1.e-16f && p < 1.e16f);
+              err[rr][i % lanes_per_sum] +=
+                  unsafe ? __builtin_inff() : residual;
+            }
+            u32 high_word = pack_probabilities(z);
+            int peer = (lane & 16) | (quad << 2) | (lr & 3);
+            int offset = (hm * (BN / 32) + nt / 2) * 128 +
+                         (rr * 2 + (nt & 1)) * 32 + peer;
+            packed[offset] = trans8(shfl(-1, high_word, peer, 31));
+          }
+        }
+      }
+      sync();
+      UNROLL for (int k = 0; k < BN / 32; ++k) {
+        F ah[head_tiles];
+        UNROLL for (int m = 0; m < head_tiles; ++m)
+            UNROLL for (int i = 0; i < 4; ++i) {
+          int off = ((pv_head + m * pv_head_warps) * (BN / 32) + k) * 128 +
+                    i * 32 + lane;
+          ah[m].f[i] = packed[off];
+        }
+        UNROLL for (int j = 0; j < feature_tiles; ++j) {
+          int t = k * 32 + quad * 4 + (lr & 3);
+          int col = 16 * (pv_feature + j * pv_feature_warps) + (lane >> 4) * 4;
+          F b = {{trans8(word(sv, t, col)), trans8(word(sv, t + 16, col)),
+                  trans8(word(sv, t, col + 8)),
+                  trans8(word(sv, t + 16, col + 8))}};
+          UNROLL for (int m = 0; m < head_tiles; ++m)
+            umma(value_acc[m][j], ah[m], b);
         }
       }
     }

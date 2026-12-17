@@ -89,3 +89,52 @@ def swizzled_2d(vec, max_phase):
     return tle.gpu.swizzled_shared_layout(
         vec, 1, max_phase, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0]
     )
+
+
+@triton.jit
+def sort_requests_kernel(Lengths, Order, batch_size, N: tl.constexpr):
+    offs = tl.arange(0, N)
+    mask = offs < batch_size
+    lens = tl.load(Lengths + offs, mask=mask, other=-1)
+    first = tl.load(Lengths)
+    # Uniform batches skip bitonic sort to avoid unnecessary register traffic.
+    all_eq = tl.sum(tl.where(mask & (lens != first), 1, 0)) == 0
+    if all_eq:
+        tl.store(Order + offs, offs.to(tl.int32), mask=mask)
+    else:
+        keys = (lens.to(tl.int64) << 32) | (N - 1 - offs).to(tl.int64)
+        sorted_keys = tl.sort(keys, descending=True)
+        order = (N - 1 - (sorted_keys & 0xFFFFFFFF)).to(tl.int32)
+        tl.store(Order + offs, order, mask=mask)
+
+
+@triton.jit
+def prep_flat_q2_kernel(
+    Lengths,
+    FlatOrder,
+    EffLengths,
+    batch_size,
+    CAUSAL: tl.constexpr,
+    SORT_REQUESTS: tl.constexpr,
+    N: tl.constexpr,
+):
+    offs = tl.arange(0, N)
+    mask = offs < batch_size
+    lens = tl.load(Lengths + offs, mask=mask, other=-1)
+    if SORT_REQUESTS:
+        first = tl.load(Lengths)
+        all_eq = tl.sum(tl.where(mask & (lens != first), 1, 0)) == 0
+        if all_eq:
+            order = offs.to(tl.int32)
+        else:
+            keys = (lens.to(tl.int64) << 32) | (N - 1 - offs).to(tl.int64)
+            sorted_keys = tl.sort(keys, descending=True)
+            order = (N - 1 - (sorted_keys & 0xFFFFFFFF)).to(tl.int32)
+    else:
+        order = offs.to(tl.int32)
+    # Place q=1 and q=0 of the same request adjacently so their KV pages reuse L2.
+    tl.store(FlatOrder + offs * 2, order * 2 + 1, mask=mask)
+    tl.store(FlatOrder + offs * 2 + 1, order * 2, mask=mask)
+    len_q0 = tl.maximum(lens - 1, 0) if CAUSAL else lens
+    tl.store(EffLengths + offs * 2, len_q0, mask=mask)
+    tl.store(EffLengths + offs * 2 + 1, lens, mask=mask)

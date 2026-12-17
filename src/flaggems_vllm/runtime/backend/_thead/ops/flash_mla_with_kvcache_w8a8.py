@@ -28,6 +28,10 @@ try:
 except ImportError:
     tle = None
 
+from flaggems_vllm.runtime.backend._thead.ops._flash_mla_dense_native import (
+    NativeDenseMLAState,
+    select_native_dense_config,
+)
 from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
     HEAD_DIM_NOPE,
     HEAD_DIM_ROPE,
@@ -38,6 +42,8 @@ from flaggems_vllm.runtime.backend._thead.ops._flash_mla_w8a8_common import (
     PAGE_BLOCK_SIZE,
     PPU_W8A8_DENSE_TLE_PRIMITIVES,
     is_ppu_tle_supported,
+    prep_flat_q2_kernel,
+    sort_requests_kernel,
     sum_and_max,
     swizzled_2d,
 )
@@ -544,55 +550,6 @@ def triton_qk_scores(q_val, qr_val, qs_log2, kv, kr, ks_cur, AXIS: tl.constexpr)
         return tl.trans(qk) * qs_log2[None, :] * ks_cur[:, None]
     else:
         return qk * qs_log2[:, None] * ks_cur[None, :]
-
-
-@triton.jit
-def sort_requests_kernel(Lengths, Order, batch_size, N: tl.constexpr):
-    offs = tl.arange(0, N)
-    mask = offs < batch_size
-    lens = tl.load(Lengths + offs, mask=mask, other=-1)
-    first = tl.load(Lengths)
-    # Uniform batches skip bitonic sort to avoid unnecessary register traffic.
-    all_eq = tl.sum(tl.where(mask & (lens != first), 1, 0)) == 0
-    if all_eq:
-        tl.store(Order + offs, offs.to(tl.int32), mask=mask)
-    else:
-        keys = (lens.to(tl.int64) << 32) | (N - 1 - offs).to(tl.int64)
-        sorted_keys = tl.sort(keys, descending=True)
-        order = (N - 1 - (sorted_keys & 0xFFFFFFFF)).to(tl.int32)
-        tl.store(Order + offs, order, mask=mask)
-
-
-@triton.jit
-def prep_flat_q2_kernel(
-    Lengths,
-    FlatOrder,
-    EffLengths,
-    batch_size,
-    CAUSAL: tl.constexpr,
-    SORT_REQUESTS: tl.constexpr,
-    N: tl.constexpr,
-):
-    offs = tl.arange(0, N)
-    mask = offs < batch_size
-    lens = tl.load(Lengths + offs, mask=mask, other=-1)
-    if SORT_REQUESTS:
-        first = tl.load(Lengths)
-        all_eq = tl.sum(tl.where(mask & (lens != first), 1, 0)) == 0
-        if all_eq:
-            order = offs.to(tl.int32)
-        else:
-            keys = (lens.to(tl.int64) << 32) | (N - 1 - offs).to(tl.int64)
-            sorted_keys = tl.sort(keys, descending=True)
-            order = (N - 1 - (sorted_keys & 0xFFFFFFFF)).to(tl.int32)
-    else:
-        order = offs.to(tl.int32)
-    # Place q=1 and q=0 of the same request adjacently so their KV pages reuse L2.
-    tl.store(FlatOrder + offs * 2, order * 2 + 1, mask=mask)
-    tl.store(FlatOrder + offs * 2 + 1, order * 2, mask=mask)
-    len_q0 = tl.maximum(lens - 1, 0) if CAUSAL else lens
-    tl.store(EffLengths + offs * 2, len_q0, mask=mask)
-    tl.store(EffLengths + offs * 2 + 1, lens, mask=mask)
 
 
 @triton.jit
@@ -1507,6 +1464,7 @@ class FlashMLAInt8PreparedHandle:
         sort_requests: bool,
         *,
         use_tle: bool = True,
+        native_cfg: Optional[dict[str, int | bool]] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
     ):
@@ -1516,7 +1474,9 @@ class FlashMLAInt8PreparedHandle:
         self.bh = bh
         self.softmax_scale = softmax_scale
         self.causal = causal
-        self.use_tle = use_tle
+        self.native_cfg = native_cfg
+        self.use_native = native_cfg is not None
+        self.use_tle = use_tle and not self.use_native
         self.batch, self.queries, self.heads, _ = q.shape
         self.total_heads = self.queries * self.heads
         self.output_dtype = qr.dtype
@@ -1539,31 +1499,48 @@ class FlashMLAInt8PreparedHandle:
             if lse is None
             else lse
         )
-        # When Q==2 and H is a multiple of BH=32 with contiguous layout, flatten
-        # (B, 2) -> 2*B slots so Q=2 uses the single-query peeled hot loop.
-        self.flat_q2 = bool(
-            self.use_tle
-            and self.queries == 2
-            and self.bh == 32
-            and self.heads >= 32
-            and (self.heads % 32) == 0
-            and 0 < self.batch <= 1024
-            and self.out.stride(2) == HEAD_DIM_NOPE
-            and all(
-                t.stride(0) == 2 * t.stride(1)
-                and t.stride(1) == self.heads * t.stride(2)
-                for t in (q, qr, qs, self.out)
-            )
-        )
-        self.contig_q2_h16 = bool(
-            self.use_tle
-            and not self.flat_q2
-            and self.queries == 2
-            and self.heads == 16
-            and self.bh == 32
-            and all(t.stride(1) == 16 * t.stride(2) for t in (q, qr, qs))
-        )
         has_work = self.batch > 0 and self.total_heads > 0
+        # When Q==2 and H is a multiple of BH with contiguous layout, flatten
+        # (B, 2) -> 2*B slots so Q=2 uses the single-query hot loop.
+        if self.use_native and has_work:
+            self.native_state: Optional[NativeDenseMLAState] = NativeDenseMLAState(
+                batch=self.batch,
+                queries=self.queries,
+                heads=self.heads,
+                splits=self.splits,
+                softmax_scale=self.softmax_scale,
+                causal=self.causal,
+                use_order=self.use_order,
+                native_cfg=native_cfg,
+                device=dev,
+            )
+            self.flat_q2 = self.native_state.flat_q2
+            self.contig_q2_h16 = False
+        else:
+            self.native_state = None
+            self.use_native = False
+            self.flat_q2 = bool(
+                self.use_tle
+                and self.queries == 2
+                and self.bh == 32
+                and self.heads >= 32
+                and (self.heads % 32) == 0
+                and 0 < self.batch <= 1024
+                and self.out.stride(2) == HEAD_DIM_NOPE
+                and all(
+                    t.stride(0) == 2 * t.stride(1)
+                    and t.stride(1) == self.heads * t.stride(2)
+                    for t in (q, qr, qs, self.out)
+                )
+            )
+            self.contig_q2_h16 = bool(
+                self.use_tle
+                and not self.flat_q2
+                and self.queries == 2
+                and self.heads == 16
+                and self.bh == 32
+                and all(t.stride(1) == 16 * t.stride(2) for t in (q, qr, qs))
+            )
         self.batch_order = None
         self.flat_order = None
         self.eff_lengths = None
@@ -1587,14 +1564,15 @@ class FlashMLAInt8PreparedHandle:
         self.part_lse = (
             torch.empty(split_shape, dtype=f32, device=dev) if need_splits else None
         )
+        need_err = (self.use_tle or self.use_native) and has_work
         self.err_buf = (
             torch.empty((self.batch, self.total_heads), dtype=f32, device=dev)
-            if self.use_tle and has_work
+            if need_err
             else None
         )
         self.part_err = (
             torch.empty(split_shape, dtype=f32, device=dev)
-            if self.use_tle and need_splits
+            if need_err and need_splits
             else None
         )
 
@@ -1619,6 +1597,28 @@ class FlashMLAInt8PreparedHandle:
             return output, logsumexp
         lse_s0, lse_s1, lse_s2 = logsumexp.stride()
         with torch.cuda.device(q.device):
+            if self.native_state is not None:
+                return self.native_state.run(
+                    q=q,
+                    qr=qr,
+                    kv=kv,
+                    kr=kr,
+                    qs=qs,
+                    ks=ks,
+                    block_table=block_table,
+                    cache_seqlens=cache_seqlens,
+                    output=output,
+                    logsumexp=logsumexp,
+                    lse_strides=(lse_s0, lse_s1, lse_s2),
+                    flat_order=self.flat_order,
+                    eff_lengths=self.eff_lengths,
+                    batch_order=self.batch_order,
+                    part_out=self.part_out,
+                    part_lse=self.part_lse,
+                    part_err=self.part_err,
+                    err_buf=self.err_buf,
+                )
+
             if self.flat_q2:
                 n_pow2 = triton.next_power_of_2(max(self.batch, 16))
                 prep_flat_q2_kernel[(1,)](
@@ -1905,16 +1905,30 @@ def prepare_flash_mla_with_kvcache_w8a8(
         if num_splits_int is None and is_varlen
         else block_table.shape[1]
     )
-    bh, splits = select_launch_config(
+    native_cfg = select_native_dense_config(
+        tensors,
         batch,
-        queries * heads,
+        queries,
+        heads,
         block_table.shape[1],
         num_splits_int,
         is_varlen,
         mean_pages,
-        queries,
-        use_tle=use_tle,
     )
+    if native_cfg is not None:
+        bh = int(native_cfg["bh"])
+        splits = int(native_cfg["splits"])
+    else:
+        bh, splits = select_launch_config(
+            batch,
+            queries * heads,
+            block_table.shape[1],
+            num_splits_int,
+            is_varlen,
+            mean_pages,
+            queries,
+            use_tle=use_tle,
+        )
     should_sort = is_varlen if sort_requests is None else bool(sort_requests)
     handle = FlashMLAInt8PreparedHandle(
         tensors,
@@ -1924,6 +1938,7 @@ def prepare_flash_mla_with_kvcache_w8a8(
         causal,
         should_sort,
         use_tle=use_tle,
+        native_cfg=native_cfg,
         out=out,
         lse=lse,
     )

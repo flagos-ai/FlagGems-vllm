@@ -60,42 +60,45 @@ def sink_factor(sink, h, lse):
 def combine(
     partial,
     partial_lse,
-    split_prefix,
+    split_table,
     sink,
     out,
     lse,
+    TOTAL_HEADS: tl.constexpr,
     HAS_SINK: tl.constexpr,
     GROUP: tl.constexpr,
 ):
-    """Merge a request's splits (GROUP heads per program), then apply the sink."""
-    b = tl.program_id(0)
-    first = tl.load(split_prefix + b)
-    end = tl.load(split_prefix + b + 1)
-    if end - first > 1:
-        h = tl.program_id(1) * GROUP + tl.arange(0, GROUP)
-        rows = h[:, None] * HEAD_DIM + tl.arange(0, HEAD_DIM)[None, :]
-        maximum = tl.full((GROUP,), float("-inf"), tl.float32)
-        denominator = tl.zeros((GROUP,), tl.float32)
-        result = tl.zeros((GROUP, HEAD_DIM), tl.float32)
-        for split in range(first, end):
-            value = tl.load(partial_lse + split * HEADS + h)
-            new_maximum = tl.maximum(maximum, value)
-            safe = tl.where(new_maximum == float("-inf"), 0.0, new_maximum)
-            alpha = tl.exp2(maximum - safe)
-            weight = tl.exp2(value - safe)
-            result = (
-                result * alpha[:, None]
-                + tl.load(partial + split * HEADS * HEAD_DIM + rows) * weight[:, None]
-            )
-            denominator = denominator * alpha + weight
-            maximum = new_maximum
-        valid = denominator > 0
-        natural = tl.where(valid, (tl.log2(denominator) + maximum) * LN2, float("inf"))
-        factor = tl.where(valid, 1.0 / denominator, 0.0)
-        if HAS_SINK:
-            factor *= sink_factor(sink, h, natural)
-        tl.store(
-            out + b * HEADS * HEAD_DIM + rows,
-            (result * factor[:, None]).to(tl.bfloat16),
+    """Merge each split request recorded in split_table (PARTS x 3), then apply sink."""
+    split_idx = tl.program_id(0)
+    b = tl.load(split_table + split_idx * 3)
+    if b < 0:
+        return
+    first = tl.load(split_table + split_idx * 3 + 1)
+    end = tl.load(split_table + split_idx * 3 + 2)
+    h = tl.program_id(1) * GROUP + tl.arange(0, GROUP)
+    rows = h[:, None] * HEAD_DIM + tl.arange(0, HEAD_DIM)[None, :]
+    maximum = tl.full((GROUP,), float("-inf"), tl.float32)
+    denominator = tl.zeros((GROUP,), tl.float32)
+    result = tl.zeros((GROUP, HEAD_DIM), tl.float32)
+    for split in range(first, end):
+        value = tl.load(partial_lse + split * TOTAL_HEADS + h)
+        new_maximum = tl.maximum(maximum, value)
+        safe = tl.where(new_maximum == float("-inf"), 0.0, new_maximum)
+        alpha = tl.exp2(maximum - safe)
+        weight = tl.exp2(value - safe)
+        result = (
+            result * alpha[:, None]
+            + tl.load(partial + split * TOTAL_HEADS * HEAD_DIM + rows) * weight[:, None]
         )
-        tl.store(lse + b * HEADS + h, natural)
+        denominator = denominator * alpha + weight
+        maximum = new_maximum
+    valid = denominator > 0
+    natural = tl.where(valid, (tl.log2(denominator) + maximum) * LN2, float("inf"))
+    factor = tl.where(valid, 1.0 / denominator, 0.0)
+    if HAS_SINK:
+        factor *= sink_factor(sink, h, natural)
+    tl.store(
+        out + b * TOTAL_HEADS * HEAD_DIM + rows,
+        (result * factor[:, None]).to(tl.bfloat16),
+    )
+    tl.store(lse + b * TOTAL_HEADS + h, natural)
