@@ -358,7 +358,7 @@ class FlashmlaSparseTestKit:
 
 # KV rings of the T-Head TLE kernel (FLAGGEMS_FLASHMLA_SPARSE_PIPE); on other
 # vendors the switch is ignored and the pipe ring is skipped
-RINGS = ["asm", "pipe"]
+RINGS = ["async", "pipe"]
 
 
 @pytest.fixture(params=RINGS)

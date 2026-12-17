@@ -25,8 +25,8 @@ split into two eight-warp groups:
 
 A combine kernel merges the TOPK splits when query parallelism is low.
 
-The KV ring is filled either by cp.async inline assembly (the default) or by
-compiler-managed tle.pipe stages (FLAGGEMS_FLASHMLA_SPARSE_PIPE=1); each
+The KV ring is filled either by explicit TLE asynchronous copies (the default)
+or by compiler-managed tle.pipe stages (FLAGGEMS_FLASHMLA_SPARSE_PIPE=1); each
 ready/free barrier generation is consumed exactly once. Without PPU TLE warp
 specialization, or with FLAGGEMS_FLASHMLA_SPARSE_TLE=0, dispatch uses the plain
 Triton implementation. Both switches are read at every call.
@@ -119,11 +119,14 @@ TRITON_BLOCK_US = {64: 7.9, 32: 5.55, 16: 4.1}
 TRITON_COMBINE_US = 3.0
 
 # What each KV ring needs of the compiler, asked before the TLE path is taken: the
-# tle.pipe ring adds the pipe primitives to those of the inline-assembly ring.
+# tle.pipe ring adds the pipe primitives to those of the explicit-async ring.
 _TLE_PRIMITIVES_BY_RING = {
-    "asm": (
+    "async": (
         "gpu.alloc",
         "gpu.local_ptr",
+        "gpu.copy",
+        "gpu.async_commit_group",
+        "gpu.async_wait_group",
         "gpu.warp_specialize",
         "gpu.alloc_barriers",
         "gpu.barrier_wait",
@@ -132,7 +135,7 @@ _TLE_PRIMITIVES_BY_RING = {
         "gpu.buffered_tensor.subslice",
     )
 }
-_TLE_PRIMITIVES_BY_RING["pipe"] = _TLE_PRIMITIVES_BY_RING["asm"] + (
+_TLE_PRIMITIVES_BY_RING["pipe"] = _TLE_PRIMITIVES_BY_RING["async"] + (
     "pipe",
     "pipe.writer",
     "pipe.writer.acquire",
@@ -374,66 +377,20 @@ if tle is not None:
     # Asynchronous copies.
     #
     # The KV ring is filled two positions ahead of its use, so the copies are
-    # issued as cp.async (masked-off rows are zero-filled) and waited for by
-    # commit group, a few steps after they are issued. The compiler does not see
-    # these shared-memory writes: each wait is followed by a barrier of the QK
-    # group, and a slot is refilled only after a barrier that follows its last
-    # read.
-
-    @triton.constexpr_function
-    def _cp_async_asm(nbytes, zfill):
-        """cp.async of one vector. With zfill the source size `$3` is nbytes or
-        0, which zero-fills."""
-        cache = "cg" if nbytes == 16 else "ca"
-        size = ", $3" if zfill else ""
-        return (
-            f"cp.async.{cache}.shared.global [ $1 + 0 ], [ $2 + 0 ], {nbytes}{size}; "
-            "mov.u32 $0, 0;"
-        )
-
-    @triton.jit
-    def _cp_async(dst, src, src_bytes, NBYTES: tl.constexpr, ZFILL: tl.constexpr):
-        """Copy NBYTES (4 or 16) from global `src` to shared `dst` per element; with
-        ZFILL, only the first `src_bytes` (NBYTES or 0) are read, the rest is
-        zero-filled. `src` stays a pointer, so the code generator can keep a
-        warp-uniform row base in scalar registers."""
-        # shared addresses are 32-bit
-        dst_addr = dst.to(tl.int64).to(tl.int32)
-        if ZFILL:
-            tl.inline_asm_elementwise(
-                _cp_async_asm(NBYTES, True),
-                "=r,r,l,r",
-                [dst_addr, src, src_bytes],
-                dtype=tl.int32,
-                is_pure=False,
-                pack=1,
-            )
-        else:
-            tl.inline_asm_elementwise(
-                _cp_async_asm(NBYTES, False),
-                "=r,r,l",
-                [dst_addr, src],
-                dtype=tl.int32,
-                is_pure=False,
-                pack=1,
-            )
-
-    @triton.jit
-    def _cp_async_ctrl(asm: tl.constexpr):
-        """A cp.async control instruction (commit or wait) of each thread."""
-        tl.inline_asm_elementwise(
-            asm + " mov.u32 $0, 0;", "=r", [], dtype=tl.int32, is_pure=False, pack=1
-        )
+    # issued through the explicit TLE async-copy primitives (masked-off rows are
+    # zero-filled) and waited for by commit group, a few steps after they are
+    # issued. Each wait is followed by a barrier of the QK group, and a slot is
+    # refilled only after a barrier that follows its last read.
 
     @triton.jit
     def _cp_commit():
         """Close the copies issued since the last commit into one group."""
-        _cp_async_ctrl("cp.async.commit_group;")
+        tle.gpu.async_commit_group()
 
     @triton.jit
     def _cp_drain():
         """Wait for all copy groups of this thread."""
-        _cp_async_ctrl("cp.async.wait_group 0;")
+        tle.gpu.async_wait_group(0)
 
     @triton.jit
     def _cp_wait(n, qkbar):
@@ -441,11 +398,11 @@ if tle is not None:
         make the copies of the whole QK group visible to it. Each _gather_* call and
         each index copy is one group."""
         if n == 2:
-            _cp_async_ctrl("cp.async.wait_group 2;")
+            tle.gpu.async_wait_group(2)
         elif n == 1:
-            _cp_async_ctrl("cp.async.wait_group 1;")
+            tle.gpu.async_wait_group(1)
         else:
-            _cp_async_ctrl("cp.async.wait_group 0;")
+            tle.gpu.async_wait_group(0)
         _wait_first_bar(qkbar)
 
     @triton.jit
@@ -459,35 +416,21 @@ if tle is not None:
         ZFILL: tl.constexpr,
     ):
         """Issue the copy of the R x C bf16 tile at columns col0 .. col0 + C of the
-        rows `src_rows` (pointers) to the shared tile `dst`, in 16-byte chunks; with
-        ZFILL, rows that are not `valid` are zero-filled."""
-        rows = tl.broadcast_to(tl.arange(0, R)[:, None], (R, C // 8))
-        cols = tl.broadcast_to((tl.arange(0, C // 8) * 8)[None, :], (R, C // 8))
-        dst_ptrs = tle.gpu.local_ptr(dst, (rows, cols))
+        rows `src_rows` (pointers) to the shared tile `dst`; with ZFILL, rows that
+        are not `valid` are zero-filled."""
+        cols = tl.arange(0, C)[None, :]
         src_ptrs = src_rows[:, None] + col0 + cols
         if ZFILL:
-            src_bytes = tl.where(valid, 16, 0)[:, None]
-            _cp_async(
-                dst_ptrs,
-                src_ptrs,
-                tl.broadcast_to(src_bytes, (R, C // 8)),
-                16,
-                True,
-            )
+            mask = tl.broadcast_to(valid[:, None], (R, C))
+            tle.gpu.copy(src_ptrs, dst, [R, C], is_async=True, mask=mask, other=0.0)
         else:
-            _cp_async(dst_ptrs, src_ptrs, None, 16, False)
+            tle.gpu.copy(src_ptrs, dst, [R, C], is_async=True)
 
     @triton.jit
     def _cp_async_ids(dst, src, valid, BK: tl.constexpr):
         """Issue the copy of BK key indices to the shared index slot `dst` (0 where
         not `valid`) as one commit group."""
-        _cp_async(
-            tle.gpu.local_ptr(dst, (tl.arange(0, BK),)),
-            src,
-            tl.where(valid, 4, 0),
-            4,
-            True,
-        )
+        tle.gpu.copy(src, dst, [BK], is_async=True, mask=valid, other=0)
         _cp_commit()
 
     @triton.jit
@@ -1920,10 +1863,10 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 def _flash_mla_sparse_ring() -> str:
-    """The KV ring of the TLE kernel, read at every call: "asm" (cp.async inline
-    assembly, the faster one on the measured PPU workloads) or "pipe" (tle.pipe
-    stages, FLAGGEMS_FLASHMLA_SPARSE_PIPE=1)."""
-    return "pipe" if _env_flag("FLAGGEMS_FLASHMLA_SPARSE_PIPE", False) else "asm"
+    """The KV ring of the TLE kernel, read at every call: "async" (explicit TLE
+    async copies, the faster one on the measured PPU workloads) or "pipe"
+    (tle.pipe stages, FLAGGEMS_FLASHMLA_SPARSE_PIPE=1)."""
+    return "pipe" if _env_flag("FLAGGEMS_FLASHMLA_SPARSE_PIPE", False) else "async"
 
 
 @functools.lru_cache(maxsize=None)
