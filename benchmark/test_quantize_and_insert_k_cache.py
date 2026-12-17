@@ -135,12 +135,8 @@ def _benchmark_environment():
             backend / "__init__.py",
         )
         if gems.vendor_name == "ascend":
-            paths += (
-                backend.parent
-                / "fused/fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert.py",
-                repo / "benchmark/utils.py",
-            )
-    return dict(
+            paths += (repo / "benchmark/utils.py",)
+    environment = dict(
         backend=gems.vendor_name,
         event_api=(
             None
@@ -160,6 +156,28 @@ def _benchmark_environment():
             for p in paths
         },
     )
+    if gems.vendor_name == "ascend":
+        # optest can use a partial checkout with a separately installed runtime.
+        # The scale helper moved from fused/ to ops/. Keep the original report key.
+        ascend = Path("runtime/backend/_ascend")
+        name = "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert.py"
+        key = f"src/flaggems_vllm/{ascend}/fused/{name}"
+        installed = Path(gems.__file__).resolve().parent / ascend
+        for path in (
+            backend / name,
+            repo / key,
+            installed / "ops" / name,
+            installed / "fused" / name,
+        ):
+            try:
+                source = path.read_bytes()
+            except FileNotFoundError:
+                continue
+            environment["source_sha256"][key] = hashlib.sha256(source).hexdigest()
+            break
+        else:
+            environment["missing_source_files"] = [key]
+    return environment
 
 
 def _equivalent_baseline(base_data, binding, dtype, data, chip):
