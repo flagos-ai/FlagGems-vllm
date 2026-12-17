@@ -368,7 +368,7 @@ def ring(request, monkeypatch):
     if ring == "pipe":
         if flaggems_vllm.vendor_name != "thead":
             pytest.skip("the tle.pipe ring belongs to the T-Head kernel")
-        from flaggems_vllm.runtime.backend._thead.fused import flashmla_sparse
+        from flaggems_vllm.runtime.backend._thead.ops import flashmla_sparse
 
         if not flashmla_sparse._flash_mla_sparse_tle_enabled("pipe"):
             pytest.skip("the TLE kernels are disabled or unsupported")
