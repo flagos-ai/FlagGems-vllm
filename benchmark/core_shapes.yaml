@@ -15,6 +15,31 @@
 lora_shrink:
   shape_desc: "tokens, hidden, rank, slices, adapter slots"
 
+from_logits:
+  shape_desc: "logits, cu_num_logits, num_sampled_tokens, max_num_kept, rows_per_request"
+  shapes:
+    - [small_json_decode]
+    - [small_spec4_decode]
+    - [small_json_batch8]
+    - [small_decode_128k]
+
+apply_grammar_bitmask:
+  shape_desc: "logits, grammar_req_indices, cu_num_logits, grammar_bitmask, mask_stride, logits_indices, bitmask"
+  shapes:
+    - [small_json_decode]
+    - [small_spec4_decode]
+    - [small_json_batch8]
+    - [medium_json_32]
+    - [medium_mixed_64]
+    - [medium_spec4_32]
+    - [medium_spec4_trimmed_32]
+    - [medium_json_128]
+    - [large_mixed_512]
+    - [large_json_512_32k]
+    - [large_json_256_dsv3]
+    - [large_spec4_128]
+    - [large_spec8_wide_32]
+
 cooperative_topk: &cooperative_topk_shapes
   shapes:
     - [1, 127, 512]
@@ -827,6 +852,26 @@ swiglu:
     - [15000, 2048]
   shape_desc: "M, 2H (last dim is split in half)"
 
+flash_attn_varlen_func_w8a8:
+  # Hygon comprehensive adds these Qwen3.6-35B-A3B cases (FlagOSTune 0773f8e4) to the shared PPU core.
+  shape_desc: "Q heads, KV heads, head size, groups of [request count, Q length, KV length]"
+  shapes:
+    - [16, 2, 256, [[1, 1, 1]]]
+    - [16, 2, 256, [[512, 1, 1]]]
+    - [16, 2, 256, [[512, 1, 32]]]
+    - [8, 1, 256, [[64, 1, 256]]]
+    - [4, 1, 256, [[176, 1, 1]]]
+    - [4, 1, 256, [[512, 1, 1]]]
+    - [4, 1, 256, [[1, 1, 32781], [1, 16383, 16383]]]
+    - [16, 2, 256, [[1, 1, 65549], [1, 16383, 32755]]]
+    - [4, 1, 256, [[1, 1, 65560], [1, 1, 65554], [1, 1, 65550], [1, 64, 65547]]]
+    - [16, 2, 256, [[176, 1, 1]]]
+    - [8, 1, 256, [[32, 1, 1]]]
+    - [4, 1, 256, [[1, 1, 1]]]
+    - [4, 1, 256, [[1, 1, 4110], [1, 4107, 4107], [2, 4106, 4106], [1, 4064, 4064]]]
+    - [16, 2, 256, [[1, 1, 32794], [1, 1, 32791], [1, 1, 32788], [1, 1, 32786], [1, 1, 32784], [1, 1, 32782], [1, 1, 32780], [1, 132, 32778]]]
+    - [4, 1, 256, [[1, 16384, 32768]]]
+
 flash_mla_with_kvcache_w8a8:
   shape_desc: "batch, queries, length, heads, varlen"
   shapes:
@@ -879,6 +924,7 @@ bmm_w8a8:
 flash_mla_sparse_fwd_w8a8:
   shape_desc: "SQ, HQ, DQK, SKV, HKV, TOPK, DV, sink, topk_length, seed"
   shapes:
+    # Top-15 by call count from FlagOSTune DeepSeek-V4-Flash captures (Model1 native V4).
     - [16, 64, 512, 1114624, 1, 640, 512, false, false, 0]
     - [16, 64, 512, 98816, 1, 8320, 512, false, false, 1]
     - [4112, 64, 512, 1114624, 1, 640, 512, false, false, 2]
@@ -894,11 +940,12 @@ flash_mla_sparse_fwd_w8a8:
     - [1028, 64, 512, 98816, 1, 8320, 512, false, false, 12]
     - [4047, 64, 512, 1114624, 1, 640, 512, false, false, 13]
     - [16383, 64, 512, 1114624, 1, 640, 512, false, false, 14]
-    - [4047, 64, 512, 98816, 1, 8320, 512, false, false, 15]
-    - [16383, 64, 512, 98816, 1, 8320, 512, false, false, 16]
-    - [12, 64, 512, 1114624, 1, 640, 512, false, false, 17]
-    - [12, 64, 512, 98816, 1, 8320, 512, false, false, 18]
-    - [4112, 64, 512, 66048, 1, 128, 512, false, false, 19]
+    # Top-5 by call count from FlagOSTune GLM-5.2-W8A8-INT8 captures (V32).
+    - [64, 64, 576, 361344, 1, 2048, 512, false, false, 0]
+    - [449, 64, 576, 361344, 1, 2048, 512, false, false, 4]
+    - [193, 64, 576, 361344, 1, 2048, 512, false, false, 2]
+    - [512, 64, 576, 361344, 1, 2048, 512, false, false, 5]
+    - [16384, 64, 576, 361344, 1, 2048, 512, false, false, 39]
 qsa_compress_groups_with_ratio:
   shapes:
     # Qwen3.8-Flash-Next-FP8-p32768d1024 production captures as (rows, requests).
@@ -1213,7 +1260,6 @@ mamba_mixer2:
     - [large_prefill_n512_float32]
     - [large_prefill_c512_bfloat16]
     - [large_prefill_c1024_bfloat16]
-    - [large_prefill_c2048_bfloat16]
     - [large_prefill_n513_c512_float32]
   shape_desc: "native vLLM test binding or supplemental large-parameter sweep ID"
 
