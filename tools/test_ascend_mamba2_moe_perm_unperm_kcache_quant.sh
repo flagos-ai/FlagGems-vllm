@@ -86,13 +86,13 @@ for (key, dtype), row in points.items():
         if field in row:
             dims[field] = row[field]
     geometry = " ".join(f"{name}={value}" for name, value in dims.items())
-    h100 = row.get("h100_latency_ms", row.get("baseline_latency_ms"))
+    base_ms = row.get("baseline_latency_ms", row.get("h100_latency_ms"))
     factor = row.get("hardware_factor", row.get("baseline_factor"))
     columns = [key, dtype]
     if geometry:
         columns.append(geometry)
     columns.extend((
-        f"H100={h100:.6f}ms",
+        f"{row.get('reference_chip', 'H100')}={base_ms:.6f}ms",
         f"Ascend={row['gems_latency_ms']:.6f}ms",
         f"factor={factor:.6f}",
         f"等效加速比={row['normalized_speedup']:.6f}",

@@ -19,13 +19,18 @@ Tests both mhc_post and mhc_pre against PyTorch reference implementations,
 and optionally compares with TileLang implementations.
 """
 
+import logging
+from importlib import import_module
 from itertools import product
+from unittest.mock import patch
 
 import pytest
 import torch
 import triton
 
 import flaggems_vllm
+
+from .accuracy_utils import gems_log_logger, gems_log_prefix
 
 try:
     from vllm.model_executor.layers.mhc import (
@@ -466,14 +471,6 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 
 @pytest.mark.hc_split_sinkhorn
 @pytest.mark.hc_split_sinkhorn_forward
-@pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "ascend",
-    reason=(
-        "hc_split_sinkhorn is not validated on Ascend: the hc_mult=4 kernel "
-        "with num_tokens > 16384 (BLOCK_N=256, num_warps=8) fails to compile "
-        "in BiShengIR (UB overflow), so the large-shape case cannot run there"
-    ),
-)
 @pytest.mark.parametrize(
     "batch, seqlen, hc_mult",
     MHC_SPLIT_SINKHORN_CONFIGS,
@@ -481,6 +478,11 @@ MHC_SPLIT_SINKHORN_CONFIGS = [
 )
 def test_mhc_split_sinkhorn(batch, seqlen, hc_mult):
     """Test FlagGems split+sinkhorn implementation against DV."""
+    if flaggems_vllm.vendor_name == "ascend" and hc_mult != 4:
+        # The _ascend override implements only hc_mult == 4 (the generic
+        # kernel's same-address comb store->load round-trip corrupts a few
+        # tokens on Ascend).
+        pytest.skip("hc_mult != 4 is unsupported on Ascend")
     data = generate_mhc_split_sinkhorn_data(batch, seqlen, hc_mult)
     pre_triton, post_triton, comb_triton = hc_split_sinkhorn(**data)
     pre_dv, post_dv, comb_dv = mhc_split_sinkhorn_torch_ref(**data)
@@ -488,6 +490,61 @@ def test_mhc_split_sinkhorn(batch, seqlen, hc_mult):
     torch.testing.assert_close(pre_triton, pre_dv, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(post_triton, post_dv, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(comb_triton, comb_dv, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.hc_split_sinkhorn
+@pytest.mark.hc_split_sinkhorn_forward
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "metax"
+    or not torch.cuda.is_available()
+    or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 small-batch specialization",
+)
+@pytest.mark.parametrize(
+    "outer_shape,hc_mult,iterations,stride,fast_path",
+    [
+        ((), 4, 20, 1, True),
+        ((2, 3), 4, 20, 1, True),
+        ((17,), 4, 20, 1, True),
+        ((127,), 4, 20, 1, True),
+        ((128,), 4, 20, 1, True),
+        ((129,), 4, 20, 1, False),
+        ((0,), 4, 20, 1, False),
+        ((7,), 2, 20, 1, False),
+        ((7,), 4, 1, 1, False),
+        ((7,), 4, 20, 2, False),
+    ],
+)
+def test_hc_split_sinkhorn_c588_dispatch(
+    outer_shape, hc_mult, iterations, stride, fast_path, caplog
+):
+    generator = torch.Generator().manual_seed(42)
+    mix_hc = (hc_mult + 2) * hc_mult
+    storage = 3 * torch.randn((*outer_shape, mix_hc * stride), generator=generator)
+    scale = torch.tensor([0.5, 1.25, 1.75])
+    bias = torch.randn(mix_hc, generator=generator)
+    expected = mhc_split_sinkhorn_torch_ref(
+        storage[..., ::stride], scale, bias, hc_mult, iterations
+    )
+    inputs = (
+        storage.to(flaggems_vllm.device)[..., ::stride],
+        scale.to(flaggems_vllm.device),
+        bias.to(flaggems_vllm.device),
+    )
+    op = flaggems_vllm.hc_split_sinkhorn
+    assert op.__module__.endswith("._metax.ops.hc_split_sinkhorn")
+    backend = import_module(op.__module__)
+    with (
+        patch.object(
+            backend, "_launch_small_batch", wraps=backend._launch_small_batch
+        ) as launch,
+        caplog.at_level(logging.DEBUG, logger=gems_log_logger(op)),
+    ):
+        actual = op(*inputs, hc_mult, iterations)
+    assert launch.call_count == int(fast_path)
+    assert f"{gems_log_prefix(op)} HC_SPLIT_SINKHORN" in caplog.messages
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result.cpu(), reference, atol=2e-6, rtol=2e-5)
 
 
 MHC_PRE_CONFIGS = list(
@@ -537,6 +594,68 @@ def generate_mhc_pre_data(
         hc_post_mult_value=hc_post_mult_value,
         sinkhorn_repeat=sinkhorn_repeat,
     )
+
+
+@pytest.mark.mhc_pre
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+@pytest.mark.parametrize(
+    "n, layout, use_split",
+    [
+        (0, "dense", False),
+        (1, "dense", True),
+        (17, "dense", True),
+        (64, "dense", True),
+        (65, "dense", False),
+        (4, "strided", False),
+    ],
+)
+def test_mhc_pre_mthreads_split_projection(monkeypatch, n, layout, use_split):
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as backend
+
+    data = generate_mhc_pre_data(n, 4, 3584, hc_post_mult_value=2.0, sinkhorn_repeat=20)
+    # Exercise the FP32 projection with nontrivial mixing logits.
+    data["fn"].mul_(200)
+    if layout == "strided":
+        data["residual"] = data["residual"].transpose(1, 2).contiguous().transpose(1, 2)
+
+    calls = []
+    split = backend.mhc_pre_split
+
+    def record_split(*args):
+        calls.append(True)
+        return split(*args)
+
+    monkeypatch.setattr(backend, "mhc_pre_split", record_split)
+    actual = mhc_pre(**data)
+    is_s5000 = "S5000" in torch.musa.get_device_name(data["residual"].device).split()
+    assert len(calls) == int(use_split and is_s5000)
+    expected = mhc_pre_ref(
+        **{k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in data.items()}
+    )
+    for result, ref in zip(actual, expected):
+        torch.testing.assert_close(result.cpu(), ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.mhc_pre
+@pytest.mark.skipif(flaggems_vllm.vendor_name != "mthreads", reason="MUSA dispatch")
+def test_mhc_pre_mthreads_split_projection_on_noncurrent_device():
+    from flaggems_vllm.runtime.backend._mthreads.ops import mhc_pre as backend
+
+    if torch.musa.device_count() < 2 or not backend._is_s5000(1):
+        pytest.skip("Requires two MUSA devices with an S5000 on device 1")
+
+    with torch.musa.device(0):
+        data = generate_mhc_pre_data(4, 4, 3584, device="musa:1")
+        assert torch.musa.current_device() == 0
+        actual = mhc_pre(**data)
+        assert torch.musa.current_device() == 0
+
+    expected = mhc_pre_ref(
+        **{k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in data.items()}
+    )
+    for result, ref in zip(actual, expected):
+        assert result.device == data["residual"].device
+        torch.testing.assert_close(result.cpu(), ref, rtol=1e-2, atol=1e-2)
 
 
 @pytest.mark.mhc_pre
@@ -713,7 +832,9 @@ _HC_CANDIDATES = (
 
 
 @pytest.mark.hc_head_fused_kernel
-@pytest.mark.parametrize("config", _HC_CANDIDATES, ids=_hc_config_id)
+@pytest.mark.parametrize(
+    "config", _HC_CANDIDATES, ids=_hc_config_id if _HC_CANDIDATES else None
+)
 @pytest.mark.parametrize(
     "n, hidden_size, hc_mult",
     # Several blocks, a ragged last block, and fewer elements than one block, for both HC.

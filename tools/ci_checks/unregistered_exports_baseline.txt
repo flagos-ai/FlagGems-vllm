@@ -25,6 +25,7 @@ ihc_post
 ihc_post_ref
 ihc_pre
 invoke_fused_moe_triton_kernel
+is_fused_q_cutedsl_supported
 kpool_compress_and_write_cache
 kpool_decode_update_and_maybe_write_cache_batched
 kpool_seed_tail_cache
@@ -32,7 +33,6 @@ mhc_fused_post_pre_with_norm
 mhc_pre_with_norm
 mhc_rms_norm
 MixLayout
-moe_align_block_size
 moe_align_block_size_no_tle
 NULL_BLOCK_ID
 pad_attention_heads
@@ -46,7 +46,6 @@ ple_prefill_short_conv_
 ple_short_conv_
 ple_state_gather
 ple_state_scatter_
-qsa_compress_groups_with_ratio
 qsa_compress_norm_mrope_store_groups
 qsa_mqa_paged
 qsa_store_cache_rows

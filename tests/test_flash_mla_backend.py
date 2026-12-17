@@ -7,11 +7,13 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+import flaggems_vllm
+
 mla = importlib.import_module("flaggems_vllm.ops.flash_mla_with_kvcache")
 
 
-def inputs(interleaved=False):
-    q = torch.empty(2, 1, 12, 576)
+def inputs(interleaved=False, heads=12):
+    q = torch.empty(2, 1, heads, 576)
     cache = (
         torch.empty(4, 2, 768, 1, 576)[:, 0]
         if interleaved
@@ -19,9 +21,9 @@ def inputs(interleaved=False):
     )
     table = torch.empty(2, 4, dtype=torch.int32)
     lengths = torch.empty(2, dtype=torch.int32)
-    out = torch.empty(2, 1, 12, 512)
-    lse = torch.empty(2, 12, 1)
-    return (q, cache, table, lengths, out, lse, 2, 1, 12, 576, 512, 768, 0.5, False)
+    out = torch.empty(2, 1, heads, 512)
+    lse = torch.empty(2, heads, 1)
+    return (q, cache, table, lengths, out, lse, 2, 1, heads, 576, 512, 768, 0.5, False)
 
 
 def test_dense_callback_receives_interleaved_cache_without_copy():
@@ -52,11 +54,13 @@ def test_declined_or_missing_callback_uses_native_launch(monkeypatch, backend):
 
     monkeypatch.setattr(mla, "_can_use_tle_dense_decode", lambda *args: False)
     monkeypatch.setattr(mla, "_dense_decode_kernel", Kernel())
-    args = inputs()
+    args = inputs(heads=32)
     mla._dense_decode_dispatch(*args, dense_decode_backend=backend)
     assert len(calls) == 1
     grid, values, keywords = calls[0]
-    assert grid == (1, 2)
+    # Native dispatch chooses the head tile through autotuning.
+    assert grid({"BLOCK_H": 16}) == (2, 2)
+    assert grid({"BLOCK_H": 64}) == (1, 2)
     assert values[0] is args[0]
     assert values[4].data_ptr() == args[1].data_ptr()
     assert keywords == {}
@@ -69,7 +73,20 @@ def test_dense_callback_error_is_not_silently_retried():
     backend.assert_called_once()
 
 
-def test_public_dense_entry_returns_the_written_output_and_lse():
+@pytest.mark.parametrize(
+    "decode",
+    [
+        mla.flash_mla_with_kvcache,
+        pytest.param(
+            flaggems_vllm.flash_mla_with_kvcache,
+            marks=pytest.mark.skipif(
+                flaggems_vllm.vendor_name != "metax", reason="MetaX registered entry"
+            ),
+            id="metax",
+        ),
+    ],
+)
+def test_public_dense_entry_returns_the_written_output_and_lse(decode):
     q, cache, table, lengths, output, *_ = inputs(interleaved=True)
     seen = []
 
@@ -85,7 +102,7 @@ def test_public_dense_entry_returns_the_written_output_and_lse():
         seen.append(lse)
         return True
 
-    out, lse = mla.flash_mla_with_kvcache(
+    out, lse = decode(
         q,
         cache,
         table,
