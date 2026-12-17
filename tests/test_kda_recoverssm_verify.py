@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """KDA RecoverSSM speculative verify: native baseline and Gems parity.
 
-The native vLLM baseline is resolved through
-``baseline/kda_recoverssm_verify.py`` and checked against an independent fp64
-torch oracle (allowed in tests only); the FlagGems-vllm implementation is
+The native vLLM baseline is resolved through the benchmark module and checked
+against an independent fp64 torch oracle (allowed in tests only); the
+FlagGems-vllm implementation is
 then checked against the native outputs on Kimi K3 production shapes and
 against the interface contract of the vLLM kernel.
 """
@@ -17,9 +17,11 @@ import torch
 import torch.nn.functional as F
 
 import flaggems_vllm as gems
-from baseline.kda_recoverssm_verify import PERF_CASES, Case
 from benchmark import test_kda_recoverssm_verify as bench_module
 from flaggems_vllm.runtime import torch_device_fn
+
+PERF_CASES = bench_module.PERF_CASES
+Case = bench_module.Case
 
 pytestmark = pytest.mark.skipif(
     not torch_device_fn.is_available(), reason="Accelerator required"

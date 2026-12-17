@@ -16,10 +16,11 @@ import pytest
 import torch
 
 import flaggems_vllm
-from baseline.fused_save_compress_norm import SHAPE_IDS, SHAPE_TRIPLES, build_inputs
 from benchmark import test_fused_save_compress_norm as _benchmark
 from flaggems_vllm.runtime import torch_device_fn
 
+SHAPE_IDS = _benchmark.SHAPE_IDS
+SHAPE_TRIPLES = _benchmark.SHAPE_TRIPLES
 DEVICE = flaggems_vllm.device
 GRAPH_TYPE = getattr(
     torch_device_fn,
@@ -58,6 +59,13 @@ pytestmark = [
         reason=ASCEND_BASELINE_SKIP_REASON,
     ),
 ]
+
+
+def build_inputs(binding, dtype, device, *, invalid_slot_every=0):
+    args, kwargs = _benchmark._build_inputs(binding, dtype, device)
+    if invalid_slot_every > 0:
+        args[3][::invalid_slot_every] = -1
+    return args, kwargs
 
 
 _ASCEND_REFERENCE = None
