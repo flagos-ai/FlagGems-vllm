@@ -360,7 +360,29 @@ EXPLICIT_SOURCE_TO_TESTS = {
         "tests/test_bmm_w8a8.py",
     ],
     "src/flaggems_vllm/ops/rotary_embedding.py": ["tests/test_apply_rotary_pos_emb.py"],
-    "src/flaggems_vllm/ops/fused_moe.py": ["tests/test_fused_experts_impl.py"],
+    "src/flaggems_vllm/runtime/backend/_metax/ops/numerical_modes.py": [
+        "tests/test_minimax_numerical_modes.py",
+        "tests/test_metax_numerical_dispatch.py",
+    ],
+    "src/flaggems_vllm/ops/fused_add_rms_norm.py": [
+        "tests/test_fused_add_rms_norm.py",
+        "tests/test_minimax_numerical_modes.py",
+    ],
+    "src/flaggems_vllm/ops/fused_minimax_m3_qknorm_rope_kv_insert.py": [
+        "tests/test_metax_numerical_dispatch.py",
+        "tests/test_fused_minimax_m3_qknorm_rope_kv_insert.py",
+        "tests/test_minimax_numerical_modes.py",
+    ],
+    "src/flaggems_vllm/ops/moe_sum.py": [
+        "tests/test_metax_numerical_dispatch.py",
+        "tests/test_moe_sum.py",
+        "tests/test_minimax_numerical_modes.py",
+    ],
+    "src/flaggems_vllm/ops/fused_moe.py": [
+        "tests/test_metax_numerical_dispatch.py",
+        "tests/test_fused_experts_impl.py",
+        "tests/test_minimax_numerical_modes.py",
+    ],
     **{
         path: ["tests/test_fused_marlin_moe.py"]
         for path in MARLIN_BACKEND_SOURCES.values()
