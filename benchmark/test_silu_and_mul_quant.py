@@ -48,8 +48,15 @@ def torch_silu_and_mul_quant(x, scale):
     INT8 storage uses the encoding the backend selected: the vLLM-Ascend contract
     (round onto the fp16 grid, truncate, saturate) or the exact ``round`` one.
     """
-    module = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
-    out_dtype = module.fp8_dtype(x.device)
+    # The vendor op defines its own fp8 storage format (PPU's vLLM supports
+    # float8_e4m3fn, while FlagGems uses float8_e4m3fnuz on that device).
+    try:
+        from vllm.platforms import current_platform
+
+        out_dtype = current_platform.fp8_dtype()
+    except Exception:  # noqa: BLE001 - older vLLM platforms may lack fp8_dtype
+        module = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
+        out_dtype = module.fp8_dtype(x.device)
     d = x.shape[-1] // 2
     act = torch.nn.functional.silu(x[..., :d].float())
     gate = x[..., d:].float()
@@ -86,11 +93,15 @@ def _vendor_fused_op():
     if _VENDOR_FUSED is None:
         op = getattr(torch.ops._C, "silu_and_mul_quant", None)
         if op is None:
-            for module in ("vllm._C_stable_libtorch", "vllm._C"):
+            for module in (
+                "vllm._C_stable_libtorch",
+                "vllm._C",
+                "vllm._custom_ops",
+            ):
                 try:
                     importlib.import_module(module)
                 except Exception:  # noqa: BLE001 - no private library is normal
-                    continue
+                    pass
                 op = getattr(torch.ops._C, "silu_and_mul_quant", None)
                 if op is not None:
                     break
@@ -112,11 +123,29 @@ def vendor_silu_and_mul_quant(x, scale):
             "this vendor stack ships no fused silu_and_mul_quant, so the case "
             "is compared against the H100 baseline"
         )
-    module = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
-    out_dtype = module.fp8_dtype(x.device)
+    # The vendor kernel defines its own fp8 storage format (PPU only supports
+    # float8_e4m3fn, while FlagGems uses float8_e4m3fnuz there).
+    try:
+        from vllm.platforms import current_platform
+
+        out_dtype = current_platform.fp8_dtype()
+    except Exception:  # noqa: BLE001 - older vLLM platforms may lack fp8_dtype
+        module = importlib.import_module("flaggems_vllm.ops.silu_and_mul_quant")
+        out_dtype = module.fp8_dtype(x.device)
     d = x.shape[-1] // 2
     out = torch.empty(x.shape[:-1] + (d,), dtype=out_dtype, device=x.device)
-    op(out, x, scale)
+    try:
+        op(out, x, scale)
+    except RuntimeError as exc:
+        # Vendors that ship the wrapper but not the fp8 kernel (the PPU stack
+        # raises "act_and_mul_quant_kernel_fp8_type not implemented for
+        # 'Float8_e4m3fnuz'") hit this path; ``benchmark/base.py`` treats it as
+        # the documented vendor-unsupported degrade rather than a failure.
+        if "not implemented for" in str(exc) or "not supported" in str(exc):
+            raise NotImplementedError(
+                f"vendor fused silu_and_mul_quant cannot run this dtype: {exc}"
+            ) from exc
+        raise
     return out
 
 
@@ -152,7 +181,15 @@ def test_silu_and_mul_quant_perf():
         # one throwaway session on a tiny kernel so every case below is timed
         # by a warm profiler.  See SILU_AND_MUL_QUANT_RESULTS.md section 9.7.
         _warm = torch.zeros(8, device=flaggems_vllm.device)
-        base.do_bench_npu_per_call(lambda: _warm.add_(1))
+        try:
+            base.do_bench_npu_per_call(lambda: _warm.add_(1))
+        except Exception:  # noqa: BLE001 - the profiler timer needs optional pandas
+            # Without pandas the per-call profiler timer is unavailable and
+            # ``benchmark/base.py`` falls back to the legacy ``do_bench_npu``
+            # for every case, so burn the warm-up the same way.
+            import triton.backends.ascend.testing as _asc_testing
+
+            _asc_testing.do_bench_npu(lambda: _warm.add_(1))
     bench.run()
 
 

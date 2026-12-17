@@ -779,15 +779,25 @@ def _load_canonical(
     return manifest, shared, local
 
 
-def _make_weights(local: dict[str, torch.Tensor], device):
+def _make_weights(local: dict[str, torch.Tensor], device, block_k=128):
     from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import MegaMoEWeights
+
+    def pack(w):
+        # One conversion per weight at model load, outside the forward timer.
+        e, n, k = w.shape
+        return (
+            w.reshape(e, n, k // block_k, block_k)
+            .transpose(1, 2)
+            .contiguous()
+            .to(device)
+        )
 
     w13 = local["l1_weight_int8"]
     w13_scale = local["l1_weight_scale"].reshape(w13.shape[0], 2 * MODEL_INTERMEDIATE)
     return MegaMoEWeights(
-        w1_gate_t=w13[:, :MODEL_INTERMEDIATE].transpose(1, 2).contiguous().to(device),
-        w1_up_t=w13[:, MODEL_INTERMEDIATE:].transpose(1, 2).contiguous().to(device),
-        w2_t=local["l2_weight_int8"].transpose(1, 2).contiguous().to(device),
+        w1_gate_t=pack(w13[:, :MODEL_INTERMEDIATE]),
+        w1_up_t=pack(w13[:, MODEL_INTERMEDIATE:]),
+        w2_t=pack(local["l2_weight_int8"]),
         w1_gate_scale=w13_scale[:, :MODEL_INTERMEDIATE].contiguous().to(device),
         w1_up_scale=w13_scale[:, MODEL_INTERMEDIATE:].contiguous().to(device),
         w2_scale=local["l2_weight_scale"]
@@ -943,25 +953,65 @@ def _cpu_reference(
     return result[rank].bfloat16()
 
 
-def _correctness(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, Any]:
-    actual = actual.float().cpu()
-    expected = expected.float().cpu()
-    delta = actual - expected
+# gfx936, canonical W8A8, two ranks x 16384 tokens x 2048 channels. Against
+# native vLLM EP, |error| was 2^-14 at p99, 2^-13 at p99.9 and 2^-11 max.
+# Allow one BF16 epsilon at scale. The maximum of |error| - rtol * |reference|
+# was 3.6931e-4 near zero. Round up to the next power of two for atol.
+_W8A8_RTOL = 2**-7
+_VLLM_ATOL = 2**-11
+
+
+def _correctness(
+    actual: torch.Tensor, expected: torch.Tensor, *, atol: float = _VLLM_ATOL
+) -> dict[str, Any]:
+    # Return failures for the caller to gather before any rank raises.
+    if actual.shape != expected.shape:
+        return {
+            "passed": False,
+            "actual_shape": list(actual.shape),
+            "expected_shape": list(expected.shape),
+        }
+    # Long FP32 reductions can produce a cosine above one. The oracle runs
+    # outside the timer, so use CPU FP64 for both norms and the dot product.
+    actual = actual.cpu().double()
+    expected = expected.cpu().double()
+    delta = (actual - expected).abs_()
     expected_norm = float(torch.linalg.vector_norm(expected))
     actual_norm = float(torch.linalg.vector_norm(actual))
     relative_l2 = float(torch.linalg.vector_norm(delta)) / max(expected_norm, 1.0e-12)
-    cosine = float(torch.sum(actual * expected)) / max(
-        actual_norm * expected_norm, 1.0e-12
-    )
-    return {
-        "finite": bool(torch.isfinite(actual).all()),
+    if actual_norm == 0.0 or expected_norm == 0.0:
+        cosine = float(actual_norm == expected_norm)
+    else:
+        cosine = float(torch.sum(actual * expected)) / (actual_norm * expected_norm)
+
+    finite = torch.isfinite(actual) & torch.isfinite(expected)
+    limit = expected.abs().mul_(_W8A8_RTOL).add_(atol)
+    mismatches = ~finite | (delta > limit)
+    count = int(torch.count_nonzero(mismatches))
+    report = {
+        "finite": bool(finite.all()),
         "relative_l2": relative_l2,
         "cosine_similarity": cosine,
-        "max_absolute_error": float(delta.abs().max()),
-        "passed": bool(torch.isfinite(actual).all())
-        and relative_l2 <= 0.005
-        and cosine >= 0.999,
+        "max_absolute_error": float(delta.max()),
+        "atol": atol,
+        "rtol": _W8A8_RTOL,
+        "total_elements": actual.numel(),
+        "mismatched_elements": count,
+        "mismatched_tokens": int(torch.count_nonzero(mismatches.any(dim=1))),
+        "passed": count == 0 and relative_l2 <= 0.005 and cosine >= 0.999,
     }
+    if count:
+        # Prioritize nonfinite entries, then the largest tolerance violation.
+        excess = delta.sub_(limit).masked_fill_(~finite, float("inf"))
+        token, channel = divmod(int(excess.argmax()), actual.shape[1])
+        report["worst_mismatch"] = {
+            "token": token,
+            "channel": channel,
+            "actual": float(actual[token, channel]),
+            "expected": float(expected[token, channel]),
+            "limit": float(limit[token, channel]),
+        }
+    return report
 
 
 def _parse_args(argv=None):
@@ -1077,8 +1127,10 @@ def _run_candidate(args) -> None:
             context,
         )
         context.raise_if_sync_failed()
+        # The integer CPU reference matched all 8,388,608 BF16 outputs at
+        # two ranks x 2048 tokens, so it needs no absolute error floor.
         correctness = _correctness(
-            output[: args.correctness_tokens], expected.to(device)
+            output[: args.correctness_tokens], expected, atol=0.0
         )
         gathered_correctness = [None] * world_size
         dist.all_gather_object(gathered_correctness, correctness)
