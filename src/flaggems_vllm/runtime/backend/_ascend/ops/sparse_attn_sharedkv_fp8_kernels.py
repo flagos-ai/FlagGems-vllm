@@ -56,20 +56,7 @@ _SCALE_BLOCK = tl.constexpr(SCALE_BLOCK)
 
 @triton.jit
 def _cube_nd2nz_bf16(src_ptr, dst_l1, ROWS: tl.constexpr, COLS: tl.constexpr):
-    t = tle_raw.call(
-        "ascend_data_copy_gm2l1_nd2nz",
-        src_ptr,
-        1,
-        ROWS,
-        COLS,
-        0,
-        COLS,
-        ROWS,
-        1,
-        0,
-        out=tle.dsa.to_tensor(dst_l1, writable=True),
-    )
-    tle.dsa.to_buffer(t, bind_buffer=dst_l1)
+    tle.dsa.ascend.nd2nz(src_ptr, dst_l1, ROWS, COLS)
 
 
 @triton.jit
@@ -111,7 +98,7 @@ def _cube_qk_bf16(q_l1, kv_l1, s_l0, scores_ptr, TILE_N: tl.constexpr):
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
         s_t = tle_raw.call(
-            "ascend_mmad_bf16",
+            "ascend_mmad",
             (ks & 1) * 32768,
             (ks & 1) * 32768,
             64,
@@ -126,6 +113,7 @@ def _cube_qk_bf16(q_l1, kv_l1, s_l0, scores_ptr, TILE_N: tl.constexpr):
             False,
             False,
             ks == 0,
+            in_dtype=tl.bfloat16,
             out=tle.dsa.to_tensor(s_l0, writable=True),
         )
         tle.dsa.to_buffer(s_t, bind_buffer=s_l0)
@@ -197,7 +185,7 @@ def _cube_pv_bf16_steps(
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
         o_t = tle_raw.call(
-            "ascend_mmad_bf16",
+            "ascend_mmad",
             l0_off,
             l0_off,
             64,
@@ -212,6 +200,7 @@ def _cube_pv_bf16_steps(
             False,
             False,
             ks == 0,
+            in_dtype=tl.bfloat16,
             out=tle.dsa.to_tensor(o_l0, writable=True),
         )
         tle.dsa.to_buffer(o_t, bind_buffer=o_l0)

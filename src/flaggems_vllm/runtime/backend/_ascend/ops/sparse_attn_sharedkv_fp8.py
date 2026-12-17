@@ -22,8 +22,8 @@ seven UE8M0 group scales per token.
 
 Device kernels live in `sparse_attn_sharedkv_fp8_kernels.py` and run as explicit
 Mix-CV (`al.scope("cube")` / `al.scope("vector")`) using FlagTree #1920 SSA Cube
-primitives (`data_copy_gm2l1_nd2nz`, `load_data_l12l0a`, `load_data_l12l0b`,
-`mmad_bf16`, `fixpipe_l0c2gm` with `QUANT_MODE_NO_QUANT` and
+primitives (`tle.dsa.ascend.nd2nz`, `load_data_l12l0a`, `load_data_l12l0b`,
+`mmad`, `fixpipe_l0c2gm` with `QUANT_MODE_NO_QUANT` and
 `QUANT_MODE_F322BF16`) plus `#1920`'s vector `dequant_e4m3_ue8m0_rows` op.
 Softmax uses running row-max subtraction and rescaling (with `denom > 0` zero
 guards) across all modes.

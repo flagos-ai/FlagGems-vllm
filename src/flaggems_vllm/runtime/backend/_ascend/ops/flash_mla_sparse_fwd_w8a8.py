@@ -221,8 +221,8 @@ def flash_mla_sparse_fwd_w8a8(
 
     if not has_sparse_mla_ops():
         raise NotImplementedError(
-            "Ascend sparse W8A8 MLA requires FlagTree TLE mmad_l1, rint, "
-            "data_copy_gm2l1_nd2nz, and fixpipe_l0c2gm"
+            "Ascend sparse W8A8 MLA requires FlagTree TLE mmad_l1, nd2nz, rint, "
+            "and fixpipe_l0c2gm"
         )
     fused = _get_fused_module()
 

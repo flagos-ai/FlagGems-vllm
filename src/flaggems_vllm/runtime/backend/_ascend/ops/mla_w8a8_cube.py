@@ -54,95 +54,17 @@ def _cube_load_q_to_l1(
         q_row1 = q_row0 + H
         q_sub0 = tle.dsa.subview(q_l1, [0, 0, 0], [16, BAND, 32], [1, 1, 1])
         q_sub1 = tle.dsa.subview(q_l1, [0, BAND, 0], [16, BAND, 32], [1, 1, 1])
-        qt0 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            Q + q_row0 * 512,
-            1,
-            BAND,
-            512,
-            0,
-            512,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(q_sub0, writable=True),
-        )
-        tle.dsa.to_buffer(qt0, bind_buffer=q_sub0)
-        qt1 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            Q + q_row1 * 512,
-            1,
-            BAND,
-            512,
-            0,
-            512,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(q_sub1, writable=True),
-        )
-        tle.dsa.to_buffer(qt1, bind_buffer=q_sub1)
+        tle.dsa.ascend.nd2nz(Q + q_row0 * 512, q_sub0, BAND, 512)
+        tle.dsa.ascend.nd2nz(Q + q_row1 * 512, q_sub1, BAND, 512)
 
         qr_sub0 = tle.dsa.subview(qr_l1, [0, 0, 0], [4, BAND, 16], [1, 1, 1])
         qr_sub1 = tle.dsa.subview(qr_l1, [0, BAND, 0], [4, BAND, 16], [1, 1, 1])
-        qrt0 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            QR + q_row0 * 64,
-            1,
-            BAND,
-            64,
-            0,
-            64,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(qr_sub0, writable=True),
-        )
-        tle.dsa.to_buffer(qrt0, bind_buffer=qr_sub0)
-        qrt1 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            QR + q_row1 * 64,
-            1,
-            BAND,
-            64,
-            0,
-            64,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(qr_sub1, writable=True),
-        )
-        tle.dsa.to_buffer(qrt1, bind_buffer=qr_sub1)
+        tle.dsa.ascend.nd2nz(QR + q_row0 * 64, qr_sub0, BAND, 64)
+        tle.dsa.ascend.nd2nz(QR + q_row1 * 64, qr_sub1, BAND, 64)
     else:
         q_row = b.to(tl.int64) * S * H + head
-        qt = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            Q + q_row * 512,
-            1,
-            M,
-            512,
-            0,
-            512,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(q_l1, writable=True),
-        )
-        tle.dsa.to_buffer(qt, bind_buffer=q_l1)
-        qrt = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            QR + q_row * 64,
-            1,
-            M,
-            64,
-            0,
-            64,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(qr_l1, writable=True),
-        )
-        tle.dsa.to_buffer(qrt, bind_buffer=qr_l1)
+        tle.dsa.ascend.nd2nz(Q + q_row * 512, q_l1, M, 512)
+        tle.dsa.ascend.nd2nz(QR + q_row * 64, qr_l1, M, 64)
 
 
 @triton.jit
@@ -162,51 +84,12 @@ def _cube_copy_k_chunk(
     pg0 = tl.load(Table + tab_base + p_idx0).to(tl.int64)
     pg1 = tl.load(Table + tab_base + p_idx1).to(tl.int64)
     if pg1 == pg0 + 1:
-        kt = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            K + pg0 * (64 * 512),
-            1,
-            128,
-            512,
-            0,
-            512,
-            128,
-            1,
-            0,
-            out=tle.dsa.to_tensor(kc_l1, writable=True),
-        )
-        tle.dsa.to_buffer(kt, bind_buffer=kc_l1)
+        tle.dsa.ascend.nd2nz(K + pg0 * (64 * 512), kc_l1, 128, 512)
     else:
         k_sub0 = tle.dsa.subview(kc_l1, [0, 0, 0], [16, 64, 32], [1, 1, 1])
-        kt0 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            K + pg0 * (64 * 512),
-            1,
-            64,
-            512,
-            0,
-            512,
-            128,
-            1,
-            0,
-            out=tle.dsa.to_tensor(k_sub0, writable=True),
-        )
-        tle.dsa.to_buffer(kt0, bind_buffer=k_sub0)
+        tle.dsa.ascend.nd2nz(K + pg0 * (64 * 512), k_sub0, 64, 512)
         k_sub1 = tle.dsa.subview(kc_l1, [0, 64, 0], [16, 64, 32], [1, 1, 1])
-        kt1 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            K + pg1 * (64 * 512),
-            1,
-            64,
-            512,
-            0,
-            512,
-            128,
-            1,
-            0,
-            out=tle.dsa.to_tensor(k_sub1, writable=True),
-        )
-        tle.dsa.to_buffer(kt1, bind_buffer=k_sub1)
+        tle.dsa.ascend.nd2nz(K + pg1 * (64 * 512), k_sub1, 64, 512)
 
 
 @triton.jit
@@ -226,51 +109,12 @@ def _cube_copy_kr_chunk(
     pg0 = tl.load(Table + tab_base + p_idx0).to(tl.int64)
     pg1 = tl.load(Table + tab_base + p_idx1).to(tl.int64)
     if pg1 == pg0 + 1:
-        krt = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            KR + pg0 * (64 * 64),
-            1,
-            128,
-            64,
-            0,
-            64,
-            128,
-            1,
-            0,
-            out=tle.dsa.to_tensor(krc_l1, writable=True),
-        )
-        tle.dsa.to_buffer(krt, bind_buffer=krc_l1)
+        tle.dsa.ascend.nd2nz(KR + pg0 * (64 * 64), krc_l1, 128, 64)
     else:
         kr_sub0 = tle.dsa.subview(krc_l1, [0, 0, 0], [4, 64, 16], [1, 1, 1])
-        krt0 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            KR + pg0 * (64 * 64),
-            1,
-            64,
-            64,
-            0,
-            64,
-            128,
-            1,
-            0,
-            out=tle.dsa.to_tensor(kr_sub0, writable=True),
-        )
-        tle.dsa.to_buffer(krt0, bind_buffer=kr_sub0)
+        tle.dsa.ascend.nd2nz(KR + pg0 * (64 * 64), kr_sub0, 64, 64)
         kr_sub1 = tle.dsa.subview(krc_l1, [0, 64, 0], [4, 64, 16], [1, 1, 1])
-        krt1 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            KR + pg1 * (64 * 64),
-            1,
-            64,
-            64,
-            0,
-            64,
-            128,
-            1,
-            0,
-            out=tle.dsa.to_tensor(kr_sub1, writable=True),
-        )
-        tle.dsa.to_buffer(krt1, bind_buffer=kr_sub1)
+        tle.dsa.ascend.nd2nz(KR + pg1 * (64 * 64), kr_sub1, 64, 64)
 
 
 @triton.jit
@@ -321,7 +165,7 @@ def _cube_qk_s8_tile(
 
         c_t = tle.dsa.to_tensor(c_l0, writable=True)
         c_t = tle_raw.call(
-            "ascend_mmad_s8",
+            "ascend_mmad",
             l0_off,
             l0_off,
             M,
@@ -336,6 +180,7 @@ def _cube_qk_s8_tile(
             False,
             False,
             part == 0,
+            in_dtype=tl.int8,
             out=c_t,
         )
         tle.dsa.to_buffer(c_t, bind_buffer=c_l0)
@@ -419,7 +264,7 @@ def _cube_rope_bf16_tile(
 
     r_t = tle.dsa.to_tensor(r_l0, writable=True)
     r_t = tle_raw.call(
-        "ascend_mmad_bf16",
+        "ascend_mmad",
         r_off,
         r_off,
         M,
@@ -434,6 +279,7 @@ def _cube_rope_bf16_tile(
         False,
         False,
         True,
+        in_dtype=tl.bfloat16,
         out=r_t,
     )
     tle.dsa.to_buffer(r_t, bind_buffer=r_l0)
@@ -633,67 +479,15 @@ def _cube_pv_single(
         p_l1_0 = tle.dsa.alloc([4, M, 32], tl.int8, tle.dsa.ascend.L1)
         p_l1_1 = tle.dsa.alloc([4, M, 32], tl.int8, tle.dsa.ascend.L1)
         p_l1_2 = tle.dsa.alloc([4, M, 32], tl.int8, tle.dsa.ascend.L1)
-        p_t0 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            p_gm_ptr,
-            1,
-            M,
-            128,
-            0,
-            128,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(p_l1_0, writable=True),
-        )
-        tle.dsa.to_buffer(p_t0, bind_buffer=p_l1_0)
-        p_t1 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            p_gm_ptr + M * 128,
-            1,
-            M,
-            128,
-            0,
-            128,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(p_l1_1, writable=True),
-        )
-        tle.dsa.to_buffer(p_t1, bind_buffer=p_l1_1)
-        p_t2 = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            p_gm_ptr + 2 * (M * 128),
-            1,
-            M,
-            128,
-            0,
-            128,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(p_l1_2, writable=True),
-        )
-        tle.dsa.to_buffer(p_t2, bind_buffer=p_l1_2)
+        tle.dsa.ascend.nd2nz(p_gm_ptr, p_l1_0, M, 128)
+        tle.dsa.ascend.nd2nz(p_gm_ptr + M * 128, p_l1_1, M, 128)
+        tle.dsa.ascend.nd2nz(p_gm_ptr + 2 * (M * 128), p_l1_2, M, 128)
         p_r_0 = tle.dsa.to_tensor(p_l1_0, writable=False)
         p_r_1 = tle.dsa.to_tensor(p_l1_1, writable=False)
         p_r_2 = tle.dsa.to_tensor(p_l1_2, writable=False)
     else:
         p_l1 = tle.dsa.alloc([NCHUNKS * 4, M, 32], tl.int8, tle.dsa.ascend.L1)
-        p_t = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            p_gm_ptr,
-            1,
-            M,
-            NCHUNKS * 128,
-            0,
-            NCHUNKS * 128,
-            M,
-            1,
-            0,
-            out=tle.dsa.to_tensor(p_l1, writable=True),
-        )
-        tle.dsa.to_buffer(p_t, bind_buffer=p_l1)
+        tle.dsa.ascend.nd2nz(p_gm_ptr, p_l1, M, NCHUNKS * 128)
         p_l1_r = tle.dsa.to_tensor(p_l1, writable=False)
 
     v_r_0 = tle.dsa.to_tensor(v_l1_0, writable=False)
@@ -768,7 +562,7 @@ def _cube_pv_single(
             else:
                 c_t = tle.dsa.to_tensor(c_l0_1, writable=True)
             c_t = tle_raw.call(
-                "ascend_mmad_s8",
+                "ascend_mmad",
                 l0_off,
                 l0_off,
                 M,
@@ -783,6 +577,7 @@ def _cube_pv_single(
                 False,
                 False,
                 kt == 0,
+                in_dtype=tl.int8,
                 out=c_t,
             )
             if c_bank == 0:

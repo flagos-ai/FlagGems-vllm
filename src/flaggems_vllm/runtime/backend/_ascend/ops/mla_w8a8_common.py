@@ -73,6 +73,7 @@ _BASE_TLE_ATTRS = (
     "dsa.ascend.L1",
     "dsa.ascend.L0C",
     "dsa.ascend.UB",
+    "dsa.ascend.nd2nz",
     "dsa.ascend.sub_vec_id",
 )
 
@@ -117,12 +118,10 @@ def has_dense_mla_ops() -> bool:
         required = (
             custom_ops.QUANT_MODE_NO_QUANT,
             custom_ops.QUANT_MODE_DEQF16,
-            custom_ops.data_copy_gm2l1_nd2nz,
             custom_ops.load_data_l12l0a,
             custom_ops.load_data_l12l0b,
             custom_ops.load_data_l12l0b_transpose,
-            custom_ops.mmad_s8,
-            custom_ops.mmad_bf16,
+            custom_ops.mmad,
             custom_ops.fixpipe_l0c2gm,
         )
     except AttributeError:
@@ -141,7 +140,6 @@ def has_sparse_mla_ops() -> bool:
         required = (
             custom_ops.QUANT_MODE_NO_QUANT,
             custom_ops.QUANT_MODE_DEQF16,
-            custom_ops.data_copy_gm2l1_nd2nz,
             custom_ops.fixpipe_l0c2gm,
         )
     except AttributeError:
@@ -159,10 +157,9 @@ def has_sharedkv_fp8_ops() -> bool:
             custom_ops.QUANT_MODE_NO_QUANT,
             custom_ops.QUANT_MODE_F322BF16,
             custom_ops.dequant_e4m3_ue8m0_rows,
-            custom_ops.data_copy_gm2l1_nd2nz,
             custom_ops.load_data_l12l0a,
             custom_ops.load_data_l12l0b,
-            custom_ops.mmad_bf16,
+            custom_ops.mmad,
             custom_ops.fixpipe_l0c2gm,
         )
     except AttributeError:
