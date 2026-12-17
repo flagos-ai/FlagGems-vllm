@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import inspect
-import os
 import random
 import sys
 import types
@@ -556,13 +555,7 @@ def test_marlin_gemm_vllm_gptq_partial_groups(vllm_marlin_helpers, dtype):
     m, n, k = 3, 256, 256
     full_k, group_size = 384, 128
     device = flaggems_vllm.device
-    generator_device = device
-    if (
-        flaggems_vllm.vendor_name == "enflame"
-        and "fallback_cpu=all_ops" in os.environ.get("ENFLAME_PT_OP_DEBUG_CONFIG", "")
-    ):
-        generator_device = torch.device("cpu")
-    generator = torch.Generator(device=generator_device).manual_seed(0)
+    generator = torch.Generator(device=device).manual_seed(0)
     a = torch.randn((m, k), device=device, dtype=dtype, generator=generator)
     w = torch.randn((full_k, n), device=a.device, dtype=dtype, generator=generator)
     quant_type = scalar_types.uint4b8

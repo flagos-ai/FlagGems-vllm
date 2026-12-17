@@ -123,10 +123,7 @@ def _rounding_seed(options, state):
             f"warm up stochastic Mamba2 once before {graph_name} graph capture"
         )
     seed = torch.empty(1, device=state.device, dtype=torch.int64)
-    if runtime.device.vendor_name == "ascend":
-        graph_rounding_seed(_GRAPH_ROUNDING_RNG[device], seed)
-    else:
-        _graph_rounding_seed[(1,)](_GRAPH_ROUNDING_RNG[device], seed, num_warps=1)
+    _graph_rounding_seed[(1,)](_GRAPH_ROUNDING_RNG[device], seed, num_warps=1)
     return seed
 
 
@@ -476,11 +473,7 @@ def decode(
             if splits > 1
             else out
         )
-        kernel = (
-            _decode_rounded
-            if sr and runtime.device.vendor_name == "ascend"
-            else _decode
-        )
+        kernel = _decode
         kernel[lambda m: (batch * splits, h, triton.cdiv(p, m["BLOCK_P"]))](
             xbc,
             dt,
@@ -2778,9 +2771,6 @@ def _preflight(
         raise NotImplementedError(
             "mamba_mixer2 supports NVIDIA, MThreads, T-Head, MetaX, Hygon and Ascend 910B"
         )
-    if runtime.device.vendor_name == "ascend" and projected.device.type == "npu":
-        if not _ascend_mamba.is_910b(projected.device):
-            raise NotImplementedError("mamba_mixer2 on Ascend requires a 910B NPU")
     if projected.device.type == "musa" and cache_mode == "all":
         raise NotImplementedError("MUSA supports the vLLM 0.32 none/align protocol")
     if runtime.device.vendor_name == "thead" and cache_mode == "all":
@@ -3182,11 +3172,7 @@ def _replay_decode(
         if splits > 1
         else out
     )
-    kernel = (
-        _replay_scan_rounded
-        if sr and runtime.device.vendor_name == "ascend"
-        else _replay_scan
-    )
+    kernel = _replay_scan
     kernel[lambda m: (meta.num_decodes * splits, h, triton.cdiv(p, m["BLOCK_P"]))](
         x,
         dt,
@@ -3389,31 +3375,7 @@ def mamba_mixer2_forward(
     dt = projected_states[:, width + dim :]
     with _device_fn.device(projected_states.device):
         rng = _rounding_seed(options, ssm_state) if sr and td else None
-        if (
-            metadata.num_prefills
-            and tp
-            and runtime.device.vendor_name == "ascend"
-            and cache_mode != "all"
-            and not num_spec
-            and replay is None
-            and _ascend_mamba.supports_ssd(metadata, h, p, n)
-        ):
-            _ascend_mamba.prefill(
-                xbc[td : td + tp],
-                dt[td : td + tp],
-                conv_weight,
-                conv_bias,
-                conv_state,
-                A,
-                D,
-                dt_bias,
-                ssm_state,
-                metadata,
-                output[td : td + tp],
-                groups,
-                activation,
-            )
-        elif metadata.num_prefills and tp:
+        if metadata.num_prefills and tp:
             cu = metadata.query_start_loc_p
             table = metadata.state_indices_tensor_p
             slots = table
@@ -3622,38 +3584,6 @@ def mamba_mixer2_forward(
                 and replay.get("updates_trackers", True)
             ):
                 _track(replay, slots, 0)
-        if (
-            metadata.num_decodes
-            and runtime.device.vendor_name == "ascend"
-            and (replay is not None or (num_spec and n == 1024))
-            and cache_mode != "all"
-            and not sr
-            and _ascend_mamba.uses_packed_decode(
-                conv_weight,
-                conv_state,
-                ssm_state,
-                metadata,
-                replay,
-                num_spec,
-                xbc.dtype,
-            )
-        ):
-            return _ascend_mamba.packed_decode(
-                xbc[:td],
-                dt[:td],
-                conv_weight,
-                conv_bias,
-                conv_state,
-                A,
-                D,
-                dt_bias,
-                ssm_state,
-                metadata,
-                output[:td],
-                groups,
-                activation,
-                replay,
-            )
         if metadata.num_decodes and replay is not None:
             if (
                 replay["backend"] == "flashinfer"
@@ -3669,8 +3599,7 @@ def mamba_mixer2_forward(
                 )
             table = metadata.state_indices_tensor_d
             conv_out = torch.empty((td, dim), device=xbc.device, dtype=xbc.dtype)
-            if runtime.device.vendor_name != "ascend":
-                conv_out.copy_(xbc[:td])
+            conv_out.copy_(xbc[:td])
             _conv_update_extended[
                 lambda m: (metadata.num_decodes, triton.cdiv(dim, m["BLOCK_D"]))
             ](
@@ -3727,8 +3656,7 @@ def mamba_mixer2_forward(
             )
             accepted = metadata.num_accepted_tokens
             conv_out = torch.empty((td, dim), device=xbc.device, dtype=xbc.dtype)
-            if runtime.device.vendor_name != "ascend":
-                conv_out.copy_(xbc[:td])
+            conv_out.copy_(xbc[:td])
             _conv_update_extended[
                 lambda m: (metadata.num_decodes, triton.cdiv(dim, m["BLOCK_D"]))
             ](
@@ -3756,25 +3684,6 @@ def mamba_mixer2_forward(
                 conv_bias is not None,
                 activation in (True, "silu", "swish"),
             )
-            if (
-                runtime.device.vendor_name == "ascend"
-                and spec
-                and not apc
-                and not sr
-                and n <= 1024
-            ):
-                return _ascend_mamba.decode_spec(
-                    conv_out,
-                    dt,
-                    A,
-                    D,
-                    dt_bias,
-                    ssm_state,
-                    metadata,
-                    output,
-                    groups,
-                    num_spec,
-                )
             block_n = min(triton.next_power_of_2(n), 256)
             splits = triton.cdiv(n, block_n)
             target = (
@@ -3784,11 +3693,7 @@ def mamba_mixer2_forward(
                 if splits > 1
                 else output
             )
-            kernel = (
-                _decode_scan_rounded
-                if sr and runtime.device.vendor_name == "ascend"
-                else _decode_scan
-            )
+            kernel = _decode_scan
             kernel[
                 lambda m: (
                     metadata.num_decodes * splits,
@@ -4043,25 +3948,4 @@ if runtime.device.vendor_name == "metax":
                 _tiled_chunk_scan.jit_function
             )
         )
-    )
-
-# Only the Ascend runtime binds these variants. Keep the existing kernels and
-# autotuning keys of the other backends, including the MetaX heuristic above.
-if runtime.device.vendor_name == "ascend":
-    from flaggems_vllm.runtime.backend._ascend.ops import mamba_mixer2 as _ascend_mamba
-    from flaggems_vllm.runtime.backend._ascend.ops.mamba_mixer2 import (  # noqa: F811
-        _bmm_chunk_fwd,
-        _conv_update_extended,
-        _decode_rounded,
-        _decode_scan_rounded,
-        _eager_rounding_seed,
-        _gather,
-        _reduce_decode,
-        _replay_scan_rounded,
-        _round_fp16,
-        _store_conv_prefill,
-        _tiled_chunk_scan,
-        convolution,
-        decode,
-        graph_rounding_seed,
     )

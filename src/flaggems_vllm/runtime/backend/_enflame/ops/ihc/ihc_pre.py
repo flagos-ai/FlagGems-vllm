@@ -518,17 +518,11 @@ def ihc_pre_ref(
 
     num_tokens, hc_mult, hidden_size = x.shape
     x_flat = x.flatten(1).float()
-    reciprocal_rms = torch.rsqrt(  # allow-torch-compute
-        x_flat.square().mean(-1, keepdim=True) + norm_eps
-    )  # allow-torch-compute
-    mixes = F.linear(x_flat, weight) * reciprocal_rms  # allow-torch-compute
-    pre = torch.sigmoid(  # allow-torch-compute
-        mixes[:, :hc_mult] * scale[0] + base[:hc_mult]
-    )  # allow-torch-compute
-    post = torch.sigmoid(  # allow-torch-compute
-        mixes[:, hc_mult:] * scale[1] + base[hc_mult:]
-    )  # allow-torch-compute
+    reciprocal_rms = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + norm_eps)
+    mixes = F.linear(x_flat, weight) * reciprocal_rms
+    pre = torch.sigmoid(mixes[:, :hc_mult] * scale[0] + base[:hc_mult])
+    post = torch.sigmoid(mixes[:, hc_mult:] * scale[1] + base[hc_mult:])
     pre = pre + hc_eps
     post = magnitude * post + hc_eps
-    output = torch.sum(pre.unsqueeze(-1) * x.float(), dim=1)  # allow-torch-compute
+    output = torch.sum(pre.unsqueeze(-1) * x.float(), dim=1)
     return output.to(x.dtype).reshape(num_tokens, hidden_size), post

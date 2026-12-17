@@ -46,18 +46,16 @@ def _install():
     if mod is None:
         return
     replacements = {
-        "ihc_pre": ihc_pre,
-        "triton_ihc_pre": triton_ihc_pre,
-        "ihc_post": ihc_post,
-        "triton_ihc_post": triton_ihc_post,
+        "ihc_pre": ("ihc_pre", ihc_pre),
+        "triton_ihc_pre": ("ihc_pre", triton_ihc_pre),
+        "ihc_post": ("ihc_post", ihc_post),
+        "triton_ihc_post": ("ihc_post", triton_ihc_post),
     }
-    for name, gcu_fn in replacements.items():
+    for name, (submodule, gcu_fn) in replacements.items():
         current = getattr(mod, name, None)
         # Only patch the untouched generic binding (the generic submodule's
         # own function); skip if already patched or customized.
-        generic_mod = sys.modules.get(f"flaggems_vllm.ops.ihc.{name}")
-        if generic_mod is None:
-            generic_mod = sys.modules.get("flaggems_vllm.ops.ihc.ihc_post")
+        generic_mod = sys.modules.get(f"flaggems_vllm.ops.ihc.{submodule}")
         if generic_mod is not None and current is getattr(generic_mod, name, None):
             setattr(mod, name, gcu_fn)
 

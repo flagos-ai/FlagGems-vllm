@@ -668,6 +668,7 @@ def _autocast_token(device):
 
 def _cache_token(device):
     key = torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastPrivateUse1)
+    # Empty zero-size token cache, not an op output computation.
     return torch.ops.aten.einsum.default.redispatch(  # allow-torch-compute
         key, "i->i", [_autocast_token(device)]
     )._base
@@ -681,8 +682,8 @@ def _amp_copy(tensor, dtype):
         and tensor.requires_grad
         and tensor.is_leaf
         and not tensor._is_view()
-        and torch.is_autocast_cache_enabled()  # allow-torch-compute
-        and not torch.is_inference_mode_enabled()  # allow-torch-compute
+        and torch.is_autocast_cache_enabled()
+        and not torch.is_inference_mode_enabled()
         and not torch._C._are_functorch_transforms_active()
         and not torch._C._is_cached_tensor(tensor)
     ):
@@ -1041,8 +1042,8 @@ def run_kda_projection_overlap(
         raise ValueError("Small-M KDA kernels require dense BF16 storage")
 
     def project(a, b):
-        if torch.is_autocast_enabled(a.device.type):  # allow-torch-compute
-            dtype = torch.get_autocast_dtype(a.device.type)  # allow-torch-compute
+        if torch.is_autocast_enabled(a.device.type):
+            dtype = torch.get_autocast_dtype(a.device.type)
             a = _autocast_operand(a, dtype)
             b = _autocast_operand(b.mT, dtype).mT
         return _mm_projection(a, b)

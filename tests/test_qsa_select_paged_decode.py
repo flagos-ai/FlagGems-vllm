@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 from unittest.mock import patch
 
 import pytest
@@ -154,13 +153,7 @@ def make_inputs(
     With DQL>1, later query rows intentionally see one extra compressed column,
     exercising speculative/per-row visibility rather than shared-KV decode.
     """
-    generator_device = device
-    if (
-        flaggems_vllm.vendor_name == "enflame"
-        and "fallback_cpu=all_ops" in os.environ.get("ENFLAME_PT_OP_DEBUG_CONFIG", "")
-    ):
-        generator_device = torch.device("cpu")
-    g = torch.Generator(device=generator_device).manual_seed(seed)
+    g = torch.Generator(device=device).manual_seed(seed)
     rows = num_requests * decode_query_len
     block_topk = token_topk // compress_ratio
     columns = max_pages * page_size

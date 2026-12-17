@@ -190,18 +190,11 @@ def hc_head_fused_kernel_ref(
     if hs_flat.shape[0] == 0:
         return out
     x = hs_flat.reshape(hs_flat.shape[0], hc_mult * hidden_size).to(torch.float32)
-    mixes = torch.matmul(x, fn.t())  # allow-torch-compute
+    mixes = torch.matmul(x, fn.t())
     sqrsum = x.square().sum(dim=-1, keepdim=True)
-    rsqrt = torch.rsqrt(  # allow-torch-compute
-        sqrsum / (hc_mult * hidden_size) + rms_eps
-    )  # allow-torch-compute
-    pre_mix = (
-        torch.sigmoid(mixes * rsqrt * hc_scale[0] + hc_base)  # allow-torch-compute
-        + hc_eps  # allow-torch-compute
-    )  # allow-torch-compute
-    result = torch.sum(  # allow-torch-compute
-        pre_mix.unsqueeze(-1) * hs_flat.to(torch.float32), dim=1
-    ).to(  # allow-torch-compute
+    rsqrt = torch.rsqrt(sqrsum / (hc_mult * hidden_size) + rms_eps)
+    pre_mix = torch.sigmoid(mixes * rsqrt * hc_scale[0] + hc_base) + hc_eps
+    result = torch.sum(pre_mix.unsqueeze(-1) * hs_flat.to(torch.float32), dim=1).to(
         out.dtype
     )
     out.copy_(result)

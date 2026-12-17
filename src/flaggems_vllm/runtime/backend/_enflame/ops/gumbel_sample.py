@@ -888,34 +888,6 @@ def gumbel_sample(
     sampled = torch.empty((n,), dtype=torch.int64, device=logits.device)
     if n == 0:
         return sampled
-    if (
-        _ASCEND_351
-        and _COMPILED_FAST_LAUNCH
-        and logits.dtype == torch.float32
-        and not use_fp64
-        and logits_cache is None
-        and logits_cache_col is None
-        and logits_cache_source is None
-        and logits_cache_row_mapping is None
-        and bias is None
-        and 64 <= n <= _ASCEND_GRID_LIMIT
-        and vocab >= 32768
-    ):
-        from flaggems_vllm.runtime.backend._ascend.ops.gumbel_sample import (
-            _sample_streaming_row,
-        )
-
-        return _sample_streaming_row(
-            logits,
-            expanded_idx_mapping,
-            temperature,
-            seed,
-            pos,
-            sampled,
-            checked_metadata,
-            apply_temperature,
-            is_drafting,
-        )
     block_size = _BLOCK_SIZE
     if (
         _ASCEND_351

@@ -589,24 +589,6 @@ def _platform_reference_adapters(monkeypatch):
     if gems.vendor_name == "enflame":
         # GCU cannot import vLLM's native fused_topk input constructor.
         monkeypatch.setattr(workload, "_uses_portable_inputs", lambda device: True)
-        import os
-
-        if "fallback_cpu=all_ops" in os.environ.get("ENFLAME_PT_OP_DEBUG_CONFIG", ""):
-            # fallback_cpu redirects device ops to CPU, so a GCU generator mismatches.
-            native_legacy = workload._build_legacy_inputs
-
-            def _portable_legacy_inputs(binding, dtype, device):
-                if torch.device(device).type != "gcu":
-                    return native_legacy(binding, dtype, device)
-                args, data = native_legacy(binding, dtype, "cpu")
-                return args, {
-                    name: value.to(device) if isinstance(value, torch.Tensor) else value
-                    for name, value in data.items()
-                }
-
-            monkeypatch.setattr(
-                workload, "_build_legacy_inputs", _portable_legacy_inputs
-            )
     torch_reference.install_workspace_context(monkeypatch)
     monkeypatch.setattr(workload, "native", lambda: torch_reference.moe_permute)
     monkeypatch.setattr(workload, "build_inputs", _build_inputs)

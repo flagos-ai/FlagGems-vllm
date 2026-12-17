@@ -34,7 +34,7 @@ import triton.language as tl
 
 from flaggems_vllm.ops.FLA.gdn2_native.chunk_fwd import chunk_gdn2_fwd
 
-# The pre-index entry here has no BT parameter, so varlen is unsupported
+# The pre-index entry point in this repo has no BT argument and does not support varlen
 from flaggems_vllm.ops.FLA.index import prepare_chunk_indices, prepare_chunk_offsets
 from flaggems_vllm.ops.FLA.triton_ops_helper import autotune_cache_kwargs, exp2
 from flaggems_vllm.utils.triton_version_utils import has_triton_tle
@@ -1210,7 +1210,7 @@ if HAS_TLE_GDN2:
         )
 
 
-# 4. Sole public entry point
+# 4. The only public entry point
 def chunk_gdn2(
     q,
     k,
@@ -1239,12 +1239,8 @@ def chunk_gdn2(
         if scale is None:
             scale = q.shape[-1] ** -0.5
         if use_qk_l2norm_in_kernel:
-            q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(  # allow-torch-compute
-                q.dtype
-            )  # allow-torch-compute
-            k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(  # allow-torch-compute
-                k.dtype
-            )  # allow-torch-compute
+            q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(q.dtype)
+            k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(k.dtype)
         (
             o,
             final_state,

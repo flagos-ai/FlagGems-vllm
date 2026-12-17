@@ -171,15 +171,17 @@ _TLE_REQUIRED_PRIMITIVES = frozenset(
 
 def _tle_primitives_available() -> bool:
     try:
-        from triton._flagtree_backend import get_active_backend_name
-        from triton.experimental.tle import get_supported_primitives
+        import triton.experimental.tle as tle_api
     except ImportError:
-        return True
+        return False
+
+    is_tle_supported = getattr(tle_api, "is_tle_supported", None)
+    if not callable(is_tle_supported):
+        return False
     try:
-        supported = get_supported_primitives(get_active_backend_name())
-    except (ModuleNotFoundError, AttributeError, RuntimeError):
-        return True
-    return _TLE_REQUIRED_PRIMITIVES <= supported
+        return bool(is_tle_supported(tuple(_TLE_REQUIRED_PRIMITIVES)))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 if has_triton_tle(3, 6, 0):

@@ -56,10 +56,8 @@ def _gcu_int64_words_are_values() -> bool:
     if _GCU_I64_WORDS_ARE_VALUES is None:
         probe = torch.tensor([1, 2], dtype=torch.int64, device="gcu")
         words = probe.view(-1).view(torch.int32)
-        _GCU_I64_WORDS_ARE_VALUES = bool(
-            torch.equal(  # allow-torch-compute
-                words[: probe.numel()].to(torch.int64).cpu(), probe.cpu()
-            )  # allow-torch-compute
+        _GCU_I64_WORDS_ARE_VALUES = (
+            words[: probe.numel()].cpu().tolist() == probe.cpu().tolist()
         )
     return _GCU_I64_WORDS_ARE_VALUES
 
@@ -518,11 +516,13 @@ def _install_gcu_exp2_pow2_overlay() -> None:
             return y
         if torch.is_grad_enabled() and x.requires_grad:
             return y
-        exponent = torch.floor(x)  # allow-torch-compute
+        exponent = torch.floor(x)  # allow-torch-compute: pow2 overlay helper
         is_pow2_exponent = (x == exponent) & (exponent >= -126.0) & (exponent <= 127.0)
         code = (exponent.to(torch.int32) + 127) << 23
         exact = code.contiguous().view(torch.float32)
-        result = torch.where(is_pow2_exponent, exact, y)  # allow-torch-compute
+        result = torch.where(  # allow-torch-compute: pow2 overlay helper
+            is_pow2_exponent, exact, y
+        )
         if out is not None:
             return out.copy_(result)
         return result

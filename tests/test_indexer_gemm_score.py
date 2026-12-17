@@ -88,17 +88,16 @@ def build_inputs(tokens_per_req, n_req, max_pool, pos_base=0, seed=0):
     )
     for r in range(n_req):
         bt[r] = (bt[r] + r * 7) % num_pages
-    index_dtype = torch.int32 if flaggems_vllm.vendor_name == "enflame" else torch.int64
     cum_q = torch.arange(
         tokens_per_req,
         (n_req + 1) * tokens_per_req,
         tokens_per_req,
-        dtype=index_dtype,
+        dtype=torch.int64,
         device=DEVICE,
     )
-    seq_lens = torch.full((n_req,), max_pool, dtype=index_dtype, device=DEVICE)
+    seq_lens = torch.full((n_req,), max_pool, dtype=torch.int64, device=DEVICE)
     positions = (
-        torch.arange(tokens_per_req, dtype=index_dtype, device=DEVICE)
+        torch.arange(tokens_per_req, dtype=torch.int64, device=DEVICE)
         .unsqueeze(0)
         .repeat(n_req, 1)
         .reshape(-1)
@@ -118,6 +117,12 @@ def _matvec_reference(qbar, cache, cum_q, seq_lens, bt, positions, kpool=4):
         import importlib.util
         from pathlib import Path
 
+        # The shared reference kernel issues scalar int64 loads, which are
+        # unreliable on GCU; narrow its metadata (the op under test accepts the
+        # original int64 tensors and does the same internally).
+        cum_q = cum_q.to(torch.int32)
+        seq_lens = seq_lens.to(torch.int32)
+        positions = positions.to(torch.int32)
         _ref_path = (
             Path(__file__).resolve().parents[1]
             / "src/flaggems_vllm/runtime/backend/_ascend/ops/indexer_gemm_score.py"

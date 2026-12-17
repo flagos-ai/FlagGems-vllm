@@ -71,13 +71,7 @@ class KpoolStateCompressBenchmark(base.Benchmark):
 # Round-1 triton version) is 952 -> ~900us (3-5%, the batching change).
 def _run_ref(*args):
     sc, ic = args[0].clone(), args[1].clone()
-    if flaggems_vllm.vendor_name == "enflame":
-        ref_args = [
-            t.cpu() if isinstance(t, torch.Tensor) else t for t in (sc, ic) + args[2:]
-        ]
-        _reference(*ref_args)
-    else:
-        _reference(sc, ic, *args[2:])
+    _reference(sc, ic, *args[2:])
 
 
 def _run_gems(*args):

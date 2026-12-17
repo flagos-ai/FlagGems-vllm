@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import logging
-from functools import lru_cache
 
 import torch
 import triton
@@ -27,11 +26,6 @@ from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
-
-# Triton 3.6 passes constexprs to the compiled CUDA launcher.
-_HOPPER_LAUNCH = (
-    runtime.device.vendor_name == "nvidia" and triton.__version__.startswith("3.6.")
-)
 
 
 @triton.jit
@@ -196,25 +190,6 @@ def _hc_down_silu_wide_gemv(
     tl.store(O + (row * N + safe_cols), value, valid_cols)
 
 
-@lru_cache(maxsize=256)
-def _hopper_dense_launcher(device, m, k, n, rank, hc, sx, sw):
-    # Limit the specialization to short dense projections. Keep arbitrary
-    # strides, wide addresses and larger prefill workloads on their old paths.
-    if not (
-        sx == sw == k
-        and k % 8 == 0
-        and m * n < 2**31
-        and ((k == 10240 and rank + hc == 324) or (k <= 4096 and rank + hc <= 64))
-        and torch.cuda.get_device_capability(device) == (9, 0)
-    ):
-        return None
-    from flaggems_vllm.runtime.backend._nvidia.hopper.ops.hc_down_silu import (
-        make_dense_launcher,
-    )
-
-    return make_dense_launcher(device, m, k, n, rank, hc)
-
-
 def hc_down_silu(
     x: torch.Tensor, weight: torch.Tensor, rank: int, hc: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -262,22 +237,6 @@ def _hc_down_silu(x, weight, rank, hc, launch):
     if device.type in ("cpu", "meta"):
         raise NotImplementedError("hc_down_silu requires accelerator inputs")
     output = torch.empty((m, n), dtype=x.dtype, device=device)
-    if (
-        _HOPPER_LAUNCH
-        and 0 < m <= 48
-        and device.type == "cuda"
-        and device.index == torch.cuda.current_device()
-        and (x.data_ptr() | weight.data_ptr() | output.data_ptr()) % 16 == 0
-    ):
-        hopper_launch = _hopper_dense_launcher(
-            device.index, m, k, n, rank, hc, sx[0], sw[0]
-        )
-        if hopper_launch is not None:
-            hopper_launch(x, weight, output)
-            return (
-                output.as_strided((m, rank), (n, 1), 0),
-                output.as_strided((m, hc), (n, 1), rank),
-            )
     activation, injection_logits = output[:, :rank], output[:, rank : rank + hc]
     if m == 0:
         return activation, injection_logits

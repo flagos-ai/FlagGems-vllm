@@ -25,66 +25,11 @@ generic ``flaggems_vllm.ops`` package; rewire them when adapting an
 operator locally.
 """
 
-# Keep vllm.third_party.deep_gemm importable on hosts whose torch build lacks
-# the CUDA shared libraries its vendored _C extension needs (test/benchmark
-# modules import deep_gemm.utils.math at module level). See the module
-# docstring of _vllm_deep_gemm_import_compat for the exact mechanism.
 import sys
 
 import torch
 
 from flaggems_vllm.runtime import device as _runtime_device
-from flaggems_vllm.runtime.backend._enflame.ops._vllm_deep_gemm_import_compat import (
-    install_vllm_deep_gemm_import_compat,
-)
-
-install_vllm_deep_gemm_import_compat()  # library compat shim (non-GCUIR), retained
-
-# vLLM accuracy tests call get_paged_mqa_logits_metadata with torch's
-# multi_processor_count, which the GCU deep_gemm C++ API rejects by
-# hard-exiting the process (killing the whole pytest session before the
-# op under test runs); its topsaten path likewise rejects the standard
-# vLLM 2D tensor ranks. See the module docstring of
-# _vllm_paged_mqa_logits_compat for the exact mechanism.
-from flaggems_vllm.runtime.backend._enflame.ops._vllm_paged_mqa_logits_compat import (  # noqa: E402
-    install_vllm_paged_mqa_logits_compat,
-)
-
-install_vllm_paged_mqa_logits_compat()  # library compat shim (non-GCUIR), retained
-
-# Make vLLM's own fused_experts_impl reference runnable on GCU (tests compare
-# FlagGems fused_moe against it): fall back to a GCU device name when vLLM
-# cannot detect a platform, and provide the missing _C/_moe_C ops through
-# FlagGems Triton implementations. No-op wherever vLLM works natively.
-from flaggems_vllm.runtime.backend._enflame.ops._vllm_moe_ref_compat import (  # noqa: E402
-    install_vllm_moe_ref_compat,
-)
-
-install_vllm_moe_ref_compat()  # library compat shim (non-GCUIR), retained
-
-# vLLM's deepseek_v32 package __init__ needs the missing zmq; degrade it to
-# path-only so the benchmark baseline's common.kernels loads on GCU.
-from flaggems_vllm.runtime.backend._enflame.ops._vllm_deepseek_v32_import_compat import (  # noqa: E402
-    install_vllm_deepseek_v32_import_compat,
-)
-
-install_vllm_deepseek_v32_import_compat()  # library compat shim (non-GCUIR), retained
-
-# vLLM's kimi_k3 RecoverSSM reference imports need pydantic/zmq missing on GCU.
-from flaggems_vllm.runtime.backend._enflame.ops._vllm_kda_recoverssm_import_compat import (  # noqa: E402
-    install_vllm_kda_recoverssm_import_compat,
-)
-
-install_vllm_kda_recoverssm_import_compat()  # library compat shim (non-GCUIR), retained
-
-# flaggems_vllm's LibEntry (unlike LibTuner) does not expose the upstream
-# test contract's cache_key attribute (tests/test_tle_capabilities.py asserts
-# it); additive shim applied only when missing, delegating to the resolved jit_function.
-from flaggems_vllm.runtime.backend._enflame.ops._flaggems_libentry_compat import (  # noqa: E402
-    install_flaggems_libentry_compat,
-)
-
-install_flaggems_libentry_compat()  # library compat shim (non-GCUIR), retained
 
 # isort: off
 from flaggems_vllm.runtime.backend._enflame.ops.act_quant import (  # noqa: E402
@@ -277,25 +222,6 @@ from flaggems_vllm.runtime.backend._enflame.ops.fused_kimi_k3_mla_decode_q_conca
 from flaggems_vllm.runtime.backend._enflame.ops.fused_kimi_k3_mla_key_concat_kv_cache_insert import (  # noqa: E402
     fused_kimi_k3_mla_key_concat_kv_cache_insert,
 )
-
-# Make vLLM's own fused_inv_rope_fp8_quant reference runnable on GCU
-# (benchmarks time it as the baseline): its kernel's int64 positions scalar
-# load aborts the device (triton_i64_narrow_load); the shim re-exposes
-# positions as compact int32 words (zero-copy) before delegating. No-op
-# wherever vLLM works natively.
-from flaggems_vllm.runtime.backend._enflame.ops._vllm_inv_rope_ref_compat import (  # noqa: E402
-    install_vllm_inv_rope_ref_compat,
-)
-
-install_vllm_inv_rope_ref_compat()  # library compat shim (non-GCUIR), retained
-
-# Make vLLM's qwen4_exp HC reference runnable on GCU: vLLM registers its
-# custom ops on the UnspecifiedPlatform CPU key; re-register for PrivateUse1.
-from flaggems_vllm.runtime.backend._enflame.ops._vllm_hc_ref_compat import (  # noqa: E402
-    install_vllm_hc_ref_compat,
-)
-
-install_vllm_hc_ref_compat()  # library compat shim (non-GCUIR), retained
 
 from flaggems_vllm.runtime.backend._enflame.ops.fused_indexer_k_norm import (  # noqa: E402
     fused_indexer_k_norm,
@@ -722,17 +648,6 @@ if _runtime_device.vendor_name == "enflame":
     _flaggems_pkg = sys.modules.get("flaggems_vllm")
     if _flaggems_pkg is not None:
         _flaggems_pkg.MoEPermuteScratch = MoEPermuteScratch
-
-# tests/test_tle_capabilities.py re-executes the top-K module files from
-# their sys.modules entry, so the SpecOpRegistrar function swap cannot keep
-# the generic non-TLE radix kernels (GCU-banned) out of that path.  Redirect
-# the module identities to the GCU compat file; see
-# _vllm_topk_module_compat.install_vllm_topk_module_compat.
-from flaggems_vllm.runtime.backend._enflame.ops._vllm_topk_module_compat import (  # noqa: E402
-    install_vllm_topk_module_compat,
-)
-
-install_vllm_topk_module_compat()  # library compat shim (non-GCUIR), retained
 
 __all__ = [
     "act_quant_triton",

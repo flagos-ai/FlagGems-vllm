@@ -107,11 +107,6 @@ def _causal_conv1d_update_gems(
     x, conv_states, weight, bias, cache_indices, state_indices, activation="silu"
 ):
     _ = state_indices
-    pad_kwarg = (
-        {"null_block_id": PAD_SLOT_ID}
-        if flaggems_vllm.vendor_name == "enflame"
-        else {"pad_slot_id": PAD_SLOT_ID}
-    )
     return flaggems_vllm.causal_conv1d_update(
         x,
         conv_states,
@@ -119,7 +114,7 @@ def _causal_conv1d_update_gems(
         bias,
         activation=activation,
         conv_state_indices=cache_indices,
-        **pad_kwarg,
+        pad_slot_id=PAD_SLOT_ID,
     )
 
 

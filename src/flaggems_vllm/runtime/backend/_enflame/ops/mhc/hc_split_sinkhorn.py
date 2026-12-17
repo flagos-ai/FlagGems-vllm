@@ -572,20 +572,15 @@ def mhc_split_sinkhorn_torch_ref(
     mix_hc = (2 + hc_mult) * hc_mult
     assert mixes.shape[-1] == mix_hc
 
-    pre = (
-        torch.sigmoid(  # allow-torch-compute
-            mixes[..., :hc_mult] * hc_scale[0] + hc_base[:hc_mult]
-        )  # allow-torch-compute
-        + eps  # allow-torch-compute
-    )  # allow-torch-compute
-    post = 2 * torch.sigmoid(  # allow-torch-compute
+    pre = torch.sigmoid(mixes[..., :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + eps
+    post = 2 * torch.sigmoid(
         mixes[..., hc_mult : 2 * hc_mult] * hc_scale[1] + hc_base[hc_mult : 2 * hc_mult]
     )
     comb = mixes[..., 2 * hc_mult :].view(*outer_shape, hc_mult, hc_mult) * hc_scale[
         2
     ] + hc_base[2 * hc_mult :].view(hc_mult, hc_mult)
 
-    row_max = torch.amax(comb, dim=-1, keepdim=True)  # allow-torch-compute
+    row_max = torch.amax(comb, dim=-1, keepdim=True)
     comb = (comb - row_max).exp()
     comb = comb / comb.sum(dim=-1, keepdim=True) + eps
     comb = comb / (comb.sum(dim=-2, keepdim=True) + eps)

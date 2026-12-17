@@ -570,8 +570,6 @@ class MoEPermuteScratch:
     def prepare_topk_ids(self, topk_ids):
         if topk_ids.dtype == torch.int32:
             return topk_ids
-        if _IS_ASCEND and topk_ids.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-            return _ascend_permute.cast_fp8_ids(topk_ids, self)
         out = self.topk_ids_int32[: topk_ids.numel()].view_as(topk_ids)
         out.copy_(topk_ids)
         return out
@@ -696,8 +694,6 @@ def _int32_ids(ids, scratch, ep):
             out.copy_(real)
             return out.contiguous() if ep else out
         return real
-    elif _IS_ASCEND and ids.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-        out = _ascend_permute.cast_fp8_ids(ids, scratch)
     elif (
         scratch is None
         and ids.is_contiguous()
@@ -1019,30 +1015,6 @@ def _moe_permute(
                 inv,
                 perm,
             )
-        if _IS_ASCEND:
-            _ascend_permute.launch(
-                xp,
-                yp,
-                ids,
-                ep_map,
-                ws,
-                scratch,
-                scale_input,
-                scale_output,
-                rows=r,
-                row_bytes=h * x.element_size(),
-                scale_bytes=s,
-                topk=k,
-                experts=n_expert,
-                local=local,
-            )
-            return (
-                out,
-                (scale_result.copy_(scale) if scale_result is not None else scale),
-                off,
-                inv,
-                perm,
-            )
         if r <= 2048 and h <= 8192 and s <= 8192:
             _fused[(max(r, local + 1),)](
                 xp,
@@ -1220,11 +1192,6 @@ def _moe_permute(
         )
 
 
-if _IS_ASCEND:
-    from flaggems_vllm.runtime.backend._ascend.ops import moe_permute as _ascend_permute
-
-    moe_permute = _ascend_permute.moe_permute
-else:
-    moe_permute = _moe_permute
+moe_permute = _moe_permute
 
 __all__ = ["MoEPermuteScratch", "get_moe_permute_scratch", "moe_permute"]

@@ -143,17 +143,6 @@ def fused_kimi_k3_mla_kv_concat(
         if start < out_end and out_start < end:
             raise ValueError("k_out must not overlap either input byte span")
     with torch_device_fn.device(k_nope.device):
-        if runtime.device.vendor_name == "ascend":
-            from flaggems_vllm.runtime.backend._ascend.ops.fused_kimi_k3_mla_kv_concat import (
-                _launch_ascend,
-            )
-
-            _launch_ascend(
-                k_nope.view(torch.int16),
-                k_pe.view(torch.int16),
-                k_out.view(torch.int16),
-            )
-            return None
         _kv_concat_kernel[
             lambda meta: (
                 triton.cdiv(

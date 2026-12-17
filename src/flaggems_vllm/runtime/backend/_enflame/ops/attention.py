@@ -1315,9 +1315,9 @@ def flash_attention_forward(
             padded_head_dim is not None
         ), f"Unsupported head dim {HEAD_DIM_K}, max supported is {supported_head_dims[-1]}"
         pad = padded_head_dim - HEAD_DIM_K
-        query = F.pad(query, (0, pad))  # allow-torch-compute
-        key = F.pad(key, (0, pad))  # allow-torch-compute
-        value = F.pad(value, (0, pad))  # allow-torch-compute
+        query = F.pad(query, (0, pad))
+        key = F.pad(key, (0, pad))
+        value = F.pad(value, (0, pad))
         HEAD_DIM_K = padded_head_dim
 
     softmax_scale = scale or 1.0 / (original_head_dim**0.5)
@@ -1509,7 +1509,7 @@ def flash_attn_varlen_func(
         "metax",
     ):
         if runtime.device.vendor_name == "hygon":
-            from flaggems_vllm.runtime.backend._hygon.fused import (
+            from flaggems_vllm.runtime.backend._hygon.ops import (
                 attention as hygon_attention,
             )
 
@@ -1521,7 +1521,7 @@ def flash_attn_varlen_func(
 
             specialized_attention = flash_attn_varlen_func_w8a8_int8
         else:
-            from flaggems_vllm.runtime.backend._thead.fused import (
+            from flaggems_vllm.runtime.backend._thead.ops import (
                 attention as thead_attention,
             )
 
@@ -2015,9 +2015,8 @@ def _register_aten_flash_attention_forward():
 try:
     _install()
 except Exception:
-    # @triton.jit source lookup may fail in pytest assertion-rewrite mode
-    # (triggered by touching generic modules during collection); skipping the
-    # wiring does not affect op routing (SpecOpRegistrar), and direct-import
-    # wiring falls back to a runtime retry.
+    # Under pytest assertion-rewrite, locating @triton.jit sources may fail
+    # (triggered by dynamically touching generic modules during collection); skipping wiring does not affect op routing
+    # (guaranteed by SpecOpRegistrar); direct-import wiring is covered by the runtime retry fallback.
     pass
 _register_aten_flash_attention_forward()

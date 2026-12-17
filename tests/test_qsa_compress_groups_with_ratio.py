@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 from dataclasses import dataclass
 
 import pytest
@@ -172,13 +171,7 @@ SCENARIOS = MODEL_SCENARIOS + VLLM_SCENARIOS + PROD_SCENARIOS
 
 
 def make_scenario_inputs(scenario, dtype, seed=20261119):
-    generator_device = device
-    if (
-        flaggems_vllm.vendor_name == "enflame"
-        and "fallback_cpu=all_ops" in os.environ.get("ENFLAME_PT_OP_DEBUG_CONFIG", "")
-    ):
-        generator_device = "cpu"
-    generator = torch.Generator(device=generator_device).manual_seed(seed)
+    generator = torch.Generator(device=device).manual_seed(seed)
     rows = scenario.rows
     num_requests = len(scenario.query_lens)
     raw_keys = torch.randn(
@@ -186,7 +179,7 @@ def make_scenario_inputs(scenario, dtype, seed=20261119):
         1,
         scenario.head_dim,
         generator=generator,
-        device=generator_device,
+        device=device,
         dtype=dtype,
     )
     state_cache = torch.randn(
@@ -195,12 +188,9 @@ def make_scenario_inputs(scenario, dtype, seed=20261119):
         1,
         scenario.head_dim,
         generator=generator,
-        device=generator_device,
+        device=device,
         dtype=dtype,
     )
-    if generator_device != device:
-        raw_keys = raw_keys.to(device)
-        state_cache = state_cache.to(device)
     if rows:
         logical_positions = torch.cat(
             [

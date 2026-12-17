@@ -297,48 +297,21 @@ def _launch_fused_indexer_k_norm(x, weight, bias, out, eps):
                 grid = lambda meta: (triton.cdiv(rows, meta["BLOCK_M"]),)
                 _norm_kernel[grid](*args)
         else:
-            # Ascend backend lowers uint32 bitcast to an unsupported vcast;
-            # switch to the interval-based subnormal classification path.
-            if runtime.device.vendor_name == "ascend":
-                # Dedicated NPU kernel lives in backend-specific module so
-                # the shared operator file stays vendor-agnostic.
-                from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_k_norm import (
-                    _launch_ascend,
-                )
-
-                _launch_ascend(x, weight, bias, out, eps)
-            elif runtime.device.vendor_name == "mthreads":
-                from flaggems_vllm.runtime.backend._mthreads.ops.fused_indexer_k_norm import (
-                    _launch_musa,
-                )
-
-                _launch_musa(x, weight, bias, out, eps)
-            elif runtime.device.vendor_name == "metax":
-                # MetaX inline path is handled in fused_indexer_k_norm() to
-                # avoid _launch_fused_indexer_k_norm dispatcher overhead.
-                _norm_kernel[(rows,)](
+            # Generic thin launcher on the D=128 aligned fast path.
+            if dim == 128 and stride_xd == 1 and stride_w == 1 and stride_b == 1:
+                _fused_indexer_k_norm_kernel[(rows,)](
                     *args,
                     BLOCK_M=1,
                     num_warps=4,
                     num_stages=1,
                 )
             else:
-                # Generic thin launcher for remaining backends (PPU, etc.)
-                # on D=128 aligned fast path.
-                if dim == 128 and stride_xd == 1 and stride_w == 1 and stride_b == 1:
-                    _fused_indexer_k_norm_kernel[(rows,)](
-                        *args,
-                        BLOCK_M=1,
-                        num_warps=4,
-                        num_stages=1,
-                    )
-                else:
-                    _norm_kernel[(rows,)](
-                        *args,
-                        BLOCK_M=1,
-                        num_warps=4,
-                        num_stages=1,
-                    )
+                _norm_kernel[(rows,)](
+                    *args,
+                    BLOCK_M=1,
+                    num_warps=4,
+                    num_stages=1,
+                )
 
 
 def fused_indexer_k_norm(x, weight, bias, dim, eps, out=None):
@@ -359,22 +332,7 @@ def fused_indexer_k_norm(x, weight, bias, dim, eps, out=None):
             "fused_indexer_k_norm out must match x in shape, dtype and device"
         )
     if x.shape[0]:
-        if runtime.device.vendor_name == "ascend":
-            # Inline fast path: avoid _launch_fused_indexer_k_norm dispatcher
-            # overhead on NPU where host launch cost is significant.
-            from flaggems_vllm.runtime.backend._ascend.ops.fused_indexer_k_norm import (
-                _launch_ascend,
-            )
-
-            _launch_ascend(x, weight, bias, out, eps)
-        elif runtime.device.vendor_name == "metax":
-            # Inline fast path to avoid _launch_fused_indexer_k_norm overhead.
-            from flaggems_vllm.runtime.backend._metax.ops.fused_indexer_k_norm import (
-                _launch_metax_fast,
-            )
-
-            _launch_metax_fast(x, weight, bias, out, eps)
-        elif _IS_NVIDIA and _use_h20z_d128_fast_path(
+        if _IS_NVIDIA and _use_h20z_d128_fast_path(
             x.shape[0],
             dim,
             x.stride(0),

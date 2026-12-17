@@ -130,17 +130,6 @@ def _tune_intra_kernel(configs, key):
 
 _tune_keys = ["H", "HV", "K", "BT", "BC", "IS_VARLEN"]
 _configs = runtime.get_tuned_config("chunk_kda_fwd_intra_token_parallel")
-_vendor = runtime.device.vendor_name
-_metax_short_dense_kernel = None
-if _vendor == "metax":
-    # Distinct tuner and launch caches keep a short dense choice from leaking
-    # into long or packed workloads that share the same JIT signature.
-    _short_dense_configs = runtime.get_tuned_config(
-        "chunk_kda_fwd_intra_token_parallel_short_dense"
-    )
-    _metax_short_dense_kernel = _tune_intra_kernel(
-        _configs + _short_dense_configs, [*_tune_keys, "T"]
-    )
 _intra_kernel = _tune_intra_kernel(_configs, _tune_keys)
 
 
@@ -266,26 +255,8 @@ def chunk_kda_fwd_intra_token_parallel(
     def grid(meta):
         return (B * T, triton.cdiv(HV, meta["BH"]))
 
-    kernel = _intra_kernel
-    if (
-        _metax_short_dense_kernel is not None
-        and cu_seqlens is None
-        and B * T <= 256
-        and HV >= 16
-        and K <= 128
-    ):
-        kernel = _metax_short_dense_kernel
     with torch_device_fn.device(q.device):
-        if _vendor == "ascend":
-            from flaggems_vllm.runtime.backend._ascend.FLA.chunk_kda_intra_token_parallel import (
-                get_intra_launch,
-            )
-
-            launch = get_intra_launch(
-                kernel, B * T, triton.cdiv(HV, _configs[0].kwargs["BH"])
-            )
-        else:
-            launch = kernel[grid]
+        launch = _intra_kernel[grid]
         launch(
             q,
             k,

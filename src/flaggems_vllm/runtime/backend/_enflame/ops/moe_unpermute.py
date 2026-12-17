@@ -590,14 +590,7 @@ def _moe_unpermute(
     if out.is_neg():
         out = _materialize_lazy_view(out)
     if y.is_neg():
-        if vendor == "ascend":
-            from flaggems_vllm.runtime.backend._ascend.ops.moe_unpermute import (
-                materialize_negative,
-            )
-
-            y = materialize_negative(y)
-        else:
-            y = _materialize_lazy_view(y)
+        y = _materialize_lazy_view(y)
     if w.is_neg() or w.is_conj():
         w = _materialize_lazy_view(w)
     if inv.is_neg() or inv.is_conj():
@@ -653,20 +646,6 @@ def _moe_unpermute(
         else:
             with runtime.torch_device_fn.device(device):
                 _launch_nvidia(y, w, inv, off, out, n, h, k, local, rows, addresses)
-    elif vendor == "ascend":
-        from flaggems_vllm.runtime.backend._ascend.ops.moe_unpermute import launch
-
-        w = w if w.dtype == torch.float32 else triton.reinterpret(w, tl.float32)
-        inv = inv if inv.dtype == torch.int32 else triton.reinterpret(inv, tl.int32)
-        if off is not None and off.dtype != torch.int64:
-            off = triton.reinterpret(off, tl.int64)
-        guard = (
-            nullcontext()
-            if runtime.torch_device_fn.current_device() == device.index
-            else runtime.torch_device_fn.device(device)
-        )
-        with guard:
-            launch(y, w, inv, off, out, n, h, k, local, rows)
     else:
         # Native metadata dtypes need no TensorWrapper allocation. Raw-byte
         # reinterpretation remains available for the native storage edge cases.
@@ -702,7 +681,4 @@ def _moe_unpermute(
             original_out.copy_(out)
 
 
-if runtime.device.vendor_name == "ascend":
-    from flaggems_vllm.runtime.backend._ascend.ops.moe_unpermute import moe_unpermute
-else:
-    moe_unpermute = _moe_unpermute
+moe_unpermute = _moe_unpermute

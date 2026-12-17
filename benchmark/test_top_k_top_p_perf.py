@@ -100,18 +100,14 @@ def test_top_k_top_p_perf():
         # extension-free environments: torch-chain reference instead
         from tests.test_top_k_top_p import top_k_top_p_ref
 
-        if flaggems_vllm.vendor_name == "enflame":
+        def torch_op(logits, p, k, **_):
+            return top_k_top_p_ref(logits, p=p, k=k)
 
-            def torch_op(logits, p, k, **_):
-                return top_k_top_p_ref(logits.clone(), p=p, k=k)
-
-            op_name = "top_k_top_p"
-        else:
-
-            def torch_op(logits, p, k, **_):
-                return top_k_top_p_ref(logits, p=p, k=k)
-
-            op_name = "top_k_top_p_vs_torch_ref"
+        op_name = (
+            "top_k_top_p"
+            if flaggems_vllm.vendor_name == "enflame"
+            else "top_k_top_p_vs_torch_ref"
+        )
 
     benchmark = TopKTopPBenchmark(
         op_name=op_name,

@@ -406,6 +406,7 @@ def causal_conv1d_update(
     block_idx_last_scheduled_token=None,
     initial_state_idx=None,
     validate_data=False,
+    pad_slot_id=-1,
 ):
     if any(
         v is not None
@@ -429,7 +430,7 @@ def causal_conv1d_update(
         conv_state_indices,
         None,
         activation,
-        -1,
+        pad_slot_id,
         null_block_id,
         "decode",
     )

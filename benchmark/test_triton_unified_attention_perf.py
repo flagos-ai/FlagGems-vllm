@@ -21,8 +21,6 @@ the other benchmark/ files. The five BENCH_CONFIGS below keep the exact
 decode/prefill cases of the original pytest-benchmark parametrization.
 """
 
-import importlib.util
-
 import pytest
 import torch
 
@@ -34,10 +32,6 @@ pytestmark = [
     pytest.mark.skipif(
         not torch.cuda.is_available(),
         reason="CUDA required",
-    ),
-    pytest.mark.skipif(
-        importlib.util.find_spec("pytest_benchmark") is None,
-        reason="requires pytest-benchmark",
     ),
 ]
 

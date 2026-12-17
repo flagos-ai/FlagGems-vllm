@@ -735,31 +735,6 @@ def fused_moe_lora(
         or (not fully_sharded and not group_count * active_groups)
     ):
         return
-    if _VENDOR == "ascend":
-        from flaggems_vllm.runtime.backend._ascend.ops.fused_moe_lora import (
-            _ascend_launch,
-        )
-
-        return _ascend_launch(
-            output,
-            x,
-            lora_a_stacked,
-            lora_b_stacked,
-            topk_weights,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            token_lora_mapping,
-            lora_ids,
-            num_active_loras,
-            adapter_enabled,
-            meta_m,
-            active_groups,
-            mul_routed_weight,
-            fully_sharded,
-            offset,
-            add_inputs,
-        )
     route = (
         sorted_token_ids,
         expert_ids,
