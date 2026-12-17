@@ -1642,10 +1642,22 @@ class VendorContainerSetupContractTest(unittest.TestCase):
         )
         self.assertLess(probe_idx, install_idx)
 
-    def test_ascend_cann850_removed_from_bare_runner_registry(self):
+    def test_ascend_cann850_disabled_in_bare_runner_registry(self):
         repo_root = Path(__file__).resolve().parents[1]
         registry = select_backends.load_registry(repo_root / ".github/backends.json")
-        self.assertNotIn("ascend-cann850", {entry["backend"] for entry in registry})
+        entries = {entry["backend"]: entry for entry in registry}
+        self.assertIn("ascend-cann850", entries)
+        self.assertFalse(entries["ascend-cann850"]["enabled"])
+        selected = select_backends.select_backends(
+            registry,
+            labels={"vendor/Ascend"},
+            all_enabled=True,
+            changed_files={"src/flaggems_vllm/runtime/backend/_ascend/ops/add.py"},
+            auto_selected_backends=select_backends.load_auto_selected_backends(
+                repo_root / ".github/backend-capabilities.json"
+            ),
+        )
+        self.assertNotIn("ascend-cann850", {entry["backend"] for entry in selected})
 
     def test_verify_triton_install_verifies_flagtree_without_tle(self):
         import re
