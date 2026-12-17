@@ -60,75 +60,87 @@ def _cube_nd2nz_bf16(src_ptr, dst_l1, ROWS: tl.constexpr, COLS: tl.constexpr):
 
 
 @triton.jit
-def _cube_qk_bf16(q_l1, kv_l1, s_l0, scores_ptr, TILE_N: tl.constexpr):
-    """BF16 QK: [64, 512] x [TILE_N, 512]^T -> [64, TILE_N] FP32 with L0 ping-pong."""
-    K_BLOCKS_PER_STEP: tl.constexpr = 1024 // TILE_N
-    K_STEPS: tl.constexpr = 32 // K_BLOCKS_PER_STEP
-    PART_K: tl.constexpr = K_BLOCKS_PER_STEP * 16
-    q_r = tle.dsa.to_tensor(q_l1, writable=False)
-    kv_r = tle.dsa.to_tensor(kv_l1, writable=False)
-    for ks in tl.static_range(0, K_STEPS):
-        if ks >= 2:
-            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
-        for m_blk in tl.static_range(0, 4):
-            tle_raw.call(
-                "ascend_load_data_l12l0a",
-                (ks & 1) * 32768 + m_blk * K_BLOCKS_PER_STEP * 512,
-                q_r,
-                ks * (K_BLOCKS_PER_STEP * 4) + m_blk,
-                0,
-                4,
-                False,
-                K_BLOCKS_PER_STEP,
-                0,
-                0,
-            )
-        tle_raw.call(
-            "ascend_load_data_l12l0b",
-            (ks & 1) * 32768,
-            kv_r,
-            ks * 64,
-            0,
-            1,
-            False,
-            64,
-            0,
-            0,
-        )
-        tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
-        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
-        s_t = tle_raw.call(
-            "ascend_mmad",
-            (ks & 1) * 32768,
-            (ks & 1) * 32768,
-            64,
-            TILE_N,
-            PART_K,
-            False,
-            0,
-            False,
-            False,
-            False,
-            0,
-            False,
-            False,
-            ks == 0,
-            in_dtype=tl.bfloat16,
-            out=tle.dsa.to_tensor(s_l0, writable=True),
-        )
-        tle.dsa.to_buffer(s_t, bind_buffer=s_l0)
-        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
-    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
+def _load_l12l0a(l0_off, src_r, start_idx, stride, repeat):
+    tle_raw.call(
+        "ascend_load_data_l12l0a",
+        l0_off,
+        src_r,
+        start_idx,
+        0,
+        stride,
+        False,
+        repeat,
+        0,
+        0,
+    )
+
+
+@triton.jit
+def _load_l12l0b(l0_off, src_r, start_idx, stride, transpose: tl.constexpr, repeat):
+    tle_raw.call(
+        "ascend_load_data_l12l0b",
+        l0_off,
+        src_r,
+        start_idx,
+        0,
+        stride,
+        transpose,
+        repeat,
+        0,
+        0,
+    )
+
+
+@triton.jit
+def _mmad_bf16(
+    l0a_off,
+    l0b_off,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    init_zero,
+    acc_l0,
+):
+    out_t = tle_raw.call(
+        "ascend_mmad",
+        l0a_off,
+        l0b_off,
+        M,
+        N,
+        K,
+        False,
+        0,
+        False,
+        False,
+        False,
+        0,
+        False,
+        False,
+        init_zero,
+        in_dtype=tl.bfloat16,
+        out=tle.dsa.to_tensor(acc_l0, writable=True),
+    )
+    tle.dsa.to_buffer(out_t, bind_buffer=acc_l0)
+
+
+@triton.jit
+def _fixpipe_l0c2gm(
+    dst_ptr,
+    src_l0,
+    N: tl.constexpr,
+    M: tl.constexpr,
+    DST_STRIDE: tl.constexpr,
+    QUANT_MODE: tl.constexpr,
+):
     tle_raw.call(
         "ascend_fixpipe_l0c2gm",
-        scores_ptr,
-        tle.dsa.to_tensor(s_l0, writable=False),
-        TILE_N,
-        64,
-        64,
-        TILE_N,
-        QUANT_MODE_NO_QUANT,
+        dst_ptr,
+        tle.dsa.to_tensor(src_l0, writable=False),
+        N,
+        M,
+        M,
+        DST_STRIDE,
+        QUANT_MODE,
         0,
         1,
         0,
@@ -140,6 +152,44 @@ def _cube_qk_bf16(q_l1, kv_l1, s_l0, scores_ptr, TILE_N: tl.constexpr):
 
 
 @triton.jit
+def _cube_qk_bf16(
+    q_l1,
+    kv_l1,
+    s_l0,
+    scores_ptr,
+    TILE_N: tl.constexpr,
+    DST_STRIDE: tl.constexpr = 0,
+):
+    """BF16 QK: [64, 512] x [TILE_N, 512]^T -> [64, TILE_N] FP32 with L0 ping-pong."""
+    K_BLOCKS_PER_STEP: tl.constexpr = 1024 // TILE_N
+    K_STEPS: tl.constexpr = 32 // K_BLOCKS_PER_STEP
+    PART_K: tl.constexpr = K_BLOCKS_PER_STEP * 16
+    OUT_STRIDE: tl.constexpr = TILE_N if DST_STRIDE == 0 else DST_STRIDE
+    q_r = tle.dsa.to_tensor(q_l1, writable=False)
+    kv_r = tle.dsa.to_tensor(kv_l1, writable=False)
+    for ks in tl.static_range(0, K_STEPS):
+        if ks >= 2:
+            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
+        l0_off = (ks & 1) * 32768
+        for m_blk in tl.static_range(0, 4):
+            _load_l12l0a(
+                l0_off + m_blk * K_BLOCKS_PER_STEP * 512,
+                q_r,
+                ks * (K_BLOCKS_PER_STEP * 4) + m_blk,
+                4,
+                K_BLOCKS_PER_STEP,
+            )
+        _load_l12l0b(l0_off, kv_r, ks * 64, 1, False, 64)
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
+        _mmad_bf16(l0_off, l0_off, 64, TILE_N, PART_K, ks == 0, s_l0)
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
+    _fixpipe_l0c2gm(scores_ptr, s_l0, TILE_N, 64, OUT_STRIDE, QUANT_MODE_NO_QUANT)
+
+
+@triton.jit
 def _cube_pv_bf16_steps(
     p_l1,
     v_l1,
@@ -148,6 +198,8 @@ def _cube_pv_bf16_steps(
     V_ROW_BLOCKS: tl.constexpr,
     K_STEPS: tl.constexpr,
     DIRECT_BF16: tl.constexpr,
+    INIT_ZERO: tl.constexpr = True,
+    DO_FIXPIPE: tl.constexpr = True,
 ):
     """BF16 PV with compile-time K_STEPS (32 tokens/step) in one L0C tile."""
     p_r = tle.dsa.to_tensor(p_l1, writable=False)
@@ -157,92 +209,23 @@ def _cube_pv_bf16_steps(
             tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
         l0_off = (ks & 1) * 32768
         for m_blk in tl.static_range(0, 4):
-            tle_raw.call(
-                "ascend_load_data_l12l0a",
-                l0_off + m_blk * 2 * 512,
-                p_r,
-                ks * 8 + m_blk,
-                0,
-                4,
-                False,
-                2,
-                0,
-                0,
-            )
+            _load_l12l0a(l0_off + m_blk * 1024, p_r, ks * 8 + m_blk, 4, 2)
         for k_sub in tl.static_range(0, 2):
-            tle_raw.call(
-                "ascend_load_data_l12l0b",
-                l0_off + k_sub * 32 * 512,
-                v_r,
-                ks * 2 + k_sub,
-                0,
-                V_ROW_BLOCKS,
-                True,
-                32,
-                0,
-                0,
+            _load_l12l0b(
+                l0_off + k_sub * 16384, v_r, ks * 2 + k_sub, V_ROW_BLOCKS, True, 32
             )
         tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
         tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, ks & 1)
-        o_t = tle_raw.call(
-            "ascend_mmad",
-            l0_off,
-            l0_off,
-            64,
-            512,
-            32,
-            False,
-            0,
-            False,
-            False,
-            False,
-            0,
-            False,
-            False,
-            ks == 0,
-            in_dtype=tl.bfloat16,
-            out=tle.dsa.to_tensor(o_l0, writable=True),
-        )
-        tle.dsa.to_buffer(o_t, bind_buffer=o_l0)
+        _mmad_bf16(l0_off, l0_off, 64, 512, 32, INIT_ZERO and (ks == 0), o_l0)
         tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, ks & 1)
     tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 0)
-    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
-    if DIRECT_BF16:
-        tle_raw.call(
-            "ascend_fixpipe_l0c2gm",
-            out_ptr,
-            tle.dsa.to_tensor(o_l0, writable=False),
-            512,
-            64,
-            64,
-            512,
-            QUANT_MODE_F322BF16,
-            0,
-            1,
-            0,
-            0,
-            False,
-            0,
-            False,
+    if K_STEPS >= 2:
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, 1)
+    if DO_FIXPIPE:
+        QUANT_MODE: tl.constexpr = (
+            QUANT_MODE_F322BF16 if DIRECT_BF16 else QUANT_MODE_NO_QUANT
         )
-    else:
-        tle_raw.call(
-            "ascend_fixpipe_l0c2gm",
-            out_ptr,
-            tle.dsa.to_tensor(o_l0, writable=False),
-            512,
-            64,
-            64,
-            512,
-            QUANT_MODE_NO_QUANT,
-            0,
-            1,
-            0,
-            0,
-            False,
-            0,
-            False,
-        )
+        _fixpipe_l0c2gm(out_ptr, o_l0, 512, 64, 512, QUANT_MODE)
 
 
 @triton.jit
@@ -259,7 +242,7 @@ def _cube_pv_bf16(
 def _cube_pv_bf16_bounded(
     p_l1, v_l1, o_l0, out_ptr, count, TILE_N: tl.constexpr, DIRECT_BF16: tl.constexpr
 ):
-    """BF16 PV that skips trailing zero K-steps when count <= 192 on TILE_N == 256."""
+    """BF16 PV that skips trailing zero K-steps for partial single-tile/256-col tiles."""
     if TILE_N == 256:
         if count <= 128:
             _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 16, 4, DIRECT_BF16)
@@ -268,7 +251,9 @@ def _cube_pv_bf16_bounded(
         else:
             _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 16, 8, DIRECT_BF16)
     elif TILE_N == 128:
-        if count <= 96:
+        if count <= 64:
+            _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 8, 2, DIRECT_BF16)
+        elif count <= 96:
             _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 8, 3, DIRECT_BF16)
         else:
             _cube_pv_bf16_steps(p_l1, v_l1, o_l0, out_ptr, 8, 4, DIRECT_BF16)
@@ -276,6 +261,91 @@ def _cube_pv_bf16_bounded(
         _cube_pv_bf16_steps(
             p_l1, v_l1, o_l0, out_ptr, TILE_N // 16, TILE_N // 32, DIRECT_BF16
         )
+
+
+@triton.jit
+def _cube_single_tile_split_half(
+    Q,
+    Tile,
+    Scores,
+    Weights,
+    Out,
+    q_l1,
+    cc_l0,
+    req,
+    slot,
+    out_slot,
+    tile_rem,
+    TILE_N: tl.constexpr,
+):
+    """Overlap QK(half 0) with Vector dequant(half 1) for single-tile waves."""
+    HALF_N: tl.constexpr = TILE_N // 2
+    HALF_ROW_BLKS: tl.constexpr = HALF_N // 16
+    HALF_PV_STEPS: tl.constexpr = HALF_N // 32
+    kv_l1_0 = tle.dsa.alloc([32, HALF_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
+    kv_l1_1 = tle.dsa.alloc([32, HALF_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
+    p_l1_0 = tle.dsa.alloc([HALF_ROW_BLKS, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
+    p_l1_1 = tle.dsa.alloc([HALF_ROW_BLKS, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
+
+    tile_base = slot.to(tl.int64) * TILE_N * 512
+    score_base = slot.to(tl.int64) * 64 * TILE_N
+    out_ptr = Out + out_slot.to(tl.int64) * 64 * 512
+
+    _cube_nd2nz_bf16(Q + req.to(tl.int64) * 64 * 512, q_l1, 64, 512)
+    _sync_vc(0, 0, True)
+    _cube_nd2nz_bf16(Tile + tile_base, kv_l1_0, HALF_N, 512)
+    _cube_qk_bf16(q_l1, kv_l1_0, cc_l0, Scores + score_base, HALF_N, TILE_N)
+    if tile_rem > HALF_N:
+        _sync_vc(1, 0, True)
+        _cube_nd2nz_bf16(Tile + tile_base + HALF_N * 512, kv_l1_1, HALF_N, 512)
+        _cube_qk_bf16(
+            q_l1, kv_l1_1, cc_l0, Scores + score_base + HALF_N, HALF_N, TILE_N
+        )
+    _sync_cv(0, 2, False, False)
+    _sync_vc(0, 4, True)
+    tle.dsa.ascend.nd2nz(Weights + score_base, p_l1_0, 64, HALF_N, src_stride=TILE_N)
+    if tile_rem <= HALF_N:
+        _cube_pv_bf16_steps(
+            p_l1_0, kv_l1_0, cc_l0, out_ptr, HALF_ROW_BLKS, HALF_PV_STEPS, True
+        )
+    else:
+        tle.dsa.ascend.nd2nz(
+            Weights + score_base + HALF_N, p_l1_1, 64, HALF_N, src_stride=TILE_N
+        )
+        _cube_pv_bf16_steps(
+            p_l1_0,
+            kv_l1_0,
+            cc_l0,
+            out_ptr,
+            HALF_ROW_BLKS,
+            HALF_PV_STEPS,
+            True,
+            True,
+            False,
+        )
+        rem_hi = tile_rem - HALF_N
+        if HALF_N == 64:
+            if rem_hi <= 32:
+                _cube_pv_bf16_steps(
+                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 4, 1, True, False, True
+                )
+            else:
+                _cube_pv_bf16_steps(
+                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 4, 2, True, False, True
+                )
+        else:
+            if rem_hi <= 64:
+                _cube_pv_bf16_steps(
+                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 8, 2, True, False, True
+                )
+            elif rem_hi <= 96:
+                _cube_pv_bf16_steps(
+                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 8, 3, True, False, True
+                )
+            else:
+                _cube_pv_bf16_steps(
+                    p_l1_1, kv_l1_1, cc_l0, out_ptr, 8, 4, True, False, True
+                )
 
 
 # --- shared vector dequant, sync, and online-softmax helpers ---
@@ -302,45 +372,48 @@ def _sync_vc(bank, BASE_ID: tl.constexpr, WAIT: tl.constexpr):
 
 
 @triton.jit
+def _sync_cv_id(FLAG_ID: tl.constexpr, WAIT: tl.constexpr, FROM_MTE2: tl.constexpr):
+    if FROM_MTE2:
+        if WAIT:
+            al.sync_block_wait(
+                "cube", "vector", FLAG_ID, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3
+            )
+        else:
+            al.sync_block_set("cube", "vector", FLAG_ID, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3)
+    elif WAIT:
+        al.sync_block_wait("cube", "vector", FLAG_ID, PIPE.PIPE_FIX, PIPE.PIPE_MTE2)
+    else:
+        al.sync_block_set("cube", "vector", FLAG_ID, PIPE.PIPE_FIX, PIPE.PIPE_MTE2)
+
+
+@triton.jit
 def _sync_cv(bank, BASE_ID: tl.constexpr, WAIT: tl.constexpr, FROM_MTE2: tl.constexpr):
     if bank == 0:
-        if FROM_MTE2:
-            if WAIT:
-                al.sync_block_wait(
-                    "cube", "vector", BASE_ID, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3
-                )
-            else:
-                al.sync_block_set(
-                    "cube", "vector", BASE_ID, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3
-                )
-        else:
-            if WAIT:
-                al.sync_block_wait(
-                    "cube", "vector", BASE_ID, PIPE.PIPE_FIX, PIPE.PIPE_MTE2
-                )
-            else:
-                al.sync_block_set(
-                    "cube", "vector", BASE_ID, PIPE.PIPE_FIX, PIPE.PIPE_MTE2
-                )
+        _sync_cv_id(BASE_ID, WAIT, FROM_MTE2)
     else:
-        if FROM_MTE2:
-            if WAIT:
-                al.sync_block_wait(
-                    "cube", "vector", BASE_ID + 1, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3
-                )
-            else:
-                al.sync_block_set(
-                    "cube", "vector", BASE_ID + 1, PIPE.PIPE_MTE2, PIPE.PIPE_MTE3
-                )
-        else:
-            if WAIT:
-                al.sync_block_wait(
-                    "cube", "vector", BASE_ID + 1, PIPE.PIPE_FIX, PIPE.PIPE_MTE2
-                )
-            else:
-                al.sync_block_set(
-                    "cube", "vector", BASE_ID + 1, PIPE.PIPE_FIX, PIPE.PIPE_MTE2
-                )
+        _sync_cv_id(BASE_ID + 1, WAIT, FROM_MTE2)
+
+
+@triton.jit
+def _load_sink_params(Sinks, head):
+    sink_val = tl.load(Sinks + head)
+    sink_clamped = tl.minimum(sink_val, 1e30)
+    sink_floor = tl.maximum(sink_clamped, -1e30)
+    sink_keep = (sink_val != float("inf")).to(tl.float32)
+    return sink_clamped, sink_floor, sink_keep
+
+
+@triton.jit
+def _alloc_dequant_scratch(DEQUANT_ROWS: tl.constexpr, SCRATCH_COLS: tl.constexpr):
+    """Allocate uninitialized UB scratch for dequant with a 32-byte marker write."""
+    scratch_ub = tle.dsa.alloc(
+        (DEQUANT_ROWS, SCRATCH_COLS),
+        dtype=tl.bfloat16,
+        mem_addr_space=tle.dsa.ascend.UB,
+    )
+    head_sub = tle.dsa.subview(scratch_ub, [0, 0], [1, 16], [1, 1])
+    tle.dsa.to_buffer(tl.zeros((1, 16), dtype=tl.bfloat16), bind_buffer=head_sub)
+    return tle.dsa.to_tensor(scratch_ub)
 
 
 @triton.jit
@@ -381,33 +454,18 @@ def _dequant_kv_tile(
     )
     req_i64 = request.to(tl.int64)
     ori_tbl = tl.make_block_ptr(
-        OriTable + req_i64 * ori_cols,
-        (1 << 30, 1),
-        (1, 1),
-        (0, 0),
-        (16, 1),
-        (1, 0),
+        OriTable + req_i64 * ori_cols, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0)
     )
     cmp_tbl = (
         ori_tbl
         if SINGLE_POOL
         else tl.make_block_ptr(
-            CmpTable + req_i64 * cmp_cols,
-            (1 << 30, 1),
-            (1, 1),
-            (0, 0),
-            (16, 1),
-            (1, 0),
+            CmpTable + req_i64 * cmp_cols, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0)
         )
     )
     cmp_idx = (
         tl.make_block_ptr(
-            CmpIndices + req_i64 * topk,
-            (1 << 30, 1),
-            (1, 1),
-            (0, 0),
-            (16, 1),
-            (1, 0),
+            CmpIndices + req_i64 * topk, (1 << 30, 1), (1, 1), (0, 0), (16, 1), (1, 0)
         )
         if HAS_INDICES
         else ori_tbl
@@ -416,7 +474,7 @@ def _dequant_kv_tile(
     for piece in tl.static_range(0, TILE_N // (2 * SB)):
         first = tile * TILE_N + piece * 2 * SB + sub * SB
         target = slot * TILE_N + piece * 2 * SB + sub * SB
-        if piece == 0 or first < count:
+        if (piece == 0 and tile == 0) or first < count:
             dst = tl.make_block_ptr(
                 Staged + target.to(tl.int64) * _HEAD_DIM,
                 (SB, _HEAD_DIM),
@@ -447,6 +505,64 @@ def _dequant_kv_tile(
                 dst,
                 scratch,
             )
+
+
+@triton.jit
+def _dequant_single_tile_split_half(
+    request,
+    tile,
+    slot,
+    sub,
+    win_cache_i64,
+    cmp_cache_i64,
+    OriTable,
+    CmpTable,
+    CmpIndices,
+    win_start,
+    win_count,
+    count,
+    max_cmp,
+    ori_cols,
+    cmp_cols,
+    topk,
+    Staged,
+    SCRATCH_COLS: tl.constexpr,
+    TILE_N: tl.constexpr,
+    HAS_INDICES: tl.constexpr,
+    SINGLE_POOL: tl.constexpr,
+):
+    """Split-half single-tile FP8 dequant overlapping half-1 with Cube QK(half-0)."""
+    HALF_N: tl.constexpr = TILE_N // 2
+    HALF_DQ: tl.constexpr = HALF_N // 2
+    scratch = _alloc_dequant_scratch(HALF_DQ, SCRATCH_COLS)
+    tile_rem = count - tile * TILE_N
+    for half in tl.static_range(0, 2):
+        if half == 0 or tile_rem > HALF_N:
+            _dequant_kv_tile(
+                request,
+                tile * 2 + half,
+                slot * 2 + half,
+                sub,
+                win_cache_i64,
+                cmp_cache_i64,
+                OriTable,
+                CmpTable,
+                CmpIndices,
+                win_start,
+                win_count,
+                count,
+                max_cmp,
+                ori_cols,
+                cmp_cols,
+                topk,
+                Staged,
+                scratch,
+                HALF_DQ,
+                HALF_N,
+                HAS_INDICES,
+                SINGLE_POOL,
+            )
+            _sync_vc(half, 0, False)
 
 
 @triton.jit
@@ -548,6 +664,8 @@ def _window_softmax_and_store(
 ):
     """Numerically stable single-tile softmax with +-inf sink & zero-denom guards."""
     count = tl.load(Count + req)
+    bank_base = slot.to(tl.int64) * 64 * TILE_N
+    score = tl.load(Scores + bank_base + head[:, None] * TILE_N + inner[None, :])
     if HAS_INDICES:
         win_count = tl.load(WinCount + req)
         tok_valid = _compute_tile_tok_valid(
@@ -562,11 +680,11 @@ def _window_softmax_and_store(
             TILE_N,
             True,
         )
+        scaled = tl.where(tok_valid[None, :], score * SOFTMAX_SCALE, -float("inf"))
     else:
-        tok_valid = inner < count
-    bank_base = slot.to(tl.int64) * 64 * TILE_N
-    score = tl.load(Scores + bank_base + head[:, None] * TILE_N + inner[None, :])
-    scaled = tl.where(tok_valid[None, :], score * SOFTMAX_SCALE, -float("inf"))
+        scaled = score * SOFTMAX_SCALE
+        if count < TILE_N:
+            scaled = tl.where((inner < count)[None, :], scaled, -float("inf"))
     safe_max = tl.maximum(tl.max(scaled, 1), sink_floor)
     weight = tl.exp(scaled - safe_max[:, None])
     sink_w = tl.exp(sink_clamped - safe_max)
@@ -629,45 +747,6 @@ def _window_cube_step_db(
 
 
 @triton.jit
-def _window_cube_step_sb(
-    Q,
-    Count,
-    Tile,
-    Scores,
-    Weights,
-    Out,
-    q_l1,
-    kv_l1_0,
-    p_l1,
-    cc_l0,
-    pid,
-    programs,
-    step,
-    steps,
-    TILE_N: tl.constexpr,
-):
-    """One Cube wave iteration with 1-bank L1 KV (TILE_N == 256, PV overlaps next dequant)."""
-    req = pid + step * programs
-    bank = step & 1
-    slot = pid * 2 + bank
-    count = tl.load(Count + req)
-    _cube_nd2nz_bf16(Q + req.to(tl.int64) * 64 * 512, q_l1, 64, 512)
-    _sync_vc(bank, 0, True)
-    _cube_nd2nz_bf16(Tile + slot.to(tl.int64) * TILE_N * 512, kv_l1_0, TILE_N, 512)
-    if step + 2 < steps:
-        _sync_cv(bank, 6, False, True)
-    _cube_qk_bf16(
-        q_l1, kv_l1_0, cc_l0, Scores + slot.to(tl.int64) * 64 * TILE_N, TILE_N
-    )
-    _sync_cv(bank, 2, False, False)
-    _sync_vc(bank, 4, True)
-    _cube_nd2nz_bf16(Weights + slot.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N)
-    _cube_pv_bf16_bounded(
-        p_l1, kv_l1_0, cc_l0, Out + req.to(tl.int64) * 64 * 512, count, TILE_N, True
-    )
-
-
-@triton.jit
 def _window_vec_step_db(
     WinCacheI64,
     CmpCacheI64,
@@ -701,7 +780,7 @@ def _window_vec_step_db(
     HAS_INDICES: tl.constexpr,
     SINGLE_POOL: tl.constexpr,
 ):
-    """One Vector wave iteration for 2-bank L1 pipeline."""
+    """One Vector wave iteration for 2-bank L1 pipeline (32-head wide softmax)."""
     req = pid + step * programs
     bank = step & 1
     _sync_cv(bank, 2, True, False)
@@ -756,119 +835,6 @@ def _window_vec_step_db(
 
 
 @triton.jit
-def _window_vec_step_sb(
-    WinCacheI64,
-    CmpCacheI64,
-    OriTable,
-    CmpTable,
-    CmpIndices,
-    WinStart,
-    Count,
-    WinCount,
-    MaxCmp,
-    Tile,
-    Scores,
-    Weights,
-    sink_clamped_0,
-    sink_floor_0,
-    sink_keep_0,
-    sink_clamped_1,
-    sink_floor_1,
-    sink_keep_1,
-    scratch,
-    SOFTMAX_SCALE,
-    pid,
-    sub,
-    programs,
-    ori_cols,
-    cmp_cols,
-    topk,
-    step,
-    steps,
-    head0,
-    head1,
-    inner,
-    TILE_N: tl.constexpr,
-    DEQUANT_ROWS: tl.constexpr,
-    HAS_INDICES: tl.constexpr,
-    SINGLE_POOL: tl.constexpr,
-):
-    """One Vector wave iteration for 1-bank L1 pipeline (16-head softmax halves fit DQ64 UB)."""
-    req = pid + step * programs
-    bank = step & 1
-    nbank = 1 - bank
-    _sync_cv(bank, 2, True, False)
-    _window_softmax_and_store(
-        Scores,
-        Weights,
-        CmpIndices,
-        Count,
-        WinCount,
-        MaxCmp,
-        sink_clamped_0,
-        sink_floor_0,
-        sink_keep_0,
-        SOFTMAX_SCALE,
-        topk,
-        pid * 2 + bank,
-        req,
-        head0,
-        inner,
-        TILE_N,
-        HAS_INDICES,
-    )
-    _window_softmax_and_store(
-        Scores,
-        Weights,
-        CmpIndices,
-        Count,
-        WinCount,
-        MaxCmp,
-        sink_clamped_1,
-        sink_floor_1,
-        sink_keep_1,
-        SOFTMAX_SCALE,
-        topk,
-        pid * 2 + bank,
-        req,
-        head1,
-        inner,
-        TILE_N,
-        HAS_INDICES,
-    )
-    _sync_vc(bank, 4, False)
-    if step + 1 < steps:
-        if step >= 1:
-            _sync_cv(nbank, 6, True, True)
-        nreq = req + programs
-        _dequant_kv_tile(
-            nreq,
-            0,
-            pid * 2 + nbank,
-            sub,
-            WinCacheI64,
-            CmpCacheI64,
-            OriTable,
-            CmpTable,
-            CmpIndices,
-            tl.load(WinStart + nreq),
-            tl.load(WinCount + nreq),
-            tl.load(Count + nreq),
-            tl.load(MaxCmp + nreq),
-            ori_cols,
-            cmp_cols,
-            topk,
-            Tile,
-            scratch,
-            DEQUANT_ROWS,
-            TILE_N,
-            HAS_INDICES,
-            SINGLE_POOL,
-        )
-        _sync_vc(nbank, 0, False)
-
-
-@triton.jit
 def _sharedkv_fp8_window_kernel(
     Q,
     WinCacheI64,
@@ -897,18 +863,33 @@ def _sharedkv_fp8_window_kernel(
     SCRATCH_COLS: tl.constexpr,
     HAS_INDICES: tl.constexpr,
     SINGLE_POOL: tl.constexpr,
-    USE_DB_L1: tl.constexpr,
 ):
     """Single-tile decode (SWA 128 & short CFA/SCFA <=256) with direct BF16 output."""
     pid = tl.program_id(0)
 
     with al.scope(core_mode="cube"):
         q_l1 = tle.dsa.alloc([32, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
-        kv_l1_0 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
-        p_l1 = tle.dsa.alloc([TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
         cc_l0 = tle.dsa.alloc([64, 512], tl.float32, tle.dsa.ascend.L0C)
 
-        if CONST_STEPS == 1:
+        if CONST_STEPS == 1 and TILE_N == 256:
+            count0 = tl.load(Count + pid)
+            _cube_single_tile_split_half(
+                Q,
+                Tile,
+                Scores,
+                Weights,
+                Out,
+                q_l1,
+                cc_l0,
+                pid,
+                pid,
+                pid,
+                count0,
+                TILE_N,
+            )
+        elif CONST_STEPS == 1:
+            kv_l1_0 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
+            p_l1 = tle.dsa.alloc([TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
             count0 = tl.load(Count + pid)
             _cube_nd2nz_bf16(Q + pid.to(tl.int64) * 64 * 512, q_l1, 64, 512)
             _sync_vc(0, 0, True)
@@ -930,8 +911,10 @@ def _sharedkv_fp8_window_kernel(
                 TILE_N,
                 True,
             )
-        elif USE_DB_L1:
+        elif TILE_N <= 128:
+            kv_l1_0 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
             kv_l1_1 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
+            p_l1 = tle.dsa.alloc([TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
             _cube_nd2nz_bf16(Q + pid.to(tl.int64) * 64 * 512, q_l1, 64, 512)
             _sync_vc(0, 0, True)
             _cube_nd2nz_bf16(
@@ -985,117 +968,109 @@ def _sharedkv_fp8_window_kernel(
                         TILE_N,
                     )
         else:
-            if CONST_STEPS > 1:
-                for step in tl.static_range(0, CONST_STEPS):
-                    _window_cube_step_sb(
-                        Q,
-                        Count,
-                        Tile,
-                        Scores,
-                        Weights,
-                        Out,
-                        q_l1,
-                        kv_l1_0,
-                        p_l1,
-                        cc_l0,
-                        pid,
-                        programs,
-                        step,
-                        CONST_STEPS,
-                        TILE_N,
-                    )
-            else:
-                steps = (batch - pid + programs - 1) // programs
-                for step in range(steps):
-                    _window_cube_step_sb(
-                        Q,
-                        Count,
-                        Tile,
-                        Scores,
-                        Weights,
-                        Out,
-                        q_l1,
-                        kv_l1_0,
-                        p_l1,
-                        cc_l0,
-                        pid,
-                        programs,
-                        step,
-                        steps,
-                        TILE_N,
-                    )
+            kv_l1_0 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
+            p_l1 = tle.dsa.alloc([TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
+            steps = (
+                CONST_STEPS
+                if CONST_STEPS > 1
+                else (batch - pid + programs - 1) // programs
+            )
+            for step in range(steps):
+                req = pid + step * programs
+                bank = step & 1
+                slot = pid * 2 + bank
+                count = tl.load(Count + req)
+                _cube_nd2nz_bf16(Q + req.to(tl.int64) * 64 * 512, q_l1, 64, 512)
+                _sync_vc(bank, 0, True)
+                _cube_nd2nz_bf16(
+                    Tile + slot.to(tl.int64) * TILE_N * 512, kv_l1_0, TILE_N, 512
+                )
+                if step + 2 < steps:
+                    _sync_cv(bank, 6, False, True)
+                _cube_qk_bf16(
+                    q_l1,
+                    kv_l1_0,
+                    cc_l0,
+                    Scores + slot.to(tl.int64) * 64 * TILE_N,
+                    TILE_N,
+                )
+                _sync_cv(bank, 2, False, False)
+                _sync_vc(bank, 4, True)
+                _cube_nd2nz_bf16(
+                    Weights + slot.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N
+                )
+                _cube_pv_bf16_bounded(
+                    p_l1,
+                    kv_l1_0,
+                    cc_l0,
+                    Out + req.to(tl.int64) * 64 * 512,
+                    count,
+                    TILE_N,
+                    True,
+                )
 
     with al.scope(core_mode="vector"):
         sub = tle.dsa.ascend.sub_vec_id()
-        if CONST_STEPS == 0:
-            scratch_ub = tle.dsa.alloc(
-                (DEQUANT_ROWS, SCRATCH_COLS),
-                dtype=tl.bfloat16,
-                mem_addr_space=tle.dsa.ascend.UB,
-            )
-            scratch = tle.dsa.to_tensor(scratch_ub)
-        else:
-            scratch = tl.full((DEQUANT_ROWS, SCRATCH_COLS), 0, tl.bfloat16)
 
         # Fire dequant(0) and wake Cube FIRST so arange + sink setup overlaps QK(0).
         slot0 = pid if CONST_STEPS == 1 else pid * 2
-        _dequant_kv_tile(
-            pid,
-            0,
-            slot0,
-            sub,
-            WinCacheI64,
-            CmpCacheI64,
-            OriTable,
-            CmpTable,
-            CmpIndices,
-            tl.load(WinStart + pid),
-            tl.load(WinCount + pid),
-            tl.load(Count + pid),
-            tl.load(MaxCmp + pid),
-            ori_cols,
-            cmp_cols,
-            topk,
-            Tile,
-            scratch,
-            DEQUANT_ROWS,
-            TILE_N,
-            HAS_INDICES,
-            SINGLE_POOL,
-        )
-        _sync_vc(0, 0, False)
-
-        inner = tl.arange(0, TILE_N)
-        if CONST_STEPS == 1 or USE_DB_L1:
-            head = sub * _SUB_HEADS + tl.arange(0, _SUB_HEADS)
-            sink_val = tl.load(Sinks + head)
-            sink_clamped = tl.minimum(sink_val, 1e30)
-            sink_floor = tl.maximum(sink_clamped, -1e30)
-            sink_keep = (sink_val != float("inf")).to(tl.float32)
-
-            if CONST_STEPS == 1:
-                _sync_cv(0, 2, True, False)
-                _window_softmax_and_store(
-                    Scores,
-                    Weights,
-                    CmpIndices,
-                    Count,
-                    WinCount,
-                    MaxCmp,
-                    sink_clamped,
-                    sink_floor,
-                    sink_keep,
-                    SOFTMAX_SCALE,
-                    topk,
-                    slot0,
-                    pid,
-                    head,
-                    inner,
-                    TILE_N,
-                    HAS_INDICES,
-                )
-                _sync_vc(0, 4, False)
-            elif CONST_STEPS > 1:
+        if CONST_STEPS == 1 and TILE_N == 256:
+            _dequant_single_tile_split_half(
+                pid,
+                0,
+                pid,
+                sub,
+                WinCacheI64,
+                CmpCacheI64,
+                OriTable,
+                CmpTable,
+                CmpIndices,
+                tl.load(WinStart + pid),
+                tl.load(WinCount + pid),
+                tl.load(Count + pid),
+                tl.load(MaxCmp + pid),
+                ori_cols,
+                cmp_cols,
+                topk,
+                Tile,
+                SCRATCH_COLS,
+                TILE_N,
+                HAS_INDICES,
+                SINGLE_POOL,
+            )
+        else:
+            scratch = _alloc_dequant_scratch(DEQUANT_ROWS, SCRATCH_COLS)
+            _dequant_kv_tile(
+                pid,
+                0,
+                slot0,
+                sub,
+                WinCacheI64,
+                CmpCacheI64,
+                OriTable,
+                CmpTable,
+                CmpIndices,
+                tl.load(WinStart + pid),
+                tl.load(WinCount + pid),
+                tl.load(Count + pid),
+                tl.load(MaxCmp + pid),
+                ori_cols,
+                cmp_cols,
+                topk,
+                Tile,
+                scratch,
+                DEQUANT_ROWS,
+                TILE_N,
+                HAS_INDICES,
+                SINGLE_POOL,
+            )
+            _sync_vc(0, 0, False)
+            steps = (
+                CONST_STEPS
+                if CONST_STEPS > 1
+                else (batch - pid + programs - 1) // programs
+            )
+            if CONST_STEPS != 1 and TILE_N <= 128 and (CONST_STEPS > 1 or steps > 1):
                 req1 = pid + programs
                 _dequant_kv_tile(
                     req1,
@@ -1122,6 +1097,35 @@ def _sharedkv_fp8_window_kernel(
                     SINGLE_POOL,
                 )
                 _sync_vc(1, 0, False)
+
+        inner = tl.arange(0, TILE_N)
+        if TILE_N <= 128:
+            head = sub * _SUB_HEADS + tl.arange(0, _SUB_HEADS)
+            sink_clamped, sink_floor, sink_keep = _load_sink_params(Sinks, head)
+
+            if CONST_STEPS == 1:
+                _sync_cv(0, 2, True, False)
+                _window_softmax_and_store(
+                    Scores,
+                    Weights,
+                    CmpIndices,
+                    Count,
+                    WinCount,
+                    MaxCmp,
+                    sink_clamped,
+                    sink_floor,
+                    sink_keep,
+                    SOFTMAX_SCALE,
+                    topk,
+                    slot0,
+                    pid,
+                    head,
+                    inner,
+                    TILE_N,
+                    HAS_INDICES,
+                )
+                _sync_vc(0, 4, False)
+            elif CONST_STEPS > 1:
                 for step in tl.static_range(0, CONST_STEPS):
                     _window_vec_step_db(
                         WinCacheI64,
@@ -1157,34 +1161,6 @@ def _sharedkv_fp8_window_kernel(
                         SINGLE_POOL,
                     )
             else:
-                steps = (batch - pid + programs - 1) // programs
-                if steps > 1:
-                    req1 = pid + programs
-                    _dequant_kv_tile(
-                        req1,
-                        0,
-                        pid * 2 + 1,
-                        sub,
-                        WinCacheI64,
-                        CmpCacheI64,
-                        OriTable,
-                        CmpTable,
-                        CmpIndices,
-                        tl.load(WinStart + req1),
-                        tl.load(WinCount + req1),
-                        tl.load(Count + req1),
-                        tl.load(MaxCmp + req1),
-                        ori_cols,
-                        cmp_cols,
-                        topk,
-                        Tile,
-                        scratch,
-                        DEQUANT_ROWS,
-                        TILE_N,
-                        HAS_INDICES,
-                        SINGLE_POOL,
-                    )
-                    _sync_vc(1, 0, False)
                 for step in range(steps):
                     _window_vec_step_db(
                         WinCacheI64,
@@ -1222,93 +1198,123 @@ def _sharedkv_fp8_window_kernel(
         else:
             head0 = sub * _SUB_HEADS + tl.arange(0, 16)
             head1 = sub * _SUB_HEADS + 16 + tl.arange(0, 16)
-            sink_val_0 = tl.load(Sinks + head0)
-            sink_clamped_0 = tl.minimum(sink_val_0, 1e30)
-            sink_floor_0 = tl.maximum(sink_clamped_0, -1e30)
-            sink_keep_0 = (sink_val_0 != float("inf")).to(tl.float32)
-            sink_val_1 = tl.load(Sinks + head1)
-            sink_clamped_1 = tl.minimum(sink_val_1, 1e30)
-            sink_floor_1 = tl.maximum(sink_clamped_1, -1e30)
-            sink_keep_1 = (sink_val_1 != float("inf")).to(tl.float32)
-            if CONST_STEPS > 1:
-                for step in tl.static_range(0, CONST_STEPS):
-                    _window_vec_step_sb(
-                        WinCacheI64,
-                        CmpCacheI64,
-                        OriTable,
-                        CmpTable,
-                        CmpIndices,
-                        WinStart,
-                        Count,
-                        WinCount,
-                        MaxCmp,
-                        Tile,
-                        Scores,
-                        Weights,
-                        sink_clamped_0,
-                        sink_floor_0,
-                        sink_keep_0,
-                        sink_clamped_1,
-                        sink_floor_1,
-                        sink_keep_1,
-                        scratch,
-                        SOFTMAX_SCALE,
-                        pid,
-                        sub,
-                        programs,
-                        ori_cols,
-                        cmp_cols,
-                        topk,
-                        step,
-                        CONST_STEPS,
-                        head0,
-                        head1,
-                        inner,
-                        TILE_N,
-                        DEQUANT_ROWS,
-                        HAS_INDICES,
-                        SINGLE_POOL,
-                    )
+            sink_clamped_0, sink_floor_0, sink_keep_0 = _load_sink_params(Sinks, head0)
+            sink_clamped_1, sink_floor_1, sink_keep_1 = _load_sink_params(Sinks, head1)
+            if CONST_STEPS == 1:
+                _sync_cv(0, 2, True, False)
+                _window_softmax_and_store(
+                    Scores,
+                    Weights,
+                    CmpIndices,
+                    Count,
+                    WinCount,
+                    MaxCmp,
+                    sink_clamped_0,
+                    sink_floor_0,
+                    sink_keep_0,
+                    SOFTMAX_SCALE,
+                    topk,
+                    slot0,
+                    pid,
+                    head0,
+                    inner,
+                    TILE_N,
+                    HAS_INDICES,
+                )
+                _window_softmax_and_store(
+                    Scores,
+                    Weights,
+                    CmpIndices,
+                    Count,
+                    WinCount,
+                    MaxCmp,
+                    sink_clamped_1,
+                    sink_floor_1,
+                    sink_keep_1,
+                    SOFTMAX_SCALE,
+                    topk,
+                    slot0,
+                    pid,
+                    head1,
+                    inner,
+                    TILE_N,
+                    HAS_INDICES,
+                )
+                _sync_vc(0, 4, False)
             else:
-                steps = (batch - pid + programs - 1) // programs
                 for step in range(steps):
-                    _window_vec_step_sb(
-                        WinCacheI64,
-                        CmpCacheI64,
-                        OriTable,
-                        CmpTable,
+                    req = pid + step * programs
+                    bank = step & 1
+                    nbank = 1 - bank
+                    _sync_cv(bank, 2, True, False)
+                    _window_softmax_and_store(
+                        Scores,
+                        Weights,
                         CmpIndices,
-                        WinStart,
                         Count,
                         WinCount,
                         MaxCmp,
-                        Tile,
-                        Scores,
-                        Weights,
                         sink_clamped_0,
                         sink_floor_0,
                         sink_keep_0,
+                        SOFTMAX_SCALE,
+                        topk,
+                        pid * 2 + bank,
+                        req,
+                        head0,
+                        inner,
+                        TILE_N,
+                        HAS_INDICES,
+                    )
+                    _window_softmax_and_store(
+                        Scores,
+                        Weights,
+                        CmpIndices,
+                        Count,
+                        WinCount,
+                        MaxCmp,
                         sink_clamped_1,
                         sink_floor_1,
                         sink_keep_1,
-                        scratch,
                         SOFTMAX_SCALE,
-                        pid,
-                        sub,
-                        programs,
-                        ori_cols,
-                        cmp_cols,
                         topk,
-                        step,
-                        steps,
-                        head0,
+                        pid * 2 + bank,
+                        req,
                         head1,
                         inner,
                         TILE_N,
-                        DEQUANT_ROWS,
                         HAS_INDICES,
-                        SINGLE_POOL,
                     )
+                    _sync_vc(bank, 4, False)
+                    if step >= 1 and step + 1 < steps:
+                        _sync_cv(nbank, 6, True, True)
+                    if step + 1 < steps:
+                        nreq = req + programs
+                        _dequant_kv_tile(
+                            nreq,
+                            0,
+                            pid * 2 + nbank,
+                            sub,
+                            WinCacheI64,
+                            CmpCacheI64,
+                            OriTable,
+                            CmpTable,
+                            CmpIndices,
+                            tl.load(WinStart + nreq),
+                            tl.load(WinCount + nreq),
+                            tl.load(Count + nreq),
+                            tl.load(MaxCmp + nreq),
+                            ori_cols,
+                            cmp_cols,
+                            topk,
+                            Tile,
+                            scratch,
+                            DEQUANT_ROWS,
+                            TILE_N,
+                            HAS_INDICES,
+                            SINGLE_POOL,
+                        )
+                        _sync_vc(nbank, 0, False)
 
 
 # --- Kernel 2: Unified multi-tile request / split-K attention kernel ---
@@ -1383,6 +1389,58 @@ def _tile_softmax_and_lse(
 
 
 @triton.jit
+def _split_tile_softmax_store(
+    Scores,
+    Weights,
+    PartLse,
+    bank_base,
+    part_id,
+    head_base,
+    inner,
+    tok_valid,
+    SOFTMAX_SCALE,
+    bank,
+    wait_weights,
+    TILE_N: tl.constexpr,
+):
+    """Per-tile softmax + PartLse/Weights store (32h at TN<=128, 16hx2 at TN==256)."""
+    lse_base = part_id.to(tl.int64) * _HEADS
+    if TILE_N <= 128:
+        head = head_base + tl.arange(0, _SUB_HEADS)
+        prob, tile_lse = _tile_softmax_and_lse(
+            Scores, bank_base, head, inner, tok_valid, SOFTMAX_SCALE, TILE_N
+        )
+        tl.store(PartLse + lse_base + head, tile_lse)
+        if wait_weights:
+            _sync_cv(bank, 6, True, True)
+        tl.store(
+            Weights + bank_base + head[:, None] * TILE_N + inner[None, :],
+            prob.to(tl.bfloat16),
+        )
+    else:
+        head0 = head_base + tl.arange(0, 16)
+        prob0, lse0 = _tile_softmax_and_lse(
+            Scores, bank_base, head0, inner, tok_valid, SOFTMAX_SCALE, TILE_N
+        )
+        tl.store(PartLse + lse_base + head0, lse0)
+        if wait_weights:
+            _sync_cv(bank, 6, True, True)
+        tl.store(
+            Weights + bank_base + head0[:, None] * TILE_N + inner[None, :],
+            prob0.to(tl.bfloat16),
+        )
+        head1 = head_base + 16 + tl.arange(0, 16)
+        prob1, lse1 = _tile_softmax_and_lse(
+            Scores, bank_base, head1, inner, tok_valid, SOFTMAX_SCALE, TILE_N
+        )
+        tl.store(PartLse + lse_base + head1, lse1)
+        tl.store(
+            Weights + bank_base + head1[:, None] * TILE_N + inner[None, :],
+            prob1.to(tl.bfloat16),
+        )
+
+
+@triton.jit
 def _requests_cube_step(
     Q,
     TaskRequests,
@@ -1405,7 +1463,7 @@ def _requests_cube_step(
     TILE_N: tl.constexpr,
     IS_SPLIT: tl.constexpr,
 ):
-    """One Cube iteration of 2-bank L1 multi-tile SCFA/CFA decode."""
+    """One Cube iteration of 2-bank L1 multi-tile SCFA/CFA decode (TILE_N <= 128)."""
     bank = task & 1
     nbank = 1 - bank
     if task + 1 < tasks:
@@ -1536,41 +1594,87 @@ def _sharedkv_fp8_requests_kernel(
         tasks = tl.load(TaskCounts + pid)
         if tasks > 0:
             q_l1 = tle.dsa.alloc([32, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
-            kv_l1_0 = tle.dsa.alloc([32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1)
-            p_l1 = tle.dsa.alloc([TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1)
             cc_l0 = tle.dsa.alloc([64, 512], tl.float32, tle.dsa.ascend.L0C)
-
-            slot0 = pid if SINGLE_TASK else pid * 2
             req0 = tl.load(TaskRequests + pid * task_stride)
-            _cube_nd2nz_bf16(Q + req0.to(tl.int64) * 64 * 512, q_l1, 64, 512)
-            _sync_vc(0, 0, True)
-            _cube_nd2nz_bf16(
-                Staged + slot0.to(tl.int64) * TILE_N * 512, kv_l1_0, TILE_N, 512
-            )
-            _cube_qk_bf16(
-                q_l1,
-                kv_l1_0,
-                cc_l0,
-                Scores + slot0.to(tl.int64) * 64 * TILE_N,
-                TILE_N,
-            )
-            _sync_cv(0, 2, False, False)
 
-            if SINGLE_TASK:
-                _sync_vc(0, 4, True)
-                _cube_nd2nz_bf16(
-                    Weights + slot0.to(tl.int64) * 64 * TILE_N,
-                    p_l1,
-                    64,
+            if SINGLE_TASK and TILE_N == 256:
+                tile0 = tl.load(TaskTiles + pid * task_stride)
+                tile_rem0 = tl.load(Count + req0) - tile0 * TILE_N
+                part_id = tl.load(TaskPartitions + pid * task_stride)
+                _cube_single_tile_split_half(
+                    Q,
+                    Staged,
+                    Scores,
+                    Weights,
+                    Out,
+                    q_l1,
+                    cc_l0,
+                    req0,
+                    pid,
+                    part_id,
+                    tile_rem0,
                     TILE_N,
                 )
+            elif SINGLE_TASK:
+                kv_l1_0 = tle.dsa.alloc(
+                    [32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1
+                )
+                p_l1 = tle.dsa.alloc(
+                    [TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1
+                )
+                _cube_nd2nz_bf16(Q + req0.to(tl.int64) * 64 * 512, q_l1, 64, 512)
+                _sync_vc(0, 0, True)
+                _cube_nd2nz_bf16(
+                    Staged + pid.to(tl.int64) * TILE_N * 512, kv_l1_0, TILE_N, 512
+                )
+                _cube_qk_bf16(
+                    q_l1,
+                    kv_l1_0,
+                    cc_l0,
+                    Scores + pid.to(tl.int64) * 64 * TILE_N,
+                    TILE_N,
+                )
+                _sync_cv(0, 2, False, False)
+                _sync_vc(0, 4, True)
+                _cube_nd2nz_bf16(
+                    Weights + pid.to(tl.int64) * 64 * TILE_N, p_l1, 64, TILE_N
+                )
                 part_id = tl.load(TaskPartitions + pid * task_stride)
-                pv_dst = Out + part_id.to(tl.int64) * 64 * 512
-                _cube_pv_bf16(p_l1, kv_l1_0, cc_l0, pv_dst, TILE_N, True)
+                tile0 = tl.load(TaskTiles + pid * task_stride)
+                tile_rem0 = tl.load(Count + req0) - tile0 * TILE_N
+                _cube_pv_bf16_bounded(
+                    p_l1,
+                    kv_l1_0,
+                    cc_l0,
+                    Out + part_id.to(tl.int64) * 64 * 512,
+                    tile_rem0,
+                    TILE_N,
+                    True,
+                )
             else:
+                kv_l1_0 = tle.dsa.alloc(
+                    [32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1
+                )
                 kv_l1_1 = tle.dsa.alloc(
                     [32, TILE_N, 16], tl.bfloat16, tle.dsa.ascend.L1
                 )
+                p_l1 = tle.dsa.alloc(
+                    [TILE_N // 16, 64, 16], tl.bfloat16, tle.dsa.ascend.L1
+                )
+                slot0 = pid * 2
+                _cube_nd2nz_bf16(Q + req0.to(tl.int64) * 64 * 512, q_l1, 64, 512)
+                _sync_vc(0, 0, True)
+                _cube_nd2nz_bf16(
+                    Staged + slot0.to(tl.int64) * TILE_N * 512, kv_l1_0, TILE_N, 512
+                )
+                _cube_qk_bf16(
+                    q_l1,
+                    kv_l1_0,
+                    cc_l0,
+                    Scores + slot0.to(tl.int64) * 64 * TILE_N,
+                    TILE_N,
+                )
+                _sync_cv(0, 2, False, False)
                 last_q_req = req0
                 for task in range(tasks):
                     last_q_req = _requests_cube_step(
@@ -1600,53 +1704,69 @@ def _sharedkv_fp8_requests_kernel(
         tasks = tl.load(TaskCounts + pid)
         if tasks > 0:
             sub = tle.dsa.ascend.sub_vec_id()
-            if SINGLE_TASK:
-                scratch = tl.full((DEQUANT_ROWS, SCRATCH_COLS), 0, tl.bfloat16)
-            else:
-                scratch_ub = tle.dsa.alloc(
-                    (DEQUANT_ROWS, SCRATCH_COLS),
-                    dtype=tl.bfloat16,
-                    mem_addr_space=tle.dsa.ascend.UB,
-                )
-                scratch = tle.dsa.to_tensor(scratch_ub)
 
             # Fire dequant(0) and wake Cube FIRST so arange/sink init overlaps QK(0).
             slot0 = pid if SINGLE_TASK else pid * 2
             req0 = tl.load(TaskRequests + pid * task_stride)
             tile0 = tl.load(TaskTiles + pid * task_stride)
-            _dequant_kv_tile(
-                req0,
-                tile0,
-                slot0,
-                sub,
-                WinCacheI64,
-                CmpCacheI64,
-                OriTable,
-                CmpTable,
-                CmpIndices,
-                tl.load(WinStart + req0),
-                tl.load(WinCount + req0),
-                tl.load(Count + req0),
-                tl.load(MaxCmp + req0),
-                ori_cols,
-                cmp_cols,
-                topk,
-                Staged,
-                scratch,
-                DEQUANT_ROWS,
-                TILE_N,
-                HAS_INDICES,
-                False,
-            )
-            _sync_vc(0, 0, False)
+            win_count0 = tl.load(WinCount + req0)
+            count0 = tl.load(Count + req0)
+            if SINGLE_TASK and TILE_N == 256:
+                _dequant_single_tile_split_half(
+                    req0,
+                    tile0,
+                    pid,
+                    sub,
+                    WinCacheI64,
+                    CmpCacheI64,
+                    OriTable,
+                    CmpTable,
+                    CmpIndices,
+                    tl.load(WinStart + req0),
+                    win_count0,
+                    count0,
+                    tl.load(MaxCmp + req0),
+                    ori_cols,
+                    cmp_cols,
+                    topk,
+                    Staged,
+                    SCRATCH_COLS,
+                    TILE_N,
+                    HAS_INDICES,
+                    False,
+                )
+            else:
+                scratch = _alloc_dequant_scratch(DEQUANT_ROWS, SCRATCH_COLS)
+                _dequant_kv_tile(
+                    req0,
+                    tile0,
+                    slot0,
+                    sub,
+                    WinCacheI64,
+                    CmpCacheI64,
+                    OriTable,
+                    CmpTable,
+                    CmpIndices,
+                    tl.load(WinStart + req0),
+                    win_count0,
+                    count0,
+                    tl.load(MaxCmp + req0),
+                    ori_cols,
+                    cmp_cols,
+                    topk,
+                    Staged,
+                    scratch,
+                    DEQUANT_ROWS,
+                    TILE_N,
+                    HAS_INDICES,
+                    False,
+                )
+                _sync_vc(0, 0, False)
 
             head_base = sub * _SUB_HEADS
-            head = head_base + tl.arange(0, _SUB_HEADS)
             inner = tl.arange(0, TILE_N)
 
             if SINGLE_TASK:
-                count0 = tl.load(Count + req0)
-                win_count0 = tl.load(WinCount + req0)
                 _sync_cv(0, 2, True, False)
                 tok_valid = _compute_tile_tok_valid(
                     CmpIndices,
@@ -1661,23 +1781,27 @@ def _sharedkv_fp8_requests_kernel(
                     HAS_INDICES,
                 )
                 bank_base = slot0.to(tl.int64) * 64 * TILE_N
-                prob, tile_lse = _tile_softmax_and_lse(
-                    Scores, bank_base, head, inner, tok_valid, SOFTMAX_SCALE, TILE_N
-                )
                 part_id = tl.load(TaskPartitions + pid * task_stride)
-                tl.store(PartLse + part_id.to(tl.int64) * _HEADS + head, tile_lse)
-                tl.store(
-                    Weights + bank_base + head[:, None] * TILE_N + inner[None, :],
-                    prob.to(tl.bfloat16),
+                _split_tile_softmax_store(
+                    Scores,
+                    Weights,
+                    PartLse,
+                    bank_base,
+                    part_id,
+                    head_base,
+                    inner,
+                    tok_valid,
+                    SOFTMAX_SCALE,
+                    0,
+                    False,
+                    TILE_N,
                 )
                 _sync_vc(0, 4, False)
             else:
                 if not IS_SPLIT:
+                    head = head_base + tl.arange(0, _SUB_HEADS)
                     acc_base = pid.to(tl.int64) * _HEADS * _HEAD_DIM
-                    sink_val = tl.load(Sinks + head)
-                    sink_clamped = tl.minimum(sink_val, 1e30)
-                    sink_floor = tl.maximum(sink_clamped, -1e30)
-                    sink_keep = (sink_val != float("inf")).to(tl.float32)
+                    sink_clamped, sink_floor, sink_keep = _load_sink_params(Sinks, head)
                     run_lse = tl.full((_SUB_HEADS,), -float("inf"), tl.float32)
                     prev_lse = tl.full((_SUB_HEADS,), -float("inf"), tl.float32)
                     prev_req = req0
@@ -1735,20 +1859,39 @@ def _sharedkv_fp8_requests_kernel(
                         HAS_INDICES,
                     )
                     bank_base = (pid * 2 + bank).to(tl.int64) * 64 * TILE_N
-                    prob, tile_lse = _tile_softmax_and_lse(
-                        Scores, bank_base, head, inner, tok_valid, SOFTMAX_SCALE, TILE_N
-                    )
                     if IS_SPLIT:
                         part_id = tl.load(TaskPartitions + pid * task_stride + task)
-                        tl.store(
-                            PartLse + part_id.to(tl.int64) * _HEADS + head, tile_lse
+                        _split_tile_softmax_store(
+                            Scores,
+                            Weights,
+                            PartLse,
+                            bank_base,
+                            part_id,
+                            head_base,
+                            inner,
+                            tok_valid,
+                            SOFTMAX_SCALE,
+                            bank,
+                            task >= 2,
+                            TILE_N,
                         )
-                    if IS_SPLIT and task >= 2:
-                        _sync_cv(bank, 6, True, True)
-                    tl.store(
-                        Weights + bank_base + head[:, None] * TILE_N + inner[None, :],
-                        prob.to(tl.bfloat16),
-                    )
+                    else:
+                        prob, tile_lse = _tile_softmax_and_lse(
+                            Scores,
+                            bank_base,
+                            head,
+                            inner,
+                            tok_valid,
+                            SOFTMAX_SCALE,
+                            TILE_N,
+                        )
+                        tl.store(
+                            Weights
+                            + bank_base
+                            + head[:, None] * TILE_N
+                            + inner[None, :],
+                            prob.to(tl.bfloat16),
+                        )
                     _sync_vc(bank, 4, False)
 
                     # Staged[bank] was already consumed by Cube before cv(bank, 2).
@@ -1804,89 +1947,20 @@ def _sharedkv_fp8_requests_kernel(
                         prev_tflag = tflag
 
                 if not IS_SPLIT:
-                    last_bank = (tasks - 1) & 1
-                    _sync_cv(last_bank, 6, True, False)
-                    last_pv = (pid * 2 + last_bank).to(tl.int64) * _HEADS * _HEAD_DIM
-                    p_first = (prev_tflag & 2) != 0
-                    p_last = (prev_tflag & 4) != 0
-                    alpha_v, beta_v, scale_v, _ = _compute_lse_weights(
+                    _requests_vec_deferred_fold(
+                        Partial,
+                        Acc,
+                        Out,
+                        pid,
+                        (tasks - 1) & 1,
+                        1,
+                        prev_req,
+                        prev_tflag,
                         run_lse,
                         prev_lse,
                         sink_clamped,
                         sink_floor,
                         sink_keep,
-                        p_first,
-                    )
-                    _fold_pv_gm_bf16(
-                        Partial,
-                        Acc,
-                        Out,
-                        prev_req,
-                        last_pv,
                         acc_base,
                         head_base,
-                        alpha_v,
-                        beta_v,
-                        scale_v,
-                        p_first,
-                        p_last,
                     )
-
-
-# --- Kernel 3: Split-K online-softmax merge ---
-
-
-@triton.jit
-def _sharedkv_fp8_merge_partitions_kernel(
-    PartValues,
-    PartLse,
-    PartitionOffsets,
-    PartitionCounts,
-    Sinks,
-    Out,
-    MAX_PARTS: tl.constexpr,
-    MERGE_HEADS: tl.constexpr,
-):
-    """Numerically stable merge of BF16 split-K partitions + attention sinks."""
-    req = tl.program_id(0)
-    head = tl.program_id(1) * MERGE_HEADS + tl.arange(0, MERGE_HEADS)
-    col = tl.arange(0, _HEAD_DIM)
-    base_part = tl.load(PartitionOffsets + req)
-    count = tl.load(PartitionCounts + req)
-    sink_val = tl.load(Sinks + head)
-    sink_clamped = tl.minimum(sink_val, 1e30)
-    sink_floor = tl.maximum(sink_clamped, -1e30)
-    sink_keep = (sink_val != float("inf")).to(tl.float32)
-
-    # Vectorized Pass 1: load all partition LSEs in one contiguous block.
-    p_idx = tl.arange(0, MAX_PARTS)
-    p_mask = p_idx < count
-    all_lse = tl.load(
-        PartLse + (base_part + p_idx[:, None]).to(tl.int64) * _HEADS + head[None, :],
-        mask=p_mask[:, None],
-        other=-float("inf"),
-    )
-    safe_max = tl.maximum(tl.max(all_lse, axis=0), sink_floor)
-    acc = tl.zeros((MERGE_HEADS, _HEAD_DIM), tl.float32)
-    denom = tl.exp(sink_clamped - safe_max)
-    for idx in range(count):
-        part = (base_part + idx).to(tl.int64)
-        p_lse = tl.load(PartLse + part * _HEADS + head)
-        scale = tl.exp(p_lse - safe_max)
-        p_val = tl.load(
-            PartValues
-            + part * _HEADS * _HEAD_DIM
-            + head[:, None] * _HEAD_DIM
-            + col[None, :]
-        ).to(tl.float32)
-        acc += p_val * scale[:, None]
-        denom += scale
-    inv_d = sink_keep / (denom + 1e-30)
-    value = acc * inv_d[:, None]
-    tl.store(
-        Out
-        + req.to(tl.int64) * _HEADS * _HEAD_DIM
-        + head[:, None] * _HEAD_DIM
-        + col[None, :],
-        value.to(tl.bfloat16),
-    )

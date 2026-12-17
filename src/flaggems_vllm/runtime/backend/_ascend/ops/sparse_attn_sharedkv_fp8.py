@@ -47,11 +47,13 @@ from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
     has_sharedkv_fp8_ops,
 )
 from flaggems_vllm.runtime.backend._ascend.ops.sparse_attn_sharedkv_fp8_kernels import (
+    _HEAD_DIM,
+    _HEADS,
     HEAD_DIM,
     HEADS,
     PAGE,
     PAGE_STRIDE,
-    _sharedkv_fp8_merge_partitions_kernel,
+    _load_sink_params,
     _sharedkv_fp8_requests_kernel,
     _sharedkv_fp8_window_kernel,
 )
@@ -242,6 +244,70 @@ def _schedule_partitions_kernel(
     tl.store(
         TaskCounts + lanes,
         base_load + tl.where(lanes < rem, 1, 0),
+    )
+
+
+@triton.jit
+def _sharedkv_fp8_merge_partitions_kernel(
+    PartValues,
+    PartLse,
+    PartitionOffsets,
+    PartitionCounts,
+    Sinks,
+    Out,
+    MAX_PARTS: tl.constexpr,
+    MERGE_HEADS: tl.constexpr,
+):
+    """Numerically stable merge of BF16 split-K partitions + attention sinks."""
+    req = tl.program_id(0)
+    head = tl.program_id(1) * MERGE_HEADS + tl.arange(0, MERGE_HEADS)
+    col = tl.arange(0, _HEAD_DIM)
+    base_part = tl.load(PartitionOffsets + req)
+    count = tl.load(PartitionCounts + req)
+    sink_clamped, sink_floor, sink_keep = _load_sink_params(Sinks, head)
+
+    # Vectorized Pass 1: compute normalized partition weights outside the loop
+    # so Pass 2 avoids both the zero-fill of acc and the final [H, D] rescale.
+    p_idx = tl.arange(0, MAX_PARTS)
+    p_mask = p_idx < count
+    all_lse = tl.load(
+        PartLse + (base_part + p_idx[:, None]).to(tl.int64) * _HEADS + head[None, :],
+        mask=p_mask[:, None],
+        other=-float("inf"),
+    )
+    safe_max = tl.maximum(tl.max(all_lse, axis=0), sink_floor)
+    denom = tl.exp(sink_clamped - safe_max) + tl.sum(
+        tl.exp(all_lse - safe_max[None, :]), axis=0
+    )
+    inv_d = sink_keep / (denom + 1e-30)
+
+    part0 = base_part.to(tl.int64)
+    w0 = tl.exp(tl.load(PartLse + part0 * _HEADS + head) - safe_max) * inv_d
+    acc = (
+        tl.load(
+            PartValues
+            + part0 * _HEADS * _HEAD_DIM
+            + head[:, None] * _HEAD_DIM
+            + col[None, :]
+        ).to(tl.float32)
+        * w0[:, None]
+    )
+    for idx in range(1, count):
+        part = (base_part + idx).to(tl.int64)
+        w = tl.exp(tl.load(PartLse + part * _HEADS + head) - safe_max) * inv_d
+        p_val = tl.load(
+            PartValues
+            + part * _HEADS * _HEAD_DIM
+            + head[:, None] * _HEAD_DIM
+            + col[None, :]
+        ).to(tl.float32)
+        acc += p_val * w[:, None]
+    tl.store(
+        Out
+        + req.to(tl.int64) * _HEADS * _HEAD_DIM
+        + head[:, None] * _HEAD_DIM
+        + col[None, :],
+        acc.to(tl.bfloat16),
     )
 
 
@@ -466,6 +532,14 @@ def plan(
     elif max_tokens <= WIDE_BLOCK_N:
         # Short compressed prefixes fit in one 256-token tile: zero Split-K/merge.
         tile_n = WIDE_BLOCK_N
+    elif (
+        batch <= SPLIT_K_MAX_BATCH
+        and batch * -(-max_tokens // BLOCK_N) > PROGRAM_LIMIT
+        and batch * -(-max_tokens // WIDE_BLOCK_N) <= PROGRAM_LIMIT
+    ):
+        # Single-wave split-K at 256 tokens eliminates a second AIC wave and cuts
+        # partition count and merge traffic by ~40%.
+        tile_n = WIDE_BLOCK_N
     else:
         tile_n = BLOCK_N
     schedule = DecodeSchedule(
@@ -520,7 +594,6 @@ def _dispatch(
             if schedule.batch % schedule.programs == 0
             else 0
         )
-        use_db_l1 = (tile_n <= BLOCK_N) and (const_steps != 1)
         _sharedkv_fp8_window_kernel[(schedule.programs,)](
             q,
             win_i64,
@@ -549,7 +622,6 @@ def _dispatch(
             SCRATCH_COLS=DEQUANT_SCRATCH_COLS,
             HAS_INDICES=schedule.has_indices,
             SINGLE_POOL=single_pool,
-            USE_DB_L1=use_db_l1,
             **_SHAREDKV_LAUNCH_OPTIONS,
         )
         return out

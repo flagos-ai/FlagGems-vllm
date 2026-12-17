@@ -131,20 +131,7 @@ def has_dense_mla_ops() -> bool:
 
 @functools.lru_cache(maxsize=1)
 def has_sparse_mla_ops() -> bool:
-    custom_ops = _load_ascend_custom_ops()
-    if custom_ops is None or not has_triton_tle_attrs(
-        ("dsa.ascend.rint", "dsa.ascend.mmad_l1")
-    ):
-        return False
-    try:
-        required = (
-            custom_ops.QUANT_MODE_NO_QUANT,
-            custom_ops.QUANT_MODE_DEQF16,
-            custom_ops.fixpipe_l0c2gm,
-        )
-    except AttributeError:
-        return False
-    return all(op is not None for op in required)
+    return has_dense_mla_ops()
 
 
 @functools.lru_cache(maxsize=1)

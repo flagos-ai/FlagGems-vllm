@@ -33,6 +33,8 @@ from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa:
     LAUNCH_OPTIONS,
     QUANT_MODE_DEQF16,
     QUANT_MODE_NO_QUANT,
+    TILE_PIPE_FIX,
+    TILE_PIPE_M,
     TILE_PIPE_MTE1,
     TILE_PIPE_MTE2,
     _quantize_s8_rint,
@@ -350,16 +352,131 @@ def _cube_copy_kr_ws_chunk(KR_ws, kr_l1, kr_ws_base, ch: tl.constexpr):
 
 @triton.jit
 def _window_mmad_l1(
-    a_l1, b_l1, accumulator, TRANSPOSE_B: tl.constexpr, INIT: tl.constexpr
+    a_l1,
+    b_l1,
+    accumulator,
+    M: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    IS_INT8: tl.constexpr,
+    TRANSPOSE_B: tl.constexpr,
+    INIT: tl.constexpr,
 ):
-    return tle.dsa.ascend.mmad_l1(
-        tle.dsa.to_tensor(a_l1, writable=False),
-        tle.dsa.to_tensor(b_l1, writable=False),
-        tle.dsa.to_tensor(accumulator, writable=True),
-        init=INIT,
-        transpose_b=TRANSPOSE_B,
-        keep_l0c=True,
-    )
+    """Packed 4D NZ L1 matmul via LoadData + merged ascend_mmad with L0 ping-pong."""
+    C0: tl.constexpr = 32 if IS_INT8 else 16
+    M_BLOCKS: tl.constexpr = M // 16
+    N_BLOCKS: tl.constexpr = N // 16
+    K_BLOCKS: tl.constexpr = K // C0
+    MAX_MN: tl.constexpr = M_BLOCKS if M_BLOCKS >= N_BLOCKS else N_BLOCKS
+    HALF_CHUNK: tl.constexpr = 64 // MAX_MN
+    CHUNK: tl.constexpr = K_BLOCKS if K_BLOCKS < HALF_CHUNK else HALF_CHUNK
+    STEPS: tl.constexpr = K_BLOCKS // CHUNK
+    BASE_EV: tl.constexpr = 4
+
+    a_r = tle.dsa.to_tensor(a_l1, writable=False)
+    b_r = tle.dsa.to_tensor(b_l1, writable=False)
+
+    tle.dsa.tile_set_flag(TILE_PIPE_FIX, TILE_PIPE_M, BASE_EV)
+    tle.dsa.tile_wait_flag(TILE_PIPE_FIX, TILE_PIPE_M, BASE_EV)
+    tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
+
+    for step in tl.static_range(0, STEPS):
+        if step >= 2:
+            tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV + (step & 1))
+        for row in tl.static_range(0, M_BLOCKS):
+            tle_raw.call(
+                "ascend_load_data_l12l0a",
+                (step & 1) * 32768 + row * CHUNK * 512,
+                a_r,
+                step * CHUNK * M_BLOCKS + row,
+                0,
+                M_BLOCKS,
+                False,
+                CHUNK,
+                0,
+                0,
+            )
+        if TRANSPOSE_B:
+            tle_raw.call(
+                "ascend_load_data_l12l0b",
+                (step & 1) * 32768,
+                b_r,
+                step * CHUNK * N_BLOCKS,
+                0,
+                1,
+                False,
+                N_BLOCKS * CHUNK,
+                0,
+                0,
+            )
+        else:
+            for col in tl.static_range(0, CHUNK):
+                tle_raw.call(
+                    "ascend_load_data_l12l0b_transpose",
+                    (step & 1) * 32768 + col * N_BLOCKS * 512,
+                    b_r,
+                    step * CHUNK + col,
+                    N // 32,
+                    K_BLOCKS,
+                    1,
+                    0,
+                    0,
+                )
+        tle.dsa.tile_set_flag(TILE_PIPE_MTE1, TILE_PIPE_M, BASE_EV + (step & 1))
+        tle.dsa.tile_wait_flag(TILE_PIPE_MTE1, TILE_PIPE_M, BASE_EV + (step & 1))
+        if IS_INT8:
+            acc_t = tle_raw.call(
+                "ascend_mmad",
+                (step & 1) * 32768,
+                (step & 1) * 32768,
+                M,
+                N,
+                CHUNK * C0,
+                False,
+                0,
+                False,
+                False,
+                False,
+                0,
+                False,
+                False,
+                INIT and (step == 0),
+                in_dtype=tl.int8,
+                out=tle.dsa.to_tensor(accumulator, writable=True),
+            )
+        else:
+            acc_t = tle_raw.call(
+                "ascend_mmad",
+                (step & 1) * 32768,
+                (step & 1) * 32768,
+                M,
+                N,
+                CHUNK * C0,
+                False,
+                0,
+                False,
+                False,
+                False,
+                0,
+                False,
+                False,
+                INIT and (step == 0),
+                in_dtype=tl.bfloat16,
+                out=tle.dsa.to_tensor(accumulator, writable=True),
+            )
+        tle.dsa.to_buffer(acc_t, bind_buffer=accumulator)
+        if STEPS >= 2:
+            tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV + (step & 1))
+
+    if STEPS >= 2:
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV + 1)
+    else:
+        tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
+        tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_MTE1, BASE_EV)
+    tle.dsa.tile_set_flag(TILE_PIPE_M, TILE_PIPE_FIX, BASE_EV)
+    tle.dsa.tile_wait_flag(TILE_PIPE_M, TILE_PIPE_FIX, BASE_EV)
 
 
 @triton.jit
@@ -411,11 +528,14 @@ def _cube_qk_window_n(
             k_l1, [ch * 16, 0, 0, 0], [16, 8, 16, 32], [1, 1, 1, 1]
         )
         if DB_L0C and (ch & 1) == 0:
-            c_fix = _window_mmad_l1(q_l1, k_tile, c_l0_0, True, True)
+            _window_mmad_l1(q_l1, k_tile, c_l0_0, M, 512, 128, True, True, True)
+            c_fix = tle.dsa.to_tensor(c_l0_0, writable=False)
         elif DB_L0C:
-            c_fix = _window_mmad_l1(q_l1, k_tile, c_l0_1, True, True)
+            _window_mmad_l1(q_l1, k_tile, c_l0_1, M, 512, 128, True, True, True)
+            c_fix = tle.dsa.to_tensor(c_l0_1, writable=False)
         else:
-            c_fix = _window_mmad_l1(q_l1, k_tile, c_l0, True, True)
+            _window_mmad_l1(q_l1, k_tile, c_l0, M, 512, 128, True, True, True)
+            c_fix = tle.dsa.to_tensor(c_l0, writable=False)
 
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
@@ -440,11 +560,14 @@ def _cube_qk_window_n(
                 kr_l1, [ch * 4, 0, 0, 0], [4, 8, 16, 16], [1, 1, 1, 1]
             )
             if DB_L0C and (ch & 1) == 0:
-                r_fix = _window_mmad_l1(qr_l1, kr_tile, r_l0_0, True, True)
+                _window_mmad_l1(qr_l1, kr_tile, r_l0_0, M, 64, 128, False, True, True)
+                r_fix = tle.dsa.to_tensor(r_l0_0, writable=False)
             elif DB_L0C:
-                r_fix = _window_mmad_l1(qr_l1, kr_tile, r_l0_1, True, True)
+                _window_mmad_l1(qr_l1, kr_tile, r_l0_1, M, 64, 128, False, True, True)
+                r_fix = tle.dsa.to_tensor(r_l0_1, writable=False)
             else:
-                r_fix = _window_mmad_l1(qr_l1, kr_tile, r_l0, True, True)
+                _window_mmad_l1(qr_l1, kr_tile, r_l0, M, 64, 128, False, True, True)
+                r_fix = tle.dsa.to_tensor(r_l0, writable=False)
             tle_raw.call(
                 "ascend_fixpipe_l0c2gm",
                 R + c_base + ch * (M * 128),
@@ -608,7 +731,6 @@ def _cube_pv_single_n(
 
     for nt in tl.static_range(0, PV_NT):
         acc_buf = c_l0_0 if nt % 2 == 0 else c_l0_1
-        acc = tle.dsa.to_tensor(acc_buf, writable=True)
         for kt in tl.static_range(0, ACTIVE):
             p_tile = tle.dsa.subview(
                 p_l1, [kt * 4, 0, 0, 0], [4, M // 16, 16, 32], [1, 1, 1, 1]
@@ -619,17 +741,11 @@ def _cube_pv_single_n(
                 [PV_N // 32, 8, 16, 32],
                 [1, 1, 1, 1],
             )
-            acc = tle.dsa.ascend.mmad_l1(
-                tle.dsa.to_tensor(p_tile, writable=False),
-                tle.dsa.to_tensor(v_tile, writable=False),
-                acc,
-                init=kt == 0,
-                keep_l0c=True,
-            )
+            _window_mmad_l1(p_tile, v_tile, acc_buf, M, 128, PV_N, True, False, kt == 0)
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
             pv_gm_ptr + nt * PV_N,
-            acc,
+            tle.dsa.to_tensor(acc_buf, writable=False),
             PV_N,
             M,
             M,
