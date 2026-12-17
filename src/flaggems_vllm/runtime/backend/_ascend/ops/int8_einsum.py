@@ -26,7 +26,6 @@ from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
 _REQUIRED_TLE_FEATURES = (
     "dsa.alloc",
     "dsa.subview",
-    "dsa.to_buffer",
     "dsa.to_tensor",
     "dsa.tile_set_flag",
     "dsa.tile_wait_flag",
@@ -37,6 +36,7 @@ _REQUIRED_TLE_ATTRS = (
     *_REQUIRED_TLE_FEATURES,
     "dsa.ascend.L1",
     "dsa.ascend.L0C",
+    "dsa.ascend.nd2nz",
 )
 
 
@@ -54,13 +54,10 @@ def _native_cube_ops_available() -> bool:
     if not has_triton_tle_attrs(_REQUIRED_TLE_ATTRS):
         return False
     try:
-        from triton.experimental.tle.language.dsa.ascend import (
-            custom_ops as ascend_ops,
-        )
+        from triton.experimental.tle.language.dsa.ascend import custom_ops as ascend_ops
 
         required = (
             ascend_ops.QUANT_MODE_NO_QUANT,
-            ascend_ops.data_copy_gm2l1_nd2nz,
             ascend_ops.fixpipe_l0c2gm,
         )
     except (ImportError, AttributeError, RuntimeError):

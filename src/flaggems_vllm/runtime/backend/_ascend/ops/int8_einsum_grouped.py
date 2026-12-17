@@ -113,63 +113,11 @@ def _copy_chunk_to_l1(
     if TRANSPOSED:
         # Computing Y @ X^T puts the N tile on L0A and the M tile on L0B so
         # each sub-vector consumes one weight scale block along its inner axis.
-        a_tensor = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            ya,
-            1,
-            BN,
-            _L1_CHUNK_K,
-            0,
-            K_DIM,
-            BN,
-            1,
-            0,
-            out=tle.dsa.to_tensor(a_l1, writable=True),
-        )
-        tle.dsa.to_buffer(a_tensor, bind_buffer=a_l1)
-        b_tensor = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            xa,
-            1,
-            actual_rows.to(tl.uint16),
-            _L1_CHUNK_K,
-            0,
-            X_STRIDE_B,
-            BM,
-            1,
-            0,
-            out=tle.dsa.to_tensor(b_l1, writable=True),
-        )
-        tle.dsa.to_buffer(b_tensor, bind_buffer=b_l1)
+        tle.dsa.ascend.nd2nz(ya, a_l1, BN, _L1_CHUNK_K, src_stride=K_DIM)
+        tle.dsa.ascend.nd2nz(xa, b_l1, actual_rows, _L1_CHUNK_K, src_stride=X_STRIDE_B)
     else:
-        a_tensor = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            xa,
-            1,
-            actual_rows.to(tl.uint16),
-            _L1_CHUNK_K,
-            0,
-            X_STRIDE_B,
-            BM,
-            1,
-            0,
-            out=tle.dsa.to_tensor(a_l1, writable=True),
-        )
-        tle.dsa.to_buffer(a_tensor, bind_buffer=a_l1)
-        b_tensor = tle_raw.call(
-            "ascend_data_copy_gm2l1_nd2nz",
-            ya,
-            1,
-            BN,
-            _L1_CHUNK_K,
-            0,
-            K_DIM,
-            BN,
-            1,
-            0,
-            out=tle.dsa.to_tensor(b_l1, writable=True),
-        )
-        tle.dsa.to_buffer(b_tensor, bind_buffer=b_l1)
+        tle.dsa.ascend.nd2nz(xa, a_l1, actual_rows, _L1_CHUNK_K, src_stride=X_STRIDE_B)
+        tle.dsa.ascend.nd2nz(ya, b_l1, BN, _L1_CHUNK_K, src_stride=K_DIM)
 
 
 @triton.jit
@@ -199,12 +147,10 @@ def _cube_mmad_chunk4(
             transpose_b=True,
             keep_l0c=True,
         )
-        tle.dsa.to_buffer(result, bind_buffer=acc)
-        c_fix = tle.dsa.to_tensor(acc, writable=False)
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
             p_ptr + ks * tile_elems,
-            c_fix,
+            result,
             N,
             M,
             M,
@@ -964,6 +910,7 @@ def grouped_int8_einsum(x, xs, y, ys, output):
             CORES=cube_cores,
             enable_auto_bind_sub_block=False,
             disable_auto_inject_block_sync=True,
+            disable_auto_cv_work_space_manage=True,
             enable_legacy_insert_load_store_for_mix_cv=True,
             multibuffer=False,
         )
@@ -1021,6 +968,7 @@ def grouped_int8_einsum(x, xs, y, ys, output):
         CORES=cube_cores,
         enable_auto_bind_sub_block=False,
         disable_auto_inject_block_sync=True,
+        disable_auto_cv_work_space_manage=True,
         enable_legacy_insert_load_store_for_mix_cv=True,
         multibuffer=False,
     )

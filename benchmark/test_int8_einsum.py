@@ -310,9 +310,9 @@ def _verify_ascend_einsum_outputs(x, xs, y, ys, x_bf16, y_bf16):
         ("baseline", _vllm_einsum_bf16_predequantized_wrapper),
     ):
         out = fn(x, xs, y, ys, x_bf16, y_bf16)
-        assert torch.isfinite(out).all(), (
-            f"Ascend int8_einsum {label} produced non-finite output"
-        )
+        assert torch.isfinite(
+            out
+        ).all(), f"Ascend int8_einsum {label} produced non-finite output"
         sample = out[rows][:, :, cols].cpu().float()
         nrms = ((sample - ref).square().mean().sqrt() / ref_rms).item()
         del out
