@@ -11,6 +11,7 @@ against the interface contract of the vLLM kernel.
 import multiprocessing
 import types
 from functools import partial
+from typing import NamedTuple, Optional
 
 import pytest
 import torch
@@ -20,8 +21,41 @@ import flaggems_vllm as gems
 from benchmark import test_kda_recoverssm_verify as bench_module
 from flaggems_vllm.runtime import torch_device_fn
 
-PERF_CASES = bench_module.PERF_CASES
-Case = bench_module.Case
+
+class Case(NamedTuple):
+    name: str
+    lengths: list  # speculative tokens per request, each <= window
+    window: int = 2  # spec_query_len = 1 + num_spec (K3 MTP window: 2..8)
+    heads: int = 12  # per-rank KDA heads (K3: 96 global -> 96/24/48/12 at TP1/2/4/8)
+    head_dim: int = 128  # KDA: keys = values = head_dim (K3 config: 128)
+    lower_bound: Optional[float] = -5.0  # K3 gate_lower_bound; None = softplus path
+    null_requests: tuple = ()  # requests without a checkpoint (NULL_BLOCK_ID)
+
+
+PRODUCTION_CASES = [
+    # Kimi K3 production shapes: window = 1 + num_spec (MTP-1 -> 2, spec-3 -> 4,
+    # max 8), per-rank heads = 96/TP, decode batch up to 256, head_dim 128,
+    # gate_lower_bound -5.0.
+    Case("k3_tp8_mtp1_bs32", [2] * 32, window=2, heads=12),
+    Case("k3_tp8_mtp1_bs128", [2] * 128, window=2, heads=12),
+    Case("k3_tp8_mtp1_bs256", [2] * 256, window=2, heads=12),
+    Case("k3_tp8_spec3_bs32", [4] * 32, window=4, heads=12),
+    Case("k3_tp8_spec3_bs128", [4] * 128, window=4, heads=12),
+    Case("k3_tp8_win8_bs32", [8] * 32, window=8, heads=12),
+    Case("k3_tp4_mtp1_bs64", [2] * 64, window=2, heads=24),
+    Case("k3_tp2_mtp1_bs64", [2] * 64, window=2, heads=48),
+    Case("k3_tp1_mtp1_bs8", [2] * 8, window=2, heads=96),
+    Case("k3_tp1_spec3_bs16", [4] * 16, window=4, heads=96),
+]
+
+EDGE_CASES = [
+    # Functional edge cases, excluded from production performance aggregation.
+    Case("ragged", [8, 3, 6, 1, 8], window=8, heads=12),
+    Case("null_ckpt", [4] * 4, window=4, heads=12, null_requests=(1, 3)),
+    Case("lb_none_small", [2] * 4, window=2, heads=4, lower_bound=None),
+]
+
+PERF_CASES = PRODUCTION_CASES + EDGE_CASES
 
 pytestmark = pytest.mark.skipif(
     not torch_device_fn.is_available(), reason="Accelerator required"

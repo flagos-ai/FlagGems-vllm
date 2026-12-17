@@ -19,8 +19,24 @@ import flaggems_vllm
 from benchmark import test_fused_save_compress_norm as _benchmark
 from flaggems_vllm.runtime import torch_device_fn
 
-SHAPE_IDS = _benchmark.SHAPE_IDS
-SHAPE_TRIPLES = _benchmark.SHAPE_TRIPLES
+BASE_SHAPES = [
+    (1, 1),
+    (8, 8),
+    (512, 128),
+    (1024, 64),
+    (2048, 512),
+    (4096, 1),
+    (8192, 64),
+    (16384, 256),
+    (32768, 512),
+]
+SHAPE_TRIPLES = [
+    (num_tokens, num_reqs, 2 * num_reqs) for num_tokens, num_reqs in BASE_SHAPES
+]
+SHAPE_IDS = [
+    f"t{num_tokens}_r{num_reqs}_b{block_nums}"
+    for num_tokens, num_reqs, block_nums in SHAPE_TRIPLES
+]
 DEVICE = flaggems_vllm.device
 GRAPH_TYPE = getattr(
     torch_device_fn,
@@ -34,7 +50,7 @@ GRAPH_SUPPORTED = (
     and hasattr(torch_device_fn, "graph")
 )
 
-ASCEND_STATE_BLOCK = _benchmark.ASCEND_STATE_BLOCK
+ASCEND_STATE_BLOCK = 32
 
 ASCEND_BASELINE = (
     _benchmark._get_baseline_op() if flaggems_vllm.vendor_name == "ascend" else None
