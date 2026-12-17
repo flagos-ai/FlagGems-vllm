@@ -36,16 +36,27 @@ TOPK_SOFTPLUS_SQRT_SHAPES = [
 
 def native():
     """Resolve vLLM's native topk_hash_softplus_sqrt kernel; None if unavailable.
-    Mirrors the HAS_VLLM probe in the pytest benchmark: this baseline is only
-    meaningful when the real vLLM CUDA kernel is importable, not the pure
-    PyTorch fallback reference used there when vLLM is absent.
+
+    A successful Python import does not guarantee the underlying CUDA
+    custom op torch.ops._moe_C.topk_softplus_sqrt has been compiled into
+    the current vllm install (the Python source and the compiled .so can
+    be out of sync). Probe for it at runtime too, mirroring
+    tests/test_topk_softplus_sqrt.py's _detect_vllm_topk_kernel(), so the
+    collector skips cleanly instead of hitting an error mid-call.
     """
     try:
         mod = importlib.import_module("vllm._custom_ops")
     except ImportError:
         return None
     op = getattr(mod, "topk_hash_softplus_sqrt", None)
-    return op if callable(op) else None
+    if not callable(op):
+        return None
+    try:
+        if not hasattr(torch.ops._moe_C, "topk_softplus_sqrt"):
+            return None
+    except Exception:
+        return None
+    return op
 
 
 def grid():
@@ -82,8 +93,8 @@ def build_inputs(binding, dtype, device):
         correction_bias,
     )
     kwargs = {
-        "input_ids": None,
-        "tid2eid": None,
+        "input_tokens": None,
+        "hash_indices_table": None,
     }
     return args, kwargs
 

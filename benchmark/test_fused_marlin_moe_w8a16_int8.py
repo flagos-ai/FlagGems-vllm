@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -52,15 +55,24 @@ from flaggems_vllm.ops.fused_marlin_moe import QUANT_TYPE_UINT8B128, fused_marli
 
 from . import base
 
+_VLLM_INT8_W8A16_QUANT_CONFIG = None
+if (
+    HAS_VLLM_FUSED_EXPERTS
+    and "quant_config" in inspect.signature(vllm_fused_experts).parameters
+):
+    from vllm.model_executor.layers.fused_moe.config import (
+        int8_w8a16_moe_quant_config as _VLLM_INT8_W8A16_QUANT_CONFIG,
+    )
+
 
 def is_supported_device():
+    if flaggems_vllm.fused_marlin_moe is fused_marlin_moe:
+        return False
     if flaggems_vllm.vendor_name == "hygon":
         return True
-    if flaggems_vllm.device != "cuda":
+    if flaggems_vllm.vendor_name != "nvidia" or flaggems_vllm.device != "cuda":
         return False
-    major, minor = torch.cuda.get_device_capability()
-    sm_version_num = major * 10 + minor
-    return sm_version_num >= 90 and sm_version_num < 100
+    return torch.cuda.get_device_capability()[0] == 9
 
 
 SUPPORTED_DEVICE = is_supported_device()
@@ -128,7 +140,10 @@ def _hygon_ensure_vllm_expert_offset_int64(weights):
     kernel only; the installed package is not modified.
     """
     global _HYGON_ADDRESS_PATCH
-    if _HYGON_ADDRESS_PATCH is not None and _HYGON_ADDRESS_PATCH["address_patch"]:
+    if _HYGON_ADDRESS_PATCH is not None and (
+        _HYGON_ADDRESS_PATCH["address_patch"]
+        or _HYGON_ADDRESS_PATCH.get("already_int64")
+    ):
         return _HYGON_ADDRESS_PATCH
     required = any(
         sum((size - 1) * stride for size, stride in zip(w.shape, w.stride()))
@@ -151,7 +166,11 @@ def _hygon_ensure_vllm_expert_offset_int64(weights):
     original = module.fused_moe_kernel.src
     before = "off_experts = tl.load(expert_ids_ptr + pid_m)"
     after = before + ".to(tl.int64)"
-    if original.count(before) != 1 or after in original:
+    if after in original:
+        _HYGON_ADDRESS_PATCH = dict(address_patch=False, already_int64=True)
+        print("HYGON_VLLM_ADDRESS", _HYGON_ADDRESS_PATCH, flush=True)
+        return _HYGON_ADDRESS_PATCH
+    if original.count(before) != 1:
         raise RuntimeError(
             "Unexpected vLLM source; review the address fix before benchmarking"
         )
@@ -238,7 +257,7 @@ def _make_hygon_weights(num_experts, hidden_size, intermediate_size, dtype):
 
 def _hygon_verify(op_name, config, inputs, w1_ref, w2_ref):
     """Check both implementations against the fp32 reference before timing."""
-    (hidden_states, _, _, _, _, _, _, _, _, topk_weights, topk_ids) = inputs
+    hidden_states, _, _, _, _, _, _, _, _, topk_weights, topk_ids = inputs
     expected = _hygon_reference(hidden_states, w1_ref, w2_ref, topk_weights, topk_ids)
     checks = (
         ("flaggems", _gems_call_int8(*inputs)),
@@ -287,10 +306,19 @@ class FusedMarlinMoEW8A16INT8Benchmark(base.Benchmark):
     Sister of FusedMarlinMoEW4A16INT4Benchmark (W4A16 INT4).
     """
 
+    DEFAULT_SHAPE_DESC = "M, E, K, N, topk"
+
     def __init__(self, op_name, torch_op, dtypes):
         super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
 
     def set_shapes(self, shape_file_path=None):
+        if (
+            shape_file_path
+            and Path(shape_file_path).resolve()
+            != Path(__file__).with_name("core_shapes.yaml").resolve()
+        ):
+            return super().set_shapes(shape_file_path)
+        self.shape_desc = self.DEFAULT_SHAPE_DESC
         self.shapes = [
             (tokens, experts, hidden, intermediate, topk)
             for experts, hidden, intermediate, topk in (
@@ -323,13 +351,6 @@ class FusedMarlinMoEW8A16INT8Benchmark(base.Benchmark):
         weights = None
         for config in self.shapes:
             num_tokens, num_experts, hidden_size, intermediate_size, top_k = config
-            if num_tokens * top_k > 16384:
-                # The Hygon kernel allocates route workspaces of O(E * routes).
-                print(
-                    f"Skipping {config}: Hygon fused Marlin MoE supports at "
-                    "most 16384 routes"
-                )
-                continue
             next_geometry = (num_experts, hidden_size, intermediate_size)
             if geometry != next_geometry:
                 # Drop the previous geometry's tensors before allocating the new
@@ -475,6 +496,18 @@ def _vllm_baseline_int8(
     """Baseline: vLLM's CUDA Marlin fused_marlin_moe (NVIDIA) or native INT8
     W8A16 fused_experts (Hygon)."""
     if flaggems_vllm.vendor_name == "hygon":
+        if _VLLM_INT8_W8A16_QUANT_CONFIG is not None:
+            return vllm_fused_experts(
+                hidden_states,
+                w1_q_marlin,
+                w2_q_marlin,
+                topk_weights,
+                topk_ids,
+                quant_config=_VLLM_INT8_W8A16_QUANT_CONFIG(
+                    w1_scale=w1_scale_marlin,
+                    w2_scale=w2_scale_marlin,
+                ),
+            )
         return vllm_fused_experts(
             hidden_states,
             w1_q_marlin,
@@ -513,12 +546,7 @@ def _gems_call_int8(
     topk_ids,
 ):
     """FlagGems' Triton wna16 fused_marlin_moe W8A16."""
-    gems_op = (
-        flaggems_vllm.fused_marlin_moe
-        if flaggems_vllm.vendor_name == "hygon"
-        else fused_marlin_moe
-    )
-    return gems_op(
+    return flaggems_vllm.fused_marlin_moe(
         bias1=None,
         bias2=None,
         quant_type_id=QUANT_TYPE_UINT8B128,
