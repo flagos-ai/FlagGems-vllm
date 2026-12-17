@@ -293,23 +293,25 @@ def _resolve_native(device="cuda"):
     NATIVE_REASONS.clear()
     NATIVE_PROVENANCE.clear()
     dispatch_key = torch._C._dispatch_key_for_device(device_type)
-    extensions, errors = [], []
-    for name in ("vllm._C_stable_libtorch", "vllm._C"):
+    extensions, bootstrap_modules, errors = [], [], []
+    # The leaf baselines load vLLM custom operators through this module. Some
+    # vendor wheels do not ship the CUDA-only ``vllm._C`` module, while their
+    # backend extension still registers ``torch.ops._C`` operators correctly.
+    for name in ("vllm._custom_ops", "vllm._C_stable_libtorch", "vllm._C"):
         try:
             module = importlib.import_module(name)
             origin = getattr(module, "__file__", None)
             if not origin:
                 origin = getattr(getattr(module, "__spec__", None), "origin", None)
-            if not origin:
-                raise ValueError(f"{name}: compiled extension provenance is unverified")
-            binary = Path(origin).resolve()
-            if binary.suffix not in (".so", ".pyd", ".dylib"):
-                raise ValueError(f"{name} is not a compiled extension")
-            digest = hashlib.sha256()
-            with binary.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            extensions.append({"path": str(binary), "sha256": digest.hexdigest()})
+            if origin and Path(origin).suffix in (".so", ".pyd", ".dylib"):
+                binary = Path(origin).resolve()
+                digest = hashlib.sha256()
+                with binary.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                extensions.append({"path": str(binary), "sha256": digest.hexdigest()})
+            else:
+                bootstrap_modules.append({"module": name, "origin": origin})
         except Exception as exc:
             errors.append(f"{name}: {type(exc).__name__}: {exc}")
     for fmt, name in LEAF_NAMES.items():
@@ -321,7 +323,7 @@ def _resolve_native(device="cuda"):
         }
         NATIVE_PROVENANCE[fmt] = identity
         try:
-            if not extensions:
+            if not extensions and not bootstrap_modules:
                 raise RuntimeError("; ".join(errors))
             op = getattr(torch.ops._C, name).default
             schema = op._schema
@@ -399,6 +401,7 @@ def _resolve_native(device="cuda"):
                 abi=_NATIVE_ABI.get(fmt, "current"),
                 registration=registration,
                 binaries=extensions,
+                bootstrap_modules=bootstrap_modules,
             )
             _NATIVE_OPS[fmt] = op
             NATIVE_REASONS[fmt] = None
