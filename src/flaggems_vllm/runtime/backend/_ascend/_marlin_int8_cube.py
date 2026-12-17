@@ -58,6 +58,7 @@ _REQUIRED_TLE_ATTRS = (
     *_REQUIRED_TLE_FEATURES,
     "dsa.ascend.L1",
     "dsa.ascend.L0C",
+    "dsa.ascend.nd2nz",
 )
 
 _CUBE_WEIGHT_CACHE: WeakTensorKeyDictionary = WeakTensorKeyDictionary()
@@ -75,17 +76,14 @@ def native_int8_cube_available() -> bool:
     if not has_triton_tle_attrs(_REQUIRED_TLE_ATTRS):
         return False
     try:
-        from triton.experimental.tle.language.dsa.ascend import (
-            custom_ops as ascend_ops,
-        )
+        from triton.experimental.tle.language.dsa.ascend import custom_ops as ascend_ops
 
         required = (
             ascend_ops.QUANT_MODE_DEQF16,
-            ascend_ops.data_copy_gm2l1_nd2nz,
             ascend_ops.fixpipe_l0c2gm,
             ascend_ops.load_data_l12l0a,
             ascend_ops.load_data_l12l0b,
-            ascend_ops.mmad_s8,
+            ascend_ops.mmad,
         )
     except (ImportError, AttributeError, RuntimeError):
         return False
@@ -603,37 +601,10 @@ def _copy_moe_chunk_to_l1(
 ):
     k64 = tl.full((), 0, tl.int64) + k_dim
     n64 = tl.full((), 0, tl.int64) + n_dim
-    k_u16 = (tl.full((), 0, tl.int32) + k_dim).to(tl.uint16)
     xa = AQ + row_start.to(tl.int64) * k64 + k_off
     wa = WQ + ((expert64 * n64 + col) * k64 + k_off + weight_offset)
-    a_tensor = tle_raw.call(
-        "ascend_data_copy_gm2l1_nd2nz",
-        xa,
-        1,
-        actual_rows.to(tl.uint16),
-        L1_CHUNK_K,
-        0,
-        k_u16,
-        BM,
-        1,
-        0,
-        out=tle.dsa.to_tensor(a_l1, writable=True),
-    )
-    tle.dsa.to_buffer(a_tensor, bind_buffer=a_l1)
-    b_tensor = tle_raw.call(
-        "ascend_data_copy_gm2l1_nd2nz",
-        wa,
-        1,
-        BN,
-        L1_CHUNK_K,
-        0,
-        k_u16,
-        BN,
-        1,
-        0,
-        out=tle.dsa.to_tensor(b_l1, writable=True),
-    )
-    tle.dsa.to_buffer(b_tensor, bind_buffer=b_l1)
+    tle.dsa.ascend.nd2nz(xa, a_l1, actual_rows, L1_CHUNK_K, src_stride=k_dim)
+    tle.dsa.ascend.nd2nz(wa, b_l1, BN, L1_CHUNK_K, src_stride=k_dim)
 
 
 @triton.jit
@@ -691,7 +662,7 @@ def _cube_mmad_chunk_deqf16(
         else:
             acc = c_l0_0
         res = tle_raw.call(
-            "ascend_mmad_s8",
+            "ascend_mmad",
             offset,
             offset,
             BM,
@@ -706,6 +677,7 @@ def _cube_mmad_chunk_deqf16(
             False,
             False,
             True,
+            in_dtype=tl.int8,
             out=tle.dsa.to_tensor(acc, writable=True),
         )
         tle.dsa.to_buffer(res, bind_buffer=acc)
