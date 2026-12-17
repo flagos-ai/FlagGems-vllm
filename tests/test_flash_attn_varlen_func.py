@@ -522,8 +522,9 @@ def test_flash_attn_varlen_func_swap_qg(
 @pytest.mark.flash_attn_varlen_func
 @pytest.mark.skipif(vendor_name != "ascend", reason="Ascend paged attention")
 @pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("softcap", [0.0, 1.5])
 @torch.inference_mode()
-def test_ascend_paged_alibi_softcap(causal):
+def test_ascend_paged_alibi_softcap(causal, softcap):
     # Different slopes per query head and per batch catch GQA indexing errors.
     utils.init_seed(1234567890)
     slopes = torch.tensor([[0.0, 0.1], [0.2, 0.3]], device=device)
@@ -540,7 +541,7 @@ def test_ascend_paged_alibi_softcap(causal):
         max_seqlen_q=3,
         max_seqlen_k=19,
         block_table=pages,
-        softcap=1.5,
+        softcap=softcap,
         alibi_slopes=slopes,
         causal=causal,
         return_softmax_lse=True,
@@ -549,10 +550,15 @@ def test_ascend_paged_alibi_softcap(causal):
         t.cpu()[pages.cpu().long()].reshape(2, 32, 256)[:, :19].float() for t in (k, v)
     ]
     scores = torch.einsum("bqhd,bkd->bhqk", q.cpu().float().view(2, 3, 2, 256), keys)
-    scores = 1.5 * torch.tanh(scores / (16 * 1.5))
-    scores += attn_bias_from_alibi_slopes(slopes.cpu(), 3, 19, causal)
+    scores *= q.shape[-1] ** -0.5
+    if softcap:
+        scores = softcap * torch.tanh(scores / softcap)
     if causal:
+        # FA2 starts the causal bias at zero, which matters for the returned LSE.
+        scores += slopes.cpu()[:, :, None, None] * torch.arange(19)
         scores.masked_fill_(torch.ones(3, 19, dtype=torch.bool).triu(17), -torch.inf)
+    else:
+        scores += attn_bias_from_alibi_slopes(slopes.cpu(), 3, 19, causal=False)
     ref = torch.einsum("bhqk,bkd->bqhd", scores.softmax(-1), values)
     ref_lse = scores.logsumexp(-1).transpose(0, 1).reshape(2, 6)
     torch.testing.assert_close(

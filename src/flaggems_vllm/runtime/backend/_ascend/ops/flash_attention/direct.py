@@ -935,7 +935,8 @@ def _attention_task_direct(
         score *= SCALE
         if ALIBI is not None:
             if CAUSAL:
-                score += slopes[:, None] * (cols - klen + 1)[None, :].to(tl.float32)
+                # Match FA2's absolute key positions. A constant shift changes LSE.
+                score += slopes[:, None] * cols[None, :].to(tl.float32)
             else:
                 distance = tl.abs(row[:, None] + klen - qlen - cols[None, :])
                 score -= slopes[:, None] * distance.to(tl.float32)
