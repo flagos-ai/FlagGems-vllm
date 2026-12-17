@@ -337,6 +337,17 @@ def check_reference(case):
     try:
         run_reference(case)
     except Exception as exc:
+        if (
+            runtime.device.vendor_name == "enflame"
+            and "logprobs" in case.name
+            and case.k > 255
+            and isinstance(exc, triton.runtime.errors.OutOfResources)
+            and "grid.y" in str(exc)
+        ):
+            return (
+                "enflame GCU grid.y hardware limit 255 rejects "
+                "the vLLM logprob reference launch"
+            )
         # Some Ascend compilers cannot lower vLLM's fp64 -> fp32 conversion.
         # Never suppress a candidate error or a reference value mismatch.
         if not (

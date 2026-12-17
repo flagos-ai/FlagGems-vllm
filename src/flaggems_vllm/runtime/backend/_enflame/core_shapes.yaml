@@ -74,6 +74,28 @@ fused_kimi_k3_mla_kv_concat:
     - [8192, 128, contiguous]
   shape_desc: "T, H, layout"
 
+fused_save_compress_norm:
+  shapes:
+    - [1, 1, 2, 1]
+    - [1, 1, 2, 2]
+    - [8, 8, 16, 1]
+    - [8, 8, 16, 2]
+    - [512, 128, 256, 1]
+    - [512, 128, 256, 2]
+    - [1024, 64, 128, 1]
+    - [1024, 64, 128, 2]
+    - [2048, 512, 1024, 1]
+    - [2048, 512, 1024, 2]
+    - [4096, 1, 2, 1]
+    - [4096, 1, 2, 2]
+    - [8192, 64, 128, 1]
+    - [8192, 64, 128, 2]
+    - [16384, 256, 512, 1]
+    - [16384, 256, 512, 2]
+    - [32768, 512, 1024, 1]
+    - [32768, 512, 1024, 2]
+  shape_desc: "num_tokens, num_reqs, block_nums, compress_ratio"
+
 fused_recurrent_gated_delta_rule:
   shapes:
     - [decode1]

@@ -217,6 +217,15 @@ def test_large_integers_and_repeated_sources(name):
 def test_gather_sampler_output_dataflow(monkeypatch, with_nans, with_logprobs, dtype):
     comm = pytest.importorskip("vllm.distributed.communication_op")
     output_module = pytest.importorskip("vllm.v1.worker.gpu.sample.output")
+    if (
+        runtime.device.vendor_name == "enflame"
+        and dtype == torch.float64
+        and with_logprobs
+    ):
+        pytest.skip(
+            "enflame GCU has no native FP64 support; the FP64 logprobs "
+            "pack path cannot compile on this backend"
+        )
     monkeypatch.setattr(output_module, "SamplerOutput", SamplerOutput)
     # Four ranks, one empty shard, uneven counts, and original request order
     # interleaving the rank-major collective layout.

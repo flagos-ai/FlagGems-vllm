@@ -144,9 +144,14 @@ def _dense_mla_fwd_w8a8_kernel(
         kr = tl.load(KR + kr_row[None, :] + offs_r[:, None], mask=valid_r, other=0.0)
         kr = (kr.to(tl.float32) * ks[None, :]).to(tl.bfloat16)
 
+        # GCU dot operands derived from ALU casts need a warp sync around each dot.
+        tl.debug_barrier()
         qk = tl.dot(q0, k0, out_dtype=tl.float32)
+        tl.debug_barrier()
         qk = tl.dot(q1, k1, qk, out_dtype=tl.float32)
+        tl.debug_barrier()
         qk = tl.dot(qr, kr, qk, out_dtype=tl.float32)
+        tl.debug_barrier()
         scores = qk * SM_SCALE
         valid_score = tl.broadcast_to(valid[None, :], (BH, BK))
         scores = tl.where(valid_score, scores, float("-inf"))
@@ -159,8 +164,11 @@ def _dense_mla_fwd_w8a8_kernel(
         probabilities = tl.where(valid_score, probabilities, 0.0)
         sum_exp = sum_exp * alpha + tl.sum(probabilities, axis=1)
         weighted = probabilities.to(tl.bfloat16)
+        tl.debug_barrier()
         acc0 = tl.dot(weighted, k0.trans(), acc0 * alpha[:, None], out_dtype=tl.float32)
+        tl.debug_barrier()
         acc1 = tl.dot(weighted, k1.trans(), acc1 * alpha[:, None], out_dtype=tl.float32)
+        tl.debug_barrier()
         max_log = next_max
 
     valid_row = max_log != float("-inf")
