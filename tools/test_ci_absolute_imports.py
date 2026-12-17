@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import runpy
 import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = REPO_ROOT / "src/flaggems_vllm"
@@ -159,6 +161,35 @@ class AbsoluteOperatorImportTest(unittest.TestCase):
             ),
             5,
         )
+
+
+class THeadAttentionImportTest(unittest.TestCase):
+    def test_shared_attention_does_not_require_the_aiu_bmm(self):
+        # Import the real package initializer without loading accelerator kernels.
+        root = BACKEND_ROOT / "_thead"
+        prefix = "flaggems_vllm.runtime.backend._thead"
+        modules = {
+            f"{prefix}.{folder}.{path.stem}": Mock()
+            for folder in ("FLA", "ops")
+            for path in (root / folder).glob("*.py")
+        }
+        attention = modules[f"{prefix}.ops.attention"].flash_attn_varlen_func_w8a8_int8
+        bmm = f"{prefix}.ops.bmm_w8a8_int8"
+        for vendor in ("metax", "nvidia", "thead"):
+            for has_mm in (False, True):
+                with self.subTest(vendor=vendor, has_mm=has_mm):
+                    gems = types.SimpleNamespace(vendor_name=vendor)
+                    if has_mm:
+                        gems.mm_w8a8_int8 = object()
+                    enabled = vendor == "thead" and has_mm
+                    modules["flag_gems"] = gems
+                    # A None entry makes even an attempted import fail.
+                    modules[bmm] = Mock() if enabled else None
+                    with patch.dict(sys.modules, modules):
+                        ops = runpy.run_path(str(root / "ops/__init__.py"))
+                    self.assertIs(ops["flash_attn_varlen_func_w8a8_int8"], attention)
+                    self.assertEqual("bmm_w8a8_int8" in ops["__all__"], enabled)
+                    self.assertEqual("bmm_w8a8_int8" in ops, enabled)
 
 
 class CanonicalBackendLoaderTest(unittest.TestCase):

@@ -66,6 +66,7 @@ __all__ = [
     "moe_permute",
     "moe_unpermute",
     "MoEPermuteScratch",
+    "ple_gate",
     "quantize_and_insert_k_cache",
     "run_kda_projection_overlap",
     "SUPPORTED_FP8_DTYPE",
