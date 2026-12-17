@@ -15,6 +15,14 @@
 lora_shrink:
   shape_desc: "tokens, hidden, rank, slices, adapter slots"
 
+from_logits:
+  shape_desc: "logits, cu_num_logits, num_sampled_tokens, max_num_kept, rows_per_request"
+  shapes:
+    - [small_json_decode]
+    - [small_spec4_decode]
+    - [small_json_batch8]
+    - [small_decode_128k]
+
 apply_grammar_bitmask:
   shape_desc: "logits, grammar_req_indices, cu_num_logits, grammar_bitmask, mask_stride, logits_indices, bitmask"
   shapes:

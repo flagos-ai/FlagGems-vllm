@@ -1012,6 +1012,20 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: from_logits
+  description: |
+    Capture the finite-logit support of active sampling rows: compact ascending
+    token ids, full finite counts, and a packed one-bit-per-token mask.
+  for:
+    - from_logits
+  labels:
+    - fused
+    - vLLM
+    - Sampling
+  kind:
+    - NeuralNetwork
+  stages:
+    - alpha: '5.6'
 - id: fused_add_rms_norm
   description: Add two inputs element-wise and apply Root Mean Square Layer Normalization.
   for:
