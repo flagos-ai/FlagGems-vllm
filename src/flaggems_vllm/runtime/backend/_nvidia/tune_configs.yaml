@@ -1541,6 +1541,39 @@ fused_kimi_k3_mla_key_concat_kv_cache_insert:
     num_warps: 4
     num_stages: 1
 
+apply_grammar_bitmask:
+  # BLOCK_SIZE is the logits tile per program and must stay a multiple of 32:
+  # the kernel unpacks one int32 bitmask word per 32 tokens. Large tiles win
+  # when a few masks cover a wide vocabulary; small tiles win when the mask
+  # count already provides parallelism.
+  - META: {BLOCK_SIZE: 256}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 512}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 16
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 4
+    num_stages: 1
+
 # Bad-words keeps semantic tile selection in its host dispatch.  These
 # candidates are reserved for the libtuner integration and only vary launch
 # resources, so autotuning cannot select a tile that changes the dispatch
@@ -2870,4 +2903,31 @@ hc_silu:
     num_stages: 1
   - META: {BLOCK_SIZE: 2048}
     num_warps: 8
+    num_stages: 1
+
+from_logits:
+  # One program scans one output row; BLOCK_SIZE is the vocabulary tile.
+  - META: {BLOCK_SIZE: 1024}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 2048}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 4096}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 4
+    num_stages: 1
+  - META: {BLOCK_SIZE: 8192}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 8
+    num_stages: 1
+  - META: {BLOCK_SIZE: 16384}
+    num_warps: 16
     num_stages: 1

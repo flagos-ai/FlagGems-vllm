@@ -362,6 +362,75 @@ def test_megamoe_fp8_accuracy(monkeypatch):
 
 
 @pytest.mark.megamoe_int8
+def test_megamoe_int8_rejects_isolated_error():
+    from benchmark.test_megamoe import _correctness
+
+    expected = torch.ones((2, 2048), dtype=torch.bfloat16)
+    actual = expected.clone()
+    actual[1, 17] = 1.0625
+    report = _correctness(actual, expected)
+    assert report["relative_l2"] <= 0.005
+    assert report["cosine_similarity"] >= 0.999
+    assert not report["passed"]
+    assert report["mismatched_elements"] == report["mismatched_tokens"] == 1
+    assert report["worst_mismatch"]["token"] == 1
+    assert report["worst_mismatch"]["channel"] == 17
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_rejects_global_drift():
+    from benchmark.test_megamoe import _correctness
+
+    expected = torch.ones((2, 2048), dtype=torch.bfloat16)
+    report = _correctness(expected + 2**-7, expected)
+    assert report["mismatched_elements"] == 0
+    assert report["relative_l2"] > 0.005
+    assert not report["passed"]
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_elementwise_tolerances():
+    from benchmark.test_megamoe import _VLLM_ATOL, _W8A8_RTOL, _correctness
+
+    expected = torch.ones((2, 2048), dtype=torch.float64)
+    expected[0, :2] = torch.tensor([0.0, -1.0])
+    actual = expected.clone()
+    actual[0, 0] = _VLLM_ATOL
+    actual[0, 1] -= _VLLM_ATOL + _W8A8_RTOL
+    assert _correctness(actual, expected)["passed"]
+    assert not _correctness(actual, expected, atol=0.0)["passed"]
+    actual[0, :2] *= 1.0001
+    report = _correctness(actual, expected)
+    assert not report["passed"]
+    assert report["mismatched_elements"] == 2
+    assert report["mismatched_tokens"] == 1
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_finite_and_shape_checks():
+    from benchmark.test_megamoe import _correctness
+
+    zeros = torch.zeros((2, 16))
+    assert _correctness(zeros, zeros)["passed"]
+    tiny = torch.full_like(zeros, 1e-8)
+    assert _correctness(tiny, tiny)["passed"]
+    assert not _correctness(zeros, tiny)["passed"]
+    assert not _correctness(zeros[:1], zeros)["passed"]
+    for value in (float("inf"), float("nan")):
+        invalid = zeros.clone()
+        invalid[0, 0] = value
+        for actual, expected in (
+            (invalid, zeros),
+            (zeros, invalid),
+            (invalid, invalid),
+        ):
+            report = _correctness(actual, expected)
+            assert not report["finite"]
+            assert not report["passed"]
+            assert report["mismatched_elements"] == 1
+
+
+@pytest.mark.megamoe_int8
 @pytest.mark.skipif(not _is_hygon_gfx936(), reason="requires Hygon gfx936")
 def test_megamoe_int8_accuracy():
     """Reuse the shared distributed-test launcher with the W8A8 reference."""
@@ -400,6 +469,7 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (  # noqa: E40
     MegaMoEWeights,
     default_tile_config,
     megamoe_int8,
+    prepare_megamoe_int8,
 )
 from flaggems_vllm.runtime.backend._hygon.mega.megamoe.kernel import (  # noqa: E402
     _local_epoch_barrier,
@@ -535,7 +605,8 @@ def test_megamoe_int8_python_contract():
 def test_hygon_barrier_uses_cooperative_fail_closed_launch():
     from flaggems_vllm.runtime.backend._hygon.mega.megamoe import kernel
 
-    launch_source = inspect.getsource(megamoe_int8)
+    assert "prepare_megamoe_int8" in inspect.getsource(megamoe_int8)
+    launch_source = inspect.getsource(prepare_megamoe_int8)
     publish_source = kernel._publish_epoch.src
     local_barrier_source = kernel._local_epoch_barrier.src
     rank_barrier_source = kernel._rank_epoch_barrier.src
@@ -572,7 +643,7 @@ def test_hygon_barrier_uses_cooperative_fail_closed_launch():
     assert (
         rank_success < rank_barrier_source.rindex("tl.debug_barrier()") < rank_release
     )
-    assert kernel_source.count("if not local_ready:") == 7
+    assert kernel_source.count("if not local_ready:") == 6
     assert kernel_source.count("if not rank_ready:") == 2
 
 
@@ -662,7 +733,9 @@ def test_hygon_local_barrier_preserves_multi_warp_visibility():
         (5, MegaMoETileConfig(32, 128, 128, 64, 32, 4)),
         (64, MegaMoETileConfig(32, 128, 128, 64, 32, 4)),
         (65, MegaMoETileConfig(32, 128, 128, 64, 32, 8)),
-        (512, MegaMoETileConfig(32, 128, 128, 64, 32, 8)),
+        (256, MegaMoETileConfig(32, 128, 128, 64, 32, 8)),
+        (257, MegaMoETileConfig(64, 128, 128, 256, 8, 8)),
+        (512, MegaMoETileConfig(64, 128, 128, 256, 8, 8)),
         (513, MegaMoETileConfig(128, 128, 128, 64, 64, 8)),
         (16384, MegaMoETileConfig(128, 128, 128, 64, 64, 8)),
     ],
@@ -752,7 +825,39 @@ def test_hygon_public_export_smoke():
     from flaggems_vllm.runtime.backend._hygon.ops import megamoe as backend
 
     assert callable(backend.megamoe_int8)
+    assert backend.prepare_megamoe_int8 is prepare_megamoe_int8
     assert flaggems_vllm.megamoe_int8 is backend.megamoe_int8
+
+
+@pytest.mark.megamoe_int8
+def test_hygon_megamoe_input_tile_width():
+    tile = default_tile_config(480)
+    assert tile._input_tile_width(2048) == 256
+    assert tile._input_tile_width(1152) == 128
+    with pytest.raises(ValueError, match="tile.block_q"):
+        tile._input_tile_width(1120)
+
+
+@pytest.mark.megamoe_int8
+def test_hygon_megamoe_prepack_axes():
+    from benchmark.test_megamoe import MODEL_HIDDEN, MODEL_INTERMEDIATE, _make_weights
+
+    h, i = MODEL_HIDDEN, MODEL_INTERMEDIATE
+    gu = torch.randint(-127, 128, (2, 2 * i, h), dtype=torch.int8)
+    down = torch.randint(-127, 128, (2, h, i), dtype=torch.int8)
+    buffers = dict(
+        l1_weight_int8=gu,
+        l2_weight_int8=down,
+        l1_weight_scale=torch.ones(2, 2 * i),
+        l2_weight_scale=torch.ones(2, h),
+    )
+    packed = _make_weights(buffers, "cpu")
+    for w, original in zip(
+        (packed.w1_gate_t, packed.w1_up_t, packed.w2_t), (gu[:, :i], gu[:, i:], down)
+    ):
+        assert w.is_contiguous()
+        assert w.shape == (2, original.shape[-1] // 128, original.shape[1], 128)
+        assert torch.equal(w.transpose(1, 2).reshape_as(original), original)
 
 
 if __name__ == "__main__" and _IS_ACCURACY_WORKER:
