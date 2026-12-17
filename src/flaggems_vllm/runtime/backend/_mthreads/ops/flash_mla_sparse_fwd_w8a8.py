@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
 import hashlib
 import logging
 import math
@@ -21,23 +22,59 @@ from triton.runtime.jit import JITFunction
 
 from flaggems_vllm import runtime
 from flaggems_vllm.utils import libentry, libtuner
-from flaggems_vllm.utils.triton_version_utils import has_triton_tle_attrs
+
+_TLE_PIPELINE_PRIMITIVES = (
+    "gpu.alloc",
+    "gpu.alloc_barrier",
+    "gpu.alloc_barriers",
+    "gpu.barrier_arrive",
+    "gpu.barrier_wait",
+    "gpu.copy",
+    "gpu.local_ptr",
+    "gpu.set_layout",
+    "gpu.warp_specialize",
+    "gpu.wgmma",
+    "gpu.wgmma_wait",
+)
 
 # The general Triton kernel also runs with compilers that lack MUSA TLE.
-HAS_TLE = has_triton_tle_attrs(("gpu",))
-if HAS_TLE:
+try:
+    import triton.experimental.tle as tle_api
     from triton.experimental.tle import language as tle
-else:
+except ImportError:
+    tle_api = None
     tle = None
 
+HAS_TLE = tle_api is not None and tle_api.is_tle_supported(_TLE_PIPELINE_PRIMITIVES)
 try:
-    from triton._C.libtriton import mthreads as musa_compiler
-    from triton.experimental.tle.language.gpu.mthreads.types import MusaSqmmaEncoding
     from triton.tools.tensor_descriptor import TensorDescriptor
 except ImportError:
-    HAS_MODEL1_PIPELINE = False
-else:
-    HAS_MODEL1_PIPELINE = HAS_TLE and has_triton_tle_attrs(("gpu.SlicedEncoding",))
+    TensorDescriptor = None
+
+HAS_MODEL1_PIPELINE = HAS_TLE and TensorDescriptor is not None
+
+# MLIR PassManager failures in libtriton surface as RuntimeError alongside
+# CompilationError and OutOfResources during kernel warmup.
+COMPILE_FALLBACK_ERRORS = (CompilationError, OutOfResources, RuntimeError)
+
+
+def _musa_option_fields() -> set:
+    try:
+        from triton.backends.mthreads.compiler import MUSAOptions
+
+        return {field.name for field in dataclasses.fields(MUSAOptions)}
+    except (ImportError, TypeError):
+        return set()
+
+
+def v32_sqmma_compiler_options() -> dict:
+    """Keep count-minimal [4, 4]/[4, 2] SQMMA warp splits for FP8/BF16 WGMMA chains."""
+    if "disable_sqmma_m_split_preference" in _musa_option_fields():
+        return {"disable_sqmma_m_split_preference": True}
+    return {}
+
+
+V32_SQMMA_OPTIONS = v32_sqmma_compiler_options()
 
 
 # MUSA instructions and layouts
@@ -1111,10 +1148,11 @@ def prepare_persistent_combine(
     groups,
     repair,
     head_groups,
+    tokens=None,
 ):
 
     rows, topk = q.shape[0], indices.shape[-1]
-    tokens = kv.shape[0] * 64
+    tokens = kv.shape[0] * 64 if tokens is None else tokens
     args = (
         partial,
         stats,
@@ -1140,31 +1178,32 @@ def prepare_persistent_combine(
         enable_backend_opt=True,
         enable_llc_opt=True,
     )
-    grid = (rows, 64 // combine_heads, 1)
-    combine_args = args + (
-        combine_heads,
-        None,
-        q,
-        kv,
-        qs,
-        ks,
-        indices,
-        tokens,
-        scale,
-        repair,
-    )
-    try:
-        kernel = combine_persistent_sparse_fp8.warmup(
-            *combine_args, grid=grid, **options
+    if repair is not None:
+        grid = (rows, 64 // combine_heads, 1)
+        combine_args = args + (
+            combine_heads,
+            None,
+            q,
+            kv,
+            qs,
+            ks,
+            indices,
+            tokens,
+            scale,
+            repair,
         )
-        return kernel[grid], combine_args, None
-    except (CompilationError, OutOfResources, RuntimeError) as error:
-        logging.getLogger(__name__).debug(
-            "Sparse FP8 fused combine unavailable: %s", error
-        )
+        try:
+            kernel = combine_persistent_sparse_fp8.warmup(
+                *combine_args, grid=grid, **options
+            )
+            return kernel[grid], combine_args, None
+        except COMPILE_FALLBACK_ERRORS as error:
+            logging.getLogger(__name__).debug(
+                "Sparse FP8 fused combine unavailable: %s", error
+            )
     flags = torch.empty((rows, 1), dtype=torch.int32, device=q.device)
     grid = (rows, 8, 1)
-    options["num_warps"] = 8
+    options["num_warps"] = 4 if rows <= 4 else 8
     combine_args = args + (8, flags, None, None, None, None, None, 0, 0.0, None)
     kernel = combine_persistent_sparse_fp8.warmup(*combine_args, grid=grid, **options)
     return kernel[grid], combine_args, flags
@@ -1173,29 +1212,9 @@ def prepare_persistent_combine(
 # MODEL1 producer and consumer pipelines
 
 
-# The mixed path reuses FP16 operands and crosses SQMMA accumulator layouts.
-# Older FlagTree builds compile it but model1_produce incorrect values.
-if HAS_MODEL1_PIPELINE:
-    _MIXED_PV_SUPPORTED = tl.constexpr(
-        all(
-            getattr(musa_compiler, feature, lambda: False)()
-            for feature in (
-                "supports_tle_sqmma_m16_m_split",
-                "supports_tle_barrier_memory_ordering",
-            )
-        )
-    )
-
-    PV = tl.constexpr(MusaSqmmaEncoding([3, 1], [4, 4], [64, 128, 128]))
-    OROW = tl.constexpr(
-        tle.gpu.SlicedEncoding(1, MusaSqmmaEncoding([3, 1], [4, 4], [64, 128, 128]))
-    )
-    OCOL = tl.constexpr(
-        tle.gpu.SlicedEncoding(0, MusaSqmmaEncoding([3, 1], [4, 4], [64, 128, 128]))
-    )
-else:
-    _MIXED_PV_SUPPORTED = tl.constexpr(False)
-    PV = OROW = OCOL = None
+# Gate the mixed FP8/BF16 SQMMA pipeline on TLE primitive availability via
+# tle_api.is_tle_supported (FlagTree removed legacy supports_tle_* probes).
+_MIXED_PV_SUPPORTED = tl.constexpr(bool(HAS_MODEL1_PIPELINE))
 
 
 @triton.jit
@@ -1208,6 +1227,7 @@ def model1_consume(
     FinalInv,
     Full,
     PEmpty,
+    KVEmpty,
     NormReady,
     Active,
     KV,
@@ -1257,7 +1277,7 @@ def model1_consume(
                         if LOCATION_BYTES
                         else TOKENS
                     )
-                    tle.gpu.barrier_wait(PEmpty[0], phaseIdx=0)
+                    tle.gpu.barrier_wait(KVEmpty[0], phaseIdx=0)
                     init_location = tl.load(
                         LocationPtr + row * K + rr, rr < K, sentinel, volatile=True
                     )
@@ -1278,7 +1298,7 @@ def model1_consume(
                     bounded_copy_wait(tl.full((), 0, tl.int32))
                     lma_wait(tl.full((), 0, tl.int32))
                     tle.gpu.barrier_arrive(CopyReady[0], phaseIdx=0)
-                accum = tle.gpu.set_layout(tl.full((64, 512), 0.0, tl.float32), PV)
+                accum = tl.full((64, 512), 0.0, tl.float32)
                 PAGES: tl.constexpr = triton.cdiv(K, BN)
                 # Four pages use both slots at both barrier phases.
                 PERIOD: tl.constexpr = 4 if CONSUMER_COPY and K == 8320 else 1
@@ -1290,7 +1310,9 @@ def model1_consume(
                         if CONSUMER_COPY and page + 1 < tl.cdiv(K, BN):
                             next_slot = (phase_step + 1) & 1
                             next_phase = ((phase_step + 1) // 2) & 1
-                            tle.gpu.barrier_wait(PEmpty[next_slot], phaseIdx=next_phase)
+                            tle.gpu.barrier_wait(
+                                KVEmpty[next_slot], phaseIdx=next_phase
+                            )
                             offsets = (page + 1) * BN + rr
                             next_location = tl.load(
                                 LocationPtr + row * K + offsets,
@@ -1327,6 +1349,7 @@ def model1_consume(
                             tle.gpu.barrier_wait(Full[slot], phaseIdx=phase)
                             high, low = ph.slot(slot), pl.slot(slot)
                         else:
+                            phase = (phase_step // 2) & 1
                             tle.gpu.barrier_wait(Full, phaseIdx=slot)
                             high, low = ph, pl
                         values = sk.slot(slot)
@@ -1337,7 +1360,9 @@ def model1_consume(
                             tle.gpu.barrier_arrive(PEmpty[slot], phaseIdx=phase)
                         else:
                             tle.gpu.barrier_arrive(PEmpty, phaseIdx=slot)
-                if PERIOD == 4:
+                        if not DOUBLE_P and CONSUMER_COPY:
+                            tle.gpu.barrier_arrive(KVEmpty[slot], phaseIdx=phase)
+                if PERIOD == 4 and DOUBLE_P:
                     # Page 64 has no successor and starts a fresh barrier cycle.
                     tl.static_assert(PAGES == 65)
                     tle.gpu.barrier_wait(Full[0], phaseIdx=0)
@@ -1345,24 +1370,16 @@ def model1_consume(
                     accum = tle.gpu.wgmma(pl.slot(0), sk.slot(0), acc=accum)
                     accum = tle.gpu.wgmma_wait(0, accum)
                     tle.gpu.barrier_arrive(PEmpty[0], phaseIdx=0)
-                oh = tl.inline_asm_elementwise(
-                    "",
-                    constraints="=R,0",
-                    args=[tl.full((), 256, tl.int32)],
-                    dtype=tl.int32,
-                    is_pure=False,
-                    pack=1,
-                )
-                od = tl.inline_asm_elementwise(
-                    "",
-                    constraints="=R,0",
-                    args=[tl.full((), 1024, tl.int32)],
-                    dtype=tl.int32,
-                    is_pure=False,
-                    pack=1,
-                )
-                h = tle.gpu.set_layout(tl.arange(256, 320) - oh, OROW)
-                d = tle.gpu.set_layout(tl.arange(1024, 1536) - od, OCOL)
+                elif PERIOD == 4:
+                    tl.static_assert(PAGES == 65)
+                    tle.gpu.barrier_wait(Full, phaseIdx=0)
+                    accum = tle.gpu.wgmma(ph, sk.slot(0), acc=accum)
+                    accum = tle.gpu.wgmma(pl, sk.slot(0), acc=accum)
+                    accum = tle.gpu.wgmma_wait(0, accum)
+                    tle.gpu.barrier_arrive(PEmpty, phaseIdx=0)
+                    tle.gpu.barrier_arrive(KVEmpty[0], phaseIdx=0)
+                h = tl.arange(0, 64)
+                d = tl.arange(0, 512)
                 tle.gpu.barrier_wait(NormReady, phaseIdx=0)
                 inverse = tl.load(tle.gpu.local_ptr(FinalInv, (h,)), volatile=True)
                 scale = tl.load(PScale + row * 64 + h, volatile=True)
@@ -1371,7 +1388,8 @@ def model1_consume(
                     factor = (scale * (2.0**32)) * inverse
                     result = (accum * factor[:, None]) * (2.0**-32)
                 else:
-                    result = accum * scale[:, None] * inverse[:, None]
+                    factor = scale * inverse
+                    result = accum * factor[:, None]
                 tl.store(Output + (row * 64 + h[:, None]) * 512 + d[None, :], result)
 
 
@@ -1447,10 +1465,7 @@ def model1_produce(
         row = tl.program_id(0).to(tl.int64)
         h = tl.arange(0, 64)
         col = tl.arange(0, BN)
-        if DOUBLE_P:
-            q = SharedQ
-        else:
-            q = tle.gpu.alloc((64, 512), tl.float8e4nv, nv_mma_shared_layout=True)
+        q = SharedQ
         qs = tl.load(QS + row * 64 + h)
         ds = tl.load(PScale + row * 64 + h)
         reciprocal = tl.div_rn(1.0, ds)
@@ -1573,7 +1588,6 @@ def model1_produce(
                                 phase = (page // 2) & 1
                                 high_tile, low_tile = ph.slot(slot), pl.slot(slot)
                             else:
-                                tle.gpu.barrier_wait(PEmpty, phaseIdx=slot)
                                 high_tile, low_tile = ph, pl
                             shifted = dot * qs[:, None] * ks[None, :] * SCALE
                             if K > 128 and (mode == 1 if SPLIT_EXP else UsePoly):
@@ -1617,6 +1631,8 @@ def model1_produce(
                             low = (normalized - high.to(tl.float32)).to(tl.float8e4nv)
                             phh = tl.broadcast_to(h[:, None], (64, BN))
                             phc = tl.broadcast_to(col[None, :], (64, BN))
+                            if not DOUBLE_P:
+                                tle.gpu.barrier_wait(PEmpty, phaseIdx=slot)
                             tl.store(tle.gpu.local_ptr(high_tile, (phh, phc)), high)
                             tl.store(tle.gpu.local_ptr(low_tile, (phh, phc)), low)
                             lma_wait(tl.full((), 0, tl.int32))
@@ -1733,32 +1749,34 @@ def fused_fp8_guarded(
     PACKED_META: tl.constexpr,
 ):
     BN: tl.constexpr = 128
-    consumer_copy: tl.constexpr = DOUBLE_P and K > 1024 and _MIXED_PV_SUPPORTED
+    consumer_copy: tl.constexpr = K > 1024 and _MIXED_PV_SUPPORTED
     sk = tle.gpu.alloc((2, BN, 512), tl.float8e4nv, nv_mma_shared_layout=True)
+    q = tle.gpu.alloc((64, 512), tl.float8e4nv, nv_mma_shared_layout=True)
+    # The final normalization uses this storage only after the last QK wait.
+    inverse = tle.gpu.alloc((64,), tl.float32, alias=q, nv_mma_shared_layout=False)
+    sp = tle.gpu.alloc(
+        (64, 4),
+        tl.float32,
+        alias=q,
+        alias_offset_bytes=256,
+        nv_mma_shared_layout=False,
+    )
     if DOUBLE_P:
         ph = tle.gpu.alloc((2, 64, BN), tl.float8e4nv, nv_mma_shared_layout=True)
         pl = tle.gpu.alloc((2, 64, BN), tl.float8e4nv, nv_mma_shared_layout=True)
-        q = tle.gpu.alloc((64, 512), tl.float8e4nv, nv_mma_shared_layout=True)
-        # The final normalization uses this storage only after the last QK wait.
-        inverse = tle.gpu.alloc((64,), tl.float32, alias=q, nv_mma_shared_layout=False)
-        sp = tle.gpu.alloc(
-            (64, 4),
-            tl.float32,
-            alias=q,
-            alias_offset_bytes=256,
-            nv_mma_shared_layout=False,
-        )
         full = tle.gpu.alloc_barriers(2, arrive_count=16)
         pe = tle.gpu.alloc_barriers(2, arrive_count=16, init=tle.gpu.READY)
+        kv_empty = pe
     else:
         ph = tle.gpu.alloc((64, BN), tl.float8e4nv, nv_mma_shared_layout=True)
         pl = tle.gpu.alloc((64, BN), tl.float8e4nv, nv_mma_shared_layout=True)
-        # Only the double-buffered specialization uses this argument.
-        q = sk
-        inverse = tle.gpu.alloc((64,), tl.float32, nv_mma_shared_layout=False)
-        sp = tle.gpu.alloc((64, 4), tl.float32, nv_mma_shared_layout=False)
         full = tle.gpu.alloc_barrier(arrive_count=16)
         pe = tle.gpu.alloc_barrier(arrive_count=16, init=tle.gpu.READY)
+        kv_empty = (
+            tle.gpu.alloc_barriers(2, arrive_count=16, init=tle.gpu.READY)
+            if consumer_copy
+            else pe
+        )
     q_ready = (
         tle.gpu.alloc_barrier(arrive_count=1, expect_bytes=64 * 512)
         if isinstance(Q, tl.tensor_descriptor)
@@ -1828,6 +1846,7 @@ def fused_fp8_guarded(
                     inverse,
                     full,
                     pe,
+                    kv_empty,
                     norm_ready,
                     active,
                     KV,
@@ -1894,11 +1913,7 @@ def compiled_pipeline(
         PACKED_META=packed_meta,
     )
     library = native_library()
-    buffering = (
-        (True,)
-        if (use_tme_q or packed_meta)
-        else ((True, False) if topk > 128 else (False,))
-    )
+    buffering = (True, False) if topk > 128 else (False,)
     for double_p in buffering:
         try:
             return triton.compile(
@@ -1916,19 +1931,20 @@ def compiled_pipeline(
                     enable_backend_opt=True,
                     enable_llc_opt=True,
                     extern_libs={"native": library},
+                    **V32_SQMMA_OPTIONS,
                 ),
             )
-        except (CompilationError, OutOfResources, RuntimeError) as error:
+        except COMPILE_FALLBACK_ERRORS as error:
             logging.getLogger(__name__).debug(
                 "Sparse FP8 pipeline compile failed (double_p=%s): %s", double_p, error
             )
     return None
 
 
-def prepare_model1_pipeline(q, kv, qs, ks, indices, output, lse, scale):
+def prepare_model1_pipeline(q, kv, qs, ks, indices, output, lse, scale, tokens=None):
     rows = q.shape[0]
     topk = indices.shape[-1]
-    tokens = kv.shape[0] * 64
+    tokens = kv.shape[0] * 64 if tokens is None else tokens
     # Only selected tokens contribute to QK/PV; their maxima give the same
     # error guarantees without scanning a larger, mostly unused cache.
     selected_count = rows * topk if rows * topk < tokens else 0
@@ -2037,6 +2053,7 @@ def prepare_model1_pipeline(q, kv, qs, ks, indices, output, lse, scale):
     )
     bounds_options = dict(
         num_warps=16,
+        num_stages=3,
         grid=(rows,),
         extern_libs={"native": native_library(QUERY_NORM_IR)},
     )
@@ -2085,8 +2102,10 @@ def prepare_model1_pipeline(q, kv, qs, ks, indices, output, lse, scale):
             cache_bits,
         )
         a1 = (scales, global_scale, parts, triton.next_power_of_2(parts), packed_meta)
-        r0 = cache_scale_bounds.warmup(*a0, num_warps=4, grid=(parts,))[(parts, 1, 1)]
-        r1 = reduce_scales.warmup(*a1, num_warps=4, grid=(1,))[(1, 1, 1)]
+        r0 = cache_scale_bounds.warmup(*a0, num_warps=4, num_stages=3, grid=(parts,))[
+            (parts, 1, 1)
+        ]
+        r1 = reduce_scales.warmup(*a1, num_warps=4, num_stages=3, grid=(1,))[(1, 1, 1)]
         a2 = (
             *a2[:2],
             global_scale,
@@ -2117,7 +2136,7 @@ def prepare_model1_pipeline(q, kv, qs, ks, indices, output, lse, scale):
     if selected_count or row_scales:
         r3 = None
     else:
-        k3 = gather_scales.warmup(*a3, num_warps=4, grid=(g3,))
+        k3 = gather_scales.warmup(*a3, num_warps=4, num_stages=3, grid=(g3,))
         r3 = k3[(g3, 1, 1)]
     r2 = k2[(rows, 1, 1)]
     r4 = kernel[(programs or rows, 1, 1)]
@@ -2145,8 +2164,11 @@ def prepare_model1_pipeline(q, kv, qs, ks, indices, output, lse, scale):
     return run_pipeline, bad_rows, bad_count
 
 
-def prepare_short_pipeline(q, kv, qs, ks, indices, output, lse, scale, combine, repair):
+def prepare_short_pipeline(
+    q, kv, qs, ks, indices, output, lse, scale, combine, repair, tokens=None
+):
     rows, topk = q.shape[0], indices.shape[-1]
+    tokens = kv.shape[0] * 64 if tokens is None else tokens
     if any(t.data_ptr() % 16 for t in (q, kv, qs, ks, indices, output, lse)):
         return None
     fixed_pv = _MIXED_PV_SUPPORTED.value and topk >= 256
@@ -2154,12 +2176,12 @@ def prepare_short_pipeline(q, kv, qs, ks, indices, output, lse, scale, combine, 
         fixed_pv
         and rows == 16
         and topk == 8320
-        and kv.shape[0] * 64 < KV_OFFSET_TOKEN_LIMIT
+        and tokens < KV_OFFSET_TOKEN_LIMIT
         and 2.0**-125 <= scale <= 2.0**16
     ):
 
         staged = prepare_staged_pipeline(
-            q, kv, qs, ks, indices, output, lse, scale, repair
+            q, kv, qs, ks, indices, output, lse, scale, repair, tokens=tokens
         )
         if staged is not None:
             return staged
@@ -2188,7 +2210,7 @@ def prepare_short_pipeline(q, kv, qs, ks, indices, output, lse, scale, combine, 
         can_prefetch = (
             single_split
             and properties["max_shared_mem"] >= 192 * 1024
-            and kv.shape[0] * 64 < KV_OFFSET_TOKEN_LIMIT
+            and tokens < KV_OFFSET_TOKEN_LIMIT
         )
         programs = min(properties["multiprocessor_count"], rows * pages)
         groups = group_short_pages(rows, pages, programs) if topk > 1024 else None
@@ -2238,7 +2260,7 @@ def prepare_short_pipeline(q, kv, qs, ks, indices, output, lse, scale, combine, 
         stats,
         partial_flags,
         topk,
-        kv.shape[0] * 64,
+        tokens,
         scale,
         heads,
         splits,
@@ -2249,7 +2271,7 @@ def prepare_short_pipeline(q, kv, qs, ks, indices, output, lse, scale, combine, 
         arguments = arguments[:8] + (
             rows,
             topk,
-            kv.shape[0] * 64,
+            tokens,
             scale,
             programs,
             splits,
@@ -2262,8 +2284,7 @@ def prepare_short_pipeline(q, kv, qs, ks, indices, output, lse, scale, combine, 
     else:
         kernel_function = fixed_scale_sparse_fp8 if fixed_pv else short_sparse_fp8
         grid = (rows, 64 // heads, splits)
-    # The 16-head K128 tile needs a separate launch for deterministic FP32 repair.
-    repairs = (repair, None) if (direct and heads == 32) or single_split else (None,)
+    repairs = (repair, None) if ((direct and heads == 32) or single_split) else (None,)
     for direct_repair in repairs:
         kernel_args = (
             arguments + (direct_repair, can_prefetch) if persistent else arguments
@@ -2277,8 +2298,9 @@ def prepare_short_pipeline(q, kv, qs, ks, indices, output, lse, scale, combine, 
                 enable_llc_opt=persistent or fixed_pv or topk > 1024,
                 extern_libs={"native": library},
                 grid=grid,
+                **V32_SQMMA_OPTIONS,
             )
-        except (CompilationError, OutOfResources, RuntimeError) as error:
+        except COMPILE_FALLBACK_ERRORS as error:
             logging.getLogger(__name__).debug(
                 "Sparse FP8 short path compile failed (fused_repair=%s): %s",
                 direct_repair is not None,
@@ -2307,6 +2329,7 @@ def prepare_short_pipeline(q, kv, qs, ks, indices, output, lse, scale, combine, 
             groups,
             repair,
             64 // heads,
+            tokens=tokens,
         )
     elif splits > 1:
         flags = partial_flags
@@ -3177,7 +3200,7 @@ def k128_consume(
         row = request.to(tl.int64)
         mode = tl.load(Fast + row, volatile=True)
         if mode != 0:
-            accum = tle.gpu.set_layout(tl.full((64, 512), 0.0, tl.float32), PV)
+            accum = tl.full((64, 512), 0.0, tl.float32)
             slot = epoch & 1
             tle.gpu.barrier_wait(Full, phaseIdx=slot)
             (high, low) = (ph, pl)
@@ -3186,31 +3209,16 @@ def k128_consume(
             accum = tle.gpu.wgmma(low, values, acc=accum)
             accum = tle.gpu.wgmma_wait(0, accum)
             tle.gpu.barrier_arrive(PEmpty, phaseIdx=slot)
-            oh = tl.inline_asm_elementwise(
-                "",
-                constraints="=R,0",
-                args=[tl.full((), 256, tl.int32)],
-                dtype=tl.int32,
-                is_pure=False,
-                pack=1,
-            )
-            od = tl.inline_asm_elementwise(
-                "",
-                constraints="=R,0",
-                args=[tl.full((), 1024, tl.int32)],
-                dtype=tl.int32,
-                is_pure=False,
-                pack=1,
-            )
-            h = tle.gpu.set_layout(tl.arange(256, 320) - oh, OROW)
-            d = tle.gpu.set_layout(tl.arange(1024, 1536) - od, OCOL)
+            h = tl.arange(0, 64)
+            d = tl.arange(0, 512)
             tle.gpu.barrier_wait(NormReady, phaseIdx=epoch & 1)
             inverse = tl.load(tle.gpu.local_ptr(FinalInv, (h,)), volatile=True)
             if TME_QUERY:
                 result = accum * inverse[:, None]
             else:
                 scale = tl.load(PScale + row * 64 + h, volatile=True)
-                result = accum * scale[:, None] * inverse[:, None]
+                factor = scale * inverse
+                result = accum * factor[:, None]
             tl.store(Output + (row * 64 + h[:, None]) * 512 + d[None, :], result)
             lma_wait(tl.full((), 0, tl.int32))
             tle.gpu.barrier_arrive(QueryDone, phaseIdx=epoch & 1)
@@ -3520,9 +3528,10 @@ def compiled_kernel(
                         else native_library()
                     )
                 },
+                **V32_SQMMA_OPTIONS,
             ),
         )
-    except (CompilationError, OutOfResources, RuntimeError) as error:
+    except COMPILE_FALLBACK_ERRORS as error:
         logging.getLogger(__name__).debug(
             "Sparse FP8 K128 pipeline unavailable: %s", error
         )
@@ -3821,24 +3830,8 @@ def staged_consume(
     cc = tle.gpu.set_layout(
         tl.broadcast_to((tl.arange(0, 32) * 16)[None, :], (BN, 32)), copy_layout
     )
-    oh = tl.inline_asm_elementwise(
-        "",
-        constraints="=R,0",
-        args=[tl.full((), 256, tl.int32)],
-        dtype=tl.int32,
-        is_pure=False,
-        pack=1,
-    )
-    od = tl.inline_asm_elementwise(
-        "",
-        constraints="=R,0",
-        args=[tl.full((), 1024, tl.int32)],
-        dtype=tl.int32,
-        is_pure=False,
-        pack=1,
-    )
-    h = tle.gpu.set_layout(tl.arange(256, 320) - oh, OROW)
-    d = tle.gpu.set_layout(tl.arange(1024, 1536) - od, OCOL)
+    h = tl.arange(0, 64)
+    d = tl.arange(0, 512)
     epoch = 0
     for fragment in range(fragments):
         row = (first_request + fragment).to(tl.int64)
@@ -3870,7 +3863,7 @@ def staged_consume(
             bounded_copy_wait(tl.full((), 0, tl.int32))
             lma_wait(tl.full((), 0, tl.int32))
             tle.gpu.barrier_arrive(Ready[first_slot], phaseIdx=first_phase)
-            accum = tle.gpu.set_layout(tl.full((64, 512), 0.0, tl.float32), PV)
+            accum = tl.full((64, 512), 0.0, tl.float32)
             for page in range(begin, end):
                 slot = epoch & 1
                 phase = epoch // 2 & 1
@@ -4064,8 +4057,10 @@ def prepare_staged_pipeline(
     lse: torch.Tensor,
     scale: float,
     repair: JITFunction,
+    tokens: Optional[int] = None,
 ) -> Optional[Tuple[Callable[[], None], Optional[torch.Tensor]]]:
     rows, topk = q.shape[0], indices.shape[-1]
+    tokens = kv.shape[0] * 64 if tokens is None else tokens
     pages = triton.cdiv(topk, 128)
     properties = driver.active.utils.get_device_properties(
         driver.active.get_current_device()
@@ -4109,7 +4104,7 @@ def prepare_staged_pipeline(
         partial_flags,
         rows,
         topk,
-        kv.shape[0] * 64,
+        tokens,
         scale,
         programs,
         splits,
@@ -4132,8 +4127,9 @@ def prepare_staged_pipeline(
             enable_backend_opt=True,
             enable_llc_opt=True,
             extern_libs={"native": native_library(QUERY_NORM_IR)},
+            **V32_SQMMA_OPTIONS,
         )
-    except (CompilationError, OutOfResources, RuntimeError) as error:
+    except COMPILE_FALLBACK_ERRORS as error:
         logging.getLogger(__name__).debug(
             "Sparse short pipeline unavailable: %s", error
         )
@@ -4156,6 +4152,7 @@ def prepare_staged_pipeline(
         groups,
         repair,
         1,
+        tokens=tokens,
     )
 
     def run_short():
@@ -4640,14 +4637,13 @@ def load_pages(
     DIRECT_COPY: tl.constexpr,
     ScaleOK,
     ScaleReady,
+    ScaleAcc,
     SMALL_SCALE_CHECK: tl.constexpr,
     LARGE_SCALE_CHECK: tl.constexpr,
     SINGLE_ROPE: tl.constexpr,
     RopeEmpty,
 ):
-    PREFETCH_UPPER: tl.constexpr = DIRECT_COPY == 2 and (
-        LARGE_SCALE_CHECK or SMALL_SCALE_CHECK
-    )
+    PREFETCH_UPPER: tl.constexpr = DIRECT_COPY == 0
     # Both mixed schedules get constant page counts. Only one runs per CTA.
     for part in tl.static_range(2 if STATIC_SPLITS else 1):
         if not STATIC_SPLITS or (tl.program_id(0) < FULL_ROWS) == (part == 0):
@@ -4672,10 +4668,13 @@ def load_pages(
                 dims = tl.arange(0, 256)
                 rd = tl.arange(0, 64)
                 if SMALL_SCALE_CHECK:
-                    scale_bound = tl.full((BN,), 0.0, tl.float32)
+                    tl.store(tle.gpu.local_ptr(ScaleAcc), tl.where(cols >= 0, 0.0, 0.0))
                 if LARGE_SCALE_CHECK:
-                    scale_sum = tl.full((BN,), 0.0, tl.float32)
-                    excess_sum = tl.full((BN,), 0.0, tl.float32)
+                    zero_acc = tl.where(cols >= 0, 0.0, 0.0)
+                    tl.store(tle.gpu.local_ptr(ScaleAcc.slot(0)), zero_acc)
+                    tl.store(tle.gpu.local_ptr(ScaleAcc.slot(1)), zero_acc)
+                if SMALL_SCALE_CHECK or LARGE_SCALE_CHECK:
+                    lma_wait(tl.full((), 0, tl.int32))
                 for page in range(pages):
                     slot = page & 1
                     phase = (page // 2) & 1
@@ -4730,9 +4729,6 @@ def load_pages(
                         ks = tl.where(valid, marked, -1.0)
                     else:
                         ks = tl.where(valid, raw_scale, 0.0)
-                    if SMALL_SCALE_CHECK:
-                        # Covers |logit| <= 0.15625 and the relative polynomial error.
-                        scale_bound += scale_bound_terms(ks, valid, 1.3672)
                     tl.store(tle.gpu.local_ptr(Cache.slot(slot)), ks)
                     if OBSERVED and SCALE_MODE != 1:
                         tl.store(
@@ -4768,21 +4764,40 @@ def load_pages(
                         tle.gpu.copy(kv + 256, KU, (BN, 256))
                     lma_wait(tl.full((), 0, tl.int32))
                     tle.gpu.barrier_arrive(HighReady, phaseIdx=slot)
+                    if SMALL_SCALE_CHECK:
+                        # Covers |logit| <= 0.15625 and the relative polynomial error.
+                        acc_ptr = tle.gpu.local_ptr(ScaleAcc)
+                        tl.store(
+                            acc_ptr,
+                            tl.load(acc_ptr, volatile=True)
+                            + scale_bound_terms(ks, valid, 1.3672),
+                        )
                     if LARGE_SCALE_CHECK:
                         scale_terms = tl.where(valid, ks, 0.00105)
-                        scale_sum += scale_terms
-                        excess_sum += tl.maximum(scale_terms - 0.00105, 0.0)
+                        sum_ptr = tle.gpu.local_ptr(ScaleAcc.slot(0))
+                        exc_ptr = tle.gpu.local_ptr(ScaleAcc.slot(1))
+                        tl.store(sum_ptr, tl.load(sum_ptr, volatile=True) + scale_terms)
+                        tl.store(
+                            exc_ptr,
+                            tl.load(exc_ptr, volatile=True)
+                            + tl.maximum(scale_terms - 0.00105, 0.0),
+                        )
                 if SMALL_SCALE_CHECK:
-                    allowed = tl.sum(scale_bound, 0) * 1.0002 <= pages * BN * 0.00105
+                    lma_wait(tl.full((), 0, tl.int32))
+                    scale_bound = tl.sum(tl.load(tle.gpu.local_ptr(ScaleAcc)), 0)
+                    allowed = scale_bound * 1.0002 <= pages * BN * 0.00105
                     addr = tle.gpu.local_ptr(ScaleOK, (tl.full((), 0, tl.int32),))
                     tl.store(addr, allowed.to(tl.int32))
                     lma_wait(tl.full((), 0, tl.int32))
                     tle.gpu.barrier_arrive(ScaleReady, phaseIdx=0)
                 if LARGE_SCALE_CHECK:
+                    lma_wait(tl.full((), 0, tl.int32))
+                    scale_sum = tl.sum(tl.load(tle.gpu.local_ptr(ScaleAcc.slot(0))), 0)
+                    excess_sum = tl.sum(tl.load(tle.gpu.local_ptr(ScaleAcc.slot(1))), 0)
                     base_ptr = tle.gpu.local_ptr(ScaleOK, (tl.full((), 0, tl.int32),))
                     extra_ptr = tle.gpu.local_ptr(ScaleOK, (tl.full((), 1, tl.int32),))
-                    tl.store(base_ptr, tl.sum(scale_sum, 0))
-                    tl.store(extra_ptr, tl.sum(excess_sum, 0))
+                    tl.store(base_ptr, scale_sum)
+                    tl.store(extra_ptr, excess_sum)
                     lma_wait(tl.full((), 0, tl.int32))
                     tle.gpu.barrier_arrive(ScaleReady, phaseIdx=0)
 
@@ -5039,11 +5054,30 @@ def produce_preloaded(
                             if SCALE_MODE != 1:
                                 accepted &= scale_valid[None, :]
                         if observed_poly:
-                            p = tl.fma(
-                                scores,
-                                tl.fma(0.5004297892252604, scores, 1.0012893676757812),
-                                0.9999994458436655,
-                            )
+                            if SMALL_SCALE_CHECK:
+                                # Degree-3 minimax exp(x) on [-0.15625, 0.15625]
+                                # (max relative error 4.3e-6, matching SMALL_SCALE_CHECK cap).
+                                p = tl.fma(
+                                    scores,
+                                    tl.fma(
+                                        scores,
+                                        tl.fma(
+                                            0.16662845041828322,
+                                            scores,
+                                            0.5009593659451232,
+                                        ),
+                                        1.0000027618335081,
+                                    ),
+                                    0.9999972555773943,
+                                )
+                            else:
+                                p = tl.fma(
+                                    scores,
+                                    tl.fma(
+                                        0.5004297892252604, scores, 1.0012893676757812
+                                    ),
+                                    0.9999994458436655,
+                                )
                             if DECOUPLE_LOGIT_CHECK:
                                 p = tl.where(valid[None, :], p, 0.0)
                             else:
@@ -5107,7 +5141,7 @@ def produce_preloaded(
                     if DECOUPLE_LOGIT_CHECK:
                         # Rejected logits set an infinite denominator and replay.
                         accepted = scale_valid[None, :] & (
-                            tl.abs(scores) <= tl.minimum(logit_cap, 0.1015625)
+                            tl.abs(scores) <= tl.minimum(logit_cap, 0.15625)
                         )
                     high = scaled.to(tl.float8e4nv)
                     tl.store(tle.gpu.local_ptr(PH), high)
@@ -5334,12 +5368,15 @@ def sparse_fp8_v32_pipeline(
         high_p = tle.gpu.alloc_barriers(2, arrive_count=WP)
         if SMALL_SCALE_CHECK:
             scale_ok = tle.gpu.alloc((1,), tl.int32, nv_mma_shared_layout=False)
+            scale_acc = tle.gpu.alloc((BN,), tl.float32, nv_mma_shared_layout=False)
             scale_ready = tle.gpu.alloc_barrier(arrive_count=4)
         elif LARGE_SCALE_CHECK:
             scale_ok = tle.gpu.alloc((2,), tl.float32, nv_mma_shared_layout=False)
+            scale_acc = tle.gpu.alloc((2, BN), tl.float32, nv_mma_shared_layout=False)
             scale_ready = tle.gpu.alloc_barrier(arrive_count=4)
         else:
             scale_ok = cache
+            scale_acc = cache
             scale_ready = local
         tl.debug_barrier()
         tle.gpu.warp_specialize(
@@ -5466,6 +5503,7 @@ def sparse_fp8_v32_pipeline(
                         DIRECT_COPY,
                         scale_ok,
                         scale_ready,
+                        scale_acc,
                         SMALL_SCALE_CHECK,
                         LARGE_SCALE_CHECK,
                         SINGLE_ROPE,
@@ -5867,12 +5905,12 @@ def _sparse_fp8_v32_partition(
             idx = tl.load(Indices + row * TOPK + offsets, offsets < end, -1)
             valid = (offsets < end) & (idx >= 0) & (idx < TOKENS)
             idx_safe = tl.where(valid, idx, 0)
-            tle.gpu.copy(
+            kv_tile = tl.load(
                 KV + idx_safe[:, None].to(tl.int64) * 512 + dims[None, :],
-                sk,
-                (N, 512),
-                mask=tl.broadcast_to(valid[:, None], (N, 512)),
+                valid[:, None],
+                0.0,
             )
+            tl.store(tle.gpu.local_ptr(sk), kv_tile)
             rk = tl.load(
                 KR + idx_safe[:, None].to(tl.int64) * 64 + rdims[None, :],
                 valid[:, None],
@@ -6122,16 +6160,40 @@ def prepare_v32_qk_norm(
     GroupNorm=None,
 ):
     block = tl.program_id(0)
-    is_key = block < TOKENS // B
+    key_groups: tl.constexpr = (TOKENS + B - 1) // B
+    PARTIAL_KEYS: tl.constexpr = (TOKENS % B) != 0
+    is_key = block < key_groups
     if is_key:
         content, rope, scale = KV, KR, KS
         group = block
     else:
         content, rope, scale = Q, QR, QS
-        group = block - TOKENS // B
+        group = block - key_groups
     row = group * B + tl.arange(0, B)
     offset = row[:, None].to(tl.int64)
     address = content + offset * 512 + tl.arange(0, 256)[None, :]
+    if PARTIAL_KEYS:
+        if is_key:
+            valid_key = row < TOKENS
+            lower = tl.load(address, valid_key[:, None], 0.0).to(tl.float32)
+            upper = tl.load(address + 256, valid_key[:, None], 0.0).to(tl.float32)
+            content_square = tl.sum(tl.fma(lower, lower, upper * upper), 1)
+            rope_values = tl.load(
+                rope + offset * 64 + tl.arange(0, 64)[None, :],
+                valid_key[:, None],
+                0.0,
+            ).to(tl.float32)
+            gain = tl.load(scale + row, valid_key, 0.0)
+            square = (content_square + tl.sum(rope_values * rope_values, 1)) * (
+                gain * gain
+            )
+            square = tl.where(
+                valid_key, tl.where(square >= 0.0, square, float("inf")), 0.0
+            )
+            tl.store(KeyNorm + row, square, valid_key)
+            if GroupNorm is not None:
+                tl.store(GroupNorm + group, tl.max(square, 0))
+            return
     lower = tl.load(address).to(tl.float32)
     upper = tl.load(address + 256).to(tl.float32)
     content_square = tl.sum(tl.fma(lower, lower, upper * upper), 1)
@@ -6259,7 +6321,7 @@ def _warmup_v32_pipeline(pipeline, args, options, copy_mode=0, scale_check_args=
             try:
                 copy_ir = (
                     V32_DIRECT_COPY_TWO_LANE_IR
-                    if copy_mode == 2 and local_query_norm
+                    if copy_mode == 2
                     else V32_DIRECT_COPY_IR
                 )
                 direct_options = dict(
@@ -6298,11 +6360,12 @@ def prepare_mixed_v32(
     finish_mixed_kernel,
     *,
     loader_scale_check=None,
+    tokens=None,
 ):
     rows, topk = inputs[0].shape[0], inputs[-1].shape[-1]
     if loader_scale_check is None:
-        loader_scale_check = rows in (132, 193) and topk == 2048
-    tokens = inputs[2].shape[0] * 64
+        loader_scale_check = rows in (132, 193, 449) and topk == 2048
+    tokens = inputs[2].shape[0] * 64 if tokens is None else tokens
     # Fill whole waves before distributing the final rows across short splits.
     full_rows = (rows // 60) * 60
     splits = {64: 8, 132: 4, 193: 4, 449: 2}[rows]
@@ -6350,6 +6413,7 @@ def prepare_mixed_v32(
             num_stages=1,
             enable_backend_opt=True,
             extern_libs={"native": native_library()},
+            **V32_SQMMA_OPTIONS,
         )[grid]
         repair_args = (
             *local_inputs,
@@ -6382,10 +6446,22 @@ def prepare_mixed_v32(
     try:
         tail_denominators = None
         finalize_tail = None
+        prepare_peak = None
         if topk == 2048 and (rows == 64 or loader_scale_check):
             tail_denominators = torch.empty(
                 (tail_rows, splits, 64, 4), dtype=torch.float32, device=output.device
             )
+
+        use_peaks = rows >= 384 and tokens <= 1024 * rows
+        if use_peaks:
+            peak = torch.empty((tokens,), dtype=torch.float32, device=output.device)
+            peak_grid = (triton.cdiv(tokens, 16), 1, 1)
+            peak_args = (inputs[3], inputs[5], peak, tokens, 16)
+            prepare_peak = prepare_v32_rope_peak.warmup(
+                *peak_args, grid=peak_grid, num_warps=4
+            )[peak_grid]
+        else:
+            peak = inputs[5]
 
         preload_args = (
             *inputs,
@@ -6401,8 +6477,8 @@ def prepare_mixed_v32(
             16,
             8,
             True,
-            inputs[5],
-            False,
+            peak,
+            use_peaks,
             True,
         )
         grid = (flags.numel(), 1, 1)
@@ -6411,10 +6487,12 @@ def prepare_mixed_v32(
             num_warps=16,
             num_stages=1,
             enable_backend_opt=True,
+            enable_llc_opt=True,
             STATIC_SQ64=rows == 64,
             TAIL_DENOMINATORS=tail_denominators,
             LOADER_SCALE_CHECK=loader_scale_check,
             extern_libs={"native": native_library(VECTOR_EXP2_IR)},
+            **V32_SQMMA_OPTIONS,
         )
         check = None
         cutoff = again = flags
@@ -6460,7 +6538,7 @@ def prepare_mixed_v32(
                 raise
             pipeline, pipeline_args, scale_precheck = prepare_pipeline(False)
         if check is None and tail_denominators is not None:
-            heads = 16 if rows == 193 else 8
+            heads = 8
             finish_args = (
                 *inputs,
                 partial,
@@ -6487,6 +6565,8 @@ def prepare_mixed_v32(
             else:
 
                 def finish_mixed():
+                    if prepare_peak is not None:
+                        prepare_peak(*peak_args)
                     pipeline(*pipeline_args)
                     finish(*finish_args)
 
@@ -6566,10 +6646,13 @@ def prepare_mixed_v32(
                 combine,
                 finish_mixed_kernel,
                 loader_scale_check=False,
+                tokens=tokens,
             )
         return None
 
     def run():
+        if prepare_peak is not None:
+            prepare_peak(*peak_args)
         if scale_precheck is not None:
             check, check_args, repeat, repeat_args = scale_precheck
             check(*check_args)
@@ -6597,9 +6680,10 @@ def prepare_sparse_fp8_v32(
     repair,
     repair_args,
     compact_repair,
+    tokens=None,
 ):
     rows, topk = inputs[0].shape[0], inputs[-1].shape[-1]
-    tokens = inputs[2].shape[0] * 64
+    tokens = inputs[2].shape[0] * 64 if tokens is None else tokens
     flags = torch.empty((rows, splits), dtype=torch.bool, device=output.device)
     grid = (rows, 1, splits)
     repair_grid = (rows, 2, splits)
@@ -6622,7 +6706,9 @@ def prepare_sparse_fp8_v32(
         num_warps=16,
         num_stages=1,
         enable_backend_opt=True,
+        enable_llc_opt=True,
         extern_libs={"native": native_library()},
+        **V32_SQMMA_OPTIONS,
     )
     centered = pipeline = prepare_peak = bound_reduce = None
     scale_precheck = compact_replay = None
@@ -6668,8 +6754,8 @@ def prepare_sparse_fp8_v32(
                         tokens,
                         norm_block,
                     )
-                    # Both inputs have a whole number of 64-row blocks.
-                    norm_grid = ((tokens + rows * 64) // norm_block, 1, 1)
+                    key_groups = triton.cdiv(tokens, norm_block)
+                    norm_grid = (key_groups + (rows * 64) // norm_block, 1, 1)
                     certify_args = (
                         query_max,
                         inputs[5],
@@ -6681,7 +6767,6 @@ def prepare_sparse_fp8_v32(
                         scale,
                         groups,
                     )
-                    key_groups = tokens // norm_block
                     group_norm = torch.empty(
                         (key_groups,), dtype=torch.float32, device=output.device
                     )
@@ -6697,7 +6782,7 @@ def prepare_sparse_fp8_v32(
                     )
                     try:
                         prepare_norm = prepare_v32_qk_norm.warmup(
-                            *norm_args, group_norm, grid=norm_grid, num_warps=4
+                            *norm_args, group_norm, grid=norm_grid, num_warps=8
                         )[norm_grid]
                         reduce_bound = reduce_v32_key_norm.warmup(
                             *bound_args, None, grid=bound_grid, num_warps=8
@@ -6717,7 +6802,7 @@ def prepare_sparse_fp8_v32(
                         norm_args = (*norm_args, None)
                         certify_args = (*certify_args, None, None, None)
                         prepare_norm = prepare_v32_qk_norm.warmup(
-                            *norm_args, grid=norm_grid, num_warps=4
+                            *norm_args, grid=norm_grid, num_warps=8
                         )[norm_grid]
                         certify = certify_v32_rows.warmup(
                             *certify_args, grid=grid, num_warps=4
@@ -6745,8 +6830,8 @@ def prepare_sparse_fp8_v32(
                     else:
                         peak = inputs[5]
                     preload_args = (*base_pipeline_args, peak, use_peaks, True)
-                    copy_mode = 2 if rows == 512 or use_norms else 0
-                    if rows == 512 and observed and splits == 1 and topk == 2048:
+                    copy_mode = 2 if use_norms else 0
+                    if rows >= 256 and observed and splits == 1 and topk == 2048:
                         loader_args = (
                             *preload_args,
                             flags,
@@ -6970,7 +7055,7 @@ def prepare_sparse_fp8_v32(
                 else:
                     pipeline = fused_pipeline
                     certify, certify_args = fused_certify, fused_certify_args
-                    key_grid = (tokens // norm_block, 1, 1)
+                    key_grid = (key_groups, 1, 1)
                     local_certify_args = (
                         inputs[0],
                         inputs[1],
@@ -6988,7 +7073,7 @@ def prepare_sparse_fp8_v32(
                     )
                     try:
                         key_norm = prepare_v32_qk_norm.warmup(
-                            *norm_args, grid=key_grid, num_warps=4
+                            *norm_args, grid=key_grid, num_warps=8
                         )[key_grid]
                         local_certify = prequalify_v32_local_query.warmup(
                             *local_certify_args, grid=grid, num_warps=4
@@ -7009,7 +7094,23 @@ def prepare_sparse_fp8_v32(
                         pipeline = local_pipeline
                         certify, certify_args = local_certify, local_certify_args
 
-    if compact_replay is None:
+    flagged_v32 = None
+    if compact_replay is None and pipeline is not None and splits == 1:
+        fgrid = (rows, 8, 1)
+        fargs = (*inputs, output, lse, flags, tokens, topk, scale)
+        try:
+            flagged_v32 = (
+                flagged_v32_repair.warmup(
+                    *fargs, grid=fgrid, num_warps=4, num_stages=1
+                )[fgrid],
+                fargs,
+            )
+        except COMPILE_FALLBACK_ERRORS as error:
+            logging.getLogger(__name__).debug(
+                "V32 flagged vector repair unavailable: %s", error
+            )
+
+    if compact_replay is None and flagged_v32 is None:
         try:
             main = sparse_fp8_v32.warmup(
                 *args,
@@ -7049,7 +7150,10 @@ def prepare_sparse_fp8_v32(
         elif centered is not None:
             prepare_norm(*norm_args)
             centered(*args, norms, True, False, 0, None)
-        if compact_replay is None:
+        if flagged_v32 is not None:
+            f_kernel, f_args = flagged_v32
+            f_kernel(*f_args)
+        elif compact_replay is None:
             main(
                 *args,
                 None,
@@ -7240,8 +7344,102 @@ def _sparse_fp8_row(
         tl.store(Stats + base * 2 + 1, denominator, heads < H)
 
 
-# Keep the rare repair path out of the fused combine kernel's fast path.
-_sparse_fp8_row_outlined = triton.jit(_sparse_fp8_row.fn, noinline=True)
+@triton.jit
+def _vector_repair_row_heads(
+    Q,
+    QR,
+    KV,
+    KR,
+    QS,
+    KS,
+    Indices,
+    Output,
+    LSE,
+    row,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    TOKENS: tl.constexpr,
+    ROPE: tl.constexpr,
+    SCALE: tl.constexpr,
+    BH: tl.constexpr,
+):
+    # Low-SMEM exact FP32 vector repair (zero tl.dot, zero stack spill) keeps
+    # MUSA 0-repair fast paths free of local-memory allocation stalls.
+    dims = tl.arange(0, 512)
+    if ROPE > 0:
+        rdims = tl.arange(0, ROPE)
+    base_h = tl.program_id(1) * BH
+    for hi in range(BH):
+        h = base_h + hi
+        if h < H:
+            q_scale = tl.load(QS + row * H + h)
+            qv = tl.load(Q + (row * H + h) * 512 + dims).to(tl.float32) * q_scale
+            if ROPE > 0:
+                qrv = (
+                    tl.load(QR + (row * H + h) * ROPE + rdims).to(tl.float32) * q_scale
+                )
+            m = tl.full((), float("-inf"), tl.float32)
+            denom = tl.full((), 0.0, tl.float32)
+            acc = tl.full((512,), 0.0, tl.float32)
+            for t in range(K):
+                tok = tl.load(Indices + row * K + t)
+                if (tok >= 0) & (tok < TOKENS):
+                    t64 = tok.to(tl.int64)
+                    ks = tl.load(KS + t64)
+                    kv = tl.load(KV + t64 * 512 + dims).to(tl.float32) * ks
+                    dot = tl.sum(qv * kv, 0)
+                    if ROPE > 0:
+                        krv = tl.load(KR + t64 * ROPE + rdims).to(tl.float32) * ks
+                        dot = dot + tl.sum(qrv * krv, 0)
+                    score = dot * SCALE
+                    nm = tl.maximum(m, score)
+                    alpha = tl.where(m == float("-inf"), 0.0, tl.exp(m - nm))
+                    w = tl.exp(score - nm)
+                    denom = denom * alpha + w
+                    acc = acc * alpha + w * kv
+                    m = nm
+            safe_denom = tl.where(denom > 0.0, denom, 1.0)
+            inv = tl.where(denom > 0.0, 1.0 / safe_denom, 0.0)
+            tl.store(Output + (row * H + h) * 512 + dims, acc * inv)
+            tl.store(
+                LSE + row * H + h,
+                tl.where(denom > 0.0, m + tl.log(safe_denom), float("inf")),
+            )
+
+
+@triton.jit
+def _sparse_fp8_row_vector(
+    Q,
+    QR,
+    KV,
+    KR,
+    QS,
+    KS,
+    Indices,
+    Lengths,
+    Partial,
+    Stats,
+    Output,
+    LSE,
+    Sink,
+    row,
+    H: tl.constexpr,
+    SQ: tl.constexpr,
+    K: tl.constexpr,
+    TOKENS: tl.constexpr,
+    ROPE: tl.constexpr,
+    SCALE: tl.constexpr,
+    HAS_LENGTH: tl.constexpr,
+    HAS_SINK: tl.constexpr,
+    SPLITS: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BH: tl.constexpr,
+    BN: tl.constexpr,
+    FULL_ROWS: tl.constexpr = 0,
+):
+    _vector_repair_row_heads(
+        Q, QR, KV, KR, QS, KS, Indices, Output, LSE, row, H, K, TOKENS, ROPE, SCALE, BH
+    )
 
 
 _SPARSE_MLA_CONFIGS = runtime.get_tuned_config("mthreads_sparse_fp8_mla")
@@ -7434,7 +7632,7 @@ def finish_v32_mixed(
                     tl.where(total > 0.0, tl.log(total), float("inf")),
                 )
     if needs_repair:
-        _sparse_fp8_row(
+        _vector_repair_row_heads(
             Q,
             QR,
             KV,
@@ -7442,25 +7640,53 @@ def finish_v32_mixed(
             QS,
             KS,
             Indices,
-            None,
-            None,
-            None,
             Output,
             LSE,
-            None,
             row,
             64,
-            1,
             TOPK,
             TOKENS,
             64,
             SCALE,
-            False,
-            False,
-            1,
-            TOPK,
             BH,
+        )
+
+
+@triton.jit
+def flagged_v32_repair(
+    Q,
+    QR,
+    KV,
+    KR,
+    QS,
+    KS,
+    Indices,
+    Output,
+    LSE,
+    Flags,
+    TOKENS: tl.constexpr,
+    TOPK: tl.constexpr,
+    SCALE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(Flags + row):
+        _vector_repair_row_heads(
+            Q,
+            QR,
+            KV,
+            KR,
+            QS,
+            KS,
+            Indices,
+            Output,
+            LSE,
+            row,
             64,
+            TOPK,
+            TOKENS,
+            64,
+            SCALE,
+            8,
         )
 
 
@@ -7691,7 +7917,24 @@ def flagged_sparse_fp8(
     columns = tl.arange(0, BLOCK_FLAGS)
     flags = tl.load(Flags + row * FLAGS_PER_ROW + columns, columns < FLAGS_PER_ROW, 0)
     if tl.max(flags, 0) != 0:
-        _repair_model1_row(Q, KV, QS, KS, Indices, Output, LSE, row, K, TOKENS, SCALE)
+        _vector_repair_row_heads(
+            Q,
+            None,
+            KV,
+            None,
+            QS,
+            KS,
+            Indices,
+            Output,
+            LSE,
+            row,
+            64,
+            K,
+            TOKENS,
+            0,
+            SCALE,
+            8,
+        )
 
 
 def prepare_flash_mla_sparse_fwd_w8a8(
@@ -7707,6 +7950,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
     topk_length: Optional[torch.Tensor] = None,
     attn_sink: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    cache_tokens: Optional[int] = None,
 ) -> tuple[
     Callable[[], tuple[torch.Tensor, torch.Tensor]], tuple[torch.Tensor, torch.Tensor]
 ]:
@@ -7793,6 +8037,20 @@ def prepare_flash_mla_sparse_fwd_w8a8(
     )
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("softmax_scale must be positive and finite")
+    max_tokens = k_nope.shape[0] * 64
+    if cache_tokens is None:
+        tokens = max_tokens
+    else:
+        if (
+            isinstance(cache_tokens, bool)
+            or not isinstance(cache_tokens, int)
+            or cache_tokens < 0
+            or cache_tokens > max_tokens
+        ):
+            raise ValueError(
+                f"cache_tokens must be an integer in [0, {max_tokens}], got {cache_tokens!r}"
+            )
+        tokens = cache_tokens
     rows, topk = batch * queries, indices.shape[-1]
     splits = max(
         1,
@@ -7804,6 +8062,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
     )
     use_v32 = (
         rows
+        and tokens > 0
         and queries == 1
         and heads == 64
         and q_rope.shape[-1] == 64
@@ -7815,7 +8074,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
         # One split gives the observed pipeline more pages to amortize startup.
         splits = 1
     chunk = triton.cdiv(topk, splits * 64) * 64
-    if rows * splits * heads * 2056 > 8 * 1024**3 or k_nope.shape[0] * 64 >= 2**31:
+    if rows * splits * heads * 2056 > 8 * 1024**3 or max_tokens >= 2**31:
         raise NotImplementedError(
             "workspace exceeds 8 GiB or cache exceeds INT32 indices"
         )
@@ -7834,7 +8093,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
         and heads == 64
         and q_rope.shape[-1] == 0
         and topk > 0
-        and k_nope.shape[0] > 0
+        and tokens > 0
         and topk_length is None
         and attn_sink is None
     ):
@@ -7849,7 +8108,8 @@ def prepare_flash_mla_sparse_fwd_w8a8(
                 lse,
                 scale,
                 combine_sparse_fp8.jit_function,
-                _sparse_fp8_row_outlined,
+                _sparse_fp8_row_vector,
+                tokens=tokens,
             )
         if short is not None:
             run_short, flags = short
@@ -7864,13 +8124,13 @@ def prepare_flash_mla_sparse_fwd_w8a8(
                     output,
                     lse,
                     topk,
-                    k_nope.shape[0] * 64,
+                    tokens,
                     scale,
                     flags.shape[1],
                     triton.next_power_of_2(flags.shape[1]),
                 )
                 with runtime.torch_device_fn.device(q_nope.device):
-                    grid = (rows, 2, 1)
+                    grid = (rows, 8, 1)
                     fallback = flagged_sparse_fp8.warmup(
                         *fallback_args, num_warps=4, num_stages=1, grid=grid
                     )
@@ -7892,13 +8152,21 @@ def prepare_flash_mla_sparse_fwd_w8a8(
         and heads == 64
         and q_rope.shape[-1] == 0
         and topk >= 128
-        and k_nope.shape[0] > 0
+        and tokens > 0
         and topk_length is None
         and attn_sink is None
     ):
         with runtime.torch_device_fn.device(q_nope.device):
             pipeline = prepare_model1_pipeline(
-                q_nope, k_nope, q_scale, k_scale, indices, output, lse, scale
+                q_nope,
+                k_nope,
+                q_scale,
+                k_scale,
+                indices,
+                output,
+                lse,
+                scale,
+                tokens=tokens,
             )
         if pipeline is not None:
             run_pipeline, bad_rows, bad_count = pipeline
@@ -7932,7 +8200,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
                 output,
                 lse,
                 topk,
-                k_nope.shape[0] * 64,
+                tokens,
                 scale,
                 rows if scan_rows else 0,
                 scan_rows,
@@ -7955,7 +8223,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
         HAS_TLE
         and use_v32
         and rows in (64, 132, 193, 449)
-        and 0 < k_nope.shape[0] <= (1 << 14)
+        and 0 < tokens <= (1 << 20)
         and scale <= 1.0
         and runtime.torch_device_fn.get_device_properties(
             q_nope.device
@@ -7972,6 +8240,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
                 mixed_v32_exact_repair,
                 combine_sparse_fp8.jit_function,
                 finish_v32_mixed,
+                tokens=tokens,
             )
         if mixed is not None:
 
@@ -8009,7 +8278,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
         heads,
         queries,
         topk,
-        k_nope.shape[0] * 64,
+        tokens,
         q_rope.shape[-1],
         scale,
         topk_length is not None,
@@ -8033,6 +8302,7 @@ def prepare_flash_mla_sparse_fwd_w8a8(
                 sparse_fp8_mla.jit_function,
                 mla_args,
                 _compact_v32_repair,
+                tokens=tokens,
             )
 
     combine_v32_pair = use_v32 and 64 <= rows < 96 and splits == 2
@@ -8093,6 +8363,7 @@ def flash_mla_sparse_fwd_w8a8(
     topk_length: Optional[torch.Tensor] = None,
     *,
     out: Optional[torch.Tensor] = None,
+    cache_tokens: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _, output = prepare_flash_mla_sparse_fwd_w8a8(
         q_nope,
@@ -8106,5 +8377,6 @@ def flash_mla_sparse_fwd_w8a8(
         attn_sink=attn_sink,
         topk_length=topk_length,
         out=out,
+        cache_tokens=cache_tokens,
     )
     return output

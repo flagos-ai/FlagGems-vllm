@@ -19,8 +19,8 @@
 
 The selection goes through the Ascend hardware sort because the packed
 ``uint64`` sort/topk kernels of the shared implementation cannot be lowered
-by the Ascend toolchain. The remaining kernels are shared with the generic
-module; this file is registered as the Ascend override of the operator.
+by the Ascend toolchain. Wide selections reuse the sorted values to avoid
+indirect gathers over the entire vocabulary.
 """
 
 from __future__ import annotations
@@ -73,15 +73,11 @@ class _DeviceBackedTensor:
 
 # Upper bound on the topk kernel's per-iteration gather width.
 _MAX_TOPK_BLOCK = 1024
+# A single vocabulary tile across Ascend devices. Keep the reference's
+# rank padding independent of the amount of data staged in local memory.
+_VOCAB_BLOCK = 4096
+_ASSEMBLE_BLOCK = 1024
 ORIGINAL_RANK_BLOCK_SIZE = tl.constexpr(8192)
-
-
-def _tuning_configs(name: str):
-    configs = runtime.get_tuned_config(name)
-    if configs:
-        return configs
-    meta = {} if name == "logprob_fill_ids" else {"BLOCK_SIZE": 1024}
-    return [triton.Config(meta, num_warps=4, num_stages=3)]
 
 
 @triton.jit
@@ -102,6 +98,7 @@ def _triton_scores_and_ranks_kernel(
     COMPUTE_RANK: tl.constexpr,
     COMPUTE_LOGPROBS: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    SCORES_READY: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0).to(tl.int64)
     row_ptr = logits_ptr + req_idx * logits_stride
@@ -133,15 +130,31 @@ def _triton_scores_and_ranks_kernel(
     if COMPUTE_LOGPROBS:
         lse = tl.log(se)
 
+    if COMPUTE_RANK:
+        # vLLM compares padded -inf lanes too when the sampled logit is -inf.
+        padded_tail = (
+            vocab_size + ORIGINAL_RANK_BLOCK_SIZE - 1
+        ) // ORIGINAL_RANK_BLOCK_SIZE * ORIGINAL_RANK_BLOCK_SIZE - vocab_size
+        rank += tl.where(sampled_logit == float("-inf"), padded_tail, 0)
+        tl.store(ranks_ptr + req_idx, rank)
+
+    if SCORES_READY and not COMPUTE_LOGPROBS:
+        return
+
     for j in range(0, num_scores, SCORES_BLOCK_SIZE):
         offsets = j + tl.arange(0, SCORES_BLOCK_SIZE)
         score_mask = offsets < num_scores
-        ids = tl.load(
-            token_ids_ptr + req_idx * token_ids_stride + offsets,
-            mask=score_mask,
-            other=0,
-        )
-        scores = tl.load(row_ptr + ids, mask=score_mask).to(tl.float32)
+        if SCORES_READY:
+            scores = tl.load(
+                output_ptr + req_idx * num_scores + offsets, mask=score_mask, other=0.0
+            )
+        else:
+            ids = tl.load(
+                token_ids_ptr + req_idx * token_ids_stride + offsets,
+                mask=score_mask,
+                other=0,
+            )
+            scores = tl.load(row_ptr + ids, mask=score_mask).to(tl.float32)
         if COMPUTE_LOGPROBS:
             scores = scores - max_val - lse
         if HAS_MASK:
@@ -152,13 +165,6 @@ def _triton_scores_and_ranks_kernel(
             )
             scores = tl.where(valid, scores, float("-inf"))
         tl.store(output_ptr + req_idx * num_scores + offsets, scores, mask=score_mask)
-
-    if COMPUTE_RANK:
-        padded_tail = (
-            vocab_size + ORIGINAL_RANK_BLOCK_SIZE - 1
-        ) // ORIGINAL_RANK_BLOCK_SIZE * ORIGINAL_RANK_BLOCK_SIZE - vocab_size
-        rank += tl.where(sampled_logit == float("-inf"), padded_tail, 0)
-        tl.store(ranks_ptr + req_idx, rank)
 
 
 def compute_token_logprobs(
@@ -178,9 +184,7 @@ def compute_token_logprobs(
     # Cap the kernel's per-iteration width so very large num_logprobs requests
     # stream the gather in bounded-size chunks, avoiding excessive mem use.
     topk_block_size = min(triton.next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK)
-    _tuned_logprob_kernel("logprob_triton_scores_ranks", topk_block_size)[
-        (batch_size,)
-    ](
+    _triton_scores_and_ranks_kernel[(batch_size,)](
         logprobs,
         token_ranks if token_ranks is not None else logprobs,
         logits,
@@ -192,15 +196,13 @@ def compute_token_logprobs(
         valid_mask.stride(0) if valid_mask is not None else 0,
         num_logprobs,
         vocab_size,
+        BLOCK_SIZE=_VOCAB_BLOCK,
+        SCORES_BLOCK_SIZE=topk_block_size,
         COMPUTE_RANK=token_ranks is not None,
         COMPUTE_LOGPROBS=True,
         HAS_MASK=valid_mask is not None,
     )
     return logprobs
-
-
-_SELECTION_BLOCK = 1024
-_ASSEMBLE_BLOCK = 1024
 
 
 @libentry()
@@ -216,7 +218,7 @@ def _selection_logits_kernel(
 
     The reference top-k ranks NaN above every finite value, while the hardware
     sort leaves NaN comparisons undefined; mapping NaN to ``inf`` makes the
-    ordering total. The caller gathers the original values afterwards.
+    ordering total. The caller restores original values for these entries.
     """
     row = tl.program_id(0)
     block = tl.program_id(1)
@@ -233,11 +235,16 @@ def _selection_logits_kernel(
 @triton.jit
 def _assemble_indices_kernel(
     topk_indices,
+    topk_values,
+    logits,
+    logits_stride,
+    scores,
     sampled_token_ids,
     out,
     k,
     out_stride,
     PACK_SAMPLED: tl.constexpr,
+    WRITE_SCORES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -250,12 +257,25 @@ def _assemble_indices_kernel(
         indices.to(tl.int64),
         mask=mask,
     )
+    if WRITE_SCORES:
+        values = tl.load(topk_values + row * k + cols, mask=mask, other=0.0)
+        # Selection maps NaN to +inf. Only tiles containing +inf need to
+        # recover original values via the much slower indirect loads.
+        if tl.max((values == float("inf")).to(tl.int32), 0) != 0:
+            values = tl.load(
+                logits + row * logits_stride + indices, mask=mask, other=0.0
+            ).to(tl.float32)
+        tl.store(scores + row * out_stride + cols + 1, values, mask=mask)
     if PACK_SAMPLED:
-        sampled = tl.load(sampled_token_ids + row)
-        tl.store(out + row * out_stride, sampled.to(tl.int64))
+        if block == 0:
+            sampled = tl.load(sampled_token_ids + row)
+            tl.store(out + row * out_stride, sampled.to(tl.int64))
+            if WRITE_SCORES:
+                value = tl.load(logits + row * logits_stride + sampled)
+                tl.store(scores + row * out_stride, value.to(tl.float32))
 
 
-def _launch_topk_indices(logits, k, sampled_token_ids=None):
+def _topk_indices(logits, k, sampled_token_ids=None, scores=None):
     """Select top-k tokens with the Ascend hardware sort.
 
     The packed-uint64 kernels of the shared implementation cannot be compiled
@@ -265,14 +285,14 @@ def _launch_topk_indices(logits, k, sampled_token_ids=None):
     batch, vocab = logits.shape
     pack_sampled = sampled_token_ids is not None
     selection = torch.empty((batch, vocab), dtype=torch.float32, device=logits.device)
-    _selection_logits_kernel[(batch, triton.cdiv(vocab, _SELECTION_BLOCK))](
+    _selection_logits_kernel[(batch, triton.cdiv(vocab, _VOCAB_BLOCK))](
         logits,
         logits.stride(0),
         selection,
         vocab,
-        BLOCK=_SELECTION_BLOCK,
+        BLOCK=_VOCAB_BLOCK,
     )
-    _, topk_indices = _ascend_topk(selection, k)
+    topk_values, topk_indices = _ascend_topk(selection, k)
     out = torch.empty(
         (batch, k + (1 if pack_sampled else 0)),
         dtype=torch.int64,
@@ -280,27 +300,19 @@ def _launch_topk_indices(logits, k, sampled_token_ids=None):
     )
     _assemble_indices_kernel[(batch, triton.cdiv(k, _ASSEMBLE_BLOCK))](
         topk_indices,
+        topk_values,
+        logits,
+        logits.stride(0),
+        scores if scores is not None else topk_values,
         sampled_token_ids if pack_sampled else topk_indices,
         out,
         k,
         out.stride(0),
         PACK_SAMPLED=pack_sampled,
+        WRITE_SCORES=scores is not None,
         BLOCK=_ASSEMBLE_BLOCK,
     )
     return out
-
-
-def _topk_indices(
-    logits: torch.Tensor,
-    k: int,
-    sampled_token_ids: torch.Tensor | None = None,
-    fused_scores: torch.Tensor | None = None,
-    fused_ranks: torch.Tensor | None = None,
-    fused_logprobs: bool = False,
-) -> torch.Tensor:
-    if k > logits.shape[-1]:
-        raise RuntimeError("selected index k out of range")
-    return _launch_topk_indices(logits, k, sampled_token_ids)
 
 
 def compute_topk_scores(
@@ -315,28 +327,28 @@ def compute_topk_scores(
 ) -> LogprobsTensors:
     assert num_logprobs >= 0
     batch_size, vocab_size = logits.shape
+    if num_logprobs > vocab_size:
+        raise RuntimeError("selected index k out of range")
+    # Kernels take a row stride but address columns and sampled IDs densely.
+    if logits.stride(-1) != 1:
+        logits = logits.contiguous()
+    sampled_token_ids = sampled_token_ids.contiguous()
+    if expanded_idx_mapping is not None:
+        expanded_idx_mapping = expanded_idx_mapping.contiguous()
     token_ranks = torch.empty(batch_size, dtype=torch.int64, device=logits.device)
-    # The fused chunk-sort chain uses packed uint64 keys that Ascend cannot
-    # compile; the plain indices path computes the same values.
-    fused_full = False
-    if fused_full:
-        scores = logits.new_empty((batch_size, vocab_size + 1), dtype=torch.float32)
+    # Wide top-k already produces contiguous scores. Reuse them to avoid
+    # one indirect global-memory load per selected token on Ascend.
+    reuse_scores = max_per_req_token_ids == 0 and num_logprobs >= _MAX_TOPK_BLOCK
+    scores = None
+    valid_mask = None
+    if reuse_scores:
+        scores = logits.new_empty((batch_size, num_logprobs + 1), dtype=torch.float32)
 
     if max_per_req_token_ids == 0:
-        # Fast path: no request asked for custom logprob_token_ids.
         logprob_token_ids = sampled_token_ids.unsqueeze(-1)
         if num_logprobs > 0:
             logprob_token_ids = _topk_indices(
-                logits,
-                num_logprobs,
-                sampled_token_ids,
-                scores if fused_full else None,
-                token_ranks if fused_full else None,
-                fused_logprobs=fused_full and not logits_mode,
-            )
-        if not logits_mode and not fused_full:
-            scores = compute_token_logprobs(
-                logits, logprob_token_ids, sampled_token_ids, token_ranks
+                logits, num_logprobs, sampled_token_ids, scores
             )
     else:
         # Some requests specified logprob_token_ids. Build the [batch_size,
@@ -355,9 +367,7 @@ def compute_topk_scores(
         num_cols = max(num_logprobs, max_per_req_token_ids)
         logprob_token_ids = sampled_token_ids.new_empty((batch_size, 1 + num_cols))
         valid_mask = torch.empty_like(logprob_token_ids, dtype=torch.bool)
-        _tuned_logprob_kernel("logprob_fill_ids", triton.next_power_of_2(num_cols))[
-            (batch_size,)
-        ](
+        _tuned_fill_ids_kernel(triton.next_power_of_2(num_cols))[(batch_size,)](
             logprob_token_ids,
             logprob_token_ids.stride(0),
             valid_mask,
@@ -372,21 +382,17 @@ def compute_topk_scores(
             NUM_TOPK=num_logprobs,
             NUM_COLS=num_cols,
         )
-        if not logits_mode:
-            scores = compute_token_logprobs(
-                logits,
-                logprob_token_ids,
-                sampled_token_ids,
-                token_ranks,
-                valid_mask,
-            )
-    if logits_mode and not fused_full:
+
+    if not logits_mode and not reuse_scores:
+        scores = compute_token_logprobs(
+            logits, logprob_token_ids, sampled_token_ids, token_ranks, valid_mask
+        )
+    else:
         num_scores = logprob_token_ids.shape[1]
-        scores = logits.new_empty((batch_size, num_scores), dtype=torch.float32)
+        if not reuse_scores:
+            scores = logits.new_empty((batch_size, num_scores), dtype=torch.float32)
         scores_block_size = min(triton.next_power_of_2(num_scores), _MAX_TOPK_BLOCK)
-        _tuned_logprob_kernel("logprob_triton_scores_ranks", scores_block_size)[
-            (batch_size,)
-        ](
+        _triton_scores_and_ranks_kernel[(batch_size,)](
             scores,
             token_ranks,
             logits,
@@ -399,7 +405,10 @@ def compute_topk_scores(
             num_scores,
             vocab_size,
             COMPUTE_RANK=True,
-            COMPUTE_LOGPROBS=False,
+            BLOCK_SIZE=_VOCAB_BLOCK,
+            SCORES_BLOCK_SIZE=scores_block_size,
+            COMPUTE_LOGPROBS=not logits_mode,
+            SCORES_READY=reuse_scores,
             HAS_MASK=max_per_req_token_ids > 0,
         )
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
@@ -467,25 +476,19 @@ def _fill_logprob_token_ids_kernel(
 
 
 @lru_cache(maxsize=64)
-def _tuned_logprob_kernel(name: str, tile_size: int):
-    kernel, tile_name, key = {
-        "logprob_triton_scores_ranks": (
-            _triton_scores_and_ranks_kernel,
-            "SCORES_BLOCK_SIZE",
-            ["vocab_size", "num_scores", "COMPUTE_LOGPROBS"],
-        ),
-        "logprob_fill_ids": (
-            _fill_logprob_token_ids_kernel,
-            "PADDED_COLS",
-            ["NUM_COLS", "NUM_TOPK"],
-        ),
-    }[name]
+def _tuned_fill_ids_kernel(tile_size: int):
     configs = []
-    for base_config in _tuning_configs(name):
+    for base_config in runtime.get_tuned_config("logprob_fill_ids") or [
+        triton.Config({}, num_warps=4, num_stages=3)
+    ]:
         config = copy(base_config)
-        config.kwargs = {**base_config.kwargs, tile_name: tile_size}
+        config.kwargs = {**base_config.kwargs, "PADDED_COLS": tile_size}
         configs.append(config)
-    return libentry()(libtuner(configs=configs, key=key)(kernel))
+    return libentry()(
+        libtuner(configs=configs, key=["NUM_COLS", "NUM_TOPK"])(
+            _fill_logprob_token_ids_kernel
+        )
+    )
 
 
 class LogprobTokenIdsState:
