@@ -52,9 +52,9 @@ GRAPH_SUPPORTED = (
 
 ASCEND_STATE_BLOCK = 32
 
-ASCEND_BASELINE = (
-    _benchmark._get_baseline_op() if flaggems_vllm.vendor_name == "ascend" else None
-)
+VLLM_NATIVE = _benchmark._get_baseline_op()
+HAS_VLLM_NATIVE = callable(VLLM_NATIVE)
+ASCEND_BASELINE = VLLM_NATIVE if flaggems_vllm.vendor_name == "ascend" else None
 ASCEND_BASELINE_UNAVAILABLE = (
     flaggems_vllm.vendor_name == "ascend" and ASCEND_BASELINE is None
 )
@@ -368,6 +368,33 @@ def test_matches_pytorch_reference(
         else:
             graph.replay()
         _assert_results(args, expected_state, expected_latent, kv_before)
+
+
+@pytest.mark.fused_save_compress_norm
+@pytest.mark.skipif(not HAS_VLLM_NATIVE, reason="vLLM native baseline unavailable")
+@pytest.mark.parametrize("compress_ratio", [1, 2])
+@pytest.mark.parametrize(
+    "num_tokens,num_reqs,block_nums",
+    SHAPE_TRIPLES,
+    ids=SHAPE_IDS,
+)
+@torch.inference_mode()
+def test_gems_matches_vllm_native(
+    compress_ratio,
+    num_tokens,
+    num_reqs,
+    block_nums,
+):
+    args = _make_case(compress_ratio, num_tokens, num_reqs, block_nums)
+    native_args = [
+        value.clone() if isinstance(value, torch.Tensor) else value for value in args
+    ]
+    VLLM_NATIVE(*native_args)
+    torch_device_fn.synchronize()
+
+    kv_before = args[0].clone()
+    flaggems_vllm.fused_save_compress_norm(*args)
+    _assert_results(args, native_args[2], native_args[-1], kv_before)
 
 
 @pytest.mark.fused_save_compress_norm
