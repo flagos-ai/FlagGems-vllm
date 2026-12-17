@@ -9,12 +9,10 @@ use packed uint32 gathers; other inputs retain the raw-byte path. Separate
 row schedules preserve small-token concurrency and large-row bandwidth.
 FP8 lookup tables are constructed inside each CTA on every invocation; K=1
 tabulates the exact weighted conversion without changing FP32 arithmetic.
-Compiled launchers cache code only. A CPU metadata bridge checks fresh storage
-and aliases; special inputs retain Python validation. Every call resolves its
-current pointers and stream, and respects Triton launch instrumentation hooks.
+Cached launchers specialize on tensor metadata. Each call checks current storage,
+aliases, pointers and stream before launching.
 """
 
-import logging
 from threading import RLock
 
 import torch
@@ -24,14 +22,47 @@ from triton import knobs as triton_knobs
 
 from flaggems_vllm import runtime
 from flaggems_vllm.ops.moe_unpermute import (
-    _HOST_SOURCE,
     _SUPPORTED_DTYPES,
     _available,
+    _cache_runner_metadata,
     _check_storage,
     _native_cast,
     _snapshot_if_overlap,
+    _try_guarded_launch,
 )
 from flaggems_vllm.utils import libentry, libtuner
+
+
+@triton.jit
+def _negate_dense_kernel(X, count, IS_UINT8: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    bits = tl.load(X + i, mask=i < count, other=0)
+    if IS_UINT8:
+        bits = -bits
+    else:
+        bits = bits ^ (1 << (X.dtype.element_ty.primitive_bitwidth - 1))
+    tl.store(X + i, bits, mask=i < count)
+
+
+def _negate_dense_storage_(tensor):
+    # A preserve-format clone has dense storage even when it retains transpose strides.
+    count = tensor.numel()
+    if count:
+        bits = {1: tl.uint8, 2: tl.uint16, 4: tl.uint32}[tensor.element_size()]
+        with runtime.torch_device_fn.device(tensor.device):
+            _negate_dense_kernel[(triton.cdiv(count, 256),)](
+                triton.reinterpret(tensor, bits),
+                count,
+                tensor.dtype == torch.uint8,
+                256,
+            )
+
+
+def _materialize_negative(tensor):
+    # Clear the lazy bit before copying, then negate the physical elements explicitly.
+    result = tensor._neg_view().clone(memory_format=torch.preserve_format)
+    _negate_dense_storage_(result)
+    return result
 
 
 @triton.jit
@@ -347,49 +378,19 @@ _fp8_k1_entry = _entry("metax_moe_unpermute_fp8_k1", _unpermute_fp8_k1_kernel)
 
 _launchers = {}
 _compile_lock = RLock()
-_host_prepare = None
+_last_runner = [None, None]
 _get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 _get_current_device = getattr(
     torch._C, "_cuda_getDevice", runtime.torch_device_fn.current_device
 )
 
 
-def _python_metadata(*args):
-    return None
-
-
-def _initialize_host_prepare():
-    global _host_prepare
-    with _compile_lock:
-        if _host_prepare is None:
-            try:
-                from torch.utils.cpp_extension import load_inline
-
-                # Shared source checks only fresh CPU tensor metadata, storage
-                # capacity and aliases. It neither computes nor launches kernels.
-                _host_prepare = load_inline(
-                    name="_fg_metax_moe_unpermute_host",
-                    cpp_sources=_HOST_SOURCE,
-                    extra_cflags=["-O3"],
-                    with_cuda=False,
-                    no_implicit_headers=True,
-                ).prepare
-            except Exception as exc:
-                logging.getLogger(__name__).warning(
-                    "MetaX metadata bridge unavailable; using Python validation: %s",
-                    exc,
-                )
-                _host_prepare = _python_metadata
-
-
-def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key):
+def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, key):
     runner = _launchers.get(key)
     if runner is None:
         if _get_current_device() != out.device.index:
             with runtime.torch_device_fn.device(out.device):
-                return _prepare_launcher(
-                    y, w, inv, off, out, n, h, k, local, rows, addresses, key
-                )
+                return _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, key)
         with _compile_lock:
             runner = _launchers.get(key)
             if runner is None:
@@ -453,6 +454,7 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key)
                     warmup=False,
                 )
                 runner = compiled[grid_fn(meta)]
+                runner.check_metadata = None
                 runner.constants = (*constants, meta["B"])
                 runner.grid = grid_fn(meta)
                 launcher = compiled.run
@@ -487,9 +489,6 @@ def _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, addresses, key)
 
 
 def _run_prepared(runner, addresses, device):
-    if _get_current_device() != device:
-        with runtime.torch_device_fn.device(device):
-            return _run_prepared(runner, addresses, device)
     stream = (
         _get_raw_stream(device)
         if _get_raw_stream is not None
@@ -527,10 +526,16 @@ def _launch(y, w, inv, off, out, n, h, k, local, rows):
         rows,
         tuple(p % 16 == 0 if p is not None else None for p in addresses),
     )
-    runner = _prepare_launcher(
-        y, w, inv, off, out, n, h, k, local, rows, addresses, key
-    )
-    _run_prepared(runner, addresses, out.device.index)
+    runner = _prepare_launcher(y, w, inv, off, out, n, h, k, local, rows, key)
+    _cache_runner_metadata(runner, y, w, inv, off, out, n, h, k, local, rows, addresses)
+    if runner.check_metadata is not None:
+        _last_runner[off is not None] = runner
+    device = out.device.index
+    if _get_current_device() == device:
+        _run_prepared(runner, addresses, device)
+    else:
+        with runtime.torch_device_fn.device(device):
+            _run_prepared(runner, addresses, device)
 
 
 def moe_unpermute(
@@ -548,42 +553,25 @@ def moe_unpermute(
     offsets. Overlapping reads are copied before writing the output. Empty
     N/H is a no-op; K=0 writes zeros. No backward formula is provided.
     """
-    if runtime.device.vendor_name == "metax":
-        if _host_prepare is None:
-            _initialize_host_prepare()
-        prepared = _host_prepare(
-            out,
-            permuted_hidden_states,
-            topk_weights,
-            inv_permuted_idx,
-            expert_first_token_offset,
-        )
-        if prepared is not None:
-            key, addresses = prepared
-            runner = _launchers.get(key)
-            if runner is None:
-                runner = _prepare_launcher(
-                    permuted_hidden_states,
-                    topk_weights,
-                    inv_permuted_idx,
-                    expert_first_token_offset,
-                    out,
-                    key[2],
-                    key[3],
-                    key[4],
-                    key[5],
-                    key[7],
-                    addresses,
-                    key,
-                )
-            _run_prepared(runner, addresses, key[0])
-            return
     y, w, inv, off = (
         permuted_hidden_states,
         topk_weights,
         inv_permuted_idx,
         expert_first_token_offset,
     )
+    # A cached launch receives raw pointers. A negative slice needs packing,
+    # and a negative destination needs a sign change after the launch.
+    # Route both through the view handling below, independent of cache guards.
+    out_neg = out.is_neg()
+    y_neg = y.is_neg()
+    runner = _last_runner[off is not None]
+    if (
+        runner is not None
+        and not out_neg
+        and not y_neg
+        and _try_guarded_launch(runner, out, y, w, inv, off, _run_prepared)
+    ):
+        return
     k = w.size(1)
     assert (
         y.size(-1) * y.element_size()
@@ -606,10 +594,10 @@ def moe_unpermute(
 
     # Match native dispatch normalization using preserve-format memory copies.
     original_out = out
-    if out.is_neg():
-        out = out.clone()
-    if y.is_neg():
-        y = y.clone()
+    if out_neg:
+        out = _materialize_negative(out)
+    if y_neg:
+        y = _materialize_negative(y)
     if w.is_neg() or w.is_conj():
         w = w.clone()
     if inv.is_neg() or inv.is_conj():
@@ -651,4 +639,5 @@ def moe_unpermute(
     _launch(y, w, inv, off, out, n, h, k, local, rows)
     if out is not original_out:
         with torch.no_grad():
-            original_out.copy_(out)
+            _negate_dense_storage_(out)
+            original_out._neg_view().copy_(out)

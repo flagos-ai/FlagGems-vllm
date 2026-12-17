@@ -1426,9 +1426,14 @@ hc_silu_mthreads:
     num_warps: 8
     num_stages: 1
 
+hc_gate_mix:
+  - META: {BLOCK_H: 512}
+    num_warps: 4
+    num_stages: 1
+
 hc_gate_mix_mthreads:
   - META: {BLOCK_M: 1, BLOCK_H: 128}
-    num_warps: 4
+    num_warps: 2
     num_stages: 1
   - META: {BLOCK_M: 1, BLOCK_H: 256}
     num_warps: 4
