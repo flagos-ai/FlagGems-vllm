@@ -101,12 +101,7 @@ from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
-from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
-    HygonFP8MegaMoELocalScratchPool,
-    HygonFP8MegaMoEWorkspace,
-    megamoe_fp8,
-    megamoe_int8,
-)
+from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
@@ -185,15 +180,12 @@ __all__ = [
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
-    "HygonFP8MegaMoELocalScratchPool",
-    "HygonFP8MegaMoEWorkspace",
     "ihc_pre",
     "int8_einsum",
     "lightning_indexer",
     "mamba_mixer",
     "marlin_gemm",
     "matmul_persistent",
-    "megamoe_fp8",
     "megamoe_int8",
     "mhc_pre_broadcast",
     "moe_permute",
@@ -263,3 +255,16 @@ __all__ += [
     "top_k_per_row_decode",
     "top_k_per_row_prefill",
 ]
+
+# Architecture-guarded FP8 MegaMoE registration: only expose on BW1101 gfx938
+# so gfx936 and other Hygon targets never select this implementation.
+from flaggems_vllm.runtime.backend._hygon.ops import (  # noqa: E402
+    megamoe as _hygon_megamoe,
+)
+
+if _hygon_megamoe.is_hygon_gfx938():
+    from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (  # noqa: E402,F401
+        megamoe_fp8,
+    )
+
+    __all__ += ["megamoe_fp8"]

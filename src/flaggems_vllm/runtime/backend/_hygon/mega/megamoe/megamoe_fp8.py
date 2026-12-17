@@ -1023,6 +1023,25 @@ def _validate_call(
     return weights._storage
 
 
+def is_hygon_gfx938(device=None) -> bool:
+    """Return True iff the target Hygon HIP device is BW1101 gfx938."""
+    if not torch.version.hip or not torch.cuda.is_available():
+        return False
+    try:
+        if isinstance(device, torch.device) and device.type == "cuda":
+            idx = device.index if device.index is not None else 0
+        elif isinstance(device, int):
+            idx = device
+        else:
+            idx = 0
+        arch = str(
+            getattr(torch.cuda.get_device_properties(idx), "gcnArchName", "")
+        ).split(":", 1)[0]
+    except Exception:
+        return False
+    return arch == "gfx938"
+
+
 def megamoe_fp8(
     hidden,
     topk_ids,
@@ -1050,6 +1069,8 @@ def megamoe_fp8(
         (``bf16(acc_fp32 * s)``) should pre-multiply ``routed_scaling_factor`` into
         FP32 ``topk_weights`` and pass ``output_scale=1.0``.
     """
+    if not is_hygon_gfx938(getattr(hidden, "device", None)):
+        raise NotImplementedError("FP8 MegaMoE requires BW1101 gfx938")
     packed = _validate_call(
         hidden,
         topk_ids,

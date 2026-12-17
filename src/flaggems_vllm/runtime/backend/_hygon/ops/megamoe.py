@@ -21,21 +21,23 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (
     default_tile_config,
     megamoe_int8,
 )
-from flaggems_vllm.runtime.backend._hygon.mega.megamoe_fp8 import (
+from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import (
     HygonFP8MegaMoELocalScratchPool,
     HygonFP8MegaMoEWeights,
     HygonFP8MegaMoEWorkspace,
+    is_hygon_gfx938,
     megamoe_fp8,
 )
 
 __all__ = [
+    "default_tile_config",
     "HygonFP8MegaMoELocalScratchPool",
     "HygonFP8MegaMoEWeights",
     "HygonFP8MegaMoEWorkspace",
+    "is_hygon_gfx938",
+    "megamoe_fp8",
+    "megamoe_int8",
     "MegaMoEContext",
     "MegaMoETileConfig",
     "MegaMoEWeights",
-    "default_tile_config",
-    "megamoe_fp8",
-    "megamoe_int8",
 ]
