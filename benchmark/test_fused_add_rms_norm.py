@@ -24,8 +24,8 @@ from . import base, consts
 
 VENDOR = flaggems_vllm.vendor_name
 
-# NVIDIA and Hygon expose fused_add_rms_norm through vLLM custom ops.
-# T-Head exposes it through the vllm_sail plugin's torch.ops._C op.
+# NVIDIA exposes fused_add_rms_norm through vLLM custom ops.
+# Hygon uses the vLLM-HCU DAS custom op; T-Head uses vllm_sail's torch.ops._C op.
 VLLM_NATIVE_VENDORS = {
     "nvidia",
 }
