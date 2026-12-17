@@ -29,6 +29,8 @@
 #                suffix under `src/flaggems_vllm/runtime/backend/_<vendor>`).
 # deps:          Vendor torch stack and accelerator libraries. Installed from
 #                `pypi_base` before FlagGems / vLLM so the vendor build wins.
+# runtime_deps:  Backend runtime helpers installed even when vendor stack
+#                installation is skipped (including `--no-venv`).
 # triton:        Vendor Triton package (used when COMPILER=triton).
 # flagtree:      FlagTree package (used when COMPILER=flagtree). Preferred
 #                whenever the backend publishes one.
@@ -62,13 +64,9 @@
 default_backend: nvidia-cuda133
 python: "3.12"
 pypi_base: "https://resource.flagos.net/repository/flagos-pypi-{vendor}/simple"
-# FlagGems is published to the shared hosted index (also mirrored in the
-# per-vendor indexes). Pin the release that this repository's tests target.
+# The shared FlagGems installer uses only the daily index for every backend.
 flag_gems_version: "5.4.0"
-flag_gems_index: "https://resource.flagos.net/repository/flagos-pypi-hosted/simple"
-# Searched when the index above lacks the pinned release (the hosted index does
-# not carry every FlagGems release; the daily index does).
-flag_gems_fallback_index: "https://resource.flagos.net/repository/flagos-pypi-daily/simple"
+flag_gems_index: "https://resource.flagos.net/repository/flagos-pypi-daily/simple/"
 # Fallback index for packages the vendor indexes do not carry. It defaults to
 # the Aliyun PyPI mirror because the CI runners reach pypi.org slowly. Set
 # PIP_INDEX_URL (for example to https://pypi.org/simple) to use another index.
@@ -91,7 +89,7 @@ runtime_deps:
   - "packaging"
   - "pybind11"
   - "PyYAML>=6.0"
-  - "sqlalchemy"
+  - "sqlalchemy>=1.4.31,<2.1"
 
 # Short vendor names accepted on the command line (setup.sh <alias>).
 aliases:
@@ -103,6 +101,7 @@ aliases:
   mthreads: mthreads-musa520
   cambricon: cambricon-neuware472
   enflame: enflame-tops1106
+  evas: evas-epoch100
   kunlunxin: kunlunxin-xre5371
   thead: thead-ppu210
   tsingmicro: tsingmicro-tsm260610
@@ -184,8 +183,9 @@ backends:
       - vllm-ascend==0.24.0rc1
     env_source:
       - /usr/local/Ascend/cann/set_env.sh
-    deps:
+    runtime_deps:
       - cann-shmem==1.6.0
+    deps:
       - torch==2.10.0+cpu
       - torch-npu==2.10.0
       - decorator==5.2.1
@@ -416,6 +416,26 @@ backends:
       - torchvision==0.25.0+cpu
       - torch-gcu==2.10.0+3.7.20260408
       - flash-attn==2.7.2+torch.2.10.0.gcu.3.4.20260506
+
+  # ---------------------------------------------------------------------------
+  # EVAS EPOCH100 LPU
+  # ---------------------------------------------------------------------------
+  evas-epoch100:
+    vendor: evas
+    python: "3.10"
+    flagtree: flagtree==0.7.0+evas3.6
+    vllm_note: >-
+      EVAS vLLM is shipped by the vendor SDK/image. Run
+      `tools/setup.sh --no-venv evas` inside that environment, or set
+      VLLM_PACKAGE.
+    env:
+      FLAGTREE_BACKEND: evas
+      GEMS_VENDOR: evas
+      GLIBC_TUNABLES: glibc.rtld.optional_static_tls=262144
+    deps:
+      - numpy==1.26.4
+      - torch==2.11.0+cpu
+      - torch_lpu==2.11.0+tag.cxx11.abi
 
   # ---------------------------------------------------------------------------
   # Kunlunxin XPU

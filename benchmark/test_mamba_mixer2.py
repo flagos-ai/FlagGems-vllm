@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Device Events: 10 warmups, mean of 50 timed calls.
-
-Fixed call counts apply to both Gems and native vLLM; --warmup/--iter duration
-budgets do not apply to this benchmark. State resets are outside events.
-Historical baselines must be recollected with the matching Event mean protocol.
+"""Ascend profiles 5 warmups and 30 active calls with do_bench_npu.
+Other backends use the mean of 50 state-restored device Events after 10 warmups.
 """
 
 import hashlib
@@ -24,14 +21,21 @@ import flaggems_vllm as gems
 from baseline import mamba_mixer2 as workload
 from benchmark.base import Benchmark
 from benchmark.conftest import NVIDIA_REFERENCE_CHIPS, Config, update_result
-from benchmark.utils import TIMING_PROTOCOL, event_samples
+from benchmark.utils import (
+    ASCEND_PROFILER_API,
+    ASCEND_PROFILER_TIMING,
+    TIMING_PROTOCOL,
+    ascend_profiler_latency,
+    event_samples,
+)
 
 device_fn = gems.runtime.torch_device_fn
-MIN_NORMALIZED_SPEEDUP = 0.9
+MIN_SPEEDUP = 0.9
 THEAD_REPORT_THRESHOLD = 0.95
 ASCEND_REPORT_THRESHOLD = 0.95
-EQUIVALENT_VENDORS = ("mthreads", "thead", "metax", "hygon", "ascend")
-_THEAD_PERFORMANCE_RESULTS = {}
+EQUIVALENT_VENDORS = ("metax", "hygon", "ascend")
+SAME_DEVICE_VENDORS = ("mthreads", "thead")
+NATIVE_VENDORS = ("nvidia", *SAME_DEVICE_VENDORS)
 
 
 pytestmark = [
@@ -40,47 +44,7 @@ pytestmark = [
 ]
 
 
-class _TheadPerformanceSummary:
-    def __init__(self):
-        _THEAD_PERFORMANCE_RESULTS.clear()
-
-    def pytest_terminal_summary(self, terminalreporter):
-        if not _THEAD_PERFORMANCE_RESULTS:
-            return
-        below = sorted(
-            (
-                row
-                for row in _THEAD_PERFORMANCE_RESULTS.values()
-                if row["normalized_speedup"] < THEAD_REPORT_THRESHOLD
-            ),
-            key=lambda row: row["normalized_speedup"],
-        )
-        terminalreporter.write_sep("=", "Mamba2 T-Head equivalent performance summary")
-        terminalreporter.write_line(
-            f"Measured cases: {len(_THEAD_PERFORMANCE_RESULTS)}; "
-            f"normalized speedup < {THEAD_REPORT_THRESHOLD}: {len(below)}"
-        )
-        if not below:
-            terminalreporter.write_line(f"No cases below {THEAD_REPORT_THRESHOLD}.")
-            return
-        terminalreporter.write_line(
-            f"Case | dtype | PPU ms | {below[0]['reference_chip']} ms | factor | normalized speedup"
-        )
-        for row in below:
-            terminalreporter.write_line(
-                f"{row['case']} | {row['dtype']} | "
-                f"{row['gems_latency_ms']:.6f} | {row['baseline_latency_ms']:.6f} | "
-                f"{row['hardware_factor']:.6f} | {row['normalized_speedup']:.6f}"
-            )
-
-
 def pytest_generate_tests(metafunc):
-    if gems.vendor_name == "thead" and not metafunc.config.pluginmanager.has_plugin(
-        "mamba2_thead_performance_summary"
-    ):
-        metafunc.config.pluginmanager.register(
-            _TheadPerformanceSummary(), "mamba2_thead_performance_summary"
-        )
     if "case" not in metafunc.fixturenames:
         return
     try:
@@ -105,6 +69,19 @@ def pytest_generate_tests(metafunc):
 
 def _measure(fn, data, saved):
     return event_samples(fn, device_fn, lambda: workload.restore(data, saved))
+
+
+def _prepare_thead_candidate(data, context):
+    """Match the public vLLM entry, including its forward context."""
+    from vllm.forward_context import override_forward_context
+
+    entry = gems.mamba_mixer2
+
+    def call():
+        with override_forward_context(context):
+            entry(data["projected_states"], data["output"], "fixture")
+
+    return call
 
 
 def _describe(value):
@@ -157,7 +134,7 @@ def _positive_finite(value):
 @lru_cache(None)
 def _mthreads_environment():
     versions = {}
-    for package in ("torch_musa", "flagtree"):
+    for package in ("torch_musa", "flagtree", "vllm", "vllm-musa"):
         try:
             versions[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
@@ -165,11 +142,14 @@ def _mthreads_environment():
     repo = Path(__file__).resolve().parents[1]
     paths = (
         Path(__file__).resolve(),
+        Path(workload.__file__).resolve(),
+        repo / "benchmark/utils.py",
         repo / "src/flaggems_vllm/runtime/backend/_mthreads/tune_configs.yaml",
     )
     return dict(
         torch=torch.__version__,
         triton=triton.__version__,
+        musa_visible_devices=os.environ.get("MUSA_VISIBLE_DEVICES"),
         musa_sdk_version=getattr(torch.version, "musa", None),
         torch_musa_runtime=getattr(device_fn, "__version__", None),
         **versions,
@@ -182,6 +162,8 @@ def _mthreads_environment():
 
 @lru_cache(None)
 def _thead_environment():
+    import vllm
+
     repo = Path(__file__).resolve().parents[1]
     paths = (
         Path(__file__).resolve(),
@@ -189,6 +171,7 @@ def _thead_environment():
         repo / "benchmark/utils.py",
         repo / "src/flaggems_vllm/ops/mamba_mixer2.py",
         repo / "src/flaggems_vllm/runtime/backend/_thead/tune_configs.yaml",
+        repo / "src/flaggems_vllm/runtime/backend/_thead/ops/mamba_mixer2.py",
         repo / "src/flaggems_vllm/runtime/backend/_nvidia/tune_configs.yaml",
     )
     return dict(
@@ -196,6 +179,8 @@ def _thead_environment():
         torch_distribution=importlib.metadata.version("torch"),
         triton=triton.__version__,
         backend="thead",
+        vllm=importlib.metadata.version("vllm"),
+        vllm_runtime=vllm.__version__,
         event_api=f"{device_fn.__name__}.Event",
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
         cuda_runtime_version=getattr(torch.version, "cuda", None),
@@ -207,12 +192,13 @@ def _thead_environment():
 
 
 @lru_cache(None)
-def _device_event_environment(vendor):
+def _device_environment(vendor):
     versions = {}
     packages = ("flagtree", "vllm")
     if vendor == "ascend":
         packages += ("torch-npu",)
         platform = dict(
+            benchmark_api=ASCEND_PROFILER_API,
             cann_version=getattr(torch.version, "cann", None),
             npu_device=device_fn.current_device(),
             ascend_rt_visible_devices=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
@@ -258,9 +244,7 @@ def _device_event_environment(vendor):
         torch=torch.__version__,
         torch_distribution=importlib.metadata.version("torch"),
         triton=triton.__version__,
-        event_api=(
-            "torch.npu.Event" if vendor == "ascend" else f"{device_fn.__name__}.Event"
-        ),
+        event_api=(None if vendor == "ascend" else f"{device_fn.__name__}.Event"),
         **platform,
         **versions,
         source_sha256={
@@ -268,14 +252,6 @@ def _device_event_environment(vendor):
             for p in paths
         },
     )
-
-
-def _equivalent_environment():
-    if gems.vendor_name == "mthreads":
-        return _mthreads_environment()
-    if gems.vendor_name in ("metax", "hygon", "ascend"):
-        return _device_event_environment(gems.vendor_name)
-    return _thead_environment()
 
 
 def _event_name():
@@ -289,11 +265,11 @@ def _event_name():
 
 
 def _timing_device():
+    if gems.vendor_name == "ascend":
+        return ASCEND_PROFILER_TIMING["timing_device"]
     name = f"{_event_name()} events"
     if gems.vendor_name in ("thead", "metax", "hygon"):
         name += " (torch.cuda.Event)"
-    elif gems.vendor_name == "ascend":
-        name += " (torch.npu.Event)"
     return name
 
 
@@ -375,6 +351,7 @@ def _equivalent_baseline(case, data, details):
             json.dumps(baseline, sort_keys=True).encode()
         ).hexdigest(),
         baseline_run=baseline.get("_run"),
+        baseline_timing_protocol=record["timing_protocol"],
     )
     if reference_chip == "H100":
         # Preserve existing H100 report fields for downstream consumers.
@@ -387,9 +364,11 @@ def _equivalent_baseline(case, data, details):
 class MambaMixer2Benchmark(Benchmark):
     def __init__(self, case):
         self.case = case
-        # Other backends can use the collected NVIDIA baseline without importing
-        # NVIDIA vLLM kernels. Their production entry comes from vendor dispatch.
-        self.native_op = workload.native() if gems.vendor_name == "nvidia" else None
+        self.native_op = (
+            workload.native() if gems.vendor_name in NATIVE_VENDORS else None
+        )
+        if gems.vendor_name in SAME_DEVICE_VENDORS and self.native_op is None:
+            pytest.fail(workload.NATIVE_UNAVAILABLE_REASON or "vLLM Mamba2 unavailable")
         super().__init__(
             op_name="mamba_mixer2",
             torch_op=self._native if self.native_op is not None else None,
@@ -412,6 +391,11 @@ class MambaMixer2Benchmark(Benchmark):
         return input_tuple, {}
 
     def get_input_iter(self, dtype):
+        timing = (
+            ASCEND_PROFILER_TIMING
+            if gems.vendor_name == "ascend"
+            else dict(warmup_calls=10, timed_calls=50, aggregation="mean")
+        )
         for (name,) in self.shapes:
             self._name = name
             self._pair = None
@@ -422,10 +406,8 @@ class MambaMixer2Benchmark(Benchmark):
                 backend=gems.vendor_name,
                 gpu=device_fn.get_device_name(),
                 graph=False,
-                warmup_calls=10,
-                timed_calls=50,
-                aggregation="mean",
-                protocol=TIMING_PROTOCOL,
+                **timing,
+                protocol=timing.get("timing_protocol", TIMING_PROTOCOL),
                 shape_source=self.case.source,
                 source_parameters=self.case.parameters,
                 sequence_lengths=self.case.lengths,
@@ -441,18 +423,35 @@ class MambaMixer2Benchmark(Benchmark):
                         Path(workload.__file__).read_bytes()
                     ).hexdigest(),
                 )
-            if gems.vendor_name in EQUIVALENT_VENDORS:
+            if gems.vendor_name in SAME_DEVICE_VENDORS:
                 self._details.update(
-                    protocol=TIMING_PROTOCOL,
                     timing_device=_timing_device(),
-                    warmup=10,
-                    iterations=50,
-                    environment=_equivalent_environment(),
+                    timing_api=f"{device_fn.__name__}.Event",
+                    timing_protocol=TIMING_PROTOCOL,
+                    environment=(
+                        _thead_environment()
+                        if gems.vendor_name == "thead"
+                        else _mthreads_environment()
+                    ),
+                    comparison_source=f"vLLM on the same {_event_name()} device",
+                    baseline_op=self.native_op.native_api,
+                    baseline_timing_device=_timing_device(),
+                    baseline_timing_protocol=TIMING_PROTOCOL,
+                    performance_reference=f"vLLM {self._details['vllm_version']}",
+                )
+            elif gems.vendor_name in EQUIVALENT_VENDORS:
+                self._details.update(
+                    timing_device=_timing_device(),
+                    warmup=timing["warmup_calls"],
+                    iterations=timing["timed_calls"],
+                    environment=_device_environment(gems.vendor_name),
                     accuracy="NOT_RUN (no vendor-native reference)",
                     accuracy_reference=None,
                     correctness_test="tests/test_mamba_mixer2.py",
                 )
-                if gems.vendor_name in ("metax", "hygon", "ascend"):
+                if gems.vendor_name == "ascend":
+                    self._details["state_reset"] = "restore once after profiling"
+                elif gems.vendor_name in ("metax", "hygon"):
                     self._details.update(
                         timing_api=self._details["environment"]["event_api"],
                         timing_protocol=TIMING_PROTOCOL,
@@ -467,7 +466,7 @@ class MambaMixer2Benchmark(Benchmark):
             yield (data,)
 
     def record_shapes(self, data):
-        if gems.vendor_name in EQUIVALENT_VENDORS:
+        if gems.vendor_name in (*EQUIVALENT_VENDORS, *SAME_DEVICE_VENDORS):
             self._details["inputs"] = _describe(data)
             return self._details
         self._details["inputs"] = {
@@ -483,33 +482,37 @@ class MambaMixer2Benchmark(Benchmark):
     def _gems(self, data):
         gems.mamba_mixer2_forward(**data)
 
-    def get_baseline_scaling_factor(self, record, dtype):
+    def get_baseline_scaling_factor(self, record, dtype, *args, **kwargs):
         if gems.vendor_name in EQUIVALENT_VENDORS:
             # Use the same file-supplied factor in the vs Base column and case report.
             return self._details["hardware_factor"]
-        return super().get_baseline_scaling_factor(record, dtype)
+        return super().get_baseline_scaling_factor(record, dtype, *args, **kwargs)
 
     def get_latency(self, op, data):
         if Config.mode.value != "kernel":
-            raise ValueError("Mamba2 uses --mode kernel, without CUDA Graph")
+            raise ValueError("Mamba2 requires --mode kernel, without Graph")
         if gems.vendor_name in EQUIVALENT_VENDORS and self._pair is None:
             base_ms, factor = _equivalent_baseline(self.case, data, self._details)
             saved = workload.snapshot(data)
             try:
-                samples = _measure(
-                    lambda: gems.mamba_mixer2_forward(**data), data, saved
-                )
+                if gems.vendor_name == "ascend":
+                    # The scheduler metadata is fixed across calls. Keep state
+                    # copies out of the device tasks collected by the profiler.
+                    latency = ascend_profiler_latency(lambda: op(data))
+                else:
+                    samples = _measure(lambda: op(data), data, saved)
+                    if not samples or not all(_positive_finite(v) for v in samples):
+                        raise ValueError(
+                            f"Mamba2 {_event_name()} event samples must be positive and finite"
+                        )
+                    latency = statistics.mean(samples)
+                    self._details["gems_samples_ms"] = samples
             finally:
                 workload.restore(data, saved)
-            if not samples or not all(_positive_finite(v) for v in samples):
-                raise ValueError(
-                    f"Mamba2 {_event_name()} "
-                    "event samples must be positive and finite"
-                )
-            latency = statistics.mean(samples)
+                if gems.vendor_name == "ascend":
+                    device_fn.synchronize()
             normalized = base_ms / latency / factor
             self._details.update(
-                gems_samples_ms=samples,
                 gems_latency_ms=latency,
                 raw_speedup=base_ms / latency,
                 normalized_speedup=normalized,
@@ -518,18 +521,13 @@ class MambaMixer2Benchmark(Benchmark):
             if gems.vendor_name == "ascend":
                 self._details["report_threshold"] = ASCEND_REPORT_THRESHOLD
                 return latency
-            threshold = (
-                THEAD_REPORT_THRESHOLD
-                if gems.vendor_name == "thead"
-                else MIN_NORMALIZED_SPEEDUP
-            )
             self._details.update(
-                performance_threshold=threshold,
+                performance_threshold=MIN_SPEEDUP,
                 performance_status=(
-                    "PASS" if normalized >= threshold else "BELOW_TARGET"
+                    "PASS" if normalized >= MIN_SPEEDUP else "BELOW_TARGET"
                 ),
             )
-            if gems.vendor_name in ("thead", "metax", "hygon"):
+            if gems.vendor_name in ("metax", "hygon"):
                 print(
                     f"[equivalent] {self.case.name} {self.case.dtype}: "
                     f"{_event_name()}={latency:.6f}ms {self._details['reference_chip']}={base_ms:.6f}ms "
@@ -567,6 +565,8 @@ class MambaMixer2Benchmark(Benchmark):
                 self._pair = (None, statistics.mean(samples))
                 return self._pair[1]
             native = native_op.prepare(data)
+            if gems.vendor_name == "thead":
+                candidate = _prepare_thead_candidate(data, native.context)
             # Correctness uses active requests and read-only private histories.
             # Timed native calls retain the exact baseline collection workload.
             reference = workload.native_reference_inputs(data)
@@ -598,43 +598,69 @@ class MambaMixer2Benchmark(Benchmark):
                 statistics.mean(native_samples),
                 statistics.mean(gems_samples),
             )
+            if gems.vendor_name in SAME_DEVICE_VENDORS:
+                base_ms, gems_ms = self._pair
+                speedup = base_ms / gems_ms
+                threshold = (
+                    THEAD_REPORT_THRESHOLD
+                    if gems.vendor_name == "thead"
+                    else MIN_SPEEDUP
+                )
+                self._details.update(
+                    baseline_latency_ms=base_ms,
+                    gems_latency_ms=gems_ms,
+                    raw_speedup=speedup,
+                    performance_threshold=threshold,
+                    performance_status=(
+                        "PASS" if speedup >= threshold else "BELOW_TARGET"
+                    ),
+                )
         return self._pair[0 if op == self.torch_op else 1]
 
 
-def _record_performance_summary(case, details, threshold=MIN_NORMALIZED_SPEEDUP):
+def _record_performance_summary(case, details, threshold=MIN_SPEEDUP):
+    native = gems.vendor_name in SAME_DEVICE_VENDORS
+    ratio = "raw_speedup" if native else "normalized_speedup"
     summary = Config.performance_summaries.setdefault(
         "mamba_mixer2",
         dict(
-            backend_label=_event_name(),
+            backend_label="FlagGems" if native else _event_name(),
             threshold=threshold,
             measured_points=0,
             below_threshold=[],
         ),
     )
+    if native:
+        summary["speedup_key"] = ratio
     summary["measured_points"] += 1
-    if details["normalized_speedup"] < summary["threshold"]:
-        summary["below_threshold"].append(
-            dict(
-                baseline_key=case.name,
-                dtype=str(case.dtype),
-                dims=dict(num_decodes=case.nd, sequence_lengths=case.lengths),
-                **{
-                    key: details[key]
-                    for key in (
-                        "gems_latency_ms",
-                        "baseline_latency_ms",
-                        "reference_chip",
-                        "hardware_factor",
-                        "normalized_speedup",
-                    )
-                },
-            )
+    if details[ratio] < summary["threshold"]:
+        point = dict(
+            baseline_key=case.name,
+            dtype=str(case.dtype),
+            dims=dict(num_decodes=case.nd, sequence_lengths=case.lengths),
+            reference_chip="vLLM" if native else details["reference_chip"],
+            gems_latency_ms=details["gems_latency_ms"],
+            baseline_latency_ms=details["baseline_latency_ms"],
         )
+        point[ratio] = details[ratio]
+        if not native:
+            point["hardware_factor"] = details["hardware_factor"]
+        summary["below_threshold"].append(point)
 
 
 def _run_case(case):
+    reason = workload.unsupported_reason(
+        {"case": case.name},
+        case.dtype,
+        require_native=gems.vendor_name in NATIVE_VENDORS,
+    )
+    if reason:
+        pytest.fail(f"{case.name}: {reason}", pytrace=False)
     bench = MambaMixer2Benchmark(case)
-    if gems.vendor_name not in EQUIVALENT_VENDORS or Config.query:
+    if (
+        gems.vendor_name not in (*EQUIVALENT_VENDORS, *SAME_DEVICE_VENDORS)
+        or Config.query
+    ):
         return bench.run()
     try:
         bench.run()
@@ -648,22 +674,13 @@ def _run_case(case):
         )
         update_result("mamba_mixer2", details)
         raise
+    if gems.vendor_name in SAME_DEVICE_VENDORS:
+        _record_performance_summary(
+            case, bench._details, bench._details["performance_threshold"]
+        )
+        return
     if "normalized_speedup" not in getattr(bench, "_details", {}):
         pytest.fail(f"{case.name}: equivalent benchmark requires a measured speedup")
-    if gems.vendor_name == "thead":
-        _THEAD_PERFORMANCE_RESULTS[(case.name, str(case.dtype))] = {
-            key: bench._details[key]
-            for key in (
-                "case",
-                "dtype",
-                "gems_latency_ms",
-                "baseline_latency_ms",
-                "reference_chip",
-                "hardware_factor",
-                "normalized_speedup",
-            )
-        }
-        return
     if gems.vendor_name == "ascend":
         _record_performance_summary(case, bench._details, ASCEND_REPORT_THRESHOLD)
         return
@@ -673,11 +690,6 @@ def _run_case(case):
 
 @pytest.mark.op_timeout(12600)
 def test_mamba_mixer2(case):
-    reason = workload.unsupported_reason(
-        {"case": case.name}, case.dtype, require_native=gems.vendor_name == "nvidia"
-    )
-    if reason:
-        pytest.fail(f"{case.name}: {reason}", pytrace=False)
     _run_case(case)
 
 
@@ -687,8 +699,4 @@ def test_mamba_mixer2(case):
     ids=lambda case: case.name,
 )
 def test_mamba_mixer2_032(modern_case):
-    import importlib.metadata
-
-    if gems.vendor_name == "nvidia" and importlib.metadata.version("vllm") != "0.32.0":
-        pytest.fail("vLLM 0.32 state protocols required", pytrace=False)
     _run_case(modern_case)

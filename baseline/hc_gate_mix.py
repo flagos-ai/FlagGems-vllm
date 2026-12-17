@@ -7,11 +7,12 @@ import importlib
 import torch
 
 OP_NAME = "hc_gate_mix"
-NATIVE_MODULE = (
-    "vllm_metax.models.qwen4_exp.metax.ops.hc"
-    if getattr(torch.version, "maca", None)
-    else "vllm.models.qwen4_exp.nvidia.ops.hc"
-)
+if getattr(torch.version, "maca", None):
+    NATIVE_MODULE = "vllm_metax.models.qwen4_exp.metax.ops.hc"
+elif hasattr(torch, "npu") and torch.npu.is_available():
+    NATIVE_MODULE = "vllm_ascend.ops.triton.qwen4_exp.hc"
+else:
+    NATIVE_MODULE = "vllm.models.qwen4_exp.nvidia.ops.hc"
 NATIVE_API = NATIVE_MODULE + "." + OP_NAME
 NATIVE_VERSION = None
 NATIVE_UNAVAILABLE_REASON = None

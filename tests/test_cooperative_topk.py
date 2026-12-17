@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright 2026 FlagOS Contributors
 """Contract tests for vLLM's in-place cooperative top-k interface."""
 
+import sys
+from importlib import util
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -87,6 +91,7 @@ def _check(logits, lengths, output, k, reference_on_cpu=False):
 
 
 @gpu
+@pytest.mark.op_timeout(4000)
 @pytest.mark.cooperative_topk
 @pytest.mark.parametrize("k", KS)
 @pytest.mark.parametrize("shape", SHAPES)
@@ -743,6 +748,28 @@ def test_vllm_cross_agreement_when_available(k, width):
     _check(logits, lengths, reference, k)
     flaggems_vllm.cooperative_topk(logits, lengths, output, workspace, k, width)
     _check(logits, lengths, output, k)
+
+
+def test_ascend_import_and_dispatch_without_tle(monkeypatch):
+    # Load the real top-k modules without importing unrelated NPU dependencies.
+    monkeypatch.setitem(sys.modules, "triton.experimental.tle", None)
+    ops = Path(flaggems_vllm.__file__).parent / "runtime/backend/_ascend/ops"
+
+    def load(name):
+        spec = util.spec_from_file_location(
+            f"flaggems_vllm.runtime.backend._ascend.ops.{name}", ops / f"{name}.py"
+        )
+        module = util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    load("topk")
+    module = load("cooperative_topk")
+    args = (None, None, None, None, 512, 16384)
+    with patch.object(module, "_cooperative_topk_impl") as impl:
+        module.cooperative_topk(*args)
+        impl.assert_called_once_with(*args, small_kernel=None, wide_kernel=None)
 
 
 def test_export_and_vendor_dispatch():

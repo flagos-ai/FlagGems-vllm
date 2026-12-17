@@ -842,7 +842,7 @@ chunk_kda_ho:
       num_stages: stages
     bv: [32]
     warps: [2, 4]
-    stages: [2, 3]
+    stages: [1]
 
 fused_recurrent_kda_packed_decode_tiny_fp32:
   - META:
