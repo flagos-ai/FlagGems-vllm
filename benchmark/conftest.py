@@ -135,6 +135,10 @@ class BenchConfig:
 
 H100_DATA_DIR = Path(__file__).resolve().parent / "base_data"
 H100_OPERATORS = (
+    "chunk_kda_fwd",
+    "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
+    "fused_kda_gate_beta",
     "fused_mla_kv_concat",
     "fused_q_cutedsl",
     "fused_qk_norm_rope",
@@ -525,29 +529,16 @@ def setup_once(request):
         print("\nThis is query mode; all benchmark functions will be skipped.")
 
 
-def _safe_empty_cache():
-    """Release cached blocks, tolerating an already-faulted device context.
-
-    A reference kernel that faults the device (``CUDA error: an illegal memory
-    access``) makes the following ``empty_cache`` raise as well, which would
-    turn a clean "baseline unusable" skip into a teardown ERROR.
-    """
-    try:
-        torch_device_fn.empty_cache()
-    except Exception as exc:  # noqa: BLE001
-        print(f"empty_cache skipped after device fault: {type(exc).__name__}: {exc}")
-
-
 @pytest.fixture(scope="function", autouse=True)
 def clear_function_cache():
     yield
-    _safe_empty_cache()
+    torch_device_fn.empty_cache()
 
 
 @pytest.fixture(scope="module", autouse=True)
 def clear_module_cache():
     yield
-    _safe_empty_cache()
+    torch_device_fn.empty_cache()
 
 
 @pytest.fixture()
