@@ -3238,11 +3238,15 @@ ops:
     pass, skipping PAD entries inside the kernel.
     Targeted at vllm-ascend versions earlier than 0.30.0. When it is later
     than 0.30.0, the upstream has implemented its own Triton kernel.
+    Also served on Hygon by flaggems_vllm.scatter_conv_state, as plain Triton
+    (v0, default) or through TLE shared memory (v1), selected by
+    GET_FLAGGEMS_VERSION.
   for:
     - torch chain (arange/masked_fill -> where/zeros_like/sum -> index_copy_)
   labels:
     - fused
     - FLA
+    - TLE
   kind:
     - Attention
   stages:
