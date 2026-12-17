@@ -834,6 +834,78 @@ def _bw1101_prefill_compare(outputs, expected):
     flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
 )
 @pytest.mark.parametrize(
+    "batch, key, offset, padding",
+    [
+        pytest.param(16, "q", 1, 0, id="direct-query"),
+        pytest.param(24, "q", 1, 0, id="global-query"),
+        pytest.param(8, "k_cache", 2, 0, id="main-offset"),
+        pytest.param(8, "k_cache", 0, 4, id="main-page-stride"),
+        pytest.param(32, "extra_k_cache", 1, 0, id="extra-odd-offset"),
+        pytest.param(8, "extra_k_cache", 0, 1, id="extra-odd-stride"),
+        pytest.param(33, "k_cache", 1, 0, id="prefill-odd-offset"),
+        pytest.param(8, "q", 4, 0, id="aligned-query-offset"),
+        pytest.param(8, "extra_k_cache", 0, 8, id="aligned-padded-page"),
+    ],
+)
+def test_bw1101_model1_packed_layout(batch, key, offset, padding):
+    args = _bw1101_prefill_case(batch)
+    if batch == 16:
+        del (
+            args["extra_k_cache"],
+            args["extra_indices_in_kvcache"],
+            args["extra_topk_length"],
+        )
+    meta = triton_get_mla_metadata()[0]
+    expected = triton_flash_mla(**args, tile_scheduler_metadata=meta)
+    workspace = meta._native_flow_workspace
+    # Keep the logical input unchanged, varying only the address or page pitch.
+    original = args[key]
+    stride = (original.stride(0) + padding, *original.stride()[1:])
+    storage = original.new_empty(offset + original.size(0) * stride[0])
+    view = storage.as_strided(original.shape, stride, offset).copy_(original)
+    aligned = (offset * original.element_size()) % 8 == 0 and padding % 8 == 0
+    assert view.is_contiguous() or padding
+    assert view.data_ptr() % 8 == (offset * original.element_size()) % 8
+    args[key] = view
+    actual = triton_flash_mla(**args, tile_scheduler_metadata=meta)
+    assert meta._bw1101_config[0] == (16 if aligned and batch <= 32 else 64)
+    _bw1101_prefill_compare(actual, expected)
+    args[key] = original
+    restored = triton_flash_mla(**args, tile_scheduler_metadata=meta)
+    assert meta._native_flow_workspace is workspace
+    assert meta._bw1101_config[0] == (64 if batch > 32 else 16)
+    _bw1101_prefill_compare(restored, expected)
+
+
+@pytest.mark.flash_mla_with_kvcache
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
+)
+@pytest.mark.parametrize(
+    "key, dim",
+    [
+        ("q", -1),
+        ("k_cache", -1),
+        ("extra_k_cache", -1),
+        ("k_cache", 0),
+        ("extra_k_cache", 0),
+    ],
+)
+def test_bw1101_model1_rejects_invalid_page_or_query_stride(key, dim):
+    args = _bw1101_prefill_case(8)
+    t = args[key]
+    stride = list(t.stride())
+    stride[dim] = 2 if dim == -1 else stride[0] - 8
+    args[key] = t.new_empty(t.numel() + t.size(-1)).as_strided(t.shape, stride)
+    with pytest.raises(NotImplementedError, match="MODEL1 requires"):
+        triton_flash_mla(**args, tile_scheduler_metadata=triton_get_mla_metadata()[0])
+
+
+@pytest.mark.flash_mla_with_kvcache
+@pytest.mark.skipif(
+    flaggems_vllm.vendor_name != "hygon", reason="Requires Hygon BW1101"
+)
+@pytest.mark.parametrize(
     "batch, main_topk, has_extra",
     [
         pytest.param(16, 128, False, id="tle-main-only"),

@@ -1082,17 +1082,27 @@ def validate_sparse_args(
         ), "V3.2/V32 does not support extra indices"
         assert extra_topk_length is None, "V3.2/V32 does not support extra topk length"
     else:
-        assert (
-            k_cache.shape[-1] == 584
-        ), "MODEL1 sparse FP8 cache must use 584 bytes per token"
-        assert (
-            k_cache.stride(1) == 584
-        ), "The whole block must be contiguous for MODEL1 KV cache"
-        if extra_k_cache is not None:
-            assert extra_k_cache.ndim == 4
-            assert extra_k_cache.shape[2] == 1
-            assert extra_k_cache.shape[-1] == 584
-            assert extra_k_cache.stride(1) == 584
+        # Both the portable and specialized kernels index the last dimension
+        # directly. A padded page pitch is valid, but pages must not overlap.
+        if q.stride(-1) != 1:
+            raise NotImplementedError("MODEL1 requires unit last stride for Q")
+        for cache in (k_cache, extra_k_cache):
+            if cache is None:
+                continue
+            assert cache.ndim == 4 and cache.shape[2] == 1
+            assert cache.shape[1] > 0, "MODEL1 requires a positive page size"
+            assert (
+                cache.shape[-1] == 584
+            ), "MODEL1 sparse FP8 cache must use 584 bytes per token"
+            assert (
+                cache.stride(1) == 584
+            ), "The whole block must be contiguous for MODEL1 KV cache"
+            if cache.stride(-1) != 1 or (
+                cache.shape[0] > 1 and cache.stride(0) < cache.shape[1] * 584
+            ):
+                raise NotImplementedError(
+                    "MODEL1 requires contiguous, non-overlapping KV pages"
+                )
 
 
 def flash_mla_with_kvcache(

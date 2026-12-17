@@ -193,6 +193,7 @@ def _tile_bytes(
     PAGE_SHIFT: tl.constexpr,
     EXTRA_PAGE_SHIFT: tl.constexpr,
     PACK_WIDE: tl.constexpr = False,
+    BYTE_LOADS: tl.constexpr = False,
 ):
     """Tile t's packed bytes: the NoPE values as e4m3, the RoPE values as BF16,
     and the eight scale bytes as one int64."""
@@ -238,22 +239,30 @@ def _tile_bytes(
             valid[:, None] & (d[None, :] < NOPE_DIM),
             other=0.0,
         )
-        # BF16 pointer plus element offsets (not byte offsets) so the loads vectorize.
-        rope = tl.load(
-            (data + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))[:, None]
-            + tl.arange(0, 64)[None, :],
-            valid[:, None],
-            other=0.0,
-        )
+        if BYTE_LOADS:
+            # Even a BF16 load can be misaligned on an odd page or storage offset.
+            ptr = (data + NOPE_DIM)[:, None] + 2 * tl.arange(0, 64)[None, :]
+            lo = tl.load(ptr, valid[:, None], other=0).to(tl.uint16)
+            hi = tl.load(ptr + 1, valid[:, None], other=0).to(tl.uint16)
+            rope = (lo | (hi << 8)).to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        else:
+            rope = tl.load(
+                (data + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))[:, None]
+                + tl.arange(0, 64)[None, :],
+                valid[:, None],
+                other=0.0,
+            )
     # An invalid lane loads raw == 0, which dequantizes to 0 under any scale;
     # 0x0808... just keeps that scale a normal number.
-    scales = tl.load(
-        (row + TOKEN_BYTES * page_size + slot * SCALE_BYTES).to(
-            tl.pointer_type(tl.int64)
-        ),
-        valid,
-        other=0x0808080808080808,
-    )
+    scale_ptr = row + TOKEN_BYTES * page_size + slot * SCALE_BYTES
+    if BYTE_LOADS:
+        byte = tl.arange(0, SCALE_BYTES)
+        exponent = tl.load(scale_ptr[:, None] + byte[None, :], valid[:, None], other=8)
+        scales = tl.sum(exponent.to(tl.int64) << (8 * byte[None, :]).to(tl.int64), 1)
+    else:
+        scales = tl.load(
+            scale_ptr.to(tl.pointer_type(tl.int64)), valid, other=0x0808080808080808
+        )
     return raw, rope, scales
 
 
@@ -323,6 +332,7 @@ def _attention(
     DEQUANT_F32: tl.constexpr = False,
     MAX_SHAPE: tl.constexpr = False,
     PACK_WIDE: tl.constexpr = False,
+    BYTE_LOADS: tl.constexpr = False,
 ):
     """One partition: for each request in its range, an online softmax over the
     partition's tiles, with Q, the KV tile and the accumulator in registers."""
@@ -385,6 +395,7 @@ def _attention(
                 PAGE_SHIFT,
                 EXTRA_PAGE_SHIFT,
                 PACK_WIDE,
+                BYTE_LOADS,
             )
             kv = _dequant(raw, rope, scales, BLOCK_N, DEQUANT_F32)
             # The transposed tile is both QK's B operand and P V's A operand,
@@ -563,15 +574,27 @@ def _is_hygon_device():
 
 
 def _cache_supported(cache):
+    if cache.ndim != 4:
+        return False
     page = cache.shape[1]
+    # The single KV head is always addressed at index zero. Only the page
+    # stride may contain padding between the packed blocks.
     return (
-        cache.ndim == 4
-        and cache.shape[2] == 1
+        cache.shape[2] == 1
         and cache.shape[3] == 584
+        and page > 0
         and page & (page - 1) == 0
         and cache.element_size() == 1
         and cache.stride(1) == 584
+        and cache.stride(3) == 1
+        and (cache.shape[0] <= 1 or cache.stride(0) >= page * 584)
     )
+
+
+def _aligned_pages(cache):
+    # MODEL1 pages may have trailing padding. The 576-byte token pitch,
+    # 448-byte RoPE offset and 8-byte scale pitch preserve uint64 alignment.
+    return cache.data_ptr() % 8 == 0 and cache.stride(0) % 8 == 0
 
 
 def _cache_token_capacity(cache):
@@ -733,6 +756,7 @@ def sparse_decode_model1_hygon(
         extra_cache.shape[1].bit_length() - 1,
         attn_sink is not None,
         block_n,
+        BYTE_LOADS=not (_aligned_pages(kv) and _aligned_pages(extra_cache)),
         num_warps=ATTENTION_WARPS,
         num_stages=ATTENTION_STAGES,
     )
@@ -1682,10 +1706,13 @@ def sparse_decode_native_flow(
     """Fuse packed KV decode, online attention, and FP32 split normalization."""
     batch = q.shape[0]
     extra = extra_kv is not None
-    # The full-head Triton kernel handles the larger prefill row groups.
-    use_legacy_prefill = extra and batch > 32
     cache = kv.view(torch.uint8)
     extra_cache = extra_kv.view(torch.uint8) if extra else cache
+    # Check the view addresses on every call. can_use_model1_hygon requires
+    # contiguous BF16 Q [B, 1, 64, 512], so each head advances 1024 bytes.
+    # A slice can still start between uint64 words in either TLE query path.
+    packed_kv = _aligned_pages(cache) and (not extra or _aligned_pages(extra_cache))
+    use_tle = not (extra and batch > 32) and packed_kv and q.data_ptr() % 8 == 0
     extra_ids = extra_indices if extra else indices
     extra_lengths = extra_topk_length if extra else topk_length
     topk = indices.shape[-1]
@@ -1694,12 +1721,20 @@ def sparse_decode_native_flow(
     # The installed BW1101 native kernel allocates one scheduler partition per
     # compute unit (measured as64), independently of the BW1000 PR policy.
     parts = torch.cuda.get_device_properties(q.device).multi_processor_count
-    max_shape = not extra and parts == 64 and batch in (16, 24, 32) and topk == 2 * bk
+    # Only the TLE kernel understands implicit partitions and ordered segments.
+    max_shape = (
+        use_tle
+        and not extra
+        and parts == 64
+        and batch in (16, 24, 32)
+        and topk == 2 * bk
+    )
     # For these unsplit main requests, the native payload covers both tiles,
     # and its remaining budget is too small to start the next request.
     unsplit = max_shape
     analytic = (
-        parts == 64
+        use_tle
+        and parts == 64
         and topk == 128
         and (
             (extra and extra_topk == 512 and batch in (8, 16, 24))
@@ -1707,7 +1742,12 @@ def sparse_decode_native_flow(
         )
     )
     ordered_segments = (
-        batch == 32 and extra and parts == 64 and topk == 128 and extra_topk == 512
+        use_tle
+        and batch == 32
+        and extra
+        and parts == 64
+        and topk == 128
+        and extra_topk == 512
     )
     length_state_size = 1 + 2 * batch
     segment_slots = batch + parts
@@ -1724,14 +1764,14 @@ def sparse_decode_native_flow(
         q.device,
         max_shape,
         ordered_segments,
+        use_tle,
     )
-    workspace = (
-        getattr(sched_meta, "_native_flow_workspace", None)
-        if sched_meta is not None
-        else None
-    )
+    # Same-shape views can switch paths. Keep both schedules alive for graphs
+    # captured on a previously used layout.
+    workspaces = getattr(sched_meta, "_native_flow_workspaces", None)
+    workspace = workspaces.get(key) if workspaces is not None else None
     if workspace is None:
-        if not use_legacy_prefill:
+        if use_tle:
             is_tle_supported = getattr(tle_api, "is_tle_supported", None)
             if is_tle_supported is None or not is_tle_supported(_BW1101_TLE_PRIMITIVES):
                 raise NotImplementedError(
@@ -1771,18 +1811,20 @@ def sparse_decode_native_flow(
                 num_warps=1,
             )
         if sched_meta is not None:
-            sched_meta._native_flow_workspace = workspace
-            sched_meta._native_flow_key = key
-            sched_meta._bw1101_pipeline = "native_flow"
-            sched_meta.tile_scheduler_metadata = workspace[0]
-            sched_meta.num_splits = workspace[1]
-            sched_meta._bw1101_schedule = (
-                "direct_lengths"
-                if max_shape
-                else ("analytic_lengths" if analytic else "dynamic_lengths")
-            )
-    else:
-        assert sched_meta._native_flow_key == key
+            if workspaces is None:
+                workspaces = sched_meta._native_flow_workspaces = {}
+            workspaces[key] = workspace
+    if sched_meta is not None:
+        sched_meta._native_flow_workspace = workspace
+        sched_meta._native_flow_key = key
+        sched_meta._bw1101_pipeline = "native_flow"
+        sched_meta.tile_scheduler_metadata = workspace[0]
+        sched_meta.num_splits = workspace[1]
+        sched_meta._bw1101_schedule = (
+            "direct_lengths"
+            if max_shape
+            else ("analytic_lengths" if analytic else "dynamic_lengths")
+        )
     schedule, prefix, partial, partial_lse, previous_lengths = workspace
     if not max_shape and not analytic:
         schedule_if_changed[(1,)](
@@ -1805,17 +1847,10 @@ def sparse_decode_native_flow(
     sink = attn_sink if attn_sink is not None else lse
     fixed_tiles = 2 if unsplit else 0
     fixed_splits = 1 if unsplit else 0
-    if use_legacy_prefill:
+    if not use_tle:
         kernel = _attention
         grid = (parts,)
-        # Wider packed words require eight-byte alignment at each page.
-        pack_wide = (
-            cache.data_ptr() % 8 == 0
-            and extra_cache.data_ptr() % 8 == 0
-            and cache.stride(0) % 8 == 0
-            and extra_cache.stride(0) % 8 == 0
-        )
-        tail = (True, max_shape, pack_wide)
+        tail = (True, max_shape, packed_kv, not packed_kv)
         warps = 8
         options = {"mmac_layout_force": 1}
         geometry = (64, 512, bk, warps)
@@ -1855,9 +1890,7 @@ def sparse_decode_native_flow(
     if sched_meta is not None:
         sched_meta._bw1101_attention_grid = grid
         sched_meta._bw1101_config = geometry
-        sched_meta._bw1101_cta_order = (
-            "partition" if use_legacy_prefill else "head_then_partition"
-        )
+        sched_meta._bw1101_cta_order = "head_then_partition" if use_tle else "partition"
     if ordered_segments:
         schedule = previous_lengths[length_state_size + 3 * segment_slots :].view(
             segment_slots, 4
