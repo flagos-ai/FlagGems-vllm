@@ -36,7 +36,7 @@ pytestmark = [
 ]
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture(scope="module", autouse=True)
 def _full_precision_reference():
     # Other test modules can change the matmul mode during pytest collection.
     previous = torch.get_float32_matmul_precision()
