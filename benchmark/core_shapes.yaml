@@ -15,6 +15,14 @@
 lora_shrink:
   shape_desc: "tokens, hidden, rank, slices, adapter slots"
 
+from_logits:
+  shape_desc: "logits, cu_num_logits, num_sampled_tokens, max_num_kept, rows_per_request"
+  shapes:
+    - [small_json_decode]
+    - [small_spec4_decode]
+    - [small_json_batch8]
+    - [small_decode_128k]
+
 apply_grammar_bitmask:
   shape_desc: "logits, grammar_req_indices, cu_num_logits, grammar_bitmask, mask_stride, logits_indices, bitmask"
   shapes:
@@ -31,6 +39,26 @@ apply_grammar_bitmask:
     - [large_json_256_dsv3]
     - [large_spec4_128]
     - [large_spec8_wide_32]
+
+gather_block_tables:
+  shape_desc: "idx_mapping, src_block_table_ptrs, dst_block_table_ptrs, block_table_strides, num_blocks, num_reqs_padded, sliding_window_reach, block_sizes, num_computed_tokens, max_num_blocks_hint, keepalive"
+  shapes:
+    - [small_decode_single]
+    - [small_decode_batch8]
+    - [small_hybrid_batch8]
+    - [small_swa_single]
+    - [medium_decode_32]
+    - [medium_decode_64]
+    - [medium_hybrid_32]
+    - [medium_hybrid_3g_64]
+    - [medium_padded_32_96]
+    - [medium_swa_64_long]
+    - [large_decode_256]
+    - [large_decode_512]
+    - [large_hybrid_512]
+    - [large_hybrid_3g_256]
+    - [large_padded_128_512]
+    - [large_swa_512_long]
 
 cooperative_topk: &cooperative_topk_shapes
   shapes:
