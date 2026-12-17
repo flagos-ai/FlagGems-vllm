@@ -306,7 +306,8 @@ def pytest_addoption(parser):
         default=consts.DEFAULT_WARMUP_TIME,
         help=(
             "Warmup budget in ms for generic benchmarks. Mamba2, MoE permute/"
-            "unpermute and quantize_and_insert_k_cache use fixed 10 warmup calls."
+            "unpermute and quantize_and_insert_k_cache use fixed call counts "
+            "(10 warmups, or 5 on Ascend), except Hygon MoE unpermute uses ms."
         ),
     )
 
@@ -315,7 +316,8 @@ def pytest_addoption(parser):
         default=consts.DEFAULT_ITER_TIME,
         help=(
             "Sampling budget in ms for generic benchmarks. Mamba2, MoE permute/"
-            "unpermute and quantize_and_insert_k_cache use fixed 50 timed calls."
+            "unpermute and quantize_and_insert_k_cache use fixed call counts "
+            "(50 timed calls, or 30 on Ascend), except Hygon MoE unpermute uses ms."
         ),
     )
 
@@ -370,6 +372,8 @@ def pytest_addoption(parser):
             "Path to an NVIDIA baseline JSON (e.g. op_perf_baseline.json). "
             "Cross-platform H100 comparisons use the supplied file when it covers "
             "the operator, otherwise they use benchmark/base_data/<operator>_h100.json. "
+            "MThreads and T-Head use live vLLM for mamba_mixer2 and "
+            "quantize_and_insert_k_cache. "
             "Other benchmarks use this option for the optional 'vs Base' column."
         ),
     )
@@ -660,13 +664,14 @@ def pytest_sessionfinish(session, exitstatus):
 def _write_performance_summaries(terminalreporter):
     for op, summary in Config.performance_summaries.items():
         threshold = summary["threshold"]
-        rows = sorted(
-            summary["below_threshold"], key=lambda row: row["normalized_speedup"]
-        )
-        terminalreporter.section(f"{op} 等效性能汇总（提示阈值 {threshold:g}）")
+        ratio = summary.get("speedup_key", "normalized_speedup")
+        native = ratio == "raw_speedup"
+        label = "同卡" if native else "等效"
+        rows = sorted(summary["below_threshold"], key=lambda row: row[ratio])
+        terminalreporter.section(f"{op} {label}性能汇总（提示阈值 {threshold:g}）")
         terminalreporter.write_line(
             f"测量点数：{summary['measured_points']}；"
-            f"等效加速比低于 {threshold:g} 的 case：{len(rows)}"
+            f"{label}加速比低于 {threshold:g} 的 case：{len(rows)}"
         )
         for index, row in enumerate(rows, 1):
             if op == "run_kda_projection_overlap":
@@ -691,12 +696,12 @@ def _write_performance_summaries(terminalreporter):
             )
             reference = row.get("reference_chip", "H100")
             base_ms = row.get("baseline_latency_ms", row.get("h100_latency_ms"))
+            factor = "" if native else f"factor={row['hardware_factor']:.6f} "
             terminalreporter.write_line(
                 f"   {dimensions} | "
                 f"{reference}={base_ms:.6f}ms "
                 f"{summary.get('backend_label', 'PPU')}={row['gems_latency_ms']:.6f}ms "
-                f"factor={row['hardware_factor']:.6f} "
-                f"等效加速比={row['normalized_speedup']:.6f}"
+                f"{factor}{label}加速比={row[ratio]:.6f}"
             )
 
 
@@ -724,7 +729,16 @@ def _configure_baseline(config, item_path):
     path = Path(item_path)
     op = path.stem[5:] if path.name.startswith("test_") else None
     is_benchmark = path.parent == Path(__file__).resolve().parent
-    if is_benchmark and vendor_name == "nvidia" and op == "moe_unpermute":
+    # Live same-device comparisons must not load or inherit an NVIDIA file.
+    if is_benchmark and (vendor_name, op) in (
+        ("nvidia", "moe_unpermute"),
+        ("nvidia", "run_kda_projection_overlap"),
+        ("hygon", "quantize_and_insert_k_cache"),
+        ("mthreads", "mamba_mixer2"),
+        ("mthreads", "quantize_and_insert_k_cache"),
+        ("thead", "mamba_mixer2"),
+        ("thead", "quantize_and_insert_k_cache"),
+    ):
         Config.base_data = None
         return
 

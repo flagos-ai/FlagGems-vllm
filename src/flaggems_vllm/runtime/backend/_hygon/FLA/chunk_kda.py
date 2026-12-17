@@ -1239,6 +1239,9 @@ def _hygon_fwd_h_o_segments(
         NSEG=n_seg,
         PASS1=False,
         SEG_CHUNKS=seg_chunks,
+        DTYPE_ID=(
+            0 if kg.dtype == torch.float16 else (1 if kg.dtype == torch.bfloat16 else 2)
+        ),
         BV=16,
         IS_VARLEN=False,
         USE_INITIAL_STATE=False,
