@@ -12,17 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Benchmark for top_k_per_row_decode (DeepSeek V4 decode-phase top-K).
-
-Shapes match DeepSeek V4 production config (vocab=129280, top_k=1024).
-The baseline is vLLM's own top_k_per_row_decode op, falling back to a
-pure-PyTorch reference (torch.topk) when that op is absent.
-"""
+"""Benchmark the decode top-K operator on the native baseline workloads."""
 
 import pytest
-import torch
 
 import flaggems_vllm
+from baseline import top_k_per_row_decode
 
 from . import base
 
@@ -31,95 +26,30 @@ pytestmark = pytest.mark.skipif(
     reason="accelerator device required",
 )
 
-# --- vLLM's own kernel as the baseline, non-TLE Triton path as fallback ---
-try:
-    import vllm._custom_ops  # noqa: F401 — loads torch.ops._C
-
-    # Import alone does not prove the op exists; check the symbol (hasattr, not
-    # dir(): torch.ops._C resolves lazily).
-    if not hasattr(torch.ops._C, "top_k_per_row_decode"):
-        raise AttributeError("vLLM build exposes no top_k_per_row_decode")
-
-    def _vllm_top_k_per_row_decode(
-        logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-    ):
-        torch.ops._C.top_k_per_row_decode(
-            logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-        )
-
-    HAS_VLLM = True
-except (ImportError, AttributeError, RuntimeError):
-    # RuntimeError: vLLM raises it at import when two platform plugins are active.
-    HAS_VLLM = False
-    _vllm_top_k_per_row_decode = None
-
-
-def _torch_topk_ref(
-    logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
-):
-    """Pure-PyTorch fallback reference using torch.topk."""
-    seq_len = seq_lens[0].item()
-    valid_logits = logits[:, :seq_len]
-    _, top_idx = torch.topk(valid_logits, top_k, dim=1, largest=True, sorted=False)
-    indices.copy_(top_idx.to(torch.int32))
-
 
 class TopKPerRowDecodeBenchmark(base.Benchmark):
-    DEFAULT_SHAPE_DESC = "num_rows, vocab_size, next_n, top_k, stride0, stride1"
+    DEFAULT_SHAPE_DESC = ", ".join(top_k_per_row_decode.SHAPE_FIELDS)
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = [
-            # DeepSeek-V4-Flash
-            (1, 262144, 1, 512, 262144, 1),
-            (496, 262144, 1, 512, 262144, 1),
-            (512, 262144, 1, 512, 262144, 1),
-            (16, 262144, 1, 512, 262144, 1),
-            (32, 262144, 1, 512, 262144, 1),
-            (48, 262144, 1, 512, 262144, 1),
-            (40, 262144, 1, 512, 262144, 1),
-            (56, 262144, 1, 512, 262144, 1),
-            (4, 262144, 1, 512, 262144, 1),
-            (8, 262144, 1, 512, 262144, 1),
-            (24, 262144, 1, 512, 262144, 1),
+            tuple(binding[field] for field in top_k_per_row_decode.SHAPE_FIELDS)
+            for binding in top_k_per_row_decode.grid()
         ]
 
     def get_input_iter(self, dtype):
-        for num_rows, vocab_size, next_n, top_k, stride0, stride1 in self.shapes:
-            torch.manual_seed(42)
-            buf = torch.randn(
-                (num_rows - 1) * stride0 + (vocab_size - 1) * stride1 + 1,
-                device=self.device,
-                dtype=torch.float32,
-            )
-            logits = torch.as_strided(buf, (num_rows, vocab_size), (stride0, stride1))
-
-            batch_size = num_rows // next_n
-            seq_lens = torch.full(
-                (batch_size,), vocab_size, dtype=torch.int32, device=self.device
-            )
-            indices = torch.zeros(
-                (num_rows, top_k), dtype=torch.int32, device=self.device
-            )
-
-            yield (
-                logits,
-                next_n,
-                seq_lens,
-                indices,
-                num_rows,
-                stride0,
-                stride1,
-                top_k,
-            )
+        for shape in self.shapes:
+            binding = dict(zip(top_k_per_row_decode.SHAPE_FIELDS, shape))
+            args, _ = top_k_per_row_decode.build_inputs(binding, dtype, self.device)
+            yield args
 
 
 @pytest.mark.top_k_per_row_decode
 def test_top_k_per_row_decode():
-    baseline_op = _vllm_top_k_per_row_decode if HAS_VLLM else _torch_topk_ref
     bench = TopKPerRowDecodeBenchmark(
-        op_name="top_k_per_row_decode",
-        torch_op=baseline_op,
+        op_name=top_k_per_row_decode.OP_NAME,
+        torch_op=top_k_per_row_decode.native(),
         gems_op=flaggems_vllm.top_k_per_row_decode,
-        dtypes=[torch.float32],
+        dtypes=top_k_per_row_decode.DTYPES,
+        is_inplace=top_k_per_row_decode.IS_INPLACE,
     )
     bench.run()

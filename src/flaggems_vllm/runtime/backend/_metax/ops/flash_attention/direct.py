@@ -856,11 +856,12 @@ def flash_varlen_int8_fwd_kernel(
                             d[None, :] < HEAD_DIM,
                             0,
                         )
+                    p_hi = probabilities.to(tl.float16)
                     if vs2 == 0:
                         acc = tl.trans(
                             tl.dot(
                                 tl.trans(v.to(tl.float16)),
-                                tl.trans(probabilities.to(tl.float16)),
+                                tl.trans(p_hi),
                                 tl.trans(acc * alpha[:, None]),
                             )
                         )
@@ -868,11 +869,28 @@ def flash_varlen_int8_fwd_kernel(
                         partial = tl.trans(
                             tl.dot(
                                 tl.trans(v.to(tl.float16)),
-                                tl.trans(probabilities.to(tl.float16)),
+                                tl.trans(p_hi),
                                 out_dtype=tl.float32,
                             )
                         )
                         acc = acc * alpha[:, None] + partial * vs
+                    # Nearly equal probabilities can round to the same FP16
+                    # value even when opposite V rows leave a nonzero result.
+                    # Bound the normalized error by max |V| times the FP16
+                    # unit roundoff plus one half-subnormal per key.
+                    if 128.0 * tl.abs(vs) * (2.0**-11 + nk * 2.0**-25) > 0.01:
+                        p_lo = (probabilities - p_hi.to(tl.float32)).to(tl.float16)
+                        correction = tl.trans(
+                            tl.dot(
+                                tl.trans(v.to(tl.float16)),
+                                tl.trans(p_lo),
+                                out_dtype=tl.float32,
+                            )
+                        )
+                        if vs2 == 0:
+                            acc += correction
+                        else:
+                            acc += correction * vs
             if KV_SPLITS > 1:
                 result = acc
             else:

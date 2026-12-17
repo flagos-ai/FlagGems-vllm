@@ -88,6 +88,7 @@ def _fused_deepseek_v4_kv_rope_insert_kernel(
         PRESERVE_ZERO=True,
         FUSE_ODD_SINE=False,
         DIVIDE_ABSMAX=False,
+        INLINE_MXFP8_SCALE=True,
     )
 
 
@@ -105,6 +106,7 @@ def fused_deepseek_v4_kv_rope_insert(
 
     The PPU backend tunes tokens per program and warp count together.
     E4M3 bytes are encoded in Triton without a native FP8 cast or workspace.
+    MXFP8 uses the vLLM 0.33 layout with 16 scale bytes after each payload.
     Live slots must be unique and in range; their positions must be valid.
     """
     logger.debug("GEMS_THEAD FUSED_DEEPSEEK_V4_KV_ROPE_INSERT")
