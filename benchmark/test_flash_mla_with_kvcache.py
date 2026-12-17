@@ -28,27 +28,38 @@ from flaggems_vllm.ops.flash_mla_with_kvcache import (
 from . import base
 from .consts import BenchLevel
 
+try:
+    from vllm.v1.attention.ops import flashmla as vllm_flashmla
+except ImportError:
+    vllm_flashmla = None
+
 # Match the functional tests and the public backend dispatch.
 triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
 
 FP8_MAX = 448.0
 
 
-def _get_cuda_flashmla_reference():
-    if flaggems_vllm.vendor_name != "nvidia":
-        return None, "Requires the NVIDIA CUDA FlashMLA reference"
-    try:
-        from vllm.v1.attention.ops import flashmla
-        from vllm.v1.attention.ops.flashmla import is_flashmla_sparse_supported
-    except ImportError:
-        return None, "vLLM FlashMLA reference interface is not installed"
-    supported, reason = is_flashmla_sparse_supported()
+def _flashmla_unavailable_reason(mode):
+    if vllm_flashmla is None:
+        return "vLLM FlashMLA could not be imported"
+    for name in ("get_mla_metadata", "flash_mla_with_kvcache"):
+        if not callable(getattr(vllm_flashmla, name, None)):
+            return f"vLLM FlashMLA does not expose {name}"
+
+    # Some vLLM builds expose stubs when the extension is missing. Older
+    # providers that expose only the two entry points can still run.
+    check = getattr(vllm_flashmla, f"is_flashmla_{mode}_supported", None)
+    if check is None:
+        return None
+    result = check()
+    supported, reason = result if isinstance(result, tuple) else (result, None)
     if not supported:
-        return None, reason
-    return flashmla, None
+        return reason or f"vLLM {mode} FlashMLA is not supported"
+    return None
 
 
-CUDA_FLASHMLA, FLASHMLA_UNAVAILABLE_REASON = _get_cuda_flashmla_reference()
+SPARSE_UNAVAILABLE_REASON = _flashmla_unavailable_reason("sparse")
+DENSE_UNAVAILABLE_REASON = _flashmla_unavailable_reason("dense")
 
 
 @dataclasses.dataclass
@@ -178,9 +189,9 @@ def generate_model1_fp8_kv_cache(
     return kv_cache
 
 
-def _cuda_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    meta, _ = CUDA_FLASHMLA.get_mla_metadata()
-    return CUDA_FLASHMLA.flash_mla_with_kvcache(
+def run_vllm_flashmla(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
+    meta, _ = vllm_flashmla.get_mla_metadata()
+    return vllm_flashmla.flash_mla_with_kvcache(
         q, k_cache, block_table, cache_seqlens, head_dim_v, meta, **kwargs
     )
 
@@ -196,7 +207,7 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
     def __init__(self):
         super().__init__(
             "flash_mla_with_kvcache",
-            _cuda_wrapper,
+            run_vllm_flashmla,
             [torch.bfloat16],
         )
         self.set_gems(_triton_wrapper)
@@ -341,7 +352,12 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
                 for seqlen in [256, 512, 1024, 2048, 4096]
             ]
         )
-        return cases
+        return [
+            case
+            for case in cases
+            if (SPARSE_UNAVAILABLE_REASON if case.topk else DENSE_UNAVAILABLE_REASON)
+            is None
+        ]
 
     @staticmethod
     def make_input(param: TestParam):
@@ -456,7 +472,10 @@ class FlashMLAWithKVCacheBenchmark(base.Benchmark):
 
 
 @pytest.mark.flash_mla_with_kvcache
-@pytest.mark.skipif(CUDA_FLASHMLA is None, reason=FLASHMLA_UNAVAILABLE_REASON)
+@pytest.mark.skipif(
+    SPARSE_UNAVAILABLE_REASON is not None and DENSE_UNAVAILABLE_REASON is not None,
+    reason="vLLM FlashMLA is unavailable for both sparse and dense decode",
+)
 def test_flash_mla_with_kvcache():
     bench = FlashMLAWithKVCacheBenchmark()
     bench.run()

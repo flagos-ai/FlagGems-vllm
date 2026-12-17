@@ -14,7 +14,7 @@
 
 """
 Tests for flash_mla_with_kvcache Triton implementation.
-Uses native FlashMLA references on NVIDIA and Hygon.
+Uses vLLM's native FlashMLA reference and the Hygon wheel for BW1101 cases.
 """
 
 import math
@@ -25,10 +25,11 @@ import torch
 # Triton implementation under test
 import flaggems_vllm
 from benchmark.test_flash_mla_with_kvcache import (
-    CUDA_FLASHMLA,
-    FLASHMLA_UNAVAILABLE_REASON,
+    DENSE_UNAVAILABLE_REASON,
+    SPARSE_UNAVAILABLE_REASON,
     bw1101_model1_params,
     make_bw1101_model1_input,
+    run_vllm_flashmla,
 )
 from flaggems_vllm.ops.flash_mla_with_kvcache import (
     FlashMLASchedMeta,
@@ -42,8 +43,8 @@ from . import conftest as cfg
 # The operator as registered, so a backend that replaces it is what is tested.
 triton_flash_mla = flaggems_vllm.flash_mla_with_kvcache
 
-DEVICE = "cuda"
-CUDA_AVAILABLE = torch.cuda.is_available()
+DEVICE = flaggems_vllm.device
+DEVICE_AVAILABLE = flaggems_vllm.runtime.torch_device_fn.is_available()
 FP8_MAX = 448.0
 
 
@@ -165,13 +166,6 @@ def check_close(triton_out, cuda_out, name, cos_threshold=0.99):
     assert cos_sim > cos_threshold, f"{name} cosine similarity too low: {cos_sim}"
 
 
-def _run_cuda(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    cuda_meta, _ = CUDA_FLASHMLA.get_mla_metadata()
-    return CUDA_FLASHMLA.flash_mla_with_kvcache(
-        q, k_cache, block_table, cache_seqlens, head_dim_v, cuda_meta, **kwargs
-    )
-
-
 def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
     triton_meta, _ = triton_get_mla_metadata()
     return triton_flash_mla(
@@ -181,10 +175,13 @@ def _run_triton(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
 
 pytestmark = [
     pytest.mark.flash_mla_with_kvcache,
-    pytest.mark.skipif(not CUDA_AVAILABLE, reason="a CUDA or ROCm device is required"),
+    pytest.mark.skipif(not DEVICE_AVAILABLE, reason="an accelerator is required"),
 ]
-requires_vllm = pytest.mark.skipif(
-    CUDA_FLASHMLA is None, reason=FLASHMLA_UNAVAILABLE_REASON
+requires_vllm_sparse = pytest.mark.skipif(
+    SPARSE_UNAVAILABLE_REASON is not None, reason=SPARSE_UNAVAILABLE_REASON
+)
+requires_vllm_dense = pytest.mark.skipif(
+    DENSE_UNAVAILABLE_REASON is not None, reason=DENSE_UNAVAILABLE_REASON
 )
 
 
@@ -246,7 +243,7 @@ if cfg.QUICK_MODE:
 
 
 @pytest.mark.flash_mla_with_kvcache
-@requires_vllm
+@requires_vllm_sparse
 @pytest.mark.parametrize("scale_fmt", [None, "ue8m0"])
 @pytest.mark.parametrize("batch,h_q,topk,page_block_size,num_pages", V32_SHAPES)
 def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, scale_fmt):
@@ -275,7 +272,7 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
         batch, seq_q, h_q, head_dim_v, dtype=torch.bfloat16, device=DEVICE
     )
     triton_out_buf = torch.empty_like(cuda_out_buf)
-    cuda_out, cuda_lse = _run_cuda(
+    cuda_out, cuda_lse = run_vllm_flashmla(
         q,
         kv_cache,
         None,
@@ -306,7 +303,7 @@ def test_sparse_decode_v32_fp8(batch, h_q, topk, page_block_size, num_pages, sca
 
 
 @pytest.mark.flash_mla_with_kvcache
-@requires_vllm
+@requires_vllm_sparse
 @pytest.mark.parametrize(
     "batch,h_q,topk,extra_topk,extra_page_block_size", MODEL1_SHAPES
 )
@@ -352,7 +349,7 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
         batch, seq_q, h_q, head_dim_v, dtype=torch.bfloat16, device=DEVICE
     )
     triton_out_buf = torch.empty_like(cuda_out_buf)
-    cuda_out, cuda_lse = _run_cuda(
+    cuda_out, cuda_lse = run_vllm_flashmla(
         q,
         kv_cache,
         None,
@@ -385,7 +382,7 @@ def test_sparse_decode_model1(batch, h_q, topk, extra_topk, extra_page_block_siz
     check_close(triton_lse, cuda_lse, "lse", cos_threshold=0.98)
 
 
-@requires_vllm
+@requires_vllm_dense
 def test_dense_decode_seq_q1():
     """Dense decode is covered only for seq_q=1 in the Triton implementation."""
     print("\n=== test_dense_decode_seq_q1 ===")
@@ -412,7 +409,7 @@ def test_dense_decode_seq_q1():
     cache_seqlens[0] = seqlen // 2
     cache_seqlens[-1] = seqlen + page_block_size
 
-    cuda_out, cuda_lse = _run_cuda(
+    cuda_out, cuda_lse = run_vllm_flashmla(
         q, kv_cache, block_table, cache_seqlens, head_dim_v, causal=True
     )
     triton_out, triton_lse = _run_triton(
