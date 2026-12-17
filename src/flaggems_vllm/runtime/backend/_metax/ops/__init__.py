@@ -38,6 +38,16 @@ from flaggems_vllm.runtime.backend._metax.ops.deep_gemm_fp8_o_proj import (
     deep_gemm_fp8_o_proj,
 )
 from flaggems_vllm.runtime.backend._metax.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_sparse_fwd_w8a8 import (
+    flash_mla_sparse_fwd_w8a8,
+)
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache import (
+    flash_mla_with_kvcache,
+)
+from flaggems_vllm.runtime.backend._metax.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_fwd_w8a8_int8,
+    flash_mla_with_kvcache_w8a8,
+)
 from flaggems_vllm.runtime.backend._metax.ops.fused_deepseek_v4_kv_rope_insert import (
     fused_deepseek_v4_kv_rope_insert,
 )
@@ -135,6 +145,10 @@ __all__ = [
     "cp_gather_indexer_k_quant_cache",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
+    "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_with_kvcache",
+    "flash_mla_with_kvcache_fwd_w8a8_int8",
+    "flash_mla_with_kvcache_w8a8",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
     "fused_indexer_weight_scale",

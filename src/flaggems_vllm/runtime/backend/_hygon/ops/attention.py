@@ -29,6 +29,11 @@ PROB_RESIDUAL_SCALE = tl.constexpr(254)
 # Descales are indexed by logical sequence position in blocks of DESCALE_BLOCK.
 DESCALE_BLOCK = tl.constexpr(128)
 PACK_TILE = tl.constexpr(32)
+# Bound the extra scratch space when switching from direct paged reads.
+MAX_PACKED_KV_BYTES = 512 * 1024 * 1024
+# Scaling before conversion keeps small softmax weights in the FP16 normal range.
+PROB_FP16_SCALE = tl.constexpr(4096.0)
+SMALL_V_SCALE = tl.constexpr(1.0 / 32.0)
 
 
 @triton.jit
@@ -51,6 +56,7 @@ def _flash_int8_pack_kv(
     SV: tl.constexpr,
     HV: tl.constexpr,
     WIDE_PAGES: tl.constexpr,
+    TRANSPOSE_V: tl.constexpr,
 ):
     n = tl.program_id(0) * PACK_TILE + tl.arange(0, PACK_TILE)
     d = tl.arange(0, D)
@@ -75,6 +81,10 @@ def _flash_int8_pack_kv(
     )
     off = (h * N + n[:, None]) * D + d[None, :]
     tl.store(KP + off, k, n[:, None] < N)
+    if TRANSPOSE_V:
+        # Store each V page as [D, PAGE] so PV reads along the reduction axis.
+        base = (h * N + n // PAGE * PAGE) * D
+        off = base[:, None] + d[None, :] * PAGE + n[:, None] % PAGE
     tl.store(VP + off, v.to(tl.float16), n[:, None] < N)
 
 
@@ -132,6 +142,7 @@ def _flash_int8_fwd(
     WRITE_LSE: tl.constexpr,
     HALF_PV: tl.constexpr,
     PREFETCH_KV: tl.constexpr,
+    TRANSPOSE_V: tl.constexpr,
     PACKED_TOKENS: tl.constexpr,
     BATCH: tl.constexpr,
     COMPACT: tl.constexpr,
@@ -192,7 +203,12 @@ def _flash_int8_fwd(
         )
     if not ONE_KEY_BOUND and tile * query_tile < nq and (not ONE_QUERY or nk > 1):
         q_ptr = Q + (q_start + m[:, None]) * sq + h[:, None] * hq
-        if DK == D:
+        if TRANSPOSE_V:
+            # Keep both 128-channel slices in registers across the KV scan.
+            ds = tl.arange(0, DK)
+            q0 = tl.load(q_ptr + ds[None, :], m[:, None] < nq, 0)
+            q1 = tl.load(q_ptr + ds[None, :] + DK, m[:, None] < nq, 0)
+        elif DK == D:
             q = tl.load(q_ptr + d[None, :], m[:, None] < nq, 0)
         q_scale = tl.load(
             QS + batch * qs0 + h * qs1 + (m // DESCALE_BLOCK) * qs2, m < nq, 0
@@ -234,7 +250,13 @@ def _flash_int8_fwd(
             ks = tl.load(KS + batch * ks0 + kv_head * ks1 + descale_block * ks2)
             vs = tl.load(VS + batch * vs0 + kv_head * vs1 + descale_block * vs2)
             k_ptr = K + k_row[None, :] + kv_head * hk
-            if DK == D:
+            if TRANSPOSE_V:
+                # Packing zero-fills the unused tail of the last physical page.
+                k0 = tl.load(k_ptr + ds[:, None])
+                dot = tl.dot(q0, k0, out_dtype=tl.int32)
+                k1 = tl.load(k_ptr + ds[:, None] + DK)
+                dot = tl.dot(q1, k1, dot, out_dtype=tl.int32)
+            elif DK == D:
                 k = tl.load(k_ptr + d[:, None], n[None, :] < nk, 0)
                 dot = tl.dot(q, k, out_dtype=tl.int32)
             else:
@@ -290,10 +312,25 @@ def _flash_int8_fwd(
                 p_residual = tl.floor(
                     (p_scaled - p_rounded) * PROB_RESIDUAL_SCALE + 0.5
                 ).to(tl.int8)
-            v = tl.load(
-                V + v_row[:, None] + kv_head * hv + d[None, :], n[:, None] < nk, 0
-            )
-            if HALF_PV:
+            if TRANSPOSE_V:
+                v_base = (batch * PACKED_TOKENS + start * BN) * sv + kv_head * hv
+                v = tl.load(V + v_base + tl.arange(0, BN)[:, None] + d[None, :] * PAGE)
+            else:
+                v = tl.load(
+                    V + v_row[:, None] + kv_head * hv + d[None, :], n[:, None] < nk, 0
+                )
+            if TRANSPOSE_V:
+                scaled = p * PROB_FP16_SCALE
+                p_hi = scaled.to(tl.float16)
+                acc = tl.dot(p_hi, v, acc * alpha[:, None])
+                # With |V| <= 4, FP16 relative rounding contributes at most
+                # 4 * 2^-11 to the normalized output. Compensate larger values.
+                if tl.abs(vs) > SMALL_V_SCALE:
+                    p_lo = ((scaled - p_hi.to(tl.float32)) * PROB_FP16_SCALE).to(
+                        tl.float16
+                    )
+                    acc += tl.dot(p_lo, v) * (1.0 / PROB_FP16_SCALE)
+            elif HALF_PV:
                 # A single FP16 probability can lose small differences
                 # between nearly equal scores. Accumulate its residual too.
                 v = v.to(tl.float16)
@@ -329,6 +366,8 @@ def _flash_int8_fwd(
         result = acc / tl.where(denom > 0, denom, 1)[:, None]
         if HALF_PV and vs2 == 0:
             v_scale = tl.load(VS + batch * vs0 + kv_head * vs1, nk > 0, 0)
+            if TRANSPOSE_V:
+                v_scale *= 1.0 / PROB_FP16_SCALE
             result *= v_scale
         if SPLITS > 1:
             row = split * PARTIAL_STRIDE + (q_start + m) * QUERY_HEADS + h
@@ -514,9 +553,6 @@ def flash_attn_varlen_func_w8a8_int8(
         and total * heads <= 8192
     )
     splits = 32 if split_kv else 1
-    if split_kv:
-        # Parallelize long KV scans when the query grid has few tiles.
-        compact = False
     if split_kv or one_query:
         half_pv = True
         inline_half_pv = True
@@ -539,16 +575,27 @@ def flash_attn_varlen_func_w8a8_int8(
         8 if block_m >= 128 or (block_m == 64 and dim == 128 and not half_pv) else 4
     )
     grid = (
-        (triton.cdiv(total, query_tile) + batch - 1, 1, grid_heads)
+        # Compact tiles already encode the request, leaving Y for KV splits.
+        (triton.cdiv(total, query_tile) + batch - 1, splits, grid_heads)
         if compact
         else (triton.cdiv(max_seqlen_q, query_tile), batch * splits, grid_heads)
     )
     packed_tokens = 0
+    transpose_v = False
     with torch_device_fn.device(q.device):
-        if half_pv and not inline_half_pv:
+        if prefetch_kv or (half_pv and not inline_half_pv):
             # The request's block table bounds the scratch space, independent
             # of the size of the physical KV pool.
             pages = min(block_table.shape[1], triton.cdiv(max_seqlen_k, k.shape[1]))
+            # Long causal scans amortize packing INT8 K and transposed FP16 V.
+            transpose_v = (
+                prefetch_kv
+                and max_seqlen_q >= 4096
+                and v_descale.stride(2) == 0
+                and batch * pages * k.shape[1] * k.shape[2] * dim * 3
+                <= MAX_PACKED_KV_BYTES
+            )
+        if half_pv and (transpose_v or not inline_half_pv):
             packed_tokens = pages * k.shape[1]
             n = batch * packed_tokens
             kp = torch.empty_strided(
@@ -575,6 +622,7 @@ def flash_attn_varlen_func_w8a8_int8(
                 *k.stride()[:3],
                 *v.stride()[:3],
                 WIDE_PAGES=wide_pages,
+                TRANSPOSE_V=transpose_v,
             )
             k, v = kp, vp
         partial = partial_lse = None
@@ -636,6 +684,7 @@ def flash_attn_varlen_func_w8a8_int8(
             return_softmax_lse,
             HALF_PV=half_pv,
             PREFETCH_KV=prefetch_kv,
+            TRANSPOSE_V=transpose_v,
             PACKED_TOKENS=packed_tokens,
             BATCH=batch if compact else 0,
             COMPACT=compact,
@@ -649,8 +698,8 @@ def flash_attn_varlen_func_w8a8_int8(
             ONE_QUERY=one_query,
             ONE_KEY_BOUND=one_query and max_seqlen_k <= 1,
             num_warps=num_warps,
-            num_stages=3 if prefetch_kv else 1,
-            kpack=2 if prefetch_kv and group == 4 else 1,
+            num_stages=3 if prefetch_kv and not transpose_v else 1,
+            kpack=2 if prefetch_kv and not transpose_v and group == 4 else 1,
         )
         if split_kv:
             _flash_int8_merge_kv[(total * heads,)](

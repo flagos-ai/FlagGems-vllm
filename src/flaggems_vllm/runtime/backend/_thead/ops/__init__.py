@@ -34,6 +34,8 @@ from flaggems_vllm.runtime.backend._thead.ops.deep_gemm_fp8_o_proj import (
 from flaggems_vllm.runtime.backend._thead.ops.deepseek_v4_attention_fused_q_kv_rmsnorm import (
     fused_q_kv_rmsnorm,
 )
+from flaggems_vllm.runtime.backend._thead.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._thead.ops.flash_mla import flash_mla
 from flaggems_vllm.runtime.backend._thead.ops.flash_mla_with_kvcache import (
     flash_mla_with_kvcache,
 )
@@ -123,6 +125,8 @@ __all__ = [
     "chunk_gated_delta_rule_w8a16_int8",
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
+    "dsv41_o_proj",
+    "flash_mla",
     "flash_mla_with_kvcache",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
@@ -176,8 +180,9 @@ __all__ = [
     "w8a8_block_matmul",
 ]
 
-# Older FlagGems CI pins do not export the shared PPU INT8 MM implementation.
-if "mm_w8a8_int8" in vars(flag_gems):
+# Other backends import the attention helpers here, but only THead provides
+# the AIU kernel used by BMM. Older FlagGems pins may lack INT8 MM entirely.
+if "mm_w8a8_int8" in vars(flag_gems) and flag_gems.vendor_name == "thead":
     from flaggems_vllm.runtime.backend._thead.ops.bmm_w8a8_int8 import bmm_w8a8_int8
 
     __all__ += ["bmm_w8a8_int8"]

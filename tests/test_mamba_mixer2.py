@@ -3,13 +3,12 @@
 """One Mamba2 case matrix for NVIDIA, MThreads, T-Head, MetaX, Hygon and Ascend 910B.
 
 Accuracy cases use representative combinations of the upstream shapes and dtypes.
-NVIDIA uses native vLLM where supported. Other environments use the
-independent PyTorch convolution and SSM reference below.
+MThreads, T-Head and supported NVIDIA environments use native vLLM. Other
+devices use the independent PyTorch convolution and SSM reference below.
 """
 
 import copy
 import importlib.metadata
-import os
 import sys
 from contextlib import contextmanager
 from itertools import accumulate, product
@@ -35,61 +34,29 @@ else:
 
 # NGC vLLM 0.31 lacks the 0.32 state protocol. Use the same
 # independent reference as other backends while exercising the CUDA candidate.
-_USE_NATIVE_REFERENCE = (
+_USE_NATIVE_REFERENCE = gems.vendor_name in ("mthreads", "thead") or (
     gems.vendor_name == "nvidia"
     and importlib.metadata.version("vllm").split("+")[0] != "0.31.0"
 )
 _TEST_DEVICE = gems.device
 _device_fn = gems.runtime.torch_device_fn
-_MUSA_NATIVE_REFERENCE = None
 pytestmark = [
     pytest.mark.mamba_mixer2,
     pytest.mark.usefixtures("require_mamba_mixer2_accelerator"),
 ]
 
 
-@pytest.fixture(scope="module")
-def _musa_native_session():
-    if gems.vendor_name != "mthreads" or gems.device != "musa":
-        pytest.fail("vLLM-MUSA accuracy comparison requires FlagGems on MUSA")
-    with workload.musa_reference_session("accuracy") as session:
-        yield session
-
-
-@pytest.fixture(autouse=True)
-def _select_musa_native_reference(request, monkeypatch):
-    if os.getenv("MAMBA_MUSA_NATIVE_ACCURACY") != "1":
-        return
-    monkeypatch.setattr(
-        sys.modules[__name__],
-        "_MUSA_NATIVE_REFERENCE",
-        request.getfixturevalue("_musa_native_session"),
-    )
-
-
-def _musa_expected(data):
-    expected = workload.musa_mixer_expected(_MUSA_NATIVE_REFERENCE, data)
-    # The candidate preserves projected_states even when the native convolution
-    # reuses its own projected input slice for the decode result.
-    expected["projected_states"] = data["projected_states"].clone()
-    return expected
-
-
-def require_vllm_032():
+def require_modern_vllm():
     if not _USE_NATIVE_REFERENCE:
         return
-    if importlib.metadata.version("vllm") != "0.32.0":
-        pytest.fail("vLLM 0.32.0 state protocol required")
+    if importlib.metadata.version("vllm") not in workload.MODERN_VLLM_VERSIONS:
+        pytest.fail(f"Mamba2 state protocol requires {workload.MODERN_VLLM_VERSIONS}")
 
 
 def check_modern_native(data, context_entry=False):
     """Compare every persistent state using the backend's reference provider."""
     if not _USE_NATIVE_REFERENCE:
-        expected = (
-            _musa_expected(data)
-            if _MUSA_NATIVE_REFERENCE is not None
-            else _torch_reference_expected(data)
-        )
+        expected = _torch_reference_expected(data)
         if context_entry:
             call = _reference_op().prepare(data)
             with _override_reference_context(call.context):
@@ -138,7 +105,7 @@ def test_mamba_mixer2_032_shared_case(case):
     """Use the exact performance/collector geometry for native state parity."""
     import json
 
-    require_vllm_032()
+    require_modern_vllm()
     binding = {"case": case.name}
     assert binding in workload.grid()
     assert _unsupported_reason(binding, case.dtype) is None
@@ -156,7 +123,7 @@ def test_mamba_mixer2_032_shared_case(case):
 @pytest.mark.parametrize("layout", ["DS", "SD"])
 @pytest.mark.parametrize("num_spec", [0, 3])
 def test_mamba_mixer2_032_align_checkpoint(dtype, layout, num_spec):
-    require_vllm_032()
+    require_modern_vllm()
     data = _build_inputs(
         2,
         [35, 17],
@@ -199,7 +166,7 @@ def test_mamba_mixer2_032_align_checkpoint(dtype, layout, num_spec):
     ],
 )
 def test_mamba_mixer2_032_replayssm_triton(dtype, layout, window):
-    require_vllm_032()
+    require_modern_vllm()
     data = _build_inputs(
         3,
         [],
@@ -221,7 +188,7 @@ def test_mamba_mixer2_032_replayssm_triton(dtype, layout, window):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_mamba_mixer2_032_replayssm_mixed_prefill(dtype):
-    require_vllm_032()
+    require_modern_vllm()
     data = _build_inputs(
         2,
         [35, 17],
@@ -238,7 +205,7 @@ def test_mamba_mixer2_032_replayssm_mixed_prefill(dtype):
 
 @pytest.mark.parametrize("layout", ["DS", "SD"])
 def test_mamba_mixer2_032_shared_pages(layout):
-    require_vllm_032()
+    require_modern_vllm()
     data = _build_inputs(
         2,
         [35, 17],
@@ -266,7 +233,7 @@ def test_mamba_mixer2_032_shared_pages(layout):
 
 
 def test_mamba_mixer2_032_prefill_resets_ring_trackers():
-    require_vllm_032()
+    require_modern_vllm()
     data = _build_inputs(
         0,
         [35, 17],
@@ -282,13 +249,9 @@ def test_mamba_mixer2_032_prefill_resets_ring_trackers():
 
 
 def native_expected(data):
-    """Keep NVIDIA native parity; use an independent oracle elsewhere."""
+    """Run the selected reference and restore the candidate's input state."""
     if not _USE_NATIVE_REFERENCE:
-        expected = (
-            _musa_expected(data)
-            if _MUSA_NATIVE_REFERENCE is not None
-            else _torch_reference_expected(data)
-        )
+        expected = _torch_reference_expected(data)
         return tuple(
             expected[name].to(data[name].device)
             for name in ("output", "conv_state", "ssm_state")
@@ -830,14 +793,7 @@ def test_mamba_mixer2_upstream_convolution(case, layout):
     initial = (
         torch.arange(len(lengths), device=_TEST_DEVICE) % 2 == 0 if varlen else None
     )
-    if _MUSA_NATIVE_REFERENCE is not None:
-
-        def causal_conv1d_fn(*args, **kwargs):
-            return workload.musa_convolution_expected(
-                _MUSA_NATIVE_REFERENCE, *args, **kwargs
-            )
-
-    elif _USE_NATIVE_REFERENCE:
+    if _USE_NATIVE_REFERENCE:
         from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
     else:
         causal_conv1d_fn = _torch_causal_conv1d_fn
@@ -1493,10 +1449,10 @@ def test_mamba_mixer2_frozen_workloads_without_checkout(monkeypatch):
     workload.perf_cases.cache_clear()
     workload._collection_cases.cache_clear()
     cases = (*workload.perf_cases(), *workload.large_parameter_cases())
-    assert len(cases) == 172
-    assert len({case.name for case in cases}) == 172
+    assert len(cases) == 171
+    assert len({case.name for case in cases}) == 171
     all_cases = (*cases, *workload.modern_cases())
-    assert len(all_cases) == len(workload.grid()) == 174
+    assert len(all_cases) == len(workload.grid()) == 173
     assert {binding["case"] for binding in workload.grid()} == {
         case.name for case in all_cases
     }
@@ -2075,9 +2031,9 @@ def _assert_torch_reference_result(data, expected):
 
 
 def _build_inputs(*args, **kwargs):
+    kwargs.setdefault("device", _TEST_DEVICE)
     if _USE_NATIVE_REFERENCE:
         return workload.build(*args, **kwargs)
-    kwargs.setdefault("device", _TEST_DEVICE)
     return _torch_reference_inputs(*args, **kwargs)
 
 
@@ -2250,7 +2206,7 @@ def _platform_test_adapters(monkeypatch):
 
     The tensor and context entries still execute the real Triton implementation.
     No shim supplies any expected mathematics; that comes from the oracle above.
-    Compatible NVIDIA environments use their installed vLLM directly.
+    Native tests use the installed vLLM context directly.
     """
     if _USE_NATIVE_REFERENCE:
         yield
