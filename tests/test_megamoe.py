@@ -779,7 +779,66 @@ def test_hygon_public_export_smoke():
 # ===========================================================================
 
 
-def _fp8_hygon_inputs(rows, seed, expert_pool=None, *, mask_edges=False):
+# Real-inference EP8 shape coverage on BW1101 (gfx938):
+# 6 Decode Graph buckets (including C=1/C=4/C=8 active-row densities inside
+# the T=8 capture bucket) + 38 Prefill Eager token counts = 44 shapes total.
+_HYGON_FP8_DECODE_SHAPES = (
+    ("decode8", 8, 1, False),
+    ("decode8c4", 8, 4, False),
+    ("decode8c8", 8, 8, False),
+    ("decode16", 16, 16, False),
+    ("decode24", 24, 24, False),
+    ("decode32", 32, 32, False),
+)
+_HYGON_FP8_PREFILL_TOKENS = (
+    16,
+    32,
+    120,
+    128,
+    232,
+    240,
+    248,
+    256,
+    296,
+    304,
+    312,
+    344,
+    352,
+    376,
+    384,
+    432,
+    488,
+    496,
+    504,
+    512,
+    560,
+    632,
+    640,
+    664,
+    672,
+    680,
+    688,
+    696,
+    744,
+    752,
+    760,
+    768,
+    888,
+    896,
+    1000,
+    1008,
+    1016,
+    1024,
+)
+_HYGON_FP8_PREFILL_SHAPES = tuple(
+    (f"prefill{tokens}", tokens, tokens, True) for tokens in _HYGON_FP8_PREFILL_TOKENS
+)
+_HYGON_FP8_INFERENCE_SHAPES = _HYGON_FP8_DECODE_SHAPES + _HYGON_FP8_PREFILL_SHAPES
+
+
+def _fp8_hygon_inputs(
+    rows, seed, expert_pool=None, *, mask_edges=False, active_rows=None
+):
     generator = torch.Generator().manual_seed(seed)
     hidden = torch.randn((rows, 5120), dtype=torch.bfloat16, generator=generator)
     num_experts = 384 if expert_pool is None else expert_pool.numel()
@@ -794,9 +853,20 @@ def _fp8_hygon_inputs(rows, seed, expert_pool=None, *, mask_edges=False):
         weights[2::4, 1] = 0
         ids[3::4, :] = -1
     else:
-        ordered = ids.sort(dim=1).values
+        live_rows = rows if active_rows is None else active_rows
+        assert 1 <= live_rows <= rows
+        if live_rows < rows:
+            # Pad inactive graph-bucket rows the same way Decode Graph does.
+            hidden[live_rows:].zero_()
+            ids[live_rows:] = -1
+            weights[live_rows:].zero_()
+        ordered = ids[:live_rows].sort(dim=1).values
         assert (ordered[:, 1:] != ordered[:, :-1]).all()
-        assert ((ids >= 0) & (ids < 384) & (weights > 0)).all()
+        assert (
+            (ids[:live_rows] >= 0)
+            & (ids[:live_rows] < 384)
+            & (weights[:live_rows] > 0)
+        ).all()
     return hidden.cuda(), ids.cuda(), weights.cuda()
 
 
@@ -913,8 +983,10 @@ def _fp8_hygon_reference(inputs, weights, rank, *, output_scale=1.0):
 
 # Bounds for this test's fixed FP8 weight generator and normalized routing.
 # Allow two BF16 relative spacings plus an absolute floor near cancellation.
-# Bound the absolute error separately so large reference values cannot mask it.
+# Enforce both whole-tensor relative L2 / cosine (matching the Hopper MegaMoE
+# accuracy test above) and per-row L2 / element-wise atol+rtol / max_abs caps.
 _ROW_L2_LIMIT = 1.0 / 64
+_COSINE_MIN = 0.999
 _RTOL = 1.0 / 64
 _ATOL = 1.0 / 128
 _MAX_ABS = 1.0 / 64
@@ -935,9 +1007,26 @@ def _fp8_hygon_measure_error(actual, expected, output_scale):
     bad = ~finite | (error > bound) | (zero[:, None] & (error != 0))
     row_l2 = error.norm(dim=1) / norm.masked_fill(zero, 1.0)
     row_l2[zero] = 0
+    all_finite = bool(finite.all())
+    if all_finite:
+        total_norm = float(expected.norm())
+        if total_norm == 0.0:
+            exact_zero = bool((error == 0).all())
+            relative_l2 = 0.0 if exact_zero else float("inf")
+            cosine = 1.0 if exact_zero else 0.0
+        else:
+            relative_l2 = float(error.norm()) / total_norm
+            cosine = float(
+                torch.nn.functional.cosine_similarity(
+                    actual.flatten(), expected.flatten(), dim=0
+                )
+            )
+    else:
+        relative_l2 = None
+        cosine = None
     # Locate a failing element even if the largest error is within its tolerance.
     excess = error - bound
-    if not finite.all():
+    if not all_finite:
         index = int((~finite).int().argmax())
     elif error.max() > _MAX_ABS * magnitude:
         index = int(error.argmax())
@@ -949,9 +1038,11 @@ def _fp8_hygon_measure_error(actual, expected, output_scale):
     row, col = divmod(index, actual.shape[1])
     return {
         "checked_elements": actual.numel(),
-        "finite": bool(finite.all()),
-        "worst_row_relative_l2": float(row_l2.max()) if finite.all() else None,
-        "max_absolute_error": float(error.max()) if finite.all() else None,
+        "finite": all_finite,
+        "relative_l2": relative_l2,
+        "worst_row_relative_l2": float(row_l2.max()) if all_finite else None,
+        "cosine": cosine,
+        "max_absolute_error": float(error.max()) if all_finite else None,
         "out_of_tolerance": int(bad.sum()),
         "row": row,
         "channel": col,
@@ -963,20 +1054,28 @@ def _fp8_hygon_measure_error(actual, expected, output_scale):
 def _fp8_hygon_assert_error(metrics, tokens, output_scale):
     assert metrics["checked_elements"] == tokens * 5120, metrics
     assert metrics["finite"], metrics
+    assert metrics["relative_l2"] <= _ROW_L2_LIMIT, metrics
     assert metrics["worst_row_relative_l2"] <= _ROW_L2_LIMIT, metrics
+    assert metrics["cosine"] >= _COSINE_MIN, metrics
     assert metrics["max_absolute_error"] <= _MAX_ABS * abs(output_scale), metrics
     assert metrics["out_of_tolerance"] == 0, metrics
 
 
-def _route_coverage(inputs):
+def _route_coverage(inputs, active_rows=None):
     _, ids, weights = inputs
     ids = ids.cpu()
     valid = (ids >= 0) & (ids < 384) & (weights.cpu() != 0)
     counts = valid.sum(dim=1)
+    live_rows = ids.shape[0] if active_rows is None else active_rows
     return {
         "experts_hit": ids[valid].unique().numel(),
         "min_routes": int(counts.min()),
         "max_routes": int(counts.max()),
+        "active_rows": int(live_rows),
+        "active_min_routes": int(counts[:live_rows].min()),
+        "padded_max_routes": int(counts[live_rows:].max())
+        if live_rows < ids.shape[0]
+        else 0,
     }
 
 
@@ -991,6 +1090,7 @@ def _accuracy(
     output_scale,
     on_before_launch=None,
     extra_replays=0,
+    active_rows=None,
 ):
     checks = []
 
@@ -998,7 +1098,10 @@ def _accuracy(
         metrics = _fp8_hygon_measure_error(output, expected, output_scale)
         checks.append(dict(stage=stage, **metrics))
 
-    routes = [_route_coverage(batch) for batch in (inputs, changed_inputs)]
+    routes = [
+        _route_coverage(batch, active_rows=active_rows)
+        for batch in (inputs, changed_inputs)
+    ]
     if on_before_launch is not None:
         on_before_launch()
     eager = call().clone()
@@ -1128,6 +1231,108 @@ def _run_hygon_fp8_worker(args):
 
         device = torch.device("cuda", rank)
         weights = tuple(_fp8_hygon_random_weights(device, 387223 + rank))
+        if args.inference_44:
+            # Cover all 44 real-inference shapes (6 Decode Graph + 38 Prefill
+            # Eager) sequentially with one shared scratch pool and one in-place
+            # packed weight copy so VRAM and IPC handles stay bounded.
+            local_pool = _hygon_fp8_backend.HygonFP8MegaMoELocalScratchPool(
+                1024, device=device
+            )
+            pool = torch.randperm(384, generator=torch.Generator().manual_seed(4201))[
+                :12
+            ]
+            w1_in = weights[0].clone()
+            w2_in = weights[2].clone()
+            w1_ptr, w2_ptr = w1_in.data_ptr(), w2_in.data_ptr()
+            with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                8, local_scratch_pool=local_pool
+            ) as pack_ws:
+                shared_packed = pack_ws.prepare_weights_in_place(
+                    w1_in, weights[1], w2_in, weights[3]
+                )
+            assert shared_packed._storage[0].data_ptr() == w1_ptr
+            assert shared_packed._storage[2].data_ptr() == w2_ptr
+            assert shared_packed._storage[2].ndim == 11
+            assert not hasattr(shared_packed, "_compact_storage")
+
+            for case_idx, (case_id, tokens, active_rows, eager_only) in enumerate(
+                _HYGON_FP8_INFERENCE_SHAPES
+            ):
+                if rank == 0:
+                    print(
+                        f"Running real-inference FP8 MegaMoE EP8 "
+                        f"[{case_idx + 1}/{len(_HYGON_FP8_INFERENCE_SHAPES)}] "
+                        f"{case_id} (T={tokens}, active={active_rows}, "
+                        f"graph={not eager_only})",
+                        flush=True,
+                    )
+                original = _fp8_hygon_inputs(
+                    tokens,
+                    10037 + case_idx * 97 + rank,
+                    active_rows=active_rows,
+                )
+                if case_idx % 2 == 1:
+                    original = (
+                        original[0],
+                        original[1].to(torch.int32),
+                        original[2],
+                    )
+                alternate = _fp8_hygon_inputs(
+                    tokens,
+                    6129 + case_idx * 97 + rank,
+                    pool,
+                    active_rows=active_rows,
+                )
+                alternate = (
+                    alternate[0],
+                    alternate[1].to(original[1].dtype),
+                    alternate[2],
+                )
+                references = tuple(
+                    _fp8_hygon_reference(
+                        batch, weights, rank, output_scale=args.output_scale
+                    )
+                    for batch in (original, alternate)
+                )
+                with _hygon_fp8_backend.HygonFP8MegaMoEWorkspace(
+                    tokens, local_scratch_pool=local_pool
+                ) as workspace:
+                    assert workspace._persistent_sync.ncta == 256
+                    workspace.warmup(
+                        *original, shared_packed, output_scale=args.output_scale
+                    )
+
+                    def candidate():
+                        return flaggems_vllm.megamoe_fp8(
+                            *original,
+                            shared_packed,
+                            workspace,
+                            output_scale=args.output_scale,
+                        )
+
+                    record = _accuracy(
+                        candidate,
+                        original,
+                        workspace,
+                        eager_only=eager_only,
+                        expected_outputs=references,
+                        changed_inputs=alternate,
+                        output_scale=args.output_scale,
+                        active_rows=active_rows,
+                    )
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                record.update(
+                    case_id=case_id,
+                    tokens=tokens,
+                    active_rows=active_rows,
+                    eager_only=eager_only,
+                    rank=rank,
+                )
+                path = args.output / f"{case_id}-rank{rank}.json"
+                path.write_text(json.dumps(record, indent=2) + "\n")
+            return
+
         if args.benchmark:
             from deepgemm.mega import mega_moe as native
 
@@ -1344,6 +1549,7 @@ def launch_hygon_fp8_ep8(
     route_edges=False,
     shared_pool=False,
     contention=False,
+    inference_44=False,
     output_scale=1.0,
     check_output_scale_bitwise=False,
     pairs=8,
@@ -1360,8 +1566,6 @@ def launch_hygon_fp8_ep8(
         "--ep8-worker",
         "--output",
         str(output),
-        "--tokens",
-        *(str(token) for token in tokens),
         "--output-scale",
         str(output_scale),
         "--pairs",
@@ -1369,6 +1573,8 @@ def launch_hygon_fp8_ep8(
         "--repeats",
         str(repeats),
     ]
+    if tokens:
+        worker_args.extend(["--tokens", *(str(token) for token in tokens)])
     if benchmark:
         worker_args.append("--benchmark")
     if route_edges:
@@ -1377,9 +1583,48 @@ def launch_hygon_fp8_ep8(
         worker_args.append("--shared-pool")
     if contention:
         worker_args.append("--contention")
+    if inference_44:
+        worker_args.append("--inference-44")
     if check_output_scale_bitwise:
         worker_args.append("--check-output-scale-bitwise")
-    _run_torchrun(worker_args, num_ranks=8, timeout=900)
+    _run_torchrun(worker_args, num_ranks=8, timeout=1200 if inference_44 else 900)
+
+
+def _check_inference_44_results(output, *, scale=1.0):
+    assert len(_HYGON_FP8_INFERENCE_SHAPES) == 44
+    for case_id, tokens, active_rows, eager_only in _HYGON_FP8_INFERENCE_SHAPES:
+        for rank in range(8):
+            result = json.loads((output / f"{case_id}-rank{rank}.json").read_text())
+            assert result["case_id"] == case_id
+            assert result["rank"] == rank and result["tokens"] == tokens
+            assert result["active_rows"] == active_rows
+            assert result["eager_only"] == eager_only
+            assert result["sync_status"] == 0, result
+            if not eager_only:
+                assert result["graph_matches_eager"], result
+            original, changed = result["routes"]
+            assert original["active_rows"] == active_rows, result
+            assert original["active_min_routes"] == 6, result
+            assert original["padded_max_routes"] == 0, result
+            assert changed["active_rows"] == active_rows, result
+            assert changed["active_min_routes"] == 6, result
+            assert changed["padded_max_routes"] == 0, result
+            assert changed["experts_hit"] <= 12, result
+            if active_rows == tokens:
+                assert original["min_routes"] == 6, result
+                assert changed["min_routes"] == 6, result
+            steps = (
+                ["eager", "changed_eager"]
+                if eager_only
+                else ["eager", "graph", "changed_graph"]
+            )
+            assert [c["stage"] for c in result["checks"]] == steps
+            for n, check in enumerate(result["checks"]):
+                _fp8_hygon_assert_error(
+                    dict(check, case_id=case_id, rank=rank, tokens=tokens, step=n),
+                    tokens,
+                    scale,
+                )
 
 
 def _check_results(output, tokens, *, scale=1.0, edges=False, contention=False):
@@ -1422,6 +1667,15 @@ def test_megamoe_fp8_hygon_ep8(tmp_path):
     tokens = (1, 8, 32, 33, 42, 43, 96, 97, 103, 104, 200, 201, 304, 1024)
     launch_hygon_fp8_ep8(tmp_path, tokens)
     _check_results(tmp_path, tokens)
+
+
+@pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8_inference_shapes(tmp_path):
+    # Full 44 real-inference shape coverage (6 Decode Graph + 38 Prefill Eager).
+    launch_hygon_fp8_ep8(tmp_path, (), inference_44=True)
+    _check_inference_44_results(tmp_path)
 
 
 @pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
@@ -1510,6 +1764,17 @@ def test_megamoe_fp8_hygon_error_detection():
     assert check["out_of_tolerance"] == 0
     with pytest.raises(AssertionError):
         _fp8_hygon_assert_error(check, 8, 1.0)
+    zeros = torch.zeros((8, 5120))
+    zero_check = _fp8_hygon_measure_error(zeros, zeros, 0.0)
+    assert zero_check["relative_l2"] == 0.0 and zero_check["cosine"] == 1.0
+    _fp8_hygon_assert_error(zero_check, 8, 0.0)
+    bad_zero = zeros.clone()
+    bad_zero[0, 0] = 1.0e-6
+    with pytest.raises(AssertionError):
+        _fp8_hygon_assert_error(_fp8_hygon_measure_error(bad_zero, zeros, 0.0), 8, 0.0)
+    bad_cosine = dict(zero_check, cosine=_COSINE_MIN - 1.0e-4)
+    with pytest.raises(AssertionError):
+        _fp8_hygon_assert_error(bad_cosine, 8, 1.0)
 
 
 @pytest.mark.megamoe_fp8_hygon
@@ -2178,11 +2443,12 @@ if __name__ == "__main__":
         cli = argparse.ArgumentParser(description=__doc__)
         cli.add_argument("--ep8-worker", action="store_true", required=True)
         cli.add_argument("--output", type=Path, required=True)
-        cli.add_argument("--tokens", type=int, nargs="+", required=True)
+        cli.add_argument("--tokens", type=int, nargs="*", default=[])
         cli.add_argument("--benchmark", action="store_true")
         cli.add_argument("--route-edges", action="store_true")
         cli.add_argument("--shared-pool", action="store_true")
         cli.add_argument("--contention", action="store_true")
+        cli.add_argument("--inference-44", action="store_true")
         cli.add_argument("--output-scale", type=float, default=1.0)
         cli.add_argument("--check-output-scale-bitwise", action="store_true")
         cli.add_argument("--pairs", type=int, default=8)
