@@ -35,6 +35,7 @@
         "benchmark/test_fused_mla_kv_concat.py"
       ]
     },
+    "evas-epoch100": {},
     "iluvatar": {
       "tests_allow": [
         "tests/test_mul.py"

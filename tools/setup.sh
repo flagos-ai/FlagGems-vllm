@@ -143,6 +143,7 @@ Backends:
     mthreads     -> mthreads-musa520
     cambricon    -> cambricon-neuware472
     enflame      -> enflame-tops1106
+    evas         -> evas-epoch100
     kunlunxin    -> kunlunxin-xre5371
     thead        -> thead-ppu210
     tsingmicro   -> tsingmicro-tsm260610
