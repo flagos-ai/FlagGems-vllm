@@ -440,6 +440,8 @@ def test_flash_attn_varlen_func_w8a8_fp8_mp31_half_pv(
         assert not config["SPLIT_D"]
 
 
+# OPTest runs the FP8 and INT8 variants in one accuracy subprocess.
+@pytest.mark.op_timeout(2400)
 @pytest.mark.flash_attn_varlen_func_w8a8
 def test_flash_attn_varlen_func_w8a8_fp8_signature():
     assert inspect.signature(w8a8_varlen) == inspect.signature(fa2_varlen)
