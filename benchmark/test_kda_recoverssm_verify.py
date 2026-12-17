@@ -32,16 +32,6 @@ VLLM_NATIVE_VENDORS = {
 }
 
 
-def _get_baseline_op():
-    if VENDOR not in VLLM_NATIVE_VENDORS:
-        return None
-    return _vllm_native_op()
-
-
-def _get_supported_dtypes():
-    return list(DTYPES)
-
-
 OP_NAME = "kda_recoverssm_verify"
 DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = False
@@ -250,19 +240,30 @@ def _build_inputs(
     return inputs
 
 
+def _get_supported_dtypes():
+    return list(DTYPES)
+
+
+def _get_baseline_op():
+    """Select the vendor-native baseline, or return None if unavailable."""
+    if VENDOR not in VLLM_NATIVE_VENDORS:
+        return None
+    return _vllm_native_op()
+
+
 class KDARecoverSSMVerifyBenchmark(base.GenericBenchmarkExcluse1D):
     DEFAULT_DTYPES = list(DTYPES)
     DEFAULT_SHAPES = [(case.name,) for case in PERF_CASES]
     DEFAULT_SHAPE_DESC = "case (PERF_CASES)"
     BASELINE_METRICS = ("latency_base", "speedup")
 
-    def __init__(self):
+    def __init__(self, torch_op):
         self._cases = {case.name: case for case in PERF_CASES}
         self.case = None
         super().__init__(
             input_fn=self._input_fn,
             op_name=OP_NAME,
-            torch_op=_get_baseline_op(),
+            torch_op=torch_op,
             gems_op=gems.kda_recoverssm_verify,
             dtypes=_get_supported_dtypes(),
             is_inplace=IS_INPLACE,
@@ -304,7 +305,9 @@ class KDARecoverSSMVerifyBenchmark(base.GenericBenchmarkExcluse1D):
 
 @pytest.mark.kda_recoverssm_verify
 def test_kda_recoverssm_verify():
+    baseline_op = _get_baseline_op()
+
     with pytest.MonkeyPatch.context() as patch:
         if gems.vendor_name == "ascend":
             patch.setenv("TRITON_ALL_BLOCKS_PARALLEL", "1")
-        KDARecoverSSMVerifyBenchmark().run()
+        KDARecoverSSMVerifyBenchmark(torch_op=baseline_op).run()

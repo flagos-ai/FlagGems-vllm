@@ -306,6 +306,7 @@ def _vllm_native_op():
 
 
 def _get_baseline_op():
+    """Select the vendor-native baseline, or return None if unavailable."""
     if VENDOR == "ascend":
         return _ascend_vllm_op()
     if VENDOR in VLLM_NATIVE_VENDORS:
