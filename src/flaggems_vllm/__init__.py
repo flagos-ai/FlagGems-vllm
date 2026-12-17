@@ -50,7 +50,6 @@ for _alias, _target in _COMPAT_OP_ALIASES.items():
         globals()[_alias] = globals()[_target]
 
 __all__ = [
-    "apply_grammar_bitmask",
     "disable_symm_mem",
     "enable_symm_mem",
     "fused_deepseek_v4_kv_rope_insert",

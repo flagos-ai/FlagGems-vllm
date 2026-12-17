@@ -42,9 +42,19 @@ DTYPE = baseline.DTYPES[0]
 
 class ApplyGrammarBitmaskBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = (
-        "scenario, workload, num_reqs, mask_stride, active, vocab, num_masks, allow"
+        "logits, grammar_req_indices, cu_num_logits, grammar_bitmask, "
+        "mask_stride, logits_indices, bitmask"
     )
     DEFAULT_SHAPES = [workload.name for workload in baseline.WORKLOADS]
+    PARAM_NAMES = (
+        "logits",
+        "grammar_req_indices",
+        "cu_num_logits",
+        "grammar_bitmask",
+        "mask_stride",
+        "logits_indices",
+        "bitmask",
+    )
 
     def __init__(self):
         super().__init__(
@@ -91,13 +101,15 @@ class ApplyGrammarBitmaskBenchmark(base.Benchmark):
 
     def get_input_iter(self, dtype):
         for workload_name in self.shapes:
-            workload = baseline.PERF_CASES[workload_name]
+            self._workload_name = workload_name
             args, kwargs = baseline.build_inputs({"case": workload_name}, dtype, DEVICE)
-            self._case = baseline.shape_detail(workload)
             yield (*args, kwargs)
 
     def record_shapes(self, *args, **kwargs):
-        return self._case
+        detail = dict(zip(self.PARAM_NAMES, super().record_shapes(*args, **kwargs)))
+        if Config.base_data is not None:
+            detail["baseline_key"] = baseline.key_shape({"case": self._workload_name})
+        return detail
 
     def get_latency(self, op, logits, *args, **kwargs):
         # Masking is idempotent; isolate each implementation's input, then
