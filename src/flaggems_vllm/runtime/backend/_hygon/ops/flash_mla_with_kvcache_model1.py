@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MODEL1 sparse decode for Hygon HCU with a BW1101/gfx938 specialization.
+"""MODEL1 sparse decode for Hygon HCU on BW1100/BW1101 (gfx938).
 
 Each packed KV page contains 576 bytes per token (448 E4M3 NoPE values and
 64 BF16 RoPE values), then eight scale bytes per token (seven UE8M0 scales
@@ -30,15 +30,18 @@ request segments, longest first, retaining the original partial slots
 and combine order. Single-partition requests write the final result
 directly. LSE excludes the attention sink, which scales the final output.
 
-Other supported Hygon layouts retain the original MODEL1 implementation.
 The host allocates tensors, takes zero-copy views and reads metadata.
 """
 
 import torch
 import triton
-import triton.experimental.tle as tle_api
-import triton.experimental.tle.language as tle
 import triton.language as tl
+
+try:
+    import triton.experimental.tle as tle_api
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle_api = tle = None
 
 HEADS = tl.constexpr(64)
 HEAD_DIM = tl.constexpr(512)
@@ -48,26 +51,6 @@ SCALE_BYTES = tl.constexpr(8)
 LN2 = tl.constexpr(0.6931471805599453)
 LOG2E = 1.4426950408889634
 _BW1101_TLE_PRIMITIVES = ("gpu.set_layout", "gpu.alloc", "gpu.local_ptr")
-
-# Compute units on the card, and the two partition counts _partition_count
-# chooses between (a sweep over 80..160 puts them here).
-COMPUTE_UNITS = 80
-SMALL_BATCH_PARTS = 120
-LARGE_BATCH_PARTS = 104
-# Cost of starting a request, in tiles, when balancing partitions: a partition
-# that also starts a request pays for a Q load, a first tile and a final write.
-SCHEDULE_OVERHEAD = 5
-# Warps per _attention program. A sweep over 4..16 puts the best at 8: fewer
-# warps spill registers, more get a worse dot layout from the compiler.
-ATTENTION_WARPS = 8
-# No software pipelining of the tile loop. This has to be passed explicitly:
-# the default would stage a tile across the loop, and registers are the limit.
-ATTENTION_STAGES = 1
-# _combine: heads per program and warps. One head per program spreads a few
-# long requests best but launches batch*64 programs, most of which return at
-# once; a sweep over 1..64 puts the best at 4.
-COMBINE_HEADS = 4
-COMBINE_WARPS = 4
 
 
 @triton.jit
@@ -520,77 +503,6 @@ def _combine(
         tl.store(lse + b * HEADS + h, natural)
 
 
-def _tiles_per_request(topk, extra_topk, has_extra, block_n):
-    """Tiles a request takes at this width, counted from topk rather than from
-    the live lengths, which only the kernels read."""
-    return -(-topk // block_n) + (-(-extra_topk // block_n) if has_extra else 0)
-
-
-def _tile_width(topk, extra_topk, has_extra):
-    """Tile width for this call.
-
-    What decides it is how many tiles a *request* has: with few tiles per
-    request the per-request costs dominate and the finer width spreads the
-    work over the partitions better, while a request with hundreds of tiles
-    wants the per-tile fixed cost halved instead.
-    """
-    return 16 if _tiles_per_request(topk, extra_topk, has_extra, 16) <= 64 else 32
-
-
-def _partition_count(batch, tiles, has_extra):
-    """How many partitions to cut the work into.
-
-    Two counts bound the useful range. Above ``no_split`` a request no longer
-    fits in one partition's payload, so it is split and pays for a combine
-    pass; above ``queue`` more partitions hold work than there are compute
-    units, so the surplus workgroups wait behind the first wave. Which bound
-    binds depends on the batch, hence three cases: too small for a request to
-    fit however it is scheduled (go wide, the split is unavoidable), fitting
-    within both bounds (a little above the unit count), and large enough that
-    keeping requests whole would queue (use the queueing bound).
-
-    With an extra cache a request is hundreds of tiles and both bounds land
-    just above the unit count, which leaves nothing to trade: use the count.
-    """
-    if has_extra:
-        return COMPUTE_UNITS
-    cost = tiles + SCHEDULE_OVERHEAD
-    no_split = batch * cost // tiles
-    queue = COMPUTE_UNITS * cost // tiles
-    if no_split < COMPUTE_UNITS:
-        return SMALL_BATCH_PARTS
-    if no_split <= queue:
-        return LARGE_BATCH_PARTS
-    return queue
-
-
-def _is_hygon_device():
-    try:
-        from flaggems_vllm import runtime
-
-        return runtime.device.vendor_name == "hygon"
-    except Exception:
-        return False
-
-
-def _cache_supported(cache):
-    if cache.ndim != 4:
-        return False
-    page = cache.shape[1]
-    # The single KV head is always addressed at index zero. Only the page
-    # stride may contain padding between the packed blocks.
-    return (
-        cache.shape[2] == 1
-        and cache.shape[3] == 584
-        and page > 0
-        and page & (page - 1) == 0
-        and cache.element_size() == 1
-        and cache.stride(1) == 584
-        and cache.stride(3) == 1
-        and (cache.shape[0] <= 1 or cache.stride(0) >= page * 584)
-    )
-
-
 def _aligned_pages(cache):
     # MODEL1 pages may have trailing padding. The 576-byte token pitch,
     # 448-byte RoPE offset and 8-byte scale pitch preserve uint64 alignment.
@@ -600,177 +512,6 @@ def _aligned_pages(cache):
 def _cache_token_capacity(cache):
     # Indices are signed int32. One unsigned comparison also rejects negatives.
     return min(cache.shape[0] * cache.shape[1], 1 << 31)
-
-
-def can_use_model1_hygon(
-    q,
-    kv,
-    indices,
-    out,
-    lse,
-    extra_kv=None,
-    extra_indices=None,
-    topk_length=None,
-    extra_topk_length=None,
-):
-    """Whether this path can serve the call; callers fall back if not."""
-    if not _is_hygon_device():
-        return False
-    if (
-        q.dtype != torch.bfloat16
-        or q.ndim != 4
-        or tuple(q.shape[1:]) != (1, 64, 512)
-        or not q.is_contiguous()
-    ):
-        return False
-    if indices is None or not indices.is_contiguous():
-        return False
-    if topk_length is None or not _cache_supported(kv):
-        return False
-    if out is not None and (
-        out.shape != q.shape or out.dtype != q.dtype or not out.is_contiguous()
-    ):
-        return False
-    if lse is not None and (lse.dtype != torch.float32 or not lse.is_contiguous()):
-        return False
-    if extra_kv is not None:
-        if (
-            extra_indices is None
-            or not extra_indices.is_contiguous()
-            or extra_topk_length is None
-            or not _cache_supported(extra_kv)
-        ):
-            return False
-    return True
-
-
-def sparse_decode_model1_hygon(
-    q,
-    kv,
-    indices,
-    *,
-    attn_sink,
-    topk_length,
-    extra_kv,
-    extra_indices,
-    extra_topk_length,
-    out,
-    lse,
-    sm_scale,
-    sched_meta=None,
-):
-    """Writes out [B, 1, 64, 512] and lse [B, 64, 1]. The tile schedule is kept
-    in sched_meta.tile_scheduler_metadata / num_splits and reused while set."""
-    batch = q.shape[0]
-    has_extra = extra_kv is not None
-    # Prefill flattens query tokens, so its batch can exceed the request count.
-    # Keep BW1101's native tile/partition rules for those rows as well.
-    if (
-        triton.runtime.driver.active.get_current_target().arch == "gfx938"
-        and indices.shape[-1] == 128
-        and (not has_extra or extra_indices.shape[-1] == 512)
-    ):
-        sparse_decode_native_flow(
-            q,
-            kv,
-            indices,
-            attn_sink=attn_sink,
-            topk_length=topk_length,
-            extra_kv=extra_kv,
-            extra_indices=extra_indices,
-            extra_topk_length=extra_topk_length,
-            out=out,
-            lse=lse,
-            sm_scale=sm_scale,
-            sched_meta=sched_meta,
-        )
-        return
-    kv = kv.view(torch.uint8)
-    extra_cache = extra_kv.view(torch.uint8) if has_extra else kv
-    extra_indices = extra_indices if has_extra else indices
-    extra_lengths = extra_topk_length if has_extra else topk_length
-    topk, extra_topk = indices.shape[-1], extra_indices.shape[-1]
-    block_n = _tile_width(topk, extra_topk, has_extra)
-    if sched_meta is not None and sched_meta.tile_scheduler_metadata is not None:
-        metadata, split_prefix = (
-            sched_meta.tile_scheduler_metadata,
-            sched_meta.num_splits,
-        )
-        # The cached schedule was built for this many partitions.
-        parts = metadata.shape[0]
-    else:
-        parts = _partition_count(
-            batch, _tiles_per_request(topk, extra_topk, has_extra, block_n), has_extra
-        )
-        metadata = torch.empty((parts, 8), dtype=torch.int32, device=q.device)
-        split_prefix = torch.empty((batch + 1,), dtype=torch.int32, device=q.device)
-        # The schedule counts tiles, so it has to use the same width.
-        _schedule[(1,)](
-            topk_length,
-            extra_lengths,
-            metadata,
-            split_prefix,
-            batch,
-            parts,
-            has_extra,
-            SCHEDULE_OVERHEAD,
-            block_n,
-            num_warps=1,
-        )
-        if sched_meta is not None:
-            sched_meta.tile_scheduler_metadata, sched_meta.num_splits = (
-                metadata,
-                split_prefix,
-            )
-    # Every partition adds at most one split beyond one per request.
-    partial = torch.empty(
-        (batch + parts, 64, 512), dtype=torch.float32, device=q.device
-    )
-    partial_lse = torch.empty((batch + parts, 64), dtype=torch.float32, device=q.device)
-    sink = attn_sink if attn_sink is not None else lse
-    _attention[(parts,)](
-        q,
-        kv,
-        kv.stride(0),
-        _cache_token_capacity(kv),
-        indices,
-        topk_length,
-        extra_cache,
-        extra_cache.stride(0),
-        _cache_token_capacity(extra_cache),
-        extra_indices,
-        extra_lengths,
-        metadata,
-        split_prefix,
-        partial,
-        partial_lse,
-        out,
-        lse,
-        sink,
-        sm_scale * LOG2E,
-        batch,
-        topk,
-        kv.shape[1].bit_length() - 1,
-        has_extra,
-        extra_topk,
-        extra_cache.shape[1].bit_length() - 1,
-        attn_sink is not None,
-        block_n,
-        BYTE_LOADS=not (_aligned_pages(kv) and _aligned_pages(extra_cache)),
-        num_warps=ATTENTION_WARPS,
-        num_stages=ATTENTION_STAGES,
-    )
-    _combine[(batch, 64 // COMBINE_HEADS)](
-        partial,
-        partial_lse,
-        split_prefix,
-        sink,
-        out,
-        lse,
-        attn_sink is not None,
-        COMBINE_HEADS,
-        num_warps=COMBINE_WARPS,
-    )
 
 
 @triton.jit
@@ -1708,11 +1449,18 @@ def sparse_decode_native_flow(
     extra = extra_kv is not None
     cache = kv.view(torch.uint8)
     extra_cache = extra_kv.view(torch.uint8) if extra else cache
-    # Check the view addresses on every call. can_use_model1_hygon requires
+    # Check the view addresses on every call. model1_inputs_supported requires
     # contiguous BF16 Q [B, 1, 64, 512], so each head advances 1024 bytes.
     # A slice can still start between uint64 words in either TLE query path.
     packed_kv = _aligned_pages(cache) and (not extra or _aligned_pages(extra_cache))
-    use_tle = not (extra and batch > 32) and packed_kv and q.data_ptr() % 8 == 0
+    supported = getattr(tle_api, "is_tle_supported", None)
+    use_tle = (
+        not (extra and batch > 32)
+        and packed_kv
+        and q.data_ptr() % 8 == 0
+        and supported is not None
+        and supported(_BW1101_TLE_PRIMITIVES)
+    )
     extra_ids = extra_indices if extra else indices
     extra_lengths = extra_topk_length if extra else topk_length
     topk = indices.shape[-1]
@@ -1771,13 +1519,6 @@ def sparse_decode_native_flow(
     workspaces = getattr(sched_meta, "_native_flow_workspaces", None)
     workspace = workspaces.get(key) if workspaces is not None else None
     if workspace is None:
-        if use_tle:
-            is_tle_supported = getattr(tle_api, "is_tle_supported", None)
-            if is_tle_supported is None or not is_tle_supported(_BW1101_TLE_PRIMITIVES):
-                raise NotImplementedError(
-                    "BW1101 FlashMLA requires FlagTree TLE support for "
-                    + ", ".join(_BW1101_TLE_PRIMITIVES)
-                )
         partial = partial_lse = None
         if not unsplit:
             partial = torch.empty(

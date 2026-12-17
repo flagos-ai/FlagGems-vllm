@@ -46,6 +46,7 @@ import triton
 import triton.language as tl
 
 import flaggems_vllm
+from flaggems_vllm.ops.FLA.chunk_kda import _fused_kda_gate_beta as _fused_kda_gate_beta
 from flaggems_vllm.ops.FLA.chunk_kda import (
     _kda_fwd_h_o_triton,
     _kda_fwd_h_o_triton_kernel,
@@ -58,6 +59,9 @@ from flaggems_vllm.ops.FLA.chunk_kda import (
 from flaggems_vllm.ops.FLA.chunk_kda import chunk_kda_fwd as _generic_chunk_kda_fwd
 from flaggems_vllm.ops.FLA.chunk_kda import (
     chunk_kda_fwd_with_cumulative_g as _generic_cumulative_g_fwd,
+)
+from flaggems_vllm.ops.FLA.chunk_kda import (
+    chunk_kda_with_fused_gate_fwd as _generic_chunk_kda_with_fused_gate_fwd,
 )
 from flaggems_vllm.ops.FLA.chunk_kda import fused_kda_gate as _generic_fused_kda_gate
 from flaggems_vllm.ops.FLA.chunk_kda import (
@@ -82,9 +86,11 @@ __all__ = [
     "chunk_kda",
     "chunk_kda_fwd",
     "chunk_kda_fwd_with_cumulative_g",
+    "chunk_kda_with_fused_gate_fwd",
     "fused_kda_gate",
     "fused_kda_gate_beta",
 ]
+
 
 # =============================================================================
 # Shared helpers
@@ -1126,11 +1132,16 @@ def _ho_segment_count(
     n_chunks = q.shape[1] // chunk_size
     if n_chunks < 128:
         return 1
-    sm = _kda_sm_count()
-    cta0 = max(1, bh * triton.cdiv(v.shape[-1], 16))
-    wanted = (
-        int(raw) if raw.isdigit() else min(n_chunks // 16, max(1, (16 * sm) // cta0))
-    )
+    # Automatic splitting is off: the segmented pass1/scan/pass2 compose is not
+    # numerically sound yet on this part.  With the split on, the cumulative-g
+    # row drifts from T>=4096 (BW1000, K=V=64, fp16: the first bad row is 2052,
+    # o ratio 0.24 at T=4096 and 0.15 at T=8192); pinning FG_KDA_HO_SEG=off
+    # makes every one of those rows pass, so the serial scan is the correct
+    # baseline here.  An explicit integer still pins a segment count for
+    # benchmarking experiments.
+    if not raw.isdigit():
+        return 1
+    wanted = int(raw)
     if wanted <= 1:
         return 1
     # Every segment has to hold a whole number of chunks and enough of them for
@@ -1228,6 +1239,9 @@ def _hygon_fwd_h_o_segments(
         NSEG=n_seg,
         PASS1=False,
         SEG_CHUNKS=seg_chunks,
+        DTYPE_ID=(
+            0 if kg.dtype == torch.float16 else (1 if kg.dtype == torch.bfloat16 else 2)
+        ),
         BV=16,
         IS_VARLEN=False,
         USE_INITIAL_STATE=False,
@@ -1714,6 +1728,114 @@ def chunk_kda_fwd_with_cumulative_g(
         out.copy_(o)
         o = out
     return o, final_state
+
+
+# ``chunk_kda_with_fused_gate_fwd`` is the one-shot fused-gate entry: gate
+# activation, in-chunk cumsum and forward are folded into one call.  This
+# backend has no fused-gate kernel of its own, but its pre-activated forward is
+# 1.2-2.8x faster than the generic raw-gate pipeline, which is worth one extra
+# elementwise launch once a program carries enough state.  Measured on
+# 2026-12-08 (ms, fp16 / bf16, T=8192, gate kernel included in "hoisted"):
+#   H*D=2048 (H=32, D=64)  hoisted 1.77 / 1.90  vs inline 2.51 / 2.33
+#   H*D=1024 (H=8, D=128)  hoisted 1.65 / 1.68  vs inline 1.71 / 1.78
+#   H*D=512  (H=8, D=64)   hoisted 1.16 / 1.24  vs inline 1.12 / 1.19
+# so the gate is materialised when ``num_heads * head_dim >= 1024`` and the
+# fused contract is left to the tree entry otherwise.
+_HOIST_FUSED_GATE_MIN_STATE = 1024
+_HOIST_FUSED_GATE_ENV = "FG_HYGON_FUSED_GATE_HOIST"
+
+
+def _hoist_fused_gate(num_heads: int, head_dim: int) -> bool:
+    raw = os.environ.get(_HOIST_FUSED_GATE_ENV, "").strip()
+    if raw:
+        return raw.lower() not in ("0", "false", "no")
+    return num_heads * head_dim >= _HOIST_FUSED_GATE_MIN_STATE
+
+
+def chunk_kda_with_fused_gate_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    g_bias: torch.Tensor | None = None,
+    scale: float | None = None,
+    initial_state: torch.Tensor | None = None,
+    output_final_state: bool = False,
+    lower_bound: float | None = None,
+    cu_seqlens: torch.LongTensor | None = None,
+    out: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    chunk_size: int = 16,
+    state_v_first: bool = True,
+    return_h: bool = False,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused-gate KDA forward (vLLM ``chunk_kda_with_fused_gate_fwd`` shape).
+
+    The gate activation, the in-chunk cumsum and the beta sigmoid stay inside
+    the kernels on the generic path.  On this backend the pre-activated entry
+    (``chunk_kda_fwd``) is the tuned one, so a wide enough state materialises
+    the activated gate once and reuses it; narrow states keep the one-launch
+    generic path (see ``_hoist_fused_gate``).  The contract checks below are
+    the tree entry's, so an unsupported call fails the same way either way.
+    """
+    if (
+        state_v_first
+        and checkpoint_state is None
+        and checkpoint_offsets is None
+        and not return_h
+        and chunk_size == 16
+        and _hoist_fused_gate(raw_g.shape[2], k.shape[-1])
+    ):
+        gate, beta = _fused_kda_gate_beta(
+            raw_g,
+            raw_beta,
+            A_log,
+            g_bias,
+            lower_bound if lower_bound is not None else None,
+            out_dtype=q.dtype,
+        )
+        beta = beta.to(q.dtype)
+        o, final_state = chunk_kda_fwd(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            scale,
+            initial_state,
+            output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        if out is not None:
+            out.copy_(o)
+            o = out
+        return o, final_state
+    return _generic_chunk_kda_with_fused_gate_fwd(
+        q,
+        k,
+        v,
+        raw_g,
+        raw_beta,
+        A_log,
+        g_bias,
+        scale,
+        initial_state,
+        output_final_state,
+        lower_bound,
+        cu_seqlens,
+        out,
+        checkpoint_state,
+        checkpoint_offsets,
+        chunk_size,
+        state_v_first,
+        return_h,
+        use_qk_l2norm_in_kernel,
+    )
 
 
 # The two gate helpers are elementwise launches with no platform tile to pick:

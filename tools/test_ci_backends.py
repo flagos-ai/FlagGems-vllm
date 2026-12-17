@@ -337,7 +337,7 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
     def test_config_loads_and_selects_the_enabled_platforms(self):
         self.assertEqual(
             [entry["platform"] for entry in self.selected],
-            ["hygon", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
+            ["hygon", "thead", "ascend", "iluvatar", "metax", "mthreads", "nvidia"],
         )
 
     def test_test_env_round_trips_as_json(self):
@@ -383,12 +383,13 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
             with self.subTest(platform=entry["platform"]):
                 self.assertNotIn(" ", entry["container_image"])
 
-    def test_no_platform_declares_container_volumes(self):
-        # The ARC `k8s-novolume` hook backing these runners cannot bind-mount
-        # host paths; it mkdirs each mount point and fails when the target
-        # exists as a file. Run 42145278734 failed on exactly the platforms
-        # that declared a volume.
+    def test_arc_platforms_do_not_declare_container_volumes(self):
+        # The ARC `k8s-novolume` hook cannot bind-mount host paths. Ascend's
+        # flagcicd-910c runner uses Docker and needs host driver/tool mounts
+        # (run 49428839513), so the ARC restriction does not apply to it.
         for name, entry in self.platforms.items():
+            if name == "ascend":
+                continue
             with self.subTest(platform=name):
                 self.assertEqual(entry.get("container_volumes") or [], [])
 
@@ -411,11 +412,14 @@ class RepositoryCiBackendsConfigTest(unittest.TestCase):
         nvidia = by_platform["nvidia"]
         self.assertEqual(nvidia["runner_labels"], "nvidia-a100-1")
         self.assertEqual(nvidia["container_image"], "nvcr.io/nvidia/vllm:26.10-py3")
-        self.assertTrue(nvidia["install_with_setup_sh"])
-        # Vendor images already ship flag-gems; only the NGC image needs setup.sh.
+        # Platforms that install through setup.sh --no-venv (FlagTree or Triton);
+        # iluvatar keeps the image's compiler and only gets an editable install.
+        expected_setup_sh = {"nvidia", "hygon", "thead", "ascend", "metax", "mthreads"}
         for name, entry in by_platform.items():
-            if name != "nvidia":
-                with self.subTest(platform=name):
+            with self.subTest(platform=name):
+                if name in expected_setup_sh:
+                    self.assertTrue(entry["install_with_setup_sh"])
+                else:
                     self.assertFalse(entry["install_with_setup_sh"])
 
 
