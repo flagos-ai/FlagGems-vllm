@@ -562,10 +562,11 @@ def _gems_call_int8(
 
 @pytest.mark.fused_marlin_moe_w8a16
 @pytest.mark.skipif(
-    flaggems_vllm.vendor_name == "nvidia",
+    flaggems_vllm.vendor_name in ("nvidia", "hygon"),
     reason=(
-        "NVIDIA reports FP8 only for fused_marlin_moe_w8a16 so INT8 does not "
-        "overwrite the shared BF16 summary record"
+        "NVIDIA and Hygon report FP8 only for fused_marlin_moe_w8a16 so INT8 "
+        "does not overwrite the shared BF16 summary record or exceed the "
+        "per-op timeout"
     ),
 )
 @pytest.mark.skipif(
