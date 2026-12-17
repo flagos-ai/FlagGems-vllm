@@ -91,7 +91,8 @@ run_all() {
     local result=0 op
     printf 'Repository: %s\nResults: %s\nPerformance level: %s\nMoE NVIDIA baseline: %s\n' \
         "$repo_dir" "$run_dir" "$level" "${base_data:-$repo_dir/benchmark/base_data/}"
-    printf 'Timing: no Graph; 10 warmup calls; mean of 50 device Event samples.\n'
+    printf 'All four operators use 10 warmup calls and 50 device Event samples without Graph.\n'
+    printf 'moe_unpermute uses the PPU median against the recorded NVIDIA mean. The other three use the mean.\n'
     printf 'Mamba2 and K-cache use native vLLM on the same PPU for accuracy and timing.\n'
     printf 'MoE uses PyTorch for accuracy and hardware-normalized NVIDIA timings.\n'
     printf 'Below-target points are reported by the benchmarks; exit codes describe test execution.\n'

@@ -2214,7 +2214,7 @@ class TestEquivalentPerformanceContract:
             assert details["baseline_geometry"] == "MATCHED"
             assert details["h100_latency_field"] == "latency_ms"
             assert details["comparison_timing_compatible"] is (
-                vendor not in ("ascend", "hygon")
+                vendor not in ("ascend", "hygon", "thead")
             )
         assert observed == expected
 
@@ -2349,6 +2349,15 @@ class TestEquivalentPerformanceContract:
         benchmark.current_binding = dict(shape=workload.CASES[0])
         details = benchmark.record_shapes(out=SimpleNamespace(dtype=torch.float16))
         assert details["timing_api"] == api
+        assert details["timing"]["aggregation"] == (
+            "median" if vendor == "thead" else "mean"
+        )
+        assert details["timing_protocol"] == details["timing"]["protocol"]
+        assert details["timing_protocol"] == (
+            bench.PPU_EVENT_PROTOCOL
+            if vendor == "thead"
+            else workload.NO_GRAPH_PROTOCOL
+        )
         assert details["timed_calls"] == 50
         assert details["warmup_calls"] == 10
         assert details["graph"] is False
@@ -2357,9 +2366,11 @@ class TestEquivalentPerformanceContract:
         "vendor,gpu,factor",
         [("thead", "PPU-ZW810E", 0.66226), ("ascend", "Ascend910B4-1", 0.389412)],
     )
-    def test_report_only_event_mean_and_summary(
+    def test_report_only_timing_and_summary(
         self, ppu_config, monkeypatch, vendor, gpu, factor
     ):
+        from contextlib import nullcontext
+
         monkeypatch.setattr(bench, "vendor_name", vendor)
         if vendor == "ascend":
             npu = SimpleNamespace(Event=object(), get_device_name=lambda: gpu)
@@ -2390,21 +2401,25 @@ class TestEquivalentPerformanceContract:
             workload.key_shape(binding)
         ][str(torch.float16)]
         record.update(latency_ms=1.0, ncu_kernel_latency_ms=99.0)
-        samples = [1.0] * 49 + [100.0]
         monkeypatch.setattr(bench, "_equivalent_environment", lambda vendor: {})
-        monkeypatch.setattr(bench, "event_latency", lambda *args: (2.98, samples))
         if vendor == "ascend":
-            monkeypatch.setattr(bench, "profiler_latency", lambda *args: 2.98)
+            monkeypatch.setattr(bench, "profiler_latency", lambda *args: 3.0)
+        else:
+            # Sorted samples 25 and 26 are 2 and 4. The outlier must be retained.
+            samples = [100.0] + [2.0] * 25 + [4.0] * 24
+            monkeypatch.setattr(bench.device_fn, "device", nullcontext, raising=False)
+            monkeypatch.setattr(bench, "event_samples", lambda *args: samples.copy())
 
         def simulate(benchmark):
-            assert benchmark.get_latency(benchmark.gems_op, **data) == 2.98
+            assert benchmark.get_latency(benchmark.gems_op, **data) == 3.0
 
         monkeypatch.setattr(bench.Benchmark, "run", simulate)
         benchmark.run()
         details = benchmark.current_details
         assert details["sample_count"] == (30 if vendor == "ascend" else 50)
-        assert details["raw_speedup"] == pytest.approx(1 / 2.98)
-        assert details["normalized_speedup"] == pytest.approx(1 / 2.98 / factor)
+        assert details["gems_latency_ms"] == 3.0
+        assert details["raw_speedup"] == pytest.approx(1 / 3.0)
+        assert details["normalized_speedup"] == pytest.approx(1 / 3.0 / factor)
         if vendor == "ascend":
             assert details["warmup_calls"] == 5
             assert details["timed_calls"] == 30
@@ -2414,6 +2429,12 @@ class TestEquivalentPerformanceContract:
             assert "gems_samples_ms" not in details
             assert details["performance_threshold"] == 0.95
             assert details["target_chip"] == "Ascend910B4"
+        else:
+            assert details["gems_samples_ms"] == samples
+            assert details["sample_max_ms"] == 100.0
+            assert details["baseline_timing_protocol"] == workload.NO_GRAPH_PROTOCOL
+            assert details["comparison_timing_compatible"] is False
+            assert "median" in details["comparison_sampling"]
         assert details["performance_status"] == "BELOW_TARGET"
         summary = ppu_config.performance_summaries["moe_unpermute"]
         assert summary["threshold"] == 0.95

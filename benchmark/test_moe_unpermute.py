@@ -4,6 +4,7 @@
 
 Ascend uses do_bench_npu device-kernel means with 5 warmups and 30 active calls.
 Hygon uses triton.testing.do_bench with CLI duration budgets and median latency.
+PPU uses 10 warmups and the median of 50 device Event intervals.
 Other backends use 10 warmups and the mean of 50 device Event intervals.
 """
 
@@ -53,6 +54,7 @@ PLATFORM_NAMES = {
     "ascend": "Ascend",
 }
 EQUIVALENT_VENDORS = tuple(PLATFORM_NAMES)
+PPU_EVENT_PROTOCOL = "no-graph-device-event-reset-outside-10warmup-50sample-median"
 TRITON_BENCH_API = "triton.testing.do_bench"
 TRITON_BENCH_PROTOCOL = "no-graph-triton-do-bench-median"
 
@@ -287,7 +289,12 @@ def _equivalent_baseline(binding, dtype, data, details):
     )
     target_platform = PLATFORM_NAMES[vendor_name]
     baseline_sampling = f"{reference_chip}: mean of 50 Event intervals, 10 warmups"
-    if vendor_name == "hygon":
+    if vendor_name == "thead":
+        comparison_sampling = (
+            f"{baseline_sampling}. PPU uses the median of 50 Event intervals "
+            "after 10 warmups with output reset outside timing."
+        )
+    elif vendor_name == "hygon":
         comparison_sampling = (
             f"{baseline_sampling}. Hygon uses the {TRITON_BENCH_API} median."
         )
@@ -315,7 +322,7 @@ def _equivalent_baseline(binding, dtype, data, details):
         baseline_kernel_count=record.get("num_kernels"),
         baseline_timing_device="CUDA Event",
         comparison_sampling=comparison_sampling,
-        comparison_timing_compatible=vendor_name not in ("ascend", "hygon"),
+        comparison_timing_compatible=vendor_name not in ("ascend", "hygon", "thead"),
         baseline_bottleneck=record["bottle_neck_unit"],
         baseline_geometry="MATCHED",
         baseline_timing_protocol=record["timing_protocol"],
@@ -334,14 +341,15 @@ def _equivalent_baseline(binding, dtype, data, details):
 
 
 def event_latency(op, args, kwargs, warmup=10, repetitions=50):
-    """Mean of 50 device Event intervals; output reset outside timing."""
+    """Aggregate 50 Event intervals and retain the samples in acquisition order."""
     out = kwargs["out"]
     saved = out.clone()
     with device_fn.device(out.device):
         samples = event_samples(
             lambda: op(*args, **kwargs), device_fn, lambda: out.copy_(saved)
         )
-    return statistics.mean(samples), samples
+    aggregate = statistics.median if vendor_name == "thead" else statistics.mean
+    return aggregate(samples), samples
 
 
 def profiler_latency(op, args, kwargs):
@@ -572,6 +580,8 @@ class MoEUnpermuteBenchmark(Benchmark):
         self.measurements.append(details)
         timer_suffix = "" if vendor_name == "ascend" else "-event"
         target_suffix = "-do_bench" if vendor_name == "hygon" else timer_suffix
+        if vendor_name == "thead":
+            timer_suffix, target_suffix = "-event-mean", "-event-median"
         print(
             f"[equivalent] {details['baseline_key']} {dtype}: "
             f"{details['reference_chip']}{timer_suffix}={base_ms:.6f}ms "
@@ -585,6 +595,10 @@ class MoEUnpermuteBenchmark(Benchmark):
             self.current_details = workload.config(
                 self.current_binding, kwargs["out"].dtype
             )
+            is_ppu = vendor_name == "thead"
+            event_protocol = (
+                PPU_EVENT_PROTOCOL if is_ppu else workload.NO_GRAPH_PROTOCOL
+            )
             self.current_details.update(
                 backend=vendor_name,
                 gpu=device_fn.get_device_name(),
@@ -595,13 +609,13 @@ class MoEUnpermuteBenchmark(Benchmark):
                     else _event_name(vendor_name)
                 ),
                 timing_api=_timing_api(vendor_name),
-                timing_protocol=workload.NO_GRAPH_PROTOCOL,
+                timing_protocol=event_protocol,
                 timing=dict(
-                    protocol=workload.NO_GRAPH_PROTOCOL,
+                    protocol=event_protocol,
                     cuda_graph=False,
                     warmup_calls=10,
                     timed_calls=50,
-                    aggregation="mean",
+                    aggregation="median" if is_ppu else "mean",
                     unit="ms",
                     reset="outside Event interval",
                     scope="device Event interval around each public operator call",
