@@ -15,7 +15,7 @@ import torch.distributed as dist
 class SymmetricArena:
     _standalone = False
 
-    def __init__(self, *, group, rendezvous, heap_bytes):
+    def __init__(self, *, group, rendezvous, heap_bytes, geometry):
         self.rank = dist.get_rank(group)
         self.world = dist.get_world_size(group)
         self.device = torch.npu.current_device()
@@ -25,20 +25,30 @@ class SymmetricArena:
         self.heap_bytes, self.used = heap_bytes, 16 << 20
         self.allocations = []
         self.closed = True
-        dist.barrier(group=group)
-        if SymmetricArena._standalone:
-            raise RuntimeError("close the standalone workspace before reusing SHMEM")
         self.owns_runtime = rendezvous is not None
         status = shmem.aclshmemx_init_status()
+        expected = (
+            shmem.InitStatus.NOT_INITIALIZED
+            if self.owns_runtime
+            else shmem.InitStatus.INITIALIZED
+        )
+        ready = status == expected and not SymmetricArena._standalone
+        matched = self.owns_runtime or (
+            ready and (shmem.my_pe(), shmem.pe_count()) == (self.rank, self.world)
+        )
+        # A local failure must stop every rank before the first allocation.
+        states = [None] * self.world
+        layout = (geometry, rendezvous)
+        dist.all_gather_object(states, (layout, ready, matched), group=group)
+        if any(config != layout for config, _, _ in states):
+            raise ValueError("rank geometry mismatch")
+        if not all(ok for _, ok, _ in states):
+            raise RuntimeError("SHMEM initialization state does not match rendezvous")
+        if not all(match for _, _, match in states):
+            raise ValueError("SHMEM rank and size must match the EP group")
         if not self.owns_runtime:
-            if status != shmem.InitStatus.INITIALIZED:
-                raise RuntimeError("initialize SHMEM before borrowing the worker heap")
-            if (shmem.my_pe(), shmem.pe_count()) != (self.rank, self.world):
-                raise ValueError("SHMEM rank and size must match the EP group")
             self.closed = False
             return
-        if status != shmem.InitStatus.NOT_INITIALIZED:
-            raise RuntimeError("SHMEM already active; pass rendezvous=None")
         shmem.set_conf_store_tls(False, "")
         attr = shmem.InitAttr()
         attr.my_rank, attr.n_ranks = self.rank, self.world

@@ -68,20 +68,17 @@ class MegaMoEWorkspace:
         down = torch.empty((e, i, h), dtype=torch.bfloat16, device=device)
         for values, packed, gated in ((w1, gate_up, True), (w2, down, False)):
             for index, value in enumerate(values):
-                if (
-                    not gated
-                    and value.is_contiguous()
-                    and tuple(value.shape) == tuple(packed[index].shape)
-                ):
+                dst = packed[index]
+                if not gated and value.is_contiguous() and value.shape == dst.shape:
                     _copy[(triton.cdiv(value.numel(), 4096),)](
-                        value, packed[index], value.numel(), 4096
+                        value, dst, value.numel(), 4096
                     )
                 else:
-                    _copy_matrix[(triton.cdiv(packed[index].numel(), 4096),)](
+                    _copy_matrix[(triton.cdiv(dst.numel(), 4096),)](
                         value,
-                        packed[index],
+                        dst,
                         *value.shape,
-                        *packed[index].shape,
+                        *dst.shape,
                         *value.stride(),
                         GATED=gated,
                     )
@@ -95,7 +92,7 @@ class MegaMoEWorkspace:
         group,
         capacity_tokens,
         topk,
-        rendezvous="tcp://127.0.0.1:29783",
+        rendezvous,
     ):
         if not dist.is_initialized():
             raise RuntimeError("initialize the distributed process group first")
@@ -109,7 +106,7 @@ class MegaMoEWorkspace:
         ):
             raise ValueError("rendezvous must be a tcp:// address or None")
         self.weights = self.pack_weights(w1, w2)
-        logical_h, logical_i, e = self.weights.geometry
+        self.logical_h, _, e = self.weights.geometry
         if type(topk) is not int or not 1 <= topk <= e * self.world:
             raise ValueError("topk must be between one and the global expert count")
         device = self.weights.w1.device
@@ -130,12 +127,6 @@ class MegaMoEWorkspace:
         queue_words = (self.world + 4) * count_stride + 32 * e * self.world
         if max(scratch_words, queue_words) * 4 > 128 * 1024:
             raise NotImplementedError("dispatch metadata exceeds UB budget")
-        geometry = (logical_h, logical_i, e, topk, capacity_tokens, rendezvous)
-        geometries = [None] * self.world
-        dist.all_gather_object(geometries, geometry, group=group)
-        if any(value != geometry for value in geometries):
-            raise ValueError("rank geometry mismatch")
-        self.logical_h = logical_h
         self.dispatch_aivs = {2: 8, 4: 24}.get(self.world, 2 * self.world)
         # Minimum token count for direct FP32 accumulation by valid-row DMA.
         self.atomic_from = triton.cdiv((32 if self.world == 2 else 2) * e, topk)
@@ -150,7 +141,7 @@ class MegaMoEWorkspace:
         self.total_groups = 20
         self.compute = self.total_groups - 1
         self.aiv_count = 2 * self.total_groups
-        c, p, kp = self.capacity, self.world, self.kp
+        p = self.world
         self.return_chunks = triton.cdiv(c, _RETURN_CHUNK_TOKENS)
         symm_bytes = (
             c * h * 2
@@ -161,7 +152,12 @@ class MegaMoEWorkspace:
             + p * (count_stride + self.return_chunks) * 4
         )
         heap = 1 << max(26, (symm_bytes + (64 << 20) - 1).bit_length())
-        self.arena = SymmetricArena(group=group, rendezvous=rendezvous, heap_bytes=heap)
+        self.arena = SymmetricArena(
+            group=group,
+            rendezvous=rendezvous,
+            heap_bytes=heap,
+            geometry=(*self.weights.geometry, topk, capacity_tokens),
+        )
         try:
             # The arena owns the local tensors behind these per-rank views.
             _, self.peer_x = self.arena.allocate((c * h,), torch.bfloat16)
@@ -326,7 +322,7 @@ class MegaMoEWorkspace:
                 (slots,), dtype=torch.float32, device=self.device
             )
 
-    def _arguments(self, x, ids, probs, output, counts, weights, extent):
+    def _arguments(self, x, ids, probs, weights, extent):
         return dict(
             TaskMeta=self.task_meta,
             MergedPacked=self.merged_packed,
@@ -351,8 +347,8 @@ class MegaMoEWorkspace:
             W2=weights.w2,
             POOL_ROWS=self.pool_rows,
             Return=self.returned,
-            Output=output,
-            Counts=counts,
+            Output=torch.empty(x.shape, dtype=x.dtype, device=x.device),
+            Counts=torch.empty((self.e,), dtype=torch.int32, device=x.device),
             T=extent,
             OUTPUT_T=x.shape[0],
             H=self.h,
@@ -446,9 +442,7 @@ class MegaMoEWorkspace:
             or weights.w1.device != self.device
         ):
             raise ValueError("packed weights do not match this workspace")
-        output = torch.empty(tuple(x.shape), dtype=x.dtype, device=x.device)
-        counts = torch.empty((self.e,), dtype=torch.int32, device=x.device)
-        args = self._arguments(x, ids, probs, output, counts, weights, self.extent)
+        args = self._arguments(x, ids, probs, weights, self.extent)
         # The 3.6 Ascend launcher flattens peer tuples but keeps constexpr slots.
         flat = []
         for name in _queue_pack.arg_names:
@@ -461,7 +455,7 @@ class MegaMoEWorkspace:
                 self.local_slots,
             )
         self._runner(*flat)
-        return output, counts
+        return args["Output"], args["Counts"]
 
     def compile(self, x, ids, probs):
         """Activate one collective input profile; old captured graphs remain valid.
@@ -478,10 +472,8 @@ class MegaMoEWorkspace:
         self.compiled = None
         self._select_tiles(extent)
         self._reserve_scratch(tokens, extent)
-        output = torch.empty(tuple(x.shape), dtype=x.dtype, device=x.device)
-        counts = torch.empty((self.e,), dtype=torch.int32, device=x.device)
         grid = (self.total_groups, 1, 1)
-        args = self._arguments(x, ids, probs, output, counts, self.weights, extent)
+        args = self._arguments(x, ids, probs, self.weights, extent)
         kernel = _queue_pack.warmup(
             grid=grid,
             multibuffer=True,

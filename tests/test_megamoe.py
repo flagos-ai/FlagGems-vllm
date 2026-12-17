@@ -825,6 +825,7 @@ def _strided(value):
 def _check_ascend_layers(fg, group, rank, ep):
     """The worker owns SHMEM, each layer owns weights, one workspace runs both."""
     from contextlib import closing
+    from unittest.mock import patch
 
     import shmem
 
@@ -840,6 +841,10 @@ def _check_ascend_layers(fg, group, rank, ep):
     assert status == 0
     try:
         opts = dict(group=group, capacity_tokens=4096, topk=shape[4], rendezvous=None)
+        # One wrong PE must reject the borrowed heap on every rank.
+        with patch.object(shmem, "my_pe", return_value=1 if rank == 0 else rank):
+            with pytest.raises(ValueError, match="SHMEM rank"):
+                fg.prepare_megamoe(w1, w2, **opts)
         with closing(fg.prepare_megamoe(w1, w2, **opts)) as ws:
             # Another arena on the same worker must not finalize our heap.
             with closing(fg.prepare_megamoe(w1, w2, **opts)) as other:
