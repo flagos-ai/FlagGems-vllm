@@ -375,15 +375,32 @@ class Int8StateGdnBenchmark(Benchmark):
             # Register OPP before allocating inputs creates an NPU context.
             ascend_gdn_native_runtime()
         elif HYGON_INT8_STATE:
-            from vllm.model_executor.layers.fla.ops.chunk import (
-                chunk_gated_delta_rule as prefill,
-            )
-            from vllm.model_executor.layers.fla.ops.fused_recurrent import (
-                fused_recurrent_gated_delta_rule_packed_decode as packed_decode,
-            )
-            from vllm.model_executor.layers.fla.ops.fused_sigmoid_gating import (
-                fused_sigmoid_gating_delta_rule_update as update,
-            )
+            try:
+                from vllm.third_party.flash_linear_attention.ops.chunk import (
+                    chunk_gated_delta_rule as prefill,
+                )
+                from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
+                    fused_recurrent_gated_delta_rule_packed_decode as packed_decode,
+                )
+                from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
+                    fused_sigmoid_gating_delta_rule_update as update,
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name not in {
+                    "vllm.third_party",
+                    "vllm.third_party.flash_linear_attention",
+                    "vllm.third_party.flash_linear_attention.ops",
+                }:
+                    raise
+                from vllm.model_executor.layers.fla.ops.chunk import (
+                    chunk_gated_delta_rule as prefill,
+                )
+                from vllm.model_executor.layers.fla.ops.fused_recurrent import (
+                    fused_recurrent_gated_delta_rule_packed_decode as packed_decode,
+                )
+                from vllm.model_executor.layers.fla.ops.fused_sigmoid_gating import (
+                    fused_sigmoid_gating_delta_rule_update as update,
+                )
         else:
             # Resolve the compiled backends selected by vLLM-SAIL 0.31.0. Importing
             # upstream FLA functions alone would select its Triton implementation.
