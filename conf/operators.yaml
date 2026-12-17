@@ -915,10 +915,12 @@ ops:
   stages:
   - alpha: '5.3'
 - id: flash_mla_sparse_fwd_w8a8
-  description: Sparse MLA decoding with per-token FP8 NoPE and BF16 RoPE query and
-    shared key/value.
+  description: Sparse MLA decoding with per-token scales for 8-bit query and KV NoPE,
+    floating-point RoPE, and a shared key/value cache. The precision convention is
+    FP8 for NVIDIA and Moore Threads and INT8 for Hygon and MetaX.
   for:
   - flash_mla_sparse_fwd_w8a8
+  - flash_mla_sparse_fwd_w8a8_int8
   labels:
   - fused
   - Attention
@@ -2239,31 +2241,31 @@ ops:
     and chunks use tiled reductions; allocation remains bounded by device memory.
     Cache tensors support shared padded pages and DS/SD convolution layouts.
     Import from flaggems_vllm.ops.mamba_mixer2.
-    Accuracy tests share the original case matrix across all six platforms.
-    NVIDIA uses native vLLM. MThreads, T-Head, MetaX, Hygon and Ascend 910B use an independent PyTorch
+    Accuracy tests share the same case matrix across all six platforms.
+    NVIDIA uses native vLLM. MetaX, Hygon and Ascend 910B use an independent PyTorch
     reference for the vLLM 0.32 none/align protocol without requiring installed vLLM.
-    On MThreads, bash tools/test_mthreads_mamba2_moe_perm_unperm_kcache_quant.sh mamba_mixer2 runs PyTorch correctness,
-    vLLM-MUSA 0.32 correctness, H100-equivalent performance and vLLM-MUSA 0.32 performance.
-    Both correctness passes collect the same pytest cases. The native pass reports skipped
-    cases for FlagGems-only contracts and unsupported vLLM-MUSA features. Both performance
-    passes reuse existing benchmark case IDs. Set MAMBA_VLLM_MUSA_PYTHON
-    to a Python launcher for the vLLM-MUSA environment when using a separate runtime.
+    On MThreads, bash tools/test_mthreads_mamba2_moe_perm_unperm_kcache_quant.sh mamba_mixer2
+    compares the output and both caches against the installed vLLM 0.32.0+musa
+    operator. Both implementations run on the same MUSA device with 10 warmups
+    and 50 timed calls each. Speedup is mean vLLM latency divided by mean
+    FlagGems latency. State resets happen outside the timed intervals.
     Run tools/test_ascend_mamba2_moe_perm_unperm_kcache_quant.sh on a 910B for the full CPU-reference suite.
-    T-Head equivalent performance uses PPU-backed torch.cuda.Event timing,
-    no Graph, 10 warmup calls and the mean of 50 samples with state resets
-    outside Events. H100 baselines must match case, dtype, input geometry and
-    timing protocol; speedup is normalized by the recorded chip resource factor.
+    T-Head compares output, convolution and SSM caches against native vLLM
+    on the same PPU. The PPU vLLM 0.33 build uses the 0.32 state protocol.
+    Both public entries use torch.cuda.Event without Graph, 10 warmups and
+    50 timed calls each. State resets happen outside the timed intervals.
+    Speedup is mean vLLM latency divided by mean FlagGems latency.
     T-Head speedups below 0.95 are listed in the final performance summary
     without failing the test; runtime and baseline validation errors still fail.
     MetaX equivalent performance uses MACA-backed torch.cuda.Event with the
-    same 174 NVIDIA/MUSA/PPU cases and no-Graph 10-warmup/50-sample mean protocol.
+    same 173 NVIDIA/MUSA/PPU cases and no-Graph 10-warmup/50-sample mean protocol.
     It reads benchmark/base_data/mamba_mixer2_h100.json and divides the H100/MetaX
     latency ratio by the recorded chip resource factor. Normalized speedups
-    below 0.9 are listed in the final summary and fail, matching MUSA acceptance.
-    Hygon uses the same 174 cases, torch.cuda.Event on DTK, H100 baseline
+    below 0.9 are listed in the final summary and fail.
+    Hygon uses the same 173 cases, torch.cuda.Event on DTK, H100 baseline
     and 0.9 threshold. BW1000 factors are selected per bottleneck and dtype.
     If DTK reports only BW, set HYGON_CHIP_MODEL to the verified board model.
-    The same script runs the 174 performance cases on Ascend 910B4.
+    The same script runs the 173 performance cases on Ascend 910B4.
     It uses torch.npu.Event with 10 warmups, then averages 50 samples without
     Graph and restores state outside Events. The H100/910B4 latency ratio is
     divided by the baseline factor for each case's bottleneck and dtype.
@@ -2520,7 +2522,7 @@ ops:
     Requires 16-byte aligned hidden rows. Forward inference only.
     Public scratch fields, capacity, casting, workspace locks and ubatch/lane
     resource keys follow vLLM 0.32; NVIDIA native and Triton calls can share scratch.
-    NVIDIA queries CUB only for opaque workspace capacity, never for computation.
+    NVIDIA reserves a conservative sort workspace in Python for native interoperability.
     MUSA/PPU/MetaX/Hygon use Triton metadata initialization and no CUB workspace. Standalone
     calls on these backends do not require vLLM; installed workspace managers retain their
     resource ownership and locking semantics.
@@ -2590,12 +2592,17 @@ ops:
     finite saturation, UINT8 narrowing and signed FP8 NaN handling.
     Hygon uses tiled Triton gathers, ordered FP32 accumulation and software
     FP8 rounding. Large top-k reductions prefetch independent expert rows.
-    An optional libtorch host extension checks live storage bounds, aliases
-    and the current stream before submitting the compiled Triton kernel.
-    Building it requires the development headers used by the installed
-    PyTorch (gflags and glog on DTK). The shared Triton path handles other
-    layouts and installs without the host extension. Correctness is checked
-    against a CPU PyTorch reference.
+    For FP32 top-8 with complete groups of four column tiles, adjacent tokens
+    visit the columns in a different order while accumulating routes in order.
+    Wide FP32 top-1 gathers process a single token per tile. Wide BF16
+    top-2 gathers issue both expert reads before the ordered reduction and
+    pack adjacent columns. A bounded cache reuses launchers across batch sizes.
+    Python binds fixed Triton launch arguments to the current Hygon stream and
+    refreshes the binding when calls switch streams.
+    Python checks live storage bounds and snapshots overlapping inputs before
+    launching Triton on the current stream. The shared Triton kernel handles
+    partial vector widths and shapes outside the Hygon kernels' indexing limits.
+    Correctness is checked against a CPU PyTorch reference.
     BW1000 runs the shared core and vLLM model performance cases with
     no-Graph device Events and the matching H100 Event mean and chip factor
     from benchmark/base_data/moe_unpermute_h100.json.
@@ -2636,11 +2643,11 @@ ops:
     fp8e4nv signatures. Both FP8 output formats use software nearest-even,
     saturate-finite conversion, preserving signed NaNs and subnormal ties.
     NVIDIA reuses the original autotuned kernel through a compiled-launcher
-    cache keyed by device, dtype, shape and pointer alignment. An optional
-    metadata-only C++ bridge embedded in the existing Python module checks
-    fresh tensor storage, devices and aliases on every call. Special inputs
-    and unavailable builds retain Python validation. No tensor pointer or
-    stream is retained across calls, and Triton launch hooks are respected.
+    cache keyed by device, dtype, shape and pointer alignment. Python checks
+    live tensor storage and aliases on every call. For ordinary dense routing
+    metadata, a PyTorch tensor guard batches the device, dtype and shape checks.
+    Aligned pointer kernels use the installed Triton launcher on the current
+    stream. Active launch hooks use the full Triton launch path.
     Like native CUDA, pointers access physical storage linearly, ignoring
     logical strides. Weights/indices/offsets are interpreted as FP32/int32/int64
     bytes. N and H come from out.size(0/1), K from weights.size(1), and the
@@ -2986,18 +2993,27 @@ ops:
     group reductions, four tokens per CTA and two warps. Other PPU shapes
     retain the four-warp schedule. Both fixed single-launch schedules
     bypass autotuning, support Graph capture and have no torch fallback.
+    T-Head compares the full cache byte-for-byte with the installed vLLM
+    DeepSeek V4 writer on the same PPU. Supplementary roundtrip checks use
+    an independent PyTorch decoder. Both writers use torch.cuda.Event without
+    Graph, 10 warmups and 50 timed calls each. Speedup is mean vLLM latency
+    divided by mean FlagGems latency. Only MoE uses the NVIDIA baseline in
+    tools/test_thead_mamba2_moe_perm_unperm_kcache_quant.sh.
     MThreads uses parallel 64-value group reductions and measured fixed CTA
     sizes for the affected contiguous cache geometries on the MTT S5000.
+    MThreads checks the entire cache byte-for-byte against the installed
+    vLLM 0.32.0+musa DeepSeek V4 writer. Both writers run on the same MUSA
+    device with 10 warmups and 50 timed calls each. Speedup is mean vLLM
+    latency divided by mean FlagGems latency.
     Aliasing, nonstandard layouts and Graph capture use the shared insertion
     path. Raw-pointer out-of-bounds and cross-program alias races are undefined.
     Hygon launches one wave per token and encodes OCP E4M3 bytes in Triton.
     A bounded per-device compiled-kernel cache reuses the fixed schedule on
     the current stream. The shared BF16 grid has 8 core or 133 comprehensive
-    cases. DTK torch.cuda.Event timing
-    uses 10 warmups and the mean of 50 samples without Graph. Each case
-    divides its H100 native Event latency by the Hygon latency and by the
-    chip factor for that case's bottleneck and dtype. The threshold is 0.9.
-    If DTK reports only BW, set HYGON_CHIP_MODEL to the board model.
+    cases. Hygon checks the entire cache byte-for-byte against the installed
+    vLLM DeepSeek V4 writer. Both writers run on the same DCU with 10 warmups
+    and 50 DTK Event samples each, without Graph. Speedup is mean vLLM
+    latency divided by mean FlagGems latency. The reporting threshold is 0.9.
     Import as flaggems_vllm.quantize_and_insert_k_cache; library-only API.
   for:
     - vllm::quantize_and_insert_k_cache
