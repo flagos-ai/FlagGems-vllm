@@ -1633,6 +1633,100 @@ class VendorContainerSetupContractTest(unittest.TestCase):
         )
         self.assertEqual(proc.stdout.splitlines(), ["definitely-missing-pkg-xyz>=1.0"])
 
+    def test_setup_sh_probes_flagos_index_before_backend_runtime_deps(self):
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        probe_idx = setup_sh.index('probe_flagos_index "${FLAGOS_PYPI%/}/"')
+        install_idx = setup_sh.index(
+            'install_packages "${backend_runtime_args[@]}" "${BACKEND_RUNTIME_DEPS[@]}"'
+        )
+        self.assertLess(probe_idx, install_idx)
+
+    def test_verify_ascend_tle_install_behavior(self):
+        import re
+
+        root = Path(__file__).resolve().parents[1]
+        setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
+        match = re.search(
+            r"verify_ascend_tle_install\(\)\s*\{.*?\n\}",
+            setup_sh,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        fn_def = match.group(0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "torch.py").write_text("", encoding="utf-8")
+            (tmp / "triton").mkdir()
+            (tmp / "triton/__init__.py").write_text("", encoding="utf-8")
+            (tmp / "triton/experimental").mkdir()
+            (tmp / "triton/experimental/__init__.py").write_text("", encoding="utf-8")
+
+            def _run(compiler: str, vendor: str, with_tle: bool, with_shmem: bool):
+                tle_dir = tmp / "triton/experimental/tle"
+                if tle_dir.exists():
+                    for p in sorted(tle_dir.rglob("*"), reverse=True):
+                        p.unlink() if p.is_file() else p.rmdir()
+                    tle_dir.rmdir()
+                shmem_file = tmp / "shmem.py"
+                if shmem_file.exists():
+                    shmem_file.unlink()
+                if with_tle:
+                    (tle_dir / "language").mkdir(parents=True)
+                    (tle_dir / "__init__.py").write_text(
+                        "import shmem\n", encoding="utf-8"
+                    )
+                    (tle_dir / "language/__init__.py").write_text("", encoding="utf-8")
+                if with_shmem:
+                    shmem_file.write_text("", encoding="utf-8")
+
+                script = textwrap.dedent(
+                    f"""\
+                    ok() {{ echo "OK"; }}
+                    die() {{ echo "$*" >&2; exit 1; }}
+                    DRY_RUN=0
+                    COMPILER={compiler}
+                    BACKEND_VENDOR={vendor}
+                    PYTHON_BIN="{sys.executable}"
+                    {fn_def}
+                    verify_ascend_tle_install
+                    """
+                )
+                return subprocess.run(
+                    ["bash", "-e"],
+                    input=script,
+                    env={
+                        **os.environ,
+                        "BASH_ENV": os.devnull,
+                        "PYTHONPATH": str(tmp),
+                    },
+                    text=True,
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+
+            missing_shmem = _run("flagtree", "ascend", with_tle=True, with_shmem=False)
+            self.assertNotEqual(missing_shmem.returncode, 0)
+            self.assertIn("Ascend FlagTree TLE import failed", missing_shmem.stderr)
+
+            ready = _run("flagtree", "ascend", with_tle=True, with_shmem=True)
+            self.assertEqual(ready.returncode, 0, ready.stdout + ready.stderr)
+
+            no_tle = _run("flagtree", "ascend", with_tle=False, with_shmem=False)
+            self.assertEqual(no_tle.returncode, 0, no_tle.stdout + no_tle.stderr)
+
+            non_ascend = _run("flagtree", "nvidia", with_tle=True, with_shmem=False)
+            self.assertEqual(
+                non_ascend.returncode, 0, non_ascend.stdout + non_ascend.stderr
+            )
+
+            stock_triton = _run("triton", "ascend", with_tle=True, with_shmem=False)
+            self.assertEqual(
+                stock_triton.returncode, 0, stock_triton.stdout + stock_triton.stderr
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

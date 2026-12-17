@@ -853,6 +853,33 @@ print("triton install verified OK")
 PY
 }
 
+# Verify Ascend FlagTree TLE bindings load cleanly (catching missing runtime
+# dependencies such as cann-shmem inside setup.sh rather than later in pytest).
+verify_ascend_tle_install() {
+  if [ "${DRY_RUN}" = "1" ] || [ "${COMPILER}" != "flagtree" ] || [ "${BACKEND_VENDOR}" != "ascend" ]; then
+    return 0
+  fi
+  printf "Verifying Ascend FlagTree TLE import ..."
+  "${PYTHON_BIN}" - <<'PY' || die "Ascend FlagTree TLE import failed (check runtime_deps such as cann-shmem)"
+import importlib.util
+import sys
+
+# Older Ascend FlagTree builds (for example ascend-cann850) do not ship TLE.
+if importlib.util.find_spec("triton.experimental.tle") is None:
+    sys.exit(0)
+
+import torch  # noqa: F401
+
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    pass
+
+import triton.experimental.tle.language  # noqa: F401
+PY
+  ok
+}
+
 # ── Backend configuration ───────────────────────────────────────────────────
 parse_backend() {
   local yaml_python
@@ -1284,6 +1311,7 @@ main() {
   # the torch stack is preserved and FlagTree is installed with --no-deps.
   if [ "${#BACKEND_RUNTIME_DEPS[@]}" -gt 0 ]; then
     printf "Installing backend runtime dependencies ...\n"
+    probe_flagos_index "${FLAGOS_PYPI%/}/"
     local -a backend_runtime_args=(--index-mode=flagos)
     if [ "${NO_VENV}" = "1" ]; then
       backend_runtime_args+=(--no-deps)
@@ -1482,6 +1510,8 @@ main() {
       die "unknown COMPILER='${COMPILER}' (expected flagtree, triton or keep)"
       ;;
   esac
+
+  verify_ascend_tle_install
 
   if [ "${STRICT_TRITON_IMPORT}" = "1" ] && [ "${COMPILER}" != "keep" ]; then
     printf "Strictly checking Triton import ..."
