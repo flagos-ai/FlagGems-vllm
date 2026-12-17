@@ -609,7 +609,7 @@ def _install():
     ``mhc_split_sinkhorn_torch_ref`` is swapped in as well: the generic
     reference uses ``Tensor.max(dim=-1)`` whose int64 index output is rejected
     by topsatenMax on GCU (TOPSATEN_STATUS_NOT_SUPPORT abort), so the GCU copy
-    computes the row max with ``torch.amax`` instead — a bit-identical
+    computes the row max with ``torch.amax`` instead, a bit-identical
     reduction (verified with torch.equal against CPU max().values).
     """
     if _use_general_for_ab():
