@@ -415,3 +415,9 @@ def test_common_validation_runs_before_c_extension(monkeypatch):
             None,
             None,
         )
+
+
+@pytest.mark.reshape_and_cache_flash
+def test_combined_view_capability_marker():
+    """Framework adapters use this marker to reject older writer builds."""
+    assert reshape_and_cache_flash.SUPPORTS_COMBINED_VIEW_STRIDES is True

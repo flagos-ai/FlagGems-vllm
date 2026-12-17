@@ -209,3 +209,8 @@ def reshape_and_cache_flash(
             num_heads * head_size,
         )
     return
+
+
+# Framework adapters use this capability marker to reject builds that only
+# provide the contiguous writer.
+reshape_and_cache_flash.SUPPORTS_COMBINED_VIEW_STRIDES = True
