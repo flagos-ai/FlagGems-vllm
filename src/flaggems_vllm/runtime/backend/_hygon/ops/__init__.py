@@ -35,6 +35,18 @@ from flaggems_vllm.runtime.backend._hygon.ops.deepseek_v4_attention_fused_q_kv_r
     fused_q_kv_rmsnorm,
 )
 from flaggems_vllm.runtime.backend._hygon.ops.dsv41_o_proj import dsv41_o_proj
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd_w8a8_int8 import (
+    flash_mla_sparse_fwd_w8a8_int8,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_sparse_fwd_w8a8_int8 import (
+    flash_mla_sparse_fwd_w8a8_int8 as flash_mla_sparse_fwd_w8a8,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache import (
+    flash_mla_with_kvcache,
+)
+from flaggems_vllm.runtime.backend._hygon.ops.flash_mla_with_kvcache_w8a8 import (
+    flash_mla_with_kvcache_w8a8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.fused_add_rms_norm import (
     fused_add_rms_norm,
 )
@@ -101,7 +113,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.logprob import compute_topk_scores
 from flaggems_vllm.runtime.backend._hygon.ops.mamba_mixer import mamba_mixer
 from flaggems_vllm.runtime.backend._hygon.ops.marlin_gemm import marlin_gemm
 from flaggems_vllm.runtime.backend._hygon.ops.matmul_persistent import matmul_persistent
-from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_int8
+from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (
+    megamoe_int8,
+    prepare_megamoe_int8,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.mhc_pre_broadcast import mhc_pre_broadcast
 from flaggems_vllm.runtime.backend._hygon.ops.moe_permute import moe_permute
 from flaggems_vllm.runtime.backend._hygon.ops.moe_unpermute import moe_unpermute
@@ -131,6 +146,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.silu_and_mul_quant import (
 from flaggems_vllm.runtime.backend._hygon.ops.split_kv_compress_norm_rope_insert_sparse_attn_cutedsl import (
     split_kv_compress_norm_rope_insert_sparse_attn_cutedsl,
 )
+from flaggems_vllm.runtime.backend._hygon.ops.swiglu import (
+    swiglu,
+    try_swiglu_with_activation_rounding_,
+)
 from flaggems_vllm.runtime.backend._hygon.ops.thinking_budget import (
     apply_thinking_budget,
 )
@@ -155,6 +174,10 @@ __all__ = [
     "cooperative_topk",
     "deep_gemm_fp8_o_proj",
     "dsv41_o_proj",
+    "flash_mla_sparse_fwd_w8a8",
+    "flash_mla_sparse_fwd_w8a8_int8",
+    "flash_mla_with_kvcache",
+    "flash_mla_with_kvcache_w8a8",
     "fused_add_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",
     "fused_experts_impl",
@@ -194,6 +217,7 @@ __all__ = [
     "persistent_topk",
     "ple_conv",
     "ple_state_scatter_",
+    "prepare_megamoe_int8",
     "qsa_prepare",
     "quantize_and_insert_k_cache",
     "quantize_gdn_state_int8",
@@ -207,10 +231,12 @@ __all__ = [
     "silu_and_mul_quant_out",
     "split_kv_compress_norm_rope_insert_sparse_attn_cutedsl",
     "SUPPORTED_FP8_DTYPE",
+    "swiglu",
     "topk_softplus_sqrt",
     "triton_ihc_pre",
     "triton_scaled_mm",
     "try_low_latency_gemm",
+    "try_swiglu_with_activation_rounding_",
     "w8a8_block_int8_bmm",
     "w8a8_block_matmul",
 ]
@@ -232,10 +258,10 @@ from flaggems_vllm.runtime.backend._hygon.ops.fused_deepseek_v4_qnorm_rope_kv_ro
 from flaggems_vllm.runtime.backend._hygon.ops.fused_inv_rope_fp8_quant import (  # noqa: E402
     fused_inv_rope_fp8_quant,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.fused_marlin_moe import (  # noqa: F401
+from flaggems_vllm.runtime.backend._hygon.ops.fused_marlin_moe import (  # noqa: E402
     fused_marlin_moe,
 )
-from flaggems_vllm.runtime.backend._hygon.ops.moe_sum import moe_sum  # noqa: F401
+from flaggems_vllm.runtime.backend._hygon.ops.moe_sum import moe_sum  # noqa: E402
 from flaggems_vllm.runtime.backend._hygon.ops.top_k_per_row_decode import (  # noqa: E402
     top_k_per_row_decode,
 )

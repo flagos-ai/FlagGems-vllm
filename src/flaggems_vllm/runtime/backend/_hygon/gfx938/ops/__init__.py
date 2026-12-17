@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from flaggems_vllm.runtime.backend._hygon.ops.megamoe import megamoe_fp8
+"""Hygon BW1101 (gfx938) architecture-specific operator registrations."""
+
+from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import megamoe_fp8
 
 __all__ = [
     "megamoe_fp8",

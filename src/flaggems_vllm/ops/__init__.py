@@ -33,6 +33,7 @@ from flaggems_vllm.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.ops.trace_replay import apply_trace_tokens
 from flaggems_vllm.ops.attn_res import attn_res
 from flaggems_vllm.ops.bad_words import apply_bad_words
+from flaggems_vllm.ops.apply_grammar_bitmask import apply_grammar_bitmask
 from flaggems_vllm.ops.beam_search_score import beam_search_score, beam_search_score_
 from flaggems_vllm.ops.bf16_paged_mqa_logits import bf16_paged_mqa_logits
 from flaggems_vllm.ops.bincount import bincount
@@ -128,6 +129,7 @@ from flaggems_vllm.ops.fp8_fp4_paged_mqa_logits import fp8_fp4_paged_mqa_logits
 from flaggems_vllm.ops.fp8_fp4_paged_mqa_logits_graph import (
     fp8_fp4_paged_mqa_logits_graph,
 )
+from flaggems_vllm.ops.from_logits import from_logits
 from flaggems_vllm.ops.fused_add_rms_norm import fused_add_rms_norm
 from flaggems_vllm.ops.fused_q import fused_q
 from flaggems_vllm.ops.fused_allreduce_rms_norm import (
@@ -376,6 +378,7 @@ __all__ = [
     "act_quant_triton",
     "add_rms_norm",
     "apply_bad_words",
+    "apply_grammar_bitmask",
     "apply_logit_bias",
     "apply_min_p",
     "apply_repetition_penalties",
@@ -440,6 +443,7 @@ __all__ = [
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
     "fp8_fp4_paged_mqa_logits_graph",
+    "from_logits",
     "fused_add_rms_norm",
     "fused_allreduce_rms_norm",
     "fused_deepseek_v4_kv_rope_insert",

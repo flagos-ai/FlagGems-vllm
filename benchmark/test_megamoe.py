@@ -93,8 +93,6 @@ elif _IS_FP8_HYGON_WORKER:
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 
 import pytest  # noqa: E402
-
-import flaggems_vllm  # noqa: E402
 from flaggems_vllm.testing.megamoe import StandaloneNvshmem  # noqa: E402
 from flaggems_vllm.testing.megamoe import (  # noqa: E402
     configure_descriptor_allocator,
@@ -102,6 +100,8 @@ from flaggems_vllm.testing.megamoe import (  # noqa: E402
     make_context,
     pool_tokens,
 )
+
+import flaggems_vllm  # noqa: E402
 
 from . import base  # noqa: E402
 from .conftest import Config  # noqa: E402
@@ -804,15 +804,25 @@ def _load_canonical(
     return manifest, shared, local
 
 
-def _make_weights(local: dict[str, torch.Tensor], device):
+def _make_weights(local: dict[str, torch.Tensor], device, block_k=128):
     from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import MegaMoEWeights
+
+    def pack(w):
+        # One conversion per weight at model load, outside the forward timer.
+        e, n, k = w.shape
+        return (
+            w.reshape(e, n, k // block_k, block_k)
+            .transpose(1, 2)
+            .contiguous()
+            .to(device)
+        )
 
     w13 = local["l1_weight_int8"]
     w13_scale = local["l1_weight_scale"].reshape(w13.shape[0], 2 * MODEL_INTERMEDIATE)
     return MegaMoEWeights(
-        w1_gate_t=w13[:, :MODEL_INTERMEDIATE].transpose(1, 2).contiguous().to(device),
-        w1_up_t=w13[:, MODEL_INTERMEDIATE:].transpose(1, 2).contiguous().to(device),
-        w2_t=local["l2_weight_int8"].transpose(1, 2).contiguous().to(device),
+        w1_gate_t=pack(w13[:, :MODEL_INTERMEDIATE]),
+        w1_up_t=pack(w13[:, MODEL_INTERMEDIATE:]),
+        w2_t=pack(local["l2_weight_int8"]),
         w1_gate_scale=w13_scale[:, :MODEL_INTERMEDIATE].contiguous().to(device),
         w1_up_scale=w13_scale[:, MODEL_INTERMEDIATE:].contiguous().to(device),
         w2_scale=local["l2_weight_scale"]
@@ -968,25 +978,80 @@ def _cpu_reference(
     return result[rank].bfloat16()
 
 
-def _correctness(actual: torch.Tensor, expected: torch.Tensor) -> dict[str, Any]:
-    actual = actual.float().cpu()
-    expected = expected.float().cpu()
-    delta = actual - expected
+# gfx936, canonical W8A8, two ranks x 16384 tokens x 2048 channels. Against
+# native vLLM EP, |error| was 2^-14 at p99, 2^-13 at p99.9 and 2^-11 max.
+# Allow one BF16 epsilon at scale. The maximum of |error| - rtol * |reference|
+# was 3.6931e-4 near zero. Round up to the next power of two for atol.
+_W8A8_RTOL = 2**-7
+_VLLM_ATOL = 2**-11
+
+# gfx938, 8 ranks x 44 real-inference shapes (1,663,303,680 BF16 elements).
+# Against installed Hygon native deepgemm.mega.mega_moe (per-token 2304-wide
+# qA2 vs FlagTree per-group 128/384-wide qA2), measured max_rel_l2 = 0.025999,
+# worst_row_rel_l2 = 0.039362, min_cos = 0.999662, max_abs = 0.047852, and
+# 0 elements outside atol = rtol = 2^-4 (0.0625).
+_FP8_NATIVE_RTOL = 2**-4
+_FP8_NATIVE_ATOL = 2**-4
+_FP8_NATIVE_REL_L2_LIMIT = 0.035
+
+
+def _correctness(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    *,
+    atol: float = _VLLM_ATOL,
+    rtol: float = _W8A8_RTOL,
+    rel_l2_limit: float = 0.005,
+    cosine_min: float = 0.999,
+) -> dict[str, Any]:
+    # Return failures for the caller to gather before any rank raises.
+    if actual.shape != expected.shape:
+        return {
+            "passed": False,
+            "actual_shape": list(actual.shape),
+            "expected_shape": list(expected.shape),
+        }
+    # Long FP32 reductions can produce a cosine above one. The oracle runs
+    # outside the timer, so use CPU FP64 for both norms and the dot product.
+    actual = actual.cpu().double()
+    expected = expected.cpu().double()
+    delta = (actual - expected).abs_()
     expected_norm = float(torch.linalg.vector_norm(expected))
     actual_norm = float(torch.linalg.vector_norm(actual))
     relative_l2 = float(torch.linalg.vector_norm(delta)) / max(expected_norm, 1.0e-12)
-    cosine = float(torch.sum(actual * expected)) / max(
-        actual_norm * expected_norm, 1.0e-12
-    )
-    return {
-        "finite": bool(torch.isfinite(actual).all()),
+    if actual_norm == 0.0 or expected_norm == 0.0:
+        cosine = float(actual_norm == expected_norm)
+    else:
+        cosine = float(torch.sum(actual * expected)) / (actual_norm * expected_norm)
+
+    finite = torch.isfinite(actual) & torch.isfinite(expected)
+    limit = expected.abs().mul_(rtol).add_(atol)
+    mismatches = ~finite | (delta > limit)
+    count = int(torch.count_nonzero(mismatches))
+    report = {
+        "finite": bool(finite.all()),
         "relative_l2": relative_l2,
         "cosine_similarity": cosine,
-        "max_absolute_error": float(delta.abs().max()),
-        "passed": bool(torch.isfinite(actual).all())
-        and relative_l2 <= 0.005
-        and cosine >= 0.999,
+        "max_absolute_error": float(delta.max()),
+        "atol": atol,
+        "rtol": rtol,
+        "total_elements": actual.numel(),
+        "mismatched_elements": count,
+        "mismatched_tokens": int(torch.count_nonzero(mismatches.any(dim=1))),
+        "passed": count == 0 and relative_l2 <= rel_l2_limit and cosine >= cosine_min,
     }
+    if count:
+        # Prioritize nonfinite entries, then the largest tolerance violation.
+        excess = delta.sub_(limit).masked_fill_(~finite, float("inf"))
+        token, channel = divmod(int(excess.argmax()), actual.shape[1])
+        report["worst_mismatch"] = {
+            "token": token,
+            "channel": channel,
+            "actual": float(actual[token, channel]),
+            "expected": float(expected[token, channel]),
+            "limit": float(limit[token, channel]),
+        }
+    return report
 
 
 def _parse_args(argv=None):
@@ -1102,8 +1167,10 @@ def _run_candidate(args) -> None:
             context,
         )
         context.raise_if_sync_failed()
+        # The integer CPU reference matched all 8,388,608 BF16 outputs at
+        # two ranks x 2048 tokens, so it needs no absolute error floor.
         correctness = _correctness(
-            output[: args.correctness_tokens], expected.to(device)
+            output[: args.correctness_tokens], expected, atol=0.0
         )
         gathered_correctness = [None] * world_size
         dist.all_gather_object(gathered_correctness, correctness)
@@ -1294,6 +1361,10 @@ def _summarize_paired(reports, *, warmup: int, iterations: int):
 
 
 def _run_paired(args) -> None:
+    from flaggems_vllm.testing.megamoe_hygon_baseline import (
+        HcuNativeEpInt8Baseline,
+        NativeEpContract,
+    )
     from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed.parallel_state import (
         destroy_distributed_environment,
@@ -1305,10 +1376,6 @@ def _run_paired(args) -> None:
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
     from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import megamoe_int8
-    from flaggems_vllm.testing.megamoe_hygon_baseline import (
-        HcuNativeEpInt8Baseline,
-        NativeEpContract,
-    )
 
     required = ("RANK", "LOCAL_RANK", "WORLD_SIZE")
     missing = [name for name in required if name not in os.environ]
@@ -1864,77 +1931,102 @@ def _hygon_fp8_bench_weights(device, seed):
                 (n, k), device=device, generator=generator, dtype=torch.bfloat16
             )
             w[expert].copy_((values * 24).to(torch.float8_e4m3fn))
-        scale = torch.rand((48, n), device=device, generator=generator) * 0.0004 + 0.0003
+        scale = (
+            torch.rand((48, n), device=device, generator=generator) * 0.0004 + 0.0003
+        )
         out.extend((w, scale))
     return tuple(out)
 
 
-def _hygon_fp8_pair_graphs(candidate, incumbent, pairs, repeats):
-    graphs = []
-    for call in (candidate, incumbent):
-        torch.cuda.synchronize()
-        dist.barrier()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            for _ in range(repeats):
+def _hygon_fp8_pair_timing(candidate, incumbent, mode, pairs, repeats):
+    """Run alternating AB/BA paired timing and aggregate slowest-rank latency."""
+    if mode == "graph":
+        runners = []
+        for call in (candidate, incumbent):
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                for _ in range(repeats):
+                    call()
+            graph.replay()
+            torch.cuda.synchronize()
+            runners.append(graph)
+    else:
+        for call in (candidate, incumbent):
+            for _ in range(2):
                 call()
-        graph.replay()
-        torch.cuda.synchronize()
-        graphs.append(graph)
-    events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
-    measurements = []
-    for pair in range(pairs):
-        elapsed = [0.0, 0.0]
-        for index in (0, 1) if pair % 2 == 0 else (1, 0):
+            torch.cuda.synchronize()
             dist.barrier()
-            events[0].record()
-            graphs[index].replay()
-            events[1].record()
-            events[1].synchronize()
-            elapsed[index] = events[0].elapsed_time(events[1]) / repeats
-        critical = torch.tensor(elapsed, dtype=torch.float64)
-        dist.all_reduce(critical, op=dist.ReduceOp.MAX)
-        measurements.append(critical.tolist())
-    for graph in graphs:
-        graph.reset()
+        runners = None
+
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+    cand_local_ms = []
+    ref_local_ms = []
+    try:
+        for pair in range(pairs):
+            elapsed = [0.0, 0.0]
+            for index in (0, 1) if pair % 2 == 0 else (1, 0):
+                dist.barrier()
+                events[0].record()
+                if runners is not None:
+                    runners[index].replay()
+                else:
+                    fn = candidate if index == 0 else incumbent
+                    for _ in range(repeats):
+                        fn()
+                events[1].record()
+                events[1].synchronize()
+                elapsed[index] = events[0].elapsed_time(events[1]) / repeats
+            cand_local_ms.append(elapsed[0])
+            ref_local_ms.append(elapsed[1])
+    finally:
+        if runners is not None:
+            for graph in runners:
+                graph.reset()
+
+    cand_by_rank = _gather_objects(
+        cand_local_ms, group=dist.group.WORLD, world_size=NUM_RANKS
+    )
+    ref_by_rank = _gather_objects(
+        ref_local_ms, group=dist.group.WORLD, world_size=NUM_RANKS
+    )
+    _, cand_max = _aggregate_rank_samples(cand_by_rank)
+    _, ref_max = _aggregate_rank_samples(ref_by_rank)
     return {
-        "candidate_ms": statistics.median(pair[0] for pair in measurements),
-        "deepgemm_ms": statistics.median(pair[1] for pair in measurements),
+        "candidate_ms": statistics.median(cand_max),
+        "deepgemm_ms": statistics.median(ref_max),
         "speedup": statistics.median(
-            reference / result for result, reference in measurements
+            ref / cand for cand, ref in zip(cand_max, ref_max)
         ),
     }
 
 
-def _hygon_fp8_pair_eager(candidate, incumbent, pairs, repeats):
-    calls = (candidate, incumbent)
-    for call in calls:
-        for _ in range(2):
-            call()
-        torch.cuda.synchronize()
-        dist.barrier()
-    events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
-    measurements = []
-    for pair in range(pairs):
-        elapsed = [0.0, 0.0]
-        for index in (0, 1) if pair % 2 == 0 else (1, 0):
-            dist.barrier()
-            events[0].record()
-            for _ in range(repeats):
-                calls[index]()
-            events[1].record()
-            events[1].synchronize()
-            elapsed[index] = events[0].elapsed_time(events[1]) / repeats
-        critical = torch.tensor(elapsed, dtype=torch.float64)
-        dist.all_reduce(critical, op=dist.ReduceOp.MAX)
-        measurements.append(critical.tolist())
-    return {
-        "candidate_ms": statistics.median(pair[0] for pair in measurements),
-        "deepgemm_ms": statistics.median(pair[1] for pair in measurements),
-        "speedup": statistics.median(
-            reference / result for result, reference in measurements
-        ),
-    }
+def _check_hygon_fp8_rank_correctness(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    workspace,
+    *,
+    case_id: str,
+    stage: str,
+) -> list[dict[str, Any]]:
+    """Verify sync_status and full-tensor element-wise correctness on all 8 ranks."""
+    workspace.raise_if_sync_failed()
+    local_report = _correctness(
+        actual,
+        expected,
+        atol=_FP8_NATIVE_ATOL,
+        rtol=_FP8_NATIVE_RTOL,
+        rel_l2_limit=_FP8_NATIVE_REL_L2_LIMIT,
+    )
+    by_rank = _gather_objects(
+        local_report, group=dist.group.WORLD, world_size=NUM_RANKS
+    )
+    if not all(item["passed"] for item in by_rank):
+        raise RuntimeError(
+            f"FP8 MegaMoE correctness failed {stage} timing on {case_id}: {by_rank}"
+        )
+    return by_rank
 
 
 def _run_hygon_fp8_bench_worker(args):
@@ -2009,40 +2101,53 @@ def _run_hygon_fp8_bench_worker(args):
                     def candidate():
                         return flaggems_vllm.megamoe_fp8(*inputs, packed, workspace)
 
-                    cand_out = candidate().clone()
-                    ref_out = incumbent().clone()
-                    torch.cuda.synchronize()
-                    dist.barrier()
-                    if mode == "graph":
-                        timing = _hygon_fp8_pair_graphs(
-                            candidate, incumbent, args.pairs, args.repeats
-                        )
-                    else:
-                        timing = _hygon_fp8_pair_eager(
-                            candidate, incumbent, args.pairs, args.repeats
-                        )
-                    corr = _correctness(cand_out, ref_out)
-                    local_ok = (
-                        int(workspace.sync_status.item()) == 0
-                        and corr["finite"]
-                        and bool(torch.isfinite(ref_out).all())
-                        and corr["relative_l2"] <= 0.035
-                        and corr["cosine_similarity"] >= 0.999
+                    # Full-tensor correctness check before paired timing.
+                    cand_pre = candidate().clone()
+                    ref_pre = incumbent().clone()
+                    pre_by_rank = _check_hygon_fp8_rank_correctness(
+                        cand_pre, ref_pre, workspace, case_id=case_id, stage="before"
                     )
-                    all_ok = [False] * NUM_RANKS
-                    dist.all_gather_object(all_ok, local_ok)
-                    if not all(all_ok):
-                        raise RuntimeError(
-                            f"EP8 sanity check failed on {case_id}: {all_ok} {corr}"
-                        )
+
+                    timing = _hygon_fp8_pair_timing(
+                        candidate, incumbent, mode, args.pairs, args.repeats
+                    )
+
+                    # Full-tensor correctness check after paired timing on the
+                    # exact final outputs produced by the timed loop.
+                    post_by_rank = _check_hygon_fp8_rank_correctness(
+                        workspace._output,
+                        native_out,
+                        workspace,
+                        case_id=case_id,
+                        stage="after",
+                    )
+
                     if rank == 0:
                         results[case_id] = {
                             "case_id": case_id,
                             "tokens": tokens,
                             "active_rows": active_rows,
                             "mode": mode,
-                            "relative_l2": corr["relative_l2"],
-                            "cosine_similarity": corr["cosine_similarity"],
+                            "pre_max_rel_l2": max(
+                                r["relative_l2"] for r in pre_by_rank
+                            ),
+                            "post_max_rel_l2": max(
+                                r["relative_l2"] for r in post_by_rank
+                            ),
+                            "pre_min_cos": min(
+                                r["cosine_similarity"] for r in pre_by_rank
+                            ),
+                            "post_min_cos": min(
+                                r["cosine_similarity"] for r in post_by_rank
+                            ),
+                            "pre_mismatched_elements": sum(
+                                r["mismatched_elements"] for r in pre_by_rank
+                            ),
+                            "post_mismatched_elements": sum(
+                                r["mismatched_elements"] for r in post_by_rank
+                            ),
+                            "atol": _FP8_NATIVE_ATOL,
+                            "rtol": _FP8_NATIVE_RTOL,
                             **timing,
                         }
                     torch.cuda.synchronize()

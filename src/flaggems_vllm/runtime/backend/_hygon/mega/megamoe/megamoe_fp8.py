@@ -1,5 +1,24 @@
 # Copyright 2026 FlagOS Contributors
-# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Single-kernel lock-free persistent FP8 MegaMoE for Hygon BW1101 (gfx938).
+
+Supports 1..1,024 BF16 tokens per rank, H=5120, I=2304, 384 experts (48 local
+experts per rank), and top-6 routing across EP8 on gfx938. Uses ordinary HIP
+launches with dynamic CTA role claiming, arrival-driven combine, and even/odd
+parity double buffering across both Eager (Prefill) and HIP Graph (Decode).
+"""
 
 from __future__ import annotations
 
@@ -20,6 +39,10 @@ _EXPERTS = 384
 _LOCAL_EXPERTS = _EXPERTS // _WORLD
 _TOP_K = 6
 _MAX_TOKENS = 1024
+# Measured on 8x BW1101 SGLang native multi-stream inference (C=1..32 with
+# shared-expert overlap and HiCache CU contention): 64M spins tolerates >24 s
+# of transient single-rank scheduling stagger without false timeouts while
+# still failing closed with sticky sync_status != 0 on a true deadlock.
 _MAX_SPINS = 64_000_000
 _HIP_DEVICE_MALLOC_FINEGRAINED = 1
 _HIP_IPC_LAZY_ENABLE_PEER_ACCESS = 1
@@ -982,6 +1005,26 @@ class HygonFP8MegaMoEWorkspace:
             raise RuntimeError(f"persistent warmup failed: {errors}")
         self._persistent_launchers[key] = (launchers, (prep, main))
 
+    def raise_if_sync_failed(self) -> None:
+        """Synchronize the workspace device and raise if a collective timeout occurred.
+
+        This explicit diagnostic sits outside the asynchronous ``megamoe_fp8``
+        launch path so callers pay synchronization cost only at their chosen
+        health-check boundary.
+        """
+        if self._slab is None or self.sync_status is None:
+            raise RuntimeError("HygonFP8MegaMoEWorkspace is closed")
+        torch.cuda.synchronize(self.device)
+        status = int(self.sync_status.item())
+        if status != 0:
+            epoch = (
+                int(self._device_epoch.item()) if self._device_epoch is not None else -1
+            )
+            raise RuntimeError(
+                "Hygon FP8 MegaMoE reported an internal synchronization timeout; "
+                f"discard the output and workspace (status={status}, epoch={epoch})"
+            )
+
     def __enter__(self):
         return self
 
@@ -1029,11 +1072,15 @@ def _is_gfx938(device=None) -> bool:
         return False
     try:
         if isinstance(device, torch.device) and device.type == "cuda":
-            idx = device.index if device.index is not None else 0
+            idx = (
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
+            )
         elif isinstance(device, int):
             idx = device
         else:
-            idx = 0
+            idx = torch.cuda.current_device()
         arch = str(
             getattr(torch.cuda.get_device_properties(idx), "gcnArchName", "")
         ).split(":", 1)[0]

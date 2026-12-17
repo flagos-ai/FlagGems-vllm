@@ -30,6 +30,7 @@ from datetime import timedelta
 from pathlib import Path
 
 _IS_ACCURACY_WORKER = "--accuracy-worker" in sys.argv
+_IS_FP8_HYGON_WORKER = "--ep8-worker" in sys.argv
 if _IS_ACCURACY_WORKER:
     _local_rank = os.environ.get("LOCAL_RANK", "0")
     _cache_root = Path(
@@ -46,11 +47,8 @@ import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
 from triton import knobs  # noqa: E402
 
-_IS_FP8_HYGON_WORKER = "--ep8-worker" in sys.argv
 if _IS_ACCURACY_WORKER:
     torch.cuda.set_device(int(_local_rank))
-elif _IS_FP8_HYGON_WORKER:
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 
 # The worker cache and CUDA device must be selected before these imports.
 # isort: off
@@ -90,18 +88,18 @@ def _is_hopper():
     )
 
 
-def _hygon_arch():
+def _hygon_arch() -> str:
     if flaggems_vllm.vendor_name != "hygon" or not torch.cuda.is_available():
         return ""
     properties = torch.cuda.get_device_properties(0)
     return str(getattr(properties, "gcnArchName", "")).split(":", 1)[0]
 
 
-def _is_hygon_gfx936():
+def _is_hygon_gfx936() -> bool:
     return _hygon_arch() == "gfx936"
 
 
-def _is_hygon_gfx938():
+def _is_hygon_gfx938() -> bool:
     return _hygon_arch() == "gfx938"
 
 
@@ -380,6 +378,75 @@ def test_megamoe_fp8_accuracy(monkeypatch):
 
 
 @pytest.mark.megamoe_int8
+def test_megamoe_int8_rejects_isolated_error():
+    from benchmark.test_megamoe import _correctness
+
+    expected = torch.ones((2, 2048), dtype=torch.bfloat16)
+    actual = expected.clone()
+    actual[1, 17] = 1.0625
+    report = _correctness(actual, expected)
+    assert report["relative_l2"] <= 0.005
+    assert report["cosine_similarity"] >= 0.999
+    assert not report["passed"]
+    assert report["mismatched_elements"] == report["mismatched_tokens"] == 1
+    assert report["worst_mismatch"]["token"] == 1
+    assert report["worst_mismatch"]["channel"] == 17
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_rejects_global_drift():
+    from benchmark.test_megamoe import _correctness
+
+    expected = torch.ones((2, 2048), dtype=torch.bfloat16)
+    report = _correctness(expected + 2**-7, expected)
+    assert report["mismatched_elements"] == 0
+    assert report["relative_l2"] > 0.005
+    assert not report["passed"]
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_elementwise_tolerances():
+    from benchmark.test_megamoe import _VLLM_ATOL, _W8A8_RTOL, _correctness
+
+    expected = torch.ones((2, 2048), dtype=torch.float64)
+    expected[0, :2] = torch.tensor([0.0, -1.0])
+    actual = expected.clone()
+    actual[0, 0] = _VLLM_ATOL
+    actual[0, 1] -= _VLLM_ATOL + _W8A8_RTOL
+    assert _correctness(actual, expected)["passed"]
+    assert not _correctness(actual, expected, atol=0.0)["passed"]
+    actual[0, :2] *= 1.0001
+    report = _correctness(actual, expected)
+    assert not report["passed"]
+    assert report["mismatched_elements"] == 2
+    assert report["mismatched_tokens"] == 1
+
+
+@pytest.mark.megamoe_int8
+def test_megamoe_int8_finite_and_shape_checks():
+    from benchmark.test_megamoe import _correctness
+
+    zeros = torch.zeros((2, 16))
+    assert _correctness(zeros, zeros)["passed"]
+    tiny = torch.full_like(zeros, 1e-8)
+    assert _correctness(tiny, tiny)["passed"]
+    assert not _correctness(zeros, tiny)["passed"]
+    assert not _correctness(zeros[:1], zeros)["passed"]
+    for value in (float("inf"), float("nan")):
+        invalid = zeros.clone()
+        invalid[0, 0] = value
+        for actual, expected in (
+            (invalid, zeros),
+            (zeros, invalid),
+            (invalid, invalid),
+        ):
+            report = _correctness(actual, expected)
+            assert not report["finite"]
+            assert not report["passed"]
+            assert report["mismatched_elements"] == 1
+
+
+@pytest.mark.megamoe_int8
 @pytest.mark.skipif(not _is_hygon_gfx936(), reason="requires Hygon gfx936")
 def test_megamoe_int8_accuracy():
     """Reuse the shared distributed-test launcher with the W8A8 reference."""
@@ -418,6 +485,7 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (  # noqa: E40
     MegaMoEWeights,
     default_tile_config,
     megamoe_int8,
+    prepare_megamoe_int8,
 )
 from flaggems_vllm.runtime.backend._hygon.mega.megamoe.kernel import (  # noqa: E402
     _local_epoch_barrier,
@@ -553,7 +621,8 @@ def test_megamoe_int8_python_contract():
 def test_hygon_barrier_uses_cooperative_fail_closed_launch():
     from flaggems_vllm.runtime.backend._hygon.mega.megamoe import kernel
 
-    launch_source = inspect.getsource(megamoe_int8)
+    assert "prepare_megamoe_int8" in inspect.getsource(megamoe_int8)
+    launch_source = inspect.getsource(prepare_megamoe_int8)
     publish_source = kernel._publish_epoch.src
     local_barrier_source = kernel._local_epoch_barrier.src
     rank_barrier_source = kernel._rank_epoch_barrier.src
@@ -590,7 +659,7 @@ def test_hygon_barrier_uses_cooperative_fail_closed_launch():
     assert (
         rank_success < rank_barrier_source.rindex("tl.debug_barrier()") < rank_release
     )
-    assert kernel_source.count("if not local_ready:") == 7
+    assert kernel_source.count("if not local_ready:") == 6
     assert kernel_source.count("if not rank_ready:") == 2
 
 
@@ -680,7 +749,9 @@ def test_hygon_local_barrier_preserves_multi_warp_visibility():
         (5, MegaMoETileConfig(32, 128, 128, 64, 32, 4)),
         (64, MegaMoETileConfig(32, 128, 128, 64, 32, 4)),
         (65, MegaMoETileConfig(32, 128, 128, 64, 32, 8)),
-        (512, MegaMoETileConfig(32, 128, 128, 64, 32, 8)),
+        (256, MegaMoETileConfig(32, 128, 128, 64, 32, 8)),
+        (257, MegaMoETileConfig(64, 128, 128, 256, 8, 8)),
+        (512, MegaMoETileConfig(64, 128, 128, 256, 8, 8)),
         (513, MegaMoETileConfig(128, 128, 128, 64, 64, 8)),
         (16384, MegaMoETileConfig(128, 128, 128, 64, 64, 8)),
     ],
@@ -770,7 +841,39 @@ def test_hygon_public_export_smoke():
     from flaggems_vllm.runtime.backend._hygon.ops import megamoe as backend
 
     assert callable(backend.megamoe_int8)
+    assert backend.prepare_megamoe_int8 is prepare_megamoe_int8
     assert flaggems_vllm.megamoe_int8 is backend.megamoe_int8
+
+
+@pytest.mark.megamoe_int8
+def test_hygon_megamoe_input_tile_width():
+    tile = default_tile_config(480)
+    assert tile._input_tile_width(2048) == 256
+    assert tile._input_tile_width(1152) == 128
+    with pytest.raises(ValueError, match="tile.block_q"):
+        tile._input_tile_width(1120)
+
+
+@pytest.mark.megamoe_int8
+def test_hygon_megamoe_prepack_axes():
+    from benchmark.test_megamoe import MODEL_HIDDEN, MODEL_INTERMEDIATE, _make_weights
+
+    h, i = MODEL_HIDDEN, MODEL_INTERMEDIATE
+    gu = torch.randint(-127, 128, (2, 2 * i, h), dtype=torch.int8)
+    down = torch.randint(-127, 128, (2, h, i), dtype=torch.int8)
+    buffers = dict(
+        l1_weight_int8=gu,
+        l2_weight_int8=down,
+        l1_weight_scale=torch.ones(2, 2 * i),
+        l2_weight_scale=torch.ones(2, h),
+    )
+    packed = _make_weights(buffers, "cpu")
+    for w, original in zip(
+        (packed.w1_gate_t, packed.w1_up_t, packed.w2_t), (gu[:, :i], gu[:, i:], down)
+    ):
+        assert w.is_contiguous()
+        assert w.shape == (2, original.shape[-1] // 128, original.shape[1], 128)
+        assert torch.equal(w.transpose(1, 2).reshape_as(original), original)
 
 
 # ===========================================================================
@@ -862,9 +965,7 @@ def _fp8_hygon_inputs(
         ordered = ids[:live_rows].sort(dim=1).values
         assert (ordered[:, 1:] != ordered[:, :-1]).all()
         assert (
-            (ids[:live_rows] >= 0)
-            & (ids[:live_rows] < 384)
-            & (weights[:live_rows] > 0)
+            (ids[:live_rows] >= 0) & (ids[:live_rows] < 384) & (weights[:live_rows] > 0)
         ).all()
     return hidden.cuda(), ids.cuda(), weights.cuda()
 
@@ -985,16 +1086,19 @@ _RTOL = 1.0 / 64
 _ATOL = 3.0 / 256
 _MAX_ABS = 1.0 / 64
 
-# Bounds against installed Hygon native deepgemm.mega.mega_moe. Native DeepGEMM
-# quantizes intermediate SwiGLU activations per-token (2304-wide) while FlagTree
-# MegaMoE uses finer per-group (128/384-wide) quantization; both still agree
-# tightly in L2, cosine (>= 0.999), max_abs, and exact zeros on padded rows.
-_NATIVE_REL_L2_LIMIT = 0.035
+# Native DeepGEMM bounds live in benchmark.test_megamoe as a single source of
+# truth; import them lazily inside helpers to match the INT8 tests above.
 _NATIVE_ROW_L2_LIMIT = 0.05
-_NATIVE_COSINE_MIN = 0.999
-_NATIVE_RTOL = 0.0625
-_NATIVE_ATOL = 0.0625
-_NATIVE_MAX_ABS = 0.0625
+
+
+def _fp8_native_bounds():
+    from benchmark.test_megamoe import (
+        _FP8_NATIVE_ATOL,
+        _FP8_NATIVE_REL_L2_LIMIT,
+        _FP8_NATIVE_RTOL,
+    )
+
+    return _FP8_NATIVE_ATOL, _FP8_NATIVE_RTOL, _FP8_NATIVE_REL_L2_LIMIT
 
 
 def _fp8_hygon_measure_error(
@@ -1006,61 +1110,54 @@ def _fp8_hygon_measure_error(
     rtol=_RTOL,
     max_abs=_MAX_ABS,
 ):
+    from benchmark.test_megamoe import _correctness
+
     assert actual.shape == expected.shape and actual.ndim == 2
     assert actual.shape[1] == 5120
-    # Compute norms and cosine in CPU FP64 to avoid FP32 long-reduction drift.
-    actual = actual.detach().cpu().double()
-    expected = expected.cpu().double()
-    finite = torch.isfinite(actual) & torch.isfinite(expected)
-    # Keep non-finite failures visible even when a reduction would return NaN.
-    error = (actual - expected).abs().masked_fill(~finite, float("inf"))
     magnitude = abs(output_scale)
-    bound = atol * magnitude + rtol * expected.abs()
-    norm = expected.norm(dim=1)
+    # Reuse mainline CPU FP64 whole-tensor norm/cosine/finite/atol+rtol check.
+    base_report = _correctness(
+        actual.detach(),
+        expected,
+        atol=atol * magnitude,
+        rtol=rtol,
+    )
+    actual_d = actual.detach().cpu().double()
+    expected_d = expected.cpu().double()
+    finite = torch.isfinite(actual_d) & torch.isfinite(expected_d)
+    error = (actual_d - expected_d).abs().masked_fill(~finite, float("inf"))
+    bound = atol * magnitude + rtol * expected_d.abs()
+    norm = expected_d.norm(dim=1)
     zero = norm == 0
     bad = ~finite | (error > bound) | (zero[:, None] & (error != 0))
     row_l2 = error.norm(dim=1) / norm.masked_fill(zero, 1.0)
     row_l2[zero] = 0
-    all_finite = bool(finite.all())
-    if all_finite:
-        total_norm = float(torch.linalg.vector_norm(expected))
-        if total_norm == 0.0:
-            exact_zero = bool((error == 0).all())
-            relative_l2 = 0.0 if exact_zero else float("inf")
-            cosine = 1.0 if exact_zero else 0.0
-        else:
-            actual_norm = float(torch.linalg.vector_norm(actual))
-            relative_l2 = float(torch.linalg.vector_norm(error)) / total_norm
-            cosine = float(torch.sum(actual * expected)) / max(
-                actual_norm * total_norm, 1.0e-12
-            )
-    else:
-        relative_l2 = None
-        cosine = None
-    # Locate a failing element even if the largest error is within its tolerance.
-    excess = error - bound
+    all_finite = base_report["finite"]
     if not all_finite:
         index = int((~finite).int().argmax())
     elif error.max() > max_abs * magnitude:
         index = int(error.argmax())
     elif bad.any():
+        excess = error - bound
         index = int(excess.masked_fill(~bad, -torch.inf).argmax())
     else:
         worst = int(row_l2.argmax())
-        index = worst * actual.shape[1] + int(error[worst].argmax())
-    row, col = divmod(index, actual.shape[1])
+        index = worst * actual_d.shape[1] + int(error[worst].argmax())
+    row, col = divmod(index, actual_d.shape[1])
     return {
-        "checked_elements": actual.numel(),
+        "checked_elements": base_report["total_elements"],
         "finite": all_finite,
-        "relative_l2": relative_l2,
+        "relative_l2": base_report["relative_l2"] if all_finite else None,
         "worst_row_relative_l2": float(row_l2.max()) if all_finite else None,
-        "cosine": cosine,
-        "max_absolute_error": float(error.max()) if all_finite else None,
+        "cosine": base_report["cosine_similarity"] if all_finite else None,
+        "max_absolute_error": (
+            base_report["max_absolute_error"] if all_finite else None
+        ),
         "out_of_tolerance": int(bad.sum()),
         "row": row,
         "channel": col,
-        "actual": float(actual[row, col]) if finite[row, col] else None,
-        "expected": float(expected[row, col]) if finite[row, col] else None,
+        "actual": float(actual_d[row, col]) if finite[row, col] else None,
+        "expected": float(expected_d[row, col]) if finite[row, col] else None,
     }
 
 
@@ -1084,14 +1181,15 @@ def _fp8_hygon_assert_error(
 
 
 def _fp8_hygon_assert_native_error(metrics, tokens, output_scale):
+    native_atol, _, native_rel_l2 = _fp8_native_bounds()
     _fp8_hygon_assert_error(
         metrics,
         tokens,
         output_scale,
-        rel_l2_limit=_NATIVE_REL_L2_LIMIT,
+        rel_l2_limit=native_rel_l2,
         row_l2_limit=_NATIVE_ROW_L2_LIMIT,
-        cosine_min=_NATIVE_COSINE_MIN,
-        max_abs_limit=_NATIVE_MAX_ABS,
+        cosine_min=_COSINE_MIN,
+        max_abs_limit=native_atol,
     )
 
 
@@ -1107,9 +1205,9 @@ def _route_coverage(inputs, active_rows=None):
         "max_routes": int(counts.max()),
         "active_rows": int(live_rows),
         "active_min_routes": int(counts[:live_rows].min()),
-        "padded_max_routes": int(counts[live_rows:].max())
-        if live_rows < ids.shape[0]
-        else 0,
+        "padded_max_routes": (
+            int(counts[live_rows:].max()) if live_rows < ids.shape[0] else 0
+        ),
     }
 
 
@@ -1129,7 +1227,11 @@ def _accuracy(
 ):
     checks = []
     measure_kwargs = (
-        dict(atol=_NATIVE_ATOL, rtol=_NATIVE_RTOL, max_abs=_NATIVE_MAX_ABS)
+        dict(
+            atol=_fp8_native_bounds()[0],
+            rtol=_fp8_native_bounds()[1],
+            max_abs=_fp8_native_bounds()[0],
+        )
         if baseline == "deepgemm_native"
         else {}
     )
@@ -1282,9 +1384,9 @@ def _run_hygon_fp8_worker(args):
                 local_pool = _hygon_fp8_backend.HygonFP8MegaMoELocalScratchPool(
                     1024, device=device
                 )
-                pool = torch.randperm(384, generator=torch.Generator().manual_seed(4201))[
-                    :12
-                ]
+                pool = torch.randperm(
+                    384, generator=torch.Generator().manual_seed(4201)
+                )[:12]
                 w1_in = weights[0].clone()
                 w2_in = weights[2].clone()
                 w1_ptr, w2_ptr = w1_in.data_ptr(), w2_in.data_ptr()
@@ -1778,7 +1880,6 @@ def test_megamoe_fp8_hygon_ep8_output_scale_contract(tmp_path):
     _check_results(tmp_path, _HYGON_FP8_EP8_SUITES["output_scale"]["tokens"], scale=1.5)
 
 
-@pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
 @pytest.mark.megamoe
 @pytest.mark.megamoe_fp8_hygon
 def test_megamoe_fp8_hygon_error_detection():
@@ -1818,6 +1919,29 @@ def test_megamoe_fp8_hygon_error_detection():
     bad_cosine = dict(zero_check, cosine=_COSINE_MIN - 1.0e-4)
     with pytest.raises(AssertionError):
         _fp8_hygon_assert_error(bad_cosine, 8, 1.0)
+    # Also verify shared benchmark._correctness with FP8 native tolerances.
+    from benchmark.test_megamoe import (
+        _FP8_NATIVE_ATOL,
+        _FP8_NATIVE_REL_L2_LIMIT,
+        _FP8_NATIVE_RTOL,
+        _correctness,
+    )
+
+    fp8_ref = torch.ones((8, 5120), dtype=torch.bfloat16)
+    fp8_bad = fp8_ref.clone()
+    fp8_bad[3, 19] = 1.25
+    fp8_rep = _correctness(
+        fp8_bad,
+        fp8_ref,
+        atol=_FP8_NATIVE_ATOL,
+        rtol=_FP8_NATIVE_RTOL,
+        rel_l2_limit=_FP8_NATIVE_REL_L2_LIMIT,
+    )
+    assert fp8_rep["relative_l2"] <= _FP8_NATIVE_REL_L2_LIMIT
+    assert not fp8_rep["passed"]
+    assert fp8_rep["mismatched_elements"] == fp8_rep["mismatched_tokens"] == 1
+    assert fp8_rep["worst_mismatch"]["token"] == 3
+    assert fp8_rep["worst_mismatch"]["channel"] == 19
 
 
 @pytest.mark.megamoe_fp8_hygon
@@ -2451,6 +2575,10 @@ def test_megamoe_fp8_hygon_gfx938_capability_guard(monkeypatch):
     assert "megamoe_fp8" not in hygon_ops.__all__
     assert "HygonFP8MegaMoEWorkspace" not in hygon_ops.__all__
     assert "HygonFP8MegaMoELocalScratchPool" not in hygon_ops.__all__
+    from flaggems_vllm.runtime.backend._hygon.ops import megamoe as hygon_ops_megamoe
+
+    assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
+    assert hasattr(hygon_fp8_pkg.HygonFP8MegaMoEWorkspace, "raise_if_sync_failed")
 
     monkeypatch.delenv("ARCH", raising=False)
     monkeypatch.setattr(
@@ -2463,6 +2591,93 @@ def test_megamoe_fp8_hygon_gfx938_capability_guard(monkeypatch):
     assert _hygon.get_arch_key(torch.cuda, 0) is None
     with pytest.raises(NotImplementedError, match="gfx938"):
         hygon_fp8_pkg.megamoe_fp8(None, None, None, None, None)
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_hygon_arch_isolation(monkeypatch):
+    """Verify gfx936 routes to INT8 MegaMoE and gfx938 routes to FP8 MegaMoE."""
+    from types import SimpleNamespace
+
+    import benchmark.test_megamoe as bench_megamoe
+    from flaggems_vllm.runtime.backend import _hygon
+    from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_mega
+    from flaggems_vllm.runtime.backend._hygon.ops import megamoe as hygon_ops_megamoe
+
+    assert not hasattr(hygon_ops_megamoe, "megamoe_fp8")
+    monkeypatch.delenv("ARCH", raising=False)
+    monkeypatch.setattr(flaggems_vllm, "vendor_name", "hygon")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.version, "hip", "6.0")
+
+    # Simulate gfx936: INT8 MegaMoE path only; FP8 registration & dispatch blocked.
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx=0: SimpleNamespace(
+            gcnArchName="gfx936:sramecc+:xnack-", major=9, minor=0
+        ),
+    )
+    assert _hygon.get_arch_key(torch.cuda, 0) is None
+    assert _is_hygon_gfx936() and not _is_hygon_gfx938()
+    assert isinstance(
+        bench_megamoe._active_benchmark(), bench_megamoe.HygonMegaMoEBenchmark
+    )
+    with pytest.raises(NotImplementedError, match="gfx938"):
+        hygon_mega.megamoe_fp8(None, None, None, None, None)
+
+    # Simulate gfx938: FP8 MegaMoE path only.
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx=0: SimpleNamespace(
+            gcnArchName="gfx938:sramecc+:xnack-", major=9, minor=0
+        ),
+    )
+    assert _hygon.get_arch_key(torch.cuda, 0) == "gfx938"
+    assert _is_hygon_gfx938() and not _is_hygon_gfx936()
+    assert isinstance(
+        bench_megamoe._active_benchmark(), bench_megamoe.HygonFP8MegaMoEBenchmark
+    )
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+@pytest.mark.parametrize(
+    ("tokens", "expected"),
+    [
+        (1, (128, 16, True, False, False)),
+        (42, (128, 16, True, False, False)),
+        (43, (128, 16, False, False, False)),
+        (96, (128, 16, False, False, False)),
+        (97, (128, 32, False, False, True)),
+        (103, (128, 32, False, False, True)),
+        (104, (384, 32, False, True, True)),
+        (200, (384, 32, False, True, True)),
+        (201, (384, 64, False, True, True)),
+        (1024, (384, 64, False, True, True)),
+    ],
+)
+def test_megamoe_fp8_hygon_bucket_geometry(tokens, expected):
+    from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import (
+        _bucket_geometry,
+    )
+
+    _, _, quant_group, block_m, _, _, compact, _, _, needs_act, needs_ratios = (
+        _bucket_geometry(tokens)
+    )
+    assert (quant_group, block_m, compact, needs_act, needs_ratios) == expected
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_weights_descriptor_is_frozen():
+    from flaggems_vllm.runtime.backend._hygon.mega.megamoe import HygonFP8MegaMoEWeights
+
+    weights = HygonFP8MegaMoEWeights(_storage=())
+    with pytest.raises(FrozenInstanceError):
+        weights._storage = ()
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Public Hygon exports for the W8A8 expert-parallel MegaMoE kernels."""
+"""Public Hygon export for the W8A8 expert-parallel MegaMoE kernel."""
 
 from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (
     MegaMoEContext,
@@ -20,12 +20,7 @@ from flaggems_vllm.runtime.backend._hygon.mega.megamoe.api import (
     MegaMoEWeights,
     default_tile_config,
     megamoe_int8,
-)
-from flaggems_vllm.runtime.backend._hygon.mega.megamoe.megamoe_fp8 import (
-    HygonFP8MegaMoELocalScratchPool,
-    HygonFP8MegaMoEWeights,
-    HygonFP8MegaMoEWorkspace,
-    megamoe_fp8,
+    prepare_megamoe_int8,
 )
 
 __all__ = [
@@ -34,8 +29,5 @@ __all__ = [
     "MegaMoEWeights",
     "default_tile_config",
     "megamoe_int8",
-    "HygonFP8MegaMoELocalScratchPool",
-    "HygonFP8MegaMoEWeights",
-    "HygonFP8MegaMoEWorkspace",
-    "megamoe_fp8",
+    "prepare_megamoe_int8",
 ]
