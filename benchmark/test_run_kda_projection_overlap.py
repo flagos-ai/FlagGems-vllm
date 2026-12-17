@@ -3,8 +3,9 @@
 
 """TP8 projection timings on NVIDIA, T-Head, MThreads, MetaX, Hygon and Ascend.
 
-Timings exercise the public operator. Ascend measures device kernel time with
-do_bench_npu. The reference runs outside the timed region.
+Timings exercise the public operator. T-Head reports the median of 50 PPU
+Event samples against the recorded NVIDIA mean. Ascend measures device kernel
+time with do_bench_npu. The reference runs outside the timed region.
 """
 
 import hashlib
@@ -12,7 +13,7 @@ import math
 import os
 from importlib.metadata import version
 from pathlib import Path
-from statistics import fmean
+from statistics import fmean, median
 
 import pytest
 import torch
@@ -56,6 +57,7 @@ pytestmark = [
 
 OP_NAME = "run_kda_projection_overlap"
 REPORT_BELOW_SPEEDUP = 0.95
+PPU_TIMING_PROTOCOL = TIMING_PROTOCOL.replace("-mean", "-median")
 
 
 def _positive(value):
@@ -209,7 +211,7 @@ def _measure_projection(args):
         latency = do_bench_npu(run_on_npu, warmup=WARMUP_CALLS, active=TIMED_CALLS)
         if not _positive(latency):
             raise ValueError(f"do_bench_npu returned an invalid KDA latency: {latency}")
-        return latency, {}
+        return latency, dict(aggregation="mean")
 
     label = EQUIVALENT_VENDORS[gems.vendor_name]
     samples = event_samples(run, DEVICE_FN)
@@ -217,8 +219,11 @@ def _measure_projection(args):
         raise ValueError(
             f"KDA requires {TIMED_CALLS} positive finite {label} Event samples"
         )
-    return fmean(samples), dict(
-        timing_protocol=TIMING_PROTOCOL,
+    use_median = gems.vendor_name == "thead"
+    latency = median(samples) if use_median else fmean(samples)
+    return latency, dict(
+        aggregation="median" if use_median else "mean",
+        timing_protocol=PPU_TIMING_PROTOCOL if use_median else TIMING_PROTOCOL,
         timing_device=f"{label} Event (torch.{gems.device}.Event)",
         event_samples_ms=samples,
     )
@@ -300,7 +305,6 @@ def _equivalent_run(m, args, baseline_file):
         **timing,
         warmup_calls=WARMUP_CALLS,
         timed_calls=TIMED_CALLS,
-        aggregation="mean",
         config=record["config"],
         baseline_file=str(baseline_file),
         baseline_sha256=hashlib.sha256(baseline_file.read_bytes()).hexdigest(),
