@@ -1642,90 +1642,119 @@ class VendorContainerSetupContractTest(unittest.TestCase):
         )
         self.assertLess(probe_idx, install_idx)
 
-    def test_verify_ascend_tle_install_behavior(self):
+    def test_ascend_cann850_removed_from_bare_runner_registry(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        registry = select_backends.load_registry(repo_root / ".github/backends.json")
+        self.assertNotIn("ascend-cann850", {entry["backend"] for entry in registry})
+
+    def test_verify_triton_install_verifies_flagtree_without_tle(self):
         import re
 
         root = Path(__file__).resolve().parents[1]
         setup_sh = (root / "tools/setup.sh").read_text(encoding="utf-8")
         match = re.search(
-            r"verify_ascend_tle_install\(\)\s*\{.*?\n\}",
+            r"verify_triton_install\(\)\s*\{.*?<<'PY'\n(.*?)\nPY\n\}",
             setup_sh,
             re.DOTALL,
         )
         self.assertIsNotNone(match)
-        fn_def = match.group(0)
+        py_body = match.group(1)
+        self.assertNotIn("triton.experimental.tle", py_body)
+        self.assertNotIn("verify_ascend_tle_install", setup_sh)
+
+        def _write_dist(
+            site_dir: Path, name: str, version: str, files: dict[str, str | None]
+        ):
+            dist_dir = site_dir / f"{name}-{version}.dist-info"
+            dist_dir.mkdir(parents=True, exist_ok=True)
+            (dist_dir / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+                encoding="utf-8",
+            )
+            records = []
+            for rel, content in files.items():
+                records.append(f"{rel},,")
+                if content is not None:
+                    target = site_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+            (dist_dir / "RECORD").write_text(
+                "\n".join(records) + "\n", encoding="utf-8"
+            )
+
+        def _run_verify(site_dir: Path, compiler: str):
+            runner = textwrap.dedent(
+                """\
+                import site, sys
+                _site_dir = sys.argv[1]
+                site.getsitepackages = lambda: [_site_dir]
+                sys.path.insert(0, _site_dir)
+                sys.argv = ["verify_triton_install", sys.argv[2]]
+                exec(compile(sys.stdin.read(), "verify_triton_install", "exec"))
+                """
+            )
+            return subprocess.run(
+                [sys.executable, "-c", runner, str(site_dir), compiler],
+                input=py_body,
+                text=True,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
-            (tmp / "torch.py").write_text("", encoding="utf-8")
-            (tmp / "triton").mkdir()
-            (tmp / "triton/__init__.py").write_text("", encoding="utf-8")
-            (tmp / "triton/experimental").mkdir()
-            (tmp / "triton/experimental/__init__.py").write_text("", encoding="utf-8")
-
-            def _run(compiler: str, vendor: str, with_tle: bool, with_shmem: bool):
-                tle_dir = tmp / "triton/experimental/tle"
-                if tle_dir.exists():
-                    for p in sorted(tle_dir.rglob("*"), reverse=True):
-                        p.unlink() if p.is_file() else p.rmdir()
-                    tle_dir.rmdir()
-                shmem_file = tmp / "shmem.py"
-                if shmem_file.exists():
-                    shmem_file.unlink()
-                if with_tle:
-                    (tle_dir / "language").mkdir(parents=True)
-                    (tle_dir / "__init__.py").write_text(
-                        "import shmem\n", encoding="utf-8"
-                    )
-                    (tle_dir / "language/__init__.py").write_text("", encoding="utf-8")
-                if with_shmem:
-                    shmem_file.write_text("", encoding="utf-8")
-
-                script = textwrap.dedent(
-                    f"""\
-                    ok() {{ echo "OK"; }}
-                    die() {{ echo "$*" >&2; exit 1; }}
-                    DRY_RUN=0
-                    COMPILER={compiler}
-                    BACKEND_VENDOR={vendor}
-                    PYTHON_BIN="{sys.executable}"
-                    {fn_def}
-                    verify_ascend_tle_install
-                    """
-                )
-                return subprocess.run(
-                    ["bash", "-e"],
-                    input=script,
-                    env={
-                        **os.environ,
-                        "BASH_ENV": os.devnull,
-                        "PYTHONPATH": str(tmp),
-                    },
-                    text=True,
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                )
-
-            missing_shmem = _run("flagtree", "ascend", with_tle=True, with_shmem=False)
-            self.assertNotEqual(missing_shmem.returncode, 0)
-            self.assertIn("Ascend FlagTree TLE import failed", missing_shmem.stderr)
-
-            ready = _run("flagtree", "ascend", with_tle=True, with_shmem=True)
-            self.assertEqual(ready.returncode, 0, ready.stdout + ready.stderr)
-
-            no_tle = _run("flagtree", "ascend", with_tle=False, with_shmem=False)
-            self.assertEqual(no_tle.returncode, 0, no_tle.stdout + no_tle.stderr)
-
-            non_ascend = _run("flagtree", "nvidia", with_tle=True, with_shmem=False)
-            self.assertEqual(
-                non_ascend.returncode, 0, non_ascend.stdout + non_ascend.stderr
+            site_dir = Path(tmpdir)
+            (site_dir / "torch.py").write_text("", encoding="utf-8")
+            _write_dist(
+                site_dir,
+                "triton",
+                "3.5.0",
+                {"triton/__init__.py": "class Config: pass\n"},
             )
-
-            stock_triton = _run("triton", "ascend", with_tle=True, with_shmem=False)
+            # COMPILER=triton accepts plain triton distribution.
+            triton_ok = _run_verify(site_dir, "triton")
             self.assertEqual(
-                stock_triton.returncode, 0, stock_triton.stdout + stock_triton.stderr
+                triton_ok.returncode, 0, triton_ok.stdout + triton_ok.stderr
             )
+            self.assertIn("triton install verified OK", triton_ok.stdout)
+
+            # COMPILER=flagtree must fail when only stock triton is present.
+            missing_ft = _run_verify(site_dir, "flagtree")
+            self.assertNotEqual(missing_ft.returncode, 0)
+            self.assertIn("flagtree distribution not found", missing_ft.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir)
+            (site_dir / "torch.py").write_text("", encoding="utf-8")
+            _write_dist(
+                site_dir,
+                "flagtree",
+                "0.7.0",
+                {
+                    "flagtree/__init__.py": "__version__ = '0.7.0'\n",
+                    "triton/__init__.py": None,  # recorded but missing on disk
+                },
+            )
+            broken_ft = _run_verify(site_dir, "flagtree")
+            self.assertNotEqual(broken_ft.returncode, 0)
+            self.assertIn("recorded file(s) missing", broken_ft.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            site_dir = Path(tmpdir)
+            (site_dir / "torch.py").write_text("", encoding="utf-8")
+            _write_dist(
+                site_dir,
+                "flagtree",
+                "0.7.0",
+                {
+                    "flagtree/__init__.py": "__version__ = '0.7.0'\n",
+                    "triton/__init__.py": "class Config: pass\n",
+                },
+            )
+            # COMPILER=flagtree passes with intact flagtree+triton, without tle.
+            ft_ok = _run_verify(site_dir, "flagtree")
+            self.assertEqual(ft_ok.returncode, 0, ft_ok.stdout + ft_ok.stderr)
+            self.assertIn("flagtree install verified OK", ft_ok.stdout)
 
 
 if __name__ == "__main__":
