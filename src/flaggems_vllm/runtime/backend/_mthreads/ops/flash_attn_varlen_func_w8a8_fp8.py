@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from functools import partial
+
 import torch
 import triton
 import triton.language as tl
@@ -39,7 +41,16 @@ HAS_TLE = has_triton_tle_attrs(
 )
 if HAS_TLE:
     import triton.experimental.tle.language as tle
+
+    try:
+        from triton.experimental.tle.language.gpu.semantic import COMMON_IR_ENABLED
+    except ImportError:
+        COMMON_IR_ENABLED = False
+    # CommonIR currently rejects masked gpu.copy. The ordinary FP8 Triton
+    # path handles these inputs without requiring that compiler feature.
+    HAS_TLE = not COMMON_IR_ENABLED
 else:
+    COMMON_IR_ENABLED = False
     tle = None
 
 HAS_TME = False
@@ -872,13 +883,45 @@ def _fits_varlen_tle_indexing(args, head_size):
     return True
 
 
-def _use_small_pv_half(q, max_seqlen_q, is_paged):
-    return (
-        not is_paged
-        and q.dtype == torch.float8_e4m3fn
-        and q.shape[-1] == 64
-        and max_seqlen_q <= 1024
-    )
+def _select_half_pv_tile(args):
+    # Positional arguments supplied by the shared varlen wrapper, before
+    # window normalization. Select the dot and its launch tile together.
+    q, k, v, out = args[:4]
+    seqused_k, _, page_table, alibi, max_q, max_k, dropout = args[6:13]
+    causal, left, right, softcap = args[15:19]
+    if page_table is not None or q.dtype != torch.float8_e4m3fn:
+        return None
+
+    d = q.shape[-1]
+    short = max_q <= 1024
+    # Preserve the existing short D64 path outside the tuned MP31 cases.
+    default = (32, 64) if d == 64 and short else None
+    if not (
+        COMMON_IR_ENABLED
+        and 128 < max_q <= 8192
+        and 0 < max_k <= 8192
+        and seqused_k is None
+        and alibi is None
+        and not dropout
+        and not softcap
+        and (left, right) == (-1, -1)
+        and q.shape[1] == k.shape[1]
+        and all(x.is_contiguous() for x in (q, k, v))
+        and (out is None or out.is_contiguous())
+        and torch_device_fn.get_device_capability(q.device) == (3, 1)
+    ):
+        return default
+
+    # Both tile sizes divide the logical 128-token descale block.
+    if d == 64 and not causal:
+        return (32, 32) if short else (32, 64)
+    if d == 96 and short and not causal:
+        return (16, 64)
+    if d == 128 and (short or causal):
+        return (32, 64) if short else (32, 128)
+    if (d == 192 and short and causal) or (d == 256 and not short and not causal):
+        return (32, 64)
+    return default
 
 
 def _get_varlen_fwd_config(
@@ -893,6 +936,7 @@ def _get_varlen_fwd_config(
     is_softcap,
     is_dropout,
     *_,
+    half_pv_tile=None,
 ):
     cfg = runtime.get_heuristic_config("mha_block_32")
     cfg_params = {
@@ -909,11 +953,17 @@ def _get_varlen_fwd_config(
     if head_size not in (64, 128) and not is_paged:
         cfg_params.update(BLOCK_M=64, BLOCK_N=64, num_warps=4, num_stages=1)
     max_seqlen_q = args[_FWD_PARAM_INDEX["seqlen_q"]]
-    if _use_small_pv_half(args[0], max_seqlen_q, is_paged):
-        # The ordinary kernel preserves FP8 QK and uses the selected half PV
-        # callback for short D64 workloads. It keeps its short-KV dispatch.
+    if half_pv_tile is not None:
+        # A full output tile avoids repeating FP8 QK and softmax for each
+        # D slice. The ordinary kernel masks the D96 and D192 tails.
+        block_m, block_n = half_pv_tile
         cfg_params.update(
-            BLOCK_M=32, BLOCK_N=64, BLOCK_D=64, SPLIT_D=False, num_warps=4, num_stages=1
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_D=cfg_params["BLOCK_K"],
+            SPLIT_D=False,
+            num_warps=4,
+            num_stages=1,
         )
         if HAS_FP8_BURST2:
             cfg_params["enable_fp8_burst2"] = True
@@ -983,19 +1033,13 @@ def _get_varlen_fwd_config(
 
 
 def _mha_varlan_fwd(*args, **kwargs):
-    # The shared public wrapper supplies q, page_table and max_seqlen_q at
-    # these fixed positions. Paged and E5M2 keep the existing FP8 callback.
-    pv_dot = (
-        _fp16_pv_dot
-        if _use_small_pv_half(args[0], args[10], args[8] is not None)
-        else _fp8_pv_dot
-    )
+    half_pv_tile = _select_half_pv_tile(args)
     return mha_varlan_fwd(
         *args,
         **kwargs,
         window_normalizer=_normalize_varlen_window,
-        get_config=_get_varlen_fwd_config,
-        pv_dot=pv_dot,
+        get_config=partial(_get_varlen_fwd_config, half_pv_tile=half_pv_tile),
+        pv_dot=_fp16_pv_dot if half_pv_tile is not None else _fp8_pv_dot,
         allow_group_swap=False,
     )
 

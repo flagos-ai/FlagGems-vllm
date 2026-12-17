@@ -15,6 +15,23 @@
 lora_shrink:
   shape_desc: "tokens, hidden, rank, slices, adapter slots"
 
+apply_grammar_bitmask:
+  shape_desc: "logits, grammar_req_indices, cu_num_logits, grammar_bitmask, mask_stride, logits_indices, bitmask"
+  shapes:
+    - [small_json_decode]
+    - [small_spec4_decode]
+    - [small_json_batch8]
+    - [medium_json_32]
+    - [medium_mixed_64]
+    - [medium_spec4_32]
+    - [medium_spec4_trimmed_32]
+    - [medium_json_128]
+    - [large_mixed_512]
+    - [large_json_512_32k]
+    - [large_json_256_dsv3]
+    - [large_spec4_128]
+    - [large_spec8_wide_32]
+
 cooperative_topk: &cooperative_topk_shapes
   shapes:
     - [1, 127, 512]
@@ -853,6 +870,26 @@ swiglu:
     - [15000, 2048]
   shape_desc: "M, 2H (last dim is split in half)"
 
+flash_attn_varlen_func_w8a8:
+  # Hygon comprehensive adds these Qwen3.6-35B-A3B cases (FlagOSTune 0773f8e4) to the shared PPU core.
+  shape_desc: "Q heads, KV heads, head size, groups of [request count, Q length, KV length]"
+  shapes:
+    - [16, 2, 256, [[1, 1, 1]]]
+    - [16, 2, 256, [[512, 1, 1]]]
+    - [16, 2, 256, [[512, 1, 32]]]
+    - [8, 1, 256, [[64, 1, 256]]]
+    - [4, 1, 256, [[176, 1, 1]]]
+    - [4, 1, 256, [[512, 1, 1]]]
+    - [4, 1, 256, [[1, 1, 32781], [1, 16383, 16383]]]
+    - [16, 2, 256, [[1, 1, 65549], [1, 16383, 32755]]]
+    - [4, 1, 256, [[1, 1, 65560], [1, 1, 65554], [1, 1, 65550], [1, 64, 65547]]]
+    - [16, 2, 256, [[176, 1, 1]]]
+    - [8, 1, 256, [[32, 1, 1]]]
+    - [4, 1, 256, [[1, 1, 1]]]
+    - [4, 1, 256, [[1, 1, 4110], [1, 4107, 4107], [2, 4106, 4106], [1, 4064, 4064]]]
+    - [16, 2, 256, [[1, 1, 32794], [1, 1, 32791], [1, 1, 32788], [1, 1, 32786], [1, 1, 32784], [1, 1, 32782], [1, 1, 32780], [1, 132, 32778]]]
+    - [4, 1, 256, [[1, 16384, 32768]]]
+
 flash_mla_with_kvcache_w8a8:
   shape_desc: "batch, queries, length, heads, varlen"
   shapes:
@@ -905,6 +942,7 @@ bmm_w8a8:
 flash_mla_sparse_fwd_w8a8:
   shape_desc: "SQ, HQ, DQK, SKV, HKV, TOPK, DV, sink, topk_length, seed"
   shapes:
+    # Top-15 by call count from FlagOSTune DeepSeek-V4-Flash captures (Model1 native V4).
     - [16, 64, 512, 1114624, 1, 640, 512, false, false, 0]
     - [16, 64, 512, 98816, 1, 8320, 512, false, false, 1]
     - [4112, 64, 512, 1114624, 1, 640, 512, false, false, 2]
@@ -920,11 +958,12 @@ flash_mla_sparse_fwd_w8a8:
     - [1028, 64, 512, 98816, 1, 8320, 512, false, false, 12]
     - [4047, 64, 512, 1114624, 1, 640, 512, false, false, 13]
     - [16383, 64, 512, 1114624, 1, 640, 512, false, false, 14]
-    - [4047, 64, 512, 98816, 1, 8320, 512, false, false, 15]
-    - [16383, 64, 512, 98816, 1, 8320, 512, false, false, 16]
-    - [12, 64, 512, 1114624, 1, 640, 512, false, false, 17]
-    - [12, 64, 512, 98816, 1, 8320, 512, false, false, 18]
-    - [4112, 64, 512, 66048, 1, 128, 512, false, false, 19]
+    # Top-5 by call count from FlagOSTune GLM-5.2-W8A8-INT8 captures (V32).
+    - [64, 64, 576, 361344, 1, 2048, 512, false, false, 0]
+    - [449, 64, 576, 361344, 1, 2048, 512, false, false, 4]
+    - [193, 64, 576, 361344, 1, 2048, 512, false, false, 2]
+    - [512, 64, 576, 361344, 1, 2048, 512, false, false, 5]
+    - [16384, 64, 576, 361344, 1, 2048, 512, false, false, 39]
 qsa_compress_groups_with_ratio:
   shapes:
     # Qwen3.8-Flash-Next-FP8-p32768d1024 production captures as (rows, requests).
@@ -951,7 +990,7 @@ qsa_compress_groups_with_ratio:
     - [3263, 256]
     - [85, 63]
   shape_desc: "rows, requests"
-ple_gate_norm:
+ple_gate:
   shape_desc: tokens,branches,hidden
   shapes:
     - [64, 4, 2560]
@@ -1095,6 +1134,60 @@ deep_gemm_fp8_o_proj:
     - [4096, 16, 4096, 1024]
   shape_desc: "tokens, n_groups, group_dim, o_lora_rank"
 
+# (M, N, K) from vLLM 0.32's SM90 projection table: the smallest and largest
+# served token count per (N, K). The extra report rows share the same shapes.
+try_low_latency_gemm: &try_low_latency_gemm_shapes
+  shapes:
+    - [1, 1536, 128]
+    - [8, 1536, 128]
+    - [1, 3072, 128]
+    - [9, 3072, 128]
+    - [1, 1536, 7168]
+    - [16, 1536, 7168]
+    - [1, 3072, 7168]
+    - [4, 3072, 7168]
+    - [1, 2112, 7168]
+    - [16, 2112, 7168]
+    - [1, 2304, 1536]
+    - [8, 2304, 1536]
+    - [1, 4608, 1536]
+    - [3, 4608, 1536]
+    - [1, 3584, 7168]
+    - [3, 3584, 7168]
+    - [1, 6288, 7168]
+    - [3, 6288, 7168]
+    - [1, 12448, 7168]
+    - [3, 12448, 7168]
+    - [1, 7168, 768]
+    - [2, 7168, 768]
+    - [1, 7168, 1536]
+    - [2, 7168, 1536]
+    - [1, 7168, 3072]
+    - [3, 7168, 3072]
+    - [1, 7168, 3584]
+    - [3, 7168, 3584]
+    - [1, 7168, 4224]
+    - [2, 7168, 4224]
+    - [1, 7168, 8448]
+    - [2, 7168, 8448]
+    - [1, 7168, 14336]
+    - [2, 7168, 14336]
+    - [1, 20480, 7168]
+    - [3, 20480, 7168]
+  shape_desc: "M, N, K"
+
+try_low_latency_gemm_vs_vllm_plan: *try_low_latency_gemm_shapes
+
+try_low_latency_gemm_vs_linear: *try_low_latency_gemm_shapes
+
+try_low_latency_gemm_residual:
+  shapes:
+    - [1, 7168, 3584]
+    - [2, 7168, 3584]
+    - [3, 7168, 3584]
+    - [4, 7168, 3584]
+  shape_desc: "M, N, K"
+
 fused_q:
   shape_desc: "N, H, NoPE, RoPE, index_heads, index_head_dim"
   shapes:
@@ -1185,7 +1278,6 @@ mamba_mixer2:
     - [large_prefill_n512_float32]
     - [large_prefill_c512_bfloat16]
     - [large_prefill_c1024_bfloat16]
-    - [large_prefill_c2048_bfloat16]
     - [large_prefill_n513_c512_float32]
   shape_desc: "native vLLM test binding or supplemental large-parameter sweep ID"
 
