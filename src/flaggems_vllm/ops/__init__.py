@@ -28,6 +28,9 @@ from flaggems_vllm.ops.act_quant import act_quant_triton
 from flaggems_vllm.ops.add_rms_norm import add_rms_norm
 from flaggems_vllm.ops.logit_bias import apply_logit_bias
 from flaggems_vllm.ops.apply_repetition_penalties import apply_repetition_penalties
+from flaggems_vllm.ops.apply_repetition_penalties_ import (
+    apply_repetition_penalties_,
+)
 from flaggems_vllm.ops.matmul_persistent import matmul_persistent
 from flaggems_vllm.ops.top_k_top_p import top_k_top_p
 from flaggems_vllm.ops.trace_replay import apply_trace_tokens
@@ -383,6 +386,7 @@ __all__ = [
     "apply_logit_bias",
     "apply_min_p",
     "apply_repetition_penalties",
+    "apply_repetition_penalties_",
     "apply_rotary_pos_emb",
     "apply_thinking_budget",
     "apply_trace_tokens",

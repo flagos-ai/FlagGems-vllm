@@ -100,6 +100,22 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '5.0'
+- id: apply_repetition_penalties_
+  description: |
+    Apply per-sequence repetition penalties in place to sampling logits: for
+    tokens marked in prompt_mask or output_mask, divide positive logits and
+    multiply non-positive logits by the sequence penalty. Drop-in replacement
+    for torch.ops._C.apply_repetition_penalties_.
+  for:
+  - _C.apply_repetition_penalties_
+  labels:
+  - fused
+  - vLLM
+  - Sampling
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: apply_rotary_pos_emb
   description: 'A method to incorporate positional information into the Transformer
     architecture.
