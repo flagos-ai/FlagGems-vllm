@@ -255,16 +255,3 @@ __all__ += [
     "top_k_per_row_decode",
     "top_k_per_row_prefill",
 ]
-
-# Architecture-guarded FP8 MegaMoE registration: only expose on BW1101 gfx938
-# so gfx936 and other Hygon targets never select this implementation.
-from flaggems_vllm.runtime.backend._hygon.ops import (  # noqa: E402
-    megamoe as _hygon_megamoe,
-)
-
-if _hygon_megamoe.is_hygon_gfx938():
-    from flaggems_vllm.runtime.backend._hygon.ops.megamoe import (  # noqa: E402,F401
-        megamoe_fp8,
-    )
-
-    __all__ += ["megamoe_fp8"]

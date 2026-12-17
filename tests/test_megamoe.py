@@ -2140,21 +2140,25 @@ def test_megamoe_fp8_hygon_ep8_determinism_pathological_and_lifecycle(tmp_path):
 @pytest.mark.megamoe_fp8_hygon
 @pytest.mark.skipif(not _is_hygon_gfx938(), reason="requires one gfx938 device")
 def test_megamoe_fp8_hygon_gfx938_capability_guard(monkeypatch):
-    """Only register megamoe_fp8 on gfx938; block non-gfx938 targets cleanly."""
+    """Only register megamoe_fp8 via _hygon/gfx938; block non-gfx938 targets."""
     from types import SimpleNamespace
 
+    from flaggems_vllm.runtime.backend import _hygon
     from flaggems_vllm.runtime.backend._hygon import ops as hygon_ops
+    from flaggems_vllm.runtime.backend._hygon.gfx938 import ops as hygon_gfx938_ops
     from flaggems_vllm.runtime.backend._hygon.mega import megamoe as hygon_fp8_pkg
-    from flaggems_vllm.runtime.backend._hygon.ops import megamoe as hygon_ops_mm
 
-    assert hygon_fp8_pkg.is_hygon_gfx938() is True
-    assert flaggems_vllm.megamoe_fp8 is hygon_ops_mm.megamoe_fp8
+    assert _hygon.ARCH_MAP == {"gfx938": "gfx938"}
+    assert _hygon.get_arch_key(torch.cuda, 0) == "gfx938"
+    assert flaggems_vllm.megamoe_fp8 is hygon_gfx938_ops.megamoe_fp8
     assert not hasattr(flaggems_vllm, "HygonFP8MegaMoEWorkspace")
     assert not hasattr(flaggems_vllm, "HygonFP8MegaMoELocalScratchPool")
-    assert "megamoe_fp8" in hygon_ops.__all__
+    assert "megamoe_fp8" in hygon_gfx938_ops.__all__
+    assert "megamoe_fp8" not in hygon_ops.__all__
     assert "HygonFP8MegaMoEWorkspace" not in hygon_ops.__all__
     assert "HygonFP8MegaMoELocalScratchPool" not in hygon_ops.__all__
 
+    monkeypatch.delenv("ARCH", raising=False)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -2162,7 +2166,7 @@ def test_megamoe_fp8_hygon_gfx938_capability_guard(monkeypatch):
             gcnArchName="gfx936:sramecc+:xnack-", major=9, minor=0
         ),
     )
-    assert hygon_fp8_pkg.is_hygon_gfx938() is False
+    assert _hygon.get_arch_key(torch.cuda, 0) is None
     with pytest.raises(NotImplementedError, match="gfx938"):
         hygon_fp8_pkg.megamoe_fp8(None, None, None, None, None)
 
