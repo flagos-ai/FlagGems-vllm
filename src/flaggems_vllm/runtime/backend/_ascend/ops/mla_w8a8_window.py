@@ -19,12 +19,12 @@ import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE, stage_sync
 from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_cube import (  # noqa: F401
-    CUSTOM_OPS_SPEC,
     DEQ_BITS_FP16,
     DEQ_INV_SCALE_FP16,
     DEQ_SCALE_FP16,
     HAS_PAGED_INT8_OPS,
-    REQUIRED_WINDOW_CUSTOM_OPS,
+    QUANT_MODE_DEQF16,
+    QUANT_MODE_NO_QUANT,
     TILE_PIPE_M,
     TILE_PIPE_MTE1,
     TILE_PIPE_MTE2,
@@ -36,12 +36,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_cube import (  # noqa: F
     _quantize_s8_rint,
     _quantize_s8_rint_f16,
 )
-
-if HAS_PAGED_INT8_OPS:
-    from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_cube import (  # noqa: F401
-        QUANT_MODE_DEQF16,
-        QUANT_MODE_NO_QUANT,
-    )
 
 
 @triton.jit(do_not_specialize=["TASKS", "WIDTH", "BATCH"])

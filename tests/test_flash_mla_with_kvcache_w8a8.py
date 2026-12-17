@@ -68,9 +68,11 @@ def quantize_dense_fp8(x, *, dequantize=True, power_of_two=False):
     return nope, rope, scale, native
 
 
-def quantize_dense_int8(x):
+def quantize_dense_int8(x, *, power_of_two=False):
     content = x[..., :512].float()
     scale = content.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 127
+    if power_of_two:
+        scale = torch.exp2(torch.ceil(torch.log2(scale)))
     integers = (content / scale).round().clamp(-127, 127).to(torch.int8)
     rope = (x[..., 512:].float() / scale).to(torch.bfloat16)
     return integers, rope, scale

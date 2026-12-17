@@ -53,7 +53,7 @@ IS_ASCEND_SPARSE_MODULE = flaggems_vllm.flash_mla_sparse_fwd_w8a8.__module__ == 
     "flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8"
 )
 if IS_ASCEND_SPARSE_MODULE:
-    from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache_w8a8 import (
+    from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_sparse_fwd_w8a8 import (
         ascend_mla_available,
     )
 

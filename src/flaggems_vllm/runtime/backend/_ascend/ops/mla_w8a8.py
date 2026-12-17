@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
-import subprocess
 from collections import OrderedDict
 from threading import RLock
 
@@ -22,8 +20,13 @@ import triton
 import triton.language as tl
 from flagtree import _flagprism
 from triton import knobs
-from triton.backends.ascend.compiler import _get_npucompiler_path
-from triton.runtime.driver import driver
+
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
+    LAUNCH_OPTIONS,
+    current_npu_stream,
+    get_scratch_backing,
+    lru_put,
+)
 
 
 @triton.jit
@@ -145,82 +148,6 @@ def paged_decode(
 
 
 @triton.jit
-def portable_page(
-    Q,
-    QR,
-    K,
-    KR,
-    QS,
-    KS,
-    Table,
-    Length,
-    Partial,
-    Stats,
-    H: tl.constexpr,
-    DATA_H: tl.constexpr,
-    S: tl.constexpr,
-    W: tl.constexpr,
-    SCALE: tl.constexpr,
-    CAUSAL: tl.constexpr,
-):
-    job = tl.program_id(0)
-    tile = job % 4
-    page = job // 4 % W
-    group = job // (4 * W)
-    groups: tl.constexpr = (H + 31) // 32
-    b = group // (groups * S)
-    query = group // groups % S
-    heads = (group % groups) * 32 + tl.arange(0, 32)
-    rows = (b * S + query) * H + heads
-    src_rows = (b * S + query) * DATA_H + (heads % DATA_H)
-    lanes = tl.arange(0, 64)
-    channels = tl.arange(0, 512)
-    output_channels = tile * 128 + tl.arange(0, 128)
-    length = tl.load(Length + b)
-    if CAUSAL:
-        length = tl.maximum(length - S + query + 1, 0)
-    maximum = tl.full((32,), -float("inf"), tl.float32)
-    denom = tl.full((32,), 0.0, tl.float32)
-    acc = tl.full((32, 128), 0.0, tl.float32)
-    if page * 64 < length:
-        physical = tl.load(Table + b * W + page).to(tl.int64)
-        token = physical * 64 + lanes
-        valid = page * 64 + lanes < length
-        q = tl.load(Q + src_rows[:, None] * 512 + channels[None, :])
-        qr = tl.load(QR + src_rows[:, None] * 64 + lanes[None, :])
-        k = tl.load(K + token[:, None] * 512 + channels[None, :])
-        kr = tl.load(KR + token[:, None] * 64 + lanes[None, :])
-        qs = tl.load(QS + src_rows)
-        ks = tl.load(KS + token, mask=valid, other=0.0)
-        scores = scaled_page_scores(q, qr, k, kr, qs, ks, valid, SCALE)
-        maximum = tl.max(scores, 1)
-        probs = tl.exp(scores - maximum[:, None])
-        denom = tl.sum(probs, 1)
-        residual = probs * ks[None, :]
-        peak = tl.max(tl.abs(residual), 1)
-        tolerance = (0.0001 / 128.0) / length
-        values = tl.load(K + token[:, None] * 512 + output_channels[None, :])
-        while tl.max(peak, 0) > tolerance:
-            exponent = (peak.to(tl.int32, bitcast=True) >> 23) - 6
-            unit = (tl.maximum(exponent, 1) << 23).to(tl.float32, bitcast=True)
-            scaled = residual / tl.where(peak > tolerance, unit, 1.0)[:, None]
-            digit = tl.where(
-                peak[:, None] > tolerance,
-                tl.maximum(-127.0, tl.minimum(127.0, tl.floor(scaled + 0.5))),
-                0.0,
-            ).to(tl.int8)
-            product = tl.dot(digit, values, out_dtype=tl.int32)
-            acc += product.to(tl.float32) * unit[:, None]
-            residual -= digit.to(tl.float32) * unit[:, None]
-            peak = tl.max(tl.abs(residual), 1)
-    page_rows = rows * W + page
-    tl.store(Partial + page_rows[:, None] * 512 + output_channels[None, :], acc)
-    if tile == 0:
-        tl.store(Stats + page_rows * 2, maximum)
-        tl.store(Stats + page_rows * 2 + 1, denom)
-
-
-@triton.jit
 def portable_merge(
     Partial,
     Stats,
@@ -257,28 +184,6 @@ def portable_merge(
     )
 
 
-@functools.lru_cache(maxsize=1)
-def requires_portable_short():
-    compiler, env = _get_npucompiler_path()
-    version = subprocess.run(
-        [compiler, "--version"],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    return version.returncode == 0 and version.stdout.startswith(
-        b"bishengir-compile 1.2."
-    )
-
-
-# These options and the validated tensor dtypes are fixed for both entry points.
-LAUNCH_OPTIONS = dict(
-    enable_auto_bind_sub_block=False,
-    disable_auto_inject_block_sync=True,
-    enable_legacy_insert_load_store_for_mix_cv=True,
-    multibuffer=False,
-)
 MAX_COMPILED_RUNNERS = 256
 compiled_runners = OrderedDict()
 compile_lock = RLock()
@@ -326,34 +231,28 @@ def launch(fn, cores, tensors, scalars):
                 compiled = fn[grid](*tensors, *scalars, **options)
                 if compiled is None:
                     return
-                compiled_runners[key] = compiled[(cores, 1, 1)]
-                if len(compiled_runners) > MAX_COMPILED_RUNNERS:
-                    compiled_runners.popitem(last=False)
+                lru_put(compiled_runners, key, compiled[(cores, 1, 1)], MAX_COMPILED_RUNNERS)
                 return
     else:
-        compiled_runners.move_to_end(key)
+        with compile_lock:
+            compiled_runners.move_to_end(key)
     for (name, _), (value, namespace) in fn.used_global_vals.items():
         if namespace.get(name, MISSING) != value:
             raise RuntimeError(
                 f"Global variable {name} changed since kernel compilation"
             )
     # The public entry point selected this device. Read the actual caller stream.
-    runner(*tensors, *scalars, stream=driver.active.get_current_stream(device))
-
-
-_SCRATCH_CACHE: dict[int, torch.Tensor] = {}
+    runner(*tensors, *scalars, stream=current_npu_stream(device))
 
 
 def allocate_scratch(device, words, pv_words):
-    # Reuse one per-device backing buffer across decode calls to avoid repeated
-    # NPU allocator overhead while keeping interior typed views disjoint.
+    # Reuse a thread-safe per-(device, stream) backing buffer across decode calls
+    # while keeping interior typed views disjoint.
     p_words = words // 2
     total = 2 * words + p_words + pv_words
     dev_idx = device.index if device.index is not None else 0
-    buf = _SCRATCH_CACHE.get(dev_idx)
-    if buf is None or buf.numel() < total:
-        buf = torch.empty(total, dtype=torch.int32, device=device)
-        _SCRATCH_CACHE[dev_idx] = buf
+    stream = current_npu_stream(dev_idx)
+    buf = get_scratch_backing("dense_mla", device, dev_idx, stream, total)
     backing = buf[:total]
     c, r, p, pv = backing.split((words, words, p_words, pv_words))
     return c, r.view(torch.float32), p.view(torch.int8), pv

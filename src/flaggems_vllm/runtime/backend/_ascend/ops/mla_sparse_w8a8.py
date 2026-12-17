@@ -19,16 +19,19 @@ import triton.language.extra.cann.extension as al
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
 from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_common import (  # noqa: F401
+    DEQ_INV_SCALE_FP16,
     FAST_L_SUM_THRESHOLD,
     FLAG_SLOT_I32,
     FLAG_SUB_I32,
-    HAS_PAGED_INT8_OPS,
+    HAS_SPARSE_MLA_OPS,
     _cube_load_q,
     _cube_pv_dispatch,
     _cube_qk_dispatch,
     _load_k64,
     _load_kr64,
     _load_ks64,
+    _quantize_s8_rint,
+    _quantize_s8_rint_f16,
     _select_ks_lane,
     _sync_cv,
     _sync_vc_g3,
@@ -44,11 +47,6 @@ from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_common import (  
 )
 from flaggems_vllm.runtime.backend._ascend.ops.mla_sparse_w8a8_single import (  # noqa: F401
     sparse_single_chunk_pipeline,
-)
-from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_window import (
-    DEQ_INV_SCALE_FP16,
-    _quantize_s8_rint,
-    _quantize_s8_rint_f16,
 )
 
 

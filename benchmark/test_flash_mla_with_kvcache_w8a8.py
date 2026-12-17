@@ -169,7 +169,8 @@ def ascend_inputs(param, dtype):
     )
     seq = torch.tensor(lengths, dtype=torch.int32, device=device)
     q, qr, qs = quantize_dense_int8(
-        torch.randn(batch, queries, heads, 576, dtype=dtype, device=device)
+        torch.randn(batch, queries, heads, 576, dtype=dtype, device=device),
+        power_of_two=True,
     )
     prefix = (batch * pages, 64, 1)
     k = torch.empty((*prefix, 512), dtype=torch.int8, device=device)
@@ -181,7 +182,7 @@ def ascend_inputs(param, dtype):
     for start in range(0, batch * pages, 256):
         chunk = slice(start, start + 256)
         x = torch.randn((*k[chunk].shape[:-1], 576), device=device, dtype=dtype)
-        kc, rc, sc = quantize_dense_int8(x)
+        kc, rc, sc = quantize_dense_int8(x, power_of_two=True)
         k[chunk], kr[chunk], ks[chunk] = kc, rc, sc
         native_k[chunk], native_kr[chunk] = kc.float() * sc, rc.float() * sc
     q_bf = (q.float() * qs).to(dtype)

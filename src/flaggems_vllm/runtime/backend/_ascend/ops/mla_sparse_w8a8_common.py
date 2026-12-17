@@ -23,28 +23,25 @@ import triton.language as tl
 import triton.language.extra.cann.extension as al
 from flagtree import _flagprism
 from triton import knobs
-from triton.runtime.driver import driver
 
 from flaggems_vllm.runtime.backend._ascend.ops.attention import PIPE
-from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8 import LAUNCH_OPTIONS
-from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_cube import (  # noqa: F401
-    CUSTOM_OPS_SPEC,
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
+    ALIGN_I32,
     DEQ_BITS_FP16,
     DEQ_INV_SCALE_FP16,
-    HAS_PAGED_INT8_OPS,
+    HAS_SPARSE_MLA_OPS,
+    LAUNCH_OPTIONS,
+    QUANT_MODE_DEQF16,
+    QUANT_MODE_NO_QUANT,
     TILE_PIPE_MTE1,
     TILE_PIPE_MTE2,
     _quantize_s8_rint,
     _quantize_s8_rint_f16,
+    current_npu_stream,
+    get_scratch_backing,
+    lru_put,
 )
 
-if HAS_PAGED_INT8_OPS:
-    from triton.experimental.tle.language.dsa.ascend.custom_ops import (  # noqa: F401
-        QUANT_MODE_DEQF16,
-        QUANT_MODE_NO_QUANT,
-    )
-
-ALIGN_I32 = 32  # 128-byte alignment for interior scratch pointers.
 FLAG_SLOT_WORDS = 16  # Two disjoint 32-byte PIPE_MTE3 lines per window step.
 FLAG_SLOT_I32 = tl.constexpr(16)
 FLAG_SUB_I32 = tl.constexpr(8)
@@ -68,7 +65,6 @@ ScratchTuple = tuple[
 ]
 
 _SCRATCH_LOCK = RLock()
-_SCRATCH_BACKING: dict[tuple[int, int], torch.Tensor] = {}
 _SCRATCH_VIEWS: OrderedDict[
     tuple[int, int, int, int, int, bool, int, int, int, int],
     tuple[torch.Tensor, ScratchTuple],
@@ -205,30 +201,18 @@ def get_sparse_scratch(
         max_steps_per_core,
     )
     with _SCRATCH_LOCK:
-        buf_key = (dev_idx, stream)
-        backing = _SCRATCH_BACKING.get(buf_key)
-        cached = _SCRATCH_VIEWS.get(view_key)
-        if cached is not None and cached[0] is backing:
-            _SCRATCH_VIEWS.move_to_end(view_key)
-            return cached[1]
         sizes = _scratch_sizes(
             cores, m, nchunks, has_rope, splits, rows, heads, max_steps_per_core
         )
         needed = sum(sizes)
-        if backing is None or backing.numel() < needed:
-            backing = torch.empty(needed, dtype=torch.int32, device=device)
-            _SCRATCH_BACKING[buf_key] = backing
+        backing = get_scratch_backing("sparse_mla", device, dev_idx, stream, needed)
+        cached = _SCRATCH_VIEWS.get(view_key)
+        if cached is not None and cached[0] is backing:
+            _SCRATCH_VIEWS.move_to_end(view_key)
+            return cached[1]
         views = _split_scratch_views(backing, sizes)
-        _SCRATCH_VIEWS[view_key] = (backing, views)
-        if len(_SCRATCH_VIEWS) > _MAX_SCRATCH_VIEWS:
-            _SCRATCH_VIEWS.popitem(last=False)
+        lru_put(_SCRATCH_VIEWS, view_key, (backing, views), _MAX_SCRATCH_VIEWS)
         return views
-
-
-def _cache_put(cache: OrderedDict, key: tuple[object, ...], val: object) -> None:
-    cache[key] = val
-    if len(cache) > _MAX_RUNNERS:
-        cache.popitem(last=False)
 
 
 def _get_or_compile_sparse(
@@ -247,11 +231,11 @@ def _get_or_compile_sparse(
         if compiled is None:
             compiled = fn[(cores,)](*tensors, *scalars, **LAUNCH_OPTIONS)
             if compiled is not None:
-                _cache_put(_COMPILED, comp_key, compiled)
-                _cache_put(_RUNNERS, key, compiled[(cores, 1, 1)])
+                lru_put(_COMPILED, comp_key, compiled, _MAX_RUNNERS)
+                lru_put(_RUNNERS, key, compiled[(cores, 1, 1)], _MAX_RUNNERS)
             return None
         runner = compiled[(cores, 1, 1)]
-        _cache_put(_RUNNERS, key, runner)
+        lru_put(_RUNNERS, key, runner, _MAX_RUNNERS)
         return runner
 
 
@@ -283,10 +267,6 @@ def launch_sparse(
         if runner is None:
             return
     runner(*tensors, *scalars, stream=stream)
-
-
-def current_npu_stream(dev_idx: int) -> int:
-    return driver.active.get_current_stream(dev_idx)
 
 
 @triton.jit(do_not_specialize=["TOTAL_ROWS", "GRID"])
@@ -496,7 +476,7 @@ def _cube_qk_window_n(
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
             C + c_base + ch * (M * 128),
-            tl.reshape(c_fix, (8, M, 16)),
+            c_fix,
             128,
             M,
             M,
@@ -527,7 +507,7 @@ def _cube_qk_window_n(
             tle_raw.call(
                 "ascend_fixpipe_l0c2gm",
                 R + c_base + ch * (M * 128),
-                tl.reshape(r_fix, (8, M, 16)),
+                r_fix,
                 128,
                 M,
                 M,
@@ -723,7 +703,7 @@ def _cube_pv_single_n(
         tle_raw.call(
             "ascend_fixpipe_l0c2gm",
             pv_gm_ptr + nt * PV_N,
-            tl.reshape(c_fix_t, (PV_N // 16, M, 16)),
+            c_fix_t,
             PV_N,
             M,
             M,

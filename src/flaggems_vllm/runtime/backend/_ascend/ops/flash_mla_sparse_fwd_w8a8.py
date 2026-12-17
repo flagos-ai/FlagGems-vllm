@@ -20,13 +20,14 @@ from typing import Optional
 import torch
 
 from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import D_CKV, D_ROPE, PAGE_SIZE
-from flaggems_vllm.runtime.backend._ascend.ops.flash_mla_with_kvcache_w8a8 import (
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (
+    MAX_AIC_CORES,
     ascend_mla_available,
+    has_sparse_mla_ops,
 )
 
 logger = logging.getLogger(__name__)
 
-MAX_AIC_CORES = 20
 SUPPORTED_HEADS = (16, 32, 64, 128)
 SUPPORTED_ROPE_DIMS = (0, D_ROPE)
 
@@ -162,7 +163,7 @@ def flash_mla_sparse_fwd_w8a8(
         raise ValueError("Ascend sparse MLA requires NPU tensors")
     if not ascend_mla_available():
         raise NotImplementedError(
-            "Ascend sparse W8A8 MLA requires FlagTree on Ascend910B"
+            "Ascend sparse W8A8 MLA requires FlagTree on Ascend"
         )
 
     if (
@@ -220,11 +221,12 @@ def flash_mla_sparse_fwd_w8a8(
     if rows == 0:
         return out, lse
 
-    fused = _get_fused_module()
-    if not fused.HAS_PAGED_INT8_OPS:
+    if not has_sparse_mla_ops():
         raise NotImplementedError(
-            "Ascend sparse W8A8 MLA requires native Cube custom ops and rint in FlagTree"
+            "Ascend sparse W8A8 MLA requires FlagTree TLE mmad_l1, rint, "
+            "data_copy_gm2l1_nd2nz, and fixpipe_l0c2gm"
         )
+    fused = _get_fused_module()
 
     dev_idx = device.index
     if pages == 0 or topk == 0:

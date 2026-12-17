@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import os
 import random
 from importlib.metadata import version
 from pathlib import Path
@@ -308,7 +309,7 @@ def _ascend_sparse_inputs(shape, dtype):
     q_raw = (torch.randn((s_q, 1, h_q, d_qk), dtype=dtype, device=device) / 10).clamp_(
         -10, 10
     )
-    q_nope, q_rope, q_scale = quantize_dense_int8(q_raw)
+    q_nope, q_rope, q_scale = quantize_dense_int8(q_raw, power_of_two=True)
 
     k_nope = torch.empty((pages, 64, 512), dtype=torch.int8, device=device)
     k_rope = torch.empty((pages, 64, rope_dim), dtype=dtype, device=device)
@@ -321,7 +322,7 @@ def _ascend_sparse_inputs(shape, dtype):
         chunk = (
             torch.randn((end - start, 64, d_qk), dtype=dtype, device=device) / 10
         ).clamp_(-10, 10)
-        kc, rc, sc = quantize_dense_int8(chunk)
+        kc, rc, sc = quantize_dense_int8(chunk, power_of_two=True)
         k_nope[start:end] = kc
         k_scale[start:end] = sc
         native_k[start:end, :, 0] = (kc.float() * sc).to(dtype)
@@ -419,10 +420,24 @@ class AscendSparseMLABenchmark(base.Benchmark):
     not HAS_FP8_MLA and not ASCEND_INT8_SPARSE,
     reason="Requires a supported FP8 or Ascend INT8 sparse MLA backend",
 )
-def test_flash_mla_sparse_fwd_w8a8(request):
+def test_flash_mla_sparse_fwd_w8a8(request, monkeypatch):
     if request.config.getoption("--parallel") > 0:
         pytest.skip("Use test_blas_perf_parallel.py for --parallel")
     if ASCEND_INT8_SPARSE:
+        # Strip vLLM-Ascend custom OPP entries that can redirect torch_npu's
+        # native SparseFlashAttention to an incompatible kernel; monkeypatch
+        # restores the environment on exit so later tests stay unaffected.
+        opp_path = os.environ.get("ASCEND_CUSTOM_OPP_PATH")
+        if opp_path is not None:
+            filtered = [
+                entry
+                for entry in opp_path.split(":")
+                if entry and "vllm_ascend" not in entry and "vllm-ascend" not in entry
+            ]
+            if filtered:
+                monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", ":".join(filtered))
+            else:
+                monkeypatch.delenv("ASCEND_CUSTOM_OPP_PATH", raising=False)
         AscendSparseMLABenchmark().run()
     else:
         FlashmlaSparseBenchmark().run()

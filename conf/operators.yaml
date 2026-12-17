@@ -3335,6 +3335,21 @@ ops:
   - Attention
   stages:
   - alpha: '5.4'
+- id: sparse_attn_sharedkv_fp8
+  description: DeepSeek V4 shared-KV decode with packed E4M3FN values, UE8M0
+    scales and a BF16 RoPE tail on Ascend.
+  for:
+  - sparse_attn_sharedkv_fp8
+  labels:
+  - fused
+  - TLE
+  - vLLM
+  - DeepSeekV4
+  - Attention
+  kind:
+  - Attention
+  stages:
+  - alpha: '5.4'
 - id: sparse_attn_triton
   description: Sparse attention with attention-sink.
   for:

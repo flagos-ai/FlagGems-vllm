@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
-import importlib.util
 import logging
 import math
 from typing import Optional
@@ -27,21 +25,13 @@ from flaggems_vllm.ops.flash_mla_with_kvcache_w8a8 import (
     PAGE_SIZE,
     validate_dense_query_layout,
 )
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
+    MAX_AIC_CORES,
+    ascend_mla_available,
+    has_dense_mla_ops,
+)
 
 logger = logging.getLogger(__name__)
-
-
-@functools.lru_cache(maxsize=1)
-def ascend_mla_available() -> bool:
-    if (
-        importlib.util.find_spec("flagtree") is None
-        or importlib.util.find_spec("triton.language.extra.cann.extension") is None
-        or importlib.util.find_spec("triton.backends.ascend.driver") is None
-    ):
-        return False
-    from triton.backends.ascend.driver import NPUUtils
-
-    return NPUUtils().get_arch().startswith("Ascend910B")
 
 
 def flash_mla_with_kvcache_w8a8(
@@ -108,7 +98,7 @@ def flash_mla_with_kvcache_w8a8(
         raise ValueError("Ascend dense MLA requires NPU tensors")
     if not ascend_mla_available():
         raise NotImplementedError(
-            "Ascend dense W8A8 MLA requires FlagTree on Ascend910B"
+            "Ascend dense W8A8 MLA requires FlagTree on Ascend"
         )
     for tensor, shape, dtype in tensors:
         if tensor.device != device or tensor.shape != shape or tensor.dtype != dtype:
@@ -177,38 +167,6 @@ def flash_mla_with_kvcache_w8a8(
                         num_splits,
                         heads,
                     )
-            elif width <= 6 and mla_w8a8.requires_portable_short():
-                page_heads = max(32, heads)
-                page_rows = batch * queries * page_heads
-                partial = torch.empty(
-                    (page_rows, width, D_CKV), device=device, dtype=torch.float32
-                )
-                stats = torch.empty(
-                    (page_rows, width, 2), device=device, dtype=torch.float32
-                )
-                tasks = batch * queries * triton.cdiv(heads, 32) * width * 4
-                mla_w8a8.portable_page[(tasks,)](
-                    *tensors,
-                    partial,
-                    stats,
-                    page_heads,
-                    heads,
-                    queries,
-                    width,
-                    scale,
-                    causal,
-                )
-                mla_w8a8.portable_merge[(rows,)](
-                    partial,
-                    stats,
-                    out,
-                    lse,
-                    heads,
-                    queries,
-                    width,
-                    triton.next_power_of_2(width),
-                    page_heads,
-                )
             elif width <= 6:
                 tasks = batch * queries * (heads // 16)
                 mla_w8a8.launch(
@@ -265,7 +223,7 @@ def _launch_long_window_or_fallback(
 ):
     from flaggems_vllm.runtime.backend._ascend.ops import mla_w8a8, mla_w8a8_window
 
-    if not mla_w8a8_window.HAS_PAGED_INT8_OPS:
+    if not has_dense_mla_ops():
         mla_w8a8.launch(
             mla_w8a8.paged_decode,
             rows // 16,
@@ -277,7 +235,7 @@ def _launch_long_window_or_fallback(
     g_tokens = 384
     window_rows = min(128, heads * queries)
     tasks = batch * (heads * queries // window_rows)
-    cores = min(20, tasks)
+    cores = min(MAX_AIC_CORES, tasks)
     plan_stride = (
         max(8, triton.next_power_of_2(triton.cdiv(tasks, cores))) if batch <= 128 else 0
     )

@@ -12,68 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib.util
-import struct
-
 import triton
 import triton.experimental.tle as tle
 import triton.experimental.tle.language.raw as tle_raw
 import triton.language as tl
 
-# CommonIR tile.Pipe IDs for the Cube and its two memory-transfer engines.
-TILE_PIPE_M = tl.constexpr(0)
-TILE_PIPE_MTE1 = tl.constexpr(2)
-TILE_PIPE_MTE2 = tl.constexpr(3)
-
-REQUIRED_WINDOW_CUSTOM_OPS = (
-    "data_copy_gm2l1_nd2nz",
-    "load_data_l12l0a",
-    "load_data_l12l0b",
-    "load_data_l12l0b_transpose",
-    "mmad_s8",
-    "mmad_bf16",
-    "fixpipe_l0c2gm",
+from flaggems_vllm.runtime.backend._ascend.ops.mla_w8a8_common import (  # noqa: F401
+    DEQ_BITS_FP16,
+    DEQ_INV_SCALE_FP16,
+    DEQ_SCALE_FP16,
+    HAS_DENSE_MLA_OPS as HAS_PAGED_INT8_OPS,
+    QUANT_MODE_DEQF16,
+    QUANT_MODE_NO_QUANT,
+    TILE_PIPE_M,
+    TILE_PIPE_MTE1,
+    TILE_PIPE_MTE2,
+    _quantize_s8_rint,
+    _quantize_s8_rint_f16,
 )
-
-CUSTOM_OPS_SPEC = importlib.util.find_spec(
-    "triton.experimental.tle.language.dsa.ascend.custom_ops"
-)
-if CUSTOM_OPS_SPEC is not None and {"tile_set_flag", "tile_wait_flag"}.issubset(
-    vars(tle.dsa)
-):
-    from triton.experimental.tle.language.dsa.ascend import (
-        custom_ops as ascend_custom_ops,
-    )
-
-    HAS_PAGED_INT8_OPS = "rint" in tle.dsa.ascend.__all__ and all(
-        op_name in ascend_custom_ops.__all__ for op_name in REQUIRED_WINDOW_CUSTOM_OPS
-    )
-    if HAS_PAGED_INT8_OPS:
-        from triton.experimental.tle.language.dsa.ascend.custom_ops import (
-            QUANT_MODE_DEQF16,
-            QUANT_MODE_NO_QUANT,
-        )
-else:
-    HAS_PAGED_INT8_OPS = False
-
-# Fixed FP32 dequantization scale (2^-14) for Fixpipe DEQF16 PV outputs so
-# INT32 PV accumulations stay within FP16 range.
-DEQ_SCALE_FP16 = 1.0 / 16384.0
-DEQ_BITS_FP16 = tl.constexpr(
-    struct.unpack("I", struct.pack("f", DEQ_SCALE_FP16))[0] & 0xFFFFE000
-)
-DEQ_INV_SCALE_FP16 = tl.constexpr(16384.0)
-
-
-@triton.jit
-def _quantize_s8_rint_f16(x_f16):
-    # Lowered directly to vconv_f162s8r (no cast custom op).
-    return tle.dsa.ascend.rint(x_f16).to(tl.int8, overflow_mode="saturate")
-
-
-@triton.jit
-def _quantize_s8_rint(x_f32):
-    return _quantize_s8_rint_f16(x_f32.to(tl.float16))
 
 
 @triton.jit

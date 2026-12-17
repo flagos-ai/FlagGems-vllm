@@ -77,6 +77,10 @@ def case_by_name(name: str) -> SparseAttnSharedkvCase:
 def official_operator():
     """The vLLM-Ascend AscendC operator used as the reference."""
     try:
+        return torch.ops._C_ascend.npu_sparse_attn_sharedkv
+    except AttributeError:
+        pass
+    try:
         import vllm_ascend.utils
 
         if not vllm_ascend.utils.enable_custom_op():
@@ -88,6 +92,10 @@ def official_operator():
 
 @lru_cache(maxsize=1)
 def metadata_operator():
+    try:
+        return torch.ops._C_ascend.npu_sparse_attn_sharedkv_metadata
+    except AttributeError:
+        pass
     try:
         import vllm_ascend.utils
 
