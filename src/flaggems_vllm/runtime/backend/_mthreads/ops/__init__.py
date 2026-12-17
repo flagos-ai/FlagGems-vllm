@@ -77,6 +77,9 @@ from flaggems_vllm.runtime.backend._mthreads.ops.gdn_w8a16 import (
     gdn_w8a16,
 )
 from flaggems_vllm.runtime.backend._mthreads.ops.gemma_rms_norm import gemma_rms_norm
+from flaggems_vllm.runtime.backend._mthreads.ops.grouped_gemma_rmsnorm import (
+    grouped_gemma_rmsnorm,
+)
 from flaggems_vllm.runtime.backend._mthreads.ops.grouped_topk import grouped_topk
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine import hc_combine
 from flaggems_vllm.runtime.backend._mthreads.ops.hc_combine_norm import hc_combine_norm
@@ -160,6 +163,7 @@ __all__ = [
     "gated_delta_rule_decode_w8a16_fp8",
     "gdn_w8a16",
     "gemma_rms_norm",
+    "grouped_gemma_rmsnorm",
     "grouped_topk",
     "hc_combine",
     "hc_combine_norm",
