@@ -19,6 +19,7 @@ import torch
 OP_NAME = "fused_save_compress_norm"
 DTYPES = [torch.float32]
 IS_INPLACE = True
+NATIVE_UNAVAILABLE_REASON = None
 
 BASE_SHAPES = [
     (1, 1),
@@ -43,15 +44,19 @@ SHAPE_IDS = [
 
 
 def native():
-    """Resolve the NV vLLM native callable, or return None if unavailable."""
+    """Resolve the NV vLLM native callable, or return None with the reason."""
+    global NATIVE_UNAVAILABLE_REASON
     try:
         from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
             fused_save_compress_norm,
         )
-    except Exception:
+    except Exception as exc:
+        NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
         return None
     if not callable(fused_save_compress_norm):
+        NATIVE_UNAVAILABLE_REASON = "vllm fused_save_compress_norm is not callable"
         return None
+    NATIVE_UNAVAILABLE_REASON = None
     return fused_save_compress_norm
 
 
@@ -198,31 +203,42 @@ def key_shape(binding):
     )
 
 
+def _contiguous_strides(shape):
+    strides = []
+    stride = 1
+    for dimension in reversed(shape):
+        strides.append(stride)
+        stride *= dimension
+    return list(reversed(strides))
+
+
 def config(binding, dtype):
     compress_ratio = binding["compress_ratio"]
     num_tokens = binding["num_tokens"]
     num_reqs = binding["num_reqs"]
     block_nums = binding.get("block_nums", num_reqs)
-    outputs = {
-        "latent_out": {
-            "shape": [num_tokens, 512],
-            "dtype": "torch.bfloat16",
-        }
-    }
-    if compress_ratio == 2:
-        outputs["state_cache"] = {
-            "shape": [block_nums, binding.get("capacity", 8), 1024],
-            "dtype": "torch.float32",
+    capacity = binding.get("capacity", 8)
+
+    def tensor(shape, dt):
+        return {
+            "shape": list(shape),
+            "dtype": str(dt),
+            "stride": _contiguous_strides(shape),
         }
 
+    outputs = {
+        "latent_out": tensor([num_tokens, 512], torch.bfloat16),
+    }
+    if compress_ratio == 2:
+        outputs["state_cache"] = tensor([block_nums, capacity, 1024], torch.float32)
+    for name, value in outputs.items():
+        value["aliases"] = name
+
     inputs = {
-        "kv_score": {
-            "shape": [num_tokens, 512 * compress_ratio],
-            "dtype": str(dtype),
-        },
-        "positions": {"shape": [num_tokens], "dtype": "torch.int64"},
-        "slot_mapping": {"shape": [num_tokens], "dtype": "torch.int64"},
-        "rms_norm_weight": {"shape": [512], "dtype": "torch.bfloat16"},
+        "kv_score": tensor([num_tokens, 512 * compress_ratio], dtype),
+        "positions": tensor([num_tokens], torch.int64),
+        "slot_mapping": tensor([num_tokens], torch.int64),
+        "rms_norm_weight": tensor([512], torch.bfloat16),
         "rms_norm_eps": {"scalar": 1e-20},
         "compress_ratio": {"scalar": compress_ratio},
         "latent_out": dict(outputs["latent_out"]),
@@ -231,18 +247,15 @@ def config(binding, dtype):
         inputs.update(
             {
                 "state_cache": dict(outputs["state_cache"]),
-                "query_start_loc": {
-                    "shape": [num_reqs + 1],
-                    "dtype": "torch.int32",
-                },
-                "token_to_req_indices": {
-                    "shape": [num_tokens],
-                    "dtype": "torch.int32",
-                },
+                "query_start_loc": tensor([num_reqs + 1], torch.int32),
+                "token_to_req_indices": tensor([num_tokens], torch.int32),
             }
         )
     return {
         "inputs": inputs,
         "outputs": outputs,
         "dims": dict(binding),
+        "accumulate_dtype": "torch.float32",
+        "mutation": list(outputs),
+        "graph": False,
     }

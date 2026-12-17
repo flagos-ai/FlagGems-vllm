@@ -18,6 +18,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from baseline.fused_save_compress_norm import build_inputs as _build_inputs
 
 from . import base
 
@@ -316,123 +317,6 @@ def _get_baseline_op():
 
 def _get_supported_dtypes():
     return list(DTYPES)
-
-
-def _packed_requests(num_tokens, num_reqs):
-    # Uniformly sample a positive composition of T with R parts. Deriving the
-    # seed from T/R keeps the functional and benchmark workloads reproducible.
-    if num_reqs == 1:
-        boundaries = [0, num_tokens]
-    else:
-        generator = torch.Generator(device="cpu").manual_seed(
-            num_tokens * 1009 + num_reqs * 9176
-        )
-        cuts = torch.randperm(num_tokens - 1, generator=generator)[: num_reqs - 1]
-        boundaries = [
-            0,
-            *(int(cut) + 1 for cut in cuts.sort().values),
-            num_tokens,
-        ]
-    lengths = [boundaries[index + 1] - boundaries[index] for index in range(num_reqs)]
-
-    query_start_loc = torch.tensor(boundaries, dtype=torch.int32, device="cpu")
-    token_to_req = torch.repeat_interleave(
-        torch.arange(num_reqs, dtype=torch.int32),
-        torch.tensor(lengths, dtype=torch.int64),
-    )
-    return lengths, query_start_loc, token_to_req
-
-
-def _build_inputs(binding, dtype, device):
-    """Create positional arguments shared by functional and performance tests."""
-    del dtype  # kv_score is fixed FP32 by the vLLM operator contract.
-    num_tokens = binding["num_tokens"]
-    num_reqs = binding["num_reqs"]
-    block_nums = binding.get("block_nums", num_reqs)
-    compress_ratio = binding["compress_ratio"]
-    capacity = binding.get("capacity", 8)
-    reserve_block_zero = binding.get("reserve_block_zero", False)
-    if compress_ratio not in (1, 2):
-        raise ValueError("compress_ratio must be 1 or 2")
-    if not 1 <= num_reqs <= num_tokens:
-        raise ValueError("num_reqs must be in [1, num_tokens]")
-    min_blocks = num_reqs + int(reserve_block_zero)
-    if block_nums < min_blocks:
-        raise ValueError(f"block_nums must be at least {min_blocks}")
-
-    lengths, query_start_loc_cpu, token_to_req_cpu = _packed_requests(
-        num_tokens,
-        num_reqs,
-    )
-    query_start_loc = query_start_loc_cpu.to(device)
-    token_to_req = token_to_req_cpu.to(device)
-    positions = torch.empty(num_tokens, dtype=torch.int64, device=device)
-    slot_mapping = torch.empty(num_tokens, dtype=torch.int64, device=device)
-    if reserve_block_zero:
-        request_blocks = torch.randperm(block_nums - 1, device=device)[:num_reqs] + 1
-    else:
-        request_blocks = torch.randperm(block_nums, device=device)[:num_reqs]
-
-    cursor = 0
-    for req, length in enumerate(lengths):
-        req_positions = torch.arange(
-            length,
-            dtype=torch.int64,
-            device=device,
-        )
-        rows = slice(cursor, cursor + length)
-        positions[rows] = req_positions
-        slot_mapping[rows] = request_blocks[req] * capacity + req_positions % capacity
-        cursor += length
-
-    kv_score = torch.randn(
-        num_tokens,
-        512 * compress_ratio,
-        dtype=torch.float32,
-        device=device,
-    )
-    rms_norm_weight = torch.randn(512, dtype=torch.bfloat16, device=device)
-    latent_out = torch.empty(
-        num_tokens,
-        512,
-        dtype=torch.bfloat16,
-        device=device,
-    )
-
-    if compress_ratio == 2:
-        state_cache = torch.randn(
-            block_nums,
-            capacity,
-            1024,
-            dtype=torch.float32,
-            device=device,
-        )
-        args = (
-            kv_score,
-            positions,
-            state_cache,
-            slot_mapping,
-            query_start_loc,
-            token_to_req,
-            rms_norm_weight,
-            1e-20,
-            compress_ratio,
-            latent_out,
-        )
-    else:
-        args = (
-            kv_score,
-            positions,
-            None,
-            slot_mapping,
-            None,
-            None,
-            rms_norm_weight,
-            1e-20,
-            compress_ratio,
-            latent_out,
-        )
-    return args, {}
 
 
 def _key_shape(binding):

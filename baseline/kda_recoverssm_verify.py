@@ -16,6 +16,7 @@ DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = False
 INPUT_SEED = 20261118
 NULL_BLOCK_ID = 0  # vLLM's reserved block for requests without a checkpoint.
+NATIVE_UNAVAILABLE_REASON = None
 
 
 @lru_cache(maxsize=1)
@@ -24,14 +25,18 @@ def _native_module():
 
 
 def native():
-    """Resolve the NV vLLM native callable, or return None if unavailable."""
+    """Resolve the NV vLLM native callable, or return None with the reason."""
+    global NATIVE_UNAVAILABLE_REASON
 
     try:
         op = _native_module().kda_recoverssm_verify
-    except Exception:
+    except Exception as exc:
+        NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
         return None
     if not callable(op):
+        NATIVE_UNAVAILABLE_REASON = "native kda_recoverssm_verify is not callable"
         return None
+    NATIVE_UNAVAILABLE_REASON = None
     return op
 
 
@@ -132,13 +137,19 @@ def key_shape(binding):
     )
 
 
-def build(case, dtype, device, state_dtype=torch.float32, *, for_native=False):
+def build(
+    case, dtype, device, state_dtype=torch.float32, *, vendor=None, for_native=False
+):
     case = Case(*case)
     gen = torch.Generator().manual_seed(INPUT_SEED)
     n, total = len(case.lengths), sum(case.lengths)
     h, d = case.heads, case.head_dim
 
     def rand(shape, dt=dtype, scale=0.2):
+        if vendor in ("metax", "mthreads"):
+            # Form [1,T,H,D] after transfer so the head/dim strides are (D,1).
+            flat = torch.randn(math.prod(shape), generator=gen)
+            return (flat * scale).to(dt).to(device).view(shape)
         return (torch.randn(shape, generator=gen) * scale).to(dt).to(device)
 
     q = rand((1, total, h, d))

@@ -4,7 +4,6 @@
 
 import importlib.util
 import inspect
-import math
 import sys
 from contextlib import nullcontext
 from functools import lru_cache
@@ -17,6 +16,7 @@ import pytest
 import torch
 
 import flaggems_vllm as gems
+from baseline.kda_recoverssm_verify import build as _baseline_build
 
 from . import base
 
@@ -35,8 +35,6 @@ VLLM_NATIVE_VENDORS = {
 OP_NAME = "kda_recoverssm_verify"
 DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = False
-INPUT_SEED = 20261118
-NULL_BLOCK_ID = 0  # vLLM's reserved block for requests without a checkpoint.
 
 
 @lru_cache(maxsize=1)
@@ -199,55 +197,12 @@ def _key_shape_from_inputs(inputs):
 def _build_inputs(
     case, dtype, device, state_dtype=torch.float32, *, vendor=None, for_native=False
 ):
-    case = Case(*case)
-    gen = torch.Generator().manual_seed(INPUT_SEED)
-    n, total = len(case.lengths), sum(case.lengths)
-    h, d = case.heads, case.head_dim
-
-    def rand(shape, dt=dtype, scale=0.2):
-        if vendor in ("metax", "mthreads"):
-            # Form [1,T,H,D] after transfer so the head/dim strides are (D,1).
-            flat = torch.randn(math.prod(shape), generator=gen)
-            return (flat * scale).to(dt).to(device).view(shape)
-        return (torch.randn(shape, generator=gen) * scale).to(dt).to(device)
-
-    q = rand((1, total, h, d))
-    k = rand((1, total, h, d))
-    v = rand((1, total, h, d))
-    raw_g = rand((1, total, h, d))
-    raw_beta = rand((1, total, h))
-    a_log = rand((h,), torch.float32)
-    dt_bias = rand((h * d,), torch.float32)
-    num_blocks = n + 4
-    checkpoint_state = rand((num_blocks, h, d, d), state_dtype)
-    query_start_loc = torch.tensor(
-        [0] + list(torch.tensor(case.lengths).cumsum(0).tolist()),
-        dtype=torch.int32,
-        device=device,
+    inputs = _baseline_build(
+        case, dtype, device, state_dtype, vendor=vendor, for_native=False
     )
-    blocks = range(NULL_BLOCK_ID + 1, num_blocks)
-    # Cover non-sequential physical slots in the NULL-checkpoint edge case.
-    free = reversed(blocks) if case.null_requests else iter(blocks)
-    state_indices = torch.tensor(
-        [NULL_BLOCK_ID if b in case.null_requests else next(free) for b in range(n)],
-        dtype=torch.int32,
-        device=device,
-    )
-    inputs = dict(
-        q=q,
-        k=k,
-        v=v,
-        raw_g=raw_g,
-        raw_beta=raw_beta,
-        A_log=a_log,
-        dt_bias=dt_bias,
-        lower_bound=case.lower_bound,
-        checkpoint_state=checkpoint_state,
-        query_start_loc=query_start_loc,
-        state_indices=state_indices,
-        spec_query_len=case.window,
-    )
-    inputs.update(_record_kwargs(inputs, for_native=for_native))
+    if for_native:
+        inputs.pop("records", None)
+        inputs.update(_record_kwargs(inputs, for_native=True))
     return inputs
 
 
