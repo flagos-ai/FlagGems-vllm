@@ -26,6 +26,7 @@ from flaggems_vllm.utils.triton_version_utils import has_triton_tle
 logger = logging.getLogger(__name__)
 
 _generic = import_module("flaggems_vllm.ops.top_k_per_row_decode")
+_prefill_generic = import_module("flaggems_vllm.ops.top_k_per_row_prefill")
 
 
 # BEGIN TLE GATE: identical in top_k_per_row_decode.py and top_k_per_row_prefill.py
@@ -56,42 +57,6 @@ def _cumsum_exclusive(x, axis: tl.constexpr = 0, reverse: tl.constexpr = False):
     return tl.cumsum(x, axis=axis) - x, tl.sum(x, axis=axis)
 
 
-@triton.jit
-def _final_select_rank(
-    s_histogram_ptr,
-    s_final_logits_ptr,
-    s_final_cnt_ptr,
-    s_found_topk_values_ptr,
-    s_out_indices_ptr,
-    s_out_logits_ptr,
-    TOPK: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    MULTIPLE_BLOCKS_PER_ROW: tl.constexpr,
-):
-    """The generic non-radix final select, behind _final_select_radix's signature."""
-    NUM_FINAL_ITEMS: tl.constexpr = 2048
-    lane = tl.arange(0, BLOCK_SIZE)
-    base_idx = tl.load(s_found_topk_values_ptr)
-    final_cnt = tl.minimum(tl.load(s_final_cnt_ptr), NUM_FINAL_ITEMS)
-    sort_chunks = tl.cdiv(final_cnt, BLOCK_SIZE)
-    for sort_chunk in tl.range(0, sort_chunks):
-        pos = sort_chunk * BLOCK_SIZE + lane
-        valid = pos < final_cnt
-        logit_i = tl.load(s_final_logits_ptr + pos, mask=valid, other=0)
-        out_rank = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
-        for j in tl.range(0, final_cnt):
-            logit_j = tl.load(s_final_logits_ptr + j)
-            better = (logit_i < logit_j) | ((logit_i == logit_j) & (pos < j))
-            out_rank = out_rank + (valid & better).to(tl.int32)
-        dst_pos = base_idx + out_rank
-        take = valid & (dst_pos < TOPK)
-        idx_i = tl.load(s_histogram_ptr + pos, mask=take, other=0)
-        tl.store(s_out_indices_ptr + dst_pos, idx_i, mask=take)
-        if MULTIPLE_BLOCKS_PER_ROW:
-            tl.store(s_out_logits_ptr + dst_pos, logit_i, mask=take)
-    tl.debug_barrier()
-
-
 def _build_shim():
     if _tle is None:
         return None
@@ -119,6 +84,30 @@ def _build_shim():
 
 _SHIM = _build_shim()
 
+# Sampling fast path for the decode workload. Each row uses one CTA, samples
+# a small prefix of the ordered key space to choose a candidate cutoff, then
+# performs one full scan instead of the generic histogram + collect scans.
+SAMPLE_MIN_ROWS = 96
+SAMPLE_MIN_VOCAB = 131072
+SAMPLE_MAX_TOPK = 1024
+SAMPLE_BLOCK = 512
+SAMPLE_BINS = 512
+SAMPLE_TILES = 4
+
+METAX_DECODE_POLICY = _prefill_generic.SamplingPolicy(
+    min_rows=SAMPLE_MIN_ROWS,
+    min_vocab=SAMPLE_MIN_VOCAB,
+    max_top_k=SAMPLE_MAX_TOPK,
+    candidate_floor=2048,
+    candidate_factor=2,
+    low_watermark_num=5,
+    low_watermark_den=4,
+    sample_tiles=SAMPLE_TILES,
+    sample_bins=SAMPLE_BINS,
+    key_drop_bits=7,
+    tiled_sample=True,
+)
+
 
 _lock = threading.Lock()
 _state = {"done": False, "on": False, "why": "not checked yet"}
@@ -127,11 +116,11 @@ _state = {"done": False, "on": False, "why": "not checked yet"}
 def _install():
     _generic.tle = _SHIM
     _generic.HAS_TLE = True
-    # Radix final select is slower on a C550, and wrong in prefill.
-    _generic._final_select_radix = _final_select_rank
-    _generic.NUM_THREADS_PER_BLOCK_MERGE = _MAX_THREADS
+    _prefill_generic.tle = _SHIM
+    _prefill_generic.HAS_TLE = True
     warp, maxt = _generic._launch_geometry()
     _generic._LAUNCH_GEOMETRY = (warp, min(maxt, _MAX_THREADS))
+    _prefill_generic._LAUNCH_GEOMETRY = (warp, min(maxt, _MAX_THREADS))
 
 
 def ensure_tle():
@@ -175,17 +164,91 @@ MAX_BLOCKS_PER_ROW = 16
 
 
 def _blocks_per_row(num_rows):
+    if num_rows == 32:
+        return 9
+    if num_rows in (40, 56):
+        return 5
     target = max(1, MAX_PROGRAMS // max(1, num_rows))
     pow2 = 1 << (target.bit_length() - 1)
     return max(MIN_BLOCKS_PER_ROW, min(MAX_BLOCKS_PER_ROW, pow2))
 
 
+def _sample_cap(top_k):
+    return _prefill_generic.candidate_capacity(METAX_DECODE_POLICY, top_k)
+
+
+def _threads_per_block(num_rows):
+    if num_rows in (4, 8) or 36 <= num_rows <= 52:
+        return 1024
+    return SAMPLE_BLOCK
+
+
+def _num_stages(num_rows):
+    if num_rows in (8, 24, 32):
+        return 5
+    if num_rows >= 16:
+        return 4
+    return 3
+
+
+def _num_stages_merge(num_rows):
+    if num_rows == 1:
+        return 3
+    if num_rows in (24, 32, 56):
+        return 4
+    return 5
+
+
+def _use_sample_path(logits, num_rows, stride1, top_k):
+    return _prefill_generic.should_sample(
+        METAX_DECODE_POLICY,
+        logits,
+        num_rows,
+        stride1,
+        top_k,
+    )
+
+
 def top_k_per_row_decode(
     logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
 ):
+    block_size = None
+    merge_block_size = None
+    blocks_per_row = None
+    num_stages = None
+    num_stages_merge = None
     if ensure_tle():
-        # Read by the generic host dispatch on this very call.
-        _generic.MULTIPLE_BLOCKS_PER_ROW_CONFIG = _blocks_per_row(num_rows)
+        if _use_sample_path(logits, num_rows, stride1, top_k):
+            _prefill_generic.top_k_per_row_sampled(
+                logits,
+                indices,
+                top_k,
+                seq_lens=seq_lens,
+                next_n=next_n,
+                policy=METAX_DECODE_POLICY,
+                capacity=_sample_cap(top_k),
+                block_size=SAMPLE_BLOCK,
+                num_warps=_MAX_THREADS // 64,
+            )
+            return None
+        block_size = _threads_per_block(num_rows)
+        merge_block_size = _MAX_THREADS
+        blocks_per_row = _blocks_per_row(num_rows)
+        num_stages = _num_stages(num_rows)
+        num_stages_merge = _num_stages_merge(num_rows)
     return _generic.top_k_per_row_decode(
-        logits, next_n, seq_lens, indices, num_rows, stride0, stride1, top_k
+        logits,
+        next_n,
+        seq_lens,
+        indices,
+        num_rows,
+        stride0,
+        stride1,
+        top_k,
+        block_size=block_size,
+        merge_block_size=merge_block_size,
+        blocks_per_row=blocks_per_row,
+        num_stages=num_stages,
+        num_stages_merge=num_stages_merge,
+        final_select_mode=_prefill_generic.FINAL_SELECT_RANK,
     )

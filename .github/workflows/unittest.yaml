@@ -206,6 +206,10 @@ jobs:
         name: select tests and benchmarks
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TARGET_BASE: ${{ steps.pr-range.outputs.target_base }}
+          PR_HEAD_SHA: ${{ steps.pr-range.outputs.head }}
+          BEFORE_SHA: ${{ github.event.before }}
           RUN_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.run_all == true }}
           FORCE_SMOKE: ${{ github.event_name == 'workflow_dispatch' && inputs.run_non_nvidia == true }}
           RUN_BENCHMARKS: >-
@@ -217,6 +221,11 @@ jobs:
             --changed-files changed_files.bin
             --format github
           )
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            args+=(--diff-range "${PR_TARGET_BASE}...${PR_HEAD_SHA}")
+          elif [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+            args+=(--diff-range "${BEFORE_SHA}..${GITHUB_SHA}")
+          fi
           if [[ "${RUN_ALL}" == "true" ]]; then
             args+=(--all-tests)
           fi
