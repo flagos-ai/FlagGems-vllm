@@ -1646,6 +1646,20 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '0.3'
+- id: gather_block_tables
+  description: |
+    Gathers per-request block-table rows selected by an index mapping into
+    destination block tables for each KV-cache group, zeroing padded rows and
+    optionally masking blocks outside each request's sliding-window reach.
+  for:
+  - vllm.v1.worker.gpu.block_table.BlockTables.gather_block_tables
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: gather_conv_state
   description: |
     Stages the rows used by a batch out of the block-strided Kimi Delta
