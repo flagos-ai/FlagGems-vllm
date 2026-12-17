@@ -17,15 +17,15 @@ import torch
 import torch.nn.functional as F
 
 import flaggems_vllm as gems
-from baseline import kda_recoverssm_verify as baseline
 from baseline.kda_recoverssm_verify import PERF_CASES, Case
+from benchmark import test_kda_recoverssm_verify as bench_module
 from flaggems_vllm.runtime import torch_device_fn
 
 pytestmark = pytest.mark.skipif(
     not torch_device_fn.is_available(), reason="Accelerator required"
 )
 
-build = partial(baseline.build, vendor=gems.vendor_name)
+build = partial(bench_module.build, vendor=gems.vendor_name)
 DTYPES = [torch.float16, torch.bfloat16]
 PRECISIONS = [
     pytest.param(torch.bfloat16, torch.float32, id="bf16_activation_fp32_state"),
@@ -122,6 +122,15 @@ def assert_records_match(case, inputs, records, ref_corr, written):
             assert torch.equal(records.key_gate[b, :, off, d:], inputs["raw_g"][0, t])
 
 
+def _native_op_or_skip():
+    op = bench_module.native()
+    if op is None:
+        pytest.skip(
+            "native baseline unavailable: " f"{bench_module.NATIVE_UNAVAILABLE_REASON}"
+        )
+    return op
+
+
 @pytest.mark.kda_recoverssm_verify
 @pytest.mark.parametrize("case", PERF_CASES, ids=[c.name for c in PERF_CASES])
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
@@ -129,7 +138,7 @@ def test_native_against_torch_oracle(case, dtype, state_dtype):
     inputs = build(case, dtype, gems.device, state_dtype, for_native=True)
     checkpoint_before = inputs["checkpoint_state"].clone()
 
-    out = baseline.native()(**inputs)
+    out = _native_op_or_skip()(**inputs)
     torch_device_fn.synchronize()
 
     ref_out, ref_corr, written = reference(case, inputs)
@@ -150,10 +159,10 @@ def test_native_against_torch_oracle(case, dtype, state_dtype):
 @pytest.mark.parametrize("dtype,state_dtype", PRECISIONS)
 def test_gems_matches_native(case, dtype, state_dtype):
     gems_inputs = build(case, dtype, gems.device, state_dtype, for_native=True)
-    native_inputs = baseline.native_inputs(gems_inputs)
+    native_inputs = bench_module.native_inputs(gems_inputs)
     checkpoint_before = gems_inputs["checkpoint_state"].clone()
 
-    native_out = baseline.native()(**native_inputs)
+    native_out = _native_op_or_skip()(**native_inputs)
     gems_out = gems.kda_recoverssm_verify(**gems_inputs)
     torch_device_fn.synchronize()
 

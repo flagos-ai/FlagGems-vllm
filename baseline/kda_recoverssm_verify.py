@@ -1,24 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 FlagOS Contributors
-"""Native vLLM KDA RecoverSSM speculative-verify workloads and signatures.
+"""NV baseline contract for KDA RecoverSSM speculative-verify workloads."""
 
-Hygon vLLM 0.28.1+dtk2604 and MetaX 0.29 ship the same ``recoverssm.py``
-as upstream v0.28.1rc0 and v0.29.0. Their verify kernel and the Moore Threads
-0.32 verify kernel write ``correction_cache`` and ``kg_cache`` by physical
-checkpoint block. Upstream v0.33.0 and v0.34.0 write ``records`` by speculative
-batch row. Tests and benchmarks select the layout from the installed signature.
-"""
-
-import importlib.util
+import importlib
 import inspect
 import math
-import sys
-from contextlib import nullcontext
 from functools import lru_cache
-from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple, Optional
-from unittest.mock import patch
 
 import torch
 
@@ -32,48 +21,11 @@ NATIVE_UNAVAILABLE_REASON = None
 
 @lru_cache(maxsize=1)
 def _native_module():
-    from vllm.platforms import current_platform
-
-    if current_platform.device_type == "npu":
-        return importlib.import_module("vllm_ascend.ops.triton.kda.recoverssm")
-
-    if type(current_platform).__module__.split(".")[0] == "vllm_metax":
-        import vllm
-
-        # Importing kimi_k3 as a package pulls in the model and registers
-        # mcoplib schemas that can already exist in the pytest process.
-        path = Path(vllm.__path__[0]) / "models/kimi_k3/nvidia/ops/recoverssm.py"
-        name = "_fgv_metax_native_kda_recoverssm"
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            del sys.modules[name]
-            raise
-        return module
-
-    capability_probe = nullcontext()
-    if hasattr(type(current_platform), "is_ppu") and current_platform.is_ppu():
-        from vllm.platforms.interface import DeviceCapability
-
-        @classmethod
-        def get_device_capability(cls, device_id=0):
-            major, minor = torch.cuda.get_device_capability(device_id)
-            return DeviceCapability(major=major, minor=minor)
-
-        # Kimi K3 probes device capability while importing the model on PPU.
-        capability_probe = patch.object(
-            type(current_platform), "get_device_capability", get_device_capability
-        )
-
-    with capability_probe:
-        return importlib.import_module("vllm.models.kimi_k3.nvidia.ops.recoverssm")
+    return importlib.import_module("vllm.models.kimi_k3.nvidia.ops.recoverssm")
 
 
 def native():
-    """Resolve the vendor-native callable, or return None with the reason kept."""
+    """Resolve the NV vLLM native callable, or return None with the reason kept."""
     global NATIVE_UNAVAILABLE_REASON
 
     try:
@@ -185,19 +137,13 @@ def key_shape(binding):
     )
 
 
-def build(
-    case, dtype, device, state_dtype=torch.float32, *, vendor=None, for_native=False
-):
+def build(case, dtype, device, state_dtype=torch.float32, *, for_native=False):
     case = Case(*case)
     gen = torch.Generator().manual_seed(INPUT_SEED)
     n, total = len(case.lengths), sum(case.lengths)
     h, d = case.heads, case.head_dim
 
     def rand(shape, dt=dtype, scale=0.2):
-        if vendor in ("metax", "mthreads"):
-            # Form [1,T,H,D] after transfer so the head/dim strides are (D,1).
-            flat = torch.randn(math.prod(shape), generator=gen)
-            return (flat * scale).to(dt).to(device).view(shape)
         return (torch.randn(shape, generator=gen) * scale).to(dt).to(device)
 
     q = rand((1, total, h, d))

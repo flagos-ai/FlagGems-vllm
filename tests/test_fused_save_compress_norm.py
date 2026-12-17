@@ -15,16 +15,9 @@
 import pytest
 import torch
 
-import baseline.fused_save_compress_norm as baseline_module
 import flaggems_vllm
-from baseline.fused_save_compress_norm import (
-    ASCEND_STATE_BLOCK,
-    SHAPE_IDS,
-    SHAPE_TRIPLES,
-    build_inputs,
-    native,
-    torch_reference,
-)
+from baseline.fused_save_compress_norm import SHAPE_IDS, SHAPE_TRIPLES, build_inputs
+from benchmark import test_fused_save_compress_norm as _benchmark
 from flaggems_vllm.runtime import torch_device_fn
 
 DEVICE = flaggems_vllm.device
@@ -40,13 +33,17 @@ GRAPH_SUPPORTED = (
     and hasattr(torch_device_fn, "graph")
 )
 
-ASCEND_BASELINE = native() if flaggems_vllm.vendor_name == "ascend" else None
+ASCEND_STATE_BLOCK = _benchmark.ASCEND_STATE_BLOCK
+
+ASCEND_BASELINE = (
+    _benchmark._get_baseline_op() if flaggems_vllm.vendor_name == "ascend" else None
+)
 ASCEND_BASELINE_UNAVAILABLE = (
     flaggems_vllm.vendor_name == "ascend" and ASCEND_BASELINE is None
 )
 ASCEND_BASELINE_SKIP_REASON = "Ascend composite baseline unavailable" + (
-    f": {baseline_module.NATIVE_UNAVAILABLE_REASON}"
-    if baseline_module.NATIVE_UNAVAILABLE_REASON
+    f": {_benchmark.NATIVE_UNAVAILABLE_REASON}"
+    if _benchmark.NATIVE_UNAVAILABLE_REASON
     else ""
 )
 
@@ -61,6 +58,188 @@ pytestmark = [
         reason=ASCEND_BASELINE_SKIP_REASON,
     ),
 ]
+
+
+_ASCEND_REFERENCE = None
+
+
+def _ascend_reference(
+    kv_score,
+    positions,
+    state_cache,
+    slot_mapping,
+    query_start_loc,
+    token_to_req_indices,
+    rms_norm_weight,
+    rms_norm_eps,
+    compress_ratio,
+    latent_out,
+):
+    """Run the Ascend compressor and RMSNorm without mutating caller tensors."""
+    global _ASCEND_REFERENCE
+    if _ASCEND_REFERENCE is None:
+        _ASCEND_REFERENCE = _benchmark._get_baseline_op()
+    if _ASCEND_REFERENCE is None:
+        raise RuntimeError(
+            "Ascend reference unavailable: " f"{_benchmark.NATIVE_UNAVAILABLE_REASON}"
+        )
+
+    reference_args = list(
+        value.clone() if isinstance(value, torch.Tensor) else value
+        for value in (
+            kv_score,
+            positions,
+            state_cache,
+            slot_mapping,
+            query_start_loc,
+            token_to_req_indices,
+            rms_norm_weight,
+            rms_norm_eps,
+            compress_ratio,
+            latent_out,
+        )
+    )
+    reference_args[-1].fill_(float("nan"))
+    _ASCEND_REFERENCE(*reference_args)
+    return reference_args[2], reference_args[-1]
+
+
+def _can_use_ascend_reference(
+    state_cache,
+    slot_mapping,
+    query_start_loc,
+    compress_ratio,
+    latent_out,
+):
+    if not (_benchmark.VENDOR == "ascend") or latent_out.device.type != "npu":
+        return False
+    if compress_ratio == 1:
+        return True
+    if state_cache is None or query_start_loc is None:
+        return False
+    if state_cache.shape[1:] != (ASCEND_STATE_BLOCK, 1024):
+        return False
+    starts = query_start_loc[:-1].to(torch.int64)
+    start_slots = slot_mapping.index_select(0, starts)
+    return bool((start_slots > 0).all().item())
+
+
+def _pool_rows(rows):
+    stacked = torch.stack(rows)
+    kv = stacked[:, :512]
+    score = stacked[:, 512:]
+    return (kv * torch.softmax(score, dim=0)).sum(dim=0)
+
+
+def _normalize(pooled, weight, eps):
+    variance = pooled.square().mean()
+    return pooled * torch.rsqrt(variance + eps) * weight.float()
+
+
+def torch_reference(
+    kv_score,
+    positions,
+    state_cache,
+    slot_mapping,
+    query_start_loc,
+    token_to_req_indices,
+    rms_norm_weight,
+    rms_norm_eps,
+    compress_ratio,
+    latent_out,
+    *,
+    use_ascend=True,
+):
+    """Reference implementation of ``fused_save_compress_norm``.
+
+    Returns ``(expected_state_cache, expected_latent_out)``. ``latent_out`` is
+    used only for its shape, dtype and device; the supplied tensors are not
+    modified.
+    """
+    if use_ascend and (_benchmark.VENDOR == "ascend"):
+        if not _can_use_ascend_reference(
+            state_cache,
+            slot_mapping,
+            query_start_loc,
+            compress_ratio,
+            latent_out,
+        ):
+            raise RuntimeError(
+                "Ascend composite reference is not applicable to this input"
+            )
+        return _ascend_reference(
+            kv_score,
+            positions,
+            state_cache,
+            slot_mapping,
+            query_start_loc,
+            token_to_req_indices,
+            rms_norm_weight,
+            rms_norm_eps,
+            compress_ratio,
+            latent_out,
+        )
+
+    expected_latent = torch.full(
+        latent_out.shape,
+        float("nan"),
+        dtype=torch.float32,
+        device=latent_out.device,
+    )
+    expected_state = state_cache.clone() if state_cache is not None else None
+    num_slots = slot_mapping.numel()
+
+    if compress_ratio == 1:
+        for token in range(num_slots):
+            if slot_mapping[token].item() < 0:
+                continue
+            pooled = kv_score[token, :512]
+            expected_latent[token] = _normalize(pooled, rms_norm_weight, rms_norm_eps)
+        return expected_state, expected_latent
+
+    history = state_cache
+    capacity = history.shape[1]
+    num_reqs = query_start_loc.numel() - 1
+    actual_tokens = int(query_start_loc[-1].item())
+
+    # Request programs close a group crossing the chunk boundary, then retain
+    # only the newest capacity rows in each request's ring block.
+    for req in range(num_reqs):
+        start = int(query_start_loc[req].item())
+        end = int(query_start_loc[req + 1].item())
+        if start >= end or slot_mapping[start].item() < 0:
+            continue
+
+        position = int(positions[start].item())
+        if (position + 1) % 2 == 0:
+            current_slot = int(slot_mapping[start].item())
+            block = current_slot // capacity
+            previous = history[block, (position - 1) % capacity]
+            pooled = _pool_rows([previous, kv_score[start]])
+            expected_latent[start] = _normalize(pooled, rms_norm_weight, rms_norm_eps)
+
+        num_rows = min(end - start, capacity)
+        for token in range(end - num_rows, end):
+            slot = int(slot_mapping[token].item())
+            if slot < 0:
+                continue
+            block = slot // capacity
+            offset = slot % capacity
+            expected_state[block, offset] = kv_score[token]
+
+    # Group programs handle pairs wholly inside the current chunk. The first
+    # token of each request chunk belongs to its request program.
+    for base in range(0, actual_tokens, compress_ratio):
+        token = base + (int(positions[base].item()) + 1) % compress_ratio
+        if token >= actual_tokens or slot_mapping[token].item() < 0:
+            continue
+        req = int(token_to_req_indices[token].item())
+        if token == int(query_start_loc[req].item()):
+            continue
+        pooled = _pool_rows([kv_score[token - 1], kv_score[token]])
+        expected_latent[token] = _normalize(pooled, rms_norm_weight, rms_norm_eps)
+
+    return expected_state, expected_latent
 
 
 def _make_case(
