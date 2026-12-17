@@ -57,6 +57,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 # FlagTree's raw CUDA cache must be private to each worker process. Establish
@@ -468,6 +469,14 @@ class HygonMegaMoEBenchmark(MegaMoEBenchmark):
         self.shape_desc = self.DEFAULT_SHAPE_DESC
 
 
+def _hygon_arch() -> str:
+    if flaggems_vllm.vendor_name != "hygon" or not torch.cuda.is_available():
+        return ""
+    return str(getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")).split(
+        ":", 1
+    )[0]
+
+
 def _active_benchmark():
     if flaggems_vllm.vendor_name == "hygon":
         return HygonMegaMoEBenchmark()
@@ -482,9 +491,7 @@ def test_megamoe():
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     if flaggems_vllm.vendor_name == "hygon":
-        architecture = str(
-            getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
-        ).split(":", 1)[0]
+        architecture = _hygon_arch()
         if architecture != "gfx936":
             pytest.skip(f"requires gfx936, got {architecture or 'unknown'}")
         if torch.cuda.device_count() < max(SUPPORTED_WORLD_SIZES):
@@ -1678,6 +1685,92 @@ def test_megamoe_rank_sample_aggregation():
 def test_megamoe_rank_sample_aggregation_rejects_invalid_input(rank_samples):
     with pytest.raises(ValueError):
         _aggregate_rank_samples(rank_samples)
+
+
+class HygonFP8InputPreparationBenchmark(base.Benchmark):
+    def __init__(self, native_preprocess):
+        from flaggems_vllm.runtime.backend._hygon.mega.megamoe import prepare_hidden
+
+        super().__init__(
+            op_name="megamoe_fp8_hygon_preprocess",
+            torch_op=native_preprocess,
+            gems_op=prepare_hidden,
+            dtypes=[torch.bfloat16],
+        )
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(rows, 5120, 6) for rows in (8, 32, 304, 1024)]
+        self.shape_desc = "tokens, hidden, top_k"
+
+    def get_input_iter(self, dtype):
+        for rows, hidden_size, top_k in self.shapes:
+            generator = torch.Generator(device=self.device).manual_seed(21)
+            hidden = torch.randn(
+                (rows, hidden_size),
+                dtype=dtype,
+                device=self.device,
+                generator=generator,
+            )
+            ids = (
+                torch.rand((rows, 384), device=self.device, generator=generator)
+                .topk(top_k)
+                .indices
+            )
+            weights = torch.randn(
+                (rows, top_k), device=self.device, generator=generator
+            ).softmax(dim=1)
+            yield (
+                hidden,
+                ids,
+                weights,
+                torch.empty_like(hidden, dtype=torch.float8_e4m3fn),
+                torch.empty(rows, dtype=torch.float32, device=self.device),
+                torch.empty_like(ids),
+                torch.empty_like(ids, dtype=torch.int32),
+                torch.empty_like(weights),
+            )
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_preprocess():
+    if _hygon_arch() != "gfx938":
+        pytest.skip("requires gfx938")
+    native = pytest.importorskip("deepgemm.mega.mega_moe")
+
+    def native_preprocess(
+        hidden, ids, weights, quantized, scales, remapped_ids, active_ids, route_weights
+    ):
+        buffer = SimpleNamespace(
+            x=quantized,
+            x_sf=scales,
+            topk_idx=remapped_ids,
+            topk_weights=route_weights,
+        )
+        # The candidate also writes active_ids. Both paths omit remapping and epoch.
+        native.mega_moe_preprocess(hidden, ids, weights, buffer, hidden.shape[0])
+
+    HygonFP8InputPreparationBenchmark(native_preprocess).run()
+
+
+@pytest.mark.megamoe
+@pytest.mark.megamoe_fp8_hygon
+def test_megamoe_fp8_hygon_ep8(request, tmp_path):
+    if _hygon_arch() != "gfx938":
+        pytest.skip("requires gfx938")
+    pytest.importorskip("deepgemm.mega.mega_moe")
+    from tests.test_megamoe import launch_hygon_fp8_ep8
+
+    core = request.config.getoption("--level") == "core"
+    tokens = (8, 48, 304, 1024) if core else (8, 16, 24, 32, 48, 120, 304, 1024)
+    launch_hygon_fp8_ep8(tmp_path, tokens, benchmark=True, shared_pool=True)
+    for token in tokens:
+        reports = [
+            json.loads((tmp_path / f"t{token}-rank{rank}.json").read_text())
+            for rank in range(8)
+        ]
+        assert all(report["sync_status"] == 0 for report in reports)
+        print(json.dumps(reports[0]), flush=True)
 
 
 if __name__ == "__main__":
