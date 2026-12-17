@@ -27,6 +27,7 @@ VENDOR = flaggems_vllm.vendor_name
 VLLM_NATIVE_VENDORS = {
     "nvidia",
     "hygon",
+    "metax",
     "mthreads",
     "thead",
 }
@@ -301,14 +302,9 @@ def _resolve_vllm_baseline():
     global NATIVE_UNAVAILABLE_REASON
 
     try:
-        if VENDOR == "metax":
-            from vllm_metax.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
-                fused_save_compress_norm,
-            )
-        else:
-            from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
-                fused_save_compress_norm,
-            )
+        from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
+            fused_save_compress_norm,
+        )
     except Exception as exc:
         NATIVE_UNAVAILABLE_REASON = f"{type(exc).__name__}: {exc}"
         return None
@@ -322,7 +318,7 @@ def _resolve_vllm_baseline():
 def _get_baseline_op():
     if VENDOR == "ascend":
         return _resolve_ascend_baseline()
-    if VENDOR == "metax" or VENDOR in VLLM_NATIVE_VENDORS:
+    if VENDOR in VLLM_NATIVE_VENDORS:
         return _resolve_vllm_baseline()
     return None
 
