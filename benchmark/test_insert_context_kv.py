@@ -8,6 +8,7 @@ import math
 import os
 import re
 import statistics
+import warnings
 from dataclasses import asdict, dataclass
 
 import pytest
@@ -55,6 +56,15 @@ def _chip_model(vendor, chip):
 
 def _target_chip(vendor, chip):
     model = _chip_model(vendor, chip)
+    if vendor == "hygon" and model == "bw":
+        warnings.warn(
+            "Hygon runtime reports device 'BW'; treating it as BW1000 because "
+            "the current Hygon backend inventory and optest factors contain "
+            "only BW1000.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return "bw1000"
     generic = {"", "n/a", "unknown", "gpu", "npu", "xpu", "bw", "ascend910b"}
     if model not in generic:
         return model
